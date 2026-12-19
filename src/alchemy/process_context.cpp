@@ -754,7 +754,7 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
     // SIMD/FP register: their entries copy only the integer state. A callee
     // that runs guest code (objc_release -> dealloc) is fine: the vector
     // registers it leaves behind are caller-saved or restored by the callee.
-    static constexpr RegistrationNames<46> integer_only{{
+    static constexpr RegistrationNames<57> integer_only{{
         "___tlv_bootstrap", "__tlv_bootstrap", "__alchemy_tlv_bootstrap_slow_path",
         "__alchemy_pthread_self_slow", "__alchemy_pthread_getspecific_slow",
         "__alchemy_os_unfair_lock_lock_slow", "__alchemy_os_unfair_lock_trylock_slow", "__alchemy_os_unfair_lock_unlock_slow",
@@ -762,16 +762,20 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
         "_malloc", "_calloc", "_free", "_realloc", "_posix_memalign", "_malloc_size",
         "_memcpy", "_memmove", "_memset", "_bzero", "_memcmp", "_memchr", "_strlen", "_strcmp", "_strncmp", "_strchr",
         "_strcpy", "_pthread_self", "_pthread_equal", "_pthread_mutex_lock", "_pthread_mutex_unlock",
-        "_pthread_mutex_trylock", "_pthread_getspecific", "_pthread_setspecific", "___error", "_objc_retain",
-        "_objc_release", "_objc_autoreleasePoolPush",
+        "_pthread_mutex_trylock", "_pthread_getspecific", "_pthread_setspecific", "___error",
+        "_objc_retain", "_objc_release", "_objc_alloc", "_objc_alloc_init",
+        "_objc_opt_new", "_objc_opt_self", "_objc_opt_class", "_objc_opt_respondsToSelector", "_objc_opt_isKindOfClass",
+        "_objc_autorelease", "_objc_autoreleaseReturnValue", "_objc_retainAutoreleasedReturnValue",
+        "_objc_autoreleasePoolPush", "_objc_autoreleasePoolPop",
         "_objc_initWeak", "_objc_storeWeak", "_objc_initWeakOrNil", "_objc_storeWeakOrNil",
         "_objc_loadWeakRetained", "_objc_loadWeak", "_objc_destroyWeak", "_objc_copyWeak", "_objc_moveWeak"}};
-    static constexpr RegistrationNames<27> integer_only_dispatch{{
+    static constexpr RegistrationNames<30> integer_only_dispatch{{
         "__Block_copy", "__Block_release", "__Block_object_assign", "__Block_object_dispose",
         "_dispatch_async", "_dispatch_async_f", "_dispatch_sync", "_dispatch_sync_f",
         "_dispatch_group_async", "_dispatch_group_async_f", "_dispatch_group_enter", "_dispatch_group_leave",
         "_dispatch_group_create", "_dispatch_group_wait", "_dispatch_group_notify", "_dispatch_group_notify_f",
-        "_dispatch_queue_create", "_dispatch_retain", "_dispatch_release", "_dispatch_suspend", "_dispatch_resume",
+        "_dispatch_queue_create", "_dispatch_get_global_queue", "_dispatch_apply", "_dispatch_apply_f",
+        "_dispatch_retain", "_dispatch_release", "_dispatch_suspend", "_dispatch_resume",
         "_dispatch_semaphore_signal", "_dispatch_semaphore_wait", "_dispatch_get_context", "_dispatch_set_context",
         "_dispatch_queue_get_label", "_dispatch_time"}};
     // (__tlv_bootstrap's slow path is libSystem's under an internal name.)

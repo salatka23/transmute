@@ -369,6 +369,8 @@ struct ObjcRuntime::Impl {
         std::vector<Address> destructors;
         bool permits_packing{}; // cached along with the class hierarchy
         std::uint64_t hooks_generation{};
+        // (generation << 3) | (permits_packing << 2) | (has_ctors << 1) | has_dtors
+        std::atomic<std::uint64_t> hooks_summary{0};
     };
     // Canonical protocol_t: first definition by name across images wins.
     struct ProtocolMethod {
@@ -548,6 +550,7 @@ struct ObjcRuntime::Impl {
         sel_class{}, sel_self{}, sel_new{}, sel_is_kind{}, sel_responds{},
         sel_construct{}, sel_destruct{}, sel_resolve_instance{}, sel_resolve_class{}, sel_forwarding_target{},
         sel_set_weakly_referenced{}, sel_allows_weak{}, sel_retain_weak{}, sel_is_deallocating{}, sel_try_retain{};
+    Address root_init{}, root_dealloc{};
     std::optional<Address> forward_handler;   // objc_setForwardHandler, including an explicit nil
     Address foundation_forward_handler{};
     Address message_forward{};   // _objc_msgForward: the dispatcher's slow path in mode 3
@@ -1554,11 +1557,18 @@ struct ObjcRuntime::Impl {
             for (const auto address : ancestors)
                 if (const auto entry = method(address, sel_destruct, true)) value.destructors.push_back(entry->implementation);
             value.hooks_generation = now;
+            value.hooks_summary.store(
+                (now << 3) | (value.permits_packing ? 4ULL : 0ULL) |
+                (!value.constructors.empty() ? 2ULL : 0ULL) | (!value.destructors.empty() ? 1ULL : 0ULL),
+                std::memory_order_release);
         }
     }
     struct InstanceIsa { bool packed{}, has_dtor{}; };
     InstanceIsa instance_isa(Class& value) {
         if (!packed_instances) return {};
+        const auto summary = value.hooks_summary.load(std::memory_order_acquire);
+        if ((summary >> 3) == generation.load(std::memory_order_acquire))
+            return {(summary & 4ULL) != 0, (summary & 1ULL) != 0};
         std::lock_guard lock(mutex);
         refresh_hooks(value);
         return {value.permits_packing, !value.destructors.empty()};
@@ -2784,6 +2794,11 @@ struct ObjcRuntime::Impl {
             }
         }
         if (const auto imp = class_imp(actual, sel)) {
+            if (sel == sel_dealloc && imp == root_dealloc) {
+                destruct(self, actual);
+                process.objects().dispose(self);
+                return;
+            }
             // The hook can dispatch -dealloc to another thread. Transfer
             // responsibility before the callback can publish its context.
             if (sel == sel_initiate_dealloc) process.objects().require(self)->custom_deallocation = true;
@@ -2857,7 +2872,10 @@ struct ObjcRuntime::Impl {
         return object;
     }
     void destruct(Address object, Address start = 0) {
-        for (const auto imp : hooks<false>(class_record(start ? start : object_class(object))))
+        auto& target = class_record(start ? start : object_class(object));
+        const auto summary = target.hooks_summary.load(std::memory_order_acquire);
+        if ((summary >> 3) == generation.load(std::memory_order_acquire) && !(summary & 1ULL)) return;
+        for (const auto imp : hooks<false>(target))
             static_cast<void>(invoke_imp(imp, {object, sel_destruct}));
     }
     void end_instance(Address object, bool dispose) {
@@ -2866,12 +2884,15 @@ struct ObjcRuntime::Impl {
         try {
             // A destructed, kept object is only freed. Its isa may now
             // name a zombie class with entirely different destructors.
-            if (!dispose || !objects.destructed(object)) destruct(object);
+            const bool already_destructed = record && record->destructed && !record->destroying;
+            if (!dispose || !already_destructed) destruct(object);
             if (dispose) objects.dispose(object);
             else objects.note_destructed(object);
         } catch (...) { objects.cancel_in_place(record); throw; }
     }
     bool construct(Class& value, Address object) {
+        const auto summary = value.hooks_summary.load(std::memory_order_acquire);
+        if ((summary >> 3) == generation.load(std::memory_order_acquire) && !(summary & 2ULL)) return true;
         for (const auto& ctor : hooks<true>(value)) {
             if (invoke_imp(ctor.implementation, {object, sel_construct})) continue;
             // A nil result leaves only the superclass portion constructed.
@@ -2936,13 +2957,25 @@ struct ObjcRuntime::Impl {
         if (!value.initialized.load(std::memory_order_acquire)) initialize(value.address);
         return &value;
     }
+    static bool fast_default_rr_class(void* ctx, std::uint64_t cls_address) noexcept {
+        const auto* self = static_cast<const Impl*>(ctx);
+        const auto* value = self->class_table.find(cls_address);
+        if (!value || value->protocol_marker || value->metaclass ||
+            !value->initialized.load(std::memory_order_acquire)) return false;
+        const auto known = value->default_rr.load(std::memory_order_acquire);
+        return (known >> 2) == self->generation.load(std::memory_order_acquire) && (known & 3) == 1;
+    }
     Address retain(Address object) {
+        if (!object || tagged(object)) return object;
+        if (process.objects().try_fast_retain(object, &fast_default_rr_class, this)) return object;
         auto* value = ownership_class(object);
         if (!value) return object;
         if (!value->metaclass && default_rr(*value)) return process.objects().retain(object);
         return invoke_imp(class_imp(value->address, sel_retain), {object, sel_retain});
     }
     void release(Address object) {
+        if (!object || tagged(object)) return;
+        if (process.objects().try_fast_release(object, &fast_default_rr_class, this)) return;
         auto* value = ownership_class(object);
         if (!value) return;
         if (!value->metaclass && default_rr(*value)) { process.objects().release(object); return; }
@@ -4970,7 +5003,7 @@ struct ObjcRuntime::Impl {
             const auto object = optimized_alloc(s.x[0], false);
             if (!object) { s.x[0] = 0; return; }
             const auto init = class_imp(object_class(object), sel_init);
-            s.x[0] = init ? invoke_imp(init, {object, sel_init}) : object;
+            s.x[0] = (init && init != root_init) ? invoke_imp(init, {object, sel_init}) : object;
         };
         function("_objc_alloc_init", alloc_init);
         const auto optimized = [this](auto& s, auto& m, std::string_view name, bool argument = false) {
@@ -6218,10 +6251,10 @@ struct ObjcRuntime::Impl {
         add_native(root, "new", [alloc_init](auto& s, auto& m) { alloc_init(s, m); }, true);
         // +[NSObject initialize] does nothing; subclasses reach it through [super initialize].
         add_native(root, "initialize", [](auto&, auto&) {}, true, "v@:");
-        add_native(root, "init", [](auto&, auto&) {}, false);
+        root_init = add_native(root, "init", [](auto&, auto&) {}, false);
         // As Apple's, the root dealloc disposes: the memory is freed (inside the destruction, once
         // the dealloc returns).
-        add_native(root, "dealloc", [this](auto& s, auto&) { destruct(s.x[0]); process.objects().dispose(s.x[0]); }, false, "v@:");
+        root_dealloc = add_native(root, "dealloc", [this](auto& s, auto&) { destruct(s.x[0]); process.objects().dispose(s.x[0]); }, false, "v@:");
         add_native(root, "self", [](auto&, auto&) {}, false);
         add_native(root, "self", [](auto&, auto&) {}, true);
         add_native(root, "class", [this](auto& s, auto&) { s.x[0] = object_class(s.x[0]); }, false, "#@:");

@@ -110,6 +110,13 @@ public:
     // NSObject to validate and adopt raw guest storage outside the shard lock.
     [[nodiscard]] bool retain_if_present(std::uint64_t address);
     [[nodiscard]] bool release_if_present(std::uint64_t address);
+    // Single-lock fast paths for default-RR Objective-C retain/release.
+    // `check` must be lock-free and reports whether `class_address` is a known,
+    // initialized, non-metaclass class using root retain/release. Returns false
+    // without side effects on any non-ordinary case so the caller can fall back.
+    using FastClassCheck = bool (*)(void*, std::uint64_t);
+    [[nodiscard]] bool try_fast_retain(std::uint64_t address, FastClassCheck check, void* context);
+    [[nodiscard]] bool try_fast_release(std::uint64_t address, FastClassCheck check, void* context);
     [[nodiscard]] std::uint64_t retain(std::uint64_t address);
     // retain unless the object is unknown or being destroyed (weak loads);
     // returns whether a reference was taken (always true for immortal objects).

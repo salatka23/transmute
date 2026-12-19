@@ -1019,6 +1019,71 @@ void test_runtime_class_ivar_sliding() {
     }
 }
 
+void test_fast_retain_release_and_hooks() {
+    Fixture f;
+    const auto root = f.runtime.find_class("NSObject");
+    const auto cls = f.call("_objc_allocateClassPair", {root, f.string("FastRRProbe"), 0});
+    f.call("_objc_registerClassPair", {cls});
+    // Exercise fast-path retain/release across the packed-isa spill boundary (rc > 255)
+    // and final deallocation through root_dealloc.
+    const auto obj = f.call("_objc_alloc_init", {cls});
+    require(obj != 0, "objc_alloc_init on FastRRProbe");
+    for (int i = 0; i < 300; ++i) require(f.call("_objc_retain", {obj}) == obj, "fast retain");
+    require(f.call("_objc_msgSend", {obj, f.runtime.selector("retainCount")}) == 301, "retainCount past spill");
+    for (int i = 0; i < 300; ++i) f.call("_objc_release", {obj});
+    require(f.call("_objc_msgSend", {obj, f.runtime.selector("retainCount")}) == 1, "retainCount back to 1");
+    f.call("_objc_release", {obj});
+    require(f.process.objects().find(obj) == nullptr, "FastRRProbe deallocated cleanly");
+
+    // Verify fast-path rejects a guest-corrupted raw isa and falls back to object_class diagnostics.
+    const auto alt = f.call("_objc_allocateClassPair", {root, f.string("FastRRAlt"), 0});
+    f.call("_objc_registerClassPair", {alt});
+    const auto raw = f.call("_objc_alloc_init", {cls});
+    const auto orig_word = f.engine.read64(raw);
+    f.engine.write64(raw, alt); // invalid raw isa overwrite on runtime class
+    bool threw_invalid_isa = false;
+    try { static_cast<void>(f.call("_objc_retain", {raw})); }
+    catch (const std::exception&) { threw_invalid_isa = true; }
+    require(threw_invalid_isa, "fast retain must not bypass raw isa validation");
+    require(f.engine.read64(raw) == alt, "failed fast retain must not modify guest isa");
+    f.engine.write64(raw, orig_word);
+    require(f.call("_objc_msgSend", {raw, f.runtime.selector("retainCount")}) == 1, "retainCount unchanged after failed fast retain");
+    f.call("_objc_release", {raw});
+    require(f.process.objects().find(raw) == nullptr, "raw-isa object deallocated cleanly after restore");
+
+    // Verify custom-RR subclass bypasses fast path and invokes custom retain/release IMPs.
+    unsigned custom_retains = 0, custom_releases = 0;
+    const auto custom_ret_imp = f.process.install_function("___test_custom_rr_retain",
+        [&custom_retains](auto& s, auto&) { ++custom_retains; }, "/usr/lib/libobjc.A.dylib");
+    const auto custom_rel_imp = f.process.install_function("___test_custom_rr_release",
+        [&custom_releases](auto&, auto&) { ++custom_releases; }, "/usr/lib/libobjc.A.dylib");
+    const auto custom_cls = f.call("_objc_allocateClassPair", {root, f.string("FastRRCustom"), 0});
+    f.call("_objc_registerClassPair", {custom_cls});
+    require(f.call("_class_addMethod", {custom_cls, f.runtime.selector("retain"), custom_ret_imp, f.string("@@:")}) == 1 &&
+            f.call("_class_addMethod", {custom_cls, f.runtime.selector("release"), custom_rel_imp, f.string("v@:")}) == 1,
+            "install custom retain/release");
+    const auto custom_obj = f.call("_objc_alloc_init", {custom_cls});
+    require(f.call("_objc_retain", {custom_obj}) == custom_obj && custom_retains == 1, "custom retain invoked");
+    f.call("_objc_release", {custom_obj});
+    require(custom_releases == 1, "custom release invoked");
+    f.process.objects().dispose(custom_obj);
+
+    // Verify hooks_summary invalidates when .cxx_destruct is added after initial alloc.
+    unsigned dtor_calls = 0;
+    const auto dtor_imp = f.process.install_function("___test_fast_rr_dtor",
+        [&dtor_calls](auto&, auto&) { ++dtor_calls; }, "/usr/lib/libobjc.A.dylib");
+    const auto hooked = f.call("_objc_allocateClassPair", {root, f.string("FastRRHooked"), 0});
+    f.call("_objc_registerClassPair", {hooked});
+    const auto before = f.call("_objc_alloc_init", {hooked});
+    f.call("_objc_release", {before});
+    require(dtor_calls == 0, "no dtor before adding .cxx_destruct");
+    require(f.call("_class_addMethod", {hooked, f.runtime.selector(".cxx_destruct"), dtor_imp, f.string("v@:")}) == 1,
+            "add .cxx_destruct dynamically");
+    const auto after = f.call("_objc_alloc_init", {hooked});
+    f.call("_objc_release", {after});
+    require(dtor_calls == 1, "dynamically added .cxx_destruct must run after hooks_summary invalidation");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc > 2 && std::string_view(argv[1]) == "--encoding") {
@@ -1044,6 +1109,7 @@ int main(int argc, char** argv) {
         if (!bench_only) test_hook_chains();
         if (!bench_only) test_retain_during_dealloc();
         if (!bench_only) test_runtime_class_ivar_sliding();
+        if (!bench_only) test_fast_retain_release_and_hooks();
         for (const bool cached : {true, false}) benchmark(cached);
         std::cout << "Alchemy GUI objc runtime tests passed\n";
         return 0;

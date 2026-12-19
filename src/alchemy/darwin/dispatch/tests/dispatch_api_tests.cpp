@@ -571,6 +571,25 @@ void test_io(Fixture& f) {
     std::filesystem::remove_all(directory, ignored);
 }
 
+void test_rapid_async_handoff(Fixture& f) {
+    static std::atomic<int> count{0};
+    count.store(0);
+    const auto fn = f.process.install_function("_dispatch_api_rapid_fn", [](CpuState& s, GuestMemory&) {
+        count.fetch_add(1, std::memory_order_relaxed);
+        s.x[0] = 0;
+    });
+    const auto global = f.libsystem("_dispatch_get_global_queue", {0, 0});
+    const auto serial = f.libsystem("_dispatch_queue_create", {f.c_string("rapid.serial"), 0});
+    constexpr int kItems = 1000;
+    for (int i = 0; i < kItems; ++i) {
+        f.libsystem("_dispatch_async_f", {global, static_cast<std::uint64_t>(i), fn});
+        f.libsystem("_dispatch_async_f", {serial, static_cast<std::uint64_t>(i), fn});
+    }
+    eventually([] { return count.load(std::memory_order_relaxed) == kItems * 2; },
+               "rapid async handoff completes all items without lost wakeups");
+    f.libsystem("_dispatch_release", {serial});
+}
+
 } // namespace
 
 int main() {
@@ -593,6 +612,7 @@ int main() {
         stage("finalizers"); test_finalizers(fixture);
         stage("signal sources"); test_signal_sources(fixture);
         stage("io"); test_io(fixture);
+        stage("rapid async handoff"); test_rapid_async_handoff(fixture);
         std::cout << "Alchemy dispatch API tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

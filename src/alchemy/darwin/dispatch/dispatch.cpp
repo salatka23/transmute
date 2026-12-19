@@ -32,6 +32,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#endif
+
 
 namespace alchemy {
 namespace {
@@ -411,7 +415,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     std::deque<Task> tasks;
     unsigned waiting_workers{};
     unsigned notified_workers{};
+    unsigned spinning_workers{};
     unsigned live_workers{};
+    std::atomic<std::size_t> pending_tasks{0};
     std::uint64_t next_task{1};
     std::condition_variable pool_changed;
     // One timer guest thread serves dispatch_after and timer sources.
@@ -780,6 +786,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         const auto found = std::find_if(tasks.begin(), tasks.end(), [id](const Task& task) { return task.id == id; });
         if (found == tasks.end()) return false;
         tasks.erase(found);
+        pending_tasks.store(tasks.size(), std::memory_order_release);
         return true;
     }
     // A private target can raise the priority of a queue. Global targets have
@@ -823,10 +830,12 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 while (pos != tasks.end() && pos->priority >= priority) ++pos;
                 tasks.insert(pos, Task{id, priority, std::move(run)});
             }
-            spawn_worker = tasks.size() > waiting_workers && live_workers < max_pool_workers;
+            pending_tasks.store(tasks.size(), std::memory_order_release);
+            const auto available_workers = waiting_workers + spinning_workers;
+            spawn_worker = tasks.size() > available_workers && live_workers < max_pool_workers;
             if (spawn_worker) {
                 ++live_workers;
-            } else if (waiting_workers > notified_workers) {
+            } else if (tasks.size() > spinning_workers && waiting_workers > notified_workers) {
                 ++notified_workers;
                 notify_worker = true;
             }
@@ -849,7 +858,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 std::lock_guard lock(pool_mutex);
                 --live_workers;
                 has_other = live_workers > 0;
-                if (has_other && waiting_workers > notified_workers) {
+                if (has_other && tasks.size() > spinning_workers && waiting_workers > notified_workers) {
                     ++notified_workers;
                     notify_other = true;
                 }
@@ -874,10 +883,13 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 if (self.live_workers) --self.live_workers;
             }
         } leave{*this, lock};
+        bool ran_task = false;
         for (;;) {
             if (!tasks.empty()) {
+                ran_task = true;
                 auto task = std::move(tasks.front());
                 tasks.pop_front();
+                pending_tasks.store(tasks.size(), std::memory_order_release);
                 lock.unlock();
                 const bool bg = task.priority.first == 0x09U;   // QOS_CLASS_BACKGROUND
                 bool lowered{};
@@ -902,6 +914,27 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 continue;
             }
             if (exiting()) return;
+            // Adaptive micro-park: a worker that just completed a task briefly
+            // polls for a follow-up item (~3-6 us, at most 2 workers at once)
+            // before sleeping on the CV, eliminating kernel wake storms under
+            // bursty dispatch_async while consuming 0% CPU when idle.
+            if (ran_task && spinning_workers < 2) {
+                ++spinning_workers;
+                lock.unlock();
+                for (unsigned spin = 0; spin < 256; ++spin) {
+                    if (pending_tasks.load(std::memory_order_acquire) != 0 || exiting()) break;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+                    __builtin_ia32_pause();
+#endif
+                }
+                lock.lock();
+                --spinning_workers;
+                ran_task = false;
+                if (!tasks.empty()) continue;
+                if (exiting()) return;
+            }
             ++waiting_workers;
             const auto until = std::chrono::steady_clock::now() + idle_period;
             while (tasks.empty() && !exiting() && std::chrono::steady_clock::now() < until) {
@@ -1249,7 +1282,9 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         Dispatch& impl;
         std::uint64_t address;
         bool held;
-        int uncaught = std::uncaught_exceptions();
+        int uncaught;
+        QueuePin(Dispatch& dispatch, std::uint64_t addr, bool hold)
+            : impl(dispatch), address(addr), held(hold), uncaught(hold ? std::uncaught_exceptions() : 0) {}
         ~QueuePin() noexcept(false) {
             if (!held) return;
             try { impl.reference(address, false); }
@@ -2191,8 +2226,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             }
             entered.reset();
             std::lock_guard lock(state->gate);
-            --state->running;
-            state->done.notify_all();
+            if (--state->running == 0) state->done.notify_all();
         };
         for (std::uint64_t index = 0; index < helpers; ++index) static_cast<void>(start_task(run, priority));
         run();

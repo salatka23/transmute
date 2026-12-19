@@ -65,6 +65,34 @@ bool accessible(const transmute::GuestMemory& memory, std::uint64_t address, std
     }
     return true;
 }
+bool read_checked(const transmute::GuestMemory& memory, std::uint64_t address, std::span<std::uint8_t> out) {
+    if (!address || out.size() > UINT64_MAX - address) return false;
+    try {
+        memory.read_bytes(address, out);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+std::uint32_t load_le32(const std::uint8_t* p) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        std::uint32_t v{};
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    } else {
+        return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+               (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+    }
+}
+std::uint64_t load_le64(const std::uint8_t* p) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        std::uint64_t v{};
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    } else {
+        return static_cast<std::uint64_t>(load_le32(p)) | (static_cast<std::uint64_t>(load_le32(p + 4)) << 32);
+    }
+}
 void validate(const transmute::GuestMemory& memory, std::uint64_t address, std::uint64_t size, bool writable) {
     if (!accessible(memory, address, size, writable)) throw ExtraError{efault};
 }
@@ -449,6 +477,8 @@ struct State : std::enable_shared_from_this<State> {
     }
     mutable std::atomic<std::uint64_t> malloc_symbol{0};
     mutable std::atomic<std::uint64_t> free_symbol{0};
+    mutable std::atomic<std::uint64_t> objc_retain_symbol{0};
+    mutable std::atomic<std::uint64_t> objc_release_symbol{0};
     std::uint64_t cached_system_symbol(std::atomic<std::uint64_t>& slot, std::string_view name) const {
         if (const auto addr = slot.load(std::memory_order_acquire)) return addr;
         const auto addr = symbol(name);
@@ -507,11 +537,25 @@ struct State : std::enable_shared_from_this<State> {
     void retain_object(std::uint64_t object) {
         // libobjc installs objc_retain/objc_release as the Blocks object hooks.
         if (!object) return;
-        if (const auto retain = find(objc_library, "_objc_retain")) static_cast<void>(invoke(*retain, {object}));
+        auto addr = objc_retain_symbol.load(std::memory_order_acquire);
+        if (!addr) {
+            if (const auto retain = find(objc_library, "_objc_retain")) {
+                addr = *retain;
+                objc_retain_symbol.store(addr, std::memory_order_release);
+            } else return;
+        }
+        static_cast<void>(invoke(addr, {object}));
     }
     void release_object(std::uint64_t object) {
         if (!object) return;
-        if (const auto release = find(objc_library, "_objc_release")) static_cast<void>(invoke(*release, {object}));
+        auto addr = objc_release_symbol.load(std::memory_order_acquire);
+        if (!addr) {
+            if (const auto release = find(objc_library, "_objc_release")) {
+                addr = *release;
+                objc_release_symbol.store(addr, std::memory_order_release);
+            } else return;
+        }
+        static_cast<void>(invoke(addr, {object}));
     }
     // Guest helpers, libobjc and malloc zones can all reenter the Blocks runtime.
     // Keep storage live until they are done and propagate the first failure.
@@ -557,8 +601,9 @@ struct State : std::enable_shared_from_this<State> {
     }
     std::uint64_t block_copy(transmute::GuestMemory& m, std::uint64_t block) {
         if (!block) return 0;
-        if (!accessible(m, block, 32, false)) throw std::runtime_error("_Block_copy received an invalid block");
-        std::uint32_t flags = m.read32(block + 8);
+        std::array<std::uint8_t, 32> header{};
+        if (!read_checked(m, block, header)) throw std::runtime_error("_Block_copy received an invalid block");
+        std::uint32_t flags = load_le32(header.data() + 8);
         if (flags & is_global) {
             if (context.has_bundles) {
                 std::lock_guard lock(block_mutex);
@@ -577,10 +622,12 @@ struct State : std::enable_shared_from_this<State> {
             m.write32(block + 8, increment(flags));
             return block;
         }
-        const auto descriptor = m.read64(block + 24);
-        if (!accessible(m, descriptor, (flags & has_copy_dispose) ? 32 : 16, false))
+        const auto descriptor = load_le64(header.data() + 24);
+        std::array<std::uint8_t, 32> desc{};
+        const std::size_t desc_bytes = (flags & has_copy_dispose) ? 32 : 16;
+        if (!read_checked(m, descriptor, std::span(desc.data(), desc_bytes)))
             throw std::runtime_error("_Block_copy received a block with an invalid descriptor");
-        const auto size = m.read64(descriptor + 8);
+        const auto size = load_le64(desc.data() + 8);
         if (size < 32 || size > string_limit) throw std::runtime_error("_Block_copy received an invalid block size");
         // Give promoted blocks ordinary heap ownership. A separate mapping per
         // small capture exhausts host mapping limits when many IMPs stay live.
@@ -598,15 +645,16 @@ struct State : std::enable_shared_from_this<State> {
             }
             if (flags & has_copy_dispose) {
                 helper_started = true;
-                static_cast<void>(invoke(m.read64(descriptor + 16), {copy, block}));
+                static_cast<void>(invoke(load_le64(desc.data() + 16), {copy, block}));
             }
         } catch (...) { finish_block(m, copy, helper_started ? heap_flags : 0, false, tracked, std::current_exception()); }
         return copy;
     }
     void block_release(transmute::GuestMemory& m, std::uint64_t block) {
         if (!block) return;
-        if (!accessible(m, block, 32, false)) throw std::runtime_error("_Block_release received an invalid block");
-        std::uint32_t flags = m.read32(block + 8);
+        std::array<std::uint8_t, 32> header{};
+        if (!read_checked(m, block, header)) throw std::runtime_error("_Block_release received an invalid block");
+        std::uint32_t flags = load_le32(header.data() + 8);
         if ((flags & is_global) || !(flags & needs_free)) return;
         bool weak{}, tracked{};
         {
@@ -912,8 +960,9 @@ void install_blocks(const std::shared_ptr<State>& state) {
         }, 0);
     for (const auto* name : {"__Block_size", "_Block_size"})
         install(state, name, [](auto& s, auto& m) -> std::uint64_t {
-            if (!s.x[0] || !accessible(m, s.x[0], 32, false)) throw std::runtime_error("Block_size received an invalid block");
-            return m.read64(m.read64(s.x[0] + 24) + 8);
+            std::array<std::uint8_t, 32> header{};
+            if (!read_checked(m, s.x[0], header)) throw std::runtime_error("Block_size received an invalid block");
+            return m.read64(load_le64(header.data() + 24) + 8);
         }, 0);
     // bool _Block_tryRetain(block): a heap block that is not being deallocated gains a reference.
     install(state, "__Block_tryRetain", [state](auto& s, auto& m) -> std::uint64_t {
@@ -979,8 +1028,9 @@ void install_blocks(const std::shared_ptr<State>& state) {
         return std::uint64_t{0};
     });
     install(state, "__Block_isDeallocating", [](auto& s, auto& m) {
-        if (!accessible(m, s.x[0], 32, false)) throw std::runtime_error("_Block_isDeallocating received an invalid block");
-        return static_cast<std::uint64_t>((m.read32(s.x[0] + 8) & State::deallocating) != 0);
+        std::array<std::uint8_t, 32> header{};
+        if (!read_checked(m, s.x[0], header)) throw std::runtime_error("_Block_isDeallocating received an invalid block");
+        return static_cast<std::uint64_t>((load_le32(header.data() + 8) & State::deallocating) != 0);
     });
 }
 

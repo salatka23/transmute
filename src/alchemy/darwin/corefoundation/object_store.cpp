@@ -298,6 +298,86 @@ bool ObjectStore::retain_if_present(std::uint64_t address) {
     return true;
 }
 
+bool ObjectStore::try_fast_retain(std::uint64_t address, FastClassCheck check, void* context) {
+    if (address == 0) return true;
+    if ((address >> 63) && immediate_) return false;
+    auto& part = shard(address);
+    std::lock_guard lock(part.mutex);
+    const auto found = part.objects.find(address);
+    if (found == part.objects.end()) return false;
+    auto& record = *found->second;
+    if (record.immortal || record.forward_retain || record.destroying) return false;
+    const auto count = record.references.load(std::memory_order_relaxed);
+    if (count == 0 || count == std::numeric_limits<std::uint64_t>::max()) return false;
+    const auto rec_class = record.class_address.load(std::memory_order_relaxed);
+    if (!check(context, rec_class)) return false;
+    const auto next_count = count + 1;
+    if (record.kind == ObjectKind::instance) {
+        if (const auto old_word = record.packed_word) {
+            const auto spilled = count - (old_word >> objc_isa::rc_shift);
+            const auto new_word = objc_isa::with_count(old_word, next_count, spilled);
+            if (new_word != old_word) {
+                if (!write_isa(address, new_word, old_word)) return false;
+                record.packed_word = new_word;
+            } else if (load_isa(address) != old_word) {
+                return false;
+            }
+        } else if (objc_isa::decode(load_isa(address)) != rec_class) {
+            return false;
+        }
+    }
+    record.references.store(next_count, std::memory_order_relaxed);
+    perf::add(perf::objc_store_lookups);
+    return true;
+}
+
+bool ObjectStore::try_fast_release(std::uint64_t address, FastClassCheck check, void* context) {
+    if (address == 0) return true;
+    if ((address >> 63) && immediate_) return false;
+    std::shared_ptr<ObjectRecord> record;
+    {
+        auto& part = shard(address);
+        std::lock_guard lock(part.mutex);
+        const auto found = part.objects.find(address);
+        if (found == part.objects.end()) return false;
+        auto& current = *found->second;
+        if (current.immortal || current.forward_release || current.destroying) return false;
+        const auto count = current.references.load(std::memory_order_relaxed);
+        if (count == 0) return false;
+        const auto rec_class = current.class_address.load(std::memory_order_relaxed);
+        if (!check(context, rec_class)) return false;
+        const auto remaining = count - 1;
+        if (current.kind == ObjectKind::instance) {
+            if (const auto old_word = current.packed_word) {
+                const auto spilled = count - (old_word >> objc_isa::rc_shift);
+                const auto new_word = objc_isa::with_count(old_word, remaining, spilled);
+                if (new_word != old_word) {
+                    if (!write_isa(address, new_word, old_word)) return false;
+                    current.packed_word = new_word;
+                } else if (load_isa(address) != old_word) {
+                    return false;
+                }
+            } else if (objc_isa::decode(load_isa(address)) != rec_class) {
+                return false;
+            }
+        }
+        current.references.store(remaining, std::memory_order_relaxed);
+        perf::add(perf::objc_store_lookups);
+        if (remaining) return true;
+        current.destroying = true;
+        record = found->second;
+    }
+    try { if (record->destroy) record->destroy(address); }
+    catch (...) { finish(record); throw; }
+    if (record->custom_deallocation) return true;
+    if (record->destructed && !record->disposed) {
+        record->destroying = false;
+        return true;
+    }
+    finish(record);
+    return true;
+}
+
 bool ObjectStore::try_retain(std::uint64_t address) {
     if (address == 0) return false;
     if ((address >> 63) && immediate_ && immediate_(address, nullptr)) return true;

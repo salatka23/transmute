@@ -2094,10 +2094,10 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
                     std::uint64_t sp, pc;
                     std::uint32_t nzcv;
                 };
-                SavedInt saved_int{};
-                CpuState saved_full{};
+                SavedInt saved_int;
+                std::optional<CpuState> saved_full;
                 if (vectors) {
-                    saved_full = state_;
+                    saved_full.emplace(state_);
                 } else {
                     saved_int = {state_.x, state_.sp, state_.pc, state_.nzcv};
                 }
@@ -2105,7 +2105,7 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
                 const ScopeExit restore{[&]() noexcept {
                     --ctx.nesting;
                     if (vectors) {
-                        state_ = saved_full;
+                        state_ = *saved_full;
                     } else {
                         state_.x = saved_int.x;
                         state_.sp = saved_int.sp;
