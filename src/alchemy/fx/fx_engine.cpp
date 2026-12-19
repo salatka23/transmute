@@ -3466,6 +3466,33 @@ void FxEngine::map_section_pages(std::uint64_t base, std::uint64_t size, void* s
     }
 }
 
+bool FxEngine::unmap_shared_pages(std::uint64_t base, std::uint64_t size) {
+    if (!base || size == 0 || base + size < base) return false;
+    std::unique_lock lock(shared_->memory_lock);
+    const std::uint64_t end = base + size;
+    std::vector<Region> removed;
+    for (std::uint64_t at = base; at < end;) {
+        const auto found = shared_->regions.find(at);
+        if (found == shared_->regions.end()) return false;
+        const Region& r = found->second;
+        if (!r.shared || r.stack || r.executable || r.size == 0 || at + r.size > end) return false;
+        removed.push_back(r);
+        at += r.size;
+    }
+    if (removed.empty()) return false;
+    shared_->forget_unloadable_images(base, end);
+    for (const auto& r : removed) shared_->regions.erase(r.base);
+    auto watch = shared_->detach_watch(base, end);
+    try {
+        fx::unmap_shared_guest_memory(base, size);
+    } catch (...) {
+        for (const auto& r : removed) shared_->regions.emplace(r.base, r);
+        shared_->attach_watch(std::move(watch));
+        throw;
+    }
+    return true;
+}
+
 void* FxEngine::duplicate_section(std::uint64_t address, std::uint64_t& offset, std::uint64_t& size,
                                   bool& writable) const {
     return fx::duplicate_shared_guest_section(address, &offset, &size, &writable);

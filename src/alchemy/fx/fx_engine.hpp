@@ -77,6 +77,9 @@ public:
     // handle behind shared memory at `address` (cross_process_memory.hpp).
     void map_section_pages(std::uint64_t base, std::uint64_t size, void* section, std::uint64_t offset,
                            std::uint64_t granule, bool writable_section, bool readable, bool writable);
+    // Batch-unmap a contiguous range of shared (non-stack, non-executable) regions in one
+    // fx::unmap_shared_guest_memory call. Returns false if any part is not a shared region.
+    bool unmap_shared_pages(std::uint64_t base, std::uint64_t size);
     void* duplicate_section(std::uint64_t address, std::uint64_t& offset, std::uint64_t& size, bool& writable) const;
     [[nodiscard]] std::optional<RegionInfo> region_from(std::uint64_t address) const;
     // Bytes of [address, address + size) the host has committed: Darwin's

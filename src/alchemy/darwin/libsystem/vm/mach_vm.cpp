@@ -290,11 +290,7 @@ struct MachVm : std::enable_shared_from_this<MachVm> {
         } else if (replace) {
             for (auto at = begin; at < begin + extent; at += page_size)
                 if (!pages.contains(at) && !engine.is_range_available(at, page_size)) return no_space;
-            for (auto at = begin; at < begin + extent; at += page_size) {
-                if (!pages.contains(at)) continue;
-                engine.unmap_memory(at);
-                pages.erase(at);
-            }
+            unmap_mach_pages(engine, begin, begin + extent);
             forget_purgeable(begin, begin + extent);
         } else if (!engine.is_range_available(begin, extent)) return no_space;
         try {
@@ -329,14 +325,28 @@ struct MachVm : std::enable_shared_from_this<MachVm> {
             if (!mmapped.empty() && mmapped.back().second == address) mmapped.back().second += page_size;
             else mmapped.emplace_back(address, address + page_size);
         }
-        for (auto address = begin; address < end; address += page_size) {
-            if (!pages.contains(address)) continue;
-            process.calling_engine().unmap_memory(address);
-            pages.erase(address);
-        }
+        unmap_mach_pages(process.calling_engine(), begin, end);
         for (const auto& [from, to] : mmapped) space->unmap(from, to - from);
         forget_purgeable(begin, end);
         return success;
+    }
+
+    template <class Engine>
+    void unmap_mach_pages(Engine& engine, std::uint64_t begin, std::uint64_t end) {   // metadata held
+        for (auto at = begin; at < end;) {
+            if (!pages.contains(at)) { at += page_size; continue; }
+            auto run_end = at + page_size;
+            while (run_end < end && pages.contains(run_end)) run_end += page_size;
+            bool batched = false;
+            if constexpr (requires { engine.unmap_shared_pages(at, run_end - at); }) {
+                if (run_end - at > page_size) batched = engine.unmap_shared_pages(at, run_end - at);
+            }
+            if (!batched) {
+                for (auto p = at; p < run_end; p += page_size) engine.unmap_memory(p);
+            }
+            for (auto p = at; p < run_end; p += page_size) pages.erase(p);
+            at = run_end;
+        }
     }
 
     void forget_purgeable(std::uint64_t begin, std::uint64_t end) {   // metadata held

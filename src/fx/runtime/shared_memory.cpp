@@ -64,7 +64,9 @@ struct Section {
     bool copy_on_write{};               // a read-only file viewed copy-on-write (Mach-O segments)
     bool whole_section_view{};          // map_section_guest_memory without a partial page or inaccessible tail
     bool aliased{};                     // true while tracked in State::aliased_sections (alias_guest_memory)
+    bool alias_dirty{};                 // true when cached_alias_ranges needs recomputation
     std::vector<std::uint64_t> views;   // bases of the views mapping it
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> cached_alias_ranges;
     ~Section() { vm::close_section(handle); }
 };
 
@@ -116,45 +118,65 @@ void publish_alias_ranges(State& s) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     std::vector<Span> spans;
     std::vector<bool> overlaps;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> section_ranges;
     for (auto it = s.aliased_sections.begin(); it != s.aliased_sections.end();) {
         Section* const section = *it;
         if (section->views.size() <= 1) {
             section->aliased = false;
+            section->alias_dirty = false;
+            section->cached_alias_ranges.clear();
             it = s.aliased_sections.erase(it);
             continue;
         }
-        spans.clear();
-        spans.reserve(section->views.size());
-        for (const std::uint64_t base : section->views) {
-            const View& v = s.views.at(base);
-            spans.push_back({v.offset, v.offset + v.size, base, v.size});
-        }
-        std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
-            return a.offset < b.offset || (a.offset == b.offset && a.end < b.end);
-        });
-        overlaps.assign(spans.size(), false);
-        std::uint64_t max_end = 0;
-        std::size_t max_idx = 0;
-        bool any_overlap = false;
-        for (std::size_t i = 0; i < spans.size(); ++i) {
-            if (i > 0 && spans[i].offset < max_end) {
-                overlaps[i] = true;
-                overlaps[max_idx] = true;
-                any_overlap = true;
+        if (section->alias_dirty) {
+            spans.clear();
+            spans.reserve(section->views.size());
+            for (const std::uint64_t base : section->views) {
+                const View& v = s.views.at(base);
+                spans.push_back({v.offset, v.offset + v.size, base, v.size});
             }
-            if (i == 0 || spans[i].end > max_end) {
-                max_end = spans[i].end;
-                max_idx = i;
+            std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+                return a.offset < b.offset || (a.offset == b.offset && a.end < b.end);
+            });
+            overlaps.assign(spans.size(), false);
+            std::uint64_t max_end = 0;
+            std::size_t max_idx = 0;
+            bool any_overlap = false;
+            for (std::size_t i = 0; i < spans.size(); ++i) {
+                if (i > 0 && spans[i].offset < max_end) {
+                    overlaps[i] = true;
+                    overlaps[max_idx] = true;
+                    any_overlap = true;
+                }
+                if (i == 0 || spans[i].end > max_end) {
+                    max_end = spans[i].end;
+                    max_idx = i;
+                }
             }
+            if (!any_overlap) {
+                section->aliased = false;
+                section->alias_dirty = false;
+                section->cached_alias_ranges.clear();
+                it = s.aliased_sections.erase(it);
+                continue;
+            }
+            section_ranges.clear();
+            for (std::size_t i = 0; i < spans.size(); ++i) {
+                if (overlaps[i]) section_ranges.emplace_back(spans[i].base, spans[i].base + spans[i].size);
+            }
+            std::sort(section_ranges.begin(), section_ranges.end());
+            section->cached_alias_ranges.clear();
+            for (const auto& r : section_ranges) {
+                if (r.first >= r.second) continue;
+                if (!section->cached_alias_ranges.empty() && r.first <= section->cached_alias_ranges.back().second) {
+                    section->cached_alias_ranges.back().second = std::max(section->cached_alias_ranges.back().second, r.second);
+                } else {
+                    section->cached_alias_ranges.push_back(r);
+                }
+            }
+            section->alias_dirty = false;
         }
-        if (!any_overlap) {
-            section->aliased = false;
-            it = s.aliased_sections.erase(it);
-            continue;
-        }
-        for (std::size_t i = 0; i < spans.size(); ++i) {
-            if (overlaps[i]) ranges.emplace_back(spans[i].base, spans[i].base + spans[i].size);
-        }
+        ranges.insert(ranges.end(), section->cached_alias_ranges.begin(), section->cached_alias_ranges.end());
         ++it;
     }
     std::sort(ranges.begin(), ranges.end());
@@ -319,7 +341,54 @@ void coalesce(State& s, std::uint64_t begin) {
     }
 }
 
-bool unmap_view(State& s, std::map<std::uint64_t, View>::iterator it) {
+// Coalesces every maximal run of adjacent placeholders belonging to the same
+// reservation touching [begin, end), releasing any reservation that becomes
+// one whole placeholder again. Avoids O(N) coalesce syscalls on batch unmap.
+void coalesce_range(State& s, std::uint64_t begin, std::uint64_t end) {
+    auto it = s.placeholders.lower_bound(begin);
+    if (it != s.placeholders.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second.end >= begin) it = prev;
+    }
+    while (it != s.placeholders.end() && it->first < end) {
+        const std::uint64_t reservation = it->second.reservation;
+        std::uint64_t first = it->first;
+        std::uint64_t last = it->second.end;
+        std::size_t count = 1;
+        // Extend left to include an adjacent placeholder of the same reservation.
+        while (it != s.placeholders.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second.end != first || prev->second.reservation != reservation) break;
+            first = prev->first;
+            it = prev;
+            ++count;
+        }
+        // Extend right across all contiguous placeholders of the same reservation.
+        auto next = std::next(it);
+        while (next != s.placeholders.end() && next->first == last && next->second.reservation == reservation) {
+            last = next->second.end;
+            ++next;
+            ++count;
+        }
+        if (count > 1) {
+            if (vm::coalesce_placeholders(host(first), static_cast<std::size_t>(last - first))) {
+                s.placeholders.erase(it, next);
+                it = s.placeholders.emplace(first, Piece{last, reservation}).first;
+            }
+        }
+        const auto r = s.reservations.find(reservation);
+        if (r != s.reservations.end() && first == r->first && last == r->first + r->second && !s.owned.count(r->first)) {
+            if (vm::release(host(first))) {
+                it = s.placeholders.erase(it);
+                s.reservations.erase(r);
+                continue;
+            }
+        }
+        it = next;
+    }
+}
+
+bool unmap_view(State& s, std::map<std::uint64_t, View>::iterator it, bool defer_coalesce = false) {
     const std::uint64_t begin = it->first, end = begin + it->second.size;
     if (!vm::unmap_view_to_placeholder(host(begin))) fail("cannot unmap a view", begin);
     Section* const section = it->second.section.get();
@@ -329,13 +398,19 @@ bool unmap_view(State& s, std::map<std::uint64_t, View>::iterator it) {
         views.pop_back();
     }
     const bool was_aliased = section->aliased;
-    if (was_aliased && views.size() <= 1) {
-        section->aliased = false;
-        s.aliased_sections.erase(section);
+    if (was_aliased) {
+        if (views.size() <= 1) {
+            section->aliased = false;
+            section->alias_dirty = false;
+            section->cached_alias_ranges.clear();
+            s.aliased_sections.erase(section);
+        } else {
+            section->alias_dirty = true;
+        }
     }
     s.placeholders.emplace(begin, Piece{end, it->second.reservation});
     s.views.erase(it);
-    coalesce(s, begin);
+    if (!defer_coalesce) coalesce(s, begin);
     return was_aliased;
 }
 
@@ -518,7 +593,8 @@ void alias_guest_memory(std::uint64_t destination, std::uint64_t source, std::ui
             const std::uint64_t first = std::min(replaced.front(), destination);
             if (first < destination || s.views.at(replaced.back()).size + replaced.back() > destination + size)
                 rt::fail("alias destination splits a shared-memory view", first);
-            for (const std::uint64_t b : replaced) publish.dirty |= rt::unmap_view(s, s.views.find(b));
+            for (const std::uint64_t b : replaced) publish.dirty |= rt::unmap_view(s, s.views.find(b), true);
+            rt::coalesce_range(s, destination, destination + size);
         }
         rt::reserve(s, destination, destination + size);
         for (const Part& part : parts) {
@@ -530,6 +606,7 @@ void alias_guest_memory(std::uint64_t destination, std::uint64_t source, std::ui
                         part.section->aliased = true;
                         s.aliased_sections.insert(part.section.get());
                     }
+                    part.section->alias_dirty = true;
                     publish.dirty = true;
                 }
             }
@@ -809,6 +886,8 @@ void unmap_shared_guest_range(std::uint64_t base, std::uint64_t size) {
             }
             if (was_aliased && views.size() <= 1) {
                 section->aliased = false;
+                section->alias_dirty = false;
+                section->cached_alias_ranges.clear();
                 s.aliased_sections.erase(section);
             }
             s.views.erase(found);
@@ -838,6 +917,7 @@ void unmap_shared_guest_range(std::uint64_t base, std::uint64_t size) {
                     section->aliased = true;
                     s.aliased_sections.insert(section);
                 }
+                if (section->aliased) section->alias_dirty = true;
                 publish.dirty = true;
             }
             rt::coalesce(s, cut_begin);
@@ -853,8 +933,11 @@ void unmap_shared_guest_memory(std::uint64_t base, std::uint64_t size) {
         rt::State& s = rt::S();
         rt::Exclusive lock(s.lock);
         rt::AliasPublishGuard publish{s};
-        for (const std::uint64_t b : rt::whole_views(s, base, base + size))
-            publish.dirty |= rt::unmap_view(s, s.views.find(b));
+        const auto views = rt::whole_views(s, base, base + size);
+        const bool batch = views.size() > 1;
+        for (const std::uint64_t b : views)
+            publish.dirty |= rt::unmap_view(s, s.views.find(b), batch);
+        if (batch) rt::coalesce_range(s, base, base + size);
     }
     invalidate_guest_code(base, size);
 }
