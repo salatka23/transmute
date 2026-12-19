@@ -185,6 +185,7 @@ struct Port {
     // Per-port receive wakeup (guarded by MachIpc::mutex_, allocated lazily on wait).
     std::unique_ptr<std::condition_variable> recv_cv;
     std::uint32_t recv_waiters{};
+    std::vector<std::condition_variable*> multi_waiters;
 };
 
 struct PortSet {
@@ -192,6 +193,7 @@ struct PortSet {
     std::vector<std::shared_ptr<Port>> members;
     std::unique_ptr<std::condition_variable> recv_cv;
     std::uint32_t recv_waiters{};
+    std::vector<std::condition_variable*> multi_waiters;
 };
 
 struct Entry {
@@ -313,6 +315,8 @@ public:
     void wait(std::uint64_t seen, std::chrono::steady_clock::duration limit) override;
     void wait_port(std::uint32_t name, std::uint64_t seen_epoch, std::uint64_t seen_wake, bool edge,
                    std::uint64_t cleared_stamp, std::chrono::steady_clock::duration limit) override;
+    void wait_ports(const PortWait* ports, std::size_t count, std::uint64_t seen_epoch, std::uint64_t seen_wake,
+                    std::chrono::steady_clock::duration limit) override;
     void wake() override;
 
     // Test and diagnostics: the number of live (active) ports and names.

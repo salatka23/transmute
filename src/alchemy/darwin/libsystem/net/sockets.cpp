@@ -1209,6 +1209,7 @@ void DarwinServices::Impl::install_network_services() {
         }
         if (produced || !capacity) return produced;
         std::vector<NetworkQueue::Watch> watches;
+        std::vector<MachPortEvents::PortWait> mach_waits;
         std::uint64_t last_mach_epoch = UINT64_MAX;
         std::uint64_t last_wake_epoch = UINT64_MAX;
         for (;;) {
@@ -1223,6 +1224,7 @@ void DarwinServices::Impl::install_network_services() {
                 if (produced == static_cast<std::uint64_t>(capacity)) return produced;
             }
             watches.clear();
+            mach_waits.clear();
             std::uint64_t wake_epoch{};
             {
                 std::lock_guard lock(queue->gate);
@@ -1234,10 +1236,6 @@ void DarwinServices::Impl::install_network_services() {
             }
             const bool mach_unchanged = epoch == last_mach_epoch && wake_epoch == last_wake_epoch;
             bool watching_ports = false;
-            unsigned mach_watch_count = 0;
-            std::uint32_t single_mach_name = 0;
-            bool single_mach_edge = false;
-            std::uint64_t single_mach_stamp = 0;
             bool needs_poll = has_async_requests();
             std::uint64_t next_timer_due = UINT64_MAX;
             for (const auto& watch : watches) {
@@ -1261,15 +1259,10 @@ void DarwinServices::Impl::install_network_services() {
                 }
                 if (watch.filter == -8) {
                     watching_ports = true;
-                    ++mach_watch_count;
                     // EV_CLEAR in detection mode: only a message newer than the last one reported.
                     const bool edge = (watch.flags & 0x20) && !(watch.fflags & 0x2);
                     const bool filter_cleared = edge && watch.cleared;
-                    if (mach_watch_count == 1) {
-                        single_mach_name = static_cast<std::uint32_t>(watch.ident);
-                        single_mach_edge = filter_cleared;
-                        single_mach_stamp = watch.cleared_data;
-                    }
+                    mach_waits.push_back({static_cast<std::uint32_t>(watch.ident), filter_cleared, watch.cleared_data});
                     if (!mach || mach_unchanged) continue;
                     {
                         std::lock_guard lock(queue->gate); const auto found = queue->watches.find({watch.ident, watch.filter});
@@ -1418,11 +1411,7 @@ void DarwinServices::Impl::install_network_services() {
                     std::lock_guard lock(queue->gate);
                     if (queue->wake_epoch != wake_epoch) continue;
                 }
-                if (mach_watch_count == 1) {
-                    mach->wait_port(single_mach_name, epoch, mach_wake, single_mach_edge, single_mach_stamp, wait_limit);
-                } else {
-                    mach->wait(epoch, wait_limit);
-                }
+                mach->wait_ports(mach_waits.data(), mach_waits.size(), epoch, mach_wake, wait_limit);
             } else {
                 const auto until = now_tp + wait_limit;
                 std::unique_lock lock(queue->gate);

@@ -155,6 +155,7 @@ void MachIpc::notify_port_recv(Port& port, bool all) {
         if (all || port.recv_waiters > 1) port.recv_cv->notify_all();
         else port.recv_cv->notify_one();
     }
+    for (auto* cv : port.multi_waiters) cv->notify_all();
     for (auto* set : port.sets) notify_set_recv(*set, all);
 }
 
@@ -163,6 +164,7 @@ void MachIpc::notify_set_recv(PortSet& set, bool all) {
         if (all || set.recv_waiters > 1) set.recv_cv->notify_all();
         else set.recv_cv->notify_one();
     }
+    for (auto* cv : set.multi_waiters) cv->notify_all();
 }
 
 std::size_t MachIpc::live_names() {
@@ -1867,6 +1869,89 @@ void MachIpc::wait_port(std::uint32_t name, std::uint64_t seen_epoch, std::uint6
         }
     } guard{waiters, active_port_waiters_, cv};
     cv->wait_for(lock, limit, ready);
+}
+
+void MachIpc::wait_ports(const PortWait* ports, std::size_t count, std::uint64_t seen_epoch, std::uint64_t seen_wake,
+                         std::chrono::steady_clock::duration limit) {
+    if (count == 0) {
+        wait(seen_epoch, limit);
+        return;
+    }
+    if (count == 1) {
+        wait_port(ports[0].name, seen_epoch, seen_wake, ports[0].edge, ports[0].cleared_stamp, limit);
+        return;
+    }
+    if (wake_epoch_.load(std::memory_order_acquire) != seen_wake) return;
+    Lock lock(mutex_);
+    if (wake_epoch_.load(std::memory_order_relaxed) != seen_wake) return;
+
+    struct Tracked {
+        PortWait pw;
+        std::shared_ptr<Port> port;
+        std::shared_ptr<PortSet> set;
+    };
+    std::vector<Tracked> tracked;
+    tracked.reserve(count);
+    std::vector<std::shared_ptr<Port>> unique_ports;
+    std::vector<std::shared_ptr<PortSet>> unique_sets;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto* entry = find(ports[i].name);
+        if (!entry || (!entry->receive && !entry->set)) continue;
+        std::shared_ptr<Port> port = entry->receive ? entry->port : nullptr;
+        std::shared_ptr<PortSet> set = !port ? entry->set : nullptr;
+        tracked.push_back({ports[i], port, set});
+        if (port && std::find(unique_ports.begin(), unique_ports.end(), port) == unique_ports.end())
+            unique_ports.push_back(port);
+        if (set && std::find(unique_sets.begin(), unique_sets.end(), set) == unique_sets.end())
+            unique_sets.push_back(set);
+    }
+    if (tracked.empty()) {
+        if (epoch_.load(std::memory_order_relaxed) != seen_epoch) return;
+        ++epoch_waiters_;
+        changed_.wait_for(lock, limit, [&] { return epoch_.load(std::memory_order_relaxed) != seen_epoch; });
+        --epoch_waiters_;
+        return;
+    }
+    const auto ready = [&]() -> bool {
+        if (wake_epoch_.load(std::memory_order_relaxed) != seen_wake) return true;
+        for (const auto& t : tracked) {
+            const auto* cur = find(t.pw.name);
+            if (!cur || (t.port ? (!cur->receive || cur->port != t.port) : (!cur->set || cur->set != t.set)))
+                return true;
+            if (t.pw.edge) {
+                if (newest(t.pw.name) > t.pw.cleared_stamp) return true;
+            } else {
+                std::uint32_t error{};
+                if (ready_port(t.pw.name, error) != nullptr || error != 0) return true;
+            }
+        }
+        return false;
+    };
+    if (ready()) return;
+
+    std::condition_variable cv;
+    for (const auto& p : unique_ports) p->multi_waiters.push_back(&cv);
+    for (const auto& s : unique_sets) s->multi_waiters.push_back(&cv);
+    active_port_waiters_.push_back(&cv);
+    struct Guard {
+        std::vector<std::shared_ptr<Port>>& ports;
+        std::vector<std::shared_ptr<PortSet>>& sets;
+        std::vector<std::condition_variable*>& active;
+        std::condition_variable* cv;
+        static void erase_one(std::vector<std::condition_variable*>& list, std::condition_variable* target) {
+            const auto it = std::find(list.begin(), list.end(), target);
+            if (it != list.end()) {
+                *it = list.back();
+                list.pop_back();
+            }
+        }
+        ~Guard() {
+            for (const auto& p : ports) erase_one(p->multi_waiters, cv);
+            for (const auto& s : sets) erase_one(s->multi_waiters, cv);
+            erase_one(active, cv);
+        }
+    } guard{unique_ports, unique_sets, active_port_waiters_, &cv};
+    cv.wait_for(lock, limit, ready);
 }
 
 void MachIpc::wake() {

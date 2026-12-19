@@ -67,6 +67,20 @@ public:
         static_cast<void>(cleared_stamp);
         wait(seen_epoch, limit);
     }
+    struct PortWait {
+        std::uint32_t name{};
+        bool edge{};
+        std::uint64_t cleared_stamp{};
+    };
+    // Targeted wait for one or more watched receive rights / port sets.
+    virtual void wait_ports(const PortWait* ports, std::size_t count, std::uint64_t seen_epoch, std::uint64_t seen_wake,
+                            std::chrono::steady_clock::duration limit) {
+        if (count == 1) {
+            wait_port(ports[0].name, seen_epoch, seen_wake, ports[0].edge, ports[0].cleared_stamp, limit);
+            return;
+        }
+        wait(seen_epoch, limit);
+    }
     // Wakes any thread blocked in wait() (e.g., when a kqueue watching a Mach
     // port receives a changelist update or EVFILT_USER trigger on another thread).
     virtual void wake() {}
