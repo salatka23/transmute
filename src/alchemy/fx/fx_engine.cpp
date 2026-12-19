@@ -2033,6 +2033,80 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
     const ScopeExit leave{[&]() noexcept { leave_guest(&ctx); }};
     enter_thread();
     const ScopeExit restore_stack{[&]() noexcept { if (outermost) leave_thread(); }};
+    // Direct C++ fast path for nested provider-to-provider synthetic host calls
+    // (e.g., dispatch -> __Block_copy -> _malloc, objc -> _free): avoids bouncing
+    // through the ARM64 JIT dispatcher, MXCSR switches, and load/store_state.
+    if (!outermost && native_synthetic_calls() && address >= kGuestCallBase && address < kGuestCallEnd &&
+        ((address - kGuestCallBase) & (kGuestCallStride - 1)) == 0) {
+        const auto index = (address - kGuestCallBase) / kGuestCallStride;
+        if (shared_->leaf[index].load(std::memory_order_relaxed) == 0) {
+            if (!shared_->native_entry[index].load(std::memory_order_acquire)) install_native_entry(address);
+            if (const auto* handler = shared_->call_table[index].load(std::memory_order_acquire)) {
+                const bool vectors = !shared_->integer_only[index].load(std::memory_order_relaxed);
+                struct SavedInt {
+                    std::array<std::uint64_t, 31> x;
+                    std::uint64_t sp, pc;
+                    std::uint32_t nzcv;
+                };
+                SavedInt saved_int{};
+                CpuState saved_full{};
+                if (vectors) {
+                    saved_full = state_;
+                } else {
+                    saved_int = {state_.x, state_.sp, state_.pc, state_.nzcv};
+                }
+                ++ctx.nesting;
+                const ScopeExit restore{[&]() noexcept {
+                    --ctx.nesting;
+                    if (vectors) {
+                        state_ = saved_full;
+                    } else {
+                        state_.x = saved_int.x;
+                        state_.sp = saved_int.sp;
+                        state_.pc = saved_int.pc;
+                        state_.nzcv = saved_int.nzcv;
+                    }
+                    ++state_epoch_;
+                }};
+                state_.sp = (state_.sp - 256) & ~15ULL;
+                state_.pc = address;
+                state_.x[30] = fx::kReturnToHostPc;
+                for (std::size_t i = 0; i < arguments.size(); ++i) state_.x[i] = arguments[i];
+                ++state_epoch_;
+                const auto perf_frame = alchemy::perf::slot_enter(static_cast<std::uint32_t>(index));
+                struct PerfLeave {
+                    const alchemy::perf::SlotFrame& frame;
+                    ~PerfLeave() { alchemy::perf::slot_leave(frame); }
+                } perf_leave{perf_frame};
+                try {
+                    try {
+                        (*handler)(state_, *this);
+                    } catch (const alchemy::GuestSignalTermination& termination) {
+                        record_termination(termination.signal(), termination.status(), termination.what());
+                        throw;
+                    } catch (const std::exception& error) {
+                        std::ostringstream message;
+                        message << error.what() << " during synthetic guest call 0x" << std::hex << address;
+                        if (const auto name = alchemy::perf::address_name(address); !name.empty()) message << " (" << name << ')';
+                        throw std::runtime_error(message.str());
+                    }
+                    if (std::exchange(alchemy::resume_at_pc(), false)) {
+                        const auto outer_sp = ctx.x[31];
+                        const ScopeExit restore_sp{[&]() noexcept { ctx.x[31] = outer_sp; }};
+                        store_state(state_, ctx, vectors);
+                        fx::call_guest_prepared(ctx, state_.pc);
+                        return ctx.x[0];
+                    }
+                    return state_.x[0];
+                } catch (const GuestExit&) {
+                    return state_.x[0];
+                } catch (const ThreadUnwind&) {
+                    if (!outermost) throw;
+                    return 0;
+                }
+            }
+        }
+    }
     const auto saved = state_;
     return call_registers(ctx, address, arguments, saved, outermost);
 }

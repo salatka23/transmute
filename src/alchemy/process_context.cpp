@@ -766,9 +766,17 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
         "_objc_release", "_objc_autoreleasePoolPush",
         "_objc_initWeak", "_objc_storeWeak", "_objc_initWeakOrNil", "_objc_storeWeakOrNil",
         "_objc_loadWeakRetained", "_objc_loadWeak", "_objc_destroyWeak", "_objc_copyWeak", "_objc_moveWeak"}};
+    static constexpr RegistrationNames<27> integer_only_dispatch{{
+        "__Block_copy", "__Block_release", "__Block_object_assign", "__Block_object_dispose",
+        "_dispatch_async", "_dispatch_async_f", "_dispatch_sync", "_dispatch_sync_f",
+        "_dispatch_group_async", "_dispatch_group_async_f", "_dispatch_group_enter", "_dispatch_group_leave",
+        "_dispatch_group_create", "_dispatch_group_wait", "_dispatch_group_notify", "_dispatch_group_notify_f",
+        "_dispatch_queue_create", "_dispatch_retain", "_dispatch_release", "_dispatch_suspend", "_dispatch_resume",
+        "_dispatch_semaphore_signal", "_dispatch_semaphore_wait", "_dispatch_get_context", "_dispatch_set_context",
+        "_dispatch_queue_get_label", "_dispatch_time"}};
     // (__tlv_bootstrap's slow path is libSystem's under an internal name.)
     if (registered_library == libsystem || registered_library == "/usr/lib/libobjc.A.dylib" || registered_library == "alchemy.internal")
-        if (integer_only.contains(registered_symbol))
+        if (integer_only.contains(registered_symbol) || integer_only_dispatch.contains(registered_symbol))
             mark_engine_call_integer_only(engine_, address);
     // libSystem's pure memory/string functions may skip their handler (and the
     // fork-child check, which allows them) while no byte faults; a traced call
