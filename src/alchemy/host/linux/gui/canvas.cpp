@@ -654,4 +654,8 @@ Status Surface::draw_glyphs(const Font& font, double size, std::span<const std::
     return paint(cr, brush, [&] { cairo_show_glyphs(cr, placed.data(), static_cast<int>(placed.size())); });
 }
 
+Result<GlyphMask> rasterize_glyphs(const Font&, double, std::span<const std::uint16_t>, std::span<const Point>, const Matrix&, bool) {
+    return Error::unsupported;
+}
+
 } // namespace alchemy::host::gpu

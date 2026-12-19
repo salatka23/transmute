@@ -550,6 +550,57 @@ void canvas_area() {
     require(clipped && clipped->at(1, 1, {0, 0, 8, 8})[0] == 255 && clipped->at(6, 7, {0, 0, 8, 8})[3] == 255 &&
                 clipped->at(4, 4, {0, 0, 8, 8})[2] == 255 && clipped->at(7, 0, {0, 0, 8, 8})[3] == 0,
         "the clip kept the fill left; the written pixel stayed");
+
+    // Direct CPU glyph rasterization (Win32 DirectWrite) matches Surface::draw_glyphs placement.
+    const auto fonts = gpu::system_fonts();
+    require(static_cast<bool>(fonts), "system fonts for glyph raster test");
+    const auto sans = sans_family();
+    const auto font = gpu::family_font(*fonts, sans.family, gpu::font_weight::normal, gpu::font_style::normal, gpu::font_stretch::normal);
+    require(static_cast<bool>(font), "sans font for glyph raster test");
+    const std::uint32_t cps[] = {'H'};
+    const auto glyphs = font->glyphs(cps);
+    require(glyphs && glyphs->size() == 1 && (*glyphs)[0] != 0, "H glyph");
+    const gpu::Point offsets[] = {{3.0, 2.0}};
+    const gpu::Matrix xf{1.0, 0.0, 0.0, 1.0, 14.0, 44.0};
+    const auto mask = gpu::rasterize_glyphs(*font, 32.0, *glyphs, offsets, xf, true);
+    if (mask) {
+        require(!mask->bounds.empty() && mask->bounds.x0 >= 10 && mask->bounds.x1 <= 50 &&
+                mask->bounds.y0 >= 10 && mask->bounds.y1 <= 55,
+                "rasterized glyph bounds match translated transform");
+        auto ref = gpu::Surface::create(64, 64);
+        require(static_cast<bool>(ref) && static_cast<bool>((*ref)->begin()), "ref surface");
+        (*ref)->set_text_antialias(true);
+        (*ref)->set_transform(xf);
+        gpu::Brush white;
+        white.color = {1, 1, 1, 1};
+        require(static_cast<bool>((*ref)->draw_glyphs(*font, 32.0, *glyphs, offsets, white)), "ref draw_glyphs");
+        require(static_cast<bool>((*ref)->end()), "ref end");
+        const auto locked = (*ref)->lock({0, 0, 64, 64}, false);
+        require(static_cast<bool>(locked), "ref lock");
+        std::int32_t ref_x0 = 64, ref_y0 = 64, ref_x1 = 0, ref_y1 = 0;
+        std::uint64_t ref_sum = 0, mask_sum = 0;
+        for (std::int32_t y = 0; y < 64; ++y) {
+            for (std::int32_t x = 0; x < 64; ++x) {
+                const auto a = locked->at(x, y, {0, 0, 64, 64})[3];
+                if (a > 0) {
+                    ref_x0 = std::min(ref_x0, x);
+                    ref_y0 = std::min(ref_y0, y);
+                    ref_x1 = std::max(ref_x1, x + 1);
+                    ref_y1 = std::max(ref_y1, y + 1);
+                    ref_sum += a;
+                }
+            }
+        }
+        for (const auto a : mask->alpha) mask_sum += a;
+        require(std::abs(mask->bounds.x0 - ref_x0) <= 2 && std::abs(mask->bounds.y0 - ref_y0) <= 2 &&
+                std::abs(mask->bounds.x1 - ref_x1) <= 2 && std::abs(mask->bounds.y1 - ref_y1) <= 2 &&
+                mask_sum > 0 && ref_sum > 0 &&
+                static_cast<double>(mask_sum) > 0.7 * static_cast<double>(ref_sum) &&
+                static_cast<double>(mask_sum) < 1.3 * static_cast<double>(ref_sum),
+                "rasterize_glyphs matches Surface::draw_glyphs placement and coverage");
+    } else {
+        require(mask.error() == host::Error::unsupported, "rasterize_glyphs unsupported on non-win32 backends");
+    }
 }
 
 void raster_text_area() {

@@ -60,7 +60,11 @@ ObjectRef::Holder::~Holder() {
 namespace {
 
 Affine flip(const ContextState& c) { return {1, 0, 0, -1, 0, static_cast<double>(c.layout.height)}; }
-Surface& target(ContextState& c) { return c.layers.empty() ? *c.surface : *c.layers.back().surface; }
+Surface& target(ContextState& c) {
+    if (!c.layers.empty()) return *c.layers.back().surface;
+    if (!c.surface) c.surface = std::make_shared<Surface>(c.layout.width, c.layout.height);
+    return *c.surface;
+}
 bool guest_backed(const ContextState& c) { return c.layers.empty() && c.data; }
 PixelRect full(const ContextState& c) { return {0, 0, static_cast<std::int32_t>(c.layout.width), static_cast<std::int32_t>(c.layout.height)}; }
 
@@ -308,7 +312,11 @@ PreparedPaint prepare_paint(Quartz& q, ContextState& c, const Paint& paint) {
         clip_to_path(q, *cell_state, bounds, false);
         static_cast<void>(q.call_guest(info->draw, {info->info, cell}));
         synchronize(q, *cell_state);
-        auto pixels = std::make_shared<Pbgra>(cell_state->surface->read(full(*cell_state)));
+        auto pixels = std::make_shared<Pbgra>();
+        pixels->width = width;
+        pixels->height = height;
+        pixels->pixels.resize(static_cast<std::size_t>(width) * height * 4);
+        q.memory().read_bytes(cell_state->data, pixels->pixels);
         if (!info->colored) {
             // Uncolored pattern: the cell's coverage tinted with the paint's color.
             const auto tint = paint.color;
@@ -540,6 +548,259 @@ Rect everything(const ContextState& c) {
 }
 } // namespace
 
+// ---- CPU fast paths (integer rects and DirectWrite glyph masks) -----------------------------------
+namespace {
+
+bool exact_pixel_edge(double value, double limit) {
+    return value <= 0.0 || value >= limit || std::abs(value - std::round(value)) < 1e-6;
+}
+
+bool integer_rect_clip(const ContextState& c, PixelRect& out) {
+    out = full(c);
+    const double w = static_cast<double>(c.layout.width);
+    const double h = static_cast<double>(c.layout.height);
+    for (const auto& clip : c.g.clips) {
+        if (clip->kind != ClipItem::Kind::rect) return false;
+        if (rect_is_null(clip->device)) { out = {}; return true; }
+        const auto s = standardize(clip->device);
+        const double x0 = s.origin.x, y0 = s.origin.y;
+        const double x1 = s.origin.x + s.size.width, y1 = s.origin.y + s.size.height;
+        if (clip->antialias &&
+            (!exact_pixel_edge(x0, w) || !exact_pixel_edge(y0, h) || !exact_pixel_edge(x1, w) || !exact_pixel_edge(y1, h)))
+            return false;
+        const auto clamp = [](double v, double hi) { return static_cast<std::int32_t>(std::clamp(std::round(v), 0.0, hi)); };
+        out = intersect(out, PixelRect{clamp(x0, w), clamp(y0, h), clamp(x1, w), clamp(y1, h)});
+        if (out.empty()) return true;
+    }
+    return true;
+}
+
+std::uint8_t to_u8(double v) {
+    return static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.0, 1.0) * 255.0));
+}
+
+bool try_fill_solid_rect(Quartz& q, ContextState& c, const PathData& base_path) {
+    const auto& g = c.g;
+    if (g.fill.pattern || g.shadow.enabled) return false;
+    const auto mode = g.blend_mode;
+    if (mode != blend::normal && mode != blend::copy && mode != blend::clear && mode != blend::plus_lighter) return false;
+    const auto rect = base_path.as_rect();
+    if (!rect) return false;
+    const auto device = standardize(device_bounds_of(c, *rect));
+    const double w = static_cast<double>(c.layout.width);
+    const double h = static_cast<double>(c.layout.height);
+    const double x0 = device.origin.x, y0 = device.origin.y;
+    const double x1 = device.origin.x + device.size.width, y1 = device.origin.y + device.size.height;
+    if (antialiasing(g) &&
+        (!exact_pixel_edge(x0, w) || !exact_pixel_edge(y0, h) || !exact_pixel_edge(x1, w) || !exact_pixel_edge(y1, h)))
+        return false;
+    PixelRect clip_rect;
+    if (!integer_rect_clip(c, clip_rect)) return false;
+    if (clip_rect.empty()) return true;
+    const auto clamp = [](double v, double hi) { return static_cast<std::int32_t>(std::clamp(std::round(v), 0.0, hi)); };
+    const auto dirty = intersect(PixelRect{clamp(x0, w), clamp(y0, h), clamp(x1, w), clamp(y1, h)}, clip_rect);
+    if (dirty.empty()) return true;
+
+    const auto col = to_color(g.fill.color, g.alpha);
+    const std::uint8_t sa = mode == blend::clear ? 0 : to_u8(col.a);
+    const std::uint8_t sr = mode == blend::clear ? 0 : to_u8(col.r * col.a);
+    const std::uint8_t sg = mode == blend::clear ? 0 : to_u8(col.g * col.a);
+    const std::uint8_t sb = mode == blend::clear ? 0 : to_u8(col.b * col.a);
+    const bool overwrite = mode == blend::clear || mode == blend::copy || (mode == blend::normal && sa == 255);
+    const std::uint32_t width = dirty.width();
+
+    if (guest_backed(c)) {
+        const auto bpp = pixel_bytes(c.layout);
+        const std::size_t row_bytes = static_cast<std::size_t>(width) * bpp;
+        const std::size_t pbgra_bytes = static_cast<std::size_t>(width) * 4;
+        std::array<std::uint8_t, 4096> stack_row;
+        std::array<std::uint8_t, 4096> stack_pbgra;
+        std::vector<std::uint8_t> heap_row, heap_pbgra;
+        std::uint8_t* row = row_bytes <= stack_row.size() ? stack_row.data() : (heap_row.resize(row_bytes), heap_row.data());
+        std::uint8_t* pbgra = pbgra_bytes <= stack_pbgra.size() ? stack_pbgra.data() : (heap_pbgra.resize(pbgra_bytes), heap_pbgra.data());
+        auto& memory = q.memory();
+        if (overwrite) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                pbgra[x * 4 + 0] = sb;
+                pbgra[x * 4 + 1] = sg;
+                pbgra[x * 4 + 2] = sr;
+                pbgra[x * 4 + 3] = sa;
+            }
+            pbgra_to_row(c.layout, pbgra, width, row);
+            const std::span<const std::uint8_t> out_span(row, row_bytes);
+            for (auto y = dirty.y0; y < dirty.y1; ++y)
+                memory.write_bytes(c.data + static_cast<Address>(y) * c.layout.bytes_per_row + static_cast<Address>(dirty.x0) * bpp, out_span);
+            return true;
+        }
+        const std::uint32_t inv = 255u - sa;
+        const std::span<std::uint8_t> row_span(row, row_bytes);
+        for (auto y = dirty.y0; y < dirty.y1; ++y) {
+            const auto addr = c.data + static_cast<Address>(y) * c.layout.bytes_per_row + static_cast<Address>(dirty.x0) * bpp;
+            memory.read_bytes(addr, row_span);
+            row_to_pbgra(c.layout, row, width, pbgra);
+            if (mode == blend::plus_lighter) {
+                for (std::uint32_t x = 0; x < width; ++x) {
+                    auto* d = pbgra + x * 4;
+                    d[0] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[0] + sb));
+                    d[1] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[1] + sg));
+                    d[2] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[2] + sr));
+                    d[3] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[3] + sa));
+                }
+            } else {
+                for (std::uint32_t x = 0; x < width; ++x) {
+                    auto* d = pbgra + x * 4;
+                    d[0] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sb + (d[0] * inv + 127u) / 255u));
+                    d[1] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sg + (d[1] * inv + 127u) / 255u));
+                    d[2] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sr + (d[2] * inv + 127u) / 255u));
+                    d[3] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sa + (d[3] * inv + 127u) / 255u));
+                }
+            }
+            pbgra_to_row(c.layout, pbgra, width, row);
+            memory.write_bytes(addr, row_span);
+        }
+        return true;
+    }
+
+    auto& surface = target(c);
+    const auto locked = surface.lock(dirty, true);
+    const std::uint32_t inv = 255u - sa;
+    for (auto y = dirty.y0; y < dirty.y1; ++y) {
+        auto* dst = locked.at(dirty.x0, y, dirty);
+        if (overwrite) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                dst[x * 4 + 0] = sb;
+                dst[x * 4 + 1] = sg;
+                dst[x * 4 + 2] = sr;
+                dst[x * 4 + 3] = sa;
+            }
+        } else if (mode == blend::plus_lighter) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                auto* d = dst + x * 4;
+                d[0] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[0] + sb));
+                d[1] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[1] + sg));
+                d[2] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[2] + sr));
+                d[3] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[3] + sa));
+            }
+        } else {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                auto* d = dst + x * 4;
+                d[0] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sb + (d[0] * inv + 127u) / 255u));
+                d[1] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sg + (d[1] * inv + 127u) / 255u));
+                d[2] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sr + (d[2] * inv + 127u) / 255u));
+                d[3] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sa + (d[3] * inv + 127u) / 255u));
+            }
+        }
+    }
+    return true;
+}
+
+bool try_draw_glyphs_cpu(Quartz& q, ContextState& c, const GlyphRunDraw& run_draw, const Affine& glyph_to_device,
+                         const PreparedPaint& paint, bool grayscale) {
+    const auto& g = c.g;
+    if (paint.pattern || g.shadow.enabled) return false;
+    const auto mode = g.blend_mode;
+    if (mode != blend::normal && mode != blend::plus_lighter) return false;
+    PixelRect clip_rect;
+    if (!integer_rect_clip(c, clip_rect)) return false;
+    if (clip_rect.empty()) return true;
+
+    constexpr std::size_t kStack = 64;
+    host::gpu::Point stack_offsets[kStack]{};
+    std::vector<host::gpu::Point> heap_offsets;
+    host::gpu::Point* offsets = stack_offsets;
+    if (run_draw.glyphs.size() > kStack) {
+        heap_offsets.resize(run_draw.glyphs.size());
+        offsets = heap_offsets.data();
+    }
+    for (std::size_t index = 0; index < run_draw.glyphs.size(); ++index)
+        if (index < run_draw.positions.size()) offsets[index] = to_host(run_draw.positions[index]);
+
+    auto mask = host::gpu::rasterize_glyphs(run_draw.face->font, run_draw.size, run_draw.glyphs,
+                                            std::span<const host::gpu::Point>(offsets, run_draw.glyphs.size()),
+                                            to_host(glyph_to_device), grayscale);
+    if (!mask) return false;
+    if (mask->bounds.empty()) return true;
+    const auto dirty = intersect(mask->bounds, clip_rect);
+    if (dirty.empty()) return true;
+
+    const auto col = to_color(paint.color, paint.opacity);
+    const unsigned cr = to_u8(col.r);
+    const unsigned cg = to_u8(col.g);
+    const unsigned cb = to_u8(col.b);
+    const unsigned ca = to_u8(col.a);
+    if (ca == 0) return true;
+
+    const std::uint32_t mask_w = mask->bounds.width();
+    const std::uint32_t width = dirty.width();
+    const auto blend_row = [&](std::uint8_t* dst, const std::uint8_t* cov_row) {
+        if (mode == blend::plus_lighter) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const unsigned cov = cov_row[x];
+                if (!cov) continue;
+                const unsigned sa = (cov * ca + 127u) / 255u;
+                const unsigned sr = (cr * sa + 127u) / 255u;
+                const unsigned sg = (cg * sa + 127u) / 255u;
+                const unsigned sb = (cb * sa + 127u) / 255u;
+                auto* d = dst + x * 4;
+                d[0] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[0] + sb));
+                d[1] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[1] + sg));
+                d[2] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[2] + sr));
+                d[3] = static_cast<std::uint8_t>(std::min<unsigned>(255u, d[3] + sa));
+            }
+        } else {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const unsigned cov = cov_row[x];
+                if (!cov) continue;
+                const unsigned sa = (cov * ca + 127u) / 255u;
+                const unsigned sr = (cr * sa + 127u) / 255u;
+                const unsigned sg = (cg * sa + 127u) / 255u;
+                const unsigned sb = (cb * sa + 127u) / 255u;
+                const unsigned inv = 255u - sa;
+                auto* d = dst + x * 4;
+                d[0] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sb + (d[0] * inv + 127u) / 255u));
+                d[1] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sg + (d[1] * inv + 127u) / 255u));
+                d[2] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sr + (d[2] * inv + 127u) / 255u));
+                d[3] = static_cast<std::uint8_t>(std::min<unsigned>(255u, sa + (d[3] * inv + 127u) / 255u));
+            }
+        }
+    };
+
+    if (guest_backed(c)) {
+        const auto bpp = pixel_bytes(c.layout);
+        const std::size_t row_bytes = static_cast<std::size_t>(width) * bpp;
+        const std::size_t pbgra_bytes = static_cast<std::size_t>(width) * 4;
+        std::array<std::uint8_t, 4096> stack_row;
+        std::array<std::uint8_t, 4096> stack_pbgra;
+        std::vector<std::uint8_t> heap_row, heap_pbgra;
+        std::uint8_t* row = row_bytes <= stack_row.size() ? stack_row.data() : (heap_row.resize(row_bytes), heap_row.data());
+        std::uint8_t* pbgra = pbgra_bytes <= stack_pbgra.size() ? stack_pbgra.data() : (heap_pbgra.resize(pbgra_bytes), heap_pbgra.data());
+        auto& memory = q.memory();
+        const std::span<std::uint8_t> row_span(row, row_bytes);
+        for (auto y = dirty.y0; y < dirty.y1; ++y) {
+            const auto addr = c.data + static_cast<Address>(y) * c.layout.bytes_per_row + static_cast<Address>(dirty.x0) * bpp;
+            memory.read_bytes(addr, row_span);
+            row_to_pbgra(c.layout, row, width, pbgra);
+            const auto* cov_row = mask->alpha.data() + static_cast<std::size_t>(y - mask->bounds.y0) * mask_w +
+                                  static_cast<std::size_t>(dirty.x0 - mask->bounds.x0);
+            blend_row(pbgra, cov_row);
+            pbgra_to_row(c.layout, pbgra, width, row);
+            memory.write_bytes(addr, row_span);
+        }
+        return true;
+    }
+
+    auto& surface = target(c);
+    const auto locked = surface.lock(dirty, true);
+    for (auto y = dirty.y0; y < dirty.y1; ++y) {
+        const auto* cov_row = mask->alpha.data() + static_cast<std::size_t>(y - mask->bounds.y0) * mask_w +
+                              static_cast<std::size_t>(dirty.x0 - mask->bounds.x0);
+        blend_row(locked.at(dirty.x0, y, dirty), cov_row);
+    }
+    return true;
+}
+
+} // namespace
+
 // ---- public drawing entry points ----------------------------------------------------------------------
 std::shared_ptr<ContextState> context_state(Quartz& q, Address context) {
     const auto state = q.require<ContextState>(context, "CGContext");
@@ -550,6 +811,7 @@ std::shared_ptr<ContextState> context_state(Quartz& q, Address context) {
 void fill_path(Quartz& q, ContextState& c, const PathData& base_path, bool even_odd) {
     if (base_path.empty()) return;
     if (c.pdf) { pdf_fill(q, c, base_path, even_odd); return; }
+    if (try_fill_solid_rect(q, c, base_path)) return;
     const auto paint = prepare_paint(q, c, c.g.fill);
     const auto device_flip = flip(c);
     const auto geometry = make_geometry(base_path, device_flip, even_odd);
@@ -675,27 +937,29 @@ void draw_glyphs(Quartz& q, ContextState& c, const GlyphRunDraw& run_draw, Point
             if (color) { paint_source.color = *color; paint_source.pattern.reset(); }
             const auto paint = prepare_paint(q, c, paint_source);
             const auto glyph_to_device = Affine::scaling(1, -1).then(text_to_base).then(flip(c));
-            std::vector<host::gpu::Point> offsets(run_draw.glyphs.size());
-            for (std::size_t index = 0; index < offsets.size(); ++index)
-                if (index < run_draw.positions.size()) offsets[index] = to_host(run_draw.positions[index]);
-            const auto metrics = font_metrics(*run_draw.face);
-            double min_x = 0, max_x = 0, min_y = 0, max_y = 0;
-            for (const auto& p : run_draw.positions) { min_x = std::min(min_x, p.x); max_x = std::max(max_x, p.x); min_y = std::min(min_y, p.y); max_y = std::max(max_y, p.y); }
-            const auto em = run_draw.size;
-            const auto box = metrics.bounding_box;
-            const auto scale = em / std::max(1.0, metrics.units_per_em);
-            const Rect text_bounds{{min_x + box.origin.x * scale - em, min_y + box.origin.y * scale - em},
-                                   {max_x - min_x + box.size.width * scale + 2 * em, max_y - min_y + box.size.height * scale + 2 * em}};
-            Operation op;
-            op.device_bounds = expand(transform_rect(text_to_base.then(flip(c)), text_bounds), 2);
             const auto smooth = c.g.smooth_fonts && c.g.allows_smoothing && antialiasing(c.g);
-            op.paint = [&](host::gpu::Surface& rt, bool coverage) {
-                rt.set_transform(to_host(glyph_to_device));
-                rt.set_text_antialias(smooth || antialiasing(c.g));
-                check(rt.draw_glyphs(run_draw.face->font, run_draw.size, run_draw.glyphs, offsets, make_brush(paint, coverage)),
-                      "drawing glyphs");
-            };
-            run(q, c, op);
+            if (!try_draw_glyphs_cpu(q, c, run_draw, glyph_to_device, paint, smooth || antialiasing(c.g))) {
+                std::vector<host::gpu::Point> offsets(run_draw.glyphs.size());
+                for (std::size_t index = 0; index < offsets.size(); ++index)
+                    if (index < run_draw.positions.size()) offsets[index] = to_host(run_draw.positions[index]);
+                const auto metrics = font_metrics(*run_draw.face);
+                double min_x = 0, max_x = 0, min_y = 0, max_y = 0;
+                for (const auto& p : run_draw.positions) { min_x = std::min(min_x, p.x); max_x = std::max(max_x, p.x); min_y = std::min(min_y, p.y); max_y = std::max(max_y, p.y); }
+                const auto em = run_draw.size;
+                const auto box = metrics.bounding_box;
+                const auto scale = em / std::max(1.0, metrics.units_per_em);
+                const Rect text_bounds{{min_x + box.origin.x * scale - em, min_y + box.origin.y * scale - em},
+                                       {max_x - min_x + box.size.width * scale + 2 * em, max_y - min_y + box.size.height * scale + 2 * em}};
+                Operation op;
+                op.device_bounds = expand(transform_rect(text_to_base.then(flip(c)), text_bounds), 2);
+                op.paint = [&](host::gpu::Surface& rt, bool coverage) {
+                    rt.set_transform(to_host(glyph_to_device));
+                    rt.set_text_antialias(smooth || antialiasing(c.g));
+                    check(rt.draw_glyphs(run_draw.face->font, run_draw.size, run_draw.glyphs, offsets, make_brush(paint, coverage)),
+                          "drawing glyphs");
+                };
+                run(q, c, op);
+            }
         }
     }
     if (strokes) {
@@ -877,11 +1141,15 @@ void clear_rect(Quartz& q, ContextState& c, const Rect& rect) {
     c.g.alpha = 1;
     c.g.fill.pattern.reset();
     c.g.fill.color = {0, 0, 0, 1};
-    if (target(c).blend_modes()) {
-        c.g.blend_mode = blend::copy;
-        c.g.fill.color = {0, 0, 0, 0};
-    }
-    try { fill_path(q, c, path, false); } catch (...) { c.g = saved; throw; }
+    try {
+        if (!try_fill_solid_rect(q, c, path)) {
+            if (target(c).blend_modes()) {
+                c.g.blend_mode = blend::copy;
+                c.g.fill.color = {0, 0, 0, 0};
+            }
+            fill_path(q, c, path, false);
+        }
+    } catch (...) { c.g = saved; throw; }
     c.g = saved;
 }
 
@@ -972,10 +1240,9 @@ void synchronize(Quartz& q, ContextState& c) { static_cast<void>(q); static_cast
 Image snapshot(Quartz& q, ContextState& c) {
     static_cast<void>(q);
     Image image;
-    if (!c.surface) return image;   // PDF contexts have no pixels
+    if (c.pdf) return image;   // PDF contexts have no pixels
     image.width = c.layout.width;
     image.height = c.layout.height;
-    const auto pixels = c.surface->read(full(c));
     image.rgba.resize(static_cast<std::size_t>(image.width) * image.height * 4);
     // The surface mirrors guest memory after every operation; read the guest
     // copy so pixels the guest wrote directly are included.
@@ -995,6 +1262,7 @@ Image snapshot(Quartz& q, ContextState& c) {
         }
         return image;
     }
+    const auto pixels = target(c).read(full(c));
     for (std::uint32_t y = 0; y < c.layout.height; ++y)
         pbgra_to_row(straight, pixels.row(y), c.layout.width, image.rgba.data() + static_cast<std::size_t>(y) * image.width * 4);
     return image;
@@ -1007,7 +1275,6 @@ Address create_context(Quartz& q, const PixelLayout& layout, Address data, Addre
     }
     auto state = std::make_shared<ContextState>();
     state->layout = layout;
-    state->surface = std::make_shared<Surface>(layout.width, layout.height);
     state->space = ObjectRef::retain(space);
     if (data) {
         state->data = data;
@@ -1020,8 +1287,6 @@ Address create_context(Quartz& q, const PixelLayout& layout, Address data, Addre
         state->owns_data = true;
         q.memory().fill_bytes(state->data, 0, layout.byte_size());
     }
-    // Initial surface content: the guest's pixels.
-    pull(q, *state, full(*state));
     state->g.fill.space = ObjectRef::retain(q.device_rgb());
     state->g.stroke.space = state->g.fill.space;
     return q.create(q.context_class, state, [&q, state](Address) {

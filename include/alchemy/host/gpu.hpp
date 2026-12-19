@@ -333,6 +333,16 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Direct CPU glyph-run alpha mask in device pixel coordinates (y down):
+// alpha[y * bounds.width() + x] in 0..255. Empty bounds: nothing to draw.
+// Error::unsupported: fall back to Surface::draw_glyphs.
+struct GlyphMask {
+    PixelRect bounds;
+    std::vector<std::uint8_t> alpha;
+};
+[[nodiscard]] Result<GlyphMask> rasterize_glyphs(const Font& font, double size, std::span<const std::uint16_t> glyphs,
+                                                 std::span<const Point> offsets, const Matrix& transform, bool grayscale);
+
 // ---- system text rasterizing (AppKit's software text; GDI on win32) ----
 // A host font family at an em height in quarter pixels.
 struct RasterFont {

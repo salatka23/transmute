@@ -8,6 +8,7 @@
 #include <d2d1_1helper.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace alchemy::host::gpu {
 
@@ -19,6 +20,7 @@ struct Surface::Impl {
     win32::ComPtr<IWICBitmap> bitmap;
     win32::ComPtr<ID2D1RenderTarget> target;
     win32::ComPtr<ID2D1DeviceContext> context;
+    win32::ComPtr<ID2D1SolidColorBrush> solid_brush;
     bool drawing{};
 };
 
@@ -74,12 +76,16 @@ Result<ComPtr<ID2D1Bitmap>> make_bitmap(ID2D1RenderTarget& target, const BgraVie
     return bitmap;
 }
 
-Result<ComPtr<ID2D1Brush>> make_brush(ID2D1RenderTarget& target, const Brush& brush) {
+Result<ComPtr<ID2D1Brush>> make_brush(Surface::Impl& impl, const Brush& brush) {
+    auto& target = *impl.target.Get();
     switch (brush.kind) {
     case Brush::Kind::solid: {
-        ComPtr<ID2D1SolidColorBrush> solid;
-        if (FAILED(target.CreateSolidColorBrush(to_d2d(brush.color), &solid))) return Error::no_memory;
-        return ComPtr<ID2D1Brush>(solid);
+        if (!impl.solid_brush) {
+            if (FAILED(target.CreateSolidColorBrush(to_d2d(brush.color), &impl.solid_brush))) return Error::no_memory;
+        } else {
+            impl.solid_brush->SetColor(to_d2d(brush.color));
+        }
+        return ComPtr<ID2D1Brush>(impl.solid_brush);
     }
     case Brush::Kind::tiles: {
         auto bitmap = make_bitmap(target, brush.tiles);
@@ -190,6 +196,21 @@ Result<bool> Geometry::stroke_contains(Point point, double width) const {
 }
 
 // ---- Surface -----------------------------------------------------------------------------------
+namespace {
+Status ensure_target(Surface::Impl& impl) {
+    if (impl.target) return {};
+    auto* d2d = win32::d2d_factory();
+    if (!d2d) return Error::unsupported;
+    const auto properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0F, 96.0F);
+    if (const auto created = d2d->CreateWicBitmapRenderTarget(impl.bitmap.Get(), properties, &impl.target); FAILED(created))
+        return status(created);
+    static_cast<void>(impl.target.As(&impl.context));
+    impl.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    return {};
+}
+} // namespace
+
 Result<std::unique_ptr<Surface>> Surface::create(std::uint32_t width, std::uint32_t height) {
     if (width == 0 || height == 0) return Error::invalid_argument;
     auto* wic = win32::wic_factory();
@@ -200,12 +221,6 @@ Result<std::unique_ptr<Surface>> Surface::create(std::uint32_t width, std::uint3
     impl->height = height;
     if (const auto created = wic->CreateBitmap(width, height, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &impl->bitmap); FAILED(created))
         return status(created).error();
-    const auto properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0F, 96.0F);
-    if (const auto created = d2d->CreateWicBitmapRenderTarget(impl->bitmap.Get(), properties, &impl->target); FAILED(created))
-        return status(created).error();
-    static_cast<void>(impl->target.As(&impl->context));
-    impl->target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     return std::make_unique<Surface>(std::move(impl));
 }
 
@@ -213,10 +228,11 @@ Surface::Surface(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {
 Surface::~Surface() = default;
 std::uint32_t Surface::width() const noexcept { return impl_->width; }
 std::uint32_t Surface::height() const noexcept { return impl_->height; }
-bool Surface::blend_modes() const noexcept { return impl_->context != nullptr; }
+bool Surface::blend_modes() const noexcept { return !impl_->target || impl_->context != nullptr; }
 
 Status Surface::begin() {
     if (impl_->drawing) return Error::busy;
+    if (const auto ready = ensure_target(*impl_); !ready) return ready;
     impl_->target->BeginDraw();
     impl_->target->SetTransform(D2D1::Matrix3x2F::Identity());
     impl_->drawing = true;
@@ -274,21 +290,21 @@ Status Surface::push_clip(const Geometry& geometry, bool antialias) {
 void Surface::pop_clip() { impl_->target->PopLayer(); }
 
 Status Surface::fill_rect(const Box& box, const Brush& brush) {
-    auto made = make_brush(*impl_->target.Get(), brush);
+    auto made = make_brush(*impl_, brush);
     if (!made) return made.error();
     impl_->target->FillRectangle(to_d2d(box), (*made).Get());
     return {};
 }
 Status Surface::fill(const Geometry& geometry, const Brush& brush) {
     if (!geometry) return Error::bad_handle;
-    auto made = make_brush(*impl_->target.Get(), brush);
+    auto made = make_brush(*impl_, brush);
     if (!made) return made.error();
     impl_->target->FillGeometry(geometry.impl()->geometry.Get(), (*made).Get());
     return {};
 }
 Status Surface::stroke(const Geometry& geometry, const Brush& brush, double width, const StrokeStyle& style) {
     if (!geometry) return Error::bad_handle;
-    auto made = make_brush(*impl_->target.Get(), brush);
+    auto made = make_brush(*impl_, brush);
     if (!made) return made.error();
     auto stroke = stroke_style(style);
     if (!stroke) return stroke.error();
@@ -312,11 +328,22 @@ Status Surface::draw_glyphs(const Font& font, double size, std::span<const std::
                             const Brush& brush) {
     auto* face = win32::native(font);
     if (!face) return Error::bad_handle;
-    auto made = make_brush(*impl_->target.Get(), brush);
+    auto made = make_brush(*impl_, brush);
     if (!made) return made.error();
-    std::vector<FLOAT> advances(glyphs.size(), 0.0F);
-    std::vector<DWRITE_GLYPH_OFFSET> placed(glyphs.size());
-    for (std::size_t index = 0; index < placed.size(); ++index) {
+    constexpr std::size_t kStack = 64;
+    FLOAT stack_advances[kStack]{};
+    DWRITE_GLYPH_OFFSET stack_placed[kStack];
+    std::vector<FLOAT> heap_advances;
+    std::vector<DWRITE_GLYPH_OFFSET> heap_placed;
+    FLOAT* advances = stack_advances;
+    DWRITE_GLYPH_OFFSET* placed = stack_placed;
+    if (glyphs.size() > kStack) {
+        heap_advances.assign(glyphs.size(), 0.0F);
+        heap_placed.resize(glyphs.size());
+        advances = heap_advances.data();
+        placed = heap_placed.data();
+    }
+    for (std::size_t index = 0; index < glyphs.size(); ++index) {
         const auto p = index < offsets.size() ? offsets[index] : Point{};
         placed[index] = {static_cast<FLOAT>(p.x), static_cast<FLOAT>(p.y)};
     }
@@ -325,10 +352,90 @@ Status Surface::draw_glyphs(const Font& font, double size, std::span<const std::
     run.fontEmSize = static_cast<FLOAT>(size);
     run.glyphCount = static_cast<UINT32>(glyphs.size());
     run.glyphIndices = glyphs.data();
-    run.glyphAdvances = advances.data();
-    run.glyphOffsets = placed.data();
+    run.glyphAdvances = advances;
+    run.glyphOffsets = placed;
     impl_->target->DrawGlyphRun(D2D1::Point2F(0, 0), &run, (*made).Get(), DWRITE_MEASURING_MODE_NATURAL);
     return {};
+}
+
+Result<GlyphMask> rasterize_glyphs(const Font& font, double size, std::span<const std::uint16_t> glyphs,
+                                   std::span<const Point> offsets, const Matrix& transform, bool grayscale) {
+    if (glyphs.empty() || size <= 0) return GlyphMask{};
+    auto* factory = win32::dwrite_factory();
+    auto* face = win32::native(font);
+    if (!factory || !face) return Error::unsupported;
+    if (face->IsColorFont()) return Error::unsupported;
+    const double scale = std::max(std::hypot(transform.a, transform.b), std::hypot(transform.c, transform.d));
+    if (size * scale > 256.0) return Error::unsupported;
+
+    constexpr std::size_t kStack = 64;
+    FLOAT stack_advances[kStack]{};
+    DWRITE_GLYPH_OFFSET stack_placed[kStack];
+    std::vector<FLOAT> heap_advances;
+    std::vector<DWRITE_GLYPH_OFFSET> heap_placed;
+    FLOAT* advances = stack_advances;
+    DWRITE_GLYPH_OFFSET* placed = stack_placed;
+    if (glyphs.size() > kStack) {
+        heap_advances.assign(glyphs.size(), 0.0F);
+        heap_placed.resize(glyphs.size());
+        advances = heap_advances.data();
+        placed = heap_placed.data();
+    }
+    for (std::size_t index = 0; index < glyphs.size(); ++index) {
+        const auto p = index < offsets.size() ? offsets[index] : Point{};
+        placed[index] = {static_cast<FLOAT>(p.x), static_cast<FLOAT>(p.y)};
+    }
+    DWRITE_GLYPH_RUN run{};
+    run.fontFace = face;
+    run.fontEmSize = static_cast<FLOAT>(size);
+    run.glyphCount = static_cast<UINT32>(glyphs.size());
+    run.glyphIndices = glyphs.data();
+    run.glyphAdvances = advances;
+    run.glyphOffsets = placed;
+
+    const DWRITE_MATRIX dw_transform{
+        static_cast<FLOAT>(transform.a), static_cast<FLOAT>(transform.b),
+        static_cast<FLOAT>(transform.c), static_cast<FLOAT>(transform.d),
+        static_cast<FLOAT>(transform.tx), static_cast<FLOAT>(transform.ty)};
+    const auto render_mode = grayscale ? DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC : DWRITE_RENDERING_MODE_ALIASED;
+    ComPtr<IDWriteGlyphRunAnalysis> analysis;
+    if (FAILED(factory->CreateGlyphRunAnalysis(&run, &dw_transform, render_mode, DWRITE_MEASURING_MODE_NATURAL,
+                                               DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                                               0.0F, 0.0F, &analysis)))
+        return Error::unsupported;
+
+    RECT bounds{};
+    DWRITE_TEXTURE_TYPE tex_type = DWRITE_TEXTURE_ALIASED_1x1;
+    if (FAILED(analysis->GetAlphaTextureBounds(tex_type, &bounds)))
+        return Error::unsupported;
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+        if (!grayscale) return GlyphMask{};
+        // Fallback if DirectWrite only populates the 3x1 texture for this mode/face.
+        if (FAILED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds)) ||
+            bounds.right <= bounds.left || bounds.bottom <= bounds.top)
+            return GlyphMask{};
+        tex_type = DWRITE_TEXTURE_CLEARTYPE_3x1;
+    }
+    const auto w = static_cast<std::uint32_t>(bounds.right - bounds.left);
+    const auto h = static_cast<std::uint32_t>(bounds.bottom - bounds.top);
+    const std::size_t pixel_count = static_cast<std::size_t>(w) * h;
+    GlyphMask mask;
+    mask.bounds = {bounds.left, bounds.top, bounds.right, bounds.bottom};
+    if (tex_type == DWRITE_TEXTURE_ALIASED_1x1) {
+        mask.alpha.resize(pixel_count);
+        if (FAILED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &bounds, mask.alpha.data(),
+                                                static_cast<UINT32>(pixel_count))))
+            return Error::unsupported;
+    } else {
+        std::vector<std::uint8_t> rgb(pixel_count * 3);
+        if (FAILED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, rgb.data(),
+                                                static_cast<UINT32>(rgb.size()))))
+            return Error::unsupported;
+        mask.alpha.resize(pixel_count);
+        for (std::size_t i = 0; i < pixel_count; ++i)
+            mask.alpha[i] = static_cast<std::uint8_t>((static_cast<unsigned>(rgb[i * 3]) + rgb[i * 3 + 1] + rgb[i * 3 + 2] + 1u) / 3u);
+    }
+    return mask;
 }
 
 } // namespace alchemy::host::gpu

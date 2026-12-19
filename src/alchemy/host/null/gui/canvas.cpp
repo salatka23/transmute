@@ -36,6 +36,9 @@ Status Surface::draw_bitmap(const BgraView&, const Box&, double, Interpolation) 
 Status Surface::draw_glyphs(const Font&, double, std::span<const std::uint16_t>, std::span<const Point>, const Brush&) {
     return Error::unsupported;
 }
+Result<GlyphMask> rasterize_glyphs(const Font&, double, std::span<const std::uint16_t>, std::span<const Point>, const Matrix&, bool) {
+    return Error::unsupported;
+}
 
 } // namespace alchemy::host::gpu
 
