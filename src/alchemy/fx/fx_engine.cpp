@@ -32,6 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
 #endif
@@ -146,35 +147,39 @@ bool for_each_allocation_piece(std::uint64_t begin, std::uint64_t end, Function&
         vm::RegionInfo info;
         if (!vm::query(host(address), info)) return false;
         const auto piece_end = std::min(end, info.base + info.size);
-        if (!function(address, piece_end - address)) return false;
+        if constexpr (std::is_invocable_v<Function, std::uint64_t, std::uint64_t, const vm::RegionInfo&>) {
+            if (!function(address, piece_end - address, info)) return false;
+        } else {
+            if (!function(address, piece_end - address)) return false;
+        }
         address = piece_end;
     }
     return true;
 }
 
 bool commit(std::uint64_t begin, std::uint64_t end) {
-    return for_each_allocation_piece(begin, end, [](std::uint64_t address, std::uint64_t size) {
-        // Shared memory (map_shared_memory, fx views) is committed already.
-        vm::RegionInfo info;
-        if (vm::query(host(address), info) && info.type == vm::Type::mapped && info.committed()) return true;
+    return for_each_allocation_piece(begin, end, [](std::uint64_t address, std::uint64_t size, const vm::RegionInfo& info) {
+        // Shared memory (map_shared_memory, fx views) and already-RW pages are committed already.
+        if (info.committed() &&
+            (info.type == vm::Type::mapped || (info.protect & (0xff | vm::kGuard)) == vm::kReadWrite))
+            return true;
         return vm::commit(host(address), static_cast<std::size_t>(size), vm::kReadWrite) != nullptr;
     });
 }
 
 bool protect(std::uint64_t begin, std::uint64_t end, vm::Protection protection) {
-    return for_each_allocation_piece(begin, end, [protection](std::uint64_t address, std::uint64_t size) {
+    return for_each_allocation_piece(begin, end, [protection](std::uint64_t address, std::uint64_t size, const vm::RegionInfo& info) {
         // Reserved pages of a reservation are inaccessible already (PROT_NONE
         // over a partly committed range); a later commit sets their protection.
-        vm::RegionInfo info;
-        if (protection == vm::kNoAccess && vm::query(host(address), info) && info.state == vm::State::reserved)
-            return true;
+        if (protection == vm::kNoAccess && info.state == vm::State::reserved) return true;
+        if (info.committed() && (info.protect & (0xff | vm::kGuard)) == protection) return true;
         return vm::protect(host(address), static_cast<std::size_t>(size), protection);
     });
 }
 
 void decommit(std::uint64_t begin, std::uint64_t end) {
-    for_each_allocation_piece(begin, end, [](std::uint64_t address, std::uint64_t size) {
-        vm::decommit(host(address), static_cast<std::size_t>(size));
+    for_each_allocation_piece(begin, end, [](std::uint64_t address, std::uint64_t size, const vm::RegionInfo& info) {
+        if (info.committed()) vm::decommit(host(address), static_cast<std::size_t>(size));
         return true;
     });
 }
@@ -182,13 +187,18 @@ void decommit(std::uint64_t begin, std::uint64_t end) {
 // Committed pieces of [begin, end) (vm::query runs). Reserved
 // address space is skipped, so huge sparse reservations cost one query per run.
 template <typename Function>
-void for_each_committed_piece(std::uint64_t begin, std::uint64_t end, Function function) {
+void for_each_committed_piece(std::uint64_t begin, std::uint64_t end, Function&& function) {
     auto address = begin;
     while (address < end) {
         vm::RegionInfo info;
         if (!vm::query(host(address), info)) return;
         const auto piece_end = std::min(end, info.base + info.size);
-        if (info.committed()) function(address, piece_end - address);
+        if (info.committed()) {
+            if constexpr (std::is_invocable_v<Function, std::uint64_t, std::uint64_t, const vm::RegionInfo&>)
+                function(address, piece_end - address, info);
+            else
+                function(address, piece_end - address);
+        }
         address = piece_end;
     }
 }
@@ -1101,8 +1111,9 @@ struct FxEngine::Shared {
             std::unique_lock commit_guard(commit_lock);
             set_pending(begin, end, protection);
             bool protected_all = true;
-            for_each_committed_piece(begin, end, [&](std::uint64_t address, std::uint64_t size) {
-                protected_all = vm::protect(host(address), static_cast<std::size_t>(size), protection) && protected_all;
+            for_each_committed_piece(begin, end, [&](std::uint64_t address, std::uint64_t size, const vm::RegionInfo& info) {
+                if ((info.protect & (0xff | vm::kGuard)) != protection)
+                    protected_all = vm::protect(host(address), static_cast<std::size_t>(size), protection) && protected_all;
             });
             if (!protected_all) throw std::runtime_error("alchemy-fx: VirtualProtect failed");
             return;
@@ -1261,11 +1272,16 @@ struct FxEngine::Shared {
         auto address = align_down(std::max(base, kLowLimit), kGranule);
         const auto end = align_up(base + size, kGranule);
         while (address < end) {
+            const auto g = address / kGranule;
+            if (granules.contains(g)) {
+                address = granules.run_end(g) * kGranule;
+                continue;
+            }
             vm::RegionInfo info;
             if (!vm::query(host(address), info) || info.base > address || info.size <= address - info.base ||
                 info.size > UINT64_MAX - info.base) return false;
             const auto region_end = info.base + info.size;
-            if (info.state != vm::State::free && !ours(address)) {
+            if (info.state != vm::State::free) {
                 if (occupied) *occupied = true;
                 return false;
             }
@@ -1297,12 +1313,13 @@ struct FxEngine::Shared {
         return true;
     }
     [[nodiscard]] bool guest_space_for(std::uint64_t size) const { return guest_space && size >= kLazyCommitMinimum; }
-    void reserve_granules(std::uint64_t begin, std::uint64_t end, bool releasable = false, bool space_wanted = false) {
+    bool reserve_granules(std::uint64_t begin, std::uint64_t end, bool releasable = false, bool space_wanted = false) {
         load_range::release_if_overlaps(begin, end - begin);
         auto granule = align_down(begin, kGranule) / kGranule;
         const auto last = align_up(end, kGranule) / kGranule;
+        bool all_new = true;
         while (granule < last) {
-            if (granules.contains(granule)) { granule = std::min(last, granules.run_end(granule)); continue; }
+            if (granules.contains(granule)) { all_new = false; granule = std::min(last, granules.run_end(granule)); continue; }
             const auto run_end = granules.next(granule, last);
             const bool space = releasable && space_wanted;
             void* reserved = nullptr;
@@ -1324,6 +1341,7 @@ struct FxEngine::Shared {
             granules.insert(granule, run_end);
             granule = run_end;
         }
+        return all_new;
     }
     // Decommits the pages of [begin, end) inside our reservations only (a
     // munmap range may span host memory that is not the guest's).
@@ -1420,14 +1438,17 @@ struct FxEngine::Shared {
         if (!size || base % kPage || base < kLowLimit || base + size < base) return false;
         const auto end = align_up(base + size, kPage);
         if (overlaps(base, size) || !host_free(base, size)) return false;
+        bool all_new = false;
         try {
-            reserve_granules(base, end, true, guest_space_for(end - base));
+            all_new = reserve_granules(base, end, true, guest_space_for(end - base));
         } catch (const std::runtime_error&) {
             return false;   // another host thread took part of it
         }
-        invalidate_committed(base, end);
-        decommit_ours(base, end);
-        forget_pending(base, end);
+        if (!all_new) {
+            invalidate_committed(base, end);
+            decommit_ours(base, end);
+            forget_pending(base, end);
+        }
         if (readable || writable) {
             try {
                 provide(base, end, protection(readable, writable), lazy_commit && end - base >= kLazyCommitMinimum);
@@ -3760,16 +3781,20 @@ void FxEngine::set_memory_access(std::uint64_t base, bool readable, bool writabl
     Region& region = *found;
     const auto begin = align_down(region.base, kPage);
     const auto end = align_up(region.base + region.size, kPage);
+    const auto want = protection(readable, writable);
     if (region.shared) {
+        const bool has_watches = shared_->any_file_watches.load(std::memory_order_acquire);
         // Section views only: the inaccessible tail of a file mapping stays a placeholder.
-        const bool changed = for_each_allocation_piece(begin, end, [&](std::uint64_t address, std::uint64_t size) {
-            vm::RegionInfo info;
-            if (!vm::query(host(address), info)) return false;
+        const bool changed = for_each_allocation_piece(begin, end, [&](std::uint64_t address, std::uint64_t size, const vm::RegionInfo& info) {
             if (!info.committed()) return true;
-            return shared_->protect_views(address, address + size, protection(readable, writable));
+            if (!has_watches) {
+                if ((info.protect & (0xff | vm::kGuard)) == want) return true;
+                return vm::protect(host(address), static_cast<std::size_t>(size), want);
+            }
+            return shared_->protect_views(address, address + size, want);
         });
         if (!changed) throw std::runtime_error("alchemy-fx: VirtualProtect failed");
-    } else if (!protect(begin, end, protection(readable, writable)))
+    } else if (!protect(begin, end, want))
         throw std::runtime_error("alchemy-fx: VirtualProtect failed");
     if (!writable) fx::guest_protection_lowered(region.base, region.size);   // as in protect_range
     if (executable && !region.executable) fx::register_guest_code_memory(region.base, region.size);
@@ -4120,10 +4145,8 @@ void FxEngine::replace_range(std::uint64_t address, std::uint64_t size, bool rea
 void FxEngine::discard_range(std::uint64_t address, std::uint64_t size) {
     std::unique_lock lock(shared_->memory_lock);
     const auto begin = align_down(address, kPage), end = align_up(address + size, kPage);
-    for_each_committed_piece(begin, end, [this](std::uint64_t piece, std::uint64_t length) {
-        vm::RegionInfo info;
-        if (!vm::query(host(piece), info) || info.type != vm::Type::private_memory ||
-            !shared_->ours(piece))
+    for_each_committed_piece(begin, end, [this](std::uint64_t piece, std::uint64_t length, const vm::RegionInfo& info) {
+        if (info.type != vm::Type::private_memory || !shared_->ours(piece))
             return;
         // Pages of translated code would come back as zeros under their translations.
         fx::invalidate_guest_code(piece, length);

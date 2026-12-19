@@ -3,6 +3,7 @@
 #include "alchemy/darwin/corefoundation/cf_encodings.hpp"
 #include "alchemy/darwin/corefoundation/cf_guest_set.hpp"
 #include "alchemy/darwin/libsystem/system_directories.hpp"
+#include "alchemy/engine_adapter.hpp"
 #include "alchemy/hash_map.hpp"
 #include "alchemy/host/files.hpp"
 #include "alchemy/host/locale.hpp"
@@ -231,17 +232,22 @@ Encoded encode(std::span<const std::uint16_t> input, std::uint32_t encoding, std
     }
     return result;
 }
-struct StringPayload : ObjectPayload { std::mutex mutex; std::vector<std::uint16_t> units; std::uint64_t storage{}, utf8_storage{}; std::map<std::uint32_t, std::uint64_t> encoded;
+struct GuestBuffer {
+    std::uint64_t address{};
+    bool heap{};
+    explicit operator bool() const noexcept { return address != 0; }
+};
+struct StringPayload : ObjectPayload { std::mutex mutex; std::vector<std::uint16_t> units; GuestBuffer storage{}, utf8_storage{}; std::map<std::uint32_t, GuestBuffer> encoded;
     // CFMutableString: replace_string_units retires (never frees early) inner
     // pointers handed out before a mutation; they are freed with the string.
-    bool mutable_string{}; std::vector<std::uint64_t> retired;
+    bool mutable_string{}, constant_literal{}; std::vector<GuestBuffer> retired;
     // An external buffer (bind_external_units): `storage` is the caller's, never ours to free.
     bool external{}; std::uint64_t capacity{};
     std::function<std::uint64_t(std::uint64_t, std::uint64_t)> grow;
     std::function<void(std::uint64_t)> release_external;
     // A string implemented by guest code (adopt_guest_string): its object's class, and how to read its characters.
     std::uint64_t guest_class{}; std::function<std::vector<std::uint16_t>(std::uint64_t)> read_guest; };
-struct DataPayload : ObjectPayload { std::mutex mutex; std::vector<std::uint8_t> data; std::uint64_t storage{}, capacity{}; bool mutable_data{}; };
+struct DataPayload : ObjectPayload { std::mutex mutex; std::vector<std::uint8_t> data; GuestBuffer storage{}; std::uint64_t capacity{}; bool mutable_data{}; };
 struct NumberPayload : ObjectPayload { std::int64_t integer{}; double floating{}; unsigned type{}; bool is_float{}; };
 std::uint64_t number_hash(const NumberPayload& number) {
     const auto value = number.is_float ? number.floating : static_cast<double>(number.integer);
@@ -481,18 +487,46 @@ struct CoreFoundation::Impl {
         return context.objects().create(32, class_address(kind), kind, std::move(payload), std::move(destroy), immortal);
     }
     void allocator(std::uint64_t value) { if (!cf_allocators::accepted(context.objects(), value)) invalid("allocators other than the default and CFAllocatorCreate's are unsupported"); }
-    // Writes `units` to new guest storage, retiring the inner pointers handed out for the previous
-    // characters (they stay valid until the string is freed). The payload's mutex is held.
+    GuestBuffer alloc_buffer(std::uint64_t size) {
+        size = std::max<std::uint64_t>(size, 1);
+        if (const auto heap = engine_heap_allocate(context.main_engine(), size, 16))
+            return {*heap, true};
+        return {context.allocate_guest(size), false};
+    }
+    void release_buffer(GuestBuffer buffer) {
+        if (!buffer.address) return;
+        if (buffer.heap) engine_heap_release(context.main_engine(), buffer.address);
+        else context.release_guest(buffer.address);
+    }
+    void release_string_buffers(StringPayload& p) {
+        if (!p.external) release_buffer(p.storage);
+        else if (p.release_external) p.release_external(p.storage.address);
+        release_buffer(p.utf8_storage);
+        for (const auto& [encoding, storage] : p.encoded) { static_cast<void>(encoding); release_buffer(storage); }
+        for (const auto& storage : p.retired) release_buffer(storage);
+    }
+    // Replaces `units` and retires any previously materialized guest character
+    // pointers (they stay valid until the string is freed). New guest storage
+    // is allocated lazily only if a caller asks for CFStringGetCharactersPtr.
+    // The payload's mutex is held.
     void swap_string_units(StringPayload& p, std::vector<std::uint16_t> units) {
-        const auto storage = context.allocate_guest((units.size() + 1) * 2);
-        std::vector<std::uint8_t> data((units.size() + 1) * 2);
-        for (std::size_t at = 0; at < units.size(); ++at) { data[at * 2] = static_cast<std::uint8_t>(units[at]); data[at * 2 + 1] = static_cast<std::uint8_t>(units[at] >> 8); }
-        memory().write_bytes(storage, data);
         if (p.storage) p.retired.push_back(p.storage);
         if (p.utf8_storage) p.retired.push_back(p.utf8_storage);
-        for (const auto [encoding, old] : p.encoded) { static_cast<void>(encoding); p.retired.push_back(old); }
-        p.utf8_storage = 0; p.encoded.clear();
-        p.storage = storage; p.units = std::move(units);
+        for (const auto& [encoding, old] : p.encoded) { static_cast<void>(encoding); p.retired.push_back(old); }
+        p.storage = {}; p.utf8_storage = {}; p.encoded.clear();
+        p.units = std::move(units);
+    }
+    std::uint64_t ensure_characters_ptr(StringPayload& p) {
+        std::lock_guard lock(p.mutex);
+        if (p.external || p.constant_literal) return p.storage.address;
+        if (!p.storage) {
+            const auto storage = alloc_buffer((p.units.size() + 1) * 2);
+            std::vector<std::uint8_t> data((p.units.size() + 1) * 2);
+            for (std::size_t at = 0; at < p.units.size(); ++at) { data[at * 2] = static_cast<std::uint8_t>(p.units[at]); data[at * 2 + 1] = static_cast<std::uint8_t>(p.units[at] >> 8); }
+            memory().write_bytes(storage.address, data);
+            p.storage = storage;
+        }
+        return p.storage.address;
     }
     // A string implemented by guest code joins the store as a forwarding record (retain/release are the
     // object's own) with a copy of its characters, which every lookup checks again (current_guest_string).
@@ -503,11 +537,7 @@ struct CoreFoundation::Impl {
         p->read_guest = std::move(read);
         swap_string_units(*p, p->read_guest(address));
         context.objects().adopt_forwarding(address, 16, class_address, std::move(retain), std::move(release), ObjectKind::string, p,
-            [this, p](auto) {
-                context.release_guest(p->storage); if (p->utf8_storage) context.release_guest(p->utf8_storage);
-                for (const auto [encoding, storage] : p->encoded) { static_cast<void>(encoding); context.release_guest(storage); }
-                for (const auto storage : p->retired) context.release_guest(storage);
-            });
+            [this, p](auto) { release_string_buffers(*p); });
     }
     // Arrays and dictionaries implemented by guest code (Swift's bridged collections) join the store the same
     // way, with their elements read through -count/-objectAtIndex: or -keyEnumerator/-objectForKey:. The
@@ -612,6 +642,7 @@ struct CoreFoundation::Impl {
         }
         const auto flags = memory().read32(address + 8); const auto buffer = memory().read64(address + 16); const auto length = count(memory().read64(address + 24));
         auto payload = std::make_shared<StringPayload>();
+        payload->constant_literal = true;
         if ((flags & 0xfff) == 0x7c8) payload->units = decode(bytes(memory(), buffer, length), utf8_encoding);
         else if ((flags & 0xfff) == 0x7d0) payload->units = decode(bytes(memory(), buffer, length * 2), utf16le);
         else invalid("unsupported constant CFString flags");
@@ -678,29 +709,27 @@ struct CoreFoundation::Impl {
     }
     std::uint64_t string(std::vector<std::uint16_t> units, bool immortal = false) {
         auto p = std::make_shared<StringPayload>(); p->units = std::move(units);
-        p->storage = context.allocate_guest((p->units.size() + 1) * 2);
-        std::vector<std::uint8_t> data((p->units.size() + 1) * 2);
-        for (std::size_t at = 0; at < p->units.size(); ++at) { data[at * 2] = static_cast<std::uint8_t>(p->units[at]); data[at * 2 + 1] = static_cast<std::uint8_t>(p->units[at] >> 8); }
-        memory().write_bytes(p->storage, data);
-        return create(ObjectKind::string, p, [this, p](auto) {
-            if (!p->external) context.release_guest(p->storage);
-            else if (p->release_external) p->release_external(p->storage);
-            if (p->utf8_storage) context.release_guest(p->utf8_storage);
-            for (const auto [encoding, storage] : p->encoded) { static_cast<void>(encoding); context.release_guest(storage); }
-            for (const auto storage : p->retired) context.release_guest(storage);
-        }, immortal);
+        return create(ObjectKind::string, p, [this, p](auto) { release_string_buffers(*p); }, immortal);
     }
     std::uint64_t data(std::vector<std::uint8_t> value, bool mutable_data) {
         auto p = std::make_shared<DataPayload>(); p->data = std::move(value); p->mutable_data = mutable_data;
-        p->capacity = std::max<std::uint64_t>(p->data.size(), 1); p->storage = context.allocate_guest(p->capacity); memory().write_bytes(p->storage, p->data);
-        const auto result = create(ObjectKind::data, p, [this, p](auto) { context.release_guest(p->storage); });
+        const auto result = create(ObjectKind::data, p, [this, p](auto) { release_buffer(p->storage); });
         classify(result, ObjectKind::data, mutable_data);
         return result;
     }
-    void sync_data(DataPayload& p) { if (!p.data.empty()) memory().read_bytes(p.storage, p.data); }
+    std::uint64_t ensure_data_ptr(DataPayload& p) {
+        if (!p.storage) {
+            p.capacity = std::max<std::uint64_t>(p.data.size(), 1);
+            p.storage = alloc_buffer(p.capacity);
+            if (!p.data.empty()) memory().write_bytes(p.storage.address, p.data);
+        }
+        return p.storage.address;
+    }
+    void sync_data(DataPayload& p) { if (p.storage && !p.data.empty()) memory().read_bytes(p.storage.address, p.data); }
     void write_data(DataPayload& p) {
-        if (p.data.size() > p.capacity) { const auto fresh = context.allocate_guest(p.data.size()); context.release_guest(p.storage); p.storage = fresh; p.capacity = p.data.size(); }
-        memory().write_bytes(p.storage, p.data);
+        if (!p.storage) return;
+        if (p.data.size() > p.capacity) { const auto fresh = alloc_buffer(p.data.size()); release_buffer(p.storage); p.storage = fresh; p.capacity = p.data.size(); }
+        if (!p.data.empty()) memory().write_bytes(p.storage.address, p.data);
     }
     // Key callbacks equal to kCFCopyStringDictionaryKeyCallBacks (the record itself or a copy of it).
     bool copy_string_keys(std::uint64_t supplied) {
@@ -973,13 +1002,13 @@ struct CoreFoundation::Impl {
         const auto out = encode(p->units, encoding, 0, false);
         if (out.units != p->units.size()) return 0;
         std::lock_guard lock(p->mutex);
-        if (encoding == utf8_encoding && p->utf8_storage) return p->utf8_storage;
-        if (const auto found = p->encoded.find(encoding); found != p->encoded.end()) return found->second;
+        if (encoding == utf8_encoding && p->utf8_storage) return p->utf8_storage.address;
+        if (const auto found = p->encoded.find(encoding); found != p->encoded.end()) return found->second.address;
         const auto terminator = is_utf32(encoding) ? 4U : encoding == utf16 || encoding == utf16le || encoding == utf16be ? 2U : 1U;
-        const auto storage = context.allocate_guest(out.bytes.size() + terminator);
-        memory().write_bytes(storage, out.bytes); memory().fill_bytes(storage + out.bytes.size(), 0, terminator);
+        const auto storage = alloc_buffer(out.bytes.size() + terminator);
+        memory().write_bytes(storage.address, out.bytes); memory().fill_bytes(storage.address + out.bytes.size(), 0, terminator);
         if (encoding == utf8_encoding) p->utf8_storage = storage; else p->encoded.emplace(encoding, storage);
-        return storage;
+        return storage.address;
     }
     std::uint64_t make_url(std::string_view path, bool directory) {
         if (path.find('\0') != std::string_view::npos) invalid("NUL in file URL path");
@@ -1262,8 +1291,8 @@ void CoreFoundation::Impl::install_all() {
     install("CFStringGetLength", 1, [this](auto a) { return payload<StringPayload>(a[0], ObjectKind::string)->units.size(); });
     install("CFStringGetCharacterAtIndex", 2, [this](auto a) { const auto p = payload<StringPayload>(a[0], ObjectKind::string); range(p->units.size(), a[1], 1); return p->units[static_cast<std::size_t>(a[1])]; });
     install("CFStringGetCharacters", 4, [this](auto a) { const auto p = payload<StringPayload>(a[0], ObjectKind::string); range(p->units.size(), a[1], a[2]); const auto converted = encode(std::span(p->units).subspan(static_cast<std::size_t>(a[1]), static_cast<std::size_t>(a[2])), utf16le, 0, false); memory().write_bytes(a[3], converted.bytes); return 0; });
-    install("CFStringGetCharactersPtr", 1, [this](auto a) { return payload<StringPayload>(a[0], ObjectKind::string)->storage; });
-    install("CFStringGetCStringPtr", 2, [this](auto a) { const auto p = payload<StringPayload>(a[0], ObjectKind::string); if (a[1] != utf8_encoding && a[1] != ascii) return std::uint64_t{0}; const auto out = encode(p->units, static_cast<std::uint32_t>(a[1]), 0, false); if (out.units != p->units.size()) return std::uint64_t{0}; std::lock_guard lock(p->mutex); if (!p->utf8_storage) { p->utf8_storage = context.allocate_guest(out.bytes.size() + 1); memory().write_bytes(p->utf8_storage, out.bytes); memory().write8(p->utf8_storage + out.bytes.size(), 0); } return p->utf8_storage; });
+    install("CFStringGetCharactersPtr", 1, [this](auto a) { return ensure_characters_ptr(*payload<StringPayload>(a[0], ObjectKind::string)); });
+    install("CFStringGetCStringPtr", 2, [this](auto a) { const auto p = payload<StringPayload>(a[0], ObjectKind::string); if (a[1] != utf8_encoding && a[1] != ascii) return std::uint64_t{0}; const auto out = encode(p->units, static_cast<std::uint32_t>(a[1]), 0, false); if (out.units != p->units.size()) return std::uint64_t{0}; std::lock_guard lock(p->mutex); if (!p->utf8_storage) { p->utf8_storage = alloc_buffer(out.bytes.size() + 1); memory().write_bytes(p->utf8_storage.address, out.bytes); memory().write8(p->utf8_storage.address + out.bytes.size(), 0); } return p->utf8_storage.address; });
     install("CFStringGetCString", 4, [this](auto a) { const auto p = payload<StringPayload>(a[0], ObjectKind::string); const auto encoding = static_cast<std::uint32_t>(a[3]); if (!c_string_encoding(encoding)) invalid("C strings cannot be in a UTF-16 or UTF-32 encoding"); if (!a[2] || a[2] > limit) return std::uint64_t{0}; const auto out = encode(p->units, encoding, 0, false, a[2] - 1); if (out.units != p->units.size()) return std::uint64_t{0}; memory().write_bytes(a[1], out.bytes); memory().write8(a[1] + out.bytes.size(), 0); return std::uint64_t{1}; });
     install("CFStringGetBytes", 9, [this](auto a) { const auto p = payload<StringPayload>(a[0], ObjectKind::string); range(p->units.size(), a[1], a[2]); const auto out = encode(std::span(p->units).subspan(static_cast<std::size_t>(a[1]), static_cast<std::size_t>(a[2])), static_cast<std::uint32_t>(a[3]), static_cast<std::uint8_t>(a[4]), static_cast<std::uint8_t>(a[5]) != 0, a[6] ? count(a[7]) : UINT64_MAX); if (a[6]) memory().write_bytes(a[6], out.bytes); if (a[8]) memory().write64(a[8], out.bytes.size()); return out.units; });
     install("CFStringGetMaximumSizeForEncoding", 2, [](auto a) { if (a[0] > INT64_MAX) return UINT64_MAX; std::uint64_t factor; switch (a[1]) { case ascii: case latin1: factor = 1; break; case utf8_encoding: factor = 3; break; case utf16: case utf16le: case utf16be: factor = 2; break; case utf32: case utf32le: case utf32be: factor = 4; break; default: factor = cf_encodings::max_bytes_per_unit(static_cast<std::uint32_t>(a[1])); if (!factor) invalid("unsupported string encoding"); } return a[0] > INT64_MAX / factor ? UINT64_MAX : a[0] * factor; });
@@ -1275,8 +1304,8 @@ void CoreFoundation::Impl::install_all() {
     install("CFDataCreateMutable", 2, [this](auto a) { allocator(a[0]); count(a[1]); return data({}, true); });
     install("CFDataCreateMutableCopy", 3, [this](auto a) { allocator(a[0]); count(a[1]); payload<DataPayload>(a[2], ObjectKind::data); return copy(a[2], true); });
     install("CFDataGetLength", 1, [this](auto a) { payload<DataPayload>(a[0], ObjectKind::data); return length(a[0]); });
-    install("CFDataGetBytePtr", 1, [this](auto a) { const auto p = payload<DataPayload>(a[0], ObjectKind::data); std::lock_guard lock(p->mutex); return p->storage; });
-    install("CFDataGetMutableBytePtr", 1, [this](auto a) { const auto p = payload<DataPayload>(a[0], ObjectKind::data); std::lock_guard lock(p->mutex); if (!p->mutable_data) invalid("mutation of immutable data"); return p->storage; });
+    install("CFDataGetBytePtr", 1, [this](auto a) { const auto p = payload<DataPayload>(a[0], ObjectKind::data); std::lock_guard lock(p->mutex); return ensure_data_ptr(*p); });
+    install("CFDataGetMutableBytePtr", 1, [this](auto a) { const auto p = payload<DataPayload>(a[0], ObjectKind::data); std::lock_guard lock(p->mutex); if (!p->mutable_data) invalid("mutation of immutable data"); return ensure_data_ptr(*p); });
     install("CFDataGetBytes", 4, [this](auto a) { const auto p = payload<DataPayload>(a[0], ObjectKind::data); std::lock_guard lock(p->mutex); sync_data(*p); range(p->data.size(), a[1], a[2]); memory().write_bytes(a[3], std::span(p->data).subspan(static_cast<std::size_t>(a[1]), static_cast<std::size_t>(a[2]))); return 0; });
     auto change_data = [this](std::uint64_t address, std::uint64_t at, std::uint64_t removed, std::vector<std::uint8_t> added) { const auto p = payload<DataPayload>(address, ObjectKind::data); std::lock_guard lock(p->mutex); if (!p->mutable_data) invalid("mutation of immutable data"); sync_data(*p); range(p->data.size(), at, removed); count(p->data.size() - removed + added.size()); const auto pos = p->data.begin() + static_cast<std::ptrdiff_t>(at); p->data.erase(pos, pos + static_cast<std::ptrdiff_t>(removed)); p->data.insert(p->data.begin() + static_cast<std::ptrdiff_t>(at), added.begin(), added.end()); write_data(*p); };
     install("CFDataAppendBytes", 3, [this, change_data](auto a) { change_data(a[0], length(a[0]), 0, bytes(memory(), a[1], a[2])); return 0; });
@@ -1552,15 +1581,15 @@ void CoreFoundation::replace_string_units(std::uint64_t object, std::vector<std:
     if (!p->mutable_string) invalid("mutation of an immutable string");
     if (p->external) {
         if (units.size() > p->capacity) {
-            p->storage = p->grow(p->storage, units.size());
+            p->storage.address = p->grow(p->storage.address, units.size());
             p->capacity = units.size();
         }
         std::vector<std::uint8_t> data(units.size() * 2);
         for (std::size_t at = 0; at < units.size(); ++at) { data[at * 2] = static_cast<std::uint8_t>(units[at]); data[at * 2 + 1] = static_cast<std::uint8_t>(units[at] >> 8); }
-        if (!data.empty()) impl_->memory().write_bytes(p->storage, data);
+        if (!data.empty()) impl_->memory().write_bytes(p->storage.address, data);
         if (p->utf8_storage) p->retired.push_back(p->utf8_storage);
-        for (const auto [encoding, old] : p->encoded) { static_cast<void>(encoding); p->retired.push_back(old); }
-        p->utf8_storage = 0; p->encoded.clear();
+        for (const auto& [encoding, old] : p->encoded) { static_cast<void>(encoding); p->retired.push_back(old); }
+        p->utf8_storage = {}; p->encoded.clear();
         p->units = std::move(units);
         return;
     }
@@ -1599,15 +1628,15 @@ void CoreFoundation::bind_external_units(std::uint64_t object, std::uint64_t buf
         if (!p->external) invalid("CFStringSetExternalCharactersNoCopy on a string without external characters");
     } else {
         if (p->external) invalid("external characters bound twice");
-        p->retired.push_back(p->storage);   // the string's own storage until now
+        if (p->storage) p->retired.push_back(p->storage);   // the string's own storage until now
         p->grow = std::move(grow);
         p->release_external = std::move(release);
         p->external = true;
     }
     if (p->utf8_storage) p->retired.push_back(p->utf8_storage);
-    for (const auto [encoding, old] : p->encoded) { static_cast<void>(encoding); p->retired.push_back(old); }
-    p->utf8_storage = 0; p->encoded.clear();
-    p->storage = buffer;
+    for (const auto& [encoding, old] : p->encoded) { static_cast<void>(encoding); p->retired.push_back(old); }
+    p->utf8_storage = {}; p->encoded.clear();
+    p->storage = {buffer, false};
     p->capacity = capacity;
     p->units = std::move(units);
 }
