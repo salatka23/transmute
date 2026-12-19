@@ -299,6 +299,9 @@ public:
     std::uint32_t attach(std::uint32_t name) override;
     std::optional<Event> poll(transmute::GuestMemory& memory, std::uint32_t name, std::uint32_t fflags, std::uint64_t ext0,
                               std::uint64_t ext1) override;
+    std::optional<Event> poll_filtered(transmute::GuestMemory& memory, std::uint32_t name, std::uint32_t fflags,
+                                       std::uint64_t ext0, std::uint64_t ext1, bool edge,
+                                       std::uint64_t cleared_stamp) override;
     bool newer(std::uint32_t name, std::uint64_t stamp) override;
     // Diagnostics (hang dumps): the receive rights of this space whose oldest
     // queued message has waited longer than `older_than` (name, queue length,
@@ -306,7 +309,10 @@ public:
     [[nodiscard]] std::string describe_stale_queues(std::chrono::milliseconds older_than);
     bool dead_name(std::uint32_t name) override;
     std::uint64_t epoch() override;
+    std::uint64_t wake_epoch() override;
     void wait(std::uint64_t seen, std::chrono::steady_clock::duration limit) override;
+    void wait_port(std::uint32_t name, std::uint64_t seen_epoch, std::uint64_t seen_wake, bool edge,
+                   std::uint64_t cleared_stamp, std::chrono::steady_clock::duration limit) override;
     void wake() override;
 
     // Test and diagnostics: the number of live (active) ports and names.
@@ -411,8 +417,10 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     std::atomic<std::uint64_t> epoch_{0};
+    std::atomic<std::uint64_t> wake_epoch_{0};
     std::uint64_t stamp_{}, port_ids_{};
     std::uint32_t send_waiters_{}, epoch_waiters_{}, migrating_waiters_{};
+    std::vector<std::condition_variable*> active_port_waiters_;
     std::map<Name, Entry> entries_;
     std::map<Name, std::shared_ptr<Port>> kernel_ports_;
     std::uint32_t next_index_{first_index};

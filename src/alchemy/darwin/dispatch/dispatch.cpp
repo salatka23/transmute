@@ -400,6 +400,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> notifications;   // queue (retained), block (copied)
     };
     std::map<std::uint64_t, std::shared_ptr<BlockState>> dispatch_blocks;
+    std::atomic<std::uint32_t> dispatch_block_count{};
     std::uint64_t block_invoke{}, block_dispose{}, block_descriptor{};
     std::array<std::uint64_t, 5> global{}, overcommit{};
     std::uint64_t main_queue{}, concurrent_attribute{}, serial_attribute{};
@@ -409,6 +410,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     std::mutex pool_mutex;
     std::deque<Task> tasks;
     unsigned waiting_workers{};
+    unsigned notified_workers{};
     unsigned live_workers{};
     std::uint64_t next_task{1};
     std::condition_variable pool_changed;
@@ -810,6 +812,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         static const unsigned max_pool_workers = std::clamp(std::thread::hardware_concurrency() * 8u, 64u, 256u);
         std::uint64_t id;
         bool spawn_worker;
+        bool notify_worker{};
         {
             std::lock_guard lock(pool_mutex);
             id = next_task++;
@@ -821,9 +824,17 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
                 tasks.insert(pos, Task{id, priority, std::move(run)});
             }
             spawn_worker = tasks.size() > waiting_workers && live_workers < max_pool_workers;
-            if (spawn_worker) ++live_workers;
+            if (spawn_worker) {
+                ++live_workers;
+            } else if (waiting_workers > notified_workers) {
+                ++notified_workers;
+                notify_worker = true;
+            }
         }
-        if (!spawn_worker) { pool_changed.notify_one(); return true; }
+        if (!spawn_worker) {
+            if (notify_worker) pool_changed.notify_one();
+            return true;
+        }
         bool started{};
         try { started = spawn(worker_entry, 0, true); }
         catch (...) {
@@ -833,12 +844,20 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         }
         if (!started) {
             bool has_other{};
+            bool notify_other{};
             {
                 std::lock_guard lock(pool_mutex);
                 --live_workers;
                 has_other = live_workers > 0;
+                if (has_other && waiting_workers > notified_workers) {
+                    ++notified_workers;
+                    notify_other = true;
+                }
             }
-            if (has_other && !exiting()) { pool_changed.notify_one(); return true; }
+            if (has_other && !exiting()) {
+                if (notify_other) pool_changed.notify_one();
+                return true;
+            }
             if (!exiting() && withdraw(id))
                 throw std::runtime_error("dispatch could not start a worker thread (errno 35)");
             return !withdraw(id);
@@ -885,9 +904,12 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if (exiting()) return;
             ++waiting_workers;
             const auto until = std::chrono::steady_clock::now() + idle_period;
-            while (tasks.empty() && !exiting() && std::chrono::steady_clock::now() < until)
+            while (tasks.empty() && !exiting() && std::chrono::steady_clock::now() < until) {
                 pool_changed.wait_for(lock, poll_period);
+                if (notified_workers) --notified_workers;
+            }
             --waiting_workers;
+            if (notified_workers > waiting_workers) notified_workers = waiting_workers;
             if (tasks.empty()) return;
         }
     }
@@ -1324,8 +1346,10 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         try {
             value = find_queue(address);
             if (!work.barrier && work.block && value->kind == Kind::concurrent && !value->immortal) {
-                std::lock_guard meta_lock(metadata);
-                work.barrier = barrier_locked(*value, work);
+                if (dispatch_block_count.load(std::memory_order_acquire) != 0) {
+                    std::lock_guard meta_lock(metadata);
+                    work.barrier = barrier_locked(*value, work);
+                }
             } else if (value->kind != Kind::concurrent || value->immortal) {
                 work.barrier = false;
             }
@@ -2781,6 +2805,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             memory.write64(wrapper + 24, block_descriptor);
             std::lock_guard lock(metadata);
             dispatch_blocks.emplace(wrapper, state);
+            dispatch_block_count.fetch_add(1, std::memory_order_release);
         } catch (...) {
             static_cast<void>(call("_free", {wrapper}));
             if (state->original) static_cast<void>(call("__Block_release", {state->original}));
@@ -2829,6 +2854,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             if (found == dispatch_blocks.end()) return;
             state = found->second;
             dispatch_blocks.erase(found);
+            dispatch_block_count.fetch_sub(1, std::memory_order_release);
         }
         static_cast<void>(call("__Block_release", {state->original}));
         for (const auto& [target, notification] : state->notifications) {

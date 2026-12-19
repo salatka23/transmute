@@ -152,7 +152,7 @@ void MachIpc::touch() {
 
 void MachIpc::notify_port_recv(Port& port, bool all) {
     if (port.recv_waiters && port.recv_cv) {
-        if (all) port.recv_cv->notify_all();
+        if (all || port.recv_waiters > 1) port.recv_cv->notify_all();
         else port.recv_cv->notify_one();
     }
     for (auto* set : port.sets) notify_set_recv(*set, all);
@@ -160,7 +160,7 @@ void MachIpc::notify_port_recv(Port& port, bool all) {
 
 void MachIpc::notify_set_recv(PortSet& set, bool all) {
     if (set.recv_waiters && set.recv_cv) {
-        if (all) set.recv_cv->notify_all();
+        if (all || set.recv_waiters > 1) set.recv_cv->notify_all();
         else set.recv_cv->notify_one();
     }
 }
@@ -1723,7 +1723,14 @@ std::uint32_t MachIpc::attach(std::uint32_t name) {
 
 std::optional<MachPortEvents::Event> MachIpc::poll(transmute::GuestMemory& memory, std::uint32_t name, std::uint32_t fflags,
                                                    std::uint64_t ext0, std::uint64_t ext1) {
+    return poll_filtered(memory, name, fflags, ext0, ext1, false, 0);
+}
+
+std::optional<MachPortEvents::Event> MachIpc::poll_filtered(transmute::GuestMemory& memory, std::uint32_t name,
+                                                            std::uint32_t fflags, std::uint64_t ext0, std::uint64_t ext1,
+                                                            bool edge, std::uint64_t cleared_stamp) {
     Lock lock(mutex_);
+    if (edge && newest(name) <= cleared_stamp) return std::nullopt;
     std::uint32_t error{};
     const auto port = ready_port(name, error);
     if (error || !port) return std::nullopt;
@@ -1796,6 +1803,10 @@ std::uint64_t MachIpc::epoch() {
     return epoch_.load(std::memory_order_acquire);
 }
 
+std::uint64_t MachIpc::wake_epoch() {
+    return wake_epoch_.load(std::memory_order_acquire);
+}
+
 void MachIpc::wait(std::uint64_t seen, std::chrono::steady_clock::duration limit) {
     if (epoch_.load(std::memory_order_acquire) != seen) return;
     Lock lock(mutex_);
@@ -1805,10 +1816,65 @@ void MachIpc::wait(std::uint64_t seen, std::chrono::steady_clock::duration limit
     --epoch_waiters_;
 }
 
+void MachIpc::wait_port(std::uint32_t name, std::uint64_t seen_epoch, std::uint64_t seen_wake, bool edge,
+                        std::uint64_t cleared_stamp, std::chrono::steady_clock::duration limit) {
+    if (wake_epoch_.load(std::memory_order_acquire) != seen_wake) return;
+    Lock lock(mutex_);
+    if (wake_epoch_.load(std::memory_order_relaxed) != seen_wake) return;
+    auto* entry = find(name);
+    if (!entry || (!entry->receive && !entry->set)) {
+        if (epoch_.load(std::memory_order_relaxed) != seen_epoch) return;
+        ++epoch_waiters_;
+        changed_.wait_for(lock, limit, [&] { return epoch_.load(std::memory_order_relaxed) != seen_epoch; });
+        --epoch_waiters_;
+        return;
+    }
+    std::shared_ptr<Port> port = entry->receive ? entry->port : nullptr;
+    std::shared_ptr<PortSet> set = !port ? entry->set : nullptr;
+    const auto ready = [&]() -> bool {
+        if (wake_epoch_.load(std::memory_order_relaxed) != seen_wake) return true;
+        const auto* cur = find(name);
+        if (!cur || (port ? (!cur->receive || cur->port != port) : (!cur->set || cur->set != set))) return true;
+        if (edge) return newest(name) > cleared_stamp;
+        std::uint32_t error{};
+        return ready_port(name, error) != nullptr || error != 0;
+    };
+    if (ready()) return;
+    std::condition_variable* cv = nullptr;
+    std::uint32_t* waiters = nullptr;
+    if (port) {
+        if (!port->recv_cv) port->recv_cv = std::make_unique<std::condition_variable>();
+        cv = port->recv_cv.get();
+        waiters = &port->recv_waiters;
+    } else {
+        if (!set->recv_cv) set->recv_cv = std::make_unique<std::condition_variable>();
+        cv = set->recv_cv.get();
+        waiters = &set->recv_waiters;
+    }
+    ++(*waiters);
+    active_port_waiters_.push_back(cv);
+    struct Guard {
+        std::uint32_t* waiters;
+        std::vector<std::condition_variable*>& list;
+        std::condition_variable* cv;
+        ~Guard() {
+            --(*waiters);
+            const auto it = std::find(list.begin(), list.end(), cv);
+            if (it != list.end()) {
+                *it = list.back();
+                list.pop_back();
+            }
+        }
+    } guard{waiters, active_port_waiters_, cv};
+    cv->wait_for(lock, limit, ready);
+}
+
 void MachIpc::wake() {
     std::lock_guard lock(mutex_);
+    wake_epoch_.fetch_add(1, std::memory_order_release);
     epoch_.fetch_add(1, std::memory_order_release);
     if (epoch_waiters_) changed_.notify_all();
+    for (auto* cv : active_port_waiters_) cv->notify_all();
 }
 
 } // namespace alchemy::libsystem::mach

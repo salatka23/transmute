@@ -38,6 +38,14 @@ public:
     // ext1 with the trailer that `fflags` requests.
     virtual std::optional<Event> poll(transmute::GuestMemory& memory, std::uint32_t name, std::uint32_t fflags,
                                       std::uint64_t ext0, std::uint64_t ext1) = 0;
+    // Like poll(), but when `edge` is true only reports a message newer than
+    // `cleared_stamp` (single lock acquisition).
+    virtual std::optional<Event> poll_filtered(transmute::GuestMemory& memory, std::uint32_t name, std::uint32_t fflags,
+                                               std::uint64_t ext0, std::uint64_t ext1, bool edge,
+                                               std::uint64_t cleared_stamp) {
+        if (edge && !newer(name, cleared_stamp)) return std::nullopt;
+        return poll(memory, name, fflags, ext0, ext1);
+    }
     // A message newer than `stamp` (Event::stamp) is queued on `name`.
     virtual bool newer(std::uint32_t name, std::uint64_t stamp) = 0;
     // `name` is a dead name (its port died): DISPATCH_MACH_SEND_DEAD.
@@ -45,7 +53,20 @@ public:
     // A counter that changes whenever a message is queued or a port changes
     // state; wait() returns early when it differs from `seen`.
     virtual std::uint64_t epoch() = 0;
+    // A counter bumped by wake() (kqueue changelist / EVFILT_USER updates),
+    // independent of enqueues on unrelated ports.
+    virtual std::uint64_t wake_epoch() { return epoch(); }
     virtual void wait(std::uint64_t seen, std::chrono::steady_clock::duration limit) = 0;
+    // Targeted wait for a single watched receive right or port set `name`:
+    // wakes only on activity for `name` (or its members) or wake().
+    virtual void wait_port(std::uint32_t name, std::uint64_t seen_epoch, std::uint64_t seen_wake, bool edge,
+                           std::uint64_t cleared_stamp, std::chrono::steady_clock::duration limit) {
+        static_cast<void>(name);
+        static_cast<void>(seen_wake);
+        static_cast<void>(edge);
+        static_cast<void>(cleared_stamp);
+        wait(seen_epoch, limit);
+    }
     // Wakes any thread blocked in wait() (e.g., when a kqueue watching a Mach
     // port receives a changelist update or EVFILT_USER trigger on another thread).
     virtual void wake() {}
