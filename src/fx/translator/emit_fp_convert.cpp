@@ -305,6 +305,25 @@ bool f2i_scalar(FpEmit& e, const Inst& in) {
     return true;
 }
 
+// Exact AVX signed 32-bit float->int conversion (cold fallback for NaN,
+// >= 2^31, or non-RN FPCR.RMode). Leaves `x` untouched unless `dst == x`.
+void emit_f2i_s32_cold_exact(x64::Assembler* as, Xmm dst, Xmm x, Xmm t0, Xmm t1, Xmm t2, const Mem& two31_mem,
+                             bool round_rn) {
+    Xmm src = x;
+    if (round_rn) {
+        as->vex_rr(vex_of(op::roundps), false, x64::id(t2), 0, x64::id(x));
+        as->db(0x00);   // RN (ties to even), exact
+        src = t2;
+    }
+    as->vex_rr(vex_of(op::cvttps2dq), false, x64::id(t0), 0, x64::id(src));
+    as->vex_rm(vex_of(op::cmpps), false, x64::id(t1), x64::id(src), two31_mem, 1);
+    as->db(pred_nlt);
+    as->vex_rr(vex_of(op::pxor), false, x64::id(t0), x64::id(t0), x64::id(t1));
+    as->vex_rr(vex_of(op::cmpps), false, x64::id(t1), x64::id(src), x64::id(src));
+    as->db(pred_ord);
+    as->vex_rr(vex_of(op::pand), false, x64::id(dst), x64::id(t0), x64::id(t1));
+}
+
 // Vector float -> integer for S and D elements.
 bool f2i_vector(FpEmit& e, const Inst& in) {
     const Shape s = in.sh;
@@ -318,6 +337,55 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
     if (!s.q && !zsrc) {
         e.movq(T[3], x);   // clean upper lanes: no spurious exceptions
         x = T[3];
+    }
+    constexpr std::uint32_t two31 = 0x4f000000u;
+    // Signed 32-bit FCVTZS / FCVTNS fast path (AVX, 128-bit result): x86
+    // vcvttps2dq / vcvtps2dq (when FPCR.RMode == RN) are already bit-exact
+    // and flag-exact whenever every lane is ordered and < 2^31.
+    if (s.es == 32 && !in.is_unsigned && e.avx() && w == 128 && e.ctx.can_defer_cold() &&
+        (in.rnd == Rnd::z || in.rnd == Rnd::n)) {
+        const bool is_rn = in.rnd == Rnd::n;
+        const Xmm d = e.dest(in.rd);
+        const LaneGuard guard = rare_guard(e);
+        const Mem two31_mem = e.ksplat(32, two31);
+        const auto cold = e.as.new_label(), done = e.as.new_label();
+        e.op_i(op::cmpps, T[0], x, Opnd::at(two31_mem), pred_nlt_uq);
+        if (is_rn) {
+            if (guard.jrcxz) {
+                const auto rn_ok = e.as.new_label();
+                e.as.movzx(32, Gp::rcx, ctx_mem(kFpcrDisp + 2), 8);
+                e.as.jrcxz_short(rn_ok);
+                e.as.jmp(cold);
+                e.as.bind(rn_ok);
+            } else {
+                e.as.test(8, ctx_mem(kFpcrDisp + 2), 0xc0);
+                e.as.jcc(Cond::ne, cold);
+            }
+        }
+        if (guard.ptest) {
+            e.as.vex_rr(vex_of(op::ptest), false, x64::id(T[0]), 0, x64::id(T[0]));
+            e.as.jcc(Cond::ne, cold);
+        } else if (guard.jrcxz) {
+            const auto ok = e.as.new_label();
+            e.as.movmskps(Gp::rcx, T[0]);
+            e.as.jrcxz_short(ok);
+            e.as.jmp(cold);
+            e.as.bind(ok);
+        } else {
+            e.as.movmskps(guard.reg, T[0]);
+            e.as.test(32, guard.reg, guard.reg);
+            e.as.jcc(Cond::ne, cold);
+        }
+        e.un(is_rn ? op::cvtps2dq : op::cvttps2dq, d, x);
+        e.as.bind(done);
+        auto* const as = &e.as;
+        const Xmm t0 = T[0], t1 = T[1], t2 = T[2];
+        e.ctx.defer_cold([as, cold, done, d, x, t0, t1, t2, two31_mem, is_rn]() {
+            as->bind(cold);
+            emit_f2i_s32_cold_exact(as, d, x, t0, t1, t2, two31_mem, is_rn);
+            as->jmp(done);
+        });
+        return true;
     }
     x = prepare_f2i(e, in, s, x, T);
     if (s.es == 64) {
@@ -337,7 +405,6 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
         }
         return true;
     }
-    constexpr std::uint32_t two31 = 0x4f000000u;
     if (!in.is_unsigned && e.avx()) {
         // cvttps2dq gives INT_MIN for NaN and out-of-range lanes: flip the
         // lanes >= 2^31 (or NaN) to INT_MAX, then clear the NaN lanes.
@@ -808,6 +875,77 @@ void emit_narrow_round_odd(FpEmit& e, bool packed, Xmm out, Xmm x, Xmm b, Xmm m)
     if (packed) e.un_i(op::pshufd, m, m, 0x08);
     e.psrld(m, m, 31);
     e.op(op::por, out, out, m);
+}
+
+bool emit_f2i_pair(FpEmit& e, const Inst& in0, const Inst& in1) {
+    if (!e.avx() || !e.ctx.can_defer_cold()) return false;
+    if (in0.k != K::cvt_f2i || in1.k != K::cvt_f2i) return false;
+    if (in0.gpr || in1.gpr || in0.is_unsigned || in1.is_unsigned) return false;
+    if (in0.sh.scalar || in1.sh.scalar || !in0.sh.q || !in1.sh.q || in0.sh.es != 32 || in1.sh.es != 32) return false;
+    if ((in0.rnd != Rnd::z && in0.rnd != Rnd::n) || (in1.rnd != Rnd::z && in1.rnd != Rnd::n)) return false;
+    if (in0.rn != in1.rn || in0.rd == in0.rn || in0.rd == in1.rd) return false;
+
+    const bool rn0 = in0.rnd == Rnd::n, rn1 = in1.rnd == Rnd::n;
+    const bool any_rn = rn0 || rn1;
+    // Estimate scratch XMMs needed: temps (3 if RN else 2) + unpinned src/dests.
+    unsigned need = any_rn ? 3u : 2u;
+    if (!e.ctx.vec_pinned(in0.rn)) ++need;
+    if (!e.ctx.vec_pinned(in0.rd)) ++need;
+    if (!e.ctx.vec_pinned(in1.rd) && in1.rd != in0.rn) ++need;
+    if (in1.rd == in0.rn && !e.ctx.vec_pinned(in1.rd) && e.ctx.vec_write_deferred(in1.rd)) ++need;
+    if (need > e.ctx.vec_scratch_avail()) return false;
+
+    const Xmm x = e.ctx.read_vec(in0.rn);
+    const Xmm d0 = e.ctx.write_vec(in0.rd);
+    const Xmm d1 = e.ctx.write_vec(in1.rd);
+    const Xmm t0 = e.tmp(), t1 = e.tmp();
+    const Xmm t2 = any_rn ? e.tmp() : t0;
+    const LaneGuard guard = rare_guard(e);
+    constexpr std::uint32_t two31 = 0x4f000000u;
+    const Mem two31_mem = e.ksplat(32, two31);
+    const auto cold = e.as.new_label(), done = e.as.new_label();
+
+    // One quiet unordered-or->= 2^31 check covers both conversions (rounding
+    // to nearest never crosses 2^31 in binary32 because ULP at 2^31 - 128 is 128).
+    e.op_i(op::cmpps, t0, x, Opnd::at(two31_mem), pred_nlt_uq);
+    if (any_rn) {
+        if (guard.jrcxz) {
+            const auto rn_ok = e.as.new_label();
+            e.as.movzx(32, Gp::rcx, ctx_mem(kFpcrDisp + 2), 8);
+            e.as.jrcxz_short(rn_ok);
+            e.as.jmp(cold);
+            e.as.bind(rn_ok);
+        } else {
+            e.as.test(8, ctx_mem(kFpcrDisp + 2), 0xc0);
+            e.as.jcc(Cond::ne, cold);
+        }
+    }
+    if (guard.ptest) {
+        e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
+        e.as.jcc(Cond::ne, cold);
+    } else if (guard.jrcxz) {
+        const auto ok = e.as.new_label();
+        e.as.movmskps(Gp::rcx, t0);
+        e.as.jrcxz_short(ok);
+        e.as.jmp(cold);
+        e.as.bind(ok);
+    } else {
+        e.as.movmskps(guard.reg, t0);
+        e.as.test(32, guard.reg, guard.reg);
+        e.as.jcc(Cond::ne, cold);
+    }
+    e.un(rn0 ? op::cvtps2dq : op::cvttps2dq, d0, x);
+    e.un(rn1 ? op::cvtps2dq : op::cvttps2dq, d1, x);
+    e.as.bind(done);
+
+    auto* const as = &e.as;
+    e.ctx.defer_cold([as, cold, done, d0, d1, x, t0, t1, t2, two31_mem, rn0, rn1]() {
+        as->bind(cold);
+        emit_f2i_s32_cold_exact(as, d0, x, t0, t1, t2, two31_mem, rn0);
+        emit_f2i_s32_cold_exact(as, d1, x, t0, t1, t2, two31_mem, rn1);
+        as->jmp(done);
+    });
+    return true;
 }
 
 bool emit_convert(FpEmit& e, const Inst& in) {

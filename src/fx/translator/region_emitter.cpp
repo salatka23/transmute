@@ -3706,16 +3706,17 @@ void RegionEmitter::fpconst_compute() {
     // No fixpoint within the bound: nothing is known (never wrong).
 }
 
-bool RegionEmitter::vec_fp_const(unsigned index, unsigned es, unsigned width, std::uint64_t& bits) {
+bool RegionEmitter::vec_fp_const(unsigned index, unsigned es, unsigned width, std::uint64_t& bits, unsigned offset) {
     if (!cur_ || (es != 32 && es != 64) || width < es || width > 128) return false;
     if (!fpconst_done_) {
         fpconst_compute();
         fpconst_done_ = true;
     }
-    const auto it = std::lower_bound(s_.fpc_uses.begin(), s_.fpc_uses.end(), index_,
+    const auto at = index_ + static_cast<std::int32_t>(offset);
+    const auto it = std::lower_bound(s_.fpc_uses.begin(), s_.fpc_uses.end(), at,
                                      [](const Scratch::FpConstUse& x, std::int32_t i) { return x.index < i; });
     const Scratch::FpConstUse* u = nullptr;
-    for (auto x = it; x != s_.fpc_uses.end() && x->index == index_ && !u; ++x)
+    for (auto x = it; x != s_.fpc_uses.end() && x->index == at && !u; ++x)
         if (x->vec == index) u = &*x;
     if (!u || u->state != 1) return false;
     const auto element = [&](unsigned k) {
@@ -3742,15 +3743,16 @@ bool RegionEmitter::vec_fp_quiet(unsigned index, unsigned es) {
     return false;
 }
 
-bool RegionEmitter::vec_fp_non_nan(unsigned index, unsigned es) {
+bool RegionEmitter::vec_fp_non_nan(unsigned index, unsigned es, unsigned offset) {
     if (!cur_ || (es != 32 && es != 64)) return false;
     if (!fpconst_done_) {
         fpconst_compute();
         fpconst_done_ = true;
     }
-    const auto it = std::lower_bound(s_.fpc_uses.begin(), s_.fpc_uses.end(), index_,
+    const auto at = index_ + static_cast<std::int32_t>(offset);
+    const auto it = std::lower_bound(s_.fpc_uses.begin(), s_.fpc_uses.end(), at,
                                      [](const Scratch::FpConstUse& x, std::int32_t i) { return x.index < i; });
-    for (auto x = it; x != s_.fpc_uses.end() && x->index == index_; ++x)
+    for (auto x = it; x != s_.fpc_uses.end() && x->index == at; ++x)
         if (x->vec == index) return ((x->quiet >> (es == 64 ? 3 : 2)) & 1u) != 0;
     return false;
 }

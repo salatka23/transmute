@@ -1231,6 +1231,14 @@ unsigned fp_emit(EmitContext& ctx, std::span<const std::uint32_t> words) {
             return 2;
         }
     }
+    if (words.size() >= 2 && in.k == fpx::K::cvt_f2i && !in.gpr && !in.is_unsigned && !in.sh.scalar && in.sh.q &&
+        in.sh.es == 32) {
+        fpx::Inst in1;
+        if (fpx::decode(words[1], in1) && fpx::supported(in1, e.feat) && fpx::emit_f2i_pair(e, in, in1)) {
+            neon::flush_instruction_constants(as);
+            return 2;
+        }
+    }
     if (words.size() >= 2 && !in.sh.scalar && in.sh.q &&
         (in.k == fpx::K::fmax || in.k == fpx::K::fmin || in.k == fpx::K::fmaxnm || in.k == fpx::K::fminnm)) {
         if (const unsigned consumed = fpx::emit_minmax_chain(e, words); consumed != 0) {

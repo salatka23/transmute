@@ -120,7 +120,7 @@ inline constexpr VexOp vbroadcastss{1, 2, 0x18, false};   // AVX: m32 source; AV
 // cmpps predicates (0..7 legacy, higher predicates VEX only).
 enum Pred : std::uint8_t {
     pred_eq = 0, pred_lt = 1, pred_le = 2, pred_unord = 3, pred_neq = 4, pred_nlt = 5, pred_nle = 6,
-    pred_ord = 7, pred_eq_uq = 8, pred_ge_os = 13, pred_gt_os = 14,
+    pred_ord = 7, pred_eq_uq = 8, pred_ge_os = 13, pred_gt_os = 14, pred_nlt_uq = 0x15,
 };
 
 // FMA3 forms (VEX.66.0F38, W1 for pd/sd).
@@ -475,6 +475,9 @@ void tiny_before_fixup(FpEmit& e, unsigned es, bool scalar, unsigned width, Xmm 
 bool emit_arith_tiny_before(FpEmit& e, const Inst& in);
 // FMOV Vd.4S/.2D, #imm + FADD/FSUB/FMUL/FDIV Vd2.4S/.2D, Vn, Vm -> pooled memory operand.
 bool emit_fmov_fparith(FpEmit& e, const Inst& in0, const Inst& in1);
+// Back-to-back signed 32-bit vector FCVTZS/FCVTNS on the same source Vn:
+// share one range/NaN guard (and RN FPCR check) across both conversions.
+bool emit_f2i_pair(FpEmit& e, const Inst& in0, const Inst& in1);
 
 // Displacements of FP context fields.
 inline constexpr std::int32_t kFpcrDisp = ctx_disp(offsetof(GuestContext, fpcr));

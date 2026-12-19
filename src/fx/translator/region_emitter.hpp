@@ -158,9 +158,9 @@ public:
     bool vec_lane_masks(unsigned index) override;
     unsigned vec_compare_select(unsigned mask, unsigned yes, unsigned no, bool& max) const override;
     bool vec_derived(unsigned index, unsigned kind, x64::Mem& slot) override;   // tier 2
-    bool vec_fp_const(unsigned index, unsigned es, unsigned width, std::uint64_t& bits) override;   // p3
-    bool vec_fp_quiet(unsigned index, unsigned es) override;                                       // p3
-    bool vec_fp_non_nan(unsigned index, unsigned es) override;                                     // p3
+    bool vec_fp_const(unsigned index, unsigned es, unsigned width, std::uint64_t& bits, unsigned offset = 0) override;   // p3
+    bool vec_fp_quiet(unsigned index, unsigned es) override;                                                             // p3
+    bool vec_fp_non_nan(unsigned index, unsigned es, unsigned offset = 0) override;                                      // p3
     [[nodiscard]] bool host_flags_live() const override {
         return is_host(flags_) && !flags_saved_ &&
                (bool_reader_ >= 0 || cur_reads_flags_ || (live_out_ && !cur_writes_flags_));

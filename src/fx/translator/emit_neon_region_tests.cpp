@@ -3666,3 +3666,102 @@ FX_TEST(fp_region_wave_u_non_nan_and_sz_prop) {
     runner.machine.reset();
     runner.machine.options.optimize = -1;
 }
+
+// Fast-path + fused pair signed 32-bit FCVTZS/FCVTNS: verify exact values and
+// FPSR flags across finite, boundary (2^31-128, 2^31, -2^31, -2^31-256), +-0,
+// +-Inf, QNaN, SNaN, live host EFLAGS, and all four FPCR rounding modes.
+FX_TEST(neon_f2i_fast_path_and_pair_edge_cases) {
+    ensure_registered();
+    DiffRunner runner;
+    runner.check_relocatable = false;
+    auto pack4 = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        return std::pair<std::uint64_t, std::uint64_t>{
+            static_cast<std::uint64_t>(a) | (static_cast<std::uint64_t>(b) << 32),
+            static_cast<std::uint64_t>(c) | (static_cast<std::uint64_t>(d) << 32)};
+    };
+    constexpr std::uint32_t kMsrFpsrXzr = 0xd51b443fu;
+    constexpr std::uint32_t kMrsX0Fpsr = 0xd53b4420u;
+    const std::vector<std::uint32_t> prog = {
+        kMsrFpsrXzr,
+        0xeb02003fu,   // cmp    x1, x2            (live host EFLAGS across converts)
+        0x4ea1b822u,   // fcvtzs v2.4s, v1.4s      (pair 0: d0 != src)
+        0x4e21a821u,   // fcvtns v1.4s, v1.4s      (pair 1: d1 == src)
+        0x4e21a864u,   // fcvtns v4.4s, v3.4s      (single FCVTNS)
+        0x4ea1b865u,   // fcvtzs v5.4s, v3.4s      (single FCVTZS)
+        0x9a9f07e3u,   // cset   x3, ne            (verify live flags preserved)
+        kMrsX0Fpsr,
+    };
+    const std::pair<std::uint32_t, std::uint32_t> cases[][2] = {
+        {{0x3fc00000u, 0xbfc00000u}, {0x40200000u, 0xc0200000u}},   // 1.5, -1.5, 2.5, -2.5 (ties-to-even)
+        {{0x00000000u, 0x80000000u}, {0x4effffffu, 0xcf000000u}},   // +0, -0, 2^31-128, -2^31
+        {{0x4f000000u, 0xcf000001u}, {0x7f800000u, 0xff800000u}},   // 2^31, -2^31-256, +Inf, -Inf
+        {{0x7fc00001u, 0x7fa00001u}, {0x3f000000u, 0xbf000000u}},   // QNaN, SNaN, 0.5, -0.5
+    };
+    for (const std::uint32_t rmode : {0u, 1u, 2u, 3u}) {
+        for (unsigned c = 0; c < std::size(cases); ++c) {
+            auto ctx = runner.context(99600 + rmode * 16 + c);
+            ctx.fpcr = rmode << 22;
+            ctx.x[1] = 7;
+            ctx.x[2] = (c & 1u) ? 7 : 9;
+            const auto p1 = pack4(cases[c][0].first, cases[c][0].second, cases[c][1].first, cases[c][1].second);
+            ctx.v[1][0] = p1.first; ctx.v[1][1] = p1.second;
+            ctx.v[3][0] = p1.second; ctx.v[3][1] = p1.first;
+            FX_CHECK(runner.run(prog, ctx, "f2i_fast_pair rmode=" + std::to_string(rmode) + " c=" + std::to_string(c)));
+        }
+    }
+    runner.machine.reset();
+}
+
+// Batched FMIN/FMAX chain with zero+NaN guard and late constant inputs (+0.0
+// and 100.0f): verify fast path and cold fallback across nonzero floats,
+// +0.0/-0.0 pairs, QNaN, SNaN, and DAZ subnormals (FPCR.FZ = 1).
+FX_TEST(neon_minmax_chain_zero_guard_edge_cases) {
+    ensure_registered();
+    DiffRunner runner;
+    runner.check_relocatable = false;
+    auto pack4 = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        return std::pair<std::uint64_t, std::uint64_t>{
+            static_cast<std::uint64_t>(a) | (static_cast<std::uint64_t>(b) << 32),
+            static_cast<std::uint64_t>(c) | (static_cast<std::uint64_t>(d) << 32)};
+    };
+    constexpr std::uint32_t kMsrFpsrXzr = 0xd51b443fu;
+    constexpr std::uint32_t kMrsX0Fpsr = 0xd53b4420u;
+    const std::vector<std::uint32_t> prog = {
+        kMsrFpsrXzr,
+        0x6f00e405u,   // movi v5.2d, #0           (+0.0f constant)
+        0x52a8590bu,   // mov  w11, #0x42c80000    (100.0f)
+        0x4e040d67u,   // dup  v7.4s, w11          (100.0f constant)
+        0xeb02003fu,   // cmp  x1, x2              (live flags across chain)
+        0x4ea2f428u,   // fmin v8.4s, v1.4s, v2.4s
+        0x4e22f429u,   // fmax v9.4s, v1.4s, v2.4s
+        0x4ea4f46au,   // fmin v10.4s, v3.4s, v4.4s
+        0x4e24f46bu,   // fmax v11.4s, v3.4s, v4.4s
+        0x4e25f50cu,   // fmax v12.4s, v8.4s, v5.4s   (uses +0.0f constant v5)
+        0x4ea7f52du,   // fmin v13.4s, v9.4s, v7.4s   (uses 100.0f constant v7)
+        0x4e2af58eu,   // fmax v14.4s, v12.4s, v10.4s
+        0x4eabf5afu,   // fmin v15.4s, v13.4s, v11.4s
+        0x9a9f07e3u,   // cset x3, ne
+        kMrsX0Fpsr,
+        0x92401000u,   // and  x0, x0, #0x1f       (check IOC..IXC; IDC is not mirrored by MXCSR)
+    };
+    for (const std::uint32_t fz : {0u, 1u << 24}) {
+        for (unsigned k = 0; k < 6; ++k) {
+            auto ctx = runner.context(99700 + (fz ? 32 : 0) + k);
+            ctx.fpcr = fz;
+            ctx.x[1] = 3;
+            ctx.x[2] = (k & 1u) ? 3 : 5;
+            const std::uint32_t x0 = k == 0 ? 0x3f800000u : k == 1 ? 0x80000000u : k == 2 ? 0x00000000u :
+                                     k == 3 ? 0x7fc00001u : k == 4 ? 0x7fa00001u : 0x80000001u;
+            const auto p1 = pack4(x0, 0xbf800000u, 0x40400000u, 0xc0000000u);
+            const auto p2 = pack4(0x00000000u, 0x80000000u, 0x3f000000u, 0x42c80000u);
+            const auto p3 = pack4(0x40000000u, x0, 0xbf000000u, 0x00000001u);
+            const auto p4 = pack4(0xc0400000u, 0x41200000u, 0x80000000u, 0x3f800000u);
+            ctx.v[1][0] = p1.first; ctx.v[1][1] = p1.second;
+            ctx.v[2][0] = p2.first; ctx.v[2][1] = p2.second;
+            ctx.v[3][0] = p3.first; ctx.v[3][1] = p3.second;
+            ctx.v[4][0] = p4.first; ctx.v[4][1] = p4.second;
+            FX_CHECK(runner.run(prog, ctx, "minmax_zero_guard fz=" + std::to_string(fz != 0) + " k=" + std::to_string(k)));
+        }
+    }
+    runner.machine.reset();
+}

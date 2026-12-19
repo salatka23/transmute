@@ -1033,20 +1033,56 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         if (dead && !overwritten) dead = e.ctx.vec_sz_dead_after(len, g, es);
         sz_dead[i] = dead;
     }
-    // Drop inputs proven non-NaN (from SCVTF/UCVTF, FMAXNM/FMINNM, or a non-NaN constant).
-    for (std::uint32_t m = nan_inputs; m; m &= m - 1) {
-        const auto g = static_cast<unsigned>(std::countr_zero(m));
-        if (e.ctx.vec_fp_non_nan(g, es)) {
-            nan_inputs &= ~(1u << g);
-            continue;
+    // Record the first chain step where each initial minmax input is read
+    // (before any write to it) so vec_fp_const / vec_fp_non_nan query the
+    // exact instruction index in RegionEmitter's fpc_uses table.
+    unsigned first_mm_use[32]{};
+    {
+        std::uint32_t seen = 0, written = 0;
+        for (unsigned i = 0; i < len; ++i) {
+            const auto& ci = chain[i];
+            if (is_vec128_mm(ci)) {
+                for (const unsigned r : {ci.rn, ci.rm}) {
+                    if (!((written >> r) & 1u) && !((seen >> r) & 1u)) {
+                        first_mm_use[r] = i;
+                        seen |= 1u << r;
+                    }
+                }
+            }
+            written |= 1u << ci.rd;
         }
+    }
+    const std::uint32_t orig_nan_inputs = nan_inputs;
+    bool has_fneg = false;
+    unsigned non_sz_dead = 0;
+    for (unsigned i = 0; i < len; ++i) {
+        if (chain[i].k == K::fneg) has_fneg = true;
+        if (is_vec128_mm(chain[i]) && !sz_dead[i]) ++non_sz_dead;
+    }
+    // Drop inputs proven non-NaN (from SCVTF/UCVTF, FMAXNM/FMINNM, or a non-NaN constant).
+    // Also check which inputs can skip a zero-free guard: any non-NaN constant
+    // other than -0.0 (and +0.0 is also safe when the chain contains no FNEG)
+    // cannot introduce -0.0 into any pair.
+    const std::uint64_t sign_bit = dbl ? 0x8000000000000000ull : 0x80000000ull;
+    bool can_zero_guard = e.avx() && non_sz_dead >= 2;
+    std::uint32_t zero_check_mask = 0;
+    for (std::uint32_t m = orig_nan_inputs; m; m &= m - 1) {
+        const auto g = static_cast<unsigned>(std::countr_zero(m));
         std::uint64_t cbits = 0;
-        if (e.ctx.vec_fp_const(g, es, 128, cbits)) {
+        if (e.ctx.vec_fp_const(g, es, 128, cbits, first_mm_use[g])) {
             const bool is_nan =
                 dbl ? ((cbits & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (cbits & 0x000fffffffffffffull) != 0)
                     : ((cbits & 0x7f800000u) == 0x7f800000u && (cbits & 0x007fffffu) != 0);
-            if (!is_nan) nan_inputs &= ~(1u << g);
+            if (!is_nan) {
+                nan_inputs &= ~(1u << g);
+                if (cbits == sign_bit || (cbits == 0 && has_fneg)) can_zero_guard = false;
+                continue;
+            }
+            can_zero_guard = false;
+            continue;
         }
+        if (e.ctx.vec_fp_non_nan(g, es, first_mm_use[g])) nan_inputs &= ~(1u << g);
+        zero_check_mask |= 1u << g;
     }
 
     // Count how many times each initial input is read before being overwritten.
@@ -1106,12 +1142,23 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             }
         }
     }
+    const unsigned n_zero = static_cast<unsigned>(std::popcount(zero_check_mask));
+    const unsigned zero_mem_extra = static_cast<unsigned>(std::popcount(zero_check_mask & mem_cand));
+    const unsigned nan_guard_cost = n_nan_total ? ((n_nan_total + 1) / 2) * 2 - 1 : 0;
+    const unsigned zero_guard_cost = (n_zero ? 2 * n_zero - 1 : 0) + zero_mem_extra;
     const bool need_t1 = has_two_mem(len, mem_cand) || (n_nan_total > 2 && pure_dests == 0);
+    // When a chain has >= 2 non-sz_dead minmax steps, checking all dynamic
+    // inputs against 0.0 with _CMP_EQ_UQ (isnan(x) || x == +-0.0) rules out
+    // BOTH NaNs and opposite-signed zeros, reducing every FMIN/FMAX in the
+    // fast path to a single vmin/vmax instruction.
+    const bool zero_guard = can_zero_guard && (n_zero <= 1 || need_t1 || pure_dests != 0) &&
+                            zero_guard_cost < nan_guard_cost + 2 * non_sz_dead;
+    const unsigned n_guard_total = zero_guard ? n_zero : n_nan_total;
 
     // A loop's SUBS can precede the entire chain. As for a single min/max,
     // use MOVMSKPS/JRCXZ when RCX is free so the backedge still sees SUBS.
-    const bool preserve_flags = n_nan_total && e.ctx.host_flags_live() && e.ctx.temp_gpr_prefer(Gp::rcx) == Gp::rcx;
-    if (n_nan_total && !preserve_flags) e.ctx.clobber_host_flags();
+    const bool preserve_flags = n_guard_total && e.ctx.host_flags_live() && e.ctx.temp_gpr_prefer(Gp::rcx) == Gp::rcx;
+    if (n_guard_total && !preserve_flags) e.ctx.clobber_host_flags();
 
     // Allocate in order: read_vec -> write_vec -> t0/t1 -> mem slots.
     // Reading inputs before allocating temps avoids evicting an input that
@@ -1168,7 +1215,8 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
     // operands and test equal-or-unordered so the fast path also rules out
     // opposite signed zeros, including subnormals treated as zero by DAZ.
     // The pair shortcut's cold equality path uses VPTEST, which writes flags.
-    const bool strict_pair = !preserve_flags && len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
+    const bool strict_pair =
+        !zero_guard && !preserve_flags && len == 2 && n_nan == 4 && !mem_cand && !sz_dead[0] && !sz_dead[1];
     if (strict_pair) {
         nan_list[0] = steps[0].a;
         nan_list[1] = steps[0].b;
@@ -1176,8 +1224,36 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         nan_list[3] = steps[1].b;
     }
 
-    // Batched NaN check over all unique minmax initial inputs BEFORE any write.
-    if (n_nan > 0) {
+    // Batched NaN (or zero+NaN) check over all unique minmax initial inputs
+    // BEFORE any write.
+    if (zero_guard && n_zero > 0) {
+        const Mem zero_mem = e.ksplat(es, 0);
+        const Opnd zop = Opnd::at(zero_mem);
+        bool first = true;
+        for (std::uint32_t m = zero_check_mask; m; m &= m - 1) {
+            const auto g = static_cast<unsigned>(std::countr_zero(m));
+            const Opnd& x = in_op[g];
+            const Xmm dst = first ? t0 : t1;
+            if (x.is_mem) {
+                e.un(op::movups, dst, x);
+                e.op_i(cmp, dst, dst, zop, pred_eq_uq);
+            } else {
+                e.op_i(cmp, dst, x.reg, zop, pred_eq_uq);
+            }
+            if (!first) e.op(or_, t0, t0, t1);
+            first = false;
+        }
+        if (preserve_flags) {
+            const auto fast = e.as.new_label();
+            e.as.movmskps(Gp::rcx, t0);
+            e.as.jrcxz_short(fast);
+            e.as.jmp(cold);
+            e.as.bind(fast);
+        } else {
+            e.as.vex_rr(vex_of(op::ptest), false, x64::id(t0), 0, x64::id(t0));
+            e.as.jcc(x64::Cond::ne, cold);
+        }
+    } else if (!zero_guard && n_nan > 0) {
         const auto pred = strict_pair ? pred_eq_uq : pred_unord;
         const auto emit_unord_pair = [&](Xmm dst, const Opnd& x, const Opnd& y) {
             if (!x.is_mem) {
@@ -1239,7 +1315,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
         }
         const bool is_max = st.kind == K::fmax || st.kind == K::fmaxnm;
         const SseOp mm = is_max ? max_op : min_op;
-        if (strict_pair || sz_dead[i]) {
+        if (strict_pair || zero_guard || sz_dead[i]) {
             if (!st.a.is_mem) {
                 e.op(mm, st.d, st.a.reg, st.b);
             } else if (!st.b.is_mem) {
@@ -1272,7 +1348,7 @@ unsigned emit_minmax_chain(FpEmit& e, std::span<const std::uint32_t> words) {
             e.op(is_max ? and_ : or_, st.d, st.d, t0);
         }
     }
-    if (n_nan == 0) return len;
+    if (n_guard_total == 0) return len;
     e.as.bind(done);
 
     const Mem quiet = e.ksplat(es, dbl ? 0x0008000000000000ull : 0x00400000ull);

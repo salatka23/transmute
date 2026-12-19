@@ -399,11 +399,13 @@ public:
     // 64) in the low `width` bits of V`index` holds the same value known at
     // translation time (`bits`): a constant materialized earlier in the region
     // on every path. Default: unknown.
-    virtual bool vec_fp_const(unsigned index, unsigned es, unsigned width, std::uint64_t& bits) {
+    virtual bool vec_fp_const(unsigned index, unsigned es, unsigned width, std::uint64_t& bits,
+                              unsigned offset = 0) {
         (void)index;
         (void)es;
         (void)width;
         (void)bits;
+        (void)offset;
         return false;
     }
     // True if, at the start of this instruction, no `es`-bit element (32 or 64)
@@ -419,9 +421,10 @@ public:
     // of V`index` can be any NaN (quiet or signalling) on any path: e.g. from
     // SCVTF/UCVTF, a non-NaN constant, or FMAXNM/FMINNM with a quiet and a
     // non-NaN operand. Default: unknown.
-    virtual bool vec_fp_non_nan(unsigned index, unsigned es) {
+    virtual bool vec_fp_non_nan(unsigned index, unsigned es, unsigned offset = 0) {
         (void)index;
         (void)es;
+        (void)offset;
         return false;
     }
     // ---- cold out-of-line stubs & host flags liveness (additive) -------------
