@@ -15,6 +15,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -642,12 +643,82 @@ void test_parallel_per_queue_handoff() {
     static_cast<void>(f.call("_dispatch_release", {done}));
     f.threads.join_workers();
 }
+
+// GuestSlab slot recycling, inline short labels vs external long labels, and
+// parallel multi-group enter/leave/notify/wait + group context/finalizer.
+void test_slab_recycling_and_parallel_groups() {
+    QueueFixture f;
+    // 1. Short (<64 B) and long (>=64 B) queue labels stay intact across >512
+    //    create/release cycles, and slab addresses recycle after quarantine.
+    const std::string long_label(80, 'L');
+    const auto long_label_addr = f.string(long_label);
+    std::set<std::uint64_t> seen_queues;
+    std::size_t recycled = 0;
+    for (int i = 0; i < 600; ++i) {
+        const bool use_long = (i % 20) == 0;
+        const std::string short_label = "q." + std::to_string(i);
+        const auto q = f.call("_dispatch_queue_create", {use_long ? long_label_addr : f.string(short_label), 0});
+        if (!seen_queues.insert(q).second) ++recycled;
+        const auto lbl = f.call("_dispatch_queue_get_label", {q});
+        require(lbl != 0, "queue label missing");
+        const auto got = f.engine.read_string(lbl, 1, 256);
+        const std::string text(got.begin(), got.end());
+        require(text == (use_long ? long_label : short_label), "queue label mismatch");
+        static_cast<void>(f.call("_dispatch_release", {q}));
+    }
+    require(recycled > 0 && seen_queues.size() <= 520, "queue slab did not recycle slots");
+
+    // 2. Parallel multi-group enter/leave/notify/wait + group context & finalizer.
+    constexpr int kGroups = 64;
+    std::atomic<int> notified{0};
+    std::atomic<int> finalized{0};
+    const auto call_here = [&](std::string_view name, std::initializer_list<std::uint64_t> args) {
+        const auto target = f.process.resolve("/usr/lib/libSystem.B.dylib", name);
+        require(target.has_value(), "missing symbol " + std::string(name));
+        return f.process.calling_engine().invoke_callback(target->address, std::span(args.begin(), args.size()));
+    };
+    const auto worker_fn = f.process.install_function("test_group_worker", [&](auto& s, auto&) {
+        static_cast<void>(call_here("_dispatch_group_leave", {s.x[0]}));
+        s.x[0] = 0;
+    });
+    const auto notify_fn = f.process.install_function("test_group_notify", [&](auto& s, auto&) {
+        notified.fetch_add(1, std::memory_order_relaxed);
+        static_cast<void>(call_here("_dispatch_group_leave", {s.x[0]}));
+        s.x[0] = 0;
+    });
+    const auto finalizer_fn = f.process.install_function("test_group_finalizer", [&](auto& s, auto&) {
+        if (s.x[0] == 0x51aBULL) finalized.fetch_add(1, std::memory_order_relaxed);
+        s.x[0] = 0;
+    });
+    const auto global_q = f.call("_dispatch_get_global_queue", {0, 0});
+    const auto barrier_group = f.call("_dispatch_group_create", {});
+    for (int i = 0; i < kGroups; ++i) {
+        const auto g = f.call("_dispatch_group_create", {});
+        static_cast<void>(f.call("_dispatch_set_context", {g, 0x51aBULL}));
+        require(f.call("_dispatch_get_context", {g}) == 0x51aBULL, "group context mismatch");
+        static_cast<void>(f.call("_dispatch_set_finalizer_f", {g, finalizer_fn}));
+        static_cast<void>(f.call("_dispatch_group_enter", {barrier_group}));
+        static_cast<void>(f.call("_dispatch_group_enter", {g}));
+        static_cast<void>(f.call("_dispatch_async_f", {global_q, g, worker_fn}));
+        static_cast<void>(f.call("_dispatch_group_notify_f", {g, global_q, barrier_group, notify_fn}));
+        static_cast<void>(f.call("_dispatch_release", {g}));
+    }
+    const auto deadline = f.call("_dispatch_time", {0, 10'000'000'000ULL});
+    require(f.call("_dispatch_group_wait", {barrier_group, deadline}) == 0, "parallel groups timed out");
+    require(notified.load() == kGroups, "missing group notifications");
+    // Drain global queue so group finalizers complete before checking count.
+    static_cast<void>(f.call("_dispatch_release", {barrier_group}));
+    for (int attempt = 0; attempt < 200 && finalized.load() < kGroups; ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(finalized.load() == kGroups, "group finalizers did not all run");
+    f.threads.join_workers();
+}
 } // namespace
 
 int main() {
     try {
         test_counting_and_ownership(); test_deadlines(); test_concurrent_waiters(); test_queues(); test_object_semantics();
-        test_parallel_per_queue_handoff();
+        test_parallel_per_queue_handoff(); test_slab_recycling_and_parallel_groups();
         test_worker_start_failure(); test_timer_start_failure(); test_item_pools(); test_pending_teardown(); test_shutdown();
         std::cout << "Alchemy dispatch tests passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
