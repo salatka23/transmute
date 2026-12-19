@@ -151,6 +151,10 @@ std::int32_t Decompression::create(GuestMemory& m, Address format, Address speci
     d->decoder = codecs::make_video_decoder(codec, d->config, why, d->options);
     if (!d->decoder) return vt_could_not_find_decoder;
     // The destination formats asked for: a number or an array of numbers.
+    // On macOS, VideoToolbox always backs decoded output CVPixelBuffers with an IOSurface
+    // (Chromium's VideoToolboxFrameConverter::Convert CHECKs CVPixelBufferGetIOSurface != NULL
+    // even when destinationImageBufferAttributes omits kCVPixelBufferIOSurfacePropertiesKey).
+    const auto iosurface_key = cf.string("IOSurfaceProperties");
     if (attributes) {
         const auto key = cf.string("PixelFormatType");
         const auto value = cf.dictionary_value(attributes, key);
@@ -160,9 +164,26 @@ std::int32_t Decompression::create(GuestMemory& m, Address format, Address speci
         else if (value) numbers.push_back(value);
         for (const auto number : numbers)
             if (const auto v = cf.number_value(number)) d->formats.push_back(static_cast<std::uint32_t>(*v));
-        if (!d->formats.empty() && std::none_of(d->formats.begin(), d->formats.end(), frames::writable)) return vt_could_not_find_decoder;
-        d->attributes = retain(attributes);
+        if (!d->formats.empty() && std::none_of(d->formats.begin(), d->formats.end(), frames::writable)) {
+            release(iosurface_key);
+            return vt_could_not_find_decoder;
+        }
+        if (cf.dictionary_value(attributes, iosurface_key)) {
+            d->attributes = retain(attributes);
+        } else {
+            const auto merged = call(core_foundation, "_CFDictionaryCreateMutableCopy", {0, 0, attributes});
+            const auto empty = cf.dictionary({});
+            static_cast<void>(call(core_foundation, "_CFDictionarySetValue", {merged, iosurface_key, empty}));
+            release(empty);
+            d->attributes = merged;
+        }
+    } else {
+        const auto empty = cf.dictionary({});
+        const std::array<std::pair<Address, Address>, 1> entries{{{iosurface_key, empty}}};
+        d->attributes = cf.dictionary(entries);
+        release(empty);
     }
+    release(iosurface_key);
     d->format = retain(format);
     if (record) {
         d->callback = m.read64(record);

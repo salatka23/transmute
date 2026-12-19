@@ -3614,6 +3614,7 @@ void video_toolbox(Fixture& f) {
         require(images.size() == expected.size(), "VP9: one image per frame: " + std::to_string(images.size()));
         for (std::size_t i = 0; i < images.size(); ++i) {
             require(f.call(cv, "_CVPixelBufferGetPixelFormatType", {images[i].image}) == 0x34323076, "VP9 pictures are 420v");   // '420v'
+            require(f.call(cv, "_CVPixelBufferGetIOSurface", {images[i].image}) != 0, "VTDecompressionSession pictures are IOSurface-backed by default");
             require(md5_hex(i420_of(f, images[i].image)) == expected[i], "VP9 frame " + std::to_string(i + 1) + " MD5");
             require(images[i].pts == packets[i].second, "VP9 presentation times come back");
             f.call(vt_cf, "_CFRelease", {images[i].image});
