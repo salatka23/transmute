@@ -318,11 +318,31 @@ function Invoke-Cdp([string]$Method, [hashtable]$Params = @{}, [string]$Session 
     if ($answer.PSObject.Properties['error']) { throw "$Method failed: $($answer.error.message)" }
     $answer.result
 }
-function Evaluate([string]$Expression, [string]$Session, [int]$TimeoutSeconds = $CdpTimeout) {
-    $result = Invoke-Cdp 'Runtime.evaluate' @{ expression = $Expression; returnByValue = $true; awaitPromise = $true } $Session $TimeoutSeconds
-    if ($result.PSObject.Properties['exceptionDetails']) { return "exception: $($result.exceptionDetails.text)" }
-    if ($result.result.PSObject.Properties['value']) { return $result.result.value }
-    $null
+function Evaluate([string]$Expression, [string]$Session, [int]$TimeoutSeconds = $CdpTimeout, [int]$NavRetries = 0) {
+    for ($attempt = 0; $attempt -le $NavRetries; $attempt++) {
+        try {
+            $result = Invoke-Cdp 'Runtime.evaluate' @{ expression = $Expression; returnByValue = $true; awaitPromise = $true } $Session $TimeoutSeconds
+            if ($result.PSObject.Properties['exceptionDetails']) { return "exception: $($result.exceptionDetails.text)" }
+            if ($result.result.PSObject.Properties['value']) { return $result.result.value }
+            return $null
+        } catch {
+            $msg = "$_"
+            if ($attempt -lt $NavRetries -and -not $process.HasExited -and -not $script:pipeEnded -and
+                ($msg -like '*Inspected target navigated or closed*' -or $msg -like '*Execution context was destroyed*')) {
+                Log-Cdp "   (Evaluate retry $($attempt + 1) after navigation: $msg)"
+                $waitNav = [Diagnostics.Stopwatch]::StartNew()
+                $reloaded = $false
+                while (-not $reloaded -and $waitNav.Elapsed.TotalSeconds -lt 15 -and -not $process.HasExited -and -not $script:pipeEnded) {
+                    Pump-Cdp 250
+                    foreach ($e in $events) { if ($e.method -eq 'Page.loadEventFired') { $reloaded = $true } }
+                }
+                $settleNav = [Diagnostics.Stopwatch]::StartNew()
+                while ($settleNav.Elapsed.TotalSeconds -lt 2 -and -not $process.HasExited -and -not $script:pipeEnded) { Pump-Cdp 250 }
+                continue
+            }
+            throw
+        }
+    }
 }
 
 # What the page reports about itself, as one JSON string.
@@ -417,16 +437,18 @@ function Run-Benchmark([hashtable]$Bench, [string]$Session, [string]$TargetId, [
         Start-Sleep -Seconds 2
     }
     $events.Clear()
-    $started = Evaluate $Bench.start $Session ([math]::Max(60, $CdpTimeout))
-    if ($started -ne 'started') { throw "the benchmark did not start: $started" }
+    # Disable Page events and install the progress timer BEFORE starting the benchmark: once Speedometer
+    # or JetStream starts on a fast native Chrome, its main thread saturates immediately and subsequent
+    # session commands (like Runtime.evaluate or Page.disable) can time out waiting for a JS turn.
+    try { $null = Invoke-Cdp 'Page.disable' @{} $Session 30 } catch { Log-Cdp "   (Page.disable: $_)" }
     if ($Bench.ContainsKey('progress')) {
         $null = Evaluate "(() => { setInterval(() => { try { if (document.title !== '$doneTitle') document.title = '$progressPrefix' + ($($Bench.progress)); } catch (e) { } }, 2000); return true; })()" $Session ([math]::Max(60, $CdpTimeout))
     }
+    $started = Evaluate $Bench.start $Session ([math]::Max(60, $CdpTimeout))
+    if ($started -ne 'started') { throw "the benchmark did not start: $started" }
     $progress = ''
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Step "[$Label] started"
-    # Page events (every iframe navigation of Speedometer) only cost the page and the driver time from here on.
-    try { $null = Invoke-Cdp 'Page.disable' @{} $Session 30 } catch { Log-Cdp "   (Page.disable: $_)" }
     $finished = $false
     $titleClock = [Diagnostics.Stopwatch]::StartNew()
     $isDone = { param($info) $info.targetId -eq $TargetId -and ($info.title -eq $doneTitle -or ($Bench.ContainsKey('title') -and $info.title -like $Bench.title)) }
@@ -468,7 +490,20 @@ function Run-Benchmark([hashtable]$Bench, [string]$Session, [string]$TargetId, [
     # The result through a fresh session: the benchmark's own session sometimes never answered here (a native
     # JetStream page answered a new client at once, but not the session that started it).
     $reader = $Session
-    try { $reader = (Invoke-Cdp 'Target.attachToTarget' @{ targetId = $TargetId; flatten = $true } '' 60).sessionId } catch { Log-Cdp "   (attach for the result: $_)" }
+    try { $reader = (Invoke-Cdp 'Target.attachToTarget' @{ targetId = $TargetId; flatten = $true } '' 30).sessionId } catch {
+        Log-Cdp "   (attach for the result: $_)"
+        if ($Native -and $script:wsUri) {
+            try {
+                Log-Cdp "   (reconnecting fresh DevTools WebSocket for result)"
+                if ($script:socket) { $script:socket.Dispose() }
+                $script:readTask = $null; $script:pipeEnded = $false; $script:responses.Clear(); $script:pending.SetLength(0)
+                $script:socket = New-Object Net.WebSockets.ClientWebSocket
+                $script:socket.Options.KeepAliveInterval = [TimeSpan]::Zero
+                $script:socket.ConnectAsync($script:wsUri, [Threading.CancellationToken]::None).Wait()
+                $reader = (Invoke-Cdp 'Target.attachToTarget' @{ targetId = $TargetId; flatten = $true } '' 60).sessionId
+            } catch { Log-Cdp "   (reconnect attach failed: $_)" }
+        }
+    }
     $raw = Evaluate $Bench.result $reader 300
     try { $value = $raw | ConvertFrom-Json } catch { $value = $raw }
     @{ result = $value; seconds = $seconds }
@@ -485,9 +520,10 @@ try {
             Start-Sleep -Milliseconds 100
         }
         $port, $path = @(Get-Content $portFile)[0, 1]
+        $script:wsUri = [Uri]"ws://127.0.0.1:$port$path"
         $socket = New-Object Net.WebSockets.ClientWebSocket
         $socket.Options.KeepAliveInterval = [TimeSpan]::Zero
-        $socket.ConnectAsync([Uri]"ws://127.0.0.1:$port$path", [Threading.CancellationToken]::None).Wait()
+        $socket.ConnectAsync($script:wsUri, [Threading.CancellationToken]::None).Wait()
         Step "DevTools WebSocket connected (port $port)$(if (-not $Jit) { '; V8 jitless (pass -Jit for its JIT)' })"
     } else {
         $connectIn = $toChrome.WaitForConnectionAsync()
@@ -552,7 +588,7 @@ try {
                 # A consent wall in front of the page: reject all optional cookies (never accept), then wait for the page.
                 $act = ($act -replace '^reject-consent\+?', ''); if (-not $act) { $act = 'none' }
                 $events.Clear()
-                $entry.consent = Evaluate $rejectScript $session ([math]::Max(30, $CdpTimeout))
+                $entry.consent = Evaluate $rejectScript $session ([math]::Max(30, $CdpTimeout)) 2
                 Step "[$label] consent: $($entry.consent)"
                 if ($entry.consent -like 'rejected*') {
                     $consentClock = [Diagnostics.Stopwatch]::StartNew(); $reloaded = $false
@@ -572,16 +608,16 @@ try {
                 $entry.benchmark_wall_s = $run.seconds
                 Step "[$label] $act`: $($run.result | ConvertTo-Json -Compress -Depth 4) in $($run.seconds) s"
             } elseif (-not ($entry.error -like 'renderer crashed*')) {
-                $raw = Evaluate $probe $session ([math]::Max(30, $CdpTimeout))
+                $raw = Evaluate $probe $session ([math]::Max(30, $CdpTimeout)) 2
                 if ($raw -and $raw -notlike 'exception:*') { $entry.page = $raw | ConvertFrom-Json } else { $entry.page = $raw }
-                if ($act -eq 'scroll') { $entry.action_result = Evaluate $scrollScript $session ([math]::Max(60, $CdpTimeout)) }
+                if ($act -eq 'scroll') { $entry.action_result = Evaluate $scrollScript $session ([math]::Max(60, $CdpTimeout)) 1 }
                 elseif ($act -eq 'html') {
-                    $markup = Evaluate 'document.documentElement.outerHTML' $session ([math]::Max(60, $CdpTimeout))
+                    $markup = Evaluate 'document.documentElement.outerHTML' $session ([math]::Max(60, $CdpTimeout)) 1
                     [IO.File]::WriteAllText((Join-Path $OutDir "page-$($index + 1).html"), [string]$markup)
                     $entry.action_result = "saved $(([string]$markup).Length) characters"
                 }
-                elseif ($act -eq 'fps') { $entry.action_result = Evaluate ($fpsScript -replace 'PLAY_MS', "$($Play * 1000)") $session ($Play + 60) }
-                elseif ($act -eq 'video') { $entry.action_result = Evaluate ($videoScript -replace 'PLAY_MS', "$($Play * 1000)") $session ($Play + 90) }
+                elseif ($act -eq 'fps') { $entry.action_result = Evaluate ($fpsScript -replace 'PLAY_MS', "$($Play * 1000)") $session ($Play + 60) 1 }
+                elseif ($act -eq 'video') { $entry.action_result = Evaluate ($videoScript -replace 'PLAY_MS', "$($Play * 1000)") $session ($Play + 90) 1 }
                 elseif ($act -eq 'hang') {
                     # The page's main thread busy for -Play seconds while an input event waits for it: Chrome's hang
                     # monitor shows its "Page Unresponsive" dialog, which closes again once the page answers. Chrome
