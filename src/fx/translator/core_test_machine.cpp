@@ -222,6 +222,8 @@ void TestMachine::prepare(GuestContext& ctx) const {
     ctx.table_shadow = empty_shadow_.data() + 2;
     ctx.table_shadow_retry = table_shadows ? 1u : ~0u;
     ctx.hw_rsb_free = kHwRsbEntries;
+    for (std::size_t i = 0; i < kRsbEntries; ++i)
+        if (!ctx.rsb[i].host_entry) ctx.rsb[i].guest_return = rsb_empty_key(i);
     for (unsigned i = 0; i < kHelperSlots; ++i) ctx.helpers[i] = helpers_[i];
 }
 
@@ -433,7 +435,7 @@ RunResult TestMachine::run(GuestContext& ctx, const CodeSource& code, std::uint6
 GuestContext test_context(std::uint64_t seed) {
     auto ctx = testing::random_context(seed);
     ctx.rsb_top = 0;
-    for (auto& e : ctx.rsb) e = {};
+    for (std::size_t i = 0; i < kRsbEntries; ++i) ctx.rsb[i] = {rsb_empty_key(i), nullptr};
     ctx.exit_reason = 0;
     ctx.interrupt_pending = 0;
     return ctx;

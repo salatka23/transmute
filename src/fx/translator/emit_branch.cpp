@@ -347,9 +347,9 @@ void RegionEmitter::e_call(const PlanInst& pi) {
         exit_pins(current_dirty(), true, 1u << 30);
         const Gp conv_x30 = x64::gp(static_cast<unsigned>(translator_register_convention().host[30]));
         fixup_imm64(conv_x30, return_pc);
-        rsb_push(return_pc, pi.continuation, conv_x30);
+        rsb_push(return_pc, pi.continuation, conv_x30, keep_flags);
     } else {
-        rsb_push(return_pc, pi.continuation, ret_reg);
+        rsb_push(return_pc, pi.continuation, ret_reg, keep_flags);
         exit_pins(current_dirty());
     }
     if (indirect) {
@@ -723,7 +723,7 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         const bool pinned_lr = (conv.guest_mask & (1u << 30)) != 0;
         const auto lr = pinned_lr ? x64::gp(static_cast<unsigned>(conv.host[30])) : Gp::rdx;
         if (!pinned_lr) a_.mov(64, lr, gmem(30));
-        rsb_push(pi.link_pc, pi.continuation, lr);
+        rsb_push(pi.link_pc, pi.continuation, lr, false);
         if (plan_.inline_cache_entries) emit_inline_cache();
         else emit_indirect_jump();
         return;
@@ -776,11 +776,10 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
             a_.cmp(64, target, Gp::rax);
             jcc_label(Cond::e, recursive_return_.valid() ? recursive_return_ : entry_labels_[next.entry_slot]);
         }
-        // A zero-initialized RSB entry has a null host pointer.
-        a_.test(64, target, target);
-        a_.jcc(Cond::e, miss);
         if (use_return_cache()) {
-            // Index by instruction address, then validate the full PC.
+            // Index by instruction address, then validate the full PC. Empty
+            // slots hold rsb_empty_key(slot), which hashes to slot ^ 1 and has
+            // bit 0 set, so no 64-bit target (including 0) can ever match one.
             a_.mov(32, Gp::rax, target);
             a_.and_(32, Gp::rax, (kRsbEntries - 1) * 4);
             a_.cmp(64, target, ptr(Gp::r15, Gp::rax, 4, rsb));
@@ -788,6 +787,9 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
             a_.jmp(ptr(Gp::r15, Gp::rax, 4, rsb + 8));
             return;
         }
+        // A zero-initialized RSB entry has a null host pointer.
+        a_.test(64, target, target);
+        a_.jcc(Cond::e, miss);
         a_.movzx(32, Gp::rax, top, 8);
         a_.alu(x64::Alu::sub, 8, Gp::rax, 1);                  // rsb_top - 1, modulo 256 (kRsbEntries)
         a_.lea(32, Gp::rdx, ptr(Gp::rax, Gp::rax, 1));         // index * 2: entries are 16 bytes (scale 8)

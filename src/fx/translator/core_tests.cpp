@@ -412,6 +412,59 @@ FX_TEST(core_return_cache_empty_and_interrupt) {
     if (core::codegen_on(core::knob_hw_rsb)) FX_CHECK_EQ(res.interrupts, 1u);
 }
 
+// Empty PC-indexed RSB slots hold slot-specific unaligned keys (rsb_empty_key),
+// so RET with x30 == 0, 1, or 5 must always miss instead of jumping through a
+// null host_entry.
+FX_TEST(core_return_cache_empty_keys_reject_null_and_misaligned) {
+    auto& r = runner();
+    auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
+    program[0] = a64::ret();
+    const BufferCode code(r.code_base(), r.program_base() + 4);
+    for (const std::uint64_t bad_pc : {0ull, 1ull, 5ull, rsb_empty_key(0), rsb_empty_key(1)}) {
+        auto ctx = r.context(96998 + static_cast<unsigned>(bad_pc));
+        ctx.pc = r.program_base();
+        ctx.x[30] = bad_pc;
+        r.machine.reset();
+        const auto res = r.machine.run(ctx, code, bad_pc);
+        FX_CHECK(res.ok);
+        FX_CHECK_EQ(ctx.pc, bad_pc);
+    }
+}
+
+// Loop-invariant non-global pin spills hoisted to loop entry + inline back-edge
+// flag materialization + return-cache hit fast path across repeated BLRs.
+FX_TEST(core_loop_invariant_pin_hoisted_across_calls) {
+    auto& r = runner();
+    using namespace a64;
+    // x21, x22, x23, x24 are initialized before the loop and never modified
+    // inside it; the loop calls a callee via BLR and loops back with live flags.
+    const std::vector<std::uint32_t> prog = {
+        movw(true, 2, 0, 0x1111, 21),                  // 0  x21 = 0x1111 (loop-invariant)
+        movw(true, 2, 0, 0x2222, 22),                  // 1  x22 = 0x2222 (loop-invariant)
+        movw(true, 2, 0, 0x3333, 23),                  // 2  x23 = 0x3333 (loop-invariant)
+        movw(true, 2, 0, 8, 19),                       // 3  x19 = 8 (trip count)
+        movw(true, 2, 0, 0, 20),                       // 4  x20 = 0 (index)
+        movw(true, 2, 0, 0, 0),                        // 5  x0 = 0 (acc)
+        // loop header (index 6):
+        add_shift(true, false, false, 0, 21, 0, 0, 0), // 6  x0 += x21
+        add_shift(true, false, false, 0, 22, 0, 0, 0), // 7  x0 += x22
+        add_shift(true, false, false, 0, 23, 0, 0, 0), // 8  x0 += x23
+        blr(12),                                       // 9  call callee
+        add_imm(true, false, false, 20, 20, 1),        // 10 x20++
+        add_shift(true, true, true, 0, 20, 0, 19, 31), // 11 cmp x19, x20
+        bcond(1, -6),                                  // 12 b.ne loop (back-edge with live flags)
+        b(3),                                          // 13 exit -> 16
+        // callee (index 14):
+        add_imm(true, false, false, 0, 0, 7),          // 14 x0 += 7
+        ret(),                                         // 15 ret
+        // exit (index 16):
+        add_shift(true, false, false, 0, 21, 0, 0, 0), // 16 x0 += x21 (verify x21 intact after loop)
+    };
+    auto ctx = r.context(96999);
+    ctx.x[12] = r.program_base() + 14 * 4;
+    FX_CHECK(r.run(prog, ctx, "hoisted_loop_pins"));
+}
+
 FX_TEST(core_interrupt_checks) {
     auto& r = runner();
     using namespace a64;

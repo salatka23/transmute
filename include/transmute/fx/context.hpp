@@ -85,6 +85,12 @@ struct RsbEntry {
     std::uint64_t guest_return;
     const void* host_entry;
 };
+// Empty key for PC-indexed RSB slots (`slot = (pc >> 2) & (kRsbEntries - 1)`):
+// unaligned and hashes to `slot ^ 1`, so no 64-bit guest PC (including 0) can
+// ever match an empty slot with a single 64-bit comparison.
+constexpr std::uint64_t rsb_empty_key(std::size_t slot) noexcept {
+    return ((slot ^ 1u) << 2) | 1u;
+}
 
 struct alignas(64) GuestContext {
     // ---- architectural integer state (disp8 from r15) ----------------------

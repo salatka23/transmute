@@ -150,6 +150,7 @@ ThreadState* create_state(std::uint64_t stack_size, bool borrowed) {
     ctx->stub_link = g_stubs.link;
     ctx->arena_base = arena_base();   // translated code inlines the stub_indirect lookup
     ctx->hw_rsb_free = kHwRsbEntries;
+    for (std::size_t i = 0; i < kRsbEntries; ++i) ctx->rsb[i].guest_return = rsb_empty_key(i);
     auto* fl = static_cast<std::uint64_t*>(
         host::vm::allocate(nullptr, kFastLookupSlots * 2 * sizeof(std::uint64_t), host::vm::kReadWrite));
     if (!fl) {

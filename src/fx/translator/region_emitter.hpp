@@ -403,6 +403,7 @@ private:
     [[nodiscard]] std::uint32_t vpins_dead_at_entry(std::int32_t index) const;   // p3: vector pins
     // Dirty pins to the context, convention pins included (before helpers).
     void flush_pins(std::uint64_t dirty);
+    [[nodiscard]] std::uint64_t dirty_flush_for(std::int32_t target) const;
     // Exits (to translated code or the runtime's stubs): dirty pins except the
     // convention pins to the context, then, with `restore`, the evicted
     // convention registers back into their hosts. Paths still in the entry
@@ -508,7 +509,7 @@ private:
     void edge_inline(std::int32_t target);
     void jump_to(std::int32_t target, std::uint64_t target_pc);
     void cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_pc, std::int32_t fall, std::uint64_t fall_pc);
-    void rsb_push(std::uint64_t return_pc, std::int32_t continuation, Gp ret_reg = Gp::rdx);
+    void rsb_push(std::uint64_t return_pc, std::int32_t continuation, Gp ret_reg = Gp::rdx, bool preserve_flags = true);
 
     // ---- core emitters (emit_integer.cpp) --------------------------------------
     void e_add_sub_imm(const Inst& d);
@@ -846,6 +847,7 @@ private:
             std::int32_t from;
             FlagsState flags;
             bool materialize;
+            std::uint64_t flush_pins;
             std::int32_t next;
         };
         std::vector<PendingEdge> pend;
