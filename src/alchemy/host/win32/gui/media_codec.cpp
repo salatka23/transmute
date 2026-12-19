@@ -27,6 +27,7 @@
 #include <codecapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -384,23 +385,43 @@ public:
             return Error::io;
         return Error::none;
     }
-    // Feeds a sample, collecting what comes out on the way.
-    Error feed(IMFSample* sample, const std::function<void(IMFSample*)>& output) {
+    // Feeds a sample, collecting what comes out on the way. When `wait_for_output` is true (low-latency
+    // 1-in-1-out decoders), an asynchronous MFT's background decode thread may not have posted
+    // METransformHaveOutput yet when ProcessInput returns; wait briefly for that output event so
+    // synchronous single-frame callers receive each picture immediately instead of one frame late.
+    Error feed(IMFSample* sample, const std::function<void(IMFSample*)>& output, bool wait_for_output = false) {
+        bool produced = false;
+        const auto wrapped = [&](IMFSample* o) {
+            produced = true;
+            output(o);
+        };
         if (events) {
             while (!need_input) {
-                if (const auto error = next_event(true, output); error != Error::none) return error;
+                if (const auto error = next_event(true, wrapped); error != Error::none) return error;
             }
             --need_input;
             if (FAILED(transform->ProcessInput(in_id, sample, 0))) return Error::io;
-            return pump_events(output);
+            if (const auto error = pump_events(wrapped); error != Error::none) return error;
+            if (wait_for_output && !produced) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+                while (!produced && std::chrono::steady_clock::now() < deadline) {
+                    const auto error = next_event(false, wrapped);
+                    if (error == Error::would_block) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        continue;
+                    }
+                    if (error != Error::none) return error;
+                }
+            }
+            return Error::none;
         }
         HRESULT hr = transform->ProcessInput(in_id, sample, 0);
         if (hr == MF_E_NOTACCEPTING) {
-            if (const auto error = pull(output); error != Error::none) return error;
+            if (const auto error = pull(wrapped); error != Error::none) return error;
             hr = transform->ProcessInput(in_id, sample, 0);
         }
         if (FAILED(hr)) return Error::io;
-        return pull(output);
+        return pull(wrapped);
     }
     // Everything the transform holds; then a new stream starts, so it takes input again (an asynchronous one asks
     // for none until it is told the stream starts, and its earlier requests are void).
@@ -467,29 +488,34 @@ private:
         }
     }
     HRESULT output_once(const std::function<void(IMFSample*)>& output) {
-        MFT_OUTPUT_STREAM_INFO info{};
-        if (FAILED(transform->GetOutputStreamInfo(out_id, &info))) return E_FAIL;
-        Com<IMFSample> sample;
-        const bool provides = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES);
-        if (!provides) {
-            Com<IMFMediaBuffer> buffer;
-            if (FAILED(MFCreateSample(sample.put())) || FAILED(MFCreateMemoryBuffer(std::max<DWORD>(info.cbSize, 1 << 20), buffer.put())) ||
-                FAILED(sample->AddBuffer(buffer.p)))
-                return E_OUTOFMEMORY;
+        for (int changes = 0; changes < 4; ++changes) {
+            MFT_OUTPUT_STREAM_INFO info{};
+            if (FAILED(transform->GetOutputStreamInfo(out_id, &info))) return E_FAIL;
+            Com<IMFSample> sample;
+            const bool provides = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES);
+            if (!provides) {
+                Com<IMFMediaBuffer> buffer;
+                if (FAILED(MFCreateSample(sample.put())) || FAILED(MFCreateMemoryBuffer(std::max<DWORD>(info.cbSize, 1 << 20), buffer.put())) ||
+                    FAILED(sample->AddBuffer(buffer.p)))
+                    return E_OUTOFMEMORY;
+            }
+            MFT_OUTPUT_DATA_BUFFER data{};
+            data.dwStreamID = out_id;
+            data.pSample = sample.p;
+            DWORD status{};
+            HRESULT hr = transform->ProcessOutput(0, 1, &data, &status);
+            if (data.pEvents) data.pEvents->Release();
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                // A new output type (the encoder or decoder settled its format). Retry immediately so an
+                // asynchronous MFT's METransformHaveOutput does not leave the picture unread behind the change.
+                if (!choose_output()) return E_FAIL;
+                continue;
+            }
+            if (SUCCEEDED(hr) && data.pSample) output(data.pSample);
+            if (provides && data.pSample) data.pSample->Release();
+            return hr;
         }
-        MFT_OUTPUT_DATA_BUFFER data{};
-        data.dwStreamID = out_id;
-        data.pSample = sample.p;
-        DWORD status{};
-        HRESULT hr = transform->ProcessOutput(0, 1, &data, &status);
-        if (data.pEvents) data.pEvents->Release();
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            // A new output type (the encoder or decoder settled its format).
-            return choose_output() ? S_OK : E_FAIL;
-        }
-        if (SUCCEEDED(hr) && data.pSample) output(data.pSample);
-        if (provides && data.pSample) data.pSample->Release();
-        return hr;
+        return E_FAIL;
     }
     // One event: NeedInput counts up, HaveOutput is taken, DrainComplete ends a drain.
     Error next_event(bool wait, const std::function<void(IMFSample*)>& output) {
@@ -1145,6 +1171,7 @@ public:
     Codec codec{Codec::h264};
     std::vector<std::uint8_t> sets;        // parameter sets (Annex B for H.264/HEVC; raw config OBUs for AV1)
     bool started{};
+    bool low_latency{};
     std::vector<DecodedPicture> ready;
     // The output type: coded size, pitch (from the buffer), the displayed area, the sample size.
     bool typed{};
@@ -1238,6 +1265,7 @@ Result<VideoDecoder*> open_video_decoder(const VideoDecoderSettings& settings) {
     if (settings.require_hardware && !settings.allow_hardware) return Error::not_found;
     auto decoder = std::make_unique<VideoDecoder>();
     decoder->codec = settings.codec;
+    decoder->low_latency = settings.low_latency;
     for (const auto& set : settings.parameter_sets) {
         if (is_nal_codec(settings.codec)) {
             std::vector<std::uint8_t> prefixed{static_cast<std::uint8_t>(set.size() >> 24), static_cast<std::uint8_t>(set.size() >> 16),
@@ -1276,9 +1304,12 @@ Result<VideoDecoder*> open_video_decoder(const VideoDecoderSettings& settings) {
             }
             if (settings.low_latency) {
                 set_codec_bool(driver.codec_api.p, CODECAPI_AVLowLatencyMode, true);
+                set_codec_value(driver.codec_api.p, CODECAPI_AVDecNumWorkerThreads, 1);
                 Com<IMFAttributes> attrs;
-                if (SUCCEEDED(driver.transform->GetAttributes(attrs.put())) && attrs)
+                if (SUCCEEDED(driver.transform->GetAttributes(attrs.put())) && attrs) {
                     static_cast<void>(attrs->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE));
+                    static_cast<void>(attrs->SetUINT32(CODECAPI_AVDecNumWorkerThreads, 1));
+                }
             }
             Com<IMFMediaType> in;
             if (FAILED(MFCreateMediaType(in.put()))) return Error::no_memory;
@@ -1289,7 +1320,13 @@ Result<VideoDecoder*> open_video_decoder(const VideoDecoderSettings& settings) {
             driver.preferred_outputs = {MFVideoFormat_NV12, MFVideoFormat_P010};
             // A decoder that knows its output only from the stream offers none yet: the first stream change sets it.
             const HRESULT typed = driver.transform->SetInputType(driver.in_id, in.p, 0);
-            if (SUCCEEDED(typed)) static_cast<void>(driver.choose_output());
+            if (SUCCEEDED(typed)) {
+                if (settings.low_latency) {
+                    set_codec_bool(driver.codec_api.p, CODECAPI_AVLowLatencyMode, true);
+                    set_codec_value(driver.codec_api.p, CODECAPI_AVDecNumWorkerThreads, 1);
+                }
+                static_cast<void>(driver.choose_output());
+            }
             if (FAILED(typed) || driver.begin() != Error::none) {
                 driver.stop();
                 driver.transform.reset();
@@ -1320,8 +1357,13 @@ Status decode(VideoDecoder* decoder, const Sample& sample, std::vector<DecodedPi
     const auto error = decoder->worker.run([&]() -> Error {
         std::vector<std::uint8_t> bytes;
         if (!decoder->started || sample.keyframe) bytes = decoder->sets;
-        if (is_nal_codec(decoder->codec)) append_annex_b(bytes, sample.data);
-        else bytes.insert(bytes.end(), sample.data.begin(), sample.data.end());
+        if (is_nal_codec(decoder->codec)) {
+            append_annex_b(bytes, sample.data);
+            if (decoder->low_latency && decoder->codec == Codec::hevc) {
+                static constexpr std::uint8_t hevc_aud[] = {0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50};
+                bytes.insert(bytes.end(), std::begin(hevc_aud), std::end(hevc_aud));
+            }
+        } else bytes.insert(bytes.end(), sample.data.begin(), sample.data.end());
         decoder->started = true;
         Com<IMFMediaBuffer> buffer;
         Com<IMFSample> s;
@@ -1335,7 +1377,7 @@ Status decode(VideoDecoder* decoder, const Sample& sample, std::vector<DecodedPi
         s->SetSampleTime(sample.pts);
         s->SetSampleDuration(sample.duration);
         if (sample.keyframe) s->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
-        return decoder->driver.feed(s.p, [decoder](IMFSample* o) { decoder->take(o); });
+        return decoder->driver.feed(s.p, [decoder](IMFSample* o) { decoder->take(o); }, decoder->low_latency);
     });
     for (auto& p : decoder->ready) out.push_back(std::move(p));
     decoder->ready.clear();

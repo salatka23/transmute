@@ -186,6 +186,20 @@ void media_codecs() {
                       << (mc::component(*opened_decoder).hardware ? " (hardware)" : "") << ", PSNR " << psnr << " dB\n";
             mc::flush(*opened_decoder);
             mc::close(*opened_decoder);
+            // Low-latency 1-in-1-out decode (for synchronous single-frame VideoToolbox callers like FFmpeg).
+            mc::VideoDecoderSettings low_settings{codec, sets, 320, 240, {}, true, false, true};
+            const auto low_dec = mc::open_video_decoder(low_settings);
+            require(static_cast<bool>(low_dec), std::string(names(codec)) + ": low_latency decoder opens");
+            std::vector<mc::DecodedPicture> low_pics;
+            for (std::size_t i = 0; i < std::min<std::size_t>(samples.size(), 10); ++i) {
+                const std::size_t before = low_pics.size();
+                require(static_cast<bool>(mc::decode(*low_dec, samples[i], low_pics)),
+                        std::string(names(codec)) + ": low_latency decodes frame " + std::to_string(i));
+                require(low_pics.size() == before + 1 && low_pics.back().pts == samples[i].pts,
+                        std::string(names(codec)) + ": low_latency delivers frame " + std::to_string(i) +
+                            " synchronously with matching pts");
+            }
+            mc::close(*low_dec);
             // Software-only decode when allow_hardware=false (if a software decoder exists).
             mc::VideoDecoderSettings sw_settings{codec, sets, 320, 240, {}, false, false};
             if (const auto sw = mc::open_video_decoder(sw_settings)) {
