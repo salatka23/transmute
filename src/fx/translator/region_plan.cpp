@@ -2502,52 +2502,6 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             ++used_v;
         }
     }
-
-    // Hoist loop-invariant dirty non-global pin spills out of loops containing
-    // calls/svcs/interprets: edges entering [h, end] flush those pins once so
-    // calls inside the loop do not re-store unmodified pins every iteration.
-    // Use `backward` (not just `loop_header`), because loops whose cycle passes
-    // through a call->continuation edge are not marked as intra-region SCCs.
-    if (!backward.empty() && ((plan.pinned & ~plan.globals) != 0 || plan.vpinned != 0)) {
-        const std::uint32_t local_pins = plan.pinned & ~plan.globals;
-        thread_local std::vector<std::int32_t> back_end;
-        back_end.assign(static_cast<std::size_t>(n), -1);
-        for (const auto& [from, to] : backward)
-            if (from > back_end[static_cast<std::size_t>(to)]) back_end[static_cast<std::size_t>(to)] = from;
-        for (std::int32_t h = 0; h < n; ++h) {
-            const auto end = back_end[static_cast<std::size_t>(h)];
-            if (end < h) continue;
-            bool external_table = false;
-            for (std::int32_t i = 0; i < n && !external_table; ++i) {
-                if (i >= h && i <= end) continue;
-                const auto tb = plan.insts[i].table;
-                if (tb < 0) continue;
-                const auto& tbl = plan.tables[static_cast<std::size_t>(tb)];
-                for (std::uint32_t k = 0; k < tbl.count; ++k) {
-                    const auto s = plan.table_targets[tbl.first + k];
-                    if (s >= h && s <= end) { external_table = true; break; }
-                }
-            }
-            if (external_table) continue;
-            std::uint32_t writes = 0, vwrites = 0, exit_dirty = 0, exit_vdirty = 0;
-            for (std::int32_t i = h; i <= end; ++i) {
-                const auto& pi = plan.insts[i];
-                writes |= pi.writes;
-                vwrites |= pi.vwrites;
-                if ((pi.flow == Flow::call && !pi.inline_call) || pi.flow == Flow::svc || pi.flow == Flow::interpret) {
-                    exit_dirty |= pi.dirty_in;
-                    exit_vdirty |= pi.vdirty_in;
-                }
-            }
-            const std::uint32_t inv_gpr = exit_dirty & local_pins & ~writes;
-            const std::uint32_t inv_vec = exit_vdirty & plan.vpinned & ~vwrites;
-            if ((inv_gpr | inv_vec) == 0) continue;
-            for (std::int32_t i = h; i <= end; ++i) {
-                plan.insts[i].dirty_in &= ~inv_gpr;
-                plan.insts[i].vdirty_in &= ~inv_vec;
-            }
-        }
-    }
 }
 
 } // namespace core

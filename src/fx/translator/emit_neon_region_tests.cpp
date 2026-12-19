@@ -3688,6 +3688,8 @@ FX_TEST(neon_f2i_fast_path_and_pair_edge_cases) {
         0x4e21a821u,   // fcvtns v1.4s, v1.4s      (pair 1: d1 == src)
         0x4e21a864u,   // fcvtns v4.4s, v3.4s      (single FCVTNS)
         0x4ea1b865u,   // fcvtzs v5.4s, v3.4s      (single FCVTZS)
+        0x4f3afc66u,   // fcvtzs v6.4s, v3.4s, #6  (fixed-point fbits=6 must scale by 2^6)
+        0x4e21a867u,   // fcvtns v7.4s, v3.4s      (must not pair with preceding fbits=6 FCVTZS)
         0x9a9f07e3u,   // cset   x3, ne            (verify live flags preserved)
         kMrsX0Fpsr,
     };

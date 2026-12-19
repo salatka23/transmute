@@ -403,7 +403,6 @@ private:
     [[nodiscard]] std::uint32_t vpins_dead_at_entry(std::int32_t index) const;   // p3: vector pins
     // Dirty pins to the context, convention pins included (before helpers).
     void flush_pins(std::uint64_t dirty);
-    [[nodiscard]] std::uint64_t dirty_flush_for(std::int32_t target) const;
     // Exits (to translated code or the runtime's stubs): dirty pins except the
     // convention pins to the context, then, with `restore`, the evicted
     // convention registers back into their hosts. Paths still in the entry
@@ -847,7 +846,6 @@ private:
             std::int32_t from;
             FlagsState flags;
             bool materialize;
-            std::uint64_t flush_pins;
             std::int32_t next;
         };
         std::vector<PendingEdge> pend;

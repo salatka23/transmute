@@ -1584,17 +1584,8 @@ Label RegionEmitter::label_of(std::int32_t index) {
     return l;
 }
 
-std::uint64_t RegionEmitter::dirty_flush_for(std::int32_t target) const {
-    if (target < 0) return 0;
-    const auto& t = plan_.insts[static_cast<std::size_t>(target)];
-    const std::uint64_t target_dirty =
-        static_cast<std::uint64_t>(t.dirty_in) | (static_cast<std::uint64_t>(t.vdirty_in) << 32);
-    return current_dirty() & ~target_dirty & ~static_cast<std::uint64_t>(plan_.globals) & ~lent_;
-}
-
 void RegionEmitter::edge_inline(std::int32_t target) {
     const auto& t = plan_.insts[target];
-    if (const auto flush = dirty_flush_for(target)) flush_pins(flush);
     // Tier 2: entering or leaving a loop whose unused pins lend their hosts.
     const auto from = lent_, to = lent_at(target);
     if (from != to) lend_enter(from, to);
@@ -1663,27 +1654,25 @@ std::int32_t RegionEmitter::dirty_snap() {
 Label RegionEmitter::taken_label(std::int32_t taken, FlagsState state) {
     const auto& t = plan_.insts[taken];
     if (is_pending_target(taken)) return pending_edge(taken, index_, state);
-    const auto flush = dirty_flush_for(taken);
     // Tier 2, pass 2: a forward edge into a block whose entry state is
     // decided reconciles in an edge stub (cold), so the not-taken path keeps
     // its registers and dirty values.
     if (lent_ != lent_at(taken)) {   // tier 2: pin lending changes on this edge: an edge stub
         if (s_.cache_slot[static_cast<std::size_t>(taken)] < 0) decide_entry(taken, true);
         if (t.inherit_flags) inherited_[taken] = state;   // the stub's moves keep EFLAGS
-        return add_stub(Stub::K::edge, needs_edge_materialize(taken) ? state : FlagsState::ctx, flush, 0, taken, push_snap());
+        return add_stub(Stub::K::edge, needs_edge_materialize(taken) ? state : FlagsState::ctx, 0, 0, taken, push_snap());
     }
     if (((plan_.cold_layout && taken > index_) || (alloc_pass_ == 2 && leaves_loop(index_, taken))) &&
         t.leader && s_.cache_slot[static_cast<std::size_t>(taken)] >= 0) {
         const auto& e = s_.cache_snaps[static_cast<std::size_t>(s_.cache_slot[static_cast<std::size_t>(taken)])];
         const bool mat = needs_edge_materialize(taken);
         if (t.inherit_flags) inherited_[taken] = state;
-        if (mat || flush || reconcile_needs_code({gc_, vc_}, e, dead_at(taken)))
-            return add_stub(Stub::K::edge, mat ? state : FlagsState::ctx, flush, 0, taken, push_snap());
+        if (mat || reconcile_needs_code({gc_, vc_}, e, dead_at(taken)))
+            return add_stub(Stub::K::edge, mat ? state : FlagsState::ctx, 0, 0, taken, push_snap());
         return label_of(taken);
     }
     if (t.leader) edge_cache(taken, true);
-    if (needs_edge_materialize(taken) || flush)
-        return add_stub(Stub::K::edge, needs_edge_materialize(taken) ? state : FlagsState::ctx, flush, 0, taken);
+    if (needs_edge_materialize(taken)) return add_stub(Stub::K::edge, state, 0, 0, taken);
     if (t.inherit_flags) inherited_[taken] = state;
     return label_of(taken);
 }
@@ -1717,7 +1706,7 @@ void RegionEmitter::cond_branch(Cond c, std::int32_t taken, std::uint64_t taken_
     if (taken >= 0 && taken <= index_ && taken != fall && cset_cold_inst_ != index_ && ccmp_cold_inst_ != index_ &&
         !is_pending_target(taken) && lent_ == lent_at(taken) &&
         !(alloc_pass_ == 2 && leaves_loop(index_, taken)) &&
-        needs_edge_materialize(taken) && dirty_flush_for(taken) == 0) {
+        needs_edge_materialize(taken)) {
         if (plan_.insts[static_cast<std::size_t>(taken)].leader) edge_cache(taken, true);
         const auto fall_skip = a_.new_label();
         a_.jcc_short(x64::invert(c), fall_skip);
@@ -2005,8 +1994,7 @@ Label RegionEmitter::pending_edge(std::int32_t target, std::int32_t from, FlagsS
     const auto label = a_.new_label();
     const auto snap = push_snap();
     const bool materialize_flags = needs_edge_materialize(target);
-    const auto flush = from >= 0 ? dirty_flush_for(target) : 0ull;
-    s_.pend.push_back({label, snap, from, state, materialize_flags, flush, s_.pend_head[static_cast<std::size_t>(target)]});
+    s_.pend.push_back({label, snap, from, state, materialize_flags, s_.pend_head[static_cast<std::size_t>(target)]});
     s_.pend_head[static_cast<std::size_t>(target)] = static_cast<std::int32_t>(s_.pend.size() - 1);
     return label;
 }
@@ -2359,9 +2347,9 @@ void RegionEmitter::start_block(std::int32_t index) {
         for (auto p = s_.pend_head[static_cast<std::size_t>(index)]; p >= 0; p = s_.pend[static_cast<std::size_t>(p)].next) {
             const auto pe = s_.pend[static_cast<std::size_t>(p)];
             const auto from_lent = lent_at(pe.from);
-            if (pe.materialize || pe.flush_pins || from_lent != lent_at(index) ||
+            if (pe.materialize || from_lent != lent_at(index) ||
                 reconcile_needs_code(s_.cache_snaps[static_cast<std::size_t>(pe.snap)], e, dead_at(index))) {
-                stubs_.push_back({Stub::K::edge, pe.label, pe.materialize ? pe.flags : FlagsState::ctx, pe.flush_pins, 0, index, pe.snap});
+                stubs_.push_back({Stub::K::edge, pe.label, pe.materialize ? pe.flags : FlagsState::ctx, 0, 0, index, pe.snap});
                 stubs_.back().lent = from_lent;
             } else {
                 a_.bind(pe.label);
@@ -2626,7 +2614,6 @@ void RegionEmitter::emit_stubs() {
             emit_direct_exit(s.pc, s.dirty, s.flags, !s.boundary);
             break;
         case Stub::K::edge: {
-            if (s.dirty) flush_pins(s.dirty);
             const auto to = lent_at(s.target);   // tier 2: pin lending changes on the edge
             lend_enter(s.lent, to);
             if (s.snap >= 0) {   // reconcile the cache at the branch to the target's entry state

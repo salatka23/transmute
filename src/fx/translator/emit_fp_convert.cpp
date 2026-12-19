@@ -342,7 +342,7 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
     // Signed 32-bit FCVTZS / FCVTNS fast path (AVX, 128-bit result): x86
     // vcvttps2dq / vcvtps2dq (when FPCR.RMode == RN) are already bit-exact
     // and flag-exact whenever every lane is ordered and < 2^31.
-    if (s.es == 32 && !in.is_unsigned && e.avx() && w == 128 && e.ctx.can_defer_cold() &&
+    if (s.es == 32 && !in.is_unsigned && !in.fbits && e.avx() && w == 128 && e.ctx.can_defer_cold() &&
         (in.rnd == Rnd::z || in.rnd == Rnd::n)) {
         const bool is_rn = in.rnd == Rnd::n;
         const Xmm d = e.dest(in.rd);
@@ -880,7 +880,7 @@ void emit_narrow_round_odd(FpEmit& e, bool packed, Xmm out, Xmm x, Xmm b, Xmm m)
 bool emit_f2i_pair(FpEmit& e, const Inst& in0, const Inst& in1) {
     if (!e.avx() || !e.ctx.can_defer_cold()) return false;
     if (in0.k != K::cvt_f2i || in1.k != K::cvt_f2i) return false;
-    if (in0.gpr || in1.gpr || in0.is_unsigned || in1.is_unsigned) return false;
+    if (in0.gpr || in1.gpr || in0.is_unsigned || in1.is_unsigned || in0.fbits || in1.fbits) return false;
     if (in0.sh.scalar || in1.sh.scalar || !in0.sh.q || !in1.sh.q || in0.sh.es != 32 || in1.sh.es != 32) return false;
     if ((in0.rnd != Rnd::z && in0.rnd != Rnd::n) || (in1.rnd != Rnd::z && in1.rnd != Rnd::n)) return false;
     if (in0.rn != in1.rn || in0.rd == in0.rn || in0.rd == in1.rd) return false;
