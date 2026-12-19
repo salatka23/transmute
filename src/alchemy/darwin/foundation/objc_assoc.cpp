@@ -1,5 +1,6 @@
 #include "alchemy/darwin/kit/support/support_kit.hpp"
 
+#include <atomic>
 #include <map>
 #include <utility>
 
@@ -19,6 +20,7 @@ struct Entry { Address value{}; std::uint64_t policy{}; bool system_object{}; };
 struct Table {
     std::mutex mutex;
     std::map<Address, std::map<Address, Entry>> objects;
+    std::atomic<std::size_t> count{0};
 };
 
 bool owns(std::uint64_t policy) {
@@ -36,6 +38,7 @@ void install_objc_associations(Support& support) {
     const auto s = support.shared_from_this();
     const auto table = std::make_shared<Table>();
     const auto clear = [s, table](Address object, bool destroying) {
+        if (table->count.load(std::memory_order_acquire) == 0) return;
         std::map<Address, Entry> keys;
         {
             std::lock_guard lock(table->mutex);
@@ -50,7 +53,10 @@ void install_objc_associations(Support& support) {
                     else keys.insert(current.extract(it++));
                 }
             }
-            if (current.empty()) table->objects.erase(found);
+            if (current.empty()) {
+                table->objects.erase(found);
+                table->count.store(table->objects.size(), std::memory_order_release);
+            }
         }
         // A release can tear down another owner or reenter the association APIs.
         // System objects must outlive the ordinary associations.
@@ -92,13 +98,17 @@ void install_objc_associations(Support& support) {
                     try {
                         owner->second.emplace(key, entry);
                         s->process.objects().mark_associated(object);
+                        table->count.store(table->objects.size(), std::memory_order_release);
                     } catch (...) { table->objects.erase(owner); throw; }
                 } else old = std::exchange(owner->second[key], entry);
             } else if (const auto owner = table->objects.find(object); owner != table->objects.end()) {
                 if (const auto found = owner->second.find(key); found != owner->second.end()) {
                     old = found->second;
                     owner->second.erase(found);
-                    if (owner->second.empty()) table->objects.erase(owner);
+                    if (owner->second.empty()) {
+                        table->objects.erase(owner);
+                        table->count.store(table->objects.size(), std::memory_order_release);
+                    }
                 }
             }
         } catch (...) {
@@ -111,6 +121,7 @@ void install_objc_associations(Support& support) {
         drop(*s, old);
     });
     support.fill_function(objc_library, "_objc_getAssociatedObject", [table](CpuState& c, GuestMemory&) {
+        if (table->count.load(std::memory_order_acquire) == 0) { c.x[0] = 0; return; }
         std::lock_guard lock(table->mutex);
         Address value{};
         if (const auto found = table->objects.find(c.x[0]); found != table->objects.end())

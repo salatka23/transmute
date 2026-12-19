@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <chrono>
@@ -389,8 +390,17 @@ struct State : std::enable_shared_from_this<State> {
     ProcessContext& context;
     SignalMaskAccess masks;
     std::mutex mutex;        // general state
-    std::mutex block_mutex;  // Blocks reference counts (guest flag words)
+    std::mutex block_mutex;  // weak_blocks & block_roots (Tier 2 under block_shards)
+    struct BlockShard {
+        std::mutex mutex;
+        std::uint64_t pad[8]{};
+    };
+    std::array<BlockShard, 64> block_shards;
+    std::mutex& block_shard(std::uint64_t address) noexcept {
+        return block_shards[static_cast<std::size_t>(((address >> 4) ^ (address >> 10)) & 63U)].mutex;
+    }
     std::set<std::uint64_t> weak_blocks;   // heap blocks with Objective-C weak references (block_mutex)
+    std::atomic<std::size_t> weak_block_count{0};
     // Blocks can escape through dispatch and IMP trampolines without ever
     // acquiring an Objective-C object record. Keep their ABI pointers while
     // a bundle could own them, including through the last dispose helper.
@@ -437,12 +447,22 @@ struct State : std::enable_shared_from_this<State> {
     std::uint64_t call(std::string_view name, std::initializer_list<std::uint64_t> arguments) {
         return EngineAdapter(context.calling_engine()).call(symbol(name), std::span(arguments.begin(), arguments.size()));
     }
+    mutable std::atomic<std::uint64_t> malloc_symbol{0};
+    mutable std::atomic<std::uint64_t> free_symbol{0};
+    std::uint64_t cached_system_symbol(std::atomic<std::uint64_t>& slot, std::string_view name) const {
+        if (const auto addr = slot.load(std::memory_order_acquire)) return addr;
+        const auto addr = symbol(name);
+        slot.store(addr, std::memory_order_release);
+        return addr;
+    }
     std::uint64_t guest_malloc(std::uint64_t size) {
-        const auto value = call("_malloc", {std::max<std::uint64_t>(size, 1)});
+        const auto value = invoke(cached_system_symbol(malloc_symbol, "_malloc"), {std::max<std::uint64_t>(size, 1)});
         if (!value) throw ExtraError{enomem};
         return value;
     }
-    void guest_free(std::uint64_t address) { if (address) static_cast<void>(call("_free", {address})); }
+    void guest_free(std::uint64_t address) {
+        if (address) static_cast<void>(invoke(cached_system_symbol(free_symbol, "_free"), {address}));
+    }
     std::uint64_t guest_string(std::string_view value) {
         const auto address = context.allocate_guest(value.size() + 1);
         put_text(context.calling_engine(), address, value);
@@ -505,8 +525,14 @@ struct State : std::enable_shared_from_this<State> {
             // A failed copy helper unwinds its own partially constructed captures,
             // but it may already have registered weak references to the new block.
             if (failure) cleanup([&] {
-                std::lock_guard lock(block_mutex);
-                weak = weak_blocks.erase(block) != 0;
+                std::lock_guard shard_lock(block_shard(block));
+                if (weak_block_count.load(std::memory_order_acquire) != 0) {
+                    std::lock_guard lock(block_mutex);
+                    if (weak_blocks.erase(block) != 0) {
+                        weak = true;
+                        weak_block_count.store(weak_blocks.size(), std::memory_order_release);
+                    }
+                }
                 m.write32(block + 8, flags | deallocating);
             });
             else cleanup([&] { static_cast<void>(invoke(m.read64(m.read64(block + 24) + 24), {block})); });
@@ -524,7 +550,7 @@ struct State : std::enable_shared_from_this<State> {
         });
         // CF may have adopted the block even when the last release came directly
         // through libSystem. Drop its forwarding record before malloc can reuse the address.
-        cleanup([&] { context.objects().retire_forwarding(context.objects().find(block)); });
+        cleanup([&] { context.objects().retire_forwarding_if_present(block); });
         if (tracked) forget_block(block);
         cleanup([&] { guest_free(block); });
         if (failure) std::rethrow_exception(failure);
@@ -532,17 +558,24 @@ struct State : std::enable_shared_from_this<State> {
     std::uint64_t block_copy(transmute::GuestMemory& m, std::uint64_t block) {
         if (!block) return 0;
         if (!accessible(m, block, 32, false)) throw std::runtime_error("_Block_copy received an invalid block");
-        std::uint32_t flags;
-        {
-            std::lock_guard lock(block_mutex);
-            flags = m.read32(block + 8);
-            if (flags & needs_free) {
-                if (flags & deallocating) return 0;
+        std::uint32_t flags = m.read32(block + 8);
+        if (flags & is_global) {
+            if (context.has_bundles) {
+                std::lock_guard lock(block_mutex);
                 remember_block(m, block, flags);
-                m.write32(block + 8, increment(flags));
-                return block;
             }
-            if (flags & is_global) { remember_block(m, block, flags); return block; }
+            return block;
+        }
+        if (flags & needs_free) {
+            std::lock_guard shard_lock(block_shard(block));
+            flags = m.read32(block + 8);
+            if (flags & deallocating) return 0;
+            if (context.has_bundles) {
+                std::lock_guard lock(block_mutex);
+                remember_block(m, block, flags);
+            }
+            m.write32(block + 8, increment(flags));
+            return block;
         }
         const auto descriptor = m.read64(block + 24);
         if (!accessible(m, descriptor, (flags & has_copy_dispose) ? 32 : 16, false))
@@ -573,10 +606,11 @@ struct State : std::enable_shared_from_this<State> {
     void block_release(transmute::GuestMemory& m, std::uint64_t block) {
         if (!block) return;
         if (!accessible(m, block, 32, false)) throw std::runtime_error("_Block_release received an invalid block");
-        std::uint32_t flags;
+        std::uint32_t flags = m.read32(block + 8);
+        if ((flags & is_global) || !(flags & needs_free)) return;
         bool weak{}, tracked{};
         {
-            std::lock_guard lock(block_mutex);
+            std::lock_guard shard_lock(block_shard(block));
             flags = m.read32(block + 8);
             if ((flags & is_global) || !(flags & needs_free)) return;
             if ((flags & refcount_mask) == refcount_mask) return;
@@ -584,66 +618,100 @@ struct State : std::enable_shared_from_this<State> {
             flags -= 2;
             if (flags & refcount_mask) { m.write32(block + 8, flags); return; }
             m.write32(block + 8, flags | deallocating);
-            weak = weak_blocks.erase(block) != 0;
-            tracked = block_roots.contains(block);
+            if (weak_block_count.load(std::memory_order_acquire) != 0 || context.has_bundles) {
+                std::lock_guard lock(block_mutex);
+                if (weak_blocks.erase(block) != 0) {
+                    weak = true;
+                    weak_block_count.store(weak_blocks.size(), std::memory_order_release);
+                }
+                if (context.has_bundles) tracked = block_roots.contains(block);
+            }
         }
         finish_block(m, block, flags, weak, tracked);
     }
     // __block variables: {isa, forwarding, flags, size, [keep, destroy], [layout], payload}.
     std::uint64_t byref_copy(transmute::GuestMemory& m, std::uint64_t source) {
         if (!accessible(m, source, 24, true)) throw std::runtime_error("_Block_object_assign received an invalid __block variable");
-        std::uint64_t copy, keep{};
-        std::uint32_t flags;
+        std::uint64_t forwarding{};
+        std::uint32_t flags{}, size{};
         {
-            std::lock_guard lock(block_mutex);
-            const auto forwarding = m.read64(source + 8);
-            const auto current = m.read32(forwarding + 16);
-            if (current & refcount_mask) {
-                if (current & needs_free) m.write32(forwarding + 16, increment(current));
-                return forwarding;
+            std::lock_guard shard_lock(block_shard(source));
+            forwarding = m.read64(source + 8);
+            if (forwarding == source) {
+                const auto current = m.read32(source + 16);
+                if (current & refcount_mask) {
+                    if (current & needs_free) m.write32(source + 16, increment(current));
+                    return source;
+                }
+                flags = current;
+                size = m.read32(source + 20);
             }
-            flags = m.read32(source + 16);
-            const auto size = m.read32(source + 20);
-            const auto header = (flags & has_copy_dispose) ? ((flags & layout_extended) ? 48U : 40U) : 24U;
-            if (size < header || size > string_limit) throw std::runtime_error("invalid Darwin __block variable size");
-            copy = context.allocate_guest(size, 16);
-            m.write64(copy, 0);
-            m.write64(copy + 8, copy);
-            m.write32(copy + 16, flags | needs_free | 4); // one reference for the caller, one for the stack
-            m.write32(copy + 20, size);
-            m.write64(source + 8, copy);
-            if (flags & has_copy_dispose) {
-                keep = m.read64(source + 24);
-                m.write64(copy + 24, keep);
-                m.write64(copy + 32, m.read64(source + 32));
-                if (flags & layout_extended) m.write64(copy + 40, m.read64(source + 40));
-                if (context.has_bundles)
-                    block_roots.emplace(copy, BlockRoots{copy, keep, m.read64(copy + 32),
-                        flags & layout_extended ? m.read64(copy + 40) : 0});
-            } else m.copy_bytes(copy + 24, source + 24, size - 24);
+        }
+        if (forwarding != source) {
+            std::lock_guard shard_lock(block_shard(forwarding));
+            const auto current = m.read32(forwarding + 16);
+            if (current & needs_free) m.write32(forwarding + 16, increment(current));
+            return forwarding;
+        }
+        const auto header = (flags & has_copy_dispose) ? ((flags & layout_extended) ? 48U : 40U) : 24U;
+        if (size < header || size > string_limit) throw std::runtime_error("invalid Darwin __block variable size");
+        const auto copy = guest_malloc(size);
+        std::uint64_t keep{};
+        bool won_race{};
+        {
+            std::lock_guard shard_lock(block_shard(source));
+            forwarding = m.read64(source + 8);
+            if (forwarding == source) {
+                won_race = true;
+                m.write64(copy, 0);
+                m.write64(copy + 8, copy);
+                m.write32(copy + 16, flags | needs_free | 4); // one reference for the caller, one for the stack
+                m.write32(copy + 20, size);
+                m.write64(source + 8, copy);
+                if (flags & has_copy_dispose) {
+                    keep = m.read64(source + 24);
+                    m.write64(copy + 24, keep);
+                    m.write64(copy + 32, m.read64(source + 32));
+                    if (flags & layout_extended) m.write64(copy + 40, m.read64(source + 40));
+                    if (context.has_bundles) {
+                        std::lock_guard lock(block_mutex);
+                        block_roots.emplace(copy, BlockRoots{copy, keep, m.read64(copy + 32),
+                            flags & layout_extended ? m.read64(copy + 40) : 0});
+                    }
+                } else m.copy_bytes(copy + 24, source + 24, size - 24);
+            }
+        }
+        if (!won_race) {
+            guest_free(copy);
+            std::lock_guard shard_lock(block_shard(forwarding));
+            const auto current = m.read32(forwarding + 16);
+            if (current & needs_free) m.write32(forwarding + 16, increment(current));
+            return forwarding;
         }
         if (keep) static_cast<void>(invoke(keep, {copy, source}));
         return copy;
     }
     void byref_release(transmute::GuestMemory& m, std::uint64_t object) {
         if (!accessible(m, object, 24, false)) throw std::runtime_error("_Block_object_dispose received an invalid __block variable");
-        std::uint64_t byref;
-        std::uint32_t flags;
+        const auto byref = m.read64(object + 8);
+        std::uint32_t flags{};
         bool tracked{};
         {
-            std::lock_guard lock(block_mutex);
-            byref = m.read64(object + 8);
+            std::lock_guard shard_lock(block_shard(byref));
             flags = m.read32(byref + 16);
             if (!(flags & needs_free) || (flags & refcount_mask) == refcount_mask) return;
             if (!(flags & refcount_mask)) throw std::runtime_error("Darwin __block variable over-released");
             flags -= 2;
             m.write32(byref + 16, flags);
             if (flags & refcount_mask) return;
-            tracked = block_roots.contains(byref);
+            if (context.has_bundles) {
+                std::lock_guard lock(block_mutex);
+                tracked = block_roots.contains(byref);
+            }
         }
         if (flags & has_copy_dispose) static_cast<void>(invoke(m.read64(byref + 32), {byref}));
         if (tracked) forget_block(byref);
-        context.release_guest(byref);
+        guest_free(byref);
     }
 
     // ---- setjmp/longjmp and ucontext -------------------------------------
@@ -850,12 +918,22 @@ void install_blocks(const std::shared_ptr<State>& state) {
     // bool _Block_tryRetain(block): a heap block that is not being deallocated gains a reference.
     install(state, "__Block_tryRetain", [state](auto& s, auto& m) -> std::uint64_t {
         if (!s.x[0]) return 0;
-        std::lock_guard lock(state->block_mutex);
+        const auto initial = m.read32(s.x[0] + 8);
+        if (initial & State::is_global) {
+            if (state->context.has_bundles) {
+                std::lock_guard lock(state->block_mutex);
+                state->remember_block(m, s.x[0], initial);
+            }
+            return 1;
+        }
+        if (!(initial & State::needs_free)) return 1;
+        std::lock_guard shard_lock(state->block_shard(s.x[0]));
         const auto flags = m.read32(s.x[0] + 8);
-        if (flags & State::is_global) { state->remember_block(m, s.x[0], flags); return 1; }
-        if (!(flags & State::needs_free)) return 1;
         if (flags & State::deallocating) return 0;
-        state->remember_block(m, s.x[0], flags);
+        if (state->context.has_bundles) {
+            std::lock_guard lock(state->block_mutex);
+            state->remember_block(m, s.x[0], flags);
+        }
         m.write32(s.x[0] + 8, State::increment(flags));
         return 1;
     }, 0);
@@ -864,11 +942,15 @@ void install_blocks(const std::shared_ptr<State>& state) {
     // _Block_release clears the weak references through objc_destructInstance.
     install(state, "___alchemy_block_weak", [state](auto& s, auto& m) -> std::uint64_t {
         if (!s.x[0] || !accessible(m, s.x[0], 32, false)) throw std::runtime_error("Alchemy: a weak reference to an invalid block");
-        std::lock_guard lock(state->block_mutex);
+        std::lock_guard shard_lock(state->block_shard(s.x[0]));
         const auto flags = m.read32(s.x[0] + 8);
         if ((flags & State::is_global) || !(flags & State::needs_free)) return 1;
         if (flags & State::deallocating) return 0;
-        state->weak_blocks.insert(s.x[0]);
+        {
+            std::lock_guard lock(state->block_mutex);
+            if (state->weak_blocks.insert(s.x[0]).second)
+                state->weak_block_count.store(state->weak_blocks.size(), std::memory_order_release);
+        }
         return 1;
     }, 0);
     // _Block_use_RR2(callbacks): object references in blocks already go through objc_retain and

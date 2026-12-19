@@ -596,6 +596,7 @@ struct ObjcRuntime::Impl {
     };
     std::unordered_map<Address, WeakTarget> weak_targets;
     std::unordered_map<Address, WeakReferrers> weak_referrers;
+    std::atomic<std::size_t> weak_referrer_count{0};
     // Weak stores frequently alternate between a few slots and nil.
     // Recycle a bounded number of detached nodes under weak_mutex. Only
     // the maps contain live registrations, including for fork and unload.
@@ -3092,8 +3093,10 @@ struct ObjcRuntime::Impl {
     // ---- weak references ----------------------------------------------------------
     void remove_weak_referrer(Address object, Address location) {
         const auto found = weak_referrers.find(object);
-        if (found != weak_referrers.end() && found->second.remove_and_test_empty(location))
+        if (found != weak_referrers.end() && found->second.remove_and_test_empty(location)) {
             referrer_nodes.erase(weak_referrers, found);
+            weak_referrer_count.store(weak_referrers.size(), std::memory_order_release);
+        }
     }
     // Called with weak_mutex held. Even an uninitialized destination can
     // reuse a registered address. Consult only the side tables for its old
@@ -3107,7 +3110,10 @@ struct ObjcRuntime::Impl {
         try {
             if (adding) {
                 auto refs = weak_referrers.find(target.object);
-                if (refs == weak_referrers.end()) refs = referrer_nodes.insert(weak_referrers, target.object);
+                if (refs == weak_referrers.end()) {
+                    refs = referrer_nodes.insert(weak_referrers, target.object);
+                    weak_referrer_count.store(weak_referrers.size(), std::memory_order_release);
+                }
                 refs->second.add(location);
             }
             if (value) process.calling_engine().write64(location, *value);
@@ -3285,6 +3291,7 @@ struct ObjcRuntime::Impl {
     }
     // ObjectStore calls this at destruction, before reclaiming the object.
     void clear_weak(Address object) {
+        if (weak_referrer_count.load(std::memory_order_acquire) == 0) return;
         std::unique_lock lock(weak_mutex);
         const auto found = weak_referrers.find(object);
         if (found == weak_referrers.end()) return;
@@ -3301,6 +3308,7 @@ struct ObjcRuntime::Impl {
             target_nodes.erase(weak_targets, target);
         }
         referrer_nodes.erase(weak_referrers, found);
+        weak_referrer_count.store(weak_referrers.size(), std::memory_order_release);
         lock.unlock();
         if (mismatch && debug_weak != DiagnosticMode::off) {
             std::ostringstream error;

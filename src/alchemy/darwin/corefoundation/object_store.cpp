@@ -262,7 +262,10 @@ void ObjectStore::adopt_forwarding(std::uint64_t address, std::uint64_t size, st
     record->forward_release = std::move(release);
     auto& part = shard(address);
     std::lock_guard lock(part.mutex);
+    const auto existing = part.objects.find(address);
+    const bool was_forwarding = existing != part.objects.end() && static_cast<bool>(existing->second->forward_release);
     part.objects.insert_or_assign(address, std::move(record));
+    if (!was_forwarding) forwarding_count_.fetch_add(1, std::memory_order_release);
 }
 
 std::uint64_t ObjectStore::retain(std::uint64_t address) {
@@ -335,6 +338,7 @@ void ObjectStore::finish(const std::shared_ptr<ObjectRecord>& record, bool keep_
         }
     }
     if (!removed) return;
+    if (record->forward_release) forwarding_count_.fetch_sub(1, std::memory_order_release);
     perf::add(perf::objc_dealloc);
     // A forwarding record's destroy frees only its side storage (the object's
     // memory is the other runtime's); it runs once, by whoever removed the record.
@@ -435,6 +439,11 @@ void ObjectStore::note_destructed(std::uint64_t address) {
 
 void ObjectStore::retire_forwarding(const std::shared_ptr<ObjectRecord>& record) {
     if (record && record->forward_release) finish(record);
+}
+
+void ObjectStore::retire_forwarding_if_present(std::uint64_t address) {
+    if (address == 0 || forwarding_count_.load(std::memory_order_acquire) == 0) return;
+    retire_forwarding(find(address));
 }
 
 void ObjectStore::dispose(std::uint64_t address) {

@@ -125,6 +125,8 @@ public:
     // Removes this forwarding record if it is still the one at its address (its object is gone and a later
     // object may already have a record of its own there); runs its destroy as release would.
     void retire_forwarding(const std::shared_ptr<ObjectRecord>& record);
+    // Lock-free fast path when no forwarding records exist in the store.
+    void retire_forwarding_if_present(std::uint64_t address);
     // Whether a live record was destructed and kept (object_dispose then only frees it: its isa
     // may already name another class, as a zombie's does).
     [[nodiscard]] bool destructed(std::uint64_t address) const;
@@ -167,6 +169,7 @@ private:
     void release_memory(std::uint64_t address, bool heap);
     ProcessContext& process_;
     mutable std::array<Shard, shard_count> shards_;
+    std::atomic<std::size_t> forwarding_count_{0};
     ImmediateResolver immediate_;
     std::function<void(std::uint64_t)> weak_clearer_;
     std::function<void(std::uint64_t)> association_clearer_;
