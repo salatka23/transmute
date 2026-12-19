@@ -446,14 +446,32 @@ void ProcessContext::reserve_fork_guest(std::uint64_t address, std::size_t size)
 }
 
 std::uint64_t ProcessContext::allocate_guest_locked(std::uint64_t size, std::uint64_t alignment) {
-    const auto mask = alignment - 1;
+    constexpr std::uint64_t kSlotStride = 0x4000;
+    constexpr std::uint64_t kSlotPage = 0x1000;
+    if (size <= kSlotPage && alignment <= kSlotStride) {
+        while (free_page_slots_.size() > kGuestSlotQuarantine) {
+            const auto candidate = free_page_slots_.front();
+            free_page_slots_.pop_front();
+            if (!engine_.is_range_available(candidate, size)) continue;
+            try {
+                engine_.map_memory(candidate, static_cast<std::size_t>(size));
+            } catch (const std::exception&) {
+                continue;
+            }
+            try { allocations_.emplace(candidate, size); }
+            catch (...) { engine_.unmap_memory(candidate); throw; }
+            return candidate;
+        }
+    }
+    const auto effective_align = (size <= kSlotPage && alignment <= kSlotStride) ? kSlotStride : alignment;
+    const auto mask = effective_align - 1;
     if (next_address_ > UINT64_MAX - mask) throw std::bad_alloc();
     auto address = (next_address_ + mask) & ~mask;
     for (unsigned attempt = 0;; ++attempt) {
         for (;;) {
-            if (address > UINT64_MAX - size - 0x4000 - mask) throw std::bad_alloc();
+            if (address > UINT64_MAX - size - kSlotStride - kSlotPage - mask) throw std::bad_alloc();
             if (engine_.is_range_available(address, size)) break;
-            address = (address + size + 0x4000 + mask) & ~mask;
+            address = (address + size + kSlotStride + mask) & ~mask;
         }
         // Another host thread (a driver, the thread pool) may take the range
         // between the check and the mapping: try the next one.
@@ -462,12 +480,12 @@ std::uint64_t ProcessContext::allocate_guest_locked(std::uint64_t size, std::uin
             break;
         } catch (const std::exception&) {
             if (attempt >= 8 || engine_.is_range_available(address, size)) throw;
-            address = (address + size + 0x4000 + mask) & ~mask;
+            address = (address + size + kSlotStride + mask) & ~mask;
         }
     }
     try { allocations_.emplace(address, size); }
     catch (...) { engine_.unmap_memory(address); throw; }
-    next_address_ = address + size + 0x4000;
+    next_address_ = (address + size + kSlotPage + (kSlotStride - 1)) & ~(kSlotStride - 1);
     return address;
 }
 
@@ -476,14 +494,17 @@ void ProcessContext::release_guest(std::uint64_t address) {
     std::lock_guard lock(mutex_);
     const auto found = allocations_.find(address);
     if (found == allocations_.end()) throw std::runtime_error("invalid Alchemy guest allocation");
+    const auto size = found->second;
     engine_.unmap_memory(address);
     {
         // The releasing call, for a later fault on this range (released_ranges.hpp).
         std::uint64_t pc = 0, lr = 0;
         try { const auto& state = calling_engine().state(); pc = state.pc; lr = state.x[30]; } catch (...) {}
-        released_ranges::record(address, found->second, pc, lr);
+        released_ranges::record(address, size, pc, lr);
     }
     allocations_.erase(found);
+    if ((address & 0x3fffULL) == 0 && size <= 0x1000 && free_page_slots_.size() < kGuestSlotMaxCached)
+        free_page_slots_.push_back(address);
 }
 
 void ProcessContext::set_errno(std::uint32_t value) {

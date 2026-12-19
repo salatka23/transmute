@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -522,6 +523,14 @@ private:
     void reserve_fork_guest(std::uint64_t address, std::size_t size);
     std::vector<std::uint64_t> callbacks_;
     std::map<std::uint64_t, std::uint64_t> allocations_;
+    // FIFO quarantine of unmapped 0x4000-aligned single-page guest slots (each owns
+    // [slot, slot + 0x1000) with a 12 KiB guard gap). Reusing slots after a short
+    // quarantine keeps immediate use-after-free faulting while preventing workloads
+    // that churn millions of dispatch/provider objects from leaking hundreds of
+    // thousands of host VM reservations (which stall process exit in NtTerminateProcess).
+    static constexpr std::size_t kGuestSlotQuarantine = 256;
+    static constexpr std::size_t kGuestSlotMaxCached = 4096;
+    std::deque<std::uint64_t> free_page_slots_;
     std::vector<ImageRuntimeInfo> images_;
     std::vector<Finalizer> finalizers_;
     std::vector<std::uint64_t> quick_exit_functions_;

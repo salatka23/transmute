@@ -6,6 +6,7 @@
 #include <atomic>
 #include <iostream>
 #include <latch>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -205,6 +206,33 @@ void test_last_release_publication() {
     check(released[0] && released[1] && released[2] && destroyed == 1 && observed == 3 && !objects.find(object),
           "last release failed to observe every owner's write or retire the object once");
 }
+void test_guest_slot_quarantine_and_recycle() {
+    transmute::ReferenceEngine engine{transmute::ExecutionStart{0}};
+    alchemy::ProcessContext context(engine, [](auto, auto bytes) -> alchemy::OutputResult { return {bytes.size(), 0}; });
+    std::set<std::uint64_t> seen;
+    // The first 256 freed single-page slots stay quarantined so immediate use-after-free faults.
+    for (int i = 0; i < 256; ++i) {
+        const auto addr = context.allocate_guest(128);
+        check((addr & 0x3fffULL) == 0, "small guest allocation is 0x4000-aligned");
+        check(seen.insert(addr).second, "quarantined guest slot was reused too early");
+        engine.write64(addr, 0xdeadbeefcafe0000ULL | static_cast<std::uint64_t>(i));
+        context.release_guest(addr);
+    }
+    // Past quarantine, freed single-page slots are recycled and zero-initialized instead of
+    // growing guest VA space / host VM reservations without bound.
+    std::uint64_t recycled = 0;
+    for (int i = 0; i < 1000; ++i) {
+        const auto addr = context.allocate_guest(128);
+        check(engine.read64(addr) == 0, "recycled guest slot was not zero-initialized");
+        if (!seen.insert(addr).second) ++recycled;
+        engine.write64(addr, 0x123456789abcdef0ULL);
+        context.release_guest(addr);
+    }
+    check(recycled >= 990 && seen.size() <= 260, "guest slot pool failed to cap virtual address growth");
+    const auto large = context.allocate_guest(8192);
+    check(large != 0 && engine.read64(large) == 0, "multi-page guest allocation failed after slot recycling");
+    context.release_guest(large);
+}
 }
 int main() {
     try {
@@ -213,6 +241,7 @@ int main() {
         test_packed_ownership();
         test_packed_in_place();
         test_last_release_publication();
+        test_guest_slot_quarantine_and_recycle();
         std::cout << "Alchemy object ownership tests passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
