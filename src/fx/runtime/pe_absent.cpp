@@ -138,6 +138,7 @@ void register_external_module(const GuestCodeModule& module) {
         r.modules.push_back(std::move(info));
         publish();
     }
+    rt::bump_image_code_epoch();
     if (replaced) cache_module_unloaded(replaced_copy);
     cache_module_loaded(*added);
 }
@@ -159,6 +160,7 @@ void unregister_external_module(std::uint64_t base) {
         if (found) publish();
     }
     if (!found) return;
+    rt::bump_image_code_epoch();
     cache_module_unloaded(copy);
     invalidate_guest_code(copy.base, copy.size);
 }

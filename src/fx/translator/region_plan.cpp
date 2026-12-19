@@ -800,6 +800,28 @@ bool target_flags_dead(const CodeSource& code, std::uint64_t target_pc, Plan& pl
     constexpr unsigned kMaxSegs = 16;
     if ((target_pc & 3) != 0) return false;
     const auto families = registered_families();
+    const std::uint64_t img_epoch = code.image_cache_epoch();
+    const std::uint64_t cache_epoch = img_epoch ? (img_epoch ^ (static_cast<std::uint64_t>(families.count + 1) << 48)) : 0;
+    struct DeadCacheEntry {
+        std::uint64_t pc{};
+        std::uint64_t epoch{};
+        bool dead{};
+        std::uint8_t nsegs{};
+        std::pair<std::uint64_t, std::uint64_t> segs[8]{};
+    };
+    constexpr std::size_t kDeadCacheSlots = 1024;
+    thread_local DeadCacheEntry dead_cache[kDeadCacheSlots];
+    DeadCacheEntry* cache_slot = nullptr;
+    if (cache_epoch != 0) {
+        cache_slot = &dead_cache[((target_pc >> 2) ^ (target_pc >> 12)) & (kDeadCacheSlots - 1)];
+        if (cache_slot->epoch == cache_epoch && cache_slot->pc == target_pc) {
+            if (cache_slot->dead) {
+                for (unsigned s = 0; s < cache_slot->nsegs; ++s)
+                    plan.dependency_ranges.push_back(cache_slot->segs[s]);
+            }
+            return cache_slot->dead;
+        }
+    }
     thread_local DescribeMemo memo[kDescribeMemoSlots];
     const auto memo_tag = static_cast<std::uint16_t>(families.count + 1);
 
@@ -909,7 +931,17 @@ bool target_flags_dead(const CodeSource& code, std::uint64_t target_pc, Plan& pl
             pc += 4;
         }
     };
-    if (!dfs(dfs, target_pc, 0)) return false;
+    const bool ok = dfs(dfs, target_pc, 0);
+    if (cache_slot && (!ok || nsegs <= 8)) {
+        cache_slot->pc = target_pc;
+        cache_slot->epoch = cache_epoch;
+        cache_slot->dead = ok;
+        cache_slot->nsegs = ok ? static_cast<std::uint8_t>(nsegs) : 0;
+        if (ok) {
+            for (unsigned s = 0; s < nsegs; ++s) cache_slot->segs[s] = segs[s];
+        }
+    }
+    if (!ok) return false;
     for (unsigned s = 0; s < nsegs; ++s) plan.dependency_ranges.push_back(segs[s]);
     return true;
 }
@@ -1165,9 +1197,44 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     bool deferred_inline = false;
     unsigned inlined_total = 0;
     constexpr unsigned kMaxInlinedPerRegion = 1024;
+    const std::uint64_t img_epoch = code.image_cache_epoch();
+    std::uint64_t cached_img_page = ~std::uint64_t{0};
+    bool cached_img_ok = false;
+    const auto is_image_cached = [&](std::uint64_t addr) {
+        const std::uint64_t page = addr & ~std::uint64_t{0xfff};
+        if (page != cached_img_page) {
+            cached_img_page = page;
+            cached_img_ok = code.image_code(addr);
+        }
+        return cached_img_ok;
+    };
+    struct InlineRejectEntry {
+        std::uint64_t target{};
+        std::uint64_t epoch{};
+        std::uint32_t limit{};
+    };
+    constexpr std::size_t kInlineRejectSlots = 1024;
+    thread_local InlineRejectEntry inline_reject_cache[kInlineRejectSlots];
+    const bool use_inline_reject_cache =
+        img_epoch != 0 && overrides.interpret.empty() && overrides.conservative.empty();
+    const std::uint64_t inline_reject_epoch =
+        use_inline_reject_cache
+            ? (img_epoch ^ (static_cast<std::uint64_t>(families.count + 1) << 48) ^
+               (codegen_on(knob_hw_rsb) ? (1ull << 63) : 0ull))
+            : 0;
     const auto inline_body = [&](std::uint64_t target) -> std::int32_t {
         for (std::size_t k = 0; k < body_list.size(); ++k)
             if (body_list[k].target == target) return body_list[k].count ? static_cast<std::int32_t>(k) : -1;
+        const bool wide = plan.optimize && !overrides.no_loop_inline;
+        const unsigned limit = wide ? std::max(overrides.inline_max, PlanOverrides::kOptimizedInlineMax) : overrides.inline_max;
+        InlineRejectEntry* neg_slot = nullptr;
+        if (use_inline_reject_cache && (target & 3) == 0 && is_image_cached(target)) {
+            neg_slot = &inline_reject_cache[((target >> 2) ^ (target >> 12)) & (kInlineRejectSlots - 1)];
+            if (neg_slot->epoch == inline_reject_epoch && neg_slot->target == target && neg_slot->limit == limit) {
+                body_list.push_back({target, 0, 0});
+                return -1;
+            }
+        }
         const auto first = static_cast<std::uint32_t>(bodies.size());
         std::uint32_t prefix = 0;
         const auto reject = [&] {
@@ -1176,12 +1243,15 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             // Branches beyond the copy become direct exits with x30 set by BL.
             bodies.resize(first + prefix);
             body_list.push_back({target, first, prefix});
+            if (prefix == 0 && neg_slot) {
+                neg_slot->target = target;
+                neg_slot->epoch = inline_reject_epoch;
+                neg_slot->limit = limit;
+            }
             return prefix ? static_cast<std::int32_t>(body_list.size() - 1) : std::int32_t{-1};
         };
         // Optimized translations (hot code): larger leaves, and local subroutines
         // inside a function (PlanOverrides::kOptimizedInlineMax).
-        const bool wide = plan.optimize && !overrides.no_loop_inline;
-        const unsigned limit = wide ? std::max(overrides.inline_max, PlanOverrides::kOptimizedInlineMax) : overrides.inline_max;
         std::uint64_t lo = target, hi = target + 8ull * limit;
         if ((target & 3) != 0) return reject();
         {
@@ -1910,16 +1980,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const bool dead_targets = (core::codegen_p2_knob_bits() & core::knob_no_dead_targets) == 0;
     thread_local std::vector<std::pair<std::uint64_t, bool>> dead_memo;
     dead_memo.clear();
-    std::uint64_t last_exit_img_page = ~std::uint64_t{0};
-    bool last_exit_img_ok = false;
     const auto exit_live = [&](std::uint64_t target) {
         if (!dead_targets) return true;
-        const std::uint64_t page = target & ~std::uint64_t{0xfff};
-        if (page != last_exit_img_page) {
-            last_exit_img_page = page;
-            last_exit_img_ok = code.image_code(target);
-        }
-        if (!last_exit_img_ok) return true;
+        if (!is_image_cached(target)) return true;
         for (const auto& [pc, dead] : dead_memo)
             if (pc == target) return !dead;
         const bool dead = target_flags_dead(code, target, plan);

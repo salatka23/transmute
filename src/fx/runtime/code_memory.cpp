@@ -109,6 +109,8 @@ std::atomic<const CopySet*> g_copies{nullptr};
 std::mutex g_copies_mutex;
 std::vector<std::unique_ptr<CopySet>> g_copy_sets;
 
+std::atomic<std::uint64_t> g_image_code_epoch{1};
+
 // g_copies_mutex held.
 void publish_copies(std::vector<CopySet::Copy> copies) {
     std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
@@ -116,6 +118,7 @@ void publish_copies(std::vector<CopySet::Copy> copies) {
     set->copies = std::move(copies);
     g_copies.store(set.get(), std::memory_order_release);
     g_copy_sets.push_back(std::move(set));
+    g_image_code_epoch.fetch_add(1, std::memory_order_release);
 }
 
 bool readable_committed_range(std::uint64_t page, std::uint64_t& out_begin, std::uint64_t& out_end) noexcept {
@@ -249,6 +252,7 @@ void LiveCodeSource::reset() {
     page_ok_ = false;
     data_page_ = ~std::uint64_t{0};
     data_page_ok_ = false;
+    empty_entry_page_ = ~std::uint64_t{0};
     code_lo_ = code_hi_ = 0;
     reads_.clear();
     if (reads_.capacity() < 256) reads_.reserve(256);
@@ -312,8 +316,13 @@ bool LiveCodeSource::read_data(std::uint64_t address, std::uint32_t& word) const
     return true;
 }
 
+void bump_image_code_epoch() noexcept { g_image_code_epoch.fetch_add(1, std::memory_order_acq_rel); }
+std::uint64_t image_code_epoch() noexcept { return g_image_code_epoch.load(std::memory_order_acquire); }
+
+std::uint64_t LiveCodeSource::image_cache_epoch() const { return image_code_epoch(); }
+
 bool LiveCodeSource::has_entry(std::uint64_t pc) const {
-    return host_entries_only ? has_host_entry(pc) : find_entry(pc) != nullptr;
+    return host_entries_only ? has_host_entry(pc) : has_entry_or_empty_page(pc, empty_entry_page_);
 }
 
 bool LiveCodeSource::function_bounds(std::uint64_t address, std::uint64_t& begin, std::uint64_t& end) const {
@@ -446,5 +455,7 @@ void unregister_explicit_flush_code_memory(std::uint64_t base, std::uint64_t siz
     }
     rt::publish_into(rt::g_explicit_flush_ranges, rt::g_explicit_flush_sets, std::move(result));
 }
+
+void notify_image_modules_changed() noexcept { rt::bump_image_code_epoch(); }
 
 } // namespace transmute::fx

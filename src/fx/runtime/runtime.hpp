@@ -283,4 +283,8 @@ bool runtime_exit_safe() noexcept;
 // Writes the TRANSMUTE_FX_SAMPLE profile (no-op when it is not enabled). Called at process exit.
 void runtime_profile_flush();
 
+// Notifies the runtime that guest image module mappings changed (invalidates
+// cached immutable-image analyses in region formation).
+void notify_image_modules_changed() noexcept;
+
 } // namespace transmute::fx

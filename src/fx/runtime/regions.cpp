@@ -738,6 +738,17 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
         for (const std::uint64_t alias : alias_pages) restore_page(alias);
     }
     g.epoch.fetch_add(1, std::memory_order_acq_rel);
+    {
+        const auto* m = find_guest_module(begin);
+        std::int64_t copy_d = 0;
+        bool touches_image = (m && begin < m->text_end && end > m->text_begin) || guest_code_copy_delta(begin, copy_d);
+        if (!touches_image && end > begin + kPage) {
+            const auto* m2 = find_guest_module(end - 1);
+            touches_image = (m2 && begin < m2->text_end && end > m2->text_begin) ||
+                            guest_code_copy_delta(end - 1, copy_d);
+        }
+        if (touches_image) bump_image_code_epoch();
+    }
     if (!victims.empty()) {
         // Scrub RSBs for all killed regions and interrupt threads in one pass.
         const void* redispatch = g_stubs.rsb_redispatch;
@@ -1235,14 +1246,38 @@ namespace {
 // Bumped by explicit invalidations (protection changes, unmaps, decommits),
 // not by SMC faults or code flushes, which change no page's accessibility.
 std::atomic<std::uint64_t> g_access_epoch{0};
+// Lock-free monotonic envelope of installed host entries (thunks / kReturnToHostPc).
+std::atomic<std::uint64_t> g_host_entry_min{UINT64_MAX};
+std::atomic<std::uint64_t> g_host_entry_max{0};
 } // namespace
 
 std::uint64_t memory_access_epoch() noexcept { return g_access_epoch.load(std::memory_order_acquire); }
 
 bool has_host_entry(std::uint64_t pc) {
+    if (pc < g_host_entry_min.load(std::memory_order_relaxed) ||
+        pc > g_host_entry_max.load(std::memory_order_relaxed))
+        return false;
     SharedLock lock(g.map);
     const MapEntry* entry = g.entries.find(pc);
     return entry && !entry->region;
+}
+
+bool has_entry_or_empty_page(std::uint64_t pc, std::uint64_t& empty_page) {
+    if (lookup_probe(pc) != nullptr) return true;
+    const std::uint64_t page = pc & ~(kPage - 1);
+    if (page == empty_page) return false;
+    TimedShared lock(g.map);
+    const MapEntry* entry = g.entries.find(pc);
+    if (entry) {
+        lookup_install(pc, entry->host);
+        return true;
+    }
+    if (!g.pages.any(page)) {
+        const auto hmin = g_host_entry_min.load(std::memory_order_relaxed);
+        const auto hmax = g_host_entry_max.load(std::memory_order_relaxed);
+        if (page + kPage <= hmin || page > hmax) empty_page = page;
+    }
+    return false;
 }
 
 bool with_map_entry(std::uint64_t pc, void (*fn)(const void* host, void* arg), void* arg) {
@@ -2471,6 +2506,8 @@ void install_host_entry(std::uint64_t pc, const void* host) {
         unlink_target(pc);
     }
     g.entries.insert(pc, MapEntry{host, nullptr});
+    if (pc < g_host_entry_min.load(std::memory_order_relaxed)) g_host_entry_min.store(pc, std::memory_order_relaxed);
+    if (pc > g_host_entry_max.load(std::memory_order_relaxed)) g_host_entry_max.store(pc, std::memory_order_relaxed);
     lookup_install(pc, host);
     link_pending(pc, MapEntry{host, nullptr});
 }

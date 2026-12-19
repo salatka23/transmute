@@ -50,6 +50,10 @@ public:
         (void)address;
         return false;
     }
+    // Non-zero monotonic epoch that bumps whenever any image_code() byte or
+    // module mapping changes. Zero disables cross-region caching of image
+    // analyses (safe default for synthetic/test CodeSource implementations).
+    virtual std::uint64_t image_cache_epoch() const { return 0; }
 };
 
 enum class FixupKind : std::uint8_t {

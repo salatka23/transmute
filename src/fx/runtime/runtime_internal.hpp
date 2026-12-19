@@ -306,6 +306,9 @@ const void* translate_and_install(std::uint64_t pc);
 void tier_up(std::uint64_t pc);
 // True if `pc` has a registered host entry (thunk or override).
 bool has_host_entry(std::uint64_t pc);
+bool has_entry_or_empty_page(std::uint64_t pc, std::uint64_t& empty_page);
+void bump_image_code_epoch() noexcept;
+std::uint64_t image_code_epoch() noexcept;
 // Patches the exit whose rel32 field is at `field` to `host`, if it still is
 // an unlinked exit of a live region that targets `target_pc`.
 void link_exit(std::uint64_t field, std::uint64_t target_pc, const void* host);
@@ -405,6 +408,7 @@ public:
     bool has_entry(std::uint64_t pc) const override;
     // A guest module's text (PE or register_external_module), not other code memory.
     bool image_code(std::uint64_t address) const override;
+    std::uint64_t image_cache_epoch() const override;
     // Tier-1 translation: only host entries stop region growth. Hot code is
     // translated as one region even where earlier (smaller) regions provide
     // entries: stopping there would keep a loop split across regions.
@@ -424,6 +428,7 @@ private:
     mutable std::uint64_t code_lo_{}, code_hi_{};   // guest code range of the last read
     mutable std::uint64_t data_page_{~std::uint64_t{0}};   // read_data's last page and verdict
     mutable bool data_page_ok_{};
+    mutable std::uint64_t empty_entry_page_{~std::uint64_t{0}};   // last page confirmed empty of map entries
     mutable std::vector<std::pair<std::uint64_t, std::uint32_t>> reads_;
 };
 // Inside memory registered with register_guest_code_memory. Lock-free.

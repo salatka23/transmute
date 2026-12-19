@@ -4,6 +4,7 @@
 #include "fx/loader/loader_internal.hpp"
 
 #include "fx/cache/cache.hpp"
+#include "fx/runtime/runtime.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -558,6 +559,7 @@ void publish_table() {
     g_table.store(table.get(), std::memory_order_release);
     // Readers may still hold older tables; they are kept for the process lifetime.
     s.retired_tables.push_back(std::move(table));
+    notify_image_modules_changed();
 }
 
 Module* find_loaded(std::wstring_view name) {
