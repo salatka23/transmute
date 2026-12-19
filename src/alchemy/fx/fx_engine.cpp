@@ -526,8 +526,32 @@ struct FxEngine::Stack {
     void attach(FxEngine& owner, fx::GuestStack allocated);
 };
 
+struct TrackedSharedMutex {
+    std::shared_mutex mutex;
+    std::atomic<std::uint64_t> seq{0};
+    void lock() {
+        mutex.lock();
+        seq.fetch_add(1, std::memory_order_acq_rel);
+    }
+    bool try_lock() {
+        if (!mutex.try_lock()) return false;
+        seq.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    }
+    void unlock() {
+        seq.fetch_add(1, std::memory_order_release);
+        mutex.unlock();
+    }
+    void lock_shared() { mutex.lock_shared(); }
+    bool try_lock_shared() { return mutex.try_lock_shared(); }
+    void unlock_shared() { mutex.unlock_shared(); }
+};
+
+std::atomic<std::uint64_t> g_next_shared_id{1};
+
 struct FxEngine::Shared {
-    mutable std::shared_mutex memory_lock;
+    const std::uint64_t instance_id{g_next_shared_id.fetch_add(1, std::memory_order_relaxed)};
+    mutable TrackedSharedMutex memory_lock;
     std::map<std::uint64_t, Region> regions;     // by base
     std::map<std::uint64_t, std::uint64_t> unloadable_images;   // [begin, end), memory_lock
     // Losing even a non-header segment invalidates the loader's ownership
@@ -3651,36 +3675,82 @@ bool FxEngine::is_shared_range_available(std::uint64_t base, std::uint64_t size)
 }
 
 std::optional<GuestMemory::RegionInfo> FxEngine::query_region(std::uint64_t address) const {
+    struct QueryCacheEntry {
+        std::uint64_t owner_id{};
+        std::uint64_t seq{};
+        std::uint64_t hit_begin{};
+        std::uint64_t hit_end{};
+        RegionInfo info{};
+    };
+    struct QueryCache {
+        QueryCacheEntry entries[8]{};
+        std::uint32_t next{};
+    };
+    thread_local QueryCache cache;
+    const std::uint64_t owner_id = shared_->instance_id;
+    const std::uint64_t fast_seq = shared_->memory_lock.seq.load(std::memory_order_acquire);
+    if ((fast_seq & 1u) == 0) {
+        for (const auto& e : cache.entries) {
+            if (e.owner_id == owner_id && e.seq == fast_seq && address >= e.hit_begin && address < e.hit_end)
+                return e.info;
+        }
+    }
+    const auto remember = [&](std::uint64_t seq, std::uint64_t begin, std::uint64_t end, const RegionInfo& info) {
+        if (begin < end) {
+            cache.entries[cache.next & 7u] = {owner_id, seq, begin, end, info};
+            ++cache.next;
+        }
+    };
     std::shared_lock lock(shared_->memory_lock);
+    const std::uint64_t seq = shared_->memory_lock.seq.load(std::memory_order_relaxed);
     const auto* region = shared_->find(address);
     if (!region) {
         // A guest heap block (heap_allocate): the heap reservation is
         // read/write guest memory. Uncommitted heap pages inside it are never
         // handed to the guest, so the whole reservation is reported.
         std::shared_lock heap(shared_->heap_lock);
-        if (const auto* segment = shared_->heap_segment(address))
-            return RegionInfo{segment->first, segment->second, true, true, false, false, false};
+        if (const auto* segment = shared_->heap_segment(address)) {
+            const RegionInfo info{segment->first, segment->second, true, true, false, false, false};
+            remember(seq, segment->first, segment->first + segment->second, info);
+            return info;
+        }
         return std::nullopt;
     }
     if (region->lazy) {
         // Report the page's actual state: parts commit through protect_range.
         vm::RegionInfo info;
         bool readable = false, writable = false;
+        std::uint64_t hit_begin = 0, hit_end = 0;
         if (vm::query(host(address), info) && info.committed()) {
             // A page fx write-protected for SMC is still writable to the guest.
             const auto saved = fx::guest_page_protection(address);
             const auto page = (saved ? saved : info.protect) & 0xff;
             writable = page == vm::kReadWrite;
             readable = writable || page == vm::kReadOnly;
+            if (readable) {
+                if (saved == 0 && writable) {
+                    hit_begin = std::max(region->base, info.base);
+                    hit_end = std::min(region->base + region->size, info.base + info.size);
+                } else {
+                    hit_begin = align_down(address, kPage);
+                    hit_end = std::min(region->base + region->size, hit_begin + kPage);
+                }
+            }
         } else if (const auto* entry = shared_->pending_at(address)) {
             // Accessible, committed on first touch.
             writable = entry->second.protection == vm::kReadWrite;
             readable = true;
+            hit_begin = std::max(region->base, entry->first);
+            hit_end = std::min(region->base + region->size, entry->second.end);
         }
-        return RegionInfo{region->base, region->size, readable, writable, region->executable, false, true};
+        const RegionInfo result{region->base, region->size, readable, writable, region->executable, false, true};
+        if (readable) remember(seq, hit_begin, hit_end, result);
+        return result;
     }
-    return RegionInfo{region->base, region->size, region->readable, region->writable,
-                      region->executable, false, region->mapped};
+    const RegionInfo result{region->base, region->size, region->readable, region->writable,
+                            region->executable, false, region->mapped};
+    if (region->readable) remember(seq, region->base, region->base + region->size, result);
+    return result;
 }
 
 void FxEngine::set_memory_access(std::uint64_t base, bool readable, bool writable, bool executable) {
