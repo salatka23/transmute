@@ -244,8 +244,11 @@ private:
     std::size_t free_count_ = 0;
 };
 
-// Guest page -> live regions, as lists through a shared node pool (like
-// ExitRefs): adding a region to a page allocates nothing in steady state.
+// Guest page -> live regions, doubly linked through a shared node pool (like
+// ExitRefs) and linked per region via Region::page_list_head, so killing a
+// region unlinks it from every page in O(1) instead of scanning each page's
+// region list (a V8 JIT code page holds hundreds of small regions, making page
+// flushes quadratic otherwise).
 class PageLists {
 public:
     void add(std::uint64_t page, Region* region) {
@@ -256,27 +259,36 @@ public:
             node = static_cast<std::uint32_t>(nodes_.size());
             nodes_.push_back({});
         }
-        nodes_[node] = {region, kNone};
+        nodes_[node] = {region, page, kNone, kNone, region->page_list_head};
+        region->page_list_head = node;
         auto [head, inserted] = heads_.insert(page, node);
         if (!inserted) {
             nodes_[node].next = *head;
+            nodes_[*head].prev = node;
             *head = node;
         }
     }
-    void remove(std::uint64_t page, const Region* region) {
-        std::uint32_t* head = heads_.find(page);
-        if (!head) return;
-        for (std::uint32_t* link = head; *link != kNone;) {
-            const std::uint32_t node = *link;
-            if (nodes_[node].region != region) {
-                link = &nodes_[node].next;
-                continue;
+    template <typename F>
+    void remove_region(Region& region, F&& on_page) {
+        std::uint32_t node = region.page_list_head;
+        region.page_list_head = kNone;
+        while (node != kNone) {
+            const Node n = nodes_[node];
+            if (n.prev != kNone) {
+                nodes_[n.prev].next = n.next;
+            } else {
+                std::uint32_t* head = heads_.find(n.page);
+                if (head && *head == node) {
+                    if (n.next == kNone) heads_.erase(n.page);
+                    else *head = n.next;
+                }
             }
-            *link = nodes_[node].next;
-            nodes_[node] = {nullptr, free_};
+            if (n.next != kNone) nodes_[n.next].prev = n.prev;
+            nodes_[node] = {nullptr, 0, free_, kNone, kNone};
             free_ = node;
+            on_page(n.page);
+            node = n.next_in_region;
         }
-        if (*head == kNone) heads_.erase(page);
     }
     template <typename F>
     void for_each(std::uint64_t page, F&& fn) const {
@@ -297,7 +309,10 @@ private:
     static constexpr std::uint32_t kNone = UINT32_MAX;
     struct Node {
         Region* region;
+        std::uint64_t page;
         std::uint32_t next;
+        std::uint32_t prev;
+        std::uint32_t next_in_region;
     };
     FlatMap<std::uint32_t> heads_;
     std::vector<Node> nodes_;
@@ -315,6 +330,13 @@ struct State {
     ExitRefs pending;                                          // target pc -> unlinked exits (live regions)
     PageLists pages;                                           // guest page -> live regions
     std::unordered_map<std::uint64_t, host::vm::Protection> protected_pages;  // page -> guest protection
+    // Lock-free summary for saved_page_protection(): count of entries in
+    // protected_pages plus the monotonic [min, max] page envelope of all pages
+    // ever SMC-protected (updated before vm::protect under exclusive g.map).
+    // Lets query_region / validate skip acquiring g.map on un-protected pages.
+    std::atomic<std::size_t> protected_count{0};
+    std::atomic<std::uint64_t> protected_min{UINT64_MAX};
+    std::atomic<std::uint64_t> protected_max{0};
     std::uint64_t protection_changes{};   // pages write-protected or given back (smc_handle_write_fault)
     // Disjoint [begin, end) runs already seen non-writable (almost all guest
     // code). One VirtualQuery covers a whole run of equally protected pages,
@@ -323,7 +345,7 @@ struct State {
     std::map<std::uint64_t, std::uint64_t> readonly_ranges;
     // Guest pages that lost a live region (stats only: an install on one of
     // them is a re-translation). Never shrinks; bounded by the code pages.
-    std::unordered_set<std::uint64_t> killed_pages;
+    FlatMap<std::uint8_t> killed_pages;
     // Pages an SMC fault inside a JIT write window gave back to the guest
     // without invalidating them; checked when a window closes.
     std::unordered_set<std::uint64_t> deferred_pages;
@@ -585,9 +607,8 @@ void kill_core(Region& r, Kill why, std::vector<std::uint64_t>* batch_pcs,
         forget_link(e.target_pc, &r, i);
         restore_exit(r, e);
     }
-    for_each_page(r, [&](std::uint64_t page) {
-        g.pages.remove(page, &r);
-        if (why == Kill::invalidated) g.killed_pages.insert(page);
+    g.pages.remove_region(r, [&](std::uint64_t page) {
+        if (why == Kill::invalidated) g.killed_pages.insert(page, 1);
     });
     const auto begin = reinterpret_cast<std::uint64_t>(r.code);
     const auto end = begin + r.size;
@@ -631,6 +652,7 @@ void restore_page(std::uint64_t page) {
     if (now != 0 && (now & 0xff) == (read_only_for(it->second) & 0xff))
         vm::protect(reinterpret_cast<void*>(page), kPage, it->second);
     g.protected_pages.erase(it);
+    g.protected_count.store(g.protected_pages.size(), std::memory_order_release);
     ++g.protection_changes;
 }
 
@@ -670,14 +692,34 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
     });
     // Shared guest memory mapped at other addresses too (shared_memory.cpp):
     // a change through one address changes the code at all of them.
-    if (end - begin <= (64u << 20) && shared_memory_has_alias(begin, end)) {
-        std::vector<std::uint64_t> aliases;
-        shared_memory_aliases(begin, end, aliases);
-        for (const std::uint64_t alias : aliases) {
-            g.pages.for_each(alias, [&](Region* r) {
-                if (overlaps(*r, alias, alias + kPage) && seen.insert(r).second) victims.push_back(r);
-            });
-            if (restore_protection) alias_pages.push_back(alias);
+    if (end - begin <= (64u << 20) && (g.pages.pages() > 0 || (restore_protection && !g.protected_pages.empty())) &&
+        shared_memory_has_alias(begin, end)) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> alias_ranges;
+        shared_memory_alias_ranges(begin, end, alias_ranges);
+        const std::size_t live_budget = 4 * (g.pages.pages() + g.protected_pages.size());
+        for (const auto& [ab, ae] : alias_ranges) {
+            if ((ae - ab) / kPage > live_budget) {
+                g.pages.for_each_page([&](std::uint64_t page) {
+                    if (page < ab || page >= ae) return;
+                    g.pages.for_each(page, [&](Region* r) {
+                        if (overlaps(*r, ab, ae) && seen.insert(r).second) victims.push_back(r);
+                    });
+                });
+                if (restore_protection) {
+                    for (const auto& [page, saved] : g.protected_pages) {
+                        (void)saved;
+                        if (page >= ab && page < ae) alias_pages.push_back(page);
+                    }
+                }
+            } else {
+                for (std::uint64_t alias = ab; alias < ae; alias += kPage) {
+                    g.pages.for_each(alias, [&](Region* r) {
+                        if (overlaps(*r, alias, alias + kPage) && seen.insert(r).second) victims.push_back(r);
+                    });
+                    if (restore_protection && !g.protected_pages.empty() && g.protected_pages.count(alias))
+                        alias_pages.push_back(alias);
+                }
+            }
         }
     }
     std::vector<std::uint64_t> batch_pcs;
@@ -698,9 +740,19 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
     if (!victims.empty()) {
         // Scrub RSBs for all killed regions and interrupt threads in one pass.
         const void* redispatch = g_stubs.rsb_redispatch;
+        const std::uint64_t batch_min = batch_code.front().first;
+        std::uint64_t batch_max = 0;
+        for (const auto& range : batch_code)
+            if (range.second > batch_max) batch_max = range.second;
+        const bool single = batch_code.size() == 1;
         for_each_context([&](GuestContext& ctx) {
             for (auto& entry : ctx.rsb) {
                 const auto host = reinterpret_cast<std::uint64_t>(entry.host_entry);
+                if (host < batch_min || host >= batch_max || entry.host_entry == redispatch) continue;
+                if (single) {
+                    entry.host_entry = redispatch;
+                    continue;
+                }
                 auto it = std::upper_bound(batch_code.begin(), batch_code.end(), host,
                                            [](std::uint64_t a, const auto& range) { return a < range.first; });
                 if (it != batch_code.begin() && host < std::prev(it)->second) entry.host_entry = redispatch;
@@ -744,10 +796,18 @@ bool protect_page(std::uint64_t page) {
         g.readonly_ranges.emplace(run_begin, run_begin + info.size);
         return false;
     }
+    // Update the monotonic envelope and count before vm::protect so any thread
+    // observing the lowered host protection sees the page as potentially
+    // protected without taking g.map on unrelated pages.
+    if (page < g.protected_min.load(std::memory_order_relaxed)) g.protected_min.store(page, std::memory_order_relaxed);
+    if (page > g.protected_max.load(std::memory_order_relaxed)) g.protected_max.store(page, std::memory_order_relaxed);
+    g.protected_count.store(g.protected_pages.size() + 1, std::memory_order_release);
     vm::Protection old;
     if (vm::protect(reinterpret_cast<void*>(page), kPage, read_only_for(protect), &old)) {
         g.protected_pages.emplace(page, old);
         ++g.protection_changes;
+    } else {
+        g.protected_count.store(g.protected_pages.size(), std::memory_order_release);
     }
     return true;
 }
@@ -774,25 +834,45 @@ bool protect_pages(const Region& r) {
 // names as everything the code depends on); never 0, and 0 if a word cannot
 // be read.
 std::uint64_t guest_bytes_hash(const Region& r) {
+    const auto* ranges = r.guest_ranges.begin();
+    const std::size_t n = r.guest_ranges.size();
     std::uint64_t h = 0x9E3779B97F4A7C15ull;
-    for (const auto& [begin, end] : r.guest_ranges) {
-        h = (h ^ begin) * 0xff51afd7ed558ccdull;
-        for (std::uint64_t address = begin & ~std::uint64_t{3}; address < end; address += 4) {
-            std::uint32_t word;
-            if (!safe_read32(address, word)) return 0;
-            h = (h ^ word) * 0xc4ceb9fe1a85ec53ull;
-            h ^= h >> 29;
-        }
+    host::FaultRecord fault{};
+    if (!host::call_guarded([ranges, n, &h] {
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto [begin, end] = ranges[i];
+                h = (h ^ begin) * 0xff51afd7ed558ccdull;
+                for (std::uint64_t address = begin & ~std::uint64_t{3}; address < end; address += 4) {
+                    const std::uint32_t word = *reinterpret_cast<const volatile std::uint32_t*>(address);
+                    h = (h ^ word) * 0xc4ceb9fe1a85ec53ull;
+                    h ^= h >> 29;
+                }
+            }
+        }, fault)) {
+        return 0;
     }
     return h | 1;
 }
 
 bool verify_reads(const LiveCodeSource& source) {
-    for (const auto& [address, word] : source.reads()) {
-        std::uint32_t now;
-        if (!safe_read32(address, now) || now != word) return false;
+    const auto& reads = source.reads();
+    if (reads.empty()) return true;
+    const auto* data = reads.data();
+    const std::size_t n = reads.size();
+    bool ok = true;
+    host::FaultRecord fault{};
+    if (!host::call_guarded([data, n, &ok] {
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::uint32_t now = *reinterpret_cast<const volatile std::uint32_t*>(data[i].first);
+                if (now != data[i].second) {
+                    ok = false;
+                    return;
+                }
+            }
+        }, fault)) {
+        return false;
     }
-    return true;
+    return ok;
 }
 
 // Load/store exclusive class (LDXR/STXR/LDAXR/CAS/CASP, also LDAR/STLR) or
@@ -1014,9 +1094,9 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         return nullptr;
     }
     if (const auto hook = g_install_hook.load(std::memory_order_relaxed)) hook(pc);
-    if (!g.killed_pages.empty()) {
+    if (g.killed_pages.size() != 0) {
         bool again = false;
-        for_each_page(*region, [&](std::uint64_t page) { again = again || g.killed_pages.count(page) != 0; });
+        for_each_page(*region, [&](std::uint64_t page) { again = again || g.killed_pages.find(page) != nullptr; });
         if (again) count(g_counters.retranslations);
     }
 
@@ -1181,11 +1261,23 @@ std::size_t g_reusable_bytes = 0;
 constexpr std::size_t kReusableLimit = std::size_t{64} << 20;
 
 bool same_words(const std::vector<std::pair<std::uint64_t, std::uint32_t>>& reads) {
-    for (const auto& [address, word] : reads) {
-        std::uint32_t now;
-        if (!safe_read32(address, now) || now != word) return false;
+    if (reads.empty()) return true;
+    const auto* data = reads.data();
+    const std::size_t n = reads.size();
+    bool ok = true;
+    host::FaultRecord fault{};
+    if (!host::call_guarded([data, n, &ok] {
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::uint32_t now = *reinterpret_cast<const volatile std::uint32_t*>(data[i].first);
+                if (now != data[i].second) {
+                    ok = false;
+                    return;
+                }
+            }
+        }, fault)) {
+        return false;
     }
-    return true;
+    return ok;
 }
 
 // Reuse is for regions an SMC fault killed. Explicit invalidations
@@ -2337,9 +2429,14 @@ bool region_guest_ranges(std::uint64_t code, std::vector<std::pair<std::uint64_t
 }
 
 std::uint32_t saved_page_protection(std::uint64_t page) noexcept {
+    const auto aligned = page & ~(kPage - 1);
+    if (g.protected_count.load(std::memory_order_acquire) == 0 ||
+        aligned < g.protected_min.load(std::memory_order_relaxed) ||
+        aligned > g.protected_max.load(std::memory_order_relaxed))
+        return 0;
     SharedLock lock(g.map);
     if (g.protected_pages.empty()) return 0;
-    const auto it = g.protected_pages.find(page & ~(kPage - 1));
+    const auto it = g.protected_pages.find(aligned);
     return it == g.protected_pages.end() ? 0 : it->second;
 }
 
@@ -2370,6 +2467,7 @@ bool defer_page(std::uint64_t page) {
     if (now != 0 && (now & 0xff) == (read_only_for(it->second) & 0xff))
         vm::protect(reinterpret_cast<void*>(page), kPage, it->second);
     g.protected_pages.erase(it);
+    g.protected_count.store(g.protected_pages.size(), std::memory_order_release);
     ++g.protection_changes;
     g.deferred_pages.insert(page);
     g_deferred_any.store(true, std::memory_order_release);
@@ -2462,6 +2560,7 @@ void unprotect_explicit_flush_pages(std::uint64_t begin, std::uint64_t end) {
         if (now != 0 && (now & 0xff) == (read_only_for(it->second) & 0xff))
             vm::protect(reinterpret_cast<void*>(page), kPage, it->second);
         g.protected_pages.erase(it);
+        g.protected_count.store(g.protected_pages.size(), std::memory_order_release);
         ++g.protection_changes;
     }
 }
@@ -2769,6 +2868,7 @@ void guest_protection_lowered(std::uint64_t address, std::uint64_t size) {
     } else {
         for (auto page = begin; page < end; page += rt::kPage) saved.erase(page);
     }
+    rt::g.protected_count.store(saved.size(), std::memory_order_release);
 }
 
 void guest_jit_write_window(bool open) {

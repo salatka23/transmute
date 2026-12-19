@@ -281,6 +281,10 @@ struct Region {
     // A higher tier replaced all its entries: unreachable but not dead (still
     // on its pages, for SMC); its chunk counts it as dead (reclaim evicts it).
     bool retired{};
+    // Head of this region's intrusive list in PageLists (regions.cpp), so
+    // killing a region unlinks it from every page in O(1) instead of scanning
+    // each page's region list.
+    std::uint32_t page_list_head{UINT32_MAX};
     // JIT translations of registered code: a hash of the guest bytes (guest
     // ranges) at install, never 0; 0 = not hashed (cached and image regions).
     // A JIT write window's pages are checked against it (regions.cpp).

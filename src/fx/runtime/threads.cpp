@@ -267,10 +267,12 @@ void for_each_context(const std::function<void(GuestContext&)>& fn) {
 
 void fast_lookup_scrub(std::uint64_t pc) noexcept {
     const auto slot = fast_lookup_index(pc);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     SharedLock lock(g_registry);
     for (ThreadState* ts : g_threads) {
         if (std::uint64_t* fl = ts->ctx->fast_lookup) {
             std::atomic_ref<std::uint64_t> key(fl[2 * slot]);
+            if (key.load(std::memory_order_relaxed) != pc) continue;
             std::uint64_t expected = pc;
             key.compare_exchange_strong(expected, fast_lookup_empty(slot), std::memory_order_seq_cst,
                                         std::memory_order_relaxed);
@@ -280,6 +282,7 @@ void fast_lookup_scrub(std::uint64_t pc) noexcept {
 
 void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexcept {
     if (count == 0) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     SharedLock lock(g_registry);
     for (ThreadState* ts : g_threads) {
         std::uint64_t* const fl = ts->ctx->fast_lookup;
@@ -288,6 +291,7 @@ void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexce
             const std::uint64_t pc = pcs[i];
             const auto slot = fast_lookup_index(pc);
             std::atomic_ref<std::uint64_t> key(fl[2 * slot]);
+            if (key.load(std::memory_order_relaxed) != pc) continue;
             std::uint64_t expected = pc;
             key.compare_exchange_strong(expected, fast_lookup_empty(slot), std::memory_order_seq_cst,
                                         std::memory_order_relaxed);

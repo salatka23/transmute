@@ -33,5 +33,9 @@ void shared_memory_aliases(std::uint64_t page, std::vector<std::uint64_t>& out);
 // overlap it (invalidating a range page by page cost a lock and a lookup per
 // page: ~6 % of a jitless Speedometer renderer).
 void shared_memory_aliases(std::uint64_t begin, std::uint64_t end, std::vector<std::uint64_t>& out);
+// Merged [begin, end) guest ranges that alias any page of [begin, end) at a
+// different guest address. Preferred over page expansion for large ranges.
+void shared_memory_alias_ranges(std::uint64_t begin, std::uint64_t end,
+                                std::vector<std::pair<std::uint64_t, std::uint64_t>>& out);
 
 } // namespace transmute::fx::rt

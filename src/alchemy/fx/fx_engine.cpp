@@ -1556,10 +1556,11 @@ void FxEngine::Stack::attach(FxEngine& owner, fx::GuestStack allocated) {
     }
     stack = allocated;
     if (!owner.initial_sp_set_) owner.state_.sp = stack.base;
-    owner.stack_ready_ = true;
+    std::atomic_ref<bool>(owner.stack_ready_).store(true, std::memory_order_release);
 }
 
 void FxEngine::ensure_stack() {
+    if (std::atomic_ref<bool>(stack_ready_).load(std::memory_order_acquire)) return;
     std::lock_guard guard(stack_lock_);
     if (!stack_ready_) stack_->attach(*this, fx::allocate_guest_stack(align_up(stack_size_, kGranule)));
 }
@@ -1936,7 +1937,7 @@ std::unique_ptr<FxEngine> FxEngine::fork_thread(std::uint64_t entry, std::uint64
         stack.size = stack_size;
         stack.guard_end = stack.limit = borrowed_stack_top - stack_size;
         worker->state_.sp = stack.base;
-        worker->stack_ready_ = true;
+        std::atomic_ref<bool>(worker->stack_ready_).store(true, std::memory_order_release);
     }
     return worker;
 }

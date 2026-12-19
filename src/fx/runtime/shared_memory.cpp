@@ -58,15 +58,22 @@ constexpr std::uint64_t kPage = 0x1000;
 constexpr std::uint64_t kGranule = 0x10000;
 
 struct Section {
+    struct OffsetView {
+        std::uint64_t offset{};
+        std::uint64_t end{};
+        std::uint64_t max_end{};   // prefix max of `end` in cached_offset_views
+        std::uint64_t base{};
+    };
     vm::Section handle{};
     std::uint64_t size{};
     bool writable{true};                // false: a read-only section, viewed read-only
     bool copy_on_write{};               // a read-only file viewed copy-on-write (Mach-O segments)
     bool whole_section_view{};          // map_section_guest_memory without a partial page or inaccessible tail
     bool aliased{};                     // true while tracked in State::aliased_sections (alias_guest_memory)
-    bool alias_dirty{};                 // true when cached_alias_ranges needs recomputation
+    bool alias_dirty{};                 // true when cached_alias_ranges / cached_offset_views need recomputation
     std::vector<std::uint64_t> views;   // bases of the views mapping it
     std::vector<std::pair<std::uint64_t, std::uint64_t>> cached_alias_ranges;
+    std::vector<OffsetView> cached_offset_views;   // sorted by (offset, end) while aliased
     ~Section() { vm::close_section(handle); }
 };
 
@@ -125,6 +132,7 @@ void publish_alias_ranges(State& s) {
             section->aliased = false;
             section->alias_dirty = false;
             section->cached_alias_ranges.clear();
+            section->cached_offset_views.clear();
             it = s.aliased_sections.erase(it);
             continue;
         }
@@ -157,8 +165,16 @@ void publish_alias_ranges(State& s) {
                 section->aliased = false;
                 section->alias_dirty = false;
                 section->cached_alias_ranges.clear();
+                section->cached_offset_views.clear();
                 it = s.aliased_sections.erase(it);
                 continue;
+            }
+            section->cached_offset_views.clear();
+            section->cached_offset_views.reserve(spans.size());
+            std::uint64_t prefix_max_end = 0;
+            for (const auto& sp : spans) {
+                if (sp.end > prefix_max_end) prefix_max_end = sp.end;
+                section->cached_offset_views.push_back({sp.offset, sp.end, prefix_max_end, sp.base});
             }
             section_ranges.clear();
             for (std::size_t i = 0; i < spans.size(); ++i) {
@@ -403,6 +419,7 @@ bool unmap_view(State& s, std::map<std::uint64_t, View>::iterator it, bool defer
             section->aliased = false;
             section->alias_dirty = false;
             section->cached_alias_ranges.clear();
+            section->cached_offset_views.clear();
             s.aliased_sections.erase(section);
         } else {
             section->alias_dirty = true;
@@ -501,6 +518,17 @@ void shared_memory_aliases(std::uint64_t page, std::vector<std::uint64_t>& out) 
     --it;
     if (page - it->first >= it->second.size || !it->second.section->aliased) return;
     const std::uint64_t offset = it->second.offset + (page - it->first);
+    const auto& ov = it->second.section->cached_offset_views;
+    if (!ov.empty()) {
+        auto stop = std::upper_bound(ov.begin(), ov.end(), offset,
+                                     [](std::uint64_t off, const Section::OffsetView& v) { return off < v.offset; });
+        while (stop != ov.begin()) {
+            --stop;
+            if (stop->max_end <= offset) break;
+            if (stop->base != it->first && offset < stop->end) out.push_back(stop->base + (offset - stop->offset));
+        }
+        return;
+    }
     for (const std::uint64_t other : it->second.section->views) {
         if (other == it->first) continue;
         const View& w = s.views.at(other);
@@ -508,9 +536,12 @@ void shared_memory_aliases(std::uint64_t page, std::vector<std::uint64_t>& out) 
     }
 }
 
-void shared_memory_aliases(std::uint64_t begin, std::uint64_t end, std::vector<std::uint64_t>& out) {
+void shared_memory_alias_ranges(std::uint64_t begin, std::uint64_t end,
+                                std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) {
     if (end <= begin) return;
     begin &= ~(kPage - 1);
+    end = (end + kPage - 1) & ~(kPage - 1);
+    const std::size_t initial = out.size();
     State& s = S();
     Shared lock(s.lock);
     auto it = s.views.upper_bound(begin);
@@ -520,13 +551,46 @@ void shared_memory_aliases(std::uint64_t begin, std::uint64_t end, std::vector<s
         if (limit <= begin || !it->second.section->aliased) continue;
         const std::uint64_t lo = it->second.offset + (std::max(begin, base) - base);
         const std::uint64_t hi = it->second.offset + (std::min(end, limit) - base);
-        for (const std::uint64_t other : it->second.section->views) {
-            if (other == base) continue;
-            const View& w = s.views.at(other);
-            const std::uint64_t from = std::max(lo, w.offset), to = std::min(hi, w.offset + w.size);
-            for (std::uint64_t offset = from; offset < to; offset += kPage) out.push_back(other + (offset - w.offset));
+        const auto& ov = it->second.section->cached_offset_views;
+        if (!ov.empty()) {
+            auto stop = std::lower_bound(ov.begin(), ov.end(), hi,
+                                         [](const Section::OffsetView& v, std::uint64_t h) { return v.offset < h; });
+            while (stop != ov.begin()) {
+                --stop;
+                if (stop->max_end <= lo) break;
+                if (stop->base == base || stop->end <= lo) continue;
+                const std::uint64_t from = std::max(lo, stop->offset), to = std::min(hi, stop->end);
+                out.emplace_back(stop->base + (from - stop->offset), stop->base + (to - stop->offset));
+            }
+        } else {
+            for (const std::uint64_t other : it->second.section->views) {
+                if (other == base) continue;
+                const View& w = s.views.at(other);
+                const std::uint64_t from = std::max(lo, w.offset), to = std::min(hi, w.offset + w.size);
+                if (from < to) out.emplace_back(other + (from - w.offset), other + (to - w.offset));
+            }
         }
     }
+    if (out.size() - initial > 1) {
+        std::sort(out.begin() + static_cast<std::ptrdiff_t>(initial), out.end());
+        std::size_t write = initial;
+        for (std::size_t i = initial; i < out.size(); ++i) {
+            if (write > initial && out[i].first <= out[write - 1].second) {
+                out[write - 1].second = std::max(out[write - 1].second, out[i].second);
+            } else {
+                out[write++] = out[i];
+            }
+        }
+        out.resize(write);
+    }
+}
+
+void shared_memory_aliases(std::uint64_t begin, std::uint64_t end, std::vector<std::uint64_t>& out) {
+    if (end <= begin) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    shared_memory_alias_ranges(begin, end, ranges);
+    for (const auto& [from, to] : ranges)
+        for (std::uint64_t page = from; page < to; page += kPage) out.push_back(page);
 }
 
 } // namespace transmute::fx::rt
@@ -888,6 +952,7 @@ void unmap_shared_guest_range(std::uint64_t base, std::uint64_t size) {
                 section->aliased = false;
                 section->alias_dirty = false;
                 section->cached_alias_ranges.clear();
+                section->cached_offset_views.clear();
                 s.aliased_sections.erase(section);
             }
             s.views.erase(found);

@@ -388,4 +388,20 @@ FX_TEST(shared_memory_alias_tracking_and_reclamation) {
     FX_CHECK(!rt::g_shared_aliases.load(std::memory_order_acquire));
     FX_CHECK_EQ(rt::shared_memory_retired_alias_sets(), 0u);
     unmap_shared_guest_memory(a, 0x4000);
+
+    // 6. Multi-view alias range lookup returns exact coalesced ranges.
+    map_shared_guest_memory(a, 0x20000, 0x4000, PAGE_READWRITE);
+    alias_guest_memory(b, a + 0x4000, 0x8000, PAGE_READWRITE);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    rt::shared_memory_alias_ranges(a, a + 0x20000, ranges);
+    FX_REQUIRE(ranges.size() == 1u);
+    FX_CHECK_EQ(ranges[0].first, b);
+    FX_CHECK_EQ(ranges[0].second, b + 0x8000);
+    ranges.clear();
+    rt::shared_memory_alias_ranges(b + 0x1000, b + 0x5000, ranges);
+    FX_REQUIRE(ranges.size() == 1u);
+    FX_CHECK_EQ(ranges[0].first, a + 0x5000);
+    FX_CHECK_EQ(ranges[0].second, a + 0x9000);
+    unmap_shared_guest_memory(b, 0x8000);
+    unmap_shared_guest_memory(a, 0x20000);
 }

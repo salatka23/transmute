@@ -118,7 +118,7 @@ void publish_copies(std::vector<CopySet::Copy> copies) {
     g_copy_sets.push_back(std::move(set));
 }
 
-bool readable_committed(std::uint64_t page) noexcept {
+bool readable_committed_range(std::uint64_t page, std::uint64_t& out_begin, std::uint64_t& out_end) noexcept {
     namespace vm = host::vm;
     vm::RegionInfo info;
     if (!vm::query(reinterpret_cast<const void*>(page), info)) return false;
@@ -129,7 +129,10 @@ bool readable_committed(std::uint64_t page) noexcept {
         return false;
     const auto protect = info.protect & 0xff;
     if ((info.protect & vm::kGuard) != 0) return false;
-    return protect != vm::kNoAccess && protect != vm::kExecute && protect != 0;
+    if (protect == vm::kNoAccess || protect == vm::kExecute || protect == 0) return false;
+    out_begin = info.base;
+    out_end = info.base + info.size;
+    return true;
 }
 
 // One 8-byte read of an IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY (4-byte aligned).
@@ -209,25 +212,35 @@ bool guest_code_range(std::uint64_t address, std::uint64_t& lo, std::uint64_t& h
     return true;
 }
 
-// readable_committed with a per-thread cache of pages found readable. A
-// VirtualQuery costs ~1 us normally but can take over 100 us in processes with
-// large reservations (it computes the size of the region of equal attributes),
-// and the JIT asks for every page it reads code from. Entries are dropped when
-// the memory access epoch changes (every guest protection change, unmap and
-// decommit invalidates translated code first); a stale entry could only let
-// safe_read32 see a fault. Not the invalidation epoch: V8's code writes bump
-// that on every SMC fault, and the JIT then queried every page again.
+// readable_committed with a per-thread cache of whole VirtualQuery runs found
+// readable. A VirtualQuery costs ~1 us normally but can take over 100 us in
+// processes with large reservations (it computes the size of the region of
+// equal attributes), and caching the entire returned [base, end) run lets a
+// single query cover a multi-megabyte JIT code cage instead of one 4 KiB page.
+// Entries are dropped when the memory access epoch changes (every guest
+// protection change, unmap and decommit invalidates translated code first); a
+// stale entry could only let safe_read32 see a fault. Not the invalidation
+// epoch: V8's code writes bump that on every SMC fault, and the JIT then
+// queried every page again.
 bool readable_page_cached(std::uint64_t page) noexcept {
-    struct Slot {
-        std::uint64_t page;
-        std::uint64_t epoch;
+    struct Run {
+        std::uint64_t begin{};
+        std::uint64_t end{};
+        std::uint64_t epoch{};
     };
-    thread_local Slot slots[1024];
+    struct Cache {
+        Run runs[16]{};
+        std::uint32_t next{};
+    };
+    thread_local Cache cache;
     const std::uint64_t epoch = memory_access_epoch();
-    Slot& slot = slots[(page >> 12) & 1023];
-    if (slot.page == page && slot.epoch == epoch) return true;
-    if (!readable_committed(page)) return false;
-    slot = {page, epoch};
+    for (const Run& r : cache.runs) {
+        if (r.epoch == epoch && page >= r.begin && page < r.end) return true;
+    }
+    std::uint64_t begin = 0, end = 0;
+    if (!readable_committed_range(page, begin, end)) return false;
+    cache.runs[cache.next & 15u] = {begin, end, epoch};
+    ++cache.next;
     return true;
 }
 

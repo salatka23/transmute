@@ -543,3 +543,31 @@ FX_TEST(unrelated_shared_alias_keeps_explicit_flush_fast_path) {
     unmap_shared_guest_memory(sh_a, 0x10000);
     set_mini_translator(false);
 }
+
+// Many distinct regions on a single page must unlink cleanly in O(1) per region
+// on partial and full page flushes without leaving stale page-list nodes or
+// breaking saved_page_protection tracking.
+FX_TEST(dense_page_multi_region_flush_and_protection_tracking) {
+    init();
+    set_mini_translator(true);
+    GuestCode code({});
+    constexpr std::size_t kCount = 256;
+    for (std::size_t i = 0; i < kCount; ++i) {
+        code.words()[2 * i] = movz(0, static_cast<std::uint16_t>(i + 1));
+        code.words()[2 * i + 1] = kRet;
+    }
+    for (std::size_t i = 0; i < kCount; ++i) FX_CHECK_EQ(run(code.at(2 * i)), i + 1);
+    FX_CHECK_EQ(rt::live_regions_on_page(code.at(0)), kCount);
+    FX_CHECK(guest_page_protection(code.at(0)) != 0u);
+
+    // Flush the middle half: surviving regions must stay indexed and protected.
+    flush_guest_code(code.at(2 * 64), 128 * 8);
+    FX_CHECK_EQ(rt::live_regions_on_page(code.at(0)), kCount - 128);
+    FX_CHECK(guest_page_protection(code.at(0)) != 0u);
+
+    // Flush the entire page: all regions removed, protection restored cleanly.
+    flush_guest_code(code.at(0), 0x1000);
+    FX_CHECK_EQ(rt::live_regions_on_page(code.at(0)), 0u);
+    FX_CHECK_EQ(guest_page_protection(code.at(0)), 0u);
+    set_mini_translator(false);
+}
