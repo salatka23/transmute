@@ -1409,11 +1409,13 @@ void apply_reusable_drops() {
     g_reusable_count.store(g_reusable.size(), std::memory_order_release);
 }
 
-void keep_reusable(std::uint64_t pc, const TranslatedRegion& region, const LiveCodeSource& source) {
+void keep_reusable(std::uint64_t pc, TranslatedRegion& region, LiveCodeSource& source,
+                   std::unordered_map<std::uint64_t, Reusable>& drop_reusable,
+                   std::map<std::uint64_t, std::vector<std::uint64_t>>& drop_index) {
     const std::size_t bytes = region.code.size() + source.reads().size() * 16 + 256;
     if (g_reusable_bytes + bytes > kReusableLimit) {
-        g_reusable.clear();
-        g_reusable_by_page.clear();
+        drop_reusable.swap(g_reusable);
+        drop_index.swap(g_reusable_by_page);
         g_reusable_bytes = 0;
     }
     auto& kept = g_reusable[pc];
@@ -1421,11 +1423,11 @@ void keep_reusable(std::uint64_t pc, const TranslatedRegion& region, const LiveC
         reusable_index_remove(pc, kept.region);
         g_reusable_bytes -= std::min(g_reusable_bytes, kept.region.code.size() + kept.reads.size() * 16 + 256);
     }
-    kept.region = region;
-    kept.reads = source.reads();
+    std::swap(kept.region, region);
+    source.swap_reads(kept.reads);
     reusable_index_add(pc, kept.region);
     g_reusable_bytes += bytes;
-    for (const auto& [rb, re] : region.guest_ranges) {
+    for (const auto& [rb, re] : kept.region.guest_ranges) {
         if (rb < g_reusable_min.load(std::memory_order_relaxed)) g_reusable_min.store(rb, std::memory_order_relaxed);
         if (re > g_reusable_max.load(std::memory_order_relaxed)) g_reusable_max.store(re, std::memory_order_relaxed);
     }
@@ -1477,6 +1479,7 @@ struct InFlight {
     host::RwLock lock;
     host::CondVar done;
     std::vector<std::uint64_t> pcs;
+    std::uint32_t waiters{0};
 };
 InFlight g_in_flight;
 
@@ -1485,17 +1488,25 @@ struct InFlightClaim {
         ExclusiveLock lock(g_in_flight.lock);
         while (std::find(g_in_flight.pcs.begin(), g_in_flight.pcs.end(), pc) != g_in_flight.pcs.end()) {
             count(g_counters.translation_waits);
+            ++g_in_flight.waiters;
             g_in_flight.done.wait_for(g_in_flight.lock, host::kWaitForever);
+            --g_in_flight.waiters;
         }
         g_in_flight.pcs.push_back(pc);
     }
     ~InFlightClaim() {
+        bool wake = false;
         {
             ExclusiveLock lock(g_in_flight.lock);
             auto& pcs = g_in_flight.pcs;
-            pcs.erase(std::find(pcs.begin(), pcs.end(), pc_));
+            const auto it = std::find(pcs.begin(), pcs.end(), pc_);
+            if (it != pcs.end()) {
+                *it = pcs.back();
+                pcs.pop_back();
+            }
+            wake = g_in_flight.waiters != 0;
         }
-        g_in_flight.done.notify_all();
+        if (wake) g_in_flight.done.notify_all();
     }
     InFlightClaim(const InFlightClaim&) = delete;
     InFlightClaim& operator=(const InFlightClaim&) = delete;
@@ -1598,11 +1609,15 @@ const void* translate_and_install(std::uint64_t pc) {
             installed = install(region, pc, 0, &source);
         }
         if (installed) {
-            if (registered) {
-                std::lock_guard reusable(g.translate);
-                keep_reusable(pc, region, source);
-            }
             if (cache) store_translation(region, copy, copy_delta);
+            if (registered) {
+                std::unordered_map<std::uint64_t, Reusable> drop_reusable;
+                std::map<std::uint64_t, std::vector<std::uint64_t>> drop_index;
+                {
+                    std::lock_guard reusable(g.translate);
+                    keep_reusable(pc, region, source, drop_reusable, drop_index);
+                }
+            }
             return installed;
         }
     }
@@ -1633,7 +1648,7 @@ const void* translate_and_install(std::uint64_t pc) {
 
 void tier_up(std::uint64_t pc) {
     TickScope total{g_counters.translate_ticks};
-    std::lock_guard serialize(g.translate);
+    InFlightClaim claim(pc);
     const auto pending = [&] {
         SharedLock lock(g.map);
         const MapEntry* entry = g.entries.find(pc);

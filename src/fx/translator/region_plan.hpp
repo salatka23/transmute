@@ -79,6 +79,7 @@ struct PlanInst {
     // region is segment 0); they are never entries.
     bool inline_call{};
     bool inline_ret{};
+    bool back_target{};               // target of at least one backward CFG edge (to <= from)
 };
 
 // A BR whose target comes from a jump table (MSVC ARM64 switch lowering):

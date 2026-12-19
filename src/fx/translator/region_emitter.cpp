@@ -292,6 +292,7 @@ void RegionEmitter::reset_cache(RegCache& c) {
     std::memset(c.guest, -1, sizeof c.guest);
     c.mask = 0;
     c.dirty = 0;
+    ++c.gen;
 }
 
 void RegionEmitter::cache_clear() {
@@ -314,6 +315,7 @@ void RegionEmitter::drop_entry(RegCache& c, unsigned h) {
     c.guest[h] = -1;
     c.mask &= ~(1u << h);
     c.dirty &= ~(1u << h);
+    ++c.gen;
 }
 
 void RegionEmitter::cache_drop_host(RegCache& c, unsigned h) {
@@ -337,6 +339,7 @@ void RegionEmitter::cache_set(RegCache& c, unsigned g, unsigned h) {
     c.guest[h] = static_cast<std::int8_t>(g);
     c.used[h] = ++cache_clock_;
     c.mask |= 1u << h;
+    ++c.gen;
 }
 
 void RegionEmitter::evict_gpr(unsigned h) {
@@ -803,12 +806,13 @@ void RegionEmitter::compute_pin_need() {
     const std::uint64_t cand = non_global & ~ever_lent;
     if (cand == 0) return;
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
-    s_.pin_need_in.assign(static_cast<std::size_t>(n), 0);
+    const bool back_edges = plan_.has_back_edges;
+    if (back_edges) s_.pin_need_in.assign(static_cast<std::size_t>(n), 0);
+    else s_.pin_need_in.resize(static_cast<std::size_t>(n));
     const auto* insts = plan_.insts.data();
     auto* need = s_.pin_need_in.data();
-    const bool back_edges = plan_.has_back_edges;
     for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
-        bool changed = false;
+        bool back_changed = false;
         for (std::int32_t i = pass_start; i >= 0; --i) {
             const auto& pi = insts[i];
             const bool opaque = (pi.family < 0 && (pi.try_family || pi.inst.kind == Kind::unknown)) ||
@@ -818,6 +822,8 @@ void RegionEmitter::compute_pin_need() {
                 in = cand;
             } else {
                 std::uint64_t out = 0;
+                std::uint64_t reads =
+                    static_cast<std::uint64_t>(pi.reads) | (static_cast<std::uint64_t>(pi.vreads) << 32);
                 if (pi.flow == Flow::normal) {
                     if (pi.fall >= 0) out = need[pi.fall];
                 } else if (pi.flow == Flow::jump) {
@@ -825,22 +831,21 @@ void RegionEmitter::compute_pin_need() {
                 } else if (pi.flow == Flow::cond) {
                     if (pi.fall >= 0) out = need[pi.fall];
                     if (pi.taken >= 0) out |= need[pi.taken];
-                } else if (pi.table >= 0) {
-                    const auto& t = plan_.tables[static_cast<std::size_t>(pi.table)];
-                    for (std::uint32_t k = 0; k < t.count; ++k)
-                        if (const auto s = plan_.table_targets[t.first + k]; s >= 0) out |= need[s];
                 } else {
-                    if (pi.taken >= 0) out |= need[pi.taken];
-                    if (pi.fall >= 0) out |= need[pi.fall];
-                }
-                std::uint64_t reads =
-                    static_cast<std::uint64_t>(pi.reads) | (static_cast<std::uint64_t>(pi.vreads) << 32);
-                if (pi.shadow_base >= 0) reads |= 1ull << static_cast<unsigned>(pi.shadow_base);
-                if (pi.shadow_index >= 0) reads |= 1ull << static_cast<unsigned>(pi.shadow_index);
-                if (pi.table >= 0 && !plan_.tables[static_cast<std::size_t>(pi.table)].by_target) {
-                    const auto& tbl = plan_.tables[static_cast<std::size_t>(pi.table)];
-                    reads |= 1ull << tbl.index_reg;
-                    if (tbl.table_reg >= 0) reads |= 1ull << static_cast<unsigned>(tbl.table_reg);
+                    if (pi.table >= 0) {
+                        const auto& tbl = plan_.tables[static_cast<std::size_t>(pi.table)];
+                        for (std::uint32_t k = 0; k < tbl.count; ++k)
+                            if (const auto s = plan_.table_targets[tbl.first + k]; s >= 0) out |= need[s];
+                        if (!tbl.by_target) {
+                            reads |= 1ull << tbl.index_reg;
+                            if (tbl.table_reg >= 0) reads |= 1ull << static_cast<unsigned>(tbl.table_reg);
+                        }
+                    } else {
+                        if (pi.taken >= 0) out |= need[pi.taken];
+                        if (pi.fall >= 0) out |= need[pi.fall];
+                    }
+                    if (pi.shadow_base >= 0) reads |= 1ull << static_cast<unsigned>(pi.shadow_base);
+                    if (pi.shadow_index >= 0) reads |= 1ull << static_cast<unsigned>(pi.shadow_index);
                 }
                 const std::uint64_t writes =
                     static_cast<std::uint64_t>(pi.writes) | (static_cast<std::uint64_t>(pi.vwrites) << 32);
@@ -848,12 +853,14 @@ void RegionEmitter::compute_pin_need() {
                     static_cast<std::uint64_t>(pi.dirty_in) | (static_cast<std::uint64_t>(pi.vdirty_in) << 32);
                 in = cand & (((out & ~writes) | reads) | dirty);
             }
-            if (in != need[i]) {
+            if (!back_edges) {
                 need[i] = in;
-                changed = true;
+            } else if (in != need[i]) {
+                need[i] = in;
+                if (pi.back_target) back_changed = true;
             }
         }
-        if (!changed || !back_edges) break;
+        if (!back_changed || !back_edges) break;
         if (pass == 0) pass_start = plan_.max_back_source;
     }
     std::uint64_t unloaded_any = 0;
@@ -1361,7 +1368,7 @@ std::uint16_t RegionEmitter::dirty_map() {
     if (!(gc_.dirty | vc_.dirty | valias_dirty_ | galias_dirty_) && ctx_override == 0) return 0;
     const bool simple = (valias_dirty_ | galias_dirty_) == 0;
     if (simple && last_dm_valid_ && last_dm_ctx_ == ctx_override && last_dm_gc_dirty_ == gc_.dirty &&
-        last_dm_vc_dirty_ == vc_.dirty && last_dm_clock_ == cache_clock_)
+        last_dm_vc_dirty_ == vc_.dirty && last_dm_gc_gen_ == gc_.gen && last_dm_vc_gen_ == vc_.gen)
         return last_dm_result_;
     PinnedRegister regs[128];
     unsigned n = 0;
@@ -1406,7 +1413,8 @@ std::uint16_t RegionEmitter::dirty_map() {
         last_dm_ctx_ = ctx_override;
         last_dm_gc_dirty_ = gc_.dirty;
         last_dm_vc_dirty_ = vc_.dirty;
-        last_dm_clock_ = cache_clock_;
+        last_dm_gc_gen_ = gc_.gen;
+        last_dm_vc_gen_ = vc_.gen;
         last_dm_result_ = result;
     } else {
         last_dm_valid_ = false;
@@ -3147,36 +3155,58 @@ bool RegionEmitter::vec_only_lane0_before_fsqrt(unsigned index, unsigned es) con
 // ---- p3: zero-above facts across labels (Plan::vzero_join) -------------------------------------
 
 void RegionEmitter::vzero_prepare() {
+    vzblock_ = -1;
+    vzsolved_ = false;
+    if (!plan_.vzero_join) {
+        s_.vz_rec.clear();
+        s_.vz_entry.clear();
+        if (alloc_pass_ != 2) s_.vz1_rec.clear();
+        return;
+    }
     const auto n = plan_.insts.size();
     s_.vz32.assign(n, 0);
     s_.vz64.assign(n, 0);
     s_.vz_w.assign(n, 0);
     s_.vz_blk.assign(n, -1);
     s_.vz_rec.assign(n, 0);
-    vzblock_ = -1;
-    vzsolved_ = false;
-    if (alloc_pass_ != 2) {   // pass 2 reads pass 1's records (vzero_finish)
+    if (alloc_pass_ != 2 || s_.vz_pred_head.size() != n) {   // pass 2 reuses pass 1's predecessor graph and reads pass 1's records
         s_.vz1_32.clear();
         s_.vz1_64.clear();
         s_.vz1_w.clear();
         s_.vz1_blk.clear();
         s_.vz1_rec.clear();
-    }
-    if (!plan_.vzero_join) return;
-    s_.vz_entry.assign(n, 0);
-    for (const auto& e : plan_.entries)
-        if (e.index >= 0 && static_cast<std::size_t>(e.index) < n) s_.vz_entry[static_cast<std::size_t>(e.index)] = 1;
-    s_.vz_pred_head.assign(n, -1);
-    s_.vz_pred_next.clear();
-    s_.vz_pred_from.clear();
-    for (std::int32_t j = 0; j < static_cast<std::int32_t>(n); ++j) {
-        if (plan_.insts[static_cast<std::size_t>(j)].entry) s_.vz_entry[static_cast<std::size_t>(j)] = 1;
-        plan_.for_each_successor(j, [&](std::int32_t t) {
-            if (t < 0 || static_cast<std::size_t>(t) >= n) return;
-            s_.vz_pred_from.push_back(j);
-            s_.vz_pred_next.push_back(s_.vz_pred_head[static_cast<std::size_t>(t)]);
-            s_.vz_pred_head[static_cast<std::size_t>(t)] = static_cast<std::int32_t>(s_.vz_pred_from.size() - 1);
-        });
+        s_.vz_entry.assign(n, 0);
+        for (const auto& e : plan_.entries)
+            if (e.index >= 0 && static_cast<std::size_t>(e.index) < n) s_.vz_entry[static_cast<std::size_t>(e.index)] = 1;
+        s_.vz_pred_head.assign(n, -1);
+        s_.vz_pred_next.clear();
+        s_.vz_pred_from.clear();
+        const auto* insts = plan_.insts.data();
+        for (std::int32_t j = 0; j < static_cast<std::int32_t>(n); ++j) {
+            if (insts[j].entry) s_.vz_entry[static_cast<std::size_t>(j)] = 1;
+            const auto add_pred = [&](std::int32_t t) {
+                if (t < 0 || static_cast<std::size_t>(t) >= n || !insts[t].leader) return;
+                s_.vz_pred_from.push_back(j);
+                s_.vz_pred_next.push_back(s_.vz_pred_head[static_cast<std::size_t>(t)]);
+                s_.vz_pred_head[static_cast<std::size_t>(t)] = static_cast<std::int32_t>(s_.vz_pred_from.size() - 1);
+            };
+            const auto& pi = insts[j];
+            if (pi.flow == Flow::normal) {
+                if (pi.fall >= 0) add_pred(pi.fall);
+            } else if (pi.flow == Flow::jump) {
+                if (pi.taken >= 0) add_pred(pi.taken);
+            } else if (pi.flow == Flow::cond) {
+                if (pi.fall >= 0) add_pred(pi.fall);
+                if (pi.taken >= 0) add_pred(pi.taken);
+            } else {
+                if (pi.taken >= 0) add_pred(pi.taken);
+                if (pi.fall >= 0) add_pred(pi.fall);
+                if (pi.table >= 0) {
+                    const auto& tbl = plan_.tables[static_cast<std::size_t>(pi.table)];
+                    for (std::uint32_t k = 0; k < tbl.count; ++k) add_pred(plan_.table_targets[tbl.first + k]);
+                }
+            }
+        }
     }
     if (alloc_pass_ == 2 && s_.vz1_rec.size() == n) vzero_solve();
 }
@@ -4686,6 +4716,7 @@ void RegionEmitter::alias_owner_leaves(unsigned host) {
     vc_.host[owner] = -1;
     vc_.host[heir] = static_cast<std::int8_t>(host);
     vc_.guest[host] = static_cast<std::int8_t>(heir);
+    ++vc_.gen;
     if (dirty) vc_.dirty |= 1u << host;
     else vc_.dirty &= ~(1u << host);
     fault_reopen();

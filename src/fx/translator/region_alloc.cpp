@@ -271,76 +271,111 @@ void RegionEmitter::compute_liveness() {
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
     const auto* insts = plan_.insts.data();
     // Liveness (backward, to a fixed point).
-    s_.olive_in.assign(static_cast<std::size_t>(n), 0);
-    s_.olive_out.assign(static_cast<std::size_t>(n), 0);
-    s_.rlive_in.assign(static_cast<std::size_t>(n), 0);
-    if (!dead_on_ && !plan_.t2_alloc) return;
+    if (!dead_on_ && !plan_.t2_alloc) {
+        s_.olive_in.assign(static_cast<std::size_t>(n), 0);
+        s_.olive_out.assign(static_cast<std::size_t>(n), 0);
+        s_.rlive_in.assign(static_cast<std::size_t>(n), 0);
+        return;
+    }
+    const bool back_edges = plan_.has_back_edges;
+    if (back_edges) {
+        s_.olive_in.assign(static_cast<std::size_t>(n), 0);
+        s_.olive_out.assign(static_cast<std::size_t>(n), 0);
+        s_.rlive_in.assign(static_cast<std::size_t>(n), 0);
+    } else {
+        // Acyclic: every edge i -> s has s > i, so each entry is written once
+        // before any predecessor reads it (no zero-fill needed).
+        s_.olive_in.resize(static_cast<std::size_t>(n));
+        s_.olive_out.resize(static_cast<std::size_t>(n));
+        s_.rlive_in.resize(static_cast<std::size_t>(n));
+    }
     auto* rlive_in = s_.rlive_in.data();
     auto* olive_in = s_.olive_in.data();
     auto* olive_out = s_.olive_out.data();
-    const bool back_edges = plan_.has_back_edges;
     const auto* no_check = s_.no_check.data();
-    std::uint8_t* obs_flags = nullptr;
-    if (back_edges) {
-        s_.obs_flags.resize(static_cast<std::size_t>(n));
-        obs_flags = s_.obs_flags.data();
-    }
-    for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
-        bool changed = false;
-        for (std::int32_t i = pass_start; i >= 0; --i) {
+    const auto compute_obs = [&](std::int32_t i, const PlanInst& pi) -> bool {
+        // Observation points: a fault (the state before the instruction),
+        // unknown family usage, an interrupt check at the block start, an
+        // ADD/SUB or UBFIZ/LSL whose result an adjacent access may fold
+        // (a fault there reports the producer's pc with the state before it).
+        if (pi.may_fault || pi.conservative_writes || pi.flow == Flow::interpret ||
+            (pi.loop_header && options_.interrupt_checks && !no_check[i]))
+            return true;
+        if (i + 1 < n && !insts[i + 1].leader) {
+            if (is_add_sub(pi.inst.kind) && insts[i + 1].may_fault) return true;
+            if (pi.inst.kind == Kind::bitfield &&
+                (insts[i + 1].may_fault ||
+                 (i + 2 < n && insts[i + 1].inst.kind == Kind::add_sub_imm && insts[i + 2].may_fault &&
+                  !insts[i + 2].leader)))
+                return true;
+            if (pi.inst.kind == Kind::move_wide && pi.inst.op != 3) {
+                std::int32_t k = i + 1;
+                while (k < n && k <= i + 3 && !insts[k].leader && insts[k].inst.kind == Kind::move_wide &&
+                       insts[k].inst.op == 3 && insts[k].inst.rd == pi.inst.rd)
+                    ++k;
+                if (k < n && !insts[k].leader && insts[k].may_fault) return true;
+            }
+        }
+        return false;
+    };
+    if (!back_edges) {
+        for (std::int32_t i = n - 1; i >= 0; --i) {
             const auto& pi = insts[i];
-            std::uint64_t rout = 0, oout = 0;
+            std::uint64_t rout = kAll, oout = kAll;
             if (pi.flow == Flow::normal) {
-                if (pi.fall < 0) {
-                    rout = oout = kAll;
-                } else {
+                if (pi.fall >= 0) {
                     rout = rlive_in[pi.fall];
                     oout = olive_in[pi.fall];
                 }
             } else if (pi.flow == Flow::jump) {
-                if (pi.taken < 0) {
-                    rout = oout = kAll;
-                } else {
+                if (pi.taken >= 0) {
                     rout = rlive_in[pi.taken];
                     oout = olive_in[pi.taken];
                 }
             } else if (pi.flow == Flow::cond) {
-                if (pi.taken < 0 || pi.fall < 0) {
-                    rout = oout = kAll;
-                } else {
+                if (pi.taken >= 0 && pi.fall >= 0) {
                     rout = rlive_in[pi.fall] | rlive_in[pi.taken];
                     oout = olive_in[pi.fall] | olive_in[pi.taken];
                 }
-            } else {
-                // calls, BR/RET (a switch's fallback too), traps, SVC, interpret exits
-                rout = oout = kAll;
+            }
+            const auto reads = pack(pi.reads, pi.vreads);
+            const auto writes = pack(pi.writes, pi.vwrites);
+            rlive_in[i] = reads | (rout & ~writes);
+            olive_out[i] = oout;
+            olive_in[i] = compute_obs(i, pi) ? kAll : reads | (oout & ~writes);
+        }
+        return;
+    }
+    s_.obs_flags.resize(static_cast<std::size_t>(n));
+    auto* obs_flags = s_.obs_flags.data();
+    for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
+        bool back_changed = false;
+        for (std::int32_t i = pass_start; i >= 0; --i) {
+            const auto& pi = insts[i];
+            std::uint64_t rout = kAll, oout = kAll;
+            if (pi.flow == Flow::normal) {
+                if (pi.fall >= 0) {
+                    rout = rlive_in[pi.fall];
+                    oout = olive_in[pi.fall];
+                }
+            } else if (pi.flow == Flow::jump) {
+                if (pi.taken >= 0) {
+                    rout = rlive_in[pi.taken];
+                    oout = olive_in[pi.taken];
+                }
+            } else if (pi.flow == Flow::cond) {
+                if (pi.taken >= 0 && pi.fall >= 0) {
+                    rout = rlive_in[pi.fall] | rlive_in[pi.taken];
+                    oout = olive_in[pi.fall] | olive_in[pi.taken];
+                }
             }
             const auto reads = pack(pi.reads, pi.vreads);
             const auto writes = pack(pi.writes, pi.vwrites);
             const auto rin = reads | (rout & ~writes);
             bool obs;
             if (pass == 0) {
-                // Observation points: a fault (the state before the instruction),
-                // unknown family usage, an interrupt check at the block start, an
-                // ADD/SUB or UBFIZ/LSL whose result an adjacent access may fold
-                // (a fault there reports the producer's pc with the state before it).
-                obs = pi.may_fault || pi.conservative_writes || pi.flow == Flow::interpret ||
-                      (pi.loop_header && options_.interrupt_checks && !no_check[i]);
-                if (!obs && is_add_sub(pi.inst.kind) && i + 1 < n && insts[i + 1].may_fault && !insts[i + 1].leader)
-                    obs = true;
-                if (!obs && pi.inst.kind == Kind::bitfield && i + 1 < n && !insts[i + 1].leader &&
-                    (insts[i + 1].may_fault ||
-                     (i + 2 < n && insts[i + 1].inst.kind == Kind::add_sub_imm && insts[i + 2].may_fault &&
-                      !insts[i + 2].leader)))
-                    obs = true;
-                if (!obs && pi.inst.kind == Kind::move_wide && pi.inst.op != 3) {
-                    std::int32_t k = i + 1;
-                    while (k < n && k <= i + 3 && !insts[k].leader && insts[k].inst.kind == Kind::move_wide &&
-                           insts[k].inst.op == 3 && insts[k].inst.rd == pi.inst.rd)
-                        ++k;
-                    if (k < n && !insts[k].leader && insts[k].may_fault) obs = true;
-                }
-                if (obs_flags) obs_flags[i] = obs ? 1 : 0;
+                obs = compute_obs(i, pi);
+                obs_flags[i] = obs ? 1 : 0;
             } else {
                 obs = obs_flags[i] != 0;
             }
@@ -349,13 +384,13 @@ void RegionEmitter::compute_liveness() {
             auto& oi = olive_in[i];
             auto& oo = olive_out[i];
             if (rin != ri || oin != oi || oout != oo) {
+                if (pi.back_target && (rin != ri || oin != oi)) back_changed = true;
                 ri = rin;
                 oi = oin;
                 oo = oout;
-                changed = true;
             }
         }
-        if (!changed || !back_edges) break;
+        if (!back_changed) break;
         if (pass == 0) pass_start = plan_.max_back_source;
     }
 }

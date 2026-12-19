@@ -413,6 +413,8 @@ public:
     const std::vector<std::pair<std::uint64_t, std::uint32_t>>& reads() const { return reads_; }
     // The words an earlier translation read (installing it again verifies them).
     void assign_reads(const std::vector<std::pair<std::uint64_t, std::uint32_t>>& reads) { reads_ = reads; }
+    // Transfers recorded reads in O(1) without copying.
+    void swap_reads(std::vector<std::pair<std::uint64_t, std::uint32_t>>& other) { reads_.swap(other); }
     // Forgets everything for the next translation (keeps the buffer).
     void reset();
 

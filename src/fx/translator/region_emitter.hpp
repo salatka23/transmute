@@ -274,6 +274,7 @@ private:
         std::uint32_t used[16];    // LRU stamps
         std::uint32_t mask;        // hosts holding an entry
         std::uint32_t dirty;       // hosts whose value is not yet stored to the context (write-back)
+        std::uint32_t gen;         // incremented only when host->guest mapping changes
     };
     void cache_clear();
     // Write-back: destinations stay dirty in their register until a point where
@@ -765,7 +766,8 @@ private:
     std::uint64_t last_dm_ctx_{};
     std::uint32_t last_dm_gc_dirty_{};
     std::uint32_t last_dm_vc_dirty_{};
-    std::uint32_t last_dm_clock_{};
+    std::uint32_t last_dm_gc_gen_{};
+    std::uint32_t last_dm_vc_gen_{};
     std::uint16_t last_dm_result_{};
     // register cache (block-local)
     RegCache gc_{};

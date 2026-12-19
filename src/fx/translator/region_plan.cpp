@@ -1815,6 +1815,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     plan.max_back_source = -1;
     if (back_edges) {
         for (const auto& [from, to] : backward) {
+            plan.insts[static_cast<std::size_t>(to)].back_target = true;
             if (to < plan.min_back_target) plan.min_back_target = to;
             if (from > plan.max_back_source) plan.max_back_source = from;
         }
@@ -1928,7 +1929,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     };
     const auto fall_exit = [&](const PlanInst& pi) { return exit_live(pi.pc + 4); };
     for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
-        bool changed = false;
+        bool back_changed = false;
         for (std::int32_t i = pass_start; i >= 0; --i) {
             auto& pi = plan.insts[i];
             bool out = false;
@@ -1963,18 +1964,18 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
             const bool in = pi.reads_flags || (out && !pi.writes_flags);
             if (in != pi.flags_live_in || out != pi.flags_live_out) {
+                if (pi.back_target && in != pi.flags_live_in) back_changed = true;
                 pi.flags_live_in = in;
                 pi.flags_live_out = out;
-                changed = true;
             }
         }
-        if (!changed || !back_edges) break;
+        if (!back_changed || !back_edges) break;
         if (pass == 0) pass_start = plan.max_back_source;
     }
 
     // Possibly-dirty guest registers (forward). Entries start clean.
     for (std::int32_t pass_start = 0, pass = 0;; ++pass) {
-        bool changed = false;
+        bool back_changed = false;
         for (std::int32_t i = pass_start; i < n; ++i) {
             const auto& pi = plan.insts[i];
             const auto out = pi.dirty_in | pi.writes;
@@ -1985,7 +1986,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 if ((t.dirty_in | out) != t.dirty_in || (t.vdirty_in | vout) != t.vdirty_in) {
                     t.dirty_in |= out;
                     t.vdirty_in |= vout;
-                    changed = true;
+                    if (s <= i) back_changed = true;
                 }
             };
             if (pi.fall >= 0) prop(pi.fall);
@@ -1996,7 +1997,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     if (const auto s = plan.table_targets[tbl.first + k]; s >= 0) prop(s);
             }
         }
-        if (!changed || !back_edges) break;
+        if (!back_changed || !back_edges) break;
         if (pass == 0) pass_start = plan.min_back_target;
     }
 
