@@ -251,6 +251,7 @@ void LiveCodeSource::reset() {
     data_page_ok_ = false;
     code_lo_ = code_hi_ = 0;
     reads_.clear();
+    if (reads_.capacity() < 256) reads_.reserve(256);
     host_entries_only = false;
 }
 

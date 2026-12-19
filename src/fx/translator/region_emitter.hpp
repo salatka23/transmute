@@ -879,7 +879,7 @@ private:
         // kept for pass 2), predecessor lists, entry blocks (vzero_*).
         std::vector<std::uint32_t> vz32, vz64, vz1_32, vz1_64, vz_w, vz1_w, vz_in32, vz_in64;
         std::vector<std::int32_t> vz_blk, vz1_blk;
-        std::vector<std::uint8_t> vz_rec, vz1_rec, vz_entry;
+        std::vector<std::uint8_t> vz_rec, vz1_rec;
         std::vector<std::int32_t> vz_pred_head, vz_pred_next, vz_pred_from;
         // p3: vec_fp_const / vec_fp_quiet. A register's state: 0 = no path yet,
         // 1 = constant (lo, hi), 2 = unknown value; quiet: bit 0 = no 32-bit

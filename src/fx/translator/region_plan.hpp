@@ -201,6 +201,7 @@ struct Plan {
     // moves forward in layout order so single-pass backward/forward dataflow
     // analyses (liveness, pin_need, flags_read) converge in one pass.
     bool has_back_edges{};
+    bool has_vec{};                   // at least one instruction reads or writes a vector register
     std::int32_t min_back_target{};
     std::int32_t max_back_source{};
     // TranslateOptions::lazy formation stopped early (an unfollowed call

@@ -1615,10 +1615,12 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             ++next;
         }
         if (!in_order) {
-            sorted.clear();
-            sorted.reserve(count);
+            sorted.resize(count);
+            auto* dst = sorted.data();
+            const auto* src = plan.insts.data();
+            std::size_t out_i = 0;
             for (const auto i : slot_of)
-                if (i >= 0) sorted.push_back(plan.insts[static_cast<std::size_t>(i)]);
+                if (i >= 0) dst[out_i++] = src[static_cast<std::size_t>(i)];
             plan.insts.swap(sorted);
         }
         std::int32_t k = 0;
@@ -1631,9 +1633,10 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         for (std::size_t i = 1; i < order.size() && in_order; ++i) in_order = order[i - 1].first < order[i].first;
         if (!in_order) {
             std::sort(order.begin(), order.end());
-            sorted.clear();
-            sorted.reserve(count);
-            for (const auto& [pc, i] : order) sorted.push_back(plan.insts[i]);
+            sorted.resize(count);
+            auto* dst = sorted.data();
+            const auto* src = plan.insts.data();
+            for (std::size_t k = 0; k < count; ++k) dst[k] = src[order[k].second];
             plan.insts.swap(sorted);
         }
     }
@@ -1652,18 +1655,20 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             main_pcs.clear();
             for (const auto& pi : plan.insts) main_pcs.push_back(pi.pc);
         }
-        sorted.clear();
-        sorted.reserve(count + inlined_total);
+        sorted.resize(count + inlined_total);
+        auto* dst = sorted.data();
+        std::size_t out_i = 0;
         remap.resize(count);
         for (std::size_t i = 0; i < count; ++i) {
-            remap[i] = static_cast<std::int32_t>(sorted.size());
-            sorted.push_back(plan.insts[i]);
+            remap[i] = static_cast<std::int32_t>(out_i);
+            dst[out_i++] = plan.insts[i];
             if (!plan.insts[i].inline_call) continue;
             const auto& body = body_list[static_cast<std::size_t>(plan.insts[i].inline_body)];
             const auto seg = static_cast<std::uint16_t>(segments.size() + 1);
-            segments.push_back({static_cast<std::int32_t>(sorted.size()), static_cast<std::int32_t>(body.count)});
+            segments.push_back({static_cast<std::int32_t>(out_i), static_cast<std::int32_t>(body.count)});
             for (std::uint32_t k = 0; k < body.count; ++k) {
-                PlanInst copy = bodies[body.first + k];
+                PlanInst& copy = dst[out_i++];
+                copy = bodies[body.first + k];
                 copy.segment = seg;
                 if (copy.inst.kind == Kind::ret && copy.flow == Flow::indirect) {
                     copy.inline_ret = true;
@@ -1674,7 +1679,6 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                     copy.link_pc = plan.insts[i].link_pc;
                     copy.reads |= 1u << 30;
                 }
-                sorted.push_back(copy);
             }
             ++plan.inlined_calls;
             plan.inlined_insts += body.count;
@@ -1821,18 +1825,21 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         mark_loop_headers(plan, backward);
     }
+    bool has_vec = false;
     for (std::int32_t i = 0; i < n; ++i) {
         auto& pi = plan.insts[i];
         // A block whose only predecessor precedes it in layout inherits the
         // predecessor's exact flags state (no materialization on the edge).
         pi.inherit_flags = pi.leader && !pi.entry && pi.preds == 1 && pi.first_pred < i;
         if (pi.leader) ++plan.blocks;
+        if ((pi.vreads | pi.vwrites) != 0) has_vec = true;
         const auto bits = static_cast<std::uint8_t>(
             (pi.leader ? kUseLeader : 0) | (pi.flow == Flow::interpret || pi.conservative_writes ? kUseOpaque : 0) |
             (pi.flow == Flow::normal || pi.flow == Flow::cond ? kUseStraight : 0) |
             (pi.flow == Flow::normal ? kUseNormal : 0));
         plan.uses[static_cast<std::size_t>(i)] = {pi.reads, pi.writes, pi.vreads, pi.vwrites, bits};
     }
+    plan.has_vec = has_vec;
 
     // Verify JumpTable::proven_bounded after leaders/entries are finalized:
     // no entry or branch target may land between the bound check and the BR,
@@ -2048,9 +2055,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 });
             }
         }
-        depth.assign(static_cast<std::size_t>(n) + 1, 0);
         bool has_loops = false;
-        if (!bypass_cold_loops) {
+        if (plan.has_back_edges && !bypass_cold_loops) {
+            depth.assign(static_cast<std::size_t>(n) + 1, 0);
             for (std::int32_t h = 0; h < n; ++h) {
                 if (const auto e = plan.insts[static_cast<std::size_t>(h)].loop_end; e >= 0) {
                     ++depth[static_cast<std::size_t>(h)];
@@ -2067,7 +2074,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         thread_local std::vector<std::uint8_t> fast_path;
         thread_local std::vector<std::int32_t> fq;
         bool fast_path_boost = false;
-        if (!has_loops && n > 1) {
+        if (!has_loops && n > 1 && !continuations.empty()) {
             fast_path.assign(static_cast<std::size_t>(n), 0);
             fq.clear();
             fq.push_back(0);
@@ -2200,7 +2207,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             std::uint8_t elem_max_depth[32][6]{};
             std::int32_t scan_level = 0;
             for (std::int32_t i = 0; i < n; ++i) {
-                scan_level += depth[i];
+                if (has_loops) scan_level += depth[i];
                 const auto& pi = plan.insts[static_cast<std::size_t>(i)];
                 if (pi.flow == Flow::interpret || pi.conservative_writes) continue;
                 for (auto vm = pi.vwrites; vm; vm &= vm - 1) {
@@ -2227,7 +2234,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         bool recursive = false;
         for (std::int32_t i = 0; i < n; ++i) {
-            level += depth[i];
+            if (has_loops) level += depth[i];
             const auto& pi = plan.insts[i];
             const auto clamped = std::min(level, 4);
             const bool on_fast = fast_path_boost && level == 0 && fast_path[static_cast<std::size_t>(i)] != 0;

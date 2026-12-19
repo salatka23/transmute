@@ -3157,35 +3157,35 @@ bool RegionEmitter::vec_only_lane0_before_fsqrt(unsigned index, unsigned es) con
 void RegionEmitter::vzero_prepare() {
     vzblock_ = -1;
     vzsolved_ = false;
-    if (!plan_.vzero_join) {
+    if (!plan_.vzero_join || plan_.blocks <= 1) {
         s_.vz_rec.clear();
-        s_.vz_entry.clear();
+        s_.vz_pred_head.clear();
         if (alloc_pass_ != 2) s_.vz1_rec.clear();
         return;
     }
     const auto n = plan_.insts.size();
-    s_.vz32.assign(n, 0);
-    s_.vz64.assign(n, 0);
-    s_.vz_w.assign(n, 0);
-    s_.vz_blk.assign(n, -1);
-    s_.vz_rec.assign(n, 0);
+    if (plan_.has_vec) {
+        s_.vz32.assign(n, 0);
+        s_.vz64.assign(n, 0);
+        s_.vz_w.assign(n, 0);
+        s_.vz_blk.assign(n, -1);
+        s_.vz_rec.assign(n, 0);
+    } else {
+        s_.vz_rec.clear();
+    }
     if (alloc_pass_ != 2 || s_.vz_pred_head.size() != n) {   // pass 2 reuses pass 1's predecessor graph and reads pass 1's records
         s_.vz1_32.clear();
         s_.vz1_64.clear();
         s_.vz1_w.clear();
         s_.vz1_blk.clear();
         s_.vz1_rec.clear();
-        s_.vz_entry.assign(n, 0);
-        for (const auto& e : plan_.entries)
-            if (e.index >= 0 && static_cast<std::size_t>(e.index) < n) s_.vz_entry[static_cast<std::size_t>(e.index)] = 1;
         s_.vz_pred_head.assign(n, -1);
         s_.vz_pred_next.clear();
         s_.vz_pred_from.clear();
         const auto* insts = plan_.insts.data();
         for (std::int32_t j = 0; j < static_cast<std::int32_t>(n); ++j) {
-            if (insts[j].entry) s_.vz_entry[static_cast<std::size_t>(j)] = 1;
             const auto add_pred = [&](std::int32_t t) {
-                if (t < 0 || static_cast<std::size_t>(t) >= n || !insts[t].leader) return;
+                if (t < 0 || static_cast<std::size_t>(t) >= n || !insts[t].leader || insts[t].entry) return;
                 s_.vz_pred_from.push_back(j);
                 s_.vz_pred_next.push_back(s_.vz_pred_head[static_cast<std::size_t>(t)]);
                 s_.vz_pred_head[static_cast<std::size_t>(t)] = static_cast<std::int32_t>(s_.vz_pred_from.size() - 1);
@@ -3208,7 +3208,7 @@ void RegionEmitter::vzero_prepare() {
             }
         }
     }
-    if (alloc_pass_ == 2 && s_.vz1_rec.size() == n) vzero_solve();
+    if (plan_.has_vec && alloc_pass_ == 2 && s_.vz1_rec.size() == n) vzero_solve();
 }
 
 // Tier 2, before pass 2: the facts at every block start, as the greatest
@@ -3223,11 +3223,11 @@ void RegionEmitter::vzero_solve() {
     s_.vz_in32.assign(n, ~0u);
     s_.vz_in64.assign(n, ~0u);
     for (std::size_t t = 0; t < n; ++t)
-        if (s_.vz_entry[t] || !plan_.insts[t].leader) s_.vz_in32[t] = s_.vz_in64[t] = 0;
+        if (plan_.insts[t].entry || !plan_.insts[t].leader) s_.vz_in32[t] = s_.vz_in64[t] = 0;
     for (unsigned round = 0; round < 64; ++round) {
         bool changed = false;
         for (std::size_t t = 0; t < n; ++t) {
-            if (s_.vz_entry[t] || !plan_.insts[t].leader) continue;
+            if (plan_.insts[t].entry || !plan_.insts[t].leader) continue;
             std::uint32_t z32 = ~0u, z64 = ~0u;
             bool any = false;
             for (auto e = s_.vz_pred_head[t]; e >= 0; e = s_.vz_pred_next[static_cast<std::size_t>(e)]) {
@@ -3275,7 +3275,7 @@ void RegionEmitter::vzero_block_start(std::int32_t index) {
     vzwritten_ = 0;
     vzblock_ = index;
     const auto i = static_cast<std::size_t>(index);
-    if (!plan_.vzero_join || i >= s_.vz_entry.size() || s_.vz_entry[i]) return;
+    if (!plan_.vzero_join || !plan_.has_vec || i >= s_.vz_pred_head.size() || plan_.insts[i].entry) return;
     if (vzsolved_) {   // tier 2, pass 2
         vzero32_ = s_.vz_in32[i];
         vzero64_ = s_.vz_in64[i];
@@ -3297,7 +3297,7 @@ void RegionEmitter::vzero_block_start(std::int32_t index) {
 }
 
 void RegionEmitter::vzero_finish() {
-    if (alloc_pass_ != 1 || !plan_.vzero_join) return;
+    if (alloc_pass_ != 1 || !plan_.vzero_join || !plan_.has_vec || s_.vz_rec.empty()) return;
     s_.vz1_32 = s_.vz32;
     s_.vz1_64 = s_.vz64;
     s_.vz1_w = s_.vz_w;

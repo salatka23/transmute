@@ -622,7 +622,8 @@ void kill_core(Region& r, Kill why, std::vector<std::uint64_t>* batch_pcs,
                 if (host >= begin && host < end) entry.host_entry = redispatch;
             }
             if (ctx.hw_rsb_free < kHwRsbEntries)
-                for (auto& gpc : ctx.hw_rsb_guest) gpc = 1;
+                for (auto& gpc : ctx.hw_rsb_guest)
+                    if (gpc != 1) gpc = 1;
         });
     }
     if (why == Kill::evicted) {
@@ -759,7 +760,8 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
                 if (it != batch_code.begin() && host < std::prev(it)->second) entry.host_entry = redispatch;
             }
             if (ctx.hw_rsb_free < kHwRsbEntries)
-                for (auto& gpc : ctx.hw_rsb_guest) gpc = 1;
+                for (auto& gpc : ctx.hw_rsb_guest)
+                    if (gpc != 1) gpc = 1;
             if (!ctx.interrupt_pending) ctx.interrupt_pending = 1;
         });
         count(g_counters.invalidation_interrupts);

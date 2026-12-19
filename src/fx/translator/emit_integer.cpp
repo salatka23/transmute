@@ -883,7 +883,9 @@ bool RegionEmitter::already_narrow(unsigned g, unsigned bits) const {
     if (start < 0 && scan(index_ - 1, &start)) return true;
     // Reuse the full predecessor list prepared for upper-lane facts.
     // External entries can arrive with any value, even at a loop header.
-    if (start < 0 || !plan_.vzero_join || s_.vz_entry[start] || s_.vz_pred_head[start] < 0) return false;
+    if (start < 0 || !plan_.vzero_join || static_cast<std::size_t>(start) >= s_.vz_pred_head.size() ||
+        plan_.insts[static_cast<std::size_t>(start)].entry || s_.vz_pred_head[static_cast<std::size_t>(start)] < 0)
+        return false;
     for (auto e = s_.vz_pred_head[start]; e >= 0; e = s_.vz_pred_next[e])
         if (!scan(s_.vz_pred_from[e], nullptr)) return false;
     return true;
