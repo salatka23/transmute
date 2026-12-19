@@ -580,11 +580,74 @@ void test_object_semantics() {
     require(f.call("_dispatch_get_global_queue", {0x09, 0}) == q_bg, "QOS_CLASS_BACKGROUND did not map to background global queue");
     require(f.call("_dispatch_queue_get_qos_class", {q_bg, 0}) == 0x09, "background queue QoS mismatch");
 }
+
+// Multi-queue cross-async + atomic context + current-queue label handoff
+// (exercises sharded lookup, per-queue gates, merged drain, and waiter signaling).
+void test_parallel_per_queue_handoff() {
+    QueueFixture f;
+    constexpr std::size_t kQueues = 32;
+    std::vector<std::uint64_t> queues(kQueues);
+    const auto done = f.call("_dispatch_semaphore_create", {0});
+    std::atomic<std::size_t> remaining{kQueues};
+    std::atomic<bool> label_mismatch{false};
+    std::uint64_t pong_fn{};
+    const auto call_here = [&](std::string_view name, std::initializer_list<std::uint64_t> args) {
+        const auto target = f.process.resolve("/usr/lib/libSystem.B.dylib", name);
+        require(target.has_value(), "missing symbol " + std::string(name));
+        return f.process.calling_engine().invoke_callback(target->address, std::span(args.begin(), args.size()));
+    };
+    const auto ping_fn = f.process.install_function("test_starfish_ping", [&](auto& s, auto&) {
+        const auto reply_q = s.x[0];
+        const auto label = call_here("_dispatch_queue_get_label", {0});
+        if (!label) label_mismatch.store(true, std::memory_order_relaxed);
+        static_cast<void>(call_here("_dispatch_async_f", {reply_q, reply_q, pong_fn}));
+        s.x[0] = 0;
+    });
+    pong_fn = f.process.install_function("test_starfish_pong", [&](auto& s, auto&) {
+        const auto q = s.x[0];
+        const auto left = call_here("_dispatch_get_context", {q}) - 1;
+        static_cast<void>(call_here("_dispatch_set_context", {q, left}));
+        if (left == 0 && remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            static_cast<void>(call_here("_dispatch_semaphore_signal", {done}));
+        s.x[0] = 0;
+    });
+    const auto start_fn = f.process.install_function("test_starfish_start", [&](auto& s, auto&) {
+        const auto self_q = s.x[0];
+        static_cast<void>(call_here("_dispatch_set_context", {self_q, kQueues}));
+        for (const auto target : queues) static_cast<void>(call_here("_dispatch_async_f", {target, self_q, ping_fn}));
+        s.x[0] = 0;
+    });
+    const auto global_low = f.call("_dispatch_get_global_queue", {static_cast<std::uint64_t>(-2), 0});
+    for (std::size_t i = 0; i < kQueues; ++i) {
+        queues[i] = f.call("_dispatch_queue_create", {f.string("test.starfish." + std::to_string(i)), 0});
+        static_cast<void>(f.call("_dispatch_suspend", {queues[i]}));
+        static_cast<void>(f.call("_dispatch_set_target_queue", {queues[i], global_low}));
+    }
+    for (const auto q : queues) static_cast<void>(f.call("_dispatch_async_f", {q, q, start_fn}));
+    for (const auto q : queues) static_cast<void>(f.call("_dispatch_resume", {q}));
+    const auto deadline = f.call("_dispatch_time", {0, 10'000'000'000ULL});
+    require(f.call("_dispatch_semaphore_wait", {done, deadline}) == 0, "parallel per-queue handoff timed out");
+    require(!label_mismatch.load(), "dispatch_queue_get_label(0) returned NULL inside drain");
+    // Verify sync waiter wakes cleanly after merged drain finishes.
+    std::atomic<unsigned> synced{};
+    const auto sync_fn = f.process.install_function("test_starfish_sync", [&](auto& s, auto&) {
+        synced.fetch_add(1, std::memory_order_relaxed);
+        s.x[0] = 0;
+    });
+    for (const auto q : queues) {
+        static_cast<void>(f.call("_dispatch_sync_f", {q, 0, sync_fn}));
+        static_cast<void>(f.call("_dispatch_release", {q}));
+    }
+    require(synced.load() == kQueues, "post-handoff dispatch_sync_f missed a queue");
+    static_cast<void>(f.call("_dispatch_release", {done}));
+    f.threads.join_workers();
+}
 } // namespace
 
 int main() {
     try {
         test_counting_and_ownership(); test_deadlines(); test_concurrent_waiters(); test_queues(); test_object_semantics();
+        test_parallel_per_queue_handoff();
         test_worker_start_failure(); test_timer_start_failure(); test_item_pools(); test_pending_teardown(); test_shutdown();
         std::cout << "Alchemy dispatch tests passed\n"; return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
