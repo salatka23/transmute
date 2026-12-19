@@ -1197,15 +1197,21 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         body_stack.push_back(target);
         bool has_return_or_stub = false;
         bool straight = true;
+        bool sorted_ok = true;
+        std::uint64_t prev_body_pc = 0;
         while (!body_stack.empty()) {
             const auto pc = body_stack.back();
             body_stack.pop_back();
-            bool seen = false;
-            for (std::uint32_t k = first; k < bodies.size() && !seen; ++k) seen = bodies[k].pc == pc;
-            if (seen) continue;
+            if (!straight) {
+                bool seen = false;
+                for (std::uint32_t k = first; k < bodies.size() && !seen; ++k) seen = bodies[k].pc == pc;
+                if (seen) continue;
+            }
             if (bodies.size() - first >= limit) return reject();
             std::uint32_t word = 0;
             if (!code.read(pc, word)) return reject();
+            if (bodies.size() > first && pc <= prev_body_pc) sorted_ok = false;
+            prev_body_pc = pc;
             PlanInst& pi = bodies.emplace_back();
             describe_inst(pi, pc, word);
             const bool is_ret = pi.inst.kind == Kind::ret && pi.inst.rn == 30;
@@ -1255,8 +1261,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
         }
         if (!has_return_or_stub) return reject();
-        std::sort(bodies.begin() + first, bodies.end(),
-                  [](const PlanInst& a, const PlanInst& b) { return a.pc < b.pc; });
+        if (!sorted_ok)
+            std::sort(bodies.begin() + first, bodies.end(),
+                      [](const PlanInst& a, const PlanInst& b) { return a.pc < b.pc; });
         body_list.push_back({target, first, static_cast<std::uint32_t>(bodies.size() - first)});
         return static_cast<std::int32_t>(body_list.size() - 1);
     };
@@ -1307,222 +1314,258 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
 
     stack.push_back(guest_pc);
     while (!stack.empty() && plan.insts.size() < insn_limit) {
-        const auto item = stack.back();
+        auto item = stack.back();
         stack.pop_back();
-        const auto pc = item & ~kCheckEntry;
-        bool seen;
-        const auto slot = visited.find_slot(pc, &seen);   // insert_at below: no insertion in between
-        if (seen) continue;
-        if (pc != guest_pc && ((pc & 3) != 0 || pc < bound_begin || pc >= bound_end)) continue;
-        if (pc != guest_pc && (item & kCheckEntry) && code.has_entry(pc)) continue;
-        std::uint32_t word = 0;
-        if (!code.read(pc, word)) {
-            if (pc == guest_pc) throw std::runtime_error("translate_region: guest pc is not readable");
-            continue;
-        }
-        visited.insert_at(slot, pc);
-        min_pc = std::min(min_pc, pc);
-        max_pc = std::max(max_pc, pc);
-        PlanInst& pi = plan.insts.emplace_back();
-        describe_inst(pi, pc, word);
-        if (pi.flow == Flow::interpret) ++plan.interpret_count;
-        const auto target = static_cast<std::uint64_t>(pi.inst.imm);
-        if (pi.flow == Flow::call && pi.inst.kind == Kind::branch_link && inline_on &&
-            inlined_total < kMaxInlinedPerRegion) {
-            const auto body = inline_body(target);
-            if (body >= 0 && defer_inline) {
-                deferred_inline = true;   // tier 0 stays a plain call; the tier-1 translation inlines it
-            } else if (body >= 0 && inlined_total + body_list[static_cast<std::size_t>(body)].count <= kMaxInlinedPerRegion) {
-                inlined_total += body_list[static_cast<std::size_t>(body)].count;
-                pi.inline_call = true;
-                pi.inline_body = body;
-                pi.link_pc = pc + 4;
-                pi.flow = Flow::normal;   // falls into the callee copy (edges set below)
-                if (pc + 4 >= bound_begin && pc + 4 < bound_end) stack.push_back((pc + 4) | kCheckEntry);
-                continue;
-            }
-        }
-        switch (pi.flow) {
-        case Flow::normal: stack.push_back(pc + 4); break;
-        case Flow::jump: stack.push_back(target | kCheckEntry); break;
-        case Flow::cond:
-            stack.push_back(target | kCheckEntry);
-            stack.push_back(pc + 4);
-            break;
-        case Flow::call:
-            // First tier: code after a call runs only once the call returns
-            // here; it becomes its own region then (the RSB entry is a direct
-            // exit, linked to it).
-            if (lazy && options.lazy_split_calls) {
-                skipped_continuation |= pc + 4 >= bound_begin && pc + 4 < bound_end;
+        for (;;) {
+            const auto pc = item & ~kCheckEntry;
+            bool seen;
+            const auto slot = visited.find_slot(pc, &seen);   // insert_at below: no insertion in between
+            if (seen) break;
+            if (pc != guest_pc && ((pc & 3) != 0 || pc < bound_begin || pc >= bound_end)) break;
+            if (pc != guest_pc && (item & kCheckEntry) && code.has_entry(pc)) break;
+            std::uint32_t word = 0;
+            if (!code.read(pc, word)) {
+                if (pc == guest_pc) throw std::runtime_error("translate_region: guest pc is not readable");
                 break;
             }
-            [[fallthrough]];
-        case Flow::svc:
-            if (pc + 4 >= bound_begin && pc + 4 < bound_end) {
-                continuations.push_back(pc + 4);
-                stack.push_back((pc + 4) | kCheckEntry);
-            }
-            break;
-        case Flow::interpret:
-            // Stop walking past consecutive undecodable words in unbounded JIT code
-            // (e.g. V8 constant pools / safepoint metadata after deopt BL tables).
-            if (!function_bounded && !any_undescribed_family && plan.interpret_count >= 2 &&
-                plan.insts.size() >= 2 && plan.insts[plan.insts.size() - 2].pc + 4 == pc &&
-                plan.insts[plan.insts.size() - 2].flow == Flow::interpret)
-                break;
-            if (pc + 4 >= bound_begin && pc + 4 < bound_end) {
-                continuations.push_back(pc + 4);
-                stack.push_back((pc + 4) | kCheckEntry);
-            }
-            break;
-        case Flow::indirect:
-            if (pi.inst.kind == Kind::branch_reg && !overrides.no_shadows) {
-                FoundShadow s{pc, -1, -1, false, 0, 0};
-                const char* why =
-                    match_shadow_load(pc, pi.inst.rn, code, s.base, s.index, s.index32, s.rshift, s.sub_stride);
-                // Restrict table_shadow to direct stride-8 dispatch tables
-                // (e.g. interpreter bytecode tables, sub_stride == 0); strided
-                // JIT dispatch tables (V8 JSDispatchTable) run faster via the
-                // 1-load direct-mapped lookup table without base reconstruction.
-                if (!why && s.sub_stride == 0) found_shadows.push_back(s);
-                static const bool trace = std::getenv("TRANSMUTE_FX_TRACE_TABLES") != nullptr;
-                if (trace && !why)
-                    std::fprintf(stderr, "table: br %llx: table shadow candidate (x%d, x%d%s rsh=%u sub=%u)\n",
-                                 static_cast<unsigned long long>(pc), s.base, s.index, s.index32 ? " uxtw" : "",
-                                 s.rshift, s.sub_stride);
-                else if (trace)
-                    std::fprintf(stderr, "table: br %llx: no table shadow: %s\n", static_cast<unsigned long long>(pc), why);
-            }
-            if (pi.inst.kind == Kind::branch_reg && !overrides.no_tables) {
-                TableMatch m{};
-                const bool matched = match_table(pc, pi.inst.rn, code, m);
-                // Diagnostics: TRANSMUTE_FX_TRACE_TABLES=1 prints every BR (table or not).
-                static const bool trace_tables = std::getenv("TRANSMUTE_FX_TRACE_TABLES") != nullptr;
-                if (trace_tables)
-                    std::fprintf(stderr, "table: br %llx %s %u entries\n", static_cast<unsigned long long>(pc),
-                                 matched ? (m.absolute ? "matched label table" : m.by_target ? "matched by target" : "matched")
-                                         : "not matched",
-                                 matched ? m.count : 0u);
-                if (trace_tables && !matched && m.fail)
-                    std::fprintf(stderr, "table: br %llx: %s\n", static_cast<unsigned long long>(pc), m.fail);
-                if (matched && m.absolute) {
-                    // Label tables: the entries while they are guest code (within the bound, if
-                    // any); a computed goto usually has no bound check at all.
-                    const unsigned limit = m.count ? m.count : kMaxTableEntries;
-                    unsigned k = 0;
-                    std::uint32_t tbl_word = 0;
-                    // A byte index can bound a tiny computed-goto table at
-                    // 256. Adjacent arrays of function pointers also look
-                    // like labels. Keep a compact cluster around the BR if
-                    // the next pointer is separated by a large gap. Target
-                    // dispatch still checks the loaded PC and falls back
-                    // to the normal lookup for any omitted case.
-                    std::uint64_t lo = pc, hi = pc;
-                    for (std::uint64_t t = 0; k < limit; ++k) {
-                        if (!table_target(code, m, k, t) || (t & 3) != 0 || !code.read(t, tbl_word)) break;
-                        if (k >= 2 && hi - lo <= kInlineCaseSpan &&
-                            ((t > hi && t - hi > kInlineCaseSpan) || (t < lo && lo - t > kInlineCaseSpan))) break;
-                        lo = std::min(lo, t);
-                        hi = std::max(hi, t);
+            visited.insert_at(slot, pc);
+            min_pc = std::min(min_pc, pc);
+            max_pc = std::max(max_pc, pc);
+            PlanInst& pi = plan.insts.emplace_back();
+            describe_inst(pi, pc, word);
+            if (pi.flow == Flow::interpret) ++plan.interpret_count;
+            const auto target = static_cast<std::uint64_t>(pi.inst.imm);
+            if (pi.flow == Flow::call && pi.inst.kind == Kind::branch_link && inline_on &&
+                inlined_total < kMaxInlinedPerRegion) {
+                const auto body = inline_body(target);
+                if (body >= 0 && defer_inline) {
+                    deferred_inline = true;   // tier 0 stays a plain call; the tier-1 translation inlines it
+                } else if (body >= 0 && inlined_total + body_list[static_cast<std::size_t>(body)].count <= kMaxInlinedPerRegion) {
+                    inlined_total += body_list[static_cast<std::size_t>(body)].count;
+                    pi.inline_call = true;
+                    pi.inline_body = body;
+                    pi.link_pc = pc + 4;
+                    pi.flow = Flow::normal;   // falls into the callee copy (edges set below)
+                    if (pc + 4 >= bound_begin && pc + 4 < bound_end) {
+                        if (plan.insts.size() >= insn_limit) {
+                            stack.push_back((pc + 4) | kCheckEntry);
+                            break;
+                        }
+                        item = (pc + 4) | kCheckEntry;
+                        continue;
                     }
-                    m.count = k >= 2 ? k : 0;
-                    if (trace_tables && m.count == 0)
-                        std::fprintf(stderr, "table: br %llx: label table without code entries\n", static_cast<unsigned long long>(pc));
-                } else if (matched && m.count == 0 && bound_end != ~0ULL && m.table >= bound_begin && m.table < bound_end) {
-                    // No bound in sight (checked elsewhere): MSVC places the
-                    // tables after the function's code, so entries run while
-                    // they point into the function below the table.
-                    unsigned k = 0;
-                    for (std::uint64_t t = 0; k < kMaxTableEntries; ++k)
-                        if (!table_target(code, m, k, t) || (t & 3) != 0 || t < bound_begin || t >= m.table) break;
-                    m.count = k >= 2 ? k : 0;
+                    break;
                 }
-                if (matched && m.count != 0) {
-                    const auto first = static_cast<std::uint32_t>(found_pcs.size());
-                    unsigned inside = 0;
-                    bool ok = true;
-                    const bool image_unbounded = !function_bounded && code.image_code(pc);
-                    for (unsigned k = 0; k < m.count && ok; ++k) {
-                        std::uint64_t t = 0;
-                        ok = table_target(code, m, k, t);
-                        found_pcs.push_back(t);
-                        if (!ok || (t & 3) != 0) continue;
-                        const bool in_bounds = t >= bound_begin && t < bound_end;
-                        const bool in_image_near =
-                            image_unbounded && code.image_code(t) && (t >= pc ? t - pc : pc - t) < (256u << 10);
-                        if (in_bounds || in_image_near) ++inside;
-                    }
-                    if (!ok || inside * 2 < m.count) {   // not a table of this function
-                        if (trace_tables)
-                            std::fprintf(stderr, "table: br %llx: %s\n", static_cast<unsigned long long>(pc),
-                                         ok ? "cases outside the function" : "table unreadable");
-                        found_pcs.resize(first);
+            }
+            switch (pi.flow) {
+            case Flow::normal:
+                if (plan.insts.size() >= insn_limit) {
+                    stack.push_back(pc + 4);
+                    break;
+                }
+                item = pc + 4;
+                continue;
+            case Flow::jump:
+                if (plan.insts.size() >= insn_limit) {
+                    stack.push_back(target | kCheckEntry);
+                    break;
+                }
+                item = target | kCheckEntry;
+                continue;
+            case Flow::cond:
+                stack.push_back(target | kCheckEntry);
+                if (plan.insts.size() >= insn_limit) {
+                    stack.push_back(pc + 4);
+                    break;
+                }
+                item = pc + 4;
+                continue;
+            case Flow::call:
+                // First tier: code after a call runs only once the call returns
+                // here; it becomes its own region then (the RSB entry is a direct
+                // exit, linked to it).
+                if (lazy && options.lazy_split_calls) {
+                    skipped_continuation |= pc + 4 >= bound_begin && pc + 4 < bound_end;
+                    break;
+                }
+                [[fallthrough]];
+            case Flow::svc:
+                if (pc + 4 >= bound_begin && pc + 4 < bound_end) {
+                    continuations.push_back(pc + 4);
+                    if (plan.insts.size() >= insn_limit) {
+                        stack.push_back((pc + 4) | kCheckEntry);
                         break;
                     }
-                    if (m.by_target) {   // the dense host table spans the aligned case pcs
-                        std::uint64_t lo_t = ~0ULL, hi_t = 0;
-                        for (unsigned k = 0; k < m.count; ++k) {
-                            const auto t = found_pcs[first + k];
-                            if ((t & 3) != 0) continue;
-                            lo_t = std::min(lo_t, t);
-                            hi_t = std::max(hi_t, t);
+                    item = (pc + 4) | kCheckEntry;
+                    continue;
+                }
+                break;
+            case Flow::interpret:
+                // Stop walking past consecutive undecodable words in unbounded JIT code
+                // (e.g. V8 constant pools / safepoint metadata after deopt BL tables).
+                if (!function_bounded && !any_undescribed_family && plan.interpret_count >= 2 &&
+                    plan.insts.size() >= 2 && plan.insts[plan.insts.size() - 2].pc + 4 == pc &&
+                    plan.insts[plan.insts.size() - 2].flow == Flow::interpret)
+                    break;
+                if (pc + 4 >= bound_begin && pc + 4 < bound_end) {
+                    continuations.push_back(pc + 4);
+                    if (plan.insts.size() >= insn_limit) {
+                        stack.push_back((pc + 4) | kCheckEntry);
+                        break;
+                    }
+                    item = (pc + 4) | kCheckEntry;
+                    continue;
+                }
+                break;
+            case Flow::indirect:
+                if (pi.inst.kind == Kind::branch_reg && !overrides.no_shadows) {
+                    FoundShadow s{pc, -1, -1, false, 0, 0};
+                    const char* why =
+                        match_shadow_load(pc, pi.inst.rn, code, s.base, s.index, s.index32, s.rshift, s.sub_stride);
+                    // Restrict table_shadow to direct stride-8 dispatch tables
+                    // (e.g. interpreter bytecode tables, sub_stride == 0); strided
+                    // JIT dispatch tables (V8 JSDispatchTable) run faster via the
+                    // 1-load direct-mapped lookup table without base reconstruction.
+                    if (!why && s.sub_stride == 0) found_shadows.push_back(s);
+                    static const bool trace = std::getenv("TRANSMUTE_FX_TRACE_TABLES") != nullptr;
+                    if (trace && !why)
+                        std::fprintf(stderr, "table: br %llx: table shadow candidate (x%d, x%d%s rsh=%u sub=%u)\n",
+                                     static_cast<unsigned long long>(pc), s.base, s.index, s.index32 ? " uxtw" : "",
+                                     s.rshift, s.sub_stride);
+                    else if (trace)
+                        std::fprintf(stderr, "table: br %llx: no table shadow: %s\n", static_cast<unsigned long long>(pc), why);
+                }
+                if (pi.inst.kind == Kind::branch_reg && !overrides.no_tables) {
+                    TableMatch m{};
+                    const bool matched = match_table(pc, pi.inst.rn, code, m);
+                    // Diagnostics: TRANSMUTE_FX_TRACE_TABLES=1 prints every BR (table or not).
+                    static const bool trace_tables = std::getenv("TRANSMUTE_FX_TRACE_TABLES") != nullptr;
+                    if (trace_tables)
+                        std::fprintf(stderr, "table: br %llx %s %u entries\n", static_cast<unsigned long long>(pc),
+                                     matched ? (m.absolute ? "matched label table" : m.by_target ? "matched by target" : "matched")
+                                             : "not matched",
+                                     matched ? m.count : 0u);
+                    if (trace_tables && !matched && m.fail)
+                        std::fprintf(stderr, "table: br %llx: %s\n", static_cast<unsigned long long>(pc), m.fail);
+                    if (matched && m.absolute) {
+                        // Label tables: the entries while they are guest code (within the bound, if
+                        // any); a computed goto usually has no bound check at all.
+                        const unsigned limit = m.count ? m.count : kMaxTableEntries;
+                        unsigned k = 0;
+                        std::uint32_t tbl_word = 0;
+                        // A byte index can bound a tiny computed-goto table at
+                        // 256. Adjacent arrays of function pointers also look
+                        // like labels. Keep a compact cluster around the BR if
+                        // the next pointer is separated by a large gap. Target
+                        // dispatch still checks the loaded PC and falls back
+                        // to the normal lookup for any omitted case.
+                        std::uint64_t lo = pc, hi = pc;
+                        for (std::uint64_t t = 0; k < limit; ++k) {
+                            if (!table_target(code, m, k, t) || (t & 3) != 0 || !code.read(t, tbl_word)) break;
+                            if (k >= 2 && hi - lo <= kInlineCaseSpan &&
+                                ((t > hi && t - hi > kInlineCaseSpan) || (t < lo && lo - t > kInlineCaseSpan))) break;
+                            lo = std::min(lo, t);
+                            hi = std::max(hi, t);
                         }
-                        if (lo_t > hi_t || hi_t - lo_t >= kMaxTargetSpan) {
+                        m.count = k >= 2 ? k : 0;
+                        if (trace_tables && m.count == 0)
+                            std::fprintf(stderr, "table: br %llx: label table without code entries\n", static_cast<unsigned long long>(pc));
+                    } else if (matched && m.count == 0 && bound_end != ~0ULL && m.table >= bound_begin && m.table < bound_end) {
+                        // No bound in sight (checked elsewhere): MSVC places the
+                        // tables after the function's code, so entries run while
+                        // they point into the function below the table.
+                        unsigned k = 0;
+                        for (std::uint64_t t = 0; k < kMaxTableEntries; ++k)
+                            if (!table_target(code, m, k, t) || (t & 3) != 0 || t < bound_begin || t >= m.table) break;
+                        m.count = k >= 2 ? k : 0;
+                    }
+                    if (matched && m.count != 0) {
+                        const auto first = static_cast<std::uint32_t>(found_pcs.size());
+                        unsigned inside = 0;
+                        bool ok = true;
+                        const bool image_unbounded = !function_bounded && code.image_code(pc);
+                        for (unsigned k = 0; k < m.count && ok; ++k) {
+                            std::uint64_t t = 0;
+                            ok = table_target(code, m, k, t);
+                            found_pcs.push_back(t);
+                            if (!ok || (t & 3) != 0) continue;
+                            const bool in_bounds = t >= bound_begin && t < bound_end;
+                            const bool in_image_near =
+                                image_unbounded && code.image_code(t) && (t >= pc ? t - pc : pc - t) < (256u << 10);
+                            if (in_bounds || in_image_near) ++inside;
+                        }
+                        if (!ok || inside * 2 < m.count) {   // not a table of this function
                             if (trace_tables)
-                                std::fprintf(stderr, "table: br %llx: cases span too far\n", static_cast<unsigned long long>(pc));
+                                std::fprintf(stderr, "table: br %llx: %s\n", static_cast<unsigned long long>(pc),
+                                             ok ? "cases outside the function" : "table unreadable");
                             found_pcs.resize(first);
                             break;
                         }
-                    }
-                    found_tables.push_back({pc, first, m.count, m.index_reg, m.by_target, m.straight_bound,
-                                            m.need_zext32, m.table_reg, m.table, m.bound_pc});
-                    if (overrides.table_exits) break;   // every entry a linkable direct exit (cases are own regions)
-                    std::uint64_t lo_case = ~0ULL, hi_case = 0;
-                    thread_local std::vector<std::uint64_t> uniq_cases;
-                    uniq_cases.clear();
-                    uniq_cases.reserve(m.count);
-                    for (unsigned k = 0; k < m.count; ++k) {
-                        const auto t = found_pcs[first + k];
-                        if ((t & 3) != 0) continue;
-                        lo_case = std::min(lo_case, t);
-                        hi_case = std::max(hi_case, t);
-                        uniq_cases.push_back(t);
-                    }
-                    std::sort(uniq_cases.begin(), uniq_cases.end());
-                    uniq_cases.erase(std::unique(uniq_cases.begin(), uniq_cases.end()), uniq_cases.end());
-                    // Large interpreter switches can recur in many regions.
-                    // A table plus one linkable exit per distinct handler
-                    // costs several KiB each time. For a wide indexed switch
-                    // use the ordinary BR lookup on the computed guest PC.
-                    // Small target sets and compact in-region loops still
-                    // benefit from the table, even with many repeated entries.
-                    const bool wide = lo_case <= hi_case && hi_case - lo_case > kInlineCaseSpan;
-                    if (!m.by_target && wide && uniq_cases.size() > kMaxWideCaseExits) {
-                        found_tables.pop_back();
-                        found_pcs.resize(first);
-                        break;
-                    }
-                    std::uint64_t max_case_gap = 0;
-                    for (std::size_t k = 1; k < uniq_cases.size(); ++k)
-                        max_case_gap = std::max(max_case_gap, uniq_cases[k] - uniq_cases[k - 1]);
-                    // Inline compact switches (e.g. tight dispatch loops) directly into
-                    // the region; keep wide/deep C++ switches or switches with large arms
-                    // as linkable direct exits so cold arms do not bloat L1i or dilute
-                    // loop register-pin weights.
-                    const bool deep_switch = pc > guest_pc && (pc - guest_pc) > 256;
-                    if (plan.insts.size() >= 64 || deep_switch || max_case_gap > 256 || wide)
-                        break;
-                    insn_limit = std::max<std::size_t>(insn_limit, std::min(kTableRegionMax, kTableRegionScale * max_insts));
-                    // Pushed in reverse: the depth-first walk then lays out low cases first.
-                    for (unsigned k = m.count; k-- > 0;) {
-                        const auto t = found_pcs[first + k];
-                        if ((t & 3) == 0 && t >= bound_begin && t < bound_end) stack.push_back(t | kCheckEntry);
+                        if (m.by_target) {   // the dense host table spans the aligned case pcs
+                            std::uint64_t lo_t = ~0ULL, hi_t = 0;
+                            for (unsigned k = 0; k < m.count; ++k) {
+                                const auto t = found_pcs[first + k];
+                                if ((t & 3) != 0) continue;
+                                lo_t = std::min(lo_t, t);
+                                hi_t = std::max(hi_t, t);
+                            }
+                            if (lo_t > hi_t || hi_t - lo_t >= kMaxTargetSpan) {
+                                if (trace_tables)
+                                    std::fprintf(stderr, "table: br %llx: cases span too far\n", static_cast<unsigned long long>(pc));
+                                found_pcs.resize(first);
+                                break;
+                            }
+                        }
+                        found_tables.push_back({pc, first, m.count, m.index_reg, m.by_target, m.straight_bound,
+                                                m.need_zext32, m.table_reg, m.table, m.bound_pc});
+                        if (overrides.table_exits) break;   // every entry a linkable direct exit (cases are own regions)
+                        std::uint64_t lo_case = ~0ULL, hi_case = 0;
+                        thread_local std::vector<std::uint64_t> uniq_cases;
+                        uniq_cases.clear();
+                        uniq_cases.reserve(m.count);
+                        for (unsigned k = 0; k < m.count; ++k) {
+                            const auto t = found_pcs[first + k];
+                            if ((t & 3) != 0) continue;
+                            lo_case = std::min(lo_case, t);
+                            hi_case = std::max(hi_case, t);
+                            uniq_cases.push_back(t);
+                        }
+                        std::sort(uniq_cases.begin(), uniq_cases.end());
+                        uniq_cases.erase(std::unique(uniq_cases.begin(), uniq_cases.end()), uniq_cases.end());
+                        // Large interpreter switches can recur in many regions.
+                        // A table plus one linkable exit per distinct handler
+                        // costs several KiB each time. For a wide indexed switch
+                        // use the ordinary BR lookup on the computed guest PC.
+                        // Small target sets and compact in-region loops still
+                        // benefit from the table, even with many repeated entries.
+                        const bool wide = lo_case <= hi_case && hi_case - lo_case > kInlineCaseSpan;
+                        if (!m.by_target && wide && uniq_cases.size() > kMaxWideCaseExits) {
+                            found_tables.pop_back();
+                            found_pcs.resize(first);
+                            break;
+                        }
+                        std::uint64_t max_case_gap = 0;
+                        for (std::size_t k = 1; k < uniq_cases.size(); ++k)
+                            max_case_gap = std::max(max_case_gap, uniq_cases[k] - uniq_cases[k - 1]);
+                        // Inline compact switches (e.g. tight dispatch loops) directly into
+                        // the region; keep wide/deep C++ switches or switches with large arms
+                        // as linkable direct exits so cold arms do not bloat L1i or dilute
+                        // loop register-pin weights.
+                        const bool deep_switch = pc > guest_pc && (pc - guest_pc) > 256;
+                        if (plan.insts.size() >= 64 || deep_switch || max_case_gap > 256 || wide)
+                            break;
+                        insn_limit = std::max<std::size_t>(insn_limit, std::min(kTableRegionMax, kTableRegionScale * max_insts));
+                        // Pushed in reverse: the depth-first walk then lays out low cases first.
+                        for (unsigned k = m.count; k-- > 0;) {
+                            const auto t = found_pcs[first + k];
+                            if ((t & 3) == 0 && t >= bound_begin && t < bound_end) stack.push_back(t | kCheckEntry);
+                        }
                     }
                 }
+                break;
+            case Flow::trap: break;
             }
             break;
-        case Flow::trap: break;
         }
     }
 
@@ -1859,8 +1902,16 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const bool dead_targets = (core::codegen_p2_knob_bits() & core::knob_no_dead_targets) == 0;
     thread_local std::vector<std::pair<std::uint64_t, bool>> dead_memo;
     dead_memo.clear();
+    std::uint64_t last_exit_img_page = ~std::uint64_t{0};
+    bool last_exit_img_ok = false;
     const auto exit_live = [&](std::uint64_t target) {
         if (!dead_targets) return true;
+        const std::uint64_t page = target & ~std::uint64_t{0xfff};
+        if (page != last_exit_img_page) {
+            last_exit_img_page = page;
+            last_exit_img_ok = code.image_code(target);
+        }
+        if (!last_exit_img_ok) return true;
         for (const auto& [pc, dead] : dead_memo)
             if (pc == target) return !dead;
         const bool dead = target_flags_dead(code, target, plan);

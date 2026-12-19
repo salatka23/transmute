@@ -147,18 +147,34 @@ std::uint64_t RegionEmitter::evict_cost(unsigned g, bool dirty, bool vec, std::u
         } else {
             const auto n = static_cast<std::int32_t>(plan_.uses.size());
             const PlanUse* uses = plan_.uses.data();
+            const std::int32_t end = std::min(n, index_ + kEvictLookahead + 1);
             bool in_block = true;
-            for (std::int32_t j = index_ + 1; j < n && j <= index_ + kEvictLookahead; ++j) {
-                const auto& u = uses[j];
-                if (u.bits & kUseLeader) in_block = false;
-                if (u.bits & kUseOpaque) break;
-                if ((vec ? u.vreads : u.reads) & bit) {
-                    reload = in_block ? 2 : 1;
-                    distance = static_cast<unsigned>(j - index_);
-                    break;
+            if (vec) {
+                for (std::int32_t j = index_ + 1; j < end; ++j) {
+                    const auto& u = uses[j];
+                    if (u.bits & kUseLeader) in_block = false;
+                    if (u.bits & kUseOpaque) break;
+                    if (u.vreads & bit) {
+                        reload = in_block ? 2 : 1;
+                        distance = static_cast<unsigned>(j - index_);
+                        break;
+                    }
+                    if (u.vwrites & bit) break;   // overwritten first: dead here
+                    if (!(u.bits & kUseStraight)) break;
                 }
-                if ((vec ? u.vwrites : u.writes) & bit) break;   // overwritten first: dead here
-                if (!(u.bits & kUseStraight)) break;
+            } else {
+                for (std::int32_t j = index_ + 1; j < end; ++j) {
+                    const auto& u = uses[j];
+                    if (u.bits & kUseLeader) in_block = false;
+                    if (u.bits & kUseOpaque) break;
+                    if (u.reads & bit) {
+                        reload = in_block ? 2 : 1;
+                        distance = static_cast<unsigned>(j - index_);
+                        break;
+                    }
+                    if (u.writes & bit) break;   // overwritten first: dead here
+                    if (!(u.bits & kUseStraight)) break;
+                }
             }
             next_use_known_ |= std::uint64_t{1} << k;
             next_use_reload_[k] = static_cast<std::uint8_t>(reload);
@@ -725,10 +741,14 @@ std::uint64_t RegionEmitter::current_dirty() const {
 }
 
 void RegionEmitter::load_pins() {
-    for (unsigned g = 0; g < 32; ++g)
-        if (pinned(g)) a_.mov(64, pin(g), gmem(g));
-    for (unsigned v = 0; v < 32; ++v)
-        if (vpinned(v)) vmove(vpin(v), ptr(Gp::r15, v_disp(v)));
+    for (std::uint32_t m = plan_.pinned & ~static_cast<std::uint32_t>(lent_); m; m &= m - 1) {
+        const auto g = static_cast<unsigned>(std::countr_zero(m));
+        a_.mov(64, pin(g), gmem(g));
+    }
+    for (std::uint32_t m = plan_.vpinned & ~static_cast<std::uint32_t>(lent_ >> 32); m; m &= m - 1) {
+        const auto v = static_cast<unsigned>(std::countr_zero(m));
+        vmove(vpin(v), ptr(Gp::r15, v_disp(v)));
+    }
 }
 
 std::uint32_t RegionEmitter::pins_dead_at_entry(std::int32_t index) const {
@@ -872,10 +892,17 @@ void RegionEmitter::entry_pins(std::int32_t index) {
         dead = pins_dead_at_entry(index);
         vdead = vpins_dead_at_entry(index);
     }
-    for (unsigned g = recursive_start_.valid() ? 1u : 0u; g < 32; ++g)
-        if (pinned(g) && !global(g) && !((dead >> g) & 1u)) a_.mov(64, pin(g), gmem(g));
-    for (unsigned v = 0; v < 32; ++v)
-        if (vpinned(v) && !((vdead >> v) & 1u)) vmove(vpin(v), ptr(Gp::r15, v_disp(v)));
+    std::uint32_t load_g = plan_.pinned & ~plan_.globals & ~static_cast<std::uint32_t>(lent_) & ~dead;
+    if (recursive_start_.valid()) load_g &= ~1u;
+    for (; load_g; load_g &= load_g - 1) {
+        const auto g = static_cast<unsigned>(std::countr_zero(load_g));
+        a_.mov(64, pin(g), gmem(g));
+    }
+    for (std::uint32_t load_v = plan_.vpinned & ~static_cast<std::uint32_t>(lent_ >> 32) & ~vdead; load_v;
+         load_v &= load_v - 1) {
+        const auto v = static_cast<unsigned>(std::countr_zero(load_v));
+        vmove(vpin(v), ptr(Gp::r15, v_disp(v)));
+    }
 }
 
 // p3: vector pins that the code at entry `index` overwrites before reading
@@ -1332,6 +1359,10 @@ std::uint16_t RegionEmitter::dirty_map() {
         cur_ ? (static_cast<std::uint64_t>(cur_->dirty_in) | (static_cast<std::uint64_t>(cur_->vdirty_in) << 32)) : 0ull;
     const std::uint64_t ctx_override = lent | (pin_unloaded_any_ & ~cur_dirty_in);
     if (!(gc_.dirty | vc_.dirty | valias_dirty_ | galias_dirty_) && ctx_override == 0) return 0;
+    const bool simple = (valias_dirty_ | galias_dirty_) == 0;
+    if (simple && last_dm_valid_ && last_dm_ctx_ == ctx_override && last_dm_gc_dirty_ == gc_.dirty &&
+        last_dm_vc_dirty_ == vc_.dirty && last_dm_clock_ == cache_clock_)
+        return last_dm_result_;
     PinnedRegister regs[128];
     unsigned n = 0;
     for (auto m = ctx_override; m; m &= m - 1) {
@@ -1356,17 +1387,31 @@ std::uint16_t RegionEmitter::dirty_map() {
     }
     auto& maps = out_.fault_maps;
     auto& all = out_.fault_map_regs;
+    std::uint16_t result = 0;
     if (!maps.empty() && maps.back().count == n) {
         const auto* last = all.data() + maps.back().begin;
         bool same = true;
         for (unsigned i = 0; i < n && same; ++i)
             same = last[i].guest == regs[i].guest && last[i].host == regs[i].host && last[i].vector == regs[i].vector;
-        if (same) return static_cast<std::uint16_t>(maps.size());
+        if (same) result = static_cast<std::uint16_t>(maps.size());
     }
-    if (maps.size() >= 0xffffu) throw RetryTranslation{pc_, false, RetryTranslation::Resource::writeback};
-    maps.push_back({static_cast<std::uint32_t>(all.size()), n});
-    all.insert(all.end(), regs, regs + n);
-    return static_cast<std::uint16_t>(maps.size());
+    if (result == 0) {
+        if (maps.size() >= 0xffffu) throw RetryTranslation{pc_, false, RetryTranslation::Resource::writeback};
+        maps.push_back({static_cast<std::uint32_t>(all.size()), n});
+        all.insert(all.end(), regs, regs + n);
+        result = static_cast<std::uint16_t>(maps.size());
+    }
+    if (simple) {
+        last_dm_valid_ = true;
+        last_dm_ctx_ = ctx_override;
+        last_dm_gc_dirty_ = gc_.dirty;
+        last_dm_vc_dirty_ = vc_.dirty;
+        last_dm_clock_ = cache_clock_;
+        last_dm_result_ = result;
+    } else {
+        last_dm_valid_ = false;
+    }
+    return result;
 }
 
 void RegionEmitter::fault_reopen() {
@@ -2121,6 +2166,7 @@ void RegionEmitter::reconcile_class(RegCache& c, const RegCache& t, bool vec, bo
         }
     }
     c = post;
+    last_dm_valid_ = false;
 }
 
 // ---- driver -------------------------------------------------------------------------------
@@ -2251,6 +2297,7 @@ void RegionEmitter::start_block(std::int32_t index) {
         const auto e = s_.cache_snaps[static_cast<std::size_t>(s_.cache_slot[static_cast<std::size_t>(index)])];
         gc_ = e.gpr;
         vc_ = e.vec;
+        last_dm_valid_ = false;
         // Pending forward edges: bound here when their state fits, else an
         // edge stub reconciles (and materializes flags if needed).
         for (auto p = s_.pend_head[static_cast<std::size_t>(index)]; p >= 0; p = s_.pend[static_cast<std::size_t>(p)].next) {
@@ -2529,6 +2576,7 @@ void RegionEmitter::emit_stubs() {
                 const auto from = s_.cache_snaps[static_cast<std::size_t>(s.snap)];
                 gc_ = from.gpr;
                 vc_ = from.vec;
+                last_dm_valid_ = false;
                 const auto e = s_.cache_snaps[static_cast<std::size_t>(s_.cache_slot[static_cast<std::size_t>(s.target)])];
                 reconcile(e, false, dead_at(s.target));
             }
@@ -2671,8 +2719,11 @@ void RegionEmitter::run() {
     s_.loops.clear();
     s_.pend.clear();
     s_.pend_head.assign(static_cast<std::size_t>(n), -1);
-    for (std::int32_t h = 0; h < n; ++h)
-        for (std::int32_t i = h; i <= s_.loop_end[static_cast<std::size_t>(h)]; ++i) s_.loop_of[static_cast<std::size_t>(i)] = h;
+    if (plan_.has_back_edges) {
+        for (std::int32_t h = 0; h < n; ++h)
+            for (std::int32_t i = h; i <= s_.loop_end[static_cast<std::size_t>(h)]; ++i) s_.loop_of[static_cast<std::size_t>(i)] = h;
+    }
+    last_dm_valid_ = false;
     labels_.assign(static_cast<std::size_t>(n), Label{});
     entry_labels_.clear();
     for (std::size_t k = 0; k < plan_.entries.size(); ++k) entry_labels_.push_back(a_.new_label());

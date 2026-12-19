@@ -15,6 +15,9 @@
 #include <exception>
 #include <memory>
 #include <stdexcept>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 
 namespace transmute::fx::rt {
 
@@ -282,14 +285,31 @@ void fast_lookup_scrub(std::uint64_t pc) noexcept {
 
 void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexcept {
     if (count == 0) return;
+    if (count == 1) {
+        fast_lookup_scrub(pcs[0]);
+        return;
+    }
+    // Precompute table slots once across all threads so each thread's loop
+    // only probes and can prefetch upcoming slots.
+    std::uint32_t stack_slots[256];
+    thread_local std::vector<std::uint32_t> heap_slots;
+    std::uint32_t* slots = stack_slots;
+    if (count > std::size(stack_slots)) {
+        heap_slots.resize(count);
+        slots = heap_slots.data();
+    }
+    for (std::size_t i = 0; i < count; ++i) slots[i] = static_cast<std::uint32_t>(fast_lookup_index(pcs[i]));
     std::atomic_thread_fence(std::memory_order_seq_cst);
     SharedLock lock(g_registry);
     for (ThreadState* ts : g_threads) {
         std::uint64_t* const fl = ts->ctx->fast_lookup;
         if (!fl) continue;
         for (std::size_t i = 0; i < count; ++i) {
+#if defined(_M_X64) || defined(__x86_64__)
+            if (i + 4 < count) _mm_prefetch(reinterpret_cast<const char*>(fl + 2 * slots[i + 4]), _MM_HINT_T0);
+#endif
             const std::uint64_t pc = pcs[i];
-            const auto slot = fast_lookup_index(pc);
+            const std::size_t slot = slots[i];
             std::atomic_ref<std::uint64_t> key(fl[2 * slot]);
             if (key.load(std::memory_order_relaxed) != pc) continue;
             std::uint64_t expected = pc;

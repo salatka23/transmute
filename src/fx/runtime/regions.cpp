@@ -760,7 +760,7 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
             }
             if (ctx.hw_rsb_free < kHwRsbEntries)
                 for (auto& gpc : ctx.hw_rsb_guest) gpc = 1;
-            ctx.interrupt_pending = 1;
+            if (!ctx.interrupt_pending) ctx.interrupt_pending = 1;
         });
         count(g_counters.invalidation_interrupts);
     }
@@ -1057,8 +1057,9 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     region->hot_size = t.stats.hot_bytes != 0 && t.stats.hot_bytes <= region->size ? t.stats.hot_bytes : region->size;
     region->entries = place_array<RegionEntry>(at, t.entries);
     region->faults = place_array<FaultSite>(at, t.faults);
-    std::sort(region->faults.begin(), region->faults.end(),
-              [](const FaultSite& a, const FaultSite& b) { return a.host_begin < b.host_begin; });
+    const auto fault_less = [](const FaultSite& a, const FaultSite& b) { return a.host_begin < b.host_begin; };
+    if (!std::is_sorted(region->faults.begin(), region->faults.end(), fault_less))
+        std::sort(region->faults.begin(), region->faults.end(), fault_less);
     region->pins = place_array<PinnedRegister>(at, t.pins);
     region->fault_maps = place_array<FaultMap>(at, t.fault_maps);
     region->fault_map_regs = place_array<PinnedRegister>(at, t.fault_map_regs);
@@ -1079,8 +1080,9 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
             std::memcpy(&region->exits[i].skip_original, code + e.skip_rel32_offset, 4);
         }
     }
-    std::sort(region->exits.begin(), region->exits.end(),
-              [](const ExitInfo& a, const ExitInfo& b) { return a.rel32_offset < b.rel32_offset; });
+    const auto exit_less = [](const ExitInfo& a, const ExitInfo& b) { return a.rel32_offset < b.rel32_offset; };
+    if (!std::is_sorted(region->exits.begin(), region->exits.end(), exit_less))
+        std::sort(region->exits.begin(), region->exits.end(), exit_less);
 
     TimedExclusive lock(g.map);
     if (const MapEntry* entry = g.entries.find(pc); entry && !replaceable(*entry, t.tier)) return entry->host;
@@ -1277,8 +1279,45 @@ struct Reusable {
     std::vector<std::pair<std::uint64_t, std::uint32_t>> reads;
 };
 std::unordered_map<std::uint64_t, Reusable> g_reusable;
+// Secondary page index (4 KiB page -> kept region start pcs) so
+// apply_reusable_drops visits only regions whose pages intersect the dropped
+// ranges instead of scanning all of g_reusable.
+std::map<std::uint64_t, std::vector<std::uint64_t>> g_reusable_by_page;
 std::size_t g_reusable_bytes = 0;
 constexpr std::size_t kReusableLimit = std::size_t{64} << 20;
+
+void reusable_index_add(std::uint64_t pc, const TranslatedRegion& region) {
+    std::uint64_t last_page = ~std::uint64_t{0};
+    for (const auto& [begin, end] : region.guest_ranges) {
+        if (begin >= end) continue;
+        for (std::uint64_t page = begin & ~(kPage - 1); page < end; page += kPage) {
+            if (page == last_page) continue;
+            last_page = page;
+            auto& list = g_reusable_by_page[page];
+            if (std::find(list.begin(), list.end(), pc) == list.end()) list.push_back(pc);
+        }
+    }
+}
+
+void reusable_index_remove(std::uint64_t pc, const TranslatedRegion& region) {
+    std::uint64_t last_page = ~std::uint64_t{0};
+    for (const auto& [begin, end] : region.guest_ranges) {
+        if (begin >= end) continue;
+        for (std::uint64_t page = begin & ~(kPage - 1); page < end; page += kPage) {
+            if (page == last_page) continue;
+            last_page = page;
+            auto it = g_reusable_by_page.find(page);
+            if (it == g_reusable_by_page.end()) continue;
+            auto& list = it->second;
+            auto pos = std::find(list.begin(), list.end(), pc);
+            if (pos != list.end()) {
+                *pos = list.back();
+                list.pop_back();
+                if (list.empty()) g_reusable_by_page.erase(it);
+            }
+        }
+    }
+}
 
 bool same_words(const std::vector<std::pair<std::uint64_t, std::uint32_t>>& reads) {
     if (reads.empty()) return true;
@@ -1341,17 +1380,31 @@ void apply_reusable_drops() {
     }
     if (all) {
         g_reusable.clear();
+        g_reusable_by_page.clear();
         g_reusable_bytes = 0;
         g_reusable_count.store(0, std::memory_order_release);
         return;
     }
-    for (auto it = g_reusable.begin(); it != g_reusable.end();) {
+    thread_local std::vector<std::uint64_t> candidates;
+    candidates.clear();
+    for (const auto& [begin, end] : drops) {
+        if (begin >= end) continue;
+        const std::uint64_t first = begin & ~(kPage - 1);
+        for (auto it = g_reusable_by_page.lower_bound(first); it != g_reusable_by_page.end() && it->first < end; ++it)
+            candidates.insert(candidates.end(), it->second.begin(), it->second.end());
+    }
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    for (const std::uint64_t pc : candidates) {
+        auto it = g_reusable.find(pc);
+        if (it == g_reusable.end()) continue;
         bool hit = false;
         for (const auto& range : it->second.region.guest_ranges)
             for (const auto& drop : drops) hit = hit || (range.first < drop.second && drop.first < range.second);
-        if (!hit) { ++it; continue; }
+        if (!hit) continue;
+        reusable_index_remove(pc, it->second.region);
         g_reusable_bytes -= std::min(g_reusable_bytes, it->second.region.code.size() + it->second.reads.size() * 16 + 256);
-        it = g_reusable.erase(it);
+        g_reusable.erase(it);
     }
     g_reusable_count.store(g_reusable.size(), std::memory_order_release);
 }
@@ -1360,12 +1413,17 @@ void keep_reusable(std::uint64_t pc, const TranslatedRegion& region, const LiveC
     const std::size_t bytes = region.code.size() + source.reads().size() * 16 + 256;
     if (g_reusable_bytes + bytes > kReusableLimit) {
         g_reusable.clear();
+        g_reusable_by_page.clear();
         g_reusable_bytes = 0;
     }
     auto& kept = g_reusable[pc];
-    if (!kept.reads.empty()) g_reusable_bytes -= std::min(g_reusable_bytes, kept.region.code.size() + kept.reads.size() * 16 + 256);
+    if (!kept.reads.empty()) {
+        reusable_index_remove(pc, kept.region);
+        g_reusable_bytes -= std::min(g_reusable_bytes, kept.region.code.size() + kept.reads.size() * 16 + 256);
+    }
     kept.region = region;
     kept.reads = source.reads();
+    reusable_index_add(pc, kept.region);
     g_reusable_bytes += bytes;
     for (const auto& [rb, re] : region.guest_ranges) {
         if (rb < g_reusable_min.load(std::memory_order_relaxed)) g_reusable_min.store(rb, std::memory_order_relaxed);

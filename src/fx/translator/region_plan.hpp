@@ -29,12 +29,40 @@ enum class Flow : std::uint8_t {
 struct PlanInst {
     std::uint64_t pc{};
     Inst inst;
-    Flow flow{Flow::normal};
+    std::uint64_t link_pc{};          // inline_call / inline_ret: the return address (BL pc + 4)
+    std::uint32_t reads{};
+    std::uint32_t writes{};
+    std::uint32_t vreads{};           // vector registers (family describe())
+    std::uint32_t vwrites{};
+    std::uint32_t dirty_in{};         // guest registers possibly modified since the last entry
+    std::uint32_t vdirty_in{};        // same for vector registers
+    std::int32_t taken{-1};           // internal successor index (taken edge)
+    std::int32_t fall{-1};            // internal successor index (fall-through, always self + 1)
+    std::int32_t continuation{-1};    // call/svc/interpret continuation index (an entry)
+    std::int32_t loop_end{-1};        // loop header -> furthest true cycle back-edge source (else -1)
+    std::int32_t first_pred{-1};
+    std::int32_t entry_slot{-1};      // index into Plan::entries
+    std::int32_t inline_body{-1};     // build_plan internal: callee body of an inline_call
+    // Switch dispatch (BR through a recognised jump table, see JumpTable):
+    // index into Plan::tables, else -1. The BR keeps Flow::indirect (its
+    // fallback is an indirect exit); its table targets are internal edges.
+    std::int32_t table{-1};
     std::int16_t family{-1};          // family whose describe() accepted the word
+    std::uint16_t preds{};            // internal predecessor instructions
+    std::uint16_t segment{};
+    Flow flow{Flow::normal};
+    // A BR to xT loaded from a heap dispatch table (GuestContext::table_shadow):
+    // either `ldr xT, [xB, xI, lsl/uxtw #3]` or stride-2^s pointer arithmetic
+    // `[lsr xI, xH, #rshift]; add xP, xB, xI, lsl #s; ldr xT, [xP]`. The target
+    // is compared, so these fields only decide how fast the BR is.
+    std::int8_t shadow_base{-1};
+    std::int8_t shadow_index{-1};
+    std::uint8_t shadow_rshift{};     // right-shift index register before table lookup
+    std::uint8_t shadow_sub_stride{}; // base register holds base + (index << s): subtract back
+    bool shadow_index32{};            // uxtw / 32-bit index: zero-extend wI first
     bool leader{};                    // block start (entry or internal branch target)
     bool entry{};                     // expects the flushed state
     bool loop_header{};               // target of a true CFG cycle back-edge
-    std::int32_t loop_end{-1};        // loop header -> furthest true cycle back-edge source (else -1)
     bool inherit_flags{};             // single predecessor laid out before: inherits its flags state
     bool conservative_writes{};       // family usage unknown: assume all registers written
     bool try_family{};                // not a core instruction: offer it to the families
@@ -43,19 +71,6 @@ struct PlanInst {
     bool reads_flags{};
     bool writes_flags{};
     bool may_fault{true};             // may touch guest memory or leave translated code
-    std::int32_t taken{-1};           // internal successor index (taken edge)
-    std::int32_t fall{-1};            // internal successor index (fall-through, always self + 1)
-    std::int32_t continuation{-1};    // call/svc/interpret continuation index (an entry)
-    std::uint32_t reads{};
-    std::uint32_t writes{};
-    std::uint32_t vreads{};           // vector registers (family describe())
-    std::uint32_t vwrites{};
-    std::uint32_t dirty_in{};         // guest registers possibly modified since the last entry
-    std::uint32_t vdirty_in{};        // same for vector registers
-    std::uint16_t preds{};            // internal predecessor instructions
-    std::int32_t first_pred{-1};
-    std::uint32_t label{0xffffffffu};
-    std::int32_t entry_slot{-1};      // index into Plan::entries
     // Call inlining (see build_plan): a BL whose callee body is laid out
     // right after it (flow normal, fall = the callee's first instruction;
     // it only writes x30 = link_pc), and the callee's RET X30 copies (flow
@@ -64,22 +79,6 @@ struct PlanInst {
     // region is segment 0); they are never entries.
     bool inline_call{};
     bool inline_ret{};
-    std::uint16_t segment{};
-    std::int32_t inline_body{-1};     // build_plan internal: callee body of an inline_call
-    std::uint64_t link_pc{};          // inline_call / inline_ret: the return address (BL pc + 4)
-    // Switch dispatch (BR through a recognised jump table, see JumpTable):
-    // index into Plan::tables, else -1. The BR keeps Flow::indirect (its
-    // fallback is an indirect exit); its table targets are internal edges.
-    std::int32_t table{-1};
-    // A BR to xT loaded from a heap dispatch table (GuestContext::table_shadow):
-    // either `ldr xT, [xB, xI, lsl/uxtw #3]` or stride-2^s pointer arithmetic
-    // `[lsr xI, xH, #rshift]; add xP, xB, xI, lsl #s; ldr xT, [xP]`. The target
-    // is compared, so these fields only decide how fast the BR is.
-    std::int8_t shadow_base{-1};
-    std::int8_t shadow_index{-1};
-    bool shadow_index32{};            // uxtw / 32-bit index: zero-extend wI first
-    std::uint8_t shadow_rshift{};     // right-shift index register before table lookup
-    std::uint8_t shadow_sub_stride{}; // base register holds base + (index << s): subtract back
 };
 
 // A BR whose target comes from a jump table (MSVC ARM64 switch lowering):

@@ -123,6 +123,9 @@ public:
     // ---- raw data ----------------------------------------------------------
     // (Forced inline, multi-byte values appended at once: byte-wise calls were
     // a tenth of the JIT's time. x64 is little-endian, like the encoding.)
+    FX_X64_INLINE void ensure(std::size_t n) {
+        if (bytes_.size() - size_ < n) grow(n);
+    }
     FX_X64_INLINE void db(std::uint8_t v) {
         if (size_ == bytes_.size()) grow(1);
         bytes_.data()[size_++] = v;
@@ -187,22 +190,32 @@ public:
     // Register/register form. `reg` is the ModRM.reg field (register number or
     // opcode extension /digit), `rm` the ModRM.rm register. `byte_regs`
     // forces a REX prefix so 4..7 name spl/bpl/sil/dil.
-    void emit_rr(std::uint8_t prefix, bool w, std::initializer_list<std::uint8_t> opcode,
-                 unsigned reg, unsigned rm, bool byte_regs = false) {
-        if (prefix != 0) db(prefix);
+    FX_X64_INLINE void emit_rr(std::uint8_t prefix, bool w, std::initializer_list<std::uint8_t> opcode,
+                               unsigned reg, unsigned rm, bool byte_regs = false) {
+        ensure(opcode.size() + 3);
+        std::uint8_t* p = bytes_.data() + size_;
+        if (prefix != 0) *p++ = prefix;
         const bool force = byte_regs && ((reg >= 4 && reg < 8) || (rm >= 4 && rm < 8));
-        rex(w, reg, 0, rm, force);
-        for (auto b : opcode) db(b);
-        db(static_cast<std::uint8_t>(0xc0 | ((reg & 7) << 3) | (rm & 7)));
+        const auto rv = static_cast<std::uint8_t>(0x40 | (w ? 8 : 0) | (((reg >> 3) & 1) << 2) | ((rm >> 3) & 1));
+        if (rv != 0x40 || force) *p++ = rv;
+        for (auto b : opcode) *p++ = b;
+        *p++ = static_cast<std::uint8_t>(0xc0 | ((reg & 7) << 3) | (rm & 7));
+        size_ = static_cast<std::size_t>(p - bytes_.data());
     }
     // Register/memory form. `imm_bytes` = immediate bytes that follow the
     // ModRM/displacement (needed for rip-relative operands).
-    void emit_rm(std::uint8_t prefix, bool w, std::initializer_list<std::uint8_t> opcode,
-                 unsigned reg, const Mem& m, unsigned imm_bytes = 0, bool byte_reg = false) {
-        if (prefix != 0) db(prefix);
+    FX_X64_INLINE void emit_rm(std::uint8_t prefix, bool w, std::initializer_list<std::uint8_t> opcode,
+                               unsigned reg, const Mem& m, unsigned imm_bytes = 0, bool byte_reg = false) {
+        ensure(opcode.size() + 2);
+        std::uint8_t* p = bytes_.data() + size_;
+        if (prefix != 0) *p++ = prefix;
         const bool force = byte_reg && reg >= 4 && reg < 8;
-        rex(w, reg, mem_index(m), mem_base(m), force);
-        for (auto b : opcode) db(b);
+        const unsigned idx = mem_index(m), base = mem_base(m);
+        const auto rv = static_cast<std::uint8_t>(0x40 | (w ? 8 : 0) | (((reg >> 3) & 1) << 2) |
+                                                  (((idx >> 3) & 1) << 1) | ((base >> 3) & 1));
+        if (rv != 0x40 || force) *p++ = rv;
+        for (auto b : opcode) *p++ = b;
+        size_ = static_cast<std::size_t>(p - bytes_.data());
         modrm_mem(reg, m, imm_bytes);
     }
     // Legacy SSE with optional REX.W and raw register numbers (GPR or XMM).
@@ -645,24 +658,27 @@ private:
         std::uint8_t width;   // 1 or 4
     };
 
-    void emit_imm(std::int32_t imm, unsigned bytes) {
+    FX_X64_INLINE void emit_imm(std::int32_t imm, unsigned bytes) {
         if (bytes == 1) db(static_cast<std::uint8_t>(imm));
         else if (bytes == 2) dw(static_cast<std::uint16_t>(imm));
         else dd(static_cast<std::uint32_t>(imm));
     }
-    void size_prefix(unsigned bits) { if (bits == 16) db(0x66); }
-    static unsigned mem_base(const Mem& m) { return m.base == Gp::none ? 0 : id(m.base); }
-    static unsigned mem_index(const Mem& m) { return m.index == Gp::none ? 0 : id(m.index); }
-    void rex(bool w, unsigned reg, unsigned index, unsigned base, bool force) {
+    FX_X64_INLINE void size_prefix(unsigned bits) { if (bits == 16) db(0x66); }
+    static FX_X64_INLINE unsigned mem_base(const Mem& m) { return m.base == Gp::none ? 0 : id(m.base); }
+    static FX_X64_INLINE unsigned mem_index(const Mem& m) { return m.index == Gp::none ? 0 : id(m.index); }
+    FX_X64_INLINE void rex(bool w, unsigned reg, unsigned index, unsigned base, bool force) {
         const auto value = static_cast<std::uint8_t>(0x40 | (w ? 8 : 0) | (((reg >> 3) & 1) << 2) |
                                                      (((index >> 3) & 1) << 1) | ((base >> 3) & 1));
         if (value != 0x40 || force) db(value);
     }
-    void sse_opcode(SseOp op) {
-        db(0x0f);
-        if (op.map == 2) db(0x38);
-        else if (op.map == 3) db(0x3a);
-        db(op.opcode);
+    FX_X64_INLINE void sse_opcode(SseOp op) {
+        ensure(3);
+        std::uint8_t* p = bytes_.data() + size_;
+        *p++ = 0x0f;
+        if (op.map == 2) *p++ = 0x38;
+        else if (op.map == 3) *p++ = 0x3a;
+        *p++ = op.opcode;
+        size_ = static_cast<std::size_t>(p - bytes_.data());
     }
     void vex_prefix(VexOp op, bool l256, unsigned reg, unsigned vvvv, unsigned index, unsigned base) {
         const unsigned r = (~reg >> 3) & 1, x = (~index >> 3) & 1, b = (~base >> 3) & 1;
@@ -682,8 +698,33 @@ private:
         default: throw std::logic_error("x64 scale must be 1, 2, 4 or 8");
         }
     }
-    void modrm_mem(unsigned reg, const Mem& m, unsigned imm_bytes) {
+    FX_X64_INLINE void modrm_mem(unsigned reg, const Mem& m, unsigned imm_bytes) {
         reg &= 7;
+        // Fast path for [base + disp] without SIB or label (~95% of translator operands).
+        if (m.label == kNoLabel && m.base != Gp::none && m.index == Gp::none) {
+            const unsigned b = id(m.base) & 7;
+            if (b != 4) {
+                ensure(5);
+                std::uint8_t* p = bytes_.data() + size_;
+                if (m.disp == 0 && b != 5) {
+                    p[0] = static_cast<std::uint8_t>((reg << 3) | b);
+                    size_ += 1;
+                } else if (m.disp >= -128 && m.disp <= 127) {
+                    p[0] = static_cast<std::uint8_t>(0x40 | (reg << 3) | b);
+                    p[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(m.disp));
+                    size_ += 2;
+                } else {
+                    p[0] = static_cast<std::uint8_t>(0x80 | (reg << 3) | b);
+                    const auto d = static_cast<std::uint32_t>(m.disp);
+                    std::memcpy(p + 1, &d, 4);
+                    size_ += 5;
+                }
+                return;
+            }
+        }
+        modrm_mem_slow(reg, m, imm_bytes);
+    }
+    void modrm_mem_slow(unsigned reg, const Mem& m, unsigned imm_bytes) {
         if (m.label != kNoLabel) {
             db(static_cast<std::uint8_t>(0x05 | (reg << 3)));
             const auto at = size_;

@@ -760,6 +760,13 @@ private:
     FlagsLocation fault_location_{};
     std::uint16_t fault_map_{};
     bool fault_maps_{true};       // dirty cache entries are described at fault sites (no flush)
+    // O(1) cache for dirty_map() when no vector/GPR copy aliases are dirty.
+    bool last_dm_valid_{};
+    std::uint64_t last_dm_ctx_{};
+    std::uint32_t last_dm_gc_dirty_{};
+    std::uint32_t last_dm_vc_dirty_{};
+    std::uint32_t last_dm_clock_{};
+    std::uint16_t last_dm_result_{};
     // register cache (block-local)
     RegCache gc_{};
     RegCache vc_{};
