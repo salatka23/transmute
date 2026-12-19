@@ -146,8 +146,23 @@ std::shared_ptr<Port> MachIpc::kernel_port(Name name) {
 }
 
 void MachIpc::touch() {
-    ++epoch_;
-    changed_.notify_all();
+    epoch_.fetch_add(1, std::memory_order_release);
+    if (epoch_waiters_ || send_waiters_ || migrating_waiters_) changed_.notify_all();
+}
+
+void MachIpc::notify_port_recv(Port& port, bool all) {
+    if (port.recv_waiters && port.recv_cv) {
+        if (all) port.recv_cv->notify_all();
+        else port.recv_cv->notify_one();
+    }
+    for (auto* set : port.sets) notify_set_recv(*set, all);
+}
+
+void MachIpc::notify_set_recv(PortSet& set, bool all) {
+    if (set.recv_waiters && set.recv_cv) {
+        if (all) set.recv_cv->notify_all();
+        else set.recv_cv->notify_one();
+    }
 }
 
 std::size_t MachIpc::live_names() {
@@ -161,7 +176,9 @@ void MachIpc::enqueue(const std::shared_ptr<Port>& port, std::shared_ptr<Message
     message->stamp = ++stamp_;
     message->queued = std::chrono::steady_clock::now();
     port->queue.push_back(std::move(message));
-    touch();
+    notify_port_recv(*port, false);
+    epoch_.fetch_add(1, std::memory_order_release);
+    if (epoch_waiters_) changed_.notify_all();
 }
 
 void MachIpc::drop_send(const std::shared_ptr<Port>& port) {
@@ -293,14 +310,17 @@ void MachIpc::entry_vanished(Name name, Entry& entry) {
 }
 
 void MachIpc::leave_sets(Port& port) {
-    for (auto* set : port.sets)
+    for (auto* set : port.sets) {
         std::erase_if(set->members, [&](const std::shared_ptr<Port>& member) { return member.get() == &port; });
+        notify_set_recv(*set, true);
+    }
     port.sets.clear();
 }
 
 void MachIpc::destroy_set(const std::shared_ptr<PortSet>& set) {
     for (const auto& member : set->members) std::erase(member->sets, set.get());
     set->members.clear();
+    notify_set_recv(*set, true);
 }
 
 // The receive right of `port` is destroyed (its name already removed from
@@ -316,6 +336,7 @@ void MachIpc::destroy_receive(const std::shared_ptr<Port>& port) {
             if (entry->empty()) erase(name);
         }
     }
+    notify_port_recv(*port, true);
     leave_sets(*port);
     if (port->pdrequest && port->pdrequest->port && port->pdrequest->port->active) {
         const auto request = *port->pdrequest;
@@ -341,6 +362,7 @@ void MachIpc::kill_port(std::shared_ptr<Port> port) {
                      port->host ? "of another process dies here" : "dies; holders:", told.c_str());
     }
     port->active = false;
+    notify_port_recv(*port, true);
     leave_sets(*port);
     if (port->nsrequest) release(*std::exchange(port->nsrequest, std::nullopt));
     if (port->pdrequest) release(*std::exchange(port->pdrequest, std::nullopt));
@@ -441,6 +463,7 @@ std::uint32_t MachIpc::copyin(Name name, std::uint8_t disposition, Transaction* 
         if (port->immovable) return kern::invalid_right;
         save();
         port->receiver = 0;
+        notify_port_recv(*port, true);
         leave_sets(*port);
         entry->receive = false;
         out = Right{port, disp::port_receive};
@@ -905,6 +928,7 @@ std::uint32_t MachIpc::move_member(Name member, Name after) {
     if (set) {
         set->members.push_back(entry->port);
         entry->port->sets.push_back(set.get());
+        notify_set_recv(*set, true);
     }
     touch();
     return kern::success;
@@ -920,6 +944,7 @@ std::uint32_t MachIpc::insert_member(Name member, Name set_name) {
     if (std::find(port->sets.begin(), port->sets.end(), target->set.get()) != port->sets.end()) return kern::already_in_set;
     target->set->members.push_back(port);
     port->sets.push_back(target->set.get());
+    notify_set_recv(*target->set, true);
     touch();
     return kern::success;
 }
@@ -935,6 +960,7 @@ std::uint32_t MachIpc::extract_member(Name member, Name set_name) {
     if (found == port->sets.end()) return kern::not_in_set;
     port->sets.erase(found);
     std::erase(target->set->members, port);
+    notify_set_recv(*target->set, true);
     touch();
     return kern::success;
 }
@@ -1377,7 +1403,9 @@ std::uint32_t MachIpc::send(transmute::GuestMemory& memory, Address message, std
         if (deadline && Clock::now() >= *deadline) return mr::send_timed_out;
         if (guest_.interrupted && guest_.interrupted()) return mr::send_interrupted;
         const auto limit = Clock::now() + std::chrono::milliseconds(100);
+        ++send_waiters_;
         changed_.wait_until(lock, deadline ? std::min(*deadline, limit) : limit);
+        --send_waiters_;
     }
     Transaction transaction;
     const auto rollback = [&](std::uint32_t code) {
@@ -1495,7 +1523,24 @@ std::uint32_t MachIpc::receive_locked(Lock& lock, transmute::GuestMemory& memory
         if (deadline && Clock::now() >= *deadline) return mr::rcv_timed_out;
         if (guest_.interrupted && guest_.interrupted()) return mr::rcv_interrupted;
         const auto limit = Clock::now() + std::chrono::milliseconds(100);
-        changed_.wait_until(lock, deadline ? std::min(*deadline, limit) : limit);
+        const auto until = deadline ? std::min(*deadline, limit) : limit;
+        if (initial_port) {
+            if (!initial_port->recv_cv) initial_port->recv_cv = std::make_unique<std::condition_variable>();
+            auto* cv = initial_port->recv_cv.get();
+            ++initial_port->recv_waiters;
+            cv->wait_until(lock, until);
+            --initial_port->recv_waiters;
+        } else if (initial_set) {
+            if (!initial_set->recv_cv) initial_set->recv_cv = std::make_unique<std::condition_variable>();
+            auto* cv = initial_set->recv_cv.get();
+            ++initial_set->recv_waiters;
+            cv->wait_until(lock, until);
+            --initial_set->recv_waiters;
+        } else {
+            ++epoch_waiters_;
+            changed_.wait_until(lock, until);
+            --epoch_waiters_;
+        }
     }
     auto message = port->queue.front();
     const auto message_size = static_cast<std::uint32_t>(message->bytes.size());
@@ -1515,7 +1560,7 @@ std::uint32_t MachIpc::receive_locked(Lock& lock, transmute::GuestMemory& memory
         ++port->seqno;
         discard(*message);
         if (port->queue.size() < port->qlimit) send_possible(*port);
-        touch();
+        if (send_waiters_) changed_.notify_all();
         return mr::rcv_too_large;
     }
     port->queue.pop_front();
@@ -1541,7 +1586,7 @@ std::uint32_t MachIpc::receive_locked(Lock& lock, transmute::GuestMemory& memory
     const auto local_name = port->receiver;
     const auto context = port->context;
     if (port->queue.size() < port->qlimit) send_possible(*port);
-    touch();
+    if (send_waiters_) changed_.notify_all();
     lock.unlock();
     for (auto& [index, position, data] : objects) {
         // Taken: deserialize_object owns (and on failure closes) what it names.
@@ -1748,13 +1793,22 @@ bool MachIpc::dead_name(std::uint32_t name) {
 }
 
 std::uint64_t MachIpc::epoch() {
-    std::lock_guard lock(mutex_);
-    return epoch_;
+    return epoch_.load(std::memory_order_acquire);
 }
 
 void MachIpc::wait(std::uint64_t seen, std::chrono::steady_clock::duration limit) {
+    if (epoch_.load(std::memory_order_acquire) != seen) return;
     Lock lock(mutex_);
-    changed_.wait_for(lock, limit, [&] { return epoch_ != seen; });
+    if (epoch_.load(std::memory_order_relaxed) != seen) return;
+    ++epoch_waiters_;
+    changed_.wait_for(lock, limit, [&] { return epoch_.load(std::memory_order_relaxed) != seen; });
+    --epoch_waiters_;
+}
+
+void MachIpc::wake() {
+    std::lock_guard lock(mutex_);
+    epoch_.fetch_add(1, std::memory_order_release);
+    if (epoch_waiters_) changed_.notify_all();
 }
 
 } // namespace alchemy::libsystem::mach

@@ -46,6 +46,9 @@ public:
     // state; wait() returns early when it differs from `seen`.
     virtual std::uint64_t epoch() = 0;
     virtual void wait(std::uint64_t seen, std::chrono::steady_clock::duration limit) = 0;
+    // Wakes any thread blocked in wait() (e.g., when a kqueue watching a Mach
+    // port receives a changelist update or EVFILT_USER trigger on another thread).
+    virtual void wake() {}
 };
 
 namespace mach_port_events_detail {

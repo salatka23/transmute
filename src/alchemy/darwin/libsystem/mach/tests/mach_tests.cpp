@@ -474,6 +474,35 @@ void ipc_threads() {
     require(ipc.mod_refs(port, right::receive, -1) == kern::success, "destroy while blocked");
     dying.join();
     require(woke == mr::rcv_port_died, "MACH_RCV_PORT_DIED");
+    // ... wake() unblocks an epoch waiter without enqueuing a message ...
+    const auto wake_epoch = ipc.epoch();
+    std::thread waker([&] { ipc.wait(wake_epoch, std::chrono::seconds(10)); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto wake_started = std::chrono::steady_clock::now();
+    ipc.wake();
+    waker.join();
+    require(std::chrono::steady_clock::now() - wake_started < std::chrono::seconds(5), "wake() ended wait");
+    // ... and a port-set receiver wakes on member enqueue and set destruction.
+    const auto member = space.receive_right();
+    require(ipc.insert_right(member, member, disp::make_send) == kern::success, "member send");
+    Name set{};
+    require(ipc.allocate(right::port_set, set) == kern::success, "port set");
+    require(ipc.insert_member(member, set) == kern::success, "insert member");
+    std::atomic<std::int32_t> set_id{-1};
+    std::thread set_waiter([&] {
+        const auto got = space.receive(set, option::rcv_msg | option::rcv_timeout, 5000);
+        if (got.result == kern::success) set_id = got.id;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(space.send(space.message(bits(disp::copy_send), member, 0, 77)) == kern::success, "enqueue to set member");
+    set_waiter.join();
+    require(set_id == 77, "port-set receiver woke on member enqueue");
+    std::atomic<std::uint32_t> set_died{0};
+    std::thread set_dying([&] { set_died = space.receive(set, option::rcv_msg | option::rcv_timeout, 5000).result; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(ipc.mod_refs(set, right::port_set, -1) == kern::success, "destroy set while blocked");
+    set_dying.join();
+    require(set_died == mr::rcv_port_died, "port-set destroy wakes blocked receiver");
 }
 
 // ---- guest exports --------------------------------------------------------------------

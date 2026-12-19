@@ -27,6 +27,7 @@
 #include "alchemy/mach_port_events.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -181,11 +182,16 @@ struct Port {
     std::map<std::uint32_t, std::uint64_t> holders, once_holders;
     bool migrating{};
     bool checked_in{};                 // a name in the broker's registry stands for it; the broker learns when it dies
+    // Per-port receive wakeup (guarded by MachIpc::mutex_, allocated lazily on wait).
+    std::unique_ptr<std::condition_variable> recv_cv;
+    std::uint32_t recv_waiters{};
 };
 
 struct PortSet {
     Name name{};
     std::vector<std::shared_ptr<Port>> members;
+    std::unique_ptr<std::condition_variable> recv_cv;
+    std::uint32_t recv_waiters{};
 };
 
 struct Entry {
@@ -301,6 +307,7 @@ public:
     bool dead_name(std::uint32_t name) override;
     std::uint64_t epoch() override;
     void wait(std::uint64_t seen, std::chrono::steady_clock::duration limit) override;
+    void wake() override;
 
     // Test and diagnostics: the number of live (active) ports and names.
     std::size_t live_names();
@@ -368,6 +375,8 @@ private:
     std::shared_ptr<Port> new_port();
     std::shared_ptr<Port> kernel_port(Name name);
     void touch();
+    void notify_port_recv(Port& port, bool all);
+    void notify_set_recv(PortSet& set, bool all);
     void enqueue(const std::shared_ptr<Port>& port, std::shared_ptr<Message> message);
     std::uint32_t copyin(Name name, std::uint8_t disposition, Transaction* transaction, Right& out);
     Name copyout(Right right);
@@ -401,7 +410,9 @@ private:
     Guest guest_;
     std::mutex mutex_;
     std::condition_variable changed_;
-    std::uint64_t epoch_{}, stamp_{}, port_ids_{};
+    std::atomic<std::uint64_t> epoch_{0};
+    std::uint64_t stamp_{}, port_ids_{};
+    std::uint32_t send_waiters_{}, epoch_waiters_{}, migrating_waiters_{};
     std::map<Name, Entry> entries_;
     std::map<Name, std::shared_ptr<Port>> kernel_ports_;
     std::uint32_t next_index_{first_index};

@@ -1158,35 +1158,48 @@ void DarwinServices::Impl::install_network_services() {
                 catch (const ServiceError& failure) { error = failure.value; }
             }
             if (!error) {
-                std::lock_guard lock(queue->gate); if (queue_record->closed) throw ServiceError{ebadf};
-                const auto key = std::pair(change.ident, change.filter); auto found = queue->watches.find(key);
-                if (change.flags & 2) { if (found == queue->watches.end()) error = enoent; else queue->watches.erase(found); }
-                else if (user && found != queue->watches.end()) {
-                    auto& current = found->second;
-                    const auto bits = change.fflags & user_bits;
-                    switch (change.fflags & 0xc0000000U) {
-                    case 0x40000000U: current.fflags &= bits | trigger; break; // NOTE_FFAND
-                    case 0x80000000U: current.fflags |= bits; break;           // NOTE_FFOR
-                    case 0xc0000000U: current.fflags = (current.fflags & trigger) | bits; break; // NOTE_FFCOPY
-                    default: break; // NOTE_FFNOP
+                bool wake_mach = false;
+                {
+                    std::lock_guard lock(queue->gate); if (queue_record->closed) throw ServiceError{ebadf};
+                    const auto key = std::pair(change.ident, change.filter); auto found = queue->watches.find(key);
+                    if (change.flags & 2) { if (found == queue->watches.end()) error = enoent; else queue->watches.erase(found); }
+                    else if (user && found != queue->watches.end()) {
+                        auto& current = found->second;
+                        const auto bits = change.fflags & user_bits;
+                        switch (change.fflags & 0xc0000000U) {
+                        case 0x40000000U: current.fflags &= bits | trigger; break; // NOTE_FFAND
+                        case 0x80000000U: current.fflags |= bits; break;           // NOTE_FFOR
+                        case 0xc0000000U: current.fflags = (current.fflags & trigger) | bits; break; // NOTE_FFCOPY
+                        default: break; // NOTE_FFNOP
+                        }
+                        current.fflags |= change.fflags & trigger;
+                        current.udata = change.udata;
+                        user_data(current) = user_data(change);
+                        if (change.flags & 4) current.enabled = true;
+                        if (change.flags & 8) current.enabled = false;
+                        current.serial = ++queue->serial;
                     }
-                    current.fflags |= change.fflags & trigger;
-                    current.udata = change.udata;
-                    user_data(current) = user_data(change);
-                    if (change.flags & 4) current.enabled = true;
-                    if (change.flags & 8) current.enabled = false;
-                    current.serial = ++queue->serial;
+                    else if (change.flags & 1) {
+                        if (user) change.fflags &= user_bits | trigger;
+                        change.enabled = !(change.flags & 8); change.serial = ++queue->serial;
+                        queue->watches.insert_or_assign(key, change);
+                    } else if (found == queue->watches.end()) error = enoent;
+                    else { if (change.flags & 4) found->second.enabled = true; if (change.flags & 8) found->second.enabled = false; }
+                    if (!error) {
+                        ++queue->wake_epoch;
+                        queue->changed.notify_all();
+                        if (mach) {
+                            wake_mach = change.filter == -8;
+                            if (!wake_mach) {
+                                for (const auto& [k, w] : queue->watches) {
+                                    static_cast<void>(w);
+                                    if (k.second == -8) { wake_mach = true; break; }
+                                }
+                            }
+                        }
+                    }
                 }
-                else if (change.flags & 1) {
-                    if (user) change.fflags &= user_bits | trigger;
-                    change.enabled = !(change.flags & 8); change.serial = ++queue->serial;
-                    queue->watches.insert_or_assign(key, change);
-                } else if (found == queue->watches.end()) error = enoent;
-                else { if (change.flags & 4) found->second.enabled = true; if (change.flags & 8) found->second.enabled = false; }
-                if (!error) {
-                    ++queue->wake_epoch;
-                    queue->changed.notify_all();
-                }
+                if (wake_mach) mach->wake();
             }
             if (error || (change.flags & 0x40)) {
                 if (produced < static_cast<std::uint64_t>(capacity)) emit(change, 0x4000, error);
@@ -1216,6 +1229,8 @@ void DarwinServices::Impl::install_network_services() {
                 }
             }
             bool watching_ports = false;
+            bool needs_poll = has_async_requests();
+            std::uint64_t next_timer_due = UINT64_MAX;
             for (const auto& watch : watches) {
                 if (watch.filter == user_filter) {
                     if (!(watch.fflags & trigger)) continue;
@@ -1260,6 +1275,7 @@ void DarwinServices::Impl::install_network_services() {
                     continue;
                 }
                 if (watch.filter == -4) {
+                    needs_poll = true;
                     // EVFILT_VNODE: notes accumulate until delivered; EV_CLEAR
                     // (and EV_ONESHOT) reset them, otherwise they stay active.
                     if (!watch.vnode) continue;
@@ -1286,6 +1302,7 @@ void DarwinServices::Impl::install_network_services() {
                     continue;
                 }
                 if (watch.filter == -5) {
+                    needs_poll = true;
                     // EVFILT_PROC NOTE_EXIT: once, when the child has ended (or
                     // was reaped meanwhile); data is its wait status with
                     // NOTE_EXITSTATUS. The knote ends with EV_EOF | EV_ONESHOT.
@@ -1303,7 +1320,10 @@ void DarwinServices::Impl::install_network_services() {
                 }
                 if (watch.filter == -7) {
                     const auto now = mach_now();
-                    if (now < watch.due) continue;
+                    if (now < watch.due) {
+                        if (watch.due < next_timer_due) next_timer_due = watch.due;
+                        continue;
+                    }
                     std::uint64_t expirations = 1;
                     {
                         std::lock_guard lock(queue->gate); const auto found = queue->watches.find({watch.ident, watch.filter});
@@ -1321,6 +1341,7 @@ void DarwinServices::Impl::install_network_services() {
                     if (produced == static_cast<std::uint64_t>(capacity)) break;
                     continue;
                 }
+                needs_poll = true;
                 const bool write_pipe = watch.filter == -2 && watch.record && watch.record->pipe;
                 std::uint64_t space = 0;
                 auto ready = write_pipe ? pipe_ready(watch.record, 4, &space) :
@@ -1355,13 +1376,32 @@ void DarwinServices::Impl::install_network_services() {
                     if (produced == static_cast<std::uint64_t>(capacity)) break;
                 }
             }
-            if (produced || std::chrono::steady_clock::now() >= deadline) return produced;
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (produced || now_tp >= deadline) return produced;
             // A rename or EV_ENABLE can arrive after the scan but before we
             // sleep. Compare the generation captured with that scan under the
             // same mutex as the notifier. Other descriptors still need polling.
-            if (watching_ports && mach) mach->wait(epoch, std::chrono::milliseconds(1));
-            else {
-                const auto until = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+            auto wait_limit = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::milliseconds(needs_poll ? 1 : 50));
+            if (deadline < std::chrono::steady_clock::time_point::max()) {
+                const auto rem = deadline - now_tp;
+                if (rem < wait_limit) wait_limit = rem;
+            }
+            if (!needs_poll && next_timer_due != UINT64_MAX) {
+                const auto now_ns = mach_now();
+                if (next_timer_due <= now_ns) continue;
+                const auto rem = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::nanoseconds(next_timer_due - now_ns));
+                if (rem < wait_limit) wait_limit = rem;
+            }
+            if (watching_ports && mach) {
+                {
+                    std::lock_guard lock(queue->gate);
+                    if (queue->wake_epoch != wake_epoch) continue;
+                }
+                mach->wait(epoch, wait_limit);
+            } else {
+                const auto until = now_tp + wait_limit;
                 std::unique_lock lock(queue->gate);
                 queue->changed.wait_until(lock, until, [&] { return queue->wake_epoch != wake_epoch; });
             }

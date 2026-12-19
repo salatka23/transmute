@@ -285,7 +285,11 @@ void MachIpc::transmit(std::shared_ptr<Message> message, const std::shared_ptr<P
     Key key;
     {
         Lock lock(mutex_);
-        while (destination->migrating && !forced && destination->active) changed_.wait(lock);
+        while (destination->migrating && !forced && destination->active) {
+            ++migrating_waiters_;
+            changed_.wait(lock);
+            --migrating_waiters_;
+        }
         host = destination->host;
         key = destination->key;
         if (!destination->active || !host) {
