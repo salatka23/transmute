@@ -423,9 +423,13 @@ public:
     void reset();
 
 private:
+    static constexpr std::uint64_t kLineBytes = 128;
     mutable std::uint64_t page_{~std::uint64_t{0}};
     mutable bool page_ok_{};
     mutable std::uint64_t code_lo_{}, code_hi_{};   // guest code range of the last read
+    mutable std::uint64_t line_base_{~std::uint64_t{0}};
+    mutable std::uint32_t line_len_{0};
+    mutable std::uint32_t line_words_[kLineBytes / 4]{};
     mutable std::uint64_t data_page_{~std::uint64_t{0}};   // read_data's last page and verdict
     mutable bool data_page_ok_{};
     mutable std::uint64_t empty_entry_page_{~std::uint64_t{0}};   // last page confirmed empty of map entries

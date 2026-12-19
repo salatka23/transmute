@@ -59,10 +59,20 @@ void RegionEmitter::compute_tier2() {
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
     const auto& insts = plan_.insts;
 
+    if (!plan_.has_back_edges) {
+        // Acyclic regions have no loops, loop headers, or pin-lending ranges.
+        s_.depth.assign(static_cast<std::size_t>(n), 0);
+        s_.no_check.clear();
+        s_.lent.clear();
+        compute_liveness();
+        return;
+    }
+
     // Loop depth: layout ranges [header, last back-edge source] (s_.loop_end).
     s_.depth.assign(static_cast<std::size_t>(n), 0);
     {
-        std::vector<std::int32_t> delta(static_cast<std::size_t>(n) + 1, 0);
+        thread_local std::vector<std::int32_t> delta;
+        delta.assign(static_cast<std::size_t>(n) + 1, 0);
         for (std::int32_t h = 0; h < n; ++h)
             if (const auto e = s_.loop_end[static_cast<std::size_t>(h)]; e >= 0) {
                 ++delta[static_cast<std::size_t>(h)];
@@ -88,7 +98,8 @@ void RegionEmitter::compute_tier2() {
     if (plan_.t2_checks && options_.interrupt_checks && !plan_.count_loops) {
         // Decide bounded loops first. A removed inner check cannot cover
         // another (possibly unbounded) cycle through the outer header.
-        std::vector<std::uint8_t> incoming;
+        thread_local std::vector<std::uint8_t> incoming;
+        incoming.clear();
 
         // Provably bounded shift-until-zero single-block loops (e.g. Cycles Sobol
         // `lzcnt; add; ldr; eor; lslv; adds r, r, r; b.ne` — guaranteed <= 64
@@ -179,8 +190,10 @@ void RegionEmitter::compute_tier2() {
             if (ok && dir != 0 && strict) s_.no_check[static_cast<std::size_t>(h)] = 1;
         }
 
-        std::vector<std::uint32_t> seen(static_cast<std::size_t>(n), 0);
-        std::vector<std::int32_t> stack;
+        thread_local std::vector<std::uint32_t> seen;
+        thread_local std::vector<std::int32_t> stack;
+        seen.assign(static_cast<std::size_t>(n), 0);
+        stack.clear();
         std::uint32_t stamp = 0;
         unsigned budget = 4u << 20;   // bounds the analysis on huge regions (successor visits)
         for (std::int32_t h = n - 1; h >= 0 && budget != 0; --h) {
@@ -218,16 +231,20 @@ void RegionEmitter::compute_tier2() {
     // Pin lending (see "pin lending" below): innermost loops first, ranges
     // that do not overlap; no switch dispatch in the region (its multiway
     // edges have no stubs to lend or return pins).
-    s_.lent.assign(static_cast<std::size_t>(n), 0);
-    if (plan_.t2_lend && plan_.tables.empty() && (plan_.pinned | plan_.vpinned) != 0) {
+    if (!plan_.t2_lend || !plan_.tables.empty() || (plan_.pinned | plan_.vpinned) == 0) {
+        s_.lent.clear();
+    } else {
+        s_.lent.assign(static_cast<std::size_t>(n), 0);
         struct Loop {
             std::int32_t h, e;
         };
-        std::vector<Loop> loops;
+        thread_local std::vector<Loop> loops;
+        loops.clear();
         for (std::int32_t h = 0; h < n; ++h)
             if (const auto e = s_.loop_end[static_cast<std::size_t>(h)]; e >= 0) loops.push_back({h, e});
         std::stable_sort(loops.begin(), loops.end(), [](const Loop& a, const Loop& b) { return a.e - a.h < b.e - b.h; });
-        std::vector<std::uint8_t> chosen(static_cast<std::size_t>(n), 0);
+        thread_local std::vector<std::uint8_t> chosen;
+        chosen.assign(static_cast<std::size_t>(n), 0);
         const auto free_g = static_cast<unsigned>(std::popcount(0x0f07u & ~plan_.pin_hosts));
         const auto free_v = static_cast<unsigned>(std::popcount(0xffffu & ~plan_.vpin_hosts));
         for (const auto& l : loops) {
@@ -292,14 +309,14 @@ void RegionEmitter::compute_liveness() {
     auto* rlive_in = s_.rlive_in.data();
     auto* olive_in = s_.olive_in.data();
     auto* olive_out = s_.olive_out.data();
-    const auto* no_check = s_.no_check.data();
+    const auto* no_check = s_.no_check.empty() ? nullptr : s_.no_check.data();
     const auto compute_obs = [&](std::int32_t i, const PlanInst& pi) -> bool {
         // Observation points: a fault (the state before the instruction),
         // unknown family usage, an interrupt check at the block start, an
         // ADD/SUB or UBFIZ/LSL whose result an adjacent access may fold
         // (a fault there reports the producer's pc with the state before it).
         if (pi.may_fault || pi.conservative_writes || pi.flow == Flow::interpret ||
-            (pi.loop_header && options_.interrupt_checks && !no_check[i]))
+            (pi.loop_header && options_.interrupt_checks && (!no_check || !no_check[i])))
             return true;
         if (i + 1 < n && !insts[i + 1].leader) {
             if (is_add_sub(pi.inst.kind) && insts[i + 1].may_fault) return true;

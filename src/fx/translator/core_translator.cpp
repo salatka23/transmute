@@ -274,9 +274,12 @@ void translate_region(std::uint64_t guest_pc, const CodeSource& code, const Tran
         core::build_plan(guest_pc, code, options, overrides, plan);
         reset_region(region);
         try {
-            if (plan.optimize && plan.t2_alloc) {
+            if (plan.optimize && plan.t2_alloc && plan.has_back_edges) {
                 // Tier 2: pass 1 records the register cache at every edge,
                 // pass 2 emits with entry states chosen from all of them.
+                // Acyclic regions have no loop headers, back edges, or in-loop
+                // merges, so build_presets() is always empty and single-pass
+                // emission produces identical code in half the time.
                 {
                     core::RegionEmitter first(plan, options, region);
                     first.set_alloc_pass(1);

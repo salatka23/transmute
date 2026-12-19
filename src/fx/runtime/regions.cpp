@@ -33,6 +33,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <optional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1102,7 +1103,18 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     if (!is_guest_code(pc)) return nullptr;                                 // unregistered meanwhile
     if (!source && g.epoch.load(std::memory_order_acquire) != epoch) return nullptr;
     const bool newly_protected = protect_pages(*region);
-    if (source && !verify_reads(*source)) return nullptr;                   // modified meanwhile: retry
+    bool immutable_clean = source && !newly_protected && epoch != 0 &&
+                           g.epoch.load(std::memory_order_acquire) == epoch &&
+                           !in_non_image_code_memory(pc);
+    if (immutable_clean) {
+        for (const auto& [rb, re] : region->guest_ranges) {
+            if (in_non_image_code_memory(rb) || (re > rb && in_non_image_code_memory(re - 1))) {
+                immutable_clean = false;
+                break;
+            }
+        }
+    }
+    if (source && !immutable_clean && !verify_reads(*source)) return nullptr;   // modified meanwhile: retry
     if (source && in_non_image_code_memory(pc) && !page_explicit_flush(pc & ~(kPage - 1)))
         region->guest_hash = guest_bytes_hash(*region);
     if (!source && newly_protected) {
@@ -1447,12 +1459,14 @@ void apply_reusable_drops() {
 }
 
 void keep_reusable(std::uint64_t pc, TranslatedRegion& region, LiveCodeSource& source,
-                   std::unordered_map<std::uint64_t, Reusable>& drop_reusable,
-                   std::map<std::uint64_t, std::vector<std::uint64_t>>& drop_index) {
+                   std::optional<std::unordered_map<std::uint64_t, Reusable>>& drop_reusable,
+                   std::optional<std::map<std::uint64_t, std::vector<std::uint64_t>>>& drop_index) {
     const std::size_t bytes = region.code.size() + source.reads().size() * 16 + 256;
     if (g_reusable_bytes + bytes > kReusableLimit) {
-        drop_reusable.swap(g_reusable);
-        drop_index.swap(g_reusable_by_page);
+        drop_reusable.emplace();
+        drop_index.emplace();
+        drop_reusable->swap(g_reusable);
+        drop_index->swap(g_reusable_by_page);
         g_reusable_bytes = 0;
     }
     auto& kept = g_reusable[pc];
@@ -1623,6 +1637,7 @@ const void* translate_and_install(std::uint64_t pc) {
         if (copy && attempt == 0)
             if (const void* host = install_from_copy_source(pc, copy_delta, source, false)) return host;
         source.reset();
+        const auto start_epoch = g.epoch.load(std::memory_order_acquire);
         std::uint32_t word;
         if (!source.read(pc, word)) return nullptr;
         try {
@@ -1643,13 +1658,13 @@ const void* translate_and_install(std::uint64_t pc) {
         const void* installed;
         {
             TickScope t{g_counters.install_ticks};
-            installed = install(region, pc, 0, &source);
+            installed = install(region, pc, start_epoch, &source);
         }
         if (installed) {
             if (cache) store_translation(region, copy, copy_delta);
             if (registered) {
-                std::unordered_map<std::uint64_t, Reusable> drop_reusable;
-                std::map<std::uint64_t, std::vector<std::uint64_t>> drop_index;
+                std::optional<std::unordered_map<std::uint64_t, Reusable>> drop_reusable;
+                std::optional<std::map<std::uint64_t, std::vector<std::uint64_t>>> drop_index;
                 {
                     std::lock_guard reusable(g.translate);
                     keep_reusable(pc, region, source, drop_reusable, drop_index);
@@ -1736,6 +1751,7 @@ void tier_up(std::uint64_t pc) {
         thread_local LiveCodeSource source;
         source.reset();
         source.host_entries_only = true;
+        const auto start_epoch = g.epoch.load(std::memory_order_acquire);
         thread_local TranslatedRegion region;
         try {
             TickScope t{g_counters.jit_ticks};
@@ -1754,7 +1770,7 @@ void tier_up(std::uint64_t pc) {
         count(g_counters.tier_up_instructions, region.stats.guest_instructions);
         {
             TickScope t{g_counters.install_ticks};
-            install(region, pc, 0, &source);
+            install(region, pc, start_epoch, &source);
         }
         if (!pending()) {
             count(g_counters.tier_ups);

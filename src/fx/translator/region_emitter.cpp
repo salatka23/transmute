@@ -869,6 +869,7 @@ void RegionEmitter::compute_pin_need() {
             unloaded_any |= cand & ~s_.pin_need_in[static_cast<std::size_t>(e.index)];
     }
     pin_unloaded_any_ = unloaded_any;
+    s_.pin_unloaded_any = unloaded_any;
 }
 
 // A local self-call and a verified return already carry x0 in its pin.
@@ -2358,7 +2359,8 @@ void RegionEmitter::start_block(std::int32_t index) {
     }
     flags_ = pi.inherit_flags ? inherited_[index] : FlagsState::ctx;
     // Tier 2: a header whose cycles all pass another checked header needs no check.
-    if (pi.loop_header && options_.interrupt_checks && !s_.no_check[static_cast<std::size_t>(index)]) {
+    if (pi.loop_header && options_.interrupt_checks &&
+        (s_.no_check.empty() || !s_.no_check[static_cast<std::size_t>(index)])) {
         a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
         const std::uint64_t dirty = (pi.dirty_in & plan_.pinned) |
                                     (static_cast<std::uint64_t>(pi.vdirty_in & plan_.vpinned) << 32);
@@ -2720,53 +2722,59 @@ void RegionEmitter::run() {
     inherited_.assign(static_cast<std::size_t>(n), FlagsState::ctx);
     s_.cache_slot.assign(static_cast<std::size_t>(n), -1);
     s_.cache_snaps.clear();
-    s_.loop_end.assign(static_cast<std::size_t>(n), -1);
-    for (std::int32_t h = 0; h < n; ++h) s_.loop_end[static_cast<std::size_t>(h)] = plan_.insts[static_cast<std::size_t>(h)].loop_end;
-    // Flags read before written inside the region (backward, to a fixed
-    // point): the plan's liveness without the exits.
-    s_.flags_read.assign(static_cast<std::size_t>(n), 0);
-    {
-        const auto* insts = plan_.insts.data();
-        auto* fread = s_.flags_read.data();
-        const bool back_edges = plan_.has_back_edges;
-        for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
-            bool changed = false;
-            for (std::int32_t i = pass_start; i >= 0; --i) {
-                const auto& pi = insts[i];
-                bool out = false;
-                if (pi.flow == Flow::normal) {
-                    out = pi.fall >= 0 && fread[pi.fall] != 0;
-                } else if (pi.flow == Flow::jump) {
-                    out = pi.taken >= 0 && fread[pi.taken] != 0;
-                } else if (pi.flow == Flow::cond) {
-                    out = (pi.fall >= 0 && fread[pi.fall] != 0) || (pi.taken >= 0 && fread[pi.taken] != 0);
-                } else if (pi.table >= 0) {
-                    const auto& t = plan_.tables[static_cast<std::size_t>(pi.table)];
-                    for (std::uint32_t k = 0; k < t.count && !out; ++k)
-                        if (const auto s = plan_.table_targets[t.first + k]; s >= 0) out = fread[s] != 0;
-                } else {
-                    out = (pi.taken >= 0 && fread[pi.taken] != 0) || (pi.fall >= 0 && fread[pi.fall] != 0);
+    const bool reuse_pass1 =
+        alloc_pass_ == 2 && s_.pass1_plan == &plan_ && s_.pass1_inst_count == n && s_.pass1_start == plan_.start;
+    if (!reuse_pass1) {
+        s_.loop_end.assign(static_cast<std::size_t>(n), -1);
+        for (std::int32_t h = 0; h < n; ++h)
+            s_.loop_end[static_cast<std::size_t>(h)] = plan_.insts[static_cast<std::size_t>(h)].loop_end;
+        // Flags read before written inside the region (backward, to a fixed
+        // point): the plan's liveness without the exits.
+        s_.flags_read.assign(static_cast<std::size_t>(n), 0);
+        {
+            const auto* insts = plan_.insts.data();
+            auto* fread = s_.flags_read.data();
+            const bool back_edges = plan_.has_back_edges;
+            for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
+                bool changed = false;
+                for (std::int32_t i = pass_start; i >= 0; --i) {
+                    const auto& pi = insts[i];
+                    bool out = false;
+                    if (pi.flow == Flow::normal) {
+                        out = pi.fall >= 0 && fread[pi.fall] != 0;
+                    } else if (pi.flow == Flow::jump) {
+                        out = pi.taken >= 0 && fread[pi.taken] != 0;
+                    } else if (pi.flow == Flow::cond) {
+                        out = (pi.fall >= 0 && fread[pi.fall] != 0) || (pi.taken >= 0 && fread[pi.taken] != 0);
+                    } else if (pi.table >= 0) {
+                        const auto& t = plan_.tables[static_cast<std::size_t>(pi.table)];
+                        for (std::uint32_t k = 0; k < t.count && !out; ++k)
+                            if (const auto s = plan_.table_targets[t.first + k]; s >= 0) out = fread[s] != 0;
+                    } else {
+                        out = (pi.taken >= 0 && fread[pi.taken] != 0) || (pi.fall >= 0 && fread[pi.fall] != 0);
+                    }
+                    const std::uint8_t in = pi.reads_flags || (out && !pi.writes_flags);
+                    if (in != fread[i]) {
+                        fread[i] = in;
+                        changed = true;
+                    }
                 }
-                const std::uint8_t in = pi.reads_flags || (out && !pi.writes_flags);
-                if (in != fread[i]) {
-                    fread[i] = in;
-                    changed = true;
-                }
+                if (!changed || !back_edges) break;
+                if (pass == 0) pass_start = plan_.max_back_source;
             }
-            if (!changed || !back_edges) break;
-            if (pass == 0) pass_start = plan_.max_back_source;
+        }
+        // Innermost loop (layout range [header, last back-edge source]) of each instruction.
+        s_.loop_of.assign(static_cast<std::size_t>(n), -1);
+        if (plan_.has_back_edges) {
+            for (std::int32_t h = 0; h < n; ++h)
+                for (std::int32_t i = h; i <= s_.loop_end[static_cast<std::size_t>(h)]; ++i)
+                    s_.loop_of[static_cast<std::size_t>(i)] = h;
         }
     }
-    // Innermost loop (layout range [header, last back-edge source]) of each instruction.
-    s_.loop_of.assign(static_cast<std::size_t>(n), -1);
     s_.loop_slot.assign(static_cast<std::size_t>(n), -1);
     s_.loops.clear();
     s_.pend.clear();
     s_.pend_head.assign(static_cast<std::size_t>(n), -1);
-    if (plan_.has_back_edges) {
-        for (std::int32_t h = 0; h < n; ++h)
-            for (std::int32_t i = h; i <= s_.loop_end[static_cast<std::size_t>(h)]; ++i) s_.loop_of[static_cast<std::size_t>(i)] = h;
-    }
     last_dm_valid_ = false;
     labels_.assign(static_cast<std::size_t>(n), Label{});
     entry_labels_.clear();
@@ -2811,12 +2819,18 @@ void RegionEmitter::run() {
     locked_begin_ = locked_end_ = -1;
     s_.edge_recs.clear();
     set_lent(0);
-    if (plan_.optimize) {
-        compute_tier2();
-    } else {
-        s_.no_check.assign(static_cast<std::size_t>(n), 0);
-        s_.lent.clear();
-        if (dead_on_) compute_liveness();
+    fault_flush_ = plan_.wb_fault_flush;
+    fault_maps_ = write_back_ && plan_.fault_maps;
+    const bool reuse_tier2 = reuse_pass1 && s_.pass1_dead_on == dead_on_ &&
+                             s_.pass1_fault_maps == fault_maps_ && s_.pass1_fault_flush == fault_flush_;
+    if (!reuse_tier2) {
+        if (plan_.optimize) {
+            compute_tier2();
+        } else {
+            s_.no_check.clear();
+            s_.lent.clear();
+            if (dead_on_) compute_liveness();
+        }
     }
     if (alloc_pass_ == 2) {
         carry_clean_ = false;
@@ -2826,9 +2840,11 @@ void RegionEmitter::run() {
                 s_.cache_snaps.push_back(s_.presets[static_cast<std::size_t>(p)]);
             }
     }
-    fault_flush_ = plan_.wb_fault_flush;
-    fault_maps_ = write_back_ && plan_.fault_maps;
-    compute_pin_need();
+    if (reuse_tier2) {
+        pin_unloaded_any_ = s_.pin_unloaded_any;
+    } else {
+        compute_pin_need();
+    }
     out_.fault_maps.clear();
     out_.fault_map_regs.clear();
     reset_cache(gc_);
@@ -2912,6 +2928,19 @@ void RegionEmitter::run() {
     for (const auto& c : s_.fact_checks)
         if ((c.kind == 3 ? s_.derived[c.flag].handed_out : s_.fact_flags[c.flag].handed_out) && (!c.emitted || facts_helper_))
             throw RetryTranslation{plan_.start, false, RetryTranslation::Resource::facts};
+    // Pass 1 only feeds build_presets() and vzero_solve() for Pass 2; its
+    // assembled bytes, stubs, tables, and region metadata are immediately
+    // discarded by core_translator. Skip cold emission, finalization, and copy.
+    if (alloc_pass_ == 1) {
+        neon_end_region(a_);
+        s_.pass1_plan = &plan_;
+        s_.pass1_inst_count = n;
+        s_.pass1_start = plan_.start;
+        s_.pass1_dead_on = dead_on_;
+        s_.pass1_fault_maps = fault_maps_;
+        s_.pass1_fault_flush = fault_flush_;
+        return;
+    }
     cur_ = nullptr;
     written_ = 0;
     vwritten_ = 0;

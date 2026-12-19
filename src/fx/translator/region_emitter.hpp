@@ -902,6 +902,14 @@ private:
         // Cross-fault & CFG dead-at-entry pin elimination (compute_pin_need):
         // non-global, non-lent pins needed in host registers at each instruction.
         std::vector<std::uint64_t> pin_need_in;
+        std::uint64_t pin_unloaded_any{};
+        // Pass-1 -> Pass-2 analysis reuse identity (for the same Plan).
+        const Plan* pass1_plan{};
+        std::int32_t pass1_inst_count{};
+        std::uint64_t pass1_start{};
+        bool pass1_dead_on{};
+        bool pass1_fault_maps{};
+        bool pass1_fault_flush{};
     };
     // ---- cross-block register cache --------------------------------------------
     // Every leader has an entry state (s_.cache_slot -> s_.cache_snaps): the

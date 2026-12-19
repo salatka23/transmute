@@ -254,6 +254,8 @@ void LiveCodeSource::reset() {
     data_page_ok_ = false;
     empty_entry_page_ = ~std::uint64_t{0};
     code_lo_ = code_hi_ = 0;
+    line_base_ = ~std::uint64_t{0};
+    line_len_ = 0;
     reads_.clear();
     if (reads_.capacity() < 256) reads_.reserve(256);
     host_entries_only = false;
@@ -261,6 +263,12 @@ void LiveCodeSource::reset() {
 
 bool LiveCodeSource::read(std::uint64_t address, std::uint32_t& word) const {
     if ((address & 3) != 0) return false;
+    const auto off = address - line_base_;
+    if (off < line_len_) {
+        word = line_words_[off >> 2];
+        reads_.emplace_back(address, word);
+        return true;
+    }
     // is_guest_code, decided once per guest code range.
     if (address - code_lo_ >= code_hi_ - code_lo_ && !guest_code_range(address, code_lo_, code_hi_)) {
         code_lo_ = code_hi_ = 0;
@@ -270,13 +278,27 @@ bool LiveCodeSource::read(std::uint64_t address, std::uint32_t& word) const {
     if (page != page_) {
         page_ = page;
         // Executable sections of mapped guest images are committed and never
-        // guard pages; skip the (slow) query there. safe_read32 still guards
-        // the read itself.
+        // guard pages; skip the (slow) query there. try_copy/safe_read32 still
+        // guard the read itself.
         const auto* module = find_guest_module(page);
         page_ok_ = (module && page >= module->text_begin && page < module->text_end) ||
                    readable_page_cached(page);
     }
-    if (!page_ok_ || !safe_read32(address, word)) return false;
+    if (!page_ok_) return false;
+    const auto aligned = address & ~(kLineBytes - 1);
+    const auto line_start = aligned > code_lo_ ? aligned : code_lo_;
+    const auto cap_end = (aligned + kLineBytes) < (page + 0x1000) ? (aligned + kLineBytes) : (page + 0x1000);
+    const auto line_end = cap_end < code_hi_ ? cap_end : code_hi_;
+    const auto len = line_end > line_start ? static_cast<std::uint32_t>(line_end - line_start) : 0u;
+    if (len >= 4 && len <= kLineBytes &&
+        host::try_copy(line_words_, reinterpret_cast<const void*>(line_start), len)) {
+        line_base_ = line_start;
+        line_len_ = len;
+        word = line_words_[(address - line_start) >> 2];
+        reads_.emplace_back(address, word);
+        return true;
+    }
+    if (!safe_read32(address, word)) return false;
     reads_.emplace_back(address, word);
     return true;
 }

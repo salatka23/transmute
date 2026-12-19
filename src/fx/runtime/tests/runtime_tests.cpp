@@ -161,6 +161,17 @@ FX_TEST(pdata_function_bounds_packed_and_xdata) {
     FX_CHECK(source.read(module.base + 0x800, word));
     FX_CHECK_EQ(word, 0x20u | (1u << 20));
     FX_CHECK(!source.read(module.base + 0x1000, word));   // outside text
+    // Exercise LiveCodeSource 128-byte line cache across a line boundary and reset().
+    auto* line_words = reinterpret_cast<std::uint32_t*>(image.data());
+    line_words[0x7c / 4] = 0x11223344u;
+    line_words[0x80 / 4] = 0x55667788u;
+    source.reset();
+    FX_CHECK(source.read(module.base + 0x7c, word) && word == 0x11223344u);
+    FX_CHECK(source.read(module.base + 0x80, word) && word == 0x55667788u);
+    FX_CHECK_EQ(source.reads().size(), 2u);
+    line_words[0x80 / 4] = 0xaabbccddu;
+    source.reset();
+    FX_CHECK(source.read(module.base + 0x80, word) && word == 0xaabbccddu);
     set_fake_module(nullptr);
 }
 
