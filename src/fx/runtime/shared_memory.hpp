@@ -21,6 +21,10 @@ extern std::atomic<bool> g_shared_aliases;
 // ranges (e.g., V8 MAP_JIT code) when data buffers are aliased elsewhere.
 bool shared_memory_has_alias(std::uint64_t begin, std::uint64_t end) noexcept;
 
+// Number of retired alias-range snapshots currently awaiting reader drain
+// (diagnostic / test hook).
+std::size_t shared_memory_retired_alias_sets() noexcept;
+
 // The other guest addresses (4 KiB pages) that map the same page as `page`.
 // Appends to `out`; nothing for unshared pages. Callable under the region
 // map lock (the shared-memory lock nests inside it).

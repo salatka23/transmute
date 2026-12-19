@@ -4,6 +4,7 @@
 // file section views, shared and copy-on-write.
 
 #include "fx/host/vm.hpp"
+#include "fx/runtime/shared_memory.hpp"
 #include "fx/runtime/tests/test_support.hpp"
 #include "fx/testing/test.hpp"
 
@@ -323,4 +324,68 @@ FX_TEST(shared_memory_guest_space_alias_smc) {
     unmap_shared_guest_memory(code, 0x4000);
     FX_CHECK(release_guest_space(space, 0x40000));
     set_mini_translator(false);
+}
+
+// Multi-granule non-overlapping mappings of one section (e.g., Mach VM
+// map_section_guest_pages / map_shared_guest_memory) are not aliases: they
+// must not flip g_shared_aliases or allocate alias snapshots. True aliases
+// created via alias_guest_memory publish only the overlapping views, clear
+// cleanly on unmap/partial-unmap, and reclaim retired alias snapshots.
+FX_TEST(shared_memory_alias_tracking_and_reclamation) {
+    rt::ensure_initialized();
+    const std::uint64_t base = free_range(0x80000);
+    const std::uint64_t a = base;
+    const std::uint64_t b = base + 0x40000;
+
+    // 1. Multi-granule non-overlapping map_shared_guest_memory (8 x 16 KiB views).
+    map_shared_guest_memory(a, 0x20000, 0x4000, PAGE_READWRITE);
+    FX_CHECK(!rt::g_shared_aliases.load(std::memory_order_acquire));
+    FX_CHECK(!rt::shared_memory_has_alias(a, a + 0x20000));
+
+    // 2. Multi-granule non-overlapping map_section_guest_pages (8 x 16 KiB views).
+    const HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 0x20000, nullptr);
+    FX_REQUIRE(sec != nullptr);
+    map_section_guest_pages(b, 0x20000, sec, 0, 0x4000, true, PAGE_READWRITE);
+    CloseHandle(sec);
+    FX_CHECK(!rt::g_shared_aliases.load(std::memory_order_acquire));
+    FX_CHECK(!rt::shared_memory_has_alias(b, b + 0x20000));
+    unmap_shared_guest_memory(b, 0x20000);
+
+    // 3. Aliasing one 16 KiB piece of `a` marks only the overlapping source &
+    //    destination views, not the non-overlapping sibling views of `a`.
+    alias_guest_memory(b, a + 0x4000, 0x4000, PAGE_READWRITE);
+    FX_CHECK(rt::g_shared_aliases.load(std::memory_order_acquire));
+    FX_CHECK(!rt::shared_memory_has_alias(a, a + 0x4000));
+    FX_CHECK(rt::shared_memory_has_alias(a + 0x4000, a + 0x8000));
+    FX_CHECK(!rt::shared_memory_has_alias(a + 0x8000, a + 0x20000));
+    FX_CHECK(rt::shared_memory_has_alias(b, b + 0x4000));
+
+    // Unmapping the alias clears alias tracking back to false.
+    unmap_shared_guest_memory(b, 0x4000);
+    FX_CHECK(!rt::g_shared_aliases.load(std::memory_order_acquire));
+    FX_CHECK(!rt::shared_memory_has_alias(a, a + 0x20000));
+    unmap_shared_guest_memory(a, 0x20000);
+
+    // 4. Partial unmap removing the aliased half of a single view clears aliasing.
+    map_shared_guest_memory(a, 0x8000, 0, PAGE_READWRITE);
+    alias_guest_memory(b, a, 0x4000, PAGE_READWRITE);
+    FX_CHECK(rt::shared_memory_has_alias(a, a + 0x8000));
+    FX_CHECK(rt::shared_memory_has_alias(b, b + 0x4000));
+    unmap_shared_guest_range(a, 0x4000);
+    FX_CHECK(!rt::g_shared_aliases.load(std::memory_order_acquire));
+    FX_CHECK(!rt::shared_memory_has_alias(a, a + 0x8000));
+    FX_CHECK(!rt::shared_memory_has_alias(b, b + 0x4000));
+    unmap_shared_guest_memory(a + 0x4000, 0x4000);
+    unmap_shared_guest_memory(b, 0x4000);
+
+    // 5. Repeated alias create/unmap cycles reclaim retired snapshots cleanly.
+    map_shared_guest_memory(a, 0x4000, 0, PAGE_READWRITE);
+    for (int i = 0; i < 200; ++i) {
+        alias_guest_memory(b, a, 0x4000, PAGE_READWRITE);
+        FX_CHECK(rt::shared_memory_has_alias(b, b + 0x4000));
+        unmap_shared_guest_memory(b, 0x4000);
+    }
+    FX_CHECK(!rt::g_shared_aliases.load(std::memory_order_acquire));
+    FX_CHECK_EQ(rt::shared_memory_retired_alias_sets(), 0u);
+    unmap_shared_guest_memory(a, 0x4000);
 }
