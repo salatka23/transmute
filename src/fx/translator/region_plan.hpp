@@ -197,6 +197,12 @@ struct Plan {
     unsigned loop_alignment{16};      // bytes (align32: 32)
     unsigned interpret_count{};
     unsigned blocks{};
+    // Back-edge summary from build_plan: when !has_back_edges, every CFG edge
+    // moves forward in layout order so single-pass backward/forward dataflow
+    // analyses (liveness, pin_need, flags_read) converge in one pass.
+    bool has_back_edges{};
+    std::int32_t min_back_target{};
+    std::int32_t max_back_source{};
     // TranslateOptions::lazy formation stopped early (an unfollowed call
     // continuation or the first-tier budget): the region is tier 0.
     bool truncated{};

@@ -744,11 +744,12 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
         std::uint64_t batch_max = 0;
         for (const auto& range : batch_code)
             if (range.second > batch_max) batch_max = range.second;
+        const std::uint64_t batch_span = batch_max - batch_min;
         const bool single = batch_code.size() == 1;
         for_each_context([&](GuestContext& ctx) {
             for (auto& entry : ctx.rsb) {
                 const auto host = reinterpret_cast<std::uint64_t>(entry.host_entry);
-                if (host < batch_min || host >= batch_max || entry.host_entry == redispatch) continue;
+                if (host - batch_min >= batch_span) continue;
                 if (single) {
                     entry.host_entry = redispatch;
                     continue;
@@ -1131,14 +1132,33 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     if (!replaced.empty()) {
         // RSB entries that would return into a replaced entry return into its
         // replacement (both are valid; this keeps the old code cold).
+        std::uint64_t min_host = UINT64_MAX, max_host = 0;
+        std::uint64_t min_pc = UINT64_MAX, max_pc = 0;
+        for (const auto& rp : replaced) {
+            const auto h = reinterpret_cast<std::uint64_t>(rp.old_host);
+            if (h < min_host) min_host = h;
+            if (h > max_host) max_host = h;
+            if (rp.pc < min_pc) min_pc = rp.pc;
+            if (rp.pc > max_pc) max_pc = rp.pc;
+        }
+        const std::uint64_t host_span = max_host - min_host;
+        const std::uint64_t pc_span = max_pc - min_pc;
         for_each_context([&](GuestContext& ctx) {
-            for (auto& slot : ctx.rsb)
+            for (auto& slot : ctx.rsb) {
+                const auto h = reinterpret_cast<std::uint64_t>(slot.host_entry);
+                if (h - min_host > host_span) continue;
                 for (const auto& rp : replaced)
-                    if (slot.guest_return == rp.pc && slot.host_entry == rp.old_host) slot.host_entry = rp.host;
+                    if (slot.guest_return == rp.pc && slot.host_entry == rp.old_host) {
+                        slot.host_entry = rp.host;
+                        break;
+                    }
+            }
             if (ctx.hw_rsb_free < kHwRsbEntries)
-                for (auto& gpc : ctx.hw_rsb_guest)
+                for (auto& gpc : ctx.hw_rsb_guest) {
+                    if (gpc - min_pc > pc_span) continue;
                     for (const auto& rp : replaced)
-                        if (gpc == rp.pc) gpc = 1;
+                        if (gpc == rp.pc) { gpc = 1; break; }
+                }
         });
         count(g_counters.tier_replaced_entries, replaced.size());
     }
@@ -1289,8 +1309,19 @@ std::mutex g_reusable_drops_mutex;
 std::vector<std::pair<std::uint64_t, std::uint64_t>> g_reusable_drops;
 bool g_reusable_drop_all = false;
 std::atomic<bool> g_reusable_drops_pending{false};
+// Lock-free summary of g_reusable so unrelated data-buffer unmaps/aliases do
+// not enqueue drops and trigger linear scans of g_reusable on translate.
+std::atomic<std::size_t> g_reusable_count{0};
+std::atomic<std::uint64_t> g_reusable_min{UINT64_MAX};
+std::atomic<std::uint64_t> g_reusable_max{0};
 
 void drop_reusable(std::uint64_t begin, std::uint64_t end, bool all = false) {
+    if (!all) {
+        if (g_reusable_count.load(std::memory_order_acquire) == 0) return;
+        if (end <= g_reusable_min.load(std::memory_order_relaxed) ||
+            begin >= g_reusable_max.load(std::memory_order_relaxed))
+            return;
+    }
     std::lock_guard lock(g_reusable_drops_mutex);
     if (all || g_reusable_drops.size() >= 64) g_reusable_drop_all = true;
     else g_reusable_drops.emplace_back(begin, end);
@@ -1311,6 +1342,7 @@ void apply_reusable_drops() {
     if (all) {
         g_reusable.clear();
         g_reusable_bytes = 0;
+        g_reusable_count.store(0, std::memory_order_release);
         return;
     }
     for (auto it = g_reusable.begin(); it != g_reusable.end();) {
@@ -1321,6 +1353,7 @@ void apply_reusable_drops() {
         g_reusable_bytes -= std::min(g_reusable_bytes, it->second.region.code.size() + it->second.reads.size() * 16 + 256);
         it = g_reusable.erase(it);
     }
+    g_reusable_count.store(g_reusable.size(), std::memory_order_release);
 }
 
 void keep_reusable(std::uint64_t pc, const TranslatedRegion& region, const LiveCodeSource& source) {
@@ -1334,6 +1367,11 @@ void keep_reusable(std::uint64_t pc, const TranslatedRegion& region, const LiveC
     kept.region = region;
     kept.reads = source.reads();
     g_reusable_bytes += bytes;
+    for (const auto& [rb, re] : region.guest_ranges) {
+        if (rb < g_reusable_min.load(std::memory_order_relaxed)) g_reusable_min.store(rb, std::memory_order_relaxed);
+        if (re > g_reusable_max.load(std::memory_order_relaxed)) g_reusable_max.store(re, std::memory_order_relaxed);
+    }
+    g_reusable_count.store(g_reusable.size(), std::memory_order_release);
 }
 } // namespace
 

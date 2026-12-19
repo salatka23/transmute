@@ -825,6 +825,8 @@ bool target_flags_dead(const CodeSource& code, std::uint64_t target_pc, Plan& pl
     unsigned budget = kFlagScan;
     unsigned splits = 0;
     unsigned hops = 0;
+    std::uint64_t cached_img_page = ~std::uint64_t{0};
+    bool cached_img_ok = false;
     auto dfs = [&](auto&& self, std::uint64_t start_pc, unsigned depth) -> bool {
         if (depth > kMaxWork) return false;
         std::uint64_t seg_start = start_pc;
@@ -836,7 +838,13 @@ bool target_flags_dead(const CodeSource& code, std::uint64_t target_pc, Plan& pl
             return ok;
         };
         while (true) {
-            if ((pc & 3) != 0 || !code.image_code(pc)) return finish(false);
+            if ((pc & 3) != 0) return finish(false);
+            const std::uint64_t page = pc & ~std::uint64_t{0xfff};
+            if (page != cached_img_page) {
+                cached_img_page = page;
+                cached_img_ok = code.image_code(pc);
+            }
+            if (!cached_img_ok) return finish(false);
             if (const int idx = find_seen(pc); idx >= 0) {
                 if (state[idx] == 2) {
                     return finish(add_seg(seg_start, pc));
@@ -1471,7 +1479,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                                             m.need_zext32, m.table_reg, m.table, m.bound_pc});
                     if (overrides.table_exits) break;   // every entry a linkable direct exit (cases are own regions)
                     std::uint64_t lo_case = ~0ULL, hi_case = 0;
-                    std::vector<std::uint64_t> uniq_cases;
+                    thread_local std::vector<std::uint64_t> uniq_cases;
+                    uniq_cases.clear();
                     uniq_cases.reserve(m.count);
                     for (unsigned k = 0; k < m.count; ++k) {
                         const auto t = found_pcs[first + k];
@@ -1758,7 +1767,16 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     }
     if (n > 0) plan.insts[0].leader = true;
     const bool back_edges = !backward.empty();   // dataflow needs iteration only with back edges
-    if (back_edges) mark_loop_headers(plan, backward);
+    plan.has_back_edges = back_edges;
+    plan.min_back_target = n;
+    plan.max_back_source = -1;
+    if (back_edges) {
+        for (const auto& [from, to] : backward) {
+            if (to < plan.min_back_target) plan.min_back_target = to;
+            if (from > plan.max_back_source) plan.max_back_source = from;
+        }
+        mark_loop_headers(plan, backward);
+    }
     for (std::int32_t i = 0; i < n; ++i) {
         auto& pi = plan.insts[i];
         // A block whose only predecessor precedes it in layout inherits the
@@ -1839,7 +1857,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     // exact flags. Each target is asked once (the loop revisits exits).
     // TRANSMUTE_FX_CORE=nodeadtargets (core_isel.hpp) keeps every such exit live.
     const bool dead_targets = (core::codegen_p2_knob_bits() & core::knob_no_dead_targets) == 0;
-    std::vector<std::pair<std::uint64_t, bool>> dead_memo;
+    thread_local std::vector<std::pair<std::uint64_t, bool>> dead_memo;
+    dead_memo.clear();
     const auto exit_live = [&](std::uint64_t target) {
         if (!dead_targets) return true;
         for (const auto& [pc, dead] : dead_memo)
@@ -1857,9 +1876,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         return direct(pi) ? exit_live(static_cast<std::uint64_t>(pi.inst.imm)) : true;
     };
     const auto fall_exit = [&](const PlanInst& pi) { return exit_live(pi.pc + 4); };
-    for (bool changed = true; changed; changed = changed && back_edges) {
-        changed = false;
-        for (std::int32_t i = n - 1; i >= 0; --i) {
+    for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
+        bool changed = false;
+        for (std::int32_t i = pass_start; i >= 0; --i) {
             auto& pi = plan.insts[i];
             bool out = false;
             switch (pi.flow) {
@@ -1898,24 +1917,36 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
                 changed = true;
             }
         }
+        if (!changed || !back_edges) break;
+        if (pass == 0) pass_start = plan.max_back_source;
     }
 
     // Possibly-dirty guest registers (forward). Entries start clean.
-    for (bool changed = true; changed; changed = changed && back_edges) {
-        changed = false;
-        for (std::int32_t i = 0; i < n; ++i) {
+    for (std::int32_t pass_start = 0, pass = 0;; ++pass) {
+        bool changed = false;
+        for (std::int32_t i = pass_start; i < n; ++i) {
             const auto& pi = plan.insts[i];
             const auto out = pi.dirty_in | pi.writes;
             const auto vout = pi.vdirty_in | pi.vwrites;
-            plan.for_each_successor(i, [&](std::int32_t s) {
+            if ((out | vout) == 0) continue;
+            const auto prop = [&](std::int32_t s) {
                 auto& t = plan.insts[static_cast<std::size_t>(s)];
                 if ((t.dirty_in | out) != t.dirty_in || (t.vdirty_in | vout) != t.vdirty_in) {
                     t.dirty_in |= out;
                     t.vdirty_in |= vout;
                     changed = true;
                 }
-            });
+            };
+            if (pi.fall >= 0) prop(pi.fall);
+            if (pi.taken >= 0) prop(pi.taken);
+            if (pi.table >= 0) {
+                const auto& tbl = plan.tables[static_cast<std::size_t>(pi.table)];
+                for (std::uint32_t k = 0; k < tbl.count; ++k)
+                    if (const auto s = plan.table_targets[tbl.first + k]; s >= 0) prop(s);
+            }
         }
+        if (!changed || !back_edges) break;
+        if (pass == 0) pass_start = plan.min_back_target;
     }
 
     // Region-static pinning: hottest guest registers (loop-weighted).
@@ -1942,8 +1973,10 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         // evicting cross-region convention registers on every fast-path call.
         bool bypass_cold_loops = false;
         if (plan.count_loop_headers && !plan.insts[0].loop_header) {
-            std::vector<std::uint8_t> vis(static_cast<std::size_t>(n), 0);
-            std::vector<std::int32_t> q;
+            thread_local std::vector<std::uint8_t> vis;
+            thread_local std::vector<std::int32_t> q;
+            vis.assign(static_cast<std::size_t>(n), 0);
+            q.clear();
             q.push_back(0);
             vis[0] = 1;
             while (!q.empty() && !bypass_cold_loops) {
@@ -1979,11 +2012,12 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         // with cold post-call continuations (e.g. V8 LoadIC with 100+ miss/stub
         // BL continuations), weighting the call-free fast path 2x prioritizes
         // hot fast-path registers (like x28) over cold slow-path temps.
-        std::vector<std::uint8_t> fast_path;
+        thread_local std::vector<std::uint8_t> fast_path;
+        thread_local std::vector<std::int32_t> fq;
         bool fast_path_boost = false;
         if (!has_loops && n > 1) {
             fast_path.assign(static_cast<std::size_t>(n), 0);
-            std::vector<std::int32_t> fq;
+            fq.clear();
             fq.push_back(0);
             fast_path[0] = 1;
             std::int32_t fast_count = 1;

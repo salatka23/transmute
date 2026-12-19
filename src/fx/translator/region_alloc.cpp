@@ -269,61 +269,85 @@ void RegionEmitter::compute_tier2() {
 
 void RegionEmitter::compute_liveness() {
     const auto n = static_cast<std::int32_t>(plan_.insts.size());
-    const auto& insts = plan_.insts;
+    const auto* insts = plan_.insts.data();
     // Liveness (backward, to a fixed point).
     s_.olive_in.assign(static_cast<std::size_t>(n), 0);
     s_.olive_out.assign(static_cast<std::size_t>(n), 0);
     s_.rlive_in.assign(static_cast<std::size_t>(n), 0);
     if (!dead_on_ && !plan_.t2_alloc) return;
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (std::int32_t i = n - 1; i >= 0; --i) {
-            const auto& pi = insts[static_cast<std::size_t>(i)];
-            bool exits = false;
-            switch (pi.flow) {
-            case Flow::normal: exits = pi.fall < 0; break;
-            case Flow::jump: exits = pi.taken < 0; break;
-            case Flow::cond: exits = pi.taken < 0 || pi.fall < 0; break;
-            default: exits = true; break;   // calls, BR/RET (a switch's fallback too), traps, SVC, interpret exits
-            }
+    auto* rlive_in = s_.rlive_in.data();
+    auto* olive_in = s_.olive_in.data();
+    auto* olive_out = s_.olive_out.data();
+    const bool back_edges = plan_.has_back_edges;
+    const auto* no_check = s_.no_check.data();
+    std::uint8_t* obs_flags = nullptr;
+    if (back_edges) {
+        s_.obs_flags.resize(static_cast<std::size_t>(n));
+        obs_flags = s_.obs_flags.data();
+    }
+    for (std::int32_t pass_start = n - 1, pass = 0;; ++pass) {
+        bool changed = false;
+        for (std::int32_t i = pass_start; i >= 0; --i) {
+            const auto& pi = insts[i];
             std::uint64_t rout = 0, oout = 0;
-            plan_.for_each_successor(i, [&](std::int32_t s) {
-                rout |= s_.rlive_in[static_cast<std::size_t>(s)];
-                oout |= s_.olive_in[static_cast<std::size_t>(s)];
-            });
-            if (exits) rout = oout = kAll;
+            if (pi.flow == Flow::normal) {
+                if (pi.fall < 0) {
+                    rout = oout = kAll;
+                } else {
+                    rout = rlive_in[pi.fall];
+                    oout = olive_in[pi.fall];
+                }
+            } else if (pi.flow == Flow::jump) {
+                if (pi.taken < 0) {
+                    rout = oout = kAll;
+                } else {
+                    rout = rlive_in[pi.taken];
+                    oout = olive_in[pi.taken];
+                }
+            } else if (pi.flow == Flow::cond) {
+                if (pi.taken < 0 || pi.fall < 0) {
+                    rout = oout = kAll;
+                } else {
+                    rout = rlive_in[pi.fall] | rlive_in[pi.taken];
+                    oout = olive_in[pi.fall] | olive_in[pi.taken];
+                }
+            } else {
+                // calls, BR/RET (a switch's fallback too), traps, SVC, interpret exits
+                rout = oout = kAll;
+            }
             const auto reads = pack(pi.reads, pi.vreads);
             const auto writes = pack(pi.writes, pi.vwrites);
             const auto rin = reads | (rout & ~writes);
-            // Observation points: a fault (the state before the instruction),
-            // unknown family usage, an interrupt check at the block start, an
-            // ADD/SUB or UBFIZ/LSL whose result an adjacent access may fold
-            // (a fault there reports the producer's pc with the state before it).
-            bool obs = pi.may_fault || pi.conservative_writes || pi.flow == Flow::interpret ||
-                       (pi.loop_header && options_.interrupt_checks && !s_.no_check[static_cast<std::size_t>(i)]);
-            if (!obs && is_add_sub(pi.inst.kind) && i + 1 < n && insts[static_cast<std::size_t>(i) + 1].may_fault &&
-                !insts[static_cast<std::size_t>(i) + 1].leader)
-                obs = true;
-            if (!obs && pi.inst.kind == Kind::bitfield && i + 1 < n &&
-                !insts[static_cast<std::size_t>(i) + 1].leader &&
-                (insts[static_cast<std::size_t>(i) + 1].may_fault ||
-                 (i + 2 < n && insts[static_cast<std::size_t>(i) + 1].inst.kind == Kind::add_sub_imm &&
-                  insts[static_cast<std::size_t>(i) + 2].may_fault && !insts[static_cast<std::size_t>(i) + 2].leader)))
-                obs = true;
-            if (!obs && pi.inst.kind == Kind::move_wide && pi.inst.op != 3) {
-                std::int32_t k = i + 1;
-                while (k < n && k <= i + 3 && !insts[static_cast<std::size_t>(k)].leader &&
-                       insts[static_cast<std::size_t>(k)].inst.kind == Kind::move_wide &&
-                       insts[static_cast<std::size_t>(k)].inst.op == 3 &&
-                       insts[static_cast<std::size_t>(k)].inst.rd == pi.inst.rd)
-                    ++k;
-                if (k < n && !insts[static_cast<std::size_t>(k)].leader && insts[static_cast<std::size_t>(k)].may_fault)
+            bool obs;
+            if (pass == 0) {
+                // Observation points: a fault (the state before the instruction),
+                // unknown family usage, an interrupt check at the block start, an
+                // ADD/SUB or UBFIZ/LSL whose result an adjacent access may fold
+                // (a fault there reports the producer's pc with the state before it).
+                obs = pi.may_fault || pi.conservative_writes || pi.flow == Flow::interpret ||
+                      (pi.loop_header && options_.interrupt_checks && !no_check[i]);
+                if (!obs && is_add_sub(pi.inst.kind) && i + 1 < n && insts[i + 1].may_fault && !insts[i + 1].leader)
                     obs = true;
+                if (!obs && pi.inst.kind == Kind::bitfield && i + 1 < n && !insts[i + 1].leader &&
+                    (insts[i + 1].may_fault ||
+                     (i + 2 < n && insts[i + 1].inst.kind == Kind::add_sub_imm && insts[i + 2].may_fault &&
+                      !insts[i + 2].leader)))
+                    obs = true;
+                if (!obs && pi.inst.kind == Kind::move_wide && pi.inst.op != 3) {
+                    std::int32_t k = i + 1;
+                    while (k < n && k <= i + 3 && !insts[k].leader && insts[k].inst.kind == Kind::move_wide &&
+                           insts[k].inst.op == 3 && insts[k].inst.rd == pi.inst.rd)
+                        ++k;
+                    if (k < n && !insts[k].leader && insts[k].may_fault) obs = true;
+                }
+                if (obs_flags) obs_flags[i] = obs ? 1 : 0;
+            } else {
+                obs = obs_flags[i] != 0;
             }
             const auto oin = obs ? kAll : reads | (oout & ~writes);
-            auto& ri = s_.rlive_in[static_cast<std::size_t>(i)];
-            auto& oi = s_.olive_in[static_cast<std::size_t>(i)];
-            auto& oo = s_.olive_out[static_cast<std::size_t>(i)];
+            auto& ri = rlive_in[i];
+            auto& oi = olive_in[i];
+            auto& oo = olive_out[i];
             if (rin != ri || oin != oi || oout != oo) {
                 ri = rin;
                 oi = oin;
@@ -331,6 +355,8 @@ void RegionEmitter::compute_liveness() {
                 changed = true;
             }
         }
+        if (!changed || !back_edges) break;
+        if (pass == 0) pass_start = plan_.max_back_source;
     }
 }
 

@@ -99,6 +99,18 @@ class Assembler {
 public:
     explicit Assembler(std::size_t reserve = 1024) { bytes_.resize(reserve < 64 ? 64 : reserve); }
 
+    // Reuses the assembler's backing buffers for another emission without
+    // reallocating or zeroing bytes_.
+    void reset(std::size_t reserve = 1024) {
+        const std::size_t want = reserve < 64 ? 64 : reserve;
+        if (bytes_.size() < want) bytes_.resize(want);
+        size_ = 0;
+        labels_.clear();
+        refs_.clear();
+        finalized_refs_ = 0;
+        control_flow_ = 0;
+    }
+
     // The buffer runs ahead of the code (bytes_.size() >= size_), so emitting
     // a byte is a store and an increment; bytes() trims it to the code. Code
     // that changes the vector bytes() returns (or moves it out) must not emit

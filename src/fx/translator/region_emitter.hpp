@@ -498,10 +498,8 @@ private:
     // stub laid out there costs no jump (start_block).
     bool cold_{};
     std::size_t no_fall_at_{~std::size_t{0}};
-    std::vector<std::function<void()>> cold_fns_;
     x64::Label rbit_const_label_{};
     x64::Label fcmp_const_label_{};
-    std::vector<std::uint32_t> rbit_sites_;
     x64::Label add_stub(Stub::K kind, FlagsState flags, std::uint64_t dirty, std::uint64_t pc, std::int32_t target,
                         std::int32_t snap = -1, bool boundary = false);
     x64::Label taken_label(std::int32_t taken, FlagsState state);
@@ -720,7 +718,10 @@ private:
     const Plan& plan_;
     const TranslateOptions& options_;
     TranslatedRegion& out_;
-    x64::Assembler a_;
+    struct Scratch;
+    static Scratch& scratch();
+    Scratch& s_;
+    x64::Assembler& a_;
 
     // per-instruction state
     std::int32_t index_{};
@@ -808,6 +809,11 @@ private:
         std::uint16_t weight[32], vweight[32];   // instructions reading each register
     };
     struct Scratch {
+        x64::Assembler assembler{1024};
+        std::vector<std::function<void()>> cold_fns;
+        std::vector<std::uint32_t> rbit_sites;
+        std::vector<std::uint32_t> loop_counter_fields;
+        std::vector<std::uint8_t> obs_flags;
         std::vector<FlagsState> inherited;
         std::vector<x64::Label> labels;
         std::vector<x64::Label> entry_labels;
@@ -945,14 +951,14 @@ private:
     // per region in a cache line of its own at the end of the code (no code
     // shares it); when it runs out the region exits with tier_up_loop.
     bool loop_counting_{};
-    std::vector<std::uint32_t> loop_counter_fields_;
     bool dead_on_{};
     std::uint64_t pin_unloaded_any_{};   // pins skipped by >=1 entry (kFaultMapContext while clean)
     bool in_instruction_{};
     std::int32_t after_last_{};   // last word of the instruction just emitted (olive_out between instructions)
     std::int32_t locked_begin_{-1}, locked_end_{-1};
-    static Scratch& scratch();
-    Scratch& s_;
+    std::vector<std::function<void()>>& cold_fns_;
+    std::vector<std::uint32_t>& rbit_sites_;
+    std::vector<std::uint32_t>& loop_counter_fields_;
     std::vector<FlagsState>& inherited_;
     std::vector<x64::Label>& labels_;
     std::vector<x64::Label>& entry_labels_;

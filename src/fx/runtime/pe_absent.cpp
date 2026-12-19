@@ -28,6 +28,8 @@ struct Table {
         const GuestModule* module;
     };
     std::vector<Entry> entries;   // sorted by base
+    std::uint64_t min_base{UINT64_MAX};
+    std::uint64_t max_end{0};
 };
 
 struct Registry {
@@ -48,7 +50,12 @@ std::atomic<const Table*> g_table{nullptr};
 void publish() {
     auto& r = registry();
     auto table = std::make_unique<Table>();
-    for (const auto& m : r.modules) table->entries.push_back({m->base, m->base + m->size, m.get()});
+    for (const auto& m : r.modules) {
+        const std::uint64_t end = m->base + m->size;
+        table->entries.push_back({m->base, end, m.get()});
+        if (m->base < table->min_base) table->min_base = m->base;
+        if (end > table->max_end) table->max_end = end;
+    }
     std::sort(table->entries.begin(), table->entries.end(),
               [](const Table::Entry& a, const Table::Entry& b) { return a.base < b.base; });
     g_table.store(table.get(), std::memory_order_release);
@@ -59,7 +66,15 @@ void publish() {
 
 const GuestModule* find_guest_module(std::uint64_t address) noexcept {
     const Table* table = g_table.load(std::memory_order_acquire);
-    if (!table) return nullptr;
+    if (!table || address < table->min_base || address >= table->max_end) return nullptr;
+    struct LastHit {
+        const Table* table{};
+        std::uint64_t base{};
+        std::uint64_t end{};
+        const GuestModule* module{};
+    };
+    thread_local LastHit last;
+    if (last.table == table && address >= last.base && address < last.end) return last.module;
     const auto& e = table->entries;
     std::size_t lo = 0, hi = e.size();
     while (lo < hi) {   // first entry with base > address
@@ -69,7 +84,9 @@ const GuestModule* find_guest_module(std::uint64_t address) noexcept {
     }
     if (lo == 0) return nullptr;
     const auto& candidate = e[lo - 1];
-    return address < candidate.end ? candidate.module : nullptr;
+    if (address >= candidate.end) return nullptr;
+    last = {table, candidate.base, candidate.end, candidate.module};
+    return candidate.module;
 }
 
 std::vector<const GuestModule*> guest_modules() {
