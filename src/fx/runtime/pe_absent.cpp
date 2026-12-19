@@ -9,6 +9,7 @@
 //   (no static TLS, DllMain or activation contexts).
 // - The abi's host-call binding: there are no host Win32 DLLs to bind to.
 #include "fx/cache/cache.hpp"
+#include "fx/runtime/runtime_internal.hpp"
 #include "transmute/fx/process.hpp"
 
 #include <algorithm>
