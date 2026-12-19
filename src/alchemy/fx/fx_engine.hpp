@@ -18,6 +18,7 @@
 #include "transmute/jit.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -214,6 +215,7 @@ public:
     // stays constant between calls. Never retain this beyond the handler.
     class RepeatedCallback {
     public:
+        ~RepeatedCallback();
         RepeatedCallback(const RepeatedCallback&) = delete;
         RepeatedCallback& operator=(const RepeatedCallback&) = delete;
         std::uint64_t operator()(std::span<const std::uint64_t> arguments) const;
@@ -223,7 +225,12 @@ public:
         FxEngine& engine_;
         std::uint64_t address_;
         fx::GuestContext* context_{};
+        std::uint64_t call_sp_{};
         CpuState saved_;
+        mutable std::uint64_t saved_epoch_{};
+        mutable bool entered_{};
+        mutable bool active_{};
+        alignas(8) mutable std::byte call_storage_[320]{};
     };
     [[nodiscard]] RepeatedCallback repeated_callback(std::uint64_t address) { return {*this, address}; }
     // Full-register host->guest call: x0..x7, x8 (indirect result), q0..q7
@@ -332,6 +339,7 @@ private:
     bool initial_sp_set_{};
     bool in_main_run_{};
     unsigned depth_{};          // run/invoke_callback frames active on the owning thread
+    std::uint64_t state_epoch_{}; // bumped when state_ changes (skips redundant restores in RepeatedCallback)
     mutable std::mutex stack_lock_;     // stack_bounds() may run on another thread
     struct Stack;
     std::unique_ptr<Stack> stack_;

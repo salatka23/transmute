@@ -306,6 +306,66 @@ FX_TEST(call_guest_preserves_callee_saved_state) {
     FX_CHECK_EQ(ctx.pc, pc);
 }
 
+FX_TEST(repeated_guest_call_state_invalidation_and_unwind) {
+    init();
+    GuestCode code({
+        0x8b010000,        // add x0, x0, x1
+        kRet,
+    });
+    const auto entry = code.at(0);
+    GuestContext& ctx = ensure_thread_context();
+    ctx.x[19] = 0x1919;
+    ctx.x[29] = 0x2929;
+    ctx.v[8][0] = 0x8888;
+    const auto sp = ctx.x[31];
+    const auto pc = ctx.pc;
+    const auto nesting = ctx.nesting;
+    const auto host_rsp = ctx.host_rsp;
+    const auto call_sp = (sp - 256) & ~15ULL;
+    {
+        RepeatedGuestCall rc(ctx, entry);
+        for (std::uint64_t i = 0; i < 64; ++i) {
+            ctx.x[0] = i;
+            ctx.x[1] = 100;
+            FX_CHECK_EQ(rc.call(call_sp), i + 100);
+        }
+        // Invalidate the translated region mid-loop and rewrite to sub x0, x0, x1:
+        // RepeatedGuestCall reads the lookup slot on every call, so it must pick up
+        // the retranslated code cleanly.
+        code.words()[0] = 0xcb010000;   // sub x0, x0, x1
+        flush_guest_code(entry, 8);
+        ctx.x[0] = 250;
+        ctx.x[1] = 50;
+        FX_CHECK_EQ(rc.call(call_sp), 200u);
+    }
+    FX_CHECK_EQ(ctx.x[19], 0x1919u);
+    FX_CHECK_EQ(ctx.x[29], 0x2929u);
+    FX_CHECK_EQ(ctx.v[8][0], 0x8888u);
+    FX_CHECK_EQ(ctx.x[31], sp);
+    FX_CHECK_EQ(ctx.pc, pc);
+    FX_CHECK_EQ(ctx.nesting, nesting);
+    FX_CHECK_EQ(ctx.host_rsp, host_rsp);
+
+    // Exception unwinding through RepeatedGuestCall must restore nesting, host_rsp, and state.
+    GuestCode throwing({0xd4000021 /* svc #1 */, kRet});
+    set_svc_handler([](GuestContext&, std::uint32_t) { throw std::runtime_error("repeated boom"); });
+    bool caught = false;
+    try {
+        RepeatedGuestCall rc(ctx, throwing.at(0));
+        rc.call(call_sp);
+    } catch (const std::runtime_error& e) {
+        caught = std::string_view(e.what()) == "repeated boom";
+    }
+    set_svc_handler(nullptr);
+    FX_REQUIRE(caught);
+    FX_CHECK_EQ(ctx.x[19], 0x1919u);
+    FX_CHECK_EQ(ctx.x[29], 0x2929u);
+    FX_CHECK_EQ(ctx.x[31], sp);
+    FX_CHECK_EQ(ctx.pc, pc);
+    FX_CHECK_EQ(ctx.nesting, nesting);
+    FX_CHECK_EQ(ctx.host_rsp, host_rsp);
+}
+
 FX_TEST(guest_exception_illegal_instruction) {
     init();
     clear_exception_log();

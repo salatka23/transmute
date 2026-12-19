@@ -26,6 +26,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 #include <shared_mutex>
 #include <sstream>
@@ -1609,6 +1610,7 @@ void FxEngine::resume_fork(const CpuState& state) {
         !code->executable || code->base + code->size - state.pc < 4)
         throw std::invalid_argument("alchemy-fx: invalid fork return state");
     state_ = state;
+    ++state_epoch_;
     initial_sp_set_ = true;
     stack_->fork_state = Stack::ForkState::armed;
 }
@@ -1969,6 +1971,7 @@ RunResult FxEngine::run(std::uint64_t) {
             fx::call_guest_prepared(ctx, state_.pc);
         }
         load_state(state_, ctx);
+        ++state_epoch_;
         state_.pc = fx::kReturnToHostPc;
         exit_code = static_cast<std::uint32_t>(state_.x[0]);
     } catch (const GuestExit& exit) {
@@ -2037,8 +2040,23 @@ std::uint64_t FxEngine::invoke_callback(std::uint64_t address, std::span<const s
 FxEngine::RepeatedCallback::RepeatedCallback(FxEngine& engine, std::uint64_t address)
     : engine_(engine), address_(address) {
     if (t_current == &engine && engine.depth_) {
-        context_ = &fx::ensure_thread_context();
-        saved_ = engine.state_;
+        auto& ctx = fx::ensure_thread_context();
+        if (engine.stack_->outer_context == &ctx) {
+            context_ = &ctx;
+            saved_ = engine.state_;
+            call_sp_ = (saved_.sp - 256) & ~15ULL;
+        }
+    }
+}
+
+FxEngine::RepeatedCallback::~RepeatedCallback() {
+    if (active_) {
+        std::destroy_at(std::launder(reinterpret_cast<fx::RepeatedGuestCall*>(call_storage_)));
+        active_ = false;
+    }
+    if (entered_) {
+        engine_.leave_guest(context_);
+        entered_ = false;
     }
 }
 
@@ -2046,9 +2064,43 @@ std::uint64_t FxEngine::RepeatedCallback::operator()(std::span<const std::uint64
     if (!context_ || t_current != &engine_ || engine_.stack_->outer_context != context_)
         return engine_.invoke_callback(address_, arguments);
     if (arguments.size() > 8) throw std::runtime_error("guest callback has too many register arguments");
-    if (!engine_.enter_guest(context_)) throw ThreadUnwind{};
-    const ScopeExit leave{[&]() noexcept { engine_.leave_guest(context_); }};
-    return engine_.call_registers(*context_, address_, arguments, saved_, false);
+    if (!active_) {
+        if (!engine_.enter_guest(context_)) throw ThreadUnwind{};
+        entered_ = true;
+        saved_epoch_ = engine_.state_epoch_;
+        static_assert(sizeof(fx::RepeatedGuestCall) <= sizeof(call_storage_));
+        static_assert(alignof(fx::RepeatedGuestCall) <= 8);
+        std::construct_at(reinterpret_cast<fx::RepeatedGuestCall*>(call_storage_), *context_, address_);
+        active_ = true;
+    } else {
+        if (engine_.shared_->stopping.load(std::memory_order_relaxed)) throw ThreadUnwind{};
+        if (engine_.shared_->pause_id.load(std::memory_order_relaxed)) {
+            std::lock_guard lock(engine_.shared_->stop_lock);
+            if (engine_.shared_->stopping.load()) throw ThreadUnwind{};
+            engine_.shared_->check_pause_entry();
+        }
+    }
+    for (std::size_t i = 0; i < arguments.size(); ++i) context_->x[i] = arguments[i];
+    auto& call = *std::launder(reinterpret_cast<fx::RepeatedGuestCall*>(call_storage_));
+    try {
+        const auto result = call.call(call_sp_);
+        if (engine_.state_epoch_ != saved_epoch_) {
+            engine_.state_ = saved_;
+            saved_epoch_ = ++engine_.state_epoch_;
+        }
+        return result;
+    } catch (const GuestExit&) {
+        const auto result = engine_.state_.x[0];
+        engine_.state_ = saved_;
+        saved_epoch_ = ++engine_.state_epoch_;
+        return result;
+    } catch (...) {
+        if (engine_.state_epoch_ != saved_epoch_) {
+            engine_.state_ = saved_;
+            saved_epoch_ = ++engine_.state_epoch_;
+        }
+        throw;
+    }
 }
 
 std::uint64_t FxEngine::call_registers(fx::GuestContext& ctx, std::uint64_t address,
@@ -2060,6 +2112,7 @@ std::uint64_t FxEngine::call_registers(fx::GuestContext& ctx, std::uint64_t addr
     const ScopeExit restore{[&]() noexcept {
         ctx.x[31] = outer_sp;
         state_ = saved;
+        ++state_epoch_;
     }};
     // Like the reference engine: below the current guest SP, past its red zone.
     ctx.x[31] = (state_.sp - 256) & ~15ULL;
@@ -2097,6 +2150,7 @@ alchemy::CallResult FxEngine::invoke_callback_regs(std::uint64_t address, const 
     const ScopeExit restore{[&]() noexcept {
         ctx.x[31] = outer_sp;
         state_ = saved;
+        ++state_epoch_;
     }};
     // Like invoke_callback, below the current guest SP past its red zone; the
     // stack arguments start at the new SP.
@@ -3011,6 +3065,7 @@ void FxEngine::invoke_synthetic(void* guest_context, std::uint64_t pc) {
     const auto index = (pc - kGuestCallBase) / kGuestCallStride;
     const bool vectors = !shared_->integer_only[index].load(std::memory_order_relaxed);
     load_state(state_, ctx, vectors);
+    ++state_epoch_;
     state_.pc = pc;
     const auto* handler = shared_->call_table[index].load(std::memory_order_acquire);
     if (!handler) {
@@ -3054,6 +3109,7 @@ void FxEngine::handle_svc(void* guest_context, std::uint32_t immediate) {
         return;
     }
     load_state(state_, ctx);
+    ++state_epoch_;
     state_.pc = pc;
     if (!shared_->supervisor) throw std::runtime_error("guest supervisor call has no handler");
     std::optional<std::uint32_t> exit;

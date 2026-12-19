@@ -396,10 +396,53 @@ void process_interrupts(GuestContext& ctx) {
     for (auto& request : requests) request(ctx);
 }
 
-void run_guest(GuestContext& ctx) {
+const void* handle_exit(GuestContext& ctx, ThreadState& ts, std::uint32_t reason, std::uint64_t arg) {
+    switch (static_cast<ExitReason>(reason)) {
+    case ExitReason::link:
+        return handle_link(ctx, arg);
+    case ExitReason::table_shadow: {   // fill the slot once the target has an entry
+        const auto target = ctx.pc;
+        const void* code = code_for_pc(ctx);
+        table_shadow_miss(ctx, arg, target);
+        return code;
+    }
+    case ExitReason::lookup_miss:
+    case ExitReason::redispatch:
+        return code_for_pc(ctx);
+    case ExitReason::tier_up:
+        tier_up(ctx.pc);
+        clear_stack_residue();
+        return code_for_pc(ctx);
+    case ExitReason::tier_up_loop:   // a loop of the region at `arg` is hot; resume at its header (ctx.pc)
+        tier_up(arg);
+        clear_stack_residue();
+        return code_for_pc(ctx);
+    case ExitReason::interpret:
+        interpret_step(ctx);
+        return code_for_pc(ctx);
+    case ExitReason::svc:
+        handle_svc(ctx, static_cast<std::uint32_t>(arg));
+        return code_for_pc(ctx);
+    case ExitReason::brk:
+        raise_brk(ctx, static_cast<std::uint32_t>(arg));
+        return code_for_pc(ctx);
+    case ExitReason::return_to_host:
+        return nullptr;
+    case ExitReason::interrupt:
+        process_interrupts(ctx);
+        return code_for_pc(ctx);
+    case ExitReason::raise:
+        raise_from_exit(ctx, ts, arg);
+        return code_for_pc(ctx);
+    default:
+        report(ctx, "translated code exited with an unknown reason");
+        fatal("fx runtime: unknown exit reason");
+    }
+}
+
+void run_guest_from_code(GuestContext& ctx, const void* code) {
     auto& ts = *static_cast<ThreadState*>(ctx.thread);
     const bool trace = options().trace_exits;
-    const void* code = code_for_pc(ctx);
     while (code) {
         if (ctx.interrupt_pending) {
             process_interrupts(ctx);
@@ -426,57 +469,13 @@ void run_guest(GuestContext& ctx) {
         ctx.exit_arg = 0;
         ++ts.exits[reason & 15];   // per-thread: no shared cache line on the exit path
         if (trace) trace_exit(ctx, reason);
-        switch (static_cast<ExitReason>(reason)) {
-        case ExitReason::link:
-            code = handle_link(ctx, arg);
-            break;
-        case ExitReason::table_shadow: {   // fill the slot once the target has an entry
-            const auto target = ctx.pc;
-            code = code_for_pc(ctx);
-            table_shadow_miss(ctx, arg, target);
-            break;
-        }
-        case ExitReason::lookup_miss:
-        case ExitReason::redispatch:
-            code = code_for_pc(ctx);
-            break;
-        case ExitReason::tier_up:
-            tier_up(ctx.pc);
-            clear_stack_residue();
-            code = code_for_pc(ctx);
-            break;
-        case ExitReason::tier_up_loop:   // a loop of the region at `arg` is hot; resume at its header (ctx.pc)
-            tier_up(arg);
-            clear_stack_residue();
-            code = code_for_pc(ctx);
-            break;
-        case ExitReason::interpret:
-            interpret_step(ctx);
-            code = code_for_pc(ctx);
-            break;
-        case ExitReason::svc:
-            handle_svc(ctx, static_cast<std::uint32_t>(arg));
-            code = code_for_pc(ctx);
-            break;
-        case ExitReason::brk:
-            raise_brk(ctx, static_cast<std::uint32_t>(arg));
-            code = code_for_pc(ctx);
-            break;
-        case ExitReason::return_to_host:
-            return;
-        case ExitReason::interrupt:
-            process_interrupts(ctx);
-            code = code_for_pc(ctx);
-            break;
-        case ExitReason::raise:
-            raise_from_exit(ctx, ts, arg);
-            code = code_for_pc(ctx);
-            break;
-        default:
-            report(ctx, "translated code exited with an unknown reason");
-            fatal("fx runtime: unknown exit reason");
-        }
+        if (reason == static_cast<std::uint32_t>(ExitReason::return_to_host)) return;
+        code = handle_exit(ctx, ts, reason, arg);
     }
+}
+
+void run_guest(GuestContext& ctx) {
+    run_guest_from_code(ctx, code_for_pc(ctx));
 }
 
 std::uint64_t host_call_bridge_entry(std::uint64_t target, const std::uint64_t* args, std::uint64_t* xmm) {
@@ -609,6 +608,98 @@ void resume_guest_prepared(GuestContext& ctx, std::uint64_t entry) {
     rt::SavedState saved;
     rt::save_state(ctx, saved);
     rt::invoke(ctx, entry, saved, true);
+}
+
+RepeatedGuestCall::RepeatedGuestCall(GuestContext& ctx, std::uint64_t entry)
+    : ctx_(ctx), thread_(ctx.thread), entry_(entry) {
+    rt::ensure_initialized();
+    std::memcpy(saved_x_, &ctx_.x[18], sizeof(saved_x_));
+    saved_pc_ = ctx_.pc;
+    saved_nzcv_ = ctx_.nzcv;
+    for (unsigned i = 0; i < 8; ++i) saved_d_[i] = ctx_.v[8 + i][0];
+    host_rsp_ = ctx_.host_rsp;
+    saved_mxcsr_ = _mm_getcsr();
+    from_guest_mxcsr_ = ctx_.fp_mxcsr_live != 0;
+    if (from_guest_mxcsr_) {
+        ctx_.fpsr = fpsr_with_mxcsr_flags(ctx_.fpsr, saved_mxcsr_);
+        ctx_.fp_mxcsr_live = 0;
+    }
+    auto& ts = *static_cast<rt::ThreadState*>(thread_);
+    if (ctx_.nesting == 0 && ts.borrowed) {
+        if (void* activation = guest_activation_context())
+            activation_cookie_ = host::activate_context(activation);
+    }
+    trace_ = rt::options().trace_exits;
+    if ((entry_ & 3) == 0 && rt::lookup_table()) {
+        const auto tag = entry_ >> kLookupTagShift;
+        if (tag <= 0xffffffffULL) {
+            entry_tag_ = tag;
+            entry_slot_ = &rt::lookup_table()[rt::lookup_index(entry_)];
+            arena_base_ = rt::arena_base();
+        }
+    }
+    ++ctx_.nesting;
+}
+
+RepeatedGuestCall::~RepeatedGuestCall() {
+    --ctx_.nesting;
+    ctx_.host_rsp = host_rsp_;
+    if (ctx_.fp_mxcsr_live) {
+        ctx_.fpsr = fpsr_with_mxcsr_flags(ctx_.fpsr, _mm_getcsr());
+        ctx_.fp_mxcsr_live = 0;
+    }
+    if (from_guest_mxcsr_) {
+        fp_state_from_context(ctx_);
+    } else {
+        ctx_.fp_mxcsr_live = 0;
+        if (_mm_getcsr() != saved_mxcsr_) _mm_setcsr(saved_mxcsr_);
+    }
+    if (activation_cookie_) host::deactivate_context(activation_cookie_);
+    std::memcpy(&ctx_.x[18], saved_x_, sizeof(saved_x_));
+    ctx_.pc = saved_pc_;
+    ctx_.nzcv = saved_nzcv_;
+    for (unsigned i = 0; i < 8; ++i) ctx_.v[8 + i][0] = saved_d_[i];
+}
+
+std::uint64_t RepeatedGuestCall::call(std::uint64_t call_sp) {
+    ctx_.x[31] = call_sp;
+    ctx_.x[30] = kReturnToHostPc;
+    ctx_.pc = entry_;
+    rt::push_return_to_host(ctx_);
+    try {
+        if (!ctx_.interrupt_pending && !trace_ && entry_slot_) {
+            const auto packed = std::atomic_ref<std::uint64_t>(*entry_slot_).load(std::memory_order_acquire);
+            const auto offset = static_cast<std::uint32_t>(packed);
+            if (offset != 0 && (packed >> 32) == entry_tag_) {
+                const void* code = arena_base_ + offset;
+                ctx_.exit_reason = static_cast<std::uint32_t>(ExitReason::none);
+                const std::uint32_t entry_mxcsr = mxcsr_for_guest(ctx_.fpcr, ctx_.fpsr);
+                ctx_.fpsr &= ~kFpsrMxcsrMask;
+                ctx_.fp_mxcsr_live = 1;
+                const auto mxcsr = rt::g_stubs.enter(&ctx_, code, entry_mxcsr);
+                ctx_.fp_mxcsr_live = 0;
+                ctx_.fpsr = fpsr_with_mxcsr_flags(ctx_.fpsr, mxcsr);
+                const auto reason = ctx_.exit_reason;
+                const auto arg = ctx_.exit_arg;
+                ctx_.exit_arg = 0;
+                auto& ts = *static_cast<rt::ThreadState*>(thread_);
+                ++ts.exits[reason & 15];
+                if (reason == static_cast<std::uint32_t>(ExitReason::return_to_host)) return ctx_.x[0];
+                nzcv_normalize(ctx_);
+                rt::run_guest_from_code(ctx_, rt::handle_exit(ctx_, ts, reason, arg));
+                return ctx_.x[0];
+            }
+        }
+        rt::run_guest(ctx_);
+        return ctx_.x[0];
+    } catch (...) {
+        if (ctx_.fp_mxcsr_live) {
+            ctx_.fpsr = fpsr_with_mxcsr_flags(ctx_.fpsr, _mm_getcsr());
+            ctx_.fp_mxcsr_live = 0;
+        }
+        ctx_.host_rsp = host_rsp_;
+        throw;
+    }
 }
 
 std::uint64_t call_guest(std::uint64_t entry, std::span<const std::uint64_t> args) {

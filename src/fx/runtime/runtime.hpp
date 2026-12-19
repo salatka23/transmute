@@ -114,6 +114,37 @@ void free_guest_stack(const GuestStack& stack);
 // Enter a saved guest continuation with its existing LR. Unlike a fresh
 // call, the eventual return to the host is already in a saved guest frame.
 void resume_guest_prepared(GuestContext& ctx, std::uint64_t entry);
+// Reusable host->guest call frame for synchronous callback loops whose outer
+// guest state stays constant across calls (qsort/psort comparators, etc.).
+// Saves and restores callee-saved guest state, nesting depth, host_rsp, and
+// MXCSR once per loop instead of once per call. Never outlive the enclosing
+// host handler or move across threads.
+class RepeatedGuestCall {
+public:
+    RepeatedGuestCall(GuestContext& ctx, std::uint64_t entry);
+    ~RepeatedGuestCall();
+    RepeatedGuestCall(const RepeatedGuestCall&) = delete;
+    RepeatedGuestCall& operator=(const RepeatedGuestCall&) = delete;
+    // Runs `entry` with ctx.x[0..N] already set by the caller and guest SP set
+    // to `call_sp`. Returns ctx.x[0].
+    std::uint64_t call(std::uint64_t call_sp);
+private:
+    GuestContext& ctx_;
+    void* thread_{};
+    std::uint64_t entry_{};
+    std::uint64_t entry_tag_{};
+    std::uint64_t* entry_slot_{};
+    const std::uint8_t* arena_base_{};
+    std::uint64_t host_rsp_{};
+    std::uintptr_t activation_cookie_{};
+    std::uint32_t saved_mxcsr_{};
+    bool from_guest_mxcsr_{};
+    bool trace_{};
+    std::uint64_t saved_x_[14]{};
+    std::uint64_t saved_pc_{};
+    std::uint64_t saved_nzcv_{};
+    std::uint64_t saved_d_[8]{};
+};
 // Makes `stack` the calling thread's current guest stack (GuestContext
 // bounds, shadow TEB StackBase/StackLimit/DeallocationStack, overflow
 // tracking) and returns the previous one with its current state. Does not

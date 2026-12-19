@@ -132,17 +132,22 @@ FX_TEST(bench_call_guest_round_trip) {
     call_guest(p, {});
     constexpr int kCalls = 1'000'000;
     GuestContext& ctx = ensure_thread_context();
-    double ns = 1e30, prepared = 1e30;
-    for (int round = 0; round < 4; ++round) {   // interleaved: both see the same machine state
+    double ns = 1e30, prepared = 1e30, repeated = 1e30;
+    for (int round = 0; round < 4; ++round) {   // interleaved: all see the same machine state
         ns = std::min(ns, best_ns(2, [&] {
             for (int i = 0; i < kCalls; ++i) call_guest(p, {});
         }) / kCalls);
         prepared = std::min(prepared, best_ns(2, [&] {
             for (int i = 0; i < kCalls; ++i) call_guest_prepared(ctx, p);
         }) / kCalls);
+        repeated = std::min(repeated, best_ns(2, [&] {
+            RepeatedGuestCall rc(ctx, p);
+            const auto sp = ctx.x[31];
+            for (int i = 0; i < kCalls; ++i) rc.call(sp);
+        }) / kCalls);
     }
-    std::printf("  bench call_guest round trip (empty guest function): %.1f ns; call_guest_prepared: %.1f ns\n",
-                ns, prepared);
+    std::printf("  bench call_guest round trip (empty guest function): %.1f ns; call_guest_prepared: %.1f ns; RepeatedGuestCall: %.1f ns\n",
+                ns, prepared, repeated);
     set_region_factory(p, nullptr);
 }
 
