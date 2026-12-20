@@ -4,6 +4,7 @@
 #include "win64/runtime/byte_locks.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/nt_file.hpp"
+#include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/sections.hpp"
 
 #include <algorithm>
@@ -216,6 +217,30 @@ Va convert_time(std::string_view op, Request r) {
     return 1;
 }
 
+Dword transfer_data(File& file,Memory& memory,bool write,Va buffer,Dword bytes,bool positioned,Va offset) {
+    // Complete ordinary disk I/O synchronously in bounded chunks. Host
+    // pointers never reach the guest and no untrusted count sizes an allocation.
+    std::array<std::byte, 65536> chunk;
+    // A conflict in a later chunk must fail the entire transfer without
+    // modifying the guest buffer, cursor or earlier bytes on disk.
+    if (bytes > chunk.size()) file.check_io(write, positioned, offset, bytes);
+    Dword done{};
+    while (done < bytes) {
+        const auto n = std::min<std::size_t>(bytes - done, chunk.size());
+        std::size_t processed;
+        if (write) {
+            memory.read(buffer + done, chunk.data(), n);
+            processed = positioned ? file.write_at(chunk.data(), n, offset + done) : file.write(chunk.data(), n);
+        } else {
+            processed = positioned ? file.read_at(chunk.data(), n, offset + done) : file.read(chunk.data(), n);
+            memory.write(buffer + done, chunk.data(), processed);
+        }
+        done += static_cast<Dword>(processed);
+        if (processed < n) break;
+    }
+    return done;
+}
+
 Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports) {
     auto& file = *object.file;
     auto& memory = r.call.memory;
@@ -232,26 +257,7 @@ Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports) {
         offset = memory.read<Va>(overlap + 16);
         if (offset > INT64_MAX || bytes > INT64_MAX - offset) throw FileError(87, "invalid file offset");
     }
-    // Complete ordinary disk I/O synchronously in bounded chunks. Host
-    // pointers never reach the guest and no untrusted count sizes an allocation.
-    std::array<std::byte, 65536> chunk;
-    // A conflict in a later chunk must fail the entire transfer without
-    // modifying the guest buffer, cursor or earlier bytes on disk.
-    if (bytes > chunk.size()) file.check_io(write, overlap != 0, offset, bytes);
-    Dword done{};
-    while (done < bytes) {
-        const auto n = std::min<std::size_t>(bytes - done, chunk.size());
-        std::size_t processed;
-        if (write) {
-            memory.read(buffer + done, chunk.data(), n);
-            processed = overlap ? file.write_at(chunk.data(), n, offset + done) : file.write(chunk.data(), n);
-        } else {
-            processed = overlap ? file.read_at(chunk.data(), n, offset + done) : file.read(chunk.data(), n);
-            memory.write(buffer + done, chunk.data(), processed);
-        }
-        done += static_cast<Dword>(processed);
-        if (processed < n) break;
-    }
+    const auto done = transfer_data(file,memory,write,buffer,bytes,overlap!=0,offset);
     if (overlap) {
         memory.write(overlap, Va{0});
         memory.write(overlap + 8, Va{done});
@@ -703,6 +709,30 @@ FileApi::~FileApi() = default;
 Va FileApi::add_file(std::shared_ptr<File> file, std::u16string path, unsigned access) {
     std::lock_guard lock(impl_->mutex);
     return impl_->add_file(std::move(file),std::move(path),access,0);
+}
+
+bool FileApi::native_transfer(FileTransfer& io) {
+    if (io.handle<first_handle || io.handle>=handle_limit) return false;
+    std::lock_guard lock(impl_->mutex);
+    auto& object=impl_->get<OpenFile>(io.handle);
+    auto& file=*object.file;
+    io.completion=object.completion;
+    const bool asynchronous=io.completion.overlapped;
+    if ((io.apc && io.completion.port) || (io.extended && !asynchronous))
+        throw FileError(87,"invalid completion mode");
+    if (!(object.access & (io.write ? 6u : 1u))) throw FileError(5,"invalid file access");
+    auto at=io.offset;
+    if (io.write && (at==UINT64_MAX || (object.access&6)==4)) at=file.size();
+    const bool positioned=at!=FileTransfer::current;
+    if (asynchronous && !positioned) throw FileError(87,"missing file offset");
+    if (positioned && (at>INT64_MAX || io.length>INT64_MAX-at))
+        throw FileError(87,"invalid file offset");
+    check_range(io.memory,io.buffer,io.length,io.write ? Read : Write);
+    io.done=transfer_data(file,io.memory,io.write,io.buffer,io.length,positioned,at);
+    // NT explicit offsets on synchronous disk handles advance the same
+    // file position used by sequential ReadFile and WriteFile calls.
+    if (positioned && !asynchronous && io.done) file.seek(at+io.done,0);
+    return true;
 }
 
 std::shared_ptr<File> FileApi::stream_file(Va token, unsigned& access) {

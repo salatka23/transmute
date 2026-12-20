@@ -1,0 +1,95 @@
+#include "win64/runtime/nt_io.hpp"
+
+#include "win64/abi/call.hpp"
+#include "win64/runtime/file_api.hpp"
+#include "win64/runtime/files.hpp"
+#include "win64/runtime/process.hpp"
+#include "win64/runtime/threads.hpp"
+
+#include <array>
+
+namespace transmute::win64 {
+namespace {
+using Word=std::uint32_t;
+constexpr Word end_of_file=0xc0000011, access_violation=0xc0000005;
+
+Word status_from_error(Word error) {
+    switch (error) {
+    case 0: return 0;
+    case 5: return 0xc0000022;
+    case 6: return 0xc0000008;
+    case 8: return 0xc0000017;
+    case 32: return 0xc0000043;
+    case 33: return 0xc0000054;
+    case 38: return end_of_file;
+    case 50: return 0xc00000bb;
+    case 109: return 0xc000014b;
+    case 112: return 0xc000007f;
+    case 232: return 0xc00000b1;
+    case 233: return 0xc00000b0;
+    case 995: return 0xc0000120;
+    case 998: return access_violation;
+    default: return 0xc000000d;
+    }
+}
+
+} // namespace
+
+Va native_io(std::string_view name, Call& c, ProcessApi& process, FileApi& files, ThreadApi& threads) {
+    const bool extended = name=="ReadFileEx" || name=="WriteFileEx";
+    const bool write = name=="NtWriteFile" || name=="WriteFileEx";
+    const auto request=c.arg(extended ? 3 : 4);
+    const auto apc=c.arg(extended ? 4 : 2);
+    const auto event=extended ? Va{0} : c.arg(1);
+    const auto context=extended ? request : c.arg(3);
+    const auto length=static_cast<Word>(c.arg(extended ? 2 : 6));
+    const auto buffer=c.arg(extended ? 1 : 5);
+    auto& memory=c.memory;
+    auto failure=[&](Word error)->Va {
+        if (!extended) return status_from_error(error);
+        c.error(error);
+        return 0;
+    };
+    if (extended && (!request || !apc)) return failure(87);
+    try {
+        memory.check_write(request,16);
+        const auto position=extended ? request+16 : c.arg(7);
+        const auto at=position ? memory.read<Va>(position) : FileTransfer::current;
+        FileTransfer io{memory,c.arg(0),buffer,at,length,write,apc!=0,extended};
+        std::function<void()> signal;
+        if (event) {
+            signal=threads.io_event(event);
+            if (!signal) return failure(6);
+        }
+        // Keep completion publication ordered: finish the data transfer,
+        // store the IO_STATUS_BLOCK, then signal the event/port or queue
+        // the routine for an alertable wait on the issuing guest thread.
+        if (!files.native_transfer(io)) {
+            if (extended) return failure(50);
+            // Standard handles and pipes are streams, never seekable disk
+            // files. Keep the translated Win32 error local to this request.
+            const std::array<Va,5> args{io.handle,buffer,length,request+8,0};
+            Call stream(memory,args);
+            auto result=process.dispatch(write ? "WriteFile" : "ReadFile",stream);
+            if (!result) return failure(6);
+            if (!*result) return failure(stream.error());
+            io.done=memory.read<Word>(request+8);
+        }
+        const Word status=(!write && length && !io.done) ? end_of_file : 0;
+        memory.write(request,std::array<Va,2>{status,io.done});
+        if (signal) signal();
+        if (apc && (!status || extended)) {
+            const bool queued=extended ?
+                threads.queue_io_apc(apc,status ? 38u : 0u,io.done,request) :
+                threads.queue_io_apc(apc,context,request,0);
+            if (!queued) return failure(8);
+        } else if (context && !status && io.completion.port) {
+            files.completion_ports().complete(io.completion,context,io.done);
+        }
+        return extended ? 1 : status;
+    } catch (const FileError& e) { return failure(e.code); }
+      catch (const MemoryFault&) { return failure(998); }
+      catch (const std::bad_alloc&) { return failure(8); }
+}
+
+} // namespace transmute::win64

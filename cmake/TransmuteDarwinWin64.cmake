@@ -80,6 +80,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/clipboard.cpp src/win64/runtime/com.cpp
     src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp src/win64/runtime/named_pipes.cpp
+    src/win64/runtime/nt_io.cpp
     src/win64/runtime/console.cpp
     src/win64/runtime/library_paths.cpp src/win64/runtime/assembly.cpp
     src/win64/runtime/format.cpp src/win64/runtime/streams.cpp src/win64/runtime/stl_sync.cpp

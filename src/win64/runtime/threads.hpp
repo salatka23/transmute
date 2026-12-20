@@ -30,6 +30,7 @@ public:
 
     // QueueUserAPC may target a suspended thread before its first entry.
     void deliver_apcs(GuestThread& thread);
+    bool queue_io_apc(Va callback, Va first, Va second, Va third);
 
     // Interrupted waits leave through the worker wrapper. An ordinary
     // join_all waits for active callbacks and propagates worker errors.

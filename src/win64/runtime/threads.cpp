@@ -5,6 +5,7 @@
 #include "win64/host/darwin/metrics.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -50,7 +51,12 @@ struct Object {
     bool suspended{}, completed{};
     Va entry{}, affinity{0xff};
     std::vector<Va> arguments;
-    std::deque<std::pair<Va, Va>> apcs;
+    struct Apc {
+        Va callback;
+        std::array<Va,3> arguments;
+        unsigned count;
+    };
+    std::deque<Apc> apcs;
 
     bool ready(Identity self) const {
         if (kind == Kind::External) return external();
@@ -394,10 +400,10 @@ struct ThreadApi::Impl {
 
     void deliver(Lock& lock, Call& call, const Handle& task) {
         while (!task->apcs.empty()) {
-            const auto [callback, value] = task->apcs.front();
+            const auto apc = task->apcs.front();
             task->apcs.pop_front();
             lock.unlock();
-            try { call.callback(callback, std::array<Va, 1>{value}); }
+            try { call.callback(apc.callback,std::span(apc.arguments).first(apc.count)); }
             catch (...) { lock.lock(); throw; }
             lock.lock();
             check_stop();
@@ -621,7 +627,7 @@ struct ThreadApi::Impl {
             const auto task = get(call.arg(1), Kind::Thread, 0x10);
             if (task->completed) throw Failure{31};
             if (task->apcs.size() >= 16384) throw Failure{8};
-            task->apcs.emplace_back(call.arg(0), call.arg(2));
+            task->apcs.push_back({call.arg(0),{call.arg(2)},1});
             changed.notify_all();
             return 1;
         }
@@ -770,6 +776,16 @@ std::function<void()> ThreadApi::io_event(Va handle) {
         event->count = 0;
         return signal;
     } catch (Failure) { return {}; }
+}
+
+bool ThreadApi::queue_io_apc(Va callback, Va first, Va second, Va third) {
+    std::lock_guard lock(impl_->mutex);
+    if (!callback || impl_->stopping) return false;
+    auto task=impl_->self();
+    if (task->apcs.size()>=16384) return false;
+    task->apcs.push_back({callback,{first,second,third},3});
+    impl_->changed.notify_all();
+    return true;
 }
 
 void ThreadApi::deliver_apcs(GuestThread& thread) {

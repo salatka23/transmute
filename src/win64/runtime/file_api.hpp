@@ -11,6 +11,7 @@ class Call;
 class Files;
 class File;
 class CompletionPorts;
+struct FileTransfer;
 
 // Native file services. Guest handles are process-local tokens. Calls on
 // other handle classes are returned to the process dispatcher.
@@ -27,6 +28,7 @@ public:
     Va duplicate_file(Va token, const File& expected);
     void close_file(Va token, const File& expected);
 
+    bool native_transfer(FileTransfer& request);
     CompletionPorts& completion_ports();
     void request_stop(); // release any indefinite completion waits before joining guest workers
     static bool supports(std::string_view name);

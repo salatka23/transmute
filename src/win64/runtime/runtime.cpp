@@ -1,6 +1,7 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
+#include "win64/runtime/nt_io.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -219,6 +220,7 @@ bool Runtime::supports(std::string_view name) {
         "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx",
         "GetCurrentThreadStackLimits","SetThreadStackGuarantee","IsThreadAFiber",
         "GetCurrentThreadId","GetCurrentProcessId","ReadFile","WriteFile",
+        "NtReadFile","NtWriteFile","ReadFileEx","WriteFileEx",
         "GetCommandLineA","GetCommandLineW","GetModuleHandleA",
         "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
@@ -241,6 +243,8 @@ bool Runtime::supports(std::string_view name) {
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
+    if (name=="NtReadFile" || name=="NtWriteFile" || name=="ReadFileEx" || name=="WriteFileEx")
+        return native_io(name,c,process_,file_api_,threads_);
     if (name == "TerminateProcess" && c.arg(0)==~Va{0}) {
         exit_process(t,static_cast<unsigned>(c.arg(1)),true);
         return 0;
