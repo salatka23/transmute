@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/gui.hpp"
+#include "win64/graphics/graphics.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/files.hpp"
@@ -45,6 +46,7 @@ public:
     std::uint32_t run();
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
+    GraphicsStats graphics_statistics() const { return graphics_.statistics(); }
     GuiStats gui_statistics() const { return gui_.statistics(); }
     const ProcessStats& statistics() const { return stats_; }
 
@@ -74,6 +76,7 @@ private:
     Automation automation_{vm_};
     Platform platform_;
     Gui gui_;
+    Graphics graphics_{memory_,vm_};
     GuestThread main_;
     ProcessStats stats_;
     std::recursive_mutex modules_mutex_, init_mutex_;
@@ -127,6 +130,7 @@ private:
     static bool shell_supports(std::string_view name);
     std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);
+    Va register_service(std::string_view library, std::string_view name);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);
 };

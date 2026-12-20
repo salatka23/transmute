@@ -24,6 +24,7 @@ void stats(const Runtime& runtime, std::uint32_t code) {
     const auto& thread = runtime.main_thread();
     const auto& process = runtime.statistics();
     const auto gui = runtime.gui_statistics();
+    const auto gpu = runtime.graphics_statistics();
     const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
     std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << code
@@ -36,6 +37,8 @@ void stats(const Runtime& runtime, std::uint32_t code) {
               << ",\"dll_attaches\":" << process.dll_attaches << ",\"dll_detaches\":" << process.dll_detaches
               << ",\"relocations\":" << process.relocations << ",\"tls_callbacks\":" << process.tls_callbacks
               << ",\"exceptions\":" << process.exceptions
+              << ",\"metal_commands\":" << gpu.metal_commands << ",\"metal_ns\":" << gpu.metal_ns
+              << ",\"readback_bytes\":" << gpu.readback_bytes << ",\"live_objects\":" << gpu.live_objects
               << ",\"windows\":" << gui.windows << ",\"paints\":" << gui.paints
               << ",\"messages\":" << gui.messages << ",\"appkit_events\":" << gui.appkit_events
               << ",\"cpu\":{\"rip\":" << cpu.rip << ",\"rflags\":" << cpu.rflags

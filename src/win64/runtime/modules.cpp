@@ -28,7 +28,7 @@ bool system_library(std::string_view name) {
         "ole32.dll", "comctl32.dll", "comdlg32.dll", "version.dll", "shlwapi.dll",
         "winmm.dll", "bcrypt.dll", "ws2_32.dll", "dbghelp.dll", "crypt32.dll",
         "wintrust.dll", "sensapi.dll", "wininet.dll", "imm32.dll", "msimg32.dll",
-        "uxtheme.dll", "dwmapi.dll"
+        "uxtheme.dll", "dwmapi.dll", "d3d11.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native);
 }
@@ -219,9 +219,17 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     if (auto existing = mod.symbols.find(name); existing != mod.symbols.end()) return existing->second;
     // The guest can only reach a named native service through a registered
     // slot. Unimplemented static imports fail at first use with the full name.
-    const Va address = service_base + 16 * services_.size();
-    services_.emplace(address,Service{mod.name,name});
+    const Va address = register_service(mod.name,name);
     mod.symbols.emplace(name,address);
+    return address;
+}
+
+Va Runtime::register_service(std::string_view library, std::string_view name) {
+    std::lock_guard lock(modules_mutex_);
+    if (services_.size() >= (return_pc-service_base)/16)
+        throw std::runtime_error("Win64 service table exhausted");
+    const Va address = service_base + 16 * services_.size();
+    services_.emplace(address,Service{std::string(library),std::string(name)});
     return address;
 }
 
