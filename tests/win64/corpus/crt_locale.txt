@@ -1,0 +1,1 @@
+CRT C, UTF-8, thread and category locales OK

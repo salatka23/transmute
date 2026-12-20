@@ -207,3 +207,19 @@ add_test(NAME win64_corpus_process_ids
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/process_ids.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_process_ids.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_process_ids PROPERTIES TIMEOUT 60)
+
+win64_import_library(fx_ctype "${corpus_local}")
+win64_fixture(fx_ctype SOURCE "${corpus_local}/ctype.c" ENTRY main
+    LIBS "${guest_dir}/fx_ctype.lib")
+add_test(NAME win64_corpus_ctype
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_ctype.exe" "${corpus_local}/ctype.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_ctype PROPERTIES TIMEOUT 20)
+
+win64_import_library(fx_crt_locale "${corpus_local}")
+win64_fixture(fx_crt_locale SOURCE "${corpus_local}/crt_locale.c" ENTRY main
+    LIBS "${kernel_lib}" "${guest_dir}/fx_crt_locale.lib")
+add_test(NAME win64_corpus_crt_locale
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_crt_locale.exe" "${corpus_local}/crt_locale.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_crt_locale PROPERTIES TIMEOUT 20)

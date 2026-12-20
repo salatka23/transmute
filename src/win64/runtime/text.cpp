@@ -197,7 +197,14 @@ Va convert(Call& c, bool wide_input) {
     return output(c,dst,capacity,out);
 }
 
-char16_t change_case(char16_t ch, bool upper) {
+} // namespace
+
+std::uint16_t Text::character_flags(char16_t ch) {
+    return character_types[type_pages[type_index[ch >> 8]][ch & 255]][0] & 0x1ffu;
+}
+
+char16_t Text::change_case(char16_t ch, bool upper) {
+    if ((ch >= 0xd800 && ch < 0xe000) || ch == 0xffff) return ch;
     if (ch <= 127) {
         if (upper && ch >= u'a' && ch <= u'z') return ch - 32;
         if (!upper && ch >= u'A' && ch <= u'Z') return ch + 32;
@@ -212,7 +219,6 @@ char16_t change_case(char16_t ch, bool upper) {
     CFRelease(s);
     return ch;
 }
-} // namespace
 
 bool Text::supports(std::string_view name) {
     constexpr std::string_view api[]{

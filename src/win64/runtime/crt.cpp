@@ -3,6 +3,7 @@
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
 #include "win64/runtime/crt_numbers.hpp"
+#include "win64/runtime/crt_ctype.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -85,6 +86,7 @@ Va Runtime::crt_data(std::string_view name) {
 }
 
 std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& t) {
+    if (crt::Locale::supports(name)) return crt_locale_.dispatch(name,c,streams_,t.cpu.gs_base);
     if (crt::Signals::supports(name)) return signals_.dispatch(name,c,t,streams_);
     if (name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp") {
         const auto dst = c.arg(0), src = c.arg(1), n = c.arg(2);
@@ -112,6 +114,8 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         if (auto value=crt::strings(name,c,vm_)) return value;
     if (!name.empty() && (name.front()=='_' || name.front()=='a' || name.front()=='s' || name.front()=='w'))
         if (auto value=crt::numbers(name,c,streams_,t.cpu.gs_base)) return value;
+    if (!name.empty() && (name.front()=='_' || name.front()=='i' || name.front()=='t' || name.front()=='w'))
+        if (auto value=crt::ctype(name,c)) return value;
     if (name == "_Thrd_id") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
     if (name == "_Thrd_hardware_concurrency") return 8; // Same virtual CPUs as GetSystemInfo.
     if (name == "_Thrd_yield") { std::this_thread::yield(); return 0; }

@@ -1,0 +1,8 @@
+LIBRARY msvcr120.dll
+EXPORTS
+    setlocale
+    _wsetlocale
+    localeconv
+    _configthreadlocale
+    _errno
+    puts
