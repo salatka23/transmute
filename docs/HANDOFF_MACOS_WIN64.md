@@ -16,13 +16,16 @@ arch -arm64 /bin/zsh
 ./scripts/win64/fetch-notepad.sh
 ./scripts/win64/fetch-node.sh
 ./scripts/win64/fetch-python353.sh
-cmake -S . -B build-darwin -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON
+./scripts/win64/fetch-benchmarks.sh
+cmake -S . -B build-darwin -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTRANSMUTE_DARWIN_WIN64=ON -DWIN64_NATIVE_APPS="$PWD/artifacts/win64/bench" \
+  -DWIN64_NATIVE_RG="$(command -v rg)"
 cmake --build build-darwin -j4
 ctest --test-dir build-darwin --output-on-failure
 git log --oneline 00745dbc..HEAD
 ```
 
-Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The installer, archive viewer, ripgrep, SQLite, Notepad++, Node and CPython tests skip when the corresponding executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
+Choose a new build directory for a fresh test. The two `WIN64_NATIVE_*` options enable matched application checks and require the indicated ARM64 releases. Omit these flags when the matching binaries are unavailable. The 7-Zip test registers only if the pinned binary is present at configure time. The installer, archive viewer, ripgrep, SQLite, Notepad++, Node and CPython tests skip when the corresponding executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
 
 ## Measuring compatibility
 
@@ -60,6 +63,7 @@ r=build-darwin/transmute-win64
 "$r" --engine jit --stats --prefix build-darwin/cli-prefix build-darwin/fixtures/managed/managed.exe 6
 # The preceding process deliberately returns 42
 python3 -B tests/win64/managed/compiler.py "$r" artifacts/tools/mcs build-darwin Classes
+python3 -B tests/win64/managed/compiler.py "$r" artifacts/tools/mcs build-darwin Interop
 ctest --test-dir build-darwin -R 'win64_(m6_(managed|com|lighting|indirect|queries|multimedia|mipmaps|instanced)|managed|csharp|nls_formats|m4_loopback|shell_paths|ucrt)' --output-on-failure
 ```
 
@@ -245,6 +249,13 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `14f0bae8` | Fast page and executable block lookups, inline integer conditions and longer read-only code blocks. 12,288 predicate cases including 2,560 faults, 72 checks passed |
 | `bbc8315d`, `a22231ac` | Shell item and PIDL resolution, offscreen file open and save dialogs with selection, cancellation, observer vetoes and reentry. 65 checks passed |
 | `381cecaa` | MSVCRT and UCRT path, open, positioning, error and closed-stream behavior. 120 records, 2,952 bytes and three output files per engine and CRT. 48 checks passed |
+| `25b6793a`, `95699d80` | Codecs, guest paths, streams, binary I/O and deferred LINQ with indexed operations, multiple enumerations and checked aggregates. 39 tests passed |
+| `d1c5096f` | D3D11 cube array views and multiple render targets. 480 cube and 768 independent output pixels checked. 34 tests passed |
+| `cad8f0a1` | Guest shell folder callbacks and OLE clipboard ownership between apartments. 37 reentrant callbacks, 214 calls, 2 workers and 2,519 x64 instructions. 69 tests passed |
+| `befacc42` | Win64 P/Invoke strings, buffers, aliases and byrefs. The same C implementation runs as a native ARM64 reference library and an AMD64 guest DLL. 24 C# guest runs, 3,792 IL, 17,312 x64. 40 tests passed |
+| `2fabfb24` | Run up to 32 short linked blocks under a bounded guest memory lock. Explicit tests cover 110 instruction budgets, precise RMW failure and retry, SMC, service slots, lock-prefixed updates and single step. 77 tests passed |
+| `e8314c7e` | D3D11 vertex texture fetch and WGL lighting, transforms, clipping, depth and stencil. 640 vertex-textured pixels and 10,752 bytes of CGL readback. 36 tests passed |
+| `3437a35d` | Report disk-loaded blocks separately from same-process reuse. Add matched [Node 24.24.0](https://nodejs.org/download/release/v24.24.0/SHASUMS256.txt) and [SQLite 3.55.0](https://www.sqlite.org/download.html) ARM64 benchmarks. 29 tests passed |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. `class=SysListView32 expect-row 0 Ω.txt` checks guest row zero. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
@@ -363,11 +374,36 @@ With the engine changes committed in `14f0bae8`, the same large search had 1,886
 | warm | 16.921 | 358.040 | 6.330 (3.903–14.748) | 4423680 | 35061760 | 7834 | 226320263 | 0 | 0 |
 | interp | 16.555 | 2188.737 | 0.741 (0.666–1.858) | 4423680 | 26689536 | 0 | 0 | 226320356 | 0 |
 
+### Matched application launches at `3437a35d`
+
+```sh
+r=build-darwin/transmute-win64
+python3 -B tests/win64/bench/ripgrep.py "$r" --lines 65536 --pairs 9
+python3 -B tests/win64/bench/application.py "$r" sqlite --count 4096 --pairs 9
+python3 -B tests/win64/bench/application.py "$r" node --count 4096 --pairs 9
+```
+
+Every launch includes startup and teardown. Windows and Darwin use the corresponding official releases, whose compiler flags and platform code can differ. The same SQL groups 4,096 generated integers and reports counts, sums and extrema. JavaScript sorts 4,096 objects, then checksums values and original indices. Both are checked against independent Python integer results. Only blocks loaded from a prior process count as disk restores. Initially a cold Node launch incorrectly reported 9,333 restores from its own in-process cache. A new regression distinguishes the two origins. Node has five worker threads in the tested setup and may translate different amounts of generated code. The table reports median times and the median of nine paired ratios with full range, maximum RSS in bytes, median disk restores and total instructions and fallbacks.
+
+| Workload | ARM64 ms | Windows ms | Native % (range) | ARM64 RSS | Windows RSS | Restored | JIT | Interpreted | Fallback |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ripgrep cold | 25.412 | 312.811 | 10.927 (6.196–19.192) | 4423680 | 35176448 | 0 | 226318561 | 0 | 0 |
+| ripgrep warm | 19.219 | 178.633 | 8.779 (4.106–15.988) | 4407296 | 35340288 | 7835 | 226322600 | 0 | 0 |
+| ripgrep interp | 17.935 | 2178.602 | 0.822 (0.576–1.237) | 4423680 | 26853376 | 0 | 0 | 226345416 | 0 |
+| SQLite cold | 7.857 | 166.665 | 4.827 (2.597–5.767) | 3555328 | 32260096 | 0 | 197843319 | 0 | 0 |
+| SQLite warm | 7.727 | 274.158 | 2.956 (2.778–5.103) | 3555328 | 32096256 | 9300 | 197843319 | 0 | 0 |
+| SQLite interp | 7.951 | 1974.246 | 0.404 (0.351–0.430) | 3555328 | 23265280 | 0 | 0 | 197843319 | 0 |
+| Node cold | 39.910 | 1474.363 | 2.660 (1.893–3.383) | 54099968 | 409616384 | 0 | 1021644775 | 0 | 0 |
+| Node warm | 40.787 | 1265.263 | 3.182 (1.841–3.567) | 53968896 | 420020224 | 75381 | 1022031184 | 0 | 0 |
+| Node interp | 40.862 | 14318.855 | 0.277 (0.260–0.320) | 54132736 | 302399488 | 0 | 0 | 1062989192 | 0 |
+
+On a larger 16,515,072-byte warm search with 7,543 matches, bounded blocks and the memory lock change reduced the median from 826.94 ms to 564.70 ms in 17 comparisons. Chaining alone produced a noisy 1.036× paired median. Lock-related frames fell from 424 of 1,331 samples to 26 of 1,587 on the 90,832,896-byte search. An experimental last-page inline load passed the checked-memory cases but increased generated code and did not give a reliable gain across all three applications. On the Node workload the median emitted bytes rose from 44.94 MB to 70.87 MB. It remains out of production.
+
 ## Current blockers and next steps
 
 1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Current gaps include `kernel32.dll!SuspendThread`, `GetThreadContext` and `vcruntime140_1.dll!__CxxFrameHandler4`.
 2. Broaden graphics, COM and managed library support. Current CLI support is a subset of IL and BCL with unsigned sibling assemblies. The runtime has no managed finalization or resurrection. The C# collector tests are separate from native x64 JIT tests. File dialogs remain scripted without hooks or custom templates.
-3. Profile real application throughput. On the larger ripgrep input warm JIT throughput reached 6.330% of native. Memory locks still accounted for 424 of 1,331 samples on a longer warm search. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
+3. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
 
