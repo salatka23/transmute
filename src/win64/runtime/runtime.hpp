@@ -68,6 +68,7 @@ public:
 private:
     struct Module {
         std::string name;
+        std::u16string path;
         Va base{};
         std::optional<PeImage> image;
         unsigned references{}, tls_index{};

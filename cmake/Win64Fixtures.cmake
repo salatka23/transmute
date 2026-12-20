@@ -100,6 +100,13 @@ win64_fixture(late64 DLL ENTRY DllMain HEADERS "${api_header}")
 win64_fixture(modules LIBS "${kernel_lib}" "${guest_dir}/math64.lib" HEADERS "${api_header}")
 add_dependencies(win64_fixture_modules win64_fixture_late64)
 win64_integration(m2_modules modules)
+win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)
+add_test(NAME win64_m2_nested
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/win64/loader/nested.py"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}/nested.exe" "${guest_dir}/late64.dll"
+        "${guest_dir}/math64.dll" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m2_nested PROPERTIES TIMEOUT 40)
 win64_import_library(bad_import)
 win64_fixture(system_exports HEADERS "${api_header}" LIBS "${kernel_lib}" "${guest_dir}/bad_import.lib")
 win64_integration(m2_system_exports system_exports)

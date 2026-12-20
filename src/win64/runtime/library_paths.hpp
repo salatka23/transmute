@@ -17,7 +17,11 @@ public:
     void initialize(std::u16string_view image_name, const std::filesystem::path& host_image);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
-    std::optional<PeImage> load(std::string_view requested, unsigned flags) const;
+    struct Library {
+        PeImage image;
+        std::u16string path;
+    };
+    std::optional<Library> load(std::string_view requested, unsigned flags) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

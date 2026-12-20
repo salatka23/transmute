@@ -25,7 +25,8 @@ std::u16string join(std::u16string directory, std::u16string_view name) {
     return directory;
 }
 
-std::optional<PeImage> read_dll(Files& files, std::u16string_view name) {
+std::optional<LibraryPaths::Library> read_dll(Files& files, std::u16string_view name,
+                                              std::u16string_view application = {}) {
     std::shared_ptr<File> file;
     try {
         file = files.open(name, 0x80000000u, 1, 3);
@@ -43,7 +44,10 @@ std::optional<PeImage> read_dll(Files& files, std::u16string_view name) {
     }
     auto image = PeImage::parse(bytes);
     if (!image.is_dll()) throw FileError(193, "expected DLL");
-    return image;
+    // This name comes from the same pinned file we actually parsed.
+    auto path = files.final_name(*file);
+    if (!application.empty()) path = join(std::u16string(application),path.substr(3));
+    return LibraryPaths::Library{std::move(image),std::move(path)};
 }
 
 template<class T>
@@ -80,15 +84,15 @@ struct LibraryPaths::Impl {
         return files.absolute(path);
     }
 
-    std::optional<PeImage> lookup(std::u16string_view dir, std::u16string_view name) const {
+    std::optional<Library> lookup(std::u16string_view dir, std::u16string_view name) const {
         const auto resolved = canonical(dir);
-        if (application && fold_case(resolved) == app_path) {
-            if (auto result = read_dll(*application, join(u"C:\\", name))) return result;
+        if (application && fold_case(resolved) == fold_case(app_path)) {
+            if (auto result = read_dll(*application, join(u"C:\\", name), app_path)) return result;
         }
         return read_dll(files, join(resolved, name));
     }
 
-    std::optional<PeImage> load(std::u16string name, unsigned flags) const {
+    std::optional<Library> load(std::u16string name, unsigned flags) const {
         if (name.empty() || (flags & ~(allowed_default | dll_load_dir))) return std::nullopt;
         if ((flags & dll_load_dir) && !local_absolute(name)) return std::nullopt;
         const auto separator = name.find_last_of(u"\\/:");
@@ -103,7 +107,7 @@ struct LibraryPaths::Impl {
         const bool legacy = !flags;
         if (legacy || (flags & default_dirs)) flags |= search_dirs;
         if ((flags & app_dir) && application)
-            if (auto value = read_dll(*application, name)) return value;
+            if (auto value = read_dll(*application, name, app_path)) return value;
         if (flags & user_dirs) {
             if (directory && !directory->empty())
                 if (auto value = lookup(*directory, name)) return value;
@@ -171,7 +175,7 @@ LibraryPaths::~LibraryPaths() = default;
 void LibraryPaths::initialize(std::u16string_view image_name, const std::filesystem::path& host_image) {
     std::lock_guard lock(impl_->mutex);
     impl_->image = image_name;
-    impl_->app_path = fold_case(impl_->canonical(image_name.substr(0, image_name.find_last_of(u'\\'))));
+    impl_->app_path = impl_->canonical(image_name.substr(0, image_name.find_last_of(u'\\')));
     impl_->application.reset();
     try {
         impl_->application = impl_->files.application_directory(host_image, darwin::inherited_image_descriptor());
@@ -198,7 +202,7 @@ std::optional<Va> LibraryPaths::dispatch(std::string_view name, Call& call) {
     catch (const MemoryFault&) { call.error(998); return 0; }
 }
 
-std::optional<PeImage> LibraryPaths::load(std::string_view requested, unsigned flags) const {
+std::optional<LibraryPaths::Library> LibraryPaths::load(std::string_view requested, unsigned flags) const {
     std::lock_guard lock(impl_->mutex);
     try { return impl_->load(utf16(requested), flags); }
     catch (const FileError&) { return std::nullopt; }

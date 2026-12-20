@@ -116,6 +116,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     mod.pinned = pinned;
     mod.references = pinned ? 0 : 1;
     if (!main && system_library(name)) {
+        mod.path = u"C:\\Windows\\System32\\" + utf16(name);
         mod.base = native_base_;
         native_base_ += 0x10000;
         const auto base = mod.base;
@@ -126,10 +127,13 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     }
 
     if (main) {
+        mod.path = image_name_;
         mod.image.emplace(PeImage::load(child_image_source(options_.image)));
     } else {
-        mod.image = library_paths_.load(requested,search_flags);
-        if (!mod.image) return 0;
+        auto library = library_paths_.load(requested,search_flags);
+        if (!library) return 0;
+        mod.path = std::move(library->path);
+        mod.image.emplace(std::move(library->image));
     }
     if (main == mod.image->is_dll()) throw std::runtime_error("unexpected PE image type for " + name);
     mod.base = mod.image->preferred_base();
@@ -335,8 +339,7 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
             std::lock_guard lock(modules_mutex_);
             auto it = modules_.find(c.arg(0) ? c.arg(0) : image_base_);
             if (it == modules_.end()) { c.error(126); return 0; }
-            if (it->first == image_base_) result = image_name_;
-            else result = (it->second.image ? u"C:\\" : u"C:\\Windows\\System32\\") + utf16(it->second.name);
+            result = it->second.path;
         }
         const auto capacity = static_cast<unsigned>(c.arg(2));
         if (!capacity) { c.error(122); return 0; }

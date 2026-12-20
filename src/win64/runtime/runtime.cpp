@@ -47,7 +47,13 @@ void Runtime::environment() {
     memory_.write<unsigned>(peb+0xb8,4);
     memory_.write<unsigned>(peb+0x118,10);
     memory_.write<std::uint16_t>(peb+0x120,19045);
-    image_name_ = u"C:\\" + utf16(options_.image.filename().string());
+    // External tools get a synthetic drive-root name. Programs installed
+    // inside the prefix retain their full guest path, independent of cwd.
+    const auto root = std::filesystem::absolute(options_.prefix).lexically_normal();
+    const auto relative = options_.image.lexically_normal().lexically_relative(root);
+    const bool inside = !relative.empty() && *relative.begin() != ".." && relative != ".";
+    image_name_ = inside ? files_.absolute(u"C:\\" + utf16(relative.generic_string()))
+                         : u"C:\\" + utf16(options_.image.filename().string());
     library_paths_.initialize(image_name_,options_.image);
     std::u16string command = quote(image_name_);
     if (!options_.command_line.empty()) command = utf16(options_.command_line);
