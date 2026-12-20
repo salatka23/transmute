@@ -468,6 +468,91 @@ void faults(Pair& p) {
     }
 }
 
+// Intel SDM Vol. 2, REP/REPE/REPZ/REPNE/REPNZ. A page fault restarts
+// CMPS/SCAS with the original flags but the remaining count and indices.
+void compare_restarts(Pair& p) {
+    constexpr auto rw = Read | Write;
+    for (auto m : {&p.reference,&p.translated}) {
+        m->map(data-page_size,page_size,rw);
+        m->map(end,page_size,rw);
+    }
+    const auto before = p.jit.counters().jit_instructions;
+    const auto start = std::chrono::steady_clock::now();
+    unsigned forms = 0;
+    for (unsigned bytes : {1,2,4,8}) for (bool addr32 : {false,true})
+    for (bool backwards : {false,true}) for (bool equal : {false,true})
+    for (unsigned site : {0,1,2}) { // SCAS, CMPS destination, CMPS source
+        const bool cmps = site != 0;
+        const Va high = addr32 ? Va{1} << 36 : 0;
+        const Va delta = backwards ? -Va{bytes} : Va{bytes};
+        const Va boundary = backwards ? data-bytes : end;
+        const Va source = site == 2 ? boundary : data+256;
+        const Va target = site == 2 ? data+512 : boundary;
+        const Va direction = backwards ? 0x400 : 0;
+        Bytes block{0x83,0xc3,1}; // ADD EBX,1 sets AF, PF, SF and OF.
+        if (addr32) block.push_back(0x67);
+        block.push_back(equal ? 0xf3 : 0xf2);
+        if (bytes == 2) block.push_back(0x66);
+        if (bytes == 8) block.push_back(0x48);
+        block.push_back((cmps ? 0xa6 : 0xae) + (bytes != 1));
+        const auto next = code+block.size();
+        block.insert(block.end(),{0x31,0xc0});
+        p.install(block);
+        ++forms;
+        for (auto engine : {&p.interp,&p.jit}) {
+            auto& m = engine == &p.interp ? p.reference : p.translated;
+            for (Va i = 0; i <= 2; ++i) {
+                const Va a = 1, b = equal == (i != 0) ? 1 : 2;
+                m.write(source-i*delta,&a,bytes);
+                m.write(target-i*delta,&b,bytes);
+            }
+            m.protect(backwards ? data-page_size : end,page_size,rw | Guard);
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.rflags |= direction;
+            cpu.gpr[Rax] = 1;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rcx] = high+4;
+            cpu.gpr[Rsi] = high+source-2*delta;
+            cpu.gpr[Rdi] = high+target-2*delta;
+            const Va saved_si = cpu.gpr[Rsi];
+            engine->step(cpu,1);
+            engine->step(cpu,1);
+            engine->step(cpu,1);
+            bool caught = false;
+            try { engine->step(cpu,1); }
+            catch (const MemoryFault& e) { caught = e.guard && e.address == boundary && e.access == Read; }
+            check(caught && cpu.rip == code+3 && cpu.rflags == (0x896 | direction) &&
+                  cpu.gpr[Rbx] == 0x80000000 && cpu.gpr[Rcx] == 2 && cpu.gpr[Rdi] == target &&
+                  cpu.gpr[Rsi] == (cmps ? source : saved_si), "faulted REP compare restart state");
+            engine->step(cpu,1); // The guard is gone. Stop on 1-2 (REPE) or 1-1 (REPNE).
+            check(cpu.rip == next && cpu.rflags == ((equal ? 0x97 : 0x46) | direction) &&
+                  cpu.gpr[Rcx] == 1 && cpu.gpr[Rdi] == target+delta &&
+                  cpu.gpr[Rsi] == (cmps ? source+delta : saved_si), "resumed REP compare result");
+            // The final compared lane still sets flags when count reaches
+            // zero and the repeat predicate itself remains true.
+            cpu.rip = code+3;
+            cpu.gpr[Rcx] = 1;
+            cpu.gpr[Rsi] = source-delta;
+            cpu.gpr[Rdi] = target-delta;
+            engine->step(cpu,1);
+            check(cpu.rip == next && cpu.gpr[Rcx] == 0 &&
+                  cpu.rflags == ((equal ? 0x46 : 0x97) | direction), "REP exhausted count flags");
+            cpu.rip = code+3;
+            cpu.gpr[Rdi] = UINT64_MAX;
+            cpu.rflags = 0x896 | direction;
+            engine->step(cpu,1);
+            check(cpu.rip == next && cpu.gpr[Rdi] == UINT64_MAX && cpu.rflags == (0x896 | direction),
+                  "zero count REP compare changed flags or read guest memory");
+        }
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto retired = p.jit.counters().jit_instructions - before;
+    check(retired == 6*forms && !p.jit.counters().fallback, "REP compare escaped JIT");
+    std::printf("rep_restart_forms=%u retired=%llu fallback=0 time_ms=%.3f\n",forms,retired,
+        std::chrono::duration<double,std::milli>(elapsed).count());
+}
+
 void strings(Pair& p) {
     Cpu cpu;
     cpu.gpr[Rcx] = 3;
@@ -528,6 +613,7 @@ int main() try {
     randomized(pair);
     strings(pair);
     faults(pair);
+    compare_restarts(pair);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"integer JIT: %s\n",e.what());

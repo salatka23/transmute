@@ -411,7 +411,7 @@ class Emitter : public IntegerCode {
             transfer.op = Op::Cmp;
             transfer.src = d.dst;
             transfer.dst = source ? d.src : accumulator;
-            alu(transfer,true);
+            alu(transfer,!d.rep);
         } else {
             get(d, source ? d.src : accumulator, result);
             if (d.op == Op::Lods) transfer.dst = accumulator;
@@ -438,17 +438,18 @@ class Emitter : public IntegerCode {
             store(aux,cpu,reg(Rcx));
             if (compare) {
                 exhausted = mark();
-                emit(0xb4000000 | aux); // CBZ count,next
-                load(9,cpu,flags_at);
-                extract(9,9,1,6);
+                emit(0xb4000000 | aux); // CBZ count,commit_flags
+                // Preserve pre-REP flags across restartable iterations. The
+                // subtraction is zero exactly when the operands are equal.
                 repeat = mark();
-                emit((d.rep == 0xf3 ? 0xb5000000 : 0xb4000000) | 9); // REPE / REPNE
+                emit((d.rep == 0xf3 ? 0xb4000000 : 0xb5000000) | result); // REPE / REPNE
+                fix19(exhausted,mark());
+                update_flags(Op::Cmp,width,lhs,rhs,result);
             } else {
                 repeat = mark();
                 emit(0xb5000000 | aux);
             }
             fix19(zero_count,mark());
-            if (compare) fix19(exhausted,mark());
         }
         imm(9,d.next);
         store(9,cpu,rip_at);

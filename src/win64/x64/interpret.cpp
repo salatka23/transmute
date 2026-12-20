@@ -367,15 +367,18 @@ Word string_step(Cpu& cpu, Memory& memory, const Decoded& d) {
     const bool source = d.op == Op::Movs || d.op == Op::Lods || d.op == Op::Cmps;
     const bool compare = d.op == Op::Cmps || d.op == Op::Scas;
     const Word v = source ? get(cpu, memory, d, d.src) : cpu.gpr[Rax] & mask(bits);
-    if (compare) alu(Op::Cmp, v, get(cpu, memory, d, d.dst), bits, cpu.rflags);
-    else if (d.op == Op::Lods) write_reg(cpu, Rax, v, bits);
-    else put(cpu, memory, d, d.dst, v);
+    const Word other = compare ? get(cpu, memory, d, d.dst) : 0;
+    if (d.op == Op::Lods) write_reg(cpu, Rax, v, bits);
+    else if (!compare) put(cpu, memory, d, d.dst, v);
     if (source) write_reg(cpu, Rsi, cpu.gpr[Rsi] + delta, aw);
     if (d.op != Op::Lods) write_reg(cpu, Rdi, cpu.gpr[Rdi] + delta, aw);
     if (d.rep) {
         write_reg(cpu, Rcx, count - 1, aw);
-        if (count > 1 && (!compare || bool(cpu.rflags & zf) == (d.rep == 0xf3))) return d.rip;
+        if (count > 1 && (!compare || (v == other) == (d.rep == 0xf3))) return d.rip;
     }
+    // A fault in any later iteration must expose the flags from before
+    // the REP instruction. Only publish the final comparison.
+    if (compare) alu(Op::Cmp, v, other, bits, cpu.rflags);
     return d.next;
 }
 
