@@ -49,7 +49,7 @@ Parts split(Bytes bytes) {
     return result;
 }
 
-std::vector<Semantic> signature(Bytes data) {
+std::vector<Semantic> signature(Bytes data, bool input) {
     const auto count = field(data, 0);
     check(count <= 8 && field(data, 4) == 8);
     std::vector<Semantic> entries;
@@ -71,7 +71,12 @@ std::vector<Semantic> signature(Bytes data) {
         entry.reg = field(data, at + 16);
         check(entry.reg < registers.size() && !registers[entry.reg]);
         const auto mask = field(data, at + 20);
-        check(field(data, at + 12) == 3 && (mask & 0xfffff0ffu) == 15);
+        entry.mask = mask & 15;
+        check(field(data, at + 12) == 3 && entry.mask && !(mask & 0xfffff0f0u));
+        // ISGN records the always-read lanes. OSGN records the lanes
+        // never written. This straight-line subset writes its entire output.
+        const auto usage = mask >> 8;
+        check(input ? !(usage & ~entry.mask) : !(usage & entry.mask));
         registers.set(entry.reg);
         entries.push_back(std::move(entry));
     }
@@ -91,12 +96,12 @@ struct Words {
 // symbol name or other arbitrary guest string is spliced into Metal source.
 struct Lowering {
     Program program;
-    Mask inputs, outputs, declared_in, declared_out, assigned, resources, samplers;
-    std::array<unsigned, 8> constant_sizes{};
-    std::bitset<64> written;
+    Mask inputs, outputs, declared_in, declared_out, resources, samplers;
+    std::array<unsigned, 8> constant_sizes{}, input_mask{}, output_mask{}, assigned{};
+    std::array<unsigned, 64> written{};
     unsigned temporaries{};
     std::string body;
-    bool vertex{};
+    bool vertex{}, global_flags{};
 
     void interface() {
         std::string in, out;
@@ -104,16 +109,18 @@ struct Lowering {
         for (const auto& sig : program.inputs) {
             check(!sig.system);
             inputs.set(sig.reg);
+            input_mask[sig.reg] = sig.mask;
             const auto id = std::to_string(sig.reg);
             in += "float4 v" + id + (vertex ? " [[attribute(" : " [[user(locn") + id + ")]];\n";
         }
         for (const auto& sig : program.outputs) {
             outputs.set(sig.reg);
+            output_mask[sig.reg] = sig.mask;
             const auto id = std::to_string(sig.reg);
             if (!vertex) {
                 check(!sig.reg && !sig.index && sig.name == "SV_TARGET" && (!sig.system || sig.system == 64));
             } else if (sig.system == 1) {
-                check(!position && !sig.index && sig.name == "SV_POSITION");
+                check(!position && !sig.index && sig.mask == 15 && sig.name == "SV_POSITION");
                 position = true;
                 out += "float4 v" + id + " [[position]];\n";
             } else {
@@ -122,7 +129,26 @@ struct Lowering {
             }
         }
         check(vertex ? position : outputs.count() == 1);
-        program.msl = "#include <metal_stdlib>\nusing namespace metal;\n";
+        // Floating-point arithmetic flushes subnormal operands and results.
+        // Bitwise moves must preserve their payloads. min/max must return the
+        // non-NaN operand, including for saturation of a NaN to zero.
+        program.msl = R"(#include <metal_stdlib>
+using namespace metal;
+inline float4 tm_ftz(float4 x) {
+    uint4 bits = as_type<uint4>(x);
+    return as_type<float4>(select(bits, bits & 0x80000000u, (bits & 0x7f800000u) == 0u));
+}
+inline float4 tm_min(float4 a, float4 b) {
+    return select(select(fmin(a,b), a, isnan(b)), b, isnan(a));
+}
+inline float4 tm_max(float4 a, float4 b) {
+    return select(select(fmax(a,b), a, isnan(b)), b, isnan(a));
+}
+inline float4 tm_sat(float4 x) {
+    return tm_min(tm_max(tm_ftz(x),float4(0.0f)),float4(1.0f));
+}
+)";
+
         if (!in.empty()) program.msl += "struct Inputs {\n" + in + "};\n";
         if (vertex) program.msl += "struct Outputs {\n" + out + "};\n";
         program.msl += vertex ? "vertex Outputs tm_vertex(" : "fragment float4 tm_pixel(";
@@ -151,7 +177,7 @@ struct Lowering {
                 comma = true;
             }
         }
-        program.msl += vertex ? ") {\nOutputs dst;\n" : ") {\nfloat4 dst;\n";
+        program.msl += vertex ? ") {\nOutputs dst = {};\n" : ") {\nfloat4 dst = float4(0.0f);\n";
     }
 
     static unsigned operand(Words& words, Dword shape) {
@@ -163,6 +189,11 @@ struct Lowering {
 
     void declaration(unsigned opcode, Dword controls, Words& words) {
         check(body.empty());
+        if (opcode == 106) { // dcl_globalFlags, refactoringAllowed
+            check(!global_flags && !(controls & ~1u));
+            global_flags = true;
+            return;
+        }
         if (opcode == 104) { // dcl_temps
             check(!controls && !temporaries);
             temporaries = words.read();
@@ -191,14 +222,16 @@ struct Lowering {
             return;
         }
         const bool input = opcode == 95 || opcode == 98;
-        auto index = operand(words, input ? 0x1010f2 : 0x1020f2);
+        const auto token = words.read(), index = words.read();
+        check((token & ~0xf0u) == (input ? 0x101002u : 0x102002u) && index < 8);
+        const auto mask = (token >> 4) & 15;
         if (input) {
-            // dcl_input or dcl_input_ps linear, all four components.
+            // dcl_input or dcl_input_ps linear.
             check(vertex ? opcode == 95 && !controls : opcode == 98 && controls == 2);
-            check(inputs[index] && !declared_in[index]);
+            check(inputs[index] && !declared_in[index] && mask == input_mask[index]);
             declared_in.set(index);
         } else {
-            check(!controls && outputs[index] && !declared_out[index]);
+            check(!controls && outputs[index] && !declared_out[index] && mask == output_mask[index]);
             auto it = std::ranges::find(program.outputs, index, &Semantic::reg);
             if (opcode == 103) check(vertex && it->system == 1 && words.read() == 1);
             else check(opcode == 101 && (!vertex || !it->system));
@@ -213,83 +246,159 @@ struct Lowering {
         return result;
     }
 
-    std::string source(Words& words, bool scalar = false) {
+    // The consumer determines which post-swizzle components are needed.
+    // For example, dp3 r0.x consumes xyz, while mov r0.x consumes only x.
+    struct Source {
+        std::string value;
+        unsigned available{15};
+
+        std::string read(unsigned lanes) const {
+            check(!(lanes & ~available));
+            return value;
+        }
+    };
+
+    Source source(Words& words, bool scalar = false) {
         auto token = words.read();
-        if (scalar && token == 0x4001)
-            return "as_type<float>(" + std::to_string(words.read()) + "u)";
-        if (!scalar && token == 0x4002) { // immediate32 float4, preserve the original bits
-            std::string expression = "as_type<float4>(uint4(";
+        unsigned modifier = 0;
+        if (token & 0x80000000u) {
+            token &= 0x7fffffffu;
+            const auto extension = words.read();
+            check((extension & ~0xc0u) == 1); // NEG, ABS, ABSNEG, no further extensions
+            modifier = extension >> 6;
+        }
+        Source result;
+        auto& expr = result.value;
+        if (token == 0x4001) {
+            expr = "as_type<float>(" + std::to_string(words.read()) + "u)";
+            if (!scalar) expr = "float4(" + expr + ")";
+        } else if (token == 0x4002) {
+            check(!scalar);
+            expr = "as_type<float4>(uint4(";
             for (unsigned i = 0; i < 4; ++i) {
-                if (i) expression += ",";
-                expression += std::to_string(words.read()) + "u";
+                if (i) expr += ",";
+                expr += std::to_string(words.read()) + "u";
             }
-            return expression + "))";
+            expr += "))";
+        } else {
+            const bool select = (token & 0xfcfu) == 0xau;
+            check(select || (!scalar && (token & 15) == 6));
+            const auto shape = token & ~0xfffu;
+            const auto index = words.read();
+            unsigned valid = 15;
+            if (shape == 0x208000) {
+                const auto vector = words.read();
+                check(index < constant_sizes.size() && vector < constant_sizes[index]);
+                auto& count = program.constants[index];
+                count = std::max(count, std::uint16_t(vector+1));
+                expr = "cb" + std::to_string(index) + "[" + std::to_string(vector) + "]";
+            } else if (shape == 0x100000) {
+                check(index < temporaries);
+                valid = written[index];
+                expr = "r" + std::to_string(index);
+            } else {
+                check(shape == 0x101000 && index < 8 && declared_in[index]);
+                valid = input_mask[index];
+                expr = "src.v" + std::to_string(index);
+            }
+            if (select) {
+                const unsigned lane = (token >> 4) & 3;
+                check(valid & (1u << lane));
+                expr += std::string(".") + "xyzw"[lane];
+                if (!scalar) expr = "float4(" + expr + ")";
+            } else {
+                expr += swizzle(token);
+                for (unsigned lane = 0; lane < 4; ++lane)
+                    if (!(valid & (1u << ((token >> (4 + 2 * lane)) & 3))))
+                        result.available &= ~(1u << lane);
+            }
         }
-        std::string suffix;
-        if (scalar) {
-            check((token & 0xfcfu) == 0xau); // select one component of a register
-            suffix = std::string(".") + "xyzw"[(token >> 4) & 3];
-            token = (token & ~0xfffu) | 6;
-        } else suffix = swizzle(token);
-        const auto shape = token & ~0xff0u;
-        const auto index = words.read();
-        if (shape == 0x208006) {
-            const auto vector = words.read();
-            check(index < constant_sizes.size() && vector < constant_sizes[index]);
-            auto& count = program.constants[index];
-            count = std::max(count, std::uint16_t(vector+1));
-            return "cb" + std::to_string(index) + "[" + std::to_string(vector) + "]" + suffix;
+        if (modifier & 2) expr = "fabs(" + expr + ")";
+        if (modifier & 1) expr = "(-" + expr + ")";
+        return result;
+    }
+
+    std::string sample(Words& words, bool explicit_lod) {
+        check(!vertex);
+        const auto coordinates = source(words);
+        const auto shape = words.read(), texture = words.read();
+        check((shape & ~0xff0u) == 0x107006 && texture < 8 && resources[texture]);
+        const auto sampler = operand(words, 0x106000);
+        check(samplers[sampler]);
+        program.textures |= 1u << texture;
+        program.samplers |= 1u << sampler;
+        const auto view = "t" + std::to_string(texture);
+        const bool array = program.array_textures & (1u << texture);
+        const auto xy = coordinates.read(array ? 7 : 3);
+        auto arguments = "s" + std::to_string(sampler) + ", (" + xy + ").xy";
+        if (array) {
+            // Array coordinates round to nearest even and clamp within the view.
+            arguments += ", uint(clamp(rint((" + xy + ").z),0.0f,float(" +
+                         view + ".get_array_size()-1u)))";
         }
-        if (shape == 0x100006) {
-            check(index < temporaries && written[index]);
-            return "r" + std::to_string(index) + suffix;
+        if (explicit_lod) arguments += ", level(" + source(words,true).value + ")";
+        return view + ".sample(" + arguments + ")" + swizzle(shape);
+    }
+
+    std::string arithmetic(Dword opcode, Words& words, unsigned mask) {
+        if (opcode == 54) return source(words).read(mask); // mov
+        if (opcode == 69 || opcode == 72) return sample(words, opcode == 72);
+        const bool dot = opcode >= 15 && opcode <= 17;
+        const auto lanes = dot ? (1u << (opcode - 13)) - 1 : mask;
+        auto next = [&] { return "tm_ftz(" + source(words).read(lanes) + ")"; };
+        const auto a = next();
+        const auto b = next();
+        std::string expr;
+        switch (opcode) {
+        case 0: expr = a + " + " + b; break; // add
+        case 15: case 16: case 17: { // dp2, dp3, dp4
+            const auto suffix = std::string(".xyzw", opcode - 12);
+            expr = "float4(dot(" + a + suffix + "," + b + suffix + "))";
+            break;
         }
-        check(shape == 0x101006 && index < 8 && declared_in[index]);
-        return "src.v" + std::to_string(index) + suffix;
+        case 50: expr = "fma(" + a + "," + b + "," + next() + ")"; break; // mad
+        case 51: expr = "tm_min(" + a + "," + b + ")"; break;
+        case 52: expr = "tm_max(" + a + "," + b + ")"; break;
+        case 56: expr = a + " * " + b; break; // mul
+        default: throw Invalid{};
+        }
+        return "tm_ftz(" + expr + ")";
     }
 
     void instruction(Dword opcode, Dword controls, Words& words) {
         if ((opcode >= 88 && opcode <= 90) || opcode == 95 || opcode == 98 ||
-            opcode == 101 || opcode == 103 || opcode == 104)
+            opcode == 101 || opcode == 103 || opcode == 104 || opcode == 106)
             return declaration(opcode, controls, words);
-        check(!controls && (opcode == 54 || opcode == 0 || opcode == 56 || (!vertex && (opcode == 69 || opcode == 72))));
-        check(inputs == declared_in && outputs == declared_out);
+        check(!(controls & ~4u) && inputs == declared_in && outputs == declared_out);
         const auto dest = words.read(), index = words.read();
-        const bool temp = dest == 0x1000f2;
+        const bool temp = (dest & ~0xf0u) == 0x100002;
+        const auto mask = (dest >> 4) & 15;
+        check(mask);
         if (temp) check(index < temporaries);
-        else check(dest == 0x1020f2 && index < 8 && outputs[index]);
-        auto expression = source(words);
-        if (opcode == 69 || opcode == 72) { // sample / sample_l
-            const auto shape = words.read(), texture = words.read();
-            check((shape & ~0xff0u) == 0x107006 && texture < 8 && resources[texture]);
-            const auto sampler = operand(words, 0x106000);
-            check(samplers[sampler]);
-            program.textures |= 1u << texture;
-            program.samplers |= 1u << sampler;
-            const auto view = "t" + std::to_string(texture);
-            auto arguments = "s" + std::to_string(sampler) + ", (" + expression + ").xy";
-            if (program.array_textures & (1u << texture)) {
-                // Texture-array coordinates round to nearest even and clamp
-                // within the bound view, independently of the address mode.
-                arguments += ", uint(clamp(rint((" + expression + ").z),0.0f,float(" +
-                             view + ".get_array_size()-1u)))";
-            }
-            if (opcode == 72) arguments += ", level(" + source(words,true) + ")";
-            expression = view + ".sample(" + arguments + ")" + swizzle(shape);
-        } else if (opcode != 54) expression += (opcode == 0 ? " + " : " * ") + source(words);
+        else check((dest & ~0xf0u) == 0x102002 && index < 8 && !(mask & ~output_mask[index]));
+
+        auto expression = arithmetic(opcode, words, mask);
+        if (controls & 4) expression = "tm_sat(" + expression + ")";
+        std::string target;
         if (temp) {
-            if (!written[index]) body += "float4 ";
-            body += "r" + std::to_string(index);
-            written.set(index);
+            target = "r" + std::to_string(index);
+            if (!written[index]) body += "float4 " + target + " = float4(0.0f);\n";
+            written[index] |= mask;
         } else {
-            body += vertex ? "dst.v" + std::to_string(index) : std::string("dst");
-            assigned.set(index);
+            target = vertex ? "dst.v" + std::to_string(index) : std::string("dst");
+            assigned[index] |= mask;
         }
-        body += " = " + expression + ";\n";
+        std::string suffix;
+        if (mask != 15) {
+            suffix = ".";
+            for (unsigned i = 0; i < 4; ++i)
+                if (mask & (1u << i)) suffix += "xyzw"[i];
+        }
+        body += target + suffix + " = (" + expression + ")" + suffix + ";\n";
     }
 
     Program run(Parts parts, Stage stage) {
-        program = {stage, signature(parts.input), signature(parts.output), {}};
+        program = {stage, signature(parts.input, true), signature(parts.output, false), {}};
         vertex = stage == Stage::Vertex;
         interface();
         Words shader{parts.shader};
@@ -300,7 +409,7 @@ struct Lowering {
             const auto length = (op >> 24) & 127;
             check(length && !(op >> 31) && 4 * (length - 1) <= shader.data.size());
             if (op == 0x0100003e) { // ret
-                check(shader.data.empty() && assigned == outputs && outputs.any());
+                check(shader.data.empty() && assigned == output_mask && outputs.any());
                 parameters();
                 program.msl += body + "return dst;\n}\n";
                 return std::move(program);

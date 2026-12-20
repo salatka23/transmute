@@ -286,7 +286,14 @@ Shader Queue::compile(std::string_view source, bool vertex) {
                                            encoding:NSUTF8StringEncoding];
         if (!text) throw std::invalid_argument("invalid generated MSL");
         NSError* error = nil;
-        auto library = [impl_->device newLibraryWithSource:text options:nil error:&error];
+        // DXBC observes NaNs, signed zero, and separate instructions.
+        auto options = [[MTLCompileOptions alloc] init];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
+        else
+#endif
+            options.fastMathEnabled = NO;
+        auto library = [impl_->device newLibraryWithSource:text options:options error:&error];
         if (!library) {
             const auto* detail = error.localizedDescription.UTF8String;
             throw std::runtime_error(detail ? detail : "Metal shader compilation failed");

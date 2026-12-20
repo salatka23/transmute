@@ -13,7 +13,7 @@ namespace transmute::win64::dxbc {
 enum class Stage { Vertex, Pixel };
 struct Semantic {
     std::string name;
-    unsigned index{}, reg{}, system{};
+    unsigned index{}, reg{}, system{}, mask{};
     bool operator==(const Semantic&) const = default;
 };
 struct Program {
@@ -26,7 +26,7 @@ struct Program {
     std::array<std::uint16_t, 8> constants{};
 };
 
-// Restricted DXContainer 1.0, SHDR shader model 4.0, float4 registers.
+// Restricted DXContainer 1.0, SHDR shader model 4.0, float registers.
 // Unknown instruction, operand, declaration or interface forms are rejected.
 std::optional<Program> translate(std::span<const std::byte> container, Stage stage);
 
