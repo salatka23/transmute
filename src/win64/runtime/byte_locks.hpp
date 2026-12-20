@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -14,7 +15,8 @@ public:
     ByteLocks(std::shared_ptr<Domain>, std::uint64_t inode);
     ~ByteLocks();
 
-    void acquire(std::uint64_t offset, std::uint64_t length, bool exclusive, bool immediate, bool asynchronous);
+    void acquire(std::uint64_t offset, std::uint64_t length, bool exclusive, bool immediate, bool asynchronous,
+                 const std::atomic<bool>& stopping);
     void release(std::uint64_t offset, std::uint64_t length);
     void check(std::uint64_t offset, std::uint64_t length, bool write);
     void close() noexcept;

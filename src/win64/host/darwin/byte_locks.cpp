@@ -182,14 +182,18 @@ ByteLocks::ByteLocks(std::shared_ptr<Domain> owner, Offset inode)
     : impl_(std::make_unique<Impl>(std::move(owner), inode)) {}
 ByteLocks::~ByteLocks() { close(); }
 
-void ByteLocks::acquire(Offset offset, Offset length, bool exclusive, bool immediate, bool asynchronous) {
+void ByteLocks::acquire(Offset offset, Offset length, bool exclusive, bool immediate, bool asynchronous,
+                        const std::atomic<bool>& stopping) {
     const auto range = range_of(offset, length, exclusive);
     auto& p = *impl_;
     std::unique_lock lock(p.guard);
     for (;;) {
-        if (p.closed) throw FileError(995, "lock owner closed");
+        if (p.closed || stopping.load()) throw FileError(995, "lock owner closed");
         if (p.fd < 0) p.fd = p.domain->open(p.name, true);
-        p.records.reserve(p.records.size() + 1);
+        // Reserve storage before changing the kernel lock. A failed
+        // allocation must leave no untracked native range behind.
+        if (p.records.size() == p.records.capacity())
+            p.records.reserve(std::max<std::size_t>(4, p.records.size() * 2));
         if (p.try_lock(range)) {
             p.records.push_back(range);
             return;

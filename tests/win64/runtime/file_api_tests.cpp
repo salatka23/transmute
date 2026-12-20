@@ -302,6 +302,33 @@ void byte_locks(Process& p, const fs::path& prefix, char* executable) {
     check(p("CloseHandle", {a}) && p("CloseHandle", {b}) && p("DeleteFileA", {path}), "lock cleanup");
 }
 
+void hostile_locks(const fs::path& scratch) {
+    const auto outside = scratch / "separate";
+    fs::create_directory(outside);
+    const auto sentinel = outside / "owned";
+    std::ofstream(sentinel) << "original";
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        const auto root = scratch / ("lock-prefix-" + std::to_string(scenario));
+        Process p(root);
+        p.string(path,"target");
+        const auto h = p("CreateFileA",{path,rw,7,0,2,0,0});
+        check(h != invalid,"hostile prefix setup");
+        const auto meta = root / ".transmute";
+        if (!scenario) fs::create_directory_symlink(outside,meta);
+        else {
+            fs::create_directory(meta);
+            const auto leaf = meta / ("byte-lock-" + std::to_string(p.files.info(u"target").index));
+            if (scenario == 1) fs::create_symlink(sentinel,leaf);
+            if (scenario == 2) fs::create_hard_link(sentinel,leaf);
+            if (scenario == 3) std::ofstream(leaf) << "other";
+        }
+        check(!p("LockFile",{h,2,0,1,0}) && p.last == 5 && p("CloseHandle",{h}),"unsafe lock proxy accepted");
+    }
+    std::string contents;
+    check((std::ifstream(sentinel) >> contents) && contents == "original" &&
+          std::distance(fs::directory_iterator(outside),fs::directory_iterator{}) == 1, "lock escaped prefix");
+}
+
 void blocked_ports(Process& p) {
     auto& m = p.memory;
     for (bool shutdown : {false,true}) {
@@ -392,6 +419,7 @@ int main(int argc, char** argv) try {
     coherent_views(p, root);
     time_and_paths(p);
     byte_locks(p, root, argv[0]);
+    hostile_locks(scratch.path);
     blocked_ports(p);
     std::printf("file_api_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());

@@ -297,7 +297,7 @@ struct FileApi::Impl {
     Files& files;
     std::mutex mutex;
     CompletionPorts ports;
-    bool stopping{};
+    std::atomic<bool> stopping{};
     std::map<Va, Handle> handles;
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
     std::map<Va, std::shared_ptr<MemoryView>> views;
@@ -351,7 +351,7 @@ struct FileApi::Impl {
                 throw FileError(50, "overlapped file lock event unsupported");
         } else at = pair(1);
         auto& locks = file->byte_locks();
-        if (acquire) locks.acquire(at, length, flags & 2, flags & 1, completion.overlapped);
+        if (acquire) locks.acquire(at, length, flags & 2, flags & 1, completion.overlapped, stopping);
         else locks.release(at, length);
         if (extended) {
             m.write(overlap, std::array<Va,2>{});
@@ -675,9 +675,9 @@ struct FileApi::Impl {
 FileApi::FileApi(Files& files) : impl_(std::make_unique<Impl>(files)) {}
 FileApi::~FileApi() = default;
 void FileApi::request_stop() {
+    impl_->stopping = true;
     impl_->ports.request_stop();
     std::lock_guard lock(impl_->mutex);
-    impl_->stopping = true;
     for (auto& [token, handle] : impl_->handles)
         if (auto* file = std::get_if<OpenFile>(&handle)) file->file->cancel_locks();
 }
