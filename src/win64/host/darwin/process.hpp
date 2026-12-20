@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -32,7 +33,9 @@ public:
 
     bool readable() const { return readable_; }
     std::size_t read(void* data, std::size_t size);
-    void write(const void* data, std::size_t size);
+    std::size_t write(const void* data, std::size_t size);
+    bool nowait() const { return nowait_.load(); }
+    void nowait(bool mode);
     std::pair<std::size_t, std::size_t> peek(void* data, std::size_t size);
 
 private:
@@ -40,6 +43,7 @@ private:
     Pipe(int fd, bool readable) : fd_(fd), readable_(readable) {}
     int fd_;
     bool readable_;
+    std::atomic<bool> nowait_{};
     std::mutex mutex_;
 };
 

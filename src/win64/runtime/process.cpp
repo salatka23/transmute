@@ -66,6 +66,7 @@ constexpr std::string_view names[]{
     "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId",
     "GetStartupInfoW", "GetStartupInfoA", "WaitForSingleObject", "WaitForSingleObjectEx",
     "CloseHandle", "ReadFile", "WriteFile", "GetFileType",
+    "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
     "NtQueryInformationFile", "NtQueryVolumeInformationFile"
 };
 
@@ -108,7 +109,8 @@ void check_image(File& file) {
         throw FileError(193, "expected PE32+ executable");
 }
 
-Va stream_information(std::string_view name, Call& call, unsigned type, bool reader, Dword access) {
+Va stream_information(std::string_view name, Call& call, unsigned type, bool reader, Dword access,
+                      bool nowait = false) {
     constexpr Dword bad_class = 0xc0000003u, bad_length = 0xc0000004u, bad_address = 0xc0000005u;
     auto finish = [&](Dword code, Dword size = 0) -> Va {
         call.memory.write(call.arg(1),std::array<Va,2>{code,size});
@@ -129,7 +131,8 @@ Va stream_information(std::string_view name, Call& call, unsigned type, bool rea
         } else if (kind == 16) { // FileModeInformation, synchronous non-alertable
             result[0] = 0x20;
         } else if (kind == 23 && type == 3) {
-            // FilePipeInformation. A synchronous byte stream queues blocking I/O.
+            // FilePipeInformation. ReadMode is byte, CompletionMode is per endpoint.
+            result[1] = nowait;
             length = 8;
         } else return finish(bad_class);
         if (Dword(call.arg(3)) < length) return finish(bad_length);
@@ -187,9 +190,10 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe) {
         for (Dword done = 0; done < bytes;) {
             const auto part = std::min<std::size_t>(bytes - done, chunk.size());
             m.read(buffer + done, chunk.data(), part);
-            pipe->write(chunk.data(), part);
-            done += Dword(part);
+            const auto sent = pipe->write(chunk.data(), part);
+            done += Dword(sent);
             m.write(arg(3), done);
+            if (sent != part) break;
         }
     }
     return 1;
@@ -380,16 +384,54 @@ struct ProcessApi::Impl {
             if (handle >= 0x100 && handle <= 0x102) {
                 const auto index = unsigned(handle - 0x100);
                 if (!standard[index]) return 0xc0000008u;
-                return stream_information(name,call,Pipe::standard_type(index),!index,UINT32_MAX);
+                return stream_information(name,call,Pipe::standard_type(index),!index,UINT32_MAX,
+                                          !index && input && input->nowait());
             }
             if (handle < first_handle || handle >= handle_limit) return std::nullopt;
             const auto it = handles.find(handle);
             if (it == handles.end()) return 0xc0000008u;
             const auto& object = it->second;
             if (object.stream >= 0)
-                return stream_information(name,call,Pipe::standard_type(object.stream),!object.stream,object.access);
-            if (object.pipe) return stream_information(name,call,3,object.pipe->readable(),object.access);
+                return stream_information(name,call,Pipe::standard_type(object.stream),!object.stream,object.access,
+                                          !object.stream && input && input->nowait());
+            if (object.pipe)
+                return stream_information(name,call,3,object.pipe->readable(),object.access,object.pipe->nowait());
             return 0xc0000008u;
+        }
+        if (name == "SetNamedPipeHandleState" || name.starts_with("GetNamedPipeHandleState")) {
+            int index = -1;
+            Dword access = UINT32_MAX;
+            Pipe::Ptr pipe;
+            if (handle >= 0x100 && handle <= 0x102) {
+                index = int(handle - 0x100);
+                if (!standard[index]) throw FileError(6,"closed standard handle");
+            } else {
+                const auto& object = get(handle);
+                index = object.stream;
+                pipe = object.pipe;
+                access = object.access;
+            }
+            if (index >= 0) {
+                if (Pipe::standard_type(index) != 3) throw FileError(6,"not a pipe");
+                if (!index) pipe = input;
+            } else if (!pipe) throw FileError(6,"not a pipe");
+            if (name == "SetNamedPipeHandleState") {
+                if (!(access & 0x50000100u)) throw FileError(5,"missing write attributes");
+                // Local anonymous pipes have byte mode and no network collection settings.
+                if (call.arg(2) || call.arg(3)) throw FileError(87,"remote collection on a local pipe");
+                if (call.arg(1)) {
+                    const auto flags = call.memory.read<Dword>(call.arg(1));
+                    if (flags & ~1u) throw FileError(87,"invalid byte pipe mode");
+                    if (pipe) pipe->nowait(flags != 0);
+                    else if (flags) throw FileError(50,"nonblocking host stdio unavailable");
+                }
+            } else {
+                if (!(access & 0x90000080u)) throw FileError(5,"missing read attributes");
+                if (call.arg(3) || call.arg(4) || call.arg(5)) throw FileError(87,"not a remote pipe");
+                if (call.arg(1)) call.memory.write(call.arg(1),Dword(pipe && pipe->nowait()));
+                if (call.arg(2)) call.memory.write(call.arg(2),Dword(1));
+            }
+            return 1;
         }
         if (name == "GetStartupInfoA" || name == "GetStartupInfoW") {
             std::array<Dword, 26> startup{};

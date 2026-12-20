@@ -5,6 +5,8 @@ typedef BOOL (*Pipe)(HANDLE*,HANDLE*,void*,DWORD);
 typedef DWORD (*Type)(HANDLE);
 typedef HANDLE (*Standard)(DWORD);
 typedef BOOL (*Status)(HANDLE,DWORD*);
+typedef BOOL (*SetPipe)(HANDLE,DWORD*,DWORD*,DWORD*);
+typedef BOOL (*GetPipe)(HANDLE,DWORD*,DWORD*,DWORD*,DWORD*,void*,DWORD);
 typedef DWORD (*Query)(HANDLE,uintptr_t*,void*,DWORD,DWORD);
 
 int main(void) {
@@ -15,6 +17,10 @@ int main(void) {
     Type type = (Type)GetProcAddress(k,"GetFileType");
     Standard standard = (Standard)GetProcAddress(k,"GetStdHandle");
     Status status = (Status)GetProcAddress(k,"GetExitCodeProcess");
+    SetPipe set_pipe = (SetPipe)GetProcAddress(k,"SetNamedPipeHandleState");
+    GetPipe get_pipe = (GetPipe)GetProcAddress(k,"GetNamedPipeHandleStateW");
+    GetPipe get_pipe_a = (GetPipe)GetProcAddress(k,"GetNamedPipeHandleStateA");
+    if (!set_pipe || !get_pipe || !get_pipe_a) return 35;
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     Query query = (Query)GetProcAddress(nt,"NtQueryInformationFile");
     Query volume = (Query)GetProcAddress(nt,"NtQueryVolumeInformationFile");
@@ -35,6 +41,21 @@ int main(void) {
     if (query(writer,io,mode,8,23) || mode[0] || mode[1] || volume(reader,io,mode,8,4) ||
         mode[0] != 0x11 || mode[1]) return 33;
     if (query(reader,io,mode,3,16) != 0xc0000004 || io[0] != 0xc0000004 || io[1]) return 34;
+    HANDLE shadow;
+    DWORD flags = 1, instances = 0;
+    if (!duplicate(p,reader,p,&shadow,0,FALSE,2) || !set_pipe(shadow,&flags,NULL,NULL) ||
+        !get_pipe(reader,&result,&instances,NULL,NULL,NULL,0) || result != 1 || instances != 1 ||
+        query(reader,io,mode,8,23) || mode[0] || mode[1] != 1) return 36;
+    char empty;
+    if (ReadFile(reader,&empty,1,&result,NULL) || GetLastError() != 232 || result) return 37;
+    flags = 2;
+    if (set_pipe(reader,&flags,NULL,NULL) || GetLastError() != 87 ||
+        set_pipe(reader,NULL,&flags,NULL) || GetLastError() != 87 ||
+        !get_pipe_a(shadow,&result,NULL,NULL,NULL,NULL,0) || result != 1) return 38;
+    flags = 0;
+    if (!set_pipe(reader,&flags,NULL,NULL) || !CloseHandle(shadow) ||
+        !get_pipe(reader,&result,NULL,NULL,NULL,NULL,0) || result ||
+        !set_pipe(writer,&flags,NULL,NULL)) return 39;
     if (!WriteFile(writer,"test",4,&result,NULL) || result != 4 || !CloseHandle(writer)) return 25;
     char data[4];
     if (!ReadFile(reader,data,4,&result,NULL) || result != 4 || memcmp(data,"test",4) ||
@@ -44,7 +65,9 @@ int main(void) {
         type(out) != type(copy) || !info(copy,&result) || result != 1) return 27;
     if (WriteFile(alias,"bad",3,&result,NULL) || GetLastError() != 6) return 28;
     if (!duplicate(p,out,p,&denied,0,FALSE,0) || WriteFile(denied,"bad",3,&result,NULL) ||
-        GetLastError() != 5 || !CloseHandle(denied)) return 29;
+        GetLastError() != 5 || set_pipe(denied,&flags,NULL,NULL) || GetLastError() != 5 ||
+        !CloseHandle(denied)) return 29;
+    if (type(copy) == 3 && !set_pipe(copy,&flags,NULL,NULL)) return 40;
     if (!WriteFile(out,"original ",9,&result,NULL) || result != 9 || !CloseHandle(out) ||
         WriteFile(out,"bad",3,&result,NULL) || GetLastError() != 6) return 30;
     if (!WriteFile(copy,"duplicate pipe=test\n",20,&result,NULL) || result != 20 ||

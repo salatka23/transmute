@@ -196,27 +196,57 @@ Pipe::Ptr Pipe::inherited_stdin() {
 
 Pipe::~Pipe() { close(fd_); }
 
+void Pipe::nowait(bool mode) {
+    // Darwin can block send(2) on a full Unix socket even with MSG_DONTWAIT.
+    // Only the writer endpoint of a private guest socketpair changes flags.
+    // Reader mode uses recv flags, including for inherited standard input.
+    if (!readable_ && nowait() != mode) {
+        const int flags = fcntl(fd_, F_GETFL);
+        if (flags < 0 || fcntl(fd_, F_SETFL, mode ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) < 0)
+            fail("set byte-pipe wait mode");
+    }
+    nowait_.store(mode);
+}
+
 std::size_t Pipe::read(void* data, std::size_t size) {
     if (!readable_) throw FileError(5, "not a pipe reader");
     if (!size) return 0;
-    std::lock_guard lock(mutex_);
-    auto n = read_retry(fd_, data, size);
+    std::unique_lock lock(mutex_, std::defer_lock);
+    ssize_t n;
+    if (nowait()) {
+        // Per-operation flags preserve inherited descriptors and host settings.
+        do { n = recv(fd_, data, size, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            throw FileError(232, "empty pipe");
+    } else {
+        lock.lock();
+        n = read_retry(fd_, data, size);
+    }
     if (n < 0) fail("read pipe");
     if (!n) throw FileError(109, "pipe closed");
     return static_cast<std::size_t>(n);
 }
 
-void Pipe::write(const void* data, std::size_t size) {
+std::size_t Pipe::write(const void* data, std::size_t size) {
     if (readable_) throw FileError(5, "not a pipe writer");
+    if (nowait()) {
+        ssize_t n;
+        do { n = send(fd_, data, size, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        if (n < 0) fail("write pipe");
+        return static_cast<std::size_t>(n);
+    }
     std::lock_guard lock(mutex_);
     auto* bytes = static_cast<const std::byte*>(data);
     for (std::size_t pos = 0; pos < size;) {
         auto n = ::write(fd_, bytes + pos, size - pos);
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return pos;
         if (n < 0) fail("write pipe");
         if (!n) throw FileError(109, "pipe closed");
         pos += static_cast<std::size_t>(n);
     }
+    return size;
 }
 
 std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {

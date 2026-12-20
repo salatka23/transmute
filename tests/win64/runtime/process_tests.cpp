@@ -136,6 +136,30 @@ void pipes(Process& p) {
     check(p("CloseHandle", {m.read<Va>(outputs)}), "second pipe close");
     check(!p("WriteFile", {m.read<Va>(outputs + 8), data, 4, count, 0}) && p.last == 109, "SIGPIPE handling");
     check(p("CloseHandle", {m.read<Va>(outputs + 8)}), "close broken pipe");
+    check(p("CreatePipe", {outputs, outputs + 8, 0, 0}), "nonblocking pipe");
+    const auto rx = m.read<Va>(outputs), tx = m.read<Va>(outputs + 8);
+    m.write(count + 4, 1u);
+    check(p("SetNamedPipeHandleState", {rx, count + 4, 0, 0}) &&
+          p("SetNamedPipeHandleState", {tx, count + 4, 0, 0}), "PIPE_NOWAIT");
+    check(!p("SetNamedPipeHandleState", {tx, 0x13fff, 0, 0}) && p.last == 998,
+          "pipe state pointer checked");
+    constexpr Va payload = 0x12000;
+    unsigned sent = 0, received = 0;
+    for (unsigned i = 0; i < 2048; ++i) {
+        check(p("WriteFile", {tx, payload, 8192, count, 0}), "nonblocking write");
+        const auto n = m.read<unsigned>(count);
+        if (!n) break;
+        sent += n;
+    }
+    check(sent && !m.read<unsigned>(count), "full pipe must return without waiting");
+    while (p("ReadFile", {rx, payload, 8192, count, 0})) {
+        const auto n = m.read<unsigned>(count);
+        check(n && n <= sent - received, "short byte-pipe read");
+        received += n;
+    }
+    check(p.last == 232 && sent == received && !m.read<unsigned>(count), "read until ERROR_NO_DATA");
+    check(p("CloseHandle", {tx}) && !p("ReadFile", {rx, payload, 8192, count, 0}) && p.last == 109 &&
+          p("CloseHandle", {rx}), "nonblocking EOF distinct from empty pipe");
     // More pairs than the default Darwin per-process soft descriptor limit.
     for (unsigned i = 0; i < 256; ++i) {
         check(p("CreatePipe", {outputs, outputs + 8, 0, 0}) &&
