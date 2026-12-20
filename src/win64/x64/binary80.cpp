@@ -86,10 +86,9 @@ Binary80 Arithmetic::load_real(U64 raw, unsigned width) {
         return make(sig << shift,bias + 1 - source_bias - shift,minus);
     }
     if (e == 2 * source_bias + 1) {
-        if (sig && !(sig & quiet)) {
-            flags |= invalid;
-            sig |= quiet;
-        }
+        // A memory arithmetic operand retains its signaling bit until
+        // NaN selection. FLD quiets its source when committing the push.
+        if (sig && !(sig & quiet)) flags |= invalid;
         return make(sig | integer_bit,0x7fff,minus);
     }
     return make(sig | integer_bit,bias + e - source_bias,minus);
@@ -151,25 +150,39 @@ U64 Arithmetic::store_real(Binary80 value, unsigned width) {
         return sign_bit | infinity | payload;
     }
     if (!value.significand) return sign_bit;
-    int e = std::max(1,exponent(value)) - bias + target_bias;
-    const auto distance = 63-fraction + static_cast<unsigned>(std::max(0,1-e));
-    auto rounded = round_right(value.significand,distance,minus,rounding());
-    auto magnitude = static_cast<U64>(rounded.value);
-    if (magnitude == 2 * leading) {
-        magnitude >>= 1;
+    // First round to the destination precision with an unbounded
+    // exponent. A carry may turn a tiny value into the minimum normal.
+    const int initial_e = std::max(1,exponent(value)) - bias + target_bias;
+    int e = initial_e;
+    auto rounded = round_right(value.significand,63-fraction,minus,rounding());
+    if (rounded.value == 2 * leading) {
+        rounded.value >>= 1;
         ++e;
     }
+    // Intel SDM vol. 1 §8.5.6. For an unmasked memory-store range
+    // exception the caller suppresses the write and pop. Neither PE nor
+    // C1 is generated, and exact tiny results still signal underflow.
     if (e >= 2 * target_bias + 1) {
+        flags |= overflow;
+        if (!(control & overflow)) return 0;
         const bool to_infinity = rounding() == 0 || rounding() == (minus ? 1u : 2u);
-        flags |= overflow | inexact | (to_infinity ? c1 : 0u);
+        flags |= inexact | (to_infinity ? c1 : 0u);
         return sign_bit | (to_infinity ? infinity : infinity-1);
     }
-    flags |= rounded.status();
     if (e <= 0) {
+        if (!(control & underflow)) {
+            flags |= underflow;
+            return 0;
+        }
+        // Round the original value directly to avoid double rounding.
+        const auto distance = 63-fraction + static_cast<unsigned>(1-initial_e);
+        rounded = round_right(value.significand,distance,minus,rounding());
+        flags |= rounded.status();
         if (rounded.lost) flags |= underflow;
-        return sign_bit | magnitude; // May have rounded to the minimum normal.
+        return sign_bit | static_cast<U64>(rounded.value);
     }
-    return sign_bit | (U64(e) << fraction) | (magnitude & (leading-1));
+    flags |= rounded.status();
+    return sign_bit | (U64(e) << fraction) | (static_cast<U64>(rounded.value) & (leading-1));
 }
 
 namespace {
@@ -287,7 +300,10 @@ Binary80 Arithmetic::binary(Math op, Binary80 x, Binary80 y) {
         flags |= invalid;
         return indefinite;
     }
-    if (is_nan(x) || is_nan(y)) return nan_result(*this,x,y);
+    if (is_nan(x) || is_nan(y)) {
+        flags &= ~denormal; // NaN handling precedes a memory operand's DE.
+        return nan_result(*this,x,y);
+    }
     if (op == Math::Subtract) y.sign_exponent ^= sign;
     const bool x_inf = is_infinite(x), y_inf = is_infinite(y);
     const bool minus = negative(x) != negative(y);
@@ -299,7 +315,7 @@ Binary80 Arithmetic::binary(Math op, Binary80 x, Binary80 y) {
         return indefinite;
     }
     if (op == Math::Divide && !y.significand && !x_inf) {
-        flags |= divide_by_zero;
+        flags = (flags & ~denormal) | divide_by_zero;
         return make(integer_bit,0x7fff,minus);
     }
     if (tiny_input(x) || tiny_input(y)) flags |= denormal;

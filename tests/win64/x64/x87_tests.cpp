@@ -615,6 +615,135 @@ void range_exceptions(Pair& p) {
           cpu.x87.status == 1,"x87 quiet NaN priority over signaling operand");
 }
 
+void store_range_exceptions(Pair& p) {
+    // Intel SDM Vol. 1 §§8.5.4–6. Unmasked #O/#U on stores suppress both
+    // the write and the pop. No new PE or round-up flag is reported.
+    constexpr auto target = data+7;
+    constexpr Va sentinel = 0x1122334455667788;
+    unsigned errors{};
+    for (bool wide : {false,true}) for (bool pop : {false,true}) {
+        const auto opcode = std::uint8_t(wide ? 0xdd : 0xd9);
+        const auto modrm = std::uint8_t(pop ? 0x19 : 0x11);
+        const int bias = wide ? 1023 : 127;
+        for (bool large : {false,true}) for (bool exact : {false,true}) {
+            // ±2^-127 and ±2^-1023 are exact subnormals. ±2^128 and
+            // ±2^1024 overflow. A low significand bit makes these inexact.
+            const auto exception = large ? 8u : 16u;
+            const auto status = large ? 0xc0000091u : 0xc0000093u;
+            const auto exponent = std::uint16_t((pop ? 0xbfff : 0x3fff) + (large ? bias+1 : -bias));
+            const Binary80 value{0x8000000000000000ull | !exact,exponent};
+            p.install({0x83,0xc3,1,opcode,modrm,0x9b,0x31,0xc0});
+            p.put(target,sentinel);
+            for (auto engine : {&p.interp,&p.jit}) {
+                auto& memory = engine == &p.interp ? p.reference : p.translated;
+                const auto version = memory.generation(target);
+                Cpu cpu;
+                cpu.rip = code;
+                cpu.gpr[Rbx] = 0x7fffffff;
+                cpu.gpr[Rcx] = target;
+                cpu.x87.control &= ~exception;
+                cpu.x87.status = 0x200;
+                cpu.x87.tags = 0xfffc;
+                cpu.x87.regs[0] = value;
+                bool caught = false;
+                try {
+                    if (engine == &p.interp) engine->step(cpu,1);
+                    engine->step(cpu,2); // FST/FSTP terminates a block.
+                    engine->step(cpu,2); // FWAIT reports the store exception.
+                } catch (const CpuFault& e) { caught = e.address == code+5 && e.code == status; }
+                if (!caught || cpu.rip != code+5 || cpu.rflags != 0x896 || cpu.gpr[Rbx] != 0x80000000 ||
+                    cpu.x87.status != (0x8080|exception) || cpu.x87.regs[0] != value ||
+                    cpu.x87.tags != 0xfffc || cpu.x87.ip != code+3 || cpu.x87.dp != target ||
+                    version != memory.generation(target) || memory.read<Va>(target) != sentinel) {
+                    std::fprintf(stderr,"%s FST%s m%d %s %s trap=%d SW=%#x\n",
+                        engine == &p.interp ? "interpreter" : "JIT",pop ? "P" : "",wide ? 64 : 32,
+                        large ? "overflow" : "underflow",exact ? "exact" : "inexact",caught,cpu.x87.status);
+                    ++errors;
+                }
+            }
+        }
+
+        // A value just below the normal boundary can round to a normal
+        // result at destination precision with an unbounded exponent.
+        for (bool masked : {false,true}) {
+            Cpu cpu;
+            cpu.gpr[Rcx] = target;
+            cpu.x87.tags = 0xfffc;
+            if (!masked) cpu.x87.control &= ~16u;
+            cpu.x87.regs[0] = {UINT64_MAX,std::uint16_t(0x3fff-bias)};
+            p.put(target,sentinel);
+            p.run(cpu,{opcode,modrm});
+            const Va expected = wide ? 0x0010000000000000ull : 0x1122334400800000ull;
+            if (p.reference.read<Va>(target) != expected || cpu.x87.status != ((pop ? 0x800 : 0) | 0x220))
+                ++errors;
+        }
+
+        // With UM masked, exact tiny results are stored normally and
+        // inexact tiny results add UE and PE. No state outside m32/m64 changes.
+        for (bool exact : {false,true}) {
+            Cpu cpu;
+            cpu.gpr[Rcx] = target;
+            cpu.x87.tags = 0xfffc;
+            cpu.x87.regs[0] = {0x8000000000000000ull | !exact,std::uint16_t(0x3fff-bias)};
+            p.put(target,sentinel);
+            p.run(cpu,{opcode,modrm});
+            const Va expected = wide ? 0x0008000000000000ull : 0x1122334400400000ull;
+            check(p.reference.read<Va>(target) == expected &&
+                  cpu.x87.status == ((pop ? 0x800 : 0) | (exact ? 0 : 0x30)) &&
+                  cpu.x87.tags == (pop ? 0xffff : 0xfffc),"masked x87 tiny store or TOP");
+        }
+    }
+    check(!errors,"unmasked x87 store range exception status or precision");
+}
+
+void memory_operand_priority(Pair& p) {
+    // Intel SDM Vol. 1 Table 4-7 and §4.9.2. An m32/m64 operand is
+    // widened for arithmetic, but is not a separate FLD instruction.
+    constexpr auto address = data+11;
+    constexpr Binary80 quiet{0xc000000000000005ull,0xffff};
+    unsigned errors{};
+    for (bool wide : {false,true}) {
+        const auto opcode = std::uint8_t(wide ? 0xdc : 0xd8);
+        const auto load = std::uint8_t(wide ? 0xdd : 0xd9);
+        const Va snan = wide ? 0x7ff0000000000123ull : 0x7f800123u;
+        p.put(address,snan);
+        Cpu cpu;
+        cpu.gpr[Rcx] = address;
+        p.run(cpu,{load,0x01}); // A standalone FLD quiets the SNaN.
+        const auto payload = Va{0x123} << (wide ? 11 : 40);
+        check(cpu.x87.regs[7] == Binary80{0xc000000000000000ull | payload,0x7fff} &&
+              cpu.x87.status == 0x3801,"FLD failed to quiet an m32/m64 SNaN");
+        cpu.x87.regs[7] = quiet;
+        cpu.x87.status = 0x3800;
+        p.run(cpu,{opcode,0x01}); // FADD QNaN, SNaN: the quiet operand wins.
+        if (cpu.x87.regs[7] != quiet || cpu.x87.status != 0x3801) ++errors;
+
+        p.put(address,Va{1}); // smallest positive subnormal in either format
+        cpu.x87.control &= ~2u; // unmask DE to catch a premature load exception
+        cpu.x87.regs[7] = quiet;
+        cpu.x87.status = 0x3800;
+        p.run(cpu,{opcode,0x01});
+        if (cpu.x87.regs[7] != quiet || cpu.x87.status != 0x3800) ++errors;
+
+        cpu.x87.regs[7] = {};
+        cpu.x87.tags = 0x7fff;
+        cpu.x87.status = 0x3800;
+        p.run(cpu,{opcode,0x39}); // FDIVR m32/m64: tiny finite / +0
+        if (cpu.x87.regs[7] != Binary80{0x8000000000000000ull,0x7fff} ||
+            cpu.x87.status != 0x3804) ++errors;
+
+        // A genuine denormal operation must still remain pending.
+        cpu.x87.regs[7] = {0x8000000000000000ull,0x3fff};
+        cpu.x87.tags = 0x3fff;
+        cpu.x87.status = 0x3800;
+        p.run(cpu,{opcode,0x01});
+        check(cpu.x87.regs[7] == Binary80{0x8000000000000000ull,0x3fff} &&
+              cpu.x87.status == 0xb882,"x87 memory operand lost unmasked DE");
+    }
+    if (errors) std::fprintf(stderr,"x87 memory operand priority failures=%u\n",errors);
+    check(!errors,"x87 memory operand exceptions were treated as a separate load");
+}
+
 void conversion_reference(Pair& p) {
     // All finite binary64 inputs are exactly representable in binary80.
     // The host's direct IEEE binary64 -> binary32 instruction gives an
@@ -873,6 +1002,8 @@ int main(int argc, char** argv) try {
     comparison(pair);
     remainders(pair);
     range_exceptions(pair);
+    store_range_exceptions(pair);
+    memory_operand_priority(pair);
     arithmetic_reference(pair);
     conversion_reference(pair);
     stack_faults(pair);

@@ -371,7 +371,12 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
         else if constexpr (op == LoadReg) {
             value = f.regs[other];
             if (tag(f,other) == 3) env.flags = invalid | stack_fault;
-        } else value = read_operand(env,memory,at,bits,op == LoadInteger);
+        } else {
+            value = read_operand(env,memory,at,bits,op == LoadInteger);
+            // FLD m32/m64 converts a masked SNaN into a quiet NaN. An
+            // m80 operand is transferred unchanged and does not set IE.
+            if (env.flags & invalid) value.significand |= integer_bit >> 1;
+        }
         const auto dest = (i+7) & 7;
         if (tag(f,dest) != 3) env.flags = invalid | stack_fault | c1;
         if (signal(f,env.flags,invalid)) return;
