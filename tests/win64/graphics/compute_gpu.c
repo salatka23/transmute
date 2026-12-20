@@ -177,7 +177,7 @@ int entry(u32 test) {
     if (other!=view || !DROP(other)) return 19;
     if (test) {
         if (test==1) SET_UAV(none);
-        if (test==2) SLOT(set,context,71)(context,1,1,&none);
+        if (test==2 && !mapped_constants_for_draw(device,context,71,1)) return 19;
         if (test==3) SET_UAV(out_fp);
         if (test==4) DISPATCH(65536,1,1);
         if (test==5) INDIRECT(args,2);

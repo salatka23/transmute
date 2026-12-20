@@ -169,7 +169,9 @@ int entry(u32 test) {
     SLOT(ia,context,17)(context,0);
     SET_VS(test==1?vs_ia:vs);
     SET_PS(ps);
-    if (test!=3) SLOT(set,context,16)(context,0,1,&cb);
+    if (test==3) {
+        if (!mapped_constants_for_draw(device,context,16,0)) return 8;
+    } else SLOT(set,context,16)(context,0,1,&cb);
     if (test==2) BIND(layered); else BIND(view);
     DRAW();
     if (test || !verify(1,64)) return 8;

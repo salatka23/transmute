@@ -108,8 +108,18 @@ struct Words {
 // symbol name or other arbitrary guest string is spliced into Metal source.
 struct Lowering {
     Program program;
-    Mask inputs, outputs, declared_in, declared_out, resources, samplers;
-    std::array<unsigned, 8> constant_sizes{}, input_mask{}, output_mask{}, assigned{};
+    Mask inputs, outputs, declared_in, declared_out;
+    struct Srv {
+        unsigned dimension{};
+        BufferType buffer;
+        bool declared() const { return dimension || buffer.stride; }
+    };
+    std::array<Srv,128> resources{};
+    std::bitset<16> samplers;
+    std::array<unsigned,14> constant_sizes{};
+    std::bitset<14> dynamic_constants;
+    unsigned used_textures{}, used_samplers{}, used_constants{};
+    std::array<unsigned, 8> input_mask{}, output_mask{}, assigned{};
     std::array<unsigned, 64> written{};
     // Each path records which lanes are definitely initialized. At a join
     // a lane is available only if both incoming paths initialized it.
@@ -176,6 +186,10 @@ struct Lowering {
         // non-NaN operand, including for saturation of a NaN to zero.
         program.msl = R"(#include <metal_stdlib>
 using namespace metal;
+inline float4 tm_constant(constant float4* data, uint length, uint index) {
+    if (index >= length) return float4(0.0f);
+    return data[index];
+}
 inline float4 tm_ftz(float4 x) {
     uint4 bits = as_type<uint4>(x);
     return as_type<float4>(select(bits, bits & 0x80000000u, (bits & 0x7f800000u) == 0u));
@@ -258,11 +272,10 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         if (has_vertex_id) parameter("uint tm_vid [[vertex_id]]");
         if (has_instance_id) parameter("uint tm_iid [[instance_id]]");
         program.generated_ids = has_vertex_id || has_instance_id;
-        // The vertex-stage built-ins share one constant binding, even
-        // when a texture load also consumes SV_VertexID or SV_InstanceID.
-        if (vertex && (program.generated_ids || program.loads))
-            parameter("constant uint4& tm_base [[buffer(0)]]");
-        else if (program.loads) parameter("constant uint& tm_implicit_alpha [[buffer(0)]]");
+        // Slot zero carries draw ID bases, default-alpha flags and the
+        // actual element counts of the current stage's constant buffers.
+        if (program.generated_ids || program.loads || used_constants)
+            parameter("constant uint* tm_stage [[buffer(0)]]");
         if (buffer_access) parameter("constant uint4* tm_bounds [[buffer(25)]]");
         for (unsigned i = 0; i < 8; ++i) {
             const auto slot = std::to_string(i);
@@ -298,18 +311,42 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
             }
         }
         program.msl += compute ? ") {\n" : ") {\nOutputs dst = {};\n";
-        if (vertex && program.loads) program.msl += "const uint tm_implicit_alpha = tm_base.z;\n";
+        if (program.loads) program.msl += "const uint tm_implicit_alpha = tm_stage[2];\n";
         // Register lifetimes span branches. The zero initializer keeps
         // unused vector lanes well defined in the generated Metal code.
         for (unsigned i = 0; i < temporaries; ++i)
             program.msl += "float4 r" + std::to_string(i) + " = float4(0.0f);\n";
     }
 
-    static unsigned operand(Words& words, Dword shape) {
+    static unsigned operand(Words& words, Dword shape, unsigned limit = 8) {
         check(words.read() == shape);
         const auto index = words.read();
-        check(index < 8);
+        check(index < limit);
         return index;
+    }
+
+    // Assign slots on first use, independently for each namespace.
+    // The Metal ABI reserves up to eight active bindings of each kind.
+    static unsigned binding(std::array<std::uint8_t,8>& slots, unsigned& count, unsigned guest) {
+        for (unsigned i = 0; i < count; ++i)
+            if (slots[i] == guest) return i;
+        check(count < slots.size());
+        slots[count] = static_cast<std::uint8_t>(guest);
+        return count++;
+    }
+
+    unsigned resource(unsigned guest, bool buffer) {
+        check(guest < resources.size());
+        const auto& desc = resources[guest];
+        check(buffer ? desc.buffer.stride != 0 : desc.dimension != 0);
+        const auto slot = binding(program.resource_slots,used_textures,guest);
+        if (buffer) {
+            if (!program.buffer_inputs[slot].stride) program.buffer_inputs[slot] = desc.buffer;
+        } else {
+            if (desc.dimension == 8 || desc.dimension == 10) program.array_textures |= 1u << slot;
+            if (desc.dimension == 6 || desc.dimension == 10) program.cube_textures |= 1u << slot;
+        }
+        return slot;
     }
 
     void declaration(unsigned opcode, Dword controls, Words& words) {
@@ -327,14 +364,13 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         if (compute && (opcode == 157 || opcode == 158 || opcode == 161 || opcode == 162)) {
             const bool output = opcode <= 158;
             const bool raw = opcode == 157 || opcode == 161;
-            const auto slot = operand(words,output ? 0x11e000 : 0x107000);
-            auto& declarations = output ? declared_uavs : resources;
-            auto& type = (output ? program.buffer_outputs : program.buffer_inputs)[slot];
-            check(!controls && !declarations[slot]);
+            const auto slot = output ? operand(words,0x11e000) : operand(words,0x107000,resources.size());
+            check(!controls && !(output ? declared_uavs.test(slot) : resources[slot].declared()));
             const auto stride = raw ? 4u : words.read();
             check(stride && !(stride & 3) && stride <= 2048);
+            auto& type = output ? program.buffer_outputs[slot] : resources[slot].buffer;
             type = {stride,raw,false};
-            declarations.set(slot);
+            if (output) declared_uavs.set(slot);
             return;
         }
         if (compute && opcode == 156) { // dcl_uav_typed texture2d
@@ -370,23 +406,22 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
             check(temporaries && temporaries <= written.size());
             return;
         }
-        if (opcode == 89) { // dcl_constantbuffer cbN[size], immediateIndexed
-            const auto buffer = operand(words, 0x208e46);
+        if (opcode == 89) { // dcl_constantbuffer cbN[size]
+            const auto buffer = operand(words,0x208e46,constant_sizes.size());
             const auto size = words.read();
-            check(!controls && !constant_sizes[buffer] && size && size <= 4096);
-            constant_sizes[buffer] = size;
+            check(controls <= 1 && !constant_sizes[buffer] && size <= 4096);
+            constant_sizes[buffer] = size ? size : 4096; // zero denotes an unknown declaration length
+            dynamic_constants[buffer] = controls != 0;
             return;
         }
         if (opcode == 88 || opcode == 90) {
             if (opcode == 88) { // dcl_resource, float4
-                auto index = operand(words, 0x107000);
-                const bool cube = controls == 6 || controls == 10;
-                check((controls == 3 || controls == 8 || cube) && !resources[index] && words.read() == 0x5555);
-                resources.set(index);
-                if (controls == 8 || controls == 10) program.array_textures |= 1u << index;
-                if (cube) program.cube_textures |= 1u << index;
+                const auto index = operand(words,0x107000,resources.size());
+                check((controls == 3 || controls == 6 || controls == 8 || controls == 10) &&
+                      !resources[index].declared() && words.read() == 0x5555);
+                resources[index].dimension = controls;
             } else { // dcl_sampler mode_default
-                auto index = operand(words, 0x106000);
+                const auto index = operand(words,0x106000,samplers.size());
                 check(!controls && !samplers[index]);
                 samplers.set(index);
             }
@@ -474,12 +509,28 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
                 valid = thread_mask[index];
                 check(valid != 0);
                 expr = "as_type<float4>(uint4(tm_thread" + std::to_string(index) + ",0u))";
-            } else if (shape == 0x208000) {
-                const auto vector = words.read();
-                check(index < constant_sizes.size() && vector < constant_sizes[index]);
-                auto& count = program.constants[index];
-                count = std::max(count, std::uint16_t(vector+1));
-                expr = "cb" + std::to_string(index) + "[" + std::to_string(vector) + "]";
+            } else if (shape == 0x208000 || shape == 0x4208000 || shape == 0x6208000) {
+                check(index < constant_sizes.size() && constant_sizes[index]);
+                const auto slot = binding(program.constant_slots,used_constants,index);
+                auto& count = program.constants[slot];
+                std::string element;
+                if (shape == 0x208000) {
+                    const auto vector = words.read();
+                    check(vector < constant_sizes[index]);
+                    count = std::max(count,std::uint16_t(vector+1));
+                    element = std::to_string(vector) + "u";
+                } else {
+                    check(dynamic_constants[index]);
+                    const auto base = shape == 0x6208000 ? words.read() : 0u;
+                    // D3D11 §7.5. Only initialized scalar temporaries
+                    // here. Indexable temp arrays require separate lowering.
+                    check((field(words.data,0) & ~0xfffu) == 0x100000);
+                    element = "as_type<uint>(" + source(words,true,false).value + ")";
+                    if (base) element += " + " + std::to_string(base) + "u";
+                    count = static_cast<std::uint16_t>(constant_sizes[index]);
+                }
+                expr = "tm_constant(cb" + std::to_string(slot) + ",tm_stage[" +
+                       std::to_string(3+slot) + "]," + element + ")";
             } else if (shape == 0x100000) {
                 check(index < temporaries);
                 valid = written[index];
@@ -488,9 +539,9 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
                 check(shape == 0x101000 && index < 8 && declared_in[index]);
                 valid = input_mask[index];
                 if (input_system[index] == vertex_id)
-                    expr = "as_type<float4>(uint4(tm_vid-tm_base.x))";
+                    expr = "as_type<float4>(uint4(tm_vid-tm_stage[0]))";
                 else if (input_system[index] == instance_id)
-                    expr = "as_type<float4>(uint4(tm_iid-tm_base.y))";
+                    expr = "as_type<float4>(uint4(tm_iid-tm_stage[1]))";
                 else expr = "src.v" + std::to_string(index);
             }
             if (select) {
@@ -513,11 +564,12 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
     std::string sample(Words& words, bool explicit_lod) {
         check(explicit_lod || (!vertex && !compute)); // only fragments provide implicit gradients
         const auto coordinates = source(words);
-        const auto shape = words.read(), texture = words.read();
-        check((shape & ~0xff0u) == 0x107006 && texture < 8 &&
-              resources[texture] && !program.buffer_inputs[texture].stride);
-        const auto sampler = operand(words, 0x106000);
-        check(samplers[sampler]);
+        const auto shape = words.read();
+        check((shape & ~0xff0u) == 0x107006);
+        const auto texture = resource(words.read(),false);
+        const auto guest = operand(words,0x106000,samplers.size());
+        check(samplers[guest]);
+        const auto sampler = binding(program.sampler_slots,used_samplers,guest);
         program.textures |= 1u << texture;
         program.samplers |= 1u << sampler;
         const auto view = "t" + std::to_string(texture);
@@ -537,9 +589,9 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
 
     std::string load(Words& words) {
         auto coords = source(words,false,false);
-        const auto shape = words.read(), texture = words.read();
-        check((shape & ~0xff0u) == 0x107006 && texture < 8 &&
-              resources[texture] && !program.buffer_inputs[texture].stride);
+        const auto shape = words.read();
+        check((shape & ~0xff0u) == 0x107006);
+        const auto texture = resource(words.read(),false);
         const bool array = program.array_textures & (1u << texture);
         check(!(program.cube_textures & (1u << texture))); // ld has no cube addressing
         program.loads |= 1u << texture;
@@ -551,6 +603,7 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
     }
 
     std::string buffer_operand(bool structured, bool output, unsigned slot) {
+        if (!output) slot = resource(slot,true);
         check(compute && slot < 8);
         auto& type = (output ? program.buffer_outputs : program.buffer_inputs)[slot];
         check(type.stride && structured != type.raw);

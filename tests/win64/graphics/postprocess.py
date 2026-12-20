@@ -11,7 +11,7 @@ runner, fixture, scratch = map(Path, sys.argv[1:])
 errors = {
     1: b"vertex shader requires an input layout",
     2: b"texture dimension mismatch",
-    3: b"unbound PS constant buffer b0",
+    3: b"mapped PS constant buffer b0",
 }
 for mode in ("jit", "interp"):
     with tempfile.TemporaryDirectory(dir=scratch) as root:

@@ -158,8 +158,10 @@ int entry(u32 test) {
     SLOT(bind,context,9)(context,ps,0,0);
     SLOT(set,context,8)(context,2,1,&view);
     SLOT(set,context,10)(context,1,1,&sample);
-    SLOT(set,context,7)(context,3,1,test==1?&pixel_cb:&vertex_cb);
-    if (test!=3) SLOT(set,context,16)(context,1,1,&pixel_cb);
+    SLOT(set,context,7)(context,3,1,&vertex_cb);
+    if (test==3) {
+        if (!mapped_constants_for_draw(device,context,16,1)) return 8;
+    } else SLOT(set,context,16)(context,1,1,&pixel_cb);
     if (!test) {
         SLOT(set,context,72)(context,3,1,&other);
         if (other!=vertex_cb || !DROP(other)) return 9;
@@ -177,6 +179,7 @@ int entry(u32 test) {
         if (MAP(vertex_cb,4,&map) || !map.data || !MAP(vertex_cb,4,&bad)) return 12;
         for (u32 i=0;i<8;++i) ((float*)map.data)[i]=motion[frame][i];
         if (test!=2) UNMAP(vertex_cb);
+        if (test==1 && MAP(vb,4,&bad)) return 12;
         if (!test) SLOT(clear,context,50)(context,rtv,black);
         SLOT(indexed,context,12)(context,6,1,(frame&1)?5:1);
         if (test) return 13;

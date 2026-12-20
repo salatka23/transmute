@@ -91,3 +91,16 @@ static const u32 indices32[]={~0u,~0u,2,3,4,4,3,5};
 static const buffer vdesc={sizeof(vertices),1,1},i16={sizeof(indices16),1,2},i32={sizeof(indices32),1,2};
 static const initial vdata={vertices},data16={indices16},data32={indices32};
 static const element layout[]={{"POSITION",0,2,0,0,0,0},{"TEXCOORD",0,2,0,16,0,0}};
+
+// A draw or dispatch cannot consume a buffer while it is mapped. Use
+// this genuinely invalid state for stage-specific failure checks.
+// D3D11 §7.5 defines missing and short CB reads as zero-filled.
+static inline int mapped_constants_for_draw(object* device,object* context,u32 api,u32 slot) {
+    const buffer desc={16,2,4,0x10000};
+    object* value;
+    mapping m;
+    if (SLOT(make,device,3)(device,&desc,0,&value) ||
+        SLOT(map_fn,context,14)(context,value,0,4,0,&m) || !m.data) return 0;
+    SLOT(set,context,api)(context,slot,1,&value);
+    return DROP(value)==1;
+}

@@ -10,7 +10,7 @@ import time
 runner, fixture, scratch = map(Path, sys.argv[1:])
 errors = {
     1: b"unbound compute UAV u3",
-    2: b"unbound CS constant buffer b1",
+    2: b"mapped CS constant buffer b1",
     3: b"incompatible compute UAV u3",
     4: b"dispatch group count",
     5: b"indirect dispatch arguments",

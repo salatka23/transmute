@@ -1742,20 +1742,29 @@ struct Graphics::Impl {
         return image;
     }
 
+    const metal::Vertices& zero_buffer() {
+        // A null binding behaves as all zeroes. Keep one valid element
+        // for Metal, with every larger address handled by the bounds check.
+        if (!null_buffer) null_buffer = queue->vertices(std::array<std::byte,16>{});
+        return null_buffer;
+    }
+
     void bind_constants(Object& ctx, const dxbc::Program& program, const std::array<Va,14>& slots,
                         std::array<metal::Vertices,8>& buffers) {
         for (unsigned i = 0; i < buffers.size(); ++i) {
             if (!program.constants[i]) continue;
+            const auto guest = program.constant_slots[i];
             auto label = [&] {
                 const auto* stage = program.stage == dxbc::Stage::Vertex ? "VS" :
                                     program.stage == dxbc::Stage::Compute ? "CS" : "PS";
-                return std::string(stage) + " constant buffer b" + std::to_string(i);
+                return std::string(stage) + " constant buffer b" + std::to_string(guest);
             };
-            if (!slots[i]) throw std::runtime_error("D3D11 unbound " + label());
-            const auto& obj = get(slots[i],Buffer,ctx.device);
+            if (!slots[guest]) {
+                buffers[i] = zero_buffer();
+                continue;
+            }
+            const auto& obj = get(slots[guest],Buffer,ctx.device);
             if (!obj.maps.empty()) throw std::runtime_error("D3D11 mapped " + label());
-            if (obj.buffer_desc.size < program.constants[i]*16u)
-                throw std::runtime_error("D3D11 short " + label());
             buffers[i] = obj.buffer;
         }
     }
@@ -1765,28 +1774,29 @@ struct Graphics::Impl {
         resources.loads = program.loads;
         for (unsigned i = 0; i < resources.textures.size(); ++i) {
             const auto bit = 1u << i;
-            auto label = [&](const char* type) {
+            const auto texture = program.resource_slots[i], sampler = program.sampler_slots[i];
+            auto label = [&](const char* type, unsigned slot) {
                 const auto* stage = program.stage == dxbc::Stage::Vertex ? "vertex " :
                                     program.stage == dxbc::Stage::Compute ? "compute " : "pixel ";
-                return std::string(stage) + type + std::to_string(i);
+                return std::string(stage) + type + std::to_string(slot);
             };
-            if ((program.textures & bit) && !textures[i])
-                throw std::runtime_error("D3D11 unbound " + label("texture t"));
-            if ((program.loads & bit) && !textures[i]) {
+            if ((program.textures & bit) && !textures[texture])
+                throw std::runtime_error("D3D11 unbound " + label("texture t",texture));
+            if ((program.loads & bit) && !textures[texture]) {
                 resources.textures[i] = null_texture(program.array_textures & bit);
             } else if ((program.textures | program.loads) & bit) {
-                const auto& view = get(textures[i],ShaderView,ctx.device);
+                const auto& view = get(textures[texture],ShaderView,ctx.device);
                 const auto& resource = get(view.resource,KindCount,ctx.device);
                 if (resource.kind != Texture) throw std::runtime_error("D3D11 texture dimension mismatch");
-                if (!resource.maps.empty()) throw std::runtime_error("D3D11 mapped " + label("texture t"));
+                if (!resource.maps.empty()) throw std::runtime_error("D3D11 mapped " + label("texture t",texture));
                 if (bool(program.array_textures & bit) != view.range.array() ||
                     bool(program.cube_textures & bit) != view.range.cube())
                     throw std::runtime_error("D3D11 texture dimension mismatch");
                 resources.textures[i] = view.texture;
             }
             if (program.samplers & bit) {
-                if (!samplers[i]) throw std::runtime_error("D3D11 unbound " + label("sampler s"));
-                resources.samplers[i] = get(samplers[i],Sampler,ctx.device).sampler;
+                if (!samplers[sampler]) throw std::runtime_error("D3D11 unbound " + label("sampler s",sampler));
+                resources.samplers[i] = get(samplers[sampler],Sampler,ctx.device).sampler;
             }
         }
     }
@@ -1797,8 +1807,7 @@ struct Graphics::Impl {
             if (write) throw std::runtime_error("D3D11 unbound " + label());
             // A zero-length range causes the generated shader to return
             // zero for every lane without dereferencing any buffer memory.
-            if (!null_buffer) null_buffer = queue->vertices(std::array<std::byte,4>{});
-            return {null_buffer,0,0,1};
+            return {zero_buffer(),0,0,1};
         }
         const auto& view = get(id,write ? UnorderedView : ShaderView,device);
         const auto& buffer = get(view.resource,KindCount,device);
@@ -1837,8 +1846,11 @@ struct Graphics::Impl {
         bind_constants(ctx,program,state.compute_constants,resources.constants);
         bind_textures(ctx,program,state.compute_resources,state.compute_samplers,resources.input);
         for (unsigned i = 0; i < state.unordered.size(); ++i) {
-            if (program.buffer_inputs[i].used) resources.storage[i] =
-                storage_binding(ctx.device,state.compute_resources[i],program.buffer_inputs[i],false,i);
+            if (program.buffer_inputs[i].used) {
+                const auto guest = program.resource_slots[i];
+                resources.storage[i] = storage_binding(ctx.device,state.compute_resources[guest],
+                                                       program.buffer_inputs[i],false,guest);
+            }
             if (program.buffer_outputs[i].used) resources.storage[i+8] =
                 storage_binding(ctx.device,state.unordered[i],program.buffer_outputs[i],true,i);
             const auto bit = 1u << i;

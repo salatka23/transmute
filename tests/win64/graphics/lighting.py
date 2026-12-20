@@ -10,8 +10,8 @@ import time
 runner, fixture, scratch = map(Path, sys.argv[1:])
 errors = {
     1: b"unmatched shader varying",
-    2: b"unbound PS constant buffer b1",
-    3: b"unbound VS constant buffer b0",
+    2: b"mapped PS constant buffer b1",
+    3: b"mapped VS constant buffer b0",
 }
 for mode in ("jit", "interp"):
     with tempfile.TemporaryDirectory(dir=scratch) as root:

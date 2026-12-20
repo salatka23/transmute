@@ -9,9 +9,9 @@ import time
 
 runner, fixture, scratch = map(Path, sys.argv[1:])
 errors = {
-    1: b"short VS constant buffer b3",
+    1: b"mapped vertex buffer",
     2: b"mapped VS constant buffer b3",
-    3: b"unbound PS constant buffer b1",
+    3: b"mapped PS constant buffer b1",
     4: b"constant buffer requires a full update",
     5: b"invalid UpdateSubresource region",
     6: b"short UpdateSubresource source pitch",

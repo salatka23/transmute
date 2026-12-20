@@ -60,6 +60,19 @@ std::uint32_t implicit_alpha(const std::array<Image,8>& textures, unsigned loads
     return alpha;
 }
 
+// Shared buffer(0) wire layout with the DXBC lowering. Recompute lengths
+// for every submission, as rebinding never recompiles a D3D shader.
+using StageInfo = std::array<std::uint32_t,11>;
+std::optional<StageInfo> stage_info(const TextureBindings& input, const std::array<Vertices,8>& constants,
+                                    bool generated_ids = false) {
+    if (!generated_ids && !input.loads &&
+        std::none_of(constants.begin(),constants.end(),[](const auto& value) { return bool(value); })) return {};
+    StageInfo info{0,0,implicit_alpha(input.textures,input.loads)};
+    for (unsigned i = 0; i < constants.size(); ++i)
+        if (constants[i]) info[i+3] = static_cast<std::uint32_t>(constants[i]->object.length/16);
+    return info;
+}
+
 MTLPixelFormat pixel_format(Format format) {
     switch (format) {
     case Format::R8: return MTLPixelFormatR8Unorm;
@@ -524,12 +537,9 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
         auto encoder = [commands computeCommandEncoder];
         if (!encoder) throw std::runtime_error("Metal compute encoder unavailable");
         [encoder setComputePipelineState:shader->compute];
-        if (resources.input.loads) {
-            const auto alpha = implicit_alpha(resources.input.textures,resources.input.loads);
-            [encoder setBytes:&alpha length:sizeof(alpha) atIndex:0];
-        }
-        // Separate SRV and UAV register spaces. Slot 0 in the buffer
-        // namespace carries the format mask, as in the fragment stage.
+        if (const auto info = stage_info(resources.input,resources.constants))
+            [encoder setBytes:info->data() length:sizeof(StageInfo) atIndex:0];
+        // SRV and UAV registers use separate Metal texture ranges.
         for (unsigned i = 0; i < resources.input.textures.size(); ++i) {
             if (const auto& texture = resources.input.textures[i]) [encoder setTexture:texture->object atIndex:i];
             if (const auto& output = resources.outputs[i]) [encoder setTexture:output->object atIndex:i+8];
@@ -742,20 +752,15 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         [encoder setDepthClipMode:raster.depth_clip ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
         if (raster.scissor && !empty)
             [encoder setScissorRect:MTLScissorRect{raster.x, raster.y, raster.width, raster.height}];
-        if (resources.generated_ids || resources.vertex.loads) {
+        if (auto info = stage_info(resources.vertex,resources.vertex_constants,resources.generated_ids)) {
             // D3D11 IDs are relative to the draw or raw index. Metal has
             // already added vertexStart/baseVertex and baseInstance.
-            const std::uint32_t bases[] = {
-                resources.indices ? std::uint32_t(resources.base_vertex) : first,
-                rebase ? 0u : resources.first_instance,
-                implicit_alpha(resources.vertex.textures,resources.vertex.loads), 0u
-            };
-            [encoder setVertexBytes:bases length:sizeof(bases) atIndex:0];
+            (*info)[0] = resources.indices ? std::uint32_t(resources.base_vertex) : first;
+            (*info)[1] = rebase ? 0u : resources.first_instance;
+            [encoder setVertexBytes:info->data() length:sizeof(StageInfo) atIndex:0];
         }
-        if (resources.pixel.loads) {
-            const auto alpha = implicit_alpha(resources.pixel.textures,resources.pixel.loads);
-            [encoder setFragmentBytes:&alpha length:sizeof(alpha) atIndex:0];
-        }
+        if (const auto info = stage_info(resources.pixel,resources.pixel_constants))
+            [encoder setFragmentBytes:info->data() length:sizeof(StageInfo) atIndex:0];
         for (unsigned i = 0; i < resources.pixel.textures.size(); ++i) {
             if (const auto& constants = resources.vertex_constants[i])
                 [encoder setVertexBuffer:constants->object offset:0 atIndex:i+1];

@@ -163,8 +163,12 @@ int entry(u32 test) {
     SLOT(topology,context,24)(context,4);
     SLOT(bind,context,11)(context,vs,0,0);
     SLOT(bind,context,9)(context,ps,0,0);
-    if (test!=3) SLOT(set,context,7)(context,0,1,&matrix);
-    if (test!=2) SLOT(set,context,16)(context,1,1,&params);
+    if (test==3) {
+        if (!mapped_constants_for_draw(device,context,7,0)) return 7;
+    } else SLOT(set,context,7)(context,0,1,&matrix);
+    if (test==2) {
+        if (!mapped_constants_for_draw(device,context,16,1)) return 7;
+    } else SLOT(set,context,16)(context,1,1,&params);
     SLOT(set_viewport,context,44)(context,1,&port);
     SLOT(target,context,33)(context,1,&rtv,0);
     if (test) {

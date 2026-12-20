@@ -24,7 +24,10 @@ struct Program {
     Stage stage{};
     std::vector<Semantic> inputs, outputs;
     std::string msl;
-    // Sampled PS resources and integer texture loads, slots 0..7.
+    // Indexed by compact Metal binding. Guest registers retain their
+    // D3D11 numbering, including sparse high slots. Declarations alone
+    // do not occupy a physical binding.
+    std::array<std::uint8_t,8> resource_slots{}, sampler_slots{}, constant_slots{};
     std::uint8_t textures{}, samplers{}, array_textures{}, cube_textures{}, loads{};
     bool generated_ids{}, model5{};
     // Shader Model 5 typed stores and declared local workgroup size.
