@@ -42,10 +42,10 @@ Va memory_address(const Cpu& cpu, const Decoded& d, const Operand& o) {
     // Packed legacy arithmetic has aligned memory operands. VEX arithmetic
     // generally permits unaligned access. Explicitly aligned moves still
     // check the entire 16- or 32-byte alignment before accessing any bytes.
-    const bool always = d.simd_map == 1 &&
+    const bool always = (d.simd_map == 2 && d.variant == 0x662a) || (d.simd_map == 1 &&
         (d.variant == 0x28 || d.variant == 0x29 || d.variant == 0x6628 || d.variant == 0x6629 ||
          d.variant == 0x666f || d.variant == 0x667f || d.variant == 0x66e7 ||
-         d.variant == 0x2b || d.variant == 0x662b);
+         d.variant == 0x2b || d.variant == 0x662b));
     const bool unaligned_move = d.simd_map == 1 &&
         (d.variant == 0x10 || d.variant == 0x11 || d.variant == 0x6610 || d.variant == 0x6611 ||
          d.variant == 0xf36f || d.variant == 0xf37f || d.variant == 0xf2f0);
@@ -722,6 +722,27 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
             std::memcpy(out.bytes.data(),&b.bytes[16 * (d.aux.imm & 1)],16);
             return out;
         }
+        if (op == 0x21) { // INSERTPS does no floating-point arithmetic.
+            out = a;
+            const auto control = d.aux.imm;
+            const auto index = d.src.kind == Kind::Mem ? 0 : control >> 6;
+            out.put<unsigned>(b.get<unsigned>(index),(control >> 4) & 3);
+            for (unsigned i = 0; i < 4; ++i) if (control & (1u << i)) out.put<unsigned>(0,i);
+            return out;
+        }
+        if (op == 0x42) { // MPSADBW
+            for (unsigned base = 0; base < n; base += 16) {
+                const auto control = d.aux.imm >> (base ? 3 : 0);
+                const auto window = base + (control & 4), block = base + 4*(control & 3);
+                for (unsigned i = 0; i < 8; ++i) {
+                    unsigned sum{};
+                    for (unsigned j = 0; j < 4; ++j)
+                        sum += std::abs(int(a.bytes[window+i+j]) - int(b.bytes[block+j]));
+                    out.put<std::uint16_t>(sum,base/2+i);
+                }
+            }
+            return out;
+        }
         if (op == 0x0f) return shuffle(d,a,b);
         if (op >= 8 && op <= 11) return op & 1 ? floating<double>(cpu,d,a,b) : floating<float>(cpu,d,a,b);
         return insert_extract(d,a,b);
@@ -734,11 +755,23 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
             for (unsigned i = 0; i < n; i += bytes) std::memcpy(&out.bytes[i],b.bytes.data(),bytes);
             return out;
         }
-        if (op == 0x17) { // PTEST
+        if (op == 0x2a) return b; // MOVNTDQA
+        if (op == 0x41) { // PHMINPOSUW
+            unsigned first{};
+            for (unsigned i = 1; i < 8; ++i)
+                if (b.get<std::uint16_t>(i) < b.get<std::uint16_t>(first)) first = i;
+            out.put<std::uint16_t>(b.get<std::uint16_t>(first));
+            out.put<std::uint16_t>(first,1);
+            return out;
+        }
+        if (vector_test(d)) {
+            // VTESTPS/PD only examine sign bits, unlike PTEST.
+            const unsigned stride = op == 0x17 ? 1 : op == 0x0e ? 4 : 8;
             Word both{}, other{};
-            for (unsigned i = 0; i < n; ++i) {
-                both |= a.bytes[i] & b.bytes[i];
-                other |= ~a.bytes[i] & b.bytes[i];
+            for (unsigned i = stride-1; i < n; i += stride) {
+                const auto selected = b.bytes[i] & (stride == 1 ? 0xff : 0x80);
+                both |= a.bytes[i] & selected;
+                other |= ~a.bytes[i] & selected;
             }
             cpu.rflags = (cpu.rflags & ~Word{0x8d5}) | (both ? 0 : 0x40) | (other ? 0 : 1);
             return {};
@@ -797,7 +830,7 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
 
 void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
     if (const auto width = masked_lane_bytes(d)) {
-        const auto mask = vector_register(cpu,d.vvvv);
+        const auto mask = vector_register(cpu,width == 1 ? d.aux.reg : d.vvvv);
         const bool store = d.dst.kind == Kind::Mem;
         const auto address = effective_address(cpu,d,store ? d.dst : d.src);
         unsigned selected{};
@@ -839,7 +872,7 @@ void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
         return;
     }
     const bool flags_only = (d.simd_map == 1 && (op == 0x2e || op == 0x2f)) ||
-                            (d.simd_map == 2 && op == 0x17);
+                            vector_test(d);
     const auto first = d.vex && !flags_only ? d.vvvv : d.dst.reg;
     const auto a = d.dst.kind == Kind::Xmm ? vector_register(cpu, first) : Vector{};
     const auto b = read(cpu,memory,d,d.src);

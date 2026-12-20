@@ -16,7 +16,7 @@ namespace {
 using U = std::uint32_t;
 using Code = a64::Code;
 constexpr U store_access = 0x80, aligned_access = 0x40, load_mxcsr = 0x100;
-constexpr U masked_access = 0x200, wide_mask = 0x400, mask_shift = 16;
+constexpr U masked_access = 0x200, wide_mask = 0x400, byte_mask = 0x800, mask_shift = 16;
 constexpr U scratch = offsetof(Frame, vector_scratch);
 constexpr U vector_at(unsigned reg, unsigned half) {
     return (half == 0 ? offsetof(Cpu,xmm) : offsetof(Cpu,ymm_hi)) + 16 * reg;
@@ -48,6 +48,7 @@ U binary_word(const Decoded& d) {
         case 0x661c: return 0x4e20b820; // ABS .16B
         case 0x661d: return 0x4e60b820;
         case 0x661e: return 0x4ea0b820;
+        case 0x662a: return 0x4ea11c20; // MOV v0,v1 (MOVNTDQA)
         case 0x6629: return 0x6ee18c00; // CMEQ .2D
         case 0x6637: return 0x4ee13400; // CMGT .2D
         case 0x6638: return 0x4e216c00; // SMIN .16B
@@ -475,6 +476,12 @@ void packed_test(Code& a, const Decoded& d, U cpu, U frame) {
         a.emit(0x4ea21c84); // ORR v4,v4,v2
         a.emit(0x4ea31ca5); // ORR v5,v5,v3
     }
+    if (d.variant != 0x6617) {
+        // VTESTPS/PD reduces only bit 31 or 63 of each lane. Isolate
+        // signs after merging halves so irrelevant data cannot affect ZF/CF.
+        a.emit(d.variant == 0x660e ? 0x6f210484 : 0x6f410484); // USHR v4,#31/63
+        a.emit(d.variant == 0x660e ? 0x6f2104a5 : 0x6f4104a5);
+    }
     a.emit(0x6e30a880); // UMAXV b0,v4.16B
     a.emit(0x6e30a8a1);
     a.emit(0x0e013c09); // UMOV w9,v0.B[0]
@@ -583,8 +590,55 @@ void ssse3(Code& a, U op) {
     a.emit(op == 7 ? 0x4e632c40 : 0x4e630c40); // SQSUB or SQADD .8H
 }
 
+void minimum_position(Code& a) {
+    // Pack the eight equality masks into bytes. Count trailing zeros
+    // in the resulting 64-bit bitmap to resolve ties in lane order.
+    a.emit(0x6e71a820); // UMINV h0,v1.8H
+    a.emit(0x4e020402); // DUP v2.8H,v0.H[0]
+    a.emit(0x6e628c22); // CMEQ v2.8H,v1.8H,v2.8H
+    a.emit(0x0f088442); // SHRN v2.8B,v2.8H,#8
+    a.emit(0x9e660049); // FMOV x9,d2
+    a.emit(0xdac00129); // RBIT x9,x9
+    a.emit(0xdac01129); // CLZ x9,x9
+    a.emit(0xd343fd29); // LSR x9,x9,#3
+    a.emit(0x4e061d20); // INS v0.H[1],w9
+}
+
+void sliding_sad(Code& a, unsigned control) {
+    // Assemble the eight overlapping four-byte windows in two tables,
+    // then sum each group of four absolute byte differences.
+    ByteVector first, last;
+    for (unsigned i = 0; i < first.size(); ++i) {
+        first[i] = (control & 4) + i/4 + i%4;
+        last[i] = first[i] + 4;
+    }
+    byte_literal(a,4,first);
+    byte_literal(a,5,last);
+    a.emit(0x4e040421 | ((control & 3) << 19)); // DUP v1.4S,v1.S[block]
+    a.emit(0x4e040002); // TBL v2.16B,{v0.16B},v4.16B
+    a.emit(0x4e050003);
+    a.emit(0x6e217442); // UABD v2.16B,v2.16B,v1.16B
+    a.emit(0x6e217463);
+    a.emit(0x6e202842); // UADDLP v2.8H,v2.16B
+    a.emit(0x6e202863);
+    a.emit(0x6e602842); // UADDLP v2.4S,v2.8H
+    a.emit(0x6e602863);
+    a.emit(0x4e431840); // UZP1 v0.8H,v2.8H,v3.8H
+}
+
 void operation(Code& a, const Decoded& d, U half) {
     if (masked_lane_bytes(d)) return a.emit(0x4ea11c20); // MOV v0,v1
+    if (d.simd_map == 2 && d.variant == 0x6641) return minimum_position(a);
+    if (d.simd_map == 3 && d.variant == 0x6642) return sliding_sad(a,d.aux.imm >> (3*half));
+    if (d.simd_map == 3 && d.variant == 0x6621) {
+        const U control = d.aux.imm;
+        const U from = d.src.kind == Kind::Mem ? 0 : control >> 6;
+        const U to = (control >> 4) & 3;
+        a.emit(0x6e040420 | (to << 19) | (from << 13)); // INS v0.S[to],v1.S[from]
+        for (U i = 0; i < 4; ++i) if (control & (1u << i))
+            a.emit(0x4e041fe0 | (i << 19)); // INS v0.S[i],wzr
+        return;
+    }
     if (const auto width = element_bytes(d)) {
         const auto index = static_cast<U>(d.aux.imm) & (16/width - 1);
         const auto field = (2*index + 1)*width;
@@ -669,9 +723,10 @@ bool neon_supported(const Decoded& d) {
     if (masked_lane_bytes(d) || blend_lane_bytes(d) || vector_permute(d)) return true;
     if (binary_word(d) || broadcast(d) || lane_transfer(d) || element_bytes(d) ||
         widening(d) || shared_count(d)) return true;
-    if (d.simd_map == 3) return d.variant == 0x660f || packed_strings(d);
+    if (d.simd_map == 3) return d.variant == 0x660f || d.variant == 0x6621 ||
+        d.variant == 0x6642 || packed_strings(d);
     if (d.simd_map == 2) return (d.variant >= 0x6600 && d.variant <= 0x660b) ||
-        d.variant == 0x6617 || d.variant == 0x6628 ||
+        vector_test(d) || d.variant == 0x6641 || d.variant == 0x6628 ||
         d.variant == 0x662b || (d.variant >= 0x6645 && d.variant <= 0x6647);
     if (d.simd_map != 1) return false;
     switch (d.variant) {
@@ -698,8 +753,9 @@ void emit_vector_mask(Code& a, const Decoded& d, U cpu) {
     const auto width = masked_lane_bytes(d);
     if (!width) return;
     for (U half = 0; half < d.vector_bits / 128u; ++half) {
-        load_vector(a,1,cpu,vector_at(d.vvvv,half));
-        floating_mask(a,width == 8,half);
+        load_vector(a,1,cpu,vector_at(width == 1 ? d.aux.reg : d.vvvv,half));
+        if (width == 1) movemask(a,half);
+        else floating_mask(a,width == 8,half);
     }
     a.rr(0x2a000000 | (mask_shift << 10),2,2,12); // ORR x2,x2,x12,LSL #16
 }
@@ -707,10 +763,10 @@ void emit_vector_mask(Code& a, const Decoded& d, U cpu) {
 unsigned vector_access(const Decoded& d, const Operand& m) {
     const auto bytes = m.width / 8;
     if (const auto width = masked_lane_bytes(d))
-        return bytes | masked_access | (width == 8 ? wide_mask : 0) |
+        return bytes | masked_access | (width == 8 ? wide_mask : width == 1 ? byte_mask : 0) |
                (d.dst.kind == Kind::Mem ? store_access : 0);
     if (d.simd_map == 1 && d.variant == 0xae && d.cc == 2) return bytes | load_mxcsr;
-    bool aligned = !d.vex && !packed_strings(d);
+    bool aligned = (!d.vex && !packed_strings(d)) || (d.simd_map == 2 && d.variant == 0x662a);
     if (d.simd_map == 1) {
         switch (d.variant) {
         case 0x0010: case 0x0011: case 0x6610: case 0x6611:
@@ -734,8 +790,8 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
             throw CpuFault(0xc0000005, rip, "x64 misaligned SIMD operand");
         if (access & masked_access) {
             const auto mask = access >> mask_shift;
-            const auto width = access & wide_mask ? 8u : 4u;
-            if (mask >> (n/width)) throw std::logic_error("invalid vector memory mask");
+            const auto width = access & wide_mask ? 8u : access & byte_mask ? 1u : 4u;
+            if (n/width < 32 && (mask >> (n/width))) throw std::logic_error("invalid vector memory mask");
             if (access & store_access)
                 return frame->memory->write_masked(address,frame->vector_scratch,width,mask);
             std::memset(frame->vector_scratch,0,n);
@@ -772,7 +828,7 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
         }
         return;
     }
-    if (d.simd_map == 2 && d.variant == 0x6617) return packed_test(a,d,cpu,frame);
+    if (vector_test(d)) return packed_test(a,d,cpu,frame);
     if (broadcast(d) || lane_transfer(d)) return transfer(a,d,cpu,frame);
     if (widening(d) || shared_count(d)) {
         if (widening(d)) widen(a,d,cpu,frame);

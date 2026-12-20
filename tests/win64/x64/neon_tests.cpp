@@ -168,6 +168,194 @@ void shuffle_and_test(Pair& pair) {
     check(cpu.rflags == 0x402, "VPTEST mixed low and high halves");
 }
 
+void sign_tests(Pair& pair) {
+    for (std::uint8_t op : {0x0e,0x0f}) {
+        for (std::uint8_t vex : {0x79,0x7d}) {
+            const Bytes instruction{0xc4,0xe2,vex,op,0xca}; // VTESTPS/PD xmm1,xmm2
+            pair.install(instruction);
+            const auto width = op == 0x0e ? 4u : 8u, size = vex == 0x79 ? 16u : 32u;
+            // All four combinations of ZF and CF, including sign bits in
+            // different YMM halves. Non-sign bits must have no effect.
+            for (unsigned selected = 0; selected < 4; ++selected) {
+                Cpu cpu;
+                cpu.rflags = 0xcd7;
+                cpu.mxcsr = 0; // masked comparisons never raise SIMD exceptions
+                std::memset(cpu.xmm[1],0x7f,16);
+                std::memset(cpu.xmm[2],0x7f,16);
+                std::memset(cpu.ymm_hi[1],0x7f,16);
+                std::memset(cpu.ymm_hi[2],0x7f,16);
+                if (width == 8) cpu.xmm[2][3] = 0xff; // not a double sign bit
+                if (size == 16) cpu.ymm_hi[2][15] = 0xff; // outside XMM
+                cpu.xmm[1][width-1] = 0xff;
+                if (selected & 1) cpu.xmm[2][width-1] = 0xff;
+                if (selected & 2) (size == 16 ? cpu.xmm[2] : cpu.ymm_hi[2])[15] = 0xff;
+                pair.compare(cpu,instruction);
+                const Va expected[]{0x443,0x403,0x442,0x402};
+                check(cpu.rflags == expected[selected] && cpu.mxcsr == 0 && cpu.xmm[1][width-1] == 0xff &&
+                      cpu.ymm_hi[1][15] == 0x7f, "VTESTPS/PD sign reductions and preserved operands");
+            }
+        }
+    }
+    const Bytes node{0xc4,0xe2,0x7d,0x0e,0xc0}; // VTESTPS ymm0,ymm0
+    pair.install(node);
+    Cpu cpu;
+    cpu.xmm[0][0] = 1;
+    pair.compare(cpu,node);
+    check(cpu.rflags == 0x43, "VTESTPS ignores non-sign payloads");
+    cpu.ymm_hi[0][15] = 0x80;
+    pair.compare(cpu,node);
+    check(cpu.rflags == 3 && cpu.ymm_hi[0][15] == 0x80, "VTESTPS self-test uses upper half");
+}
+
+void sse41(Pair& pair) {
+    constexpr std::array<unsigned,4> old{1,2,3,4}, source{0x7f800001,6,7,8};
+    for (unsigned control = 0; control < 256; ++control) {
+        for (auto op : {Bytes{0x66,0x0f,0x3a,0x21,0xc1},Bytes{0xc4,0xe3,0x69,0x21,0xc1},
+                        Bytes{0xc4,0xe3,0x69,0x21,0x01}}) {
+            Cpu cpu;
+            const bool memory = op.back() == 1, vex = op.front() == 0xc4;
+            op.push_back(control);
+            pair.install(op);
+            std::memcpy(cpu.xmm[vex ? 2 : 0],old.data(),16);
+            std::memcpy(cpu.xmm[1],source.data(),16);
+            std::memset(cpu.ymm_hi[0],0x5c,16);
+            cpu.mxcsr = 0;
+            cpu.gpr[Rcx] = data + page_size - 4;
+            if (memory) for (auto m : {&pair.reference,&pair.translated}) m->write(cpu.gpr[Rcx],source[0]);
+            pair.compare(cpu,op);
+            auto answer = old;
+            answer[(control >> 4) & 3] = source[memory ? 0 : control >> 6];
+            for (unsigned i = 0; i < 4; ++i) if (control & (1u << i)) answer[i] = 0;
+            check(!std::memcmp(cpu.xmm[0],answer.data(),16) && cpu.mxcsr == 0 &&
+                  cpu.ymm_hi[0][15] == (vex ? 0 : 0x5c), "INSERTPS selectors, zero mask or m32 width");
+        }
+    }
+    Cpu cpu;
+    cpu.rflags = 0x8d7;
+    const std::uint16_t values[]{0xffff,0x8000,7,0x1234,17,7,99,10};
+    std::memcpy(cpu.xmm[1],values,16);
+    const Bytes minimum{0x66,0x0f,0x38,0x41,0xc1};
+    pair.install(minimum);
+    pair.compare(cpu,minimum);
+    const unsigned minpos[]{0x00020007,0,0,0};
+    check(!std::memcmp(cpu.xmm[0],minpos,16) && cpu.rflags == 0x8d7,
+          "PHMINPOSUW must select the first least unsigned element");
+    for (unsigned i = 0; i < 16; ++i) {
+        cpu.xmm[2][i] = i;
+        cpu.ymm_hi[2][i] = i + 16;
+        cpu.xmm[1][i] = i/4 * 10;
+        cpu.ymm_hi[1][i] = (i/4+4) * 10;
+    }
+    const Bytes sad{0xc4,0xe3,0x6d,0x42,0xc1,0x1d};
+    pair.install(sad);
+    pair.compare(cpu,sad);
+    const std::uint16_t low[]{18,14,10,6,4,4,6,10}, high[]{210,206,202,198,194,190,186,182};
+    check(!std::memcmp(cpu.xmm[0],low,16) && !std::memcmp(cpu.ymm_hi[0],high,16) && cpu.rflags == 0x8d7,
+          "VMPSADBW must use separate window selectors for the two halves");
+}
+
+void streaming(Pair& pair) {
+    using Block = std::array<std::uint8_t,16>;
+    constexpr auto at = data + 256;
+    Block bytes;
+    for (unsigned i = 0; i < 16; ++i) bytes[i] = 0xc0 + i;
+    for (auto m : {&pair.reference,&pair.translated}) {
+        m->write(at,bytes);
+        m->write(at+16,bytes);
+        m->protect(data,page_size,Read);
+    }
+    for (auto op : {Bytes{0x66,0x0f,0x38,0x2a,0x01},Bytes{0xc4,0xe2,0x7d,0x2a,0x01}}) {
+        Cpu cpu;
+        cpu.gpr[Rcx] = at;
+        pair.install(op);
+        pair.compare(cpu,op);
+        check(!std::memcmp(cpu.xmm[0],bytes.data(),16) && (op.front() == 0x66 ||
+              !std::memcmp(cpu.ymm_hi[0],bytes.data(),16)), "MOVNTDQA read-only aligned load");
+    }
+    for (auto m : {&pair.reference,&pair.translated}) m->protect(data,page_size,Read | Write);
+    for (auto op : {Bytes{0x66,0x0f,0xf7,0xc1},Bytes{0xc5,0xf9,0xf7,0xc1}}) {
+        pair.install(op);
+        for (unsigned mask = 0; mask <= 0xffff; mask += op.front() == 0x66 ? 1 : 257) {
+            Cpu cpu;
+            cpu.gpr[Rdi] = at + 3;
+            cpu.rflags = 0xcd7;
+            Block expected{}, initial{};
+            for (unsigned i = 0; i < 16; ++i) {
+                cpu.xmm[0][i] = bytes[i];
+                cpu.xmm[1][i] = mask & (1u << i) ? 0x80 : 0x7f;
+                expected[i] = mask & (1u << i) ? bytes[i] : 0;
+            }
+            for (auto m : {&pair.reference,&pair.translated}) m->write(at+3,initial);
+            const auto version = pair.translated.generation(at);
+            pair.compare(cpu,op);
+            check(pair.reference.read<Block>(at+3) == expected && pair.translated.read<Block>(at+3) == expected &&
+                  (version != pair.translated.generation(at)) == bool(mask) &&
+                  cpu.gpr[Rdi] == at + 3 && cpu.rflags == 0xcd7, "MASKMOVDQU byte write mask or flags");
+        }
+    }
+    const Bytes op{0x65,0x67,0x66,0x0f,0xf7,0xc1}; // GS:[EDI]
+    pair.install(op);
+    Cpu cpu;
+    cpu.gs_base = data;
+    cpu.gpr[Rdi] = 0x1234567800000fff;
+    cpu.xmm[0][0] = 0x5a;
+    cpu.xmm[1][0] = 0x80;
+    for (auto m : {&pair.reference,&pair.translated}) m->protect(data,page_size,Write);
+    pair.compare(cpu,op);
+    for (auto m : {&pair.reference,&pair.translated}) {
+        m->protect(data,page_size,Read | Write);
+        check(m->read<std::uint8_t>(data+page_size-1) == 0x5a, "masked GS:[EDI] store to write-only memory");
+    }
+    for (auto mov : {Bytes{0x0f,0xc3,0x01},Bytes{0x48,0x0f,0xc3,0x01}}) {
+        pair.install(mov);
+        cpu.gpr[Rax] = 0xaabbccdd12345678;
+        cpu.gpr[Rcx] = at+3;
+        for (auto m : {&pair.reference,&pair.translated}) m->write<Va>(at+3,UINT64_MAX);
+        pair.compare(cpu,mov);
+        for (auto m : {&pair.reference,&pair.translated})
+            check(m->read<Va>(at+3) == (mov.front() == 0x48 ? 0xaabbccdd12345678 : 0xffffffff12345678),
+                  "MOVNTI width or unaligned store");
+    }
+}
+
+void streaming_faults(Pair& pair) {
+    struct FaultCase { Bytes op; Va at; unsigned reason; };
+    constexpr auto limit = data + page_size;
+    for (const auto& test : {
+        FaultCase{{0xc4,0xe2,0x7d,0x0e,0x09},limit-16,Read},
+        FaultCase{{0xc4,0xe3,0x69,0x21,0x01,0xef},limit-3,Read},
+        FaultCase{{0xc4,0xe2,0x7d,0x2a,0x01},data+16,0xc0000005},
+        FaultCase{{0x66,0x0f,0xf7,0xc1},limit-3,Write},
+        FaultCase{{0x48,0x0f,0xc3,0x01},limit-4,Write},
+        FaultCase{{0xc4,0xe2,0x75,0x0e,0xca},data,0xc000001d},
+        FaultCase{{0xc4,0xe3,0x6d,0x21,0xc1,0x00},data,0xc000001d},
+        FaultCase{{0x66,0x0f,0xf7,0x01},data,0xc000001d}}) {
+        Bytes code_bytes{0x83,0xc3,1};
+        code_bytes.insert(code_bytes.end(),test.op.begin(),test.op.end());
+        code_bytes.insert(code_bytes.end(),{0x31,0xc0});
+        pair.install(code_bytes);
+        for (auto engine : {&pair.interp,&pair.jit}) {
+            auto& m = engine == &pair.interp ? pair.reference : pair.translated;
+            const auto version = m.generation(data);
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rcx] = cpu.gpr[Rdi] = test.at;
+            std::memset(cpu.xmm[0],0x2d,16);
+            std::memset(cpu.xmm[1],0x80,16);
+            bool fault = false;
+            try {
+                if (engine == &pair.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const MemoryFault& e) { fault = e.access == test.reason && e.address == limit; }
+            catch (const CpuFault& e) { fault = e.code == test.reason && e.address == code + 3; }
+            check(fault && cpu.rip == code + 3 && cpu.gpr[Rbx] == 0x80000000 && cpu.rflags == 0x896 &&
+                  cpu.xmm[0][0] == 0x2d && m.generation(data) == version,
+                  "imprecise streaming, vector test or insert fault");
+        }
+    }
+}
+
 void mxcsr(Pair& pair) {
     Cpu cpu;
     const Va edge = data + page_size - 4;
@@ -502,6 +690,16 @@ void differential(Pair& pair) {
             forms.push_back({0xc4,0xc3,0xf9,op,0xd8,index});
         }
     }
+    for (std::uint8_t op : {0x0e,0x0f}) {
+        forms.push_back({0xc4,0xe2,0x7d,op,0xca});
+        forms.push_back({0xc4,0xe2,0x79,op,0xca});
+    }
+    forms.push_back({0x66,0x0f,0x38,0x41,0xc1});
+    forms.push_back({0xc4,0xe2,0x79,0x41,0xc0});
+    for (std::uint8_t control = 0; control < 64; ++control) {
+        if (control < 8) forms.push_back({0x66,0x0f,0x3a,0x42,0xc1,control});
+        forms.push_back({0xc4,0xe3,0x6d,0x42,0xc0,control}); // second source aliases destination
+    }
     forms.push_back({0x66,0x0f,0x38,0x17,0xc8});
     forms.push_back({0xc4,0xe2,0x7d,0x17,0xca});
     forms.push_back({0xf3,0x0f,0x12,0xc1});
@@ -711,6 +909,10 @@ int main() try {
     known_answers(pair);
     lanes(pair);
     shuffle_and_test(pair);
+    sign_tests(pair);
+    sse41(pair);
+    streaming(pair);
+    streaming_faults(pair);
     mxcsr(pair);
     packed_arithmetic(pair);
     ssse3(pair);

@@ -559,6 +559,15 @@ private:
                 if (!twice) fail();
                 memory_only = true;
                 break;
+            case 0xf7: {
+                if (!packed) fail(); // MMX MASKMOVQ is distinct
+                auto m = modrm(128);
+                if (m.rm.kind != Kind::Reg || vl != 128 || (d_.vex && d_.vvvv)) return set(Op::Ud2);
+                m.reg.kind = m.rm.kind = Kind::Xmm;
+                auto target = mem(128);
+                target.mem.base = Rdi;
+                return set(Op::Simd,target,m.reg,m.rm); // MASKMOVDQU implicit [RDI or EDI]
+            }
             default:
                 if (!packed || !((b >= 0x60 && b <= 0x6d) || (b >= 0x74 && b <= 0x76) ||
                         (b >= 0xd1 && b <= 0xd5) || (b >= 0xd8 && b <= 0xe5) ||
@@ -572,6 +581,8 @@ private:
                 b == 0x2b || b == 0x37 || (b >= 0x38 && b <= 0x40) ||
                 (d_.vex && b >= 0x45 && b <= 0x47 && (b != 0x46 || !d_.rex_w))) {
                 // Both vector operands have the selected vector length.
+            } else if ((d_.vex && (b == 0x0e || b == 0x0f)) || b == 0x2a || b == 0x41) {
+                memory_only = b == 0x2a; // MOVNTDQA
             } else if (d_.vex && ((b >= 0x2c && b <= 0x2f && !d_.rex_w) || b == 0x8c || b == 0x8e)) {
                 memory_only = true;
                 to_rm = b & 2;
@@ -611,6 +622,10 @@ private:
                 if (vl != 256 || d_.rex_w || ((b & 1) && d_.vvvv)) fail("invalid VEX lane operation");
                 to_rm = b & 1;
                 rm_bits = 128;
+            } else if (b == 0x21) {
+                memory_bits = 32; // INSERTPS selects a full register lane or an m32
+            } else if (b == 0x42) {
+                // MPSADBW uses independent three-bit controls in each 128-bit half.
             } else if (b == 0x20 || b == 0x22) {
                 rm_gpr = true;
                 rm_bits = b == 0x20 ? 32 : integer;
@@ -621,6 +636,14 @@ private:
         } else fail();
 
         auto m = modrm(rm_bits, reg_bits);
+        if (map == 2 && (b == 0x0e || b == 0x0f || b == 0x17 || b == 0x2a || b == 0x41)) {
+            if ((b == 0x41 && vl != 128) || (d_.vex && d_.vvvv) ||
+                (b == 0x2a && m.rm.kind != Kind::Mem)) return set(Op::Ud2);
+        }
+        if (map == 3 && b == 0x21 && vl != 128) {
+            byte(); // consume imm8
+            return set(Op::Ud2);
+        }
         if (!reg_gpr) m.reg.kind = Kind::Xmm;
         if (m.rm.kind == Kind::Mem) {
             if (register_only) fail("SIMD instruction requires register");
@@ -709,6 +732,11 @@ private:
             if (d_.rep == 0xf3) return binary(b & 1 ? Op::Lzcnt : Op::Tzcnt, w, true);
             return binary(b & 1 ? Op::Bsr : Op::Bsf, w, true);
         case 0xc0: case 0xc1: return binary(Op::Xadd, even_byte(b));
+        case 0xc3: {
+            const auto m = modrm(w);
+            if (m.rm.kind != Kind::Mem || w == 16 || d_.rep) return set(Op::Ud2);
+            return set(Op::Mov,m.rm,m.reg); // MOVNTI, normal write to coherent guest RAM
+        }
         case 0xc7: {
             const auto m = modrm(rex_ & 8 ? 128 : 64);
             if (m.group != 1) fail();

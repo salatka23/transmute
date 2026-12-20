@@ -27,7 +27,12 @@ inline bool vector_permute(const Decoded& d) {
     return false;
 }
 
+inline bool vector_test(const Decoded& d) {
+    return d.simd_map == 2 && (d.variant == 0x6617 || d.variant == 0x660e || d.variant == 0x660f);
+}
+
 inline unsigned masked_lane_bytes(const Decoded& d) {
+    if (d.simd_map == 1 && d.variant == 0x66f7) return 1;
     if (d.simd_map != 2 || !d.vex) return 0;
     if (d.variant == 0x668c || d.variant == 0x668e) return d.rex_w ? 8 : 4;
     if (d.variant >= 0x662c && d.variant <= 0x662f) return d.variant & 1 ? 8 : 4;
