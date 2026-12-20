@@ -1,5 +1,6 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/gui/theme.hpp"
+#include "win64/runtime/desktop_services.hpp"
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
 
@@ -50,6 +51,8 @@ Name gui_module(Name name) {
 } // namespace
 
 bool Runtime::system_export(Name library, Name name) {
+    if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
+    if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
     if (library == "ucrtbase.dll") {

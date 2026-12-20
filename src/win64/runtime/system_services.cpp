@@ -1,6 +1,7 @@
 #include "win64/runtime/system_services.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/desktop_services.hpp"
 #include "win64/host/darwin/metrics.hpp"
 #include "win64/runtime/message.hpp"
 #include "win64/runtime/random.hpp"
@@ -292,6 +293,7 @@ struct SystemServices::Impl {
     Files& files;
     VirtualMemory& vm;
     Winsock winsock;
+    DesktopServices desktop;
     RandomProviders random;
     EventProviders events;
 
@@ -319,7 +321,7 @@ std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
 }
 
 bool SystemServices::supports(Name name) {
-    return name == "GetLogicalProcessorInformation" ||
+    return !DesktopServices::owner(name).empty() || name == "GetLogicalProcessorInformation" ||
            name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
            name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
@@ -327,6 +329,7 @@ bool SystemServices::supports(Name name) {
 }
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
+    if (auto value=impl_->desktop.dispatch(name,c)) return value;
     if (EventProviders::supports(name)) return impl_->events.dispatch(name, c);
     if (RandomProviders::supports(name)) return impl_->random.dispatch(name, c);
     if (name == "GetLogicalProcessorInformation") return processor_topology(c);
