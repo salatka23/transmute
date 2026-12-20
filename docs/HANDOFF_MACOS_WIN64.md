@@ -2,12 +2,13 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `cee647ea` passed 226, failed 0, skipped 0 in 358.37 s. It includes Windows ripgrep, Notepad++ editing, 7-Zip install, archive navigation and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. This gate includes the deployment, floating-point, console, signal, file dialog and embedded Python suites. Later commits have separate checks listed below. The SDK 15.2 build ran 155 tests with 20 optional skips before the separate application pass covered all skipped cases and the real CLI. Run these commands from the repository root.
+**Latest clean Release gate** at `424b6cae` passed 284, failed 0, skipped 0 in 405.80 s. It includes Windows ripgrep, Notepad++ editing, 7-Zip install, archive navigation and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. This gate includes the deployment, floating-point, console, signal, file dialog, embedded Python, compiled C#, COM activation, WinMM and D3D11 suites. Later commits have separate checks listed below. The SDK 15.2 build ran 155 tests with 20 optional skips before the separate application pass covered all skipped cases and the real CLI. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
 arch -arm64 /bin/zsh
 ./scripts/win64/bootstrap-llvm.sh
+./scripts/win64/bootstrap-mcs.sh
 ./scripts/win64/fetch-7zip.sh
 ./scripts/win64/fetch-7zip-setup.sh
 ./scripts/win64/fetch-sqlite.sh
@@ -35,7 +36,7 @@ python3 -B scripts/win64/import-coverage.py build-darwin/transmute-win64 \
   artifacts/win64/sqlite/sqlite3.exe
 ```
 
-At `c705b116`, the five images above imported 415, 633, 145, 76 and 147 slots respectively. The number of missing native bindings was 143, 85, 6, 3 and 10. A separate local survey that also included selected 7-Zip, Blender, Python, TBB and multimedia images found 1,203 distinct missing native exports across 29 files. `UnhandledExceptionFilter` was imported by 22. At `14bac149` the same 29-file set had 1,039 missing native exports and 49 separate external DLL names. The first five images had 124, 80, 5, 2 and 4 unbound native slots respectively. At `06cd15bb` the same group had 968 distinct missing native exports, 49 external DLL names and 115, 76, 1, 2 and 3 unbound slots in the five applications. This sample is biased toward desktop and media workloads. External DLL names are reported separately because the application may supply them. Delay imports may never execute. Neither import counts nor a single successful launch measure full compatibility. The execution tests below exercise specific behavior.
+At `c705b116`, the five images above imported 415, 633, 145, 76 and 147 slots respectively. The number of missing native bindings was 143, 85, 6, 3 and 10. A separate local survey that also included selected 7-Zip, Blender, Python, TBB and multimedia images found 1,203 distinct missing native exports across 29 files. `UnhandledExceptionFilter` was imported by 22. At `14bac149` the same 29-file set had 1,039 missing native exports and 49 separate external DLL names. The first five images had 124, 80, 5, 2 and 4 unbound native slots respectively. At `06cd15bb` the same group had 968 distinct missing native exports, 49 external DLL names and 115, 76, 1, 2 and 3 unbound slots in the five applications. At `424b6cae` it had 885 distinct missing native exports, 49 external DLL names and 94, 70, 0, 2 and 2 unbound native slots respectively. The 7-Zip Extra CLI, installed CLI and 7z.dll resolved all native imports. This sample is biased toward desktop and media workloads. External DLL names are reported separately because the application may supply them. Delay imports may never execute. Neither import counts nor a single successful launch measure full compatibility. The execution tests below exercise specific behavior.
 
 ## Optional guest window presentation
 
@@ -49,6 +50,20 @@ HOME="$PWD/build-darwin/viewer-home" CFFIXED_USER_HOME="$PWD/build-darwin/viewer
 ```
 
 An independent capture test checked all 120 pixels of a clipped hierarchy, input routing, stale events and close. The scripted viewer ran three guest windows, seven paints and 21 callbacks in each engine with zero fallback. The local `build-darwin/viewer-demo` copy pins the working runner and owned PE from `8911df43`.
+
+## Managed programs, COM, graphics and Win32
+
+The [ECMA-335](https://ecma-international.org/publications-and-standards/standards/ecma-335/) interpreter runs in the ARM64 process. Native AMD64 entry stubs and P/Invoke targets still use the chosen x64 engine. The interpreter counts IL separately. A high JIT instruction count is not expected for a pure C# application. The optional [Mono](https://www.mono-project.com/Mono%3AAbout/) compiler and reference process are isolated test tools. The pinned ARM64 tool package targets macOS 15 or later. Omit the bootstrap on earlier systems to skip the C# compiler comparisons. The runtime has no Mono dependency.
+
+```sh
+r=build-darwin/transmute-win64
+"$r" --engine jit --stats --prefix build-darwin/cli-prefix build-darwin/fixtures/managed/managed.exe 6
+# The preceding process deliberately returns 42
+python3 -B tests/win64/managed/compiler.py "$r" artifacts/tools/mcs build-darwin Classes
+ctest --test-dir build-darwin -R 'win64_(m6_(managed|com|lighting|indirect|queries|multimedia|mipmaps|instanced)|managed|csharp|nls_formats|m4_loopback|shell_paths|ucrt)' --output-on-failure
+```
+
+At `424b6cae` the first command printed `Transmute λ 91`, `127` and `720` on separate lines. Counters recorded 425 IL instructions, 38 managed calls, one native call, 34 x64 JIT instructions and zero fallback. The compiler tests compare unmodified PE32+ output at two optimization levels against Mono and checked answers on both engines. The initial five suites used 42 inputs and 168 guest launches. The exception and fault suites added 18 inputs and 72 launches. They check filters, rethrows, disposal, failed type initialization, nulls and overflow. The managed library surface is limited. There is no dependency on a Windows CLR.
 
 ## Real x64 workloads
 
@@ -201,6 +216,20 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `26c0b156`, `f9c95870`, `69d15575`, `fc034ffa`, `12827ae6` | Registry notifications, shared file metadata and position, NT transfers, delete/rename lifetimes and [duplicated file and section handles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle) |
 | `614ef78f`, `741b22b5`, `06cd15bb` | x87 logarithms, exponentials and trigonometry. Independent Decimal checks. Decoding classified all 2,048 D8–DF ModR/M combinations, including 188 reserved forms. CPUID advertises FPU. The activation gate passed 36 tests |
 | `31ad612d`, `87a48ccc` | File watches with waits, cancellation, APCs and IOCP passed 58 checks. [Native handle closure](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwclose) preserves last error across object families. Its 57 tests passed |
+| `5e000d9a`, `d3f5a7ff` | CRT search, sort and nested callbacks. Clang FH3 catch handlers resume in the correct function and destroy each C++ exception once at both optimization levels |
+| `9a384a80`, `3f79c185`, `b9bef835`, `d2d3282e` | Noncanonical data and control transfers, instruction length, single stepping and REP restart, cache-line instructions and prefix checks |
+| `33471fd4`, `3a42ff90`, `347f0140`, `8ac12d0c`, `27223707`, `db8e78e3` | Native open and pipe calls, restartable copies, rollback of failed replacements, volume metadata, independent reopened handles, unbuffered I/O and NT pipe quotas |
+| `6488b248`, `b4639e88`, `ae0709f6`, `df9339d6`, `48020433`, `3fe977df` | Archive rename, cancel and reopen with 7-Zip File Manager. ANSI and Unicode messages, lists, trees, progress controls and dialog access keys |
+| `8c2f7ec2`, `b1f9d613` | Nine compute workloads plus whole-application timing. Guarded AVX loops with precise restart, 5,600 seeded cases including exceptional values |
+| `c751ae74`, `9c870301`, `ce5a366f`, `948acf5b` | Primary thread and process statuses differ when workers outlive their creator. 672 repeated process exit checks. Virtual process, thread and window owners, OpenThread, rights, names and affinity |
+| `0fc1010a`, `7fe33f85`, `ba4b7208` | 1,275 SIMD operand forms, XGETBV extended state, XSAVEOPT and compact XSAVEC with XRSTOR validation |
+| `85a8817e`, `f09cec30`, `e72942e9`, `424b6cae`, `ad44c056` | D3D11 instancing, mip and array texture views, DXBC lighting, Metal indirect draws and visibility queries. Overlapping ranges returned 512, 128, 0, 256 and 384 samples. 22 graphics checks passed |
+| `7cd15e18`, `c41c09c3`, `51023448`, `04474206`, `efaf6d2a` | COM guest DLL class factories and apartment registration, IMalloc, HGLOBAL streams, reentrant IPersistStream saves and reconstruction |
+| `7def5ffe`, `3ac6757e`, `60d2098d`, `133232da`, `72834e87`, `3a62dd82`, `fc8d7997` | PE CLI directory, CIL execution, P/Invoke, managed references, primitives, static data, generic methods and classes, virtual and interface calls |
+| `033f0f77`, `b070c0b4`, `d45915f2`, `3ea643ba` | Private Winsock stream connections, 773 locale cases, shell path and task allocator tests. WinMM rendered 29,039 stereo frames with checksums and 266 guest callbacks per engine |
+| `416dfe52`, `e366187d` | SAFEARRAY dimensions, bounds, resizing, typed deep copies, nested locks, by-reference VARIANT values, COM AddRef reentrancy and rollback. 47 checks passed |
+| `db217b46`, `3827009e`, `5dfceb40` | UCRT common formatting and checked strings. The old implementation wrote three bytes before an inaccessible terminator. The regression verifies the original bytes survive. 263 results and 30,116 bytes per engine |
+| `bd9e9dd4`, `bee33ff3` | Managed exception filters, cleanup and class initialization failure caching. 23 checks passed, including C# output at two optimization levels |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. `class=SysListView32 expect-row 0 Ω.txt` checks guest row zero. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
@@ -242,18 +271,28 @@ python3 -B tests/win64/bench/check.py build-darwin/win64_bench build-darwin/fixt
 build-darwin/win64_bench build-darwin/fixtures/suite.exe jit vector
 ```
 
-Use a quiet machine. LLVM 21.1.8 -O2 compiled each source twice. The register kernel performs 262,144 rounds. The other three perform 131,072 each. Python independently derives all four checksums. Nine warm pairs alternate AB and BA after a cold first call, excluding PE load. Percent is the median of 100 × native / translated. Totals include cold execution. Peak RSS includes the benchmark harness.
+Use a quiet machine. LLVM 21.1.8 -O2 compiled each source twice. The register kernel performs 262,144 rounds. Indexed scalar loads, conditional calls and integer vectors perform 131,072 rounds each. The five AVX kernels perform 131,071 each. Python independently derives all nine checksums. These measurements used `b1f9d613`. Nine warm pairs alternate AB and BA after a cold first call, excluding PE load. Percent is the median of 100 × native / translated. Totals include cold execution. Peak RSS includes the benchmark harness.
 
 | Work | Mode | ARM64 µs | Guest cold µs | Guest warm µs | Native % (min–max) | JIT instructions | Interpreted | Fallback | Peak RSS bytes |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| register | jit | 526.500 | 596.416 | 544.458 | 96.524 (94.339–96.709) | 20971570 | 0 | 0 | 1933312 |
-| register | interp | 492.958 | 129873.875 | 130935.833 | 0.376 (0.361–0.383) | 0 | 20971570 | 0 | 1818624 |
-| indexed | jit | 350.917 | 395.209 | 352.125 | 99.645 (99.598–99.716) | 17039540 | 0 | 0 | 1966080 |
-| indexed | interp | 327.416 | 125515.625 | 125055.292 | 0.263 (0.244–0.266) | 0 | 17039540 | 0 | 1835008 |
-| calls | jit | 479.625 | 564.209 | 483.042 | 99.647 (99.028–105.101) | 16384480 | 0 | 0 | 1933312 |
-| calls | interp | 475.042 | 105695.750 | 104370.625 | 0.454 (0.446–0.470) | 0 | 16384480 | 0 | 1835008 |
-| vector | jit | 526.459 | 642.584 | 528.042 | 99.708 (99.278–99.755) | 14418200 | 0 | 0 | 1966080 |
-| vector | interp | 490.916 | 133563.750 | 128570.542 | 0.382 (0.371–0.388) | 0 | 14418200 | 0 | 1867776 |
+| register | jit | 500.291 | 535.917 | 516.625 | 96.839 (96.187–101.731) | 20971570 | 0 | 0 | 1949696 |
+| register | interp | 491.125 | 147514.125 | 146745.417 | 0.335 (0.329–0.337) | 0 | 20971570 | 0 | 1851392 |
+| indexed | jit | 338.791 | 399.541 | 339.792 | 99.706 (98.188–102.704) | 17039540 | 0 | 0 | 1966080 |
+| indexed | interp | 338.709 | 141290.542 | 138276.125 | 0.238 (0.236–0.249) | 0 | 17039540 | 0 | 1867776 |
+| calls | jit | 473.291 | 520.709 | 476.458 | 99.341 (98.645–100.009) | 16384480 | 0 | 0 | 1966080 |
+| calls | interp | 500.541 | 120876.625 | 120589.583 | 0.411 (0.381–0.432) | 0 | 16384480 | 0 | 1867776 |
+| vector | jit | 490.917 | 541.041 | 491.708 | 99.848 (95.515–100.025) | 14418200 | 0 | 0 | 1998848 |
+| vector | interp | 491.166 | 145154.875 | 145006.708 | 0.341 (0.327–0.351) | 0 | 14418200 | 0 | 1916928 |
+| add_reg | jit | 127.042 | 191.917 | 130.584 | 97.381 (96.062–100.254) | 3932980 | 0 | 0 | 1998848 |
+| add_reg | interp | 122.917 | 33683.125 | 33766.875 | 0.368 (0.354–0.377) | 0 | 3932980 | 0 | 1900544 |
+| fma_reg | jit | 175.500 | 255.542 | 179.750 | 97.635 (97.455–97.681) | 3933040 | 0 | 0 | 2015232 |
+| fma_reg | interp | 175.500 | 37632.833 | 37084.667 | 0.458 (0.437–0.479) | 0 | 3933040 | 0 | 1884160 |
+| add_mem | jit | 122.750 | 191.292 | 126.625 | 96.940 (96.624–97.297) | 7865200 | 0 | 0 | 2031616 |
+| add_mem | interp | 127.125 | 63002.667 | 66348.584 | 0.192 (0.179–0.194) | 0 | 7865200 | 0 | 1884160 |
+| fma_mem | jit | 166.792 | 239.584 | 170.917 | 97.586 (95.841–97.684) | 7865180 | 0 | 0 | 2015232 |
+| fma_mem | interp | 163.875 | 67955.375 | 67383.167 | 0.244 (0.239–0.254) | 0 | 7865180 | 0 | 1900544 |
+| int_mem | jit | 81.834 | 126.416 | 82.792 | 98.892 (98.398–98.943) | 7864600 | 0 | 0 | 1982464 |
+| int_mem | interp | 82.167 | 57855.583 | 57694.291 | 0.142 (0.140–0.145) | 0 | 7864600 | 0 | 1884160 |
 
 These are isolated microbenchmarks on this M1. They exclude loading and application I/O. All builds and tests were paused during measurement. Each experiment used identical native and PE objects in baseline, candidate, candidate, baseline order.
 
@@ -264,14 +303,49 @@ These are isolated microbenchmarks on this M1. They exclude loading and applicat
 
 The 722-form NEON FP regression measured 345.318 ms before the exception fix and 349.879 ms afterward over seven pairs. Ranges overlapped and a speculative fast path was dropped. REP string restart tests reduced emitted bytes from 480 to 464, with no speed gain distinguishable from timing noise.
 
-A separate set of 131,071-round loops showed how much performance still depends on the instruction mix. Nine quiet alternating pairs verified all checksums with zero interpreter fallback. VADDPS and VFMADD231PS register loops ran at 1.194% and 1.799% of native. Indexed VADDPS, VFMADD231PS and VPADDD ran at 1.081%, 1.078% and 0.849%. Indexed FMA used 169.541 µs native, 15,819.833 µs cold JIT, 15,757.500 µs warm JIT and 67,665.375 µs warm interpreter. The JIT range was 1.070–1.116%, peak RSS 7,258,112 bytes. These still return to the dispatcher about once per iteration. The exploratory harness is in the ignored `build-oracle/loop-audit` directory. The four faster kernels above do not establish an overall application speed.
+The five 131,071-round vector loops used byte-identical native and PE objects for both builds. In baseline, candidate, candidate, baseline order the median percentages were
+
+| x64 loop | Before | New | New | Before | JIT blocks before → after |
+|---|---:|---:|---:|---:|---:|
+| VADDPS registers | 1.394 | 97.313 | 97.343 | 1.168 | 1,310,920 → 540 |
+| VFMADD231PS registers | 1.779 | 97.525 | 97.463 | 1.734 | 1,310,930 → 550 |
+| VADDPS indexed | 1.063 | 96.941 | 96.430 | 1.059 | 1,310,940 → 560 |
+| VFMADD231PS indexed | 1.343 | 97.693 | 97.658 | 1.266 | 1,310,930 → 550 |
+| VPADDD indexed | 1.407 | 98.549 | 98.688 | 0.834 | 1,310,750 → 370 |
+
+The specialized loops used 320 bounded entries per kernel with no misses. They keep values in host registers and poll every 4,096 iterations. A vector load requires proof of a fixed base, bounded index, read permission and a pinned 4 KiB page. FP accumulation requires round-to-nearest and masked precision. NaNs, exceptional status, unproven ranges and other rounding modes defer to the general JIT before any speculative changes become visible. The test corpus includes 5,600 seeded inputs, host FP control and status preservation, page guards, unmasked exceptions and budget-limited exits. The code counts general JIT retries separately from interpreter fallback. An earlier timing batch saw one 78.174% median for indexed VADDPS. The repeated isolated run is shown above. These results apply to the stated loop shapes.
+
+### Whole application timing
+
+```sh
+python3 -B tests/win64/bench/ripgrep.py build-darwin/transmute-win64
+python3 -B tests/win64/bench/ripgrep.py build-darwin/transmute-win64 --lines 65536
+```
+
+Both commands require ARM64 `rg` 16.0.0 (revision `669cb4c755`) on PATH or via `--native` and the pinned Windows counterpart. The workload is a single-process file search with identical inputs and an independently determined match count. For each of nine repetitions, a fresh prefix receives the cold JIT run followed by another process using its persistent cache. The interpreter uses a separate invocation. Each has a paired native process and alternates launch order. Median wall times include process launch, loading, search and shutdown. Ratios use the individual paired timings. Peak RSS is the maximum over each group and instruction counts sum its nine guest launches. Small native launch times are noisy. Cache restores alone cannot establish a speedup.
+
+**129,024 bytes, 60 matches**
+
+| Run | ARM64 ms | Windows ms | Native % (min–max) | ARM64 RSS | Windows RSS | Restored median | JIT | Interpreted | Fallback |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold | 25.482 | 121.555 | 22.398 (16.715–38.003) | 4423680 | 39043072 | 0 | 20759104 | 0 | 0 |
+| warm | 14.136 | 108.981 | 12.858 (10.701–28.775) | 4423680 | 42958848 | 17516 | 20747968 | 0 | 0 |
+| interp | 13.576 | 263.865 | 5.095 (4.285–18.036) | 4423680 | 22429696 | 0 | 0 | 20762166 | 0 |
+
+**4,128,768 bytes, 1,886 matches**
+
+| Run | ARM64 ms | Windows ms | Native % (min–max) | ARM64 RSS | Windows RSS | Restored median | JIT | Interpreted | Fallback |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cold | 25.869 | 629.274 | 4.154 (3.412–9.115) | 4407296 | 39092224 | 0 | 226319341 | 0 | 0 |
+| warm | 16.724 | 472.129 | 3.240 (2.313–7.561) | 4423680 | 42958848 | 17517 | 226326147 | 0 | 0 |
+| interp | 18.114 | 2467.810 | 0.732 (0.591–1.548) | 4407296 | 26443776 | 0 | 0 | 226328075 | 0 |
 
 ## Current blockers and next steps
 
-1. Verify nested handlers and object destruction within the same C++ function. A new Clang-generated FH3 case resumed at a bogus guest PC `0x100000000` on a normal inner catch return. Compressed `vcruntime140_1.dll!__CxxFrameHandler4` metadata remains open.
-2. Fill missing NT open operations, CRT and A/W message conversion paths. At `12827ae6` ripgrep still imported unsupported `ntdll.dll!NtOpenFile` and `NtCreateNamedPipeFile` on unexercised paths. File dialogs remain scripted without hooks or custom templates. The console is virtual and has no terminal presentation or VT interpreter.
-3. Exercise earlier macOS systems when available and expand quiet compute measurements to floating-point and vector-memory workloads. Only one physical Apple M1 has been exercised. Broader graphics, audio, COM, .NET, Electron, Chrome, games, installer families and general application compatibility remain open.
+1. Expand module and process enumeration and thread control. Five surveyed executables import `kernel32.dll!CreateToolhelp32Snapshot`. Native compressed C++ exception metadata for `vcruntime140_1.dll!__CxxFrameHandler4` remains open.
+2. Broaden OpenGL, DXGI, COM and managed assembly binding. At `bee33ff3` a two-assembly C# probe stops at `managed method 0x0a000001 IL_0000: CLI unsupported managed member Some::Value`. Existing C# tests cover a subset of IL and library APIs. File dialogs remain scripted without hooks or custom templates.
+3. Profile real application throughput. On the larger ripgrep input warm JIT throughput was 3.240% of native. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
 
-The guest is offline. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
+TCP is private to the guest process. There is no host network access. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
