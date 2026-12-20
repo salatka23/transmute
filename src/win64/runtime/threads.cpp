@@ -577,7 +577,6 @@ struct ThreadApi::Impl {
     }
 
     Va invoke(Lock& lock, string_view name, Call& call) {
-        if (ThreadPool::supports(name)) return pool.dispatch(lock, name, call);
         if (name == "DuplicateHandle") return duplicate(call);
         if (name == "GetHandleInformation") {
             call.memory.write(call.arg(1), entry(call.arg(0)).flags);
@@ -686,7 +685,7 @@ struct ThreadApi::Impl {
     }
 };
 
-ThreadApi::ThreadApi(RunThread run) : impl_(std::make_unique<Impl>(std::move(run))) {}
+ThreadApi::ThreadApi(RunThread run) : impl_(std::make_shared<Impl>(std::move(run))) {}
 
 ThreadApi::~ThreadApi() {
     request_stop();
@@ -695,6 +694,26 @@ ThreadApi::~ThreadApi() {
     } catch (...) {
         // Explicit join_all is the reporting path for guest worker failures.
     }
+}
+
+void ThreadApi::bind_waits(ExternalWait source) { external_wait_ = std::move(source); }
+
+std::function<void()> ThreadApi::io_event(Va handle) {
+    Lock lock(impl_->mutex);
+    if (impl_->stopping) return {};
+    try {
+        const auto event = impl_->get(handle,Kind::Event,2);
+        // Keep the object, not the handle number. The handle can be
+        // closed and reused before the asynchronous operation completes.
+        std::function<void()> signal = [weak = std::weak_ptr(impl_),event] {
+            if (auto monitor = weak.lock()) {
+                Lock lock(monitor->mutex);
+                monitor->signal(event);
+            }
+        };
+        event->count = 0;
+        return signal;
+    } catch (Failure) { return {}; }
 }
 
 void ThreadApi::deliver_apcs(GuestThread& thread) {
@@ -755,9 +774,22 @@ std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
     if ((name == "CloseHandle" || name == "GetHandleInformation" || name == "SetHandleInformation" ||
          name.starts_with("WaitForSingleObject")) && !owns(call.arg(0)))
         return std::nullopt;
+    // Resolve external tokens before entering the thread monitor. Never
+    // take the process/pipe locks while a completion could signal an event.
+    ThreadPool::Ready source;
+    if (external_wait_ && (name == "RegisterWaitForSingleObject" || name == "SetThreadpoolWait") &&
+        !owns(call.arg(1))) {
+        source = external_wait_(call.arg(1),[weak = std::weak_ptr(impl_)] {
+            if (auto monitor = weak.lock()) {
+                Lock lock(monitor->mutex);
+                monitor->changed.notify_all();
+            }
+        });
+    }
     Lock lock(impl_->mutex);
     try {
         impl_->check_stop();
+        if (ThreadPool::supports(name)) return impl_->pool.dispatch(lock,name,call,std::move(source));
         return impl_->invoke(lock, name, call);
     } catch (Failure e) {
         call.error(e.error);

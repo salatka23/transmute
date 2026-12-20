@@ -131,7 +131,7 @@ foreach(workload version eval v8 wasm)
     endforeach()
 endforeach()
 
-foreach(workload files workers)
+foreach(workload files workers spawn)
     foreach(engine interp jit)
         set(test_name "win64_node_${workload}_${engine}")
         add_test(NAME "${test_name}"

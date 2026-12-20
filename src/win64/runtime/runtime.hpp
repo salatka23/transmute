@@ -94,7 +94,8 @@ private:
     ResourceApi resources_;
     Environment env_{memory_,vm_};
     Registry registry_{files_,[this](std::u16string_view text) { return env_.expand_strings(text); }};
-    ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit,&env_,options_.wait_children};
+    ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit,&env_,options_.wait_children,
+                        &file_api_.completion_ports()};
     Automation automation_{vm_};
     Platform platform_{vm_};
     Gui gui_{&resources_};

@@ -32,6 +32,10 @@ Runtime::Runtime(Launch options)
     options_.image = std::filesystem::absolute(options_.image);
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
+    process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
+    threads_.bind_waits([this](Va handle,std::function<void()> wake) {
+        return process_.wait_source(handle,std::move(wake));
+    });
     stats_.events = options_.events.size();
     if (options_.show_window) gui_.show_window(true);
     gui_.script(std::move(options_.events));
@@ -113,6 +117,7 @@ std::uint32_t Runtime::run() {
     auto stop_workers = [&] {
         stopping_ = true;
         once_.request_stop();
+        process_.request_stop();
         file_api_.request_stop();
         threads_.request_stop();
         threads_.join_all();

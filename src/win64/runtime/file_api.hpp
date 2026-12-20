@@ -9,6 +9,7 @@ namespace transmute::win64 {
 
 class Call;
 class Files;
+class CompletionPorts;
 
 // Native file services. Guest handles are process-local tokens. Calls on
 // other handle classes are returned to the process dispatcher.
@@ -19,6 +20,7 @@ public:
     FileApi(const FileApi&) = delete;
     FileApi& operator=(const FileApi&) = delete;
 
+    CompletionPorts& completion_ports();
     void request_stop(); // release any indefinite completion waits before joining guest workers
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);

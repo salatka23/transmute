@@ -1,6 +1,10 @@
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/file_api.hpp"
 #include "win64/runtime/process.hpp"
+#include "win64/runtime/threads.hpp"
+
+#include <atomic>
 
 #include <array>
 #include <chrono>
@@ -37,18 +41,33 @@ struct Scratch {
 struct Process {
     Memory memory;
     Files files;
+    FileApi file_api;
+    std::atomic_uint callbacks{};
+    ThreadApi threads{[this](unsigned,Va entry,std::span<const Va> arguments) {
+        check(entry == 0x1234 && arguments.size() == 2 && arguments[0] == 0x5678 && !arguments[1],
+              "registered child wait callback");
+        ++callbacks;
+        callbacks.notify_all();
+        return 0u;
+    }};
     ProcessApi api;
     unsigned last{};
-    explicit Process(const fs::path& prefix) : files(prefix), api(files, prefix, Mode::Jit, 1000000) {
+    explicit Process(const fs::path& prefix) : files(prefix), file_api(files), api(files, prefix, Mode::Jit, 1000000, nullptr, false, &file_api.completion_ports()) {
+        api.bind_events([this](Va handle) { return threads.io_event(handle); });
+        threads.bind_waits([this](Va handle,std::function<void()> wake) {
+            return api.wait_source(handle,std::move(wake));
+        });
         memory.map(0x10000, 4 * page_size, Read | Write);
         memory.write(startup, 104u);
         memory.write(attributes, 24u);
         memory.write(attributes + 16, 1u);
     }
     Va operator()(std::string_view service, std::initializer_list<Va> args) {
-        check(ProcessApi::supports(service), "process support table");
+        check(ProcessApi::supports(service) || FileApi::supports(service) || ThreadApi::supports(service), "process support table");
         Call call(memory, std::span(args.begin(), args.size()));
         auto response = api.dispatch(service, call);
+        if (!response) response = file_api.dispatch(service,call);
+        if (!response) response = threads.dispatch(service,call);
         check(bool(response), "unhandled process service");
         last = call.error();
         return *response;
@@ -168,6 +187,189 @@ void pipes(Process& p) {
     }
 }
 
+void named_pipes(Process& p) {
+    auto& m = p.memory;
+    constexpr Va invalid = UINT64_MAX;
+    p.string(command,R"(\\?\pipe\uv\Transmute-local)");
+    p.string(startup,uR"(\\.\PIPE\UV\transmute-LOCAL)");
+    const auto server = p("CreateNamedPipeA",{command,0x400c0003,0,1,4096,4096,0,0});
+    check(server != invalid && p("GetFileType",{server}) == 3, "named duplex server");
+    check(p("CreateNamedPipeW",{startup,0x40080003,0,1,4096,4096,0,0}) == invalid &&
+          p.last == 5, "first instance flag");
+    check(p("WaitNamedPipeW",{startup,1}), "waiting server");
+    auto client = p("CreateFileW",{startup,0xc0000000,0,attributes,3,0,0});
+    check(client != invalid && p("GetHandleInformation",{client,count}) && m.read<unsigned>(count) == 1,
+          "inheritable pipe client");
+    check(!p("ConnectNamedPipe",{server,outputs}) && p.last == 535, "early connection");
+    check(p("CreateFileA",{command,0xc0000000,0,0,3,0,0}) == invalid && p.last == 231,"busy server");
+    check(!p("WaitNamedPipeW",{startup,1}) && p.last == 121,"pipe wait bound");
+    p.string(data,"abcde");
+    m.write(outputs,std::array<Va,4>{});
+    check(!p("ReadFile",{server,destination,5,count,outputs}) && p.last == 997 &&
+          m.read<Va>(outputs) == 0x103 && !m.read<unsigned>(count),"pending asynchronous read");
+    check(!p("GetOverlappedResult",{server,outputs,count,0}) && p.last == 996,"incomplete read");
+    check(p("WriteFile",{client,data,5,count,0}) && m.read<unsigned>(count) == 5,"client send");
+    check(p("GetOverlappedResult",{server,outputs,count,1}) && m.read<unsigned>(count) == 5 &&
+          m.read<unsigned>(destination) == 0x64636261 && m.read<char>(destination+4) == 'e',"read completion");
+    p.string(data,"xyz");
+    check(p("WriteFile",{server,data,3,count,outputs}) && m.read<unsigned>(count) == 3 &&
+          p("ReadFile",{client,destination,3,count,0}) && m.read<unsigned>(count) == 3 &&
+          m.read<char>(destination) == 'x' && m.read<char>(destination+2) == 'z',"reverse pipe transfer");
+    check(!p("ReadFile",{server,destination,5,count,outputs}) && p.last == 997 &&
+          p("CancelIoEx",{server,outputs}) && !p("GetOverlappedResult",{server,outputs,count,1}) &&
+          p.last == 995 && m.read<unsigned>(outputs) == 0xc0000120u && !m.read<unsigned>(count),
+          "cancelled asynchronous read");
+    check(!p("CancelIoEx",{server,outputs}) && p.last == 1168,"cancel unknown request");
+    check(!p("ReadFile",{server,0x13fff,2,count,outputs}) && p.last == 998,"bad read range");
+    check(!p("WriteFile",{server,data,3,count,0x13ff0}) && p.last == 998,"bad overlap");
+    check(p("CloseHandle",{client}) && p("CloseHandle",{server}) &&
+          p("CreateFileW",{startup,0xc0000000,0,0,3,0,0}) == invalid && p.last == 2,"named pipe lifetime");
+    m.write(startup,104u);
+}
+
+void pipe_completions(Process& p) {
+    auto& m = p.memory;
+    constexpr Va invalid = UINT64_MAX;
+    constexpr Va overlap = 0x12100, second = 0x12200, key = 0x12300, done = 0x12320, entries = 0x12400;
+    p.string(command,R"(\\.\pipe\iocp)");
+    const auto server = p("CreateNamedPipeA",{command,0x40000003,0,1,4096,4096,0,0});
+    const auto port = p("CreateIoCompletionPort",{server,0,0x12345678,1});
+    auto packet = [&](Va request, unsigned bytes, unsigned error = 0) {
+        const auto ok = p("GetQueuedCompletionStatus",{port,count,key,done,1000});
+        check(ok == !error && (!error || p.last == error) && m.read<unsigned>(count) == bytes &&
+              m.read<Va>(key) == 0x12345678 && m.read<Va>(done) == request, "named completion packet");
+    };
+    check(server != invalid && port && !p("ConnectNamedPipe",{server,overlap}) && p.last == 997,
+          "pending connect");
+    const auto client = p("CreateFileA",{command,0xc0000000,0,0,3,0,0});
+    check(client != invalid,"queued client connect");
+    packet(overlap,0);
+    check(!p("ReadFile",{server,0,0,0,overlap}) && p.last == 997, "zero-byte pipe read did not wait");
+    p.string(data,"message");
+    check(p("WriteFile",{client,data,7,count,0}),"send to zero-byte reader");
+    packet(overlap,0);
+    check(p("ReadFile",{server,destination,7,count,overlap}) && m.read<unsigned>(count) == 7 &&
+          m.read<char>(destination+6) == 'e',"readiness probe consumed data");
+    packet(overlap,7);
+    const auto event = p("CreateEventW",{0,1,1,0});
+    m.write(overlap+24,event | 1);
+    check(event && !p("ReadFile",{server,destination,4,count,overlap}) && p.last == 997 &&
+          p("WaitForSingleObject",{event,0}) == 258,"pending I/O resets a manual event");
+    check(p("WriteFile",{client,data,4,count,0}) && !p("WaitForSingleObject",{event,1000}) &&
+          p("GetOverlappedResult",{server,overlap,count,0}) && m.read<unsigned>(count) == 4 &&
+          !p("GetQueuedCompletionStatus",{port,count,key,done,0}) && p.last == 258,
+          "low event bit suppresses IOCP but preserves event signal");
+    m.write(overlap+24,event);
+    check(!p("ReadFile",{server,destination,4,count,overlap}) && p.last == 997 &&
+          p("WaitForSingleObject",{event,0}) == 258 &&
+          p("CancelIoEx",{server,overlap}) && !p("WaitForSingleObject",{event,1000}),
+          "cancellation signals event");
+    packet(overlap,0,995);
+    check(p("CloseHandle",{event}) && !p("ReadFile",{server,destination,4,count,overlap}) && p.last == 6,
+          "stale OVERLAPPED event");
+    m.write(overlap+24,Va{});
+    check(p("SetFileCompletionNotificationModes",{server,3}) && p("WriteFile",{server,data,7,count,overlap}) &&
+          !p("GetQueuedCompletionStatus",{port,count,key,done,0}) && p.last == 258,"skip immediate completion");
+    check(p("ReadFile",{client,destination,7,count,0}) && p("FlushFileBuffers",{server}),"server flush");
+    check(!p("ReadFile",{server,destination,3,0,overlap}) && p.last == 997 &&
+          !p("ReadFile",{server,destination+3,4,0,second}) && p.last == 997 &&
+          !p("ReadFile",{server,destination+8,1,0,second}) && p.last == 87 &&
+          p("CancelIoEx",{server,second}),"cancel by OVERLAPPED");
+    packet(second,0,995);
+    check(p("WriteFile",{client,data,3,count,0}),"complete remaining read");
+    packet(overlap,3);
+    check(!p("ReadFile",{server,destination,4,count,overlap}) && p.last == 997 &&
+          !p("ReadFile",{server,destination+4,4,count,second}) && p.last == 997 && p("CancelIo",{server}) &&
+          p("GetQueuedCompletionStatusEx",{port,entries,2,count,1000,0}) && m.read<unsigned>(count) == 2 &&
+          m.read<Va>(entries+8) == overlap && m.read<Va>(entries+16) == 0xc0000120 &&
+          m.read<Va>(entries+40) == second && m.read<Va>(entries+48) == 0xc0000120,
+          "cancel caller's operations and inspect both NT statuses");
+    check(!p("ReadFile",{server,destination,4,count,overlap}) && p.last == 997 &&
+          p("CloseHandle",{client}), "read across pipe close");
+    packet(overlap,0,109);
+    check(p("DisconnectNamedPipe",{server}) && !p("ConnectNamedPipe",{server,overlap}) && p.last == 997 &&
+          p("CloseHandle",{server}),"cancel connection at last close");
+    packet(overlap,0,995);
+    check(p("CloseHandle",{port}),"close completion port");
+}
+
+void jobs(Process& p) {
+    auto& m = p.memory;
+    constexpr Va limits = 0x12100, result = 0x12200;
+    m.write(result,std::array<Va,3>{});
+    const auto defaults = p("CreateJobObjectW",{result,0});
+    check(defaults && p("GetHandleInformation",{defaults,count}) && !m.read<unsigned>(count) &&
+          p("CloseHandle",{defaults}),"zeroed default job attributes");
+    const auto job = p("CreateJobObjectW",{attributes,0});
+    check(job && p("GetHandleInformation",{job,count}) && m.read<unsigned>(count) == 1, "anonymous inheritable job");
+    check(p("IsProcessInJob",{UINT64_MAX,0,result}) && !m.read<unsigned>(result), "self outside guest jobs");
+    check(!p("AssignProcessToJobObject",{job,UINT64_MAX}) && p.last == 5, "cannot assign host to a guest job");
+    check(!p("TerminateProcess",{UINT64_MAX,99}) && p.last == 5, "cannot terminate host through a guest process token");
+    m.write(limits+16,0x2001u);
+    check(!p("SetInformationJobObject",{job,9,limits,144}) && p.last == 50, "unsupported CPU time limit");
+    m.write(limits+16,0x3800u);
+    check(!p("SetInformationJobObject",{job,9,limits,143}) && p.last == 24 &&
+          !p("SetInformationJobObject",{job,9,0x13ff0,144}) && p.last == 998 &&
+          p("SetInformationJobObject",{job,9,limits,144}), "extended limit size and access");
+    check(p("DuplicateHandle",{UINT64_MAX,job,UINT64_MAX,outputs,4,0,0}),"job duplicate query only");
+    const auto copy = m.read<Va>(outputs);
+    check(!p("SetInformationJobObject",{copy,9,limits,144}) && p.last == 5 &&
+          p("CloseHandle",{job}) && p("QueryInformationJobObject",{copy,9,result,144,count}) &&
+          m.read<unsigned>(count) == 144 && m.read<unsigned>(result+16) == 0x3800,
+          "job state persists until last handle");
+    check(p("CloseHandle",{copy}) && !p("QueryInformationJobObject",{copy,9,result,144,count}) && p.last == 6,
+          "stale job handle");
+}
+
+void assigned_jobs(Process& p, const fs::path& prefix) {
+    // The test executable is also the native child. The header exists only
+    // to exercise the launcher's independent PE32+ gate before posix_spawn.
+    std::array<unsigned char,90> header{};
+    header[0] = 'M'; header[1] = 'Z'; header[60] = 64;
+    header[64] = 'P'; header[65] = 'E'; header[68] = 0x64; header[69] = 0x86;
+    header[86] = 2; header[88] = 0x0b; header[89] = 2;
+    std::ofstream(prefix / "job-child.exe",std::ios::binary).write(
+        reinterpret_cast<char*>(header.data()),header.size());
+    p.string(command,u"job-child.exe");
+    auto& m = p.memory;
+    constexpr Va limits = 0x12100, result = 0x12200;
+    m.write(startup+60,0u);
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        const auto job = p("CreateJobObjectA",{0,0});
+        m.write(limits+16,0x2000u);
+        check(job && p("SetInformationJobObject",{job,9,limits,144}) &&
+              p("CreateProcessW",{command,0,0,0,0,0,0,0,startup,process_info}),"start assigned child");
+        auto child = m.read<Va>(process_info), thread = m.read<Va>(process_info+8);
+        check(!p("AssignProcessToJobObject",{job,thread}) && p.last == 6 &&
+              p("AssignProcessToJobObject",{job,child}) && p("IsProcessInJob",{child,job,result}) &&
+              m.read<unsigned>(result) == 1 && p("IsProcessInJob",{child,0,result}) && m.read<unsigned>(result) == 1,
+              "only the guest child belongs to job");
+        constexpr Va registration = 0x12f00;
+        check(p("RegisterWaitForSingleObject",{registration,child,0x1234,0x5678,2000,8}),
+              "register child process exit wait");
+        if (attempt == 0) {
+            check(p("DuplicateHandle",{UINT64_MAX,job,UINT64_MAX,outputs,0,0,2}) &&
+                  p("CloseHandle",{job}) && p("WaitForSingleObject",{child,2}) == 258 &&
+                  p("CloseHandle",{m.read<Va>(outputs)}),"terminate on last job handle only");
+        } else if (attempt == 1) {
+            check(p("TerminateJobObject",{job,0x98765432}),"terminate assigned child");
+        } else {
+            check(p("TerminateProcess",{child,0x98765432}),"terminate child by process handle");
+        }
+        check(!p("WaitForSingleObject",{child,3000}) && p("GetExitCodeProcess",{child,result}) &&
+              m.read<unsigned>(result) == (attempt ? 0x98765432u : 0xc0000001u) &&
+              !p("TerminateProcess",{child,12}) && p.last == 5,
+              "32-bit job termination code and stale child protection");
+        const auto due = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (p.callbacks.load() != attempt+1 && std::chrono::steady_clock::now() < due)
+            std::this_thread::yield();
+        check(p.callbacks.load() == attempt+1 &&
+              p("UnregisterWaitEx",{m.read<Va>(registration),UINT64_MAX}),"registered completion exactly once");
+        check(p("CloseHandle",{thread}) && p("CloseHandle",{child}) && (!attempt || p("CloseHandle",{job})),
+              "close assigned child handles");
+    }
+}
+
 void failures(Process& p, const fs::path& prefix) {
     auto create = [&]() { return p("CreateProcessW", {0, command, 0, 0, 1, 0, 0, 0, startup, process_info}); };
     p.string(command, u"missing.exe");
@@ -195,6 +397,10 @@ void failures(Process& p, const fs::path& prefix) {
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--prefix") {
+        std::this_thread::sleep_for(std::chrono::seconds(5)); // bounded target for job termination tests
+        return 81;
+    }
     Scratch scratch(argc > 1 ? fs::path(argv[1]) : fs::current_path());
     const auto prefix = scratch.path / "drive";
     Process p(prefix);
@@ -202,6 +408,10 @@ int main(int argc, char** argv) try {
     parsing();
     pipes(p);
     failures(p, prefix);
+    named_pipes(p);
+    pipe_completions(p);
+    jobs(p);
+    assigned_jobs(p,prefix);
     standard(p);
     std::printf("process_pipe_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());

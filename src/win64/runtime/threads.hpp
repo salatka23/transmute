@@ -21,6 +21,9 @@ public:
     ThreadApi(const ThreadApi&) = delete;
     ThreadApi& operator=(const ThreadApi&) = delete;
 
+    using ExternalWait = std::function<std::function<bool()>(Va, std::function<void()>)>;
+    void bind_waits(ExternalWait source);
+    std::function<void()> io_event(Va handle);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 
@@ -34,7 +37,8 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
+    ExternalWait external_wait_;
 };
 
 } // namespace transmute::win64

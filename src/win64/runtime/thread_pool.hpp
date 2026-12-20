@@ -35,7 +35,7 @@ public:
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     static bool supports(std::string_view name);
-    Va dispatch(std::unique_lock<std::mutex>& lock, std::string_view name, Call& call);
+    Va dispatch(std::unique_lock<std::mutex>& lock, std::string_view name, Call& call, Ready source = {});
     void join_all();
 
 private:

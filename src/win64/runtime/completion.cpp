@@ -27,9 +27,9 @@ struct CompletionPorts::Port {
     std::deque<Packet> queue;
     bool closed{};
 
-    void post(Va key, Va request, Dword bytes) {
+    void post(Va key, Va request, Dword bytes, Dword status = 0) {
         if (closed) return;
-        queue.push_back({key, request, 0, bytes, 0});
+        queue.push_back({key, request, status, bytes, 0});
         changed.notify_one();
     }
 };
@@ -63,10 +63,10 @@ Va CompletionPorts::create(Call& c, Binding* file) {
     return token;
 }
 
-void CompletionPorts::complete(const Binding& file, Va request, Dword bytes) {
-    if (!file.port || (file.modes & 1)) return;
+void CompletionPorts::complete(const Binding& file, Va request, Dword bytes, Dword status, bool deferred) {
+    if (!file.port || (!deferred && (file.modes & 1))) return;
     std::lock_guard lock(mutex_);
-    if (!stopping_) file.port->post(file.key, request, bytes);
+    if (!stopping_) file.port->post(file.key,request,bytes,status);
 }
 
 void CompletionPorts::request_stop() {
@@ -124,8 +124,13 @@ Va CompletionPorts::dispatch(std::string_view name, Call& c) {
         port->changed.notify_one();
         throw;
     }
+    const auto status = batch ? 0 : queue.front().status;
     queue.erase(queue.begin(),queue.begin()+n);
     if (!queue.empty()) port->changed.notify_one();
+    if (status) {
+        c.error(status == 0xc0000120 ? 995 : status == 0xc000014b ? 109 : status == 0xc0000005 ? 998 : 31);
+        return 0;
+    }
     return 1;
 }
 

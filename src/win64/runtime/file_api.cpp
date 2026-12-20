@@ -683,6 +683,7 @@ struct FileApi::Impl {
 
 FileApi::FileApi(Files& files) : impl_(std::make_unique<Impl>(files)) {}
 FileApi::~FileApi() = default;
+CompletionPorts& FileApi::completion_ports() { return impl_->ports; }
 void FileApi::request_stop() {
     impl_->stopping = true;
     impl_->ports.request_stop();

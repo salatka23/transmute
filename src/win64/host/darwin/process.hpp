@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,6 +28,7 @@ class Pipe {
 public:
     using Ptr = std::shared_ptr<Pipe>;
     static std::array<Ptr, 2> create();
+    static std::array<Ptr, 2> duplex();
     static Ptr inherited_stdin();
     static unsigned standard_type(unsigned index);
     ~Pipe();
@@ -34,6 +36,11 @@ public:
     Pipe& operator=(const Pipe&) = delete;
 
     bool readable() const { return readable_; }
+    bool writable() const { return writable_; }
+    std::optional<std::size_t> try_read(void* data, std::size_t bytes);
+    std::size_t try_write(const void* data, std::size_t bytes);
+    void disconnect() noexcept;
+    std::size_t queued() const;
     std::size_t read(void* data, std::size_t size);
     std::size_t write(const void* data, std::size_t size);
     bool nowait() const { return nowait_.load(); }
@@ -42,9 +49,10 @@ public:
 
 private:
     friend class Child;
-    Pipe(int fd, bool readable) : fd_(fd), readable_(readable) {}
+    Pipe(int fd, bool readable, bool duplex = false)
+        : fd_(fd), readable_(readable), writable_(duplex || !readable) {}
     int fd_;
-    bool readable_;
+    bool readable_, writable_;
     std::atomic<bool> nowait_{};
     std::mutex mutex_;
 };
@@ -61,6 +69,8 @@ public:
                                         std::u16string environment);
     std::uint32_t id() const { return id_; }
     bool wait(std::uint32_t milliseconds);
+    bool terminate(std::uint32_t exit_code);
+    void notify_exit(std::function<void()> wake);
     std::optional<std::uint32_t> exit_code();
     ChildReport join();
 
@@ -68,8 +78,9 @@ private:
     std::uint32_t id_{};
     std::mutex mutex_;
     std::condition_variable changed_;
-    std::optional<std::uint32_t> code_;
+    std::optional<std::uint32_t> code_, termination_;
     ChildReport report_;
+    std::function<void()> wake_;
 };
 
 } // namespace darwin

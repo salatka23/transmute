@@ -230,7 +230,7 @@ struct ThreadPool::Impl {
         return 1;
     }
 
-    Va dispatch(Lock& lock, string_view name, Call& c) {
+    Va dispatch(Lock& lock, string_view name, Call& c, Ready source) {
         if (name == "QueueUserWorkItem" || name == "TrySubmitThreadpoolCallback") {
             const bool simple = name == "TrySubmitThreadpoolCallback";
             if (simple && c.arg(2)) throw ThreadFailure{50}; // custom callback environment
@@ -254,7 +254,7 @@ struct ThreadPool::Impl {
             const auto flags = static_cast<unsigned>(c.arg(timer ? 6 : 5));
             if (!c.arg(0)) throw ThreadFailure{invalid_parameter};
             if (timer && c.arg(1) && !queues.contains(c.arg(1))) throw ThreadFailure{invalid_handle};
-            auto source = timer ? Ready{} : host.wait_source(c.arg(1));
+            if (!timer && !source) source = host.wait_source(c.arg(1));
             const auto due = static_cast<std::uint32_t>(c.arg(4));
             const auto period = timer ? static_cast<std::uint32_t>(c.arg(5)) : due;
             ensure_workers();
@@ -295,10 +295,10 @@ struct ThreadPool::Impl {
         else if (name.starts_with("Set")) {
             if (c.arg(1)) {
                 const auto when = filetime(c, c.arg(kind == Kind::Timer ? 1 : 2));
-                auto ready = kind == Kind::Wait ? host.wait_source(c.arg(1)) : Ready{};
+                if (kind == Kind::Wait && !source) source = host.wait_source(c.arg(1));
                 ensure_workers();
                 obj->due = when;
-                obj->ready = std::move(ready);
+                obj->ready = std::move(source);
                 obj->period = kind == Kind::Timer ? static_cast<std::uint32_t>(c.arg(2)) : 0;
                 obj->armed = true;
             } else {
@@ -332,8 +332,8 @@ bool ThreadPool::supports(string_view name) {
     return std::find(std::begin(names), std::end(names), name) != std::end(names);
 }
 
-Va ThreadPool::dispatch(Lock& lock, string_view name, Call& call) {
-    return impl_->dispatch(lock, name, call);
+Va ThreadPool::dispatch(Lock& lock, string_view name, Call& call, Ready source) {
+    return impl_->dispatch(lock,name,call,std::move(source));
 }
 
 void ThreadPool::join_all() {

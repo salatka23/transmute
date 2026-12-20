@@ -3,6 +3,7 @@
 #include "win64/engine.hpp"
 #include "win64/child_report.hpp"
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +14,7 @@ namespace transmute::win64 {
 class Call;
 class Files;
 class Environment;
+class CompletionPorts;
 
 // Microsoft CRT parsing rules, including the special program-name field.
 std::vector<std::u16string> split_command_line(std::u16string_view command);
@@ -25,11 +27,15 @@ void report_child_exit(std::uint32_t code, const ChildReport& report) noexcept;
 class ProcessApi {
 public:
     ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va instruction_limit,
-               Environment* environment = nullptr, bool wait_children = false);
+               Environment* environment = nullptr, bool wait_children = false,
+               CompletionPorts* ports = nullptr);
     ~ProcessApi();
     ProcessApi(const ProcessApi&) = delete;
     ProcessApi& operator=(const ProcessApi&) = delete;
 
+    std::function<bool()> wait_source(Va handle, std::function<void()> wake);
+    void bind_events(std::function<std::function<void()>(Va)> events);
+    void request_stop();
     ChildReport finish_children();
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);

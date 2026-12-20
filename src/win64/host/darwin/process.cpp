@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/param.h>
 #include <sys/socket.h>
@@ -40,7 +41,7 @@ bool runner_child() {
 
 [[noreturn]] void fail(const char* operation, int err = errno) {
     unsigned code = 31;
-    if (err == EPIPE) code = 109;
+    if (err == EPIPE || err == ECONNRESET || err == ENOTCONN) code = 109;
     else if (err == EACCES || err == EPERM) code = 5;
     else if (err == ENOENT) code = 2;
     else if (err == EBADF) code = 6;
@@ -185,6 +186,58 @@ std::array<Pipe::Ptr, 2> Pipe::create() {
     return {Ptr(new Pipe(fds[0].release(), true)), Ptr(new Pipe(fds[1].release(), false))};
 }
 
+std::array<Pipe::Ptr, 2> Pipe::duplex() {
+    // This pair has no filesystem name, listener or externally reachable
+    // endpoint. Only an explicit child stdio redirect receives a descriptor.
+    int raw[2];
+    if (socketpair(AF_UNIX,SOCK_STREAM,0,raw)) fail("create duplex pipe");
+    std::array<Fd,2> fds{Fd(raw[0]),Fd(raw[1])};
+    const int enabled = 1;
+    for (int fd : raw) {
+        if (fcntl(fd,F_SETFD,FD_CLOEXEC) < 0 ||
+            setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&enabled,sizeof enabled)) fail("configure duplex pipe");
+    }
+    return {Ptr(new Pipe(fds[0].release(),true,true)),Ptr(new Pipe(fds[1].release(),true,true))};
+}
+
+void Pipe::disconnect() noexcept { shutdown(fd_,SHUT_RDWR); }
+
+std::size_t Pipe::queued() const {
+    int bytes{};
+    socklen_t length = sizeof bytes;
+    if (getsockopt(fd_,SOL_SOCKET,SO_NWRITE,&bytes,&length)) fail("pipe bytes pending");
+    return static_cast<std::size_t>(std::max(bytes,0));
+}
+
+std::optional<std::size_t> Pipe::try_read(void* data, std::size_t bytes) {
+    // A zero-byte read on a byte pipe waits for readability without consuming
+    // the queued byte. Use an actual peek so peer closure is also observable.
+    std::byte probe{};
+    ssize_t n;
+    do {
+        n = recv(fd_,bytes ? data : &probe,bytes ? bytes : 1,MSG_DONTWAIT | (bytes ? 0 : MSG_PEEK));
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) return std::nullopt;
+    if (n < 0) fail("receive duplex pipe");
+    if (!n) throw FileError(109,"pipe closed");
+    return bytes ? static_cast<std::size_t>(n) : 0;
+}
+
+std::size_t Pipe::try_write(const void* data, std::size_t bytes) {
+    if (!bytes) return 0;
+    // MSG_DONTWAIT alone can block on a saturated Unix socket on Darwin.
+    // Restore the mode before this private endpoint can be inherited.
+    const auto flags = fcntl(fd_,F_GETFL);
+    if (flags < 0 || fcntl(fd_,F_SETFL,flags | O_NONBLOCK)) fail("set duplex pipe nonblocking");
+    ssize_t n;
+    do { n = send(fd_,data,bytes,MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
+    const auto error = errno;
+    if (fcntl(fd_,F_SETFL,flags)) fail("restore duplex pipe mode");
+    if (n < 0 && (error == EWOULDBLOCK || error == EAGAIN)) return 0;
+    if (n < 0) fail("send duplex pipe",error);
+    return static_cast<std::size_t>(n);
+}
+
 unsigned Pipe::standard_type(unsigned index) {
     if (index >= 3) return 0;
     struct stat st{};
@@ -233,7 +286,7 @@ std::size_t Pipe::read(void* data, std::size_t size) {
 }
 
 std::size_t Pipe::write(const void* data, std::size_t size) {
-    if (readable_) throw FileError(5, "not a pipe writer");
+    if (!writable_) throw FileError(5, "not a pipe writer");
     if (nowait()) {
         ssize_t n;
         do { n = send(fd_, data, size, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
@@ -334,6 +387,12 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
             if (write_exact(channel.value, &units, sizeof(units)))
                 write_exact(channel.value, block.data(), block.size() * sizeof(char16_t));
         }
+        // Observe death without freeing the pid. Reap and publish under
+        // the same mutex used by terminate(), so it can only signal this
+        // exact, unreaped child of our own posix_spawn.
+        siginfo_t info{};
+        while (waitid(P_PID, job->pid, &info, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
+        std::unique_lock lock(job->child->mutex_);
         int state{};
         pid_t waited;
         do { waited = waitpid(job->pid, &state, 0); } while (waited < 0 && errno == EINTR);
@@ -347,14 +406,34 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
                 report = result.report;
             } else exit_code = static_cast<std::uint32_t>(WEXITSTATUS(state));
         }
-        {
-            std::lock_guard lock(job->child->mutex_);
-            job->child->report_ = report;
-            job->child->code_ = exit_code;
-        }
+        if (waited == job->pid && WIFSIGNALED(state) && job->child->termination_)
+            exit_code = *job->child->termination_;
+        job->child->report_ = report;
+        job->child->code_ = exit_code;
+        auto wake = std::move(job->child->wake_);
+        lock.unlock();
         job->child->changed_.notify_all();
+        if (wake) wake();
     });
     return child;
+}
+
+void Child::notify_exit(std::function<void()> wake) {
+    std::lock_guard lock(mutex_);
+    // One monitor serves all registered waits in the parent. A child
+    // already reaped is immediately ready when the monitor first checks.
+    if (!code_) wake_ = std::move(wake);
+}
+
+bool Child::terminate(std::uint32_t exit_code) {
+    std::lock_guard lock(mutex_);
+    if (code_ || termination_ || !id_) return false;
+    siginfo_t info{};
+    int result;
+    do { result = waitid(P_PID, id_, &info, WEXITED | WNOHANG | WNOWAIT); } while (result < 0 && errno == EINTR);
+    if (result != 0 || info.si_pid || kill(static_cast<pid_t>(id_), SIGKILL)) return false;
+    termination_ = exit_code;
+    return true;
 }
 
 bool Child::wait(std::uint32_t milliseconds) {

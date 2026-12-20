@@ -32,7 +32,8 @@ public:
     static bool service(std::string_view name);
     Va create(Call& call, Binding* file);
     Va dispatch(std::string_view name, Call& call);
-    void complete(const Binding& file, Va request, std::uint32_t bytes);
+    void complete(const Binding& file, Va request, std::uint32_t bytes,
+                  std::uint32_t status = 0, bool deferred = false);
     void request_stop();
 };
 
