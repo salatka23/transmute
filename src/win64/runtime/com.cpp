@@ -194,6 +194,7 @@ Va Com::registration(std::string_view name, Call& c, Va thread) {
 std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const Modules& modules) {
     if (name.starts_with("COM.Factory.")) return builtin_call(name,c);
     if (name.starts_with("COM.WIC.")) return wic_call(name,c);
+    if (name.starts_with("COM.Shell.")) return shell(name,c);
     if (name=="ReadClassStm" || name=="WriteClassStm" || name=="OleLoadFromStream" || name=="OleSaveToStream")
         return persist(name,c);
     if (name.starts_with("COM.Stream.") || name=="CreateStreamOnHGlobal" || name=="GetHGlobalFromStream")

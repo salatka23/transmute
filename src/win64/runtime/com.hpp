@@ -17,6 +17,7 @@ namespace transmute::win64 {
 
 class Call;
 class Gui;
+class Files;
 class Registry;
 class VirtualMemory;
 
@@ -24,11 +25,13 @@ class Com {
 public:
     using Modules = std::function<Va(std::string_view,std::span<const Va>)>;
     using RegisterService = std::function<Va(std::string_view)>;
-    Com(VirtualMemory& vm, Gui& gui, Registry* registry = nullptr)
-        : vm_(vm), gui_(gui), registry_(registry) {}
+    Com(VirtualMemory& vm, Gui& gui, Registry* registry = nullptr, Files* files = nullptr)
+        : vm_(vm), gui_(gui), registry_(registry), files_(files) {}
     ~Com();
     void bind(const RegisterService& service);
     static bool supports(std::string_view name);
+    static bool shell_supports(std::string_view name);
+    std::optional<Va> shell(std::string_view name, Call& call);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va thread, const Modules& modules = {});
     void thread_exit(Va thread, Call* cleanup = nullptr);
 
@@ -76,11 +79,15 @@ private:
     std::shared_ptr<Wic> wic_;
     void bind_wic(const RegisterService& service);
     Va wic_call(std::string_view name, Call& call);
+    struct Shell;
+    std::shared_ptr<Shell> shell_;
+    void bind_shell(const RegisterService& service);
     Va create_instance_{};
     std::shared_ptr<NativeStreams> streams_;
     VirtualMemory& vm_;
     Gui& gui_;
     Registry* registry_;
+    Files* files_;
     std::mutex native_mutex_;
     Va task_heap_{};
     std::size_t task_live_{};

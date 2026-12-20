@@ -1,6 +1,7 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/shell/folders.hpp"
 #include "win64/runtime/shell/paths.hpp"
+#include "win64/runtime/shell/pidl.hpp"
 #include "win64/runtime/shell_icons.hpp"
 
 #include <algorithm>
@@ -272,16 +273,16 @@ bool Runtime::shell_supports(std::string_view name) {
         "PathMatchSpecExW","PathMatchSpecExA","PathCompactPathExW","PathCompactPathExA",
         "PathCreateFromUrlW","PathCreateFromUrlA",
         "SHGetSpecialFolderLocation","SHGetSpecialFolderPathW","SHGetSpecialFolderPathA",
-        "SHGetPathFromIDListW","SHGetPathFromIDListA",
         "SHGetFolderPathW","SHGetFolderPathA","SHGetKnownFolderPath","CommandLineToArgvW","GetWindowsDirectoryW",
         "GetSystemWindowsDirectoryW","GetSystemDirectoryW","GetLongPathNameW","GetShortPathNameW",
         "GetWindowsDirectoryA","GetSystemWindowsDirectoryA","GetSystemDirectoryA","GetLongPathNameA","GetShortPathNameA"
     };
-    return std::ranges::find(api,name)!=std::end(api);
+    return std::ranges::find(api,name)!=std::end(api) || Com::shell_supports(name);
 }
 
 std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
     if (!shell_supports(name)) return std::nullopt;
+    if (Com::shell_supports(name)) return com_.shell(name,c);
     auto write = [&](Va dst,const String& text) {
         memory_.write(dst,text.c_str(),2*(text.size()+1));
     };
@@ -293,6 +294,8 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
             std::optional<unsigned> id;
             if ((c.arg(4)&shell_icons::pidl) && !(c.arg(4)&shell_icons::assume)) id=folder_id(memory_,p);
             auto path=id ? shell_folders::legacy(*id) : String{};
+            if ((c.arg(4)&shell_icons::pidl) && !(c.arg(4)&shell_icons::assume) && !id)
+                path=files_.absolute(shell_pidl::path(memory_,p));
             if (name.ends_with('W'))
                 return shell_icons::file_info<char16_t>(c,gui_,files_,registry_,id,std::move(path));
             return shell_icons::file_info<char>(c,gui_,files_,registry_,id,std::move(path));
@@ -410,22 +413,13 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         const FolderId item{.id=id};
         return publish_item(memory_,com_,output,&item,sizeof(item));
     }
-    if (name.starts_with("SHGetPathFromIDList") || name.starts_with("SHGetSpecialFolderPath") ||
-        name.starts_with("SHGetFolderPath")) {
-        const bool from_id=name.starts_with("SHGetPathFromIDList");
+    if (name.starts_with("SHGetSpecialFolderPath") || name.starts_with("SHGetFolderPath")) {
         const bool hresult=name.starts_with("SHGetFolderPath");
         auto dest=c.arg(hresult ? 4 : 1);
         if (!dest) return hresult ? invalid_arg : 0;
         if (hresult && c.arg(3)>1) return invalid_arg;
-        unsigned id;
-        if (from_id) {
-            auto item=folder_id(memory_,p);
-            if (!item || virtual_folder(*item)) return 0;
-            id=*item;
-        } else {
-            id=static_cast<unsigned>(c.arg(hresult ? 1 : 2));
-            if (!hresult && c.arg(3)) id|=0x8000;
-        }
+        auto id=static_cast<unsigned>(c.arg(hresult ? 1 : 2));
+        if (!hresult && c.arg(3)) id|=0x8000;
         String profile;
         if (hresult && c.arg(2)) {
             if (auto result=user_profile(c,platform_,vm_,c.arg(2),profile)) {
@@ -435,7 +429,7 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
             }
         }
         const auto path=profile.empty() ? shell_folders::legacy(id) : shell_folders::legacy(id,profile);
-        const auto error=from_id ? 0u : ensure_folder(files_,path,id);
+        const auto error=ensure_folder(files_,path,id);
         if (error || path.size()>=max_path) {
             if (name.back()=='W') memory_.write<std::uint16_t>(dest,0);
             else memory_.write<std::uint8_t>(dest,0);

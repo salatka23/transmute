@@ -135,7 +135,7 @@ private:
     DirectWrite dwrite_{memory_,vm_};
     Direct2D d2d_{memory_,vm_,gui_,dwrite_};
     Clipboard clipboard_{vm_,gui_};
-    Com com_{vm_,gui_,&registry_};
+    Com com_{vm_,gui_,&registry_,&files_};
     Digests digests_;
     Graphics graphics_{memory_,vm_};
     std::unique_ptr<PersistentCache> cache_;

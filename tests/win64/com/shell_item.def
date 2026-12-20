@@ -1,0 +1,21 @@
+LIBRARY shell32.dll
+EXPORTS
+    SHCreateItemFromParsingName
+    SHCreateItemFromIDList
+    SHCreateItemFromRelativeName
+    SHGetIDListFromObject
+    SHGetNameFromIDList
+    SHParseDisplayName
+    SHGetPathFromIDListW
+    SHGetPathFromIDListEx
+    SHGetFileInfoW
+    ILCreateFromPathW
+    ILCreateFromPathA
+    ILClone
+    ILCombine
+    ILFindLastID
+    ILIsParent
+    ILRemoveLastID
+    ILGetSize
+    ILIsEqual
+    ILFree

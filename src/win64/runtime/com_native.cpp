@@ -22,6 +22,7 @@ void Com::bind(const RegisterService& service) {
     bind_streams(service);
     bind_classes(service);
     bind_wic(service);
+    bind_shell(service);
     create_instance_=service("CoCreateInstance");
 }
 

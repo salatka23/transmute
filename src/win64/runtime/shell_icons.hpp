@@ -218,7 +218,7 @@ template<typename Char> Va file_info(Call& c, Gui& gui, Files& files, Registry& 
     if (!c.arg(0) || (flags&~0x3ff7fu) || ((flags&assume) && (flags&(attrs|pidl|executable))) ||
         ((flags&mask) && (!(flags&attrs) || (flags&icon))) ||
         ((flags&(link|overlays|overlay_index|selected)) && !(flags&icon)) ||
-        ((flags&executable) && flags!=executable) || ((flags&pidl) && !id))
+        ((flags&executable) && flags!=executable) || ((flags&pidl) && !id && path.empty()))
         throw FileError(87,"invalid SHGetFileInfo request");
     if (!(flags&pidl)) path=input<Char>(c,c.arg(0));
     if (flags==executable) return executable_type(files,path);

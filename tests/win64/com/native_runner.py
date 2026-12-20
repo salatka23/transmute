@@ -7,10 +7,12 @@ import tempfile
 import time
 
 
-def verify(name, expected, *, callbacks=0, workers=None):
+def verify(name, expected, *, callbacks=0, workers=None, setup=None):
     runner, fixture, scratch = map(Path, sys.argv[1:])
     for engine in ("jit", "interp"):
         with tempfile.TemporaryDirectory(dir=scratch) as root:
+            if setup:
+                root = setup(Path(root))
             before = time.monotonic()
             run = subprocess.run([runner, "--engine", engine, "--prefix", root, "--stats", fixture],
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
