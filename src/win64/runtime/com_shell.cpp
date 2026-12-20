@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <exception>
 #include <utility>
 
 namespace transmute::win64 {
@@ -23,6 +24,8 @@ constexpr Word invalid=0x80070057,bad_pointer=0x80004003,no_interface=0x80004002
 constexpr Word no_memory=0x8007000e,fail=0x80004005,not_implemented=0x80004001;
 constexpr Word path_name=0x80058000;
 constexpr std::string_view exports[]{
+    "SHCreateStdEnumFmtEtc",
+    "SHBrowseForFolderA","SHBrowseForFolderW",
     "SHCreateItemFromParsingName","SHCreateItemFromIDList","SHCreateItemFromRelativeName",
     "SHGetIDListFromObject","SHParseDisplayName","SHGetNameFromIDList","SHGetPathFromIDListEx",
     "SHGetPathFromIDListW","SHGetPathFromIDListA","ILCreateFromPathW","ILCreateFromPathA",
@@ -73,6 +76,14 @@ struct Item {
     Item(VirtualMemory& vm,String path) : vm(vm),path(std::move(path)) {}
     ~Item() { if (self) vm.release(self); }
 };
+struct Browse {
+    Va owner,root,display,title;
+    Word flags,padding;
+    Va callback,data;
+    int image;
+    Word reserved;
+};
+static_assert(sizeof(Browse)==64 && offsetof(Browse,callback)==40 && offsetof(Browse,image)==56);
 } // namespace
 
 struct Com::Shell {
@@ -227,8 +238,83 @@ struct Com::Shell {
         return 0;
     }
 
+    // https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shbrowseforfolderw
+    // A BFFM_SELCHANGED PIDL is borrowed for one callback. The returned
+    // selection has a separate task-allocator lifetime. Neither pointer
+    // contains a Darwin descriptor or address.
+    Va browse(Call& c,bool ansi) {
+        const auto address=c.arg(0);
+        if (!address) return 0;
+        auto& m=c.memory;
+        const auto request=m.read<Browse>(address);
+        if (request.flags&(0x1000|0x2000)) return 0; // computer and printer namespaces
+        const auto root=request.root ? existing(shell_pidl::path(m,request.root)) : String(u"C:\\");
+        if (!(files.info(root).attributes&16)) return 0;
+        const auto boundary=fold_case(root.ends_with(u'\\') ? root : root+u"\\");
+        const auto resolve=[&](View selection) {
+            if (selection.empty()) throw FileError(87,"empty folder selection");
+            const bool rooted=selection.starts_with(u'\\') || selection.starts_with(u'/') ||
+                              (selection.size()>1 && selection[1]==u':');
+            auto path=files.absolute(rooted ? String(selection) : root+u"\\"+String(selection));
+            const auto key=fold_case(path);
+            if (key!=fold_case(root) && !key.starts_with(boundary)) throw FileError(5,"selection outside folder root");
+            path=existing(path);
+            if (!(files.info(path).attributes&16) && ((request.flags&1) || !(request.flags&0x4000)))
+                throw FileError(267,"folder required");
+            return path;
+        };
+        Gui::FolderHooks hooks;
+        std::exception_ptr deferred;
+        hooks.selection=[&](bool narrow,bool by_name,Va value) -> std::optional<String> {
+            try { return resolve(by_name ? input(c,value,narrow) : shell_pidl::path(m,value)); }
+            catch (const FileError&) { return {}; }
+            catch (const MemoryFault&) { return {}; }
+        };
+        hooks.notify=[&](Va hwnd,bool changed,View selected) {
+            if (deferred) return;
+            Va temporary{};
+            try {
+                if (changed) {
+                    try { temporary=output(m,shell_pidl::encode(resolve(selected))); }
+                    catch (const FileError&) { return; }
+                }
+                const std::array<Va,4> args{hwnd,changed ? 2u : 1u,temporary,request.data};
+                c.callback(request.callback,args);
+            } catch (...) {
+                // Let the virtual picker restore focus and destroy its child
+                // controls before unwinding through guest callback frames.
+                deferred=std::current_exception();
+            }
+            if (temporary) {
+                std::lock_guard lock(owner.native_mutex_);
+                owner.resize_task(m,temporary,0);
+            }
+        };
+        auto field=root;
+        const auto title=request.title ? input(c,request.title,ansi) : String(u"Browse for Folder");
+        const auto choice=owner.gui_.choose_path(c,request.owner,title,u"OK",field,{},
+                                                 request.callback ? &hooks : nullptr);
+        if (deferred) std::rethrow_exception(deferred);
+        if (choice!=1) return 0;
+        const auto path=resolve(field);
+        const auto info=shell_icons::identify(files,*owner.registry_,path,0,0,{});
+        if (request.display) {
+            if (ansi) {
+                const auto narrow=utf8(info.display_name);
+                if (narrow.size()>=260) return 0;
+                m.write(request.display,narrow.c_str(),narrow.size()+1);
+            } else {
+                if (info.display_name.size()>=260) return 0;
+                m.write(request.display,info.display_name.c_str(),2*(info.display_name.size()+1));
+            }
+        }
+        m.write<int>(address+offsetof(Browse,image),int(info.glyph));
+        return output(m,shell_pidl::encode(path));
+    }
+
     Va call(std::string_view api,Call& c) {
         auto& m=c.memory;
+        if (api.starts_with("SHBrowseForFolder")) return browse(c,api.ends_with('A'));
         std::lock_guard lock(mutex);
         if (api.starts_with(prefix)) {
             api.remove_prefix(prefix.size());
@@ -333,8 +419,10 @@ void Com::drop_item(Memory& memory,Va item) {
 unsigned Com::item_attributes(std::u16string_view path) { return shell_->attributes(path); }
 
 std::optional<Va> Com::shell(std::string_view name,Call& c) {
+    if (name=="SHCreateStdEnumFmtEtc") return clipboard_call(name,c,0);
     if (!name.starts_with(prefix) && !shell_supports(name)) return std::nullopt;
-    const auto simple=name.starts_with("IL") || name.starts_with("SHGetPathFromIDList");
+    const auto simple=name.starts_with("IL") || name.starts_with("SHGetPathFromIDList") ||
+                      name.starts_with("SHBrowseForFolder");
     if (!shell_) return simple ? 0u : not_implemented;
     try { return shell_->call(name,c); }
     catch (const MemoryFault&) { return simple ? 0u : bad_pointer; }

@@ -53,8 +53,13 @@ public:
     void bind_files(Files& files);
 
     // Shell pickers share the standard dialog's explicit offscreen events.
+    struct FolderHooks {
+        std::function<void(Va,bool,std::u16string_view)> notify;
+        std::function<std::optional<std::u16string>(bool,bool,Va)> selection;
+    };
     unsigned choose_path(Call&, Va owner, std::u16string_view title,
-                         std::u16string_view action, std::u16string& field, std::u16string_view label);
+                         std::u16string_view action, std::u16string& field, std::u16string_view label,
+                         const FolderHooks* folder = nullptr);
     unsigned confirm_replace(Call&, Va owner, std::u16string_view path);
 
     // Safe for shell lookups on workers. This does not create a host DC,

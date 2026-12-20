@@ -1,0 +1,9 @@
+LIBRARY ole32.dll
+EXPORTS
+    OleInitialize
+    OleUninitialize
+    OleSetClipboard
+    OleGetClipboard
+    OleIsCurrentClipboard
+    OleFlushClipboard
+    OleDuplicateData

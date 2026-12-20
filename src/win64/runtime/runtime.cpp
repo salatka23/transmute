@@ -50,6 +50,7 @@ Runtime::Runtime(Launch options)
     if (options_.show_window) gui_.show_window(true);
     gui_.bind_files(files_);
     gui_.script(std::move(options_.events));
+    com_.bind_clipboard(clipboard_);
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
     automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });

@@ -86,6 +86,7 @@ std::u16string Com::class_key(const Guid& id) {
 bool Com::supports(std::string_view name) {
     constexpr std::string_view entries[]{
         "OleInitialize","OleUninitialize","CoInitialize","CoInitializeEx","CoUninitialize",
+        "OleSetClipboard","OleGetClipboard","OleIsCurrentClipboard","OleFlushClipboard","OleDuplicateData",
         "CoGetApartmentType","CoCreateInstance","CoCreateInstanceEx","CoGetClassObject","CoCreateGuid",
         "CoFreeUnusedLibraries","CoFreeUnusedLibrariesEx","CLSIDFromString","IIDFromString",
         "CoRegisterClassObject","CoRevokeClassObject","CoSuspendClassObjects","CoResumeClassObjects",
@@ -118,6 +119,7 @@ void Com::thread_exit(Va thread, Call* cleanup) {
             return true;
         });
     }
+    detach_clipboard(cleanup,thread);
     if (cleanup) for (const auto object : pending) invoke(*cleanup,object,2);
 }
 
@@ -192,6 +194,9 @@ Va Com::registration(std::string_view name, Call& c, Va thread) {
 }
 
 std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const Modules& modules) {
+    if (name.starts_with("COM.Data.") || name=="OleSetClipboard" || name=="OleGetClipboard" ||
+        name=="OleIsCurrentClipboard" || name=="OleFlushClipboard" || name=="OleDuplicateData")
+        return clipboard_call(name,c,thread);
     if (name.starts_with("COM.Factory.")) return builtin_call(name,c);
     if (name.starts_with("COM.WIC.")) return wic_call(name,c);
     if (name.starts_with("COM.Shell.")) return shell(name,c);
@@ -299,6 +304,9 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         if (!--apt.depth) {
             lock.unlock();
             thread_exit(thread,&c);
+        } else if (name=="OleUninitialize" && !apt.ole) {
+            lock.unlock();
+            detach_clipboard(&c,thread);
         }
         return 0;
     }

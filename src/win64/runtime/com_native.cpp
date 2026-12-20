@@ -20,6 +20,7 @@ void Com::bind(const RegisterService& service) {
     for (unsigned i=0;i<allocator_slots_.size();++i)
         allocator_slots_[i]=service(std::string(allocator_prefix)+std::to_string(i));
     bind_streams(service);
+    bind_transfer(service);
     bind_classes(service);
     bind_wic(service);
     bind_shell(service);

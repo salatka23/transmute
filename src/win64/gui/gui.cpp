@@ -1138,9 +1138,32 @@ struct Gui::Impl {
         return scripted_choice(c,std::move(task));
     }
 
+    // SHBrowseForFolder messages are handled only on the current virtual HWND.
+    struct BrowseReceiver { Va hwnd; Hwnd edit; const FolderHooks* hooks; };
+    BrowseReceiver* browser{};
+
+    Va browse_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+        ++stats.messages;
+        if (id==0x465) { // BFFM_ENABLEOK
+            auto ok=control(win,1);
+            if (!ok) return 0;
+            if (second) ok->style&=~disabled;
+            else ok->style|=disabled;
+            send(c,ok,0x0a,second!=0);
+            return 1;
+        }
+        const auto text=browser->hooks->selection(id==0x466,first!=0,second);
+        if (!text || browser->edit->destroying) return 0;
+        const auto bytes=2*(text->size()+1);
+        Scratch page(c.memory,bytes);
+        c.memory.write(page.address,text->c_str(),bytes);
+        return send(c,browser->edit,0x0c,0,page.address); // WM_SETTEXT
+    }
+
     // Only the explicit standard-dialog command following the complete
     // edit can commit it. An unrelated or incomplete script stays queued.
-    Va scripted_choice(Call& c, dialogs::Task task, std::u16string* field = nullptr) {
+    Va scripted_choice(Call& c, dialogs::Task task, std::u16string* field = nullptr,
+                       const FolderHooks* folder = nullptr) {
         auto owner = window(task.parent);
         if (task.parent && (!owner || owner->destroying)) return fail(c, 1400);
         if (selecting || staged || commands.empty()) return fail(c, 1459);
@@ -1176,6 +1199,15 @@ struct Gui::Impl {
                 return fail(c,8);
             }
         }
+        BrowseReceiver receiver{win->hwnd,edit,folder};
+        struct Reset {
+            BrowseReceiver*& active;
+            ~Reset() { active=nullptr; }
+        } reset{browser};
+        if (folder && edit) {
+            browser=&receiver;
+            folder->notify(win->hwnd,false,{});
+        }
         const bool disable = owner && !owner->destroying && !(owner->style & disabled);
         if (disable) {
             owner->style |= disabled;
@@ -1194,6 +1226,8 @@ struct Gui::Impl {
                 if (!edit->destroying) send(c,edit,0xc2,1,replacement.address);
             }
         }
+        if (folder && edit && !win->destroying && !edit->destroying && selected==1)
+            folder->notify(win->hwnd,true,edit->edit->state.text);
         auto button = control(win, selected);
         if (button && !win->destroying && !button->destroying && enabled(button) && shown(button) &&
             (!edit || !edit->destroying)) {
@@ -2460,7 +2494,8 @@ struct Gui::Impl {
             observe(before_send, sent);
             if (!window(win->hwnd)) return 0; // Hook destroyed the receiver.
         }
-        const auto result = deliver(c, win, id, first, second,ansi);
+        const auto result=browser && browser->hwnd==win->hwnd && id>=0x465 && id<=0x467
+            ? browse_message(c,win,id,first,second) : deliver(c,win,id,first,second,ansi);
         if (!after_send.empty()) observe(after_send, Returned{result, sent});
         return result;
     }
@@ -4201,7 +4236,8 @@ Gui::~Gui() = default;
 void Gui::bind_files(Files& files) { impl_->files = &files; }
 
 unsigned Gui::choose_path(Call& c, Va owner, std::u16string_view title,
-                          std::u16string_view action, std::u16string& field, std::u16string_view label) {
+                          std::u16string_view action, std::u16string& field, std::u16string_view label,
+                          const FolderHooks* folder) {
     if (!offscreen::main_thread()) return unsigned(fail(c,1444));
     Impl::Constructing building(impl_->constructing);
     dialogs::Task task;
@@ -4209,7 +4245,7 @@ unsigned Gui::choose_path(Call& c, Va owner, std::u16string_view title,
     task.title=title;
     task.content=label;
     task.buttons={{1,std::u16string(action)},{2,u"Cancel"}};
-    try { return unsigned(impl_->scripted_choice(c,std::move(task),&field)); }
+    try { return unsigned(impl_->scripted_choice(c,std::move(task),&field,folder)); }
     catch (const regions::Limit&) { return unsigned(fail(c,8)); }
 }
 

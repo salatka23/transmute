@@ -16,6 +16,7 @@
 namespace transmute::win64 {
 
 class Call;
+class Clipboard;
 class Gui;
 class Files;
 class Registry;
@@ -29,6 +30,7 @@ public:
         : vm_(vm), gui_(gui), registry_(registry), files_(files) {}
     ~Com();
     void bind(const RegisterService& service);
+    void bind_clipboard(Clipboard& clipboard) { clipboard_=&clipboard; }
     static bool supports(std::string_view name);
     static bool shell_supports(std::string_view name);
     std::optional<Va> shell(std::string_view name, Call& call);
@@ -90,6 +92,12 @@ private:
     std::shared_ptr<Dialogs> dialogs_;
     void bind_dialogs(const RegisterService& service);
     Va dialog_call(std::string_view name,Call& call);
+    struct Transfer;
+    std::shared_ptr<Transfer> transfer_;
+    Clipboard* clipboard_{};
+    void bind_transfer(const RegisterService& service);
+    Va clipboard_call(std::string_view name,Call& call,Va thread);
+    void detach_clipboard(Call* cleanup,Va thread);
     Va create_instance_{};
     std::shared_ptr<NativeStreams> streams_;
     VirtualMemory& vm_;
