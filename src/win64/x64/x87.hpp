@@ -30,6 +30,7 @@ enum class Action : std::uint16_t {
     Sine, Cosine, Tangent, SineCosine, Arctangent, Count
 };
 inline constexpr unsigned wide_pointer = 1u << 20;
+inline constexpr unsigned optimize_init = 1u << 21;
 inline constexpr unsigned xstate_size = 832;
 inline constexpr std::uint64_t xcr0 = 7; // x87, XMM and YMM upper halves
 inline constexpr auto count = static_cast<unsigned>(Action::Count);

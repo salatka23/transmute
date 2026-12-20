@@ -61,6 +61,8 @@ static unsigned avx_state(void) {
     unsigned eax, ebx, ecx, edx;
     __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
     if (eax != 7 || edx) return 1;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(13u), "c"(1u));
+    if (eax != 5 || ebx || ecx || edx) return 1; // XSAVEOPT and XGETBV(1)
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(13u), "c"(2u));
     if (eax != 256 || ebx != 576 || ecx || edx) return 1;
 
@@ -74,6 +76,18 @@ static unsigned avx_state(void) {
                      : "=m"(restored), "+m"(area) : "m"(lanes), "a"(6u), "d"(0u) : "ymm7");
     if (area[512] != 6) return 1;
     for (int i = 0; i < 8; ++i) if (restored[i] != lanes[i]) return 1;
+
+    // Probe active state after an explicit YMM write, then change that
+    // register and save back into the area from the previous XRSTOR.
+    __asm__ volatile("vmovups %2, %%ymm7; xgetbv"
+                     : "=a"(eax), "=d"(edx) : "m"(lanes), "c"(1u) : "ymm7");
+    if ((eax & 6) != 6 || edx) return 1;
+    static const f32x8 changed = {-1,-3,-5,-7,-9,-11,-13,-15};
+    __asm__ volatile("vmovups %2, %%ymm7; xsaveopt64 %1; vxorps %%ymm7, %%ymm7, %%ymm7;"
+                     "xrstor64 %1; vmovups %%ymm7, %0"
+                     : "=m"(restored), "+m"(area) : "m"(changed), "a"(6u), "d"(0u) : "ymm7");
+    if (area[512] != 6) return 1;
+    for (int i = 0; i < 8; ++i) if (restored[i] != changed[i]) return 1;
     return 0;
 }
 

@@ -551,7 +551,7 @@ void control_faults(Pair& p) {
             Cpu cpu;
             cpu.rip = code;
             cpu.gpr[Rax] = 0x11223344;
-            cpu.gpr[Rcx] = 1; // XGETBV(1) is unavailable without XGETBV1.
+            cpu.gpr[Rcx] = 2; // unsupported XGETBV selector
             cpu.gpr[Rbx] = 0x7fffffff;
             cpu.gpr[Rsp] = sp;
             cpu.gpr[Rbp] = end;

@@ -600,7 +600,7 @@ class Emitter : public IntegerCode {
         case ReadXcr:
             load(9,cpu,reg(Rcx));
             valid_xcr = mark();
-            emit(0x34000009); // CBZ w9,valid (invalid selectors dispatch #GP)
+            emit(0x34000009); // CBZ w9,inline XCR0. Other selectors use the helper.
             break;
         case Init:
             static_assert(offsetof(X87State,control) == 0 && offsetof(X87State,status) == 2 &&
@@ -642,10 +642,13 @@ class Emitter : public IntegerCode {
         call(16);
         check();
         if (action == ReadXcr) {
+            const auto done = mark();
+            emit(0x14000000); // keep XGETBV(1)'s dynamic XINUSE result
             fix19(valid_xcr,mark());
             imm(9,x87::xcr0);
             store(9,cpu,reg(Rax));
             store(zr,cpu,reg(Rdx));
+            words[done] |= static_cast<U>(mark() - done);
         }
     }
 

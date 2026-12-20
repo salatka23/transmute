@@ -219,10 +219,9 @@ void group15(Harness& h) {
     }
     for (unsigned group = 0; group < 8; ++group) {
         const auto mod = 8*group + 1; // [RCX]
-        // FSGSBASE, PTWRITE, CET, WAITPKG and XSAVEOPT are disabled.
+        // FSGSBASE, PTWRITE, CET and WAITPKG are disabled.
         for (std::uint8_t prefix : {0xf2,0xf3,0xf0}) test({prefix},mod,ud);
         if (group < 6) test({0x66},mod,ud);
-        if (group == 6) test({},mod,ud);
         if (group >= 6) {
             test({0x66,0xf0},mod,ud);
             test({0x66,0xf3},mod,ud);

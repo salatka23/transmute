@@ -139,21 +139,28 @@ struct Components {
     std::span<const Memory::Slice> ranges() const { return {pieces.data(),count}; }
 };
 
+// Intel SDM Vol. 1 sec. 13.6. Determine XINUSE from current state instead
+// of instrumenting every register write. MXCSR is handled independently.
+U64 in_use(const Cpu& cpu) {
+    constexpr std::array<std::uint8_t,256> zero{};
+    U64 active = cpu.x87 == X87State{} ? 0 : 1;
+    if (std::memcmp(cpu.xmm,zero.data(),zero.size())) active |= 2;
+    if (std::memcmp(cpu.ymm_hi,zero.data(),zero.size())) active |= 4;
+    return active;
+}
+
 void save_extended(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     if (at & 63) throw CpuFault(0xc0000005,cpu.rip,"misaligned XSAVE area");
     Image<xstate_size> image;
     encode_legacy(cpu,controls,image);
     std::memcpy(image.bytes.data()+576,cpu.ymm_hi,sizeof(cpu.ymm_hi));
-    // A component may be recorded as in use even in its initial state.
-    // Recompute the exact register contents rather than storing dirty
-    // bits in the live CPU or instrumenting every vector write.
-    constexpr std::array<std::uint8_t,256> zero{};
-    U64 in_use = cpu.x87 == X87State{} ? 0 : 1;
-    if (std::memcmp(cpu.xmm,zero.data(),zero.size())) in_use |= 2;
-    if (std::memcmp(cpu.ymm_hi,zero.data(),zero.size())) in_use |= 4;
-    image.put(512,in_use);
+    const auto active = in_use(cpu);
+    image.put(512,active);
     const auto requested = cpu.gpr[Rax] & xcr0;
-    memory.write_segments(at,image.bytes,Components(requested,xcr0,true).ranges());
+    // XSAVEOPT skips initial components. Conservatively treat every
+    // non-initial component as modified, including after XRSTOR.
+    const auto present = controls & optimize_init ? active : xcr0;
+    memory.write_segments(at,image.bytes,Components(requested,present,true).ranges());
 }
 
 void restore_extended(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
@@ -517,8 +524,9 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     else if constexpr (op == Action::SaveExtended) save_extended(cpu,memory,at,controls);
     else if constexpr (op == Action::RestoreExtended) restore_extended(cpu,memory,at,controls);
     else if constexpr (op == Action::ReadXcr) {
-        if (static_cast<U32>(cpu.gpr[Rcx])) throw CpuFault(0xc0000005,cpu.rip,"invalid XGETBV selector");
-        cpu.gpr[Rax] = xcr0;
+        const auto selector = static_cast<U32>(cpu.gpr[Rcx]);
+        if (selector > 1) throw CpuFault(0xc0000005,cpu.rip,"invalid XGETBV selector");
+        cpu.gpr[Rax] = selector ? in_use(cpu) | (cpu.mxcsr != 0x1f80 ? 2 : 0) : xcr0;
         cpu.gpr[Rdx] = 0;
     } else if constexpr (op == Action::WriteXcr) {
         throw CpuFault(0xc0000096,cpu.rip,"privileged XSETBV instruction");

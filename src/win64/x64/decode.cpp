@@ -491,8 +491,8 @@ private:
     }
 
     // Intel SDM Vol. 2, group 15. The mandatory prefix selects the
-    // operation before any operand access. FSGSBASE, CET, PTWRITE,
-    // WAITPKG and XSAVEOPT are absent from this guest's CPUID profile.
+    // operation before any operand access. FSGSBASE, CET, PTWRITE
+    // and WAITPKG are absent from this guest's CPUID profile.
     void group15() {
         const auto m = modrm(32);
         if (m.rm.kind == Kind::Reg) {
@@ -516,15 +516,16 @@ private:
             if (m.group == 2) return set(Op::Simd,{},m.rm); // (V)LDMXCSR
             return set(Op::Simd,m.rm); // (V)STMXCSR
         }
-        if (d_.vex || m.group == 6) return set(Op::Ud2);
+        if (d_.vex) return set(Op::Ud2);
         if (m.group <= 1) {
             x87_op(m.group ? x87::Action::Restore : x87::Action::Save,m.rm,4096,!m.group);
         } else {
-            const bool save = m.group == 4;
+            const bool save = m.group == 4 || m.group == 6;
             x87_op(save ? x87::Action::SaveExtended : x87::Action::RestoreExtended,
                    m.rm,8*x87::xstate_size,save);
+            if (m.group == 6) d_.aux.imm |= x87::optimize_init;
         }
-        if (rex_ & 8) d_.aux.imm = x87::wide_pointer;
+        if (rex_ & 8) d_.aux.imm |= x87::wide_pointer;
     }
 
     // VEX encodes BMI register operands even when XMM/YMM are unused.

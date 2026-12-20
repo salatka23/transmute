@@ -31,6 +31,7 @@ inline constexpr std::array feature_leaves{
         (1u << 23) | (1u << 24), // CLFLUSHOPT, CLWB
         (1u << 2) | (1u << 22), 0}, 0}, // UMIP, RDPID
     FeatureLeaf{0xd, {7, 832, 832, 0}, 0}, // XCR0 bits, enabled size, maximal size
+    FeatureLeaf{0xd, {5, 0, 0, 0}, 1}, // XSAVEOPT and XGETBV(1)
     FeatureLeaf{0xd, {256, 576, 0, 0}, 2}, // YMM high halves in standard layout
     FeatureLeaf{0x80000000, {0x80000001, 0, 0, 0}},
     FeatureLeaf{0x80000001, {0, 0, (1 << 5) | 1, (1 << 27) | (1 << 29)}}, // ABM, LAHF/SAHF, RDTSCP, long mode
