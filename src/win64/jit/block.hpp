@@ -38,6 +38,7 @@ struct Frame {
     Va (*atomic)(Frame*, Va, unsigned, Va, Va, Va){atomic_update};
     void (*trap)(Frame*, Cpu*, unsigned){guest_trap};
     const X87Entry* x87{x87_entries()};
+    const std::byte* read_window{};
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);

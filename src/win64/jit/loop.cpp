@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <optional>
 
 namespace transmute::win64::jit {
@@ -20,6 +21,8 @@ class Loop : public a64::Code {
     std::array<Va,4> constants{};
     unsigned next = 2, constant_count = 0;
     const Decoded* carry{};
+    LoopRead* window{};
+    const Decoded* indexed{};
     static constexpr U count = 23, total = 24;
     static constexpr U prior_l = 25, prior_r = 26, prior_result = 27;
 
@@ -99,6 +102,33 @@ class Loop : public a64::Code {
         return regs[o.reg];
     }
 
+    U address_reg(U reg) {
+        if (reg == no_reg) return 0;
+        if (!regs[reg]) regs[reg] = next++;
+        return regs[reg];
+    }
+
+    bool plan_read(const Decoded& d) {
+        if (!window || indexed || &d == body.data() || d.aux.kind != Kind::None ||
+            (d.op != Op::Mov && !full(d.op))) return false;
+        const auto& m = d.src.mem;
+        if (m.addr32 || m.gs || m.rip_relative || m.base == no_reg || m.index == no_reg ||
+            (d.src.width != 32 && d.src.width != 64) || d.src.width != d.dst.width ||
+            m.scale != d.src.width / 8) return false;
+        // A 32-bit AND zero-extends its result. A 64-bit AND is also safe
+        // if its immediate (including sign extension) fits the bound.
+        const auto& mask = *(&d-1);
+        if (mask.op != Op::And || mask.dst.kind != Kind::Reg || mask.dst.reg != m.index ||
+            mask.dst.width < 32 || mask.src.kind != Kind::Imm || mask.src.imm >= page_size/m.scale)
+            return false;
+        for (const auto& other : body) {
+            if (other.dst.kind == Kind::Reg && other.dst.reg == m.base &&
+                other.op != Op::Test && other.op != Op::Cmp) return false;
+        }
+        indexed = &d;
+        return true;
+    }
+
     bool plan() {
         const auto& last = body.back();
         if (!full(last.op) && !partial(last.op)) return false;
@@ -109,7 +139,13 @@ class Loop : public a64::Code {
                 continue;
             }
             if (d.lock || d.dst.kind != Kind::Reg || !operand(d.dst)) return false;
-            if (partial(d.op)) {
+            if (d.op == Op::Lea) {
+                const auto& m = d.src.mem;
+                if (!window || m.addr32 || m.gs || m.rip_relative || m.disp ||
+                    !address_reg(m.base) || !address_reg(m.index)) return false;
+            } else if (d.src.kind == Kind::Mem) {
+                if (!plan_read(d)) return false;
+            } else if (partial(d.op)) {
                 if (!constant(1)) return false;
             } else if (shift(d.op)) {
                 if (d.src.kind != Kind::Imm) return false;
@@ -120,20 +156,27 @@ class Loop : public a64::Code {
             if (&d != &last && partial(last.op) && (full(d.op) || d.op == Op::Imul ||
                 (shift(d.op) && (d.src.imm & (d.dst.width - 1))))) carry = &d;
         }
-        return next <= 14;
+        if (next > 14) return false;
+        if (window) {
+            if (!indexed) return false;
+            const auto& m = indexed->src.mem;
+            const auto mask = (indexed-1)->src.imm;
+            *window = {m.base,static_cast<unsigned>((mask+1)*m.scale),m.disp};
+        }
+        return true;
     }
 
-    void immediate_shift(const Decoded& d, U rd) {
+    void immediate_shift(const Decoded& d, U rd, U source) {
         const U width = d.dst.width, n = d.src.imm & (width-1);
         const bool wide = width == 64;
         if (d.op == Op::Rol || d.op == Op::Ror) {
             const U ror = d.op == Op::Ror ? n : (width-n) % width;
-            emit((wide ? 0x93c00000 : 0x13800000) | (rd<<16) | (ror<<10) | (rd<<5) | rd);
+            emit((wide ? 0x93c00000 : 0x13800000) | (source<<16) | (ror<<10) | (source<<5) | rd);
         } else {
             const bool left = d.op == Op::Shl;
             const U lsb = left ? (width-n) % width : n, msb = left ? width-1-n : width-1;
             const U op = d.op == Op::Sar ? 0x13000000 : 0x53000000;
-            emit(op | (wide ? 0x80400000 : 0) | (lsb<<16) | (msb<<10) | (rd<<5) | rd);
+            emit(op | (wide ? 0x80400000 : 0) | (lsb<<16) | (msb<<10) | (source<<5) | rd);
         }
     }
 
@@ -142,7 +185,18 @@ class Loop : public a64::Code {
         if (d.op == Op::Simd) return packed(d,16 + d.src.reg);
         const bool last = &d == &body.back(), wide = d.dst.width == 64;
         const U dest = operand(d.dst), a = d.aux.kind != Kind::None ? operand(d.src) : dest;
-        const U b = partial(d.op) ? constant(1) : shift(d.op) ? zr :
+        if (d.op == Op::Lea) {
+            const auto& m = d.src.mem;
+            add(dest,regs[m.base],regs[m.index],std::countr_zero(unsigned(m.scale)),wide);
+            return;
+        }
+        if (&d == indexed) {
+            const auto index = regs[d.src.mem.index];
+            // LDR W17/X17,[X28,Xindex,LSL #2/#3]. The whole scaled
+            // address range was checked before entering this loop.
+            emit((wide ? 0xf8607800 : 0xb8607800) | (index<<16) | (28<<5) | 17);
+        }
+        const U b = &d == indexed ? 17 : partial(d.op) ? constant(1) : shift(d.op) ? zr :
                     operand(d.aux.kind != Kind::None ? d.aux : d.src);
         const U output = d.op == Op::Cmp || d.op == Op::Test ? 16u : dest;
         if (last || &d == carry) {
@@ -161,7 +215,7 @@ class Loop : public a64::Code {
             rr(d.op == Op::Or ? 0x2a000000 : 0x4a000000,output,a,b,wide);
             if (last) rr(0x6a000000,zr,output,output,wide);
             break;
-        default: immediate_shift(d,dest); break;
+        default: immediate_shift(d,dest,dest); break;
         }
         if (&d == carry) mov(prior_result, output);
         if (last) mov(16, output);
@@ -171,7 +225,7 @@ class Loop : public a64::Code {
     // dead flags. Never fold away a separately visible architectural result.
     std::size_t fuse(std::size_t i) {
         const auto& a = body[i];
-        if (i+2 >= body.size() || carry == &a) return 0;
+        if (i+2 >= body.size() || carry == &a || &a == indexed || &body[i+1] == indexed) return 0;
         const auto& b = body[i+1];
         if (&b == carry || a.dst.width != b.dst.width || a.dst.reg != b.dst.reg) return 0;
         if (a.op == Op::Simd && b.op == Op::Simd && vector_copy(a) && vector_shift(b)) {
@@ -179,6 +233,14 @@ class Loop : public a64::Code {
             return 2;
         }
         const bool wide = a.dst.width == 64;
+        if (a.op == Op::Mov && b.op == Op::And && b.src.kind == Kind::Imm) {
+            rr(0x0a000000,operand(a.dst),operand(a.src),operand(b.src),wide);
+            return 2;
+        }
+        if (a.op == Op::Mov && (b.op == Op::Rol || b.op == Op::Ror)) {
+            immediate_shift(b,operand(a.dst),operand(a.src));
+            return 2;
+        }
         if (a.op == Op::Imul && b.op == Op::Add &&
             (b.src.kind != Kind::Reg || b.src.reg != a.dst.reg)) {
             const auto arg1 = operand(a.aux.kind == Kind::None ? a.dst : a.src);
@@ -188,7 +250,7 @@ class Loop : public a64::Code {
         }
         if (i+3 >= body.size() || a.op != Op::Mov || b.op != Op::Shr) return 0;
         const auto& c = body[i+2];
-        if (&c == carry || c.op != Op::Xor || c.dst.reg != a.dst.reg || c.dst.width != a.dst.width ||
+        if (&c == indexed || &c == carry || c.op != Op::Xor || c.dst.reg != a.dst.reg || c.dst.width != a.dst.width ||
             (c.src.kind == Kind::Reg && c.src.reg == a.dst.reg)) return 0;
         const U shift = b.src.imm & (a.dst.width - 1);
         rr(0x4a400000 | (shift<<10),operand(c.dst),operand(c.src),operand(a.src),wide);
@@ -205,7 +267,8 @@ class Loop : public a64::Code {
     }
 
 public:
-    explicit Loop(Block block) : body(block.first(block.size()-1)), jump(block.back()) {}
+    explicit Loop(Block block, LoopRead* read = nullptr)
+        : body(block.first(block.size()-1)), jump(block.back()), window(read) {}
     std::vector<U> compile() {
         if (!plan()) return {};
         emit(0xa9ba7bfd); // stp x29,x30,[sp,#-96]!
@@ -216,6 +279,7 @@ public:
         for (U i=0; i<16; ++i) if (vector_inputs & (1u<<i))
             mem(0x3dc00000,16+i,0,offsetof(Cpu,xmm)+16*i,16);
         for (U i=0; i<constant_count; ++i) imm(19+i,constants[i]);
+        if (indexed) load(28,1,offsetof(Frame,read_window));
         load(total,1,offsetof(Frame,budget));
         mov(count,total);
         const auto head = mark();
@@ -253,6 +317,13 @@ public:
     }
 };
 } // namespace
+
+std::vector<std::uint32_t> lower_indexed_loop(std::span<const Decoded> block, LoopRead& read) {
+    const auto& j = block.back();
+    if (block.size() < 3 || j.op != Op::Jcc || (j.cc != 4 && j.cc != 5) ||
+        j.dst.kind != Kind::Imm || j.dst.imm != block.front().rip) return {};
+    return Loop(block,&read).compile();
+}
 
 std::vector<std::uint32_t> lower_loop(std::span<const Decoded> block) {
     const auto& j = block.back();

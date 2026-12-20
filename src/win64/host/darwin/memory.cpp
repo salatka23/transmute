@@ -276,6 +276,16 @@ std::uint64_t Memory::generation(Va address) const {
     return store ? store->page(address).generation : 0;
 }
 
+Memory::ReadWindow Memory::try_read_window(Va base, std::size_t size) const {
+    // Checking a wider range must never raise an exception or consume a
+    // guard page. The ordinary block handles any unproven access precisely.
+    if (!size || size > page_size - (base & page_mask)) return {};
+    std::unique_lock lock(impl_->mutex);
+    auto* store = impl_->find(base);
+    if (!store || (store->page(base).rights & (Guard|Read)) != Read) return {};
+    return {std::move(lock),{store->bytes + (base - store->base),size}};
+}
+
 void Memory::flush(Va address, std::size_t size) {
     std::lock_guard lock(impl_->mutex);
     auto invalidate = [&](Page& page, std::byte*, std::size_t) { page.generation = ++impl_->epoch; };

@@ -110,10 +110,11 @@ int main(int argc, char** argv) try {
     std::printf("engine=%s kernel=%s rounds=%u checksum=%08x samples=%zu cold_arm_us=%.3f cold_guest_us=%.3f "
                 "arm_us=%.3f guest_us=%.3f native_pct=%.5f range=[%.5f,%.5f] "
                 "peak_rss_bytes=%ld cold_translations=%llu warm_translations=%llu code_bytes=%llu "
-                "jit_blocks=%llu jit_instructions=%llu interpreted=%llu fallback=%llu\n",
+                "indexed_blocks=%llu indexed_misses=%llu jit_blocks=%llu jit_instructions=%llu interpreted=%llu fallback=%llu\n",
                 argv[2], name.data(), rounds, expected, ratios.size(), cold_native,cold_guest,median(times_native),
                 median(times_guest),median(ratios),*low,*high,usage.ru_maxrss,cold.translations,
-                c.translations-cold.translations,c.code_bytes,c.jit_blocks,c.jit_instructions,c.interpreted,c.fallback);
+                c.translations-cold.translations,c.code_bytes,c.indexed_blocks,c.indexed_misses,
+                c.jit_blocks,c.jit_instructions,c.interpreted,c.fallback);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "benchmark: %s\n", e.what());

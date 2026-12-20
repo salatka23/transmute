@@ -3,6 +3,7 @@
 #include "win64/host/darwin/jit_arena.hpp"
 #include "win64/jit/block.hpp"
 #include "win64/jit/cache.hpp"
+#include "win64/jit/loop.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +17,9 @@ class Engine::Translator {
         jit::Entry entry{};
         Va generation{}, last_generation{};
         Va last{};
-        unsigned length{};
+        unsigned length{}, indexed_offset{};
+        jit::LoopRead read{};
+        bool budget_prefix{};
     };
 
     Memory& memory;
@@ -84,8 +87,18 @@ class Engine::Translator {
             if (jit::ends_block(d)) break;
         }
         if (!block.length || !valid(block, pc)) return {};
-        const auto words = jit::lower(std::span(decoded.data(), block.length));
-        if (cacheable && !block.last && at>pc && at-pc<=source.size()) {
+        const auto instructions = std::span(decoded.data(),block.length);
+        block.budget_prefix = block.length == remaining && !jit::ends_block(instructions.back());
+        auto words = jit::lower(instructions);
+        // Keep a checked general path in the same arena allocation. It
+        // handles unaligned ranges, guards and inaccessible pages exactly at
+        // the responsible instruction. Neither entry embeds a host pointer.
+        if (auto fast = jit::lower_indexed_loop(instructions,block.read); !fast.empty()) {
+            while (words.size() % 4) words.push_back(0xd503201f);
+            block.indexed_offset = static_cast<unsigned>(words.size()*sizeof(words[0]));
+            words.insert(words.end(),fast.begin(),fast.end());
+        }
+        if (cacheable && !block.budget_prefix && !block.indexed_offset && !block.last && at>pc && at-pc<=source.size()) {
             memory.fetch(pc,source.data(),at-pc);
             if (!valid(block,pc)) return {};
             if (persistent->remember(pc,block.length,std::span(source.data(),at-pc),words))
@@ -106,7 +119,8 @@ public:
             if (!valid(found->second, cpu.rip)) {
                 cache.erase(found);
                 ++counters.invalidations;
-            } else if (found->second.length <= remaining) {
+            } else if (found->second.length <= remaining &&
+                       (!found->second.budget_prefix || found->second.length == remaining)) {
                 block = found->second;
                 ++counters.cache_hits;
             }
@@ -114,13 +128,29 @@ public:
         if (!block.entry) {
             block = translate(cpu.rip, remaining);
             if (!block.entry) return false;
-            cache.insert_or_assign(cpu.rip, block);
+            // Single stepping should reuse its own prefixes without
+            // replacing a longer cached block at the same guest PC.
+            if (block.budget_prefix) cache.try_emplace(cpu.rip,block);
+            else cache.insert_or_assign(cpu.rip,block);
         }
         std::exception_ptr failure;
         // Region polling also bounds time to observe code invalidation by
         // another thread. Never round a partial instruction budget up.
         auto frame = jit::frame(memory, failure, std::min<Va>(4096, remaining / block.length));
-        const auto executed = block.entry(&cpu, &frame);
+        Va executed{};
+        if (block.indexed_offset) {
+            const auto base = cpu.gpr[block.read.base] + block.read.displacement;
+            auto window = memory.try_read_window(base,block.read.bytes);
+            if (!window.bytes.empty()) {
+                frame.read_window = window.bytes.data();
+                const auto ptr = std::bit_cast<std::uintptr_t>(block.entry) + block.indexed_offset;
+                executed = std::bit_cast<jit::Entry>(ptr)(&cpu,&frame);
+                ++counters.indexed_blocks;
+            } else {
+                ++counters.indexed_misses;
+                executed = block.entry(&cpu,&frame);
+            }
+        } else executed = block.entry(&cpu,&frame);
         ++counters.jit_blocks;
         counters.jit_instructions += executed;
         if (failure) std::rethrow_exception(failure);

@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 
@@ -70,6 +72,15 @@ public:
     // manual cache flushes or unmap/remap of the same guest code page.
     std::uint64_t generation(Va address) const;
     void flush(Va address, std::size_t size);
+
+    // Non-faulting probe for a statically bounded read-only JIT region.
+    // The guard keeps mapping, protection and bytes stable. Hold it only
+    // across a bounded run of pure operations that cannot reenter Memory.
+    struct ReadWindow {
+        std::unique_lock<std::mutex> guard;
+        std::span<const std::byte> bytes;
+    };
+    ReadWindow try_read_window(Va base, std::size_t size) const;
 
 private:
     struct Impl;

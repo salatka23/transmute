@@ -23,6 +23,8 @@ void add(Counters& total, const Counters& c) {
     total.code_bytes += c.code_bytes;
     total.persistent_stores += c.persistent_stores;
     total.persistent_hits += c.persistent_hits;
+    total.indexed_blocks += c.indexed_blocks;
+    total.indexed_misses += c.indexed_misses;
 }
 
 } // namespace
