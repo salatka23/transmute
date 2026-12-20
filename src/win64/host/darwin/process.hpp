@@ -70,17 +70,17 @@ public:
                                         const std::array<Redirect, 3>& redirects,
                                         std::u16string environment, std::uint32_t guest_id);
     std::uint32_t id() const { return id_; }
-    bool wait(std::uint32_t milliseconds, Cancellation& stop);
+    bool wait(std::uint32_t milliseconds, Cancellation& stop, bool primary = false);
     bool terminate(std::uint32_t exit_code);
     void notify_exit(std::function<void()> wake);
-    std::optional<std::uint32_t> exit_code();
+    std::optional<std::uint32_t> exit_code(bool primary = false);
     ChildReport join();
 
 private:
     std::uint32_t id_{}, host_pid_{};
     std::mutex mutex_;
     std::condition_variable changed_;
-    std::optional<std::uint32_t> code_, termination_;
+    std::optional<std::uint32_t> code_, primary_code_, termination_;
     ChildReport report_;
     std::function<void()> wake_;
 };

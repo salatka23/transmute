@@ -38,6 +38,7 @@ public:
     // main thread remains responsible for final process teardown.
     bool begin_exit();
     void retire_primary(unsigned code);
+    void wait_for_stop();
 
     // Interrupted waits leave through the worker wrapper. An ordinary
     // join_all waits for active callbacks and propagates worker errors.

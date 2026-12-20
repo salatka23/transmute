@@ -961,8 +961,12 @@ bool ThreadApi::begin_exit() {
 }
 
 void ThreadApi::retire_primary(unsigned code) {
-    Lock lock(impl_->mutex);
+    std::lock_guard lock(impl_->mutex);
     impl_->complete(impl_->main,code);
+}
+
+void ThreadApi::wait_for_stop() {
+    Lock lock(impl_->mutex);
     // A worker can create a successor even after the initial thread
     // exits. Wait on process termination, not a snapshot of join handles.
     impl_->changed.wait(lock,[&] { return impl_->stopping; });

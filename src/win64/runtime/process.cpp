@@ -768,15 +768,16 @@ struct ProcessApi::Impl {
                 if (Dword(call.arg(1))) throw FileError(50, "blocking self-wait unsupported");
                 return wait_timeout;
             }
+            const auto primary = object.thread;
             lock.unlock();
-            return child->wait(Dword(call.arg(1)),stop) ? 0u : wait_timeout;
+            return child->wait(Dword(call.arg(1)),stop,primary) ? 0u : wait_timeout;
         }
         if (!(object.access & (object.thread ? 0x840 : 0x1400))) throw FileError(5,"missing query access");
         if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId"))
             throw FileError(6, "wrong process handle kind");
         if (name == "GetThreadId") return 1;
         if (name == "GetProcessId") return child ? child->id() : current_id();
-        call.memory.write(call.arg(1), child ? child->exit_code().value_or(still_active) : still_active);
+        call.memory.write(call.arg(1), child ? child->exit_code(object.thread).value_or(still_active) : still_active);
         return 1;
     }
 };
@@ -813,7 +814,7 @@ WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
     if (!object.child) return {[] { return false; }};
     auto child = object.child;
     child->notify_exit(std::move(wake));
-    return {[child] { return child->exit_code().has_value(); }};
+    return {[child,primary=object.thread] { return child->exit_code(primary).has_value(); }};
 }
 
 ChildReport ProcessApi::finish_children() {

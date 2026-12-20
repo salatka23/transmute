@@ -23,6 +23,7 @@ std::vector<std::u16string> split_command_line(std::u16string_view command);
 // For a child launched by the runner, consume the validated executable
 // descriptor and return the entire DWORD exit status to the parent.
 std::filesystem::path child_image_source(const std::filesystem::path& fallback);
+void report_primary_exit(std::uint32_t code) noexcept;
 void report_child_exit(std::uint32_t code, const ChildReport& report) noexcept;
 
 class ProcessApi {

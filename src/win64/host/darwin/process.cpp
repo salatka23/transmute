@@ -31,6 +31,7 @@ constexpr int status_fd = 3, image_fd = 4, environment_fd = 5;
 struct LaunchInfo { std::uint32_t guest_id, units; };
 std::atomic<std::uint32_t> current_id{1};
 constexpr std::uint32_t status_magic = 0x32584554; // TEX2
+constexpr std::uint32_t primary_magic = 0x31544554; // TET1
 struct Status {
     std::uint32_t magic, code;
     ChildReport report;
@@ -148,14 +149,21 @@ std::filesystem::path child_image_source(const std::filesystem::path& fallback) 
     return "/dev/fd/4";
 }
 
-void report_child_exit(std::uint32_t code, const ChildReport& report) noexcept {
+static void send_status(const Status& status) noexcept {
     if (!runner_child()) return;
     struct stat st{};
     if (fstat(status_fd, &st) || !S_ISFIFO(st.st_mode)) return;
-    const Status status{status_magic, code, report};
     // One pipe-atomic write. Host exit status alone is only eight bits.
     while (::write(status_fd, &status, sizeof(status)) < 0 && errno == EINTR) {}
-    close(status_fd);
+    if (status.magic == status_magic) close(status_fd);
+}
+
+void report_primary_exit(std::uint32_t code) noexcept {
+    send_status({primary_magic,code,{}});
+}
+
+void report_child_exit(std::uint32_t code, const ChildReport& report) noexcept {
+    send_status({status_magic,code,report});
 }
 
 namespace darwin {
@@ -392,6 +400,33 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
             if (write_exact(channel.value, &info, sizeof(info)))
                 write_exact(channel.value, block.data(), block.size() * sizeof(char16_t));
         }
+        // A primary thread can exit long before its process. Publish
+        // that status immediately so the parent can release a surviving
+        // worker (e.g. by writing its inherited input pipe). The child's
+        // private status descriptor is not inherited by its descendants.
+        Status result{};
+        auto read_status = [&] {
+            auto* p = reinterpret_cast<std::byte*>(&result);
+            std::size_t remaining = sizeof(result);
+            while (remaining) {
+                const auto n = read_retry(job->status.value,p,remaining);
+                if (n <= 0) return false;
+                p += n;
+                remaining -= static_cast<std::size_t>(n);
+            }
+            return true;
+        };
+        bool received = read_status();
+        if (received && result.magic == primary_magic) {
+            std::unique_lock lock(job->child->mutex_);
+            job->child->primary_code_ = result.code;
+            // Keep the process wake registered for wait-all on both.
+            auto wake = job->child->wake_;
+            lock.unlock();
+            job->child->changed_.notify_all();
+            if (wake) wake();
+            received = read_status();
+        }
         // Observe death without freeing the pid. Reap and publish under
         // the same mutex used by terminate(), so it can only signal this
         // exact, unreaped child of our own posix_spawn.
@@ -404,9 +439,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         std::uint32_t exit_code = 0xc0000001u;
         ChildReport report{.count = 1, .missing = 1};
         if (waited == job->pid && WIFEXITED(state)) {
-            Status result{};
-            auto n = read_retry(job->status.value, &result, sizeof(result));
-            if (n == sizeof(result) && result.magic == status_magic) {
+            if (received && result.magic == status_magic) {
                 exit_code = result.code;
                 report = result.report;
             } else exit_code = static_cast<std::uint32_t>(WEXITSTATUS(state));
@@ -415,6 +448,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
             exit_code = *job->child->termination_;
         job->child->report_ = report;
         job->child->code_ = exit_code;
+        if (!job->child->primary_code_) job->child->primary_code_ = exit_code;
         auto wake = std::move(job->child->wake_);
         lock.unlock();
         job->child->changed_.notify_all();
@@ -441,17 +475,18 @@ bool Child::terminate(std::uint32_t exit_code) {
     return true;
 }
 
-bool Child::wait(std::uint32_t milliseconds, Cancellation& stop) {
+bool Child::wait(std::uint32_t milliseconds, Cancellation& stop, bool primary) {
     Cancellation::Wake interrupt(stop,[this] {
         std::lock_guard lock(mutex_);
         changed_.notify_all();
     });
     std::unique_lock lock(mutex_);
-    const auto finished = [&] { return code_.has_value() || stop.stop_requested(); };
+    const auto& status = primary ? primary_code_ : code_;
+    const auto finished = [&] { return status.has_value() || stop.stop_requested(); };
     if (milliseconds == UINT32_MAX) changed_.wait(lock,finished);
     else changed_.wait_for(lock,std::chrono::milliseconds(milliseconds),finished);
-    if (!code_ && stop.stop_requested()) throw FileError(995,"child wait interrupted");
-    return code_.has_value();
+    if (!status && stop.stop_requested()) throw FileError(995,"child wait interrupted");
+    return status.has_value();
 }
 
 ChildReport Child::join() {
@@ -460,9 +495,9 @@ ChildReport Child::join() {
     return report_;
 }
 
-std::optional<std::uint32_t> Child::exit_code() {
+std::optional<std::uint32_t> Child::exit_code(bool primary) {
     std::lock_guard lock(mutex_);
-    return code_;
+    return primary ? primary_code_ : code_;
 }
 
 } // namespace darwin

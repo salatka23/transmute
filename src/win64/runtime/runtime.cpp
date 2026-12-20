@@ -189,6 +189,8 @@ std::uint32_t Runtime::run() try {
                 const auto& stack = main_.stack;
                 release_thread(1,main_.cpu.gs_base,stack.bottom,stack.top-stack.bottom);
                 threads_.retire_primary(code);
+                report_primary_exit(code);
+                threads_.wait_for_stop();
             }
         }
     } catch (...) {

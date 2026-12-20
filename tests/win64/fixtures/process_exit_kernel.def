@@ -6,3 +6,4 @@ EXPORTS
     ReleaseMutex
     DuplicateHandle
     GetThreadId
+    WaitForMultipleObjects
