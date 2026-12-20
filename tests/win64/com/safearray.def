@@ -1,0 +1,26 @@
+LIBRARY oleaut32.dll
+EXPORTS
+    SafeArrayCreate
+    SafeArrayCreateVector
+    SafeArrayDestroy
+    SafeArrayGetDim
+    SafeArrayGetElemsize
+    SafeArrayGetVartype
+    SafeArrayGetLBound
+    SafeArrayGetUBound
+    SafeArrayAccessData
+    SafeArrayUnaccessData
+    SafeArrayLock
+    SafeArrayUnlock
+    SafeArrayGetElement
+    SafeArrayPutElement
+    SafeArrayPtrOfIndex
+    SafeArrayCopy
+    SafeArrayRedim
+    SysAllocStringLen
+    SysFreeString
+    SysStringLen
+    VariantInit
+    VariantCopy
+    VariantCopyInd
+    VariantClear

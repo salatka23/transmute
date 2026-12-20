@@ -10,12 +10,17 @@ namespace transmute::win64 {
 bool Automation::supports(std::string_view name) {
     constexpr std::string_view api[]{
         "SysAllocString","SysAllocStringLen","SysAllocStringByteLen","SysFreeString",
-        "SysStringLen","SysStringByteLen","VariantInit","VariantCopy","VariantClear","PropVariantClear"
+        "SysStringLen","SysStringByteLen","VariantInit","VariantCopy","VariantClear","PropVariantClear",
+        "SafeArrayCreate","SafeArrayCreateVector","SafeArrayDestroy","SafeArrayGetDim",
+        "SafeArrayGetElemsize","SafeArrayGetLBound","SafeArrayGetUBound","SafeArrayGetVartype",
+        "SafeArrayAccessData","SafeArrayUnaccessData","SafeArrayLock","SafeArrayUnlock",
+        "SafeArrayGetElement","SafeArrayPutElement","SafeArrayPtrOfIndex","SafeArrayCopy","SafeArrayRedim"
     };
     return std::ranges::find(api,name) != std::end(api);
 }
 
 std::optional<Va> Automation::dispatch(std::string_view name, Call& c) {
+    if (name.starts_with("SafeArray") && supports(name)) return array_api(name,c);
     const auto p = c.arg(0);
     auto& m = c.memory;
     auto free_string = [&](Va bstr) {

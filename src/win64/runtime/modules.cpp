@@ -53,8 +53,25 @@ std::string automation_ordinal(unsigned ordinal) {
     case 8: return "VariantInit";
     case 9: return "VariantClear";
     case 10: return "VariantCopy";
+    case 15: return "SafeArrayCreate";
+    case 16: return "SafeArrayDestroy";
+    case 17: return "SafeArrayGetDim";
+    case 18: return "SafeArrayGetElemsize";
+    case 19: return "SafeArrayGetUBound";
+    case 20: return "SafeArrayGetLBound";
+    case 21: return "SafeArrayLock";
+    case 22: return "SafeArrayUnlock";
+    case 23: return "SafeArrayAccessData";
+    case 24: return "SafeArrayUnaccessData";
+    case 25: return "SafeArrayGetElement";
+    case 26: return "SafeArrayPutElement";
+    case 27: return "SafeArrayCopy";
+    case 40: return "SafeArrayRedim";
+    case 77: return "SafeArrayGetVartype";
+    case 148: return "SafeArrayPtrOfIndex";
     case 149: return "SysStringByteLen";
     case 150: return "SysAllocStringByteLen";
+    case 411: return "SafeArrayCreateVector";
     default: return {};
     }
 }
