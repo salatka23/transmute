@@ -6,6 +6,7 @@
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/nt_file.hpp"
 #include "win64/runtime/nt_io.hpp"
+#include "win64/runtime/nt_open.hpp"
 #include "win64/runtime/sections.hpp"
 
 #include <algorithm>
@@ -52,7 +53,7 @@ constexpr std::string_view plain[]{
 };
 
 std::string_view operation(std::string_view name) {
-    if (nt_file_service(name) || CompletionPorts::service(name)) return name;
+    if (nt_file_service(name) || nt_open_service(name) || CompletionPorts::service(name)) return name;
     if (std::ranges::find(plain, name) != std::end(plain)) return name;
     if (!name.ends_with('A') && !name.ends_with('W')) return {};
     name.remove_suffix(1);
@@ -778,6 +779,12 @@ struct FileApi::Impl {
         if (op == "CreateIoCompletionPort") {
             auto* file = r.arg(0) == UINT64_MAX ? nullptr : &get<OpenFile>(r.arg(0)).state->completion;
             return ports.create(r.call,file);
+        }
+        if (nt_open_service(op)) {
+            return nt_open_call(files,op,r.call,file_access(r.dword(1)),
+                [this](Va token)->const File& { return *get<OpenFile>(token).file; },
+                [this](OpenFile entry) { return add(std::move(entry)); },
+                [this](Va token) { close(token); });
         }
         if (nt_file_service(op)) {
             const auto found = handles.find(r.arg(0));

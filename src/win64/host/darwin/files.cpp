@@ -71,6 +71,19 @@ void resize_file(int fd, off_t length) {
     if (rc) fail("set file size", error);
 }
 
+void allocate_file(int fd,std::int64_t length) {
+    struct stat st{};
+    if (fstat(fd,&st)) fail("file allocation size");
+    if (length<st.st_size) return resize_file(fd,length);
+    const auto current=st.st_blocks*512;
+    if (length<=current) return;
+    fstore_t request{};
+    request.fst_flags=F_ALLOCATEALL;
+    request.fst_posmode=F_PEOFPOSMODE;
+    request.fst_length=length-current;
+    if (fcntl(fd,F_PREALLOCATE,&request)<0) fail("reserve allocation");
+}
+
 class Descriptor {
 public:
     explicit Descriptor(int fd) : fd_(fd) {}
@@ -412,16 +425,7 @@ void File::set_allocation(std::int64_t length) {
     std::lock_guard lock(impl_->mutex);
     if (!impl_->access.write) throw FileError(5,"allocation access denied");
     if (length<0) throw FileError(87,"negative allocation size");
-    const int fd=impl_->fd.get();
-    const auto st=details(fd);
-    if (length<st.st_size) return resize_file(fd,length);
-    const auto current=st.st_blocks*512;
-    if (length<=current) return;
-    fstore_t request{};
-    request.fst_flags=F_ALLOCATEALL;
-    request.fst_posmode=F_PEOFPOSMODE;
-    request.fst_length=length-current;
-    if (fcntl(fd,F_PREALLOCATE,&request)<0) fail("reserve allocation");
+    allocate_file(impl_->fd.get(),length);
 }
 
 void File::truncate() {
@@ -485,8 +489,8 @@ struct Files::Impl {
         device = details(drive.get()).st_dev;
     }
 
-    Descriptor walk(const Path& path) const {
-        Descriptor dir(openat(drive.get(), ".", safe_open | O_DIRECTORY));
+    Descriptor walk_from(int start,const Path& path) const {
+        Descriptor dir(openat(start, ".", safe_open | O_DIRECTORY));
         if (dir.get() < 0) fail("open drive");
         for (const auto& part : path) {
             auto leaf = lookup(dir.get(), part, device);
@@ -495,6 +499,8 @@ struct Files::Impl {
         }
         return dir;
     }
+
+    Descriptor walk(const Path& path) const { return walk_from(drive.get(),path); }
 
     struct Location {
         Descriptor dir;
@@ -515,15 +521,32 @@ struct Files::Impl {
         return {std::move(parent), std::move(leaf)};
     }
 
+    Location relative(const File& root,std::u16string_view text) const {
+        require_owned(root);
+        const auto fd=root.descriptor();
+        if (!S_ISDIR(details(fd).st_mode)) throw FileError(267,"relative root not a directory");
+        // Verify that the root is still in the virtual drive, then walk from
+        // its descriptor so replacing the original path cannot redirect us.
+        path_of(fd);
+        if (text.empty() || text.starts_with(u"\\") || text.find_first_of(u":/")!=text.npos)
+            throw FileError(123,"invalid relative object name");
+        auto parts=resolve(text,{});
+        auto last=parts.empty() ? std::u16string(u".") : std::move(parts.back());
+        if (!parts.empty()) parts.pop_back();
+        auto parent=walk_from(fd,parts);
+        auto leaf=lookup(parent.get(),last,device);
+        return {std::move(parent),std::move(leaf)};
+    }
+
     std::shared_ptr<Deletion> check_sharing(const struct stat& st, unsigned required, unsigned allowed,
-                                           const Share* own=nullptr) {
+                                           const Share* own=nullptr,bool native=false) {
         std::erase_if(shares, [](const auto& weak) { return weak.expired(); });
         std::shared_ptr<Deletion> existing;
         for (const auto& weak : shares) {
             auto share = weak.lock();
             if (!share || share->dev != st.st_dev || share->ino != st.st_ino) continue;
             existing=share->deletion;
-            if (existing->pending) throw FileError(5,"file pending deletion");
+            if (existing->pending) throw FileError(native ? 303 : 5,"file pending deletion");
             if (share.get()==own) continue;
             if ((required & ~share->allowed) || (share->required & ~allowed))
                 throw FileError(32, "sharing violation");
@@ -540,8 +563,8 @@ struct Files::Impl {
     void disposition(File::Impl& object, unsigned flags);
     void rename(Location source, std::u16string_view to, unsigned flags, const Share* owner);
 
-    void can_remove(const Location& location) {
-        check_sharing(location.leaf.status, delete_share, 7);
+    void can_remove(const Location& location,bool native=false) {
+        check_sharing(location.leaf.status,delete_share,7,nullptr,native);
         if (S_ISREG(location.leaf.status.st_mode) &&
             (attributes(location.open().get(), location.leaf.status) & readonly))
             throw FileError(5, "read-only file");
@@ -602,31 +625,70 @@ std::unique_ptr<Files> Files::application_directory(const std::filesystem::path&
 }
 
 std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access, std::uint32_t share,
-                                  std::uint32_t disposition, std::uint32_t flags) {
+                                  std::uint32_t disposition, std::uint32_t flags,const NativeOpen* native) {
     std::lock_guard lock(impl_->mutex);
     if (share > 7 || disposition < create_new || disposition > truncate_existing)
         throw FileError(87, "invalid open arguments");
     if (flags & delete_on_close) access|=0x10000; // DELETE
-    auto where = impl_->locate(path, flags & backup_semantics);
+    auto where = native && native->root ? impl_->relative(*native->root,path) :
+        impl_->locate(path, flags & backup_semantics);
     const auto& leaf = where.leaf;
     if (leaf.exists && disposition == create_new) throw FileError(80, "file exists");
     if (!leaf.exists && (disposition == existing || disposition == truncate_existing))
         throw FileError(2, "file missing");
 
+    const bool folder=leaf.exists ? S_ISDIR(leaf.status.st_mode) : native && native->directory;
+    if (native && ((native->directory && !folder) || (native->non_directory && folder)))
+        throw FileError(267,"mismatched file type");
+    const bool replace=leaf.exists && native && native->supersede;
+    const auto reserve=native ? native->allocation : 0;
+    if (reserve>INT64_MAX || (folder && reserve)) throw FileError(87,"invalid file allocation");
     AccessMode mode(access);
-    const bool list_directory = leaf.exists && S_ISDIR(leaf.status.st_mode) && mode.read;
-    const bool truncating = leaf.exists && (disposition == create_always || disposition == truncate_existing);
+    const bool list_directory = folder && mode.read;
+    const bool truncating = leaf.exists && !replace && (disposition == create_always || disposition == truncate_existing);
     if (truncating && !mode.write) throw FileError(5, "truncate requires write access");
-    if (leaf.exists && S_ISDIR(leaf.status.st_mode)) {
-        if (!(flags & backup_semantics) || disposition != existing) throw FileError(5, "directory handle");
+    if (folder) {
+        if (!(flags & backup_semantics) || (disposition!=existing &&
+            !(native && (disposition==create_new || disposition==open_always))))
+            throw FileError(5, "directory handle");
         mode.read = mode.write = mode.append = false;
     }
     const int open_flags = (mode.write || mode.append ? (mode.read ? O_RDWR : O_WRONLY) : O_RDONLY) |
                            (mode.append ? O_APPEND : 0);
+    if (reserve && (!leaf.exists || truncating || replace)) {
+        const auto reusable=truncating ? std::uint64_t(leaf.status.st_blocks)*512 : 0;
+        if (reserve>reusable && reserve-reusable>space().available) throw FileError(112,"insufficient allocation space");
+    }
+    // Darwin needs a writable descriptor for F_PREALLOCATE even when the
+    // resulting guest handle is read-only. Reopen the same inode with the
+    // requested access before installing it in the guest table.
+    const int creation_flags=reserve && !mode.write && !mode.append ? O_RDWR : open_flags;
     Descriptor fd(-1);
+    auto initialize=[&](int parent,const std::string& name) {
+        if (flags & stored_attributes) save_attributes(fd.get(),flags|archive);
+        if (reserve) allocate_file(fd.get(),reserve);
+        if (creation_flags!=open_flags) fd=checked(parent,name.c_str(),details(fd.get()),open_flags);
+    };
     std::shared_ptr<Deletion> deletion;
-    if (leaf.exists) {
-        deletion=impl_->check_sharing(leaf.status, mode.required, share);
+    if (replace) {
+        // FILE_SUPERSEDE detaches the old file. A duplicated or shared old
+        // descriptor must continue reading its own data, unlike OVERWRITE.
+        if (!(access & 0x10000)) throw FileError(5,"supersede requires DELETE access");
+        impl_->can_remove(where,true);
+        Descriptor state(state_directory());
+        const auto temporary="supersede-"+std::to_string(arc4random());
+        fd=Descriptor(openat(state.get(),temporary.c_str(),safe_open|creation_flags|O_CREAT|O_EXCL,0600));
+        if (fd.get()<0) fail("create superseding file");
+        try {
+            initialize(state.get(),temporary);
+            const auto checked=where.open();
+            if (renameat(state.get(),temporary.c_str(),where.dir.get(),leaf.name.c_str())) fail("supersede file");
+        } catch (...) {
+            unlinkat(state.get(),temporary.c_str(),0);
+            throw;
+        }
+    } else if (leaf.exists) {
+        deletion=impl_->check_sharing(leaf.status,mode.required,share,nullptr,native!=nullptr);
         fd = where.open(open_flags);
         if (mode.write || mode.append) {
             const auto prior = attributes(fd.get(), leaf.status);
@@ -634,11 +696,30 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
             if (disposition == create_always && (flags & normal) &&
                 (prior & (hidden | system_file) & ~flags)) throw FileError(5, "protected file attributes");
         }
-        if (truncating) resize_file(fd.get(), 0);
+        if (truncating) {
+            resize_file(fd.get(), 0);
+            if (reserve) allocate_file(fd.get(),reserve);
+            if (native && (flags & stored_attributes))
+                save_attributes(fd.get(),attributes(fd.get(),leaf.status)|flags|archive);
+        }
+    } else if (folder) {
+        if (mkdirat(where.dir.get(),leaf.name.c_str(),0700)) fail("create native directory");
+        auto created=lookup(where.dir.get(),utf16(leaf.name),impl_->device);
+        if (!created.exists || !S_ISDIR(created.status.st_mode)) throw FileError(5,"directory replaced");
+        fd=checked(where.dir.get(),created.name.c_str(),created.status,O_DIRECTORY);
+        if (flags & stored_attributes) save_attributes(fd.get(),flags);
     } else {
-        fd = Descriptor(openat(where.dir.get(), leaf.name.c_str(), safe_open | open_flags | O_CREAT | O_EXCL, 0600));
+        fd = Descriptor(openat(where.dir.get(), leaf.name.c_str(), safe_open | creation_flags | O_CREAT | O_EXCL, 0600));
         if (fd.get() < 0) fail("create file");
-        if (flags & stored_attributes) save_attributes(fd.get(), flags | archive);
+        try {
+            initialize(where.dir.get(),leaf.name);
+        } catch (...) {
+            struct stat actual{};
+            if (!fstatat(where.dir.get(),leaf.name.c_str(),&actual,AT_SYMLINK_NOFOLLOW) &&
+                actual.st_dev==impl_->device && actual.st_ino==details(fd.get()).st_ino)
+                unlinkat(where.dir.get(),leaf.name.c_str(),0);
+            throw;
+        }
     }
     auto object = std::make_unique<File::Impl>(std::move(fd), utf16(leaf.name), mode, leaf.exists, share);
     object->share->deletion=deletion ? std::move(deletion) : std::make_shared<Deletion>();

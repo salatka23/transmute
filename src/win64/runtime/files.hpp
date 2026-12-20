@@ -86,13 +86,21 @@ private:
 // file table belong to this guest process, independent of Darwin's cwd.
 class Files {
 public:
+    // Extra NT create semantics. An optional root is a pinned guest directory
+    // handle, never a host path or the process's current working directory.
+    struct NativeOpen {
+        const File* root{};
+        bool directory{}, non_directory{}, supersede{};
+        std::uint64_t allocation{};
+    };
     explicit Files(const std::filesystem::path& prefix);
     ~Files();
     Files(const Files&) = delete;
     Files& operator=(const Files&) = delete;
 
     std::shared_ptr<File> open(std::u16string_view path, std::uint32_t access,
-                               std::uint32_t share, std::uint32_t disposition, std::uint32_t flags = 0);
+                               std::uint32_t share, std::uint32_t disposition, std::uint32_t flags = 0,
+                               const NativeOpen* native = nullptr);
     FileInfo info(std::u16string_view path) const;
     FileSpace space() const;
     std::vector<FileInfo> find(std::u16string_view pattern) const;

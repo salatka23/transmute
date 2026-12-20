@@ -311,3 +311,13 @@ add_test(NAME win64_corpus_directory_changes
 set_tests_properties(win64_corpus_directory_changes PROPERTIES TIMEOUT 60)
 
 win64_test(directory_changes_tests runtime/directory_changes_tests.cpp win64_files)
+
+win64_import_library(fx_nt_open "${corpus_local}")
+win64_fixture(fx_nt_open SOURCE "${corpus_local}/nt_open.c" ENTRY entry
+    LIBS "${kernel_lib}" "${guest_dir}/fx_nt_open.lib")
+add_test(NAME win64_corpus_nt_open
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/nt_open.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_nt_open.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_nt_open PROPERTIES TIMEOUT 40)
+
+win64_test(nt_open_tests runtime/nt_open_tests.cpp win64_files)
