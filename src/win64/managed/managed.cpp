@@ -238,6 +238,7 @@ class Machine {
     Heap heap_{result_};
     using LocalToken = std::pair<const Metadata*,Token>;
     std::map<LocalToken,Value> literals_;
+    std::map<Type,Value> empty_arrays_;
     std::map<LocalToken,Word> field_ids_;
     std::vector<LocalToken> fields_;
     struct ClosedType {
@@ -680,23 +681,15 @@ class Machine {
         if (handle.kind != Kind::Handle) fail("InitializeArray requires a field handle");
         auto& item = object(array,Item::Sequence);
         const auto kind = item.content.kind;
-        unsigned size{};
-        switch (kind) {
-        case Boolean: case I1: case U1: size = 1; break;
-        case Char: case I2: case U2: size = 2; break;
-        case I4: case U4: case R4: size = 4; break;
-        case I8: case U8: case R8: size = 8; break;
-        default: fail("unsupported InitializeArray element type");
-        }
+        const auto size = primitive_size(kind);
+        if (!size) fail("unsupported InitializeArray element type");
         if (!handle.bits || handle.bits > fields_.size()) fail("invalid field handle");
         const auto [image,token] = fields_.at(handle.bits-1);
         const auto bytes = image->field_data(token,static_cast<Word>(item.elements.size()*size));
         for (std::size_t i = 0; i < item.elements.size(); ++i) {
             Va raw{};
             std::memcpy(&raw,bytes.data()+i*size,size);
-            if (kind == R4) item.elements[i] = Value::fp(std::bit_cast<float>(static_cast<Word>(raw)));
-            else if (kind == R8) item.elements[i] = {raw,Kind::Float};
-            else item.elements[i] = convert({raw,Kind::Long},kind);
+            item.elements[i] = lane_value(raw,kind);
         }
     }
 
@@ -876,8 +869,11 @@ class Machine {
     }
 
 #include "collections.inc"
+#include "arrays.inc"
 
     Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context) {
+        if (m.type == "System.Array") return array_api(m,args,context);
+        if (m.type == "System.Buffer") return buffer_api(m,args);
         if (m.type == list_name) return list_api(m,args,context);
         if (m.type == list_iterator || (constraint == ValueType && m.type == "System.IDisposable" &&
             m.name == "Dispose")) return iterator_api(m,args);
@@ -1214,7 +1210,14 @@ class Machine {
                     constexpr Byte kinds[]{Object,I1,I2,I4,I8,R4,R8};
                     const auto v = pop(), address = pop();
                     if (v.address()) fail("storing a managed address");
-                    dereference(address) = op == 0x51 ? v : convert(v,op == 0xdf ? Byte{NativeInt} : kinds[op-0x51]);
+                    if (address.kind == Kind::Element && op == 0x51) {
+                        store_reference(Value::ref(address.bits>>32),Value::i4(address.bits),v);
+                    } else {
+                        auto kind = op == 0xdf ? Byte{NativeInt} : kinds[op-0x51];
+                        if (address.kind == Kind::Element)
+                            kind = store_kind(object(Value::ref(address.bits>>32)).content.kind,kind);
+                        dereference(address) = op == 0x51 ? v : convert(v,kind);
+                    }
                     continue;
                 }
                 if (op >= 0x58 && op <= 0x64) {
@@ -1240,7 +1243,10 @@ class Machine {
                     const auto index = pop(), array = pop();
                     constexpr Byte kinds[]{NativeInt,I1,I2,I4,I8,R4,R8,Object};
                     if (op == 0xa2) store_reference(array,index,value);
-                    else element(array,index) = convert(value,kinds[op-0x9b]);
+                    else {
+                        auto& target = element(array,index);
+                        target = convert(value,store_kind(object(array).content.kind,kinds[op-0x9b]));
+                    }
                     continue;
                 }
                 switch (op) {
@@ -1543,6 +1549,7 @@ public:
     Result run(std::span<const std::string> arguments) {
         Heap::Roots globals(heap_,[&] {
             for (const auto& [token,value] : literals_) heap_.trace(value);
+            for (const auto& [type,value] : empty_arrays_) heap_.trace(value);
             for (const auto& type : classes_) {
                 heap_.trace(type.failed);
                 for (const auto& [field,value] : type.fields) heap_.trace(value);

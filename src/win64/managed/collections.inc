@@ -147,6 +147,14 @@
             }
             return Value::i4(1);
         }
+        if (name == "CopyTo" && (args.size() == 2 || args.size() == 3 || args.size() == 5)) {
+            const bool range = args.size() == 5;
+            auto& target = require_array(args[range ? 2 : 1]);
+            array_copy(list,range ? nonnegative(args[1]) : 0,target,
+                       args.size() == 2 ? 0 : nonnegative(args[range ? 3 : 2]),
+                       range ? nonnegative(args[4]) : values.size());
+            return {};
+        }
         if (name == "ToArray" && args.size() == 1) {
             const auto result = sequence(values.size(),list.content);
             auto& array = object(result).elements;
@@ -157,13 +165,7 @@
         if (args.size() == 1 && (name == "Sort" || name == "Reverse" || name == "Clear")) {
             if (name == "Clear") values.clear();
             else if (name == "Reverse") std::ranges::reverse(values);
-            else {
-                if (!integer_type(list.content.kind)) fail("unsupported list default comparison");
-                const bool positive = is_unsigned(list.content.kind);
-                std::sort(values.begin(),values.end(),[&](Value a, Value b) {
-                    return positive ? a.bits < b.bits : a.integer() < b.integer();
-                });
-            }
+            else sort_numbers(values,list.content.kind);
             ++list.version;
             return {};
         }
