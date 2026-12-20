@@ -278,7 +278,9 @@ class Emitter : public IntegerCode {
         offset(aux, aux, bytes + extra);
         store(aux, cpu, reg(Rsp));
     }
+#include "win64/jit/status.inc"
     void update_flags(Op op, U bits, U left, U right, U value) {
+        if (inline_status(op,bits,left,right,value)) return;
         load(0,cpu,flags_at);
         imm(1,(static_cast<U>(op) << 8) | bits);
         mov(2,left);
