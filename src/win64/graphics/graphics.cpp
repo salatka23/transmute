@@ -436,6 +436,7 @@ struct Graphics::Impl {
     RegisterService register_service;
     Present present;
     std::unique_ptr<metal::Queue> queue;
+    std::array<metal::Image,2> null_textures;
     std::array<Va, KindCount> tables{};
     std::map<Va, Object> objects;
     GraphicsStats stats;
@@ -1558,24 +1559,43 @@ struct Graphics::Impl {
         }
     }
 
+    const metal::Image& null_texture(bool array) {
+        // Unbound DXBC ld returns four zeroes for all addresses. Bind a
+        // small, zero-filled backing store to keep Metal validation enabled.
+        auto& image = null_textures[array];
+        if (!image) {
+            const unsigned layers = array ? 2 : 1;
+            auto blank = queue->texture(1,1,metal::Format::Rgba8,false,1,layers);
+            const std::array<std::byte,4> zero{};
+            for (unsigned i = 0; i < layers; ++i) queue->upload(blank,zero,4,0,i);
+            image = std::move(blank);
+        }
+        return image;
+    }
+
     void draw(Object& ctx, Dword count, Dword first, bool indexed = false, std::int32_t base = 0,
               Dword instances = 1, Dword start_instance = 0,
               const metal::Vertices& indirect = {}, Dword indirect_offset = 0) {
         if (!count || !instances) return;
         auto& state = ctx.bindings;
         auto vp = state.viewport;
-        if (state.topology != 4 || !state.target || !state.vertex || !state.pixel || !state.layout)
+        if (state.topology != 4 || !state.target || !state.vertex || !state.pixel)
             throw std::runtime_error("D3D11.Draw needs a complete triangle-list pipeline");
         auto& target = get(state.target,View,ctx.device);
         auto& vs = get(state.vertex);
         auto& ps = get(state.pixel);
-        auto& layout = get(state.layout);
+        std::span<const metal::Attribute> attributes;
+        if (!vs.program.inputs.empty()) {
+            if (!state.layout) throw std::runtime_error("D3D11.Draw vertex shader requires an input layout");
+            const auto& layout = get(state.layout,Layout,ctx.device);
+            if (layout.program.inputs != vs.program.inputs)
+                throw std::runtime_error("D3D11.Draw vertex shader and input signature differ");
+            attributes = layout.attributes;
+        }
         if (!(vp.left >= 0 && vp.top >= 0 && vp.width > 0 && vp.height > 0 &&
               vp.left + vp.width <= target.desc.width && vp.top + vp.height <= target.desc.height &&
               vp.near_z >= 0 && vp.near_z <= vp.far_z && vp.far_z <= 1))
             throw std::runtime_error("D3D11.Draw unsupported viewport");
-        if (layout.program.inputs != vs.program.inputs)
-            throw std::runtime_error("D3D11.Draw vertex shader and input signature differ");
         for (const auto& input : ps.program.inputs) {
             if (std::ranges::find(vs.program.outputs, input) == vs.program.outputs.end())
                 throw std::runtime_error("D3D11.Draw unmatched shader varying");
@@ -1597,7 +1617,9 @@ struct Graphics::Impl {
         }
         resources.instance_count = instances;
         resources.first_instance = start_instance;
-        for (const auto& input : layout.attributes) {
+        resources.generated_ids = vs.program.generated_ids;
+        resources.loads = ps.program.loads;
+        for (const auto& input : attributes) {
             if (input.slot >= state.streams.size() || !state.streams[input.slot].buffer)
                 throw std::runtime_error("D3D11.Draw requires vertex stream " + std::to_string(input.slot));
             auto& dst = resources.streams[input.slot];
@@ -1642,8 +1664,12 @@ struct Graphics::Impl {
             resources.base_vertex = base;
         }
         for (unsigned i = 0; i < state.resources.size(); ++i) {
-            if (ps.program.textures & (1u << i)) {
-                if (!state.resources[i]) throw std::runtime_error("D3D11 unbound pixel texture t" + std::to_string(i));
+            const auto bit = 1u << i;
+            if ((ps.program.textures & bit) && !state.resources[i])
+                throw std::runtime_error("D3D11 unbound pixel texture t" + std::to_string(i));
+            if ((ps.program.loads & bit) && !state.resources[i]) {
+                resources.textures[i] = null_texture(ps.program.array_textures & bit);
+            } else if ((ps.program.textures | ps.program.loads) & bit) {
                 const auto& view = get(state.resources[i],ShaderView,ctx.device);
                 const auto& resource = get(view.resource,Texture,ctx.device);
                 if (!resource.maps.empty()) throw std::runtime_error("D3D11 mapped pixel texture t" + std::to_string(i));
@@ -1659,7 +1685,7 @@ struct Graphics::Impl {
         std::uint64_t samples{};
         auto* counter = covered && !ctx.active_queries.empty() ? &samples : nullptr;
         stats.metal_ns += queue->draw(target.texture, vs.shader, ps.shader,
-            layout.attributes, vp, first, count, resources, counter);
+            attributes, vp, first, count, resources, counter);
         for (auto id : ctx.active_queries) get(id).query_result += samples;
         ++stats.metal_commands;
         ++stats.metal_draws;

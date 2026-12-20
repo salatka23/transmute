@@ -86,6 +86,8 @@ struct DrawResources {
     Compare comparison{Compare::Less};
     bool depth_write{true};
     std::array<float, 4> blend_color{1,1,1,1};
+    bool generated_ids{};
+    unsigned loads{};
     std::array<Image, 8> textures{};
     std::array<Sampling, 8> samplers{};
     std::array<Vertices, 8> vertex_constants{}, pixel_constants{};

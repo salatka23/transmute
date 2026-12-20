@@ -442,8 +442,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                           std::span<const Attribute> attributes, const Viewport& viewport,
                           unsigned first, unsigned count, const DrawResources& resources,
                           std::uint64_t* passed_samples) {
-    if (!image || !image->render_target || !vertex || !pixel || !count ||
-        attributes.empty() || !resources.instance_count)
+    if (!image || !image->render_target || !vertex || !pixel || !count || !resources.instance_count)
         throw std::invalid_argument("incomplete Metal draw");
     @autoreleasepool {
         auto* inputs = [MTLVertexDescriptor vertexDescriptor];
@@ -547,7 +546,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             slot.bufferIndex = slots[attr.slot];
         }
         auto* desc = [[MTLRenderPipelineDescriptor alloc] init];
-        desc.vertexDescriptor = inputs;
+        if (!attributes.empty()) desc.vertexDescriptor = inputs;
         desc.vertexFunction = vertex->object;
         desc.fragmentFunction = pixel->object;
         desc.colorAttachments[0].pixelFormat = image->object.pixelFormat;
@@ -618,6 +617,31 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         [encoder setDepthClipMode:raster.depth_clip ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
         if (raster.scissor && !empty)
             [encoder setScissorRect:MTLScissorRect{raster.x, raster.y, raster.width, raster.height}];
+        if (resources.generated_ids) {
+            // D3D11 IDs are relative to the draw or raw index. Metal has
+            // already added vertexStart/baseVertex and baseInstance.
+            const std::uint32_t bases[] = {
+                resources.indices ? std::uint32_t(resources.base_vertex) : first,
+                rebase ? 0u : resources.first_instance
+            };
+            [encoder setVertexBytes:bases length:sizeof(bases) atIndex:0];
+        }
+        if (resources.loads) {
+            // A missing alpha channel defaults to 1, even for an
+            // out-of-range DXBC ld. Other missing channels default to 0.
+            std::uint32_t alpha{};
+            for (unsigned i = 0; i < resources.textures.size(); ++i) {
+                if (!(resources.loads & (1u << i))) continue;
+                switch (resources.textures[i]->format) {
+                case Format::R8: case Format::Rg8:
+                case Format::R16: case Format::Rg16:
+                case Format::R16F: case Format::Rg16F:
+                case Format::R32F: case Format::Rg32F: alpha |= 1u << i; break;
+                default: break;
+                }
+            }
+            [encoder setFragmentBytes:&alpha length:sizeof(alpha) atIndex:0];
+        }
         for (unsigned i = 0; i < resources.textures.size(); ++i) {
             if (const auto& constants = resources.vertex_constants[i])
                 [encoder setVertexBuffer:constants->object offset:0 atIndex:i+1];

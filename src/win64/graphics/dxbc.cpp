@@ -11,6 +11,7 @@ namespace {
 using Dword = std::uint32_t;
 using Bytes = std::span<const std::byte>;
 using Mask = std::bitset<8>;
+constexpr Dword position_id = 1, vertex_id = 6, instance_id = 8;
 struct Invalid {};
 void check(bool valid) { if (!valid) throw Invalid{}; }
 
@@ -72,7 +73,8 @@ std::vector<Semantic> signature(Bytes data, bool input) {
         check(entry.reg < registers.size() && !registers[entry.reg]);
         const auto mask = field(data, at + 20);
         entry.mask = mask & 15;
-        check(field(data, at + 12) == 3 && entry.mask && !(mask & 0xfffff0f0u));
+        const bool generated = input && (entry.system == vertex_id || entry.system == instance_id);
+        check(field(data, at + 12) == (generated ? 1u : 3u) && entry.mask && !(mask & 0xfffff0f0u));
         // ISGN records the always-read lanes. OSGN records the lanes
         // never written. This straight-line subset writes its entire output.
         const auto usage = mask >> 8;
@@ -101,17 +103,33 @@ struct Lowering {
     std::array<unsigned, 64> written{};
     unsigned temporaries{};
     std::string body;
-    bool vertex{}, global_flags{};
+    bool vertex{}, global_flags{}, stage_in{}, has_vertex_id{}, has_instance_id{};
+    std::array<unsigned,8> input_system{};
 
     void interface() {
         std::string in, out;
         bool position = false;
         for (const auto& sig : program.inputs) {
-            check(!sig.system);
             inputs.set(sig.reg);
             input_mask[sig.reg] = sig.mask;
+            input_system[sig.reg] = sig.system;
             const auto id = std::to_string(sig.reg);
-            in += "float4 v" + id + (vertex ? " [[attribute(" : " [[user(locn") + id + ")]];\n";
+            if (!sig.system) {
+                in += "float4 v" + id + (vertex ? " [[attribute(" : " [[user(locn") + id + ")]];\n";
+            } else if (vertex) {
+                check(!sig.index && sig.mask == 1);
+                if (sig.system == vertex_id) {
+                    check(!has_vertex_id && sig.name == "SV_VERTEXID");
+                    has_vertex_id = true;
+                } else {
+                    check(sig.system == instance_id && !has_instance_id && sig.name == "SV_INSTANCEID");
+                    has_instance_id = true;
+                }
+            } else {
+                check(sig.system == position_id && sig.name == "SV_POSITION" && !sig.index && !position);
+                position = true;
+                in += "float4 v" + id + " [[position]];\n";
+            }
         }
         for (const auto& sig : program.outputs) {
             outputs.set(sig.reg);
@@ -147,16 +165,52 @@ inline float4 tm_max(float4 a, float4 b) {
 inline float4 tm_sat(float4 x) {
     return tm_min(tm_max(tm_ftz(x),float4(0.0f)),float4(1.0f));
 }
+// Clamp before casting, because overflow and NaN conversions in Metal
+// need not agree with the SM4 saturating conversion rules.
+inline float4 tm_ftoi(float4 x) {
+    x = select(x,float4(0),isnan(x));
+    int4 i = int4(clamp(x,-2147483648.0f,2147483520.0f));
+    return as_type<float4>(select(i,int4(2147483647),x >= 2147483648.0f));
+}
+inline float4 tm_ftou(float4 x) {
+    x = select(x,float4(0),isnan(x));
+    uint4 i = uint4(clamp(x,0.0f,4294967040.0f));
+    return as_type<float4>(select(i,uint4(0xffffffffu),x >= 4294967296.0f));
+}
+inline float4 tm_load(texture2d<float> tex, uint4 p, uint alpha) {
+    if (p.w >= tex.get_num_mip_levels() || p.x >= tex.get_width(p.w) || p.y >= tex.get_height(p.w))
+        return float4(0,0,0,float(alpha));
+    return tex.read(p.xy,p.w);
+}
+inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
+    if (p.w >= tex.get_num_mip_levels() || p.x >= tex.get_width(p.w) ||
+        p.y >= tex.get_height(p.w) || p.z >= tex.get_array_size())
+        return float4(0,0,0,float(alpha));
+    return tex.read(p.xy,p.z,p.w);
+}
 )";
 
         if (!in.empty()) program.msl += "struct Inputs {\n" + in + "};\n";
         if (vertex) program.msl += "struct Outputs {\n" + out + "};\n";
         program.msl += vertex ? "vertex Outputs tm_vertex(" : "fragment float4 tm_pixel(";
-        if (!in.empty()) program.msl += "Inputs src [[stage_in]]";
+        stage_in = !in.empty();
+        if (stage_in) program.msl += "Inputs src [[stage_in]]";
     }
 
     void parameters() {
-        bool comma = inputs.any();
+        bool comma = stage_in;
+        auto parameter = [&](const char* declaration) {
+            if (comma) program.msl += ", ";
+            program.msl += declaration;
+            comma = true;
+        };
+        // Input assembly offsets affect Metal IDs. D3D11 generates IDs
+        // before adding the start/base offsets to vertex fetch addresses.
+        if (has_vertex_id) parameter("uint tm_vid [[vertex_id]]");
+        if (has_instance_id) parameter("uint tm_iid [[instance_id]]");
+        program.generated_ids = has_vertex_id || has_instance_id;
+        if (program.generated_ids) parameter("constant uint2& tm_base [[buffer(0)]]");
+        if (program.loads) parameter("constant uint& tm_implicit_alpha [[buffer(0)]]");
         for (unsigned i = 0; i < 8; ++i) {
             const auto slot = std::to_string(i);
             if (program.constants[i]) {
@@ -165,7 +219,7 @@ inline float4 tm_sat(float4 x) {
                 program.msl += "constant float4* cb" + slot + " [[buffer(" + std::to_string(i+1) + ")]]";
                 comma = true;
             }
-            if (program.textures & (1u << i)) {
+            if ((program.textures | program.loads) & (1u << i)) {
                 if (comma) program.msl += ", ";
                 program.msl += program.array_textures & (1u << i) ? "texture2d_array" : "texture2d";
                 program.msl += "<float> t" + slot + " [[texture(" + slot + ")]]";
@@ -221,14 +275,22 @@ inline float4 tm_sat(float4 x) {
             }
             return;
         }
-        const bool input = opcode == 95 || opcode == 98;
+        const bool input = opcode == 95 || opcode == 96 || opcode == 98 || opcode == 100;
         const auto token = words.read(), index = words.read();
         check((token & ~0xf0u) == (input ? 0x101002u : 0x102002u) && index < 8);
         const auto mask = (token >> 4) & 15;
         if (input) {
-            // dcl_input or dcl_input_ps linear.
-            check(vertex ? opcode == 95 && !controls : opcode == 98 && controls == 2);
-            check(inputs[index] && !declared_in[index] && mask == input_mask[index]);
+            check(inputs[index] && !declared_in[index] && mask && !(mask & ~input_mask[index]));
+            // A shader may consume only position.xy from the full
+            // rasterizer position. References still need declared lanes.
+            input_mask[index] = mask;
+            if (input_system[index]) {
+                // dcl_input_sgv or dcl_input_ps_siv linearNoPerspective.
+                check(vertex ? opcode == 96 && !controls : opcode == 100 && controls == 4);
+                check(words.read() == input_system[index]);
+            } else {
+                check(vertex ? opcode == 95 && !controls : opcode == 98 && controls == 2);
+            }
             declared_in.set(index);
         } else {
             check(!controls && outputs[index] && !declared_out[index] && mask == output_mask[index]);
@@ -258,10 +320,11 @@ inline float4 tm_sat(float4 x) {
         }
     };
 
-    Source source(Words& words, bool scalar = false) {
+    Source source(Words& words, bool scalar = false, bool allow_modifiers = true) {
         auto token = words.read();
         unsigned modifier = 0;
         if (token & 0x80000000u) {
+            check(allow_modifiers);
             token &= 0x7fffffffu;
             const auto extension = words.read();
             check((extension & ~0xc0u) == 1); // NEG, ABS, ABSNEG, no further extensions
@@ -299,7 +362,11 @@ inline float4 tm_sat(float4 x) {
             } else {
                 check(shape == 0x101000 && index < 8 && declared_in[index]);
                 valid = input_mask[index];
-                expr = "src.v" + std::to_string(index);
+                if (input_system[index] == vertex_id)
+                    expr = "as_type<float4>(uint4(tm_vid-tm_base.x))";
+                else if (input_system[index] == instance_id)
+                    expr = "as_type<float4>(uint4(tm_iid-tm_base.y))";
+                else expr = "src.v" + std::to_string(index);
             }
             if (select) {
                 const unsigned lane = (token >> 4) & 3;
@@ -340,7 +407,32 @@ inline float4 tm_sat(float4 x) {
         return view + ".sample(" + arguments + ")" + swizzle(shape);
     }
 
+    std::string load(Words& words) {
+        check(!vertex);
+        auto coords = source(words,false,false);
+        const auto shape = words.read(), texture = words.read();
+        check((shape & ~0xff0u) == 0x107006 && texture < 8 && resources[texture]);
+        const bool array = program.array_textures & (1u << texture);
+        program.loads |= 1u << texture;
+        const auto slot = std::to_string(texture);
+        // Post-swizzle address.w holds the mip level. Address.z holds
+        // the array slice only for a Texture2DArray.
+        return "tm_load(t" + slot + ",as_type<uint4>(" + coords.read(array ? 15 : 11) +
+               "),(tm_implicit_alpha>>" + slot + ")&1u)" + swizzle(shape);
+    }
+
     std::string arithmetic(Dword opcode, Words& words, unsigned mask) {
+        if (opcode == 1) { // and
+            const auto a = source(words,false,false).read(mask);
+            const auto b = source(words,false,false).read(mask);
+            return "as_type<float4>(as_type<uint4>(" + a + ") & as_type<uint4>(" + b + "))";
+        }
+        if (opcode == 27 || opcode == 28) // ftoi, ftou
+            return std::string(opcode == 27 ? "tm_ftoi(" : "tm_ftou(") + source(words).read(mask) + ")";
+        if (opcode == 43 || opcode == 86) // itof, utof
+            return std::string("float4(as_type<") + (opcode == 43 ? "int4>(" : "uint4>(") +
+                   source(words,false,false).read(mask) + "))";
+        if (opcode == 45) return load(words);
         if (opcode == 54) return source(words).read(mask); // mov
         if (opcode == 69 || opcode == 72) return sample(words, opcode == 72);
         const bool dot = opcode >= 15 && opcode <= 17;
@@ -366,8 +458,8 @@ inline float4 tm_sat(float4 x) {
     }
 
     void instruction(Dword opcode, Dword controls, Words& words) {
-        if ((opcode >= 88 && opcode <= 90) || opcode == 95 || opcode == 98 ||
-            opcode == 101 || opcode == 103 || opcode == 104 || opcode == 106)
+        if ((opcode >= 88 && opcode <= 90) || opcode == 95 || opcode == 96 || opcode == 98 ||
+            opcode == 100 || opcode == 101 || opcode == 103 || opcode == 104 || opcode == 106)
             return declaration(opcode, controls, words);
         check(!(controls & ~4u) && inputs == declared_in && outputs == declared_out);
         const auto dest = words.read(), index = words.read();
@@ -377,6 +469,7 @@ inline float4 tm_sat(float4 x) {
         if (temp) check(index < temporaries);
         else check((dest & ~0xf0u) == 0x102002 && index < 8 && !(mask & ~output_mask[index]));
 
+        if (opcode == 1 || opcode == 27 || opcode == 28 || opcode == 45) check(!controls);
         auto expression = arithmetic(opcode, words, mask);
         if (controls & 4) expression = "tm_sat(" + expression + ")";
         std::string target;
@@ -411,6 +504,9 @@ inline float4 tm_sat(float4 x) {
             if (op == 0x0100003e) { // ret
                 check(shader.data.empty() && assigned == output_mask && outputs.any());
                 parameters();
+                // Only user inputs are supplied by an IA layout. System values
+                // come directly from Metal's draw and rasterizer built-ins.
+                if (vertex) std::erase_if(program.inputs,[](const Semantic& s) { return s.system != 0; });
                 program.msl += body + "return dst;\n}\n";
                 return std::move(program);
             }
