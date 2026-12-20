@@ -148,6 +148,20 @@ void floating_point() {
     t.cpu.mxcsr = 0x1f80;
     t.run({0xf2,0x0f,0x2d,0xc2}); // cvtsd2si eax,xmm2
     require(t.cpu.gpr[Rax] == 2 && (t.cpu.mxcsr & 32), "nearest-even integer conversion");
+    t.cpu.mxcsr = 0x1f80;
+    t.put(2, Va{1}); // smallest binary64 subnormal
+    t.run({0xf2,0x0f,0x2c,0xc2});
+    require(t.cpu.gpr[Rax] == 0 && t.cpu.mxcsr == 0x1fa0,
+            "CVTTSD2SI only raises precision for a subnormal source");
+    t.cpu.mxcsr = 0x1fc0;
+    t.run({0xf2,0x0f,0x2d,0xc2});
+    require(t.cpu.gpr[Rax] == 0 && t.cpu.mxcsr == 0x1fc0, "CVTSD2SI DAZ");
+    t.cpu.mxcsr = 0x1f80;
+    t.put(2, 2147483647.75);
+    t.run({0xf2,0x0f,0x2d,0xc2});
+    require(t.cpu.gpr[Rax] == 0x80000000 && t.cpu.mxcsr == 0x1f81,
+            "CVTSD2SI invalid rounded integer must suppress precision");
+    t.put(2, 2.5);
     t.memory.write<unsigned>(data, 0x5f80);
     t.run({0x0f,0xae,0x11}); // ldmxcsr [rcx]
     const int mode = std::fegetround();

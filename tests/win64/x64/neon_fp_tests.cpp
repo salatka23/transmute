@@ -52,12 +52,15 @@ struct Pair {
         check(std::fegetround() == rounding && std::fetestexcept(FE_ALL_EXCEPT) == before,
               "host FP environment leaked");
         if (jit.counters().fallback || cpu.rip != other.rip || cpu.rflags != other.rflags ||
-            cpu.mxcsr != other.mxcsr || std::memcmp(cpu.xmm,other.xmm,sizeof(cpu.xmm)) ||
+            cpu.mxcsr != other.mxcsr || std::memcmp(cpu.gpr,other.gpr,sizeof(cpu.gpr)) ||
+            std::memcmp(cpu.xmm,other.xmm,sizeof(cpu.xmm)) ||
             std::memcmp(cpu.ymm_hi,other.ymm_hi,sizeof(cpu.ymm_hi))) {
             std::fprintf(stderr,"FP mismatch bytes");
             for (auto b : bytes) std::fprintf(stderr," %02x",b);
             std::fprintf(stderr," fallback=%llu MXCSR %#x/%#x\n",jit.counters().fallback,cpu.mxcsr,other.mxcsr);
             for (unsigned i = 0; i < 16; ++i) {
+                if (cpu.gpr[i] != other.gpr[i])
+                    std::fprintf(stderr,"GPR%u %#llx/%#llx\n",i,cpu.gpr[i],other.gpr[i]);
                 if (std::memcmp(cpu.xmm[i],other.xmm[i],16))
                     std::fprintf(stderr,"XMM%u low %#llx/%#llx\n",i,get<Va>(cpu,i),get<Va>(other,i));
             }
@@ -107,6 +110,59 @@ void known(Pair& p) {
     check(get<Va>(cpu,0) == 0xfff0000000000000 && cpu.mxcsr == 0x1f84, "negative infinity");
 }
 
+void conversions(Pair& p) {
+    // At 2^53 the two closest binary64 numbers to this odd integer are
+    // adjacent even integers. The lower magnitude has an even mantissa.
+    Cpu cpu;
+    const Bytes to_double{0xf2,0x48,0x0f,0x2a,0xc2}; // cvtsi2sd xmm0,rdx
+    cpu.gpr[Rdx] = -Va{9007199254740993};
+    cpu.xmm[0][15] = 0x67;
+    p.install(to_double);
+    p.compare(cpu,to_double);
+    check(get<double>(cpu,0) == -0x1p53 && cpu.mxcsr == 0x1fa0 && cpu.xmm[0][15] == 0x67,
+          "CVTSI2SD signed 64-bit, nearest-even and scalar merge");
+    cpu.mxcsr = 0x3f80;
+    p.compare(cpu,to_double);
+    check(get<double>(cpu,0) == -9007199254740994.0 && cpu.mxcsr == 0x3fa0, "CVTSI2SD round down");
+
+    const Bytes trunc{0xf2,0x48,0x0f,0x2c,0xc2}; // cvttsd2si rax,xmm2
+    p.install(trunc);
+    put(cpu,2,-3.75);
+    cpu.mxcsr = 0x3f80;
+    p.compare(cpu,trunc);
+    check(cpu.gpr[Rax] == -Va{3} && cpu.mxcsr == 0x3fa0, "CVTTSD2SI ignores MXCSR rounding");
+    put(cpu,2,Va{1});
+    cpu.mxcsr = 0x1f80;
+    p.compare(cpu,trunc);
+    check(!cpu.gpr[Rax] && cpu.mxcsr == 0x1fa0, "CVTTSD2SI subnormal precision only");
+    put(cpu,2,Va{0x7ff8000000000123});
+    cpu.mxcsr = 0x1f80;
+    p.compare(cpu,trunc);
+    check(cpu.gpr[Rax] == 0x8000000000000000 && cpu.mxcsr == 0x1f81, "CVTTSD2SI masked NaN");
+
+    const Bytes round{0xf2,0x0f,0x2d,0xc2}; // cvtsd2si eax,xmm2
+    p.install(round);
+    cpu.mxcsr = 0x1f80;
+    put(cpu,2,2147483647.75);
+    p.compare(cpu,round);
+    check(cpu.gpr[Rax] == 0x80000000 && cpu.mxcsr == 0x1f81, "CVTSD2SI rounding overflow");
+    cpu.mxcsr = 0x1f80;
+    put(cpu,2,2.5);
+    p.compare(cpu,round);
+    check(cpu.gpr[Rax] == 2 && cpu.mxcsr == 0x1fa0, "CVTSD2SI nearest even");
+
+    const Bytes quiet{0x66,0x0f,0x2e,0xc2}, signaling{0x66,0x0f,0x2f,0xc2};
+    p.install(quiet);
+    cpu.mxcsr = 0x1f80;
+    cpu.rflags = 0x8d7;
+    put(cpu,2,Va{0x7ff8000000000123});
+    p.compare(cpu,quiet);
+    check(cpu.rflags == 0x47 && cpu.mxcsr == 0x1f80, "UCOMISD quiet unordered flags");
+    p.install(signaling);
+    p.compare(cpu,signaling);
+    check(cpu.rflags == 0x47 && cpu.mxcsr == 0x1f81, "COMISD unordered invalid");
+}
+
 void fault(Pair& p) {
     // Preceding arithmetic must retire, faulting DIVSD must not commit, and
     // a later XOR must not erase the old flags during dead-flag elimination.
@@ -124,6 +180,23 @@ void fault(Pair& p) {
     check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rax] == 0x80000000 &&
           get<double>(cpu,0) == 1 && cpu.mxcsr == 0x1d84 && p.jit.counters().jit_instructions == before + 1,
           "imprecise unmasked SIMD divide exception");
+
+    // Under an unmasked invalid exception neither the indefinite result
+    // nor the following XOR may overwrite architectural state.
+    p.install({0x83,0xc3,1,0xf2,0x0f,0x2d,0xc2,0x31,0xc0});
+    cpu.rip = code;
+    cpu.gpr[Rax] = 0x1122334455667788;
+    cpu.gpr[Rbx] = 0x7fffffff;
+    put(cpu,2,Va{0x7ff8000000000001});
+    cpu.mxcsr = 0x1f00;
+    caught = false;
+    const auto retired = p.jit.counters().jit_instructions;
+    try { p.jit.step(cpu,3); }
+    catch (const CpuFault& e) { caught = e.code == 0xc0000090 && e.address == code + 3; }
+    check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+          cpu.gpr[Rax] == 0x1122334455667788 && cpu.mxcsr == 0x1f01 &&
+          p.jit.counters().jit_instructions == retired + 1, "imprecise unmasked SIMD conversion");
+
 }
 
 void randomized(Pair& p) {
@@ -141,6 +214,25 @@ void randomized(Pair& p) {
         forms.push_back({0xc5,0xeb,op,0xd9});
         forms.push_back({0xf3,0x0f,op,0x01}); // scalar memory operand
     }
+    for (std::uint8_t op : {0x2a,0x2c,0x2d}) {
+        for (std::uint8_t prefix : {0xf2,0xf3}) {
+            forms.push_back({prefix,0x0f,op,0xc2});
+            forms.push_back({prefix,0x48,0x0f,op,0xc2});
+            forms.push_back({prefix,0x0f,op,0x01});
+            forms.push_back({prefix,0x48,0x0f,op,0x01});
+            const auto code = static_cast<std::uint8_t>((op == 0x2a ? 0xe8 : 0xf8) | (prefix == 0xf2 ? 3 : 2));
+            forms.push_back({0xc5,code,op,0xd9});
+            forms.push_back({0xc4,0xe1,code,op,0xda});
+        }
+    }
+    for (std::uint8_t op : {0x2e,0x2f}) {
+        forms.push_back({0x0f,op,0xc1});
+        forms.push_back({0x66,0x0f,op,0xc1});
+        forms.push_back({0x0f,op,0x01});
+        forms.push_back({0x66,0x0f,op,0x01});
+        forms.push_back({0xc5,0xf8,op,0xd9});
+        forms.push_back({0xc5,0xf9,op,0xd9});
+    }
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
         p.install(bytes);
@@ -151,7 +243,8 @@ void randomized(Pair& p) {
             cpu.mxcsr = 0x1f80 | ((iteration & 3) << 13) | ((iteration & 4) << 4) | ((iteration & 8) << 12);
             cpu.rflags |= random() & 0x8d5;
             cpu.gpr[Rcx] = data + 3;
-            p.memory.write<unsigned>(data + 3,random());
+            cpu.gpr[Rdx] = random();
+            p.memory.write<Va>(data + 3,random());
             p.compare(cpu,bytes);
         }
     }
@@ -169,6 +262,7 @@ int main() try {
     std::fesetround(FE_DOWNWARD);
     std::feraiseexcept(FE_OVERFLOW);
     known(pair);
+    conversions(pair);
     randomized(pair);
     fault(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON FP JIT");

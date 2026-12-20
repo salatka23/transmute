@@ -290,10 +290,12 @@ public:
     }
     void signal(unsigned bits) { exceptions_ |= bits; }
 
-    template<class T> T input(T value) {
+    // FP-to-integer conversions honor DAZ but only report invalid and
+    // precision. Arithmetic and compares can also signal denormal input.
+    template<class T> T input(T value, bool signal_denormal = true) {
         if (std::fpclassify(value) == FP_SUBNORMAL) {
             if (mxcsr_ & 64) return std::copysign(T{0}, value); // DAZ
-            signal(2);
+            if (signal_denormal) signal(2);
         }
         return value;
     }
@@ -413,7 +415,7 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
         cpu.rflags = (cpu.rflags & ~Word{0x8d5}) | flags;
         return {};
     } else if (op == 0x2c || op == 0x2d) {
-        out.put<Word>(to_integer(fp,fp.input(b.get<T>()),d.dst.width,op == 0x2c));
+        out.put<Word>(to_integer(fp,fp.input(b.get<T>(),false),d.dst.width,op == 0x2c));
     } else if (op == 0x2a) {
         out = a;
         const std::int64_t integer = d.src.width == 64 ? b.get<std::int64_t>() : b.get<std::int32_t>();
@@ -433,7 +435,7 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
                 out.put<T>(static_cast<T>(b.get<std::int32_t>(i)), i);
             } else {
                 const bool truncate = d.variant == 0xf35b || d.variant == 0x66e6;
-                out.put<unsigned>(to_integer(fp,fp.input(b.get<T>(i)),32,truncate), i);
+                out.put<unsigned>(to_integer(fp,fp.input(b.get<T>(i),false),32,truncate), i);
             }
         }
     } else {

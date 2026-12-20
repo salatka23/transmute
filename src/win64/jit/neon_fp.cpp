@@ -17,19 +17,27 @@ using Code = a64::Code;
 // generated NEON result. It never evaluates a floating-point operation.
 enum Format : U {
     scalar = 1u << 12, binary64 = 1u << 13, ymm = 1u << 14, vex = 1u << 15,
-    memory_operand = 1u << 16, square_root = 1u << 17
+    memory_operand = 1u << 16, square_root = 1u << 17,
+    from_integer = 1u << 18, to_integer = 1u << 19, integer64 = 1u << 20,
+    compare = 1u << 21
 };
 
 U descriptor(const Decoded& d) {
     const auto p = d.variant >> 8;
-    const unsigned lhs = d.vex ? d.vvvv : d.dst.reg;
+    const auto op = d.variant & 255;
+    const bool cmp = op == 0x2e || op == 0x2f;
+    const unsigned lhs = d.vex && !cmp ? d.vvvv : d.dst.reg;
     U tag = d.dst.reg | (lhs << 4) | (d.src.reg << 8);
     if (p == 0xf2 || p == 0xf3) tag |= scalar;
     if (p == 0xf2 || p == 0x66) tag |= binary64;
     if (d.vector_bits == 256) tag |= ymm;
     if (d.vex) tag |= vex;
     if (d.src.kind == Kind::Mem) tag |= memory_operand;
-    if ((d.variant & 255) == 0x51) tag |= square_root;
+    if (op == 0x51) tag |= square_root;
+    if (op == 0x2a) tag |= from_integer;
+    if (op == 0x2c || op == 0x2d) tag |= to_integer;
+    if (d.rex_w) tag |= integer64;
+    if (cmp) tag |= compare | scalar;
     return tag;
 }
 
@@ -52,6 +60,11 @@ U fp_word(const Decoded& d, U tag) {
     const bool one = tag & scalar;
     U op;
     switch (d.variant & 255) {
+    case 0x2a: op = 0x1e220122 | (tag & integer64 ? 1u << 31 : 0); break; // SCVTF s2,w9
+    case 0x2c: case 0x2d:
+        op = 0x1e380029 | (tag & integer64 ? 1u << 31 : 0); break; // FCVTZS w9,s1
+    case 0x2e: op = 0x1e212000; break; // FCMP s0,s1
+    case 0x2f: op = 0x1e212010; break; // FCMPE s0,s1
     case 0x51: op = one ? 0x1e21c022 : 0x6ea1f820; break; // FSQRT
     case 0x58: op = one ? 0x1e212802 : 0x4e21d400; break; // FADD
     case 0x59: op = one ? 0x1e210802 : 0x6e21dc00; break; // FMUL
@@ -86,6 +99,7 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
         const T x = tag & square_root ? 0 : bits<T>(src(first));
         const T y = bits<T>(tag & memory_operand ? f->vector_scratch + i : src(second));
         if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) raised |= 2;
+        if (tag & compare) continue; // The generated result contains NZCV.
         T value = bits<T>(result + i);
         if (nan(value)) {
             value = nan(x) ? x | quiet : nan(y) ? y | quiet : sign | exponent | quiet;
@@ -104,6 +118,8 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
 bool neon_fp(const Decoded& d) {
     if (d.simd_map != 1) return false;
     switch (d.variant & 255) {
+    case 0x2a: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+        return d.vector_bits == 128;
     case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5e:
         return d.vector_bits == 128 || (d.variant >> 8) < 0xf2;
     default: return false;
@@ -127,7 +143,18 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     a.emit(0xd51b443f); // MSR FPSR,xzr
     a.extract(14,13,1,6);
     for (U half = 0; half < d.vector_bits / 128u; ++half) {
-        if (!(tag & square_root)) a.mem(0x3dc00000,0,cpu,vector_at(first,half),16);
+        if (tag & from_integer) {
+            const bool memory = tag & memory_operand;
+            const U source = memory ? frame : cpu;
+            const U offset = memory ? offsetof(Frame,vector_scratch) : offsetof(Cpu,gpr) + 8*d.src.reg;
+            if (tag & integer64) a.load(9,source,offset);
+            else a.mem(0xb9400000,9,source,offset,4);
+            a.emit(word);
+            a.mem(0x3d800000,2,31,0,16);
+            continue;
+        }
+        const bool binary = !(tag & (square_root | to_integer));
+        if (binary) a.mem(0x3dc00000,0,cpu,vector_at(first,half),16);
         if (d.src.kind == Kind::Mem) {
             const unsigned offset = offsetof(Frame,vector_scratch) + 16 * half;
             if (tag & scalar) {
@@ -137,11 +164,16 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         } else a.mem(0x3dc00000,1,cpu,vector_at(d.src.reg,half),16);
         const auto skip = a.mark();
         a.emit(0xb400000e); // CBZ x14,skip
-        if (!(tag & square_root)) denormals_are_zero(a,tag & binary64,0);
+        if (binary) denormals_are_zero(a,tag & binary64,0);
         denormals_are_zero(a,tag & binary64,1);
         a.fix19(skip,a.mark());
+        // FCVTZS truncates regardless of FPCR. CVT (without the second
+        // T) must first round under MXCSR and record precision via FRINTX.
+        if ((d.variant & 255) == 0x2d) a.emit(tag & binary64 ? 0x1e674021 : 0x1e274021);
         a.emit(word);
-        a.mem(0x3d800000,tag & scalar ? 2 : 0,31,16 * half,16);
+        if (tag & compare) a.emit(0xd53b4209); // MRS x9,NZCV
+        if (tag & (to_integer | compare)) a.store(9,31,0);
+        else a.mem(0x3d800000,tag & scalar ? 2 : 0,31,16 * half,16);
     }
     a.emit(0xd53b4423); // MRS x3,FPSR
     a.emit(0xd51b440a); // MSR FPCR,x10
@@ -159,7 +191,12 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
     // ARM IOC,DZC,OFC,UFC,IXC map to x86 IE,ZE,OE,UE,PE. x86 DE has
     // no direct equivalent when the hardware FPCR.FZ control is clear.
     unsigned raised = (fpsr & 1) | ((fpsr & 0x1e) << 1);
-    raised |= tag & binary64 ? normalize<Va>(f,cpu,tag,result) : normalize<U>(f,cpu,tag,result);
+    if (!(tag & (from_integer | to_integer))) {
+        raised |= tag & binary64 ? normalize<Va>(f,cpu,tag,result) : normalize<U>(f,cpu,tag,result);
+    }
+    // A rounded out-of-range conversion raises only invalid, even if the
+    // intermediate FRINTX also raised precision.
+    if ((tag & to_integer) && (raised & 1)) raised = 1;
     cpu->mxcsr |= raised;
     if (const auto trap = raised & ~(cpu->mxcsr >> 7)) {
         constexpr unsigned codes[]{0xc0000090,0xc000008d,0xc000008e,0xc0000091,0xc0000093,0xc000008f};
@@ -172,6 +209,18 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
         return;
     }
     const auto dest = tag & 15;
+    if (tag & to_integer) {
+        // ARM saturates unrepresentable integers, while x64 writes its
+        // signed indefinite value. W9 has already zero-extended a dword.
+        cpu->gpr[dest] = raised & 1 ? Va{1} << (tag & integer64 ? 63 : 31) : bits<Va>(result);
+        return;
+    }
+    if (tag & compare) {
+        const auto nzcv = bits<Va>(result) >> 28;
+        const Va flags = nzcv & 1 ? 0x45 : nzcv & 4 ? 0x40 : nzcv & 8 ? 1 : 0;
+        cpu->rflags = (cpu->rflags & ~Va{0x8d5}) | flags;
+        return;
+    }
     if (tag & scalar) {
         const unsigned n = tag & binary64 ? 8 : 4;
         std::memcpy(result + n,cpu->xmm[(tag >> 4) & 15] + n,16 - n);
