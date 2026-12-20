@@ -2,7 +2,16 @@
 
 #include "win64/loader/pe.hpp"
 
+#include <optional>
+
 namespace transmute::win64::managed {
+
+// A sibling CLI DLL pinned by the guest loader for this process.
+struct AssemblyImage {
+    Va base{};
+    std::uint32_t size{};
+    PeDirectory cli{};
+};
 
 // The CLI interpreter never holds host library or function pointers for
 // guest imports. Runtime lookup and the Win64 call boundary remain shared
@@ -11,6 +20,7 @@ struct Host {
     std::function<void(std::string_view)> write;
     std::function<Va(std::string_view dll, std::string_view symbol, std::span<const Va>)> invoke;
     std::function<void(Va)> progress{}; // cumulative IL count for cancellation and shared budgets
+    std::function<std::optional<AssemblyImage>(std::string_view simple_name)> assembly{};
 };
 
 struct Result {

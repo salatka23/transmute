@@ -1,0 +1,14 @@
+[
+  {"args": ["0"], "exit": 20, "stdout": "10,10,0\n"},
+  {"args": ["1"], "exit": 22, "stdout": "11,11,0\n"},
+  {"args": ["2"], "exit": 24, "stdout": "12,12,0\n"},
+  {"args": ["3"], "exit": 26, "stdout": "13,13,0\n"},
+  {"args": ["4"], "exit": 28, "stdout": "14,14,0\n"},
+  {"args": ["5"], "exit": 30, "stdout": "15,15,0\n"},
+  {"args": ["6"], "exit": 32, "stdout": "16,16,0\n"},
+  {"args": ["7"], "exit": 114, "stdout": "57,57,0\n"},
+  {"args": ["8"], "exit": 59, "stdout": "93,93,1\n"},
+  {"args": ["9"], "exit": 38, "stdout": "19,19,0\n"},
+  {"args": ["10"], "exit": 40, "stdout": "20,20,0\n"},
+  {"args": ["11"], "exit": 22, "stdout": "11,11,0\n"}
+]

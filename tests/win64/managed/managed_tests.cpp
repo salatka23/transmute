@@ -170,7 +170,12 @@ int main(int argc, char** argv) try {
     check(!f.progress.empty() && f.progress.back() == 1024,"managed loop cancellation checkpoint");
     f.rejects("array length","-1");
     f.rejects("array length","2147483647");
-    f.rejects("integer format","12x");
+    f.rejects("unhandled System.FormatException","12x");
+    f.rejects("unhandled System.OverflowException","2147483648");
+    f.rejects("unhandled System.OverflowException","-922337203685477580812345");
+    f.rejects("unhandled System.FormatException","922337203685477580812345x");
+    // A throwing .cctor replaces its exception at the initializer boundary.
+    f.corrupt(f.base+metadata.cell(6,9,0)+1,std::uint16_t{0x7a14},"System.TypeInitializationException");
     check(!f.native_calls,"invalid input reached host callback");
     f.permit_native = true;
     Va instructions{}, methods{}, allocations{};
@@ -195,7 +200,7 @@ int main(int argc, char** argv) try {
         allocations += result.allocations;
     }
     check(f.native_calls == 14,"native callback count");
-    std::printf("managed cases=14 rejected=44 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+    std::printf("managed cases=14 rejected=48 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
                 instructions,methods,f.native_calls,allocations,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;

@@ -225,7 +225,8 @@ std::string narrow(std::u16string_view text) {
 
 struct Item {
     enum Tag { Text, Sequence, Instance, Box, Exception } tag;
-    std::string exception_type;
+    std::string exception_type; // first framework base for user-defined exceptions
+    Value inner = Value::ref();
     Token type{};
     Type content{}; // actual element or boxed type, including type arguments
     std::u16string text;
@@ -286,6 +287,7 @@ class Machine {
         std::vector<Type> arguments;
         std::map<Token,Value> fields;
         bool initialized;
+        Value failed = Value::ref();
     };
     std::deque<ClosedType> classes_;
     std::map<std::pair<Token,std::vector<Type>>,Word> class_ids_;
@@ -297,7 +299,18 @@ class Machine {
         std::function<bool(const Clause&,Value)> filter;
     };
     std::map<Word,Frame> frames_;
-    Word next_frame_{}, filter_floor_{};
+    Word next_frame_{}, search_floor_{};
+    // Filters and class initializers have a bounded first pass. Their
+    // callers must not catch the transient exception before the filter
+    // rejects it or the initializer wraps it.
+    struct SearchScope {
+        Machine& machine;
+        Word previous;
+        explicit SearchScope(Machine& m) : machine(m), previous(m.search_floor_) {
+            m.search_floor_ = m.next_frame_;
+        }
+        ~SearchScope() { machine.search_floor_ = previous; }
+    };
     Va frame_slots_{};
     static constexpr Va heap_limit = 64u << 20;
     Va used_{};
@@ -381,6 +394,7 @@ class Machine {
     // Each closed type has its own static data and initialization state.
     void initialize(Word id, bool field, unsigned depth) {
         auto& type = classes_.at(id-1);
+        if (type.failed.bits) throw Signal{type.failed,{},{}};
         if (type.initialized) return;
         if (!field && (metadata_.cell(2,type.definition & 0xffffff,0) & 0x100000)) return;
         type.initialized = true;
@@ -388,7 +402,14 @@ class Machine {
             const auto& init = metadata_.method(token);
             if (init.signature.instance || !init.signature.args.empty() || init.signature.result.kind != Void ||
                 !init.dll.empty()) fail("invalid type initializer");
-            call(init,{},depth+1,0,Context{{},type.arguments});
+            try {
+                SearchScope scope(*this);
+                call(init,{},depth+1,0,Context{{},type.arguments});
+            } catch (const Raised& cause) {
+                type.failed = exception("System.TypeInitializationException",metadata_.type_name(type.definition));
+                object(type.failed).inner = cause.object;
+                throw Signal{type.failed,{},{}};
+            }
         }
     }
     Value field_address(Token token, bool shared, Value ref, unsigned depth, const Context& context) {
@@ -451,7 +472,7 @@ class Machine {
                    metadata_.assignable(item.content.token,element.token);
         }
         if (expected.kind == Class) {
-            if (item.tag == Item::Exception) {
+            if (!item.exception_type.empty() && (expected.token >> 24) == 1) {
                 const auto type = metadata_.type_name(expected.token);
                 for (std::string_view name = item.exception_type; !name.empty(); name = exception_base(name))
                     if (name == type) return true;
@@ -484,8 +505,11 @@ class Machine {
 
     // NumberStyles.Integer in the guest's invariant culture. Parse the
     // magnitude first to keep the negative endpoint representable.
-    std::optional<Value> parse_integer(Byte kind, Value input) {
-        if (input.kind == Kind::Ref && !input.bits) return {};
+    std::optional<Value> parse_integer(Byte kind, Value input, bool strict = false) {
+        if (input.kind == Kind::Ref && !input.bits) {
+            if (strict) fault("System.ArgumentNullException","integer input is null");
+            return {};
+        }
         const auto bytes = narrow(object(input,Item::Text).text);
         std::string_view s = bytes;
         const auto space = [](char c) { return c == ' ' || (c >= 9 && c <= 13); };
@@ -495,11 +519,16 @@ class Machine {
         if (negative || (!s.empty() && s.front() == '+')) s.remove_prefix(1);
         Va magnitude{};
         const auto parsed = std::from_chars(s.begin(),s.end(),magnitude);
-        if (parsed.ec != std::errc{} || parsed.ptr != s.end()) return {};
+        if (parsed.ec == std::errc::invalid_argument || parsed.ptr != s.end()) {
+            if (strict) fault("System.FormatException","integer format");
+            return {};
+        }
         const auto mask = UINT64_MAX >> (64-integer_bits(kind));
-        if (is_unsigned(kind)) {
-            if (magnitude > mask || (negative && magnitude)) return {};
-        } else if (magnitude > (mask >> 1) + negative) return {};
+        const auto limit = is_unsigned(kind) ? (negative ? 0 : mask) : (mask >> 1) + negative;
+        if (parsed.ec == std::errc::result_out_of_range || magnitude > limit) {
+            if (strict) fault("System.OverflowException","integer overflow");
+            return {};
+        }
         return convert({negative ? 0-magnitude : magnitude,Kind::Long},kind);
     }
 
@@ -632,12 +661,27 @@ class Machine {
         const auto& name = m.name;
         const auto kind = primitive(type);
         if (!exception_base(type).empty() && m.signature.instance && !args.empty()) {
-            auto& error = object(args[0],Item::Exception);
-            if (name == ".ctor" && args.size() <= 2) {
-                if (args.size() == 2 && args[1].bits) error.text = object(args[1],Item::Text).text;
+            auto& error = object(args[0]);
+            if (name == ".ctor" && args.size() <= 3) {
+                if (error.tag == Item::Instance &&
+                    metadata_.assignable(classes_.at(error.type-1).definition,m.owner)) {
+                    error.exception_type = type;
+                } else if (error.tag != Item::Exception) fail("invalid exception constructor target");
+                if (args.size() >= 2 && args[1].bits) {
+                    const auto& message = object(args[1],Item::Text).text;
+                    charge(message.size()*sizeof(char16_t));
+                    error.text = message;
+                }
+                if (args.size() == 3) {
+                    if (args[2].kind != Kind::Ref ||
+                        (args[2].bits && object(args[2]).exception_type.empty())) fail("invalid inner exception");
+                    error.inner = args[2];
+                }
                 return {};
             }
+            if (error.exception_type.empty()) fail("invalid exception receiver");
             if (name == "get_Message" && args.size() == 1) return text(error.text);
+            if (name == "get_InnerException" && args.size() == 1) return error.inner;
         }
         if (type == "System.Runtime.CompilerServices.RuntimeHelpers" && name == "InitializeArray" && args.size() == 2) {
             initialize_array(args[0],args[1]);
@@ -654,11 +698,7 @@ class Machine {
             return {};
         }
         if (integer_type(kind) && !m.signature.instance) {
-            if (name == "Parse" && args.size() == 1) {
-                const auto parsed = parse_integer(kind,args[0]);
-                if (!parsed) fault("System.FormatException","integer format or overflow");
-                return *parsed;
-            }
+            if (name == "Parse" && args.size() == 1) return *parse_integer(kind,args[0],true);
             if (name == "TryParse" && args.size() == 2 && m.signature.args[1].kind == ByRef &&
                 m.signature.args[1].element == kind) {
                 const auto parsed = parse_integer(kind,args[0]);
@@ -790,22 +830,20 @@ class Machine {
         // running a single cleanup. A filter sees its original locals and
         // a separate evaluation stack. A throw escaping it means no match.
         Raised event{object,method,offset};
-        for (auto it = frames_.rbegin(); it != frames_.rend() && it->first > filter_floor_; ++it) {
+        for (auto it = frames_.rbegin(); it != frames_.rend() && it->first > search_floor_; ++it) {
             auto& frame = it->second;
             for (const auto& c : frame.method->clauses) {
                 if (!c.protects(frame.ip)) continue;
                 if (c.kind == Clause::Catch) {
                     if (!matches(object,resolve_type(c.value,{}))) continue;
                 } else if (c.kind == Clause::Filter) {
-                    const auto previous = filter_floor_;
-                    filter_floor_ = next_frame_;
+                    SearchScope scope(*this);
                     bool match{};
                     try {
                         match = frame.filter(c,object);
                     } catch (const Signal&) {
                     } catch (const Raised&) {
                     }
-                    filter_floor_ = previous;
                     if (!match) continue;
                 } else continue;
                 event.target_frame = it->first;
@@ -1018,7 +1056,7 @@ class Machine {
                         (actual.front().kind == Kind::Ref && object(actual.front()).tag == Item::Instance))) {
                         const auto id = object(actual.front(),Item::Instance).type;
                         const auto& receiver = classes_.at(id-1);
-                        if (!metadata_.assignable(receiver.definition,target.owner) ||
+                        if (!matches(actual.front(),{Class,0,target.owner}) ||
                             (target.owner == receiver.definition && next.owner != receiver.arguments))
                             fail("virtual receiver type mismatch");
                         const auto slot = metadata_.virtual_target(target,receiver.definition);
@@ -1088,7 +1126,7 @@ class Machine {
                     const auto value = pop();
                     if (value.kind != Kind::Ref) fail("throw requires an object");
                     if (!value.bits) fault("System.NullReferenceException","throw null");
-                    if (object(value).tag != Item::Exception) fail("throw requires a managed exception");
+                    if (object(value).exception_type.empty()) fail("throw requires a managed exception");
                     throw Signal{value,{},{}};
                 }
                 case 0xfe1a: {
@@ -1228,13 +1266,22 @@ public:
                 object(ref).elements[i] = text(widen(arguments[i]));
             args.push_back(ref);
         }
+        auto unhandled = [&](const Raised& event) {
+            const auto& item = object(event.object);
+            const auto name = item.tag == Item::Instance ? metadata_.type_name(classes_.at(item.type-1).definition)
+                                                         : item.exception_type;
+            return std::runtime_error("managed method 0x" + hex(event.method) + " IL_" + hex(event.offset,4) +
+                                      ": unhandled " + name + ": " + narrow(item.text));
+        };
         Value returned;
         try {
             returned = call(entry,std::move(args),0);
         } catch (const Raised& event) {
-            const auto& item = object(event.object,Item::Exception);
-            throw std::runtime_error("managed method 0x" + hex(event.method) + " IL_" + hex(event.offset,4) +
-                                     ": unhandled " + item.exception_type + ": " + narrow(item.text));
+            throw unhandled(event);
+        } catch (const Signal& signal) {
+            // Main's type initializer can fail before the entry frame exists.
+            const auto ref = signal.object.bits ? signal.object : exception(signal.type,signal.message);
+            throw unhandled({ref,entry.token,0});
         }
         if (sig.result.kind != Void && returned.kind != Kind::Int) fail("invalid Main result");
         result_.exit_code = static_cast<Word>(returned.bits);
