@@ -6,6 +6,7 @@
 #include "win64/gui/font.hpp"
 #include "win64/gui/menus.hpp"
 #include "win64/gui/bitmaps.hpp"
+#include "win64/gui/controls.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -183,6 +184,9 @@ struct Window {
     std::unique_ptr<offscreen::Surface> surface;
     std::optional<Edit> edit;
     std::optional<StatusBar> status;
+    std::optional<controls::Tabs> tabs;
+    std::optional<controls::Toolbar> toolbar;
+    bool builtin() const { return edit || status || tabs || toolbar; }
     Region dirty;
     bool erase{}, destroying{};
 
@@ -232,7 +236,7 @@ struct Gui::Impl {
     Menus menus;
     gdi::Bitmaps bitmaps;
     Word next_atom = 0xc000;
-    Va next_handle = 0x50000, focus{};
+    Va next_handle = 0x50000, focus{}, capture{};
     std::map<Word, Class> classes;
     std::map<Va, Hwnd> windows;
     std::vector<Va> order;
@@ -256,7 +260,8 @@ struct Gui::Impl {
     bool have_app{};
 
     explicit Impl(ResourceApi* resources)
-        : menus(resources), bitmaps(resources, [this] { return handle(); }) {
+        : menus(resources), bitmaps(resources, [this] { return handle(); },
+                                    [this](Va id) { return selected(id); }) {
         for (auto index : {10, 11, 12, 13, 14, 16, 17}) {
             gdi::Font font;
             if (index == 10 || index == 11 || index == 16) {
@@ -552,6 +557,22 @@ struct Gui::Impl {
 
     Va system_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         if (win->edit) return edit_message(c, win, id, first, second);
+        if (win->tabs || win->toolbar) {
+            if (id == paint) {
+                if (win->tabs) win->tabs->draw(*win->surface, win->area, bitmaps);
+                else win->toolbar->draw(*win->surface, win->area, bitmaps);
+                win->dirty.clear();
+                win->erase = false;
+                ++stats.paints;
+                return 0;
+            }
+            auto result = win->tabs ? win->tabs->message(c, id, first, second)
+                                    : win->toolbar->message(c, id, first, second);
+            if (result) {
+                win->invalidate(win->area, false);
+                return *result;
+            }
+        }
         if (win->status) {
             if (id == paint) {
                 win->status->draw(*win->surface, win->area);
@@ -567,6 +588,15 @@ struct Gui::Impl {
             }
         }
         return default_proc(c, win, id, first, second);
+    }
+
+    Va set_capture(Call& c, Va hwnd) {
+        auto next = window(hwnd);
+        if (hwnd && (!next || next->destroying)) return fail(c, 1400);
+        auto old = std::exchange(capture, hwnd);
+        if (old != hwnd)
+            if (auto prior = window(old)) send(c, prior, 0x215, 0, hwnd); // WM_CAPTURECHANGED
+        return old;
     }
 
     Va set_focus(Call& c, Va hwnd) {
@@ -751,7 +781,7 @@ struct Gui::Impl {
                 std::array<Va, 6>{win->hwnd, id, first, second, handler.key, handler.data});
         }
         active = {};
-        if (win->proc == control_proc && (win->edit || win->status))
+        if (win->proc == control_proc && win->builtin())
             return system_control(c, win, id, first, second);
         return c.callback(win->proc, std::array<Va, 4>{win->hwnd, id, first, second});
     }
@@ -765,6 +795,7 @@ struct Gui::Impl {
         if (win->destroying) return;
         win->destroying = true;
         if (focus == win->hwnd) set_focus(c, 0);
+        if (capture == win->hwnd) set_capture(c, 0);
         if (!nonclient_only) send(c, win, destroy);
         std::vector<Hwnd> children;
         for (const auto& [id, child] : windows)
@@ -786,6 +817,10 @@ struct Gui::Impl {
             if (c.arg(1) == 0x81 || name == u"edit") builtin = {0x81, u"Edit", {}};
             if ((common_controls & 4) && name == u"msctls_statusbar32")
                 builtin = {0x90, u"msctls_statusbar32", {}};
+            if ((common_controls & 4) && name == u"toolbarwindow32")
+                builtin = {0x91, u"ToolbarWindow32", {}};
+            if ((common_controls & 8) && name == u"systabcontrol32")
+                builtin = {0x92, u"SysTabControl32", {}};
             if (builtin.atom) {
                 builtin.data.proc = control_proc;
                 cls = &builtin;
@@ -816,6 +851,8 @@ struct Gui::Impl {
         win->parent = info.parent;
         if (info.title > 0xffff) win->title = c.wide(info.title);
         if (cls == &builtin && cls->atom == 0x90) win->status.emplace();
+        if (cls == &builtin && cls->atom == 0x91) win->toolbar.emplace().style = info.style;
+        if (cls == &builtin && cls->atom == 0x92) win->tabs.emplace();
         if (cls == &builtin && cls->atom == 0x81) {
             auto& edit = win->edit.emplace();
             edit.multiline = info.style & 4;
@@ -1103,7 +1140,7 @@ struct Gui::Impl {
             ++stats.messages;
             if (c.arg(0) == control_proc) {
                 auto win = window(c.arg(1));
-                if (!win || (!win->edit && !win->status)) return fail(c, 1400);
+                if (!win || !win->builtin()) return fail(c, 1400);
                 return system_control(c, win, Word(c.arg(2)), c.arg(3), c.arg(4));
             }
             return c.callback(c.arg(0), std::array<Va, 4>{c.arg(1), Word(c.arg(2)), c.arg(3), c.arg(4)});
@@ -1172,6 +1209,9 @@ struct Gui::Impl {
             return acquire(c, desktop_dc, false);
         }
         if (name == "ReleaseDC" && !c.arg(0)) return desktop_dc && release(c, desktop_dc, false);
+        if (name == "SetCapture") return set_capture(c, c.arg(0));
+        if (name == "GetCapture") return capture;
+        if (name == "ReleaseCapture") { set_capture(c, 0); return 1; }
         if (name == "SetFocus") return set_focus(c, c.arg(0));
         if (name == "GetFocus") return focus;
         auto win = window(c.arg(0));
@@ -1295,7 +1335,7 @@ bool Gui::supports(std::string_view name) {
         "RegisterClassW", "RegisterClassExW", "UnregisterClassW", "CreateWindowExW",
         "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
         "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus",
-        "SetPropW", "GetPropW", "RemovePropW",
+        "SetPropW", "GetPropW", "RemovePropW", "SetCapture", "GetCapture", "ReleaseCapture",
         "SetWindowSubclass", "GetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
         "GetWindowTextW", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",

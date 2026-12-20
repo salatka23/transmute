@@ -26,7 +26,8 @@ class Bitmaps {
 public:
     using Handles = std::function<Va()>;
     using Lookup = std::function<Target(Va)>;
-    Bitmaps(ResourceApi* resources, Handles handles);
+    using Selected = std::function<bool(Va)>;
+    Bitmaps(ResourceApi* resources, Handles handles, Selected selected);
     ~Bitmaps();
 
     static bool supports(std::string_view name);
@@ -35,6 +36,8 @@ public:
     bool destroy(Va id, bool release_default = false);
     offscreen::Surface* surface(Va id);
     Va get_object(Call& c);
+    std::optional<offscreen::Size> item_size(Va list, int index) const;
+    void draw_item(Va list, int index, offscreen::Surface& target, int x, int y);
 
     // DIB sections have guest-visible BGR storage. Import before reading a
     // rectangle, and publish only touched pixels before returning to x64.

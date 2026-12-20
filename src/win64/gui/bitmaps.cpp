@@ -180,6 +180,7 @@ struct ImageList {
     int width, height;
     Word flags;
     std::vector<Image> images;
+    std::map<int, std::pair<Va, Va>> views;
 };
 
 Rect rectangle(int x, int y, int width, int height) {
@@ -207,6 +208,8 @@ Color raster(Byte rop, Color pattern, Color source, Color destination) {
 struct Bitmaps::Impl {
     ResourceApi* resources;
     Handles handle;
+    Selected selected;
+    std::vector<Va> retired;
     std::map<Va, Bitmap> objects;
     std::map<Va, ImageList> lists;
     std::map<Va, Image> icons;
@@ -215,7 +218,8 @@ struct Bitmaps::Impl {
     Va current_cursor{};
     int cursor_count{};
 
-    Impl(ResourceApi* api, Handles allocate) : resources(api), handle(std::move(allocate)) {}
+    Impl(ResourceApi* api, Handles allocate, Selected in_use)
+        : resources(api), handle(std::move(allocate)), selected(std::move(in_use)) {}
 
     Bitmap& object(Va id) {
         auto it = objects.find(id);
@@ -647,12 +651,54 @@ struct Bitmaps::Impl {
         return 1;
     }
 
+    void retire(ImageList& list) {
+        // Image-list-owned views live until mutation. A view in a saved DC
+        // must continue to work until that DC relinquishes the selection.
+        for (auto& [index, pair] : list.views) {
+            retired.push_back(pair.first);
+            if (pair.second) retired.push_back(pair.second);
+        }
+        list.views.clear();
+        std::erase_if(retired, [&](Va id) {
+            if (selected(id)) return false;
+            objects.erase(id);
+            return true;
+        });
+    }
+
+    Va image_info(Call& c, ImageList& list, int index) {
+        struct Info { Va color, mask; int unused[2]; Rect rect; };
+        static_assert(sizeof(Info) == 40);
+        if (!c.arg(2)) throw Invalid{};
+        if (!list.views.contains(index)) {
+            auto color = list.images[index];
+            Image mask(list.width, list.height);
+            for (std::size_t i = 0; i < color.colors.size(); ++i) {
+                if (color.colors[i] == transparent) {
+                    mask.colors[i] = white;
+                    color.colors[i] = 0;
+                }
+            }
+            auto bitmap = create({40, list.width, list.height, 1, 32}, &color);
+            object(bitmap).stock = true;
+            Va alpha{};
+            if (list.flags & 1) {
+                alpha = create({40, list.width, list.height, 1, 1}, &mask);
+                object(alpha).stock = true;
+            }
+            list.views.emplace(index, std::pair{bitmap, alpha});
+        }
+        const auto [bitmap, mask] = list.views.at(index);
+        c.memory.write(c.arg(2), Info{bitmap, mask, {}, {0, 0, list.width, list.height}});
+        return 1;
+    }
+
     Va images(std::string_view name, Call& c, const Lookup& dc) {
         if (name == "ImageList_Create") {
             int w = int(c.arg(0)), h = int(c.arg(1));
             if (!valid(w, h) || int(c.arg(3)) < 0 || int(c.arg(4)) < 0) throw Invalid{};
             auto id = handle();
-            lists.emplace(id, ImageList{w, h, Word(c.arg(2)), {}});
+            lists.emplace(id, ImageList{w, h, Word(c.arg(2)), {}, {}});
             return id;
         }
         if (name == "DrawIconEx") {
@@ -668,6 +714,7 @@ struct Bitmaps::Impl {
         if (it == lists.end()) throw Invalid{6};
         auto& list = it->second;
         if (name == "ImageList_Destroy") {
+            retire(list);
             lists.erase(it);
             return 1;
         }
@@ -680,6 +727,7 @@ struct Bitmaps::Impl {
         if (name == "ImageList_SetIconSize") {
             int w = int(c.arg(1)), h = int(c.arg(2));
             if (!valid(w, h)) throw Invalid{};
+            retire(list);
             list.images.clear();
             list.width = w;
             list.height = h;
@@ -690,6 +738,7 @@ struct Bitmaps::Impl {
             return add(list, c, name == "ImageList_AddMasked");
         const int index = int(c.arg(1));
         if (name == "ImageList_Remove" && index == -1) {
+            retire(list);
             list.images.clear();
             return 1;
         }
@@ -702,17 +751,20 @@ struct Bitmaps::Impl {
                 list.images.push_back(std::move(image));
                 return list.images.size() - 1;
             }
+            retire(list);
             list.images[index] = std::move(image);
             return index;
         }
         if (index < 0 || index >= int(list.images.size())) throw Invalid{};
         const auto& image = list.images[index];
+        if (name == "ImageList_GetImageInfo") return image_info(c, list, index);
         if (name == "ImageList_GetIcon") {
             auto id = handle();
             icons.emplace(id, image);
             return id;
         }
         if (name == "ImageList_Remove") {
+            retire(list);
             list.images.erase(list.images.begin() + index);
             return 1;
         }
@@ -724,7 +776,8 @@ struct Bitmaps::Impl {
     }
 };
 
-Bitmaps::Bitmaps(ResourceApi* api, Handles handles) : impl_(std::make_unique<Impl>(api, std::move(handles))) {}
+Bitmaps::Bitmaps(ResourceApi* api, Handles handles, Selected selected)
+    : impl_(std::make_unique<Impl>(api, std::move(handles), std::move(selected))) {}
 Bitmaps::~Bitmaps() = default;
 
 Va Bitmaps::create_default() {
@@ -766,6 +819,20 @@ Va Bitmaps::get_object(Call& c) {
 void Bitmaps::prepare(Va id, Rect area) { impl_->sync(id, area, false); }
 void Bitmaps::publish(Va id, Rect area) { impl_->sync(id, area, true); }
 
+std::optional<offscreen::Size> Bitmaps::item_size(Va id, int index) const {
+    auto list = impl_->lists.find(id);
+    if (list == impl_->lists.end() || index < 0 || index >= int(list->second.images.size())) return {};
+    return offscreen::Size{list->second.width, list->second.height};
+}
+
+void Bitmaps::draw_item(Va id, int index, Surface& surface, int x, int y) {
+    auto size = item_size(id, index);
+    if (!size) return;
+    auto area = surface.area();
+    const auto& image = impl_->lists.at(id).images[index];
+    impl_->draw(Target{&surface, {&area, 1}}, x, y, size->width, size->height, &image);
+}
+
 bool Bitmaps::supports(std::string_view name) {
     constexpr std::string_view names[]{
         "CreateCompatibleBitmap", "CreateBitmap", "CreateDIBSection", "GetDIBits", "SetDIBits",
@@ -774,7 +841,7 @@ bool Bitmaps::supports(std::string_view name) {
         "DestroyCursor", "ShowCursor", "GetCursorPos",
         "ImageList_Create", "ImageList_Add", "ImageList_AddMasked", "ImageList_GetImageCount",
         "ImageList_GetIconSize", "ImageList_SetIconSize", "ImageList_Draw", "ImageList_Remove",
-        "ImageList_Destroy", "ImageList_GetIcon", "ImageList_ReplaceIcon", "DestroyIcon", "DrawIconEx"
+        "ImageList_GetImageInfo", "ImageList_Destroy", "ImageList_GetIcon", "ImageList_ReplaceIcon", "DestroyIcon", "DrawIconEx"
     };
     return std::ranges::find(names, name) != std::end(names);
 }

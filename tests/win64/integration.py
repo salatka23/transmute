@@ -9,6 +9,7 @@ import tempfile
 
 EXPECTED = {
     "computation": b"",
+    "controls": b"GUI common controls OK\n",
     "subclass": b"GUI subclass chains OK\n",
     "icons": b"GUI icons and guest cursors OK\n",
     "bitmaps": b"GUI bitmaps and image lists OK\n",
@@ -33,7 +34,7 @@ def run(runner, image, scratch):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons", "subclass"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons", "controls", "subclass"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -57,6 +58,10 @@ def run(runner, image, scratch):
                 assert s["windows"] == s["callbacks"] == 0, s
             if image.stem == "menus":
                 assert s["windows"] == 1 and s["callbacks"] >= 8, s
+            if image.stem == "controls":
+                assert s["windows"] == 3 and s["paints"] >= 2 and s["callbacks"] >= 8, s
+            if image.stem == "subclass":
+                assert s["windows"] == 1 and s["callbacks"] >= 22 and s["messages"] >= 11, s
             if image.stem == "desktop":
                 assert s["windows"] == 3 and s["callbacks"] > 0 and s["messages"] > 0, s
             if image.stem == "shell":
