@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <climits>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -447,6 +448,13 @@ void File::set_times(std::uint64_t creation, std::uint64_t access, std::uint64_t
     set_basic(creation,access,write,0,0);
 }
 
+static void set_birth(int fd,timespec birth) {
+    struct attrlist list{};
+    list.bitmapcount=ATTR_BIT_MAP_COUNT;
+    list.commonattr=ATTR_CMN_CRTIME;
+    if (fsetattrlist(fd,&list,&birth,sizeof(birth),0)) fail("set creation time");
+}
+
 void File::set_basic(std::uint64_t creation, std::uint64_t access, std::uint64_t write,
                      std::uint64_t change, std::uint32_t attrs) {
     std::lock_guard lock(impl_->mutex);
@@ -458,13 +466,7 @@ void File::set_basic(std::uint64_t creation, std::uint64_t access, std::uint64_t
         if (value>INT64_MAX && value!=UINT64_MAX) throw FileError(87,"invalid file time");
     timespec times[]{timestamp(access), timestamp(write)};
     if ((access || write) && futimens(impl_->fd.get(), times)) fail("set file times");
-    if (creation && creation != UINT64_MAX) {
-        struct attrlist list{};
-        list.bitmapcount = ATTR_BIT_MAP_COUNT;
-        list.commonattr = ATTR_CMN_CRTIME;
-        auto birth = timestamp(creation);
-        if (fsetattrlist(impl_->fd.get(), &list, &birth, sizeof(birth), 0)) fail("set creation time");
-    }
+    if (creation && creation!=UINT64_MAX) set_birth(impl_->fd.get(),timestamp(creation));
     if (change==UINT64_MAX) change=0;
     if (attrs || change) {
         const auto fd=impl_->fd.get();
@@ -896,6 +898,80 @@ void Files::copy(const FileCopy& request) {
             if (where.leaf.exists && where.leaf.status.st_ino == details(dest->descriptor()).st_ino)
                 unlinkat(where.dir.get(), where.leaf.name.c_str(), 0);
         } catch (const FileError&) {}
+        throw;
+    }
+}
+
+void Files::replace(std::u16string_view replaced,std::u16string_view replacement,
+                    std::u16string_view backup,unsigned flags) {
+    if (flags & ~7u) throw FileError(87,"invalid replacement flags");
+    if (flags & 1) throw FileError(50,"write-through replacement unsupported");
+    std::lock_guard lock(impl_->mutex);
+    auto old=impl_->locate(replaced);
+    auto next=impl_->locate(replacement);
+    if (!old.leaf.exists || !next.leaf.exists) throw FileError(2,"missing replacement endpoint");
+    if (!S_ISREG(old.leaf.status.st_mode) || !S_ISREG(next.leaf.status.st_mode))
+        throw FileError(5,"replacement requires ordinary files");
+    if (old.leaf.status.st_ino==next.leaf.status.st_ino) throw FileError(87,"aliased replacement endpoints");
+    impl_->check_sharing(old.leaf.status,read_share|delete_share,7);
+    impl_->check_sharing(next.leaf.status,read_share|delete_share,0);
+    auto prior=old.open(),candidate=next.open();
+    if (attributes(prior.get(),old.leaf.status)&readonly) throw FileError(5,"read-only replacement target");
+    std::optional<Impl::Location> saved;
+    if (!backup.empty()) {
+        saved=impl_->locate(backup);
+        if (saved->leaf.exists) {
+            const auto& st=saved->leaf.status;
+            if (st.st_ino==old.leaf.status.st_ino || st.st_ino==next.leaf.status.st_ino)
+                throw FileError(87,"backup aliases replacement endpoint");
+            if (!S_ISREG(st.st_mode)) throw FileError(5,"backup is not a regular file");
+            impl_->can_remove(*saved);
+        }
+    }
+
+    auto matches=[&](const Impl::Location& path,const struct stat& expected) {
+        struct stat st{};
+        return !fstatat(path.dir.get(),path.leaf.name.c_str(),&st,AT_SYMLINK_NOFOLLOW) &&
+            safe_node(st,impl_->device) && st.st_ino==expected.st_ino;
+    };
+    auto exchange=[&] {
+        return renameatx_np(next.dir.get(),next.leaf.name.c_str(),old.dir.get(),old.leaf.name.c_str(),RENAME_SWAP);
+    };
+    // The replacement retains its file ID, data and last-write time. The
+    // replaced file contributes its creation time. The virtual volume has
+    // no ACLs, compression, named streams or short-name aliases to merge.
+    bool merged=false,published=false;
+    try {
+        try {
+            set_birth(candidate.get(),old.leaf.status.st_birthtimespec);
+            merged=true;
+        } catch (const FileError&) { if (!(flags & 2)) throw; }
+        if (!matches(old,old.leaf.status) || !matches(next,next.leaf.status))
+            throw FileError(5,"replacement input changed");
+        if (!saved) {
+            if (renameat(next.dir.get(),next.leaf.name.c_str(),old.dir.get(),old.leaf.name.c_str()))
+                fail("publish replacement");
+            return;
+        }
+        // APFS exchanges the two names atomically. Even another process
+        // looking up the original name will see either complete file.
+        if (exchange()) {
+            if (errno==ENOTSUP) throw FileError(50,"atomic backup replacement unavailable");
+            fail("swap replacement");
+        }
+        published=true;
+        if (matches(next,old.leaf.status) && matches(old,next.leaf.status) &&
+            (!saved->leaf.exists || matches(*saved,saved->leaf.status)) &&
+            !renameatx_np(next.dir.get(),next.leaf.name.c_str(),saved->dir.get(),saved->leaf.name.c_str(),
+                          saved->leaf.exists ? 0 : RENAME_EXCL)) return;
+        // Never roll back through a substituted path. On a clean rollback
+        // both original names and the candidate's metadata are restored.
+        if (!matches(next,old.leaf.status) || !matches(old,next.leaf.status) || exchange())
+            throw FileError(1177,"replacement backup and rollback failed");
+        published=false;
+        throw FileError(1176,"replacement backup failed");
+    } catch (...) {
+        if (merged && !published) set_birth(candidate.get(),next.leaf.status.st_birthtimespec);
         throw;
     }
 }

@@ -31,7 +31,7 @@ constexpr Va view_base = 0x300000000000, view_limit = 0x310000000000;
 constexpr std::string_view paired[]{
     "CreateFile", "GetFileAttributes", "GetFileAttributesEx", "SetFileAttributes", "CreateDirectory",
     "RemoveDirectory", "DeleteFile", "MoveFile", "MoveFileEx", "MoveFileWithProgress", "CopyFile", "CopyFileEx",
-    "CreateHardLink", "FindFirstFile", "FindFirstFileEx", "FindNextFile", "GetFullPathName",
+    "ReplaceFile", "CreateHardLink", "FindFirstFile", "FindFirstFileEx", "FindNextFile", "GetFullPathName",
     "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetLogicalDriveStrings", "GetDriveType",
     "GetDiskFreeSpace", "GetDiskFreeSpaceEx", "CreateFileMapping", "OpenFileMapping",
     "GetFileSecurity", "SetFileSecurity", "GetFinalPathNameByHandle", "GetVolumePathName"
@@ -834,6 +834,11 @@ struct FileApi::Impl {
                 if (!r.arg(1)) throw FileError(87, "missing move destination");
                 files.move(r.path(0), r.path(1), flags & 1);
             }
+        } else if (op=="ReplaceFile") {
+            if (r.arg(4) || r.arg(5)) throw FileError(87,"reserved replacement arguments");
+            const auto backup=r.arg(2) ? r.path(2) : std::u16string{};
+            if (r.arg(2) && backup.empty()) throw FileError(123,"empty replacement backup path");
+            files.replace(r.path(0),r.path(1),backup,r.dword(3));
         } else if (op == "CreateHardLink" || op == "GetFileSecurity" || op == "SetFileSecurity")
             throw FileError(50, "hard links and host ACLs are unsupported");
         else return on_handle(op, r);

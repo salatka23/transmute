@@ -339,3 +339,13 @@ add_test(NAME win64_corpus_file_copy_lifetime
 set_tests_properties(win64_corpus_file_copy_lifetime PROPERTIES TIMEOUT 75)
 
 win64_test(file_copy_tests runtime/file_copy_tests.cpp win64_files)
+
+win64_import_library(fx_file_replace "${corpus_local}")
+win64_fixture(fx_file_replace SOURCE "${corpus_local}/file_replace.c" ENTRY entry
+    LIBS "${guest_dir}/fx_file_replace.lib")
+add_test(NAME win64_corpus_file_replace
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/file_replace.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_file_replace.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_file_replace PROPERTIES TIMEOUT 40)
+
+win64_test(file_replace_tests runtime/file_replace_tests.cpp win64_files)
