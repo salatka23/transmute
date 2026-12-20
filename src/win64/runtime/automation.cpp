@@ -25,6 +25,7 @@ bool Automation::supports(std::string_view name) {
     constexpr std::string_view api[]{
         "SysAllocString","SysAllocStringLen","SysAllocStringByteLen","SysFreeString",
         "SysStringLen","SysStringByteLen","VariantInit","VariantCopy","VariantCopyInd","VariantClear","PropVariantClear",
+        "VariantChangeType","VariantChangeTypeEx","DispGetParam","DispGetIDsOfNames","DispInvoke",
         "SafeArrayCreate","SafeArrayCreateVector","SafeArrayDestroy","SafeArrayGetDim",
         "SafeArrayGetElemsize","SafeArrayGetLBound","SafeArrayGetUBound","SafeArrayGetVartype",
         "SafeArrayAccessData","SafeArrayUnaccessData","SafeArrayLock","SafeArrayUnlock",
@@ -121,6 +122,13 @@ unsigned Automation::assign(Call& c,Va out,Value value,std::uint16_t element,boo
     auto& m=c.memory;
     m.check_write(out,element==variant ? sizeof(Value) : sizeof(Va));
     if (const auto hr=duplicate(c,value)) return hr;
+    return commit(c,out,value,element,replace);
+}
+
+// Publish an already-owned value. Release it if a guest callback made the
+// output invalid or the previous owner cannot yet be cleared.
+unsigned Automation::commit(Call& c,Va out,Value value,std::uint16_t element,bool replace) {
+    auto& m=c.memory;
     unsigned status{};
     try {
         if (replace) status=clear(c,out,element);
@@ -136,7 +144,31 @@ unsigned Automation::assign(Call& c,Va out,Value value,std::uint16_t element,boo
     return status;
 }
 
+// https://learn.microsoft.com/windows/win32/api/oleauto/nf-oleauto-variantcopyind
+unsigned Automation::dereference(Memory& m,Value& value) {
+    std::array<Va,64> seen{};
+    unsigned depth{};
+    while (value.type&byref) {
+        if (!valid(value.type)) return bad_type;
+        const auto pointer=value.payload;
+        if (!pointer || depth==seen.size() || std::ranges::find(seen,pointer)!=seen.end()) return invalid;
+        seen[depth++]=pointer;
+        const auto type=std::uint16_t(value.type&~byref);
+        if (type==variant) {
+            value=m.read<Value>(pointer);
+            continue;
+        }
+        value={};
+        if (type==14) m.read(pointer,&value,16); // DECIMAL overlays the reserved fields
+        else m.read(pointer,&value.payload,type&array ? sizeof(Va) : width(type));
+        value.type=type;
+    }
+    return 0;
+}
+
 std::optional<Va> Automation::dispatch(std::string_view name,Call& c) try {
+    if (name=="VariantChangeType" || name=="VariantChangeTypeEx" || name=="DispGetParam" ||
+        name=="DispGetIDsOfNames" || name=="DispInvoke") return dispatch_api(name,c);
     if (name.starts_with("SafeArray") && supports(name)) return array_api(name,c);
     const auto p=c.arg(0);
     auto& m=c.memory;
@@ -156,25 +188,8 @@ std::optional<Va> Automation::dispatch(std::string_view name,Call& c) try {
     if (!p || !source) return invalid;
     auto value=m.read<Value>(source);
     if (p==source && (name=="VariantCopy" || !(value.type&byref))) return 0;
-    // https://learn.microsoft.com/windows/win32/api/oleauto/nf-oleauto-variantcopyind
     if (name=="VariantCopyInd") {
-        std::array<Va,64> seen{};
-        unsigned depth{};
-        while (value.type&byref) {
-            if (!valid(value.type)) return bad_type;
-            const auto pointer=value.payload;
-            if (!pointer || depth==seen.size() || std::ranges::find(seen,pointer)!=seen.end()) return invalid;
-            seen[depth++]=pointer;
-            const auto type=std::uint16_t(value.type&~byref);
-            if (type==variant) {
-                value=m.read<Value>(pointer);
-                continue;
-            }
-            value={};
-            if (type==14) m.read(pointer,&value,16); // DECIMAL overlays the reserved fields
-            else m.read(pointer,&value.payload,type&array ? sizeof(Va) : width(type));
-            value.type=type;
-        }
+        if (const auto hr=dereference(m,value)) return hr;
     }
     return assign(c,p,value,variant,true);
 } catch (const MemoryFault&) { return name.starts_with("Sys") ? 0u : invalid; }

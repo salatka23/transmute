@@ -34,6 +34,11 @@ private:
     unsigned release(Call& call, const Value& value);
     unsigned clear(Call& call, Va out, std::uint16_t element = 12, bool property = false);
     unsigned assign(Call& call, Va out, Value value, std::uint16_t element, bool replace);
+    unsigned commit(Call& call, Va out, Value value, std::uint16_t element, bool replace);
+    static unsigned dereference(Memory& memory, Value& value);
+    unsigned convert(Call& call, Value input, std::uint16_t target, std::uint16_t flags,
+                     unsigned locale, Value& result);
+    Va dispatch_api(std::string_view name, Call& call);
     unsigned copy_array(Call& call, Va source, Va& result);
     unsigned destroy_array(Call& call, Va source);
 };

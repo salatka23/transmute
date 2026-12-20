@@ -81,6 +81,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/system_exports.cpp src/win64/runtime/desktop_services.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
     src/win64/runtime/text.cpp src/win64/runtime/automation.cpp src/win64/runtime/com_array.cpp
+    src/win64/runtime/com_dispatch.cpp
     src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/multimedia.cpp
     src/win64/runtime/message.cpp src/win64/runtime/random.cpp
     src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp src/win64/host/darwin/metrics.cpp

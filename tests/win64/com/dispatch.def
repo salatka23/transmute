@@ -1,0 +1,7 @@
+LIBRARY oleaut32.dll
+EXPORTS
+    VariantChangeType
+    VariantChangeTypeEx
+    DispGetParam
+    DispGetIDsOfNames
+    DispInvoke
