@@ -7,6 +7,7 @@
 #include "win64/gui/menus.hpp"
 #include "win64/gui/bitmaps.hpp"
 #include "win64/gui/controls.hpp"
+#include "win64/gui/tooltips.hpp"
 #include "win64/gui/events.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/gui/text.hpp"
@@ -203,8 +204,9 @@ struct Window {
     theme::State theme;
     std::array<events::Scroll, 2> scroll;
     std::optional<controls::Tabs> tabs;
+    std::optional<controls::Tooltips> tips;
     std::optional<controls::Toolbar> toolbar;
-    bool builtin() const { return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar; }
+    bool builtin() const { return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips; }
     Region dirty;
     bool erase{}, destroying{};
 
@@ -1089,6 +1091,21 @@ struct Gui::Impl {
             ++stats.paints;
             return 0;
         }
+        if (win->tips) {
+            if (id == paint) {
+                win->tips->draw(*win->surface, win->area);
+                win->dirty.clear();
+                win->erase = false;
+                ++stats.paints;
+                return 0;
+            }
+            auto result = win->tips->message(c, id, first, second, *win->surface);
+            if (result) {
+                if (id == 0x411 || id == 0x41d || id == 0x422 || id == 0x439)
+                    win->invalidate(win->area, true);
+                return *result;
+            }
+        }
         if (win->tabs || win->toolbar) {
             if (id == paint) {
                 if (win->tabs) win->tabs->draw(*win->surface, win->area, bitmaps);
@@ -1376,6 +1393,8 @@ struct Gui::Impl {
                 builtin = {0x91, u"ToolbarWindow32", {}};
             if ((common_controls & 8) && name == u"systabcontrol32")
                 builtin = {0x92, u"SysTabControl32", {}};
+            if (name == u"tooltips_class32")
+                builtin = {0x93, u"tooltips_class32", {}};
             if (builtin.atom) {
                 builtin.data.proc = control_proc;
                 cls = &builtin;
@@ -1405,6 +1424,7 @@ struct Gui::Impl {
         if (cls == &builtin && cls->atom == 0x90) win->status.emplace();
         if (cls == &builtin && cls->atom == 0x91) win->toolbar.emplace().style = info.style;
         if (cls == &builtin && cls->atom == 0x92) win->tabs.emplace();
+        if (cls == &builtin && cls->atom == 0x93) win->tips.emplace();
         if (cls == &builtin && cls->atom == 0x81) {
             auto& edit = win->edit.emplace();
             edit.multiline = info.style & 4;
