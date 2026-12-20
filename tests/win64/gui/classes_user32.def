@@ -1,0 +1,20 @@
+LIBRARY USER32.dll
+EXPORTS
+    GetClassInfoW
+    GetClassInfoA
+    GetClassInfoExW
+    GetClassInfoExA
+    GetClassLongPtrW
+    GetClassLongPtrA
+    SetClassLongPtrW
+    GetClassLongW
+    SetClassLongW
+    GetClassWord
+    SetClassWord
+    RegisterClassExA
+    RegisterClassA
+    UnregisterClassA
+    CreateWindowExA
+    DefWindowProcA
+    IsWindowUnicode
+    GetClassNameW

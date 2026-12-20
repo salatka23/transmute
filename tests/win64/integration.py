@@ -21,6 +21,7 @@ EXPECTED = {
     "text": b"GUI text alignment and clipping OK\n",
     "related": b"GUI related windows and theme state OK\n",
     "events": b"GUI timers and scroll state OK\n",
+    "classes": b"GUI registered class lifetimes OK\n",
     "buttons": b"GUI dialog buttons and integers OK\n",
     "controls": b"GUI common controls OK\n",
     "subclass": b"GUI subclass chains OK\n",
@@ -78,7 +79,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             if signing_wrapper:
                 cmd = ["sh", signing_wrapper, runner, scratch, *cmd[1:]]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -133,6 +134,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert s["windows"] == 4 and s["callbacks"] >= 55, s
             if image.stem == "events":
                 assert s["windows"] == 1 and s["callbacks"] >= 9 and s["appkit_events"] >= 2, s
+            if image.stem == "classes":
+                assert s["workers"] == 3 and not s["exceptions"], s
             if image.stem == "controls":
                 assert s["windows"] == 3 and s["paints"] >= 2 and s["callbacks"] >= 8, s
             if image.stem == "subclass":

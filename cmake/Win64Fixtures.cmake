@@ -302,6 +302,11 @@ win64_fixture(buttons SOURCE "${gui_tests}/buttons.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/buttons_user32.lib"
     HEADERS "${api_header}")
 win64_integration(m5_buttons buttons)
+win64_import_library(classes_user32 "${gui_tests}")
+win64_fixture(classes SOURCE "${gui_tests}/classes.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/classes_user32.lib"
+    HEADERS "${api_header}")
+win64_integration(m5_classes classes)
 
 win64_fixture(scripted SOURCE "${gui_tests}/scripted.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" HEADERS "${api_header}")

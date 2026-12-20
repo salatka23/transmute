@@ -9,6 +9,7 @@
 #include "win64/gui/bitmaps.hpp"
 #include "win64/gui/controls.hpp"
 #include "win64/gui/buttons.hpp"
+#include "win64/gui/classes.hpp"
 #include "win64/gui/tooltips.hpp"
 #include "win64/gui/events.hpp"
 #include "win64/gui/input_method.hpp"
@@ -54,19 +55,11 @@ enum : Word {
 constexpr Word visible = 0x10000000, child_style = 0x40000000;
 constexpr Word minimized = 0x20000000, maximized = 0x01000000, disabled = 0x08000000;
 constexpr Word invalid_color = 0xffffffff;
-// A previous built-in WNDPROC can be passed back to CallWindowProcW.
-// It is an opaque token, never a guest executable address or host pointer.
-constexpr Va control_proc = 0x5ffff;
+using window_classes::control_proc;
 constexpr Va scratch = 0x60000000000;
 
 // Win64 structures live only in Memory. No HWND, HDC or pointer passed to
 // a window procedure can be interpreted as a native AppKit object.
-struct WindowClass {
-    Word bytes{}, style{};
-    Va proc{};
-    int class_extra{}, window_extra{};
-    Va instance{}, icon{}, cursor{}, background{}, menu{}, name{}, small_icon{};
-};
 struct CreateInfo {
     Va param{}, instance{}, menu{}, parent{};
     int height{}, width{}, y{}, x{};
@@ -110,7 +103,7 @@ struct Paint {
     std::uint8_t reserved[32]{};
     Word pad{};
 };
-static_assert(sizeof(WindowClass) == 80 && sizeof(CreateInfo) == 80);
+static_assert(sizeof(CreateInfo) == 80);
 static_assert(sizeof(Message) == 48 && sizeof(Paint) == 72 && sizeof(Rect) == 16);
 
 Word now_ms() {
@@ -147,6 +140,18 @@ Va copy_text(Call& c, Va target, int count, std::u16string_view text) {
     return length;
 }
 
+Va narrow_text(Call& c, Va target, int count, std::u16string_view text) {
+    if (!target || count<=0) return 0;
+    auto bytes=utf8(text);
+    if (bytes.size()>=std::size_t(count)) {
+        auto n=std::size_t(count-1);
+        while (n && (bytes[n]&0xc0)==0x80) --n;
+        bytes.resize(n);
+    }
+    c.memory.write(target,bytes.c_str(),bytes.size()+1);
+    return bytes.size();
+}
+
 struct Scratch {
     Memory& memory;
     Va address = scratch, length;
@@ -166,20 +171,14 @@ struct Scratch {
     ~Scratch() { memory.unmap(address, length); }
 };
 
-struct Class {
-    Word atom;
-    std::u16string name;
-    WindowClass data;
-};
-
 struct Subclass {
     Va proc, key, data, order;
 };
 
 struct Window {
+    window_classes::Ref registration;
     Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{};
     Word atom{}, style{}, extended{};
-    Va background{};
     std::u16string title, name;
     std::map<std::pair<Word, std::u16string>, Va> properties;
     std::vector<Subclass> subclasses;
@@ -264,16 +263,15 @@ struct Gui::Impl {
     Menus menus;
     InputMethod input;
     gdi::Bitmaps bitmaps;
-    Word next_atom = 0xc000;
     std::atomic<Va> next_handle{0x50000};
     Va focus{}, capture{};
-    std::map<Word, Class> classes;
+    window_classes::Registry class_table;
     std::map<Va, Hwnd> windows;
     std::vector<Va> order;
     Va active_window{}, update_lock{};
     std::map<Va, std::vector<WindowPos>> deferred;
     std::map<std::u16string, Word> registered;
-    Word common_controls{};
+    std::atomic<Word> common_controls{};
     Hwnd desktop_dc;
     std::map<Va, Dc> dcs;
     std::map<Va, Region> shapes;
@@ -492,40 +490,6 @@ struct Gui::Impl {
     Hwnd window(Va id) {
         auto found = windows.find(id);
         return found == windows.end() ? nullptr : found->second;
-    }
-
-    Class* find_class(Call& c, Va key, Va instance) {
-        auto name = key > 0xffff ? folded(c.wide(key, 257)) : std::u16string{};
-        for (auto& [atom, klass] : classes) {
-            if (instance && klass.data.instance && instance != klass.data.instance) continue;
-            if (key <= 0xffff ? atom == key : folded(klass.name) == name) return &klass;
-        }
-        return nullptr;
-    }
-
-    Va register_class(Call& c, bool extended) {
-        WindowClass data;
-        auto src = c.arg(0);
-        if (extended && c.memory.read<Word>(src) != sizeof(data)) return fail(c, 87);
-        c.memory.read(src, &data, extended ? sizeof(data) : sizeof(data) - sizeof(Va));
-        if (!extended) data.style = data.bytes;
-        if (!data.proc || data.name <= 0xffff || data.window_extra < 0 || data.window_extra > 65536 ||
-            data.class_extra < 0 || data.class_extra > 65536) return fail(c, 87);
-        if (find_class(c, data.name, data.instance)) return fail(c, 1410);
-        auto name = c.wide(data.name, 257);
-        if (name.empty()) return fail(c, 87);
-        if (next_atom > 0xffff) return fail(c, 8);
-        const auto atom = next_atom++;
-        classes.emplace(atom, Class{atom, std::move(name), data});
-        return atom;
-    }
-
-    Va unregister_class(Call& c) {
-        auto* klass = find_class(c, c.arg(0), c.arg(1));
-        if (!klass) return fail(c, 1411);
-        for (const auto& [id, w] : windows) if (w->atom == klass->atom) return fail(c, 1412);
-        classes.erase(klass->atom);
-        return 1;
     }
 
     bool shown(Hwnd win) {
@@ -1654,7 +1618,28 @@ struct Gui::Impl {
         active = {};
         if (win->proc == control_proc && win->builtin())
             return system_control(c, win, id, first, second);
-        return c.callback(win->proc, std::array<Va, 4>{win->hwnd, id, first, second});
+        auto invoke=[&](Va w,Va l) {
+            return c.callback(win->proc,std::array<Va,4>{win->hwnd,id,w,l});
+        };
+        // The GUI message queue carries UTF-16. Marshal text only at the
+        // final ANSI procedure boundary, after any Unicode subclasses.
+        if (win->registration && !win->registration->unicode && second) {
+            if (id==set_text) {
+                auto bytes=utf8(c.wide(second));
+                Scratch text(c.memory,bytes.size()+1);
+                c.memory.write(text.address,bytes.c_str(),bytes.size()+1);
+                return invoke(first,text.address);
+            }
+            if (id==get_text && first) {
+                auto capacity=std::min<Va>(first,65536)*4;
+                Scratch text(c.memory,capacity);
+                auto count=std::min(invoke(capacity,text.address),capacity-1);
+                std::string bytes(count,0);
+                if (count) c.memory.read(text.address,bytes.data(),count);
+                return copy_text(c,second,int(first),utf16(bytes));
+            }
+        }
+        return invoke(first,second);
     }
 
     Va next_hook(Call& c, HookFrame frame, Word code, Va current, Va record) {
@@ -1739,72 +1724,71 @@ struct Gui::Impl {
         std::erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
         std::lock_guard lock(queue_mutex);
         windows.erase(win->hwnd);
+        win->registration.reset();
         std::erase(order, win->hwnd);
     }
 
-    Va create_window(Call& c) {
+    Va create_window(Call& c, bool wide) {
         auto coordinate = [](int v, int fallback) { return v == std::numeric_limits<int>::min() ? fallback : v; };
         CreateInfo info{c.arg(11), c.arg(10), c.arg(9), c.arg(8), coordinate(int(c.arg(7)), 480),
                         coordinate(int(c.arg(6)), 640), coordinate(int(c.arg(5)), 0),
                         coordinate(int(c.arg(4)), 0), Word(c.arg(3)), 0, c.arg(2), c.arg(1), Word(c.arg(0))};
-        return create_window(c, info);
+        return create_window(c, info, wide);
     }
 
-    Va create_window(Call& c, CreateInfo info) {
+    Va create_window(Call& c, CreateInfo info, bool wide = true) {
         Constructing building(constructing);
-        const auto* cls = find_class(c, info.klass, info.instance);
-        Class builtin{};
-        if (!cls) {
-            auto name = info.klass > 0xffff ? folded(c.wide(info.klass, 257)) : std::u16string{};
-            constexpr std::u16string_view standard[]{u"Button", u"Edit", u"Static", u"ListBox",
-                                                       u"ScrollBar", u"ComboBox"};
-            for (Word i = 0; i < std::size(standard); ++i) {
-                if (info.klass == 0x80 + i || name == folded(std::u16string(standard[i])))
-                    builtin = {0x80 + i, std::u16string(standard[i]), {}};
+        window_classes::Binding bound;
+        std::u16string title;
+        try {
+            bound=class_table.bind(c,info.klass,info.instance,wide,common_controls);
+            if (info.title>0xffff) title=window_classes::text(c,info.title,wide,32767);
+        } catch (const window_classes::Invalid& e) { return fail(c,e.code); }
+        catch (const MemoryFault&) { return fail(c,998); }
+        catch (const FileError& e) { return fail(c,e.code); }
+        // CREATESTRUCT strings follow the encoding of the registered class
+        // even when a caller used the other CreateWindowEx entry point.
+        std::optional<Scratch> class_copy,title_copy;
+        auto convert=[&](Va& address,const std::u16string& value,std::optional<Scratch>& copy) {
+            if (address<=0xffff || bound.entry->unicode==wide) return;
+            if (bound.entry->unicode) {
+                auto bytes=2*(value.size()+1);
+                copy.emplace(c.memory,bytes);
+                c.memory.write(copy->address,value.c_str(),bytes);
+            } else {
+                auto bytes=utf8(value);
+                copy.emplace(c.memory,bytes.size()+1);
+                c.memory.write(copy->address,bytes.c_str(),bytes.size()+1);
             }
-            if (info.klass == 0x8002 || name == u"#32770") {
-                builtin = {0x8002, u"#32770", {}};
-                builtin.data.window_extra = 32;
-            }
-            if ((common_controls & 4) && name == u"msctls_statusbar32")
-                builtin = {0x90, u"msctls_statusbar32", {}};
-            if ((common_controls & 4) && name == u"toolbarwindow32")
-                builtin = {0x91, u"ToolbarWindow32", {}};
-            if ((common_controls & 8) && name == u"systabcontrol32")
-                builtin = {0x92, u"SysTabControl32", {}};
-            if (name == u"tooltips_class32")
-                builtin = {0x93, u"tooltips_class32", {}};
-            if (builtin.atom) {
-                builtin.data.proc = control_proc;
-                cls = &builtin;
-            }
-        }
-        if (!cls) return fail(c, 1407);
+            address=copy->address;
+        };
+        convert(info.klass,bound.entry->name,class_copy);
+        convert(info.title,title,title_copy);
         const bool child = info.style & child_style;
         auto parent = window(info.parent);
         if ((info.parent || child) && (!parent || parent->destroying)) return fail(c, 1400);
         if (!valid_size(info.x, info.y, info.width, info.height)) return fail(c, 87);
         if (!child && info.menu && !menus.contains(info.menu)) return fail(c, 1401);
-        if (!child && !info.menu && cls->data.menu) info.menu = menus.load(c, info.instance, cls->data.menu);
+        if (!child && !info.menu && bound.data.menu) info.menu = menus.load(c, info.instance, bound.data.menu);
         auto win = std::make_shared<Window>();
+        win->registration = bound.entry;
         win->hwnd = handle();
-        win->proc = cls->data.proc;
-        win->atom = cls->atom;
-        win->name = cls->name;
-        win->extra.resize(cls->data.window_extra);
-        win->background = cls->data.background;
+        win->proc = bound.data.proc;
+        win->atom = bound.entry->atom;
+        win->name = bound.entry->name;
+        win->extra.resize(bound.data.window_extra);
         win->style = info.style;
         win->extended = info.extended;
         win->instance = info.instance;
         win->menu = info.menu;
         win->parent = info.parent;
-        if (info.title > 0xffff) win->title = c.wide(info.title);
-        if (cls == &builtin && cls->atom == 0x8002) win->dialog.emplace();
-        if (cls == &builtin && cls->atom == 0x90) win->status.emplace();
-        if (cls == &builtin && cls->atom == 0x91) win->toolbar.emplace().style = info.style;
-        if (cls == &builtin && cls->atom == 0x92) win->tabs.emplace();
-        if (cls == &builtin && cls->atom == 0x93) win->tips.emplace();
-        if (cls == &builtin && cls->atom == 0x81) {
+        win->title=std::move(title);
+        if (bound.entry->system && bound.entry->atom == 0x8002) win->dialog.emplace();
+        if (bound.entry->system && bound.entry->atom == 0x90) win->status.emplace();
+        if (bound.entry->system && bound.entry->atom == 0x91) win->toolbar.emplace().style = info.style;
+        if (bound.entry->system && bound.entry->atom == 0x92) win->tabs.emplace();
+        if (bound.entry->system && bound.entry->atom == 0x93) win->tips.emplace();
+        if (bound.entry->system && bound.entry->atom == 0x81) {
             auto& edit = win->edit.emplace();
             edit.multiline = info.style & 4;
             edit.readonly = info.style & 0x800;
@@ -2502,17 +2486,19 @@ struct Gui::Impl {
         return text.output(c, name.ends_with('W'), name.starts_with("Ext"));
     }
 
-    Va default_proc(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+    Va default_proc(Call& c, const Hwnd& win, Word id, Va first, Va second, bool ansi=false) {
         switch (id) {
         case nc_create: return 1;
         case close: remove(c, win); return 0;
-        case paint:
-            if (win->erase && brushes.contains(win->background))
-                for (auto r : win->dirty) win->surface->fill(r, brushes.at(win->background));
+        case paint: {
+            auto background=class_table.background(win->registration);
+            if (win->erase && brushes.contains(background))
+                for (auto r : win->dirty) win->surface->fill(r, brushes.at(background));
             win->dirty.clear();
             win->erase = false;
             win->surface->present();
             return 0;
+        }
         case position_changed: {
             auto p = c.memory.read<WindowPos>(second);
             if (!(p.flags & 1)) send(c, win, size, 0, (Word(p.width) & 0xffff) | (Word(p.height) << 16));
@@ -2520,12 +2506,14 @@ struct Gui::Impl {
                 send(c, win, move, 0, (Word(p.x) & 0xffff) | (Word(p.y) << 16));
             return 0;
         }
-        case erase_background: return fill(first, win->area, win->background);
+        case erase_background: return fill(first,win->area,class_table.background(win->registration));
         case set_text:
-            win->title = second ? c.wide(second) : std::u16string{};
+            win->title = !second ? std::u16string{} : ansi ? utf16(c.narrow(second)) : c.wide(second);
             return 1;
-        case text_length: return win->title.size();
-        case get_text: return copy_text(c, second, int(first), win->title);
+        case text_length: return ansi ? utf8(win->title).size() : win->title.size();
+        case get_text:
+            if (ansi) return narrow_text(c,second,int(first),win->title);
+            return copy_text(c, second, int(first), win->title);
         default: return 0;
         }
     }
@@ -2564,6 +2552,14 @@ struct Gui::Impl {
 
     Va invoke(std::string_view name, Call& c) {
         if (name == "PostMessageW") return post(c, c.arg(0), Word(c.arg(1)), c.arg(2), c.arg(3));
+        if (window_classes::Registry::supports(name)) {
+            window_classes::Ref entry;
+            if (name.find("ClassLong")!=name.npos || name.ends_with("ClassWord") || name=="IsWindowUnicode") {
+                std::lock_guard lock(queue_mutex);
+                if (auto win=window(c.arg(0))) entry=win->registration;
+            }
+            return class_table.dispatch(name,c,common_controls,entry);
+        }
         // The current offscreen backend has one GUI thread. Do not let a
         // worker's failed request overwrite the main thread's dialog error.
         const bool picker_call=name.starts_with("GetOpenFileName") || name.starts_with("GetSaveFileName");
@@ -2655,10 +2651,7 @@ struct Gui::Impl {
         if (name == "FindWindowW" || name == "FindWindowExW") return find_window(c, name == "FindWindowExW");
         if (name == "EnumDisplayMonitors") return enumerate_monitors(c);
         if (name == "MapWindowPoints") return map_points(c, c.arg(0), c.arg(1), c.arg(2), Word(c.arg(3)), true);
-        if (name == "RegisterClassW" || name == "RegisterClassExW")
-            return register_class(c, name == "RegisterClassExW");
-        if (name == "UnregisterClassW") return unregister_class(c);
-        if (name == "CreateWindowExW") return create_window(c);
+        if (name == "CreateWindowExW" || name == "CreateWindowExA") return create_window(c,name.ends_with('W'));
         if (name.starts_with("MessageBox")) return message_box(name, c);
         if (name == "TaskDialogIndirect") return task_dialog(c);
         if (name == "TaskDialog") return dialogs::Task::interactive;
@@ -2690,7 +2683,7 @@ struct Gui::Impl {
             auto win = window(m.hwnd);
             return win ? deliver(c, win, m.id, m.w, m.l) : 0;
         }
-        if (name == "CallWindowProcW") {
+        if (name == "CallWindowProcW" || name == "CallWindowProcA") {
             ++stats.messages;
             if (c.arg(0) == control_proc) {
                 auto win = window(c.arg(1));
@@ -2834,18 +2827,9 @@ struct Gui::Impl {
             return 1;
         }
         if (name == "GetClassNameA" || name == "GetWindowTextA") {
-            const auto capacity = int(c.arg(2));
-            if (capacity <= 0 || !c.arg(1)) return 0;
             const auto& text = name == "GetClassNameA" ? win->name :
                                win->edit ? win->edit->state.text : win->title;
-            auto bytes = utf8(text);
-            if (int(bytes.size()) >= capacity) {
-                auto end = std::size_t(capacity - 1);
-                while (end && (bytes[end] & 0xc0) == 0x80) --end;
-                bytes.resize(end);
-            }
-            c.memory.write(c.arg(1), bytes.c_str(), bytes.size() + 1);
-            return bytes.size();
+            return narrow_text(c,c.arg(1),int(c.arg(2)),text);
         }
         if (name == "CreateCaret") {
             if (c.arg(1) > 1 && !bitmaps.surface(c.arg(1))) return fail(c, 6);
@@ -2919,7 +2903,8 @@ struct Gui::Impl {
             return !intersection(screen_rect(win), desktop::screen).empty() || Word(c.arg(1)) ? desktop::monitor : 0;
         if (name == "ClientToScreen") return map_points(c, win->hwnd, 0, c.arg(1), 1, false);
         if (name == "ScreenToClient") return map_points(c, 0, win->hwnd, c.arg(1), 1, false);
-        if (name == "DefWindowProcW") return default_proc(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
+        if (name == "DefWindowProcW" || name == "DefWindowProcA")
+            return default_proc(c, win, Word(c.arg(1)), c.arg(2), c.arg(3),name.ends_with('A'));
         if (name == "DestroyWindow") { remove(c, win); return 1; }
         if (name == "SendMessageW") return send(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
         if (name == "ChangeWindowMessageFilterEx") return change_filter(c, win);
@@ -3011,7 +2996,7 @@ bool Gui::supports(std::string_view name) {
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",
         "SetWindowPos", "MoveWindow", "ClientToScreen", "ScreenToClient", "MapWindowPoints", "IsChild",
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
-        "RegisterClassW", "RegisterClassExW", "UnregisterClassW", "CreateWindowExW",
+        "CreateWindowExW", "CreateWindowExA", "DefWindowProcA", "CallWindowProcA",
         "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
         "GetOpenFileNameW", "GetOpenFileNameA", "GetSaveFileNameW", "GetSaveFileNameA", "CommDlgExtendedError",
         "TaskDialogIndirect", "TaskDialog", "MessageBoxW", "MessageBoxA", "MessageBoxExW",
@@ -3058,6 +3043,7 @@ bool Gui::supports(std::string_view name) {
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
     return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name) ||
+           window_classes::Registry::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);
 }
 
