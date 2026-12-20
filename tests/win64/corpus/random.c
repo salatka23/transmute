@@ -3,6 +3,7 @@ typedef BOOL (*Acquire)(HANDLE*,const void*,const void*,DWORD,DWORD);
 typedef BOOL (*Release)(HANDLE,DWORD);
 typedef BOOL (*Random)(HANDLE,DWORD,BYTE*);
 typedef DWORD (*SecureRandom)(HANDLE,BYTE*,DWORD,DWORD);
+typedef BOOL (*ProcessRandom)(BYTE*,size_t);
 API void* VirtualAlloc(void*,size_t,DWORD,DWORD);
 API BOOL VirtualProtect(void*,size_t,DWORD,DWORD*);
 API BOOL VirtualFree(void*,size_t,DWORD);
@@ -33,6 +34,14 @@ int main(void) {
         secure(NULL,bytes+1,1,0) != 0xc000000d) return 29;
     if (!release(ctx,0) || random(ctx,32,bytes) || GetLastError() != 6) return 30;
     if (release(other,1) || GetLastError() != 0x80090009 || release(other,0) || GetLastError() != 6) return 31;
+    HMODULE primitives=LoadLibraryA("bcryptprimitives.dll");
+    ProcessRandom process=(ProcessRandom)GetProcAddress(primitives,"ProcessPrng");
+    if (!process || GetProcAddress(cng,"ProcessPrng") || GetProcAddress(adv,"ProcessPrng")) return 33;
+    if (!process(NULL,0) || !process(bytes+1,8190) || bytes[0]!=0xfe || bytes[8191]!=0xef) return 34;
+    for (unsigned i=0;i<sizeof(first);++i) first[i]=bytes[1+i];
+    if (!process(bytes+1,sizeof(first)) || !memcmp(bytes+1,first,sizeof(first))) return 35;
+    // A 64-bit length must not wrap into an in-range 32-bit request.
+    if (process(bytes+1,0x100000020ull) || process(bytes+8191,2) || bytes[8191]!=0xef) return 36;
     if (!VirtualFree(bytes,0,0x8000)) return 32;
     printf("RNG handles=2 ephemeral bytes=8190 bounds=ok\n");
     return 0;

@@ -11,7 +11,7 @@ namespace {
 using Dword = std::uint32_t;
 constexpr Dword bad_flags = 0x80090009u, bad_keyset = 0x80090016u, bad_keyset_parameter = 0x8009001fu;
 
-bool generate(Memory& memory, Va address, Dword length) {
+bool generate(Memory& memory, Va address, Va length) {
     if (!address || length > UINT64_MAX - address) return false;
     const Va end = address + length;
     for (Va p = address; p < end;) {
@@ -32,7 +32,8 @@ bool generate(Memory& memory, Va address, Dword length) {
 
 bool RandomProviders::supports(std::string_view name) {
     return name == "CryptAcquireContextW" || name == "CryptAcquireContextA" ||
-           name == "CryptReleaseContext" || name == "CryptGenRandom" || name == "BCryptGenRandom";
+           name == "CryptReleaseContext" || name == "CryptGenRandom" || name == "BCryptGenRandom" ||
+           name == "ProcessPrng";
 }
 
 Va RandomProviders::dispatch(std::string_view name, Call& c) {
@@ -40,6 +41,11 @@ Va RandomProviders::dispatch(std::string_view name, Call& c) {
     const bool cng = name == "BCryptGenRandom";
     constexpr Dword invalid_parameter = 0xc000000du;
     try {
+        if (name=="ProcessPrng") {
+            // SIZE_T is 64 bits here, unlike the DWORD lengths in CryptoAPI.
+            if (!c.arg(1)) return 1;
+            return generate(c.memory,c.arg(0),c.arg(1)) ? 1 : fail(87);
+        }
         if (cng) {
             // The default CNG RNG does not require opening an algorithm provider.
             if (c.arg(0)) return 0xc0000008u;

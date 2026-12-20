@@ -136,6 +136,7 @@ bool Runtime::system_export(Name library, Name name) {
     }
     if (name == "ImageNtHeader") return library == "dbghelp.dll";
     if (name.starts_with("GetProcessImageFileName")) return library == "psapi.dll";
+    if (name=="ProcessPrng") return library=="bcryptprimitives.dll";
     if (name.starts_with("BCrypt")) return library == "bcrypt.dll";
     if (name.starts_with("WSA") || name == "socket" || name == "htons" || name == "htonl" ||
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
