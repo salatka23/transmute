@@ -71,7 +71,10 @@ struct EncodingInfo {
 
 struct StreamState {
     Word origin{}, length{}, capacity{}, position{};
-    bool open{true}, writable{true}, exposed{}, expandable{}, leave_open{};
+    bool open{true}, readable{true}, writable{true}, exposed{}, expandable{}, leave_open{};
+    bool file_backed{};
+    Va append_floor{};
+    FileCursor file;
 };
 
 struct CursorState {

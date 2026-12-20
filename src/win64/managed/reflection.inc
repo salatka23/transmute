@@ -276,6 +276,7 @@
         if (name == "get_Assembly") return assembly_object((type.token>>24) == 2 ? type.image : nullptr);
         if (name == "get_TypeHandle") return {args[0].bits,Kind::Handle,1};
         if (name == "get_IsArray") return Value::i4(type.kind == Vector);
+        if (name == "get_IsEnum") return Value::i4(enumeration(type) != nullptr);
         if (name == "get_IsValueType") return Value::i4(!reference_type(type));
         if (name == "get_IsPrimitive")
             return Value::i4((type.kind >= Boolean && type.kind <= R8) || type.kind == NativeInt || type.kind == NativeUInt);

@@ -76,6 +76,8 @@
         if (m.signature.instance || args.empty() || m.signature.args.front().kind != String)
             fail("unsupported System.IO.File signature");
         const auto& name = m.name;
+        if (name == "Open" || name == "OpenRead" || name == "OpenWrite" || name == "Create")
+            return file_factory(name,args);
         const bool exists = name == "Exists" && args.size() == 1;
         const auto path = string_view(args.front(),exists);
         if (path.empty() || path.find(char16_t{}) != View::npos) {

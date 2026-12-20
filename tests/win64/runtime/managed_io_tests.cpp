@@ -75,6 +75,40 @@ int main() {
     CHECK(!io(Action::AppendEncoded,name,text).error);
     CHECK(!io(Action::AppendEncoded,name,text).error);
     CHECK(io(Action::Read,name).data==Bytes({0xff,0xfe,0,0,'A',0,0,0,'A',0}));
+    // The stream and Win32 paths must share a single file table, even
+    // after a seek or truncate. Check the stored bytes outside the adapter.
+    {
+        using Op = managed::StreamAction;
+        CHECK(managed_open(fsys,std::u16string_view(u"x\0y",3),0x80000000,1,3).error==123);
+        CHECK(managed_open(fsys,u"missing",0x80000000,1,3).error==2);
+        auto stream=managed_open(fsys,path,0xc0000000,0,3);
+        CHECK(!stream.error && stream.cursor);
+        CHECK(managed_open(fsys,name,0x80000000,1,3).error==32);
+        CHECK(io(Action::Read,name).error==32);
+        auto& op=stream.cursor;
+        CHECK(op(Op::Length,0,{}).result==10);
+        CHECK(op(Op::SeekEnd,-4,{}).result==6);
+        Bytes buf(6,0xa5);
+        auto chunk=op(Op::Read,0,buf);
+        CHECK(!chunk.error && chunk.result==4 && buf==Bytes({0,0,'A',0,0xa5,0xa5}));
+        CHECK(op(Op::SeekCurrent,-11,{}).error==131);
+        CHECK(op(Op::SeekCurrent,-9,{}).result==1);
+        CHECK(op(Op::Write,0,buf).result==buf.size());
+        CHECK(op(Op::SetLength,-1,{}).error==87);
+        CHECK(!op(Op::SetLength,4,{}).error);
+        CHECK(op(Op::SeekCurrent,0,{}).result==7);
+        CHECK(!op(Op::Flush,0,{}).error);
+        CHECK(op(Op::SeekBegin,3,{}).result==3);
+        CHECK(op(Op::Read,0,buf).result==1 && buf[0]=='A');
+        CHECK(!op(Op::Read,0,buf).result);
+    }
+    {
+        auto only_read=managed_open(fsys,name,0x80000000,1,3);
+        CHECK(!only_read.error);
+        CHECK(only_read.cursor(managed::StreamAction::SetLength,0,{}).error==5);
+        std::ifstream saved(disk,std::ios::binary);
+        CHECK(saved && Bytes(std::istreambuf_iterator<char>(saved),{})==Bytes({0xff,0,0,'A'}));
+    }
     // Do not allocate a huge object for a sparse input.
     fs::resize_file(disk,(64ull<<20)+1);
     const auto large=io(Action::Read,name);
@@ -83,6 +117,7 @@ int main() {
     std::ofstream(sentinel)<<"untouched";
     fs::create_symlink(sentinel,root/"temp"/"shortcut");
     CHECK(io(Action::Write,u"shortcut",{1,2,3}).error!=0);
+    CHECK(managed_open(fsys,u"shortcut",0x40000000,1,2).error!=0);
     CHECK(fs::file_size(sentinel)==9);
     std::puts("managed file I/O shares guest paths, handles and size limits");
 }

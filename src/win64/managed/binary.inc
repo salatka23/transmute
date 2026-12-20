@@ -33,26 +33,26 @@
     }
     Text binary_chars(Value stream, EncodingInfo info, Va count) {
         auto& state = stream_state(stream);
-        const auto& data = require_array(object(stream).inner).elements;
-        auto at = [&](Word i) { return static_cast<Byte>(data[state.origin+state.position+i].integer()); };
         Text output;
-        while (output.size() < count && available(state)) {
-            const auto left = available(state);
-            unsigned width = 1;
+        while (output.size() < count) {
+            const auto position = stream_position(state);
+            const auto data = stream_read(stream,4);
+            if (data.empty()) break;
+            std::size_t width = 1;
             if (info.codec == Codec::Utf8) {
-                const auto lead = at(0);
-                if (lead >= 0xc2 && lead <= 0xf4) {
-                    const unsigned limit = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
-                    while (width < left && width < limit && (at(width) & 0xc0) == 0x80) ++width;
+                if (data[0] >= 0xc2 && data[0] <= 0xf4) {
+                    const std::size_t limit = data[0] < 0xe0 ? 2 : data[0] < 0xf0 ? 3 : 4;
+                    while (width < data.size() && width < limit && (data[width] & 0xc0) == 0x80) ++width;
                 }
             } else if (info.codec == Codec::Utf16LE || info.codec == Codec::Utf16BE) {
                 width = 2;
-                if (left >= 4) {
+                if (data.size() >= 4) {
                     const auto high = info.codec == Codec::Utf16LE ? 1 : 0;
-                    if ((at(high) & 0xfc) == 0xd8 && (at(high+2) & 0xfc) == 0xdc) width = 4;
+                    if ((data[high] & 0xfc) == 0xd8 && (data[high+2] & 0xfc) == 0xdc) width = 4;
                 }
             } else if (info.codec != Codec::Ascii) width = 4;
-            const auto chars = decode_text(stream_read(stream,width),info.codec,fallback(info));
+            if (width < data.size()) restore_position(state,position+width);
+            const auto chars = decode_text(Bytes(data).first(std::min(width,data.size())),info.codec,fallback(info));
             if (output.size()+chars.size() > count)
                 fault("System.ArgumentException","insufficient character buffer");
             append_text(output,chars);
@@ -90,15 +90,15 @@
         if (name == "Read7BitEncodedInt") return Value::i4(read_seven(stream));
         if (name == "PeekChar" || name == "ReadChar" || name == "Read") {
             auto& state = stream_state(stream);
-            const auto saved = state.position;
+            const auto saved = stream_position(state);
             Text chars;
             try {
                 chars = binary_chars(stream,info,1);
             } catch (...) {
-                state.position = saved;
+                restore_position(state,saved);
                 throw;
             }
-            if (name == "PeekChar") state.position = saved;
+            if (name == "PeekChar") restore_position(state,saved);
             if (chars.empty() && name == "ReadChar") end_of_stream();
             return Value::i4(chars.empty() ? UINT32_MAX : chars.front());
         }
@@ -115,7 +115,11 @@
     Value binary_write(const Method& m, std::span<const Value> args, const Item& writer) {
         const auto stream = writer.inner;
         const auto info = writer.encoding;
-        if (m.name == "Flush" && args.size() == 1) return {};
+        if (m.name == "Flush" && args.size() == 1) {
+            auto& state = stream_state(stream,true);
+            if (state.file) cursor_action(state,StreamAction::Flush);
+            return {};
+        }
         if (m.name == "Seek" && args.size() == 3) {
             const Value actual[]{stream,args[1],args[2]};
             return stream_api(m,actual);
@@ -165,7 +169,7 @@
             if (args.size() < 2 || args.size() > 4 || adapter.stream) fail("unsupported binary adapter constructor");
             if (args[1] == Value::ref()) fault("System.ArgumentNullException","null stream");
             const auto& stream = object(args[1],Item::Stream);
-            if (!stream.stream || !stream.stream->open || (!reader && !stream.stream->writable))
+            if (!stream.stream || !stream.stream->open || (reader ? !stream.stream->readable : !stream.stream->writable))
                 fault("System.ArgumentException","incompatible binary stream");
             adapter.inner = args[1];
             adapter.encoding = args.size() > 2 ? encoding_info(args[2]) : EncodingInfo{Codec::Utf8,false,!reader};
@@ -177,7 +181,7 @@
         if (!adapter.stream) fail("uninitialized binary adapter");
         if ((m.name == "Dispose" || m.name == "Close") && args.size() == 1) {
             if (adapter.stream->open && !adapter.stream->leave_open)
-                object(adapter.inner,Item::Stream).stream->open = false;
+                close_stream(*object(adapter.inner,Item::Stream).stream);
             if (reader) adapter.inner = Value::ref();
             adapter.stream->open = !reader && adapter.stream->leave_open;
             return {};

@@ -333,11 +333,12 @@ class Machine {
     Value initial(Type type) {
         if (type.kind != ValueType) return initial_scalar(type);
         type = assemblies_.definition(type);
+        if (const auto* info = enumeration(type)) return initial_scalar({info->kind});
         if ((type.token>>24) == 1 && type.image && type.image->type_name(type.token) == "System.RuntimeTypeHandle")
             return {0,Kind::Handle,1};
         if (!type.image || (!type.image->record(type.token) && !iterator_type(*type.image,type.token) &&
                             !pair_type(*type.image,type.token) && !async_type(*type.image,type.token)))
-            fail("unsupported managed value type");
+            fail("unsupported managed value type " + (type.image ? type.image->type_name(type.token) : "<unknown>"));
         return {0,Kind::Record,class_id(*type.image,type.token,{})};
     }
     Value storage(Value& record) {
@@ -441,7 +442,7 @@ class Machine {
         if ((token >> 24) == 27) return assemblies_.definition(context.bind(image.type_spec(token)));
         auto t = assemblies_.definition({Class,0,token,&image});
         if ((t.token >> 24) != 1) {
-            if (t.image->record(t.token)) t.kind = ValueType;
+            if (t.image->record(t.token) || enumeration(t)) t.kind = ValueType;
             return t;
         }
         const auto kind = primitive(t.image->type_name(t.token));
@@ -509,7 +510,8 @@ class Machine {
             }
             if (item.tag == Item::Stream) {
                 const auto type = expected.image->type_name(expected.token);
-                return type == "System.IO.Stream" || type == "System.IO.MemoryStream" || type == "System.IDisposable";
+                return type == "System.IO.Stream" || type == "System.IDisposable" ||
+                       type == (item.stream && item.stream->file_backed ? "System.IO.FileStream" : "System.IO.MemoryStream");
             }
             if (item.tag == Item::Encoding)
                 return encoding_matches(item.encoding.codec,expected.image->type_name(expected.token));
@@ -646,7 +648,10 @@ class Machine {
             if (!value.bits) return {};
             auto& item = object(value);
             if (item.tag == Item::Text || item.tag == Item::Builder) return item.text;
-            if (item.tag == Item::Box) return format(item.elements.at(0),item.content.kind,spec);
+            if (item.tag == Item::Box) {
+                if (const auto* info = enumeration(item.content)) return enum_text(*info,item.elements.at(0),spec);
+                return format(item.elements.at(0),item.content.kind,spec);
+            }
             fail("unsupported object formatting");
         }
         if (type == Boolean) return value.bits ? u"True" : u"False";
@@ -944,14 +949,17 @@ class Machine {
 #include "files.inc"
 #include "encoding.inc"
 #include "paths.inc"
+#include "filestream.inc"
 #include "streams.inc"
 #include "binary.inc"
 #include "linq.inc"
 #include "reflection.inc"
+#include "enums.inc"
 #include "async.inc"
 
     Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context,
                    unsigned depth) {
+        if (m.type == "System.Enum") return enum_api(m,args);
         if (task_type(m.type)) return async_api(m,args,context,depth);
         if (m.type == "System.Collections.ObjectModel.ReadOnlyCollection`1" && !args.empty()) {
             const auto& list = object(args[0],Item::ErrorList).elements;
@@ -968,7 +976,8 @@ class Machine {
             m.type == "System.Collections.IEnumerator") return cursor_api(m,args,depth);
         if (encoding_class(m.type)) return encoding_api(m,args);
         if (m.type == "System.IO.File") return file_api(m,args);
-        if (m.type == "System.IO.Stream" || m.type == "System.IO.MemoryStream") return stream_api(m,args);
+        if (m.type == "System.IO.Stream" || m.type == "System.IO.MemoryStream" || m.type == "System.IO.FileStream")
+            return stream_api(m,args);
         if (m.type == "System.IO.BinaryReader" || m.type == "System.IO.BinaryWriter") return binary_api(m,args);
         if (m.type == "System.IDisposable" && m.name == "Dispose" && args.size() == 1 && args[0].kind == Kind::Ref) {
             const auto tag = object(args[0]).tag;
@@ -1227,6 +1236,7 @@ class Machine {
             transfer(event.target_frame == frame_id ? event.target->handler : UINT32_MAX,event);
         };
         if (filter) push(exception_object);
+        Type constraint_type{};
         Byte constrained{};
         while (advance || in.pos < in.bytes.size()) {
             if (advance) {
@@ -1290,7 +1300,7 @@ class Machine {
                     } else {
                         auto kind = op == 0xdf ? Byte{NativeInt} : kinds[op-0x51];
                         if (address.kind == Kind::Element)
-                            kind = store_kind(object(Value::ref(address.bits>>32)).content.kind,kind);
+                            kind = store_kind(storage_kind(object(Value::ref(address.bits>>32)).content),kind);
                         dereference(address) = op == 0x51 ? v : convert(v,kind);
                     }
                     continue;
@@ -1329,7 +1339,7 @@ class Machine {
                     if (op == 0xa2) store_reference(array,index,value);
                     else {
                         auto& target = element(array,index);
-                        target = convert(value,store_kind(object(array).content.kind,kinds[op-0x9b]));
+                        target = convert(value,store_kind(storage_kind(object(array).content),kinds[op-0x9b]));
                     }
                     continue;
                 }
@@ -1403,7 +1413,8 @@ class Machine {
                         } else if (target.type == "System.Text.StringBuilder") self = allocate(Item::Builder);
                         else if (encoding_class(target.type)) self = allocate(Item::Encoding);
                         else if (target.type == completion_source) self = allocate(Item::CompletionSource);
-                        else if (target.type == "System.IO.MemoryStream") self = allocate(Item::Stream);
+                        else if (target.type == "System.IO.MemoryStream" || target.type == "System.IO.FileStream")
+                            self = allocate(Item::Stream);
                         else if (target.type == "System.IO.BinaryReader") self = allocate(Item::BinaryReader);
                         else if (target.type == "System.IO.BinaryWriter") self = allocate(Item::BinaryWriter);
                         else if (!exception_base(target.type).empty()) self = exception(target.type,{});
@@ -1429,7 +1440,10 @@ class Machine {
                     } else if (op == 0x6f) {
                         if (constrained) {
                             if (!actual.front().address()) fail("constrained call requires a managed address");
-                            if (constrained == Class || constrained == String || constrained == Object) {
+                            if (constrained == ValueType && enumeration(constraint_type)) {
+                                actual.front() = reflection_box(dereference(actual.front()),constraint_type);
+                                constrained = 0;
+                            } else if (constrained == Class || constrained == String || constrained == Object) {
                                 actual.front() = dereference(actual.front());
                                 object(actual.front());
                             }
@@ -1444,7 +1458,8 @@ class Machine {
                         auto& receiver = object(actual.front());
                         const auto tag = receiver.tag;
                         if (tag == Item::Instance) resolved = &virtual_method(target,actual.front(),next);
-                        else if (tag == Item::Box && receiver.content.kind == ValueType) {
+                        else if (tag == Item::Box && receiver.content.kind == ValueType &&
+                                 !enumeration(receiver.content)) {
                             resolved = &virtual_method(target,storage(receiver.elements.at(0)),next);
                             actual.front() = Value::address(Kind::Box,actual.front().bits,0);
                         } else if ((target.token >> 24) == 6 && (tag != Item::Delegate || target.name != "Invoke"))
@@ -1589,7 +1604,7 @@ class Machine {
                     const auto v = pop();
                     if (v.kind == Kind::Ref) { push(v); break; }
                     if (v.address() || v.kind == Kind::Function) fail("cannot box a managed address");
-                    if (type.kind == ValueType && (v.kind != Kind::Record || v.shape != initial(type).shape))
+                    if (type.kind == ValueType && (v.kind != initial(type).kind || v.shape != initial(type).shape))
                         fail("invalid boxed value type");
                     const auto ref = allocate(Item::Box);
                     heap_.grow(ref,sizeof(Value));
@@ -1650,7 +1665,8 @@ class Machine {
                 case 0xd3: push(convert(pop(),NativeInt)); break;
                 case 0xe0: push(convert(pop(),NativeUInt)); break;
                 case 0xfe16: // constrained. type, immediately followed by callvirt
-                    constrained = resolve_type(*m.image,in.number(4),context).kind;
+                    constraint_type = resolve_type(*m.image,in.number(4),context);
+                    constrained = constraint_type.kind;
                     if (!constrained || in.pos >= in.bytes.size() || in.bytes[in.pos] != 0x6f)
                         fail("invalid constrained prefix");
                     break;

@@ -26,6 +26,21 @@ struct PathReply {
     std::u16string path;
 };
 
+// A cursor owns one open guest file until Dispose or collection. Only
+// guest access, sharing and disposition flags cross this interface.
+// Read and Write use a call-scoped buffer and return a byte count. Seek
+// operations return the new absolute offset. SetLength never reopens a file.
+enum class StreamAction { Read, Write, SeekBegin, SeekCurrent, SeekEnd, Length, SetLength, Flush };
+struct StreamReply {
+    std::uint32_t error{};
+    Va result{};
+};
+using FileCursor = std::function<StreamReply(StreamAction, std::int64_t, std::span<std::uint8_t>)>;
+struct OpenReply {
+    std::uint32_t error{};
+    FileCursor cursor;
+};
+
 // Marshal each unique buffer once. Argument numbers in aliases refer to
 // the same temporary guest address and never receive independent copyouts.
 struct NativeBuffer {
@@ -47,6 +62,8 @@ struct Host {
     std::function<PathReply(std::u16string_view)> path{}; // empty requests the guest current directory
     std::function<Va(std::string_view dll, std::string_view symbol, std::span<const Va>,
                      std::span<NativeBuffer>)> invoke_buffers{};
+    std::function<OpenReply(std::u16string_view path, std::uint32_t access, std::uint32_t share,
+                            std::uint32_t disposition)> open{};
 };
 
 struct Result {

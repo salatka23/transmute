@@ -1,0 +1,9 @@
+[
+  {"args":["Lost"],"exit":63,"stdout":"Lost -1\n"},
+  {"args":["-1"],"exit":63,"stdout":"Lost -1\n"},
+  {"args":["mid"],"exit":5,"stdout":"Mid 5\n"},
+  {"args":["High"],"exit":63,"stdout":"High 127\n"},
+  {"args":["9"],"exit":9,"stdout":"9 9\n"},
+  {"args":["0"],"exit":0,"stdout":"Low 0\n"},
+  {"args":["-128"],"exit":0,"stdout":"-128 -128\n"}
+]

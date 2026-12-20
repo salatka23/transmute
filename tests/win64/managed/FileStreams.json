@@ -1,0 +1,52 @@
+[
+  {
+    "args": [
+      "x"
+    ],
+    "exit": 8,
+    "stdout": "8 bytes\n",
+    "files": {
+      "stream.txt": "saved x\n"
+    }
+  },
+  {
+    "args": [
+      "reader"
+    ],
+    "exit": 13,
+    "stdout": "13 bytes\n",
+    "files": {
+      "stream.txt": "saved reader\n"
+    }
+  },
+  {
+    "args": [
+      "Ω🐟🦀"
+    ],
+    "exit": 17,
+    "stdout": "17 bytes\n",
+    "files": {
+      "stream.txt": "saved Ω🐟🦀\n"
+    }
+  },
+  {
+    "args": [
+      "Café №3"
+    ],
+    "exit": 17,
+    "stdout": "17 bytes\n",
+    "files": {
+      "stream.txt": "saved Café №3\n"
+    }
+  },
+  {
+    "args": [
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    ],
+    "exit": 24,
+    "stdout": "152 bytes\n",
+    "files": {
+      "stream.txt": "saved zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n"
+    }
+  }
+]

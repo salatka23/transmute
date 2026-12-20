@@ -106,6 +106,9 @@ Va Runtime::run_managed(GuestThread& t) {
     auto file = [&](managed::FileAction action, std::u16string_view name, std::span<const std::uint8_t> data) {
         return managed_file(files_,action,name,data);
     };
+    auto open = [&](std::u16string_view name, std::uint32_t access, std::uint32_t share, std::uint32_t disposition) {
+        return managed_open(files_,name,access,share,disposition);
+    };
     auto full_path = [&](std::u16string_view name) -> managed::PathReply {
         try {
             if (name.size() >= 32768) return {206,{}};
@@ -178,7 +181,7 @@ Va Runtime::run_managed(GuestThread& t) {
         progress(0);
         const auto budget = limit - t.engine.counters().instructions();
         auto result = managed::execute(memory_,image_base_,image.size(),cli,arguments,budget,
-                                      {write,invoke,progress,assembly,file,full_path,invoke_buffers});
+                                      {write,invoke,progress,assembly,file,full_path,invoke_buffers,open});
         progress(result.instructions);
         stats_.managed_methods = result.methods;
         stats_.managed_native_calls = result.native_calls;

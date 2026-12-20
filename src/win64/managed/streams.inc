@@ -68,6 +68,7 @@
     }
     void stream_write(Value self, Bytes bytes) {
         auto& state = stream_state(self,true);
+        if (state.file) return file_stream_write(state,bytes);
         const Va end = state.position+bytes.size();
         if (end > INT32_MAX-state.origin) fault("System.IO.IOException","stream too long");
         stream_reserve(self,end);
@@ -79,6 +80,7 @@
     }
     std::vector<Byte> stream_read(Value self, Va count) {
         auto& state = stream_state(self);
+        if (state.file) return file_stream_read(state,count);
         const auto& source = require_array(object(self).inner).elements;
         std::vector<Byte> result(std::min<Va>(count,available(state)));
         for (auto& byte : result) byte = static_cast<Byte>(source[state.origin+state.position++].integer());
@@ -89,7 +91,8 @@
         const auto self = args[0];
         const auto& name = m.name;
         if (name == ".ctor") {
-            stream_ctor(m,args);
+            if (m.type == "System.IO.FileStream") file_stream_ctor(m,args);
+            else stream_ctor(m,args);
             return {};
         }
         auto& owner = object(self,Item::Stream);
@@ -97,31 +100,53 @@
         auto& state = *owner.stream;
         if (args.size() == 1) {
             if (name == "Dispose" || name == "Close") {
-                state.open = false;
+                close_stream(state);
                 return {};
             }
-            if (name == "Flush") return {};
-            if (name == "get_CanRead" || name == "get_CanSeek") return Value::i4(state.open);
+            if (name == "get_CanRead") return Value::i4(state.open && state.readable);
+            if (name == "get_CanSeek") return Value::i4(state.open);
+            if (state.file_backed && name == "get_Name") return owner.inner;
+            if (state.file_backed && name == "get_IsAsync") return Value::i4(0);
+            if (!state.file_backed && name == "Flush") return {};
             if (name == "get_CanWrite") return Value::i4(state.open && state.writable);
             if (name == "get_CanTimeout") return Value::i4(0);
             if (name == "GetBuffer") {
                 if (!state.exposed) fault("System.UnauthorizedAccessException","inaccessible stream buffer");
                 return owner.inner;
             }
-            if (name == "ToArray") return stream_snapshot(self);
+            if (name == "ToArray" && !state.file_backed) return stream_snapshot(self);
         }
         stream_state(self);
+        if (state.file && name == "Flush" && (args.size() == 1 || args.size() == 2)) {
+            if (state.writable && (args.size() == 1 || args[1].bits)) cursor_action(state,StreamAction::Flush);
+            return {};
+        }
         if (args.size() == 1) {
-            if (name == "get_Length") return {state.length,Kind::Long};
-            if (name == "get_Position") return {state.position,Kind::Long};
-            if (name == "get_Capacity") return Value::i4(state.capacity);
+            if (name == "get_Length")
+                return {state.file ? cursor_action(state,StreamAction::Length) : state.length,Kind::Long};
+            if (name == "get_Position") return {stream_position(state),Kind::Long};
+            if (name == "get_Capacity" && !state.file) return Value::i4(state.capacity);
             if (name == "ReadByte") {
+                if (state.file) {
+                    const auto byte = file_stream_read(state,1);
+                    return Value::i4(byte.empty() ? UINT32_MAX : byte[0]);
+                }
                 if (!available(state)) return Value::i4(UINT32_MAX);
                 return require_array(owner.inner).elements[state.origin+state.position++];
             }
         }
         if (args.size() == 2 && (name == "set_Position" || name == "SetLength" || name == "set_Capacity")) {
             const auto size = nonnegative(args[1]);
+            if (state.file) {
+                if (name == "set_Position") file_seek(state,static_cast<std::int64_t>(size),0);
+                else if (name == "SetLength") {
+                    stream_state(self,true);
+                    if (size < state.append_floor) fault("System.IO.IOException","truncate before append start");
+                    cursor_action(state,StreamAction::SetLength,static_cast<std::int64_t>(size));
+                    if (stream_position(state) > size) restore_position(state,size);
+                } else fail("unsupported file stream capacity");
+                return {};
+            }
             if (size > INT32_MAX-state.origin) fault("System.ArgumentOutOfRangeException","invalid stream length");
             if (name == "set_Position") state.position = static_cast<Word>(size);
             else if (name == "set_Capacity") stream_reserve(self,size,true);
@@ -139,6 +164,7 @@
         }
         if (name == "Seek" && args.size() == 3) {
             const auto offset = args[1].integer(), origin = args[2].integer();
+            if (state.file) return {file_seek(state,offset,origin),Kind::Long};
             if (origin < 0 || origin > 2) fault("System.ArgumentException","invalid seek origin");
             const auto base = origin == 0 ? 0 : origin == 1 ? state.position : state.length;
             if (offset < -static_cast<std::int64_t>(base)) fault("System.IO.IOException","seek before stream");
@@ -171,6 +197,20 @@
             if (args.size() == 3 && args[2].integer() <= 0)
                 fault("System.ArgumentOutOfRangeException","invalid copy buffer size");
             stream_state(args[1],true);
+            if (state.file) {
+                if (name != "CopyTo") fail("unsupported FileStream copy method");
+                const auto position = stream_position(state), length = cursor_action(state,StreamAction::Length);
+                const Va chunk = args.size() == 3 ? std::min<Va>(65536,args[2].bits) : 65536;
+                // Bound the loop by the initially available bytes, even if
+                // the destination aliases a file being read.
+                for (Va left = length > position ? length-position : 0; left;) {
+                    const auto bytes = stream_read(self,std::min(chunk,left));
+                    if (bytes.empty()) break;
+                    stream_write(args[1],bytes);
+                    left -= bytes.size();
+                }
+                return {};
+            }
             const auto old = state.position;
             if (name == "WriteTo") state.position = 0;
             const auto bytes = stream_read(self,state.length);
@@ -178,5 +218,5 @@
             stream_write(args[1],bytes);
             return {};
         }
-        fail("unsupported memory stream member " + name);
+        fail("unsupported stream member " + name);
     }
