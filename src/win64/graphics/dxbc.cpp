@@ -224,6 +224,20 @@ inline float4 tm_ftou(float4 x) {
     uint4 i = uint4(clamp(x,0.0f,4294967040.0f));
     return as_type<float4>(select(i,uint4(0xffffffffu),x >= 4294967296.0f));
 }
+// An R32_FLOAT SRV of a depth allocation has one physical component.
+// Use a typed Metal depth parameter so G/B never replicate the depth.
+#ifndef TM_DEPTH_MASK
+#define TM_DEPTH_MASK 0u
+#endif
+template<bool D> struct tm_view { using type = texture2d<float>; };
+template<> struct tm_view<true> { using type = depth2d<float>; };
+inline float4 tm_channels(float d) { return float4(d,0.0f,0.0f,1.0f); }
+inline float4 tm_channels(float4 rgba) { return rgba; }
+inline float4 tm_load(depth2d<float> tex, uint4 p, uint alpha) {
+    if (p.w >= tex.get_num_mip_levels() || p.x >= tex.get_width(p.w) || p.y >= tex.get_height(p.w))
+        return float4(0,0,0,float(alpha));
+    return tm_channels(tex.read(p.xy,p.w));
+}
 inline float4 tm_load(texture2d<float> tex, uint4 p, uint alpha) {
     if (p.w >= tex.get_num_mip_levels() || p.x >= tex.get_width(p.w) || p.y >= tex.get_height(p.w))
         return float4(0,0,0,float(alpha));
@@ -347,9 +361,15 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
             }
             if ((program.textures | program.loads) & (1u << i)) {
                 if (comma) program.msl += ", ";
-                program.msl += program.cube_textures & (1u << i) ? "texturecube" : "texture2d";
-                if (program.array_textures & (1u << i)) program.msl += "_array";
-                program.msl += "<float> t" + slot + " [[texture(" + slot + ")]]";
+                const auto bit = 1u << i;
+                if ((program.cube_textures | program.array_textures) & bit) {
+                    program.msl += program.cube_textures & bit ? "texturecube" : "texture2d";
+                    if (program.array_textures & bit) program.msl += "_array";
+                    program.msl += "<float>";
+                } else {
+                    program.msl += "tm_view<(TM_DEPTH_MASK & " + std::to_string(bit) + "u) != 0u>::type";
+                }
+                program.msl += " t" + slot + " [[texture(" + slot + ")]]";
                 comma = true;
             }
             if (program.stores & (1u << i)) {
@@ -650,7 +670,7 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
                          view + ".get_array_size()-1u)))";
         }
         if (explicit_lod) arguments += ", level(" + source(words,true).value + ")";
-        return view + ".sample(" + arguments + ")" + swizzle(shape);
+        return "tm_channels(" + view + ".sample(" + arguments + "))" + swizzle(shape);
     }
 
     std::string load(Words& words) {

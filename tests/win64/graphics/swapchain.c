@@ -46,7 +46,8 @@ typedef void (*copy)(object*,object*,object*);
 #define SLOT(kind,obj,slot) ((kind)(obj)->vtable[slot])
 #define RELEASE(obj) SLOT(ref,obj,2)(obj)
 #define BUFFER() SLOT(get_buffer,chain,9)(chain,0,&texture_iid,&back)
-#define VIEW() SLOT(make_view,device,9)(device,back,0,&view)
+// Presentable buffers permit typed sRGB views of a linear swap chain.
+#define VIEW(f) SLOT(make_view,device,9)(device,back,srgb?(const u32[]){f,4,0,0,0}:0,&view)
 #define RESIZE(w,h,f) SLOT(resize,chain,13)(chain,0,w,h,f,0)
 #define DESC() SLOT(read_desc,chain,12)(chain,&actual)
 #define COUNT() SLOT(get_count,chain,17)(chain,&frames)
@@ -90,7 +91,7 @@ static int pattern(u32 width,u32 height,u32 format) {
     return 1;
 }
 
-int entry(void) {
+int entry(u32 srgb) {
     hwnd=CreateWindowExW(0,W("STATIC"),W("Swap chain"),0,0,0,8,6,0,0,GetModuleHandleW(0),0);
     if (!hwnd || IsWindowVisible(hwnd) || !(dc=GetDC(hwnd))) return 1;
     desc.window=(handle)0x777;
@@ -113,13 +114,13 @@ int entry(void) {
     texture_desc actual_color;
     SLOT(describe,back,10)(back,&actual_color);
     if (actual_color.width!=8 || actual_color.height!=6 || actual_color.format!=28 ||
-        actual_color.bind!=0x20 || VIEW()) return 9;
+        actual_color.bind!=0x20 || VIEW(29)) return 9;
     SLOT(clear,context,50)(context,view,first);
     if (SetPixel(dc,2,1,0x123456)!=0x123456 || SHOW(0,1) || COUNT() || frames ||
         GetPixel(dc,2,1)!=0x123456 || !SHOW(5,0) || COUNT() || frames) return 10;
     if (SHOW(0,0) || COUNT() || frames!=1) return 11;
     for (int y=0;y<6;++y) for (int x=0;x<8;++x)
-        if (GetPixel(dc,x,y)!=0x004080ff) return 12;
+        if (GetPixel(dc,x,y)!=(srgb?0x0089bcff:0x004080ff)) return 12;
     if (!pattern(8,6,28) || COUNT() || frames!=2) return 13;
     SLOT(bind,context,33)(context,1,&view,0);
     if (!RELEASE(back) || !RELEASE(view) || RESIZE(4,3,87)!=INVALID_CALL) return 14;
@@ -130,11 +131,11 @@ int entry(void) {
     if (!pattern(4,3,87) || COUNT() || frames!=3 || !RELEASE(back)) return 16;
     if (!ReleaseDC(hwnd,dc) || !SetWindowPos(hwnd,0,0,0,10,7,6) || !(dc=GetDC(hwnd)) ||
         RESIZE(0,0,0) || DESC() || actual.width!=10 || actual.height!=7 || actual.format!=87 ||
-        BUFFER() || VIEW()) return 17;
+        BUFFER() || VIEW(91)) return 17;
     SLOT(clear,context,50)(context,view,last);
     if (SHOW(0,0) || COUNT() || frames!=4 || RELEASE(view)) return 18;
     for (int y=0;y<7;++y) for (int x=0;x<10;++x)
-        if (GetPixel(dc,x,y)!=0x00ff8040) return 19;
+        if (GetPixel(dc,x,y)!=(srgb?0x00ffbc89:0x00ff8040)) return 19;
     if (IsWindowVisible(hwnd) || !ReleaseDC(hwnd,dc) || !DestroyWindow(hwnd) ||
         !SHOW(0,0) || !RESIZE(0,0,0) || COUNT() || frames!=4) return 20;
     // The acquired texture keeps its device alive, even after the surface

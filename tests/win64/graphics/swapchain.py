@@ -1,4 +1,5 @@
 """Prove Metal frames reach only the owned guest's hidden AppKit surface."""
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -8,13 +9,13 @@ import tempfile
 import time
 
 runner, fixture, scratch = map(Path, sys.argv[1:])
-for mode in ("interp", "jit"):
+for mode, srgb in product(("interp", "jit"), (0, 1)):
     with tempfile.TemporaryDirectory(dir=scratch) as root:
         home = str(Path(root).resolve())
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, TMPDIR=home)
         start = time.perf_counter()
         run = subprocess.run(
-            [runner, "--engine", mode, "--stats", "--prefix", root, fixture],
+            [runner, "--engine", mode, "--stats", "--prefix", root, "--arg", str(srgb), fixture],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=30, env=env,
         )
         elapsed = time.perf_counter() - start
@@ -28,5 +29,5 @@ for mode in ("interp", "jit"):
             assert stats["host"] == "arm64" and stats["jit_instructions"] and not stats["interpreted"], stats
         else:
             assert stats["interpreted"] and not stats["jit_instructions"], stats
-        print(f"{mode} wall_ms={1000 * elapsed:.2f} presents={stats['presents']} "
+        print(f"{mode} srgb={srgb} wall_ms={1000 * elapsed:.2f} presents={stats['presents']} "
               f"metal_ns={stats['metal_ns']} readback_bytes={stats['readback_bytes']}")

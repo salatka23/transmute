@@ -53,7 +53,7 @@ std::uint32_t implicit_alpha(const std::array<Image,8>& textures, unsigned loads
         case Format::R16: case Format::Rg16:
         case Format::R16F: case Format::Rg16F:
         case Format::Bc4: case Format::Bc4Signed: case Format::Bc5: case Format::Bc5Signed:
-        case Format::R32F: case Format::Rg32F: alpha |= 1u << i; break;
+        case Format::R32F: case Format::Rg32F: case Format::Depth32: alpha |= 1u << i; break;
         default: break;
         }
     }
@@ -71,6 +71,23 @@ std::optional<StageInfo> stage_info(const TextureBindings& input, const std::arr
     for (unsigned i = 0; i < constants.size(); ++i)
         if (constants[i]) info[i+3] = static_cast<std::uint32_t>(constants[i]->object.length/16);
     return info;
+}
+
+Format linear(Format format) {
+    if (format == Format::Rgba8Srgb) return Format::Rgba8;
+    if (format == Format::Bgra8Srgb) return Format::Bgra8;
+    return format;
+}
+
+// Metal blits require matching formats. A view of the source using
+// the destination encoding performs a byte copy with no color transfer.
+id<MTLTexture> copy_source(const Image& dst, const Image& src) {
+    if (src->format == dst->format) return src->object;
+    if (linear(src->format) != linear(dst->format))
+        throw std::invalid_argument("incompatible Metal texture encoding");
+    auto view = [src->object newTextureViewWithPixelFormat:dst->object.pixelFormat];
+    if (!view) throw std::runtime_error("Metal copy view unavailable");
+    return view;
 }
 
 MTLPixelFormat pixel_format(Format format) {
@@ -262,12 +279,14 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
         // the GPU across command boundaries, including separate clears.
         if (format == Format::Depth32) {
             desc.storageMode = MTLStorageModePrivate;
-            desc.usage = MTLTextureUsageRenderTarget;
+            desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         } else {
             desc.storageMode = MTLStorageModeShared;
             desc.usage = render_target ? MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead
                                        : MTLTextureUsageShaderRead;
             if (writable) desc.usage |= MTLTextureUsageShaderWrite;
+            if (linear(format) == Format::Rgba8 || linear(format) == Format::Bgra8)
+                desc.usage |= MTLTextureUsagePixelFormatView;
         }
         auto image = std::make_shared<Texture>();
         image->object = [impl_->device newTextureWithDescriptor:desc];
@@ -279,27 +298,29 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
 }
 
 Image Queue::view(const Image& image, unsigned first_level, unsigned levels,
-                  unsigned first_layer, unsigned layers, bool array, bool cube) {
+                  unsigned first_layer, unsigned layers, bool array, bool cube, std::optional<Format> format) {
     if (!image || !levels || first_level >= image->object.mipmapLevelCount ||
         levels > image->object.mipmapLevelCount-first_level || !layers ||
         first_layer >= image->object.arrayLength || layers > image->object.arrayLength-first_layer ||
         (!array && layers != (cube ? 6u : 1u)) ||
         (cube && (first_layer%6 || layers%6 || image->object.width != image->object.height)))
         throw std::invalid_argument("invalid Metal texture view");
+    const auto encoding = format.value_or(image->format);
+    if (linear(encoding) != linear(image->format)) throw std::invalid_argument("incompatible Metal texture view");
     // Cube resources retain their 2D array storage so D3D subresource
     // transfers and planar views can address individual faces.
     auto type = cube ? (array ? MTLTextureTypeCubeArray : MTLTextureTypeCube)
                      : (array ? MTLTextureType2DArray : MTLTextureType2D);
     if (levels == image->object.mipmapLevelCount && layers == image->object.arrayLength &&
-        type == image->object.textureType) return image;
+        type == image->object.textureType && encoding == image->format) return image;
     @autoreleasepool {
         auto result = std::make_shared<Texture>();
-        result->object = [image->object newTextureViewWithPixelFormat:image->object.pixelFormat
+        result->object = [image->object newTextureViewWithPixelFormat:pixel_format(encoding)
                                                           textureType:type
                                                                levels:NSMakeRange(first_level,levels)
                                                                slices:NSMakeRange(first_layer,layers)];
         if (!result->object) throw std::runtime_error("Metal texture view unavailable");
-        result->format = image->format;
+        result->format = encoding;
         result->render_target = image->render_target;
         return result;
     }
@@ -354,7 +375,7 @@ std::uint64_t Queue::clear_depth(const Image& image, float value) {
 
 std::uint64_t Queue::copy(const Image& dst, const Image& src) {
     if (!src || !dst || src == dst || src->object.width != dst->object.width ||
-        src->object.height != dst->object.height || src->object.pixelFormat != dst->object.pixelFormat ||
+        src->object.height != dst->object.height ||
         src->object.mipmapLevelCount != dst->object.mipmapLevelCount ||
         src->object.arrayLength != dst->object.arrayLength)
         throw std::invalid_argument("incompatible Metal texture copy");
@@ -362,7 +383,7 @@ std::uint64_t Queue::copy(const Image& dst, const Image& src) {
         auto commands = [impl_->commands commandBuffer];
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
-        [blit copyFromTexture:src->object toTexture:dst->object];
+        [blit copyFromTexture:copy_source(dst,src) toTexture:dst->object];
         [blit endEncoding];
         return complete(commands);
     }
@@ -379,14 +400,13 @@ std::uint64_t Queue::copy_region(const Image& dst, ImageOrigin to, const Image& 
                aligned(image->format,p.x,p.x+width,w) && aligned(image->format,p.y,p.y+height,h);
     };
     if (!width || !height || !fits(src,from) || !fits(dst,to) ||
-        (src == dst && from.layer == to.layer && from.level == to.level) ||
-        src->object.pixelFormat != dst->object.pixelFormat)
+        (src == dst && from.layer == to.layer && from.level == to.level))
         throw std::invalid_argument("invalid Metal texture copy region");
     @autoreleasepool {
         auto commands = [impl_->commands commandBuffer];
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
-        [blit copyFromTexture:src->object sourceSlice:from.layer sourceLevel:from.level
+        [blit copyFromTexture:copy_source(dst,src) sourceSlice:from.layer sourceLevel:from.level
                  sourceOrigin:MTLOriginMake(from.x,from.y,0) sourceSize:MTLSizeMake(width,height,1)
                     toTexture:dst->object destinationSlice:to.layer destinationLevel:to.level
             destinationOrigin:MTLOriginMake(to.x,to.y,0)];
