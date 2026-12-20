@@ -1,4 +1,4 @@
-#include "win64/jit/a64.hpp"
+#include "win64/jit/integer.hpp"
 #include "win64/jit/block.hpp"
 #include "win64/jit/neon.hpp"
 #include "win64/jit/loop.hpp"
@@ -9,12 +9,13 @@ namespace transmute::win64::jit {
 namespace {
 
 bool branch(Op op) {
-    return op == Op::Jmp || op == Op::Jcc || op == Op::Call || op == Op::Ret;
+    return op == Op::Jmp || op == Op::Jcc || op == Op::Call || op == Op::Ret ||
+           op == Op::Movs || op == Op::Lods || op == Op::Stos || op == Op::Cmps || op == Op::Scas;
 }
 
 bool may_fault(const Decoded& d) {
     return d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea)
-        || (d.op == Op::Simd && neon_fp(d))
+        || (d.op == Op::Simd && neon_fp(d)) || d.op == Op::Div || d.op == Op::Idiv
         || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop;
 }
 
@@ -43,10 +44,7 @@ bool need_flags(std::span<const Decoded> tail) {
 // Guest register indices never identify host registers. x19 is Cpu*, x20
 // is Frame*, x21..24 retain operands across checked memory/helper calls.
 // Apple's reserved x18 and the caller's platform TLS remain untouched.
-class Emitter : public a64::Code {
-    static constexpr U cpu = 19, frame = 20, lhs = 21, rhs = 22, result = 23, aux = 24;
-    static constexpr U flags_at = offsetof(Cpu, rflags), rip_at = offsetof(Cpu, rip);
-    static constexpr U reg(U guest) { return offsetof(Cpu, gpr) + 8 * guest; }
+class Emitter : public IntegerCode {
     std::vector<std::size_t> failures;
     std::size_t retired{};
 
@@ -211,6 +209,73 @@ class Emitter : public a64::Code {
         }
     }
 
+    // One restartable REP iteration is one engine step. Keep the faulting
+    // RIP until every memory access succeeds, then update the indices,
+    // count and continuation address in guest architectural state.
+    void string_operation(const Decoded& d) {
+        const bool compare = d.op == Op::Cmps || d.op == Op::Scas;
+        const bool source = d.op == Op::Movs || d.op == Op::Lods || d.op == Op::Cmps;
+        const auto width = d.dst.width;
+        std::size_t zero_count{};
+        if (d.rep) {
+            load(aux,cpu,reg(Rcx));
+            if (d.addr32) mov(aux,aux,false);
+            zero_count = mark();
+            emit(0xb4000000 | aux); // CBZ count,next
+        }
+        Operand accumulator;
+        accumulator.kind = Kind::Reg;
+        accumulator.reg = Rax;
+        accumulator.width = width;
+        auto transfer = d;
+        if (compare) {
+            transfer.op = Op::Cmp;
+            transfer.src = d.dst;
+            transfer.dst = source ? d.src : accumulator;
+            alu(transfer,true);
+        } else {
+            get(d, source ? d.src : accumulator, result);
+            if (d.op == Op::Lods) transfer.dst = accumulator;
+            put(transfer,result);
+        }
+        // Increment by bytes - 2*bytes*DF. Address-size override affects
+        // both the index and count registers independently of element size.
+        const U bytes = width / 8;
+        load(9,cpu,flags_at);
+        extract(9,9,1,10);
+        imm(10,bytes);
+        rr(0x4b000000 | ((std::countr_zero(bytes)+1) << 10),10,10,9);
+        auto advance = [&](U index) {
+            load(11,cpu,reg(index));
+            add(11,11,10,0,!d.addr32);
+            store(11,cpu,reg(index));
+        };
+        if (source) advance(Rsi);
+        if (d.op != Op::Lods) advance(Rdi);
+        std::size_t repeat{}, exhausted{};
+        if (d.rep) {
+            // cmp and memory helpers preserve x24, the saved original count.
+            offset(aux,aux,-1);
+            store(aux,cpu,reg(Rcx));
+            if (compare) {
+                exhausted = mark();
+                emit(0xb4000000 | aux); // CBZ count,next
+                load(9,cpu,flags_at);
+                extract(9,9,1,6);
+                repeat = mark();
+                emit((d.rep == 0xf3 ? 0xb5000000 : 0xb4000000) | 9); // REPE / REPNE
+            } else {
+                repeat = mark();
+                emit(0xb5000000 | aux);
+            }
+            fix19(zero_count,mark());
+            if (compare) fix19(exhausted,mark());
+        }
+        imm(9,d.next);
+        store(9,cpu,rip_at);
+        if (d.rep) fix19(repeat,mark());
+    }
+
     void vector_memory_access(const Decoded& d, const Operand& o) {
         address(d, o, 1);
         mov(0, frame);
@@ -239,6 +304,41 @@ class Emitter : public a64::Code {
             if (d.op == Op::Movsx || d.op == Op::Cbw)
                 extract(result, result, d.src.width, 0, true);
             put(d, result);
+            break;
+        case Op::Cwd:
+            get(d,d.src,result);
+            extract(result,result,1,d.src.width-1,true);
+            put(d,result);
+            break;
+        case Op::Bswap:
+            get(d,d.dst,rhs);
+            emit(d.dst.width == 64 ? 0xdac00ed7 : 0x5ac00ad7); // REV x23,x22 or w23,w22
+            put(d,result);
+            break;
+        case Op::Bsr: case Op::Bsf: case Op::Lzcnt: case Op::Tzcnt: case Op::Popcnt:
+            get(d,d.src,rhs);
+            scan(d);
+            break;
+        case Op::Imul: case Op::Mul:
+            if (d.dst.kind != Kind::None) alu(d,live);
+            else {
+                get(d,d.src,rhs);
+                wide_product(d);
+            }
+            break;
+        case Op::Div: case Op::Idiv:
+            get(d,d.src,rhs);
+            division(d);
+            check();
+            break;
+        case Op::Cld: case Op::Std:
+            load(9,cpu,flags_at);
+            imm(10,d.op == Op::Std);
+            insert(9,10,1,10);
+            store(9,cpu,flags_at);
+            break;
+        case Op::Movs: case Op::Stos: case Op::Lods: case Op::Cmps: case Op::Scas:
+            string_operation(d);
             break;
         case Op::Lea:
             address(d, d.src, result);
@@ -327,7 +427,11 @@ bool supported(const Decoded& d) {
     case Op::Shl: case Op::Shr: case Op::Sar: case Op::Push:
     case Op::Call: case Op::Ret: case Op::Jmp: case Op::Jcc: case Op::Setcc: case Op::Cmov:
         return true;
-    case Op::Imul: case Op::Pop: return d.dst.kind == Kind::Reg;
+    case Op::Imul: case Op::Mul: case Op::Div: case Op::Idiv: case Op::Cwd: case Op::Bswap:
+    case Op::Bsr: case Op::Bsf: case Op::Tzcnt: case Op::Lzcnt: case Op::Popcnt:
+    case Op::Movs: case Op::Lods: case Op::Stos: case Op::Cmps: case Op::Scas: case Op::Cld: case Op::Std:
+        return true;
+    case Op::Pop: return d.dst.kind == Kind::Reg;
     case Op::Rol: case Op::Ror: return d.dst.width >= 32;
     default: return false;
     }

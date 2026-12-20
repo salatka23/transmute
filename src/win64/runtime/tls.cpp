@@ -1,0 +1,136 @@
+#include "win64/runtime/runtime.hpp"
+
+#include <algorithm>
+#include <utility>
+
+namespace transmute::win64 {
+namespace {
+
+Va slot(Va teb, bool fiber, unsigned index) {
+    if (fiber) return teb + 0x15000 + 8ull * index;
+    if (index < 64) return teb + 0x1480 + 8ull * index;
+    return teb + 0x12000 + 8ull * (index-64);
+}
+
+void add(Counters& total, const Counters& c) {
+    total.interpreted += c.interpreted;
+    total.jit_instructions += c.jit_instructions;
+    total.jit_blocks += c.jit_blocks;
+    total.fallback += c.fallback;
+    total.translations += c.translations;
+    total.cache_hits += c.cache_hits;
+    total.invalidations += c.invalidations;
+    total.code_bytes += c.code_bytes;
+}
+
+} // namespace
+
+Counters Runtime::counters() const {
+    // All workers have joined before statistics are read.
+    auto result = main_.engine.counters();
+    add(result,worker_counters_);
+    return result;
+}
+
+std::optional<Va> Runtime::tls_api(std::string_view name, Call& c, GuestThread& t) {
+    if (name == "ExitThread" || name == "_endthreadex") {
+        t.exited = true;
+        t.exit_code = static_cast<unsigned>(c.arg(0));
+        return 0;
+    }
+    const bool fiber = name.starts_with("Fls");
+    if (!fiber && !name.starts_with("Tls")) return std::nullopt;
+    const auto op = name.substr(3);
+    auto& entries = fiber ? fls_ : tls_;
+    std::unique_lock lock(tls_mutex_);
+    if (op == "Alloc") {
+        auto it = std::find(entries.begin(),entries.end(),std::nullopt);
+        if (it == entries.end()) { c.error(8); return 0xffffffffu; }
+        *it = fiber ? c.arg(0) : 0;
+        return it-entries.begin();
+    }
+    auto index = static_cast<unsigned>(c.arg(0));
+    if (index >= entries.size() || !entries[index]) { c.error(87); return 0; }
+    const auto addr = slot(t.cpu.gs_base,fiber,index);
+    if (op == "GetValue" || op == "GetValue2") {
+        if (op == "GetValue" && !fiber) c.error(0);
+        return memory_.read<Va>(addr);
+    }
+    if (op == "SetValue") {
+        memory_.write(addr,c.arg(1));
+        return 1;
+    }
+    if (op == "Free") {
+        auto destructor = *entries[index];
+        std::vector<Va> pending;
+        for (auto teb : tebs_) {
+            const auto p = slot(teb,fiber,index);
+            auto value = memory_.read<Va>(p);
+            if (value && destructor) pending.push_back(value);
+            memory_.write<Va>(p,0);
+        }
+        entries[index].reset();
+        lock.unlock();
+        for (auto value : pending) t.call(destructor,std::array<Va,1>{value});
+        return 1;
+    }
+    return std::nullopt;
+}
+
+void Runtime::destroy_fls(GuestThread& t) {
+    for (unsigned index=0; index<fls_.size(); ++index) {
+        std::unique_lock lock(tls_mutex_);
+        const auto fn = fls_[index].value_or(0);
+        if (!fn) continue;
+        const auto p = slot(t.cpu.gs_base,true,index);
+        const auto value = memory_.read<Va>(p);
+        if (!value) continue;
+        memory_.write<Va>(p,0);
+        lock.unlock();
+        t.call(fn,std::array<Va,1>{value});
+    }
+}
+
+unsigned Runtime::worker(unsigned id, Va entry, Va argument) {
+    GuestThread t(memory_,options_.mode,options_.limit);
+    t.stop = &stopping_;
+    setup_thread(t,id);
+    const auto teb = t.cpu.gs_base;
+    const auto allocation = memory_.read<Va>(teb+0x10)-page_size;
+    const auto size = memory_.read<Va>(teb+8)-allocation;
+    auto cleanup = [&] {
+        std::lock_guard lock(tls_mutex_);
+        std::erase(tebs_,teb);
+        for (auto storage : t.tls_allocations) vm_.release(storage);
+        memory_.unmap(teb,0x20000);
+        memory_.unmap(allocation,size);
+        add(worker_counters_,t.engine.counters());
+        ++stats_.workers;
+        stats_.worker_services += t.service_count;
+        stats_.worker_callbacks += t.callbacks;
+    };
+    unsigned result;
+    try {
+        {
+            std::lock_guard lock(modules_mutex_);
+            const auto order = order_;
+            for (auto module : order) setup_tls(t,modules_.at(module));
+            for (auto module : order) notify(t,modules_.at(module),2);
+        }
+        auto rc = t.call(entry,std::array<Va,1>{argument},false);
+        result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
+        t.exited = false;
+        destroy_fls(t);
+        std::lock_guard lock(modules_mutex_);
+        const auto order = order_;
+        for (auto it=order.rbegin(); it!=order.rend(); ++it)
+            if (auto found=modules_.find(*it); found!=modules_.end()) notify(t,found->second,3);
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+    return result;
+}
+
+} // namespace transmute::win64

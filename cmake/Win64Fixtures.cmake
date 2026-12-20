@@ -90,3 +90,32 @@ win64_fixture(late64 DLL ENTRY DllMain HEADERS "${api_header}")
 win64_fixture(modules LIBS "${kernel_lib}" "${guest_dir}/math64.lib" HEADERS "${api_header}")
 add_dependencies(win64_fixture_modules win64_fixture_late64)
 win64_integration(m2_modules modules)
+
+# Compile the original FX self-modification program with local declarations.
+# Keep the corpus itself and the existing Windows toolchain untouched.
+set(fx_source "${PROJECT_SOURCE_DIR}/tests/fx/corpus/src/jit_smc.c")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fx_source}")
+file(READ "${fx_source}" smc)
+string(REGEX REPLACE "#include <[^>]+>" "" smc "${smc}")
+file(GENERATE OUTPUT "${guest_dir}/jit_smc.c" CONTENT "#include \"fx_compat.h\"\n${smc}")
+win64_import_library(msvcrt)
+set(crt_lib "${guest_dir}/msvcrt.lib")
+win64_fixture(jit_smc SOURCE "${guest_dir}/jit_smc.c" ENTRY main LIBS "${kernel_lib}" "${crt_lib}"
+    HEADERS "${api_header}" "${guest_source}/fx_compat.h")
+win64_fixture(seh LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"
+    FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
+win64_fixture(file_io LIBS "${kernel_lib}" HEADERS "${api_header}"
+    FLAGS -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
+win64_integration(m3_jit_smc jit_smc)
+win64_integration(m3_seh seh)
+win64_integration(m3_file_io file_io)
+win64_fixture(threads_tls LIBS "${kernel_lib}" HEADERS "${api_header}"
+    FLAGS -fno-unroll-loops LINK_FLAGS /include:_tls_used)
+win64_integration(m3_threads_tls threads_tls)
+add_test(NAME win64_m3_hardened_smc COMMAND sh
+    "${PROJECT_SOURCE_DIR}/tests/win64/host/hardened_jit.sh"
+    "$<TARGET_FILE:transmute-win64>" "${CMAKE_CURRENT_BINARY_DIR}"
+    --engine jit --stats "${guest_dir}/jit_smc.exe")
+set_tests_properties(win64_m3_hardened_smc PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"jit_instructions\":[1-9][0-9]+,\"interpreted\":0,\"fallback\":0.*\"invalidations\":2[0-9][0-9][0-9]"
+    TIMEOUT 30)

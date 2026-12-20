@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -10,6 +11,8 @@
 #include <vector>
 
 namespace transmute::win64 {
+
+namespace darwin { class Child; }
 
 struct FileError : std::runtime_error {
     unsigned code; // Win32 last-error value
@@ -20,6 +23,7 @@ struct FileError : std::runtime_error {
 // fail with ERROR_NO_UNICODE_TRANSLATION. Paths reject embedded NUL separately.
 std::string utf8(std::u16string_view text);
 std::u16string utf16(std::string_view text);
+std::u16string fold_case(std::u16string_view text);
 
 struct FileInfo {
     std::u16string name;
@@ -54,6 +58,8 @@ public:
 
 private:
     friend class Files;
+    friend class darwin::Child;
+    int descriptor() const noexcept;
     struct Impl;
     explicit File(std::unique_ptr<Impl>);
     std::unique_ptr<Impl> impl_;
@@ -83,6 +89,11 @@ public:
     void set_current_directory(std::u16string_view path);
 
 private:
+    friend class Registry;
+    // Serialize a prefix state update between processes. The callback
+    // returns true to atomically replace the previous state.
+    void update_state(std::string_view name, std::size_t limit,
+                      const std::function<bool(std::vector<std::byte>&)>& edit);
     using Path = std::vector<std::u16string>;
     static Path resolve(std::u16string_view path, const Path& cwd, bool pattern = false);
     static std::u16string full_name(const Path& path);

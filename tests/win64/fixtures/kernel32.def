@@ -10,3 +10,33 @@ EXPORTS
     FreeLibrary
     GetModuleHandleW
     InitOnceExecuteOnce
+    GetCurrentProcess
+    GetCurrentThread
+    GetCurrentThreadId
+    VirtualAlloc
+    VirtualProtect
+    VirtualFree
+    FlushInstructionCache
+    CreateThread
+    CreateEventW
+    SetEvent
+    WaitForSingleObject
+    GetExitCodeThread
+    CloseHandle
+    TlsAlloc
+    TlsSetValue
+    TlsGetValue
+    TlsFree
+    FlsAlloc
+    FlsSetValue
+    FlsGetValue
+    FlsFree
+    CreateFileW
+    ReadFile
+    SetFilePointerEx
+    GetFileSizeEx
+    DeleteFileW
+    CreateDirectoryW
+    RaiseException
+    AddVectoredExceptionHandler
+    RemoveVectoredExceptionHandler

@@ -1,6 +1,8 @@
 #include "win64/abi/guest.hpp"
 
-#include <sstream>
+#include "win64/x64/x64.hpp"
+
+#include <algorithm>
 
 namespace transmute::win64 {
 
@@ -31,13 +33,26 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested) {
     cpu.rip = address;
     if (nested) ++callbacks;
     while (!exited && cpu.rip != return_pc) {
+        if (stop && stop->load(std::memory_order_relaxed)) {
+            exited = true;
+            break;
+        }
         const auto count = engine.counters().instructions();
         if (count >= instruction_limit) throw std::runtime_error("guest instruction limit reached");
         if (cpu.rip >= service_base && service) {
             ++service_count;
             service(*this);
         } else {
-            engine.step(cpu, instruction_limit - count);
+            try {
+                engine.step(cpu, instruction_limit - count);
+            } catch (const MemoryFault& fault) {
+                const std::array<Va,2> info{fault.access == Write ? 1ull : fault.access == Execute ? 8ull : 0ull,
+                                            fault.address};
+                if (!exception || !exception(*this, fault.guard ? 0x80000001u : 0xc0000005u, cpu.rip, info))
+                    throw;
+            } catch (const CpuFault& fault) {
+                if (!exception || !exception(*this,fault.code,fault.address,{})) throw;
+            }
         }
     }
     const auto value = cpu.gpr[Rax];

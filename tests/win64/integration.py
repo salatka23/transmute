@@ -7,6 +7,10 @@ import tempfile
 
 
 EXPECTED = {
+    "threads_tls": b"worker=566 TLS=100 slots FLS=2 TEB isolated\n",
+    "jit_smc": (Path(__file__).parents[1] / "fx/corpus/expected/jit_smc.txt").read_bytes(),
+    "seh": b"SEH filter/finally/handler=123 VEH=1 AV=write guard=once\n",
+    "file_io": b"file bytes=200004 offset=123456 Unicode OK\n",
     "modules": b"DLL 108/73; callbacks 2; Win64 OK\n",
 }
 
@@ -22,6 +26,15 @@ def run(runner, image, scratch):
             assert result.stdout == expected, (cmd, result)
             s = json.loads(result.stderr)
             assert s["exit_code"] == 0 and s["services"] > 0, s
+            if image.stem == "threads_tls":
+                assert s["workers"] == 1 and s["tls_callbacks"] == 4, s
+            if image.stem == "file_io":
+                data = bytes(((i * 7) ^ (i >> 8)) & 255 for i in range(200000))
+                assert (Path(root) / "資料/café-π.bin").read_bytes() == data + b"tail"
+            if image.stem == "seh":
+                assert s["exceptions"] == 4, s
+            if image.stem == "jit_smc" and engine == "jit":
+                assert s["invalidations"] >= 2000, s
             if image.stem == "modules":
                 assert s["callbacks"] >= 2 and s["dll_attaches"] == s["dll_detaches"] == 2 and s["relocations"] >= 1, s
             if engine == "jit":

@@ -113,6 +113,8 @@ Files::Path Files::resolve(std::u16string_view input, const Path& cwd, bool patt
                 ((ch == u'*' || ch == u'?') && (!pattern || !path.empty())))
                 throw FileError(123, "invalid file name");
         }
+        if (result.empty() && part.front() == u'.' && fold_case(part) == u".transmute")
+            throw FileError(5, "reserved prefix metadata");
         result.emplace_back(part);
     }
     if (pattern && result.empty()) throw FileError(123, "missing search pattern");

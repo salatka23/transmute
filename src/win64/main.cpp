@@ -23,14 +23,15 @@ Va number(std::string_view text) {
 void stats(const Runtime& runtime, std::uint32_t code) {
     const auto& thread = runtime.main_thread();
     const auto& process = runtime.statistics();
-    const auto& c = thread.engine.counters();
+    const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
     std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << code
               << ",\"jit_blocks\":" << c.jit_blocks << ",\"jit_instructions\":" << c.jit_instructions
               << ",\"interpreted\":" << c.interpreted << ",\"fallback\":" << c.fallback
               << ",\"translations\":" << c.translations << ",\"cache_hits\":" << c.cache_hits
               << ",\"invalidations\":" << c.invalidations << ",\"code_bytes\":" << c.code_bytes
-              << ",\"services\":" << thread.service_count << ",\"callbacks\":" << thread.callbacks
+              << ",\"services\":" << thread.service_count + process.worker_services << ",\"callbacks\":" << thread.callbacks + process.worker_callbacks
+              << ",\"workers\":" << process.workers
               << ",\"dll_attaches\":" << process.dll_attaches << ",\"dll_detaches\":" << process.dll_detaches
               << ",\"relocations\":" << process.relocations << ",\"tls_callbacks\":" << process.tls_callbacks
               << ",\"exceptions\":" << process.exceptions

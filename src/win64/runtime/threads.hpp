@@ -1,0 +1,35 @@
+#pragma once
+
+#include "win64/memory.hpp"
+
+#include <optional>
+#include <string_view>
+
+namespace transmute::win64 {
+
+class Call;
+
+// Process-local synchronization namespace. Each live guest worker has a
+// native thread; its TEB, TLS and guest entry/exit run entirely in RunThread.
+class ThreadApi {
+public:
+    using RunThread = std::function<unsigned(unsigned id, Va entry, Va arg)>;
+    explicit ThreadApi(RunThread run);
+    ~ThreadApi();
+    ThreadApi(const ThreadApi&) = delete;
+    ThreadApi& operator=(const ThreadApi&) = delete;
+
+    static bool supports(std::string_view name);
+    std::optional<Va> dispatch(std::string_view name, Call& call);
+
+    // Interrupted waits leave through the worker wrapper. An ordinary
+    // join_all waits for active callbacks and propagates worker errors.
+    void request_stop();
+    void join_all();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace transmute::win64

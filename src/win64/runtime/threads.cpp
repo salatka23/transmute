@@ -1,0 +1,618 @@
+#include "win64/runtime/threads.hpp"
+
+#include "win64/abi/call.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <list>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace transmute::win64 {
+namespace {
+
+using Word = std::uint32_t;
+using Identity = std::thread::id;
+using Lock = std::unique_lock<std::mutex>;
+using std::string_view;
+
+constexpr Word wait_failed = 0xffffffff, infinite = 0xffffffff;
+constexpr Word wait_abandoned = 0x80, wait_timeout = 258, still_active = 259;
+constexpr Word invalid_handle = 6, invalid_parameter = 87, error_timeout = 1460;
+constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{1};
+
+struct Failure {
+    Word error;
+};
+struct Stop {};
+
+enum class Kind { Thread, Event, Mutex, Semaphore };
+
+struct Object {
+    explicit Object(Kind kind) : kind(kind) {}
+    Kind kind;
+    Word count{}, maximum{};
+    bool manual{}, abandoned{};
+    Identity owner;
+
+    Word id{}, exit_code{still_active};
+    bool suspended{}, completed{};
+    Va entry{}, argument{}, affinity{0xff};
+
+    bool ready(Identity self) const {
+        if (kind == Kind::Mutex) return !count || owner == self;
+        if (kind == Kind::Thread) return completed;
+        return count != 0;
+    }
+
+    bool acquire(Identity self) {
+        switch (kind) {
+        case Kind::Mutex:
+            owner = self;
+            ++count;
+            return std::exchange(abandoned, false);
+        case Kind::Event:
+            if (!manual) count = 0;
+            break;
+        case Kind::Semaphore:
+            --count;
+            break;
+        case Kind::Thread:
+            break;
+        }
+        return false;
+    }
+};
+using Handle = std::shared_ptr<Object>;
+
+struct UserLock {
+    bool critical{};
+    Identity owner;
+    Word depth{}, waiting_writers{};
+    std::map<Identity, Word> readers;
+};
+using User = std::shared_ptr<UserLock>;
+
+struct Waiter { bool signalled{}; };
+using Queue = std::multimap<Va, Waiter*>;
+
+std::u16string object_name(Call& call, Va pointer, bool wide) {
+    if (!pointer) return {};
+    if (wide) return call.wide(pointer);
+    const auto text = call.narrow(pointer);
+    std::u16string result;
+    result.reserve(text.size());
+    for (unsigned char c : text) result.push_back(c);
+    return result;
+}
+
+bool owns(Va handle) {
+    return (handle >= first_handle && handle < end_handle) || handle == current_thread;
+}
+
+} // namespace
+
+// One process-local monitor serializes readiness tests and consumption. A
+// failed wait-all never consumes a semaphore token, a mutex or an auto event.
+// The monitor is never held while executing a guest callback or joining.
+struct ThreadApi::Impl {
+    explicit Impl(RunThread run) : run(std::move(run)) {
+        main->id = 1;
+    }
+
+    RunThread run;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::map<Va, Handle> handles;
+    std::map<std::u16string, std::weak_ptr<Object>> names;
+    std::list<std::thread> workers;
+    std::map<Identity, Handle> active;
+    Handle main = std::make_shared<Object>(Kind::Thread);
+    std::map<Va, User> locks;
+    Queue conditions, addresses;
+    Va next_handle = first_handle;
+    Word next_id = 2;
+    bool stopping{};
+    std::exception_ptr failure;
+
+    Handle self() const {
+        const auto it = active.find(std::this_thread::get_id());
+        return it == active.end() ? main : it->second;
+    }
+
+    Va insert(const Handle& object) {
+        for (Va i = first_handle; i < end_handle; i += 4) {
+            const auto candidate = next_handle;
+            next_handle += 4;
+            if (next_handle == end_handle) next_handle = first_handle;
+            if (handles.emplace(candidate, object).second) return candidate;
+        }
+        throw Failure{4}; // ERROR_TOO_MANY_OPEN_FILES
+    }
+
+    Handle get(Va handle) const {
+        if (handle == current_thread) return self();
+        const auto it = handles.find(handle);
+        if (it == handles.end()) throw Failure{invalid_handle};
+        return it->second;
+    }
+
+    Handle get(Va handle, Kind kind) const {
+        const auto object = get(handle);
+        if (object->kind != kind) throw Failure{invalid_handle};
+        return object;
+    }
+
+    void check_stop() const {
+        if (!stopping) return;
+        if (active.contains(std::this_thread::get_id())) throw Stop{};
+        if (failure) std::rethrow_exception(failure);
+        throw Failure{995}; // ERROR_OPERATION_ABORTED
+    }
+
+    template<class Predicate>
+    bool wait(Lock& lock, Word milliseconds, Predicate ready) {
+        const auto done = [&] { return stopping || ready(); };
+        if (!done()) {
+            if (!milliseconds) return false;
+            if (milliseconds == infinite) changed.wait(lock, done);
+            else if (!changed.wait_for(lock, std::chrono::milliseconds(milliseconds), done)) return false;
+        }
+        check_stop();
+        return true;
+    }
+
+    void launch(const Handle& task) {
+        check_stop();
+        try {
+            workers.emplace_back([this, task] {
+                const auto key = std::this_thread::get_id();
+                Word code = 995;
+                std::exception_ptr error;
+                try {
+                    {
+                        std::lock_guard lock(mutex);
+                        active.emplace(key, task);
+                        check_stop();
+                    }
+                    code = run(task->id, task->entry, task->argument);
+                } catch (Stop&) {
+                    // Process teardown interrupts workers blocked in a service.
+                } catch (...) {
+                    error = std::current_exception();
+                    code = 0xc0000001;
+                }
+                std::lock_guard lock(mutex);
+                active.erase(key);
+                for (auto& [_, obj] : handles) {
+                    if (obj->kind == Kind::Mutex && obj->owner == key) {
+                        obj->owner = {};
+                        obj->count = 0;
+                        obj->abandoned = true;
+                    }
+                }
+                task->exit_code = code;
+                task->completed = true;
+                if (error && !failure) {
+                    failure = error;
+                    stopping = true;
+                }
+                changed.notify_all();
+            });
+        } catch (const std::system_error&) {
+            throw Failure{8};
+        }
+        task->suspended = false;
+    }
+
+    Va create_thread(Call& call) {
+        check_stop();
+        const auto flags = static_cast<Word>(call.arg(4));
+        if (flags & ~0x10004u) throw Failure{invalid_parameter};
+        const auto task = std::make_shared<Object>(Kind::Thread);
+        task->id = next_id++;
+        task->entry = call.arg(2);
+        task->argument = call.arg(3);
+        task->suspended = flags & 4;
+        const auto result = insert(task);
+        try {
+            if (const auto output = call.arg(5)) call.memory.write(output, task->id);
+            if (!task->suspended) launch(task);
+        } catch (...) {
+            handles.erase(result);
+            throw;
+        }
+        return result;
+    }
+
+    Va named(string_view name, Call& call) {
+        const bool open = name.starts_with("Open");
+        const bool extended = name.ends_with("ExW") || name.ends_with("ExA");
+        const auto kind = name.find("Event") != string_view::npos ? Kind::Event :
+                          name.find("Mutex") != string_view::npos ? Kind::Mutex : Kind::Semaphore;
+        const auto index = open ? 2 : kind == Kind::Semaphore ? 3 : extended ? 1 : kind == Kind::Mutex ? 2 : 3;
+        const auto key = object_name(call, call.arg(index), name.ends_with('W'));
+        if (!key.empty()) {
+            const auto existing = names.find(key);
+            if (existing != names.end()) {
+                if (const auto object = existing->second.lock()) {
+                    if (object->kind != kind) throw Failure{invalid_handle};
+                    if (!open) call.error(183); // ERROR_ALREADY_EXISTS
+                    return insert(object);
+                }
+                names.erase(existing);
+            }
+        }
+        if (open) throw Failure{2};
+        const auto object = std::make_shared<Object>(kind);
+        if (kind == Kind::Event) {
+            object->manual = extended ? call.arg(2) & 1 : call.arg(1) != 0;
+            object->count = extended ? (call.arg(2) >> 1) & 1 : call.arg(2) != 0;
+        } else if (kind == Kind::Mutex) {
+            if (extended ? (call.arg(2) & 1) : call.arg(1)) object->acquire(std::this_thread::get_id());
+        } else {
+            object->count = call.arg(1);
+            object->maximum = call.arg(2);
+            if (!object->maximum || object->maximum > 0x7fffffffu || object->count > object->maximum)
+                throw Failure{invalid_parameter};
+        }
+        if (!key.empty()) {
+            names.emplace(key, object);
+            call.error(0);
+        }
+        return insert(object);
+    }
+
+    void signal(const Handle& object, Word amount = 1, Memory* memory = nullptr, Va previous = 0) {
+        switch (object->kind) {
+        case Kind::Event:
+            object->count = 1;
+            break;
+        case Kind::Semaphore:
+            if (!amount || amount > 0x7fffffffu) throw Failure{invalid_parameter};
+            if (amount > object->maximum - object->count) throw Failure{298}; // ERROR_TOO_MANY_POSTS
+            if (previous) memory->write(previous, object->count);
+            object->count += amount;
+            break;
+        case Kind::Mutex:
+            if (object->owner != std::this_thread::get_id()) throw Failure{288}; // ERROR_NOT_OWNER
+            if (--object->count) return;
+            object->owner = {};
+            break;
+        case Kind::Thread:
+            throw Failure{invalid_handle};
+        }
+        changed.notify_all();
+    }
+
+    Va wait_objects(Lock& lock, std::span<const Handle> objects, bool all, Word milliseconds) {
+        const auto key = std::this_thread::get_id();
+        auto ready = [&](const Handle& obj) { return obj->ready(key); };
+        const auto available = [&] {
+            return all ? std::all_of(objects.begin(), objects.end(), ready)
+                       : std::any_of(objects.begin(), objects.end(), ready);
+        };
+        if (!wait(lock, milliseconds, available)) return wait_timeout;
+        Word result = 0;
+        for (Word i = 0; i < objects.size(); ++i) {
+            if (!all && !ready(objects[i])) continue;
+            const auto abandoned = objects[i]->acquire(key);
+            if (!all) return (abandoned ? wait_abandoned : 0) + i;
+            if (abandoned && !result) result = wait_abandoned + i;
+        }
+        return result;
+    }
+
+    Va multiple(Lock& lock, Call& call) {
+        const auto count = static_cast<Word>(call.arg(0));
+        if (!count || count > 64) throw Failure{invalid_parameter};
+        std::array<Va, 64> values;
+        call.memory.read(call.arg(1), values.data(), count * sizeof(Va));
+        std::array<Handle, 64> objects;
+        for (Word i = 0; i < count; ++i) {
+            const auto obj = get(values[i]);
+            for (Word j = 0; j < i; ++j)
+                if (obj == objects[j]) throw Failure{invalid_parameter};
+            objects[i] = obj;
+        }
+        return wait_objects(lock, std::span(objects).first(count), call.arg(2), call.arg(3));
+    }
+
+    void wake(Queue& queue, Va key, bool all) {
+        const auto [first, end] = queue.equal_range(key);
+        for (auto it = first; it != end; ++it) {
+            if (it->second->signalled) continue;
+            it->second->signalled = true;
+            if (!all) break;
+        }
+        changed.notify_all();
+    }
+
+    bool park(Lock& lock, Queue& queue, Va key, Word milliseconds) {
+        Waiter token;
+        const auto registration = queue.emplace(key, &token);
+        bool result;
+        try {
+            result = wait(lock, milliseconds, [&] { return token.signalled; });
+        } catch (...) {
+            queue.erase(registration);
+            throw;
+        }
+        queue.erase(registration);
+        return result;
+    }
+
+    User user_lock(Call& call, Va key, bool critical) {
+        auto it = locks.find(key);
+        if (it == locks.end()) {
+            if (critical || call.memory.read<Va>(key)) throw Failure{invalid_parameter};
+            it = locks.emplace(key, std::make_shared<UserLock>()).first; // static SRWLOCK_INIT
+        }
+        if (it->second->critical != critical) throw Failure{invalid_parameter};
+        return it->second;
+    }
+
+    void publish(Call& call, Va key, const User& user) {
+        if (user->critical) {
+            // LockCount, RecursionCount, OwningThread. No host identities or
+            // pointers are stored in the guest CRITICAL_SECTION.
+            const Va count = (Va{user->depth} << 32) | (user->depth - 1);
+            call.memory.write(key + 8, std::array<Va, 2>{count, user->depth ? self()->id : 0});
+        }
+    }
+
+    bool acquire(Lock& lock, Call& call, Va key, const User& user, bool shared, bool attempt) {
+        const auto who = std::this_thread::get_id();
+        const auto ready = [&] {
+            if (shared) return !user->depth && !user->waiting_writers;
+            if (user->critical && user->owner == who) return true;
+            return !user->depth && user->readers.empty();
+        };
+        if (!ready()) {
+            if (attempt) return false;
+            if (!shared) ++user->waiting_writers;
+            try {
+                wait(lock, infinite, ready);
+            } catch (...) {
+                if (!shared) --user->waiting_writers;
+                throw;
+            }
+            if (!shared) --user->waiting_writers;
+        }
+        if (shared) {
+            ++user->readers[who];
+        } else {
+            user->owner = who;
+            ++user->depth;
+        }
+        publish(call, key, user);
+        return true;
+    }
+
+    void unlock(Call& call, Va key, const User& user, bool shared) {
+        const auto who = std::this_thread::get_id();
+        if (shared) {
+            const auto it = user->readers.find(who);
+            if (it == user->readers.end()) throw Failure{288};
+            if (!--it->second) user->readers.erase(it);
+        } else {
+            if (user->owner != who) throw Failure{288};
+            if (!--user->depth) user->owner = {};
+        }
+        publish(call, key, user);
+        if (!user->depth && user->readers.empty()) changed.notify_all();
+    }
+
+    Va sync_lock(Lock& lock, string_view name, Call& call) {
+        const auto key = call.arg(0);
+        const bool critical = name.find("CriticalSection") != string_view::npos;
+        if (name.starts_with("Initialize")) {
+            const auto user = std::make_shared<UserLock>();
+            user->critical = critical;
+            if (critical) {
+                const Word spin = name == "InitializeCriticalSection" ? 0 : call.arg(1);
+                call.memory.write(key, std::array<Va, 5>{0, 0xffffffff, 0, 0, spin});
+            } else {
+                call.memory.write(key, Va{0});
+            }
+            locks.insert_or_assign(key, user);
+            return 1;
+        }
+        const auto user = user_lock(call, key, critical);
+        if (name == "DeleteCriticalSection") {
+            if (user->depth || user->waiting_writers) throw Failure{invalid_parameter};
+            locks.erase(key);
+            return 0;
+        }
+        if (name == "SetCriticalSectionSpinCount") {
+            const auto old = call.memory.read<Word>(key + 32);
+            call.memory.write(key + 32, static_cast<Va>(static_cast<Word>(call.arg(1))));
+            return old;
+        }
+        const bool shared = name.ends_with("Shared");
+        if (name.starts_with("Release") || name == "LeaveCriticalSection") {
+            unlock(call, key, user, shared);
+            return 0;
+        }
+        return acquire(lock, call, key, user, shared, name.starts_with("Try"));
+    }
+
+    Va condition(Lock& lock, string_view name, Call& call) {
+        const auto cv = call.arg(0);
+        if (name == "InitializeConditionVariable") {
+            call.memory.write(cv, Va{0});
+            return 0;
+        }
+        if (name.starts_with("Wake")) {
+            wake(conditions, cv, name == "WakeAllConditionVariable");
+            return 0;
+        }
+        const auto key = call.arg(1);
+        const auto milliseconds = static_cast<Word>(call.arg(2));
+        const auto flags = name.ends_with("CS") ? 0 : call.arg(3);
+        if (flags > 1) throw Failure{invalid_parameter};
+        const auto user = user_lock(call, key, name.ends_with("CS"));
+        if (user->critical && user->depth != 1) throw Failure{invalid_parameter};
+        // Monitor remains held between release and waiter registration, so
+        // a racing WakeConditionVariable cannot be lost.
+        unlock(call, key, user, flags);
+        const auto signalled = park(lock, conditions, cv, milliseconds);
+        acquire(lock, call, key, user, flags, false);
+        if (!signalled) throw Failure{error_timeout};
+        return 1;
+    }
+
+    Va invoke(Lock& lock, string_view name, Call& call) {
+        if (name == "CreateThread" || name == "_beginthreadex") return create_thread(call);
+        if (name == "ResumeThread") {
+            const auto object = get(call.arg(0), Kind::Thread);
+            if (!object->suspended) return 0;
+            launch(object);
+            return 1;
+        }
+        if (name == "GetThreadId") return get(call.arg(0), Kind::Thread)->id;
+        if (name == "GetExitCodeThread") {
+            const auto object = get(call.arg(0), Kind::Thread);
+            call.memory.write(call.arg(1), object->exit_code);
+            return 1;
+        }
+        if (name == "SetThreadAffinityMask") {
+            // Maintain the guest mask without changing the Mac's scheduling
+            // policy. Darwin is free to migrate the native worker.
+            const auto task = get(call.arg(0), Kind::Thread);
+            const auto mask = call.arg(1);
+            if (!mask || (mask & ~Va{0xff})) throw Failure{invalid_parameter};
+            return std::exchange(task->affinity, mask);
+        }
+        if (name == "CloseHandle") {
+            if (!handles.erase(call.arg(0))) throw Failure{invalid_handle};
+            return 1;
+        }
+        if (name == "Sleep" || name == "SleepEx" || name == "SwitchToThread") {
+            const auto ms = name == "SwitchToThread" ? 0u : static_cast<Word>(call.arg(0));
+            if (ms) {
+                wait(lock, ms, [] { return false; });
+            } else {
+                lock.unlock();
+                std::this_thread::yield();
+            }
+            return name == "SwitchToThread";
+        }
+        if (name.starts_with("Create") || name.starts_with("Open")) return named(name, call);
+        if (name == "SetEvent" || name == "ResetEvent") {
+            const auto obj = get(call.arg(0), Kind::Event);
+            if (name == "SetEvent") signal(obj);
+            else obj->count = 0;
+            return 1;
+        }
+        if (name == "ReleaseMutex") {
+            signal(get(call.arg(0), Kind::Mutex));
+            return 1;
+        }
+        if (name == "ReleaseSemaphore") {
+            signal(get(call.arg(0), Kind::Semaphore), call.arg(1), &call.memory, call.arg(2));
+            return 1;
+        }
+        if (name.starts_with("WaitForSingleObject") || name == "SignalObjectAndWait") {
+            const auto index = name == "SignalObjectAndWait" ? 1u : 0u;
+            const auto object = get(call.arg(index));
+            const Word milliseconds = call.arg(index + 1);
+            if (index) signal(get(call.arg(0)));
+            return wait_objects(lock, std::span(&object, 1), false, milliseconds);
+        }
+        if (name.starts_with("WaitForMultipleObjects")) return multiple(lock, call);
+        if (name == "WaitOnAddress") {
+            const auto key = call.arg(0), size = call.arg(2);
+            if (size != 1 && size != 2 && size != 4 && size != 8) throw Failure{invalid_parameter};
+            Va actual{}, expected{};
+            call.memory.read(call.arg(1), &expected, size);
+            call.memory.read(key, &actual, size);
+            if (actual != expected || park(lock, addresses, key, call.arg(3))) return 1;
+            throw Failure{error_timeout};
+        }
+        if (name.starts_with("WakeByAddress")) {
+            wake(addresses, call.arg(0), name == "WakeByAddressAll");
+            return 0;
+        }
+        if (name.find("ConditionVariable") != string_view::npos) return condition(lock, name, call);
+        return sync_lock(lock, name, call);
+    }
+};
+
+ThreadApi::ThreadApi(RunThread run) : impl_(std::make_unique<Impl>(std::move(run))) {}
+
+ThreadApi::~ThreadApi() {
+    request_stop();
+    try {
+        join_all();
+    } catch (...) {
+        // Explicit join_all is the reporting path for guest worker failures.
+    }
+}
+
+void ThreadApi::request_stop() {
+    std::lock_guard lock(impl_->mutex);
+    impl_->stopping = true;
+    impl_->changed.notify_all();
+}
+
+void ThreadApi::join_all() {
+    for (;;) {
+        std::thread worker;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->workers.empty()) {
+                if (auto error = std::exchange(impl_->failure, {})) std::rethrow_exception(error);
+                return;
+            }
+            worker = std::move(impl_->workers.front());
+            impl_->workers.pop_front();
+        }
+        worker.join();
+    }
+}
+
+bool ThreadApi::supports(string_view name) {
+    static constexpr string_view names[] = {
+        "CreateThread", "_beginthreadex", "ResumeThread", "GetThreadId", "GetExitCodeThread",
+        "SetThreadAffinityMask", "CloseHandle", "Sleep", "SleepEx", "SwitchToThread",
+        "CreateEventA", "CreateEventW", "CreateEventExA", "CreateEventExW", "OpenEventA", "OpenEventW",
+        "SetEvent", "ResetEvent", "CreateSemaphoreA", "CreateSemaphoreW", "OpenSemaphoreA",
+        "OpenSemaphoreW", "CreateSemaphoreExA", "CreateSemaphoreExW", "ReleaseSemaphore",
+        "CreateMutexA", "CreateMutexW", "CreateMutexExA", "CreateMutexExW", "OpenMutexA", "OpenMutexW",
+        "ReleaseMutex", "WaitForSingleObject", "WaitForSingleObjectEx", "WaitForMultipleObjects",
+        "WaitForMultipleObjectsEx", "SignalObjectAndWait", "WaitOnAddress", "WakeByAddressSingle",
+        "WakeByAddressAll", "InitializeCriticalSection", "InitializeCriticalSectionEx",
+        "InitializeCriticalSectionAndSpinCount", "SetCriticalSectionSpinCount", "DeleteCriticalSection",
+        "EnterCriticalSection", "TryEnterCriticalSection", "LeaveCriticalSection", "InitializeSRWLock",
+        "AcquireSRWLockShared", "AcquireSRWLockExclusive", "TryAcquireSRWLockShared",
+        "TryAcquireSRWLockExclusive", "ReleaseSRWLockShared", "ReleaseSRWLockExclusive",
+        "InitializeConditionVariable", "SleepConditionVariableCS", "SleepConditionVariableSRW",
+        "WakeConditionVariable", "WakeAllConditionVariable"
+    };
+    return std::find(std::begin(names), std::end(names), name) != std::end(names);
+}
+
+std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
+    if (!supports(name)) return std::nullopt;
+    if ((name == "CloseHandle" || name.starts_with("WaitForSingleObject")) && !owns(call.arg(0)))
+        return std::nullopt;
+    Lock lock(impl_->mutex);
+    try {
+        impl_->check_stop();
+        return impl_->invoke(lock, name, call);
+    } catch (Failure e) {
+        call.error(e.error);
+    } catch (const MemoryFault&) {
+        call.error(998);
+    }
+    if (name.starts_with("WaitFor") || name == "SignalObjectAndWait" || name == "ResumeThread")
+        return wait_failed;
+    return 0;
+}
+
+} // namespace transmute::win64

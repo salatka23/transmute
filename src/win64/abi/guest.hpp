@@ -3,6 +3,8 @@
 #include "win64/engine.hpp"
 
 #include <array>
+#include <atomic>
+#include <vector>
 #include <functional>
 #include <span>
 
@@ -19,6 +21,10 @@ struct GuestThread {
     Cpu cpu;
     Va instruction_limit;
     std::function<void(GuestThread&)> service;
+    std::function<bool(GuestThread&, unsigned, Va, std::span<const Va>)> exception;
+    std::atomic<bool>* stop{};
+    unsigned exception_depth{};
+    std::vector<Va> tls_allocations;
     Va service_count{}, callbacks{};
     bool exited{};
     std::uint32_t exit_code{};

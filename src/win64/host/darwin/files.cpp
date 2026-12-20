@@ -4,6 +4,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/attr.h>
+#include <sys/file.h>
+#include <cstdlib>
 #include <sys/stat.h>
 #include <sys/stdio.h>
 #include <sys/statvfs.h>
@@ -108,7 +110,9 @@ void enumerate(int fd, Visit visit) {
     }
 }
 
-std::u16string fold(std::u16string_view name) {
+} // namespace
+
+std::u16string fold_case(std::u16string_view name) {
     if (std::all_of(name.begin(), name.end(), [](auto c) { return c < 128; })) {
         std::u16string result(name);
         for (auto& ch : result) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
@@ -127,6 +131,8 @@ std::u16string fold(std::u16string_view name) {
     return {chars.begin(), chars.end()};
 }
 
+namespace {
+
 struct Leaf {
     std::string name;
     struct stat status{};
@@ -140,10 +146,10 @@ Leaf lookup(int fd, std::u16string_view requested, dev_t drive) {
         // The native lookup already folded names on case-insensitive APFS.
         // Avoid scanning a growing directory for each file extracted there.
         if (fpathconf(fd, _PC_CASE_SENSITIVE) == 0) return result;
-        const auto key = fold(requested);
+        const auto key = fold_case(requested);
         bool found = false;
         enumerate(fd, [&](const char* text) {
-            if (fold(utf16(text)) != key) return;
+            if (fold_case(utf16(text)) != key) return;
             if (found) throw FileError(5, "ambiguous file name");
             result.name = text;
             found = true;
@@ -261,6 +267,7 @@ struct File::Impl {
 
 File::File(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 File::~File() = default;
+int File::descriptor() const noexcept { return impl_->fd.get(); }
 
 std::size_t File::read(void* data, std::size_t size) {
     std::lock_guard lock(impl_->mutex);
@@ -446,13 +453,14 @@ FileSpace Files::space() const {
 std::vector<FileInfo> Files::find(std::u16string_view pattern) const {
     std::lock_guard lock(impl_->mutex);
     auto parts = resolve(pattern, impl_->cwd, true);
-    auto glob = fold(parts.back());
+    auto glob = fold_case(parts.back());
     parts.pop_back();
     auto parent = impl_->walk(parts);
     std::vector<FileInfo> entries;
     enumerate(parent.get(), [&](const char* name) {
         auto text = utf16(name);
-        if (!matches(glob, fold(text))) return;
+        const auto key = fold_case(text);
+        if ((parts.empty() && key == u".transmute") || !matches(glob, key)) return;
         struct stat st{};
         if (fstatat(parent.get(), name, &st, AT_SYMLINK_NOFOLLOW)) {
             if (errno == ENOENT) return;
@@ -509,6 +517,57 @@ void Files::set_attributes(std::u16string_view path, std::uint32_t attributes) {
     std::lock_guard lock(impl_->mutex);
     auto where = impl_->locate(path);
     save_attributes(where.open().get(), attributes);
+}
+
+void Files::update_state(std::string_view name, std::size_t limit,
+                         const std::function<bool(std::vector<std::byte>&)>& edit) {
+    if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != name.npos)
+        throw std::invalid_argument("invalid prefix state name");
+    const auto drive = impl_->drive.get();
+    if (mkdirat(drive, ".transmute", 0700) && errno != EEXIST) fail("create prefix metadata");
+    auto location = lookup(drive, u".transmute", impl_->device);
+    if (!location.exists || !S_ISDIR(location.status.st_mode)) throw FileError(5, "invalid prefix metadata");
+    auto dir = checked(drive, location.name.c_str(), location.status, O_DIRECTORY);
+    Descriptor lock(openat(dir.get(), "lock", safe_open | O_CREAT | O_RDWR, 0600));
+    if (lock.get() < 0) fail("open prefix lock");
+    auto st = details(lock.get());
+    if (!S_ISREG(st.st_mode) || !safe_node(st, impl_->device)) throw FileError(5, "unsafe prefix lock");
+    while (flock(lock.get(), LOCK_EX)) if (errno != EINTR) fail("acquire prefix lock");
+
+    std::vector<std::byte> bytes;
+    const auto file = lookup(dir.get(), utf16(name), impl_->device);
+    if (file.exists) {
+        if (!S_ISREG(file.status.st_mode) || file.status.st_size <= 0 ||
+            static_cast<std::uint64_t>(file.status.st_size) > limit) throw FileError(1009, "invalid prefix state");
+        auto fd = checked(dir.get(), file.name.c_str(), file.status, O_RDONLY);
+        bytes.resize(static_cast<std::size_t>(file.status.st_size));
+        for (std::size_t pos = 0; pos < bytes.size();) {
+            auto n = ::read(fd.get(), bytes.data() + pos, bytes.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) fail("read prefix state");
+            if (!n) throw FileError(1009, "truncated prefix state");
+            pos += static_cast<std::size_t>(n);
+        }
+    }
+    if (!edit(bytes)) return;
+    if (bytes.size() > limit) throw FileError(8, "prefix state too large");
+    const auto tmp = std::string(name) + "." + std::to_string(arc4random());
+    Descriptor fd(openat(dir.get(), tmp.c_str(), safe_open | O_CREAT | O_EXCL | O_WRONLY, 0600));
+    if (fd.get() < 0) fail("create temporary prefix state");
+    try {
+        for (std::size_t pos = 0; pos < bytes.size();) {
+            auto n = ::write(fd.get(), bytes.data() + pos, bytes.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) fail("write prefix state");
+            if (!n) throw FileError(112, "short prefix write");
+            pos += static_cast<std::size_t>(n);
+        }
+        if (fsync(fd.get()) || renameat(dir.get(), tmp.c_str(), dir.get(), file.name.c_str()))
+            fail("publish prefix state");
+    } catch (...) {
+        unlinkat(dir.get(), tmp.c_str(), 0);
+        throw;
+    }
 }
 
 std::u16string Files::absolute(std::u16string_view path) const {

@@ -1,0 +1,269 @@
+#include "win64/runtime/threads.hpp"
+#include "win64/abi/call.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+using namespace transmute::win64;
+
+namespace {
+
+using Word = std::uint32_t;
+using Clock = std::chrono::steady_clock;
+constexpr Va data = 0x100000;
+constexpr Word infinite = 0xffffffff, timeout = 258;
+
+void check(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+
+struct Harness {
+    Memory memory;
+    std::function<Word(Word, Va, Va)> body;
+    ThreadApi api{[this](Word id, Va pc, Va arg) { return body(id, pc, arg); }};
+
+    Harness() { memory.map(data, 4096, Read | Write); }
+    Va operator()(std::string_view name, std::initializer_list<Va> args, Word error = 0) {
+        Call call(memory, std::span(args.begin(), args.size()));
+        check(ThreadApi::supports(name), "API missing from GetProcAddress");
+        const auto result = api.dispatch(name, call);
+        check(result.has_value(), "advertised thread API not recognized");
+        if (error && call.error() != error)
+            throw std::runtime_error(std::string(name) + " got error " + std::to_string(call.error()));
+        return *result;
+    }
+    Va event() { return (*this)("CreateEventW", {0, 0, 0, 0}); }
+    Va create(Va entry, Va arg = 0) { return (*this)("CreateThread", {0, 0, entry, arg, 0, 0}); }
+    void wait(Va handle) { check(!(*this)("WaitForSingleObject", {handle, 3000}), "wait timed out"); }
+    void signal(Va handle) { check((*this)("SetEvent", {handle}), "SetEvent"); }
+    void close(Va handle) { check((*this)("CloseHandle", {handle}), "CloseHandle"); }
+};
+
+void objects() {
+    Harness h;
+    constexpr char16_t name[] = u"local-event";
+    h.memory.write(data, name);
+    const auto manual = h("CreateEventW", {0, 1, 0, data});
+    const auto duplicate = h("CreateEventW", {0, 0, 1, data}, 183);
+    const auto opened = h("OpenEventW", {2, 0, data});
+    check(manual && duplicate && opened && manual != duplicate &&
+          !h("CreateMutexW", {0, 0, data}, 6), "named object or namespace collision");
+    check(h("WaitForSingleObject", {manual, 0}) == timeout, "creation changed existing event");
+    h.signal(duplicate);
+    h.wait(manual);
+    h.wait(opened);
+    check(h("ResetEvent", {opened}) && h("WaitForSingleObject", {duplicate, 0}) == timeout, "manual reset");
+    h.close(duplicate);
+    h.close(manual);
+    h.close(opened);
+    check(!h("OpenEventW", {2, 0, data}, 2), "named event outlived last handle");
+
+    const auto semaphore = h("CreateSemaphoreW", {0, 2, 5, 0});
+    h.wait(semaphore);
+    h.wait(semaphore);
+    check(h("WaitForSingleObject", {semaphore, 0}) == timeout, "semaphore underflow");
+    check(h("ReleaseSemaphore", {semaphore, 3, data}) && !h.memory.read<Word>(data) &&
+          !h("ReleaseSemaphore", {semaphore, 5, 0}, 298), "semaphore previous count or over-release");
+    h.close(semaphore);
+    const auto mutex = h("CreateMutexW", {0, 1, 0});
+    h.wait(mutex);
+    check(h("ReleaseMutex", {mutex}) && h("ReleaseMutex", {mutex}) && !h("ReleaseMutex", {mutex}, 288),
+          "recursive mutex ownership");
+    h.close(mutex);
+
+    const auto a = h.event(), b = h.event();
+    h.memory.write(data, std::array<Va, 2>{a, b});
+    h.signal(a);
+    check(h("WaitForMultipleObjects", {2, data, 1, 0}) == timeout &&
+          h("WaitForSingleObject", {a, 0}) == 0, "failed wait-all consumed an event");
+    h.signal(b);
+    h.signal(a);
+    check(h("WaitForMultipleObjects", {2, data, 0, 0}) == 0 &&
+          h("WaitForMultipleObjects", {2, data, 0, 0}) == 1, "wait-any ordering");
+    h.close(a);
+    h.close(b);
+    check(h("WaitForSingleObject", {a, 0}, 6) == infinite, "closed handle");
+    const std::array<Va, 2> foreign{0x60000, 0};
+    Call call(h.memory, foreign);
+    check(!h.api.dispatch("CloseHandle", call) && !h.api.dispatch("WaitForSingleObject", call),
+          "stole a foreign handle");
+}
+
+void suspended() {
+    Harness h;
+    std::atomic<Word> seen{};
+    h.body = [&](Word id, Va pc, Va arg) {
+        check(id >= 2 && pc == 0x1234 && arg == 0x5678, "worker startup");
+        seen = id;
+        return 1234;
+    };
+    const auto thread = h("CreateThread", {0, 0, 0x1234, 0x5678, 4, data});
+    check(thread >= 0x30000 && thread <= 0x3ffff && h("GetExitCodeThread", {thread, data + 8}) &&
+          h.memory.read<Word>(data + 8) == 259, "suspended thread status");
+    const auto start = Clock::now();
+    check(h("WaitForSingleObject", {thread, 10}) == timeout &&
+          Clock::now() - start >= std::chrono::milliseconds(8) && !seen, "suspended timeout");
+    check(h("ResumeThread", {thread}) == 1 && h("ResumeThread", {thread}) == 0, "previous suspend count");
+    h.wait(thread);
+    check(seen == h.memory.read<Word>(data) && h("GetThreadId", {thread}) == seen &&
+          h("GetExitCodeThread", {thread, data + 8}) && h.memory.read<Word>(data + 8) == 1234,
+          "completed worker identity or exit");
+    h.close(thread);
+    h.api.join_all();
+}
+
+void workers() {
+    Harness h;
+    constexpr Va cs = data + 0x100;
+    h("InitializeCriticalSectionAndSpinCount", {cs, 1000});
+    const auto gate = h("CreateEventW", {0, 1, 0, 0});
+    h.body = [&](Word, Va, Va arg) {
+        h.wait(gate);
+        Word sum = 0;
+        for (Word i = 0; i < 100000; ++i) sum += (i ^ arg) & 255;
+        for (Word i = 0; i < 1000; ++i) {
+            h("EnterCriticalSection", {cs});
+            check(h("TryEnterCriticalSection", {cs}), "critical section recursion");
+            const auto prior = h.memory.read<Word>(data);
+            h.memory.write(data, prior + 1);
+            h("LeaveCriticalSection", {cs});
+            h("LeaveCriticalSection", {cs});
+        }
+        return sum;
+    };
+    std::array<Va, 4> handles{};
+    for (Va i = 0; i < handles.size(); ++i)
+        handles[i] = h("_beginthreadex", {0, 0, 0x1000, i, 0, 0});
+    h.memory.write(data + 32, handles);
+    h.signal(gate);
+    check(h("WaitForMultipleObjects", {handles.size(), data + 32, 1, 5000}) == 0 &&
+          h.memory.read<Word>(data) == 4000, "critical section counter");
+    for (const auto handle : handles) {
+        check(h("GetExitCodeThread", {handle, data + 8}) && h.memory.read<Word>(data + 8) == 12742320,
+              "threads corpus checksum");
+        h.close(handle);
+    }
+    h("DeleteCriticalSection", {cs});
+    h.close(gate);
+    h.api.join_all();
+}
+
+void conditions() {
+    Harness h;
+    constexpr Va cs = data + 0x100, cv = data + 0x200, srw = data + 0x300;
+    h("InitializeCriticalSection", {cs});
+    h("InitializeConditionVariable", {cv});
+    const auto ready = h.event(), finish = h.event();
+    const auto abandoned = h("CreateMutexW", {0, 0, 0});
+    h.body = [&](Word, Va, Va) {
+        h("EnterCriticalSection", {cs});
+        h.signal(ready);
+        check(h("SleepConditionVariableCS", {cv, cs, 3000}), "condition variable wake");
+        check(h.memory.read<Word>(data) == 42, "condition variable ordering");
+        h("LeaveCriticalSection", {cs});
+        h("AcquireSRWLockShared", {srw});
+        h.signal(ready);
+        h.wait(finish);
+        h("ReleaseSRWLockShared", {srw});
+        h.wait(abandoned);
+        return 0;
+    };
+    const auto worker = h.create(1);
+    h.wait(ready);
+    h("EnterCriticalSection", {cs});
+    h.memory.write(data, Word{42});
+    h("WakeConditionVariable", {cv});
+    h("LeaveCriticalSection", {cs});
+    h.wait(ready);
+    check(!h("TryAcquireSRWLockExclusive", {srw}) &&
+          h("TryAcquireSRWLockShared", {srw}), "SRW readers");
+    h("ReleaseSRWLockShared", {srw});
+    h.signal(finish);
+    h.wait(worker);
+    check(h("WaitForSingleObject", {abandoned, 0}) == 0x80 &&
+          h("ReleaseMutex", {abandoned}), "abandoned mutex transfer");
+    check(h("TryAcquireSRWLockExclusive", {srw}), "SRW writer");
+    check(!h("SleepConditionVariableSRW", {cv, srw, 0, 0}, 1460) &&
+          !h("TryAcquireSRWLockShared", {srw}), "timeout reacquired SRW");
+    h("ReleaseSRWLockExclusive", {srw});
+    h.api.join_all();
+}
+
+void wait_address() {
+    Harness h;
+    check(!h("WaitOnAddress", {data, data + 8, 3, 0}, 87), "address size");
+    check(!h("WaitOnAddress", {data, data + 8, 4, 0}, 1460), "address timeout");
+    const auto next = h.event();
+    h.body = [&](Word, Va, Va) {
+        for (Word i = 1; i <= 100; ++i) {
+            h("WakeByAddressSingle", {data}); // early wake with the old value
+            h.memory.write(data, i);
+            h("WakeByAddressSingle", {data});
+            h.wait(next);
+        }
+        return 0;
+    };
+    const auto worker = h.create(1);
+    Word sum = 0;
+    for (Word i = 1; i <= 100; ++i) {
+        // An early or delayed wake from the previous round can arrive after
+        // the next comparison. As in the corpus, always recheck the value.
+        while (!h.memory.read<Word>(data))
+            check(h("WaitOnAddress", {data, data + 8, 4, 3000}), "address wakeup");
+        check(h.memory.read<Word>(data) == i, "address wait round");
+        sum += h.memory.read<Word>(data);
+        h.memory.write(data, Word{0});
+        h.signal(next);
+    }
+    h.wait(worker);
+    check(sum == 5050, "address wait corpus checksum");
+    h.api.join_all();
+}
+
+void shutdown() {
+    Harness h;
+    const auto gate = h.event(), ready = h.event();
+    h.body = [&](Word, Va, Va) {
+        h.signal(ready);
+        h("WaitForSingleObject", {gate, infinite});
+        return 123;
+    };
+    const auto worker = h.create(1);
+    h.wait(ready);
+    h.close(worker); // Closing a handle does not stop the native worker.
+    h.api.request_stop();
+    h.api.join_all();
+
+    Harness broken;
+    broken.body = [](Word, Va, Va) -> Word { throw std::runtime_error("worker exception"); };
+    broken.create(1);
+    try {
+        broken.api.join_all();
+    } catch (const std::runtime_error& e) {
+        check(std::string_view(e.what()) == "worker exception", "wrong worker exception");
+        return;
+    }
+    throw std::runtime_error("worker failure was silently swallowed");
+}
+
+} // namespace
+
+int main() try {
+    const auto start = Clock::now();
+    objects();
+    suspended();
+    workers();
+    conditions();
+    wait_address();
+    shutdown();
+    std::cout << "thread, synchronization and shutdown tests passed in "
+              << std::chrono::duration<double, std::milli>(Clock::now() - start).count() << " ms\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "threads test failed: " << e.what() << '\n';
+    return 1;
+}

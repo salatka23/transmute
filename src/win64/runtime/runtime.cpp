@@ -79,6 +79,14 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     memory_.write<Va>(teb+0x48,id);
     memory_.write(teb+0x58,teb+0x3000);
     memory_.write(teb+0x60,peb);
+    memory_.write(teb+0x1780,teb+0x12000);
+    {
+        std::lock_guard lock(tls_mutex_);
+        tebs_.push_back(teb);
+    }
+    t.exception = [this](GuestThread& thread, unsigned code, Va address, std::span<const Va> info) {
+        return raise(thread,SehException{code,0,address,{info.begin(),info.end()}});
+    };
     t.service = [this](GuestThread& thread) { dispatch(thread); };
 }
 
@@ -86,10 +94,22 @@ std::uint32_t Runtime::run() {
     setup_thread(main_,1);
     const auto base = load(main_,options_.image.filename().string(),true,true);
     auto& exe = modules_.at(base);
-    const auto value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
+    Va value;
+    try {
+        value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
+    } catch (...) {
+        stopping_ = true;
+        threads_.request_stop();
+        threads_.join_all();
+        throw;
+    }
+    stopping_ = true;
+    threads_.request_stop();
+    threads_.join_all();
     const auto code = main_.exited ? main_.exit_code : static_cast<std::uint32_t>(value);
     const auto saved = main_.cpu;
     main_.exited = false;
+    destroy_fls(main_);
     const auto order = order_;
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         if (auto found = modules_.find(*it); found != modules_.end() && found->second.initialized)
@@ -105,14 +125,18 @@ bool Runtime::supports(std::string_view name) {
         "GetCurrentThreadId","GetCurrentProcessId","GetStdHandle","ReadFile","WriteFile",
         "GetCommandLineA","GetCommandLineW","InitOnceExecuteOnce","GetModuleHandleA",
         "GetModuleHandleW","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
-        "GetProcAddress","FreeLibrary"
+        "GetProcAddress","FreeLibrary","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
+        "RaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
+        "SetUnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
+        "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        VirtualMemory::supports(name) || FileApi::supports(name);
+        ThreadApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
     if (name == "ExitProcess" || name == "exit" || name == "_exit") {
+        if (name == "exit") crt_exit(t);
         t.exited = true;
         t.exit_code = static_cast<std::uint32_t>(c.arg(0));
         return 0;
@@ -191,8 +215,34 @@ void Runtime::dispatch(GuestThread& t) {
         service.library.c_str(),name.c_str(),t.argument(0),t.argument(1),t.argument(2),t.argument(3),
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     Call call(t);
+    if (name == "RaiseException" || name == "RtlRaiseException") {
+        SehException record;
+        if (name == "RtlRaiseException") record = read_exception_record(memory_,call.arg(0));
+        else {
+            record.code = static_cast<unsigned>(call.arg(0));
+            record.flags = static_cast<unsigned>(call.arg(1)) & 1;
+            const auto count = std::min(static_cast<unsigned>(call.arg(2)),15u);
+            if (count && call.arg(3)) {
+                record.arguments.resize(count);
+                memory_.read(call.arg(3),record.arguments.data(),count * 8);
+            }
+        }
+        t.complete(0); // continuation is the caller's post-call PC and RSP
+        if (!record.address) record.address = t.cpu.rip;
+        if (!raise(t,record)) {
+            std::ostringstream error;
+            error << "unhandled exception 0x" << std::hex << record.code;
+            throw std::runtime_error(error.str());
+        }
+        return;
+    }
     auto result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
+    if (!result) result = exception_api(name,call,t);
+    if (!result) result = crt_api(name,call,t);
+    if (!result) result = tls_api(name,call,t);
+    if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,call);
+    if (!result && Registry::supports(name)) result = registry_.dispatch(name,call);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);

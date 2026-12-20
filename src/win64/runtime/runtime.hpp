@@ -5,6 +5,8 @@
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/vm.hpp"
+#include "win64/runtime/registry.hpp"
+#include "win64/runtime/threads.hpp"
 
 #include <array>
 #include <map>
@@ -26,6 +28,7 @@ struct Launch {
 };
 
 struct ProcessStats {
+    Va workers{}, worker_services{}, worker_callbacks{};
     Va dll_attaches{}, dll_detaches{}, relocations{}, tls_callbacks{}, exceptions{};
 };
 
@@ -33,6 +36,7 @@ class Runtime {
 public:
     explicit Runtime(Launch options);
     std::uint32_t run();
+    Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
     const ProcessStats& statistics() const { return stats_; }
 
@@ -54,6 +58,7 @@ private:
     VirtualMemory vm_{memory_};
     Files files_;
     FileApi file_api_{files_};
+    Registry registry_{files_};
     GuestThread main_;
     ProcessStats stats_;
     std::recursive_mutex modules_mutex_, init_mutex_;
@@ -68,7 +73,27 @@ private:
     static constexpr Va process_strings = peb + 0x2000;
     Va command_w_{}, command_a_{};
     std::u16string image_name_;
+    std::mutex exception_mutex_;
+    std::vector<std::pair<Va,Va>> vectored_;
+    Va next_handler_ = 1, top_filter_{};
+    std::map<std::string,Va,std::less<>> crt_data_;
+    std::vector<Va> on_exit_;
+    std::recursive_mutex crt_mutex_;
+    unsigned app_type_{};
+    Va math_error_{};
+    void crt_exit(GuestThread& thread);
 
+    std::mutex tls_mutex_;
+    std::vector<Va> tebs_;
+    std::array<std::optional<Va>,1088> tls_{}, fls_{};
+    std::atomic<bool> stopping_{};
+    Counters worker_counters_;
+    // Destroy the worker pool before the resources accessible by its callbacks.
+    ThreadApi threads_{[this](unsigned id, Va entry, Va arg) { return worker(id,entry,arg); }};
+
+    unsigned worker(unsigned id, Va entry, Va arg);
+    void destroy_fls(GuestThread& thread);
+    std::optional<Va> tls_api(std::string_view name, Call& call, GuestThread& thread);
     void environment();
     void setup_thread(GuestThread& thread, unsigned id);
     void setup_tls(GuestThread& thread, const Module& module);
@@ -79,6 +104,11 @@ private:
     bool unload(GuestThread& thread, Va base);
     Va lookup(std::string_view name);
     std::optional<Va> library_api(std::string_view name, Call& call, GuestThread& thread);
+    std::optional<SehModule> module_for(Va pc);
+    bool raise(GuestThread& t, const SehException& record);
+    std::optional<Va> exception_api(std::string_view name, Call& call, GuestThread& thread);
+    Va crt_data(std::string_view name);
+    std::optional<Va> crt_api(std::string_view name, Call& call, GuestThread& thread);
     static bool supports(std::string_view name);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);

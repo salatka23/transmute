@@ -1,0 +1,376 @@
+#include "win64/runtime/registry.hpp"
+
+#include "win64/abi/call.hpp"
+#include "win64/runtime/files.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <span>
+
+namespace transmute::win64 {
+namespace {
+
+using Dword = std::uint32_t;
+using Bytes = std::vector<std::byte>;
+constexpr Va first_handle = 0x20000, handle_limit = 0x30000;
+constexpr Dword query_value = 1, set_value = 2, create_sub_key = 4;
+constexpr Dword all_access = 0xf003f;
+constexpr std::size_t state_limit = 64 * 1024 * 1024;
+constexpr Dword format = 0x31475254; // TRG1 (Transmute prefix format)
+constexpr std::string_view paired[]{
+    "RegOpenKey", "RegOpenKeyEx", "RegCreateKey", "RegCreateKeyEx", "RegSetValueEx",
+    "RegQueryValueEx", "RegDeleteValue", "RegDeleteKey", "RegDeleteKeyEx", "RegDeleteTree"
+};
+
+std::string_view operation(std::string_view name) {
+    if (name == "RegCloseKey" || name == "RegFlushKey") return name;
+    if (!name.ends_with('A') && !name.ends_with('W')) return {};
+    name.remove_suffix(1);
+    return std::ranges::find(paired, name) == std::end(paired) ? std::string_view{} : name;
+}
+
+constexpr std::u16string_view roots[]{u"hkcr", u"hkcu", u"hklm", u"hku", u"", u"hkcc"};
+
+std::u16string_view predefined(Va handle) {
+    const auto low = static_cast<Dword>(handle);
+    if (handle != low && handle != (0xffffffff00000000ULL | low)) return {};
+    const auto n = low - 0x80000000u;
+    return n < std::size(roots) ? roots[n] : std::u16string_view{};
+}
+
+struct Value {
+    Dword type{};
+    Bytes data;
+};
+
+struct Key {
+    Va id;
+    std::map<std::u16string, Value> values;
+};
+
+struct OpenKey {
+    std::u16string path;
+    Va id;
+    Dword rights;
+    void require(Dword bits) const {
+        if ((rights & bits) != bits) throw FileError(5, "registry access denied");
+    }
+};
+
+[[noreturn]] void corrupt() { throw FileError(1009, "invalid prefix registry"); }
+
+struct Reader {
+    std::span<const std::byte> remaining;
+    template<class T> T scalar() {
+        if (remaining.size() < sizeof(T)) corrupt();
+        T value;
+        std::memcpy(&value, remaining.data(), sizeof(T));
+        remaining = remaining.subspan(sizeof(T));
+        return value;
+    }
+    std::span<const std::byte> blob() {
+        const auto size = scalar<Dword>();
+        if (size > remaining.size()) corrupt();
+        auto data = remaining.first(size);
+        remaining = remaining.subspan(size);
+        return data;
+    }
+    std::u16string name() {
+        const auto bytes = blob();
+        if (bytes.size() > 32767 * 4) corrupt();
+        const auto text = utf16({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        if (text.find(u'\0') != text.npos || text.size() > 32767) corrupt();
+        return text;
+    }
+};
+
+struct Writer {
+    Bytes& bytes;
+    void append(const void* data, std::size_t size) {
+        if (size > state_limit - bytes.size()) throw FileError(8, "prefix registry too large");
+        if (!size) return;
+        auto start = bytes.size();
+        bytes.resize(start + size);
+        std::memcpy(bytes.data() + start, data, size);
+    }
+    template<class T> void scalar(T value) { append(&value, sizeof(value)); }
+    void blob(const void* data, std::size_t size) {
+        scalar(Dword(size));
+        append(data, size);
+    }
+    void name(std::u16string_view name) {
+        const auto text = utf8(name);
+        blob(text.data(), text.size());
+    }
+};
+
+// A small, versioned prefix database. No Windows hive files or Darwin
+// preferences are involved. A monotonically increasing identity prevents
+// a deleted handle from resolving to a later key with the same spelling.
+struct Store {
+    Va next_id{1};
+    std::map<std::u16string, Key> keys;
+
+    explicit Store(const Bytes& bytes) {
+        if (bytes.empty()) {
+            for (auto root : roots) if (!root.empty()) keys.emplace(root, Key{next_id++, {}});
+            keys.emplace(u"hkcu\\software", Key{next_id++, {}});
+            keys.emplace(u"hklm\\software", Key{next_id++, {}});
+            return;
+        }
+        Reader r{bytes};
+        if (r.scalar<Dword>() != format) corrupt();
+        next_id = r.scalar<Va>();
+        std::set<Va> identities;
+        auto count = r.scalar<Dword>();
+        for (Dword i = 0; i < count; ++i) {
+            auto path = r.name();
+            const auto id = r.scalar<Va>();
+            if (!id || id >= next_id || !identities.insert(id).second) corrupt();
+            auto [key, inserted] = keys.emplace(std::move(path), Key{id, {}});
+            if (!inserted) corrupt();
+            auto values = r.scalar<Dword>();
+            for (Dword j = 0; j < values; ++j) {
+                auto name = r.name();
+                auto type = r.scalar<Dword>();
+                auto data = r.blob();
+                if (!key->second.values.emplace(std::move(name), Value{type, {data.begin(), data.end()}}).second)
+                    corrupt();
+            }
+        }
+        if (!r.remaining.empty()) corrupt();
+        for (auto root : roots) if (!root.empty() && !keys.contains(std::u16string(root))) corrupt();
+    }
+
+    void publish(Bytes& bytes) const {
+        bytes.clear();
+        Writer w{bytes};
+        w.scalar(format);
+        w.scalar(next_id);
+        w.scalar(Dword(keys.size()));
+        for (const auto& [path, key] : keys) {
+            w.name(path);
+            w.scalar(key.id);
+            w.scalar(Dword(key.values.size()));
+            for (const auto& [name, value] : key.values) {
+                w.name(name);
+                w.scalar(value.type);
+                w.blob(value.data.data(), value.data.size());
+            }
+        }
+    }
+
+    std::pair<OpenKey, bool> open(const OpenKey& base, std::u16string_view path, Dword rights, bool create) {
+        auto full = base.path;
+        bool created = false;
+        while (!path.empty()) {
+            const auto separator = path.find(u'\\');
+            auto part = path.substr(0, separator);
+            if (part.empty() || part.size() > 255) throw FileError(87, "invalid registry key component");
+            path.remove_prefix(separator == path.npos ? path.size() : separator + 1);
+            full += u'\\';
+            full += fold_case(part);
+            if (full.size() > 32767) throw FileError(206, "registry key too long");
+            if (!keys.contains(full)) {
+                if (!create) throw FileError(2, "key not found");
+                base.require(create_sub_key);
+                if (next_id == UINT64_MAX) throw FileError(8, "registry key ids exhausted");
+                keys.emplace(full, Key{next_id++, {}});
+                created = true;
+            }
+        }
+        return {{full, keys.at(full).id, rights}, created};
+    }
+
+    void remove(const OpenKey& base, std::u16string_view subkey, bool tree) {
+        if (!tree && subkey.empty()) throw FileError(87, "missing subkey");
+        auto key = open(base, subkey, 0, false).first;
+        auto prefix = key.path + u"\\";
+        auto next = keys.lower_bound(prefix);
+        while (next != keys.end() && next->first.starts_with(prefix)) {
+            if (!tree) throw FileError(5, "key has subkeys");
+            next = keys.erase(next);
+        }
+        if (subkey.empty()) keys.at(key.path).values.clear();
+        else keys.erase(key.path);
+    }
+};
+
+bool string_type(Dword type) { return type == 1 || type == 2 || type == 7; }
+
+Bytes to_wide(const Bytes& data) {
+    if (data.empty()) return {};
+    auto text = utf16({reinterpret_cast<const char*>(data.data()), data.size()});
+    auto bytes = std::as_bytes(std::span(text));
+    return {bytes.begin(), bytes.end()};
+}
+
+Bytes to_narrow(const Bytes& data) {
+    if (data.empty()) return {};
+    if (data.size() % 2) throw FileError(13, "odd UTF-16 registry byte length");
+    std::u16string text(data.size() / 2, 0);
+    std::memcpy(text.data(), data.data(), data.size());
+    auto narrow = utf8(text);
+    auto bytes = std::as_bytes(std::span(narrow));
+    return {bytes.begin(), bytes.end()};
+}
+
+void writable(Memory& memory, Va address, std::size_t size) {
+    if (!address || size > UINT64_MAX - address) throw FileError(998, "registry output buffer");
+    for (Va p = address; p < address + size; p += page_size - (p & (page_size - 1)))
+        if ((memory.rights(p) & (Write | Guard)) != Write) throw FileError(998, "registry output protection");
+}
+
+} // namespace
+
+struct Registry::Impl {
+    Files& files;
+    std::mutex mutex;
+    std::map<Va, OpenKey> handles;
+    Va next{first_handle};
+
+    explicit Impl(Files& files) : files(files) {}
+
+    OpenKey lookup(Store& store, Va handle) const {
+        if (auto root = predefined(handle); !root.empty()) {
+            std::u16string path(root);
+            return {path, store.keys.at(path).id, all_access};
+        }
+        auto it = handles.find(handle);
+        if (it == handles.end()) throw FileError(6, "invalid registry handle");
+        const auto& ref = it->second;
+        auto key = store.keys.find(ref.path);
+        if (key == store.keys.end() || key->second.id != ref.id) throw FileError(1018, "key deleted");
+        return ref;
+    }
+
+    Va allocate() {
+        if (handles.size() >= handle_limit - first_handle) throw FileError(4, "registry handle table full");
+        for (;;) {
+            auto value = next++;
+            if (next == handle_limit) next = first_handle;
+            if (!handles.contains(value)) return value;
+        }
+    }
+
+    void invoke(std::string_view op, bool wide, Call& call) {
+        std::lock_guard lock(mutex);
+        auto h = call.arg(0);
+        if (op == "RegCloseKey") {
+            if (predefined(h).empty() && !handles.erase(h)) throw FileError(6, "invalid registry handle");
+            return;
+        }
+        auto& m = call.memory;
+        auto arg = [&](unsigned i) { return call.arg(i); };
+        auto dword = [&](unsigned i) { return static_cast<Dword>(call.arg(i)); };
+        auto text = [&](unsigned i) {
+            if (!arg(i)) return std::u16string{};
+            return wide ? call.wide(arg(i)) : utf16(call.narrow(arg(i)));
+        };
+
+        // Defer handle publication until durable storage succeeds.
+        std::optional<OpenKey> opened;
+        Va token{}, result{}, disposition{};
+        Dword action{};
+        files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
+            Store store(bytes);
+            auto base = lookup(store, h);
+            if (op == "RegFlushKey") return false; // every update already commits synchronously
+            auto subkey = text(1);
+            if (op.starts_with("RegOpenKey") || op.starts_with("RegCreateKey")) {
+                const bool create = op.starts_with("RegCreateKey");
+                const bool ex = op.ends_with("Ex");
+                if (ex && dword(2)) throw FileError(87, "invalid registry options");
+                if (create && ex && dword(4)) throw FileError(50, "unsupported key creation flags");
+                auto rights = ex ? dword(create ? 5 : 3) : all_access;
+                if ((rights & 0x300) == 0x300) throw FileError(87, "conflicting registry views");
+                if (rights & 0x200) throw FileError(50, "WOW64 registry view unavailable");
+                if (rights & 0x10000000) rights |= all_access;
+                if (rights & 0x80000000u) rights |= 0x20019;
+                if (rights & 0x40000000u) rights |= 0x20006;
+                result = arg(ex ? (create ? 7 : 4) : 2);
+                disposition = create && ex ? arg(8) : 0;
+                writable(m, result, sizeof(Va));
+                if (disposition) writable(m, disposition, sizeof(Dword));
+                const auto [key, created] = store.open(base, subkey, rights, create);
+                action = created ? 1 : 2;
+                if (!create && subkey.empty() && !predefined(h).empty()) token = h;
+                else {
+                    token = allocate();
+                    opened = key;
+                }
+                if (!created) return false;
+            } else if (op == "RegDeleteTree" || op == "RegDeleteKey" || op == "RegDeleteKeyEx") {
+                if (op == "RegDeleteKeyEx" && (dword(3) || (dword(2) & ~0x100u)))
+                    throw FileError(87, "invalid deletion options");
+                if (op == "RegDeleteTree") base.require(set_value);
+                store.remove(base, subkey, op == "RegDeleteTree");
+            } else {
+                if (subkey.size() > 16383) throw FileError(87, "registry value name too long");
+                auto name = fold_case(subkey);
+                auto& values = store.keys.at(base.path).values;
+                if (op == "RegDeleteValue") {
+                    base.require(set_value);
+                    if (!values.erase(name)) throw FileError(2, "value missing");
+                } else if (op == "RegSetValueEx") {
+                    base.require(set_value);
+                    if (dword(2)) throw FileError(87, "reserved parameter");
+                    const auto type = dword(3), size = dword(5);
+                    if (size > state_limit) throw FileError(8, "registry value too large");
+                    Bytes data(size);
+                    if (size) m.read(arg(4), data.data(), size);
+                    if (!wide && string_type(type)) data = to_wide(data);
+                    values.insert_or_assign(std::move(name), Value{type, std::move(data)});
+                } else {
+                    base.require(query_value);
+                    if (arg(2) || (arg(4) && !arg(5))) throw FileError(87, "invalid query parameters");
+                    auto found = values.find(name);
+                    if (found == values.end()) throw FileError(2, "value missing");
+                    auto& [type, data] = found->second;
+                    if (!wide && string_type(type)) data = to_narrow(data);
+                    const auto capacity = arg(4) ? m.read<Dword>(arg(5)) : 0;
+                    if (arg(3)) m.write(arg(3), type);
+                    if (arg(5)) m.write(arg(5), Dword(data.size()));
+                    if (arg(4)) {
+                        if (capacity < data.size()) throw FileError(234, "insufficient value buffer");
+                        m.write(arg(4), data.data(), data.size());
+                    }
+                    return false;
+                }
+            }
+            store.publish(bytes);
+            return true;
+        });
+        if (result) {
+            if (opened) handles.emplace(token, std::move(*opened));
+            m.write(result, token);
+            if (disposition) m.write(disposition, action);
+        }
+    }
+};
+
+Registry::Registry(Files& files) : impl_(std::make_unique<Impl>(files)) {}
+Registry::~Registry() = default;
+
+bool Registry::supports(std::string_view name) { return !operation(name).empty(); }
+
+std::optional<Va> Registry::dispatch(std::string_view name, Call& call) {
+    auto op = operation(name);
+    if (op.empty()) return std::nullopt;
+    try {
+        impl_->invoke(op, name.ends_with('W'), call);
+        return 0;
+    } catch (const FileError& e) {
+        return e.code;
+    } catch (const MemoryFault&) {
+        return 998;
+    } catch (const std::bad_alloc&) {
+        return 8;
+    }
+}
+
+} // namespace transmute::win64

@@ -1,0 +1,7 @@
+LIBRARY msvcrt.dll
+EXPORTS
+    __C_specific_handler
+    printf
+    fflush
+    memcpy
+    memset
