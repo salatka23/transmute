@@ -49,7 +49,7 @@ enum class Op : std::uint16_t {
     Simd, X87,
     Movbe, Adcx, Adox, Andn, Bextr, Blsi, Blsmsk, Blsr,
     Bzhi, Mulx, Pdep, Pext, Rorx, Sarx, Shlx, Shrx, Clflush, CmpxchgPair, Crc32,
-    Privileged, FastFail
+    Privileged, FastFail, Enter, Xlat
 };
 
 struct Decoded {
@@ -81,6 +81,8 @@ struct Decoded {
 // MULX writes aux (low) then dst (high). BLS* writes VEX.vvvv as dst.
 // Branches and PUSH use dst. A direct branch has an absolute Imm target.
 // RET has an optional Imm in src. RIP-relative addresses are based on next.
+// ENTER writes dst (BP or RBP), allocates src bytes and takes nesting from aux.
+// XLAT uses an unsigned AL index in the otherwise ordinary source address.
 Decoded decode(const Memory& memory, std::uint64_t rip);
 void interpret(Cpu& cpu, Memory& memory, const Decoded& instruction);
 std::uint64_t effective_address(const Cpu& cpu, const Decoded& instruction, const Operand& operand);

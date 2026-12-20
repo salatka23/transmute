@@ -17,6 +17,7 @@ void divide_wide(Frame*, Cpu*, unsigned tag, Va divisor) noexcept;
 Va atomic_update(Frame*, Va at, unsigned tag, Va value, Va accumulator, Va carry) noexcept;
 void guest_trap(Frame*, Cpu*, unsigned code) noexcept;
 void flush_line(Frame*, Va address) noexcept;
+void probe_stack(Frame*, Va address) noexcept;
 Memory::Pair compare_pair(Frame*, Va address, unsigned bytes, Va low, Va high,
                           Va new_low, Va new_high, Va rip) noexcept;
 using Entry = std::uint64_t (*)(Cpu*, Frame*);
@@ -46,6 +47,7 @@ struct Frame {
     void (*flush)(Frame*,Va) noexcept{flush_line};
     decltype(&compare_pair) compare_exchange{compare_pair};
     std::byte* call_slot{};
+    decltype(&probe_stack) check_stack{probe_stack};
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);

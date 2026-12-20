@@ -106,7 +106,7 @@ private:
 
     unsigned size() const { return (rex_ & 8) ? 64 : short_ ? 16 : 32; }
     unsigned even_byte(Byte b) const { return (b & 1) ? size() : 8; }
-    unsigned stack_width() const { return short_ ? 16 : 64; }
+    unsigned stack_width() const { return short_ && !(rex_ & 8) ? 16 : 64; }
 
     Operand reg(unsigned index, unsigned bits) const {
         Operand o;
@@ -195,6 +195,11 @@ private:
         }
         if (b >= 0xd8 && b <= 0xdf) return floating_stack(b);
         switch (b) {
+        // Legacy segment pushes/pops, BCD adjustments, PUSHA/POPA,
+        // immediate far control transfers and INTO are invalid in long mode.
+        case 0x06: case 0x07: case 0x0e: case 0x16: case 0x17: case 0x1e: case 0x1f:
+        case 0x27: case 0x2f: case 0x37: case 0x3f: case 0x60: case 0x61:
+        case 0x9a: case 0xce: case 0xd4: case 0xd5: case 0xea: return set(Op::Ud2);
         case 0x0f: return extended(byte());
         case 0x63: {
             const auto m = modrm(std::min(w, 32u), w);
@@ -214,7 +219,7 @@ private:
         case 0x88: case 0x89: case 0x8a: case 0x8b: return binary(Op::Mov, bw, b & 2);
         case 0x8d: {
             const auto m = modrm(w);
-            if (m.rm.kind != Kind::Mem) fail("invalid LEA");
+            if (m.rm.kind != Kind::Mem) return set(Op::Ud2);
             return set(Op::Lea, m.reg, m.rm);
         }
         case 0x8f: {
@@ -257,7 +262,17 @@ private:
             if (m.group) fail();
             return set(Op::Mov, m.rm, imm(bw));
         }
+        case 0xc8: {
+            const auto allocation = imm(16);
+            return set(Op::Enter,reg(Rbp,stack_width()),allocation,literal(byte() & 31,8));
+        }
         case 0xc9: return set(Op::Leave, reg(Rbp, stack_width()));
+        case 0xd7: {
+            auto table = mem(8);
+            table.mem.base = Rbx;
+            table.mem.index = Rax;
+            return set(Op::Xlat,reg(Rax,8),table);
+        }
         case 0xcc: return set(Op::Int3);
         case 0xcd:
             if (byte() == 0x29) return set(Op::FastFail);
@@ -868,6 +883,8 @@ private:
             const bool valid = (b & 1) ? number < 8 : ((0x11d >> number) & 1); // CR0,2,3,4,8
             return set(valid ? Op::Privileged : Op::Ud2);
         }
+        // UD0/UD1 decode a ModR/M operand without referencing memory.
+        case 0xff: case 0xb9: modrm(w); return set(Op::Ud2);
         case 0x0b: return set(Op::Ud2);
         case 0x0d: {
             // PREFETCH, PREFETCHW and PREFETCHWT1 are nonfaulting hints.

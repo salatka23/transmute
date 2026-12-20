@@ -43,7 +43,7 @@ bool may_fault(const Decoded& d) {
         || d.op == Op::X87 || d.mmx() || (d.op == Op::Simd && neon_fp(d))
         || d.op == Op::Div || d.op == Op::Idiv
         || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop
-        || d.op == Op::Leave || d.op == Op::Pushf || d.op == Op::Popf
+        || d.op == Op::Enter || d.op == Op::Leave || d.op == Op::Pushf || d.op == Op::Popf
         || trap(d.op);
 }
 
@@ -105,6 +105,7 @@ class Emitter : public IntegerCode {
         }
         if (a.index != no_reg) {
             load(10, cpu, reg(a.index));
+            if (d.op == Op::Xlat) extract(10,10,8);
             add(dest, dest, 10, std::countr_zero(a.scale));
         } else if (vsib_index != zr) {
             add(dest, dest, vsib_index, std::countr_zero(a.scale));
@@ -179,6 +180,43 @@ class Emitter : public IntegerCode {
         mov(1, aux);
         write_memory(value, bytes);
         store(aux, cpu, reg(Rsp));
+    }
+    void enter(const Decoded& d) {
+        const auto bytes = d.dst.width / 8;
+        const auto nesting = static_cast<unsigned>(d.aux.imm);
+        // Keep the frame pointer (rhs), source (lhs) and moving stack top
+        // (aux) live across checked accesses. Do not commit GPRs on a fault.
+        load(lhs,cpu,reg(Rbp));
+        load(aux,cpu,reg(Rsp));
+        offset(aux,aux,-bytes);
+        mov(rhs,aux);
+        mov(1,aux);
+        write_memory(lhs,bytes);
+        if (nesting > 1) {
+            const auto copy = mark();
+            offset(lhs,lhs,-bytes);
+            mov(1,lhs);
+            read_memory(result,bytes);
+            offset(aux,aux,-bytes);
+            mov(1,aux);
+            write_memory(result,bytes);
+            offset(9,rhs,-static_cast<int>(nesting-1)*bytes);
+            rr(0x4b000000,9,aux,9); // SUB x9,aux,end
+            emit(0xb5000009); // CBNZ x9,copy
+            fix19(mark()-1,copy);
+        }
+        if (nesting) {
+            offset(aux,aux,-bytes);
+            mov(1,aux);
+            write_memory(rhs,bytes);
+        }
+        offset(aux,aux,-static_cast<std::int64_t>(d.src.imm));
+        mov(0,frame);
+        mov(1,aux);
+        helper(offsetof(Frame,check_stack));
+        check();
+        put(d,rhs);
+        store(aux,cpu,reg(Rsp));
     }
     void pop(U dest, U bytes, U extra, U base = Rsp) {
         load(aux, cpu, reg(base));
@@ -623,7 +661,7 @@ class Emitter : public IntegerCode {
             }
             if (d.enters_mmx()) mmx_commit(d);
             break;
-        case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw:
+        case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Xlat:
             get(d, d.src, result);
             if (d.op == Op::Movsx || d.op == Op::Cbw)
                 extract(result, result, d.src.width, 0, true);
@@ -726,7 +764,7 @@ class Emitter : public IntegerCode {
             division(d);
             check();
             break;
-        case Op::Clc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
+        case Op::Clc: case Op::Stc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
             status_transfer(d);
             break;
         case Op::Loop: case Op::Jcxz: count_branch(d); break;
@@ -797,6 +835,7 @@ class Emitter : public IntegerCode {
             pop(result,d.dst.width / 8,0);
             status_transfer(d);
             break;
+        case Op::Enter: enter(d); break;
         case Op::Leave:
             pop(result,d.dst.width / 8,0,Rbp);
             put(d,result);
@@ -883,8 +922,8 @@ bool supported(const Decoded& d) {
     case Op::Bsr: case Op::Bsf: case Op::Tzcnt: case Op::Lzcnt: case Op::Popcnt:
     case Op::Movs: case Op::Lods: case Op::Stos: case Op::Cmps: case Op::Scas: case Op::Cld: case Op::Std:
         return true;
-    case Op::Pop: case Op::Leave: case Op::Pushf: case Op::Popf:
-    case Op::Clc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
+    case Op::Pop: case Op::Enter: case Op::Leave: case Op::Pushf: case Op::Popf: case Op::Xlat:
+    case Op::Clc: case Op::Stc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
     case Op::Loop: case Op::Jcxz: case Op::Fence: case Op::Int3: case Op::Ud2:
     case Op::Privileged: case Op::FastFail:
     case Op::Rol: case Op::Ror: case Op::Rcl: case Op::Rcr: case Op::Shld: case Op::Shrd:
@@ -897,6 +936,7 @@ bool ends_block(const Decoded& d) {
     // Conservatively redispatch after a store. It may have just replaced
     // the very next instruction in an RWX guest allocation.
     return branch(d.op) || d.op == Op::Clflush || d.op == Op::Push || d.op == Op::Pushf ||
+        d.op == Op::Enter ||
         (d.dst.kind == Kind::Mem && d.op != Op::Cmp && d.op != Op::Test);
 }
 

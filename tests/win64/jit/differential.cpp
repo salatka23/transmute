@@ -22,7 +22,8 @@ void check(bool good, const char* message) {
 void equal(const Cpu& a, const Cpu& b, const Bytes& bytes) {
     if (std::equal(std::begin(a.gpr), std::end(a.gpr), std::begin(b.gpr)) &&
         a.rip == b.rip && a.rflags == b.rflags && a.gs_base == b.gs_base &&
-        a.mxcsr == b.mxcsr && !std::memcmp(a.xmm, b.xmm, sizeof(a.xmm))) return;
+        a.mxcsr == b.mxcsr && !std::memcmp(a.xmm, b.xmm, sizeof(a.xmm)) &&
+        !std::memcmp(a.ymm_hi,b.ymm_hi,sizeof(a.ymm_hi)) && a.x87 == b.x87) return;
     std::fprintf(stderr, "block");
     for (auto v : bytes) std::fprintf(stderr, " %02x", v);
     std::fprintf(stderr, " oracle vs jit RIP %llx/%llx flags %llx/%llx\n", a.rip,b.rip,a.rflags,b.rflags);
@@ -137,6 +138,30 @@ void translation_race() {
     }
 }
 
+void bounded_fallback() {
+    // Continuously replace the source until the translator exhausts its
+    // retry budget. Only the single instruction actually interpreted
+    // counts as a fallback. Once the source stabilizes the JIT must resume.
+    Memory m;
+    m.map(code,page_size,Read|Write);
+    const Bytes bytes{0xb8,1,0,0,0,0xeb,0};
+    m.write(code,bytes.data(),bytes.size());
+    m.protect(code,page_size,Read|Execute);
+    PatchingCache injection(m,64,false);
+    Engine engine(m,Mode::Jit);
+    engine.attach(injection);
+    Cpu cpu;
+    cpu.rip = code;
+    engine.step(cpu,2);
+    const auto& c = engine.counters();
+    check(cpu.gpr[Rax] == 42 && cpu.rip == code+5 && c.translation_retries == 64 &&
+          c.interpreted == 1 && c.fallback == 1 && !c.jit_instructions && !c.jit_blocks,
+          "hidden interpreter fallback during repeated invalidation");
+    engine.step(cpu,1);
+    check(cpu.rip == code+7 && c.jit_instructions == 1 && c.jit_blocks == 1 &&
+          c.interpreted == 1 && c.fallback == 1, "JIT did not recover after patching stopped");
+}
+
 void fault_and_smc() {
     Memory m;
     Engine jit(m, Mode::Jit);
@@ -176,18 +201,23 @@ void fault_and_smc() {
     check(cpu.rip == code+7, "store must end translation before SMC");
     jit.step(cpu,1);
     check(cpu.gpr[Rax] == 0x34, "in-block SMC patch");
-    // STC is deliberately a one-op fallback, never counted as a JIT block.
+    // STC sets only CF, including when it was already set.
     m.write<std::uint8_t>(code,0xf9);
-    cpu.rip = code;
-    const auto before = jit.counters().jit_blocks;
-    jit.step(cpu,1);
-    check((cpu.rflags & 1) && jit.counters().jit_blocks == before &&
-        jit.counters().fallback == 1 && jit.counters().interpreted == 1, "hidden interpreter fallback");
+    const auto before = jit.counters().jit_instructions;
+    for (unsigned flags = 0; flags < 4096; ++flags) {
+        cpu.rip = code;
+        cpu.rflags = flags | 2;
+        jit.step(cpu,1);
+        check(cpu.rflags == (flags | 3) && cpu.rip == code+1, "STC changed unrelated status bits");
+    }
+    check(jit.counters().jit_instructions == before+4096 && !jit.counters().fallback &&
+          !jit.counters().interpreted, "STC was not translated");
 }
 } // namespace
 
 int main() try {
     differential();
+    bounded_fallback();
     fault_and_smc();
     translation_race();
     return 0;

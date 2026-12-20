@@ -335,6 +335,30 @@ void push(Cpu& cpu, Memory& memory, Word value, unsigned bits) {
     cpu.gpr[Rsp] = sp;
 }
 
+// Intel SDM Vol. 2, ENTER. The display is copied in order and may
+// overlap its source. A fault leaves RSP and RBP at the instruction start.
+void enter(Cpu& cpu, Memory& memory, const Decoded& d) {
+    const auto bits = d.dst.width;
+    const auto bytes = bits / 8;
+    const auto bp = cpu.gpr[Rbp];
+    const auto frame = cpu.gpr[Rsp] - bytes;
+    store(memory,frame,bp,bits);
+    auto sp = frame;
+    for (Word i = 1; i < d.aux.imm; ++i) {
+        const auto value = load(memory,bp-i*bytes,bits);
+        sp -= bytes;
+        store(memory,sp,value,bits);
+    }
+    if (d.aux.imm) {
+        sp -= bytes;
+        store(memory,sp,frame,bits);
+    }
+    sp -= d.src.imm;
+    memory.check_write(sp,1);
+    write_reg(cpu,Rbp,frame,bits);
+    cpu.gpr[Rsp] = sp;
+}
+
 void pop(Cpu& cpu, Memory& memory, const Decoded& d) {
     const auto bits = d.dst.width;
     const auto sp = d.op == Op::Leave ? cpu.gpr[Rbp] : cpu.gpr[Rsp];
@@ -403,7 +427,10 @@ std::uint64_t effective_address(const Cpu& cpu, const Decoded& d, const Operand&
     Word result = a.disp;
     if (a.rip_relative) result += d.next;
     if (a.base != no_reg) result += cpu.gpr[a.base];
-    if (a.index != no_reg) result += cpu.gpr[a.index] * a.scale;
+    if (a.index != no_reg) {
+        const auto index = cpu.gpr[a.index];
+        result += (d.op == Op::Xlat ? index & 255 : index) * a.scale;
+    }
     if (a.addr32) result = static_cast<std::uint32_t>(result);
     if (a.gs && d.op != Op::Lea) result += cpu.gs_base;
     return result;
@@ -427,7 +454,7 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
     auto next = d.next;
     switch (d.op) {
     case Op::Nop: break;
-    case Op::Mov: case Op::Movzx: write(read(d.src)); break;
+    case Op::Mov: case Op::Movzx: case Op::Xlat: write(read(d.src)); break;
     case Op::Movsx: case Op::Cbw: write(extend(read(d.src), d.src.width)); break;
     case Op::Cwd: write((read(d.src) & top(d.src.width)) ? UINT64_MAX : 0); break;
     case Op::Lea: write(effective_address(cpu, d, d.src)); break;
@@ -488,6 +515,7 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
         break;
     case Op::Push: push(cpu, memory, read(d.dst), d.dst.width); break;
     case Op::Pushf: push(cpu, memory, cpu.rflags & 0xfcffff, d.dst.width); break;
+    case Op::Enter: enter(cpu,memory,d); break;
     case Op::Pop: case Op::Popf: case Op::Leave: pop(cpu, memory, d); break;
     case Op::Clc: cpu.rflags &= ~cf; break;
     case Op::Stc: cpu.rflags |= cf; break;

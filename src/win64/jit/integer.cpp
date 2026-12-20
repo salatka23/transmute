@@ -6,6 +6,15 @@
 
 namespace transmute::win64::jit {
 
+void probe_stack(Frame* frame, Va address) noexcept {
+    try {
+        frame->memory->check_write(address,1);
+    } catch (...) {
+        *frame->error = std::current_exception();
+        frame->failed = 1;
+    }
+}
+
 void flush_line(Frame* frame, Va address) noexcept {
     try {
         frame->memory->flush_line(address);
@@ -386,9 +395,10 @@ void IntegerCode::status_transfer(const Decoded& d) {
         store(10,cpu,reg(Rax));
         return;
     }
-    if (d.op == Op::Clc || d.op == Op::Cmc) {
+    if (d.op == Op::Clc || d.op == Op::Stc || d.op == Op::Cmc) {
         imm(10,1);
-        rr(d.op == Op::Clc ? 0x0a200000 : 0x4a000000,9,9,10);
+        // BIC, ORR or EOR the carry bit only.
+        rr(d.op == Op::Clc ? 0x0a200000 : d.op == Op::Stc ? 0x2a000000 : 0x4a000000,9,9,10);
     } else {
         if (d.op == Op::Sahf) {
             load(result,cpu,reg(Rax));
