@@ -243,4 +243,14 @@ Va format_user(Call& c, bool wide, bool indirect) {
     return 0;
 }
 
+std::u16string format_insert(Call& c, std::u16string_view spec, Va value, bool wide) {
+    if (spec.empty() || spec.find_first_not_of(u"-+ #.0123456789hIlw") != spec.size()-1 ||
+        std::u16string_view(u"diuXxopsScC").find(spec.back()) == spec.npos)
+        throw FileError(87, "unsupported message insertion");
+    Call argument(c.memory, std::span(&value, 1));
+    const auto text = u"%" + std::u16string(spec);
+    if (wide) return render(argument, text, 0, false, false);
+    return utf16(render(argument, utf8(text), 0, false, false));
+}
+
 } // namespace transmute::win64

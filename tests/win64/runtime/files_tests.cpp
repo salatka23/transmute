@@ -109,6 +109,25 @@ void confinement(Files& files, const fs::path& root) {
     const auto visible = files.find(u"*");
     check(visible.size() == 1 && (visible.front().attributes & 0x10), "unsafe directory entry exposed");
     fs::remove(root / "hard-link");
+
+    // A native directory cursor is tied to both the prefix and the opened
+    // object. A rename followed by path substitution must not retarget it.
+    Files foreign(outside);
+    auto other = foreign.open(u"C:\\", read_access, 7, open_existing, 0x02000000);
+    error(5, [&] { files.find(*other, u"*"); });
+    files.make_directory(u"folder");
+    files.open(u"folder/inside", rw, 7, create_new)->write("owned", 5);
+    auto dir = files.open(u"folder", read_access, 7, open_existing, 0x02000000);
+    auto metadata = files.open(u"folder", 0x80, 7, open_existing, 0x02000000);
+    error(5, [&] { files.find(*metadata,u"*"); });
+    error(87, [&] { files.find(*dir,u"..\\*"); });
+    files.move(u"folder",u"renamed-dir");
+    fs::create_directory_symlink(outside, root / "folder");
+    const auto pinned = files.find(*dir,u"*");
+    check(pinned.size() == 1 && pinned.front().name == u"inside", "directory cursor escaped by rename");
+    fs::remove(root / "folder");
+    files.remove(u"renamed-dir/inside");
+    files.remove(u"renamed-dir",true);
 }
 
 // The byte pattern, FNV-1a checksum and offset-5000 answer come from the
@@ -225,6 +244,9 @@ void io(Files& files, const fs::path& root) {
     large->write("z", 1);
     check(large->size() == position + 1 && large->read_at(chunk.data(), 2, position - 1) == 2 &&
           chunk[0] == 0 && chunk[1] == 'z', "sparse file beyond 4 GiB");
+    large->set_size(8);
+    check(large->size() == 8 && large->seek(0, 1) == position+1, "set size changed offset");
+    error(87, [&] { large->set_size(-1); });
     large.reset();
     files.remove(u"large");
 }

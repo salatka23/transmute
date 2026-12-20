@@ -52,6 +52,7 @@ public:
     std::uint64_t size() const;
     FileInfo info() const;
     bool existed() const; // CREATE_ALWAYS / OPEN_ALWAYS last-error handling
+    void set_size(std::int64_t length);
     void truncate(); // SetEndOfFile at current offset
     void flush();
     void set_times(std::uint64_t creation, std::uint64_t access, std::uint64_t write);
@@ -79,6 +80,7 @@ public:
     FileInfo info(std::u16string_view path) const;
     FileSpace space() const;
     std::vector<FileInfo> find(std::u16string_view pattern) const;
+    std::vector<FileInfo> find(const File& directory, std::u16string_view pattern) const;
     void move(std::u16string_view from, std::u16string_view to, bool replace = false);
     void copy(std::u16string_view from, std::u16string_view to, bool fail_if_exists);
     void remove(std::u16string_view path, bool directory = false);
@@ -99,6 +101,7 @@ private:
     // returns true to atomically replace the previous state.
     void update_state(std::string_view name, std::size_t limit,
                       const std::function<bool(std::vector<std::byte>&)>& edit);
+    std::vector<FileInfo> enumerate_directory(int dir, bool root, std::u16string_view glob) const;
     using Path = std::vector<std::u16string>;
     static Path resolve(std::u16string_view path, const Path& cwd, bool pattern = false);
     static std::u16string full_name(const Path& path);

@@ -1,9 +1,12 @@
 #include "win64/runtime/system_services.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/host/darwin/metrics.hpp"
+#include "win64/runtime/message.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <mutex>
 
@@ -16,6 +19,114 @@ using Dword = std::uint32_t;
 constexpr unsigned wsa_fault = 10014, wsa_version = 10092, wsa_uninitialized = 10093;
 constexpr unsigned wsa_offline = 10050;
 constexpr Va socket_error = UINT64_MAX;
+
+constexpr Dword bad_class = 0xc0000003u, bad_length = 0xc0000004u, bad_handle = 0xc0000008u;
+constexpr Dword access_fault = 0xc0000005u;
+
+Va set_version_mask(Call& c) {
+    const auto flag = static_cast<Dword>(c.arg(1));
+    if (flag > 128 || !std::has_single_bit(flag)) return c.arg(0);
+    return c.arg(0) | ((c.arg(2) & 7) << (3 * std::countr_zero(flag)));
+}
+
+Va verify_version(Call& c, bool wide) {
+    const auto address = c.arg(0);
+    const auto fields = static_cast<Dword>(c.arg(1));
+    const auto conditions = c.arg(2);
+    const unsigned extension = wide ? 276 : 148;
+    auto fail = [&](unsigned reason) -> Va { c.error(reason); return 0; };
+    if (!address || !fields || fields > 255 || c.memory.read<Dword>(address) != extension + 8)
+        return fail(87);
+    const auto extra = address + extension;
+    const Dword requested[]{
+        c.memory.read<Dword>(address + 8), c.memory.read<Dword>(address + 4),
+        c.memory.read<Dword>(address + 12), c.memory.read<Dword>(address + 16),
+        c.memory.read<Word>(extra + 2), c.memory.read<Word>(extra),
+        c.memory.read<Word>(extra + 4), c.memory.read<std::uint8_t>(extra + 6)
+    };
+    // Same Windows 10 workstation as GetVersionEx, in VER_* bit order.
+    constexpr Dword guest[]{0,10,19045,2,0,0,0,1};
+    auto op = [&](int index) { return (conditions >> (3 * index)) & 7; };
+    for (int i = 0; i < 8; ++i) {
+        if (!(fields & (1u << i))) continue;
+        if (i == 6 ? op(i) < 6 : (!op(i) || op(i) > 5)) return fail(87);
+    }
+    auto matches = [&](int index) {
+        const auto a = guest[index], b = requested[index];
+        switch (op(index)) {
+        case 1: return a == b;
+        case 2: return a > b;
+        case 3: return a >= b;
+        case 4: return a < b;
+        case 5: return a <= b;
+        case 6: return (a & b) == b;
+        default: return (a & b) != 0;
+        }
+    };
+    for (int i : {2,3,6,7})
+        if ((fields & (1u << i)) && !matches(i)) return fail(1150);
+    // Compare (major, minor, service pack major, service pack minor)
+    // lexicographically. A lower-level component cannot undo a higher one.
+    bool result = true;
+    for (int i : {1,0,5,4}) {
+        if (!(fields & (1u << i))) continue;
+        result = matches(i);
+        if (guest[i] != requested[i]) break;
+    }
+    return result ? 1 : fail(1150);
+}
+
+Va query_information(Call& c, Va teb, bool process) {
+    if (process && c.arg(0) != UINT64_MAX) return bad_handle;
+    const unsigned start = process ? 1 : 0;
+    const auto kind = static_cast<Dword>(c.arg(start));
+    const auto output = c.arg(start + 1);
+    const auto capacity = static_cast<Dword>(c.arg(start + 2));
+    const auto size = c.arg(start + 3);
+    auto send = [&](const auto& data) -> Va {
+        if (size) c.memory.write<Dword>(size, sizeof(data));
+        if (capacity < sizeof(data)) return bad_length;
+        c.memory.write(output, data);
+        return 0;
+    };
+    if (process) {
+        const auto peb = c.memory.read<Va>(teb + 0x60);
+        switch (kind) {
+        case 0: // PROCESS_BASIC_INFORMATION
+            return send(std::array<Va, 6>{0x103, peb, 0xff, 8, c.memory.read<Va>(teb + 0x40), 0});
+        case 7: case 26: return send(Va{0}); // no debugger, no WoW64
+        case 27: case 43: { // ProcessImageFileName / ProcessImageFileNameWin32
+            const auto params = c.memory.read<Va>(peb + 0x20);
+            const auto units = c.memory.read<Word>(params + 0x60) / 2;
+            std::u16string name(units, 0);
+            c.memory.read(c.memory.read<Va>(params + 0x68), name.data(), units * 2);
+            if (kind == 27 && name.starts_with(u"C:\\")) name = u"\\Device\\HarddiskVolume1\\" + name.substr(3);
+            const auto bytes = static_cast<Dword>(name.size()*2);
+            const auto needed = bytes + 18;
+            if (size) c.memory.write(size, needed);
+            if (capacity < needed) return bad_length;
+            if (bytes > 65532) return 0xc0000106u;
+            std::vector<std::byte> data(needed);
+            const std::array<Va,2> descriptor{bytes | (Va(bytes+2) << 16), output+16};
+            std::memcpy(data.data(), descriptor.data(), sizeof(descriptor));
+            std::memcpy(data.data()+16, name.c_str(), bytes+2);
+            c.memory.write(output, data.data(), data.size());
+            return 0;
+        }
+        default: return bad_class;
+        }
+    }
+    if (kind == 0) { // SYSTEM_BASIC_INFORMATION with the guest's 4 KiB pages.
+        const auto pages = std::min<Va>(host::metrics().total / page_size, UINT32_MAX);
+        return send(std::array<Va,8>{Va{156250} << 32, page_size | (pages << 32),
+            (pages ? pages-1 : 0) << 32, 65536, 65536, 0x7ffffffeffff, 0xff, 8});
+    }
+    if (kind == 1) { // SYSTEM_PROCESSOR_INFORMATION, virtual AMD64
+        const std::array<Word,6> cpu{9,6,0x3a09,8,0,0};
+        return send(cpu);
+    }
+    return bad_class;
+}
 
 struct SocketData {
     Word version, highest, sockets, udp;
@@ -101,9 +212,23 @@ std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
     return {};
 }
 
-bool SystemServices::supports(Name name) { return Winsock::supports(name); }
+bool SystemServices::supports(Name name) {
+    return name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
+           name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
+           name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
+           Winsock::supports(name);
+}
 
-std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va /*teb*/) {
+std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
+    if (name == "VerSetConditionMask") return set_version_mask(c);
+    if (name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA") return verify_version(c, name.ends_with('W'));
+    if (name == "FormatMessageA" || name == "FormatMessageW")
+        return format_message(c, impl_->vm, name.ends_with('W'));
+    if (name == "RtlNtStatusToDosError") return dos_error(static_cast<Dword>(c.arg(0)));
+    if (name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation") {
+        try { return query_information(c, teb, name == "NtQueryInformationProcess"); }
+        catch (const MemoryFault&) { return access_fault; }
+    }
     if (library == "ws2_32.dll" && Winsock::supports(name)) return impl_->winsock.dispatch(name, c);
     return std::nullopt;
 }

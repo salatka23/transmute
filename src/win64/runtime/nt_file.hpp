@@ -1,0 +1,24 @@
+#pragma once
+
+#include "win64/runtime/files.hpp"
+#include "win64/memory.hpp"
+#include <optional>
+
+namespace transmute::win64 {
+
+class Call;
+
+// FileApi owns both the Win32 descriptor and its NT directory cursor.
+// NtQuery... and ordinary Win32 operations share a position and access checks.
+struct OpenFile {
+    std::shared_ptr<File> file;
+    std::u16string path;
+    std::optional<std::vector<FileInfo>> entries;
+    std::size_t next{};
+    std::u16string pattern;
+};
+
+bool nt_file_service(std::string_view name);
+Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& call);
+
+} // namespace transmute::win64

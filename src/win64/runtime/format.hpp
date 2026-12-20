@@ -15,4 +15,7 @@ std::string format_guest(Call& call, Va format, unsigned first);
 // count destination code units. Indirect arguments are a guest Win64 va_list.
 Va format_user(Call& call, bool wide, bool indirect);
 
+// Render one indexed FormatMessage insertion without exposing a host va_list.
+std::u16string format_insert(Call&, std::u16string_view spec, Va value, bool wide);
+
 } // namespace transmute::win64

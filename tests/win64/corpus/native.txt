@@ -1,0 +1,1 @@
+NT process=1 cpu=8 page=4096 file=5 seek=2 entry=alpha

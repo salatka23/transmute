@@ -107,3 +107,14 @@ add_test(NAME win64_corpus_winsock
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_winsock.exe" "${corpus_local}/winsock.txt" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_winsock PROPERTIES TIMEOUT 20)
+
+win64_import_library(fx_native "${corpus_local}")
+foreach(name messages native os_version)
+    win64_fixture("fx_${name}" SOURCE "${corpus_local}/${name}.c" ENTRY main
+        HEADERS "${corpus_local}/compat.h"
+        LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_native.lib")
+    add_test(NAME "win64_corpus_${name}"
+        COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+            "${guest_dir}/fx_${name}.exe" "${corpus_local}/${name}.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 20)
+endforeach()

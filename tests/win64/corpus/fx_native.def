@@ -1,0 +1,5 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    LocalFree
+    FormatMessageA
+    FormatMessageW

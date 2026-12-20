@@ -26,7 +26,7 @@ add_library(win64_vm src/win64/runtime/vm.cpp)
 target_link_libraries(win64_vm PUBLIC win64_engine)
 target_compile_options(win64_vm PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
-    src/win64/runtime/file_api.cpp src/win64/runtime/registry.cpp)
+    src/win64/runtime/file_api.cpp src/win64/runtime/nt_file.cpp src/win64/runtime/registry.cpp)
 target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -47,7 +47,7 @@ target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE "-fram
 add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
     src/win64/runtime/text.cpp src/win64/runtime/automation.cpp
-    src/win64/runtime/system_services.cpp
+    src/win64/runtime/system_services.cpp src/win64/runtime/message.cpp
     src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp src/win64/host/darwin/metrics.cpp
     src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp

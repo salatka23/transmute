@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/nt_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,6 +41,7 @@ constexpr std::string_view plain[]{
 };
 
 std::string_view operation(std::string_view name) {
+    if (nt_file_service(name)) return name;
     if (std::ranges::find(plain, name) != std::end(plain)) return name;
     if (!name.ends_with('A') && !name.ends_with('W')) return {};
     name.remove_suffix(1);
@@ -257,7 +259,7 @@ struct Section {
     Va size;
 };
 using SectionPtr = std::shared_ptr<Section>;
-using Handle = std::variant<FilePtr, Search, SectionPtr>;
+using Handle = std::variant<OpenFile, Search, SectionPtr>;
 
 struct View {
     SectionPtr section;
@@ -319,7 +321,7 @@ struct FileApi::Impl {
             if (!create) throw FileError(2, "named section missing");
             if ((r.dword(2) & ~0x08000000u) != 2 || r.arg(0) == UINT64_MAX)
                 throw FileError(50, "only read-only disk sections are implemented");
-            auto file = get<FilePtr>(r.arg(0));
+            auto file = get<OpenFile>(r.arg(0)).file;
             char probe{};
             file->read_at(&probe, 0, 0); // validate FILE_READ_DATA even before the first view
             const auto available = file->size();
@@ -442,7 +444,7 @@ struct FileApi::Impl {
             handles.erase(it);
             return 1;
         }
-        auto& file = *get<FilePtr>(r.arg(0));
+        auto& file = *get<OpenFile>(r.arg(0)).file;
         if (op == "GetFileType") return 1;
         if (op == "ReadFile" || op == "WriteFile") return transfer(r, file, op == "WriteFile");
         if (op == "GetFileSize") {
@@ -486,6 +488,11 @@ struct FileApi::Impl {
     }
 
     Va invoke(std::string_view op, Request r) {
+        if (nt_file_service(op)) {
+            const auto found = handles.find(r.arg(0));
+            auto* file = found == handles.end() ? nullptr : std::get_if<OpenFile>(&found->second);
+            return nt_file_call(files, file, op, r.call);
+        }
         if (op.starts_with("Find")) return search(op, r);
         if (op.ends_with("FileMapping") || op.ends_with("ViewOfFile")) return section(op, r);
         if (op.ends_with("CurrentDirectory") || op.starts_with("GetLogicalDrive") ||
@@ -501,9 +508,10 @@ struct FileApi::Impl {
             op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
             op == "LocalFileTimeToFileTime" || op == "CompareFileTime") return convert_time(op, r);
         if (op == "CreateFile") {
-            auto object = files.open(r.path(0), r.dword(1), r.dword(2), r.dword(4), r.dword(5));
+            auto path = files.absolute(r.path(0));
+            auto object = files.open(path, r.dword(1), r.dword(2), r.dword(4), r.dword(5));
             if (r.dword(4) == 2 || r.dword(4) == 4) r.call.error(object->existed() ? 183 : 0);
-            return add(std::move(object));
+            return add(OpenFile{std::move(object), std::move(path), {}, 0, {}});
         }
         if (op == "CreateDirectory") files.make_directory(r.path(0));
         else if (op == "RemoveDirectory" || op == "DeleteFile") files.remove(r.path(0), op == "RemoveDirectory");

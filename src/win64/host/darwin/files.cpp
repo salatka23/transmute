@@ -227,6 +227,7 @@ struct File::Impl {
     std::u16string name;
     AccessMode access;
     bool existed;
+    bool list_directory{};
     std::shared_ptr<Share> share;
     mutable std::mutex mutex;
 
@@ -306,6 +307,13 @@ FileInfo File::info() const {
     return metadata(impl_->fd.get(), impl_->name);
 }
 bool File::existed() const { return impl_->existed; }
+
+void File::set_size(std::int64_t length) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->access.write) throw FileError(5, "truncate access denied");
+    if (length < 0) throw FileError(87, "negative file size");
+    if (ftruncate(impl_->fd.get(), length)) fail("set file size");
+}
 
 void File::truncate() {
     std::lock_guard lock(impl_->mutex);
@@ -458,6 +466,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
         throw FileError(2, "file missing");
 
     AccessMode mode(access);
+    const bool list_directory = leaf.exists && S_ISDIR(leaf.status.st_mode) && mode.read;
     const bool truncating = leaf.exists && (disposition == create_always || disposition == truncate_existing);
     if (truncating && !mode.write) throw FileError(5, "truncate requires write access");
     if (leaf.exists && S_ISDIR(leaf.status.st_mode)) {
@@ -483,6 +492,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
         if (flags & stored_attributes) save_attributes(fd.get(), flags | archive);
     }
     auto object = std::make_unique<File::Impl>(std::move(fd), utf16(leaf.name), mode, leaf.exists, share);
+    object->list_directory = list_directory;
     impl_->shares.push_back(object->share);
     return std::shared_ptr<File>(new File(std::move(object)));
 }
@@ -506,18 +516,37 @@ std::vector<FileInfo> Files::find(std::u16string_view pattern) const {
     auto glob = fold_case(parts.back());
     parts.pop_back();
     auto parent = impl_->walk(parts);
+    return enumerate_directory(parent.get(), parts.empty(), glob);
+}
+
+std::vector<FileInfo> Files::find(const File& directory, std::u16string_view pattern) const {
+    std::lock_guard lock(impl_->mutex);
+    if (!directory.impl_->list_directory ||
+        !std::ranges::any_of(impl_->shares, [&](const auto& owner) {
+            return owner.lock() == directory.impl_->share;
+        })) throw FileError(5, "directory enumeration not permitted");
+    const auto dir = directory.descriptor();
+    const auto info = details(dir);
+    if (!S_ISDIR(info.st_mode) || info.st_dev != impl_->device) throw FileError(267, "invalid directory");
+    if (pattern.find_first_of(u"\\/:") != pattern.npos) throw FileError(87, "invalid directory filter");
+    auto parts = resolve(pattern, {}, true);
+    if (parts.size() != 1) throw FileError(87, "invalid directory filter");
+    return enumerate_directory(dir, info.st_ino == details(impl_->drive.get()).st_ino, fold_case(parts.front()));
+}
+
+std::vector<FileInfo> Files::enumerate_directory(int dir, bool root, std::u16string_view glob) const {
     std::vector<FileInfo> entries;
-    enumerate(parent.get(), [&](const char* name) {
+    enumerate(dir, [&](const char* name) {
         auto text = utf16(name);
         const auto key = fold_case(text);
-        if ((parts.empty() && key == u".transmute") || !matches(glob, key)) return;
+        if ((root && key == u".transmute") || !matches(glob, key)) return;
         struct stat st{};
-        if (fstatat(parent.get(), name, &st, AT_SYMLINK_NOFOLLOW)) {
+        if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) {
             if (errno == ENOENT) return;
             fail("find file");
         }
         if (!safe_node(st, impl_->device)) return;
-        auto fd = checked(parent.get(), name, st, O_RDONLY);
+        auto fd = checked(dir, name, st, O_RDONLY);
         entries.push_back(metadata(fd.get(), std::move(text)));
     });
     if (entries.empty()) throw FileError(2, "no files found");
