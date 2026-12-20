@@ -1,5 +1,7 @@
 #include "win64/memory.hpp"
 
+#include <mach/mach.h>
+
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -85,6 +87,75 @@ void access_test() {
     check(m.read<Va>(fourth) == 0, "read guard did not clear");
 }
 
+void discard_test() {
+    Memory m;
+    m.map(base, page_size, rw);
+    m.map(second, 16 * page_size, rw, MappingOrigin::GuestAllocation);
+    reject([&] { m.discard(base, page_size, DiscardMode::RequireReadWrite); });
+    reject([&] { m.discard(second, 0, DiscardMode::RequireReadWrite); });
+    reject([&] { m.discard(second + 1, page_size, DiscardMode::RequireReadWrite); });
+    reject([&] { m.discard(second + 15 * page_size, 2 * page_size, DiscardMode::PreserveRights); });
+    // Deliberately offset the guest allocation base from a host page boundary.
+    const auto start = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < 16; ++i) {
+        for (unsigned end = i + 1; end <= 16; ++end) {
+            std::array<Va, 16> tags;
+            for (unsigned index = 0; index < 16; ++index) {
+                const auto p = second + index * page_size;
+                m.write(p, Va{index + 1});
+                m.write(p + page_size - 8, Va{index + 1});
+                tags[index] = m.generation(p);
+            }
+            m.discard(second + i * page_size, (end - i) * page_size, DiscardMode::RequireReadWrite);
+            for (unsigned index = 0; index < 16; ++index) {
+                const auto p = second + index * page_size;
+                const bool changed = index >= i && index < end;
+                const auto expected = changed ? 0u : index + 1;
+                check((tags[index] != m.generation(p)) == changed &&
+                      m.code_page(p).origin == MappingOrigin::GuestAllocation &&
+                      m.read<Va>(p) == expected && m.read<Va>(p+page_size-8) == expected,
+                      "guest discard crossed a subpage boundary");
+            }
+        }
+    }
+    const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+    std::printf("guest_discard_ranges=136 elapsed_us=%.1f\n", elapsed.count());
+
+    m.unmap(fourth, page_size);
+    m.map(fourth, page_size, rw, MappingOrigin::GuestAllocation);
+    m.write(third, 71u);
+    m.write(fourth, 72u);
+    reject([&] { m.discard(third, 2 * page_size, DiscardMode::PreserveRights); });
+    check(m.read<unsigned>(third) == 71 && m.read<unsigned>(fourth) == 72, "cross-allocation discard");
+}
+
+Va resident_bytes() {
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    check(task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                    reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS, "resident size");
+    return info.resident_size;
+}
+
+void decommit_cost() {
+    constexpr Va size = 16 * 1024 * 1024;
+    Memory m;
+    m.map(base, size, rw, MappingOrigin::GuestAllocation);
+    for (Va offset = 0; offset < size; offset += page_size) m.write(base + offset, offset + 1);
+    const auto before = resident_bytes();
+    const auto start = std::chrono::steady_clock::now();
+    m.discard(base, size, DiscardMode::Decommit);
+    const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+    const auto after = resident_bytes();
+    check(m.rights(base) == None && m.rights(base + size - 1) == None, "decommit rights");
+    m.protect(base, size, Read | Execute);
+    for (Va offset = 0; offset < size; offset += page_size)
+        check(!m.read<Va>(base + offset), "decommit page contents");
+    // Process-wide resident size fluctuates; check correctness separately.
+    std::printf("decommit_bytes=%llu elapsed_us=%.1f resident_before=%llu resident_after=%llu\n",
+                size, elapsed.count(), before, after);
+}
+
 void ranges_test() {
     Memory m;
     m.map(base, 4 * page_size, rw);
@@ -156,6 +227,8 @@ void atomic_test() {
 
 int main() try {
     access_test();
+    discard_test();
+    decommit_cost();
     ranges_test();
     atomic_test();
     return 0;

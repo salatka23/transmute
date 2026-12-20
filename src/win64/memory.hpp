@@ -19,6 +19,7 @@ enum Access : unsigned { None = 0, Read = 1, Write = 2, Execute = 4, Guard = 8 }
 // Allocation provenance survives protection changes, decommit and splits.
 // It does not grant any access rights.
 enum class MappingOrigin { Internal, GuestAllocation };
+enum class DiscardMode { RequireReadWrite, PreserveRights, Decommit };
 
 struct CodePage {
     std::uint64_t generation{};
@@ -50,6 +51,9 @@ public:
     void map(Va base, std::size_t size, unsigned rights, MappingOrigin origin = MappingOrigin::Internal);
     void unmap(Va base, std::size_t size);
     unsigned protect(Va base, std::size_t size, unsigned rights);
+    // Replace private guest pages without changing provenance or reservation.
+    // Decommit revokes access under the same lock as replacement and invalidation.
+    void discard(Va base, std::size_t size, DiscardMode mode);
     bool mapped(Va address) const;
     unsigned rights(Va address) const;
     // Maximal uniform run inside a single allocation, or a gap (allocation_base=0).

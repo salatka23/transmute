@@ -104,6 +104,104 @@ void reservations() {
     check(h("VirtualFreeEx", {current, automatic, 0, release}), "free ex");
 }
 
+void discard_and_reset() {
+    Harness h;
+    auto& m = h.memory;
+    constexpr Word reset = 0x80000;
+    const auto base = h("VirtualAlloc", {0, 0x10000, reserve | commit, rw});
+    check(base != 0, "discard reservation");
+    std::array<Va,16> generations;
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto address = base + page_size * i;
+        m.write(address, i + 1);
+        m.write(address + page_size - 4, i + 1);
+        generations[i] = m.generation(address);
+    }
+    const auto first = base + page_size;
+    check(h("DiscardVirtualMemory", {first + 1, page_size}) == 87 &&
+          h("DiscardVirtualMemory", {first, page_size - 1}) == 87 &&
+          h("DiscardVirtualMemory", {first, 0}) == 87, "discard range alignment");
+    check(h("DiscardVirtualMemory", {output, page_size}) == 487 &&
+          h("DiscardVirtualMemory", {base + 0xf000, 8192}) == 487 &&
+          h("DiscardVirtualMemory", {h.vm.allocate(8) & ~(page_size - 1), page_size}) == 487, "discard ownership");
+    check(h("VirtualProtect", {first + 4096, 4096, rw | 0x100, output}) &&
+          h("DiscardVirtualMemory", {first, 8192}) == 998 &&
+          m.rights(first + 4096) == (Read | Write | Guard) &&
+          m.generation(first) == generations[1] && m.read<Word>(first) == 2, "atomic guard failure");
+    check(h("VirtualProtect", {first + 4096, 4096, rw, output}) &&
+          h("DiscardVirtualMemory", {first, 14 * page_size}) == 0, "partial host-page discard");
+    h.query(base, base, 0x10000, commit, rw);
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto address = base + page_size * i;
+        const bool discarded = i != 0 && i != 15;
+        const auto expected = discarded ? 0u : i + 1;
+        // The implementation eagerly replaces data with zeros. Applications
+        // must never rely on this stronger-than-Windows implementation choice.
+        check(m.read<Word>(address) == expected &&
+              m.read<Word>(address+page_size-4) == expected &&
+              (m.generation(address) != generations[i]) == discarded &&
+              m.code_page(address).origin == MappingOrigin::GuestAllocation, "discard range or provenance");
+    }
+    check(h("VirtualProtect", {first, 8192, rx | 0x40000000u, output}), "reset RX pages");
+    const auto tag = m.generation(first), tag2 = m.generation(first + 4096);
+    check(!h("VirtualAlloc", {first, 8192, reset | commit, rw}) && h.error == 87 &&
+          !h("VirtualAlloc", {first, 8192, reset, 3}) && h.error == 87 &&
+          !h("VirtualAlloc", {output, 4096, reset, rw}) && h.error == 487 &&
+          h("DiscardVirtualMemory", {first, 8192}) == 998 &&
+          m.generation(first) == tag, "reset invalid parameters and permissions");
+    check(h("VirtualAllocEx", {current, first+4095, 2, reset, 1}) == first &&
+          m.generation(first) != tag && m.generation(first+4096) != tag2 &&
+          m.rights(first) == (Read | Execute), "MEM_RESET cross-page invalidation and rights");
+    check(h("VirtualFree", {first, page_size, decommit}) &&
+          h("DiscardVirtualMemory", {base, 8192}) == 487 && m.read<Word>(base) == 1 &&
+          !h("VirtualAlloc", {first, page_size, reset, rw}) && h.error == 487, "reset decommitted range");
+    check(h("VirtualFree", {base, 0, release}), "free discarded reservation");
+}
+
+void decommit_protection() {
+    Harness h;
+    auto& m = h.memory;
+    constexpr Va size = 8 * 1024 * 1024;
+    const auto base = h("VirtualAlloc", {0, size + 2 * page_size, reserve | commit, rw});
+    const auto first = base + page_size, last = first + size;
+    check(base != 0, "decommit reservation");
+    m.write(first - 4, 17u);
+    m.write(last, 19u);
+    m.write(first, 0x90909090u);
+    m.write(last - 4, 0x90909090u);
+    check(h("VirtualProtect", {first, size, rx, output}), "decommit RX setup");
+    const auto before = m.generation(base), after = m.generation(last);
+    std::atomic<bool> write_seen{}, bad_code{}, ready{};
+    std::jthread observer([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (m.rights(first) & Write) write_seen = true;
+            try {
+                Word code;
+                m.fetch(first, &code, sizeof code);
+                if (code && code != 0x90909090u) bad_code = true;
+            } catch (const MemoryFault& fault) {
+                if (fault.address != first || fault.access != Execute) bad_code = true;
+            }
+            ready = true;
+        }
+    });
+    while (!ready) std::this_thread::yield();
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto tag = m.generation(first);
+        check(h("VirtualFree", {first, size, decommit}) && m.rights(first) == None &&
+              m.generation(first) != tag, "decommit not visible to guest code");
+        check(h("VirtualAlloc", {first, size, commit, rx}) == first &&
+              m.rights(first) == (Read | Execute) && !m.read<Word>(first) && !m.read<Word>(last - 4),
+              "RX recommit must be demand-zero");
+    }
+    observer.request_stop();
+    observer.join();
+    check(!write_seen && !bad_code, "decommit exposed transient RW or mixed code");
+    check(m.generation(base) == before && m.generation(last) == after &&
+          m.read<Word>(first - 4) == 17 && m.read<Word>(last) == 19, "decommit changed neighbors");
+    check(h("VirtualFree", {base, 0, release}), "free decommit range");
+}
+
 void target_policy() {
     Harness h;
     constexpr Word modifier = 0x40000000;
@@ -328,6 +426,8 @@ void concurrent_heap() {
 int main() try {
     const auto start = std::chrono::steady_clock::now();
     reservations();
+    discard_and_reset();
+    decommit_protection();
     target_policy();
     external_mappings();
     smc();

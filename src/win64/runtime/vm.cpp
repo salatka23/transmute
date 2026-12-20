@@ -21,7 +21,7 @@ constexpr Va vm_start = 0x30000000000;
 constexpr Va vm_end = 0x40000000000;
 constexpr Word commit = 0x1000, reserve = 0x2000, decommit = 0x4000, release_all = 0x8000;
 constexpr Word free_region = 0x10000, private_region = 0x20000, image_region = 0x1000000;
-constexpr Word top_down = 0x100000, guard = 0x100;
+constexpr Word top_down = 0x100000, guard = 0x100, reset = 0x80000;
 // PAGE_TARGETS_INVALID for VirtualAlloc and PAGE_TARGETS_NO_UPDATE for
 // VirtualProtect share the same bit. Neither grants write or execute access.
 constexpr Word targets_modifier = 0x40000000;
@@ -105,7 +105,7 @@ void copy_range(Memory& memory, Va destination, Va source, Va size) {
 // PAGE_NOACCESS is a valid committed protection. Reservation state therefore
 // cannot be inferred from access bits. Store boundaries rather than one entry
 // per guest page so a large sparse reservation stays cheap.
-enum class State { Reserved, Committed, Discarded };
+enum class State { Reserved, Committed };
 
 struct Reservation {
     Va end;
@@ -144,17 +144,13 @@ struct Reservation {
             const auto next = std::next(it);
             const auto size = (next == runs.end() ? end : next->first) - it->first;
             if (make_accessible) {
-                // A fresh mapping is already demand-zero. Retain bytes on
-                // repeated commits; only a decommitted range loses its data.
-                if (it->second == State::Discarded) {
-                    memory.protect(it->first, size, Read | Write);
-                    zero_range(memory, it->first, size);
-                }
+                // Fresh and decommitted pages are already demand-zero. Direct
+                // RX recommit must never expose a writable guest interval.
                 memory.protect(it->first, size, rights);
                 it->second = State::Committed;
             } else if (it->second == State::Committed) {
-                memory.protect(it->first, size, None);
-                it->second = State::Discarded;
+                memory.discard(it->first, size, DiscardMode::Decommit);
+                it->second = State::Reserved;
             }
         }
         if (first != runs.begin()) --first;
@@ -370,9 +366,25 @@ struct VirtualMemory::Impl {
         return reservations.end();
     }
 
+    Va discard(Va address, Va length, DiscardMode mode) {
+        if (mode == DiscardMode::RequireReadWrite && ((address | length) & (page_size - 1)))
+            throw Failure{invalid_parameter};
+        const auto begin = down(address);
+        const auto stop = range_end(address, length);
+        const auto owner = reservation(begin);
+        if (owner == reservations.end() || stop > owner->second.end || !owner->second.committed(begin, stop))
+            throw Failure{invalid_address};
+        memory.discard(begin, stop - begin, mode);
+        return begin;
+    }
+
     // Public VirtualAlloc semantics use 64 KiB reservation addresses and
     // 4 KiB commit boundaries regardless of Darwin's native page size.
     Va virtual_alloc(Va address, Va length, Word type, Word protect) {
+        if (type == reset) {
+            (void)access(protect); // Valid but ignored. Retain the current protection.
+            return discard(address, length, DiscardMode::PreserveRights);
+        }
         if (type & 0x20000000) throw Failure{1314}; // large pages unavailable
         if (!(type & (commit | reserve)) || (type & ~(commit | reserve | top_down)))
             throw Failure{invalid_parameter};
@@ -626,6 +638,10 @@ struct VirtualMemory::Impl {
 
     Va invoke(string_view name, Call& call) {
         if (name == "GetLargePageMinimum") return 0;
+        if (name == "DiscardVirtualMemory") {
+            discard(call.arg(0), call.arg(1), DiscardMode::RequireReadWrite);
+            return 0;
+        }
         if (name == "FlushInstructionCache") {
             if (call.arg(0) != ~Va{}) throw Failure{invalid_handle};
             memory.flush(call.arg(1), call.arg(1) ? call.arg(2) : 0);
@@ -655,7 +671,7 @@ VirtualMemory::~VirtualMemory() = default;
 
 bool VirtualMemory::supports(string_view name) {
     static constexpr string_view names[] = {
-        "VirtualAlloc", "VirtualFree", "VirtualQuery", "VirtualProtect",
+        "VirtualAlloc", "VirtualFree", "VirtualQuery", "VirtualProtect", "DiscardVirtualMemory",
         "VirtualAllocEx", "VirtualFreeEx", "VirtualQueryEx", "VirtualProtectEx",
         "FlushInstructionCache", "GetLargePageMinimum", "GetProcessHeap", "GetProcessHeaps",
         "HeapAlloc", "HeapReAlloc", "HeapFree", "HeapSize", "HeapCreate", "HeapDestroy", "HeapValidate",
@@ -671,17 +687,20 @@ bool VirtualMemory::supports(string_view name) {
 std::optional<Va> VirtualMemory::dispatch(string_view name, Call& call) {
     if (!supports(name)) return std::nullopt;
     std::lock_guard lock(impl_->mutex);
+    Word error;
     try {
         return impl_->invoke(name, call);
     } catch (Failure e) {
-        call.error(e.error);
+        error = e.error;
     } catch (const MemoryFault&) {
-        call.error(no_access);
+        error = no_access;
     } catch (const std::bad_alloc&) {
-        call.error(no_memory);
+        error = no_memory;
     } catch (const std::system_error&) {
-        call.error(no_memory);
+        error = no_memory;
     }
+    if (name == "DiscardVirtualMemory") return error; // DWORD status, no SetLastError.
+    call.error(error);
     return 0;
 }
 

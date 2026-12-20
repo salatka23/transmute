@@ -1,6 +1,7 @@
 #include "win64/memory.hpp"
 
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <bit>
@@ -189,6 +190,41 @@ unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
         page = {++impl_->epoch, rights};
     });
     return previous;
+}
+
+void Memory::discard(Va base, std::size_t size, DiscardMode mode) {
+    require_range(base, size);
+    std::lock_guard lock(impl_->mutex);
+    const auto after = impl_->segments.upper_bound(base);
+    if (after == impl_->segments.begin()) throw MemoryFault(base, None);
+    const auto& segment = std::prev(after)->second;
+    auto& store = *segment.storage;
+    if (segment.end < base + size || store.origin != MappingOrigin::GuestAllocation)
+        throw MemoryFault(base, None);
+    if (mode == DiscardMode::RequireReadWrite) {
+        for (auto page = base; page < base + size; page += page_size)
+            if (store.page(page).rights != (Read | Write)) throw MemoryFault(page, Write);
+    }
+
+    // Only whole host pages inside this locked private mapping can be replaced
+    // by anonymous demand-zero pages. Clear both unaligned guest-page edges
+    // in place, preserving their 4 KiB neighbors in the same Darwin page.
+    static const std::size_t host_page = static_cast<std::size_t>(getpagesize());
+    const auto offset = base - store.base;
+    const auto head = std::min<std::size_t>(size, (host_page - offset % host_page) % host_page);
+    const auto middle = (size - head) / host_page * host_page;
+    auto* bytes = store.bytes + offset;
+    if (middle && mmap(bytes + head, middle, PROT_READ | PROT_WRITE,
+                       MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
+        throw std::system_error(errno, std::generic_category(), "guest discard");
+    if (head) std::memset(bytes, 0, head);
+    const auto tail = size - head - middle;
+    if (tail) std::memset(bytes + head + middle, 0, tail);
+    for (auto page = base; page < base + size; page += page_size) {
+        auto& state = store.page(page);
+        if (mode == DiscardMode::Decommit) state.rights = None;
+        state.generation = ++impl_->epoch;
+    }
 }
 
 bool Memory::mapped(Va address) const {
