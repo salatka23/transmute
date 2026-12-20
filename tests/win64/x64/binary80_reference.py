@@ -66,6 +66,12 @@ def expected(op, precision, mode, x, y):
         num, den, negative = abs(value), 1, value < 0
     elif root:
         num, den, power, negative = a, 1, ea, False
+    elif op == 5:
+        # FSCALE truncates the exponent operand independently of RC.
+        # At |shift| >= 2^17 no x87 finite input can remain in range.
+        shift = min(1 << 17, (b << max(0, eb)) >> max(0, -eb))
+        power = ea - shift if y[1] & 32768 else ea + shift
+        num, den, negative, precision = a, 1, bool(x[1] & 32768), 64
     else:
         negative = bool((x[1] ^ y[1]) & 32768)
         num, den, power = (a*b, 1, ea+eb) if op == 2 else (a, b, ea-eb)
@@ -110,7 +116,9 @@ def main():
         pc, precision = rng.choice([(0, 24), (2, 53), (3, 64)])
         mode = rng.randrange(4)
         x, y = operand(rng), operand(rng)
-        op = rng.randrange(5)
+        op = rng.randrange(6)
+        if op == 5 and rng.randrange(2):
+            y = y[0] | HIGH, (BIAS + rng.randrange(17)) | (y[1] & 32768)
         if op == 4:
             x = x[0], x[1] & 32767
         control = 0x7f | (pc << 8) | (mode << 10)

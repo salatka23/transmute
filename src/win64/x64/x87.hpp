@@ -25,7 +25,8 @@ enum class Action : std::uint16_t {
     CompareFlags, CompareFlagsPop, CompareQuietFlags, CompareQuietFlagsPop, TestZero, ConditionalMove,
     Remainder, IeeeRemainder,
     StoreEnvironment, LoadEnvironment, SaveLegacy, RestoreLegacy,
-    SaveExtended, RestoreExtended, ReadXcr, WriteXcr, Count
+    SaveExtended, RestoreExtended, ReadXcr, WriteXcr,
+    Extract, Scale, LoadDecimal, PopDecimal, Count
 };
 inline constexpr unsigned wide_pointer = 1u << 20;
 inline constexpr unsigned xstate_size = 832;

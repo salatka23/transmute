@@ -28,6 +28,9 @@ struct Arithmetic {
     std::uint64_t store_integer(Binary80 value, unsigned width, bool truncate);
     Binary80 round_integer(Binary80 value);
     Binary80 binary(Math op, Binary80 x, Binary80 y);
+    struct Parts { Binary80 significand, exponent; };
+    Parts extract(Binary80 value);
+    Binary80 scale(Binary80 value, Binary80 by);
     Binary80 square_root(Binary80 value);
     Binary80 remainder(Binary80 dividend, Binary80 divisor, bool nearest);
     unsigned compare(Binary80 x, Binary80 y, bool unordered);

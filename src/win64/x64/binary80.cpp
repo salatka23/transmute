@@ -330,6 +330,64 @@ Binary80 Arithmetic::binary(Math op, Binary80 x, Binary80 y) {
     return finish(*this,U128{a.sig} * b.sig,a.e + b.e + 1,minus);
 }
 
+Arithmetic::Parts Arithmetic::extract(Binary80 value) {
+    if (unsupported(value)) {
+        flags |= invalid;
+        return {indefinite,indefinite};
+    }
+    if (is_nan(value)) {
+        const auto result = nan_result(*this,value,{});
+        return {result,result};
+    }
+    if (is_infinite(value)) return {value,make(integer_bit,0x7fff,false)};
+    if (!value.significand) {
+        flags |= divide_by_zero;
+        return {value,make(integer_bit,0x7fff,true)};
+    }
+    if (tiny_input(value)) flags |= denormal;
+    const auto x = unpack(value);
+    return {make(x.sig,bias,x.minus),integer(x.e < 0 ? -x.e : x.e,x.e < 0)};
+}
+
+Binary80 Arithmetic::scale(Binary80 value, Binary80 by) {
+    // Intel SDM Vol. 2, Table 3-43. Infinite scale factors are special
+    // operands, not finite exponent shifts causing a range exception.
+    if (unsupported(value) || unsupported(by)) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (is_nan(value) || is_nan(by)) return nan_result(*this,value,by);
+    if (tiny_input(value) || tiny_input(by)) flags |= denormal;
+    if (is_infinite(by)) {
+        if (negative(by) ? is_infinite(value) : !value.significand) {
+            flags |= invalid;
+            return indefinite;
+        }
+        return negative(by) ? make(0,0,negative(value)) : make(integer_bit,0x7fff,negative(value));
+    }
+    if (!value.significand || is_infinite(value)) return value;
+
+    // Truncation toward zero is independent of RC and raises no #P.
+    // 2^16 suffices to exceed even the bias-adjusted result range.
+    const auto x = unpack(value), y = unpack(by);
+    const int magnitude = y.e < 0 ? 0 : y.e >= 16 ? 65536 : int(y.sig >> (63-y.e));
+    const auto e = x.e + (y.minus ? -magnitude : magnitude);
+    if (!(control & overflow) && e-24576 > bias) {
+        flags |= overflow;
+        return make(integer_bit,0x7fff,x.minus);
+    }
+    if (!(control & underflow) && e+24576 < 1-bias) {
+        flags |= underflow;
+        return make(0,0,x.minus);
+    }
+    // FSCALE retains the complete significand regardless of PC. The
+    // ordinary range logic still applies when gradual rounding is needed.
+    Arithmetic exact(control | 0x300);
+    const auto result = finish(exact,U128{x.sig} << 64,e,x.minus);
+    flags |= exact.flags;
+    return result;
+}
+
 Binary80 Arithmetic::square_root(Binary80 value) {
     if (unsupported(value) || (negative(value) && value.significand && !is_nan(value))) {
         flags |= invalid;

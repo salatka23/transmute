@@ -73,5 +73,31 @@ unsigned entry(void) {
         "faddp\n\t"
         "fistpq %0"
         : "=m"(resumed) : "m"(large), "m"(saved) : "memory", "st");
-    return resumed == (long long)large + 1 ? 0 : 5;
+    if (resumed != (long long)large + 1) return 5;
+
+    // The full 18-digit value needs 59 bits. FXTRACT exposes its
+    // unbiased exponent before FSCALE reconstructs the original.
+    static const unsigned char decimal[10] = {0x12,0x90,0x78,0x56,0x34,0x12,0x90,0x78,0x56,0x80};
+    static const long long amount = -567890123456789012ll;
+    unsigned char stored[10];
+    long long decoded;
+    int exponent;
+    __asm__ volatile(
+        "fninit\n\t"
+        "fbld %4\n\t"
+        "fxtract\n\t"
+        "fxch %%st(1)\n\t"
+        "fistl %2\n\t"
+        "fxch %%st(1)\n\t"
+        "fscale\n\t"
+        "fstp %%st(1)\n\t"
+        "fistpq %0\n\t"
+        "fildq %5\n\t"
+        "fbstp %1\n\t"
+        "fnstsw %3"
+        : "=m"(decoded), "=m"(stored), "=m"(exponent), "=m"(status)
+        : "m"(decimal), "m"(amount) : "memory", "st");
+    if (decoded != amount || exponent != 58 || status) return 6;
+    for (unsigned i = 0; i < sizeof(stored); ++i) if (stored[i] != decimal[i]) return 7;
+    return 0;
 }

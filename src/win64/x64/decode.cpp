@@ -407,7 +407,9 @@ private:
             case 0x35: x87_op(LoadReal,m.rm,80); break;
             case 0x37: x87_op(PopReal,m.rm,80,true); break;
             case 0x70: case 0x30: x87_op(LoadInteger,m.rm,opcode == 0xdf ? 16 : 32); break;
+            case 0x74: x87_op(LoadDecimal,m.rm,80); break;
             case 0x75: x87_op(LoadInteger,m.rm,64); break;
+            case 0x76: x87_op(PopDecimal,m.rm,80,true); break;
             case 0x72: case 0x73: case 0x32: case 0x33:
                 x87_op(m.group == 2 ? StoreInteger : PopInteger,m.rm,opcode == 0xdf ? 16 : 32,true);
                 break;
@@ -444,12 +446,14 @@ private:
             else if (second == 0xe4) x87_op(TestZero);
             else if (second == 0xe5) x87_op(Examine);
             else if (second >= 0xe8 && second <= 0xee) x87_op(LoadConstant);
+            else if (second == 0xf4) x87_op(Extract);
             else if (second == 0xf5) x87_op(IeeeRemainder);
             else if (second == 0xf6) x87_op(DecTop);
             else if (second == 0xf7) x87_op(IncTop);
             else if (second == 0xf8) x87_op(Remainder);
             else if (second == 0xfa) x87_op(SquareRoot);
             else if (second == 0xfc) x87_op(Round);
+            else if (second == 0xfd) x87_op(Scale);
             else fail("unsupported x87 register operation");
         } else fail("unsupported x87 register operation");
         const auto width = d_.src.width ? d_.src.width : d_.dst.width;

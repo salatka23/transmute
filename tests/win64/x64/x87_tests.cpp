@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cfenv>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -443,6 +444,298 @@ void comparison(Pair& p) {
     check(cpu.x87.status == 0x4501 && cpu.x87.tags == 0xffff,"FCOMPP invalid quiet NaN or pop count");
 }
 
+// Intel SDM Vol. 2 FXTRACT / FSCALE and Table 3-43. Walk the entire
+// finite normal exponent range and every subnormal normalization shift.
+// Decode the unbiased exponent as an independent signed binary80 integer
+// before checking the inverse operation; a round trip alone is insufficient.
+void scale_and_extract(Pair& p) {
+    constexpr Va high = Va{1} << 63;
+    const auto exponent = [](int e) {
+        if (!e) return Binary80{};
+        const auto magnitude = Va(std::abs(e));
+        const auto top = std::bit_width(magnitude) - 1;
+        return Binary80{magnitude << (63-top),std::uint16_t((e < 0 ? 0xbfff : 0x3fff)+top)};
+    };
+    p.install({0xd9,0xf4,0xd9,0xfd}); // fxtract; fscale
+    std::mt19937_64 random(0xf87ca1e);
+    const auto prior = p.jit.counters().jit_instructions;
+    for (int e = -16445; e <= 16383; ++e) {
+        const auto drop = std::max(0,-16382-e);
+        const auto sign = (e & 1) ? 0x8000 : 0;
+        const Binary80 input{(high | random()) >> drop,std::uint16_t(sign | (drop ? 0 : e+16383))};
+        const Binary80 mantissa{input.significand << drop,std::uint16_t(sign | 0x3fff)};
+        Cpu a;
+        a.rip = code;
+        a.rflags = 0xcd7;
+        a.mxcsr = 0xbfa1;
+        const unsigned pc[]{0,2,3};
+        a.x87.control = 0x7f | (pc[(e+16445)%3] << 8) | ((e & 3) << 10);
+        a.x87.status = 0x0200;
+        a.x87.tags = drop ? 0xfffe : 0xfffc;
+        a.x87.regs[0] = input;
+        Cpu b = a;
+        p.interp.step(a,1);
+        p.jit.step(b,1);
+        check(a.rip == code+2 && a.rip == b.rip && a.x87 == b.x87 &&
+              a.x87.regs[7] == mantissa && a.x87.regs[0] == exponent(e) &&
+              a.x87.status == (drop ? 0x3802 : 0x3800) && a.x87.opcode == 0x1f4 &&
+              a.x87.tags == (e ? 0x3ffc : 0x3ffd), "FXTRACT binary80 components or flags");
+        p.interp.step(a,1);
+        p.jit.step(b,1);
+        check(a.rip == code+4 && a.rip == b.rip && a.rflags == 0xcd7 && b.rflags == 0xcd7 &&
+              a.mxcsr == 0xbfa1 && b.mxcsr == 0xbfa1 && a.x87 == b.x87 &&
+              a.x87.opcode == 0x1fd && a.x87.regs[7] == input && a.x87.regs[0] == exponent(e) &&
+              a.x87.status == (drop ? 0x3802 : 0x3800), "FSCALE failed full exponent reconstruction");
+    }
+    check(p.jit.counters().jit_instructions-prior == 65658 && !p.jit.counters().fallback,
+          "FXTRACT/FSCALE coverage");
+}
+
+void scale_special(Pair& p) {
+    constexpr Va high = Va{1} << 63;
+    constexpr Binary80 zero{}, negative_zero{0,0x8000}, one{high,0x3fff}, negative_one{high,0xbfff};
+    constexpr Binary80 inf{high,0x7fff}, ninf{high,0xffff};
+    constexpr Binary80 snan{high+19,0xffff}, qnan{0xc000000000000013,0xffff};
+    constexpr Binary80 invalid{0xc000000000000000,0xffff}, malformed{7,0x1234};
+    struct Extract { Binary80 argument, significand, exponent; unsigned flags; };
+    for (const auto& t : std::array<Extract,8>{{
+            {zero,zero,ninf,4}, {negative_zero,negative_zero,ninf,4},
+            {inf,inf,inf,0}, {ninf,ninf,inf,0}, {snan,qnan,qnan,1}, {qnan,qnan,qnan,0},
+            {malformed,invalid,invalid,1}, {{0xe000000000000000,0xc000},{0xe000000000000000,0xbfff},one,0}
+        }}) {
+        Cpu c;
+        c.x87.tags = 0xfffe;
+        c.x87.regs[0] = t.argument;
+        p.run(c,{0xd9,0xf4});
+        check(c.x87.regs[7] == t.significand && c.x87.regs[0] == t.exponent &&
+              c.x87.status == (0x3800 | t.flags),"FXTRACT special value");
+    }
+    struct Scale { Binary80 value, by, result; unsigned flags; };
+    for (const auto& t : std::array<Scale,16>{{
+            {zero,inf,invalid,1}, {ninf,ninf,invalid,1},
+            {one,ninf,zero,0}, {negative_one,ninf,negative_zero,0}, {negative_one,inf,ninf,0},
+            {inf,inf,inf,0}, {negative_zero,ninf,negative_zero,0}, {inf,negative_one,inf,0},
+            {one,snan,qnan,1}, {malformed,zero,invalid,1}, {qnan,one,qnan,0},
+            {{3,0},negative_one,{2,0},0x232}, {one,{1,0},one,2},
+            {{high,1},negative_one,{high>>1,0},0}, {{high,0x7ffe},one,inf,0x228},
+            {{high,0x8001},negative_one,{high>>1,0x8000},0}
+        }}) {
+        Cpu c;
+        c.x87.tags = 0xfff0;
+        c.x87.regs[0] = t.value;
+        c.x87.regs[1] = t.by;
+        p.run(c,{0xd9,0xfd});
+        check(c.x87.regs[0] == t.result && c.x87.regs[1] == t.by &&
+              c.x87.status == t.flags,"FSCALE exceptional result or status");
+    }
+    for (unsigned rc = 0; rc < 4; ++rc) for (bool minus : {false,true}) {
+        Cpu c;
+        c.x87.control = 0x7f | (rc << 10); // PC=24 must not round FSCALE
+        c.x87.tags = 0xfff0;
+        c.x87.regs[0] = {high+1,0x3fff};
+        c.x87.regs[1] = {0xf000000000000000,std::uint16_t(minus ? 0xc000 : 0x4000)}; // +/-3.75
+        p.run(c,{0xd9,0xfd});
+        check(c.x87.regs[0] == Binary80{high+1,std::uint16_t(minus ? 0x3ffc : 0x4002)} &&
+              !c.x87.status, "FSCALE truncation depends on RC or PC");
+    }
+    // Vol. 1 §§8.5.4-5. Unmasked range exceptions deliver a result
+    // biased by 24576. A massive overflow or underflow can exceed even
+    // this range, in which case signed infinity or signed zero remains.
+    for (bool negative : {false,true}) for (bool massive : {false,true}) {
+        Cpu c;
+        const auto exception = negative ? 16u : 8u;
+        c.x87.control &= ~exception;
+        c.x87.tags = 0xfff0;
+        c.x87.regs[0] = {high,std::uint16_t(negative ? 0x8001 : 0xfffe)};
+        c.x87.regs[1] = {high,std::uint16_t((negative ? 0xbfff : 0x3fff)+(massive ? 20 : 0))};
+        const Binary80 adjusted{high,std::uint16_t(negative ? 0xe000 : 0x9fff)};
+        p.run(c,{0xd9,0xfd});
+        check(c.x87.regs[0] == (massive ? negative ? negative_zero : ninf : adjusted) &&
+              c.x87.status == (0x8080 | exception),"FSCALE unmasked exponent adjustment");
+    }
+    for (bool full : {false,true}) {
+        Cpu c;
+        c.x87.tags = full ? 0 : 0xffff;
+        c.x87.regs[0] = one;
+        p.run(c,{0xd9,0xf4});
+        check(c.x87.regs[7] == invalid && c.x87.status == (full ? 0x3a41 : 0x3841),
+              "FXTRACT masked stack fault");
+    }
+}
+
+void scale_faults(Pair& p) {
+    // Unmasked pre-computation exceptions leave both stack slots
+    // intact, set ES/B and reach the waiting instruction as #MF.
+    struct Fault { std::uint8_t opcode; std::uint16_t tags; Binary80 x; unsigned flags, status; };
+    for (const auto& test : std::array<Fault,5>{{
+            {0xf4,0xfffd,{},4,0xc000008e}, {0xf4,0xfffe,{1,0},2,0xc000008d},
+            {0xf4,0xfffe,{0x8000000000000042,0x7fff},1,0xc0000090},
+            {0xf4,0,{0x8000000000000000,0x3fff},0x241,0xc0000092},
+            {0xfd,0xfffc,{0x8000000000000000,0x3fff},0x41,0xc0000092}
+        }}) {
+        p.install({0x83,0xc3,1,0xd9,test.opcode,0x9b,0x31,0xc0});
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rbx] = 0x7fffffff;
+            c.x87.control &= ~(test.flags & 63);
+            c.x87.tags = test.tags;
+            c.x87.regs[0] = test.x;
+            c.x87.regs[7] = {0x8000000000000001,0x3fff};
+            const auto prior = c.x87;
+            bool fault = false;
+            try {
+                if (engine == &p.interp) { engine->step(c,1); engine->step(c,1); }
+                engine->step(c,4);
+            } catch (const CpuFault& e) { fault = e.address == code+5 && e.code == test.status; }
+            check(fault && c.rip == code+5 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                  c.x87.ip == code+3 && c.x87.status == (0x8080 | test.flags) &&
+                  c.x87.tags == prior.tags && c.x87.regs[0] == prior.regs[0] &&
+                  c.x87.regs[7] == prior.regs[7], "FXTRACT/FSCALE changed stack before deferred #MF");
+        }
+    }
+}
+
+using Decimal = std::array<std::uint8_t,10>;
+
+// Independent decimal formatting: use the native standard library's
+// text digits, then pair them per Intel SDM Vol. 1, Table 4-4.
+Decimal decimal(Va number, bool negative) {
+    char text[20];
+    const auto end = std::to_chars(text,text+sizeof(text),number).ptr;
+    Decimal result{};
+    for (unsigned i = 0; i < unsigned(end-text); ++i)
+        result[i/2] |= (end[-1-int(i)]-'0') << (4*(i & 1));
+    result[9] = negative ? 0x80 : 0;
+    return result;
+}
+
+void packed_decimal(Pair& p) {
+    constexpr Va limit = 1000000000000000000;
+    std::mt19937_64 random(0xbcd1987);
+    p.install({0xdf,0x21,0xdf,0x71,0x10}); // fbld [rcx]; fbstp [rcx+16]
+    for (unsigned i = 0; i < 4096; ++i) {
+        const auto magnitude = i < 2 ? Va{0} : i < 4 ? limit-1 : random()%limit;
+        const auto negative = bool(i & 1);
+        const auto expected = decimal(magnitude,negative);
+        auto input = expected;
+        input[9] |= 0x7f; // unused sign-byte bits are ignored
+        constexpr Va at = data + 13;
+        p.put(at,input);
+        const auto leading = magnitude ? std::bit_width(magnitude)-1 : 0;
+        const Binary80 value{magnitude << (63-leading),
+            std::uint16_t((negative ? 0x8000 : 0) | (magnitude ? 0x3fff+leading : 0))};
+        for (auto engine : {&p.interp,&p.jit}) {
+            auto& memory = engine == &p.interp ? p.reference : p.translated;
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rcx] = at;
+            c.x87.control = 0x7f | ((i & 3) << 10);
+            engine->step(c,1);
+            check(c.rip == code+2 && c.x87.regs[7] == value && c.x87.status == 0x3800 &&
+                  c.x87.tags == (magnitude ? 0x3fff : 0x7fff) && c.x87.dp == at,
+                  "FBLD lost an integer bit, sign, or stack tag");
+            engine->step(c,1);
+            check(c.rip == code+5 && c.x87.tags == 0xffff && c.x87.status == 0 &&
+                  c.x87.dp == at+16 && memory.read<Decimal>(at+16) == expected &&
+                  memory.read<Decimal>(at) == input, "FBSTP packed decimal round trip");
+        }
+    }
+
+    constexpr Decimal indefinite{0,0,0,0,0,0,0,0xc0,0xff,0xff};
+    constexpr Va high = Va{1} << 63;
+    // Rounding is to the destination integer before validating its
+    // decimal range. The last tie is 10^18-0.5, with odd lower neighbor.
+    struct Tie { Va sig, below; unsigned e; };
+    for (const auto& test : std::array<Tie,4>{{
+            {high,0,0x3ffe}, {0xa000000000000000,2,0x4000}, {0xe000000000000000,3,0x4000},
+            {limit*16-8,limit-1,0x403a}
+        }}) for (bool negative : {false,true}) for (unsigned rc = 0; rc < 4; ++rc) {
+        const bool up = !rc ? bool(test.below & 1) : rc == (negative ? 1u : 2u);
+        const auto magnitude = test.below+up;
+        const auto expected = magnitude == limit ? indefinite : decimal(magnitude,negative);
+        Cpu c;
+        c.gpr[Rcx] = data;
+        c.x87.control = 0x037f | (rc << 10);
+        c.x87.tags = 0xfffc;
+        c.x87.regs[0] = {test.sig,std::uint16_t(test.e | (negative ? 0x8000 : 0))};
+        p.run(c,{0xdf,0x31});
+        const auto flags = magnitude == limit ? 1 : 0x20 | (up ? 0x200 : 0);
+        check(c.x87.status == (0x0800 | flags) && c.x87.tags == 0xffff &&
+              p.reference.read<Decimal>(data) == expected,"FBSTP RC, decimal limit or C1");
+    }
+    for (const auto& value : std::array<Binary80,5>{{
+            {high,0x7fff}, {high+1,0xffff}, {0xc000000000000001,0x7fff}, {17,0x4321},
+            {limit*16,0xc03a}
+        }}) {
+        Cpu c;
+        c.gpr[Rcx] = data;
+        c.x87.tags = 0xfffe;
+        c.x87.regs[0] = value;
+        p.run(c,{0xdf,0x31});
+        check(p.reference.read<Decimal>(data) == indefinite && c.x87.status == 0x0801 &&
+              c.x87.tags == 0xffff,"FBSTP invalid operand indefinite");
+    }
+}
+
+void decimal_faults(Pair& p) {
+    constexpr Va end = data + page_size, high = Va{1} << 63;
+    constexpr auto marker = Va{0x1122334455667788};
+    for (bool store : {false,true}) {
+        p.install({0x83,0xc3,1,0xdf,std::uint8_t(store ? 0x31 : 0x21),0x31,0xc0});
+        for (unsigned spill = 1; spill < 10; ++spill) for (auto engine : {&p.interp,&p.jit}) {
+            auto& memory = engine == &p.interp ? p.reference : p.translated;
+            memory.write(end-8,marker);
+            const auto prior = memory.generation(end-8);
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rbx] = 0x7fffffff;
+            c.gpr[Rcx] = end-10+spill;
+            c.x87.tags = 0xfffc;
+            c.x87.regs[0] = {high,0x3fff};
+            const auto initial = c.x87;
+            bool fault = false;
+            try {
+                if (engine == &p.interp) engine->step(c,1);
+                engine->step(c,2);
+            } catch (const MemoryFault& e) { fault = e.address == end && e.access == (store ? Write : Read); }
+            check(fault && c.rip == code+3 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                  c.x87 == initial && prior == memory.generation(end-8) && memory.read<Va>(end-8) == marker,
+                  "packed BCD crossed an inaccessible page or committed partial state");
+        }
+    }
+    // A masked invalid operation stores an indefinite. With IM clear
+    // the same operand suppresses the write and pop. By contrast an
+    // unmasked #P reports a rounded value already stored and popped.
+    p.install({0x83,0xc3,1,0xdf,0x31,0x9b,0x31,0xc0});
+    for (bool invalid : {false,true}) for (auto engine : {&p.interp,&p.jit}) {
+        auto& memory = engine == &p.interp ? p.reference : p.translated;
+        const auto original = decimal(123456,false);
+        memory.write(data,original);
+        const auto prior = memory.generation(data);
+        Cpu c;
+        c.rip = code;
+        c.gpr[Rbx] = 0x7fffffff;
+        c.gpr[Rcx] = data;
+        c.x87.control &= ~(invalid ? 1 : 32);
+        c.x87.tags = 0xfffc;
+        c.x87.regs[0] = invalid ? Binary80{high,0x7fff} : Binary80{0xa000000000000000,0x4000};
+        bool fault = false;
+        try {
+            if (engine == &p.interp) engine->step(c,1);
+            engine->step(c,2);
+            engine->step(c,2);
+        } catch (const CpuFault& e) {
+            fault = e.address == code+5 && e.code == (invalid ? 0xc0000090 : 0xc000008f);
+        }
+        check(fault && c.rip == code+5 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+              c.x87.tags == (invalid ? 0xfffc : 0xffff) && c.x87.status == (invalid ? 0x8081 : 0x88a0) &&
+              (prior == memory.generation(data)) == invalid &&
+              memory.read<Decimal>(data) == (invalid ? original : decimal(2,false)),
+              "FBSTP deferred exception committed wrong destination or stack state");
+    }
+}
+
 void remainders(Pair& p) {
     // At 10.5 / 3 the quotient is exactly 3.5. FPREM truncates to 3,
     // FPREM1 chooses even 4, independently of the x87 RC/PC settings.
@@ -541,7 +834,7 @@ int binary80_reference(Pair& pair) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     constexpr std::array<std::uint8_t,2> ops[]{
-        {0xd8,0xc1}, {0xd8,0xe1}, {0xd8,0xc9}, {0xd8,0xf1}, {0xd9,0xfa}
+        {0xd8,0xc1}, {0xd8,0xe1}, {0xd8,0xc9}, {0xd8,0xf1}, {0xd9,0xfa}, {0xd9,0xfd}
     };
     for (unsigned i = 0; i < std::size(ops); ++i) {
         pair.reference.write(code+16*i,ops[i]);
@@ -1001,6 +1294,11 @@ int main(int argc, char** argv) try {
     arithmetic(pair);
     comparison(pair);
     remainders(pair);
+    scale_and_extract(pair);
+    scale_special(pair);
+    scale_faults(pair);
+    packed_decimal(pair);
+    decimal_faults(pair);
     range_exceptions(pair);
     store_range_exceptions(pair);
     memory_operand_priority(pair);

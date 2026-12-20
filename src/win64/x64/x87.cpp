@@ -294,6 +294,38 @@ Binary80 read_operand(Arithmetic& env, const Memory& memory, Va at, unsigned bit
     return integer ? env.load_integer(raw,bits) : env.load_real(raw,bits);
 }
 
+using Decimal = std::array<std::uint8_t,10>;
+
+Binary80 load_decimal(const Arithmetic& env, const Memory& memory, Va at) {
+    const auto bytes = memory.read<Decimal>(at);
+    U64 magnitude = 0;
+    for (unsigned i = 9; i-- > 0;)
+        magnitude = magnitude*100 + 10*(bytes[i] >> 4) + (bytes[i] & 15);
+    auto value = env.load_integer(magnitude,64);
+    // FBLD uses only the sign bit of byte 9 and preserves negative zero.
+    value.sign_exponent |= (bytes[9] & 0x80) << 8;
+    return value;
+}
+
+Decimal store_decimal(Arithmetic& env, Binary80 value) {
+    const bool minus = value.sign_exponent & 0x8000;
+    const auto integer = env.store_integer(value,64,false);
+    auto magnitude = minus ? 0-integer : integer;
+    // The limit applies after rounding under RC. Intel SDM Vol. 1,
+    // Table 4-4 defines the masked invalid result FFFFC000000000000000.
+    if ((env.flags & invalid) || magnitude >= 1000000000000000000) {
+        env.flags = invalid;
+        return {0,0,0,0,0,0,0,0xc0,0xff,0xff};
+    }
+    Decimal result{};
+    for (unsigned i = 0; i < 9; ++i) {
+        result[i] = ((magnitude / 10 % 10) << 4) | (magnitude % 10);
+        magnitude /= 100;
+    }
+    result[9] = minus ? 0x80 : 0;
+    return result;
+}
+
 // An invalid (or denormal) operation with its exception unmasked records
 // the fault in the environment. FWAIT or the next waiting x87 instruction
 // reports it. FLD is special: a denormal still reaches the stack.
@@ -309,7 +341,7 @@ template<Action op>
 void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned controls) {
     using enum Action;
     constexpr bool remainder = op == Remainder || op == IeeeRemainder;
-    const auto i = top(f), other = (i + (remainder ? 1 : controls)) & 7;
+    const auto i = top(f), other = (i + (remainder || op == Scale ? 1 : controls)) & 7;
     const auto bits = (controls >> 12) & 255;
     const auto opcode = (controls >> 8) & 7;
     Arithmetic env(f.control);
@@ -318,7 +350,10 @@ void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned con
     else if constexpr (op != TestZero) rhs = f.regs[other];
     const bool empty = tag(f,i) == 3 || (!bits && op != TestZero && tag(f,other) == 3);
     if (empty) env.flags = invalid | stack_fault;
-    if constexpr (remainder) {
+    if constexpr (op == Scale) {
+        const auto result = empty ? indefinite : env.scale(f.regs[i],rhs);
+        if (!signal(f,env.flags)) set_reg(f,i,result);
+    } else if constexpr (remainder) {
         const auto result = empty ? indefinite : env.remainder(f.regs[i],rhs,op == IeeeRemainder);
         constexpr unsigned conditions = c0 | c1 | c2 | c3;
         if (signal(f,env.flags & ~conditions)) return;
@@ -365,9 +400,21 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
     if constexpr (op == IncTop || op == DecTop) set_top(f,i + (op == IncTop ? 1 : 7));
     else if constexpr (op == Examine) examine(f);
     else if constexpr (op == Free) set_tag(f,other,3);
-    else if constexpr (op == LoadReal || op == LoadInteger || op == LoadConstant || op == LoadReg) {
+    else if constexpr (op == Extract) {
+        const auto dest = (i+7) & 7;
+        Arithmetic::Parts parts{indefinite,indefinite};
+        if (tag(f,dest) != 3) env.flags = invalid | stack_fault | c1;
+        else if (tag(f,i) == 3) env.flags = invalid | stack_fault;
+        else parts = env.extract(f.regs[i]);
+        if (signal(f,env.flags,invalid | denormal | divide_by_zero)) return;
+        set_reg(f,i,parts.exponent);
+        set_top(f,dest);
+        set_reg(f,dest,parts.significand);
+    } else if constexpr (op == LoadReal || op == LoadInteger || op == LoadConstant ||
+                         op == LoadReg || op == LoadDecimal) {
         Binary80 value;
         if constexpr (op == LoadConstant) value = env.constant(operand);
+        else if constexpr (op == LoadDecimal) value = load_decimal(env,memory,at);
         else if constexpr (op == LoadReg) {
             value = f.regs[other];
             if (tag(f,other) == 3) env.flags = invalid | stack_fault;
@@ -404,6 +451,11 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
         } else if constexpr (op == Round || op == SquareRoot) {
             const auto result = op == Round ? env.round_integer(value) : env.square_root(value);
             if (!signal(f,env.flags)) set_reg(f,i,result);
+        } else if constexpr (op == PopDecimal) {
+            const auto digits = store_decimal(env,value);
+            if (signal(f,env.flags,invalid)) return;
+            memory.write(at,digits);
+            pop(f);
         } else {
             static_assert(op == StoreReal || op == PopReal || op == StoreInteger ||
                           op == PopInteger || op == TruncateInteger);
@@ -464,7 +516,8 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
             }
             if constexpr (op != Action::Noop) {
                 next.status &= ~c1;
-                if constexpr (op >= Action::Add) compute<op>(next,cpu.rflags,memory,at,controls);
+                if constexpr ((op >= Action::Add && op <= Action::IeeeRemainder) || op == Action::Scale)
+                    compute<op>(next,cpu.rflags,memory,at,controls);
                 else stack<op>(next,memory,at,controls);
             }
             f = next;
