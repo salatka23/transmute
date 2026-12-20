@@ -138,20 +138,81 @@
         }
         return result;
     }
-    static Text ascii_case(View source, bool upper) {
-        Text result(source);
-        for (auto& ch : result) {
-            if (ch > 127) fail("non-ASCII case mapping is unsupported");
-            if (upper && ch >= 'a' && ch <= 'z') ch -= 'a'-'A';
-            if (!upper && ch >= 'A' && ch <= 'Z') ch += 'a'-'A';
+    char16_t mapped_character(char16_t ch, bool upper) const {
+        if (ch > 127) {
+            if (!host_.change_case) fail("guest Unicode casing unavailable");
+            return host_.change_case(ch,upper);
         }
+        if (upper && ch >= u'a' && ch <= u'z') return ch - 32;
+        if (!upper && ch >= u'A' && ch <= u'Z') return ch + 32;
+        return ch;
+    }
+    Text mapped_case(View source, bool upper) const {
+        Text result(source);
+        for (auto& ch : result) ch = mapped_character(ch,upper);
         return result;
     }
-    static bool ignore_case(Value comparison) {
+    static unsigned comparison_mode(Value comparison) {
         const auto mode = comparison.integer();
         if (mode < 0 || mode > 5) fault("System.ArgumentException","invalid StringComparison");
-        if (mode < 4) fail("culture-aware string comparison is unsupported");
+        return static_cast<unsigned>(mode);
+    }
+    static bool ignore_case(Value comparison) {
+        const auto mode = comparison_mode(comparison);
+        if (mode < 4) fail("culture-aware substring matching is unsupported");
         return mode == 5;
+    }
+    Value string_order(View a, View b, unsigned mode) {
+        if (a == b) return Value::i4(0);
+        if (mode >= 4) {
+            for (std::size_t i = 0; i < std::min(a.size(),b.size()); ++i) {
+                const auto x = mode == 5 ? mapped_character(a[i],true) : a[i];
+                const auto y = mode == 5 ? mapped_character(b[i],true) : b[i];
+                if (x != y) return Value::i4(x-y);
+            }
+            return Value::i4(a.size()-b.size());
+        }
+        // CurrentCulture and InvariantCulture select the same NLS services
+        // as a Win32 caller. Explicit code-unit counts preserve embedded NUL.
+        if (!host_.invoke_buffers) fail("guest NLS comparison unavailable");
+        auto buffer = [](View s, std::size_t index) {
+            NativeBuffer result{index,{},{},{}};
+            result.data.reserve(2*s.size());
+            for (char16_t ch : s) {
+                result.data.push_back(static_cast<Byte>(ch));
+                result.data.push_back(static_cast<Byte>(ch>>8));
+            }
+            return result;
+        };
+        NativeBuffer inputs[]{buffer(a,2),buffer(b,4)};
+        const Va words[]{mode < 2 ? 0x400u : 0x7fu, mode&1, 0, a.size(), 0, b.size()};
+        progress();
+        ++result_.native_calls;
+        const auto order = host_.invoke_buffers("kernel32.dll","CompareStringW",words,inputs);
+        if (order < 1 || order > 3) fail("guest NLS comparison failed");
+        return Value::i4(order-2);
+    }
+    Value string_compare(const Method& m, std::span<const Value> args) {
+        const bool ranged = args.size() == 5 || args.size() == 6;
+        if (!ranged && args.size() != 2 && args.size() != 3) fail("unsupported String.Compare overload");
+        unsigned mode = m.name == "CompareOrdinal" ? 4 : 0;
+        if (args.size() == 3 || args.size() == 6) {
+            const auto kind = m.signature.args.back().kind;
+            if (kind == Boolean) mode = args.back().integer() != 0;
+            else if (kind == ValueType) mode = comparison_mode(args.back());
+            else fail("unsupported String.Compare culture overload");
+        }
+        const auto lhs = args[0], rhs = args[ranged ? 2 : 1];
+        if (!lhs.bits || !rhs.bits) return Value::i4((!!lhs.bits) - (!!rhs.bits));
+        if (object(rhs).tag != Item::Text) fault("System.ArgumentException","expected string");
+        auto a = string_view(lhs), b = string_view(rhs);
+        if (ranged) {
+            const auto i = nonnegative(args[1]), j = nonnegative(args[3]), n = nonnegative(args[4]);
+            if (i > a.size() || j > b.size()) fault("System.ArgumentOutOfRangeException","invalid comparison offset");
+            a = a.substr(i,n);
+            b = b.substr(j,n);
+        }
+        return string_order(a,b,mode);
     }
     Value string_api(const Method& m, std::span<const Value> args) {
         const auto& name = m.name;
@@ -164,21 +225,14 @@
         }
         if ((name == "Equals" || name == "op_Equality" || name == "op_Inequality") &&
             (args.size() == 2 || args.size() == 3)) {
-            const bool fold = args.size() == 3 && ignore_case(args[2]);
+            const auto mode = args.size() == 3 ? comparison_mode(args[2]) : 4;
             bool same = args[0] == args[1];
-            if (!same && args[0].bits && args[1].bits && object(args[1]).tag == Item::Text) {
-                const auto a = string_view(args[0]), b = string_view(args[1]);
-                same = fold ? ascii_case(a,true) == ascii_case(b,true) : a == b;
-            }
+            if (!same && args[0].bits && args[1].bits && object(args[1]).tag == Item::Text)
+                same = string_order(string_view(args[0]),string_view(args[1]),mode).bits == 0;
             return Value::i4(same != (name == "op_Inequality"));
         }
-        if (name == "CompareOrdinal" && args.size() == 2) {
-            if (!args[0].bits || !args[1].bits) return Value::i4((!!args[0].bits) - (!!args[1].bits));
-            const auto a = string_view(args[0]), b = string_view(args[1]);
-            for (std::size_t i = 0; i < std::min(a.size(),b.size()); ++i)
-                if (a[i] != b[i]) return Value::i4(a[i]-b[i]);
-            return Value::i4(a.size()-b.size());
-        }
+        if (name == "Compare" || name == "CompareOrdinal" || name == "CompareTo")
+            return string_compare(m,args);
         if (!m.signature.instance || args.empty()) fail("unsupported System.String member " + name);
         const auto s = string_view(args[0]);
         if (name == "get_Length" && args.size() == 1) return Value::i4(s.size());
@@ -187,8 +241,9 @@
             return Value::i4(s[args[1].bits]);
         }
         if (name == "ToString" && args.size() == 1) return args.front();
-        if ((name == "ToUpperInvariant" || name == "ToLowerInvariant") && args.size() == 1)
-            return text(ascii_case(s,name == "ToUpperInvariant"));
+        if ((name == "ToUpperInvariant" || name == "ToLowerInvariant" ||
+             name == "ToUpper" || name == "ToLower") && args.size() == 1)
+            return text(mapped_case(s,name.starts_with("ToUpper")));
         if ((name == "Trim" || name == "TrimStart" || name == "TrimEnd") && args.size() <= 2) {
             Text chars;
             if (args.size() == 2 && (args[1].bits || args[1].kind != Kind::Ref)) chars = characters(args[1]);
@@ -231,9 +286,9 @@
             Text folded;
             View input = s;
             if (mode && ignore_case(args.back())) {
-                folded = ascii_case(s,true);
+                folded = mapped_case(s,true);
                 input = folded;
-                target = ascii_case(target,true);
+                target = mapped_case(target,true);
             }
             if (name == "StartsWith" && count == 2) return Value::i4(input.starts_with(target));
             if (name == "EndsWith" && count == 2) return Value::i4(input.ends_with(target));
@@ -382,7 +437,8 @@
             return Value::i4(0x10000 + ((a-0xd800)<<10) + b-0xdc00);
         }
         if (name == "ToString" && args.size() == 1) return text(Text(1,a));
-        if (name == "ToUpperInvariant" || name == "ToLowerInvariant")
-            return Value::i4(ascii_case(Text(1,a),name == "ToUpperInvariant").front());
+        if ((name == "ToUpperInvariant" || name == "ToLowerInvariant" ||
+             name == "ToUpper" || name == "ToLower") && args.size() == 1)
+            return Value::i4(mapped_character(a,name.starts_with("ToUpper")));
         fail("unsupported System.Char member " + name);
     }

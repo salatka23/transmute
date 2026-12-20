@@ -753,7 +753,9 @@ class Machine {
     void initialize_array(Value array, Value handle) {
         if (handle.kind != Kind::Handle || handle.shape) fail("InitializeArray requires a field handle");
         auto& item = object(array,Item::Sequence);
-        const auto kind = item.content.kind;
+        // An enum array retains its closed type, but FieldRVA stores
+        // raw values at the width of the declared underlying integer.
+        const auto kind = storage_kind(item.content);
         const auto size = primitive_size(kind);
         if (!size) fail("unsupported InitializeArray element type");
         if (!handle.bits || handle.bits > fields_.size()) fail("invalid field handle");
@@ -761,7 +763,7 @@ class Machine {
         const auto bytes = image->field_data(token,static_cast<Word>(item.elements.size()*size));
         for (std::size_t i = 0; i < item.elements.size(); ++i) {
             Va raw{};
-            std::memcpy(&raw,bytes.data()+i*size,size);
+            for (unsigned j = 0; j < size; ++j) raw |= Va{bytes[i*size+j]} << (j*8);
             item.elements[i] = lane_value(raw,kind);
         }
     }

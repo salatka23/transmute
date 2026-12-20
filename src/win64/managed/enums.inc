@@ -128,7 +128,7 @@
                 const auto part = trim(input.substr(0,comma));
                 bool found{};
                 for (const auto& [bits,name] : info->literals) {
-                    if (fold ? ascii_case(part,true) == ascii_case(name,true) : part == name) {
+                    if (fold ? mapped_case(part,true) == mapped_case(name,true) : part == name) {
                         result |= bits;
                         found = true;
                         break;

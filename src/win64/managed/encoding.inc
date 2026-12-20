@@ -54,8 +54,8 @@
                 for (auto page : code_pages) if (code == page.id) return framework_encoding(page.codec);
                 fail("unsupported managed code page");
             }
-            const auto name = ascii_case(string_view(args[0]),false);
-            for (auto page : code_pages) if (name == ascii_case(page.web,false)) return framework_encoding(page.codec);
+            const auto name = mapped_case(string_view(args[0]),false);
+            for (auto page : code_pages) if (name == mapped_case(page.web,false)) return framework_encoding(page.codec);
             if (name == u"ascii") return framework_encoding(Codec::Ascii);
             if (name == u"unicode") return framework_encoding(Codec::Utf16LE);
             if (name == u"unicodefffe") return framework_encoding(Codec::Utf16BE);

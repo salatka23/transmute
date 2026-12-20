@@ -59,7 +59,7 @@
             if (!key.bits) fault("System.ArgumentNullException","null dictionary key");
             const auto& item = object(key);
             if (item.tag == Item::Text) {
-                if (folded) return std::hash<View>{}(ascii_case(item.text,true));
+                if (folded) return std::hash<View>{}(mapped_case(item.text,true));
                 return std::hash<View>{}(item.text);
             }
             if (item.tag == Item::Box) {
@@ -123,7 +123,7 @@
         auto [it,end] = dict.buckets.equal_range(hash);
         for (; it != end; ++it) {
             const auto candidate = slots[it->second];
-            if (dict.folded ? ascii_case(string_view(candidate),true) == ascii_case(string_view(key),true)
+            if (dict.folded ? mapped_case(string_view(candidate),true) == mapped_case(string_view(key),true)
                             : equal_values(candidate,key)) break;
         }
         const bool found = it != end;

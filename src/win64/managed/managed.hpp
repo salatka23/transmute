@@ -64,6 +64,8 @@ struct Host {
                      std::span<NativeBuffer>)> invoke_buffers{};
     std::function<OpenReply(std::u16string_view path, std::uint32_t access, std::uint32_t share,
                             std::uint32_t disposition)> open{};
+    // Guest one-code-unit casing. A true second argument selects uppercase.
+    std::function<char16_t(char16_t,bool)> change_case{};
 };
 
 struct Result {

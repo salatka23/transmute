@@ -1,0 +1,7 @@
+[
+  {"args":["D16"],"exit":35,"stdout":"d16 D16\n"},
+  {"args":["fB64"],"exit":4,"stdout":"fb64 FB64\n"},
+  {"args":["Lc3"],"exit":3,"stdout":"lc3 LC3\n"},
+  {"args":["Bt4"],"exit":3,"stdout":"bt4 BT4\n"},
+  {"args":["Ωx"],"exit":2,"stdout":"ωx ΩX\n"}
+]

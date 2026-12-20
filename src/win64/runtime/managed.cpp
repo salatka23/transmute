@@ -1,5 +1,6 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/managed_io.hpp"
+#include "win64/runtime/text.hpp"
 
 #include <algorithm>
 #include <array>
@@ -181,7 +182,7 @@ Va Runtime::run_managed(GuestThread& t) {
         progress(0);
         const auto budget = limit - t.engine.counters().instructions();
         auto result = managed::execute(memory_,image_base_,image.size(),cli,arguments,budget,
-                                      {write,invoke,progress,assembly,file,full_path,invoke_buffers,open});
+                                      {write,invoke,progress,assembly,file,full_path,invoke_buffers,open,Text::change_case});
         progress(result.instructions);
         stats_.managed_methods = result.methods;
         stats_.managed_native_calls = result.native_calls;
