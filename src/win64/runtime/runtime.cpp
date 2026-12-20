@@ -143,7 +143,8 @@ bool Runtime::supports(std::string_view name) {
         "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
         "GetProcAddress","FreeLibrary","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
-        "RaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
+        "RaiseException","RtlRaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
+        "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
         "SetUnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
@@ -215,6 +216,8 @@ void Runtime::dispatch(GuestThread& t) {
         service.library.c_str(),name.c_str(),t.argument(0),t.argument(1),t.argument(2),t.argument(3),
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     Call call(t);
+    if (name == "RtlUnwind" || name == "RtlUnwindEx" || name == "RtlRestoreContext")
+        transfer_context(name,call,t);
     if (name == "RaiseException" || name == "RtlRaiseException") {
         SehException record;
         if (name == "RtlRaiseException") record = read_exception_record(memory_,call.arg(0));

@@ -431,21 +431,21 @@ struct Dispatch {
     Memory& memory;
     const SehException& exception;
     const SehCallbacks& hooks;
-    Va context, record, pointers, dispatcher, walk_context;
+    Va context, record, pointers, dispatcher, walk_context, history{};
 
     Va invoke(Va pc, std::initializer_list<Va> args) const {
         if (!hooks.invoke) fail("missing guest callback bridge");
         return hooks.invoke(pc, std::span(args.begin(), args.size()));
     }
 
-    Word language_handler(const Handler& h, Va target = 0) const {
+    Word language_handler(const Handler& h, Va target = 0, bool unwinding = false) const {
         write_context(memory, walk_context, h.context);
         const auto& f = h.frame;
         const std::array<Va, 10> fields{h.context.rip, h.module.base, f.function_entry,
-            f.establisher, target, walk_context, f.handler, f.handler_data, 0, 0};
+            f.establisher, target, walk_context, f.handler, f.handler_data, history, 0};
         memory.write(dispatcher, fields);
         return static_cast<Word>(invoke(f.handler,
-            {record, f.establisher, target ? walk_context : context, dispatcher}));
+            {record, f.establisher, unwinding ? walk_context : context, dispatcher}));
     }
 
     bool resume(Cpu& cpu) const {
@@ -467,7 +467,7 @@ struct Dispatch {
                 }
             } else {
                 memory.write(record + 4, exception.flags | 2u | (last ? 0x20u : 0u));
-                if (language_handler(h, target) != 1) fail("unsupported termination disposition");
+                if (language_handler(h, target, true) != 1) fail("unsupported termination disposition");
             }
         }
     }
@@ -530,6 +530,56 @@ bool dispatch_seh(Cpu& cpu, Memory& memory, const SehException& exception,
     write_exception_record(memory, d.record, exception);
     memory.write(d.pointers, std::array<Va, 2>{d.record, d.context});
     return d.search(cpu);
+}
+
+void unwind_seh(Cpu& cpu, Memory& memory, const SehException& exception,
+                const SehCallbacks& callbacks, Va scratch, Va target_frame, Va target_ip,
+                Va result, Va record, Va history) {
+    if ((scratch & 15) || scratch > address_limit - seh_scratch_size || !callbacks.lookup)
+        fail("invalid unwind scratch");
+    if (target_frame && ((target_frame & 7) || target_frame < cpu.gpr[Rsp] ||
+                         target_frame >= address_limit))
+        fail("invalid target frame");
+    if (target_frame && !(memory.rights(target_ip) & Execute) && exception.code != 0x80000029u)
+        fail("invalid unwind destination");
+    if (!record) {
+        record = scratch + 0x4d0;
+        write_exception_record(memory, record, exception);
+    }
+    const Dispatch d{memory, exception, callbacks, scratch, record, scratch + 0x570,
+                     scratch + 0x580, scratch + 0x600, history};
+    Cpu cursor = cpu;
+    std::vector<Handler> pending;
+    // The target may be a leaf, or own a dynamic stack allocation below
+    // the fixed frame. Always compare against the unwind establisher.
+    for (unsigned depth = 0; depth < 4096; ++depth) {
+        const auto module = callbacks.lookup(cursor.rip);
+        if (!module && !(memory.rights(cursor.rip) & Execute)) {
+            if (target_frame) fail("unreachable target frame");
+            Handler exit{};
+            d.cleanup(pending, exit, 0);
+            fail("exit unwind reached the guest thread boundary");
+        }
+        const auto view = module.value_or(SehModule{});
+        const auto frame = virtual_unwind(memory, view, cursor);
+        if (target_frame && frame.establisher > target_frame) fail("unreachable target frame");
+        Handler h{view, cursor, frame, false};
+        if (frame.handler && (frame.flags & termination_handler)) {
+            h.is_c = c_specific(memory, callbacks, frame.handler);
+            pending.push_back(h);
+        }
+        if (frame.establisher == target_frame) {
+            d.cleanup(pending, h, target_ip);
+            cpu = cursor;
+            cpu.gpr[Rsp] = target_frame;
+            cpu.gpr[Rax] = result;
+            cpu.rip = target_ip;
+            return;
+        }
+        if (frame.caller.gpr[Rsp] <= cursor.gpr[Rsp]) fail("nonprogressing unwind");
+        cursor = frame.caller;
+    }
+    fail("excessive unwind depth");
 }
 
 } // namespace transmute::win64

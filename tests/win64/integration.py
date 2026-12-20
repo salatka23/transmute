@@ -10,6 +10,7 @@ import tempfile
 EXPECTED = {
     "once": b"InitOnce retry, async winner and waiting worker OK\n",
     "extended": b"",
+    "unwind": b"",
     "computation": b"",
     "com": b"COM apartments, GUIDs and reentrant drop target OK\n",
     "clipboard": b"Guest clipboard, ownership and notifications OK\n",
@@ -100,6 +101,8 @@ def run(runner, image, scratch):
             if image.stem == "file_io":
                 data = bytes(((i * 7) ^ (i >> 8)) & 255 for i in range(200000))
                 assert (Path(root) / "資料/café-π.bin").read_bytes() == data + b"tail"
+            if image.stem == "unwind":
+                assert s["exceptions"] == 1 and s["callbacks"] == 6, s
             if image.stem == "seh":
                 assert s["exceptions"] == 4, s
             if image.stem == "jit_smc" and engine == "jit":

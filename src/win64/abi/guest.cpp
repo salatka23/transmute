@@ -32,6 +32,23 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested) {
     cpu.gpr[Rsp] = sp;
     cpu.rip = address;
     if (nested) ++callbacks;
+    for (;;) {
+        try {
+            run_until_return();
+            break;
+        } catch (const GuestTransfer& resume) {
+            // Guest stacks grow down. Pop nested ABI bridges until the
+            // continuation belongs to this invocation.
+            if (resume.context.gpr[Rsp] > sp) throw;
+            cpu = resume.context;
+        }
+    }
+    const auto value = cpu.gpr[Rax];
+    if (nested && !exited) cpu = saved;
+    return value;
+}
+
+void GuestThread::run_until_return() {
     while (!exited && cpu.rip != return_pc) {
         if (stop && stop->load(std::memory_order_relaxed)) {
             exited = true;
@@ -55,9 +72,6 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested) {
             }
         }
     }
-    const auto value = cpu.gpr[Rax];
-    if (nested && !exited) cpu = saved;
-    return value;
 }
 
 } // namespace transmute::win64

@@ -118,6 +118,8 @@ win64_fixture(file_io LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
 win64_integration(m3_jit_smc jit_smc)
 win64_integration(m3_seh seh)
+win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
+win64_integration(m3_unwind unwind)
 win64_integration(m3_file_io file_io)
 win64_fixture(threads_tls LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-unroll-loops LINK_FLAGS /include:_tls_used)

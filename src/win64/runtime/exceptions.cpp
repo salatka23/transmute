@@ -16,10 +16,15 @@ std::optional<SehModule> Runtime::module_for(Va pc) {
 
 bool Runtime::raise(GuestThread& t, const SehException& record) {
     if (t.exception_depth >= 12) throw std::runtime_error("nested exception limit");
+    const auto origin = t.cpu;
     struct Restore {
-        unsigned& depth;
-        ~Restore() { --depth; }
-    } restore{t.exception_depth};
+        GuestThread& thread;
+        const Cpu* origin;
+        ~Restore() {
+            --thread.exception_depth;
+            thread.exception_origin = origin;
+        }
+    } restore{t,std::exchange(t.exception_origin,&origin)};
     const auto scratch = t.cpu.gs_base + 0x4000 + page_size * t.exception_depth++;
     const auto pointers = scratch + 0x570;
     auto prepare = [&] {
@@ -47,7 +52,16 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
         prepare();
         for (const auto& [_,handler] : handlers) if (invoke(handler)) return true;
     }
-    const SehCallbacks callbacks{
+    if (dispatch_seh(t.cpu,memory_,record,seh_callbacks(t),scratch,page_size)) return true;
+    if (last) {
+        prepare();
+        return invoke(last);
+    }
+    return false;
+}
+
+SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
+    return {
         [this](Va pc) { return module_for(pc); },
         [this](Va va) {
             std::lock_guard lock(modules_mutex_);
@@ -56,12 +70,52 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
         },
         [&t](Va va, std::span<const Va> args) { return t.call(va,args); }
     };
-    if (dispatch_seh(t.cpu,memory_,record,callbacks,scratch,page_size)) return true;
-    if (last) {
-        prepare();
-        return invoke(last);
+}
+
+// RtlUnwindEx enters from an ordinary guest frame or a nested language
+// handler. In the latter case the host callback bridge is absent from the
+// guest unwind tables, so resume the walk at the interrupted guest context.
+[[noreturn]] void Runtime::transfer_context(std::string_view name, Call& c, GuestThread& t) {
+    if (t.exception_depth >= 12) throw std::runtime_error("nested unwind limit");
+    struct Restore {
+        unsigned& depth;
+        ~Restore() { --depth; }
+    } restore{t.exception_depth};
+    const auto scratch = t.cpu.gs_base + 0x4000 + page_size * t.exception_depth++;
+    const bool restoring = name == "RtlRestoreContext";
+    const auto record_address = c.arg(restoring ? 1 : 2);
+    const auto context = restoring ? c.arg(0) : name == "RtlUnwindEx" ? c.arg(4) : scratch;
+    Cpu next = t.cpu;
+    next.rip = memory_.read<Va>(next.gpr[Rsp]);
+    next.gpr[Rsp] += 8;
+    auto record = record_address ? read_exception_record(memory_,record_address)
+                                 : SehException{0xc0000027u,0,next.rip,{}};
+    if (restoring) {
+        read_context(memory_,context,next);
+    } else {
+        const auto frame = c.arg(0), target = c.arg(1), result = c.arg(3);
+        if (t.exception_origin && (!frame || frame >= t.exception_origin->gpr[Rsp]))
+            next = *t.exception_origin;
+        const auto history = name == "RtlUnwindEx" ? c.arg(5) : 0;
+        if (!frame) record.flags |= 4; // EXCEPTION_EXIT_UNWIND
+        unwind_seh(next,memory_,record,seh_callbacks(t),scratch,frame,target,result,record_address,history);
+        write_context(memory_,context,next);
     }
-    return false;
+    if (record.code == 0x80000029u) { // STATUS_UNWIND_CONSOLIDATE
+        if (record.arguments.empty() || !(memory_.rights(record.arguments[0]) & Execute))
+            throw std::runtime_error("invalid unwind consolidation callback");
+        // Preserve the throw object's storage below the target stack while
+        // asking the guest language runtime for its continuation address.
+        next.rip = t.call(record.arguments[0],std::array<Va,1>{record_address});
+        memory_.write(context+0xf8,next.rip);
+    } else if (record.code == 0x80000026u) {
+        throw std::runtime_error("STATUS_LONGJUMP context is not supported");
+    }
+    if (!(memory_.rights(next.rip) & Execute) || (next.gpr[Rsp] & 7) ||
+        next.gpr[Rsp] < memory_.read<Va>(t.cpu.gs_base+16) ||
+        next.gpr[Rsp] >= memory_.read<Va>(t.cpu.gs_base+8))
+        throw std::runtime_error("invalid guest continuation");
+    throw GuestTransfer(next);
 }
 
 std::optional<Va> Runtime::exception_api(std::string_view name, Call& c, GuestThread& t) {

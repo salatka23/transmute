@@ -54,4 +54,10 @@ SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu
 bool dispatch_seh(Cpu& cpu, Memory& memory, const SehException& exception,
                   const SehCallbacks& callbacks, Va scratch, std::size_t scratch_size);
 
+// Second pass for RtlUnwindEx. Validate the entire target walk before
+// invoking termination handlers, then install the target's register state.
+void unwind_seh(Cpu& cpu, Memory& memory, const SehException& exception,
+                const SehCallbacks& callbacks, Va scratch, Va frame, Va ip, Va result,
+                Va record = 0, Va history = 0);
+
 } // namespace transmute::win64

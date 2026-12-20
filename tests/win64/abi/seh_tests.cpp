@@ -318,6 +318,29 @@ void generic_handler() {
           "language handler resume");
 }
 
+void explicit_unwind() {
+    Setup s;
+    s.nested();
+    auto hooks = s.hooks();
+    unsigned cleanups = 0;
+    hooks.invoke = [&](Va routine, std::span<const Va> args) -> Va {
+        check(routine == base + 0x1500 && args[0] == 1 && args[1] == sp, "wrong cleanup frame");
+        ++cleanups;
+        return 0;
+    };
+    auto transfer = [&](Va fp, Va pc) {
+        unwind_seh(s.cpu,s.memory,exception,hooks,scratch,fp,pc,0x76543210);
+    };
+    reject([&]{ transfer(sp + 4,caller); }, "invalid target frame");
+    reject([&]{ transfer(sp + 40,caller); }, "unreachable target frame");
+    reject([&]{ transfer(sp + 48,base + 0x4000); }, "invalid unwind destination");
+    check(!cleanups && s.cpu.gpr[Rsp] == sp && s.cpu.rip == base + 0x1020,
+          "failed unwind committed side effects");
+    transfer(sp + 48,base + 0x1290);
+    check(cleanups == 1 && s.cpu.gpr[Rsp] == sp + 48 && s.cpu.gpr[Rbp] == sp + 80 &&
+          s.cpu.rip == base + 0x1290 && s.cpu.gpr[Rax] == 0x76543210, "explicit unwind result");
+}
+
 void malformed() {
     Setup s;
     const auto unwind = [&] { virtual_unwind(s.memory, s.module, s.cpu); };
@@ -348,6 +371,7 @@ int main() try {
     dispatch();
     generic_handler();
     reentrant_filter();
+    explicit_unwind();
     malformed();
     std::cout << "AMD64 unwind and SEH tests passed in "
               << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()

@@ -46,6 +46,9 @@ EXPORTS
     DeleteFileW
     CreateDirectoryW
     RaiseException
+    RtlUnwindEx
+    RtlCaptureContext
+    RtlRestoreContext
     AddVectoredExceptionHandler
     RemoveVectoredExceptionHandler
     CreatePipe

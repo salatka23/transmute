@@ -15,6 +15,14 @@ inline constexpr Va service_base = 0x7fff00000000ull;
 inline constexpr Va return_pc = 0x7fffffffffe0ull;
 inline constexpr std::array argument_registers{Rcx, Rdx, R8, R9};
 
+// A native service can transfer control to a caller above an active guest
+// callback. Propagate only through C++ dispatcher frames, never emitted code.
+struct GuestTransfer : std::runtime_error {
+    Cpu context;
+    explicit GuestTransfer(const Cpu& state)
+        : std::runtime_error("continuation outside guest stack"), context(state) {}
+};
+
 struct GuestThread {
     Memory& memory;
     Engine engine;
@@ -24,6 +32,7 @@ struct GuestThread {
     std::function<bool(GuestThread&, unsigned, Va, std::span<const Va>)> exception;
     std::atomic<bool>* stop{};
     unsigned exception_depth{};
+    const Cpu* exception_origin{};
     std::vector<Va> tls_allocations;
     Va service_count{}, callbacks{};
     bool exited{};
@@ -34,6 +43,7 @@ struct GuestThread {
 
     Va argument(unsigned index) const;
     void complete(Va result);
+    void run_until_return();
     Va call(Va address, std::span<const Va> arguments, bool nested = true);
 };
 
