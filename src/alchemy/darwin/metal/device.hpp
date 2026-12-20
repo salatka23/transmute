@@ -227,9 +227,10 @@ public:
     // concurrent compute pipeline compiles that miss its own shader cache, as
     // Blender's parallel shader compiles do. A no-op lock elsewhere.
     // ALCHEMY_METAL_SERIAL_PIPELINES=1 / 0 forces it on / off.
-    [[nodiscard]] std::unique_lock<std::mutex> pipeline_creation_lock() {
-        return serial_pipelines_ ? std::unique_lock<std::mutex>(pipeline_creation_mutex_)
-                                 : std::unique_lock<std::mutex>(pipeline_creation_mutex_, std::defer_lock);
+    [[nodiscard]] std::unique_lock<std::mutex> pipeline_creation_lock(std::size_t spirv_bytes = 0) {
+        const bool serialize = serial_pipelines_ || spirv_bytes >= (512U << 10);
+        return serialize ? std::unique_lock<std::mutex>(pipeline_creation_mutex_)
+                         : std::unique_lock<std::mutex>(pipeline_creation_mutex_, std::defer_lock);
     }
     [[nodiscard]] bool serial_pipelines() const noexcept { return serial_pipelines_; }
     // Diagnostics: with ALCHEMY_METAL_SPIRV_SALT set, every shader module gets

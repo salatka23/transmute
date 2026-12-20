@@ -1003,7 +1003,20 @@ std::uint64_t Device::submit(std::vector<Batch>& batches) {
                 return false;
             });
         }
-        value = submitted_.load() + 1;
+        const std::uint64_t previous = submitted_.load();
+        value = previous + 1;
+        if (previous > 0 && !batches.empty()) {
+            // Metal guarantees sequential execution and memory visibility across
+            // command buffers committed to the same queue; Vulkan does not add an
+            // implicit barrier between consecutive vkQueueSubmit2 calls. Waiting
+            // on the previous submission's timeline value enforces GPU-side
+            // ordering and memory visibility without stalling the CPU.
+            VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+            wait.semaphore = timeline;
+            wait.value = previous;
+            wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            batches.front().waits.push_back(wait);
+        }
         VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         signal.semaphore = timeline;
         signal.value = value;

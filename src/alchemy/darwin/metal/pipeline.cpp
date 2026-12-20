@@ -1151,9 +1151,16 @@ std::shared_ptr<ComputePipeline> ComputePipeline::create(std::shared_ptr<Device>
     if (max_total_threads) maximum = std::min(maximum, max_total_threads);
     result->max_total_threads = maximum;
     result->thread_execution_width = d.profile().thread_execution_width;
-    // Metal compiles the pipeline at creation; the first variant (one
-    // SIMD-group wide) validates the SPIR-V now.
-    static_cast<void>(result->pipeline({std::min(maximum, result->thread_execution_width), 1, 1}, {}));
+    // Metal compiles the pipeline at creation; for ordinary shaders, the first
+    // variant (one SIMD-group wide) validates the SPIR-V now. Multi-hundred-KB
+    // megakernels (e.g. path-tracer shading kernels) are deferred until first
+    // dispatch so unused kernels and dummy workgroup-size variants are not
+    // compiled unnecessarily.
+    const auto eager_bytes = code.size() * sizeof(std::uint32_t);
+    static const bool force_eager = host::process::environment("ALCHEMY_METAL_EAGER_COMPUTE").value_or("") == "1";
+    if (force_eager || eager_bytes < (512U << 10)) {
+        static_cast<void>(result->pipeline({std::min(maximum, result->thread_execution_width), 1, 1}, {}));
+    }
     {
         std::lock_guard lock(result->mutex_);
         result->last_threads_ = {1, 1, 1};
@@ -1214,12 +1221,27 @@ VkPipeline ComputePipeline::pipeline(const std::array<std::uint32_t, 3>& threads
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required{};
     add_required_subgroup_size(d, info.stage, required);
     info.layout = layout;
+    const auto spirv_bytes = function->function->spirv.size() * sizeof(std::uint32_t);
+    static const bool trace_timing = !host::process::environment("ALCHEMY_METAL_TIMING").value_or("").empty();
     VkPipeline result{};
     {
         perf::Scope timed(perf::mtl_pipeline_create_ticks, perf::mtl_pipelines_created);
         {
-            const auto serial = d.pipeline_creation_lock();
+            const auto serial = d.pipeline_creation_lock(spirv_bytes);
+            const auto t0 = trace_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (trace_timing && spirv_bytes >= (256U << 10)) {
+                std::fprintf(stderr, "alchemy-metal: compile start %s (%.1f KB, %u specs, wg=%ux%ux%u)\n",
+                             function->name().c_str(), static_cast<double>(spirv_bytes) / 1024.0,
+                             info.stage.pSpecializationInfo ? info.stage.pSpecializationInfo->mapEntryCount : 0U,
+                             threads[0], threads[1], threads[2]);
+                std::fflush(stderr);
+            }
             check(d.vk.vkCreateComputePipelines(d.device, d.pipeline_cache, 1, &info, nullptr, &result), "vkCreateComputePipelines");
+            if (trace_timing && spirv_bytes >= (256U << 10)) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr, "alchemy-metal: compile done  %s %.1fms\n", function->name().c_str(), ms);
+                std::fflush(stderr);
+            }
         }
     }
     d.set_name(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<std::uint64_t>(result), label.empty() ? function->name() : label);

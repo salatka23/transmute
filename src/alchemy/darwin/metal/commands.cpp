@@ -3176,8 +3176,20 @@ void CommandBuffer::encode_signal(const std::shared_ptr<Event>& event, std::uint
     if (encoder_ != EncoderKind::none) throw std::runtime_error("Metal encodeSignalEvent: while an encoder is active");
     if (!event) throw std::runtime_error("Metal encodeSignalEvent: with a nil event");
     // g3: what waits for the signal sees IOSurface-backed textures' pages.
-    if (!surface_writes_.empty()) flush_surface_tails(recording());
-    else recording();
+    const auto command = recording();
+    if (!surface_writes_.empty()) flush_surface_tails(command);
+    // Metal shared events guarantee that GPU writes prior to encodeSignalEvent:
+    // are visible to the CPU as soon as signaledValue reaches `value`.
+    VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    host.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+    host.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT |
+                         VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers = &host;
+    device->vk.vkCmdPipelineBarrier2(command, &dependency);
     close_recording();
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = event->semaphore;
