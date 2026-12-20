@@ -163,6 +163,66 @@ void conversions(Pair& p) {
     check(cpu.rflags == 0x47 && cpu.mxcsr == 0x1f81, "COMISD unordered invalid");
 }
 
+void precision(Pair& p) {
+    Cpu cpu;
+    const std::int32_t integers[]{INT32_MIN,INT32_MAX,-1,16777217};
+    std::memcpy(cpu.xmm[7],integers,16);
+    const Bytes widen_int{0xf3,0x0f,0xe6,0xff}; // cvtdq2pd xmm7,xmm7
+    p.install(widen_int);
+    p.compare(cpu,widen_int);
+    const double expected[]{-2147483648.0,2147483647.0};
+    check(!std::memcmp(cpu.xmm[7],expected,16) && cpu.mxcsr == 0x1f80, "CVTDQ2PD signed widening");
+    const Bytes int_to_single{0x0f,0x5b,0xc9}; // cvtdq2ps xmm1,xmm1
+    std::memcpy(cpu.xmm[1],integers,16);
+    p.install(int_to_single);
+    p.compare(cpu,int_to_single);
+    const float singles[]{-0x1p31f,0x1p31f,-1,0x1p24f};
+    check(!std::memcmp(cpu.xmm[1],singles,16) && cpu.mxcsr == 0x1fa0, "CVTDQ2PS sticky precision");
+
+    const Bytes narrow{0x66,0x0f,0x5a,0xf6}; // cvtpd2ps xmm6,xmm6
+    const double pair[]{1.0 + 0x1p-24,-0x1p-149};
+    std::memcpy(cpu.xmm[6],pair,16);
+    std::memset(cpu.ymm_hi[6],0x55,16);
+    p.install(narrow);
+    cpu.mxcsr = 0x1f80;
+    p.compare(cpu,narrow);
+    const unsigned packed[]{0x3f800000,0x80000001,0,0};
+    check(!std::memcmp(cpu.xmm[6],packed,16) && cpu.mxcsr == 0x1fa0 && cpu.ymm_hi[6][0] == 0x55,
+          "CVTPD2PS half-way rounding, subnormal result and zero padding");
+    std::memcpy(cpu.xmm[6],pair,16);
+    cpu.mxcsr = 0x9f80;
+    p.compare(cpu,narrow);
+    check(get<Va>(cpu,6) == 0x800000003f800000 && cpu.mxcsr == 0x9fb0, "CVTPD2PS FTZ");
+
+    const Bytes widen{0xc5,0xfc,0x5a,0xd1}; // vcvtps2pd ymm2,xmm1
+    const unsigned raw[]{0x80000000,1,0x7f800123,0xff800000};
+    std::memcpy(cpu.xmm[1],raw,16);
+    p.install(widen);
+    cpu.mxcsr = 0x1f80;
+    p.compare(cpu,widen);
+    constexpr Va low[]{0x8000000000000000,0x36a0000000000000};
+    constexpr Va high[]{0x7ff8002460000000,0xfff0000000000000};
+    check(!std::memcmp(cpu.xmm[2],low,16) && !std::memcmp(cpu.ymm_hi[2],high,16) &&
+          cpu.mxcsr == 0x1f83, "VCVTPS2PD signed zero, subnormal, signaling NaN payload and infinity");
+
+    const Bytes scalar{0xc5,0xdb,0x5a,0xd1}; // vcvtsd2ss xmm2,xmm4,xmm1
+    put(cpu,1,0.5);
+    std::memset(cpu.xmm[4],0x73,16);
+    cpu.mxcsr = 0x1f80;
+    p.install(scalar);
+    p.compare(cpu,scalar);
+    check(get<float>(cpu,2) == 0.5f && cpu.xmm[2][4] == 0x73 && !cpu.ymm_hi[2][7],
+          "VCVTSD2SS must merge using the destination element size");
+
+    const Bytes page{0x0f,0x5a,0x01}; // cvtps2pd xmm0,[rcx]
+    cpu.gpr[Rcx] = data + page_size - 8;
+    p.memory.write<Va>(cpu.gpr[Rcx],0x3f800000bf800000);
+    p.install(page);
+    p.compare(cpu,page);
+    const double from_page[]{-1.0,1.0};
+    check(!std::memcmp(cpu.xmm[0],from_page,16), "CVTPS2PD page-edge operand width");
+}
+
 void fault(Pair& p) {
     // Preceding arithmetic must retire, faulting DIVSD must not commit, and
     // a later XOR must not erase the old flags during dead-flag elimination.
@@ -196,6 +256,25 @@ void fault(Pair& p) {
     check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
           cpu.gpr[Rax] == 0x1122334455667788 && cpu.mxcsr == 0x1f01 &&
           p.jit.counters().jit_instructions == retired + 1, "imprecise unmasked SIMD conversion");
+
+    // Overflow in the second YMM half must prevent even the low result
+    // from becoming visible. The preceding ADD remains committed.
+    p.install({0x83,0xc3,1,0xc5,0xfd,0x5a,0xd1,0x31,0xc0});
+    cpu.rip = code;
+    cpu.gpr[Rbx] = 0x7fffffff;
+    put(cpu,1,1.0);
+    const double huge = 0x1p256;
+    std::memcpy(cpu.ymm_hi[1],&huge,sizeof(huge));
+    std::memset(cpu.xmm[2],0x57,16);
+    std::memset(cpu.ymm_hi[2],0x71,16);
+    cpu.mxcsr = 0x1b80;
+    caught = false;
+    const auto committed = p.jit.counters().jit_instructions;
+    try { p.jit.step(cpu,3); }
+    catch (const CpuFault& e) { caught = e.code == 0xc0000091 && e.address == code + 3; }
+    check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+          get<Va>(cpu,2) == 0x5757575757575757 && cpu.ymm_hi[2][15] == 0x71 &&
+          p.jit.counters().jit_instructions == committed + 1, "partial packed conversion on overflow");
 
 }
 
@@ -233,6 +312,14 @@ void randomized(Pair& p) {
         forms.push_back({0xc5,0xf8,op,0xd9});
         forms.push_back({0xc5,0xf9,op,0xd9});
     }
+    for (const Bytes& bytes : {Bytes{0xf3,0x0f,0xe6,0xff},Bytes{0x41,0x0f,0x5a,0xc5},
+             Bytes{0x66,0x0f,0x5a,0xf6},Bytes{0xf2,0x0f,0x5a,0xf1},Bytes{0xf3,0x0f,0x5a,0xdb},
+             Bytes{0x0f,0x5b,0xc9},Bytes{0xc5,0xfe,0xe6,0xd1},Bytes{0xc5,0xfc,0x5a,0xd1},
+             Bytes{0xc5,0xfd,0x5a,0xd1},Bytes{0xc5,0xdb,0x5a,0xd1},Bytes{0xc5,0xda,0x5a,0xd1},
+             Bytes{0xc5,0xfc,0x5b,0xd1},Bytes{0xf3,0x0f,0xe6,0x01},Bytes{0x0f,0x5a,0x01},
+             Bytes{0xc5,0xfd,0x5a,0x11},Bytes{0xc5,0xfe,0xe6,0x11},Bytes{0xc5,0xfc,0x5b,0x11}}) {
+        forms.push_back(bytes);
+    }
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
         p.install(bytes);
@@ -244,7 +331,7 @@ void randomized(Pair& p) {
             cpu.rflags |= random() & 0x8d5;
             cpu.gpr[Rcx] = data + 3;
             cpu.gpr[Rdx] = random();
-            p.memory.write<Va>(data + 3,random());
+            for (unsigned lane = 0; lane < 4; ++lane) p.memory.write<Va>(data + 3 + lane*8,random());
             p.compare(cpu,bytes);
         }
     }
@@ -263,6 +350,7 @@ int main() try {
     std::feraiseexcept(FE_OVERFLOW);
     known(pair);
     conversions(pair);
+    precision(pair);
     randomized(pair);
     fault(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON FP JIT");
