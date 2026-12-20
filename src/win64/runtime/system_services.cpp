@@ -9,7 +9,9 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -129,6 +131,81 @@ Va query_information(Call& c, Va teb, bool process) {
     return bad_class;
 }
 
+// Registrations are process-local. There are no ETW trace sessions, so
+// enabled queries are false, enable callbacks never fire, and no event data
+// is delivered to a host logger or read from a guest payload pointer.
+struct EventProviders {
+    using Guid = std::array<std::uint8_t,16>;
+    struct Provider {
+        Guid guid;
+        Va callback, context;
+        std::vector<std::uint8_t> traits;
+        bool descriptor_type{}, track_binary{};
+    };
+    std::mutex mutex;
+    std::map<Va,Provider> providers;
+    Va next{0xb0000};
+
+    static bool supports(Name name) {
+        constexpr Name names[]{"EventRegister","EventUnregister","EventSetInformation","EventWrite",
+            "EventWriteTransfer","EventProviderEnabled","EventEnabled"};
+        return std::ranges::find(names,name) != std::end(names);
+    }
+
+    static bool valid_traits(const std::vector<std::uint8_t>& bytes) {
+        auto word = [&](std::size_t n) -> std::size_t { return bytes[n] | (bytes[n+1] << 8); };
+        if (bytes.size() < 3 || word(0) != bytes.size()) return false;
+        const auto end = std::find(bytes.begin()+2,bytes.end(),0);
+        if (end == bytes.end()) return false;
+        for (std::size_t pos = end - bytes.begin() + 1; pos < bytes.size();) {
+            if (bytes.size() - pos < 3) return false;
+            const auto length = word(pos);
+            if (length < 3 || length > bytes.size() - pos || (bytes[pos+2] == 1 && length != 19)) return false;
+            pos += length;
+        }
+        return true;
+    }
+
+    Va dispatch(Name name, Call& c) try {
+        if (name == "EventProviderEnabled" || name == "EventEnabled") return 0;
+        std::lock_guard lock(mutex);
+        if (name == "EventRegister") {
+            if (!c.arg(0) || !c.arg(3)) return 87;
+            const auto guid = c.memory.read<Guid>(c.arg(0));
+            c.memory.write(c.arg(3),Va{0});
+            if (providers.size() == 1024) return 8;
+            const auto key = next++;
+            providers.emplace(key,Provider{guid,c.arg(1),c.arg(2),{}});
+            try { c.memory.write(c.arg(3),key); }
+            catch (...) { providers.erase(key); throw; }
+            return 0;
+        }
+        auto it = providers.find(c.arg(0));
+        if (name == "EventUnregister") return providers.erase(c.arg(0)) ? 0 : 6;
+        if (name == "EventSetInformation") {
+            if (it == providers.end()) return 87;
+            const auto kind = Dword(c.arg(1)), size = Dword(c.arg(3));
+            auto& provider = it->second;
+            if (kind == 0) { provider.track_binary = true; return 0; }
+            if (kind == 3) { provider.descriptor_type = true; return 0; }
+            if (kind != 2) return 50;
+            if (!c.arg(2) || size < 3 || size > 65535 || !provider.traits.empty()) return 87;
+            std::vector<std::uint8_t> traits(size);
+            c.memory.read(c.arg(2),traits.data(),traits.size());
+            if (!valid_traits(traits)) return 87;
+            provider.traits = std::move(traits);
+            provider.descriptor_type = true;
+            return 0;
+        }
+        if (it == providers.end()) return 6;
+        const auto index = name == "EventWrite" ? 2 : 4;
+        const auto count = Dword(c.arg(index));
+        if (!c.arg(1) || count > 128 || (count && !c.arg(index+1))) return 87;
+        return 0;
+    } catch (const MemoryFault&) { return 87; }
+      catch (const std::bad_alloc&) { return 8; }
+};
+
 struct SocketData {
     Word version, highest, sockets, udp;
     Va vendor;
@@ -190,6 +267,7 @@ struct SystemServices::Impl {
     VirtualMemory& vm;
     Winsock winsock;
     RandomProviders random;
+    EventProviders events;
 
     Impl(Files& files, VirtualMemory& vm) : files(files), vm(vm) {}
 };
@@ -218,10 +296,11 @@ bool SystemServices::supports(Name name) {
     return name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
            name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
-           RandomProviders::supports(name) || Winsock::supports(name);
+           RandomProviders::supports(name) || EventProviders::supports(name) || Winsock::supports(name);
 }
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
+    if (EventProviders::supports(name)) return impl_->events.dispatch(name, c);
     if (RandomProviders::supports(name)) return impl_->random.dispatch(name, c);
     if (name == "VerSetConditionMask") return set_version_mask(c);
     if (name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA") return verify_version(c, name.ends_with('W'));
