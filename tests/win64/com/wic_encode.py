@@ -69,4 +69,5 @@ def validate(output):
     check(not output, "unexpected trailing stdout")
 
 
-verify("wic_encode", validate, callbacks=12)
+if __name__ == "__main__":
+    verify("wic_encode", validate, callbacks=12)

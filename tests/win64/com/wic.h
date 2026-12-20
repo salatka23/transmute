@@ -4,7 +4,7 @@
 typedef struct {
     StreamTable base;
     D (*stream)(H,H);
-    H filename;
+    D (*filename)(H,const W*,D);
     D (*memory)(H,B*,D);
     D (*region)(H,H,U,U);
 } WicStreamV;
@@ -78,7 +78,7 @@ typedef struct {
 typedef struct { const EncoderV* v; } Encoder;
 typedef struct {
     UnknownV base;
-    H file;
+    D (*file)(H,const W*,IdRef,D,D,Decoder**);
     D (*decode)(H,H,IdRef,D,Decoder**);
     H unused[3];
     D (*encoder)(H,IdRef,IdRef,Encoder**);

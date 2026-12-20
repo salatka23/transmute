@@ -1,5 +1,5 @@
 #include "win64/runtime/com.hpp"
-#include "win64/runtime/files.hpp"
+#include "win64/runtime/com_file.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/vm.hpp"
@@ -332,7 +332,7 @@ struct Com::NativeStreams {
         if (!owner.files_ || !c.arg(0) || (extended && c.arg(4))) return invalid;
         const auto mode=Word(c.arg(1));
         const auto attributes=extended ? Word(c.arg(2)) : 0u;
-        const auto path=name.ends_with('A') ? utf16(c.narrow(c.arg(0))) : c.wide(c.arg(0));
+        const auto path=stream_files::name(c,c.arg(0),name.ends_with('A'));
         if (path.empty()) return invalid;
         auto storage=std::make_shared<Storage>(vm,m);
         const bool create_new=extended && Word(c.arg(3));
@@ -389,9 +389,17 @@ struct Com::NativeStreams {
     // guest can revoke it at any time, so revalidate individual transfers.
     Word initialize(Call& c,std::unique_lock<std::mutex>& lock,const std::shared_ptr<Stream>& stream,unsigned slot) {
         if (stream->ready() || stream->initializing) return wrong_state;
-        if (slot==15) return not_implemented; // filename streams require a prefix file handle
         const auto source=c.arg(1);
         if (!source) return invalid;
+        if (slot==15) {
+            // https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicstream-initializefromfilename
+            // Failed opens leave the stream uninitialized. Only the write-
+            // only mode creates or truncates a file.
+            const auto access=Word(c.arg(2));
+            if (!owner.files_ || !stream_files::valid_access(access)) return invalid;
+            const auto mode=access==stream_files::read ? 0x20u : access==stream_files::write ? 0x1011u : 0x12u;
+            return open_file(*stream->storage,stream_files::name(c,source),mode,0,false);
+        }
         if (slot==16) {
             const auto capacity=Word(c.arg(2));
             if (!capacity || source>UINT64_MAX-capacity) return invalid;

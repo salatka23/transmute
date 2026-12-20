@@ -1,6 +1,7 @@
 #include "win64/runtime/com.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/com_file.hpp"
 #include "win64/runtime/com_wic.hpp"
 #include "win64/runtime/vm.hpp"
 
@@ -80,6 +81,9 @@ struct Rect { std::int32_t x,y,width,height; };
 struct Bitmap {
     VirtualMemory& vm;
     const Format& format;
+    // Filename-based decoders keep a read share while an image is in use,
+    // including when a frame outlives the original decoder interface.
+    std::shared_ptr<File> backing;
     Word width,height,stride;
     Va address;
     double dpi_x{96},dpi_y{96};
@@ -372,6 +376,29 @@ struct Com::Wic {
             }
             if (!count || hr==1) break;
         }
+        return decode_bytes(m,data,bitmap);
+    }
+
+    // https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicimagingfactory-createdecoderfromfilename
+    // Opening for metadata changes must never truncate the encoded file.
+    // Files enforces the same prefix and share policy as SHLWAPI streams.
+    Word decode_file(Call& c,Va filename,Word access,std::shared_ptr<Bitmap>& bitmap) {
+        if (!owner.files_ || !stream_files::valid_access(access)) return invalid;
+        auto file=owner.files_->open(stream_files::name(c,filename),access|stream_files::read,1,3);
+        const auto size=file->size();
+        if (size>imaging::encoded_limit) return too_large;
+        std::vector<Byte> data(size);
+        for (std::size_t done=0;done<size;) {
+            const auto received=file->read_at(data.data()+done,std::min<std::size_t>(size-done,65536),done);
+            if (!received) return read_error;
+            done+=received;
+        }
+        const auto hr=decode_bytes(c.memory,data,bitmap);
+        if (!hr) bitmap->backing=std::move(file);
+        return hr;
+    }
+
+    Word decode_bytes(Memory& m,std::span<const Byte> data,std::shared_ptr<Bitmap>& bitmap) {
         imaging::Image decoded;
         switch (imaging::decode_png(data,decoded)) {
         case imaging::Decode::Unknown: return no_component;
@@ -388,15 +415,18 @@ struct Com::Wic {
 
     Word factory(Call& c,unsigned slot,std::unique_lock<std::mutex>& lock) {
         auto& m=c.memory;
-        if (slot==4) {
-            const auto stream=c.arg(1),vendor=c.arg(2),out=c.arg(4);
+        if (slot==3 || slot==4) {
+            const bool filename=slot==3;
+            const auto input=c.arg(1),vendor=c.arg(2),out=c.arg(filename ? 5 : 4);
             if (!out) return invalid;
             m.write<Va>(out,0);
-            if (!stream || Word(c.arg(3))>1) return invalid;
+            if (!input || Word(c.arg(filename ? 4 : 3))>1) return invalid;
             if (vendor && m.read<Guid>(vendor)!=microsoft) return no_component;
             auto decoder=std::make_shared<Object>(vm,Kind::Decoder);
             lock.unlock();
-            if (const auto hr=decode(c,stream,decoder->pixels)) return hr;
+            const auto hr=filename ? decode_file(c,input,Word(c.arg(3)),decoder->pixels)
+                                   : decode(c,input,decoder->pixels);
+            if (hr) return hr;
             lock.lock();
             return publish(m,decoder,out);
         }
@@ -679,6 +709,7 @@ Va Com::wic_call(std::string_view name,Call& c) {
     if (!wic_) return no_component;
     try { return wic_->call(name,c); }
     catch (const MemoryFault&) { return bad_pointer; }
+    catch (const FileError& e) { return 0x80070000u|(e.code&0xffff); }
     catch (const std::bad_alloc&) { return no_memory; }
 }
 
