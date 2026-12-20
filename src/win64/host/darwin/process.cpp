@@ -1,6 +1,7 @@
 #include "win64/host/darwin/process.hpp"
 
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/environment.hpp"
 #include "win64/runtime/process.hpp"
 
 #include <dispatch/dispatch.h>
@@ -23,7 +24,7 @@
 namespace transmute::win64 {
 namespace {
 
-constexpr int status_fd = 3, image_fd = 4;
+constexpr int status_fd = 3, image_fd = 4, environment_fd = 5;
 constexpr std::uint32_t status_magic = 0x31584554; // TEX1
 using Status = std::array<std::uint32_t, 2>;
 
@@ -55,7 +56,7 @@ struct Fd {
     int release() { return std::exchange(value, -1); }
 };
 
-std::array<Fd, 2> status_pipe() {
+std::array<Fd, 2> private_pipe() {
     int fds[2];
     if (pipe(fds)) fail("pipe");
     std::array<Fd, 2> pair{Fd(fds[0]), Fd(fds[1])};
@@ -70,6 +71,29 @@ ssize_t read_retry(int fd, void* data, std::size_t bytes) {
     return n;
 }
 
+void read_exact(int fd, void* data, std::size_t length) {
+    auto* out = static_cast<std::byte*>(data);
+    while (length) {
+        const auto count = read_retry(fd, out, length);
+        if (count < 0) fail("read child environment");
+        if (!count) throw FileError(13, "truncated child environment");
+        out += count;
+        length -= count;
+    }
+}
+
+bool write_exact(int fd, const void* data, std::size_t length) {
+    auto* bytes = static_cast<const std::byte*>(data);
+    while (length) {
+        const auto count = ::write(fd, bytes, length);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        bytes += count;
+        length -= count;
+    }
+    return true;
+}
+
 std::size_t available(int fd) {
     int n{};
     if (ioctl(fd, FIONREAD, &n)) fail("pipe bytes available");
@@ -77,8 +101,8 @@ std::size_t available(int fd) {
 }
 
 Fd duplicate(int fd) {
-    // All spawn action sources are above the five target descriptor slots.
-    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, image_fd + 1));
+    // All spawn action sources are above the six target descriptor slots.
+    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, environment_fd + 1));
     if (copy.value < 0) fail("duplicate descriptor");
     return copy;
 }
@@ -126,6 +150,20 @@ void report_child_exit(std::uint32_t code) noexcept {
 }
 
 namespace darwin {
+
+std::optional<std::u16string> inherited_environment() {
+    if (!runner_child()) return std::nullopt;
+    Fd input(environment_fd);
+    struct stat status{};
+    if (fstat(input.value, &status) || !S_ISFIFO(status.st_mode))
+        throw FileError(6, "missing child environment descriptor");
+    std::uint32_t units{};
+    read_exact(input.value, &units, sizeof(units));
+    if (units < 2 || units > Environment::max_block_units) throw FileError(13, "invalid environment size");
+    std::u16string block(units, 0);
+    read_exact(input.value, block.data(), block.size() * sizeof(char16_t));
+    return block;
+}
 
 std::array<Pipe::Ptr, 2> Pipe::create() {
     // A one-way local stream provides a real non-consuming MSG_PEEK. Keeping
@@ -197,7 +235,8 @@ std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {
 }
 
 std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> arguments,
-                                    const std::array<Redirect, 3>& redirects) {
+                                    const std::array<Redirect, 3>& redirects,
+                                    std::u16string environment) {
     std::uint32_t length{};
     _NSGetExecutablePath(nullptr, &length);
     std::vector<char> host(length);
@@ -214,8 +253,10 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     argv.push_back(nullptr);
     char marker[] = "TRANSMUTE_WIN64_CHILD=1";
     char* env[]{marker, nullptr};
-    auto status = status_pipe();
+    auto status = private_pipe();
     auto report = duplicate(status[1].value);
+    auto channel = private_pipe();
+    auto input = duplicate(channel[0].value);
     SpawnActions launch;
     if (auto err = posix_spawnattr_setflags(&launch.attributes, POSIX_SPAWN_CLOEXEC_DEFAULT))
         fail("close unrelated descriptors", err);
@@ -228,14 +269,17 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     }
     launch.redirect(report.value, status_fd);
     launch.redirect(executable.value, image_fd);
+    launch.redirect(input.value, environment_fd);
 
     struct Pending {
         std::shared_ptr<Child> child;
-        Fd status;
+        Fd status, channel;
+        std::u16string environment;
         pid_t pid{};
     };
     auto child = std::make_shared<Child>();
-    auto pending = std::make_unique<Pending>(Pending{child, std::move(status[0])});
+    auto pending = std::make_unique<Pending>(Pending{
+        child, std::move(status[0]), std::move(channel[1]), std::move(environment)});
     if (auto err = posix_spawn(&pending->pid, host.data(), &launch.actions, &launch.attributes, argv.data(), env))
         fail("spawn native runner", err);
     child->id_ = static_cast<std::uint32_t>(pending->pid);
@@ -244,6 +288,15 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     // closes both handles. No reference into guest memory survives here.
     dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), pending.release(), [](void* context) {
         std::unique_ptr<Pending> job(static_cast<Pending*>(context));
+        // Pass a snapshot on an anonymous private fd. Guest PATH and other
+        // variables must never influence Darwin startup or appear in argv.
+        {
+            Fd channel(std::move(job->channel));
+            auto block = std::move(job->environment);
+            const auto units = static_cast<std::uint32_t>(block.size());
+            if (write_exact(channel.value, &units, sizeof(units)))
+                write_exact(channel.value, block.data(), block.size() * sizeof(char16_t));
+        }
         int state{};
         pid_t waited;
         do { waited = waitpid(job->pid, &state, 0); } while (waited < 0 && errno == EINTR);

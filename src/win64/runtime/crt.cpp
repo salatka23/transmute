@@ -114,7 +114,7 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         const bool wide = name == "__wgetmainargs";
         auto args = split_command_line(c.wide(command_w_));
         const auto array = vm_.allocate(8*(args.size()+1),true);
-        const auto env = vm_.allocate(8,true); // guest environment is isolated from Darwin
+        const auto env = env_.crt_array(wide);
         if (!array || !env) return ~Va{};
         for (unsigned i=0; i<args.size(); ++i) {
             const auto ansi = utf8(args[i]);

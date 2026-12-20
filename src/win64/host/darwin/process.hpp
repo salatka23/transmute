@@ -17,6 +17,8 @@ class File;
 
 namespace darwin {
 
+std::optional<std::u16string> inherited_environment();
+
 class Pipe {
 public:
     using Ptr = std::shared_ptr<Pipe>;
@@ -48,7 +50,8 @@ struct Redirect {
 class Child {
 public:
     static std::shared_ptr<Child> spawn(const File& image, std::vector<std::string> arguments,
-                                        const std::array<Redirect, 3>& redirects);
+                                        const std::array<Redirect, 3>& redirects,
+                                        std::u16string environment);
     std::uint32_t id() const { return id_; }
     bool wait(std::uint32_t milliseconds);
     std::optional<std::uint32_t> exit_code();

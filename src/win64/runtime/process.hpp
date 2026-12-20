@@ -11,6 +11,7 @@ namespace transmute::win64 {
 
 class Call;
 class Files;
+class Environment;
 
 // Microsoft CRT parsing rules, including the special program-name field.
 std::vector<std::u16string> split_command_line(std::u16string_view command);
@@ -22,7 +23,8 @@ void report_child_exit(std::uint32_t code) noexcept;
 
 class ProcessApi {
 public:
-    ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va instruction_limit);
+    ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va instruction_limit,
+               Environment* environment = nullptr);
     ~ProcessApi();
     ProcessApi(const ProcessApi&) = delete;
     ProcessApi& operator=(const ProcessApi&) = delete;

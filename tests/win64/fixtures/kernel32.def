@@ -49,5 +49,15 @@ EXPORTS
     GetFileType
     PeekNamedPipe
     GetModuleFileNameW
+    GetEnvironmentVariableA
+    GetEnvironmentVariableW
+    SetEnvironmentVariableA
+    SetEnvironmentVariableW
+    GetEnvironmentStringsW
+    GetEnvironmentStrings
+    FreeEnvironmentStringsA
+    FreeEnvironmentStringsW
+    ExpandEnvironmentStringsA
+    ExpandEnvironmentStringsW
     RemoveDirectoryW
     MoveFileW

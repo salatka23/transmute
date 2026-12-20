@@ -72,10 +72,11 @@ int run(int argc, char** argv) {
         else if (arg == "--limit") options.limit = number(next());
         else if (arg == "--trace") options.trace = true;
         else if (arg == "--prefix") options.prefix = next();
+        else if (arg == "--env") options.environment.emplace_back(next());
         else if (arg == "--cwd") options.cwd = next();
         else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--limit N] [--arg N]... [--trace] [--prefix DIR] [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--limit N] [--arg N]... [--trace] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
         else options.image = arg;

@@ -206,3 +206,11 @@ add_test(NAME win64_m6_install_cycle COMMAND "${Python3_EXECUTABLE}" "${installe
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/setup.exe" "${guest_dir}/edit.exe"
     "${guest_dir}/bootstrap32.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_install_cycle PROPERTIES TIMEOUT 90)
+
+win64_fixture(environment SOURCE "${runtime_tests}/environment.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}"
+    FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+add_test(NAME win64_environment_children COMMAND "${Python3_EXECUTABLE}"
+    "${runtime_tests}/environment.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/environment.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_environment_children PROPERTIES TIMEOUT 65)

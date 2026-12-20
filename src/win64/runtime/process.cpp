@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/process.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/environment.hpp"
 
 #include <algorithm>
 #include <array>
@@ -148,13 +149,14 @@ struct ProcessApi::Impl {
     std::filesystem::path prefix;
     Mode mode;
     Va limit;
+    Environment* environment;
     std::mutex mutex;
     std::map<Va, Object> handles;
     Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stdin();
 
-    Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit)
-        : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit) {}
+    Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env)
+        : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit), environment(env) {}
 
     Va add(Object object) {
         if (handles.size() >= handle_limit - first_handle) throw FileError(4, "process handle table full");
@@ -211,8 +213,8 @@ struct ProcessApi::Impl {
         }
         if (command.empty()) command = u"\"" + application + u"\"";
         if (command.size() >= 32767) throw FileError(206, "child command too long");
-        // No custom environment, execution suspension or external console.
-        if (arg(6) || (Dword(arg(5)) & ~(0x08000000u | 0x400u)))
+        // No execution suspension or external console.
+        if (Dword(arg(5)) & ~(0x08000000u | 0x400u))
             throw FileError(50, "unsupported child creation flags");
         auto process_flags = inheritance(m, arg(2)), thread_flags = inheritance(m, arg(3));
         const auto startup = arg(8), info = arg(9);
@@ -243,9 +245,12 @@ struct ProcessApi::Impl {
             streams[index].pipe = object.pipe;
         }
         if (handles.size() > handle_limit - first_handle - 2) throw FileError(4, "process handle table full");
+        auto block = arg(6) ? Environment::read_block(m, arg(6), Dword(arg(5)) & 0x400u)
+                            : environment ? environment->snapshot() : std::u16string(2, 0);
         auto child = darwin::Child::spawn(*image,
             {"--prefix", prefix.string(), "--engine", mode == Mode::Jit ? "jit" : "interp",
-             "--limit", std::to_string(limit), "--command-line", utf8(command), "--cwd", utf8(cwd)}, streams);
+             "--limit", std::to_string(limit), "--command-line", utf8(command), "--cwd", utf8(cwd)},
+            streams, std::move(block));
         auto process = add({{}, child, process_flags});
         Va thread{};
         try {
@@ -324,8 +329,8 @@ struct ProcessApi::Impl {
     }
 };
 
-ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va limit)
-    : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit)) {}
+ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env)
+    : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit, env)) {}
 ProcessApi::~ProcessApi() = default;
 
 bool ProcessApi::supports(std::string_view name) {

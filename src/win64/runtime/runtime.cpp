@@ -37,6 +37,7 @@ Runtime::Runtime(Launch options)
 void Runtime::environment() {
     memory_.map(peb,0x40000,Read|Write);
     memory_.write(peb+0x20,parameters);
+    env_.initialize(parameters,options_.environment);
     memory_.write(peb+0x30,VirtualMemory::process_heap);
     memory_.write<unsigned>(peb+0xb8,4);
     memory_.write<unsigned>(peb+0x118,10);
@@ -133,7 +134,7 @@ bool Runtime::supports(std::string_view name) {
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) || Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
+        Environment::supports(name) || ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) || Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
@@ -243,6 +244,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = exception_api(name,call,t);
     if (!result) result = crt_api(name,call,t);
     if (!result) result = tls_api(name,call,t);
+    if (!result && Environment::supports(name)) result = env_.dispatch(name,call);
     if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,call);
     if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);

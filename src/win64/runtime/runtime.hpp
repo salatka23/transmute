@@ -10,6 +10,7 @@
 #include "win64/runtime/version.hpp"
 #include "win64/runtime/resources.hpp"
 #include "win64/runtime/process.hpp"
+#include "win64/runtime/environment.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
@@ -28,7 +29,7 @@ struct Launch {
     Va limit = 100'000'000;
     std::filesystem::path image, prefix;
     std::vector<Va> entry_args;
-    std::vector<std::string> arguments;
+    std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
     bool trace{};
 };
@@ -68,7 +69,8 @@ private:
     Registry registry_{files_};
     VersionApi version_{files_};
     ResourceApi resources_;
-    ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit};
+    Environment env_{memory_,vm_};
+    ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit,&env_};
     Automation automation_{vm_};
     Platform platform_;
     Gui gui_;
