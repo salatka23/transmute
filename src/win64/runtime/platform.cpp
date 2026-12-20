@@ -1,4 +1,5 @@
 #include "win64/runtime/platform.hpp"
+#include "win64/runtime/vm.hpp"
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/metrics.hpp"
 
@@ -19,7 +20,7 @@ Va timestamp() {
 }
 }
 
-Platform::Platform() : created_(timestamp()) {
+Platform::Platform(VirtualMemory& vm) : vm_(vm), created_(timestamp()) {
     arc4random_buf(&pointer_cookie_,sizeof(pointer_cookie_));
 }
 
@@ -32,6 +33,8 @@ bool Platform::supports(std::string_view name) {
         "GetProcessTimes","GetConsoleMode","SetConsoleMode","GetConsoleScreenBufferInfo",
         "SetConsoleCtrlHandler","GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP",
         "IsWow64Process","IsWow64Process2","OpenProcessToken","LookupPrivilegeValueW",
+        "AllocateAndInitializeSid","FreeSid","GetSidSubAuthority","GetSidSubAuthorityCount",
+        "GetLengthSid","IsValidSid","EqualSid","CheckTokenMembership",
         "LookupPrivilegeValueA","AdjustTokenPrivileges","GetTokenInformation","CloseHandle",
         "SystemFunction036","RtlGenRandom","InitializeSListHead","QueryDepthSList",
         "InterlockedPushEntrySList","InterlockedPopEntrySList","InterlockedFlushSList",
@@ -90,6 +93,48 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
     }
     // Process tokens describe a single ordinary, non-elevated guest user.
     // They never grant capabilities on the host.
+    if (name == "AllocateAndInitializeSid") {
+        const auto count=static_cast<std::uint8_t>(c.arg(1));
+        if (count>8 || !c.arg(0) || !c.arg(10)) return fail(87);
+        const auto authority=m.read<std::array<std::uint8_t,6>>(c.arg(0));
+        const auto sid=vm_.allocate(8+count*4);
+        if (!sid) return fail(8);
+        m.write<std::uint8_t>(sid,1);
+        m.write<std::uint8_t>(sid+1,count);
+        m.write(sid+2,authority);
+        for (unsigned i=0;i<count;++i) m.write<unsigned>(sid+8+4*i,c.arg(2+i));
+        m.write(c.arg(10),sid);
+        return 1;
+    }
+    if (name == "FreeSid") return !c.arg(0) || vm_.release(c.arg(0)) ? 0 : c.arg(0);
+    if (name == "GetSidSubAuthorityCount") return c.arg(0)+1;
+    if (name == "GetSidSubAuthority") return c.arg(0)+8+4ull*static_cast<unsigned>(c.arg(1));
+    if (name == "GetLengthSid" || name == "IsValidSid" || name == "EqualSid" || name == "CheckTokenMembership") {
+        const auto sid=c.arg(name=="CheckTokenMembership" ? 1 : 0);
+        if (!sid || m.read<std::uint8_t>(sid)!=1 || m.read<std::uint8_t>(sid+1)>15) return fail(1337);
+        const auto count=m.read<std::uint8_t>(sid+1);
+        if (name=="GetLengthSid") return 8+4*count;
+        if (name=="IsValidSid") return 1;
+        if (name=="EqualSid") {
+            if (!c.arg(1)) return 0;
+            for (int i=0;i<8+4*count;++i)
+                if (m.read<std::uint8_t>(sid+i)!=m.read<std::uint8_t>(c.arg(1)+i)) return 0;
+            return 1;
+        }
+        if (c.arg(0)) {
+            std::lock_guard lock(mutex_);
+            if (!tokens_.contains(c.arg(0))) return fail(6);
+        }
+        Va authority=0;
+        for (unsigned i=0;i<6;++i) authority=authority*256+m.read<std::uint8_t>(sid+2+i);
+        const auto first=count ? m.read<unsigned>(sid+8) : 0;
+        // Everyone, Authenticated Users, Interactive, and BUILTIN\\Users.
+        const bool member=(count==1 && ((authority==1 && !first) ||
+            (authority==5 && (first==11 || first==4)))) ||
+            (authority==5 && count==2 && first==32 && m.read<unsigned>(sid+12)==545);
+        m.write<unsigned>(c.arg(2),member);
+        return 1;
+    }
     if (name == "OpenProcessToken") {
         if (c.arg(0) != ~Va{}) return fail(6);
         std::lock_guard lock(mutex_);
@@ -124,6 +169,15 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
         if (it == tokens_.end()) return fail(6);
         if (name == "GetTokenInformation") {
             if (!(it->second & 8)) return fail(5);
+            if (c.arg(1)==25) { // TokenIntegrityLevel, mandatory medium (S-1-16-8192)
+                m.write<unsigned>(c.arg(4),28);
+                if (static_cast<unsigned>(c.arg(3))<28 || !c.arg(2)) return fail(122);
+                const auto p=c.arg(2);
+                m.write(p,std::array<Va,2>{p+16,0x20});
+                m.write(p+16,std::array<std::uint8_t,8>{1,1,0,0,0,0,0,16});
+                m.write<unsigned>(p+24,8192);
+                return 1;
+            }
             // TokenElevationTypeDefault and TokenElevation.
             if (c.arg(1) != 18 && c.arg(1) != 20) return fail(87);
             m.write<unsigned>(c.arg(4),4);

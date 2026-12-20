@@ -76,7 +76,7 @@ private:
     Environment env_{memory_,vm_};
     ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit,&env_};
     Automation automation_{vm_};
-    Platform platform_;
+    Platform platform_{vm_};
     Gui gui_{&resources_};
     Digests digests_;
     Graphics graphics_{memory_,vm_};

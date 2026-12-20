@@ -12,15 +12,17 @@
 namespace transmute::win64 {
 
 class Call;
+class VirtualMemory;
 
 // Host-independent Windows process views. Affinity is a virtual mask and
 // console handlers only apply to events sent to this guest.
 class Platform {
 public:
-    Platform();
+    explicit Platform(VirtualMemory& vm);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 private:
+    VirtualMemory& vm_;
     Va created_, pointer_cookie_;
     std::atomic<Va> affinity_{0xff};
     std::mutex mutex_;

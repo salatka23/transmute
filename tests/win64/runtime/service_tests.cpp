@@ -21,7 +21,7 @@ int main() try {
     auto start = std::chrono::steady_clock::now();
     Memory memory;
     VirtualMemory vm(memory);
-    Platform platform;
+    Platform platform(vm);
     Automation automation(vm);
     Text text;
     unsigned error = 0;
@@ -122,6 +122,19 @@ int main() try {
     require(run(platform,"AdjustTokenPrivileges",{token,0,in,0,0,0}) && error==1300,"no host privileges");
     require(run(platform,"GetTokenInformation",{token,20,out,4,scratch}) && !memory.read<unsigned>(out),
             "ordinary guest token");
+    require(!run(platform,"GetTokenInformation",{token,25,0,0,scratch}) && error==122 &&
+            memory.read<unsigned>(scratch)==28,"integrity size");
+    require(run(platform,"GetTokenInformation",{token,25,out,28,scratch}) &&
+            memory.read<unsigned>(out+24)==8192,"medium integrity");
+    memory.write(in,std::array<unsigned char,6>{0,0,0,0,0,5});
+    for (unsigned group : {544u,545u}) {
+        require(run(platform,"AllocateAndInitializeSid",{in,2,32,group,0,0,0,0,0,0,out}),"allocate SID");
+        const auto sid=memory.read<Va>(out);
+        require(run(platform,"GetLengthSid",{sid})==16 &&
+                run(platform,"CheckTokenMembership",{0,sid,scratch}) &&
+                memory.read<unsigned>(scratch)==(group==545),"standard user group");
+        require(!run(platform,"FreeSid",{sid}),"free SID");
+    }
     require(run(platform,"CloseHandle",{token}) && !run(platform,"CloseHandle",{token}) && error==6,
             "stale handle invalid");
     std::printf("platform, encoding, BSTR and VARIANT checks in %.3f ms\n",
