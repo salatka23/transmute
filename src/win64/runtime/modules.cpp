@@ -24,6 +24,7 @@ std::string key(std::string_view name) {
 bool system_library(std::string_view name) {
     constexpr std::string_view native[]{
         "kernel32.dll", "kernelbase.dll", "ntdll.dll", "msvcrt.dll", "ucrtbase.dll",
+        "msvcr120.dll", "msvcp140.dll", "msvcp140_2.dll", "vcruntime140.dll",
         "advapi32.dll", "user32.dll", "gdi32.dll", "shell32.dll", "oleaut32.dll",
         "ole32.dll", "comctl32.dll", "comdlg32.dll", "version.dll", "shlwapi.dll",
         "winmm.dll", "bcrypt.dll", "ws2_32.dll", "dbghelp.dll", "crypt32.dll",
@@ -236,7 +237,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     }
     if (name.empty()) name = SystemServices::ordinal(mod.name,ordinal);
     if (name.empty()) name = "#" + std::to_string(ordinal);
-    if (mod.name == "msvcrt.dll") {
+    if (mod.name == "msvcrt.dll" || mod.name == "msvcr120.dll") {
         if (const auto data = crt_data(name)) return data;
     }
     // A cached static import can be an unsupported-service trap. Never

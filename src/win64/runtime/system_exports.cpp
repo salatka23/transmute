@@ -1,5 +1,6 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/gui/theme.hpp"
+#include "win64/runtime/crt_math.hpp"
 
 #include <algorithm>
 
@@ -49,7 +50,18 @@ Name gui_module(Name name) {
 
 bool Runtime::system_export(Name library, Name name) {
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
-    const bool crt = library == "msvcrt.dll" || library == "ucrtbase.dll";
+    const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
+    if (library == "vcruntime140.dll") {
+        constexpr Name runtime[]{"memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr"};
+        return contains(runtime,name);
+    }
+    if (library == "msvcp140.dll") {
+        constexpr Name threads[]{"_Thrd_id","_Thrd_hardware_concurrency","_Thrd_yield",
+                                 "_Query_perf_frequency","_Query_perf_counter"};
+        return contains(threads,name);
+    }
+    if (library == "msvcp140_2.dll") return name=="__std_smf_hypot3" || name=="__std_smf_hypot3f";
+    if (crt && transmute::win64::crt::math_export(name)) return true;
     const bool nt = library == "ntdll.dll";
     constexpr Name strings[]{
         "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"

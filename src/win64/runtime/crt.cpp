@@ -1,7 +1,12 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/format.hpp"
 
+#include "win64/runtime/crt_math.hpp"
+
 #include <algorithm>
+#include <chrono>
+#include <limits>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 
@@ -10,7 +15,7 @@ namespace transmute::win64 {
 Va Runtime::crt_data(std::string_view name) {
     if (name != "_iob" && name != "_fmode" && name != "_commode" && name != "__initenv" &&
         name != "__winitenv" && name != "_environ" && name != "_wenviron" &&
-        name != "_acmdln" && name != "_wcmdln") return 0;
+        name != "_acmdln" && name != "_wcmdln" && name != "_HUGE") return 0;
     std::lock_guard lock(crt_mutex_);
     auto& data = crt_data_[std::string(name)];
     if (!data) {
@@ -20,6 +25,7 @@ Va Runtime::crt_data(std::string_view name) {
         // value is the guest address of the complete command line.
         if (name == "_acmdln") memory_.write(data,command_a_);
         if (name == "_wcmdln") memory_.write(data,command_w_);
+        if (name == "_HUGE") memory_.write(data,std::numeric_limits<double>::infinity());
         if (name == "_iob") {
             for (unsigned i=0; i<3; ++i) {
                 memory_.write<unsigned>(data+48*i+24,i == 0 ? 1 : 2);
@@ -59,6 +65,13 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         auto at = c.wide(c.arg(0)).find(c.wide(c.arg(1)));
         return at == std::u16string::npos ? 0 : c.arg(0)+2*at;
     }
+    if (name == "_Thrd_id") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
+    if (name == "_Thrd_hardware_concurrency") return 8; // Same virtual CPUs as GetSystemInfo.
+    if (name == "_Thrd_yield") { std::this_thread::yield(); return 0; }
+    if (name == "_Query_perf_frequency") return 1'000'000'000;
+    if (name == "_Query_perf_counter")
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
     if (name == "__set_app_type") { app_type_ = static_cast<unsigned>(c.arg(0)); return 0; }
     if (name == "__setusermatherr") { math_error_ = c.arg(0); return 0; }
     if (name == "_initterm" || name == "_initterm_e") {
@@ -141,6 +154,8 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         if (name == "fputc") return static_cast<unsigned>(std::fputc(static_cast<unsigned char>(c.arg(0)),file));
         return static_cast<unsigned>(std::fputs(c.narrow(c.arg(0),1<<24).c_str(),file));
     }
+    if (!name.empty() && (name.front()=='_' || (name.front()>='a' && name.front()<='z')))
+        return crt::math(name,c,t);
     return std::nullopt;
 }
 

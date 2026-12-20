@@ -46,6 +46,7 @@ EXPECTED = {
     "release_thread": b"worker released DLL, status and detach sequence OK\n",
     "delay": b"guest delay load and missing optional DLL OK\n",
     "exit_table": b"DLL-owned exit table OK\n",
+    "crt_versions": b"versioned CRT and scalar XMM math OK\n",
     "crt_cmdline": b"CRT command line data exports OK\n",
     "system_exports": b"system module exports and ordinals OK\n",
     "modules": b"DLL 108/73; callbacks 2; Win64 OK\n",
