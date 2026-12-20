@@ -364,10 +364,11 @@ struct FileApi::Impl {
         const auto key_arg = create ? 5u : 2u;
         auto key = r.arg(key_arg) ? r.path(key_arg) : std::u16string{};
         if ((!create && key.empty()) || key.size() >= 260) throw FileError(87, "invalid mapping name");
-        if (key.starts_with(u"Local\\")) key.erase(0,6);
-        const auto name_start = key.starts_with(u"Global\\") ? 7u : 0u;
+        const bool local = key.starts_with(u"Local\\");
+        const auto name_start = local ? 6u : key.starts_with(u"Global\\") ? 7u : 0u;
         if (key.find(u'\\',name_start) != key.npos || (r.arg(key_arg) && key.size() == name_start))
             throw FileError(123,"invalid mapping namespace");
+        if (local) key.erase(0,6);
         if (create && r.arg(1)) {
             const auto attributes = r.arg(1);
             if (r.call.memory.read<Dword>(attributes) < 24) throw FileError(87,"security attributes");

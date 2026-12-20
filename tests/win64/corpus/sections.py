@@ -20,7 +20,7 @@ for engine in ("interp", "jit"):
         run = subprocess.run([runner, "--engine", engine, "--stats", "--prefix", drive, fixture],
                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         ms = 1000 * (time.perf_counter() - start)
-        if run.returncode or run.stdout.replace(b"\r\n", b"\n") != b"disk=12345678 named=55667788 child=37 code=42,91,7\n":
+        if run.returncode or run.stdout.replace(b"\r\n", b"\n") != b"disk=12345678 named=55667788 child=37 code=42,91,7 count=40000\n":
             raise SystemExit(f"{engine} exit={run.returncode}, stdout={run.stdout!r} stderr={run.stderr[-480:]!r}")
         stats = json.loads(run.stderr)
         if stats["exit_code"] or stats["fallback"] or stats["exceptions"]:

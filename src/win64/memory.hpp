@@ -33,12 +33,27 @@ struct MemoryRegion {
     unsigned allocation_rights{};
 };
 
+// A shared-memory transaction domain. Equivalent native aliases in different
+// processes expose the same key. An unchanged even stamp permits a read
+// without entering the kernel. Writers hold the lock over their entire RMW.
+class MemoryFence {
+public:
+    using Key = std::array<Va,2>;
+    virtual ~MemoryFence() = default;
+    virtual Key key() const noexcept = 0;
+    virtual Va stamp() const noexcept = 0;
+    virtual void lock() = 0;
+    virtual void unlock() noexcept = 0;
+};
+
 // A native backing retained by a guest mapping. The guest sees only its own
 // virtual address and page permissions. Aliases share a revision counter.
 class MemoryView {
 public:
     virtual ~MemoryView() = default;
     virtual std::span<std::byte> bytes() const noexcept = 0;
+    virtual MemoryFence& fence() const noexcept = 0;
+    virtual bool copy_on_write() const noexcept = 0;
     virtual Va revision() const noexcept = 0;
     virtual void changed() noexcept = 0;
     virtual void flush(std::size_t offset, std::size_t length) = 0;

@@ -1,6 +1,8 @@
 #include "compat.h"
 #include "exceptions.h"
 
+API void Sleep(DWORD);
+
 typedef HANDLE (*CreateMapping)(HANDLE,void*,DWORD,DWORD,DWORD,const WCHAR*);
 typedef HANDLE (*OpenMapping)(DWORD,BOOL,const WCHAR*);
 typedef void* (*MapAt)(HANDLE,DWORD,DWORD,DWORD,size_t,void*);
@@ -43,6 +45,18 @@ static int disk_test(FlushView flush) {
     return 0;
 }
 
+// Both guest processes race real LOCK INC operations on the same backing
+// page. Exchange the readiness flags independently before starting the count.
+static int contend(BYTE* page, unsigned side) {
+    volatile LONG* state = (volatile LONG*)(page+8200);
+    InterlockedExchange(&state[side],1);
+    unsigned attempts = 0;
+    while (!state[1-side] && ++attempts < 5000) Sleep(1);
+    if (!state[1-side]) return 0;
+    for (unsigned i = 0; i < 20000; ++i) InterlockedIncrement(&state[2]);
+    return 1;
+}
+
 static int child(OpenMapping open, FlushCode publish) {
     HANDLE map = open(6,FALSE,name);
     if (!map) return 61;
@@ -51,6 +65,7 @@ static int child(OpenMapping open, FlushCode publish) {
         rw[0] != 0xb8 || rw[1] != 42 || rw[5] != 0xc3) return 62;
     *(DWORD*)(rw+8192) = 0x55667788;
     rw[1] = 91;
+    if (!contend(rw,1)) return 64;
     if (!publish(GetCurrentProcess(),rw,6) || !UnmapViewOfFile(rw)) return 63;
     return 37;
 }
@@ -94,10 +109,15 @@ int main(void) {
     static struct { HANDLE process, thread; DWORD pid, tid; } pi;
     static WCHAR args[] = L"worker.exe child";
     if (!launch(L"C:\\worker.exe",args,NULL,NULL,FALSE,0x08000000,NULL,NULL,&startup,&pi)) return 31;
+    if (!contend(rw,0)) return 51;
     if (WaitForSingleObject(pi.process,15000) != 0) return 32;
     DWORD code;
     if (!status(pi.process,&code) || !CloseHandle(pi.thread) || !CloseHandle(pi.process)) return 33;
     if (code != 37) return code ? (int)code : 34;
+    if (*(DWORD*)(rw+8208) != 40000) {
+        printf("lost updates, count=%lu\n",*(DWORD*)(rw+8208));
+        return 52;
+    }
     if (*(DWORD*)(rw+8192) != 0x55667788 || !hot(rx,91)) return 35;
     // Replace the writer's VA, leaving the hot RX alias in place. Publishing
     // through the RW address must also retire cached translations on RX.
@@ -108,6 +128,6 @@ int main(void) {
     if (!publish(GetCurrentProcess(),rw,6) || !hot(rx,7)) return 39;
     if (!UnmapViewOfFile(rw) || !UnmapViewOfFile(rx) ||
         open(4,FALSE,name) || GetLastError() != 2) return 36;
-    printf("disk=12345678 named=55667788 child=37 code=42,91,7\n");
+    printf("disk=12345678 named=55667788 child=37 code=42,91,7 count=40000\n");
     return 0;
 }

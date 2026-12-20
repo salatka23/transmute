@@ -5,7 +5,10 @@
 #include <spawn.h>
 #include <sys/wait.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <latch>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -199,6 +202,157 @@ void coherent_views(Process& p, const fs::path& prefix) {
     check(p("DeleteFileW", {path}), "delete after last section close");
 }
 
+void cow_subpages(Process& p) {
+    auto& m = p.memory;
+    const auto section = p("CreateFileMappingW", {invalid,0,4,0,65536,0});
+    const auto a = p("MapViewOfFile", {section,2,0,0,0});
+    const auto b = p("MapViewOfFile", {section,1,0,0,0});
+    check(a && b && p("CloseHandle", {section}), "COW aliases");
+    m.write(a + 4072, 0x11223344u);
+    m.write(b + 4, 17u);
+    m.write(a + 4072, 0x01020304u);
+    m.write(a + 4096, 0x98765432u);
+    check(m.read<unsigned>(b + 4072) == 0x11223344 && !m.read<unsigned>(a + 4) &&
+          m.read<unsigned>(b + 4096) == 0x98765432, "COW detached an adjacent 4 KiB page");
+    m.protect(b + 8192,4096,Read | Write | Guard);
+    bool called{};
+    try {
+        m.atomic_update(b + 8190,8,[&](Va) { called = true; return Va{3}; });
+        throw std::runtime_error("COW cross-page guard did not fault");
+    } catch (const MemoryFault& fault) {
+        check(fault.guard && fault.address == b + 8192 && !called, "COW guard touched transform");
+    }
+    m.write(a + 8190, Va{0x1122334455667788});
+    check(m.read<Va>(b + 8190) == 0x1122334455667788, "faulting operation detached COW page");
+    m.atomic_update(b + 8190,8,[](Va v) { return v + 3; });
+    check(m.read<Va>(b + 8190) == 0x112233445566778b && m.read<Va>(a + 8190) == 0x1122334455667788,
+          "COW atomic update leaked");
+    check(p("UnmapViewOfFile",{a}) && p("UnmapViewOfFile",{b}), "COW cleanup");
+}
+
+void mapped_timing(Memory& memory, Va mapped) {
+    constexpr Va private_address = 0x300000;
+    memory.map(private_address, page_size, Read | Write);
+    constexpr unsigned repeats = 3000;
+    auto measure = [&](Va address, bool rmw) {
+        memory.write(address,Va{7});
+        const auto start = std::chrono::steady_clock::now();
+        Va sum{};
+        for (unsigned i = 0; i < repeats; ++i) {
+            if (rmw) sum += memory.atomic_update(address,8,[](Va v) { return v+1; });
+            else sum += memory.read<Va>(address);
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        check(sum == repeats * 7 + (rmw ? repeats * (repeats-1) / 2 : 0), "mapped timing checksum");
+        return std::chrono::duration<double,std::nano>(elapsed).count() / repeats;
+    };
+    for (bool rmw : {false,true}) {
+        std::array<double,7> local{}, shared{}, ratio{};
+        for (unsigned sample = 0; sample < ratio.size(); ++sample) {
+            if (sample % 2) shared[sample] = measure(mapped,rmw);
+            local[sample] = measure(private_address,rmw);
+            if (!(sample % 2)) shared[sample] = measure(mapped,rmw);
+            ratio[sample] = shared[sample] / local[sample];
+        }
+        std::sort(local.begin(),local.end());
+        std::sort(shared.begin(),shared.end());
+        std::sort(ratio.begin(),ratio.end());
+        std::printf("section_%s_ns private=%.1f shared=%.1f ratio=%.2f range=%.2f..%.2f\n",
+                    rmw ? "atomic" : "read", local[3],shared[3],ratio[3],ratio.front(),ratio.back());
+    }
+    memory.unmap(private_address,page_size);
+}
+
+void crashed_writer(const fs::path& prefix) {
+    Process p(prefix);
+    p.string(path2, u"Local\\transaction");
+    const auto section = p("OpenFileMappingW",{2,0,path2});
+    const auto at = p("MapViewOfFile",{section,2,0,0,0});
+    check(at && p("CloseHandle",{section}),"attach to named section");
+    p.memory.atomic_update(at,8,[](Va old) -> Va {
+        // Simulate process death while owning the shared transaction lock.
+        // No stack unwinding or C++ destructors can help the surviving reader.
+        std::_Exit(old == 88776655 ? 17 : 18);
+    });
+}
+
+void mapped_transactions(Process& p, const fs::path& prefix, char* executable) {
+    using Pair = Memory::Pair;
+    for (bool disk : {false,true}) {
+        Process q(prefix);
+        for (auto* process : {&p,&q}) {
+            process->string(path, u"atomic.bin");
+            process->string(path2, u"Local\\transaction");
+        }
+        const auto f = disk ? p("CreateFileW",{path,rw,7,0,2,0,0}) : invalid;
+        const auto first = p("CreateFileMappingW",{f,0,4,0,65536,disk ? 0 : path2});
+        const auto g = disk ? q("CreateFileW",{path,rw,7,0,3,0,0}) : invalid;
+        const auto second = disk ? q("CreateFileMappingW",{g,0,4,0,0,0}) : q("OpenFileMappingW",{2,0,path2});
+        const auto a = p("MapViewOfFile",{first,2,0,0,0});
+        const auto b = q("MapViewOfFile",{second,2,0,0,0});
+        check(first && second && a && b, "transaction setup");
+        if (disk) check(p("CloseHandle",{f}) && q("CloseHandle",{g}),"close mapping file handles");
+        if (!disk) {
+            p.memory.write(a,Va{88776655});
+            pid_t pid{};
+            auto root = prefix.string();
+            char child[] = "--crashed-writer";
+            char* args[]{executable,child,root.data(),nullptr};
+            char* env[]{nullptr};
+            int status{};
+            check(!posix_spawn(&pid,executable,nullptr,nullptr,args,env) &&
+                  waitpid(pid,&status,0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 17,
+                  "abrupt writer did not reach transaction");
+            check(q.memory.read<Va>(b) == 88776655 &&
+                  p.memory.atomic_update(a,8,[](Va old) { return old+1; }) == 88776655 &&
+                  q.memory.read<Va>(b) == 88776656, "stale writer blocked the surviving process");
+            mapped_timing(p.memory,a+64);
+        }
+
+        // Separate VM instances have different C++ mutexes. Force contention
+        // on a split 64-bit increment and on the two-word cmpxchg operation.
+        constexpr unsigned n = 2048;
+        p.memory.write(a+16384,Pair{0,~Va{0}});
+        std::latch ready(2);
+        auto worker = [&](Memory& memory, Va base) {
+            ready.arrive_and_wait();
+            for (unsigned i = 0; i < n; ++i) {
+                memory.atomic_update(base+4093,8,[](Va value) { return value+1; });
+                auto before = memory.read<Pair>(base+16384);
+                for (;;) {
+                    check(before[0] == ~before[1], "torn 128-bit read");
+                    const Pair next{before[0]+1,~(before[0]+1)};
+                    auto prior = memory.compare_exchange_pair(base+16384,16,before,next);
+                    if (prior == before) break;
+                    before = prior;
+                }
+            }
+        };
+        auto other = std::async(std::launch::async,worker,std::ref(q.memory),b);
+        worker(p.memory,a);
+        other.get();
+        check(p.memory.read<Va>(a+4093) == 2*n && q.memory.read<Pair>(b+16384) == Pair{2*n,~Va{2*n}},
+              "atomic mapped update lost or duplicated");
+        q.memory.protect(b+4096,4096,Read);
+        try {
+            q.memory.compare_exchange_pair(b+4093,8,{2*n,0},{9,0});
+            throw std::runtime_error("protected mapped exchange permitted");
+        } catch (const MemoryFault& fault) {
+            check(fault.address == b+4096 && fault.access == Write && p.memory.read<Va>(a+4093) == 2*n,
+                  "faulting transaction committed partial bytes");
+        }
+        check(p("CloseHandle",{first}) && q("CloseHandle",{second}) &&
+              p("UnmapViewOfFile",{a}) && q("UnmapViewOfFile",{b}), "transaction cleanup");
+        if (disk) {
+            std::ifstream input(prefix/"atomic.bin",std::ios::binary);
+            Pair known{};
+            input.seekg(16384).read(reinterpret_cast<char*>(known.data()),sizeof known);
+            check(input && known == Pair{2*n,~Va{2*n}}, "native readback of shared disk counter");
+            check(p("DeleteFileW",{path}), "delete counter backing");
+        }
+    }
+}
+
 void lock_child(const fs::path& prefix) {
     Process p(prefix);
     p.string(path, "locks.bin");
@@ -329,6 +483,45 @@ void hostile_locks(const fs::path& scratch) {
           std::distance(fs::directory_iterator(outside),fs::directory_iterator{}) == 1, "lock escaped prefix");
 }
 
+void hostile_views(const fs::path& scratch) {
+    {
+        Process p(scratch / "section-domain");
+        p.string(path2,u"Local\\Global\\nested");
+        check(!p("CreateFileMappingW",{invalid,0,4,0,4096,path2}) && p.last == 123,
+              "nested section namespace escaped Local");
+        p.string(path2,u"Global\\same");
+        const auto global = p("CreateFileMappingW",{invalid,0,4,0,4096,path2});
+        p.string(path2,u"Local\\same");
+        const auto local = p("CreateFileMappingW",{invalid,0,4,0,4096,path2});
+        check(global && local && !p.last, "Local and Global namespaces collided");
+        p.string(path2,u"same");
+        const auto alias = p("OpenFileMappingW",{4,0,path2});
+        check(alias && p("CloseHandle",{local}) && p("CloseHandle",{global}), "default local namespace alias");
+        Process other(scratch / "other-section-domain");
+        other.string(path2,u"same");
+        check(!other("OpenFileMappingW",{4,0,path2}) && other.last == 2 && p("CloseHandle",{alias}),
+              "named section crossed prefix boundary");
+    }
+    const auto sentinel = scratch / "separate" / "owned";
+    for (unsigned scenario = 0; scenario < 6; ++scenario) {
+        const auto root = scratch / ("section-prefix-" + std::to_string(scenario));
+        Process p(root);
+        const auto meta = root / ".transmute";
+        fs::create_directory(meta);
+        const auto target = meta / (scenario % 2 ? "section-access" : "section-lock");
+        if (scenario < 2) fs::create_symlink(sentinel,target);
+        else if (scenario < 4) fs::create_hard_link(sentinel,target);
+        else {
+            std::ofstream(target) << "unexpected private file";
+            fs::permissions(target,fs::perms::owner_read | fs::perms::owner_write);
+        }
+        check(!p("CreateFileMappingW",{invalid,0,4,0,4096,0}) && p.last == (scenario < 4 ? 5 : 13),
+              "accepted forged section metadata");
+    }
+    std::string contents;
+    check((std::ifstream(sentinel) >> contents) && contents == "original", "metadata wrote outside prefix");
+}
+
 void blocked_ports(Process& p) {
     auto& m = p.memory;
     for (bool shutdown : {false,true}) {
@@ -401,6 +594,10 @@ void time_and_paths(Process& p) {
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 3 && std::string_view(argv[1]) == "--crashed-writer") {
+        crashed_writer(argv[2]);
+        return 2;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--lock-child") {
         lock_child(argv[2]);
         return 0;
@@ -420,6 +617,9 @@ int main(int argc, char** argv) try {
     time_and_paths(p);
     byte_locks(p, root, argv[0]);
     hostile_locks(scratch.path);
+    cow_subpages(p);
+    mapped_transactions(p,root,argv[0]);
+    hostile_views(scratch.path);
     blocked_ports(p);
     std::printf("file_api_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());

@@ -11,6 +11,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -57,19 +59,29 @@ struct stat checked_file(int fd, int directory) {
     struct stat value{}, root{};
     if (fd < 0 || fstat(fd, &value) || fstat(directory, &root)) fail("section metadata");
     if (!S_ISREG(value.st_mode) || value.st_nlink != 1 || value.st_dev != root.st_dev ||
-        value.st_uid != geteuid()) throw FileError(5, "invalid section metadata");
+        value.st_uid != geteuid() || (value.st_mode & 0077)) throw FileError(5, "invalid section metadata");
     return value;
 }
 
-void lock(int fd, int operation) {
-    while (flock(fd, operation)) if (errno != EINTR) fail("lock guest section");
+bool try_lock(int fd, int operation) {
+    for (;;) {
+        if (!flock(fd,operation | LOCK_NB)) return true;
+        if (errno == EWOULDBLOCK) return false;
+        if (errno != EINTR) fail("lock guest section");
+    }
 }
 
-bool exclusive(int fd) {
-    for (;;) {
-        if (!flock(fd, LOCK_EX | LOCK_NB)) return true;
-        if (errno == EWOULDBLOCK) return false;
-        if (errno != EINTR) fail("probe section lifetime");
+bool exclusive(int fd) { return try_lock(fd,LOCK_EX); }
+
+void lock_section(int fd, int operation) {
+    if (try_lock(fd,operation)) return;
+    // A forged metadata file with an unrelated advisory lock must not
+    // hang the host. Normal contention lasts for one guest memory access.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (unsigned attempt = 0; !try_lock(fd,operation); ++attempt) {
+        if (attempt < 8) continue;
+        if (std::chrono::steady_clock::now() > until) throw FileError(33,"section access timeout");
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
     }
 }
 
@@ -79,8 +91,8 @@ struct DirectoryLock {
     Fd fd;
     explicit DirectoryLock(int directory)
         : fd(openat(directory, "section-lock", safe_open | O_CREAT, 0600)) {
-        checked_file(fd.value, directory);
-        lock(fd.value, LOCK_EX);
+        if (checked_file(fd.value,directory).st_size) throw FileError(13,"invalid section lock metadata");
+        lock_section(fd.value, LOCK_EX);
     }
 };
 
@@ -95,16 +107,70 @@ std::string leaf_name(std::u16string_view name) {
     return path;
 }
 
-void* map_pages(int fd, Va offset, Va size, bool writable, bool copy) {
+void* map_pages(int fd, Va offset, Va size, bool writable) {
     const auto access = PROT_READ | (writable ? PROT_WRITE : 0);
-    auto* bytes = mmap(nullptr,size,access,copy ? MAP_PRIVATE : MAP_SHARED,fd,static_cast<off_t>(offset));
+    auto* bytes = mmap(nullptr,size,access,MAP_SHARED,fd,static_cast<off_t>(offset));
     if (bytes == MAP_FAILED) fail("map Windows section");
     return bytes;
 }
 
+// Coordinate different mappings of the same disk file as well as named and
+// anonymous pagefile sections. Each section opens its own descriptor. flock
+// releases it even when the previous runner died mid-transaction. The shared
+// sequence gives ordinary uncontended reads a syscall-free path.
+struct AccessGate final : MemoryFence {
+    static constexpr Va signature = 0x31564d4741544554ull;
+    struct State { Va signature, sequence; };
+    Fd fd;
+    Key identity{};
+    State* shared{};
+    std::mutex local;
+
+    ~AccessGate() override {
+        if (shared) munmap(shared, sizeof(State));
+    }
+
+    void open(int directory) {
+        fd.value = openat(directory,"section-access",safe_open | O_CREAT,0600);
+        const auto info = checked_file(fd.value,directory);
+        identity = {static_cast<Va>(info.st_dev),static_cast<Va>(info.st_ino)};
+        lock_section(fd.value,LOCK_EX);
+        const auto current = checked_file(fd.value,directory);
+        if (!current.st_size) {
+            const State initial{signature,0};
+            if (pwrite(fd.value,&initial,sizeof initial,0) != sizeof initial) fail("initialize section access");
+        } else if (current.st_size != sizeof(State)) throw FileError(13,"invalid section access metadata");
+        shared = static_cast<State*>(map_pages(fd.value,0,sizeof(State),true));
+        if (shared->signature != signature) throw FileError(13,"invalid section access signature");
+        if (flock(fd.value,LOCK_UN)) fail("release section access metadata");
+    }
+
+    Key key() const noexcept override { return identity; }
+
+    Va stamp() const noexcept override {
+        return std::atomic_ref<Va>(shared->sequence).load(std::memory_order_acquire);
+    }
+
+    void lock() override {
+        std::unique_lock lock(local);
+        lock_section(fd.value,LOCK_EX);
+        // An odd value can remain after an abrupt process exit. The held
+        // exclusive lease proves that no active writer owns it any longer.
+        std::atomic_ref<Va>(shared->sequence).fetch_or(1,std::memory_order_acq_rel);
+        lock.release();
+    }
+
+    void unlock() noexcept override {
+        std::atomic_ref<Va>(shared->sequence).fetch_add(1,std::memory_order_release);
+        while (flock(fd.value,LOCK_UN) && errno == EINTR) {}
+        local.unlock();
+    }
+};
+
 } // namespace
 
 struct FileSection::Impl {
+    AccessGate gate;
     Va size{};
     unsigned protection{};
     std::shared_ptr<File> file;
@@ -143,6 +209,8 @@ struct FileSection::View final : MemoryView {
         if (!mapped.empty()) munmap(mapped.data(),mapped.size());
     }
     std::span<std::byte> bytes() const noexcept override { return mapped; }
+    MemoryFence& fence() const noexcept override { return owner->impl_->gate; }
+    bool copy_on_write() const noexcept override { return private_copy; }
     Va revision() const noexcept override {
         return owner->impl_->version().load(std::memory_order_acquire);
     }
@@ -171,6 +239,8 @@ FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va 
         throw FileError(50, "executable disk sections unavailable");
     auto section = Ptr(new FileSection);
     auto& p = *section->impl_;
+    Fd directory(files.state_directory());
+    p.gate.open(directory.value);
     p.storage.value = files.section_descriptor(*file,protection == 4,size);
     if (size > maximum) throw FileError(8, "section too large");
     p.file = std::move(file);
@@ -182,12 +252,17 @@ FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va 
 FileSection::Ptr FileSection::pagefile(Files& files, std::u16string_view name, Va size,
                                        unsigned protection, bool create, bool& existing) {
     if (name.size() >= 260 || (!create && name.empty())) throw FileError(87,"invalid section name");
+    auto valid_protection = [](unsigned value) {
+        return value == 2 || value == 4 || value == 8 || value == 0x20 || value == 0x40 || value == 0x80;
+    };
+    if (create && !valid_protection(protection)) throw FileError(87,"invalid section protection");
     if (size > maximum) throw FileError(8,"section too large");
     auto section = Ptr(new FileSection);
     auto& p = *section->impl_;
     p.directory.value = files.state_directory();
     const auto dir = p.directory.value;
     DirectoryLock guard(dir);
+    p.gate.open(dir);
     const auto leaf = leaf_name(name);
     existing = false;
     auto& fd = p.storage.value;
@@ -198,7 +273,8 @@ FileSection::Ptr FileSection::pagefile(Files& files, std::u16string_view name, V
             const auto st = checked_file(fd,dir);
             Header info{};
             if (pread(fd,&info,sizeof info,0) != sizeof info || info.signature != magic ||
-                !info.size || info.size > maximum || st.st_size != static_cast<off_t>(data_offset+round_pages(info.size)) ||
+                !info.size || info.size > maximum || !valid_protection(info.protection) ||
+                st.st_size != static_cast<off_t>(data_offset+round_pages(info.size)) ||
                 info.units != name.size() || !std::equal(name.begin(),name.end(),info.name))
                 throw FileError(13,"invalid or colliding guest section");
             if (exclusive(fd)) {
@@ -207,7 +283,7 @@ FileSection::Ptr FileSection::pagefile(Files& files, std::u16string_view name, V
                 close(fd);
                 fd = -1;
             } else {
-                lock(fd,LOCK_SH);
+                lock_section(fd,LOCK_SH);
                 p.size = info.size;
                 p.protection = info.protection;
                 existing = true;
@@ -222,8 +298,8 @@ FileSection::Ptr FileSection::pagefile(Files& files, std::u16string_view name, V
         try {
             checked_file(fd,dir);
             if (ftruncate(fd,static_cast<off_t>(data_offset+round_pages(size)))) fail("size guest section");
-            lock(fd,LOCK_SH);
-            p.header = static_cast<Header*>(map_pages(fd,0,data_offset,true,false));
+            lock_section(fd,LOCK_SH);
+            p.header = static_cast<Header*>(map_pages(fd,0,data_offset,true));
             Header info{magic,size,0,protection,static_cast<unsigned>(name.size()),{}};
             std::copy(name.begin(),name.end(),info.name);
             std::memcpy(p.header,&info,sizeof info);
@@ -235,7 +311,7 @@ FileSection::Ptr FileSection::pagefile(Files& files, std::u16string_view name, V
         }
         if (name.empty() && unlinkat(dir,leaf.c_str(),0)) fail("unlink anonymous section");
     } else {
-        p.header = static_cast<Header*>(map_pages(fd,0,data_offset,true,false));
+        p.header = static_cast<Header*>(map_pages(fd,0,data_offset,true));
     }
     if (!name.empty()) p.leaf = leaf;
     return section;
@@ -249,7 +325,9 @@ std::shared_ptr<MemoryView> FileSection::view(Va offset, Va length, unsigned rig
     view->private_copy = copy;
     const auto bytes = round_pages(length);
     const auto pos = (impl_->file ? 0 : data_offset) + offset;
-    auto* address = map_pages(impl_->storage.value,pos,bytes,rights & Write,copy);
+    // Darwin MAP_PRIVATE would detach an entire 16 KiB host page. Memory
+    // implements FILE_MAP_COPY with sparse private 4 KiB guest pages instead.
+    auto* address = map_pages(impl_->storage.value,pos,bytes,!copy && (rights & Write));
     view->mapped = {static_cast<std::byte*>(address), static_cast<std::size_t>(bytes)};
     return view;
 }

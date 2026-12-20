@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdio>
@@ -60,6 +61,7 @@ struct Backing {
         if (view) {
             bytes = view->bytes().data();
             revision = view->revision();
+            if (view->copy_on_write()) copies = std::make_unique<PrivatePages>();
             return;
         }
         void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -67,6 +69,48 @@ struct Backing {
         bytes = static_cast<std::byte*>(p);
     }
     ~Backing() { if (!view) munmap(bytes, size); }
+
+    // The guest COW unit is exactly 4 KiB, even if the native backing uses
+    // 16 KiB pages. Read through the original mapping until the first write.
+    using PrivatePages = std::map<Va,std::array<std::byte,page_size>>;
+    std::unique_ptr<PrivatePages> copies;
+
+    void read_view(std::byte* ptr, void* dst, std::size_t n, bool locked) {
+        if (copies) {
+            const auto offset = static_cast<Va>(ptr - bytes);
+            if (auto it = copies->find(offset / page_size); it != copies->end()) {
+                std::memcpy(dst, it->second.data() + (offset & page_mask), n);
+                return;
+            }
+        }
+        if (locked) {
+            std::memcpy(dst, ptr, n);
+            return;
+        }
+        auto& fence = view->fence();
+        const auto before = fence.stamp();
+        if (!(before & 1)) {
+            std::memcpy(dst, ptr, n);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (before == fence.stamp()) return;
+        }
+        // A writer raced the snapshot. Repeat the copy under its lease.
+        std::lock_guard lock(fence);
+        std::memcpy(dst, ptr, n);
+    }
+
+    void write_view(std::byte* ptr, const void* src, std::size_t n, bool locked) {
+        std::unique_lock guard(view->fence(), std::defer_lock);
+        if (!locked) guard.lock();
+        if (copies) {
+            const auto offset = static_cast<Va>(ptr - bytes);
+            auto [it, first] = copies->try_emplace(offset / page_size);
+            if (first) std::memcpy(it->second.data(), bytes + (offset & ~page_mask), page_size);
+            ptr = it->second.data() + (offset & page_mask);
+        }
+        std::memcpy(ptr, src, n);
+        view->changed();
+    }
 
     Page& page(Va address) {
         // Leave large reservations demand-zero until their first use.
@@ -135,21 +179,53 @@ struct Memory::Impl {
         visit(address, size, access, action);
     }
 
-    void load(Va address, void* dst, std::size_t size, unsigned access) {
+    struct Transaction {
+        std::unique_lock<MemoryFence> first, second;
+    };
+
+    // An x64 RMW can touch two different views. Validate all subpages before
+    // any side effect and take distinct domain leases in native identity order.
+    Transaction transaction(Va address, std::size_t size, unsigned access) {
+        MemoryFence *a{}, *b{};
+        visit(address,size,access,[&](Page&,std::byte*,std::size_t,Backing& store) {
+            if (!store.view) return;
+            auto* fence = &store.view->fence();
+            if (!a) a = fence;
+            else if (a->key() != fence->key()) b = fence;
+        });
+        Transaction held;
+        if (b && b->key() < a->key()) std::swap(a,b);
+        if (a) held.first = std::unique_lock(*a);
+        if (b) held.second = std::unique_lock(*b);
+        return held;
+    }
+
+    void load(Va address, void* dst, std::size_t size, unsigned access, bool locked = false) {
+        if (!locked && size <= 16 && size > page_size - (address & page_mask)) {
+            auto held = transaction(address,size,access);
+            load(address,dst,size,access,true);
+            return;
+        }
         auto* out = static_cast<std::byte*>(dst);
-        transfer(address, size, access, [&](Page&, std::byte* bytes, std::size_t n) {
-            std::memcpy(out, bytes, n);
+        transfer(address, size, access, [&](Page&, std::byte* bytes, std::size_t n, Backing& store) {
+            if (store.view) store.read_view(bytes, out, n, locked);
+            else std::memcpy(out, bytes, n);
             out += n;
         });
     }
 
-    void store(Va address, const void* src, std::size_t size) {
+    void store(Va address, const void* src, std::size_t size, bool locked = false) {
+        if (!locked && size <= 16 && size > page_size - (address & page_mask)) {
+            auto held = transaction(address,size,Write);
+            store(address,src,size,true);
+            return;
+        }
         auto* in = static_cast<const std::byte*>(src);
         transfer(address, size, Write, [&](Page& page, std::byte* bytes, std::size_t n, Backing& store) {
-            std::memcpy(bytes, in, n);
+            if (store.view) store.write_view(bytes, in, n, locked);
+            else std::memcpy(bytes, in, n);
             in += n;
             page.generation = ++epoch;
-            if (store.view) store.view->changed();
         });
     }
 };
@@ -369,23 +445,23 @@ std::uint64_t Memory::atomic_update(Va address, std::size_t bytes,
     if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)
         throw std::invalid_argument("invalid atomic width");
     std::lock_guard lock(impl_->mutex);
-    impl_->validate(address, bytes, Write);
+    auto held = impl_->transaction(address, bytes, Write);
     std::uint64_t old{};
-    impl_->load(address, &old, bytes, Read);
+    impl_->load(address, &old, bytes, Read, true);
     const auto value = transform(old);
-    impl_->store(address, &value, bytes);
+    impl_->store(address, &value, bytes, true);
     return old;
 }
 
 Memory::Pair Memory::compare_exchange_pair(Va address, unsigned bytes, Pair expected, Pair replacement) {
     if (bytes != 8 && bytes != 16) throw std::invalid_argument("invalid compare-exchange width");
     std::lock_guard lock(impl_->mutex);
-    impl_->validate(address,bytes,Write);
+    auto held = impl_->transaction(address,bytes,Write);
     Pair observed{};
-    impl_->load(address,observed.data(),bytes,Read);
+    impl_->load(address,observed.data(),bytes,Read,true);
     if (bytes == 8) expected[1] = 0;
     const auto& value = observed == expected ? replacement : observed;
-    impl_->store(address,value.data(),bytes);
+    impl_->store(address,value.data(),bytes,true);
     return observed;
 }
 
