@@ -245,6 +245,7 @@ private:
         }
         case 0xc2: return set(Op::Ret, {}, imm(16));
         case 0xc3: return set(Op::Ret);
+        case 0xc4: case 0xc5: return vex(b);
         case 0xc6: case 0xc7: {
             const auto m = modrm(bw);
             if (m.group) fail();
@@ -289,6 +290,182 @@ private:
         }
     }
 
+    void vex(Byte escape) {
+        if (d_.lock || d_.rep || short_ || rex_) fail("invalid VEX prefix");
+        const auto first = byte();
+        const bool three = escape == 0xc4;
+        const auto last = three ? byte() : first;
+        d_.vex = true;
+        d_.vvvv = (~last >> 3) & 15;
+        d_.vector_bits = last & 4 ? 256 : 128;
+        d_.simd_map = three ? first & 31 : 1;
+        if (d_.simd_map < 1 || d_.simd_map > 3) fail("unsupported VEX map");
+        rex_ = 0x40 | ((~first >> 5) & (three ? 7 : 4)) | (three && (last & 128) ? 8 : 0);
+        short_ = (last & 3) == 1;
+        if (last & 2) d_.rep = (last & 1) ? 0xf2 : 0xf3;
+        simd(byte());
+    }
+
+    void simd(Byte b) {
+        const auto map = d_.simd_map;
+        const Byte prefix = d_.rep ? d_.rep : short_ ? 0x66 : 0;
+        const bool single = prefix == 0xf3, twice = prefix == 0xf2, packed = prefix == 0x66;
+        const auto scalar = single || twice;
+        const unsigned fpbits = twice || packed ? 64 : 32;
+        d_.variant = (unsigned(prefix) << 8) | b;
+        d_.rex_w = rex_ & 8;
+        const unsigned vl = d_.vector_bits, integer = d_.rex_w ? 64 : 32;
+        if (map == 1 && b == 0x77 && d_.vex && !prefix) return set(Op::Simd);
+        bool to_rm = false, immediate = false, group = false;
+        bool reg_gpr = false, rm_gpr = false, memory_only = false, register_only = false;
+        unsigned reg_bits = vl, rm_bits = vl, memory_bits = 0;
+        if (map == 1) {
+            switch (b) {
+            case 0x10: case 0x11:
+                if (scalar) reg_bits = rm_bits = fpbits;
+                to_rm = b == 0x11;
+                break;
+            case 0x12: case 0x13: case 0x16: case 0x17:
+                if (scalar && ((b & 1) || (twice && b != 0x12))) fail();
+                if (!scalar || (twice && vl == 128)) memory_bits = 64;
+                to_rm = b & 1;
+                memory_only = to_rm || packed;
+                break;
+            case 0x14: case 0x15: case 0x28: case 0x29: case 0x2b:
+            case 0x54: case 0x55: case 0x56: case 0x57: case 0xc6:
+                if (scalar) fail();
+                to_rm = b == 0x29 || b == 0x2b;
+                memory_only = b == 0x2b;
+                immediate = b == 0xc6;
+                break;
+            case 0x2a:
+                if (!scalar) fail();
+                rm_gpr = true;
+                rm_bits = integer;
+                break;
+            case 0x2c: case 0x2d:
+                if (!scalar) fail();
+                reg_gpr = true;
+                reg_bits = integer;
+                rm_bits = fpbits;
+                break;
+            case 0x2e: case 0x2f:
+                if (scalar) fail();
+                reg_bits = rm_bits = fpbits;
+                break;
+            case 0x50: case 0xd7:
+                if (scalar || (b == 0xd7 && !packed)) fail();
+                reg_gpr = register_only = true;
+                reg_bits = 32;
+                break;
+            case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0xc2:
+                if (scalar) reg_bits = rm_bits = fpbits;
+                immediate = b == 0xc2;
+                break;
+            case 0x5a:
+                if (scalar) {
+                    reg_bits = 96 - fpbits;
+                    rm_bits = fpbits;
+                } else if (packed) reg_bits = vl / 2;
+                else rm_bits = vl / 2;
+                break;
+            case 0x5b: if (twice) fail(); break;
+            case 0x6e: case 0x7e:
+                if (b == 0x7e && single) { rm_bits = 64; break; }
+                if (!packed) fail();
+                rm_bits = integer;
+                rm_gpr = true;
+                to_rm = b == 0x7e;
+                break;
+            case 0x6f: case 0x7f:
+                if (!packed && !single) fail();
+                to_rm = b == 0x7f;
+                break;
+            case 0x70:
+                if (!prefix) fail();
+                immediate = true;
+                break;
+            case 0x71: case 0x72: case 0x73:
+                if (!packed) fail();
+                immediate = group = register_only = true;
+                break;
+            case 0xc4:
+                if (!packed) fail();
+                rm_gpr = immediate = true;
+                rm_bits = 32;
+                memory_bits = 16;
+                break;
+            case 0xc5:
+                if (!packed) fail();
+                reg_gpr = register_only = immediate = true;
+                reg_bits = 32;
+                break;
+            case 0xd6:
+                if (!packed) fail();
+                rm_bits = 64;
+                to_rm = true;
+                break;
+            case 0xe6:
+                if (!prefix) fail();
+                if (single) rm_bits = vl / 2;
+                else reg_bits = vl / 2;
+                break;
+            case 0xe7:
+                if (!packed) fail();
+                memory_only = to_rm = true;
+                break;
+            case 0xf0:
+                if (!twice) fail();
+                memory_only = true;
+                break;
+            default:
+                if (!packed || !((b >= 0x60 && b <= 0x6d) || (b >= 0x74 && b <= 0x76) ||
+                        (b >= 0xd1 && b <= 0xd5) || (b >= 0xd8 && b <= 0xe5) ||
+                        (b >= 0xe8 && b <= 0xef) || (b >= 0xf1 && b <= 0xf6) ||
+                        (b >= 0xf8 && b <= 0xfe))) fail();
+            }
+        } else if (map == 2 && packed) {
+            if (b == 0 || b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x29 || b == 0x37 ||
+                (b >= 0x38 && b <= 0x40)) {
+                // Both vector operands have the selected vector length.
+            } else if ((b >= 0x20 && b <= 0x25) || (b >= 0x30 && b <= 0x35)) {
+                constexpr unsigned expansion[]{2, 4, 8, 2, 4, 2};
+                rm_bits = vl / expansion[b & 7];
+            } else fail();
+        } else if (map == 3 && packed) {
+            immediate = true;
+            if (b >= 0x14 && b <= 0x17) {
+                to_rm = rm_gpr = true;
+                memory_bits = b == 0x16 ? integer : b == 0x17 ? 32 : 8u << (b - 0x14);
+                rm_bits = std::max(memory_bits, 32u);
+            } else if (b == 0x20 || b == 0x22) {
+                rm_gpr = true;
+                rm_bits = b == 0x20 ? 32 : integer;
+                memory_bits = b == 0x20 ? 8 : integer;
+            } else if (b == 0x0a || b == 0x0b) {
+                rm_bits = b == 0x0a ? 32 : 64;
+            } else if (b != 8 && b != 9 && b != 0x0f) fail();
+        } else fail();
+
+        auto m = modrm(rm_bits, reg_bits);
+        if (!reg_gpr) m.reg.kind = Kind::Xmm;
+        if (m.rm.kind == Kind::Mem) {
+            if (register_only) fail("SIMD instruction requires register");
+            if (memory_bits) m.rm.width = memory_bits;
+        } else {
+            if (memory_only) fail("SIMD instruction requires memory");
+            if (!rm_gpr) m.rm.kind = Kind::Xmm;
+        }
+        if (group) {
+            d_.cc = m.group;
+            if (m.group != 2 && m.group != 6 && !(b != 0x73 && m.group == 4) &&
+                    !(b == 0x73 && (m.group == 3 || m.group == 7))) fail();
+            m.reg = m.rm;
+            if (d_.vex) m.reg.reg = d_.vvvv;
+        }
+        set(Op::Simd, to_rm ? m.rm : m.reg, to_rm ? m.reg : m.rm, immediate ? imm(8) : Operand{});
+    }
+
     void extended(Byte b) {
         const auto w = size();
         if (b >= 0x40 && b <= 0x4f) {
@@ -310,6 +487,9 @@ private:
             fail();
         }
         case 0x31: return set(Op::Rdtsc);
+        case 0x38: case 0x3a:
+            d_.simd_map = b == 0x38 ? 2 : 3;
+            return simd(byte());
         case 0xa2: return set(Op::Cpuid);
         case 0xa3: case 0xab: case 0xb3: case 0xbb: return binary(bitops[(b >> 3) & 3], w);
         case 0xa4: case 0xa5: case 0xac: case 0xad: {
@@ -319,6 +499,13 @@ private:
         case 0xae: {
             const auto m = modrm(w);
             if (m.rm.kind == Kind::Reg && m.group >= 5) return set(Op::Fence);
+            if (m.rm.kind == Kind::Mem && (m.group == 2 || m.group == 3)) {
+                auto o = m.rm;
+                o.width = 32;
+                d_.variant = 0xae;
+                d_.cc = m.group;
+                return m.group == 2 ? set(Op::Simd, {}, o) : set(Op::Simd, o);
+            }
             fail();
         }
         case 0xaf: return binary(Op::Imul, w, true);
@@ -339,7 +526,7 @@ private:
             if (d_.rep == 0xf3) return binary(b & 1 ? Op::Lzcnt : Op::Tzcnt, w, true);
             return binary(b & 1 ? Op::Bsr : Op::Bsf, w, true);
         case 0xc0: case 0xc1: return binary(Op::Xadd, even_byte(b));
-        default: fail();
+        default: return simd(b);
         }
     }
 };

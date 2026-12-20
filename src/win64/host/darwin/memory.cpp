@@ -200,6 +200,28 @@ unsigned Memory::rights(Va address) const {
     return store ? store->page(address).rights : None;
 }
 
+MemoryRegion Memory::region(Va address) const {
+    if (address >= end_of_user_space) throw MemoryFault(address, None);
+    std::lock_guard lock(impl_->mutex);
+    auto& segments = impl_->segments;
+    auto after = segments.upper_bound(address);
+    const auto gap_end = after == segments.end() ? end_of_user_space : after->first;
+    if (after == segments.begin()) return {0, gap_end, 0, None};
+    const auto& [start, segment] = *std::prev(after);
+    if (address >= segment.end) return {segment.end, gap_end, 0, None};
+    auto& store = *segment.storage;
+    auto lo = address & ~page_mask;
+    auto hi = lo + page_size;
+    const auto rights_at = [&](Va page) {
+        const auto& meta = store.pages.get()[(page - store.base) / page_size];
+        return meta.generation ? meta.rights : store.initial.rights;
+    };
+    const auto rights = rights_at(lo);
+    while (lo > start && rights_at(lo - page_size) == rights) lo -= page_size;
+    while (hi < segment.end && rights_at(hi) == rights) hi += page_size;
+    return {lo, hi, store.base, rights};
+}
+
 void Memory::read(Va address, void* dst, std::size_t size) const {
     std::lock_guard lock(impl_->mutex);
     impl_->load(address, dst, size, Read);

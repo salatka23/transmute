@@ -1,0 +1,88 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace transmute::win64 {
+
+struct FileError : std::runtime_error {
+    unsigned code; // Win32 last-error value
+    FileError(unsigned code, const char* operation);
+};
+
+// Explicit-length conversions, including embedded NUL. Ill-formed sequences
+// fail with ERROR_NO_UNICODE_TRANSLATION. Paths reject embedded NUL separately.
+std::string utf8(std::u16string_view text);
+std::u16string utf16(std::string_view text);
+
+struct FileInfo {
+    std::u16string name;
+    std::uint32_t attributes{};
+    std::uint64_t size{};
+    std::uint64_t creation_time{}, access_time{}, write_time{}; // FILETIME ticks
+};
+
+class File {
+public:
+    ~File();
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
+
+    std::size_t read(void* data, std::size_t size);
+    std::size_t write(const void* data, std::size_t size);
+    std::size_t read_at(void* data, std::size_t size, std::uint64_t offset);
+    std::size_t write_at(const void* data, std::size_t size, std::uint64_t offset);
+    std::uint64_t seek(std::int64_t distance, unsigned origin);
+    std::uint64_t size() const;
+    FileInfo info() const;
+    bool existed() const; // CREATE_ALWAYS / OPEN_ALWAYS last-error handling
+    void truncate(); // SetEndOfFile at current offset
+    void flush();
+    void set_times(std::uint64_t creation, std::uint64_t access, std::uint64_t write);
+
+private:
+    friend class Files;
+    struct Impl;
+    explicit File(std::unique_ptr<Impl>);
+    std::unique_ptr<Impl> impl_;
+};
+
+// C:\ names the supplied host directory. The working directory and open
+// file table belong to this guest process, independent of Darwin's cwd.
+class Files {
+public:
+    explicit Files(const std::filesystem::path& prefix);
+    ~Files();
+    Files(const Files&) = delete;
+    Files& operator=(const Files&) = delete;
+
+    std::shared_ptr<File> open(std::u16string_view path, std::uint32_t access,
+                               std::uint32_t share, std::uint32_t disposition, std::uint32_t flags = 0);
+    FileInfo info(std::u16string_view path) const;
+    std::vector<FileInfo> find(std::u16string_view pattern) const;
+    void move(std::u16string_view from, std::u16string_view to, bool replace = false);
+    void copy(std::u16string_view from, std::u16string_view to, bool fail_if_exists);
+    void remove(std::u16string_view path, bool directory = false);
+    void make_directory(std::u16string_view path);
+    void set_attributes(std::u16string_view path, std::uint32_t attributes);
+    std::u16string absolute(std::u16string_view path) const;
+    std::u16string current_directory() const;
+    void set_current_directory(std::u16string_view path);
+
+private:
+    using Path = std::vector<std::u16string>;
+    static Path resolve(std::u16string_view path, const Path& cwd, bool pattern = false);
+    static std::u16string full_name(const Path& path);
+    static bool matches(std::u16string_view pattern, std::u16string_view name);
+
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace transmute::win64

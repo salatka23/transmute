@@ -56,7 +56,12 @@ struct Decoded {
     std::uint8_t cc{};
     bool lock{}, addr32{};
     std::uint8_t rep{}; // 0, 0xf2 or 0xf3
-    std::uint16_t variant{};
+    // SIMD variant = mandatory prefix in the high byte + opcode. Map
+    // 1/2/3 selects 0F, 0F 38 or 0F 3A respectively. VEX.vvvv carries
+    // the explicit first vector source, otherwise the destination is read.
+    std::uint16_t variant{}, vector_bits{128};
+    std::uint8_t simd_map{1}, vvvv{no_reg};
+    bool vex{}, rex_w{};
 };
 
 // Binary operations use dst <- dst OP src. Three-operand IMUL uses

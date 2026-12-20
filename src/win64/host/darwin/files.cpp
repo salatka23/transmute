@@ -1,0 +1,523 @@
+#include "win64/runtime/files.hpp"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/attr.h>
+#include <sys/stat.h>
+#include <sys/stdio.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <mutex>
+#include <type_traits>
+#include <utility>
+
+namespace transmute::win64 {
+namespace {
+
+constexpr unsigned read_share = 1, write_share = 2, delete_share = 4;
+constexpr unsigned readonly = 1, directory = 0x10, archive = 0x20, normal = 0x80;
+constexpr unsigned stored_attributes = readonly | 2 | 4 | archive | 0x100 | 0x1000 | 0x2000;
+constexpr unsigned create_new = 1, create_always = 2, existing = 3, truncate_existing = 5;
+constexpr unsigned backup_semantics = 0x02000000, delete_on_close = 0x04000000;
+constexpr int safe_open = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+constexpr char attributes_key[] = "org.transmute.win32.attributes";
+constexpr std::int64_t epoch_seconds = 11644473600;
+constexpr std::uint64_t ticks_per_second = 10000000;
+
+[[noreturn]] void fail(const char* operation, int err = errno) {
+    unsigned code;
+    switch (err) {
+    case ENOENT: code = 2; break;
+    case ENOTDIR: code = 3; break;
+    case EMFILE: case ENFILE: code = 4; break;
+    case EPERM: case EACCES: case ELOOP: case EISDIR: case EROFS: code = 5; break;
+    case EBADF: code = 6; break;
+    case ENOMEM: code = 8; break;
+    case EXDEV: code = 17; break;
+    case EBUSY: code = 32; break;
+    case EEXIST: code = 183; break;
+    case EINVAL: case EOVERFLOW: code = 87; break;
+    case ENOSPC: case EDQUOT: code = 112; break;
+    case ENOTEMPTY: code = 145; break;
+    case ENAMETOOLONG: code = 206; break;
+    default: code = 31; break;
+    }
+    throw FileError(code, operation);
+}
+
+class Descriptor {
+public:
+    explicit Descriptor(int fd) : fd_(fd) {}
+    Descriptor(Descriptor&& other) noexcept : fd_(other.release()) {}
+    Descriptor& operator=(Descriptor&& other) noexcept {
+        std::swap(fd_, other.fd_);
+        return *this;
+    }
+    ~Descriptor() { if (fd_ >= 0) close(fd_); }
+    int get() const { return fd_; }
+    int release() { return std::exchange(fd_, -1); }
+
+private:
+    int fd_;
+};
+
+struct stat details(int fd) {
+    struct stat s{};
+    if (fstat(fd, &s)) fail("fstat");
+    return s;
+}
+
+bool safe_node(const struct stat& st, dev_t drive) {
+    return st.st_dev == drive && (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
+}
+
+// Every guest-supplied component is opened relative to a pinned directory.
+// Never use O_TRUNC before checking the opened object's type and identity.
+Descriptor checked(int parent, const char* name, const struct stat& expected, int flags) {
+    Descriptor fd(openat(parent, name, flags | safe_open));
+    if (fd.get() < 0) fail("openat");
+    const auto actual = details(fd.get());
+    if (!safe_node(actual, expected.st_dev) || actual.st_ino != expected.st_ino)
+        throw FileError(5, "file changed during lookup");
+    return fd;
+}
+
+template<class Visit>
+void enumerate(int fd, Visit visit) {
+    // dup() would share the previous directory stream's seek offset.
+    Descriptor copy(openat(fd, ".", safe_open | O_DIRECTORY));
+    if (copy.get() < 0) fail("open directory");
+    std::unique_ptr<DIR, decltype(&closedir)> dir(fdopendir(copy.get()), &closedir);
+    if (!dir) fail("fdopendir");
+    copy.release();
+    for (;;) {
+        errno = 0;
+        auto* entry = readdir(dir.get());
+        if (!entry) {
+            if (errno) fail("readdir");
+            break;
+        }
+        const std::string_view name(entry->d_name, entry->d_namlen);
+        if (name != "." && name != "..") visit(entry->d_name);
+    }
+}
+
+std::u16string fold(std::u16string_view name) {
+    if (std::all_of(name.begin(), name.end(), [](auto c) { return c < 128; })) {
+        std::u16string result(name);
+        for (auto& ch : result) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        return result;
+    }
+    std::vector<UniChar> chars(name.begin(), name.end());
+    using MutableString = std::unique_ptr<std::remove_pointer_t<CFMutableStringRef>, decltype(&CFRelease)>;
+    MutableString value(CFStringCreateMutable(nullptr, 0), &CFRelease);
+    if (!value) throw std::bad_alloc();
+    CFStringAppendCharacters(value.get(), chars.data(), static_cast<CFIndex>(chars.size()));
+    CFStringFold(value.get(), kCFCompareCaseInsensitive, nullptr);
+    CFStringNormalize(value.get(), kCFStringNormalizationFormC);
+    const auto length = CFStringGetLength(value.get());
+    chars.resize(static_cast<std::size_t>(length));
+    CFStringGetCharacters(value.get(), CFRangeMake(0, length), chars.data());
+    return {chars.begin(), chars.end()};
+}
+
+struct Leaf {
+    std::string name;
+    struct stat status{};
+    bool exists{};
+};
+
+Leaf lookup(int fd, std::u16string_view requested, dev_t drive) {
+    Leaf result{utf8(requested)};
+    if (fstatat(fd, result.name.c_str(), &result.status, AT_SYMLINK_NOFOLLOW)) {
+        if (errno != ENOENT) fail("lookup");
+        // The native lookup already folded names on case-insensitive APFS.
+        // Avoid scanning a growing directory for each file extracted there.
+        if (fpathconf(fd, _PC_CASE_SENSITIVE) == 0) return result;
+        const auto key = fold(requested);
+        bool found = false;
+        enumerate(fd, [&](const char* text) {
+            if (fold(utf16(text)) != key) return;
+            if (found) throw FileError(5, "ambiguous file name");
+            result.name = text;
+            found = true;
+        });
+        if (!found) return result;
+        if (fstatat(fd, result.name.c_str(), &result.status, AT_SYMLINK_NOFOLLOW)) fail("lookup");
+    }
+    if (!safe_node(result.status, drive)) throw FileError(5, "unsafe file type or link");
+    result.exists = true;
+    return result;
+}
+
+std::uint64_t ticks(timespec time) {
+    if (time.tv_sec < -epoch_seconds) return 0;
+    const auto seconds = static_cast<std::uint64_t>(time.tv_sec) + epoch_seconds;
+    const auto fraction = static_cast<std::uint64_t>(time.tv_nsec / 100);
+    if (seconds > (UINT64_MAX - fraction) / ticks_per_second) return UINT64_MAX;
+    return seconds * ticks_per_second + fraction;
+}
+
+timespec timestamp(std::uint64_t time) {
+    if (time == 0 || time == UINT64_MAX) return {0, UTIME_OMIT};
+    return {static_cast<std::int64_t>(time / ticks_per_second) - epoch_seconds,
+            static_cast<long>(time % ticks_per_second * 100)};
+}
+
+unsigned attributes(int fd, const struct stat& st) {
+    std::uint32_t value{};
+    auto n = fgetxattr(fd, attributes_key, &value, sizeof(value), 0, 0);
+    if (n != sizeof(value)) value = S_ISDIR(st.st_mode) ? 0 : archive;
+    value &= stored_attributes;
+    if (S_ISDIR(st.st_mode)) value |= directory;
+    if (!(st.st_mode & S_IWUSR)) value |= readonly;
+    return value ? value : normal;
+}
+
+void save_attributes(int fd, unsigned attributes) {
+    const std::uint32_t value = attributes & stored_attributes;
+    if (fsetxattr(fd, attributes_key, &value, sizeof(value), 0, 0)) fail("set file attributes");
+}
+
+FileInfo metadata(int fd, std::u16string name) {
+    auto st = details(fd);
+    return {std::move(name), attributes(fd, st), S_ISDIR(st.st_mode) ? 0 : static_cast<std::uint64_t>(st.st_size),
+            ticks(st.st_birthtimespec), ticks(st.st_atimespec), ticks(st.st_mtimespec)};
+}
+
+struct AccessMode {
+    bool read, write, append, set_times;
+    unsigned required;
+    explicit AccessMode(unsigned access) {
+        const bool all = access & 0x10000000;
+        read = all || (access & (0x80000000u | 1));
+        write = all || (access & (0x40000000u | 2));
+        append = !write && (access & 4);
+        set_times = all || (access & (0x40000000u | 0x100));
+        required = (read || (access & (0x20000000u | 0x20)) ? read_share : 0) |
+                   (write || append ? write_share : 0) |
+                   (all || (access & 0x10000) ? delete_share : 0);
+    }
+};
+
+struct Share {
+    dev_t dev;
+    ino_t ino;
+    unsigned required;
+    unsigned allowed;
+};
+
+} // namespace
+
+struct File::Impl {
+    Descriptor fd;
+    std::u16string name;
+    AccessMode access;
+    bool existed;
+    std::shared_ptr<Share> share;
+    mutable std::mutex mutex;
+
+    Impl(Descriptor handle, std::u16string name, AccessMode access, bool existed, unsigned allowed)
+        : fd(std::move(handle)), name(std::move(name)), access(access), existed(existed) {
+        const auto st = details(fd.get());
+        share = std::make_shared<Share>(Share{st.st_dev, st.st_ino, access.required, allowed});
+    }
+
+    std::size_t read(void* data, std::size_t size, bool positioned, std::uint64_t offset) {
+        if (!access.read) throw FileError(5, "read access denied");
+        if (offset > INT64_MAX) throw FileError(87, "invalid read offset");
+        const auto n = std::min<std::size_t>(size, INT_MAX);
+        ssize_t result;
+        do {
+            result = positioned ? pread(fd.get(), data, n, static_cast<off_t>(offset)) : ::read(fd.get(), data, n);
+        } while (result == -1 && errno == EINTR);
+        if (result < 0) fail("read");
+        return static_cast<std::size_t>(result);
+    }
+
+    std::size_t write(const void* data, std::size_t size, bool positioned, std::uint64_t offset) {
+        if (!access.write && !access.append) throw FileError(5, "write access denied");
+        if (offset > INT64_MAX || size > INT64_MAX - offset) throw FileError(87, "invalid write offset");
+        std::size_t done = 0;
+        while (done < size) {
+            const auto* src = static_cast<const std::byte*>(data) + done;
+            const auto n = std::min<std::size_t>(size - done, INT_MAX);
+            auto count = positioned && !access.append ? pwrite(fd.get(), src, n, static_cast<off_t>(offset + done))
+                                                       : ::write(fd.get(), src, n);
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) fail("write");
+            if (count == 0) throw FileError(112, "short write");
+            done += static_cast<std::size_t>(count);
+        }
+        return done;
+    }
+};
+
+File::File(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+File::~File() = default;
+
+std::size_t File::read(void* data, std::size_t size) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->read(data, size, false, 0);
+}
+
+std::size_t File::write(const void* data, std::size_t size) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->write(data, size, false, 0);
+}
+
+std::size_t File::read_at(void* data, std::size_t size, std::uint64_t offset) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->read(data, size, true, offset);
+}
+
+std::size_t File::write_at(const void* data, std::size_t size, std::uint64_t offset) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->write(data, size, true, offset);
+}
+
+std::uint64_t File::seek(std::int64_t distance, unsigned origin) {
+    std::lock_guard lock(impl_->mutex);
+    if (origin > 2) throw FileError(87, "seek origin");
+    const int origins[]{SEEK_SET, SEEK_CUR, SEEK_END};
+    const auto pos = lseek(impl_->fd.get(), distance, origins[origin]);
+    if (pos == -1 && errno == EINVAL && distance < 0) throw FileError(131, "negative seek");
+    if (pos == -1) fail("seek");
+    return static_cast<std::uint64_t>(pos);
+}
+
+std::uint64_t File::size() const { return info().size; }
+FileInfo File::info() const {
+    std::lock_guard lock(impl_->mutex);
+    return metadata(impl_->fd.get(), impl_->name);
+}
+bool File::existed() const { return impl_->existed; }
+
+void File::truncate() {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->access.write) throw FileError(5, "truncate access denied");
+    const auto position = lseek(impl_->fd.get(), 0, SEEK_CUR);
+    if (position == -1 || ftruncate(impl_->fd.get(), position)) fail("truncate");
+}
+
+void File::flush() {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->access.write && !impl_->access.append) throw FileError(5, "flush access denied");
+    if (fsync(impl_->fd.get())) fail("flush");
+}
+
+void File::set_times(std::uint64_t creation, std::uint64_t access, std::uint64_t write) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->access.set_times) throw FileError(5, "set times access denied");
+    timespec times[]{timestamp(access), timestamp(write)};
+    if ((access || write) && futimens(impl_->fd.get(), times)) fail("set file times");
+    if (creation && creation != UINT64_MAX) {
+        struct attrlist attrs{};
+        attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
+        attrs.commonattr = ATTR_CMN_CRTIME;
+        auto birth = timestamp(creation);
+        if (fsetattrlist(impl_->fd.get(), &attrs, &birth, sizeof(birth), 0)) fail("set creation time");
+    }
+}
+
+struct Files::Impl {
+    Descriptor drive;
+    dev_t device;
+    Path cwd;
+    std::mutex mutex;
+    std::vector<std::weak_ptr<Share>> shares;
+
+    explicit Impl(const std::filesystem::path& prefix) : drive(-1) {
+        if (prefix.empty()) throw FileError(3, "missing prefix");
+        if (mkdir(prefix.c_str(), 0700) && errno != EEXIST) fail("create prefix");
+        drive = Descriptor(::open(prefix.c_str(), safe_open | O_DIRECTORY));
+        if (drive.get() < 0) fail("open prefix");
+        device = details(drive.get()).st_dev;
+    }
+
+    Descriptor walk(const Path& path) const {
+        Descriptor dir(openat(drive.get(), ".", safe_open | O_DIRECTORY));
+        if (dir.get() < 0) fail("open drive");
+        for (const auto& part : path) {
+            auto leaf = lookup(dir.get(), part, device);
+            if (!leaf.exists || !S_ISDIR(leaf.status.st_mode)) throw FileError(3, "directory missing");
+            dir = checked(dir.get(), leaf.name.c_str(), leaf.status, O_DIRECTORY);
+        }
+        return dir;
+    }
+
+    struct Location {
+        Descriptor dir;
+        Leaf leaf;
+        Descriptor open(int flags = 0) const {
+            if (!leaf.exists) throw FileError(2, "file missing");
+            return checked(dir.get(), leaf.name.c_str(), leaf.status, flags);
+        }
+    };
+
+    Location locate(std::u16string_view text, bool allow_root = false) const {
+        auto parts = resolve(text, cwd);
+        if (!allow_root && parts.empty()) throw FileError(5, "cannot modify drive root");
+        auto last = parts.empty() ? std::u16string(u".") : std::move(parts.back());
+        if (!parts.empty()) parts.pop_back();
+        auto parent = walk(parts);
+        auto leaf = lookup(parent.get(), last, device);
+        return {std::move(parent), std::move(leaf)};
+    }
+
+    void check_sharing(const struct stat& st, unsigned required, unsigned allowed) {
+        std::erase_if(shares, [](const auto& weak) { return weak.expired(); });
+        for (const auto& weak : shares) {
+            auto share = weak.lock();
+            if (!share || share->dev != st.st_dev || share->ino != st.st_ino) continue;
+            if ((required & ~share->allowed) || (share->required & ~allowed))
+                throw FileError(32, "sharing violation");
+        }
+    }
+
+    void can_remove(const Location& location) {
+        check_sharing(location.leaf.status, delete_share, 7);
+        if (S_ISREG(location.leaf.status.st_mode) &&
+            (attributes(location.open().get(), location.leaf.status) & readonly))
+            throw FileError(5, "read-only file");
+    }
+};
+
+Files::Files(const std::filesystem::path& prefix) : impl_(std::make_unique<Impl>(prefix)) {}
+Files::~Files() = default;
+
+std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access, std::uint32_t share,
+                                  std::uint32_t disposition, std::uint32_t flags) {
+    std::lock_guard lock(impl_->mutex);
+    if (share > 7 || disposition < create_new || disposition > truncate_existing)
+        throw FileError(87, "invalid open arguments");
+    if (flags & delete_on_close) throw FileError(50, "delete-on-close unsupported");
+    auto where = impl_->locate(path, flags & backup_semantics);
+    const auto& leaf = where.leaf;
+    if (leaf.exists && disposition == create_new) throw FileError(80, "file exists");
+    if (!leaf.exists && (disposition == existing || disposition == truncate_existing))
+        throw FileError(2, "file missing");
+
+    AccessMode mode(access);
+    const bool truncating = leaf.exists && (disposition == create_always || disposition == truncate_existing);
+    if (truncating && !mode.write) throw FileError(5, "truncate requires write access");
+    if (leaf.exists && S_ISDIR(leaf.status.st_mode)) {
+        if (!(flags & backup_semantics) || disposition != existing) throw FileError(5, "directory handle");
+        mode.read = mode.write = mode.append = false;
+    }
+    const int open_flags = (mode.write || mode.append ? (mode.read ? O_RDWR : O_WRONLY) : O_RDONLY) |
+                           (mode.append ? O_APPEND : 0);
+    Descriptor fd(-1);
+    if (leaf.exists) {
+        impl_->check_sharing(leaf.status, mode.required, share);
+        fd = where.open(open_flags);
+        if ((mode.write || mode.append) && (attributes(fd.get(), leaf.status) & readonly))
+            throw FileError(5, "read-only file");
+        if (truncating && ftruncate(fd.get(), 0)) fail("truncate existing file");
+    } else {
+        fd = Descriptor(openat(where.dir.get(), leaf.name.c_str(), safe_open | open_flags | O_CREAT | O_EXCL, 0600));
+        if (fd.get() < 0) fail("create file");
+        if (flags & stored_attributes) save_attributes(fd.get(), flags | archive);
+    }
+    auto object = std::make_unique<File::Impl>(std::move(fd), utf16(leaf.name), mode, leaf.exists, share);
+    impl_->shares.push_back(object->share);
+    return std::shared_ptr<File>(new File(std::move(object)));
+}
+
+FileInfo Files::info(std::u16string_view path) const {
+    std::lock_guard lock(impl_->mutex);
+    auto where = impl_->locate(path, true);
+    return metadata(where.open().get(), utf16(where.leaf.name));
+}
+
+std::vector<FileInfo> Files::find(std::u16string_view pattern) const {
+    std::lock_guard lock(impl_->mutex);
+    auto parts = resolve(pattern, impl_->cwd, true);
+    auto glob = fold(parts.back());
+    parts.pop_back();
+    auto parent = impl_->walk(parts);
+    std::vector<FileInfo> entries;
+    enumerate(parent.get(), [&](const char* name) {
+        auto text = utf16(name);
+        if (!matches(glob, fold(text))) return;
+        struct stat st{};
+        if (fstatat(parent.get(), name, &st, AT_SYMLINK_NOFOLLOW)) {
+            if (errno == ENOENT) return;
+            fail("find file");
+        }
+        if (!safe_node(st, impl_->device)) return;
+        auto fd = checked(parent.get(), name, st, O_RDONLY);
+        entries.push_back(metadata(fd.get(), std::move(text)));
+    });
+    if (entries.empty()) throw FileError(2, "no files found");
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    return entries;
+}
+
+void Files::move(std::u16string_view from, std::u16string_view to, bool replace) {
+    std::lock_guard lock(impl_->mutex);
+    auto source = impl_->locate(from);
+    if (!source.leaf.exists) throw FileError(2, "move source missing");
+    auto destination = impl_->locate(to);
+    impl_->check_sharing(source.leaf.status, delete_share, 7);
+    if (destination.leaf.exists && source.leaf.status.st_ino == destination.leaf.status.st_ino) {
+        // A case-only rename must retain the spelling supplied by the caller,
+        // even on a case-sensitive volume where lookup found the old name.
+        destination.leaf.name = utf8(resolve(to, impl_->cwd).back());
+        replace = true;
+    } else if (destination.leaf.exists) {
+        if (!replace) throw FileError(183, "move destination exists");
+        if (S_ISDIR(destination.leaf.status.st_mode)) throw FileError(5, "move destination is a directory");
+        impl_->can_remove(destination);
+    }
+    if (renameatx_np(source.dir.get(), source.leaf.name.c_str(), destination.dir.get(),
+                     destination.leaf.name.c_str(), replace ? 0 : RENAME_EXCL))
+        fail("move");
+}
+
+void Files::remove(std::u16string_view path, bool is_directory) {
+    std::lock_guard lock(impl_->mutex);
+    auto where = impl_->locate(path);
+    if (!where.leaf.exists) throw FileError(is_directory ? 3 : 2, "remove target missing");
+    if (is_directory != bool(S_ISDIR(where.leaf.status.st_mode)))
+        throw FileError(is_directory ? 267 : 5, "wrong remove target type");
+    impl_->can_remove(where);
+    if (unlinkat(where.dir.get(), where.leaf.name.c_str(), is_directory ? AT_REMOVEDIR : 0)) fail("remove");
+}
+
+void Files::make_directory(std::u16string_view path) {
+    std::lock_guard lock(impl_->mutex);
+    auto where = impl_->locate(path);
+    if (where.leaf.exists) throw FileError(183, "directory exists");
+    if (mkdirat(where.dir.get(), where.leaf.name.c_str(), 0700)) fail("make directory");
+}
+
+void Files::set_attributes(std::u16string_view path, std::uint32_t attributes) {
+    std::lock_guard lock(impl_->mutex);
+    auto where = impl_->locate(path);
+    save_attributes(where.open().get(), attributes);
+}
+
+std::u16string Files::absolute(std::u16string_view path) const {
+    std::lock_guard lock(impl_->mutex);
+    return full_name(resolve(path, impl_->cwd));
+}
+
+std::u16string Files::current_directory() const {
+    std::lock_guard lock(impl_->mutex);
+    return full_name(impl_->cwd);
+}
+
+void Files::set_current_directory(std::u16string_view path) {
+    std::lock_guard lock(impl_->mutex);
+    auto parts = resolve(path, impl_->cwd);
+    impl_->walk(parts);
+    impl_->cwd = std::move(parts);
+}
+
+} // namespace transmute::win64

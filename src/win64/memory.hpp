@@ -13,6 +13,11 @@ using Va = std::uint64_t;
 inline constexpr Va page_size = 4096;
 enum Access : unsigned { None = 0, Read = 1, Write = 2, Execute = 4, Guard = 8 };
 
+struct MemoryRegion {
+    Va base, end, allocation_base;
+    unsigned rights;
+};
+
 struct MemoryFault : std::runtime_error {
     Va address;
     unsigned access;
@@ -35,6 +40,8 @@ public:
     unsigned protect(Va base, std::size_t size, unsigned rights);
     bool mapped(Va address) const;
     unsigned rights(Va address) const;
+    // Maximal uniform run inside a single allocation, or a gap (allocation_base=0).
+    MemoryRegion region(Va address) const;
 
     // Check the whole range before any store, including cross-page stores.
     void read(Va address, void* dst, std::size_t size) const;

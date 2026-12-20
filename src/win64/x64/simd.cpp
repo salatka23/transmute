@@ -1,0 +1,600 @@
+#include "win64/x64/simd.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cfenv>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <sstream>
+
+#pragma STDC FENV_ACCESS ON
+
+namespace transmute::win64 {
+namespace {
+
+using Byte = std::uint8_t;
+using Word = std::uint64_t;
+struct Vector {
+    std::array<Byte,32> bytes{};
+
+    template<class T> T get(unsigned lane = 0) const {
+        T result;
+        std::memcpy(&result, bytes.data() + lane * sizeof(T), sizeof(T));
+        return result;
+    }
+
+    template<class T> void put(T value, unsigned lane = 0) {
+        std::memcpy(bytes.data() + lane * sizeof(T), &value, sizeof(T));
+    }
+};
+
+Vector vector_register(const Cpu& cpu, unsigned reg) {
+    Vector result;
+    std::memcpy(result.bytes.data(), cpu.xmm[reg], 16);
+    std::memcpy(result.bytes.data() + 16, cpu.ymm_hi[reg], 16);
+    return result;
+}
+
+Va memory_address(const Cpu& cpu, const Decoded& d, const Operand& o) {
+    const auto address = effective_address(cpu, d, o);
+    // Packed legacy arithmetic has aligned memory operands. VEX arithmetic
+    // generally permits unaligned access. Explicitly aligned moves still
+    // check the entire 16- or 32-byte alignment before accessing any bytes.
+    const bool always = d.simd_map == 1 &&
+        (d.variant == 0x28 || d.variant == 0x29 || d.variant == 0x6628 || d.variant == 0x6629 ||
+         d.variant == 0x666f || d.variant == 0x667f || d.variant == 0x66e7 ||
+         d.variant == 0x2b || d.variant == 0x662b);
+    const bool unaligned_move = d.simd_map == 1 &&
+        (d.variant == 0x10 || d.variant == 0x11 || d.variant == 0x6610 || d.variant == 0x6611 ||
+         d.variant == 0xf36f || d.variant == 0xf37f || d.variant == 0xf2f0);
+    if (o.width >= 128 && (always || (!d.vex && !unaligned_move)) && (address & (o.width / 8 - 1)))
+        throw CpuFault(0xc0000005, d.rip, "x64 misaligned SIMD operand");
+    return address;
+}
+
+Vector read(const Cpu& cpu, const Memory& memory, const Decoded& d, const Operand& o) {
+    if (o.kind == Kind::Xmm) return vector_register(cpu, o.reg);
+    Vector value;
+    if (o.kind == Kind::Reg) {
+        value.put<Word>(cpu.gpr[o.reg] & (UINT64_MAX >> (64 - o.width)));
+    } else if (o.kind == Kind::Mem) {
+        memory.read(memory_address(cpu, d, o), value.bytes.data(), o.width / 8);
+    } else throw std::logic_error("x64 invalid SIMD source");
+    return value;
+}
+
+void write(Cpu& cpu, Memory& memory, const Decoded& d, const Vector& value) {
+    const auto& dst = d.dst;
+    if (dst.kind == Kind::Xmm) {
+        std::memcpy(cpu.xmm[dst.reg], value.bytes.data(), 16);
+        if (d.vex) {
+            if (d.vector_bits == 256) std::memcpy(cpu.ymm_hi[dst.reg], value.bytes.data() + 16, 16);
+            else std::memset(cpu.ymm_hi[dst.reg], 0, 16);
+        }
+    } else if (dst.kind == Kind::Reg) {
+        cpu.gpr[dst.reg] = value.get<Word>() & (UINT64_MAX >> (64 - dst.width));
+    } else if (dst.kind == Kind::Mem) {
+        memory.write(memory_address(cpu, d, dst), value.bytes.data(), dst.width / 8);
+    } else throw std::logic_error("x64 invalid SIMD destination");
+}
+
+[[noreturn]] void unsupported(const Decoded& d) {
+    std::ostringstream s;
+    s << "x64 unsupported " << (d.vex ? "VEX" : "SSE") << " map " << unsigned(d.simd_map)
+      << " opcode 0x" << std::hex << d.variant << " at 0x" << d.rip;
+    throw std::runtime_error(s.str());
+}
+
+template<class T> T clamp(std::int64_t n) {
+    return static_cast<T>(std::clamp<std::int64_t>(n, std::numeric_limits<T>::min(), std::numeric_limits<T>::max()));
+}
+
+template<class T, class F>
+Vector binary(const Vector& a, const Vector& b, unsigned bytes, F fn) {
+    Vector out;
+    for (unsigned i = 0; i < bytes / sizeof(T); ++i) out.put<T>(fn(a.get<T>(i), b.get<T>(i)), i);
+    return out;
+}
+
+template<class T>
+Vector integer_lanes(const Decoded& d, const Vector& a, const Vector& b) {
+    using S = std::make_signed_t<T>;
+    const Byte op = d.variant;
+    auto operation = [&](T x, T y) -> T {
+        const auto sx = std::bit_cast<S>(x);
+        const auto sy = std::bit_cast<S>(y);
+        if (d.simd_map == 2) {
+            switch (op) {
+            case 0x1c: case 0x1d: case 0x1e: return sy < 0 ? T(0 - y) : y;
+            case 0x29: return x == y ? T(-1) : 0;
+            case 0x37: return sx > sy ? T(-1) : 0;
+            case 0x38: case 0x39: return std::min(sx, sy);
+            case 0x3a: case 0x3b: return std::min(x, y);
+            case 0x3c: case 0x3d: return std::max(sx, sy);
+            case 0x3e: case 0x3f: return std::max(x, y);
+            case 0x40: return Word{x} * y;
+            default: unsupported(d);
+            }
+        }
+        switch (op) {
+        case 0xfc: case 0xfd: case 0xfe: case 0xd4: return x + y;
+        case 0xf8: case 0xf9: case 0xfa: case 0xfb: return x - y;
+        case 0x74: case 0x75: case 0x76: return x == y ? T(-1) : 0;
+        case 0x64: case 0x65: case 0x66: return sx > sy ? T(-1) : 0;
+        case 0xd8: case 0xd9: return x > y ? x - y : 0;
+        case 0xdc: case 0xdd: return clamp<T>(std::int64_t(x) + y);
+        case 0xe8: case 0xe9: return clamp<S>(std::int64_t(sx) - sy);
+        case 0xec: case 0xed: return clamp<S>(std::int64_t(sx) + sy);
+        case 0xda: return std::min(x, y);
+        case 0xde: return std::max(x, y);
+        case 0xea: return std::min(sx, sy);
+        case 0xee: return std::max(sx, sy);
+        case 0xe0: case 0xe3: return (x + y + 1) >> 1;
+        case 0xd5: return Word{x} * y;
+        case 0xe4: return (Word{x} * y) >> 16;
+        case 0xe5: return (std::int64_t(sx) * sy) >> 16;
+        default: unsupported(d);
+        }
+    };
+    return binary<T>(a, b, d.vector_bits / 8, operation);
+}
+
+template<class To, class From>
+Vector widen(const Vector& src, unsigned bytes) {
+    Vector result;
+    for (unsigned i = 0; i < bytes / sizeof(To); ++i) result.put<To>(src.get<From>(i), i);
+    return result;
+}
+
+template<class From, class To>
+Vector pack(const Vector& a, const Vector& b, unsigned bytes) {
+    Vector result;
+    constexpr unsigned lanes = 16 / sizeof(From);
+    for (unsigned half = 0; half < bytes / 16; ++half) {
+        for (unsigned i = 0; i < lanes; ++i) {
+            result.put<To>(clamp<To>(a.get<From>(half * lanes + i)), half * lanes * 2 + i);
+            result.put<To>(clamp<To>(b.get<From>(half * lanes + i)), half * lanes * 2 + lanes + i);
+        }
+    }
+    return result;
+}
+
+Vector unpack(const Vector& a, const Vector& b, unsigned bytes, unsigned width, bool high) {
+    Vector result;
+    for (unsigned half = 0; half < bytes; half += 16) {
+        const auto start = half + (high ? 8 : 0);
+        for (unsigned i = 0; i < 8; i += width) {
+            std::memcpy(&result.bytes[half + 2*i], &a.bytes[start + i], width);
+            std::memcpy(&result.bytes[half + 2*i + width], &b.bytes[start + i], width);
+        }
+    }
+    return result;
+}
+
+template<class U>
+Vector packed_shift(const Vector& v, unsigned bytes, Word count, unsigned mode) {
+    Vector result;
+    constexpr unsigned width = sizeof(U) * 8;
+    for (unsigned i = 0; i < bytes / sizeof(U); ++i) {
+        const U value = v.get<U>(i);
+        if (mode == 4) {
+            const auto s = std::bit_cast<std::make_signed_t<U>>(value);
+            result.put<U>(s >> std::min<Word>(count, width - 1), i);
+        } else if (count < width) {
+            result.put<U>(mode == 6 ? Word{value} << count : value >> count, i);
+        }
+    }
+    return result;
+}
+
+Vector integer_vector(const Decoded& d, const Vector& a, const Vector& b) {
+    const unsigned n = d.vector_bits / 8;
+    const Byte op = d.variant;
+    Vector out;
+    if (d.simd_map == 2) {
+        switch (op) {
+        case 0:
+            for (unsigned i = 0; i < n; ++i) {
+                const auto mask = b.bytes[i];
+                out.bytes[i] = mask & 128 ? 0 : a.bytes[(i & ~15u) | (mask & 15)];
+            }
+            return out;
+        case 0x20: return widen<std::int16_t,std::int8_t>(b,n);
+        case 0x21: return widen<std::int32_t,std::int8_t>(b,n);
+        case 0x22: return widen<std::int64_t,std::int8_t>(b,n);
+        case 0x23: return widen<std::int32_t,std::int16_t>(b,n);
+        case 0x24: return widen<std::int64_t,std::int16_t>(b,n);
+        case 0x25: return widen<std::int64_t,std::int32_t>(b,n);
+        case 0x30: return widen<std::uint16_t,Byte>(b,n);
+        case 0x31: return widen<std::uint32_t,Byte>(b,n);
+        case 0x32: return widen<std::uint64_t,Byte>(b,n);
+        case 0x33: return widen<std::uint32_t,std::uint16_t>(b,n);
+        case 0x34: return widen<std::uint64_t,std::uint16_t>(b,n);
+        case 0x35: return widen<std::uint64_t,std::uint32_t>(b,n);
+        case 0x1c: case 0x38: case 0x3c: return integer_lanes<Byte>(d,a,b);
+        case 0x1d: case 0x3a: case 0x3e: return integer_lanes<std::uint16_t>(d,a,b);
+        case 0x1e: case 0x39: case 0x3b: case 0x3d: case 0x3f: case 0x40:
+            return integer_lanes<std::uint32_t>(d,a,b);
+        case 0x29: case 0x37: return integer_lanes<Word>(d,a,b);
+        default: unsupported(d);
+        }
+    }
+    switch (op) {
+    case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6a:
+        return unpack(a,b,n,1u << (op & 3),op & 8);
+    case 0x6c: case 0x6d: return unpack(a,b,n,8,op & 1);
+    case 0x63: return pack<std::int16_t,std::int8_t>(a,b,n);
+    case 0x67: return pack<std::int16_t,Byte>(a,b,n);
+    case 0x6b: return pack<std::int32_t,std::int16_t>(a,b,n);
+    case 0x71: case 0x72: case 0x73: case 0xd1: case 0xd2: case 0xd3:
+    case 0xe1: case 0xe2: case 0xf1: case 0xf2: case 0xf3: {
+        const unsigned mode = op < 0x80 ? d.cc : op < 0xe0 ? 2 : op < 0xf0 ? 4 : 6;
+        const Word count = op < 0x80 ? d.aux.imm : b.get<Word>();
+        const auto& value = op < 0x80 ? b : a;
+        if ((op & 3) == 1) return packed_shift<std::uint16_t>(value, n, count, mode);
+        if ((op & 3) == 2) return packed_shift<std::uint32_t>(value, n, count, mode);
+        if (mode == 3 || mode == 7) {
+            for (unsigned half = 0; half < n; half += 16) {
+                for (unsigned i = 0; i + count < 16; ++i) {
+                    out.bytes[half + i + (mode == 7 ? count : 0)] =
+                        value.bytes[half + i + (mode == 3 ? count : 0)];
+                }
+            }
+            return out;
+        }
+        return packed_shift<Word>(value,n,count,mode);
+    }
+    case 0xf4: // PMULUDQ multiplies only the even dwords.
+        for (unsigned i = 0; i < n / 8; ++i)
+            out.put<Word>(Word{a.get<unsigned>(i*2)} * b.get<unsigned>(i*2), i);
+        return out;
+    case 0xf5: // PMADDWD
+        for (unsigned i = 0; i < n / 4; ++i) {
+            const auto product = [&](unsigned j) { return std::int64_t(a.get<std::int16_t>(j)) * b.get<std::int16_t>(j); };
+            out.put<unsigned>(product(2*i) + product(2*i+1), i);
+        }
+        return out;
+    case 0xf6: // PSADBW
+        for (unsigned i = 0; i < n; ++i) {
+            const auto sum = out.get<Word>(i / 8) + std::abs(int(a.bytes[i]) - b.bytes[i]);
+            out.put<Word>(sum, i / 8);
+        }
+        return out;
+    case 0x64: case 0x74: case 0xd8: case 0xda: case 0xdc: case 0xde: case 0xe0:
+    case 0xe8: case 0xec: case 0xf8: case 0xfc: return integer_lanes<Byte>(d,a,b);
+    case 0x65: case 0x75: case 0xd5: case 0xd9: case 0xdd: case 0xe3: case 0xe4: case 0xe5:
+    case 0xe9: case 0xea: case 0xed: case 0xee: case 0xf9: case 0xfd:
+        return integer_lanes<std::uint16_t>(d,a,b);
+    case 0x66: case 0x76: case 0xfa: case 0xfe: return integer_lanes<unsigned>(d,a,b);
+    case 0xd4: case 0xfb: return integer_lanes<Word>(d,a,b);
+    default: unsupported(d);
+    }
+}
+// FP exception flags and rounding modes are guest state. Preserve the
+// caller's environment even on unmasked exceptions and early exits.
+class FP {
+    std::fenv_t saved_{};
+    unsigned mxcsr_;
+    unsigned exceptions_{};
+public:
+    explicit FP(unsigned mxcsr) : mxcsr_(mxcsr) {
+        std::feholdexcept(&saved_);
+        round(mxcsr >> 13);
+    }
+    ~FP() { std::fesetenv(&saved_); }
+    void round(unsigned mode) {
+        constexpr int modes[]{FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+        std::fesetround(modes[mode & 3]);
+    }
+    void signal(unsigned bits) { exceptions_ |= bits; }
+
+    template<class T> T input(T value) {
+        if (std::fpclassify(value) == FP_SUBNORMAL) {
+            if (mxcsr_ & 64) return std::copysign(T{0}, value); // DAZ
+            signal(2);
+        }
+        return value;
+    }
+
+    template<class T> T output(T value) {
+        if ((mxcsr_ & 0x8000) && std::fpclassify(value) == FP_SUBNORMAL) {
+            signal(16 | 32);
+            return std::copysign(T{0}, value);
+        }
+        return value;
+    }
+
+    void finish(Cpu& cpu, const Decoded& d) {
+        const auto raised = std::fetestexcept(FE_ALL_EXCEPT);
+        if (raised & FE_INVALID) signal(1);
+        if (raised & FE_DIVBYZERO) signal(4);
+        if (raised & FE_OVERFLOW) signal(8);
+        if (raised & FE_UNDERFLOW) signal(16);
+        if (raised & FE_INEXACT) signal(32);
+        cpu.mxcsr |= exceptions_;
+        const auto trap = exceptions_ & ~(mxcsr_ >> 7);
+        if (trap) {
+            constexpr unsigned codes[]{0xc0000090, 0xc000008d, 0xc000008e, 0xc0000091, 0xc0000093, 0xc000008f};
+            throw CpuFault(codes[std::countr_zero(trap)], d.rip, "x64 SIMD floating-point exception");
+        }
+    }
+};
+
+template<class T> using Raw = std::conditional_t<sizeof(T) == 4, std::uint32_t, Word>;
+template<class T> constexpr auto quiet_bit = Raw<T>{1} << (std::numeric_limits<T>::digits - 2);
+
+template<class T> bool signaling(T n) {
+    return std::isnan(n) && !(std::bit_cast<Raw<T>>(n) & quiet_bit<T>);
+}
+
+template<class T> T quiet(T n) {
+    return std::bit_cast<T>(std::bit_cast<Raw<T>>(n) | quiet_bit<T>);
+}
+
+template<class T>
+Word to_integer(FP& fp, T value, unsigned bits, bool truncate) {
+    const auto rounded = truncate ? std::trunc(value) : std::nearbyint(value);
+    const auto bound = std::ldexp(T{1}, static_cast<int>(bits) - 1);
+    // Never use an out-of-range C++ cast. The masked x86 result is the
+    // integer indefinite value, including for infinities and NaNs.
+    if (!std::isfinite(value) || rounded >= bound || rounded < -bound) {
+        fp.signal(1);
+        return Word{1} << (bits - 1);
+    }
+    if (value != rounded) fp.signal(32);
+    return static_cast<std::int64_t>(rounded);
+}
+
+template<class T>
+T calculate(FP& fp, Byte op, T x, T y, unsigned predicate) {
+    using U = Raw<T>;
+    const bool unordered = std::isnan(x) || std::isnan(y);
+    if (signaling(x) || signaling(y)) fp.signal(1);
+    if (op == 0xc2) { // compare packed or scalar, including AVX predicates
+        constexpr unsigned signal_mask = 0x99996666u;
+        if (unordered && ((signal_mask >> predicate) & 1)) fp.signal(1);
+        const bool eq = !unordered && x == y;
+        const bool lt = !unordered && x < y;
+        const bool gt = !unordered && x > y;
+        const bool table[]{eq, lt, lt || eq, unordered, !eq, !lt, !(lt || eq), !unordered,
+                           eq || unordered, !(gt || eq), !gt, false, !unordered && !eq, gt || eq, gt, true};
+        return std::bit_cast<T>(U(table[predicate & 15] ? ~U{} : 0));
+    }
+    if (op == 0x5d || op == 0x5f) {
+        // MIN/MAX select the second source for either NaN or equal zeros.
+        if (unordered) { fp.signal(1); return y; }
+        return (op == 0x5d ? x < y : x > y) ? x : y;
+    }
+    if (std::isnan(x)) return quiet(x);
+    if (std::isnan(y)) return quiet(y);
+    T result;
+    switch (op) {
+    case 0x51: result = std::sqrt(y); break;
+    case 0x58: result = x + y; break;
+    case 0x59: result = x * y; break;
+    case 0x5c: result = x - y; break;
+    case 0x5e: result = x / y; break;
+    default: throw std::logic_error("x64 invalid floating-point operation");
+    }
+    // Invalid operations with no NaN source generate the negative x86
+    // indefinite quiet NaN, independent of Darwin's default NaN sign.
+    if (std::isnan(result)) return -std::numeric_limits<T>::quiet_NaN();
+    return fp.output(result);
+}
+
+template<class T>
+Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
+    FP fp(cpu.mxcsr);
+    const Byte op = d.variant;
+    const auto prefix = d.variant >> 8;
+    const bool scalar = prefix == 0xf2 || prefix == 0xf3;
+    const unsigned lanes = d.vector_bits / 8 / sizeof(T);
+    Vector out;
+    if (d.simd_map == 3) {
+        const auto mode = d.aux.imm;
+        if (!(mode & 4)) fp.round(mode & 3);
+        out = a;
+        for (unsigned i = 0; i < (op >= 10 ? 1u : lanes); ++i) {
+            const auto v = fp.input(b.get<T>(i));
+            if (signaling(v)) fp.signal(1);
+            const auto rounded = std::nearbyint(v);
+            if (!(mode & 8) && !std::isnan(v) && rounded != v) fp.signal(32);
+            out.put<T>(rounded, i);
+        }
+    } else if (op == 0x2e || op == 0x2f) {
+        const auto x = fp.input(a.get<T>());
+        const auto y = fp.input(b.get<T>());
+        const bool unordered = std::isnan(x) || std::isnan(y);
+        if (signaling(x) || signaling(y) || (op == 0x2f && unordered)) fp.signal(1);
+        const Word flags = unordered ? 0x45 : x == y ? 0x40 : x < y ? 1 : 0;
+        fp.finish(cpu,d);
+        cpu.rflags = (cpu.rflags & ~Word{0x8d5}) | flags;
+        return {};
+    } else if (op == 0x2c || op == 0x2d) {
+        out.put<Word>(to_integer(fp,fp.input(b.get<T>()),d.dst.width,op == 0x2c));
+    } else if (op == 0x2a) {
+        out = a;
+        const std::int64_t integer = d.src.width == 64 ? b.get<std::int64_t>() : b.get<std::int32_t>();
+        out.put<T>(static_cast<T>(integer));
+    } else if (op == 0x5a) {
+        if (scalar) out = a;
+        const auto count = scalar ? 1u : d.vector_bits / 64u;
+        using To = std::conditional_t<sizeof(T) == 4, double, float>;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto input = fp.input(b.get<T>(i));
+            if (signaling(input)) fp.signal(1);
+            out.put<To>(fp.output(static_cast<To>(input)), i);
+        }
+    } else if (op == 0x5b || op == 0xe6) {
+        for (unsigned i = 0; i < lanes; ++i) {
+            if (d.variant == 0x5b || d.variant == 0xf3e6) {
+                out.put<T>(static_cast<T>(b.get<std::int32_t>(i)), i);
+            } else {
+                const bool truncate = d.variant == 0xf35b || d.variant == 0x66e6;
+                out.put<unsigned>(to_integer(fp,fp.input(b.get<T>(i)),32,truncate), i);
+            }
+        }
+    } else {
+        out = a;
+        const unsigned predicate = d.aux.imm & (d.vex ? 31 : 7);
+        for (unsigned i = 0; i < (scalar ? 1u : lanes); ++i) {
+            const auto x = op == 0x51 ? T{} : fp.input(a.get<T>(i));
+            out.put<T>(calculate(fp, op, x, fp.input(b.get<T>(i)), predicate), i);
+        }
+    }
+    fp.finish(cpu,d);
+    return out;
+}
+Vector shuffle(const Decoded& d, const Vector& a, const Vector& b) {
+    Vector out;
+    const unsigned n = d.vector_bits / 8;
+    const unsigned imm = d.aux.imm;
+    for (unsigned base = 0; base < n; base += 16) {
+        switch (d.variant) {
+        case 0x6670: case 0x00c6:
+            for (unsigned i = 0; i < 4; ++i) {
+                const auto& src = d.variant == 0x00c6 && i < 2 ? a : b;
+                const auto index = (imm >> (2*i)) & 3;
+                out.put<unsigned>(src.get<unsigned>(base/4 + index), base/4 + i);
+            }
+            break;
+        case 0x66c6:
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto index = (imm >> (base/8 + i)) & 1;
+                out.put<Word>((i ? b : a).get<Word>(base/8 + index), base/8 + i);
+            }
+            break;
+        case 0xf270: case 0xf370:
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto index = ((i >= 4) == (d.variant == 0xf370)) ?
+                    (i & 4) | ((imm >> (2*(i & 3))) & 3) : i;
+                out.put<std::uint16_t>(b.get<std::uint16_t>(base/2 + index), base/2 + i);
+            }
+            break;
+        case 0x660f: // PALIGNR shifts the concatenated 32-byte pair.
+            for (unsigned i = 0; i < 16; ++i) {
+                const auto index = imm + i;
+                if (index < 32) out.bytes[base+i] = (index < 16 ? b : a).bytes[base + (index & 15)];
+            }
+            break;
+        default: unsupported(d);
+        }
+    }
+    return out;
+}
+
+Vector insert_extract(const Decoded& d, Vector a, const Vector& b) {
+    const Byte op = d.variant;
+    const auto width = d.simd_map == 1 || op == 0x15 ? 2u : op == 0x14 || op == 0x20 ? 1u :
+        op != 0x17 && d.rex_w ? 8u : 4u;
+    const unsigned offset = (d.aux.imm & (16 / width - 1)) * width;
+    if (op == 0xc4 || op == 0x20 || op == 0x22) {
+        std::memcpy(&a.bytes[offset], b.bytes.data(), width);
+        return a;
+    }
+    Vector result;
+    std::memcpy(result.bytes.data(), &b.bytes[offset], width);
+    return result;
+}
+
+Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) {
+    const Byte op = d.variant;
+    const unsigned n = d.vector_bits / 8;
+    const auto p = d.variant >> 8;
+    Vector out;
+    if (d.simd_map == 3) {
+        if (op == 0x0f) return shuffle(d,a,b);
+        if (op >= 8 && op <= 11) return op & 1 ? floating<double>(cpu,d,a,b) : floating<float>(cpu,d,a,b);
+        return insert_extract(d,a,b);
+    }
+    if (d.simd_map == 2) {
+        if (op == 0x17) { // PTEST
+            Word both{}, other{};
+            for (unsigned i = 0; i < n; ++i) {
+                both |= a.bytes[i] & b.bytes[i];
+                other |= ~a.bytes[i] & b.bytes[i];
+            }
+            cpu.rflags = (cpu.rflags & ~Word{0x8d5}) | (both ? 0 : 0x40) | (other ? 0 : 1);
+            return {};
+        }
+        return integer_vector(d,a,b);
+    }
+    switch (op) {
+    case 0x10: case 0x11:
+        if ((p == 0xf2 || p == 0xf3) && d.src.kind == Kind::Xmm && d.dst.kind == Kind::Xmm) {
+            out = a;
+            std::memcpy(out.bytes.data(), b.bytes.data(), d.src.width / 8);
+            return out;
+        }
+        return b;
+    case 0x12: case 0x16:
+        if (p == 0xf2) {
+            for (unsigned i = 0; i < n / 8; ++i) out.put<Word>(b.get<Word>(i & ~1u), i);
+        } else if (p == 0xf3) {
+            for (unsigned i = 0; i < n / 4; ++i) out.put<unsigned>(b.get<unsigned>((i & ~1u) + (op == 0x16)), i);
+        } else {
+            out = a;
+            const auto part = op == 0x12 && d.src.kind == Kind::Xmm;
+            out.put<Word>(b.get<Word>(part), op == 0x16);
+        }
+        return out;
+    case 0x13: case 0x17: out.put<Word>(b.get<Word>(op == 0x17)); return out;
+    case 0x14: case 0x15: return unpack(a,b,n, p == 0x66 ? 8 : 4, op == 0x15);
+    case 0x28: case 0x29: case 0x2b: case 0x6f: case 0x7f: case 0xe7: case 0xf0: return b;
+    case 0x50: case 0xd7: {
+        const auto step = op == 0xd7 ? 1u : p == 0x66 ? 8u : 4u;
+        unsigned bits{};
+        for (unsigned i = 0; i < n / step; ++i) bits |= unsigned(b.bytes[(i+1)*step - 1] >> 7) << i;
+        out.put<unsigned>(bits);
+        return out;
+    }
+    case 0x54: case 0xdb: return binary<Word>(a,b,n,[](Word x, Word y) { return x & y; });
+    case 0x55: case 0xdf: return binary<Word>(a,b,n,[](Word x, Word y) { return ~x & y; });
+    case 0x56: case 0xeb: return binary<Word>(a,b,n,[](Word x, Word y) { return x | y; });
+    case 0x57: case 0xef: return binary<Word>(a,b,n,[](Word x, Word y) { return x ^ y; });
+    case 0x2a: case 0x2c: case 0x2d: case 0x2e: case 0x2f: case 0x51: case 0x58: case 0x59:
+    case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0xc2: case 0xe6:
+        if (op == 0xe6 || (op != 0x5b && (p == 0x66 || p == 0xf2))) return floating<double>(cpu,d,a,b);
+        return floating<float>(cpu,d,a,b);
+    case 0x6e: case 0x7e: case 0xd6:
+        out.put<Word>(b.get<Word>());
+        return out;
+    case 0x70: case 0xc6: return shuffle(d,a,b);
+    case 0xc4: case 0xc5: return insert_extract(d,a,b);
+    default: return integer_vector(d,a,b);
+    }
+}
+
+} // namespace
+
+void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
+    if (d.simd_map == 1 && d.variant == 0x77) {
+        if (d.vector_bits == 256) std::memset(cpu.xmm, 0, sizeof(cpu.xmm));
+        std::memset(cpu.ymm_hi, 0, sizeof(cpu.ymm_hi));
+        return;
+    }
+    if (d.simd_map == 1 && d.variant == 0xae) {
+        if (d.cc == 2) {
+            const auto value = read(cpu,memory,d,d.src).get<unsigned>();
+            if (value > 0xffff) throw CpuFault(0xc0000005, d.rip, "x64 reserved MXCSR bits");
+            cpu.mxcsr = value;
+        } else {
+            Vector value;
+            value.put<unsigned>(cpu.mxcsr);
+            write(cpu,memory,d,value);
+        }
+        return;
+    }
+    const auto op = d.variant & 255;
+    const bool flags_only = (d.simd_map == 1 && (op == 0x2e || op == 0x2f)) ||
+                            (d.simd_map == 2 && op == 0x17);
+    const auto first = d.vex && !flags_only ? d.vvvv : d.dst.reg;
+    const auto a = d.dst.kind == Kind::Xmm ? vector_register(cpu, first) : Vector{};
+    const auto b = read(cpu,memory,d,d.src);
+    const auto result = operations(cpu,d,a,b);
+    if (!flags_only) write(cpu,memory,d,result);
+}
+
+} // namespace transmute::win64

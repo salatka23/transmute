@@ -1,4 +1,4 @@
-#include "win64/x64/x64.hpp"
+#include "win64/x64/simd.hpp"
 
 #include <array>
 #include <atomic>
@@ -434,7 +434,7 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
     case Op::Fence: std::atomic_thread_fence(std::memory_order_seq_cst); break;
     case Op::Int3: throw CpuFault(0x80000003, d.rip, "x64 INT3 breakpoint");
     case Op::Ud2: throw CpuFault(0xc000001d, d.rip, "x64 #UD illegal instruction");
-    case Op::Simd: throw std::runtime_error("x64 unsupported SIMD instruction");
+    case Op::Simd: interpret_simd(cpu, memory, d); break;
     }
     cpu.rip = next;
 }

@@ -115,6 +115,11 @@ void ranges_test() {
 void atomic_test() {
     Memory m;
     m.map(base, 2 * page_size, rw);
+    const auto both = m.region(base + 1);
+    check(both.base == base && both.end == third && both.allocation_base == base &&
+          both.rights == rw, "uniform guest region");
+    const auto hole = m.region(base - 1);
+    check(!hole.allocation_base && hole.end == base, "free guest region");
     constexpr Va address = second - 2;
     auto increment = [](Va value) { return value + 1; };
     for (auto bytes : {1u, 2u, 4u, 8u}) {
@@ -125,6 +130,9 @@ void atomic_test() {
     }
     reject([&] { m.atomic_update(address, 3, increment); });
     m.protect(second, page_size, Read);
+    const auto split = m.region(second);
+    check(split.base == second && split.allocation_base == base && split.end == third &&
+          split.rights == Read && m.region(base).end == second, "split guest region");
     bool called = false;
     fault(second, Write, false, [&] {
         m.atomic_update(address, 4, [&](Va v) { called = true; return v; });
