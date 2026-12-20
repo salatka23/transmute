@@ -791,9 +791,27 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
         "_dispatch_retain", "_dispatch_release", "_dispatch_suspend", "_dispatch_resume",
         "_dispatch_semaphore_signal", "_dispatch_semaphore_wait", "_dispatch_get_context", "_dispatch_set_context",
         "_dispatch_queue_get_label", "_dispatch_time"}};
+    static constexpr RegistrationNames<52> integer_only_syscalls{{
+        "_madvise", "_mmap", "_munmap", "_mprotect",
+        "_mach_msg", "_mach_msg_overwrite", "_mach_msg2_trap",
+        "_mach_vm_allocate", "_mach_vm_deallocate", "_mach_vm_protect", "_mach_vm_map", "_mach_vm_remap",
+        "_mach_vm_region", "_mach_vm_region_recurse",
+        "_kevent", "_kevent64", "_kevent_qos", "_kqueue",
+        "___ulock_wait", "___ulock_wake",
+        "_pthread_cond_wait", "_pthread_cond_timedwait", "_pthread_cond_timedwait_relative_np",
+        "_pthread_cond_signal", "_pthread_cond_broadcast",
+        "_pthread_rwlock_rdlock", "_pthread_rwlock_wrlock", "_pthread_rwlock_tryrdlock",
+        "_pthread_rwlock_trywrlock", "_pthread_rwlock_unlock",
+        "_os_unfair_lock_lock", "_os_unfair_lock_lock_with_options", "_os_unfair_lock_trylock",
+        "_os_unfair_lock_unlock", "_os_unfair_lock_assert_owner", "_os_unfair_lock_assert_not_owner",
+        "_qos_class_self", "_pthread_set_qos_class_self_np", "_pthread_get_qos_class_np",
+        "_pthread_jit_write_protect_np", "_sys_icache_invalidate",
+        "_read", "_write", "_pread", "_pwrite", "_open", "_close", "_fcntl",
+        "_stat", "_fstat", "_lstat", "_gettimeofday"}};
     // (__tlv_bootstrap's slow path is libSystem's under an internal name.)
     if (registered_library == libsystem || registered_library == "/usr/lib/libobjc.A.dylib" || registered_library == "alchemy.internal")
-        if (integer_only.contains(registered_symbol) || integer_only_dispatch.contains(registered_symbol))
+        if (integer_only.contains(registered_symbol) || integer_only_dispatch.contains(registered_symbol) ||
+            integer_only_syscalls.contains(registered_symbol))
             mark_engine_call_integer_only(engine_, address);
     // libSystem's pure memory/string functions may skip their handler (and the
     // fork-child check, which allows them) while no byte faults; a traced call

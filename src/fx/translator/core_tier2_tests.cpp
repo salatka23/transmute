@@ -846,8 +846,36 @@ FX_TEST(core_fast_tier0_acyclic_and_loop) {
         const auto reg = translate_region(r.program_base(), code, opt);
         FX_CHECK_EQ(reg.tier, 0u);
         FX_CHECK(reg.tier_counter != 0u);
+        // fast_tier0 uses 1x tier_threshold directly (no 16x selective multiplier).
+        std::uint32_t init_count = 0;
+        std::memcpy(&init_count, reg.code.data() + reg.tier_counter_slot, 4);
+        FX_CHECK_EQ(init_count, 4u);
         r.machine.options = opt;
         FX_CHECK(r.run(prog, r.context(0xf601), "fast_tier0 acyclic"));
+    }
+
+    // 1b. Pure acyclic RET-X30-only leaf (non-tier0) elides entry interrupt check.
+    {
+        const std::vector<std::uint32_t> leaf{
+            add_imm(true, false, false, 0, 0, 11),
+            ret(30),
+        };
+        auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
+        std::memcpy(program, leaf.data(), leaf.size() * 4);
+        const BufferCode code(r.code_base(), r.program_base() + leaf.size() * 4);
+        TranslateOptions opt;
+        opt.lazy = false;
+        opt.interrupt_checks = true;
+        const auto reg = translate_region(r.program_base(), code, opt);
+        const auto disp = static_cast<std::int32_t>(offsetof(GuestContext, interrupt_pending)) - 128;
+        std::uint8_t needle[8] = {0x41, 0x83, 0xbf, 0, 0, 0, 0, 0x00};
+        std::memcpy(needle + 3, &disp, 4);
+        bool has_check = false;
+        for (std::size_t i = 0; i + sizeof(needle) <= reg.code.size(); ++i)
+            if (std::memcmp(reg.code.data() + i, needle, sizeof(needle)) == 0) { has_check = true; break; }
+        FX_CHECK(!has_check);
+        r.machine.options = opt;
+        FX_CHECK(r.run(leaf, r.context(0xf603), "pure leaf ret elides interrupt check"));
     }
 
     // 2. Cyclic region modifying convention pins (x19, x20) tiers up cleanly.

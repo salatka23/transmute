@@ -962,6 +962,7 @@ struct TierConfig {
     // TRANSMUTE_FX_JIT_CODE_WINDOW=<fwd>[,<back>], TRANSMUTE_FX_JIT_CODE_SPLIT,
     // TRANSMUTE_FX_JIT_FAST_TIER0).
     unsigned jit_budget = 128;
+    unsigned jit_tier_threshold = 256;
     bool jit_split = true;
     bool jit_fast_tier0 = true;
     std::uint32_t jit_window_forward = 1024;
@@ -985,6 +986,8 @@ const TierConfig& tier_config() {
         }
         if (host::get_env("TRANSMUTE_FX_JIT_CODE_BUDGET", value, sizeof(value)) > 0)
             t.jit_budget = static_cast<unsigned>(std::clamp<unsigned long>(std::strtoul(value, nullptr, 10), 16, 4096));
+        if (host::get_env("TRANSMUTE_FX_JIT_TIER_THRESHOLD", value, sizeof(value)) > 0)
+            t.jit_tier_threshold = static_cast<unsigned>(std::clamp<unsigned long>(std::strtoul(value, nullptr, 10), 1, 1u << 30));
         if (host::get_env("TRANSMUTE_FX_JIT_CODE_SPLIT", value, sizeof(value)) > 0)
             t.jit_split = value[0] == '1';
         if (host::get_env("TRANSMUTE_FX_JIT_FAST_TIER0", value, sizeof(value)) > 0)
@@ -1069,7 +1072,7 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     std::uint32_t* counter = nullptr;
     if (counted) {
         counter = block.counter;   // a counter page of the same chunk (never next to code)
-        *counter = tier_config().threshold;
+        *counter = stream == CodeStream::volatile_code ? tier_config().jit_tier_threshold : tier_config().threshold;
         const auto next = reinterpret_cast<std::int64_t>(code + t.tier_counter + 4);
         const auto rel = static_cast<std::int32_t>(reinterpret_cast<std::int64_t>(counter) - next);
         std::memcpy(code + t.tier_counter, &rel, 4);
@@ -1276,6 +1279,7 @@ TranslateOptions first_tier_options(std::uint64_t pc) {
         topts.lazy_max_instructions = tier_config().jit_budget;
         topts.lazy_split_calls = tier_config().jit_split;
         topts.fast_tier0 = tier_config().jit_fast_tier0;
+        topts.tier_threshold = tier_config().jit_tier_threshold;
         topts.window_forward = tier_config().jit_window_forward;
         topts.window_backward = tier_config().jit_window_backward;
     }
@@ -2135,6 +2139,7 @@ struct ReclaimState {
 };
 ReclaimState g_reclaim;
 std::atomic<bool> g_reclaim_stop{false};
+std::atomic<bool> g_reclaim_requested_ever{false};
 std::mutex g_reclaim_pass;
 
 // Scan state of the pass in progress (g_reclaim_pass held); static, so the
@@ -2366,6 +2371,7 @@ bool start_reclaimer_locked() {
 
 void reclaim_notify(std::size_t free_chunks) noexcept {
     if (g_reclaim_stop.load(std::memory_order_acquire)) return;
+    g_reclaim_requested_ever.store(true, std::memory_order_release);
     {
         ExclusiveLock lock(g_reclaim.lock);
         if (g_reclaim.stopping || !start_reclaimer_locked()) return;
@@ -2375,8 +2381,14 @@ void reclaim_notify(std::size_t free_chunks) noexcept {
     g_reclaim.wake.notify_all();
 }
 
+bool reclaim_ever_requested() noexcept {
+    if (g_reclaim_requested_ever.load(std::memory_order_acquire)) return true;
+    return arena_free_chunks() * 2 < arena_budget();
+}
+
 bool reclaim_run(bool evict, ReclaimResult* result) {
     if (g_reclaim_stop.load(std::memory_order_acquire)) return false;
+    g_reclaim_requested_ever.store(true, std::memory_order_release);
     clear_stack_residue();   // the wait's frames go there, and this thread is scanned while it waits
     ExclusiveLock lock(g_reclaim.lock);
     if (g_reclaim.stopping || !start_reclaimer_locked()) return false;
@@ -2425,6 +2437,7 @@ void reclaim_resume_for_tests() {
     }
     g_reclaim.stopping = false;
     g_reclaim_stop.store(false, std::memory_order_release);
+    g_reclaim_requested_ever.store(false, std::memory_order_release);
 }
 
 bool region_locks_free() noexcept {

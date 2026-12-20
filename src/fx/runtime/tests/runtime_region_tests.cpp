@@ -1439,7 +1439,7 @@ FX_TEST(tier_up_replaces_entries_links_lookup_and_rsb) {
     std::uint64_t first_tier1 = 0;
     for (std::uint64_t i = 1; i <= 5000 && !first_tier1; ++i)
         if (run() == 102u) first_tier1 = i;
-    FX_CHECK(first_tier1 >= 4000 && first_tier1 <= 4200);   // default threshold: 4096 entries
+    FX_CHECK(first_tier1 >= 240 && first_tier1 <= 280);   // default volatile JIT threshold: 256 entries
     const auto s1 = runtime_stats();
     FX_CHECK_EQ(s1.tier_ups - s0.tier_ups, 1u);
     // F's tier-0 region lost its only entry: retired (its chunk counts it as

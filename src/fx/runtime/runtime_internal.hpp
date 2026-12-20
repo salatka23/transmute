@@ -147,6 +147,9 @@ struct ReclaimResult {
     bool scanned = false;      // every guest thread was suspended and read
 };
 bool reclaim_run(bool evict, ReclaimResult* result);
+// True once reclaim has been requested or arena usage has crossed half budget
+// (lets translate/tier-up skip the 8 KiB stack wipe when arena pressure is low).
+bool reclaim_ever_requested() noexcept;
 // Process exit: no pass starts any more; waits up to `wait_ms` for one in
 // progress (0: only checks). True if none is running.
 bool reclaim_stop(unsigned wait_ms);

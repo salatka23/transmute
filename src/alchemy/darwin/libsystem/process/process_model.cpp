@@ -1318,6 +1318,9 @@ void DarwinServices::Impl::install_process_services() {
                     child_thread->pthread_storage = context.allocate_guest(bytes.size() + extra + 16, 16) + 16;
                     m.write64(child_thread->pthread_storage - 8, ThreadContext::darwin_id(child_thread->identity));
                     m.write_bytes(child_thread->pthread_storage, bytes);
+                    // Zero the fast lock owner token in the fork child's TSD so ARM64
+                    // mutex fast paths fall through to host and hit fork_child_guard.
+                    m.write32(child_thread->pthread_storage + ThreadContext::pthread_slots * 8, 0);
                     if (parent_thread->owns_objc_storage(m)) {
                         child_thread->bind_objc_storage(m, count);
                         if (extra) {

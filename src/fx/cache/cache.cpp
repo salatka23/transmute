@@ -901,8 +901,14 @@ bool store_in(Global& g, const CacheModule& m, const ModuleFiles& f, const Trans
         if (begin < m.base || end < begin || end - m.base > m.size) return false;
         ranges.push_back({static_cast<std::uint32_t>(begin - m.base), static_cast<std::uint32_t>(end - m.base)});
     }
-    std::uint64_t hash = 0;
     const auto start_rva = static_cast<std::uint32_t>(region.guest_start - m.base);
+    StemWriter& w = *f.writer;
+    const auto key = stored_key(start_rva, region.tier == 0);
+    {
+        Shared lock(w.lock);
+        if (w.stored.contains(key)) return false;
+    }
+    std::uint64_t hash = 0;
     if (!cache_detail::guest_memory_hash(m.base, ranges.data(), static_cast<std::uint32_t>(ranges.size()), hash) ||
         already_cached(m, f, start_rva, hash, region.tier == 0))
         return false;
@@ -913,13 +919,12 @@ bool store_in(Global& g, const CacheModule& m, const ModuleFiles& f, const Trans
     record.clear();
     if (!cachefmt::encode_record(region, m.base, m.size, hash, record, pinned)) return false;
     if (pinned) g.stores_unrelocatable.fetch_add(1, std::memory_order_relaxed);
-    StemWriter& w = *f.writer;
     std::size_t stored = 0;
     {
         Exclusive lock(w.lock);
         // Keyed by start and tier: a tier-up stores its tier-1 region after
         // the tier-0 region it replaces.
-        if (!w.stored.insert(stored_key(start_rva, region.tier == 0)).second) return false;
+        if (!w.stored.insert(key).second) return false;
         stored = w.stored.size();
         w.pending.insert(w.pending.end(), record.begin(), record.end());
     }

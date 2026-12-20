@@ -2871,20 +2871,30 @@ void RegionEmitter::run() {
         recursive_start_ = a_.new_label();
         recursive_return_ = a_.new_label();
     }
-    bind_entry(0);
-    if (options_.interrupt_checks) {
-        a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
-        a_.jcc(Cond::ne, add_stub(Stub::K::interrupt, FlagsState::ctx, 0, plan_.start, -1, -1, true));
-    }
-    // Tier 0: count region-start entries (flushed state: EFLAGS are free).
-    // dec dword [rip + rel32]; jz tier_up. The rel32 is patched below to the
-    // region's own slot; the runtime may repoint it.
-    std::uint32_t counter_field = 0;
-    // Tier 0 (counted): a region cut short counts its entries; with tier 2,
-    // a complete region counts the iterations of its loops (one without
-    // loops is final), or, with t2entries, its entries.
     bool has_loops = false;
-    for (std::int32_t i = 0; i < n && !has_loops; ++i) has_loops = plan_.insts[static_cast<std::size_t>(i)].loop_header;
+    bool pure_leaf_ret = plan_.entries.size() == 1;
+    for (std::int32_t i = 0; i < n; ++i) {
+        const auto& pi = plan_.insts[static_cast<std::size_t>(i)];
+        if (pi.loop_header) { has_loops = true; pure_leaf_ret = false; }
+        if (!pure_leaf_ret) continue;
+        switch (pi.flow) {
+        case Flow::normal:
+            if (pi.fall < 0) pure_leaf_ret = false;
+            break;
+        case Flow::jump:
+            if (pi.taken < 0) pure_leaf_ret = false;
+            break;
+        case Flow::cond:
+            if (pi.taken < 0 || pi.fall < 0) pure_leaf_ret = false;
+            break;
+        case Flow::indirect:
+            if (!(pi.inst.kind == Kind::ret && pi.inst.rn == 30)) pure_leaf_ret = false;
+            break;
+        default:
+            pure_leaf_ret = false;
+            break;
+        }
+    }
     const bool selective_entry_counter =
         options_.lazy && !plan_.truncated && plan_.count_hot && plan_.count_loop_headers && !has_loops &&
         (n >= 48 || options_.fast_tier0);
@@ -2893,6 +2903,15 @@ void RegionEmitter::run() {
     loop_counting_ = options_.lazy && !entry_counter && plan_.count_loop_headers && has_loops && options_.interrupt_checks;
     loop_counter_fields_.clear();
     const bool tier0 = entry_counter || loop_counting_;
+    bind_entry(0);
+    if (options_.interrupt_checks && (!pure_leaf_ret || tier0)) {
+        a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
+        a_.jcc(Cond::ne, add_stub(Stub::K::interrupt, FlagsState::ctx, 0, plan_.start, -1, -1, true));
+    }
+    // Tier 0: count region-start entries (flushed state: EFLAGS are free).
+    // dec dword [rip + rel32]; jz tier_up. The rel32 is patched below to the
+    // region's own slot; the runtime may repoint it.
+    std::uint32_t counter_field = 0;
     if (entry_counter) {
         a_.db(0xff);
         a_.db(0x0d);
@@ -2975,7 +2994,7 @@ void RegionEmitter::run() {
         // never invalidate fetched code (SMC machine clears).
         for (unsigned k = 0; k < 16; ++k) a_.dd(0);
         counter_slot = static_cast<std::uint32_t>(a_.size());
-        const auto init = selective_entry_counter
+        const auto init = (selective_entry_counter && !options_.fast_tier0)
             ? static_cast<std::uint32_t>(std::clamp<std::uint64_t>(16ull * std::max(1u, options_.tier_threshold), 1, 0x7fffffffu))
             : std::max(1u, options_.tier_threshold);
         a_.dd(init);
@@ -2983,10 +3002,14 @@ void RegionEmitter::run() {
     } else if (loop_counting_) {
         // A cache line of its own: 64 bytes on either side hold no code (the
         // region's start is only 16-byte aligned), so the counter's stores
-        // never invalidate fetched code. Iterations: 16x the entry threshold.
+        // never invalidate fetched code. Iterations: 16x the entry threshold
+        // (1x for fast_tier0 volatile JIT code so hot JIT loops tier up promptly).
         for (unsigned k = 0; k < 16; ++k) a_.dd(0);
         counter_slot = static_cast<std::uint32_t>(a_.size());
-        a_.dd(static_cast<std::uint32_t>(std::clamp<std::uint64_t>(16ull * std::max(1u, options_.tier_threshold), 1, 0x7fffffffu)));
+        const auto loop_init = options_.fast_tier0
+            ? std::max(1u, options_.tier_threshold)
+            : static_cast<std::uint32_t>(std::clamp<std::uint64_t>(16ull * std::max(1u, options_.tier_threshold), 1, 0x7fffffffu));
+        a_.dd(loop_init);
         for (unsigned k = 0; k < 15; ++k) a_.dd(0);
     }
     a_.finalize();

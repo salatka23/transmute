@@ -270,7 +270,7 @@ const void* code_for_pc(GuestContext& ctx) {
         if ((pc & 3) != 0) { raise_misaligned(ctx); continue; }
         if (is_guest_code(pc)) {
             const void* host = translate_and_install(pc);
-            clear_stack_residue();   // its frames held code addresses
+            if (reclaim_ever_requested()) clear_stack_residue();   // its frames held code addresses
             if (host) return host;
             raise_execute_fault(ctx, "guest code could not be read for translation");
             continue;
@@ -438,11 +438,11 @@ const void* handle_exit(GuestContext& ctx, ThreadState& ts, std::uint32_t reason
         return code_for_pc(ctx);
     case ExitReason::tier_up:
         tier_up(ctx.pc);
-        clear_stack_residue();
+        if (reclaim_ever_requested()) clear_stack_residue();
         return code_for_pc(ctx);
     case ExitReason::tier_up_loop:   // a loop of the region at `arg` is hot; resume at its header (ctx.pc)
         tier_up(arg);
-        clear_stack_residue();
+        if (reclaim_ever_requested()) clear_stack_residue();
         return code_for_pc(ctx);
     case ExitReason::interpret:
         interpret_step(ctx);

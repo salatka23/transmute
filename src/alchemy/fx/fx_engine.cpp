@@ -4150,11 +4150,22 @@ void FxEngine::replace_range(std::uint64_t address, std::uint64_t size, bool rea
 void FxEngine::discard_range(std::uint64_t address, std::uint64_t size) {
     std::unique_lock lock(shared_->memory_lock);
     const auto begin = align_down(address, kPage), end = align_up(address + size, kPage);
-    for_each_committed_piece(begin, end, [this](std::uint64_t piece, std::uint64_t length, const vm::RegionInfo& info) {
+    // Small/medium MADV_FREE spans (e.g. PartitionAlloc 16 KiB - 512 KiB superpage
+    // discards) use MEM_RESET (vm::discard): exact Darwin MADV_FREE semantics
+    // without cross-core VirtualFree(MEM_DECOMMIT) TLB shootdowns or subsequent
+    // VEH demand-commit page faults when the allocator immediately reuses the span.
+    // Large (>= 2 MiB) pending discards still decommit to release commit charge.
+    constexpr std::uint64_t kDecommitThreshold = std::uint64_t{2} << 20;
+    const bool decommit_pending = (end - begin) >= kDecommitThreshold;
+    for_each_committed_piece(begin, end, [this, decommit_pending](std::uint64_t piece, std::uint64_t length, const vm::RegionInfo& info) {
         if (info.type != vm::Type::private_memory || !shared_->ours(piece))
             return;
         // Pages of translated code would come back as zeros under their translations.
         fx::invalidate_guest_code(piece, length);
+        if (!decommit_pending) {
+            vm::discard(host(piece), static_cast<std::size_t>(length));
+            return;
+        }
         // Pending ranges give the commit back: their pages read as zeros on
         // the next touch, which commits them again. Elsewhere the host may drop
         // the contents but keeps the commit.

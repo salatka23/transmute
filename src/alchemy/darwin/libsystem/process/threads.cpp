@@ -343,7 +343,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     bool references_image(std::uint64_t begin, std::uint64_t end) {
         if (closing.load() || hook_context().owner || in_fork_handler() ||
             &process.calling_engine() != &process.main_engine()) return true;
-        const auto thread = process.current_thread();
+        const auto thread = process.current_thread_raw();
         std::unique_lock lock(metadata, std::try_to_lock);
         if (!lock || !workers.empty() || handles.size() != 1 || handles.begin()->first != thread->identity ||
             handles.begin()->second != main_handle || thread->exit_value || thread->exiting_process) return true;
@@ -405,7 +405,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // Deferred cancellation: whether the calling thread has a request and cancellation enabled.
     bool cancel_due() {
         if (cancel_count.load(std::memory_order_relaxed) == 0) return false;
-        const auto thread = process.current_thread();
+        const auto thread = process.current_thread_raw();
         std::lock_guard lock(metadata);
         if (!cancel_requests.contains(thread->identity)) return false;
         const auto mode = cancel_modes.find(thread->identity);
@@ -414,7 +414,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // Acts on it as pthread_exit(PTHREAD_CANCELED) does: the call returns into the exit shim, then the thread's
     // cleanup handlers and key destructors run (cleanup). Cancellation is disabled from here on, as POSIX has it.
     void act_on_cancel(transmute::CpuState& state) {
-        const auto identity = process.current_thread()->identity;
+        const auto identity = process.current_thread_raw()->identity;
         {
             std::lock_guard lock(metadata);
             cancel_requests.erase(identity);
@@ -554,7 +554,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                                    bool write, bool attempt, bool unlock) {
         auto key = shared_rw_key(memory, address);
         if (!key) return einval;
-        const auto reader = std::pair{std::move(*key), process.current_thread()->identity};
+        const auto reader = std::pair{std::move(*key), process.current_thread_raw()->identity};
         const auto writer = static_cast<std::uint64_t>(shared_wait::owner_token()) << 32;
         if (!writer) return libsystem::darwin::enotsup;
         auto state = shared_rw_state(address);
@@ -606,7 +606,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     }
 
     std::uint32_t private_rwlock(const std::shared_ptr<Rwlock>& value, bool write, bool attempt) {
-        const auto identity = process.current_thread()->identity;
+        const auto identity = process.current_thread_raw()->identity;
         Rwlock::Waiter request{0, write};
         {
             std::lock_guard lock(metadata);
@@ -1166,7 +1166,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         }
         {
             std::lock_guard lock(worker->mutex);
-            if (worker->identity == process.current_thread()->identity) { state.x[0] = edeadlk; return; }
+            if (worker->identity == process.current_thread_raw()->identity) { state.x[0] = edeadlk; return; }
             if (worker->detached || worker->joining || worker->joined) { state.x[0] = einval; return; }
             worker->joining = true;
         }
@@ -1456,7 +1456,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
 
     void tlv(transmute::CpuState& state, transmute::GuestMemory& memory) {
         const auto descriptor = state.x[0];
-        auto thread = process.current_thread();
+        auto thread = process.current_thread_raw();
         // Fast path: every thread_local access of compiled code calls here.
         if (const auto cached = thread->tlv_addresses.find(descriptor); cached != thread->tlv_addresses.end()) {
             state.x[0] = cached->second;
@@ -1523,7 +1523,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         add("_pthread_create_from_mach_thread", [](auto& self, auto& s, auto& m) { self.create(s, m, Creation::from_mach); });
         add("_thread_create_running", [](auto& self, auto& s, auto& m) { self.create(s, m, Creation::mach); });
         add("_thread_terminate", [](auto& self, auto& s, auto&) {
-            const auto thread = self.process.current_thread();
+            const auto thread = self.process.current_thread_raw();
             if (!thread->mach_only || static_cast<std::uint32_t>(s.x[0]) != thread->identity) {
                 s.x[0] = 46;   // KERN_NOT_SUPPORTED: no asynchronous termination
                 return;
@@ -1574,7 +1574,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             s.x[0] = found == initial.end() ? 0 : found->second;
         });
         add("___alchemy_pthread_started", [](auto& self, auto& s, auto&) {
-            const auto identity = self.process.current_thread()->identity;
+            const auto identity = self.process.current_thread_raw()->identity;
             std::shared_ptr<Worker> worker;
             {
                 std::lock_guard lock(self.metadata);
@@ -1707,16 +1707,16 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             s.x[0] = 0;
         });
         add("___thread_selfid", [](auto& self, auto& s, auto&) {
-            s.x[0] = ThreadContext::darwin_id(self.process.current_thread()->identity);
+            s.x[0] = ThreadContext::darwin_id(self.process.current_thread_raw()->identity);
         });
         add("_pthread_self_is_exiting_np", [](auto& self, auto& s, auto&) {
-            s.x[0] = self.process.current_thread()->pthread_exiting;
+            s.x[0] = self.process.current_thread_raw()->pthread_exiting;
         });
         add("_pthread_threadid_np", [](auto& self, auto& s, auto& m) {
             if (!accessible(m, s.x[1], 8)) { s.x[0] = einval; return; }
             if (!s.x[0] || ProcessContext::fork_child_guard()) {
                 if (s.x[0] && s.x[0] != self.self()) { s.x[0] = esrch; return; }
-                m.write64(s.x[1], ThreadContext::darwin_id(self.process.current_thread()->identity));
+                m.write64(s.x[1], ThreadContext::darwin_id(self.process.current_thread_raw()->identity));
                 s.x[0] = 0;
                 return;
             }
@@ -1754,7 +1754,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (!function) { s.x[0] = 78; return; }
             const std::array<std::uint64_t, 3> arguments{s.x[0], s.x[1], s.x[2]};
             const auto result = EngineAdapter(self.process.calling_engine()).call(function->address, arguments);
-            s.x[0] = result == UINT64_MAX ? self.process.calling_engine().read32(self.process.current_thread()->errno_address) : 0;
+            s.x[0] = result == UINT64_MAX ? self.process.calling_engine().read32(self.process.current_thread_raw()->errno_address) : 0;
         });
         // pthread_kill(thread, signal): to this thread as raise; to another thread of this process, a signal that
         // stays pending for it until it unblocks it or waits for signals (process/process_model.cpp).
@@ -1774,7 +1774,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             const auto result = s.x[0] == own
                 ? EngineAdapter(self.process.calling_engine()).call(function->address, std::array<std::uint64_t, 1>{signal})
                 : EngineAdapter(self.process.calling_engine()).call(function->address, std::array<std::uint64_t, 2>{identity, signal});
-            s.x[0] = result == UINT64_MAX ? self.process.calling_engine().read32(self.process.current_thread()->errno_address) : 0;
+            s.x[0] = result == UINT64_MAX ? self.process.calling_engine().read32(self.process.current_thread_raw()->errno_address) : 0;
         });
         add("_sched_yield", [](auto&, auto& s, auto&) { std::this_thread::yield(); s.x[0] = 0; });
         add("_pthread_atfork", [](auto& self, auto& s, auto&) {
@@ -1789,13 +1789,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             bool terminated{};
             const auto bytes = m.read_string(s.x[0], 1, 64, &terminated);
             if (!terminated) { s.x[0] = 63; return; } // ENAMETOOLONG beyond MAXTHREADNAMESIZE - 1.
-            const auto identity = self.process.current_thread()->identity;
+            const auto identity = self.process.current_thread_raw()->identity;
             std::lock_guard lock(self.metadata); self.names[identity].assign(bytes.begin(), bytes.end()); s.x[0] = 0;
         });
         add("_pthread_getname_np", [](auto& self, auto& s, auto& m) {
             if (!s.x[2] || !accessible(m, s.x[1], s.x[2])) { s.x[0] = einval; return; }
             const auto own = self.self();
-            const auto current = self.process.current_thread()->identity;
+            const auto current = self.process.current_thread_raw()->identity;
             std::lock_guard lock(self.metadata);
             std::optional<std::uint64_t> identity;
             if (s.x[0] == own) identity = current;
@@ -1811,18 +1811,18 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             const auto qos = static_cast<std::uint32_t>(s.x[0]);
             const auto relative = static_cast<std::int32_t>(static_cast<std::uint32_t>(s.x[1]));
             if (!valid_qos(qos, relative)) { s.x[0] = einval; return; }
-            const auto thread = self.process.current_thread();
+            const auto thread = self.process.current_thread_raw();
             std::lock_guard lock(self.metadata);
             self.set_qos_locked(*thread, qos, relative);
             s.x[0] = 0;
         });
         add("_qos_class_self", [](auto& self, auto& s, auto&) {
-            s.x[0] = self.process.current_thread()->requested_qos;
+            s.x[0] = self.process.current_thread_raw()->requested_qos;
         });
         add("_pthread_get_qos_class_np", [](auto& self, auto& s, auto& m) {
             if ((s.x[1] && !accessible(m, s.x[1], 4)) || (s.x[2] && !accessible(m, s.x[2], 4))) { s.x[0] = einval; return; }
             const auto own = self.self();
-            const auto current = self.process.current_thread()->identity;
+            const auto current = self.process.current_thread_raw()->identity;
             std::lock_guard lock(self.metadata);
             std::optional<std::uint64_t> identity;
             if (s.x[0] == own) identity = current;
@@ -1838,7 +1838,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         // the mutex back), pthread_join and the cancellable sleep functions.
         add("_pthread_cancel", [](auto& self, auto& s, auto&) {
             const auto own = self.self();
-            const auto identity = self.process.current_thread()->identity;
+            const auto identity = self.process.current_thread_raw()->identity;
             std::lock_guard lock(self.metadata);
             std::uint64_t target = identity;
             if (s.x[0] != own) {
@@ -1857,7 +1857,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 const auto value = static_cast<std::uint32_t>(s.x[0]);
                 if (type ? value != 0 && value != 2 : value > 1) { s.x[0] = einval; return; }
                 if (s.x[1] && !accessible(m, s.x[1], 4)) { s.x[0] = einval; return; }
-                const auto thread = self.process.current_thread();
+                const auto thread = self.process.current_thread_raw();
                 std::lock_guard lock(self.metadata);
                 const auto def = std::pair{thread->pthread_exiting ? 0U : 1U, 2U};
                 auto it = self.cancel_modes.try_emplace(thread->identity, def.first, def.second).first;
@@ -1920,7 +1920,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (s.x[1] != 0) {
                 const std::array<std::uint64_t, 1> arguments{argument};
                 static_cast<void>(EngineAdapter(self.process.calling_engine()).call(function, arguments));
-                if (self.process.current_thread()->exit_value) EngineAdapter::require("thread exit from a nested guest callback");
+                if (self.process.current_thread_raw()->exit_value) EngineAdapter::require("thread exit from a nested guest callback");
             }
             s.x[0] = 0;
         });
@@ -1935,7 +1935,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         // (NULL for a port that names no thread of this process).
         add("_pthread_from_mach_thread_np", [](auto& self, auto& s, auto&) {
             const auto port = static_cast<std::uint32_t>(s.x[0]);
-            if (port == static_cast<std::uint32_t>(self.process.current_thread()->identity)) { s.x[0] = self.self(); return; }
+            if (port == static_cast<std::uint32_t>(self.process.current_thread_raw()->identity)) { s.x[0] = self.self(); return; }
             std::lock_guard lock(self.metadata);
             for (const auto& [identity, handle] : self.handles) {
                 if (static_cast<std::uint32_t>(identity) == port) { s.x[0] = handle; return; }
@@ -1976,11 +1976,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                     [owned](auto& s, auto& m) { s.x[0] = owned->lock_any(m, s.x[0], false); },
                     "alchemy.internal");
                 // Fast in-memory PTHREAD_MUTEX_NORMAL lock (+0 == 0x32aaaba7, +8 == 0, CAS +16: 0 -> owner_token).
-                static constexpr std::array<std::uint32_t, 24> code{
-                    0xb40002c0u, 0xf240081fu, 0x54000281u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
-                    0xeb06003fu, 0x540001e1u, 0xb9400801u, 0x350001a1u, 0xd53bd062u, 0xb4000162u,
-                    0xb9580043u, 0x91004001u, 0x885ffc24u, 0x35000064u, 0x8805fc23u, 0x35ffffa5u,
-                    0x35000064u, 0x52800000u, 0xd65f03c0u, 0xd5033f5fu, 0x58000050u, 0xd61f0200u};
+                // Zero owner_token (fork child before exec) falls through to slow so fork_child_guard enforces async-signal safety.
+                static constexpr std::array<std::uint32_t, 25> code{
+                    0xb40002e0u, 0xf240081fu, 0x540002a1u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
+                    0xeb06003fu, 0x54000201u, 0xb9400801u, 0x350001c1u, 0xd53bd062u, 0xb4000182u,
+                    0xb9580043u, 0x34000143u, 0x91004001u, 0x885ffc24u, 0x35000064u, 0x8805fc23u,
+                    0x35ffffa5u, 0x35000064u, 0x52800000u, 0xd65f03c0u, 0xd5033f5fu, 0x58000050u,
+                    0xd61f0200u};
                 process.install_export("/usr/lib/libSystem.B.dylib", "_pthread_mutex_lock", {emit_fast_path(code, host)});
             } else {
                 add("_pthread_mutex_lock", [](auto& self, auto& s, auto& m) { s.x[0] = self.lock_any(m, s.x[0], false); });
@@ -1989,13 +1991,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 const auto host = process.install_function("__alchemy_pthread_mutex_trylock_slow",
                     [owned](auto& s, auto& m) { s.x[0] = owned->lock_any(m, s.x[0], true); },
                     "alchemy.internal");
-                // Fast in-memory PTHREAD_MUTEX_NORMAL trylock (returns 0 or EBUSY=16).
-                static constexpr std::array<std::uint32_t, 26> code{
-                    0xb4000300u, 0xf240081fu, 0x540002c1u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
-                    0xeb06003fu, 0x54000221u, 0xb9400801u, 0x350001e1u, 0xd53bd062u, 0xb40001a2u,
-                    0xb9580043u, 0x91004001u, 0x885ffc24u, 0x35000064u, 0x8805fc23u, 0x35ffffa5u,
-                    0x35000064u, 0x52800000u, 0xd65f03c0u, 0xd5033f5fu, 0x52800200u, 0xd65f03c0u,
-                    0x58000050u, 0xd61f0200u};
+                // Fast in-memory PTHREAD_MUTEX_NORMAL trylock (returns 0 or EBUSY=16; zero owner_token -> slow).
+                static constexpr std::array<std::uint32_t, 27> code{
+                    0xb4000320u, 0xf240081fu, 0x540002e1u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
+                    0xeb06003fu, 0x54000241u, 0xb9400801u, 0x35000201u, 0xd53bd062u, 0xb40001c2u,
+                    0xb9580043u, 0x34000183u, 0x91004001u, 0x885ffc24u, 0x35000064u, 0x8805fc23u,
+                    0x35ffffa5u, 0x35000064u, 0x52800000u, 0xd65f03c0u, 0xd5033f5fu, 0x52800200u,
+                    0xd65f03c0u, 0x58000050u, 0xd61f0200u};
                 process.install_export("/usr/lib/libSystem.B.dylib", "_pthread_mutex_trylock", {emit_fast_path(code, host)});
             } else {
                 add("_pthread_mutex_trylock", [](auto& self, auto& s, auto& m) { s.x[0] = self.lock_any(m, s.x[0], true); });
@@ -2004,13 +2006,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 const auto host = process.install_function("__alchemy_pthread_mutex_unlock_slow",
                     [owned](auto& s, auto& m) { s.x[0] = owned->unlock_any(m, s.x[0]); },
                     "alchemy.internal");
-                // Fast in-memory PTHREAD_MUTEX_NORMAL unlock (CAS +16: owner_token -> 0; waiters/cross-thread/EPERM fall to slow).
-                static constexpr std::array<std::uint32_t, 26> code{
-                    0xb4000300u, 0xf240081fu, 0x540002c1u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
-                    0xeb06003fu, 0x54000221u, 0xb9400801u, 0x350001e1u, 0xd53bd062u, 0xb40001a2u,
-                    0xb9580043u, 0x91004001u, 0x885ffc24u, 0x6b03009fu, 0x54000061u, 0x8805fc3fu,
-                    0x35ffff85u, 0x6b03009fu, 0x54000061u, 0x52800000u, 0xd65f03c0u, 0xd5033f5fu,
-                    0x58000050u, 0xd61f0200u};
+                // Fast in-memory PTHREAD_MUTEX_NORMAL unlock (CAS +16: owner_token -> 0; zero owner_token/waiters/EPERM -> slow).
+                static constexpr std::array<std::uint32_t, 27> code{
+                    0xb4000320u, 0xf240081fu, 0x540002e1u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
+                    0xeb06003fu, 0x54000241u, 0xb9400801u, 0x35000201u, 0xd53bd062u, 0xb40001c2u,
+                    0xb9580043u, 0x34000183u, 0x91004001u, 0x885ffc24u, 0x6b03009fu, 0x54000061u,
+                    0x8805fc3fu, 0x35ffff85u, 0x6b03009fu, 0x54000061u, 0x52800000u, 0xd65f03c0u,
+                    0xd5033f5fu, 0x58000050u, 0xd61f0200u};
                 process.install_export("/usr/lib/libSystem.B.dylib", "_pthread_mutex_unlock", {emit_fast_path(code, host)});
             } else {
                 add("_pthread_mutex_unlock", [](auto& self, auto& s, auto& m) { s.x[0] = self.unlock_any(m, s.x[0]); });
@@ -2283,7 +2285,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             }
             const auto value = self.object(self.rwlocks, m, s.x[0], rwlock_size);
             if (!value) { s.x[0] = einval; return; }
-            const auto identity = self.process.current_thread()->identity;
+            const auto identity = self.process.current_thread_raw()->identity;
             std::lock_guard lock(value->gate);
             if (value->writer == identity) value->writer = 0;
             else { const auto found = value->readers.find(identity);
@@ -2297,7 +2299,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         add("_pthread_once", [](auto& self, auto& s, auto& m) {
             const auto value = self.object(self.once, m, s.x[0], 16);
             if (!value || s.x[1] == 0) { s.x[0] = einval; return; }
-            const auto identity = self.process.current_thread()->identity;
+            const auto identity = self.process.current_thread_raw()->identity;
             std::unique_lock lock(value->gate);
             while (value->owner != 0 && !value->complete) {
                 if (value->owner == identity) { s.x[0] = edeadlk; return; }
@@ -2308,7 +2310,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 value->owner = identity; lock.unlock();
                 try {
                     static_cast<void>(EngineAdapter(self.process.calling_engine()).call(s.x[1]));
-                    if (self.process.current_thread()->exit_value) EngineAdapter::require("thread exit from a nested guest callback");
+                    if (self.process.current_thread_raw()->exit_value) EngineAdapter::require("thread exit from a nested guest callback");
                 }
                 catch (...) { lock.lock(); value->owner = 0; value->changed.notify_all(); throw; }
                 lock.lock(); value->complete = true; value->owner = 0; value->changed.notify_all();
@@ -2319,7 +2321,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             const auto predicate = s.x[0], function = s.x[2], argument = s.x[1];
             const auto value = self.object(self.once, m, predicate, 8);
             if (!value || !function) throw std::runtime_error("invalid Darwin dispatch_once_f arguments");
-            const auto identity = self.process.current_thread()->identity;
+            const auto identity = self.process.current_thread_raw()->identity;
             std::unique_lock lock(value->gate);
             while (value->owner && !value->complete) {
                 if (value->owner == identity) throw std::runtime_error("recursive Darwin dispatch_once_f initialization");
@@ -2330,7 +2332,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 value->owner = identity; lock.unlock();
                 try { const std::array<std::uint64_t, 1> arguments{argument};
                     static_cast<void>(EngineAdapter(self.process.calling_engine()).call(function, arguments));
-                    if (self.process.current_thread()->exit_value) EngineAdapter::require("thread exit from a nested guest callback");
+                    if (self.process.current_thread_raw()->exit_value) EngineAdapter::require("thread exit from a nested guest callback");
                 } catch (...) { lock.lock(); value->owner = 0; value->changed.notify_all(); throw; }
                 lock.lock(); value->complete = true; value->owner = 0; m.write64(predicate, UINT64_MAX); value->changed.notify_all();
             }
@@ -2425,7 +2427,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             const auto recursive_owner = [](auto& self, auto& m, std::uint64_t address) {
                 if (!address || (address & 3) != 0 || !accessible(m, address, 8))
                     throw std::runtime_error("os_unfair_recursive_lock on an invalid lock");
-                const auto me = Impl::unfair_token(self.process.current_thread()->identity);
+                const auto me = Impl::unfair_token(self.process.current_thread_raw()->identity);
                 return (Impl::word(address).load(std::memory_order_acquire) & ~1u) == me;
             };
             add("_os_unfair_recursive_lock_lock_with_options", [recursive_owner](auto& self, auto& s, auto& m) {
@@ -2447,7 +2449,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 [must_own](auto& self, auto& s, auto& m) {
                     if (!s.x[0] || (s.x[0] & 3) != 0 || !accessible(m, s.x[0], 4, false))
                         throw std::runtime_error("os_unfair_lock assertion on an invalid lock");
-                    const auto me = Impl::unfair_token(self.process.current_thread()->identity);
+                    const auto me = Impl::unfair_token(self.process.current_thread_raw()->identity);
                     const bool owned = (Impl::word(s.x[0]).load(std::memory_order_acquire) & ~1u) == me;
                     if (owned != must_own)
                         throw std::runtime_error(must_own ? "os_unfair_lock is not owned by the current thread" : "os_unfair_lock is owned by the current thread");
@@ -2474,7 +2476,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 const auto value = self.object(self.mutexes, m, address, 4);
                 if (!value || !accessible(m, address, 8)) throw std::runtime_error("os_unfair_recursive_lock on an invalid lock");
                 std::lock_guard lock(value->gate);
-                return std::pair{value, value->owner == self.process.current_thread()->identity};
+                return std::pair{value, value->owner == self.process.current_thread_raw()->identity};
             };
             add("_os_unfair_recursive_lock_lock_with_options", [recursive_owner](auto& self, auto& s, auto& m) {
                 const auto [value, owned] = recursive_owner(self, m, s.x[0]);
@@ -2497,7 +2499,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 [must_own](auto& self, auto& s, auto& m) {
                     const auto value = self.object(self.mutexes, m, s.x[0], 4, false);
                     if (!value) throw std::runtime_error("os_unfair_lock assertion on an invalid lock");
-                    const auto identity = self.process.current_thread()->identity;
+                    const auto identity = self.process.current_thread_raw()->identity;
                     std::lock_guard lock(value->gate);
                     if ((value->owner == identity) != must_own)
                         throw std::runtime_error(must_own ? "os_unfair_lock is not owned by the current thread" : "os_unfair_lock is owned by the current thread");
@@ -2514,7 +2516,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         });
         add("_pthread_setspecific", [](auto& self, auto& s, auto& m) {
             const auto key = s.x[0];
-            const auto thread = self.process.current_thread();
+            const auto thread = self.process.current_thread_raw();
             if (thread->mach_only) { s.x[0] = einval; return; }
             const auto tsd = key < Impl::tsd_slots ? self.own_tsd() : 0;
             std::lock_guard lock(self.metadata);
@@ -2529,7 +2531,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 s.x[0] = tsd ? m.read64(tsd + key * 8) : 0;
                 return;
             }
-            const auto thread = self.process.current_thread(); std::lock_guard lock(self.metadata);
+            const auto thread = self.process.current_thread_raw(); std::lock_guard lock(self.metadata);
             const auto value = thread->key_values.find(key);
             s.x[0] = self.keys.contains(key) && value != thread->key_values.end() ? value->second : 0;
         };
@@ -2635,13 +2637,13 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         for (const auto name : {"___cxa_thread_atexit", "___cxa_thread_atexit_impl", "__tlv_atexit"}) {
             add(name, [](auto& self, auto& s, auto&) {
                 if (s.x[0] == 0) { s.x[0] = einval; return; }
-                self.process.current_thread()->finalizers.emplace_back(s.x[0], s.x[1]); s.x[0] = 0;
+                self.process.current_thread_raw()->finalizers.emplace_back(s.x[0], s.x[1]); s.x[0] = 0;
             });
         }
         add("___cxa_guard_acquire", [](auto& self, auto& s, auto& m) {
             const auto value = self.object(self.guards, m, s.x[0], 8);
             if (!value) throw std::runtime_error("invalid C++ guard address");
-            const auto identity = self.process.current_thread()->identity;
+            const auto identity = self.process.current_thread_raw()->identity;
             std::unique_lock lock(value->gate);
             if (m.read8(s.x[0]) != 0) value->complete = true;
             while (value->owner != 0 && !value->complete) {
@@ -2657,7 +2659,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 const auto value = self.object(self.guards, m, s.x[0], 8);
                 if (!value) throw std::runtime_error("invalid C++ guard address");
                 std::lock_guard lock(value->gate);
-                if (value->owner != self.process.current_thread()->identity) throw std::runtime_error("C++ guard released by wrong thread");
+                if (value->owner != self.process.current_thread_raw()->identity) throw std::runtime_error("C++ guard released by wrong thread");
                 value->complete = complete; value->owner = 0;
                 if (complete) m.write8(s.x[0], 1);
                 value->changed.notify_all(); s.x[0] = 0;
@@ -2687,7 +2689,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         process.install_export("/usr/lib/libSystem.B.dylib", "_pthread_exit", {exit_shim, ExportKind::function});
         process.syscall_extension = [owned](const auto& call, auto& state, auto&) -> std::optional<std::uint32_t> {
             if (call.immediate != 0xa1) return std::nullopt;
-            owned->process.current_thread()->exit_value = state.x[0];
+            owned->process.current_thread_raw()->exit_value = state.x[0];
             return 0;
         };
         process.join_workers = [owned] { owned->join_all(); };
@@ -2882,7 +2884,7 @@ DarwinThreads::ForkPeers DarwinThreads::park_for_fork() {
     auto& process = impl_->process;
     if (in_fork_handler() || Impl::hook_context().owner)
         return refuse("process fork inside pthread callbacks");
-    const auto caller = process.current_thread();
+    const auto caller = process.current_thread_raw();
     if (caller->mach_only) return refuse("process fork from a Mach-only thread");
     auto state = std::make_unique<ForkPeers::State>();
     state->owner = impl_;
@@ -2906,7 +2908,7 @@ DarwinThreads::ForkPeers DarwinThreads::park_for_fork() {
             if (!worker->context || !worker->engine) return refuse("unjoined pthread result at fork");
             if (worker->handle != handle || worker->context->engine != worker->engine.get())
                 return refuse("inconsistent pthread registry at fork");
-            if (worker->context == caller) {
+            if (worker->context.get() == caller) {
                 state->caller_worker = worker;
                 continue;
             }
@@ -3031,7 +3033,7 @@ void DarwinThreads::resume_fork_child() {
 }
 
 DarwinThreads::ForkKeys DarwinThreads::fork_keys() const {
-    const auto id = impl_->process.current_thread()->identity;
+    const auto id = impl_->process.current_thread_raw()->identity;
     std::lock_guard lock(impl_->metadata);
     const auto schedule = impl_->schedules.at(impl_->handles.at(id));
     return {impl_->next_key, impl_->keys, impl_->fork_handlers, schedule.policy, schedule.param};
@@ -3039,7 +3041,7 @@ DarwinThreads::ForkKeys DarwinThreads::fork_keys() const {
 
 std::uint64_t DarwinThreads::fork_caller_stack_size() const {
     if (&impl_->process.calling_engine() == &impl_->process.main_engine()) return impl_->process.main_stack_size;
-    const auto id = impl_->process.current_thread()->identity;
+    const auto id = impl_->process.current_thread_raw()->identity;
     std::lock_guard lock(impl_->metadata);
     return impl_->workers.at(impl_->handles.at(id))->stack_size;
 }
