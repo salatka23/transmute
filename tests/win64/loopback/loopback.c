@@ -103,7 +103,7 @@ static u32 malformed(void) {
     int n = 16;
     u32 value;
     RECORD(socket(23,1,6));             // IPv6
-    RECORD(socket(2,2,17));             // datagram
+    RECORD(socket(2,3,17));             // unsupported raw socket
     RECORD(socket(2,1,17));             // UDP with a stream type
     RECORD(socket(2,1,222));
     RECORD(WSASocketA(2,1,0,INVALID_PTR,0,0));

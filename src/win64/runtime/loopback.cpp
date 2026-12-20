@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -20,14 +21,18 @@ using Int = std::int32_t;
 struct Failure { unsigned code; };
 
 constexpr unsigned interrupted = 10004, fault = 10014, invalid = 10022, too_many = 10024,
-    would_block = 10035, not_socket = 10038, wrong_type = 10041, no_option = 10042,
+    would_block = 10035, not_socket = 10038, destination_required = 10039, message_size = 10040,
+    wrong_type = 10041, no_option = 10042,
     no_protocol = 10043, no_type = 10044, unsupported = 10045, no_family = 10047,
     in_use = 10048, unavailable = 10049, unreachable = 10051, connection_reset = 10054,
     no_buffers = 10055, connected = 10056, not_connected = 10057, shut_down = 10058,
     refused = 10061;
-constexpr Dword ipv4 = 2, stream = 1, tcp = 6, loopback = 0x0100007f; // 7f 00 00 01 in guest memory
-constexpr Dword peek = 2, dont_route = 4, wait_all = 8;
+constexpr Dword ipv4 = 2, stream = 1, datagram = 2, tcp = 6, udp = 17;
+constexpr Dword loopback = 0x0100007f; // 7f 00 00 01 in guest memory
+constexpr Dword oob = 1, peek = 2, dont_route = 4, wait_all = 8, partial = 0x8000;
 constexpr std::size_t endpoint_limit = 512, byte_limit = 64 * 1024, set_limit = 64;
+constexpr std::size_t packet_limit = 256, buffer_limit = 64;
+constexpr std::size_t max_payload = 65535 - 20 - 8; // IPv4 and UDP headers
 
 // The family is little-endian. Only the port and IPv4 address use network order.
 struct Address {
@@ -38,9 +43,15 @@ struct Address {
 struct Timeout { Int seconds, microseconds; };
 static_assert(sizeof(Address) == 16 && offsetof(Address,address) == 4 && sizeof(Timeout) == 8);
 
-Word input_port(Call& c, bool binding) {
-    if (!c.arg(1) || Int(c.arg(2)) < Int(sizeof(Address))) throw Failure{fault};
-    const auto a = c.memory.read<Address>(c.arg(1));
+enum class AddressUse { Bind, Destination, DatagramPeer };
+
+Word input_port(Call& c, unsigned index, AddressUse use) {
+    if (!c.arg(index) || Int(c.arg(index+1)) < Int(sizeof(Address))) throw Failure{fault};
+    const auto a = c.memory.read<Address>(c.arg(index));
+    const bool binding = use == AddressUse::Bind;
+    // A zero address can clear a UDP default peer. It never binds a
+    // wildcard endpoint or routes a packet outside the private namespace.
+    if (use == AddressUse::DatagramPeer && !a.address && (a.family == ipv4 || !a.family)) return 0;
     if (a.family != ipv4) throw Failure{binding ? fault : no_family};
     if (a.address != loopback) throw Failure{binding || !a.address ? unavailable : unreachable};
     if (!binding && !a.port) throw Failure{unavailable};
@@ -53,11 +64,92 @@ void check_address(Call& c, Va address, Va length) {
     c.memory.check_write(length,sizeof(Int));
 }
 
-void output_address(Call& c, Va address, Va length, Word port) {
+void output_address(Call& c, Va address, Va length, Word port, Dword ip = loopback) {
     check_address(c,address,length);
-    c.memory.write(address,Address{ipv4,__builtin_bswap16(port),loopback,{}});
+    c.memory.write(address,Address{ipv4,__builtin_bswap16(port),ip,{}});
     c.memory.write<Int>(length,sizeof(Address));
 }
+
+// Capture the Win64 WSABUF records before waiting. A scalar operation uses
+// the same copy path with one span and returns its count directly. No guest
+// pointer is converted into a host pointer, including zero-length entries.
+struct Buffers {
+    struct Span { Dword length, padding; Va data; };
+    static_assert(sizeof(Span) == 16 && offsetof(Span,data) == 8);
+    std::array<Span,buffer_limit> spans;
+    Dword count{1}, flags{};
+    std::size_t length{};
+    Va transferred{}, flags_out{};
+    unsigned address_index{};
+
+    Buffers(Call& c, Name name, bool receiving) {
+        if (name.starts_with("WSA")) {
+            if (name == "WSASendTo" || name == "WSARecvFrom") address_index = 5;
+            const unsigned async = address_index ? 7 : 5;
+            if (c.arg(async) || c.arg(async+1)) throw Failure{unsupported};
+            count = Dword(c.arg(2));
+            if (!count || count > spans.size()) throw Failure{invalid};
+            transferred = c.arg(3);
+            if (!transferred || !c.arg(1)) throw Failure{fault};
+            if (receiving) {
+                flags_out = c.arg(4);
+                if (!flags_out) throw Failure{fault};
+                flags = c.memory.read<Dword>(flags_out);
+            } else flags = Dword(c.arg(4));
+            check_result(c.memory);
+            c.memory.read(c.arg(1),spans.data(),count * sizeof(Span));
+        } else {
+            if (name == "sendto" || name == "recvfrom") address_index = 4;
+            if (Int(c.arg(2)) < 0) throw Failure{invalid};
+            spans[0] = {Dword(c.arg(2)),0,c.arg(1)};
+            flags = Dword(c.arg(3));
+        }
+        for (Dword i = 0; i < count; ++i) {
+            if (spans[i].length && !spans[i].data) throw Failure{fault};
+            length += spans[i].length;
+        }
+        if (length > UINT32_MAX) throw Failure{message_size};
+    }
+
+    void check_result(Memory& memory) const {
+        if (transferred) memory.check_write(transferred,sizeof(Dword));
+        if (flags_out) memory.check_write(flags_out,sizeof(Dword));
+    }
+
+    template<class Copy>
+    void visit(std::size_t size, Copy copy) const {
+        std::size_t offset{};
+        for (Dword i = 0; i < count && offset < size; ++i) {
+            const auto n = std::min<std::size_t>(spans[i].length,size - offset);
+            if (n) copy(spans[i].data,offset,n);
+            offset += n;
+        }
+    }
+
+    void gather(Memory& memory, std::byte* dst, std::size_t size) const {
+        visit(size,[&](Va address, std::size_t offset, std::size_t n) {
+            memory.read(address,dst + offset,n);
+        });
+    }
+
+    void check_output(Memory& memory, std::size_t size) const {
+        check_result(memory);
+        visit(size,[&](Va address, std::size_t, std::size_t n) { memory.check_write(address,n); });
+    }
+
+    void scatter(Memory& memory, const std::byte* src, std::size_t size) const {
+        visit(size,[&](Va address, std::size_t offset, std::size_t n) {
+            memory.write(address,src + offset,n);
+        });
+    }
+
+    Va complete(Memory& memory, std::size_t size) const {
+        if (!transferred) return size;
+        memory.write<Dword>(transferred,Dword(size));
+        if (flags_out) memory.write<Dword>(flags_out,0);
+        return 0;
+    }
+};
 
 // Win64 fd_set has a 32-bit count, four bytes of padding and SOCKET-sized
 // entries. Only touch the populated prefix, including on a timeout.
@@ -99,13 +191,33 @@ struct Connection {
     bool aborted{};
 };
 
+struct Packet {
+    Word source;
+    std::vector<std::byte> bytes;
+};
+
+struct Datagrams {
+    Word peer{};
+    bool implicit{}, disconnected{}, send_closed{}, receive_closed{};
+    std::size_t bytes{};
+    std::deque<Packet> inbox;
+
+    // A separate packet budget also bounds a sequence of empty datagrams.
+    bool room(std::size_t size) const {
+        return inbox.size() < packet_limit && size <= byte_limit - bytes;
+    }
+};
+
 struct Socket {
+    explicit Socket(bool message) { if (message) datagrams.emplace(); }
+
     Word port{};
     bool nonblocking{}, accepted{};
     unsigned connection_error{};
     std::size_t backlog{};
     std::deque<std::shared_ptr<Connection>> pending;
     std::shared_ptr<Connection> connection;
+    std::optional<Datagrams> datagrams;
 
     Direction& incoming() const { return accepted ? connection->to_server : connection->to_client; }
     Direction& outgoing() const { return accepted ? connection->to_client : connection->to_server; }
@@ -129,49 +241,66 @@ struct Loopback::Impl {
         return it->second;
     }
 
-    Va allocate() {
+    Va allocate(bool message = false) {
         // Keep the low 20 bits in a distinct handle range. Do not rewind the
         // token counter at cleanup, even when the new guest uses the same port.
         const auto token = next++;
         if ((next & 0xfffff) == 0xf0000) next += 0xf0000;
-        if (!sockets.try_emplace(token).second) throw Failure{too_many};
+        if (!sockets.try_emplace(token,message).second) throw Failure{too_many};
         return token;
     }
 
     Va create(Name name, Call& c) {
         if (Dword(c.arg(0)) != ipv4) throw Failure{no_family};
-        if (Dword(c.arg(1)) != stream) throw Failure{no_type};
-        const auto protocol = Dword(c.arg(2));
-        if (protocol && protocol != tcp) throw Failure{protocol == 17 ? wrong_type : no_protocol};
+        const auto type = Dword(c.arg(1)), protocol = Dword(c.arg(2));
+        if (type != stream && type != datagram) throw Failure{no_type};
+        if (protocol && protocol != (type == datagram ? udp : tcp))
+            throw Failure{protocol == udp || protocol == tcp ? wrong_type : no_protocol};
         // No protocol providers, socket groups, multipoint or registered I/O.
         // Overlapped-capable sockets can still use synchronous operations.
         if (name != "socket" && (c.arg(3) || Dword(c.arg(4)) || (Dword(c.arg(5)) & ~0x81u)))
             throw Failure{invalid};
         if (sockets.size() + queued >= endpoint_limit) throw Failure{too_many};
-        return allocate();
+        return allocate(type == datagram);
     }
 
-    Socket* owner(Word port) {
+    Socket* owner(Word port, bool message) {
         for (auto& [_,s] : sockets)
-            if (!s.accepted && s.port == port) return &s;
+            if (!s.accepted && s.port == port && s.datagrams.has_value() == message) return &s;
         return nullptr;
     }
 
-    Word choose_port() {
+    Word choose_port(bool message) {
         // At most one distinct port per live handle can be occupied.
         for (std::size_t i = 0; i <= sockets.size(); ++i) {
             const auto candidate = ephemeral++;
             if (!ephemeral) ephemeral = 49152;
-            if (!owner(candidate)) return candidate;
+            if (!owner(candidate,message)) return candidate;
         }
         throw Failure{no_buffers};
     }
 
     Va connect(Socket& s, Call& c) {
+        if (s.datagrams) {
+            const auto port = input_port(c,1,AddressUse::DatagramPeer);
+            auto& d = *s.datagrams;
+            if (port && !s.port) {
+                s.port = choose_port(true);
+                d.implicit = true;
+            }
+            if (d.peer != port) {
+                d.inbox.clear();
+                d.bytes = 0;
+                d.peer = port;
+            }
+            d.disconnected = !port;
+            changed.notify_all();
+            return 0;
+        }
         if (s.backlog) throw Failure{invalid};
         if (s.connection) throw Failure{connected};
-        const auto port = input_port(c,false);
-        auto* listener = owner(port);
+        const auto port = input_port(c,1,AddressUse::Destination);
+        auto* listener = owner(port,false);
         if (!listener || !listener->backlog || listener->pending.size() >= listener->backlog) {
             if (!s.nonblocking) throw Failure{refused};
             s.connection_error = refused;
@@ -180,7 +309,7 @@ struct Loopback::Impl {
         }
         if (sockets.size() + queued >= endpoint_limit) throw Failure{no_buffers};
         auto link = std::make_shared<Connection>();
-        link->client_port = s.port ? s.port : choose_port();
+        link->client_port = s.port ? s.port : choose_port(false);
         link->server_port = port;
         listener->pending.push_back(link);
         ++queued;
@@ -211,6 +340,7 @@ struct Loopback::Impl {
 
     Va accept(Lock& lock, Call& c) {
         const auto token = c.arg(0), address = c.arg(1), length = c.arg(2);
+        if (get(token).datagrams) throw Failure{unsupported};
         if (!get(token).backlog) throw Failure{invalid};
         if (address) check_address(c,address,length);
         auto& listener = await(lock,token,[](const Socket& s) { return !s.pending.empty(); });
@@ -246,6 +376,14 @@ struct Loopback::Impl {
 
     Va shutdown(Socket& s, Dword how) {
         if (how > 2) throw Failure{invalid};
+        if (s.datagrams) {
+            if (!s.datagrams->peer) throw Failure{not_connected};
+            if (how != 0) s.datagrams->send_closed = true;
+            // UDP still accepts incoming packets after SD_RECEIVE.
+            if (how != 1) s.datagrams->receive_closed = true;
+            changed.notify_all();
+            return 0;
+        }
         if (!s.connection) throw Failure{not_connected};
         if (how != 0) s.outgoing().eof = true;
         if (how != 1) {
@@ -260,14 +398,67 @@ struct Loopback::Impl {
         return 0;
     }
 
-    Va send(Lock& lock, Call& c) {
-        const auto token = c.arg(0), buffer = c.arg(1);
-        const auto length = Int(c.arg(2));
-        const auto flags = Dword(c.arg(3));
-        if (!get(token).connection) throw Failure{not_connected};
-        if (length < 0 || (flags & ~(dont_route | 1u))) throw Failure{invalid};
-        if (flags & 1) throw Failure{unsupported}; // MSG_OOB
-        if (length && !buffer) throw Failure{fault};
+    Datagrams* recipient(const Socket& sender, Word port) {
+        auto* peer = owner(port,true);
+        if (!peer) return nullptr;
+        auto& d = *peer->datagrams;
+        return d.peer && d.peer != sender.port ? nullptr : &d;
+    }
+
+    Va send_packet(Lock& lock, Call& c, const Buffers& buffers) {
+        const auto token = c.arg(0);
+        const auto index = buffers.address_index;
+        const auto port = index && c.arg(index) ? input_port(c,index,AddressUse::Destination)
+                                                 : get(token).datagrams->peer;
+        if (!port) throw Failure{index ? destination_required : not_connected};
+        if (get(token).datagrams->send_closed) throw Failure{shut_down};
+        if (buffers.length > max_payload) throw Failure{message_size};
+        if (buffers.length && !transfer) transfer = std::make_unique<std::byte[]>(byte_limit);
+        // Even a dropped packet must have valid input. A bad span cannot
+        // publish a partial packet or implicitly bind the sender.
+        buffers.gather(c.memory,transfer.get(),buffers.length);
+        if (!get(token).port) {
+            get(token).port = choose_port(true);
+            get(token).datagrams->implicit = true;
+        }
+        const auto writable = [&](const Socket& sender) {
+            if (sender.datagrams->send_closed) throw Failure{shut_down};
+            const auto* target = recipient(sender,port);
+            return !target || target->room(buffers.length) || target->receive_closed;
+        };
+        if (!writable(get(token))) {
+            await(lock,token,writable);
+            buffers.check_result(c.memory);
+            buffers.gather(c.memory,transfer.get(),buffers.length);
+        }
+        // No routing, ICMP or connection setup. Delivery to an unbound
+        // port or a socket filtering this source is silently lost.
+        const auto& sender = get(token);
+        auto* target = recipient(sender,port);
+        if (!target || !target->room(buffers.length))
+            return buffers.complete(c.memory,buffers.length);
+        Packet packet{sender.port,{}};
+        if (buffers.length) packet.bytes.assign(transfer.get(),transfer.get() + buffers.length);
+        target->inbox.push_back(std::move(packet));
+        Va result;
+        try { result = buffers.complete(c.memory,buffers.length); }
+        catch (...) {
+            target->inbox.pop_back();
+            throw;
+        }
+        target->bytes += buffers.length;
+        changed.notify_all();
+        return result;
+    }
+
+    Va send(Lock& lock, Name name, Call& c) {
+        const auto token = c.arg(0);
+        const bool message = get(token).datagrams.has_value();
+        if (!message && !get(token).connection) throw Failure{not_connected};
+        const Buffers buffers(c,name,false);
+        if (buffers.flags & (oob | partial)) throw Failure{unsupported};
+        if (buffers.flags & ~dont_route) throw Failure{invalid};
+        if (message) return send_packet(lock,c,buffers);
         const auto writable = [&](const Socket& s) {
             const auto& out = s.outgoing();
             if (out.eof) throw Failure{shut_down};
@@ -276,36 +467,75 @@ struct Loopback::Impl {
                 changed.notify_all();
                 throw Failure{connection_reset};
             }
-            return !length || out.bytes.size() < byte_limit;
+            return !buffers.length || out.bytes.size() < byte_limit;
         };
         // One transfer buffer per namespace, even with many blocked senders.
         // Probe before a possible wait, then copy again under the lock when
         // there is room. A fault cannot publish a prefix of a failed send.
-        const auto limit = std::min<std::size_t>(length,byte_limit);
+        const auto limit = std::min(buffers.length,byte_limit);
         if (limit && !transfer) transfer = std::make_unique<std::byte[]>(byte_limit);
         if (!writable(get(token)) && !get(token).nonblocking)
-            c.memory.read(buffer,transfer.get(),limit);
+            buffers.gather(c.memory,transfer.get(),limit);
         auto& out = await(lock,token,writable).outgoing().bytes;
         const auto size = std::min(limit,byte_limit - out.size());
-        if (size) {
-            c.memory.read(buffer,transfer.get(),size);
-            out.insert(out.end(),transfer.get(),transfer.get() + size);
-            changed.notify_all();
+        if (!size) return buffers.complete(c.memory,0);
+        buffers.gather(c.memory,transfer.get(),size);
+        out.insert(out.end(),transfer.get(),transfer.get() + size);
+        Va result;
+        try { result = buffers.complete(c.memory,size); }
+        catch (...) {
+            out.resize(out.size() - size);
+            throw;
         }
-        return size;
+        changed.notify_all();
+        return result;
     }
 
-    Va receive(Lock& lock, Call& c) {
-        const auto token = c.arg(0), buffer = c.arg(1);
-        const auto length = Int(c.arg(2));
-        const auto flags = Dword(c.arg(3));
-        if (!get(token).connection) throw Failure{not_connected};
-        if (length <= 0 || (flags & ~(peek | wait_all | 1u))) throw Failure{invalid};
-        if ((flags & 1) || ((flags & wait_all) && ((flags & peek) || std::size_t(length) > byte_limit)))
+    Va receive_packet(Lock& lock, Call& c, const Buffers& buffers) {
+        const auto token = c.arg(0);
+        if (!get(token).port) throw Failure{invalid};
+        const auto index = buffers.address_index;
+        const auto address = index ? c.arg(index) : 0;
+        const auto length = address ? c.arg(index+1) : 0;
+        if (address) check_address(c,address,length);
+        buffers.check_output(c.memory,std::min(buffers.length,max_payload));
+        auto& d = *await(lock,token,[&](const Socket& s) {
+            if (s.datagrams->receive_closed) throw Failure{shut_down};
+            if (!index && s.datagrams->disconnected) throw Failure{not_connected};
+            return !s.datagrams->inbox.empty();
+        }).datagrams;
+        const auto& packet = d.inbox.front();
+        const auto size = packet.bytes.size();
+        const auto count = std::min(size,buffers.length);
+        // Permissions may have changed while sleeping. Validate all outputs
+        // again before the first store, and dequeue only after the last.
+        buffers.check_output(c.memory,count);
+        if (address) output_address(c,address,length,packet.source);
+        buffers.scatter(c.memory,packet.bytes.data(),count);
+        const auto result = buffers.complete(c.memory,count);
+        if (!(buffers.flags & peek)) {
+            d.bytes -= size;
+            d.inbox.pop_front();
+            changed.notify_all();
+        }
+        if (count < size) throw Failure{message_size};
+        return result;
+    }
+
+    Va receive(Lock& lock, Name name, Call& c) {
+        const auto token = c.arg(0);
+        const bool message = get(token).datagrams.has_value();
+        if (!message && !get(token).connection) throw Failure{not_connected};
+        const Buffers buffers(c,name,true);
+        const auto flags = buffers.flags;
+        if (flags & (oob | partial)) throw Failure{unsupported};
+        if (flags & ~(peek | wait_all)) throw Failure{invalid};
+        if ((flags & wait_all) && (message || (flags & peek) || buffers.length > byte_limit))
             throw Failure{unsupported};
-        if (!buffer) throw Failure{fault};
-        const auto size = std::min<std::size_t>(length,byte_limit);
-        c.memory.check_write(buffer,size);
+        if (message) return receive_packet(lock,c,buffers);
+        if (!buffers.length) throw Failure{invalid};
+        const auto size = std::min(buffers.length,byte_limit);
+        buffers.check_output(c.memory,size);
         auto& in = await(lock,token,[&](const Socket& s) {
             if (s.incoming().receive_closed) throw Failure{shut_down};
             if (s.connection->aborted) throw Failure{connection_reset};
@@ -313,15 +543,17 @@ struct Loopback::Impl {
             return s.incoming().eof || s.incoming().bytes.size() >= ((flags & wait_all) ? size : 1);
         }).incoming().bytes;
         const auto count = std::min(size,in.size());
-        if (!count) return 0;
+        if (!count) return buffers.complete(c.memory,0);
         // A nonempty queue always has the transfer buffer allocated by send.
         std::copy_n(in.begin(),count,transfer.get());
-        c.memory.write(buffer,transfer.get(),count);
+        buffers.check_output(c.memory,count);
+        buffers.scatter(c.memory,transfer.get(),count);
+        const auto result = buffers.complete(c.memory,count);
         if (!(flags & peek)) {
             in.erase(in.begin(),in.begin() + count);
             changed.notify_all();
         }
-        return count;
+        return result;
     }
 
     Va ioctl(Socket& s, Call& c) {
@@ -332,9 +564,11 @@ struct Loopback::Impl {
             s.nonblocking = c.memory.read<Dword>(address) != 0;
             changed.notify_all();
             return 0;
-        case 0x4004667f: // FIONREAD
-            c.memory.write<Dword>(address,s.connection ? Dword(s.incoming().bytes.size()) : 0);
+        case 0x4004667f: { // Winsock FIONREAD sums all queued datagram payloads.
+            const auto bytes = s.datagrams ? s.datagrams->bytes : s.connection ? s.incoming().bytes.size() : 0;
+            c.memory.write<Dword>(address,Dword(bytes));
             return 0;
+        }
         default: throw Failure{invalid};
         }
     }
@@ -348,7 +582,11 @@ struct Loopback::Impl {
         case 2: value = s.backlog != 0; break; // SO_ACCEPTCONN
         case 0x1001: case 0x1002: value = byte_limit; break; // SO_SNDBUF, SO_RCVBUF
         case 0x1007: value = s.connection_error; break; // SO_ERROR
-        case 0x1008: value = stream; break; // SO_TYPE
+        case 0x1008: value = s.datagrams ? datagram : stream; break; // SO_TYPE
+        case 0x2003: // SO_MAX_MSG_SIZE
+            if (!s.datagrams) throw Failure{no_option};
+            value = max_payload;
+            break;
         default: throw Failure{no_option};
         }
         if (!address || !length || c.memory.read<Int>(length) < 4) throw Failure{fault};
@@ -359,8 +597,15 @@ struct Loopback::Impl {
         return 0;
     }
 
-    static bool ready(const Socket& s, unsigned index) {
+    bool ready(const Socket& s, unsigned index) {
         if (index == 2) return s.connection_error != 0;
+        if (s.datagrams) {
+            const auto& d = *s.datagrams;
+            if (!index) return !d.inbox.empty() || d.receive_closed;
+            if (d.send_closed) return false;
+            const auto* target = d.peer ? recipient(s,d.peer) : nullptr;
+            return !target || target->room(1) || target->receive_closed;
+        }
         if (s.backlog) return !index && !s.pending.empty();
         if (!s.connection) return false;
         if (!index) {
@@ -412,8 +657,10 @@ struct Loopback::Impl {
         if (stopping) throw Failure{interrupted};
         if (name == "socket" || name == "WSASocketA" || name == "WSASocketW") return create(name,c);
         if (name == "accept") return accept(lock,c);
-        if (name == "send") return send(lock,c);
-        if (name == "recv") return receive(lock,c);
+        if (name == "send" || name == "sendto" || name == "WSASend" || name == "WSASendTo")
+            return send(lock,name,c);
+        if (name == "recv" || name == "recvfrom" || name == "WSARecv" || name == "WSARecvFrom")
+            return receive(lock,name,c);
         if (name == "select") return select(lock,c);
         if (name == "__WSAFDIsSet") {
             DescriptorSet set;
@@ -427,12 +674,14 @@ struct Loopback::Impl {
         if (name == "closesocket") return close(token,s);
         if (name == "bind") {
             if (s.port) throw Failure{invalid};
-            const auto port = input_port(c,true);
-            if (port && owner(port)) throw Failure{in_use};
-            s.port = port ? port : choose_port();
+            const auto port = input_port(c,1,AddressUse::Bind);
+            const bool message = s.datagrams.has_value();
+            if (port && owner(port,message)) throw Failure{in_use};
+            s.port = port ? port : choose_port(message);
             return 0;
         }
         if (name == "listen") {
+            if (s.datagrams) throw Failure{unsupported};
             if (s.connection) throw Failure{connected};
             if (!s.port) throw Failure{invalid};
             const auto backlog = Int(c.arg(1));
@@ -447,12 +696,15 @@ struct Loopback::Impl {
         if (name == "getsockopt") return option(s,c);
         if (name == "getsockname" || name == "getpeername") {
             Word port = s.port;
+            Dword ip = loopback;
             if (name == "getpeername") {
-                if (!s.connection) throw Failure{not_connected};
-                port = s.accepted ? s.connection->client_port : s.connection->server_port;
-            }
+                if (s.datagrams) port = s.datagrams->peer;
+                else if (s.connection) port = s.accepted ? s.connection->client_port : s.connection->server_port;
+                else throw Failure{not_connected};
+                if (!port) throw Failure{not_connected};
+            } else if (s.datagrams && s.datagrams->implicit && !s.datagrams->peer) ip = 0;
             if (!port) throw Failure{invalid};
-            output_address(c,c.arg(1),c.arg(2),port);
+            output_address(c,c.arg(1),c.arg(2),port,ip);
             return 0;
         }
         throw Failure{unsupported};
@@ -464,8 +716,8 @@ Loopback::~Loopback() = default;
 
 bool Loopback::supports(Name name) {
     constexpr Name names[]{"socket","WSASocketA","WSASocketW","bind","listen","connect","accept",
-        "closesocket","send","recv","shutdown","getsockname","getpeername","ioctlsocket","select",
-        "__WSAFDIsSet","getsockopt"};
+        "closesocket","send","recv","sendto","recvfrom","WSASend","WSARecv","WSASendTo","WSARecvFrom",
+        "shutdown","getsockname","getpeername","ioctlsocket","select","__WSAFDIsSet","getsockopt"};
     return std::ranges::find(names,name) != std::end(names);
 }
 

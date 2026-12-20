@@ -159,6 +159,12 @@ win64_fixture(loopback SOURCE "${loopback_tests}/loopback.c" HEADERS "${api_head
 add_test(NAME win64_m4_loopback COMMAND "${Python3_EXECUTABLE}" -B "${loopback_tests}/verify.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/loopback.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_loopback PROPERTIES TIMEOUT 60)
+win64_import_library(datagrams "${loopback_tests}")
+win64_fixture(datagrams SOURCE "${loopback_tests}/datagrams.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/loopback_kernel32.lib" "${guest_dir}/datagrams.lib")
+add_test(NAME win64_m4_datagrams COMMAND "${Python3_EXECUTABLE}" -B "${loopback_tests}/datagrams.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/datagrams.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m4_datagrams PROPERTIES TIMEOUT 60)
 
 win64_fixture(math64 DLL ENTRY DllMain HEADERS "${api_header}" "${guest_source}/math64.def"
     LINK_FLAGS "/def:${guest_source}/math64.def" /base:0x140000000)

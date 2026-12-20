@@ -10,8 +10,8 @@ namespace transmute::win64 {
 
 class Call;
 
-// One private Winsock namespace per runtime. All endpoints, port numbers
-// and queued bytes exist only in this object. There is no host transport.
+// One private Winsock namespace per runtime. TCP streams and UDP datagrams
+// have independent port spaces. No endpoint or payload uses a host transport.
 class Loopback {
 public:
     Loopback();
@@ -21,7 +21,7 @@ public:
 
     static bool supports(std::string_view name);
     // The caller has checked WSAStartup. Release the startup lock before
-    // calls that can wait (accept, send, recv and select).
+    // calls that can wait (accept, select, and all send/receive variants).
     std::optional<Va> dispatch(std::string_view name, Call& call);
     void request_stop(); // terminal, wakes all waiters before worker join
     void reset();        // final WSACleanup, permits another WSAStartup

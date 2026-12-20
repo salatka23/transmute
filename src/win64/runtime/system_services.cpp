@@ -286,7 +286,9 @@ struct Winsock {
         }
         // Keep creation atomic with final cleanup. Release the startup lock
         // before any wait so a peer can send, close, or cancel the operation.
-        if (name=="accept" || name=="recv" || name=="send" || name=="select") lock.unlock();
+        if (name=="accept" || name=="recv" || name=="send" || name=="select" ||
+            name=="recvfrom" || name=="sendto" || name=="WSARecv" || name=="WSASend" ||
+            name=="WSARecvFrom" || name=="WSASendTo") lock.unlock();
         return loopback.dispatch(name,c).value();
     }
 };
@@ -325,8 +327,10 @@ std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
         case 14: return "ntohl";
         case 15: return "ntohs";
         case 16: return "recv";
+        case 17: return "recvfrom";
         case 18: return "select";
         case 19: return "send";
+        case 20: return "sendto";
         case 22: return "shutdown";
         case 23: return "socket";
         case 111: return "WSAGetLastError";
