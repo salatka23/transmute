@@ -1,0 +1,9 @@
+[
+  {"args": ["0"], "exit": 73, "stdout": "10:15137:2142165220\ninitializers=1, seed=6\n"},
+  {"args": ["1"], "exit": 104, "stdout": "10092:2147014404:1076099590\ninitializers=1, seed=6\n"},
+  {"args": ["7"], "exit": 24, "stdout": "1175952268:1805390260:2049264166\ninitializers=1, seed=6\n"},
+  {"args": ["8"], "exit": 54, "stdout": "1896747015:572638838:927154241\ninitializers=1, seed=6\n"},
+  {"args": ["17"], "exit": 54, "stdout": "1435393710:1420527510:228118280\ninitializers=1, seed=6\n"},
+  {"args": ["53"], "exit": 96, "stdout": "960982898:1883904472:2099876684\ninitializers=1, seed=6\n"},
+  {"args": ["1025"], "exit": 104, "stdout": "924460012:1515325316:1046734470\ninitializers=1, seed=6\n"}
+]

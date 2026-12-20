@@ -298,6 +298,53 @@ Token Metadata::owner(Token member) const {
     return 0x02000000 | (first-1);
 }
 
+Token Metadata::initializer(Token type) const {
+    if ((type >> 24) != 2) fail("type initializer requires a TypeDef");
+    const auto rid = type & 0xffffff;
+    const auto start = cell(2,rid,5);
+    const auto end = rid < count(2) ? cell(2,rid+1,5) : count(6)+1;
+    if (!start || start > end || end > count(6)+1) fail("invalid TypeDef method range");
+    Token found{};
+    for (Word i = start; i < end; ++i) {
+        if ((cell(6,i,2) & 0x1000) && string(cell(6,i,3)) == ".cctor") {
+            if (found) fail("duplicate type initializer");
+            found = 0x06000000 | i;
+        }
+    }
+    return found;
+}
+
+// ECMA-335 II.22.18. FieldRVA is an image-relative data record, never
+// an address supplied by CIL. Check the declared field size independently
+// of the destination array length, including compiler-generated structs.
+std::vector<Byte> Metadata::field_data(Token field, Word length) const {
+    const auto rid = field & 0xffffff;
+    if ((field >> 24) != 4 || (cell(4,rid,0) & 0x110) != 0x110) fail("expected static RVA field");
+    Word rva{}, size{};
+    for (Word i = 1; i <= count(29); ++i) if (cell(29,i,1) == rid) {
+        if (rva) fail("duplicate FieldRVA");
+        rva = cell(29,i,0);
+    }
+    Reader in{blob(cell(4,rid,2))};
+    if (in.byte() != 6) fail("invalid field data signature");
+    const auto declared = type(in);
+    switch (declared.kind) {
+    case Boolean: case I1: case U1: size = 1; break;
+    case Char: case I2: case U2: size = 2; break;
+    case I4: case U4: case R4: size = 4; break;
+    case I8: case U8: case R8: size = 8; break;
+    case ValueType:
+        if ((declared.token >> 24) != 2) fail("external FieldRVA value type");
+        for (Word i = 1; i <= count(15); ++i)
+            if (cell(15,i,2) == (declared.token & 0xffffff)) size = cell(15,i,1);
+        break;
+    default: fail("unsupported FieldRVA type");
+    }
+    if (!rva || !size || length > size || rva > size_ || size > size_-rva)
+        fail("invalid FieldRVA size or location");
+    return load(rva,length);
+}
+
 Method Metadata::describe(Token token) const {
     const auto table = token >> 24, rid = token & 0xffffff;
     Method m;

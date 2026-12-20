@@ -69,6 +69,8 @@ public:
     Bytes blob(Word offset) const;
     Type type(Reader& in, unsigned depth = 0) const;
     Token owner(Token member) const;
+    Token initializer(Token type) const;
+    std::vector<Byte> field_data(Token field, Word length) const;
 
 private:
     struct Table {

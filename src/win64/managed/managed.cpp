@@ -5,6 +5,8 @@
 #include <charconv>
 #include <cmath>
 #include <deque>
+#include <cstring>
+#include <set>
 #include <iomanip>
 #include <locale>
 #include <sstream>
@@ -16,7 +18,7 @@ using namespace detail;
 
 // CIL stack values are explicitly tagged. Object references index the
 // invocation's managed heap. No CIL integer can become a native pointer.
-enum class Kind { Int, Long, Native, Float, Ref, Argument, Local, Element, Field, Static, Box };
+enum class Kind { Int, Long, Native, Float, Ref, Handle, Argument, Local, Element, Field, Static, Box };
 struct Value {
     Va bits{};
     Kind kind{};
@@ -230,6 +232,7 @@ class Machine {
     Result result_;
     std::deque<Item> heap_;
     std::map<Token,Value> literals_, statics_;
+    std::set<Token> initialized_;
     std::map<Token,std::vector<bool>> starts_;
     struct Frame { std::vector<Value> args, locals; };
     std::map<Word,Frame> frames_;
@@ -300,11 +303,27 @@ class Machine {
         default: fail("expected managed address");
         }
     }
-    Value field_address(Token token, bool shared, Value ref) {
+    // ECMA-335 I.8.9.5 and II.10.5.3. Single-threaded managed execution:
+    // recursive access during initialization observes the current fields.
+    // BeforeFieldInit classes can defer work until first static field use.
+    void initialize(Token owner, bool field, unsigned depth) {
+        if (initialized_.contains(owner)) return;
+        if (!field && (metadata_.cell(2,owner & 0xffffff,0) & 0x100000)) return;
+        initialized_.insert(owner);
+        if (const auto token = metadata_.initializer(owner)) {
+            const auto& init = metadata_.method(token);
+            if (init.signature.instance || !init.signature.args.empty() || init.signature.result.kind != Void ||
+                !init.dll.empty()) fail("invalid type initializer");
+            call(init,{},depth+1);
+        }
+    }
+    Value field_address(Token token, bool shared, Value ref, unsigned depth) {
         const auto rid = token & 0xffffff;
         if ((token >> 24) != 4 || !!(metadata_.cell(4,rid,0)&16) != shared) fail("invalid field");
-        auto& fields = shared ? statics_ : object(ref,Item::Instance).fields;
-        if (!shared && metadata_.owner(token) != object(ref).type) fail("invalid field owner");
+        const auto owner = metadata_.owner(token);
+        if (shared) initialize(owner,true,depth);
+        else if (owner != object(ref,Item::Instance).type) fail("invalid field owner");
+        auto& fields = shared ? statics_ : object(ref).fields;
         if (!fields.contains(token)) {
             Reader sig{metadata_.blob(metadata_.cell(4,rid,2))};
             if (sig.byte() != 6) fail("invalid field signature");
@@ -461,10 +480,37 @@ class Machine {
         return out;
     }
 
+    void initialize_array(Value array, Value handle) {
+        if (handle.kind != Kind::Handle) fail("InitializeArray requires a field handle");
+        auto& item = object(array,Item::Sequence);
+        if (!item.type) fail("InitializeArray requires a primitive element type");
+        const auto kind = element_type(item.type);
+        unsigned size{};
+        switch (kind) {
+        case Boolean: case I1: case U1: size = 1; break;
+        case Char: case I2: case U2: size = 2; break;
+        case I4: case U4: case R4: size = 4; break;
+        case I8: case U8: case R8: size = 8; break;
+        default: fail("unsupported InitializeArray element type");
+        }
+        const auto bytes = metadata_.field_data(handle.bits,static_cast<Word>(item.elements.size()*size));
+        for (std::size_t i = 0; i < item.elements.size(); ++i) {
+            Va raw{};
+            std::memcpy(&raw,bytes.data()+i*size,size);
+            if (kind == R4) item.elements[i] = Value::fp(std::bit_cast<float>(static_cast<Word>(raw)));
+            else if (kind == R8) item.elements[i] = {raw,Kind::Float};
+            else item.elements[i] = convert({raw,Kind::Long},kind);
+        }
+    }
+
     Value external(const Method& m, std::span<const Value> args, Token constraint) {
         const auto& type = m.type;
         const auto& name = m.name;
         const auto kind = primitive(type);
+        if (type == "System.Runtime.CompilerServices.RuntimeHelpers" && name == "InitializeArray" && args.size() == 2) {
+            initialize_array(args[0],args[1]);
+            return {};
+        }
         if (type == "System.Console" && (name == "WriteLine" || name == "Write") && !m.signature.instance) {
             if (!host_.write) fail("no managed stdout service");
             std::string message;
@@ -557,6 +603,8 @@ class Machine {
             if (depth >= 256) fail("managed recursion depth limit");
             if (incoming.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
             ++result_.methods;
+            if ((m.token >> 24) == 6 && m.name != ".cctor" && (!m.signature.instance || m.name == ".ctor"))
+                initialize(m.owner,false,depth);
             if (!m.dll.empty()) return native(m,incoming);
             if ((m.token >> 24) == 10) return external(m,incoming,constraint);
             if (!starts_.contains(m.token)) starts_.emplace(m.token,boundaries(m.code));
@@ -763,7 +811,7 @@ class Machine {
                     const auto token = in.number(4);
                     const bool shared = op >= 0x7e, store = op == 0x7d || op == 0x80;
                     const auto value = store ? pop() : Value{};
-                    const auto ref = field_address(token,shared,shared ? Value{} : pop());
+                    const auto ref = field_address(token,shared,shared ? Value{} : pop(),depth);
                     if (value.address()) fail("storing a managed address");
                     if (store) dereference(ref) = value;
                     else push(op == 0x7c || op == 0x7f ? ref : dereference(ref));
@@ -799,6 +847,13 @@ class Machine {
                     auto& boxed = object(ref,Item::Box);
                     if (boxed.type != type) fail("invalid unbox type");
                     push(op == 0x79 ? Value::address(Kind::Box,ref.bits,0) : boxed.elements.at(0));
+                    break;
+                }
+                case 0xd0: {
+                    const auto token = in.number(4);
+                    if ((token >> 24) != 4) fail("unsupported ldtoken operand");
+                    metadata_.owner(token); // validate the field before publishing the handle
+                    push({token,Kind::Handle});
                     break;
                 }
                 case 0xd1: push(convert(pop(),U2)); break;

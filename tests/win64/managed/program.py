@@ -20,6 +20,7 @@ def emit(a):
     increment, inc = a.method("Increment", [0, 1, 8, 8])
     adjust, obj = a.method("Adjust", [0, 1, 8, 8], [7, 3, 0x12, 8, 8, 8])
     ctor_method, ctor = a.method(".ctor", [0x20, 0, 1])
+    _, initialize = a.method(".cctor", [0, 0, 1])
 
     main.token(0x72, a.user("Transmute λ "))
     main.token(0x28, write)
@@ -98,8 +99,6 @@ def emit(a):
     obj.token(0x7c, slot)                   # &instance.Slot
     obj.emit(0x02)
     obj.token(0x28, refstep)
-    obj.token(0x7f, seed)                   # &Program.Seed
-    obj.emit(0x18, 0x54)
     obj.emit(0x12, 1, 0x06)
     obj.token(0x7c, slot)
     obj.token(0x70, 0x01000000 | i32)        # cpobj int32
@@ -114,3 +113,8 @@ def emit(a):
     obj.emit(0x12, 2)
     obj.token(0x71, 0x01000000 | i32)        # ldobj int32
     obj.emit(0x2a)
+
+
+    initialize.emit(0x18)
+    initialize.token(0x80, seed)            # Program.Seed = 2
+    initialize.emit(0x2a)

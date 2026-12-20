@@ -83,7 +83,7 @@ int main(int argc, char** argv) try {
     const auto root = f.base + f.memory.read<Word>(header+8);
     managed::detail::Metadata metadata(f.memory,f.base,f.image.size(),f.cli);
     const auto entry = metadata.entry();
-    check(entry == 0x06000001 && metadata.count(6) == 8 && metadata.count(10) == 5 &&
+    check(entry == 0x06000001 && metadata.count(6) == 9 && metadata.count(10) == 5 &&
           metadata.method(entry).name == "Main" && metadata.method(entry).locals.size() == 4 &&
           metadata.method(0x06000003).name == "Factorial","CLI table, fat/tiny header or heap");
     const auto body = f.base + metadata.cell(6,1,0);
@@ -109,6 +109,8 @@ int main(int argc, char** argv) try {
     f.corrupt(f.base+metadata.cell(6,6,0)+1,Word{0x002a000f},"invalid byref return");
     f.corrupt(adjust+6,Byte{0x14},"null or invalid object");
     f.corrupt(adjust+8,Word{0x04000002},"invalid field");
+    // A type initializer cannot store into an instance field using stsfld.
+    f.corrupt(f.base+metadata.cell(6,9,0)+3,Word{0x04000001},"method 0x06000009 IL_0001");
     f.rejects("instruction limit","100",32);
     f.rejects("instruction limit","100",1030);
     check(!f.progress.empty() && f.progress.back() == 1024,"managed loop cancellation checkpoint");
@@ -139,7 +141,7 @@ int main(int argc, char** argv) try {
         allocations += result.allocations;
     }
     check(f.native_calls == 14,"native callback count");
-    std::printf("managed cases=14 rejected=24 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+    std::printf("managed cases=14 rejected=25 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
                 instructions,methods,f.native_calls,allocations,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;
