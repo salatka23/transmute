@@ -28,7 +28,7 @@ constexpr Va graphics_budget = 512ull << 20;
 
 enum Kind : unsigned {
     Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, SwapChain,
-    ShaderView, Sampler, KindCount
+    ShaderView, Sampler, BlendState, KindCount
 };
 struct Failure { Dword code; };
 
@@ -55,7 +55,8 @@ constexpr Guid interfaces[KindCount] = {
     {0xea82e40d,0x51dc,0x4f33,{0x93,0xd4,0xdb,0x7c,0x91,0x25,0xae,0x8c}},
     {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}},
     {0xb0e06fe0,0x8192,0x4e1a,{0xb1,0xca,0x36,0xd7,0x41,0x47,0x10,0xb2}},
-    {0xda6fea51,0x564c,0x4487,{0x98,0x10,0xf0,0xd0,0xf9,0xb4,0xe3,0xa5}}
+    {0xda6fea51,0x564c,0x4487,{0x98,0x10,0xf0,0xd0,0xf9,0xb4,0xe3,0xa5}},
+    {0x75b68faa,0x347d,0x4159,{0x8f,0x45,0xa0,0x64,0x0f,0x01,0xcd,0x9a}}
 };
 
 struct Description {
@@ -68,6 +69,67 @@ static_assert(sizeof(Guid) == 16 && sizeof(Description) == 44 && sizeof(Mapping)
 struct InputElement { Va name; Dword index, format, slot, offset, classification, step; };
 struct BufferDescription { Dword size, usage, bind, cpu, misc, stride; };
 static_assert(sizeof(InputElement) == 32 && sizeof(BufferDescription) == 24 && sizeof(metal::Viewport) == 24);
+
+struct BlendTarget {
+    Dword enabled, source, destination, operation, alpha_source, alpha_destination, alpha_operation;
+    std::uint8_t mask;
+    std::array<std::uint8_t, 3> pad;
+    bool operator==(const BlendTarget&) const = default;
+};
+struct BlendDesc {
+    Dword coverage, independent;
+    std::array<BlendTarget, 8> targets;
+    bool operator==(const BlendDesc&) const = default;
+};
+static_assert(sizeof(BlendTarget) == 32 && sizeof(BlendDesc) == 264);
+
+metal::Factor blend_factor(Dword value, bool alpha) {
+    using enum metal::Factor;
+    if (alpha && (value == 3 || value == 4 || value == 9 || value == 10)) throw Failure{invalid};
+    switch (value) {
+    case 1: return Zero;
+    case 2: return One;
+    case 3: return SourceColor;
+    case 4: return InverseSourceColor;
+    case 5: return SourceAlpha;
+    case 6: return InverseSourceAlpha;
+    case 7: return DestinationAlpha;
+    case 8: return InverseDestinationAlpha;
+    case 9: return DestinationColor;
+    case 10: return InverseDestinationColor;
+    case 11: return SaturatedSourceAlpha;
+    case 14: return Constant;
+    case 15: return InverseConstant;
+    default: throw Failure{unsupported};
+    }
+}
+
+metal::Combine blend_op(Dword value) {
+    using enum metal::Combine;
+    switch (value) {
+    case 1: return Add;
+    case 2: return Subtract;
+    case 3: return ReverseSubtract;
+    case 4: return Minimum;
+    case 5: return Maximum;
+    default: throw Failure{invalid};
+    }
+}
+
+metal::Blend blending(const BlendTarget& t) {
+    if (t.mask & ~15u) throw Failure{invalid};
+    metal::Blend b;
+    b.write_mask = t.mask;
+    if (!t.enabled) return b;
+    b.enabled = true;
+    b.source = blend_factor(t.source, false);
+    b.destination = blend_factor(t.destination, false);
+    b.source_alpha = blend_factor(t.alpha_source, true);
+    b.destination_alpha = blend_factor(t.alpha_destination, true);
+    b.color_op = blend_op(t.operation);
+    b.alpha_op = blend_op(t.alpha_operation);
+    return b;
+}
 
 struct SamplerDesc {
     Dword filter, u, v, w;
@@ -95,6 +157,9 @@ struct Chain {
 struct DrawState {
     Va target{}, layout{}, vertices{}, vertex{}, pixel{}, indices{};
     Dword topology{}, stride{}, offset{}, index_format{}, index_offset{};
+    Va blend{};
+    std::array<float, 4> blend_color{1,1,1,1};
+    Dword sample_mask{UINT32_MAX};
     std::array<Va, 8> resources{}, samplers{};
     metal::Viewport viewport{};
 };
@@ -117,6 +182,7 @@ struct Object {
     std::unique_ptr<Chain> chain;
     SamplerDesc sampler_desc{};
     metal::Sampling sampler;
+    std::unique_ptr<BlendDesc> blend_desc;
 };
 
 // Vtables contain only guest service tokens. Unsupported entries keep their
@@ -125,16 +191,18 @@ struct Slot { unsigned index; Name name; };
 constexpr Slot common[] = {{0,"QueryInterface"},{1,"AddRef"},{2,"Release"}};
 constexpr Slot device[] = {
     {3,"CreateBuffer"}, {5,"CreateTexture2D"}, {7,"CreateShaderResourceView"}, {9,"CreateRenderTargetView"},
-    {11,"CreateInputLayout"}, {23,"CreateSamplerState"},
-    {12,"CreateVertexShader"}, {15,"CreatePixelShader"}, {37,"GetFeatureLevel"},
+    {11,"CreateInputLayout"}, {12,"CreateVertexShader"}, {15,"CreatePixelShader"},
+    {20,"CreateBlendState"}, {23,"CreateSamplerState"}, {37,"GetFeatureLevel"},
     {38,"GetCreationFlags"}, {39,"GetDeviceRemovedReason"}, {40,"GetImmediateContext"}
 };
 constexpr Slot context[] = {
     {3,"GetDevice"}, {8,"PSSetShaderResources"}, {9,"PSSetShader"}, {10,"PSSetSamplers"},
     {11,"VSSetShader"}, {12,"DrawIndexed"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
     {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"}, {24,"IASetPrimitiveTopology"},
-    {33,"OMSetRenderTargets"}, {44,"RSSetViewports"}, {47,"CopyResource"}, {50,"ClearRenderTargetView"},
-    {73,"PSGetShaderResources"}, {75,"PSGetSamplers"}, {80,"IAGetIndexBuffer"}, {110,"ClearState"},
+    {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {44,"RSSetViewports"},
+    {47,"CopyResource"}, {50,"ClearRenderTargetView"},
+    {73,"PSGetShaderResources"}, {75,"PSGetSamplers"}, {80,"IAGetIndexBuffer"},
+    {91,"OMGetBlendState"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
 constexpr Slot swap_chain[] = {
@@ -144,6 +212,7 @@ constexpr Slot swap_chain[] = {
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
 constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
 constexpr Slot sampled_view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"ShaderViewDescription"}};
+constexpr Slot blend_state[] = {{3,"GetDevice"}, {7,"BlendDescription"}};
 constexpr Slot sampler[] = {{3,"GetDevice"}, {7,"SamplerDescription"}};
 constexpr Slot device_child[] = {{3,"GetDevice"}};
 constexpr Slot view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"ViewDescription"}};
@@ -154,7 +223,7 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11Buffer",11,buffer}, {"ID3D11InputLayout",7,device_child},
     {"ID3D11VertexShader",7,device_child}, {"ID3D11PixelShader",7,device_child},
     {"IDXGISwapChain",18,swap_chain}, {"ID3D11ShaderResourceView",9,sampled_view},
-    {"ID3D11SamplerState",8,sampler}
+    {"ID3D11SamplerState",8,sampler}, {"ID3D11BlendState",8,blend_state}
 };
 
 bool accepts(Kind kind, const Guid& id) {
@@ -496,6 +565,34 @@ struct Graphics::Impl {
         return 0;
     }
 
+    Va create_blend(Va device, Call& c) {
+        auto out = c.arg(2);
+        if (out) memory.write(out, Va{});
+        if (!c.arg(1)) return invalid;
+        auto desc = memory.read<BlendDesc>(c.arg(1));
+        if (desc.coverage || desc.independent) return unsupported;
+        // Only slot zero is significant without independent blending.
+        // Ignore reserved bytes for state object identity.
+        for (auto& target : std::span(desc.targets).subspan(1)) target = {};
+        auto& target = desc.targets[0];
+        target.pad = {};
+        target.enabled = target.enabled != 0;
+        blending(target);
+        if (!out) return 1;
+        for (auto& [id, obj] : objects) {
+            if (obj.kind == BlendState && obj.device == device && *obj.blend_desc == desc) {
+                memory.write(out, id);
+                ++obj.references;
+                return 0;
+            }
+        }
+        auto state = std::make_unique<BlendDesc>(desc);
+        auto id = create(BlendState, device);
+        get(id).blend_desc = std::move(state);
+        memory.write(out, id);
+        return 0;
+    }
+
     Va create_sampler(Va device, Call& c) {
         auto out = c.arg(2);
         if (out) memory.write(out, Va{});
@@ -667,7 +764,7 @@ struct Graphics::Impl {
 
     void clear_state(Object& ctx) {
         auto state = std::exchange(ctx.bindings, DrawState{});
-        for (auto object : {state.target, state.layout, state.vertices, state.indices, state.vertex, state.pixel})
+        for (auto object : {state.target, state.layout, state.vertices, state.indices, state.vertex, state.pixel, state.blend})
             if (object) release(object);
         for (auto id : state.resources) if (id) release(id);
         for (auto id : state.samplers) if (id) release(id);
@@ -722,6 +819,11 @@ struct Graphics::Impl {
                 throw std::runtime_error("D3D11.Draw unmatched shader varying");
         }
         metal::DrawResources resources;
+        if (state.blend) resources.blend = blending(get(state.blend, BlendState, ctx.device).blend_desc->targets[0]);
+        resources.blend_color = state.blend_color;
+        // All supported textures are single-sample. Masking sample zero
+        // disables every color write but still executes the draw.
+        if (!(state.sample_mask & 1)) resources.blend.write_mask = 0;
         if (indexed) {
             if (!state.indices) throw std::runtime_error("D3D11.DrawIndexed requires an index buffer");
             resources.indices = get(state.indices, Buffer, ctx.device).buffer;
@@ -789,6 +891,20 @@ struct Graphics::Impl {
         } else if (op == "RSSetViewports") {
             if (Dword(c.arg(1)) > 1) throw std::runtime_error("D3D11 multiple viewports unsupported");
             state.viewport = Dword(c.arg(1)) ? memory.read<metal::Viewport>(c.arg(2)) : metal::Viewport{};
+        } else if (op == "OMSetBlendState") {
+            auto values = c.arg(2) ? memory.read<std::array<float,4>>(c.arg(2)) : std::array<float,4>{1,1,1,1};
+            for (float v : values)
+                if (!std::isfinite(v)) throw std::runtime_error("D3D11 non-finite blend coefficient");
+            set(state.blend, c.arg(1), BlendState, ctx.device);
+            state.blend_color = values;
+            state.sample_mask = Dword(c.arg(3));
+        } else if (op == "OMGetBlendState") {
+            if (c.arg(2)) memory.write(c.arg(2), state.blend_color);
+            if (c.arg(3)) memory.write(c.arg(3), state.sample_mask);
+            if (c.arg(1)) {
+                memory.write(c.arg(1), state.blend);
+                if (state.blend) ++get(state.blend).references;
+            }
         } else if (op == "OMSetRenderTargets") {
             if (Dword(c.arg(1)) > 1 || c.arg(3))
                 throw std::runtime_error("D3D11 requires a single color target without depth");
@@ -865,6 +981,7 @@ struct Graphics::Impl {
             if (op == "CreateRenderTargetView") return create_view(self, c);
             if (op == "CreateShaderResourceView") return create_shader_view(self, c);
             if (op == "CreateSamplerState") return create_sampler(self, c);
+            if (op == "CreateBlendState") return create_blend(self, c);
             if (op == "GetImmediateContext") {
                 memory.write(c.arg(1), Va{});
                 memory.write(c.arg(1), immediate(self));
@@ -876,6 +993,7 @@ struct Graphics::Impl {
         else if (o.kind == Buffer && op == "BufferDescription") memory.write(c.arg(1), o.buffer_desc);
         else if (o.kind == Buffer && op == "ResourceType") memory.write(c.arg(1), 1u);
         else if (o.kind == Texture && op == "ResourceType") memory.write(c.arg(1), 3u);
+        else if (o.kind == BlendState && op == "BlendDescription") memory.write(c.arg(1), *o.blend_desc);
         else if (o.kind == Sampler && op == "SamplerDescription") memory.write(c.arg(1), o.sampler_desc);
         else if (o.kind == ShaderView && op == "ShaderViewDescription") {
             const auto format = get(o.resource, Texture).desc.format;

@@ -38,6 +38,54 @@ struct Queue::Impl {
 
 namespace {
 
+MTLBlendFactor factor(Factor f, bool alpha) {
+    switch (f) {
+    case Factor::Zero: return MTLBlendFactorZero;
+    case Factor::One: return MTLBlendFactorOne;
+    case Factor::SourceColor: return MTLBlendFactorSourceColor;
+    case Factor::InverseSourceColor: return MTLBlendFactorOneMinusSourceColor;
+    case Factor::SourceAlpha: return MTLBlendFactorSourceAlpha;
+    case Factor::InverseSourceAlpha: return MTLBlendFactorOneMinusSourceAlpha;
+    case Factor::DestinationAlpha: return MTLBlendFactorDestinationAlpha;
+    case Factor::InverseDestinationAlpha: return MTLBlendFactorOneMinusDestinationAlpha;
+    case Factor::DestinationColor: return MTLBlendFactorDestinationColor;
+    case Factor::InverseDestinationColor: return MTLBlendFactorOneMinusDestinationColor;
+    case Factor::SaturatedSourceAlpha: return alpha ? MTLBlendFactorOne : MTLBlendFactorSourceAlphaSaturated;
+    case Factor::Constant: return alpha ? MTLBlendFactorBlendAlpha : MTLBlendFactorBlendColor;
+    case Factor::InverseConstant:
+        return alpha ? MTLBlendFactorOneMinusBlendAlpha : MTLBlendFactorOneMinusBlendColor;
+    }
+    throw std::invalid_argument("invalid Metal blend factor");
+}
+
+MTLBlendOperation operation(Combine op) {
+    switch (op) {
+    case Combine::Add: return MTLBlendOperationAdd;
+    case Combine::Subtract: return MTLBlendOperationSubtract;
+    case Combine::ReverseSubtract: return MTLBlendOperationReverseSubtract;
+    case Combine::Minimum: return MTLBlendOperationMin;
+    case Combine::Maximum: return MTLBlendOperationMax;
+    }
+    throw std::invalid_argument("invalid Metal blend operation");
+}
+
+void apply(MTLRenderPipelineColorAttachmentDescriptor* target, const Blend& b) {
+    MTLColorWriteMask mask = MTLColorWriteMaskNone;
+    if (b.write_mask & 1) mask |= MTLColorWriteMaskRed;
+    if (b.write_mask & 2) mask |= MTLColorWriteMaskGreen;
+    if (b.write_mask & 4) mask |= MTLColorWriteMaskBlue;
+    if (b.write_mask & 8) mask |= MTLColorWriteMaskAlpha;
+    target.writeMask = mask;
+    if (!b.enabled) return;
+    target.blendingEnabled = YES;
+    target.sourceRGBBlendFactor = factor(b.source, false);
+    target.destinationRGBBlendFactor = factor(b.destination, false);
+    target.rgbBlendOperation = operation(b.color_op);
+    target.sourceAlphaBlendFactor = factor(b.source_alpha, true);
+    target.destinationAlphaBlendFactor = factor(b.destination_alpha, true);
+    target.alphaBlendOperation = operation(b.alpha_op);
+}
+
 std::uint64_t complete(id<MTLCommandBuffer> commands) {
     const auto start = std::chrono::steady_clock::now();
     [commands commit];
@@ -227,6 +275,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         desc.vertexFunction = vertex->object;
         desc.fragmentFunction = pixel->object;
         desc.colorAttachments[0].pixelFormat = image->object.pixelFormat;
+        apply(desc.colorAttachments[0], resources.blend);
         NSError* error = nil;
         auto pipeline = [impl_->device newRenderPipelineStateWithDescriptor:desc error:&error];
         if (!pipeline) {
@@ -242,6 +291,8 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal draw encoder unavailable");
         [encoder setRenderPipelineState:pipeline];
+        const auto& blend = resources.blend_color;
+        [encoder setBlendColorRed:blend[0] green:blend[1] blue:blend[2] alpha:blend[3]];
         [encoder setVertexBuffer:buffer->object offset:offset atIndex:0];
         [encoder setViewport:MTLViewport{viewport.left, viewport.top, viewport.width, viewport.height,
                                          viewport.near_z, viewport.far_z}];

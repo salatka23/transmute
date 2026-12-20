@@ -20,7 +20,21 @@ using Shader = std::shared_ptr<Function>;
 using Vertices = std::shared_ptr<Buffer>;
 using Sampling = std::shared_ptr<Sampler>;
 enum class Address { Repeat, Mirror, Clamp };
+enum class Factor {
+    Zero, One, SourceColor, InverseSourceColor, SourceAlpha, InverseSourceAlpha,
+    DestinationAlpha, InverseDestinationAlpha, DestinationColor, InverseDestinationColor,
+    SaturatedSourceAlpha, Constant, InverseConstant
+};
+enum class Combine { Add, Subtract, ReverseSubtract, Minimum, Maximum };
+struct Blend {
+    bool enabled{};
+    unsigned write_mask{15};
+    Factor source{}, destination{}, source_alpha{}, destination_alpha{};
+    Combine color_op{}, alpha_op{};
+};
 struct DrawResources {
+    Blend blend;
+    std::array<float, 4> blend_color{1,1,1,1};
     std::array<Image, 8> textures{};
     std::array<Sampling, 8> samplers{};
     Vertices indices;

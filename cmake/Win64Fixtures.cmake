@@ -340,10 +340,14 @@ win64_integration(associations associations)
 
 set(graphics_tests "${PROJECT_SOURCE_DIR}/tests/win64/graphics")
 win64_import_library(d3d11 "${graphics_tests}")
-foreach(program d3d11 triangle swapchain texture)
+foreach(program d3d11 triangle swapchain texture composite)
+    set(graphics_headers "${api_header}")
+    if(program MATCHES "^(texture|composite)$")
+        list(APPEND graphics_headers "${graphics_tests}/quad.h")
+    endif()
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
         LIBS "${kernel_lib}" "${guest_dir}/d3d11.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
-        HEADERS "${api_header}"
+        HEADERS ${graphics_headers}
         FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
     add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}"
         "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
