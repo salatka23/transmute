@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -63,6 +64,7 @@ constexpr Va first_handle = 0x40000, handle_limit = NamedPipes::first;
 constexpr Dword inherit = 1, protect_from_close = 2;
 constexpr Dword still_active = 259, wait_timeout = 258;
 constexpr std::string_view names[]{
+    "GetStdHandle","SetStdHandle","OpenProcess",
     "CreateJobObjectA","CreateJobObjectW","SetInformationJobObject","QueryInformationJobObject",
     "AssignProcessToJobObject","IsProcessInJob","TerminateJobObject","TerminateProcess",
     "DuplicateHandle", "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
@@ -72,6 +74,19 @@ constexpr std::string_view names[]{
     "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
     "NtQueryInformationFile", "NtQueryVolumeInformationFile"
 };
+
+// Each child ordinal is a self-delimiting Elias gamma suffix on its
+// parent's PID. Descendants and siblings have disjoint IDs without a shared
+// system-wide counter, and no guest PID is ever used as a host PID.
+constexpr Dword child_id(Dword parent, Dword ordinal) {
+    if (!parent || !ordinal) return 0;
+    const unsigned bits = 2*std::bit_width(ordinal)-1;
+    if (std::bit_width(parent)+bits > 32) return 0;
+    const Dword id = (parent << bits) | ordinal;
+    return id == UINT32_MAX ? 0 : id;
+}
+static_assert(child_id(1,1) == 3 && child_id(1,2) == 10 && child_id(3,1) == 7);
+static_assert(!child_id(1,65536) && !child_id(0x80000000u,1) && !child_id(0x7fffffffu,1));
 
 struct Job {
     Dword limits{};
@@ -232,10 +247,14 @@ struct ProcessApi::Impl {
     std::stop_source stop;
     std::mutex mutex;
     std::map<Va, Object> handles;
+    std::map<Dword, std::weak_ptr<darwin::Child>> children;
+    Dword next_child{1};
     Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stdin();
     // Guest handle state must never close or modify the runner's file descriptors.
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
+    std::array<Va,3> assigned{0x100,0x101,0x102};
+    Va parameters{};
 
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
@@ -255,6 +274,43 @@ struct ProcessApi::Impl {
         auto it = handles.find(token);
         if (it == handles.end()) throw FileError(6, "invalid process handle");
         return it->second;
+    }
+
+    Va standard_token(Memory& memory, unsigned index) const {
+        return parameters ? memory.read<Va>(parameters+0x20+8*index) : assigned[index];
+    }
+
+    Va standard_api(Call& call, bool set) {
+        const auto index = 0u-Dword(call.arg(0))-10;
+        if (index >= assigned.size()) throw FileError(6,"unknown standard stream");
+        if (!set) return standard_token(call.memory,index);
+        // The Windows process parameters hold the value verbatim. It is
+        // validated by the consumer, and replacing it closes neither handle.
+        const auto token = call.arg(1);
+        if (parameters) call.memory.write(parameters+0x20+8*index,token);
+        assigned[index] = token;
+        return 1;
+    }
+
+    Va open_process(Call& call) {
+        const auto id = Dword(call.arg(2));
+        Object object{};
+        if (id != current_id()) {
+            const auto found = children.find(id);
+            if (found == children.end() || !(object.child = found->second.lock()))
+                throw FileError(87,"unknown guest process");
+        }
+        constexpr Dword all = 0x001fffff;
+        const auto requested = Dword(call.arg(0));
+        if (requested & ~(all | 0xf2000000u)) throw FileError(5,"unsupported process access");
+        object.flags = call.arg(1) ? inherit : 0;
+        object.access = requested & all;
+        if (requested & 0x12000000u) object.access |= all; // GENERIC_ALL or MAXIMUM_ALLOWED
+        if (requested & 0x80000000u) object.access |= 0x20410; // query, VM read, read control
+        if (requested & 0x40000000u) object.access |= 0x20beau;
+        if (requested & 0x20000000u) object.access |= 0x120000;
+        if (object.access & 0x400) object.access |= 0x1000;
+        return add(std::move(object));
     }
 
     std::optional<Va> duplicate(Call& call) {
@@ -428,15 +484,12 @@ struct ProcessApi::Impl {
         std::array<darwin::Redirect, 3> streams{};
         const bool redirected = m.read<Dword>(startup + 60) & 0x100;
         for (unsigned index = 0; index < streams.size(); ++index) {
-            if (!redirected) {
-                if ((standard[index].value_or(0) & inherit) && (index != 0 || input))
-                    streams[index].standard = static_cast<int>(index);
-                continue;
-            }
-            const auto token = m.read<Va>(startup + 80 + 8 * index);
+            const auto token = redirected ? m.read<Va>(startup + 80 + 8 * index) : standard_token(m,index);
             if (!token || token == UINT64_MAX) continue; // a null standard handle becomes /dev/null
+            if (!redirected && !arg(4) && (token < 0x100 || token > 0x102)) continue;
             if (token >= 0x100 && token <= 0x102) {
-                if (!arg(4) || !(standard[token - 0x100].value_or(0) & inherit))
+                if (!redirected && !(standard[token - 0x100].value_or(0) & inherit)) continue;
+                if ((redirected && !arg(4)) || !(standard[token - 0x100].value_or(0) & inherit))
                     throw FileError(6, "standard stream is not inheritable");
                 if ((token == 0x100) != (index == 0)) throw FileError(6, "invalid standard stream direction");
                 if (index != 0 || input) streams[index].standard = static_cast<int>(token - 0x100);
@@ -466,7 +519,12 @@ struct ProcessApi::Impl {
             mode == Mode::Jit ? "jit" : "interp", "--limit", std::to_string(limit),
             "--command-line", utf8(command), "--cwd", utf8(cwd)};
         if (wait_children) arguments.push_back("--wait-children");
-        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block));
+        const auto id = child_id(current_id(),next_child);
+        if (!id) throw FileError(1816,"guest process ID space exhausted");
+        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id);
+        ++next_child;
+        if (!(id & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.expired(); });
+        children.emplace(id,child);
         if (wait_children) supervised.push_back(child);
         auto process = add({{}, child, process_flags});
         Va thread{};
@@ -484,6 +542,8 @@ struct ProcessApi::Impl {
 
     std::optional<Va> invoke(std::string_view name, Call& call) {
         std::unique_lock lock(mutex);
+        if (name == "GetStdHandle" || name == "SetStdHandle") return standard_api(call,name == "SetStdHandle");
+        if (name == "OpenProcess") return open_process(call);
         if (name.ends_with("JobObject") || name.starts_with("CreateJobObject") ||
             name == "IsProcessInJob" || name == "TerminateProcess") return job_api(name,call);
         if (name == "DuplicateHandle") return duplicate(call);
@@ -597,6 +657,7 @@ struct ProcessApi::Impl {
             if (name == "CloseHandle") { flags.reset(); return 1; }
             return stream(unsigned(handle - 0x100));
         }
+        if (name == "GetProcessId" && handle == UINT64_MAX) return current_id();
         if (name == "GetExitCodeProcess" && handle == UINT64_MAX) {
             call.memory.write(call.arg(1), still_active);
             return 1;
@@ -636,7 +697,8 @@ struct ProcessApi::Impl {
         if (!(object.access & (object.thread ? 0x840 : 0x1400))) throw FileError(5,"missing query access");
         if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId"))
             throw FileError(6, "wrong process handle kind");
-        if (name == "GetProcessId" || name == "GetThreadId") return object.thread || !child ? 1u : child->id();
+        if (name == "GetThreadId") return 1;
+        if (name == "GetProcessId") return child ? child->id() : current_id();
         call.memory.write(call.arg(1), child ? child->exit_code().value_or(still_active) : still_active);
         return 1;
     }
@@ -646,6 +708,8 @@ ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va
                        Environment* env, bool wait_children, CompletionPorts* ports)
     : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit, env, wait_children, ports)) {}
 ProcessApi::~ProcessApi() = default;
+std::uint32_t ProcessApi::current_id() { return darwin::guest_process_id(); }
+void ProcessApi::bind_parameters(Va parameters) { impl_->parameters = parameters; }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));
 }
@@ -707,6 +771,7 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
     } catch (const std::bad_alloc&) {
         call.error(8);
     }
+    if (name == "GetStdHandle") return UINT64_MAX;
     return name.starts_with("WaitForSingleObject") ? UINT32_MAX : 0;
 }
 

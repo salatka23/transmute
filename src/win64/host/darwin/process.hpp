@@ -24,6 +24,7 @@ namespace darwin {
 
 std::optional<std::u16string> inherited_environment();
 int inherited_image_descriptor();
+std::uint32_t guest_process_id();
 
 class Pipe {
 public:
@@ -67,7 +68,7 @@ class Child {
 public:
     static std::shared_ptr<Child> spawn(const File& image, std::vector<std::string> arguments,
                                         const std::array<Redirect, 3>& redirects,
-                                        std::u16string environment);
+                                        std::u16string environment, std::uint32_t guest_id);
     std::uint32_t id() const { return id_; }
     bool wait(std::uint32_t milliseconds, std::stop_token stop);
     bool terminate(std::uint32_t exit_code);
@@ -76,7 +77,7 @@ public:
     ChildReport join();
 
 private:
-    std::uint32_t id_{};
+    std::uint32_t id_{}, host_pid_{};
     std::mutex mutex_;
     std::condition_variable changed_;
     std::optional<std::uint32_t> code_, termination_;

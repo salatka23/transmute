@@ -28,6 +28,8 @@ namespace transmute::win64 {
 namespace {
 
 constexpr int status_fd = 3, image_fd = 4, environment_fd = 5;
+struct LaunchInfo { std::uint32_t guest_id, units; };
+std::atomic<std::uint32_t> current_id{1};
 constexpr std::uint32_t status_magic = 0x32584554; // TEX2
 struct Status {
     std::uint32_t magic, code;
@@ -159,6 +161,7 @@ void report_child_exit(std::uint32_t code, const ChildReport& report) noexcept {
 namespace darwin {
 
 int inherited_image_descriptor() { return runner_child() ? image_fd : -1; }
+std::uint32_t guest_process_id() { return current_id.load(); }
 
 std::optional<std::u16string> inherited_environment() {
     if (!runner_child()) return std::nullopt;
@@ -166,11 +169,14 @@ std::optional<std::u16string> inherited_environment() {
     struct stat status{};
     if (fstat(input.value, &status) || !S_ISFIFO(status.st_mode))
         throw FileError(6, "missing child environment descriptor");
-    std::uint32_t units{};
-    read_exact(input.value, &units, sizeof(units));
-    if (units < 2 || units > Environment::max_block_units) throw FileError(13, "invalid environment size");
-    std::u16string block(units, 0);
+    LaunchInfo info{};
+    read_exact(input.value, &info, sizeof(info));
+    if (info.guest_id <= 1 || info.guest_id == UINT32_MAX ||
+        info.units < 2 || info.units > Environment::max_block_units)
+        throw FileError(13, "invalid guest launch information");
+    std::u16string block(info.units, 0);
     read_exact(input.value, block.data(), block.size() * sizeof(char16_t));
+    current_id = info.guest_id;
     return block;
 }
 
@@ -324,7 +330,7 @@ std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {
 
 std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> arguments,
                                     const std::array<Redirect, 3>& redirects,
-                                    std::u16string environment) {
+                                    std::u16string environment, std::uint32_t guest_id) {
     std::uint32_t length{};
     _NSGetExecutablePath(nullptr, &length);
     std::vector<char> host(length);
@@ -370,7 +376,8 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         child, std::move(status[0]), std::move(channel[1]), std::move(environment)});
     if (auto err = posix_spawn(&pending->pid, host.data(), &launch.actions, &launch.attributes, argv.data(), env))
         fail("spawn native runner", err);
-    child->id_ = static_cast<std::uint32_t>(pending->pid);
+    child->id_ = guest_id;
+    child->host_pid_ = static_cast<std::uint32_t>(pending->pid);
 
     // Independent reaping avoids zombies even when the guest immediately
     // closes both handles. No reference into guest memory survives here.
@@ -381,8 +388,8 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         {
             Fd channel(std::move(job->channel));
             auto block = std::move(job->environment);
-            const auto units = static_cast<std::uint32_t>(block.size());
-            if (write_exact(channel.value, &units, sizeof(units)))
+            const LaunchInfo info{job->child->id_, static_cast<std::uint32_t>(block.size())};
+            if (write_exact(channel.value, &info, sizeof(info)))
                 write_exact(channel.value, block.data(), block.size() * sizeof(char16_t));
         }
         // Observe death without freeing the pid. Reap and publish under
@@ -425,11 +432,11 @@ void Child::notify_exit(std::function<void()> wake) {
 
 bool Child::terminate(std::uint32_t exit_code) {
     std::lock_guard lock(mutex_);
-    if (code_ || termination_ || !id_) return false;
+    if (code_ || termination_ || !host_pid_) return false;
     siginfo_t info{};
     int result;
-    do { result = waitid(P_PID, id_, &info, WEXITED | WNOHANG | WNOWAIT); } while (result < 0 && errno == EINTR);
-    if (result != 0 || info.si_pid || kill(static_cast<pid_t>(id_), SIGKILL)) return false;
+    do { result = waitid(P_PID, host_pid_, &info, WEXITED | WNOHANG | WNOWAIT); } while (result < 0 && errno == EINTR);
+    if (result != 0 || info.si_pid || kill(static_cast<pid_t>(host_pid_), SIGKILL)) return false;
     termination_ = exit_code;
     return true;
 }

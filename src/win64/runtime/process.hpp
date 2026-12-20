@@ -34,6 +34,8 @@ public:
     ProcessApi(const ProcessApi&) = delete;
     ProcessApi& operator=(const ProcessApi&) = delete;
 
+    static std::uint32_t current_id();
+    void bind_parameters(Va parameters);
     WaitSource wait_source(Va handle, std::function<void()> wake);
     void bind_events(std::function<std::function<void()>(Va)> events);
     void request_stop();

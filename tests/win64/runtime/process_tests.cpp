@@ -95,6 +95,26 @@ void parsing() {
 
 void standard(Process& p) {
     auto& m = p.memory;
+    constexpr Va in = 0xfffffff6, out = 0xfffffff5, err = 0xfffffff4;
+    check(p("GetStdHandle",{in}) == 0x100 && p("GetStdHandle",{out}) == 0x101 &&
+          p("GetStdHandle",{err}) == 0x102, "initial standard stream mapping");
+    check(p("GetStdHandle",{0}) == UINT64_MAX && p.last == 6 &&
+          !p("SetStdHandle",{0,0x101}) && p.last == 6, "invalid standard selector");
+    check(p("SetStdHandle",{err,0}) && !p("GetStdHandle",{err}) &&
+          p("SetStdHandle",{err,0x1234567887654321}) && p("GetStdHandle",{err}) == 0x1234567887654321 &&
+          p("SetStdHandle",{err,0x102}), "standard slot stores null and full-width values without validation");
+    check(p("CreatePipe",{outputs,outputs+8,0,0}),"standard redirection pipe");
+    const auto reader = m.read<Va>(outputs), writer = m.read<Va>(outputs+8);
+    p.string(data,"redirected");
+    check(p("SetStdHandle",{out,writer}) && p("SetStdHandle",{in,reader}) &&
+          p("WriteFile",{p("GetStdHandle",{out}),data,10,count,0}) && m.read<unsigned>(count) == 10 &&
+          p("ReadFile",{p("GetStdHandle",{in}),destination,10,count,0}) && m.read<unsigned>(count) == 10 &&
+          m.read<std::array<char,10>>(destination) == m.read<std::array<char,10>>(data),
+          "standard byte stream redirection");
+    check(p("CloseHandle",{writer}) && p("GetStdHandle",{out}) == writer &&
+          !p("WriteFile",{writer,data,1,count,0}) && p.last == 6 && p("CloseHandle",{reader}) &&
+          p("SetStdHandle",{in,0x100}) && p("SetStdHandle",{out,0x101}),
+          "closing a handle does not mutate a standard slot");
     for (Va handle : {0x100u, 0x101u, 0x102u}) {
         check(p("GetHandleInformation", {handle, count}) && m.read<unsigned>(count) == 1, "standard inherit flag");
         check(p("SetHandleInformation", {handle, 1, 0}) && p("GetHandleInformation", {handle, count}) &&
@@ -108,6 +128,24 @@ void standard(Process& p) {
         check(!p(handle == 0x100 ? "ReadFile" : "WriteFile", {handle,data,1,count,0}) && p.last == 6,
               "closed standard stream I/O");
     }
+}
+
+void self_process(Process& p) {
+    check(!p("OpenProcess",{0x1000,0,0}) && p.last == 87 &&
+          !p("OpenProcess",{0x1000,0,0xfffffff0}) && p.last == 87,
+          "process lookup is limited to this guest and its children");
+    const auto self = p("OpenProcess",{0x1000,1,1});
+    check(self && self != UINT64_MAX && p("GetProcessId",{self}) == 1 &&
+          p("GetProcessId",{UINT64_MAX}) == 1 && p("GetExitCodeProcess",{self,count}) &&
+          p.memory.read<unsigned>(count) == 259 && p("GetHandleInformation",{self,count}) &&
+          p.memory.read<unsigned>(count) == 1, "limited query on a real self process token");
+    check(p("WaitForSingleObject",{self,0}) == UINT32_MAX && p.last == 5 &&
+          !p("TerminateProcess",{self,1}) && p.last == 5 && p("CloseHandle",{self}) &&
+          !p("GetProcessId",{self}) && p.last == 6, "self process rights and lifetime");
+    const auto sync = p("OpenProcess",{0x100000,0,1});
+    check(sync && !p("GetExitCodeProcess",{sync,count}) && p.last == 5 &&
+          p("WaitForSingleObject",{sync,0}) == 258 && p("CloseHandle",{sync}),
+          "synchronize alone does not grant query access");
 }
 
 void pipes(Process& p) {
@@ -341,6 +379,13 @@ void assigned_jobs(Process& p, const fs::path& prefix) {
         check(job && p("SetInformationJobObject",{job,9,limits,144}) &&
               p("CreateProcessW",{command,0,0,0,0,0,0,0,startup,process_info}),"start assigned child");
         auto child = m.read<Va>(process_info), thread = m.read<Va>(process_info+8);
+        const auto id = m.read<unsigned>(process_info+16);
+        const auto other = p("OpenProcess",{0x1000,0,id});
+        check(id > 1 && other && other != child && p("GetProcessId",{child}) == id &&
+              p("GetProcessId",{other}) == id && p("GetExitCodeProcess",{other,result}) &&
+              m.read<unsigned>(result) == 259 && !p("TerminateProcess",{other,9}) && p.last == 5 &&
+              p("WaitForSingleObject",{other,0}) == UINT32_MAX && p.last == 5,
+              "opening a launched child checks access independently");
         check(!p("AssignProcessToJobObject",{job,thread}) && p.last == 6 &&
               p("AssignProcessToJobObject",{job,child}) && p("IsProcessInJob",{child,job,result}) &&
               m.read<unsigned>(result) == 1 && p("IsProcessInJob",{child,0,result}) && m.read<unsigned>(result) == 1,
@@ -386,7 +431,9 @@ void assigned_jobs(Process& p, const fs::path& prefix) {
             std::this_thread::yield();
         check(p.callbacks.load() == attempt+1 &&
               p("UnregisterWaitEx",{m.read<Va>(registration),UINT64_MAX}),"registered completion exactly once");
-        check(p("CloseHandle",{thread}) && p("CloseHandle",{child}) && (!attempt || p("CloseHandle",{job})),
+        check(p("CloseHandle",{thread}) && p("CloseHandle",{child}) && (!attempt || p("CloseHandle",{job})) &&
+              p("GetExitCodeProcess",{other,result}) && m.read<unsigned>(result) ==
+                  (attempt ? 0x98765432u : 0xc0000001u) && p("CloseHandle",{other}),
               "close assigned child handles");
     }
 }
@@ -474,6 +521,7 @@ int main(int argc, char** argv) try {
     Process p(prefix);
     const auto start = std::chrono::steady_clock::now();
     parsing();
+    self_process(p);
     pipes(p);
     failures(p, prefix);
     named_pipes(p);

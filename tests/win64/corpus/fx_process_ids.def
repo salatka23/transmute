@@ -1,0 +1,22 @@
+LIBRARY kernel32.dll
+EXPORTS
+    OpenProcess
+    GetProcessId
+    GetCurrentProcessId
+    GetCurrentProcess
+    GetCommandLineW
+    GetExitCodeProcess
+    CreateProcessW
+    GetLastError
+    GetStdHandle
+    SetStdHandle
+    GetFileType
+    CreateNamedPipeW
+    GetNamedPipeClientProcessId
+    GetNamedPipeServerProcessId
+    CreatePipe
+    CreateFileW
+    ReadFile
+    WriteFile
+    WaitForSingleObject
+    CloseHandle

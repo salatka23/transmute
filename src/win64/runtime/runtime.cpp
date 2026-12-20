@@ -84,6 +84,7 @@ void Runtime::environment() {
     const auto ansi = utf8(command);
     memory_.write(command_a_,ansi.c_str(),ansi.size()+1);
     for (unsigned i=0; i<3; ++i) memory_.write<Va>(parameters+0x20+8*i,0x100+i);
+    process_.bind_parameters(parameters);
 }
 
 void Runtime::setup_thread(GuestThread& t, unsigned id) {
@@ -100,7 +101,7 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     memory_.write(teb+8,stack+size);
     memory_.write(teb+0x10,stack);
     memory_.write(teb+0x30,teb);
-    memory_.write<Va>(teb+0x40,1);
+    memory_.write<Va>(teb+0x40,ProcessApi::current_id());
     memory_.write<Va>(teb+0x48,id);
     memory_.write(teb+0x58,teb+0x3000);
     memory_.write(teb+0x60,peb);
@@ -174,7 +175,7 @@ std::uint32_t Runtime::run() try {
 bool Runtime::supports(std::string_view name) {
     constexpr std::string_view known[]{
         "ExitProcess","GetLastError","SetLastError","GetCurrentProcess","GetCurrentThread",
-        "GetCurrentThreadId","GetCurrentProcessId","GetStdHandle","ReadFile","WriteFile",
+        "GetCurrentThreadId","GetCurrentProcessId","ReadFile","WriteFile",
         "GetCommandLineA","GetCommandLineW","GetModuleHandleA",
         "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
@@ -210,16 +211,10 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
     if (name == "GetLastError") return c.error();
     if (name == "GetCurrentProcess") return ~Va{0};
     if (name == "GetCurrentThread") return ~Va{1};
-    if (name == "GetCurrentProcessId") return 1;
+    if (name == "GetCurrentProcessId") return ProcessApi::current_id();
     if (name == "GetCurrentThreadId") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
     if (name == "GetCommandLineW") return command_w_;
     if (name == "GetCommandLineA") return command_a_;
-    if (name == "GetStdHandle") {
-        const auto i = 0u - static_cast<unsigned>(c.arg(0));
-        if (i >= 10 && i <= 12) return 0x100+i-10;
-        c.error(6);
-        return ~Va{0};
-    }
     return once_.dispatch(name,c,t.cpu.gs_base);
 }
 

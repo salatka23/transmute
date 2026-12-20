@@ -415,7 +415,7 @@ struct NamedPipes::Impl {
             if (ep.waiting) throw FileError(233,"not connected");
             // Both named ends originate in this same guest process. The
             // child inherits an existing end instead of opening a new one.
-            m.write(c.arg(1),Word{1});
+            m.write(c.arg(1),darwin::guest_process_id());
             return 1;
         }
         if (name == "ConnectNamedPipe") return issue(lock,c,h,Kind::Connect);
