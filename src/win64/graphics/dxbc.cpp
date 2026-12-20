@@ -135,7 +135,7 @@ struct Lowering {
             const auto slot = std::to_string(i);
             if (program.constants[i]) {
                 if (comma) program.msl += ", ";
-                // Metal buffer zero holds the vertex stream.
+                // Stage constants use 1..8. IA streams are remapped above them.
                 program.msl += "constant float4* cb" + slot + " [[buffer(" + std::to_string(i+1) + ")]]";
                 comma = true;
             }

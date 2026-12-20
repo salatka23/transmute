@@ -160,9 +160,34 @@ struct Chain {
     Dword presents{};
 };
 
+struct VertexBinding {
+    Va buffer{};
+    Dword stride{}, offset{};
+};
+
+std::optional<metal::VertexFormat> vertex_format(Dword dxgi) {
+    using F = metal::VertexFormat;
+    switch (dxgi) {
+    case 2: return F::Float4;
+    case 6: return F::Float3;
+    case 10: return F::Half4;
+    case 11: return F::UNorm16x4;
+    case 13: return F::SNorm16x4;
+    case 16: return F::Float2;
+    case 28: return F::UNorm8x4;
+    case 31: return F::SNorm8x4;
+    case 34: return F::Half2;
+    case 35: return F::UNorm16x2;
+    case 37: return F::SNorm16x2;
+    case 41: return F::Float;
+    default: return {};
+    }
+}
+
 struct DrawState {
-    Va target{}, layout{}, vertices{}, vertex{}, pixel{}, indices{};
-    Dword topology{}, stride{}, offset{}, index_format{}, index_offset{};
+    Va target{}, layout{}, vertex{}, pixel{}, indices{};
+    std::vector<VertexBinding> streams;
+    Dword topology{}, index_format{}, index_offset{};
     Va blend{}, depth_view{}, depth{}, rasterizer{};
     Dword stencil_ref{};
     std::optional<raster::Rect> scissor;
@@ -209,12 +234,14 @@ constexpr Slot device[] = {
 constexpr Slot context[] = {
     {3,"GetDevice"}, {7,"VSSetConstantBuffers"}, {8,"PSSetShaderResources"}, {9,"PSSetShader"}, {10,"PSSetSamplers"},
     {11,"VSSetShader"}, {12,"DrawIndexed"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
-    {16,"PSSetConstantBuffers"}, {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"}, {24,"IASetPrimitiveTopology"},
+    {16,"PSSetConstantBuffers"}, {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"},
+    {20,"DrawIndexedInstanced"}, {21,"DrawInstanced"}, {24,"IASetPrimitiveTopology"},
     {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {36,"OMSetDepthStencilState"},
     {43,"RSSetState"}, {44,"RSSetViewports"}, {45,"RSSetScissorRects"},
     {47,"CopyResource"}, {48,"UpdateSubresource"}, {50,"ClearRenderTargetView"}, {53,"ClearDepthStencilView"},
     {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {75,"PSGetSamplers"},
-    {77,"PSGetConstantBuffers"}, {80,"IAGetIndexBuffer"},
+    {77,"PSGetConstantBuffers"}, {78,"IAGetInputLayout"}, {79,"IAGetVertexBuffers"}, {80,"IAGetIndexBuffer"},
+    {83,"IAGetPrimitiveTopology"},
     {89,"OMGetRenderTargets"}, {91,"OMGetBlendState"}, {92,"OMGetDepthStencilState"},
     {94,"RSGetState"}, {96,"RSGetScissorRects"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
@@ -816,10 +843,16 @@ struct Graphics::Impl {
         auto count = Dword(c.arg(2));
         if (!count || count != code.inputs.size()) return invalid;
         std::vector<metal::Attribute> attributes;
-        Dword end{};
+        std::array<Dword,32> end{};
         for (unsigned i = 0; i < count; ++i) {
             const auto element = memory.read<InputElement>(c.arg(1) + i * sizeof(InputElement));
-            if (element.format != 2 || element.slot || element.classification || element.step) return unsupported;
+            const auto format = vertex_format(element.format);
+            if (!format) return unsupported;
+            if (element.slot >= end.size() || element.classification > 1 ||
+                (!element.classification && element.step)) return invalid;
+            auto same = std::ranges::find(attributes, element.slot, &metal::Attribute::slot);
+            if (same != attributes.end() &&
+                (same->per_instance != bool(element.classification) || same->step != element.step)) return invalid;
             std::string name;
             for (unsigned j = 0; j <= 64; ++j) {
                 auto ch = memory.read<char>(element.name + j);
@@ -832,10 +865,14 @@ struct Graphics::Impl {
             });
             if (match == code.inputs.end() ||
                 std::ranges::find(attributes, match->reg, &metal::Attribute::index) != attributes.end()) return invalid;
-            const auto offset = element.offset == UINT32_MAX ? end : element.offset;
-            if (offset > 2032 || offset % 4) return invalid;
-            attributes.push_back({match->reg, offset});
-            end = offset + 16;
+            // APPEND_ALIGNED_ELEMENT advances within its input slot even
+            // when the application interleaves declarations for other slots.
+            const auto offset = element.offset == UINT32_MAX ? end[element.slot] : element.offset;
+            const auto width = metal::vertex_width(*format);
+            if (offset > 2048 - width || offset % 4) return invalid;
+            attributes.push_back({match->reg, offset, element.slot, *format,
+                                  bool(element.classification), element.step});
+            end[element.slot] = offset + width;
         }
         if (!out) return 1;
         auto p = create(Layout, d);
@@ -880,9 +917,10 @@ struct Graphics::Impl {
 
     void clear_state(Object& ctx) {
         auto state = std::exchange(ctx.bindings, DrawState{});
-        for (auto object : {state.target, state.layout, state.vertices, state.indices, state.vertex, state.pixel,
+        for (auto object : {state.target, state.layout, state.indices, state.vertex, state.pixel,
                             state.blend, state.depth_view, state.depth, state.rasterizer})
             if (object) release(object);
+        for (auto stream : state.streams) if (stream.buffer) release(stream.buffer);
         for (auto id : state.resources) if (id) release(id);
         for (auto id : state.samplers) if (id) release(id);
         for (auto id : state.vertex_constants) if (id) release(id);
@@ -918,18 +956,56 @@ struct Graphics::Impl {
         for (Dword i = 0; i < count; ++i) set(slots[first+i], values[i], kind, ctx.device);
     }
 
-    void draw(Object& ctx, Dword count, Dword first, bool indexed = false, std::int32_t base = 0) {
+    void vertex_buffers(Object& ctx, Call& c, bool reading) {
+        const auto start = Dword(c.arg(1)), count = Dword(c.arg(2));
         if (!count) return;
+        std::array<Va,32> ids{};
+        std::array<Dword,32> strides{}, offsets{};
+        if (start >= ids.size() || count > ids.size()-start)
+            throw std::runtime_error("D3D11 vertex input slot out of range");
+        auto& streams = ctx.bindings.streams;
+        if (reading) {
+            for (Dword i = 0; i < count && start+i < streams.size(); ++i) {
+                const auto& input = streams[start+i];
+                ids[i] = input.buffer;
+                strides[i] = input.stride;
+                offsets[i] = input.offset;
+            }
+            if (c.arg(4)) memory.write(c.arg(4), strides.data(), count*sizeof(Dword));
+            if (c.arg(5)) memory.write(c.arg(5), offsets.data(), count*sizeof(Dword));
+            if (c.arg(3)) {
+                memory.write(c.arg(3), ids.data(), count*sizeof(Va));
+                for (auto id : ids) if (id) ++get(id).references;
+            }
+            return;
+        }
+        if (c.arg(3)) memory.read(c.arg(3), ids.data(), count*sizeof(Va));
+        if (c.arg(4)) memory.read(c.arg(4), strides.data(), count*sizeof(Dword));
+        if (c.arg(5)) memory.read(c.arg(5), offsets.data(), count*sizeof(Dword));
+        for (auto id : ids)
+            if (id && !(get(id, Buffer, ctx.device).buffer_desc.bind & 1))
+                throw std::runtime_error("D3D11 requires a vertex buffer");
+        // Validate and retain the whole new range before releasing any old
+        // binding. A call may swap two buffers held only by the context.
+        if (streams.size() < start+count) streams.resize(start+count);
+        for (auto id : ids) if (id) ++get(id).references;
+        for (Dword i = 0; i < count; ++i) {
+            auto old = std::exchange(streams[start+i], VertexBinding{ids[i],strides[i],offsets[i]});
+            if (old.buffer) release(old.buffer);
+        }
+    }
+
+    void draw(Object& ctx, Dword count, Dword first, bool indexed = false, std::int32_t base = 0,
+              Dword instances = 1, Dword start_instance = 0) {
+        if (!count || !instances) return;
         auto& state = ctx.bindings;
         auto vp = state.viewport;
-        if (state.topology != 4 || !state.target || !state.vertex || !state.pixel ||
-            !state.vertices || !state.layout || !state.stride)
+        if (state.topology != 4 || !state.target || !state.vertex || !state.pixel || !state.layout)
             throw std::runtime_error("D3D11.Draw needs a complete triangle-list pipeline");
         auto& target = get(get(state.target).resource);
         auto& vs = get(state.vertex);
         auto& ps = get(state.pixel);
         auto& layout = get(state.layout);
-        auto& vb = get(state.vertices);
         if (!(vp.left >= 0 && vp.top >= 0 && vp.width > 0 && vp.height > 0 &&
               vp.left + vp.width <= target.desc.width && vp.top + vp.height <= target.desc.height &&
               vp.near_z >= 0 && vp.near_z <= vp.far_z && vp.far_z <= 1))
@@ -953,7 +1029,18 @@ struct Graphics::Impl {
                 resources.depth_write = desc.enabled && desc.write;
             }
         }
-        if (vb.mapping.address) throw std::runtime_error("D3D11 mapped vertex buffer");
+        resources.instance_count = instances;
+        resources.first_instance = start_instance;
+        for (const auto& input : layout.attributes) {
+            if (input.slot >= state.streams.size() || !state.streams[input.slot].buffer)
+                throw std::runtime_error("D3D11.Draw requires vertex stream " + std::to_string(input.slot));
+            auto& dst = resources.streams[input.slot];
+            if (dst.buffer) continue;
+            const auto& stream = state.streams[input.slot];
+            auto& vb = get(stream.buffer, Buffer, ctx.device);
+            if (vb.mapping.address) throw std::runtime_error("D3D11 mapped vertex buffer");
+            dst = {vb.buffer, stream.stride, stream.offset};
+        }
         auto bind_constants = [&](const dxbc::Program& program, const auto& slots, auto& buffers) {
             for (unsigned i = 0; i < slots.size(); ++i) {
                 if (!program.constants[i]) continue;
@@ -996,8 +1083,8 @@ struct Graphics::Impl {
                 resources.samplers[i] = get(state.samplers[i], Sampler, ctx.device).sampler;
             }
         }
-        stats.metal_ns += queue->draw(target.texture, vs.shader, ps.shader, vb.buffer,
-            layout.attributes, vp, state.stride, state.offset, first, count, resources);
+        stats.metal_ns += queue->draw(target.texture, vs.shader, ps.shader,
+            layout.attributes, vp, first, count, resources);
         ++stats.metal_commands;
         ++stats.metal_draws;
     }
@@ -1035,23 +1122,21 @@ struct Graphics::Impl {
         auto& state = ctx.bindings;
         if (op == "Draw") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)));
         else if (op == "DrawIndexed") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)), true, std::int32_t(c.arg(3)));
+        else if (op == "DrawInstanced")
+            draw(ctx, Dword(c.arg(1)), Dword(c.arg(3)), false, 0, Dword(c.arg(2)), Dword(c.arg(4)));
+        else if (op == "DrawIndexedInstanced")
+            draw(ctx, Dword(c.arg(1)), Dword(c.arg(3)), true, std::int32_t(c.arg(4)),
+                 Dword(c.arg(2)), Dword(c.arg(5)));
         else if (op.ends_with("ConstantBuffers") || op == "PSSetShaderResources" || op == "PSSetSamplers" ||
                  op == "PSGetShaderResources" || op == "PSGetSamplers") shader_bindings(op, ctx, c);
         else if (op == "ClearState") clear_state(ctx);
         else if (op == "IASetInputLayout") set(state.layout, c.arg(1), Layout, ctx.device);
         else if (op == "IASetPrimitiveTopology") state.topology = Dword(c.arg(1));
-        else if (op == "IASetVertexBuffers") {
-            if (Dword(c.arg(1)) || Dword(c.arg(2)) != 1)
-                throw std::runtime_error("D3D11 requires one vertex buffer in slot 0");
-            const auto vb = memory.read<Va>(c.arg(3));
-            const auto stride = memory.read<Dword>(c.arg(4));
-            const auto offset = memory.read<Dword>(c.arg(5));
-            if (vb && !(get(vb, Buffer, ctx.device).buffer_desc.bind & 1))
-                throw std::runtime_error("D3D11 requires a vertex buffer");
-            set(state.vertices, vb, Buffer, ctx.device);
-            state.stride = stride;
-            state.offset = offset;
-        } else if (op == "IASetIndexBuffer") {
+        else if (op == "IAGetPrimitiveTopology") memory.write(c.arg(1), state.topology);
+        else if (op == "IAGetInputLayout") output_reference(c.arg(1), state.layout);
+        else if (op == "IASetVertexBuffers" || op == "IAGetVertexBuffers")
+            vertex_buffers(ctx, c, op == "IAGetVertexBuffers");
+        else if (op == "IASetIndexBuffer") {
             auto index = c.arg(1);
             auto format = Dword(c.arg(2)), offset = Dword(c.arg(3));
             if (index && (!(get(index, Buffer, ctx.device).buffer_desc.bind & 2) ||

@@ -38,6 +38,24 @@ struct Queue::Impl {
 
 namespace {
 
+MTLVertexFormat attribute_format(VertexFormat type) {
+    switch (type) {
+    case VertexFormat::Float: return MTLVertexFormatFloat;
+    case VertexFormat::Float2: return MTLVertexFormatFloat2;
+    case VertexFormat::Float3: return MTLVertexFormatFloat3;
+    case VertexFormat::Float4: return MTLVertexFormatFloat4;
+    case VertexFormat::Half2: return MTLVertexFormatHalf2;
+    case VertexFormat::Half4: return MTLVertexFormatHalf4;
+    case VertexFormat::UNorm8x4: return MTLVertexFormatUChar4Normalized;
+    case VertexFormat::SNorm8x4: return MTLVertexFormatChar4Normalized;
+    case VertexFormat::UNorm16x2: return MTLVertexFormatUShort2Normalized;
+    case VertexFormat::SNorm16x2: return MTLVertexFormatShort2Normalized;
+    case VertexFormat::UNorm16x4: return MTLVertexFormatUShort4Normalized;
+    case VertexFormat::SNorm16x4: return MTLVertexFormatShort4Normalized;
+    }
+    throw std::invalid_argument("invalid Metal vertex format");
+}
+
 MTLCompareFunction comparison(Compare op) {
     switch (op) {
     case Compare::Never: return MTLCompareFunctionNever;
@@ -279,17 +297,13 @@ Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, 
 }
 
 std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader& pixel,
-                          const Vertices& buffer, std::span<const Attribute> attributes,
-                          const Viewport& viewport, unsigned stride, unsigned offset,
+                          std::span<const Attribute> attributes, const Viewport& viewport,
                           unsigned first, unsigned count, const DrawResources& resources) {
-    if (!image || !image->render_target || !vertex || !pixel || !buffer || !count ||
-        attributes.empty() || !stride || stride > 2048 || stride % 4 || offset % 4)
+    if (!image || !image->render_target || !vertex || !pixel || !count ||
+        attributes.empty() || !resources.instance_count)
         throw std::invalid_argument("incomplete Metal draw");
     @autoreleasepool {
         auto* inputs = [MTLVertexDescriptor vertexDescriptor];
-        inputs.layouts[0].stride = stride;
-        inputs.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
-        inputs.layouts[0].stepRate = 1;
         std::uint64_t last_vertex = std::uint64_t{first} + count - 1;
         std::uint64_t index_offset{};
         if (const auto& indices = resources.indices) {
@@ -311,15 +325,51 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                 last_vertex = std::max(last_vertex, std::uint64_t(vertex_id));
             }
         }
-        const auto last = last_vertex * stride + offset;
+        // Logical IA slots run to 31, while Metal shares its argument
+        // indices with vertex-stage constants. Only map referenced streams
+        // and reserve indices 1..8 for DXBC constant buffers.
+        std::array<unsigned,32> slots{};
+        std::array<std::uint64_t,32> offsets{};
+        unsigned next_slot = 9;
         for (auto attr : attributes) {
-            if (attr.index >= 8 || attr.offset > stride || stride - attr.offset < 16 ||
-                last + attr.offset + 16 > buffer->object.length)
-                throw std::invalid_argument("vertex fetch outside Metal buffer");
+            if (attr.index >= 8 || attr.slot >= resources.streams.size())
+                throw std::invalid_argument("invalid Metal vertex attribute");
+            const auto& stream = resources.streams[attr.slot];
+            const auto stride = stream.stride, width = vertex_width(attr.format);
+            if (!stream.buffer || stride > 2048 || stride % 4 || stream.offset % 4 ||
+                attr.offset % 4 || attr.offset > 2048-width ||
+                (stride && attr.offset+width > stride))
+                throw std::invalid_argument("invalid Metal vertex stream");
+            // StartInstanceLocation is a base record index. The D3D step
+            // counter always starts at zero relative to that record, even
+            // when the base is not a multiple of the divisor.
+            auto offset = std::uint64_t{stream.offset}, last = last_vertex;
+            if (attr.per_instance) {
+                offset += std::uint64_t{resources.first_instance} * stride;
+                last = attr.step ? (resources.instance_count-1)/attr.step : 0;
+            }
+            if (offset + last*stride + attr.offset + width > stream.buffer->object.length)
+                throw std::invalid_argument(attr.per_instance ? "instance fetch outside Metal buffer" :
+                                                                 "vertex fetch outside Metal buffer");
+            if (!slots[attr.slot]) {
+                if (next_slot >= 31) throw std::invalid_argument("too many Metal vertex streams");
+                const auto index = slots[attr.slot] = next_slot++;
+                offsets[attr.slot] = offset;
+                auto* layout = inputs.layouts[index];
+                layout.stride = stride ? stride : 2048;
+                if (!stride || (attr.per_instance && !attr.step)) {
+                    layout.stepFunction = MTLVertexStepFunctionConstant;
+                    layout.stepRate = 0;
+                } else {
+                    layout.stepFunction = attr.per_instance ? MTLVertexStepFunctionPerInstance :
+                                                              MTLVertexStepFunctionPerVertex;
+                    layout.stepRate = attr.per_instance ? attr.step : 1;
+                }
+            }
             auto* slot = inputs.attributes[attr.index];
-            slot.format = MTLVertexFormatFloat4;
+            slot.format = attribute_format(attr.format);
             slot.offset = attr.offset;
-            slot.bufferIndex = 0;
+            slot.bufferIndex = slots[attr.slot];
         }
         auto* desc = [[MTLRenderPipelineDescriptor alloc] init];
         desc.vertexDescriptor = inputs;
@@ -371,7 +421,9 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         [encoder setRenderPipelineState:pipeline];
         const auto& blend = resources.blend_color;
         [encoder setBlendColorRed:blend[0] green:blend[1] blue:blend[2] alpha:blend[3]];
-        [encoder setVertexBuffer:buffer->object offset:offset atIndex:0];
+        for (unsigned i = 0; i < slots.size(); ++i)
+            if (slots[i]) [encoder setVertexBuffer:resources.streams[i].buffer->object
+                                           offset:offsets[i] atIndex:slots[i]];
         [encoder setViewport:MTLViewport{viewport.left, viewport.top, viewport.width, viewport.height,
                                          viewport.near_z, viewport.far_z}];
         if (depth_state) [encoder setDepthStencilState:depth_state];
@@ -395,8 +447,9 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             const auto type = resources.index_size == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
             [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:type
                               indexBuffer:indices->object indexBufferOffset:index_offset
-                            instanceCount:1 baseVertex:resources.base_vertex baseInstance:0];
-        } else [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
+                            instanceCount:resources.instance_count baseVertex:resources.base_vertex baseInstance:0];
+        } else [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count
+                         instanceCount:resources.instance_count];
         [encoder endEncoding];
         return complete(commands);
     }

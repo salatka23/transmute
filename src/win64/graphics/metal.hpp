@@ -39,7 +39,32 @@ struct Blend {
     Factor source{}, destination{}, source_alpha{}, destination_alpha{};
     Combine color_op{}, alpha_op{};
 };
+enum class VertexFormat {
+    Float, Float2, Float3, Float4, Half2, Half4,
+    UNorm8x4, SNorm8x4, UNorm16x2, SNorm16x2, UNorm16x4, SNorm16x4
+};
+constexpr unsigned vertex_width(VertexFormat format) {
+    switch (format) {
+    case VertexFormat::Float4: return 16;
+    case VertexFormat::Float3: return 12;
+    case VertexFormat::Float2: case VertexFormat::Half4:
+    case VertexFormat::UNorm16x4: case VertexFormat::SNorm16x4: return 8;
+    default: return 4;
+    }
+}
+struct Attribute {
+    unsigned index, offset, slot;
+    VertexFormat format;
+    bool per_instance;
+    unsigned step;
+};
+struct VertexStream {
+    Vertices buffer;
+    unsigned stride{}, offset{};
+};
 struct DrawResources {
+    std::array<VertexStream, 32> streams{};
+    unsigned first_instance{}, instance_count{1};
     Blend blend;
     Raster raster;
     Image depth;
@@ -53,7 +78,6 @@ struct DrawResources {
     unsigned index_offset{}, index_size{};
     std::int32_t base_vertex{};
 };
-struct Attribute { unsigned index, offset; };
 struct Viewport { float left, top, width, height, near_z, far_z; };
 
 // Headless GPU operations only. No NSApplication, display, window or
@@ -77,9 +101,8 @@ public:
     void update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes);
     Sampling sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w);
     std::uint64_t draw(const Image& image, const Shader& vertex, const Shader& pixel,
-                       const Vertices& buffer, std::span<const Attribute> attributes,
-                       const Viewport& viewport, unsigned stride, unsigned offset,
-                       unsigned first, unsigned count, const DrawResources& resources = {});
+                       std::span<const Attribute> attributes, const Viewport& viewport,
+                       unsigned first, unsigned count, const DrawResources& resources);
     void upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch);
     void upload_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
                        std::span<const std::byte> source);
