@@ -410,6 +410,7 @@ class Emitter : public IntegerCode {
         address(d, o, 1);
         mov(0, frame);
         imm(2, vector_access(d, o));
+        emit_vector_mask(*this,d,cpu);
         imm(3, d.rip);
         helper(offsetof(Frame, vector_io));
         check();

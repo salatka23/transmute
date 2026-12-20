@@ -2,6 +2,7 @@
 
 #include "win64/jit/a64.hpp"
 #include "win64/jit/block.hpp"
+#include "win64/x64/simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@ namespace {
 using U = std::uint32_t;
 using Code = a64::Code;
 constexpr U store_access = 0x80, aligned_access = 0x40, load_mxcsr = 0x100;
+constexpr U masked_access = 0x200, wide_mask = 0x400, mask_shift = 16;
 constexpr U scratch = offsetof(Frame, vector_scratch);
 constexpr U vector_at(unsigned reg, unsigned half) {
     return (half == 0 ? offsetof(Cpu,xmm) : offsetof(Cpu,ymm_hi)) + 16 * reg;
@@ -495,6 +497,7 @@ void ssse3(Code& a, U op) {
 }
 
 void operation(Code& a, const Decoded& d, U half) {
+    if (masked_lane_bytes(d)) return a.emit(0x4ea11c20); // MOV v0,v1
     if (const auto width = element_bytes(d)) {
         const auto index = static_cast<U>(d.aux.imm) & (16/width - 1);
         const auto field = (2*index + 1)*width;
@@ -576,6 +579,7 @@ void operation(Code& a, const Decoded& d, U half) {
 } // namespace
 
 bool neon_supported(const Decoded& d) {
+    if (masked_lane_bytes(d)) return true;
     if (binary_word(d) || broadcast(d) || lane_transfer(d) || element_bytes(d) ||
         widening(d) || shared_count(d)) return true;
     if (d.simd_map == 3) return d.variant == 0x660f || packed_strings(d);
@@ -601,8 +605,23 @@ bool neon_supported(const Decoded& d) {
     }
 }
 
+// x2 is the transfer descriptor. Read the full mask before a load can
+// overwrite it, including VPMASKMOVD ymm0,ymm0,[base+index].
+void emit_vector_mask(Code& a, const Decoded& d, U cpu) {
+    const auto width = masked_lane_bytes(d);
+    if (!width) return;
+    for (U half = 0; half < d.vector_bits / 128u; ++half) {
+        load_vector(a,1,cpu,vector_at(d.vvvv,half));
+        floating_mask(a,width == 8,half);
+    }
+    a.rr(0x2a000000 | (mask_shift << 10),2,2,12); // ORR x2,x2,x12,LSL #16
+}
+
 unsigned vector_access(const Decoded& d, const Operand& m) {
     const auto bytes = m.width / 8;
+    if (const auto width = masked_lane_bytes(d))
+        return bytes | masked_access | (width == 8 ? wide_mask : 0) |
+               (d.dst.kind == Kind::Mem ? store_access : 0);
     if (d.simd_map == 1 && d.variant == 0xae && d.cc == 2) return bytes | load_mxcsr;
     bool aligned = !d.vex && !packed_strings(d);
     if (d.simd_map == 1) {
@@ -626,6 +645,20 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
         if (!n || n > sizeof(frame->vector_scratch)) throw std::logic_error("invalid vector transfer size");
         if ((access & aligned_access) && (address & (n - 1)))
             throw CpuFault(0xc0000005, rip, "x64 misaligned SIMD operand");
+        if (access & masked_access) {
+            const auto mask = access >> mask_shift;
+            const auto width = access & wide_mask ? 8u : 4u;
+            if (mask >> (n/width)) throw std::logic_error("invalid vector memory mask");
+            if (access & store_access)
+                return frame->memory->write_masked(address,frame->vector_scratch,width,mask);
+            std::memset(frame->vector_scratch,0,n);
+            for (auto selected = mask; selected; selected &= selected-1) {
+                const auto offset = std::countr_zero(selected)*width;
+                if (offset > UINT64_MAX - address) throw MemoryFault(address,Read);
+                frame->memory->read(address+offset,frame->vector_scratch+offset,width);
+            }
+            return;
+        }
         if (access & store_access) frame->memory->write(address, frame->vector_scratch, n);
         else frame->memory->read(address, frame->vector_scratch, n);
         if (access & load_mxcsr) {

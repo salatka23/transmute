@@ -533,6 +533,9 @@ private:
                 b == 0x2b || b == 0x37 || (b >= 0x38 && b <= 0x40) ||
                 (d_.vex && b >= 0x45 && b <= 0x47 && (b != 0x46 || !d_.rex_w))) {
                 // Both vector operands have the selected vector length.
+            } else if (d_.vex && ((b >= 0x2c && b <= 0x2f && !d_.rex_w) || b == 0x8c || b == 0x8e)) {
+                memory_only = true;
+                to_rm = b & 2;
             } else if (d_.vex && b >= 0x96 && b <= 0xbf && (b & 15) >= 6) {
                 // All FMA3 forms use ModRM.reg as both a source and the
                 // destination. Scalar LIG forms always merge into XMM.

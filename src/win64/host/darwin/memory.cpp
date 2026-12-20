@@ -3,6 +3,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -235,6 +236,25 @@ void Memory::fetch(Va address, void* dst, std::size_t size) const {
 void Memory::write(Va address, const void* src, std::size_t size) {
     std::lock_guard lock(impl_->mutex);
     impl_->store(address, src, size);
+}
+
+void Memory::write_masked(Va address, const void* src, unsigned lane_bytes, unsigned mask) {
+    if (!std::has_single_bit(lane_bytes) || lane_bytes > 8)
+        throw std::invalid_argument("invalid masked store lane width");
+    if (!mask) return;
+    std::lock_guard lock(impl_->mutex);
+    // Check every selected lane before writing any. The same lock protects
+    // mappings, rights, guards and generation updates during both passes.
+    for (auto bits = mask; bits; bits &= bits-1) {
+        const auto offset = std::countr_zero(bits) * lane_bytes;
+        if (offset > UINT64_MAX - address) throw MemoryFault(address,Write);
+        impl_->validate(address+offset,lane_bytes,Write);
+    }
+    const auto* data = static_cast<const std::byte*>(src);
+    for (auto bits = mask; bits; bits &= bits-1) {
+        const auto offset = std::countr_zero(bits) * lane_bytes;
+        impl_->store(address+offset,data+offset,lane_bytes);
+    }
 }
 
 std::uint64_t Memory::atomic_update(Va address, std::size_t bytes,

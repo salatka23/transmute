@@ -431,6 +431,125 @@ void differential(Pair& pair) {
         std::chrono::duration<double,std::milli>(elapsed).count());
 }
 
+void masked_memory(Pair& pair) {
+    // All byte values below are distinctive. Only the sign bit of each
+    // dword/qword mask participates, even when mask == destination.
+    using Block = std::array<std::uint8_t,32>;
+    constexpr auto address = data + 13;
+    Block memory, source;
+    for (unsigned i = 0; i < 32; ++i) {
+        memory[i] = i+1;
+        source[i] = 0xc0+i;
+    }
+    for (bool wide : {false,true}) for (bool ymm : {false,true}) for (bool integer : {false,true}) {
+        const auto width = wide ? 8u : 4u;
+        const auto bytes = ymm ? 32u : 16u;
+        for (bool store : {false,true}) {
+            const auto op = static_cast<std::uint8_t>((integer ? 0x8c : 0x2c + unsigned(wide)) + 2*store);
+            const auto field = static_cast<std::uint8_t>((store ? 0x69 : 0x79) | (ymm ? 4 : 0) |
+                                                       (integer && wide ? 0x80 : 0));
+            const Bytes instruction{0xc4,0xe2,field,op,0x01};
+            pair.install(instruction);
+            for (unsigned selection = 0; selection < (1u << (bytes/width)); ++selection) {
+                Cpu cpu;
+                cpu.gpr[Rcx] = address;
+                std::memcpy(cpu.xmm[0],source.data(),16);
+                std::memcpy(cpu.ymm_hi[0],source.data()+16,16);
+                Block mask;
+                mask.fill(0x7f);
+                Block answer = store ? memory : Block{};
+                for (unsigned off = 0; off < bytes; off += width) {
+                    if (!(selection & (1u << (off/width)))) continue;
+                    mask[off+width-1] = 0x80;
+                    std::memcpy(answer.data()+off,(store ? source : memory).data()+off,width);
+                }
+                std::memcpy(cpu.xmm[store ? 2 : 0],mask.data(),16);
+                std::memcpy(cpu.ymm_hi[store ? 2 : 0],mask.data()+16,16);
+                for (auto mem : {&pair.reference,&pair.translated}) mem->write(address,memory);
+                const auto version = pair.translated.generation(address);
+                pair.compare(cpu,instruction);
+                check(pair.translated.read<Block>(address) == (store ? answer : memory) &&
+                      pair.reference.read<Block>(address) == (store ? answer : memory) &&
+                      (pair.translated.generation(address) != version) == (store && selection != 0),
+                      "masked memory contents or generation");
+                if (!store) check(!std::memcmp(cpu.xmm[0],answer.data(),16) &&
+                                  !std::memcmp(cpu.ymm_hi[0],answer.data()+16,16),
+                                  "masked load zero lanes or aliasing");
+            }
+        }
+    }
+
+    const auto limit = data + page_size;
+    for (auto mem : {&pair.reference,&pair.translated}) {
+        mem->map(limit,page_size,Read | Write | Guard);
+        mem->write<Va>(limit-8,0x1122334455667788);
+    }
+    for (std::uint8_t op : {0x8c,0x8e,0x2c,0x2e}) {
+        const Bytes bytes{0xc4,0xe2,0x6d,op,0x01};
+        Cpu cpu;
+        cpu.gpr[Rcx] = limit-8;
+        cpu.xmm[2][3] = 0xff;
+        std::memset(cpu.xmm[0],0x57,16);
+        pair.install(bytes);
+        pair.compare(cpu,bytes);
+        check((pair.reference.rights(limit) & Guard) && (pair.translated.rights(limit) & Guard),
+              "masked-out page consumed guard");
+        std::memset(cpu.xmm[2],0,16);
+        cpu.gpr[Rcx] = 0x55550000;
+        pair.compare(cpu,bytes); // Entirely masked, even an unmapped base is allowed.
+    }
+    for (auto mem : {&pair.reference,&pair.translated}) mem->unmap(limit,page_size);
+
+    // The base address itself is unmapped, and the sole selected lane
+    // starts in write-only memory. No read/modify/write is permitted.
+    Cpu store;
+    store.gpr[Rcx] = data-8;
+    store.xmm[2][11] = 0x80;
+    store.xmm[0][8] = 0x77;
+    const Bytes sparse{0xc4,0xe2,0x6d,0x8e,0x01};
+    pair.install(sparse);
+    for (auto mem : {&pair.reference,&pair.translated}) {
+        mem->write<Va>(data,0x1122334455667788);
+        mem->protect(data,page_size,Write);
+    }
+    pair.compare(store,sparse);
+    for (auto mem : {&pair.reference,&pair.translated}) {
+        mem->protect(data,page_size,Read | Write);
+        check(mem->read<Va>(data) == 0x1122334400000077,"masked store read an inactive page or modified adjacent bytes");
+        bool rejected = false;
+        try { mem->write_masked(data,source.data(),3,1); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected,"non-power-of-two masked store width");
+    }
+
+    for (std::uint8_t op : {0x8c,0x8e,0x2d,0x2f}) {
+        pair.install({0x83,0xc3,1,0xc4,0xe2,0x6d,op,0x01,0x31,0xc0});
+        for (auto engine : {&pair.interp,&pair.jit}) {
+            auto& mem = engine == &pair.interp ? pair.reference : pair.translated;
+            mem.write<Va>(limit-8,0x1122334455667788);
+            const auto version = mem.generation(limit-8);
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rcx] = limit-8;
+            std::memset(cpu.xmm[0],0x5c,16);
+            std::memset(cpu.ymm_hi[0],0x61,16);
+            std::memset(cpu.xmm[2],0xff,16);
+            bool fault = false;
+            try {
+                if (engine == &pair.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const MemoryFault& e) {
+                fault = e.address == limit && e.access == (op & 2 ? Write : Read);
+            }
+            check(fault && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+                  cpu.xmm[0][0] == 0x5c && cpu.ymm_hi[0][15] == 0x61 &&
+                  mem.read<Va>(limit-8) == 0x1122334455667788 && version == mem.generation(limit-8),
+                  "faulting masked memory instruction escaped a partial result");
+        }
+    }
+}
+
 void memory(Pair& pair) {
     Cpu cpu;
     cpu.gpr[Rcx] = data + 7;
@@ -480,6 +599,7 @@ int main() try {
     mxcsr(pair);
     packed_arithmetic(pair);
     ssse3(pair);
+    masked_memory(pair);
     differential(pair);
     memory(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON JIT");

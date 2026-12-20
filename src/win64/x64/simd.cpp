@@ -731,6 +731,26 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
 } // namespace
 
 void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
+    if (const auto width = masked_lane_bytes(d)) {
+        const auto mask = vector_register(cpu,d.vvvv);
+        const bool store = d.dst.kind == Kind::Mem;
+        const auto address = effective_address(cpu,d,store ? d.dst : d.src);
+        unsigned selected{};
+        Vector result;
+        for (unsigned i = 0; i < d.vector_bits / 8u; i += width) {
+            if (!(mask.bytes[i+width-1] & 0x80)) continue;
+            selected |= 1u << (i/width);
+            if (!store) {
+                if (i > UINT64_MAX - address) throw MemoryFault(address,Read);
+                memory.read(address+i,result.bytes.data()+i,width);
+            }
+        }
+        if (store) {
+            const auto source = vector_register(cpu,d.src.reg);
+            memory.write_masked(address,source.bytes.data(),width,selected);
+        } else write(cpu,memory,d,result);
+        return;
+    }
     if (d.simd_map == 1 && d.variant == 0x77) {
         if (d.vector_bits == 256) std::memset(cpu.xmm, 0, sizeof(cpu.xmm));
         std::memset(cpu.ymm_hi, 0, sizeof(cpu.ymm_hi));
