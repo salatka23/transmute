@@ -399,7 +399,8 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
         if (!(mode & 4)) fp.round(mode & 3);
         out = a;
         for (unsigned i = 0; i < (op >= 10 ? 1u : lanes); ++i) {
-            const auto v = fp.input(b.get<T>(i));
+            // ROUND honors DAZ, but never signals a denormal operand.
+            const auto v = fp.input(b.get<T>(i),false);
             if (signaling(v)) fp.signal(1);
             const auto rounded = std::nearbyint(v);
             if (!(mode & 8) && !std::isnan(v) && rounded != v) fp.signal(32);

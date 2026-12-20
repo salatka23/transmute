@@ -223,6 +223,57 @@ void precision(Pair& p) {
     check(!std::memcmp(cpu.xmm[0],from_page,16), "CVTPS2PD page-edge operand width");
 }
 
+void selection(Pair& p) {
+    Cpu cpu;
+    const Bytes smaller{0xf2,0x0f,0x5d,0xc8}; // minsd xmm1,xmm0
+    p.install(smaller);
+    put(cpu,1,0.0);
+    put(cpu,0,-0.0);
+    p.compare(cpu,smaller);
+    check(get<Va>(cpu,1) == 0x8000000000000000, "MINSD selects second signed zero");
+    put(cpu,1,Va{0x7ff8000000000077});
+    put(cpu,0,9.0);
+    p.compare(cpu,smaller);
+    check(get<double>(cpu,1) == 9.0 && cpu.mxcsr == 0x1f81, "MINSD quiet NaN and invalid");
+    put(cpu,0,Va{0xfff0000000000123});
+    p.compare(cpu,smaller);
+    check(get<Va>(cpu,1) == 0xfff0000000000123, "MINSD second signaling NaN payload must survive");
+
+    // Four relationships with the same right operand. The mask bits are
+    // listed in order less, equal, greater, unordered for each predicate.
+    constexpr unsigned truth[]{2,1,3,8,13,14,12,7,10,9,11,0,5,6,4,15};
+    constexpr unsigned signaling[]{1,2,5,6,9,10,13,14,16,19,20,23,24,27,28,31};
+    const unsigned left[]{0xbf800000,0,0x3f800000,0x7fc00003};
+    std::memcpy(cpu.xmm[1],left,16);
+    std::memset(cpu.xmm[2],0,16);
+    for (std::uint8_t predicate = 0; predicate < 32; ++predicate) {
+        const Bytes cmp{0xc5,0xf0,0xc2,0xc2,predicate}; // vcmpps xmm0,xmm1,xmm2,predicate
+        cpu.mxcsr = 0x1f80;
+        p.install(cmp);
+        p.compare(cpu,cmp);
+        unsigned lanes[4];
+        std::memcpy(lanes,cpu.xmm[0],16);
+        for (unsigned i = 0; i < 4; ++i) {
+            check(lanes[i] == ((truth[predicate & 15] >> i) & 1 ? UINT32_MAX : 0), "VCMPPS truth table");
+        }
+        bool invalid = false;
+        for (auto v : signaling) invalid |= v == predicate;
+        check(cpu.mxcsr == 0x1f80u + invalid, "VCMPPS quiet/signaling selector");
+    }
+    const Bytes round{0x66,0x0f,0x3a,0x0b,0xc1,1}; // roundsd xmm0,xmm1,down
+    p.install(round);
+    cpu.mxcsr = 0x5f80;
+    put(cpu,1,-1.25);
+    p.compare(cpu,round);
+    check(get<double>(cpu,0) == -2 && cpu.mxcsr == 0x5fa0, "ROUNDSD immediate rounding override");
+    const Bytes suppress{0x66,0x0f,0x3a,0x0b,0xc1,12}; // use MXCSR, suppress precision
+    p.install(suppress);
+    cpu.mxcsr = 0x5f80;
+    put(cpu,1,Va{1});
+    p.compare(cpu,suppress);
+    check(get<double>(cpu,0) == 1 && cpu.mxcsr == 0x5f80, "ROUNDSD suppresses precision and denormal");
+}
+
 void fault(Pair& p) {
     // Preceding arithmetic must retire, faulting DIVSD must not commit, and
     // a later XOR must not erase the old flags during dead-flag elimination.
@@ -281,7 +332,7 @@ void fault(Pair& p) {
 void randomized(Pair& p) {
     std::mt19937_64 random(0x5eed'face);
     std::vector<Bytes> forms;
-    for (std::uint8_t op : {0x51,0x58,0x59,0x5c,0x5e}) {
+    for (std::uint8_t op : {0x51,0x58,0x59,0x5c,0x5d,0x5e,0x5f}) {
         for (auto prefix : {Bytes{},Bytes{0x66},Bytes{0xf2},Bytes{0xf3}}) {
             prefix.insert(prefix.end(),{0x0f,op,0xc1});
             forms.push_back(prefix);
@@ -320,6 +371,19 @@ void randomized(Pair& p) {
              Bytes{0xc5,0xfd,0x5a,0x11},Bytes{0xc5,0xfe,0xe6,0x11},Bytes{0xc5,0xfc,0x5b,0x11}}) {
         forms.push_back(bytes);
     }
+    for (std::uint8_t index = 0; index < 32; ++index) {
+        forms.push_back({0xc5,0xf4,0xc2,0xc2,index});
+        forms.push_back({0xc5,0xf5,0xc2,0xc2,index});
+        forms.push_back({0xc5,0xf2,0xc2,0xc2,index});
+        forms.push_back({0xc5,0xf3,0xc2,0xc2,index});
+        if (index >= 16) continue;
+        forms.push_back({0x66,0x0f,0xc2,0xc1,index});
+        forms.push_back({0xf3,0x0f,0xc2,0xc1,index});
+        for (std::uint8_t op : {8,9,10,11}) {
+            forms.push_back({0x66,0x0f,0x3a,op,0xc1,index});
+            forms.push_back({0xc4,0xe3,static_cast<std::uint8_t>(op < 10 ? 0x7d : 0x69),op,0xc1,index});
+        }
+    }
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
         p.install(bytes);
@@ -351,6 +415,7 @@ int main() try {
     known(pair);
     conversions(pair);
     precision(pair);
+    selection(pair);
     randomized(pair);
     fault(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON FP JIT");

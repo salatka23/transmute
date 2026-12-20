@@ -19,7 +19,9 @@ enum Format : U {
     scalar = 1u << 12, binary64 = 1u << 13, ymm = 1u << 14, vex = 1u << 15,
     memory_operand = 1u << 16, square_root = 1u << 17,
     from_integer = 1u << 18, to_integer = 1u << 19, integer64 = 1u << 20,
-    compare = 1u << 21, change_precision = 1u << 22
+    compare = 1u << 21, change_precision = 1u << 22,
+    minmax = 1u << 23, lane_compare = 1u << 24, signal_quiet_nan = 1u << 25,
+    round_integral = 1u << 26
 };
 
 U descriptor(const Decoded& d) {
@@ -28,8 +30,14 @@ U descriptor(const Decoded& d) {
     const bool cmp = op == 0x2e || op == 0x2f;
     const unsigned lhs = d.vex && !cmp ? d.vvvv : d.dst.reg;
     U tag = d.dst.reg | (lhs << 4) | (d.src.reg << 8);
-    if ((p == 0xf2 || p == 0xf3) && op != 0xe6) tag |= scalar;
-    if (p == 0xf2 || p == 0x66) tag |= binary64;
+    if (d.simd_map == 3) {
+        tag |= round_integral;
+        if (op >= 10) tag |= scalar;
+        if (op & 1) tag |= binary64;
+    } else {
+        if ((p == 0xf2 || p == 0xf3) && op != 0xe6) tag |= scalar;
+        if (p == 0xf2 || p == 0x66) tag |= binary64;
+    }
     if (d.vector_bits == 256) tag |= ymm;
     if (d.vex) tag |= vex;
     if (d.src.kind == Kind::Mem) tag |= memory_operand;
@@ -40,6 +48,12 @@ U descriptor(const Decoded& d) {
     if (op == 0x2c || op == 0x2d) tag |= to_integer;
     if (d.rex_w) tag |= integer64;
     if (cmp) tag |= compare | scalar;
+    if (op == 0x5d || op == 0x5f) tag |= minmax;
+    if (op == 0xc2) {
+        const auto predicate = d.aux.imm & (d.vex ? 31 : 7);
+        tag |= lane_compare;
+        if (std::popcount(predicate & 0x13) & 1) tag |= signal_quiet_nan;
+    }
     return tag;
 }
 
@@ -58,10 +72,53 @@ void denormals_are_zero(Code& a, bool wide, U vector) {
     a.emit(0x4e621c00 | (vector << 5) | vector); // BIC vN.16B,vN.16B,v2.16B
 }
 
+// SSE predicates select the same four relations under either quiet or
+// signaling NaN handling. Compute all masks in NEON. The status helper
+// separately applies Intel's signaling policy to the original inputs.
+void select_lanes(Code& a, const Decoded& d, U tag) {
+    constexpr U eq = 0x4e20e400, ge = 0x6e20e400, gt = 0x6ea0e400;
+    const U format = (tag & scalar ? 1u << 28 : 0) | (tag & binary64 ? 1u << 22 : 0);
+    const auto test = [&](U op, U dst, U x, U y) {
+        a.emit(op | format | (y << 16) | (x << 5) | dst);
+    };
+    if (tag & minmax) {
+        const bool minimum = (d.variant & 255) == 0x5d;
+        test(gt,2,minimum ? 1 : 0,minimum ? 0 : 1);
+        a.emit(0x6e611c02); // BSL v2,v0,v1 selects the second source on equality or NaN.
+        return;
+    }
+    const U predicate = d.aux.imm & (d.vex ? 15 : 7);
+    switch (predicate) {
+    case 0: case 4: test(eq,2,0,1); break;
+    case 1: case 5: test(gt,2,1,0); break;
+    case 2: case 6: test(ge,2,1,0); break;
+    case 3: case 7:
+        test(eq,2,0,0);
+        test(eq,3,1,1);
+        a.emit(0x4e231c42); // AND, both ordered
+        break;
+    case 8: case 12:
+        test(gt,2,0,1);
+        test(gt,3,1,0);
+        a.emit(0x4ea31c42); // ORR, ordered and unequal
+        break;
+    case 9: case 13: test(ge,2,0,1); break;
+    case 10: case 14: test(gt,2,0,1); break;
+    case 11: case 15: a.emit(0x4f00e402); break; // MOVI v2.16B,#0
+    }
+    if ((predicate >= 3 && predicate <= 6) || (predicate >= 8 && predicate <= 10) || predicate == 15)
+        a.emit(0x6e205842); // MVN
+}
+
 U fp_word(const Decoded& d, U tag) {
     const bool one = tag & scalar;
     U op;
     switch (d.variant & 255) {
+    case 8: case 9: case 10: case 11:
+        // FRINTI suppresses precision and FRINTX reports it.
+        if (d.aux.imm & 8) op = one ? 0x1e27c022 : 0x6ea19820;
+        else op = one ? 0x1e274022 : 0x6e219820;
+        break;
     case 0x2a: op = 0x1e220122 | (tag & integer64 ? 1u << 31 : 0); break; // SCVTF s2,w9
     case 0x2c: case 0x2d:
         op = 0x1e380029 | (tag & integer64 ? 1u << 31 : 0); break; // FCVTZS w9,s1
@@ -140,6 +197,11 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
         const T y = bits<T>(tag & memory_operand ? f->vector_scratch + i : src(second));
         if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) raised |= 2;
         if (tag & compare) continue; // The generated result contains NZCV.
+        if (tag & (minmax | lane_compare)) {
+            const bool signal = tag & (minmax | signal_quiet_nan);
+            if ((nan(x) && (signal || !(x & quiet))) || (nan(y) && (signal || !(y & quiet)))) raised |= 1;
+            continue; // Neither a comparison mask nor a selected payload is an arithmetic NaN.
+        }
         T value = bits<T>(result + i);
         if (nan(value)) {
             value = nan(x) ? x | quiet : nan(y) ? y | quiet : sign | exponent | quiet;
@@ -156,12 +218,14 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
 } // namespace
 
 bool neon_fp(const Decoded& d) {
+    if (d.simd_map == 3) return d.variant >= 0x6608 && d.variant <= 0x660b &&
+        (d.variant < 0x660a || d.vector_bits == 128);
     if (d.simd_map != 1) return false;
     switch (d.variant & 255) {
     case 0x2a: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
         return d.vector_bits == 128;
     case 0x5b: case 0xe6: return d.variant == 0x005b || d.variant == 0xf3e6;
-    case 0x51: case 0x58: case 0x59: case 0x5a: case 0x5c: case 0x5e:
+    case 0x51: case 0x58: case 0x59: case 0x5a: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0xc2:
         return d.vector_bits == 128 || (d.variant >> 8) < 0xf2;
     default: return false;
     }
@@ -169,17 +233,23 @@ bool neon_fp(const Decoded& d) {
 
 void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     const auto tag = descriptor(d);
-    const auto word = fp_word(d,tag);
+    const bool select = tag & (minmax | lane_compare);
+    const auto word = select ? 0 : fp_word(d,tag);
     const auto first = (tag >> 4) & 15;
     a.offset(31,31,-32); // A 16-byte aligned temporary, independent of the guest stack.
     a.emit(0xd53b440a); // MRS x10,FPCR
     a.emit(0xd53b442b); // MRS x11,FPSR
     a.mem(0xb9400000,13,cpu,offsetof(Cpu,mxcsr),4);
-    // MXCSR 13:14 select RD/RU in the opposite order from FPCR 22:23.
-    a.extract(12,13,1,13);
-    a.extract(14,13,1,14);
-    a.emit(0xaa0c5fec); // ORR x12,xzr,x12,LSL #23
-    a.emit(0xaa0e598c); // ORR x12,x12,x14,LSL #22
+    if ((tag & round_integral) && !(d.aux.imm & 4)) {
+        const auto mode = d.aux.imm;
+        a.imm(12,((mode & 1) << 23) | ((mode & 2) << 21));
+    } else {
+        // MXCSR 13:14 select RD/RU in the opposite order from FPCR 22:23.
+        a.extract(12,13,1,13);
+        a.extract(14,13,1,14);
+        a.emit(0xaa0c5fec); // ORR x12,xzr,x12,LSL #23
+        a.emit(0xaa0e598c); // ORR x12,x12,x14,LSL #22
+    }
     a.emit(0xd51b440c); // MSR FPCR,x12
     a.emit(0xd51b443f); // MSR FPSR,xzr
     a.extract(14,13,1,6);
@@ -194,7 +264,7 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
             a.mem(0x3d800000,2,31,0,16);
             continue;
         }
-        const bool binary = !(tag & (square_root | to_integer | from_integer | change_precision));
+        const bool binary = !(tag & (square_root | to_integer | from_integer | change_precision | round_integral));
         if (binary) a.mem(0x3dc00000,0,cpu,vector_at(first,half),16);
         const bool widen = d.variant == 0x005a || d.variant == 0xf3e6;
         const unsigned offset = memory ? offsetof(Frame,vector_scratch) + half*(widen ? 8 : 16) :
@@ -214,11 +284,12 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         // FCVTZS truncates regardless of FPCR. CVT (without the second
         // T) must first round under MXCSR and record precision via FRINTX.
         if ((d.variant & 255) == 0x2d) a.emit(tag & binary64 ? 0x1e674021 : 0x1e274021);
-        a.emit(word);
+        if (select) select_lanes(a,d,tag);
+        else a.emit(word);
         if (tag & compare) a.emit(0xd53b4209); // MRS x9,NZCV
         if (tag & (to_integer | compare)) a.store(9,31,0);
         else if (d.variant == 0x665a) a.mem(0xfd000000,0,31,8 * half,8);
-        else a.mem(0x3d800000,tag & scalar ? 2 : 0,31,16 * half,16);
+        else a.mem(0x3d800000,select || (tag & scalar) ? 2 : 0,31,16 * half,16);
     }
     a.emit(0xd53b4423); // MRS x3,FPSR
     a.emit(0xd51b440a); // MSR FPCR,x10
@@ -236,10 +307,11 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
     // ARM IOC,DZC,OFC,UFC,IXC map to x86 IE,ZE,OE,UE,PE. x86 DE has
     // no direct equivalent when the hardware FPCR.FZ control is clear.
     unsigned raised = (fpsr & 1) | ((fpsr & 0x1e) << 1);
+    if (tag & (minmax | lane_compare)) raised &= ~1u;
     if (tag & change_precision) {
         raised |= tag & binary64 ? conversion_status<Va,U>(f,cpu,tag,result) :
                                    conversion_status<U,Va>(f,cpu,tag,result);
-    } else if (!(tag & (from_integer | to_integer))) {
+    } else if (!(tag & (from_integer | to_integer | round_integral))) {
         raised |= tag & binary64 ? normalize<Va>(f,cpu,tag,result) : normalize<U>(f,cpu,tag,result);
     }
     // A rounded out-of-range conversion raises only invalid, even if the

@@ -169,6 +169,15 @@ void floating_point() {
     require(t.cpu.gpr[Rax] == 3 && std::fegetround() == mode, "round upward and restore host FP mode");
     t.run({0x0f,0xae,0x19}); // stmxcsr [rcx]
     require(t.memory.read<unsigned>(data) == 0x5fa0, "sticky precision bit");
+    t.cpu.mxcsr = 0x1f80;
+    t.put(2, 1u);
+    t.run({0x66,0x0f,0x3a,0x0a,0xca,2}); // roundss xmm1,xmm2,up
+    require(t.get<float>(1) == 1 && t.cpu.mxcsr == 0x1fa0,
+            "ROUNDSS raises precision, never denormal");
+    t.cpu.mxcsr = 0x1f80;
+    t.run({0x66,0x0f,0x3a,0x0a,0xca,10});
+    require(t.get<float>(1) == 1 && t.cpu.mxcsr == 0x1f80, "ROUNDSS suppress precision");
+    t.put(1,1.0);
     t.put(0, 0.0);
     t.run({0xf2,0x0f,0x5e,0xc8}); // divsd xmm1,xmm0
     require(t.get<Va>(1) == 0x7ff0000000000000 && (t.cpu.mxcsr & 4), "masked floating divide by zero");
