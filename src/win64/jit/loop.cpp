@@ -1,6 +1,7 @@
 #include "win64/jit/loop.hpp"
 #include "win64/jit/a64.hpp"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 
@@ -30,6 +31,60 @@ class Loop : public a64::Code {
         return op == Op::Add || op == Op::Sub || op == Op::Cmp || op == Op::And || op == Op::Or ||
                op == Op::Xor || op == Op::Test;
     }
+    // Legacy packed integer operations keep XMM0..15 in the caller-saved
+    // v16..31 bank. No FP status, memory or VEX upper-lane effects here.
+    unsigned vector_inputs{}, vector_outputs{};
+    static bool vector_copy(const Decoded& d) {
+        switch (d.variant) {
+        case 0x666f: case 0x667f: case 0xf36f: case 0xf37f:
+        case 0x0028: case 0x0029: case 0x6628: case 0x6629:
+        case 0x0010: case 0x0011: case 0x6610: case 0x6611: return true;
+        default: return false;
+        }
+    }
+    static bool vector_shift(const Decoded& d) {
+        return d.variant >= 0x6671 && d.variant <= 0x6673 &&
+               (d.cc == 2 || d.cc == 4 || d.cc == 6);
+    }
+    static U vector_binary(const Decoded& d) {
+        const U size = (d.variant & 3u) << 22;
+        switch (d.variant) {
+        case 0x66db: case 0x0054: case 0x6654: return 0x4e201c00; // AND
+        case 0x66eb: case 0x0056: case 0x6656: return 0x4ea01c00; // ORR
+        case 0x66ef: case 0x0057: case 0x6657: return 0x6e201c00; // EOR
+        case 0x66fc: case 0x66fd: case 0x66fe: return 0x4e208400 | size;
+        case 0x66d4: return 0x4ee08400;
+        case 0x66f8: case 0x66f9: case 0x66fa: case 0x66fb: return 0x6e208400 | size;
+        default: return 0;
+        }
+    }
+    bool plan_vector(const Decoded& d) {
+        if (d.vex || d.lock || d.simd_map != 1 || d.vector_bits != 128 ||
+            d.dst.kind != Kind::Xmm || d.src.kind != Kind::Xmm ||
+            !(vector_copy(d) || vector_shift(d) || vector_binary(d))) return false;
+        vector_inputs |= 1u << d.src.reg;
+        if (vector_binary(d)) vector_inputs |= 1u << d.dst.reg;
+        vector_outputs |= 1u << d.dst.reg;
+        return true;
+    }
+    void packed(const Decoded& d, U source) {
+        const U dst = d.dst.reg + 16;
+        if (auto op = vector_binary(d)) {
+            emit(op | (source << 16) | (dst << 5) | dst);
+        } else if (vector_copy(d) || !d.aux.imm) {
+            if (source != dst) emit(0x4ea01c00 | (source << 16) | (source << 5) | dst);
+        } else {
+            const U bits = 16u << (d.variant - 0x6671), amount = static_cast<U>(d.aux.imm);
+            if (amount >= bits && d.cc != 4) {
+                emit(0x6f00e400 | dst); // MOVI .2D, #0
+                return;
+            }
+            const U op = d.cc == 6 ? 0x4f005400 : d.cc == 4 ? 0x4f000400 : 0x6f000400;
+            const U immediate = d.cc == 6 ? bits + amount : 2*bits - std::min(amount,bits);
+            emit(op | (immediate << 16) | (source << 5) | dst);
+        }
+    }
+
     U constant(Va value) {
         if (!value) return zr;
         for (U i = 0; i < constant_count; ++i) if (constants[i] == value) return 19 + i;
@@ -49,6 +104,10 @@ class Loop : public a64::Code {
         if (!full(last.op) && !partial(last.op)) return false;
         for (const auto& d : body) {
             if (d.op == Op::Nop) continue;
+            if (d.op == Op::Simd) {
+                if (!plan_vector(d)) return false;
+                continue;
+            }
             if (d.lock || d.dst.kind != Kind::Reg || !operand(d.dst)) return false;
             if (partial(d.op)) {
                 if (!constant(1)) return false;
@@ -80,6 +139,7 @@ class Loop : public a64::Code {
 
     void instruction(const Decoded& d) {
         if (d.op == Op::Nop) return;
+        if (d.op == Op::Simd) return packed(d,16 + d.src.reg);
         const bool last = &d == &body.back(), wide = d.dst.width == 64;
         const U dest = operand(d.dst), a = d.aux.kind != Kind::None ? operand(d.src) : dest;
         const U b = partial(d.op) ? constant(1) : shift(d.op) ? zr :
@@ -114,6 +174,10 @@ class Loop : public a64::Code {
         if (i+2 >= body.size() || carry == &a) return 0;
         const auto& b = body[i+1];
         if (&b == carry || a.dst.width != b.dst.width || a.dst.reg != b.dst.reg) return 0;
+        if (a.op == Op::Simd && b.op == Op::Simd && vector_copy(a) && vector_shift(b)) {
+            packed(b,16 + a.src.reg);
+            return 2;
+        }
         const bool wide = a.dst.width == 64;
         if (a.op == Op::Imul && b.op == Op::Add &&
             (b.src.kind != Kind::Reg || b.src.reg != a.dst.reg)) {
@@ -149,6 +213,8 @@ public:
         for (U n=19; n<=27; n+=2)
             emit(0xa9000000 | ((n-17)<<15) | ((n+1)<<10) | (31<<5) | n);
         for (U i=0; i<regs.size(); ++i) if (regs[i]) load(regs[i],0,i*8);
+        for (U i=0; i<16; ++i) if (vector_inputs & (1u<<i))
+            mem(0x3dc00000,16+i,0,offsetof(Cpu,xmm)+16*i,16);
         for (U i=0; i<constant_count; ++i) imm(19+i,constants[i]);
         load(total,1,offsetof(Frame,budget));
         mov(count,total);
@@ -163,6 +229,8 @@ public:
         emit(0x54000000 | cc);
         fix19(mark()-1,head);
         for (U i=0; i<regs.size(); ++i) if (regs[i]) store(regs[i],0,i*8);
+        for (U i=0; i<16; ++i) if (vector_outputs & (1u<<i))
+            mem(0x3d800000,16+i,0,offsetof(Cpu,xmm)+16*i,16);
         imm(2,jump.dst.imm);
         imm(3,jump.next);
         emit(0x9a830040 | (cc<<12) | 2); // csel x2,x2,x3,cc
