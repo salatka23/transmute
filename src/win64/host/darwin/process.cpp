@@ -27,8 +27,8 @@
 namespace transmute::win64 {
 namespace {
 
-constexpr int status_fd = 3, image_fd = 4, environment_fd = 5, identifiers_fd = 6;
-struct LaunchInfo { std::uint32_t guest_id, parent_id, units; };
+constexpr int status_fd = 3, image_fd = 4, environment_fd = 5, identifiers_fd = 6, start_fd = 7;
+struct LaunchInfo { std::uint32_t guest_id, parent_id, units, suspended; };
 std::atomic<std::uint32_t> current_id{1}, parent_id{0};
 constexpr std::uint32_t status_magic = 0x32584554; // TEX2
 constexpr std::uint32_t primary_magic = 0x31544554; // TET1
@@ -112,7 +112,7 @@ std::size_t available(int fd) {
 
 Fd duplicate(int fd) {
     // Keep every source above all spawn redirection targets.
-    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, identifiers_fd + 1));
+    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, start_fd + 1));
     if (copy.value < 0) fail("duplicate descriptor");
     return copy;
 }
@@ -185,6 +185,16 @@ std::optional<std::u16string> inherited_environment() {
         throw FileError(13, "invalid guest launch information");
     std::u16string block(info.units, 0);
     read_exact(input.value, block.data(), block.size() * sizeof(char16_t));
+    if (info.suspended) {
+        // Wait before loading the PE or calling any TLS or DLL entry. Read
+        // the entire environment first so a full launch pipe cannot block
+        // the parent's resume operation. EOF abandons an unstarted guest.
+        Fd start(start_fd);
+        if (fstat(start.value,&status) || !S_ISFIFO(status.st_mode))
+            throw FileError(6,"missing child startup descriptor");
+        char signal{};
+        if (read_retry(start.value,&signal,1)!=1 || signal!=1) _exit(125);
+    }
     current_id = info.guest_id;
     parent_id = info.parent_id;
     return block;
@@ -413,7 +423,8 @@ std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {
 
 std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> arguments,
                                     const std::array<Redirect, 3>& redirects,
-                                    std::u16string environment, std::uint32_t guest_id, int identifiers) {
+                                    std::u16string environment, std::uint32_t guest_id, int identifiers,
+                                    bool suspended) {
     std::uint32_t length{};
     _NSGetExecutablePath(nullptr, &length);
     std::vector<char> host(length);
@@ -449,18 +460,27 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     launch.redirect(executable.value, image_fd);
     launch.redirect(input.value, environment_fd);
     launch.redirect(ids.value, identifiers_fd);
+    std::optional<std::array<Fd,2>> gate;
+    std::optional<Fd> start;
+    if (suspended) {
+        gate.emplace(private_pipe());
+        start.emplace(duplicate((*gate)[0].value));
+        launch.redirect(start->value,start_fd);
+    }
 
     struct Pending {
         std::shared_ptr<Child> child;
         Fd status, channel;
         std::u16string environment;
+        bool suspended;
         pid_t pid{};
     };
     auto child = std::make_shared<Child>();
     auto pending = std::make_unique<Pending>(Pending{
-        child, std::move(status[0]), std::move(channel[1]), std::move(environment)});
+        child, std::move(status[0]), std::move(channel[1]), std::move(environment), suspended});
     if (auto err = posix_spawn(&pending->pid, host.data(), &launch.actions, &launch.attributes, argv.data(), env))
         fail("spawn native runner", err);
+    if (gate) child->start_fd_=(*gate)[1].release();
     child->id_ = guest_id;
     child->host_pid_ = static_cast<std::uint32_t>(pending->pid);
 
@@ -473,7 +493,8 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         {
             Fd channel(std::move(job->channel));
             auto block = std::move(job->environment);
-            const LaunchInfo info{job->child->id_, guest_process_id(), static_cast<std::uint32_t>(block.size())};
+            const LaunchInfo info{job->child->id_, guest_process_id(),
+                                  static_cast<std::uint32_t>(block.size()), job->suspended};
             if (write_exact(channel.value, &info, sizeof(info)))
                 write_exact(channel.value, block.data(), block.size() * sizeof(char16_t));
         }
@@ -523,6 +544,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         }
         if (waited == job->pid && WIFSIGNALED(state) && job->child->termination_)
             exit_code = *job->child->termination_;
+        if (job->child->start_fd_>=0) close(std::exchange(job->child->start_fd_,-1));
         job->child->report_ = report;
         job->child->code_ = exit_code;
         if (!job->child->primary_code_) job->child->primary_code_ = exit_code;
@@ -532,6 +554,27 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         if (wake) wake();
     });
     return child;
+}
+
+Child::~Child() {
+    if (start_fd_>=0) close(start_fd_);
+}
+
+unsigned Child::resume_primary() {
+    std::lock_guard lock(mutex_);
+    if (primary_code_ || termination_) throw FileError(31,"child thread has exited");
+    if (start_fd_<0) return 0;
+    Fd start(std::exchange(start_fd_,-1));
+    const char ready=1;
+    if (!write_exact(start.value,&ready,1)) throw FileError(31,"failed to resume child");
+    return 1;
+}
+
+void Child::cancel_start() {
+    // All guest threads in the launch owner are done. No remaining caller
+    // can release this startup gate. Let the child exit without a PE entry.
+    std::lock_guard lock(mutex_);
+    if (start_fd_>=0) close(std::exchange(start_fd_,-1));
 }
 
 void Child::notify_exit(std::function<void()> wake) {

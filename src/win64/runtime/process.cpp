@@ -64,7 +64,7 @@ constexpr Va first_handle = 0x40000, handle_limit = NamedPipes::first;
 constexpr Dword inherit = 1, protect_from_close = 2;
 constexpr Dword still_active = 259, wait_timeout = 258;
 constexpr std::string_view names[]{
-    "GetStdHandle","SetStdHandle","OpenProcess",
+    "GetStdHandle","SetStdHandle","OpenProcess","IsWow64Process","IsWow64Process2","ResumeThread",
     "CreateJobObjectA","CreateJobObjectW","SetInformationJobObject","QueryInformationJobObject",
     "AssignProcessToJobObject","IsProcessInJob","TerminateJobObject","TerminateProcess",
     "DuplicateHandle", "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
@@ -540,8 +540,8 @@ struct ProcessApi::Impl {
         }
         if (command.empty()) command = u"\"" + application + u"\"";
         if (command.size() >= 32767) throw FileError(206, "child command too long");
-        // No execution suspension or external console.
-        if (Dword(arg(5)) & ~(0x08000000u | 0x400u))
+        const bool suspended = Dword(arg(5)) & 4;
+        if (Dword(arg(5)) & ~(0x08000000u | 0x400u | 4u))
             throw FileError(50, "unsupported child creation flags");
         auto process_flags = inheritance(m, arg(2)), thread_flags = inheritance(m, arg(3));
         const auto startup = arg(8), info = arg(9);
@@ -592,17 +592,20 @@ struct ProcessApi::Impl {
             "--command-line", utf8(command), "--cwd", utf8(cwd)};
         if (wait_children) arguments.push_back("--wait-children");
         const auto [id,channel] = identifiers.process(files);
-        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel);
+        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel,suspended);
         if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
-        children.emplace(id,ChildEntry{child,image_path});
-        if (wait_children) supervised.push_back(child);
-        auto process = add({{}, child, process_flags});
-        Va thread{};
+        Va process{}, thread{};
         try {
+            children.emplace(id,ChildEntry{child,image_path});
+            if (wait_children) supervised.push_back(child);
+            process = add({{}, child, process_flags});
             thread = add({{}, child, thread_flags, true});
             std::array<Va, 3> out{process, thread, (Va{id+1} << 32) | id};
             m.write(info, out);
         } catch (...) {
+            child->cancel_start();
+            children.erase(id);
+            if (wait_children && !supervised.empty() && supervised.back()==child) supervised.pop_back();
             handles.erase(process);
             handles.erase(thread);
             throw;
@@ -622,6 +625,13 @@ struct ProcessApi::Impl {
         if (name == "CreatePipe") return create_pipe(call);
         if (name == "CreateProcessW" || name == "CreateProcessA") return launch(call, name.ends_with('W'));
         const auto handle = call.arg(0);
+        if (name=="ResumeThread") {
+            if (handle<first_handle || handle>=handle_limit) return std::nullopt;
+            const auto& item=get(handle);
+            if (!item.thread || !item.child) throw FileError(6,"not a primary thread");
+            if (!(item.access&2)) throw FileError(5,"missing thread resume access");
+            return item.child->resume_primary();
+        }
         if (Console::supports(name) && !get(handle).console)
             throw FileError(6,"handle is not attached to a console");
         if (name == "NtQueryInformationFile" || name == "NtQueryVolumeInformationFile") {
@@ -806,7 +816,12 @@ struct ProcessApi::Impl {
 ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va limit,
                        Environment* env, bool wait_children, CompletionPorts* ports)
     : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit, env, wait_children, ports)) {}
-ProcessApi::~ProcessApi() = default;
+ProcessApi::~ProcessApi() {
+    // An embedding host can destroy a runner without waiting for children.
+    // Close outstanding start gates here too, even if guest handles are gone.
+    for (const auto& [id,entry] : impl_->children)
+        if (auto child=entry.process.lock()) child->cancel_start();
+}
 std::uint32_t ProcessApi::current_id() { return darwin::guest_process_id(); }
 std::uint32_t ProcessApi::parent_id() { return darwin::guest_parent_id(); }
 
@@ -871,6 +886,8 @@ ChildReport ProcessApi::finish_children() {
     std::vector<ChildPtr> children;
     {
         std::lock_guard lock(impl_->mutex);
+        for (const auto& [id,entry] : impl_->children)
+            if (auto child=entry.process.lock()) child->cancel_start();
         impl_->handles.clear();
         impl_->input.reset();
         children.swap(impl_->supervised);
@@ -895,6 +912,18 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
     if (!console && name != "CreateFileW" && name != "CreateFileA" &&
         std::ranges::find(names,name) == std::end(names)) return std::nullopt;
     try {
+        if (name=="IsWow64Process" || name=="IsWow64Process2") {
+            // Guest images admitted by this runtime are AMD64 PE32+. These
+            // fields describe the Windows target, never the Darwin host ISA.
+            inspect_process(call.arg(0),0x1000);
+            if (name=="IsWow64Process") call.memory.write<unsigned>(call.arg(1),0);
+            else {
+                if (call.arg(2)) call.memory.check_write(call.arg(2),2);
+                call.memory.write<std::uint16_t>(call.arg(1),0);
+                if (call.arg(2)) call.memory.write<std::uint16_t>(call.arg(2),0x8664);
+            }
+            return 1;
+        }
         return impl_->invoke(name, call);
     } catch (const FileError& error) {
         call.error(error.code);
@@ -904,7 +933,7 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
         call.error(8);
     }
     if (name == "GetStdHandle" || name == "CreateFileA" || name == "CreateFileW") return UINT64_MAX;
-    return name.starts_with("WaitForSingleObject") ? UINT32_MAX : 0;
+    return name=="ResumeThread" || name.starts_with("WaitForSingleObject") ? UINT32_MAX : 0;
 }
 
 } // namespace transmute::win64

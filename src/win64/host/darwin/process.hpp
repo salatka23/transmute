@@ -88,7 +88,11 @@ class Child {
 public:
     static std::shared_ptr<Child> spawn(const File& image, std::vector<std::string> arguments,
                                         const std::array<Redirect, 3>& redirects,
-                                        std::u16string environment, std::uint32_t guest_id, int identifiers);
+                                        std::u16string environment, std::uint32_t guest_id, int identifiers,
+                                        bool suspended = false);
+    ~Child();
+    unsigned resume_primary();
+    void cancel_start();
     std::uint32_t id() const { return id_; }
     bool wait(std::uint32_t milliseconds, Cancellation& stop, bool primary = false);
     bool terminate(std::uint32_t exit_code);
@@ -98,6 +102,7 @@ public:
 
 private:
     std::uint32_t id_{}, host_pid_{};
+    int start_fd_{-1};
     std::mutex mutex_;
     std::condition_variable changed_;
     std::optional<std::uint32_t> code_, primary_code_, termination_;

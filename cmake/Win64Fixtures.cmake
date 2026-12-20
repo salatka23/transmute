@@ -246,6 +246,11 @@ add_test(NAME win64_m3_process_exit COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/win64/runtime/process_exit.py" "$<TARGET_FILE:transmute-win64>"
     "${guest_dir}/process_exit.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m3_process_exit PROPERTIES TIMEOUT 45)
+win64_fixture(child_snapshot LIBS "${kernel_lib}" HEADERS "${api_header}")
+add_test(NAME win64_m4_child_snapshot COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/win64/runtime/child_snapshot.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/child_snapshot.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m4_child_snapshot PROPERTIES TIMEOUT 65)
 win64_fixture(child_thread LIBS "${kernel_lib}" "${guest_dir}/process_exit_kernel.lib" HEADERS "${api_header}")
 add_test(NAME win64_m4_child_thread COMMAND "${Python3_EXECUTABLE}" -B
     "${PROJECT_SOURCE_DIR}/tests/win64/runtime/child_thread.py" "$<TARGET_FILE:transmute-win64>"

@@ -39,7 +39,7 @@ bool Platform::supports(std::string_view name) {
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
         "GetProcessTimes","SetConsoleCtrlHandler","GetACP","GetOEMCP",
-        "IsWow64Process","IsWow64Process2","OpenProcessToken","LookupPrivilegeValueW",
+        "OpenProcessToken","LookupPrivilegeValueW",
         "InitializeSecurityDescriptor","GetSecurityDescriptorControl",
         "SetSecurityDescriptorDacl","GetSecurityDescriptorDacl",
         "AllocateAndInitializeSid","FreeSid","GetSidSubAuthority","GetSidSubAuthorityCount",
@@ -504,7 +504,7 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         return 1;
     }
     if (name == "GetProcessAffinityMask" || name == "SetProcessAffinityMask" ||
-        name == "GetProcessTimes" || name == "IsWow64Process" || name == "IsWow64Process2") {
+        name == "GetProcessTimes") {
         if (c.arg(0) != ~Va{}) return fail(6);
         if (name == "GetProcessAffinityMask") {
             m.write(c.arg(1),affinity_.load());
@@ -512,11 +512,6 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         } else if (name == "SetProcessAffinityMask") {
             if (!c.arg(1) || (c.arg(1)&~Va{0xff})) return fail(87);
             affinity_ = c.arg(1);
-        } else if (name == "IsWow64Process") {
-            m.write<unsigned>(c.arg(1),0);
-        } else if (name == "IsWow64Process2") {
-            m.write<std::uint16_t>(c.arg(1),0);
-            if (c.arg(2)) m.write<std::uint16_t>(c.arg(2),0x8664);
         } else {
             const auto used = host::metrics();
             m.write(c.arg(1),created_);

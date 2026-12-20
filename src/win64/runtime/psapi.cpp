@@ -79,6 +79,10 @@ Va Runtime::process_status(Name name,Call& c) try {
         const auto capacity=query ? memory_.read<Dword>(length) : Dword(c.arg(2));
         return copy_name(c,name,c.arg(query ? 2 : 1),capacity,std::move(path),false,length);
     }
+    if (child && name.starts_with("GetModuleBaseName") && !c.arg(1)) {
+        const auto file=child->substr(child->find_last_of(u"\\/")+1);
+        return copy_name(c,name,c.arg(2),Dword(c.arg(3)),file,true);
+    }
     if (child) throw FileError(299,"remote guest modules are unavailable");
     const auto entries=module_list();
     if (name.starts_with("EnumProcessModules")) {
