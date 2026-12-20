@@ -41,7 +41,6 @@ struct GuestThread {
     std::atomic<bool>* stop{};
     unsigned exception_depth{};
     const Cpu* exception_origin{};
-    std::vector<Va> tls_allocations;
     Va service_count{}, callbacks{};
     bool exited{};
     std::uint32_t exit_code{};

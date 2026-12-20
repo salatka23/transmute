@@ -235,9 +235,12 @@ std::optional<LibraryPaths::Library> LibraryPaths::load(std::string_view request
         auto source = impl_->find(utf16(requested),flags,0);
         if (!source) return std::nullopt;
         auto image = PeImage::parse(read_bytes(*source->file));
-        if (!image.is_dll()) return std::nullopt;
+        if (!image.is_dll()) throw PeError("expected DLL");
         return Library{std::move(image),std::move(source->path)};
-    } catch (const FileError&) { return std::nullopt; }
+    } catch (const FileError& e) {
+        if (e.code == 193) throw PeError(e.what());
+        return std::nullopt;
+    }
 }
 
 void LibraryPaths::validate_datafile(std::string_view requested, unsigned flags) const {

@@ -12,6 +12,12 @@
 
 namespace transmute::win64 {
 
+// Declarative PE validation failures can be reported to a dynamic loader
+// without hiding faults raised by actual guest execution.
+struct PeError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct PeDirectory {
     std::uint32_t rva{}, size{};
 };

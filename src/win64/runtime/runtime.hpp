@@ -81,8 +81,11 @@ private:
         std::u16string path;
         Va base{};
         std::optional<PeImage> image;
-        unsigned references{}, tls_index{};
-        bool pinned{}, initialized{};
+        // Explicit LoadLibrary references are independent of IAT edges.
+        unsigned references{}, tls_index{512};
+        bool pinned{}, initialized{}, activating{}, detaching{};
+        std::vector<Va> dependencies;
+        std::map<Va,Va> tls_storage; // TEB -> original allocation, before alignment
         std::map<std::string,Va,std::less<>> symbols;
     };
     struct Service {
@@ -122,11 +125,12 @@ private:
     std::recursive_mutex modules_mutex_;
     InitOnce once_{vm_};
     std::map<Va,Module> modules_;
-    std::map<std::string,Va,std::less<>> names_;
+    std::multimap<std::string,Va,std::less<>> names_;
     std::map<Va,Service> services_;
     std::vector<Va> order_;
     Va image_base_{}, next_base_ = 0x500000000, native_base_ = 0x700000000000;
-    unsigned next_tls_{};
+    std::array<bool,512> static_tls_{};
+    bool collecting_{};
     static constexpr Va peb = 0x7ff00000;
     static constexpr Va parameters = peb + 0x1000;
     static constexpr Va process_strings = peb + 0x2000;
@@ -157,10 +161,13 @@ private:
     std::optional<Va> tls_api(std::string_view name, Call& call, GuestThread& thread);
     void environment();
     void setup_thread(GuestThread& thread, unsigned id);
-    void setup_tls(GuestThread& thread, const Module& module);
+    void setup_tls(Va teb, Module& module);
+    void activate(GuestThread& thread, Module& module);
+    void discard_module(Va base);
+    void collect_modules(GuestThread& thread);
     void notify(GuestThread& thread, Module& module, unsigned reason, bool terminating = false);
     Va load(GuestThread& thread, std::string_view name, bool pinned, bool main = false,
-            unsigned search_flags = 0);
+            unsigned search_flags = 0, Module* importer = nullptr);
     Va resolve(GuestThread& thread, Va base, std::string_view name, unsigned ordinal,
                bool binding, unsigned depth = 0);
     bool unload(GuestThread& thread, Va base);

@@ -54,6 +54,11 @@ add_test(NAME win64_loader_datafile
         "$<TARGET_FILE:transmute-win64>" "${WIN64_clang}" "${WIN64_lld_link}" "${WIN64_llvm_dlltool}"
         "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_loader_datafile PROPERTIES TIMEOUT 65)
+add_test(NAME win64_loader_lifecycle
+    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/win64/loader/lifecycle.py"
+        "$<TARGET_FILE:transmute-win64>" "${WIN64_clang}" "${WIN64_lld_link}" "${WIN64_llvm_dlltool}"
+        "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_loader_lifecycle PROPERTIES TIMEOUT 65)
 add_test(NAME win64_pe_toolchain
     COMMAND "${WIN64_llvm_readobj}" --file-headers "${guest_dir}/compute.exe")
 set_tests_properties(win64_pe_toolchain PROPERTIES

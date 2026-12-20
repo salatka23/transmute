@@ -111,9 +111,12 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         stl_sync_.discard(id);
         com_.thread_exit(teb);
         platform_.thread_exit(teb);
+        std::lock_guard modules_lock(modules_mutex_);
         std::lock_guard lock(tls_mutex_);
         std::erase(tebs_,teb);
-        for (auto storage : t.tls_allocations) vm_.release(storage);
+        for (auto& [base,module] : modules_) {
+            if (auto slot=module.tls_storage.extract(teb)) vm_.release(slot.mapped());
+        }
         memory_.unmap(teb,0x20000);
         memory_.unmap(allocation,size);
         add(worker_counters_,t.engine.counters());
@@ -126,8 +129,9 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         {
             std::lock_guard lock(modules_mutex_);
             const auto order = order_;
-            for (auto module : order) setup_tls(t,modules_.at(module));
-            for (auto module : order) notify(t,modules_.at(module),2);
+            for (auto module : order) setup_tls(teb,modules_.at(module));
+            for (auto module : order)
+                if (auto found=modules_.find(module); found!=modules_.end()) notify(t,found->second,2);
         }
         threads_.deliver_apcs(t);
         auto rc = t.call(entry,arguments,false);

@@ -25,7 +25,7 @@ constexpr Va address_limit = 1ull << 47;
 constexpr Va ordinal_flag = 1ull << 63;
 
 [[noreturn]] void fail(const std::string& reason) {
-    throw std::runtime_error("AMD64 PE: " + reason);
+    throw PeError("AMD64 PE: " + reason);
 }
 
 bool contains(Va size, Va offset, Va count) {

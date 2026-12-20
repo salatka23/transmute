@@ -3,9 +3,15 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <set>
 
 namespace transmute::win64 {
 namespace {
+
+struct LoadError : std::runtime_error {
+    unsigned code;
+    LoadError(unsigned code, const std::string& reason) : std::runtime_error(reason), code(code) {}
+};
 
 std::string lower(std::string_view value) {
     std::string s(value);
@@ -55,30 +61,64 @@ std::string automation_ordinal(unsigned ordinal) {
 
 } // namespace
 
-Va Runtime::lookup(std::string_view name) {
+Va Runtime::lookup(std::string_view requested) {
     std::lock_guard lock(modules_mutex_);
-    auto found = names_.find(key(name));
-    return found == names_.end() ? 0 : found->second;
+    const auto [first,last] = names_.equal_range(key(requested));
+    if (first == last) return 0;
+    const auto slash = requested.find_last_of("/\\:");
+    // Equivalent multimap keys retain insertion order. An unqualified
+    // request selects the first loaded copy, independent of load address.
+    if (slash == requested.npos) return first->second;
+    try {
+        auto path = utf16(requested);
+        if (requested.find('.',slash+1) == requested.npos) path += u".dll";
+        path = fold_case(files_.absolute(path));
+        for (auto it=first; it!=last; ++it)
+            if (fold_case(modules_.at(it->second).path)==path) return it->second;
+    } catch (const FileError&) {}
+    return 0;
 }
 
-void Runtime::setup_tls(GuestThread& t, const Module& module) {
-    if (!module.image || !module.image->tls()) return;
+void Runtime::setup_tls(Va teb, Module& module) {
+    if (!module.image || !module.image->tls() || module.tls_storage.contains(teb)) return;
     const auto& tls = *module.image->tls();
-    const auto table = memory_.read<Va>(t.cpu.gs_base + 0x58);
-    const auto address = table + module.tls_index * 8ull;
-    if (memory_.read<Va>(address)) return;
     const auto bytes = static_cast<std::size_t>(tls.template_size) + tls.zero_fill;
     const auto alignment = std::max(tls.alignment,16u);
     const auto storage = vm_.allocate(bytes + alignment, true);
-    if (!storage) throw std::runtime_error("static TLS allocation failed");
-    t.tls_allocations.push_back(storage);
-    const auto target = (storage + alignment - 1) & ~Va{alignment-1};
-    if (tls.template_size) {
-        std::vector<std::uint8_t> data(tls.template_size);
-        memory_.read(module.base + tls.template_rva,data.data(),data.size());
-        memory_.write(target,data.data(),data.size());
+    if (!storage) throw LoadError(8,"static TLS allocation failed");
+    try {
+        const auto target = (storage + alignment - 1) & ~Va{alignment-1};
+        if (tls.template_size) {
+            std::vector<std::uint8_t> data(tls.template_size);
+            memory_.read(module.base + tls.template_rva,data.data(),data.size());
+            memory_.write(target,data.data(),data.size());
+        }
+        // The runtime owns the static-TLS vector at TEB+0x3000. Guest
+        // changes to GS:[58h] must not redirect loader writes or frees.
+        memory_.write(teb + 0x3000 + module.tls_index * 8ull,target);
+        module.tls_storage.emplace(teb,storage);
+    } catch (...) {
+        vm_.release(storage);
+        throw;
     }
-    memory_.write(address,target);
+}
+
+void Runtime::activate(GuestThread& t, Module& m) {
+    if (m.initialized || m.activating) return;
+    m.activating = true;
+    try {
+        // Resolve the complete graph first, so an import error cannot run
+        // startup code. A cycle sees its ancestor's already-bound IAT.
+        const auto dependencies = m.dependencies;
+        for (auto base : dependencies) activate(t,modules_.at(base));
+        notify(t,m,1);
+        m.initialized = true;
+        order_.push_back(m.base);
+    } catch (...) {
+        m.activating = false;
+        throw;
+    }
+    m.activating = false;
 }
 
 void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminating) {
@@ -96,29 +136,39 @@ void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminatin
     if (attaching) callbacks();
     if (m.image->is_dll() && m.image->entry_rva()) {
         const auto result = t.call(m.base + m.image->entry_rva(),args);
-        if (reason == 1 && !static_cast<unsigned>(result))
-            throw std::runtime_error("DllMain rejected process attach for " + m.name);
         if (reason == 1) ++stats_.dll_attaches;
+        if (reason == 1 && !static_cast<unsigned>(result)) {
+            m.detaching = true;
+            notify(t,m,0);
+            throw LoadError(1114,"DllMain rejected process attach for " + m.name);
+        }
         if (!reason) ++stats_.dll_detaches;
     }
     if (!attaching) callbacks();
 }
 
-Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool main, unsigned search_flags) {
+Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool main,
+                 unsigned search_flags, Module* importer) {
     std::lock_guard lock(modules_mutex_);
     const auto name = key(requested);
-    if (const auto found = names_.find(name); found != names_.end()) {
-        auto& m = modules_.at(found->second);
-        if (pinned) m.pinned = true;
-        else ++m.references;
+    auto link = [&](Module& target) {
+        if (importer) {
+            auto& edges = importer->dependencies;
+            if (std::ranges::find(edges,target.base)==edges.end()) edges.push_back(target.base);
+        } else if (pinned) target.pinned = true;
+        else ++target.references;
+    };
+    if (const auto found = lookup(requested)) {
+        auto& m = modules_.at(found);
+        if (m.detaching) throw LoadError(1114,"module is detaching: " + name);
+        link(m);
         return m.base;
     }
     if (name.empty() || name == "." || name == ".." || name.find(':') != name.npos) return 0;
-    if (modules_.size() >= 512) throw std::runtime_error("guest module limit reached");
+    if (modules_.size() >= 512) throw LoadError(8,"guest module limit reached");
     Module mod;
     mod.name = name;
     mod.pinned = pinned;
-    mod.references = pinned ? 0 : 1;
     if (!main && system_library(name)) {
         mod.path = u"C:\\Windows\\System32\\" + utf16(name);
         mod.base = native_base_;
@@ -127,6 +177,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         mod.pinned = mod.initialized = true;
         modules_.emplace(base,std::move(mod));
         names_.emplace(name,base);
+        link(modules_.at(base));
         return base;
     }
 
@@ -148,9 +199,9 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         return !region.allocation_base && region.end - address >= mod.image->size();
     };
     if (!free_at(mod.base)) {
-        if (!mod.image->relocatable()) throw std::runtime_error("fixed PE base collision for " + name);
+        if (!mod.image->relocatable()) throw LoadError(487,"fixed PE base collision for " + name);
         while (!free_at(next_base_)) {
-            if (next_base_ >= 0x10000000000) throw std::runtime_error("guest module space exhausted");
+            if (next_base_ >= 0x10000000000) throw LoadError(8,"guest module space exhausted");
             next_base_ += 0x10000;
         }
         mod.base = next_base_;
@@ -171,25 +222,30 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         resources_.set_image(base,current.image->resource_directory(),main);
         if (main) library_paths_.manifest(memory_,base,current.image->resource_directory());
         if (const auto& tls = current.image->tls()) {
-            if (next_tls_ >= 512) throw std::runtime_error("too many static TLS slots");
-            current.tls_index = next_tls_++;
+            const auto free = std::find(static_tls_.begin(),static_tls_.end(),false);
+            if (free == static_tls_.end()) throw LoadError(8,"too many static TLS slots");
+            current.tls_index = static_cast<unsigned>(free-static_tls_.begin());
+            *free = true;
             memory_.write(base + tls->index_rva,current.tls_index);
-            setup_tls(t,current);
+            std::lock_guard tls_lock(tls_mutex_);
+            for (auto teb : tebs_) setup_tls(teb,current);
         }
         // Leave delay IAT slots pointing to the image's own thunks. Its
         // helper decides when to load a DLL and how to handle absence.
         current.image->bind(memory_,base,[&](std::string_view dll,std::string_view symbol,std::uint16_t ordinal) {
-            return resolve(t,load(t,dll,true),symbol,ordinal,true);
+            const auto target = load(t,dll,false,false,0,&current);
+            const auto result = resolve(t,target,symbol,ordinal,true);
+            if (!result) {
+                const auto item = symbol.empty() ? "#" + std::to_string(ordinal) : std::string(symbol);
+                throw LoadError(target ? 127 : 126,"AMD64 PE: unresolved import " + std::string(dll) + "!" + item);
+            }
+            return result;
         });
-        notify(t,current,1);
-        current.initialized = true;
-        order_.push_back(base);
+        link(current);
+        if (!importer || importer->initialized) activate(t,current);
     } catch (...) {
-        resources_.unload(base);
-        vm_.unregister_image(base);
-        memory_.unmap(base,current.image->size());
-        names_.erase(name);
-        modules_.erase(base);
+        if (importer) std::erase(importer->dependencies,base);
+        discard_module(base);
         throw;
     }
     return base;
@@ -229,7 +285,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
 Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned ordinal,
                     bool binding, unsigned depth) {
     std::lock_guard lock(modules_mutex_);
-    if (depth > 32) throw std::runtime_error("cyclic PE forwarder chain");
+    if (depth > 32) throw LoadError(127,"cyclic PE forwarder chain");
     auto found = modules_.find(base);
     if (found == modules_.end() || ordinal > 65535) return 0;
     auto& mod = found->second;
@@ -240,7 +296,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
         std::string_view forwarder = exp->forwarder;
         const auto dot = forwarder.rfind('.');
         if (dot == forwarder.npos) return 0;
-        const auto target = load(t,forwarder.substr(0,dot),true);
+        const auto target = load(t,forwarder.substr(0,dot),false,false,0,&mod);
         auto name = forwarder.substr(dot+1);
         unsigned number = 0;
         if (name.starts_with('#')) {
@@ -274,23 +330,73 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
     return address;
 }
 
-bool Runtime::unload(GuestThread& t, Va base) {
-    std::lock_guard lock(modules_mutex_);
-    if (base & 3) return resources_.free_datafile(vm_,base);
-    auto it = modules_.find(base);
-    if (it == modules_.end()) return false;
-    auto& m = it->second;
-    if (m.references) --m.references;
-    if (m.pinned || m.references) return true;
-    if (!m.initialized || !m.image) return false;
-    m.initialized = false;
-    notify(t,m,0);
+void Runtime::discard_module(Va base) {
+    auto& m = modules_.at(base);
+    if (m.tls_index < static_tls_.size()) {
+        for (const auto& [teb,storage] : m.tls_storage) {
+            memory_.write<Va>(teb + 0x3000 + 8ull * m.tls_index,0);
+            vm_.release(storage);
+        }
+        static_tls_[m.tls_index] = false;
+    }
     std::erase(order_,base);
     resources_.unload(base);
     vm_.unregister_image(base);
     memory_.unmap(base,m.image->size());
-    names_.erase(m.name);
-    modules_.erase(it);
+    const auto [first,last] = names_.equal_range(m.name);
+    for (auto it=first; it!=last; ++it) {
+        if (it->second==base) { names_.erase(it); break; }
+    }
+    modules_.erase(base);
+}
+
+void Runtime::collect_modules(GuestThread& t) {
+    // Defer nested FreeLibrary work until the current DllMain returns.
+    if (collecting_) return;
+    collecting_ = true;
+    struct Reset { bool& busy; ~Reset() { busy=false; } } reset{collecting_};
+    for (;;) {
+        std::set<Va> live;
+        std::vector<Va> pending;
+        for (const auto& [base,m] : modules_) {
+            if (m.pinned || m.references || m.activating) pending.push_back(base);
+        }
+        while (!pending.empty()) {
+            const auto base = pending.back();
+            pending.pop_back();
+            if (!live.insert(base).second) continue;
+            const auto& m = modules_.at(base);
+            pending.insert(pending.end(),m.dependencies.begin(),m.dependencies.end());
+        }
+        // Keep every image mapped throughout detach so circular imports
+        // are callable in either direction until all callbacks finish.
+        std::vector<Va> dead;
+        for (auto& [base,m] : modules_) {
+            if (live.contains(base)) continue;
+            m.detaching = true;
+            dead.push_back(base);
+        }
+        if (dead.empty()) return;
+        const auto order = order_;
+        for (auto it=order.rbegin(); it!=order.rend(); ++it) {
+            auto& m = modules_.at(*it);
+            if (m.detaching && m.initialized) {
+                m.initialized = false;
+                notify(t,m,0);
+            }
+        }
+        for (auto base : dead) discard_module(base);
+    }
+}
+
+bool Runtime::unload(GuestThread& t, Va base) {
+    std::lock_guard lock(modules_mutex_);
+    if (base & 3) return resources_.free_datafile(vm_,base);
+    auto it = modules_.find(base);
+    if (it == modules_.end() || it->second.detaching || !it->second.initialized) return false;
+    auto& m = it->second;
+    if (m.references) --m.references;
+    if (!m.pinned && !m.references) collect_modules(t);
     return true;
 }
 
@@ -306,19 +412,9 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
             try {
                 auto requested = path();
                 library_paths_.validate_datafile(requested,flags);
-                // A DLL loaded for execution keeps its normal identity and
-                // gains a reference. A same-named DLL in a different directory
-                // must never satisfy an explicit resource path.
                 if (auto base = lookup(requested)) {
-                    auto& loaded = modules_.at(base);
-                    const auto slash = requested.find_last_of("/\\:");
-                    if (slash != requested.npos && requested.find('.',slash+1) == requested.npos)
-                        requested += ".dll";
-                    if (slash == requested.npos ||
-                        fold_case(files_.absolute(utf16(requested))) == fold_case(loaded.path)) {
-                        ++loaded.references;
-                        return base;
-                    }
+                    ++modules_.at(base).references;
+                    return base;
                 }
                 auto source = library_paths_.load_datafile(requested,flags);
                 return resources_.map_datafile(memory_,vm_,source.layout,std::move(source.file));
@@ -327,9 +423,19 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
             catch (const std::bad_alloc&) { c.error(8); }
             return 0;
         }
-        auto result = c.arg(0) ? load(t,path(),false,false,flags) : 0;
-        if (!result) c.error(126);
-        return result;
+        std::lock_guard lock(modules_mutex_);
+        try {
+            auto result = c.arg(0) ? load(t,path(),false,false,flags) : 0;
+            if (!result) c.error(126);
+            return result;
+        } catch (const LoadError& e) {
+            collect_modules(t);
+            c.error(e.code);
+        } catch (const PeError&) {
+            collect_modules(t);
+            c.error(193);
+        }
+        return 0;
     }
     if (name == "FreeLibraryAndExitThread") {
         // Snapshot both arguments before DllMain can call back. The
@@ -405,10 +511,20 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
     }
     if (name == "GetProcAddress") {
         const auto address = c.arg(1);
-        auto value = address <= 65535 ? resolve(t,c.arg(0),{},address,false)
-                                      : resolve(t,c.arg(0),c.narrow(address),0,false);
-        if (!value) c.error(127);
-        return value;
+        std::lock_guard lock(modules_mutex_);
+        try {
+            const auto value = address <= 65535 ? resolve(t,c.arg(0),{},address,false)
+                                                : resolve(t,c.arg(0),c.narrow(address),0,false);
+            if (!value) c.error(127);
+            return value;
+        } catch (const LoadError& e) {
+            collect_modules(t);
+            c.error(e.code);
+        } catch (const PeError&) {
+            collect_modules(t);
+            c.error(193);
+        }
+        return 0;
     }
     return std::nullopt;
 }
