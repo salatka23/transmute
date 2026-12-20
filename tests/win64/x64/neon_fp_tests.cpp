@@ -367,6 +367,41 @@ void packed_conversion(Pair& p) {
     check(cpu.mxcsr == 0x5f81, "out-of-range rounding must suppress precision for its lane");
 }
 
+void horizontal(Pair& p) {
+    // All values are exact integers. Each instruction must use a separate
+    // pair ordering in the upper 128-bit lane, even when dst == src2.
+    const float a[]{4,1,-2,8}, b[]{7,-2,3,-4};
+    const float add[]{5,6,5,-1}, sub[]{3,-10,9,7}, alternate[]{-3,-1,-5,4};
+    const float upper[]{3,-1,5,4};
+    for (std::uint8_t op : {0x7c,0x7d,0xd0}) {
+        const Bytes bytes{0xc5,0xf7,op,0xd2}; // vhaddps, vhsubps, vaddsubps ymm2,ymm1,ymm2
+        p.install(bytes);
+        Cpu cpu;
+        std::memcpy(cpu.xmm[1],a,16);
+        std::memcpy(cpu.xmm[2],b,16);
+        std::memcpy(cpu.ymm_hi[1],b,16);
+        std::memcpy(cpu.ymm_hi[2],a,16);
+        p.compare(cpu,bytes);
+        const auto answer = op == 0x7c ? add : op == 0x7d ? sub : alternate;
+        check(!std::memcmp(cpu.xmm[2],answer,16) && cpu.mxcsr == 0x1f80,"packed horizontal arithmetic");
+        if (op == 0xd0) check(!std::memcmp(cpu.ymm_hi[2],upper,16),"ADDSUB upper signs");
+        else check(!std::memcmp(cpu.ymm_hi[2],answer+2,8) && !std::memcmp(cpu.ymm_hi[2]+8,answer,8),
+                   "horizontal arithmetic crossed 128-bit halves");
+    }
+    const Bytes hadd{0x66,0x0f,0x7c,0xc1};
+    p.install(hadd);
+    Cpu cpu;
+    const Va first[]{0x7ff8000000000400,0x7ff0000000000333};
+    const Va second[]{0x7ff0000000000000,0xfff0000000000000};
+    std::memcpy(cpu.xmm[0],first,16);
+    std::memcpy(cpu.xmm[1],second,16);
+    cpu.ymm_hi[0][15] = 0x9a;
+    p.compare(cpu,hadd);
+    const Va answer[]{0x7ff8000000000400,0xfff8000000000000};
+    check(!std::memcmp(cpu.xmm[0],answer,16) && cpu.mxcsr == 0x1f81 &&
+          cpu.ymm_hi[0][15] == 0x9a,"HADDPD NaN result and legacy lane preservation");
+}
+
 void fault(Pair& p) {
     // Preceding arithmetic must retire, faulting DIVSD must not commit, and
     // a later XOR must not erase the old flags during dead-flag elimination.
@@ -462,6 +497,14 @@ void randomized(Pair& p) {
         forms.push_back({0xc5,0xeb,op,0xd9});
         forms.push_back({0xf3,0x0f,op,0x01}); // scalar memory operand
     }
+    for (std::uint8_t op : {0x7c,0x7d,0xd0}) {
+        forms.push_back({0x66,0x0f,op,0xc1});
+        forms.push_back({0xf2,0x0f,op,0xc1});
+        for (std::uint8_t prefix : {0xf1,0xf3,0xf5,0xf7}) {
+            forms.push_back({0xc5,prefix,op,0xc2});
+            forms.push_back({0xc5,prefix,op,0x01});
+        }
+    }
     for (std::uint8_t op : {0x2a,0x2c,0x2d}) {
         for (std::uint8_t prefix : {0xf2,0xf3}) {
             forms.push_back({prefix,0x0f,op,0xc2});
@@ -553,6 +596,7 @@ int main() try {
     selection(pair);
     fused(pair);
     packed_conversion(pair);
+    horizontal(pair);
     randomized(pair);
     fault(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON FP JIT");

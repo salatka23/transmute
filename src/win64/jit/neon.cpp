@@ -126,6 +126,97 @@ void shift(Code& a, const Decoded& d) {
     }
 }
 
+using ByteVector = std::array<std::uint8_t,16>;
+
+void byte_literal(Code& a, U dst, const ByteVector& values) {
+    const auto halves = std::bit_cast<std::array<std::uint64_t,2>>(values);
+    a.imm(9,halves[0]);
+    a.emit(0x9e670120 | dst); // FMOV Dd,x9
+    if (halves[0] != halves[1]) a.imm(9,halves[1]);
+    a.emit(0x4e181d20 | dst); // INS Vd.D[1],x9
+}
+
+void blend(Code& a, const Decoded& d, U cpu, U half, U width) {
+    if (d.simd_map == 2 || d.variant >= 0x664a) {
+        const auto mask = d.vex ? d.aux.imm >> 4 : 0;
+        load_vector(a,2,cpu,vector_at(mask,half));
+        a.emit(0x4f000442 | ((8*width+1) << 16)); // SSHR to replicate each sign bit.
+    } else {
+        ByteVector mask;
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto lane = (16*half+i) / width;
+            mask[i] = d.aux.imm & (1u << (lane & 7)) ? 255 : 0;
+        }
+        byte_literal(a,2,mask);
+    }
+    a.emit(0x6ea21c20); // BIT v0.16B,v1.16B,v2.16B
+}
+
+void permute(Code& a, const Decoded& d, U cpu, U frame) {
+    const U op = d.variant & 255;
+    const auto& src = d.src;
+    const auto input = [&](U v, U half) {
+        if (src.kind == Kind::Mem) load_vector(a,v,frame,scratch + 16*half);
+        else load_vector(a,v,cpu,vector_at(src.reg,half));
+    };
+    if (d.simd_map == 3 && (op == 6 || op == 0x46)) {
+        // Select both halves before overwriting either aliased source.
+        for (U half = 0; half < 2; ++half) {
+            const U control = d.aux.imm >> (4*half);
+            if (control & 8) a.emit(0x6f00e400 | half); // MOVI zero
+            else if (control & 2) input(half,control & 1);
+            else load_vector(a,half,cpu,vector_at(d.vvvv,control & 1));
+        }
+        for (U half = 0; half < 2; ++half) store_vector(a,half,cpu,vector_at(d.dst.reg,half));
+        return;
+    }
+    const bool full = d.simd_map == 2 ? op == 0x16 || op == 0x36 : op < 2;
+    const U width = d.simd_map == 2 ? (op == 0x0d ? 8 : 4) : (op == 4 ? 4 : 8);
+    if (full) {
+        input(0,0);
+        input(1,1);
+    }
+    for (U half = 0; half < d.vector_bits / 128u; ++half) {
+        if (d.simd_map == 2) {
+            if (full) load_vector(a,2,cpu,vector_at(d.vvvv,half));
+            else {
+                load_vector(a,0,cpu,vector_at(d.vvvv,half));
+                input(2,half);
+            }
+            // Replicate the low control byte, reduce to a dword index,
+            // then add 0..3 (or 0..7) to form a byte-wise table lookup.
+            ByteVector lanes, offsets;
+            for (U i = 0; i < 16; ++i) {
+                lanes[i] = (i / width)*width;
+                offsets[i] = i % width;
+            }
+            byte_literal(a,3,lanes);
+            a.emit(0x4e030042); // TBL v2.16B,{v2.16B},v3.16B
+            a.emit(0x4f00e403 | ((full ? 7 : width == 8 ? 2 : 3) << 5)); // MOVI mask
+            a.emit(0x4e231c42); // AND v2,v2,v3
+            a.emit(0x4f0a5442); // SHL v2.16B,v2.16B,#2
+            byte_literal(a,3,offsets);
+            a.emit(0x4e238442); // ADD v2,v2,v3
+        } else {
+            if (!full) input(0,half);
+            ByteVector selectors;
+            for (U i = 0; i < 16; ++i) {
+                const U lane = i / width;
+                const U shift = full ? 4*half + 2*lane : width == 8 ? 2*half + lane : 2*lane;
+                const U index = (d.aux.imm >> shift) & (full || width == 4 ? 3 : 1);
+                selectors[i] = width*index + i % width;
+            }
+            byte_literal(a,2,selectors);
+        }
+        a.emit(full ? 0x4e022002 : 0x4e020002); // TBL v2,{v0[,v1]},v2
+        store_vector(a,2,cpu,vector_at(d.dst.reg,half));
+    }
+    if (d.vector_bits == 128) {
+        a.emit(0x6f00e400);
+        store_vector(a,0,cpu,vector_at(d.dst.reg,1));
+    }
+}
+
 void shuffle(Code& a, const Decoded& d, U half) {
     // TBL addresses bytes 0..15 of v0 followed by bytes 16..31 of v1.
     // SHUFPD selects two bits of the immediate per 128-bit half.
@@ -143,11 +234,7 @@ void shuffle(Code& a, const Decoded& d, U half) {
             positions[i] = base + 4*((imm >> (2*(i/4))) & 3) + i%4;
         }
     }
-    const auto halves = std::bit_cast<std::array<std::uint64_t,2>>(positions);
-    a.imm(9, halves[0]);
-    a.imm(10, halves[1]);
-    a.emit(0x9e670122); // FMOV d2,x9
-    a.emit(0x4e181d42); // MOV v2.D[1],x10
+    byte_literal(a,2,positions);
     a.emit(0x4e022000); // TBL v0.16B,{v0.16B,v1.16B},v2.16B
 }
 
@@ -579,7 +666,7 @@ void operation(Code& a, const Decoded& d, U half) {
 } // namespace
 
 bool neon_supported(const Decoded& d) {
-    if (masked_lane_bytes(d)) return true;
+    if (masked_lane_bytes(d) || blend_lane_bytes(d) || vector_permute(d)) return true;
     if (binary_word(d) || broadcast(d) || lane_transfer(d) || element_bytes(d) ||
         widening(d) || shared_count(d)) return true;
     if (d.simd_map == 3) return d.variant == 0x660f || packed_strings(d);
@@ -674,6 +761,7 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
 
 void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
     if (packed_strings(d)) return string_comparison(a,d,cpu,frame);
+    if (vector_permute(d)) return permute(a,d,cpu,frame);
     if (d.simd_map == 1 && d.variant == 0xae) {
         if (d.cc == 2) {
             a.mem(0xb9400000,9,frame,scratch,4);
@@ -725,7 +813,8 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
             else floating_mask(a,d.variant == 0x6650,half);
             continue;
         }
-        operation(a,d,half);
+        if (const auto width = blend_lane_bytes(d)) blend(a,d,cpu,half,width);
+        else operation(a,d,half);
         if (dst.kind == Kind::Xmm) store_vector(a,0,cpu,vector_at(dst.reg,half));
         else if (dst.kind == Kind::Reg) {
             a.emit(dst.width == 64 ? 0x9e660009 : 0x1e260009); // FMOV x9,d0 or w9,s0

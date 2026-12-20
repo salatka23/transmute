@@ -466,6 +466,9 @@ private:
                 else rm_bits = vl / 2;
                 break;
             case 0x5b: if (twice) fail(); break;
+            case 0x7c: case 0x7d: case 0xd0:
+                if (!packed && !twice) fail();
+                break;
             case 0xae:
                 if (!d_.vex || prefix || d_.vvvv || vl != 128) fail("invalid VEX MXCSR");
                 return mxcsr();
@@ -529,7 +532,9 @@ private:
                         (b >= 0xf8 && b <= 0xfe))) fail();
             }
         } else if (map == 2 && packed) {
-            if (b <= 0x0b || b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x28 || b == 0x29 ||
+            if ((b <= 0x0b) || (!d_.vex && (b == 0x10 || b == 0x14 || b == 0x15)) ||
+                (d_.vex && !d_.rex_w && (b == 0x0c || b == 0x0d || (vl == 256 && (b == 0x16 || b == 0x36)))) ||
+                b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x28 || b == 0x29 ||
                 b == 0x2b || b == 0x37 || (b >= 0x38 && b <= 0x40) ||
                 (d_.vex && b >= 0x45 && b <= 0x47 && (b != 0x46 || !d_.rex_w))) {
                 // Both vector operands have the selected vector length.
@@ -555,7 +560,14 @@ private:
             } else fail();
         } else if (map == 3 && packed) {
             immediate = true;
-            if (b >= 0x60 && b <= 0x63) {
+            if (d_.vex && (b < 2 || b == 4 || b == 5)) {
+                if (d_.vvvv || (b < 2 ? !d_.rex_w || vl != 256 : d_.rex_w))
+                    fail("invalid VEX immediate permutation");
+            } else if (d_.vex && (b == 6 || b == 0x46)) {
+                if (d_.rex_w || vl != 256) fail("invalid VEX 128-bit lane selection");
+            } else if ((b >= 0x0c && b <= 0x0e) || (d_.vex && (b == 2 || (b >= 0x4a && b <= 0x4c)))) {
+                if (d_.vex && d_.rex_w && (b == 2 || b >= 0x4a)) fail("invalid VEX blend");
+            } else if (b >= 0x60 && b <= 0x63) {
                 if (d_.vex && (d_.vvvv || vl != 128)) fail("invalid VEX packed string comparison");
             } else if (b >= 0x14 && b <= 0x17) {
                 to_rm = rm_gpr = true;

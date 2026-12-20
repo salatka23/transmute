@@ -327,6 +327,109 @@ void ssse3(Pair& pair) {
     }
 }
 
+void blends(Pair& pair) {
+    for (std::uint8_t op : {0x10,0x14,0x15,0x4a,0x4b,0x4c}) {
+        const bool legacy = op < 0x40;
+        const auto width = op == 0x10 || op == 0x4c ? 1u : op == 0x14 || op == 0x4a ? 4u : 8u;
+        const auto bytes = legacy ? Bytes{0x66,0x0f,0x38,op,0xca} : Bytes{0xc4,0xe3,0x6d,op,0xcb,0x4f};
+        pair.install(bytes);
+        Cpu cpu;
+        cpu.rflags = 0xed7;
+        for (auto regs : {cpu.xmm,cpu.ymm_hi}) {
+            const unsigned mask = legacy ? 0 : 4;
+            std::memset(regs[legacy ? 1 : 2],0x11,16);
+            std::memset(regs[legacy ? 2 : 3],0x22,16);
+            std::memset(regs[mask],0xff,16);
+            for (unsigned i = 0; i < 16; i += width)
+                regs[mask][i+width-1] = ((i/width) & 1) == (regs == cpu.xmm) ? 0x80 : 0x7f;
+        }
+        pair.compare(cpu,bytes);
+        for (unsigned i = 0; i < 16; ++i) {
+            const bool odd = (i/width) & 1;
+            check(cpu.xmm[1][i] == (odd ? 0x22 : 0x11) &&
+                  cpu.ymm_hi[1][i] == (legacy ? 0x11 : odd ? 0x11 : 0x22) && cpu.rflags == 0xed7,
+                  "blend sign bit, mask register or lane width");
+        }
+    }
+    for (unsigned control = 0; control < 256; ++control) {
+        const auto imm = static_cast<std::uint8_t>(control);
+        for (std::uint8_t op : {0x02,0x0c,0x0d,0x0e}) {
+            const auto width = op == 0x0d ? 8u : op == 0x0e ? 2u : 4u;
+            const Bytes bytes{0xc4,0xe3,0x6d,op,0xcb,imm};
+            pair.install(bytes);
+            Cpu cpu;
+            for (auto regs : {cpu.xmm,cpu.ymm_hi}) std::memset(regs[3],0xff,16);
+            pair.compare(cpu,bytes);
+            for (unsigned i = 0; i < 32; ++i) {
+                const auto expected = (control >> ((i/width) & 7)) & 1 ? 0xff : 0;
+                check((i < 16 ? cpu.xmm[1][i] : cpu.ymm_hi[1][i-16]) == expected,
+                      "immediate blend selected wrong lane");
+            }
+        }
+    }
+}
+
+void permutes(Pair& pair) {
+    auto put = [](Cpu& cpu, unsigned reg, const auto& values) {
+        static_assert(sizeof(values) == 32);
+        std::memcpy(cpu.xmm[reg],values,16);
+        std::memcpy(cpu.ymm_hi[reg],reinterpret_cast<const std::uint8_t*>(values)+16,16);
+    };
+    auto expect = [](const Cpu& cpu, unsigned reg, const auto& values) {
+        static_assert(sizeof(values) == 32);
+        return !std::memcmp(cpu.xmm[reg],values,16) &&
+               !std::memcmp(cpu.ymm_hi[reg],reinterpret_cast<const std::uint8_t*>(values)+16,16);
+    };
+    const unsigned source[]{100,101,102,103,104,105,106,107};
+    const unsigned indices[]{0xfffffff7u,8,2,13,4,0xfffffff9u,15,3};
+    const unsigned full[]{107,100,102,105,104,101,107,103};
+    const unsigned local[]{103,100,102,101,104,105,107,107};
+    for (std::uint8_t op : {0x16,0x36,0x0c}) {
+        for (std::uint8_t modrm : {0xcb,0xd3,0xdb,0x09}) {
+            const Bytes bytes{0xc4,0xe2,0x6d,op,modrm};
+            pair.install(bytes);
+            Cpu cpu;
+            put(cpu,op == 0x0c ? 2 : 3,source);
+            put(cpu,op == 0x0c ? 3 : 2,indices);
+            cpu.gpr[Rcx] = data + 7;
+            for (auto mem : {&pair.reference,&pair.translated})
+                mem->write(data+7,op == 0x0c ? indices : source,32);
+            pair.compare(cpu,bytes);
+            check(op == 0x0c ? expect(cpu,(modrm >> 3) & 7,local) : expect(cpu,(modrm >> 3) & 7,full),
+                  "VPERMD/PS or variable VPERMILPS indices and aliasing");
+        }
+    }
+    const Va words[]{100,101,102,103}, selectors[]{1,2,3,0};
+    const Va variable[]{100,101,103,102}, immediate[]{101,101,102,103};
+    const Va reversed[]{103,102,101,100};
+    for (std::uint8_t op : {0x0d,0x05,0x00,0x01}) {
+        const auto bytes = op == 0x0d ? Bytes{0xc4,0xe2,0x6d,op,0xd3} :
+            Bytes{0xc4,0xe3,static_cast<std::uint8_t>(op == 5 ? 0x7d : 0xfd),op,0xd2,0x1b};
+        pair.install(bytes);
+        Cpu cpu;
+        put(cpu,2,words);
+        put(cpu,3,selectors);
+        pair.compare(cpu,bytes);
+        check(op == 0x0d ? expect(cpu,2,variable) : op == 5 ? expect(cpu,2,immediate) : expect(cpu,2,reversed),
+              "VPERMILPD bit one, VPERMQ or VPERMPD lane order");
+    }
+    for (std::uint8_t op : {0x06,0x46}) for (unsigned control = 0; control < 256; ++control) {
+        const Bytes bytes{0xc4,0xe3,0x6d,op,0xd3,static_cast<std::uint8_t>(control)};
+        pair.install(bytes);
+        Cpu cpu;
+        put(cpu,2,words);
+        put(cpu,3,selectors);
+        pair.compare(cpu,bytes);
+        const Va combined[]{100,101,102,103,1,2,3,0};
+        Va answer[4]{};
+        for (unsigned half = 0; half < 2; ++half) {
+            const auto select = control >> (4*half);
+            if (!(select & 8)) std::memcpy(answer+2*half,combined+2*(select & 3),16);
+        }
+        check(expect(cpu,2,answer),"VPERM2x128 aliases or zero control bits");
+    }
+}
+
 void differential(Pair& pair) {
     std::mt19937_64 random(0x5eed'2026u);
     std::vector<Bytes> forms{
@@ -345,6 +448,18 @@ void differential(Pair& pair) {
                              0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe}) {
         forms.push_back({0x66,0x0f,op,0xc1});
         forms.push_back({0xc5,0xed,op,0xd9});
+    }
+    for (std::uint8_t op : {0x10,0x14,0x15}) forms.push_back({0x66,0x0f,0x38,op,0xc1});
+    for (std::uint8_t op : {0x0c,0x0d,0x16,0x36}) forms.push_back({0xc4,0xe2,0x6d,op,0xdb});
+    for (std::uint8_t index : {0,1,0x1b,0x53,0x80,0x9c,0xf0,0xff}) {
+        for (std::uint8_t op : {0x02,0x0c,0x0d,0x0e,0x4a,0x4b,0x4c}) {
+            forms.push_back({0xc4,0xe3,0x6d,op,0xcb,index});
+            forms.push_back({0xc4,0xe3,0x69,op,0xdb,index});
+            if (op >= 0x0c && op <= 0x0e) forms.push_back({0x66,0x0f,0x3a,op,0xc1,index});
+        }
+        for (std::uint8_t op : {0,1}) forms.push_back({0xc4,0xe3,0xfd,op,0xd2,index});
+        for (std::uint8_t op : {4,5}) forms.push_back({0xc4,0xe3,0x7d,op,0xd2,index});
+        for (std::uint8_t op : {6,0x46}) forms.push_back({0xc4,0xe3,0x6d,op,0xdb,index});
     }
     for (std::uint8_t op = 1; op <= 11; ++op) {
         forms.push_back({0x66,0x0f,0x38,op,0xc1});
@@ -599,6 +714,8 @@ int main() try {
     mxcsr(pair);
     packed_arithmetic(pair);
     ssse3(pair);
+    blends(pair);
+    permutes(pair);
     masked_memory(pair);
     differential(pair);
     memory(pair);

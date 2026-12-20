@@ -488,6 +488,19 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
             if (!(mode & 8) && !std::isnan(v) && rounded != v) fp.signal(32);
             out.put<T>(rounded, i);
         }
+    } else if (op == 0x7c || op == 0x7d || op == 0xd0) {
+        constexpr unsigned per_half = 16 / sizeof(T);
+        for (unsigned base = 0; base < lanes; base += per_half) {
+            for (unsigned i = 0; i < per_half; ++i) {
+                const bool pair = op != 0xd0;
+                const bool sub = pair ? op == 0x7d : !(i & 1);
+                const auto& group = i < per_half/2 ? a : b;
+                const auto index = base + (2*i) % per_half;
+                const auto x = pair ? group.get<T>(index) : a.get<T>(base+i);
+                const auto y = pair ? group.get<T>(index+1) : b.get<T>(base+i);
+                out.put<T>(calculate(fp,sub ? 0x5c : 0x58,fp.input(x),fp.input(y),0),base+i);
+            }
+        }
     } else if (op == 0x2e || op == 0x2f) {
         const auto x = fp.input(a.get<T>());
         const auto y = fp.input(b.get<T>());
@@ -644,7 +657,57 @@ void packed_strings(Cpu& cpu, const Decoded& d, const Vector& pattern, const Vec
     }
 }
 
+Vector blend(const Cpu& cpu, const Decoded& d, Vector a, const Vector& b, unsigned width) {
+    const bool variable = d.simd_map == 2 || d.variant >= 0x664a;
+    const auto mask = variable ? vector_register(cpu,d.vex ? d.aux.imm >> 4 : 0) : Vector{};
+    for (unsigned off = 0; off < d.vector_bits / 8u; off += width) {
+        const auto lane = off / width;
+        const bool second = variable ? mask.bytes[off+width-1] & 0x80 : (d.aux.imm >> (lane & 7)) & 1;
+        if (second) std::memcpy(a.bytes.data()+off,b.bytes.data()+off,width);
+    }
+    return a;
+}
+
+Vector permute(const Decoded& d, const Vector& a, const Vector& b) {
+    Vector out;
+    const auto op = d.variant & 255;
+    const auto imm = d.aux.imm;
+    const unsigned size = d.vector_bits / 8;
+    if (d.simd_map == 2 && (op == 0x16 || op == 0x36)) { // VPERMPS/D
+        for (unsigned i = 0; i < 8; ++i) out.put<unsigned>(b.get<unsigned>(a.get<unsigned>(i) & 7),i);
+    } else if (d.simd_map == 3 && op < 2) { // VPERMQ/PD
+        for (unsigned i = 0; i < 4; ++i) out.put<Word>(b.get<Word>((imm >> (2*i)) & 3),i);
+    } else if (d.simd_map == 3 && (op == 6 || op == 0x46)) { // VPERM2F128/I128
+        for (unsigned half = 0; half < 2; ++half) {
+            const auto select = imm >> (4*half);
+            if (!(select & 8)) {
+                const auto& src = select & 2 ? b : a;
+                std::memcpy(out.bytes.data()+16*half,src.bytes.data()+16*(select & 1),16);
+            }
+        }
+    } else {
+        // VPERMIL is confined to each 128-bit half. Variable QWORD
+        // controls use bit one, whereas immediate controls use one bit.
+        const bool variable = d.simd_map == 2;
+        const auto& data = variable ? a : b;
+        if (op & 1) {
+            for (unsigned i = 0; i < size / 8; ++i) {
+                const auto bit = variable ? b.get<Word>(i) >> 1 : imm >> i;
+                out.put<Word>(data.get<Word>((i & ~1u) | (bit & 1)),i);
+            }
+        } else {
+            for (unsigned i = 0; i < size / 4; ++i) {
+                const auto index = variable ? b.get<unsigned>(i) : imm >> (2*(i & 3));
+                out.put<unsigned>(data.get<unsigned>((i & ~3u) | (index & 3)),i);
+            }
+        }
+    }
+    return out;
+}
+
 Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) {
+    if (const auto width = blend_lane_bytes(d)) return blend(cpu,d,a,b,width);
+    if (vector_permute(d)) return permute(d,a,b);
     const Byte op = d.variant;
     const unsigned n = d.vector_bits / 8;
     const auto p = d.variant >> 8;
@@ -683,6 +746,8 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
         return integer_vector(d,a,b);
     }
     switch (op) {
+    case 0x7c: case 0x7d: case 0xd0:
+        return p == 0x66 ? floating<double>(cpu,d,a,b) : floating<float>(cpu,d,a,b);
     case 0x10: case 0x11:
         if ((p == 0xf2 || p == 0xf3) && d.src.kind == Kind::Xmm && d.dst.kind == Kind::Xmm) {
             out = a;

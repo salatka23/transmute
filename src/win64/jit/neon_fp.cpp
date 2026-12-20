@@ -23,7 +23,7 @@ enum Format : U {
     minmax = 1u << 23, lane_compare = 1u << 24, signal_quiet_nan = 1u << 25,
     round_integral = 1u << 26, fused = 1u << 27,
     order_132 = 1u << 28, order_213 = 1u << 29,
-    packed_integer = 1u << 30
+    packed_integer = 1u << 30, horizontal = 1u << 31
 };
 
 U descriptor(const Decoded& d) {
@@ -42,6 +42,9 @@ U descriptor(const Decoded& d) {
         tag |= round_integral;
         if (op >= 10) tag |= scalar;
         if (op & 1) tag |= binary64;
+    } else if (op == 0x7c || op == 0x7d || op == 0xd0) {
+        if (op != 0xd0) tag |= horizontal;
+        if (p == 0x66) tag |= binary64;
     } else if ((op == 0x5b && p) || (op == 0xe6 && p != 0xf3)) {
         tag |= packed_integer;
         if (op == 0xe6) tag |= binary64;
@@ -189,6 +192,9 @@ U fp_word(const Decoded& d, U tag) {
     case 0x5a:
         if (one) return tag & binary64 ? 0x1e624022 : 0x1e22c022; // FCVT s2,d1 or d2,s1
         return tag & binary64 ? 0x0e616820 : 0x0e617820; // FCVTN or FCVTL
+    case 0x7c: op = 0x4e21d440; break; // FADD v0,v2,v1 after even/odd separation
+    case 0x7d: op = 0x4ea1d440; break; // FSUB v0,v2,v1
+    case 0xd0: op = 0x4e21d400; break; // FADD v0,v0,v1 after alternating signs
     case 0x5b: case 0xe6: op = 0x4e21d820; break; // SCVTF .4S or .2D
     case 0x5c: op = one ? 0x1e213802 : 0x4ea1d400; break; // FSUB
     case 0x5e: op = one ? 0x1e211802 : 0x6e21fc00; break; // FDIV
@@ -252,8 +258,17 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
     unsigned raised = 0;
     for (unsigned i = 0; i < bytes; i += sizeof(T)) {
         const auto src = [&](unsigned reg) { return (i < 16 ? cpu->xmm[reg] : cpu->ymm_hi[reg]) + (i & 15); };
-        const T x = tag & square_root ? 0 : bits<T>(src(first));
-        const T y = bits<T>(tag & memory_operand ? f->vector_scratch + i : src(second));
+        const auto right = tag & memory_operand ? f->vector_scratch + i : src(second);
+        T x, y;
+        if (tag & horizontal) {
+            const auto group = (i & 8) ? right : src(first);
+            const auto pair = group - (i & 15) + ((2*i) & 15);
+            x = bits<T>(pair);
+            y = bits<T>(pair+sizeof(T));
+        } else {
+            x = tag & square_root ? 0 : bits<T>(src(first));
+            y = bits<T>(right);
+        }
         if (tag & fused) {
             const T dest = bits<T>(src(tag & 15));
             if (nan(x) || nan(y) || nan(dest)) {
@@ -301,7 +316,7 @@ bool neon_fp(const Decoded& d) {
     switch (d.variant & 255) {
     case 0x2a: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
         return d.vector_bits == 128;
-    case 0x5b: case 0xe6: return true;
+    case 0x5b: case 0xe6: case 0x7c: case 0x7d: case 0xd0: return true;
     case 0x51: case 0x58: case 0x59: case 0x5a: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0xc2:
         return d.vector_bits == 128 || (d.variant >> 8) < 0xf2;
     default: return false;
@@ -368,6 +383,15 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         if (tag & packed_integer) {
             packed_convert(a,d,tag,half);
             continue;
+        }
+        if (tag & horizontal) {
+            const U format = tag & binary64 ? 1u << 22 : 0;
+            a.emit(0x4e811802 | format); // UZP1 v2,v0,v1 (even)
+            a.emit(0x4e815801 | format); // UZP2 v1,v0,v1 (odd)
+        } else if ((d.variant & 255) == 0xd0) {
+            a.imm(9,Va{1} << (tag & binary64 ? 63 : 31));
+            a.emit(tag & binary64 ? 0x9e670122 : 0x4e080d22); // FMOV D2 or DUP V2.2D
+            a.emit(0x6e221c21); // EOR toggles the even elements' sign bits.
         }
         // FCVTZS truncates regardless of FPCR. CVT (without the second
         // T) must first round under MXCSR and record precision via FRINTX.

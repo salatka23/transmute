@@ -22,13 +22,14 @@ int main() {
     memory.map(code,page_size,Read | Write | Execute);
     memory.map(data,2 * page_size,Read | Write);
     std::array<std::uint8_t,16> bytes;
-    unsigned decoded{}, executed{}, vectors{}, memory_faults{}, traps{}, unsupported{};
+    unsigned decoded{}, executed{}, vectors{}, stack_ops{}, memory_faults{}, traps{}, unsupported{};
     for (unsigned n = 0; n < 200000; ++n) {
         Cpu cpu;
         cpu.rip = code;
         for (auto& r : cpu.gpr) r = random() & 1 ? random() : data + 64 + (random() & 4095);
         cpu.rflags |= random() & 0xcd5;
         for (auto& v : cpu.xmm) for (auto& b : v) b = random();
+        for (auto& v : cpu.ymm_hi) for (auto& b : v) b = random();
         for (auto& b : bytes) b = random();
         // Keep some unmodified inputs and bias the rest toward real
         // multibyte instructions, including memory operands and VEX forms.
@@ -39,6 +40,7 @@ int main() {
         case 3: bytes[0] = 0xc5; break;
         case 4: bytes[0] = 0x0f; break;
         case 5: bytes[0] = 0x48; break;
+        case 6: bytes[0] = 0xd8 | (bytes[0] & 7); break;
         }
         memory.write(code,bytes);
         try {
@@ -47,6 +49,13 @@ int main() {
                 ++decoded;
                 if (d.next > code + 15 || d.next <= code) throw std::logic_error("invalid decoded length");
                 if (d.op == Op::Simd) ++vectors;
+                if (d.op == Op::X87) {
+                    ++stack_ops;
+                    cpu.x87.control = (random() & 0x1f3f) | 0x40;
+                    cpu.x87.tags = random();
+                    cpu.x87.status = random() & 0x7f00;
+                    for (auto& r : cpu.x87.regs) r = {random(),static_cast<std::uint16_t>(random())};
+                }
                 interpret(cpu,memory,d);
                 ++executed;
                 continue;
@@ -67,7 +76,7 @@ int main() {
         }
     }
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-    std::printf("seed=%#llx decoded=%u SIMD=%u executed=%u memory_faults=%u traps=%u unsupported=%u seconds=%.3f\n",
-                seed,decoded,vectors,executed,memory_faults,traps,unsupported,seconds);
-    return decoded && executed && vectors && memory_faults && traps && unsupported ? 0 : 1;
+    std::printf("seed=%#llx decoded=%u SIMD=%u x87=%u executed=%u memory_faults=%u traps=%u unsupported=%u seconds=%.3f\n",
+                seed,decoded,vectors,stack_ops,executed,memory_faults,traps,unsupported,seconds);
+    return decoded && executed && vectors && stack_ops && memory_faults && traps && unsupported ? 0 : 1;
 }

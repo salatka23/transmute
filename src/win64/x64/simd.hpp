@@ -4,6 +4,29 @@
 
 namespace transmute::win64 {
 
+inline unsigned blend_lane_bytes(const Decoded& d) {
+    if (d.simd_map == 2) {
+        if (d.variant == 0x6610) return 1;
+        if (d.variant == 0x6614 || d.variant == 0x6615) return d.variant & 1 ? 8 : 4;
+    } else if (d.simd_map == 3) {
+        switch (d.variant) {
+        case 0x664c: return 1;
+        case 0x660e: return 2;
+        case 0x6602: case 0x660c: case 0x664a: return 4;
+        case 0x660d: case 0x664b: return 8;
+        }
+    }
+    return 0;
+}
+
+inline bool vector_permute(const Decoded& d) {
+    if (d.simd_map == 2) return d.variant == 0x660c || d.variant == 0x660d ||
+        d.variant == 0x6616 || d.variant == 0x6636;
+    if (d.simd_map == 3) return d.variant == 0x6600 || d.variant == 0x6601 ||
+        d.variant == 0x6604 || d.variant == 0x6605 || d.variant == 0x6606 || d.variant == 0x6646;
+    return false;
+}
+
 inline unsigned masked_lane_bytes(const Decoded& d) {
     if (d.simd_map != 2 || !d.vex) return 0;
     if (d.variant == 0x668c || d.variant == 0x668e) return d.rex_w ? 8 : 4;
