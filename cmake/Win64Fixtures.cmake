@@ -159,6 +159,8 @@ win64_fixture(thread_times LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_thread_times thread_times)
 win64_fixture(descriptor LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_descriptor descriptor)
+win64_fixture(type_names LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(m2_type_names type_names)
 win64_fixture(jit_smc SOURCE "${guest_dir}/jit_smc.c" ENTRY main LIBS "${kernel_lib}" "${crt_lib}"
     HEADERS "${api_header}" "${guest_source}/fx_compat.h")
 win64_fixture(seh LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"

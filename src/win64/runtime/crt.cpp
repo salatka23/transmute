@@ -13,6 +13,45 @@
 
 namespace transmute::win64 {
 
+namespace {
+
+// MS x64 RTTI stores a raw, decorated name after the cached pointer. Keep
+// unknown template and pointer encodings intact until their grammar is
+// supported.
+std::string type_label(std::string_view raw) {
+    constexpr std::pair<std::string_view,std::string_view> simple[]{
+        {".X","void"},{".D","char"},{".C","signed char"},{".E","unsigned char"},
+        {".F","short"},{".G","unsigned short"},{".H","int"},{".I","unsigned int"},
+        {".J","long"},{".K","unsigned long"},{".M","float"},{".N","double"},
+        {"._J","__int64"},{"._K","unsigned __int64"},{"._N","bool"},{"._W","wchar_t"}
+    };
+    for (auto [code,text]:simple) if (raw==code) return std::string(text);
+    if (!raw.starts_with(".?A") || !raw.ends_with("@@") || raw.size()<7) return std::string(raw);
+    std::string out;
+    switch (raw[3]) {
+    case 'U': out="struct "; break;
+    case 'V': out="class "; break;
+    case 'T': out="union "; break;
+    default: return std::string(raw);
+    }
+    auto parts=raw.substr(4,raw.size()-6);
+    if (parts.find_first_of("?$")!=parts.npos) return std::string(raw);
+    while (!parts.empty()) {
+        auto sep=parts.find_last_of('@');
+        if (sep==parts.npos) { out+=parts; break; }
+        if (!sep || sep+1==parts.size()) return std::string(raw);
+        out+=parts.substr(sep+1);
+        out+="::";
+        parts=parts.substr(0,sep);
+    }
+    return out;
+}
+
+std::string name_group(Va list) {
+    return "rtti."+std::to_string(list)+".";
+}
+} // namespace
+
 Va Runtime::crt_data(std::string_view name) {
     if (name != "_iob" && name != "_fmode" && name != "_commode" && name != "__initenv" &&
         name != "__winitenv" && name != "_environ" && name != "_wenviron" &&
@@ -235,6 +274,35 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
     }
     if (name == "_cexit" || name == "_c_exit") {
         if (name == "_cexit") crt_exit(t);
+        return 0;
+    }
+    if (name=="__std_type_info_compare") {
+        if (c.arg(0)==c.arg(1)) return 0;
+        const auto first=c.narrow(c.arg(0)+8), second=c.narrow(c.arg(1)+8);
+        return static_cast<unsigned>(first.compare(second));
+    }
+    if (name=="__std_type_info_name") {
+        const auto raw=c.narrow(c.arg(0)+8);
+        std::lock_guard lock(crt_mutex_);
+        auto& address=crt_data_[name_group(c.arg(1))+raw];
+        if (!address) {
+            auto label=type_label(raw);
+            address=vm_.allocate(label.size()+1);
+            if (!address) return c.arg(0)+8;
+            memory_.write(address,label.c_str(),label.size()+1);
+        }
+        return address;
+    }
+    if (name=="__std_type_info_destroy_list" || name=="__clean_type_info_names_internal") {
+        // Only release strings that this service allocated for the retiring
+        // DLL's list. Never follow pointers from an untrusted guest list.
+        const auto prefix=name_group(c.arg(0));
+        std::lock_guard lock(crt_mutex_);
+        auto it=crt_data_.lower_bound(prefix);
+        while (it!=crt_data_.end() && it->first.starts_with(prefix)) {
+            if (it->second) vm_.release(it->second);
+            it=crt_data_.erase(it);
+        }
         return 0;
     }
     if (name=="__iob_func") return crt_data("_iob");

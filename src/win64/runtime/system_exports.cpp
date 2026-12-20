@@ -68,9 +68,11 @@ bool Runtime::system_export(Name library, Name name) {
         constexpr Name legacy[]{"_malloc_crt","_calloc_crt","_lock","_unlock","__iob_func"};
         if (contains(legacy,name)) return true;
     }
+    if (library=="msvcr120.dll" && name=="__clean_type_info_names_internal") return true;
     if (library == "vcruntime140.dll") {
         constexpr Name runtime[]{"memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr",
-                                 "memchr","strchr","strrchr","strstr","wcschr","wcsrchr"};
+                                 "memchr","strchr","strrchr","strstr","wcschr","wcsrchr",
+                                 "__std_type_info_compare","__std_type_info_name","__std_type_info_destroy_list"};
         return contains(runtime,name);
     }
     if (library == "msvcp140.dll") {
