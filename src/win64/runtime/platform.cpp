@@ -27,6 +27,8 @@ Platform::Platform(VirtualMemory& vm) : vm_(vm), created_(timestamp()) {
 
 bool Platform::supports(std::string_view name) {
     constexpr std::string_view api[]{
+        "GetErrorMode","SetErrorMode","GetUserProfileDirectoryW","GetUserProfileDirectoryA",
+        "GetAdaptersAddresses","timeGetTime",
         "WinVerifyTrust","IsNetworkAlive","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
         "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GetSystemTimeAsFileTime",
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
@@ -48,6 +50,38 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
     if (auto result = Locale::dispatch(name, c)) return result;
     auto& m = c.memory;
     auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
+    if (name == "GetErrorMode") return error_mode_.load();
+    if (name == "SetErrorMode") {
+        // Process-local guest policy. SEM_NOALIGNMENTFAULTEXCEPT is sticky.
+        auto previous = error_mode_.load();
+        while (!error_mode_.compare_exchange_weak(previous,
+            (static_cast<unsigned>(c.arg(0)) & 0x8007u) | (previous & 4u))) {}
+        return previous;
+    }
+    if (name == "GetAdaptersAddresses") {
+        const auto family = static_cast<unsigned>(c.arg(0));
+        if ((family != 0 && family != 2 && family != 23) || c.arg(2) || !c.arg(4)) return 87;
+        // The isolated guest has no network adapters.
+        m.write<unsigned>(c.arg(4),0);
+        return 232; // ERROR_NO_DATA
+    }
+    if (name == "GetUserProfileDirectoryW" || name == "GetUserProfileDirectoryA") {
+        std::lock_guard lock(mutex_);
+        const auto it = tokens_.find(c.arg(0));
+        if (it == tokens_.end()) return fail(6);
+        if (!(it->second & 8)) return fail(5); // TOKEN_QUERY
+        if (!c.arg(2)) return fail(87);
+        constexpr char16_t wide[] = u"C:\\Users\\Transmute";
+        constexpr char narrow[] = "C:\\Users\\Transmute";
+        constexpr unsigned required = std::size(wide);
+        static_assert(required == std::size(narrow));
+        const auto capacity = m.read<unsigned>(c.arg(2));
+        m.write<unsigned>(c.arg(2),required);
+        if (!c.arg(1) || capacity < required) return fail(122);
+        if (name.back() == 'W') m.write(c.arg(1),wide,sizeof(wide));
+        else m.write(c.arg(1),narrow,sizeof(narrow));
+        return 1;
+    }
     if (name == "EncodePointer" || name == "DecodePointer") return c.arg(0) ^ pointer_cookie_;
     if (name == "IsDebuggerPresent") return 0;
     if (name == "CheckRemoteDebuggerPresent") {
@@ -252,9 +286,9 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
                     duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
         return 1;
     }
-    if (name == "GetTickCount" || name == "GetTickCount64") {
+    if (name == "GetTickCount" || name == "GetTickCount64" || name == "timeGetTime") {
         const auto ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        return name == "GetTickCount" ? static_cast<unsigned>(ms) : Va(ms);
+        return name == "GetTickCount64" ? Va(ms) : static_cast<unsigned>(ms);
     }
     if (name == "GlobalMemoryStatusEx") {
         const auto p = c.arg(0);

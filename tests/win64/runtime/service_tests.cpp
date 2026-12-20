@@ -120,6 +120,36 @@ int main() try {
             memory.read<Va>(out+16)<=memory.read<Va>(out+8),"physical memory range");
     require(run(platform,"OpenProcessToken",{~Va{},0x28,out}),"guest token");
     const auto token=memory.read<Va>(out);
+    require(!run(platform,"GetErrorMode",{}) && !run(platform,"SetErrorMode",{0x8003}) &&
+            run(platform,"GetErrorMode",{}) == 0x8003 && run(platform,"SetErrorMode",{1}) == 0x8003,
+            "guest error mode exchange");
+    require(run(platform,"SetErrorMode",{4})==1 && run(platform,"SetErrorMode",{0})==4 &&
+            run(platform,"GetErrorMode",{})==4,"sticky alignment policy");
+    auto before = run(platform,"GetTickCount64",{});
+    const auto tick = run(platform,"timeGetTime",{});
+    require(static_cast<unsigned>(tick-before) <= run(platform,"GetTickCount64",{})-before,"32-bit millisecond clock");
+    memory.write<unsigned>(scratch,0);
+    require(run(platform,"GetAdaptersAddresses",{0,0,0,0,scratch})==232 &&
+            run(platform,"GetAdaptersAddresses",{2,0,0,0,0})==87 &&
+            run(platform,"GetAdaptersAddresses",{999,0,0,0,scratch})==87,"offline IP adapter enumeration");
+    constexpr char16_t profile[] = u"C:\\Users\\Transmute";
+    require(!run(platform,"GetUserProfileDirectoryW",{token,0,scratch}) && error==122 &&
+            memory.read<unsigned>(scratch)==std::size(profile),"query profile capacity");
+    require(run(platform,"GetUserProfileDirectoryW",{token,out,scratch}) &&
+            memory.read<unsigned>(scratch)==std::size(profile),"copy profile");
+    for (unsigned i=0; i<std::size(profile); ++i)
+        require(memory.read<char16_t>(out+2*i)==profile[i],"virtual profile path");
+    require(!run(platform,"GetUserProfileDirectoryA",{0,out,scratch}) && error==6,"invalid profile token");
+    memory.write<unsigned>(scratch,std::size(profile)-1);
+    require(!run(platform,"GetUserProfileDirectoryA",{token,out,scratch}) && error==122 &&
+            memory.read<unsigned>(scratch)==std::size(profile),"ANSI profile short buffer");
+    require(run(platform,"GetUserProfileDirectoryA",{token,out,scratch}),"copy ANSI profile");
+    for (unsigned i=0; i<std::size(profile); ++i)
+        require(memory.read<unsigned char>(out+i)==profile[i],"virtual ANSI profile");
+    require(run(platform,"OpenProcessToken",{~Va{},0,out}),"restricted guest token");
+    auto restricted=memory.read<Va>(out);
+    require(!run(platform,"GetUserProfileDirectoryW",{restricted,out,scratch}) && error==5 &&
+            run(platform,"CloseHandle",{restricted}),"TOKEN_QUERY required");
     memory.write<unsigned>(in,1);
     require(run(platform,"AdjustTokenPrivileges",{token,0,in,0,0,0}) && error==1300,"no host privileges");
     require(run(platform,"GetTokenInformation",{token,20,out,4,scratch}) && !memory.read<unsigned>(out),
