@@ -28,6 +28,7 @@ struct GuiCommand {
     std::u16string class_name;
     std::uint32_t message;
     Va wparam;
+    std::optional<std::u16string> expected_row{};
 };
 
 struct GuiStats {

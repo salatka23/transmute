@@ -2262,8 +2262,56 @@ struct Gui::Impl {
         return 1;
     }
 
+    bool check_list_row(Call& c,const GuiCommand& check) {
+        Hwnd win;
+        for (auto id : order) {
+            auto candidate = window(id);
+            if (candidate && candidate->list && !candidate->destroying && shown(candidate) &&
+                enabled(candidate) && folded(candidate->name)==check.class_name) {
+                win=std::move(candidate);
+                break;
+            }
+        }
+        if (!win) return false;
+        // A subclass can re-enter GetMessage from LVM_GETITEMTEXTW. Keep
+        // subsequent script actions pending until this observation finishes.
+        Constructing observing(constructing);
+        const int index=int(check.wparam);
+        if (int(send(c,win,0x1004))<=index || win->destroying)
+            throw std::runtime_error("list row missing at index "+std::to_string(index));
+        constexpr int capacity=32768;
+        Scratch page(c.memory,sizeof(lists::Item)+2*capacity);
+        lists::Item item{};
+        item.mask=1;
+        item.index=index;
+        item.text=page.address+sizeof(item);
+        item.capacity=capacity;
+        c.memory.write(page.address,item);
+        c.memory.write(item.text,char16_t(0xffff));
+        // LVM_GETITEMTEXTW is unavailable in LVS_OWNERDATA. In that case
+        // use LVM_GETITEMW, which asks the parent via LVN_GETDISPINFOW.
+        bool valid{};
+        if (win->list->owner) {
+            valid=send(c,win,0x104b,0,page.address)!=0;
+            item.text=c.memory.read<lists::Item>(page.address).text;
+        } else {
+            auto n=send(c,win,0x1073,check.wparam,page.address);
+            valid=n==check.expected_row->size();
+        }
+        if (!valid || win->destroying || !item.text || c.wide(item.text,capacity)!=*check.expected_row)
+            throw std::runtime_error("list row text mismatch at index "+std::to_string(index));
+        return true;
+    }
+
     bool scripted_message(Call& c, bool remove) {
         if (constructing || commands.empty()) return false;
+        // Assertions are observations, not input. Never enqueue the guest
+        // pointer to a temporary LVITEM or alter a staged PM_NOREMOVE event.
+        while (!commands.empty() && commands.front().expected_row) {
+            if (!check_list_row(c,commands.front())) return false;
+            commands.pop_front();
+        }
+        if (commands.empty()) return false;
         const auto& item = commands.front();
         auto eligible = [&](const Hwnd& win) {
             return win && !win->destroying && shown(win) && enabled(win) &&
@@ -3528,7 +3576,12 @@ void Gui::script(std::vector<GuiCommand> commands) {
             (item.target == Target::Class && item.class_name.empty()) || item.class_name.size() > 256 ||
             item.class_name.find(u'\0') != item.class_name.npos)
             throw std::invalid_argument("invalid guest message target");
-        if (!((item.message == close && !item.wparam) ||
+        if (item.expected_row) {
+            if (item.target!=Target::Class || folded(item.class_name)!=u"syslistview32" ||
+                item.message!=0x1073 || item.wparam>0x7fffffffu || item.expected_row->size()>32767 ||
+                item.expected_row->find(u'\0')!=item.expected_row->npos)
+                throw std::invalid_argument("invalid list row assertion");
+        } else if (!((item.message == close && !item.wparam) ||
               ((item.message == 0x100 || item.message == 0x101) && item.wparam <= 0xff) ||
               ((item.message == 0x102 || item.message == command) && item.wparam <= 0xffff)))
             throw std::invalid_argument("invalid guest message or parameter");

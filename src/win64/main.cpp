@@ -66,6 +66,13 @@ std::vector<GuiCommand> events(const std::filesystem::path& path) {
             };
             if (action == "text" && !rest.empty()) {
                 for (auto unit : utf16(rest)) push(0x102,unit,0xffff);
+            } else if (action == "expect-row") {
+                if (selector!="class=SysListView32" || rest.find(' ')==rest.npos)
+                    throw std::runtime_error("expected class=SysListView32 expect-row INDEX TEXT");
+                const auto index=number(field());
+                item.expected_row=utf16(rest);
+                if (item.expected_row->size()>32767) throw std::runtime_error("row text exceeds 32767 UTF-16 units");
+                push(0x1073,index,0x7fffffff); // LVM_GETITEMTEXTW
             } else if (action == "char") push(0x102,number(rest),0xffff);
             else if (action == "command") push(0x111,number(rest),0xffff);
             else if (action == "keydown") push(0x100,number(rest),0xff);

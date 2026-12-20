@@ -495,6 +495,10 @@ set(WIN64_7ZIP_SETUP "${PROJECT_SOURCE_DIR}/artifacts/win64/7zip/7z2606-x64.exe"
 win64_fixture(zip_registration SOURCE "${installer}/zip_registration.c" HEADERS "${api_header}"
     LIBS "${kernel_lib}" "${guest_dir}/advapi32.lib")
 foreach(mode interp jit)
+    add_test(NAME win64_m5_7zip_file_manager_${mode} COMMAND "${Python3_EXECUTABLE}" -B
+        "${gui_tests}/file_manager.py" "$<TARGET_FILE:transmute-win64>" "${WIN64_7ZIP_SETUP}"
+        --engine "${mode}")
+    set_tests_properties(win64_m5_7zip_file_manager_${mode} PROPERTIES TIMEOUT 100 SKIP_RETURN_CODE 77)
     add_test(NAME win64_m6_7zip_setup_${mode} COMMAND "${Python3_EXECUTABLE}" "${installer}/zip_setup.py"
         "$<TARGET_FILE:transmute-win64>" "${guest_dir}/zip_registration.exe" "${WIN64_7ZIP_SETUP}"
         --engine "${mode}")
