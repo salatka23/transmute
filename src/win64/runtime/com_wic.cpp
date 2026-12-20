@@ -151,11 +151,12 @@ Word copy_pixels(Call& c,const Bitmap& pixels,const Format& output) {
 } // namespace
 
 struct Com::Wic {
+    Com& owner;
     VirtualMemory& vm;
     std::mutex mutex;
     std::array<Va,28> tokens{};
     std::map<Va,std::shared_ptr<Object>> objects;
-    explicit Wic(VirtualMemory& vm) : vm(vm) {}
+    explicit Wic(Com& com) : owner(com),vm(com.vm_) {}
 
     Word publish(Memory& m,const std::shared_ptr<Object>& object,Va out) {
         const auto count=slots[unsigned(object->kind)];
@@ -228,6 +229,10 @@ struct Com::Wic {
             if (const auto hr=decode(c,stream,decoder->pixels)) return hr;
             lock.lock();
             return publish(m,decoder,out);
+        }
+        if (slot==14) {
+            lock.unlock();
+            return owner.create_wic_stream(m,c.arg(1));
         }
         if (slot==10) {
             const auto out=c.arg(1);
@@ -406,7 +411,7 @@ struct Com::Wic {
 };
 
 void Com::bind_wic(const RegisterService& service) {
-    wic_=std::make_shared<Wic>(vm_);
+    wic_=std::make_shared<Wic>(*this);
     for (unsigned i=0;i<wic_->tokens.size();++i)
         wic_->tokens[i]=service(std::string(prefix)+std::to_string(i));
     add_class(imaging_class,[state=wic_](Call& c,const Guid& iid,Va out) { return state->create(c,iid,out); });

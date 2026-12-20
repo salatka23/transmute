@@ -1,6 +1,17 @@
 #pragma once
 #include "stream.h"
 
+typedef struct {
+    StreamTable base;
+    D (*stream)(H,H);
+    H filename;
+    D (*memory)(H,B*,D);
+    D (*region)(H,H,U,U);
+} WicStreamV;
+typedef struct { const WicStreamV* v; } WicStream;
+_Static_assert(__builtin_offsetof(WicStreamV,memory)==128 && __builtin_offsetof(WicStreamV,region)==136,
+               "IWICStream Win64 slots");
+
 typedef struct { int x,y,width,height; } Rect;
 typedef struct { D (*query)(H,IdRef,H*); D (*retain)(H); D (*release)(H); } UnknownV;
 typedef struct {
@@ -48,13 +59,16 @@ typedef struct {
     D (*decode)(H,H,IdRef,D,Decoder**);
     H unused[5];
     D (*converter)(H,Converter**);
-    H more[6];
+    H more[3];
+    D (*stream)(H,WicStream**);
+    H others[2];
     D (*bitmap)(H,D,D,IdRef,D,Bitmap**);
     H source,rect;
     D (*memory)(H,D,D,IdRef,D,D,const B*,Bitmap**);
 } ImagingV;
 typedef struct { const ImagingV* v; } Imaging;
 _Static_assert(__builtin_offsetof(ImagingV,decode)==32 && __builtin_offsetof(ImagingV,memory)==160 &&
+               __builtin_offsetof(ImagingV,stream)==112 &&
                __builtin_offsetof(DecoderV,frame)==104 && __builtin_offsetof(SourceV,copy)==56,"WIC Win64 slots");
 static const Id wic_id={0xcacaf262,0x9370,0x4615,{0xa1,0x3b,0x9f,0x55,0x39,0xda,0x4c,0x0a}};
 static const Id imaging_id={0xec5ec8a9,0xc395,0x4314,{0x9c,0x77,0x54,0xd7,0xa9,0x35,0xff,0x70}};
