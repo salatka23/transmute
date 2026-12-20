@@ -13,6 +13,8 @@
 
 using namespace transmute::win64;
 
+using Float4 = float __attribute__((vector_size(16)));
+extern "C" unsigned fp(unsigned, unsigned, unsigned, const Float4*);
 extern "C" unsigned entry(unsigned, unsigned);
 extern "C" unsigned suite(unsigned, unsigned, unsigned, const unsigned*);
 
@@ -30,6 +32,9 @@ struct Kernel {
 constexpr Kernel kernels[]{
     {"register",262144,0xbe5145d0}, {"indexed",131072,0x6af6af9f},
     {"calls",131072,0xc05dca6d}, {"vector",131072,0x041b9dfe},
+    {"add_reg",131071,0x019df033}, {"fma_reg",131071,0x745e5bd5},
+    {"add_mem",131071,0xead1333b}, {"fma_mem",131071,0x4566c28e},
+    {"int_mem",131071,0x07c9075a},
 };
 
 template<class F> double sample(F&& run, unsigned expected) {
@@ -52,7 +57,7 @@ double median(std::vector<double> values) {
 
 int main(int argc, char** argv) try {
     if ((argc != 3 && argc != 4) || (std::string_view(argv[2]) != "interp" && std::string_view(argv[2]) != "jit"))
-        throw std::runtime_error("usage: win64_bench file.exe jit|interp [register|indexed|calls|vector]");
+        throw std::runtime_error("usage: win64_bench file.exe jit|interp [register|indexed|calls|vector|add_reg|fma_reg|add_mem|fma_mem|int_mem]");
     const std::string_view name = argc == 4 ? argv[3] : "register";
     unsigned kind = 0;
     while (kind != std::size(kernels) && name != kernels[kind].name) ++kind;
@@ -68,11 +73,20 @@ int main(int argc, char** argv) try {
     alignas(4096) std::array<unsigned,1024> data;
     for (unsigned i = 0; i < data.size(); ++i)
         data[i] = (i+1) * 0x9e3779b1u ^ i * 0x6a09e667u;
+    alignas(4096) std::array<Float4,256> vectors;
+    static_assert(sizeof(vectors) == sizeof(data));
+    const bool fp_kernel = kind >= 4;
+    const auto operation = fp_kernel ? kind-4 : kind;
     memory.map(data_address,sizeof(data),Read | Write);
-    memory.write(data_address,data);
+    if (fp_kernel) {
+        for (unsigned i=0; i<data.size(); ++i)
+            vectors[i/4][i%4] = int((i*17+5)%23)-11;
+        memory.write(data_address,vectors);
+    } else memory.write(data_address,data);
     memory.protect(data_address,sizeof(data),Read);
-    const std::array<Va,4> args{seed, rounds, kind, data_address};
+    const std::array<Va,4> args{seed, rounds, operation, data_address};
     const auto native = [&] {
+        if (fp_kernel) return fp(seed,rounds,operation,vectors.data());
         return kind ? suite(seed, rounds, kind, data.data()) : entry(seed, rounds);
     };
     const auto guest = [&] {

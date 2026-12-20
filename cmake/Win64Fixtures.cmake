@@ -71,19 +71,26 @@ add_test(NAME win64_loader_linked COMMAND "${Python3_EXECUTABLE}"
 set(bench_dir "${PROJECT_SOURCE_DIR}/tests/win64/bench")
 win64_fixture(kernel SOURCE "${bench_dir}/kernel.c" FLAGS -fno-unroll-loops)
 win64_fixture(suite SOURCE "${bench_dir}/suite.c" ENTRY suite FLAGS -fno-unroll-loops)
+set(fp_options -fno-vectorize -fno-slp-vectorize -ffp-contract=off)
+win64_fixture(fp SOURCE "${bench_dir}/fp.c" ENTRY fp
+    FLAGS -fno-unroll-loops ${fp_options} -mavx2 -mfma)
 set(native_objects)
-foreach(kernel kernel suite)
+foreach(kernel kernel suite fp)
+    set(native_options)
+    if(kernel STREQUAL "fp")
+        set(native_options ${fp_options})
+    endif()
     set(native_object "${CMAKE_CURRENT_BINARY_DIR}/${kernel}-arm64.o")
     add_custom_command(OUTPUT "${native_object}"
         COMMAND "${WIN64_clang}" "--target=arm64-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET}" -O2 -ffreestanding
             -fno-stack-protector -fno-builtin -nostdinc -Wall -Werror -fno-unroll-loops
-            -c "${bench_dir}/${kernel}.c" -o "${native_object}"
+            ${native_options} -c "${bench_dir}/${kernel}.c" -o "${native_object}"
         DEPENDS "${bench_dir}/${kernel}.c" VERBATIM)
     list(APPEND native_objects "${native_object}")
 endforeach()
 add_executable(win64_bench tests/win64/bench/bench.cpp ${native_objects})
 target_link_libraries(win64_bench PRIVATE win64_engine win64_pe)
-add_dependencies(win64_bench win64_fixture_kernel win64_fixture_suite)
+add_dependencies(win64_bench win64_fixture_kernel win64_fixture_suite win64_fixture_fp)
 add_test(NAME win64_benchmark_checksum COMMAND "${Python3_EXECUTABLE}" -B
     "${bench_dir}/check.py" "$<TARGET_FILE:win64_bench>" "${guest_dir}")
 set_tests_properties(win64_benchmark_checksum PROPERTIES RUN_SERIAL TRUE TIMEOUT 150)
@@ -337,6 +344,14 @@ foreach(mode interp jit)
         --exe "${WIN64_RIPGREP}" --engine "${mode}")
     set_tests_properties(win64_m4_ripgrep_${mode} PROPERTIES TIMEOUT 250 SKIP_RETURN_CODE 77)
 endforeach()
+
+set(WIN64_NATIVE_RG "" CACHE FILEPATH "Optional ARM64 ripgrep 16.0.0 for paired application checks")
+if(WIN64_NATIVE_RG)
+    add_test(NAME win64_ripgrep_pairs_check COMMAND "${Python3_EXECUTABLE}" -B
+        "${bench_dir}/ripgrep.py" "$<TARGET_FILE:transmute-win64>" --native "${WIN64_NATIVE_RG}"
+        --exe "${WIN64_RIPGREP}" --check)
+    set_tests_properties(win64_ripgrep_pairs_check PROPERTIES RUN_SERIAL TRUE TIMEOUT 150)
+endif()
 
 set(WIN64_SQLITE "${PROJECT_SOURCE_DIR}/artifacts/win64/sqlite/sqlite3.exe" CACHE FILEPATH
     "Optional SQLite 3.55.0 Windows AMD64 shell from scripts/win64/fetch-sqlite.sh")

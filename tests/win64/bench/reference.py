@@ -1,4 +1,6 @@
 """Known answers from scalar Python with explicit unsigned 32-bit arithmetic."""
+import struct
+
 MASK = (1 << 32) - 1
 SEED = 0x12345678
 N = 131072
@@ -34,6 +36,28 @@ def checksums():
             v ^= v << 5 & MASK
         lanes.append(v)
     yield "vector", sum(lanes) & MASK
+
+    # The exact partial sums are all below 2**24. Compute them with Python
+    # integers, using IEEE binary32 bits only for the integer-load kernel.
+    rounds = N-1
+    data = [(i*17+5)%23-11 for i in range(1024)]
+    for name in ("add_reg", "fma_reg", "add_mem", "fma_mem", "int_mem"):
+        result = []
+        for lane in range(4):
+            values = data[lane::4]
+            a, b = values[SEED % 256], values[(SEED+7) % 256]
+            if name == "int_mem":
+                raw = [struct.unpack("<I", struct.pack("<f", v))[0] for v in values]
+                total = SEED + lane + sum(raw[i % 256] for i in range(rounds))
+            else:
+                multiplier = b if name.startswith("fma") else 1
+                bound = max(abs(v*multiplier) for v in values) * rounds
+                assert bound < (1 << 24)
+                total = (a*rounds if name.endswith("_reg") else
+                         sum(values[i % 256] for i in range(rounds))) * multiplier
+            result.append(total)
+        x, y, z, w = result
+        yield name, (x*17 ^ y*257 ^ z*65537 ^ w*16777619) & MASK
 
 
 if __name__ == "__main__":

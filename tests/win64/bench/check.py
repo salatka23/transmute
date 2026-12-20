@@ -6,7 +6,8 @@ from reference import checksums
 
 runner, directory = map(Path, sys.argv[1:])
 for name, expected in checksums():
-    image = directory / ("kernel.exe" if name == "register" else "suite.exe")
+    image = directory / ("kernel.exe" if name == "register" else
+                         "fp.exe" if name.endswith(("_reg", "_mem")) else "suite.exe")
     retired = {}
     for mode in ("jit", "interp"):
         command = [runner, image, mode, name]
