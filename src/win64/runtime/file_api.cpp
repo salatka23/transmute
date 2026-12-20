@@ -35,7 +35,8 @@ constexpr std::string_view plain[]{
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
     "MapViewOfFile", "UnmapViewOfFile", "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
     "FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToDosDateTime", "DosDateTimeToFileTime",
-    "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime"
+    "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime", "GetTimeZoneInformation",
+    "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime", "GetSystemTime", "GetLocalTime"
 };
 
 std::string_view operation(std::string_view name) {
@@ -160,7 +161,30 @@ Va file_time(const SystemTime& fields) {
 
 Va convert_time(std::string_view op, Request r) {
     auto& m = r.call.memory;
-    if (op == "SystemTimeToFileTime") {
+    if (op == "GetLocalTime" || op == "GetSystemTime") {
+        using namespace std::chrono;
+        const auto now = duration_cast<duration<Va,std::ratio<1,10000000>>>(
+            system_clock::now().time_since_epoch()).count();
+        m.write(r.arg(0),system_time(now+116444736000000000ull));
+        return 0;
+    }
+    if (op == "GetTimeZoneInformation") {
+        m.write(r.arg(0),std::array<std::uint8_t,172>{});
+        m.write(r.arg(0)+4,u"UTC",8);
+        m.write(r.arg(0)+88,u"UTC",8);
+        return 0; // TIME_ZONE_ID_UNKNOWN, no clock transitions
+    }
+    if (op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime") {
+        std::int64_t minutes=0;
+        if (const auto zone=r.arg(0)) {
+            if (m.read<Word>(zone+70) || m.read<Word>(zone+154)) throw FileError(50,"daylight rule");
+            minutes=m.read<std::int32_t>(zone);
+            if (minutes < -1440 || minutes > 1440) throw FileError(87,"invalid zone bias");
+        }
+        if (op == "SystemTimeToTzSpecificLocalTime") minutes = -minutes;
+        auto ticks=file_time(m.read<SystemTime>(r.arg(1)));
+        m.write(r.arg(2),system_time(ticks + minutes * 600000000));
+    } else if (op == "SystemTimeToFileTime") {
         m.write(r.arg(1), file_time(m.read<SystemTime>(r.arg(0))));
     } else if (op == "DosDateTimeToFileTime") {
         const auto date = static_cast<Word>(r.arg(0)), time = static_cast<Word>(r.arg(1));
@@ -472,7 +496,9 @@ struct FileApi::Impl {
             ansi = op == "SetFileApisToANSI";
             return 0;
         }
-        if (op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
+        if (op == "GetSystemTime" || op == "GetLocalTime" || op == "GetTimeZoneInformation" ||
+            op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime" ||
+            op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
             op == "LocalFileTimeToFileTime" || op == "CompareFileTime") return convert_time(op, r);
         if (op == "CreateFile") {
             auto object = files.open(r.path(0), r.dword(1), r.dword(2), r.dword(4), r.dword(5));

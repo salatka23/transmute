@@ -143,6 +143,14 @@ void time_and_paths(Process& p) {
           m.read<std::uint16_t>(result+4) == 1 && m.read<std::uint16_t>(result+6) == 1 &&
           m.read<Va>(result+8) == 0, "SYSTEMTIME layout");
     check(p("SystemTimeToFileTime", {result, count}) && m.read<Va>(count) == jan_2024, "time reverse");
+    check(p("GetTimeZoneInformation",{path})==0 && Call(m,{}).wide(path+4)==u"UTC", "virtual time zone");
+    check(p("SystemTimeToTzSpecificLocalTime",{0,result,overlap}) &&
+          m.read<std::array<unsigned,4>>(overlap)==m.read<std::array<unsigned,4>>(result),"UTC local");
+    m.write<std::int32_t>(path,60);
+    check(p("SystemTimeToTzSpecificLocalTime",{path,result,overlap}) &&
+          m.read<std::uint16_t>(overlap)==2023 && m.read<std::uint16_t>(overlap+8)==23,"zone year crossing");
+    check(p("TzSpecificLocalTimeToSystemTime",{path,overlap,overlap}) &&
+          m.read<std::array<unsigned,4>>(overlap)==m.read<std::array<unsigned,4>>(result),"reverse fixed zone");
     check(p("FileTimeToDosDateTime", {data, result, result+2}) && m.read<unsigned>(result) == 0x5821,
           "DOS date 2024-01-01");
     check(p("DosDateTimeToFileTime", {0x5821, 0, result}) && m.read<Va>(result) == jan_2024, "DOS reverse");
