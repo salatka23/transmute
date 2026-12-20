@@ -38,6 +38,8 @@ bool Platform::supports(std::string_view name) {
         "GetProcessTimes","GetConsoleMode","SetConsoleMode","GetConsoleScreenBufferInfo",
         "SetConsoleCtrlHandler","GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP",
         "IsWow64Process","IsWow64Process2","OpenProcessToken","LookupPrivilegeValueW",
+        "InitializeSecurityDescriptor","GetSecurityDescriptorControl",
+        "SetSecurityDescriptorDacl","GetSecurityDescriptorDacl",
         "AllocateAndInitializeSid","FreeSid","GetSidSubAuthority","GetSidSubAuthorityCount",
         "GetLengthSid","IsValidSid","EqualSid","CheckTokenMembership",
         "LookupPrivilegeValueA","AdjustTokenPrivileges","GetTokenInformation","CloseHandle",
@@ -52,6 +54,51 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
     if (auto result = Locale::dispatch(name, c)) return result;
     auto& m = c.memory;
     auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
+    if (name=="InitializeSecurityDescriptor" || name=="SetSecurityDescriptorDacl" ||
+        name=="GetSecurityDescriptorDacl" || name=="GetSecurityDescriptorControl") {
+        // Absolute Win64 descriptors are guest memory. These fields never
+        // change permissions on a Darwin process, file or other host object.
+        constexpr unsigned present=4, defaulted=8, relative=0x8000;
+        const auto address=c.arg(0);
+        if (!address) return fail(87);
+        if (name=="InitializeSecurityDescriptor") {
+            if (static_cast<unsigned>(c.arg(1))!=1) return fail(1305);
+            m.write(address,std::array<Va,5>{1,0,0,0,0});
+            return 1;
+        }
+        if (m.read<std::uint8_t>(address)!=1) return fail(1305);
+        auto flags=m.read<std::uint16_t>(address+2);
+        if (name=="GetSecurityDescriptorControl") {
+            if (!c.arg(1) || !c.arg(2)) return fail(87);
+            m.write(c.arg(1),flags);
+            m.write<unsigned>(c.arg(2),1);
+            return 1;
+        }
+        if (name=="SetSecurityDescriptorDacl") {
+            if (flags&relative) return fail(1338);
+            flags&=~(present|defaulted);
+            if (static_cast<unsigned>(c.arg(1))) {
+                flags|=present;
+                if (static_cast<unsigned>(c.arg(3))) flags|=defaulted;
+                m.write(address+32,c.arg(2));
+            }
+            m.write(address+2,flags);
+            return 1;
+        }
+        if (!c.arg(1) || !c.arg(2) || !c.arg(3)) return fail(87);
+        if (flags&present) {
+            Va pointer;
+            if (flags&relative) {
+                auto offset=m.read<unsigned>(address+16);
+                if (offset && (offset<20 || (offset&3) || address>UINT64_MAX-offset)) return fail(1338);
+                pointer=offset ? address+offset : 0;
+            } else pointer=m.read<Va>(address+32);
+            m.write(c.arg(2),pointer);
+            m.write<unsigned>(c.arg(3),bool(flags&defaulted));
+        }
+        m.write<unsigned>(c.arg(1),bool(flags&present));
+        return 1;
+    }
     if (name == "LsaOpenPolicy") {
         // The guest has no authority over local or remote security policy.
         // Return NTSTATUS directly, without changing Win32 last error.

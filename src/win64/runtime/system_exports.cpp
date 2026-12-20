@@ -105,6 +105,7 @@ bool Runtime::system_export(Name library, Name name) {
         name == "LsaOpenPolicy" || name.starts_with("GetUserName") ||
         name == "GetTokenInformation" || name.starts_with("LookupPrivilegeValue") ||
         name == "AdjustTokenPrivileges" || name.find("Sid") != name.npos || name == "CheckTokenMembership" ||
+        name.find("SecurityDescriptor") != name.npos ||
         name.starts_with("GetFileSecurity") || name.starts_with("SetFileSecurity"))
         return library == "advapi32.dll";
     if (name.starts_with("Nt")) return nt;
