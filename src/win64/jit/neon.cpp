@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <stdexcept>
 
 namespace transmute::win64::jit {
@@ -13,7 +14,7 @@ namespace {
 
 using U = std::uint32_t;
 using Code = a64::Code;
-constexpr U store_access = 0x80, aligned_access = 0x40;
+constexpr U store_access = 0x80, aligned_access = 0x40, load_mxcsr = 0x100;
 constexpr U scratch = offsetof(Frame, vector_scratch);
 constexpr U vector_at(unsigned reg, unsigned half) {
     return (half == 0 ? offsetof(Cpu,xmm) : offsetof(Cpu,ymm_hi)) + 16 * reg;
@@ -28,7 +29,9 @@ void load_vector(Code& a, U v, U base, U offset, U bits = 128) {
 }
 
 void store_vector(Code& a, U v, U base, U offset, U bits = 128) {
-    if (bits == 32) a.mem(0xbd000000, v, base, offset, 4);
+    if (bits == 8) a.mem(0x3d000000, v, base, offset, 1);
+    else if (bits == 16) a.mem(0x7d000000, v, base, offset, 2);
+    else if (bits == 32) a.mem(0xbd000000, v, base, offset, 4);
     else if (bits == 64) a.mem(0xfd000000, v, base, offset, 8);
     else a.mem(0x3d800000, v, base, offset, 16);
 }
@@ -117,15 +120,29 @@ void shift(Code& a, const Decoded& d) {
     }
 }
 
-void shuffle(Code& a, unsigned imm) {
+void shuffle(Code& a, const Decoded& d, U half) {
+    // TBL addresses bytes 0..15 of v0 followed by bytes 16..31 of v1.
+    // SHUFPD selects two bits of the immediate per 128-bit half.
     std::array<std::uint8_t,16> positions;
-    for (unsigned i = 0; i < 16; ++i) positions[i] = 4*((imm >> (2*(i/4))) & 3) + i%4;
+    const auto imm = static_cast<unsigned>(d.aux.imm);
+    for (unsigned i = 0; i < 16; ++i) {
+        if (d.variant == 0x66c6) {
+            positions[i] = (i >= 8 ? 16 : 0) + 8*((imm >> (2*half + i/8)) & 1) + i%8;
+        } else if (d.variant == 0xf270 || d.variant == 0xf370) {
+            const bool select = (i >= 8) == (d.variant == 0xf370);
+            const auto mapped = (i & 8) + 2*((imm >> (2*((i/2) & 3))) & 3) + i%2;
+            positions[i] = 16 + (select ? mapped : i);
+        } else {
+            const unsigned base = d.variant == 0x00c6 && i < 8 ? 0 : 16;
+            positions[i] = base + 4*((imm >> (2*(i/4))) & 3) + i%4;
+        }
+    }
     const auto halves = std::bit_cast<std::array<std::uint64_t,2>>(positions);
     a.imm(9, halves[0]);
     a.imm(10, halves[1]);
     a.emit(0x9e670122); // FMOV d2,x9
     a.emit(0x4e181d42); // MOV v2.D[1],x10
-    a.emit(0x4e020020); // TBL v0.16B,{v1.16B},v2.16B
+    a.emit(0x4e022000); // TBL v0.16B,{v0.16B,v1.16B},v2.16B
 }
 
 void movemask(Code& a, unsigned half) {
@@ -199,7 +216,56 @@ void transfer(Code& a, const Decoded& d, U cpu, U frame) {
     }
 }
 
-void operation(Code& a, const Decoded& d) {
+unsigned element_bytes(const Decoded& d) {
+    if (d.vector_bits != 128) return 0;
+    if (d.simd_map == 1) return d.variant == 0x66c4 || d.variant == 0x66c5 ? 2 : 0;
+    if (d.simd_map != 3) return 0;
+    switch (d.variant) {
+    case 0x6614: case 0x6620: return 1;
+    case 0x6615: return 2;
+    case 0x6616: case 0x6622: return d.rex_w ? 8 : 4;
+    case 0x6617: return 4;
+    default: return 0;
+    }
+}
+
+void packed_test(Code& a, const Decoded& d, U cpu, U frame) {
+    // OR each half into an accumulator, then test whether the maximum
+    // unsigned byte is zero. ZF tests A & B and CF tests (~A) & B.
+    a.emit(0x4f00e404); // MOVI v4.16B,#0
+    a.emit(0x4f00e405);
+    for (U half = 0; half < d.vector_bits / 128u; ++half) {
+        load_vector(a,0,cpu,vector_at(d.dst.reg,half));
+        if (d.src.kind == Kind::Mem) load_vector(a,1,frame,scratch + 16*half);
+        else load_vector(a,1,cpu,vector_at(d.src.reg,half));
+        a.emit(0x4e211c02); // AND v2,v0,v1
+        a.emit(0x4e601c23); // BIC v3,v1,v0
+        a.emit(0x4ea21c84); // ORR v4,v4,v2
+        a.emit(0x4ea31ca5); // ORR v5,v5,v3
+    }
+    a.emit(0x6e30a880); // UMAXV b0,v4.16B
+    a.emit(0x6e30a8a1);
+    a.emit(0x0e013c09); // UMOV w9,v0.B[0]
+    a.emit(0x0e013c2a);
+    a.emit(0x7100013f); // CMP w9,#0
+    a.emit(0x1a9f17e9); // CSET w9,EQ
+    a.emit(0x7100015f); // CMP w10,#0
+    a.emit(0x1a9f17ea); // CSET w10,EQ
+    a.load(11,cpu,offsetof(Cpu,rflags));
+    a.imm(12,0x8d5);
+    a.rr(0x0a200000,11,11,12);
+    a.insert(11,9,1,6);
+    a.insert(11,10,1,0);
+    a.store(11,cpu,offsetof(Cpu,rflags));
+}
+
+void operation(Code& a, const Decoded& d, U half) {
+    if (const auto width = element_bytes(d)) {
+        const auto index = static_cast<U>(d.aux.imm) & (16/width - 1);
+        const auto field = (2*index + 1)*width;
+        // INS merges element zero. Scalar DUP extracts and zero-extends.
+        return a.emit((d.dst.kind == Kind::Xmm ? 0x6e000420 : 0x5e000420) | (field << 16));
+    }
     if (const auto word = binary_word(d)) return a.emit(word);
     if (d.simd_map == 3 && d.variant == 0x660f) { // PALIGNR
         const auto count = static_cast<U>(d.aux.imm);
@@ -236,7 +302,9 @@ void operation(Code& a, const Decoded& d) {
     case 0x6667:
         a.emit(0x2e212800); // SQXTUN
         return a.emit(0x6e212820); // SQXTUN2
-    case 0x6670: return shuffle(a,d.aux.imm);
+    case 0xf312: return a.emit(0x4e812820); // TRN1 v0.4S,v1.4S,v1.4S
+    case 0xf316: return a.emit(0x4e816820); // TRN2
+    case 0x6670: case 0xf270: case 0xf370: case 0x00c6: case 0x66c6: return shuffle(a,d,half);
     case 0x6671: case 0x6672: case 0x6673: return shift(a,d);
     case 0x0010: case 0x0011: case 0x6610: case 0x6611: case 0x0013: case 0x6613:
     case 0x0028: case 0x0029: case 0x6628: case 0x6629: case 0x002b: case 0x662b:
@@ -249,12 +317,14 @@ void operation(Code& a, const Decoded& d) {
 } // namespace
 
 bool neon_supported(const Decoded& d) {
-    if (binary_word(d) || broadcast(d) || lane_transfer(d)) return true;
+    if (binary_word(d) || broadcast(d) || lane_transfer(d) || element_bytes(d)) return true;
     if (d.simd_map == 3) return d.variant == 0x660f;
-    if (d.simd_map == 2) return d.variant == 0x6600;
+    if (d.simd_map == 2) return d.variant == 0x6600 || d.variant == 0x6617;
     if (d.simd_map != 1) return false;
     switch (d.variant) {
     case 0x0077: return d.vex;
+    case 0x00ae: case 0xf312: case 0xf316: case 0xf270: case 0xf370:
+    case 0x00c6: case 0x66c6: return true;
     case 0x0010: case 0x0011: case 0x6610: case 0x6611:
     case 0x0028: case 0x0029: case 0x6628: case 0x6629: case 0x002b: case 0x662b:
     case 0x666f: case 0x667f: case 0xf36f: case 0xf37f: case 0x66e7: case 0xf2f0:
@@ -270,6 +340,7 @@ bool neon_supported(const Decoded& d) {
 
 unsigned vector_access(const Decoded& d, const Operand& m) {
     const auto bytes = m.width / 8;
+    if (d.simd_map == 1 && d.variant == 0xae && d.cc == 2) return bytes | load_mxcsr;
     bool aligned = !d.vex;
     if (d.simd_map == 1) {
         switch (d.variant) {
@@ -294,6 +365,11 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
             throw CpuFault(0xc0000005, rip, "x64 misaligned SIMD operand");
         if (access & store_access) frame->memory->write(address, frame->vector_scratch, n);
         else frame->memory->read(address, frame->vector_scratch, n);
+        if (access & load_mxcsr) {
+            U value;
+            std::memcpy(&value,frame->vector_scratch,sizeof(value));
+            if (value > 0xffff) throw CpuFault(0xc0000005,rip,"x64 reserved MXCSR bits");
+        }
     } catch (...) {
         *frame->error = std::current_exception();
         frame->failed = 1;
@@ -301,6 +377,17 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
 }
 
 void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
+    if (d.simd_map == 1 && d.variant == 0xae) {
+        if (d.cc == 2) {
+            a.mem(0xb9400000,9,frame,scratch,4);
+            a.mem(0xb9000000,9,cpu,offsetof(Cpu,mxcsr),4);
+        } else {
+            a.mem(0xb9400000,9,cpu,offsetof(Cpu,mxcsr),4);
+            a.mem(0xb9000000,9,frame,scratch,4);
+        }
+        return;
+    }
+    if (d.simd_map == 2 && d.variant == 0x6617) return packed_test(a,d,cpu,frame);
     if (broadcast(d) || lane_transfer(d)) return transfer(a,d,cpu,frame);
     if (d.simd_map == 1 && d.variant == 0x77) {
         a.emit(0x6f00e400); // MOVI v0.2D,#0
@@ -331,7 +418,7 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
             else floating_mask(a,d.variant == 0x6650,half);
             continue;
         }
-        operation(a,d);
+        operation(a,d,half);
         if (dst.kind == Kind::Xmm) store_vector(a,0,cpu,vector_at(dst.reg,half));
         else if (dst.kind == Kind::Reg) {
             a.emit(dst.width == 64 ? 0x9e660009 : 0x1e260009); // FMOV x9,d0 or w9,s0

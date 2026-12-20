@@ -306,6 +306,16 @@ private:
         simd(byte());
     }
 
+    void mxcsr() {
+        const auto m = modrm(32);
+        if (!d_.vex && m.rm.kind == Kind::Reg && m.group >= 5) return set(Op::Fence);
+        if (m.rm.kind != Kind::Mem || (m.group != 2 && m.group != 3)) fail();
+        d_.variant = 0xae;
+        d_.cc = m.group;
+        if (m.group == 2) set(Op::Simd,{},m.rm);
+        else set(Op::Simd,m.rm);
+    }
+
     void simd(Byte b) {
         const auto map = d_.simd_map;
         const Byte prefix = d_.rep ? d_.rep : short_ ? 0x66 : 0;
@@ -370,6 +380,9 @@ private:
                 else rm_bits = vl / 2;
                 break;
             case 0x5b: if (twice) fail(); break;
+            case 0xae:
+                if (!d_.vex || prefix || d_.vvvv || vl != 128) fail("invalid VEX MXCSR");
+                return mxcsr();
             case 0x6e: case 0x7e:
                 if (b == 0x7e && single) { rm_bits = 64; break; }
                 if (!packed) fail();
@@ -506,18 +519,7 @@ private:
             const auto m = modrm(w);
             return set(b & 8 ? Op::Shrd : Op::Shld, m.rm, m.reg, b & 1 ? reg(Rcx, 8) : imm(8));
         }
-        case 0xae: {
-            const auto m = modrm(w);
-            if (m.rm.kind == Kind::Reg && m.group >= 5) return set(Op::Fence);
-            if (m.rm.kind == Kind::Mem && (m.group == 2 || m.group == 3)) {
-                auto o = m.rm;
-                o.width = 32;
-                d_.variant = 0xae;
-                d_.cc = m.group;
-                return m.group == 2 ? set(Op::Simd, {}, o) : set(Op::Simd, o);
-            }
-            fail();
-        }
+        case 0xae: return mxcsr();
         case 0xaf: return binary(Op::Imul, w, true);
         case 0xb0: case 0xb1: return binary(Op::Cmpxchg, even_byte(b));
         case 0xb6: case 0xb7: case 0xbe: case 0xbf: {

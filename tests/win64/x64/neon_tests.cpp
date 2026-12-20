@@ -131,6 +131,72 @@ void lanes(Pair& pair) {
     check(cpu.xmm[3][0] == 0xc7 && cpu.ymm_hi[3][15] == 0xc7, "VBROADCASTI128");
 }
 
+void shuffle_and_test(Pair& pair) {
+    Cpu cpu;
+    const unsigned indexes[]{1,2,3,4};
+    std::memcpy(cpu.xmm[0],indexes,16);
+    const Bytes shuffle{0x0f,0xc6,0xc0,0x93}; // shufps xmm0,xmm0,0x93
+    pair.install(shuffle);
+    pair.compare(cpu,shuffle);
+    const unsigned expected[]{4,1,2,3};
+    check(!std::memcmp(cpu.xmm[0],expected,16), "SHUFPS immediate order");
+    const Bytes insert{0xc4,0xc3,0x79,0x22,0xc2,1}; // vpinsrd xmm0,xmm0,r10d,1
+    pair.install(insert);
+    cpu.gpr[R10] = 0xff0123456789abcd;
+    pair.compare(cpu,insert);
+    const unsigned inserted[]{4,0x6789abcd,2,3};
+    check(!std::memcmp(cpu.xmm[0],inserted,16), "VPINSRD extended source register");
+    const Bytes extract{0x66,0x0f,0x3a,0x14,0xc1,4}; // pextrb ecx,xmm0,4
+    pair.install(extract);
+    cpu.gpr[Rcx] = UINT64_MAX;
+    pair.compare(cpu,extract);
+    check(cpu.gpr[Rcx] == 0xcd, "PEXTRB must zero-extend");
+
+    const Bytes test{0xc4,0xe2,0x7d,0x17,0xca}; // vptest ymm1,ymm2
+    pair.install(test);
+    cpu.rflags = 0xcd7;
+    pair.compare(cpu,test);
+    check(cpu.rflags == 0x443, "VPTEST both operands zero");
+    cpu.ymm_hi[2][15] = 0x80;
+    pair.compare(cpu,test);
+    check(cpu.rflags == 0x442, "VPTEST high-half disjoint bits");
+    cpu.ymm_hi[1][15] = 0x80;
+    pair.compare(cpu,test);
+    check(cpu.rflags == 0x403, "VPTEST second operand subset");
+    cpu.xmm[2][3] = 1;
+    pair.compare(cpu,test);
+    check(cpu.rflags == 0x402, "VPTEST mixed low and high halves");
+}
+
+void mxcsr(Pair& pair) {
+    Cpu cpu;
+    const Va edge = data + page_size - 4;
+    cpu.gpr[Rcx] = edge;
+    cpu.mxcsr = 0xffc1;
+    for (const Bytes& bytes : {Bytes{0x0f,0xae,0x19},Bytes{0xc5,0xf8,0xae,0x19}}) {
+        pair.install(bytes);
+        pair.compare(cpu,bytes);
+        check(pair.translated.read<unsigned>(edge) == 0xffc1, "STMXCSR page edge");
+    }
+    for (const Bytes& bytes : {Bytes{0x0f,0xae,0x11},Bytes{0xc5,0xf8,0xae,0x11}}) {
+        cpu.mxcsr = 0x1f80;
+        pair.install(bytes);
+        pair.compare(cpu,bytes);
+        check(cpu.mxcsr == 0xffc1, "LDMXCSR must preserve all legal bits");
+    }
+    pair.translated.write<unsigned>(edge,0x10000);
+    pair.install({0x83,0xc3,1,0x0f,0xae,0x11,0x31,0xc0});
+    cpu.rip = code;
+    cpu.gpr[Rbx] = 0x7fffffff;
+    const auto retired = pair.jit.counters().jit_instructions;
+    bool caught = false;
+    try { pair.jit.step(cpu,3); }
+    catch (const CpuFault& e) { caught = e.code == 0xc0000005 && e.address == code + 3; }
+    check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+          cpu.mxcsr == 0xffc1 && pair.jit.counters().jit_instructions == retired + 1,
+          "LDMXCSR reserved bits must fault before touching guest FP state");
+}
+
 void differential(Pair& pair) {
     std::mt19937_64 random(0x5eed'2026u);
     std::vector<Bytes> forms{
@@ -171,6 +237,26 @@ void differential(Pair& pair) {
         for (std::uint8_t op : {0x18,0x38}) forms.push_back({0xc4,0xe3,0x75,op,0xd2,index});
         for (std::uint8_t op : {0x19,0x39}) forms.push_back({0xc4,0xe3,0x7d,op,0xd2,index});
     }
+    for (std::uint8_t index : {0,1,2,7,8,15,0x93,255}) {
+        forms.push_back({0x0f,0xc6,0xd1,index});
+        forms.push_back({0x66,0x0f,0xc6,0xd1,index});
+        forms.push_back({0xc5,0xf4,0xc6,0xc2,index});
+        forms.push_back({0xc5,0xf5,0xc6,0xc2,index});
+        forms.push_back({0xf2,0x0f,0x70,0xc8,index});
+        forms.push_back({0xf3,0x0f,0x70,0xc8,index});
+        forms.push_back({0x66,0x0f,0xc4,0xca,index});
+        forms.push_back({0x66,0x0f,0xc5,0xca,index});
+        for (std::uint8_t op : {0x14,0x15,0x16,0x17,0x20,0x22}) {
+            forms.push_back({0x66,0x0f,0x3a,op,0xd1,index});
+            forms.push_back({0xc4,0xc3,0xf9,op,0xd8,index});
+        }
+    }
+    forms.push_back({0x66,0x0f,0x38,0x17,0xc8});
+    forms.push_back({0xc4,0xe2,0x7d,0x17,0xca});
+    forms.push_back({0xf3,0x0f,0x12,0xc1});
+    forms.push_back({0xf3,0x0f,0x16,0xc1});
+    forms.push_back({0xc5,0xfe,0x12,0xc1});
+    forms.push_back({0xc5,0xfe,0x16,0xc1});
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
         pair.install(bytes);
@@ -235,6 +321,8 @@ int main() try {
     Pair pair;
     known_answers(pair);
     lanes(pair);
+    shuffle_and_test(pair);
+    mxcsr(pair);
     differential(pair);
     memory(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON JIT");
