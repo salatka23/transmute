@@ -43,6 +43,7 @@ EXPECTED = {
     "seh": b"SEH filter/finally/handler=123 VEH=1 AV=write guard=once\n",
     "file_io": b"file bytes=200004 offset=123456 Unicode OK\n",
     "release_thread": b"worker released DLL, status and detach sequence OK\n",
+    "system_exports": b"system module exports and ordinals OK\n",
     "modules": b"DLL 108/73; callbacks 2; Win64 OK\n",
 }
 

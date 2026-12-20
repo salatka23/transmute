@@ -76,6 +76,7 @@ private:
     };
     struct Service {
         std::string library, name;
+        bool unavailable{};
     };
 
     Launch options_;
@@ -161,7 +162,8 @@ private:
     static bool shell_supports(std::string_view name);
     std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);
-    Va register_service(std::string_view library, std::string_view name);
+    static bool system_export(std::string_view library, std::string_view name);
+    Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);
 };

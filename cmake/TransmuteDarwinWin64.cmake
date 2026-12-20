@@ -55,6 +55,7 @@ add_custom_command(OUTPUT "${unicode_pages}"
 set_source_files_properties(src/win64/runtime/text.cpp PROPERTIES
     OBJECT_DEPENDS "${unicode_pages}" INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/generated")
 add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
+    src/win64/runtime/system_exports.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
     src/win64/runtime/text.cpp src/win64/runtime/automation.cpp
     src/win64/runtime/system_services.cpp src/win64/runtime/message.cpp src/win64/runtime/random.cpp

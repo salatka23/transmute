@@ -228,24 +228,27 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     }
     if (name.empty()) name = SystemServices::ordinal(mod.name,ordinal);
     if (name.empty()) name = "#" + std::to_string(ordinal);
-    if (mod.name == "msvcrt.dll" || mod.name == "ucrtbase.dll") {
+    if (mod.name == "msvcrt.dll") {
         if (const auto data = crt_data(name)) return data;
     }
-    if (!binding && !supports(name)) return 0;
+    // A cached static import can be an unsupported-service trap. Never
+    // publish that slot as an export to a dynamic caller.
+    const bool available = system_export(mod.name,name);
+    if (!binding && !available) return 0;
     if (auto existing = mod.symbols.find(name); existing != mod.symbols.end()) return existing->second;
     // The guest can only reach a named native service through a registered
     // slot. Unimplemented static imports fail at first use with the full name.
-    const Va address = register_service(mod.name,name);
+    const Va address = register_service(mod.name,name,!available);
     mod.symbols.emplace(name,address);
     return address;
 }
 
-Va Runtime::register_service(std::string_view library, std::string_view name) {
+Va Runtime::register_service(std::string_view library, std::string_view name, bool unavailable) {
     std::lock_guard lock(modules_mutex_);
     if (services_.size() >= (return_pc-service_base)/16)
         throw std::runtime_error("Win64 service table exhausted");
     const Va address = service_base + 16 * services_.size();
-    services_.emplace(address,Service{std::string(library),std::string(name)});
+    services_.emplace(address,Service{std::string(library),std::string(name),unavailable});
     return address;
 }
 

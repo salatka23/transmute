@@ -1,0 +1,109 @@
+#include "win64/runtime/runtime.hpp"
+#include "win64/gui/theme.hpp"
+
+#include <algorithm>
+
+namespace transmute::win64 {
+namespace {
+
+using Name = std::string_view;
+
+template<std::size_t N>
+bool contains(const Name (&table)[N], Name name) {
+    return std::ranges::find(table,name) != std::end(table);
+}
+
+// Several GUI DLLs share a single handle table. Ownership of an exported
+// name is independent of which implementation eventually handles the call.
+Name gui_module(Name name) {
+    constexpr Name gdi[]{
+        "GetDeviceCaps","CreateRectRgn","CreateRectRgnIndirect","CombineRgn","GetRgnBox","OffsetRgn",
+        "PtInRegion","RectInRegion","GetClipRgn","SelectClipRgn","ExtSelectClipRgn","GetClipBox",
+        "PtVisible","RectVisible","IntersectClipRect","ExcludeClipRect","EnumFontFamiliesExW",
+        "CreateFontW","CreateFontA","CreateFontIndirectW","CreateFontIndirectA","GetStockObject",
+        "SetTextAlign","GetTextAlign","MoveToEx","GetCurrentPositionEx","SetROP2","GetROP2",
+        "CreateCompatibleDC","DeleteDC","SetStretchBltMode","SelectObject","SaveDC","RestoreDC",
+        "GetTextMetricsA","GetTextMetricsW","GetTextExtentPointW","GetTextExtentPointA",
+        "GetTextExtentPoint32A","GetTextExtentPoint32W","GetTextExtentExPointW","GetTextExtentExPointA",
+        "CreatePen","GetObjectW","GetObjectA","CreateSolidBrush","DeleteObject","GetPixel","SetPixel",
+        "SetTextColor","SetBkMode","SetBkColor","TextOutW","TextOutA","ExtTextOutW","ExtTextOutA",
+        "CreateCompatibleBitmap","CreateBitmap","CreateDIBSection","GetDIBits","SetDIBits",
+        "GdiAlphaBlend","BitBlt","StretchBlt","PatBlt","StretchDIBits","GdiFlush"
+    };
+    constexpr Name controls[]{
+        "InitCommonControls","InitCommonControlsEx","TaskDialog","TaskDialogIndirect",
+        "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc",
+        "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent"
+    };
+    if (contains(gdi,name)) return "gdi32.dll";
+    if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";
+    if (name.starts_with("Imm")) return "imm32.dll";
+    if (name.starts_with("Dwm")) return "dwmapi.dll";
+    if ((theme::supports(name) && name != "SetLayeredWindowAttributes") ||
+        name == "IsThemeActive" || name == "IsAppThemed") return "uxtheme.dll";
+    if (name == "AlphaBlend") return "msimg32.dll";
+    return "user32.dll";
+}
+
+} // namespace
+
+bool Runtime::system_export(Name library, Name name) {
+    const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
+    const bool crt = library == "msvcrt.dll" || library == "ucrtbase.dll";
+    const bool nt = library == "ntdll.dll";
+    constexpr Name strings[]{
+        "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"
+    };
+    constexpr Name startup[]{
+        "__set_app_type","__setusermatherr","_initterm","_initterm_e","__getmainargs","__wgetmainargs",
+        "_onexit","atexit","_cexit","_c_exit","_isatty","_get_osfhandle","exit","_exit","_endthreadex",
+        "printf","puts"
+    };
+    if (contains(strings,name) || name == "__C_specific_handler") return crt || nt;
+    if (contains(startup,name)) return crt;
+    // The remaining classifications can use prefixes only after checking
+    // the complete spelling against the implemented APIs.
+    if (!supports(name)) return false;
+    if (Gui::supports(name)) return library == gui_module(name);
+    if (Clipboard::supports(name) || name.starts_with("LoadString") || name.starts_with("Char") ||
+        name.starts_with("wsprintf") || name.starts_with("wvsprintf")) return library == "user32.dll";
+    if (name.starts_with("lstrlen")) return kernel;
+    if (Streams::supports(name) || name.starts_with('_') || name == "malloc" || name == "calloc" ||
+        name == "realloc" || name == "free") return crt;
+    if (name == "RtlGenRandom" || name == "SystemFunction036" || name.starts_with("Crypt") ||
+        name.starts_with("Event") || Registry::supports(name) || name == "OpenProcessToken" ||
+        name == "GetTokenInformation" || name.starts_with("LookupPrivilegeValue") ||
+        name == "AdjustTokenPrivileges" || name.find("Sid") != name.npos || name == "CheckTokenMembership" ||
+        name.starts_with("GetFileSecurity") || name.starts_with("SetFileSecurity"))
+        return library == "advapi32.dll";
+    if (name.starts_with("Nt")) return nt;
+    if (name.starts_with("Rtl")) {
+        constexpr Name aliases[]{
+            "RtlPcToFileHeader","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
+            "RtlUnwind","RtlUnwindEx","RtlRestoreContext","RtlAddFunctionTable","RtlDeleteFunctionTable"
+        };
+        return nt || (kernel && contains(aliases,name));
+    }
+    if (name == "ImageNtHeader") return library == "dbghelp.dll";
+    if (name.starts_with("GetProcessImageFileName")) return library == "psapi.dll";
+    if (name.starts_with("BCrypt")) return library == "bcrypt.dll";
+    if (name.starts_with("WSA") || name == "socket" || name == "htons" || name == "htonl" ||
+        name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
+    if (name == "GetAdaptersAddresses") return library == "iphlpapi.dll";
+    if (name.starts_with("GetUserProfileDirectory")) return library == "userenv.dll";
+    if (name == "WinVerifyTrust") return library == "wintrust.dll";
+    if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";
+    if (name == "timeGetTime") return library == "winmm.dll";
+    if (VersionApi::supports(name)) return library == "version.dll";
+    if (name.starts_with("Path") || name.starts_with("Color") || name.starts_with("Assoc"))
+        return library == "shlwapi.dll";
+    if (name.starts_with("SHGetFolderPath") || name == "CommandLineToArgvW") return library == "shell32.dll";
+    if (Com::supports(name) || name == "PropVariantClear") return library == "ole32.dll";
+    if (Automation::supports(name)) return library == "oleaut32.dll";
+    if (DirectWrite::supports(name)) return library == "dwrite.dll";
+    if (Direct2D::supports(name)) return library == "d2d1.dll";
+    if (Graphics::supports(name)) return library == "d3d11.dll";
+    return kernel;
+}
+
+} // namespace transmute::win64

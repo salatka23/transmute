@@ -150,6 +150,7 @@ bool Runtime::supports(std::string_view name) {
         "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
         "GetProcAddress","FreeLibrary","FreeLibraryAndExitThread","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
+        "RtlAddVectoredExceptionHandler","RtlRemoveVectoredExceptionHandler",
         "RaiseException","RtlRaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
         "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
         "SetUnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
@@ -205,6 +206,8 @@ void Runtime::dispatch(GuestThread& t) {
     if (options_.trace) std::fprintf(stderr, "%s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
         service.library.c_str(),name.c_str(),t.argument(0),t.argument(1),t.argument(2),t.argument(3),
         memory_.read<Va>(t.cpu.gpr[Rsp]));
+    if (service.unavailable)
+        throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
     Call call(t);
     if (name == "RtlUnwind" || name == "RtlUnwindEx" || name == "RtlRestoreContext")
         transfer_context(name,call,t);

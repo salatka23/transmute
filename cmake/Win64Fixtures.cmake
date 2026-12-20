@@ -100,6 +100,13 @@ win64_fixture(late64 DLL ENTRY DllMain HEADERS "${api_header}")
 win64_fixture(modules LIBS "${kernel_lib}" "${guest_dir}/math64.lib" HEADERS "${api_header}")
 add_dependencies(win64_fixture_modules win64_fixture_late64)
 win64_integration(m2_modules modules)
+win64_import_library(bad_import)
+win64_fixture(system_exports HEADERS "${api_header}" LIBS "${kernel_lib}" "${guest_dir}/bad_import.lib")
+win64_integration(m2_system_exports system_exports)
+add_test(NAME win64_m2_wrong_dll
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/win64/loader/wrong_dll.py"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}/system_exports.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m2_wrong_dll PROPERTIES TIMEOUT 40)
 
 win64_fixture(release_worker DLL ENTRY DllMain HEADERS "${api_header}")
 win64_fixture(release_thread HEADERS "${api_header}" LIBS "${kernel_lib}")

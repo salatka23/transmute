@@ -70,7 +70,8 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
         [this](Va va) {
             std::lock_guard lock(modules_mutex_);
             auto service = services_.find(va);
-            return service != services_.end() && service->second.name == "__C_specific_handler";
+            return service != services_.end() && !service->second.unavailable &&
+                   service->second.name == "__C_specific_handler";
         },
         [&t](Va va, std::span<const Va> args) { return t.call(va,args); }
     };
