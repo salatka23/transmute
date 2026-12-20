@@ -282,6 +282,183 @@ void control_faults(Pair& p) {
     }
 }
 
+// Intel SDM Vol. 1 §5.1.16 and Vol. 2 flags tables. Expected fields
+// come from individual bits, independently of native CLZ/RBIT and shifts.
+void count_bits(Pair& p) {
+    for (unsigned width : {16,32,64}) for (std::uint8_t op : {0xb8,0xbc,0xbd}) {
+        Bytes bytes{0xf3};
+        if (width == 16) bytes.push_back(0x66);
+        bytes.insert(bytes.end(),{std::uint8_t(width == 64 ? 0x49 : 0x41),0x0f,op,0xc2});
+        p.install(bytes);
+        for (unsigned i = 0; i < (width == 16 ? 65536u : 1024u); ++i) {
+            const Va source = width == 16 ? 0xfedcba9876540000ULL | i :
+                i < width ? Va{1} << i : i == width ? 0 : i*0x9e3779b97f4a7c15ULL;
+            unsigned pop = 0, leading = width, trailing = width;
+            for (unsigned j = 0; j < width; ++j) if ((source >> j) & 1) {
+                if (!pop) trailing = j;
+                leading = width-1-j;
+                ++pop;
+            }
+            const auto result = op == 0xb8 ? pop : op == 0xbc ? trailing : leading;
+            const Va flags = op == 0xb8 ? (pop ? 0 : 64) : (pop ? 0 : 1) | (result ? 0 : 64);
+            Cpu cpu;
+            cpu.gpr[Rax] = UINT64_MAX;
+            cpu.gpr[R10] = source;
+            cpu.rflags = 0x8d7;
+            check(!p.compare(cpu).code && cpu.gpr[Rax] == ((width == 16 ? ~Va{65535} : 0) | result) &&
+                  (cpu.rflags & (op == 0xb8 ? 0x8d5 : 65)) == flags, "POPCNT/TZCNT/LZCNT value or flags");
+        }
+    }
+}
+
+void bit_fields(Pair& p, unsigned width) {
+    using Byte = std::uint8_t;
+    const Byte w = width == 64 ? 0x80 : 0;
+    const Va mask = UINT64_MAX >> (64-width), sign = Va{1} << (width-1);
+    constexpr Va pattern = 0x8f0d143912decba5;
+    Cpu cpu;
+    const auto run = [&](Va src, Va arg, Va value, Va flags, Va defined) {
+        cpu.gpr[R10] = src;
+        cpu.gpr[R11] = arg;
+        cpu.gpr[Rax] = UINT64_MAX;
+        cpu.rflags = 0x8d7;
+        check(!p.compare(cpu).code && cpu.gpr[Rax] == value && (cpu.rflags & defined) == flags,
+              "BMI field selection, shift or flags");
+    };
+    p.install({0xc4,0xc2,Byte(w|0x20),0xf7,0xc2}); // BEXTR
+    for (unsigned start = 0; start < 256; ++start) {
+        Va expected = 0;
+        for (unsigned n = 0; n < 256; ++n) {
+            run(pattern,n << 8 | start,expected,expected ? 0 : 64,0x841);
+            if (start+n < width) expected |= ((pattern >> (start+n)) & 1) << n;
+        }
+    }
+    for (Byte operation : {0,1,2,3}) {
+        p.install({0xc4,0xc2,Byte(w|0x20|operation),Byte(operation ? 0xf7 : 0xf5),0xc2});
+        for (unsigned k = 0; k < 512; ++k) {
+            const auto amount = k % width;
+            Va expected = 0;
+            for (unsigned j = 0; j < width; ++j) {
+                const auto bit = operation == 1 ? j-amount : operation ? j+amount : j;
+                const bool on = bit < width ? (pattern >> bit) & 1 : operation == 2 && (pattern & sign);
+                if (on && (operation || j < (k & 255))) expected |= Va{1} << j;
+            }
+            const Va flags = ((k & 255) >= width) | (expected ? 0 : 64) | (expected & sign ? 128 : 0);
+            run(pattern,k,expected,operation ? 0x8d5 : flags,operation ? 0x8d5 : 0x8c1);
+        }
+    }
+    for (Byte suffix : {0xca,0xd2,0xda}) {
+        p.install({0xc4,0xc2,Byte(w|0x78),0xf3,suffix}); // BLSR, BLSMSK, BLSI
+        for (unsigned i = 0; i <= width; ++i) {
+            const Va bit = i == width ? 0 : Va{1} << i;
+            const Va src = bit ? (pattern & mask & -bit) | bit : 0;
+            const Va result = suffix == 0xca ? src-bit : suffix == 0xda ? bit : (2*bit-1) & mask;
+            const Va carry = suffix == 0xda ? src != 0 : src == 0;
+            run(src,0,result,carry | (result ? 0 : 64) | (result & sign ? 128 : 0),0x8c1);
+        }
+    }
+    p.install({0xc4,0xc2,Byte(w|0x20),0xf2,0xc2}); // ANDN
+    for (unsigned i = 0; i <= width; ++i) {
+        const Va omit = i == width ? mask : (Va{1} << i)-1;
+        const Va result = mask-omit;
+        run(UINT64_MAX,omit,result,result ? 128 : 64,0x8c1);
+    }
+    for (Byte imm = 0; ; ++imm) {
+        p.install({0xc4,0xc3,Byte(w|0x7b),0xf0,0xc2,imm}); // RORX
+        Va expected = 0;
+        for (unsigned j = 0; j < width; ++j) expected |= ((pattern >> ((j+imm)%width)) & 1) << j;
+        run(pattern,0,expected,0x8d5,0x8d5);
+        if (imm == 255) break;
+    }
+}
+
+void wide_arithmetic(Pair& p, unsigned width) {
+    using Byte = std::uint8_t;
+    std::mt19937_64 random(0xb1700 + width);
+    const Byte w = width == 64 ? 0x80 : 0;
+    const Va mask = UINT64_MAX >> (64-width);
+    for (Byte operation : {0x22,0x23}) {
+        p.install({0xc4,0xc2,Byte(w|operation),0xf5,0xc2}); // PEXT, PDEP
+        for (unsigned i = 0; i < 2048; ++i) {
+            Cpu cpu;
+            cpu.rflags = 0x8d7;
+            cpu.gpr[R10] = i == 0 ? 0 : i == 1 ? mask : random();
+            cpu.gpr[R11] = random();
+            Va expected = 0, rank = 1;
+            for (Va selected = cpu.gpr[R10] & mask; selected; selected &= selected-1) {
+                const Va bit = selected & -selected;
+                if (operation == 0x22) {
+                    if (cpu.gpr[R11] & bit) expected |= rank;
+                } else if (cpu.gpr[R11] & rank) expected |= bit;
+                rank <<= 1;
+            }
+            check(!p.compare(cpu).code && cpu.gpr[Rax] == expected && cpu.rflags == 0x8d7,
+                  "PEXT/PDEP mask rank or clobbered flags");
+        }
+    }
+    p.install({0xc4,0xc2,Byte(w|0x63),0xf6,0xc2}); // MULX
+    for (unsigned i = 0; i < 2048; ++i) {
+        Cpu cpu;
+        cpu.rflags = 0x8d7;
+        cpu.gpr[R10] = i == 0 ? 0 : i == 1 ? UINT64_MAX : random();
+        cpu.gpr[Rdx] = i == 1 ? UINT64_MAX : random();
+        const Va a = cpu.gpr[R10] & mask, b = cpu.gpr[Rdx] & mask;
+        // Form the product by summing shifted copies into two limbs.
+        Va low = 0, high = 0;
+        for (unsigned j = 0; j < width; ++j) if ((a >> j) & 1) {
+            const auto before = low;
+            low = (low + (b << j)) & mask;
+            high += (j ? b >> (width-j) : 0) + (low < before);
+        }
+        check(!p.compare(cpu).code && cpu.gpr[Rax] == high && cpu.gpr[Rbx] == low && cpu.rflags == 0x8d7,
+              "MULX paired product or flags");
+    }
+    for (Byte prefix : {0x66,0xf3}) {
+        p.install({prefix,Byte(w ? 0x49 : 0x41),0x0f,0x38,0xf6,0xc2});
+        const Va chain = prefix == 0x66 ? 1 : 0x800;
+        for (unsigned i = 0; i < 2048; ++i) {
+            Cpu cpu;
+            const Va flags = cpu.rflags = 2 | (random() & 0x8d5);
+            const Va a = cpu.gpr[Rax] = random() & mask;
+            const Va b = cpu.gpr[R10] = i & 1 ? mask-a : random() & mask;
+            const Va carry = bool(flags & chain);
+            const Va result = (a+b+carry) & mask;
+            const bool overflow = b > mask-a || (carry && b == mask-a);
+            check(!p.compare(cpu).code && cpu.gpr[Rax] == result &&
+                  cpu.rflags == ((flags & ~chain) | (overflow ? chain : 0)), "ADX independent carry chains");
+        }
+    }
+}
+
+void count_profile(Pair& p) {
+    // Intel SDM Vol. 1 §5.1.16.1. F3 0F BC executes as BSF on a CPU
+    // without BMI1. Its zero-input ZF distinguishes that from TZCNT.
+    Cpu cpu;
+    p.install({0x0f,0xa2});
+    cpu.gpr[Rax] = 7;
+    p.compare(cpu);
+    const bool bmi1 = cpu.gpr[Rbx] & 8;
+    p.install({0xf3,0x0f,0xbc,0xc1});
+    cpu.gpr[Rcx] = 0;
+    p.compare(cpu);
+    check(bmi1 ? cpu.gpr[Rax] == 32 && (cpu.rflags & 65) == 1 : (cpu.rflags & 64) != 0,
+          "CPUID.BMI1 disagrees with F3 0F BC zero-input behavior");
+}
+
+void bit_matrix(Pair& p) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto before = p.jit.counters().jit_instructions;
+    count_profile(p);
+    count_bits(p);
+    for (unsigned width : {32,64}) {
+        bit_fields(p,width);
+        wide_arithmetic(p,width);
+    }
+    const auto elapsed = std::chrono::steady_clock::now()-start;
+    std::printf("bit_matrix_jit=%llu fallback=%llu time_ms=%.3f\n",p.jit.counters().jit_instructions-before,
+        p.jit.counters().fallback,std::chrono::duration<double,std::milli>(elapsed).count());
+}
+
 void bitops(Pair& p) {
     // All byte streams are from freestanding LLVM MC x86-64 assembly.
     Cpu cpu;
@@ -614,6 +791,7 @@ int main() try {
     strings(pair);
     faults(pair);
     compare_restarts(pair);
+    bit_matrix(pair);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"integer JIT: %s\n",e.what());

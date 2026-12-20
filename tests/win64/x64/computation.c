@@ -1,5 +1,5 @@
 // Adapted from tests/fx/corpus/src/{fp_math,neon}.c. A freestanding guest
-// deliberately issues FMA3, independent of the conservative CPUID profile.
+// checks CPU feature bits before dispatching to specialized math instructions.
 int _fltused;
 typedef float f32x8 __attribute__((vector_size(32)));
 typedef float f32x4 __attribute__((vector_size(16)));
@@ -116,6 +116,20 @@ static unsigned half_roundtrip(void) {
     return 0;
 }
 
+static unsigned bit_operations(void) {
+    unsigned eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+    if ((ebx & 0x80108u) != 0x80108u) return 1; // BMI1, BMI2, ADX
+    static const unsigned source = 0x20404000;
+    unsigned result;
+    __asm__ volatile("movbel %1, %%eax; tzcntl %%eax, %%ecx; blsil %%eax, %%edx;"
+                     "pextl %%eax, %%eax, %%r8d; xorl %%r9d, %%r9d;"
+                     "adcxl %%ecx, %%edx; adoxl %%r8d, %%edx"
+                     : "=d"(result) : "m"(source) : "eax","ecx","r8","r9","cc");
+    // 0x00404020 has three bits set. The lowest is at position five.
+    return result != 32 + 5 + 7;
+}
+
 unsigned entry(void) {
     // V8 and other AMD64 programs require the XMM baseline before
     // dispatching to any specialized math implementation.
@@ -130,6 +144,7 @@ unsigned entry(void) {
     if ((ecx & 0x1c000000u) != 0x1c000000u || avx_state()) return 14;
     if (avx2()) return 15;
     if (!(ecx & (1u << 29)) || half_roundtrip()) return 16;
+    if ((ecx & 0x401000u) != 0x401000u || bit_operations()) return 17; // FMA3, MOVBE
 
     // Run a four-element signed dot product in the physical MMX file.
     // EMMS must free all eight x87 slots for the following stack operation.
