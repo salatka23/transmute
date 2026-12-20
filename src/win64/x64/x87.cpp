@@ -151,9 +151,53 @@ Binary80 read_operand(Arithmetic& env, const Memory& memory, Va at, unsigned bit
 // the fault in the environment. FWAIT or the next waiting x87 instruction
 // reports it. FLD is special: a denormal still reaches the stack.
 bool signal(X87State& f, unsigned flags, unsigned suppress = invalid | denormal) {
+    if (flags & invalid) flags &= invalid | stack_fault | c1;
+    else if (flags & ~f.control & denormal) flags = denormal;
     f.status |= flags;
     update_pending(f);
     return flags & ~f.control & suppress;
+}
+
+template<Action op>
+void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned controls) {
+    using enum Action;
+    const auto i = top(f), other = (i+controls) & 7;
+    const auto bits = (controls >> 12) & 255;
+    const auto opcode = (controls >> 8) & 7;
+    Arithmetic env(f.control);
+    Binary80 rhs{};
+    if (bits) rhs = read_operand(env,memory,at,bits,opcode == 2 || opcode == 6);
+    else if constexpr (op != TestZero) rhs = f.regs[other];
+    const bool empty = tag(f,i) == 3 || (!bits && op != TestZero && tag(f,other) == 3);
+    if (empty) env.flags = invalid | stack_fault;
+    if constexpr (op == ConditionalMove) {
+        constexpr unsigned masks[]{1,0x40,0x41,4};
+        const bool test = rflags & masks[(controls >> 3) & 3];
+        if (signal(f,env.flags)) return;
+        if (empty) set_reg(f,i,indefinite);
+        else if (test != (opcode == 3)) set_reg(f,i,rhs);
+    } else if constexpr (op >= Compare && op <= TestZero) {
+        constexpr bool quiet = op == CompareQuiet || op == CompareQuietPop || op == CompareQuietPopTwice ||
+                               op == CompareQuietFlags || op == CompareQuietFlagsPop;
+        const auto relation = empty ? 0x45 : env.compare(f.regs[i],rhs,quiet);
+        if (signal(f,env.flags)) return;
+        if constexpr (op >= CompareFlags && op <= CompareQuietFlagsPop)
+            rflags = (rflags & ~U64{0x8d5}) | relation;
+        else f.status = (f.status & ~(c0 | c2 | c3)) | (relation << 8);
+        if constexpr (op == ComparePopTwice || op == CompareQuietPopTwice) pop(f);
+        if constexpr (op == ComparePop || op == CompareQuietPop || op == ComparePopTwice ||
+                      op == CompareQuietPopTwice || op == CompareFlagsPop || op == CompareQuietFlagsPop) pop(f);
+    } else {
+        static_assert(op >= Add && op <= ReverseDivide);
+        constexpr auto operation = op == Add ? Math::Add : op == Multiply ? Math::Multiply :
+            op == Subtract || op == ReverseSubtract ? Math::Subtract : Math::Divide;
+        constexpr bool reverse = op == ReverseSubtract || op == ReverseDivide;
+        const auto lhs = f.regs[i];
+        const auto result = empty ? indefinite : env.binary(operation,reverse ? rhs : lhs,reverse ? lhs : rhs);
+        if (signal(f,env.flags,invalid | denormal | divide_by_zero)) return;
+        set_reg(f,bits || !opcode ? i : other,result);
+        if (!bits && opcode == 6) pop(f);
+    }
 }
 
 template<Action op>
@@ -198,8 +242,8 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
                 else result.sign_exponent ^= 0x8000;
             }
             set_reg(f,i,result);
-        } else if constexpr (op == Round) {
-            const auto result = env.round_integer(value);
+        } else if constexpr (op == Round || op == SquareRoot) {
+            const auto result = op == Round ? env.round_integer(value) : env.square_root(value);
             if (!signal(f,env.flags)) set_reg(f,i,result);
         } else {
             static_assert(op == StoreReal || op == PopReal || op == StoreInteger ||
@@ -249,7 +293,8 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
             if (controls >> 12) next.dp = at;
             if constexpr (op != Action::Noop) {
                 next.status &= ~c1;
-                stack<op>(next,memory,at,controls);
+                if constexpr (op >= Action::Add) compute<op>(next,cpu.rflags,memory,at,controls);
+                else stack<op>(next,memory,at,controls);
             }
             f = next;
         }

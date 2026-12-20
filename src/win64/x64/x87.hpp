@@ -13,7 +13,11 @@ enum class Action : std::uint16_t {
     Save, Restore, Wait, Noop,
     LoadReal, StoreReal, PopReal, LoadInteger, StoreInteger, PopInteger, TruncateInteger,
     LoadReg, StoreReg, PopReg, LoadConstant, Exchange, Free, IncTop, DecTop,
-    Abs, ChangeSign, Examine, Round, Count
+    Abs, ChangeSign, Examine, Round, SquareRoot,
+    Add, Multiply, Subtract, ReverseSubtract, Divide, ReverseDivide,
+    Compare, ComparePop, ComparePopTwice, CompareQuiet, CompareQuietPop, CompareQuietPopTwice,
+    CompareFlags, CompareFlagsPop, CompareQuietFlags, CompareQuietFlagsPop, TestZero, ConditionalMove,
+    Count
 };
 inline constexpr unsigned wide_pointer = 1u << 20;
 inline constexpr auto count = static_cast<unsigned>(Action::Count);

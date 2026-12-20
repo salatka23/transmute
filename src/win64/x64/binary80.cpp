@@ -172,4 +172,183 @@ U64 Arithmetic::store_real(Binary80 value, unsigned width) {
     return sign_bit | (U64(e) << fraction) | (magnitude & (leading-1));
 }
 
+namespace {
+
+struct Finite {
+    U64 sig;
+    int e;
+    bool minus;
+};
+
+bool is_nan(Binary80 value) { return exponent(value) == 0x7fff && value.significand != integer_bit; }
+bool signaling_nan(Binary80 value) { return is_nan(value) && !(value.significand & quiet); }
+bool is_infinite(Binary80 value) { return exponent(value) == 0x7fff && value.significand == integer_bit; }
+bool tiny_input(Binary80 value) { return !exponent(value) && value.significand; }
+
+Binary80 nan_result(Arithmetic& env, Binary80 x, Binary80 y) {
+    // x87 prioritizes a quiet operand, then the greater significand.
+    // The quiet bit already sorts every quiet payload after every sNaN.
+    if (signaling_nan(x) || signaling_nan(y)) env.flags |= invalid;
+    const bool take_x = is_nan(x) && (!is_nan(y) || x.significand > y.significand ||
+                        (x.significand == y.significand && !negative(x)));
+    auto out = take_x ? x : y;
+    out.significand |= quiet;
+    return out;
+}
+
+Finite unpack(Binary80 value) {
+    if (!value.significand) return {0,0,negative(value)};
+    const auto distance = std::countl_zero(value.significand);
+    return {value.significand << distance,std::max(1,exponent(value))-bias-distance,negative(value)};
+}
+
+unsigned leading_zeros(U128 x) {
+    const auto high = static_cast<U64>(x >> 64);
+    return high ? std::countl_zero(high) : 64 + std::countl_zero(static_cast<U64>(x));
+}
+
+// Normalize an unsigned significand whose nominal leading bit is bit 127,
+// then apply the x87 precision control. Even PC=24/53 retains the extended
+// exponent range. Unmasked range exceptions deliver a scaled stack result.
+Binary80 finish(Arithmetic& env, U128 value, int e, bool minus) {
+    if (!value) return make(0,0,minus);
+    const auto distance = leading_zeros(value);
+    value <<= distance;
+    e -= static_cast<int>(distance);
+    const auto pc = (env.control >> 8) & 3;
+    const unsigned precision = pc == 0 ? 24 : pc == 2 ? 53 : 64;
+    constexpr int min_e = 1-bias, max_e = bias;
+    const int initial_e = e;
+    auto rounded = round_right(value,128-precision,minus,env.rounding());
+    if (rounded.value == (U128{1} << precision)) {
+        rounded.value >>= 1;
+        ++e;
+    }
+    if (e > max_e) {
+        env.flags |= overflow;
+        if (!(env.control & overflow)) e -= 24576;
+        else {
+            const bool infinity = env.rounding() == 0 || env.rounding() == (minus ? 1u : 2u);
+            env.flags |= inexact | (infinity ? c1 : 0u);
+            return infinity ? make(integer_bit,0x7fff,minus) : make(UINT64_MAX << (64-precision),0x7ffe,minus);
+        }
+    }
+    if (e < min_e) {
+        if (!(env.control & underflow)) {
+            env.flags |= underflow;
+            e += 24576;
+        } else {
+            // Return to the unrounded significand, avoiding double rounding
+            // when the result crosses into the subnormal range.
+            rounded = round_right(value,128-precision+static_cast<unsigned>(min_e-initial_e),minus,env.rounding());
+            if (rounded.lost) env.flags |= underflow;
+            e = min_e;
+        }
+    }
+    env.flags |= rounded.status();
+    const auto result = static_cast<U64>(rounded.value) << (64-precision);
+    return make(result,result & integer_bit ? e+bias : 0,minus);
+}
+
+U128 shift_sticky(U128 value, unsigned distance) {
+    if (!distance) return value;
+    if (distance >= 128) return value != 0;
+    return (value >> distance) | ((value << (128-distance)) != 0);
+}
+
+Binary80 add(Arithmetic& env, Finite x, Finite y) {
+    if (!x.sig && !y.sig)
+        return make(0,0,x.minus == y.minus ? x.minus : env.rounding() == 1);
+    if (!x.sig || (y.sig && (x.e < y.e || (x.e == y.e && x.sig < y.sig)))) std::swap(x,y);
+    // Leave bit 127 available for a carry. Cancellation can lose many
+    // leading bits only when exponents are close, so sticky alignment is
+    // exact through every retained bit even after subtraction.
+    const U128 a = U128{x.sig} << 63;
+    const U128 b = y.sig ? shift_sticky(U128{y.sig} << 63,x.e-y.e) : 0;
+    const auto result = x.minus == y.minus ? a+b : a-b;
+    return finish(env,result,x.e+1,result ? x.minus : env.rounding() == 1);
+}
+
+Binary80 quotient(Arithmetic& env, Finite x, Finite y) {
+    const bool below = x.sig < y.sig;
+    const U128 numerator = U128{x.sig} << (below ? 64 : 63);
+    const auto integer = numerator / y.sig;
+    auto remainder = (numerator % y.sig) << 1;
+    const bool guard = remainder >= y.sig;
+    if (guard) remainder -= y.sig;
+    const U128 result = (integer << 64) | (U128{guard} << 63) | (remainder != 0);
+    return finish(env,result,x.e - y.e - below,x.minus != y.minus);
+}
+
+} // namespace
+
+Binary80 Arithmetic::binary(Math op, Binary80 x, Binary80 y) {
+    if (unsupported(x) || unsupported(y)) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (is_nan(x) || is_nan(y)) return nan_result(*this,x,y);
+    if (op == Math::Subtract) y.sign_exponent ^= sign;
+    const bool x_inf = is_infinite(x), y_inf = is_infinite(y);
+    const bool minus = negative(x) != negative(y);
+    const bool sum = op == Math::Add || op == Math::Subtract;
+    if ((sum && x_inf && y_inf && minus) ||
+        (op == Math::Multiply && ((x_inf && !y.significand) || (y_inf && !x.significand))) ||
+        (op == Math::Divide && ((x_inf && y_inf) || (!x.significand && !y.significand)))) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (op == Math::Divide && !y.significand && !x_inf) {
+        flags |= divide_by_zero;
+        return make(integer_bit,0x7fff,minus);
+    }
+    if (tiny_input(x) || tiny_input(y)) flags |= denormal;
+    if (sum) {
+        if (x_inf || y_inf) return x_inf ? x : y;
+        return add(*this,unpack(x),unpack(y));
+    }
+    if (x_inf || (op == Math::Multiply && y_inf)) return make(integer_bit,0x7fff,minus);
+    if (!x.significand || !y.significand || y_inf) return make(0,0,minus);
+    const auto a = unpack(x), b = unpack(y);
+    if (op == Math::Divide) return quotient(*this,a,b);
+    return finish(*this,U128{a.sig} * b.sig,a.e + b.e + 1,minus);
+}
+
+Binary80 Arithmetic::square_root(Binary80 value) {
+    if (unsupported(value) || (negative(value) && value.significand && !is_nan(value))) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (is_nan(value)) return nan_result(*this,value,{});
+    if (is_infinite(value) || !value.significand) return value;
+    if (tiny_input(value)) flags |= denormal;
+    const auto x = unpack(value);
+    const U128 n = U128{x.sig} << (63 + (x.e & 1));
+    U64 root{};
+    for (U64 bit = integer_bit; bit; bit >>= 1) {
+        const auto candidate = root | bit;
+        if (U128{candidate} * candidate <= n) root = candidate;
+    }
+    // n and root are integral. sqrt(n) > root + 1/2 iff
+    // n - root^2 > root. A nonzero remainder also supplies a sticky bit.
+    const U128 remainder = n - U128{root} * root;
+    const auto sig = (U128{root} << 64) | (U128{remainder > root} << 63) | (remainder != 0);
+    return finish(*this,sig,x.e >> 1,false);
+}
+
+unsigned Arithmetic::compare(Binary80 x, Binary80 y, bool unordered) {
+    if (unsupported(x) || unsupported(y) || is_nan(x) || is_nan(y)) {
+        if (!unordered || unsupported(x) || unsupported(y) || signaling_nan(x) || signaling_nan(y))
+            flags |= invalid;
+        return 0x45;
+    }
+    if (tiny_input(x) || tiny_input(y)) flags |= denormal;
+    if (!x.significand && !y.significand) return 0x40;
+    if (negative(x) != negative(y)) return negative(x) ? 1 : 0;
+    const int ex = std::max(1,exponent(x)), ey = std::max(1,exponent(y));
+    if (ex == ey && x.significand == y.significand) return 0x40;
+    const bool smaller = ex == ey ? x.significand < y.significand : ex < ey;
+    return smaller != negative(x) ? 1 : 0;
+}
+
 } // namespace transmute::win64::x87

@@ -276,5 +276,7 @@ set_tests_properties(win64_bcrypt PROPERTIES TIMEOUT 40)
 win64_fixture(computation SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/computation.c"
     FLAGS -mavx2 -mfma -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 win64_integration(fma_computation computation)
+win64_fixture(extended SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/extended.c")
+win64_integration(extended_computation extended)
 
 include(cmake/Win64Corpus.cmake)

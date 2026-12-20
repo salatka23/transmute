@@ -323,7 +323,11 @@ private:
         const auto offset = d_.next - d_.rip;
         const auto m = modrm(16);
         const auto second = bytes_[offset];
-        if (m.rm.kind == Kind::Mem) {
+        constexpr std::array math{Add,Multiply,Compare,ComparePop,Subtract,ReverseSubtract,Divide,ReverseDivide};
+        if (!(opcode & 1) && m.rm.kind == Kind::Mem) {
+            const unsigned width = opcode == 0xdc ? 64 : opcode == 0xde ? 16 : 32;
+            x87_op(math[m.group],m.rm,width);
+        } else if (m.rm.kind == Kind::Mem) {
             const auto key = ((opcode & 7) << 4) | m.group;
             switch (key) {
             case 0x15: x87_op(LoadControl,m.rm,16); break;
@@ -346,22 +350,36 @@ private:
                 break;
             default: fail("unsupported x87 memory operation");
             }
-        } else if (opcode == 0xdf && second == 0xe0) x87_op(StatusAx);
+        } else if (opcode == 0xd8) x87_op(math[m.group]);
+        else if (opcode == 0xde && second == 0xd9) x87_op(ComparePopTwice);
+        else if ((opcode == 0xdc || opcode == 0xde) && m.group != 2 && m.group != 3)
+            x87_op(math[m.group]);
+        else if (opcode == 0xda && second == 0xe9) x87_op(CompareQuietPopTwice);
+        else if ((opcode == 0xda || opcode == 0xdb) && m.group < 4) x87_op(ConditionalMove);
+        else if (opcode == 0xdb && m.group == 5) x87_op(CompareQuietFlags);
+        else if (opcode == 0xdb && m.group == 6) x87_op(CompareFlags);
+        else if (opcode == 0xdf && m.group == 5) x87_op(CompareQuietFlagsPop);
+        else if (opcode == 0xdf && m.group == 6) x87_op(CompareFlagsPop);
+        else if (opcode == 0xdf && second == 0xe0) x87_op(StatusAx);
         else if (opcode == 0xdb && second == 0xe2) x87_op(Clear);
         else if (opcode == 0xdb && second == 0xe3) x87_op(Init);
         else if (opcode == 0xdd && m.group == 0) x87_op(Free);
         else if (opcode == 0xdd && m.group == 2) x87_op(StoreReg);
         else if (opcode == 0xdd && m.group == 3) x87_op(PopReg);
+        else if (opcode == 0xdd && m.group == 4) x87_op(CompareQuiet);
+        else if (opcode == 0xdd && m.group == 5) x87_op(CompareQuietPop);
         else if (opcode == 0xd9) {
             if (second < 0xc8) x87_op(LoadReg);
             else if (second < 0xd0) x87_op(Exchange);
             else if (second == 0xd0) x87_op(Noop);
             else if (second == 0xe0) x87_op(ChangeSign);
             else if (second == 0xe1) x87_op(Abs);
+            else if (second == 0xe4) x87_op(TestZero);
             else if (second == 0xe5) x87_op(Examine);
             else if (second >= 0xe8 && second <= 0xee) x87_op(LoadConstant);
             else if (second == 0xf6) x87_op(DecTop);
             else if (second == 0xf7) x87_op(IncTop);
+            else if (second == 0xfa) x87_op(SquareRoot);
             else if (second == 0xfc) x87_op(Round);
             else fail("unsupported x87 register operation");
         } else fail("unsupported x87 register operation");

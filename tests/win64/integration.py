@@ -9,6 +9,7 @@ import tempfile
 
 EXPECTED = {
     "once": b"InitOnce retry, async winner and waiting worker OK\n",
+    "extended": b"",
     "computation": b"",
     "clipboard": b"Guest clipboard, ownership and notifications OK\n",
     "events": b"GUI timers and scroll state OK\n",
@@ -46,7 +47,7 @@ def run(runner, image, scratch):
             assert result.stdout == expected, (cmd, result)
             s = json.loads(result.stderr)
             assert s["exit_code"] == 0, s
-            if image.stem == "computation":
+            if image.stem in ("computation", "extended"):
                 assert s["services"] == 0 and s["cpu"]["gpr"][0] == 0, s
                 assert len(s["cpu"]["ymm_hi"]) == 512, s
             else:

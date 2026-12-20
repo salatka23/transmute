@@ -5,6 +5,7 @@
 #include <bit>
 #include <cfenv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -239,6 +240,130 @@ void conversions(Pair& p) {
     check(p.reference.read<unsigned>(data+16) == 0x3f800001,"binary80 to binary32 double rounding");
 }
 
+void arithmetic(Pair& p) {
+    Cpu cpu;
+    cpu.gpr[Rcx] = data;
+    p.put(data,Va{1} << 62);
+    p.run(cpu,{0xdf,0x29}); // fild m64
+    p.run(cpu,{0xd9,0xe8});
+    p.run(cpu,{0xde,0xc1}); // faddp st(1),st
+    check(cpu.x87.regs[7] == Binary80{0x8000000000000002,0x403d} && cpu.x87.status == 0x3800,
+          "binary80 cancellation guard bits");
+    p.run(cpu,{0xdf,0x29});
+    p.run(cpu,{0xde,0xe9}); // st(1) - st(0), pop
+    check(cpu.x87.regs[7] == Binary80{0x8000000000000000,0x3fff},"binary80 cancellation result");
+    p.put(data,3.0);
+    p.run(cpu,{0xdc,0x31}); // fdiv m64
+    check(cpu.x87.regs[7] == Binary80{0xaaaaaaaaaaaaaaab,0x3ffd} && (cpu.x87.status & 0x23f) == 0x220,
+          "1/3 binary80 quotient and rounding");
+    p.run(cpu,{0xdc,0x09}); // fmul m64
+    check(cpu.x87.regs[7] == Binary80{0x8000000000000000,0x3fff},"binary80 rounded product");
+    p.put(data,2);
+    p.run(cpu,{0xda,0x21}); // fisub m32
+    check(cpu.x87.regs[7] == Binary80{0x8000000000000000,0xbfff},"integer-memory subtraction");
+    p.put(data,std::int16_t{-2});
+    p.run(cpu,{0xde,0x39}); // fidivr m16
+    check(cpu.x87.regs[7] == Binary80{0x8000000000000000,0x4000},"integer-memory reverse division");
+    p.run(cpu,{0xd9,0xfa}); // fsqrt
+    check(cpu.x87.regs[7] == Binary80{0xb504f333f9de6484,0x3fff},"binary80 sqrt(2)");
+    p.run(cpu,{0xd9,0xe0});
+    p.run(cpu,{0xd9,0xfa});
+    check(cpu.x87.regs[7] == Binary80{0xc000000000000000,0xffff} && (cpu.x87.status & 1),
+          "negative square root must produce indefinite");
+
+    // PC controls result precision, not the extended exponent range.
+    for (unsigned pc : {0u,2u,3u}) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            p.run(cpu,{0xdb,0xe3});
+            cpu.x87.control = static_cast<std::uint16_t>(0x7f | (pc << 8) | (mode << 10));
+            const unsigned precision = pc == 0 ? 24 : pc == 2 ? 53 : 64;
+            p.put(data,std::ldexp(1.0,-static_cast<int>(precision)));
+            p.run(cpu,{0xd9,0xe8});
+            p.run(cpu,{0xdc,0x01}); // fadd m64
+            const auto frac = mode == 2 ? Va{1} << (64-precision) : 0;
+            check(cpu.x87.regs[7] == Binary80{0x8000000000000000 | frac,0x3fff} &&
+                  (cpu.x87.status & 0x23f) == (mode == 2 ? 0x220 : 0x20),"x87 precision or RC midpoint");
+        }
+    }
+
+    p.run(cpu,{0xdb,0xe3});
+    p.run(cpu,{0xd9,0xe8});
+    p.put(data,-0.0);
+    p.run(cpu,{0xdc,0x31});
+    check(cpu.x87.regs[7] == Binary80{0x8000000000000000,0xffff} && (cpu.x87.status & 63) == 4,
+          "x87 divide by negative zero");
+    p.run(cpu,{0xdb,0xe3});
+    p.run(cpu,{0xd9,0xee});
+    p.run(cpu,{0xdc,0x31});
+    check(cpu.x87.regs[7] == Binary80{0xc000000000000000,0xffff} && (cpu.x87.status & 63) == 1,
+          "zero divided by zero invalid, not divide-by-zero");
+    p.run(cpu,{0xdb,0xe3});
+    p.run(cpu,{0xd9,0xe8});
+    p.run(cpu,{0xd9,0xee});
+    cpu.x87.control &= ~4u;
+    p.run(cpu,{0xde,0xf9}); // fdivp: 1 / 0, unmasked and deferred
+    check(cpu.x87.tags == 0x1fff && cpu.x87.status == 0xb084 &&
+          cpu.x87.regs[7] == Binary80{0x8000000000000000,0x3fff},"unmasked x87 exception popped operands");
+}
+
+void comparison(Pair& p) {
+    Cpu cpu;
+    cpu.gpr[Rcx] = data;
+    cpu.rflags = 0xed7;
+    p.run(cpu,{0xd9,0xe8}); // 1
+    p.run(cpu,{0xd9,0xee}); // 0
+    p.run(cpu,{0xd8,0xd1}); // fcom st(1)
+    check((cpu.x87.status & 0x4700) == 0x100 && cpu.rflags == 0xed7,"FCOM less-than condition");
+    p.run(cpu,{0xdb,0xf1}); // fcomi st,st(1)
+    check(cpu.rflags == 0x603 && cpu.x87.status == 0x3100,"FCOMI flag clearing or x87 status");
+    p.run(cpu,{0xda,0xc1}); // fcmovb st,st(1)
+    check(cpu.x87.regs[6] == Binary80{0x8000000000000000,0x3fff},"conditional x87 move");
+    p.run(cpu,{0xdf,0xe9}); // fucomip st,st(1)
+    check(cpu.rflags == 0x642 && cpu.x87.status == 0x3900,"FUCOMIP equal and pop");
+    p.run(cpu,{0xd9,0xe4}); // ftst
+    check((cpu.x87.status & 0x4700) == 0,"FTST greater than zero");
+    p.put(data,Va{0x7ff8000000000011});
+    p.run(cpu,{0xdd,0x01});
+    p.run(cpu,{0xdd,0xe1}); // fucom st(1)
+    check((cpu.x87.status & 0x473f) == 0x4500,"FUCOM quiet NaN");
+    p.run(cpu,{0xde,0xd9}); // fcompp
+    check(cpu.x87.status == 0x4501 && cpu.x87.tags == 0xffff,"FCOMPP invalid quiet NaN or pop count");
+}
+
+void arithmetic_reference(Pair& p) {
+    std::mt19937_64 random(0xb180'faceu);
+    constexpr int modes[]{FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    std::fenv_t saved;
+    std::feholdexcept(&saved);
+    // Keep source and result exponents within the host's normal range.
+    // PC=53 then has the same significand precision as native binary64.
+    const auto sample = [&]() {
+        return std::bit_cast<double>((random() & 0x800fffffffffffffull) | ((random()%401+823) << 52));
+    };
+    Cpu cpu;
+    cpu.gpr[Rcx] = data;
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        std::fesetround(modes[mode]);
+        cpu.x87.control = static_cast<std::uint16_t>(0x027f | mode << 10);
+        for (unsigned n = 0; n < 128; ++n) {
+            volatile double x = sample(), y = sample();
+            p.put(data+8,static_cast<double>(y));
+            for (std::uint8_t op : {0,1,4,5,6,7,8}) {
+                p.put(data,op == 8 ? std::fabs(x) : static_cast<double>(x));
+                p.run(cpu,{0xdd,0x01});
+                if (op == 8) p.run(cpu,{0xd9,0xfa});
+                else p.run(cpu,{0xdc,static_cast<std::uint8_t>(0x41 | (op << 3)),8});
+                p.run(cpu,{0xdd,0x59,16});
+                const auto expected = op == 0 ? x+y : op == 1 ? x*y : op == 4 ? x-y :
+                    op == 5 ? y-x : op == 6 ? x/y : op == 7 ? y/x : std::sqrt(std::fabs(x));
+                check(p.reference.read<Va>(data+16) == std::bit_cast<Va>(expected),
+                      "binary80 PC=53 disagrees with native binary64 arithmetic");
+            }
+        }
+    }
+    std::fesetenv(&saved);
+}
+
 void conversion_reference(Pair& p) {
     // All finite binary64 inputs are exactly representable in binary80.
     // The host's direct IEEE binary64 -> binary32 instruction gives an
@@ -364,6 +489,9 @@ int main() try {
     environment(pair);
     stack(pair);
     conversions(pair);
+    arithmetic(pair);
+    comparison(pair);
+    arithmetic_reference(pair);
     conversion_reference(pair);
     stack_faults(pair);
     pending(pair);

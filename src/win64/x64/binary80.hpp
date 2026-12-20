@@ -11,6 +11,8 @@ enum Status : unsigned {
     inexact = 32, stack_fault = 64, c0 = 0x100, c1 = 0x200, c2 = 0x400, c3 = 0x4000
 };
 
+enum class Math { Add, Subtract, Multiply, Divide };
+
 // Each operation accumulates only its own flags. The architectural stack
 // applies the exception masks before committing a destination or popping.
 struct Arithmetic {
@@ -25,6 +27,9 @@ struct Arithmetic {
     std::uint64_t store_real(Binary80 value, unsigned width);
     std::uint64_t store_integer(Binary80 value, unsigned width, bool truncate);
     Binary80 round_integer(Binary80 value);
+    Binary80 binary(Math op, Binary80 x, Binary80 y);
+    Binary80 square_root(Binary80 value);
+    unsigned compare(Binary80 x, Binary80 y, bool unordered);
 };
 
 } // namespace transmute::win64::x87
