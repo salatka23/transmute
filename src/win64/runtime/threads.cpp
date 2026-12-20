@@ -2,6 +2,7 @@
 #include "win64/runtime/thread_pool.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/host/darwin/metrics.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -34,13 +35,17 @@ struct Stop {};
 enum class Kind { Thread, Event, Mutex, Semaphore };
 
 struct Object {
-    explicit Object(Kind kind) : kind(kind) {}
+    explicit Object(Kind kind) : kind(kind) {
+        if (kind==Kind::Thread) clock.emplace();
+    }
     Kind kind;
     Word count{}, maximum{};
     bool manual{}, abandoned{};
     Identity owner;
 
     Word id{}, exit_code{still_active};
+    std::optional<host::ThreadClock> clock;
+    int priority{};
     bool suspended{}, completed{};
     Va entry{}, affinity{0xff};
     std::vector<Va> arguments;
@@ -122,6 +127,7 @@ bool owns(Va handle) {
 struct ThreadApi::Impl {
     explicit Impl(RunThread run) : run(std::move(run)) {
         main->id = 1;
+        main->clock->start();
     }
 
     RunThread run;
@@ -258,6 +264,7 @@ struct ThreadApi::Impl {
             {
                 std::lock_guard lock(mutex);
                 active.emplace(key, task);
+                task->clock->start();
                 check_stop();
             }
             code = run(task->id, task->entry, task->arguments);
@@ -277,6 +284,7 @@ struct ThreadApi::Impl {
                 obj->abandoned = true;
             }
         }
+        task->clock->finish();
         task->exit_code = code;
         task->completed = true;
         if (error && !failure) {
@@ -606,6 +614,26 @@ struct ThreadApi::Impl {
             return 1;
         }
         if (name == "GetThreadId") return get(call.arg(0), Kind::Thread, 0x840)->id;
+        if (name == "GetThreadTimes") {
+            const auto time=get(call.arg(0),Kind::Thread,0x840)->clock->sample();
+            for (unsigned i=1;i<=4;++i) if (!call.arg(i)) throw Failure{998};
+            call.memory.write(call.arg(1),time.created);
+            call.memory.write(call.arg(2),time.exited);
+            call.memory.write(call.arg(3),time.kernel);
+            call.memory.write(call.arg(4),time.user);
+            return 1;
+        }
+        if (name == "GetThreadPriority")
+            return static_cast<Word>(get(call.arg(0),Kind::Thread,0x840)->priority);
+        if (name == "SetThreadPriority") {
+            const auto task=get(call.arg(0),Kind::Thread,0x420);
+            const auto priority=static_cast<int>(call.arg(1));
+            if ((priority < -2 || priority > 2) && priority!=-15 && priority!=15)
+                throw Failure{invalid_parameter};
+            // Record the Win32 priority without modifying the host scheduler.
+            task->priority=priority;
+            return 1;
+        }
         if (name == "GetExitCodeThread") {
             const auto object = get(call.arg(0), Kind::Thread, 0x840);
             call.memory.write(call.arg(1), object->exit_code);
@@ -749,6 +777,7 @@ bool ThreadApi::supports(string_view name) {
     static constexpr string_view names[] = {
         "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
         "CreateThread", "_beginthreadex", "ResumeThread", "GetThreadId", "GetExitCodeThread",
+        "GetThreadTimes", "GetThreadPriority", "SetThreadPriority",
         "SetThreadAffinityMask", "QueueUserAPC", "CloseHandle", "Sleep", "SleepEx", "SwitchToThread",
         "CreateEventA", "CreateEventW", "CreateEventExA", "CreateEventExW", "OpenEventA", "OpenEventW",
         "SetEvent", "ResetEvent", "CreateSemaphoreA", "CreateSemaphoreW", "OpenSemaphoreA",
@@ -796,6 +825,7 @@ std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
     } catch (const MemoryFault&) {
         call.error(998);
     }
+    if (name == "GetThreadPriority") return 0x7fffffffu;
     if (name.starts_with("WaitFor") || name == "SignalObjectAndWait" || name == "ResumeThread")
         return wait_failed;
     return 0;

@@ -155,6 +155,8 @@ win64_fixture(crt_env LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_crt_env crt_env)
 win64_fixture(desktop_services LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_desktop_services desktop_services)
+win64_fixture(thread_times LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(m2_thread_times thread_times)
 win64_fixture(jit_smc SOURCE "${guest_dir}/jit_smc.c" ENTRY main LIBS "${kernel_lib}" "${crt_lib}"
     HEADERS "${api_header}" "${guest_source}/fx_compat.h")
 win64_fixture(seh LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"

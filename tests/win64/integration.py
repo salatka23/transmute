@@ -47,6 +47,7 @@ EXPECTED = {
     "release_thread": b"worker released DLL, status and detach sequence OK\n",
     "delay": b"guest delay load and missing optional DLL OK\n",
     "exit_table": b"DLL-owned exit table OK\n",
+    "thread_times": b"thread CPU times and guest priorities OK\n",
     "desktop_services": b"GLU projection, serial team and offline devices OK\n",
     "crt_env": b"guest FILE and environment OK\n",
     "crt_strings": b"bounded CRT strings at 4 KiB page ends OK\n",
