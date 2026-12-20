@@ -38,6 +38,7 @@ EXPECTED = {
     "jit_smc": (Path(__file__).parents[1] / "fx/corpus/expected/jit_smc.txt").read_bytes(),
     "seh": b"SEH filter/finally/handler=123 VEH=1 AV=write guard=once\n",
     "file_io": b"file bytes=200004 offset=123456 Unicode OK\n",
+    "release_thread": b"worker released DLL, status and detach sequence OK\n",
     "modules": b"DLL 108/73; callbacks 2; Win64 OK\n",
 }
 
@@ -127,6 +128,10 @@ def run(runner, image, scratch, signing_wrapper=None):
                 generated = 2 * (6 + 2000 + 1 + 3) + 4 * 102 + 5 * 3000
                 assert s["guest_jit_instructions"] == generated, s
                 assert 2000 <= s["guest_jit_blocks"] <= s["translations"], s
+            if image.stem == "release_thread":
+                assert s["workers"] == 2 and s["dll_attaches"] == s["dll_detaches"] == 1, s
+                if engine == "jit":
+                    assert s["guest_jit_instructions"] == 4 and s["guest_jit_blocks"] == 2, s
             if image.stem == "modules" or engine == "interp":
                 assert s["guest_jit_instructions"] == s["guest_jit_blocks"] == 0, s
             if image.stem == "modules":

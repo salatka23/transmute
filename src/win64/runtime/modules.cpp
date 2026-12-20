@@ -277,6 +277,16 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         if (!result) c.error(126);
         return result;
     }
+    if (name == "FreeLibraryAndExitThread") {
+        // Snapshot both arguments before DllMain can call back. The
+        // service must never pop a return address into the unloaded DLL.
+        const auto module = c.arg(0);
+        const auto status = static_cast<unsigned>(c.arg(1));
+        unload(t,module);
+        t.exit_code = status;
+        t.exited = true;
+        return 0;
+    }
     if (name == "FreeLibrary") {
         if (unload(t,c.arg(0))) return 1;
         c.error(6);

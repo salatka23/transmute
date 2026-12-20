@@ -147,7 +147,7 @@ bool Runtime::supports(std::string_view name) {
         "GetCommandLineA","GetCommandLineW","GetModuleHandleA",
         "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
-        "GetProcAddress","FreeLibrary","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
+        "GetProcAddress","FreeLibrary","FreeLibraryAndExitThread","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
         "RaiseException","RtlRaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
         "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
         "SetUnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",

@@ -101,6 +101,11 @@ win64_fixture(modules LIBS "${kernel_lib}" "${guest_dir}/math64.lib" HEADERS "${
 add_dependencies(win64_fixture_modules win64_fixture_late64)
 win64_integration(m2_modules modules)
 
+win64_fixture(release_worker DLL ENTRY DllMain HEADERS "${api_header}")
+win64_fixture(release_thread HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_dependencies(win64_fixture_release_thread win64_fixture_release_worker)
+win64_integration(m3_release_thread release_thread)
+
 # Compile the original FX self-modification program with local declarations.
 # Keep the corpus itself and the existing Windows toolchain untouched.
 set(fx_source "${PROJECT_SOURCE_DIR}/tests/fx/corpus/src/jit_smc.c")
