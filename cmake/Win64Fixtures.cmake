@@ -423,6 +423,10 @@ win64_fixture(message_acp SOURCE "${gui_tests}/message_acp.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/classes_user32.lib"
          "${guest_dir}/message_acp_user32.lib" HEADERS "${api_header}")
 win64_integration(m5_message_acp message_acp)
+win64_fixture(listbox SOURCE "${gui_tests}/listbox.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+         "${guest_dir}/message_acp_user32.lib" HEADERS "${api_header}")
+win64_integration(m5_listbox listbox)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

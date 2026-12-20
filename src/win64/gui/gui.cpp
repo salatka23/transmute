@@ -10,6 +10,7 @@
 #include "win64/gui/bitmaps.hpp"
 #include "win64/gui/controls.hpp"
 #include "win64/gui/list_view.hpp"
+#include "win64/gui/listbox.hpp"
 #include "win64/gui/rebar.hpp"
 #include "win64/gui/combo.hpp"
 #include "win64/gui/buttons.hpp"
@@ -213,6 +214,7 @@ struct Window {
     std::optional<controls::Tooltips> tips;
     std::optional<controls::Toolbar> toolbar;
     std::unique_ptr<lists::View> list;
+    std::unique_ptr<controls::ListBox> list_box;
     std::shared_ptr<lists::Header> header;
     std::unique_ptr<controls::Rebar> rebar;
     std::shared_ptr<controls::Combo> combo;
@@ -1632,6 +1634,57 @@ struct Gui::Impl {
         return result;
     }
 
+    std::optional<Va> list_box_control(Call& c,const Hwnd& win,Word id,Va first,Va second) {
+        auto& box=*win->list_box;
+        if (id==0x201 || id==0x203) {
+            if (!enabled(win)) return 0;
+            set_focus(c,win->hwnd);
+            if (win->destroying) return 0;
+        }
+        unsigned mods=(keyboard.keys[16]&128 ? 4u : 0u) | (keyboard.keys[17]&128 ? 8u : 0u);
+        controls::ListBox::Host host{c,win->hwnd,Word(win->menu),win->destroying,win->area,
+            focus==win->hwnd,mods,[&](Word code){ notify(c,win,code); },
+            [&](Word msg,void* record,std::size_t length) -> Va {
+                auto parent=window(win->parent);
+                if (!parent || parent->destroying) return 0;
+                Scratch page(c.memory,length);
+                Va dc{};
+                if (msg==0x2b) {
+                    auto& draw=*static_cast<controls::ListBox::Draw*>(record);
+                    dc=draw.dc=acquire(c,win,false);
+                    dcs.at(dc).select(regions::rectangle(draw.area));
+                }
+                c.memory.write(page.address,record,length);
+                auto result=send(c,parent,msg,Word(win->menu),page.address);
+                if (dc) dcs.erase(dc);
+                if (msg==0x2c) c.memory.read(page.address,record,length);
+                return result;
+            }};
+        if (id==paint) {
+            auto font=fonts.contains(win->control_font) ? gdi::style(fonts.at(win->control_font)) :
+                      offscreen::Style{};
+            win->dirty.clear();
+            win->erase=false;
+            box.draw(host,*win->surface,font);
+            ++stats.paints;
+            return 0;
+        }
+        std::optional<Va> result;
+        if ((id==0x100 || id==0x102) && (box.style&0x400)) { // LBS_WANTKEYBOARDINPUT
+            if (auto parent=window(win->parent)) {
+                auto generation=box.revision;
+                auto key=std::uint16_t(first) | (Word(box.caret)<<16);
+                auto target=int(send(c,parent,id==0x100 ? 0x2e : 0x2f,key,win->hwnd));
+                if (win->destroying || generation!=box.revision) return 0;
+                if (target>=0) box.user_select(host,target,mods,id==0x102 || first==32);
+                if (target!=-1 || id==0x102) result=0;
+            }
+        }
+        if (!result) result=box.message(host,id,first,second);
+        if (!win->destroying && std::exchange(box.dirty,false)) win->invalidate(win->area,false);
+        return result;
+    }
+
     using Label = lists::View::Label;
 
     Va label_notice(Call& c,const Hwnd& win,const Label& label,int index,
@@ -1844,6 +1897,9 @@ struct Gui::Impl {
                     win->invalidate(win->area, true);
                 return *result;
             }
+        }
+        if (win->list_box) {
+            if (auto result=list_box_control(c,win,id,first,second)) return *result;
         }
         if (win->combo) {
             if (auto result = combo_control(c,win,id,first,second)) return *result;
@@ -2098,7 +2154,24 @@ struct Gui::Impl {
             }
             return result;
         }
-        if (second && (id==set_text || id==0xc2 || id==0x1a || id==0x1b)) {
+        bool labels=win->list_box && win->list_box->strings();
+        if (labels && (id==0x189 || id==0x18a)) { // LB_GETTEXT and LB_GETTEXTLEN
+            auto n=invoke(0x18a,first,0);
+            if (n>0x20000 || (id==0x189 && !second)) return Va(-1);
+            Scratch temp(c.memory,(n+1)*(from_ansi ? 2 : 1));
+            auto copied=invoke(0x189,first,temp.address);
+            if (copied>n) return Va(-1);
+            if (from_ansi) {
+                auto bytes=acp::encode(c.wide(temp.address,n+1));
+                if (id==0x189) c.memory.write(second,bytes.c_str(),bytes.size()+1);
+                return bytes.size();
+            }
+            auto text=acp::decode(c.narrow(temp.address,n+1));
+            if (id==0x189) c.memory.write(second,text.c_str(),(text.size()+1)*2);
+            return text.size();
+        }
+        bool label_input=labels && (id==0x180 || id==0x181 || id==0x18c || id==0x18f || id==0x1a2);
+        if (second && (id==set_text || id==0xc2 || id==0x1a || id==0x1b || label_input)) {
             if (from_ansi) {
                 auto text=acp::decode(c.narrow(second,1<<18));
                 Scratch copy(c.memory,(text.size()+1)*2);
@@ -2359,6 +2432,8 @@ struct Gui::Impl {
             if (bound.entry->atom==0x85) win->combo->inner=win->hwnd;
             if ((win->style&3)!=1) info.height=std::min(info.height,win->combo->field_height);
         }
+        if (bound.entry->system && bound.entry->atom==0x83)
+            win->list_box=std::make_unique<controls::ListBox>(win->style);
         if (bound.entry->system && bound.entry->atom == 0x81) {
             auto& edit = win->edit.emplace();
             edit.multiline = info.style & 4;
@@ -3186,6 +3261,7 @@ struct Gui::Impl {
                 send(c, win, move, 0, (Word(p.x) & 0xffff) | (Word(p.y) << 16));
             return 0;
         }
+        case 0x2e: case 0x2f: return Va(-1); // WM_VKEYTOITEM, WM_CHARTOITEM
         case erase_background: return fill(first,win->area,class_table.background(win->registration));
         case set_text:
             win->title = !second ? std::u16string{} : ansi ? acp::decode(c.narrow(second)) : c.wide(second);
@@ -3627,6 +3703,7 @@ struct Gui::Impl {
         }
         if (name == "GetClassNameW") return copy_text(c, c.arg(1), int(c.arg(2)), win->name);
         if (name == "GetParent") return win->parent;
+        if (name == "GetListBoxInfo") return win->list_box ? send(c,win,0x1b2) : fail(c,1400);
         if (name == "GetDlgCtrlID") return Word(win->menu);
         if (name.starts_with("GetDlgItem") || name.starts_with("SetDlgItem") ||
             name.starts_with("SendDlgItemMessage") || name == "CheckDlgButton" ||
@@ -3710,6 +3787,7 @@ bool Gui::supports(std::string_view name) {
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
         "CreateWindowExW", "CreateWindowExA", "DefWindowProcA", "CallWindowProcA",
         "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
+        "GetListBoxInfo",
         "GetOpenFileNameW", "GetOpenFileNameA", "GetSaveFileNameW", "GetSaveFileNameA", "CommDlgExtendedError",
         "TaskDialogIndirect", "TaskDialog", "MessageBoxW", "MessageBoxA", "MessageBoxExW",
         "MessageBoxExA", "MessageBoxIndirectW", "MessageBoxIndirectA",
