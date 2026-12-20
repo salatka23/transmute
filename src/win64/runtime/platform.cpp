@@ -25,7 +25,7 @@ Platform::Platform() : created_(timestamp()) {
 
 bool Platform::supports(std::string_view name) {
     constexpr std::string_view api[]{
-        "GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
+        "MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
         "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GetSystemTimeAsFileTime",
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
@@ -145,6 +145,19 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
         // RDTSC and NX. No XSAVE, AVX, or unimplemented SIMD extensions.
         const auto feature = static_cast<unsigned>(c.arg(0));
         return feature == 8 || feature == 12;
+    }
+    if (name == "MulDiv") {
+        const std::int64_t a=static_cast<int>(c.arg(0)), b=static_cast<int>(c.arg(1));
+        const std::int64_t divisor=static_cast<int>(c.arg(2));
+        if (!divisor) return UINT32_MAX;
+        const auto result=(std::abs(a*b)+std::abs(divisor)/2)/std::abs(divisor);
+        if (result>INT32_MAX) return UINT32_MAX;
+        return static_cast<unsigned>(((a*b<0)!=(divisor<0)) ? -result : result);
+    }
+    if (name == "GetProductInfo") {
+        if (static_cast<unsigned>(c.arg(0))<6 || !c.arg(4)) return fail(87);
+        m.write<unsigned>(c.arg(4),0x30); // PRODUCT_PROFESSIONAL in the Windows 10 guest profile
+        return 1;
     }
     if (name == "GetVersion") return (build << 16) | 10u;
     if (name == "GetVersionExW" || name == "GetVersionExA" || name == "RtlGetVersion") {
