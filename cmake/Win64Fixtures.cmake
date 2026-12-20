@@ -386,6 +386,12 @@ win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")
 win64_integration(m5_listview listview)
+win64_fixture(listkeys SOURCE "${gui_tests}/listkeys.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
+add_test(NAME win64_m5_listkeys COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/listkeys.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/listkeys.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m5_listkeys PROPERTIES TIMEOUT 50)
+
 win64_fixture(combo SOURCE "${gui_tests}/combo.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

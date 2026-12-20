@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix="7zip-gui-", dir=runner.parent) as temp:
         source = binaries / name
         assert source.is_file() and not source.is_symlink()
 
-    def open_archive(label, members, rows, *, suffix="", error=None):
+    def open_archive(label, members, rows, *, suffix="", error=None, navigate=False):
         work = root / label
         home, prefix, events = work / "home", work / "drive", work / "events"
         home.mkdir(parents=True)
@@ -46,10 +46,17 @@ with tempfile.TemporaryDirectory(prefix="7zip-gui-", dir=runner.parent) as temp:
         archive = prefix / "owned.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
             for path, data in members.items():
-                z.writestr(path, data)
+                info = zipfile.ZipInfo(path, date_time=(2001, 2, 3, 4, 5, 6))
+                z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
         original = hashlib.sha256(archive.read_bytes()).digest()
-        script = [f"class=SysListView32 expect-row {index} {text}" for index, text in rows]
-        script.append("main close")
+        commands = [f"expect-row {index} {text}" for index, text in rows]
+        if navigate:
+            # Home selects the initially focused directory. Check both views
+            # during the same process, including the return via Backspace.
+            commands = ["expect-row 0 folder", "keydown 36", "keyup 36", "keydown 13", "keyup 13",
+                        *commands, "keydown 8", "keyup 8", "expect-row 0 folder", "expect-row 1 other.txt"]
+        checks = sum(command.startswith("expect-row ") for command in commands)
+        script = [f"class=SysListView32 {command}" for command in commands] + ["main close"]
         events.write_text("\n".join(script) + "\n", encoding="utf-8")
         env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(home))
         cmd = [runner, "--engine", args.engine, "--limit", "12000000", "--stats",
@@ -71,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix="7zip-gui-", dir=runner.parent) as temp:
         assert stats["windows"] >= 11 and stats["paints"] and stats["callbacks"] >= 100, stats
         assert bool(stats["jit_instructions"]) == (args.engine == "jit"), stats
         assert bool(stats["interpreted"]) == (args.engine == "interp"), stats
-        print(f"7zFM {args.engine} {label}, {elapsed:.2f} ms, verified {len(rows)} row labels",
+        print(f"7zFM {args.engine} {label}, {elapsed:.2f} ms, verified {checks} row labels",
               {k: stats[k] for k in ("jit_instructions", "interpreted", "fallback", "windows",
                                       "paints", "callbacks", "messages")}, flush=True)
 
@@ -82,5 +89,6 @@ with tempfile.TemporaryDirectory(prefix="7zip-gui-", dir=runner.parent) as temp:
     nested = {"folder/02-π.txt": b"beta", "folder/01-Ω.txt": b"alpha",
               "folder/03-雪.txt": b"gamma", "other.txt": b"root"}
     open_archive("root", nested, [(0, "folder"), (1, "other.txt")])
-    open_archive("nested", nested, [(0, "01-Ω.txt"), (1, "02-π.txt"), (2, "03-雪.txt")],
-                 suffix="\\folder\\")
+    files = [(0, "01-Ω.txt"), (1, "02-π.txt"), (2, "03-雪.txt")]
+    open_archive("nested", nested, files, suffix="\\folder\\")
+    open_archive("navigate", nested, files, navigate=True)

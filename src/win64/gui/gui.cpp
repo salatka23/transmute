@@ -1665,6 +1665,11 @@ struct Gui::Impl {
                         return send(c,parent,0x4e,win->menu,record);
                     return 0;
                 },*win->surface,bitmaps,win->area,style};
+            if (id == 0x100) {
+                if (keyboard.keys[18]&128) host.modifiers|=1; // LVKF_ALT
+                if (keyboard.keys[17]&128) host.modifiers|=2;
+                if (keyboard.keys[16]&128) host.modifiers|=4;
+            }
             if (id == paint) view.draw(host);
             else result = view.message(host,id,first,second);
             if (view.dirty) {

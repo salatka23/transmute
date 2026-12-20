@@ -152,12 +152,76 @@ struct View : Items {
         return header->set_width(i,value);
     }
 
+    void key_down(Host& h,Word key) {
+        struct Key { Notification hdr; std::uint16_t code,pad; Word flags; };
+        struct Activation { Change item; Word keys,pad; };
+        static_assert(sizeof(Key)==32 && sizeof(Activation)==72);
+        auto generation=revision;
+        auto p=h.scratch(sizeof(Key));
+        h.call.memory.write(p,Key{{h.hwnd,h.id,-155,0},std::uint16_t(key),0,0}); // LVN_KEYDOWN
+        h.notify(p);
+        if (h.destroying || generation!=revision || !count()) return;
+        int focused=next(-1,1);
+        if (key==13) {
+            notify(h,-4,-1,0); // NM_RETURN
+            if (h.destroying || generation!=revision || !valid(focused) ||
+                next(-1,1)!=focused) return;
+            Activation activate{};
+            activate.item.hdr={h.hwnd,h.id,-114,0}; // LVN_ITEMACTIVATE
+            activate.item.index=focused;
+            activate.item.data=data(focused);
+            activate.keys=h.modifiers;
+            p=h.scratch(sizeof(activate));
+            h.call.memory.write(p,activate);
+            h.notify(p);
+            return;
+        }
+        if (key==32 && valid(focused)) {
+            if ((extended&4) && !owner) {
+                Word check=(state(focused)&0xf000)==0x2000 ? 0x1000 : 0x2000;
+                change_state(h,focused,check,0xf000);
+            } else change_state(h,focused,state(focused)^2,2);
+            return;
+        }
+        int target=focused;
+        switch (key) {
+        case 0x26: --target; break; // Up
+        case 0x28: ++target; break; // Down
+        case 0x21: target-=std::max(1,page(h)-1); break;
+        case 0x22: target+=std::max(1,page(h)-1); break;
+        case 0x24: target=0; break; // Home
+        case 0x23: target=count()-1; break; // End
+        default: return;
+        }
+        target=std::clamp(target,0,count()-1);
+        bool control=h.modifiers&2;
+        bool range=(h.modifiers&4) && !(style&4);
+        if (range && !valid(mark)) mark=std::max(focused,0);
+        if (owner && range) {
+            int first=std::min(mark,target), end=std::max(mark,target)+1;
+            if (!control && (!select_range(h,0,first,false) ||
+                             !select_range(h,end,count(),false))) return;
+            if (!select_range(h,first,end,true)) return;
+        } else {
+            if (!control && !states(h,-1,0,2)) return;
+            if (h.destroying || generation!=revision) return;
+            if (range) {
+                for (int j=std::min(mark,target), last=std::max(mark,target); j<=last; ++j) {
+                    if (!change_state(h,j,2,2) || generation!=revision) return;
+                }
+            } else if (!control) mark=target;
+        }
+        if (!change_state(h,target,3,control ? 1 : 3) || generation!=revision) return;
+        ensure(h,target);
+    }
+
     std::optional<Va> message(Host& h, Word id, Va first, Va second) {
         auto& c=h.call;
         auto& m=c.memory;
         auto i=int(first);
         if (id==0x2005) return std::exchange(unicode,first!=0);
         if (id==0x2006) return unicode;
+        if (id==0x100) { key_down(h,Word(first)); return 0; }
         if (id==0x87) return 0x81; // DLGC_WANTARROWS | DLGC_WANTCHARS
         if (id<0x1000 || id>=0x1100) return {};
         auto op=id-0x1000;

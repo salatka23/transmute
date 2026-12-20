@@ -19,6 +19,7 @@ struct Host {
     gdi::Bitmaps& bitmaps;
     Rect area;
     offscreen::Style font;
+    Word modifiers{}; // LVKF_ALT, LVKF_CONTROL, LVKF_SHIFT
 };
 
 struct Notification { Va from, id; int code; Word pad; };
@@ -61,11 +62,11 @@ struct Items {
     };
     using Ref = std::shared_ptr<Row>;
     std::vector<Ref> rows;
-    // Virtual controls can have 100 million entries. Store only deviations
-    // from a common state and request visible cells from the owner.
-    std::map<int,Word> overrides;
-    Word base_state{};
-    int virtual_count{};
+    // Selection boundaries alternate on/off at the start and exclusive
+    // end of each run. Shift+End can select 100 million virtual items
+    // without materializing a per-row state or issuing that many callbacks.
+    std::map<int,bool> selection;
+    int virtual_count{}, virtual_focus{-1};
     bool owner{}, unicode{true}, dirty{}, sorting{}, clearing{};
     Word extended{}, style{}, callback_mask{};
     int mark{-1}, hot{-1};
@@ -79,29 +80,63 @@ struct Items {
         return found == rows.end() ? -1 : int(found-rows.begin());
     }
     Va data(int i) const { return owner ? 0 : rows[i]->data; }
+    bool selected(int i) const {
+        auto after=selection.upper_bound(i);
+        return after!=selection.begin() && std::prev(after)->second;
+    }
+    void select(int first,int end,bool on) {
+        if (first>=end) return;
+        bool before=selected(first-1), after=selected(end);
+        selection.erase(selection.lower_bound(first),selection.upper_bound(end));
+        if (before!=on) selection[first]=on;
+        if (after!=on) selection[end]=after;
+    }
     Word state(int i) const {
         if (!owner) return rows[i]->state;
-        auto it = overrides.find(i);
-        return it == overrides.end() ? base_state : it->second;
+        return (i==virtual_focus ? 1u : 0u) | (selected(i) ? 2u : 0u);
     }
     int selected_count() const {
         if (!owner)
             return int(std::count_if(rows.begin(),rows.end(),[](auto& row){return row->state & 2;}));
-        int n = (base_state & 2) ? count() : 0;
-        for (auto& [i,value] : overrides)
-            n += int(bool(value & 2)) - int(bool(base_state & 2));
+        int n=0;
+        for (auto [i,on] : selection) n+=on ? -i : i;
         return n;
     }
     int next(int start, Word flags) const {
         if (start < -1 || start >= count()) return -1;
         const Word mask = flags & 15;
-        if (owner && (base_state & mask) != mask) {
-            for (auto i = overrides.upper_bound(start); i != overrides.end(); ++i)
-                if ((i->second & mask) == mask) return i->first;
-        } else {
-            for (int i = start+1; i < count(); ++i) if ((state(i) & mask) == mask) return i;
+        if (owner) {
+            if (mask & ~3u) return -1;
+            if (mask & 1)
+                return virtual_focus>start && (!(mask & 2) || selected(virtual_focus)) ? virtual_focus : -1;
+            if (!valid(start+1)) return -1;
+            if (!mask || selected(start+1)) return start+1;
+            auto next=selection.upper_bound(start+1);
+            return next==selection.end() ? -1 : next->first;
         }
+        for (int i = start+1; i < count(); ++i) if ((state(i) & mask) == mask) return i;
         return -1;
+    }
+
+    bool select_range(Host& h,int first,int end,bool on) {
+        struct Range { Notification hdr; int first,last; Word state,old; };
+        static_assert(sizeof(Range)==40);
+        auto generation=revision;
+        while (first<end) {
+            auto next=selection.upper_bound(first);
+            int stop=next==selection.end() ? end : std::min(next->first,end);
+            if (selected(first)!=on) {
+                select(first,stop,on);
+                dirty=true;
+                auto p=h.scratch(sizeof(Range));
+                h.call.memory.write(p,Range{{h.hwnd,h.id,-115,0},first,stop-1,
+                                            on ? 2u : 0u,on ? 0u : 2u}); // LVN_ODSTATECHANGED
+                h.notify(p);
+                if (h.destroying || generation!=revision) return false;
+            }
+            first=stop;
+        }
+        return true;
     }
     Va notify(Host& h, int code, int i, Va param, Word value=0, Word old=0,
               Word mask=0, int sub=0, int x=0, int y=0) {
@@ -278,8 +313,10 @@ struct Items {
             }
         }
         if (!owner) row->state = value;
-        else if (value == base_state) overrides.erase(i);
-        else overrides[i] = value;
+        else {
+            if ((old^value)&2) select(i,i+1,value&2);
+            if ((old^value)&1) virtual_focus=value&1 ? i : -1;
+        }
         dirty = true;
         notify(h,-101,i,data(i),value,old,8);
         return !h.destroying;
@@ -290,12 +327,12 @@ struct Items {
         if (i != -1) return change_state(h,i,bits,mask);
         if (bits & mask & ((style & 4) ? 3 : 1)) return false;
         if (owner) {
-            auto old = base_state;
-            base_state = (old & ~mask) | (bits & mask);
-            for (auto& [key,v] : overrides) v = (v & ~mask) | (bits & mask);
-            std::erase_if(overrides,[&](auto& it){return it.second==base_state;});
+            Word old=(virtual_focus>=0 ? 1u : 0u) | (selection.empty() ? 0u : 2u);
+            Word value=(old & ~mask) | (bits & mask);
+            if (mask&1) virtual_focus=-1;
+            if (mask&2) select(0,count(),bits&2);
             dirty = true;
-            notify(h,-101,-1,0,base_state,old,8);
+            notify(h,-101,-1,0,value,old,8);
             return !h.destroying;
         }
         const auto snapshot = rows;
@@ -386,7 +423,7 @@ struct Items {
         auto snapshot = rows;
         auto suppress = notify(h,-104,-1,0);
         if (!h.destroying) {
-            if (owner) { virtual_count = 0; overrides.clear(); base_state = 0; }
+            if (owner) { virtual_count=0; virtual_focus=-1; selection.clear(); ++revision; }
             for (int j=int(snapshot.size())-1; j>=0 && !h.destroying; --j) {
                 int i = locate(j,snapshot[j]);
                 if (i>=0) erase(h,i,!suppress);
@@ -401,9 +438,10 @@ struct Items {
     bool count(int n) {
         if (n < 0 || n > limit) return false;
         if (!owner) return true; // allocation hint
+        if (n != virtual_count) ++revision;
+        if (n<virtual_count) select(n,virtual_count,false);
+        if (virtual_focus>=n) virtual_focus=-1;
         virtual_count = n;
-        overrides.erase(overrides.lower_bound(n),overrides.end());
-        if (!n) base_state = 0;
         if (mark>=n) mark = -1;
         if (hot>=n) hot = -1;
         dirty = true;
