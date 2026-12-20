@@ -141,7 +141,7 @@ bool PersistentCache::load(std::span<const std::byte> bytes) {
         if (!r.read(pc) || !r.read(length) || !r.read(source_size) || !r.read(word_count) ||
             !length || length>64 || source_size<length || source_size>15*length ||
             !word_count || word_count>16384 || source_size>page_size-(pc%page_size)) return false;
-        jit::CachedBlock entry{length,{},{}};
+        jit::CachedBlock entry{length,{},{},true};
         entry.source.resize(source_size);
         entry.words.resize(word_count);
         if (!r.read(entry.source.data(),source_size) || !r.read(entry.words.data(),word_count*4)) return false;
@@ -165,6 +165,7 @@ bool PersistentCache::remember(Va pc, unsigned length, std::span<const std::uint
     if (footprint_+bytes+64>max_file) return false;
     auto& value=records_[pc];
     if (!value.words.empty()) footprint_-=charge(value.source.size(),value.words.size());
+    value.from_disk=false;
     value.length=length;
     value.source.assign(source.begin(),source.end());
     value.words.assign(words.begin(),words.end());

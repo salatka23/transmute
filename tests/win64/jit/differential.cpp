@@ -117,6 +117,46 @@ public:
     }
 };
 
+// Reusing a translation after a protection change is an in-process hit.
+// Only a record read from the previous process counts as a disk restore.
+void cache_origin() {
+    struct Single : jit::CodeCache {
+        jit::CachedBlock block{};
+        const jit::CachedBlock* lookup(Va pc) const override {
+            return pc==code && block.length ? &block : nullptr;
+        }
+        bool remember(Va, unsigned count, std::span<const std::uint8_t> bytes,
+                      std::span<const std::uint32_t> words) override {
+            block = {count,{bytes.begin(),bytes.end()},{words.begin(),words.end()}};
+            return true;
+        }
+    } store;
+    Memory m;
+    m.map(code,page_size,Read|Write);
+    const Bytes bytes{0xb8,73,0,0,0,0xeb,0};
+    m.write(code,bytes.data(),bytes.size());
+    m.protect(code,page_size,Read|Execute);
+    Engine jit(m,Mode::Jit);
+    jit.attach(store);
+    auto run = [&] {
+        Cpu c;
+        c.rip=code;
+        jit.step(c,2);
+        check(c.gpr[Rax]==73 && c.rip==code+7,"cache origin state");
+    };
+    run();
+    m.flush(code,bytes.size());
+    run();
+    const auto& stats=jit.counters();
+    check(stats.cache_hits==1 && !stats.persistent_hits && stats.translations==1,
+          "local reuse counted as cold disk restore");
+    store.block.from_disk=true;
+    m.flush(code,bytes.size());
+    run();
+    check(stats.cache_hits==1 && stats.persistent_hits==1 && stats.jit_instructions==6 &&
+          !stats.fallback && !stats.interpreted,"disk restore counted as local reuse");
+}
+
 void translation_race() {
     for (const bool late : {false,true}) {
         Memory m;
@@ -280,6 +320,7 @@ int main() try {
     bounded_fallback();
     fault_and_smc();
     translation_race();
+    cache_origin();
     private_stores();
     return 0;
 } catch (const std::exception& e) {

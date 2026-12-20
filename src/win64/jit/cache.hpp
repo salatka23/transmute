@@ -15,6 +15,7 @@ struct CachedBlock {
     unsigned length;
     std::vector<std::uint8_t> source;
     std::vector<std::uint32_t> words;
+    bool from_disk{}; // process-local provenance, never serialized
 };
 
 class CodeCache {

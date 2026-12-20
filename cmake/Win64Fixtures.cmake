@@ -1045,3 +1045,21 @@ win64_fixture(search SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/search.c"
 win64_integration(byte_search search)
 
 include(cmake/Win64Corpus.cmake)
+
+set(WIN64_NATIVE_APPS "" CACHE PATH
+    "Optional matched ARM64 SQLite and Node executables from scripts/win64/fetch-benchmarks.sh")
+if(WIN64_NATIVE_APPS)
+    foreach(app IN ITEMS sqlite node)
+        if(app STREQUAL "node")
+            set(native_name node)
+            set(guest_exe "${WIN64_NODE}")
+        else()
+            set(native_name sqlite3)
+            set(guest_exe "${WIN64_SQLITE}")
+        endif()
+        add_test(NAME win64_${app}_pairs_check COMMAND "${Python3_EXECUTABLE}" -B
+            "${bench_dir}/application.py" "$<TARGET_FILE:transmute-win64>" "${app}"
+            --exe "${guest_exe}" --native "${WIN64_NATIVE_APPS}/${native_name}" --check --count 128)
+        set_tests_properties(win64_${app}_pairs_check PROPERTIES RUN_SERIAL TRUE TIMEOUT 250)
+    endforeach()
+endif()

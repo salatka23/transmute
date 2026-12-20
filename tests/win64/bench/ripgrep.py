@@ -7,16 +7,14 @@ never to the host filesystem cache. Both programs start anew for each sample.
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import platform
 import re
 import shutil
 import signal
-import statistics
 import subprocess
 import tempfile
-import time
+from paired import MODES, launch, summary, timeout
 
 ROOT = Path(__file__).resolve().parents[3]
 VERSION = b"ripgrep 16.0.0 (rev 669cb4c755)"
@@ -24,7 +22,6 @@ PE_SHA = "a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64"
 PATTERN = r"needle-[0-9]{3}"
 COMMON = ("--count-matches", "--no-filename", "--no-config", "--color", "never",
           "--threads", "1", "--mmap", PATTERN)
-MODES = ("cold", "warm", "interp")
 
 
 def corpus(lines):
@@ -38,35 +35,6 @@ def corpus(lines):
     if count != (lines+52)//53 + (lines+100)//101:
         raise ValueError("the two independent corpus checks disagree")
     return data, str(count).encode() + b"\n"
-
-
-def timeout(*unused):
-    raise TimeoutError("ripgrep exceeded its per-process time limit")
-
-
-def launch(command, work, env):
-    # wait4 gives this process's peak RSS. RUSAGE_CHILDREN would retain
-    # the maximum from previous samples. Darwin reports ru_maxrss in bytes.
-    with tempfile.TemporaryFile(dir=work) as out, tempfile.TemporaryFile(dir=work) as err:
-        started = time.monotonic_ns()
-        child = subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=out, stderr=err)
-        signal.alarm(120)
-        try:
-            _, status, usage = os.wait4(child.pid, 0)
-            elapsed = time.monotonic_ns() - started
-            child.returncode = os.waitstatus_to_exitcode(status)
-        finally:
-            signal.alarm(0)
-            if child.returncode is None:
-                child.kill()
-                child.wait()
-        out.seek(0)
-        err.seek(0)
-        stdout, stderr = out.read(), err.read()
-    if child.returncode:
-        raise RuntimeError((command[0], child.returncode, stdout[:128], stderr[-560:]))
-    return {"ns": elapsed, "rss_bytes": usage.ru_maxrss}, stdout, stderr
 
 
 def pair_group(root, data, expected, iteration, runner, native, exe, env):
@@ -112,22 +80,6 @@ def pair_group(root, data, expected, iteration, runner, native, exe, env):
         raise RuntimeError("guest changed input")
     shutil.rmtree(drive)
     return runs
-
-
-def summary(samples, mode):
-    rows = [item[mode] for item in samples]
-    med = statistics.median
-    rates = [row["percent"] for row in rows]
-    low, _, high = statistics.quantiles(rates, n=4, method="inclusive")
-    return dict(mode=mode, pairs=len(rows), native_ms=med(r["native"]["ns"] for r in rows)/1e6,
-                windows_ms=med(r["windows"]["ns"] for r in rows)/1e6, percent=med(rates),
-                q1=low, q3=high, min_percent=min(rates), max_percent=max(rates),
-                native_peak_bytes=max(r["native"]["rss_bytes"] for r in rows),
-                windows_peak_bytes=max(r["windows"]["rss_bytes"] for r in rows),
-                restored_median=med(r["windows"]["persistent_hits"] for r in rows),
-                jit_total=sum(r["windows"]["jit_instructions"] for r in rows),
-                interpreter_total=sum(r["windows"]["interpreted"] for r in rows),
-                fallback_total=sum(r["windows"]["fallback"] for r in rows))
 
 
 def main():

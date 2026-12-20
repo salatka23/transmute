@@ -94,7 +94,10 @@ class Engine::Translator {
                 memory.fetch(pc,source.data(),hit->source.size());
                 if (std::equal(hit->source.begin(),hit->source.end(),source.begin()) && valid(block,pc)) {
                     block.length=hit->length;
-                    ++counters.persistent_hits;
+                    // A long cold launch can recycle its JIT arena and
+                    // republish a block saved earlier in this same run.
+                    if (hit->from_disk) ++counters.persistent_hits;
+                    else ++counters.cache_hits;
                     return publish(block,hit->words);
                 }
             }
