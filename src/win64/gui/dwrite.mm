@@ -714,4 +714,19 @@ std::optional<DirectWrite::Mask> DirectWrite::rasterize(Va layout, float scale) 
     }
 }
 
+std::optional<DirectWrite::Mask> DirectWrite::rasterize_text(
+    Va format, std::u16string_view text, float width, float height, float scale) const {
+    if (text.size() > max_units || !std::isfinite(width) || !std::isfinite(height) ||
+        width < 0 || height < 0) return {};
+    std::lock_guard lock(impl_->mutex);
+    @autoreleasepool {
+        try {
+            const auto& object = impl_->get(format);
+            if (object.kind == Factory) return {};
+            return Shaped(object.format, text, width, height).rasterize(scale);
+        } catch (const Failure&) { return {}; }
+        catch (const std::bad_alloc&) { return {}; }
+    }
+}
+
 } // namespace transmute::win64

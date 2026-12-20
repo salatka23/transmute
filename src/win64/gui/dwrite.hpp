@@ -38,6 +38,8 @@ public:
         std::vector<std::uint8_t> coverage;
     };
     std::optional<Mask> rasterize(Va layout, float scale = 1) const;
+    std::optional<Mask> rasterize_text(Va format, std::u16string_view text, float width,
+                                        float height, float scale = 1) const;
 
 private:
     struct Impl;

@@ -6,6 +6,8 @@
 #include "win64/gui/gui.hpp"
 #include "win64/runtime/vm.hpp"
 
+#include <CoreGraphics/CoreGraphics.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -13,6 +15,8 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <numbers>
+#include <type_traits>
 #include <span>
 #include <string>
 #include <utility>
@@ -43,14 +47,16 @@ constexpr Guid guid(Word first) {
 constexpr Guid unknown{0,0,0,{0xc0,0,0,0,0,0,0,0x46}}, resource = guid(0x2cd90691);
 constexpr Guid render_id = guid(0x2cd90694), brush_id = guid(0x2cd906a8);
 
-enum Kind : unsigned { Factory, Target, Brush };
+enum Kind : unsigned { Factory, Target, Brush, Rectangle, RoundRectangle, Ellipse, Transformed };
 constexpr Guid identity[]{
     {0x06152247,0x6f50,0x465a,{0x92,0x45,0x11,0x8b,0xfd,0x3b,0x60,0x07}},
     {0x1c51bc64,0xde61,0x46fd,{0x98,0x99,0x63,0xa5,0xd8,0xf0,0x39,0x50}},
-    guid(0x2cd906a9)
+    guid(0x2cd906a9), guid(0x2cd906a2), guid(0x2cd906a3), guid(0x2cd906a4), guid(0x2cd906bb)
 };
-constexpr Name tags[]{"D2D.Factory.", "D2D.DC.", "D2D.Solid."};
-constexpr unsigned slots[]{17, 58, 10};
+constexpr Name tags[]{"D2D.Factory.", "D2D.DC.", "D2D.Solid.", "D2D.Rect.",
+                      "D2D.Round.", "D2D.Ellipse.", "D2D.Transformed."};
+constexpr unsigned slots[]{17, 58, 10, 18, 18, 18, 19};
+static_assert(std::size(slots) == std::size(tags) && std::size(slots) == std::size(identity));
 
 struct Pair { float x{}, y{}; };
 struct UintPair { Word x{}, y{}; };
@@ -167,6 +173,136 @@ struct Device {
         auto r = map(b.right, b.top), s = map(b.left, b.bottom);
         return {std::min({p.x, q.x, r.x, s.x}), std::min({p.y, q.y, r.y, s.y}),
                 std::max({p.x, q.x, r.x, s.x}), std::max({p.y, q.y, r.y, s.y})};
+    }
+};
+
+struct RoundedRect { Bounds box; float x, y; };
+struct Oval { Pair center; float x, y; };
+static_assert(sizeof(RoundedRect) == 24 && sizeof(Oval) == 16);
+
+using Path = std::unique_ptr<std::remove_pointer_t<CGPathRef>, decltype(&CGPathRelease)>;
+using Context = std::unique_ptr<std::remove_pointer_t<CGContextRef>, decltype(&CGContextRelease)>;
+
+Path path(CGPathRef result) {
+    if (!result) throw Failure{no_memory};
+    return Path(result, CGPathRelease);
+}
+
+CGAffineTransform affine(const Matrix& m) {
+    if (!m.valid()) throw Failure{invalid};
+    return CGAffineTransformMake(m.xx, m.xy, m.yx, m.yy, m.x, m.y);
+}
+
+CGAffineTransform optional_transform(Call& c, unsigned i) {
+    return c.arg(i) ? affine(read<Matrix>(c, i)) : CGAffineTransformIdentity;
+}
+
+CGAffineTransform concatenate(CGAffineTransform a, CGAffineTransform b) {
+    const auto m = CGAffineTransformConcat(a, b);
+    for (auto v : {m.a, m.b, m.c, m.d, m.tx, m.ty})
+        if (!std::isfinite(v) || std::abs(v) > 1e15) throw Failure{invalid};
+    return m;
+}
+
+float positive(Call& c, unsigned i) {
+    const auto value = c.fp<float>(i);
+    if (!std::isfinite(value) || value < 0) throw Failure{invalid};
+    return value;
+}
+
+Pair point(Call& c, unsigned i) {
+    auto p = std::bit_cast<Pair>(c.arg(i));
+    if (!valid(p)) throw Failure{invalid};
+    return p;
+}
+
+Path stroke(CGPathRef source, float width, Va style) {
+    if (style) throw Failure{unsupported};
+    return path(CGPathCreateCopyByStrokingPath(source, nullptr, width,
+                                                kCGLineCapButt, kCGLineJoinMiter, 10));
+}
+
+Bounds extent(CGPathRef p) {
+    auto r = CGPathGetPathBoundingBox(p);
+    if (CGRectIsNull(r)) return {};
+    return {float(CGRectGetMinX(r)), float(CGRectGetMinY(r)),
+            float(CGRectGetMaxX(r)), float(CGRectGetMaxY(r))};
+}
+
+// The factory produces immutable shapes. A creation transform is applied
+// before stroking. The render target's world transform applies afterwards.
+struct Geometry {
+    Kind kind{};
+    RoundedRect rect{};
+    Oval oval{};
+    Va source{};
+    unsigned depth{};
+    Matrix relative;
+    CGAffineTransform baked{CGAffineTransformIdentity};
+
+    static Geometry make(Call& c, Kind kind, unsigned i) {
+        Geometry g;
+        g.kind = kind;
+        if (kind == Ellipse) {
+            g.oval = read<Oval>(c, i);
+            auto [p, x, y] = g.oval;
+            if (!valid(p) || !valid({x,y}) || x < 0 || y < 0) throw Failure{invalid};
+            g.rect = {{p.x-x, p.y-y, p.x+x, p.y+y}, x, y};
+        } else if (kind == RoundRectangle) g.rect = read<RoundedRect>(c, i);
+        else g.rect = {bounds(c, i), 0, 0};
+        const auto& [b, x, y] = g.rect;
+        if (!valid({b.left, b.top}) || !valid({b.right, b.bottom}) || !valid({x, y}) ||
+            b.left > b.right || b.top > b.bottom || x < 0 || y < 0) throw Failure{invalid};
+        return g;
+    }
+
+    double width() const { return double(rect.box.right) - rect.box.left; }
+    double height() const { return double(rect.box.bottom) - rect.box.top; }
+    double rx() const { return std::min<double>(rect.x, width() / 2); }
+    double ry() const { return std::min<double>(rect.y, height() / 2); }
+
+    Path outline() const {
+        auto box = CGRectMake(rect.box.left, rect.box.top, width(), height());
+        if (kind == Ellipse) return path(CGPathCreateWithEllipseInRect(box, &baked));
+        if (kind == RoundRectangle && rx() && ry())
+            return path(CGPathCreateWithRoundedRect(box, rx(), ry(), &baked));
+        return path(CGPathCreateWithRect(box, &baked));
+    }
+
+    Bounds box(CGAffineTransform world) const {
+        // The support of a rounded rectangle is the sum of the inner
+        // rectangle's projected half-width and the corner ellipse's radius.
+        auto m = concatenate(baked, world);
+        auto center = CGPointApplyAffineTransform(
+            CGPointMake(rect.box.left + width()/2, rect.box.top + height()/2), m);
+        auto half = [&](double x, double y) {
+            return std::abs(x)*(width()/2 - rx()) + std::abs(y)*(height()/2 - ry()) +
+                   std::hypot(x*rx(), y*ry());
+        };
+        auto x = half(m.a, m.c), y = half(m.b, m.d);
+        return {float(center.x-x), float(center.y-y), float(center.x+x), float(center.y+y)};
+    }
+
+    double area(CGAffineTransform world) const {
+        auto m = concatenate(baked, world);
+        return (width()*height() - (4 - std::numbers::pi)*rx()*ry()) * std::abs(m.a*m.d - m.b*m.c);
+    }
+
+    double length(CGAffineTransform world) const {
+        auto m = concatenate(baked, world);
+        const auto horizontal = std::hypot(m.a, m.b), vertical = std::hypot(m.c, m.d);
+        if (!rx() || !ry()) return 2*(width()*horizontal + height()*vertical);
+        // Four corner arcs together trace one complete transformed ellipse.
+        // Integrate speed over half a turn and use central symmetry.
+        double arcs{};
+        constexpr int steps = 256;
+        for (int i = 0; i < steps; ++i) {
+            auto a = (i+.5)*std::numbers::pi / steps;
+            auto dx = -rx()*std::sin(a), dy = ry()*std::cos(a);
+            arcs += std::hypot(m.a*dx + m.c*dy, m.b*dx + m.d*dy);
+        }
+        return 2*((width()-2*rx())*horizontal + (height()-2*ry())*vertical +
+                  arcs*std::numbers::pi / steps);
     }
 };
 
@@ -310,6 +446,52 @@ struct Batch {
         }
     }
 
+    void shape(const Device& device, CGPathRef outline, Color color, bool aliased) {
+        if (!color.a || clip().empty() || !device.determinant()) return;
+        CGAffineTransform m{device.xx, device.xy, device.yx, device.yy, device.x, device.y};
+        auto pixels_path = path(CGPathCreateCopyByTransformingPath(outline, &m));
+        auto b = CGPathGetPathBoundingBox(pixels_path.get());
+        if (CGRectIsEmpty(b)) return;
+        Box box{CGRectGetMinX(b), CGRectGetMinY(b), CGRectGetMaxX(b), CGRectGetMaxY(b)};
+        if (!(std::abs(box.left) < 1e9 && std::abs(box.top) < 1e9 &&
+              std::abs(box.right) < 1e9 && std::abs(box.bottom) < 1e9)) throw Failure{invalid};
+        const auto r = box.pixels(clip(), false);
+        if (r.empty()) return;
+        if (aliased) {
+            // Quartz's non-AA rasterizer includes partially covered pixels.
+            // Direct2D aliased geometry samples the pixel center instead.
+            touch(r);
+            for (int y = r.top; y < r.bottom; ++y) {
+                for (int x = r.left; x < r.right; ++x) {
+                    if (!CGPathContainsPoint(pixels_path.get(), nullptr, CGPointMake(x+.5,y+.5), false))
+                        continue;
+                    auto& dest = pixels[y*width+x];
+                    dest = over(dest, color, 1);
+                }
+            }
+            return;
+        }
+        int w = r.right - r.left, h = r.bottom - r.top;
+        std::vector<std::uint8_t> coverage(w*h);
+        Context mask(CGBitmapContextCreate(coverage.data(), w, h, 8, w, nullptr, kCGImageAlphaOnly),
+                     CGContextRelease);
+        if (!mask) throw Failure{no_memory};
+        CGContextTranslateCTM(mask.get(), -r.left, r.bottom);
+        CGContextScaleCTM(mask.get(), 1, -1);
+        CGContextSetShouldAntialias(mask.get(), true);
+        CGContextAddPath(mask.get(), pixels_path.get());
+        CGContextFillPath(mask.get());
+        CGContextFlush(mask.get());
+        touch(r);
+        for (int y = r.top; y < r.bottom; ++y) {
+            for (int x = r.left; x < r.right; ++x) {
+                auto alpha = coverage[(y-r.top)*w + x-r.left];
+                auto& dest = pixels[y*width+x];
+                if (alpha) dest = over(dest, color, alpha / 255.);
+            }
+        }
+    }
+
     void text(const Device& matrix, Pair origin, const DirectWrite::Mask& mask,
               float scale, Color color, Word options, bool aliased) {
         if (!mask.width || !mask.height || !color.a || !matrix.determinant()) return;
@@ -407,12 +589,14 @@ struct Object {
     Word refs{1};
     Va factory{}, domain{};
     std::unique_ptr<Rendering> rendering;
+    std::unique_ptr<Geometry> geometry;
     BrushProperties brush;
     Color ink;
 
     bool supports(const Guid& id) const {
         if (id == unknown || id == identity[kind]) return true;
         if (kind == Factory) return false;
+        if (geometry) return id == resource || id == guid(0x2cd906a1);
         return id == resource || id == (kind == Target ? render_id : brush_id);
     }
 };
@@ -447,7 +631,7 @@ struct Direct2D::Impl {
     RegisterService service;
     mutable std::mutex mutex;
     std::map<Va, Object> objects;
-    std::array<Va, 3> tables{};
+    std::array<Va, std::size(slots)> tables{};
     Va next_domain{1};
 
     Impl(Memory& m, VirtualMemory& v, Gui& g, DirectWrite& t)
@@ -482,6 +666,7 @@ struct Direct2D::Impl {
 
     Va create(Object obj) {
         auto parent = obj.factory;
+        auto source = obj.geometry ? obj.geometry->source : 0;
         const auto methods = table(obj.kind);
         auto address = allocate({&methods, 1});
         try {
@@ -491,6 +676,7 @@ struct Direct2D::Impl {
             throw;
         }
         if (parent) ++get(parent).refs;
+        if (source) ++get(source).refs;
         return address;
     }
 
@@ -498,8 +684,10 @@ struct Direct2D::Impl {
         auto& object = get(address);
         if (--object.refs) return object.refs;
         auto parent = object.factory;
+        auto source = object.geometry ? object.geometry->source : 0;
         objects.erase(address);
         vm.release(address);
+        if (source) release(source);
         if (parent) release(parent);
         return 0;
     }
@@ -512,6 +700,77 @@ struct Direct2D::Impl {
         return 0;
     }
 
+    Word make_geometry(Call& c, Word slot) {
+        auto output = slot == 9 ? 3u : 2u;
+        put(c, output, Va{});
+        Object obj;
+        obj.factory = c.arg(0);
+        if (slot == 9) {
+            const auto& original = get(c.arg(1));
+            if (!original.geometry) return invalid;
+            if (original.factory != obj.factory) return wrong_factory;
+            obj.kind = Transformed;
+            obj.geometry = std::make_unique<Geometry>(*original.geometry);
+            auto& shape = *obj.geometry;
+            if (++shape.depth > 128) return no_memory;
+            shape.source = c.arg(1);
+            shape.relative = read<Matrix>(c, 2);
+            shape.baked = concatenate(shape.baked, affine(shape.relative));
+        } else {
+            obj.kind = slot == 5 ? Rectangle : slot == 6 ? RoundRectangle : Ellipse;
+            obj.geometry = std::make_unique<Geometry>(Geometry::make(c, obj.kind, 1));
+        }
+        put(c, output, create(std::move(obj)));
+        return 0;
+    }
+
+    Word geometry_method(Call& c, Object& obj, Word slot) {
+        const auto& g = *obj.geometry;
+        switch (slot) {
+        case 4: put(c, 2, g.box(optional_transform(c, 1))); break;
+        case 5: {
+            auto width = positive(c, 1);
+            auto world = optional_transform(c, 3);
+            positive(c, 4);
+            auto outline = stroke(g.outline().get(), width, c.arg(2));
+            auto widened = path(CGPathCreateCopyByTransformingPath(outline.get(), &world));
+            put(c, 5, extent(widened.get()));
+            break;
+        }
+        case 6: case 7: {
+            bool border = slot == 6;
+            auto p = point(c, 1);
+            auto world = optional_transform(c, border ? 4 : 2);
+            positive(c, border ? 5 : 3);
+            auto outline = g.outline();
+            if (border) outline = stroke(outline.get(), positive(c, 2), c.arg(3));
+            // CGPathContainsPoint's transform argument maps the point.
+            // Direct2D instead applies worldTransform to the geometry.
+            auto shape = path(CGPathCreateCopyByTransformingPath(outline.get(), &world));
+            auto inside = CGPathContainsPoint(shape.get(), nullptr, CGPointMake(p.x,p.y), false);
+            put(c, border ? 6 : 4, Word(inside));
+            break;
+        }
+        case 13: case 14: {
+            auto world = optional_transform(c, 1);
+            positive(c, 2);
+            put(c, 3, float(slot == 13 ? g.area(world) : g.length(world)));
+            break;
+        }
+        case 17:
+            if (obj.kind == Transformed) {
+                put(c, 1, g.source);
+                ++get(g.source).refs;
+            } else if (obj.kind == Rectangle) put(c, 1, g.rect.box);
+            else if (obj.kind == Ellipse) put(c, 1, g.oval);
+            else put(c, 1, g.rect);
+            break;
+        case 18: put(c, 1, g.relative); break;
+        default: return unimplemented;
+        }
+        return 0;
+    }
+
     Word factory_method(Call& c, Word slot) {
         if (slot == 3) return 0; // ReloadSystemMetrics, fixed virtual desktop.
         if (slot == 4) {
@@ -519,6 +778,7 @@ struct Direct2D::Impl {
             put(c, 2, 96.f);
             return 0;
         }
+        if ((slot >= 5 && slot <= 7) || slot == 9) return make_geometry(c, slot);
         if (slot != 16) return unimplemented;
         put(c, 2, Va{});
         auto props = read<Properties>(c, 1);
@@ -560,18 +820,61 @@ struct Direct2D::Impl {
         return result;
     }
 
-    void draw_text(Call& c, Object& target) {
+    void draw_shape(Call& c, Object& target, Word slot) {
         auto& rt = *target.rendering;
-        auto origin = std::bit_cast<Pair>(c.arg(1));
-        if (!valid(origin)) throw Failure{invalid};
-        auto color = ink(c.arg(3), target);
-        auto options = Word(c.arg(4));
-        if (options & ~3u) throw Failure{unsupported};
+        const auto color = ink(c.arg(slot == 15 ? 3 : 2), target);
+        auto draw = [&](CGPathRef outline) {
+            rt.batch->shape(rt.device(), outline, color, rt.antialias != 0);
+        };
+        if (slot == 15) {
+            auto a = point(c, 1), b = point(c, 2);
+            auto* line = CGPathCreateMutable();
+            auto owned = path(line);
+            CGPathMoveToPoint(line, nullptr, a.x, a.y);
+            CGPathAddLineToPoint(line, nullptr, b.x, b.y);
+            draw(stroke(line, positive(c, 4), c.arg(5)).get());
+            return;
+        }
+        Geometry shape;
+        if (slot == 22 || slot == 23) {
+            const auto& obj = get(c.arg(1));
+            if (!obj.geometry) throw Failure{invalid};
+            if (obj.factory != target.factory) throw Failure{wrong_factory};
+            if (slot == 23 && c.arg(3)) throw Failure{unsupported};
+            shape = *obj.geometry;
+        } else {
+            auto kind = slot == 16 ? Rectangle : slot < 20 ? RoundRectangle : Ellipse;
+            shape = Geometry::make(c, kind, 1);
+        }
+        auto outline = shape.outline();
+        if (!(slot & 1)) outline = stroke(outline.get(), positive(c, 3), c.arg(4));
+        draw(outline.get());
+    }
+
+    void draw_text(Call& c, Object& target, bool layout) {
+        auto& rt = *target.rendering;
+        auto color = ink(c.arg(layout ? 3 : 5), target);
+        auto options = Word(c.arg(layout ? 4 : 6));
+        if ((options & ~3u) || (!layout && Word(c.arg(7)))) throw Failure{unsupported};
         auto world = rt.device();
         if (!world.determinant()) return;
         auto factor = std::max(std::hypot(world.xx, world.xy), std::hypot(world.yx, world.yy));
         auto scale = float(std::clamp(factor, 1., 64.));
-        auto mask = text.rasterize(c.arg(2), scale);
+        std::optional<DirectWrite::Mask> mask;
+        Pair origin;
+        if (layout) {
+            origin = point(c, 1);
+            mask = text.rasterize(c.arg(2), scale);
+        } else {
+            const auto length = Word(c.arg(2));
+            if (length > (1u << 20)) throw Failure{invalid};
+            const auto rect = bounds(c, 4);
+            std::u16string string(length, 0);
+            if (length) memory.read(c.arg(1), string.data(), length * 2);
+            origin = {rect.left, rect.top};
+            mask = text.rasterize_text(c.arg(3), string, rect.right - rect.left,
+                                       rect.bottom - rect.top, scale);
+        }
         if (!mask) throw Failure{invalid};
         if (!(options & 1) && !world.xy && !world.yx) {
             // Snap the first baseline in physical pixels, not in DIPs.
@@ -627,10 +930,13 @@ struct Direct2D::Impl {
         if (rt.error) return 0;
         if (!rt.drawing || !rt.batch) throw Failure{wrong_state};
         switch (slot) {
+        case 15: case 16: case 18: case 19: case 20: case 21: case 22: case 23:
+            draw_shape(c, target, slot);
+            break;
         case 17:
             rt.batch->fill(rt.device(), bounds(c, 1), ink(c.arg(2), target), rt.antialias != 0);
             break;
-        case 28: draw_text(c, target); break;
+        case 27: case 28: draw_text(c, target, slot == 28); break;
         case 45: {
             auto b = bounds(c, 1);
             if (Word(c.arg(2)) > 1) throw Failure{invalid};
@@ -677,6 +983,7 @@ struct Direct2D::Impl {
             return 0;
         }
         if (obj.kind == Brush) return brush_method(c, obj, slot);
+        if (obj.geometry) return geometry_method(c, obj, slot);
         // Draw commands are void. Surface the first error and its tags from
         // Flush or EndDraw, without overwriting subsequent guest registers.
         if (slot < 15 || slot >= 49 || slot == 42) return target_method(c, obj, slot);
