@@ -15,8 +15,18 @@ class Texture;
 using Image = std::shared_ptr<Texture>;
 class Function;
 class Buffer;
+class Sampler;
 using Shader = std::shared_ptr<Function>;
 using Vertices = std::shared_ptr<Buffer>;
+using Sampling = std::shared_ptr<Sampler>;
+enum class Address { Repeat, Mirror, Clamp };
+struct DrawResources {
+    std::array<Image, 8> textures{};
+    std::array<Sampling, 8> samplers{};
+    Vertices indices;
+    unsigned index_offset{}, index_size{};
+    std::int32_t base_vertex{};
+};
 struct Attribute { unsigned index, offset; };
 struct Viewport { float left, top, width, height, near_z, far_z; };
 
@@ -36,10 +46,11 @@ public:
     void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch);
     Shader compile(std::string_view msl, bool vertex);
     Vertices vertices(std::span<const std::byte> bytes);
+    Sampling sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w);
     std::uint64_t draw(const Image& image, const Shader& vertex, const Shader& pixel,
                        const Vertices& buffer, std::span<const Attribute> attributes,
                        const Viewport& viewport, unsigned stride, unsigned offset,
-                       unsigned first, unsigned count);
+                       unsigned first, unsigned count, const DrawResources& resources = {});
     void upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch);
 
 private:

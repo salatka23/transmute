@@ -91,7 +91,7 @@ struct Words {
 // symbol name or other arbitrary guest string is spliced into Metal source.
 struct Lowering {
     Program program;
-    Mask inputs, outputs, declared_in, declared_out, assigned;
+    Mask inputs, outputs, declared_in, declared_out, assigned, resources, samplers;
     std::string body;
     bool vertex{};
 
@@ -124,6 +124,23 @@ struct Lowering {
         if (vertex) program.msl += "struct Outputs {\n" + out + "};\n";
         program.msl += vertex ? "vertex Outputs tm_vertex(" : "fragment float4 tm_pixel(";
         if (!in.empty()) program.msl += "Inputs src [[stage_in]]";
+    }
+
+    void parameters() {
+        bool comma = inputs.any();
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto slot = std::to_string(i);
+            if (program.textures & (1u << i)) {
+                if (comma) program.msl += ", ";
+                program.msl += "texture2d<float> t" + slot + " [[texture(" + slot + ")]]";
+                comma = true;
+            }
+            if (program.samplers & (1u << i)) {
+                if (comma) program.msl += ", ";
+                program.msl += "sampler s" + slot + " [[sampler(" + slot + ")]]";
+                comma = true;
+            }
+        }
         program.msl += vertex ? ") {\nOutputs dst;\n" : ") {\nfloat4 dst;\n";
     }
 
@@ -136,6 +153,19 @@ struct Lowering {
 
     void declaration(unsigned opcode, Dword controls, Words& words) {
         check(body.empty());
+        if (opcode == 88 || opcode == 90) {
+            check(!vertex);
+            if (opcode == 88) { // dcl_resource_texture2d, four float components
+                auto index = operand(words, 0x107000);
+                check(controls == 3 && !resources[index] && words.read() == 0x5555);
+                resources.set(index);
+            } else { // dcl_sampler mode_default
+                auto index = operand(words, 0x106000);
+                check(!controls && !samplers[index]);
+                samplers.set(index);
+            }
+            return;
+        }
         const bool input = opcode == 95 || opcode == 98;
         auto index = operand(words, input ? 0x1010f2 : 0x1020f2);
         if (input) {
@@ -152,6 +182,13 @@ struct Lowering {
         }
     }
 
+    static std::string swizzle(Dword token) {
+        std::string result = ".";
+        for (unsigned component = 0; component < 4; ++component)
+            result += "xyzw"[(token >> (4 + 2 * component)) & 3];
+        return result;
+    }
+
     std::string source(Words& words) {
         auto token = words.read();
         if (token == 0x4002) { // immediate32 float4, preserve the original bits
@@ -166,21 +203,27 @@ struct Lowering {
         check((token & ~0xff0u) == 0x101006);
         const auto index = words.read();
         check(index < 8 && declared_in[index]);
-        auto expression = "src.v" + std::to_string(index) + ".";
-        for (unsigned component = 0; component < 4; ++component)
-            expression += "xyzw"[(token >> (4 + 2 * component)) & 3];
-        return expression;
+        return "src.v" + std::to_string(index) + swizzle(token);
     }
 
     void instruction(Dword opcode, Dword controls, Words& words) {
-        if (opcode == 95 || opcode == 98 || opcode == 101 || opcode == 103)
+        if (opcode == 88 || opcode == 90 || opcode == 95 || opcode == 98 || opcode == 101 || opcode == 103)
             return declaration(opcode, controls, words);
-        check(!controls && (opcode == 54 || opcode == 0 || opcode == 56)); // mov, add, mul
+        check(!controls && (opcode == 54 || opcode == 0 || opcode == 56 || (!vertex && opcode == 69)));
         check(inputs == declared_in && outputs == declared_out);
         const auto index = operand(words, 0x1020f2);
         check(outputs[index]);
         auto expression = source(words);
-        if (opcode != 54) expression += (opcode == 0 ? " + " : " * ") + source(words);
+        if (opcode == 69) { // sample dest, uv, texture, sampler
+            const auto shape = words.read(), texture = words.read();
+            check((shape & ~0xff0u) == 0x107006 && texture < 8 && resources[texture]);
+            const auto sampler = operand(words, 0x106000);
+            check(samplers[sampler]);
+            program.textures |= 1u << texture;
+            program.samplers |= 1u << sampler;
+            expression = "t" + std::to_string(texture) + ".sample(s" + std::to_string(sampler) +
+                         ", (" + expression + ").xy)" + swizzle(shape);
+        } else if (opcode != 54) expression += (opcode == 0 ? " + " : " * ") + source(words);
         body += (vertex ? "dst.v" + std::to_string(index) : std::string("dst")) + " = " + expression + ";\n";
         assigned.set(index);
     }
@@ -198,6 +241,7 @@ struct Lowering {
             check(length && !(op >> 31) && 4 * (length - 1) <= shader.data.size());
             if (op == 0x0100003e) { // ret
                 check(shader.data.empty() && assigned == outputs && outputs.any());
+                parameters();
                 program.msl += body + "return dst;\n}\n";
                 return std::move(program);
             }

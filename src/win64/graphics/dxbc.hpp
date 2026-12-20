@@ -19,6 +19,8 @@ struct Program {
     Stage stage{};
     std::vector<Semantic> inputs, outputs;
     std::string msl;
+    // Register masks for sampled PS textures and samplers, slots 0..7.
+    std::uint8_t textures{}, samplers{};
 };
 
 // Restricted DXContainer 1.0, SHDR shader model 4.0, float4 registers.

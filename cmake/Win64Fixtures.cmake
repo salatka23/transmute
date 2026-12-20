@@ -340,7 +340,7 @@ win64_integration(associations associations)
 
 set(graphics_tests "${PROJECT_SOURCE_DIR}/tests/win64/graphics")
 win64_import_library(d3d11 "${graphics_tests}")
-foreach(program d3d11 triangle swapchain)
+foreach(program d3d11 triangle swapchain texture)
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
         LIBS "${kernel_lib}" "${guest_dir}/d3d11.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
         HEADERS "${api_header}"

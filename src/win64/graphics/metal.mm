@@ -3,7 +3,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 
 namespace transmute::win64::metal {
@@ -17,6 +19,11 @@ public:
 class Function {
 public:
     id<MTLFunction> object;
+};
+
+class Sampler {
+public:
+    id<MTLSamplerState> object;
 };
 
 class Buffer {
@@ -147,10 +154,35 @@ Vertices Queue::vertices(std::span<const std::byte> bytes) {
     }
 }
 
+Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w) {
+    auto mode = [](Address address) {
+        switch (address) {
+        case Address::Repeat: return MTLSamplerAddressModeRepeat;
+        case Address::Mirror: return MTLSamplerAddressModeMirrorRepeat;
+        case Address::Clamp: return MTLSamplerAddressModeClampToEdge;
+        }
+        throw std::invalid_argument("invalid texture address mode");
+    };
+    @autoreleasepool {
+        auto* desc = [[MTLSamplerDescriptor alloc] init];
+        desc.normalizedCoordinates = YES;
+        desc.sAddressMode = mode(u);
+        desc.tAddressMode = mode(v);
+        desc.rAddressMode = mode(w);
+        desc.minFilter = min_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        desc.magFilter = mag_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        desc.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        auto result = std::make_shared<Sampler>();
+        result->object = [impl_->device newSamplerStateWithDescriptor:desc];
+        if (!result->object) throw std::bad_alloc();
+        return result;
+    }
+}
+
 std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader& pixel,
                           const Vertices& buffer, std::span<const Attribute> attributes,
                           const Viewport& viewport, unsigned stride, unsigned offset,
-                          unsigned first, unsigned count) {
+                          unsigned first, unsigned count, const DrawResources& resources) {
     if (!image || !image->render_target || !vertex || !pixel || !buffer || !count ||
         attributes.empty() || !stride || stride > 2048 || stride % 4 || offset % 4)
         throw std::invalid_argument("incomplete Metal draw");
@@ -159,7 +191,28 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         inputs.layouts[0].stride = stride;
         inputs.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
         inputs.layouts[0].stepRate = 1;
-        const auto last = (std::uint64_t{first} + count - 1) * stride + offset;
+        std::uint64_t last_vertex = std::uint64_t{first} + count - 1;
+        std::uint64_t index_offset{};
+        if (const auto& indices = resources.indices) {
+            const auto size = resources.index_size;
+            index_offset = resources.index_offset + std::uint64_t{first} * size;
+            if ((size != 2 && size != 4) || index_offset % size ||
+                index_offset + std::uint64_t{count} * size > indices->object.length)
+                throw std::invalid_argument("index fetch outside Metal buffer");
+            // Immutable shared buffers permit a checked fetch range before
+            // any command is sent to Metal. Preserve negative base vertices.
+            const auto* values = static_cast<const std::byte*>(indices->object.contents) + index_offset;
+            last_vertex = 0;
+            for (std::uint64_t i = 0; i < count; ++i) {
+                std::uint32_t value{};
+                std::memcpy(&value, values + i*size, size);
+                const auto vertex_id = std::int64_t{value} + resources.base_vertex;
+                if (vertex_id < 0 || vertex_id > UINT32_MAX)
+                    throw std::invalid_argument("indexed vertex out of range");
+                last_vertex = std::max(last_vertex, std::uint64_t(vertex_id));
+            }
+        }
+        const auto last = last_vertex * stride + offset;
         for (auto attr : attributes) {
             if (attr.index >= 8 || attr.offset > stride || stride - attr.offset < 16 ||
                 last + attr.offset + 16 > buffer->object.length)
@@ -194,7 +247,18 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                                          viewport.near_z, viewport.far_z}];
         [encoder setFrontFacingWinding:MTLWindingClockwise];
         [encoder setCullMode:MTLCullModeBack];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
+        for (unsigned i = 0; i < resources.textures.size(); ++i) {
+            if (const auto& tex = resources.textures[i])
+                [encoder setFragmentTexture:tex->object atIndex:i];
+            if (const auto& sampler = resources.samplers[i])
+                [encoder setFragmentSamplerState:sampler->object atIndex:i];
+        }
+        if (const auto& indices = resources.indices) {
+            const auto type = resources.index_size == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:type
+                              indexBuffer:indices->object indexBufferOffset:index_offset
+                            instanceCount:1 baseVertex:resources.base_vertex baseInstance:0];
+        } else [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
         [encoder endEncoding];
         return complete(commands);
     }

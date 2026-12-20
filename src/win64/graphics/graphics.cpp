@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <string>
@@ -25,7 +26,10 @@ constexpr Dword cpu_read = 0x20000, cpu_write = 0x10000;
 constexpr Dword rgba8 = 28, bgra8 = 87, view_texture2d = 4;
 constexpr Va graphics_budget = 512ull << 20;
 
-enum Kind : unsigned { Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, SwapChain, KindCount };
+enum Kind : unsigned {
+    Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, SwapChain,
+    ShaderView, Sampler, KindCount
+};
 struct Failure { Dword code; };
 
 struct Guid {
@@ -49,7 +53,9 @@ constexpr Guid interfaces[KindCount] = {
     {0xe4819ddc,0x4cf0,0x4025,{0xbd,0x26,0x5d,0xe8,0x2a,0x3e,0x07,0xb7}},
     {0x3b301d64,0xd678,0x4289,{0x88,0x97,0x22,0xf8,0x92,0x8b,0x72,0xf3}},
     {0xea82e40d,0x51dc,0x4f33,{0x93,0xd4,0xdb,0x7c,0x91,0x25,0xae,0x8c}},
-    {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}}
+    {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}},
+    {0xb0e06fe0,0x8192,0x4e1a,{0xb1,0xca,0x36,0xd7,0x41,0x47,0x10,0xb2}},
+    {0xda6fea51,0x564c,0x4487,{0x98,0x10,0xf0,0xd0,0xf9,0xb4,0xe3,0xa5}}
 };
 
 struct Description {
@@ -62,6 +68,16 @@ static_assert(sizeof(Guid) == 16 && sizeof(Description) == 44 && sizeof(Mapping)
 struct InputElement { Va name; Dword index, format, slot, offset, classification, step; };
 struct BufferDescription { Dword size, usage, bind, cpu, misc, stride; };
 static_assert(sizeof(InputElement) == 32 && sizeof(BufferDescription) == 24 && sizeof(metal::Viewport) == 24);
+
+struct SamplerDesc {
+    Dword filter, u, v, w;
+    float bias;
+    Dword anisotropy, comparison;
+    std::array<float, 4> border;
+    float minimum, maximum;
+    bool operator==(const SamplerDesc&) const = default;
+};
+static_assert(sizeof(SamplerDesc) == 52);
 
 struct ChainDesc {
     Dword width, height, numerator, denominator, format, scanline, scaling;
@@ -77,8 +93,9 @@ struct Chain {
 };
 
 struct DrawState {
-    Va target{}, layout{}, vertices{}, vertex{}, pixel{};
-    Dword topology{}, stride{}, offset{};
+    Va target{}, layout{}, vertices{}, vertex{}, pixel{}, indices{};
+    Dword topology{}, stride{}, offset{}, index_format{}, index_offset{};
+    std::array<Va, 8> resources{}, samplers{};
     metal::Viewport viewport{};
 };
 
@@ -98,6 +115,8 @@ struct Object {
     dxbc::Program program;
     std::vector<metal::Attribute> attributes;
     std::unique_ptr<Chain> chain;
+    SamplerDesc sampler_desc{};
+    metal::Sampling sampler;
 };
 
 // Vtables contain only guest service tokens. Unsupported entries keep their
@@ -105,15 +124,17 @@ struct Object {
 struct Slot { unsigned index; Name name; };
 constexpr Slot common[] = {{0,"QueryInterface"},{1,"AddRef"},{2,"Release"}};
 constexpr Slot device[] = {
-    {3,"CreateBuffer"}, {5,"CreateTexture2D"}, {9,"CreateRenderTargetView"}, {11,"CreateInputLayout"},
+    {3,"CreateBuffer"}, {5,"CreateTexture2D"}, {7,"CreateShaderResourceView"}, {9,"CreateRenderTargetView"},
+    {11,"CreateInputLayout"}, {23,"CreateSamplerState"},
     {12,"CreateVertexShader"}, {15,"CreatePixelShader"}, {37,"GetFeatureLevel"},
     {38,"GetCreationFlags"}, {39,"GetDeviceRemovedReason"}, {40,"GetImmediateContext"}
 };
 constexpr Slot context[] = {
-    {3,"GetDevice"}, {9,"PSSetShader"}, {11,"VSSetShader"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
-    {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {24,"IASetPrimitiveTopology"},
+    {3,"GetDevice"}, {8,"PSSetShaderResources"}, {9,"PSSetShader"}, {10,"PSSetSamplers"},
+    {11,"VSSetShader"}, {12,"DrawIndexed"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
+    {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"}, {24,"IASetPrimitiveTopology"},
     {33,"OMSetRenderTargets"}, {44,"RSSetViewports"}, {47,"CopyResource"}, {50,"ClearRenderTargetView"},
-    {110,"ClearState"},
+    {73,"PSGetShaderResources"}, {75,"PSGetSamplers"}, {80,"IAGetIndexBuffer"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
 constexpr Slot swap_chain[] = {
@@ -122,6 +143,8 @@ constexpr Slot swap_chain[] = {
 };
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
 constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
+constexpr Slot sampled_view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"ShaderViewDescription"}};
+constexpr Slot sampler[] = {{3,"GetDevice"}, {7,"SamplerDescription"}};
 constexpr Slot device_child[] = {{3,"GetDevice"}};
 constexpr Slot view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"ViewDescription"}};
 struct Interface { Name name; unsigned count; std::span<const Slot> slots; };
@@ -130,14 +153,15 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11Texture2D",11,texture}, {"ID3D11RenderTargetView",9,view},
     {"ID3D11Buffer",11,buffer}, {"ID3D11InputLayout",7,device_child},
     {"ID3D11VertexShader",7,device_child}, {"ID3D11PixelShader",7,device_child},
-    {"IDXGISwapChain",18,swap_chain}
+    {"IDXGISwapChain",18,swap_chain}, {"ID3D11ShaderResourceView",9,sampled_view},
+    {"ID3D11SamplerState",8,sampler}
 };
 
 bool accepts(Kind kind, const Guid& id) {
     if (kind == SwapChain)
         return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind];
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
-           ((kind == Texture || kind == Buffer) && id == resource) || (kind == View && id == base_view);
+           ((kind == Texture || kind == Buffer) && id == resource) || ((kind == View || kind == ShaderView) && id == base_view);
 }
 
 Dword feature_level(Call& c) {
@@ -420,7 +444,10 @@ struct Graphics::Impl {
             (desc.format != rgba8 && desc.format != bgra8)) return unsupported;
         if (desc.usage == staging) {
             if (desc.bind || !desc.cpu || desc.cpu & ~(cpu_read | cpu_write)) return invalid;
-        } else if (desc.usage != 0 || desc.cpu || (desc.bind & ~(render_target | shader_resource))) return unsupported;
+        } else {
+            if (desc.usage > 1 || desc.cpu || (desc.bind & ~(render_target | shader_resource))) return unsupported;
+            if (desc.usage == 1 && (!c.arg(2) || (desc.bind & render_target))) return invalid;
+        }
         if (!out) return 1; // S_FALSE, descriptor validation without creation
         if (allocated_bytes + desc.size() > graphics_budget) return no_memory;
         auto format = desc.format == rgba8 ? metal::Format::Rgba8 : metal::Format::Bgra8;
@@ -451,6 +478,56 @@ struct Graphics::Impl {
         }
         if (!out) return 1;
         memory.write(out, create(View, d, c.arg(1)));
+        return 0;
+    }
+
+    Va create_shader_view(Va device, Call& c) {
+        auto out = c.arg(3);
+        if (out) memory.write(out, Va{});
+        const auto& texture = get(c.arg(1), Texture, device);
+        if (!(texture.desc.bind & shader_resource)) return invalid;
+        if (auto desc = c.arg(2)) {
+            auto values = memory.read<std::array<Dword,4>>(desc);
+            if ((values[0] && values[0] != texture.desc.format) || values[1] != view_texture2d ||
+                values[2] || (values[3] != 1 && values[3] != UINT32_MAX)) return invalid;
+        }
+        if (!out) return 1;
+        memory.write(out, create(ShaderView, device, c.arg(1)));
+        return 0;
+    }
+
+    Va create_sampler(Va device, Call& c) {
+        auto out = c.arg(2);
+        if (out) memory.write(out, Va{});
+        if (!c.arg(1)) return invalid;
+        const auto desc = memory.read<SamplerDesc>(c.arg(1));
+        if ((desc.filter & ~0x15u) || desc.bias != 0) return unsupported;
+        if (desc.anisotropy > 16 || desc.comparison > 8 || !std::isfinite(desc.minimum) ||
+            !std::isfinite(desc.maximum) || desc.minimum > desc.maximum) return invalid;
+        auto address = [](Dword value) {
+            switch (value) {
+            case 1: return metal::Address::Repeat;
+            case 2: return metal::Address::Mirror;
+            case 3: return metal::Address::Clamp;
+            default: throw Failure{unsupported};
+            }
+        };
+        auto u = address(desc.u), v = address(desc.v), w = address(desc.w);
+        if (!out) return 1;
+        // Identical immutable state objects on a device have COM identity.
+        for (auto& [id, obj] : objects) {
+            if (obj.kind == Sampler && obj.device == device && obj.sampler_desc == desc) {
+                memory.write(out, id);
+                ++obj.references;
+                return 0;
+            }
+        }
+        auto sampler = queue->sampler(desc.filter & 0x10, desc.filter & 4, u, v, w);
+        auto id = create(Sampler, device);
+        auto& obj = get(id);
+        obj.sampler = std::move(sampler);
+        obj.sampler_desc = desc;
+        memory.write(out, id);
         return 0;
     }
 
@@ -529,7 +606,6 @@ struct Graphics::Impl {
         auto count = Dword(c.arg(2));
         if (!count || count != code.inputs.size()) return invalid;
         std::vector<metal::Attribute> attributes;
-    std::unique_ptr<Chain> chain;
         Dword end{};
         for (unsigned i = 0; i < count; ++i) {
             const auto element = memory.read<InputElement>(c.arg(1) + i * sizeof(InputElement));
@@ -565,7 +641,8 @@ struct Graphics::Impl {
         if (out) memory.write(out, Va{});
         const auto desc = memory.read<BufferDescription>(c.arg(1));
         if (!desc.size || !c.arg(2)) return invalid;
-        if (desc.bind != 1 || desc.usage > 1 || desc.cpu || desc.misc || desc.stride) return unsupported;
+        if (!desc.bind || (desc.bind & ~3u) || desc.usage > 1 || desc.cpu || desc.misc || desc.stride)
+            return unsupported;
         const auto source = memory.read<Va>(c.arg(2));
         if (!source) return invalid;
         if (!out) return 1;
@@ -590,11 +667,39 @@ struct Graphics::Impl {
 
     void clear_state(Object& ctx) {
         auto state = std::exchange(ctx.bindings, DrawState{});
-        for (auto object : {state.target, state.layout, state.vertices, state.vertex, state.pixel})
+        for (auto object : {state.target, state.layout, state.vertices, state.indices, state.vertex, state.pixel})
             if (object) release(object);
+        for (auto id : state.resources) if (id) release(id);
+        for (auto id : state.samplers) if (id) release(id);
     }
 
-    void draw(Object& ctx, Dword count, Dword first) {
+    void shader_bindings(Name op, Object& ctx, Call& c) {
+        const auto first = Dword(c.arg(1)), count = Dword(c.arg(2));
+        if (!count) return;
+        const bool sampling = op.ends_with("Samplers");
+        auto& state = ctx.bindings;
+        auto& slots = sampling ? state.samplers : state.resources;
+        if (first >= slots.size() || count > slots.size() - first)
+            throw std::runtime_error("D3D11 pixel input slot out of range");
+        if (op.starts_with("PSGet")) {
+            memory.write(c.arg(3), slots.data() + first, count*sizeof(Va));
+            for (Dword i = 0; i < count; ++i)
+                if (auto id = slots[first+i]) ++get(id).references;
+            return;
+        }
+        std::array<Va, 8> values{};
+        memory.read(c.arg(3), values.data(), count*sizeof(Va));
+        auto kind = sampling ? Sampler : ShaderView;
+        for (Dword i = 0; i < count; ++i) {
+            if (!values[i]) continue;
+            const auto& obj = get(values[i], kind, ctx.device);
+            // A resource bound for output cannot be read in the same pass.
+            if (!sampling && state.target && obj.resource == get(state.target).resource) values[i] = 0;
+        }
+        for (Dword i = 0; i < count; ++i) set(slots[first+i], values[i], kind, ctx.device);
+    }
+
+    void draw(Object& ctx, Dword count, Dword first, bool indexed = false, std::int32_t base = 0) {
         if (!count) return;
         auto& state = ctx.bindings;
         auto vp = state.viewport;
@@ -616,8 +721,27 @@ struct Graphics::Impl {
             if (std::ranges::find(vs.program.outputs, input) == vs.program.outputs.end())
                 throw std::runtime_error("D3D11.Draw unmatched shader varying");
         }
+        metal::DrawResources resources;
+        if (indexed) {
+            if (!state.indices) throw std::runtime_error("D3D11.DrawIndexed requires an index buffer");
+            resources.indices = get(state.indices, Buffer, ctx.device).buffer;
+            resources.index_size = state.index_format == 57 ? 2 : 4;
+            resources.index_offset = state.index_offset;
+            resources.base_vertex = base;
+        }
+        for (unsigned i = 0; i < state.resources.size(); ++i) {
+            if (ps.program.textures & (1u << i)) {
+                if (!state.resources[i]) throw std::runtime_error("D3D11 unbound pixel texture t" + std::to_string(i));
+                auto texture = get(state.resources[i], ShaderView, ctx.device).resource;
+                resources.textures[i] = get(texture, Texture, ctx.device).texture;
+            }
+            if (ps.program.samplers & (1u << i)) {
+                if (!state.samplers[i]) throw std::runtime_error("D3D11 unbound pixel sampler s" + std::to_string(i));
+                resources.samplers[i] = get(state.samplers[i], Sampler, ctx.device).sampler;
+            }
+        }
         stats.metal_ns += queue->draw(target.texture, vs.shader, ps.shader, vb.buffer,
-            layout.attributes, vp, state.stride, state.offset, first, count);
+            layout.attributes, vp, state.stride, state.offset, first, count, resources);
         ++stats.metal_commands;
         ++stats.metal_draws;
     }
@@ -625,6 +749,9 @@ struct Graphics::Impl {
     Va pipeline(Name op, Object& ctx, Call& c) {
         auto& state = ctx.bindings;
         if (op == "Draw") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)));
+        else if (op == "DrawIndexed") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)), true, std::int32_t(c.arg(3)));
+        else if (op == "PSSetShaderResources" || op == "PSSetSamplers" ||
+                 op == "PSGetShaderResources" || op == "PSGetSamplers") shader_bindings(op, ctx, c);
         else if (op == "ClearState") clear_state(ctx);
         else if (op == "IASetInputLayout") set(state.layout, c.arg(1), Layout, ctx.device);
         else if (op == "IASetPrimitiveTopology") state.topology = Dword(c.arg(1));
@@ -634,9 +761,27 @@ struct Graphics::Impl {
             const auto vb = memory.read<Va>(c.arg(3));
             const auto stride = memory.read<Dword>(c.arg(4));
             const auto offset = memory.read<Dword>(c.arg(5));
+            if (vb && !(get(vb, Buffer, ctx.device).buffer_desc.bind & 1))
+                throw std::runtime_error("D3D11 requires a vertex buffer");
             set(state.vertices, vb, Buffer, ctx.device);
             state.stride = stride;
             state.offset = offset;
+        } else if (op == "IASetIndexBuffer") {
+            auto index = c.arg(1);
+            auto format = Dword(c.arg(2)), offset = Dword(c.arg(3));
+            if (index && (!(get(index, Buffer, ctx.device).buffer_desc.bind & 2) ||
+                          (format != 57 && format != 42) || offset % (format == 57 ? 2 : 4)))
+                throw std::runtime_error("D3D11 requires an aligned R16_UINT or R32_UINT index buffer");
+            set(state.indices, index, Buffer, ctx.device);
+            state.index_format = format;
+            state.index_offset = offset;
+        } else if (op == "IAGetIndexBuffer") {
+            if (c.arg(2)) memory.write(c.arg(2), state.index_format);
+            if (c.arg(3)) memory.write(c.arg(3), state.index_offset);
+            if (c.arg(1)) {
+                memory.write(c.arg(1), state.indices);
+                if (state.indices) ++get(state.indices).references;
+            }
         } else if (op == "VSSetShader" || op == "PSSetShader") {
             if (Dword(c.arg(3))) throw std::runtime_error("D3D11 shader class instances unsupported");
             if (op == "VSSetShader") set(state.vertex, c.arg(1), VertexShader, ctx.device);
@@ -648,6 +793,11 @@ struct Graphics::Impl {
             if (Dword(c.arg(1)) > 1 || c.arg(3))
                 throw std::runtime_error("D3D11 requires a single color target without depth");
             set(state.target, Dword(c.arg(1)) ? memory.read<Va>(c.arg(2)) : 0, View, ctx.device);
+            if (state.target) {
+                const auto output = get(state.target).resource;
+                for (auto& input : state.resources)
+                    if (input && get(input).resource == output) set(input, 0, ShaderView, ctx.device);
+            }
         } else return invalid;
         return 0;
     }
@@ -713,6 +863,8 @@ struct Graphics::Impl {
             if (op == "CreateVertexShader" || op == "CreatePixelShader")
                 return create_shader(self, c, op == "CreateVertexShader");
             if (op == "CreateRenderTargetView") return create_view(self, c);
+            if (op == "CreateShaderResourceView") return create_shader_view(self, c);
+            if (op == "CreateSamplerState") return create_sampler(self, c);
             if (op == "GetImmediateContext") {
                 memory.write(c.arg(1), Va{});
                 memory.write(c.arg(1), immediate(self));
@@ -724,7 +876,11 @@ struct Graphics::Impl {
         else if (o.kind == Buffer && op == "BufferDescription") memory.write(c.arg(1), o.buffer_desc);
         else if (o.kind == Buffer && op == "ResourceType") memory.write(c.arg(1), 1u);
         else if (o.kind == Texture && op == "ResourceType") memory.write(c.arg(1), 3u);
-        else if (o.kind == View && op == "ViewDescription") {
+        else if (o.kind == Sampler && op == "SamplerDescription") memory.write(c.arg(1), o.sampler_desc);
+        else if (o.kind == ShaderView && op == "ShaderViewDescription") {
+            const auto format = get(o.resource, Texture).desc.format;
+            memory.write(c.arg(1), std::array<Dword, 6>{format, view_texture2d, 0, 1, 0, 0});
+        } else if (o.kind == View && op == "ViewDescription") {
             const auto format = get(o.resource, Texture).desc.format;
             memory.write(c.arg(1), std::array<Dword, 5>{format, view_texture2d, 0, 0, 0});
         } else return invalid;
