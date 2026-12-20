@@ -111,6 +111,8 @@ private:
     int section_descriptor(const File& file, bool writable, std::uint64_t& size) const;
     friend class Registry;
     friend class LibraryPaths;
+    // Mirror an open application file's sharing policy into the prefix.
+    void track_shared(const File& file);
     // Pin the application directory, including inherited child image checks.
     std::unique_ptr<Files> application_directory(const std::filesystem::path& image, int image_fd);
     Files() = default;

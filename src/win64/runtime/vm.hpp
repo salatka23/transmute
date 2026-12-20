@@ -30,6 +30,11 @@ public:
     void register_image(Va base, std::size_t size);
     void unregister_image(Va base);
 
+    // Data views have separate allocation identities. The initializer may
+    // fill Memory only and runs before VirtualProtect can see the new view.
+    Va map_resource(std::size_t size, bool image, const std::function<void(Va)>& initialize);
+    void unmap_resource(Va base);
+
     // CRT-like operations against the default process heap. A failed resize
     // preserves the old block. A zero-sized resize releases a non-null block.
     Va allocate(std::size_t bytes, bool zero = false);

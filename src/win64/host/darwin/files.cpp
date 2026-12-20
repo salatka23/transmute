@@ -454,6 +454,13 @@ struct Files::Impl {
 Files::Files(const std::filesystem::path& prefix) : impl_(std::make_unique<Impl>(prefix)) {}
 Files::~Files() = default;
 
+void Files::track_shared(const File& file) {
+    std::lock_guard lock(impl_->mutex);
+    const auto& share = file.impl_->share;
+    impl_->check_sharing(details(file.impl_->fd.get()),share->required,share->allowed);
+    impl_->shares.push_back(share);
+}
+
 std::unique_ptr<Files> Files::application_directory(const std::filesystem::path& image, int image_fd) {
     Descriptor parent(-1);
     if (image_fd >= 0) {

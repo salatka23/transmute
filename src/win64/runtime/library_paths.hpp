@@ -1,9 +1,10 @@
 #pragma once
 
-#include "win64/loader/pe.hpp"
+#include "win64/loader/datafile.hpp"
 
 namespace transmute::win64 {
 
+class File;
 class Files;
 class Call;
 
@@ -24,6 +25,14 @@ public:
         std::u16string path;
     };
     std::optional<Library> load(std::string_view requested, unsigned flags) const;
+    static constexpr unsigned as_datafile = 2, as_image = 0x20, exclusive = 0x40;
+    static constexpr unsigned datafile_flags = as_datafile | as_image | exclusive;
+    struct DataFile {
+        PeDataFile layout;
+        std::shared_ptr<File> file;
+    };
+    void validate_datafile(std::string_view requested, unsigned flags) const;
+    DataFile load_datafile(std::string_view requested, unsigned flags) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

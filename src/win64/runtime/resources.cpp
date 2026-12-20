@@ -1,7 +1,9 @@
 #include "win64/runtime/resources.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/loader/datafile.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -217,7 +219,7 @@ std::optional<ResourceEntry> find_resource(PeDirectory directory, const Resource
 
 void ResourceApi::set_image(Va base, PeDirectory directory, bool main) {
     std::lock_guard lock(mutex_);
-    images_.insert_or_assign(base, Image{directory, {}, {}});
+    images_.insert_or_assign(base, Image{directory, base + directory.rva, {}, {}, {}});
     if (main) main_ = base;
 }
 
@@ -225,6 +227,35 @@ void ResourceApi::unload(Va base) {
     std::lock_guard lock(mutex_);
     images_.erase(base);
     if (main_ == base) main_ = 0;
+}
+
+Va ResourceApi::map_datafile(Memory& memory, VirtualMemory& vm, const PeDataFile& data,
+                              std::shared_ptr<File> file) {
+    std::lock_guard lock(mutex_);
+    const auto base = vm.map_resource(data.size(),data.image(),[&](Va address) {
+        data.copy_to(memory,address);
+    });
+    if (!base) throw FileError(8,"resource mapping limit");
+    // Documented LDR_IS_DATAFILE and LDR_IS_IMAGEMAPPING bits. Always
+    // look up the exact handle before converting it to a mapping base.
+    const auto handle = base | (data.image() ? 2 : 1);
+    try {
+        images_.emplace(handle,Image{data.resource_directory(),base + data.resource_offset(),
+                                     std::move(file),{},{}});
+    } catch (...) {
+        vm.unmap_resource(base);
+        throw;
+    }
+    return handle;
+}
+
+bool ResourceApi::free_datafile(VirtualMemory& vm, Va handle) {
+    std::lock_guard lock(mutex_);
+    const auto found = images_.find(handle);
+    if (found == images_.end() || !found->second.file) return false;
+    vm.unmap_resource(handle & ~Va{3});
+    images_.erase(found);
+    return true;
 }
 
 bool ResourceApi::supports(std::string_view name) {
@@ -252,9 +283,9 @@ std::optional<Va> ResourceApi::dispatch(std::string_view name, Call& c) {
         if (found == images_.end()) throw Error{126};
         auto& image = found->second;
         auto dir = image.directory;
-        if (!dir.size || !dir.rva || base >= (Va{1} << 47) ||
-            base + dir.rva + dir.size > (Va{1} << 47)) malformed();
-        const auto root = base + dir.rva;
+        const auto root = image.root;
+        if (!dir.size || !dir.rva || root >= (Va{1} << 47) ||
+            root + dir.size > (Va{1} << 47)) malformed();
         if (name == "SizeofResource" || name == "LoadResource") {
             auto it = image.info.find(c.arg(1));
             if (it == image.info.end()) throw Error{6};

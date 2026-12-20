@@ -1,3 +1,4 @@
+#include "win64/loader/datafile.hpp"
 #include "win64/loader/pe.hpp"
 #include "win64/memory.hpp"
 
@@ -257,6 +258,43 @@ void invalid_images() {
     check(!memory.mapped(preferred + 0x10000), "failed map leaked memory");
 }
 
+void datafile_layout() {
+    // A data file is not an executable load. Deliberately break entry, IAT
+    // and TLS pointers and place its resource tree in the middle of .rdata.
+    auto file = make_dll();
+    put(file, opt + 16, 0xfffffff0u);
+    put(file, rdata, 0xfffffff0u);
+    put(file, rdata + 0x408, Va{1});
+    put(file, dirs + 16, 0x2500u);
+    put(file, dirs + 20, 0x100u);
+    put(file, rdata + 0x500, 0xdeadbeefu);
+    reject([&] { PeImage::parse(file); }, "");
+    for (bool expanded : {false,true}) {
+        for (std::size_t n=0; n<file.size(); ++n) {
+            check(!PeDataFile::parse(Bytes(file.begin(),file.begin()+n),expanded),
+                  "truncated resource mapping accepted");
+        }
+        auto layout = PeDataFile::parse(file,expanded);
+        const auto offset = expanded ? 0x2500u : 0xb00u;
+        check(layout && layout->image()==expanded && layout->size()==(expanded ? 0x6000 : 0x2000) &&
+              layout->resource_directory().rva==0x2500 && layout->resource_offset()==offset,
+              "resource mapping offset");
+        Memory memory;
+        constexpr Va base = preferred + 0x10000;
+        memory.map(base,layout->size(),Read|Write);
+        layout->copy_to(memory,base);
+        check(memory.read<unsigned>(base+offset)==0xdeadbeef, "mapped resource bytes");
+        check(memory.read<Va>(base+(expanded ? 0x3000 : data))==preferred+0x1000,
+              "resource load applied a relocation");
+        if (expanded) check(!memory.read<Va>(base+0x3500), "resource virtual tail not zero");
+    }
+    for (const auto rva : {0u,0x400u,0x27f0u,0x3200u,0x4000u,0xfffffff0u}) {
+        put(file, dirs + 16, rva);
+        check(!PeDataFile::parse(file,true) && !PeDataFile::parse(file,false),
+              "resource tree outside section raw bytes");
+    }
+}
+
 void linked_images(const char* dll, const char* regular, const char* delay) {
     const auto library = PeImage::load(dll);
     check(library.is_dll() && library.entry_rva() == 0 && library.relocatable(), "DLL metadata");
@@ -318,6 +356,7 @@ int main(int argc, char** argv) try {
     if (argc == 1) {
         valid_image();
         invalid_images();
+        datafile_layout();
     } else {
         check(argc == 4, "expected DLL, regular EXE, delayed EXE");
         linked_images(argv[1], argv[2], argv[3]);

@@ -6,7 +6,7 @@ add_library(win64_host
 target_include_directories(win64_host PUBLIC src)
 target_compile_options(win64_host PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(win64_pe src/fx/loader/pe.cpp src/win64/loader/pe.cpp)
+add_library(win64_pe src/fx/loader/pe.cpp src/win64/loader/pe.cpp src/win64/loader/datafile.cpp)
 target_link_libraries(win64_pe PUBLIC win64_host)
 target_compile_options(win64_pe PRIVATE -Wall -Wextra -Wpedantic)
 

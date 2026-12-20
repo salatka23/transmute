@@ -9,6 +9,9 @@
 namespace transmute::win64 {
 
 class Call;
+class File;
+class PeDataFile;
+class VirtualMemory;
 
 // Offsets passed to the reader and returned in ResourceEntry are relative
 // to the start of the resource directory. Only the on-disk leaf uses an RVA.
@@ -23,12 +26,16 @@ class ResourceApi {
 public:
     void set_image(Va base, PeDirectory directory, bool main = false);
     void unload(Va base);
+    Va map_datafile(Memory& memory, VirtualMemory& vm, const PeDataFile& data, std::shared_ptr<File> file);
+    bool free_datafile(VirtualMemory& vm, Va handle);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 
 private:
     struct Image {
         PeDirectory directory{};
+        Va root{};
+        std::shared_ptr<File> file; // Keeps a resource-only mapping's sharing contract alive.
         std::map<Va, ResourceEntry> info;
         std::set<Va> loaded;
     };

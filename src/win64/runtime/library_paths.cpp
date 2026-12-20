@@ -26,29 +26,16 @@ std::u16string join(std::u16string directory, std::u16string_view name) {
     return directory;
 }
 
-std::optional<LibraryPaths::Library> read_dll(Files& files, std::u16string_view name,
-                                              std::u16string_view application = {}) {
-    std::shared_ptr<File> file;
-    try {
-        file = files.open(name, 0x80000000u, 1, 3);
-    } catch (const FileError& e) {
-        if (e.code == 2 || e.code == 3) return std::nullopt;
-        throw;
-    }
-    const auto n = file->size();
-    if (!n || n > (1ull << 30)) throw FileError(193, "invalid DLL size");
+std::vector<std::uint8_t> read_bytes(File& file) {
+    const auto n = file.size();
+    if (!n || n > (1ull << 30)) throw FileError(193, "invalid PE file size");
     std::vector<std::uint8_t> bytes(n);
     for (Va pos = 0; pos < n;) {
-        const auto loaded = file->read(bytes.data() + pos, n - pos);
-        if (!loaded) throw FileError(193, "truncated DLL");
+        const auto loaded = file.read(bytes.data() + pos, n - pos);
+        if (!loaded) throw FileError(193, "truncated PE file");
         pos += loaded;
     }
-    auto image = PeImage::parse(bytes);
-    if (!image.is_dll()) throw FileError(193, "expected DLL");
-    // This name comes from the same pinned file we actually parsed.
-    auto path = files.final_name(*file);
-    if (!application.empty()) path = join(std::u16string(application),path.substr(3));
-    return LibraryPaths::Library{std::move(image),std::move(path)};
+    return bytes;
 }
 
 template<class T>
@@ -86,15 +73,38 @@ struct LibraryPaths::Impl {
         return files.absolute(path);
     }
 
-    std::optional<Library> lookup(std::u16string_view dir, std::u16string_view name) const {
-        const auto resolved = canonical(dir);
-        if (application && fold_case(resolved) == fold_case(app_path)) {
-            if (auto result = read_dll(*application, join(u"C:\\", name), app_path)) return result;
+    struct Source {
+        std::shared_ptr<File> file;
+        std::u16string path;
+    };
+
+    std::optional<Source> open(Files& root, std::u16string_view name, unsigned mode) const {
+        std::shared_ptr<File> file;
+        try {
+            // A plain datafile permits writers. Exclusive and image views
+            // retain read sharing only, including via the prefix alias.
+            file = root.open(name,0x80000000u,mode == as_datafile ? 7 : 1,3);
+        } catch (const FileError& e) {
+            if (e.code == 2 || e.code == 3) return std::nullopt;
+            throw;
         }
-        return read_dll(files, join(resolved, name));
+        auto path = root.final_name(*file);
+        if (&root == application.get()) {
+            if (mode) files.track_shared(*file);
+            path = join(app_path,path.substr(3));
+        }
+        return Source{std::move(file),std::move(path)};
     }
 
-    std::optional<Library> load(std::u16string name, unsigned flags) const {
+    std::optional<Source> lookup(std::u16string_view dir, std::u16string_view name, unsigned mode) const {
+        const auto resolved = canonical(dir);
+        if (application && fold_case(resolved) == fold_case(app_path)) {
+            if (auto result = open(*application,join(u"C:\\",name),mode)) return result;
+        }
+        return open(files,join(resolved,name),mode);
+    }
+
+    std::optional<Source> find(std::u16string name, unsigned flags, unsigned mode) const {
         if (name.empty() || (flags & ~(allowed_default | dll_load_dir))) return std::nullopt;
         if ((flags & dll_load_dir) && !local_absolute(name)) return std::nullopt;
         const auto separator = name.find_last_of(u"\\/:");
@@ -102,30 +112,30 @@ struct LibraryPaths::Impl {
         if (separator != name.npos) {
             const auto full = files.absolute(name);
             const auto at = full.find_last_of(u'\\');
-            return lookup(full.substr(0, at), full.substr(at+1));
+            return lookup(full.substr(0, at), full.substr(at+1), mode);
         }
 
         // The activation context redirects exact basenames before the
         // normal DLL search. Explicit paths bypass private assembly lookup.
         if (auto match = redirects.find(fold_case(name)); match != redirects.end()) {
             if (!application || match->second.empty()) return std::nullopt;
-            return read_dll(*application, match->second, app_path);
+            return open(*application, match->second, mode);
         }
 
         if (!flags) flags = defaults;
         const bool legacy = !flags;
         if (legacy || (flags & default_dirs)) flags |= search_dirs;
         if ((flags & app_dir) && application)
-            if (auto value = read_dll(*application, name, app_path)) return value;
+            if (auto value = open(*application, name, mode)) return value;
         if (flags & user_dirs) {
             if (directory && !directory->empty())
-                if (auto value = lookup(*directory, name)) return value;
+                if (auto value = lookup(*directory, name, mode)) return value;
             for (const auto& [cookie, path] : extra)
-                if (auto value = lookup(path, name)) return value;
+                if (auto value = lookup(path, name, mode)) return value;
         }
         if (flags & system32)
-            if (auto value = read_dll(files, join(u"C:\\Windows\\System32", name))) return value;
-        if (legacy && !directory) return read_dll(files, name);
+            if (auto value = open(files, join(u"C:\\Windows\\System32", name), mode)) return value;
+        if (legacy && !directory) return open(files, name, mode);
         return std::nullopt;
     }
 
@@ -221,8 +231,29 @@ std::optional<Va> LibraryPaths::dispatch(std::string_view name, Call& call) {
 
 std::optional<LibraryPaths::Library> LibraryPaths::load(std::string_view requested, unsigned flags) const {
     std::lock_guard lock(impl_->mutex);
-    try { return impl_->load(utf16(requested), flags); }
-    catch (const FileError&) { return std::nullopt; }
+    try {
+        auto source = impl_->find(utf16(requested),flags,0);
+        if (!source) return std::nullopt;
+        auto image = PeImage::parse(read_bytes(*source->file));
+        if (!image.is_dll()) return std::nullopt;
+        return Library{std::move(image),std::move(source->path)};
+    } catch (const FileError&) { return std::nullopt; }
+}
+
+void LibraryPaths::validate_datafile(std::string_view requested, unsigned flags) const {
+    if (!(flags & datafile_flags) || (flags & ~(allowed_default | dll_load_dir | datafile_flags)) ||
+        ((flags & dll_load_dir) && !local_absolute(utf16(requested))))
+        throw FileError(87,"invalid resource search flags");
+}
+
+LibraryPaths::DataFile LibraryPaths::load_datafile(std::string_view requested, unsigned flags) const {
+    std::lock_guard lock(impl_->mutex);
+    validate_datafile(requested,flags);
+    auto source = impl_->find(utf16(requested),flags & ~datafile_flags,flags & datafile_flags);
+    if (!source) throw FileError(126,"resource file not found");
+    auto layout = PeDataFile::parse(read_bytes(*source->file),flags & as_image);
+    if (!layout) throw FileError(193,"bad PE resource layout");
+    return {std::move(*layout),std::move(source->file)};
 }
 
 } // namespace transmute::win64

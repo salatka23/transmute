@@ -325,6 +325,9 @@ struct VirtualMemory::Impl {
     std::mutex mutex;
     std::map<Va, Reservation> reservations;
     std::map<Va, Va> images;
+    struct ResourceView { Va size; bool image; };
+    std::map<Va, ResourceView> resources;
+    Va next_resource = 0x310000000000;
     std::map<Va, Heap> heaps;
     struct Movable {
         Va address;
@@ -461,6 +464,8 @@ struct VirtualMemory::Impl {
             // allocations must never be treated as one reservation.
             const auto first = memory.region(begin);
             if (!first.allocation_base) throw Failure{invalid_address};
+            if (resources.contains(first.allocation_base) && (rights & (Write | Execute)))
+                throw Failure{5}; // A resource mapping is never executable or writable.
             if (first.origin == MappingOrigin::MappedView && (rights & ~(first.allocation_rights | Guard)))
                 throw Failure{5}; // A view cannot acquire rights not granted at map time.
             for (auto end = first.end; end < stop;) {
@@ -500,6 +505,10 @@ struct VirtualMemory::Impl {
                     info.state = reserve;
                     info.protection = 0;
                 }
+            } else if (const auto view = resources.find(allocation); view != resources.end()) {
+                info.type = view->second.image ? image_region : 0x40000;
+                info.allocation_protection = 2; // PAGE_READONLY
+                stop = std::min(stop, allocation + view->second.size);
             } else if (region.origin == MappingOrigin::MappedView) {
                 info.type = 0x40000; // MEM_MAPPED
                 info.allocation_protection = protection(region.allocation_rights);
@@ -724,6 +733,33 @@ void VirtualMemory::register_image(Va base, std::size_t size) {
 void VirtualMemory::unregister_image(Va base) {
     std::lock_guard lock(impl_->mutex);
     impl_->images.erase(base);
+}
+
+Va VirtualMemory::map_resource(std::size_t size, bool image, const std::function<void(Va)>& initialize) {
+    std::lock_guard lock(impl_->mutex);
+    if (!size || size%page_size || impl_->resources.size() >= 512) return 0;
+    const auto base = free_address(impl_->memory,impl_->next_resource,0x320000000000,size);
+    if (!base) return 0;
+    impl_->memory.map(base,size,Read|Write);
+    try {
+        initialize(base);
+        impl_->memory.protect(base,size,Read);
+        impl_->resources.emplace(base,Impl::ResourceView{size,image});
+        // Do not recycle a tagged HMODULE or HRSRC within the process.
+        impl_->next_resource = up(base+size,granule);
+        return base;
+    } catch (...) {
+        impl_->memory.unmap(base,size);
+        throw;
+    }
+}
+
+void VirtualMemory::unmap_resource(Va base) {
+    std::lock_guard lock(impl_->mutex);
+    const auto found = impl_->resources.find(base);
+    if (found == impl_->resources.end()) return;
+    impl_->memory.unmap(base,found->second.size);
+    impl_->resources.erase(found);
 }
 
 Va VirtualMemory::allocate(std::size_t bytes, bool zero) {

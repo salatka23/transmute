@@ -276,6 +276,7 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
 
 bool Runtime::unload(GuestThread& t, Va base) {
     std::lock_guard lock(modules_mutex_);
+    if (base & 3) return resources_.free_datafile(vm_,base);
     auto it = modules_.find(base);
     if (it == modules_.end()) return false;
     auto& m = it->second;
@@ -297,7 +298,35 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
     auto path = [&] { return name.back() == 'W' ? utf8(c.wide(c.arg(0))) : c.narrow(c.arg(0)); };
     if (name == "LoadLibraryW" || name == "LoadLibraryA" ||
         name == "LoadLibraryExW" || name == "LoadLibraryExA") {
-        const auto flags = name.starts_with("LoadLibraryEx") ? static_cast<unsigned>(c.arg(2)) : 0u;
+        const bool extended = name.starts_with("LoadLibraryEx");
+        if (extended && c.arg(1)) { c.error(87); return 0; }
+        const auto flags = extended ? static_cast<unsigned>(c.arg(2)) : 0u;
+        if (c.arg(0) && (flags & LibraryPaths::datafile_flags)) {
+            std::lock_guard lock(modules_mutex_);
+            try {
+                auto requested = path();
+                library_paths_.validate_datafile(requested,flags);
+                // A DLL loaded for execution keeps its normal identity and
+                // gains a reference. A same-named DLL in a different directory
+                // must never satisfy an explicit resource path.
+                if (auto base = lookup(requested)) {
+                    auto& loaded = modules_.at(base);
+                    const auto slash = requested.find_last_of("/\\:");
+                    if (slash != requested.npos && requested.find('.',slash+1) == requested.npos)
+                        requested += ".dll";
+                    if (slash == requested.npos ||
+                        fold_case(files_.absolute(utf16(requested))) == fold_case(loaded.path)) {
+                        ++loaded.references;
+                        return base;
+                    }
+                }
+                auto source = library_paths_.load_datafile(requested,flags);
+                return resources_.map_datafile(memory_,vm_,source.layout,std::move(source.file));
+            } catch (const FileError& e) { c.error(e.code); }
+            catch (const MemoryFault&) { c.error(998); }
+            catch (const std::bad_alloc&) { c.error(8); }
+            return 0;
+        }
         auto result = c.arg(0) ? load(t,path(),false,false,flags) : 0;
         if (!result) c.error(126);
         return result;
