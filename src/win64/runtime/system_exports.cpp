@@ -57,6 +57,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
+    if (crt && transmute::win64::crt::Signals::supports(name)) return true;
     if (library == "ucrtbase.dll") {
         constexpr Name init[]{
             "_initialize_onexit_table","_register_onexit_function","_execute_onexit_table","_crt_atexit",

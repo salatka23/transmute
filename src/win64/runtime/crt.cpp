@@ -85,6 +85,7 @@ Va Runtime::crt_data(std::string_view name) {
 }
 
 std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& t) {
+    if (crt::Signals::supports(name)) return signals_.dispatch(name,c,t,streams_);
     if (name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp") {
         const auto dst = c.arg(0), src = c.arg(1), n = c.arg(2);
         // Keep host scratch bounded even on large guest transfers. Copy

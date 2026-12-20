@@ -166,6 +166,8 @@ std::uint32_t Runtime::run() try {
     if (gui_.pending_script()) throw std::runtime_error(std::to_string(gui_.pending_script()) +
         " unconsumed event script messages, guest exit " + std::to_string(code));
     return code;
+} catch (const crt::Aborted&) {
+    return 3;
 } catch (const GuestFastFail& failure) {
     // All workers have joined. Do not enter guest destructors or DLL detach.
     ++stats_.exceptions;

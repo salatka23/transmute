@@ -26,6 +26,7 @@
 #include "win64/runtime/clipboard.hpp"
 #include "win64/runtime/com.hpp"
 #include "win64/runtime/streams.hpp"
+#include "win64/runtime/crt_signals.hpp"
 #include "win64/runtime/stl_sync.hpp"
 #include "win64/runtime/library_paths.hpp"
 
@@ -100,6 +101,7 @@ private:
     FileApi file_api_{files_};
     FunctionTables function_tables_;
     Streams streams_{files_,vm_};
+    crt::Signals signals_{vm_};
     StlSync stl_sync_{memory_,vm_};
     SystemServices system_services_{files_,vm_};
     LibraryPaths library_paths_{files_};

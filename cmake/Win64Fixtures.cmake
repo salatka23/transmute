@@ -196,6 +196,11 @@ win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAG
 win64_integration(m3_unwind unwind)
 win64_fixture(filters LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m3_filters filters)
+win64_fixture(crt_signals LIBS "${kernel_lib}" HEADERS "${api_header}")
+add_test(NAME win64_m3_crt_signals COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/win64/runtime/signals.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/crt_signals.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m3_crt_signals PROPERTIES TIMEOUT 40)
 win64_fixture(context SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/abi/context.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}" FLAGS -mavx)
 win64_integration(x87_context context)
