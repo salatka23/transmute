@@ -95,30 +95,32 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
 }
 
 std::uint32_t Runtime::run() {
-    setup_thread(main_,1);
-    load(main_,"ntdll.dll",true);
-    const auto base = load(main_,options_.image.filename().string(),true,true);
-    auto& exe = modules_.at(base);
-    if (options_.cache) {
-        if (options_.mode != Mode::Jit) throw std::runtime_error("--cache requires --engine jit");
-        cache_ = std::make_unique<PersistentCache>(files_,options_.prefix,base,exe.image->size());
-        stats_.cache_rejected = cache_->rejected();
-        main_.engine.attach(*cache_);
-    }
-    Va value;
-    try {
-        value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
-    } catch (...) {
+    auto stop_workers = [&] {
         stopping_ = true;
         once_.request_stop();
         threads_.request_stop();
         threads_.join_all();
+    };
+    Va value;
+    try {
+        // TLS initializers and DLL entry points can start workers before
+        // main. Join them on all error paths before reporting CPU state.
+        setup_thread(main_,1);
+        load(main_,"ntdll.dll",true);
+        const auto base = load(main_,options_.image.filename().string(),true,true);
+        auto& exe = modules_.at(base);
+        if (options_.cache) {
+            if (options_.mode != Mode::Jit) throw std::runtime_error("--cache requires --engine jit");
+            cache_ = std::make_unique<PersistentCache>(files_,options_.prefix,base,exe.image->size());
+            stats_.cache_rejected = cache_->rejected();
+            main_.engine.attach(*cache_);
+        }
+        value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
+    } catch (...) {
+        stop_workers();
         throw;
     }
-    stopping_ = true;
-    once_.request_stop();
-    threads_.request_stop();
-    threads_.join_all();
+    stop_workers();
     const auto code = main_.exited ? main_.exit_code : static_cast<std::uint32_t>(value);
     const auto saved = main_.cpu;
     main_.exited = false;

@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <iostream>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -20,14 +21,14 @@ Va number(std::string_view text) {
     return value;
 }
 
-void stats(const Runtime& runtime, std::uint32_t code) {
+void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
     const auto& thread = runtime.main_thread();
     const auto& process = runtime.statistics();
     const auto gui = runtime.gui_statistics();
     const auto gpu = runtime.graphics_statistics();
     const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
-    std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << code
+    std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << (code ? std::to_string(*code) : "null")
               << ",\"jit_blocks\":" << c.jit_blocks << ",\"jit_instructions\":" << c.jit_instructions
               << ",\"interpreted\":" << c.interpreted << ",\"fallback\":" << c.fallback
               << ",\"translations\":" << c.translations << ",\"cache_hits\":" << c.cache_hits
@@ -57,7 +58,14 @@ void stats(const Runtime& runtime, std::uint32_t code) {
     vector_bytes(cpu.xmm);
     std::cerr << "\",\"ymm_hi\":\"";
     vector_bytes(cpu.ymm_hi);
-    std::cerr << "\"}}\n";
+    std::cerr << "\",\"x87\":{\"control\":" << cpu.x87.control << ",\"status\":" << cpu.x87.status
+              << ",\"tags\":" << cpu.x87.tags << ",\"opcode\":" << cpu.x87.opcode
+              << ",\"ip\":" << cpu.x87.ip << ",\"dp\":" << cpu.x87.dp << ",\"registers\":[";
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto& reg = cpu.x87.regs[i];
+        std::cerr << (i ? ",[" : "[") << reg.sign_exponent << ',' << reg.significand << ']';
+    }
+    std::cerr << "]}}}\n";
 }
 
 int run(int argc, char** argv) {
@@ -102,6 +110,7 @@ int run(int argc, char** argv) {
         report_child_exit(code);
         return static_cast<int>(code & 255);
     } catch (const std::exception&) {
+        if (show_stats) stats(runtime,std::nullopt);
         std::cerr << "at guest RIP 0x" << std::hex << runtime.main_thread().cpu.rip << std::dec << " ";
         throw;
     }
