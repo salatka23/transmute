@@ -8,6 +8,12 @@
 
 namespace transmute::win64 {
 
+// The guest uses four-level paging, with bit 47 extended through bit 63.
+constexpr bool canonical_address(Va address) {
+    constexpr Va limit = Va{1} << 47;
+    return address < limit || address >= -limit;
+}
+
 struct CpuFault : std::runtime_error {
     std::uint32_t code;
     std::uint64_t address;

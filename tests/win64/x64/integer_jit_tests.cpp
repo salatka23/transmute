@@ -413,6 +413,130 @@ void descriptor_queries(Pair& p) {
                 counts.code_bytes-before.code_bytes,elapsed.count());
 }
 
+// Intel SDM Vol. 2 near control transfers. A noncanonical branch target
+// raises #GP at the branch. A canonical inaccessible address faults on
+// the following instruction fetch, after any stack update has retired.
+void target_faults(Pair& p) {
+    constexpr Va sp = data+256, sentinel = 0x1122334455667788;
+    constexpr Va limit = Va{1} << 47;
+    const auto start = std::chrono::steady_clock::now();
+    const auto initial = p.jit.counters();
+    unsigned probes{};
+    struct Target { Va address; bool gp; };
+    enum Action { Jump, Call, Return };
+    struct Form { Bytes bytes; Action action; bool memory; };
+    for (const Form& form : {Form{{0xff,0xe1},Jump,false},Form{{0xff,0xd1},Call,false},
+                             Form{{0xff,0x21},Jump,true},Form{{0xff,0x11},Call,true},
+                             Form{{0xc3},Return,false},Form{{0xc2,0x10,0x00},Return,false}}) {
+        Bytes block{0x83,0xc3,1}; // ADD EBX,1 commits before any trap.
+        block.insert(block.end(),form.bytes.begin(),form.bytes.end());
+        p.install(block);
+        for (const auto [target,gp] : {Target{limit,true},Target{limit*2,true},Target{-limit-1,true},
+                                       Target{INT64_MAX,true},Target{Va{1}<<63,true},Target{0,false},
+                                       Target{limit-1,false},Target{-limit,false},Target{UINT64_MAX,false}}) {
+            for (auto engine : {&p.interp,&p.jit}) {
+                auto& memory = engine == &p.interp ? p.reference : p.translated;
+                memory.write(sp-8,sentinel);
+                memory.write(sp,target);
+                const auto generation = memory.generation(sp);
+                Cpu c;
+                c.rip = code;
+                c.gpr[Rsp] = sp;
+                c.gpr[Rcx] = form.memory ? sp : target;
+                c.gpr[Rbx] = 0x7fffffff;
+                const auto before = engine->counters().instructions();
+                bool trapped{};
+                try {
+                    if (engine == &p.interp) engine->step(c,1);
+                    engine->step(c,2);
+                } catch (const CpuFault& fault) {
+                    check(fault.code == 0xc0000005 && fault.address == code+3,"wrong branch #GP");
+                    trapped = true;
+                }
+                check(trapped == gp && c.rip == (gp ? code+3 : target) &&
+                      c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                      engine->counters().instructions() == before + (gp ? 1 : 2),"imprecise target fault");
+                const bool push = form.action == Call && !gp;
+                const auto pop = form.action == Return && !gp ? (form.bytes.size() == 1 ? 8 : 24) : 0;
+                check(c.gpr[Rsp] == sp - (push ? 8 : 0) + pop && memory.read<Va>(sp) == target &&
+                      memory.read<Va>(sp-8) == (push ? code+block.size() : sentinel) &&
+                      (memory.generation(sp) != generation) == push,"branch stack commit");
+                if (!gp) {
+                    check(execute(*engine,c) == Fault{Execute,target} && c.rip == target &&
+                          engine->counters().instructions() == before+2,"canonical target fetch fault");
+                }
+            }
+            ++probes;
+        }
+    }
+
+    // Reading a branch operand precedes checking its value. A rejected
+    // target must not access the stack page or consume its guard.
+    p.install({0xff,0x11});
+    Cpu c;
+    c.gpr[Rcx] = end;
+    c.gpr[Rsp] = sp;
+    check(p.compare(c) == Fault{Read,end} && c.gpr[Rsp] == sp,"CALL indirect read fault ordering");
+    p.install({0xff,0xd1});
+    for (auto m : {&p.reference,&p.translated}) m->protect(data,page_size,Read|Write|Guard);
+    c.gpr[Rcx] = limit;
+    check(p.compare(c) == Fault{0xc0000005,code} && c.gpr[Rsp] == sp,"CALL target before push");
+    for (auto m : {&p.reference,&p.translated}) {
+        check((m->rights(data) & Guard) != 0,"CALL target consumed stack guard");
+        m->protect(data,page_size,Read|Write);
+        m->map(limit-page_size,page_size,Read|Write|Execute);
+    }
+    probes += 2;
+
+    // Reach the canonical boundary with short and near displacements.
+    // Jcc, JRCXZ, LOOP and LOOPcc only validate the selected target.
+    constexpr Va high = limit-64;
+    struct Relative { Bytes bytes; Va count; bool taken; bool loop; };
+    for (const Relative& test : {Relative{{0xeb,0x40},2,true,false},
+            Relative{{0xe9,0x40,0,0,0},2,true,false},Relative{{0xe8,0x40,0,0,0},2,true,false},
+            Relative{{0x70,0x40},2,true,false},Relative{{0x71,0x40},2,false,false},
+            Relative{{0xe3,0x40},0,true,false},Relative{{0xe3,0x40},2,false,false},
+            Relative{{0x67,0xe3,0x40},0x100000000,true,false},
+            Relative{{0xe2,0x40},2,true,true},Relative{{0xe2,0x40},1,false,true},
+            Relative{{0xe0,0x40},2,true,true},Relative{{0xe1,0x40},2,false,true},
+            Relative{{0x67,0xe2,0x40},0x100000002,true,true},
+            Relative{{0x67,0xe2,0x40},0x100000001,false,true}}) {
+        Bytes block{0x83,0xc3,1};
+        block.insert(block.end(),test.bytes.begin(),test.bytes.end());
+        for (auto engine : {&p.interp,&p.jit}) {
+            auto& memory = engine == &p.interp ? p.reference : p.translated;
+            memory.write(high,block.data(),block.size());
+            const auto generation = memory.generation(sp);
+            Cpu state;
+            state.rip = high;
+            state.gpr[Rsp] = sp;
+            state.gpr[Rcx] = test.count;
+            state.gpr[Rbx] = 0x7fffffff;
+            bool trapped{};
+            const auto before = engine->counters().instructions();
+            try {
+                if (engine == &p.interp) engine->step(state,1);
+                engine->step(state,2);
+            } catch (const CpuFault& fault) {
+                check(fault.code == 0xc0000005 && fault.address == high+3,"relative branch #GP");
+                trapped = true;
+            }
+            const auto decremented = test.bytes.front() == 0x67 ? std::uint32_t(test.count-1) : test.count-1;
+            check(trapped == test.taken && state.rip == high + (trapped ? 3 : block.size()) &&
+                  state.gpr[Rcx] == (test.loop && !trapped ? decremented : test.count) &&
+                  state.gpr[Rsp] == sp && memory.generation(sp) == generation && state.rflags == 0x896 &&
+                  state.gpr[Rbx] == 0x80000000 && engine->counters().instructions() == before+(trapped ? 1 : 2),
+                  "relative branch selected wrong target or committed state on #GP");
+        }
+        ++probes;
+    }
+    const auto& stats = p.jit.counters();
+    check(stats.jit_blocks-initial.jit_blocks == probes && !stats.fallback,"control transfer fallback");
+    std::printf("target probes=%u jit=%llu bytes=%llu fallback=0 %.3f ms\n",probes,
+                stats.jit_instructions-initial.jit_instructions,stats.code_bytes-initial.code_bytes,
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+}
+
 void control_faults(Pair& p) {
     for (const Bytes& bytes : {Bytes{0xcc},Bytes{0x0f,0x0b},Bytes{0x0f,0x01,0xd0},Bytes{0x0f,0x01,0xd1},
                                Bytes{0xf0,0x0f,0x01,0xd0},Bytes{0xf0,0x01,0xc0},
@@ -957,6 +1081,7 @@ int main() try {
     prefetch(pair);
     control(pair);
     control_faults(pair);
+    target_faults(pair);
     bitops(pair);
     randomized(pair);
     strings(pair);

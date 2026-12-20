@@ -22,7 +22,7 @@ bool GuestThread::unwind_bridge(Cpu& cursor) const {
     for (auto frame=bridge;frame;frame=frame->previous) {
         if (cursor.gpr[Rsp]!=frame->sp+8) continue;
         auto next=frame->caller;
-        if (next.rip>=service_base && next.rip!=return_pc) {
+        if (next.rip>=service_base && next.rip<return_pc) {
             next.rip=memory.read<Va>(next.gpr[Rsp]);
             next.gpr[Rsp]+=8;
         }
@@ -80,24 +80,38 @@ void GuestThread::run_until_return() {
         }
         const auto count = engine.counters().instructions();
         if (count >= instruction_limit) throw std::runtime_error("guest instruction limit reached");
-        if (cpu.rip >= service_base && service) {
-            ++service_count;
-            service(*this);
-        } else {
-            try {
+        const auto address = cpu.rip;
+        const bool slot = address >= service_base && address < return_pc && service;
+        try {
+            if (slot) {
+                ++service_count;
+                service(*this);
+            } else {
                 engine.step(cpu, instruction_limit - count);
-            } catch (const MemoryFault& fault) {
-                const std::array<Va,2> info{fault.access == Write ? 1ull : fault.access == Execute ? 8ull : 0ull,
-                                            fault.address};
-                if (!exception || !exception(*this, fault.guard ? 0x80000001u : 0xc0000005u, cpu.rip, info))
-                    throw;
-            } catch (const CpuFault& fault) {
-                if (fault.code == GuestFastFail::code) {
-                    if (stop) stop->store(true,std::memory_order_relaxed);
-                    throw GuestFastFail{fault.address,cpu.gpr[Rcx]};
-                }
-                if (!exception || !exception(*this,fault.code,fault.address,{})) throw;
             }
+        } catch (const MemoryFault& fault) {
+            // An unregistered service slot is an inaccessible execute
+            // target. Leave any fault inside an actual service unchanged.
+            if (slot) {
+                if (fault.access != Execute || fault.address != address || cpu.rip != address) throw;
+                --service_count;
+            }
+            const std::array<Va,2> info{fault.access == Write ? 1ull : fault.access == Execute ? 8ull : 0ull,
+                                        fault.address};
+            if (!exception || !exception(*this, fault.guard ? 0x80000001u : 0xc0000005u, cpu.rip, info))
+                throw;
+        } catch (const CpuFault& fault) {
+            if (slot) throw;
+            if (fault.code == GuestFastFail::code) {
+                if (stop) stop->store(true,std::memory_order_relaxed);
+                throw GuestFastFail{fault.address,cpu.gpr[Rcx]};
+            }
+            // #GP supplies no linear address. Windows x64 reports a
+            // read at -1, unlike a page fault with a real address.
+            constexpr std::array<Va,2> gp{0,UINT64_MAX};
+            std::span<const Va> info;
+            if (fault.code == 0xc0000005) info = gp;
+            if (!exception || !exception(*this,fault.code,fault.address,info)) throw;
         }
     }
 }

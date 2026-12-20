@@ -211,6 +211,9 @@ win64_integration(m3_seh seh)
 win64_fixture(rmw SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/rmw.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(rmw_exception rmw)
+win64_fixture(targets SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/targets.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(targets_exception targets)
 win64_fixture(umip SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/umip.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(umip_exception umip)

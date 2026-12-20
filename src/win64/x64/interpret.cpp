@@ -455,6 +455,10 @@ std::uint64_t read_tsc() noexcept {
 void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
     const auto read = [&](const Operand& o) { return get(cpu, memory, d, o); };
     const auto write = [&](Word value) { put(cpu, memory, d, d.dst, value); };
+    const auto target = [&](Word value) {
+        if (!canonical_address(value)) throw CpuFault(0xc0000005,d.rip,"x64 #GP noncanonical target");
+        return value;
+    };
     auto next = d.next;
     switch (d.op) {
     case Op::Nop: break;
@@ -500,8 +504,8 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
               d.dst.width == 32 ? __builtin_bswap32(value) : __builtin_bswap16(value));
         break;
     }
-    case Op::Jmp: next = read(d.dst); break;
-    case Op::Jcc: if (condition(cpu.rflags, d.cc)) next = read(d.dst); break;
+    case Op::Jmp: next = target(read(d.dst)); break;
+    case Op::Jcc: if (condition(cpu.rflags, d.cc)) next = target(read(d.dst)); break;
     case Op::Setcc: write(condition(cpu.rflags, d.cc)); break;
     case Op::Cmov: {
         // CMOV always loads a memory source, even on the untaken path.
@@ -510,11 +514,11 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
         break;
     }
     case Op::Call:
-        next = read(d.dst);
+        next = target(read(d.dst));
         push(cpu, memory, d.next, 64);
         break;
     case Op::Ret:
-        next = memory.read<Word>(cpu.gpr[Rsp]);
+        next = target(memory.read<Word>(cpu.gpr[Rsp]));
         cpu.gpr[Rsp] += 8 + d.src.imm;
         break;
     case Op::Push: push(cpu, memory, read(d.dst), d.dst.width); break;
@@ -533,10 +537,10 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
         break;
     case Op::Loop: case Op::Jcxz: {
         const auto bits = d.addr32 ? 32 : 64;
-        if (d.op == Op::Loop) write_reg(cpu, Rcx, cpu.gpr[Rcx] - 1, bits);
-        const auto n = cpu.gpr[Rcx] & mask(bits);
+        const auto n = (cpu.gpr[Rcx] - (d.op == Op::Loop)) & mask(bits);
         if (d.op == Op::Jcxz ? !n : n && (d.cc == 2 || bool(cpu.rflags & zf) == (d.cc == 1)))
-            next = read(d.dst);
+            next = target(read(d.dst));
+        if (d.op == Op::Loop) write_reg(cpu, Rcx, n, bits);
         break;
     }
     case Op::Lar: case Op::Lsl: case Op::Verr: case Op::Verw: {

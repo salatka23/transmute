@@ -416,30 +416,28 @@ void IntegerCode::status_transfer(const Decoded& d) {
     store(9,cpu,flags_at);
 }
 
-void IntegerCode::count_branch(const Decoded& d) {
+// Keep the updated count in x9 until the branch target has been
+// validated. CMP leaves NE for a taken LOOP and EQ for a taken JECXZ/JRCXZ.
+void IntegerCode::count_test(const Decoded& d) {
     load(9,cpu,reg(Rcx));
     if (d.op == Op::Loop) offset(9,9,-1);
     if (d.addr32) mov(9,9,false);
-    if (d.op == Op::Loop) {
-        store(9,cpu,reg(Rcx));
-        if (d.cc != 2) {
-            load(10,cpu,flags_at);
-            extract(10,10,1,6);
-            emit(0xf100015f); // CMP x10,#0
-            // LOOPNE requires ZF clear, LOOPE requires it set.
-            emit(0x9a9f0129 | (d.cc << 12)); // CSEL x9,x9,xzr,EQ/NE
-        }
+    if (d.op == Op::Loop && d.cc != 2) {
+        load(10,cpu,flags_at);
+        extract(10,10,1,6);
+        emit(0xf100015f); // CMP x10,#0
+        // LOOPNE requires ZF clear, LOOPE requires it set.
+        emit(0x9a9f012a | (d.cc << 12)); // CSEL x10,x9,xzr,EQ/NE
+        emit(0xf100015f); // CMP x10,#0
+    } else {
+        emit(0xf100013f); // CMP x9,#0
     }
-    emit(0xf100013f); // CMP x9,#0
-    imm(10,d.dst.imm);
-    imm(11,d.next);
-    emit(0x9a8b0149 | (d.op == Op::Loop ? 1u << 12 : 0)); // CSEL x9,x10,x11,EQ/NE
-    store(9,cpu,rip_at);
 }
 
 void guest_trap(Frame* f, Cpu* cpu, unsigned code) noexcept {
     try {
         const char* message = "x64 #UD illegal instruction";
+        if (code == 0xc0000005) message = "x64 #GP noncanonical target";
         if (code == 0x80000003) message = "x64 INT3 breakpoint";
         if (code == 0xc0000096) message = "x64 privileged instruction";
         if (code == 0xc0000409) message = "x64 INT 29h fast-fail";

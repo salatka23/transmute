@@ -39,6 +39,8 @@ bool branch(Op op) {
 }
 
 bool may_fault(const Decoded& d) {
+    if (d.op == Op::Jmp || d.op == Op::Jcc || d.op == Op::Loop || d.op == Op::Jcxz)
+        return d.dst.kind != Kind::Imm || !canonical_address(d.dst.imm);
     return d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea)
         || d.op == Op::X87 || d.mmx() || (d.op == Op::Simd && neon_fp(d))
         || d.op == Op::Div || d.op == Op::Idiv
@@ -174,6 +176,45 @@ class Emitter : public IntegerCode {
         emit(0xf100001f); // cmp x0,#0
         emit(0x9a801000 | (no << 16) | (yes << 5) | rd); // csel ...,ne
     }
+    void raise(U code) {
+        mov(0,frame);
+        mov(1,cpu);
+        imm(2,code);
+        helper(offsetof(Frame,trap));
+        check();
+    }
+    void check_target(U value) {
+        // Compare with the sign-extended low 48 bits before committing
+        // a stack change. The valid path never enters the trap helper.
+        extract(9,value,48,0,true);
+        rr(0x6b000000,zr,9,value); // CMP x9,value
+        const auto valid = mark();
+        emit(0x54000000); // B.EQ
+        raise(0xc0000005);
+        fix19(valid,mark());
+    }
+    void conditional_branch(const Decoded& d) {
+        if (d.op == Op::Jcc) {
+            test(d);
+            emit(0xf100001f); // CMP x0,#0
+        } else {
+            count_test(d);
+        }
+        const U taken = d.op == Op::Jcxz ? 0 : 1; // EQ / NE
+        if (!canonical_address(d.dst.imm)) {
+            const auto skip = mark();
+            emit(0x54000000 | (taken ^ 1)); // B.!taken
+            raise(0xc0000005);
+            fix19(skip,mark());
+            imm(result,d.next);
+        } else {
+            imm(lhs,d.dst.imm);
+            imm(rhs,d.next);
+            emit(0x9a800000 | (rhs << 16) | (taken << 12) | (lhs << 5) | result); // CSEL
+        }
+        if (d.op == Op::Loop) store(9,cpu,reg(Rcx));
+        store(result,cpu,rip_at);
+    }
     void push(U value, U bytes) {
         load(aux, cpu, reg(Rsp));
         offset(aux, aux, -static_cast<std::int64_t>(bytes));
@@ -218,10 +259,11 @@ class Emitter : public IntegerCode {
         put(d,rhs);
         store(aux,cpu,reg(Rsp));
     }
-    void pop(U dest, U bytes, U extra, U base = Rsp) {
+    void pop(U dest, U bytes, U extra, U base = Rsp, bool returning = false) {
         load(aux, cpu, reg(base));
         mov(1, aux);
         read_memory(dest, bytes);
+        if (returning) check_target(dest);
         offset(aux, aux, bytes + extra);
         store(aux, cpu, reg(Rsp));
     }
@@ -782,15 +824,10 @@ class Emitter : public IntegerCode {
         case Op::Clc: case Op::Stc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
             status_transfer(d);
             break;
-        case Op::Loop: case Op::Jcxz: count_branch(d); break;
         case Op::Fence: emit(0xd5033bbf); break; // DMB ISH
         case Op::Int3: case Op::Ud2: case Op::Privileged: case Op::FastFail:
-            mov(0,frame);
-            mov(1,cpu);
-            imm(2,d.op == Op::Int3 ? 0x80000003 : d.op == Op::Ud2 ? 0xc000001d :
+            raise(d.op == Op::Int3 ? 0x80000003 : d.op == Op::Ud2 ? 0xc000001d :
                   d.op == Op::Privileged ? 0xc0000096 : 0xc0000409);
-            helper(offsetof(Frame,trap));
-            check();
             break;
         case Op::Cld: case Op::Std:
             load(9,cpu,flags_at);
@@ -817,15 +854,16 @@ class Emitter : public IntegerCode {
             select(result, rhs, lhs);
             put(d, result);
             break;
-        case Op::Jcc:
-            test(d);
-            imm(lhs, d.dst.imm);
-            imm(rhs, d.next);
-            select(result, lhs, rhs);
-            store(result, cpu, rip_at);
+        case Op::Jcc: case Op::Loop: case Op::Jcxz:
+            conditional_branch(d);
             break;
         case Op::Jmp: case Op::Call:
+            if (d.dst.kind == Kind::Imm && !canonical_address(d.dst.imm)) {
+                raise(0xc0000005);
+                break;
+            }
             get(d, d.dst, lhs);
+            if (d.dst.kind != Kind::Imm) check_target(lhs);
             if (d.op == Op::Call) {
                 imm(rhs, d.next);
                 push(rhs, 8);
@@ -833,7 +871,7 @@ class Emitter : public IntegerCode {
             store(lhs, cpu, rip_at);
             break;
         case Op::Ret:
-            pop(result, 8, d.src.imm);
+            pop(result, 8, d.src.imm, Rsp, true);
             store(result, cpu, rip_at);
             break;
         case Op::Push:
