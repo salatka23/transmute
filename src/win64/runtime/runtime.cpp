@@ -146,7 +146,7 @@ bool Runtime::supports(std::string_view name) {
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        Clipboard::supports(name) || InitOnce::supports(name) ||
+        Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
         Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
         Graphics::supports(name) || shell_supports(name) || Environment::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
@@ -247,6 +247,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);
     if (!result && Digests::supports(name)) result = digests_.dispatch(name,call);
     if (!result && service.library=="d3d11.dll") result = graphics_.dispatch(name,call);
+    if (!result && Com::supports(name)) result = com_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
     if (!result && Automation::supports(name)) result = automation_.dispatch(name,call);

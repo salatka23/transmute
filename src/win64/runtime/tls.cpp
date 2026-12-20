@@ -101,6 +101,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
     const auto allocation = memory_.read<Va>(teb+0x10)-page_size;
     const auto size = memory_.read<Va>(teb+8)-allocation;
     auto cleanup = [&] {
+        com_.thread_exit(teb);
         std::lock_guard lock(tls_mutex_);
         std::erase(tebs_,teb);
         for (auto storage : t.tls_allocations) vm_.release(storage);

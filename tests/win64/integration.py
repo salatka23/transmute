@@ -11,6 +11,7 @@ EXPECTED = {
     "once": b"InitOnce retry, async winner and waiting worker OK\n",
     "extended": b"",
     "computation": b"",
+    "com": b"COM apartments, GUIDs and reentrant drop target OK\n",
     "clipboard": b"Guest clipboard, ownership and notifications OK\n",
     "events": b"GUI timers and scroll state OK\n",
     "controls": b"GUI common controls OK\n",
@@ -38,7 +39,7 @@ def run(runner, image, scratch):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons", "controls", "subclass", "events", "clipboard"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons", "controls", "subclass", "events", "clipboard", "com"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -62,6 +63,8 @@ def run(runner, image, scratch):
                 assert s["windows"] == s["callbacks"] == 0, s
             if image.stem == "menus":
                 assert s["windows"] == 1 and s["callbacks"] >= 8, s
+            if image.stem == "com":
+                assert s["windows"] == s["workers"] == 1 and s["callbacks"] >= 7, s
             if image.stem == "clipboard":
                 assert s["windows"] == s["workers"] == 1, s
             if image.stem == "events":

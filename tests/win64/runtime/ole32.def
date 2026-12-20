@@ -1,0 +1,20 @@
+LIBRARY ole32.dll
+EXPORTS
+    CoInitializeEx
+    CoInitialize
+    CoUninitialize
+    CoGetApartmentType
+    OleInitialize
+    OleUninitialize
+    RegisterDragDrop
+    RevokeDragDrop
+    CoCreateGuid
+    StringFromGUID2
+    StringFromCLSID
+    CLSIDFromString
+    IIDFromString
+    CoTaskMemAlloc
+    CoTaskMemRealloc
+    CoTaskMemFree
+    CoCreateInstance
+    ReleaseStgMedium

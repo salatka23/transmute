@@ -1,0 +1,210 @@
+#include "win64/runtime/com.hpp"
+#include "win64/abi/call.hpp"
+#include "win64/gui/gui.hpp"
+#include "win64/runtime/vm.hpp"
+
+#include <algorithm>
+#include <array>
+#include <random>
+#include <string>
+
+namespace transmute::win64 {
+namespace {
+
+using Guid = std::array<std::uint8_t,16>;
+constexpr unsigned ok = 0, already = 1, invalid = 0x80070057, bad_pointer = 0x80004003,
+    no_memory = 0x8007000e, changed_mode = 0x80010106, not_initialized = 0x800401f0,
+    class_not_registered = 0x80040154, class_string = 0x800401f3, iid_string = 0x800401f4,
+    drop_missing = 0x80040100, drop_duplicate = 0x80040101, drop_window = 0x80040102;
+
+// The first three fields are little-endian integers. The eight remaining
+// bytes appear in memory in the same order as in the canonical string.
+constexpr unsigned order[]{3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
+
+std::array<char16_t,39> format(const Guid& id) {
+    constexpr char16_t digits[] = u"0123456789ABCDEF";
+    std::array<char16_t,39> out{};
+    unsigned at = 0;
+    out[at++] = u'{';
+    for (unsigned i=0; i<16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[at++] = u'-';
+        const auto byte = id[order[i]];
+        out[at++] = digits[byte >> 4];
+        out[at++] = digits[byte & 15];
+    }
+    out[at] = u'}';
+    return out;
+}
+
+bool parse(std::u16string_view text, Guid& result) {
+    if (text.size() != 38 || text.front() != u'{' || text.back() != u'}') return false;
+    auto digit = [](char16_t ch) -> unsigned {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return 16;
+    };
+    unsigned at = 1;
+    for (unsigned i=0; i<16; ++i) {
+        if ((i == 4 || i == 6 || i == 8 || i == 10) && text[at++] != u'-') return false;
+        const auto hi = digit(text[at++]);
+        const auto lo = digit(text[at++]);
+        if (hi > 15 || lo > 15) return false;
+        result[order[i]] = static_cast<std::uint8_t>(hi*16+lo);
+    }
+    return true;
+}
+
+Va invoke(Call& c, Va self, unsigned slot) {
+    const auto vtable = c.memory.read<Va>(self);
+    const auto target = c.memory.read<Va>(vtable + sizeof(Va)*slot);
+    return c.callback(target,std::array{self});
+}
+
+} // namespace
+
+bool Com::supports(std::string_view name) {
+    constexpr std::string_view entries[]{
+        "OleInitialize","OleUninitialize","CoInitialize","CoInitializeEx","CoUninitialize",
+        "CoGetApartmentType","CoCreateInstance","CoCreateGuid","CLSIDFromString","IIDFromString",
+        "CLSIDFromProgID","StringFromGUID2","StringFromCLSID","StringFromIID","CoTaskMemAlloc",
+        "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","ReleaseStgMedium"
+    };
+    return std::find(std::begin(entries),std::end(entries),name) != std::end(entries);
+}
+
+void Com::thread_exit(Va thread) {
+    std::lock_guard lock(mutex_);
+    apartments_.erase(thread);
+    if (thread == sta_) sta_ = 0;
+}
+
+std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread) {
+    if (!supports(name)) return std::nullopt;
+    auto& m = c.memory;
+    if (name == "CoTaskMemAlloc") return vm_.allocate(c.arg(0));
+    if (name == "CoTaskMemRealloc") return vm_.resize(c.arg(0),c.arg(1));
+    if (name == "CoTaskMemFree") {
+        if (c.arg(0)) vm_.release(c.arg(0));
+        return 0;
+    }
+    if (name == "CoCreateGuid") {
+        if (!c.arg(0)) return invalid;
+        Guid result{};
+        std::random_device random;
+        for (auto& byte : result) byte = static_cast<std::uint8_t>(random());
+        result[7] = (result[7] & 15) | 0x40;
+        result[8] = (result[8] & 63) | 0x80;
+        m.write(c.arg(0),result);
+        return ok;
+    }
+    if (name == "CLSIDFromString" || name == "IIDFromString" || name == "CLSIDFromProgID") {
+        if (!c.arg(1)) return invalid;
+        Guid guid{};
+        if (name == "CLSIDFromProgID") return class_string; // no registered ProgIDs
+        if (c.arg(0) && !parse(c.wide(c.arg(0)),guid))
+            return name == "CLSIDFromString" ? class_string : iid_string;
+        m.write(c.arg(1),guid);
+        return ok;
+    }
+    if (name.starts_with("StringFrom")) {
+        const auto text = format(m.read<Guid>(c.arg(0)));
+        if (name == "StringFromGUID2") {
+            if (static_cast<int>(c.arg(2)) < static_cast<int>(text.size()) || !c.arg(1)) return 0;
+            m.write(c.arg(1),text);
+            return text.size();
+        }
+        if (!c.arg(1)) return bad_pointer;
+        const Va storage = vm_.allocate(sizeof(text));
+        if (!storage) return no_memory;
+        m.write(storage,text);
+        m.write(c.arg(1),storage);
+        return ok;
+    }
+    if (name == "ReleaseStgMedium") {
+        const auto medium = c.arg(0);
+        const auto kind = m.read<unsigned>(medium);
+        const auto object = m.read<Va>(medium+8);
+        const auto release = m.read<Va>(medium+16);
+        if (release) invoke(c,release,2);
+        else if (object && kind == 1) {
+            const std::array args{object};
+            Call free(m,args);
+            vm_.dispatch("GlobalFree",free);
+        } else if (object && (kind == 4 || kind == 8)) invoke(c,object,2);
+        else if (object && kind != 0) throw std::runtime_error("unsupported TYMED in ReleaseStgMedium");
+        m.write<unsigned>(medium,0);
+        return 0;
+    }
+
+    std::unique_lock lock(mutex_);
+    const auto it = apartments_.find(thread);
+    if (name == "CoInitialize" || name == "CoInitializeEx" || name == "OleInitialize") {
+        const auto flags = name == "CoInitializeEx" ? static_cast<unsigned>(c.arg(1)) : 2u;
+        if (c.arg(0) || (flags & ~14u)) return invalid;
+        const bool sta = flags & 2;
+        if (it != apartments_.end() && (it->second.type != 1) != sta) return changed_mode;
+        auto& apt = apartments_[thread];
+        if (!apt.depth) {
+            if (sta && !sta_) sta_ = thread;
+            apt.type = sta ? (thread == sta_ ? 3 : 0) : 1;
+        }
+        if (name == "OleInitialize") ++apt.ole;
+        return apt.depth++ ? already : ok;
+    }
+    if (name == "CoUninitialize" || name == "OleUninitialize") {
+        if (it == apartments_.end()) return 0;
+        auto& apt = it->second;
+        if (name == "OleUninitialize") {
+            if (!apt.ole) return 0;
+            --apt.ole;
+        }
+        if (!--apt.depth) {
+            if (sta_ == thread) sta_ = 0;
+            apartments_.erase(it);
+        }
+        return 0;
+    }
+    if (name == "CoGetApartmentType") {
+        if (!c.arg(0) || !c.arg(1)) return invalid;
+        if (it == apartments_.end()) return not_initialized;
+        m.write(c.arg(0),it->second.type);
+        m.write<unsigned>(c.arg(1),0);
+        return ok;
+    }
+    if (name == "CoCreateInstance") {
+        if (!c.arg(4)) return bad_pointer;
+        m.write<Va>(c.arg(4),0);
+        return it == apartments_.end() ? not_initialized : class_not_registered;
+    }
+
+    const Va hwnd = c.arg(0);
+    const std::array args{hwnd};
+    Call lookup(m,args);
+    if (!gui_.dispatch("IsWindow",lookup).value_or(0)) return drop_window;
+    if (name == "RegisterDragDrop") {
+        if (it == apartments_.end() || !it->second.ole) return no_memory;
+        const Va object = c.arg(1);
+        if (!object) return invalid;
+        if (!drops_.emplace(hwnd,object).second) return drop_duplicate;
+        // IUnknown methods may re-enter COM or send guest window messages.
+        lock.unlock();
+        try { invoke(c,object,1); }
+        catch (...) {
+            lock.lock();
+            if (auto found=drops_.find(hwnd); found!=drops_.end() && found->second==object)
+                drops_.erase(found);
+            throw;
+        }
+        return ok;
+    }
+    auto found = drops_.find(hwnd);
+    if (found == drops_.end()) return drop_missing;
+    const auto object = found->second;
+    drops_.erase(found);
+    lock.unlock();
+    invoke(c,object,2);
+    return ok;
+}
+
+} // namespace transmute::win64
