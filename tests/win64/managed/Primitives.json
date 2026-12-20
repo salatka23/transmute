@@ -1,0 +1,14 @@
+[
+  {"args": ["-31"], "exit": 44, "stdout": "Ω {value} FFFFFFE1    -0031 True\nsigned=-31, seen=True  !\n"},
+  {"args": ["  +952 "], "exit": 67, "stdout": "Ω {value} 000003B8     0952 True\nsigned=952, seen=True  !\n"},
+  {"args": ["2147483648"], "exit": 9, "stdout": "Ω {value} 00000000     0000 False\nsigned=0, seen=False !\n"},
+  {"args": ["invalid"], "exit": 9, "stdout": "Ω {value} 00000000     0000 False\nsigned=0, seen=False !\n"},
+  {"args": ["+-4"], "exit": 9, "stdout": "Ω {value} 00000000     0000 False\nsigned=0, seen=False !\n"},
+  {"args": ["-2147483648"], "exit": 11, "stdout": "Ω {value} 80000000 -2147483648 True\nsigned=-2147483648, seen=True  !\n"},
+  {"args": ["0"], "exit": 11, "stdout": "Ω {value} 00000000     0000 True\nsigned=0, seen=True  !\n"},
+  {"args": ["2147483647"], "exit": 74, "stdout": "Ω {value} 7FFFFFFF 2147483647 True\nsigned=2147483647, seen=True  !\n"},
+  {"args": ["-2147483649"], "exit": 9, "stdout": "Ω {value} 00000000     0000 False\nsigned=0, seen=False !\n"},
+  {"args": ["+0042"], "exit": 53, "stdout": "Ω {value} 0000002A     0042 True\nsigned=42, seen=True  !\n"},
+  {"args": [""], "exit": 9, "stdout": "Ω {value} 00000000     0000 False\nsigned=0, seen=False !\n"},
+  {"args": ["１２"], "exit": 9, "stdout": "Ω {value} 00000000     0000 False\nsigned=0, seen=False !\n"}
+]

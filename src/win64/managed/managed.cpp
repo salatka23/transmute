@@ -313,64 +313,194 @@ class Machine {
         }
         return Value::address(shared ? Kind::Static : Kind::Field,ref.bits,token);
     }
-    Byte element_type(Token token) {
-        const auto name = metadata_.type_name(token);
+    Byte element_type(Token token) { return primitive(metadata_.type_name(token)); }
+    static Byte primitive(std::string_view name) {
         constexpr std::string_view names[]{"","", "Boolean","Char","SByte","Byte","Int16","UInt16",
             "Int32","UInt32","Int64","UInt64","Single","Double","String"};
         if (name.starts_with("System.")) {
             for (Byte k = Boolean; k <= String; ++k)
-                if (std::string_view(name).substr(7) == names[k]) return k;
+                if (name.substr(7) == names[k]) return k;
             if (name == "System.IntPtr") return NativeInt;
             if (name == "System.UIntPtr") return NativeUInt;
         }
         return Class;
     }
-    std::u16string format(Value value, Byte type = 0) {
+    static bool integer_type(Byte kind) {
+        return (kind >= I1 && kind <= U8) || kind == NativeInt || kind == NativeUInt;
+    }
+    static unsigned integer_bits(Byte kind) {
+        if (kind == I1 || kind == U1) return 8;
+        if (kind == I2 || kind == U2) return 16;
+        if (kind == I4 || kind == U4) return 32;
+        return 64;
+    }
+    static bool is_unsigned(Byte kind) {
+        return kind == U1 || kind == U2 || kind == U4 || kind == U8 || kind == NativeUInt;
+    }
+
+    // NumberStyles.Integer in the guest's invariant culture. Parse the
+    // magnitude first to keep the negative endpoint representable.
+    std::optional<Value> parse_integer(Byte kind, Value input) {
+        if (input.kind == Kind::Ref && !input.bits) return {};
+        const auto bytes = narrow(object(input,Item::Text).text);
+        std::string_view s = bytes;
+        const auto space = [](char c) { return c == ' ' || (c >= 9 && c <= 13); };
+        while (!s.empty() && space(s.front())) s.remove_prefix(1);
+        while (!s.empty() && space(s.back())) s.remove_suffix(1);
+        const bool negative = !s.empty() && s.front() == '-';
+        if (negative || (!s.empty() && s.front() == '+')) s.remove_prefix(1);
+        Va magnitude{};
+        const auto parsed = std::from_chars(s.begin(),s.end(),magnitude);
+        if (parsed.ec != std::errc{} || parsed.ptr != s.end()) return {};
+        const auto mask = UINT64_MAX >> (64-integer_bits(kind));
+        if (is_unsigned(kind)) {
+            if (magnitude > mask || (negative && magnitude)) return {};
+        } else if (magnitude > (mask >> 1) + negative) return {};
+        return convert({negative ? 0-magnitude : magnitude,Kind::Long},kind);
+    }
+
+    std::u16string format(Value value, Byte type = 0, std::u16string_view spec = {}) {
         if (value.kind == Kind::Ref) {
             if (!value.bits) return {};
             auto& item = object(value);
             if (item.tag == Item::Text) return item.text;
-            if (item.tag == Item::Box) return format(item.elements.at(0));
+            if (item.tag == Item::Box) return format(item.elements.at(0),element_type(item.type),spec);
             fail("unsupported object formatting");
         }
         if (type == Boolean) return value.bits ? u"True" : u"False";
         if (type == Char) return std::u16string(1,static_cast<char16_t>(value.bits));
+        const auto code = spec.empty() ? u'G' : spec.front();
+        unsigned precision = 0;
+        for (std::size_t i = 1; i < spec.size(); ++i) {
+            if (spec[i] < '0' || spec[i] > '9') fail("invalid numeric format");
+            precision = precision*10 + spec[i]-'0';
+            if (precision > 999) fail("numeric precision limit");
+        }
         if (value.kind == Kind::Float) {
             std::ostringstream stream;
             stream.imbue(std::locale::classic());
-            stream << std::setprecision(type == R4 ? 7 : 15) << value.real();
+            if (code == 'F' || code == 'f') {
+                stream << std::fixed << std::setprecision(spec.size() > 1 ? precision : 2);
+            } else if (code == 'g' || code == 'G') {
+                stream << std::setprecision(precision ? precision : type == R4 ? 7 : 15);
+            } else fail("unsupported floating format");
+            stream << value.real();
             return widen(stream.str());
         }
-        if (type == U4 || type == U8) return widen(std::to_string(value.bits));
-        return widen(std::to_string(value.integer()));
+        if (code == 'X' || code == 'x') {
+            const auto mask = UINT64_MAX >> (64-integer_bits(type));
+            auto result = hex(value.bits & mask,precision);
+            if (code == 'X') for (auto& ch : result) if (ch >= 'a' && ch <= 'f') ch -= 'a'-'A';
+            return widen(result);
+        }
+        if (code != 'G' && code != 'g' && code != 'D' && code != 'd') fail("unsupported integer format");
+        auto digits = is_unsigned(type) ? std::to_string(value.bits) : std::to_string(value.integer());
+        if (code == 'D' || code == 'd') {
+            const auto sign = digits.front() == '-' ? 1u : 0u;
+            if (digits.size()-sign < precision) digits.insert(sign,precision+sign-digits.size(),'0');
+        }
+        return widen(digits);
     }
 
-    Value external(const Method& m, std::span<const Value> args) {
+    // The width applies to the formatted field, including a minus sign.
+    // Composite format indexes refer only to the argument tail.
+    std::u16string composite(std::span<const Value> args) {
+        const auto& pattern = object(args.front(),Item::Text).text;
+        args = args.subspan(1);
+        if (args.size() == 1 && args[0].kind == Kind::Ref && args[0].bits &&
+            object(args[0]).tag == Item::Sequence) args = object(args[0]).elements;
+        std::u16string out;
+        std::size_t i = 0;
+        const auto consume = [&](char16_t ch) {
+            if (i == pattern.size() || pattern[i] != ch) return false;
+            ++i;
+            return true;
+        };
+        const auto number = [&]() {
+            const auto start = i;
+            unsigned n = 0;
+            while (i < pattern.size() && pattern[i] >= '0' && pattern[i] <= '9') {
+                n = n*10 + pattern[i++]-'0';
+                if (n > 1000000) fail("composite alignment limit");
+            }
+            if (i == start) fail("missing composite format number");
+            return n;
+        };
+        while (i < pattern.size()) {
+            const auto ch = pattern[i++];
+            if ((ch != '{' && ch != '}') || consume(ch)) {
+                out += ch;
+                continue;
+            }
+            if (ch == '}') fail("unmatched composite format brace");
+            const auto index = number();
+            if (index >= args.size()) fail("composite format index out of range");
+            while (consume(' ')) {}
+            bool left = false;
+            unsigned width = 0;
+            if (consume(',')) {
+                while (consume(' ')) {}
+                left = consume('-');
+                width = number();
+                while (consume(' ')) {}
+            }
+            std::u16string_view spec;
+            if (consume(':')) {
+                const auto start = i;
+                while (i < pattern.size() && pattern[i] != '}') ++i;
+                spec = std::u16string_view(pattern).substr(start,i-start);
+            }
+            if (!consume('}')) fail("unterminated composite format field");
+            const auto part = format(args[index],0,spec);
+            const auto padding = width > part.size() ? width-part.size() : 0;
+            if (out.size()+part.size()+padding > heap_limit/2) fail("composite string length limit");
+            if (!left) out.append(padding,' ');
+            out += part;
+            if (left) out.append(padding,' ');
+        }
+        return out;
+    }
+
+    Value external(const Method& m, std::span<const Value> args, Token constraint) {
         const auto& type = m.type;
         const auto& name = m.name;
-        if (type == "System.Console" && (name == "WriteLine" || name == "Write") &&
-            !m.signature.instance && args.size() <= 1) {
+        const auto kind = primitive(type);
+        if (type == "System.Console" && (name == "WriteLine" || name == "Write") && !m.signature.instance) {
             if (!host_.write) fail("no managed stdout service");
-            auto message = args.empty() ? std::string{} : narrow(format(args[0],m.signature.args[0].kind));
+            std::string message;
+            if (args.size() == 1) message = narrow(format(args[0],m.signature.args[0].kind));
+            if (args.size() > 1) message = narrow(composite(args));
             if (name == "WriteLine") message += "\r\n";
             progress();
             host_.write(message);
             return {};
         }
-        if ((type == "System.Int32" || type == "System.Int64") && name == "Parse" && args.size() == 1) {
-            const auto input = narrow(object(args[0],Item::Text).text);
-            std::string_view s = input;
-            while (!s.empty() && (s.front() == ' ' || (s.front() >= 9 && s.front() <= 13))) s.remove_prefix(1);
-            while (!s.empty() && (s.back() == ' ' || (s.back() >= 9 && s.back() <= 13))) s.remove_suffix(1);
-            if (!s.empty() && s.front() == '+') s.remove_prefix(1);
-            std::int64_t n{};
-            const auto parsed = std::from_chars(s.data(),s.data()+s.size(),n);
-            if (parsed.ec != std::errc{} || parsed.ptr != s.data()+s.size()) fail("integer format or overflow");
-            if (type == "System.Int64") return {static_cast<Va>(n),Kind::Long};
-            if (n < INT32_MIN || n > INT32_MAX) fail("integer overflow");
-            return Value::i4(n);
+        if (integer_type(kind) && !m.signature.instance) {
+            if (name == "Parse" && args.size() == 1) {
+                const auto parsed = parse_integer(kind,args[0]);
+                if (!parsed) fail("integer format or overflow");
+                return *parsed;
+            }
+            if (name == "TryParse" && args.size() == 2 && m.signature.args[1].kind == ByRef &&
+                m.signature.args[1].element == kind) {
+                const auto parsed = parse_integer(kind,args[0]);
+                dereference(args[1]) = parsed.value_or(initial({kind}));
+                return Value::i4(parsed.has_value());
+            }
+        }
+        if (name == "ToString" && m.signature.instance && !args.empty() && args[0].address() &&
+            (args.size() == 1 || (args.size() == 2 && m.signature.args[0].kind == String))) {
+            const auto receiver = constraint ? element_type(constraint) : kind;
+            if (receiver == Class) fail("unsupported value type ToString");
+            std::u16string_view spec;
+            if (args.size() == 2 && args[1].bits) spec = object(args[1],Item::Text).text;
+            return text(format(dereference(args[0]),receiver,spec));
         }
         if (type == "System.String") {
+            if (name == "Format" && args.size() >= 2 && m.signature.args[0].kind == String)
+                return text(composite(args));
+            if (name == "IsNullOrEmpty" && args.size() == 1)
+                return Value::i4(!args[0].bits || object(args[0],Item::Text).text.empty());
             if (name == "get_Length" && args.size() == 1) return Value::i4(object(args[0],Item::Text).text.size());
             if (name == "get_Chars" && args.size() == 2) {
                 const auto& s = object(args[0],Item::Text).text;
@@ -421,14 +551,14 @@ class Machine {
         return kind == Void ? Value{} : convert({bits,Kind::Long},kind);
     }
 
-    Value call(const Method& m, std::vector<Value> incoming, unsigned depth) {
+    Value call(const Method& m, std::vector<Value> incoming, unsigned depth, Token constraint = 0) {
         std::size_t ip = 0;
         try {
             if (depth >= 256) fail("managed recursion depth limit");
             if (incoming.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
             ++result_.methods;
             if (!m.dll.empty()) return native(m,incoming);
-            if ((m.token >> 24) == 10) return external(m,incoming);
+            if ((m.token >> 24) == 10) return external(m,incoming,constraint);
             if (!starts_.contains(m.token)) starts_.emplace(m.token,boundaries(m.code));
             const auto& starts = starts_.at(m.token);
             Reader in{m.code};
@@ -468,6 +598,7 @@ class Machine {
                 in.pos = static_cast<std::size_t>(target);
             };
 
+            Token constrained{};
             while (in.pos < in.bytes.size()) {
                 ip = in.pos;
                 if (result_.instructions >= budget_) fail("managed instruction limit reached");
@@ -569,8 +700,18 @@ class Machine {
                     if (create) {
                         self = allocate(Item::Instance,target.owner);
                         actual.insert(actual.begin(),self);
-                    } else if (op == 0x6f) object(actual.front());
-                    const auto value = call(target,std::move(actual),depth+1);
+                    } else if (op == 0x6f) {
+                        if (constrained) {
+                            if (!actual.front().address()) fail("constrained call requires a managed address");
+                            const auto receiver = element_type(constrained);
+                            if (receiver == Class || receiver == String) {
+                                actual.front() = dereference(actual.front());
+                                object(actual.front());
+                            }
+                        } else object(actual.front());
+                    }
+                    const auto value = call(target,std::move(actual),depth+1,constrained);
+                    constrained = 0;
                     if (create) push(self);
                     else if (target.signature.result.kind != Void) push(value);
                     break;
@@ -664,6 +805,11 @@ class Machine {
                 case 0xd2: push(convert(pop(),U1)); break;
                 case 0xd3: push(convert(pop(),NativeInt)); break;
                 case 0xe0: push(convert(pop(),NativeUInt)); break;
+                case 0xfe16: // constrained. type, immediately followed by callvirt
+                    constrained = in.number(4);
+                    if (!constrained || in.pos >= in.bytes.size() || in.bytes[in.pos] != 0x6f)
+                        fail("invalid constrained prefix");
+                    break;
                 case 0xfe01: case 0xfe02: case 0xfe03: case 0xfe04: case 0xfe05: {
                     constexpr Byte match[]{0x2e,0x30,0x35,0x32,0x37};
                     const auto b = pop(), a = pop();
