@@ -610,6 +610,21 @@ struct FileApi::Impl {
         return 1;
     }
 
+    Va add_file(FilePtr object, std::u16string path, unsigned access, unsigned flags) {
+        OpenFile file{std::move(object), std::move(path), {}, 0, {}, {}};
+        file.completion.overlapped = flags & 0x40000000u;
+        file.access = access & 0x0fffffffu;
+        if (access & 0x80000000u) file.access |= 0x120089u; // FILE_GENERIC_READ
+        if (access & 0x40000000u) file.access |= 0x120116u; // FILE_GENERIC_WRITE
+        if (access & 0x20000000u) file.access |= 0x1200a0u; // FILE_GENERIC_EXECUTE
+        if (access & 0x10000000u) file.access |= 0x1f01ffu; // FILE_ALL_ACCESS
+        file.mode = file.completion.overlapped ? 0u : 0x20u;
+        if (flags & 0x80000000u) file.mode |= 2; // FILE_WRITE_THROUGH
+        if (flags & 0x08000000u) file.mode |= 4; // FILE_SEQUENTIAL_ONLY
+        if (flags & 0x20000000u) file.mode |= 8; // FILE_NO_INTERMEDIATE_BUFFERING
+        return add(std::move(file));
+    }
+
     Va invoke(std::string_view op, Request r) {
         if (op == "CreateIoCompletionPort") {
             auto* file = r.arg(0) == UINT64_MAX ? nullptr : &get<OpenFile>(r.arg(0)).completion;
@@ -639,19 +654,7 @@ struct FileApi::Impl {
             auto path = files.absolute(r.path(0));
             auto object = files.open(path, r.dword(1), r.dword(2), r.dword(4), r.dword(5));
             if (r.dword(4) == 2 || r.dword(4) == 4) r.call.error(object->existed() ? 183 : 0);
-            OpenFile file{std::move(object), std::move(path), {}, 0, {}, {}};
-            const auto access = r.dword(1), flags = r.dword(5);
-            file.completion.overlapped = flags & 0x40000000u;
-            file.access = access & 0x0fffffffu;
-            if (access & 0x80000000u) file.access |= 0x120089u; // FILE_GENERIC_READ
-            if (access & 0x40000000u) file.access |= 0x120116u; // FILE_GENERIC_WRITE
-            if (access & 0x20000000u) file.access |= 0x1200a0u; // FILE_GENERIC_EXECUTE
-            if (access & 0x10000000u) file.access |= 0x1f01ffu; // FILE_ALL_ACCESS
-            file.mode = file.completion.overlapped ? 0u : 0x20u;
-            if (flags & 0x80000000u) file.mode |= 2; // FILE_WRITE_THROUGH
-            if (flags & 0x08000000u) file.mode |= 4; // FILE_SEQUENTIAL_ONLY
-            if (flags & 0x20000000u) file.mode |= 8; // FILE_NO_INTERMEDIATE_BUFFERING
-            return add(std::move(file));
+            return add_file(std::move(object),std::move(path),r.dword(1),r.dword(5));
         }
         if (op == "CreateDirectory") files.make_directory(r.path(0));
         else if (op == "RemoveDirectory" || op == "DeleteFile") files.remove(r.path(0), op == "RemoveDirectory");
@@ -683,6 +686,33 @@ struct FileApi::Impl {
 
 FileApi::FileApi(Files& files) : impl_(std::make_unique<Impl>(files)) {}
 FileApi::~FileApi() = default;
+Va FileApi::add_file(std::shared_ptr<File> file, std::u16string path, unsigned access) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->add_file(std::move(file),std::move(path),access,0);
+}
+
+std::shared_ptr<File> FileApi::stream_file(Va token, unsigned& access) {
+    std::lock_guard lock(impl_->mutex);
+    const auto& object = impl_->get<OpenFile>(token);
+    if (object.completion.overlapped || (object.file->info().attributes & 0x10))
+        throw FileError(87,"unsupported asynchronous file or directory descriptor");
+    access = object.access;
+    return object.file;
+}
+
+Va FileApi::duplicate_file(Va token, const File& expected) {
+    std::lock_guard lock(impl_->mutex);
+    const auto& object = impl_->get<OpenFile>(token);
+    if (object.file.get() != &expected) throw FileError(6,"stale CRT file token");
+    return impl_->add(object);
+}
+
+void FileApi::close_file(Va token, const File& expected) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->get<OpenFile>(token).file.get() != &expected) throw FileError(6,"stale CRT file token");
+    impl_->handles.erase(token);
+}
+
 CompletionPorts& FileApi::completion_ports() { return impl_->ports; }
 void FileApi::request_stop() {
     impl_->stopping = true;

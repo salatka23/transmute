@@ -51,7 +51,7 @@ EXPECTED = {
     "descriptor": b"guest security descriptor fields OK\n",
     "thread_times": b"thread CPU times and guest priorities OK\n",
     "desktop_services": b"GLU projection, serial team and offline devices OK\n",
-    "crt_env": b"guest FILE and environment OK\n",
+    "crt_env": b"guest FILE and environment OK\r\nbinary LF\n",
     "crt_strings": b"bounded CRT strings at 4 KiB page ends OK\n",
     "crt_startup": b"CRT heap, locks, argv, environment and exit tables OK\n",
     "crt_versions": b"versioned CRT and scalar XMM math OK\n",

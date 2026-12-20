@@ -53,6 +53,7 @@ std::string name_group(Va list) {
 } // namespace
 
 Va Runtime::crt_data(std::string_view name) {
+    if (name == "__pioinfo") return streams_.descriptor_table(memory_);
     if (name != "_iob" && name != "_fmode" && name != "_commode" && name != "__initenv" &&
         name != "__winitenv" && name != "_environ" && name != "_wenviron" &&
         name != "__argc" && name != "__argv" && name != "__wargv" &&
@@ -336,8 +337,6 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         else memory_.write(data,bytes.c_str(),length);
         return data;
     }
-    if (name == "_isatty") return 0;
-    if (name == "_get_osfhandle") return c.arg(0) < 3 ? 0x100+c.arg(0) : ~Va{};
     if (name == "printf" || name == "puts") {
         auto text = name == "printf" ? format_guest(c,c.arg(0),1) : c.narrow(c.arg(0)) + "\n";
         return std::fwrite(text.data(),1,text.size(),stdout) == text.size() ? text.size() : ~Va{};
@@ -369,6 +368,7 @@ void Runtime::crt_exit(GuestThread& t) {
         if (fn) t.call(fn,{});
         if (t.exited) break;
     }
+    streams_.flush_all();
 }
 
 } // namespace transmute::win64

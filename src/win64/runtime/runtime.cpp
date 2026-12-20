@@ -32,6 +32,7 @@ Runtime::Runtime(Launch options)
     options_.image = std::filesystem::absolute(options_.image);
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
+    streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         return process_.wait_source(handle,std::move(wake));

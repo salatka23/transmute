@@ -2,12 +2,15 @@
 
 #include "win64/memory.hpp"
 
+#include <functional>
 #include <optional>
 #include <string_view>
 
 namespace transmute::win64 {
 
 class Files;
+class FileApi;
+class ProcessApi;
 class VirtualMemory;
 class Call;
 
@@ -17,6 +20,9 @@ public:
     ~Streams();
     Streams(const Streams&) = delete;
     Streams& operator=(const Streams&) = delete;
+    void bind(FileApi& file_api, ProcessApi& process, std::function<Va()> iob);
+    Va descriptor_table(Memory& memory);
+    void flush_all();
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb);
 private:

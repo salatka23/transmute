@@ -34,5 +34,14 @@ int entry(void) {
     if (!actual || wide(W("No_SUCH_VAR_Ω")))return 5;
     for(unsigned i=0;i<11;++i)if(actual[i]!=expected[i])return 6;
     if (out("guest FILE and environment OK\n",stream(1))<0) return 7;
+    // Win64 opens redirected streams in text mode. After a flush, changing
+    // stdout to binary disables the CR inserted before each line feed.
+    typedef int (*Flush)(void*);
+    typedef int (*Mode)(int,int);
+    Flush flush=(Flush)GetProcAddress(c,"fflush");
+    Mode mode=(Mode)GetProcAddress(c,"_setmode");
+    if (!flush || !mode || flush(stream(1)) || mode(1,0x8000)!=0x4000) return 8;
+    if (out("binary LF\n",stream(1))<0 || flush(stream(1))) return 9;
+    if (mode(1,0x4000)!=0x8000) return 10;
     return 0;
 }

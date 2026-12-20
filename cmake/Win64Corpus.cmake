@@ -174,3 +174,13 @@ add_test(NAME win64_corpus_pending_moves
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/pending_moves.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_pending_moves.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_pending_moves PROPERTIES TIMEOUT 65)
+
+win64_import_library(fx_wide_streams "${corpus_local}")
+win64_fixture(fx_wide_streams SOURCE "${corpus_local}/wide_streams.c" ENTRY main
+    LIBS "${kernel_lib}" "${guest_dir}/fx_wide_streams.lib")
+add_test(NAME win64_corpus_wide_streams
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/wide_streams.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_wide_streams.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_wide_streams PROPERTIES TIMEOUT 30)
+
+win64_test(streams_tests runtime/streams_tests.cpp win64_runtime)

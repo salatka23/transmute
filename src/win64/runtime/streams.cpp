@@ -1,5 +1,7 @@
 #include "win64/runtime/streams.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/file_api.hpp"
+#include "win64/runtime/process.hpp"
 #include "win64/runtime/format.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/abi/call.hpp"
@@ -9,6 +11,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <utility>
 
 namespace transmute::win64 {
 namespace {
@@ -24,6 +27,8 @@ constexpr unsigned crt_error(unsigned win32) {
     case 6: return 9;                  // EBADF
     case 8: return 12;                 // ENOMEM
     case 80: case 183: return 17;       // EEXIST
+    case 109: return 32;               // EPIPE
+    case 122: return 34;               // ERANGE
     case 112: return 28;               // ENOSPC
     default: return 22;                // EINVAL
     }
@@ -129,46 +134,202 @@ std::optional<Va> strings(std::string_view name, Call& c) {
     return std::nullopt;
 }
 
+// Use the same guest handles as ReadFile/WriteFile. The host process's
+// standard input and Darwin descriptor numbers are never used directly.
+struct ProcessIO {
+    VirtualMemory& vm;
+    ProcessApi* api{};
+    Memory* memory{};
+    Va scratch{};
+
+    Va buffer() {
+        if (!scratch) scratch = vm.allocate(buffer_size + sizeof(Va));
+        if (!scratch) throw FileError(8,"CRT transfer buffer");
+        return scratch;
+    }
+
+    Va call(std::string_view name, std::initializer_list<Va> args) {
+        if (!api) throw FileError(6,"missing process stream");
+        Call request(*memory,std::span(args.begin(),args.size()));
+        auto result = api->dispatch(name,request);
+        if (!result || !*result) {
+            if (name == "ReadFile" && request.error() == 109) return 0;
+            throw FileError(request.error() ? request.error() : 6,"process stream operation");
+        }
+        return *result;
+    }
+
+    std::size_t read(Va token, void* bytes, std::size_t size) {
+        const auto count = buffer()+buffer_size;
+        if (!call("ReadFile",{token,scratch,size,count,0})) return 0;
+        const auto n = memory->read<unsigned>(count);
+        if (n > size) throw FileError(87,"invalid read count");
+        memory->read(scratch,bytes,n);
+        return n;
+    }
+
+    void write(Va token, std::string_view bytes) {
+        const auto count = buffer()+buffer_size;
+        while (!bytes.empty()) {
+            const auto part = std::min(buffer_size,bytes.size());
+            memory->write(scratch,bytes.data(),part);
+            call("WriteFile",{token,scratch,part,count,0});
+            const auto n = memory->read<unsigned>(count);
+            if (!n || n > part) throw FileError(109,"short stream write");
+            bytes.remove_prefix(n);
+        }
+    }
+
+    Va duplicate(Va token) {
+        auto output = buffer();
+        call("DuplicateHandle",{failed,token,failed,output,0,0,2});
+        return memory->read<Va>(output);
+    }
+};
+
 struct Stream {
     std::shared_ptr<File> file;
-    Va handle{};
-    bool text{}, eof{};
+    ProcessIO* process{};
+    Va handle{}, token{};
+    bool text{}, eof{}, failure{}, no_inherit{}, append{}, can_push{};
+    bool readable{}, writable{};
+    int pushed{-1}, ahead{-1};
 
-    int get() {
+    bool stream_read{true}, stream_write{true}, started{}, own_buffer{};
+    Va buffer{};
+    std::size_t capacity{}, used{}, consumed{};
+    bool reading{};
+
+    void reset() {
+        eof = can_push = false;
+        pushed = ahead = -1;
+    }
+
+    void configure(Call& c) {
+        const auto mode = static_cast<unsigned>(c.arg(2));
+        if (started || (mode != 0 && mode != 4 && mode != 0x40)) throw FileError(87,"invalid setvbuf mode");
+        const auto size = mode == 4 ? 0 : c.arg(3) & ~Va{1};
+        if (mode != 4 && (size < 2 || size > INT_MAX)) throw FileError(87,"invalid setvbuf capacity");
+        auto address = size ? c.arg(1) : 0;
+        if (size && !address) {
+            address = process->vm.allocate(size);
+            if (!address) throw FileError(8,"stream buffer allocation");
+        }
+        if (own_buffer) process->vm.release(buffer);
+        own_buffer = size && !c.arg(1);
+        buffer = address;
+        capacity = size;
+    }
+
+    void output(std::string_view bytes) {
+        if (file) {
+            if (append) file->seek(0,2);
+            file->write(bytes.data(),bytes.size());
+        } else process->write(token,bytes);
+    }
+
+    void flush() {
+        if (reading) {
+            // Position a seekable descriptor at the first unread byte.
+            if (used != consumed) {
+                if (!file) return;
+                file->seek(-static_cast<std::int64_t>(used-consumed),1);
+            }
+        } else if (used) {
+            std::array<char,buffer_size> bytes;
+            while (consumed < used) {
+                const auto n = std::min(bytes.size(),used-consumed);
+                process->memory->read(buffer+consumed,bytes.data(),n);
+                output({bytes.data(),n});
+                consumed += n;
+            }
+        }
+        reading = false;
+        used = consumed = 0;
+    }
+
+    std::size_t input(void* bytes, std::size_t size) {
+        return file ? file->read(bytes,size) : process->read(token,bytes,size);
+    }
+
+    std::size_t read(void* bytes, std::size_t size, bool raw = false) {
+        if (!readable) throw FileError(6,"stream not readable");
+        if (raw || !capacity) return input(bytes,size);
+        if (!reading) { flush(); reading = true; }
+        if (used == consumed) {
+            std::array<char,buffer_size> block;
+            const auto amount = input(block.data(),std::min(block.size(),capacity));
+            if (amount) process->memory->write(buffer,block.data(),amount);
+            used = amount;
+            consumed = 0;
+        }
+        const auto count = std::min(size,used-consumed);
+        if (count) process->memory->read(buffer+consumed,bytes,count);
+        consumed += count;
+        return count;
+    }
+
+    int get(bool raw = false) {
         if (eof) return -1;
+        if (pushed != -1) return std::exchange(pushed,-1);
         unsigned char ch;
-        if (!file->read(&ch, 1) || (text && ch == 0x1a)) {
+        bool available = true;
+        if (ahead != -1) ch = static_cast<unsigned char>(std::exchange(ahead,-1));
+        else available = read(&ch,1,raw) != 0;
+        if (!available || (text && ch == 0x1a)) {
             eof = true;
             return -1;
         }
+        can_push = true;
         if (text && ch == '\r') {
             unsigned char next;
-            if (file->read(&next, 1)) {
+            if (read(&next,1,raw)) {
                 if (next == '\n') return '\n';
-                file->seek(-1, 1);
+                if (!raw && capacity) --consumed;
+                else if (file) file->seek(-1,1);
+                else ahead = next;
             }
         }
         return ch;
     }
     int peek() {
-        const auto pos = file->seek(0, 1);
-        const int ch = get();
-        if (ch >= 0) file->seek(pos, 0);
+        if (pushed != -1) return pushed;
+        if (!file) throw FileError(87,"scanning nonseekable stream");
+        flush();
+        const auto pos = file->seek(0,1);
+        const int ch = get(true);
+        if (ch >= 0) file->seek(pos,0);
         return ch;
     }
-    void write(std::string_view bytes) {
-        if (!text) {
-            file->write(bytes.data(), bytes.size());
+    void write(std::string_view bytes, bool raw = false) {
+        if (!writable) throw FileError(6,"stream not writable");
+        can_push = false;
+        std::string converted;
+        if (text) {
+            converted.reserve(bytes.size());
+            for (char ch : bytes) {
+                if (ch == '\n') converted += '\r';
+                converted += ch;
+            }
+            bytes = converted;
+        }
+        if (raw || !capacity) {
+            output(bytes);
             return;
         }
-        std::string converted;
-        for (char ch : bytes) {
-            if (ch == '\n') converted += '\r';
-            converted += ch;
+        if (reading) {
+            flush();
+            if (reading) throw FileError(87,"unread nonseekable input");
         }
-        file->write(converted.data(), converted.size());
+        while (!bytes.empty()) {
+            const auto n = std::min(bytes.size(),capacity-used);
+            process->memory->write(buffer+used,bytes.data(),n);
+            bytes.remove_prefix(n);
+            used += n;
+            if (used == capacity) flush();
+        }
     }
-    Va transfer(Memory& memory, Va address, Va width, Va count, bool writing) {
+    Va transfer(Memory& memory, Va address, Va width, Va count, bool writing, bool raw = false) {
         if (!width || !count) return 0;
         if (!address || count > (UINT64_MAX - address) / width)
             throw FileError(87, "overflowing CRT transfer");
@@ -176,28 +337,35 @@ struct Stream {
         std::array<char, buffer_size> bytes;
         Va done = 0;
         while (done < size) {
-            const auto part = std::min<Va>(size-done, bytes.size());
+            const auto part = std::min<Va>(size-done,bytes.size());
             if (writing) {
-                memory.read(address + done, bytes.data(), part);
-                write(std::string_view(bytes.data(), part));
+                memory.read(address+done,bytes.data(),part);
+                write(std::string_view(bytes.data(),part),raw);
                 done += part;
                 continue;
             }
             if (eof) break;
             std::size_t n = 0;
             if (!text) {
-                n = file->read(bytes.data(), part);
-                if (!n) eof = true;
+                if (pushed != -1) bytes[n++] = static_cast<char>(std::exchange(pushed,-1));
+                if (n < part) {
+                    const auto received = read(bytes.data()+n,part-n,raw);
+                    if (!received) eof = true;
+                    n += received;
+                }
             } else {
                 while (n < part) {
-                    const auto ch = get();
+                    const auto ch = get(raw);
                     if (ch < 0) break;
                     bytes[n++] = static_cast<char>(ch);
+                    if (!file && ch == '\n') break;
                 }
             }
             if (!n) break;
-            memory.write(address + done, bytes.data(), n);
+            can_push = true;
+            memory.write(address+done,bytes.data(),n);
             done += n;
+            if (!file || eof) break;
         }
         return done / width;
     }
@@ -276,6 +444,43 @@ struct Streams::Impl {
     std::map<Va, Va> errors;
     std::map<int, Stream> descriptors;
     std::map<Va, int> handles;
+    FileApi* file_api{};
+    ProcessIO bridge{vm};
+    std::function<Va()> iob;
+    Va table{};
+    // The guest descriptor mirror is advisory. No handle or pointer is
+    // ever read back from it by native I/O services.
+    static constexpr unsigned row_size = 80, per_page = 32;
+    std::array<Va,64> pages{};
+
+    void update_descriptor(Memory& memory, unsigned fd) {
+        if (!table || fd >= per_page*pages.size()) return;
+        auto& page = pages[fd/per_page];
+        if (!page) {
+            page = vm.allocate(row_size*per_page,true);
+            if (!page) throw FileError(8,"CRT descriptor page allocation failed");
+            for (unsigned i=0; i<per_page; ++i) memory.write(page+i*row_size,failed);
+            memory.write(table+(fd/per_page)*sizeof(Va),page);
+        }
+        auto item = descriptors.find(static_cast<int>(fd));
+        const auto address = page+(fd%per_page)*row_size;
+        Va token = failed;
+        unsigned flags{};
+        if (item != descriptors.end()) {
+            const auto& stream = item->second;
+            token = stream.token;
+            flags = 1 | (stream.text ? 0x80 : 0) | (stream.append ? 0x20 : 0) | (stream.no_inherit ? 0x10 : 0);
+            if (!stream.file && bridge.api) {
+                std::array<Va,1> args{token};
+                Call query(memory,args);
+                auto type = bridge.api->dispatch("GetFileType",query).value_or(0);
+                if (type == 2) flags |= 0x40;
+                if (type == 3) flags |= 0x08;
+            }
+        }
+        memory.write(address,token);
+        memory.write<std::uint8_t>(address+8,flags);
+    }
 
     Impl(Files& files, VirtualMemory& vm) : files(files), vm(vm) {}
 
@@ -288,150 +493,412 @@ struct Streams::Impl {
         return value;
     }
 
-    Va open(Call& c, bool high_level) {
+    int available() const {
         int fd = 3;
         while (descriptors.contains(fd)) ++fd;
-        if (fd >= 2048) throw FileError(4, "CRT file table full");
-        const auto path = utf16(c.narrow(c.arg(0)));
-        unsigned access = 0, disposition = 3;
-        bool text;
+        if (fd >= 2048) throw FileError(4,"CRT file table full");
+        return fd;
+    }
+
+    static void file_mode(Stream& stream, std::string_view mode) {
+        if (mode.empty() || (mode.front()!='r' && mode.front()!='w' && mode.front()!='a') ||
+            mode.find_first_not_of("btx+NSR",1) != mode.npos ||
+            (mode.find('b') != mode.npos && mode.find('t') != mode.npos) ||
+            (mode.front() != 'w' && mode.find('x') != mode.npos))
+            throw FileError(87,"invalid CRT open mode");
+        stream.text = mode.find('b') == mode.npos;
+        stream.no_inherit = mode.find('N') != mode.npos;
+        const bool update = mode.find('+') != mode.npos;
+        stream.readable = mode.front() == 'r' || update;
+        stream.writable = mode.front() != 'r' || update;
+        stream.append = mode.front() == 'a';
+    }
+
+    Va attach(Memory& memory, Stream& stream, int fd) {
+        if (stream.handle) throw FileError(87,"descriptor already has a stream");
+        const auto ptr = vm.allocate(48,true);
+        if (!ptr) throw FileError(8,"FILE allocation failed");
+        try {
+            memory.write<unsigned>(ptr+24,stream.readable ? (stream.writable ? 0x80 : 1) : 2);
+            memory.write(ptr+28,fd);
+            handles.emplace(ptr,fd);
+        } catch (...) {
+            vm.release(ptr);
+            throw;
+        }
+        stream.handle = ptr;
+        return ptr;
+    }
+
+    void release(int fd, Stream& stream) {
+        if (stream.capacity) stream.flush();
+        if (stream.token) {
+            if (stream.file) file_api->close_file(stream.token,*stream.file);
+            else bridge.call("CloseHandle",{stream.token});
+        }
+        if (stream.own_buffer) vm.release(stream.buffer);
+        if (stream.handle) {
+            handles.erase(stream.handle);
+            vm.release(stream.handle);
+        }
+        descriptors.erase(fd);
+    }
+
+    Va open(Call& c, bool high_level, bool wide) {
+        const auto fd = available();
+        const auto path = files.absolute(wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0))));
+        Stream result{};
+        result.process = &bridge;
+        unsigned disposition = 3;
         if (high_level) {
-            const auto mode = c.narrow(c.arg(1), 32);
-            if (mode.empty() || (mode.front() != 'r' && mode.front() != 'w' && mode.front() != 'a') ||
-                mode.find_first_not_of("btx+", 1) != mode.npos ||
-                (mode.find('b') != mode.npos && mode.find('t') != mode.npos))
-                throw FileError(87, "invalid CRT open mode");
-            text = mode.find('b') == mode.npos;
-            const bool update = mode.find('+') != mode.npos;
-            if (mode.front() == 'r' || update) access |= read_access;
-            if (mode.front() == 'a') { access |= append_access; disposition = 4; }
-            else if (mode.front() == 'w') { access |= write_access; disposition = mode.find('x') == mode.npos ? 2 : 1; }
-            else if (update) access |= write_access;
+            const auto mode = wide ? utf8(c.wide(c.arg(1),32)) : c.narrow(c.arg(1),32);
+            file_mode(result,mode);
+            if (result.append) disposition = 4;
+            if (mode.front() == 'w') disposition = mode.find('x') == mode.npos ? 2 : 1;
         } else {
             const auto flags = static_cast<unsigned>(c.arg(1));
             const bool create = flags & 0x100, truncate = flags & 0x200;
-            if ((flags & 3) == 3 || (flags & 0xc000) == 0xc000 || ((flags & 3) == 0 && truncate))
-                throw FileError(87, "invalid CRT open flags");
-            if ((flags & 3) != 1) access |= read_access;
-            if (flags & 3) access |= (flags & 8) && !truncate ? append_access : write_access;
+            if ((flags & 3) == 3 || (flags & 0xc000) == 0xc000 || ((flags & 3) == 0 && truncate) ||
+                (flags & ~(0x8000u|0x4000u|0x700u|0x80u|0x30u|0x08u|3u)))
+                throw FileError(87,"invalid CRT open flags");
+            result.readable = (flags & 3) != 1;
+            result.writable = flags & 3;
+            result.no_inherit = flags & 0x80;
+            result.append = flags & 8;
+            result.text = !(flags & 0x8000);
             disposition = create ? flags & 0x400 ? 1 : truncate ? 2 : 4 : truncate ? 5 : 3;
-            text = !(flags & 0x8000);
         }
-        Stream stream{files.open(path, access, 3, disposition), 0, text, false};
-        if (high_level) {
-            const auto ptr = vm.allocate(48, true);
-            if (!ptr) throw FileError(8, "FILE allocation failed");
-            c.memory.write<unsigned>(ptr+24, access & read_access ? (access & ~read_access ? 0x80 : 1) : 2);
-            c.memory.write(ptr+28, fd);
-            stream.handle = ptr;
-            handles.emplace(ptr, fd);
+        unsigned access = result.readable ? read_access : 0;
+        if (result.writable)
+            access |= result.append && disposition != 2 && disposition != 5 ? append_access : write_access;
+        result.file = files.open(path,access,3,disposition);
+        if (file_api) result.token = file_api->add_file(result.file,path,access);
+        auto& stream = descriptors.emplace(fd,std::move(result)).first->second;
+        try {
+            update_descriptor(c.memory,fd);
+            return high_level ? attach(c.memory,stream,fd) : static_cast<Va>(fd);
+        } catch (...) {
+            release(fd,stream);
+            throw;
         }
-        const auto result = high_level ? stream.handle : static_cast<Va>(fd);
-        descriptors.emplace(fd, std::move(stream));
-        return result;
     }
 
-    static Va stat(Call& c, const FileInfo& info) {
+    Va from_handle(Call& c) {
+        const auto fd = available();
+        const auto flags = static_cast<unsigned>(c.arg(1));
+        Stream stream{};
+        stream.process = &bridge;
+        stream.token = c.arg(0);
+        if (!stream.token || stream.token == failed || !file_api) throw FileError(6,"invalid file handle");
+        if ((flags & 0xc000) == 0xc000) throw FileError(87,"conflicting descriptor mode");
+        stream.text = flags & 0x4000;
+        stream.append = flags & 8;
+        stream.no_inherit = flags & 0x80;
+        if ((stream.token >= 0x100 && stream.token <= 0x102) ||
+            (stream.token >= 0x40000 && stream.token < 0x50000)) {
+            bridge.call("GetFileType",{stream.token});
+            stream.process = &bridge;
+            stream.readable = stream.writable = true; // process handles enforce their own direction
+        } else {
+            unsigned rights{};
+            stream.file = file_api->stream_file(stream.token,rights);
+            stream.readable = rights & 1;
+            stream.writable = rights & 6;
+        }
+        descriptors.emplace(fd,std::move(stream));
+        update_descriptor(c.memory,fd);
+        return fd;
+    }
+
+    Va duplicate(Call& c, int source, Stream& stream, bool replace) {
+        const auto fd = replace ? static_cast<int>(c.arg(1)) : available();
+        if (fd < 0 || fd >= 2048) throw FileError(6,"invalid duplicate descriptor");
+        if (fd == source) return 0;
+        auto copy = stream;
+        copy.handle = copy.buffer = 0;
+        copy.capacity = copy.used = copy.consumed = 0;
+        copy.started = copy.own_buffer = copy.reading = false;
+        copy.stream_read = copy.stream_write = true;
+        copy.reset();
+        copy.failure = false;
+        copy.no_inherit = false;
+        if (stream.token) copy.token = stream.file ? file_api->duplicate_file(stream.token,*stream.file)
+                                                  : bridge.duplicate(stream.token);
+        try {
+            if (auto old = descriptors.find(fd); old != descriptors.end()) release(fd,old->second);
+            descriptors.emplace(fd,copy);
+        } catch (...) {
+            if (copy.token) {
+                if (copy.file) file_api->close_file(copy.token,*copy.file);
+                else bridge.call("CloseHandle",{copy.token});
+            }
+            throw;
+        }
+        update_descriptor(c.memory,fd);
+        return replace ? 0 : fd;
+    }
+
+    Va working_directory(Call& c, bool wide) {
+        const auto cwd = files.current_directory();
+        const auto narrow = wide ? std::string{} : utf8(cwd);
+        const auto length = (wide ? cwd.size() : narrow.size()) + 1;
+        const auto capacity = static_cast<int>(c.arg(1));
+        if (capacity < 0 || (!capacity && c.arg(0))) throw FileError(87,"invalid current directory capacity");
+        auto target = c.arg(0);
+        if (!target) {
+            target = vm.allocate(std::max(length,static_cast<std::size_t>(capacity))*(wide ? 2 : 1));
+            if (!target) throw FileError(8,"current directory allocation failed");
+        } else if (length > static_cast<unsigned>(capacity)) throw FileError(122,"current directory too long");
+        if (wide) c.memory.write(target,cwd.c_str(),length*2);
+        else c.memory.write(target,narrow.c_str(),length);
+        return target;
+    }
+
+    static Va stat(Call& c, const FileInfo& info, bool small) {
         const auto output = c.arg(1);
-        c.memory.write(output, std::array<std::byte, 56>{});
-        const auto type = info.attributes & 0x10 ? 0x4000u : 0x8000u;
-        c.memory.write<std::uint16_t>(output+6, type | (info.attributes & 1 ? 0400 : 0600));
-        c.memory.write<std::uint16_t>(output+8, 1);
-        c.memory.write(output+24, info.size);
+        c.memory.write(output,std::array<std::byte,56>{}.data(),small ? 48 : 56);
+        const bool directory = info.attributes & 0x10;
+        const auto name = fold_case(info.name);
+        const bool execute = directory || name.ends_with(u".exe") || name.ends_with(u".bat") ||
+                             name.ends_with(u".com") || name.ends_with(u".cmd");
+        const auto mode = (directory ? 0x4000 : 0x8000) | (info.attributes & 1 ? 0400 : 0600) | (execute ? 0100 : 0);
+        c.memory.write<unsigned>(output,2); // zero-based drive C
+        c.memory.write<std::uint16_t>(output+6,mode);
+        c.memory.write<std::uint16_t>(output+8,1);
+        c.memory.write<unsigned>(output+16,2);
+        if (small) c.memory.write<std::uint32_t>(output+20,info.size);
+        else c.memory.write(output+24,info.size);
         auto seconds = [](Va ticks) { return static_cast<std::int64_t>(ticks / 10000000) - 11644473600ll; };
-        c.memory.write(output+32, seconds(info.access_time));
-        c.memory.write(output+40, seconds(info.write_time));
-        c.memory.write(output+48, seconds(info.creation_time));
+        const auto times = output+(small ? 24 : 32);
+        c.memory.write(times,seconds(info.access_time));
+        c.memory.write(times+8,seconds(info.write_time));
+        c.memory.write(times+16,seconds(info.creation_time));
         return 0;
     }
 
-    std::optional<Va> call(std::string_view name, Call& c, Va teb) {
-        if (name == "_errno") return error_cell(teb);
-        if (name == "fopen" || name == "_open") return open(c, name == "fopen");
-        if (name == "_stat64") return stat(c, files.info(utf16(c.narrow(c.arg(0)))));
-        if (name == "rename") { files.move(utf16(c.narrow(c.arg(0))), utf16(c.narrow(c.arg(1)))); return 0; }
-        if (name == "remove") { files.remove(utf16(c.narrow(c.arg(0)))); return 0; }
-        if (name == "_fileno") {
-            if (auto found=handles.find(c.arg(0));found!=handles.end()) return found->second;
-            return std::nullopt; // Standard descriptors use the CRT's _iob array.
+    Va operate(std::string_view name, Call& c, int fd, Stream& stream) {
+        if (name == "_dup" || name == "_dup2") return duplicate(c,fd,stream,name == "_dup2");
+        if (name == "_get_osfhandle") {
+            if (!stream.token) throw FileError(6,"missing operating-system handle");
+            return stream.token;
         }
-        int fd = 0;
-        if (name.front() == '_') fd = static_cast<int>(c.arg(0));
-        else {
-            const unsigned index = name == "fread" || name == "fwrite" ? 3 : name == "fgets" ? 2 :
-                                   name == "fputs" || name == "fputc" ? 1 : 0;
-            const auto found = handles.find(c.arg(index));
-            if (found == handles.end()) {
-                // Standard FILE pointers are owned by the console CRT.
-                if (name == "fflush" || name == "fputs" || name == "fputc" || name == "fgetc")
-                    return std::nullopt;
-                throw FileError(6, "invalid FILE pointer");
-            }
-            fd = found->second;
+        if (name == "_fdopen" || name == "_wfdopen") {
+            Stream mode{};
+            file_mode(mode,name == "_wfdopen" ? utf8(c.wide(c.arg(1),32)) : c.narrow(c.arg(1),32));
+            if ((mode.readable && !stream.readable) || (mode.writable && !stream.writable))
+                throw FileError(87,"inconsistent stream and descriptor access");
+            auto ptr = attach(c.memory,stream,fd);
+            stream.text = mode.text;
+            stream.stream_read = mode.readable;
+            stream.stream_write = mode.writable;
+            stream.append |= mode.append;
+            update_descriptor(c.memory,fd);
+            return ptr;
         }
-        const auto item = descriptors.find(fd);
-        if (item == descriptors.end()) throw FileError(6, "invalid CRT descriptor");
-        auto& stream = item->second;
-        if (name == "fclose" || name == "_close") {
-            if (stream.handle) {
-                handles.erase(stream.handle);
-                vm.release(stream.handle);
-            }
-            descriptors.erase(item);
-            return 0;
+        if (name == "_setmode") {
+            const auto mode = static_cast<unsigned>(c.arg(1));
+            if (mode != 0x4000 && mode != 0x8000) throw FileError(87,"unsupported descriptor mode");
+            const auto previous = stream.text ? 0x4000 : 0x8000;
+            stream.text = mode == 0x4000;
+            update_descriptor(c.memory,fd);
+            return previous;
         }
-        if (name == "fflush") return 0; // unbuffered FILE writes
+        if (name == "_isatty") return !stream.file && bridge.call("GetFileType",{stream.token}) == 2;
+        if (name == "setvbuf") { stream.configure(c); return 0; }
+        if (name == "fflush") { stream.flush(); return 0; }
+        const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" ||
+                             name == "ungetc" || name == "fscanf";
+        const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" || name == "fprintf";
+        if ((reading && !stream.stream_read) || (writing && !stream.stream_write))
+            throw FileError(6,"stream access mode");
+        if (reading || writing) stream.started = true;
         if (name == "fread" || name == "fwrite")
-            return stream.transfer(c.memory, c.arg(0), c.arg(1), c.arg(2), name == "fwrite");
-        if (name == "_read" || name == "_write")
-            return stream.transfer(c.memory, c.arg(1), 1, static_cast<unsigned>(c.arg(2)), name == "_write");
-        if (name == "fseek" || name == "_lseek" || name == "rewind") {
-            const auto pos = name == "rewind" ? stream.file->seek(0, 0)
-                : stream.file->seek(static_cast<std::int32_t>(c.arg(1)), c.arg(2));
-            stream.eof = false;
-            return name == "_lseek" ? pos : 0;
+            return stream.transfer(c.memory,c.arg(0),c.arg(1),c.arg(2),name == "fwrite");
+        if (name == "_read" || name == "_write") {
+            const auto count = static_cast<unsigned>(c.arg(2));
+            if (count > INT32_MAX) throw FileError(87,"invalid descriptor transfer size");
+            return stream.transfer(c.memory,c.arg(1),1,count,name == "_write",true);
         }
-        if (name == "ftell") return stream.file->seek(0, 1);
-        if (name == "_filelength") return stream.file->size();
+        if (name == "fseek" || name == "_fseeki64" || name == "_lseek" || name == "_lseeki64" ||
+            name == "rewind") {
+            if (!stream.file) throw FileError(87,"cannot seek non-disk stream");
+            if (!name.starts_with("_lseek")) stream.flush();
+            const bool rewind = name == "rewind";
+            auto offset = rewind ? std::int64_t{} : name.ends_with("i64") ?
+                static_cast<std::int64_t>(c.arg(1)) : static_cast<std::int32_t>(c.arg(1));
+            const auto origin = rewind ? 0 : static_cast<unsigned>(c.arg(2));
+            if (origin == 1 && stream.pushed >= 0) {
+                if (offset == INT64_MIN) throw FileError(87,"relative seek overflow");
+                --offset;
+            }
+            const auto pos = stream.file->seek(offset,origin);
+            stream.reset();
+            if (rewind) stream.failure = false;
+            return name.starts_with("_lseek") ? pos : 0;
+        }
+        if (name == "ftell" || name == "_ftelli64" || name == "_tell" || name == "_telli64") {
+            if (!stream.file) throw FileError(87,"cannot tell non-disk stream");
+            auto position = stream.file->seek(0,1);
+            if (name.starts_with("_tell")) return position;
+            const auto pending = stream.used-stream.consumed;
+            return (stream.reading ? position-pending : position+pending)-(stream.pushed >= 0 ? 1 : 0);
+        }
+        if (name == "_filelength" || name == "_filelengthi64" || name == "_commit" ||
+            name == "_chsize_s" || name.starts_with("_fstat")) {
+            if (!stream.file) throw FileError(6,"not a disk descriptor");
+            if (name == "_commit") { stream.file->flush(); return 0; }
+            if (name == "_chsize_s") { stream.file->set_size(static_cast<std::int64_t>(c.arg(1))); return 0; }
+            if (name.starts_with("_fstat")) return stat(c,stream.file->info(),name.ends_with("i32"));
+            return stream.file->size();
+        }
         if (name == "feof") return stream.eof;
-        if (name == "fgetc") return static_cast<Va>(stream.get());
-        if (name == "fputc") {
+        if (name == "ferror") return stream.failure;
+        if (name == "clearerr") { stream.eof = stream.failure = false; return 0; }
+        if (name == "ungetc") {
+            if (static_cast<int>(c.arg(0)) == -1 || !stream.can_push || stream.pushed >= 0 || !stream.readable)
+                return failed;
+            stream.eof = false;
+            return stream.pushed = static_cast<unsigned char>(c.arg(0));
+        }
+        if (name == "fgetc" || name == "getc") return static_cast<Va>(stream.get());
+        if (name == "fputc" || name == "putc") {
             const auto ch = static_cast<unsigned char>(c.arg(0));
-            stream.write(std::string(1, static_cast<char>(ch)));
+            stream.write(std::string(1,static_cast<char>(ch)));
             return ch;
         }
-        if (name == "fputs") { stream.write(c.narrow(c.arg(0), 1u << 24)); return 0; }
+        if (name == "fputs") { stream.write(c.narrow(c.arg(0),1u<<24)); return 0; }
         if (name == "fgets") {
             const auto cap = static_cast<int>(c.arg(1));
-            if (cap <= 0) throw FileError(87, "invalid fgets count");
+            if (cap <= 0) throw FileError(87,"invalid fgets count");
             int i = 0;
             while (i < cap - 1) {
                 const auto ch = stream.get();
                 if (ch < 0) break;
-                c.memory.write<char>(c.arg(0) + i++, static_cast<char>(ch));
+                c.memory.write<char>(c.arg(0)+i++,static_cast<char>(ch));
                 if (ch == '\n') break;
             }
             if (!i && cap > 1) return 0;
-            c.memory.write<char>(c.arg(0) + i, 0);
+            c.memory.write<char>(c.arg(0)+i,0);
             return c.arg(0);
         }
-        if (name == "fscanf") return stream.scan(c);
+        if (name == "fscanf") {
+            if (!stream.file) throw FileError(87,"unsupported non-disk scan");
+            return stream.scan(c);
+        }
         if (name == "fprintf") {
-            const auto text = format_guest(c, c.arg(1), 2);
+            const auto text = format_guest(c,c.arg(1),2);
             stream.write(text);
             return text.size();
         }
-        return std::nullopt;
+        throw std::logic_error("missing stream implementation");
+    }
+
+    void flush_all() {
+        for (auto& [fd,stream] : descriptors) if (stream.used && !stream.reading) stream.flush();
+    }
+
+    std::optional<Va> call(std::string_view name, Call& c, Va teb) {
+        bridge.memory = &c.memory;
+        if (name == "_errno") return error_cell(teb);
+        if (name == "fopen" || name == "_wfopen" || name == "_open" || name == "_wopen")
+            return open(c,name.ends_with("fopen"),name.starts_with("_w"));
+        if (name == "_open_osfhandle") return from_handle(c);
+        if (name == "_getcwd" || name == "_wgetcwd") return working_directory(c,name == "_wgetcwd");
+        if (name.starts_with("_stat") || name.starts_with("_wstat")) {
+            const auto path = name.starts_with("_w") ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0)));
+            return stat(c,files.info(path),name.ends_with("i32"));
+        }
+        if (name == "rename" || name == "_wrename") {
+            if (name == "rename") files.move(utf16(c.narrow(c.arg(0))),utf16(c.narrow(c.arg(1))));
+            else files.move(c.wide(c.arg(0)),c.wide(c.arg(1)));
+            return 0;
+        }
+        if (name == "remove" || name == "_wremove" || name == "_unlink" || name == "_wunlink") {
+            files.remove(name.starts_with("_w") ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0))));
+            return 0;
+        }
+        if (name == "_fileno") {
+            if (auto found=handles.find(c.arg(0));found!=handles.end()) return found->second;
+            return std::nullopt; // Standard descriptors use the CRT's _iob array.
+        }
+        int fd{};
+        if (name.front() == '_' && name != "_fseeki64" && name != "_ftelli64") fd = static_cast<int>(c.arg(0));
+        else {
+            const unsigned index = name == "fread" || name == "fwrite" ? 3 : name == "fgets" ? 2 :
+                name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc" ? 1 : 0;
+            const auto pointer = c.arg(index);
+            if (name == "fflush" && !pointer) { flush_all(); return 0; }
+            const auto found = handles.find(pointer);
+            if (found != handles.end()) fd = found->second;
+            else {
+                const auto offset = iob ? pointer-iob() : failed;
+                if (offset > 96 || offset%48) {
+                    if (name == "fflush" || name == "fputs" || name == "fputc" || name == "fgetc")
+                        return std::nullopt;
+                    throw FileError(6,"invalid FILE pointer");
+                }
+                fd = static_cast<int>(offset/48);
+            }
+        }
+        const auto item = descriptors.find(fd);
+        if (item == descriptors.end()) throw FileError(6,"invalid CRT descriptor");
+        if (name == "fclose" || name == "_close") {
+            release(fd,item->second);
+            update_descriptor(c.memory,fd);
+            return 0;
+        }
+        try {
+            return operate(name,c,fd,item->second);
+        } catch (const FileError&) {
+            if (name == "fread" || name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
+                name == "fprintf" || name == "fgetc" || name == "getc" || name == "fgets" || name == "fscanf")
+                item->second.failure = true;
+            throw;
+        }
     }
 };
 
 Streams::Streams(Files& files, VirtualMemory& vm) : impl_(std::make_unique<Impl>(files, vm)) {}
 Streams::~Streams() = default;
 
+void Streams::bind(FileApi& file_api, ProcessApi& process, std::function<Va()> iob) {
+    impl_->file_api = &file_api;
+    impl_->bridge.api = &process;
+    impl_->iob = std::move(iob);
+    for (unsigned i=0; i<3; ++i) {
+        auto& stream = impl_->descriptors[i];
+        stream.token = 0x100 + i;
+        stream.process = &impl_->bridge;
+        stream.readable = i == 0;
+        stream.writable = i != 0;
+        stream.text = true;
+    }
+}
+
+void Streams::flush_all() {
+    std::lock_guard lock(impl_->mutex);
+    impl_->flush_all();
+}
+
+Va Streams::descriptor_table(Memory& memory) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->table) {
+        impl_->table = impl_->vm.allocate(sizeof(impl_->pages),true);
+        if (!impl_->table) throw FileError(8,"CRT descriptor table allocation failed");
+        for (auto& [fd,stream] : impl_->descriptors) impl_->update_descriptor(memory,fd);
+    }
+    return impl_->table;
+}
+
 bool Streams::supports(std::string_view name) {
     static constexpr std::string_view names[]{
         "lstrlenA", "lstrlenW", "qsort", "snprintf", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
         "CharUpperA", "strcpy", "strncat",
+        "_wfopen", "_wopen", "_wstat64i32", "_wstat64", "_stat64i32", "_fstat64", "_fstat64i32",
+        "_lseeki64", "_fseeki64", "_ftelli64", "_telli64", "_tell", "_filelengthi64", "_commit", "_chsize_s",
+        "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
+        "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
+        "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf",
         "strcspn", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
         "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "fscanf", "rename", "remove"};
@@ -447,7 +914,10 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
     } catch (const FileError& e) {
         std::lock_guard lock(impl_->mutex);
         c.memory.write(impl_->error_cell(teb), crt_error(e.code));
-        if (name == "fopen" || name == "fread" || name == "fwrite" || name == "fgets") return 0;
+        if (name == "_chsize_s") return crt_error(e.code);
+        if (name == "_isatty" || name == "_getcwd" || name == "_wgetcwd" || name == "_fdopen" ||
+            name == "_wfdopen" || name == "_wfopen" || name == "fopen" || name == "fread" ||
+            name == "fwrite" || name == "fgets") return 0;
         return failed;
     }
 }

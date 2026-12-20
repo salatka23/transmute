@@ -1,0 +1,137 @@
+#include "win64/abi/call.hpp"
+#include "win64/runtime/file_api.hpp"
+#include "win64/runtime/files.hpp"
+#include "win64/runtime/process.hpp"
+#include "win64/runtime/streams.hpp"
+#include "win64/runtime/vm.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <initializer_list>
+#include <stdexcept>
+
+using namespace transmute::win64;
+namespace fs = std::filesystem;
+
+namespace {
+constexpr Va path = 0x10000, mode = 0x10100, data = 0x10200, storage = 0x11000;
+constexpr Va failed = ~Va{};
+
+void check(bool valid, const char* message) {
+    if (!valid) throw std::runtime_error(message);
+}
+
+struct Scratch {
+    fs::path directory;
+    explicit Scratch(const fs::path& base) {
+        directory = base / ("streams-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        check(fs::create_directory(directory),"create streams scratch directory");
+    }
+    ~Scratch() {
+        std::error_code ec;
+        fs::remove_all(directory,ec);
+    }
+};
+
+struct Process {
+    Memory memory;
+    Files files;
+    VirtualMemory vm{memory};
+    FileApi disk{files};
+    ProcessApi pipes;
+    Streams streams{files,vm};
+    explicit Process(const fs::path& prefix) : files(prefix), pipes(files,prefix,Mode::Jit,1000000) {
+        memory.map(path,4*page_size,Read|Write);
+        streams.bind(disk,pipes,[] { return Va{0x12000}; });
+        string(path,u"C:\\файл.bin");
+        string(data,"ABC");
+    }
+    template<class T, std::size_t N> void string(Va address,const T (&value)[N]) {
+        memory.write(address,value,sizeof(value));
+    }
+    Va operator()(std::string_view name,std::initializer_list<Va> args,Va teb = 1) {
+        Call c(memory,std::span(args.begin(),args.size()));
+        auto response = streams.dispatch(name,c,teb);
+        if (!response) response = pipes.dispatch(name,c);
+        if (!response) throw std::runtime_error("unhandled "+std::string(name));
+        return *response;
+    }
+};
+
+void descriptor_io(Process& p) {
+    auto& m = p.memory;
+    const auto first = p("_errno",{},1), second = p("_errno",{},2);
+    check(first != second && !m.read<unsigned>(first) && !m.read<unsigned>(second),"per-thread errno cells");
+    check(p("_wopen",{path,0x8000}) == failed && m.read<unsigned>(first) == 2 &&
+          p("_close",{12345},2) == failed && m.read<unsigned>(second) == 9,"distinct thread failures");
+    check(p("_wopen",{path,0x8000|0x100|0x400|2,0x180}) == 3 &&
+          p("_wopen",{path,0x8000|0x100|0x400|2,0x180}) == failed && m.read<unsigned>(first) == 17,
+          "exclusive create and EEXIST");
+    check(p("_dup2",{3,3}) == 0 && p("_dup2",{3,2048}) == failed &&
+          p("_dup2",{3,2047}) == 0,"descriptor table bounds");
+    const auto table = p.streams.descriptor_table(m);
+    check(m.read<Va>(table) && m.read<Va>(table+63*8),"descriptor table covers last row");
+    check(!p("_close",{2047}) && p("_get_osfhandle",{2047}) == failed,"closed last slot");
+    p.string(mode,"rb");
+    const auto stream = p("_fdopen",{3,mode});
+    check(stream && !p("fwrite",{data,1,3,stream}) && p("ferror",{stream}),"read-only stream atop read-write fd");
+    check(p("_write",{3,data,3}) == 3 && !p("fclose",{stream}),"underlying descriptor retains access");
+    check(m.read<unsigned>(second) == 9,"errno did not leak between guest TEBs");
+    check(p("CreatePipe",{storage,storage+8,0,0}),"create process pipe");
+    const auto reader = p("_open_osfhandle",{m.read<Va>(storage),0x8000});
+    const auto writer = p("_open_osfhandle",{m.read<Va>(storage+8),0x8001});
+    check(reader == 3 && writer == 4 && p("_write",{writer,data,3}) == 3 &&
+          p("_read",{reader,storage,3}) == 3 && m.read<char>(storage+2) == 'C',
+          "standard bridge shares pipe bytes");
+    check(!p("_close",{writer}) && !p("_read",{reader,storage,1}) && !p("_close",{reader}),
+          "pipe EOF and descriptor ownership");
+}
+
+void buffering(Process& p, const fs::path& host) {
+    p.string(mode,u"wb");
+    auto file = p("_wfopen",{path,mode});
+    check(file && !p("setvbuf",{file,storage,0,64}),"enable bounded output buffer");
+    check(p("fwrite",{data,1,3,file}) == 3 && fs::file_size(host) == 0 && p("ftell",{file}) == 3,
+          "logical cursor precedes host flush");
+    check(!p("fflush",{file}) && fs::file_size(host) == 3,"explicit fflush");
+    check(p("fwrite",{data,1,3,file}) == 3 && fs::file_size(host) == 3 &&
+          !p("fflush",{0}) && fs::file_size(host) == 6,"flush all output");
+    check(p("fputc",{'Z',file}) == 'Z' && !p("fclose",{file}),"fclose flush");
+    std::ifstream input(host,std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    check(bytes=="ABCABCZ","host bytes after buffered writes");
+    input.close();
+    p.string(mode,u"rb");
+    file = p("_wfopen",{path,mode});
+    check(file && !p("setvbuf",{file,0,0x40,5}) && p("fgetc",{file}) == 'A' &&
+          p("ftell",{file}) == 1 && p("_telli64",{p("_fileno",{file})}) == 4,
+          "rounded prefetch buffer and logical file position");
+    check(p("setvbuf",{file,storage,0,8}) == failed && p("ungetc",{'!',file}) == '!' &&
+          !p("ftell",{file}) && p("fread",{data,1,3,file}) == 3 && p.memory.read<char>(data) == '!' &&
+          p.memory.read<char>(data+1) == 'B' && p.memory.read<char>(data+2) == 'C',
+          "one-character pushback with prefetched input");
+    check(!p("fseek",{file,1,1}) && p("fgetc",{file}) == 'B' && p("ftell",{file}) == 5 &&
+          !p("fclose",{file}),"signed seek from the logical buffered cursor");
+    p.string(mode,u"wb");
+    file = p("_wfopen",{path,mode});
+    check(file && p("setvbuf",{file,storage,0,1}) == failed && p("setvbuf",{file,storage,3,64}) == failed &&
+          !p("setvbuf",{file,0,4,0}) && p("fputc",{'!',file}) == '!' && fs::file_size(host) == 1 &&
+          !p("fclose",{file}),"invalid configurations and unbuffered output");
+}
+} // namespace
+
+int main(int argc,char** argv) try {
+    Scratch scratch(argc>1 ? fs::path(argv[1]) : fs::current_path());
+    Process process(scratch.directory);
+    const auto started = std::chrono::steady_clock::now();
+    descriptor_io(process);
+    buffering(process,scratch.directory/"файл.bin");
+    std::printf("streams_us=%.1f\n",std::chrono::duration<double,std::micro>(
+        std::chrono::steady_clock::now()-started).count());
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"streams error %s\n",e.what());
+    return 1;
+}
