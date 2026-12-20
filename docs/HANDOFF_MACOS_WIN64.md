@@ -2,7 +2,7 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `f06dac5` passed 55, failed 0, skipped 0, including the official portable x64 7-Zip test. Eight GUI/installer regressions passed after `942edd4` and six JIT regressions after `108089d`. Commands run from the repository root follow.
+**Latest clean Release gate** at `9da684ec` passed 86, failed 0, skipped 0 in 37.87 s including the official x64 7-Zip application test. Ten exception and ABI tests passed after `6544bc62` and 22 GUI, installer and exception tests after `0309a9f`. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
@@ -50,6 +50,15 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `557ccf9`, `f06dac5` | FMA3 cancellation at ±2^-54, float conversions, YMM upper state and SSSE3/AVX2 horizontal arithmetic checks |
 | `b3a24abc`, `108089d` | Four paired compute kernels, linked integer NEON loops and 48 scalar/vector loop variants |
 | `0b9623ce`, `3509c19a` | Persistent A64 block cache and seeded JIT differential including packed string operations |
+| `d426d2d0`, `16498372`, `ff06ee3a`, `89280536`, `cbdcca3c` | Common-control subclass chains, toolbars, tabs, timers, scroll ranges, offscreen themes and text layout |
+| `e92bea1b`, `17688717`, `46309ffb`, `1d94fad9` | FX corpus file, dynamic load, DLL, callbacks, SEH, TLS and thread programs with SDK-free declarations. The C++ workloads use guest Win32 primitives in place of unavailable STL functions. Includes reentrant APCs, waits, timer queues and thread pools |
+| `b44ca1f3`, `d8a55998`, `fc0cc7a3` | Private clipboard, COM apartment state and nested drop-target AddRef and Release, retryable InitOnce |
+| `231162a7`, `c2a4d3a2`, `ca02631f`, `df1cd6e8`, `ca00fc93` | x87 binary80 arithmetic, square root, comparisons and remainder reductions with rational reference tests. Masked AVX fault suppression, SSE3 and blends |
+| `9817c7d4` | Bounded indexed-read loops with 4 KiB protection checks and exact budget exits |
+| `75eb8867`, `6e4a45b1`, `dc550397`, `9dea3411` | Variadic strings, calendar values over a full Gregorian cycle, guest profile, offline adapter and WinSock status |
+| `95553c74`, `ac938f71`, `9da684ec`, `0309a9f` | Hidden dialogs, font enumeration with CoreText, drag images and tooltips |
+| `6544bc62` | Explicit Win64 unwind and context restoration through language callbacks, including target cleanup and consolidation |
+| `b4ef3b29` | Typed registry queries, missing string terminators, zero on failure and expansion of private guest variables |
 
 ## Machine and capability probes
 
@@ -72,22 +81,33 @@ Use a quiet machine. LLVM 21.1.8 -O2 compiled each source twice. The register ke
 
 | Work | Mode | ARM64 µs | Guest cold µs | Guest warm µs | Native % (min–max) | JIT instructions | Interpreted | Fallback | Peak RSS bytes |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| register | jit | 508.042 | 557.500 | 526.166 | 96.555 (94.214–96.624) | 20971570 | 0 | 0 | 1867776 |
-| register | interp | 490.917 | 135757.917 | 128731.458 | 0.386 (0.372–0.402) | 0 | 20971570 | 0 | 1785856 |
-| indexed | jit | 338.792 | 5565.833 | 5385.125 | 6.280 (6.088–6.363) | 17039540 | 0 | 0 | 1884160 |
-| indexed | interp | 329.917 | 124851.000 | 120591.250 | 0.272 (0.266–0.283) | 0 | 17039540 | 0 | 1802240 |
-| calls | jit | 474.208 | 26868.750 | 26615.792 | 1.806 (1.753–1.812) | 16384480 | 0 | 0 | 1900544 |
-| calls | interp | 470.875 | 104607.334 | 102744.375 | 0.458 (0.440–0.468) | 0 | 16384480 | 0 | 1802240 |
-| vector | jit | 526.541 | 568.750 | 527.042 | 99.913 (99.826–102.076) | 14418200 | 0 | 0 | 1900544 |
-| vector | interp | 490.959 | 128014.791 | 124884.958 | 0.394 (0.389–0.418) | 0 | 14418200 | 0 | 1818624 |
+| register | jit | 526.417 | 573.167 | 544.500 | 96.694 (96.164–100.291) | 20971570 | 0 | 0 | 1900544 |
+| register | interp | 491.083 | 134753.625 | 130730.625 | 0.378 (0.365–0.398) | 0 | 20971570 | 0 | 1818624 |
+| indexed | jit | 338.708 | 397.958 | 339.750 | 99.706 (98.331–99.763) | 17039540 | 0 | 0 | 1933312 |
+| indexed | interp | 327.459 | 127950.583 | 124516.500 | 0.265 (0.262–0.279) | 0 | 17039540 | 0 | 1835008 |
+| calls | jit | 472.125 | 28564.208 | 26610.541 | 1.775 (1.726–1.829) | 16384480 | 0 | 0 | 1949696 |
+| calls | interp | 474.209 | 106317.041 | 107151.458 | 0.449 (0.397–0.460) | 0 | 16384480 | 0 | 1835008 |
+| vector | jit | 529.375 | 629.750 | 533.167 | 99.817 (94.565–100.860) | 14418200 | 0 | 0 | 1949696 |
+| vector | interp | 490.959 | 129099.417 | 126894.292 | 0.387 (0.368–0.389) | 0 | 14418200 | 0 | 1867776 |
 
 These are isolated microbenchmarks on this M1. They exclude loading and application I/O. All builds and tests were paused during measurement. Each experiment used identical native and PE objects in baseline, candidate, candidate, baseline order.
 
 * Scalar link medians were 3.149%, 96.583%, 96.689%, 3.818%. Dispatches fell from 2,621,460 to 670. A noisy unisolated 49–150% run was excluded.
-* Vector link medians were 7.465%, 99.812%, 98.929%, 11.187%. Dispatches fell from 1,310,780 to 390. Every run retired 14,418,200 guest instructions. Unrelated register and memory timing fluctuations are inconclusive. The indexed and call kernels still spend substantial time in the dispatcher.
+* Vector link medians were 7.465%, 99.812%, 98.929%, 11.187%. Dispatches fell from 1,310,780 to 390. Every run retired 14,418,200 guest instructions. Unrelated register and memory timing fluctuations are inconclusive.
+* Indexed load medians were 5.062%, 99.644%, 99.475%, 3.613%. Combining adjacent compatible register operations separately measured 79.996%, 99.644%, 99.475%, 79.583%. The final full run used 320 bounded reads and no misses. Conditional calls still required 5,898,620 dispatcher entries.
 
 ## Current blockers and next steps
 
-1. [Portable Notepad++ 8.9.9.1](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) creates a hidden window and reaches `comctl32!GetWindowSubclass` (ordinal 411) at guest return address `0x14001fd63`. Extend subclass chains and common controls. The guest has no network interface or trust provider. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN.
-2. Improve indexed loads and conditional calls with guarded linking. Continue differential ISA tests, including precise exceptions, before accepting optimizations.
-3. Exercise more original FX corpus programs and real application behavior. The owned installer, limited graphics layer and guest JIT tests do not establish compatibility with general installers, games, Chrome, Electron or .NET.
+1. [Portable Notepad++ 8.9.9.1](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) reported a missing icon through `user32!MessageBoxW` at guest return address `0x140021926` after two loads of resource 501 failed. The probe at `b4ef3b29` created six offscreen windows with 209 callbacks, 39,910,494 JIT instructions, zero fallback and no guest exceptions. Complete resource support, then use an explicit guest input script to open, edit, save and reopen the owned file.
+2. [Windows x64 Node v24.24.0](https://nodejs.org/download/release/v24.24.0/SHASUMS256.txt) enters its runtime and requires additional dynamic ntdll file and system queries starting with `RtlNtStatusToDosError`. Test the CLI version, then real V8 evaluation and code invalidation. The guest is offline. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available.
+3. Link eligible branches and leaf calls with checked return slots. Preserve registers, flags, precise faults and instruction budgets. The current isolated performance numbers do not establish throughput for complete applications. Full Windows API and instruction coverage, general installer compatibility, games, Chrome, Electron and .NET remain open.
+
+```sh
+./scripts/win64/fetch-notepad.sh
+python3 -B scripts/win64/probe-notepad.py build-darwin/transmute-win64 --engine jit --tail 8
+./scripts/win64/fetch-node.sh
+mkdir -p build-darwin/node-prefix
+build-darwin/transmute-win64 --engine jit --stats --prefix build-darwin/node-prefix artifacts/win64/node/node.exe --version
+```
+
+These last two probes diagnose incomplete applications. A runner error reports status 125, a null guest exit code, the stopped PC and the failed service. They are separate from the passing CTest workloads.
