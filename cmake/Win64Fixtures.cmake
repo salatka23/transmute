@@ -509,6 +509,21 @@ add_test(NAME win64_m5_file_dialog
         "$<TARGET_FILE:transmute-win64>" "${guest_dir}/file_dialog.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m5_file_dialog PROPERTIES TIMEOUT 90)
 
+set(com_tests "${PROJECT_SOURCE_DIR}/tests/win64/com")
+foreach(lib activation activation_kernel activation_registry)
+    win64_import_library(${lib} "${com_tests}")
+endforeach()
+win64_fixture(server DLL SOURCE "${com_tests}/server.c" ENTRY dll_entry
+    LIBS "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/activation.h")
+win64_fixture(client SOURCE "${com_tests}/client.c"
+    LIBS "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib" "${guest_dir}/activation_registry.lib"
+    HEADERS "${com_tests}/activation.h")
+add_test(NAME win64_m6_com_activation
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/com.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/client.exe" "${guest_dir}/server.dll" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_activation PROPERTIES TIMEOUT 75)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"

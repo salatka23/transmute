@@ -431,7 +431,12 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
     if (!result && service.library=="d3d11.dll") result = graphics_.dispatch(name,call);
-    if (!result && Com::supports(name)) result = com_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && Com::supports(name)) {
+        result = com_.dispatch(name,call,t.cpu.gs_base,[&](std::string_view op, std::span<const Va> args) -> Va {
+            Call nested(memory_,args);
+            return library_api(op,nested,t).value_or(0);
+        });
+    }
     if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
     if (!result && Automation::supports(name)) result = automation_.dispatch(name,call);

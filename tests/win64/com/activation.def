@@ -1,0 +1,16 @@
+LIBRARY ole32.dll
+EXPORTS
+    CoInitializeEx
+    CoUninitialize
+    CoGetApartmentType
+    CoCreateInstance
+    CoCreateInstanceEx
+    CoGetClassObject
+    CoFreeUnusedLibraries
+    CoFreeUnusedLibrariesEx
+    CoTaskMemAlloc
+    CoTaskMemFree
+    CLSIDFromString
+    CLSIDFromProgID
+    CLSIDFromProgIDEx
+    ProgIDFromCLSID

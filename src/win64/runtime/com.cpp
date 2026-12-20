@@ -1,6 +1,8 @@
 #include "win64/runtime/com.hpp"
 #include "win64/abi/call.hpp"
 #include "win64/gui/gui.hpp"
+#include "win64/runtime/files.hpp"
+#include "win64/runtime/registry.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -61,13 +63,32 @@ Va invoke(Call& c, Va self, unsigned slot) {
     return c.callback(target,std::array{self});
 }
 
+bool registered_id(const Registry* registry, std::u16string name, Guid& result) {
+    if (!registry) return false;
+    for (unsigned hop=0;hop<2;++hop) {
+        if (name.empty() || name.size()>255 || name.find_first_of(u"\\/:")!=name.npos) return false;
+        if (const auto clsid=registry->class_string(name+u"\\CLSID",u"",true))
+            return parse(*clsid,result);
+        const auto current=registry->class_string(name+u"\\CurVer",u"",true);
+        if (!current) break;
+        name=*current;
+    }
+    return false;
+}
+
 } // namespace
+
+std::u16string Com::class_key(const Guid& id) {
+    return std::u16string(u"CLSID\\")+format(id).data();
+}
 
 bool Com::supports(std::string_view name) {
     constexpr std::string_view entries[]{
         "OleInitialize","OleUninitialize","CoInitialize","CoInitializeEx","CoUninitialize",
-        "CoGetApartmentType","CoCreateInstance","CoCreateGuid","CLSIDFromString","IIDFromString",
-        "CLSIDFromProgID","StringFromGUID2","StringFromCLSID","StringFromIID","CoTaskMemAlloc",
+        "CoGetApartmentType","CoCreateInstance","CoCreateInstanceEx","CoGetClassObject","CoCreateGuid",
+        "CoFreeUnusedLibraries","CoFreeUnusedLibrariesEx","CLSIDFromString","IIDFromString",
+        "CLSIDFromProgID","CLSIDFromProgIDEx","ProgIDFromCLSID",
+        "StringFromGUID2","StringFromCLSID","StringFromIID","CoTaskMemAlloc",
         "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","ReleaseStgMedium"
     };
     return std::find(std::begin(entries),std::end(entries),name) != std::end(entries);
@@ -79,7 +100,7 @@ void Com::thread_exit(Va thread) {
     if (thread == sta_) sta_ = 0;
 }
 
-std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread) {
+std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const Modules& modules) {
     if (!supports(name)) return std::nullopt;
     auto& m = c.memory;
     if (name == "CoTaskMemAlloc") return vm_.allocate(c.arg(0));
@@ -98,15 +119,38 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread) {
         m.write(c.arg(0),result);
         return ok;
     }
-    if (name == "CLSIDFromString" || name == "IIDFromString" || name == "CLSIDFromProgID") {
+    if (name == "CLSIDFromString" || name == "IIDFromString" || name.starts_with("CLSIDFromProgID")) try {
         if (!c.arg(1)) return invalid;
         Guid guid{};
-        if (name == "CLSIDFromProgID") return class_string; // no registered ProgIDs
-        if (c.arg(0) && !parse(c.wide(c.arg(0)),guid))
-            return name == "CLSIDFromString" ? class_string : iid_string;
+        if (!c.arg(0) && name.starts_with("CLSIDFromProgID")) return invalid;
+        if (c.arg(0)) {
+            const auto value=c.wide(c.arg(0));
+            if (name.starts_with("CLSIDFromProgID") || !parse(value,guid)) {
+                if (name=="IIDFromString") return iid_string;
+                if (!registered_id(registry_,value,guid)) return class_string;
+            }
+        }
         m.write(c.arg(1),guid);
         return ok;
-    }
+    } catch (const MemoryFault&) { return bad_pointer; }
+      catch (const FileError&) { return 0x80040150u; } // REGDB_E_READREGDB
+    if (name == "ProgIDFromCLSID") try {
+        if (!c.arg(0) || !c.arg(1)) return invalid;
+        const auto id=m.read<Guid>(c.arg(0));
+        m.write<Va>(c.arg(1),0);
+        if (!registry_) return class_not_registered;
+        const auto text=registry_->class_string(class_key(id)+u"\\ProgID",u"",true);
+        if (!text || text->empty()) return class_not_registered;
+        const auto bytes=(text->size()+1)*sizeof(char16_t);
+        const auto storage=vm_.allocate(bytes);
+        if (!storage) return no_memory;
+        try {
+            m.write(storage,text->c_str(),bytes);
+            m.write(c.arg(1),storage);
+        } catch (...) { vm_.release(storage); throw; }
+        return ok;
+    } catch (const MemoryFault&) { return bad_pointer; }
+      catch (const FileError&) { return 0x80040150u; }
     if (name.starts_with("StringFrom")) {
         const auto text = format(m.read<Guid>(c.arg(0)));
         if (name == "StringFromGUID2") {
@@ -172,10 +216,20 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread) {
         m.write<unsigned>(c.arg(1),0);
         return ok;
     }
-    if (name == "CoCreateInstance") {
-        if (!c.arg(4)) return bad_pointer;
-        m.write<Va>(c.arg(4),0);
-        return it == apartments_.end() ? not_initialized : class_not_registered;
+    if (name == "CoGetClassObject" || name == "CoCreateInstance" || name == "CoCreateInstanceEx") {
+        const auto apartment=it==apartments_.end() ? std::optional<unsigned>{} : it->second.type;
+        lock.unlock();
+        try { return activate(name,c,modules,apartment); }
+        catch (const std::bad_alloc&) { return no_memory; }
+        catch (const FileError&) { return 0x80040150u; }
+    }
+    if (name == "CoFreeUnusedLibraries" || name == "CoFreeUnusedLibrariesEx") {
+        if (it==apartments_.end()) return 0;
+        const auto delay=name=="CoFreeUnusedLibrariesEx" ? unsigned(c.arg(0)) :
+                         it->second.type==1 ? UINT32_MAX : 0u;
+        lock.unlock();
+        collect(c,modules,delay);
+        return 0;
     }
 
     const Va hwnd = c.arg(0);
