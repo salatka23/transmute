@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/completion.hpp"
 #include "win64/memory.hpp"
 #include <optional>
 
@@ -16,6 +17,7 @@ struct OpenFile {
     std::optional<std::vector<FileInfo>> entries;
     std::size_t next{};
     std::u16string pattern;
+    CompletionPorts::Binding completion;
 };
 
 bool nt_file_service(std::string_view name);

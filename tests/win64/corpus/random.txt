@@ -1,0 +1,1 @@
+RNG handles=2 ephemeral bytes=8190 bounds=ok

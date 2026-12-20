@@ -100,6 +100,7 @@ std::uint32_t Runtime::run() {
     auto stop_workers = [&] {
         stopping_ = true;
         once_.request_stop();
+        file_api_.request_stop();
         threads_.request_stop();
         threads_.join_all();
     };

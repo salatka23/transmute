@@ -8,6 +8,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <stdexcept>
+#include <thread>
 
 using namespace transmute::win64;
 namespace fs = std::filesystem;
@@ -135,6 +136,34 @@ void views(Process& p) {
     check(p("DeleteFileW", {path}), "delete after unmap");
 }
 
+void blocked_ports(Process& p) {
+    auto& m = p.memory;
+    for (bool shutdown : {false,true}) {
+        const auto port = p("CreateIoCompletionPort", {invalid,0,0,1});
+        check(port != 0, "standalone completion port");
+        m.write(overlap, Va{1});
+        std::optional<Va> outcome;
+        unsigned last{};
+        std::jthread waiter([&] {
+            std::array<Va,5> args{port,count,result,overlap,UINT32_MAX};
+            Call call(m,args);
+            outcome = p.api.dispatch("GetQueuedCompletionStatus",call);
+            last = call.error();
+        });
+        // The API clears lpOverlapped after validating the port under its
+        // lock. Observe that store to ensure the worker is already waiting.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (m.read<Va>(overlap) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        const bool waiting = m.read<Va>(overlap) == 0;
+        if (shutdown) p.api.request_stop();
+        else check(p("CloseHandle", {port}), "close waiting port");
+        waiter.join();
+        check(waiting && outcome == 0 && last == 735, "completion wait did not report abandonment");
+        if (shutdown) check(p("CloseHandle", {port}), "close terminating port");
+    }
+}
+
 void time_and_paths(Process& p) {
     auto& m = p.memory;
     m.write(data, jan_2024);
@@ -191,6 +220,7 @@ int main(int argc, char** argv) try {
     regular_files(p, root);
     views(p);
     time_and_paths(p);
+    blocked_ports(p);
     std::printf("file_api_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());
     return 0;

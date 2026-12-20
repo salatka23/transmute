@@ -31,6 +31,7 @@ constexpr std::string_view paired[]{
     "GetFileSecurity", "SetFileSecurity"
 };
 constexpr std::string_view plain[]{
+    "CreateIoCompletionPort", "SetFileCompletionNotificationModes", "GetOverlappedResult",
     "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
     "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
@@ -41,7 +42,7 @@ constexpr std::string_view plain[]{
 };
 
 std::string_view operation(std::string_view name) {
-    if (nt_file_service(name)) return name;
+    if (nt_file_service(name) || CompletionPorts::service(name)) return name;
     if (std::ranges::find(plain, name) != std::end(plain)) return name;
     if (!name.ends_with('A') && !name.ends_with('W')) return {};
     name.remove_suffix(1);
@@ -210,7 +211,8 @@ Va convert_time(std::string_view op, Request r) {
     return 1;
 }
 
-Va transfer(Request r, File& file, bool write) {
+Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports) {
+    auto& file = *object.file;
     auto& memory = r.call.memory;
     const auto bytes = r.dword(2);
     const auto buffer = r.arg(1), overlap = r.arg(4);
@@ -218,7 +220,9 @@ Va transfer(Request r, File& file, bool write) {
     r.output(3, Dword{0});
     check_range(memory, buffer, bytes, write ? Read : Write);
     Va offset{};
+    bool notify{};
     if (overlap) {
+        if (object.completion.port) notify = !(memory.read<Va>(overlap + 24) & 1);
         check_range(memory, overlap, 16, Write);
         offset = memory.read<Va>(overlap + 16);
         if (offset > INT64_MAX || bytes > INT64_MAX - offset) throw FileError(87, "invalid file offset");
@@ -245,6 +249,7 @@ Va transfer(Request r, File& file, bool write) {
         memory.write(overlap + 8, Va{done});
     }
     r.output(3, done);
+    if (notify) ports.complete(object.completion, overlap, done);
     return 1;
 }
 
@@ -271,6 +276,7 @@ struct View {
 struct FileApi::Impl {
     Files& files;
     std::mutex mutex;
+    CompletionPorts ports;
     std::map<Va, Handle> handles;
     std::map<std::u16string, std::weak_ptr<Section>> named;
     std::map<Va, View> views;
@@ -444,9 +450,25 @@ struct FileApi::Impl {
             handles.erase(it);
             return 1;
         }
-        auto& file = *get<OpenFile>(r.arg(0)).file;
+        auto& object = get<OpenFile>(r.arg(0));
+        auto& file = *object.file;
+        if (op == "SetFileCompletionNotificationModes") {
+            const auto flags = static_cast<std::uint8_t>(r.arg(1));
+            if (flags & ~3u || ((flags & 1) && !object.completion.overlapped))
+                throw FileError(87, "invalid file notification mode");
+            object.completion.modes |= flags;
+            return 1;
+        }
+        if (op == "GetOverlappedResult") {
+            if (!r.arg(1) || !r.arg(2)) throw FileError(87, "missing overlapped result");
+            const auto status = m.read<Dword>(r.arg(1));
+            if (status == 0x103) throw FileError(996, "I/O incomplete");
+            m.write(r.arg(2), m.read<Dword>(r.arg(1) + 8));
+            if (status) throw FileError(status == 0xc0000011 ? 38 : 31, "unsuccessful overlapped I/O");
+            return 1;
+        }
         if (op == "GetFileType") return 1;
-        if (op == "ReadFile" || op == "WriteFile") return transfer(r, file, op == "WriteFile");
+        if (op == "ReadFile" || op == "WriteFile") return transfer(r, object, op == "WriteFile", ports);
         if (op == "GetFileSize") {
             const auto size = file.size();
             r.output(1, Dword(size >> 32));
@@ -488,6 +510,10 @@ struct FileApi::Impl {
     }
 
     Va invoke(std::string_view op, Request r) {
+        if (op == "CreateIoCompletionPort") {
+            auto* file = r.arg(0) == UINT64_MAX ? nullptr : &get<OpenFile>(r.arg(0)).completion;
+            return ports.create(r.call,file);
+        }
         if (nt_file_service(op)) {
             const auto found = handles.find(r.arg(0));
             auto* file = found == handles.end() ? nullptr : std::get_if<OpenFile>(&found->second);
@@ -511,7 +537,9 @@ struct FileApi::Impl {
             auto path = files.absolute(r.path(0));
             auto object = files.open(path, r.dword(1), r.dword(2), r.dword(4), r.dword(5));
             if (r.dword(4) == 2 || r.dword(4) == 4) r.call.error(object->existed() ? 183 : 0);
-            return add(OpenFile{std::move(object), std::move(path), {}, 0, {}});
+            OpenFile file{std::move(object), std::move(path), {}, 0, {}, {}};
+            file.completion.overlapped = r.dword(5) & 0x40000000u;
+            return add(std::move(file));
         }
         if (op == "CreateDirectory") files.make_directory(r.path(0));
         else if (op == "RemoveDirectory" || op == "DeleteFile") files.remove(r.path(0), op == "RemoveDirectory");
@@ -535,6 +563,7 @@ struct FileApi::Impl {
 
 FileApi::FileApi(Files& files) : impl_(std::make_unique<Impl>(files)) {}
 FileApi::~FileApi() = default;
+void FileApi::request_stop() { impl_->ports.request_stop(); }
 
 bool FileApi::supports(std::string_view name) { return !operation(name).empty(); }
 
@@ -542,6 +571,8 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
     const auto op = operation(name);
     if (op.empty()) return std::nullopt;
     try {
+        if (CompletionPorts::service(op) || (op == "CloseHandle" && CompletionPorts::owns(call.arg(0))))
+            return impl_->ports.dispatch(op,call);
         if (op == "CloseHandle" || op == "ReadFile" || op == "WriteFile" ||
             op == "GetFileType" || op == "FlushFileBuffers") {
             const auto handle = call.arg(0);

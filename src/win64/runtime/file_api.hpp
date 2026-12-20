@@ -19,6 +19,7 @@ public:
     FileApi(const FileApi&) = delete;
     FileApi& operator=(const FileApi&) = delete;
 
+    void request_stop(); // release any indefinite completion waits before joining guest workers
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 

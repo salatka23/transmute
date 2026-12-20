@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/metrics.hpp"
 #include "win64/runtime/message.hpp"
+#include "win64/runtime/random.hpp"
 
 #include <algorithm>
 #include <array>
@@ -188,6 +189,7 @@ struct SystemServices::Impl {
     Files& files;
     VirtualMemory& vm;
     Winsock winsock;
+    RandomProviders random;
 
     Impl(Files& files, VirtualMemory& vm) : files(files), vm(vm) {}
 };
@@ -216,10 +218,11 @@ bool SystemServices::supports(Name name) {
     return name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
            name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
-           Winsock::supports(name);
+           RandomProviders::supports(name) || Winsock::supports(name);
 }
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
+    if (RandomProviders::supports(name)) return impl_->random.dispatch(name, c);
     if (name == "VerSetConditionMask") return set_version_mask(c);
     if (name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA") return verify_version(c, name.ends_with('W'));
     if (name == "FormatMessageA" || name == "FormatMessageW")

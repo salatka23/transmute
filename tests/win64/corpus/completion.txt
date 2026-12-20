@@ -1,0 +1,1 @@
+completion FIFO=3 worker=42 disk=hello skip=1
