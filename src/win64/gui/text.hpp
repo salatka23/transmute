@@ -62,7 +62,10 @@ struct Text {
         }
         if (flags & 0x10) { c.error(50); return 0; } // ETO_GLYPH_INDEX
         Rect box{};
-        if (flags & 6) box = c.memory.read<Rect>(rect);
+        if (flags & 6) {
+            box = c.memory.read<Rect>(rect);
+            if (!dst.mapping.rectangle(box)) { c.error(534); return 0; }
+        }
         auto clip = clipping(box, flags & 4);
         std::u16string text;
         std::string bytes;
@@ -100,8 +103,9 @@ struct Text {
                 if (pair) ++pos;
             }
         }
-        int x = align & 1 ? current_x : int(c.arg(1));
-        int y = align & 1 ? current_y : int(c.arg(2));
+        Point start{align & 1 ? current_x : int(c.arg(1)), align & 1 ? current_y : int(c.arg(2))};
+        if (!dst.mapping.device(start)) { c.error(534); return 0; }
+        auto [x, y] = start;
         if ((align & 6) == 2) x = sub(x, advance.width);
         if ((align & 6) == 6) x = sub(x, advance.width / 2);
         if ((align & 0x18) == 8) y = sub(y, measured.height);
@@ -154,6 +158,8 @@ struct Text {
             c.memory.write(extra, params);
         }
         const bool single = flags & 0x20, calculate = flags & 0x400;
+        // DT_CALCRECT returns logical coordinates and does not draw.
+        if (!calculate && !dst.mapping.rectangle(box)) { c.error(534); return 0; }
         std::u16string text;
         for (std::size_t i = 0; i < raw.size(); ++i) {
             auto ch = raw[i];

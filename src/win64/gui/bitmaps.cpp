@@ -1,4 +1,5 @@
 #include "win64/gui/bitmaps.hpp"
+#include "win64/gui/gdi_shapes.hpp"
 #include "win64/gui/icon.hpp"
 #include "win64/runtime/resources.hpp"
 
@@ -159,6 +160,11 @@ struct Bitmap {
     // per-pixel alpha operations, in the guest DIB or a private DDB plane.
     std::vector<Byte> alpha;
 
+    Va address(int x, int y) const {
+        const auto row = info.height < 0 ? y : info.height - y - 1;
+        return bits + row * stride(info.width, info.depth) + x * (info.depth / 8);
+    }
+
     void blend_row(Rect line, std::span<Color> row, bool store) {
         if (info.depth != 32) {
             if (store) { surface.write(line, row); sync(line, true); }
@@ -166,8 +172,7 @@ struct Bitmap {
             return;
         }
         if (bits) {
-            const auto y = info.height < 0 ? line.top : info.height - line.top - 1;
-            const auto address = bits + 4 * (y * info.width + line.left);
+            const auto at = address(line.left, line.top);
             auto swap = [](Color value) {
                 return (value & 0xff00ff00u) | ((value & 255) << 16) | ((value >> 16) & 255);
             };
@@ -175,9 +180,9 @@ struct Bitmap {
                 surface.write(line, row);
                 std::vector<Color> bgr(row.size());
                 std::ranges::transform(row, bgr.begin(), swap);
-                memory->write(address, bgr.data(), row.size_bytes());
+                memory->write(at, bgr.data(), row.size_bytes());
             } else {
-                memory->read(address, row.data(), row.size_bytes());
+                memory->read(at, row.data(), row.size_bytes());
                 std::ranges::transform(row, row.begin(), swap);
             }
             return;
@@ -204,19 +209,17 @@ struct Bitmap {
             return;
         }
         const auto width = r.right - r.left, bytes = info.depth / 8;
-        const auto pitch = stride(info.width, info.depth);
         std::vector<Color> colors(width);
         std::vector<Byte> row(width * bytes);
         for (int y = r.top; y < r.bottom; ++y) {
-            const int index = info.height < 0 ? y : info.height - y - 1;
-            const Va address = bits + index * pitch + r.left * bytes;
+            const auto at = address(r.left, y);
             const Rect line{r.left, y, r.right, y + 1};
             if (store) {
                 surface.read(line, colors);
                 encode(row.data(), colors, info.depth);
-                memory->write(address, row.data(), row.size());
+                memory->write(at, row.data(), row.size());
             } else {
-                memory->read(address, row.data(), row.size());
+                memory->read(at, row.data(), row.size());
                 decode(colors, row.data(), info.depth);
                 surface.write(line, colors);
             }
@@ -312,6 +315,12 @@ Rect rectangle(int x, int y, int width, int height) {
     const auto x1 = std::int64_t(x) + width, y1 = std::int64_t(y) + height;
     if (!std::in_range<int>(x1) || !std::in_range<int>(y1)) throw Invalid{};
     return {std::min(x, int(x1)), std::min(y, int(y1)), std::max(x, int(x1)), std::max(y, int(y1))};
+}
+
+Point device(const Target& target, int x, int y) {
+    Point p{x, y};
+    if (!target.mapping.device(p)) throw Invalid{534};
+    return p;
 }
 
 // The ROP3 byte is a truth table indexed by (pattern, source, destination).
@@ -448,8 +457,11 @@ struct Bitmaps::Impl {
     }
 
     void draw(Target dst, int x, int y, int width, int height, const Image* image, Byte rop = 0xcc) {
+        const auto start = device(dst, x, y);
+        x = start.x;
+        y = start.y;
         auto region = cut(rectangle(x, y, width, height), dst.surface->area());
-        if (region.empty()) return;
+        if (region.empty() || (dst.hollow && (rop & 15) != (rop >> 4))) return;
         for (const auto& clip : dst.clip) {
             const auto r = cut(clip, region);
             if (r.empty()) continue;
@@ -482,14 +494,16 @@ struct Bitmaps::Impl {
 
     Va blend(Call& c, const Lookup& dc) {
         const auto dst = target(dc, c.arg(0)), src = target(dc, c.arg(5));
-        const int x = int(c.arg(1)), y = int(c.arg(2)), w = int(c.arg(3)), h = int(c.arg(4));
+        const auto [x, y] = device(dst, int(c.arg(1)), int(c.arg(2)));
+        const int w = int(c.arg(3)), h = int(c.arg(4));
         const int sw = int(c.arg(8)), sh = int(c.arg(9));
         const auto function = Word(c.arg(10));
         const bool pixel_alpha = function & 0x01000000u;
         const auto opacity = (function >> 16) & 255;
         if ((function & ~0x01ff0000u) || !valid(w, h) || !valid(sw, sh) ||
             (pixel_alpha && (!src.bitmap || object(src.bitmap).info.depth != 32))) throw Invalid{};
-        const auto from = rectangle(int(c.arg(6)), int(c.arg(7)), sw, sh);
+        const auto origin = device(src, int(c.arg(6)), int(c.arg(7)));
+        const auto from = rectangle(origin.x, origin.y, sw, sh);
         const auto to = rectangle(x, y, w, h);
         if (from.left < 0 || from.top < 0 || from.right > src.surface->area().right ||
             from.bottom > src.surface->area().bottom ||
@@ -553,7 +567,8 @@ struct Bitmaps::Impl {
         if (pattern) throw Invalid{};
         auto src = target(dc, c.arg(5));
         const int sw = stretch ? int(c.arg(8)) : w, sh = stretch ? int(c.arg(9)) : h;
-        auto area = rectangle(int(c.arg(6)), int(c.arg(7)), sw, sh);
+        const auto origin = device(src, int(c.arg(6)), int(c.arg(7)));
+        auto area = rectangle(origin.x, origin.y, sw, sh);
         // Snapshot before drawing, including when source and target overlap.
         auto image = snapshot(*src.surface, src.bitmap, area);
         if (src.bitmap && object(src.bitmap).info.depth == 1)
@@ -1168,6 +1183,48 @@ Va Bitmaps::get_object(Call& c) {
 
 void Bitmaps::prepare(Va id, Rect area) { impl_->sync(id, area, false); }
 void Bitmaps::publish(Va id, Rect area) { impl_->sync(id, area, true); }
+
+std::optional<Rect> Bitmaps::shape(std::string_view name, Call& c, Target dst,
+                                   DrawingState& state, Pen pen) {
+    using shapes::Mask;
+    try {
+        const Mask mask(name, c, dst, state, pen);
+        auto* bm = dst.bitmap ? &impl_->object(dst.bitmap) : nullptr;
+        if (state.rop2 != 11) { // R2_NOP preserves every byte, including reserved DIB bytes.
+            if (bm && bm->bits) {
+                // A later span can be on a protected page. Check all writes
+                // before changing either the surface or the guest DIB.
+                mask.spans(dst.clip, [&](Rect line, std::span<const Mask::Pixel> span) {
+                    bm->memory->check_write(bm->address(line.left, line.top), span.size() * (bm->info.depth / 8));
+                });
+            }
+            const Color colors[]{0, dst.brush, pen.color, dst.background};
+            // Repeat ROP2's four truth bits in each half of a ROP3 byte,
+            // with either pen or brush supplying the source input.
+            const auto op = Byte((state.rop2 - 1) * 0x11);
+            std::vector<Color> row;
+            mask.spans(dst.clip, [&](Rect line, std::span<const Mask::Pixel> span) {
+                row.resize(span.size());
+                if (state.rop2 != 13) {
+                    if (bm) bm->blend_row(line, row, false);
+                    else dst.surface->read(line, row);
+                }
+                for (std::size_t i = 0; i < row.size(); ++i)
+                    row[i] = raster(op, 0, colors[span[i]], row[i]);
+                if (bm && bm->bits) bm->blend_row(line, row, true);
+                else {
+                    dst.surface->write(line, row);
+                    if (bm) bm->sync(line, true);
+                }
+            });
+        }
+        if (mask.end) state.current = *mask.end;
+        return state.rop2 == 11 ? Rect{} : mask.bounds;
+    } catch (const shapes::Invalid& e) { c.error(e.error); }
+    catch (const MemoryFault&) { c.error(998); }
+    return std::nullopt;
+}
+
 void Bitmaps::blend_row(Va id, Rect line, std::span<Color> row, bool store) {
     auto& bitmap = impl_->object(id);
     auto bounds = bitmap.surface.area();

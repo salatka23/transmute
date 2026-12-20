@@ -1,0 +1,23 @@
+LIBRARY GDI32.dll
+EXPORTS
+    LineTo
+    Polyline
+    PolylineTo
+    Polygon
+    Rectangle
+    RoundRect
+    Ellipse
+    SetWindowOrgEx
+    OffsetWindowOrgEx
+    GetWindowOrgEx
+    SetViewportOrgEx
+    OffsetViewportOrgEx
+    GetViewportOrgEx
+    DPtoLP
+    LPtoDP
+    SetPolyFillMode
+    GetPolyFillMode
+    SetDCPenColor
+    GetDCPenColor
+    SetDCBrushColor
+    GetDCBrushColor

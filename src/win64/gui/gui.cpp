@@ -106,7 +106,7 @@ struct WindowPos {
     int x{}, y{}, width{}, height{};
     Word flags{}, pad{};
 };
-struct Point { int x{}, y{}; };
+using gdi::Point;
 static_assert(sizeof(WindowPos) == 40 && sizeof(Point) == 8);
 struct Paint {
     Va dc{};
@@ -243,12 +243,7 @@ struct Window {
 };
 using Hwnd = std::shared_ptr<Window>;
 
-struct Pen {
-    Word style{};
-    int width{}, reserved{};
-    Color color{};
-};
-static_assert(sizeof(Pen) == 16);
+using gdi::Pen;
 
 struct DcState {
     Region clip;
@@ -256,9 +251,9 @@ struct DcState {
     std::optional<Region> application{};
 
     Color ink{}, background{0xffffff};
-    int mode{2}, stretch{1}, rop2{13};
+    int stretch{1};
     Word align{};
-    Point current{};
+    gdi::DrawingState drawing{};
     Va bitmap{};
     Va font{gdi::stock + 13}, pen{gdi::stock + 7}, brush{gdi::stock};
 };
@@ -392,7 +387,9 @@ struct Gui::Impl {
         auto it = dcs.find(handle);
         if (it == dcs.end()) return {};
         auto& dc = it->second;
-        return {&surface(dc), dc.clip, dc.bitmap, brushes.at(dc.brush), dc.ink, dc.background};
+        const auto color = dc.brush == gdi::stock + 18 ? dc.drawing.brush_color : brushes.at(dc.brush);
+        return {&surface(dc), dc.clip, dc.bitmap, color, dc.ink, dc.background,
+                dc.drawing.mapping, dc.brush == gdi::stock + 5};
     }
 
     bool selected(Va object, const Dc* except = nullptr) const {
@@ -408,26 +405,18 @@ struct Gui::Impl {
 
     Va drawing_state(std::string_view name, Call& c) {
         auto found = dcs.find(c.arg(0));
-        if (found == dcs.end()) return fail(c, 6);
+        if (found == dcs.end()) return fail(c, 6, name.ends_with("Color") ? invalid_color : 0);
         auto& dc = found->second;
+        if (gdi::DrawingState::shape(name)) {
+            auto pen = pens.at(dc.pen);
+            if (dc.pen == gdi::stock + 19) pen.color = dc.drawing.pen_color;
+            auto area = bitmaps.shape(name, c, target(found->first), dc.drawing, pen);
+            if (!area) return 0;
+            attempted(dc, *area);
+            return 1;
+        }
         if (name == "SetTextAlign") return std::exchange(dc.align, Word(c.arg(1)) & 0x11fu);
         if (name == "GetTextAlign") return dc.align;
-        if (name == "GetROP2") return dc.rop2;
-        if (name == "SetROP2") {
-            int mode = int(c.arg(1));
-            if (mode < 1 || mode > 16) return fail(c, 87);
-            return std::exchange(dc.rop2, mode);
-        }
-        if (name == "MoveToEx") {
-            if (c.arg(3)) c.memory.write(c.arg(3), dc.current);
-            dc.current = {int(c.arg(1)), int(c.arg(2))};
-            return 1;
-        }
-        if (name == "GetCurrentPositionEx") {
-            if (!c.arg(1)) return fail(c, 87);
-            c.memory.write(c.arg(1), dc.current);
-            return 1;
-        }
         if (name == "SetStretchBltMode") {
             int mode = int(c.arg(1));
             if (mode < 1 || mode > 4) return fail(c, 87);
@@ -463,10 +452,10 @@ struct Gui::Impl {
             }
             return fail(c, 6);
         }
+        if (name != "GetTextMetricsW" && name != "GetTextMetricsA") return dc.drawing.change(name, c);
         auto& font = fonts.at(dc.font);
         if (name == "GetTextMetricsW") c.memory.write(c.arg(1), gdi::metric<char16_t>(font));
-        else if (name == "GetTextMetricsA") c.memory.write(c.arg(1), gdi::metric<unsigned char>(font));
-        else throw std::logic_error("unrecognized device context operation");
+        else c.memory.write(c.arg(1), gdi::metric<unsigned char>(font));
         return 1;
     }
 
@@ -3067,14 +3056,17 @@ struct Gui::Impl {
         auto rect = [&](unsigned i) {
             return Rect{int(c.arg(i)), int(c.arg(i+1)), int(c.arg(i+2)), int(c.arg(i+3))};
         };
-        auto box = [&](const Region& shape) {
+        auto box = [&](const Region& shape, const gdi::Mapping* mapping = nullptr) {
             if (!c.arg(1)) return 0u;
-            c.memory.write(c.arg(1), bounds(shape));
+            auto r = bounds(shape);
+            if (mapping && !shape.empty() && !mapping->rectangle(r, true)) return 0u;
+            c.memory.write(c.arg(1), r);
             return regions::kind(shape);
         };
-        auto touches = [&](const Region& shape) {
+        auto touches = [&](const Region& shape, const gdi::Mapping* mapping = nullptr) {
             if (!c.arg(1)) return false;
-            const auto test = c.memory.read<Rect>(c.arg(1));
+            auto test = c.memory.read<Rect>(c.arg(1));
+            if (mapping && !mapping->rectangle(test)) return false;
             return std::ranges::any_of(shape, [&](Rect r) { return !intersection(r, test).empty(); });
         };
         if (name.starts_with("CreateRectRgn")) {
@@ -3112,11 +3104,15 @@ struct Gui::Impl {
             return regions::kind(shape);
         }
         auto it = dcs.find(c.arg(0));
-        if (it == dcs.end()) return fail(c, 6, name == "GetClipRgn" ? Va(-1) : 0);
+        if (it == dcs.end()) return fail(c, 6, name == "GetClipRgn" || name == "PtVisible" ? Va(-1) : 0);
         auto& dc = it->second;
-        if (name == "GetClipBox") return box(dc.clip);
-        if (name == "RectVisible") return touches(dc.clip);
-        if (name == "PtVisible") return dc.contains(int(c.arg(1)), int(c.arg(2)));
+        const auto& mapping = dc.drawing.mapping;
+        if (name == "GetClipBox") return box(dc.clip, &mapping);
+        if (name == "RectVisible") return touches(dc.clip, &mapping);
+        if (name == "PtVisible") {
+            Point p{int(c.arg(1)), int(c.arg(2))};
+            return mapping.device(p) && dc.contains(p.x, p.y);
+        }
         if (name == "GetClipRgn") {
             auto shape = shapes.find(c.arg(1));
             if (shape == shapes.end()) return fail(c, 6, Va(-1));
@@ -3135,7 +3131,7 @@ struct Gui::Impl {
                                               source->second, mode));
         }
         auto r = rect(1);
-        if (!regions::valid(r)) return fail(c, 87);
+        if (!mapping.rectangle(r)) return fail(c, 87);
         auto part = regions::rectangle(r);
         if (!dc.application && name == "IntersectClipRect") return dc.select(std::move(part));
         return dc.select(regions::combine(dc.application ? *dc.application : dc.system, part,
@@ -3326,7 +3322,8 @@ struct Gui::Impl {
         if (it == dcs.end()) return false;
         Color value{};
         if (brush == gdi::stock + 5) return true;
-        if (brush && brush <= desktop::color_count) value = desktop::color(unsigned(brush - 1));
+        if (brush == gdi::stock + 18) value = it->second.drawing.brush_color;
+        else if (brush && brush <= desktop::color_count) value = desktop::color(unsigned(brush - 1));
         else if (brush >= desktop::brush_base && brush < desktop::brush_base + desktop::color_count)
             value = desktop::color(unsigned(brush - desktop::brush_base));
         else if (auto color = brushes.find(brush); color != brushes.end()) value = color->second;
@@ -3351,7 +3348,8 @@ struct Gui::Impl {
         auto& surface = this->surface(dc);
         if (name == "FillRect" || name == "FrameRect") {
             if (!c.arg(1)) return fail(c,87);
-            const auto r = c.memory.read<Rect>(c.arg(1));
+            auto r = c.memory.read<Rect>(c.arg(1));
+            if (!dc.drawing.mapping.rectangle(r)) return fail(c,87);
             const auto brush = c.arg(2);
             if (name == "FillRect") return fill(it->first,r,brush);
             if (r.empty()) return 0;
@@ -3366,7 +3364,9 @@ struct Gui::Impl {
                    paint({r.right-1,r.top+1,r.right,r.bottom-1});
         }
         if (name == "GetPixel" || name == "SetPixel") {
-            int x = int(c.arg(1)), y = int(c.arg(2));
+            Point point{int(c.arg(1)), int(c.arg(2))};
+            if (!dc.drawing.mapping.device(point)) return invalid_color;
+            const auto [x, y] = point;
             if (name == "SetPixel" && dc.suppressed && dc.window->area.contains(x, y))
                 attempted(dc, {x, y, x + 1, y + 1});
             if (!dc.contains(x, y)) return invalid_color;
@@ -3381,13 +3381,14 @@ struct Gui::Impl {
         if (name == "SetBkColor") return std::exchange(dc.background, Color(c.arg(1)) & 0xffffff);
         if (name == "SetBkMode") {
             auto mode = int(c.arg(1));
-            return mode == 1 || mode == 2 ? std::exchange(dc.mode, mode) : 0;
+            return mode == 1 || mode == 2 ? std::exchange(dc.drawing.mode, mode) : 0;
         }
         if (name.starts_with("GetTextExtent")) return measure(name, c, dc);
         if (dc.suppressed && !(name.starts_with("DrawText") && (c.arg(4) & 0x400)))
             attempted(dc, dc.window->area);
+        auto& current = dc.drawing.current;
         gdi::Text text{target(it->first), bitmaps, gdi::style(fonts.at(dc.font)),
-                       dc.mode == 2, dc.align, dc.current.x, dc.current.y};
+                       dc.drawing.mode == 2, dc.align, current.x, current.y};
         if (name.starts_with("DrawText")) return text.formatted(c, name == "DrawTextExW");
         return text.output(c, name.ends_with('W'), name.starts_with("Ext"));
     }
@@ -3534,8 +3535,8 @@ struct Gui::Impl {
             if (dc != dcs.end() && dc->second.suppressed) {
                 int x = int(c.arg(1)), y = int(c.arg(2));
                 int end_x = int(Word(x) + Word(c.arg(3))), end_y = int(Word(y) + Word(c.arg(4)));
-                attempted(dc->second, {std::min(x, end_x), std::min(y, end_y),
-                                       std::max(x, end_x), std::max(y, end_y)});
+                Rect area{std::min(x, end_x), std::min(y, end_y), std::max(x, end_x), std::max(y, end_y)};
+                if (dc->second.drawing.mapping.rectangle(area)) attempted(dc->second, area);
             }
         }
         if (auto result = bitmaps.dispatch(name, c, lookup)) return *result;
@@ -3543,7 +3544,10 @@ struct Gui::Impl {
             name == "GetRgnBox" || name == "PtInRegion" || name == "RectInRegion" ||
             name == "GetClipRgn" || name == "SelectClipRgn" || name == "ExtSelectClipRgn" ||
             name == "GetClipBox" || name == "PtVisible" || name == "RectVisible" ||
-            name == "IntersectClipRect" || name == "ExcludeClipRect") return region_operation(name, c);
+            name == "IntersectClipRect" || name == "ExcludeClipRect") {
+            try { return region_operation(name, c); }
+            catch (const MemoryFault&) { return fail(c, 998); }
+        }
         if (name == "CreateCompatibleDC") {
             if (c.arg(0) && !dcs.contains(c.arg(0))) return fail(c, 6);
             const auto id = handle();
@@ -3664,8 +3668,7 @@ struct Gui::Impl {
             auto id = gdi::stock + Word(c.arg(0));
             return fonts.contains(id) || pens.contains(id) || brushes.contains(id) ? id : 0;
         }
-        if (name == "SetTextAlign" || name == "GetTextAlign" || name == "MoveToEx" ||
-            name == "GetCurrentPositionEx" || name == "SetROP2" || name == "GetROP2" ||
+        if (gdi::DrawingState::supports(name) || name == "SetTextAlign" || name == "GetTextAlign" ||
             name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
             name == "GetTextMetricsW" || name == "GetTextMetricsA") return drawing_state(name, c);
         if (name == "CreateSolidBrush") {
@@ -3696,7 +3699,7 @@ struct Gui::Impl {
             if (bitmaps.surface(id)) return bitmaps.get_object(c);
             if (auto brush = brushes.find(id); brush != brushes.end()) {
                 struct Brush { Word style, color; Va hatch; };
-                return object(Brush{0, brush->second, 0});
+                return object(Brush{id == gdi::stock + 5 ? 1u : 0u, brush->second, 0});
             }
             return fail(c, 6);
         }
@@ -4001,7 +4004,7 @@ bool Gui::supports(std::string_view name) {
         "PtInRegion", "RectInRegion", "GetClipRgn", "SelectClipRgn", "ExtSelectClipRgn",
         "GetClipBox", "PtVisible", "RectVisible", "IntersectClipRect", "ExcludeClipRect",
         "EnumFontFamiliesExW", "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
-        "SetTextAlign", "GetTextAlign", "MoveToEx", "GetCurrentPositionEx", "SetROP2", "GetROP2",
+        "SetTextAlign", "GetTextAlign",
         "CreateCompatibleDC", "DeleteDC", "SetStretchBltMode",
         "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",
         "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32A", "GetTextExtentExPointW",
@@ -4010,7 +4013,7 @@ bool Gui::supports(std::string_view name) {
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
     return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name) ||
-           window_classes::Registry::supports(name) ||
+           window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/gdi_drawing.hpp"
 #include "win64/gui/offscreen.hpp"
 #include "win64/gui/shell_images.hpp"
 
@@ -21,6 +22,8 @@ struct Target {
     std::span<const offscreen::Rect> clip;
     Va bitmap{};
     offscreen::Color brush{}, ink{}, background{};
+    Mapping mapping{};
+    bool hollow{};
 };
 
 class Bitmaps {
@@ -33,6 +36,9 @@ public:
 
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& c, const Lookup& dc);
+    // On success return the attempted bounds, including on a locked DC.
+    std::optional<offscreen::Rect> shape(std::string_view name, Call& c, Target dst,
+                                         DrawingState& state, Pen pen);
     Va create_default();
     Va toolbar_images(unsigned resource);
     shell_images::Handles shell_icon(shell_images::Glyph glyph, unsigned flags);

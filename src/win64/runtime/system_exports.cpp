@@ -34,6 +34,10 @@ Name gui_module(Name name) {
         "CreatePen","GetObjectW","GetObjectA","CreateSolidBrush","DeleteObject","GetPixel","SetPixel",
         "SetTextColor","SetBkMode","SetBkColor","TextOutW","TextOutA","ExtTextOutW","ExtTextOutA",
         "CreateCompatibleBitmap","CreateBitmap","CreateDIBSection","GetDIBits","SetDIBits",
+        "LineTo","Polyline","PolylineTo","Polygon","Rectangle","RoundRect","Ellipse","SetWindowOrgEx",
+        "OffsetWindowOrgEx","GetWindowOrgEx","SetViewportOrgEx","OffsetViewportOrgEx","GetViewportOrgEx",
+        "DPtoLP","LPtoDP","SetPolyFillMode","GetPolyFillMode","SetDCPenColor","GetDCPenColor",
+        "SetDCBrushColor","GetDCBrushColor",
         "GdiAlphaBlend","BitBlt","StretchBlt","PatBlt","StretchDIBits","GdiFlush"
     };
     constexpr Name controls[]{

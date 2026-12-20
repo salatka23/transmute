@@ -515,6 +515,13 @@ set(gui_tests "${PROJECT_SOURCE_DIR}/tests/win64/gui")
 foreach(library user32 gdi32 comctl32 dwmapi uxtheme)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
+win64_import_library(drawing "${gui_tests}")
+win64_fixture(drawing SOURCE "${gui_tests}/drawing.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/gdi32.lib" "${guest_dir}/user32.lib" "${guest_dir}/drawing.lib"
+    HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+add_test(NAME win64_m5_drawing COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/drawing.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/drawing.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m5_drawing PROPERTIES TIMEOUT 65)
 foreach(program window edit desktop fonts family drag taskdlg tips hooks regions controls subclass events related text)
     win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
         LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
