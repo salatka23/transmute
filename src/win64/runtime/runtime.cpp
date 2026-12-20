@@ -182,7 +182,7 @@ bool Runtime::supports(std::string_view name) {
         "RtlAddVectoredExceptionHandler","RtlRemoveVectoredExceptionHandler",
         "RaiseException","RtlRaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
         "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
-        "SetUnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
+        "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
@@ -286,7 +286,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
     if (!result && Automation::supports(name)) result = automation_.dispatch(name,call);
     if (!result && Text::supports(name)) result = Text::dispatch(name,call);
-    if (!result && Platform::supports(name)) result = platform_.dispatch(name,call);
+    if (!result && Platform::supports(name)) result = platform_.dispatch(name,call,t.cpu.gs_base);
     if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,call);
     if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,call);
     if (!result && Registry::supports(name)) result = registry_.dispatch(name,call);

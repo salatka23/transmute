@@ -110,6 +110,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
     auto cleanup = [&] {
         stl_sync_.discard(id);
         com_.thread_exit(teb);
+        platform_.thread_exit(teb);
         std::lock_guard lock(tls_mutex_);
         std::erase(tebs_,teb);
         for (auto storage : t.tls_allocations) vm_.release(storage);

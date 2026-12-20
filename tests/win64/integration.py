@@ -11,6 +11,7 @@ EXPECTED = {
     "once": b"InitOnce retry, async winner and waiting worker OK\n",
     "extended": b"",
     "unwind": b"",
+    "filters": b"exception filters, thread modes and diagnostics OK\n",
     "context": b"x87 context and YMM preservation OK\n",
     "computation": b"",
     "search": b"",
@@ -146,6 +147,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert (Path(root) / "資料/café-π.bin").read_bytes() == data + b"tail"
             if image.stem == "context":
                 assert s["exceptions"] == 1 and s["callbacks"] == 1, s
+            if image.stem == "filters":
+                assert s["workers"] == s["exceptions"] == 1 and s["callbacks"] == 4, s
             if image.stem == "unwind":
                 assert s["exceptions"] == 1 and s["callbacks"] == 6, s
             if image.stem == "seh":

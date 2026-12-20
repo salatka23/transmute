@@ -21,13 +21,15 @@ class Platform {
 public:
     explicit Platform(VirtualMemory& vm);
     static bool supports(std::string_view name);
-    std::optional<Va> dispatch(std::string_view name, Call& call);
+    std::optional<Va> dispatch(std::string_view name, Call& call, Va teb=0);
+    void thread_exit(Va teb);
 private:
     VirtualMemory& vm_;
     Va created_, pointer_cookie_;
     std::atomic<Va> affinity_{0xff};
     std::atomic<unsigned> error_mode_{};
     std::mutex mutex_;
+    std::map<Va,unsigned> thread_modes_;
     std::map<Va,unsigned> tokens_;
     Va next_token_ = 0x60000;
     std::vector<Va> console_handlers_;

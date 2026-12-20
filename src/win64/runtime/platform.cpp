@@ -29,6 +29,7 @@ Platform::Platform(VirtualMemory& vm) : vm_(vm), created_(timestamp()) {
 bool Platform::supports(std::string_view name) {
     constexpr std::string_view api[]{
         "GetApplicationRestartSettings","RegisterApplicationRestart","UnregisterApplicationRestart",
+        "GetThreadErrorMode","SetThreadErrorMode","OutputDebugStringA","OutputDebugStringW",
         "GetErrorMode","SetErrorMode","GetUserProfileDirectoryW","GetUserProfileDirectoryA",
         "GetAdaptersAddresses","timeGetTime","LsaOpenPolicy","GetUserNameW","GetUserNameA",
         "WinVerifyTrust","IsNetworkAlive","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
@@ -50,7 +51,12 @@ bool Platform::supports(std::string_view name) {
     return std::ranges::find(api,name) != std::end(api) || Locale::supports(name);
 }
 
-std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
+void Platform::thread_exit(Va teb) {
+    std::lock_guard guard(mutex_);
+    thread_modes_.erase(teb);
+}
+
+std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     if (auto result = Locale::dispatch(name, c)) return result;
     auto& m = c.memory;
     auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
@@ -155,6 +161,20 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
         }
         if (c.arg(3)) m.write<unsigned>(c.arg(3),restart_flags_);
         return 0;
+    }
+    // No debugger is attached to the guest. The debug output channel is
+    // separate from both redirected standard handles and --stats.
+    if (name=="OutputDebugStringA" || name=="OutputDebugStringW") return 0;
+    if (name=="GetThreadErrorMode" || name=="SetThreadErrorMode") {
+        std::lock_guard guard(mutex_);
+        const auto it=thread_modes_.find(teb);
+        const auto previous=it==thread_modes_.end() ? error_mode_.load() : it->second;
+        if (name=="GetThreadErrorMode") return previous;
+        const auto mode=static_cast<unsigned>(c.arg(0));
+        if (mode & ~0x8003u) { c.error(87); return 0; }
+        if (c.arg(1)) m.write(c.arg(1),previous);
+        thread_modes_[teb]=mode;
+        return 1;
     }
     if (name == "GetErrorMode") return error_mode_.load();
     if (name == "SetErrorMode") {

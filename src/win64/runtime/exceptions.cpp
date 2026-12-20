@@ -37,12 +37,10 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
         memory_.write(pointers,std::array<Va,2>{scratch+0x4d0,scratch});
     };
     std::vector<std::pair<Va,Va>> handlers;
-    Va last;
     {
         std::lock_guard lock(exception_mutex_);
         ++stats_.exceptions;
         handlers = vectored_;
-        last = top_filter_;
     }
     auto invoke = [&](Va handler) {
         const auto result = static_cast<std::int32_t>(t.call(handler,std::array<Va,1>{pointers}));
@@ -57,6 +55,13 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
         for (const auto& [_,handler] : handlers) if (invoke(handler)) return true;
     }
     if (dispatch_seh(t.cpu,memory_,record,seh_callbacks(t),scratch,page_size)) return true;
+    // A VEH or language handler may have replaced the top-level filter.
+    // Read it at the point of last-chance delivery, outside the callbacks.
+    Va last;
+    {
+        std::lock_guard lock(exception_mutex_);
+        last = top_filter_;
+    }
     if (last) {
         prepare();
         return invoke(last);
@@ -136,6 +141,20 @@ std::optional<Va> Runtime::exception_api(std::string_view name, Call& c, GuestTh
         std::lock_guard lock(exception_mutex_);
         auto token = c.arg(0);
         return std::erase_if(vectored_,[token](auto entry) { return entry.first == token; });
+    }
+    if (name == "UnhandledExceptionFilter") {
+        Va filter;
+        {
+            std::lock_guard lock(exception_mutex_);
+            filter=top_filter_;
+        }
+        // The guest has no debugger and error dialogs are suppressed.
+        // EXCEPTION_CONTINUE_SEARCH falls through to the default handler.
+        if (filter && c.arg(0)) {
+            const auto disposition=static_cast<std::int32_t>(c.callback(filter,std::array<Va,1>{c.arg(0)}));
+            if (disposition==-1) return UINT32_MAX;
+        }
+        return 1;
     }
     if (name == "SetUnhandledExceptionFilter") {
         std::lock_guard lock(exception_mutex_);

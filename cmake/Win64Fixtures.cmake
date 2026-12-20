@@ -183,6 +183,8 @@ win64_integration(m3_jit_smc jit_smc)
 win64_integration(m3_seh seh)
 win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_unwind unwind)
+win64_fixture(filters LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(m3_filters filters)
 win64_fixture(context SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/abi/context.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}" FLAGS -mavx)
 win64_integration(x87_context context)
