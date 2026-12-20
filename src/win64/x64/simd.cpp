@@ -189,6 +189,19 @@ Vector packed_shift(const Vector& v, unsigned bytes, Word count, unsigned mode) 
     return result;
 }
 
+template<class T>
+Vector variable_shift(const Decoded& d, const Vector& a, const Vector& b) {
+    return binary<T>(a,b,d.vector_bits/8,[op = d.variant](T value, T count) -> T {
+        constexpr unsigned width = sizeof(T) * 8;
+        if (op == 0x6646) {
+            auto signed_value = std::bit_cast<std::make_signed_t<T>>(value);
+            return signed_value >> std::min<T>(count,width-1);
+        }
+        if (count >= width) return 0;
+        return op == 0x6647 ? value << count : value >> count;
+    });
+}
+
 Vector integer_vector(const Decoded& d, const Vector& a, const Vector& b) {
     const unsigned n = d.vector_bits / 8;
     const Byte op = d.variant;
@@ -201,6 +214,13 @@ Vector integer_vector(const Decoded& d, const Vector& a, const Vector& b) {
                 out.bytes[i] = mask & 128 ? 0 : a.bytes[(i & ~15u) | (mask & 15)];
             }
             return out;
+        case 0x28: // PMULDQ
+            for (unsigned i = 0; i < n/8; ++i)
+                out.put<Word>(std::int64_t(a.get<int>(2*i)) * b.get<int>(2*i),i);
+            return out;
+        case 0x2b: return pack<std::int32_t,std::uint16_t>(a,b,n);
+        case 0x45: case 0x46: case 0x47:
+            return d.rex_w ? variable_shift<Word>(d,a,b) : variable_shift<unsigned>(d,a,b);
         case 0x20: return widen<std::int16_t,std::int8_t>(b,n);
         case 0x21: return widen<std::int32_t,std::int8_t>(b,n);
         case 0x22: return widen<std::int64_t,std::int8_t>(b,n);

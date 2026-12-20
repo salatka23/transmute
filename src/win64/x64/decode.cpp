@@ -416,6 +416,11 @@ private:
                 reg_gpr = register_only = immediate = true;
                 reg_bits = 32;
                 break;
+            case 0xd1: case 0xd2: case 0xd3: case 0xe1: case 0xe2:
+            case 0xf1: case 0xf2: case 0xf3:
+                if (!packed) fail();
+                rm_bits = 128; // Shared shift count is always an XMM or m128.
+                break;
             case 0xd6:
                 if (!packed) fail();
                 rm_bits = 64;
@@ -441,8 +446,9 @@ private:
                         (b >= 0xf8 && b <= 0xfe))) fail();
             }
         } else if (map == 2 && packed) {
-            if (b == 0 || b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x29 || b == 0x37 ||
-                (b >= 0x38 && b <= 0x40)) {
+            if (b == 0 || b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x28 || b == 0x29 ||
+                b == 0x2b || b == 0x37 || (b >= 0x38 && b <= 0x40) ||
+                (d_.vex && b >= 0x45 && b <= 0x47 && (b != 0x46 || !d_.rex_w))) {
                 // Both vector operands have the selected vector length.
             } else if (d_.vex && ((b >= 0x18 && b <= 0x1a) || (b >= 0x58 && b <= 0x5a) ||
                                   b == 0x78 || b == 0x79)) {

@@ -122,6 +122,32 @@ void packed() {
     require(t.cpu.gpr[Rcx] == 0xf00d, "PINSRD and PEXTRW");
 }
 
+void vector_shifts() {
+    Test t;
+    t.cpu.gpr[Rcx] = data + page_size - 16;
+    t.memory.write<Va>(t.cpu.gpr[Rcx],1);
+    for (unsigned i = 0; i < 4; ++i) t.put(1,Va{3}+i,i);
+    t.run({0xc5,0xf5,0xf3,0x01}); // vpsllq ymm0,ymm1,m128
+    require(t.get<Va>(0) == 6 && t.get<Va>(0,3) == 12, "VPSLLQ must read only an XMM count");
+
+    t.put(1,0x80000000u); t.put(1,0x7fffffffu,1);
+    t.put(2,0xffffffffu); t.put(2,32u,1);
+    t.run({0xc4,0xe2,0x75,0x46,0xc2}); // vpsravd ymm0,ymm1,ymm2
+    require(t.get<unsigned>(0) == UINT32_MAX && t.get<unsigned>(0,1) == 0,
+            "VPSRAVD saturates counts and replicates sign");
+    t.put(2,256u); t.put(2,1u,1);
+    t.run({0xc4,0xe2,0x75,0x47,0xc2}); // vpsllvd ymm0,ymm1,ymm2
+    require(!t.get<unsigned>(0) && t.get<unsigned>(0,1) == 0xfffffffe, "VPSLLVD full-width counts");
+
+    t.put(1,-3); t.put(1,INT32_MIN,2);
+    t.put(2,7); t.put(2,-1,2);
+    t.run({0x66,0x0f,0x38,0x28,0xca}); // pmuldq xmm1,xmm2
+    require(t.get<Va>(1) == -Va{21} && t.get<Va>(1,1) == 0x80000000, "PMULDQ signed even dword product");
+    t.put(1,-1); t.put(1,65536,1); t.put(2,32345);
+    t.run({0x66,0x0f,0x38,0x2b,0xca}); // packusdw xmm1,xmm2
+    require(t.get<unsigned>(1) == 0xffff0000 && t.get<std::uint16_t>(1,4) == 32345, "PACKUSDW saturation");
+}
+
 void floating_point() {
     Test t;
     t.put(1, 0.75f);
@@ -222,6 +248,7 @@ void vex() {
 int main() try {
     moves();
     packed();
+    vector_shifts();
     floating_point();
     vex();
     return 0;

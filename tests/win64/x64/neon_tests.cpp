@@ -197,6 +197,62 @@ void mxcsr(Pair& pair) {
           "LDMXCSR reserved bits must fault before touching guest FP state");
 }
 
+void packed_arithmetic(Pair& pair) {
+    Cpu cpu;
+    std::memset(cpu.xmm[0],255,16);
+    const Bytes distance{0x66,0x0f,0xf6,0xc1};
+    pair.install(distance);
+    pair.compare(cpu,distance);
+    const Va sum[]{2040,2040};
+    check(!std::memcmp(cpu.xmm[0],sum,16), "PSADBW independent eight-byte sums");
+    const Bytes products{0x66,0x0f,0xf5,0xc0};
+    const std::int16_t values[]{INT16_MIN,INT16_MIN,1,-1,2,-2,3,-3};
+    std::memcpy(cpu.xmm[0],values,16);
+    pair.install(products);
+    pair.compare(cpu,products);
+    const unsigned dots[]{0x80000000,2,8,18};
+    check(!std::memcmp(cpu.xmm[0],dots,16), "PMADDWD exceptional signed wrap");
+
+    const Bytes widen{0xc4,0xe2,0x7d,0x21,0xc0}; // vpmovsxbd ymm0,xmm0
+    const std::uint8_t input[]{0x80,0xff,0x7f,0,1,2,3,4};
+    std::memcpy(cpu.xmm[0],input,8);
+    pair.install(widen);
+    pair.compare(cpu,widen);
+    const int low[]{-128,-1,127,0}, high[]{1,2,3,4};
+    check(!std::memcmp(cpu.xmm[0],low,16) && !std::memcmp(cpu.ymm_hi[0],high,16),
+          "VPMOVSXBD aliased source");
+    const Bytes shift{0xc5,0xf5,0xf3,0x01}; // vpsllq ymm0,ymm1,m128
+    cpu.gpr[Rcx] = data + page_size - 16;
+    pair.translated.write<Va>(cpu.gpr[Rcx],1);
+    pair.reference.write<Va>(cpu.gpr[Rcx],1);
+    std::memset(cpu.xmm[1],0x25,16);
+    std::memset(cpu.ymm_hi[1],0x17,16);
+    pair.install(shift);
+    pair.compare(cpu,shift);
+    check(cpu.xmm[0][0] == 0x4a && cpu.ymm_hi[0][15] == 0x2e, "VPSLLQ count operand at page edge");
+    const Bytes variable{0xc4,0xe2,0x75,0x47,0xc2}; // vpsllvd ymm0,ymm1,ymm2
+    const unsigned counts[]{0,1,32,256};
+    std::memcpy(cpu.xmm[2],counts,16);
+    pair.install(variable);
+    pair.compare(cpu,variable);
+    const unsigned answer[]{0x25252525,0x4a4a4a4a,0,0};
+    check(!std::memcmp(cpu.xmm[0],answer,16), "VPSLLVD must compare all count bits");
+
+    // The full m128 operand still has to be accessible, even though
+    // only its low qword value is used as the count.
+    pair.install({0x83,0xc3,1,0xc5,0xf5,0xf3,0x01,0x31,0xc0});
+    cpu.rip = code;
+    cpu.gpr[Rcx] = data + page_size - 8;
+    cpu.gpr[Rbx] = 0x7fffffff;
+    const auto retired = pair.jit.counters().jit_instructions;
+    bool caught = false;
+    try { pair.jit.step(cpu,3); }
+    catch (const MemoryFault& e) { caught = e.address == data + page_size && e.access == Read; }
+    check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+          !std::memcmp(cpu.xmm[0],answer,16) && pair.jit.counters().jit_instructions == retired + 1,
+          "VPSLLQ skipped the upper bytes of a faulting m128 count");
+}
+
 void differential(Pair& pair) {
     std::mt19937_64 random(0x5eed'2026u);
     std::vector<Bytes> forms{
@@ -257,6 +313,19 @@ void differential(Pair& pair) {
     forms.push_back({0xf3,0x0f,0x16,0xc1});
     forms.push_back({0xc5,0xfe,0x12,0xc1});
     forms.push_back({0xc5,0xfe,0x16,0xc1});
+    for (std::uint8_t op : {0xd1,0xd2,0xd3,0xe1,0xe2,0xe4,0xe5,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6}) {
+        forms.push_back({0x66,0x0f,op,0xc1});
+        forms.push_back({0xc5,0xf5,op,0xd2});
+    }
+    for (std::uint8_t op : {0x20,0x21,0x22,0x23,0x24,0x25,0x28,0x2b,0x30,0x31,0x32,0x33,0x34,0x35}) {
+        forms.push_back({0x66,0x0f,0x38,op,0xd1});
+        forms.push_back({0xc4,0xe2,0x7d,op,0xc0});
+    }
+    for (std::uint8_t op : {0x45,0x46,0x47}) {
+        forms.push_back({0xc4,0xe2,0x75,op,0xc2});
+        forms.push_back({0xc4,0xe2,0x71,op,0xc2});
+        if (op != 0x46) forms.push_back({0xc4,0xe2,0xf5,op,0xc2});
+    }
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
         pair.install(bytes);
@@ -265,6 +334,12 @@ void differential(Pair& pair) {
             for (auto& r : cpu.gpr) r = random();
             for (auto& v : cpu.xmm) for (auto& b : v) b = random();
             for (auto& v : cpu.ymm_hi) for (auto& b : v) b = random();
+            // Exercise valid packed shift counts as well as overlarge random ones.
+            if (iteration < 32) {
+                const Va count = iteration * 2;
+                std::memcpy(cpu.xmm[1],&count,8);
+                std::memcpy(cpu.xmm[2],&count,8);
+            }
             cpu.rflags |= random() & 0x8d5;
             pair.compare(cpu,bytes);
         }
@@ -323,6 +398,7 @@ int main() try {
     lanes(pair);
     shuffle_and_test(pair);
     mxcsr(pair);
+    packed_arithmetic(pair);
     differential(pair);
     memory(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON JIT");
