@@ -90,22 +90,29 @@ public:
     Queue& operator=(const Queue&) = delete;
 
     std::string device_name() const;
-    Image texture(unsigned width, unsigned height, Format format, bool render_target);
+    Image texture(unsigned width, unsigned height, Format format, bool render_target,
+                  unsigned levels = 1, unsigned layers = 1);
+    Image view(const Image& image, unsigned first_level, unsigned levels,
+               unsigned first_layer, unsigned layers, bool array);
+    std::uint64_t generate_mips(const Image& image);
     std::uint64_t clear(const Image& image, const std::array<float, 4>& rgba);
     std::uint64_t clear_depth(const Image& image, float value);
     std::uint64_t copy(const Image& dst, const Image& src);
-    void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch);
+    void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch,
+              unsigned level = 0, unsigned layer = 0);
     Shader compile(std::string_view msl, bool vertex);
     Vertices vertices(std::span<const std::byte> bytes);
     void read_buffer(const Vertices& buffer, std::span<std::byte> bytes);
     void update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes);
-    Sampling sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w);
+    Sampling sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w,
+                     bool mip_linear = false, float minimum = 0, float maximum = 16);
     std::uint64_t draw(const Image& image, const Shader& vertex, const Shader& pixel,
                        std::span<const Attribute> attributes, const Viewport& viewport,
                        unsigned first, unsigned count, const DrawResources& resources);
-    void upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch);
+    void upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch,
+                unsigned level = 0, unsigned layer = 0);
     void upload_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
-                       std::span<const std::byte> source);
+                       std::span<const std::byte> source, unsigned level = 0, unsigned layer = 0);
 
 private:
     struct Impl;

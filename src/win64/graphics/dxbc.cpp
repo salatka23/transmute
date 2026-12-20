@@ -141,7 +141,8 @@ struct Lowering {
             }
             if (program.textures & (1u << i)) {
                 if (comma) program.msl += ", ";
-                program.msl += "texture2d<float> t" + slot + " [[texture(" + slot + ")]]";
+                program.msl += program.array_textures & (1u << i) ? "texture2d_array" : "texture2d";
+                program.msl += "<float> t" + slot + " [[texture(" + slot + ")]]";
                 comma = true;
             }
             if (program.samplers & (1u << i)) {
@@ -177,10 +178,11 @@ struct Lowering {
         }
         if (opcode == 88 || opcode == 90) {
             check(!vertex);
-            if (opcode == 88) { // dcl_resource_texture2d, four float components
+            if (opcode == 88) { // dcl_resource_texture2d / texture2darray, float4
                 auto index = operand(words, 0x107000);
-                check(controls == 3 && !resources[index] && words.read() == 0x5555);
+                check((controls == 3 || controls == 8) && !resources[index] && words.read() == 0x5555);
                 resources.set(index);
+                if (controls == 8) program.array_textures |= 1u << index;
             } else { // dcl_sampler mode_default
                 auto index = operand(words, 0x106000);
                 check(!controls && !samplers[index]);
@@ -211,9 +213,11 @@ struct Lowering {
         return result;
     }
 
-    std::string source(Words& words) {
+    std::string source(Words& words, bool scalar = false) {
         auto token = words.read();
-        if (token == 0x4002) { // immediate32 float4, preserve the original bits
+        if (scalar && token == 0x4001)
+            return "as_type<float>(" + std::to_string(words.read()) + "u)";
+        if (!scalar && token == 0x4002) { // immediate32 float4, preserve the original bits
             std::string expression = "as_type<float4>(uint4(";
             for (unsigned i = 0; i < 4; ++i) {
                 if (i) expression += ",";
@@ -221,6 +225,12 @@ struct Lowering {
             }
             return expression + "))";
         }
+        std::string suffix;
+        if (scalar) {
+            check((token & 0xfcfu) == 0xau); // select one component of a register
+            suffix = std::string(".") + "xyzw"[(token >> 4) & 3];
+            token = (token & ~0xfffu) | 6;
+        } else suffix = swizzle(token);
         const auto shape = token & ~0xff0u;
         const auto index = words.read();
         if (shape == 0x208006) {
@@ -228,36 +238,44 @@ struct Lowering {
             check(index < constant_sizes.size() && vector < constant_sizes[index]);
             auto& count = program.constants[index];
             count = std::max(count, std::uint16_t(vector+1));
-            return "cb" + std::to_string(index) + "[" + std::to_string(vector) + "]" + swizzle(token);
+            return "cb" + std::to_string(index) + "[" + std::to_string(vector) + "]" + suffix;
         }
         if (shape == 0x100006) {
             check(index < temporaries && written[index]);
-            return "r" + std::to_string(index) + swizzle(token);
+            return "r" + std::to_string(index) + suffix;
         }
         check(shape == 0x101006 && index < 8 && declared_in[index]);
-        return "src.v" + std::to_string(index) + swizzle(token);
+        return "src.v" + std::to_string(index) + suffix;
     }
 
     void instruction(Dword opcode, Dword controls, Words& words) {
         if ((opcode >= 88 && opcode <= 90) || opcode == 95 || opcode == 98 ||
             opcode == 101 || opcode == 103 || opcode == 104)
             return declaration(opcode, controls, words);
-        check(!controls && (opcode == 54 || opcode == 0 || opcode == 56 || (!vertex && opcode == 69)));
+        check(!controls && (opcode == 54 || opcode == 0 || opcode == 56 || (!vertex && (opcode == 69 || opcode == 72))));
         check(inputs == declared_in && outputs == declared_out);
         const auto dest = words.read(), index = words.read();
         const bool temp = dest == 0x1000f2;
         if (temp) check(index < temporaries);
         else check(dest == 0x1020f2 && index < 8 && outputs[index]);
         auto expression = source(words);
-        if (opcode == 69) { // sample dest, uv, texture, sampler
+        if (opcode == 69 || opcode == 72) { // sample / sample_l
             const auto shape = words.read(), texture = words.read();
             check((shape & ~0xff0u) == 0x107006 && texture < 8 && resources[texture]);
             const auto sampler = operand(words, 0x106000);
             check(samplers[sampler]);
             program.textures |= 1u << texture;
             program.samplers |= 1u << sampler;
-            expression = "t" + std::to_string(texture) + ".sample(s" + std::to_string(sampler) +
-                         ", (" + expression + ").xy)" + swizzle(shape);
+            const auto view = "t" + std::to_string(texture);
+            auto arguments = "s" + std::to_string(sampler) + ", (" + expression + ").xy";
+            if (program.array_textures & (1u << texture)) {
+                // Texture-array coordinates round to nearest even and clamp
+                // within the bound view, independently of the address mode.
+                arguments += ", uint(clamp(rint((" + expression + ").z),0.0f,float(" +
+                             view + ".get_array_size()-1u)))";
+            }
+            if (opcode == 72) arguments += ", level(" + source(words,true) + ")";
+            expression = view + ".sample(" + arguments + ")" + swizzle(shape);
         } else if (opcode != 54) expression += (opcode == 0 ? " + " : " * ") + source(words);
         if (temp) {
             if (!written[index]) body += "float4 ";

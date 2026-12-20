@@ -21,7 +21,7 @@ struct Program {
     std::vector<Semantic> inputs, outputs;
     std::string msl;
     // Register masks for sampled PS textures and samplers, slots 0..7.
-    std::uint8_t textures{}, samplers{};
+    std::uint8_t textures{}, samplers{}, array_textures{};
     // Highest referenced float4 index plus one, separately for each stage.
     std::array<std::uint16_t, 8> constants{};
 };

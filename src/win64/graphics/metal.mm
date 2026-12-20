@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -130,11 +131,20 @@ std::uint64_t complete(id<MTLCommandBuffer> commands) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
 }
 
-MTLRegion region(const Image& image, std::size_t length, std::size_t pitch) {
-    if (!image || !image->object || pitch < image->object.width * 4 ||
-        pitch % 4 || image->object.height > length / pitch)
+MTLRegion region(const Image& image, unsigned level, unsigned layer) {
+    if (!image || !image->object || level >= image->object.mipmapLevelCount ||
+        layer >= image->object.arrayLength || image->object.storageMode != MTLStorageModeShared)
+        throw std::invalid_argument("invalid Metal texture subresource");
+    return MTLRegionMake2D(0, 0, std::max<NSUInteger>(1,image->object.width >> level),
+                                std::max<NSUInteger>(1,image->object.height >> level));
+}
+
+MTLRegion transfer(const Image& image, unsigned level, unsigned layer,
+                   std::size_t length, std::size_t pitch) {
+    auto rect = region(image,level,layer);
+    if (pitch < rect.size.width*4 || pitch%4 || rect.size.height > length/pitch)
         throw std::invalid_argument("invalid Metal texture buffer");
-    return MTLRegionMake2D(0, 0, image->object.width, image->object.height);
+    return rect;
 }
 
 } // namespace
@@ -154,14 +164,19 @@ std::string Queue::device_name() const {
     @autoreleasepool { return impl_->device.name.UTF8String; }
 }
 
-Image Queue::texture(unsigned width, unsigned height, Format format, bool render_target) {
-    if (!width || !height || width > 16384 || height > 16384)
+Image Queue::texture(unsigned width, unsigned height, Format format, bool render_target,
+                     unsigned levels, unsigned layers) {
+    if (!width || !height || width > 16384 || height > 16384 || !levels ||
+        levels > unsigned(std::bit_width(std::max(width,height))) || !layers || layers > 2048)
         throw std::invalid_argument("invalid Metal texture size");
     @autoreleasepool {
         auto encoding = format == Format::Depth32 ? MTLPixelFormatDepth32Float :
                         format == Format::Rgba8 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:encoding
-                                                                     width:width height:height mipmapped:NO];
+                                                                     width:width height:height mipmapped:levels>1];
+        desc.textureType = layers == 1 ? MTLTextureType2D : MTLTextureType2DArray;
+        desc.mipmapLevelCount = levels;
+        desc.arrayLength = layers;
         // Only color textures support CPU transfer. Depth data stays on
         // the GPU across command boundaries, including separate clears.
         if (format == Format::Depth32) {
@@ -177,6 +192,41 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
         if (!image->object) throw std::bad_alloc();
         image->render_target = render_target;
         return image;
+    }
+}
+
+Image Queue::view(const Image& image, unsigned first_level, unsigned levels,
+                  unsigned first_layer, unsigned layers, bool array) {
+    if (!image || !levels || first_level >= image->object.mipmapLevelCount ||
+        levels > image->object.mipmapLevelCount-first_level || !layers ||
+        first_layer >= image->object.arrayLength || layers > image->object.arrayLength-first_layer ||
+        (!array && layers != 1))
+        throw std::invalid_argument("invalid Metal texture view");
+    auto type = array ? MTLTextureType2DArray : MTLTextureType2D;
+    if (levels == image->object.mipmapLevelCount && layers == image->object.arrayLength &&
+        type == image->object.textureType) return image;
+    @autoreleasepool {
+        auto result = std::make_shared<Texture>();
+        result->object = [image->object newTextureViewWithPixelFormat:image->object.pixelFormat
+                                                          textureType:type
+                                                               levels:NSMakeRange(first_level,levels)
+                                                               slices:NSMakeRange(first_layer,layers)];
+        if (!result->object) throw std::runtime_error("Metal texture view unavailable");
+        result->render_target = image->render_target;
+        return result;
+    }
+}
+
+std::uint64_t Queue::generate_mips(const Image& image) {
+    if (!image || !image->render_target || image->object.mipmapLevelCount < 2)
+        throw std::invalid_argument("invalid Metal mipmap generation");
+    @autoreleasepool {
+        auto commands = [impl_->commands commandBuffer];
+        auto blit = [commands blitCommandEncoder];
+        if (!blit) throw std::runtime_error("Metal mipmap encoder unavailable");
+        [blit generateMipmapsForTexture:image->object];
+        [blit endEncoding];
+        return complete(commands);
     }
 }
 
@@ -216,7 +266,9 @@ std::uint64_t Queue::clear_depth(const Image& image, float value) {
 
 std::uint64_t Queue::copy(const Image& dst, const Image& src) {
     if (!src || !dst || src == dst || src->object.width != dst->object.width ||
-        src->object.height != dst->object.height || src->object.pixelFormat != dst->object.pixelFormat)
+        src->object.height != dst->object.height || src->object.pixelFormat != dst->object.pixelFormat ||
+        src->object.mipmapLevelCount != dst->object.mipmapLevelCount ||
+        src->object.arrayLength != dst->object.arrayLength)
         throw std::invalid_argument("incompatible Metal texture copy");
     @autoreleasepool {
         auto commands = [impl_->commands commandBuffer];
@@ -271,7 +323,8 @@ void Queue::update_buffer(const Vertices& buffer, unsigned offset, std::span<con
     std::memcpy(static_cast<std::byte*>(buffer->object.contents) + offset, bytes.data(), bytes.size());
 }
 
-Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w) {
+Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w,
+                        bool mip_linear, float minimum, float maximum) {
     auto mode = [](Address address) {
         switch (address) {
         case Address::Repeat: return MTLSamplerAddressModeRepeat;
@@ -288,7 +341,9 @@ Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, 
         desc.rAddressMode = mode(w);
         desc.minFilter = min_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
         desc.magFilter = mag_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-        desc.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        desc.mipFilter = mip_linear ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+        desc.lodMinClamp = std::max(0.f,minimum);
+        desc.lodMaxClamp = std::max(0.f,maximum);
         auto result = std::make_shared<Sampler>();
         result->object = [impl_->device newSamplerStateWithDescriptor:desc];
         if (!result->object) throw std::bad_alloc();
@@ -455,29 +510,34 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
     }
 }
 
-void Queue::read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch) {
-    const auto rect = region(image, destination.size(), row_pitch);
+void Queue::read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch,
+                 unsigned level, unsigned layer) {
+    const auto rect = transfer(image,level,layer,destination.size(),row_pitch);
     @autoreleasepool {
-        [image->object getBytes:destination.data() bytesPerRow:row_pitch fromRegion:rect mipmapLevel:0];
+        [image->object getBytes:destination.data() bytesPerRow:row_pitch bytesPerImage:0
+                     fromRegion:rect mipmapLevel:level slice:layer];
     }
 }
 
-void Queue::upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch) {
-    const auto rect = region(image, source.size(), row_pitch);
+void Queue::upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch,
+                   unsigned level, unsigned layer) {
+    const auto rect = transfer(image,level,layer,source.size(),row_pitch);
     @autoreleasepool {
-        [image->object replaceRegion:rect mipmapLevel:0 withBytes:source.data() bytesPerRow:row_pitch];
+        [image->object replaceRegion:rect mipmapLevel:level slice:layer withBytes:source.data()
+                         bytesPerRow:row_pitch bytesPerImage:0];
     }
 }
 
 void Queue::upload_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
-                          std::span<const std::byte> source) {
-    if (!image || !width || !height || x > image->object.width || width > image->object.width - x ||
-        y > image->object.height || height > image->object.height - y ||
+                          std::span<const std::byte> source, unsigned level, unsigned layer) {
+    const auto rect = region(image,level,layer);
+    if (!width || !height || x > rect.size.width || width > rect.size.width - x ||
+        y > rect.size.height || height > rect.size.height - y ||
         source.size() != std::size_t(width)*height*4)
         throw std::invalid_argument("invalid Metal subresource upload");
     @autoreleasepool {
-        [image->object replaceRegion:MTLRegionMake2D(x,y,width,height) mipmapLevel:0
-                           withBytes:source.data() bytesPerRow:width*4];
+        [image->object replaceRegion:MTLRegionMake2D(x,y,width,height) mipmapLevel:level slice:layer
+                           withBytes:source.data() bytesPerRow:width*4 bytesPerImage:0];
     }
 }
 
