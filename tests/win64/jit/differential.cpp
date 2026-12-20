@@ -162,6 +162,66 @@ void bounded_fallback() {
           c.interpreted == 1 && c.fallback == 1, "JIT did not recover after patching stopped");
 }
 
+void private_stores() {
+    // An ordinary private RX function has several consecutive stores.
+    // push rbx / push rax / mov [rcx],eax / add eax,1 / jmp next
+    const Bytes bytes{0x53,0x50,0x89,0x01,0x83,0xc0,1,0xeb,0};
+    Memory m;
+    m.map(code,page_size,Read|Write);
+    m.map(stack,page_size,Read|Write);
+    m.write(code,bytes.data(),bytes.size());
+    m.protect(code,page_size,Read|Execute);
+    Engine jit(m,Mode::Jit);
+    auto start = [] {
+        Cpu c;
+        c.rip=code;
+        c.gpr[Rsp]=stack+64;
+        c.gpr[Rax]=0x7fffffffu;
+        c.gpr[Rbx]=0x1234567887654321ull;
+        c.gpr[Rcx]=stack+3;
+        return c;
+    };
+    auto c=start();
+    jit.step(c,100);
+    check(c.rip==code+9 && c.gpr[Rsp]==stack+48 && c.gpr[Rax]==0x80000000u &&
+          c.rflags==0x896 && m.read<Va>(stack+56)==c.gpr[Rbx] &&
+          m.read<Va>(stack+48)==0x7fffffff && m.read<unsigned>(stack+3)==0x7fffffff &&
+          jit.counters().jit_instructions==5 && jit.counters().jit_blocks==1,
+          "store to data ended private RX block");
+    for (unsigned budget : {2,1,3,4,5,8,1,5}) {
+        auto expected=start();
+        Engine reference(m,Mode::Interpreter);
+        for (unsigned i=0;i<std::min(5u,budget);++i) reference.step(expected,1);
+        c=start();
+        const auto before=jit.counters().jit_instructions;
+        jit.step(c,budget);
+        equal(expected,c,bytes);
+        check(jit.counters().jit_instructions==before+std::min(5u,budget),"store prefix budget");
+    }
+    // A precise fault must not undo the preceding pushes or corrupt the
+    // next invocation's frame. The RX store cannot silently patch code.
+    for (Va dst : {code+4,stack+page_size-1}) {
+        c=start();
+        c.gpr[Rcx]=dst;
+        const auto before=jit.counters().jit_instructions;
+        bool caught=false;
+        try { jit.step(c,5); }
+        catch (const MemoryFault& e) { caught=e.access==Write &&
+            e.address==(dst<stack ? dst : stack+page_size); }
+        check(caught && c.rip==code+2 && c.gpr[Rsp]==stack+48 && c.gpr[Rax]==0x7fffffffu &&
+              jit.counters().jit_instructions==before+2,"fault after two pushes was imprecise");
+        c=start();
+        jit.step(c,5);
+        check(c.rip==code+9 && c.gpr[Rax]==0x80000000u,"stale error in reused execution frame");
+    }
+    // Changing only permissions must revoke the entire longer block.
+    m.protect(code,page_size,Read|Write|Execute);
+    c=start();
+    jit.step(c,5);
+    check(c.rip==code+1 && c.gpr[Rsp]==stack+56 && !jit.counters().fallback,
+          "private RX block survived transition to RWX");
+}
+
 void fault_and_smc() {
     Memory m;
     Engine jit(m, Mode::Jit);
@@ -220,6 +280,7 @@ int main() try {
     bounded_fallback();
     fault_and_smc();
     translation_race();
+    private_stores();
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "JIT: %s\n",e.what());

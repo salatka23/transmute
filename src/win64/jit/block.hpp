@@ -56,6 +56,7 @@ struct Frame {
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);
 bool supported(const Decoded& d);
 bool ends_block(const Decoded& d);
+bool ends_block(const Decoded& d, bool private_rx);
 std::vector<std::uint32_t> lower(std::span<const Decoded> block);
 
 } // namespace transmute::win64::jit

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -140,6 +141,9 @@ public:
     // Translation tags must not be reused across writes, protection changes,
     // manual cache flushes or unmap/remap of the same guest code page.
     CodePage code_page(Va address) const;
+    // Private executable mappings publish changes here. This fast rejection
+    // filter cannot cover shared aliases. Revalidate those on every entry.
+    const std::atomic<Va>& code_revision() const noexcept;
     std::uint64_t generation(Va address) const { return code_page(address).generation; }
     void flush(Va address, std::size_t size);
 

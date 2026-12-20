@@ -133,13 +133,56 @@ MemoryFault::MemoryFault(Va address, unsigned access, bool guard)
 struct Memory::Impl {
     std::mutex mutex;
     std::map<Va, Segment> segments;
-    std::uint64_t epoch{};
+    std::uint64_t epoch{1};
+    std::atomic<Va> code_revision{1};
+
+    // Writers already hold mutex. Publish changes after the bytes and tag.
+    void modified(Page& page) {
+        page.generation = ++epoch;
+        if (page.rights & Execute) code_revision.store(epoch,std::memory_order_release);
+    }
+
+    // Positive translations are valid until a segment is split or
+    // removed. Access is serialized by mutex. Never cache permissions,
+    // aliases, page generations or guards here.
+    struct Translation { Va page{}; Backing* backing{}; };
+    std::array<Translation,256> translations{};
 
     Backing* find(Va address) {
+        const auto page = address / page_size;
+        auto& slot = translations[page % translations.size()];
+        if (slot.page == page && slot.backing) return slot.backing;
         auto it = segments.upper_bound(address);
         if (it == segments.begin()) return nullptr;
         auto& segment = std::prev(it)->second;
-        return address < segment.end ? segment.storage.get() : nullptr;
+        if (address >= segment.end) return nullptr;
+        slot = {page,segment.storage.get()};
+        return slot.backing;
+    }
+
+    // Keep common private loads and stores inside one mapped guest page.
+    // Split operands, faults, guard consumption and view fences all use
+    // the full transfer path. Constant widths allow unaligned LDR/STR.
+    template<bool writing>
+    bool scalar(Va address, void* dst, const void* src, std::size_t size, unsigned access) {
+        if (size > 16 || size > page_size - (address & page_mask)) return false;
+        auto* storage = find(address);
+        if (!storage || storage->view) return false;
+        auto& page = storage->page(address);
+        if ((page.rights & (access|Guard)) != access) return false;
+        auto* bytes = storage->bytes + (address - storage->base);
+        if constexpr (writing) dst = bytes;
+        else src = bytes;
+        switch (size) {
+        case 8:  std::memcpy(dst,src,8); break;
+        case 1:  std::memcpy(dst,src,1); break;
+        case 4:  std::memcpy(dst,src,4); break;
+        case 2:  std::memcpy(dst,src,2); break;
+        case 16: std::memcpy(dst,src,16); break;
+        default: return false;
+        }
+        if constexpr (writing) modified(page);
+        return true;
     }
 
     // Caller holds the memory lock. A guard is consumed exactly once, and
@@ -154,7 +197,7 @@ struct Memory::Impl {
             auto& page = store->page(address);
             if (access && (page.rights & Guard)) {
                 page.rights &= ~Guard;
-                page.generation = ++epoch;
+                modified(page);
                 throw MemoryFault(address, access, true);
             }
             if ((page.rights & access) != access) throw MemoryFault(address, access);
@@ -225,7 +268,7 @@ struct Memory::Impl {
             if (store.view) store.write_view(bytes, in, n, locked);
             else std::memcpy(bytes, in, n);
             in += n;
-            page.generation = ++epoch;
+            modified(page);
         });
     }
 };
@@ -283,7 +326,9 @@ void Memory::unmap(Va base, std::size_t size) {
         first->second.end = base;
         ++first;
     }
+    impl_->translations.fill({});
     segments.erase(first, segments.lower_bound(end));
+    impl_->code_revision.store(++impl_->epoch,std::memory_order_release);
 }
 
 unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
@@ -296,6 +341,7 @@ unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
     impl_->visit(base, size, None, [&](Page& page, std::byte*, std::size_t) {
         page = {++impl_->epoch, rights};
     });
+    impl_->code_revision.store(impl_->epoch,std::memory_order_release);
     return previous;
 }
 
@@ -332,6 +378,7 @@ void Memory::discard(Va base, std::size_t size, DiscardMode mode) {
         if (mode == DiscardMode::Decommit) state.rights = None;
         state.generation = ++impl_->epoch;
     }
+    impl_->code_revision.store(impl_->epoch,std::memory_order_release);
 }
 
 bool Memory::mapped(Va address) const {
@@ -369,11 +416,13 @@ MemoryRegion Memory::region(Va address) const {
 
 void Memory::read(Va address, void* dst, std::size_t size) const {
     std::lock_guard lock(impl_->mutex);
-    impl_->load(address, dst, size, Read);
+    if (!impl_->scalar<false>(address,dst,nullptr,size,Read))
+        impl_->load(address, dst, size, Read);
 }
 
 void Memory::read_for_update(Va address, void* dst, std::size_t size) const {
     std::lock_guard lock(impl_->mutex);
+    if (impl_->scalar<false>(address,dst,nullptr,size,Read|Write)) return;
     // Guard consumption and the first inaccessible byte must describe
     // the modifying access in the guest exception record.
     impl_->validate(address, size, Write);
@@ -387,7 +436,8 @@ void Memory::fetch(Va address, void* dst, std::size_t size) const {
 
 void Memory::write(Va address, const void* src, std::size_t size) {
     std::lock_guard lock(impl_->mutex);
-    impl_->store(address, src, size);
+    if (!impl_->scalar<true>(address,nullptr,src,size,Write))
+        impl_->store(address, src, size);
 }
 
 void Memory::check_write(Va address, std::size_t size) const {
@@ -481,9 +531,11 @@ Memory::Pair Memory::compare_exchange_pair(Va address, unsigned bytes, Pair expe
 void Memory::flush_line(Va address) {
     std::lock_guard lock(impl_->mutex);
     impl_->visit(address,1,Read,[&](Page& page, std::byte*, std::size_t) {
-        page.generation = ++impl_->epoch;
+        impl_->modified(page);
     });
 }
+
+const std::atomic<Va>& Memory::code_revision() const noexcept { return impl_->code_revision; }
 
 CodePage Memory::code_page(Va address) const {
     std::lock_guard lock(impl_->mutex);
@@ -534,6 +586,7 @@ void Memory::flush(Va address, std::size_t size) {
         impl_->validate(address, size, None);
         impl_->visit(address, size, None, invalidate);
     }
+    impl_->code_revision.store(impl_->epoch,std::memory_order_release);
 }
 
 } // namespace transmute::win64

@@ -183,6 +183,72 @@ void ranges_test() {
     check(!m.mapped(base) && !m.mapped(second) && !m.mapped(fourth), "multi-region unmap");
 }
 
+void translation_test() {
+    // All four page numbers compete for the same direct-mapped slot.
+    // The full page tag must select the correct backing at address zero,
+    // a high guest address, and on both sides of a partial unmap.
+    Memory m;
+    constexpr Va stride=256*page_size;
+    constexpr Va pages[]{0,stride,base,Va{1}<<42};
+    for (Va a : pages) {
+        m.map(a,3*page_size,rw);
+        m.write(a+3,a+7);
+        m.write(a+page_size+3,a+11);
+    }
+    for (Va a : pages) {
+        check(m.read<Va>(a+3)==a+7,"read through colliding guest page");
+        const auto middle=a+page_size;
+        check(m.read<Va>(middle+3)==a+11,"wrong middle page");
+        m.unmap(middle,page_size);
+        fault(middle+3,Read,false,[&]{m.read<Va>(middle+3);});
+        m.map(middle,page_size,rw|Guard);
+        Va out{};
+        fault(middle+3,Write,true,[&]{m.read_for_update(middle+3,&out,8);});
+        m.read_for_update(middle+3,&out,8);
+        check(!out && m.read<Va>(a+3)==a+7,"stale mapping after reuse");
+        m.protect(middle,page_size,Read);
+        fault(middle+3,Write,false,[&]{m.write(middle+3,0u);});
+        m.unmap(a,3*page_size);
+        check(!m.mapped(a) && !m.mapped(middle),"unmapped backing still reachable");
+    }
+}
+
+void code_revision_test() {
+    Memory m;
+    const auto& revision=m.code_revision();
+    m.map(base,page_size,rw|Execute,MappingOrigin::GuestAllocation);
+    m.map(second,page_size,rw);
+    auto last=revision.load();
+    auto changed=[&] {
+        const auto value=revision.load();
+        check(value>last,"missed private executable mutation");
+        last=value;
+    };
+    m.write(second+5,Va{17});
+    check(revision.load()==last,"nonexecutable data invalidated code");
+    m.write(base+5,Va{18});
+    changed();
+    m.atomic_update(base+3,4,[](Va n){return n+1;});
+    changed();
+    m.write(second-1,std::uint16_t{0x5566});
+    changed();
+    m.flush_line(base+7);
+    changed();
+    m.flush(base+8,1);
+    changed();
+    m.flush(0,0);
+    changed();
+    m.discard(base,page_size,DiscardMode::PreserveRights);
+    changed();
+    m.protect(base,page_size,Execute|Guard);
+    changed();
+    std::uint8_t byte{};
+    fault(base,Execute,true,[&]{m.fetch(base,&byte,1);});
+    changed();
+    m.unmap(base,page_size);
+    changed();
+}
+
 void atomic_test() {
     Memory m;
     m.map(base, 2 * page_size, rw);
@@ -230,6 +296,8 @@ int main() try {
     discard_test();
     decommit_cost();
     ranges_test();
+    translation_test();
+    code_revision_test();
     atomic_test();
     return 0;
 } catch (const std::exception& e) {

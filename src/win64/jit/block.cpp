@@ -165,16 +165,27 @@ class Emitter : public IntegerCode {
             store(o.width == 32 ? 9 : value, cpu, reg(o.reg));
         }
     }
-    void test(const Decoded& d) {
-        load(0, cpu, flags_at);
-        imm(1, d.cc);
-        helper(offsetof(Frame, test));
-        // AAPCS64 only defines the low byte of a bool result.
-        extract(0, 0, 1);
+    // Test the one predicate selected by the opcode. Leave guest RFLAGS
+    // intact and return the A64 condition for the immediately following use.
+    U test_condition(U cc) {
+        // O, B, E, BE, S, P, L, LE. Odd condition codes invert the test.
+        constexpr std::array<U,8> bit{11,0,6,0,7,2,7,6};
+        const auto group = (cc >> 1) & 7;
+        load(9,cpu,flags_at);
+        if (group == 3) {
+            rr(0x2a400000 | (6 << 10),9,9,9); // ORR CF | ZF at bit 0
+        } else if (group >= 6) {
+            rr(0x4a400000 | (4 << 10),10,9,9); // EOR SF ^ OF at bit 7
+            if (group == 7)
+                rr(0x2a400000 | (1 << 10),10,9,10); // ORR original ZF | (SF ^ OF) at bit 6
+        }
+        const U src = group >= 6 ? 10 : 9;
+        const U rotation = (64 - bit[group]) & 63;
+        emit(0xf240001f | (rotation << 16) | (src << 5)); // TST Xsrc,#(1 << bit)
+        return (cc & 1) ^ 1; // NE for the positive predicate, EQ for its inverse
     }
-    void select(U rd, U yes, U no) {
-        emit(0xf100001f); // cmp x0,#0
-        emit(0x9a801000 | (no << 16) | (yes << 5) | rd); // csel ...,ne
+    void select(U rd, U yes, U no, U cond) {
+        emit(0x9a800000 | (no << 16) | (cond << 12) | (yes << 5) | rd); // CSEL
     }
     void raise(U code) {
         mov(0,frame);
@@ -194,13 +205,13 @@ class Emitter : public IntegerCode {
         fix19(valid,mark());
     }
     void conditional_branch(const Decoded& d) {
+        U taken;
         if (d.op == Op::Jcc) {
-            test(d);
-            emit(0xf100001f); // CMP x0,#0
+            taken = test_condition(d.cc);
         } else {
             count_test(d);
+            taken = d.op == Op::Jcxz ? 0 : 1; // EQ / NE
         }
-        const U taken = d.op == Op::Jcxz ? 0 : 1; // EQ / NE
         if (!canonical_address(d.dst.imm)) {
             const auto skip = mark();
             emit(0x54000000 | (taken ^ 1)); // B.!taken
@@ -210,7 +221,7 @@ class Emitter : public IntegerCode {
         } else {
             imm(lhs,d.dst.imm);
             imm(rhs,d.next);
-            emit(0x9a800000 | (rhs << 16) | (taken << 12) | (lhs << 5) | result); // CSEL
+            select(result,lhs,rhs,taken);
         }
         if (d.op == Op::Loop) store(9,cpu,reg(Rcx));
         store(result,cpu,rip_at);
@@ -845,16 +856,17 @@ class Emitter : public IntegerCode {
             address(d, d.src, result);
             put(d, result);
             break;
-        case Op::Setcc:
-            test(d);
-            mov(result, 0);
+        case Op::Setcc: {
+            const auto cond = test_condition(d.cc);
+            emit(0x9a9f07e0 | ((cond ^ 1) << 12) | result); // CSET
             put(d, result);
             break;
+        }
         case Op::Cmov:
             get(d, d.dst, lhs);
+            // Even a false CMOV must fault on an unreadable source.
             get(d, d.src, rhs);
-            test(d);
-            select(result, rhs, lhs);
+            select(result,rhs,lhs,test_condition(d.cc));
             put(d, result);
             break;
         case Op::Jcc: case Op::Loop: case Op::Jcxz:
@@ -989,12 +1001,15 @@ bool supported(const Decoded& d) {
     }
 }
 
-bool ends_block(const Decoded& d) {
+bool ends_block(const Decoded& d) { return ends_block(d,false); }
+
+bool ends_block(const Decoded& d, bool private_rx) {
     // POPF can arm single stepping for the very next instruction.
-    if (d.op == Op::Popf) return true;
-    // Conservatively redispatch after a store. It may have just replaced
-    // the very next instruction in an RWX guest allocation.
-    return branch(d.op) || d.op == Op::Clflush || d.op == Op::Push || d.op == Op::Pushf ||
+    if (branch(d.op) || d.op == Op::Clflush || d.op == Op::Popf) return true;
+    // A data store cannot modify a private, nonwritable code page.
+    // Always redispatch for writable code and potentially aliased views.
+    if (private_rx) return false;
+    return d.op == Op::Push || d.op == Op::Pushf ||
         d.op == Op::Enter ||
         (d.dst.kind == Kind::Mem && d.op != Op::Cmp && d.op != Op::Test);
 }

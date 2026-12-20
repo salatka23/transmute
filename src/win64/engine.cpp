@@ -10,6 +10,7 @@
 #include <bit>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <unordered_map>
 
 namespace transmute::win64 {
@@ -17,17 +18,24 @@ namespace transmute::win64 {
 class Engine::Translator {
     struct Block {
         jit::Entry entry{};
-        Va generation{}, last_generation{};
+        Va generation{}, last_generation{}, revision{};
         Va last{};
         unsigned length{}, fast_offset{}, call_cost{};
         jit::LoopRead read{};
-        bool budget_prefix{}, guest_allocation{};
+        bool budget_prefix{}, guest_allocation{}, shared{};
     };
 
     Memory& memory;
     Counters& counters;
+    const std::atomic<Va>& revision{memory.code_revision()};
     std::unique_ptr<JitArena> arena = std::make_unique<JitArena>();
     std::unordered_map<Va, Block> cache;
+    // References into the node-based cache survive rehash. Each exact PC
+    // has just one possible slot and erasure always clears it first.
+    struct Link { Va pc{}; Block* target{}; };
+    std::array<Link,512> links{};
+    std::exception_ptr failure;
+    jit::Frame frame{jit::frame(memory,failure,0)};
     jit::CodeCache* persistent{};
 
     bool valid(const Block& b, Va pc) const {
@@ -35,10 +43,23 @@ class Engine::Translator {
             (!b.last || b.last_generation == memory.generation(b.last));
     }
 
+    bool current(Block& b,Va pc) const {
+        // Snapshot before checking the page. A writer racing validation
+        // either changes the observed generation or invalidates this stamp
+        // for the next entry. A shared alias can change in another process.
+        if (b.shared || b.last) return valid(b,pc);
+        const auto now=revision.load(std::memory_order_acquire);
+        if (b.revision==now) return true;
+        if (!valid(b,pc)) return false;
+        b.revision=now;
+        return true;
+    }
+
     Block publish(Block block,std::span<const std::uint32_t> words) {
         if (arena->used() + 16 + words.size_bytes() > arena->capacity()) {
             // Generated code never recurses into this translator. There are
             // no live entries on the host stack when a slab is retired.
+            links.fill({});
             cache.clear();
             arena.reset();
             arena = std::make_unique<JitArena>();
@@ -58,10 +79,12 @@ class Engine::Translator {
         const auto page = memory.code_page(pc);
         block.generation = page.generation;
         block.guest_allocation = page.origin != MappingOrigin::Internal;
+        block.shared = page.origin == MappingOrigin::MappedView;
         const auto limit = (pc & ~(page_size - 1)) + page_size;
         if (limit - pc < 15) block.last_generation = memory.generation(limit);
         std::array<std::uint8_t,64*15> source;
-        const bool cacheable = persistent && !block.guest_allocation && (memory.rights(pc) & (Execute|Write|Guard)) == Execute;
+        const bool private_rx = !block.shared && (memory.rights(pc) & (Execute|Write|Guard)) == Execute;
+        const bool cacheable = persistent && !block.guest_allocation && private_rx;
         if (cacheable) {
             const auto* hit=persistent->lookup(pc);
             // Never fetch beyond the current executable page or skip a
@@ -95,12 +118,12 @@ class Engine::Translator {
             ++block.length;
             at = d.next;
             if (at > limit) block.last = limit;
-            if (jit::ends_block(d)) break;
+            if (jit::ends_block(d,private_rx)) break;
         }
         if (!valid(block, pc)) return std::nullopt;
         if (!block.length) return Block{};
         const auto instructions = std::span(decoded.data(),block.length);
-        block.budget_prefix = block.length == remaining && !jit::ends_block(instructions.back());
+        block.budget_prefix = block.length == remaining && !jit::ends_block(instructions.back(),private_rx);
         auto words = jit::lower(instructions);
         // Keep a checked general path in the same arena allocation. It
         // handles unaligned ranges, guards and inaccessible pages exactly at
@@ -131,18 +154,28 @@ public:
     void attach(jit::CodeCache& store) { persistent=&store; }
 
     bool run(Cpu& cpu, Va remaining) {
-        Block block;
-        if (const auto found = cache.find(cpu.rip); found != cache.end()) {
-            if (!valid(found->second, cpu.rip)) {
-                cache.erase(found);
-                ++counters.invalidations;
-            } else if (found->second.length <= remaining &&
-                       (!found->second.budget_prefix || found->second.length == remaining)) {
-                block = found->second;
-                ++counters.cache_hits;
+        const auto pc = cpu.rip;
+        auto& link = links[(pc ^ (pc >> 9)) % links.size()];
+        auto* target = link.pc == pc ? link.target : nullptr;
+        if (!target) {
+            if (const auto found = cache.find(pc); found != cache.end()) {
+                target = &found->second;
+                link = {pc,target};
             }
         }
-        if (!block.entry) {
+        if (target) {
+            if (!current(*target,pc)) {
+                link = {};
+                cache.erase(pc);
+                ++counters.invalidations;
+            } else if (target->length <= remaining &&
+                       (!target->budget_prefix || target->length == remaining)) {
+                ++counters.cache_hits;
+                return execute(cpu,remaining,*target);
+            }
+        }
+        Block block;
+        {
             // V8 can finish writing neighboring code on this page as we
             // decode. A stale snapshot neither retires a guest instruction
             // nor implies that lowering is unavailable. Recheck even after
@@ -150,7 +183,7 @@ public:
             for (unsigned attempt=0;;++attempt) {
                 auto result = translate(cpu.rip,attempt < 8 ? remaining : 1);
                 if (result && !result->entry) return false;
-                if (result && valid(*result,cpu.rip)) {
+                if (result && current(*result,cpu.rip)) {
                     block=*result;
                     break;
                 }
@@ -162,13 +195,22 @@ public:
             }
             // Single stepping should reuse its own prefixes without
             // replacing a longer cached block at the same guest PC.
-            if (block.budget_prefix) cache.try_emplace(cpu.rip,block);
-            else cache.insert_or_assign(cpu.rip,block);
+            const auto cached = block.budget_prefix ? cache.try_emplace(pc,block)
+                                                    : cache.insert_or_assign(pc,block);
+            link = {pc,&cached.first->second};
         }
-        std::exception_ptr failure;
+        return execute(cpu,remaining,block);
+    }
+
+private:
+    bool execute(Cpu& cpu,Va remaining,const Block& block) {
         // Region polling also bounds time to observe code invalidation by
         // another thread. Never round a partial instruction budget up.
-        auto frame = jit::frame(memory, failure, std::min<Va>(4096, remaining / block.length));
+        frame.failed = 0;
+        frame.call_slot = nullptr;
+        frame.read_window = nullptr;
+        std::fill_n(frame.vector_scratch,sizeof(frame.vector_scratch),0);
+        frame.budget = std::min<Va>(4096,remaining / block.length);
         Va executed{};
         if (block.call_cost && remaining >= block.call_cost) {
             auto slot = memory.try_call_slot(cpu.gpr[Rsp]-8,cpu.rip,block.generation);
@@ -207,7 +249,7 @@ public:
         ++counters.jit_blocks;
         counters.jit_instructions += executed;
         if (block.guest_allocation) counters.guest_jit_instructions += executed;
-        if (failure) std::rethrow_exception(failure);
+        if (failure) std::rethrow_exception(std::exchange(failure,{}));
         if (!executed || executed > remaining) throw std::logic_error("invalid JIT progress");
         return true;
     }
