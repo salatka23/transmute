@@ -91,6 +91,15 @@ public:
     };
     ReadWindow try_read_window(Va base, std::size_t size) const;
 
+    // A linked local CALL/RET can access exactly one pinned guest slot.
+    // Executable, guarded, inaccessible and split pages stay on the
+    // ordinary path where faults and code invalidation are precise.
+    struct CallSlot {
+        std::unique_lock<std::mutex> guard;
+        std::byte* ptr{};
+    };
+    CallSlot try_call_slot(Va address, Va code, Va generation);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -1,5 +1,6 @@
 #include "win64/jit/loop.hpp"
 #include "win64/jit/a64.hpp"
+#include "win64/jit/calls.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@ class Loop : public a64::Code {
     unsigned next = 2, constant_count = 0;
     const Decoded* carry{};
     LoopRead* window{};
+    const CallRegion* calls{};
     const Decoded* indexed{};
     static constexpr U count = 23, total = 24;
     static constexpr U prior_l = 25, prior_r = 26, prior_result = 27;
@@ -180,10 +182,11 @@ class Loop : public a64::Code {
         }
     }
 
-    void instruction(const Decoded& d) {
+    void instruction(const Decoded& d, bool predicate = false) {
         if (d.op == Op::Nop) return;
         if (d.op == Op::Simd) return packed(d,16 + d.src.reg);
         const bool last = &d == &body.back(), wide = d.dst.width == 64;
+        const bool update_nzcv = last || predicate;
         const U dest = operand(d.dst), a = d.aux.kind != Kind::None ? operand(d.src) : dest;
         if (d.op == Op::Lea) {
             const auto& m = d.src.mem;
@@ -208,9 +211,9 @@ class Loop : public a64::Code {
         case Op::Mov: mov(dest, b, wide); break;
         case Op::Add: case Op::Inc: rr(last ? 0x2b000000 : 0x0b000000, output,a,b,wide); break;
         case Op::Sub: case Op::Dec: case Op::Cmp:
-            rr(last ? 0x6b000000 : 0x4b000000,output,a,b,wide); break;
+            rr(update_nzcv ? 0x6b000000 : 0x4b000000,output,a,b,wide); break;
         case Op::Imul: rr(0x1b007c00,output,a,b,wide); break;
-        case Op::Test: case Op::And: rr(last ? 0x6a000000 : 0x0a000000,output,a,b,wide); break;
+        case Op::Test: case Op::And: rr(update_nzcv ? 0x6a000000 : 0x0a000000,output,a,b,wide); break;
         case Op::Or: case Op::Xor:
             rr(d.op == Op::Or ? 0x2a000000 : 0x4a000000,output,a,b,wide);
             if (last) rr(0x6a000000,zr,output,output,wide);
@@ -223,9 +226,9 @@ class Loop : public a64::Code {
 
     // Fuse only adjacent producers with one overwritten intermediate and
     // dead flags. Never fold away a separately visible architectural result.
-    std::size_t fuse(std::size_t i) {
+    std::size_t fuse(std::size_t i, std::size_t end) {
         const auto& a = body[i];
-        if (i+2 >= body.size() || carry == &a || &a == indexed || &body[i+1] == indexed) return 0;
+        if (i+1 >= end || i+2 >= body.size() || carry == &a || &a == indexed || &body[i+1] == indexed) return 0;
         const auto& b = body[i+1];
         if (&b == carry || a.dst.width != b.dst.width || a.dst.reg != b.dst.reg) return 0;
         if (a.op == Op::Simd && b.op == Op::Simd && vector_copy(a) && vector_shift(b)) {
@@ -248,13 +251,42 @@ class Loop : public a64::Code {
             rr(0x1b000000 | (operand(b.src)<<10),operand(a.dst),arg1,arg2,wide);
             return 2;
         }
-        if (i+3 >= body.size() || a.op != Op::Mov || b.op != Op::Shr) return 0;
+        if (i+2 >= end || i+3 >= body.size() || a.op != Op::Mov || b.op != Op::Shr) return 0;
         const auto& c = body[i+2];
         if (&c == indexed || &c == carry || c.op != Op::Xor || c.dst.reg != a.dst.reg || c.dst.width != a.dst.width ||
             (c.src.kind == Kind::Reg && c.src.reg == a.dst.reg)) return 0;
         const U shift = b.src.imm & (a.dst.width - 1);
         rr(0x4a400000 | (shift<<10),operand(c.dst),operand(c.src),operand(a.src),wide);
         return 3;
+    }
+
+    void sequence(std::size_t start, std::size_t end) {
+        for (auto i=start; i<end;) {
+            if (auto n = fuse(i,end)) i += n;
+            else instruction(body[i++]);
+        }
+    }
+
+    void alternatives() {
+        // There are no flag consumers other than the two branches. Keep
+        // NZCV live across the first decision and reconstruct guest flags
+        // only after the final CMP or TEST at the common loop latch.
+        sequence(0,calls->fall-1);
+        instruction(body[calls->fall-1],true);
+        const auto taken = mark();
+        emit(0x54000000 | (calls->condition-4));
+        std::size_t join{};
+        for (unsigned side=0; side<2; ++side) {
+            if (side) fix19(taken,mark());
+            // Only a proven non-executable RW slot can reach this entry.
+            // No other guest operation can examine RSP or touch memory.
+            if (calls->return_pc[side]) store(25+side,28,0);
+            sequence(side ? calls->taken : calls->fall,side ? calls->join : calls->taken);
+            offset(total,total,calls->cost[side]);
+            if (!side) { join=mark(); emit(0x5400000e); } // b.al join
+        }
+        fix19(join,mark());
+        sequence(calls->join,body.size());
     }
 
     void materialize(const Decoded& d, U a, U b, U result) {
@@ -267,8 +299,8 @@ class Loop : public a64::Code {
     }
 
 public:
-    explicit Loop(Block block, LoopRead* read = nullptr)
-        : body(block.first(block.size()-1)), jump(block.back()), window(read) {}
+    explicit Loop(Block block, LoopRead* read = nullptr, const CallRegion* branch = nullptr)
+        : body(block.first(block.size()-1)), jump(block.back()), window(read), calls(branch) {}
     std::vector<U> compile() {
         if (!plan()) return {};
         emit(0xa9ba7bfd); // stp x29,x30,[sp,#-96]!
@@ -280,13 +312,19 @@ public:
             mem(0x3dc00000,16+i,0,offsetof(Cpu,xmm)+16*i,16);
         for (U i=0; i<constant_count; ++i) imm(19+i,constants[i]);
         if (indexed) load(28,1,offsetof(Frame,read_window));
-        load(total,1,offsetof(Frame,budget));
-        mov(count,total);
-        const auto head = mark();
-        for (std::size_t i=0; i<body.size();) {
-            if (auto n = fuse(i)) i += n;
-            else instruction(body[i++]);
+        if (calls) {
+            for (unsigned i=0; i<2; ++i)
+                if (calls->return_pc[i]) imm(25+i,calls->return_pc[i]);
+            load(28,1,offsetof(Frame,call_slot));
+            load(count,1,offsetof(Frame,budget));
+            mov(total,zr);
+        } else {
+            load(total,1,offsetof(Frame,budget));
+            mov(count,total);
         }
+        const auto head = mark();
+        if (calls) alternatives();
+        else sequence(0,body.size());
         offset(count,count,-1);
         emit(0xb4000040 | count); // cbz count, exit (preserves NZCV)
         const U cc = jump.cc-4; // EQ / NE
@@ -299,9 +337,11 @@ public:
         imm(3,jump.next);
         emit(0x9a830040 | (cc<<12) | 2); // csel x2,x2,x3,cc
         store(2,0,offsetof(Cpu,rip));
-        rr(0x4b000000,total,total,count);
-        imm(2,body.size()+1);
-        rr(0x1b007c00,total,total,2);
+        if (!calls) {
+            rr(0x4b000000,total,total,count);
+            imm(2,body.size()+1);
+            rr(0x1b007c00,total,total,2);
+        }
         mov(19,14); mov(20,15); mov(21,16);
         mov(22,0); mov(23,1);
         load(0,22,offsetof(Cpu,rflags));
@@ -317,6 +357,15 @@ public:
     }
 };
 } // namespace
+
+std::vector<std::uint32_t> lower_call_loop(const Memory& memory, std::span<const Decoded> head,
+                                           unsigned& maximum_cost) {
+    auto region = analyze_calls(memory,head);
+    if (!region) return {};
+    auto words = Loop(region->code,nullptr,&*region).compile();
+    if (!words.empty()) maximum_cost = std::max(region->cost[0],region->cost[1]);
+    return words;
+}
 
 std::vector<std::uint32_t> lower_indexed_loop(std::span<const Decoded> block, LoopRead& read) {
     const auto& j = block.back();

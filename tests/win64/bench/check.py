@@ -7,6 +7,7 @@ from reference import checksums
 runner, directory = map(Path, sys.argv[1:])
 for name, expected in checksums():
     image = directory / ("kernel.exe" if name == "register" else "suite.exe")
+    retired = {}
     for mode in ("jit", "interp"):
         command = [runner, image, mode, name]
         result = subprocess.run(command, capture_output=True, timeout=45, text=True)
@@ -19,3 +20,7 @@ for name, expected in checksums():
         assert int(fields["warm_translations"]) == int(fields["fallback"]) == 0, summary
         assert (int(fields["jit_instructions"]) > 0) == (mode == "jit"), summary
         assert (int(fields["interpreted"]) > 0) == (mode == "interp"), summary
+        retired[mode] = int(fields["jit_instructions"]) + int(fields["interpreted"])
+        if mode == "jit" and name == "calls":
+            assert int(fields["call_regions"]) and not int(fields["call_misses"]), summary
+    assert retired["jit"] == retired["interp"], (name, retired)

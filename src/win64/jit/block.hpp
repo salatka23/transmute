@@ -45,6 +45,7 @@ struct Frame {
     Va (*timestamp)() noexcept{read_tsc};
     void (*flush)(Frame*,Va) noexcept{flush_line};
     decltype(&compare_pair) compare_exchange{compare_pair};
+    std::byte* call_slot{};
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);

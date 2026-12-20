@@ -305,6 +305,17 @@ Memory::ReadWindow Memory::try_read_window(Va base, std::size_t size) const {
     return {std::move(lock),{store->bytes + (base - store->base),size}};
 }
 
+Memory::CallSlot Memory::try_call_slot(Va address, Va code, Va generation) {
+    if (sizeof(Va) > page_size - (address & page_mask)) return {};
+    std::unique_lock lock(impl_->mutex);
+    auto* program = impl_->find(code);
+    if (!program || program->page(code).generation != generation) return {};
+    auto* store = impl_->find(address);
+    if (!store || store->page(address).rights != (Read|Write)) return {};
+    store->page(address).generation = ++impl_->epoch;
+    return {std::move(lock),store->bytes+(address-store->base)};
+}
+
 void Memory::flush(Va address, std::size_t size) {
     std::lock_guard lock(impl_->mutex);
     auto invalidate = [&](Page& page, std::byte*, std::size_t) { page.generation = ++impl_->epoch; };

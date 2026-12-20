@@ -17,7 +17,7 @@ class Engine::Translator {
         jit::Entry entry{};
         Va generation{}, last_generation{};
         Va last{};
-        unsigned length{}, indexed_offset{};
+        unsigned length{}, fast_offset{}, call_cost{};
         jit::LoopRead read{};
         bool budget_prefix{};
     };
@@ -93,12 +93,16 @@ class Engine::Translator {
         // Keep a checked general path in the same arena allocation. It
         // handles unaligned ranges, guards and inaccessible pages exactly at
         // the responsible instruction. Neither entry embeds a host pointer.
-        if (auto fast = jit::lower_indexed_loop(instructions,block.read); !fast.empty()) {
+        auto fast = jit::lower_indexed_loop(instructions,block.read);
+        if (fast.empty() && !block.last)
+            fast = jit::lower_call_loop(memory,instructions,block.call_cost);
+        if (!fast.empty()) {
+            if (!valid(block,pc)) return {};
             while (words.size() % 4) words.push_back(0xd503201f);
-            block.indexed_offset = static_cast<unsigned>(words.size()*sizeof(words[0]));
+            block.fast_offset = static_cast<unsigned>(words.size()*sizeof(words[0]));
             words.insert(words.end(),fast.begin(),fast.end());
         }
-        if (cacheable && !block.budget_prefix && !block.indexed_offset && !block.last && at>pc && at-pc<=source.size()) {
+        if (cacheable && !block.budget_prefix && !block.fast_offset && !block.last && at>pc && at-pc<=source.size()) {
             memory.fetch(pc,source.data(),at-pc);
             if (!valid(block,pc)) return {};
             if (persistent->remember(pc,block.length,std::span(source.data(),at-pc),words))
@@ -138,12 +142,24 @@ public:
         // another thread. Never round a partial instruction budget up.
         auto frame = jit::frame(memory, failure, std::min<Va>(4096, remaining / block.length));
         Va executed{};
-        if (block.indexed_offset) {
+        if (block.call_cost && remaining >= block.call_cost) {
+            auto slot = memory.try_call_slot(cpu.gpr[Rsp]-8,cpu.rip,block.generation);
+            if (slot.ptr) {
+                frame.call_slot = slot.ptr;
+                frame.budget = std::min<Va>(4096,remaining / block.call_cost);
+                const auto ptr = std::bit_cast<std::uintptr_t>(block.entry) + block.fast_offset;
+                executed = std::bit_cast<jit::Entry>(ptr)(&cpu,&frame);
+                ++counters.call_regions;
+            } else {
+                ++counters.call_misses;
+                executed = block.entry(&cpu,&frame);
+            }
+        } else if (block.fast_offset && !block.call_cost) {
             const auto base = cpu.gpr[block.read.base] + block.read.displacement;
             auto window = memory.try_read_window(base,block.read.bytes);
             if (!window.bytes.empty()) {
                 frame.read_window = window.bytes.data();
-                const auto ptr = std::bit_cast<std::uintptr_t>(block.entry) + block.indexed_offset;
+                const auto ptr = std::bit_cast<std::uintptr_t>(block.entry) + block.fast_offset;
                 executed = std::bit_cast<jit::Entry>(ptr)(&cpu,&frame);
                 ++counters.indexed_blocks;
             } else {
