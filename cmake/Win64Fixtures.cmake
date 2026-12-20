@@ -602,6 +602,17 @@ win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     HEADERS "${api_header}")
 win64_integration(com com)
 
+set(shell_paths_tests "${PROJECT_SOURCE_DIR}/tests/win64/shell_paths")
+win64_import_library(shell_paths_shell32 "${shell_paths_tests}")
+win64_import_library(shell_paths_shlwapi "${shell_paths_tests}")
+win64_fixture(shell_paths SOURCE "${shell_paths_tests}/shell_paths.c" HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/ole32.lib" "${guest_dir}/shell_paths_shell32.lib"
+        "${guest_dir}/shell_paths_shlwapi.lib"
+    FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+add_test(NAME win64_shell_paths COMMAND "${Python3_EXECUTABLE}" -B "${shell_paths_tests}/verify.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/shell_paths.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_shell_paths PROPERTIES TIMEOUT 60)
+
 win64_import_library(dwrite "${gui_tests}")
 win64_fixture(dwrite SOURCE "${gui_tests}/dwrite.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/dwrite.lib" HEADERS "${api_header}")

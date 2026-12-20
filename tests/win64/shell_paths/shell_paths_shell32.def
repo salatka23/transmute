@@ -1,0 +1,8 @@
+LIBRARY shell32.dll
+EXPORTS
+    SHGetKnownFolderPath
+    SHGetFolderPathA
+    SHGetFolderPathW
+    SHGetSpecialFolderLocation
+    SHGetPathFromIDListA
+    SHGetPathFromIDListW

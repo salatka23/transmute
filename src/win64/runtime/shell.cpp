@@ -1,4 +1,6 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/shell/folders.hpp"
+#include "win64/runtime/shell/paths.hpp"
 #include "win64/runtime/shell_icons.hpp"
 
 #include <algorithm>
@@ -11,64 +13,6 @@ using String = std::u16string;
 using View = std::u16string_view;
 constexpr std::size_t max_path = 260;
 constexpr unsigned invalid_arg = 0x80070057u;
-
-bool drive(View path) {
-    return path.size() >= 2 && path[1]==u':' &&
-        ((path[0]>=u'A' && path[0]<=u'Z') || (path[0]>=u'a' && path[0]<=u'z'));
-}
-
-bool relative(View path) {
-    return !drive(path) && !path.starts_with(u'\\');
-}
-
-// Lexical Windows paths only. No path supplied by the program is passed to
-// Darwin's path library or used to select a host folder.
-String canonical(View path) {
-    String root;
-    unsigned protected_parts = 0;
-    if (path.starts_with(u"\\\\")) {
-        root = u"\\\\";
-        protected_parts = 2;
-        path.remove_prefix(2);
-    } else {
-        if (drive(path)) { root = path.substr(0,2); path.remove_prefix(2); }
-        if (path.starts_with(u'\\')) { root += u'\\'; path.remove_prefix(1); }
-    }
-    std::vector<View> parts;
-    while (!path.empty()) {
-        auto sep = path.find(u'\\');
-        auto part = path.substr(0,sep);
-        if (part == u"..") {
-            if (parts.size() > protected_parts && parts.back() != u"..") parts.pop_back();
-            else if (root.empty()) parts.push_back(part);
-        } else if (!part.empty() && part != u".") parts.push_back(part);
-        if (sep == path.npos) break;
-        path.remove_prefix(sep+1);
-    }
-    for (auto part : parts) {
-        if (!root.empty() && !root.ends_with(u'\\')) root += u'\\';
-        root += part;
-    }
-    if (root.empty() || (root.size()==2 && drive(root))) root += u'\\';
-    return root;
-}
-
-String combine(String base, View tail) {
-    if (base.empty() || drive(tail) || tail.starts_with(u"\\\\")) return canonical(tail);
-    if (tail.starts_with(u'\\')) base.resize(drive(base) ? 2 : 0);
-    else if (!base.ends_with(u'\\') && !tail.empty()) base += u'\\';
-    return canonical(base.append(tail));
-}
-
-std::size_t file_name(View path) {
-    auto at = path.find_last_of(u"\\/:");
-    return at==path.npos || at+1==path.size() ? 0 : at+1;
-}
-
-std::size_t extension(View path) {
-    auto at = path.find_last_of(u".\\/ ");
-    return at==path.npos || path[at]!=u'.' ? path.size() : at;
-}
 
 // HLS units in the shell API range from 0 to 240. A COLORREF stores
 // red in its least-significant byte, regardless of the host pixel format.
@@ -99,25 +43,6 @@ unsigned to_rgb(Hls c) {
     return channel(c.h+80) | (channel(c.h)<<8) | (channel(c.h-80)<<16);
 }
 
-String known_folder(unsigned n) {
-    switch (n & 0xff) {
-    case 0: case 0x10: return u"C:\\Users\\Transmute\\Desktop";
-    case 2: return u"C:\\Users\\Transmute\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs";
-    case 5: return u"C:\\Users\\Transmute\\Documents";
-    case 0x14: return u"C:\\Windows\\Fonts";
-    case 0x1a: return u"C:\\Users\\Transmute\\AppData\\Roaming";
-    case 0x1c: return u"C:\\Users\\Transmute\\AppData\\Local";
-    case 0x23: return u"C:\\ProgramData";
-    case 0x24: return u"C:\\Windows";
-    case 0x25: return u"C:\\Windows\\System32";
-    case 0x26: return u"C:\\Program Files";
-    case 0x28: return u"C:\\Users\\Transmute";
-    case 0x2a: return u"C:\\Program Files (x86)";
-    case 0x2b: return u"C:\\Program Files\\Common Files";
-    default: return {};
-    }
-}
-
 // The application owns this opaque ITEMIDLIST. Serialize a single typed
 // item followed by a zero-length terminator, with no host pointers.
 struct FolderId {
@@ -133,15 +58,16 @@ std::optional<unsigned> folder_id(Memory& memory, Va list) {
     if (!list || memory.read<std::uint16_t>(list)!=8) return std::nullopt;
     auto item=memory.read<FolderId>(list);
     if (item.size!=8 || item.tag!=0x5354 || item.version!=1 || item.terminator ||
-        item.id>255 || (!virtual_folder(item.id) && known_folder(item.id).empty())) return std::nullopt;
+        item.id>255 || (!virtual_folder(item.id) && shell_folders::legacy(item.id).empty())) return std::nullopt;
     return item.id;
 }
 
-unsigned ensure_folder(Files& files,const String& path,unsigned id) {
+constexpr unsigned create_folder=0x8000, dont_verify=0x4000;
+
+unsigned ensure_folder(Files& files,const String& path,unsigned flags) {
     if (path.empty()) return invalid_arg;
-    if (id&0x4000) return 0; // CSIDL_FLAG_DONT_VERIFY
     try {
-        if (id&0x8000) {
+        if (flags&create_folder) {
             for (auto end=path.find(u'\\',3);;end=path.find(u'\\',end+1)) {
                 auto part=path.substr(0,end);
                 try { files.make_directory(part); }
@@ -150,9 +76,184 @@ unsigned ensure_folder(Files& files,const String& path,unsigned id) {
                 }
                 if (end==path.npos) break;
             }
-        } else if (!(files.info(path).attributes&0x10)) return 0x80070003u;
+        } else if (!(flags&dont_verify) && !(files.info(path).attributes&0x10)) return 0x80070003u;
     } catch (const FileError& e) { return 0x80070000u | e.code; }
     return 0;
+}
+
+// Keep the allocation private until the last guest store succeeds. A write
+// fault or an invalid token must not leak a process heap block.
+struct PendingBlock {
+    VirtualMemory& vm;
+    Va address;
+    ~PendingBlock() { if (address) vm.release(address); }
+};
+
+unsigned user_profile(Call& c,Platform& platform,VirtualMemory& vm,Va token,String& profile) {
+    if (!token || token==~Va{}) {
+        profile=token ? shell_folders::default_user : shell_folders::current_user;
+        return 0;
+    }
+    // Let the owner of the process token table enforce handle lifetimes
+    // and access rights. This nested call has its own last-error slot.
+    PendingBlock scratch{vm,vm.allocate(4+2*max_path)};
+    if (!scratch.address) return 0x8007000eu;
+    c.memory.write<unsigned>(scratch.address,max_path);
+    const std::array<Va,3> args{token,scratch.address+4,scratch.address};
+    Call query(c.memory,args);
+    if (!platform.dispatch("GetUserProfileDirectoryW",query).value())
+        return 0x80070000u|query.error();
+    profile=query.wide(scratch.address+4,max_path);
+    return 0;
+}
+
+// Returned shell strings and PIDLs belong to the COM task allocator.
+// Temporary scratch buffers remain private to the process heap.
+unsigned publish_item(Memory& memory,Com& com,Va output,const void* bytes,Va size) {
+    const Va amount[]{size};
+    Call allocate(memory,amount);
+    const auto item=com.dispatch("CoTaskMemAlloc",allocate,0).value();
+    if (!item) return 0x8007000eu;
+    try {
+        memory.write(item,bytes,size);
+        memory.write(output,item);
+        return 0;
+    } catch (...) {
+        const Va args[]{item};
+        Call release(memory,args);
+        com.dispatch("CoTaskMemFree",release,0);
+        throw;
+    }
+}
+
+unsigned known_folder_path(Call& c,Files& files,Platform& platform,VirtualMemory& vm,Com& com) {
+    const auto output=c.arg(3);
+    if (!output) return invalid_arg;
+    c.memory.write<Va>(output,0);
+    const auto flags=static_cast<unsigned>(c.arg(1));
+    constexpr unsigned init=0x0800, default_path=0x0400, not_parent_relative=0x0200;
+    // The guest is unpackaged and has no redirected folders. DEFAULT_PATH
+    // still verifies the directory unless DONT_VERIFY is requested.
+    if (!c.arg(0) || (flags&~0x000fff00u) ||
+        ((flags&not_parent_relative) && !(flags&default_path)) ||
+        ((flags&init) && !(flags&create_folder))) return invalid_arg;
+    const auto folder=shell_folders::lookup(c.memory.read<shell_folders::Guid>(c.arg(0)));
+    if (!folder) return invalid_arg;
+    if (!folder->path) return 0x80004005u; // E_FAIL for a virtual folder
+    String profile;
+    if (auto result=user_profile(c,platform,vm,c.arg(2),profile)) return result;
+    const auto path=folder->resolve(profile);
+    if (auto result=ensure_folder(files,path,flags)) return result;
+    const auto bytes=(path.size()+1)*sizeof(char16_t);
+    return publish_item(c.memory,com,output,path.c_str(),bytes);
+}
+
+// Character counts in these APIs refer to the caller's encoding, including
+// the byte offsets returned into A strings. All lexical work uses UTF-16.
+template<class Char>
+Va path_api(std::string_view op,Call& c,Files& files) {
+    constexpr bool wide=sizeof(Char)==2;
+    constexpr unsigned bad_pointer=0x80004003u;
+    const auto p=c.arg(0);
+    const bool match_ex=op=="PathMatchSpecEx", url=op=="PathCreateFromUrl";
+    auto fail=[&](unsigned error) -> Va {
+        if (match_ex || url) return error==998 ? bad_pointer : 0x80070000u|error;
+        c.error(error);
+        return op=="PathGetDriveNumber" ? 0xffffffffu : 0;
+    };
+    auto input=[&](Va address,std::size_t limit=max_path) -> String {
+        if (!address) throw FileError(87,"null path");
+        std::basic_string<Char> data;
+        try {
+            if constexpr (wide) data=c.wide(address,limit);
+            else data=c.narrow(address,limit);
+        } catch (const MemoryFault&) { throw; }
+        catch (const std::runtime_error&) { throw FileError(206,"unterminated shell path"); }
+        if constexpr (wide) return data;
+        else return utf16(data);
+    };
+    auto encode=[](View text) {
+        if constexpr (wide) return String(text);
+        else return utf8(text);
+    };
+    auto write=[&](Va address,const std::basic_string<Char>& data) {
+        c.memory.write(address,data.c_str(),sizeof(Char)*(data.size()+1));
+    };
+    try {
+        if (url) {
+            const auto dest=c.arg(1), length=c.arg(2);
+            if (!p || !dest || !length || static_cast<unsigned>(c.arg(3))) return invalid_arg;
+            const auto capacity=c.memory.read<unsigned>(length);
+            const auto path=shell_paths::from_url(input(p,2084)); // INTERNET_MAX_URL_LENGTH
+            if (!path) return invalid_arg;
+            const auto data=encode(*path);
+            const auto count=static_cast<unsigned>(data.size());
+            if (capacity<=count) {
+                c.memory.write(length,count+1);
+                return bad_pointer;
+            }
+            c.memory.check_write(length,sizeof(count));
+            write(dest,data);
+            c.memory.write(length,count);
+            return 0;
+        }
+        if (match_ex || op=="PathMatchSpec") {
+            const auto flags=match_ex ? static_cast<unsigned>(c.arg(2)) : 1u;
+            if (flags&~0x10001u) return invalid_arg;
+            const bool hit=shell_paths::match(input(p),input(c.arg(1),32768),flags);
+            return match_ex ? !hit : hit;
+        }
+        if (op=="PathCompactPathEx") {
+            const auto capacity=static_cast<unsigned>(c.arg(2));
+            if (!p || !capacity) return fail(87);
+            write(p,shell_paths::compact(encode(input(c.arg(1))),capacity-1));
+            return 1;
+        }
+        String path;
+        if (op=="PathCombine") {
+            if (!p || (!c.arg(1) && !c.arg(2))) return fail(87);
+            path=shell_paths::combine(c.arg(1) ? input(c.arg(1)) : String{},
+                                      c.arg(2) ? input(c.arg(2)) : String{});
+        } else if (op=="PathCanonicalize") {
+            if (!p) return fail(87);
+            path=shell_paths::canonical(input(c.arg(1)));
+        } else {
+            if (p) path=input(p);
+            if (op=="PathIsRelative") return !shell_paths::drive(path) && !path.starts_with(u'\\');
+            if (op=="PathIsNetworkPath") return path.starts_with(u"\\\\");
+            if (op=="PathGetDriveNumber")
+                return shell_paths::drive(path) ? (path[0]|32)-u'a' : 0xffffffffu;
+            if (!p) return fail(87);
+            if (op=="PathFileExists" || op=="PathIsDirectory") {
+                const auto info=files.info(path);
+                return op=="PathFileExists" ? 1u : info.attributes&0x10u;
+            }
+            if (op=="PathFindFileName" || op=="PathFindExtension") {
+                const auto at=op=="PathFindFileName" ? shell_paths::file_name(path) : shell_paths::extension(path);
+                if constexpr (wide) return p+at*sizeof(Char);
+                else return p+utf8(View(path).substr(0,at)).size();
+            }
+            if (op=="PathRemoveExtension") path.resize(shell_paths::extension(path));
+            else if (op=="PathStripPath") path.erase(0,shell_paths::file_name(path));
+            else if (op=="PathRemoveFileSpec") {
+                const auto root=shell_paths::root_length(path);
+                if (path.size()<=root) return 0;
+                const auto at=path.find_last_of(u'\\');
+                path.resize(at==path.npos ? root : std::max(at,root));
+            } else if (op=="PathAppend") {
+                auto tail=input(c.arg(1));
+                if (!tail.starts_with(u"\\\\")) tail.erase(0,tail.find_first_not_of(u'\\'));
+                if (path.starts_with(u".\\")) path.erase(0,1);
+                path=shell_paths::combine(path,tail);
+            } else return fail(87);
+        }
+        const auto result=encode(path);
+        if (result.size()>=max_path) return fail(206);
+        write(p,result);
+        return op=="PathCombine" ? p : 1;
+    } catch (const FileError& e) { return fail(e.code); }
+    catch (const MemoryFault&) { return fail(998); }
+    catch (const std::bad_alloc&) { return fail(match_ex || url ? 14 : 8); }
 }
 } // namespace
 
@@ -161,12 +262,18 @@ bool Runtime::shell_supports(std::string_view name) {
         "SHGetFileInfoW","SHGetFileInfoA","SHGetStockIconInfo",
         "AssocQueryStringW","AssocQueryStringA",
         "ColorRGBToHLS","ColorHLSToRGB","ColorAdjustLuma",
-        "PathRemoveFileSpecW","PathCombineW","PathAppendW","PathIsRelativeW","PathCanonicalizeW",
-        "PathFindExtensionW","PathFindFileNameW","PathRemoveExtensionW","PathGetDriveNumberW",
-        "PathStripPathW","PathIsNetworkPathW","PathFileExistsW","PathIsDirectoryW",
+        "PathRemoveFileSpecW","PathRemoveFileSpecA","PathCombineW","PathCombineA",
+        "PathAppendW","PathAppendA","PathIsRelativeW","PathIsRelativeA",
+        "PathCanonicalizeW","PathCanonicalizeA","PathFindExtensionW","PathFindExtensionA",
+        "PathFindFileNameW","PathFindFileNameA","PathRemoveExtensionW","PathRemoveExtensionA",
+        "PathGetDriveNumberW","PathGetDriveNumberA","PathStripPathW","PathStripPathA",
+        "PathIsNetworkPathW","PathIsNetworkPathA","PathFileExistsW","PathFileExistsA",
+        "PathIsDirectoryW","PathIsDirectoryA","PathMatchSpecW","PathMatchSpecA",
+        "PathMatchSpecExW","PathMatchSpecExA","PathCompactPathExW","PathCompactPathExA",
+        "PathCreateFromUrlW","PathCreateFromUrlA",
         "SHGetSpecialFolderLocation","SHGetSpecialFolderPathW","SHGetSpecialFolderPathA",
         "SHGetPathFromIDListW","SHGetPathFromIDListA",
-        "SHGetFolderPathW","SHGetFolderPathA","CommandLineToArgvW","GetWindowsDirectoryW",
+        "SHGetFolderPathW","SHGetFolderPathA","SHGetKnownFolderPath","CommandLineToArgvW","GetWindowsDirectoryW",
         "GetSystemWindowsDirectoryW","GetSystemDirectoryW","GetLongPathNameW","GetShortPathNameW",
         "GetWindowsDirectoryA","GetSystemWindowsDirectoryA","GetSystemDirectoryA","GetLongPathNameA","GetShortPathNameA"
     };
@@ -185,7 +292,7 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
             if (stock) return shell_icons::stock_info(c,gui_);
             std::optional<unsigned> id;
             if ((c.arg(4)&shell_icons::pidl) && !(c.arg(4)&shell_icons::assume)) id=folder_id(memory_,p);
-            auto path=id ? known_folder(*id) : String{};
+            auto path=id ? shell_folders::legacy(*id) : String{};
             if (name.ends_with('W'))
                 return shell_icons::file_info<char16_t>(c,gui_,files_,registry_,id,std::move(path));
             return shell_icons::file_info<char>(c,gui_,files_,registry_,id,std::move(path));
@@ -203,8 +310,8 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
             auto key=input(c.arg(2));
             if (key.empty()) return invalid_arg;
             if (flags&0x4000) key.resize(std::min(key.size(),key.find(u':')));
-            if (flags&0x2000) key.erase(0,extension(key));
-            if (flags&2) key=u"Applications\\"+key.substr(file_name(key));
+            if (flags&0x2000) key.erase(0,shell_paths::extension(key));
+            if (flags&2) key=u"Applications\\"+key.substr(shell_paths::file_name(key));
             auto get=[&](View path, View value=u"") {
                 return registry_.class_string(path,value,user).value_or(String{});
             };
@@ -286,6 +393,11 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         memory_.write<unsigned>(c.arg(1),args.size());
         return array;
     }
+    if (name=="SHGetKnownFolderPath") {
+        try { return known_folder_path(c,files_,platform_,vm_,com_); }
+        catch (const MemoryFault&) { return 0x80004003u; }
+        catch (const std::bad_alloc&) { return 0x8007000eu; }
+    }
     if (name=="SHGetSpecialFolderLocation") {
         const auto output=c.arg(2);
         if (!output) return invalid_arg;
@@ -293,13 +405,10 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         const auto flags=static_cast<unsigned>(c.arg(1));
         const auto id=static_cast<std::uint16_t>(flags&0xff);
         if (!virtual_folder(id)) {
-            if (auto result=ensure_folder(files_,known_folder(id),flags)) return result;
+            if (auto result=ensure_folder(files_,shell_folders::legacy(id),flags)) return result;
         }
-        auto item=vm_.allocate(sizeof(FolderId));
-        if (!item) return 0x8007000eu;
-        memory_.write(item,FolderId{.id=id});
-        memory_.write(output,item);
-        return 0;
+        const FolderId item{.id=id};
+        return publish_item(memory_,com_,output,&item,sizeof(item));
     }
     if (name.starts_with("SHGetPathFromIDList") || name.starts_with("SHGetSpecialFolderPath") ||
         name.starts_with("SHGetFolderPath")) {
@@ -317,7 +426,15 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
             id=static_cast<unsigned>(c.arg(hresult ? 1 : 2));
             if (!hresult && c.arg(3)) id|=0x8000;
         }
-        const auto path=known_folder(id);
+        String profile;
+        if (hresult && c.arg(2)) {
+            if (auto result=user_profile(c,platform_,vm_,c.arg(2),profile)) {
+                if (name.back()=='W') memory_.write<std::uint16_t>(dest,0);
+                else memory_.write<std::uint8_t>(dest,0);
+                return result;
+            }
+        }
+        const auto path=profile.empty() ? shell_folders::legacy(id) : shell_folders::legacy(id,profile);
         const auto error=from_id ? 0u : ensure_folder(files_,path,id);
         if (error || path.size()>=max_path) {
             if (name.back()=='W') memory_.write<std::uint16_t>(dest,0);
@@ -336,7 +453,7 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         const bool expand=name.starts_with("GetLongPathName") || name.starts_with("GetShortPathName");
         const bool wide=name.ends_with('W');
         auto text=expand ? (wide ? c.wide(p) : utf16(c.narrow(p))) :
-            known_folder(name.starts_with("GetSystemDirectory") ? 0x25 : 0x24);
+            shell_folders::legacy(name.starts_with("GetSystemDirectory") ? 0x25 : 0x24);
         if (expand) {
             try { files_.info(text); }
             catch (const FileError& e) { c.error(e.code); return 0; }
@@ -350,40 +467,8 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         else memory_.write(out,bytes.c_str(),count+1);
         return count;
     }
-    auto path = p && name!="PathCombineW" && name!="PathCanonicalizeW" ? c.wide(p) : String{};
-    if (name=="PathIsRelativeW") return relative(path);
-    if (name=="PathIsNetworkPathW") return path.starts_with(u"\\\\");
-    if (name=="PathGetDriveNumberW") return drive(path) ? (path[0]|32)-u'a' : 0xffffffffu;
-    if (name=="PathFileExistsW" || name=="PathIsDirectoryW") {
-        try {
-            auto info=files_.info(path);
-            return name=="PathFileExistsW" || (info.attributes&0x10);
-        } catch (const FileError&) { return 0; }
-    }
-    if (name=="PathFindFileNameW") return p + 2*file_name(path);
-    if (name=="PathFindExtensionW") return p + 2*extension(path);
-    if (name=="PathRemoveExtensionW") path.resize(extension(path));
-    else if (name=="PathStripPathW") path.erase(0,file_name(path));
-    else if (name=="PathRemoveFileSpecW") {
-        const auto root=drive(path) ? (path.size()>=3 && path[2]==u'\\' ? 3u : 2u) :
-                         path.starts_with(u'\\') ? 1u : 0u;
-        auto at=path.find_last_of(u'\\');
-        if (path.size()<=root) return 0;
-        path.resize(at==path.npos ? root : std::max<std::size_t>(at,root));
-    } else if (name=="PathAppendW") {
-        auto tail=c.wide(c.arg(1));
-        if (!tail.starts_with(u"\\\\")) {
-            auto at=tail.find_first_not_of(u'\\');
-            tail.erase(0,at);
-        }
-        path=combine(path,tail);
-    } else if (name=="PathCombineW") {
-        if (!c.arg(1) && !c.arg(2)) return 0;
-        path=combine(c.arg(1) ? c.wide(c.arg(1)) : String{}, c.arg(2) ? c.wide(c.arg(2)) : String{});
-    } else if (name=="PathCanonicalizeW") path=canonical(c.wide(c.arg(1)));
-    if (!p || path.size()>=max_path) { c.error(206); return 0; }
-    write(p,path);
-    return name=="PathCombineW" ? p : 1;
+    const auto op=name.substr(0,name.size()-1);
+    return name.ends_with('W') ? path_api<char16_t>(op,c,files_) : path_api<char>(op,c,files_);
 }
 
 } // namespace transmute::win64
