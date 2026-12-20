@@ -13,6 +13,13 @@ struct AssemblyImage {
     PeDirectory cli{};
 };
 
+// UTF-16 paths and Win32 error codes stay inside the guest file namespace.
+enum class FileAction { Read, Write, Append, Delete, Exists };
+struct FileReply {
+    std::uint32_t error{};
+    std::vector<std::uint8_t> data;
+};
+
 // The CLI interpreter never holds host library or function pointers for
 // guest imports. Runtime lookup and the Win64 call boundary remain shared
 // with native PE modules.
@@ -21,6 +28,7 @@ struct Host {
     std::function<Va(std::string_view dll, std::string_view symbol, std::span<const Va>)> invoke;
     std::function<void(Va)> progress{}; // cumulative IL count for cancellation and shared budgets
     std::function<std::optional<AssemblyImage>(std::string_view simple_name)> assembly{};
+    std::function<FileReply(FileAction, std::u16string_view, std::span<const std::uint8_t>)> file{};
 };
 
 struct Result {

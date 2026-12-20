@@ -1,0 +1,53 @@
+#pragma once
+
+#include "win64/managed/managed.hpp"
+#include "win64/runtime/files.hpp"
+
+namespace transmute::win64 {
+
+// The same guest file objects back Win32 HANDLEs and System.IO. Keep the
+// input length bound aligned with the managed heap budget. No host paths,
+// native file descriptors or pinned GC objects escape into the IL engine.
+inline managed::FileReply managed_file(Files& files, managed::FileAction action,
+                                       std::u16string_view name, std::span<const std::uint8_t> data) {
+    using Action = managed::FileAction;
+    constexpr Va max_input = 64ull << 20;
+    constexpr unsigned share_read = 1, create_always = 2, existing = 3, open_always = 4;
+    try {
+        if (name.empty() || name.find(u'\0') != name.npos) return {123,{}};
+        if (name.size() >= 32768) return {206,{}};
+        const auto path = files.absolute(name);
+        if (action == Action::Exists)
+            return {(files.info(path).attributes & 0x10) ? 5u : 0u,{}};
+        if (action == Action::Delete) {
+            files.remove(path);
+            return {};
+        }
+        if (action == Action::Read) {
+            const auto file = files.open(path,0x80000000u,share_read,existing);
+            const auto size = file->size();
+            if (size > max_input) return {223,{}}; // ERROR_FILE_TOO_LARGE
+            managed::FileReply reply;
+            reply.data.resize(size);
+            for (std::size_t done = 0; done < size;) {
+                const auto count = file->read(reply.data.data()+done,size-done);
+                if (!count) return {38,{}}; // truncated after the size query
+                done += count;
+            }
+            return reply;
+        }
+        if (action != Action::Write && action != Action::Append) return {87,{}};
+        // FILE_APPEND_DATA on its own selects atomic O_APPEND positioning.
+        const bool append = action == Action::Append;
+        const auto file = files.open(path,append ? 4u : 0x40000000u,share_read,
+                                     append ? open_always : create_always);
+        if (!data.empty() && file->write(data.data(),data.size()) != data.size()) return {112,{}};
+        return {};
+    } catch (const FileError& error) {
+        return {error.code,{}};
+    } catch (const std::bad_alloc&) {
+        return {8,{}};
+    }
+}
+
+} // namespace transmute::win64

@@ -1,5 +1,5 @@
 #include "win64/runtime/runtime.hpp"
-#include "win64/managed/managed.hpp"
+#include "win64/runtime/managed_io.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -102,6 +102,9 @@ Va Runtime::run_managed(GuestThread& t) {
             bytes.remove_prefix(n);
         }
     };
+    auto file = [&](managed::FileAction action, std::u16string_view name, std::span<const std::uint8_t> data) {
+        return managed_file(files_,action,name,data);
+    };
     auto invoke = [&](std::string_view dll, std::string_view symbol, std::span<const Va> args) {
         // Use the ordinary PE dependency graph and service tokens. A managed
         // module name or symbol can never select a Darwin library or pointer.
@@ -127,7 +130,7 @@ Va Runtime::run_managed(GuestThread& t) {
         progress(0);
         const auto budget = limit - t.engine.counters().instructions();
         auto result = managed::execute(memory_,image_base_,image.size(),cli,arguments,budget,
-                                      {write,invoke,progress,assembly});
+                                      {write,invoke,progress,assembly,file});
         progress(result.instructions);
         stats_.managed_methods = result.methods;
         stats_.managed_native_calls = result.native_calls;
