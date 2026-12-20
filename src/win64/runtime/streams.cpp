@@ -3,17 +3,21 @@
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/format.hpp"
+#include "win64/host/darwin/decimal.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/abi/call.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
+#include <climits>
 #include <condition_variable>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -271,7 +275,12 @@ struct Stream {
     enum Activity { Idle, Reading, Writing } active{Idle};
     bool text{}, eof{}, failure{}, no_inherit{}, append{}, can_push{};
     bool readable{}, writable{};
-    int pushed{-1}, ahead{-1};
+    int pushed{-1};
+    // Keep an unmatched character in the FILE, even on a pipe. Four raw
+    // bytes suffice for a UTF-8 scalar, a UTF-16 word or a translated CRLF.
+    std::array<unsigned char,4> ahead{};
+    unsigned queued{};
+    char16_t wide_tail{};
 
     bool stream_read{true}, stream_write{true}, started{}, own_buffer{};
     Va buffer{};
@@ -280,7 +289,8 @@ struct Stream {
 
     void reset() {
         eof = can_push = false;
-        pushed = ahead = -1;
+        pushed = -1;
+        queued = wide_tail = 0;
     }
 
     // FILE positions count physical bytes, including text-mode CRLFs. A
@@ -288,7 +298,7 @@ struct Stream {
     Va position() const {
         const auto pending = used-consumed;
         const auto base = append && pending && !reading ? file->size() : file->seek(0,1);
-        const auto unread = (reading ? pending : 0) + (pushed >= 0);
+        const auto unread = (reading ? pending : 0) + queued + (pushed >= 0);
         if (base < unread) throw FileError(131,"negative stream position");
         if (!reading && pending > INT64_MAX-base) throw FileError(87,"stream position overflow");
         return base-unread+(reading ? 0 : pending);
@@ -318,11 +328,12 @@ struct Stream {
     }
 
     void flush() {
-        if (reading) {
+        if (reading || (queued && !used)) {
             // Position a seekable descriptor at the first unread byte.
-            if (used != consumed) {
+            if (used != consumed || queued) {
                 if (!file) return;
-                file->seek(-static_cast<std::int64_t>(used-consumed),1);
+                file->seek(-static_cast<std::int64_t>(used-consumed+queued),1);
+                queued = 0;
             }
         } else if (used) {
             std::array<char,buffer_size> bytes;
@@ -344,7 +355,10 @@ struct Stream {
     std::size_t read(void* bytes, std::size_t size, bool raw = false) {
         if (!readable) throw FileError(6,"stream not readable");
         if (raw || !capacity) return input(bytes,size);
-        if (!reading) { flush(); reading = true; }
+        if (!reading) {
+            if (used) flush();
+            reading = true;
+        }
         if (used == consumed) {
             std::array<char,buffer_size> block;
             const auto amount = input(block.data(),std::min(block.size(),capacity));
@@ -358,41 +372,57 @@ struct Stream {
         return count;
     }
 
-    int get(bool raw = false) {
+    int peek_byte(unsigned index, bool raw = false) {
+        if (pushed != -1) {
+            if (!index) return pushed;
+            --index;
+        }
+        if (index >= ahead.size()) throw FileError(87,"excessive stream lookahead");
+        while (queued <= index) {
+            if (!read(&ahead[queued],1,raw)) return -1;
+            ++queued;
+        }
+        return ahead[index];
+    }
+
+    void consume_bytes(unsigned count) {
+        queued -= count;
+        if (queued) std::memmove(ahead.data(),ahead.data()+count,queued);
+    }
+
+    int peek(bool raw = false) {
         if (eof) return -1;
-        if (pushed != -1) return std::exchange(pushed,-1);
-        unsigned char ch;
-        bool available = true;
-        if (ahead != -1) ch = static_cast<unsigned char>(std::exchange(ahead,-1));
-        else available = read(&ch,1,raw) != 0;
-        if (!available || (text && ch == 0x1a)) {
+        if (pushed != -1) return pushed;
+        const int ch = peek_byte(0,raw);
+        if (ch < 0 || (text && ch == 0x1a)) {
+            if (ch >= 0) consume_bytes(1);
             eof = true;
             return -1;
         }
+        if (text && ch == '\r' && peek_byte(1,raw) == '\n') return '\n';
+        return ch;
+    }
+
+    int get(bool raw = false) {
+        const auto ch = peek(raw);
+        if (ch < 0) return -1;
         can_push = true;
-        if (text && ch == '\r') {
-            unsigned char next;
-            if (read(&next,1,raw)) {
-                if (next == '\n') return '\n';
-                if (!raw && capacity) --consumed;
-                else if (file) file->seek(-1,1);
-                else ahead = next;
-            }
+        wide_tail = 0;
+        if (pushed != -1) return std::exchange(pushed,-1);
+        consume_bytes(text && ch == '\n' && ahead[0] == '\r' ? 2 : 1);
+        // Keep a raw or unbuffered disk descriptor at the byte after a
+        // standalone CR, including when a caller mixes fgetc and _tell.
+        if (text && ch == '\r' && queued && file && (raw || !capacity)) {
+            file->seek(-static_cast<std::int64_t>(queued),1);
+            queued = 0;
         }
         return ch;
     }
-    int peek() {
-        if (pushed != -1) return pushed;
-        if (!file) throw FileError(87,"scanning nonseekable stream");
-        flush();
-        const auto pos = file->seek(0,1);
-        const int ch = get(true);
-        if (ch >= 0) file->seek(pos,0);
-        return ch;
-    }
+
     void write(std::string_view bytes, bool raw = false) {
         if (!writable) throw FileError(6,"stream not writable");
         can_push = false;
+        if (!raw && queued && file) flush();
         std::string converted;
         if (text) {
             converted.reserve(bytes.size());
@@ -436,7 +466,7 @@ struct Stream {
             if (eof) break;
             std::size_t n = 0;
             if (!text) {
-                if (pushed != -1) bytes[n++] = static_cast<char>(std::exchange(pushed,-1));
+                while (n < part && (pushed != -1 || queued)) bytes[n++] = static_cast<char>(get(raw));
                 if (n < part) {
                     const auto received = read(bytes.data()+n,part-n,raw);
                     if (!received) eof = true;
@@ -458,71 +488,9 @@ struct Stream {
         }
         return done / width;
     }
-
-    Va scan(Call& c) {
-        const auto format = c.narrow(c.arg(1));
-        auto space = [](int ch) { return ch == ' ' || (ch >= '\t' && ch <= '\r'); };
-        auto skip = [&] { while (space(peek())) get(); };
-        unsigned assigned = 0;
-        for (std::size_t i = 0; i < format.size(); ++i) {
-            if (space(format[i])) { skip(); continue; }
-            if (format[i] != '%' || format.at(++i) == '%') {
-                if (peek() != format[i]) break;
-                get();
-                continue;
-            }
-            const bool suppress = format.at(i) == '*';
-            if (suppress) ++i;
-            std::size_t width = 0;
-            while (format.at(i) >= '0' && format[i] <= '9') {
-                width = width*10 + format[i++] - '0';
-                if (width > max_field) throw FileError(87, "excessive scanf width");
-            }
-            const bool long_type = format.at(i) == 'l';
-            if (long_type) ++i;
-            const bool large = long_type && format.at(i) == 'l';
-            if (large) ++i;
-            const auto kind = format.at(i);
-            if (!width) width = kind == 'c' ? 1 : max_field;
-            if (kind != 'c') skip();
-            const auto pos = file->seek(0, 1);
-            std::string token;
-            while (token.size() < width) {
-                const auto ch = peek();
-                if (ch < 0 || (kind != 'c' && space(ch))) break;
-                token.push_back(static_cast<char>(get()));
-            }
-            if (token.empty() || (kind == 'c' && token.size() < width)) break;
-            const auto output = suppress ? 0 : c.arg(assigned+2);
-            if (kind == 's' || kind == 'c') {
-                if (!suppress) c.memory.write(output, token.c_str(), token.size() + (kind == 's'));
-            } else {
-                char* end = nullptr;
-                if (std::string_view("diuxo").find(kind) != std::string_view::npos) {
-                    const int base = kind == 'i' ? 0 : kind == 'x' ? 16 : kind == 'o' ? 8 : 10;
-                    const auto value = std::strtoull(token.c_str(), &end, base);
-                    if (end != token.data() && !suppress) {
-                        if (large) c.memory.write<std::uint64_t>(output, value);
-                        else c.memory.write<std::uint32_t>(output, value);
-                    }
-                } else if (kind == 'f' || kind == 'e' || kind == 'g') {
-                    const double value = std::strtod(token.c_str(), &end);
-                    if (end != token.data() && !suppress) {
-                        if (long_type) c.memory.write(output, value);
-                        else c.memory.write<float>(output, static_cast<float>(value));
-                    }
-                } else throw FileError(87, "unsupported scanf conversion");
-                const auto used = static_cast<std::size_t>(end - token.data());
-                // Numeric fields cannot contain CRLF. Unread suffix bytes
-                // retain their exact file position for the next conversion.
-                if (used != token.size()) { file->seek(pos + used, 0); eof = false; }
-                if (!used) break;
-            }
-            if (!suppress) ++assigned;
-        }
-        return !assigned && eof ? failed : assigned;
-    }
 };
+
+#include "scan_input.inc"
 
 } // namespace
 
@@ -670,7 +638,7 @@ struct Streams::Impl {
     }
 
     void release(int fd, Stream& stream) {
-        if (stream.capacity) stream.flush();
+        if (stream.capacity || stream.queued) stream.flush();
         if (stream.token) {
             if (stream.file) file_api->close_file(stream.token,*stream.file);
             else bridge.call("CloseHandle",{stream.token});
@@ -901,7 +869,7 @@ struct Streams::Impl {
         if (name == "setvbuf") { stream.configure(c); return 0; }
         if (name == "fflush") { stream.flush(); return 0; }
         const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" ||
-                             name == "ungetc" || name == "fscanf";
+                             name == "ungetc";
         const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
                              stream_print(name);
         if ((reading && !stream.stream_read) || (writing && !stream.stream_write))
@@ -984,10 +952,6 @@ struct Streams::Impl {
             if (!i && cap > 1) return 0;
             c.memory.write<char>(c.arg(0)+i,0);
             return c.arg(0);
-        }
-        if (name == "fscanf") {
-            if (!stream.file) throw FileError(87,"unsupported non-disk scan");
-            return stream.scan(c);
         }
         if (supports_common_stream_format(name)) {
             const auto result = format_common_stream(c,name,stream.text);
@@ -1115,18 +1079,25 @@ struct Streams::Impl {
         }
         if ((name == "fgetpos" || name == "fsetpos") && (!c.arg(0) || !c.arg(1)))
             throw FileError(87,"null CRT position argument");
+        const auto* scan = scan_entry(name);
+        if (scan && scan->buffer()) {
+            const auto cell = error_cell(teb);
+            lock.unlock();
+            return scan_input(c,*scan,nullptr,cell);
+        }
         int fd{};
-        // __stdio_common_v[f/fw]printf takes (options, FILE*, format,
-        // locale, va_list). Its leading '_' does not designate a raw fd.
-        const bool common = supports_common_stream_format(name);
+        // Common UCRT stream calls take (options, FILE*, format, locale,
+        // va_list). Their leading '_' does not designate a raw fd.
+        const bool common = supports_common_stream_format(name) || (scan && scan->common());
         if (stdout_print(name)) fd = 1;
-        else if (!common && name.front() == '_' && name != "_fseeki64" && name != "_ftelli64")
+        else if (scan && scan->source == ScanSource::standard) fd = 0;
+        else if (!common && !scan && name.front() == '_' && name != "_fseeki64" && name != "_ftelli64")
             fd = static_cast<int>(c.arg(0));
         else {
             const unsigned index = name == "fread" || name == "fwrite" ? 3 : name == "fgets" ? 2 :
                 common || name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc" ? 1 : 0;
             const auto pointer = c.arg(index);
-            if (common && !pointer) throw FileError(87,"null CRT output stream");
+            if ((common || scan) && !pointer) throw FileError(87,"null CRT stream");
             if (name == "fflush" && !pointer) { flush_all(lock); return 0; }
             const auto found = handles.find(pointer);
             if (found != handles.end()) fd = found->second;
@@ -1144,12 +1115,18 @@ struct Streams::Impl {
             update_descriptor(c.memory,fd);
             return 0;
         }
-        const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || name == "fscanf";
+        const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || scan;
         const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
                              name == "fflush" || stream_print(name);
         try {
             if (reading || writing || name == "_read" || name == "_write") {
+                const auto cell = scan ? error_cell(teb) : 0;
                 ActiveIO operation(lock,idle,stream,writing || name == "_write");
+                if (scan) {
+                    if (!stream.stream_read || !stream.readable) throw FileError(6,"stream not readable");
+                    stream.started = true;
+                    return scan_input(c,*scan,&stream,cell);
+                }
                 return operate(name,c,fd,stream);
             }
             return operate(name,c,fd,stream);
@@ -1218,9 +1195,9 @@ bool Streams::supports(std::string_view name) {
         "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf", "printf", "puts", "vprintf", "vfprintf",
         "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
         "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
-        "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "fscanf", "rename", "remove"};
+        "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "rename", "remove"};
     return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
-           supports_buffer_format(name) || supports_common_stream_format(name);
+           supports_buffer_format(name) || supports_common_stream_format(name) || scan_entry(name);
 }
 
 std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {

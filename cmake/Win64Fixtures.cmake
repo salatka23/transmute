@@ -522,6 +522,17 @@ foreach(crt msvcrt ucrtbase)
         "${runtime_tests}/stream_paths.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/stream_paths_${crt}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(win64_m4_stream_paths_${crt} PROPERTIES TIMEOUT 65)
+    set(scan_flags)
+    if(crt STREQUAL "ucrtbase")
+        set(scan_flags -DSCAN_UCRT=1)
+    endif()
+    win64_import_library(scan_input_${crt} "${runtime_tests}")
+    win64_fixture(scan_input_${crt} SOURCE "${runtime_tests}/scan_input.c"
+        LIBS "${kernel_lib}" "${guest_dir}/scan_input_${crt}.lib" FLAGS ${scan_flags})
+    add_test(NAME win64_m4_scan_input_${crt} COMMAND "${Python3_EXECUTABLE}" -B
+        "${runtime_tests}/scan_input.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/scan_input_${crt}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(win64_m4_scan_input_${crt} PROPERTIES TIMEOUT 65)
 endforeach()
 win64_fixture(once SOURCE "${runtime_tests}/once.c" LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(init_once once)
