@@ -38,13 +38,14 @@ struct Launch {
     Va limit = 100'000'000;
     std::filesystem::path image, prefix;
     std::vector<Va> entry_args;
+    std::vector<GuiCommand> events;
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
     bool trace{}, cache{};
 };
 
 struct ProcessStats {
-    Va workers{}, worker_services{}, worker_callbacks{}, cache_rejected{};
+    Va workers{}, worker_services{}, worker_callbacks{}, cache_rejected{}, events{};
     Va dll_attaches{}, dll_detaches{}, relocations{}, tls_callbacks{}, exceptions{};
 };
 
@@ -56,6 +57,7 @@ public:
     const GuestThread& main_thread() const { return main_; }
     GraphicsStats graphics_statistics() const { return graphics_.statistics(); }
     GuiStats gui_statistics() const { return gui_.statistics(); }
+    std::size_t pending_events() const { return gui_.pending_script(); }
     const ProcessStats& statistics() const { return stats_; }
 
 private:

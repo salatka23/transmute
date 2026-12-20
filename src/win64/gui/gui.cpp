@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -294,6 +295,16 @@ struct Gui::Impl {
     std::mutex queue_mutex;
     std::condition_variable queue_changed;
     std::deque<Message> queue;
+    std::deque<GuiCommand> commands;
+    std::optional<Message> staged;
+    // Creation runs synchronous guest code, including nested message pumps.
+    // Wait until the entire tree and any dialog controls have initialized.
+    unsigned constructing{};
+    struct Constructing {
+        unsigned& depth;
+        explicit Constructing(unsigned& value) : depth(value) { ++depth; }
+        ~Constructing() { --depth; }
+    };
     bool have_app{};
 
     explicit Impl(ResourceApi* api)
@@ -904,6 +915,7 @@ struct Gui::Impl {
     }
 
     Va task_dialog(Call& c) {
+        Constructing building(constructing);
         Scratch page(c.memory);
         dialogs::Task task;
         try {
@@ -951,6 +963,7 @@ struct Gui::Impl {
     }
 
     Va dialog_box(std::string_view name, Call& c) {
+        Constructing building(constructing);
         bool modal = name.starts_with("DialogBox");
         Va failure = modal ? Va(-1) : 0;
         auto module = c.arg(0), source = c.arg(1), owner = c.arg(2), proc = c.arg(3);
@@ -1373,6 +1386,7 @@ struct Gui::Impl {
     }
 
     Va create_window(Call& c, CreateInfo info) {
+        Constructing building(constructing);
         const auto* cls = find_class(c, info.klass, info.instance);
         Class builtin{};
         if (!cls) {
@@ -1505,6 +1519,47 @@ struct Gui::Impl {
         return 1;
     }
 
+    bool scripted_message(Call& c, bool remove) {
+        if (constructing || commands.empty()) return false;
+        const auto& item = commands.front();
+        auto eligible = [&](const Hwnd& win) {
+            return win && !win->destroying && shown(win) && enabled(win) &&
+                   (item.class_name.empty() || folded(win->name) == item.class_name);
+        };
+        // A PM_NOREMOVE observation retains the same target and time unless
+        // the application destroys or hides the target before removal.
+        if (staged && !eligible(window(staged->hwnd))) staged.reset();
+        if (!staged) {
+            Va hwnd{};
+            if (item.target == GuiCommand::Target::Focus) {
+                if (eligible(window(focus))) hwnd = focus;
+            } else if (item.target == GuiCommand::Target::Class) {
+                for (auto id : order) if (eligible(window(id))) { hwnd = id; break; }
+            } else {
+                // Guest handles increase monotonically. Prefer the oldest
+                // visible unowned top-level window over any transient popup.
+                for (const auto& [id, win] : windows) {
+                    if (!win->parent && !(win->style & child_style) && eligible(win)) {
+                        hwnd = id;
+                        break;
+                    }
+                }
+            }
+            if (!hwnd) return false;
+            const Va flags = item.message == 0x101 ? 0xc0000001u :
+                             item.message == 0x100 || item.message == 0x102 ? 1 : 0;
+            staged = Message{hwnd, item.message, 0, item.wparam, flags, now_ms()};
+        }
+        c.memory.write(c.arg(0), *staged);
+        message_time = staged->time;
+        if (remove) {
+            keyboard.consume(staged->id, staged->w);
+            staged.reset();
+            commands.pop_front();
+        }
+        return true;
+    }
+
     Va next(Call& c, bool peek) {
         auto hwnd = c.arg(1);
         Word first = Word(c.arg(2)), last = Word(c.arg(3));
@@ -1583,13 +1638,17 @@ struct Gui::Impl {
                 message_time = event.time;
                 return 1;
             }
+            // Deliver at most one scalar guest message at an idle, unfiltered
+            // pump. A filtered query must never materialize or consume input.
+            if (!hwnd && !first && !last && (!peek || !(Word(c.arg(4)) >> 16)) &&
+                scripted_message(c, !peek || (c.arg(4) & 1))) return 1;
             if (peek) return 0;
             if (have_app) {
                 const auto wait = deadline == Clock::time_point::max() ? ~0u :
                     unsigned(std::chrono::ceil<events::Timers::Millis>(deadline - now).count());
                 stats.appkit_events += offscreen::receive(true, wait);
             } else {
-                if (candidate == timers.pending.end()) return fail(c, 1444, Va(-1));
+                if (candidate == timers.pending.end() && commands.empty()) return fail(c, 1444, Va(-1));
                 std::unique_lock lock(queue_mutex);
                 queue_changed.wait_until(lock, deadline, [&] { return std::ranges::any_of(queue, match); });
             }
@@ -2161,5 +2220,26 @@ std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {
 }
 
 GuiStats Gui::statistics() const { return impl_->stats; }
+
+void Gui::script(std::vector<GuiCommand> commands) {
+    std::deque<GuiCommand> checked;
+    for (auto& item : commands) {
+        using Target = GuiCommand::Target;
+        if ((item.target != Target::Main && item.target != Target::Focus && item.target != Target::Class) ||
+            (item.target == Target::Class && item.class_name.empty()) || item.class_name.size() > 256 ||
+            item.class_name.find(u'\0') != item.class_name.npos)
+            throw std::invalid_argument("invalid guest message target");
+        if (!((item.message == close && !item.wparam) ||
+              ((item.message == 0x100 || item.message == 0x101) && item.wparam <= 0xff) ||
+              ((item.message == 0x102 || item.message == command) && item.wparam <= 0xffff)))
+            throw std::invalid_argument("invalid guest message or parameter");
+        item.class_name = folded(std::move(item.class_name));
+        checked.push_back(std::move(item));
+    }
+    impl_->commands.swap(checked);
+    impl_->staged.reset();
+}
+
+std::size_t Gui::pending_script() const { return impl_->commands.size(); }
 
 } // namespace transmute::win64

@@ -32,6 +32,8 @@ Runtime::Runtime(Launch options)
     options_.image = std::filesystem::absolute(options_.image);
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
+    stats_.events = options_.events.size();
+    gui_.script(std::move(options_.events));
     graphics_.bind([this](std::string_view name) { return register_service("d3d11.dll",name); });
 }
 
@@ -132,6 +134,8 @@ std::uint32_t Runtime::run() {
     }
     main_.cpu = saved;
     if (cache_) cache_->save();
+    if (gui_.pending_script()) throw std::runtime_error(std::to_string(gui_.pending_script()) +
+        " unconsumed event script messages, guest exit " + std::to_string(code));
     return code;
 }
 

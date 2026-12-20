@@ -1,6 +1,7 @@
 #include "win64/runtime/runtime.hpp"
 
 #include <charconv>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <string_view>
@@ -19,6 +20,64 @@ Va number(std::string_view text) {
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, base);
     if (error != std::errc{} || end != text.data() + text.size()) throw std::runtime_error("invalid number");
     return value;
+}
+
+// Event scripts can supply scalar input only. They never name a host
+// application or send a pointer, a file path or a raw message to AppKit.
+std::vector<GuiCommand> events(const std::filesystem::path& path) {
+    constexpr std::size_t max_events = 65536;
+    if (!std::filesystem::is_regular_file(path) || std::filesystem::file_size(path) > (1u << 20))
+        throw std::runtime_error("expected a regular event script of at most 1 MiB");
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open event script");
+    std::vector<GuiCommand> result;
+    std::string line;
+    unsigned row = 0;
+    while (std::getline(input,line)) {
+        ++row;
+        if (line.ends_with('\r')) line.pop_back();
+        if (line.empty() || line.front() == '#') continue;
+        try {
+            std::string_view rest(line);
+            if (rest.find('\0') != rest.npos) throw std::runtime_error("embedded NUL");
+            auto field = [&] {
+                const auto end = rest.find(' ');
+                auto text = rest.substr(0,end);
+                rest.remove_prefix(end == rest.npos ? rest.size() : end+1);
+                return text;
+            };
+            const auto selector = field(), action = field();
+            GuiCommand item{};
+            using Target = GuiCommand::Target;
+            if (selector == "main") item.target = Target::Main;
+            else if (selector == "focus") item.target = Target::Focus;
+            else if (selector.starts_with("class=")) {
+                item.target = Target::Class;
+                item.class_name = utf16(selector.substr(6));
+                if (item.class_name.empty() || item.class_name.size() > 256)
+                    throw std::runtime_error("invalid window class");
+            } else throw std::runtime_error("expected main, focus or class=NAME");
+            auto push = [&](unsigned message, Va value, Va maximum) {
+                if (value > maximum) throw std::runtime_error("message parameter out of range");
+                if (result.size() == max_events) throw std::runtime_error("more than 65536 messages");
+                item.message = message;
+                item.wparam = value;
+                result.push_back(item);
+            };
+            if (action == "text" && !rest.empty()) {
+                for (auto unit : utf16(rest)) push(0x102,unit,0xffff);
+            } else if (action == "char") push(0x102,number(rest),0xffff);
+            else if (action == "command") push(0x111,number(rest),0xffff);
+            else if (action == "keydown") push(0x100,number(rest),0xff);
+            else if (action == "keyup") push(0x101,number(rest),0xff);
+            else if (action == "close" && rest.empty()) push(0x10,0,0);
+            else throw std::runtime_error("invalid action or argument");
+        } catch (const std::exception& e) {
+            throw std::runtime_error("event script line " + std::to_string(row) + " " + e.what());
+        }
+    }
+    if (input.bad() || result.empty()) throw std::runtime_error("unreadable or empty event script");
+    return result;
 }
 
 void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
@@ -45,6 +104,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"metal_draws\":" << gpu.metal_draws << ",\"translated_shaders\":" << gpu.translated_shaders
               << ",\"readback_bytes\":" << gpu.readback_bytes << ",\"live_objects\":" << gpu.live_objects
               << ",\"windows\":" << gui.windows << ",\"paints\":" << gui.paints
+              << ",\"events\":" << process.events << ",\"pending_events\":" << runtime.pending_events()
               << ",\"messages\":" << gui.messages << ",\"appkit_events\":" << gui.appkit_events
               << ",\"cpu\":{\"rip\":" << cpu.rip << ",\"rflags\":" << cpu.rflags
               << ",\"gs_base\":" << cpu.gs_base << ",\"gpr\":[";
@@ -90,6 +150,10 @@ int run(int argc, char** argv) {
             else throw std::runtime_error("--engine expects jit or interp");
         } else if (arg == "--arg") options.entry_args.push_back(number(next()));
         else if (arg == "--limit") options.limit = number(next());
+        else if (arg == "--events") {
+            if (!options.events.empty()) throw std::runtime_error("duplicate event script");
+            options.events = events(next());
+        }
         else if (arg == "--trace") options.trace = true;
         else if (arg == "--cache") options.cache = true;
         else if (arg == "--prefix") options.prefix = next();
@@ -97,7 +161,7 @@ int run(int argc, char** argv) {
         else if (arg == "--cwd") options.cwd = next();
         else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--limit N] [--arg N]... [--trace] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--limit N] [--arg N]... [--trace] [--events FILE] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
         else options.image = arg;
