@@ -381,8 +381,15 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
                 std::memcpy(result + i,&value,sizeof(T));
                 continue;
             }
+            if (nan(bits<T>(result+i))) {
+                // Invalid takes priority over a denormal operand in this
+                // lane, including the third input of 0*infinity + z.
+                raised |= 1;
+                const T indefinite = sign | exponent | quiet;
+                std::memcpy(result+i,&indefinite,sizeof(T));
+                continue;
+            }
             if (!(cpu->mxcsr & 64) && subnormal(dest)) raised |= 2;
-            if (nan(bits<T>(result+i))) raised |= 1; // 0*infinity or opposite infinities
         }
         if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) {
             const bool negative_root = (tag & square_root) && (y & sign);

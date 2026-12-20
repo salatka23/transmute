@@ -557,9 +557,18 @@ Vector fused(Cpu& cpu, const Decoded& d, const Vector& second, const Vector& thi
             continue;
         }
         const bool subtract = op < 8 ? (op & 1) == (i & 1) : op & 2;
-        const auto value = std::fma(op >= 12 ? -fp.input(x) : fp.input(x),fp.input(y),
-                                    subtract ? -fp.input(z) : fp.input(z));
-        out.put<T>(std::isnan(value) ? -std::numeric_limits<T>::quiet_NaN() : fp.output(value),i);
+        // FMA can have a denormal third operand even when infinity
+        // times zero is invalid. Delay DE until the lane is known valid.
+        const T a = fp.input(x,false), b = fp.input(y,false), c = fp.input(z,false);
+        const auto value = std::fma(op >= 12 ? -a : a,b,subtract ? -c : c);
+        if (std::isnan(value)) {
+            fp.signal(1);
+            out.put<T>(-std::numeric_limits<T>::quiet_NaN(),i);
+            continue;
+        }
+        if (std::fpclassify(a) == FP_SUBNORMAL || std::fpclassify(b) == FP_SUBNORMAL ||
+            std::fpclassify(c) == FP_SUBNORMAL) fp.signal(2);
+        out.put<T>(fp.output(value),i);
     }
     fp.finish(cpu,d);
     return out;

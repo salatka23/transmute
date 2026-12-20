@@ -123,6 +123,10 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/win64/x64/binary80_reference.py"
         "$<TARGET_FILE:win64_x87_tests>" 4096)
     set_tests_properties(win64_binary80_reference PROPERTIES TIMEOUT 30)
+    add_test(NAME win64_fma_reference COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/win64/x64/fma_reference.py"
+        "$<TARGET_FILE:win64_neon_fp_tests>" 12000)
+    set_tests_properties(win64_fma_reference PROPERTIES TIMEOUT 45)
     win64_test(oracle_tests x64/oracle_tests.cpp win64_oracle)
     win64_test(decoder_stress x64/decoder_stress.cpp win64_oracle)
     win64_test(pe_tests loader/pe_tests.cpp win64_pe)

@@ -8,7 +8,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
 #include <random>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 
@@ -330,6 +332,32 @@ void fused(Pair& p) {
             check(value == expected[order][index] && cpu.mxcsr == 0x1f80, "packed fused sign/order");
         }
     }
+}
+
+// Intel SDM Vol. 1, §4.9.2 and Table 14-17. An invalid product or
+// invalid infinity sum takes priority over a denormal in the same lane.
+// Other lanes still report their own pre-computation exceptions.
+void fused_priority(Pair& p) {
+    constexpr Va infinity = 0x7ff0000000000000, neg = Va{1} << 63;
+    const Bytes scalar{0xc4,0xe2,0xf1,0xa9,0xc2}; // 213: (xmm1 * xmm0) + xmm2
+    p.install(scalar);
+    for (auto v : {std::array<Va,3>{infinity,0,1},std::array<Va,3>{1,infinity,neg | infinity},
+                   std::array<Va,3>{neg | infinity,neg | 1,neg | infinity}}) {
+        Cpu cpu;
+        cpu.mxcsr = 0x1e80; // unmask DE only
+        for (unsigned i = 0; i < 3; ++i) put(cpu,i,v[i]);
+        p.compare(cpu,scalar);
+        check(get<Va>(cpu,0) == 0xfff8000000000000 && cpu.mxcsr == 0x1e81,
+              "FMA invalid did not suppress same-lane denormal");
+    }
+    const Bytes packed{0xc4,0xe2,0xf1,0xa8,0xc2};
+    p.install(packed);
+    Cpu cpu;
+    put(cpu,0,std::array<Va,2>{infinity,0});
+    put(cpu,2,std::array<Va,2>{1,1});
+    p.compare(cpu,packed);
+    check(get<Va>(cpu,0) == 0xfff8000000000000 && cpu.mxcsr == 0x1f83,
+          "invalid FMA suppressed a different lane's denormal");
 }
 
 void packed_conversion(Pair& p) {
@@ -875,10 +903,53 @@ void randomized(Pair& p) {
         std::chrono::duration<double,std::milli>(elapsed).count());
 }
 
+// A single selected lane per vector keeps the independent reference's
+// expected exception bits independent of other SIMD lanes.
+int fma_reference(Pair& pair) {
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+    for (unsigned slot = 0; slot < 120; ++slot) {
+        const auto vex = 0x71 | ((slot/20 & 1) << 7) | ((slot/10 & 1) << 2);
+        const auto op = 0x96 + 16*(slot/40) + slot%10;
+        const std::uint8_t bytes[]{0xc4,0xe2,std::uint8_t(vex),std::uint8_t(op),0xc2};
+        pair.memory.write(code+16*slot,bytes,sizeof(bytes));
+    }
+    unsigned slot, lane, mxcsr;
+    Va input[3], count = 0;
+    while (std::cin >> slot >> lane >> mxcsr >> input[0] >> input[1] >> input[2]) {
+        const auto size = slot/20 & 1 ? 8u : 4u;
+        const auto length = slot/10 & 1 ? 32u : 16u;
+        check(slot < 120 && lane < length/size && (mxcsr & 0x1f80) == 0x1f80 && mxcsr <= 0xffff,
+              "invalid FMA oracle input");
+        Cpu a;
+        a.rip = code+16*slot;
+        a.mxcsr = mxcsr;
+        const auto address = [&](unsigned reg) {
+            return (lane*size < 16 ? a.xmm[reg] : a.ymm_hi[reg]) + (lane*size % 16);
+        };
+        for (unsigned i = 0; i < 3; ++i) std::memcpy(address(i),input+i,size);
+        Cpu b = a;
+        pair.interp.step(a,1);
+        pair.jit.step(b,1);
+        check(a.rip == code+16*slot+5 && b.rip == a.rip && a.mxcsr == b.mxcsr &&
+              !std::memcmp(a.xmm,b.xmm,sizeof(a.xmm)) && !std::memcmp(a.ymm_hi,b.ymm_hi,sizeof(a.ymm_hi)),
+              "FMA interpreter/JIT mismatch");
+        Va result = 0;
+        std::memcpy(&result,address(0),size);
+        std::cout << result << ' ' << a.mxcsr << '\n';
+        ++count;
+    }
+    check(count && pair.jit.counters().jit_instructions == count && !pair.jit.counters().fallback,
+          "FMA reference lacked MAP_JIT coverage");
+    return 0;
+}
+
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     Pair pair;
+    if (argc == 2 && std::string_view(argv[1]) == "--fma") return fma_reference(pair);
+    check(argc == 1,"unknown FP test option");
     std::fesetround(FE_DOWNWARD);
     std::feraiseexcept(FE_OVERFLOW);
     known(pair);
@@ -886,6 +957,7 @@ int main() try {
     precision(pair);
     selection(pair);
     fused(pair);
+    fused_priority(pair);
     packed_conversion(pair);
     horizontal(pair);
     estimates(pair);
