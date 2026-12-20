@@ -93,6 +93,10 @@ if(BUILD_TESTING)
     win64_test(neon_tests x64/neon_tests.cpp win64_engine)
     win64_test(simd_tests x64/simd_tests.cpp win64_oracle)
     win64_test(x87_tests x64/x87_tests.cpp win64_engine)
+    add_test(NAME win64_binary80_reference COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/win64/x64/binary80_reference.py"
+        "$<TARGET_FILE:win64_x87_tests>" 4096)
+    set_tests_properties(win64_binary80_reference PROPERTIES TIMEOUT 30)
     win64_test(oracle_tests x64/oracle_tests.cpp win64_oracle)
     win64_test(pe_tests loader/pe_tests.cpp win64_pe)
     win64_test(fault_probe host/fault_probe.cpp win64_host)

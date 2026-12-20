@@ -8,8 +8,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iostream>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #pragma STDC FENV_ACCESS ON
@@ -364,6 +366,86 @@ void arithmetic_reference(Pair& p) {
     std::fesetenv(&saved);
 }
 
+// Feed actual guest opcodes to both CPU paths. The companion Python test
+// derives its answers independently using exact unbounded rational arithmetic.
+int binary80_reference(Pair& pair) {
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+    constexpr std::array<std::uint8_t,2> ops[]{
+        {0xd8,0xc1}, {0xd8,0xe1}, {0xd8,0xc9}, {0xd8,0xf1}, {0xd9,0xfa}
+    };
+    for (unsigned i = 0; i < std::size(ops); ++i) {
+        pair.reference.write(code+16*i,ops[i]);
+        pair.translated.write(code+16*i,ops[i]);
+    }
+    unsigned op, cw;
+    Binary80 x, y;
+    Va count{};
+    while (std::cin >> op >> cw >> x.significand >> x.sign_exponent >> y.significand >> y.sign_exponent) {
+        check(op < std::size(ops) && cw <= 0xffff,"invalid binary80 input");
+        Cpu a;
+        a.rip = code + 16 * op;
+        a.x87.control = cw;
+        a.x87.tags = 0xfff0 | ((x.sign_exponent & 0x7fff) ? 0 : 2) | ((y.sign_exponent & 0x7fff) ? 0 : 8);
+        a.x87.regs[0] = x;
+        a.x87.regs[1] = y;
+        Cpu b = a;
+        pair.interp.step(a,1);
+        pair.jit.step(b,1);
+        check(a.x87 == b.x87 && a.rip == b.rip && a.rflags == b.rflags,"binary80 interpreter/JIT mismatch");
+        std::cout << b.x87.regs[0].significand << ' ' << b.x87.regs[0].sign_exponent << ' '
+                  << (b.x87.status & 0x23f) << '\n';
+        ++count;
+    }
+    check(count && pair.jit.counters().jit_instructions == count && !pair.jit.counters().fallback,
+          "binary80 reference lacked MAP_JIT coverage");
+    return 0;
+}
+
+void range_exceptions(Pair& p) {
+    Cpu cpu;
+    cpu.x87.tags = 0xfff0;
+    cpu.x87.regs[0] = {0x8000000000000000,0x7ffe}; // 2^16383
+    cpu.x87.regs[1] = {0x8000000000000000,0x4000}; // 2
+    p.run(cpu,{0xd8,0xc9});
+    check(cpu.x87.regs[0] == Binary80{0x8000000000000000,0x7fff} &&
+          cpu.x87.status == 0x228,"masked extended overflow");
+    cpu.x87.regs[0] = {0x8000000000000000,0x7ffe};
+    cpu.x87.status = 0;
+    cpu.x87.control = 0x0377;
+    p.run(cpu,{0xd8,0xc9});
+    // Unmasked register overflow returns the rounded value divided by
+    // 2^24576. 2^(16384-24576) has biased exponent 0x1fff.
+    check(cpu.x87.regs[0] == Binary80{0x8000000000000000,0x1fff} &&
+          cpu.x87.status == 0x8088,"unmasked scaled overflow result");
+    cpu.x87.regs[0] = {0x8000000000000000,1}; // 2^-16382
+    cpu.x87.status = 0;
+    cpu.x87.control = 0x036f;
+    p.run(cpu,{0xd8,0xf1});
+    check(cpu.x87.regs[0] == Binary80{0x8000000000000000,0x6000} &&
+          cpu.x87.status == 0x8090,"unmasked scaled underflow result");
+
+    cpu.x87.control = 0x037f;
+    cpu.x87.status = 0;
+    cpu.x87.tags = 0xfff2;
+    cpu.x87.regs[0] = {1,0}; // least subnormal / 2, rounds to +0
+    p.run(cpu,{0xd8,0xf1});
+    check(cpu.x87.regs[0] == Binary80{} && cpu.x87.status == 0x32,"tiny inexact result and denormal input");
+    cpu.x87.tags = 0xfffa;
+    cpu.x87.status = 0;
+    cpu.x87.regs[0] = {1,0};
+    cpu.x87.regs[1] = {1,0x8000};
+    p.run(cpu,{0xd8,0xc1});
+    check(cpu.x87.regs[0] == Binary80{} && cpu.x87.status == 2,"denormal operand in exact cancellation");
+    cpu.x87.tags = 0xfffa;
+    cpu.x87.status = 0;
+    cpu.x87.regs[0] = {0x80000000000000ff,0xffff};
+    cpu.x87.regs[1] = {0xc000000000000002,0x7fff};
+    p.run(cpu,{0xd8,0xc1});
+    check(cpu.x87.regs[0] == Binary80{0xc000000000000002,0x7fff} &&
+          cpu.x87.status == 1,"x87 quiet NaN priority over signaling operand");
+}
+
 void conversion_reference(Pair& p) {
     // All finite binary64 inputs are exactly representable in binary80.
     // The host's direct IEEE binary64 -> binary32 instruction gives an
@@ -483,14 +565,17 @@ void faults(Pair& p) {
 
 } // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     Pair pair;
+    if (argc == 2 && std::string_view(argv[1]) == "--binary80") return binary80_reference(pair);
+    check(argc == 1,"unknown x87 test option");
     const auto start = std::chrono::steady_clock::now();
     environment(pair);
     stack(pair);
     conversions(pair);
     arithmetic(pair);
     comparison(pair);
+    range_exceptions(pair);
     arithmetic_reference(pair);
     conversion_reference(pair);
     stack_faults(pair);
