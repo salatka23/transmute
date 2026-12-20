@@ -8,6 +8,7 @@ import tempfile
 
 
 EXPECTED = {
+    "once": b"InitOnce retry, async winner and waiting worker OK\n",
     "computation": b"",
     "controls": b"GUI common controls OK\n",
     "subclass": b"GUI subclass chains OK\n",
@@ -66,6 +67,8 @@ def run(runner, image, scratch):
                 assert s["windows"] == 3 and s["callbacks"] > 0 and s["messages"] > 0, s
             if image.stem == "shell":
                 assert (Path(root) / "Users/Transmute/AppData/Roaming").is_dir()
+            if image.stem == "once":
+                assert s["workers"] == 1 and s["callbacks"] == 2, s
             if image.stem == "threads_tls":
                 assert s["workers"] == 1 and s["tls_callbacks"] == 4, s
             if image.stem == "file_io":

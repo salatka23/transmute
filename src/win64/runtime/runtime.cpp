@@ -110,11 +110,13 @@ std::uint32_t Runtime::run() {
         value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
     } catch (...) {
         stopping_ = true;
+        once_.request_stop();
         threads_.request_stop();
         threads_.join_all();
         throw;
     }
     stopping_ = true;
+    once_.request_stop();
     threads_.request_stop();
     threads_.join_all();
     const auto code = main_.exited ? main_.exit_code : static_cast<std::uint32_t>(value);
@@ -135,7 +137,7 @@ bool Runtime::supports(std::string_view name) {
     constexpr std::string_view known[]{
         "ExitProcess","GetLastError","SetLastError","GetCurrentProcess","GetCurrentThread",
         "GetCurrentThreadId","GetCurrentProcessId","GetStdHandle","ReadFile","WriteFile",
-        "GetCommandLineA","GetCommandLineW","InitOnceExecuteOnce","GetModuleHandleA",
+        "GetCommandLineA","GetCommandLineW","GetModuleHandleA",
         "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
         "GetProcAddress","FreeLibrary","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
@@ -144,7 +146,7 @@ bool Runtime::supports(std::string_view name) {
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
+        InitOnce::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
         Graphics::supports(name) || shell_supports(name) || Environment::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
@@ -194,30 +196,7 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
         c.error(109);
         return 0;
     }
-    if (name == "InitOnceExecuteOnce") {
-        std::lock_guard lock(init_mutex_);
-        const auto once = c.arg(0), target = c.arg(1), out = c.arg(3);
-        auto state = memory_.read<Va>(once);
-        if (!state) {
-            memory_.write<Va>(once,1);
-            const Va context = vm_.allocate(8,true);
-            if (!context) { memory_.write<Va>(once,0); c.error(8); return 0; }
-            const auto ok = c.callback(target,std::array<Va,3>{once,c.arg(2),context});
-            state = memory_.read<Va>(context);
-            vm_.release(context);
-            if (!ok || (state & 3)) {
-                memory_.write<Va>(once,0);
-                if (ok) c.error(87);
-                return 0;
-            }
-            state |= 2;
-            memory_.write(once,state);
-        }
-        if ((state & 3) != 2) { c.error(87); return 0; }
-        if (out) memory_.write(out,state & ~Va{3});
-        return 1;
-    }
-    return std::nullopt;
+    return once_.dispatch(name,c,t.cpu.gs_base);
 }
 
 void Runtime::dispatch(GuestThread& t) {

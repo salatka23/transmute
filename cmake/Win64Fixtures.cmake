@@ -151,6 +151,8 @@ if(EXISTS "${WIN64_7ZIP}")
 endif()
 
 set(runtime_tests "${PROJECT_SOURCE_DIR}/tests/win64/runtime")
+win64_fixture(once SOURCE "${runtime_tests}/once.c" LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(init_once once)
 win64_import_library(advapi32 "${runtime_tests}")
 win64_fixture(registry SOURCE "${runtime_tests}/registry.c"
     LIBS "${kernel_lib}" "${guest_dir}/advapi32.lib" HEADERS "${api_header}"

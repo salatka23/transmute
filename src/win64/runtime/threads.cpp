@@ -41,7 +41,8 @@ struct Object {
 
     Word id{}, exit_code{still_active};
     bool suspended{}, completed{};
-    Va entry{}, argument{}, affinity{0xff};
+    Va entry{}, affinity{0xff};
+    std::vector<Va> arguments;
 
     bool ready(Identity self) const {
         if (kind == Kind::Mutex) return !count || owner == self;
@@ -179,7 +180,7 @@ struct ThreadApi::Impl {
                         active.emplace(key, task);
                         check_stop();
                     }
-                    code = run(task->id, task->entry, task->argument);
+                    code = run(task->id, task->entry, task->arguments);
                 } catch (Stop&) {
                     // Process teardown interrupts workers blocked in a service.
                 } catch (...) {
@@ -216,7 +217,7 @@ struct ThreadApi::Impl {
         const auto task = std::make_shared<Object>(Kind::Thread);
         task->id = next_id++;
         task->entry = call.arg(2);
-        task->argument = call.arg(3);
+        task->arguments = {call.arg(3)};
         task->suspended = flags & 4;
         const auto result = insert(task);
         try {

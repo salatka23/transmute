@@ -17,6 +17,7 @@
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
+#include "win64/runtime/once.hpp"
 #include "win64/runtime/streams.hpp"
 #include "win64/runtime/library_paths.hpp"
 
@@ -87,7 +88,8 @@ private:
     std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;
     ProcessStats stats_;
-    std::recursive_mutex modules_mutex_, init_mutex_;
+    std::recursive_mutex modules_mutex_;
+    InitOnce once_{vm_};
     std::map<Va,Module> modules_;
     std::map<std::string,Va,std::less<>> names_;
     std::map<Va,Service> services_;
@@ -115,9 +117,11 @@ private:
     std::atomic<bool> stopping_{};
     Counters worker_counters_;
     // Destroy the worker pool before the resources accessible by its callbacks.
-    ThreadApi threads_{[this](unsigned id, Va entry, Va arg) { return worker(id,entry,arg); }};
+    ThreadApi threads_{[this](unsigned id, Va entry, std::span<const Va> arguments) {
+        return worker(id,entry,arguments);
+    }};
 
-    unsigned worker(unsigned id, Va entry, Va arg);
+    unsigned worker(unsigned id, Va entry, std::span<const Va> arguments);
     void destroy_fls(GuestThread& thread);
     std::optional<Va> tls_api(std::string_view name, Call& call, GuestThread& thread);
     void environment();

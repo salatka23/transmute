@@ -9,6 +9,9 @@ EXPORTS
     GetProcAddress
     FreeLibrary
     GetModuleHandleW
+    InitOnceInitialize
+    InitOnceBeginInitialize
+    InitOnceComplete
     InitOnceExecuteOnce
     GetCurrentProcess
     GetCurrentThread

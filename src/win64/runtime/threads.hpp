@@ -3,6 +3,7 @@
 #include "win64/memory.hpp"
 
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace transmute::win64 {
@@ -13,7 +14,7 @@ class Call;
 // native thread; its TEB, TLS and guest entry/exit run entirely in RunThread.
 class ThreadApi {
 public:
-    using RunThread = std::function<unsigned(unsigned id, Va entry, Va arg)>;
+    using RunThread = std::function<unsigned(unsigned id, Va entry, std::span<const Va> arguments)>;
     explicit ThreadApi(RunThread run);
     ~ThreadApi();
     ThreadApi(const ThreadApi&) = delete;

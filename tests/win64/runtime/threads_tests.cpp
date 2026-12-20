@@ -24,7 +24,10 @@ void check(bool value, const char* message) {
 struct Harness {
     Memory memory;
     std::function<Word(Word, Va, Va)> body;
-    ThreadApi api{[this](Word id, Va pc, Va arg) { return body(id, pc, arg); }};
+    ThreadApi api{[this](Word id, Va pc, std::span<const Va> args) {
+        check(args.size() == 1, "CreateThread argument count");
+        return body(id, pc, args[0]);
+    }};
 
     Harness() { memory.map(data, 4096, Read | Write); }
     Va operator()(std::string_view name, std::initializer_list<Va> args, Word error = 0) {
