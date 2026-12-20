@@ -21,6 +21,8 @@ using View=std::u16string_view;
 constexpr Guid clsid{0x75,0x55,0xd0,0x3a,0x57,0x88,0x50,0x48,0x92,0x77,0x11,0xb8,0x5b,0xdb,0x8e,9};
 constexpr Guid iid{0x5f,0xab,0x7a,0x94,0x5c,0x0a,0x13,0x4c,0xb4,0xd6,0x4b,0xf7,0x83,0x6f,0xc9,0xf8};
 constexpr Guid unknown{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+constexpr Guid array_iid{0x6d,0xa7,0x3e,0xb6,0x85,0x1f,0x6f,0x45,0xa1,0x9c,0x48,0x15,0x9e,0xfa,0x85,0x8b};
+constexpr Guid enum_iid{0x33,0x90,0x62,0x70,0x63,0xe3,0x28,0x4a,0xa5,0x67,0x0d,0xb7,0x80,0x06,0xe6,0xd7};
 constexpr Word invalid=0x80070057,bad_pointer=0x80004003,no_interface=0x80004002;
 constexpr Word no_memory=0x8007000e,not_implemented=0x80004001,unexpected=0x8000ffff;
 constexpr Word no_connection=0x80040200,wrong_thread=0x8001010e;
@@ -216,13 +218,13 @@ struct Com::Operations {
 
     // Keep an independent COM reference to every object until its last
     // notification. No prefix, identity or shell-item lock spans a callback.
-    Word queue(Call& c,Batch& batch,unsigned slot) {
+    Word queue(Call& c,Batch& batch,unsigned slot,Va member=0) {
         if (batch.pending.size()>=4096) return no_memory;
         Job job;
         job.kind=Action((slot-12)/2);
         Va name{};
         if (job.kind!=Action::New) {
-            job.item=c.arg(1);
+            job.item=member ? member : c.arg(1);
             job.source=item_name(c,job.item);
             if (job.source.size()<=3) return error(5);
         }
@@ -230,17 +232,17 @@ struct Com::Operations {
         case Action::Rename:
             job.directory=job.source.substr(0,job.source.rfind(u'\\')+1);
             name=c.arg(2);
-            job.sink=c.arg(3);
+            job.sink=member ? 0 : c.arg(3);
             break;
         case Action::Copy:
         case Action::Move:
             job.folder=c.arg(2);
-            name=c.arg(3);
-            job.sink=c.arg(4);
+            name=member ? 0 : c.arg(3);
+            job.sink=member ? 0 : c.arg(4);
             if (!name) job.name=job.source.substr(job.source.rfind(u'\\')+1);
             break;
         case Action::Delete:
-            job.sink=c.arg(2);
+            job.sink=member ? 0 : c.arg(2);
             break;
         case Action::New:
             job.folder=c.arg(1);
@@ -271,6 +273,75 @@ struct Com::Operations {
             throw;
         }
         return 0;
+    }
+
+    // https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-copyitems
+    // Always use IUnknown::QueryInterface. The same enumeration path must
+    // accept a virtual picker result, a guest implementation or its proxy.
+    Word enumerate(Call& c,Batch& batch,unsigned slot) {
+        const auto source=c.arg(1);
+        if (!source) return bad_pointer;
+        Scratch scratch(vm,40);
+        const auto type=scratch.address,out=type+16,where=out+8,count=where+8;
+        auto& m=c.memory;
+        auto query=[&](const Guid& id) {
+            m.write(type,id);
+            m.write<Va>(out,0);
+            return method(c,source,0,type,out);
+        };
+        auto hr=query(array_iid);
+        const auto cursor=hr==no_interface;
+        if (cursor) hr=query(enum_iid);
+        if (failed(hr)) return hr;
+        const auto items=m.read<Va>(out);
+        if (!items) return unexpected;
+        return balanced([&]() -> Word {
+            Word size=4097;
+            if (!cursor) {
+                m.write<Word>(count,0);
+                const auto status=method(c,items,7,count);
+                if (failed(status)) return status;
+                size=m.read<Word>(count);
+                if (size>4096-batch.pending.size()) return no_memory;
+            }
+            for (Word i=0;i<size;++i) {
+                m.write<Va>(where,0);
+                m.write<Word>(count,0);
+                const auto status=cursor ? method(c,items,3,1,where,count) : method(c,items,8,i,where);
+                if (failed(status)) return status;
+                const auto member=m.read<Va>(where);
+                if (cursor && status==1 && !member && !m.read<Word>(count)) return 0;
+                if (!member) return unexpected;
+                const auto queued=balanced([&] {
+                    if (status || (cursor && m.read<Word>(count)!=1)) return unexpected;
+                    return queue(c,batch,slot-1,member);
+                },[&] { method(c,member,2); });
+                if (failed(queued)) return queued;
+            }
+            return 0;
+        },[&] { method(c,items,2); });
+    }
+
+    Word enqueue(Call& c,Batch& batch,unsigned slot) {
+        // A failed enumeration rejects only this request. Jobs successfully
+        // queued before the call must remain available to PerformOperations.
+        const auto start=batch.pending.size();
+        bool complete{};
+        batch.queuing=true;
+        return balanced([&] {
+            const auto hr=(slot&1) ? enumerate(c,batch,slot) : queue(c,batch,slot);
+            complete=!failed(hr);
+            return hr;
+        },[&] {
+            if (!complete) {
+                while (batch.pending.size()>start) {
+                    auto job=std::move(batch.pending.back());
+                    batch.pending.pop_back();
+                    release(c,job);
+                }
+            }
+            batch.queuing=false;
+        });
     }
 
     bool exists(View name) {
@@ -422,9 +493,8 @@ struct Com::Operations {
             batch.parent=args[0];
             return 0;
         }
-        case 12: case 14: case 16: case 18: case 20:
-            batch.queuing=true;
-            return balanced([&] { return queue(c,batch,slot); },[&] { batch.queuing=false; });
+        case 12: case 13: case 14: case 15: case 16: case 17: case 18: case 19: case 20:
+            return enqueue(c,batch,slot);
         case 21: return perform(c,batch);
         default: return not_implemented;
         }

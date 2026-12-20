@@ -28,6 +28,7 @@ constexpr std::string_view exports[]{
     "SHCreateStdEnumFmtEtc",
     "SHBrowseForFolderA","SHBrowseForFolderW",
     "SHCreateItemFromParsingName","SHCreateItemFromIDList","SHCreateItemFromRelativeName",
+    "SHCreateShellItemArrayFromIDLists","SHCreateShellItemArrayFromShellItem",
     "SHGetIDListFromObject","SHParseDisplayName","SHGetNameFromIDList","SHGetPathFromIDListEx",
     "SHGetPathFromIDListW","SHGetPathFromIDListA","ILCreateFromPathW","ILCreateFromPathA",
     "ILGetSize","ILClone","ILFindLastID","ILCombine","ILRemoveLastID","ILIsEqual","ILIsParent","ILFree"
@@ -421,6 +422,8 @@ void Com::drop_item(Memory& memory,Va item) {
 unsigned Com::item_attributes(std::u16string_view path) { return shell_->attributes(path); }
 
 std::optional<Va> Com::shell(std::string_view name,Call& c) {
+    if (name=="SHCreateShellItemArrayFromIDLists" || name=="SHCreateShellItemArrayFromShellItem")
+        return dialog_call(name,c);
     if (name.starts_with("Drag") && shell_supports(name)) return drop_files(name,c);
     if (name=="SHCreateStdEnumFmtEtc") return clipboard_call(name,c,0);
     if (!name.starts_with(prefix) && !shell_supports(name)) return std::nullopt;

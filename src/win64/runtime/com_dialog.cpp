@@ -4,6 +4,7 @@
 #include "win64/gui/file_dialog.hpp"
 #include "win64/gui/gui.hpp"
 #include "win64/runtime/shell/paths.hpp"
+#include "win64/runtime/shell/pidl.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -154,6 +155,39 @@ struct Com::Dialogs {
         object->paths=std::move(paths);
         object->position=position;
         return publish(m,object,out);
+    }
+
+    // Both shell constructors and picker results expose the same array
+    // and enumerator ABI. Copy all path components before publishing it.
+    Word from_items(Call& c,bool single) {
+        const auto out=c.arg(2);
+        if (!out) return bad_pointer;
+        auto& m=c.memory;
+        m.write<Va>(out,0);
+        if (!c.arg(0) || !c.arg(1)) return bad_pointer;
+        auto paths=std::make_shared<Paths>();
+        if (single) {
+            if (!has_iid(Kind::Array,m.read<Guid>(c.arg(1)))) return no_interface;
+            auto path=owner.item_path(c.arg(0));
+            if (!path) return no_interface;
+            paths->push_back(std::move(*path));
+        } else {
+            const auto count=Word(c.arg(0));
+            if (!count || count>4096) return invalid;
+            std::vector<Va> lists(count);
+            m.read(c.arg(1),lists.data(),lists.size()*sizeof(Va));
+            paths->reserve(count);
+            std::size_t length{};
+            for (const auto list : lists) {
+                const auto name=shell_pidl::path(m,list);
+                length+=name.size();
+                if (length>4*1024*1024) return no_memory;
+                const auto file=files.open(name,0,7,3,0x02000000);
+                paths->push_back(files.final_name(*file));
+            }
+        }
+        std::lock_guard lock(mutex);
+        return collection(m,Kind::Array,std::move(paths),out);
     }
 
     // The paths in a result set are independent of the picker. Each fetched
@@ -507,6 +541,9 @@ struct Com::Dialogs {
     }
 
     Word call(std::string_view name,Call& c) {
+        if (name=="SHCreateShellItemArrayFromIDLists") return from_items(c,false);
+        if (name=="SHCreateShellItemArrayFromShellItem") return from_items(c,true);
+        if (!name.starts_with(prefix)) return not_implemented;
         name.remove_prefix(prefix.size());
         unsigned slot{};
         const auto parsed=std::from_chars(name.data(),name.data()+name.size(),slot);
