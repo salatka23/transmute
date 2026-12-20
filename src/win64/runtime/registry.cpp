@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -17,12 +18,14 @@ namespace {
 using Dword = std::uint32_t;
 using Bytes = std::vector<std::byte>;
 constexpr Va first_handle = 0x20000, handle_limit = 0x30000;
-constexpr Dword query_value = 1, set_value = 2, create_sub_key = 4;
+constexpr Dword query_value = 1, set_value = 2, create_sub_key = 4, enumerate_sub_keys = 8;
 constexpr Dword all_access = 0xf003f;
 constexpr std::size_t state_limit = 64 * 1024 * 1024;
-constexpr Dword format = 0x31475254; // TRG1 (Transmute prefix format)
+constexpr Dword legacy_format = 0x31475254; // TRG1 stored case-folded names only
+constexpr Dword format = 0x32475254; // TRG2 adds spelling, key classes and modification time
 constexpr std::string_view paired[]{
     "RegOpenKey", "RegOpenKeyEx", "RegCreateKey", "RegCreateKeyEx", "RegSetValueEx",
+    "RegEnumKey", "RegEnumKeyEx", "RegEnumValue", "RegQueryInfoKey",
     "RegGetValue", "RegQueryValueEx", "RegDeleteValue", "RegDeleteKey", "RegDeleteKeyEx", "RegDeleteTree"
 };
 
@@ -45,11 +48,25 @@ std::u16string_view predefined(Va handle) {
 struct Value {
     Dword type{};
     Bytes data;
+    std::u16string name;
 };
+
+constexpr Va unix_epoch = 116444736000000000ULL;
+Va file_time() {
+    using Tick = std::chrono::duration<std::int64_t,std::ratio<1,10000000>>;
+    auto elapsed = std::chrono::system_clock::now().time_since_epoch();
+    return unix_epoch + std::chrono::duration_cast<Tick>(elapsed).count();
+}
 
 struct Key {
     Va id;
+    std::u16string name, category;
+    Va modified;
     std::map<std::u16string, Value> values;
+
+    Key(Va id, std::u16string_view name, std::u16string_view category = {}, Va time = unix_epoch)
+        : id(id), name(name), category(category), modified(time) {}
+    void touch() { modified = file_time(); }
 };
 
 struct OpenKey {
@@ -117,13 +134,14 @@ struct Store {
 
     explicit Store(const Bytes& bytes) {
         if (bytes.empty()) {
-            for (auto root : roots) if (!root.empty()) keys.emplace(root, Key{next_id++, {}});
-            keys.emplace(u"hkcu\\software", Key{next_id++, {}});
-            keys.emplace(u"hklm\\software", Key{next_id++, {}});
+            for (auto root : roots) if (!root.empty()) keys.emplace(root, Key{next_id++, root});
+            keys.emplace(u"hkcu\\software", Key{next_id++, u"Software"});
+            keys.emplace(u"hklm\\software", Key{next_id++, u"Software"});
             return;
         }
         Reader r{bytes};
-        if (r.scalar<Dword>() != format) corrupt();
+        const auto version = r.scalar<Dword>();
+        if (version != format && version != legacy_format) corrupt();
         next_id = r.scalar<Va>();
         std::set<Va> identities;
         auto count = r.scalar<Dword>();
@@ -131,19 +149,32 @@ struct Store {
             auto path = r.name();
             const auto id = r.scalar<Va>();
             if (!id || id >= next_id || !identities.insert(id).second) corrupt();
-            auto [key, inserted] = keys.emplace(std::move(path), Key{id, {}});
+            const auto leaf = path.substr(path.rfind(u'\\') + 1);
+            auto display = version == format ? r.name() : leaf;
+            auto category = version == format ? r.name() : std::u16string{};
+            auto modified = version == format ? r.scalar<Va>() : unix_epoch;
+            if (display.empty() || fold_case(display) != leaf || !modified) corrupt();
+            auto [key, inserted] = keys.try_emplace(std::move(path), id,display,category,modified);
             if (!inserted) corrupt();
             auto values = r.scalar<Dword>();
             for (Dword j = 0; j < values; ++j) {
                 auto name = r.name();
                 auto type = r.scalar<Dword>();
                 auto data = r.blob();
-                if (!key->second.values.emplace(std::move(name), Value{type, {data.begin(), data.end()}}).second)
+                auto folded = fold_case(name);
+                if (!key->second.values.emplace(std::move(folded),
+                        Value{type,{data.begin(),data.end()},std::move(name)}).second)
                     corrupt();
             }
         }
         if (!r.remaining.empty()) corrupt();
         for (auto root : roots) if (!root.empty() && !keys.contains(std::u16string(root))) corrupt();
+        for (const auto& [path,key] : keys) {
+            const auto separator = path.rfind(u'\\');
+            if (separator == path.npos) {
+                if (std::ranges::find(roots,path) == std::end(roots)) corrupt();
+            } else if (!keys.contains(path.substr(0,separator))) corrupt();
+        }
     }
 
     void publish(Bytes& bytes) const {
@@ -155,16 +186,29 @@ struct Store {
         for (const auto& [path, key] : keys) {
             w.name(path);
             w.scalar(key.id);
+            w.name(key.name);
+            w.name(key.category);
+            w.scalar(key.modified);
             w.scalar(Dword(key.values.size()));
-            for (const auto& [name, value] : key.values) {
-                w.name(name);
+            for (const auto& [folded, value] : key.values) {
+                w.name(value.name);
                 w.scalar(value.type);
                 w.blob(value.data.data(), value.data.size());
             }
         }
     }
 
-    std::pair<OpenKey, bool> open(const OpenKey& base, std::u16string_view path, Dword rights, bool create) {
+    // Enumerate immediate children only. Map order is deterministic for this
+    // snapshot, but Windows does not guarantee an order between calls.
+    void children(const OpenKey& base, auto&& visit) const {
+        const auto prefix = base.path + u"\\";
+        for (auto it = keys.lower_bound(prefix); it != keys.end() && it->first.starts_with(prefix); ++it) {
+            if (it->first.find(u'\\',prefix.size()) == std::u16string::npos && !visit(it->second)) return;
+        }
+    }
+
+    std::pair<OpenKey, bool> open(const OpenKey& base, std::u16string_view path, Dword rights, bool create,
+                                 std::u16string_view category = {}) {
         auto full = base.path;
         bool created = false;
         while (!path.empty()) {
@@ -172,6 +216,7 @@ struct Store {
             auto part = path.substr(0, separator);
             if (part.empty() || part.size() > 255) throw FileError(87, "invalid registry key component");
             path.remove_prefix(separator == path.npos ? path.size() : separator + 1);
+            const auto parent = full.size();
             full += u'\\';
             full += fold_case(part);
             if (full.size() > 32767) throw FileError(206, "registry key too long");
@@ -179,7 +224,8 @@ struct Store {
                 if (!create) throw FileError(2, "key not found");
                 base.require(create_sub_key);
                 if (next_id == UINT64_MAX) throw FileError(8, "registry key ids exhausted");
-                keys.emplace(full, Key{next_id++, {}});
+                keys.at(full.substr(0,parent)).touch();
+                keys.try_emplace(full, next_id++,part,path.empty() ? category : std::u16string_view{},file_time());
                 created = true;
             }
         }
@@ -195,8 +241,13 @@ struct Store {
             if (!tree) throw FileError(5, "key has subkeys");
             next = keys.erase(next);
         }
-        if (subkey.empty()) keys.at(key.path).values.clear();
-        else keys.erase(key.path);
+        if (subkey.empty()) {
+            keys.at(key.path).values.clear();
+            keys.at(key.path).touch();
+        } else {
+            keys.at(key.path.substr(0,key.path.rfind(u'\\'))).touch();
+            keys.erase(key.path);
+        }
     }
 };
 
@@ -220,9 +271,118 @@ Bytes to_narrow(const Bytes& data) {
 }
 
 void writable(Memory& memory, Va address, std::size_t size) {
-    if (!address || size > UINT64_MAX - address) throw FileError(998, "registry output buffer");
-    for (Va p = address; p < address + size; p += page_size - (p & (page_size - 1)))
-        if ((memory.rights(p) & (Write | Guard)) != Write) throw FileError(998, "registry output protection");
+    if (!address) throw FileError(998, "registry output buffer");
+    memory.check_write(address,size);
+}
+
+// Name and class counts exclude the NUL and are in UTF-16 code units (W)
+// or guest ACP bytes (A). Value *data* sizes always remain byte counts.
+struct EncodedName {
+    const std::u16string& name;
+    bool wide;
+    std::string narrow;
+
+    EncodedName(const std::u16string& s, bool wide)
+        : name(s), wide(wide), narrow(wide ? std::string{} : utf8(s)) {}
+    Dword length() const { return Dword(wide ? name.size() : narrow.size()); }
+    void put(Memory& memory, Va out) const {
+        if (!out) return;
+        if (wide) memory.write(out,name.c_str(),(name.size()+1)*sizeof(char16_t));
+        else memory.write(out,narrow.c_str(),narrow.size()+1);
+    }
+};
+
+void query_info(const Store& store, const OpenKey& base, bool wide, Call& call) {
+    base.require(query_value);
+    auto& m = call.memory;
+    const auto out = call.arg(1), length = call.arg(2);
+    if (call.arg(3) || (out && !length)) throw FileError(87,"invalid key information arguments");
+    const auto& key = store.keys.at(base.path);
+    const EncodedName category(key.category,wide);
+    const bool small = out && m.read<Dword>(length) <= category.length();
+    Dword children = 0, longest = 0, longest_class = 0, value_name = 0, value_bytes = 0;
+    if (call.arg(4) || call.arg(5) || call.arg(6)) {
+        store.children(base,[&](const Key& child) {
+            ++children;
+            longest = std::max(longest,EncodedName(child.name,wide).length());
+            longest_class = std::max(longest_class,EncodedName(child.category,wide).length());
+            return true;
+        });
+    }
+    if (call.arg(8) || call.arg(9)) {
+        for (const auto& [folded,value] : key.values) {
+            value_name = std::max(value_name,EncodedName(value.name,wide).length());
+            const auto bytes = !wide && call.arg(9) && string_type(value.type)
+                ? to_narrow(value.data).size() : value.data.size();
+            value_bytes = std::max(value_bytes,Dword(bytes));
+        }
+    }
+    // The virtual key has the minimal self-relative descriptor, without
+    // owner, group or ACL offsets. Never expose a host file's security data.
+    constexpr Dword descriptor_size = 20;
+    const Dword info[]{children,longest,longest_class,Dword(key.values.size()),value_name,
+                       value_bytes,descriptor_size};
+    if (length) m.write(length,category.length());
+    for (unsigned i=0; i<std::size(info); ++i) {
+        if (const auto address = call.arg(4+i)) m.write(address,info[i]);
+    }
+    if (const auto stamp = call.arg(11)) m.write(stamp,key.modified);
+    if (small) throw FileError(234,"insufficient key class buffer");
+    category.put(m,out);
+}
+
+void enum_key(const Store& store, const OpenKey& base, bool wide, bool extended, Call& call) {
+    base.require(enumerate_sub_keys);
+    auto& m = call.memory;
+    const auto out = call.arg(2), n = call.arg(3);
+    const auto cls = extended ? call.arg(5) : 0, cn = extended ? call.arg(6) : 0;
+    if (!out || (extended && (!n || call.arg(4) || (cls && !cn))))
+        throw FileError(87,"invalid subkey enumeration arguments");
+    const Key* child = nullptr;
+    auto index = Dword(call.arg(1));
+    store.children(base,[&](const Key& key) {
+        if (index) { --index; return true; }
+        child = &key;
+        return false;
+    });
+    if (!child) throw FileError(259,"no more subkeys");
+    const EncodedName name(child->name,wide), category(child->category,wide);
+    const Dword capacity = extended ? m.read<Dword>(n) : Dword(n);
+    if (capacity <= name.length() || (cls && m.read<Dword>(cn) <= category.length()))
+        throw FileError(234,"insufficient subkey buffer");
+    name.put(m,out);
+    if (!extended) return;
+    category.put(m,cls);
+    m.write(n,name.length());
+    if (cn) m.write(cn,category.length());
+    if (const auto stamp = call.arg(7)) m.write(stamp,child->modified);
+}
+
+void enum_value(const Store& store, const OpenKey& base, bool wide, Call& call) {
+    base.require(query_value);
+    auto& m = call.memory;
+    const auto out = call.arg(2), n = call.arg(3), data = call.arg(6), bytes = call.arg(7);
+    if (!out || !n || call.arg(4) || (data && !bytes))
+        throw FileError(87,"invalid value enumeration arguments");
+    const auto& values = store.keys.at(base.path).values;
+    const auto index = Dword(call.arg(1));
+    if (index >= values.size()) throw FileError(259,"no more values");
+    const auto& value = std::next(values.begin(),index)->second;
+    const EncodedName name(value.name,wide);
+    if (m.read<Dword>(n) <= name.length()) throw FileError(234,"insufficient value name buffer");
+    const auto capacity = data ? m.read<Dword>(bytes) : 0;
+    name.put(m,out);
+    m.write(n,name.length());
+    if (const auto type = call.arg(5)) m.write(type,value.type);
+    if (!bytes) return;
+    const bool convert = !wide && string_type(value.type);
+    const Bytes converted = convert ? to_narrow(value.data) : Bytes{};
+    const auto& contents = convert ? converted : value.data;
+    m.write(bytes,Dword(contents.size()));
+    if (data && !contents.empty()) {
+        if (capacity < contents.size()) throw FileError(234,"insufficient enumerated data buffer");
+        m.write(data,contents.data(),contents.size());
+    }
 }
 
 } // namespace
@@ -244,7 +404,7 @@ struct Registry::Impl {
         const auto& values = store.keys.at(key.path).values;
         auto found = values.find(fold_case(name));
         if (found == values.end()) throw FileError(2, "value missing");
-        auto [type,data] = found->second;
+        auto [type,data,display] = found->second;
         if (string_type(type)) {
             if (data.size() % 2) throw FileError(13, "odd UTF-16 registry byte length");
             std::u16string text(data.size()/2, 0);
@@ -322,6 +482,18 @@ struct Registry::Impl {
             Store store(bytes);
             auto base = lookup(store, h);
             if (op == "RegFlushKey") return false; // every update already commits synchronously
+            if (op == "RegQueryInfoKey") {
+                query_info(store,base,wide,call);
+                return false;
+            }
+            if (op == "RegEnumKey" || op == "RegEnumKeyEx") {
+                enum_key(store,base,wide,op.ends_with("Ex"),call);
+                return false;
+            }
+            if (op == "RegEnumValue") {
+                enum_value(store,base,wide,call);
+                return false;
+            }
             auto subkey = text(1);
             if (op == "RegGetValue") {
                 const auto flags = dword(3);
@@ -349,7 +521,8 @@ struct Registry::Impl {
                 disposition = create && ex ? arg(8) : 0;
                 writable(m, result, sizeof(Va));
                 if (disposition) writable(m, disposition, sizeof(Dword));
-                const auto [key, created] = store.open(base, subkey, rights, create);
+                const auto [key, created] = store.open(base, subkey, rights, create,
+                                                        create && ex ? text(3) : std::u16string{});
                 action = created ? 1 : 2;
                 if (!create && subkey.empty() && !predefined(h).empty()) token = h;
                 else {
@@ -377,13 +550,16 @@ struct Registry::Impl {
                     Bytes data(size);
                     if (size) m.read(arg(4), data.data(), size);
                     if (!wide && string_type(type)) data = to_wide(data);
-                    values.insert_or_assign(std::move(name), Value{type, std::move(data)});
+                    auto [it, inserted] = values.try_emplace(std::move(name));
+                    if (inserted) it->second.name = subkey;
+                    it->second.type = type;
+                    it->second.data = std::move(data);
                 } else {
                     base.require(query_value);
                     if (arg(2) || (arg(4) && !arg(5))) throw FileError(87, "invalid query parameters");
                     auto found = values.find(name);
                     if (found == values.end()) throw FileError(2, "value missing");
-                    auto& [type, data] = found->second;
+                    auto& [type, data, display] = found->second;
                     if (!wide && string_type(type)) data = to_narrow(data);
                     const auto capacity = arg(4) ? m.read<Dword>(arg(5)) : 0;
                     if (arg(3)) m.write(arg(3), type);
@@ -394,6 +570,7 @@ struct Registry::Impl {
                     }
                     return false;
                 }
+                store.keys.at(base.path).touch();
             }
             store.publish(bytes);
             return true;
@@ -477,7 +654,7 @@ Value encode_moves(const std::vector<PendingMove>& moves) {
     }
     list.push_back(0);
     const auto data = std::as_bytes(std::span(list));
-    return {7,{data.begin(),data.end()}};
+    return {7,{data.begin(),data.end()},u"PendingFileRenameOperations"};
 }
 
 } // namespace
@@ -505,6 +682,7 @@ void Files::defer_move(std::u16string_view from, std::u16string_view to, bool re
             moves = decode_moves(*this,it->second);
         moves.push_back(std::move(move));
         values[pending_name] = encode_moves(moves);
+        store.keys.at(key.path).touch();
         store.publish(bytes);
         return true;
     });
@@ -544,6 +722,7 @@ PendingMoves Files::apply_pending_moves() {
         if (retry.size() == moves.size() && !retry.empty()) return false;
         if (retry.empty()) values.erase(pending);
         else pending->second = encode_moves(retry);
+        key->second.touch();
         store.publish(bytes);
         return true;
     });
@@ -568,7 +747,7 @@ std::optional<std::u16string> Registry::class_string(
             if (cls == store.keys.end()) continue;
             const auto it = cls->second.values.find(name);
             if (it == cls->second.values.end()) continue;
-            const auto& [type,data] = it->second;
+            const auto& [type,data,display] = it->second;
             if ((type!=1 && type!=2) || data.empty() || (data.size() & 1) || data.size()>65536)
                 break;
             std::u16string text(data.size()/2,0);

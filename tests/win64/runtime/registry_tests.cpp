@@ -154,6 +154,118 @@ void verify(const fs::path& prefix) {
     check(!p("RegDeleteTreeW", {hkcu, path}), "delete tree");
 }
 
+void enumerate(const fs::path& prefix) {
+    Process p(prefix);
+    auto& m = p.memory;
+    constexpr Va count = 0x11818, stamp = 0x11820, label = 0x12400;
+    const auto key = p.create(hkcu);
+    const auto subkeys = p.reopen(hkcu, 8), values = p.reopen(hkcu, 1);
+    p.string(path, u"École");
+    p.string(label, u"Type");
+    check(!p("RegCreateKeyExW", {key,path,0,label,0,all_access,0,result,0}), "subkey class");
+    const auto child = m.read<Va>(result);
+    p.string(path, u"ÉCOLE");
+    p.string(label, u"ignored");
+    check(!p("RegCreateKeyExW", {key,path,0,label,0,all_access,0,result,disposition})
+          && m.read<unsigned>(disposition)==2, "case alias created duplicate child");
+    check(!p("RegQueryInfoKeyW", {child,0,size,0,0,0,0,0,0,0,0,stamp})
+          && m.read<unsigned>(size)==4 && m.read<Va>(stamp), "class length query");
+    const auto modified = m.read<Va>(stamp);
+    check(p("RegQueryInfoKeyW", {child,output,0,0,0,0,0,0,0,0,0,0})==87,
+          "class requires capacity");
+    check(p("RegQueryInfoKeyA", {key,0,0,1,0,0,0,0,0,0,0,0})==87, "reserved info argument");
+    check(p("RegQueryInfoKeyA", {subkeys,0,0,0,0,0,0,0,0,0,0,0})==5,
+          "missing KEY_QUERY_VALUE");
+    check(p("RegEnumKeyW", {values,0,output,20})==5, "missing KEY_ENUMERATE_SUB_KEYS");
+    check(p("RegEnumKeyExW", {key,0,output,size,1,0,0,0})==87, "reserved enum argument");
+    check(p("RegEnumKeyExW", {key,0,output,size,0,label,0,0})==87, "missing class capacity");
+    m.write(size, 6u);
+    m.write(count, 5u);
+    check(!p("RegEnumKeyExW", {subkeys,0,output,size,0,label,count,stamp})
+          && Call(m,{}).wide(output)==u"École" && m.read<unsigned>(size)==5
+          && Call(m,{}).wide(label)==u"Type" && m.read<unsigned>(count)==4
+          && m.read<Va>(stamp)==modified, "case or class lost when reopened");
+    m.write(size, 7u);
+    check(p("RegEnumKeyExA", {key,0,output,size,0,label,count,0})==234, "class capacity must include NUL");
+    m.write(size, 7u);
+    check(!p("RegEnumKeyExA", {key,0,output,size,0,0,count,0})
+          && m.read<unsigned>(size)==6 && m.read<unsigned>(count)==4
+          && Call(m,{}).narrow(output)=="École", "ANSI class size query");
+    m.write(0x13ff8,UINT64_MAX);
+    check(p("RegEnumKeyW", {key,0,0x13ff8,6})==998 && m.read<Va>(0x13ff8)==UINT64_MAX,
+          "faulting name output crossed a page");
+    check(p("RegEnumKeyW", {key,1,output,10})==259, "subkey end");
+    p.string(data,u"雪");
+    check(!p("RegSetValueExW", {key,name,0,1,data,2}), "unterminated value");
+    p.string(name,u"ÉTAT");
+    check(!p("RegSetValueExW", {key,name,0,1,data,2}), "case alias update");
+    check(p("RegEnumValueW", {subkeys,0,output,size,0,0,0,0})==5, "missing value read right");
+    check(p("RegEnumValueW", {key,0,output,0,0,0,0,0})==87, "missing value name capacity");
+    check(p("RegEnumValueW", {key,0,output,size,1,0,0,0})==87, "reserved value argument");
+    check(p("RegEnumValueW", {key,0,output,size,0,0,data,0})==87, "missing value data capacity");
+    m.write(size, 4u);
+    check(p("RegEnumValueW", {key,0,output,size,0,0,0,0})==234, "value name requires terminator");
+    m.write(size, 5u);
+    m.write(count, 2u);
+    m.write(data, UINT64_MAX);
+    check(!p("RegEnumValueW", {values,0,output,size,0,type,data,count})
+          && Call(m,{}).wide(output)==u"État" && m.read<unsigned>(count)==2
+          && m.read<unsigned>(type)==1 && m.read<unsigned>(data)==0xffff96ea,
+          "value spelling or raw unterminated UTF-16 changed");
+    m.write(size, 6u);
+    check(!p("RegEnumValueA", {values,0,output,size,0,0,0,count})
+          && m.read<unsigned>(size)==5 && m.read<unsigned>(count)==3,
+          "UTF-8 length query for unterminated value");
+    m.write(size, 6u);
+    check(p("RegEnumValueA", {key,0,output,size,0,type,0x13fff,count})==998,
+          "faulting value data");
+    check(p("RegEnumValueW", {key,1,output,size,0,0,0,0})==259, "duplicate alias value");
+    check(!p("RegCloseKey", {key}) && p("RegEnumKeyW", {key,0,output,40})==6,
+          "closed enumeration handle");
+}
+
+void legacy_registry(const fs::path& prefix) {
+    // Independent encoder for the prefix's original TRG1 record layout.
+    fs::create_directories(prefix / ".transmute");
+    const auto db = prefix / ".transmute" / "registry-v1";
+    {
+        std::ofstream out(db,std::ios::binary);
+        auto scalar = [&](auto value) { out.write(reinterpret_cast<const char*>(&value),sizeof(value)); };
+        auto blob = [&](std::string_view s) { scalar(unsigned(s.size())); out.write(s.data(),s.size()); };
+        out << "TRG1";
+        scalar(Va{7});
+        scalar(6u);
+        Va id=0;
+        for (auto s : {"hkcr","hkcu","hklm","hku","hkcc","hkcu\\old"}) {
+            blob(s);
+            scalar(++id);
+            scalar(unsigned(id==6));
+        }
+        blob("legacy");
+        scalar(3u);
+        blob("original");
+    }
+    Process p(prefix);
+    p.string(path,u"Old");
+    auto key=p.reopen(hkcu,all_access);
+    p.memory.write(size,32u);
+    check(!p("RegEnumValueA", {key,0,output,size,0,0,0,type})
+          && Call(p.memory,{}).narrow(output)=="legacy" && p.memory.read<unsigned>(type)==8,
+          "legacy value enumeration");
+    auto tag = [&] {
+        char magic[4];
+        check(bool(std::ifstream(db,std::ios::binary).read(magic,4)),"state header");
+        return std::string(magic,4);
+    };
+    check(tag()=="TRG1", "query rewrote legacy store");
+    p.string(name,u"Updated");
+    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG2", "upgrade on committed update");
+    p.string(name,"legacy");
+    p.memory.write(size,32u);
+    check(!p("RegQueryValueExA",{key,name,0,type,output,size})
+          && p.memory.read<Va>(output)==0x6c616e696769726full, "lost original value during upgrade");
+}
+
 void concurrent_writers(const fs::path& prefix) {
     Process a(prefix), b(prefix);
     const auto left = a.create(hkcu), right = b.reopen(hkcu, all_access);
@@ -190,7 +302,7 @@ void corruption(const fs::path& prefix) {
     Process p(prefix);
     p.create(hkcu);
     const auto db = prefix / ".transmute" / "registry-v1";
-    for (auto bytes : {"TRG1", "unknown", ""}) {
+    for (auto bytes : {"TRG1", "TRG2", "unknown", ""}) {
         std::ofstream(db, std::ios::binary | std::ios::trunc) << bytes;
         check(p("RegOpenKeyExW", {hkcu, path, 0, read_key, result}) == 1009, "malformed state accepted");
         check(fs::file_size(db) == std::char_traits<char>::length(bytes), "corruption overwritten");
@@ -384,6 +496,8 @@ int main(int argc, char** argv) try {
     forged_moves(scratch.path / "forged");
     confinement(scratch.path);
     concurrent_writers(scratch.path / "concurrent");
+    enumerate(scratch.path / "enumerate");
+    legacy_registry(scratch.path / "legacy");
     corruption(scratch.path / "corrupt");
     std::printf("registry_reopen_delete_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());

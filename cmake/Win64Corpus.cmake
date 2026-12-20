@@ -261,3 +261,11 @@ add_test(NAME win64_corpus_crt_time
 set_tests_properties(win64_corpus_crt_time PROPERTIES TIMEOUT 40)
 
 win64_test(crt_time_tests runtime/crt_time_tests.cpp win64_runtime)
+
+win64_import_library(fx_registry_enum "${corpus_local}")
+win64_fixture(fx_registry_enum SOURCE "${corpus_local}/registry_enum.c" ENTRY entry
+    LIBS "${kernel_lib}" "${guest_dir}/fx_registry_enum.lib")
+add_test(NAME win64_corpus_registry_enum
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/registry_enum.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_registry_enum.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_registry_enum PROPERTIES TIMEOUT 90)
