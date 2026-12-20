@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/process.hpp"
+#include "win64/runtime/console.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/named_pipes.hpp"
@@ -111,6 +112,8 @@ struct Object {
     int stream{-1};
     Dword access{UINT32_MAX};
     std::shared_ptr<Job> job{};
+    std::shared_ptr<Console> console{};
+    Console::Device device{Console::Device::none};
 };
 
 void check_buffer(Memory& memory, Va address, Va length, unsigned access = Write) {
@@ -244,6 +247,7 @@ struct ProcessApi::Impl {
     bool wait_children{};
     std::vector<ChildPtr> supervised;
     NamedPipes named;
+    std::shared_ptr<Console> console;
     Cancellation stop;
     std::mutex mutex;
     std::map<Va, Object> handles;
@@ -292,6 +296,66 @@ struct ProcessApi::Impl {
         return 1;
     }
 
+    void set_standard(Memory& memory, const std::array<Va,3>& tokens) {
+        if (parameters) memory.write(parameters+0x20,tokens);
+        assigned = tokens;
+    }
+
+    Va console_settings(std::unique_lock<std::mutex>& lock, std::string_view name, Call& call) {
+        if (name == "AllocConsole") {
+            if (console) throw FileError(5,"guest already has a console");
+            auto session = std::make_shared<Console>();
+            std::array<Va,3> tokens{};
+            try {
+                for (unsigned i=0; i<tokens.size(); ++i) {
+                    Object item{};
+                    item.flags = inherit;
+                    item.console = session;
+                    item.device = i ? Console::Device::output : Console::Device::input;
+                    tokens[i] = add(std::move(item));
+                }
+                set_standard(call.memory,tokens);
+            } catch (...) {
+                for (auto handle : tokens) if (handle) handles.erase(handle);
+                throw;
+            }
+            console = std::move(session);
+            return 1;
+        }
+        if (name == "FreeConsole") {
+            if (!console) return 1;
+            std::array<Va,3> tokens{};
+            for (unsigned i=0; i<tokens.size(); ++i) {
+                const auto token = standard_token(call.memory,i);
+                const auto it = handles.find(token);
+                if (it == handles.end() || it->second.console != console) tokens[i] = token;
+            }
+            set_standard(call.memory,tokens);
+            std::erase_if(handles,[&](const auto& pair) { return pair.second.console == console; });
+            auto session = std::move(console);
+            lock.unlock();
+            session->detach();
+            return 1;
+        }
+        auto session = console;
+        if (!session) throw FileError(6,"guest has no console");
+        lock.unlock();
+        return session->settings(name,call);
+    }
+
+    std::optional<Va> open_console(Call& call, bool wide) {
+        const auto device = Console::device(call,wide);
+        if (device == Console::Device::none) return std::nullopt;
+        if (!console) throw FileError(6,"guest has no console");
+        if (Dword(call.arg(4)) != 3) throw FileError(87,"console requires OPEN_EXISTING");
+        Object item{};
+        item.console = console;
+        item.device = device;
+        item.flags = inheritance(call.memory,call.arg(3));
+        item.access = Dword(call.arg(1));
+        return add(std::move(item));
+    }
+
     Va open_process(Call& call) {
         const auto id = Dword(call.arg(2));
         Object object{};
@@ -322,7 +386,7 @@ struct ProcessApi::Impl {
         auto local = [&](Va value) {
             if (value == UINT64_MAX) return true;
             const auto& item = get(value);
-            return !item.child && !item.pipe && !item.job && item.stream < 0 && (item.access & 0x40);
+            return !item.child && !item.pipe && !item.job && !item.console && item.stream < 0 && (item.access & 0x40);
         };
         if (!local(call.arg(0))) throw FileError(6,"nonlocal source process");
         Object source{};
@@ -375,7 +439,8 @@ struct ProcessApi::Impl {
         auto as_process = [&](Va handle, Dword access) -> ChildPtr {
             if (handle == UINT64_MAX) return {};
             const auto& item = get(handle);
-            if (item.thread || item.pipe || item.stream >= 0 || item.job) throw FileError(6,"not a process");
+            if (item.thread || item.pipe || item.stream >= 0 || item.job || item.console)
+                throw FileError(6,"not a process");
             if ((item.access & access) != access) throw FileError(5,"insufficient process access");
             return item.child;
         };
@@ -542,6 +607,8 @@ struct ProcessApi::Impl {
 
     std::optional<Va> invoke(std::string_view name, Call& call) {
         std::unique_lock lock(mutex);
+        if (name == "CreateFileW" || name == "CreateFileA") return open_console(call,name.ends_with('W'));
+        if (Console::global(name)) return console_settings(lock,name,call);
         if (name == "GetStdHandle" || name == "SetStdHandle") return standard_api(call,name == "SetStdHandle");
         if (name == "OpenProcess") return open_process(call);
         if (name.ends_with("JobObject") || name.starts_with("CreateJobObject") ||
@@ -550,6 +617,8 @@ struct ProcessApi::Impl {
         if (name == "CreatePipe") return create_pipe(call);
         if (name == "CreateProcessW" || name == "CreateProcessA") return launch(call, name.ends_with('W'));
         const auto handle = call.arg(0);
+        if (Console::supports(name) && !get(handle).console)
+            throw FileError(6,"handle is not attached to a console");
         if (name == "NtQueryInformationFile" || name == "NtQueryVolumeInformationFile") {
             if (handle >= 0x100 && handle <= 0x102) {
                 const auto index = unsigned(handle - 0x100);
@@ -561,6 +630,8 @@ struct ProcessApi::Impl {
             const auto it = handles.find(handle);
             if (it == handles.end()) return 0xc0000008u;
             const auto& object = it->second;
+            if (object.console)
+                return stream_information(name,call,2,object.device == Console::Device::input,object.access,false);
             if (object.stream >= 0)
                 return stream_information(name,call,Pipe::standard_type(object.stream),!object.stream,object.access,
                                           !object.stream && input && input->nowait());
@@ -670,6 +741,12 @@ struct ProcessApi::Impl {
             return 1;
         }
         check_access(object.access);
+        if (object.console) {
+            if (name == "WaitForSingleObjectEx" && call.arg(2)) return std::nullopt;
+            const auto snapshot = object;
+            lock.unlock();
+            return snapshot.console->invoke(name,call,snapshot.device,snapshot.access,stop);
+        }
         if (object.stream >= 0) return stream(unsigned(object.stream));
         if (name == "GetFileType") {
             if (!object.pipe) throw FileError(6, "not a pipe");
@@ -727,6 +804,11 @@ WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
     if (it == impl_->handles.end()) return {{},6};
     const auto& object = it->second;
     if (object.job || object.pipe || object.stream >= 0) return {{},6};
+    if (object.console) {
+        if (object.device != Console::Device::input) return {{},6};
+        if (!(object.access & 0x90100001u)) return {{},5};
+        return object.console->wait_source(std::move(wake));
+    }
     if (!(object.access & 0x100000)) return {{},5}; // SYNCHRONIZE
     if (!object.child) return {[] { return false; }};
     auto child = object.child;
@@ -751,17 +833,19 @@ ChildReport ProcessApi::finish_children() {
 }
 
 bool ProcessApi::supports(std::string_view name) {
-    return std::ranges::find(names, name) != std::end(names) || NamedPipes::supports(name);
+    return std::ranges::find(names, name) != std::end(names) || NamedPipes::supports(name) || Console::supports(name);
 }
 
 std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
     if (!supports(name)) return std::nullopt;
     // The local pipe namespace and its handle tokens never cross into the
     // disk path resolver or the anonymous pipe/process handle table.
-    if (!name.starts_with("CreateProcess") && !name.starts_with("GetStartupInfo") && name != "CreatePipe") {
+    const bool console = Console::supports(name);
+    if (!console && !name.starts_with("CreateProcess") && !name.starts_with("GetStartupInfo") && name != "CreatePipe") {
         if (auto result = impl_->named.dispatch(name,call)) return result;
     }
-    if (std::ranges::find(names,name) == std::end(names)) return std::nullopt;
+    if (!console && name != "CreateFileW" && name != "CreateFileA" &&
+        std::ranges::find(names,name) == std::end(names)) return std::nullopt;
     try {
         return impl_->invoke(name, call);
     } catch (const FileError& error) {
@@ -771,7 +855,7 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
     } catch (const std::bad_alloc&) {
         call.error(8);
     }
-    if (name == "GetStdHandle") return UINT64_MAX;
+    if (name == "GetStdHandle" || name == "CreateFileA" || name == "CreateFileW") return UINT64_MAX;
     return name.starts_with("WaitForSingleObject") ? UINT32_MAX : 0;
 }
 

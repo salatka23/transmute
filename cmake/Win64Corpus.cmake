@@ -241,3 +241,13 @@ add_test(NAME win64_python_embed
         "${guest_dir}/fx_python_embed.exe" "${CMAKE_CURRENT_BINARY_DIR}"
         "${WIN64_PYTHON35}" "${WIN64_PYTHON353_SOURCE}" embed)
 set_tests_properties(win64_python_embed PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+
+win64_import_library(fx_console "${corpus_local}")
+win64_fixture(fx_console SOURCE "${corpus_local}/console.c" ENTRY entry
+    LIBS "${guest_dir}/fx_console.lib")
+add_test(NAME win64_corpus_console
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_console.exe" "${corpus_local}/console.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_console PROPERTIES TIMEOUT 20)
+
+win64_test(console_tests runtime/console_tests.cpp win64_runtime)

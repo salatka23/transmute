@@ -36,8 +36,7 @@ bool Platform::supports(std::string_view name) {
         "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GetSystemTimeAsFileTime",
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
-        "GetProcessTimes","GetConsoleMode","SetConsoleMode","GetConsoleScreenBufferInfo",
-        "SetConsoleCtrlHandler","GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP",
+        "GetProcessTimes","SetConsoleCtrlHandler","GetACP","GetOEMCP",
         "IsWow64Process","IsWow64Process2","OpenProcessToken","LookupPrivilegeValueW",
         "InitializeSecurityDescriptor","GetSecurityDescriptorControl",
         "SetSecurityDescriptorDacl","GetSecurityDescriptorDacl",
@@ -471,9 +470,6 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         return 1;
     }
     if (name == "GetACP" || name == "GetOEMCP") return 65001;
-    // The host connects the guest's standard handles to byte streams.
-    if (name == "GetConsoleMode" || name == "SetConsoleMode" || name == "GetConsoleScreenBufferInfo" ||
-        name == "GetConsoleCP" || name == "GetConsoleOutputCP") return fail(6);
     if (name == "SetConsoleCtrlHandler") {
         std::lock_guard lock(mutex_);
         const auto fn = c.arg(0);

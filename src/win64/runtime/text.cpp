@@ -91,6 +91,24 @@ std::optional<std::u16string> legacy_decode(std::string_view text, CFStringEncod
     return out;
 }
 
+std::optional<std::string> legacy_encode(std::u16string_view text, CFStringEncoding enc,
+                                          UInt8 replacement, bool& replaced) {
+    auto string = CFStringCreateWithCharacters(nullptr,reinterpret_cast<const UniChar*>(text.data()),text.size());
+    if (!string) return std::nullopt;
+    std::string out(text.size(),0);
+    auto range = CFRangeMake(0,static_cast<CFIndex>(text.size()));
+    CFIndex used = 0;
+    auto encode = [&](UInt8 loss) {
+        return CFStringGetBytes(string,range,enc,loss,false,reinterpret_cast<UInt8*>(out.data()),out.size(),&used);
+    };
+    replaced = encode(0) != range.length;
+    bool ok = !replaced || encode(replacement) == range.length;
+    CFRelease(string);
+    if (!ok) return std::nullopt;
+    out.resize(used);
+    return out;
+}
+
 Va code_page_info(Call& c, std::string_view name) {
     const bool extended = name != "GetCPInfo";
     const auto dst = c.arg(extended ? 2 : 1);
@@ -180,24 +198,35 @@ Va convert(Call& c, bool wide_input) {
         }
     }
     const auto replacement = c.arg(6) ? c.memory.read<unsigned char>(c.arg(6)) : static_cast<unsigned char>('?');
-    auto string = CFStringCreateWithCharacters(nullptr,reinterpret_cast<const UniChar*>(text.data()),text.size());
-    if (!string) return fail(1113);
-    std::string out(text.size(),0);
-    auto range = CFRangeMake(0,static_cast<CFIndex>(text.size()));
-    CFIndex used = 0;
-    auto encode = [&](UInt8 loss) {
-        return CFStringGetBytes(string,range,enc,loss,false,reinterpret_cast<UInt8*>(out.data()),out.size(),&used);
-    };
-    const bool replaced = encode(0) != range.length;
-    bool ok = !replaced || encode(replacement) == range.length;
-    CFRelease(string);
-    if (!ok) return fail(1113);
+    bool replaced{};
+    auto out = legacy_encode(text,enc,replacement,replaced);
+    if (!out) return fail(1113);
     if (c.arg(7)) c.memory.write<unsigned>(c.arg(7),replaced);
-    out.resize(used);
-    return output(c,dst,capacity,out);
+    return output(c,dst,capacity,*out);
 }
 
 } // namespace
+
+bool Text::valid_code_page(unsigned cp) {
+    return cp > 3 && encoding(cp) != kCFStringEncodingInvalidId;
+}
+
+std::u16string Text::decode_bytes(unsigned cp, std::string_view text) {
+    if (!valid_code_page(cp)) throw FileError(87,"unsupported code page");
+    if (text.empty()) return {};
+    if (cp == 65001) return decode_lossy(text);
+    if (auto result = legacy_decode(text,encoding(cp))) return std::move(*result);
+    throw FileError(1113,"invalid code page input");
+}
+
+std::string Text::encode_bytes(unsigned cp, std::u16string_view text) {
+    if (!valid_code_page(cp)) throw FileError(87,"unsupported code page");
+    if (text.empty()) return {};
+    if (cp == 65001) return encode_lossy(std::u16string(text));
+    bool replaced{};
+    if (auto result = legacy_encode(text,encoding(cp),'?',replaced)) return std::move(*result);
+    throw FileError(1113,"unencodable code point");
+}
 
 std::uint16_t Text::character_flags(char16_t ch) {
     return character_types[type_pages[type_index[ch >> 8]][ch & 255]][0] & 0x1ffu;
