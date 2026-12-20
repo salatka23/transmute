@@ -192,6 +192,9 @@ win64_fixture(file_io LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
 win64_integration(m3_jit_smc jit_smc)
 win64_integration(m3_seh seh)
+win64_fixture(seh_callback LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"
+    FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
+win64_integration(m3_seh_callback seh_callback)
 set(abi_tests "${PROJECT_SOURCE_DIR}/tests/win64/abi")
 win64_import_library(cxx_vcr "${abi_tests}")
 win64_fixture(cxx_eh SOURCE "${abi_tests}/cxx_eh.cpp"
@@ -203,7 +206,12 @@ win64_fixture(cxx_nested SOURCE "${abi_tests}/cxx_nested.cpp"
     FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
 add_test(NAME win64_m3_cxx_nested COMMAND "${Python3_EXECUTABLE}" -B "${abi_tests}/cxx_nested.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_nested.exe" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(win64_m3_cxx_nested PROPERTIES TIMEOUT 35)
+win64_fixture(cxx_unoptimized SOURCE "${abi_tests}/cxx_nested.cpp"
+    LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}"
+    FLAGS -O0 -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
+add_test(NAME win64_m3_cxx_unoptimized COMMAND "${Python3_EXECUTABLE}" -B "${abi_tests}/cxx_nested.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_unoptimized.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m3_cxx_nested win64_m3_cxx_unoptimized PROPERTIES TIMEOUT 35)
 win64_fixture(cxx_sender DLL ENTRY DllMain SOURCE "${abi_tests}/cxx_sender.cpp"
     LIBS "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}" "${abi_tests}/cxx_packet.hpp"
     FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions
