@@ -18,6 +18,7 @@ struct OpenFile {
     std::size_t next{};
     std::u16string pattern;
     CompletionPorts::Binding completion;
+    std::uint32_t access{}, mode{};
 };
 
 bool nt_file_service(std::string_view name);

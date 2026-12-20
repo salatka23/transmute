@@ -37,6 +37,24 @@ int main(void) {
     buf[0] = 2;
     if (update(file,&io,buf,8,14) || query(file,&io,buf,8,14) || buf[0] != 2) return 30;
     if (query(file,&io,buf,7,14) != 0xc0000004 || query(file,&io,buf,8,14) || buf[0] != 2) return 31;
+    if (query(file,&io,buf,4,8) || io.info != 4 || ((DWORD*)buf)[0] != 0x12019f) return 39;
+    if (query(file,&io,buf,4,16) || io.info != 4 || ((DWORD*)buf)[0] != 0x20) return 40;
+    buf[13] = 0x1122334455667788;
+    if (query(file,&io,buf,103,18) != 0xc0000004 || io.info) return 41;
+    if (query(file,&io,buf,104,18) != 0x80000005 || io.info != 104 || io.status != 0x80000005 ||
+        buf[6] != 5 || ((DWORD*)buf)[14] != 1 || ((BYTE*)buf)[61] || !buf[8] ||
+        ((DWORD*)buf)[19] != 0x12019f || buf[10] != 2 || ((DWORD*)buf)[22] != 0x20 ||
+        ((DWORD*)buf)[24] != 18 || memcmp((BYTE*)buf+100,L"\\n",4) ||
+        buf[13] != 0x1122334455667788) return 42;
+    if (query(file,&io,buf,sizeof buf,18) || io.status || io.info != 118 ||
+        memcmp((BYTE*)buf+100,L"\\nt\\alpha",18)) return 43;
+    buf[3] = 123;
+    if (volume(file,&io,buf,23,1) != 0xc0000004 || io.info ||
+        volume(file,&io,buf,24,1) != 0x80000005 || io.info != 24 || buf[3] != 123 ||
+        ((DWORD*)buf)[2] != 0x54524e53 || ((DWORD*)buf)[3] != 18 ||
+        memcmp((BYTE*)buf+18,L"Tra",6)) return 44;
+    if (volume(file,&io,buf,sizeof buf,1) || io.info != 36 ||
+        memcmp((BYTE*)buf+18,L"Transmute",18)) return 45;
     if (volume(file,&io,buf,24,3) || io.info != 24 || !buf[0] || buf[0] < buf[1] ||
         !((DWORD*)buf)[4] || !((DWORD*)buf)[5]) return 32;
     if (control(file,NULL,NULL,NULL,&io,0xff,NULL,0,NULL,0) != 0xc0000010) return 33;

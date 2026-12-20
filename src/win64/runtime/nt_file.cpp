@@ -57,6 +57,10 @@ Bytes query(OpenFile& object, Dword kind) {
     case 7: case 17: // No extended-attribute payload or alignment constraint.
         result.resize(4);
         break;
+    case 8: // FileAccessInformation
+        result.resize(4);
+        put(result, 0, object.access);
+        break;
     case 9: { // FileNameInformation, relative to the virtual volume.
         auto name = std::u16string_view(object.path).substr(2);
         result.resize(4 + 2*name.size());
@@ -68,6 +72,27 @@ Bytes query(OpenFile& object, Dword kind) {
         result.resize(8);
         put(result, 0, object.file->seek(0, 1));
         break;
+    case 16: // FileModeInformation
+        result.resize(4);
+        put(result, 0, object.mode);
+        break;
+    case 18: { // FILE_ALL_INFORMATION, followed by a counted name, no NUL.
+        const auto name = std::u16string_view(object.path).substr(2);
+        result.resize(100 + 2 * name.size());
+        times(result, 0, info);
+        put(result, 32, info.attributes);
+        put(result, 40, allocation(info.size));
+        put(result, 48, info.size);
+        put(result, 56, 1u);
+        result[61] = std::byte(bool(info.attributes & 0x10));
+        put(result, 64, info.index);
+        put(result, 76, object.access);
+        put(result, 80, object.file->seek(0, 1));
+        put(result, 88, object.mode);
+        put(result, 96, static_cast<Dword>(2 * name.size()));
+        std::memcpy(result.data() + 100, name.data(), name.size() * 2);
+        break;
+    }
     case 34: // FileNetworkOpenInformation
         result.resize(56);
         times(result, 0, info);
@@ -247,7 +272,19 @@ Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& c) 
             update(*object, c, kind, size);
             return finish(0);
         }
-        const auto data = name == "NtQueryVolumeInformationFile" ? volume(files, kind) : query(*object, kind);
+        const bool on_volume = name == "NtQueryVolumeInformationFile";
+        const auto data = on_volume ? volume(files, kind) : query(*object, kind);
+        const auto minimum = on_volume ? (kind == 1 ? 24u : kind == 5 ? 16u : 0u) :
+                                       (kind == 9 ? 8u : kind == 18 ? 104u : 0u);
+        if (minimum) {
+            if (size < minimum) return finish(bad_length);
+            // The basic record and full UTF-16 byte count survive truncation.
+            // Callers asking only for attributes often pass exactly sizeof.
+            if (data.size() > size) {
+                c.memory.write(c.arg(2),data.data(),size);
+                return finish(overflow,size);
+            }
+        }
         if (data.size() > size) return finish(bad_length);
         c.memory.write(c.arg(2), data.data(), data.size());
         return finish(0, data.size());

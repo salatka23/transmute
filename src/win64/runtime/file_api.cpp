@@ -538,7 +538,17 @@ struct FileApi::Impl {
             auto object = files.open(path, r.dword(1), r.dword(2), r.dword(4), r.dword(5));
             if (r.dword(4) == 2 || r.dword(4) == 4) r.call.error(object->existed() ? 183 : 0);
             OpenFile file{std::move(object), std::move(path), {}, 0, {}, {}};
-            file.completion.overlapped = r.dword(5) & 0x40000000u;
+            const auto access = r.dword(1), flags = r.dword(5);
+            file.completion.overlapped = flags & 0x40000000u;
+            file.access = access & 0x0fffffffu;
+            if (access & 0x80000000u) file.access |= 0x120089u; // FILE_GENERIC_READ
+            if (access & 0x40000000u) file.access |= 0x120116u; // FILE_GENERIC_WRITE
+            if (access & 0x20000000u) file.access |= 0x1200a0u; // FILE_GENERIC_EXECUTE
+            if (access & 0x10000000u) file.access |= 0x1f01ffu; // FILE_ALL_ACCESS
+            file.mode = file.completion.overlapped ? 0u : 0x20u;
+            if (flags & 0x80000000u) file.mode |= 2; // FILE_WRITE_THROUGH
+            if (flags & 0x08000000u) file.mode |= 4; // FILE_SEQUENTIAL_ONLY
+            if (flags & 0x20000000u) file.mode |= 8; // FILE_NO_INTERMEDIATE_BUFFERING
             return add(std::move(file));
         }
         if (op == "CreateDirectory") files.make_directory(r.path(0));

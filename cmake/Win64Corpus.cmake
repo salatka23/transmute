@@ -131,6 +131,13 @@ foreach(workload version eval v8 wasm)
     endforeach()
 endforeach()
 
+foreach(engine interp jit)
+    add_test(NAME "win64_node_files_${engine}"
+        COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/node_files.py" "$<TARGET_FILE:transmute-win64>"
+            --engine "${engine}" --exe "${WIN64_NODE}")
+    set_tests_properties("win64_node_files_${engine}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+endforeach()
+
 win64_fixture(fx_function_tables SOURCE "${corpus_local}/function_tables.c" ENTRY main
     FLAGS -funwind-tables HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
     LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
