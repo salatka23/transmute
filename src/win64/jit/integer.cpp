@@ -428,7 +428,11 @@ void IntegerCode::count_branch(const Decoded& d) {
 
 void guest_trap(Frame* f, Cpu* cpu, unsigned code) noexcept {
     try {
-        throw CpuFault(code,cpu->rip,code == 0x80000003 ? "x64 INT3 breakpoint" : "x64 #UD illegal instruction");
+        const char* message = "x64 #UD illegal instruction";
+        if (code == 0x80000003) message = "x64 INT3 breakpoint";
+        if (code == 0xc0000096) message = "x64 privileged instruction";
+        if (code == 0xc0000409) message = "x64 INT 29h fast-fail";
+        throw CpuFault(code,cpu->rip,message);
     } catch (...) {
         *f->error = std::current_exception();
         f->failed = 1;

@@ -259,6 +259,15 @@ private:
         }
         case 0xc9: return set(Op::Leave, reg(Rbp, stack_width()));
         case 0xcc: return set(Op::Int3);
+        case 0xcd:
+            if (byte() == 0x29) return set(Op::FastFail);
+            fail("unsupported software interrupt");
+        // Guest CPL3, IOPL=0, no ports enabled. Deny these before
+        // evaluating any implicit string or stack addresses.
+        case 0xe4: case 0xe5: case 0xe6: case 0xe7: byte(); return set(Op::Privileged);
+        case 0xec: case 0xed: case 0xee: case 0xef:
+        case 0x6c: case 0x6d: case 0x6e: case 0x6f:
+        case 0xf4: case 0xfa: case 0xfb: return set(Op::Privileged);
         case 0xe0: case 0xe1: case 0xe2: return relative(Op::Loop, 8, b & 3);
         case 0xe3: return relative(Op::Jcxz, 8);
         case 0xe8: return relative(Op::Call, 32);
@@ -847,8 +856,18 @@ private:
             switch (byte()) {
             case 0xd0: return x87_op(x87::Action::ReadXcr);
             case 0xd1: return x87_op(x87::Action::WriteXcr);
+            case 0xf8: return set(Op::Privileged); // SWAPGS
             default: fail();
             }
+        case 0x06: case 0x08: case 0x09: // CLTS, INVD, WBINVD
+        case 0x30: case 0x32: return set(Op::Privileged); // WRMSR, RDMSR
+        case 0x20: case 0x21: case 0x22: case 0x23: {
+            // MOV to/from CRn and DRn always names a GPR. ModR/M.mod
+            // is ignored, even when it would normally introduce a SIB.
+            const auto number = ((byte() >> 3) & 7) | ((rex_ & 4) << 1);
+            const bool valid = (b & 1) ? number < 8 : ((0x11d >> number) & 1); // CR0,2,3,4,8
+            return set(valid ? Op::Privileged : Op::Ud2);
+        }
         case 0x0b: return set(Op::Ud2);
         case 0x0d: {
             // PREFETCH, PREFETCHW and PREFETCHWT1 are nonfaulting hints.

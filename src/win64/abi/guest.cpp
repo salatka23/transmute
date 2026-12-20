@@ -68,6 +68,10 @@ void GuestThread::run_until_return() {
                 if (!exception || !exception(*this, fault.guard ? 0x80000001u : 0xc0000005u, cpu.rip, info))
                     throw;
             } catch (const CpuFault& fault) {
+                if (fault.code == GuestFastFail::code) {
+                    if (stop) stop->store(true,std::memory_order_relaxed);
+                    throw GuestFastFail{fault.address,cpu.gpr[Rcx]};
+                }
                 if (!exception || !exception(*this,fault.code,fault.address,{})) throw;
             }
         }

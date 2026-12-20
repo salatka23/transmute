@@ -28,9 +28,13 @@ constexpr auto make_x87_entries(std::index_sequence<I...>) {
     return std::array<X87Entry,x87::count>{x87_entry<I>...};
 }
 
+bool trap(Op op) {
+    return op == Op::Int3 || op == Op::Ud2 || op == Op::Privileged || op == Op::FastFail;
+}
+
 bool branch(Op op) {
     return op == Op::Jmp || op == Op::Jcc || op == Op::Call || op == Op::Ret ||
-           op == Op::Jcxz || op == Op::Loop || op == Op::Int3 || op == Op::Ud2 ||
+           op == Op::Jcxz || op == Op::Loop || trap(op) ||
            op == Op::Movs || op == Op::Lods || op == Op::Stos || op == Op::Cmps || op == Op::Scas;
 }
 
@@ -40,7 +44,7 @@ bool may_fault(const Decoded& d) {
         || d.op == Op::Div || d.op == Op::Idiv
         || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop
         || d.op == Op::Leave || d.op == Op::Pushf || d.op == Op::Popf
-        || d.op == Op::Int3 || d.op == Op::Ud2;
+        || trap(d.op);
 }
 
 bool defines_status(Op op) {
@@ -727,10 +731,11 @@ class Emitter : public IntegerCode {
             break;
         case Op::Loop: case Op::Jcxz: count_branch(d); break;
         case Op::Fence: emit(0xd5033bbf); break; // DMB ISH
-        case Op::Int3: case Op::Ud2:
+        case Op::Int3: case Op::Ud2: case Op::Privileged: case Op::FastFail:
             mov(0,frame);
             mov(1,cpu);
-            imm(2,d.op == Op::Int3 ? 0x80000003 : 0xc000001d);
+            imm(2,d.op == Op::Int3 ? 0x80000003 : d.op == Op::Ud2 ? 0xc000001d :
+                  d.op == Op::Privileged ? 0xc0000096 : 0xc0000409);
             helper(offsetof(Frame,trap));
             check();
             break;
@@ -881,6 +886,7 @@ bool supported(const Decoded& d) {
     case Op::Pop: case Op::Leave: case Op::Pushf: case Op::Popf:
     case Op::Clc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
     case Op::Loop: case Op::Jcxz: case Op::Fence: case Op::Int3: case Op::Ud2:
+    case Op::Privileged: case Op::FastFail:
     case Op::Rol: case Op::Ror: case Op::Rcl: case Op::Rcr: case Op::Shld: case Op::Shrd:
         return true;
     default: return false;

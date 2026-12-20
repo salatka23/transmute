@@ -23,6 +23,14 @@ struct GuestTransfer : std::runtime_error {
         : std::runtime_error("continuation outside guest stack"), context(state) {}
 };
 
+// A fast-fail is a noncontinuable second-chance failure. Unwind native
+// dispatchers straight to the process boundary, bypassing guest handlers.
+struct GuestFastFail {
+    static constexpr std::uint32_t code = 0xc0000409;
+    Va address;
+    Va reason;
+};
+
 struct GuestThread {
     Memory& memory;
     Engine engine;

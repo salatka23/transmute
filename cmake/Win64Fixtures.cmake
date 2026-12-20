@@ -186,6 +186,12 @@ win64_integration(m3_unwind unwind)
 win64_fixture(context SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/abi/context.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}" FLAGS -mavx)
 win64_integration(x87_context context)
+win64_fixture(fastfail SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/abi/fastfail.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
+add_test(NAME win64_fastfail COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/win64/abi/fastfail.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/fastfail.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_fastfail PROPERTIES TIMEOUT 60)
 win64_integration(m3_file_io file_io)
 win64_fixture(threads_tls LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-unroll-loops LINK_FLAGS /include:_tls_used)

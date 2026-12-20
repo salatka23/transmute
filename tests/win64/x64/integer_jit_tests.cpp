@@ -244,6 +244,62 @@ void control(Pair& p) {
     check(cpu.gpr[Rcx] == (Va{1} << 32) && cpu.rip == code + 9, "JECXZ tests, never decrements");
 }
 
+// Intel SDM Vol. 2 CPL and IOPL checks, with a guest running at CPL3,
+// no I/O permissions, and the Windows x64 INT 29h fast-fail convention.
+void privilege_matrix(Pair& p) {
+    constexpr unsigned priv = 0xc0000096, ud = 0xc000001d;
+    const auto started = std::chrono::steady_clock::now();
+    const auto before = p.jit.counters();
+    unsigned probes = 0;
+    auto test = [&](const Bytes& bytes, unsigned expected = priv) {
+        Bytes block{0x83,0xc3,1}; // add ebx,1
+        block.insert(block.end(),bytes.begin(),bytes.end());
+        block.insert(block.end(),{0x31,0xc0});
+        p.install(block);
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.gpr[Rax] = 0x11223344;
+            cpu.gpr[Rcx] = 0xfedcba9876543210ULL;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rsp] = cpu.gpr[Rsi] = cpu.gpr[Rdi] = end; // no usable stack or string operand
+            const auto prior = engine->counters().instructions();
+            bool caught = false;
+            try {
+                if (engine == &p.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const CpuFault& e) {
+                caught = e.address == code + 3 && e.code == expected;
+            }
+            check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+                  cpu.gpr[Rax] == 0x11223344 && cpu.gpr[Rcx] == 0xfedcba9876543210ULL &&
+                  cpu.gpr[Rsp] == end && cpu.gpr[Rsi] == end && cpu.gpr[Rdi] == end &&
+                  engine->counters().instructions() == prior + 1, "imprecise privileged or fast-fail trap");
+        }
+        check(decode(p.reference,code+3).next == code+3+bytes.size(), "wrong trap instruction length");
+        ++probes;
+    };
+    test({0xcd,0x29},0xc0000409);
+    for (const Bytes& b : {Bytes{0xf4},Bytes{0xfa},Bytes{0xfb},Bytes{0x0f,0x06},Bytes{0x0f,0x08},
+                          Bytes{0x0f,0x09},Bytes{0x0f,0x30},Bytes{0x0f,0x32},Bytes{0x0f,0x01,0xf8},
+                          Bytes{0x0f,0x20,0xc0},Bytes{0x44,0x0f,0x22,0xc1},Bytes{0x0f,0x21,0xf9},
+                          Bytes{0x0f,0x23,0xc0},Bytes{0x0f,0x20,0x04}}) test(b);
+    for (std::uint8_t op = 0; op < 4; ++op) {
+        test({std::uint8_t(0xe4+op),0xff}); // immediate port
+        test({std::uint8_t(0xec+op)});      // DX port
+        test({std::uint8_t(0x6c+op)});      // INS/OUTS
+    }
+    for (const Bytes& b : {Bytes{0xf0,0xcd,0x29},Bytes{0xf0,0xfb},Bytes{0xf0,0x0f,0x20,0xc0},
+                          Bytes{0x0f,0x20,0xc8},Bytes{0x44,0x0f,0x22,0xc8},Bytes{0x44,0x0f,0x21,0xc0}})
+        test(b,ud);
+    const auto c = p.jit.counters();
+    check(c.jit_blocks - before.jit_blocks == probes && c.jit_instructions - before.jit_instructions == probes &&
+          !c.fallback, "privileged traps did not use precise JIT exits");
+    std::printf("CPL3 probes=%u jit=%llu bytes=%llu fallback=%llu %.3f ms\n",probes,
+                c.jit_instructions - before.jit_instructions,c.code_bytes - before.code_bytes,c.fallback,
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+}
+
 void control_faults(Pair& p) {
     for (const Bytes& bytes : {Bytes{0xcc},Bytes{0x0f,0x0b},Bytes{0x0f,0x01,0xd0},Bytes{0x0f,0x01,0xd1},
                                Bytes{0xf0,0x0f,0x01,0xd0},Bytes{0xf0,0x01,0xc0},
@@ -781,6 +837,7 @@ void strings(Pair& p) {
 
 int main() try {
     Pair pair;
+    privilege_matrix(pair);
     known(pair);
     shifts(pair);
     prefetch(pair);

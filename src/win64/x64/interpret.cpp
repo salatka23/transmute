@@ -534,6 +534,8 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
         break;
     }
     case Op::Fence: std::atomic_thread_fence(std::memory_order_seq_cst); break;
+    case Op::FastFail: throw CpuFault(0xc0000409, d.rip, "x64 INT 29h fast-fail");
+    case Op::Privileged: throw CpuFault(0xc0000096, d.rip, "x64 privileged instruction");
     case Op::Int3: throw CpuFault(0x80000003, d.rip, "x64 INT3 breakpoint");
     case Op::Ud2: throw CpuFault(0xc000001d, d.rip, "x64 #UD illegal instruction");
     case Op::Simd: interpret_simd(cpu, memory, d); break;

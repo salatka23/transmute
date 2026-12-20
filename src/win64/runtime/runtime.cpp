@@ -115,8 +115,9 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     t.service = [this](GuestThread& thread) { dispatch(thread); };
 }
 
-std::uint32_t Runtime::run() {
+std::uint32_t Runtime::run() try {
     auto stop_workers = [&] {
+        main_.stop = nullptr;
         stopping_ = true;
         once_.request_stop();
         process_.request_stop();
@@ -128,6 +129,8 @@ std::uint32_t Runtime::run() {
     try {
         // TLS initializers and DLL entry points can start workers before
         // main. Join them on all error paths before reporting CPU state.
+        // A worker INT 29h also stops a main thread executing pure guest code.
+        main_.stop = &stopping_;
         setup_thread(main_,1);
         load(main_,"ntdll.dll",true);
         const auto base = load(main_,options_.image.filename().string(),true,true);
@@ -159,6 +162,13 @@ std::uint32_t Runtime::run() {
     if (gui_.pending_script()) throw std::runtime_error(std::to_string(gui_.pending_script()) +
         " unconsumed event script messages, guest exit " + std::to_string(code));
     return code;
+} catch (const GuestFastFail& failure) {
+    // All workers have joined. Do not enter guest destructors or DLL detach.
+    ++stats_.exceptions;
+    std::fprintf(stderr,"transmute-win64: noncontinuable fast-fail 0x%08x at guest RIP 0x%llx (RCX=0x%llx)\n",
+                 GuestFastFail::code,static_cast<unsigned long long>(failure.address),
+                 static_cast<unsigned long long>(failure.reason));
+    return GuestFastFail::code;
 }
 
 bool Runtime::supports(std::string_view name) {
