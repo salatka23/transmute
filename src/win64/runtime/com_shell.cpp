@@ -24,6 +24,7 @@ constexpr Word invalid=0x80070057,bad_pointer=0x80004003,no_interface=0x80004002
 constexpr Word no_memory=0x8007000e,fail=0x80004005,not_implemented=0x80004001;
 constexpr Word path_name=0x80058000;
 constexpr std::string_view exports[]{
+    "DragAcceptFiles","DragFinish","DragQueryFileA","DragQueryFileW","DragQueryPoint",
     "SHCreateStdEnumFmtEtc",
     "SHBrowseForFolderA","SHBrowseForFolderW",
     "SHCreateItemFromParsingName","SHCreateItemFromIDList","SHCreateItemFromRelativeName",
@@ -419,6 +420,7 @@ void Com::drop_item(Memory& memory,Va item) {
 unsigned Com::item_attributes(std::u16string_view path) { return shell_->attributes(path); }
 
 std::optional<Va> Com::shell(std::string_view name,Call& c) {
+    if (name.starts_with("Drag") && shell_supports(name)) return drop_files(name,c);
     if (name=="SHCreateStdEnumFmtEtc") return clipboard_call(name,c,0);
     if (!name.starts_with(prefix) && !shell_supports(name)) return std::nullopt;
     const auto simple=name.starts_with("IL") || name.starts_with("SHGetPathFromIDList") ||

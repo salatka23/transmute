@@ -290,7 +290,7 @@ struct Automation::TypeInfos {
     // Named slots lead DISPPARAMS; the remaining positional values are in
     // reverse order. Errors report the physical argument index, including
     // when a parameter was passed by name.
-    Word invoke(Call& c,const Object& object) {
+    Word invoke(Call& c,const Object& object,Va teb) {
         const auto instance=c.arg(1),params=c.arg(4),out=c.arg(5),error=c.arg(7);
         const auto id=Long(c.arg(2));
         const auto flags=Short(c.arg(3));
@@ -366,8 +366,9 @@ struct Automation::TypeInfos {
                 m.write(word,converted);
             } else word=converted.payload;
         }
+        const auto before=entry.type==25 ? owner.error_generation(teb) : 0;
         const auto result=c.callback_fp(method(c,instance,entry.index),words,layout);
-        if (entry.type==25) return Word(result); // VT_HRESULT
+        if (entry.type==25) return owner.dispatch_error(c,teb,before,Word(result),c.arg(6)); // VT_HRESULT
         Value answer{};
         if (entry.type!=24 && entry.type) {
             answer.type=entry.type;
@@ -379,7 +380,7 @@ struct Automation::TypeInfos {
         return owner.release(c,answer);
     }
 
-    Va call(std::string_view name,Call& c) {
+    Va call(std::string_view name,Call& c,Va teb) {
         if (name=="CreateDispTypeInfo") return create_info(c);
         if (name=="CreateStdDispatch") return create_dispatch(c);
         const auto self=c.arg(0);
@@ -414,13 +415,14 @@ struct Automation::TypeInfos {
         switch (slot) {
         case 7: return names(c,*object);
         case 10: return ids(c,*object);
-        case 11: return invoke(c,*object);
+        case 11: return invoke(c,*object,teb);
         default: return not_implemented;
         }
     }
 };
 
 void Automation::bind(const RegisterService& service) {
+    bind_errors(service);
     auto types=std::make_shared<TypeInfos>(*this);
     auto bind_table=[&](const char* prefix,auto& slots) {
         for (Word slot=0;slot<slots.size();++slot)
@@ -432,9 +434,9 @@ void Automation::bind(const RegisterService& service) {
     types_=std::move(types);
 }
 
-Va Automation::type_api(std::string_view name,Call& c) {
+Va Automation::type_api(std::string_view name,Call& c,Va teb) {
     if (!types_) return no_interface;
-    try { return types_->call(name,c); }
+    try { return types_->call(name,c,teb); }
     catch (const InvalidData&) { return invalid; }
     catch (const MemoryFault&) { return bad_pointer; }
 }

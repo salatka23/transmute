@@ -113,6 +113,7 @@ void Runtime::leave_thread(GuestThread& t, unsigned id, unsigned code) {
     // guest TEB and stack can still run IUnknown callbacks.
     Call cleanup(t);
     com_.thread_exit(t.cpu.gs_base,&cleanup);
+    automation_.thread_exit(t.cpu.gs_base,&cleanup);
     if (stopping_) return;
     stl_sync_.thread_exit(threads_,id);
     std::lock_guard lock(modules_mutex_);
@@ -129,6 +130,7 @@ void Runtime::leave_thread(GuestThread& t, unsigned id, unsigned code) {
 void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
     stl_sync_.discard(id);
     com_.thread_exit(teb);
+    automation_.thread_exit(teb);
     platform_.thread_exit(teb);
     signals_.thread_exit(teb);
     registry_.thread_exit(teb);

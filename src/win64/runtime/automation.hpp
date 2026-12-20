@@ -17,11 +17,18 @@ public:
     ~Automation();
     void bind(const RegisterService& service);
     static bool supports(std::string_view name);
-    std::optional<Va> dispatch(std::string_view name, Call& call);
+    std::optional<Va> dispatch(std::string_view name, Call& call, Va teb=0);
+    void thread_exit(Va teb,Call* cleanup=nullptr);
 private:
     VirtualMemory& vm_;
     struct Arrays;
     struct TypeInfos;
+    struct Errors;
+    std::shared_ptr<Errors> errors_;
+    void bind_errors(const RegisterService& service);
+    Va error_api(std::string_view name,Call& call,Va teb);
+    Va error_generation(Va teb);
+    unsigned dispatch_error(Call& call,Va teb,Va before,unsigned status,Va output);
     std::shared_ptr<TypeInfos> types_;
     std::unique_ptr<Arrays> arrays_;
     Va array_api(std::string_view name, Call& call);
@@ -44,7 +51,7 @@ private:
     unsigned convert(Call& call, Value input, std::uint16_t target, std::uint16_t flags,
                      unsigned locale, Value& result);
     Va dispatch_api(std::string_view name, Call& call);
-    Va type_api(std::string_view name, Call& call);
+    Va type_api(std::string_view name, Call& call,Va teb);
     unsigned copy_array(Call& call, Va source, Va& result);
     unsigned destroy_array(Call& call, Va source);
 };

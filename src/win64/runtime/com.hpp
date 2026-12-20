@@ -31,6 +31,9 @@ public:
     ~Com();
     void bind(const RegisterService& service);
     void bind_clipboard(Clipboard& clipboard) { clipboard_=&clipboard; }
+    void bind_drag(const RegisterService& user32) {
+        drag_api_={user32("PeekMessageW"),user32("DispatchMessageW"),user32("SetWindowLongPtrW")};
+    }
     static bool supports(std::string_view name);
     static bool shell_supports(std::string_view name);
     std::optional<Va> shell(std::string_view name, Call& call);
@@ -40,6 +43,7 @@ public:
 private:
     struct Apartment {
         unsigned type{}, depth{}, ole{};
+        bool dragging{};
     };
     struct Server {
         Va can_unload{};
@@ -98,6 +102,16 @@ private:
     void bind_transfer(const RegisterService& service);
     Va clipboard_call(std::string_view name,Call& call,Va thread);
     void detach_clipboard(Call* cleanup,Va thread);
+    std::array<Va,3> drag_api_{};
+    struct DropTarget {
+        Va object{},thread{},hwnd{};
+        unsigned users{};
+        bool ready{},revoked{};
+    };
+    struct Drag;
+    Va drag_call(std::string_view name,Call& call,Va thread);
+    Va drop_files(std::string_view name,Call& call);
+    void detach_drag(Call* cleanup,Va thread);
     Va create_instance_{};
     std::shared_ptr<NativeStreams> streams_;
     VirtualMemory& vm_;
@@ -115,7 +129,7 @@ private:
     std::map<Va,Server> servers_; // one loader reference per in-process module
     std::map<unsigned,std::shared_ptr<Registration>> registrations_;
     unsigned next_cookie_{1}, server_references_{};
-    std::map<Va,Va> drops_;
+    std::map<Va,std::shared_ptr<DropTarget>> drops_;
     Va sta_{};
 };
 

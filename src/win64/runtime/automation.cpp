@@ -26,7 +26,7 @@ bool Automation::supports(std::string_view name) {
         "SysAllocString","SysAllocStringLen","SysAllocStringByteLen","SysFreeString",
         "SysStringLen","SysStringByteLen","VariantInit","VariantCopy","VariantCopyInd","VariantClear","PropVariantClear",
         "VariantChangeType","VariantChangeTypeEx","DispGetParam","DispGetIDsOfNames","DispInvoke",
-        "CreateDispTypeInfo","CreateStdDispatch",
+        "CreateDispTypeInfo","CreateStdDispatch","CreateErrorInfo","SetErrorInfo","GetErrorInfo",
         "SafeArrayCreate","SafeArrayCreateVector","SafeArrayDestroy","SafeArrayGetDim",
         "SafeArrayGetElemsize","SafeArrayGetLBound","SafeArrayGetUBound","SafeArrayGetVartype",
         "SafeArrayAccessData","SafeArrayUnaccessData","SafeArrayLock","SafeArrayUnlock",
@@ -167,9 +167,11 @@ unsigned Automation::dereference(Memory& m,Value& value) {
     return 0;
 }
 
-std::optional<Va> Automation::dispatch(std::string_view name,Call& c) try {
+std::optional<Va> Automation::dispatch(std::string_view name,Call& c,Va teb) try {
+    if (name=="CreateErrorInfo" || name=="SetErrorInfo" || name=="GetErrorInfo" || name.starts_with("AUTO.Error."))
+        return error_api(name,c,teb);
     if (name=="CreateDispTypeInfo" || name=="CreateStdDispatch" || name.starts_with("AUTO."))
-        return type_api(name,c);
+        return type_api(name,c,teb);
     if (name=="VariantChangeType" || name=="VariantChangeTypeEx" || name=="DispGetParam" ||
         name=="DispGetIDsOfNames" || name=="DispInvoke") return dispatch_api(name,c);
     if (name.starts_with("SafeArray") && supports(name)) return array_api(name,c);

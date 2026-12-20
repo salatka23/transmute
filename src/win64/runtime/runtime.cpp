@@ -51,6 +51,7 @@ Runtime::Runtime(Launch options)
     gui_.bind_files(files_);
     gui_.script(std::move(options_.events));
     com_.bind_clipboard(clipboard_);
+    com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
     automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
@@ -473,7 +474,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
     if (!result && (Automation::supports(name) ||
                     (service.library=="oleaut32.dll" && name.starts_with("AUTO."))))
-        result = automation_.dispatch(name,call);
+        result = automation_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Text::supports(name)) result = Text::dispatch(name,call);
     if (!result && (Toolhelp::supports(name) || name=="DuplicateHandle" ||
                     name=="SetHandleInformation" || name=="GetHandleInformation"))

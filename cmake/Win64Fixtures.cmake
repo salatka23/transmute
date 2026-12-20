@@ -836,6 +836,30 @@ add_test(NAME win64_m6_com_ole_clipboard
         "${guest_dir}/com_ole_clipboard.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_ole_clipboard PROPERTIES TIMEOUT 90)
 
+win64_import_library(ole_drag "${com_tests}")
+win64_import_library(shell_drag "${com_tests}")
+win64_import_library(drag_user "${com_tests}")
+win64_fixture(com_ole_drag SOURCE "${com_tests}/ole_drag.c"
+    LIBS "${guest_dir}/ole_drag.lib" "${guest_dir}/shell_drag.lib" "${guest_dir}/drag_user.lib"
+        "${guest_dir}/ole_clipboard.lib"
+        "${guest_dir}/activation_kernel.lib" "${guest_dir}/stream.lib" "${guest_dir}/clipboard.lib" "${guest_dir}/user32.lib"
+    HEADERS "${com_tests}/ole_clipboard.h" "${com_tests}/activation.h" "${com_tests}/stream.h")
+add_test(NAME win64_m6_com_ole_drag
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/ole_drag.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_ole_drag.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_ole_drag PROPERTIES TIMEOUT 90)
+
+win64_import_library(error_info "${com_tests}")
+win64_fixture(com_error_info SOURCE "${com_tests}/error_info.c"
+    LIBS "${guest_dir}/error_info.lib" "${guest_dir}/activation_kernel.lib" "${guest_dir}/dispatch.lib"
+        "${guest_dir}/std_dispatch.lib" "${guest_dir}/safearray.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/safearray.h"
+        "${com_tests}/dispatch.h" "${com_tests}/std_dispatch.h")
+add_test(NAME win64_m6_com_error_info
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/error_info.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_error_info.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_error_info PROPERTIES TIMEOUT 90)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"

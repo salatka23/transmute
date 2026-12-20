@@ -17,8 +17,7 @@ namespace {
 using Guid = std::array<std::uint8_t,16>;
 constexpr unsigned ok = 0, already = 1, invalid = 0x80070057, bad_pointer = 0x80004003,
     no_memory = 0x8007000e, changed_mode = 0x80010106, not_initialized = 0x800401f0,
-    class_not_registered = 0x80040154, class_string = 0x800401f3, iid_string = 0x800401f4,
-    drop_missing = 0x80040100, drop_duplicate = 0x80040101, drop_window = 0x80040102;
+    class_not_registered = 0x80040154, class_string = 0x800401f3, iid_string = 0x800401f4;
 
 // The first three fields are little-endian integers. The eight remaining
 // bytes appear in memory in the same order as in the canonical string.
@@ -93,7 +92,7 @@ bool Com::supports(std::string_view name) {
         "CoAddRefServerProcess","CoReleaseServerProcess",
         "CLSIDFromProgID","CLSIDFromProgIDEx","ProgIDFromCLSID",
         "StringFromGUID2","StringFromCLSID","StringFromIID","CoGetMalloc","CoTaskMemAlloc",
-        "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","ReleaseStgMedium",
+        "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","DoDragDrop","ReleaseStgMedium",
         "CreateStreamOnHGlobal","GetHGlobalFromStream",
         "ReadClassStm","WriteClassStm","OleLoadFromStream","OleSaveToStream"
     };
@@ -120,6 +119,7 @@ void Com::thread_exit(Va thread, Call* cleanup) {
         });
     }
     detach_clipboard(cleanup,thread);
+    detach_drag(cleanup,thread);
     if (cleanup) for (const auto object : pending) invoke(*cleanup,object,2);
 }
 
@@ -194,6 +194,8 @@ Va Com::registration(std::string_view name, Call& c, Va thread) {
 }
 
 std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const Modules& modules) {
+    if (name=="RegisterDragDrop" || name=="RevokeDragDrop" || name=="DoDragDrop")
+        return drag_call(name,c,thread);
     if (name.starts_with("COM.Data.") || name=="OleSetClipboard" || name=="OleGetClipboard" ||
         name=="OleIsCurrentClipboard" || name=="OleFlushClipboard" || name=="OleDuplicateData")
         return clipboard_call(name,c,thread);
@@ -307,6 +309,7 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         } else if (name=="OleUninitialize" && !apt.ole) {
             lock.unlock();
             detach_clipboard(&c,thread);
+            detach_drag(&c,thread);
         }
         return 0;
     }
@@ -333,33 +336,7 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         return 0;
     }
 
-    const Va hwnd = c.arg(0);
-    const std::array args{hwnd};
-    Call lookup(m,args);
-    if (!gui_.dispatch("IsWindow",lookup).value_or(0)) return drop_window;
-    if (name == "RegisterDragDrop") {
-        if (it == apartments_.end() || !it->second.ole) return no_memory;
-        const Va object = c.arg(1);
-        if (!object) return invalid;
-        if (!drops_.emplace(hwnd,object).second) return drop_duplicate;
-        // IUnknown methods may re-enter COM or send guest window messages.
-        lock.unlock();
-        try { invoke(c,object,1); }
-        catch (...) {
-            lock.lock();
-            if (auto found=drops_.find(hwnd); found!=drops_.end() && found->second==object)
-                drops_.erase(found);
-            throw;
-        }
-        return ok;
-    }
-    auto found = drops_.find(hwnd);
-    if (found == drops_.end()) return drop_missing;
-    const auto object = found->second;
-    drops_.erase(found);
-    lock.unlock();
-    invoke(c,object,2);
-    return ok;
+    return std::nullopt;
 }
 
 } // namespace transmute::win64

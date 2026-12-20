@@ -79,6 +79,9 @@ std::string automation_ordinal(unsigned ordinal) {
     case 148: return "SafeArrayPtrOfIndex";
     case 149: return "SysStringByteLen";
     case 150: return "SysAllocStringByteLen";
+    case 200: return "GetErrorInfo";
+    case 201: return "SetErrorInfo";
+    case 202: return "CreateErrorInfo";
     case 411: return "SafeArrayCreateVector";
     default: return {};
     }
