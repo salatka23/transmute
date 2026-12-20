@@ -1,4 +1,5 @@
 #include "win64/engine.hpp"
+#include "win64/jit/cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -86,6 +87,56 @@ void differential() {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
 }
 
+// Inject guest patching at exact stages of translation. Each hook runs
+// after the translator has taken a page generation. No sleeps or races
+// between test threads are needed to reproduce a stale translation.
+class PatchingCache final : public jit::CodeCache {
+    Memory& memory;
+    mutable unsigned during_lookup;
+    bool during_publish;
+    void patch(unsigned value) const {
+        memory.protect(code,page_size,Read|Write);
+        memory.write<unsigned>(code+1,value);
+        memory.protect(code,page_size,Read|Execute);
+    }
+public:
+    PatchingCache(Memory& m,unsigned count,bool late)
+        : memory(m), during_lookup(count), during_publish(late) {}
+    const jit::CachedBlock* lookup(Va) const override {
+        if (during_lookup) patch(42 + --during_lookup);
+        return nullptr;
+    }
+    bool remember(Va, unsigned, std::span<const std::uint8_t>,
+                  std::span<const std::uint32_t>) override {
+        if (during_publish) {
+            during_publish=false;
+            patch(73);
+        }
+        return false;
+    }
+};
+
+void translation_race() {
+    for (const bool late : {false,true}) {
+        Memory m;
+        m.map(code,page_size,Read|Write);
+        const Bytes bytes{0xb8,1,0,0,0,0xeb,0}; // mov eax,1 / jmp next
+        m.write(code,bytes.data(),bytes.size());
+        m.protect(code,page_size,Read|Execute);
+        PatchingCache injection(m,late ? 0 : 7,late);
+        Engine engine(m,Mode::Jit);
+        engine.attach(injection);
+        Cpu cpu;
+        cpu.rip=code;
+        engine.step(cpu,2);
+        const auto& stats=engine.counters();
+        check(!stats.interpreted && !stats.fallback,"guest patch became interpreter fallback");
+        check(stats.translation_retries==(late ? 1 : 7),"incorrect number of invalidation retries");
+        check(cpu.gpr[Rax]==(late ? 73 : 42) && cpu.rip==code+7,"published stale guest bytes");
+        check(stats.jit_instructions==2 && stats.jit_blocks==1,"retry double-counted guest operations");
+    }
+}
+
 void fault_and_smc() {
     Memory m;
     Engine jit(m, Mode::Jit);
@@ -138,6 +189,7 @@ void fault_and_smc() {
 int main() try {
     differential();
     fault_and_smc();
+    translation_race();
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "JIT: %s\n",e.what());

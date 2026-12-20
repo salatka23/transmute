@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <optional>
+#include <thread>
 #include <unordered_map>
 
 namespace transmute::win64 {
@@ -46,7 +48,9 @@ class Engine::Translator {
         return block;
     }
 
-    Block translate(Va pc, Va remaining) {
+    // nullopt means that a writer invalidated our snapshot. A stable,
+    // unsupported opcode is the only normal empty block.
+    std::optional<Block> translate(Va pc, Va remaining) {
         // Never speculate across a page boundary. An individual instruction
         // may straddle two pages, so both generations become dependencies.
         std::array<Decoded, 64> decoded;
@@ -78,7 +82,12 @@ class Engine::Translator {
             auto& d = decoded[block.length];
             try {
                 d = decode(memory, at);
+            } catch (const MemoryFault&) {
+                // In particular, never retry a consumed one-shot guard.
+                if (!block.length) throw;
+                break;
             } catch (const std::runtime_error&) {
+                if (!block.length && !valid(block,pc)) return std::nullopt;
                 if (!block.length) throw;
                 break; // retire the valid prefix before reporting a decode fault
             }
@@ -88,7 +97,8 @@ class Engine::Translator {
             if (at > limit) block.last = limit;
             if (jit::ends_block(d)) break;
         }
-        if (!block.length || !valid(block, pc)) return {};
+        if (!valid(block, pc)) return std::nullopt;
+        if (!block.length) return Block{};
         const auto instructions = std::span(decoded.data(),block.length);
         block.budget_prefix = block.length == remaining && !jit::ends_block(instructions.back());
         auto words = jit::lower(instructions);
@@ -99,14 +109,14 @@ class Engine::Translator {
         if (fast.empty() && !block.last)
             fast = jit::lower_call_loop(memory,instructions,block.call_cost);
         if (!fast.empty()) {
-            if (!valid(block,pc)) return {};
+            if (!valid(block,pc)) return std::nullopt;
             while (words.size() % 4) words.push_back(0xd503201f);
             block.fast_offset = static_cast<unsigned>(words.size()*sizeof(words[0]));
             words.insert(words.end(),fast.begin(),fast.end());
         }
         if (cacheable && !block.budget_prefix && !block.fast_offset && !block.last && at>pc && at-pc<=source.size()) {
             memory.fetch(pc,source.data(),at-pc);
-            if (!valid(block,pc)) return {};
+            if (!valid(block,pc)) return std::nullopt;
             if (persistent->remember(pc,block.length,std::span(source.data(),at-pc),words))
                 ++counters.persistent_stores;
         }
@@ -133,8 +143,23 @@ public:
             }
         }
         if (!block.entry) {
-            block = translate(cpu.rip, remaining);
-            if (!block.entry) return false;
+            // V8 can finish writing neighboring code on this page as we
+            // decode. A stale snapshot neither retires a guest instruction
+            // nor implies that lowering is unavailable. Recheck even after
+            // publication, before the entry can be cached or executed.
+            for (unsigned attempt=0;;++attempt) {
+                auto result = translate(cpu.rip,attempt < 8 ? remaining : 1);
+                if (result && !result->entry) return false;
+                if (result && valid(*result,cpu.rip)) {
+                    block=*result;
+                    break;
+                }
+                ++counters.translation_retries;
+                // Bound host work under continuous code churn. A real
+                // single-step fallback here is still counted by Engine.
+                if (attempt==63) return false;
+                if (attempt>=3) std::this_thread::yield();
+            }
             // Single stepping should reuse its own prefixes without
             // replacing a longer cached block at the same guest PC.
             if (block.budget_prefix) cache.try_emplace(cpu.rip,block);

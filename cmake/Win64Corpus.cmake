@@ -121,11 +121,14 @@ endforeach()
 
 set(WIN64_NODE "${PROJECT_SOURCE_DIR}/artifacts/win64/node/node.exe" CACHE FILEPATH
     "Optional Windows x64 Node v24.24.0 executable from scripts/win64/fetch-node.sh")
-foreach(engine interp jit)
-    add_test(NAME "win64_node_version_${engine}"
-        COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/node.py" "$<TARGET_FILE:transmute-win64>"
-            version --engine "${engine}" --exe "${WIN64_NODE}")
-    set_tests_properties("win64_node_version_${engine}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+foreach(workload version eval v8 wasm)
+    foreach(engine interp jit)
+        set(test_name "win64_node_${workload}_${engine}")
+        add_test(NAME "${test_name}"
+            COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/node.py" "$<TARGET_FILE:transmute-win64>"
+                "${workload}" --engine "${engine}" --exe "${WIN64_NODE}")
+        set_tests_properties("${test_name}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+    endforeach()
 endforeach()
 
 win64_fixture(fx_function_tables SOURCE "${corpus_local}/function_tables.c" ENTRY main

@@ -17,7 +17,7 @@ struct Counters {
     // translation after patching the same PC is a new guest JIT block.
     std::uint64_t guest_jit_blocks{}, guest_jit_instructions{};
     std::uint64_t translations{}, cache_hits{}, invalidations{}, code_bytes{};
-    std::uint64_t persistent_hits{}, persistent_stores{};
+    std::uint64_t persistent_hits{}, persistent_stores{}, translation_retries{};
     std::uint64_t indexed_blocks{}, indexed_misses{};
     std::uint64_t call_regions{}, call_misses{};
     std::uint64_t instructions() const { return interpreted + jit_instructions; }

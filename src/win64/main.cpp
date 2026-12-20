@@ -93,6 +93,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"guest_jit_instructions\":" << c.guest_jit_instructions
               << ",\"interpreted\":" << c.interpreted << ",\"fallback\":" << c.fallback
               << ",\"translations\":" << c.translations << ",\"cache_hits\":" << c.cache_hits
+              << ",\"translation_retries\":" << c.translation_retries
               << ",\"persistent_hits\":" << c.persistent_hits << ",\"persistent_stores\":" << c.persistent_stores
               << ",\"cache_rejected\":" << process.cache_rejected
               << ",\"indexed_blocks\":" << c.indexed_blocks << ",\"indexed_misses\":" << c.indexed_misses
