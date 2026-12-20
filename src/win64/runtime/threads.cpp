@@ -1,5 +1,6 @@
 #include "win64/runtime/threads.hpp"
 #include "win64/runtime/thread_pool.hpp"
+#include "win64/runtime/deadline.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/metrics.hpp"
@@ -33,7 +34,7 @@ constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{
 using Failure = ThreadFailure;
 struct Stop {};
 
-enum class Kind { Thread, Event, Mutex, Semaphore, External };
+enum class Kind { Thread, Event, Mutex, Semaphore, Timer, External };
 
 struct Object {
     explicit Object(Kind kind) : kind(kind) {
@@ -44,6 +45,13 @@ struct Object {
     Word count{}, maximum{};
     bool manual{}, abandoned{};
     Identity owner;
+    struct Timer {
+        Va id{}, callback{}, argument{};
+        time::Deadline due=time::Deadline::max();
+        std::chrono::milliseconds period{};
+        std::weak_ptr<Object> issuer;
+    };
+    std::unique_ptr<Timer> timer;
 
     Word id{}, exit_code{still_active};
     std::optional<host::ThreadClock> clock;
@@ -55,6 +63,7 @@ struct Object {
         Va callback;
         std::array<Va,3> arguments;
         unsigned count;
+        Va timer{};
     };
     std::deque<Apc> apcs;
 
@@ -72,6 +81,7 @@ struct Object {
             ++count;
             return std::exchange(abandoned, false);
         case Kind::Event:
+        case Kind::Timer:
             if (!manual) count = 0;
             break;
         case Kind::Semaphore:
@@ -154,6 +164,10 @@ struct ThreadApi::Impl {
     Word next_id = 2;
     bool stopping{};
     std::exception_ptr failure;
+    Va next_timer_id{1};
+    using Alarm = std::pair<time::Deadline,Va>;
+    std::map<Alarm,std::weak_ptr<Object>> alarms;
+    std::thread timer_thread;
 
     ThreadPool pool{ThreadPool::Host{
         mutex, changed, stopping,
@@ -223,9 +237,101 @@ struct ThreadApi::Impl {
         return object;
     }
 
+    void cancel_timer(Object::Timer& timer) {
+        alarms.erase({timer.due,timer.id});
+        timer.due=time::Deadline::max();
+        if (auto task=timer.issuer.lock()) {
+            std::erase_if(task->apcs,[&](const Object::Apc& item) { return item.timer==timer.id; });
+        }
+        timer.issuer.reset();
+        timer.callback=0;
+        changed.notify_all();
+    }
+
     void close(Va token) {
-        if (entry(token).flags & protect_from_close) throw Failure{invalid_handle};
+        auto& handle=entry(token);
+        if (handle.flags & protect_from_close) throw Failure{invalid_handle};
+        if (handle.object->timer && handle.object.use_count()==1) cancel_timer(*handle.object->timer);
         handles.erase(token);
+    }
+
+    // Only the monitor owns the deadline queue. Guest code runs on the
+    // issuing thread when it enters an alertable wait, never on this clock
+    // thread. Duplicate handles share one signal and one outstanding APC.
+    void expire(const Handle& object,time::Deadline now) {
+        auto& timer=*object->timer;
+        if (timer.callback) {
+            auto task=timer.issuer.lock();
+            if (!task || task->completed) {
+                cancel_timer(timer);
+                return;
+            }
+            if (std::ranges::none_of(task->apcs,[&](const Object::Apc& item) { return item.timer==timer.id; })) {
+                const auto utc=time::file_time();
+                task->apcs.push_back({timer.callback,{timer.argument,Word(utc),Word(utc>>32)},3,timer.id});
+            }
+        }
+        object->count=1;
+        if (timer.period.count()) {
+            const auto intervals=(now-timer.due)/timer.period+1;
+            timer.due+=timer.period*intervals;
+            alarms.emplace(Alarm{timer.due,timer.id},object);
+        } else timer.due=time::Deadline::max();
+        changed.notify_all();
+    }
+
+    void run_timers() {
+        Lock lock(mutex);
+        try {
+            while (!stopping) {
+                if (alarms.empty()) {
+                    changed.wait(lock,[&] { return stopping || !alarms.empty(); });
+                    continue;
+                }
+                const auto due=alarms.begin()->first.first;
+                const auto now=time::Clock::now();
+                if (now<due) { changed.wait_until(lock,due); continue; }
+                auto object=alarms.begin()->second.lock();
+                alarms.erase(alarms.begin());
+                if (object) expire(object,now);
+            }
+        } catch (...) {
+            if (!failure) failure=std::current_exception();
+            stopping=true;
+            changed.notify_all();
+        }
+    }
+
+    Va set_timer(string_view name,Call& call) {
+        const auto object=get(call.arg(0),Kind::Timer,2); // TIMER_MODIFY_STATE
+        auto& timer=*object->timer;
+        if (name=="CancelWaitableTimer") {
+            cancel_timer(timer);
+            return 1; // Cancel leaves the signaled state unchanged.
+        }
+        const auto period=static_cast<std::int32_t>(call.arg(2));
+        if (!call.arg(1) || period<0) throw Failure{invalid_parameter};
+        const auto due=time::deadline(call.memory.read<Va>(call.arg(1)));
+        const auto callback=call.arg(3), argument=call.arg(4);
+        const auto resume=call.arg(5);
+        if (name=="SetWaitableTimerEx" && resume) throw Failure{50};
+        if (!timer_thread.joinable() && due!=time::Deadline::max()) {
+            try { timer_thread=std::thread([this] { run_timers(); }); }
+            catch (const std::system_error&) { throw Failure{8}; }
+        }
+        cancel_timer(timer);
+        timer.period=std::chrono::milliseconds(period);
+        timer.due=due;
+        timer.callback=callback;
+        timer.argument=argument;
+        if (callback) timer.issuer=self();
+        object->count=0;
+        const auto now=time::Clock::now();
+        if (due<=now) expire(object,now);
+        else if (due!=time::Deadline::max()) alarms.emplace(Alarm{due,timer.id},object);
+        changed.notify_all();
+        if (resume) call.error(50); // No privilege to wake the physical Mac.
+        return 1;
     }
 
     Va duplicate(Call& call) {
@@ -337,9 +443,12 @@ struct ThreadApi::Impl {
     Va named(string_view name, Call& call) {
         const bool open = name.starts_with("Open");
         const bool extended = name.ends_with("ExW") || name.ends_with("ExA");
-        const auto kind = name.find("Event") != string_view::npos ? Kind::Event :
+        const auto kind = name.find("WaitableTimer") != string_view::npos ? Kind::Timer :
+                          name.find("Event") != string_view::npos ? Kind::Event :
                           name.find("Mutex") != string_view::npos ? Kind::Mutex : Kind::Semaphore;
-        const auto index = open ? 2 : kind == Kind::Semaphore ? 3 : extended ? 1 : kind == Kind::Mutex ? 2 : 3;
+        const auto index = open ? 2 : kind == Kind::Semaphore ? 3 : extended ? 1 :
+                           kind == Kind::Mutex || kind == Kind::Timer ? 2 : 3;
+        if (kind==Kind::Timer && extended && (Word(call.arg(2))&~3u)) throw Failure{invalid_parameter};
         const auto key = object_name(call, call.arg(index), name.ends_with('W'));
         const auto flags = open ? Word(call.arg(1) != 0) : security_flags(call);
         const auto rights = open ? Word(call.arg(0)) : extended ? Word(call.arg(kind == Kind::Semaphore ? 5 : 3))
@@ -357,7 +466,11 @@ struct ThreadApi::Impl {
         }
         if (open) throw Failure{2};
         const auto object = std::make_shared<Object>(kind);
-        if (kind == Kind::Event) {
+        if (kind==Kind::Timer) {
+            object->timer=std::make_unique<Object::Timer>();
+            object->timer->id=next_timer_id++;
+            object->manual=extended ? call.arg(2)&1 : call.arg(1)!=0;
+        } else if (kind == Kind::Event) {
             object->manual = extended ? call.arg(2) & 1 : call.arg(1) != 0;
             object->count = extended ? (call.arg(2) >> 1) & 1 : call.arg(2) != 0;
         } else if (kind == Kind::Mutex) {
@@ -392,6 +505,7 @@ struct ThreadApi::Impl {
             object->owner = {};
             break;
         case Kind::Thread:
+        case Kind::Timer:
         case Kind::External:
             throw Failure{invalid_handle};
         }
@@ -692,6 +806,8 @@ struct ThreadApi::Impl {
             }
             return name == "SwitchToThread";
         }
+        if (name=="SetWaitableTimer" || name=="SetWaitableTimerEx" || name=="CancelWaitableTimer")
+            return set_timer(name,call);
         if (name.starts_with("Create") || name.starts_with("Open")) return named(name, call);
         if (name == "SetEvent" || name == "ResetEvent") {
             const auto obj = get(call.arg(0), Kind::Event, 2);
@@ -801,6 +917,12 @@ void ThreadApi::request_stop() {
 }
 
 void ThreadApi::join_all() {
+    std::thread timer;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->stopping) timer=std::move(impl_->timer_thread);
+    }
+    if (timer.joinable()) timer.join();
     impl_->pool.join_all();
     for (;;) {
         std::thread worker;
@@ -823,6 +945,8 @@ bool ThreadApi::supports(string_view name) {
         "CreateThread", "_beginthreadex", "ResumeThread", "GetThreadId", "GetExitCodeThread",
         "GetThreadTimes", "GetThreadPriority", "SetThreadPriority",
         "SetThreadAffinityMask", "QueueUserAPC", "CloseHandle", "Sleep", "SleepEx", "SwitchToThread",
+        "CreateWaitableTimerA", "CreateWaitableTimerW", "CreateWaitableTimerExA", "CreateWaitableTimerExW",
+        "OpenWaitableTimerA", "OpenWaitableTimerW", "SetWaitableTimer", "SetWaitableTimerEx", "CancelWaitableTimer",
         "CreateEventA", "CreateEventW", "CreateEventExA", "CreateEventExW", "OpenEventA", "OpenEventW",
         "SetEvent", "ResetEvent", "CreateSemaphoreA", "CreateSemaphoreW", "OpenSemaphoreA",
         "OpenSemaphoreW", "CreateSemaphoreExA", "CreateSemaphoreExW", "ReleaseSemaphore",

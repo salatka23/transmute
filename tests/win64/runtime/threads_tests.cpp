@@ -329,6 +329,39 @@ void pool() {
     h.api.join_all();
 }
 
+void waitable_timers() {
+    using namespace std::chrono;
+    Harness h;
+    const auto timer=h("CreateWaitableTimerExW",{0,0,2,0x1f0003});
+    check(timer && h("WaitForSingleObject",{timer,0})==timeout,"inactive timer");
+    // Replacing a deadline must not leave the old scheduled signal behind.
+    h.memory.write<std::int64_t>(data,-5000);
+    check(h("SetWaitableTimer",{timer,data,0,0,0,0}),"set short timer");
+    h.memory.write<Va>(data,Va{1}<<63);
+    check(h("SetWaitableTimer",{timer,data,0,0,0,0}),"max relative deadline");
+    check(h("WaitForSingleObject",{timer,3})==timeout,"replaced deadline fired");
+    const auto start=Clock::now();
+    for (unsigned i=0;i<5;++i) {
+        h.memory.write<std::int64_t>(data,-50000);
+        check(h("SetWaitableTimer",{timer,data,0,0,0,0}),"set relative deadline");
+        h.wait(timer);
+        check(h("WaitForSingleObject",{timer,0})==timeout,"synchronization timer reset");
+    }
+    const auto elapsed=Clock::now()-start;
+    check(elapsed>=milliseconds(25),"timer fired early");
+    std::cout << "five 5 ms waitable timers completed in "
+              << duration<double,std::milli>(elapsed).count() << " ms\n";
+    h.memory.write<Va>(data,1);
+    check(h("SetWaitableTimer",{timer,data,0,0,0,1},50),"non-waking timer");
+    check(h("CancelWaitableTimer",{timer}),"cancel signaled timer");
+    check(!h("WaitForSingleObject",{timer,0}),"cancel cleared signal");
+    h.close(timer);
+    // Shutdown must interrupt a timer whose next expiration is hours away.
+    const auto later=h("CreateWaitableTimerW",{0,1,0});
+    h.memory.write<std::int64_t>(data,-864000000000ll);
+    check(h("SetWaitableTimer",{later,data,0,0,0,0}),"long deadline");
+}
+
 void shutdown() {
     Harness h;
     const auto gate = h.event(), ready = h.event();
@@ -365,6 +398,7 @@ int main() try {
     conditions();
     wait_address();
     pool();
+    waitable_timers();
     shutdown();
     std::cout << "thread, synchronization and shutdown tests passed in "
               << std::chrono::duration<double, std::milli>(Clock::now() - start).count() << " ms\n";

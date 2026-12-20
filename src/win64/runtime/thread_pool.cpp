@@ -1,4 +1,5 @@
 #include "win64/runtime/thread_pool.hpp"
+#include "win64/runtime/deadline.hpp"
 #include "win64/abi/call.hpp"
 
 #include <algorithm>
@@ -30,20 +31,7 @@ Deadline relative(std::uint32_t ms) {
 }
 
 Deadline filetime(const Call& call, Va pointer) {
-    if (!pointer) return never;
-    using Ticks = std::chrono::duration<std::int64_t, std::ratio<1, 10000000>>;
-    const auto value = call.memory.read<Va>(pointer);
-    const auto now = Clock::now();
-    Va ticks;
-    if (value >> 63) ticks = -value; // relative, including INT64_MIN
-    else {
-        const auto unix_time = std::chrono::system_clock::now().time_since_epoch();
-        const Va current = std::chrono::duration_cast<Ticks>(unix_time).count() + 116444736000000000ull;
-        ticks = value > current ? value - current : 0;
-    }
-    const auto available = std::chrono::duration_cast<Ticks>(never - now);
-    if (ticks >= static_cast<Va>(available.count())) return never;
-    return now + std::chrono::duration_cast<Clock::duration>(Ticks(ticks));
+    return pointer ? time::deadline(call.memory.read<Va>(pointer)) : never;
 }
 
 enum class Kind { Work, Simple, Item, Timer, Wait, QueueTimer, Registered };

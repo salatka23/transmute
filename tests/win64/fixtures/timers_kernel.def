@@ -1,0 +1,13 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CreateWaitableTimerExW
+    CreateWaitableTimerW
+    CreateWaitableTimerA
+    OpenWaitableTimerW
+    OpenWaitableTimerA
+    SetWaitableTimer
+    SetWaitableTimerEx
+    CancelWaitableTimer
+    GetSystemTimeAsFileTime
+    SleepEx
+    WaitForMultipleObjects
