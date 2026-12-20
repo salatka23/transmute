@@ -89,3 +89,13 @@ add_test(NAME win64_corpus_wsprintf
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_wsprintf.exe" "${corpus_local}/wsprintf.txt" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_wsprintf PROPERTIES TIMEOUT 20)
+
+win64_import_library(fx_locale "${corpus_local}")
+win64_fixture(fx_locale SOURCE "${corpus_local}/locale.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_locale.lib")
+add_test(NAME win64_corpus_locale
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_locale.exe" "${corpus_local}/locale.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_locale PROPERTIES TIMEOUT 20)
+win64_test(locale_tests corpus/locale_tests.cpp win64_runtime)

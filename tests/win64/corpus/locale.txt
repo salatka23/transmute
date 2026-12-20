@@ -1,0 +1,3 @@
+date=Thu 2024-02-29 π '24
+time=01:04:07 o'clock PM (13)
+locale=en-US ACP=65001

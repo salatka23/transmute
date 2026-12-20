@@ -1,4 +1,5 @@
 #include "win64/runtime/platform.hpp"
+#include "win64/runtime/locale.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/metrics.hpp"
@@ -40,10 +41,11 @@ bool Platform::supports(std::string_view name) {
         "InterlockedPushEntrySList","InterlockedPopEntrySList","InterlockedFlushSList",
         "EncodePointer","DecodePointer","IsDebuggerPresent","CheckRemoteDebuggerPresent"
     };
-    return std::ranges::find(api,name) != std::end(api);
+    return std::ranges::find(api,name) != std::end(api) || Locale::supports(name);
 }
 
 std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
+    if (auto result = Locale::dispatch(name, c)) return result;
     auto& m = c.memory;
     auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
     if (name == "EncodePointer" || name == "DecodePointer") return c.arg(0) ^ pointer_cookie_;

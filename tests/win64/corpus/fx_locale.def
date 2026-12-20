@@ -1,0 +1,16 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    GetDateFormatW
+    GetDateFormatA
+    GetDateFormatEx
+    GetTimeFormatW
+    GetTimeFormatA
+    GetTimeFormatEx
+    GetLocaleInfoW
+    GetLocaleInfoA
+    GetLocaleInfoEx
+    GetUserDefaultLocaleName
+    GetUserDefaultLCID
+    LocaleNameToLCID
+    LCIDToLocaleName
+    IsValidLocaleName
