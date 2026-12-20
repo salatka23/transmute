@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/shell_images.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -49,6 +50,10 @@ public:
 
     // File dialogs share the guest process's drive and current directory.
     void bind_files(Files& files);
+
+    // Safe for shell lookups on workers. This does not create a host DC,
+    // start AppKit or touch a window. Only the returned HICON is owned.
+    shell_images::Handles shell_icon(shell_images::Glyph glyph, unsigned flags);
 
     // A native compositor may borrow a DC only for a synchronous draw on
     // the GUI thread. Neither the surface nor the clip may escape the visit.

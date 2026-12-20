@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/offscreen.hpp"
+#include "win64/gui/shell_images.hpp"
 
 #include <functional>
 #include <memory>
@@ -33,6 +34,7 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& c, const Lookup& dc);
     Va create_default();
+    shell_images::Handles shell_icon(shell_images::Glyph glyph, unsigned flags);
     bool destroy(Va id, bool release_default = false);
     offscreen::Surface* surface(Va id);
     Va get_object(Call& c);

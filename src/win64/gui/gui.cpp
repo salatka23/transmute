@@ -20,6 +20,7 @@
 #include "win64/gui/regions.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -264,7 +265,8 @@ struct Gui::Impl {
     InputMethod input;
     gdi::Bitmaps bitmaps;
     Word next_atom = 0xc000;
-    Va next_handle = 0x50000, focus{}, capture{};
+    std::atomic<Va> next_handle{0x50000};
+    Va focus{}, capture{};
     std::map<Word, Class> classes;
     std::map<Va, Hwnd> windows;
     std::vector<Va> order;
@@ -482,8 +484,9 @@ struct Gui::Impl {
     }
 
     Va handle() {
-        if (next_handle >= 0x58000) throw std::runtime_error("Win32 GUI handle limit reached");
-        return next_handle++;
+        auto id=next_handle.fetch_add(1,std::memory_order_relaxed);
+        if (id >= 0x58000) throw std::runtime_error("Win32 GUI handle limit reached");
+        return id;
     }
 
     Hwnd window(Va id) {
@@ -2565,6 +2568,11 @@ struct Gui::Impl {
         // worker's failed request overwrite the main thread's dialog error.
         const bool picker_call=name.starts_with("GetOpenFileName") || name.starts_with("GetSaveFileName");
         if (!offscreen::main_thread()) {
+            // Shell queries and ownership of the resulting icons can be
+            // managed by workers without creating or drawing a host view.
+            if (name=="DestroyIcon" || name=="CopyIcon" || name=="ImageList_GetIconSize" ||
+                name=="ImageList_GetImageCount" || name=="ImageList_GetIcon")
+                return bitmaps.dispatch(name,c,{}).value();
             static thread_local Word worker_error{};
             if (name=="CommDlgExtendedError") return worker_error;
             if (picker_call) worker_error=picker::init;
@@ -2993,6 +3001,9 @@ Gui::Gui() : Gui(nullptr) {}
 Gui::Gui(ResourceApi* resources) : impl_(std::make_unique<Impl>(resources)) {}
 Gui::~Gui() = default;
 void Gui::bind_files(Files& files) { impl_->files = &files; }
+shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) {
+    return impl_->bitmaps.shell_icon(glyph,flags);
+}
 
 bool Gui::supports(std::string_view name) {
     constexpr std::string_view entries[]{

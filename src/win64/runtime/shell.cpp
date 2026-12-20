@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/shell_icons.hpp"
 
 #include <algorithm>
 #include <array>
@@ -157,6 +158,7 @@ unsigned ensure_folder(Files& files,const String& path,unsigned id) {
 
 bool Runtime::shell_supports(std::string_view name) {
     constexpr std::string_view api[]{
+        "SHGetFileInfoW","SHGetFileInfoA","SHGetStockIconInfo",
         "AssocQueryStringW","AssocQueryStringA",
         "ColorRGBToHLS","ColorHLSToRGB","ColorAdjustLuma",
         "PathRemoveFileSpecW","PathCombineW","PathAppendW","PathIsRelativeW","PathCanonicalizeW",
@@ -177,6 +179,19 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         memory_.write(dst,text.c_str(),2*(text.size()+1));
     };
     const auto p=c.arg(0);
+    if (name=="SHGetFileInfoW" || name=="SHGetFileInfoA" || name=="SHGetStockIconInfo") {
+        const bool stock=name=="SHGetStockIconInfo";
+        try {
+            if (stock) return shell_icons::stock_info(c,gui_);
+            std::optional<unsigned> id;
+            if ((c.arg(4)&shell_icons::pidl) && !(c.arg(4)&shell_icons::assume)) id=folder_id(memory_,p);
+            auto path=id ? known_folder(*id) : String{};
+            if (name.ends_with('W'))
+                return shell_icons::file_info<char16_t>(c,gui_,files_,registry_,id,std::move(path));
+            return shell_icons::file_info<char>(c,gui_,files_,registry_,id,std::move(path));
+        } catch (const FileError& error) { c.error(error.code); return 0; }
+        catch (const MemoryFault&) { c.error(998); return stock ? 0x80004003u : 0; }
+    }
     if (name=="AssocQueryStringW" || name=="AssocQueryStringA") {
         constexpr unsigned no_association=0x80070483u, short_buffer=0x80004003u;
         const auto flags=static_cast<unsigned>(p), kind=static_cast<unsigned>(c.arg(1));

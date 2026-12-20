@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -228,7 +229,83 @@ struct ImageList {
     Word flags;
     std::vector<Image> images;
     std::map<int, std::pair<Va, Va>> views;
+    bool system{};
 };
+
+// Original 16-unit silhouettes in guest COLORREF order. Both list sizes
+// are generated from these shapes. No icon files or host themes are read.
+Image glyph_image(shell_images::Glyph glyph, int side) {
+    using namespace shell_images;
+    Image out(side,side);
+    std::ranges::fill(out.colors,transparent);
+    auto box=[&](int left,int top,int right,int bottom,Color color) {
+        for (int y=top*side/16;y<bottom*side/16;++y)
+            for (int x=left*side/16;x<right*side/16;++x) out.at(x,y)=color;
+    };
+    constexpr Color ink=0x493729, blue=0xb86925, pale=0xffe6c8, amber=0x55c5ff;
+    switch (glyph) {
+    case folder: case open_folder: case archive:
+        box(1,2,7,5,ink); box(2,3,6,5,amber); box(1,4,15,14,ink);
+        box(2,5,14,13,amber);
+        if (glyph==open_folder) {
+            box(2,5,14,8,pale); box(3,6,13,8,white); box(1,8,15,9,ink);
+        }
+        if (glyph==archive) {
+            box(7,4,9,12,ink);
+            for (int y=5;y<12;++y) box(7+y%2,y,8+y%2,y+1,white);
+        }
+        break;
+    case computer: case application: case network:
+        box(1,2,15,12,ink); box(2,3,14,11,pale); box(2,3,14,5,blue);
+        if (glyph==computer) { box(7,12,9,13,ink); box(4,13,12,14,ink); }
+        if (glyph==network) { box(6,7,15,15,ink); box(7,8,14,14,amber); }
+        if (glyph==application) { box(4,6,6,10,blue); box(6,7,9,9,blue); }
+        break;
+    case drive: case printer: case recycle:
+        box(2,4,14,13,ink); box(3,5,13,12,pale); box(3,8,13,9,ink);
+        box(10,10,12,11,0x296314);
+        if (glyph==printer) { box(4,1,12,6,ink); box(5,2,11,5,white); box(5,10,11,15,white); }
+        if (glyph==recycle) { box(1,3,15,5,ink); box(6,2,10,4,ink); box(5,5,6,12,ink); }
+        break;
+    case warning: case information: case error: case shield: case settings:
+        box(2,3,14,13,ink); box(3,2,13,14,ink);
+        box(3,3,13,13,glyph==warning ? amber : glyph==error ? 0x1f29cb : blue);
+        if (glyph==shield) { box(3,3,8,8,amber); box(8,8,13,13,amber); }
+        else if (glyph==settings) { box(5,5,11,11,white); box(7,7,9,9,ink); }
+        else { box(7,4,9,9,white); box(7,10,9,12,white); }
+        break;
+    case users:
+        box(2,9,14,14,ink); box(3,10,13,13,blue);
+        box(5,2,11,9,ink); box(6,3,10,8,amber);
+        break;
+    default:
+        box(3,1,13,15,ink); box(4,2,12,14,white); box(9,2,12,5,pale);
+        if (glyph==text) for (int y=6;y<13;y+=2) box(5,y,11,y+1,blue);
+        if (glyph==image) { box(5,5,11,12,blue); box(6,8,10,11,amber); }
+        if (glyph==audio) { box(8,5,10,12,blue); box(5,10,9,13,blue); }
+        if (glyph==video) { box(5,6,11,10,ink); box(7,7,9,9,white); }
+        if (glyph==shortcut) { box(3,9,8,12,blue); box(7,7,9,10,blue); }
+        break;
+    }
+    return out;
+}
+
+void decorate(Image& item, Word flags) {
+    if (flags&0x10000) { // Selection is a copy blended with the highlight.
+        for (auto& pixel : item.colors)
+            if (pixel!=transparent) pixel=((pixel&0xfefefe)>>1)+((0xcf7028&0xfefefe)>>1);
+    }
+    if (flags&0x8000) { // Link overlay on the lower left of the copy.
+        const int unit=item.width/16;
+        for (int y=0;y<7*unit;++y)
+            for (int x=0;x<7*unit;++x) {
+                const int u=x/unit,v=y/unit;
+                const bool arrow=(u+v==6 && u>0 && v>0) || (u==5 && v>=1 && v<=4) ||
+                                 (v==1 && u>=2 && u<=5);
+                item.at(x,item.height-7*unit+y)=arrow ? 0xa54214 : white;
+            }
+    }
+}
 
 Rect rectangle(int x, int y, int width, int height) {
     if (!valid(magnitude(width), magnitude(height))) throw Invalid{};
@@ -258,6 +335,11 @@ struct Bitmaps::Impl {
     Selected selected;
     std::vector<Va> retired;
     std::map<Va, Bitmap> objects;
+    // Only the pure image/icon path is shared with shell worker threads.
+    // The map and all HIMAGELIST mutations are serialized independently
+    // of guest memory. No guest callback runs with this lock held.
+    std::mutex image_mutex;
+    Va system_small{},system_large{};
     std::map<Va, ImageList> lists;
     std::map<Va, Image> icons;
     std::map<std::tuple<Va, Va, int, int, bool>, Va> shared;
@@ -747,6 +829,12 @@ struct Bitmaps::Impl {
         auto it = icons.find(id);
         if (it == icons.end()) throw Invalid{1414};
         auto spot = hotspots.find(id);
+        if (name == "CopyIcon") {
+            auto result=handle();
+            icons.emplace(result,it->second);
+            if (spot!=hotspots.end()) hotspots[result]=spot->second;
+            return result;
+        }
         if (name == "GetIconInfo") {
             if (!c.arg(1)) throw Invalid{};
             auto color = it->second;
@@ -924,8 +1012,10 @@ struct Bitmaps::Impl {
         auto it = lists.find(c.arg(0));
         if (it == lists.end()) throw Invalid{6};
         auto& list = it->second;
-        if (drag.list == it->first && !name.starts_with("ImageList_Get") && name != "ImageList_Draw")
-            throw Invalid{};
+        if (!name.starts_with("ImageList_Get") && name != "ImageList_Draw") {
+            if (list.system) throw Invalid{5};
+            if (drag.list == it->first) throw Invalid{};
+        }
         if (name == "ImageList_Destroy") {
             retire(list);
             lists.erase(it);
@@ -993,6 +1083,28 @@ Bitmaps::Bitmaps(ResourceApi* api, Handles handles, Selected selected)
     : impl_(std::make_unique<Impl>(api, std::move(handles), std::move(selected))) {}
 Bitmaps::~Bitmaps() = default;
 
+shell_images::Handles Bitmaps::shell_icon(shell_images::Glyph glyph, unsigned flags) {
+    std::lock_guard lock(impl_->image_mutex);
+    const int side=(flags&1) ? 16 : 32;
+    auto& id=side==16 ? impl_->system_small : impl_->system_large;
+    if (!id) {
+        ImageList list{side,side,0x21,{},{},true};
+        for (unsigned i=0;i<shell_images::count;++i)
+            list.images.push_back(glyph_image(shell_images::Glyph(i),side));
+        auto value=impl_->handle();
+        impl_->lists.emplace(value,std::move(list));
+        id=value;
+    }
+    shell_images::Handles result{id,0};
+    if (flags&0x100) {
+        auto image=impl_->lists.at(id).images.at(glyph);
+        decorate(image,flags);
+        result.icon=impl_->handle();
+        impl_->icons.emplace(result.icon,std::move(image));
+    }
+    return result;
+}
+
 Va Bitmaps::create_default() {
     auto id = impl_->create({40, 1, 1, 1, 1});
     impl_->object(id).stock = true;
@@ -1042,6 +1154,7 @@ void Bitmaps::blend_row(Va id, Rect line, std::span<Color> row, bool store) {
 }
 
 std::optional<offscreen::Size> Bitmaps::item_size(Va id, int index) const {
+    std::lock_guard lock(impl_->image_mutex);
     auto list = impl_->lists.find(id);
     if (list == impl_->lists.end() || index < 0 || index >= int(list->second.images.size())) return {};
     return offscreen::Size{list->second.width, list->second.height};
@@ -1051,6 +1164,7 @@ void Bitmaps::draw_item(Va id, int index, Surface& surface, int x, int y) {
     auto size = item_size(id, index);
     if (!size) return;
     auto area = surface.area();
+    std::lock_guard lock(impl_->image_mutex);
     const auto& image = impl_->lists.at(id).images[index];
     impl_->draw(Target{&surface, {&area, 1}}, x, y, size->width, size->height, &image);
 }
@@ -1062,7 +1176,7 @@ bool Bitmaps::supports(std::string_view name) {
         "LoadIconWithScaleDown", "LoadIconMetric", "ImageList_BeginDrag", "ImageList_GetDragImage",
         "ImageList_DragEnter", "ImageList_DragLeave", "ImageList_DragMove", "ImageList_DragShowNolock",
         "ImageList_EndDrag", "LoadIconW", "LoadCursorW", "GetIconInfo", "CreateIconIndirect", "SetCursor", "GetCursor",
-        "DestroyCursor", "ShowCursor", "GetCursorPos",
+        "DestroyCursor", "ShowCursor", "GetCursorPos", "CopyIcon",
         "ImageList_Create", "ImageList_Add", "ImageList_AddMasked", "ImageList_GetImageCount",
         "ImageList_GetIconSize", "ImageList_SetIconSize", "ImageList_Draw", "ImageList_Remove",
         "ImageList_GetImageInfo", "ImageList_Destroy", "ImageList_GetIcon", "ImageList_ReplaceIcon", "DestroyIcon", "DrawIconEx"
@@ -1072,12 +1186,15 @@ bool Bitmaps::supports(std::string_view name) {
 
 std::optional<Va> Bitmaps::dispatch(std::string_view name, Call& c, const Lookup& dc) {
     if (!supports(name)) return std::nullopt;
+    std::unique_lock lock(impl_->image_mutex,std::defer_lock);
+    if (name.starts_with("ImageList_") || name.starts_with("Load") ||
+        name.find("Icon")!=name.npos || name.find("Cursor")!=name.npos) lock.lock();
     try {
         if (name.starts_with("ImageList_") && name.find("Drag") != name.npos)
             return impl_->dragging(name, c, dc);
         if (name == "GdiFlush") return 1; // Draws publish DIB changes synchronously.
         if (name.starts_with("Load")) return impl_->load(name, c);
-        if (name == "GetIconInfo" || name == "CreateIconIndirect" || name == "DestroyIcon" ||
+        if (name == "GetIconInfo" || name == "CopyIcon" || name == "CreateIconIndirect" || name == "DestroyIcon" ||
             name.find("Cursor") != std::string_view::npos) return impl_->cursor(name, c);
         if (name.starts_with("Create")) return impl_->allocate(name, c, dc);
         if (name.ends_with("AlphaBlend")) return impl_->blend(c, dc);

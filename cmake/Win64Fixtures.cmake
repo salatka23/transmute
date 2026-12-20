@@ -416,6 +416,14 @@ win64_fixture(shell SOURCE "${runtime_tests}/shell.c"
     LIBS "${kernel_lib}" "${guest_dir}/shlwapi.lib" "${guest_dir}/shell32.lib" "${guest_dir}/ole32.lib"
     HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 win64_integration(shell shell)
+win64_import_library(icons_shell32 "${gui_tests}")
+win64_fixture(shell_icons SOURCE "${gui_tests}/shell_icons.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
+         "${guest_dir}/shell32.lib" "${guest_dir}/ole32.lib" "${guest_dir}/icons_shell32.lib"
+    HEADERS "${api_header}")
+add_test(NAME win64_m5_shell_icons COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/shell_icons.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/shell_icons.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m5_shell_icons PROPERTIES TIMEOUT 65)
 win64_fixture(associations HEADERS "${api_header}" LIBS "${kernel_lib}" "${guest_dir}/advapi32.lib")
 win64_integration(associations associations)
 
