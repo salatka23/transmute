@@ -36,6 +36,7 @@ public:
     }
     static bool supports(std::string_view name);
     static bool shell_supports(std::string_view name);
+    static bool shlwapi_supports(std::string_view name);
     std::optional<Va> shell(std::string_view name, Call& call);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va thread, const Modules& modules = {});
     void thread_exit(Va thread, Call* cleanup = nullptr);

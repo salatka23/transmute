@@ -1,0 +1,11 @@
+LIBRARY shlwapi.dll
+EXPORTS
+    SHCreateMemStream
+    SHCreateStreamOnFileA
+    SHCreateStreamOnFileW
+    SHCreateStreamOnFileEx
+    IStream_Read
+    IStream_Write
+    IStream_Reset
+    IStream_Size
+    IStream_Copy

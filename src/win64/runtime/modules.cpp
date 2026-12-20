@@ -293,6 +293,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     auto library = key(dll);
     auto name = std::string(symbol);
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
+    if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
     if (name.empty() && library == "comctl32.dll") {
         switch (ordinal) {
         case 17: name = "InitCommonControls"; break;

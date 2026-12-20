@@ -860,6 +860,16 @@ add_test(NAME win64_m6_com_error_info
         "${guest_dir}/com_error_info.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_error_info PROPERTIES TIMEOUT 90)
 
+win64_import_library(shell_stream "${com_tests}")
+win64_fixture(com_shell_stream SOURCE "${com_tests}/shell_stream.c"
+    LIBS "${guest_dir}/shell_stream.lib" "${guest_dir}/activation.lib"
+        "${guest_dir}/activation_kernel.lib" "${guest_dir}/stream.lib"
+    HEADERS "${com_tests}/stream.h" "${com_tests}/activation.h")
+add_test(NAME win64_m6_com_shell_stream
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/shell_stream.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_shell_stream.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_shell_stream PROPERTIES TIMEOUT 90)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"

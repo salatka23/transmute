@@ -97,7 +97,9 @@ D entry(void) {
     CHECK(!s->v->write(s,expected+10,2,0) && GlobalSize(memory)==12);
     CHECK(!clone->v->seek(clone,-12,2,0));
     CHECK(clone->v->read(clone,bytes,18,&count)==1 && count==12 && equal(bytes,expected,12));
-    CHECK(clone->v->read(clone,bytes,1,&count)==1 && !count);
+    // At EOF the HGLOBAL stream returns S_OK and zero bytes. SHCreateMemStream
+    // reports S_FALSE for this same request (tested in shell_stream.c).
+    CHECK(!clone->v->read(clone,bytes,1,&count) && !count);
     CHECK(!clone->v->read(clone,bytes,0,&count) && !count);
     CHECK(!clone->v->size(clone,5) && GlobalSize(memory)==5);
     CHECK(!s->v->seek(s,0,1,&position) && position==12);
