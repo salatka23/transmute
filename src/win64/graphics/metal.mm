@@ -266,13 +266,17 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
 }
 
 Image Queue::view(const Image& image, unsigned first_level, unsigned levels,
-                  unsigned first_layer, unsigned layers, bool array) {
+                  unsigned first_layer, unsigned layers, bool array, bool cube) {
     if (!image || !levels || first_level >= image->object.mipmapLevelCount ||
         levels > image->object.mipmapLevelCount-first_level || !layers ||
         first_layer >= image->object.arrayLength || layers > image->object.arrayLength-first_layer ||
-        (!array && layers != 1))
+        (!array && layers != (cube ? 6u : 1u)) ||
+        (cube && (first_layer%6 || layers%6 || image->object.width != image->object.height)))
         throw std::invalid_argument("invalid Metal texture view");
-    auto type = array ? MTLTextureType2DArray : MTLTextureType2D;
+    // Cube resources retain their 2D array storage so D3D subresource
+    // transfers and planar views can address individual faces.
+    auto type = cube ? (array ? MTLTextureTypeCubeArray : MTLTextureTypeCube)
+                     : (array ? MTLTextureType2DArray : MTLTextureType2D);
     if (levels == image->object.mipmapLevelCount && layers == image->object.arrayLength &&
         type == image->object.textureType) return image;
     @autoreleasepool {
@@ -660,7 +664,6 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         if (!attributes.empty()) desc.vertexDescriptor = inputs;
         desc.vertexFunction = vertex->object;
         desc.fragmentFunction = pixel->object;
-        desc.colorAttachments[0].pixelFormat = image->object.pixelFormat;
         const auto& raster = resources.raster;
         const bool empty = raster.scissor && (!raster.width || !raster.height);
         if (raster.scissor && !empty &&
@@ -669,9 +672,17 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             throw std::invalid_argument("invalid Metal scissor rectangle");
         // Metal requires a nonempty scissor. The supported shaders have no
         // other side effects, so mask all writes for an empty intersection.
-        auto blend_state = resources.blend;
-        if (empty) blend_state.write_mask = 0;
-        apply(desc.colorAttachments[0], blend_state);
+        for (unsigned i = 0; i < resources.colors.size(); ++i) {
+            const auto& color = resources.colors[i];
+            if (!color) continue;
+            if (!color->render_target || color->object.width != image->object.width ||
+                color->object.height != image->object.height)
+                throw std::invalid_argument("invalid Metal color attachment");
+            desc.colorAttachments[i].pixelFormat = color->object.pixelFormat;
+            auto blend = resources.blends[i];
+            if (empty) blend.write_mask = 0;
+            apply(desc.colorAttachments[i],blend);
+        }
         id<MTLDepthStencilState> depth_state = nil;
         if (const auto& depth = resources.depth) {
             if (depth->object.pixelFormat != MTLPixelFormatDepth32Float ||
@@ -700,10 +711,13 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             std::memset(visibility.contents,0,sizeof(std::uint64_t));
             pass.visibilityResultBuffer = visibility;
         }
-        auto* color = pass.colorAttachments[0];
-        color.texture = image->object;
-        color.loadAction = MTLLoadActionLoad;
-        color.storeAction = MTLStoreActionStore;
+        for (unsigned i = 0; i < resources.colors.size(); ++i) {
+            if (!resources.colors[i]) continue;
+            auto* color = pass.colorAttachments[i];
+            color.texture = resources.colors[i]->object;
+            color.loadAction = MTLLoadActionLoad;
+            color.storeAction = MTLStoreActionStore;
+        }
         if (resources.depth) {
             pass.depthAttachment.texture = resources.depth->object;
             pass.depthAttachment.loadAction = MTLLoadActionLoad;

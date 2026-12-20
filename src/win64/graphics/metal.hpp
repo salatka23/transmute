@@ -98,7 +98,8 @@ struct VertexStream {
 struct DrawResources {
     std::array<VertexStream, 32> streams{};
     unsigned first_instance{}, instance_count{1};
-    Blend blend;
+    std::array<Image, 8> colors{};
+    std::array<Blend, 8> blends{};
     Raster raster;
     Image depth;
     Compare comparison{Compare::Less};
@@ -145,7 +146,7 @@ public:
     Image texture(unsigned width, unsigned height, Format format, bool render_target,
                   unsigned levels = 1, unsigned layers = 1, bool writable = false);
     Image view(const Image& image, unsigned first_level, unsigned levels,
-               unsigned first_layer, unsigned layers, bool array);
+               unsigned first_layer, unsigned layers, bool array, bool cube = false);
     std::uint64_t generate_mips(const Image& image);
     std::uint64_t clear(const Image& image, const std::array<float, 4>& rgba);
     std::uint64_t clear_depth(const Image& image, float value);

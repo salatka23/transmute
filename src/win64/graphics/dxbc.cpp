@@ -158,7 +158,8 @@ struct Lowering {
             output_mask[sig.reg] = sig.mask;
             const auto id = std::to_string(sig.reg);
             if (!vertex) {
-                check(!sig.reg && !sig.index && sig.name == "SV_TARGET" && (!sig.system || sig.system == 64));
+                check(sig.reg == sig.index && sig.name == "SV_TARGET" && (!sig.system || sig.system == 64));
+                out += "float4 v" + id + " [[color(" + id + ")]];\n";
             } else if (sig.system == 1) {
                 check(!position && !sig.index && sig.mask == 15 && sig.name == "SV_POSITION");
                 position = true;
@@ -169,7 +170,7 @@ struct Lowering {
             }
         }
         if (compute) check(inputs.none() && outputs.none());
-        else check(vertex ? position : outputs.count() == 1);
+        else check(vertex ? position : outputs.any());
         // Floating-point arithmetic flushes subnormal operands and results.
         // Bitwise moves must preserve their payloads. min/max must return the
         // non-NaN operand, including for saturation of a NaN to zero.
@@ -234,9 +235,9 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
 }
 )";
         if (!in.empty()) program.msl += "struct Inputs {\n" + in + "};\n";
-        if (vertex) program.msl += "struct Outputs {\n" + out + "};\n";
+        if (!compute) program.msl += "struct Outputs {\n" + out + "};\n";
         program.msl += vertex ? "vertex Outputs tm_vertex(" :
-                       compute ? "kernel void tm_compute(" : "fragment float4 tm_pixel(";
+                       compute ? "kernel void tm_compute(" : "fragment Outputs tm_pixel(";
         stage_in = !in.empty();
         if (stage_in) program.msl += "Inputs src [[stage_in]]";
     }
@@ -276,7 +277,8 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
             }
             if ((program.textures | program.loads) & (1u << i)) {
                 if (comma) program.msl += ", ";
-                program.msl += program.array_textures & (1u << i) ? "texture2d_array" : "texture2d";
+                program.msl += program.cube_textures & (1u << i) ? "texturecube" : "texture2d";
+                if (program.array_textures & (1u << i)) program.msl += "_array";
                 program.msl += "<float> t" + slot + " [[texture(" + slot + ")]]";
                 comma = true;
             }
@@ -292,8 +294,7 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
                 comma = true;
             }
         }
-        program.msl += vertex ? ") {\nOutputs dst = {};\n" :
-                       compute ? ") {\n" : ") {\nfloat4 dst = float4(0.0f);\n";
+        program.msl += compute ? ") {\n" : ") {\nOutputs dst = {};\n";
         // Register lifetimes span branches. The zero initializer keeps
         // unused vector lanes well defined in the generated Metal code.
         for (unsigned i = 0; i < temporaries; ++i)
@@ -374,11 +375,13 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         }
         if (opcode == 88 || opcode == 90) {
             check(!vertex);
-            if (opcode == 88) { // dcl_resource_texture2d / texture2darray, float4
+            if (opcode == 88) { // dcl_resource, float4
                 auto index = operand(words, 0x107000);
-                check((controls == 3 || controls == 8) && !resources[index] && words.read() == 0x5555);
+                const bool cube = controls == 6 || controls == 10;
+                check((controls == 3 || controls == 8 || cube) && !resources[index] && words.read() == 0x5555);
                 resources.set(index);
-                if (controls == 8) program.array_textures |= 1u << index;
+                if (controls == 8 || controls == 10) program.array_textures |= 1u << index;
+                if (cube) program.cube_textures |= 1u << index;
             } else { // dcl_sampler mode_default
                 auto index = operand(words, 0x106000);
                 check(!controls && !samplers[index]);
@@ -516,11 +519,13 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         program.samplers |= 1u << sampler;
         const auto view = "t" + std::to_string(texture);
         const bool array = program.array_textures & (1u << texture);
-        const auto xy = coordinates.read(array ? 7 : 3);
-        auto arguments = "s" + std::to_string(sampler) + ", (" + xy + ").xy";
+        const bool cube = program.cube_textures & (1u << texture);
+        const auto position = coordinates.read(cube ? (array ? 15 : 7) : (array ? 7 : 3));
+        auto arguments = "s" + std::to_string(sampler) + ", (" + position + (cube ? ").xyz" : ").xy");
         if (array) {
-            // Array coordinates round to nearest even and clamp within the view.
-            arguments += ", uint(clamp(rint((" + xy + ").z),0.0f,float(" +
+            // Array indices are expressed in cubes for cube-array views.
+            const auto axis = cube ? ").w" : ").z";
+            arguments += ", uint(clamp(rint((" + position + axis + "),0.0f,float(" +
                          view + ".get_array_size()-1u)))";
         }
         if (explicit_lod) arguments += ", level(" + source(words,true).value + ")";
@@ -534,6 +539,7 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         check((shape & ~0xff0u) == 0x107006 && texture < 8 &&
               resources[texture] && !program.buffer_inputs[texture].stride);
         const bool array = program.array_textures & (1u << texture);
+        check(!(program.cube_textures & (1u << texture))); // ld has no cube addressing
         program.loads |= 1u << texture;
         const auto slot = std::to_string(texture);
         // Post-swizzle address.w holds the mip level. Address.z holds
@@ -720,7 +726,7 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
             target = "r" + std::to_string(index);
             written[index] |= mask;
         } else {
-            target = vertex ? "dst.v" + std::to_string(index) : std::string("dst");
+            target = "dst.v" + std::to_string(index);
             assigned[index] |= mask;
         }
         std::string suffix;

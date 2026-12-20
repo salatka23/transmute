@@ -25,7 +25,7 @@ struct Program {
     std::vector<Semantic> inputs, outputs;
     std::string msl;
     // Sampled PS resources and integer texture loads, slots 0..7.
-    std::uint8_t textures{}, samplers{}, array_textures{}, loads{};
+    std::uint8_t textures{}, samplers{}, array_textures{}, cube_textures{}, loads{};
     bool generated_ids{}, model5{};
     // Shader Model 5 typed stores and declared local workgroup size.
     std::uint8_t stores{}, unorm_stores{};
