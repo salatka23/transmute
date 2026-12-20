@@ -1,0 +1,26 @@
+LIBRARY OPENGL32.dll
+EXPORTS
+    glGenTextures
+    glDeleteTextures
+    glBindTexture
+    glIsTexture
+    glTexImage2D
+    glTexSubImage2D
+    glGetTexImage
+    glTexParameteri
+    glTexParameterf
+    glTexParameteriv
+    glTexParameterfv
+    glGetTexParameteriv
+    glGetTexParameterfv
+    glGetTexLevelParameteriv
+    glGetTexLevelParameterfv
+    glTexEnvi
+    glTexEnvf
+    glTexEnviv
+    glTexEnvfv
+    glGetTexEnviv
+    glGetTexEnvfv
+    glPixelStoref
+    glTexCoord2f
+    glTexCoord2fv

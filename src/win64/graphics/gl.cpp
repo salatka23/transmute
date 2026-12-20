@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -39,7 +40,12 @@ constexpr Name extension_string = "WGL_ARB_extensions_string WGL_EXT_extensions_
 constexpr Name core[] = {
     "glBegin", "glEnd", "glClearColor", "glClearDepth", "glClearStencil", "glClear", "glViewport",
     "glGetString", "glGetError", "glGetIntegerv", "glGetDoublev", "glGetFloatv", "glGetBooleanv",
-    "glReadPixels", "glPixelStorei", "glFlush", "glFinish", "glGenLists", "glNewList", "glEndList",
+    "glReadPixels", "glPixelStorei", "glPixelStoref", "glFlush", "glFinish", "glGenLists", "glNewList", "glEndList",
+    "glGenTextures", "glDeleteTextures", "glBindTexture", "glIsTexture",
+    "glTexImage2D", "glTexSubImage2D", "glGetTexImage",
+    "glTexParameteri", "glTexParameterf", "glTexParameteriv", "glTexParameterfv",
+    "glGetTexParameteriv", "glGetTexParameterfv", "glGetTexLevelParameteriv", "glGetTexLevelParameterfv",
+    "glTexEnvi", "glTexEnvf", "glTexEnviv", "glTexEnvfv", "glGetTexEnviv", "glGetTexEnvfv",
     "glIsList", "glCallList", "glCallLists", "glDeleteLists", "glListBase",
     "glEnableClientState", "glDisableClientState", "glGetPointerv", "glPushClientAttrib", "glPopClientAttrib",
     "glVertexPointer", "glNormalPointer", "glColorPointer", "glTexCoordPointer", "glIndexPointer", "glEdgeFlagPointer",
@@ -127,9 +133,10 @@ struct Frame {
         if (!framebuffer) {
             glViewport(0,0,w,h);
             glScissor(0,0,w,h);
-            // SwapBuffers reads tightly packed rows. glReadPixels temporarily
-            // uses the guest pack alignment to preserve row padding.
+            // CGL always sees tightly packed staging buffers, including on
+            // SwapBuffers. Guest storage modes never change these strides.
             glPixelStorei(GL_PACK_ALIGNMENT,1);
+            glPixelStorei(GL_UNPACK_ALIGNMENT,1);
         }
         release();
         *this = next;
@@ -149,11 +156,41 @@ struct ClientArray {
 using Arrays = std::array<ClientArray,NumArrays>;
 Arrays default_arrays();
 
+struct PixelStore {
+    GLint swap{}, lsb{}, length{}, rows{}, pixels{}, alignment{4};
+};
+struct PixelState {
+    PixelStore pack, unpack;
+};
+
 struct SavedClientState {
     GLbitfield mask{};
     Arrays arrays{};
-    unsigned pack{};
-    GLint unpack{};
+    PixelState pixels;
+};
+
+// A guest name is reserved before first bind. Its private CGL name is
+// allocated only on first use. Losing the guest name need not destroy a
+// texture still bound in another context, so charge storage to the object.
+struct TextureBudget {
+    static constexpr std::size_t max_names=65536, max_bytes=256u<<20;
+    std::size_t names{}, bytes{};
+};
+struct Texture {
+    TextureBudget& budget;
+    GLuint name{}, native{};
+    std::array<std::size_t,13> levels{}; // 4096 down to 1
+
+    Texture(TextureBudget& budget, GLuint name) : budget(budget), name(name) {}
+    ~Texture() { for (auto bytes:levels) budget.bytes-=bytes; }
+};
+struct TextureGroup {
+    TextureBudget& budget;
+    std::map<GLuint,std::shared_ptr<Texture>> names;
+    GLuint next{1};
+
+    explicit TextureGroup(TextureBudget& budget) : budget(budget) {}
+    ~TextureGroup() { budget.names-=names.size(); }
 };
 
 struct Context {
@@ -161,13 +198,19 @@ struct Context {
     Frame frame;
     Va owner{}, dc{}, window{};
     GLenum error{};
-    unsigned alignment{4};
+    PixelState pixels;
+    std::shared_ptr<TextureGroup> textures;
+    Texture default_texture;
+    std::shared_ptr<Texture> binding;
+    GLint max_texture_size{};
     Arrays arrays = default_arrays();
     std::array<SavedClientState,16> client_stack{};
     unsigned client_depth{};
     bool begun{}, compiling{}, used{};
 
-    explicit Context(CGLContextObj share = nullptr) {
+    explicit Context(TextureBudget& budget, Context* share = nullptr)
+        : textures(share ? share->textures : std::make_shared<TextureGroup>(budget)),
+          default_texture(budget,0) {
         using A = CGLPixelFormatAttribute;
         const A attr[]{kCGLPFAOpenGLProfile, A(kCGLOGLPVersion_Legacy), kCGLPFAAccelerated,
                        kCGLPFAColorSize, A(24), kCGLPFAAlphaSize, A(8), A(0)};
@@ -178,7 +221,7 @@ struct Context {
             if (fmt) CGLReleasePixelFormat(fmt);
             throw std::runtime_error("accelerated CGL compatibility profile unavailable");
         }
-        auto status = CGLCreateContext(fmt,share,&native);
+        auto status = CGLCreateContext(fmt,share ? share->native : nullptr,&native);
         CGLReleasePixelFormat(fmt);
         check(status);
     }
@@ -202,36 +245,7 @@ struct Context {
 };
 
 #include "gl_arrays.inc"
-
-Va read_pixels(Context& ctx, Call& c) {
-    const auto x=int(c.arg(0)), y=int(c.arg(1)), width=int(c.arg(2)), height=int(c.arg(3));
-    const auto encoding=GLenum(c.arg(4)), type=GLenum(c.arg(5));
-    const auto address=c.arg(6);
-    if (x<0 || y<0 || width<0 || height<0 || unsigned(x)>ctx.frame.width || unsigned(y)>ctx.frame.height ||
-        unsigned(width)>ctx.frame.width-unsigned(x) || unsigned(height)>ctx.frame.height-unsigned(y))
-        return ctx.reject(GL_INVALID_VALUE);
-    if (!width || !height) return 0;
-    if (!address) return ctx.reject(GL_INVALID_OPERATION);
-    unsigned bytes{};
-    if ((encoding==GL_RGBA || encoding==GL_BGRA) && type==GL_UNSIGNED_BYTE) bytes=4;
-    else if ((encoding==GL_RGB || encoding==GL_BGR) && type==GL_UNSIGNED_BYTE) bytes=3;
-    else if (encoding==GL_DEPTH_COMPONENT && type==GL_FLOAT) bytes=4;
-    else return ctx.reject(GL_INVALID_ENUM);
-    const auto row = unsigned(width)*bytes, pitch = (row+ctx.alignment-1)&~(ctx.alignment-1);
-    std::vector<Byte> packed(std::size_t(pitch)*height);
-    glPixelStorei(GL_PACK_ALIGNMENT,GLint(ctx.alignment));
-    glReadPixels(x,y,width,height,encoding,type,packed.data());
-    glPixelStorei(GL_PACK_ALIGNMENT,1);
-    if (row==pitch) c.memory.write(address,packed.data(),packed.size());
-    else {
-        // Preserve the guest's padding and validate all rows before writing.
-        std::vector<Memory::Slice> rows;
-        rows.reserve(height);
-        for (int i=0; i<height; ++i) rows.push_back({std::size_t(i)*pitch,row});
-        c.memory.write_segments(address,packed,rows);
-    }
-    return 0;
-}
+#include "gl_texture.inc"
 
 template<class T, class Query>
 Va get_parameter(Context& ctx, Call& c, Query query) {
@@ -242,11 +256,16 @@ Va get_parameter(Context& ctx, Call& c, Query query) {
     unsigned count=1;
     // Query only enumerants with known output cardinality. A guest cannot
     // request a pointer or a host-sized variable-length array.
-    if (auto value=client_parameter(ctx,key)) {
+    auto value=client_parameter(ctx,key);
+    if (!value) {
+        if (auto* field=pixel_store_field(ctx.pixels,key)) value=*field;
+        else if (key==GL_TEXTURE_BINDING_2D) value=ctx.binding ? GLint(ctx.binding->name) : 0;
+        else if (key==GL_MAX_TEXTURE_SIZE) value=ctx.max_texture_size;
+    }
+    if (value) {
         if constexpr (std::is_same_v<T,GLboolean>) values[0]=*value!=0;
         else values[0]=T(*value);
     } else switch (key) {
-    case GL_PACK_ALIGNMENT: values[0]=T(ctx.alignment); break;
     case GL_DOUBLEBUFFER: values[0]=1; break;
     case GL_DRAW_BUFFER: case GL_READ_BUFFER: values[0]=T(GL_BACK); break;
     case GL_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX:
@@ -259,8 +278,8 @@ Va get_parameter(Context& ctx, Call& c, Query query) {
         count=2; query(key,values.data()); break;
     case GL_CURRENT_INDEX: case GL_EDGE_FLAG:
     case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS:
-    case GL_DEPTH_BITS: case GL_STENCIL_BITS: case GL_MAX_TEXTURE_SIZE: case GL_MAX_TEXTURE_UNITS:
-    case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_LIGHTS: case GL_MATRIX_MODE: case GL_UNPACK_ALIGNMENT:
+    case GL_DEPTH_BITS: case GL_STENCIL_BITS: case GL_TEXTURE_2D: case GL_MAX_TEXTURE_UNITS:
+    case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_LIGHTS: case GL_MATRIX_MODE:
     case GL_STEREO: case GL_AUX_BUFFERS: case GL_SAMPLES: case GL_SAMPLE_BUFFERS:
     case GL_SCISSOR_TEST: case GL_DEPTH_TEST: case GL_BLEND: case GL_DITHER: case GL_CULL_FACE:
     case GL_LINE_WIDTH: case GL_POINT_SIZE: case GL_LIST_BASE: case GL_LIST_INDEX: case GL_LIST_MODE:
@@ -299,6 +318,7 @@ struct Gl::Impl {
     Gui& gui;
     VirtualMemory& vm;
     std::mutex mutex;
+    TextureBudget texture_budget;
     std::map<Va,std::unique_ptr<Context>> contexts;
     std::map<Va,Va> bindings;
     std::set<Va> formatted;
@@ -387,6 +407,10 @@ struct Gl::Impl {
         Bound scope(ctx->native);
         if (ctx->begun || ctx->compiling) return fail(c,busy);
         if (!resize(*ctx,window)) return fail(c,8);
+        if (!ctx->used) {
+            glGetIntegerv(GL_MAX_TEXTURE_SIZE,&ctx->max_texture_size);
+            ctx->max_texture_size=std::min(ctx->max_texture_size,4096);
+        }
         bindings[thread]=id;
         ctx->dc=dc;
         ctx->window=window;
@@ -423,7 +447,7 @@ struct Gl::Impl {
             if (!window) return fail(c,invalid_handle);
             if (!formatted.contains(window)) return fail(c,invalid_format);
             if (contexts.size()>=64) return fail(c,8);
-            contexts.emplace(next,std::make_unique<Context>());
+            contexts.emplace(next,std::make_unique<Context>(texture_budget));
             return next++;
         }
         if (name=="wglDeleteContext") {
@@ -441,7 +465,7 @@ struct Gl::Impl {
             // CGL share groups are chosen during creation. Recreate only a
             // pristine destination so this cannot discard live GL state.
             if (to->used || to->owner) return fail(c,busy);
-            contexts.at(c.arg(1))=std::make_unique<Context>(from->native);
+            contexts.at(c.arg(1))=std::make_unique<Context>(texture_budget,from);
             return 1;
         }
         if (!ctx) return 0;
@@ -532,6 +556,18 @@ struct Gl::Impl {
         if (name=="glGetDoublev") return get_parameter<GLdouble>(ctx,c,glGetDoublev);
         if (name=="glGetBooleanv") return get_parameter<GLboolean>(ctx,c,glGetBooleanv);
         if (name=="glReadPixels") return read_pixels(ctx,c);
+        if (name=="glPixelStorei" || name=="glPixelStoref") return pixel_store(ctx,c,name=="glPixelStoref");
+        if (name=="glGenTextures" || name=="glDeleteTextures") return texture_names(ctx,c,name=="glGenTextures");
+        if (name=="glIsTexture") {
+            const auto& names=ctx.textures->names;
+            auto it=names.find(e(0));
+            return it!=names.end() && it->second;
+        }
+        if (name=="glBindTexture") return bind_texture(ctx,e(0),e(1));
+        if (name=="glTexImage2D" || name=="glTexSubImage2D" || name=="glGetTexImage")
+            return texture_image(ctx,c,name);
+        if (name.starts_with("glTex") || name.starts_with("glGetTex"))
+            return texture_parameter(ctx,c,name);
         if (name=="glIsEnabled" || name=="glEnable" || name=="glDisable") {
             if (auto* array=client_array(ctx,e(0)))
                 return name=="glIsEnabled" ? Va(array->enabled) : ctx.reject(GL_INVALID_ENUM);
@@ -540,13 +576,7 @@ struct Gl::Impl {
             else glDisable(e(0));
             return 0;
         }
-        if (name=="glPixelStorei") {
-            if (e(0)!=GL_PACK_ALIGNMENT && e(0)!=GL_UNPACK_ALIGNMENT) return ctx.reject(GL_INVALID_ENUM);
-            auto n=e(1);
-            if (n!=1 && n!=2 && n!=4 && n!=8) return ctx.reject(GL_INVALID_VALUE);
-            if (e(0)==GL_PACK_ALIGNMENT) ctx.alignment=n;
-            else glPixelStorei(GL_UNPACK_ALIGNMENT,GLint(n));
-        } else if (name=="glViewport") {
+        if (name=="glViewport") {
             if (!ctx.compiling && (gui.window_for_dc(ctx.dc)!=ctx.window || !resize(ctx,ctx.window)))
                 return ctx.reject(GL_INVALID_OPERATION);
             glViewport(GLint(e(0)),GLint(e(1)),GLsizei(e(2)),GLsizei(e(3)));

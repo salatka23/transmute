@@ -168,19 +168,13 @@ Va client_stack(Context& ctx, Call& c, bool push) {
         auto& next=ctx.client_stack[ctx.client_depth];
         next.mask=GLbitfield(c.arg(0));
         if (next.mask & GL_CLIENT_VERTEX_ARRAY_BIT) next.arrays=ctx.arrays;
-        if (next.mask & GL_CLIENT_PIXEL_STORE_BIT) {
-            next.pack=ctx.alignment;
-            glGetIntegerv(GL_UNPACK_ALIGNMENT,&next.unpack);
-        }
+        if (next.mask & GL_CLIENT_PIXEL_STORE_BIT) next.pixels=ctx.pixels;
         ++ctx.client_depth;
     } else {
         if (!ctx.client_depth) return ctx.reject(GL_STACK_UNDERFLOW);
         const auto& saved=ctx.client_stack[--ctx.client_depth];
         if (saved.mask & GL_CLIENT_VERTEX_ARRAY_BIT) ctx.arrays=saved.arrays;
-        if (saved.mask & GL_CLIENT_PIXEL_STORE_BIT) {
-            ctx.alignment=saved.pack;
-            glPixelStorei(GL_UNPACK_ALIGNMENT,saved.unpack);
-        }
+        if (saved.mask & GL_CLIENT_PIXEL_STORE_BIT) ctx.pixels=saved.pixels;
     }
     return 0;
 }
