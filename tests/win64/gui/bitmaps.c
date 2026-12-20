@@ -39,6 +39,7 @@ IMPORT u32 GetPixel(handle,int,int);
 IMPORT u32 SetPixel(handle,int,int,u32);
 IMPORT int BitBlt(handle,int,int,int,int,handle,int,int,u32);
 IMPORT int StretchBlt(handle,int,int,int,int,handle,int,int,int,int,u32);
+IMPORT int GdiAlphaBlend(handle,int,int,int,int,handle,int,int,int,int,u32);
 IMPORT int SetStretchBltMode(handle,int);
 IMPORT int PatBlt(handle,int,int,int,int,u32);
 IMPORT int StretchDIBits(handle,int,int,int,int,int,int,int,int,const void*,const header*,u32,u32);
@@ -63,6 +64,7 @@ enum { RED=0x0000ff, GREEN=0x00ff00, BLUE=0xff0000, WHITE=0xffffff, MAGENTA=0xff
 #define ID(n) ((const u16*)(u64)(n))
 
 static header top = {40,4,-2,1,32}, bottom = {40,3,2,1,24}, bad = {40,4,2,1,32,1};
+static header blend_target = {40,4,2,1,32};
 static dib section;
 static void *pixels, *rows;
 static u32 copied[8];
@@ -96,8 +98,45 @@ int entry(void) {
         GetPixel(b,0,1) != 0x030201) return 9;
     if (StretchDIBits(b,0,0,4,2,0,0,4,2,pixels,&top,0,COPY) != 2 || GetPixel(b,3,1) != 0x563412)
         return 10;
+    // BLENDFUNCTION is passed by value. Source pixels are premultiplied
+    // BGRA. Blend half-red over blue into a bottom-up guest DIB.
+    handle over = CreateDIBSection(screen,&blend_target,0,&rows,0,0);
+    if (!over || !rows || SelectObject(b,over)!=target) return 25;
+    ((u32*)pixels)[0] = 0x80800000;
+    ((u32*)pixels)[1] = 0;
+    ((u32*)pixels)[2] = 0x00ff0000;
+    u32* dst=(u32*)rows;
+    dst[4]=dst[5]=dst[6]=dst[7]=0xff0000ff;
+    dst[0]=0xff0000ff;
+    dst[1]=0xffffffff;
+    dst[2]=0x20100000;
+    dst[3]=0x40102030;
+    if (!GdiAlphaBlend(b,0,0,4,1,a,0,0,2,1,0x01ff0000) ||
+        dst[4]!=0xff80007f || dst[5]!=0xff80007f || dst[6]!=0xff0000ff ||
+        dst[7]!=0xff0000ff || GetPixel(b,1,0)!=0x7f0080) return 26;
+    if (!GdiAlphaBlend(b,0,1,1,1,a,0,0,1,1,0x01800000) || dst[0]!=0xff4000bf ||
+        !GdiAlphaBlend(b,1,1,1,1,a,2,0,1,1,0x00800000) || dst[1]!=0xffff7f7f ||
+        !GdiAlphaBlend(b,2,1,1,1,a,0,0,1,1,0x01ff0000) || dst[2]!=0x90880000 ||
+        !GdiAlphaBlend(b,3,1,1,1,a,0,0,1,1,0) || dst[3]!=0x40102030) return 27;
+    if (GdiAlphaBlend(b,0,0,-1,1,a,0,0,1,1,0x00ff0000) ||
+        GdiAlphaBlend(b,0,0,1,1,a,4,0,1,1,0x00ff0000) ||
+        GdiAlphaBlend(b,0,0,2,1,b,1,0,2,1,0x00ff0000) ||
+        GdiAlphaBlend(b,0,0,1,1,a,0,0,1,1,0x00ff0001) ||
+        dst[4]!=0xff80007f || SelectObject(b,target)!=over || !DeleteObject(over)) return 28;
+    // DDBs have no addressable guest pixels. Exercise their private alpha
+    // planes through CreateBitmap, SetDIBits and GetDIBits, then an ordinary
+    // GDI overwrite which clears alpha for only one pixel.
+    handle ddb=CreateBitmap(4,2,1,32,pixels);
+    copied[0]=copied[1]=0xff0000ff;
+    if (!ddb || SelectObject(a,ddb)!=source || SelectObject(b,old_b)!=target ||
+        SetDIBits(screen,target,0,1,copied,&top,0)!=1 || SelectObject(b,target)!=old_b ||
+        !GdiAlphaBlend(b,0,0,2,1,a,0,0,1,1,0x01ff0000) || SetPixel(b,1,0,RED)!=RED ||
+        SelectObject(b,old_b)!=target || GetDIBits(screen,target,0,1,copied,&top,0)!=1 ||
+        copied[0]!=0xff80007f || copied[1]!=0x00ff0000 || SelectObject(b,target)!=old_b ||
+        SelectObject(a,source)!=ddb || !DeleteObject(ddb)) return 30;
     handle padded = CreateDIBSection(screen,&bottom,0,&rows,0,0);
     if (!padded || !rows || SelectObject(a,padded) != source) return 11;
+    if (GdiAlphaBlend(b,0,0,1,1,a,0,0,1,1,0x01ff0000)) return 29;
     ((u8*)rows)[9] = 0x66;
     ((u8*)rows)[12] = 0xff; // Second stored row is first displayed row.
     if (GetPixel(a,0,0) != BLUE || !PatBlt(a,0,1,3,1,WHITENESS) || !GdiFlush() ||

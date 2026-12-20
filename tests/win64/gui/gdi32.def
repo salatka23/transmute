@@ -58,3 +58,4 @@ EXPORTS
     PtVisible
     IntersectClipRect
     ExcludeClipRect
+    GdiAlphaBlend

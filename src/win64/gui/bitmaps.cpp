@@ -88,13 +88,14 @@ Image scale(const Image& image, int width, int height) {
     return result;
 }
 
-void decode(std::span<Color> row, const Byte* p, int depth) {
+void decode(std::span<Color> row, const Byte* p, int depth, bool alpha = false) {
     if (depth == 1) {
         for (unsigned x = 0; x < row.size(); ++x)
             row[x] = p[x / 8] & (0x80 >> (x % 8)) ? white : 0;
     } else {
         for (auto& color : row) {
             color = (p[0] << 16) | (p[1] << 8) | p[2];
+            if (alpha && depth == 32) color |= Word(p[3]) << 24;
             p += depth / 8;
         }
     }
@@ -105,12 +106,13 @@ void encode(Byte* p, std::span<const Color> row, int depth) {
         p[0] = color >> 16;
         p[1] = color >> 8;
         p[2] = color;
-        if (depth == 32) p[3] = 0;
+        if (depth == 32) p[3] = Byte(color >> 24);
         p += depth / 8;
     }
 }
 
-Image read_image(Memory& memory, Va bits, int width, int height, int depth, int alignment = 32) {
+Image read_image(Memory& memory, Va bits, int width, int height, int depth,
+                 int alignment = 32, bool alpha = false) {
     if (!valid(width, magnitude(height)) || !bits || (depth != 1 && depth != 24 && depth != 32))
         throw Invalid{};
     Image image(width, magnitude(height));
@@ -119,7 +121,7 @@ Image read_image(Memory& memory, Va bits, int width, int height, int depth, int 
     for (int i = 0; i < image.height; ++i) {
         memory.read(bits + i * pitch, row.data(), pitch);
         const auto y = height < 0 ? i : image.height - i - 1;
-        decode({&image.at(0, y), std::size_t(width)}, row.data(), depth);
+        decode({&image.at(0, y), std::size_t(width)}, row.data(), depth, alpha);
     }
     return image;
 }
@@ -151,10 +153,54 @@ struct Bitmap {
         throw Invalid{8};
     }
 
+    // The usual GDI surface is opaque. Preserve the fourth byte for
+    // per-pixel alpha operations, in the guest DIB or a private DDB plane.
+    std::vector<Byte> alpha;
+
+    void blend_row(Rect line, std::span<Color> row, bool store) {
+        if (info.depth != 32) {
+            if (store) { surface.write(line, row); sync(line, true); }
+            else { sync(line, false); surface.read(line, row); }
+            return;
+        }
+        if (bits) {
+            const auto y = info.height < 0 ? line.top : info.height - line.top - 1;
+            const auto address = bits + 4 * (y * info.width + line.left);
+            auto swap = [](Color value) {
+                return (value & 0xff00ff00u) | ((value & 255) << 16) | ((value >> 16) & 255);
+            };
+            if (store) {
+                surface.write(line, row);
+                std::vector<Color> bgr(row.size());
+                std::ranges::transform(row, bgr.begin(), swap);
+                memory->write(address, bgr.data(), row.size_bytes());
+            } else {
+                memory->read(address, row.data(), row.size_bytes());
+                std::ranges::transform(row, row.begin(), swap);
+            }
+            return;
+        }
+        const int first = line.top * info.width + line.left;
+        if (store) {
+            surface.write(line, row);
+            if (alpha.empty()) alpha.resize(info.width * magnitude(info.height));
+            for (std::size_t i = 0; i < row.size(); ++i) alpha[first+i] = Byte(row[i] >> 24);
+        } else {
+            surface.read(line, row);
+            if (!alpha.empty())
+                for (std::size_t i = 0; i < row.size(); ++i) row[i] |= Word(alpha[first+i]) << 24;
+        }
+    }
+
     void sync(Rect requested, bool store) {
-        if (!bits) return;
+        if (!bits && (!store || alpha.empty())) return;
         auto r = cut(requested, surface.area());
         if (r.empty()) return;
+        if (!bits) {
+            for (int y = r.top; y < r.bottom; ++y)
+                std::fill_n(alpha.begin() + y * info.width + r.left, r.right - r.left, Byte{});
+            return;
+        }
         const auto width = r.right - r.left, bytes = info.depth / 8;
         const auto pitch = stride(info.width, info.depth);
         std::vector<Color> colors(width);
@@ -267,8 +313,12 @@ struct Bitmaps::Impl {
             Header info{40, w, h, 1, std::uint16_t(depth)};
             if (!valid(w, h)) throw Invalid{};
             if (!c.arg(4)) return create(info);
-            auto input = read_image(c.memory, c.arg(4), w, -h, depth, 16);
-            return create(info, &input);
+            auto input = read_image(c.memory, c.arg(4), w, -h, depth, 16, true);
+            if (depth != 32) return create(info, &input);
+            auto id = create(info);
+            for (int y = 0; y < h; ++y)
+                object(id).blend_row({0, y, w, y+1}, {&input.at(0, y), std::size_t(w)}, true);
+            return id;
         }
         if (name == "CreateCompatibleBitmap") {
             auto src = target(dc, c.arg(0));
@@ -347,6 +397,66 @@ struct Bitmaps::Impl {
         }
     }
 
+    Va blend(Call& c, const Lookup& dc) {
+        const auto dst = target(dc, c.arg(0)), src = target(dc, c.arg(5));
+        const int x = int(c.arg(1)), y = int(c.arg(2)), w = int(c.arg(3)), h = int(c.arg(4));
+        const int sw = int(c.arg(8)), sh = int(c.arg(9));
+        const auto function = Word(c.arg(10));
+        const bool pixel_alpha = function & 0x01000000u;
+        const auto opacity = (function >> 16) & 255;
+        if ((function & ~0x01ff0000u) || !valid(w, h) || !valid(sw, sh) ||
+            (pixel_alpha && (!src.bitmap || object(src.bitmap).info.depth != 32))) throw Invalid{};
+        const auto from = rectangle(int(c.arg(6)), int(c.arg(7)), sw, sh);
+        const auto to = rectangle(x, y, w, h);
+        if (from.left < 0 || from.top < 0 || from.right > src.surface->area().right ||
+            from.bottom > src.surface->area().bottom ||
+            (src.surface == dst.surface && !cut(from, to).empty())) throw Invalid{};
+        if (!opacity) return 1;
+
+        // AC_SRC_OVER receives premultiplied BGRA, not the straight-alpha
+        // colors used by image lists. Apply global opacity exactly once and
+        // round only after combining the two source-over contributions.
+        auto over = [=](Color s, Color d) {
+            unsigned alpha = pixel_alpha ? s >> 24 : 255;
+            const auto background = 255 * 255 - opacity * alpha;
+            Color result{};
+            for (unsigned shift : {0, 8, 16, 24}) {
+                auto source = shift == 24 ? alpha : (s >> shift) & 255;
+                auto dest = (d >> shift) & 255;
+                const auto sum = source * opacity * 255 + dest * background;
+                result |= std::min(255u, (sum + 32512) / 65025) << shift;
+            }
+            return result;
+        };
+        const auto area = cut(to, dst.surface->area());
+        std::vector<Color> source(sw);
+        int loaded = -1;
+        for (auto part : dst.clip) {
+            const auto clipped = cut(part, area);
+            if (clipped.empty()) continue;
+            std::vector<Color> output(clipped.right - clipped.left);
+            for (int j = clipped.top; j < clipped.bottom; ++j) {
+                const int sy = from.top + (j-y) * sh / h;
+                if (sy != loaded) {
+                    const Rect line{from.left, sy, from.right, sy+1};
+                    if (src.bitmap) object(src.bitmap).blend_row(line, source, false);
+                    else src.surface->read(line, source);
+                    loaded = sy;
+                }
+                const Rect line{clipped.left, j, clipped.right, j+1};
+                if (dst.bitmap) object(dst.bitmap).blend_row(line, output, false);
+                else dst.surface->read(line, output);
+                for (int i = clipped.left; i < clipped.right; ++i) {
+                    auto& pixel = output[i - clipped.left];
+                    pixel = over(source[(i-x) * sw / w], pixel);
+                }
+                if (dst.bitmap) object(dst.bitmap).blend_row(line, output, true);
+                else dst.surface->write(line, output);
+            }
+        }
+        return 1;
+    }
+
     Va blit(std::string_view name, Call& c, const Lookup& dc) {
         auto dst = target(dc, c.arg(0));
         int x = int(c.arg(1)), y = int(c.arg(2)), w = int(c.arg(3)), h = int(c.arg(4));
@@ -419,15 +529,13 @@ struct Bitmaps::Impl {
             int y = info.height < 0 ? int(start) + i : area.bottom - int(start) - i - 1;
             Rect line{0, y, area.right, y + 1};
             if (get) {
-                bm.sync(line, false);
-                bm.surface.read(line, colors);
+                bm.blend_row(line, colors, false);
                 encode(data.data(), colors, info.depth);
                 c.memory.write(c.arg(4) + i * pitch, data.data(), data.size());
             } else {
                 c.memory.read(c.arg(4) + i * pitch, data.data(), data.size());
-                decode(colors, data.data(), info.depth);
-                bm.surface.write(line, colors);
-                bm.sync(line, true);
+                decode(colors, data.data(), info.depth, true);
+                bm.blend_row(line, colors, true);
             }
         }
         return count;
@@ -940,7 +1048,7 @@ void Bitmaps::draw_item(Va id, int index, Surface& surface, int x, int y) {
 bool Bitmaps::supports(std::string_view name) {
     constexpr std::string_view names[]{
         "CreateCompatibleBitmap", "CreateBitmap", "CreateDIBSection", "GetDIBits", "SetDIBits",
-        "BitBlt", "StretchBlt", "PatBlt", "StretchDIBits", "LoadBitmapW", "LoadImageW", "GdiFlush",
+        "GdiAlphaBlend", "AlphaBlend", "BitBlt", "StretchBlt", "PatBlt", "StretchDIBits", "LoadBitmapW", "LoadImageW", "GdiFlush",
         "LoadIconWithScaleDown", "LoadIconMetric", "ImageList_BeginDrag", "ImageList_GetDragImage",
         "ImageList_DragEnter", "ImageList_DragLeave", "ImageList_DragMove", "ImageList_DragShowNolock",
         "ImageList_EndDrag", "LoadIconW", "LoadCursorW", "GetIconInfo", "CreateIconIndirect", "SetCursor", "GetCursor",
@@ -962,6 +1070,7 @@ std::optional<Va> Bitmaps::dispatch(std::string_view name, Call& c, const Lookup
         if (name == "GetIconInfo" || name == "CreateIconIndirect" || name == "DestroyIcon" ||
             name.find("Cursor") != std::string_view::npos) return impl_->cursor(name, c);
         if (name.starts_with("Create")) return impl_->allocate(name, c, dc);
+        if (name.ends_with("AlphaBlend")) return impl_->blend(c, dc);
         if (name.ends_with("Blt")) return impl_->blit(name, c, dc);
         if (name.ends_with("DIBits")) return impl_->dibits(name, c, dc);
         return impl_->images(name, c, dc);

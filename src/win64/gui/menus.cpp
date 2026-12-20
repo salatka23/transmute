@@ -176,6 +176,12 @@ struct Menus::Impl {
         return {};
     }
 
+    void check_depth(Va handle, unsigned depth) const {
+        if (depth >= max_depth) throw Invalid{87};
+        for (const auto& item : menus.at(handle).items)
+            if (item.submenu) check_depth(item.submenu, depth + 1);
+    }
+
     void update(Location where, Item value, bool insert) {
         auto& items = menus.at(where.menu).items;
         auto old = insert ? 0 : items[where.index].submenu;
@@ -184,6 +190,7 @@ struct Menus::Impl {
             unsigned depth = 0;
             for (Va p = where.menu; p; p = menus.at(p).parent)
                 if (p == value.submenu || ++depth >= max_depth) throw Invalid{87};
+            check_depth(value.submenu, depth);
         }
         const auto child = value.submenu;
         if (insert) items.insert(items.begin() + where.index, std::move(value));

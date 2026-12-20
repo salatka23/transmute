@@ -125,5 +125,18 @@ int entry(void) {
     if (TranslateAcceleratorW(frame,keys,&key) || !DestroyAcceleratorTable(keys)) return 22;
     if (!DestroyWindow(frame) || IsMenu(main) || IsMenu(file) || IsMenu(items)) return 23;
     if (!UnregisterClassW(cls.class_name,self)) return 24;
+    // The parser and command lookup bound nesting at 64 levels. Attaching
+    // a prebuilt tree must preserve that bound even when built bottom-up.
+    handle tree = CreatePopupMenu();
+    if (!tree || !AppendMenuW(tree,0,610,W("Leaf"))) return 26;
+    for (int i=1;i<64;++i) {
+        handle parent=CreatePopupMenu();
+        if (!parent || !AppendMenuW(parent,POPUP,(u64)tree,W("Branch"))) return 27;
+        tree=parent;
+    }
+    handle overflow=CreateMenu();
+    if (!overflow || AppendMenuW(overflow,POPUP,(u64)tree,W("Overflow")) ||
+        GetMenuItemCount(overflow) || GetMenuStringW(tree,610,text,64,0)!=4 ||
+        !DestroyMenu(overflow) || !DestroyMenu(tree)) return 28;
     return PRINT("GUI menus, commands and resources OK\n") ? 0 : 25;
 }
