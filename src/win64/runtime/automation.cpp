@@ -10,7 +10,7 @@ namespace transmute::win64 {
 bool Automation::supports(std::string_view name) {
     constexpr std::string_view api[]{
         "SysAllocString","SysAllocStringLen","SysAllocStringByteLen","SysFreeString",
-        "SysStringLen","SysStringByteLen","VariantInit","VariantClear","PropVariantClear"
+        "SysStringLen","SysStringByteLen","VariantInit","VariantCopy","VariantClear","PropVariantClear"
     };
     return std::ranges::find(api,name) != std::end(api);
 }
@@ -21,10 +21,7 @@ std::optional<Va> Automation::dispatch(std::string_view name, Call& c) {
     auto free_string = [&](Va bstr) {
         if (bstr && !vm_.release(bstr-8)) throw std::runtime_error("invalid guest BSTR");
     };
-    if (name == "SysAllocString" || name == "SysAllocStringLen" || name == "SysAllocStringByteLen") {
-        if (name == "SysAllocString" && !p) return 0;
-        const Va n = name == "SysAllocString" ? c.wide(p,1<<24).size() : static_cast<unsigned>(c.arg(1));
-        const auto bytes = name == "SysAllocStringByteLen" ? n : 2*n;
+    auto alloc_string = [&](Va src, Va bytes) -> Va {
         if (bytes > UINT32_MAX-10) return 0;
         // The pointer addresses the data. A 32-bit byte count precedes it,
         // followed by exactly the requested payload and a 16-bit terminator.
@@ -33,9 +30,9 @@ std::optional<Va> Automation::dispatch(std::string_view name, Call& c) {
         try {
             m.write<unsigned>(base+4,bytes);
             std::array<std::uint8_t,4096> data;
-            for (Va i=0; p && i<bytes; i+=data.size()) {
+            for (Va i=0; src && i<bytes; i+=data.size()) {
                 auto chunk = std::min<Va>(bytes-i,data.size());
-                m.read(p+i,data.data(),chunk);
+                m.read(src+i,data.data(),chunk);
                 m.write(base+8+i,data.data(),chunk);
             }
         } catch (...) {
@@ -43,11 +40,35 @@ std::optional<Va> Automation::dispatch(std::string_view name, Call& c) {
             throw;
         }
         return base+8;
+    };
+    if (name == "SysAllocString" || name == "SysAllocStringLen" || name == "SysAllocStringByteLen") {
+        if (name == "SysAllocString" && !p) return 0;
+        const Va n = name == "SysAllocString" ? c.wide(p,1<<24).size() : static_cast<unsigned>(c.arg(1));
+        return alloc_string(p,name == "SysAllocStringByteLen" ? n : 2*n);
     }
     if (name == "SysFreeString") { free_string(p); return 0; }
     if (name == "SysStringLen" || name == "SysStringByteLen")
         return p ? m.read<unsigned>(p-4) / (name == "SysStringLen" ? 2 : 1) : 0;
     if (name == "VariantInit") { m.write<std::uint16_t>(p,0); return 0; }
+    if (name == "VariantCopy") {
+        const auto source = c.arg(1);
+        if (!p || !source) return 0x80070057u;
+        if (p == source) return 0;
+        auto value = m.read<std::array<Va,3>>(source);
+        const auto type = static_cast<std::uint16_t>(value[0]);
+        if (!(type & 0x4000) && (type > 23 || type == 12 || type == 15)) return 0x80020008u;
+        const auto hr = *dispatch("VariantClear",c);
+        if (hr) return hr;
+        if (type == 8 && value[1]) {
+            value[1] = alloc_string(value[1],m.read<unsigned>(value[1]-4));
+            if (!value[1]) return 0x8007000eu;
+        } else if ((type == 9 || type == 13) && value[1]) {
+            const auto vtable = m.read<Va>(value[1]);
+            c.callback(m.read<Va>(vtable+8),std::array<Va,1>{value[1]});
+        }
+        m.write(p,value);
+        return 0;
+    }
     if (name == "VariantClear" || name == "PropVariantClear") {
         if (!p) return 0x80070057u;
         const auto type = m.read<std::uint16_t>(p);

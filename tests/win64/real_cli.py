@@ -63,3 +63,21 @@ for engine in ("jit", "interp"):
             assert archived == {"extracted/" + name: value for name, value in expected.items()}, archived
         print(f"7za.exe ZIP writer {engine} jit={writer['jit_instructions']} "
               f"interp={writer['interpreted']} fallback={writer['fallback']}")
+
+        # Two or more entries exercise the compressed 7z header, including
+        # OLE Automation's deep copy of a string-valued compression property.
+        pack = subprocess.run(
+            [runner, "--engine", engine, "--prefix", root, "--stats", exe, "a", "-t7z",
+             "-mmt=1", "-mx=1", "packed.7z", "extracted"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=90,
+        )
+        assert pack.returncode == 0 and b"Everything is Ok" in pack.stdout, pack
+        stats = json.loads(pack.stderr)
+        assert not stats["exit_code"] and not stats["fallback"], stats
+        assert bool(stats["jit_instructions"]) == (engine == "jit"), stats
+        for path, data in files.items():
+            body = subprocess.check_output(["/usr/bin/tar", "-xOf", Path(root) / "packed.7z",
+                                            "extracted/" + path], timeout=15)
+            assert body == data, path
+        print(f"7za.exe 7z writer {engine} jit={stats['jit_instructions']} "
+              f"interp={stats['interpreted']} fallback={stats['fallback']}")

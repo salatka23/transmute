@@ -71,6 +71,14 @@ int main() try {
     require(!run(automation,"VariantClear",{out}) && !memory.read<std::uint16_t>(out) &&
             vm.allocation_size(bstr-8)!=~Va{},"borrowed BSTR");
     memory.write<Va>(out,8);
+    memory.write(scratch,std::array<Va,3>{});
+    require(!run(automation,"VariantCopy",{scratch,out}),"copy variant");
+    const auto copy = memory.read<Va>(scratch+8);
+    require(copy != bstr && memory.read<std::uint16_t>(scratch) == 8 &&
+            memory.read<unsigned>(copy-4)==10 && memory.read<char16_t>(copy+4)==u'π',"deep BSTR copy");
+    require(!run(automation,"VariantCopy",{scratch,scratch}) && memory.read<Va>(scratch+8)==copy,
+            "self copy must preserve BSTR");
+    require(!run(automation,"VariantClear",{scratch}) && vm.allocation_size(copy-8)==~Va{},"release copy");
     require(!run(automation,"VariantClear",{out}) && vm.allocation_size(bstr-8)==~Va{},"owned BSTR");
     require(!run(automation,"SysAllocStringLen",{0,0x80000000u}),"BSTR overflow");
 
