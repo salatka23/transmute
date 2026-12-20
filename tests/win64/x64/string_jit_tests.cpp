@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -41,7 +42,7 @@ struct Pair {
         interp.step(cpu,1);
         jit.step(other,1);
         if (jit.counters().fallback || jit.counters().jit_instructions != before + 1 ||
-            cpu.rip != other.rip || cpu.rflags != other.rflags || cpu.mxcsr != other.mxcsr ||
+            cpu.rip != other.rip || cpu.rflags != other.rflags || cpu.mxcsr != other.mxcsr || cpu.x87 != other.x87 ||
             std::memcmp(cpu.gpr,other.gpr,sizeof(cpu.gpr)) || std::memcmp(cpu.xmm,other.xmm,sizeof(cpu.xmm)) ||
             std::memcmp(cpu.ymm_hi,other.ymm_hi,sizeof(cpu.ymm_hi))) {
             std::fprintf(stderr,"packed string bytes");
@@ -146,12 +147,105 @@ void memory(Pair& p) {
           "packed string overread fault is imprecise");
 }
 
+// Intel SDM Vol. 2, tables 4-2 through 4-7. Build the complete Boolean
+// matrix, independently of the scalar string evaluator and NEON lowering.
+// Each row holds one pattern element's comparison with all text elements.
+void matrix_answer(Cpu& cpu, unsigned op, unsigned control, bool wide, bool vex) {
+    const unsigned size = control & 1 ? 8 : 16, width = 16/size;
+    const unsigned mode = (control >> 2) & 3, full = (1u << size)-1;
+    unsigned lengths[2]{size,size}, values[2][16]{};
+    for (unsigned k = 0; k < 2; ++k) {
+        for (unsigned i = 0; i < size; ++i) {
+            unsigned v = cpu.xmm[k][i*width];
+            if (width == 2) v |= unsigned(cpu.xmm[k][i*width+1]) << 8;
+            if (!v && lengths[k] == size) lengths[k] = i;
+            // A sign-bit bias maps signed ranges onto unsigned comparisons.
+            values[k][i] = v ^ (control & 2 ? 1u << (width*8-1) : 0);
+        }
+        if (!(op & 2)) {
+            const auto v = cpu.gpr[k ? Rdx : Rax];
+            const std::int64_t n = wide ? static_cast<std::int64_t>(v) : static_cast<std::int32_t>(v);
+            lengths[k] = n >= size || n <= -std::int64_t{size} ? size : std::abs(n);
+        }
+    }
+    const auto [na,nb] = lengths;
+    constexpr bool invalid[3][4]{
+        {false,false,true,true},   // pattern and text both invalid
+        {false,false,false,true},  // pattern only invalid
+        {false,false,false,false}, // text only invalid
+    };
+    unsigned rows[16]{};
+    for (unsigned i = 0; i < size; ++i) for (unsigned j = 0; j < size; ++j) {
+        const auto validity = 2*(i < na) + (j < nb);
+        const auto a = values[0][i], b = values[1][j];
+        const bool comparison = mode != 1 ? a == b : (i & 1 ? a >= b : a <= b);
+        if (validity == 3 ? comparison : invalid[validity][mode]) rows[i] |= 1u << j;
+    }
+    unsigned mask = mode == 3 ? full : 0;
+    for (unsigned i = 0; i < size; ++i) {
+        if (mode == 0) mask |= rows[i];
+        if (mode == 1 && (i & 1)) mask |= rows[i-1] & rows[i];
+        if (mode == 2) mask |= rows[i] & (1u << i);
+        if (mode == 3) mask &= (rows[i] >> i) | (full ^ (full >> i));
+    }
+    if ((control & 0x30) == 0x10) mask ^= full;
+    if ((control & 0x30) == 0x30) mask ^= (1u << nb)-1;
+    cpu.rflags &= ~Va{0x8d5};
+    if (mask) cpu.rflags |= 1;
+    if (mask & 1) cpu.rflags |= 0x800;
+    if (na < size) cpu.rflags |= 0x80;
+    if (nb < size) cpu.rflags |= 0x40;
+    if (op & 1) {
+        cpu.gpr[Rcx] = size;
+        for (unsigned i = 0; i < size; ++i) {
+            const unsigned pos = control & 64 ? i : size-1-i;
+            if (mask & (1u << pos)) cpu.gpr[Rcx] = pos;
+        }
+    } else {
+        for (unsigned i = 0; i < 16; ++i) {
+            if (control & 64) cpu.xmm[0][i] = mask & (1u << (i/width)) ? 255 : 0;
+            else cpu.xmm[0][i] = i < 2 ? mask >> (8*i) : 0;
+            if (vex) cpu.ymm_hi[0][i] = 0;
+        }
+    }
+}
+
+void movemasks(Pair& p) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto before = p.jit.counters().jit_instructions;
+    struct Form { unsigned width; Bytes bytes; };
+    for (auto form : {Form{8,{0x44,0x0f,0xd7,0xce}},              // PMOVMSKB R9D,MM6
+                      Form{16,{0x66,0x45,0x0f,0xd7,0xce}},        // PMOVMSKB R9D,XMM14
+                      Form{16,{0xc4,0x41,0x79,0xd7,0xce}},        // VPMOVMSKB R9D,XMM14
+                      Form{32,{0xc4,0x41,0x7d,0xd7,0xce}},        // VPMOVMSKB R9D,YMM14
+                      Form{32,{0xc4,0x41,0xfd,0xd7,0xce}}}) {     // VEX.W ignored
+        p.install(form.bytes);
+        for (unsigned i = 0; i < (form.width == 8 ? 256u : 65536u); ++i) {
+            Cpu cpu;
+            cpu.rflags = 0xcd7;
+            cpu.gpr[R9] = UINT64_MAX;
+            const auto upper = (i*40503u + 17u) & 65535u; // permute all 16-bit masks
+            const auto expected = i | (form.width == 32 ? upper << 16 : 0);
+            for (unsigned j = 0; j < form.width; ++j) {
+                const auto b = ((expected >> j) & 1) << 7 | ((i+j*17) & 127);
+                if (form.width == 8) cpu.x87.regs[6].significand |= Va{b} << (8*j);
+                else (j < 16 ? cpu.xmm[14] : cpu.ymm_hi[14])[j & 15] = b;
+            }
+            p.compare(cpu);
+            check(cpu.gpr[R9] == expected && cpu.rflags == 0xcd7, "PMOVMSKB sign bits or GPR width");
+        }
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    std::printf("movemask_jit=%llu fallback=%llu time_ms=%.3f\n",p.jit.counters().jit_instructions-before,
+        p.jit.counters().fallback,std::chrono::duration<double,std::milli>(elapsed).count());
+}
+
 void randomized(Pair& p) {
     std::mt19937_64 random(0x5e42'ca5e);
     const auto start = std::chrono::steady_clock::now();
     unsigned forms{};
     for (std::uint8_t op : {0x60,0x61,0x62,0x63}) {
-        for (unsigned control = 0; control < 128; ++control) {
+        for (unsigned control = 0; control < 256; ++control) {
             for (Bytes bytes : {Bytes{0x66,0x0f,0x3a},Bytes{0x66,0x48,0x0f,0x3a},
                                 Bytes{0xc4,0xe3,0x79},Bytes{0xc4,0xe3,0xf9}}) {
                 bytes.insert(bytes.end(),{op,0xc1,static_cast<std::uint8_t>(control)});
@@ -169,7 +263,16 @@ void randomized(Pair& p) {
                         for (auto& b : cpu.ymm_hi[reg]) b = random();
                         if (i & 1) std::memset(cpu.xmm[reg] + width*(random() % (16/width)),0,width);
                     }
+                    if (i == 28) cpu.gpr[Rax] = Va{1} << 63;
+                    if (i == 29) cpu.gpr[Rdx] = 0x80000000;
+                    if (i == 30) cpu.gpr[Rax] = (Va{1} << 32) + 1;
+                    if (i == 31) cpu.gpr[Rdx] = -Va{3};
+                    Cpu answer = cpu;
+                    matrix_answer(answer,op,control,bytes[1] == 0x48 || bytes[2] == 0xf9,bytes[0] == 0xc4);
                     p.compare(cpu);
+                    check(answer.rflags == cpu.rflags && answer.gpr[Rcx] == cpu.gpr[Rcx] &&
+                          !std::memcmp(answer.xmm[0],cpu.xmm[0],16) &&
+                          !std::memcmp(answer.ymm_hi[0],cpu.ymm_hi[0],16), "packed string truth table");
                 }
             }
         }
@@ -187,6 +290,7 @@ int main() try {
     known(pair);
     memory(pair);
     randomized(pair);
+    movemasks(pair);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"SSE4.2 packed strings: %s\n",e.what());

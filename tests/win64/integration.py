@@ -12,6 +12,7 @@ EXPECTED = {
     "extended": b"",
     "unwind": b"",
     "computation": b"",
+    "search": b"",
     "com": b"COM apartments, GUIDs and reentrant drop target OK\n",
     "clipboard": b"Guest clipboard, ownership and notifications OK\n",
     "text": b"GUI text alignment and clipping OK\n",
@@ -74,7 +75,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             assert len(reports) == 1, result.stderr
             s = reports[0]
             assert s["exit_code"] == 0, s
-            if image.stem in ("computation", "extended"):
+            if image.stem in ("computation", "extended", "search"):
                 assert s["services"] == 0 and s["cpu"]["gpr"][0] == 0, s
                 assert len(s["cpu"]["ymm_hi"]) == 512, s
             else:
