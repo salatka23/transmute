@@ -102,6 +102,8 @@ int main(int argc, char** argv) try {
     f.corrupt(il,Byte{0x26},"stack underflow");
     f.corrupt(il+1,Word{0x70ffffff},"method 0x06000001 IL_0000");
     f.corrupt(il+6,Word{0x0affffff},"method 0x0affffff IL_0000");
+    f.corrupt(il+6,Word{0x2b000001},"metadata row outside table 43"); // MethodSpec
+    f.corrupt(f.base+metadata.cell(6,2,0)+12+15,Word{0x1b000001},"metadata row outside table 27"); // TypeSpec
     f.corrupt(il+14,Word{0xfffffff0},"branch target");
     const auto step = f.base + metadata.cell(6,5,0) + 1; // tiny body
     const auto adjust = f.base + metadata.cell(6,7,0) + 12;
@@ -141,7 +143,7 @@ int main(int argc, char** argv) try {
         allocations += result.allocations;
     }
     check(f.native_calls == 14,"native callback count");
-    std::printf("managed cases=14 rejected=25 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+    std::printf("managed cases=14 rejected=27 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
                 instructions,methods,f.native_calls,allocations,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;

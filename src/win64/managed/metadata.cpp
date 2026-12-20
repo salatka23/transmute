@@ -268,13 +268,38 @@ Signature Metadata::signature(Word offset) const {
     const auto flags = in.byte();
     if ((flags & 15) != 0) fail("unsupported method calling convention");
     result.instance = flags & 0x20;
-    if (flags & 0x10) in.compressed();
+    if (flags & 0x10) {
+        result.arity = in.compressed();
+        if (!result.arity || result.arity > 256) fail("invalid generic arity");
+    }
     const auto n = in.compressed();
     if (n > 1024) fail("argument count limit");
     result.result = type(in);
     for (Word i = 0; i < n; ++i) result.args.push_back(type(in));
     if (in.pos != in.bytes.size()) fail("invalid method signature length");
     return result;
+}
+
+// II.22.29 and II.23.2.15. An instantiation may refer to enclosing
+// generic parameters. Substitution occurs in the calling frame.
+Token Metadata::method_spec(Token token, std::vector<Type>& arguments) const {
+    if ((token >> 24) != 43) return token;
+    const auto rid = token & 0xffffff;
+    Reader in{blob(cell(43,rid,1))};
+    if (in.byte() != 0x0a) fail("invalid MethodSpec signature");
+    const auto n = in.compressed();
+    if (!n || n > 256) fail("invalid MethodSpec arity");
+    for (Word i = 0; i < n; ++i) arguments.push_back(type(in));
+    if (in.pos != in.bytes.size()) fail("invalid MethodSpec length");
+    return coded(cell(43,rid,0),MethodRef);
+}
+
+Type Metadata::type_spec(Token token) const {
+    if ((token >> 24) != 27) fail("expected TypeSpec");
+    Reader in{blob(cell(27,token & 0xffffff,0))};
+    const auto t = type(in);
+    if (in.pos != in.bytes.size()) fail("invalid TypeSpec length");
+    return t;
 }
 
 std::string Metadata::type_name(Token token) const {

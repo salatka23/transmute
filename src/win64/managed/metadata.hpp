@@ -41,6 +41,7 @@ struct Type {
 };
 struct Signature {
     bool instance{};
+    Word arity{};
     Type result;
     std::vector<Type> args;
     bool operator==(const Signature&) const = default;
@@ -61,6 +62,8 @@ public:
     Metadata(const Memory& memory, Va base, Word image_size, PeDirectory directory);
     Token entry() const { return entry_; }
     const Method& method(Token token);
+    Token method_spec(Token token, std::vector<Type>& arguments) const;
+    Type type_spec(Token token) const;
     std::u16string user_string(Token token) const;
     std::string type_name(Token token) const;
     Word cell(unsigned table, Word rid, unsigned column) const;

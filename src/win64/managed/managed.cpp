@@ -191,6 +191,7 @@ std::string narrow(std::u16string_view text) {
 struct Item {
     enum Tag { Text, Sequence, Instance, Box } tag;
     Token type{};
+    Type content{}; // actual element or boxed type, including type arguments
     std::u16string text;
     std::vector<Value> elements;
     std::map<Token,Value> fields;
@@ -224,6 +225,18 @@ std::vector<bool> boundaries(Bytes code) {
     }
     return starts;
 }
+
+struct Context {
+    std::vector<Type> method, owner;
+    Type bind(Type t) const {
+        const auto var = t.element ? t.element : t.kind;
+        if (var != MethodVar && var != Var) return t;
+        const auto& arguments = var == MethodVar ? method : owner;
+        if (t.token >= arguments.size()) fail("unbound generic parameter");
+        const auto bound = arguments[t.token];
+        return t.element ? Type{t.kind,bound.kind,bound.token} : bound;
+    }
+};
 
 class Machine {
     Metadata metadata_;
@@ -260,11 +273,12 @@ class Machine {
         heap_.back().text = std::move(s);
         return ref;
     }
-    Value sequence(Va length, Token type, Value zero) {
+    Value sequence(Va length, Type element) {
         if (length > heap_limit/sizeof(Value)) fail("invalid array length");
         charge(length*sizeof(Value));
-        const auto ref = allocate(Item::Sequence,type);
-        heap_.back().elements.resize(length,zero);
+        const auto ref = allocate(Item::Sequence);
+        heap_.back().content = element;
+        heap_.back().elements.resize(length,initial(element));
         return ref;
     }
     Item& object(Value ref) {
@@ -332,7 +346,11 @@ class Machine {
         }
         return Value::address(shared ? Kind::Static : Kind::Field,ref.bits,token);
     }
-    Byte element_type(Token token) { return primitive(metadata_.type_name(token)); }
+    Type resolve_type(Token token, const Context& context) {
+        if ((token >> 24) == 27) return context.bind(metadata_.type_spec(token));
+        const auto kind = primitive(metadata_.type_name(token));
+        return {kind,0,kind == Class ? token : 0};
+    }
     static Byte primitive(std::string_view name) {
         constexpr std::string_view names[]{"","", "Boolean","Char","SByte","Byte","Int16","UInt16",
             "Int32","UInt32","Int64","UInt64","Single","Double","String"};
@@ -383,7 +401,7 @@ class Machine {
             if (!value.bits) return {};
             auto& item = object(value);
             if (item.tag == Item::Text) return item.text;
-            if (item.tag == Item::Box) return format(item.elements.at(0),element_type(item.type),spec);
+            if (item.tag == Item::Box) return format(item.elements.at(0),item.content.kind,spec);
             fail("unsupported object formatting");
         }
         if (type == Boolean) return value.bits ? u"True" : u"False";
@@ -483,8 +501,7 @@ class Machine {
     void initialize_array(Value array, Value handle) {
         if (handle.kind != Kind::Handle) fail("InitializeArray requires a field handle");
         auto& item = object(array,Item::Sequence);
-        if (!item.type) fail("InitializeArray requires a primitive element type");
-        const auto kind = element_type(item.type);
+        const auto kind = item.content.kind;
         unsigned size{};
         switch (kind) {
         case Boolean: case I1: case U1: size = 1; break;
@@ -503,7 +520,7 @@ class Machine {
         }
     }
 
-    Value external(const Method& m, std::span<const Value> args, Token constraint) {
+    Value external(const Method& m, std::span<const Value> args, Byte constraint) {
         const auto& type = m.type;
         const auto& name = m.name;
         const auto kind = primitive(type);
@@ -536,7 +553,7 @@ class Machine {
         }
         if (name == "ToString" && m.signature.instance && !args.empty() && args[0].address() &&
             (args.size() == 1 || (args.size() == 2 && m.signature.args[0].kind == String))) {
-            const auto receiver = constraint ? element_type(constraint) : kind;
+            const auto receiver = constraint ? constraint : kind;
             if (receiver == Class) fail("unsupported value type ToString");
             std::u16string_view spec;
             if (args.size() == 2 && args[1].bits) spec = object(args[1],Item::Text).text;
@@ -597,10 +614,12 @@ class Machine {
         return kind == Void ? Value{} : convert({bits,Kind::Long},kind);
     }
 
-    Value call(const Method& m, std::vector<Value> incoming, unsigned depth, Token constraint = 0) {
+    Value call(const Method& m, std::vector<Value> incoming, unsigned depth,
+               Byte constraint = 0, const Context& context = {}) {
         std::size_t ip = 0;
         try {
             if (depth >= 256) fail("managed recursion depth limit");
+            if (context.method.size() != m.signature.arity) fail("generic method arity mismatch");
             if (incoming.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
             ++result_.methods;
             if ((m.token >> 24) == 6 && m.name != ".cctor" && (!m.signature.instance || m.name == ".ctor"))
@@ -628,7 +647,7 @@ class Machine {
             auto& args = current.args;
             auto& locals = current.locals;
             std::vector<Value> stack;
-            for (const auto& t : m.locals) locals.push_back(initial(t));
+            for (const auto& t : m.locals) locals.push_back(initial(context.bind(t)));
             auto pop = [&]() {
                 if (stack.empty()) fail("evaluation stack underflow");
                 const auto top = stack.back();
@@ -646,7 +665,7 @@ class Machine {
                 in.pos = static_cast<std::size_t>(target);
             };
 
-            Token constrained{};
+            Byte constrained{};
             while (in.pos < in.bytes.size()) {
                 ip = in.pos;
                 if (result_.instructions >= budget_) fail("managed instruction limit reached");
@@ -736,7 +755,10 @@ class Machine {
                 case 0x25: { const auto v = pop(); push(v); push(v); break; }
                 case 0x26: pop(); break;
                 case 0x28: case 0x6f: case 0x73: {
-                    const auto& target = metadata_.method(in.number(4));
+                    Context next;
+                    const auto token = metadata_.method_spec(in.number(4),next.method);
+                    for (auto& t : next.method) t = context.bind(t);
+                    const auto& target = metadata_.method(token);
                     const bool create = op == 0x73;
                     if (create && (!target.signature.instance || target.name != ".ctor")) fail("invalid constructor");
                     if (op == 0x6f && !target.signature.instance) fail("callvirt of static method");
@@ -751,14 +773,13 @@ class Machine {
                     } else if (op == 0x6f) {
                         if (constrained) {
                             if (!actual.front().address()) fail("constrained call requires a managed address");
-                            const auto receiver = element_type(constrained);
-                            if (receiver == Class || receiver == String) {
+                            if (constrained == Class || constrained == String || constrained == Object) {
                                 actual.front() = dereference(actual.front());
                                 object(actual.front());
                             }
                         } else object(actual.front());
                     }
-                    const auto value = call(target,std::move(actual),depth+1,constrained);
+                    const auto value = call(target,std::move(actual),depth+1,constrained,next);
                     constrained = 0;
                     if (create) push(self);
                     else if (target.signature.result.kind != Void) push(value);
@@ -797,8 +818,8 @@ class Machine {
                 }
                 case 0x76: push(Value::fp(static_cast<double>(pop().bits))); break;
                 case 0x70: case 0x71: case 0x81: case 0xfe15: {
-                    const auto kind = element_type(in.number(4));
-                    if (op == 0xfe15) dereference(pop()) = initial({kind});
+                    const auto type = resolve_type(in.number(4),context);
+                    if (op == 0xfe15) dereference(pop()) = initial(type);
                     else if (op == 0x71) push(dereference(pop()));
                     else {
                         const auto value = op == 0x70 ? dereference(pop()) : pop();
@@ -818,34 +839,41 @@ class Machine {
                     break;
                 }
                 case 0x8c: {
-                    const auto type = in.number(4);
+                    const auto type = resolve_type(in.number(4),context);
                     const auto v = pop();
-                    const auto ref = allocate(Item::Box,type);
+                    if (v.kind == Kind::Ref) { push(v); break; }
+                    if (v.address()) fail("cannot box a managed address");
+                    const auto ref = allocate(Item::Box);
+                    heap_.back().content = type;
                     heap_.back().elements.push_back(v);
                     push(ref);
                     break;
                 }
                 case 0x8d: {
-                    const auto type = in.number(4);
-                    push(sequence(static_cast<Va>(pop().integer()),type,initial({element_type(type)})));
+                    const auto type = resolve_type(in.number(4),context);
+                    push(sequence(static_cast<Va>(pop().integer()),type));
                     break;
                 }
                 case 0x8e: push({object(pop(),Item::Sequence).elements.size(),Kind::Native}); break;
-                case 0x8f: {
-                    const auto type = in.number(4);
+                case 0x8f: case 0xa3: case 0xa4: {
+                    const auto type = resolve_type(in.number(4),context);
+                    const auto value = op == 0xa4 ? pop() : Value{};
                     const auto index = pop(), array = pop();
-                    element(array,index);
-                    const auto actual = object(array).type;
-                    if (actual != type && (actual || metadata_.type_name(type) != "System.String"))
-                        fail("ldelema array type mismatch");
-                    push(Value::address(Kind::Element,array.bits,static_cast<Word>(index.bits)));
+                    auto& target = element(array,index);
+                    if (object(array).content != type) fail("array type mismatch");
+                    if (op == 0x8f) push(Value::address(Kind::Element,array.bits,static_cast<Word>(index.bits)));
+                    else if (op == 0xa3) push(target);
+                    else {
+                        if (value.address()) fail("storing a managed address");
+                        target = value;
+                    }
                     break;
                 }
                 case 0x79: case 0xa5: {
-                    const auto type = in.number(4);
+                    const auto type = resolve_type(in.number(4),context);
                     const auto ref = pop();
                     auto& boxed = object(ref,Item::Box);
-                    if (boxed.type != type) fail("invalid unbox type");
+                    if (boxed.content != type) fail("invalid unbox type");
                     push(op == 0x79 ? Value::address(Kind::Box,ref.bits,0) : boxed.elements.at(0));
                     break;
                 }
@@ -861,7 +889,7 @@ class Machine {
                 case 0xd3: push(convert(pop(),NativeInt)); break;
                 case 0xe0: push(convert(pop(),NativeUInt)); break;
                 case 0xfe16: // constrained. type, immediately followed by callvirt
-                    constrained = in.number(4);
+                    constrained = resolve_type(in.number(4),context).kind;
                     if (!constrained || in.pos >= in.bytes.size() || in.bytes[in.pos] != 0x6f)
                         fail("invalid constrained prefix");
                     break;
@@ -887,12 +915,12 @@ public:
     Result run(std::span<const std::string> arguments) {
         const auto& entry = metadata_.method(metadata_.entry());
         const auto& sig = entry.signature;
-        if (sig.instance || (sig.result.kind != Void && sig.result.kind != I4 && sig.result.kind != U4) ||
+        if (sig.instance || sig.arity || (sig.result.kind != Void && sig.result.kind != I4 && sig.result.kind != U4) ||
             (!sig.args.empty() && (sig.args.size() != 1 || sig.args[0].kind != Vector || sig.args[0].element != String)))
             fail("invalid managed Main signature");
         std::vector<Value> args;
         if (!sig.args.empty()) {
-            const auto ref = sequence(arguments.size(),0,Value::ref());
+            const auto ref = sequence(arguments.size(),{String});
             for (std::size_t i = 0; i < arguments.size(); ++i)
                 object(ref).elements[i] = text(widen(arguments[i]));
             args.push_back(ref);
