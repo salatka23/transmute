@@ -9,6 +9,7 @@
 #include "win64/gui/controls.hpp"
 #include "win64/gui/tooltips.hpp"
 #include "win64/gui/events.hpp"
+#include "win64/gui/input_method.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/gui/text.hpp"
 #include "win64/gui/dialogs.hpp"
@@ -255,6 +256,7 @@ struct Gui::Impl {
     GuiStats stats;
     ResourceApi* resources;
     Menus menus;
+    InputMethod input;
     gdi::Bitmaps bitmaps;
     Word next_atom = 0xc000;
     Va next_handle = 0x50000, focus{}, capture{};
@@ -1484,6 +1486,7 @@ struct Gui::Impl {
         for (const auto& child : children) remove(c, child);
         send(c, win, nc_destroy);
         timers.remove(win->hwnd);
+        input.remove(win->hwnd);
         if (tracking.hwnd == win->hwnd) tracking = {};
         if (caret.owner == win->hwnd) caret = {};
         if (win->dialog && win->dialog->own_font && !selected(win->dialog->own_font))
@@ -2177,6 +2180,15 @@ struct Gui::Impl {
     Va invoke(std::string_view name, Call& c) {
         if (name == "PostMessageW") return post(c, c.arg(0), Word(c.arg(1)), c.arg(2), c.arg(3));
         if (!offscreen::main_thread()) return fail(c, 1444);
+        if (name == "ImmGetContext") {
+            if (!window(c.arg(0))) return fail(c,1400);
+            return input.acquire(c.arg(0),[&] { return handle(); });
+        }
+        if (name.starts_with("Imm")) {
+            return input.dispatch(name,c,focus,[&](Va hwnd, Word id, Word flags) {
+                if (auto win=window(hwnd)) send(c,win,id,0,flags);
+            });
+        }
         if (name == "SetWindowsHookExW" || name == "CallNextHookEx" ||
             name == "UnhookWindowsHookEx") return hooks(name, c);
         if (auto result = desktop::dispatch(name, c)) return *result;
@@ -2631,7 +2643,7 @@ bool Gui::supports(std::string_view name) {
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
     return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name) ||
-           Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name);
+           Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);
 }
 
 std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {

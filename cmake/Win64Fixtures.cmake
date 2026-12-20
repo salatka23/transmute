@@ -199,6 +199,12 @@ win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     HEADERS "${api_header}")
 win64_integration(com com)
 
+win64_import_library(imm32 "${gui_tests}")
+win64_fixture(ime SOURCE "${gui_tests}/ime.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/imm32.lib"
+    HEADERS "${api_header}")
+win64_integration(m5_ime ime)
+
 win64_import_library(clipboard "${gui_tests}")
 win64_fixture(clipboard SOURCE "${gui_tests}/clipboard.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/clipboard.lib"
