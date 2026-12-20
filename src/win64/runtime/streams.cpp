@@ -351,6 +351,10 @@ struct Streams::Impl {
         if (name == "_stat64") return stat(c, files.info(utf16(c.narrow(c.arg(0)))));
         if (name == "rename") { files.move(utf16(c.narrow(c.arg(0))), utf16(c.narrow(c.arg(1)))); return 0; }
         if (name == "remove") { files.remove(utf16(c.narrow(c.arg(0)))); return 0; }
+        if (name == "_fileno") {
+            if (auto found=handles.find(c.arg(0));found!=handles.end()) return found->second;
+            return std::nullopt; // Standard descriptors use the CRT's _iob array.
+        }
         int fd = 0;
         if (name.front() == '_') fd = static_cast<int>(c.arg(0));
         else {
@@ -429,7 +433,7 @@ bool Streams::supports(std::string_view name) {
         "lstrlenA", "lstrlenW", "qsort", "snprintf", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
         "CharUpperA", "strcpy", "strncat",
         "strcspn", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
-        "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
+        "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "fscanf", "rename", "remove"};
     return std::find(std::begin(names), std::end(names), name) != std::end(names);
 }

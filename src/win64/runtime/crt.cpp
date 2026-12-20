@@ -237,6 +237,37 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         if (name == "_cexit") crt_exit(t);
         return 0;
     }
+    if (name=="__iob_func") return crt_data("_iob");
+    if (name=="__acrt_iob_func") {
+        auto n=static_cast<unsigned>(c.arg(0));
+        return n<3 ? crt_data("_iob")+48*n : 0;
+    }
+    if (name=="_fileno") {
+        const auto offset=c.arg(0)-crt_data("_iob");
+        return offset<=96 && offset%48==0 ? offset/48 : UINT32_MAX;
+    }
+    if (name=="getenv" || name=="_wgetenv") {
+        if (!c.arg(0)) return 0;
+        bool wide=name=="_wgetenv";
+        const auto variable=wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0)));
+        if (variable.empty() || variable.find(u'=')!=variable.npos) return 0;
+        const auto value=env_.get(variable);
+        if (!value) return 0;
+        const auto bytes=wide ? std::string{} : utf8(*value);
+        auto length=wide ? 2*(value->size()+1) : bytes.size()+1;
+        // Storage is private to the prefix. Keep unrelated variables stable
+        // across calls, and never pass a host environ pointer to the guest.
+        std::lock_guard lock(crt_mutex_);
+        auto& data=crt_data_[(wide ? "env.w." : "env.a.")+utf8(fold_case(variable))];
+        if (!data || vm_.allocation_size(data)<length) {
+            const auto grown=vm_.resize(data,length);
+            if (!grown) return 0;
+            data=grown;
+        }
+        if (wide) memory_.write(data,value->c_str(),length);
+        else memory_.write(data,bytes.c_str(),length);
+        return data;
+    }
     if (name == "_isatty") return 0;
     if (name == "_get_osfhandle") return c.arg(0) < 3 ? 0x100+c.arg(0) : ~Va{};
     if (name == "printf" || name == "puts") {

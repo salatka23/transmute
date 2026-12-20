@@ -57,12 +57,12 @@ bool Runtime::system_export(Name library, Name name) {
             "_initialize_onexit_table","_register_onexit_function","_execute_onexit_table","_crt_atexit",
             "_configure_narrow_argv","_configure_wide_argv","__p___argc","__p___argv","__p___wargv",
             "_initialize_narrow_environment","_initialize_wide_environment",
-            "_get_initial_narrow_environment","_get_initial_wide_environment","_set_app_type"
+            "_get_initial_narrow_environment","_get_initial_wide_environment","_set_app_type","__acrt_iob_func"
         };
         if (contains(init,name)) return true;
     }
     if (library == "msvcr120.dll" || library == "msvcrt.dll") {
-        constexpr Name legacy[]{"_malloc_crt","_calloc_crt","_lock","_unlock"};
+        constexpr Name legacy[]{"_malloc_crt","_calloc_crt","_lock","_unlock","__iob_func"};
         if (contains(legacy,name)) return true;
     }
     if (library == "vcruntime140.dll") {
@@ -84,7 +84,7 @@ bool Runtime::system_export(Name library, Name name) {
     constexpr Name startup[]{
         "__set_app_type","__setusermatherr","_initterm","_initterm_e","__getmainargs","__wgetmainargs",
         "__dllonexit","_onexit","atexit","_cexit","_c_exit","_isatty","_get_osfhandle","exit","_exit","_endthreadex",
-        "printf","puts"
+        "printf","puts","getenv","_wgetenv","_fileno"
     };
     if (contains(strings,name) || name == "__C_specific_handler") return crt || nt;
     if (contains(startup,name)) return crt;
