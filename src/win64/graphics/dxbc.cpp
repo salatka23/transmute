@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cstring>
 
@@ -132,8 +133,16 @@ struct Lowering {
     unsigned temporaries{};
     std::string body;
     bool vertex{}, compute{}, global_flags{}, stage_in{}, has_vertex_id{}, has_instance_id{};
-    Mask declared_uavs;
+    Mask declared_uavs, atomic_uavs;
     bool buffer_access{}, buffer_store{};
+    // All g# declarations share a 32 KiB per-group budget. Pack sparse
+    // register names into one allocation with independently bounded views.
+    struct GroupRange {
+        unsigned slot, first, records, stride; // storage in DWORDs
+        bool raw;
+    };
+    std::vector<GroupRange> shared;
+    unsigned shared_words{};
     // vThreadID, vThreadGroupID, vThreadIDInGroup, flattened group index.
     std::array<unsigned,4> thread_mask{};
     std::array<unsigned,8> input_system{};
@@ -232,20 +241,64 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
 // Each descriptor holds a first DWORD, a record count and a DWORD stride.
 // A raw view is one record as long as its visible range. Check addresses
 // before adding the view base, so wrapped guest offsets stay out of bounds.
-inline uint4 tm_read_words(device const uint* base, uint4 bounds, uint element, uint offset) {
+inline uint tm_word(device const uint* p) { return *p; }
+inline uint tm_word(device uint* p) { return *p; }
+inline void tm_assign(device uint* p, uint v) { *p = v; }
+// Once a UAV has atomic accesses, use the same representation for its
+// ordinary loads and stores. Shared memory uses this representation too.
+template<typename P> inline uint tm_word(P p) {
+    return atomic_load_explicit(p,memory_order_relaxed);
+}
+template<typename P> inline void tm_assign(P p, uint v) {
+    atomic_store_explicit(p,v,memory_order_relaxed);
+}
+template<typename P> inline uint4 tm_read_words(P base, uint4 bounds, uint element, uint offset) {
     uint4 data = 0u;
     uint lane = offset >> 2;
     if (element >= bounds.y || (offset & 3u) || lane >= bounds.z) return data;
     uint index = bounds.x + element*bounds.z + lane;
-    for (uint i = 0; i < min(4u,bounds.z-lane); ++i) data[i] = base[index+i];
+    for (uint i = 0; i < min(4u,bounds.z-lane); ++i) data[i] = tm_word(base+index+i);
     return data;
 }
-inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint offset,
-                           uint4 data, uint length) {
+template<typename P> inline void tm_write_words(P base, uint4 bounds, uint element, uint offset,
+                                                uint4 data, uint length) {
     uint lane = offset >> 2;
     if (element >= bounds.y || (offset & 3u) || lane >= bounds.z) return;
     uint index = bounds.x + element*bounds.z + lane;
-    for (uint i = 0; i < min(length,bounds.z-lane); ++i) base[index+i] = data[i];
+    for (uint i = 0; i < min(length,bounds.z-lane); ++i) tm_assign(base+index+i,data[i]);
+}
+template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, uint op, uint a, uint b) {
+    uint lane = address.y >> 2;
+    if (address.x >= bounds.y || (address.y & 3u) || lane >= bounds.z) return 0u;
+    P p = base + bounds.x + address.x*bounds.z + lane;
+    switch (op) {
+        case 169: case 181: return atomic_fetch_and_explicit(p,a,memory_order_relaxed);
+        case 170: case 182: return atomic_fetch_or_explicit(p,a,memory_order_relaxed);
+        case 171: case 183: return atomic_fetch_xor_explicit(p,a,memory_order_relaxed);
+        case 173: case 180: return atomic_fetch_add_explicit(p,a,memory_order_relaxed);
+        case 176: case 188: return atomic_fetch_max_explicit(p,a,memory_order_relaxed);
+        case 177: case 189: return atomic_fetch_min_explicit(p,a,memory_order_relaxed);
+        case 184: return atomic_exchange_explicit(p,a,memory_order_relaxed);
+        case 172: case 185: {
+            // A weak CAS may fail spuriously. Retry the original comparison
+            // only while the observed word still equals the expected word.
+            uint old = a;
+            while (old == a && !atomic_compare_exchange_weak_explicit(
+                p,&old,b,memory_order_relaxed,memory_order_relaxed)) {}
+            return old;
+        }
+        default: {
+            // Signed min/max update a word also accessed by unsigned ops.
+            // Compare signed values but preserve the exact stored bits.
+            uint old = tm_word(p);
+            for (;;) {
+                int x = as_type<int>(old), y = as_type<int>(a);
+                uint v = as_type<uint>((op == 174 || op == 186) ? max(x,y) : min(x,y));
+                if (atomic_compare_exchange_weak_explicit(p,&old,v,memory_order_relaxed,memory_order_relaxed))
+                    return old;
+            }
+        }
+    }
 }
 )";
         if (!in.empty()) program.msl += "struct Inputs {\n" + in + "};\n";
@@ -283,7 +336,8 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
                 program.msl += ", device const uint* tb" + slot + " [[buffer(" + std::to_string(i+9) + ")]]";
             }
             if (program.buffer_outputs[i].used) {
-                program.msl += ", device uint* ub" + slot + " [[buffer(" + std::to_string(i+17) + ")]]";
+                program.msl += atomic_uavs[i] ? ", device atomic_uint* ub" : ", device uint* ub";
+                program.msl += slot + " [[buffer(" + std::to_string(i+17) + ")]]";
             }
             if (program.constants[i]) {
                 if (comma) program.msl += ", ";
@@ -312,6 +366,8 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         }
         program.msl += compute ? ") {\n" : ") {\nOutputs dst = {};\n";
         if (program.loads) program.msl += "const uint tm_implicit_alpha = tm_stage[2];\n";
+        if (shared_words)
+            program.msl += "threadgroup atomic_uint tm_group[" + std::to_string(shared_words) + "];\n";
         // Register lifetimes span branches. The zero initializer keeps
         // unused vector lanes well defined in the generated Metal code.
         for (unsigned i = 0; i < temporaries; ++i)
@@ -359,6 +415,16 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
             }
             const auto [x,y,z] = program.threads;
             check(z <= 64 && x*y*z <= 1024);
+            return;
+        }
+        if (compute && (opcode == 159 || opcode == 160)) { // dcl_tgsm_raw / structured
+            const auto slot = operand(words,0x11f000,8192);
+            const auto bytes = words.read();
+            const auto records = opcode == 159 ? 1u : words.read();
+            check(!controls && records && bytes && !(bytes & 3) && records <= (8192-shared_words)/(bytes/4));
+            for (const auto& range : shared) check(range.slot != slot);
+            shared.push_back({slot,shared_words,records,bytes/4,opcode == 159});
+            shared_words += records*(bytes/4);
             return;
         }
         if (compute && (opcode == 157 || opcode == 158 || opcode == 161 || opcode == 162)) {
@@ -602,6 +668,23 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
                "),(tm_implicit_alpha>>" + slot + ")&1u)" + swizzle(shape);
     }
 
+    const GroupRange& group_range(unsigned slot) const {
+        for (const auto& range : shared)
+            if (range.slot == slot) return range;
+        throw Invalid{};
+    }
+
+    static std::string group_operand(const GroupRange& range) {
+        return "tm_group,uint4(" + std::to_string(range.first) + "u," + std::to_string(range.records) +
+               "u," + std::to_string(range.stride) + "u,0u),";
+    }
+
+    std::string group_operand(unsigned slot, bool structured) const {
+        const auto& range = group_range(slot);
+        check(structured != range.raw);
+        return group_operand(range);
+    }
+
     std::string buffer_operand(bool structured, bool output, unsigned slot) {
         if (!output) slot = resource(slot,true);
         check(compute && slot < 8);
@@ -622,22 +705,61 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         const auto address = buffer_address(words,structured);
         const auto token = words.read(), slot = words.read();
         const auto reg = token & ~0xff0u;
-        check(reg == 0x107006 || reg == 0x11e006);
-        const auto params = buffer_operand(structured,reg == 0x11e006,slot);
+        check(reg == 0x107006 || reg == 0x11e006 || reg == 0x11f006);
+        const auto params = reg == 0x11f006 ? group_operand(slot,structured) :
+                                              buffer_operand(structured,reg == 0x11e006,slot);
         return "as_type<float4>(tm_read_words(" + params + address + "))" + swizzle(token);
     }
 
     void store_buffer(Words& words, bool structured) {
         const auto token = words.read(), slot = words.read();
         const auto mask = (token >> 4) & 15;
-        check((token & ~0xf0u) == 0x11e002 && mask && !(mask & (mask+1)));
-        const auto params = buffer_operand(structured,true,slot);
+        const bool group = (token & ~0xf0u) == 0x11f002;
+        check((group || (token & ~0xf0u) == 0x11e002) && mask && !(mask & (mask+1)));
+        const auto params = group ? group_operand(slot,structured) : buffer_operand(structured,true,slot);
         const auto address = buffer_address(words,structured);
         const auto value = source(words,false,false).read(mask);
         const auto lanes = mask == 1 ? 1 : mask == 3 ? 2 : mask == 7 ? 3 : 4;
         body += "tm_write_words(" + params + address + ",as_type<uint4>(" + value + ")," +
                 std::to_string(lanes) + "u);\n";
-        buffer_store = true;
+        if (!group) buffer_store = true;
+    }
+
+    void atomic_operation(Words& words, unsigned opcode) {
+        const bool immediate = opcode >= 180;
+        unsigned temp = 0, mask = 0;
+        if (immediate) {
+            const auto dest = words.read();
+            mask = (dest >> 4) & 15;
+            temp = words.read();
+            check((dest & ~0xf0u) == 0x100002 && temp < temporaries && std::has_single_bit(mask));
+        }
+        const auto kind = words.read(), slot = words.read();
+        bool raw;
+        std::string params;
+        if (kind == 0x11f000) {
+            const auto& range = group_range(slot);
+            raw = range.raw;
+            params = group_operand(range);
+        } else {
+            check(kind == 0x11e000 && slot < 8);
+            raw = program.buffer_outputs[slot].raw;
+            params = buffer_operand(!raw,true,slot);
+            atomic_uavs.set(slot);
+            buffer_store = true;
+        }
+        const auto address = "as_type<uint4>(" + source(words,false,false).read(raw ? 1 : 3) + ")";
+        const auto target = raw ? "uint2(0u," + address + ".x)" : address + ".xy";
+        auto next = [&] { return "as_type<uint>(" + source(words,true,false).value + ")"; };
+        const auto first = next();
+        const auto second = opcode == 172 || opcode == 185 ? next() : "0u";
+        const auto call = "tm_atomic(" + params + target + "," + std::to_string(opcode) +
+                          "u," + first + "," + second + ")";
+        if (immediate) {
+            written[temp] |= mask;
+            body += "r" + std::to_string(temp) + "." + "xyzw"[std::countr_zero(mask)] +
+                    " = as_type<float>(" + call + ");\n";
+        } else body += call + ";\n";
     }
 
     static bool comparison(Dword op) {
@@ -743,6 +865,26 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
     void instruction(Dword opcode, Dword controls, Words& words) {
         if (opcode == 13 || opcode == 18 || opcode == 21 || opcode == 31)
             return control(opcode,controls,words);
+        if (compute && opcode == 190) { // sync[_ugroup|_uglobal][_g]_t
+            // A threadgroup barrier may not occur in divergent flow.
+            // Conservatively reject branches until uniformity is proven.
+            check(program.threads[0] && branches.empty() && (controls & 1) &&
+                  (controls & 14) && !(controls & ~15u) && (controls & 12) != 12);
+            // Without a globally coherent UAV declaration, _uglobal is
+            // scoped to this group as well (D3D11 §22.17.7).
+            std::string flags;
+            if (controls & 2) flags = "mem_flags::mem_threadgroup";
+            if (controls & 12) {
+                if (!flags.empty()) flags += "|";
+                flags += "mem_flags::mem_device|mem_flags::mem_texture";
+            }
+            body += "threadgroup_barrier(" + flags + ");\n";
+            return;
+        }
+        if (compute && ((opcode >= 169 && opcode <= 177) || (opcode >= 180 && opcode <= 189))) {
+            check(!controls && program.threads[0]);
+            return atomic_operation(words,opcode);
+        }
         if (compute && (opcode == 166 || opcode == 168)) {
             check(!controls && program.threads[0]);
             return store_buffer(words,opcode == 168);
@@ -762,7 +904,7 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         }
         if ((opcode >= 88 && opcode <= 90) || opcode == 95 || opcode == 96 || opcode == 98 ||
             opcode == 100 || opcode == 101 || opcode == 103 || opcode == 104 || opcode == 106 ||
-            (opcode >= 155 && opcode <= 158) || opcode == 161 || opcode == 162)
+            (opcode >= 155 && opcode <= 162))
             return declaration(opcode, controls, words);
         check(!(controls & ~4u) && inputs == declared_in && outputs == declared_out);
         const auto dest = words.read(), index = words.read();
