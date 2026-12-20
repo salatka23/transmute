@@ -36,6 +36,10 @@ Runtime::Runtime(Launch options)
     gui_.script(std::move(options_.events));
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
+    graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
+                                  std::span<const std::byte> data) {
+        return gui_.present_window(window,width,height,bgra,data);
+    });
     graphics_.bind([this](std::string_view name) { return register_service("d3d11.dll",name); });
 }
 

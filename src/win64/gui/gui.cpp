@@ -2662,6 +2662,38 @@ bool Gui::with_dc(Va handle, const std::function<void(const gdi::Target&,gdi::Bi
     return true;
 }
 
+bool Gui::present_window(Va window, unsigned& width, unsigned& height, bool bgra,
+                         std::span<const std::byte> data) {
+    if (!offscreen::main_thread()) return false;
+    auto win = impl_->window(window);
+    if (!win || win->destroying || !win->surface || win->area.empty()) return false;
+    auto target = win->surface->area();
+    if (data.empty()) {
+        width = unsigned(target.right);
+        height = unsigned(target.bottom);
+        return true;
+    }
+    if (!width || !height || width > 16384 || height > 16384 ||
+        data.size() != std::size_t(width) * height * 4 || impl_->update_lock == window)
+        return false;
+    // The guest swap chain and client area can differ during a resize.
+    // Nearest-neighbor sampling maps pixel centers without reading padding.
+    std::vector<Color> row(target.right);
+    for (int y = 0; y < target.bottom; ++y) {
+        const auto sy = (2*y+1) * height / (2*target.bottom);
+        for (int x = 0; x < target.right; ++x) {
+            const auto sx = (2*x+1) * width / (2*target.right);
+            const auto* p = data.data() + 4*(sy*width + sx);
+            row[x] = std::to_integer<Word>(p[bgra ? 2 : 0]) |
+                     (std::to_integer<Word>(p[1]) << 8) |
+                     (std::to_integer<Word>(p[bgra ? 0 : 2]) << 16);
+        }
+        win->surface->write({0,y,target.right,y+1}, row);
+    }
+    win->surface->present();
+    return true;
+}
+
 void Gui::script(std::vector<GuiCommand> commands) {
     std::deque<GuiCommand> checked;
     for (auto& item : commands) {

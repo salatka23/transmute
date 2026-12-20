@@ -2,7 +2,11 @@
 
 #include "win64/memory.hpp"
 
+#include <cstddef>
+#include <functional>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace transmute::win64 {
@@ -16,6 +20,7 @@ struct GraphicsStats {
     Va readback_bytes{}; // logical bytes, excluding row padding
     Va live_objects{};
     Va metal_draws{}, translated_shaders{};
+    Va presents{};       // completed offscreen swap-chain frames
 };
 
 class Graphics {
@@ -27,6 +32,10 @@ public:
 
     using RegisterService = std::function<Va(std::string_view)>;
     void bind(RegisterService register_service);
+    // Empty data asks for the guest window's size. Nonempty data is a
+    // complete, tightly packed frame with no pointers into guest memory.
+    using Present = std::function<bool(Va, unsigned&, unsigned&, bool, std::span<const std::byte>)>;
+    void bind_present(Present present);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
     GraphicsStats statistics() const;

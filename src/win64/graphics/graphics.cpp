@@ -25,7 +25,7 @@ constexpr Dword cpu_read = 0x20000, cpu_write = 0x10000;
 constexpr Dword rgba8 = 28, bgra8 = 87, view_texture2d = 4;
 constexpr Va graphics_budget = 512ull << 20;
 
-enum Kind : unsigned { Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, KindCount };
+enum Kind : unsigned { Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, SwapChain, KindCount };
 struct Failure { Dword code; };
 
 struct Guid {
@@ -38,6 +38,8 @@ constexpr Guid unknown{0,0,0,{0xc0,0,0,0,0,0,0,0x46}};
 constexpr Guid child{0x1841e5c8,0x16b0,0x489b,{0xbc,0xc8,0x44,0xcf,0xb0,0xd5,0xde,0xae}};
 constexpr Guid resource{0xdc8e63f3,0xd12b,0x4952,{0xb4,0x7b,0x5e,0x45,0x02,0x6a,0x86,0x2d}};
 constexpr Guid base_view{0x839d1216,0xbb2e,0x412b,{0xb7,0xf4,0xa9,0xdb,0xeb,0xe0,0x8e,0xd1}};
+constexpr Guid dxgi_object{0xaec22fb8,0x76f3,0x4639,{0x9b,0xe0,0x28,0xeb,0x43,0xa6,0x7a,0x2e}};
+constexpr Guid dxgi_child{0x3d3e0379,0xf9de,0x4d58,{0xbb,0x6c,0x18,0xd6,0x29,0x92,0xf1,0xa6}};
 constexpr Guid interfaces[KindCount] = {
     {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}},
     {0xc0bfa96c,0xe089,0x44fb,{0x8e,0xaf,0x26,0xf8,0x79,0x61,0x90,0xda}},
@@ -46,7 +48,8 @@ constexpr Guid interfaces[KindCount] = {
     {0x48570b85,0xd1ee,0x4fcd,{0xa2,0x50,0xeb,0x35,0x07,0x22,0xb0,0x37}},
     {0xe4819ddc,0x4cf0,0x4025,{0xbd,0x26,0x5d,0xe8,0x2a,0x3e,0x07,0xb7}},
     {0x3b301d64,0xd678,0x4289,{0x88,0x97,0x22,0xf8,0x92,0x8b,0x72,0xf3}},
-    {0xea82e40d,0x51dc,0x4f33,{0x93,0xd4,0xdb,0x7c,0x91,0x25,0xae,0x8c}}
+    {0xea82e40d,0x51dc,0x4f33,{0x93,0xd4,0xdb,0x7c,0x91,0x25,0xae,0x8c}},
+    {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}}
 };
 
 struct Description {
@@ -59,6 +62,19 @@ static_assert(sizeof(Guid) == 16 && sizeof(Description) == 44 && sizeof(Mapping)
 struct InputElement { Va name; Dword index, format, slot, offset, classification, step; };
 struct BufferDescription { Dword size, usage, bind, cpu, misc, stride; };
 static_assert(sizeof(InputElement) == 32 && sizeof(BufferDescription) == 24 && sizeof(metal::Viewport) == 24);
+
+struct ChainDesc {
+    Dword width, height, numerator, denominator, format, scanline, scaling;
+    Dword samples, quality, usage, buffers, pad;
+    Va window;
+    Dword windowed, effect, flags, tail;
+};
+static_assert(sizeof(ChainDesc) == 72 && offsetof(ChainDesc, window) == 48);
+
+struct Chain {
+    ChainDesc desc;
+    Dword presents{};
+};
 
 struct DrawState {
     Va target{}, layout{}, vertices{}, vertex{}, pixel{};
@@ -81,6 +97,7 @@ struct Object {
     metal::Shader shader;
     dxbc::Program program;
     std::vector<metal::Attribute> attributes;
+    std::unique_ptr<Chain> chain;
 };
 
 // Vtables contain only guest service tokens. Unsupported entries keep their
@@ -99,6 +116,10 @@ constexpr Slot context[] = {
     {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
+constexpr Slot swap_chain[] = {
+    {7,"ChainDevice"}, {8,"Present"}, {9,"GetBuffer"}, {10,"SetFullscreenState"},
+    {11,"GetFullscreenState"}, {12,"ChainDescription"}, {13,"ResizeBuffers"}, {17,"GetLastPresentCount"}
+};
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
 constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
 constexpr Slot device_child[] = {{3,"GetDevice"}};
@@ -108,10 +129,13 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11Device",43,device}, {"ID3D11DeviceContext",115,context},
     {"ID3D11Texture2D",11,texture}, {"ID3D11RenderTargetView",9,view},
     {"ID3D11Buffer",11,buffer}, {"ID3D11InputLayout",7,device_child},
-    {"ID3D11VertexShader",7,device_child}, {"ID3D11PixelShader",7,device_child}
+    {"ID3D11VertexShader",7,device_child}, {"ID3D11PixelShader",7,device_child},
+    {"IDXGISwapChain",18,swap_chain}
 };
 
 bool accepts(Kind kind, const Guid& id) {
+    if (kind == SwapChain)
+        return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind];
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
            ((kind == Texture || kind == Buffer) && id == resource) || (kind == View && id == base_view);
 }
@@ -135,6 +159,7 @@ struct Graphics::Impl {
     VirtualMemory& vm;
     mutable std::mutex mutex;
     RegisterService register_service;
+    Present present;
     std::unique_ptr<metal::Queue> queue;
     std::array<Va, KindCount> tables{};
     std::map<Va, Object> objects;
@@ -217,8 +242,61 @@ struct Graphics::Impl {
         return object.context;
     }
 
-    Va factory(Call& c) {
-        const auto out_device = c.arg(7), out_level = c.arg(8), out_context = c.arg(9);
+    Va store_texture(Va device, const Description& desc, metal::Image image) {
+        const auto p = create(Texture, device);
+        auto& o = get(p);
+        o.desc = desc;
+        o.texture = std::move(image);
+        allocated_bytes += desc.size();
+        return p;
+    }
+
+    Dword check_chain(ChainDesc& desc) {
+        // Only the windowed bitblt model has an implementation. Never
+        // change host display modes in response to a fullscreen request.
+        if (!desc.windowed || desc.effect > 1 || desc.flags || desc.samples != 1 || desc.quality ||
+            (desc.format != rgba8 && desc.format != bgra8) || (desc.usage & ~0x30u)) return unsupported;
+        if (!(desc.usage & 0x20u) || !desc.buffers || desc.buffers > 16 ||
+            desc.scanline > 3 || desc.scaling > 2) return invalid_call;
+        if (desc.effect == 1 && desc.buffers != 1) return unsupported;
+        unsigned width{}, height{};
+        if (!present || !present(desc.window, width, height, false, {})) return invalid_call;
+        if (!desc.width) desc.width = width;
+        if (!desc.height) desc.height = height;
+        if (!desc.width || !desc.height || desc.width > 16384 || desc.height > 16384)
+            return invalid_call;
+        desc.pad = desc.tail = 0;
+        return 0;
+    }
+
+    Va back_buffer(Va device, const ChainDesc& chain) {
+        // DISCARD exposes buffer zero. The front image is the GUI surface.
+        auto bind = render_target | ((chain.usage & 0x10) ? shader_resource : 0);
+        Description desc{chain.width, chain.height, 1, 1, chain.format, 1, 0, 0, bind, 0, 0};
+        if (allocated_bytes + desc.size() > graphics_budget) throw Failure{no_memory};
+        auto format = desc.format == rgba8 ? metal::Format::Rgba8 : metal::Format::Bgra8;
+        return store_texture(device, desc, queue->texture(desc.width, desc.height, format, true));
+    }
+
+    Va make_chain(Va device, const ChainDesc& desc) {
+        auto state = std::make_unique<Chain>();
+        state->desc = desc;
+        auto back = back_buffer(device, desc);
+        Va chain{};
+        try { chain = create(SwapChain, device, back); }
+        catch (...) { release(back); throw; }
+        // The chain owns one reference to the buffer. As with an RTV, the
+        // buffer keeps the device alive, even if the chain is released.
+        release(back);
+        get(chain).chain = std::move(state);
+        return chain;
+    }
+
+    Va factory(Call& c, bool with_chain) {
+        const auto base = with_chain ? 9u : 7u;
+        const auto out_device = c.arg(base), out_level = c.arg(base+1), out_context = c.arg(base+2);
+        const auto out_chain = with_chain ? c.arg(8) : 0;
+        if (out_chain) memory.write(out_chain, Va{});
         if (out_device) memory.write(out_device, Va{});
         if (out_context) memory.write(out_context, Va{});
         if (out_level) memory.write(out_level, 0u);
@@ -227,26 +305,107 @@ struct Graphics::Impl {
         if (flags & 2) return 0x887a002d; // no native D3D debug layer
         if (Dword(c.arg(1)) != 1 || (flags & ~0x21u)) return unsupported;
         const auto level = feature_level(c);
+        ChainDesc desc{};
+        if (with_chain) {
+            if (bool(c.arg(7)) != bool(out_chain)) return invalid;
+            if (out_chain) {
+                desc = memory.read<ChainDesc>(c.arg(7));
+                if (auto status = check_chain(desc)) return status;
+            }
+        }
         if (!queue) queue = std::make_unique<metal::Queue>();
-        if (out_level) memory.write(out_level, level);
-        if (!out_device && !out_context) return 0;
+        if (!out_device && !out_context && !out_chain) {
+            if (out_level) memory.write(out_level, level);
+            return 0;
+        }
         const auto d = create(Device);
         auto& o = get(d);
         o.level = level;
         o.flags = flags;
-        Va ctx{};
+        Va ctx{}, chain{};
         try {
-            if (out_context) {
-                ctx = immediate(d);
-                memory.write(out_context, ctx);
-            }
+            if (out_chain) chain = make_chain(d, desc);
+            if (out_context) ctx = immediate(d);
+            if (out_chain) memory.write(out_chain, chain);
+            if (out_context) memory.write(out_context, ctx);
+            if (out_level) memory.write(out_level, level);
             if (out_device) memory.write(out_device, d);
             else release(d);
         } catch (...) {
+            if (chain) release(chain);
             if (ctx) release(ctx);
             release(d);
             throw;
         }
+        return 0;
+    }
+
+    Va chain_method(Name op, Object& o, Call& c) {
+        auto& state = *o.chain;
+        auto& desc = state.desc;
+        if (op == "ChainDescription" || op == "GetLastPresentCount") {
+            if (!c.arg(1)) return bad_pointer;
+            if (op == "ChainDescription") memory.write(c.arg(1), desc);
+            else memory.write(c.arg(1), state.presents);
+            return 0;
+        }
+        if (op == "ChainDevice" || op == "GetBuffer") {
+            const bool buffer = op == "GetBuffer";
+            auto out = c.arg(buffer ? 3 : 2);
+            if (!out) return bad_pointer;
+            memory.write(out, Va{});
+            if (buffer && Dword(c.arg(1))) return invalid_call;
+            auto id = memory.read<Guid>(c.arg(buffer ? 2 : 1));
+            if (!accepts(buffer ? Texture : Device, id)) return no_interface;
+            auto result = buffer ? o.resource : o.device;
+            memory.write(out, result);
+            ++get(result).references;
+            return 0;
+        }
+        if (op == "SetFullscreenState") {
+            if (Dword(c.arg(1))) return unsupported;
+            return c.arg(2) ? invalid_call : 0;
+        }
+        if (op == "GetFullscreenState") {
+            if (c.arg(1)) memory.write(c.arg(1), 0u);
+            if (c.arg(2)) memory.write(c.arg(2), Va{});
+            return 0;
+        }
+        if (op == "ResizeBuffers") {
+            // Views and context bindings contribute transitive references.
+            // Keep the old texture live if validation or allocation fails.
+            if (get(o.resource, Texture, o.device).references != 1) return invalid_call;
+            auto next = desc;
+            if (Dword(c.arg(1))) next.buffers = Dword(c.arg(1));
+            next.width = Dword(c.arg(2));
+            next.height = Dword(c.arg(3));
+            if (Dword(c.arg(4))) next.format = Dword(c.arg(4));
+            next.flags = Dword(c.arg(5));
+            if (auto status = check_chain(next)) return status;
+            auto replacement = back_buffer(o.device, next);
+            auto old = std::exchange(o.resource, replacement);
+            desc = next;
+            release(old);
+            return 0;
+        }
+        if (op != "Present") return invalid;
+        auto interval = Dword(c.arg(1)), flags = Dword(c.arg(2));
+        if (interval > 4 || (flags & ~9u)) return invalid_call;
+        unsigned width{}, height{};
+        if (!present || !present(desc.window, width, height, false, {})) return invalid_call;
+        if (flags & 1) return 0; // DXGI_PRESENT_TEST never publishes or reads a frame.
+
+        // Queue submissions are already synchronized at command completion.
+        // No physical display, host redraw service or vsync is involved.
+        auto& image = get(o.resource, Texture, o.device);
+        std::vector<std::byte> bytes(image.desc.size());
+        queue->read(image.texture, bytes, desc.width*4);
+        stats.readback_bytes += bytes.size();
+        width = desc.width;
+        height = desc.height;
+        if (!present(desc.window, width, height, desc.format == bgra8, bytes)) return invalid_call;
+        ++state.presents;
+        ++stats.presents;
         return 0;
     }
 
@@ -276,12 +435,7 @@ struct Graphics::Impl {
                 memory.read(source + y * pitch, data.data() + y * row, row);
             queue->upload(image, data, row);
         }
-        const auto p = create(Texture, d);
-        auto& o = get(p);
-        o.desc = desc;
-        o.texture = std::move(image);
-        allocated_bytes += desc.size();
-        memory.write(out, p);
+        memory.write(out, store_texture(d, desc, std::move(image)));
         return 0;
     }
 
@@ -375,6 +529,7 @@ struct Graphics::Impl {
         auto count = Dword(c.arg(2));
         if (!count || count != code.inputs.size()) return invalid;
         std::vector<metal::Attribute> attributes;
+    std::unique_ptr<Chain> chain;
         Dword end{};
         for (unsigned i = 0; i < count; ++i) {
             const auto element = memory.read<InputElement>(c.arg(1) + i * sizeof(InputElement));
@@ -540,6 +695,7 @@ struct Graphics::Impl {
             ++o.references;
             return 0;
         }
+        if (o.kind == SwapChain) return chain_method(op, o, c);
         if (op == "GetDevice" || op == "GetResource") {
             const auto target = op == "GetDevice" ? o.device : o.resource;
             if (!target) return invalid;
@@ -584,13 +740,20 @@ void Graphics::bind(RegisterService register_service) {
     impl_->register_service = std::move(register_service);
 }
 
-bool Graphics::supports(Name name) { return name == "D3D11CreateDevice"; }
+void Graphics::bind_present(Present present) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->present = std::move(present);
+}
+
+bool Graphics::supports(Name name) {
+    return name == "D3D11CreateDevice" || name == "D3D11CreateDeviceAndSwapChain";
+}
 
 std::optional<Va> Graphics::dispatch(Name name, Call& call) {
     if (!supports(name) && !name.starts_with("D3D11.")) return std::nullopt;
     std::lock_guard lock(impl_->mutex);
     try {
-        if (supports(name)) return impl_->factory(call);
+        if (supports(name)) return impl_->factory(call, name == "D3D11CreateDeviceAndSwapChain");
         return impl_->method(name.substr(6), call);
     } catch (const Failure& error) {
         return error.code;

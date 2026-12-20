@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,11 @@ public:
     // A native compositor may borrow a DC only for a synchronous draw on
     // the GUI thread. Neither the surface nor the clip may escape the visit.
     bool with_dc(Va handle, const std::function<void(const gdi::Target&,gdi::Bitmaps&)>& visit);
+
+    // Empty data queries the client extent. Otherwise consume a complete
+    // top-down frame into the guest's hidden backing surface synchronously.
+    bool present_window(Va window, unsigned& width, unsigned& height, bool bgra,
+                        std::span<const std::byte> data);
 
     void script(std::vector<GuiCommand> commands);
     std::size_t pending_script() const;
