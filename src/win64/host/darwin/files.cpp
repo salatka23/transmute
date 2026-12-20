@@ -1,5 +1,6 @@
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/byte_locks.hpp"
+#include "win64/host/darwin/state_file.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
@@ -719,7 +720,7 @@ void Files::update_state(std::string_view name, std::size_t limit,
     if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != name.npos)
         throw std::invalid_argument("invalid prefix state name");
     Descriptor dir(state_directory());
-    Descriptor lock(openat(dir.get(), "lock", safe_open | O_CREAT | O_RDWR, 0600));
+    Descriptor lock(darwin::open_state_file(dir.get(),"lock"));
     if (lock.get() < 0) fail("open prefix lock");
     auto st = details(lock.get());
     if (!S_ISREG(st.st_mode) || !safe_node(st, impl_->device)) throw FileError(5, "unsafe prefix lock");

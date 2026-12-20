@@ -1,5 +1,6 @@
 #include "win64/runtime/byte_locks.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/host/darwin/state_file.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -97,7 +98,7 @@ struct ByteLocks::Domain {
             }
             directory = dir;
         }
-        const int fd = openat(directory, name.c_str(), safe | O_RDWR | (create ? O_CREAT : 0), 0600);
+        const int fd = darwin::open_state_file(directory,name.c_str(),create);
         if (fd < 0) {
             if (!create && errno == ENOENT) return -1;
             fail("open lock proxy");

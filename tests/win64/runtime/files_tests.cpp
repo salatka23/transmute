@@ -1,7 +1,12 @@
 #include "win64/runtime/files.hpp"
+#include "win64/host/darwin/state_file.hpp"
 
 #include <algorithm>
 #include <array>
+#include <barrier>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -46,6 +51,37 @@ std::string bytes(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
     check(bool(input), "missing host result");
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+void first_creators(const fs::path& directory) {
+    // O_CREAT with O_NOFOLLOW alone sporadically fails with ENOENT on APFS
+    // when two participants try to create the very first lock sidecar.
+    const int root = ::open(directory.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    check(root >= 0, "missing lock race scratch");
+    constexpr unsigned pairs = 64;
+    std::array<ino_t,pairs> inode[2]{};
+    std::barrier gate(2);
+    auto worker = [&](unsigned owner) {
+        for (unsigned i = 0; i < pairs; ++i) {
+            const auto leaf = "state-" + std::to_string(i);
+            gate.arrive_and_wait();
+            const auto fd = darwin::open_state_file(root,leaf.c_str());
+            if (fd < 0) continue;
+            struct stat st{};
+            if (!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && !(st.st_mode & 0077))
+                inode[owner][i] = st.st_ino;
+            ::close(fd);
+        }
+    };
+    const auto start = std::chrono::steady_clock::now();
+    std::jthread thread(worker,1);
+    worker(0);
+    thread.join();
+    ::close(root);
+    for (unsigned i = 0; i < pairs; ++i)
+        check(inode[0][i] && inode[0][i] == inode[1][i], "different or missing lock sidecars");
+    std::printf("state_creators=%u state_create_us=%.1f\n",pairs,std::chrono::duration<double,std::micro>(
+        std::chrono::steady_clock::now() - start).count());
 }
 
 void encoding() {
@@ -261,6 +297,7 @@ void io(Files& files, const fs::path& root) {
 int main(int argc, char** argv) try {
     Scratch scratch(argc > 1 ? fs::path(argv[1]) : fs::current_path());
     const auto root = scratch.path / "drive-c";
+    first_creators(scratch.path);
     encoding();
     Files files(root);
     paths(files, root);

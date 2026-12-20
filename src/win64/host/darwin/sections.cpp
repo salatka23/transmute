@@ -1,5 +1,6 @@
 #include "win64/runtime/sections.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/host/darwin/state_file.hpp"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -90,7 +91,7 @@ void lock_section(int fd, int operation) {
 struct DirectoryLock {
     Fd fd;
     explicit DirectoryLock(int directory)
-        : fd(openat(directory, "section-lock", safe_open | O_CREAT, 0600)) {
+        : fd(darwin::open_state_file(directory,"section-lock")) {
         if (checked_file(fd.value,directory).st_size) throw FileError(13,"invalid section lock metadata");
         lock_section(fd.value, LOCK_EX);
     }
@@ -131,7 +132,7 @@ struct AccessGate final : MemoryFence {
     }
 
     void open(int directory) {
-        fd.value = openat(directory,"section-access",safe_open | O_CREAT,0600);
+        fd.value = darwin::open_state_file(directory,"section-access");
         const auto info = checked_file(fd.value,directory);
         identity = {static_cast<Va>(info.st_dev),static_cast<Va>(info.st_ino)};
         lock_section(fd.value,LOCK_EX);
