@@ -31,6 +31,7 @@ IMPORT int RedrawWindow(handle,const rect*,handle,u32);
 IMPORT int InvalidateRgn(handle,handle,int);
 IMPORT int ValidateRgn(handle,handle);
 IMPORT int FillRect(handle,const rect*,handle);
+IMPORT int FrameRect(handle,const rect*,handle);
 IMPORT handle CreateSolidBrush(u32);
 IMPORT int DeleteObject(handle);
 IMPORT u32 GetPixel(handle,int,int);
@@ -148,6 +149,21 @@ int entry(void) {
     if (!bypass || GetPixel(bypass,3,2)!=WHITE || !ReleaseDC(h,bypass) || !LockWindowUpdate(0) ||
         !GetUpdateRect(h,&r,0) || r.l!=3 || r.t!=2 || r.r!=6 || r.b!=6 ||
         GetPixel(dc,3,2)!=WHITE || !ValidateRect(h,0)) return 16;
+    // A clip cutting through the frame cannot introduce new boundary
+    // pixels on the clip edge. The right and bottom bounds are exclusive.
+    handle blue=CreateSolidBrush(0xff0000);
+    const rect frame={1,1,7,6}, strip={8,0,9,4}, point={9,7,10,8};
+    if (!blue || !FillRect(dc,&all,brush) || !SaveDC(dc) ||
+        IntersectClipRect(dc,3,0,10,8)!=SIMPLE || !FrameRect(dc,&frame,blue) ||
+        !FrameRect(dc,&strip,blue) || !FrameRect(dc,&point,blue) ||
+        FrameRect(dc,&all,0) || !RestoreDC(dc,-1)) return 17;
+    for (int y=0;y<8;++y)
+        for (int x=0;x<10;++x) {
+            int edge=(x>=3 && x<7 && y>=1 && y<6 && (x==6 || y==1 || y==5)) ||
+                     (x==8 && y<4) || (x==9 && y==7);
+            if (GetPixel(dc,x,y)!=(edge ? 0xff0000 : RED)) return 18;
+        }
+    if (!DeleteObject(blue)) return 19;
     if (!ReleaseDC(h,dc) || !DestroyWindow(h) || !DeleteObject(output) ||
         !DeleteObject(right) || !DeleteObject(brush)) return 12;
     return PRINT("GUI clipping and redraw OK\n") ? 0 : 13;

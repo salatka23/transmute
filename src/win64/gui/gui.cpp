@@ -2071,7 +2071,22 @@ struct Gui::Impl {
         }
         auto& dc = it->second;
         auto& surface = this->surface(dc);
-        if (name == "FillRect") return fill(it->first, c.memory.read<Rect>(c.arg(1)), c.arg(2));
+        if (name == "FillRect" || name == "FrameRect") {
+            if (!c.arg(1)) return fail(c,87);
+            const auto r = c.memory.read<Rect>(c.arg(1));
+            const auto brush = c.arg(2);
+            if (name == "FillRect") return fill(it->first,r,brush);
+            if (r.empty()) return 0;
+            // Partition before clipping. Clipping the input first would
+            // paint an artificial frame along the edge of the clip.
+            auto paint = [&](Rect strip) { return fill(it->first,strip,brush); };
+            if (std::int64_t(r.right)-r.left <= 2 || std::int64_t(r.bottom)-r.top <= 2)
+                return paint(r);
+            return paint({r.left,r.top,r.right,r.top+1}) &&
+                   paint({r.left,r.bottom-1,r.right,r.bottom}) &&
+                   paint({r.left,r.top+1,r.left+1,r.bottom-1}) &&
+                   paint({r.right-1,r.top+1,r.right,r.bottom-1});
+        }
         if (name == "GetPixel" || name == "SetPixel") {
             int x = int(c.arg(1)), y = int(c.arg(2));
             if (name == "SetPixel" && dc.suppressed && dc.window->area.contains(x, y))
@@ -2326,7 +2341,7 @@ struct Gui::Impl {
             if (selected(id)) return 0;
             return shapes.erase(id) || brushes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
         }
-        if (name == "FillRect" || name == "GetPixel" || name == "SetPixel" ||
+        if (name == "FillRect" || name == "FrameRect" || name == "GetPixel" || name == "SetPixel" ||
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
             name.starts_with("GetTextExtent") || name.starts_with("DrawText") ||
             name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
@@ -2611,7 +2626,7 @@ bool Gui::supports(std::string_view name) {
         "CreateCompatibleDC", "DeleteDC", "SetStretchBltMode",
         "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",
         "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32A", "GetTextExtentExPointW",
-        "GetTextExtentExPointA", "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "GetPixel", "SetPixel", "SetTextColor",
+        "GetTextExtentExPointA", "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "FrameRect", "GetPixel", "SetPixel", "SetTextColor",
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
