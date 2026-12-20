@@ -92,6 +92,7 @@ public:
     Queue& operator=(const Queue&) = delete;
 
     std::string device_name() const;
+    bool supports_visibility() const;
     Image texture(unsigned width, unsigned height, Format format, bool render_target,
                   unsigned levels = 1, unsigned layers = 1);
     Image view(const Image& image, unsigned first_level, unsigned levels,
@@ -115,7 +116,8 @@ public:
                      bool mip_linear = false, float minimum = 0, float maximum = 16);
     std::uint64_t draw(const Image& image, const Shader& vertex, const Shader& pixel,
                        std::span<const Attribute> attributes, const Viewport& viewport,
-                       unsigned first, unsigned count, const DrawResources& resources);
+                       unsigned first, unsigned count, const DrawResources& resources,
+                       std::uint64_t* passed_samples = nullptr);
     void upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch,
                 unsigned level = 0, unsigned layer = 0);
     void upload_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,

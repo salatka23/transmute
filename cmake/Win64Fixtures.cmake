@@ -767,9 +767,9 @@ win64_fixture(gl SOURCE "${graphics_tests}/gl.c" SUBSYSTEM windows
 add_test(NAME win64_m6_gl COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_gl PROPERTIES TIMEOUT 65)
-foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect)
+foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect queries)
     set(graphics_headers "${api_header}")
-    if(program MATCHES "^(texture|composite|dynamic|depth|instanced|mipmaps|lighting|indirect)$")
+    if(program MATCHES "^(texture|composite|dynamic|depth|instanced|mipmaps|lighting|indirect|queries)$")
         list(APPEND graphics_headers "${graphics_tests}/quad.h")
     endif()
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"

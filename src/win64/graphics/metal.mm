@@ -164,6 +164,12 @@ std::string Queue::device_name() const {
     @autoreleasepool { return impl_->device.name.UTF8String; }
 }
 
+bool Queue::supports_visibility() const {
+    // All Apple Silicon Macs implement counting visibility queries.
+    return [impl_->device supportsFamily:MTLGPUFamilyApple7] ||
+           [impl_->device supportsFamily:MTLGPUFamilyMac2];
+}
+
 Image Queue::texture(unsigned width, unsigned height, Format format, bool render_target,
                      unsigned levels, unsigned layers) {
     if (!width || !height || width > 16384 || height > 16384 || !levels ||
@@ -408,7 +414,8 @@ Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, 
 
 std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader& pixel,
                           std::span<const Attribute> attributes, const Viewport& viewport,
-                          unsigned first, unsigned count, const DrawResources& resources) {
+                          unsigned first, unsigned count, const DrawResources& resources,
+                          std::uint64_t* passed_samples) {
     if (!image || !image->render_target || !vertex || !pixel || !count ||
         attributes.empty() || !resources.instance_count)
         throw std::invalid_argument("incomplete Metal draw");
@@ -548,6 +555,15 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             throw std::runtime_error(detail ? detail : "Metal pipeline compilation failed");
         }
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        id<MTLBuffer> visibility = nil;
+        if (passed_samples && !empty) {
+            if (!supports_visibility()) throw std::runtime_error("Metal visibility counting unsupported");
+            visibility = [impl_->device newBufferWithLength:sizeof(std::uint64_t)
+                                                    options:MTLResourceStorageModeShared];
+            if (!visibility) throw std::bad_alloc();
+            std::memset(visibility.contents,0,sizeof(std::uint64_t));
+            pass.visibilityResultBuffer = visibility;
+        }
         auto* color = pass.colorAttachments[0];
         color.texture = image->object;
         color.loadAction = MTLLoadActionLoad;
@@ -561,6 +577,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal draw encoder unavailable");
         [encoder setRenderPipelineState:pipeline];
+        if (visibility) [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
         const auto& blend = resources.blend_color;
         [encoder setBlendColorRed:blend[0] green:blend[1] blue:blend[2] alpha:blend[3]];
         for (unsigned i = 0; i < slots.size(); ++i)
@@ -605,7 +622,12 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                        instanceCount:resources.instance_count];
         }
         [encoder endEncoding];
-        return complete(commands);
+        const auto elapsed = complete(commands);
+        if (passed_samples) {
+            *passed_samples = 0;
+            if (visibility) std::memcpy(passed_samples,visibility.contents,sizeof(*passed_samples));
+        }
+        return elapsed;
     }
 }
 

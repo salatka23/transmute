@@ -32,7 +32,7 @@ constexpr Va graphics_budget = 512ull << 20;
 
 enum Kind : unsigned {
     Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, SwapChain,
-    ShaderView, Sampler, BlendState, DepthView, DepthState, RasterState, KindCount
+    ShaderView, Sampler, BlendState, DepthView, DepthState, RasterState, Query, Predicate, KindCount
 };
 struct Failure { Dword code; };
 
@@ -48,6 +48,7 @@ constexpr Guid resource{0xdc8e63f3,0xd12b,0x4952,{0xb4,0x7b,0x5e,0x45,0x02,0x6a,
 constexpr Guid base_view{0x839d1216,0xbb2e,0x412b,{0xb7,0xf4,0xa9,0xdb,0xeb,0xe0,0x8e,0xd1}};
 constexpr Guid dxgi_object{0xaec22fb8,0x76f3,0x4639,{0x9b,0xe0,0x28,0xeb,0x43,0xa6,0x7a,0x2e}};
 constexpr Guid dxgi_child{0x3d3e0379,0xf9de,0x4d58,{0xbb,0x6c,0x18,0xd6,0x29,0x92,0xf1,0xa6}};
+constexpr Guid asynchronous{0x4b35d0cd,0x1e15,0x4258,{0x9c,0x98,0x1b,0x13,0x33,0xf6,0xdd,0x3b}};
 constexpr Guid interfaces[KindCount] = {
     {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}},
     {0xc0bfa96c,0xe089,0x44fb,{0x8e,0xaf,0x26,0xf8,0x79,0x61,0x90,0xda}},
@@ -63,7 +64,9 @@ constexpr Guid interfaces[KindCount] = {
     {0x75b68faa,0x347d,0x4159,{0x8f,0x45,0xa0,0x64,0x0f,0x01,0xcd,0x9a}},
     {0x9fdac92a,0x1876,0x48c3,{0xaf,0xad,0x25,0xb9,0x4f,0x84,0xa9,0xb6}},
     {0x03823efb,0x8d8f,0x4e1c,{0x9a,0xa2,0xf6,0x4b,0xb2,0xcb,0xfd,0xf1}},
-    {0x9bb4ab81,0xab1a,0x4d8f,{0xb5,0x06,0xfc,0x04,0x20,0x0b,0x6e,0xe7}}
+    {0x9bb4ab81,0xab1a,0x4d8f,{0xb5,0x06,0xfc,0x04,0x20,0x0b,0x6e,0xe7}},
+    {0xd6c00747,0x87b7,0x425e,{0xb8,0x4d,0x44,0xd1,0x08,0x56,0x0a,0xfd}},
+    {0x9eb576dd,0x9f77,0x4d86,{0x81,0xaa,0x8b,0xab,0x5f,0xe4,0x90,0xe2}}
 };
 
 struct Description {
@@ -200,8 +203,33 @@ std::optional<metal::VertexFormat> vertex_format(Dword dxgi) {
     }
 }
 
+// Report only tested operations, independently of feature-level negotiation.
+Dword format_support(Dword format) {
+    constexpr Dword buffer = 1, vertex_input = 2, index_input = 4, texture2d = 0x20;
+    constexpr Dword sample = 0x200, mip = 0x1000, autogen = 0x2000, target = 0x4000;
+    constexpr Dword blend = 0x8000, depth = 0x10000, cpu_lockable = 0x20000;
+    if (!format) throw Failure{invalid};
+    if (format > 115 && !(format >= 130 && format <= 132) && format != 189 && format != 190)
+        throw Failure{0x80004005}; // E_FAIL for an unknown format
+    Dword flags = vertex_format(format) ? buffer | vertex_input : 0;
+    if (format == 42 || format == 57) flags |= buffer | index_input;
+    if (format == rgba8 || format == bgra8)
+        flags |= texture2d | sample | mip | autogen | target | blend | cpu_lockable;
+    if (format == d32_float) flags |= texture2d | depth;
+    return flags;
+}
+
+constexpr Dword query_event = 0, query_occlusion = 1, query_predicate = 5;
+struct QueryDesc {
+    Dword kind{}, flags{};
+    Dword size() const { return kind == query_occlusion ? 8 : 4; }
+};
+static_assert(sizeof(QueryDesc) == 8);
+
 struct DrawState {
     Va target{}, layout{}, vertex{}, pixel{}, indices{};
+    Va predicate{};
+    Dword predicate_value{};
     std::vector<VertexBinding> streams;
     Dword topology{}, index_format{}, index_offset{};
     Va blend{}, depth_view{}, depth{}, rasterizer{};
@@ -224,6 +252,11 @@ struct Object {
     struct Access { Mapping mapping; Dword mode; };
     std::map<Dword,Access> maps;
     DrawState bindings;
+    // Query brackets survive ClearState. Active entries are weak so the
+    // application may abandon a query simply by releasing the object.
+    std::vector<Va> active_queries;
+    QueryDesc query{};
+    std::uint64_t query_result{};
     BufferDescription buffer_desc{};
     metal::Vertices buffer;
     metal::Shader shader;
@@ -245,7 +278,8 @@ constexpr Slot device[] = {
     {3,"CreateBuffer"}, {5,"CreateTexture2D"}, {7,"CreateShaderResourceView"}, {9,"CreateRenderTargetView"},
     {10,"CreateDepthStencilView"}, {11,"CreateInputLayout"}, {12,"CreateVertexShader"}, {15,"CreatePixelShader"},
     {20,"CreateBlendState"}, {21,"CreateDepthStencilState"}, {22,"CreateRasterizerState"},
-    {23,"CreateSamplerState"}, {37,"GetFeatureLevel"},
+    {23,"CreateSamplerState"}, {24,"CreateQuery"}, {25,"CreatePredicate"}, {29,"CheckFormatSupport"},
+    {30,"CheckMultisampleQualityLevels"}, {33,"CheckFeatureSupport"}, {37,"GetFeatureLevel"},
     {38,"GetCreationFlags"}, {39,"GetDeviceRemovedReason"}, {40,"GetImmediateContext"}
 };
 constexpr Slot context[] = {
@@ -253,6 +287,7 @@ constexpr Slot context[] = {
     {11,"VSSetShader"}, {12,"DrawIndexed"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
     {16,"PSSetConstantBuffers"}, {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"},
     {20,"DrawIndexedInstanced"}, {21,"DrawInstanced"}, {24,"IASetPrimitiveTopology"},
+    {27,"Begin"}, {28,"End"}, {29,"GetData"}, {30,"SetPredication"},
     {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {36,"OMSetDepthStencilState"},
     {39,"DrawIndexedInstancedIndirect"}, {40,"DrawInstancedIndirect"},
     {43,"RSSetState"}, {44,"RSSetViewports"}, {45,"RSSetScissorRects"},
@@ -260,7 +295,7 @@ constexpr Slot context[] = {
     {54,"GenerateMips"},
     {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {75,"PSGetSamplers"},
     {77,"PSGetConstantBuffers"}, {78,"IAGetInputLayout"}, {79,"IAGetVertexBuffers"}, {80,"IAGetIndexBuffer"},
-    {83,"IAGetPrimitiveTopology"},
+    {83,"IAGetPrimitiveTopology"}, {86,"GetPredication"},
     {89,"OMGetRenderTargets"}, {91,"OMGetBlendState"}, {92,"OMGetDepthStencilState"},
     {94,"RSGetState"}, {96,"RSGetScissorRects"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
@@ -278,6 +313,7 @@ constexpr Slot raster_state[] = {{3,"GetDevice"}, {7,"RasterDescription"}};
 constexpr Slot blend_state[] = {{3,"GetDevice"}, {7,"BlendDescription"}};
 constexpr Slot sampler[] = {{3,"GetDevice"}, {7,"SamplerDescription"}};
 constexpr Slot device_child[] = {{3,"GetDevice"}};
+constexpr Slot query_methods[] = {{3,"GetDevice"}, {7,"GetDataSize"}, {8,"QueryDescription"}};
 constexpr Slot view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"ViewDescription"}};
 struct Interface { Name name; unsigned count; std::span<const Slot> slots; };
 constexpr Interface layout[KindCount] = {
@@ -288,7 +324,8 @@ constexpr Interface layout[KindCount] = {
     {"IDXGISwapChain",18,swap_chain}, {"ID3D11ShaderResourceView",9,sampled_view},
     {"ID3D11SamplerState",8,sampler}, {"ID3D11BlendState",8,blend_state},
     {"ID3D11DepthStencilView",9,depth_view}, {"ID3D11DepthStencilState",8,depth_state},
-    {"ID3D11RasterizerState",8,raster_state}
+    {"ID3D11RasterizerState",8,raster_state},
+    {"ID3D11Query",9,query_methods}, {"ID3D11Predicate",9,query_methods}
 };
 
 bool accepts(Kind kind, const Guid& id) {
@@ -296,6 +333,7 @@ bool accepts(Kind kind, const Guid& id) {
         return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind];
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
            ((kind == Texture || kind == Buffer) && id == resource) ||
+           ((kind == Query || kind == Predicate) && (id == asynchronous || id == interfaces[Query])) ||
            ((kind == View || kind == ShaderView || kind == DepthView) && id == base_view);
 }
 
@@ -384,6 +422,9 @@ struct Graphics::Impl {
         if (o.kind == Context) {
             get(o.device).context = 0;
             clear_state(o);
+        }
+        if (o.kind == Query || o.kind == Predicate) {
+            if (auto context = get(o.device).context) std::erase(get(context).active_queries,p);
         }
         if (o.kind == Buffer) allocated_bytes -= o.buffer_desc.size;
         if (o.kind == Texture) allocated_bytes -= o.desc.size();
@@ -1008,7 +1049,7 @@ struct Graphics::Impl {
     void clear_state(Object& ctx) {
         auto state = std::exchange(ctx.bindings, DrawState{});
         for (auto object : {state.target, state.layout, state.indices, state.vertex, state.pixel,
-                            state.blend, state.depth_view, state.depth, state.rasterizer})
+                            state.blend, state.depth_view, state.depth, state.rasterizer, state.predicate})
             if (object) release(object);
         for (auto stream : state.streams) if (stream.buffer) release(stream.buffer);
         for (auto id : state.resources) if (id) release(id);
@@ -1154,9 +1195,12 @@ struct Graphics::Impl {
         bind_constants(ps.program, state.pixel_constants, resources.pixel_constants);
         if (state.blend) resources.blend = blending(get(state.blend, BlendState, ctx.device).blend_desc->targets[0]);
         resources.blend_color = state.blend_color;
-        // All supported textures are single-sample. Masking sample zero
-        // disables every color write but still executes the draw.
-        if (!(state.sample_mask & 1)) resources.blend.write_mask = 0;
+        // Masking the sole sample suppresses color, depth and visibility.
+        const bool covered = state.sample_mask & 1;
+        if (!covered) {
+            resources.blend.write_mask = 0;
+            resources.depth_write = false;
+        }
         if (indexed) {
             if (!state.indices) throw std::runtime_error("D3D11.DrawIndexed requires an index buffer");
             auto& indices = get(state.indices, Buffer, ctx.device);
@@ -1180,8 +1224,11 @@ struct Graphics::Impl {
                 resources.samplers[i] = get(state.samplers[i], Sampler, ctx.device).sampler;
             }
         }
+        std::uint64_t samples{};
+        auto* counter = covered && !ctx.active_queries.empty() ? &samples : nullptr;
         stats.metal_ns += queue->draw(target.texture, vs.shader, ps.shader,
-            layout.attributes, vp, first, count, resources);
+            layout.attributes, vp, first, count, resources, counter);
+        for (auto id : ctx.active_queries) get(id).query_result += samples;
         ++stats.metal_commands;
         ++stats.metal_draws;
         if (indirect) ++stats.metal_indirect_draws;
@@ -1380,7 +1427,119 @@ struct Graphics::Impl {
         return 0;
     }
 
+    Va capabilities(Name op, Call& c) {
+        const auto which = Dword(c.arg(1));
+        if (op == "CheckMultisampleQualityLevels") {
+            const auto samples = Dword(c.arg(2));
+            if (!c.arg(3)) return invalid;
+            memory.write(c.arg(3),0u);
+            if (!samples || samples > 32) return invalid;
+            if ((format_support(which) & 0x20) && samples == 1) memory.write(c.arg(3),1u);
+            return 0;
+        }
+        const auto out = c.arg(2);
+        if (!out) return invalid;
+        if (op == "CheckFormatSupport") {
+            memory.write(out,format_support(which));
+            return 0;
+        }
+        const auto size = Dword(c.arg(3));
+        switch (which) {
+        case 0: // THREADING: serialized creation, no deferred command lists
+            if (size != 8) return invalid;
+            memory.write(out,Va{});
+            break;
+        case 1: case 4: // DOUBLES and D3D10_X_HARDWARE_OPTIONS
+            if (size != 4) return invalid;
+            memory.write(out,0u);
+            break;
+        case 2: case 3: { // FORMAT_SUPPORT and FORMAT_SUPPORT2
+            if (size != 8) return invalid;
+            const auto flags = format_support(memory.read<Dword>(out));
+            memory.write(out+4,which == 2 ? flags : 0u);
+            break;
+        }
+        default: return invalid;
+        }
+        return 0;
+    }
+
+    Va create_query(Va device, Call& c, bool predicate) {
+        const auto out = c.arg(2);
+        if (out) memory.write(out,Va{});
+        if (!c.arg(1)) return invalid;
+        const auto desc = memory.read<QueryDesc>(c.arg(1));
+        if (desc.kind > 15 || (desc.flags && (desc.kind != query_predicate || desc.flags != 1)))
+            return invalid;
+        if (predicate && desc.kind != query_predicate) return invalid;
+        if (desc.kind != query_event && desc.kind != query_occlusion && desc.kind != query_predicate)
+            return unsupported;
+        if (desc.kind != query_event && !queue->supports_visibility()) return unsupported;
+        if (!out) return 1;
+        const auto id = create(predicate ? Predicate : Query,device);
+        auto& obj = get(id);
+        obj.query = desc;
+        // Creation starts signaled. Every queue submission is synchronous.
+        obj.query_result = desc.kind == query_event;
+        memory.write(out,id);
+        return 0;
+    }
+
+    Va query_command(Name op, Object& ctx, Call& c) {
+        auto& state = ctx.bindings;
+        const auto id = c.arg(1);
+        if (op == "GetPredication") {
+            if (c.arg(2)) memory.write(c.arg(2),state.predicate_value);
+            output_reference(id,state.predicate);
+            return 0;
+        }
+        auto& active = ctx.active_queries;
+        const auto bracket = std::ranges::find(active,id);
+        if (op == "SetPredication") {
+            if (id && get(id,KindCount,ctx.device).kind != Predicate)
+                throw std::runtime_error("D3D11 expected an occlusion predicate");
+            if (bracket != active.end()) throw std::runtime_error("D3D11 active predicate cannot be bound");
+            set(state.predicate,id,Predicate,ctx.device);
+            state.predicate_value = Dword(c.arg(2)) != 0;
+            return 0;
+        }
+        auto& obj = get(id,KindCount,ctx.device);
+        if (obj.kind != Query && obj.kind != Predicate) return invalid;
+        if (op == "GetData") {
+            const auto out = c.arg(2);
+            if (obj.query.flags || Dword(c.arg(4)) > 1 || Dword(c.arg(3)) != (out ? obj.query.size() : 0))
+                return invalid;
+            if (bracket != active.end()) return 1;
+            if (out) {
+                if (obj.query.kind == query_occlusion) memory.write(out,obj.query_result);
+                else memory.write(out,Dword(obj.query_result != 0));
+            }
+            return 0;
+        }
+        if (state.predicate == id) throw std::runtime_error("D3D11 bound predicate cannot be issued");
+        if (op == "Begin") {
+            if (obj.query.kind == query_event) throw std::runtime_error("D3D11 event query cannot begin");
+            if (bracket == active.end()) active.push_back(id);
+            obj.query_result = 0;
+        } else if (bracket != active.end()) {
+            active.erase(bracket);
+        } else {
+            // End alone completes an event or an empty sample bracket.
+            obj.query_result = obj.query.kind == query_event;
+        }
+        return 0;
+    }
+
     Va commands(Name op, Object& ctx, Call& c) {
+        if (op == "Begin" || op == "End" || op == "GetData" ||
+            op == "SetPredication" || op == "GetPredication") return query_command(op,ctx,c);
+        // D3D11.3 functional spec §20.2. State changes and Map/Unmap
+        // remain active when rendering and transfers are predicated away.
+        const auto& state = ctx.bindings;
+        if (state.predicate && (op.starts_with("Draw") || op.starts_with("Copy") ||
+            op == "ClearRenderTargetView" || op == "ClearDepthStencilView" ||
+            op == "UpdateSubresource" || op == "GenerateMips") &&
+            bool(get(state.predicate).query_result) == bool(state.predicate_value)) return 0;
         if (op == "Flush" || op == "GetType" || op == "GetContextFlags") return 0;
         if (op == "ClearDepthStencilView") {
             auto& view = get(c.arg(1), DepthView, ctx.device);
@@ -1456,6 +1615,9 @@ struct Graphics::Impl {
             return 0;
         }
         if (o.kind == Device) {
+            if (op == "CreateQuery" || op == "CreatePredicate") return create_query(self,c,op == "CreatePredicate");
+            if (op == "CheckFormatSupport" || op == "CheckMultisampleQualityLevels" || op == "CheckFeatureSupport")
+                return capabilities(op,c);
             if (op == "GetFeatureLevel") return o.level;
             if (op == "GetCreationFlags") return o.flags;
             if (op == "GetDeviceRemovedReason") return 0;
@@ -1478,6 +1640,12 @@ struct Graphics::Impl {
             }
         }
         if (o.kind == Context) return commands(op, o, c);
+        if (o.kind == Query || o.kind == Predicate) {
+            if (op == "GetDataSize") return o.query.size();
+            if (op != "QueryDescription") return invalid;
+            memory.write(c.arg(1),o.query);
+            return 0;
+        }
         if (o.kind == Texture && op == "TextureDescription") memory.write(c.arg(1), o.desc);
         else if (o.kind == Buffer && op == "BufferDescription") memory.write(c.arg(1), o.buffer_desc);
         else if (o.kind == Buffer && op == "ResourceType") memory.write(c.arg(1), 1u);
