@@ -225,13 +225,13 @@ win64_integration(shell shell)
 set(graphics_tests "${PROJECT_SOURCE_DIR}/tests/win64/graphics")
 win64_import_library(d3d11 "${graphics_tests}")
 foreach(program d3d11 triangle)
-win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
-    LIBS "${kernel_lib}" "${guest_dir}/d3d11.lib" HEADERS "${api_header}"
-    FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
-add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}"
-    "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
-    "${guest_dir}/${program}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
+    win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
+        LIBS "${kernel_lib}" "${guest_dir}/d3d11.lib" HEADERS "${api_header}"
+        FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+    add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}"
+        "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/${program}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
 endforeach()
 
 add_test(NAME win64_persistent_cache COMMAND "${Python3_EXECUTABLE}"
@@ -239,13 +239,18 @@ add_test(NAME win64_persistent_cache COMMAND "${Python3_EXECUTABLE}"
     "${guest_dir}/compute.exe" "${guest_dir}/jit_smc.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_persistent_cache PROPERTIES TIMEOUT 90)
 
-add_custom_command(OUTPUT "${guest_dir}/menus.res"
-    COMMAND "${Python3_EXECUTABLE}" "${gui_tests}/menus.py" --make-resource "${guest_dir}/menus.res"
-    DEPENDS "${gui_tests}/menus.py" VERBATIM)
-win64_fixture(menus SOURCE "${gui_tests}/menus.c" SUBSYSTEM windows
-    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/menus.res"
-    HEADERS "${api_header}")
-win64_integration(m5_menus menus)
+foreach(program menus bitmaps)
+    add_custom_command(OUTPUT "${guest_dir}/${program}.res"
+        COMMAND "${Python3_EXECUTABLE}" "${gui_tests}/${program}.py"
+            --make-resource "${guest_dir}/${program}.res"
+        DEPENDS "${gui_tests}/${program}.py" VERBATIM)
+    win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
+        LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+            "${guest_dir}/comctl32.lib" "${guest_dir}/${program}.res"
+        HEADERS "${api_header}")
+    win64_integration(m5_${program} ${program})
+endforeach()
+
 win64_import_library(bcrypt "${runtime_tests}")
 win64_fixture(bcrypt SOURCE "${runtime_tests}/bcrypt.c" LIBS "${kernel_lib}" "${guest_dir}/bcrypt.lib"
     HEADERS "${api_header}" FLAGS -fno-unroll-loops)

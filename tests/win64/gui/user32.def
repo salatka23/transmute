@@ -79,3 +79,7 @@ EXPORTS
     CreateAcceleratorTableW
     DestroyAcceleratorTable
     TranslateAcceleratorW
+    LoadBitmapW
+    LoadImageW
+    DestroyIcon
+    DrawIconEx

@@ -1,0 +1,639 @@
+#include "win64/gui/bitmaps.hpp"
+#include "win64/runtime/resources.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <utility>
+#include <vector>
+
+namespace transmute::win64::gdi {
+namespace {
+using Word = std::uint32_t;
+using Byte = std::uint8_t;
+using offscreen::Color;
+using offscreen::Rect;
+using offscreen::Surface;
+constexpr Color transparent = 0xffffffff, white = 0xffffff;
+constexpr int max_pixels = 16 * 1024 * 1024;
+constexpr Va dib_begin = 0x61000000000, dib_end = 0x62000000000;
+
+struct Header {
+    Word size{40};
+    int width{}, height{};
+    std::uint16_t planes{1}, depth{};
+    Word compression{}, length{};
+    int xres{}, yres{};
+    Word colors{}, important{};
+};
+struct Object {
+    int type{}, width{}, height{}, stride{};
+    std::uint16_t planes{1}, depth{};
+    Word pad{};
+    Va bits{};
+};
+struct Section {
+    Object bm;
+    Header info;
+    Word masks[3]{}, pad{};
+    Va section{};
+    Word offset{}, tail{};
+};
+static_assert(sizeof(Header) == 40 && sizeof(Object) == 32 && sizeof(Section) == 104);
+
+struct Invalid { unsigned error{87}; };
+
+bool valid(int width, int height) {
+    return width > 0 && width <= 8192 && height > 0 && height <= 8192 && width * height <= max_pixels;
+}
+
+int magnitude(int n) {
+    if (n < -8192 || n > 8192) throw Invalid{};
+    return n < 0 ? -n : n;
+}
+
+int stride(int width, int depth, int alignment = 32) {
+    return (width * depth + alignment - 1) / alignment * (alignment / 8);
+}
+
+void check(const Header& info, bool palette = false) {
+    const auto d = info.depth;
+    if (info.size != 40 || !valid(info.width, magnitude(info.height)) || info.planes != 1 ||
+        info.compression || !(d == 24 || d == 32 || (palette && (d == 1 || d == 4 || d == 8))))
+        throw Invalid{};
+}
+
+Rect cut(Rect a, Rect b) {
+    return {std::max(a.left, b.left), std::max(a.top, b.top),
+            std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
+}
+
+struct Image {
+    int width, height;
+    std::vector<Color> colors;
+    Image(int w, int h) : width(w), height(h), colors(std::size_t(w) * h) {}
+    Color& at(int x, int y) { return colors[y * width + x]; }
+    Color at(int x, int y) const { return colors[y * width + x]; }
+};
+
+Image scale(const Image& image, int width, int height) {
+    if (!valid(width, height)) throw Invalid{};
+    Image result(width, height);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            result.at(x, y) = image.at(x * image.width / width, y * image.height / height);
+    return result;
+}
+
+void decode(std::span<Color> row, const Byte* p, int depth) {
+    if (depth == 1) {
+        for (unsigned x = 0; x < row.size(); ++x)
+            row[x] = p[x / 8] & (0x80 >> (x % 8)) ? white : 0;
+    } else {
+        for (auto& color : row) {
+            color = (p[0] << 16) | (p[1] << 8) | p[2];
+            p += depth / 8;
+        }
+    }
+}
+
+void encode(Byte* p, std::span<const Color> row, int depth) {
+    for (auto color : row) {
+        p[0] = color >> 16;
+        p[1] = color >> 8;
+        p[2] = color;
+        if (depth == 32) p[3] = 0;
+        p += depth / 8;
+    }
+}
+
+Image read_image(Memory& memory, Va bits, int width, int height, int depth, int alignment = 32) {
+    if (!valid(width, magnitude(height)) || !bits || (depth != 1 && depth != 24 && depth != 32))
+        throw Invalid{};
+    Image image(width, magnitude(height));
+    const auto pitch = stride(width, depth, alignment);
+    std::vector<Byte> row(pitch);
+    for (int i = 0; i < image.height; ++i) {
+        memory.read(bits + i * pitch, row.data(), pitch);
+        const auto y = height < 0 ? i : image.height - i - 1;
+        decode({&image.at(0, y), std::size_t(width)}, row.data(), depth);
+    }
+    return image;
+}
+
+struct Bitmap {
+    Header info;
+    Surface surface;
+    bool stock{};
+    Memory* memory{};
+    Va bits{}, size{};
+
+    explicit Bitmap(Header h) : info(h), surface(h.width, magnitude(h.height), nullptr, 0, 0, true) {
+        surface.fill(surface.area(), 0);
+    }
+
+    void map(Memory& m) {
+        info.length = stride(info.width, info.depth) * magnitude(info.height);
+        size = (info.length + page_size - 1) & ~(page_size - 1);
+        for (Va at = dib_begin; at <= dib_end - size;) {
+            const auto hole = m.region(at);
+            if (!hole.allocation_base && hole.end - at >= size) {
+                m.map(at, size, Read | Write);
+                memory = &m;
+                bits = at;
+                return;
+            }
+            at = hole.end;
+        }
+        throw Invalid{8};
+    }
+
+    void sync(Rect requested, bool store) {
+        if (!bits) return;
+        auto r = cut(requested, surface.area());
+        if (r.empty()) return;
+        const auto width = r.right - r.left, bytes = info.depth / 8;
+        const auto pitch = stride(info.width, info.depth);
+        std::vector<Color> colors(width);
+        std::vector<Byte> row(width * bytes);
+        for (int y = r.top; y < r.bottom; ++y) {
+            const int index = info.height < 0 ? y : info.height - y - 1;
+            const Va address = bits + index * pitch + r.left * bytes;
+            const Rect line{r.left, y, r.right, y + 1};
+            if (store) {
+                surface.read(line, colors);
+                encode(row.data(), colors, info.depth);
+                memory->write(address, row.data(), row.size());
+            } else {
+                memory->read(address, row.data(), row.size());
+                decode(colors, row.data(), info.depth);
+                surface.write(line, colors);
+            }
+        }
+    }
+};
+
+struct ImageList {
+    int width, height;
+    Word flags;
+    std::vector<Image> images;
+};
+
+Rect rectangle(int x, int y, int width, int height) {
+    if (!valid(magnitude(width), magnitude(height))) throw Invalid{};
+    const auto x1 = std::int64_t(x) + width, y1 = std::int64_t(y) + height;
+    if (!std::in_range<int>(x1) || !std::in_range<int>(y1)) throw Invalid{};
+    return {std::min(x, int(x1)), std::min(y, int(y1)), std::max(x, int(x1)), std::max(y, int(y1))};
+}
+
+// The ROP3 byte is a truth table indexed by (pattern, source, destination).
+// Evaluate all channels in parallel. In particular 0xcc selects source and
+// 0xf0 selects the current brush, irrespective of old destination contents.
+Color raster(Byte rop, Color pattern, Color source, Color destination) {
+    if (rop == 0xcc) return source;
+    if (rop == 0xf0) return pattern;
+    Color result{};
+    for (int i = 0; i < 8; ++i)
+        if (rop & (1 << i)) result |= (i & 4 ? pattern : ~pattern) &
+                                      (i & 2 ? source : ~source) &
+                                      (i & 1 ? destination : ~destination);
+    return result & white;
+}
+} // namespace
+
+struct Bitmaps::Impl {
+    ResourceApi* resources;
+    Handles handle;
+    std::map<Va, Bitmap> objects;
+    std::map<Va, ImageList> lists;
+    std::map<Va, Image> icons;
+
+    Impl(ResourceApi* api, Handles allocate) : resources(api), handle(std::move(allocate)) {}
+
+    Bitmap& object(Va id) {
+        auto it = objects.find(id);
+        if (it == objects.end()) throw Invalid{6};
+        return it->second;
+    }
+
+    static Target target(const Lookup& dc, Va id) {
+        auto result = dc(id);
+        if (!result.surface) throw Invalid{6};
+        return result;
+    }
+
+    Va create(Header info, const Image* image = nullptr, Memory* memory = nullptr) {
+        if (!valid(info.width, magnitude(info.height))) throw Invalid{};
+        const auto id = handle();
+        auto& bm = objects.try_emplace(id, info).first->second;
+        try {
+            if (memory) bm.map(*memory);
+            if (image) {
+                bm.surface.write(bm.surface.area(), image->colors);
+                bm.sync(bm.surface.area(), true);
+            }
+        } catch (...) {
+            if (bm.bits) bm.memory->unmap(bm.bits, bm.size);
+            objects.erase(id);
+            throw;
+        }
+        return id;
+    }
+
+    Va allocate(std::string_view name, Call& c, const Lookup& dc) {
+        if (name == "CreateBitmap") {
+            int w = int(c.arg(0)), h = int(c.arg(1));
+            const Word depth = Word(c.arg(3));
+            if (Word(c.arg(2)) != 1 || (depth != 1 && depth != 24 && depth != 32)) throw Invalid{};
+            if (!w || !h) return create({40, 1, 1, 1, 1});
+            Header info{40, w, h, 1, std::uint16_t(depth)};
+            if (!valid(w, h)) throw Invalid{};
+            if (!c.arg(4)) return create(info);
+            auto input = read_image(c.memory, c.arg(4), w, -h, depth, 16);
+            return create(info, &input);
+        }
+        if (name == "CreateCompatibleBitmap") {
+            auto src = target(dc, c.arg(0));
+            int w = int(c.arg(1)), h = int(c.arg(2));
+            if (!w || !h) return create({40, 1, 1, 1, 1});
+            if (!valid(w, h)) throw Invalid{};
+            Header info{40, w, h, 1, 32};
+            bool section{};
+            if (src.bitmap) {
+                auto& bm = object(src.bitmap);
+                info.depth = bm.info.depth;
+                section = bm.bits != 0;
+            }
+            return create(info, nullptr, section ? &c.memory : nullptr);
+        }
+        if (!c.arg(3)) throw Invalid{};
+        c.memory.write(c.arg(3), Va{});
+        if (!c.arg(1) || c.arg(2) || c.arg(4) || Word(c.arg(5))) throw Invalid{};
+        if (c.arg(0)) target(dc, c.arg(0));
+        auto h = c.memory.read<Header>(c.arg(1));
+        check(h);
+        auto id = create(h, nullptr, &c.memory);
+        c.memory.write(c.arg(3), object(id).bits);
+        return id;
+    }
+
+    void sync(Va id, Rect area, bool store) {
+        if (id) object(id).sync(area, store);
+    }
+
+    Image snapshot(Surface& surface, Va bitmap, Rect r) {
+        const auto area = surface.area();
+        if (r.empty() || r.left < 0 || r.top < 0 || r.right > area.right || r.bottom > area.bottom)
+            throw Invalid{};
+        sync(bitmap, r, false);
+        Image image(r.right - r.left, r.bottom - r.top);
+        surface.read(r, image.colors);
+        return image;
+    }
+
+    Image snapshot(Va bitmap) {
+        auto& bm = object(bitmap);
+        return snapshot(bm.surface, bitmap, bm.surface.area());
+    }
+
+    void draw(Target dst, int x, int y, int width, int height, const Image* image, Byte rop = 0xcc) {
+        auto region = cut(rectangle(x, y, width, height), dst.surface->area());
+        if (region.empty()) return;
+        for (const auto& clip : dst.clip) {
+            const auto r = cut(clip, region);
+            if (r.empty()) continue;
+            sync(dst.bitmap, r, false);
+            std::vector<Color> row(r.right - r.left);
+            for (int j = r.top; j < r.bottom; ++j) {
+                Rect line{r.left, j, r.right, j + 1};
+                dst.surface->read(line, row);
+                const auto sy = image ? (height < 0 ? y - j - 1 : j - y) * image->height / magnitude(height) : 0;
+                for (int i = r.left; i < r.right; ++i) {
+                    const auto sx = image ? (width < 0 ? x - i - 1 : i - x) * image->width / magnitude(width) : 0;
+                    auto src = image ? image->at(sx, sy) : 0;
+                    auto& pixel = row[i - r.left];
+                    if (src != transparent) pixel = raster(rop, dst.brush, src, pixel);
+                }
+                dst.surface->write(line, row);
+            }
+            sync(dst.bitmap, r, true);
+        }
+    }
+
+    Va blit(std::string_view name, Call& c, const Lookup& dc) {
+        auto dst = target(dc, c.arg(0));
+        int x = int(c.arg(1)), y = int(c.arg(2)), w = int(c.arg(3)), h = int(c.arg(4));
+        bool pattern = name == "PatBlt", stretch = name == "StretchBlt";
+        const Byte rop = Byte(c.arg(pattern ? 5 : stretch ? 10 : 8) >> 16);
+        // ROPs independent of source accept a null source DC.
+        if (!((rop ^ (rop >> 2)) & 0x33)) {
+            draw(dst, x, y, w, h, nullptr, rop);
+            return 1;
+        }
+        if (pattern) throw Invalid{};
+        auto src = target(dc, c.arg(5));
+        const int sw = stretch ? int(c.arg(8)) : w, sh = stretch ? int(c.arg(9)) : h;
+        auto area = rectangle(int(c.arg(6)), int(c.arg(7)), sw, sh);
+        // Snapshot before drawing, including when source and target overlap.
+        auto image = snapshot(*src.surface, src.bitmap, area);
+        if (src.bitmap && object(src.bitmap).info.depth == 1)
+            for (auto& color : image.colors) color = color ? dst.background : dst.ink;
+        if (sw < 0 || sh < 0) {
+            rectangle(x, y, w, h);
+            if (sw < 0) { x += w; w = -w; }
+            if (sh < 0) { y += h; h = -h; }
+        }
+        draw(dst, x, y, w, h, &image, rop);
+        return 1;
+    }
+
+    Va dibits(std::string_view name, Call& c, const Lookup& dc) {
+        auto dst = target(dc, c.arg(0));
+        if (name == "StretchDIBits") {
+            if (Word(c.arg(11)) || !c.arg(10)) throw Invalid{};
+            const auto info = c.memory.read<Header>(c.arg(10));
+            check(info);
+            const auto sw = int(c.arg(7)), sh = int(c.arg(8));
+            auto src = rectangle(int(c.arg(5)), int(c.arg(6)), sw, sh);
+            if (sw < 0 || sh < 0 || src.left < 0 || src.top < 0 ||
+                src.right > info.width || src.bottom > magnitude(info.height)) throw Invalid{};
+            const int top = info.height < 0 ? src.top : info.height - src.bottom;
+            auto all = read_image(c.memory, c.arg(9), info.width, info.height, info.depth);
+            Image image(sw, sh);
+            for (int row = 0; row < sh; ++row)
+                std::copy_n(&all.at(src.left, top + row), sw, &image.at(0, row));
+            draw(dst, int(c.arg(1)), int(c.arg(2)), int(c.arg(3)), int(c.arg(4)),
+                 &image, Byte(c.arg(12) >> 16));
+            return sh;
+        }
+        auto& bm = object(c.arg(1));
+        if (!c.arg(5) || Word(c.arg(6))) throw Invalid{};
+        const auto info = c.memory.read<Header>(c.arg(5));
+        const auto area = bm.surface.area();
+        const bool get = name == "GetDIBits";
+        if (get && !c.arg(4)) {
+            if (info.size < 40) throw Invalid{};
+            auto output = bm.info;
+            output.height = area.bottom;
+            output.length = stride(output.width, output.depth) * output.height;
+            c.memory.write(c.arg(5), output);
+            return 1;
+        }
+        check(info);
+        const Word start = Word(c.arg(2));
+        if (!c.arg(4) || start >= Word(area.bottom) || info.width != area.right ||
+            magnitude(info.height) != area.bottom) throw Invalid{};
+        const int count = int(std::min(Word(c.arg(3)), Word(area.bottom) - start));
+        if (!count) return 0;
+        const int pitch = stride(info.width, info.depth);
+        std::vector<Byte> data(pitch);
+        std::vector<Color> colors(info.width);
+        for (int i = 0; i < count; ++i) {
+            int y = info.height < 0 ? int(start) + i : area.bottom - int(start) - i - 1;
+            Rect line{0, y, area.right, y + 1};
+            if (get) {
+                bm.sync(line, false);
+                bm.surface.read(line, colors);
+                encode(data.data(), colors, info.depth);
+                c.memory.write(c.arg(4) + i * pitch, data.data(), data.size());
+            } else {
+                c.memory.read(c.arg(4) + i * pitch, data.data(), data.size());
+                decode(colors, data.data(), info.depth);
+                bm.surface.write(line, colors);
+                bm.sync(line, true);
+            }
+        }
+        return count;
+    }
+
+    Image resource(Call& c, Va module, Va name) {
+        if (!resources || !module || !name) throw Invalid{1812};
+        auto api = [&](std::string_view operation, std::initializer_list<Va> args) {
+            Call request(c.memory, args);
+            auto value = resources->dispatch(operation, request).value();
+            if (!value) throw Invalid{request.error() ? request.error() : 1812};
+            return value;
+        };
+        auto token = api("FindResourceW", {module, name, 2});
+        auto length = api("SizeofResource", {module, token});
+        auto loaded = api("LoadResource", {module, token});
+        auto data = api("LockResource", {loaded});
+        if (length < sizeof(Header)) throw Invalid{13};
+        auto h = c.memory.read<Header>(data);
+        check(h, true);
+        Word colors = h.colors;
+        if (h.depth <= 8 && !colors) colors = 1u << h.depth;
+        if (colors > (h.depth <= 8 ? (1u << h.depth) : 256u)) throw Invalid{13};
+        const Word header = sizeof(Header) + colors * 4;
+        const Word size = stride(h.width, h.depth) * magnitude(h.height);
+        if (length < header + size || (h.length && h.length != size)) throw Invalid{13};
+
+        // An RT_BITMAP stores just the DIB. Prepend the 14-byte BMP file
+        // header locally so ImageIO can decode our bounded in-memory bytes.
+        Word total = 14 + header + size, offset = 14 + header;
+        std::vector<Byte> file(total);
+        file[0] = 'B';
+        file[1] = 'M';
+        std::memcpy(file.data() + 2, &total, sizeof(total));
+        std::memcpy(file.data() + 10, &offset, sizeof(offset));
+        c.memory.read(data, file.data() + 14, header + size);
+        Surface decoded(h.width, magnitude(h.height), nullptr, 0, 0, true);
+        if (!decoded.load_bitmap(file)) throw Invalid{13};
+        return snapshot(decoded, 0, decoded.area());
+    }
+
+    Va load(std::string_view name, Call& c) {
+        const bool extended = name == "LoadImageW";
+        const Word flags = extended ? Word(c.arg(5)) : 0;
+        if (extended && (Word(c.arg(2)) != 0 || (flags & ~0x2000u))) throw Invalid{50};
+        auto image = resource(c, c.arg(0), c.arg(1));
+        int w = image.width, h = image.height;
+        if (extended) {
+            if (int(c.arg(3))) w = int(c.arg(3));
+            if (int(c.arg(4))) h = int(c.arg(4));
+            if (w != image.width || h != image.height) image = scale(image, w, h);
+        }
+        return create({40, w, h, 1, 32}, &image, flags & 0x2000 ? &c.memory : nullptr);
+    }
+
+    static void room(const ImageList& list, unsigned count) {
+        if (list.images.size() + count > std::size_t(max_pixels / (list.width * list.height)))
+            throw Invalid{8};
+    }
+
+    Va add(ImageList& list, Call& c, bool masked) {
+        auto image = snapshot(c.arg(1));
+        if (image.width % list.width || image.height != list.height) throw Invalid{};
+        const int count = image.width / list.width;
+        room(list, count);
+        Color key = masked ? Color(c.arg(2)) : transparent;
+        if (key == 0xff000000) key = image.at(0, 0);
+        std::optional<Image> mask;
+        if (!masked && c.arg(2) && (list.flags & 1)) {
+            mask = snapshot(c.arg(2));
+            if (mask->width != image.width || mask->height != image.height) throw Invalid{};
+        }
+        const auto first = list.images.size();
+        for (int i = 0; i < count; ++i) {
+            Image item(list.width, list.height);
+            for (int y = 0; y < item.height; ++y) {
+                for (int x = 0; x < item.width; ++x) {
+                    const auto sx = i * list.width + x;
+                    const auto color = image.at(sx, y);
+                    bool clear = masked ? color == key : (mask && mask->at(sx, y) != 0);
+                    item.at(x, y) = clear && (list.flags & 1) ? transparent : color;
+                }
+            }
+            list.images.push_back(std::move(item));
+        }
+        return first;
+    }
+
+    Va images(std::string_view name, Call& c, const Lookup& dc) {
+        if (name == "ImageList_Create") {
+            int w = int(c.arg(0)), h = int(c.arg(1));
+            if (!valid(w, h) || int(c.arg(3)) < 0 || int(c.arg(4)) < 0) throw Invalid{};
+            auto id = handle();
+            lists.emplace(id, ImageList{w, h, Word(c.arg(2)), {}});
+            return id;
+        }
+        if (name == "DestroyIcon") return icons.erase(c.arg(0));
+        if (name == "DrawIconEx") {
+            auto it = icons.find(c.arg(3));
+            if (it == icons.end() || (Word(c.arg(8)) & 3) != 3 || c.arg(7)) throw Invalid{};
+            const auto& image = it->second;
+            auto w = int(c.arg(4)), h = int(c.arg(5));
+            draw(target(dc, c.arg(0)), int(c.arg(1)), int(c.arg(2)), w ? w : image.width,
+                 h ? h : image.height, &image);
+            return 1;
+        }
+        auto it = lists.find(c.arg(0));
+        if (it == lists.end()) throw Invalid{6};
+        auto& list = it->second;
+        if (name == "ImageList_Destroy") {
+            lists.erase(it);
+            return 1;
+        }
+        if (name == "ImageList_GetIconSize") {
+            if (!c.arg(1) || !c.arg(2)) throw Invalid{};
+            c.memory.write(c.arg(1), list.width);
+            c.memory.write(c.arg(2), list.height);
+            return 1;
+        }
+        if (name == "ImageList_SetIconSize") {
+            int w = int(c.arg(1)), h = int(c.arg(2));
+            if (!valid(w, h)) throw Invalid{};
+            list.images.clear();
+            list.width = w;
+            list.height = h;
+            return 1;
+        }
+        if (name == "ImageList_GetImageCount") return list.images.size();
+        if (name == "ImageList_Add" || name == "ImageList_AddMasked")
+            return add(list, c, name == "ImageList_AddMasked");
+        const int index = int(c.arg(1));
+        if (name == "ImageList_Remove" && index == -1) {
+            list.images.clear();
+            return 1;
+        }
+        if (name == "ImageList_ReplaceIcon") {
+            auto icon = icons.find(c.arg(2));
+            if (icon == icons.end() || index < -1 || index >= int(list.images.size())) throw Invalid{};
+            auto image = scale(icon->second, list.width, list.height);
+            if (index == -1) {
+                room(list, 1);
+                list.images.push_back(std::move(image));
+                return list.images.size() - 1;
+            }
+            list.images[index] = std::move(image);
+            return index;
+        }
+        if (index < 0 || index >= int(list.images.size())) throw Invalid{};
+        const auto& image = list.images[index];
+        if (name == "ImageList_GetIcon") {
+            auto id = handle();
+            icons.emplace(id, image);
+            return id;
+        }
+        if (name == "ImageList_Remove") {
+            list.images.erase(list.images.begin() + index);
+            return 1;
+        }
+        if (name == "ImageList_Draw") {
+            draw(target(dc, c.arg(2)), int(c.arg(3)), int(c.arg(4)), list.width, list.height, &image);
+            return 1;
+        }
+        throw std::logic_error("unrecognized image list operation");
+    }
+};
+
+Bitmaps::Bitmaps(ResourceApi* api, Handles handles) : impl_(std::make_unique<Impl>(api, std::move(handles))) {}
+Bitmaps::~Bitmaps() = default;
+
+Va Bitmaps::create_default() {
+    auto id = impl_->create({40, 1, 1, 1, 1});
+    impl_->object(id).stock = true;
+    return id;
+}
+
+bool Bitmaps::destroy(Va id, bool release_default) {
+    auto found = impl_->objects.find(id);
+    if (found == impl_->objects.end()) return false;
+    auto& bm = found->second;
+    if (bm.stock != release_default) return false;
+    if (bm.bits) bm.memory->unmap(bm.bits, bm.size);
+    impl_->objects.erase(found);
+    return true;
+}
+
+Surface* Bitmaps::surface(Va id) {
+    auto found = impl_->objects.find(id);
+    return found == impl_->objects.end() ? nullptr : &found->second.surface;
+}
+
+Va Bitmaps::get_object(Call& c) {
+    auto& bm = impl_->object(c.arg(0));
+    if (!c.arg(2)) return sizeof(Object);
+    if (int(c.arg(1)) < int(sizeof(Object))) return 0;
+    const auto& h = bm.info;
+    Object object{0, h.width, magnitude(h.height), stride(h.width, h.depth, bm.bits ? 32 : 16),
+                  1, h.depth, 0, bm.bits};
+    if (bm.bits && int(c.arg(1)) >= int(sizeof(Section))) {
+        c.memory.write(c.arg(2), Section{object, h});
+        return sizeof(Section);
+    }
+    c.memory.write(c.arg(2), object);
+    return sizeof(Object);
+}
+
+void Bitmaps::prepare(Va id, Rect area) { impl_->sync(id, area, false); }
+void Bitmaps::publish(Va id, Rect area) { impl_->sync(id, area, true); }
+
+bool Bitmaps::supports(std::string_view name) {
+    constexpr std::string_view names[]{
+        "CreateCompatibleBitmap", "CreateBitmap", "CreateDIBSection", "GetDIBits", "SetDIBits",
+        "BitBlt", "StretchBlt", "PatBlt", "StretchDIBits", "LoadBitmapW", "LoadImageW", "GdiFlush",
+        "ImageList_Create", "ImageList_Add", "ImageList_AddMasked", "ImageList_GetImageCount",
+        "ImageList_GetIconSize", "ImageList_SetIconSize", "ImageList_Draw", "ImageList_Remove",
+        "ImageList_Destroy", "ImageList_GetIcon", "ImageList_ReplaceIcon", "DestroyIcon", "DrawIconEx"
+    };
+    return std::ranges::find(names, name) != std::end(names);
+}
+
+std::optional<Va> Bitmaps::dispatch(std::string_view name, Call& c, const Lookup& dc) {
+    if (!supports(name)) return std::nullopt;
+    try {
+        if (name == "GdiFlush") return 1; // Draws publish DIB changes synchronously.
+        if (name.starts_with("Create")) return impl_->allocate(name, c, dc);
+        if (name.starts_with("Load")) return impl_->load(name, c);
+        if (name.ends_with("Blt")) return impl_->blit(name, c, dc);
+        if (name.ends_with("DIBits")) return impl_->dibits(name, c, dc);
+        return impl_->images(name, c, dc);
+    } catch (const Invalid& error) {
+        c.error(error.error);
+        return name.starts_with("ImageList_Add") || name == "ImageList_ReplaceIcon" ? Va(-1) : 0;
+    }
+}
+
+} // namespace transmute::win64::gdi

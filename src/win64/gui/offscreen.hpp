@@ -36,7 +36,11 @@ public:
     Surface& operator=(const Surface&) = delete;
 
     void reframe(int x, int y, int width, int height);
+    Rect area() const;
     Color pixel(int x, int y) const;
+    void read(Rect area, std::span<Color> pixels) const;
+    void write(Rect area, std::span<const Color> pixels);
+    bool load_bitmap(std::span<const std::uint8_t> bmp);
     void fill(Rect area, Color color);
     Size measure(std::u16string_view text, Style style = {}, std::span<int> widths = {}) const;
     void text(std::span<const Rect> clip, int x, int y, std::u16string_view text,

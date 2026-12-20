@@ -20,3 +20,16 @@ EXPORTS
     GetTextExtentExPointW
     SaveDC
     RestoreDC
+    CreateCompatibleDC
+    DeleteDC
+    CreateCompatibleBitmap
+    CreateBitmap
+    CreateDIBSection
+    GetDIBits
+    SetDIBits
+    GdiFlush
+    BitBlt
+    StretchBlt
+    SetStretchBltMode
+    PatBlt
+    StretchDIBits

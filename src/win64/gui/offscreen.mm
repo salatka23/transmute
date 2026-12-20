@@ -2,6 +2,7 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
 
 #include <algorithm>
 #include <cmath>
@@ -216,6 +217,74 @@ void Surface::reframe(int x, int y, int width, int height) {
 }
 
 Surface::~Surface() = default;
+
+Rect Surface::area() const {
+    return {0, 0, int(CGBitmapContextGetWidth(impl_->context)), int(CGBitmapContextGetHeight(impl_->context))};
+}
+
+static void check_bulk(Rect r, Rect limit, std::size_t count) {
+    if (r.empty() || r.left < 0 || r.top < 0 || r.right > limit.right || r.bottom > limit.bottom ||
+        count != std::size_t(r.right - r.left) * (r.bottom - r.top))
+        throw std::logic_error("invalid bitmap transfer region");
+}
+
+void Surface::read(Rect r, std::span<Color> pixels) const {
+    check_bulk(r, area(), pixels.size());
+    const auto* data = static_cast<const std::uint8_t*>(CGBitmapContextGetData(impl_->context));
+    const auto stride = CGBitmapContextGetBytesPerRow(impl_->context);
+    auto* out = pixels.data();
+    for (auto y = r.top; y < r.bottom; ++y) {
+        const auto* p = data + y * stride + r.left * 4;
+        for (auto x = r.left; x < r.right; ++x, p += 4)
+            *out++ = p[0] | (p[1] << 8) | (p[2] << 16);
+    }
+}
+
+void Surface::write(Rect r, std::span<const Color> pixels) {
+    check_bulk(r, area(), pixels.size());
+    auto* data = static_cast<std::uint8_t*>(CGBitmapContextGetData(impl_->context));
+    const auto stride = CGBitmapContextGetBytesPerRow(impl_->context);
+    auto* in = pixels.data();
+    for (auto y = r.top; y < r.bottom; ++y) {
+        auto* p = data + y * stride + r.left * 4;
+        for (auto x = r.left; x < r.right; ++x, p += 4) {
+            auto color = *in++;
+            p[0] = color;
+            p[1] = color >> 8;
+            p[2] = color >> 16;
+            p[3] = 255;
+        }
+    }
+}
+
+bool Surface::load_bitmap(std::span<const std::uint8_t> bmp) {
+    @autoreleasepool {
+        // The PE parser has already validated depth, dimensions and payload.
+        // Decode bytes only. No path, URL, clipboard or desktop image source.
+        auto data = CFDataCreateWithBytesNoCopy(nullptr, bmp.data(), bmp.size(), kCFAllocatorNull);
+        if (!data) return false;
+        auto source = CGImageSourceCreateWithData(data, nullptr);
+        CFRelease(data);
+        if (!source) return false;
+        auto image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
+        CFRelease(source);
+        if (!image) return false;
+        const auto r = area();
+        const bool valid = CGImageGetWidth(image) == std::size_t(r.right) &&
+                           CGImageGetHeight(image) == std::size_t(r.bottom);
+        if (valid) {
+            auto context = impl_->context;
+            CGContextSaveGState(context);
+            CGContextTranslateCTM(context, 0, r.bottom);
+            CGContextScaleCTM(context, 1, -1);
+            CGContextSetInterpolationQuality(context, kCGInterpolationNone);
+            CGContextDrawImage(context, cg_rect(r), image);
+            CGContextRestoreGState(context);
+        }
+        CGImageRelease(image);
+        return valid;
+    }
+}
 
 Color Surface::pixel(int x, int y) const {
     auto context = impl_->context;
