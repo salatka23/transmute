@@ -49,7 +49,8 @@ Va memory_address(const Cpu& cpu, const Decoded& d, const Operand& o) {
     const bool unaligned_move = d.simd_map == 1 &&
         (d.variant == 0x10 || d.variant == 0x11 || d.variant == 0x6610 || d.variant == 0x6611 ||
          d.variant == 0xf36f || d.variant == 0xf37f || d.variant == 0xf2f0);
-    if (o.width >= 128 && (always || (!d.vex && !unaligned_move)) && (address & (o.width / 8 - 1)))
+    const bool string = d.simd_map == 3 && d.variant >= 0x6660 && d.variant <= 0x6663;
+    if (o.width >= 128 && (always || (!d.vex && !unaligned_move && !string)) && (address & (o.width / 8 - 1)))
         throw CpuFault(0xc0000005, d.rip, "x64 misaligned SIMD operand");
     return address;
 }
@@ -522,6 +523,66 @@ Vector insert_extract(const Decoded& d, Vector a, const Vector& b) {
     return result;
 }
 
+// SSE4.2 packed strings. The first operand supplies the pattern, and
+// the second supplies the text. Explicit lengths count elements rather
+// than bytes, and their unsigned magnitude saturates at vector capacity.
+void packed_strings(Cpu& cpu, const Decoded& d, const Vector& pattern, const Vector& text) {
+    const auto control = static_cast<unsigned>(d.aux.imm);
+    const bool words = control & 1, sign = control & 2;
+    const unsigned size = words ? 8 : 16;
+    const auto element = [&](const Vector& v, unsigned i) -> int {
+        if (words) return sign ? v.get<std::int16_t>(i) : v.get<std::uint16_t>(i);
+        return sign ? v.get<std::int8_t>(i) : v.get<Byte>(i);
+    };
+    const auto length = [&](const Vector& v, unsigned reg) -> unsigned {
+        if (d.variant & 2) {
+            unsigned i = 0;
+            while (i < size && element(v,i)) ++i;
+            return i;
+        }
+        Word value = cpu.gpr[reg];
+        if (!d.rex_w) value = std::bit_cast<std::int32_t>(static_cast<unsigned>(value));
+        if (value >> 63) value = -value;
+        return std::min<Word>(value,size);
+    };
+    const auto na = length(pattern,Rax), nb = length(text,Rdx);
+    unsigned bits = 0;
+    for (unsigned j = 0; j < size; ++j) {
+        bool hit = false;
+        switch ((control >> 2) & 3) {
+        case 0: // equal any
+            for (unsigned i = 0; i < na && j < nb; ++i) hit |= element(pattern,i) == element(text,j);
+            break;
+        case 1: // inclusive ranges, requiring both endpoints
+            for (unsigned i = 0; i + 1 < na && j < nb; i += 2)
+                hit |= element(pattern,i) <= element(text,j) && element(text,j) <= element(pattern,i+1);
+            break;
+        case 2: // equal each, including pairs of invalid elements
+            hit = j >= na || j >= nb ? j >= na && j >= nb : element(pattern,j) == element(text,j);
+            break;
+        case 3: // equal ordered, permitting a partial match at vector end
+            hit = true;
+            for (unsigned i = 0; i < na && j+i < size; ++i)
+                hit &= j+i < nb && element(pattern,i) == element(text,j+i);
+            break;
+        }
+        if ((control & 16) && (!(control & 32) || j < nb)) hit = !hit;
+        bits |= static_cast<unsigned>(hit) << j;
+    }
+    cpu.rflags = (cpu.rflags & ~Word{0x8d5}) | (bits ? 1 : 0) | (nb < size ? 0x40 : 0) |
+                 (na < size ? 0x80 : 0) | ((bits & 1) << 11);
+    if (d.variant & 1) {
+        cpu.gpr[Rcx] = !bits ? size : control & 64 ? std::bit_width(bits) - 1 : std::countr_zero(bits);
+    } else {
+        std::memset(cpu.xmm[0],0,16);
+        if (control & 64) {
+            for (unsigned i = 0; i < 16; ++i)
+                cpu.xmm[0][i] = (bits >> (words ? i/2 : i)) & 1 ? 255 : 0;
+        } else std::memcpy(cpu.xmm[0],&bits,sizeof(bits));
+        if (d.vex) std::memset(cpu.ymm_hi[0],0,16);
+    }
+}
+
 Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) {
     const Byte op = d.variant;
     const unsigned n = d.vector_bits / 8;
@@ -625,6 +686,10 @@ void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
         return;
     }
     const auto op = d.variant & 255;
+    if (d.simd_map == 3 && op >= 0x60 && op <= 0x63) {
+        packed_strings(cpu,d,vector_register(cpu,d.dst.reg),read(cpu,memory,d,d.src));
+        return;
+    }
     const bool flags_only = (d.simd_map == 1 && (op == 0x2e || op == 0x2f)) ||
                             (d.simd_map == 2 && op == 0x17);
     const auto first = d.vex && !flags_only ? d.vvvv : d.dst.reg;

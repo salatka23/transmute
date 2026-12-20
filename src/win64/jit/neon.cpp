@@ -157,6 +157,145 @@ void movemask(Code& a, unsigned half) {
     else a.emit(0xaa09418c); // ORR x12,x12,x9,LSL #16
 }
 
+bool packed_strings(const Decoded& d) {
+    return d.simd_map == 3 && d.variant >= 0x6660 && d.variant <= 0x6663;
+}
+
+// Keep the pattern and text in v4/v5, lengths in x13/x14 and validity
+// masks in v6/v7. x11 is the capacity in elements. Explicit lengths use
+// unsigned magnitudes so even INT_MIN clamps to a full vector.
+void string_lengths(Code& a, const Decoded& d, U cpu, bool words) {
+    a.imm(11,words ? 8 : 16);
+    for (U i = 0; i < 2; ++i) {
+        const U length = 13 + i;
+        if (d.variant & 2) {
+            a.emit((words ? 0x4e609801 : 0x4e209801) | ((4+i) << 5)); // CMEQ v1,v4/5,#0
+            movemask(a,0);
+            a.imm(9,0x10000); // sentinel at byte 16 for an unterminated string
+            a.rr(0x2a000000,12,12,9);
+            a.emit(0xdac00189); // RBIT x9,x12
+            a.emit(0xdac01120 | length); // CLZ
+            if (words) a.extract(length,length,5,1);
+        } else {
+            a.load(length,cpu,offsetof(Cpu,gpr) + 8*(i ? Rdx : Rax));
+            if (!d.rex_w) a.extract(length,length,32,0,true);
+            a.emit(0xf100001f | (length << 5)); // CMP length,#0
+            a.emit(0xda805400 | (length << 16) | (length << 5) | length); // CNEG length,length,MI
+            a.rr(0x6b000000,Code::zr,length,11);
+            a.emit(0x9a8b3000 | (length << 5) | length); // CSEL length,length,x11,LO
+        }
+    }
+    a.imm(9,words ? 0x0003000200010000ULL : 0x0706050403020100ULL);
+    a.imm(10,words ? 0x0007000600050004ULL : 0x0f0e0d0c0b0a0908ULL);
+    a.emit(0x9e670123); // FMOV d3,x9
+    a.emit(0x4e181d43); // MOV v3.D[1],x10
+    a.emit(words ? 0x4e020da6 : 0x4e010da6); // DUP v6,w13
+    a.emit(words ? 0x4e020dc7 : 0x4e010dc7); // DUP v7,w14
+    const U size = words ? 1u << 22 : 0;
+    a.emit(0x6e2334c6 | size); // CMHI v6,v6,v3
+    a.emit(0x6e2334e7 | size);
+}
+
+void string_matches(Code& a, U control) {
+    const bool words = control & 1;
+    const auto kind = (control >> 2) & 3;
+    const U size = words ? 1u << 22 : 0;
+    const U step = (words ? 2u : 1u) << 11;
+    if (kind == 2) { // equal each, including pairs of invalid elements
+        a.emit(0x6e258c81 | size); // CMEQ v1,v4,v5
+        a.emit(0x4ea71cc0); // ORR v0,v6,v7
+        a.emit(0x6e205800); // MVN
+        a.emit(0x4e261c21); // AND v1,v1,v6
+        a.emit(0x4e271c21); // AND v1,v1,v7
+        a.emit(0x4ea01c21); // ORR v1,v1,v0
+    } else {
+        const bool ranges = kind == 1, ordered = kind == 3;
+        if (ranges) a.extract(9,13,4,1); // count of complete endpoint pairs
+        else a.mov(9,13);
+        if (ordered) {
+            a.emit(0x4f07e7e1); // all possible start positions initially match
+            a.emit(0x4f07e7e2);
+            a.emit(0x4f00e403); // v3 tracks lanes shifted past the end
+            a.emit(0x4ea71ce6); // MOV v6,v7
+        } else a.emit(0x4f00e401);
+        const auto empty = a.mark();
+        a.emit(0xb4000009);
+        const auto loop = a.mark();
+        a.emit(words ? 0x4e020480 : 0x4e010480); // DUP v0,v4[0]
+        if (ranges) {
+            const U sign = control & 2 ? 0 : 1u << 29;
+            a.emit(words ? 0x4e060482 : 0x4e030482); // DUP v2,v4[1]
+            a.emit(0x4e203ca0 | sign | size); // CMGE/CMHS v0,v5,v0
+            a.emit(0x4e253c42 | sign | size); // CMGE/CMHS v2,v2,v5
+            a.emit(0x4e221c00); // AND v0,v0,v2
+        } else a.emit(0x6e258c00 | size); // CMEQ v0,v0,v5
+        if (ordered) {
+            a.emit(0x4e261c00); // AND with valid text positions
+            a.emit(0x4ea31c00); // ORR in positions past the physical vector end
+            a.emit(0x4e201c21); // AND into match accumulator
+            a.emit(0x6e0500a5 | step); // EXT v5,v5,v5
+            a.emit(0x6e0600c6 | step); // EXT v6,v6,v6
+            a.emit(0x6e020063 | step); // EXT v3,v3,v2
+        } else a.emit(0x4ea01c21); // ORR into match accumulator
+        a.emit(0x6e040084 | (ranges ? 2*step : step)); // advance pattern
+        a.offset(9,9,-1);
+        const auto repeat = a.mark();
+        a.emit(0xb5000009);
+        a.fix19(repeat,loop);
+        a.fix19(empty,a.mark());
+        if (!ordered) a.emit(0x4e271c21); // AND v1,v1,v7
+    }
+    if (control & 16) a.emit(control & 32 ? 0x6e271c21 : 0x6e205821); // EOR valid or MVN all
+}
+
+void string_comparison(Code& a, const Decoded& d, U cpu, U frame) {
+    const auto control = static_cast<U>(d.aux.imm);
+    const bool words = control & 1, index = d.variant & 1;
+    load_vector(a,4,cpu,vector_at(d.dst.reg,0));
+    if (d.src.kind == Kind::Mem) load_vector(a,5,frame,scratch);
+    else load_vector(a,5,cpu,vector_at(d.src.reg,0));
+    string_lengths(a,d,cpu,words);
+    string_matches(a,control);
+    if (!index && (control & 64)) store_vector(a,1,cpu,vector_at(0,0));
+    if (words) a.emit(0x0e212821); // XTN v1.8B,v1.8H
+    movemask(a,0);
+
+    a.load(9,cpu,offsetof(Cpu,rflags));
+    a.imm(10,0x8d5);
+    a.rr(0x0a200000,9,9,10);
+    a.insert(9,12,1,11); // OF = first bit of the final mask
+    for (U i = 0; i < 2; ++i) {
+        a.rr(0x6b000000,Code::zr,13+i,11); // compare length to capacity
+        a.emit(0x9a9f27ea); // CSET x10,LO
+        a.insert(9,10,1,7-i); // SF for pattern, ZF for text
+    }
+    a.emit(0xf100019f); // CMP x12,#0
+    a.emit(0x9a9f07ea); // CSET x10,NE
+    a.insert(9,10,1,0); // CF = any bit set
+    a.store(9,cpu,offsetof(Cpu,rflags));
+    if (index) {
+        if (control & 64) {
+            a.emit(0xdac01189); // CLZ x9,x12
+            a.imm(10,63);
+            a.rr(0x4b000000,9,10,9);
+        } else {
+            a.emit(0xdac00189); // RBIT x9,x12
+            a.emit(0xdac01129); // CLZ x9,x9
+        }
+        a.emit(0x9a8b1129); // CSEL x9,x9,x11,NE from the mask test
+        a.store(9,cpu,offsetof(Cpu,gpr)+8*Rcx);
+    } else {
+        if (!(control & 64)) {
+            a.emit(0x9e670180); // FMOV d0,x12
+            store_vector(a,0,cpu,vector_at(0,0));
+        }
+        if (d.vex) {
+            a.emit(0x6f00e400);
+            store_vector(a,0,cpu,vector_at(0,1));
+        }
+    }
+}
+
 void floating_mask(Code& a, bool doubles, unsigned half) {
     // Pack the dword sign bits of each 64-bit lane into its low two
     // bits. The W-register ORR discards the leftover high dword.
@@ -405,7 +544,7 @@ void operation(Code& a, const Decoded& d, U half) {
 bool neon_supported(const Decoded& d) {
     if (binary_word(d) || broadcast(d) || lane_transfer(d) || element_bytes(d) ||
         widening(d) || shared_count(d)) return true;
-    if (d.simd_map == 3) return d.variant == 0x660f;
+    if (d.simd_map == 3) return d.variant == 0x660f || packed_strings(d);
     if (d.simd_map == 2) return d.variant == 0x6600 || d.variant == 0x6617 || d.variant == 0x6628 ||
         d.variant == 0x662b || (d.variant >= 0x6645 && d.variant <= 0x6647);
     if (d.simd_map != 1) return false;
@@ -430,7 +569,7 @@ bool neon_supported(const Decoded& d) {
 unsigned vector_access(const Decoded& d, const Operand& m) {
     const auto bytes = m.width / 8;
     if (d.simd_map == 1 && d.variant == 0xae && d.cc == 2) return bytes | load_mxcsr;
-    bool aligned = !d.vex;
+    bool aligned = !d.vex && !packed_strings(d);
     if (d.simd_map == 1) {
         switch (d.variant) {
         case 0x0010: case 0x0011: case 0x6610: case 0x6611:
@@ -466,6 +605,7 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
 }
 
 void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
+    if (packed_strings(d)) return string_comparison(a,d,cpu,frame);
     if (d.simd_map == 1 && d.variant == 0xae) {
         if (d.cc == 2) {
             a.mem(0xb9400000,9,frame,scratch,4);

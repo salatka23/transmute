@@ -462,7 +462,9 @@ private:
             } else fail();
         } else if (map == 3 && packed) {
             immediate = true;
-            if (b >= 0x14 && b <= 0x17) {
+            if (b >= 0x60 && b <= 0x63) {
+                if (d_.vex && (d_.vvvv || vl != 128)) fail("invalid VEX packed string comparison");
+            } else if (b >= 0x14 && b <= 0x17) {
                 to_rm = rm_gpr = true;
                 memory_bits = b == 0x16 ? integer : b == 0x17 ? 32 : 8u << (b - 0x14);
                 rm_bits = std::max(memory_bits, 32u);
