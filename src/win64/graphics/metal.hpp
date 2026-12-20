@@ -35,6 +35,7 @@ struct Raster {
 };
 class Texture;
 using Image = std::shared_ptr<Texture>;
+enum class Stage { Vertex, Fragment, Compute };
 class Function;
 class Buffer;
 class Sampler;
@@ -95,6 +96,14 @@ struct DrawResources {
     unsigned index_offset{}, index_size{}, indirect_offset{};
     std::int32_t base_vertex{};
 };
+struct ComputeResources {
+    std::array<unsigned,3> groups{}, threads{};
+    std::array<Image,8> textures{}, outputs{};
+    std::array<Sampling,8> samplers{};
+    std::array<Vertices,8> constants{};
+    Vertices indirect;
+    unsigned indirect_offset{}, loads{};
+};
 struct ImageOrigin { unsigned level, layer, x, y; };
 struct Viewport { float left, top, width, height, near_z, far_z; };
 
@@ -110,7 +119,7 @@ public:
     std::string device_name() const;
     bool supports_visibility() const;
     Image texture(unsigned width, unsigned height, Format format, bool render_target,
-                  unsigned levels = 1, unsigned layers = 1);
+                  unsigned levels = 1, unsigned layers = 1, bool writable = false);
     Image view(const Image& image, unsigned first_level, unsigned levels,
                unsigned first_layer, unsigned layers, bool array);
     std::uint64_t generate_mips(const Image& image);
@@ -127,7 +136,8 @@ public:
     void read_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
                      std::span<std::byte> destination, std::size_t row_pitch);
     void rotate(std::span<const Image> buffers);
-    Shader compile(std::string_view msl, bool vertex);
+    Shader compile(std::string_view msl, Stage stage);
+    std::uint64_t dispatch(const Shader& shader, const ComputeResources& resources);
     Vertices vertices(std::span<const std::byte> bytes);
     void read_buffer(const Vertices& buffer, std::span<std::byte> bytes, unsigned offset = 0);
     void update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes);

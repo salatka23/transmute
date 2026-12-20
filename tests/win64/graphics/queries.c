@@ -73,11 +73,11 @@ static int capabilities(void) {
     check_quality quality=SLOT(check_quality,device,30);
     check_feature feature=SLOT(check_feature,device,33);
     u32 flags=0,n=99,pair[2]={28,~0u};
-    // Texture2D, sampling, mips, autogen, RTV and blending. No 3D,
-    // comparison sampling, MSAA, unordered access or shader gather.
-    if (format(device,28,&flags) || (flags&0xf220)!=0xf220 || !(flags&2) ||
-        (flags&0x2e00440) || feature(device,2,pair,8) || pair[1]!=flags) return 0;
-    if (feature(device,3,pair,8) || pair[1] ||
+    // Texture2D, loads, sampling, mips, autogen, RTV, blending and
+    // typed UAV stores. No 3D, comparison sampling, MSAA, UAV loads or gather.
+    if (format(device,28,&flags) || (flags&0x200f320)!=0x200f320 || !(flags&2) ||
+        (flags&0xe00440) || feature(device,2,pair,8) || pair[1]!=flags) return 0;
+    if (feature(device,3,pair,8) || pair[1]!=0x80 ||
         format(device,87,&flags) || (flags&0xf220)!=0xf220 || (flags&2) ||
         format(device,40,&flags) || flags!=0x10020 ||
         format(device,57,&flags) || !(flags&4) || (flags&2) ||

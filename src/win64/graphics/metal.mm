@@ -21,6 +21,7 @@ public:
 class Function {
 public:
     id<MTLFunction> object;
+    id<MTLComputePipelineState> compute;
 };
 
 class Sampler {
@@ -39,6 +40,24 @@ struct Queue::Impl {
 };
 
 namespace {
+
+// A missing alpha channel defaults to 1, including for an out-of-range
+// DXBC ld. Other missing channels default to 0.
+std::uint32_t implicit_alpha(const std::array<Image,8>& textures, unsigned loads) {
+    std::uint32_t alpha{};
+    for (unsigned i = 0; i < textures.size(); ++i) {
+        if (!(loads & (1u << i))) continue;
+        if (!textures[i]) throw std::invalid_argument("missing Metal texture load binding");
+        switch (textures[i]->format) {
+        case Format::R8: case Format::Rg8:
+        case Format::R16: case Format::Rg16:
+        case Format::R16F: case Format::Rg16F:
+        case Format::R32F: case Format::Rg32F: alpha |= 1u << i; break;
+        default: break;
+        }
+    }
+    return alpha;
+}
 
 MTLPixelFormat pixel_format(Format format) {
     switch (format) {
@@ -196,7 +215,7 @@ bool Queue::supports_visibility() const {
 }
 
 Image Queue::texture(unsigned width, unsigned height, Format format, bool render_target,
-                     unsigned levels, unsigned layers) {
+                     unsigned levels, unsigned layers, bool writable) {
     if (!width || !height || width > 16384 || height > 16384 || !levels ||
         levels > unsigned(std::bit_width(std::max(width,height))) || !layers || layers > 2048)
         throw std::invalid_argument("invalid Metal texture size");
@@ -216,6 +235,7 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
             desc.storageMode = MTLStorageModeShared;
             desc.usage = render_target ? MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead
                                        : MTLTextureUsageShaderRead;
+            if (writable) desc.usage |= MTLTextureUsageShaderWrite;
         }
         auto image = std::make_shared<Texture>();
         image->object = [impl_->device newTextureWithDescriptor:desc];
@@ -360,7 +380,7 @@ std::optional<std::uint64_t> Queue::copy_buffer(const Vertices& dst, unsigned to
     }
 }
 
-Shader Queue::compile(std::string_view source, bool vertex) {
+Shader Queue::compile(std::string_view source, Stage stage) {
     @autoreleasepool {
         auto* text = [[NSString alloc] initWithBytes:source.data() length:source.size()
                                            encoding:NSUTF8StringEncoding];
@@ -379,8 +399,17 @@ Shader Queue::compile(std::string_view source, bool vertex) {
             throw std::runtime_error(detail ? detail : "Metal shader compilation failed");
         }
         auto function = std::make_shared<Function>();
-        function->object = [library newFunctionWithName:vertex ? @"tm_vertex" : @"tm_pixel"];
+        auto* name = stage == Stage::Vertex ? @"tm_vertex" :
+                     stage == Stage::Fragment ? @"tm_pixel" : @"tm_compute";
+        function->object = [library newFunctionWithName:name];
         if (!function->object) throw std::runtime_error("generated Metal function unavailable");
+        if (stage == Stage::Compute) {
+            function->compute = [impl_->device newComputePipelineStateWithFunction:function->object error:&error];
+            if (!function->compute) {
+                const auto* detail = error.localizedDescription.UTF8String;
+                throw std::runtime_error(detail ? detail : "Metal compute pipeline unavailable");
+            }
+        }
         return function;
     }
 }
@@ -435,6 +464,50 @@ Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, 
         result->object = [impl_->device newSamplerStateWithDescriptor:desc];
         if (!result->object) throw std::bad_alloc();
         return result;
+    }
+}
+
+std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& resources) {
+    const auto [x,y,z] = resources.threads;
+    const auto [gx,gy,gz] = resources.groups;
+    const auto limit = impl_->device.maxThreadsPerThreadgroup;
+    if (!shader || !shader->compute || !x || !y || !z || x > limit.width ||
+        y > limit.height || z > limit.depth || std::uint64_t{x}*y*z > shader->compute.maxTotalThreadsPerThreadgroup ||
+        !gx || !gy || !gz || gx > 65535 || gy > 65535 || gz > 65535)
+        throw std::invalid_argument("invalid Metal compute dimensions");
+    if (resources.indirect) {
+        static_assert(sizeof(MTLDispatchThreadgroupsIndirectArguments) == 12);
+        const auto offset = resources.indirect_offset;
+        const auto args = resources.indirect->object;
+        if ((offset & 3) || offset > args.length || args.length-offset < 12 ||
+            std::memcmp(static_cast<const std::byte*>(args.contents)+offset,resources.groups.data(),12))
+            throw std::invalid_argument("invalid Metal indirect dispatch arguments");
+    }
+    @autoreleasepool {
+        auto commands = [impl_->commands commandBuffer];
+        auto encoder = [commands computeCommandEncoder];
+        if (!encoder) throw std::runtime_error("Metal compute encoder unavailable");
+        [encoder setComputePipelineState:shader->compute];
+        if (resources.loads) {
+            const auto alpha = implicit_alpha(resources.textures,resources.loads);
+            [encoder setBytes:&alpha length:sizeof(alpha) atIndex:0];
+        }
+        // Separate SRV and UAV register spaces. Slot 0 in the buffer
+        // namespace carries the format mask, as in the fragment stage.
+        for (unsigned i = 0; i < resources.textures.size(); ++i) {
+            if (const auto& texture = resources.textures[i]) [encoder setTexture:texture->object atIndex:i];
+            if (const auto& output = resources.outputs[i]) [encoder setTexture:output->object atIndex:i+8];
+            if (const auto& sampler = resources.samplers[i]) [encoder setSamplerState:sampler->object atIndex:i];
+            if (const auto& buffer = resources.constants[i]) [encoder setBuffer:buffer->object offset:0 atIndex:i+1];
+        }
+        const auto threads = MTLSizeMake(x,y,z);
+        if (resources.indirect) {
+            [encoder dispatchThreadgroupsWithIndirectBuffer:resources.indirect->object
+                                      indirectBufferOffset:resources.indirect_offset
+                                     threadsPerThreadgroup:threads];
+        } else [encoder dispatchThreadgroups:MTLSizeMake(gx,gy,gz) threadsPerThreadgroup:threads];
+        [encoder endEncoding];
+        return complete(commands);
     }
 }
 
@@ -627,19 +700,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             [encoder setVertexBytes:bases length:sizeof(bases) atIndex:0];
         }
         if (resources.loads) {
-            // A missing alpha channel defaults to 1, even for an
-            // out-of-range DXBC ld. Other missing channels default to 0.
-            std::uint32_t alpha{};
-            for (unsigned i = 0; i < resources.textures.size(); ++i) {
-                if (!(resources.loads & (1u << i))) continue;
-                switch (resources.textures[i]->format) {
-                case Format::R8: case Format::Rg8:
-                case Format::R16: case Format::Rg16:
-                case Format::R16F: case Format::Rg16F:
-                case Format::R32F: case Format::Rg32F: alpha |= 1u << i; break;
-                default: break;
-                }
-            }
+            const auto alpha = implicit_alpha(resources.textures,resources.loads);
             [encoder setFragmentBytes:&alpha length:sizeof(alpha) atIndex:0];
         }
         for (unsigned i = 0; i < resources.textures.size(); ++i) {

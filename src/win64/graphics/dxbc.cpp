@@ -22,7 +22,7 @@ Dword field(Bytes bytes, std::size_t offset) {
     return word;
 }
 
-struct Parts { Bytes input, output, shader; };
+struct Parts { Bytes input, output, shader; bool extended{}; };
 
 Parts split(Bytes bytes) {
     // Public DXContainer header and part layout. Our first supported form
@@ -31,7 +31,8 @@ Parts split(Bytes bytes) {
     for (unsigned i = 4; i < 20; i += 4) check(!field(bytes, i));
     check(field(bytes, 20) == 1 && field(bytes, 24) == bytes.size());
     const auto count = field(bytes, 28);
-    check(count == 3);
+    check(count >= 3 && count <= 16);
+    std::array<Dword,16> seen{};
     Parts result{};
     std::size_t end = 32 + 4 * count;
     for (unsigned i = 0; i < count; ++i) {
@@ -40,11 +41,20 @@ Parts split(Bytes bytes) {
         const auto kind = field(bytes, start), length = field(bytes, start + 4);
         end = start + 8 + length;
         check(end <= bytes.size());
+        for (unsigned j = 0; j < i; ++j) check(kind != seen[j]);
+        seen[i] = kind;
         const auto payload = bytes.subspan(start + 8, length);
         if (kind == 0x4e475349) result.input = payload;       // ISGN
         else if (kind == 0x4e47534f) result.output = payload; // OSGN
-        else if (kind == 0x52444853) result.shader = payload; // SHDR
-        else throw Invalid{};
+        else if (kind == 0x52444853 || kind == 0x58454853) { // SHDR, SHEX
+            check(result.shader.empty() && !payload.empty());
+            result.shader = payload;
+            result.extended = kind == 0x58454853;
+        } else {
+            // STAT and RDEF contain optional statistics and reflection.
+            // Only the checked executable declarations drive Metal bindings.
+            check(kind == 0x54415453 || kind == 0x46454452);
+        }
     }
     check(end == bytes.size() && !result.input.empty() && !result.output.empty() && !result.shader.empty());
     return result;
@@ -103,7 +113,10 @@ struct Lowering {
     std::array<unsigned, 64> written{};
     unsigned temporaries{};
     std::string body;
-    bool vertex{}, global_flags{}, stage_in{}, has_vertex_id{}, has_instance_id{};
+    bool vertex{}, compute{}, global_flags{}, stage_in{}, has_vertex_id{}, has_instance_id{};
+    Mask declared_uavs;
+    // vThreadID, vThreadGroupID, vThreadIDInGroup, flattened group index.
+    std::array<unsigned,4> thread_mask{};
     std::array<unsigned,8> input_system{};
 
     void interface() {
@@ -146,7 +159,8 @@ struct Lowering {
                 out += "float4 v" + id + " [[user(locn" + id + ")]];\n";
             }
         }
-        check(vertex ? position : outputs.count() == 1);
+        if (compute) check(inputs.none() && outputs.none());
+        else check(vertex ? position : outputs.count() == 1);
         // Floating-point arithmetic flushes subnormal operands and results.
         // Bitwise moves must preserve their payloads. min/max must return the
         // non-NaN operand, including for saturation of a NaN to zero.
@@ -192,7 +206,8 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
 
         if (!in.empty()) program.msl += "struct Inputs {\n" + in + "};\n";
         if (vertex) program.msl += "struct Outputs {\n" + out + "};\n";
-        program.msl += vertex ? "vertex Outputs tm_vertex(" : "fragment float4 tm_pixel(";
+        program.msl += vertex ? "vertex Outputs tm_vertex(" :
+                       compute ? "kernel void tm_compute(" : "fragment float4 tm_pixel(";
         stage_in = !in.empty();
         if (stage_in) program.msl += "Inputs src [[stage_in]]";
     }
@@ -206,6 +221,10 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
         };
         // Input assembly offsets affect Metal IDs. D3D11 generates IDs
         // before adding the start/base offsets to vertex fetch addresses.
+        if (thread_mask[0]) parameter("uint3 tm_thread0 [[thread_position_in_grid]]");
+        if (thread_mask[1]) parameter("uint3 tm_thread1 [[threadgroup_position_in_grid]]");
+        if (thread_mask[2]) parameter("uint3 tm_thread2 [[thread_position_in_threadgroup]]");
+        if (thread_mask[3]) parameter("uint tm_flat [[thread_index_in_threadgroup]]");
         if (has_vertex_id) parameter("uint tm_vid [[vertex_id]]");
         if (has_instance_id) parameter("uint tm_iid [[instance_id]]");
         program.generated_ids = has_vertex_id || has_instance_id;
@@ -225,13 +244,20 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
                 program.msl += "<float> t" + slot + " [[texture(" + slot + ")]]";
                 comma = true;
             }
+            if (program.stores & (1u << i)) {
+                if (comma) program.msl += ", ";
+                program.msl += "texture2d<float, access::write> u" + slot +
+                               " [[texture(" + std::to_string(i+8) + ")]]";
+                comma = true;
+            }
             if (program.samplers & (1u << i)) {
                 if (comma) program.msl += ", ";
                 program.msl += "sampler s" + slot + " [[sampler(" + slot + ")]]";
                 comma = true;
             }
         }
-        program.msl += vertex ? ") {\nOutputs dst = {};\n" : ") {\nfloat4 dst = float4(0.0f);\n";
+        program.msl += vertex ? ") {\nOutputs dst = {};\n" :
+                       compute ? ") {\n" : ") {\nfloat4 dst = float4(0.0f);\n";
     }
 
     static unsigned operand(Words& words, Dword shape) {
@@ -243,6 +269,38 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
 
     void declaration(unsigned opcode, Dword controls, Words& words) {
         check(body.empty());
+        if (compute && opcode == 155) { // dcl_thread_group x,y,z
+            check(!controls && !program.threads[0]);
+            for (auto& dim : program.threads) {
+                dim = words.read();
+                check(dim && dim <= 1024);
+            }
+            const auto [x,y,z] = program.threads;
+            check(z <= 64 && x*y*z <= 1024);
+            return;
+        }
+        if (compute && opcode == 156) { // dcl_uav_typed texture2d
+            const auto slot = operand(words,0x11e000);
+            const auto type = words.read();
+            check(controls == 3 && !declared_uavs[slot] && (type == 0x1111 || type == 0x5555));
+            declared_uavs.set(slot);
+            if (type == 0x1111) program.unorm_stores |= 1u << slot;
+            return;
+        }
+        if (compute && opcode == 95) { // dcl_input vThread*
+            check(!controls);
+            const auto token = words.read();
+            if (token == 0x24001) {
+                check(!thread_mask[3]);
+                thread_mask[3] = 1;
+            } else {
+                const auto kind = token >> 12;
+                const auto mask = (token >> 4) & 7;
+                check(kind >= 32 && kind <= 34 && (token & 0xf8fu) == 2 && mask && !thread_mask[kind-32]);
+                thread_mask[kind-32] = mask;
+            }
+            return;
+        }
         if (opcode == 106) { // dcl_globalFlags, refactoringAllowed
             check(!global_flags && !(controls & ~1u));
             global_flags = true;
@@ -332,7 +390,10 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
         }
         Source result;
         auto& expr = result.value;
-        if (token == 0x4001) {
+        if (compute && token == 0x24001) {
+            check(thread_mask[3]);
+            expr = scalar ? "as_type<float>(tm_flat)" : "as_type<float4>(uint4(tm_flat))";
+        } else if (token == 0x4001) {
             expr = "as_type<float>(" + std::to_string(words.read()) + "u)";
             if (!scalar) expr = "float4(" + expr + ")";
         } else if (token == 0x4002) {
@@ -347,9 +408,14 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
             const bool select = (token & 0xfcfu) == 0xau;
             check(select || (!scalar && (token & 15) == 6));
             const auto shape = token & ~0xfffu;
-            const auto index = words.read();
+            const bool thread = compute && shape >= 0x20000 && shape <= 0x22000;
+            const auto index = thread ? (shape >> 12) - 32 : words.read();
             unsigned valid = 15;
-            if (shape == 0x208000) {
+            if (thread) {
+                valid = thread_mask[index];
+                check(valid != 0);
+                expr = "as_type<float4>(uint4(tm_thread" + std::to_string(index) + ",0u))";
+            } else if (shape == 0x208000) {
                 const auto vector = words.read();
                 check(index < constant_sizes.size() && vector < constant_sizes[index]);
                 auto& count = program.constants[index];
@@ -386,7 +452,7 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
     }
 
     std::string sample(Words& words, bool explicit_lod) {
-        check(!vertex);
+        check(!vertex && (!compute || explicit_lod));
         const auto coordinates = source(words);
         const auto shape = words.read(), texture = words.read();
         check((shape & ~0xff0u) == 0x107006 && texture < 8 && resources[texture]);
@@ -458,8 +524,22 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
     }
 
     void instruction(Dword opcode, Dword controls, Words& words) {
+        if (compute && opcode == 164) { // store_uav_typed
+            const auto index = operand(words,0x11e0f2);
+            check(!controls && declared_uavs[index] && program.threads[0]);
+            const auto address = source(words,false,false).read(3);
+            const auto value = source(words).read(15);
+            const auto uav = "u" + std::to_string(index);
+            program.stores |= 1u << index;
+            // Direct3D discards out-of-range stores, e.g. at the edge
+            // of a texture covered by a partially active thread group.
+            body += "{ uint2 p = as_type<uint4>(" + address + ").xy; if (p.x < " + uav +
+                    ".get_width() && p.y < " + uav + ".get_height()) " + uav + ".write(" + value + ",p); }\n";
+            return;
+        }
         if ((opcode >= 88 && opcode <= 90) || opcode == 95 || opcode == 96 || opcode == 98 ||
-            opcode == 100 || opcode == 101 || opcode == 103 || opcode == 104 || opcode == 106)
+            opcode == 100 || opcode == 101 || opcode == 103 || opcode == 104 || opcode == 106 ||
+            opcode == 155 || opcode == 156)
             return declaration(opcode, controls, words);
         check(!(controls & ~4u) && inputs == declared_in && outputs == declared_out);
         const auto dest = words.read(), index = words.read();
@@ -493,21 +573,26 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
     Program run(Parts parts, Stage stage) {
         program = {stage, signature(parts.input, true), signature(parts.output, false), {}};
         vertex = stage == Stage::Vertex;
+        compute = stage == Stage::Compute;
+        program.model5 = parts.extended;
+        check(!compute || program.model5);
         interface();
         Words shader{parts.shader};
-        check(shader.read() == (vertex ? 0x10040u : 0x40u));
+        const auto stage_token = vertex ? 0x10000u : compute ? 0x50000u : 0u;
+        check(shader.read() == (stage_token | (program.model5 ? 0x50u : 0x40u)));
         check(shader.read() * 4ull == parts.shader.size() && parts.shader.size() <= 65536);
         for (unsigned count = 0; count < 256; ++count) {
             const auto op = shader.read();
             const auto length = (op >> 24) & 127;
             check(length && !(op >> 31) && 4 * (length - 1) <= shader.data.size());
             if (op == 0x0100003e) { // ret
-                check(shader.data.empty() && assigned == output_mask && outputs.any());
+                check(shader.data.empty() && assigned == output_mask);
+                check(compute ? program.threads[0] && program.stores : outputs.any());
                 parameters();
                 // Only user inputs are supplied by an IA layout. System values
                 // come directly from Metal's draw and rasterizer built-ins.
                 if (vertex) std::erase_if(program.inputs,[](const Semantic& s) { return s.system != 0; });
-                program.msl += body + "return dst;\n}\n";
+                program.msl += body + (compute ? "}\n" : "return dst;\n}\n");
                 return std::move(program);
             }
             Words words{shader.data.first(4 * (length - 1))};

@@ -26,6 +26,7 @@ constexpr Dword invalid = 0x80070057, no_interface = 0x80004002, bad_pointer = 0
 constexpr Dword no_memory = 0x8007000e, unsupported = 0x887a0004, invalid_call = 0x887a0001;
 constexpr Dword depth_target = 0x40, render_target = 0x20, shader_resource = 8, constant_buffer = 4;
 constexpr Dword dynamic = 2, staging = 3, draw_indirect_args = 0x10;
+constexpr Dword unordered_access = 0x80, typed_uav = 0x2000000;
 constexpr Dword cpu_read = 0x20000, cpu_write = 0x10000;
 constexpr Dword rgba8 = 28, d32_float = 40, bgra8 = 87, view_texture2d = 4, dsv_texture2d = 3;
 constexpr Dword view_texture2d_array = 5, generate_mips = 1;
@@ -34,7 +35,7 @@ constexpr Va graphics_budget = 512ull << 20;
 enum Kind : unsigned {
     Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, SwapChain,
     ShaderView, Sampler, BlendState, DepthView, DepthState, RasterState, Query, Predicate,
-    DxgiFactory, DxgiAdapter, DxgiOutput, DxgiDevice, KindCount
+    DxgiFactory, DxgiAdapter, DxgiOutput, DxgiDevice, ComputeShader, UnorderedView, KindCount
 };
 struct Failure { Dword code; };
 
@@ -76,7 +77,9 @@ constexpr Guid interfaces[KindCount] = {
     {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}},
     {0x29038f61,0x3839,0x4626,{0x91,0xfd,0x08,0x68,0x79,0x01,0x1a,0x05}},
     {0xae02eedb,0xc735,0x4690,{0x8d,0x52,0x5a,0x8d,0xc2,0x02,0x13,0xaa}},
-    {0x54ec77fa,0x1377,0x44e6,{0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c}}
+    {0x54ec77fa,0x1377,0x44e6,{0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c}},
+    {0x4f5b196e,0xc2bd,0x495e,{0xbd,0x01,0x1f,0xde,0xcf,0x41,0x46,0x03}},
+    {0x28acf509,0x7f5c,0x48f6,{0x86,0x11,0xf3,0x16,0x01,0x0a,0x63,0x80}}
 };
 
 // Keep DXGI format numbers at the guest boundary. The Metal backend uses
@@ -253,9 +256,9 @@ std::optional<metal::VertexFormat> vertex_format(Dword dxgi) {
 }
 
 // Report only tested operations, independently of feature-level negotiation.
-Dword format_support(Dword format) {
+Dword format_support(Dword format, Dword feature_level) {
     constexpr Dword buffer = 1, vertex_input = 2, index_input = 4, texture2d = 0x20;
-    constexpr Dword sample = 0x200, mip = 0x1000, autogen = 0x2000, target = 0x4000;
+    constexpr Dword load = 0x100, sample = 0x200, mip = 0x1000, autogen = 0x2000, target = 0x4000;
     constexpr Dword blend = 0x8000, depth = 0x10000, cpu_lockable = 0x20000;
     if (!format) throw Failure{invalid};
     if (format > 115 && !(format >= 130 && format <= 132) && format != 189 && format != 190)
@@ -263,7 +266,8 @@ Dword format_support(Dword format) {
     Dword flags = vertex_format(format) ? buffer | vertex_input : 0;
     if (format == 42 || format == 57) flags |= buffer | index_input;
     if (format != d32_float && texture_format(format))
-        flags |= texture2d | sample | mip | autogen | target | blend | cpu_lockable;
+        flags |= texture2d | load | sample | mip | autogen | target | blend | cpu_lockable;
+    if (feature_level >= 0xb000 && (format == rgba8 || format == 41)) flags |= typed_uav;
     if (format == d32_float) flags |= texture2d | depth;
     return flags;
 }
@@ -276,7 +280,8 @@ struct QueryDesc {
 static_assert(sizeof(QueryDesc) == 8);
 
 struct DrawState {
-    Va target{}, layout{}, vertex{}, pixel{}, indices{};
+    Va target{}, layout{}, vertex{}, pixel{}, indices{}, compute{};
+    std::array<Va,8> compute_resources{}, compute_samplers{}, compute_constants{}, unordered{};
     Va predicate{};
     Dword predicate_value{};
     std::vector<VertexBinding> streams;
@@ -328,9 +333,10 @@ struct Object {
 struct Slot { unsigned index; Name name; };
 constexpr Slot common[] = {{0,"QueryInterface"},{1,"AddRef"},{2,"Release"}};
 constexpr Slot device[] = {
-    {3,"CreateBuffer"}, {5,"CreateTexture2D"}, {7,"CreateShaderResourceView"}, {9,"CreateRenderTargetView"},
+    {3,"CreateBuffer"}, {5,"CreateTexture2D"}, {7,"CreateShaderResourceView"},
+    {8,"CreateUnorderedAccessView"}, {9,"CreateRenderTargetView"},
     {10,"CreateDepthStencilView"}, {11,"CreateInputLayout"}, {12,"CreateVertexShader"}, {15,"CreatePixelShader"},
-    {20,"CreateBlendState"}, {21,"CreateDepthStencilState"}, {22,"CreateRasterizerState"},
+    {18,"CreateComputeShader"}, {20,"CreateBlendState"}, {21,"CreateDepthStencilState"}, {22,"CreateRasterizerState"},
     {23,"CreateSamplerState"}, {24,"CreateQuery"}, {25,"CreatePredicate"}, {29,"CheckFormatSupport"},
     {30,"CheckMultisampleQualityLevels"}, {33,"CheckFeatureSupport"}, {37,"GetFeatureLevel"},
     {38,"GetCreationFlags"}, {39,"GetDeviceRemovedReason"}, {40,"GetImmediateContext"}
@@ -343,14 +349,18 @@ constexpr Slot context[] = {
     {27,"Begin"}, {28,"End"}, {29,"GetData"}, {30,"SetPredication"},
     {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {36,"OMSetDepthStencilState"},
     {39,"DrawIndexedInstancedIndirect"}, {40,"DrawInstancedIndirect"},
-    {43,"RSSetState"}, {44,"RSSetViewports"}, {45,"RSSetScissorRects"},
+    {41,"Dispatch"}, {42,"DispatchIndirect"}, {43,"RSSetState"}, {44,"RSSetViewports"}, {45,"RSSetScissorRects"},
     {46,"CopySubresourceRegion"}, {47,"CopyResource"}, {48,"UpdateSubresource"}, {50,"ClearRenderTargetView"}, {53,"ClearDepthStencilView"},
-    {54,"GenerateMips"},
-    {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {75,"PSGetSamplers"},
+    {54,"GenerateMips"}, {67,"CSSetShaderResources"}, {68,"CSSetUnorderedAccessViews"},
+    {69,"CSSetShader"}, {70,"CSSetSamplers"}, {71,"CSSetConstantBuffers"},
+    {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {74,"PSGetShader"}, {75,"PSGetSamplers"},
+    {76,"VSGetShader"},
     {77,"PSGetConstantBuffers"}, {78,"IAGetInputLayout"}, {79,"IAGetVertexBuffers"}, {80,"IAGetIndexBuffer"},
     {83,"IAGetPrimitiveTopology"}, {86,"GetPredication"},
     {89,"OMGetRenderTargets"}, {91,"OMGetBlendState"}, {92,"OMGetDepthStencilState"},
-    {94,"RSGetState"}, {96,"RSGetScissorRects"}, {110,"ClearState"},
+    {94,"RSGetState"}, {96,"RSGetScissorRects"}, {105,"CSGetShaderResources"},
+    {106,"CSGetUnorderedAccessViews"}, {107,"CSGetShader"}, {108,"CSGetSamplers"},
+    {109,"CSGetConstantBuffers"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
 constexpr Slot factory_methods[] = {
@@ -379,6 +389,7 @@ constexpr Slot swap_chain[] = {
 };
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
 constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
+constexpr Slot unordered_view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"UnorderedViewDescription"}};
 constexpr Slot sampled_view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"ShaderViewDescription"}};
 constexpr Slot depth_view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"DepthViewDescription"}};
 constexpr Slot depth_state[] = {{3,"GetDevice"}, {7,"DepthDescription"}};
@@ -400,7 +411,8 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11RasterizerState",8,raster_state},
     {"ID3D11Query",9,query_methods}, {"ID3D11Predicate",9,query_methods},
     {"IDXGIFactory2",25,factory_methods}, {"IDXGIAdapter1",11,adapter_methods},
-    {"IDXGIOutput",19,output_methods}, {"IDXGIDevice",12,dxgi_device_methods}
+    {"IDXGIOutput",19,output_methods}, {"IDXGIDevice",12,dxgi_device_methods},
+    {"ID3D11ComputeShader",7,device_child}, {"ID3D11UnorderedAccessView",9,unordered_view}
 };
 
 bool accepts(Kind kind, const Guid& id) {
@@ -412,7 +424,7 @@ bool accepts(Kind kind, const Guid& id) {
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
            ((kind == Texture || kind == Buffer) && id == resource) ||
            ((kind == Query || kind == Predicate) && (id == asynchronous || id == interfaces[Query])) ||
-           ((kind == View || kind == ShaderView || kind == DepthView) && id == base_view);
+           ((kind == View || kind == ShaderView || kind == DepthView || kind == UnorderedView) && id == base_view);
 }
 
 Dword feature_level(Call& c) {
@@ -880,8 +892,9 @@ struct Graphics::Impl {
             auto& bindings = get(context).bindings;
             if (bindings.target && get(bindings.target).resource == o.resource)
                 set(bindings.target,0,View,o.device);
-            for (auto& input : bindings.resources)
-                if (input && get(input).resource == o.resource) set(input,0,ShaderView,o.device);
+            for (auto slots : {&bindings.resources,&bindings.compute_resources})
+                for (auto& input : *slots)
+                    if (input && get(input).resource == o.resource) set(input,0,ShaderView,o.device);
         }
         std::array<metal::Image,16> images;
         for (std::size_t i = 0; i < buffers.size(); ++i) images[i] = get(buffers[i]).texture;
@@ -1059,6 +1072,9 @@ struct Graphics::Impl {
         if (desc.mips > maximum) return invalid;
         const auto format = texture_format(desc.format);
         if (!format || desc.samples != 1 || desc.quality || (desc.misc & ~generate_mips)) return unsupported;
+        if ((desc.bind & unordered_access) &&
+            (!(format_support(desc.format,get(d).level) & typed_uav) || desc.layers != 1 || desc.usage))
+            return unsupported;
         if ((desc.misc & generate_mips) &&
             (desc.usage || !(desc.bind & render_target) || !(desc.bind & shader_resource))) return invalid;
         if (desc.format == d32_float) {
@@ -1070,13 +1086,13 @@ struct Graphics::Impl {
             if (desc.cpu != cpu_write || desc.bind & ~shader_resource) return invalid;
             if (desc.mips != 1 || desc.layers != 1) return unsupported;
         } else {
-            if (desc.usage > 1 || desc.cpu || (desc.bind & ~(render_target | shader_resource))) return unsupported;
+            if (desc.usage > 1 || desc.cpu || (desc.bind & ~(render_target | shader_resource | unordered_access))) return unsupported;
             if (desc.usage == 1 && (!c.arg(2) || (desc.bind & render_target))) return invalid;
         }
         if (!out) return 1; // S_FALSE, descriptor validation without creation
         if (allocated_bytes + desc.size() > graphics_budget) return no_memory;
         auto image = queue->texture(desc.width, desc.height, *format, desc.bind & render_target,
-                                    desc.mips, desc.layers);
+                                    desc.mips, desc.layers, desc.bind & unordered_access);
         if (auto initial = c.arg(2)) {
             // D3D11CalcSubresource orders mip levels inside each array slice.
             for (Dword index = 0; index < desc.mips*desc.layers; ++index) {
@@ -1111,11 +1127,11 @@ struct Graphics::Impl {
         return 0;
     }
 
-    Va create_view(Va d, Call& c) {
+    Va create_view(Va d, Call& c, Kind kind = View) {
         const auto out = c.arg(3);
         if (out) memory.write(out, Va{});
         const auto& texture = get(c.arg(1),Texture,d).desc;
-        if (!(texture.bind & render_target)) return invalid;
+        if (!(texture.bind & (kind == View ? render_target : unordered_access))) return invalid;
         TextureRange range;
         if (auto desc = c.arg(2)) {
             const auto v = memory.read<std::array<Dword,3>>(desc);
@@ -1130,7 +1146,7 @@ struct Graphics::Impl {
             }
         } else range.layers = texture.layers;
         if (range.layers != 1) return unsupported; // no layered render-target output yet
-        return texture_view(View,d,c.arg(1),out,range);
+        return texture_view(kind,d,c.arg(1),out,range);
     }
 
     Va create_depth_view(Va device, Call& c) {
@@ -1377,14 +1393,18 @@ struct Graphics::Impl {
         return std::move(*result);
     }
 
-    Va create_shader(Va d, Call& c, bool vertex) {
+    Va create_shader(Va d, Call& c, Kind kind) {
         const auto out = c.arg(4);
         if (out) memory.write(out, Va{});
         if (c.arg(3)) return unsupported;
-        auto code = program(c.arg(1), c.arg(2), vertex ? dxbc::Stage::Vertex : dxbc::Stage::Pixel);
+        const auto stage = kind == ComputeShader ? dxbc::Stage::Compute :
+                           kind == VertexShader ? dxbc::Stage::Vertex : dxbc::Stage::Pixel;
+        auto code = program(c.arg(1),c.arg(2),stage);
+        if (code.model5 && get(d).level < 0xb000) return unsupported;
         if (!out) return 1;
-        auto fn = queue->compile(code.msl, vertex);
-        auto p = create(vertex ? VertexShader : PixelShader, d);
+        auto fn = queue->compile(code.msl,kind == ComputeShader ? metal::Stage::Compute :
+                                 kind == VertexShader ? metal::Stage::Vertex : metal::Stage::Fragment);
+        auto p = create(kind,d);
         auto& o = get(p);
         o.program = std::move(code);
         o.shader = std::move(fn);
@@ -1397,6 +1417,7 @@ struct Graphics::Impl {
         const auto out = c.arg(5);
         if (out) memory.write(out, Va{});
         auto code = program(c.arg(3), c.arg(4), dxbc::Stage::Vertex);
+        if (code.model5 && get(d).level < 0xb000) return unsupported;
         auto count = Dword(c.arg(2));
         if (!count || count != code.inputs.size()) return invalid;
         std::vector<metal::Attribute> attributes;
@@ -1480,7 +1501,7 @@ struct Graphics::Impl {
 
     void clear_state(Object& ctx) {
         auto state = std::exchange(ctx.bindings, DrawState{});
-        for (auto object : {state.target, state.layout, state.indices, state.vertex, state.pixel,
+        for (auto object : {state.target, state.layout, state.indices, state.vertex, state.pixel, state.compute,
                             state.blend, state.depth_view, state.depth, state.rasterizer, state.predicate})
             if (object) release(object);
         for (auto stream : state.streams) if (stream.buffer) release(stream.buffer);
@@ -1488,6 +1509,25 @@ struct Graphics::Impl {
         for (auto id : state.samplers) if (id) release(id);
         for (auto id : state.vertex_constants) if (id) release(id);
         for (auto id : state.pixel_constants) if (id) release(id);
+        for (auto id : state.compute_resources) if (id) release(id);
+        for (auto id : state.compute_samplers) if (id) release(id);
+        for (auto id : state.compute_constants) if (id) release(id);
+        for (auto id : state.unordered) if (id) release(id);
+    }
+
+    bool overlaps(Va input, Va output) {
+        if (!input || !output) return false;
+        const auto& a = get(input);
+        const auto& b = get(output);
+        // An output view in this profile always selects one mip and slice.
+        return a.resource == b.resource && a.range.contains(b.range);
+    }
+
+    void unbind_reads(Object& ctx, Va output) {
+        auto& state = ctx.bindings;
+        for (auto slots : {&state.resources,&state.compute_resources})
+            for (auto& id : *slots)
+                if (overlaps(id,output)) set(id,0,ShaderView,ctx.device);
     }
 
     void shader_bindings(Name op, Object& ctx, Call& c) {
@@ -1495,8 +1535,12 @@ struct Graphics::Impl {
         if (!count) return;
         const bool constants = op.ends_with("ConstantBuffers"), sampling = op.ends_with("Samplers");
         auto& state = ctx.bindings;
-        auto& slots = constants ? (op.starts_with("VS") ? state.vertex_constants : state.pixel_constants)
-                                : (sampling ? state.samplers : state.resources);
+        const bool compute = op.starts_with("CS"), writing = op.ends_with("UnorderedAccessViews");
+        auto& slots = writing ? state.unordered :
+                      constants ? (compute ? state.compute_constants :
+                                   op.starts_with("VS") ? state.vertex_constants : state.pixel_constants) :
+                      sampling ? (compute ? state.compute_samplers : state.samplers) :
+                      compute ? state.compute_resources : state.resources;
         if (first >= slots.size() || count > slots.size() - first)
             throw std::runtime_error("D3D11 shader input slot out of range");
         if (op.substr(2, 3) == "Get") {
@@ -1507,17 +1551,36 @@ struct Graphics::Impl {
         }
         std::array<Va, 8> values{};
         memory.read(c.arg(3), values.data(), count*sizeof(Va));
-        auto kind = constants ? Buffer : sampling ? Sampler : ShaderView;
+        auto kind = writing ? UnorderedView : constants ? Buffer : sampling ? Sampler : ShaderView;
         for (Dword i = 0; i < count; ++i) {
             if (!values[i]) continue;
             const auto& obj = get(values[i], kind, ctx.device);
             if (constants && obj.buffer_desc.bind != constant_buffer)
                 throw std::runtime_error("D3D11 expected constant buffer");
             // Reads of disjoint levels and slices remain legal.
-            if (kind == ShaderView && state.target && obj.resource == get(state.target).resource &&
-                obj.range.contains(get(state.target).range)) values[i] = 0;
+            if (kind == ShaderView) {
+                if (overlaps(values[i],state.target)) values[i] = 0;
+                for (auto out : state.unordered)
+                    if (overlaps(values[i],out)) values[i] = 0;
+            } else if (writing) {
+                for (Dword j = 0; j < i; ++j)
+                    if (overlaps(values[i],values[j]))
+                        throw std::runtime_error("D3D11 duplicate compute UAV subresource");
+            }
         }
-        for (Dword i = 0; i < count; ++i) set(slots[first+i], values[i], kind, ctx.device);
+        // Retain every replacement before unbinding conflicts. In a slot
+        // exchange the context may own the only references to both objects.
+        for (auto id : values) if (id) ++get(id).references;
+        for (Dword i = 0; i < count; ++i) {
+            if (writing && values[i]) {
+                unbind_reads(ctx,values[i]);
+                if (overlaps(state.target,values[i])) set(state.target,0,View,ctx.device);
+                for (Dword j = 0; j < slots.size(); ++j)
+                    if ((j < first || j >= first+count) && overlaps(slots[j],values[i]))
+                        set(slots[j],0,UnorderedView,ctx.device);
+            }
+            if (auto old = std::exchange(slots[first+i],values[i])) release(old);
+        }
     }
 
     void vertex_buffers(Object& ctx, Call& c, bool reading) {
@@ -1573,6 +1636,88 @@ struct Graphics::Impl {
         return image;
     }
 
+    void bind_constants(Object& ctx, const dxbc::Program& program, const std::array<Va,8>& slots,
+                        std::array<metal::Vertices,8>& buffers) {
+        for (unsigned i = 0; i < slots.size(); ++i) {
+            if (!program.constants[i]) continue;
+            auto label = [&] {
+                const auto* stage = program.stage == dxbc::Stage::Vertex ? "VS" :
+                                    program.stage == dxbc::Stage::Compute ? "CS" : "PS";
+                return std::string(stage) + " constant buffer b" + std::to_string(i);
+            };
+            if (!slots[i]) throw std::runtime_error("D3D11 unbound " + label());
+            const auto& obj = get(slots[i],Buffer,ctx.device);
+            if (!obj.maps.empty()) throw std::runtime_error("D3D11 mapped " + label());
+            if (obj.buffer_desc.size < program.constants[i]*16u)
+                throw std::runtime_error("D3D11 short " + label());
+            buffers[i] = obj.buffer;
+        }
+    }
+
+    void bind_textures(Object& ctx, const dxbc::Program& program, const std::array<Va,8>& textures,
+                       const std::array<Va,8>& samplers, auto& resources) {
+        resources.loads = program.loads;
+        for (unsigned i = 0; i < textures.size(); ++i) {
+            const auto bit = 1u << i;
+            auto label = [&](const char* type) {
+                return std::string(program.stage == dxbc::Stage::Compute ? "compute " : "pixel ") +
+                       type + std::to_string(i);
+            };
+            if ((program.textures & bit) && !textures[i])
+                throw std::runtime_error("D3D11 unbound " + label("texture t"));
+            if ((program.loads & bit) && !textures[i]) {
+                resources.textures[i] = null_texture(program.array_textures & bit);
+            } else if ((program.textures | program.loads) & bit) {
+                const auto& view = get(textures[i],ShaderView,ctx.device);
+                const auto& resource = get(view.resource,Texture,ctx.device);
+                if (!resource.maps.empty()) throw std::runtime_error("D3D11 mapped " + label("texture t"));
+                if (bool(program.array_textures & bit) != (resource.desc.layers>1))
+                    throw std::runtime_error("D3D11 texture dimension mismatch");
+                resources.textures[i] = view.texture;
+            }
+            if (program.samplers & bit) {
+                if (!samplers[i]) throw std::runtime_error("D3D11 unbound " + label("sampler s"));
+                resources.samplers[i] = get(samplers[i],Sampler,ctx.device).sampler;
+            }
+        }
+    }
+
+    void dispatch_compute(Object& ctx, Call& c, bool indirect) {
+        const auto& state = ctx.bindings;
+        metal::ComputeResources resources;
+        if (indirect) {
+            const auto& args = get(c.arg(1),Buffer,ctx.device);
+            const auto offset = Dword(c.arg(2));
+            if (!(args.buffer_desc.misc & draw_indirect_args) || !args.maps.empty() ||
+                (offset & 3) || offset > args.buffer_desc.size || args.buffer_desc.size-offset < 12)
+                throw std::runtime_error("D3D11 invalid indirect dispatch arguments");
+            resources.indirect = args.buffer;
+            resources.indirect_offset = offset;
+            queue->read_buffer(args.buffer,std::as_writable_bytes(std::span(resources.groups)),offset);
+        } else resources.groups = {Dword(c.arg(1)),Dword(c.arg(2)),Dword(c.arg(3))};
+        for (auto groups : resources.groups)
+            if (groups > 65535) throw std::runtime_error("D3D11 invalid dispatch group count");
+        if (std::ranges::find(resources.groups,0u) != resources.groups.end()) return;
+        if (!state.compute) throw std::runtime_error("D3D11.Dispatch has no compute shader");
+        const auto& shader = get(state.compute,ComputeShader,ctx.device);
+        const auto& program = shader.program;
+        resources.threads = program.threads;
+        bind_constants(ctx,program,state.compute_constants,resources.constants);
+        bind_textures(ctx,program,state.compute_resources,state.compute_samplers,resources);
+        for (unsigned i = 0; i < state.unordered.size(); ++i) {
+            const auto bit = 1u << i;
+            if (!(program.stores & bit)) continue;
+            if (!state.unordered[i]) throw std::runtime_error("D3D11 unbound compute UAV u" + std::to_string(i));
+            const auto& view = get(state.unordered[i],UnorderedView,ctx.device);
+            if (((program.unorm_stores & bit) != 0) != (view.desc.format == rgba8))
+                throw std::runtime_error("D3D11 incompatible compute UAV u" + std::to_string(i));
+            resources.outputs[i] = view.texture;
+        }
+        stats.metal_ns += queue->dispatch(shader.shader,resources);
+        ++stats.metal_commands;
+        ++stats.metal_dispatches;
+    }
+
     void draw(Object& ctx, Dword count, Dword first, bool indexed = false, std::int32_t base = 0,
               Dword instances = 1, Dword start_instance = 0,
               const metal::Vertices& indirect = {}, Dword indirect_offset = 0) {
@@ -1618,7 +1763,6 @@ struct Graphics::Impl {
         resources.instance_count = instances;
         resources.first_instance = start_instance;
         resources.generated_ids = vs.program.generated_ids;
-        resources.loads = ps.program.loads;
         for (const auto& input : attributes) {
             if (input.slot >= state.streams.size() || !state.streams[input.slot].buffer)
                 throw std::runtime_error("D3D11.Draw requires vertex stream " + std::to_string(input.slot));
@@ -1629,23 +1773,8 @@ struct Graphics::Impl {
             if (!vb.maps.empty()) throw std::runtime_error("D3D11 mapped vertex buffer");
             dst = {vb.buffer, stream.stride, stream.offset};
         }
-        auto bind_constants = [&](const dxbc::Program& program, const auto& slots, auto& buffers) {
-            for (unsigned i = 0; i < slots.size(); ++i) {
-                if (!program.constants[i]) continue;
-                auto label = [&] {
-                    const char* stage = program.stage == dxbc::Stage::Vertex ? "VS" : "PS";
-                    return std::string(stage) + " constant buffer b" + std::to_string(i);
-                };
-                if (!slots[i]) throw std::runtime_error("D3D11 unbound " + label());
-                const auto& obj = get(slots[i], Buffer, ctx.device);
-                if (!obj.maps.empty()) throw std::runtime_error("D3D11 mapped " + label());
-                if (obj.buffer_desc.size < program.constants[i]*16u)
-                    throw std::runtime_error("D3D11 short " + label());
-                buffers[i] = obj.buffer;
-            }
-        };
-        bind_constants(vs.program, state.vertex_constants, resources.vertex_constants);
-        bind_constants(ps.program, state.pixel_constants, resources.pixel_constants);
+        bind_constants(ctx,vs.program,state.vertex_constants,resources.vertex_constants);
+        bind_constants(ctx,ps.program,state.pixel_constants,resources.pixel_constants);
         if (state.blend) resources.blend = blending(get(state.blend, BlendState, ctx.device).blend_desc->targets[0]);
         resources.blend_color = state.blend_color;
         // Masking the sole sample suppresses color, depth and visibility.
@@ -1663,25 +1792,7 @@ struct Graphics::Impl {
             resources.index_offset = state.index_offset;
             resources.base_vertex = base;
         }
-        for (unsigned i = 0; i < state.resources.size(); ++i) {
-            const auto bit = 1u << i;
-            if ((ps.program.textures & bit) && !state.resources[i])
-                throw std::runtime_error("D3D11 unbound pixel texture t" + std::to_string(i));
-            if ((ps.program.loads & bit) && !state.resources[i]) {
-                resources.textures[i] = null_texture(ps.program.array_textures & bit);
-            } else if ((ps.program.textures | ps.program.loads) & bit) {
-                const auto& view = get(state.resources[i],ShaderView,ctx.device);
-                const auto& resource = get(view.resource,Texture,ctx.device);
-                if (!resource.maps.empty()) throw std::runtime_error("D3D11 mapped pixel texture t" + std::to_string(i));
-                if (bool(ps.program.array_textures & (1u << i)) != (resource.desc.layers>1))
-                    throw std::runtime_error("D3D11 texture dimension mismatch");
-                resources.textures[i] = view.texture;
-            }
-            if (ps.program.samplers & (1u << i)) {
-                if (!state.samplers[i]) throw std::runtime_error("D3D11 unbound pixel sampler s" + std::to_string(i));
-                resources.samplers[i] = get(state.samplers[i], Sampler, ctx.device).sampler;
-            }
-        }
+        bind_textures(ctx,ps.program,state.resources,state.samplers,resources);
         std::uint64_t samples{};
         auto* counter = covered && !ctx.active_queries.empty() ? &samples : nullptr;
         stats.metal_ns += queue->draw(target.texture, vs.shader, ps.shader,
@@ -1734,9 +1845,9 @@ struct Graphics::Impl {
         set(state.target, color, View, ctx.device);
         set(state.depth_view, depth, DepthView, ctx.device);
         if (output) {
-            for (auto& input : state.resources)
-                if (input && get(input).resource == output && get(input).range.contains(get(color).range))
-                    set(input, 0, ShaderView, ctx.device);
+            unbind_reads(ctx,color);
+            for (auto& id : state.unordered)
+                if (overlaps(id,color)) set(id,0,UnorderedView,ctx.device);
         }
     }
 
@@ -1751,8 +1862,9 @@ struct Graphics::Impl {
         else if (op == "DrawIndexedInstanced")
             draw(ctx, Dword(c.arg(1)), Dword(c.arg(3)), true, std::int32_t(c.arg(4)),
                  Dword(c.arg(2)), Dword(c.arg(5)));
-        else if (op.ends_with("ConstantBuffers") || op == "PSSetShaderResources" || op == "PSSetSamplers" ||
-                 op == "PSGetShaderResources" || op == "PSGetSamplers") shader_bindings(op, ctx, c);
+        else if (op.ends_with("ConstantBuffers") || op.ends_with("ShaderResources") ||
+                 op.ends_with("Samplers") || op.ends_with("UnorderedAccessViews")) shader_bindings(op,ctx,c);
+        else if (op == "Dispatch" || op == "DispatchIndirect") dispatch_compute(ctx,c,op == "DispatchIndirect");
         else if (op == "ClearState") clear_state(ctx);
         else if (op == "IASetInputLayout") set(state.layout, c.arg(1), Layout, ctx.device);
         else if (op == "IASetPrimitiveTopology") state.topology = Dword(c.arg(1));
@@ -1776,10 +1888,15 @@ struct Graphics::Impl {
                 memory.write(c.arg(1), state.indices);
                 if (state.indices) ++get(state.indices).references;
             }
-        } else if (op == "VSSetShader" || op == "PSSetShader") {
+        } else if (op == "VSSetShader" || op == "PSSetShader" || op == "CSSetShader") {
             if (Dword(c.arg(3))) throw std::runtime_error("D3D11 shader class instances unsupported");
             if (op == "VSSetShader") set(state.vertex, c.arg(1), VertexShader, ctx.device);
+            else if (op == "CSSetShader") set(state.compute, c.arg(1), ComputeShader, ctx.device);
             else set(state.pixel, c.arg(1), PixelShader, ctx.device);
+        } else if (op == "VSGetShader" || op == "PSGetShader" || op == "CSGetShader") {
+            if (c.arg(3)) memory.write(c.arg(3),0u);
+            output_reference(c.arg(1),op == "VSGetShader" ? state.vertex :
+                                     op == "CSGetShader" ? state.compute : state.pixel);
         } else if (op == "RSSetState") {
             set(state.rasterizer, c.arg(1), RasterState, ctx.device);
         } else if (op == "RSGetState") {
@@ -1885,20 +2002,20 @@ struct Graphics::Impl {
         return 0;
     }
 
-    Va capabilities(Name op, Call& c) {
+    Va capabilities(Name op, Call& c, Dword level) {
         const auto which = Dword(c.arg(1));
         if (op == "CheckMultisampleQualityLevels") {
             const auto samples = Dword(c.arg(2));
             if (!c.arg(3)) return invalid;
             memory.write(c.arg(3),0u);
             if (!samples || samples > 32) return invalid;
-            if ((format_support(which) & 0x20) && samples == 1) memory.write(c.arg(3),1u);
+            if ((format_support(which,level) & 0x20) && samples == 1) memory.write(c.arg(3),1u);
             return 0;
         }
         const auto out = c.arg(2);
         if (!out) return invalid;
         if (op == "CheckFormatSupport") {
-            memory.write(out,format_support(which));
+            memory.write(out,format_support(which,level));
             return 0;
         }
         const auto size = Dword(c.arg(3));
@@ -1913,8 +2030,10 @@ struct Graphics::Impl {
             break;
         case 2: case 3: { // FORMAT_SUPPORT and FORMAT_SUPPORT2
             if (size != 8) return invalid;
-            const auto flags = format_support(memory.read<Dword>(out));
-            memory.write(out+4,which == 2 ? flags : 0u);
+            const auto flags = format_support(memory.read<Dword>(out),level);
+            // FORMAT_SUPPORT2_UAV_TYPED_STORE only. Typed UAV loads and
+            // atomic read-modify-write instructions need distinct lowering.
+            memory.write(out+4,which == 2 ? flags : (flags & typed_uav) ? 0x80u : 0u);
             break;
         }
         default: return invalid;
@@ -1994,7 +2113,7 @@ struct Graphics::Impl {
         // D3D11.3 functional spec §20.2. State changes and Map/Unmap
         // remain active when rendering and transfers are predicated away.
         const auto& state = ctx.bindings;
-        if (state.predicate && (op.starts_with("Draw") || op.starts_with("Copy") ||
+        if (state.predicate && (op.starts_with("Draw") || op.starts_with("Copy") || op.starts_with("Dispatch") ||
             op == "ClearRenderTargetView" || op == "ClearDepthStencilView" ||
             op == "UpdateSubresource" || op == "GenerateMips") &&
             bool(get(state.predicate).query_result) == bool(state.predicate_value)) return 0;
@@ -2072,15 +2191,17 @@ struct Graphics::Impl {
         if (o.kind == Device) {
             if (op == "CreateQuery" || op == "CreatePredicate") return create_query(self,c,op == "CreatePredicate");
             if (op == "CheckFormatSupport" || op == "CheckMultisampleQualityLevels" || op == "CheckFeatureSupport")
-                return capabilities(op,c);
+                return capabilities(op,c,o.level);
             if (op == "GetFeatureLevel") return o.level;
             if (op == "GetCreationFlags") return o.flags;
             if (op == "GetDeviceRemovedReason") return 0;
             if (op == "CreateTexture2D") return create_texture(self, c);
             if (op == "CreateBuffer") return create_buffer(self, c);
             if (op == "CreateInputLayout") return create_layout(self, c);
-            if (op == "CreateVertexShader" || op == "CreatePixelShader")
-                return create_shader(self, c, op == "CreateVertexShader");
+            if (op == "CreateVertexShader") return create_shader(self,c,VertexShader);
+            if (op == "CreatePixelShader") return create_shader(self,c,PixelShader);
+            if (op == "CreateComputeShader") return create_shader(self,c,ComputeShader);
+            if (op == "CreateUnorderedAccessView") return create_view(self,c,UnorderedView);
             if (op == "CreateRenderTargetView") return create_view(self, c);
             if (op == "CreateDepthStencilView") return create_depth_view(self, c);
             if (op == "CreateDepthStencilState") return create_depth_state(self, c);
@@ -2115,7 +2236,8 @@ struct Graphics::Impl {
             const auto array = get(o.resource,Texture).desc.layers > 1;
             memory.write(c.arg(1),std::array<Dword,6>{o.desc.format,array ? view_texture2d_array : view_texture2d,
                 o.range.first_level,o.range.levels,o.range.first_layer,array ? o.range.layers : 0});
-        } else if (o.kind == View && op == "ViewDescription") {
+        } else if ((o.kind == View && op == "ViewDescription") ||
+                   (o.kind == UnorderedView && op == "UnorderedViewDescription")) {
             const auto array = get(o.resource,Texture).desc.layers > 1;
             memory.write(c.arg(1),std::array<Dword,5>{o.desc.format,array ? view_texture2d_array : view_texture2d,
                 o.range.first_level,o.range.first_layer,array ? o.range.layers : 0});
