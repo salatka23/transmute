@@ -51,3 +51,18 @@ set_tests_properties(win64_pe_toolchain PROPERTIES
 add_test(NAME win64_loader_linked COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/win64/loader/linked.py"
     "${WIN64_clang}" "${WIN64_lld_link}" "$<TARGET_FILE:win64_pe_tests>" "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Use the same compiler, source and optimizer flags on both sides.
+set(kernel "${PROJECT_SOURCE_DIR}/tests/win64/bench/kernel.c")
+win64_fixture(kernel SOURCE "${kernel}" FLAGS -fno-unroll-loops)
+set(native_kernel "${CMAKE_CURRENT_BINARY_DIR}/kernel-arm64.o")
+add_custom_command(OUTPUT "${native_kernel}"
+    COMMAND "${WIN64_clang}" --target=arm64-apple-macos12.0 -O2 -ffreestanding
+        -fno-stack-protector -fno-builtin -nostdinc -Wall -Werror -fno-unroll-loops
+        -c "${kernel}" -o "${native_kernel}"
+    DEPENDS "${kernel}" VERBATIM)
+add_executable(win64_bench tests/win64/bench/bench.cpp "${native_kernel}")
+target_link_libraries(win64_bench PRIVATE win64_engine win64_pe)
+add_dependencies(win64_bench win64_fixture_kernel)
+add_test(NAME win64_benchmark_checksum COMMAND win64_bench "${guest_dir}/kernel.exe" jit)
+set_tests_properties(win64_benchmark_checksum PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)

@@ -1,0 +1,328 @@
+#include "win64/jit/a64.hpp"
+#include "win64/jit/block.hpp"
+
+#include <bit>
+
+namespace transmute::win64::jit {
+namespace {
+
+bool branch(Op op) {
+    return op == Op::Jmp || op == Op::Jcc || op == Op::Call || op == Op::Ret;
+}
+
+bool accesses_memory(const Decoded& d) {
+    return d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea)
+        || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop;
+}
+
+bool defines_status(Op op) {
+    switch (op) {
+    case Op::Add: case Op::Sub: case Op::Cmp: case Op::Neg:
+    case Op::Test: case Op::And: case Op::Xor: case Op::Or: return true;
+    default: return false;
+    }
+}
+
+// Stop at any observable flags use or potential fault. Partial flag writes
+// (INC/DEC, shifts, IMUL) cannot by themselves kill the preceding status.
+bool need_flags(std::span<const Decoded> tail) {
+    for (const auto& d : tail) {
+        if (accesses_memory(d)) break;
+        if (defines_status(d.op)) return false;
+        switch (d.op) {
+        case Op::Adc: case Op::Sbb: case Op::Setcc: case Op::Cmov: case Op::Jcc: return true;
+        default: break;
+        }
+    }
+    return true;
+}
+
+// Guest register indices never identify host registers. x19 is Cpu*, x20
+// is Frame*, x21..24 retain operands across checked memory/helper calls.
+// Apple's reserved x18 and the caller's platform TLS remain untouched.
+class Emitter : public a64::Code {
+    static constexpr U cpu = 19, frame = 20, lhs = 21, rhs = 22, result = 23, aux = 24;
+    static constexpr U flags_at = offsetof(Cpu, rflags), rip_at = offsetof(Cpu, rip);
+    static constexpr U reg(U guest) { return offsetof(Cpu, gpr) + 8 * guest; }
+    std::vector<std::size_t> failures;
+    std::size_t retired{};
+
+    void helper(U offset) {
+        load(16, frame, offset);
+        call(16);
+    }
+
+    void check() {
+        load(9, frame, offsetof(Frame, failed));
+        // A fault returns the number of preceding completed instructions.
+        // Fall through on success, branch to the common epilogue otherwise.
+        emit(0xb4000069); // cbz x9, +12
+        if (retired > 65535) throw std::logic_error("oversized A64 block");
+        emit(0xd2800000 | (static_cast<U>(retired) << 5)); // movz x0, #retired
+        failures.push_back(mark());
+        emit(0x14000000);
+    }
+
+    void address(const Decoded& d, const Operand& o, U dest) {
+        const auto& a = o.mem;
+        if (a.base == no_reg) {
+            imm(dest, (a.rip_relative ? d.next : 0) + a.disp);
+        } else {
+            load(dest, cpu, reg(a.base));
+            if (a.disp) offset(dest, dest, a.disp);
+        }
+        if (a.index != no_reg) {
+            load(10, cpu, reg(a.index));
+            add(dest, dest, 10, std::countr_zero(a.scale));
+        }
+        if (a.addr32) mov(dest, dest, false);
+        if (a.gs && d.op != Op::Lea) {
+            load(10, cpu, offsetof(Cpu, gs_base));
+            add(dest, dest, 10);
+        }
+    }
+
+    // x1 contains the address. Scalar values are zero extended on load.
+    void read_memory(U dest, U bytes) {
+        mov(0, frame);
+        imm(2, bytes);
+        helper(offsetof(Frame, load));
+        check();
+        mov(dest, 0);
+    }
+    void write_memory(U value, U bytes) {
+        mov(0, frame);
+        mov(2, value);
+        imm(3, bytes);
+        helper(offsetof(Frame, store));
+        check();
+    }
+    void get(const Decoded& d, const Operand& o, U dest) {
+        switch (o.kind) {
+        case Kind::Imm: imm(dest, o.imm); break;
+        case Kind::Reg:
+            load(dest, cpu, reg(o.reg));
+            extract(dest, dest, o.width, o.high ? 8 : 0);
+            break;
+        case Kind::Mem:
+            address(d, o, 1);
+            read_memory(dest, o.width / 8);
+            break;
+        default: throw std::logic_error("unsupported JIT source");
+        }
+    }
+    void put(const Decoded& d, U value) {
+        const auto& o = d.dst;
+        if (o.kind == Kind::Mem) {
+            address(d, o, 1);
+            write_memory(value, o.width / 8);
+            return;
+        }
+        if (o.kind != Kind::Reg) throw std::logic_error("unsupported JIT destination");
+        if (o.width < 32) {
+            load(9, cpu, reg(o.reg));
+            insert(9, value, o.width, o.high ? 8 : 0);
+            store(9, cpu, reg(o.reg));
+        } else {
+            if (o.width == 32) mov(9, value, false);
+            store(o.width == 32 ? 9 : value, cpu, reg(o.reg));
+        }
+    }
+    void test(const Decoded& d) {
+        load(0, cpu, flags_at);
+        imm(1, d.cc);
+        helper(offsetof(Frame, test));
+        // AAPCS64 only defines the low byte of a bool result.
+        extract(0, 0, 1);
+    }
+    void select(U rd, U yes, U no) {
+        emit(0xf100001f); // cmp x0,#0
+        emit(0x9a801000 | (no << 16) | (yes << 5) | rd); // csel ...,ne
+    }
+    void push(U value, U bytes) {
+        load(aux, cpu, reg(Rsp));
+        offset(aux, aux, -static_cast<std::int64_t>(bytes));
+        mov(1, aux);
+        write_memory(value, bytes);
+        store(aux, cpu, reg(Rsp));
+    }
+    void pop(U dest, U bytes, U extra) {
+        load(aux, cpu, reg(Rsp));
+        mov(1, aux);
+        read_memory(dest, bytes);
+        offset(aux, aux, bytes + extra);
+        store(aux, cpu, reg(Rsp));
+    }
+    void alu(const Decoded& d, bool live) {
+        const bool three = d.aux.kind != Kind::None;
+        const auto bits = d.dst.width;
+        const bool wide = bits == 64;
+        get(d, three ? d.src : d.dst, lhs);
+        if (d.src.kind == Kind::None) imm(rhs, 1);
+        else get(d, three ? d.aux : d.src, rhs);
+        switch (d.op) {
+        case Op::Add: case Op::Inc: add(result, lhs, rhs, 0, wide); break;
+        case Op::Sub: case Op::Cmp: case Op::Dec: rr(0x4b000000, result, lhs, rhs, wide); break;
+        case Op::Adc: case Op::Sbb:
+            load(9, cpu, flags_at);
+            extract(9, 9, 1);
+            if (d.op == Op::Adc) {
+                add(result, lhs, rhs, 0, wide);
+                add(result, result, 9, 0, wide);
+            } else {
+                rr(0x4b000000, result, lhs, rhs, wide);
+                rr(0x4b000000, result, result, 9, wide);
+            }
+            break;
+        case Op::Neg:
+            mov(rhs, lhs);
+            mov(lhs, zr);
+            rr(0x4b000000, result, lhs, rhs, wide);
+            break;
+        case Op::And: case Op::Test: rr(0x0a000000, result, lhs, rhs, wide); break;
+        case Op::Or: rr(0x2a000000, result, lhs, rhs, wide); break;
+        case Op::Xor: rr(0x4a000000, result, lhs, rhs, wide); break;
+        case Op::Not: rr(0x2a200000, result, zr, lhs, wide); break;
+        case Op::Imul: rr(0x1b007c00, result, lhs, rhs, wide); break;
+        case Op::Shl: rr(0x1ac02000, result, lhs, rhs, wide); break;
+        case Op::Shr: rr(0x1ac02400, result, lhs, rhs, wide); break;
+        case Op::Sar:
+            extract(9, lhs, bits, 0, true);
+            rr(0x1ac02800, result, 9, rhs, wide);
+            break;
+        case Op::Rol: case Op::Ror:
+            if (d.op == Op::Rol) rr(0x4b000000, 9, zr, rhs, wide);
+            rr(0x1ac02c00, result, lhs, d.op == Op::Rol ? 9 : rhs, wide);
+            break;
+        default: throw std::logic_error("unsupported JIT opcode");
+        }
+        if (d.op != Op::Test && d.op != Op::Cmp) put(d, result);
+        if (live && d.op != Op::Not) {
+            load(0, cpu, flags_at);
+            imm(1, (static_cast<U>(d.op) << 8) | bits);
+            mov(2, lhs);
+            mov(3, rhs);
+            mov(4, result);
+            helper(offsetof(Frame, flags));
+            store(0, cpu, flags_at);
+        }
+    }
+
+    void instruction(const Decoded& d, bool live) {
+        if (accesses_memory(d)) {
+            imm(9, d.rip);
+            store(9, cpu, rip_at);
+        }
+        switch (d.op) {
+        case Op::Nop: break;
+        case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw:
+            get(d, d.src, result);
+            if (d.op == Op::Movsx || d.op == Op::Cbw)
+                extract(result, result, d.src.width, 0, true);
+            put(d, result);
+            break;
+        case Op::Lea:
+            address(d, d.src, result);
+            put(d, result);
+            break;
+        case Op::Setcc:
+            test(d);
+            mov(result, 0);
+            put(d, result);
+            break;
+        case Op::Cmov:
+            get(d, d.dst, lhs);
+            get(d, d.src, rhs);
+            test(d);
+            select(result, rhs, lhs);
+            put(d, result);
+            break;
+        case Op::Jcc:
+            test(d);
+            imm(lhs, d.dst.imm);
+            imm(rhs, d.next);
+            select(result, lhs, rhs);
+            store(result, cpu, rip_at);
+            break;
+        case Op::Jmp: case Op::Call:
+            get(d, d.dst, lhs);
+            if (d.op == Op::Call) {
+                imm(rhs, d.next);
+                push(rhs, 8);
+            }
+            store(lhs, cpu, rip_at);
+            break;
+        case Op::Ret:
+            pop(result, 8, d.src.imm);
+            store(result, cpu, rip_at);
+            break;
+        case Op::Push:
+            get(d, d.dst, lhs);
+            push(lhs, d.dst.width / 8);
+            break;
+        case Op::Pop:
+            pop(result, d.dst.width / 8, 0);
+            put(d, result);
+            break;
+        default: alu(d, live); break;
+        }
+    }
+
+public:
+    std::vector<U> compile(std::span<const Decoded> block) {
+        emit(0xa9bc7bfd); // stp x29,x30,[sp,#-64]!
+        emit(0x910003fd); // mov x29,sp
+        emit(0xa90153f3); // stp x19,x20,[sp,#16]
+        emit(0xa9025bf5); // stp x21,x22,[sp,#32]
+        emit(0xa90363f7); // stp x23,x24,[sp,#48]
+        mov(cpu, 0);
+        mov(frame, 1);
+        for (const auto& d : block) {
+            instruction(d, need_flags(block.subspan(retired + 1)));
+            ++retired;
+        }
+        if (!branch(block.back().op)) {
+            imm(9, block.back().next);
+            store(9, cpu, rip_at);
+        }
+        imm(0, retired);
+        for (auto at : failures) words[at] |= static_cast<U>(mark() - at);
+        emit(0xa94363f7); // ldp x23,x24,[sp,#48]
+        emit(0xa9425bf5); // ldp x21,x22,[sp,#32]
+        emit(0xa94153f3); // ldp x19,x20,[sp,#16]
+        emit(0xa8c47bfd); // ldp x29,x30,[sp],#64
+        ret();
+        return std::move(words);
+    }
+};
+
+} // namespace
+
+bool supported(const Decoded& d) {
+    if (d.lock) return false;
+    switch (d.op) {
+    case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Lea:
+    case Op::Add: case Op::Sub: case Op::Adc: case Op::Sbb: case Op::Cmp: case Op::Test:
+    case Op::And: case Op::Or: case Op::Xor: case Op::Not: case Op::Neg: case Op::Inc: case Op::Dec:
+    case Op::Shl: case Op::Shr: case Op::Sar: case Op::Push:
+    case Op::Call: case Op::Ret: case Op::Jmp: case Op::Jcc: case Op::Setcc: case Op::Cmov:
+        return true;
+    case Op::Imul: case Op::Pop: return d.dst.kind == Kind::Reg;
+    case Op::Rol: case Op::Ror: return d.dst.width >= 32;
+    default: return false;
+    }
+}
+
+bool ends_block(const Decoded& d) {
+    // Conservatively redispatch after a store. It may have just replaced
+    // the very next instruction in an RWX guest allocation.
+    return branch(d.op) || d.op == Op::Push ||
+        (d.dst.kind == Kind::Mem && d.op != Op::Cmp && d.op != Op::Test);
+}
+
+std::vector<std::uint32_t> lower(std::span<const Decoded> block) {
+    if (block.empty()) throw std::logic_error("empty translation");
+    return Emitter{}.compile(block);
+}
+
+} // namespace transmute::win64::jit

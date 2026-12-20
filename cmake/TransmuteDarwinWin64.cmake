@@ -14,6 +14,13 @@ add_library(win64_oracle src/win64/x64/decode.cpp src/win64/x64/interpret.cpp)
 target_link_libraries(win64_oracle PUBLIC win64_host)
 target_compile_options(win64_oracle PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(win64_engine src/win64/engine.cpp src/win64/abi/guest.cpp
+    src/win64/jit/block.cpp src/win64/jit/helpers.cpp)
+target_link_libraries(win64_engine PUBLIC win64_oracle)
+target_compile_options(win64_engine PRIVATE -Wall -Wextra -Wpedantic)
+add_executable(transmute-win64 src/win64/main.cpp)
+target_link_libraries(transmute-win64 PRIVATE win64_engine win64_pe)
+
 if(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     function(win64_test name file)
@@ -22,6 +29,7 @@ if(BUILD_TESTING)
         add_test(NAME win64_${name} COMMAND win64_${name})
         set_tests_properties(win64_${name} PROPERTIES TIMEOUT 30)
     endfunction()
+    win64_test(differential jit/differential.cpp win64_engine)
     win64_test(oracle_tests x64/oracle_tests.cpp win64_oracle)
     win64_test(pe_tests loader/pe_tests.cpp win64_pe)
     win64_test(fault_probe host/fault_probe.cpp win64_host)
@@ -31,4 +39,7 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/win64/host/hardened_jit.sh"
         "$<TARGET_FILE:win64_jit_probe>" "${CMAKE_CURRENT_BINARY_DIR}")
     include(cmake/Win64Fixtures.cmake)
+    add_test(NAME win64_m1_compute COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/win64/compute.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/compute.exe")
 endif()

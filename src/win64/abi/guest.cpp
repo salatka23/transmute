@@ -1,0 +1,48 @@
+#include "win64/abi/guest.hpp"
+
+#include <sstream>
+
+namespace transmute::win64 {
+
+Va GuestThread::argument(unsigned index) const {
+    if (index < argument_registers.size()) return cpu.gpr[argument_registers[index]];
+    return memory.read<Va>(cpu.gpr[Rsp] + 8ull * (index + 1));
+}
+
+void GuestThread::complete(Va result) {
+    cpu.rip = memory.read<Va>(cpu.gpr[Rsp]);
+    cpu.gpr[Rsp] += 8;
+    cpu.gpr[Rax] = result;
+}
+
+Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested) {
+    const auto saved = cpu;
+    if (arguments.size() > 64) throw std::runtime_error("too many guest arguments");
+    // Reserve four home slots even for a parameterless call. At function
+    // entry Win64 RSP+8 must be 16-byte aligned, independently of host SP.
+    const auto area = 8 * std::max<std::size_t>(4, arguments.size());
+    const auto sp = ((cpu.gpr[Rsp] - area) & ~Va{15}) - 8;
+    memory.write(sp, return_pc);
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        if (i < 4) cpu.gpr[argument_registers[i]] = arguments[i];
+        else memory.write(sp + 8 * (i + 1), arguments[i]);
+    }
+    cpu.gpr[Rsp] = sp;
+    cpu.rip = address;
+    if (nested) ++callbacks;
+    while (!exited && cpu.rip != return_pc) {
+        const auto count = engine.counters().instructions();
+        if (count >= instruction_limit) throw std::runtime_error("guest instruction limit reached");
+        if (cpu.rip >= service_base && service) {
+            ++service_count;
+            service(*this);
+        } else {
+            engine.step(cpu, instruction_limit - count);
+        }
+    }
+    const auto value = cpu.gpr[Rax];
+    if (nested && !exited) cpu = saved;
+    return value;
+}
+
+} // namespace transmute::win64
