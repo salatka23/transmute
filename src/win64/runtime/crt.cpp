@@ -9,12 +9,17 @@ namespace transmute::win64 {
 
 Va Runtime::crt_data(std::string_view name) {
     if (name != "_iob" && name != "_fmode" && name != "_commode" && name != "__initenv" &&
-        name != "__winitenv" && name != "_environ" && name != "_wenviron") return 0;
+        name != "__winitenv" && name != "_environ" && name != "_wenviron" &&
+        name != "_acmdln" && name != "_wcmdln") return 0;
     std::lock_guard lock(crt_mutex_);
     auto& data = crt_data_[std::string(name)];
     if (!data) {
         data = vm_.allocate(name == "_iob" ? 48*20 : 8,true);
         if (!data) throw std::runtime_error("CRT data allocation failed");
+        // The IAT entry names a writable pointer variable. Its initial
+        // value is the guest address of the complete command line.
+        if (name == "_acmdln") memory_.write(data,command_a_);
+        if (name == "_wcmdln") memory_.write(data,command_w_);
         if (name == "_iob") {
             for (unsigned i=0; i<3; ++i) {
                 memory_.write<unsigned>(data+48*i+24,i == 0 ? 1 : 2);

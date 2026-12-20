@@ -5,3 +5,5 @@ EXPORTS
     fflush
     memcpy
     memset
+    _acmdln DATA
+    _wcmdln DATA

@@ -122,6 +122,8 @@ string(REGEX REPLACE "#include <[^>]+>" "" smc "${smc}")
 file(GENERATE OUTPUT "${guest_dir}/jit_smc.c" CONTENT "#include \"fx_compat.h\"\n${smc}")
 win64_import_library(msvcrt)
 set(crt_lib "${guest_dir}/msvcrt.lib")
+win64_fixture(crt_cmdline LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}")
+win64_integration(m2_crt_cmdline crt_cmdline)
 win64_fixture(jit_smc SOURCE "${guest_dir}/jit_smc.c" ENTRY main LIBS "${kernel_lib}" "${crt_lib}"
     HEADERS "${api_header}" "${guest_source}/fx_compat.h")
 win64_fixture(seh LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"
