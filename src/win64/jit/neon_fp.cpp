@@ -33,8 +33,11 @@ enum Format : U {
     // and bits 5..7 hold the rounding control.
     binary16 = change_precision | round_integral,
     pack_half = 1u << 4,
-    // Outside lane comparisons the signaling-predicate bit denotes DIV.
-    division = signal_quiet_nan
+    // Outside lane comparisons and FMA the signaling bit denotes DIV.
+    division = signal_quiet_nan,
+    // These tags are disjoint by operation. FMA needs the sign of
+    // the product relative to the addend for tininess after rounding.
+    multiply = order_132, opposite_first = signal_quiet_nan, alternating = integer64
 };
 
 U descriptor(const Decoded& d) {
@@ -51,7 +54,11 @@ U descriptor(const Decoded& d) {
         tag |= fused;
         if (op < 0xa0) tag |= order_132;
         else if (op < 0xb0) tag |= order_213;
-        if ((op & 15) >= 8 && (op & 1)) tag |= scalar;
+        const unsigned form = op & 15;
+        if (form >= 8 && (form & 1)) tag |= scalar;
+        if (form < 8) tag |= alternating;
+        const bool subtract = form < 8 ? !(form & 1) : form & 2;
+        if ((form >= 12) != subtract) tag |= opposite_first;
         if (d.rex_w) tag |= binary64;
     } else if (d.simd_map == 3) {
         if (op == 0x40 || op == 0x41) tag |= dot_product;
@@ -75,13 +82,14 @@ U descriptor(const Decoded& d) {
     if (d.src.kind == Kind::Mem) tag |= memory_operand;
     if (op == 0x51) tag |= square_root;
     if (op == 0x5e) tag |= division;
+    if (op == 0x59) tag |= multiply;
     if (op == 0x2a || d.variant == 0x005b) tag |= from_integer;
     if (d.variant == 0xf3e6) tag |= from_integer | binary64;
     if (op == 0x5a) tag |= change_precision;
     if (op == 0x2c || op == 0x2d) tag |= d.mmx() ? packed_integer : to_integer;
     // The integer operand can be one 64-bit scalar or two packed
     // dwords in a single MMX register. Ignore REX.W on packed forms.
-    if (d.mmx() || (d.rex_w && (tag & scalar))) tag |= integer64;
+    if (d.mmx() || (d.rex_w && (tag & scalar) && !(tag & fused))) tag |= integer64;
     if (cmp) tag |= compare | scalar;
     if (op == 0x5d || op == 0x5f) tag |= minmax;
     if (op == 0xc2) {
@@ -197,7 +205,7 @@ void packed_convert(Code& a, const Decoded& d, U tag, U half) {
 // The dot-product temporary contains results, products, first pair sums
 // (32 bytes each) and an immediate. Nothing is visible before commit_fp.
 constexpr unsigned product_at = 32, pairs_at = 64, mask_at = 96;
-void dot(Code& a, const Decoded& d, bool wide, U half) {
+void dot_multiply(Code& a, const Decoded& d, bool wide, U half) {
     // Clear BOTH inactive operands before multiplication, so even an
     // infinity or signaling NaN in a deselected lane cannot raise IOC.
     for (U i = 0; i < (wide ? 2u : 4u); ++i) if (!(d.aux.imm & (0x10u << i))) {
@@ -205,21 +213,54 @@ void dot(Code& a, const Decoded& d, bool wide, U half) {
         a.emit(clear); // INS v0.S[i],wzr or v0.D[i],xzr
         a.emit(clear | 1);
     }
-    const auto intermediate = [&](U offset) {
-        a.mem(0x3d800000,0,31,offset + half*16,16);
+    a.emit(wide ? 0x6e61dc00 : 0x6e21dc00); // FMUL v0,v0,v1
+    a.mem(0x3d800000,0,31,product_at+half*16,16);
+}
+void dot_add(Code& a, U tag, U cpu, U frame) {
+    const bool wide = tag & binary64;
+    const auto intermediate = [&] {
         const auto skip = a.mark();
         a.emit(0xb400000f); // CBZ x15,skip (neither DAZ nor FTZ)
         denormals_are_zero(a,wide,0);
         a.fix19(skip,a.mark());
     };
-    a.emit(wide ? 0x6e61dc00 : 0x6e21dc00); // FMUL v0,v0,v1
-    intermediate(product_at);
-    a.emit(wide ? 0x6e60d400 : 0x6e20d400); // FADDP v0,v0,v0
-    if (!wide) {
-        intermediate(pairs_at);
-        a.emit(0x6e20d400); // FADDP v0.4S,v0.4S,v0.4S
+    // If ARM observed underflow, a product equal to the smallest normal
+    // can still require FTZ before FADDP. Correct just those products
+    // through the integer status helper, preserving the guest and host
+    // FP environments and the live DAZ/FTZ controls around the call.
+    a.emit(0xd53b4430); // MRS x16,FPSR
+    a.extract(9,16,1,3);
+    const auto ordinary = a.mark();
+    a.emit(0xb4000009); // CBZ x9,ordinary
+    a.emit(0xa9bd2fea); // STP x10,x11,[sp,#-48]!
+    a.emit(0xa90143ec); // STP x12,x16,[sp,#16]
+    a.store(15,31,32);
+    a.emit(0xd51b440a); // MSR FPCR,x10
+    a.emit(0xd51b442b); // MSR FPSR,x11
+    a.mov(0,frame);
+    a.mov(1,cpu);
+    a.imm(2,tag | fused); // private pre-addition phase
+    a.mov(3,16);
+    a.offset(4,31,48);
+    a.load(16,frame,offsetof(Frame,fp_status));
+    a.call(16);
+    a.load(15,31,32);
+    a.emit(0xa94143ec); // LDP x12,x16,[sp,#16]
+    a.emit(0xa8c32fea); // LDP x10,x11,[sp],#48
+    a.emit(0xd51b440c); // MSR FPCR,x12
+    a.emit(0xd51b4430); // MSR FPSR,x16
+    a.fix19(ordinary,a.mark());
+    for (U half = 0; half < (tag & ymm ? 2u : 1u); ++half) {
+        a.mem(0x3dc00000,0,31,product_at+half*16,16);
+        intermediate();
+        a.emit(wide ? 0x6e60d400 : 0x6e20d400); // FADDP v0,v0,v0
+        if (!wide) {
+            a.mem(0x3d800000,0,31,pairs_at+half*16,16);
+            intermediate();
+            a.emit(0x6e20d400); // FADDP v0.4S,v0.4S,v0.4S
+        }
+        a.mem(0x3d800000,0,31,half*16,16);
     }
-    a.mem(0x3d800000,0,31,half*16,16);
 }
 
 U fp_word(const Decoded& d, U tag) {
@@ -336,11 +377,95 @@ unsigned conversion_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result)
     return raised;
 }
 
+// Intel SDM Vol. 1 §4.9.1.5. Only inspect the exact product when
+// hardware reports an underflow. Measure it in units of the smallest
+// subnormal. The third input of an FMA is already an exact integer in
+// those units. Its addition can change the integer part and the sign,
+// but never the fractional bits used to decide tininess.
+template<class T>
+bool inexact_tiny(T x, T y, T z, bool opposite, T value, unsigned mxcsr) {
+    constexpr int fraction = sizeof(T) == 4 ? 23 : 52;
+    constexpr int bias = sizeof(T) == 4 ? 127 : 1023;
+    constexpr T sign = T{1} << (8 * sizeof(T) - 1);
+    constexpr T normal = T{1} << fraction;
+    const auto exponent = [](T v) { return int((v & ~sign) >> fraction); };
+    const auto significand = [&](T v) {
+        if (exponent(v)) return normal | (v & (normal-1));
+        return mxcsr & 64 ? T{} : v & ~sign;
+    };
+    const auto power = [&](T v) { return exponent(v) ? exponent(v)-1 : 0; };
+    const int shift = bias+fraction-1-power(x)-power(y);
+    if (shift <= 0) return false; // exact multiple of the gradual spacing
+    const auto product = __uint128_t{significand(x)} * significand(y);
+    const auto whole = shift < 128 ? product >> shift : 0;
+    const auto remainder = shift < 128 ? product-(whole << shift) : product;
+    if (!remainder) return false;
+    // At most 106 product bits are in play. A larger addend could
+    // not cancel to within one ULP of the normal boundary.
+    if (power(z) > fraction+2) return false;
+    const auto addend = __int128_t{significand(z)} << power(z);
+    const bool subtract = bool((x ^ y ^ z) & sign) != opposite;
+    const auto sum = __int128_t(whole) + (subtract ? -addend : addend);
+    // A negative integer plus a nonzero fraction f has magnitude
+    // (-integer - 1) + (1 - f).
+    const auto units = sum < 0 ? -sum-1 : sum;
+    if (units != normal-1) return units < normal;
+    const auto mode = (mxcsr >> 13) & 3;
+    const bool away = mode == (value & sign ? 1u : 2u);
+    if (mode && !away) return true;
+    if (shift > 108) return sum >= 0;
+    const auto denominator = __uint128_t{1} << shift;
+    const auto part = sum < 0 ? denominator-remainder : remainder;
+    // Immediately below the boundary the unbounded ULP is 1/2.
+    // Nearest-even crosses at 3/4, rounding away crosses above 1/2.
+    return away ? 2*part <= denominator : 4*part < 3*denominator;
+}
+
+// Distinguish an exact minimum-normal quotient from one rounded up
+// by the gradual store, even with other underflowing lanes present.
+template<class T>
+bool quotient_below_normal(T x, T y) {
+    constexpr int fraction = sizeof(T) == 4 ? 23 : 52;
+    constexpr int bias = sizeof(T) == 4 ? 127 : 1023;
+    constexpr T sign = T{1} << (8 * sizeof(T) - 1);
+    constexpr T normal = T{1} << fraction;
+    const T a = x & ~sign, b = y & ~sign;
+    const int ea = a >> fraction, eb = b >> fraction;
+    const int power = (ea ? ea : 1) - (eb ? eb : 1) + bias-1;
+    if (power > fraction) return false;
+    if (power < -fraction) return true;
+    const auto left = __uint128_t{ea ? normal | (a & (normal-1)) : a};
+    const auto right = __uint128_t{eb ? normal | (b & (normal-1)) : b};
+    return power >= 0 ? (left << power) < right : left < (right << -power);
+}
+
+// Pre-addition phase for a dot-product half. The final status pass
+// reconstructs UE from the original operands, even if an intermediate
+// was replaced by a signed zero here.
+template<class T>
+void dot_flush(Frame* f, const Cpu* cpu, unsigned tag, unsigned half, Byte* result) {
+    constexpr T sign = T{1} << (8 * sizeof(T) - 1);
+    constexpr T normal = T{1} << (sizeof(T) == 4 ? 23 : 52);
+    if ((cpu->mxcsr & 0x8800) != 0x8800) return;
+    const auto src = [&](unsigned reg) { return half ? cpu->ymm_hi[reg] : cpu->xmm[reg]; };
+    const auto lhs = src((tag >> 4) & 15);
+    const auto rhs = tag & memory_operand ? f->vector_scratch + half*16 : src((tag >> 8) & 15);
+    auto* products = result+product_at+16*half;
+    for (unsigned i = 0; i < 16; i += sizeof(T)) {
+        const auto value = bits<T>(products+i);
+        if ((value & ~sign) == normal &&
+            inexact_tiny(bits<T>(lhs+i),bits<T>(rhs+i),T{0},false,value,cpu->mxcsr)) {
+            const T zero = value & sign;
+            std::memcpy(products+i,&zero,sizeof(zero));
+        }
+    }
+}
+
 // Process integer representations only. Hardware performed all multiplies
 // and adds. Reconstruct the x86 indefinite NaN and use deterministic left
 // precedence when horizontal NaN propagation is implementation dependent.
 template<class T>
-unsigned dot_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
+unsigned dot_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result, bool underflow) {
     constexpr T sign = T{1} << (8 * sizeof(T) - 1);
     constexpr T quiet = T{1} << (sizeof(T) == 4 ? 22 : 51);
     constexpr T exponent = sign - 2*quiet;
@@ -360,8 +485,11 @@ unsigned dot_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
         T v[count]{};
         for (unsigned i = 0; i < count; ++i) if (control & (0x10u << i)) {
             const auto offset = i*sizeof(T);
-            v[i] = stage(bits<T>(lhs+offset),bits<T>(rhs+offset),
-                         bits<T>(result+product_at+base+offset));
+            const auto x = bits<T>(lhs+offset), y = bits<T>(rhs+offset);
+            const auto product = bits<T>(result+product_at+base+offset);
+            if (underflow && (product & ~sign) <= 2*quiet &&
+                inexact_tiny(x,y,T{0},false,product,cpu->mxcsr)) raised |= 16;
+            v[i] = stage(x,y,product);
         }
         if constexpr (count == 4) {
             v[0] = stage(v[0],v[1],bits<T>(result+pairs_at+base));
@@ -379,7 +507,7 @@ unsigned dot_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
 // x86 and ARM use different NaN propagation and indefinite NaN encodings.
 // Translate them without disturbing the live Darwin FP exception state.
 template<class T>
-unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
+unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result, bool underflow) {
     constexpr T sign = T{1} << (8 * sizeof(T) - 1);
     constexpr T quiet = T{1} << (sizeof(T) == 4 ? 22 : 51);
     constexpr T exponent = sign - 2*quiet;
@@ -426,7 +554,7 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
         }
         if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) {
             const bool negative_root = (tag & square_root) && (y & sign);
-            const bool zero_divisor = (tag & (division | lane_compare)) == division && !(y & ~sign);
+            const bool zero_divisor = (tag & (division | lane_compare | fused)) == division && !(y & ~sign);
             if (!nan(x) && !nan(y) && !negative_root && !zero_divisor) raised |= 2;
         }
         if (tag & compare) continue; // The generated result contains NZCV.
@@ -438,7 +566,24 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
         T value = bits<T>(result + i);
         if (nan(value)) {
             value = nan(x) ? x | quiet : nan(y) ? y | quiet : sign | exponent | quiet;
-        } else value = tiny_result(value,cpu->mxcsr,raised);
+        } else {
+            if (underflow && (value & ~sign) <= 2*quiet) {
+                if (tag & (multiply | fused)) {
+                    const T dest = bits<T>(src(tag & 15));
+                    const T left = (tag & fused) && (tag & order_132) ? dest : x;
+                    const T right = tag & order_213 ? dest : y;
+                    const T z = !(tag & fused) ? 0 : tag & order_132 ? x : tag & order_213 ? y : dest;
+                    const bool flip = bool(tag & opposite_first) !=
+                                      bool((tag & alternating) && ((i/sizeof(T)) & 1));
+                    if (inexact_tiny(left,right,z,flip,value,cpu->mxcsr)) {
+                        raised |= 16;
+                        if ((cpu->mxcsr & 0x8800) == 0x8800) value &= sign;
+                    }
+                } else if ((tag & division) && (cpu->mxcsr & 0x8800) == 0x8800 &&
+                           (value & ~sign) == 2*quiet && quotient_below_normal(x,y)) value &= sign;
+            }
+            value = tiny_result(value,cpu->mxcsr,raised);
+        }
         std::memcpy(result + i,&value,sizeof(T));
     }
     return raised;
@@ -536,7 +681,7 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
             a.fix19(skip,a.mark());
         }
         if (is_dot) {
-            dot(a,d,tag & binary64,half);
+            dot_multiply(a,d,tag & binary64,half);
             continue;
         }
         if (tag & packed_integer) {
@@ -563,6 +708,7 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         else if (narrow || d.variant == 0x665a) a.mem(0xfd000000,0,31,8 * half,8);
         else a.mem(0x3d800000,select || (tag & (scalar | fused)) ? 2 : 0,31,16 * half,16);
     }
+    if (is_dot) dot_add(a,tag,cpu,frame);
     if (tag & packed_integer) a.mov(3,15);
     else a.emit(0xd53b4423); // MRS x3,FPSR
     a.emit(0xd51b440a); // MSR FPCR,x10
@@ -596,7 +742,17 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
             std::memset(result+2*lanes,0,32-2*lanes);
         }
     } else if ((tag & dot_product) == dot_product) {
-        raised |= tag & binary64 ? dot_status<Va>(f,cpu,tag,result) : dot_status<U>(f,cpu,tag,result);
+        if (tag & fused) { // still between the multiply and add stages
+            for (unsigned half = 0; half < (tag & ymm ? 2u : 1u); ++half) {
+                if (tag & binary64) dot_flush<Va>(f,cpu,tag,half,result);
+                else dot_flush<U>(f,cpu,tag,half,result);
+            }
+            return;
+        }
+        const bool underflow = raised & 16;
+        raised &= ~16u;
+        raised |= tag & binary64 ? dot_status<Va>(f,cpu,tag,result,underflow) :
+                                   dot_status<U>(f,cpu,tag,result,underflow);
     } else if (tag & packed_integer) {
         if (tag & binary64) {
             const unsigned bytes = tag & ymm ? 16 : 8;
@@ -607,7 +763,10 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
         raised |= tag & binary64 ? conversion_status<Va,U>(f,cpu,tag,result) :
                                    conversion_status<U,Va>(f,cpu,tag,result);
     } else if (!(tag & (from_integer | to_integer | round_integral))) {
-        raised |= tag & binary64 ? normalize<Va>(f,cpu,tag,result) : normalize<U>(f,cpu,tag,result);
+        const bool underflow = raised & 16;
+        if (tag & (multiply | fused)) raised &= ~16u;
+        raised |= tag & binary64 ? normalize<Va>(f,cpu,tag,result,underflow) :
+                                   normalize<U>(f,cpu,tag,result,underflow);
     }
     // A rounded out-of-range conversion raises only invalid, even if the
     // intermediate FRINTX also raised precision.

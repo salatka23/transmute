@@ -473,6 +473,34 @@ public:
         return value;
     }
 
+    // ARM diagnoses underflow before rounding. Capture it per lane so
+    // a product that actually rounds into the normal range cannot erase
+    // a real underflow from another lane. If the gradual result is the
+    // very first normal, scale the entire FMA by 2^-emin and round once
+    // near one, where the full target precision is available.
+    template<class T> T product(T value, T x, T y, T z = 0, bool quotient = false) {
+        constexpr auto normal = std::numeric_limits<T>::min();
+        if (std::abs(value) <= normal && std::fetestexcept(FE_UNDERFLOW)) {
+            std::feclearexcept(FE_UNDERFLOW);
+            if (std::abs(value) == normal && !quotient) {
+                constexpr int scale = 1 - std::numeric_limits<T>::min_exponent;
+                int a, b;
+                const T left = std::frexp(x,&a), right = std::frexp(y,&b);
+                // A product much smaller than the trailing bit can
+                // affect directed rounding but cannot change a tie.
+                const int shift = std::max(a+b+scale,-std::numeric_limits<T>::digits-2);
+                const T scaled = std::fma(std::ldexp(left,shift),right,std::ldexp(z,scale));
+                if (std::abs(scaled) >= 1) return value;
+            }
+            // No ratio of two p-bit significands lies strictly between
+            // 1-2^-p and 1. An inexact quotient below the normal boundary
+            // therefore remains tiny even with an unbounded exponent.
+            signal(16);
+            if ((mxcsr_ & 0x8800) == 0x8800) return std::copysign(T{0},value);
+        }
+        return output(value);
+    }
+
     float narrow(double value) {
         // Intel SDM Vol. 1 §4.9.1.5. Within one binade of the normal
         // boundary, scale into [0.5,1) before rounding to 24 bits. Avoid
@@ -559,6 +587,8 @@ T calculate(FP& fp, Byte op, T x, T y, unsigned predicate) {
     // Invalid operations with no NaN source generate the negative x86
     // indefinite quiet NaN, independent of Darwin's default NaN sign.
     if (std::isnan(result)) return -std::numeric_limits<T>::quiet_NaN();
+    if (op == 0x59) return fp.product(result,x,y);
+    if (op == 0x5e) return fp.product(result,x,y,T{0},true);
     return fp.output(result);
 }
 
@@ -594,7 +624,7 @@ Vector fused(Cpu& cpu, const Decoded& d, const Vector& second, const Vector& thi
         }
         if (std::fpclassify(a) == FP_SUBNORMAL || std::fpclassify(b) == FP_SUBNORMAL ||
             std::fpclassify(c) == FP_SUBNORMAL) fp.signal(2);
-        out.put<T>(fp.output(value),i);
+        out.put<T>(fp.product(value,op >= 12 ? -a : a,b,subtract ? -c : c),i);
     }
     fp.finish(cpu,d);
     return out;

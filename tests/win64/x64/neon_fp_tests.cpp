@@ -224,6 +224,91 @@ void conversions(Pair& p) {
     check(cpu.rflags == 0x47 && cpu.mxcsr == 0x1f81, "COMISD unordered invalid");
 }
 
+// Intel SDM Vol. 1 §4.9.1.5. Let u be one gradual ULP. At a positive
+// minimum-normal boundary L, exact results of L-u/2 and L-u*2^-23
+// both store L at nearest, but only the former remains tiny at full
+// precision. Masked FTZ therefore flushes the first result and retains
+// L for the second. Check both cases in one vector.
+void products(Pair& p) {
+    constexpr unsigned u = 0x00800000, one = 0x3f800000, sign = 0x80000000;
+    const unsigned left[]{u+1,u,u+1,u,u+1,u+1,sign+u+1,sign+u};
+    const unsigned right[]{one-2,one-1,one-3,one,one-2,one-2,one-2,one-1};
+    const unsigned correct[]{u,0,0,u,u,u,sign+u,sign};
+    const Bytes multiply{0xc5,0xf4,0x59,0xc2}; // vmulps ymm0,ymm1,ymm2
+    p.install(multiply);
+    Cpu cpu;
+    std::memcpy(cpu.xmm[1],left,16);
+    std::memcpy(cpu.ymm_hi[1],left+4,16);
+    std::memcpy(cpu.xmm[2],right,16);
+    std::memcpy(cpu.ymm_hi[2],right+4,16);
+    cpu.mxcsr = 0x9f80;
+    p.compare(cpu,multiply);
+    check(!std::memcmp(cpu.xmm[0],correct,16) && !std::memcmp(cpu.ymm_hi[0],correct+4,16) &&
+          cpu.mxcsr == 0x9fb0, "VMULPS per-lane underflow or FTZ");
+    const Bytes scalar{0xf3,0x0f,0x59,0xc1};
+    p.install(scalar);
+    cpu = {};
+    put(cpu,0,u+1);
+    put(cpu,1,one-2);
+    cpu.mxcsr = 0x1780; // unmasked underflow
+    p.compare(cpu,scalar);
+    check(get<unsigned>(cpu,0) == u && cpu.mxcsr == 0x17a0,
+          "MULSS spurious unmasked underflow");
+    constexpr Va normal = 0x0010000000000000, unity = 0x3ff0000000000000;
+    const Bytes wide{0x66,0x0f,0x59,0xc1};
+    p.install(wide);
+    const Va x[]{normal+1,normal};
+    const Va y[]{unity-2,unity-1};
+    std::memcpy(cpu.xmm[0],x,16);
+    std::memcpy(cpu.xmm[1],y,16);
+    cpu.mxcsr = 0x9f80;
+    p.compare(cpu,wide);
+    const Va expected[]{normal,0};
+    check(!std::memcmp(cpu.xmm[0],expected,16) &&
+          cpu.mxcsr == 0x9fb0, "MULPD round-to-normal FTZ");
+    // Largest number below 2 times L, divided by exactly 2, yields
+    // L-u/2. Test an adjacent exact L in the other lane.
+    const Bytes division{0x66,0x0f,0x5e,0xc1};
+    p.install(division);
+    const Va numerators[]{normal * 2 - 1,normal * 2};
+    const Va denominators[]{unity+normal,unity+normal};
+    std::memcpy(cpu.xmm[0],numerators,16);
+    std::memcpy(cpu.xmm[1],denominators,16);
+    cpu.mxcsr = 0x9f80;
+    p.compare(cpu,division);
+    check(get<Va>(cpu,0) == 0 && !std::memcmp(cpu.xmm[0]+8,&normal,8) &&
+          cpu.mxcsr == 0x9fb0, "DIVPD round-to-normal FTZ");
+}
+
+// DPPS stages each multiplier at binary32 precision. The flushed
+// product must not reach the pairwise additions, whereas a product
+// rounded into the normal range must survive. Both YMM halves matter.
+void dot_boundary(Pair& p) {
+    constexpr unsigned u = 0x00800000, one = 0x3f800000;
+    const Bytes dot{0xc4,0xe3,0x75,0x40,0xc2,0x3f}; // vdpps ymm0,ymm1,ymm2,0x3f
+    const unsigned left[]{u,u+1,0x7f800001,0}, right[]{one-1,one-2,0,0};
+    const unsigned retained[]{u,u,u,u};
+    p.install(dot);
+    Cpu cpu;
+    std::memcpy(cpu.xmm[1],left,16);
+    std::memcpy(cpu.xmm[2],right,16);
+    std::memcpy(cpu.ymm_hi[1],left,16);
+    std::memcpy(cpu.ymm_hi[2],right,16);
+    cpu.mxcsr = 0x9f80;
+    p.compare(cpu,dot);
+    check(!std::memcmp(cpu.xmm[0],retained,16) && !std::memcmp(cpu.ymm_hi[0],retained,16) &&
+          cpu.mxcsr == 0x9fb0, "VDPPS rounded product FTZ before add");
+    const Bytes wide{0x66,0x0f,0x3a,0x41,0xc1,0x13}; // dppd xmm0,xmm1,0x13
+    p.install(wide);
+    constexpr Va normal = 0x0010000000000000, unity = 0x3ff0000000000000;
+    put(cpu,0,normal+1);
+    put(cpu,1,unity-2);
+    cpu.mxcsr = 0x1780;
+    p.compare(cpu,wide);
+    check(get<Va>(cpu,0) == normal && !std::memcmp(cpu.xmm[0]+8,&normal,8) &&
+          cpu.mxcsr == 0x17a0, "DPPD spurious unmasked underflow");
+}
+
 void precision(Pair& p) {
     Cpu cpu;
     const std::int32_t integers[]{INT32_MIN,INT32_MAX,-1,16777217};
@@ -1100,6 +1185,8 @@ int main(int argc, char** argv) try {
     known(pair);
     conversions(pair);
     precision(pair);
+    products(pair);
+    dot_boundary(pair);
     selection(pair);
     fused(pair);
     fused_priority(pair);

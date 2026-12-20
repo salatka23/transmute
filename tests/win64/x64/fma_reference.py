@@ -51,25 +51,30 @@ def expected(bits, form, lane, mxcsr, xyz):
         negative = product_negative if product_negative == addend_negative else mode == 1
         return negative * sign, mxcsr
 
-    # Round once at the destination precision, using a fixed minimum ULP
-    # for gradual underflow. No host floating-point operations are used.
+    # Intel SDM Vol. 1 §4.9.1.5 tests tininess *after* rounding
+    # to the target precision with an unbounded exponent. If still
+    # tiny, round the exact product/sum again to the gradual spacing.
     negative = total < 0
     away = mode == (1 if negative else 2)
     scale = abs(total).bit_length() - 1 + base
-    shift = max(scale, 1 - bias) - frac - base
-    denominator = 1 << max(shift, 0)
-    integer, rest = divmod(abs(total) << max(-shift, 0), denominator)
-    if rest:
-        mxcsr |= 32
-        if away or mode == 0 and (2 * rest > denominator or
-                                   (2 * rest == denominator and integer & 1)):
+
+    def rounded(exponent):
+        shift = exponent - frac - base
+        denominator = 1 << max(shift, 0)
+        integer, rest = divmod(abs(total) << max(-shift, 0), denominator)
+        if rest and (away or mode == 0 and (2 * rest > denominator or
+                                           (2 * rest == denominator and integer & 1))):
             integer += 1
-    if scale < 1 - bias:
-        if rest:
-            mxcsr |= 16
-        if mxcsr & 0x8000 and integer < unit:
+        return integer, bool(rest)
+
+    integer, inexact = rounded(scale)
+    if scale + int(integer == 2 * unit) < 1 - bias:
+        if mxcsr & 0x8000:
             return negative * sign, mxcsr | 48
-        return negative * sign | integer, mxcsr
+        integer, inexact = rounded(1 - bias)
+        return negative * sign | integer, mxcsr | (48 if inexact else 0)
+    if inexact:
+        mxcsr |= 32
     if integer == 2 * unit:
         integer = unit
         scale += 1
@@ -91,6 +96,25 @@ def case(rng, index):
     values = [rng.getrandbits(bits) if rng.randrange(2) else
               rng.choice(selected) | rng.choice([0, sign]) for _ in range(3)]
     order = ((0, 2, 1), (1, 0, 2), (1, 2, 0))[slot // 40]
+    # Random exponents almost never put an inexact result within
+    # one ulp of the normal/subnormal transition. Exercise both sides
+    # of the midpoint, exact ties and cancellation by the third input.
+    block = index // 120
+    if block % 5 == 0:
+        one = (127 if bits == 32 else 1023) * unit
+        boundary = ((unit + 1, one - 2, 0), (unit, one - 1, 0),
+                    (unit + 1, one - 3, 0), (unit + 1, one - 2, 1),
+                    (2 * unit + 1, one - 2, unit), (unit, unit, unit),
+                    (unit + 3, one - 5, 1), (unit - 1, one + 1, 0))
+        batch = block // 5
+        a, b, c = boundary[batch % len(boundary)]
+        if batch:
+            a |= rng.choice([0, sign])
+            c |= rng.choice([0, sign])
+        else:
+            mxcsr = 0x1f80
+        for position, raw in zip(order, (a, b, c)):
+            values[position] = raw
     answer = expected(bits, form, lane, mxcsr, [values[i] for i in order])
     return f"{slot} {lane} {mxcsr} {values[0]} {values[1]} {values[2]}\n", answer
 
