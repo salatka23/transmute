@@ -128,7 +128,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         path = path.parent_path() / name;
         if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path))) return 0;
     }
-    mod.image.emplace(PeImage::load(path));
+    mod.image.emplace(PeImage::load(main ? child_image_source(path) : path));
     if (main == mod.image->is_dll()) throw std::runtime_error("unexpected PE image type for " + name);
     mod.base = mod.image->preferred_base();
     auto free_at = [&](Va address) {

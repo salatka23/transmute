@@ -112,8 +112,7 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
     }
     if (name == "__getmainargs" || name == "__wgetmainargs") {
         const bool wide = name == "__wgetmainargs";
-        std::vector<std::u16string> args{image_name_};
-        for (const auto& arg : options_.arguments) args.push_back(utf16(arg));
+        auto args = split_command_line(c.wide(command_w_));
         const auto array = vm_.allocate(8*(args.size()+1),true);
         const auto env = vm_.allocate(8,true); // guest environment is isolated from Darwin
         if (!array || !env) return ~Va{};

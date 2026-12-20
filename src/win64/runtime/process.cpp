@@ -1,0 +1,347 @@
+#include "win64/runtime/process.hpp"
+
+#include "win64/abi/call.hpp"
+#include "win64/host/darwin/process.hpp"
+#include "win64/runtime/files.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <map>
+#include <mutex>
+
+namespace transmute::win64 {
+
+std::vector<std::u16string> split_command_line(std::u16string_view command) {
+    std::vector<std::u16string> args;
+    if (command.empty()) return args;
+    auto space = [](char16_t ch) { return ch == u' ' || ch == u'\t'; };
+    std::size_t pos = 0;
+    bool quoted = false;
+    // In argv[0], quotes group portions of the executable path and
+    // backslashes are always literal.
+    auto& program = args.emplace_back();
+    while (pos < command.size() && (quoted || !space(command[pos]))) {
+        const auto ch = command[pos++];
+        if (ch == u'"') quoted = !quoted;
+        else program.push_back(ch);
+    }
+    while (pos < command.size()) {
+        while (pos < command.size() && space(command[pos])) ++pos;
+        if (pos == command.size()) break;
+        auto& arg = args.emplace_back();
+        quoted = false;
+        while (pos < command.size() && (quoted || !space(command[pos]))) {
+            std::size_t slashes = 0;
+            while (pos < command.size() && command[pos] == u'\\') { ++pos; ++slashes; }
+            if (pos < command.size() && command[pos] == u'"') {
+                arg.append(slashes / 2, u'\\');
+                ++pos;
+                if (slashes & 1) arg.push_back(u'"');
+                else if (quoted && pos < command.size() && command[pos] == u'"') {
+                    arg.push_back(u'"');
+                    ++pos;
+                } else quoted = !quoted;
+            } else {
+                arg.append(slashes, u'\\');
+                if (pos < command.size() && (quoted || !space(command[pos]))) arg.push_back(command[pos++]);
+            }
+        }
+    }
+    return args;
+}
+
+namespace {
+
+using Dword = std::uint32_t;
+using Pipe = darwin::Pipe;
+using ChildPtr = std::shared_ptr<darwin::Child>;
+constexpr Va first_handle = 0x40000, handle_limit = 0x50000;
+constexpr Dword inherit = 1, protect_from_close = 2;
+constexpr Dword still_active = 259, wait_timeout = 258;
+constexpr std::string_view names[]{
+    "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
+    "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId",
+    "GetStartupInfoW", "GetStartupInfoA", "WaitForSingleObject", "WaitForSingleObjectEx",
+    "CloseHandle", "ReadFile", "WriteFile", "GetFileType"
+};
+
+struct Object {
+    Pipe::Ptr pipe;
+    ChildPtr child;
+    Dword flags;
+    bool thread{};
+};
+
+void check_buffer(Memory& memory, Va address, Va length, unsigned access = Write) {
+    if (!length) return;
+    if (!address || length > UINT64_MAX - address) throw FileError(998, "invalid process buffer");
+    for (Va p = address; p < address + length; p += page_size - (p & (page_size - 1)))
+        if ((memory.rights(p) & (access | Guard)) != access) throw FileError(998, "process buffer protection");
+}
+
+Dword inheritance(Memory& memory, Va attributes) {
+    if (!attributes) return 0;
+    if (memory.read<Dword>(attributes) < 24) throw FileError(87, "invalid SECURITY_ATTRIBUTES");
+    if (memory.read<Va>(attributes + 8)) throw FileError(50, "custom security descriptors unsupported");
+    return memory.read<Dword>(attributes + 16) ? inherit : 0;
+}
+
+void check_image(File& file) {
+    // Reject non-AMD64 launch requests before creating another process.
+    // The child's normal PE loader validates the full image and dependencies.
+    std::array<unsigned char, 64> dos{};
+    if (file.read_at(dos.data(), dos.size(), 0) != dos.size() || dos[0] != 'M' || dos[1] != 'Z')
+        throw FileError(193, "invalid DOS header");
+    Dword offset{};
+    std::memcpy(&offset, dos.data() + 60, sizeof(offset));
+    std::array<unsigned char, 26> pe{};
+    if (file.read_at(pe.data(), pe.size(), offset) != pe.size() || std::memcmp(pe.data(), "PE\0\0", 4))
+        throw FileError(193, "invalid PE signature");
+    if (pe[4] != 0x64 || pe[5] != 0x86) throw FileError(216, "expected AMD64 executable");
+    if (pe[24] != 0x0b || pe[25] != 0x02 || !(pe[22] & 2) || (pe[23] & 0x20))
+        throw FileError(193, "expected PE32+ executable");
+}
+
+Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe) {
+    auto& m = call.memory;
+    auto arg = [&](unsigned i) { return call.arg(i); };
+    const auto buffer = arg(1);
+    const auto bytes = static_cast<Dword>(arg(2));
+    std::array<std::byte, 65536> chunk;
+    if (name == "PeekNamedPipe") {
+        const auto size = std::min<std::size_t>(bytes, chunk.size());
+        check_buffer(m, buffer, size);
+        const auto [copied, total] = pipe->peek(chunk.data(), size);
+        if (copied) m.write(buffer, chunk.data(), copied);
+        if (arg(3)) m.write(arg(3), Dword(copied));
+        if (arg(4)) m.write(arg(4), Dword(total));
+        if (arg(5)) m.write(arg(5), 0u);
+        return 1;
+    }
+    if (arg(4)) throw FileError(50, "overlapped anonymous pipes unsupported");
+    if (!arg(3)) throw FileError(87, "missing pipe byte count");
+    m.write(arg(3), 0u);
+    const bool reading = name == "ReadFile";
+    if (reading != pipe->readable()) throw FileError(5, "wrong pipe direction");
+    check_buffer(m, buffer, bytes, reading ? Write : Read);
+    if (reading) {
+        const auto n = pipe->read(chunk.data(), std::min<std::size_t>(bytes, chunk.size()));
+        m.write(buffer, chunk.data(), n);
+        m.write(arg(3), Dword(n));
+    } else {
+        for (Dword done = 0; done < bytes;) {
+            const auto part = std::min<std::size_t>(bytes - done, chunk.size());
+            m.read(buffer + done, chunk.data(), part);
+            pipe->write(chunk.data(), part);
+            done += Dword(part);
+            m.write(arg(3), done);
+        }
+    }
+    return 1;
+}
+
+} // namespace
+
+struct ProcessApi::Impl {
+    Files& files;
+    std::filesystem::path prefix;
+    Mode mode;
+    Va limit;
+    std::mutex mutex;
+    std::map<Va, Object> handles;
+    Va next{first_handle};
+    Pipe::Ptr input = Pipe::inherited_stdin();
+
+    Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit)
+        : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit) {}
+
+    Va add(Object object) {
+        if (handles.size() >= handle_limit - first_handle) throw FileError(4, "process handle table full");
+        for (;;) {
+            auto token = next++;
+            if (next == handle_limit) next = first_handle;
+            if (handles.try_emplace(token, std::move(object)).second) return token;
+        }
+    }
+
+    Object& get(Va token) {
+        auto it = handles.find(token);
+        if (it == handles.end()) throw FileError(6, "invalid process handle");
+        return it->second;
+    }
+
+    Va create_pipe(Call& call) {
+        auto& m = call.memory;
+        const auto reader = call.arg(0), writer = call.arg(1);
+        check_buffer(m, reader, sizeof(Va));
+        check_buffer(m, writer, sizeof(Va));
+        auto flags = inheritance(m, call.arg(2));
+        auto pair = Pipe::create();
+        auto a = add({pair[0], {}, flags});
+        Va b{};
+        try {
+            b = add({pair[1], {}, flags});
+            m.write(reader, a);
+            m.write(writer, b);
+        } catch (...) {
+            handles.erase(a);
+            handles.erase(b);
+            throw;
+        }
+        return 1;
+    }
+
+    Va launch(Call& call, bool wide) {
+        auto& m = call.memory;
+        auto arg = [&](unsigned i) { return call.arg(i); };
+        auto text = [&](unsigned i) {
+            if (!arg(i)) return std::u16string{};
+            return wide ? call.wide(arg(i)) : utf16(call.narrow(arg(i)));
+        };
+        auto application = text(0), command = text(1);
+        if (application.empty()) {
+            auto args = split_command_line(command);
+            if (args.empty() || args.front().empty()) throw FileError(87, "empty child command");
+            application = std::move(args.front());
+            auto last = application.substr(application.find_last_of(u"\\/") + 1);
+            if (last.find(u'.') == last.npos) application += u".exe";
+        }
+        if (command.empty()) command = u"\"" + application + u"\"";
+        if (command.size() >= 32767) throw FileError(206, "child command too long");
+        // No custom environment, execution suspension or external console.
+        if (arg(6) || (Dword(arg(5)) & ~(0x08000000u | 0x400u)))
+            throw FileError(50, "unsupported child creation flags");
+        auto process_flags = inheritance(m, arg(2)), thread_flags = inheritance(m, arg(3));
+        const auto startup = arg(8), info = arg(9);
+        check_buffer(m, info, 24);
+        if (!startup || m.read<Dword>(startup) < 104) throw FileError(87, "invalid STARTUPINFO");
+        auto cwd = arg(7) ? files.absolute(text(7)) : files.current_directory();
+        if (!(files.info(cwd).attributes & 0x10)) throw FileError(267, "invalid child working directory");
+
+        auto image = files.open(application, 0x80000000u, 1, 3);
+        check_image(*image);
+        std::array<darwin::Redirect, 3> streams{};
+        const bool redirected = m.read<Dword>(startup + 60) & 0x100;
+        for (unsigned index = 0; index < streams.size(); ++index) {
+            if (!redirected) {
+                if (index != 0 || input) streams[index].standard = static_cast<int>(index);
+                continue;
+            }
+            const auto token = m.read<Va>(startup + 80 + 8 * index);
+            if (!token || token == UINT64_MAX) continue; // a null standard handle becomes /dev/null
+            if (token >= 0x100 && token <= 0x102) {
+                if ((token == 0x100) != (index == 0)) throw FileError(6, "invalid standard stream direction");
+                if (index != 0 || input) streams[index].standard = static_cast<int>(token - 0x100);
+                continue;
+            }
+            const auto& object = get(token);
+            if (!arg(4) || !(object.flags & inherit) || !object.pipe || object.pipe->readable() != (index == 0))
+                throw FileError(6, "invalid inherited pipe");
+            streams[index].pipe = object.pipe;
+        }
+        if (handles.size() > handle_limit - first_handle - 2) throw FileError(4, "process handle table full");
+        auto child = darwin::Child::spawn(*image,
+            {"--prefix", prefix.string(), "--engine", mode == Mode::Jit ? "jit" : "interp",
+             "--limit", std::to_string(limit), "--command-line", utf8(command), "--cwd", utf8(cwd)}, streams);
+        auto process = add({{}, child, process_flags});
+        Va thread{};
+        try {
+            thread = add({{}, child, thread_flags, true});
+            std::array<Va, 3> out{process, thread, (Va{1} << 32) | child->id()};
+            m.write(info, out);
+        } catch (...) {
+            handles.erase(process);
+            handles.erase(thread);
+            throw;
+        }
+        return 1;
+    }
+
+    std::optional<Va> invoke(std::string_view name, Call& call) {
+        std::unique_lock lock(mutex);
+        if (name == "CreatePipe") return create_pipe(call);
+        if (name == "CreateProcessW" || name == "CreateProcessA") return launch(call, name.ends_with('W'));
+        const auto handle = call.arg(0);
+        if (name == "GetStartupInfoA" || name == "GetStartupInfoW") {
+            std::array<Dword, 26> startup{};
+            startup[0] = 104;
+            startup[15] = 0x100;
+            for (Dword i = 0; i < 3; ++i) startup[20 + i * 2] = 0x100 + i;
+            call.memory.write(handle, startup);
+            return 0;
+        }
+        if (name == "GetFileType" && handle >= 0x100 && handle <= 0x102)
+            return Pipe::standard_type(static_cast<unsigned>(handle - 0x100));
+        if (name == "ReadFile" && handle == 0x100 && input) {
+            lock.unlock();
+            return transfer(name, call, input);
+        }
+        if (name == "GetExitCodeProcess" && handle == UINT64_MAX) {
+            call.memory.write(call.arg(1), still_active);
+            return 1;
+        }
+        if (handle < first_handle || handle >= handle_limit) return std::nullopt;
+        auto& object = get(handle);
+        if (name == "GetHandleInformation") {
+            call.memory.write(call.arg(1), object.flags);
+            return 1;
+        }
+        if (name == "SetHandleInformation") {
+            const auto mask = Dword(call.arg(1));
+            if (mask & ~(inherit | protect_from_close)) throw FileError(87, "invalid handle flags");
+            object.flags = (object.flags & ~mask) | (Dword(call.arg(2)) & mask);
+            return 1;
+        }
+        if (name == "CloseHandle") {
+            if (object.flags & protect_from_close) throw FileError(6, "protected handle");
+            handles.erase(handle);
+            return 1;
+        }
+        if (name == "GetFileType") {
+            if (!object.pipe) throw FileError(6, "not a pipe");
+            return 3;
+        }
+        if (name == "ReadFile" || name == "WriteFile" || name == "PeekNamedPipe") {
+            auto pipe = object.pipe;
+            if (!pipe) throw FileError(6, "not a pipe");
+            lock.unlock(); // the peer may need this same table to send data or close
+            return transfer(name, call, pipe);
+        }
+        auto child = object.child;
+        if (!child) throw FileError(6, "not a process");
+        if (name.starts_with("WaitForSingleObject")) {
+            lock.unlock();
+            return child->wait(Dword(call.arg(1))) ? 0u : wait_timeout;
+        }
+        if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId"))
+            throw FileError(6, "wrong process handle kind");
+        if (name == "GetProcessId" || name == "GetThreadId") return object.thread ? 1u : child->id();
+        call.memory.write(call.arg(1), child->exit_code().value_or(still_active));
+        return 1;
+    }
+};
+
+ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va limit)
+    : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit)) {}
+ProcessApi::~ProcessApi() = default;
+
+bool ProcessApi::supports(std::string_view name) {
+    return std::ranges::find(names, name) != std::end(names);
+}
+
+std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
+    if (!supports(name)) return std::nullopt;
+    try {
+        return impl_->invoke(name, call);
+    } catch (const FileError& error) {
+        call.error(error.code);
+    } catch (const MemoryFault&) {
+        call.error(998);
+    } catch (const std::bad_alloc&) {
+        call.error(8);
+    }
+    return name.starts_with("WaitForSingleObject") ? UINT32_MAX : 0;
+}
+
+} // namespace transmute::win64

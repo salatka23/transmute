@@ -1,0 +1,284 @@
+#include "win64/host/darwin/process.hpp"
+
+#include "win64/runtime/files.hpp"
+#include "win64/runtime/process.hpp"
+
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <sys/ioctl.h>
+#include <sys/param.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+
+namespace transmute::win64 {
+namespace {
+
+constexpr int status_fd = 3, image_fd = 4;
+constexpr std::uint32_t status_magic = 0x31584554; // TEX1
+using Status = std::array<std::uint32_t, 2>;
+
+bool runner_child() {
+    const char* marker = std::getenv("TRANSMUTE_WIN64_CHILD");
+    return marker && !std::strcmp(marker, "1");
+}
+
+[[noreturn]] void fail(const char* operation, int err = errno) {
+    unsigned code = 31;
+    if (err == EPIPE) code = 109;
+    else if (err == EACCES || err == EPERM) code = 5;
+    else if (err == ENOENT) code = 2;
+    else if (err == EBADF) code = 6;
+    else if (err == EMFILE || err == ENFILE) code = 4;
+    else if (err == EAGAIN || err == ENOMEM) code = 8;
+    else if (err == E2BIG || err == ENAMETOOLONG) code = 206;
+    else if (err == EINVAL) code = 87;
+    throw FileError(code, operation);
+}
+
+struct Fd {
+    int value;
+    explicit Fd(int fd) : value(fd) {}
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    Fd(Fd&& other) noexcept : value(other.release()) {}
+    ~Fd() { if (value >= 0) close(value); }
+    int release() { return std::exchange(value, -1); }
+};
+
+std::array<Fd, 2> new_pipe() {
+    int fds[2];
+    if (pipe(fds)) fail("pipe");
+    std::array<Fd, 2> pair{Fd(fds[0]), Fd(fds[1])};
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(fds[1], F_SETNOSIGPIPE, 1) < 0) fail("configure pipe");
+    return pair;
+}
+
+ssize_t read_retry(int fd, void* data, std::size_t bytes) {
+    ssize_t n;
+    do { n = ::read(fd, data, bytes); } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+std::size_t available(int fd) {
+    int n{};
+    if (ioctl(fd, FIONREAD, &n)) fail("pipe bytes available");
+    return static_cast<std::size_t>(std::max(n, 0));
+}
+
+Fd duplicate(int fd) {
+    // All spawn action sources are above the five target descriptor slots.
+    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, image_fd + 1));
+    if (copy.value < 0) fail("duplicate descriptor");
+    return copy;
+}
+
+struct SpawnActions {
+    posix_spawn_file_actions_t actions{};
+    posix_spawnattr_t attributes{};
+    SpawnActions() {
+        if (auto err = posix_spawn_file_actions_init(&actions)) fail("spawn file actions", err);
+        if (auto err = posix_spawnattr_init(&attributes)) {
+            posix_spawn_file_actions_destroy(&actions);
+            fail("spawn attributes", err);
+        }
+    }
+    ~SpawnActions() {
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attributes);
+    }
+    void redirect(int source, int target) {
+        const auto err = source < 0
+            ? posix_spawn_file_actions_addopen(&actions, target, "/dev/null", target ? O_WRONLY : O_RDONLY, 0)
+            : posix_spawn_file_actions_adddup2(&actions, source, target);
+        if (err) fail("redirect stream", err);
+    }
+};
+
+} // namespace
+
+std::filesystem::path child_image_source(const std::filesystem::path& fallback) {
+    if (!runner_child()) return fallback;
+    struct stat status{};
+    if (fstat(image_fd, &status) || !S_ISREG(status.st_mode))
+        throw std::runtime_error("missing child image descriptor");
+    return "/dev/fd/4";
+}
+
+void report_child_exit(std::uint32_t code) noexcept {
+    if (!runner_child()) return;
+    struct stat st{};
+    if (fstat(status_fd, &st) || !S_ISFIFO(st.st_mode)) return;
+    const Status status{status_magic, code};
+    // One pipe-atomic write. Host exit status alone is only eight bits.
+    while (::write(status_fd, status.data(), sizeof(status)) < 0 && errno == EINTR) {}
+    close(status_fd);
+}
+
+namespace darwin {
+
+std::array<Pipe::Ptr, 2> Pipe::create() {
+    auto fds = new_pipe();
+    return {Ptr(new Pipe(fds[0].release(), true)), Ptr(new Pipe(fds[1].release(), false))};
+}
+
+unsigned Pipe::standard_type(unsigned index) {
+    if (index >= 3) return 0;
+    struct stat st{};
+    if (fstat(static_cast<int>(index), &st)) return 0;
+    if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 3;
+    if (S_ISCHR(st.st_mode)) return 2;
+    return S_ISREG(st.st_mode) ? 1 : 0;
+}
+
+Pipe::Ptr Pipe::inherited_stdin() {
+    if (!runner_child() || standard_type(0) != 3) return {};
+    return Ptr(new Pipe(duplicate(STDIN_FILENO).release(), true));
+}
+
+Pipe::~Pipe() { close(fd_); }
+
+std::size_t Pipe::read(void* data, std::size_t size) {
+    if (!readable_) throw FileError(5, "not a pipe reader");
+    if (!size) return 0;
+    std::lock_guard lock(mutex_);
+    auto* out = static_cast<std::byte*>(data);
+    const auto buffered = std::min(pending_.size(), size);
+    if (buffered) {
+        std::memcpy(out, pending_.data(), buffered);
+        pending_.erase(pending_.begin(), pending_.begin() + buffered);
+        size = std::min(size - buffered, available(fd_));
+        if (!size) return buffered;
+    }
+    auto n = read_retry(fd_, out + buffered, size);
+    if (n < 0) fail("read pipe");
+    if (!n && !buffered) throw FileError(109, "pipe closed");
+    return buffered + static_cast<std::size_t>(n);
+}
+
+void Pipe::write(const void* data, std::size_t size) {
+    if (readable_) throw FileError(5, "not a pipe writer");
+    std::lock_guard lock(mutex_);
+    auto* bytes = static_cast<const std::byte*>(data);
+    for (std::size_t pos = 0; pos < size;) {
+        auto n = ::write(fd_, bytes + pos, size - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) fail("write pipe");
+        if (!n) throw FileError(109, "pipe closed");
+        pos += static_cast<std::size_t>(n);
+    }
+}
+
+std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {
+    if (!readable_) throw FileError(5, "not a pipe reader");
+    std::lock_guard lock(mutex_);
+    const auto total = pending_.size() + available(fd_);
+    auto n = std::min(size, total);
+    if (n > pending_.size()) {
+        auto previous = pending_.size();
+        pending_.resize(n);
+        auto got = read_retry(fd_, pending_.data() + previous, n - previous);
+        if (got < 0) {
+            pending_.resize(previous);
+            fail("peek pipe");
+        }
+        n = previous + static_cast<std::size_t>(got);
+        pending_.resize(n);
+    }
+    if (n) std::memcpy(data, pending_.data(), n);
+    return {n, total};
+}
+
+std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> arguments,
+                                    const std::array<Redirect, 3>& redirects) {
+    std::uint32_t length{};
+    _NSGetExecutablePath(nullptr, &length);
+    std::vector<char> host(length);
+    if (_NSGetExecutablePath(host.data(), &length)) throw FileError(2, "cannot locate native runner");
+    auto executable = duplicate(image.descriptor());
+    std::array<char, MAXPATHLEN> path{};
+    if (fcntl(executable.value, F_GETPATH, path.data())) fail("child image path");
+
+    // Spawn only this executable. No shell, PATH search, arbitrary dylib
+    // environment or unrelated open descriptors are inherited.
+    std::vector<char*> argv{host.data()};
+    for (auto& arg : arguments) argv.push_back(arg.data());
+    argv.push_back(path.data());
+    argv.push_back(nullptr);
+    char marker[] = "TRANSMUTE_WIN64_CHILD=1";
+    char* env[]{marker, nullptr};
+    auto status = new_pipe();
+    auto report = duplicate(status[1].value);
+    SpawnActions launch;
+    if (auto err = posix_spawnattr_setflags(&launch.attributes, POSIX_SPAWN_CLOEXEC_DEFAULT))
+        fail("close unrelated descriptors", err);
+    std::vector<Fd> sources;
+    for (int i = 0; i < 3; ++i) {
+        const auto& redirect = redirects[i];
+        const int from = redirect.pipe ? redirect.pipe->fd_ : redirect.standard;
+        if (from < 0) launch.redirect(-1, i);
+        else launch.redirect(sources.emplace_back(duplicate(from)).value, i);
+    }
+    launch.redirect(report.value, status_fd);
+    launch.redirect(executable.value, image_fd);
+
+    struct Pending {
+        std::shared_ptr<Child> child;
+        Fd status;
+        pid_t pid{};
+    };
+    auto child = std::make_shared<Child>();
+    auto pending = std::make_unique<Pending>(Pending{child, std::move(status[0])});
+    if (auto err = posix_spawn(&pending->pid, host.data(), &launch.actions, &launch.attributes, argv.data(), env))
+        fail("spawn native runner", err);
+    child->id_ = static_cast<std::uint32_t>(pending->pid);
+
+    // Independent reaping avoids zombies even when the guest immediately
+    // closes both handles. No reference into guest memory survives here.
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), pending.release(), [](void* context) {
+        std::unique_ptr<Pending> job(static_cast<Pending*>(context));
+        int state{};
+        pid_t waited;
+        do { waited = waitpid(job->pid, &state, 0); } while (waited < 0 && errno == EINTR);
+        std::uint32_t exit_code = 0xc0000001u;
+        if (waited == job->pid && WIFEXITED(state)) {
+            Status result{};
+            auto n = read_retry(job->status.value, result.data(), sizeof(result));
+            exit_code = n == sizeof(result) && result[0] == status_magic
+                        ? result[1] : static_cast<std::uint32_t>(WEXITSTATUS(state));
+        }
+        {
+            std::lock_guard lock(job->child->mutex_);
+            job->child->code_ = exit_code;
+        }
+        job->child->changed_.notify_all();
+    });
+    return child;
+}
+
+bool Child::wait(std::uint32_t milliseconds) {
+    std::unique_lock lock(mutex_);
+    const auto finished = [&] { return code_.has_value(); };
+    if (milliseconds == UINT32_MAX) {
+        changed_.wait(lock, finished);
+        return true;
+    }
+    return changed_.wait_for(lock, std::chrono::milliseconds(milliseconds), finished);
+}
+
+std::optional<std::uint32_t> Child::exit_code() {
+    std::lock_guard lock(mutex_);
+    return code_;
+}
+
+} // namespace darwin
+} // namespace transmute::win64

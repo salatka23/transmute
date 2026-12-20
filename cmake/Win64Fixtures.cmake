@@ -119,3 +119,14 @@ add_test(NAME win64_m3_hardened_smc COMMAND sh
 set_tests_properties(win64_m3_hardened_smc PROPERTIES
     PASS_REGULAR_EXPRESSION "\"jit_instructions\":[1-9][0-9]+,\"interpreted\":0,\"fallback\":0.*\"invalidations\":2[0-9][0-9][0-9]"
     TIMEOUT 30)
+
+foreach(program child launcher)
+    win64_fixture(${program} SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/runtime/${program}.c"
+        LIBS "${kernel_lib}" HEADERS "${api_header}"
+        FLAGS -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
+endforeach()
+add_test(NAME win64_m4_processes COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/win64/runtime/processes.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/launcher.exe" "${guest_dir}/child.exe"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m4_processes PROPERTIES TIMEOUT 50)

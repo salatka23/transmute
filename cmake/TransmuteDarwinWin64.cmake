@@ -30,6 +30,7 @@ target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFo
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
+    src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp
     src/win64/runtime/crt.cpp src/win64/runtime/exceptions.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_vm win64_files win64_seh)
@@ -46,6 +47,7 @@ if(BUILD_TESTING)
         set_tests_properties(win64_${name} PROPERTIES TIMEOUT 30)
     endfunction()
     win64_test(seh_tests abi/seh_tests.cpp win64_seh)
+    win64_test(process_tests runtime/process_tests.cpp win64_runtime)
     win64_test(threads_tests runtime/threads_tests.cpp win64_runtime)
     win64_test(registry_tests runtime/registry_tests.cpp win64_files)
     win64_test(vm_tests runtime/vm_tests.cpp win64_vm)
@@ -53,6 +55,7 @@ if(BUILD_TESTING)
     win64_test(files_tests runtime/files_tests.cpp win64_files)
     win64_test(loops jit/loops.cpp win64_engine)
     win64_test(differential jit/differential.cpp win64_engine)
+    win64_test(atomic_jit_tests x64/atomic_jit_tests.cpp win64_engine)
     win64_test(integer_jit_tests x64/integer_jit_tests.cpp win64_engine)
     win64_test(neon_fp_tests x64/neon_fp_tests.cpp win64_engine)
     win64_test(neon_tests x64/neon_tests.cpp win64_engine)

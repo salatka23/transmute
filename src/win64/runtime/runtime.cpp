@@ -131,7 +131,7 @@ bool Runtime::supports(std::string_view name) {
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        ThreadApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
+        ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
@@ -241,6 +241,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = exception_api(name,call,t);
     if (!result) result = crt_api(name,call,t);
     if (!result) result = tls_api(name,call,t);
+    if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,call);
     if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,call);
     if (!result && Registry::supports(name)) result = registry_.dispatch(name,call);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);

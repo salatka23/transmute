@@ -40,3 +40,10 @@ EXPORTS
     RaiseException
     AddVectoredExceptionHandler
     RemoveVectoredExceptionHandler
+    CreatePipe
+    SetHandleInformation
+    CreateProcessW
+    GetExitCodeProcess
+    GetCommandLineW
+    GetCurrentDirectoryW
+    GetFileType

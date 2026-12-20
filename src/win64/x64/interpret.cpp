@@ -1,3 +1,4 @@
+#include "win64/x64/features.hpp"
 #include "win64/x64/simd.hpp"
 
 #include <array>
@@ -320,19 +321,13 @@ Word string_step(Cpu& cpu, Memory& memory, const Decoded& d) {
 void cpuid(Cpu& cpu) {
     const auto leaf = static_cast<std::uint32_t>(cpu.gpr[Rax]);
     cpu.gpr[Rax] = cpu.gpr[Rbx] = cpu.gpr[Rcx] = cpu.gpr[Rdx] = 0;
-    switch (leaf) {
-    case 0:
-        cpu.gpr[Rax] = 1;
-        cpu.gpr[Rbx] = 0x756e6547;
-        cpu.gpr[Rdx] = 0x49656e69;
-        cpu.gpr[Rcx] = 0x6c65746e;
-        break;
-    case 1:
-        cpu.gpr[Rax] = 0x600;
-        cpu.gpr[Rdx] = (1 << 4) | (1 << 15); // TSC, CMOV
-        break;
-    case 0x80000000: cpu.gpr[Rax] = 0x80000001; break;
-    case 0x80000001: cpu.gpr[Rdx] = (1 << 29); break;
+    for (const auto& entry : feature_leaves) {
+        if (entry.selector != leaf) continue;
+        cpu.gpr[Rax] = entry.values[0];
+        cpu.gpr[Rbx] = entry.values[1];
+        cpu.gpr[Rcx] = entry.values[2];
+        cpu.gpr[Rdx] = entry.values[3];
+        return;
     }
 }
 

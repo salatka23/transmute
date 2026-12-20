@@ -154,13 +154,131 @@ class Emitter : public IntegerCode {
         offset(aux, aux, bytes + extra);
         store(aux, cpu, reg(Rsp));
     }
+    void update_flags(Op op, U bits, U left, U right, U value) {
+        load(0,cpu,flags_at);
+        imm(1,(static_cast<U>(op) << 8) | bits);
+        mov(2,left);
+        mov(3,right);
+        mov(4,value);
+        helper(offsetof(Frame,flags));
+        store(0,cpu,flags_at);
+    }
+    void atomic_access(const Decoded& d) {
+        // x1 contains the resolved guest VA. rhs is the update operand.
+        mov(0,frame);
+        imm(2,(static_cast<U>(d.op) << 8) | d.dst.width);
+        mov(3,rhs);
+        if (d.op == Op::Cmpxchg) {
+            load(4,cpu,reg(Rax));
+            extract(4,4,d.dst.width);
+        } else mov(4,zr);
+        if (d.op == Op::Adc || d.op == Op::Sbb) {
+            load(5,cpu,flags_at);
+            extract(5,5,1);
+        } else mov(5,zr);
+        helper(offsetof(Frame,atomic));
+        check();
+        mov(lhs,0);
+    }
+    void exchange(const Decoded& d) {
+        const auto bits = d.dst.width;
+        const bool memory = d.dst.kind == Kind::Mem;
+        const bool atomic = d.lock || (memory && d.op == Op::Xchg);
+        get(d,d.src,rhs);
+        if (atomic) {
+            address(d,d.dst,1);
+            atomic_access(d);
+        } else get(d,d.dst,lhs);
+        if (d.op == Op::Cmpxchg) {
+            load(aux,cpu,reg(Rax));
+            extract(aux,aux,bits);
+            rr(0x4b000000,result,aux,lhs);
+            if (memory && !atomic) {
+                // Even a failed CMPXCHG must issue a write to memory.
+                emit(0xf10002ff); // CMP x23,#0
+                emit(0x9a800000 | (lhs << 16) | (rhs << 5) | 11); // CSEL x11,rhs,lhs,EQ
+                put(d,11);
+            }
+            const auto success = mark();
+            emit(0xb4000000 | result); // CBZ
+            write_part(Rax,bits,lhs);
+            if (memory) fix19(success,mark());
+            else {
+                const auto done = mark();
+                emit(0x14000000);
+                fix19(success,mark());
+                put(d,rhs);
+                words[done] |= static_cast<U>(mark() - done);
+            }
+            update_flags(Op::Cmp,bits,aux,lhs,result);
+            return;
+        }
+        auto source = d;
+        source.dst = d.src;
+        if (d.op == Op::Xadd) add(result,lhs,rhs);
+        else mov(result,rhs);
+        // Commit a potentially faulting memory destination before modifying
+        // the register. For XADD r,r the destination wins on aliasing.
+        if (memory && !atomic) put(d,result);
+        put(source,lhs);
+        if (!memory) put(d,result);
+        if (d.op == Op::Xadd) update_flags(Op::Add,bits,lhs,rhs,result);
+    }
+    void bit_operation(const Decoded& d) {
+        const auto bits = d.dst.width;
+        const U shift = std::countr_zero(bits);
+        const bool memory = d.dst.kind == Kind::Mem;
+        get(d,d.src,rhs);
+        if (memory) {
+            auto m = d.dst;
+            m.mem.gs = false;
+            address(d,m,aux);
+            if (d.src.kind == Kind::Reg) {
+                // A register can index a signed bit string, while an imm8
+                // only selects a bit within the addressed word.
+                extract(9,rhs,bits-shift,shift,true);
+                add(aux,aux,9,shift-3,!m.mem.addr32);
+            }
+            if (d.dst.mem.gs) {
+                load(9,cpu,offsetof(Cpu,gs_base));
+                add(aux,aux,9);
+            }
+        }
+        extract(rhs,rhs,shift);
+        imm(9,1);
+        rr(0x1ac02000,rhs,9,rhs); // LSLV mask
+        if (memory) {
+            mov(1,aux);
+            if (d.lock) atomic_access(d);
+            else read_memory(lhs,bits / 8);
+        } else get(d,d.dst,lhs);
+        if (!d.lock && d.op != Op::Bt) {
+            if (d.op == Op::Bts) rr(0x2a000000,result,lhs,rhs);
+            if (d.op == Op::Btr) rr(0x0a200000,result,lhs,rhs);
+            if (d.op == Op::Btc) rr(0x4a000000,result,lhs,rhs);
+            if (memory) {
+                mov(1,aux);
+                write_memory(result,bits / 8);
+            } else put(d,result);
+        }
+        rr(0x6a000000,zr,lhs,rhs); // TST old,mask
+        emit(0x9a9f07e9); // CSET x9,NE
+        load(10,cpu,flags_at);
+        insert(10,9,1,0);
+        store(10,cpu,flags_at);
+    }
+
     void alu(const Decoded& d, bool live) {
         const bool three = d.aux.kind != Kind::None;
         const auto bits = d.dst.width;
         const bool wide = bits == 64;
-        get(d, three ? d.src : d.dst, lhs);
+        if (!d.lock) get(d, three ? d.src : d.dst, lhs);
         if (d.src.kind == Kind::None) imm(rhs, 1);
         else get(d, three ? d.aux : d.src, rhs);
+        if (d.lock) {
+            address(d,d.dst,1);
+            atomic_access(d);
+        }
         switch (d.op) {
         case Op::Add: case Op::Inc: add(result, lhs, rhs, 0, wide); break;
         case Op::Sub: case Op::Cmp: case Op::Dec: rr(0x4b000000, result, lhs, rhs, wide); break;
@@ -197,16 +315,8 @@ class Emitter : public IntegerCode {
             break;
         default: throw std::logic_error("unsupported JIT opcode");
         }
-        if (d.op != Op::Test && d.op != Op::Cmp) put(d, result);
-        if (live && d.op != Op::Not) {
-            load(0, cpu, flags_at);
-            imm(1, (static_cast<U>(d.op) << 8) | bits);
-            mov(2, lhs);
-            mov(3, rhs);
-            mov(4, result);
-            helper(offsetof(Frame, flags));
-            store(0, cpu, flags_at);
-        }
+        if (!d.lock && d.op != Op::Test && d.op != Op::Cmp) put(d, result);
+        if (live && d.op != Op::Not) update_flags(d.op,bits,lhs,rhs,result);
     }
 
     // One restartable REP iteration is one engine step. Keep the faulting
@@ -305,6 +415,9 @@ class Emitter : public IntegerCode {
                 extract(result, result, d.src.width, 0, true);
             put(d, result);
             break;
+        case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: exchange(d); break;
+        case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc: bit_operation(d); break;
+        case Op::Cpuid: cpuid(); break;
         case Op::Cwd:
             get(d,d.src,result);
             extract(result,result,1,d.src.width-1,true);
@@ -418,7 +531,8 @@ public:
 } // namespace
 
 bool supported(const Decoded& d) {
-    if (d.lock) return false;
+    // The decoder validates LOCK and restricts it to memory RMW operations.
+    if (d.lock && d.dst.kind != Kind::Mem) return false;
     if (d.op == Op::Simd) return neon_supported(d) || neon_fp(d);
     switch (d.op) {
     case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Lea:
@@ -427,6 +541,8 @@ bool supported(const Decoded& d) {
     case Op::Shl: case Op::Shr: case Op::Sar: case Op::Push:
     case Op::Call: case Op::Ret: case Op::Jmp: case Op::Jcc: case Op::Setcc: case Op::Cmov:
         return true;
+    case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: case Op::Cpuid:
+    case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc:
     case Op::Imul: case Op::Mul: case Op::Div: case Op::Idiv: case Op::Cwd: case Op::Bswap:
     case Op::Bsr: case Op::Bsf: case Op::Tzcnt: case Op::Lzcnt: case Op::Popcnt:
     case Op::Movs: case Op::Lods: case Op::Stos: case Op::Cmps: case Op::Scas: case Op::Cld: case Op::Std:

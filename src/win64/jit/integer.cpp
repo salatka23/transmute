@@ -1,4 +1,5 @@
 #include "win64/jit/integer.hpp"
+#include "win64/x64/features.hpp"
 
 #include <bit>
 #include <limits>
@@ -170,6 +171,58 @@ void divide_wide(Frame* frame, Cpu* cpu, unsigned tag, Va divisor) noexcept {
     } catch (...) {
         *frame->error = std::current_exception();
         frame->failed = 1;
+    }
+}
+
+void IntegerCode::cpuid() {
+    // Leaf data is compiled into MOV immediates. No host capabilities or
+    // feature addresses are exposed to the guest.
+    load(9,cpu,reg(Rax));
+    mov(9,9,false);
+    for (U r = 10; r <= 13; ++r) mov(r,zr);
+    for (const auto& leaf : feature_leaves) {
+        imm(14,leaf.selector);
+        rr(0x6b000000,zr,9,14); // CMP x9,x14
+        for (U i = 0; i < leaf.values.size(); ++i) {
+            if (!leaf.values[i]) continue;
+            imm(14,leaf.values[i]);
+            emit(0x9a800000 | ((10+i) << 16) | (14 << 5) | (10+i)); // CSEL ...,x14,old,EQ
+        }
+    }
+    store(10,cpu,reg(Rax));
+    store(11,cpu,reg(Rbx));
+    store(12,cpu,reg(Rcx));
+    store(13,cpu,reg(Rdx));
+}
+
+// The VM serializes the read and update against every other guest memory
+// operation. The block consumes the returned pre-update value to generate
+// register and flag effects only after a successful transaction.
+Va atomic_update(Frame* f, Va at, unsigned tag, Va value, Va accumulator, Va carry) noexcept {
+    const auto op = static_cast<Op>(tag >> 8);
+    const auto bits = tag & 255;
+    try {
+        return f->memory->atomic_update(at, bits / 8, [&](Va old) -> Va {
+            switch (op) {
+            case Op::Xchg: return value;
+            case Op::Cmpxchg: return old == accumulator ? value : old;
+            case Op::Add: case Op::Xadd: case Op::Inc: return old + value;
+            case Op::Adc: return old + value + carry;
+            case Op::Sub: case Op::Dec: return old - value;
+            case Op::Sbb: return old - value - carry;
+            case Op::Neg: return -old;
+            case Op::Not: return ~old;
+            case Op::And: return old & value;
+            case Op::Or: case Op::Bts: return old | value;
+            case Op::Xor: case Op::Btc: return old ^ value;
+            case Op::Btr: return old & ~value;
+            default: throw std::logic_error("unexpected LOCK operation");
+            }
+        });
+    } catch (...) {
+        *f->error = std::current_exception();
+        f->failed = 1;
+        return 0;
     }
 }
 

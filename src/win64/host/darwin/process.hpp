@@ -1,0 +1,65 @@
+#pragma once
+
+#include <array>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace transmute::win64 {
+
+class File;
+
+namespace darwin {
+
+class Pipe {
+public:
+    using Ptr = std::shared_ptr<Pipe>;
+    static std::array<Ptr, 2> create();
+    static Ptr inherited_stdin();
+    static unsigned standard_type(unsigned index);
+    ~Pipe();
+    Pipe(const Pipe&) = delete;
+    Pipe& operator=(const Pipe&) = delete;
+
+    bool readable() const { return readable_; }
+    std::size_t read(void* data, std::size_t size);
+    void write(const void* data, std::size_t size);
+    std::pair<std::size_t, std::size_t> peek(void* data, std::size_t size);
+
+private:
+    friend class Child;
+    Pipe(int fd, bool readable) : fd_(fd), readable_(readable) {}
+    int fd_;
+    bool readable_;
+    std::mutex mutex_;
+    std::vector<std::byte> pending_;
+};
+
+struct Redirect {
+    Pipe::Ptr pipe;
+    int standard = -1; // select an existing stdio stream, or -1 for /dev/null
+};
+
+class Child {
+public:
+    static std::shared_ptr<Child> spawn(const File& image, std::vector<std::string> arguments,
+                                        const std::array<Redirect, 3>& redirects);
+    std::uint32_t id() const { return id_; }
+    bool wait(std::uint32_t milliseconds);
+    std::optional<std::uint32_t> exit_code();
+
+private:
+    std::uint32_t id_{};
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::optional<std::uint32_t> code_;
+};
+
+} // namespace darwin
+} // namespace transmute::win64

@@ -6,6 +6,7 @@
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/runtime/registry.hpp"
+#include "win64/runtime/process.hpp"
 #include "win64/runtime/threads.hpp"
 
 #include <array>
@@ -59,6 +60,7 @@ private:
     Files files_;
     FileApi file_api_{files_};
     Registry registry_{files_};
+    ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit};
     GuestThread main_;
     ProcessStats stats_;
     std::recursive_mutex modules_mutex_, init_mutex_;

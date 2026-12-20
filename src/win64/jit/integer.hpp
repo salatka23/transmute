@@ -16,9 +16,10 @@ protected:
     void scan(const Decoded& d);
     void wide_product(const Decoded& d);
     void division(const Decoded& d);
+    void cpuid();
+    void write_part(U index, U bits, U value);
 
 private:
-    void write_part(U index, U bits, U value);
     void write_pair(U bits);
 };
 

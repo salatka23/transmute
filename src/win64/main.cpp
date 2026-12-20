@@ -82,6 +82,7 @@ int run(int argc, char** argv) {
     try {
         auto code = runtime.run();
         if (show_stats) stats(runtime, code);
+        report_child_exit(code);
         return static_cast<int>(code & 255);
     } catch (const std::exception&) {
         std::cerr << "at guest RIP 0x" << std::hex << runtime.main_thread().cpu.rip << std::dec << " ";
