@@ -172,8 +172,9 @@ void decommit_protection() {
     check(h("VirtualProtect", {first, size, rx, output}), "decommit RX setup");
     const auto before = m.generation(base), after = m.generation(last);
     std::atomic<bool> write_seen{}, bad_code{}, ready{};
-    std::jthread observer([&](std::stop_token stop) {
-        while (!stop.stop_requested()) {
+    std::atomic<bool> stop{};
+    std::thread observer([&] {
+        while (!stop.load()) {
             if (m.rights(first) & Write) write_seen = true;
             try {
                 Word code;
@@ -194,7 +195,7 @@ void decommit_protection() {
               m.rights(first) == (Read | Execute) && !m.read<Word>(first) && !m.read<Word>(last - 4),
               "RX recommit must be demand-zero");
     }
-    observer.request_stop();
+    stop=true;
     observer.join();
     check(!write_seen && !bad_code, "decommit exposed transient RW or mixed code");
     check(m.generation(base) == before && m.generation(last) == after &&

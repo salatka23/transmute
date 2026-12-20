@@ -74,7 +74,7 @@ void first_creators(const fs::path& directory) {
         }
     };
     const auto start = std::chrono::steady_clock::now();
-    std::jthread thread(worker,1);
+    std::thread thread(worker,1);
     worker(0);
     thread.join();
     ::close(root);

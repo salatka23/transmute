@@ -271,9 +271,9 @@ namespace {
 
 // Allocate a wakeup fd only when a synchronous transfer would block. A
 // shutdown() would also close endpoints inherited by another guest process.
-void wait_pipe(int descriptor, short events, std::stop_token stop) {
+void wait_pipe(int descriptor, short events, Cancellation& stop) {
     auto wake = private_pipe();
-    std::stop_callback interrupt(stop,[&] {
+    Cancellation::Wake interrupt(stop,[&] {
         const char byte{};
         write_exact(wake[1].value,&byte,1);
     });
@@ -286,7 +286,7 @@ void wait_pipe(int descriptor, short events, std::stop_token stop) {
 
 } // namespace
 
-std::size_t Pipe::read(void* data, std::size_t size, std::stop_token stop) {
+std::size_t Pipe::read(void* data, std::size_t size, Cancellation& stop) {
     if (!readable_) throw FileError(5,"not a pipe reader");
     if (!size) return 0;
     for (;;) {
@@ -297,7 +297,7 @@ std::size_t Pipe::read(void* data, std::size_t size, std::stop_token stop) {
     }
 }
 
-std::size_t Pipe::write(const void* data, std::size_t size, std::stop_token stop) {
+std::size_t Pipe::write(const void* data, std::size_t size, Cancellation& stop) {
     if (!writable_) throw FileError(5,"not a pipe writer");
     std::lock_guard lock(mutex_);
     auto* bytes = static_cast<const std::byte*>(data);
@@ -441,8 +441,8 @@ bool Child::terminate(std::uint32_t exit_code) {
     return true;
 }
 
-bool Child::wait(std::uint32_t milliseconds, std::stop_token stop) {
-    std::stop_callback interrupt(stop,[this] {
+bool Child::wait(std::uint32_t milliseconds, Cancellation& stop) {
+    Cancellation::Wake interrupt(stop,[this] {
         std::lock_guard lock(mutex_);
         changed_.notify_all();
     });

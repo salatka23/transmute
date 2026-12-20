@@ -168,7 +168,7 @@ void concurrent_writers(const fs::path& prefix) {
         }
     };
     std::exception_ptr failure;
-    std::jthread thread([&] {
+    std::thread thread([&] {
         try { writer(a, left, 100); }
         catch (...) { failure = std::current_exception(); }
     });

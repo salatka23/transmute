@@ -1,4 +1,5 @@
 #include "win64/abi/call.hpp"
+#include "win64/cancellation.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/process.hpp"
@@ -175,7 +176,7 @@ void pipes(Process& p) {
     // A blocked ReadFile cannot monopolize the process handle table.
     std::array<Va, 5> args{read, destination, 8, count + 4, 0};
     std::optional<Va> result;
-    std::jthread reader([&] {
+    std::thread reader([&] {
         Call call(m, args);
         result = p.api.dispatch("ReadFile", call);
     });
@@ -444,6 +445,18 @@ struct Completion {
 };
 
 void cancellation(const fs::path& prefix) {
+    {
+        Cancellation stop;
+        unsigned signals{};
+        { Cancellation::Wake withdrawn(stop,[&] { signals+=100; }); }
+        Cancellation::Wake first(stop,[&] { ++signals; });
+        Cancellation::Wake second(stop,[&] { ++signals; });
+        stop.request_stop();
+        stop.request_stop();
+        check(stop.stop_requested() && signals==2,"missed, withdrawn or duplicate cancellation");
+        Cancellation::Wake late(stop,[&] { ++signals; });
+        check(signals==3,"registration after cancellation must wake immediately");
+    }
     // All operations are bounded by a cooperating peer even on regression.
     using namespace std::chrono_literals;
     for (unsigned kind=0; kind<3; ++kind) {

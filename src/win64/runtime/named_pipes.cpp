@@ -105,7 +105,7 @@ struct NamedPipes::Impl {
     std::mutex mutex;
     std::condition_variable changed;
     std::list<Request> requests;
-    std::jthread worker;
+    std::thread worker;
     bool stopping{};
 
     explicit Impl(CompletionPorts* ports) : ports(ports) {}
@@ -327,7 +327,7 @@ struct NamedPipes::Impl {
             return 1;
         }
         if (requests.size() >= limit-first) throw FileError(1816,"too many pending requests");
-        if (!worker.joinable()) worker = std::jthread([this] { pump(); });
+        if (!worker.joinable()) worker = std::thread([this] { pump(); });
         requests.push_back(request);
         try { c.memory.write(overlap,std::array<Va,2>{status_pending,request.done}); }
         catch (...) { requests.pop_back(); throw; }

@@ -530,7 +530,7 @@ void blocked_ports(Process& p) {
         m.write(overlap, Va{1});
         std::optional<Va> outcome;
         unsigned last{};
-        std::jthread waiter([&] {
+        std::thread waiter([&] {
             std::array<Va,5> args{port,count,result,overlap,UINT32_MAX};
             Call call(m,args);
             outcome = p.api.dispatch("GetQueuedCompletionStatus",call);

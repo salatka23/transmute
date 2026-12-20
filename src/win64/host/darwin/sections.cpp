@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <thread>
@@ -35,7 +34,9 @@ struct Header {
     unsigned protection, units;
     char16_t name[260];
 };
-static_assert(sizeof(Header) < data_offset && std::atomic_ref<Va>::is_always_lock_free);
+// These words live in MAP_SHARED files. Use the same lock-free Clang
+// operations with every SDK, including libc++ versions before atomic_ref.
+static_assert(sizeof(Header) < data_offset && __atomic_always_lock_free(sizeof(Va),nullptr));
 
 struct Fd {
     int value{-1};
@@ -149,7 +150,7 @@ struct AccessGate final : MemoryFence {
     Key key() const noexcept override { return identity; }
 
     Va stamp() const noexcept override {
-        return std::atomic_ref<Va>(shared->sequence).load(std::memory_order_acquire);
+        return __atomic_load_n(&shared->sequence,__ATOMIC_ACQUIRE);
     }
 
     void lock() override {
@@ -157,12 +158,12 @@ struct AccessGate final : MemoryFence {
         lock_section(fd.value,LOCK_EX);
         // An odd value can remain after an abrupt process exit. The held
         // exclusive lease proves that no active writer owns it any longer.
-        std::atomic_ref<Va>(shared->sequence).fetch_or(1,std::memory_order_acq_rel);
+        __atomic_fetch_or(&shared->sequence,1,__ATOMIC_ACQ_REL);
         lock.release();
     }
 
     void unlock() noexcept override {
-        std::atomic_ref<Va>(shared->sequence).fetch_add(1,std::memory_order_release);
+        __atomic_fetch_add(&shared->sequence,1,__ATOMIC_RELEASE);
         while (flock(fd.value,LOCK_UN) && errno == EINTR) {}
         local.unlock();
     }
@@ -196,8 +197,8 @@ struct FileSection::Impl {
         }
     }
 
-    std::atomic_ref<Va> version() noexcept {
-        return std::atomic_ref<Va>(header ? header->revision : local_revision);
+    Va* version() noexcept {
+        return header ? &header->revision : &local_revision;
     }
 };
 
@@ -213,10 +214,10 @@ struct FileSection::View final : MemoryView {
     MemoryFence& fence() const noexcept override { return owner->impl_->gate; }
     bool copy_on_write() const noexcept override { return private_copy; }
     Va revision() const noexcept override {
-        return owner->impl_->version().load(std::memory_order_acquire);
+        return __atomic_load_n(owner->impl_->version(),__ATOMIC_ACQUIRE);
     }
     void changed() noexcept override {
-        if (!private_copy) owner->impl_->version().fetch_add(1,std::memory_order_release);
+        if (!private_copy) __atomic_fetch_add(owner->impl_->version(),1,__ATOMIC_RELEASE);
     }
     void flush(std::size_t offset, std::size_t length) override {
         if (offset >= mapped.size() || length > mapped.size()-offset)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/child_report.hpp"
+#include "win64/cancellation.hpp"
 
 #include <array>
 #include <atomic>
@@ -11,7 +12,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,8 +43,8 @@ public:
     std::size_t try_write(const void* data, std::size_t bytes);
     void disconnect() noexcept;
     std::size_t queued() const;
-    std::size_t read(void* data, std::size_t size, std::stop_token stop);
-    std::size_t write(const void* data, std::size_t size, std::stop_token stop);
+    std::size_t read(void* data, std::size_t size, Cancellation& stop);
+    std::size_t write(const void* data, std::size_t size, Cancellation& stop);
     bool nowait() const { return nowait_.load(); }
     void nowait(bool mode);
     std::pair<std::size_t, std::size_t> peek(void* data, std::size_t size);
@@ -70,7 +70,7 @@ public:
                                         const std::array<Redirect, 3>& redirects,
                                         std::u16string environment, std::uint32_t guest_id);
     std::uint32_t id() const { return id_; }
-    bool wait(std::uint32_t milliseconds, std::stop_token stop);
+    bool wait(std::uint32_t milliseconds, Cancellation& stop);
     bool terminate(std::uint32_t exit_code);
     void notify_exit(std::function<void()> wake);
     std::optional<std::uint32_t> exit_code();

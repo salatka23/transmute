@@ -194,7 +194,7 @@ Va write_standard(Call& call, unsigned stream) {
     return 1;
 }
 
-Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, std::stop_token stop) {
+Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellation& stop) {
     auto& m = call.memory;
     auto arg = [&](unsigned i) { return call.arg(i); };
     const auto buffer = arg(1);
@@ -244,7 +244,7 @@ struct ProcessApi::Impl {
     bool wait_children{};
     std::vector<ChildPtr> supervised;
     NamedPipes named;
-    std::stop_source stop;
+    Cancellation stop;
     std::mutex mutex;
     std::map<Va, Object> handles;
     std::map<Dword, std::weak_ptr<darwin::Child>> children;
@@ -646,7 +646,7 @@ struct ProcessApi::Impl {
                     return 1;
                 }
                 lock.unlock();
-                return transfer(name,call,input,stop.get_token());
+                return transfer(name,call,input,stop);
             }
             throw FileError(name == "WriteFile" ? 5 : 6, "invalid standard handle operation");
         };
@@ -679,7 +679,7 @@ struct ProcessApi::Impl {
             auto pipe = object.pipe;
             if (!pipe) throw FileError(6, "not a pipe");
             lock.unlock(); // the peer may need this same table to send data or close
-            return transfer(name,call,pipe,stop.get_token());
+            return transfer(name,call,pipe,stop);
         }
         auto child = object.child;
         if (object.pipe || object.job) throw FileError(6, "not a process");
@@ -692,7 +692,7 @@ struct ProcessApi::Impl {
                 return wait_timeout;
             }
             lock.unlock();
-            return child->wait(Dword(call.arg(1)),stop.get_token()) ? 0u : wait_timeout;
+            return child->wait(Dword(call.arg(1)),stop) ? 0u : wait_timeout;
         }
         if (!(object.access & (object.thread ? 0x840 : 0x1400))) throw FileError(5,"missing query access");
         if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId"))
