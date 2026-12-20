@@ -296,6 +296,17 @@ add_test(NAME win64_m6_install_cycle COMMAND "${Python3_EXECUTABLE}" "${installe
     "${guest_dir}/bootstrap32.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_install_cycle PROPERTIES TIMEOUT 90)
 
+set(WIN64_7ZIP_SETUP "${PROJECT_SOURCE_DIR}/artifacts/win64/7zip/7z2606-x64.exe" CACHE FILEPATH
+    "Optional official x64 7-Zip setup from scripts/win64/fetch-7zip-setup.sh")
+win64_fixture(zip_registration SOURCE "${installer}/zip_registration.c" HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/advapi32.lib")
+foreach(mode interp jit)
+    add_test(NAME win64_m6_7zip_setup_${mode} COMMAND "${Python3_EXECUTABLE}" "${installer}/zip_setup.py"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}/zip_registration.exe" "${WIN64_7ZIP_SETUP}"
+        --engine "${mode}")
+    set_tests_properties(win64_m6_7zip_setup_${mode} PROPERTIES TIMEOUT 260 SKIP_RETURN_CODE 77)
+endforeach()
+
 win64_fixture(environment SOURCE "${runtime_tests}/environment.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
