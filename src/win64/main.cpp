@@ -92,6 +92,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
     const auto& process = runtime.statistics();
     const auto gui = runtime.gui_statistics();
     const auto gpu = runtime.graphics_statistics();
+    const auto audio = runtime.audio_statistics();
     const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
     std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << (code ? std::to_string(*code) : "null")
@@ -124,6 +125,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"dll_attaches\":" << process.dll_attaches << ",\"dll_detaches\":" << process.dll_detaches
               << ",\"relocations\":" << process.relocations << ",\"tls_callbacks\":" << process.tls_callbacks
               << ",\"exceptions\":" << process.exceptions
+              << ",\"audio_frames\":" << audio.frames << ",\"audio_checksum\":" << audio.checksum
               << ",\"metal_commands\":" << gpu.metal_commands << ",\"metal_ns\":" << gpu.metal_ns
               << ",\"presents\":" << gpu.presents
               << ",\"metal_draws\":" << gpu.metal_draws << ",\"translated_shaders\":" << gpu.translated_shaders

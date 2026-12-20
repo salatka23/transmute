@@ -158,7 +158,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("GetUserProfileDirectory")) return library == "userenv.dll";
     if (name == "WinVerifyTrust") return library == "wintrust.dll";
     if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";
-    if (name == "timeGetTime") return library == "winmm.dll";
+    if (name == "timeGetTime" || Multimedia::supports(name)) return library == "winmm.dll";
     if (VersionApi::supports(name)) return library == "version.dll";
     if (name.starts_with("Path") || name.starts_with("Color") || name.starts_with("Assoc"))
         return library == "shlwapi.dll";

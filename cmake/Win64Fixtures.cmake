@@ -179,6 +179,15 @@ win64_fixture(delay HEADERS "${api_header}"
     LIBS "${kernel_lib}" "${guest_dir}/late64.lib" "${guest_dir}/delay_optional.lib"
     LINK_FLAGS /delayload:late64.dll /delayload:delay_optional.dll)
 win64_integration(m2_delay delay)
+set(media_tests "${PROJECT_SOURCE_DIR}/tests/win64/multimedia")
+win64_import_library(multimedia_kernel32 "${media_tests}")
+win64_import_library(multimedia_winmm "${media_tests}")
+win64_fixture(multimedia SOURCE "${media_tests}/multimedia.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/multimedia_kernel32.lib" "${guest_dir}/multimedia_winmm.lib")
+add_test(NAME win64_m6_multimedia COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/verify.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/multimedia.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_multimedia PROPERTIES TIMEOUT 60)
+
 win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)
 add_test(NAME win64_m2_nested

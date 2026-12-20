@@ -20,6 +20,7 @@
 #include "win64/runtime/digest.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/system_services.hpp"
+#include "win64/runtime/multimedia.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
 #include "win64/runtime/once.hpp"
@@ -74,6 +75,7 @@ public:
     std::uint32_t run();
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
+    MultimediaStats audio_statistics() const { return multimedia_.stats(); }
     GraphicsStats graphics_statistics() const { return graphics_.statistics(); }
     Va live_d2d_objects() const { return d2d_.live_objects(); }
     Va live_dwrite_objects() const { return dwrite_.live_objects(); }
@@ -111,6 +113,7 @@ private:
     crt::Signals signals_{vm_};
     StlSync stl_sync_{memory_,vm_};
     SystemServices system_services_{files_,vm_};
+    Multimedia multimedia_;
     LibraryPaths library_paths_{files_};
     VersionApi version_{files_};
     ResourceApi resources_;
