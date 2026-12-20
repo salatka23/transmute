@@ -61,7 +61,15 @@ int main() try {
             memory.read<char>(out)=='?' && memory.read<unsigned>(scratch)==1,"lossy CP1252");
     require(run(text,"CharUpperW",{u'π'})==u'Π',"single character uppercase");
 
+    memory.write(in,"abCD",5);
+    memory.write(scratch,"abcd",5);
+    require(!run(text,"lstrcmpiA",{in,scratch}) && run(text,"lstrcmpA",{in,scratch}),"case-sensitive compare");
+    memory.write<unsigned>(out,0xffffffff);
+    require(run(text,"lstrcpynA",{out,in,3})==out && memory.read<unsigned>(out)==0xff006261,
+            "bounded copy must terminate");
     memory.write(in,unicode,sizeof(unicode));
+    memory.write(out,u"A\\x",8);
+    require(run(text,"CompareStringOrdinal",{in,1,out,1,1})==2,"length-limited ordinal comparison");
     const auto bstr=run(automation,"SysAllocStringLen",{in,5});
     require(bstr && memory.read<unsigned>(bstr-4)==10 && memory.read<char16_t>(bstr+10)==0 &&
             memory.read<char16_t>(bstr+4)==u'π',"counted BSTR layout");

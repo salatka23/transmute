@@ -154,13 +154,54 @@ bool Text::supports(std::string_view name) {
     constexpr std::string_view api[]{
         "MultiByteToWideChar","WideCharToMultiByte","CharUpperW","CharLowerW","CharUpperBuffW",
         "CharLowerBuffW","CharPrevExA","CharPrevA","CharNextA","IsValidCodePage","IsDBCSLeadByte",
-        "IsDBCSLeadByteEx"
+        "IsDBCSLeadByteEx","lstrcpynA","lstrcpynW","lstrcpyA","lstrcpyW","lstrcatA","lstrcatW",
+        "lstrcmpA","lstrcmpW","lstrcmpiA","lstrcmpiW","CompareStringOrdinal"
     };
     return std::ranges::find(api,name) != std::end(api);
 }
 
 std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
     if (name == "MultiByteToWideChar" || name == "WideCharToMultiByte") return convert(c,name.front() == 'W');
+    if (name.starts_with("lstr")) {
+        const auto dst=c.arg(0), src=c.arg(1);
+        const bool wide=name.ends_with('W');
+        if (name.starts_with("lstrcmp")) {
+            auto read=[&](Va address) { return wide ? c.wide(address) : utf16(c.narrow(address)); };
+            auto a=read(dst), b=read(src);
+            if (name.starts_with("lstrcmpi")) { a=fold_case(a); b=fold_case(b); }
+            return static_cast<unsigned>((a>b)-(a<b));
+        }
+        if (!src || !dst) return 0;
+        const int n=name.starts_with("lstrcpyn") ? static_cast<int>(c.arg(2)) : int(max_length);
+        if (n<=0) return dst;
+        const auto unit=wide ? 2 : 1;
+        const auto pos=name.starts_with("lstrcat") ? (wide ? c.wide(dst).size() : c.narrow(dst).size()) : 0;
+        Va at=dst+pos*unit;
+        for (int i=0;i<n;++i) {
+            unsigned ch=0;
+            if (i<n-1) ch=wide ? c.memory.read<char16_t>(src+2*i) : c.memory.read<unsigned char>(src+i);
+            if (wide) c.memory.write<char16_t>(at,ch);
+            else c.memory.write<unsigned char>(at,ch);
+            if (!ch) break;
+            at+=unit;
+        }
+        return dst;
+    }
+    if (name == "CompareStringOrdinal") {
+        auto read=[&](unsigned i) {
+            const auto n=static_cast<int>(c.arg(i+1));
+            if (n < 0) return c.wide(c.arg(i));
+            return input<char16_t>(c,c.arg(i),n);
+        };
+        if (!c.arg(0) || !c.arg(2) || static_cast<int>(c.arg(1)) > int(max_length) ||
+            static_cast<int>(c.arg(3)) > int(max_length)) { c.error(87); return 0; }
+        auto a=read(0), b=read(2);
+        if (static_cast<unsigned>(c.arg(4))) {
+            for (auto& ch : a) ch=change_case(ch,true);
+            for (auto& ch : b) ch=change_case(ch,true);
+        }
+        return 2+(a>b)-(a<b);
+    }
     if (name == "CharUpperW" || name == "CharLowerW" || name == "CharUpperBuffW" || name == "CharLowerBuffW") {
         const auto p = c.arg(0);
         const bool upper = name[4] == 'U', counted = name.ends_with("BuffW");
