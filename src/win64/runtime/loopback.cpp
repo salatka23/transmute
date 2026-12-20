@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace transmute::win64 {
@@ -456,8 +457,9 @@ struct Loopback::Impl {
         const bool message = get(token).datagrams.has_value();
         if (!message && !get(token).connection) throw Failure{not_connected};
         const Buffers buffers(c,name,false);
+        const auto mask = dont_route | oob | (buffers.transferred ? partial : 0);
+        if (buffers.flags & ~mask) throw Failure{invalid};
         if (buffers.flags & (oob | partial)) throw Failure{unsupported};
-        if (buffers.flags & ~dont_route) throw Failure{invalid};
         if (message) return send_packet(lock,c,buffers);
         const auto writable = [&](const Socket& s) {
             const auto& out = s.outgoing();
@@ -479,7 +481,9 @@ struct Loopback::Impl {
         auto& out = await(lock,token,writable).outgoing().bytes;
         const auto size = std::min(limit,byte_limit - out.size());
         if (!size) return buffers.complete(c.memory,0);
-        buffers.gather(c.memory,transfer.get(),size);
+        // A short vectored write still validates later spans within the
+        // bounded transfer. Only the prefix fitting the stream is committed.
+        buffers.gather(c.memory,transfer.get(),buffers.transferred ? limit : size);
         out.insert(out.end(),transfer.get(),transfer.get() + size);
         Va result;
         try { result = buffers.complete(c.memory,size); }
@@ -528,12 +532,12 @@ struct Loopback::Impl {
         if (!message && !get(token).connection) throw Failure{not_connected};
         const Buffers buffers(c,name,true);
         const auto flags = buffers.flags;
+        const auto mask = peek | wait_all | oob | (buffers.transferred ? partial : 0);
+        if ((!message && !buffers.length) || (flags & ~mask)) throw Failure{invalid};
         if (flags & (oob | partial)) throw Failure{unsupported};
-        if (flags & ~(peek | wait_all)) throw Failure{invalid};
         if ((flags & wait_all) && (message || (flags & peek) || buffers.length > byte_limit))
             throw Failure{unsupported};
         if (message) return receive_packet(lock,c,buffers);
-        if (!buffers.length) throw Failure{invalid};
         const auto size = std::min(buffers.length,byte_limit);
         buffers.check_output(c.memory,size);
         auto& in = await(lock,token,[&](const Socket& s) {

@@ -207,6 +207,7 @@ static u32 packets(void) {
     CHECK(sendto(b,"abc",3,0,&server,16) == 3);        // implicit bind
     int n = 16;
     CHECK(!getsockname(b,&auto_addr,&n) && n == 16 && ntohs(auto_addr.port) >= 49152);
+    CHECK(auto_addr.family == 2 && !auto_addr.ip);    // unconnected implicit local address
     CHECK(sendto(a,0,0,0,&server,16) == 0);
     CHECK(available(s,11));                             // total bytes, three packets
     Set rd = {3,marker,{a,s,b}}, wr = {2,marker,{s,a}}, ex = {1,marker,{s}};
@@ -338,6 +339,14 @@ static u32 scatter(void) {
     CHECK(recvfrom(peer,output,5,0,INVALID_PTR,INVALID_PTR) == 5);
     WRITE(output,5);
     CHECK(!mode(c,1) && send(c,source,65533,0) == 65533);
+    // Just the first span fits. An inaccessible second span must still
+    // reject the call before the three available bytes can be published.
+    Buffer broken[] = {{3,marker,"bad"},{1,0,INVALID_PTR}};
+    count = marker;
+    FAILED(WSASend(c,broken,2,&count,0,0,0),10014);
+    CHECK(count == marker && available(peer,65533));
+    FAILED(WSASend(c,parts,4,&count,0,&from,0),10045);
+    FAILED(WSARecv(peer,slots,4,&count,&flags,0,&from),10045);
     CHECK(!WSASend(c,parts,4,&count,0,0,0) && count == 3);
     FAILED(WSASend(c,parts,4,&count,0,0,0),10035);
     CHECK(recv(peer,output,65533,WAITALL) == 65533);
@@ -386,6 +395,15 @@ static u32 page_edges(void) {
     end->len = 4;
     CHECK(!WSARecvFrom(s,end,1,&count,&flags,&from,&n,0,0) && count == 4 && !ready(s,1));
     WRITE(&from,16);
+    WRITE(output,4);
+    static Buffer many[65];
+    many[63].len = 4;
+    many[63].data = "edge";
+    FAILED(WSASend(a,many,65,&count,0,0,0),10022);
+    CHECK(!ready(s,1) && !WSASend(a,many,64,&count,0,0,0) && count == 4);
+    many[63].data = output;
+    FAILED(WSARecv(s,many,65,&count,&flags,0,0),10022);
+    CHECK(!WSARecv(s,many,64,&count,&flags,0,0) && count == 4 && !ready(s,1));
     WRITE(output,4);
     CHECK(VirtualFree(pages,0,MEM_RELEASE) && !closesocket(a) && !closesocket(s));
     return 0;

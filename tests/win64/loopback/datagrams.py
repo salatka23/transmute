@@ -55,7 +55,7 @@ def reference():
         ("packets", packets, 0),
         ("peers", peers, 0),
         ("scatter and streams", vectors, 0),
-        ("page edges", a + b"PAGE", 0),
+        ("page edges", a + b"PAGEedge", 0),
         ("capacity", a + payload + b"!", 0),
         ("blocking", workers, 7),
         ("cleanup", struct.pack("<4I", *([10004] * 4)), 4),
