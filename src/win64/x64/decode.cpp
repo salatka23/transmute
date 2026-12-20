@@ -130,7 +130,7 @@ private:
 
     // Decode addresses symbolically. RIP-relative displacements use d.next
     // after any trailing immediate, and POP [rsp+...] uses the updated RSP.
-    ModRM modrm(unsigned bits, unsigned reg_bits = 0) {
+    ModRM modrm(unsigned bits, unsigned reg_bits = 0, bool vsib = false) {
         const Byte b = byte(), mode = b >> 6, rm = b & 7, group = (b >> 3) & 7;
         ModRM m{group, reg(group | ((rex_ & 4) << 1), reg_bits ? reg_bits : bits), {}};
         if (mode == 3) {
@@ -143,7 +143,7 @@ private:
             const Byte sib = byte();
             a.scale = 1u << (sib >> 6);
             const Byte index = ((sib >> 3) & 7) | ((rex_ & 2) << 2);
-            if (index != Rsp) a.index = index;
+            if (vsib || index != Rsp) a.index = index;
             if (mode || (sib & 7) != 5) a.base = (sib & 7) | ((rex_ & 1) << 3);
         } else if (mode == 0 && rm == 5) {
             a.rip_relative = true;
@@ -565,6 +565,22 @@ private:
         if (d_.vex && scalar_vex(b,prefix,integer)) return;
         if (!d_.vex && mmx(b,prefix)) return;
         if (map == 1 && b == 0x77 && d_.vex) return set(prefix ? Op::Ud2 : Op::Simd);
+        if (d_.vex && map == 2 && packed && b >= 0x90 && b <= 0x93) {
+            // VSIB uses all sixteen vector indices, including index 4.
+            // Keep the vector in aux so ordinary addressing never reads
+            // the GPR with the same register number.
+            auto m = modrm(integer,vl,true);
+            const auto index = m.rm.mem.index;
+            if (index == no_reg || index == m.reg.reg || index == d_.vvvv || m.reg.reg == d_.vvvv)
+                return set(Op::Ud2);
+            m.rm.mem.index = no_reg;
+            m.reg.kind = Kind::Xmm;
+            Operand indices;
+            indices.kind = Kind::Xmm;
+            indices.reg = index;
+            indices.width = b & 1 ? 64 : 32;
+            return set(Op::Simd,m.reg,m.rm,indices);
+        }
         bool invalid = false;
         bool to_rm = false, immediate = false, group = false;
         bool reg_gpr = false, rm_gpr = false, memory_only = false, register_only = false;

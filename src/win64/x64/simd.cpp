@@ -888,7 +888,41 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
     }
 }
 
+void gather(Cpu& cpu, const Memory& memory, const Decoded& d) {
+    const unsigned width = d.src.width/8;
+    const unsigned count = d.vector_bits/std::max(d.src.width,d.aux.width);
+    const auto index = vector_register(cpu,d.aux.reg);
+    auto lane = [&](unsigned reg, unsigned offset) {
+        return (offset < 16 ? cpu.xmm[reg] : cpu.ymm_hi[reg]) + (offset & 15);
+    };
+
+    // Canonicalize the whole mask before the first faultable read. Each
+    // completed lane is then independently visible to exception handlers.
+    for (unsigned off = 0; off < 32; off += width) {
+        auto* mask = lane(d.vvvv,off);
+        const bool active = off < count*width && (mask[width-1] & 0x80);
+        std::memset(mask,active ? 0xff : 0,width);
+    }
+    const auto& a = d.src.mem;
+    const Word base = Word(a.disp) + (a.base == no_reg ? 0 : cpu.gpr[a.base]);
+    for (unsigned i = 0; i < count; ++i) {
+        auto* mask = lane(d.vvvv,i*width);
+        if (!*mask) continue;
+        const Word delta = d.aux.width == 64 ? index.get<Word>(i) : Word(index.get<std::int32_t>(i));
+        Word address = base + delta*a.scale;
+        if (a.addr32) address = std::uint32_t(address);
+        if (a.gs) address += cpu.gs_base;
+        Word value{};
+        memory.read(address,&value,width);
+        std::memcpy(lane(d.dst.reg,i*width),&value,width);
+        std::memset(mask,0,width);
+    }
+    for (unsigned off = count*width; off < 32; off += 8)
+        std::memset(lane(d.dst.reg,off),0,8);
+}
+
 void execute_vector(Cpu& cpu, Memory& memory, const Decoded& d) {
+    if (vector_gather(d)) return gather(cpu,memory,d);
     if (const auto width = masked_lane_bytes(d)) {
         const auto mask = width == 1 ? read(cpu,memory,d,d.aux) : vector_register(cpu,d.vvvv);
         const bool store = d.dst.kind == Kind::Mem;

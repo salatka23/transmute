@@ -3,7 +3,9 @@
 #include "win64/jit/neon.hpp"
 #include "win64/jit/loop.hpp"
 #include "win64/x64/x87.hpp"
+#include "win64/x64/simd.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <utility>
@@ -89,7 +91,7 @@ class Emitter : public IntegerCode {
         emit(0x14000000);
     }
 
-    void address(const Decoded& d, const Operand& o, U dest) {
+    void address(const Decoded& d, const Operand& o, U dest, U vsib_index = zr) {
         const auto& a = o.mem;
         if (a.base == no_reg) {
             imm(dest, (a.rip_relative ? d.next : 0) + a.disp);
@@ -100,6 +102,8 @@ class Emitter : public IntegerCode {
         if (a.index != no_reg) {
             load(10, cpu, reg(a.index));
             add(dest, dest, 10, std::countr_zero(a.scale));
+        } else if (vsib_index != zr) {
+            add(dest, dest, vsib_index, std::countr_zero(a.scale));
         }
         if (a.addr32) mov(dest, dest, false);
         if (a.gs && d.op != Op::Lea) {
@@ -451,6 +455,46 @@ class Emitter : public IntegerCode {
         if (d.rep) fix19(repeat,mark());
     }
 
+    void gather(const Decoded& d) {
+        const U width = d.src.width/8, index = d.aux.width/8;
+        const U lanes = d.vector_bits/(8*std::max(width,index));
+        const U used = lanes*width;
+        const auto lane = [](U reg, U offset) -> U {
+            return (offset < 16 ? offsetof(Cpu,xmm) : offsetof(Cpu,ymm_hi)) + 16*reg + (offset & 15);
+        };
+
+        // Normalize all mask sign bits in NEON before any load may fault.
+        // LDR D also clears bits 127:64 for two-dword gathers with qword indices.
+        for (U offset = 0; offset < used; offset += 16) {
+            const U at = lane(d.vvvv,offset);
+            if (used == 8) mem(0xfd400000,0,cpu,at,8);
+            else mem(0x3dc00000,0,cpu,at,16);
+            emit(width == 8 ? 0x4ee0a800 : 0x4ea0a800); // CMLT v0.2D/4S,v0,#0
+            mem(0x3d800000,0,cpu,at,16);
+        }
+        if (used <= 16) {
+            store(zr,cpu,lane(d.vvvv,16));
+            store(zr,cpu,lane(d.vvvv,24));
+        }
+
+        // A checked read is the only helper. Write back each completed
+        // destination and clear its mask before advancing to the next lane.
+        const U write = width == 8 ? 0xf9000000 : 0xb9000000;
+        for (U i = 0; i < lanes; ++i) {
+            const U mask = lane(d.vvvv,i*width);
+            mem(0xb9400000,9,cpu,mask,4); // LDR W9, normalized mask
+            const auto skip = mark();
+            emit(0x34000009); // CBZ W9,skip
+            mem(index == 8 ? 0xf9400000 : 0xb9800000,10,cpu,lane(d.aux.reg,i*index),index); // LDR or LDRSW
+            address(d,d.src,1,10);
+            read_memory(result,width);
+            mem(write,result,cpu,lane(d.dst.reg,i*width),width);
+            mem(write,zr,cpu,mask,width);
+            fix19(skip,mark());
+        }
+        for (U off = used; off < 32; off += 8) store(zr,cpu,lane(d.dst.reg,off));
+    }
+
     void vector_memory_access(const Decoded& d, const Operand& o) {
         address(d, o, 1);
         mov(0, frame);
@@ -556,6 +600,7 @@ class Emitter : public IntegerCode {
         case Op::Nop: break;
         case Op::X87: floating_stack(d); break;
         case Op::Simd:
+            if (vector_gather(d)) { gather(d); break; }
             if (d.enters_mmx()) mmx_wait();
             if (d.src.kind == Kind::Mem) vector_memory_access(d, d.src);
             if (neon_fp(d)) {
@@ -802,7 +847,7 @@ const X87Entry* x87_entries() noexcept {
 bool supported(const Decoded& d) {
     // The decoder validates LOCK and restricts it to memory RMW operations.
     if (d.lock && d.dst.kind != Kind::Mem) return false;
-    if (d.op == Op::Simd) return neon_supported(d) || neon_fp(d);
+    if (d.op == Op::Simd) return vector_gather(d) || neon_supported(d) || neon_fp(d);
     if (d.op == Op::X87) return d.variant < x87::count;
     switch (d.op) {
     case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Lea:

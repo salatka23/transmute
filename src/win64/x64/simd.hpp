@@ -31,6 +31,10 @@ inline bool vector_test(const Decoded& d) {
     return d.simd_map == 2 && (d.variant == 0x6617 || d.variant == 0x660e || d.variant == 0x660f);
 }
 
+inline bool vector_gather(const Decoded& d) {
+    return d.vex && d.simd_map == 2 && d.variant >= 0x6690 && d.variant <= 0x6693;
+}
+
 inline unsigned masked_lane_bytes(const Decoded& d) {
     if (d.simd_map == 1 && (d.variant == 0x66f7 || d.variant == 0xf7)) return 1;
     if (d.simd_map != 2 || !d.vex) return 0;
