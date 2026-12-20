@@ -40,6 +40,10 @@ Name gui_module(Name name) {
         "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc",
         "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent"
     };
+    constexpr Name dialogs[]{
+        "GetOpenFileNameA","GetOpenFileNameW","GetSaveFileNameA","GetSaveFileNameW","CommDlgExtendedError"
+    };
+    if (contains(dialogs,name)) return "comdlg32.dll";
     if (contains(gdi,name)) return "gdi32.dll";
     if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";
     if (name.starts_with("Imm")) return "imm32.dll";

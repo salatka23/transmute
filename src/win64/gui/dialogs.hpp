@@ -4,7 +4,6 @@
 #include "win64/runtime/resources.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -37,7 +36,6 @@ struct State {
     Va own_font{};
     bool modal{};
     std::optional<Va> result;
-    std::vector<Va> tabs;
 };
 
 struct Control {
@@ -176,19 +174,21 @@ inline Template parse(const Memory& memory, Va address, Va length) {
 }
 
 inline std::optional<Word> integer(std::u16string_view text, bool sign) {
-    auto begin = text.find_first_not_of(u" \t\r\n");
-    if (begin == text.npos) return {};
-    auto bytes = utf8(text.substr(begin));
-    auto first = bytes.data(), last = first + bytes.size();
-    if (first < last && *first == '+') ++first;
-    if (sign) {
-        int value{};
-        if (std::from_chars(first, last, value).ec == std::errc{}) return Word(value);
-    } else {
-        Word value{};
-        if (std::from_chars(first, last, value).ec == std::errc{}) return value;
+    auto pos = text.find_first_not_of(u" \t\r\n");
+    if (pos == text.npos) return {};
+    const bool negative = sign && text[pos]==u'-';
+    if (negative || text[pos]==u'+') ++pos;
+    if (pos==text.size() || text[pos]<u'0' || text[pos]>u'9') return {};
+    const Word limit = !sign ? UINT32_MAX : negative ? 0x80000000u : 0x7fffffffu;
+    Word value{};
+    // Stop at the first nondecimal character. Check before multiplying so
+    // neither a long digit string nor INT_MIN invokes signed overflow.
+    for (; pos<text.size() && text[pos]>=u'0' && text[pos]<=u'9'; ++pos) {
+        const Word digit=text[pos]-u'0';
+        if (value>(limit-digit)/10) return {};
+        value=value*10+digit;
     }
-    return {};
+    return negative ? 0u-value : value;
 }
 
 } // namespace transmute::win64::dialogs

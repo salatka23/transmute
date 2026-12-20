@@ -39,6 +39,7 @@ Runtime::Runtime(Launch options)
     });
     stats_.events = options_.events.size();
     if (options_.show_window) gui_.show_window(true);
+    gui_.bind_files(files_);
     gui_.script(std::move(options_.events));
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });

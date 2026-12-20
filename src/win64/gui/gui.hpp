@@ -14,6 +14,7 @@
 
 namespace transmute::win64 {
 
+class Files;
 class ResourceApi;
 namespace gdi { struct Target; class Bitmaps; }
 namespace presentation { class Endpoint; }
@@ -45,6 +46,9 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
     GuiStats statistics() const;
+
+    // File dialogs share the guest process's drive and current directory.
+    void bind_files(Files& files);
 
     // A native compositor may borrow a DC only for a synchronous draw on
     // the GUI thread. Neither the surface nor the clip may escape the visit.

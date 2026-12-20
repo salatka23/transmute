@@ -283,6 +283,12 @@ foreach(program window edit desktop fonts family drag taskdlg tips hooks regions
     win64_integration(m5_${program} ${program})
 endforeach()
 
+win64_import_library(buttons_user32 "${gui_tests}")
+win64_fixture(buttons SOURCE "${gui_tests}/buttons.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/buttons_user32.lib"
+    HEADERS "${api_header}")
+win64_integration(m5_buttons buttons)
+
 win64_fixture(scripted SOURCE "${gui_tests}/scripted.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" HEADERS "${api_header}")
 add_test(NAME win64_m5_scripted
@@ -303,6 +309,14 @@ add_test(NAME win64_m5_messagebox
     COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/messagebox.py"
         "$<TARGET_FILE:transmute-win64>" "${guest_dir}/messagebox.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m5_messagebox PROPERTIES TIMEOUT 90)
+
+win64_import_library(comdlg32 "${gui_tests}")
+win64_fixture(file_dialog SOURCE "${gui_tests}/file_dialog.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/comdlg32.lib" HEADERS "${api_header}")
+add_test(NAME win64_m5_file_dialog
+    COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/file_dialog.py"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}/file_dialog.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m5_file_dialog PROPERTIES TIMEOUT 90)
 
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows

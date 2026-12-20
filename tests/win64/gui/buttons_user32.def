@@ -1,0 +1,9 @@
+LIBRARY USER32.dll
+EXPORTS
+    CheckDlgButton
+    CheckRadioButton
+    IsDlgButtonChecked
+    SendDlgItemMessageA
+    GetWindowLongW
+    GetNextDlgGroupItem
+    GetNextDlgTabItem
