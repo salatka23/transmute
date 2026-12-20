@@ -1,5 +1,9 @@
 # The native target uses the Apple SDK. Only the test fixtures use LLVM's
 # Windows target and COFF linker. No Windows SDK or system import libs.
+# Catch calls to newer macOS APIs without a runtime availability check.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options(-Werror=unguarded-availability)
+endif()
 add_library(win64_host
     src/win64/host/darwin/jit_arena.cpp
     src/win64/host/darwin/memory.cpp)
@@ -55,7 +59,17 @@ add_custom_command(OUTPUT "${unicode_pages}"
     DEPENDS "${PROJECT_SOURCE_DIR}/scripts/win64/unicode-types.py" VERBATIM)
 set_source_files_properties(src/win64/runtime/text.cpp PROPERTIES
     OBJECT_DEPENDS "${unicode_pages}" INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/generated")
-find_package(LibXml2 REQUIRED)
+# Keep XML declarations and the linked framework stub in the same SDK.
+# An unrelated pkg-config install can point at an older set of headers.
+if(EXISTS "${CMAKE_OSX_SYSROOT}/usr/include/libxml2/libxml/parser.h" AND
+   EXISTS "${CMAKE_OSX_SYSROOT}/usr/lib/libxml2.tbd")
+    add_library(LibXml2::LibXml2 UNKNOWN IMPORTED)
+    set_target_properties(LibXml2::LibXml2 PROPERTIES
+        IMPORTED_LOCATION "${CMAKE_OSX_SYSROOT}/usr/lib/libxml2.tbd"
+        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_OSX_SYSROOT}/usr/include/libxml2")
+else()
+    find_package(LibXml2 REQUIRED)
+endif()
 add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
     src/win64/runtime/system_exports.cpp src/win64/runtime/desktop_services.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
@@ -79,6 +93,9 @@ add_executable(transmute-win64 src/win64/main.cpp)
 target_link_libraries(transmute-win64 PRIVATE win64_runtime)
 
 if(BUILD_TESTING)
+    add_test(NAME win64_deployment COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/win64/host/deployment.py"
+        "$<TARGET_FILE:transmute-win64>" "${CMAKE_OSX_DEPLOYMENT_TARGET}")
     function(win64_test name file)
         add_executable(win64_${name} tests/win64/${file})
         target_link_libraries(win64_${name} PRIVATE ${ARGN})

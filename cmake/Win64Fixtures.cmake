@@ -75,7 +75,7 @@ set(native_objects)
 foreach(kernel kernel suite)
     set(native_object "${CMAKE_CURRENT_BINARY_DIR}/${kernel}-arm64.o")
     add_custom_command(OUTPUT "${native_object}"
-        COMMAND "${WIN64_clang}" --target=arm64-apple-macos12.0 -O2 -ffreestanding
+        COMMAND "${WIN64_clang}" "--target=arm64-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET}" -O2 -ffreestanding
             -fno-stack-protector -fno-builtin -nostdinc -Wall -Werror -fno-unroll-loops
             -c "${bench_dir}/${kernel}.c" -o "${native_object}"
         DEPENDS "${bench_dir}/${kernel}.c" VERBATIM)

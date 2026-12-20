@@ -1,4 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
+
+# Choose the first Apple Silicon macOS before CMake detects the compiler.
+# Respect explicit toolchain and environment deployment targets.
+option(TRANSMUTE_DARWIN_WIN64 "Build the native Apple Silicon Windows AMD64 runner and tests only" OFF)
+if(TRANSMUTE_DARWIN_WIN64 AND NOT CMAKE_OSX_DEPLOYMENT_TARGET AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "macOS deployment target" FORCE)
+endif()
+
 project(transmute VERSION 0.1.0 LANGUAGES CXX)
 
 set(ALCHEMY_VERSION "${PROJECT_VERSION}" CACHE STRING "Alchemy display version stamped into binaries and releases")
@@ -63,7 +71,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # The reverse direction has its own host, guest ABI and fixture toolchain.
-option(TRANSMUTE_DARWIN_WIN64 "Build the native Apple Silicon Windows AMD64 runner and tests only" OFF)
 if(TRANSMUTE_DARWIN_WIN64)
     if(NOT APPLE OR NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR
        NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64" OR
