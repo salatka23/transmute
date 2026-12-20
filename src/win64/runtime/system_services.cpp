@@ -1,4 +1,5 @@
 #include "win64/runtime/system_services.hpp"
+#include "win64/runtime/loopback.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/desktop_services.hpp"
@@ -21,7 +22,6 @@ using Name = std::string_view;
 using Word = std::uint16_t;
 using Dword = std::uint32_t;
 constexpr unsigned wsa_fault = 10014, wsa_version = 10092, wsa_uninitialized = 10093;
-constexpr unsigned wsa_offline = 10050;
 constexpr Va socket_error = UINT64_MAX;
 
 constexpr Dword bad_class = 0xc0000003u, bad_length = 0xc0000004u, bad_handle = 0xc0000008u;
@@ -244,12 +244,13 @@ static_assert(sizeof(SocketData) == 408 && offsetof(SocketData, description) == 
 
 struct Winsock {
     std::mutex mutex;
+    Loopback loopback;
     unsigned references{};
 
     static bool supports(Name name) {
         constexpr Name names[]{"WSAStartup","WSACleanup","WSAGetLastError","WSASetLastError",
-            "htons","ntohs","htonl","ntohl","socket","WSASocketA","WSASocketW"};
-        return std::ranges::find(names,name) != std::end(names);
+            "htons","ntohs","htonl","ntohl"};
+        return Loopback::supports(name) || std::ranges::find(names,name) != std::end(names);
     }
 
     Va dispatch(Name name, Call& c) {
@@ -257,7 +258,7 @@ struct Winsock {
         if (name == "WSASetLastError") { c.error(static_cast<unsigned>(c.arg(0))); return 0; }
         if (name == "htons" || name == "ntohs") return __builtin_bswap16(static_cast<Word>(c.arg(0)));
         if (name == "htonl" || name == "ntohl") return __builtin_bswap32(static_cast<Dword>(c.arg(0)));
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         if (name == "WSAStartup") {
             const unsigned major = c.arg(0) & 255, minor = (c.arg(0) >> 8) & 255;
             if (!major) return wsa_version;
@@ -270,7 +271,7 @@ struct Winsock {
                 data.udp = 65507;
             } else data.version = major > 2 || minor >= 2 ? data.highest : Word(2 | (minor << 8));
             constexpr char description[] = "Transmute Windows Sockets 2.2";
-            constexpr char status[] = "Offline";
+            constexpr char status[] = "Private loopback only";
             std::memcpy(data.description, description, sizeof(description));
             std::memcpy(data.status, status, sizeof(status));
             try { c.memory.write(c.arg(1), data); }
@@ -279,11 +280,14 @@ struct Winsock {
             return 0;
         }
         if (!references) { c.error(wsa_uninitialized); return socket_error; }
-        if (name == "WSACleanup") { --references; return 0; }
-        // No socket provider is connected to the host. Distinguish an
-        // offline network from a missing WSAStartup for all socket creators.
-        c.error(wsa_offline);
-        return socket_error;
+        if (name == "WSACleanup") {
+            if (!--references) loopback.reset();
+            return 0;
+        }
+        // Keep creation atomic with final cleanup. Release the startup lock
+        // before any wait so a peer can send, close, or cancel the operation.
+        if (name=="accept" || name=="recv" || name=="send" || name=="select") lock.unlock();
+        return loopback.dispatch(name,c).value();
     }
 };
 
@@ -302,19 +306,34 @@ struct SystemServices::Impl {
 
 SystemServices::SystemServices(Files& files, VirtualMemory& vm) : impl_(std::make_unique<Impl>(files, vm)) {}
 SystemServices::~SystemServices() = default;
+void SystemServices::request_stop() { impl_->winsock.loopback.request_stop(); }
 
 std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
     if (library == "ws2_32.dll") {
         switch (ordinal) {
+        case 1: return "accept";
+        case 2: return "bind";
+        case 3: return "closesocket";
+        case 4: return "connect";
+        case 5: return "getpeername";
+        case 6: return "getsockname";
+        case 7: return "getsockopt";
         case 8: return "htonl";
         case 9: return "htons";
+        case 12: return "ioctlsocket";
+        case 13: return "listen";
         case 14: return "ntohl";
         case 15: return "ntohs";
+        case 16: return "recv";
+        case 18: return "select";
+        case 19: return "send";
+        case 22: return "shutdown";
         case 23: return "socket";
         case 111: return "WSAGetLastError";
         case 112: return "WSASetLastError";
         case 115: return "WSAStartup";
         case 116: return "WSACleanup";
+        case 151: return "__WSAFDIsSet";
         }
     }
     return {};

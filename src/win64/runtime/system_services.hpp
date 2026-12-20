@@ -17,6 +17,7 @@ class SystemServices {
 public:
     SystemServices(Files& files, VirtualMemory& vm);
     ~SystemServices();
+    void request_stop();
     SystemServices(const SystemServices&) = delete;
     SystemServices& operator=(const SystemServices&) = delete;
 

@@ -139,6 +139,16 @@ set(api_header "${guest_source}/api.h")
 set(kernel_lib "${guest_dir}/kernel32.lib")
 win64_fixture(managed_redirect SOURCE "${managed_tests}/managed_redirect.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}")
+
+set(loopback_tests "${PROJECT_SOURCE_DIR}/tests/win64/loopback")
+win64_import_library(loopback_kernel32 "${loopback_tests}")
+win64_import_library(loopback_ws2_32 "${loopback_tests}")
+win64_fixture(loopback SOURCE "${loopback_tests}/loopback.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/loopback_kernel32.lib" "${guest_dir}/loopback_ws2_32.lib")
+add_test(NAME win64_m4_loopback COMMAND "${Python3_EXECUTABLE}" -B "${loopback_tests}/verify.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/loopback.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m4_loopback PROPERTIES TIMEOUT 60)
+
 win64_fixture(math64 DLL ENTRY DllMain HEADERS "${api_header}" "${guest_source}/math64.def"
     LINK_FLAGS "/def:${guest_source}/math64.def" /base:0x140000000)
 win64_fixture(late64 DLL ENTRY DllMain HEADERS "${api_header}")

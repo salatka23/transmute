@@ -147,6 +147,7 @@ void Runtime::request_stop() {
     stopping_ = true;
     once_.request_stop();
     process_.request_stop();
+    system_services_.request_stop();
     file_api_.request_stop();
     registry_.request_stop();
     threads_.request_stop();

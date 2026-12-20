@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/loopback.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/runtime/desktop_services.hpp"
 #include "win64/runtime/crt_math.hpp"
@@ -124,6 +125,8 @@ bool Runtime::system_export(Name library, Name name) {
     // The remaining classifications can use prefixes only after checking
     // the complete spelling against the implemented APIs.
     if (!supports(name)) return false;
+    if (name.starts_with("WSA") || Loopback::supports(name) || name == "htons" || name == "htonl" ||
+        name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
     if (Gui::supports(name)) return library == gui_module(name);
     if (Clipboard::supports(name) || name.starts_with("LoadString") || name.starts_with("Char") ||
         name.starts_with("wsprintf") || name.starts_with("wvsprintf")) return library == "user32.dll";
@@ -150,8 +153,6 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("GetProcessImageFileName")) return library == "psapi.dll";
     if (name=="ProcessPrng") return library=="bcryptprimitives.dll";
     if (name.starts_with("BCrypt")) return library == "bcrypt.dll";
-    if (name.starts_with("WSA") || name == "socket" || name == "htons" || name == "htonl" ||
-        name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
     if (name == "GetAdaptersAddresses") return library == "iphlpapi.dll";
     if (name.starts_with("GetUserProfileDirectory")) return library == "userenv.dll";
     if (name == "WinVerifyTrust") return library == "wintrust.dll";
