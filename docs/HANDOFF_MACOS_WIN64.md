@@ -2,7 +2,7 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `0262b8e` passed 53, failed 0, skipped 0, including the official portable x64 7-Zip test. `6739a62b` and `c8b320a3` also passed the targeted shader and service regressions. Commands run from the repository root follow.
+**Latest clean Release gate** at `f06dac5` passed 55, failed 0, skipped 0, including the official portable x64 7-Zip test. Eight GUI/installer regressions passed after `942edd4` and six JIT regressions after `108089d`. Commands run from the repository root follow.
 
 ```sh
 cd ~/Developer/transmute
@@ -46,6 +46,9 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `8e4f9e2a`, `06bce1ea`, `ffd41a91`, `633485c3` | M5 owned Win32 programs, hidden nonactivating AppKit panels, CoreGraphics, CoreText, callbacks, message queues, resources, Unicode text edit, save and reopen |
 | `c34c948e` | Owned x64 installer extracts a resource, registers under HKCU, launches the editor twice and uninstalls without deleting the user's document. A real i386 PE32 bootstrapper reports unsupported WoW64 before entry |
 | `81d59475`, `0262b8e` | Native Metal readback through D3D11 COM vtables. A limited Shader Model 4 translator renders two offscreen draws, 768 covered samples across 6,144 pixels and 24,576 bytes checked, 108,616 translated instructions and zero fallback |
+| `8471add`, `942edd4` | Checked bitmap decoding, guest image lists and group icons, offscreen cursor state |
+| `557ccf9`, `f06dac5` | FMA3 cancellation at ±2^-54, float conversions, YMM upper state and SSSE3/AVX2 horizontal arithmetic checks |
+| `b3a24abc`, `108089d` | Four paired compute kernels, linked integer NEON loops and 48 scalar/vector loop variants |
 | `0b9623ce`, `3509c19a` | Persistent A64 block cache and seeded JIT differential including packed string operations |
 
 ## Machine and capability probes
@@ -61,22 +64,30 @@ Run `sh tests/win64/host/compat_probe.sh build-darwin` on SDK 27. Both signing m
 ## Paired performance
 
 ```sh
-build-darwin/win64_bench build-darwin/fixtures/kernel.exe jit
-build-darwin/win64_bench build-darwin/fixtures/kernel.exe interp
+python3 -B tests/win64/bench/check.py build-darwin/win64_bench build-darwin/fixtures
+build-darwin/win64_bench build-darwin/fixtures/suite.exe jit vector
 ```
 
-Use a quiet machine. LLVM 21.1.8 -O2 compiled the same source twice. Each call performs 262,144 dependent rounds to 0xbe5145d0. Nine paired warm calls alternate AB and BA after a cold first call, excluding PE load. Percent is the median of 100 × native / translated. Totals include cold execution. Peak RSS includes the benchmark harness.
+Use a quiet machine. LLVM 21.1.8 -O2 compiled each source twice. The register kernel performs 262,144 rounds. The other three perform 131,072 each. Python independently derives all four checksums. Nine warm pairs alternate AB and BA after a cold first call, excluding PE load. Percent is the median of 100 × native / translated. Totals include cold execution. Peak RSS includes the benchmark harness.
 
-| Register loop | ARM64 median µs | Guest cold µs | Guest median µs | Native % (min–max) | JIT instructions | Interpreted | Fallback | Peak RSS bytes |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Initial JIT | 493.500 | 36071.125 | 16204.291 | 3.050 (2.718–3.580) | 20971570 | 0 | 0 | 1769472 |
-| Linked JIT | 527.083 | 628.291 | 545.500 | 96.689 (91.773–100.268) | 20971570 | 0 | 0 | 1802240 |
-| Interpreter | 494.042 | 125871.709 | 123804.042 | 0.399 (0.394–0.425) | 0 | 20971570 | 0 | 1769472 |
+| Work | Mode | ARM64 µs | Guest cold µs | Guest warm µs | Native % (min–max) | JIT instructions | Interpreted | Fallback | Peak RSS bytes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| register | jit | 508.042 | 557.500 | 526.166 | 96.555 (94.214–96.624) | 20971570 | 0 | 0 | 1867776 |
+| register | interp | 490.917 | 135757.917 | 128731.458 | 0.386 (0.372–0.402) | 0 | 20971570 | 0 | 1785856 |
+| indexed | jit | 338.792 | 5565.833 | 5385.125 | 6.280 (6.088–6.363) | 17039540 | 0 | 0 | 1884160 |
+| indexed | interp | 329.917 | 124851.000 | 120591.250 | 0.272 (0.266–0.283) | 0 | 17039540 | 0 | 1802240 |
+| calls | jit | 474.208 | 26868.750 | 26615.792 | 1.806 (1.753–1.812) | 16384480 | 0 | 0 | 1900544 |
+| calls | interp | 470.875 | 104607.334 | 102744.375 | 0.458 (0.440–0.468) | 0 | 16384480 | 0 | 1802240 |
+| vector | jit | 526.541 | 568.750 | 527.042 | 99.913 (99.826–102.076) | 14418200 | 0 | 0 | 1900544 |
+| vector | interp | 490.959 | 128014.791 | 124884.958 | 0.394 (0.389–0.418) | 0 | 14418200 | 0 | 1818624 |
 
-With all workers paused the baseline, candidate, candidate, baseline comparison gave 3.149%, 96.583%, 96.689%, 3.818%. Dispatches fell from 2,621,460 to 670. A noisy unisolated 49–150% run was excluded. This narrow result covers scalar loops without memory accesses. It does not measure application throughput.
+These are isolated microbenchmarks on this M1. They exclude loading and application I/O. All builds and tests were paused during measurement. Each experiment used identical native and PE objects in baseline, candidate, candidate, baseline order.
+
+* Scalar link medians were 3.149%, 96.583%, 96.689%, 3.818%. Dispatches fell from 2,621,460 to 670. A noisy unisolated 49–150% run was excluded.
+* Vector link medians were 7.465%, 99.812%, 98.929%, 11.187%. Dispatches fell from 1,310,780 to 390. Every run retired 14,418,200 guest instructions. Unrelated register and memory timing fluctuations are inconclusive. The indexed and call kernels still spend substantial time in the dispatcher.
 
 ## Current blockers and next steps
 
-1. [Portable Notepad++ 8.9.9.1](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) reaches `user32!LoadIconW` at guest return address `0x140106e22` after settings initialization. Extend icon, bitmap and common control support. The guest has no network interface or trust provider. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN.
-2. Broaden paired measurements to indexed loads, direct calls and vector loops. Continue differential ISA tests, including precise exceptions, before accepting optimizations.
+1. [Portable Notepad++ 8.9.9.1](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) creates a hidden window and reaches `comctl32!GetWindowSubclass` (ordinal 411) at guest return address `0x14001fd63`. Extend subclass chains and common controls. The guest has no network interface or trust provider. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN.
+2. Improve indexed loads and conditional calls with guarded linking. Continue differential ISA tests, including precise exceptions, before accepting optimizations.
 3. Exercise more original FX corpus programs and real application behavior. The owned installer, limited graphics layer and guest JIT tests do not establish compatibility with general installers, games, Chrome, Electron or .NET.
