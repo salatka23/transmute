@@ -79,7 +79,7 @@ struct DeviceProfile {
     [[nodiscard]] bool supports_family(std::int64_t family) const;
 };
 
-enum class MemoryKind : std::uint8_t { device_local, host_visible, host_cached };
+enum class MemoryKind : std::uint8_t { device_local, host_visible, host_cached, host_cached_ram };
 
 struct Allocation {
     VkDeviceMemory memory{};
@@ -98,6 +98,7 @@ struct DeviceOptions {
 };
 
 // A recycled bundle for one Metal command buffer (one Vulkan submission).
+struct ShadowBuffer;
 struct CommandContext {
     VkCommandPool pool{};
     std::vector<VkCommandBuffer> buffers;           // allocated from pool, reused in order
@@ -188,7 +189,7 @@ public:
         std::vector<VkCommandBuffer> command_buffers;
         std::vector<VkSemaphoreSubmitInfo> waits, signals;
     };
-    std::uint64_t submit(std::vector<Batch>& batches);
+    std::uint64_t submit(std::vector<Batch>& batches, bool sync_shadows = true);
     // The queue is externally synchronized: presentation (QuartzCore) and
     // submit() take this lock.
     [[nodiscard]] std::mutex& queue_mutex() noexcept { return queue_mutex_; }
@@ -199,7 +200,14 @@ public:
     // Drops high-water tracking before destroying an event's semaphore.
     void forget_semaphore(VkSemaphore semaphore);
     // Runs `record` in a one-shot command buffer, submits it and waits.
-    void immediate(const std::function<void(VkCommandBuffer)>& record);
+    void immediate(const std::function<void(VkCommandBuffer)>& record, bool sync_shadows = true);
+    // Discrete-GPU VRAM-backed coherent shadowing for large MTLStorageModeShared
+    // buffers (GPU reads/writes full-bandwidth DEVICE_LOCAL VRAM; CPU reads/writes
+    // cached system RAM with demand-paged GPU DMA sync on fault/submit).
+    [[nodiscard]] bool use_shadowed_shared() const noexcept { return use_shadowed_shared_; }
+    [[nodiscard]] std::shared_ptr<ShadowBuffer> create_shadow_buffer(VkBuffer vram_buffer, VkDeviceSize length,
+                                                                     std::uint8_t*& host_out);
+    void destroy_shadow_buffer(const std::shared_ptr<ShadowBuffer>& shadow);
     // New images start in UNDEFINED; the next submission (of any command
     // buffer) first moves every queued image to VK_IMAGE_LAYOUT_GENERAL, so a
     // texture is in GENERAL before any GPU work can reference it.
@@ -276,6 +284,18 @@ public:
 private:
     std::mutex pipeline_creation_mutex_;
     bool serial_pipelines_{};
+    bool use_shadowed_shared_{};
+    std::mutex shadow_mutex_;
+    std::vector<std::shared_ptr<ShadowBuffer>> shadow_buffers_;
+    VkBuffer shadow_staging_buffer_{};
+    Allocation shadow_staging_memory_;
+    VkDeviceSize shadow_staging_size_{};
+    void ensure_shadow_staging(VkDeviceSize bytes);
+    void destroy_shadow_staging();
+    void copy_host_to_vram(VkBuffer vram, const std::uint8_t* src, VkDeviceSize length);
+    void copy_vram_to_host(VkBuffer vram, std::uint8_t* dst, VkDeviceSize length);
+    void sync_shadows_for_submit();
+    friend long __stdcall shadow_buffer_veh(void* exception_pointers);
     struct Block {
         VkDeviceMemory memory{};
         VkDeviceSize size{};

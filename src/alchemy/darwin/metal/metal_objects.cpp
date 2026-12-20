@@ -179,10 +179,26 @@ struct FunctionHandleState final : Held {
     std::string name;
     Address name_object{};
 };
+struct IftGpuTable {
+    std::uint32_t func_ids[16]{};
+    std::uint64_t buffers[16]{};
+    std::uint64_t tlas_masks_table{};
+};
+
+std::uint32_t ift_name_hash(std::string_view s) {
+    std::uint32_t h = 2166136261u;
+    for (const unsigned char c : s) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
 struct FunctionTableState final : Held {
     Address device{};
     std::uint64_t count{};
     bool intersection{};
+    std::shared_ptr<Buffer> gpu_table;
     std::map<std::uint64_t, Address> functions;
     std::map<std::uint64_t, std::pair<Address, std::uint64_t>> buffers;
 };
@@ -631,12 +647,28 @@ void install_bindings(Address cls, std::string_view prefix, Stage stage, bool at
     }), false, "v@:@Q");
     // Visible/intersection function tables are accepted for setup bookkeeping
     // (supportsFunctionPointers remains NO; no indirect callable dispatch).
-    for (const auto* suffix : {"setVisibleFunctionTable:atBufferIndex:", "setIntersectionFunctionTable:atBufferIndex:"})
-        r.method(cls, name(suffix), on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
-                 false, "v@:@Q");
-    for (const auto* suffix : {"setVisibleFunctionTables:withBufferRange:", "setIntersectionFunctionTables:withBufferRange:"})
-        r.method(cls, name(suffix), on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
-                 false, "v@:^@{_NSRange=QQ}");
+    r.method(cls, name("setVisibleFunctionTable:atBufferIndex:"),
+             on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
+             false, "v@:@Q");
+    r.method(cls, name("setIntersectionFunctionTable:atBufferIndex:"),
+             on<EncoderState>(what, [stage](EncoderState& e, CpuState& s, GuestMemory&) {
+                 ensure_active(e);
+                 if (const auto t = optional_state<FunctionTableState>(s.x[2]); t && t->gpu_table)
+                     e.commands->set_buffer(stage, static_cast<std::uint32_t>(s.x[3]), t->gpu_table, 0);
+             }),
+             false, "v@:@Q");
+    r.method(cls, name("setVisibleFunctionTables:withBufferRange:"),
+             on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
+             false, "v@:^@{_NSRange=QQ}");
+    r.method(cls, name("setIntersectionFunctionTables:withBufferRange:"),
+             on<EncoderState>(what, [stage](EncoderState& e, CpuState& s, GuestMemory& m) {
+                 ensure_active(e);
+                 for (std::uint64_t i = 0; i < s.x[4]; ++i) {
+                     if (const auto t = optional_state<FunctionTableState>(m.read64(s.x[2] + 8 * i)); t && t->gpu_table)
+                         e.commands->set_buffer(stage, static_cast<std::uint32_t>(s.x[3] + i), t->gpu_table, 0);
+                 }
+             }),
+             false, "v@:^@{_NSRange=QQ}");
 }
 
 void install_encoder_common(Address cls) {
@@ -2404,6 +2436,7 @@ void install_library_and_function() {
         case msl::Stage::vertex: s.x[0] = 1; break;
         case msl::Stage::fragment: s.x[0] = 2; break;
         case msl::Stage::kernel: s.x[0] = 3; break;
+        case msl::Stage::intersection: s.x[0] = 6; break;
         case msl::Stage::mesh: s.x[0] = 7; break;
         case msl::Stage::object: s.x[0] = 8; break;
         }
@@ -2544,8 +2577,9 @@ void install_library_and_function() {
                 const auto kind = argument.pointer                                        ? data_type_pointer
                                   : argument.resource == Resource::texture                ? data_type_texture
                                   : argument.resource == Resource::sampler                ? data_type_sampler
-                                  : argument.resource == Resource::acceleration_structure    ? data_type_instance_acceleration_structure
-                                  : argument.resource == Resource::indirect_command_buffer   ? data_type_indirect_command_buffer
+                                  : argument.resource == Resource::acceleration_structure       ? data_type_instance_acceleration_structure
+                                  : argument.resource == Resource::indirect_command_buffer      ? data_type_indirect_command_buffer
+                                  : argument.resource == Resource::intersection_function_table  ? data_type_intersection_function_table
                                   : !argument.nested.empty()                              ? 1U
                                                                                           : static_cast<std::uint32_t>(data_type(reflection, argument.type));
                 std::shared_ptr<ArgumentEncoderState> nested;
@@ -2984,6 +3018,14 @@ void install_pipeline_states() {
         t->device = device;
         t->intersection = intersection;
         t->count = descriptor_u64(desc, "functionCount");
+        if (intersection) {
+            const auto dev = device_of_object(device);
+            t->gpu_table = Buffer::create(dev, sizeof(IftGpuTable), {StorageMode::shared, 1});
+            if (auto* ptr = reinterpret_cast<IftGpuTable*>(t->gpu_table->contents())) {
+                std::memset(ptr, 0, sizeof(IftGpuTable));
+                ptr->tlas_masks_table = AccelerationStructure::tlas_mask_table_address(*dev);
+            }
+        }
         return r.create(intersection ? classes.intersection_function_table : classes.visible_function_table, std::move(t));
     };
     r.method(classes.render_pipeline, "functionHandleWithFunction:stage:", on<RenderPipelineObject>("MTLRenderPipelineState",
@@ -3169,6 +3211,7 @@ void install_argument_encoder() {
         if (object) {
             const auto as = accel_of(object);
             id = as->bindless_slot();
+            if (!id) id = as->device_address;
             if (!id)
                 throw std::runtime_error("Alchemy Metal: this acceleration structure cannot be in an argument buffer "
                                          "(device lacks descriptorBindingAccelerationStructureUpdateAfterBind, set is full, "
@@ -5076,37 +5119,61 @@ void install_objects(Runtime& r) {
                 if (!h.name_object) h.name_object = r.cf.string(h.name);
                 s.x[0] = h.name_object;
             }), false, "@@:");
+        const auto set_ift_func = [](FunctionTableState& t, std::uint64_t idx, Address fn_handle) {
+            if (idx >= t.count) throw std::out_of_range("Metal function table index out of range");
+            t.functions[idx] = fn_handle;
+            if (t.gpu_table && idx < 16) {
+                std::uint32_t id = 0;
+                if (const auto h = optional_state<FunctionHandleState>(fn_handle); h && !h->name.empty())
+                    id = ift_name_hash(h->name);
+                if (auto* tbl = reinterpret_cast<IftGpuTable*>(t.gpu_table->contents())) tbl->func_ids[idx] = id;
+            }
+        };
+        const auto set_ift_buf = [](FunctionTableState& t, std::uint64_t idx, Address buf_obj, std::uint64_t off) {
+            t.buffers[idx] = {buf_obj, off};
+            if (t.gpu_table && idx < 16) {
+                const auto buf = buffer_of(buf_obj);
+                const std::uint64_t addr = buf ? (buf->address + off) : 0ULL;
+                if (auto* tbl = reinterpret_cast<IftGpuTable*>(t.gpu_table->contents())) tbl->buffers[idx] = addr;
+            }
+        };
         for (const auto tcls : {classes.visible_function_table, classes.intersection_function_table}) {
             install_label(tcls);
             install_device_getter(tcls);
             install_purgeable_state(tcls);
-            r.method(tcls, "gpuResourceID", [](CpuState& s, GuestMemory&) { s.x[0] = s.x[0]; }, false, "Q@:");
-            r.method(tcls, "setFunction:atIndex:", on<FunctionTableState>("MTLFunctionTable",
+            r.method(tcls, "gpuResourceID", on<FunctionTableState>("MTLFunctionTable",
                 [](FunctionTableState& t, CpuState& s, GuestMemory&) {
-                    if (s.x[3] >= t.count) throw std::out_of_range("Metal function table index out of range");
-                    t.functions[s.x[3]] = s.x[2];
+                    s.x[0] = t.gpu_table ? t.gpu_table->address : s.x[0];
+                }), false, "Q@:");
+            r.method(tcls, "setFunction:atIndex:", on<FunctionTableState>("MTLFunctionTable",
+                [set_ift_func](FunctionTableState& t, CpuState& s, GuestMemory&) {
+                    set_ift_func(t, s.x[3], s.x[2]);
                 }), false, "v@:@Q");
             r.method(tcls, "setFunctions:withRange:", on<FunctionTableState>("MTLFunctionTable",
-                [](FunctionTableState& t, CpuState& s, GuestMemory& m) {
-                    for (std::uint64_t i = 0; i < s.x[4]; ++i) {
-                        if (s.x[3] + i >= t.count) throw std::out_of_range("Metal function table index out of range");
-                        t.functions[s.x[3] + i] = m.read64(s.x[2] + 8 * i);
-                    }
+                [set_ift_func](FunctionTableState& t, CpuState& s, GuestMemory& m) {
+                    for (std::uint64_t i = 0; i < s.x[4]; ++i) set_ift_func(t, s.x[3] + i, m.read64(s.x[2] + 8 * i));
                 }), false, "v@:^@{_NSRange=QQ}");
         }
         r.method(classes.intersection_function_table, "setBuffer:offset:atIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
-            [](FunctionTableState& t, CpuState& s, GuestMemory&) { t.buffers[s.x[4]] = {s.x[2], s.x[3]}; }), false, "v@:@QQ");
+            [set_ift_buf](FunctionTableState& t, CpuState& s, GuestMemory&) { set_ift_buf(t, s.x[4], s.x[2], s.x[3]); }), false, "v@:@QQ");
         r.method(classes.intersection_function_table, "setBuffers:offsets:withRange:", on<FunctionTableState>("MTLIntersectionFunctionTable",
-            [](FunctionTableState& t, CpuState& s, GuestMemory& m) {
+            [set_ift_buf](FunctionTableState& t, CpuState& s, GuestMemory& m) {
                 for (std::uint64_t i = 0; i < s.x[5]; ++i)
-                    t.buffers[s.x[4] + i] = {m.read64(s.x[2] + 8 * i), m.read64(s.x[3] + 8 * i)};
+                    set_ift_buf(t, s.x[4] + i, m.read64(s.x[2] + 8 * i), m.read64(s.x[3] + 8 * i));
             }), false, "v@:^@^Q{_NSRange=QQ}");
         r.method(classes.intersection_function_table, "setVisibleFunctionTable:atBufferIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
             [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:@Q");
         r.method(classes.intersection_function_table, "setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
-            [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:QQ");
+            [](FunctionTableState& t, CpuState& s, GuestMemory&) {
+                if (t.gpu_table && s.x[3] < 16)
+                    if (auto* tbl = reinterpret_cast<IftGpuTable*>(t.gpu_table->contents())) tbl->func_ids[s.x[3]] = 0;
+            }), false, "v@:QQ");
         r.method(classes.intersection_function_table, "setOpaqueTriangleIntersectionFunctionWithSignature:withRange:", on<FunctionTableState>("MTLIntersectionFunctionTable",
-            [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:Q{_NSRange=QQ}");
+            [](FunctionTableState& t, CpuState& s, GuestMemory&) {
+                if (t.gpu_table)
+                    if (auto* tbl = reinterpret_cast<IftGpuTable*>(t.gpu_table->contents()))
+                        for (std::uint64_t i = 0; i < s.x[4] && s.x[3] + i < 16; ++i) tbl->func_ids[s.x[3] + i] = 0;
+            }), false, "v@:Q{_NSRange=QQ}");
     }
     install_counters(r);
     r.method(classes.log_state, "addLogHandler:", [](CpuState& s, GuestMemory&) {

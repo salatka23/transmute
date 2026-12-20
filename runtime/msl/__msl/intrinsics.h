@@ -119,6 +119,7 @@ uint __msl_rq_candidate_prim_id(uint slot);
 uint __msl_rq_candidate_geom_id(uint slot);
 uint __msl_rq_candidate_inst_id(uint slot);
 uint __msl_rq_candidate_inst_custom_id(uint slot);
+uint __msl_rq_candidate_sbt_offset(uint slot);
 bool __msl_rq_candidate_front_face(uint slot);
 
 // Metal 3 object and mesh shaders (SPV_EXT_mesh_shader).

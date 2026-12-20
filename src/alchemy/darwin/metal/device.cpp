@@ -21,6 +21,13 @@
 #include <sstream>
 #include <thread>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
+
 // Metal on Vulkan device creation, memory, submission and recycling. See
 // device.hpp.
 namespace alchemy::metal {
@@ -713,6 +720,18 @@ void Device::build_profile() {
         for (std::string item; std::getline(list, item, ',');)
             if (!item.empty()) p.families.push_back(std::stoll(item));
     }
+#ifdef _WIN32
+    // Enable VRAM-backed coherent shadowing for large MTLStorageModeShared
+    // buffers on discrete GPUs (where DEVICE_LOCAL memory is not HOST_CACHED).
+    // GPU shaders read/write full-bandwidth DEVICE_LOCAL VRAM while the CPU
+    // reads/writes cached system RAM, with demand-paged GPU DMA sync on fault.
+    bool has_device_local_cached = false;
+    const auto dlc = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (std::uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i)
+        if ((memory_properties.memoryTypes[i].propertyFlags & dlc) == dlc) has_device_local_cached = true;
+    use_shadowed_shared_ = !has_device_local_cached && environment("ALCHEMY_METAL_SHADOW_SHARED") != "0";
+#endif
 }
 
 Device::~Device() {
@@ -721,6 +740,7 @@ Device::~Device() {
         return;
     }
     vk.vkDeviceWaitIdle(device);
+    destroy_shadow_staging();
     {
         std::lock_guard lock(deferred_mutex_);
         for (auto& item : deferred_) item.destroy();
@@ -803,6 +823,16 @@ std::optional<std::uint32_t> Device::memory_type(std::uint32_t bits, MemoryKind 
         if (found == UINT32_MAX) found = pick(host, 0, false);
         break;
     case MemoryKind::host_cached:
+        // Prefer device-local + host-cached (APUs), then a large ReBAR
+        // device-local + host-visible heap so small/medium shared buffers
+        // (scene tables, shader nodes, lights) stay in VRAM; >= 1 MiB shared
+        // buffers use VRAM-backed coherent shadowing for fast CPU readback.
+        found = pick(host, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
+        if (found == UINT32_MAX) found = pick(host, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+        if (found == UINT32_MAX) found = pick(host, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, false);
+        if (found == UINT32_MAX) found = pick(host, 0, false);
+        break;
+    case MemoryKind::host_cached_ram:
         found = pick(host, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, false);
         if (found == UINT32_MAX) found = pick(host, 0, false);
         break;
@@ -935,8 +965,243 @@ void Device::cancel_initial_layout(VkImage image) {
     initial_layouts_.erase(image);
 }
 
-std::uint64_t Device::submit(std::vector<Batch>& batches) {
+// ---- discrete-GPU coherent VRAM shadowing for shared buffers --------------------
+
+enum class ShadowState : std::uint8_t { host_dirty, synced_clean, gpu_dirty };
+
+struct ShadowBuffer {
+    Device* device{};
+    VkBuffer vram_buffer{};
+    VkDeviceSize length{};
+    void* mapping_handle{};   // Win32 HANDLE from CreateFileMappingW
+    std::uint8_t* host_ptr{}; // Guest-visible view (toggled NOACCESS/READONLY/READWRITE)
+    std::uint8_t* rw_ptr{};   // Internal always-READWRITE alias of the exact same physical pages
+    std::size_t host_size{};
+    ShadowState state{ShadowState::host_dirty};
+    bool destroyed{};
+};
+
+#ifdef _WIN32
+namespace {
+
+std::mutex g_shadow_registry_mutex;
+std::vector<std::shared_ptr<ShadowBuffer>> g_shadow_registry;
+void* g_shadow_veh_handle = nullptr;
+
+constexpr VkDeviceSize kShadowStagingMax = 32ULL << 20;
+
+} // namespace
+
+long __stdcall shadow_buffer_veh(void* exception_pointers) {
+    auto* info = static_cast<EXCEPTION_POINTERS*>(exception_pointers);
+    if (!info || !info->ExceptionRecord || info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const auto fault_addr = static_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
+    const bool is_write = info->ExceptionRecord->ExceptionInformation[0] == 1;
+    std::shared_ptr<ShadowBuffer> entry;
+    {
+        std::lock_guard lock(g_shadow_registry_mutex);
+        for (const auto& s : g_shadow_registry) {
+            const auto base = reinterpret_cast<std::uintptr_t>(s->host_ptr);
+            if (fault_addr >= base && fault_addr < base + s->host_size) {
+                entry = s;
+                break;
+            }
+        }
+    }
+    if (!entry) return EXCEPTION_CONTINUE_SEARCH;
+    Device* dev = entry->device;
+    std::lock_guard lock(dev->shadow_mutex_);
+    if (entry->destroyed) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD old_protect = 0;
+    if (entry->state == ShadowState::gpu_dirty) {
+        const auto last = dev->submitted_value();
+        if (last > 0) dev->wait(last, UINT64_MAX);
+        // Download into the permanently-READWRITE alias while host_ptr stays
+        // PAGE_NOACCESS, so concurrent reader threads stay parked on shadow_mutex_
+        // until the entire GPU->CPU transfer has completed.
+        dev->copy_vram_to_host(entry->vram_buffer, entry->rw_ptr, entry->length);
+        if (is_write) {
+            VirtualProtect(entry->host_ptr, entry->host_size, PAGE_READWRITE, &old_protect);
+            entry->state = ShadowState::host_dirty;
+        } else {
+            VirtualProtect(entry->host_ptr, entry->host_size, PAGE_READONLY, &old_protect);
+            entry->state = ShadowState::synced_clean;
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (entry->state == ShadowState::synced_clean && is_write) {
+        VirtualProtect(entry->host_ptr, entry->host_size, PAGE_READWRITE, &old_protect);
+        entry->state = ShadowState::host_dirty;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Another thread already upgraded the page protection while we waited.
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+
+void Device::ensure_shadow_staging(VkDeviceSize bytes) {
+#ifdef _WIN32
+    const auto want = std::min<VkDeviceSize>(std::max<VkDeviceSize>(bytes, 4096), kShadowStagingMax);
+    if (shadow_staging_buffer_ && shadow_staging_size_ >= want) return;
+    destroy_shadow_staging();
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = want;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    check(vk.vkCreateBuffer(device, &info, nullptr, &shadow_staging_buffer_), "vkCreateBuffer(shadow staging)");
+    VkMemoryRequirements req{};
+    vk.vkGetBufferMemoryRequirements(device, shadow_staging_buffer_, &req);
+    shadow_staging_memory_ = allocate(req, MemoryKind::host_cached_ram, false);
+    check(vk.vkBindBufferMemory(device, shadow_staging_buffer_, shadow_staging_memory_.memory,
+                                shadow_staging_memory_.offset),
+          "vkBindBufferMemory(shadow staging)");
+    shadow_staging_size_ = want;
+#else
+    (void)bytes;
+#endif
+}
+
+void Device::destroy_shadow_staging() {
+    if (shadow_staging_buffer_) {
+        vk.vkDestroyBuffer(device, shadow_staging_buffer_, nullptr);
+        shadow_staging_buffer_ = VK_NULL_HANDLE;
+    }
+    if (shadow_staging_memory_.memory) free(shadow_staging_memory_);
+    shadow_staging_size_ = 0;
+}
+
+void Device::copy_host_to_vram(VkBuffer vram, const std::uint8_t* src, VkDeviceSize length) {
+#ifdef _WIN32
+    ensure_shadow_staging(length);
+    for (VkDeviceSize offset = 0; offset < length; offset += shadow_staging_size_) {
+        const auto chunk = std::min(shadow_staging_size_, length - offset);
+        std::memcpy(shadow_staging_memory_.mapped, src + offset, static_cast<std::size_t>(chunk));
+        immediate([&](VkCommandBuffer cmd) {
+            const VkBufferCopy copy{0, offset, chunk};
+            vk.vkCmdCopyBuffer(cmd, shadow_staging_buffer_, vram, 1, &copy);
+        }, /*sync_shadows=*/false);
+    }
+#else
+    (void)vram; (void)src; (void)length;
+#endif
+}
+
+void Device::copy_vram_to_host(VkBuffer vram, std::uint8_t* dst, VkDeviceSize length) {
+#ifdef _WIN32
+    ensure_shadow_staging(length);
+    for (VkDeviceSize offset = 0; offset < length; offset += shadow_staging_size_) {
+        const auto chunk = std::min(shadow_staging_size_, length - offset);
+        immediate([&](VkCommandBuffer cmd) {
+            const VkBufferCopy copy{offset, 0, chunk};
+            vk.vkCmdCopyBuffer(cmd, vram, shadow_staging_buffer_, 1, &copy);
+        }, /*sync_shadows=*/false);
+        std::memcpy(dst + offset, shadow_staging_memory_.mapped, static_cast<std::size_t>(chunk));
+    }
+#else
+    (void)vram; (void)dst; (void)length;
+#endif
+}
+
+std::shared_ptr<ShadowBuffer> Device::create_shadow_buffer(VkBuffer vram_buffer, VkDeviceSize length,
+                                                           std::uint8_t*& host_out) {
+#ifdef _WIN32
+    const auto host_size = static_cast<std::size_t>((length + 4095ULL) & ~4095ULL);
+    const DWORD size_hi = static_cast<DWORD>((static_cast<std::uint64_t>(host_size) >> 32) & 0xffffffffULL);
+    const DWORD size_lo = static_cast<DWORD>(static_cast<std::uint64_t>(host_size) & 0xffffffffULL);
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, size_hi, size_lo, nullptr);
+    if (!mapping) throw VulkanError("Alchemy Metal: CreateFileMappingW failed for shadowed shared buffer");
+    auto* ptr = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, host_size));
+    auto* rw = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, host_size));
+    if (!ptr || !rw) {
+        if (ptr) UnmapViewOfFile(ptr);
+        if (rw) UnmapViewOfFile(rw);
+        CloseHandle(mapping);
+        throw VulkanError("Alchemy Metal: MapViewOfFile failed for shadowed shared buffer");
+    }
+    auto entry = std::make_shared<ShadowBuffer>();
+    entry->device = this;
+    entry->vram_buffer = vram_buffer;
+    entry->length = length;
+    entry->mapping_handle = mapping;
+    entry->host_ptr = ptr;
+    entry->rw_ptr = rw;
+    entry->host_size = host_size;
+    entry->state = ShadowState::host_dirty;
+    {
+        std::lock_guard lock(g_shadow_registry_mutex);
+        if (!g_shadow_veh_handle)
+            g_shadow_veh_handle = AddVectoredExceptionHandler(1, reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(shadow_buffer_veh));
+        g_shadow_registry.push_back(entry);
+    }
+    {
+        std::lock_guard lock(shadow_mutex_);
+        shadow_buffers_.push_back(entry);
+    }
+    host_out = ptr;
+    return entry;
+#else
+    (void)vram_buffer; (void)length; host_out = nullptr;
+    return nullptr;
+#endif
+}
+
+void Device::destroy_shadow_buffer(const std::shared_ptr<ShadowBuffer>& shadow) {
+#ifdef _WIN32
+    if (!shadow) return;
+    {
+        std::lock_guard lock(g_shadow_registry_mutex);
+        std::erase(g_shadow_registry, shadow);
+    }
+    {
+        std::lock_guard lock(shadow_mutex_);
+        shadow->destroyed = true;
+        std::erase(shadow_buffers_, shadow);
+    }
+    if (shadow->host_ptr) {
+        UnmapViewOfFile(shadow->host_ptr);
+        shadow->host_ptr = nullptr;
+    }
+    if (shadow->rw_ptr) {
+        UnmapViewOfFile(shadow->rw_ptr);
+        shadow->rw_ptr = nullptr;
+    }
+    if (shadow->mapping_handle) {
+        CloseHandle(static_cast<HANDLE>(shadow->mapping_handle));
+        shadow->mapping_handle = nullptr;
+    }
+#else
+    (void)shadow;
+#endif
+}
+
+void Device::sync_shadows_for_submit() {
+#ifdef _WIN32
+    if (shadow_buffers_.empty()) return;
+    DWORD old_protect = 0;
+    for (const auto& s : shadow_buffers_) {
+        if (s->state == ShadowState::host_dirty) {
+            VirtualProtect(s->host_ptr, s->host_size, PAGE_READONLY, &old_protect);
+            copy_host_to_vram(s->vram_buffer, s->rw_ptr, s->length);
+            s->state = ShadowState::synced_clean;
+        }
+    }
+    for (const auto& s : shadow_buffers_) {
+        if (s->state == ShadowState::synced_clean) {
+            VirtualProtect(s->host_ptr, s->host_size, PAGE_NOACCESS, &old_protect);
+            s->state = ShadowState::gpu_dirty;
+        }
+    }
+#endif
+}
+
+std::uint64_t Device::submit(std::vector<Batch>& batches, bool sync_shadows) {
     if (batches.empty()) batches.emplace_back();
+    std::unique_lock shadow_lock(shadow_mutex_, std::defer_lock);
+    if (sync_shadows && use_shadowed_shared_) {
+        shadow_lock.lock();
+        sync_shadows_for_submit();
+    }
     std::uint64_t value{};
     std::optional<CommandContext> initial;
     // Held until the submission is recorded in submitted_, so a texture
@@ -1050,6 +1315,7 @@ std::uint64_t Device::submit(std::vector<Batch>& batches) {
         submitted_.store(value);
     }
     layout_lock.unlock();
+    if (shadow_lock.owns_lock()) shadow_lock.unlock();
     if (auto dirty = cache_dirty_ms_.load(std::memory_order_relaxed); dirty) {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1085,7 +1351,7 @@ void Device::forget_semaphore(VkSemaphore semaphore) {
     semaphore_high_water_.erase(semaphore);
 }
 
-void Device::immediate(const std::function<void(VkCommandBuffer)>& record) {
+void Device::immediate(const std::function<void(VkCommandBuffer)>& record, bool sync_shadows) {
     auto context = acquire_commands();
     VkCommandBuffer buffer{};
     VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1118,7 +1384,7 @@ void Device::immediate(const std::function<void(VkCommandBuffer)>& record) {
     check(vk.vkEndCommandBuffer(buffer), "vkEndCommandBuffer");
     std::vector<Batch> batches(1);
     batches[0].command_buffers.push_back(buffer);
-    const auto value = submit(batches);
+    const auto value = submit(batches, sync_shadows);
     wait(value, UINT64_MAX);
     recycle_commands(std::move(context));
     collect();

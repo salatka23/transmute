@@ -98,7 +98,7 @@
 
 namespace alchemy::msl {
 
-enum class Stage : std::uint32_t { vertex, fragment, kernel, object, mesh };
+enum class Stage : std::uint32_t { vertex, fragment, kernel, object, mesh, intersection };
 
 [[nodiscard]] constexpr std::uint32_t stage_descriptor_set(Stage stage) noexcept {
     switch (stage) {
@@ -248,7 +248,8 @@ struct BufferBinding {
     // and sampler members (M2) are MTLResourceIDs (8 bytes): the shader indexes
     // the bindless set (bindless_descriptor_set) with them.
     struct Argument {
-        enum class Resource : std::uint32_t { data, texture, sampler, acceleration_structure, indirect_command_buffer };
+        enum class Resource : std::uint32_t { data, texture, sampler, acceleration_structure, indirect_command_buffer,
+            intersection_function_table };
         std::string name;
         std::uint32_t id{};               // [[id(n)]]; an array takes ids id .. id + count - 1
         std::uint32_t count{1};           // elements of an array member

@@ -123,12 +123,16 @@ std::shared_ptr<Buffer> Buffer::create(std::shared_ptr<Device> device, VkDeviceS
     if (length >= 65536)
         requirements.alignment = std::max<VkDeviceSize>(
             requirements.alignment, Texture::linear_alignment(result->device, pixel_format::rgba8_unorm).offset);
-    result->memory = d.allocate(requirements, buffer_memory(options), false);
+    const bool shadow = d.use_shadowed_shared() &&
+                        (options.storage == StorageMode::shared || options.storage == StorageMode::managed) &&
+                        options.cpu_cache_mode == 0 && length >= (1ULL << 20);
+    result->memory = d.allocate(requirements, shadow ? MemoryKind::device_local : buffer_memory(options), false);
     check(d.vk.vkBindBufferMemory(d.device, result->buffer, result->memory.memory, result->memory.offset),
           "vkBindBufferMemory");
     VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     address.buffer = result->buffer;
     result->address = d.vk.vkGetBufferDeviceAddress(d.device, &address);
+    if (shadow) result->shadow_ = d.create_shadow_buffer(result->buffer, length, result->shadow_host_);
     return result;
 }
 
@@ -194,6 +198,12 @@ std::shared_ptr<Buffer> Buffer::import_host(std::shared_ptr<Device> device, std:
     info.pNext = &external;
     info.size = span;
     info.usage = all_buffer_usage;
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (d.acceleration_structure) {
+        info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    }
+#endif
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (d.vk.vkCreateBuffer(d.device, &info, nullptr, &result->buffer) != VK_SUCCESS) {
         result->buffer = VK_NULL_HANDLE;
@@ -231,6 +241,11 @@ std::shared_ptr<Buffer> Buffer::import_host(std::shared_ptr<Device> device, std:
 Buffer::~Buffer() {
     if (!buffer) return;
     Device* owner = device.get();
+    if (shadow_) {
+        owner->destroy_shadow_buffer(shadow_);
+        shadow_.reset();
+        shadow_host_ = nullptr;
+    }
     auto handle = buffer;
     auto allocation = memory;
     if (imported_) {
@@ -1142,7 +1157,71 @@ std::shared_ptr<AccelerationStructure> AccelerationStructure::create_placed(std:
 namespace {
 std::mutex g_accel_slot_mutex;
 std::map<std::pair<const Device*, std::uint32_t>, std::uint64_t> g_accel_slot_addresses;
+
+struct TlasMaskTable {
+    static constexpr std::size_t kCapacity = 1024;
+    Device* device{};
+    VkBuffer buffer{};
+    Allocation memory;
+    std::uint64_t address{};
+    std::mutex mutex;
+
+    static TlasMaskTable& of(Device& d) {
+        return d.extension<TlasMaskTable>("tlas_mask_table", [&d] {
+            auto t = std::make_shared<TlasMaskTable>();
+            t->device = &d;
+            VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            info.size = kCapacity * sizeof(std::uint64_t);
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            check(d.vk.vkCreateBuffer(d.device, &info, nullptr, &t->buffer), "vkCreateBuffer(tlas_mask_table)");
+            VkMemoryRequirements req{};
+            d.vk.vkGetBufferMemoryRequirements(d.device, t->buffer, &req);
+            t->memory = d.allocate(req, MemoryKind::host_visible, false);
+            check(d.vk.vkBindBufferMemory(d.device, t->buffer, t->memory.memory, t->memory.offset),
+                  "vkBindBufferMemory(tlas_mask_table)");
+            if (t->memory.mapped) std::memset(t->memory.mapped, 0, kCapacity * sizeof(std::uint64_t));
+            VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            ai.buffer = t->buffer;
+            t->address = d.vk.vkGetBufferDeviceAddress(d.device, &ai);
+            return t;
+        });
+    }
+
+    void set(std::uint32_t slot, std::uint64_t ptr) {
+        if (slot >= kCapacity || !memory.mapped) return;
+        std::lock_guard lock(mutex);
+        reinterpret_cast<std::uint64_t*>(memory.mapped)[slot] = ptr;
+    }
+
+    void cleanup() {
+        if (buffer) {
+            device->vk.vkDestroyBuffer(device->device, buffer, nullptr);
+            buffer = VK_NULL_HANDLE;
+        }
+        if (memory.memory) device->free(memory);
+        address = 0;
+    }
+};
 } // namespace
+
+std::uint64_t AccelerationStructure::tlas_mask_table_address(Device& device) {
+    return TlasMaskTable::of(device).address;
+}
+
+void AccelerationStructure::set_instance_masks(std::span<const std::uint32_t> masks) {
+    std::lock_guard lock(mutex_);
+    if (masks.empty()) {
+        instance_masks_.reset();
+        if (bindless_slot_) TlasMaskTable::of(*device).set(bindless_slot_, 0);
+        return;
+    }
+    const auto bytes = static_cast<VkDeviceSize>(masks.size() * sizeof(std::uint32_t));
+    if (!instance_masks_ || instance_masks_->length < bytes)
+        instance_masks_ = Buffer::create(device, bytes, {StorageMode::shared, 1});
+    if (auto* p = instance_masks_->contents()) std::memcpy(p, masks.data(), static_cast<std::size_t>(bytes));
+    if (bindless_slot_) TlasMaskTable::of(*device).set(bindless_slot_, instance_masks_->address);
+}
 
 AccelerationStructure::~AccelerationStructure() {
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
@@ -1154,6 +1233,7 @@ AccelerationStructure::~AccelerationStructure() {
             g_accel_slot_addresses.erase({owner, slot});
         }
         owner->defer([owner, slot] {
+            TlasMaskTable::of(*owner).set(slot, 0);
             if (auto* b = Bindless::of(*owner)) b->remove_acceleration_structure(slot);
         });
     }
@@ -1171,7 +1251,7 @@ std::uint32_t AccelerationStructure::bindless_slot() {
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     std::lock_guard lock(mutex_);
     if (bindless_slot_) return bindless_slot_;
-    if (!handle) return 0;
+    if (!handle || kind != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) return 0;
     auto* bindless = Bindless::of(*device);
     if (!bindless) return 0;
     bindless_slot_ = bindless->add_acceleration_structure(handle);
@@ -1179,6 +1259,7 @@ std::uint32_t AccelerationStructure::bindless_slot() {
         std::lock_guard map_lock(g_accel_slot_mutex);
         g_accel_slot_addresses[{device.get(), bindless_slot_}] = device_address;
     }
+    if (bindless_slot_) TlasMaskTable::of(*device).set(bindless_slot_, instance_masks_ ? instance_masks_->address : 0);
     return bindless_slot_;
 #else
     return 0;
@@ -1210,7 +1291,10 @@ void AccelerationStructure::ensure_created(bool top_level) {
             g_accel_slot_addresses.erase({owner, old_slot});
         }
         owner->defer([owner, old, old_slot] {
-            if (old_slot) if (auto* b = Bindless::of(*owner)) b->remove_acceleration_structure(old_slot);
+            if (old_slot) {
+                TlasMaskTable::of(*owner).set(old_slot, 0);
+                if (auto* b = Bindless::of(*owner)) b->remove_acceleration_structure(old_slot);
+            }
             owner->vk.vkDestroyAccelerationStructureKHR(owner->device, old, nullptr);
         });
         handle = VK_NULL_HANDLE;

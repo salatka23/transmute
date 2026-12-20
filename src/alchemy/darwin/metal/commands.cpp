@@ -242,6 +242,61 @@ bool trace_passes() {
     return enabled;
 }
 
+bool profile_dispatches_enabled() {
+    static const bool enabled = [] {
+#ifdef _MSC_VER
+        char* buffer = nullptr;
+        std::size_t length = 0;
+        bool value = false;
+        if (_dupenv_s(&buffer, &length, "ALCHEMY_METAL_PROFILE") == 0 && buffer) {
+            value = buffer[0] && std::strcmp(buffer, "0") != 0;
+            std::free(buffer);
+        }
+        return value;
+#else
+        const char* value = std::getenv("ALCHEMY_METAL_PROFILE");
+        return value && value[0] && std::strcmp(value, "0") != 0;
+#endif
+    }();
+    return enabled;
+}
+
+struct KernelProfileTotals {
+    struct Entry {
+        std::uint64_t calls{};
+        std::uint64_t threads{};
+        std::uint64_t wg_sum{};
+        double gpu_ms{};
+    };
+    std::mutex mutex;
+    std::map<std::string, Entry> entries;
+    std::uint64_t command_buffers{};
+    ~KernelProfileTotals() {
+        if (entries.empty()) return;
+        std::vector<std::pair<std::string, Entry>> rows(entries.begin(), entries.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.gpu_ms > b.second.gpu_ms; });
+        double sum_ms = 0;
+        std::uint64_t total_calls = 0;
+        for (const auto& [_, e] : rows) { sum_ms += e.gpu_ms; total_calls += e.calls; }
+        std::fprintf(stderr, "\n=== ALCHEMY_METAL_PROFILE (%llu CBs, %llu dispatches, sum=%.2f ms) ===\n",
+                     static_cast<unsigned long long>(command_buffers), static_cast<unsigned long long>(total_calls), sum_ms);
+        std::fprintf(stderr, "%-52s %7s %10s %6s %10s %5s\n", "Kernel", "Calls", "GPU ms", "Pct", "AvgThr", "WG");
+        for (const auto& [name, e] : rows) {
+            const double pct = sum_ms > 0 ? (100.0 * e.gpu_ms / sum_ms) : 0.0;
+            std::fprintf(stderr, "%-52s %7llu %10.2f %5.1f%% %10llu %5llu\n",
+                         name.c_str(), static_cast<unsigned long long>(e.calls), e.gpu_ms, pct,
+                         static_cast<unsigned long long>(e.calls ? e.threads / e.calls : 0),
+                         static_cast<unsigned long long>(e.calls ? e.wg_sum / e.calls : 0));
+        }
+        std::fflush(stderr);
+    }
+};
+
+KernelProfileTotals& kernel_profile_totals() {
+    static KernelProfileTotals totals;
+    return totals;
+}
+
 std::string pipeline_name(const RenderPipeline& pipeline) {
     if (!pipeline.descriptor.label.empty()) return pipeline.descriptor.label;
     return pipeline.descriptor.vertex ? pipeline.descriptor.vertex->name() : std::string("render pipeline");
@@ -427,6 +482,7 @@ CommandBuffer::~CommandBuffer() {
             for (auto& chunk : chunks_) pool.release({chunk.buffer, chunk.memory, chunk.address, chunk.size});
             if (queries_) device->vk.vkDestroyQueryPool(device->device, queries_, nullptr);
             if (timing_) device->vk.vkDestroyQueryPool(device->device, timing_, nullptr);
+            if (profile_pool_) device->vk.vkDestroyQueryPool(device->device, profile_pool_, nullptr);
         } catch (const std::exception&) {
         }
     }
@@ -495,8 +551,60 @@ void CommandBuffer::resolve_times() {
             result.gpu_start = result.gpu_end - duration / 1e9;
         }
     }
+    if (profile_pool_ && !profile_dispatches_.empty()) {
+        const auto count = static_cast<std::uint32_t>(profile_dispatches_.size() * 2);
+        std::vector<std::uint64_t> ticks(count, 0);
+        const auto read = device->vk.vkGetQueryPoolResults(device->device, profile_pool_, 0, count,
+                                                           ticks.size() * sizeof(std::uint64_t), ticks.data(),
+                                                           sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+        device->vk.vkDestroyQueryPool(device->device, profile_pool_, nullptr);
+        profile_pool_ = VK_NULL_HANDLE;
+        const auto bits = device->timestamp_valid_bits;
+        const std::uint64_t mask = bits >= 64 || bits == 0 ? ~std::uint64_t{0} : (std::uint64_t{1} << bits) - 1;
+        const double period = device->profile().timestamp_period;
+        if (read == VK_SUCCESS && period > 0) {
+            auto& totals = kernel_profile_totals();
+            std::lock_guard plock(totals.mutex);
+            ++totals.command_buffers;
+            for (const auto& d : profile_dispatches_) {
+                const auto dt_ns = static_cast<double>((ticks[d.query_start + 1] - ticks[d.query_start]) & mask) * period;
+                auto& e = totals.entries[d.name];
+                ++e.calls;
+                e.threads += d.threads;
+                e.wg_sum += d.wg;
+                e.gpu_ms += dt_ns * 1e-6;
+            }
+        }
+        profile_dispatches_.clear();
+    } else if (profile_pool_) {
+        device->vk.vkDestroyQueryPool(device->device, profile_pool_, nullptr);
+        profile_pool_ = VK_NULL_HANDLE;
+    }
     std::lock_guard lock(status_mutex_);
     times_ = result;
+}
+
+std::uint32_t CommandBuffer::profile_begin(const std::string& name, std::uint64_t threads, std::uint32_t wg) {
+    if (!profile_dispatches_enabled() || !device->profile().timestamps) return UINT32_MAX;
+    constexpr std::uint32_t kMaxDispatchesPerCb = 256;
+    if (!profile_pool_) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = kMaxDispatchesPerCb * 2;
+        check(device->vk.vkCreateQueryPool(device->device, &info, nullptr, &profile_pool_), "vkCreateQueryPool");
+        profile_capacity_ = kMaxDispatchesPerCb;
+        device->vk.vkCmdResetQueryPool(current_, profile_pool_, 0, profile_capacity_ * 2);
+    }
+    if (profile_dispatches_.size() >= profile_capacity_) return UINT32_MAX;
+    const auto q = static_cast<std::uint32_t>(profile_dispatches_.size() * 2);
+    profile_dispatches_.push_back({name, threads, wg, q});
+    device->vk.vkCmdWriteTimestamp2(current_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, profile_pool_, q);
+    return q;
+}
+
+void CommandBuffer::profile_end(std::uint32_t slot) {
+    if (slot == UINT32_MAX) return;
+    device->vk.vkCmdWriteTimestamp2(current_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, profile_pool_, slot + 1);
 }
 
 void CommandBuffer::close_recording() {
@@ -1854,6 +1962,8 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
             }
             const auto up = upload(sizeof(VkAccelerationStructureInstanceKHR) * desc.instance_count, 16);
             auto* out = reinterpret_cast<VkAccelerationStructureInstanceKHR*>(up.pointer);
+            std::vector<std::uint32_t> full_masks(desc.instance_count, 0);
+            bool any_extended_mask = false;
             for (std::uint32_t i = 0; i < desc.instance_count; ++i) {
                 const auto* s = src_bytes + stride * i;
                 VkAccelerationStructureInstanceKHR vk_inst{};
@@ -1884,7 +1994,11 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
                     }
                 }
                 vk_inst.instanceCustomIndex = user_id & 0xffffffU;
-                vk_inst.mask = mask & 0xffU;
+                full_masks[i] = mask;
+                if (mask > 0xffU) any_extended_mask = true;
+                // Fold 32-bit Metal mask into 8-bit Vulkan hardware mask (no false negatives);
+                // exact 32-bit filtering happens in shader when any_extended_mask is true.
+                vk_inst.mask = (mask | (mask >> 8) | (mask >> 16) | (mask >> 24)) & 0xffU;
                 vk_inst.instanceShaderBindingTableRecordOffset = sbt_off & 0xffffffU;
                 std::uint32_t flags = 0;
                 if (opts & 1) flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
@@ -1894,6 +2008,8 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
                 vk_inst.flags = flags;
                 out[i] = vk_inst;
             }
+            dst->set_instance_masks(any_extended_mask ? std::span<const std::uint32_t>(full_masks)
+                                                      : std::span<const std::uint32_t>{});
             inst_addr = up.address;
         }
         VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
@@ -1906,10 +2022,33 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
         r.primitiveCount = desc.instance_count;
         ranges.push_back(r);
     } else {
+        // Snapshot host-visible BLAS input buffers into immutable device-local storage at
+        // encode time so concurrent guest reuse of shared/staging buffers cannot race with
+        // the GPU acceleration structure build, and so the build always reads from VRAM.
+        const auto snapshot_input = [&](std::shared_ptr<Buffer>& buf, std::uint64_t& off, std::uint64_t max_bytes) {
+            if (!buf || !buf->contents() || buf->length <= off) return;
+            const auto avail = buf->length - off;
+            const auto sz = max_bytes ? std::min<std::uint64_t>(avail, max_bytes) : avail;
+            if (!sz || sz > (64ULL << 20)) return;
+            auto copy = Buffer::create(device, sz, {StorageMode::private_, 0});
+            copy->write(0, std::span(buf->contents() + off, static_cast<std::size_t>(sz)));
+            buf = std::move(copy);
+            off = 0;
+        };
         for (const auto& t : desc.triangles) {
-            if (t.vertex_buffer) retain(t.vertex_buffer);
-            if (t.index_buffer) retain(t.index_buffer);
-            if (t.transform_buffer) retain(t.transform_buffer);
+            auto vb = t.vertex_buffer;
+            auto ib = t.index_buffer;
+            auto tfm = t.transform_buffer;
+            std::uint64_t voff = t.vertex_offset;
+            std::uint64_t ioff = t.index_offset;
+            std::uint64_t toff = t.transform_offset;
+            snapshot_input(vb, voff, 0);
+            const std::uint64_t ib_bytes = t.triangle_count ? std::uint64_t{t.triangle_count} * 3 * (t.index_type == 0 ? 2 : 4) : 0;
+            snapshot_input(ib, ioff, ib_bytes);
+            snapshot_input(tfm, toff, 48);
+            if (vb) retain(vb);
+            if (ib) retain(ib);
+            if (tfm) retain(tfm);
             VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
             g.flags = t.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
@@ -1918,28 +2057,32 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
             tri.vertexFormat = t.vertex_format == 29 ? VK_FORMAT_R32G32_SFLOAT
                              : (t.vertex_format == 25 || t.vertex_format == 26 || t.vertex_format == 27) ? VK_FORMAT_R16G16B16A16_SFLOAT
                              : VK_FORMAT_R32G32B32_SFLOAT;
-            tri.vertexData.deviceAddress = t.vertex_buffer ? t.vertex_buffer->address + t.vertex_offset : 0;
+            tri.vertexData.deviceAddress = vb ? vb->address + voff : 0;
             tri.vertexStride = t.vertex_stride ? t.vertex_stride : 12;
-            const std::uint64_t avail = t.vertex_buffer && t.vertex_buffer->length > t.vertex_offset
-                ? (t.vertex_buffer->length - t.vertex_offset) / tri.vertexStride : 0;
+            const std::uint64_t avail = vb && vb->length > voff
+                ? (vb->length - voff) / tri.vertexStride : 0;
             tri.maxVertex = avail > 0 ? static_cast<std::uint32_t>(avail - 1) : 0;
-            tri.indexType = t.index_buffer ? (t.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32)
-                                           : VK_INDEX_TYPE_NONE_KHR;
-            tri.indexData.deviceAddress = t.index_buffer ? t.index_buffer->address + t.index_offset : 0;
-            tri.transformData.deviceAddress = t.transform_buffer ? t.transform_buffer->address + t.transform_offset : 0;
+            tri.indexType = ib ? (t.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32)
+                               : VK_INDEX_TYPE_NONE_KHR;
+            tri.indexData.deviceAddress = ib ? ib->address + ioff : 0;
+            tri.transformData.deviceAddress = tfm ? tfm->address + toff : 0;
             geoms.push_back(g);
             VkAccelerationStructureBuildRangeInfoKHR r{};
             r.primitiveCount = t.triangle_count;
             ranges.push_back(r);
         }
         for (const auto& b : desc.bounding_boxes) {
-            if (b.bounding_box_buffer) retain(b.bounding_box_buffer);
+            auto bb = b.bounding_box_buffer;
+            std::uint64_t boff = b.bounding_box_offset;
+            const std::uint64_t bstride = b.bounding_box_stride ? b.bounding_box_stride : 24;
+            snapshot_input(bb, boff, b.bounding_box_count ? bstride * b.bounding_box_count : 0);
+            if (bb) retain(bb);
             VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             g.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
             g.flags = b.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
             g.geometry.aabbs = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR};
-            g.geometry.aabbs.data.deviceAddress = b.bounding_box_buffer ? b.bounding_box_buffer->address + b.bounding_box_offset : 0;
-            g.geometry.aabbs.stride = b.bounding_box_stride ? b.bounding_box_stride : 24;
+            g.geometry.aabbs.data.deviceAddress = bb ? bb->address + boff : 0;
+            g.geometry.aabbs.stride = bstride;
             geoms.push_back(g);
             VkAccelerationStructureBuildRangeInfoKHR r{};
             r.primitiveCount = b.bounding_box_count;
@@ -1948,6 +2091,12 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
     }
     build.geometryCount = static_cast<std::uint32_t>(geoms.size());
     build.pGeometries = geoms.data();
+    // Ensure prior host/transfer/compute writes to vertex/index/instance buffers are visible to AS build.
+    barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT |
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = ranges.data();
     device->vk.vkCmdBuildAccelerationStructuresKHR(current_, 1, &build, &range_ptr);
     barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
@@ -2868,7 +3017,11 @@ void CommandBuffer::dispatch_threadgroups(const std::array<std::uint32_t, 3>& gr
         return;
     }
     flush_compute(threads, {groups[0] * threads[0], groups[1] * threads[1], groups[2] * threads[2]}, false);
+    const auto pslot = profile_begin(compute_pipeline_->function->name(),
+                                     std::uint64_t(groups[0]) * groups[1] * groups[2] * threads[0] * threads[1] * threads[2],
+                                     threads[0] * threads[1] * threads[2]);
     device->vk.vkCmdDispatch(current_, groups[0], groups[1], groups[2]);
+    profile_end(pslot);
 }
 
 void CommandBuffer::dispatch_threads(const std::array<std::uint32_t, 3>& grid, const std::array<std::uint32_t, 3>& threads) {
@@ -2895,7 +3048,11 @@ void CommandBuffer::dispatch_threads(const std::array<std::uint32_t, 3>& grid, c
                       << ", which does not read the kernel grid push constants; threads beyond the grid run\n";
     }
     flush_compute(threads, grid, !uniform);
+    const auto pslot = profile_begin(compute_pipeline_->function->name(),
+                                     std::uint64_t(grid[0]) * grid[1] * grid[2],
+                                     threads[0] * threads[1] * threads[2]);
     device->vk.vkCmdDispatch(current_, groups[0], groups[1], groups[2]);
+    profile_end(pslot);
 }
 
 void CommandBuffer::dispatch_indirect(const std::shared_ptr<Buffer>& indirect, std::uint64_t offset,
@@ -2917,7 +3074,10 @@ void CommandBuffer::dispatch_indirect(const std::shared_ptr<Buffer>& indirect, s
     flush_compute(threads, {0, 0, 0}, false);
     retain(indirect);
     // MTLDispatchThreadgroupsIndirectArguments == VkDispatchIndirectCommand.
+    const auto pslot = profile_begin(compute_pipeline_->function->name() + " (indirect)", 0,
+                                     threads[0] * threads[1] * threads[2]);
     device->vk.vkCmdDispatchIndirect(current_, indirect->buffer, offset);
+    profile_end(pslot);
 }
 
 // ---- blit -----------------------------------------------------------------------------------

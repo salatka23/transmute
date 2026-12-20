@@ -159,6 +159,19 @@ CompileResult compile_uncached(std::string_view source, const CompileOptions& op
         }
         return result;
     }
+    const bool all_intersection = !rewritten.entries.empty() &&
+        std::all_of(rewritten.entries.begin(), rewritten.entries.end(),
+                    [](const detail::EntryPoint& e) { return e.stage == Stage::intersection; });
+    if (all_intersection) {
+        for (const auto& entry : rewritten.entries) {
+            Function function;
+            function.name = entry.name;
+            function.stage = entry.stage;
+            function.reflection.stage = entry.stage;
+            result.functions.push_back(std::move(function));
+        }
+        return result;
+    }
     const auto ir_text = detail::compile_rewritten(rewritten, options);
     timer.mark("clang");
     append(result.diagnostics, ir_text.diagnostics);
@@ -177,6 +190,14 @@ CompileResult compile_uncached(std::string_view source, const CompileOptions& op
     }
     detail::StructuredCache structured_cache;
     for (const auto& entry : rewritten.entries) {
+        if (entry.stage == Stage::intersection) {
+            Function function;
+            function.name = entry.name;
+            function.stage = entry.stage;
+            function.reflection.stage = entry.stage;
+            result.functions.push_back(std::move(function));
+            continue;
+        }
         const auto started = std::chrono::steady_clock::now();
         auto lowered = detail::lower(*module, entry, rewritten.function_constants, options, &structured_cache);
         if (PhaseTimer::enabled())
@@ -295,7 +316,7 @@ std::string compiler_version() {
     // and the front end's version are folded in automatically.
     static const std::string value = [] {
         std::ostringstream out;
-        out << "alchemy-msl 21 stdlib-" << std::hex << detail::stdlib_fingerprint();
+        out << "alchemy-msl 22 stdlib-" << std::hex << detail::stdlib_fingerprint();
         const auto& tools = toolchain();
         if (tools.available) out << ' ' << tools.version;
         return out.str();

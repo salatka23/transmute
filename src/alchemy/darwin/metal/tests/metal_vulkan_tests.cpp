@@ -2428,6 +2428,73 @@ void test_argument_buffer_samplers(const std::shared_ptr<metal::Device>& device)
 
 } // namespace
 
+void test_large_shared_buffer_coherency(const std::shared_ptr<metal::Device>& device) {
+    // Exercises >= 1 MiB StorageMode::shared buffers (VRAM-backed shadowed on discrete GPUs),
+    // including CPU write -> GPU compute -> concurrent multi-thread CPU readback -> CPU overwrite -> GPU compute.
+    msl::Function function;
+    function.name = "main";
+    function.stage = msl::Stage::kernel;
+    function.spirv = words(scale_comp_spirv, sizeof(scale_comp_spirv));
+    auto& r = function.reflection;
+    r.stage = msl::Stage::kernel;
+    r.types.push_back(scalar(msl::Scalar::uint32, 4));
+    r.argument_table = {0, msl::argument_table_binding, msl::DescriptorType::uniform_buffer, 1};
+    r.argument_table_size = 16;
+    r.buffers.push_back({0, "source", msl::BufferBinding::Space::device, msl::Access::read, 0});
+    r.buffers.push_back({1, "destination", msl::BufferBinding::Space::device, msl::Access::write, 0});
+    r.function_constants.push_back({0, "multiplier", 0, true});
+    r.builtins = {msl::Builtin::thread_position_in_grid, msl::Builtin::threads_per_grid};
+    metal::ShaderLibrary library(device, {function});
+    auto shader = std::make_shared<metal::ShaderFunction>(device, library.find("main"));
+    metal::ConstantValues values;
+    const std::uint32_t mult = 5;
+    values.by_name["multiplier"] = {33, {reinterpret_cast<const std::uint8_t*>(&mult), reinterpret_cast<const std::uint8_t*>(&mult) + 4}};
+    expect(!shader->specialize(values).has_value(), "large shared coherency: specialize");
+    auto pipeline = metal::ComputePipeline::create(device, shader);
+
+    constexpr std::uint32_t count = 512U * 1024U;   // 2 MiB (> 1 MiB shadow threshold)
+    auto src = shared_buffer(device, std::uint64_t{count} * 4);
+    auto dst = shared_buffer(device, std::uint64_t{count} * 4);
+    auto* in = reinterpret_cast<std::uint32_t*>(src->contents());
+    for (std::uint32_t i = 0; i < count; ++i) in[i] = i + 7;
+
+    auto run_pass = [&] {
+        auto cb = metal::CommandBuffer::create(device);
+        cb->begin_compute(false);
+        cb->set_compute_pipeline(pipeline);
+        cb->set_buffer(metal::Stage::kernel, 0, src, 0);
+        cb->set_buffer(metal::Stage::kernel, 1, dst, 0);
+        cb->dispatch_threads({count, 1, 1}, {64, 1, 1});
+        cb->end_encoding();
+        cb->commit();
+        expect(cb->wait(UINT64_MAX), "large shared coherency: compute pass completes");
+    };
+    run_pass();
+
+    // Concurrent multi-threaded readback (verifies race-free dual-view download on Windows).
+    std::atomic<bool> ok{true};
+    const auto* out = reinterpret_cast<const std::uint32_t*>(dst->contents());
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            const std::uint32_t begin = static_cast<std::uint32_t>(t) * (count / 4);
+            const std::uint32_t end = begin + (count / 4);
+            for (std::uint32_t i = begin; i < end; ++i)
+                if (out[i] != (i + 7) * mult + i) { ok.store(false); break; }
+        });
+    }
+    for (auto& th : readers) th.join();
+    expect(ok.load(), "large shared buffer pass 1 concurrent CPU readback matches GPU output");
+
+    // Second pass: CPU modifies src in-place after it transitioned through GPU read; verify re-upload.
+    in[0] = 100;
+    in[count - 1] = 200;
+    run_pass();
+    expect(out[0] == 100 * mult && out[count - 1] == 200 * mult + (count - 1) &&
+               out[12345] == (12345 + 7) * mult + 12345,
+           "large shared buffer pass 2 CPU write -> GPU -> CPU coherency");
+}
+
 int main() {
     std::shared_ptr<metal::Device> device;
     try {
@@ -2453,6 +2520,7 @@ int main() {
         test_sampler_compare_isolation(device);
 #ifdef ALCHEMY_METAL_TEST_SHADERS
         test_compute(device);
+        test_large_shared_buffer_coherency(device);
         test_render(device, false);
         test_render(device, true);
         test_render(device, true, true);

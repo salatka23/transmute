@@ -1621,6 +1621,68 @@ fragment float4 dual_f(texture2d<float> c [[texture(0)]], depth2d<float> d [[tex
                 "intersection_query emits OpRayQueryGenerateIntersectionKHR and OpRayQueryConfirmIntersectionKHR");
     }
     {
+        // MetalRT: ray_data payloads, [[intersection(...)]] functions, bit-fields,
+        // intersection_function_table in argument buffer, and intersect(..., mask, ift, payload).
+        const auto rt_ift = msl::compile(
+            "#include <metal_stdlib>\n"
+            "#include <metal_raytracing>\n"
+            "using namespace metal;\n"
+            "using namespace metal::raytracing;\n"
+            "struct Params { float bias; };\n"
+            "struct TriPayload { uint skip_prim; uint flags : 3; };\n"
+            "struct BoxPayload { float hit_scale; };\n"
+            "struct PrimRes { bool accept [[accept_intersection]]; bool cont [[continue_search]]; };\n"
+            "struct BoxRes { bool accept [[accept_intersection]]; bool cont [[continue_search]]; float dist [[distance]]; };\n"
+            "[[intersection(triangle, triangle_data, instancing, extended_limits)]]\n"
+            "PrimRes isect_tri(constant Params& p [[buffer(1)]],\n"
+            "                  ray_data TriPayload& payload [[payload]],\n"
+            "                  uint inst [[instance_id]], uint uid [[user_instance_id]], uint prim [[primitive_id]]) {\n"
+            "    PrimRes r;\n"
+            "    r.accept = (prim + uid != payload.skip_prim) && (p.bias >= 0.0f) && (inst != 0xffffffffu);\n"
+            "    r.cont = true;\n"
+            "    return r;\n"
+            "}\n"
+            "[[intersection(bounding_box, triangle_data, instancing, extended_limits)]]\n"
+            "BoxRes isect_box(ray_data BoxPayload& payload [[payload]], float tmin [[min_distance]], float tmax [[max_distance]]) {\n"
+            "    BoxRes r;\n"
+            "    r.accept = tmin < tmax;\n"
+            "    r.cont = false;\n"
+            "    r.dist = (tmin + tmax) * 0.5f * payload.hit_scale;\n"
+            "    return r;\n"
+            "}\n"
+            "struct SceneArgs {\n"
+            "    device float* out [[id(0)]];\n"
+            "    instance_acceleration_structure tlas [[id(1)]];\n"
+            "    intersection_function_table<triangle_data, instancing, extended_limits> ift [[id(2)]];\n"
+            "};\n"
+            "kernel void trace_ift(constant SceneArgs& s [[buffer(0)]]) {\n"
+            "    ray r(float3(0.0f), float3(0.0f, 0.0f, 1.0f), 0.01f, 100.0f);\n"
+            "    intersector<triangle_data, instancing, extended_limits> isect;\n"
+            "    isect.force_opacity(forced_opacity::non_opaque);\n"
+            "    isect.set_geometry_cull_mode(geometry_cull_mode::bounding_box | geometry_cull_mode::curve);\n"
+            "    TriPayload tp{3u, 1u};\n"
+            "    auto h1 = isect.intersect(r, s.tlas, 0x100u, s.ift, tp);\n"
+            "    BoxPayload bp{1.0f};\n"
+            "    auto h2 = isect.intersect(r, s.tlas, s.ift, bp);\n"
+            "    s.out[0] = (h1.type == intersection_type::triangle ? h1.distance : 0.0f) + h2.distance;\n"
+            "}\n",
+            msl::CompileOptions{});
+        require(rt_ift.success(), "MetalRT intersection functions + IFT: " + msl::format_diagnostics(rt_ift.diagnostics));
+        const auto& tri_fn = function(rt_ift, "isect_tri");
+        const auto& box_fn = function(rt_ift, "isect_box");
+        const auto& k_ift = function(rt_ift, "trace_ift");
+        require(tri_fn.stage == Stage::intersection && tri_fn.spirv.empty(), "isect_tri reflects as Stage::intersection");
+        require(box_fn.stage == Stage::intersection && box_fn.spirv.empty(), "isect_box reflects as Stage::intersection");
+        validate_spirv(k_ift.spirv, "rt_ift.trace_ift");
+        const auto& sb = buffer(k_ift.reflection, 0);
+        using Resource = msl::BufferBinding::Argument::Resource;
+        require(k_ift.reflection.bindless && sb.arguments.size() == 3 &&
+                    sb.arguments[2].resource == Resource::intersection_function_table && sb.arguments[2].offset == 16,
+                "intersection_function_table argument buffer reflection");
+        require(spirv_has_opcode(k_ift.spirv, 6021),
+                "trace_ift emits OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR");
+    }
+    {
         // Metal 3 object + mesh shaders (SPV_EXT_mesh_shader).
         const auto r = compile_fixture("mesh_shader.metal");
         const auto& obj = function(r, "obj_main");

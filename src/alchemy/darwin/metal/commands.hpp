@@ -491,6 +491,18 @@ private:
     // the pass are copied out after it and printed on completion.
     struct IndirectTrace { VkBuffer buffer{}; VkDeviceSize offset{}, size{}; std::string pipeline; };
     std::vector<IndirectTrace> indirect_traces_;
+    // ALCHEMY_METAL_PROFILE=1: per-dispatch GPU timestamps.
+    struct ProfileDispatch {
+        std::string name;
+        std::uint64_t threads{};
+        std::uint32_t wg{};
+        std::uint32_t query_start{};
+    };
+    VkQueryPool profile_pool_{};
+    std::uint32_t profile_capacity_{};
+    std::vector<ProfileDispatch> profile_dispatches_;
+    std::uint32_t profile_begin(const std::string& name, std::uint64_t threads, std::uint32_t wg);
+    void profile_end(std::uint32_t slot);
 
     // Compute encoder state.
     bool concurrent_{};

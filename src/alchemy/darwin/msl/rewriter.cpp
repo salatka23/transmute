@@ -226,7 +226,9 @@ bool is_msl_attribute(std::string_view name) {
         "max_total_threads_per_threadgroup", "vertex", "fragment", "kernel", "host_name", "visible",
         "stitchable", "patch", "barycentric_coord", "payload", "object", "mesh", "amplification_id",
         "amplification_count", "shared", "intersection", "imageblock_data", "access", "raster_order_group",
-        "required_threads_per_threadgroup", "instance_id", "position_in_patch", "patch_id"};
+        "required_threads_per_threadgroup", "instance_id", "position_in_patch", "patch_id",
+        "user_instance_id", "geometry_id", "distance", "origin", "direction", "min_distance", "max_distance",
+        "curve_parameter", "time", "accept_intersection", "continue_search"};
     return names.count(name) != 0;
 }
 
@@ -331,6 +333,13 @@ public:
         parse_scope(0, sig_.size(), {}, true);
         rename_derived_uses();
         for (auto& entry : pending_entries_) build_entry(entry);
+        bool uses_ift = !ift_groups_.empty();
+        if (!uses_ift) {
+            for (std::size_t s = 0; s < sig_.size(); ++s) {
+                if (text(s) == "intersection_function_table") { uses_ift = true; break; }
+            }
+        }
+        if (uses_ift) emit_ift_dispatch();
         rename_tokens();
         wrap_conditionals();
         RewriteResult result;
@@ -429,6 +438,32 @@ private:
     std::set<std::string> ambiguous_aliases_;
     std::set<std::string> mesh_vertex_writers_;
     std::set<std::string> mesh_prim_writers_;
+    struct IftCase {
+        std::uint32_t func_id{};
+        std::string code;
+    };
+    // Payload C++ type ("void" for payload-less) -> dispatch cases.
+    std::map<std::string, std::vector<IftCase>> ift_groups_;
+
+    static std::uint32_t fnv1a_32(std::string_view s) {
+        std::uint32_t h = 2166136261u;
+        for (const unsigned char c : s) {
+            h ^= c;
+            h *= 16777619u;
+        }
+        return h ? h : 1u;
+    }
+
+    static bool is_intersection_function_table_type(std::string_view input) {
+        std::string s;
+        for (const auto c : input) if (c != ' ') s += c;
+        for (const auto* prefix : {"const", "metal::", "raytracing::", "::"}) {
+            const std::size_t len = std::string_view(prefix).size();
+            while (s.rfind(prefix, 0) == 0) s.erase(0, len);
+        }
+        while (!s.empty() && (s.back() == '&' || s.back() == '*')) s.pop_back();
+        return s.rfind("intersection_function_table<", 0) == 0 || s == "intersection_function_table";
+    }
 
     std::string resolve_alias_text(std::string text) const {
         for (int depth = 0; depth < 16; ++depth) {
@@ -1100,6 +1135,11 @@ private:
             member.line = line_of(part[name_at]);
             for (std::size_t q = name_at + 1; q < part.size(); ++q) {
                 if (is(part[q], "=")) break;
+                if (is(part[q], ":")) {
+                    // OpenCL C++ forbids struct bit-fields; widen to the underlying integer type.
+                    for (std::size_t r = q; r < part.size() && !is(part[r], "="); ++r) T(part[r]).removed = true;
+                    break;
+                }
                 member.array_suffix += text(part[q]);
             }
             // Attributes apply to the first declarator (MSL members declare one).
@@ -1221,6 +1261,7 @@ private:
             else if (attribute.name == "kernel") stage = Stage::kernel;
             else if (attribute.name == "object") stage = Stage::object;
             else if (attribute.name == "mesh") stage = Stage::mesh;
+            else if (attribute.name == "intersection") stage = Stage::intersection;
         }
         // Attributes after the parameter list ([[...]] before the body).
         if (rparen < open) strip_attributes(rparen + 1, open, attributes);
@@ -1579,12 +1620,14 @@ private:
             const bool texture = type.rfind("texture", 0) == 0 || type.rfind("depth", 0) == 0;
             const bool accel = !argument.pointer && is_acceleration_structure_type(resolve_alias_text(type));
             const bool cmd_buf = !argument.pointer && is_command_buffer_type(resolve_alias_text(type));
-            if (texture || type == "sampler" || accel || cmd_buf) {
-                // An MTLResourceID (8 bytes): bindless slot, or GPU command-buffer device address.
+            const bool ift = !argument.pointer && is_intersection_function_table_type(resolve_alias_text(type));
+            if (texture || type == "sampler" || accel || cmd_buf || ift) {
+                // An MTLResourceID (8 bytes): bindless slot, GPU command-buffer or IFT device address.
                 argument.pointer = false;
                 argument.resource = texture ? BufferBinding::Argument::Resource::texture
                                   : accel   ? BufferBinding::Argument::Resource::acceleration_structure
                                   : cmd_buf ? BufferBinding::Argument::Resource::indirect_command_buffer
+                                  : ift     ? BufferBinding::Argument::Resource::intersection_function_table
                                             : BufferBinding::Argument::Resource::sampler;
             } else if (argument.pointer) {
                 std::string pointee = strip_qualifiers(member.type);
@@ -1715,7 +1758,175 @@ private:
         return out;
     }
 
+    void build_intersection_entry(PendingEntry& pending) {
+        EntryPoint entry;
+        entry.stage = Stage::intersection;
+        entry.name = pending.name;
+        entry.line = pending.line;
+        for (const auto& attribute : pending.attributes) {
+            if (attribute.name == "host_name" && !attribute.args.empty()) {
+                auto name = attribute.args[0];
+                name.erase(std::remove(name.begin(), name.end(), '"'), name.end());
+                entry.name = name;
+            }
+        }
+        std::string qualified;
+        for (const auto& part : pending.path) qualified += part + "::";
+
+        std::string payload_type = "void";
+        std::vector<std::string> call_args;
+        for (std::size_t p = 0; p < pending.params.size(); ++p) {
+            const auto& tokens = pending.params[p];
+            const auto& attributes = pending.param_attributes[p];
+            const auto line = tokens.empty() ? pending.line : line_of(tokens.front());
+            if (tokens.empty()) continue;
+            if (tokens.size() == 1 && is(tokens[0], "void")) continue;
+            std::size_t name_at = tokens.size();
+            for (std::size_t q = 0; q < tokens.size(); ++q) {
+                if (is(tokens[q], "=") || is(tokens[q], "[")) break;
+                if (T(tokens[q]).kind == Token::Kind::identifier) name_at = q;
+            }
+            if (name_at == tokens.size()) {
+                error(line, "unnamed intersection function parameter");
+                continue;
+            }
+            auto type = param_text(tokens, 0, name_at);
+            for (const std::string_view qualifier : {"__restrict__", "__restrict", "restrict"}) {
+                if (type.size() > qualifier.size() && type.ends_with(qualifier)) {
+                    type.resize(type.size() - qualifier.size());
+                    while (!type.empty() && type.back() == ' ') type.pop_back();
+                }
+            }
+            bool matched = false;
+            for (const auto& attribute : attributes) {
+                const auto& kind = attribute.name;
+                if (kind == "payload") {
+                    const bool is_ref = !type.empty() && type.back() == '&';
+                    const bool is_ptr = !type.empty() && type.back() == '*';
+                    std::string clean = type;
+                    if (is_ref || is_ptr) clean.pop_back();
+                    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+                    for (const auto* w : {"const ", "struct ", "volatile "}) {
+                        for (std::size_t at; (at = clean.find(w)) != std::string::npos;) clean.erase(at, std::string_view(w).size());
+                    }
+                    while (!clean.empty() && clean.front() == ' ') clean.erase(clean.begin());
+                    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+                    payload_type = clean;
+                    call_args.push_back((is_ref ? "*reinterpret_cast<" : "reinterpret_cast<") + clean + "*>(__payload)");
+                    matched = true;
+                    break;
+                }
+                if (kind == "buffer") {
+                    const auto idx = attribute.args.empty() ? std::optional<std::uint32_t>{}
+                                                            : evaluate_integer(attribute.args[0]);
+                    if (!idx || *idx >= 16U) {
+                        error(attribute.line, "intersection [[buffer(n)]] index must be 0..15");
+                        matched = true;
+                        break;
+                    }
+                    const bool is_ref = !type.empty() && type.back() == '&';
+                    const bool is_ptr = !type.empty() && type.back() == '*';
+                    std::string pointee = type;
+                    if (is_ref || is_ptr) pointee.pop_back();
+                    while (!pointee.empty() && pointee.back() == ' ') pointee.pop_back();
+                    bool is_const = false;
+                    for (std::size_t q = 0; q < name_at; ++q)
+                        if (is(tokens[q], "constant") || is(tokens[q], "const")) is_const = true;
+                    for (const auto* w : {"__global ", "const ", "volatile "}) {
+                        for (std::size_t at; (at = pointee.find(w)) != std::string::npos;) pointee.erase(at, std::string_view(w).size());
+                    }
+                    while (!pointee.empty() && pointee.front() == ' ') pointee.erase(pointee.begin());
+                    const std::string cast_t = (is_const ? "const __global " : "__global ") + pointee + "*";
+                    call_args.push_back((is_ref ? "*reinterpret_cast<" : "reinterpret_cast<") + cast_t +
+                                        ">(__buffers[" + std::to_string(*idx) + "u])");
+                    matched = true;
+                    break;
+                }
+                if (kind == "instance_id") { call_args.push_back("__inst_id"); matched = true; break; }
+                if (kind == "user_instance_id") { call_args.push_back("__user_inst_id"); matched = true; break; }
+                if (kind == "primitive_id") { call_args.push_back("__prim_id"); matched = true; break; }
+                if (kind == "geometry_id") { call_args.push_back("__geom_id"); matched = true; break; }
+                if (kind == "barycentric_coord") { call_args.push_back("__bary"); matched = true; break; }
+                if (kind == "distance") { call_args.push_back("__dist"); matched = true; break; }
+                if (kind == "front_facing") { call_args.push_back("__front_facing"); matched = true; break; }
+                if (kind == "origin") { call_args.push_back("__origin"); matched = true; break; }
+                if (kind == "direction") { call_args.push_back("__dir"); matched = true; break; }
+                if (kind == "min_distance") { call_args.push_back("__tmin"); matched = true; break; }
+                if (kind == "max_distance") { call_args.push_back("__tmax"); matched = true; break; }
+                if (kind == "time") { call_args.push_back("__time"); matched = true; break; }
+                if (kind == "curve_parameter") { call_args.push_back("0.0f"); matched = true; break; }
+            }
+            if (!matched) error(line, "unsupported intersection function parameter attribute on '" + text(tokens[name_at]) + "'");
+        }
+
+        std::ostringstream call;
+        call << "::" << qualified << pending.name << '(';
+        for (std::size_t a = 0; a < call_args.size(); ++a) call << (a ? ", " : "") << call_args[a];
+        call << ')';
+
+        std::ostringstream stmt;
+        const bool returns_void = pending.return_type.empty() || pending.return_type == "void";
+        if (returns_void) {
+            stmt << "        " << call.str() << ";\n"
+                 << "        __accept = false; __cont = true;\n";
+        } else if (pending.return_type == "bool") {
+            stmt << "        __accept = " << call.str() << "; __cont = true;\n";
+        } else if (const auto* def = find_struct(pending.return_type)) {
+            stmt << "        auto __res = " << call.str() << ";\n";
+            bool has_accept = false, has_cont = false;
+            for (const auto& m : def->members) {
+                if (find_attribute(m.attributes, "accept_intersection")) {
+                    stmt << "        __accept = __res." << m.name << ";\n";
+                    has_accept = true;
+                } else if (find_attribute(m.attributes, "continue_search")) {
+                    stmt << "        __cont = __res." << m.name << ";\n";
+                    has_cont = true;
+                } else if (find_attribute(m.attributes, "distance")) {
+                    stmt << "        __out_dist = __res." << m.name << ";\n";
+                }
+            }
+            if (!has_accept) stmt << "        __accept = false;\n";
+            if (!has_cont) stmt << "        __cont = true;\n";
+        } else {
+            error(pending.line, "unsupported intersection function return type '" + pending.return_type + "'");
+        }
+        stmt << "        return;\n";
+
+        ift_groups_[payload_type].push_back({fnv1a_32(entry.name), stmt.str()});
+        entry_wrappers_.emplace_back();
+        entries_.push_back(std::move(entry));
+    }
+
+    void emit_ift_dispatch() {
+        wrappers_ << "namespace metal { namespace raytracing {\n"
+                  << "static __attribute__((always_inline)) void __msl_ift_dispatch(\n"
+                  << "    uint __payload_tag, uint __func_id, const __global ulong* __buffers, void* __payload,\n"
+                  << "    uint __candidate_type, uint __inst_id, uint __user_inst_id,\n"
+                  << "    uint __prim_id, uint __geom_id, float2 __bary, float __dist,\n"
+                  << "    bool __front_facing, float3 __origin, float3 __dir,\n"
+                  << "    float __tmin, float __tmax, float __time,\n"
+                  << "    bool& __accept, bool& __cont, float& __out_dist) {\n";
+        for (const auto& [payload_t, cases] : ift_groups_) {
+            wrappers_ << "    if (__payload_tag == __msl_type_tag<" << payload_t << ">()) {\n"
+                      << "        switch (__func_id) {\n";
+            for (const auto& c : cases) {
+                wrappers_ << "        case " << c.func_id << "u: {\n" << c.code << "        }\n";
+            }
+            wrappers_ << "        default: break;\n"
+                      << "        }\n"
+                      << "    }\n";
+        }
+        wrappers_ << "    __accept = (__candidate_type == 0u);\n"
+                  << "    __cont = true;\n"
+                  << "    __out_dist = __dist;\n"
+                  << "}\n} }\n";
+    }
+
     void build_entry(PendingEntry& pending) {
+        if (pending.stage == Stage::intersection) {
+            build_intersection_entry(pending);
+            return;
+        }
         EntryPoint entry;
         entry.stage = pending.stage;
         entry.name = pending.name;
@@ -1853,6 +2064,16 @@ private:
                         buffer.pointee = "uchar";
                         buffer.reference = false;
                         body << "    " << type << ' ' << var << "; " << var << ".__ptr = (ulong)(uintptr_t)" << address << ";\n";
+                        args.push_back(var);
+                        entry.buffers.push_back(std::move(buffer));
+                        continue;
+                    }
+                    if (is_intersection_function_table_type(resolve_alias_text(type))) {
+                        const auto address = "__msl_buffer(" + (buffer.index_constant ? "(uint)(" + expression + ")"
+                            : std::to_string(buffer.index) + "u") + ")";
+                        buffer.pointee = "uchar";
+                        buffer.reference = false;
+                        body << "    " << type << ' ' << var << "; " << var << ".__id = (ulong)(uintptr_t)" << address << ";\n";
                         args.push_back(var);
                         entry.buffers.push_back(std::move(buffer));
                         continue;
@@ -2511,7 +2732,8 @@ private:
 
     static std::string rename_word(const std::string& word) {
         static const std::map<std::string_view, std::string_view> renames = {
-            {"device", "__global"}, {"constant", "__global"}, {"threadgroup", "__local"}, {"object_data", "__local"}, {"thread", ""},
+            {"device", "__global"}, {"constant", "__global"}, {"threadgroup", "__local"}, {"object_data", "__local"},
+            {"thread", ""}, {"ray_data", ""},
             {"global", "__msl_id_global"}, {"local", "__msl_id_local"}, {"generic", "__msl_id_generic"},
             {"read_only", "__msl_id_read_only"}, {"write_only", "__msl_id_write_only"},
             {"read_write", "__msl_id_read_write"}, {"pipe", "__msl_id_pipe"}, {"kernel", "__msl_id_kernel"},
@@ -2601,7 +2823,7 @@ private:
                     s += 3;
                     continue;
                 }
-                if (token.text == "threadgroup_imageblock" || token.text == "ray_data") {
+                if (token.text == "threadgroup_imageblock") {
                     error(token.line, "the '" + token.text + "' address space is unsupported");
                     continue;
                 }
@@ -2642,7 +2864,7 @@ TypeSpelling parse_type_spelling(std::string_view input) {
         if (!current.empty()) words.push_back(current);
         for (auto& w : words) {
             if (w == "const" || w == "volatile" || w == "__global" || w == "__local" || w == "device" ||
-                w == "constant" || w == "thread" || w == "threadgroup" || w == "object_data" || w == "struct" || w == "&" || w == "*")
+                w == "constant" || w == "thread" || w == "threadgroup" || w == "object_data" || w == "ray_data" || w == "struct" || w == "&" || w == "*")
                 continue;
             text += w;
         }

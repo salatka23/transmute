@@ -288,7 +288,7 @@ ShaderLibrary::ShaderLibrary(std::shared_ptr<Device> owner, std::string source, 
 std::shared_ptr<const msl::Function> ShaderLibrary::find(std::string_view name) const {
     const auto known = std::find_if(functions.begin(), functions.end(), [&](const auto& f) { return f->name == name; });
     if (known == functions.end()) return nullptr;
-    if (!lazy_) return *known;
+    if (!lazy_ || (*known)->stage == msl::Stage::intersection) return *known;
     {
         std::lock_guard lock(mutex_);
         if (const auto found = compiled_.find(name); found != compiled_.end()) return found->second;

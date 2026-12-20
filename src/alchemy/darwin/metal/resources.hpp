@@ -107,7 +107,7 @@ public:
     std::string label;
     // Host pointer for shared/managed storage, nullptr for private.
     [[nodiscard]] std::uint8_t* contents() const noexcept {
-        return options.storage == StorageMode::private_ ? nullptr : memory.mapped;
+        return shadow_host_ ? shadow_host_ : (options.storage == StorageMode::private_ ? nullptr : memory.mapped);
     }
     // Copies bytes into the buffer: directly for host-visible storage, through
     // a staging buffer and a synchronous submission for private storage.
@@ -119,6 +119,8 @@ private:
     bool imported_{};                        // memory is the client's (import_host)
     std::function<void()> released_;
     std::shared_ptr<PlacementMemory> placement_;   // create_placed: `memory` is the heap's, not freed here
+    std::shared_ptr<ShadowBuffer> shadow_;         // discrete-GPU coherent VRAM shadow
+    std::uint8_t* shadow_host_{};
 };
 
 // MTLTextureType.
@@ -442,11 +444,16 @@ public:
     [[nodiscard]] std::uint32_t bindless_slot();
     // Resolves a bindless slot or device address back to its VkAccelerationStructure device address (0 if unknown).
     [[nodiscard]] static std::uint64_t lookup_device_address(const Device& device, std::uint64_t id);
+    // Stores optional per-instance 32-bit visibility masks (for Metal extended_limits masks > 8 bits).
+    void set_instance_masks(std::span<const std::uint32_t> masks);
+    // GPU address of the per-device 1024-entry TLAS mask-buffer pointer table (indexed by TLAS bindless slot).
+    [[nodiscard]] static std::uint64_t tlas_mask_table_address(Device& device);
 
 private:
     AccelerationStructure(std::shared_ptr<Device> owner, std::uint64_t bytes) : device(std::move(owner)), size(bytes) {}
     std::mutex mutex_;
     std::uint32_t bindless_slot_{};
+    std::shared_ptr<Buffer> instance_masks_;
 };
 
 struct AccelerationStructureBoundingBoxGeometry {

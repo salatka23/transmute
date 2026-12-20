@@ -3532,10 +3532,11 @@ private:
         const auto candidate = c_u32(0);   // RayQueryCandidateIntersectionKHR
         const auto committed = c_u32(1);   // RayQueryCommittedIntersectionKHR
         if (name == "__msl_rq_init") {
-            const auto as_val = loaded_handle(ops[1])
+            const auto as_const = maybe_const(ops[1]);
+            const auto as_val = !as_const
                 ? bindless_accel(ops[1])
                 : value_op(sop::Load, m_.type_acceleration_structure(),
-                           {accel_var(static_cast<std::uint32_t>(const_int(ops[1])))});
+                           {accel_var(static_cast<std::uint32_t>(*as_const))});
             m_.emit(sop::RayQueryInitializeKHR, {rq, as_val, id_of(ops[2]), id_of(ops[3]), id_of(ops[4]),
                                                  id_of(ops[5]), id_of(ops[6]), id_of(ops[7])});
             return;
@@ -3588,6 +3589,8 @@ private:
             return bind(v, value_op(sop::RayQueryGetIntersectionInstanceIdKHR, t_u32(), {rq, candidate}));
         if (name == "__msl_rq_candidate_inst_custom_id")
             return bind(v, value_op(sop::RayQueryGetIntersectionInstanceCustomIndexKHR, t_u32(), {rq, candidate}));
+        if (name == "__msl_rq_candidate_sbt_offset")
+            return bind(v, value_op(sop::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR, t_u32(), {rq, candidate}));
         if (name == "__msl_rq_candidate_front_face") {
             const auto b = value_op(sop::RayQueryGetIntersectionFrontFaceKHR, t_bool(), {rq, candidate});
             if (v->type->is_int() && v->type->bits == 1) return bind(v, b);
@@ -3958,6 +3961,7 @@ private:
         exit_labels_.clear();
         phi_patches_.clear();
         patch_values_.clear();
+        rq_vars_.clear();
         current_ = nullptr;
         current_spv_label_ = 0;
         at_ = nullptr;

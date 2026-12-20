@@ -10,6 +10,7 @@ enum class intersection_type : uint {
     none = 0,
     triangle = 1,
     bounding_box = 2,
+    curve = 3,
 };
 
 enum class triangle_cull_mode : uint {
@@ -35,10 +36,20 @@ enum class geometry_type : uint {
     none = 0,
     triangle = 1,
     bounding_box = 2,
-    all = 3,
+    curve = 4,
+    all = 7,
 };
+using geometry_cull_mode = geometry_type;
+
+constexpr inline geometry_type operator|(geometry_type a, geometry_type b) {
+    return static_cast<geometry_type>(static_cast<uint>(a) | static_cast<uint>(b));
+}
+constexpr inline geometry_type operator&(geometry_type a, geometry_type b) {
+    return static_cast<geometry_type>(static_cast<uint>(a) & static_cast<uint>(b));
+}
 
 struct triangle_data {};
+struct curve_data {};
 struct instancing {};
 struct world_space_data {};
 struct primitive_motion {};
@@ -80,8 +91,8 @@ struct intersection_params {
     }
     void set_geometry_cull_mode(geometry_type mode) {
         __flags &= ~0x300u;
-        if (mode == geometry_type::triangle) __flags |= 0x100u;           // SkipTrianglesKHR
-        else if (mode == geometry_type::bounding_box) __flags |= 0x200u;  // SkipAABBsKHR
+        if ((static_cast<uint>(mode) & static_cast<uint>(geometry_type::triangle)) != 0u) __flags |= 0x100u;
+        if ((static_cast<uint>(mode) & static_cast<uint>(geometry_type::bounding_box)) != 0u) __flags |= 0x200u;
     }
 };
 
@@ -95,6 +106,53 @@ using primitive_acceleration_structure = acceleration_structure<>;
 using instance_acceleration_structure = acceleration_structure<instancing>;
 
 template<typename... Tags>
+struct alignas(8) intersection_function_table {
+    ulong __id{0ull};
+};
+
+// GPU-resident table backing MTLIntersectionFunctionTable (written on the host
+// by Metal's runtime; func_ids[i] = FNV-1a 32-bit hash of function name, 0 =
+// default opaque triangle confirm; buffers[i] = GPU device address + offset).
+struct __msl_ift_gpu {
+    uint func_ids[16];
+    ulong buffers[16];
+    ulong tlas_masks_table;
+};
+
+template<typename T> struct __msl_strip_as { using type = T; };
+template<typename T> struct __msl_strip_as<const T> : __msl_strip_as<T> {};
+template<typename T> struct __msl_strip_as<volatile T> : __msl_strip_as<T> {};
+template<typename T> struct __msl_strip_as<__private T> : __msl_strip_as<T> {};
+template<typename T> struct __msl_strip_as<__global T> : __msl_strip_as<T> {};
+template<typename T> struct __msl_strip_as<__local T> : __msl_strip_as<T> {};
+template<typename T> struct __msl_strip_as<__constant T> : __msl_strip_as<T> {};
+
+template<typename T>
+constexpr uint __msl_type_tag_impl() {
+    const __constant char* s = __PRETTY_FUNCTION__;
+    uint h = 2166136261u;
+    for (; *s; ++s) {
+        h ^= static_cast<uint>(static_cast<unsigned char>(*s));
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+template<typename T>
+constexpr uint __msl_type_tag() {
+    return __msl_type_tag_impl<typename __msl_strip_as<T>::type>();
+}
+
+// Defined by the MSL source rewriter after all [[intersection(...)]] functions.
+static void __msl_ift_dispatch(
+    uint payload_tag, uint func_id, const __global ulong* buffers, void* payload,
+    uint candidate_type, uint inst_id, uint user_inst_id,
+    uint prim_id, uint geom_id, float2 bary, float dist,
+    bool front_facing, float3 origin, float3 dir,
+    float tmin, float tmax, float time,
+    bool& accept, bool& cont, float& out_dist);
+
+template<typename... Tags>
 struct intersection_result {
     intersection_type type{intersection_type::none};
     float distance{0.0f};
@@ -102,6 +160,7 @@ struct intersection_result {
     uint geometry_id{0u};
     float2 triangle_barycentric_coord{0.0f, 0.0f};
     bool triangle_front_facing{false};
+    float curve_parameter{0.0f};
     uint instance_id{0u};
     uint user_instance_id{0u};
     float4x3 object_to_world_transform{};
@@ -135,8 +194,8 @@ struct intersector {
     }
     void set_geometry_cull_mode(geometry_type mode) {
         __flags &= ~0x300u;
-        if (mode == geometry_type::triangle) __flags |= 0x100u;
-        else if (mode == geometry_type::bounding_box) __flags |= 0x200u;
+        if ((static_cast<uint>(mode) & static_cast<uint>(geometry_type::triangle)) != 0u) __flags |= 0x100u;
+        if ((static_cast<uint>(mode) & static_cast<uint>(geometry_type::bounding_box)) != 0u) __flags |= 0x200u;
     }
 
     template<typename... AccelTags>
@@ -150,13 +209,44 @@ struct intersector {
         return __trace(r, accel, __flags | params.__flags, mask);
     }
 
+    template<typename... AccelTags, typename... IftTags, typename Payload>
+    result_type intersect(ray r, acceleration_structure<AccelTags...> accel, uint mask,
+                          intersection_function_table<IftTags...> ift, Payload& payload) const {
+        return __trace_ift<Payload>(r, accel, __flags, mask, 0.0f, ift, &payload);
+    }
+
+    template<typename... AccelTags, typename... IftTags, typename Payload>
+    result_type intersect(ray r, acceleration_structure<AccelTags...> accel,
+                          intersection_function_table<IftTags...> ift, Payload& payload) const {
+        return __trace_ift<Payload>(r, accel, __flags, 0xffu, 0.0f, ift, &payload);
+    }
+
+    template<typename... AccelTags, typename... IftTags, typename Payload>
+    result_type intersect(ray r, acceleration_structure<AccelTags...> accel, uint mask, float time,
+                          intersection_function_table<IftTags...> ift, Payload& payload) const {
+        return __trace_ift<Payload>(r, accel, __flags, mask, time, ift, &payload);
+    }
+
+    template<typename... AccelTags, typename... IftTags, typename Payload>
+    result_type intersect(ray r, acceleration_structure<AccelTags...> accel, float time,
+                          intersection_function_table<IftTags...> ift, Payload& payload) const {
+        return __trace_ift<Payload>(r, accel, __flags, 0xffu, time, ift, &payload);
+    }
+
+    template<typename... AccelTags, typename... IftTags>
+    result_type intersect(ray r, acceleration_structure<AccelTags...> accel, uint mask,
+                          intersection_function_table<IftTags...> ift) const {
+        return __trace_ift<void>(r, accel, __flags, mask, 0.0f, ift, nullptr);
+    }
+
+    template<typename... AccelTags, typename... IftTags>
+    result_type intersect(ray r, acceleration_structure<AccelTags...> accel,
+                          intersection_function_table<IftTags...> ift) const {
+        return __trace_ift<void>(r, accel, __flags, 0xffu, 0.0f, ift, nullptr);
+    }
+
 private:
-    template<typename... AccelTags>
-    static result_type __trace(ray r, acceleration_structure<AccelTags...> accel, uint flags, uint mask) {
-        __msl_rq_init(0u, accel.__h, flags, mask, r.origin.v, r.min_distance, r.direction.v, r.max_distance);
-        while (__msl_rq_proceed(0u)) {
-            if (__msl_rq_candidate_type(0u) == 0u) __msl_rq_confirm(0u);
-        }
+    static result_type __read_committed() {
         result_type out;
         const uint ty = __msl_rq_type(0u);
         out.type = ty == 1u ? intersection_type::triangle
@@ -182,6 +272,72 @@ private:
                 float3(__msl_rq_world_to_obj_col(0u, 3u)));
         }
         return out;
+    }
+
+    template<typename... AccelTags>
+    static result_type __trace(ray r, acceleration_structure<AccelTags...> accel, uint flags, uint mask) {
+        const uint hw_mask = (mask | (mask >> 8) | (mask >> 16) | (mask >> 24)) & 0xffu;
+        __msl_rq_init(0u, accel.__h, flags, hw_mask, r.origin.v, r.min_distance, r.direction.v, r.max_distance);
+        while (__msl_rq_proceed(0u)) {
+            if (__msl_rq_candidate_type(0u) == 0u) __msl_rq_confirm(0u);
+        }
+        return __read_committed();
+    }
+
+    template<typename Payload, typename... AccelTags, typename... IftTags>
+    static result_type __trace_ift(ray r, acceleration_structure<AccelTags...> accel, uint flags,
+                                   uint mask, float time,
+                                   intersection_function_table<IftTags...> ift, Payload* payload) {
+        const __global __msl_ift_gpu* tbl = reinterpret_cast<const __global __msl_ift_gpu*>(ift.__id);
+        const __global uint* inst_masks = nullptr;
+        if (tbl != nullptr && tbl->tlas_masks_table != 0ull && accel.__h < 1024u) {
+            const ulong ptr = reinterpret_cast<const __global ulong*>(tbl->tlas_masks_table)[accel.__h];
+            inst_masks = reinterpret_cast<const __global uint*>(ptr);
+        }
+        const uint hw_mask = (mask | (mask >> 8) | (mask >> 16) | (mask >> 24)) & 0xffu;
+        if (inst_masks != nullptr) flags = (flags & ~1u) | 2u;
+        __msl_rq_init(0u, accel.__h, flags, hw_mask, r.origin.v, r.min_distance, r.direction.v, r.max_distance);
+        while (__msl_rq_proceed(0u)) {
+            const uint inst_id = __msl_rq_candidate_inst_id(0u);
+            if (inst_masks != nullptr && (inst_masks[inst_id] & mask) == 0u) continue;
+            const uint ctype = __msl_rq_candidate_type(0u);
+            const uint sbt = __msl_rq_candidate_sbt_offset(0u);
+            uint fn_id = 0u;
+            const __global ulong* bufs = nullptr;
+            if (tbl != nullptr && sbt < 16u) {
+                fn_id = tbl->func_ids[sbt];
+                bufs = tbl->buffers;
+            }
+            if (fn_id == 0u) {
+                if (ctype == 0u) __msl_rq_confirm(0u);
+                continue;
+            }
+            const uint user_inst_id = __msl_rq_candidate_inst_custom_id(0u);
+            const uint prim_id = __msl_rq_candidate_prim_id(0u);
+            const uint geom_id = __msl_rq_candidate_geom_id(0u);
+            float2 bary(0.0f, 0.0f);
+            float dist = r.max_distance;
+            bool front_facing = false;
+            if (ctype == 0u) {
+                bary = float2(__msl_rq_candidate_bary(0u));
+                dist = __msl_rq_candidate_t(0u);
+                front_facing = __msl_rq_candidate_front_face(0u);
+            }
+            const float cur_tmax = (__msl_rq_type(0u) != 0u) ? __msl_rq_t(0u) : r.max_distance;
+            bool accept = false;
+            bool cont = true;
+            float out_dist = dist;
+            __msl_ift_dispatch(__msl_type_tag<Payload>(), fn_id, bufs, (void*)payload,
+                               ctype, inst_id, user_inst_id, prim_id, geom_id,
+                               bary, dist, front_facing, r.origin, r.direction,
+                               r.min_distance, cur_tmax, time, accept, cont, out_dist);
+            if (accept) {
+                if (ctype == 0u) __msl_rq_confirm(0u);
+                else __msl_rq_generate_intersection(0u, out_dist);
+            }
+            if (!cont) __msl_rq_terminate(0u);
+        }
+        return __read_committed();
     }
 };
 
