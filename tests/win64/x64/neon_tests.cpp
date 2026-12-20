@@ -253,6 +253,80 @@ void packed_arithmetic(Pair& pair) {
           "VPSLLQ skipped the upper bytes of a faulting m128 count");
 }
 
+void ssse3(Pair& pair) {
+    // All answers below use mathematical signed sums/differences, then
+    // either clamp to a word or take the low bits as required by the ISA.
+    const std::int16_t a[]{32767,1,-32768,-1,10000,-30000,-32768,32767};
+    const std::int16_t b[]{-32768,-32768,32767,-32768,16384,-16384,16384,-16384};
+    struct Words { std::uint8_t op; std::int16_t answer[8]; };
+    constexpr Words words[]{
+        {1,{-32768,32767,-20000,-1,0,-1,0,0}},
+        {3,{32767,-32768,-20000,-1,-32768,-1,0,0}},
+        {5,{32766,-32767,-25536,1,0,-1,-32768,-32768}},
+        {7,{32766,-32767,32767,-32768,0,32767,32767,32767}},
+        {11,{-32767,-1,-32767,1,5000,15000,-16384,-16383}}
+    };
+    Cpu cpu;
+    for (const auto& test : words) {
+        const Bytes bytes{0x66,0x0f,0x38,test.op,0xc1};
+        pair.install(bytes);
+        std::memcpy(cpu.xmm[0],a,16);
+        std::memcpy(cpu.xmm[1],b,16);
+        pair.compare(cpu,bytes);
+        check(!std::memcmp(cpu.xmm[0],test.answer,16),"SSSE3 paired words");
+    }
+    const Bytes rounded{0x66,0x0f,0x38,11,0xc1};
+    pair.install(rounded);
+    const std::int16_t first[]{-32768,-1,1,-3,3,7,-7,0};
+    const std::int16_t second[]{-32768,16384,16384,16384,16384,16384,16384,0};
+    const std::int16_t ties[]{-32768,0,1,-1,2,4,-3,0};
+    std::memcpy(cpu.xmm[0],first,16);
+    std::memcpy(cpu.xmm[1],second,16);
+    pair.compare(cpu,rounded);
+    check(!std::memcmp(cpu.xmm[0],ties,16),"PMULHRSW wraps 32768 and rounds halfway toward +infinity");
+
+    const Bytes madd{0xc4,0xe2,0x75,4,0xd2}; // vpmaddubsw ymm2,ymm1,ymm2
+    pair.install(madd);
+    const std::uint8_t positive[]{255,255,255,255,0,255,255,0,1,2,3,4,5,6,7,8};
+    const std::int8_t signed_bytes[]{127,127,-128,-128,0,-128,127,0,1,-2,3,-4,5,-6,7,-8};
+    const std::int16_t result[]{32767,-32768,-32640,32385,-3,-7,-11,-15};
+    std::memcpy(cpu.xmm[1],positive,16);
+    std::memcpy(cpu.xmm[2],signed_bytes,16);
+    std::memset(cpu.ymm_hi[1],2,16);
+    std::memset(cpu.ymm_hi[2],1,16);
+    pair.compare(cpu,madd);
+    check(!std::memcmp(cpu.xmm[2],result,16) && cpu.ymm_hi[2][14] == 4 && !cpu.ymm_hi[2][15],
+          "VPMADDUBSW signedness, saturation or aliasing");
+    for (std::uint8_t op : {8,9,10}) {
+        const Bytes sign{0x66,0x0f,0x38,op,0xc1};
+        pair.install(sign);
+        const unsigned width = 1u << (op - 8);
+        std::memset(cpu.xmm[0],0,16);
+        std::memset(cpu.xmm[1],0,16);
+        cpu.xmm[0][width-1] = 0x80;
+        cpu.xmm[0][width] = cpu.xmm[0][2*width] = cpu.xmm[0][3*width] = 5;
+        cpu.xmm[1][width-1] = cpu.xmm[1][2*width-1] = 0x80;
+        cpu.xmm[1][2*width] = 1;
+        pair.compare(cpu,sign);
+        check(cpu.xmm[0][width-1] == 0x80 && cpu.xmm[0][width] == 251 &&
+              cpu.xmm[0][2*width] == 5 && !cpu.xmm[0][3*width], "PSIGN minimum, negative, positive, zero");
+    }
+    for (std::uint8_t op : {2,6}) {
+        const Bytes dwords{0xc4,0xe2,0x75,op,0xca};
+        pair.install(dwords);
+        const int x[]{INT32_MAX,1,INT32_MIN,-1}, y[]{91,17,-50,20};
+        const int plus[]{INT32_MIN,INT32_MAX,108,-30}, minus[]{INT32_MAX-1,INT32_MIN+1,74,-70};
+        std::memcpy(cpu.xmm[1],x,16);
+        std::memcpy(cpu.xmm[2],y,16);
+        std::memcpy(cpu.ymm_hi[1],y,16);
+        std::memcpy(cpu.ymm_hi[2],x,16);
+        pair.compare(cpu,dwords);
+        const auto answer = op == 2 ? plus : minus;
+        check(!std::memcmp(cpu.xmm[1],answer,16) && !std::memcmp(cpu.ymm_hi[1],answer+2,8) &&
+              !std::memcmp(cpu.ymm_hi[1]+8,answer,8), "VPHADD/SUBD wrap and lane boundaries");
+    }
+}
+
 void differential(Pair& pair) {
     std::mt19937_64 random(0x5eed'2026u);
     std::vector<Bytes> forms{
@@ -271,6 +345,12 @@ void differential(Pair& pair) {
                              0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe}) {
         forms.push_back({0x66,0x0f,op,0xc1});
         forms.push_back({0xc5,0xed,op,0xd9});
+    }
+    for (std::uint8_t op = 1; op <= 11; ++op) {
+        forms.push_back({0x66,0x0f,0x38,op,0xc1});
+        forms.push_back({0xc4,0xe2,0x71,op,0xc2});
+        forms.push_back({0xc4,0xe2,0x75,op,0xd2});
+        forms.push_back({0xc4,0xe2,0x75,op,0xca});
     }
     for (std::uint8_t op : {0x1c,0x1d,0x1e,0x29,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40})
         forms.push_back({0x66,0x0f,0x38,op,0xc1});
@@ -399,6 +479,7 @@ int main() try {
     shuffle_and_test(pair);
     mxcsr(pair);
     packed_arithmetic(pair);
+    ssse3(pair);
     differential(pair);
     memory(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON JIT");

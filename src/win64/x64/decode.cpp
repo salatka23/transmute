@@ -446,7 +446,7 @@ private:
                         (b >= 0xf8 && b <= 0xfe))) fail();
             }
         } else if (map == 2 && packed) {
-            if (b == 0 || b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x28 || b == 0x29 ||
+            if (b <= 0x0b || b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x28 || b == 0x29 ||
                 b == 0x2b || b == 0x37 || (b >= 0x38 && b <= 0x40) ||
                 (d_.vex && b >= 0x45 && b <= 0x47 && (b != 0x46 || !d_.rex_w))) {
                 // Both vector operands have the selected vector length.

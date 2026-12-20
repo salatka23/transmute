@@ -41,6 +41,8 @@ void store_vector(Code& a, U v, U base, U offset, U bits = 128) {
 U binary_word(const Decoded& d) {
     if (d.simd_map == 2) {
         switch (d.variant) {
+        case 0x6601: return 0x4e61bc00; // ADDP .8H
+        case 0x6602: return 0x4ea1bc00; // ADDP .4S
         case 0x661c: return 0x4e20b820; // ABS .16B
         case 0x661d: return 0x4e60b820;
         case 0x661e: return 0x4ea0b820;
@@ -92,7 +94,8 @@ U binary_word(const Decoded& d) {
 }
 
 bool saturating(const Decoded& d) {
-    if (d.simd_map == 2) return d.variant == 0x662b;
+    if (d.simd_map == 2) return d.variant == 0x6603 || d.variant == 0x6604 ||
+        d.variant == 0x6607 || d.variant == 0x662b;
     if (d.simd_map != 1) return false;
     switch (d.variant) {
     case 0x6663: case 0x6667: case 0x666b: case 0x66dc: case 0x66dd: case 0x66d8:
@@ -462,6 +465,35 @@ void variable_shift(Code& a, const Decoded& d) {
     a.emit((d.variant == 0x6646 ? 0x4ea34400 : 0x6ea34400) | size); // SSHL or USHL
 }
 
+void ssse3(Code& a, U op) {
+    if (op == 11) { // PMULHRSW rounds and narrows without saturation.
+        a.emit(0x0e61c002); // SMULL v2.4S,v0.4H,v1.4H
+        a.emit(0x4e61c003); // SMULL2 v3.4S,v0.8H,v1.8H
+        a.emit(0x0f118c40); // RSHRN v0.4H,v2.4S,#15
+        return a.emit(0x4f118c60); // RSHRN2 v0.8H,v3.4S,#15
+    }
+    if (op >= 8) { // PSIGN multiplies by (positive - negative).
+        const U size = (op - 8) << 22;
+        a.emit(0x4e208822 | size); // CMGT v2,v1,#0
+        a.emit(0x4e20a821 | size); // CMLT v1,v1,#0
+        a.emit(0x6e228421 | size); // SUB v1,v1,v2
+        return a.emit(0x4e219c00 | size); // MUL v0,v0,v1
+    }
+    if (op == 4) { // PMADDUBSW products fit signed 16 bits individually.
+        a.emit(0x2f08a402); // USHLL v2.8H,v0.8B,#0
+        a.emit(0x6f08a400); // USHLL2 v0.8H,v0.16B,#0
+        a.emit(0x0f08a423); // SSHLL v3.8H,v1.8B,#0
+        a.emit(0x4f08a421); // SSHLL2 v1.8H,v1.16B,#0
+        a.emit(0x4e619c01); // MUL v1.8H,v0.8H,v1.8H
+        a.emit(0x4e639c40); // MUL v0.8H,v2.8H,v3.8H
+    }
+    const U size = (op == 6 ? 2u : 1u) << 22;
+    a.emit(0x4e011802 | size); // UZP1 v2,v0,v1
+    a.emit(0x4e015803 | size); // UZP2 v3,v0,v1
+    if (op == 5 || op == 6) return a.emit(0x6e238440 | size); // SUB v0,v2,v3
+    a.emit(op == 7 ? 0x4e632c40 : 0x4e630c40); // SQSUB or SQADD .8H
+}
+
 void operation(Code& a, const Decoded& d, U half) {
     if (const auto width = element_bytes(d)) {
         const auto index = static_cast<U>(d.aux.imm) & (16/width - 1);
@@ -470,6 +502,8 @@ void operation(Code& a, const Decoded& d, U half) {
         return a.emit((d.dst.kind == Kind::Xmm ? 0x6e000420 : 0x5e000420) | (field << 16));
     }
     if (const auto word = binary_word(d)) return a.emit(word);
+    if (d.simd_map == 2 && d.variant >= 0x6603 && d.variant <= 0x660b)
+        return ssse3(a,d.variant & 15);
     if (d.simd_map == 2 && d.variant >= 0x6645 && d.variant <= 0x6647) return variable_shift(a,d);
     if (d.simd_map == 2 && d.variant == 0x662b) {
         a.emit(0x2e612800); // SQXTUN v0.4H,v0.4S
@@ -545,7 +579,8 @@ bool neon_supported(const Decoded& d) {
     if (binary_word(d) || broadcast(d) || lane_transfer(d) || element_bytes(d) ||
         widening(d) || shared_count(d)) return true;
     if (d.simd_map == 3) return d.variant == 0x660f || packed_strings(d);
-    if (d.simd_map == 2) return d.variant == 0x6600 || d.variant == 0x6617 || d.variant == 0x6628 ||
+    if (d.simd_map == 2) return (d.variant >= 0x6600 && d.variant <= 0x660b) ||
+        d.variant == 0x6617 || d.variant == 0x6628 ||
         d.variant == 0x662b || (d.variant >= 0x6645 && d.variant <= 0x6647);
     if (d.simd_map != 1) return false;
     switch (d.variant) {

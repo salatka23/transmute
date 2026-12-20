@@ -108,6 +108,8 @@ Vector integer_lanes(const Decoded& d, const Vector& a, const Vector& b) {
         const auto sy = std::bit_cast<S>(y);
         if (d.simd_map == 2) {
             switch (op) {
+            case 8: case 9: case 10: return sy < 0 ? T(0 - x) : sy ? x : T{};
+            case 0x0b: return (std::int64_t(sx) * sy + 0x4000) >> 15;
             case 0x1c: case 0x1d: case 0x1e: return sy < 0 ? T(0 - y) : y;
             case 0x29: return x == y ? T(-1) : 0;
             case 0x37: return sx > sy ? T(-1) : 0;
@@ -203,6 +205,24 @@ Vector variable_shift(const Decoded& d, const Vector& a, const Vector& b) {
     });
 }
 
+template<class S>
+Vector horizontal(const Decoded& d, const Vector& a, const Vector& b) {
+    constexpr unsigned lanes = 16 / sizeof(S);
+    const bool subtract = d.variant & 4;
+    const bool saturate = (d.variant & 3) == 3;
+    Vector out;
+    for (unsigned base = 0; base < d.vector_bits / 8 / sizeof(S); base += lanes) {
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto& source = i < lanes / 2 ? a : b;
+            const auto index = base + (2 * i) % lanes;
+            const std::int64_t x = source.get<S>(index), y = source.get<S>(index+1);
+            const auto value = subtract ? x - y : x + y;
+            out.put<std::make_unsigned_t<S>>(saturate ? clamp<S>(value) : value,base+i);
+        }
+    }
+    return out;
+}
+
 Vector integer_vector(const Decoded& d, const Vector& a, const Vector& b) {
     const unsigned n = d.vector_bits / 8;
     const Byte op = d.variant;
@@ -215,6 +235,18 @@ Vector integer_vector(const Decoded& d, const Vector& a, const Vector& b) {
                 out.bytes[i] = mask & 128 ? 0 : a.bytes[(i & ~15u) | (mask & 15)];
             }
             return out;
+        case 1: case 3: case 5: case 7: return horizontal<std::int16_t>(d,a,b);
+        case 2: case 6: return horizontal<std::int32_t>(d,a,b);
+        case 4: // PMADDUBSW widens the first input unsigned and the second signed.
+            for (unsigned i = 0; i < n; i += 2) {
+                const auto sum = a.bytes[i] * b.get<std::int8_t>(i) +
+                                 a.bytes[i+1] * b.get<std::int8_t>(i+1);
+                out.put<std::int16_t>(clamp<std::int16_t>(sum),i/2);
+            }
+            return out;
+        case 8: return integer_lanes<Byte>(d,a,b);
+        case 9: case 11: return integer_lanes<std::uint16_t>(d,a,b);
+        case 10: return integer_lanes<std::uint32_t>(d,a,b);
         case 0x28: // PMULDQ
             for (unsigned i = 0; i < n/8; ++i)
                 out.put<Word>(std::int64_t(a.get<int>(2*i)) * b.get<int>(2*i),i);
