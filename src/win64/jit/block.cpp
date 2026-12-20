@@ -471,6 +471,8 @@ class Emitter : public IntegerCode {
             store(9,cpu,base);
             store(zr,cpu,base + offsetof(X87State,ip));
             store(zr,cpu,base + offsetof(X87State,dp));
+            static_assert(offsetof(X87State,ip_selector) == 24 && offsetof(X87State,dp_selector) == 26);
+            mem(0xb9000000,zr,cpu,base + offsetof(X87State,ip_selector),4); // STR wzr
             return;
         case Clear:
             mem(0x79400000,9,cpu,status,2); // LDRH

@@ -68,7 +68,8 @@ struct Pair {
 
 static_assert(offsetof(Cpu,gpr) == 0 && offsetof(Cpu,rip) == 128 && offsetof(Cpu,rflags) == 136 &&
               offsetof(Cpu,gs_base) == 144 && offsetof(Cpu,xmm) == 160 && offsetof(Cpu,mxcsr) == 416 &&
-              offsetof(Cpu,ymm_hi) == 432 && offsetof(Cpu,x87) == 688);
+              offsetof(Cpu,ymm_hi) == 432 && offsetof(Cpu,x87) == 688 &&
+              offsetof(X87State,regs) == 32 && sizeof(X87State) == 160 && sizeof(Cpu) == 848);
 
 void environment(Pair& p) {
     Cpu cpu;
@@ -124,6 +125,116 @@ void environment(Pair& p) {
     p.run(cpu,{0x48,0x0f,0xae,0x01});
     check(p.reference.read<Va>(out) == 0x037f && !p.reference.read<Va>(out+8) &&
           !p.reference.read<Va>(out+16),"FNINIT did not reset tag word and pointers");
+}
+
+void legacy_environment(Pair& p) {
+    // Intel SDM Vol. 1 section 8.1.10, protected-mode 14/28-byte
+    // environments. The saved tag word is physical, ST payloads logical.
+    for (bool small : {false,true}) {
+        const auto form = [=](bool full, bool store) {
+            Bytes op;
+            if (small) op.push_back(0x66);
+            op.push_back(full ? 0xdd : 0xd9);
+            op.push_back(store ? 0x31 : 0x21);
+            return op;
+        };
+        const auto stride = small ? 2u : 4u, header = 7*stride;
+        const auto at = data + 3;
+        const auto ip = small ? 0x3456u : 0x789a3456u;
+        const auto dp = small ? 0x3210u : 0xfedc3210u;
+        Cpu cpu;
+        cpu.gpr[Rcx] = at;
+        cpu.xmm[0][7] = 0x59;
+        cpu.mxcsr = 0x3f80;
+        auto& f = cpu.x87;
+        f.control = 0x037b; // unmasked divide by zero
+        f.status = 0xb084;  // TOP=6, ZE pending
+        f.opcode = 0x537;
+        f.ip = 0x01234567789a3456;
+        f.dp = 0x789abcdefedc3210;
+        f.tags = 0x1fff;
+        f.regs[6] = {};
+        f.regs[7] = {0x8000000000000001,0x3fff};
+        p.put(at+header,Va{0x1122334455667788});
+        p.run(cpu,form(false,true)); // FNSTENV saves then masks pending exceptions.
+        check(f.control == 0x037f && f.status == 0x3004 && f.tags == 0x1fff &&
+              p.reference.read<std::uint16_t>(at) == 0x037b &&
+              p.reference.read<std::uint16_t>(at+stride) == 0xb084 &&
+              p.reference.read<std::uint16_t>(at+2*stride) == 0x1fff &&
+              p.reference.read<Va>(at+header) == 0x1122334455667788,
+              "FNSTENV layout, masking or width");
+        if (small) check(p.reference.read<std::uint16_t>(at+6) == ip &&
+                         p.reference.read<std::uint16_t>(at+10) == dp, "14-byte x87 pointers");
+        else check(p.reference.read<unsigned>(at+12) == ip && p.reference.read<unsigned>(at+20) == dp &&
+                   p.reference.read<std::uint16_t>(at+18) == 0x537, "28-byte x87 pointers and opcode");
+        p.run(cpu,{0x9b}); // FNSTENV has suppressed the pending exception.
+        p.put(at+2*stride,std::uint16_t{0x4fff}); // deliberately wrong valid/zero tags
+        p.put(at+4*stride,std::uint16_t{0x33});
+        p.put(at+6*stride,std::uint16_t{0x2b});
+        f.ip = f.dp = 0;
+        f.tags = 0xffff;
+        p.run(cpu,form(false,false)); // FLDENV reclassifies nonempty physical registers
+        check(f.tags == 0x1fff && f.status == 0xb084 && f.control == 0x037b && f.ip == ip && f.dp == dp,
+              "FLDENV must restore control, pointers, TOP and the rebuilt full tags");
+        const auto image = data + page_size - header - 80;
+        cpu.gpr[Rcx] = image;
+        p.run(cpu,form(true,true)); // FNSAVE stores the entire stack before FNINIT.
+        check(f.control == 0x037f && !f.status && f.tags == 0xffff && !f.ip && !f.dp &&
+              p.reference.read<std::uint16_t>(image+4*stride) == 0x33 &&
+              p.reference.read<std::uint16_t>(image+6*stride) == 0x2b &&
+              !p.reference.read<Va>(image+header) &&
+              p.reference.read<Va>(image+header+10) == 0x8000000000000001 &&
+              p.reference.read<std::uint16_t>(image+header+18) == 0x3fff,
+              "FNSAVE selector, 10-byte stack or reset semantics");
+        f.regs[6] = f.regs[7] = {UINT64_MAX,0xffff};
+        p.run(cpu,form(true,false)); // FRSTOR, including pending status
+        check(f.control == 0x037b && f.status == 0xb084 && f.tags == 0x1fff &&
+              f.ip == ip && f.dp == dp && f.regs[6] == Binary80{} &&
+              f.regs[7] == Binary80{0x8000000000000001,0x3fff} &&
+              cpu.xmm[0][7] == 0x59 && cpu.mxcsr == 0x3f80, "FRSTOR must not touch the SIMD environment");
+        cpu.gpr[Rcx] = data + 256;
+        p.run(cpu,{0x0f,0xae,0x01}); // FXSAVE, legacy selector slots
+        check(p.reference.read<std::uint16_t>(data+268) == 0x33 &&
+              p.reference.read<std::uint16_t>(data+276) == 0x2b, "FXSAVE selector interoperability");
+        p.run(cpu,{0xdb,0xe3});
+        p.run(cpu,{0x0f,0xae,0x09});
+        p.run(cpu,form(false,true));
+        check(p.reference.read<std::uint16_t>(data+256+4*stride) == 0x33 &&
+              p.reference.read<std::uint16_t>(data+256+6*stride) == 0x2b, "FXRSTOR selector interoperability");
+    }
+}
+
+void environment_faults(Pair& p) {
+    for (bool small : {false,true}) for (bool full : {false,true}) for (bool store : {false,true}) {
+        Bytes block{0x83,0xc3,1};
+        if (small) block.push_back(0x66);
+        block.push_back(full ? 0xdd : 0xd9);
+        block.push_back(store ? 0x31 : 0x21);
+        block.insert(block.end(),{0x31,0xc0});
+        p.install(block);
+        const auto size = (small ? 14 : 28) + (full ? 80 : 0);
+        const auto limit = data + page_size;
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rcx] = limit-size+1;
+            cpu.x87.control = 0x037b;
+            cpu.x87.status = store ? 0xb084 : 0x3000;
+            cpu.x87.tags = 0x1fff;
+            cpu.x87.regs[7] = {0x8000000000000001,0x3fff};
+            const auto prior = cpu.x87;
+            auto& m = engine == &p.interp ? p.reference : p.translated;
+            const auto version = m.generation(data);
+            bool fault = false;
+            try {
+                if (engine == &p.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const MemoryFault& e) { fault = e.address == limit && e.access == (store ? Write : Read); }
+            check(fault && cpu.rip == code+3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+                  cpu.x87 == prior && m.generation(data) == version, "faulting x87 environment transfer committed state");
+        }
+    }
 }
 
 void stack(Pair& p) {
@@ -629,6 +740,8 @@ int main(int argc, char** argv) try {
     check(argc == 1,"unknown x87 test option");
     const auto start = std::chrono::steady_clock::now();
     environment(pair);
+    legacy_environment(pair);
+    environment_faults(pair);
     stack(pair);
     conversions(pair);
     arithmetic(pair);

@@ -15,6 +15,7 @@ struct alignas(16) Binary80 {
 struct X87State {
     std::uint16_t control{0x037f}, status{}, tags{0xffff}, opcode{};
     std::uint64_t ip{}, dp{};
+    std::uint16_t ip_selector{}, dp_selector{}; // protected-mode environment images
     Binary80 regs[8]{}; // Physical R0..R7; TOP selects the logical ST(0).
     bool operator==(const X87State&) const = default;
 };

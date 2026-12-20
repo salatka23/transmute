@@ -17,7 +17,8 @@ enum class Action : std::uint16_t {
     Add, Multiply, Subtract, ReverseSubtract, Divide, ReverseDivide,
     Compare, ComparePop, ComparePopTwice, CompareQuiet, CompareQuietPop, CompareQuietPopTwice,
     CompareFlags, CompareFlagsPop, CompareQuietFlags, CompareQuietFlagsPop, TestZero, ConditionalMove,
-    Remainder, IeeeRemainder, Count
+    Remainder, IeeeRemainder,
+    StoreEnvironment, LoadEnvironment, SaveLegacy, RestoreLegacy, Count
 };
 inline constexpr unsigned wide_pointer = 1u << 20;
 inline constexpr auto count = static_cast<unsigned>(Action::Count);

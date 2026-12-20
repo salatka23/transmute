@@ -330,6 +330,13 @@ private:
         } else if (m.rm.kind == Kind::Mem) {
             const auto key = ((opcode & 7) << 4) | m.group;
             switch (key) {
+            case 0x14: case 0x16: case 0x54: case 0x56: {
+                const bool full = opcode == 0xdd, store = m.group == 6;
+                const auto op = full ? (store ? SaveLegacy : RestoreLegacy) :
+                                       (store ? StoreEnvironment : LoadEnvironment);
+                x87_op(op,m.rm,8*((short_ ? 14 : 28) + (full ? 80 : 0)),store);
+                break;
+            }
             case 0x15: x87_op(LoadControl,m.rm,16); break;
             case 0x17: x87_op(StoreControl,m.rm,16,true); break;
             case 0x57: x87_op(StoreStatus,m.rm,16,true); break;

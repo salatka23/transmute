@@ -41,8 +41,9 @@ void wait(const Cpu& cpu) {
 // Intel SDM vol. 2, FXSAVE/FXRSTOR 64-bit layout. The tag bits identify
 // physical registers, while payloads appear in logical ST(i) order.
 // Bytes 464..511 belong to the caller and must never be overwritten.
+template<std::size_t N>
 struct Image {
-    std::array<std::uint8_t,464> bytes{};
+    std::array<std::uint8_t,N> bytes{};
     template<class T> void put(unsigned offset, T value) {
         std::memcpy(bytes.data()+offset,&value,sizeof(T));
     }
@@ -56,13 +57,17 @@ struct Image {
 void save(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     if (at & 15) throw CpuFault(0xc0000005,cpu.rip,"misaligned FXSAVE area");
     const auto& f = cpu.x87;
-    Image image;
+    Image<464> image;
     image.put(0,f.control);
     image.put(2,f.status);
     image.put(6,f.opcode);
     const auto mask = controls & wide_pointer ? UINT64_MAX : UINT32_MAX;
     image.put<U64>(8,f.ip & mask);
     image.put<U64>(16,f.dp & mask);
+    if (!(controls & wide_pointer)) {
+        image.put(12,f.ip_selector);
+        image.put(20,f.dp_selector);
+    }
     image.put(24,cpu.mxcsr);
     image.put<U32>(28,0xffff);
     for (unsigned i = 0; i < 8; ++i) {
@@ -77,7 +82,7 @@ void save(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
 
 void restore(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     if (at & 15) throw CpuFault(0xc0000005,cpu.rip,"misaligned FXRSTOR area");
-    const auto image = memory.read<Image>(at);
+    const auto image = memory.read<Image<464>>(at);
     const auto mxcsr = image.get<U32>(24);
     if (mxcsr & ~0xffffu) throw CpuFault(0xc0000005,cpu.rip,"FXRSTOR reserved MXCSR bits");
     // All range and value checks precede any architectural update.
@@ -88,6 +93,8 @@ void restore(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     const auto mask = controls & wide_pointer ? UINT64_MAX : UINT32_MAX;
     f.ip = image.get<U64>(8) & mask;
     f.dp = image.get<U64>(16) & mask;
+    f.ip_selector = controls & wide_pointer ? 0 : image.get<U16>(12);
+    f.dp_selector = controls & wide_pointer ? 0 : image.get<U16>(20);
     f.tags = 0;
     for (unsigned i = 0; i < 8; ++i) {
         const auto reg = (top(f)+i) & 7;
@@ -98,6 +105,75 @@ void restore(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     update_pending(f);
     cpu.mxcsr = mxcsr;
     std::memcpy(cpu.xmm,image.bytes.data()+160,sizeof(cpu.xmm));
+}
+
+void initialize(X87State& f) {
+    // The tags invalidate the old stack. FNINIT does not erase the raw
+    // register payloads, which remain observable through a later save.
+    f.control = 0x037f;
+    f.status = f.opcode = 0;
+    f.tags = 0xffff;
+    f.ip = f.dp = 0;
+    f.ip_selector = f.dp_selector = 0;
+}
+
+// Intel SDM vol. 1, protected-mode x87 state images, figures 8-9/8-10.
+// The 16-bit layout omits the opcode. A full save appends eight 10-byte
+// values in logical stack order without the padding used by FXSAVE.
+void legacy(X87State& f, Memory& memory, Va at, unsigned bytes, bool full, bool store) {
+    const auto header = bytes - (full ? 80 : 0);
+    if (header != 14 && header != 28) throw std::logic_error("invalid x87 environment width");
+    const unsigned stride = header/7;
+    Image<108> image;
+    if (store) {
+        image.bytes.fill(0xff);
+        image.put(0,f.control);
+        image.put(stride,f.status);
+        image.put(2*stride,f.tags);
+        if (stride == 2) {
+            image.put<U16>(6,f.ip);
+            image.put<U16>(10,f.dp);
+        } else {
+            image.put<U32>(12,f.ip);
+            image.put<U16>(18,f.opcode & 0x7ff);
+            image.put<U32>(20,f.dp);
+        }
+        image.put(4*stride,f.ip_selector);
+        image.put(6*stride,f.dp_selector);
+        if (full) for (unsigned i = 0; i < 8; ++i) {
+            const auto& value = f.regs[(top(f)+i) & 7];
+            image.put(header+10*i,value.significand);
+            image.put(header+10*i+8,value.sign_exponent);
+        }
+        // Keep the entire transfer restartable. A failing write cannot
+        // mask a pending exception or discard the guest register stack.
+        memory.write(at,image.bytes.data(),bytes);
+        if (full) initialize(f);
+        else {
+            f.control |= 63;
+            update_pending(f);
+        }
+        return;
+    }
+    memory.read(at,image.bytes.data(),bytes);
+    f.control = control_word(image.get<U16>(0));
+    f.status = image.get<U16>(stride);
+    f.ip = stride == 2 ? image.get<U16>(6) : image.get<U32>(12);
+    f.dp = stride == 2 ? image.get<U16>(10) : image.get<U32>(20);
+    f.ip_selector = image.get<U16>(4*stride);
+    f.dp_selector = image.get<U16>(6*stride);
+    f.opcode = stride == 2 ? 0 : image.get<U16>(18) & 0x7ff;
+    const auto tags = image.get<U16>(2*stride);
+    f.tags = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto reg = (top(f)+i) & 7;
+        if (full) f.regs[reg] = {image.get<U64>(header+10*i),image.get<U16>(header+10*i+8)};
+        // Only empty/nonempty is restored from the saved tags. Every
+        // nonempty value must be classified again from its actual bits.
+        const auto kind = ((tags >> (2*reg)) & 3) == 3 ? 3 : classify(f.regs[reg]);
+        f.tags |= kind << (2*reg);
+    }
+    update_pending(f);
 }
 
 unsigned tag(const X87State& f, unsigned index) { return (f.tags >> (2*index)) & 3; }
@@ -274,21 +350,21 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
 template<Action op>
 void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     auto& f = cpu.x87;
-    if constexpr (op == Action::Init) {
-        f.control = 0x037f;
-        f.status = f.opcode = 0;
-        f.tags = 0xffff;
-        f.ip = f.dp = 0;
-    } else if constexpr (op == Action::Clear) f.status &= 0x7f00;
+    if constexpr (op == Action::Init) initialize(f);
+    else if constexpr (op == Action::Clear) f.status &= 0x7f00;
     else if constexpr (op == Action::StatusAx)
         cpu.gpr[Rax] = (cpu.gpr[Rax] & ~U64{0xffff}) | f.status;
     else if constexpr (op == Action::StoreStatus) memory.write(at,f.status);
     else if constexpr (op == Action::StoreControl) memory.write(at,f.control);
     else if constexpr (op == Action::Save) save(cpu,memory,at,controls);
     else if constexpr (op == Action::Restore) restore(cpu,memory,at,controls);
+    else if constexpr (op == Action::StoreEnvironment || op == Action::SaveLegacy)
+        legacy(f,memory,at,controls >> 15,op == Action::SaveLegacy,true);
     else {
         wait(cpu);
-        if constexpr (op == Action::LoadControl) {
+        if constexpr (op == Action::LoadEnvironment || op == Action::RestoreLegacy) {
+            legacy(f,memory,at,controls >> 15,op == Action::RestoreLegacy,false);
+        } else if constexpr (op == Action::LoadControl) {
             f.control = control_word(memory.read<U16>(at));
             update_pending(f);
         } else if constexpr (op != Action::Wait) {
@@ -296,8 +372,12 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
             // pointers until the checked transfer succeeds in its entirety.
             X87State next = f;
             next.ip = cpu.rip;
+            next.ip_selector = 0x33; // guest user code, matching the AMD64 exception context
             next.opcode = controls & 0x7ff;
-            if (controls >> 12) next.dp = at;
+            if (controls >> 12) {
+                next.dp = at;
+                next.dp_selector = 0x2b; // guest user data
+            }
             if constexpr (op != Action::Noop) {
                 next.status &= ~c1;
                 if constexpr (op >= Action::Add) compute<op>(next,cpu.rflags,memory,at,controls);

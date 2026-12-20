@@ -61,5 +61,17 @@ unsigned entry(void) {
         "fstp %%st(0)\n\t"
         "fninit"
         : "=m"(remainder) : "m"(three), "m"(large_power) : "ax", "st", "cc");
-    return remainder == 0x3ff0000000000000ull ? 0 : 4;
+    if (remainder != 0x3ff0000000000000ull) return 4;
+    // The 108-byte legacy format uses contiguous ten-byte stack slots.
+    // FNSAVE resets the x87 unit. FRSTOR must recover the pre-reset TOP.
+    long long resumed;
+    __asm__ volatile(
+        "fildq %1\n\t"
+        "fld1\n\t"
+        "fnsave %2\n\t"
+        "frstor %2\n\t"
+        "faddp\n\t"
+        "fistpq %0"
+        : "=m"(resumed) : "m"(large), "m"(saved) : "memory", "st");
+    return resumed == (long long)large + 1 ? 0 : 5;
 }
