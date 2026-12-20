@@ -181,6 +181,16 @@ std::uint32_t Runtime::run() try {
             main_.engine.attach(*cache_);
         }
         value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
+        if (main_.exited && !stopping_) {
+            // An explicit thread exit does not terminate other threads.
+            const auto code = main_.exit_code;
+            leave_thread(main_,1,code);
+            if (!stopping_) {
+                const auto& stack = main_.stack;
+                release_thread(1,main_.cpu.gs_base,stack.bottom,stack.top-stack.bottom);
+                threads_.retire_primary(code);
+            }
+        }
     } catch (...) {
         stop_workers();
         throw;

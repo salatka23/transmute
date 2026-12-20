@@ -149,6 +149,7 @@ struct ThreadApi::Impl {
     explicit Impl(RunThread run) : run(std::move(run)) {
         main->id = 1;
         main->clock->start();
+        live.emplace(main->id,main);
     }
 
     RunThread run;
@@ -159,6 +160,9 @@ struct ThreadApi::Impl {
     std::map<std::u16string, std::weak_ptr<Object>> names;
     std::list<std::thread> workers;
     std::map<Identity, Handle> active;
+    // Register before launch so ExitThread observes a just-created or
+    // suspended child even after its last external handle was closed.
+    std::map<Word, Handle> live;
     Handle main = std::make_shared<Object>(Kind::Thread);
     std::map<Va, User> locks;
     Queue conditions, addresses;
@@ -194,9 +198,10 @@ struct ThreadApi::Impl {
                 std::lock_guard lock(mutex);
                 if (stopping) return;
                 task->id = next_id++;
+                task->entry = entry;
+                task->arguments.assign(arguments.begin(), arguments.end());
+                live.emplace(task->id,task);
             }
-            task->entry = entry;
-            task->arguments.assign(arguments.begin(), arguments.end());
             execute(task);
         },
         [this](std::exception_ptr error) {
@@ -374,6 +379,23 @@ struct ThreadApi::Impl {
         return true;
     }
 
+    void complete(const Handle& task, Word code) {
+        const auto key = std::this_thread::get_id();
+        live.erase(task->id);
+        for (auto& [_, item] : handles) {
+            auto& obj = item.object;
+            if (obj->kind == Kind::Mutex && obj->owner == key) {
+                obj->owner = {};
+                obj->count = 0;
+                obj->abandoned = true;
+            }
+        }
+        task->clock->finish();
+        task->exit_code = code;
+        task->completed = true;
+        changed.notify_all();
+    }
+
     void execute(const Handle& task) {
         const auto key = std::this_thread::get_id();
         Word code = 995;
@@ -394,22 +416,11 @@ struct ThreadApi::Impl {
         }
         std::lock_guard lock(mutex);
         active.erase(key);
-        for (auto& [_, item] : handles) {
-            auto& obj = item.object;
-            if (obj->kind == Kind::Mutex && obj->owner == key) {
-                obj->owner = {};
-                obj->count = 0;
-                obj->abandoned = true;
-            }
-        }
-        task->clock->finish();
-        task->exit_code = code;
-        task->completed = true;
+        complete(task, code);
         if (error && !failure) {
             failure = error;
             stopping = true;
         }
-        changed.notify_all();
     }
 
     void launch(const Handle& task) {
@@ -434,8 +445,10 @@ struct ThreadApi::Impl {
         const auto result = insert(task,UINT32_MAX,security_flags(call));
         try {
             if (const auto output = call.arg(5)) call.memory.write(output, task->id);
+            live.emplace(task->id,task);
             if (!task->suspended) launch(task);
         } catch (...) {
+            live.erase(task->id);
             handles.erase(result);
             throw;
         }
@@ -938,6 +951,21 @@ void ThreadApi::deliver_apcs(GuestThread& thread) {
     Call call(thread);
     Lock lock(impl_->mutex);
     impl_->deliver(lock, call, impl_->self());
+}
+
+bool ThreadApi::begin_exit() {
+    std::lock_guard lock(impl_->mutex);
+    const auto task = impl_->self();
+    impl_->live.erase(task->id);
+    return impl_->live.empty();
+}
+
+void ThreadApi::retire_primary(unsigned code) {
+    Lock lock(impl_->mutex);
+    impl_->complete(impl_->main,code);
+    // A worker can create a successor even after the initial thread
+    // exits. Wait on process termination, not a snapshot of join handles.
+    impl_->changed.wait(lock,[&] { return impl_->stopping; });
 }
 
 void ThreadApi::request_stop() {

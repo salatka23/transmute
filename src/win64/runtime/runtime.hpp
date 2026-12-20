@@ -174,6 +174,8 @@ private:
     bool forced_exit_{};
     void request_stop();
     void exit_process(GuestThread& thread, unsigned code, bool force);
+    void leave_thread(GuestThread& thread, unsigned id, unsigned code);
+    void release_thread(unsigned id, Va teb, Va allocation, Va size);
     void release_worker(Worker& worker);
     Counters worker_counters_;
     // Destroy the worker pool before the resources accessible by its callbacks.

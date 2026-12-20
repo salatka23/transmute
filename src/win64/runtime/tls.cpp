@@ -102,8 +102,26 @@ void Runtime::destroy_fls(GuestThread& t) {
     }
 }
 
-void Runtime::release_worker(Worker& worker) {
-    auto& [t,id,teb,allocation,size]=worker;
+void Runtime::leave_thread(GuestThread& t, unsigned id, unsigned code) {
+    // ExitThread and a normal thread procedure return use the same path.
+    // Keep the last thread's stack, TLS and loader state alive for
+    // DLL_PROCESS_DETACH instead of also sending DLL_THREAD_DETACH.
+    t.exited = false;
+    destroy_fls(t);
+    if (stopping_) return;
+    stl_sync_.thread_exit(threads_,id);
+    std::lock_guard lock(modules_mutex_);
+    if (stopping_) return;
+    if (threads_.begin_exit()) {
+        exit_process(t,code,false);
+        return;
+    }
+    const auto order = order_;
+    for (auto it=order.rbegin(); it!=order.rend(); ++it)
+        if (auto found=modules_.find(*it); found!=modules_.end()) notify(t,found->second,3);
+}
+
+void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
     stl_sync_.discard(id);
     com_.thread_exit(teb);
     platform_.thread_exit(teb);
@@ -124,6 +142,12 @@ void Runtime::release_worker(Worker& worker) {
     }
     memory_.unmap(teb,0x20000);
     memory_.unmap(allocation,size);
+}
+
+void Runtime::release_worker(Worker& worker) {
+    auto& [t,id,teb,allocation,size]=worker;
+    release_thread(id,teb,allocation,size);
+    std::lock_guard lock(tls_mutex_);
     add(worker_counters_,t.engine.counters());
     ++stats_.workers;
     stats_.worker_services += t.service_count;
@@ -150,15 +174,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         threads_.deliver_apcs(t);
         auto rc = t.call(entry,arguments,false);
         result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
-        if (!stopping_) {
-            t.exited = false;
-            destroy_fls(t);
-            stl_sync_.thread_exit(threads_,id);
-            std::lock_guard lock(modules_mutex_);
-            const auto order = order_;
-            for (auto it=order.rbegin(); it!=order.rend(); ++it)
-                if (auto found=modules_.find(*it); found!=modules_.end()) notify(t,found->second,3);
-        }
+        if (!stopping_) leave_thread(t,id,result);
     } catch (...) {
         // A failed worker may have a main thread blocked in a native pipe,
         // lock or completion port, outside the instruction dispatch loop.

@@ -34,6 +34,11 @@ public:
     void deliver_apcs(GuestThread& thread);
     bool queue_io_apc(Va callback, Va first, Va second, Va third);
 
+    // ExitThread may retire the initial guest thread while the host
+    // main thread remains responsible for final process teardown.
+    bool begin_exit();
+    void retire_primary(unsigned code);
+
     // Interrupted waits leave through the worker wrapper. An ordinary
     // join_all waits for active callbacks and propagates worker errors.
     void request_stop();

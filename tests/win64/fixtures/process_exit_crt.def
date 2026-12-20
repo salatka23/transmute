@@ -4,3 +4,4 @@ EXPORTS
     exit
     _exit
     _Exit
+    _endthreadex
