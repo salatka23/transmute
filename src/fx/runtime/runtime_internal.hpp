@@ -312,7 +312,7 @@ const void* translate_and_install(std::uint64_t pc);
 // (or loads from the cache) a tier-1 region for pc and installs it in place of
 // the tier-0 entries it covers (map, lookup table, links, RSBs). The tier-0
 // code stays valid for threads still running it.
-void tier_up(std::uint64_t pc);
+void tier_up(std::uint64_t pc, bool from_loop = false);
 // True if `pc` has a registered host entry (thunk or override).
 bool has_host_entry(std::uint64_t pc);
 bool has_entry_or_empty_page(std::uint64_t pc, std::uint64_t& empty_page);
@@ -340,6 +340,10 @@ void preload_initialize();
 // when RuntimeOptions::preload_cached_regions, 0 when not.
 unsigned preload_threads(const RuntimeOptions& runtime, const char* setting, unsigned hardware);
 bool preload_stop(unsigned wait_ms);
+// Background tier-up workers (RuntimeOptions::async_tier_up,
+// TRANSMUTE_FX_ASYNC_TIER_UP=<threads>, 0 = sync). Same shutdown contract as
+// preload_stop.
+bool tier_up_stop(unsigned wait_ms);
 // Process exit, other threads terminated: true if neither the region map lock
 // nor the translation lock was left held (try-acquire; never blocks).
 bool region_locks_free() noexcept;

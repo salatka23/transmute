@@ -1,5 +1,6 @@
 #include "fx/translator/region_plan.hpp"
 
+#include "fx/runtime/runtime.hpp"          // kFastLookupBits (cache fingerprint)
 #include "fx/translator/core_isel.hpp"   // codegen_p2_knob_bits (fingerprint, flags at BR)
 
 #include <algorithm>
@@ -70,6 +71,8 @@ std::uint64_t translator_family_fingerprint() {
         mix(static_cast<unsigned char>(limit));
         mix(static_cast<unsigned char>(limit >> 8));
     }
+    mix(0xf9);   // per-thread fast_lookup table width baked into emit_indirect_jump
+    mix(static_cast<unsigned char>(kFastLookupBits));
     return h;
 }
 
@@ -2090,8 +2093,10 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     plan.evicted = conv.guest_mask;   // without pins: every convention register lives in the context
     if (fast_tier0 && !overrides.no_pins && n > 0) {
         // Fast Tier-0: keep the cross-region convention registers pinned in
-        // their convention hosts with zero entry/exit pin spills, skipping
-        // loop-weighted pin selection and vector pinning until tier-up.
+        // their convention hosts with zero entry/exit pin spills, plus up to
+        // two read-only non-global GPRs (e.g. V8's x28/x26) in the idle
+        // callee-saved pin hosts (r14, r12). Read-only pins never become dirty,
+        // so they need zero exit flushes and zero helper-call spills.
         plan.globals = conv.guest_mask;
         plan.evicted = 0;
         plan.pinned = conv.guest_mask;
@@ -2099,6 +2104,60 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             if ((conv.guest_mask >> g) & 1u) {
                 plan.pin_host[g] = conv.host[g];
                 plan.pin_hosts |= 1u << static_cast<unsigned>(conv.host[g]);
+            }
+        }
+        int free_hosts[kCalleeSavedPins];
+        unsigned free_count = 0;
+        for (unsigned i = 0; i < kCalleeSavedPins; ++i)
+            if (!((plan.pin_hosts >> kPinHosts[i]) & 1u)) free_hosts[free_count++] = kPinHosts[i];
+        if (free_count > 0) {
+            std::uint32_t all_writes = conv.guest_mask | (1u << 18);   // exclude globals & platform reg x18
+            bool unsafe = false;
+            std::uint32_t read_score[32]{};
+            if (plan.has_back_edges) {
+                depth.assign(static_cast<std::size_t>(n) + 1, 0);
+                for (std::int32_t h = 0; h < n; ++h)
+                    if (const auto e = plan.insts[static_cast<std::size_t>(h)].loop_end; e >= 0) {
+                        ++depth[static_cast<std::size_t>(h)];
+                        --depth[static_cast<std::size_t>(e) + 1];
+                    }
+            }
+            std::int32_t lv = 0;
+            for (std::int32_t i = 0; i < n; ++i) {
+                if (plan.has_back_edges) lv += depth[static_cast<std::size_t>(i)];
+                const auto& pi = plan.insts[static_cast<std::size_t>(i)];
+                if (pi.conservative_writes) {
+                    unsafe = true;
+                    break;
+                }
+                all_writes |= pi.writes;
+                if (pi.flow == Flow::interpret || pi.flow == Flow::svc) continue;
+                const std::uint32_t w = lv > 0 ? 4u : 1u;
+                for (std::uint32_t rm = pi.reads & ~all_writes; rm; rm &= rm - 1)
+                    read_score[std::countr_zero(rm)] += w;
+            }
+            if (!unsafe) {
+                const std::uint32_t min_score =
+                    std::max<std::uint32_t>(2u, static_cast<std::uint32_t>(plan.entries.size()) + 1u);
+                for (unsigned slot = 0; slot < free_count; ++slot) {
+                    int best = -1;
+                    std::uint32_t best_score = 0;
+                    for (unsigned g = 0; g < 32; ++g) {
+                        if ((all_writes >> g) & 1u) continue;
+                        if (read_score[g] < min_score) continue;
+                        const std::uint32_t score = read_score[g] + ((g == 28 || g == 26) ? 1u : 0u);
+                        if (score > best_score) {
+                            best = static_cast<int>(g);
+                            best_score = score;
+                        }
+                    }
+                    if (best < 0) break;
+                    const unsigned g = static_cast<unsigned>(best);
+                    all_writes |= 1u << g;
+                    plan.pinned |= 1u << g;
+                    plan.pin_host[g] = static_cast<std::int8_t>(free_hosts[slot]);
+                    plan.pin_hosts |= 1u << static_cast<unsigned>(free_hosts[slot]);
+                }
             }
         }
     } else if (!overrides.no_pins && n > 0) {
@@ -2138,13 +2197,67 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             }
         }
         bool has_loops = false;
+        thread_local std::vector<std::uint8_t> call_free;
+        thread_local std::vector<std::uint8_t> loop_free_fast;
+        thread_local std::vector<std::int32_t> lq;
+        bool has_fast_exit = false;
+        std::int32_t loop_free_count = 0;
         if (plan.has_back_edges && !bypass_cold_loops) {
+            const bool check_call_free = !plan.insts[0].loop_header && !continuations.empty();
+            if (check_call_free) {
+                call_free.assign(static_cast<std::size_t>(n), 0);
+                lq.clear();
+                lq.push_back(0);
+                call_free[0] = 1;
+                while (!lq.empty()) {
+                    const auto u = lq.back();
+                    lq.pop_back();
+                    plan.for_each_successor(u, [&](std::int32_t s) {
+                        if (s >= 0 && !call_free[static_cast<std::size_t>(s)]) {
+                            call_free[static_cast<std::size_t>(s)] = 1;
+                            lq.push_back(s);
+                        }
+                    });
+                }
+            }
             depth.assign(static_cast<std::size_t>(n) + 1, 0);
             for (std::int32_t h = 0; h < n; ++h) {
                 if (const auto e = plan.insts[static_cast<std::size_t>(h)].loop_end; e >= 0) {
+                    // Loops only reachable after a non-inlined BL call (post-call
+                    // slow-path continuations) stay at level 0 so they do not crush
+                    // fast-path entry/exit costs or evict convention globals.
+                    if (check_call_free && !call_free[static_cast<std::size_t>(h)]) continue;
                     ++depth[static_cast<std::size_t>(h)];
                     --depth[static_cast<std::size_t>(e) + 1];
                     has_loops = true;
+                }
+            }
+            // When entry 0 can reach an unconditional exit without entering any
+            // counted loop (e.g. AllocInline or V8 Call fast paths alongside a
+            // cold slow-path loop), track the loop-free fast path so its entry,
+            // uses, and exits keep full lw[0] weight instead of being crushed to 1.
+            if (has_loops && !plan.insts[0].loop_header) {
+                loop_free_fast.assign(static_cast<std::size_t>(n), 0);
+                lq.clear();
+                lq.push_back(0);
+                loop_free_fast[0] = 1;
+                loop_free_count = 1;
+                while (!lq.empty()) {
+                    const auto u = lq.back();
+                    lq.pop_back();
+                    const auto& pu = plan.insts[static_cast<std::size_t>(u)];
+                    if ((pu.flow == Flow::indirect && pu.table < 0) || (pu.flow == Flow::jump && pu.taken < 0) ||
+                        (pu.flow == Flow::normal && pu.fall < 0)) {
+                        has_fast_exit = true;
+                    }
+                    plan.for_each_successor(u, [&](std::int32_t s) {
+                        if (s >= 0 && !loop_free_fast[static_cast<std::size_t>(s)] &&
+                            plan.insts[static_cast<std::size_t>(s)].loop_end < 0) {
+                            loop_free_fast[static_cast<std::size_t>(s)] = 1;
+                            ++loop_free_count;
+                            lq.push_back(s);
+                        }
+                    });
                 }
             }
         }
@@ -2190,7 +2303,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         // other uses count a quarter (evictions under pressure).
         // PlanOverrides::old_pins: every use counts fully.
         std::uint32_t seen = 0, wseen = 0, vseen = 0, vwseen = 0;
-        std::uint32_t vexposed = 0, vused = 0;
+        std::uint32_t vexposed = 0, vused = 0, vfast_used = 0;
         const auto add_to = [](std::int32_t* b, std::uint32_t mask, std::int32_t w) {
             while (mask) {
                 const auto r = static_cast<unsigned>(std::countr_zero(mask));
@@ -2320,14 +2433,15 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             const auto& pi = plan.insts[i];
             const auto clamped = std::min(level, 4);
             const bool on_fast = fast_path_boost && level == 0 && fast_path[static_cast<std::size_t>(i)] != 0;
-            const bool off_fast = (fast_path_boost && level == 0 && !on_fast) || (has_loops && level == 0);
+            const bool on_loop_free_fast = has_loops && has_fast_exit && level == 0 && loop_free_fast[static_cast<std::size_t>(i)] != 0;
+            const bool off_fast = (fast_path_boost && level == 0 && !on_fast) || (has_loops && level == 0 && !on_loop_free_fast);
             const auto w = on_fast ? (lw[0] * 2) : off_fast ? 1 : lw[clamped];
             const bool cold_cont =
                 level == 0 && pi.entry && pi.entry_slot > 0 && i > 0 &&
                 (plan.insts[static_cast<std::size_t>(i - 1)].flow == Flow::interpret ||
                  is_cold_deopt_call(i - 1));
             if (pi.entry && !cold_cont)
-                entry_sum += pi.entry_slot == 0 ? (on_fast ? -lw[0] * 2 : (has_loops ? -1 : -kPinScale)) : -w;   // the region start runs once per entry
+                entry_sum += pi.entry_slot == 0 ? (on_fast ? -lw[0] * 2 : (has_loops && !has_fast_exit ? -1 : -kPinScale)) : -w;   // the region start runs once per entry
             const auto dirty_out = pi.dirty_in | pi.writes;
             const auto vdirty_out = pi.vdirty_in | pi.vwrites;
             int exit_class = -1;   // exits[] index
@@ -2377,6 +2491,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
             if (plan.optimize && level > 0 && pi.may_fault)
                 vexposed |= pi.vdirty_in & ~vwseen;
             vused |= eff_vreads | pi.vwrites;
+            if (on_loop_free_fast) vfast_used |= eff_vreads | pi.vwrites;
             if (!overrides.old_pins) {
                 const auto first = (pi.reads & ~seen) | (pi.writes & ~wseen);
                 const auto vfirst = (eff_vreads & ~vseen) | (pi.vwrites & ~vwseen);
@@ -2508,9 +2623,13 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         const unsigned vlimit = std::min(overrides.vector_pin_limit, 12u);
         const bool vpressure = std::popcount(vused) > 12;
+        const bool integer_fast_path = has_loops && has_fast_exit && loop_free_count > 16 && vfast_used == 0;
         for (unsigned k = 0, used_v = 0; k < 32 && used_v < vlimit; ++k) {
             const auto r = vorder[k];
             if (vbenefit[r] < kPinScale) break;
+            // Pure integer fast paths (e.g. V8 Call builtins with a cold SIMD
+            // stack-fill slow-path loop) should not load/spill XMM pins at entry.
+            if (integer_fast_path) break;
             // Pure block-local vector temps (never read before written in any
             // basic block) waste entry loads and exit stores when the block-local
             // vector cache already has ample free XMMs.

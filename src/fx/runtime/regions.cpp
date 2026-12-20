@@ -1034,7 +1034,7 @@ bool replaceable(const MapEntry& entry, std::uint8_t tier) {
 // `recheck` is set, so the caller repeats the cache lookup (the hash is now
 // taken under protection). Returns nullptr if the region was not installed.
 const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t epoch,
-                    const LiveCodeSource* source, bool* recheck = nullptr) {
+                    const LiveCodeSource* source, bool* recheck = nullptr, bool interrupt_on_replace = false) {
     // Another thread (or the preloader) may have installed pc meanwhile:
     // do not copy code that would never be reachable (unless this region
     // replaces a lower tier there). Without tier-0 regions no entry is
@@ -1216,6 +1216,7 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
                     for (const auto& rp : replaced)
                         if (gpc == rp.pc) { gpc = 1; break; }
                 }
+            if (interrupt_on_replace && !ctx.interrupt_pending) ctx.interrupt_pending = 1;
         });
         count(g_counters.tier_replaced_entries, replaced.size());
     }
@@ -1654,7 +1655,7 @@ const void* translate_and_install(std::uint64_t pc) {
         // region's vectors once warm.
         thread_local LiveCodeSource source;
         const bool registered = in_non_image_code_memory(pc);
-        if (registered && attempt == 0) {
+        if (registered && attempt == 0 && g_reusable_count.load(std::memory_order_acquire) != 0) {
             std::lock_guard reusable(g.translate);
             apply_reusable_drops();
             if (auto it = g_reusable.find(pc); it != g_reusable.end() && same_words(it->second.reads)) {
@@ -1697,7 +1698,11 @@ const void* translate_and_install(std::uint64_t pc) {
         }
         if (installed) {
             if (cache) store_translation(region, copy, copy_delta);
-            if (registered) {
+            // Only SMC write-protected pages need g_reusable (a store to an
+            // unrelated byte on the same page kills unchanged neighbors).
+            // Explicit-flush (MAP_JIT) pages only invalidate the exact flushed
+            // byte range, so deep-copying every JIT region hurts compile time.
+            if (registered && !page_explicit_flush(pc & ~(kPage - 1))) {
                 std::optional<std::unordered_map<std::uint64_t, Reusable>> drop_reusable;
                 std::optional<std::map<std::uint64_t, std::vector<std::uint64_t>>> drop_index;
                 {
@@ -1733,7 +1738,8 @@ const void* translate_and_install(std::uint64_t pc) {
     return g_stubs.interpret_pc;
 }
 
-void tier_up(std::uint64_t pc) {
+namespace {
+void tier_up_sync(std::uint64_t pc, bool from_loop) {
     TickScope total{g_counters.translate_ticks};
     InFlightClaim claim(pc);
     const auto pending = [&] {
@@ -1761,7 +1767,7 @@ void tier_up(std::uint64_t pc) {
             bool recheck = false;
             {
                 TickScope t{g_counters.install_ticks};
-                install(cached, pc, epoch, nullptr, &recheck);
+                install(cached, pc, epoch, nullptr, &recheck, from_loop);
             }
             if (!pending()) {
                 count(g_counters.tier_ups);
@@ -1806,12 +1812,121 @@ void tier_up(std::uint64_t pc) {
         count(g_counters.tier_up_instructions, region.stats.guest_instructions);
         {
             TickScope t{g_counters.install_ticks};
-            install(region, pc, start_epoch, &source);
+            install(region, pc, start_epoch, &source, nullptr, from_loop);
         }
         if (!pending()) {
             count(g_counters.tier_ups);
             if (cache) store_translation(region, copy, copy_delta);
             return;
+        }
+    }
+}
+
+struct AsyncTierUp {
+    host::RwLock lock;
+    host::CondVar wake;
+    std::deque<std::pair<std::uint64_t, bool>> queue;
+    std::unordered_set<std::uint64_t> queued;
+    unsigned max_threads = 0;
+    unsigned started_threads = 0;
+    unsigned busy = 0;
+    bool stopping = false;
+};
+AsyncTierUp g_tier_up;
+std::atomic<bool> g_tier_up_stop{false};
+constexpr std::size_t kAsyncTierUpMaxQueue = 2048;
+
+unsigned async_tier_up_threads() noexcept {
+    static const unsigned threads = [] {
+        char value[16] = {};
+        if (host::get_env("TRANSMUTE_FX_ASYNC_TIER_UP", value, sizeof(value)) > 0) {
+            const auto n = std::strtoul(value, nullptr, 10);
+            return static_cast<unsigned>(std::min<unsigned long>(n, 4));
+        }
+        if (!options().async_tier_up) return 0u;
+        const unsigned hw = std::thread::hardware_concurrency();
+        return hw >= 8 ? 2u : 1u;
+    }();
+    return threads;
+}
+
+std::uint32_t tier_up_worker_main(void*) {
+    t_preloader = true;   // yield g.map when a guest thread spins
+    profiler_note_background_thread();
+    for (;;) {
+        std::uint64_t pc = 0;
+        bool from_loop = false;
+        {
+            ExclusiveLock lock(g_tier_up.lock);
+            while (!g_tier_up.stopping && g_tier_up.queue.empty()) g_tier_up.wake.wait_for(g_tier_up.lock, 0xffffffffu);
+            if (g_tier_up.stopping) break;
+            std::tie(pc, from_loop) = g_tier_up.queue.front();
+            g_tier_up.queue.pop_front();
+            g_tier_up.queued.erase(pc);
+            ++g_tier_up.busy;
+        }
+        if (!g_tier_up_stop.load(std::memory_order_acquire)) tier_up_sync(pc, from_loop);
+        {
+            ExclusiveLock lock(g_tier_up.lock);
+            --g_tier_up.busy;
+            if (g_tier_up.stopping && g_tier_up.busy == 0) g_tier_up.wake.notify_all();
+        }
+    }
+    return 0;
+}
+} // namespace
+
+bool tier_up_stop(unsigned wait_ms) {
+    g_tier_up_stop.store(true, std::memory_order_seq_cst);
+    if (wait_ms == 0) {
+        if (!g_tier_up.lock.try_lock()) return false;
+    } else {
+        g_tier_up.lock.lock();
+    }
+    g_tier_up.stopping = true;
+    g_tier_up.queue.clear();
+    g_tier_up.queued.clear();
+    g_tier_up.wake.notify_all();
+    const std::uint64_t deadline = host::monotonic_ms() + wait_ms;
+    while (g_tier_up.busy != 0 && host::monotonic_ms() < deadline) g_tier_up.wake.wait_for(g_tier_up.lock, 10);
+    const bool idle = g_tier_up.busy == 0;
+    g_tier_up.lock.unlock();
+    return idle;
+}
+
+void tier_up(std::uint64_t pc, bool from_loop) {
+    const unsigned workers = async_tier_up_threads();
+    if (workers == 0 || g_tier_up_stop.load(std::memory_order_acquire)) {
+        tier_up_sync(pc, from_loop);
+        return;
+    }
+    {
+        SharedLock lock(g.map);
+        const MapEntry* entry = g.entries.find(pc);
+        if (!entry || !replaceable(*entry, 1)) return;
+        if (entry->region->counter)
+            std::atomic_ref<std::uint32_t>(*entry->region->counter).store(0x7fff'ffffu, std::memory_order_relaxed);
+    }
+    unsigned spawn = 0;
+    {
+        ExclusiveLock lock(g_tier_up.lock);
+        if (g_tier_up.stopping) return;
+        if (g_tier_up.queue.size() < kAsyncTierUpMaxQueue && g_tier_up.queued.insert(pc).second) {
+            g_tier_up.queue.emplace_back(pc, from_loop);
+            if (g_tier_up.started_threads < workers && g_tier_up.started_threads < g_tier_up.queue.size()) {
+                ++g_tier_up.started_threads;
+                spawn = 1;
+            }
+            g_tier_up.wake.notify_one();
+        }
+    }
+    if (spawn) {
+        if (host::ThreadHandle h = host::create_thread(tier_up_worker_main, nullptr, 512 * 1024,
+                                                       host::kThreadStackReservation, nullptr)) {
+            host::close_thread(h);
+        } else {
+            ExclusiveLock lock(g_tier_up.lock);
+            --g_tier_up.started_threads;
         }
     }
 }

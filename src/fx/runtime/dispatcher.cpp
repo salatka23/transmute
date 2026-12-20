@@ -437,11 +437,11 @@ const void* handle_exit(GuestContext& ctx, ThreadState& ts, std::uint32_t reason
     case ExitReason::redispatch:
         return code_for_pc(ctx);
     case ExitReason::tier_up:
-        tier_up(ctx.pc);
+        tier_up(ctx.pc, false);
         if (reclaim_ever_requested()) clear_stack_residue();
         return code_for_pc(ctx);
     case ExitReason::tier_up_loop:   // a loop of the region at `arg` is hot; resume at its header (ctx.pc)
-        tier_up(arg);
+        tier_up(arg, true);
         if (reclaim_ever_requested()) clear_stack_residue();
         return code_for_pc(ctx);
     case ExitReason::interpret:

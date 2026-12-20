@@ -1551,3 +1551,13 @@ FX_TEST(threads_translate_different_pcs_in_parallel_and_the_same_pc_once) {
     set_region_factory(pa, nullptr);
     set_region_factory(pb, nullptr);
 }
+
+FX_TEST(fast_lookup_empty_keys_never_collide_at_16k_slots) {
+    FX_CHECK_EQ(kFastLookupBits, 14u);
+    FX_CHECK_EQ(kFastLookupSlots, 16384u);
+    for (std::size_t slot = 0; slot < kFastLookupSlots; ++slot) {
+        const std::uint64_t empty = fast_lookup_empty(slot);
+        FX_CHECK((empty & 3u) != 0u);
+        FX_CHECK(fast_lookup_index(empty) != slot);
+    }
+}

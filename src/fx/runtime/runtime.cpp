@@ -96,6 +96,7 @@ void runtime_profile_flush() {
 void runtime_prepare_exit() {
     if (!rt::g_ready.load(std::memory_order_acquire)) return;
     cache_prepare_exit();   // no new background AOT work
+    rt::tier_up_stop(1000);
     rt::preload_stop(1000);
     rt::reclaim_stop(1000);
 }
@@ -104,10 +105,11 @@ bool runtime_exit_safe() noexcept {
     if (!rt::g_ready.load(std::memory_order_acquire)) return true;
     // Not prepared (host ExitProcess called directly): stop the preloaders
     // now; any that ExitProcess terminated mid-region make the process unsafe.
+    const bool tier_ups_idle = rt::tier_up_stop(0);
     const bool preloaders_idle = rt::preload_stop(0);
     const bool reclaimer_idle = rt::reclaim_stop(0);
-    return preloaders_idle && reclaimer_idle && rt::region_locks_free() && rt::arena_lock_free() && rt::registry_lock_free() &&
-           cache_exit_quiescent();
+    return tier_ups_idle && preloaders_idle && reclaimer_idle && rt::region_locks_free() && rt::arena_lock_free() &&
+           rt::registry_lock_free() && cache_exit_quiescent();
 }
 
 RuntimeStats runtime_stats() {

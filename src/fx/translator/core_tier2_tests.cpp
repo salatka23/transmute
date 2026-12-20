@@ -898,5 +898,76 @@ FX_TEST(core_fast_tier0_acyclic_and_loop) {
         FX_CHECK(r.run(prog, r.context(0xf602), "fast_tier0 loop"));
         FX_CHECK(r.last.tier_ups >= 1u);
     }
+
+    // 3. fast_tier0 pins read-only x28/x26 into idle callee-saved hosts (r14/r12)
+    // without evicting globals or needing exit flushes.
+    {
+        const std::vector<std::uint32_t> prog{
+            add_shift(true, false, false, 0, 28, 0, 0, 0),
+            add_shift(true, false, false, 0, 26, 0, 1, 1),
+            add_shift(true, false, false, 0, 28, 0, 0, 0),
+            add_shift(true, false, false, 0, 26, 0, 1, 1),
+            add_shift(true, false, false, 0, 28, 0, 1, 0),
+            add_shift(true, false, false, 0, 26, 0, 0, 0),
+            ret(30),
+        };
+        auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
+        std::memcpy(program, prog.data(), prog.size() * 4);
+        const BufferCode code(r.code_base(), r.program_base() + prog.size() * 4);
+        TranslateOptions opt;
+        opt.lazy = true;
+        opt.fast_tier0 = true;
+        opt.optimize = 1;
+        const auto reg = translate_region(r.program_base(), code, opt);
+        bool pinned_x28 = false, pinned_x26 = false;
+        for (const auto& p : reg.pins) {
+            if (!p.vector && p.guest == 28 && (p.host == 14 || p.host == 12)) pinned_x28 = true;
+            if (!p.vector && p.guest == 26 && (p.host == 14 || p.host == 12)) pinned_x26 = true;
+        }
+        FX_CHECK(pinned_x28);
+        FX_CHECK(pinned_x26);
+        r.machine.options = opt;
+        FX_CHECK(r.run(prog, r.context(0xf604), "fast_tier0 read-only pins x28/x26"));
+    }
+
+    // 4. Bypassable cold loop in a Tier-2 function with a fast exit keeps
+    // convention globals (sp, fp, lr, x19, x20) pinned on the fast path.
+    {
+        const std::vector<std::uint32_t> prog{
+            cbz(true, false, 6, 0),                        // fast path: if x0 == 0 goto fast_ret
+            add_imm(true, false, false, 9, 0, 1),          // slow-path loop setup: x9 = x0 + 1
+            add_shift(true, false, false, 0, 9, 0, 10, 10),// slow-path loop header: x10 += x9
+            add_shift(true, false, false, 0, 10, 0, 11, 11),
+            add_imm(true, true, true, 9, 9, 1),
+            bcond(1, -3),
+            // fast_ret (pc + 24): uses x19, x20, fp, lr, sp and returns
+            add_shift(true, false, false, 0, 20, 0, 19, 0),
+            add_shift(true, false, false, 0, 29, 0, 0, 0),
+            add_imm(true, false, false, 0, 0, 17),
+            ret(30),
+        };
+        auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
+        std::memcpy(program, prog.data(), prog.size() * 4);
+        const BufferCode code(r.code_base(), r.program_base() + prog.size() * 4);
+        TranslateOptions opt;
+        opt.lazy = false;
+        opt.optimize = 1;
+        const auto reg = translate_region(r.program_base(), code, opt);
+        const auto& conv = translator_register_convention();
+        for (unsigned g : {19u, 20u, 29u, 30u, 31u}) {
+            if (!((conv.guest_mask >> g) & 1u)) continue;
+            bool kept = false;
+            for (const auto& p : reg.pins)
+                if (!p.vector && p.guest == g && p.host == static_cast<std::uint8_t>(conv.host[g])) kept = true;
+            FX_CHECK(kept);
+        }
+        r.machine.options = opt;
+        auto ctx_fast = r.context(0xf605);
+        ctx_fast.x[0] = 0;
+        FX_CHECK(r.run(prog, ctx_fast, "bypassable cold loop fast path"));
+        auto ctx_slow = r.context(0xf606);
+        ctx_slow.x[0] = 5;
+        FX_CHECK(r.run(prog, ctx_slow, "bypassable cold loop slow path"));
+    }
     r.machine.options = {};
 }

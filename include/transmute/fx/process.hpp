@@ -37,6 +37,10 @@ struct RuntimeOptions {
     // first-use order, before guest code asks for them. TRANSMUTE_FX_PRELOAD
     // (<threads>, 0 = off) overrides it either way. Alchemy's child processes set 0.
     bool preload_cached_regions = true;
+    // Promote hot tier-0 regions to tier-1/2 on background worker threads so
+    // the guest thread keeps running tier-0 without stalling on translation.
+    // TRANSMUTE_FX_ASYNC_TIER_UP=<threads> (0 = synchronous) overrides.
+    bool async_tier_up = false;
 };
 
 // Initializes code arena, lookup table, stubs, vectored handler. Idempotent.

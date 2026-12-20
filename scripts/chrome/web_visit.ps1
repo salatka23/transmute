@@ -61,6 +61,7 @@ param(
     [int]$CdpTimeout = 30,
     [int]$Width = 1280,
     [int]$Height = 900,
+    [switch]$Gpu,
     [switch]$SwiftShader,
     [switch]$Jit,
     [switch]$NoScreenshot,
@@ -124,7 +125,7 @@ $chromeArgs = if ($Native) { @('--remote-debugging-port=0', '--no-proxy-server',
     '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling') }
     else { @('--remote-debugging-pipe', '--no-sandbox') }
 if ($SwiftShader) { $chromeArgs += @('--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader') }
-elseif (-not $Native) { $chromeArgs += '--disable-gpu' }
+elseif (-not $Native -and -not $Gpu) { $chromeArgs += '--disable-gpu' }
 if (-not $Native) { $chromeArgs += '--use-mock-keychain' }
 # V8 runs jitless unless -Jit, with -Native too: a benchmark row compares like with like only with the same mode
 # (results.json records it as v8).
