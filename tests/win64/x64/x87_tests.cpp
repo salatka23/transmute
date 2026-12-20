@@ -2,11 +2,16 @@
 #include "win64/x64/x64.hpp"
 
 #include <array>
+#include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #include <vector>
+
+#pragma STDC FENV_ACCESS ON
 
 using namespace transmute::win64;
 
@@ -118,6 +123,182 @@ void environment(Pair& p) {
           !p.reference.read<Va>(out+16),"FNINIT did not reset tag word and pointers");
 }
 
+void stack(Pair& p) {
+    Cpu cpu;
+    cpu.gpr[Rcx] = data;
+    p.run(cpu,{0xd9,0xe8}); // fld1
+    p.run(cpu,{0xd9,0xee}); // fldz
+    check(cpu.x87.status == 0x3000 && cpu.x87.tags == 0x1fff &&
+          cpu.x87.regs[7] == Binary80{0x8000000000000000,0x3fff} &&
+          cpu.x87.regs[6] == Binary80{}, "physical x87 register and full tag order");
+    p.run(cpu,{0xd9,0xc9}); // fxch st(1)
+    p.run(cpu,{0xd9,0xe0}); // fchs
+    p.run(cpu,{0xd9,0xc0}); // fld st(0)
+    p.run(cpu,{0xd9,0xe1}); // fabs
+    p.run(cpu,{0xdb,0x39}); // fstp m80
+    p.run(cpu,{0xdb,0x79,10});
+    check(p.reference.read<Va>(data) == 0x8000000000000000 &&
+          p.reference.read<std::uint16_t>(data+8) == 0x3fff &&
+          p.reference.read<std::uint16_t>(data+18) == 0xbfff &&
+          cpu.x87.tags == 0x7fff && cpu.x87.status == 0x3800,"x87 exchange/sign/pop");
+    p.run(cpu,{0xd9,0xe5}); // fxam zero
+    check((cpu.x87.status & 0x4700) == 0x4000,"FXAM zero");
+    p.run(cpu,{0xdd,0xc0}); // ffree st(0)
+    p.run(cpu,{0xd9,0xe5});
+    check((cpu.x87.status & 0x4500) == 0x4100,"FXAM empty");
+    p.run(cpu,{0xd9,0xf7}); // fincstp
+    check(!(cpu.x87.status & 0x3800) && cpu.x87.tags == 0xffff,"FINCSTP wrap");
+    p.run(cpu,{0xd9,0xf6});
+    check((cpu.x87.status & 0x3800) == 0x3800 && cpu.x87.tags == 0xffff,"FDECSTP wrap");
+
+    // Loading an m80 neither truncates the low bits nor quiets an sNaN.
+    for (const Binary80 value : {Binary80{0x8000000000000001,0x3fff}, Binary80{1,0},
+                                Binary80{0x8000000000000042,0xffff}, Binary80{0,0x8000}}) {
+        p.put(data,value.significand);
+        p.put(data+8,value.sign_exponent);
+        p.run(cpu,{0xdb,0x29}); // fld m80
+        p.run(cpu,{0xdb,0x79,16}); // fstp m80
+        check(p.reference.read<Va>(data+16) == value.significand &&
+              p.reference.read<std::uint16_t>(data+24) == value.sign_exponent &&
+              !(cpu.x87.status & 63),"binary80 payload/sign preservation");
+    }
+
+    p.run(cpu,{0xdb,0xe3});
+    p.run(cpu,{0xd9,0xeb}); // fldpi, nearest-even
+    check(cpu.x87.regs[7] == Binary80{0xc90fdaa22168c235,0x4000} && !(cpu.x87.status & 63),
+          "FLDPI nearest and exact status");
+    p.put(data,std::uint16_t{0x077f});
+    p.run(cpu,{0xd9,0x29});
+    p.run(cpu,{0xd9,0xeb});
+    check(cpu.x87.regs[6] == Binary80{0xc90fdaa22168c234,0x4000} && !(cpu.x87.status & 63),
+          "FLDPI round-down");
+    for (unsigned i = 0; i < 7; ++i) p.run(cpu,{0xd9,0xe8});
+    check((cpu.x87.status & 0x3aff) == 0x3a41 && cpu.x87.regs[7] == Binary80{0xc000000000000000,0xffff},
+          "masked x87 stack overflow status and indefinite");
+    p.run(cpu,{0xdb,0xe3});
+    p.run(cpu,{0xdf,0x19}); // fistp m16 on empty stack
+    check(p.reference.read<std::uint16_t>(data) == 0x8000 && cpu.x87.status == 0x0841,
+          "masked stack underflow and integer indefinite");
+}
+
+void conversions(Pair& p) {
+    Cpu cpu;
+    cpu.gpr[Rcx] = data;
+    for (auto value : {Va{0}, Va{1}, Va{0x7fffffffffffffff}, Va{0x8000000000000000}, Va{0xffffffffffffffff}}) {
+        p.put(data,value);
+        p.run(cpu,{0xdf,0x29}); // fild m64
+        p.run(cpu,{0xdf,0x79,8}); // fistp m64
+        check(p.reference.read<Va>(data+8) == value && cpu.x87.status == 0,
+              "lossy conversion at the signed 64-bit boundary");
+    }
+    p.put(data,std::uint16_t{0xfffd});
+    p.run(cpu,{0xdf,0x01}); // fild m16
+    p.run(cpu,{0xd9,0x51,8}); // fst m32
+    p.run(cpu,{0xdd,0x59,16}); // fstp m64
+    check(p.reference.read<float>(data+8) == -3 && p.reference.read<double>(data+16) == -3,
+          "FILD signed extension or FST pop");
+    p.put(data,1u); // smallest binary32 subnormal, 2^-149
+    p.run(cpu,{0xd9,0x01});
+    check(cpu.x87.regs[7] == Binary80{0x8000000000000000,0x3f6a} && (cpu.x87.status & 63) == 2,
+          "FLD denormal normalization and sticky DE");
+    p.run(cpu,{0xdd,0x59,16});
+    check(p.reference.read<double>(data+16) == 0x1p-149,"FSTP binary64 widening");
+
+    constexpr int integers[][4]{{2,4,-2,-4},{2,3,-3,-4},{3,4,-2,-3},{2,3,-2,-3}};
+    constexpr double inputs[]{2.5,3.5,-2.5,-3.5};
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        p.put(data+64,static_cast<std::uint16_t>(0x037f | mode << 10));
+        p.run(cpu,{0xd9,0x69,64}); // fldcw
+        for (unsigned i = 0; i < 4; ++i) {
+            p.run(cpu,{0xdb,0xe2});
+            p.put(data,inputs[i]);
+            p.run(cpu,{0xdd,0x01});
+            p.run(cpu,{0xdb,0x51,8}); // fist m32
+            p.run(cpu,{0xdb,0x49,12}); // fisttp m32
+            check(p.reference.read<int>(data+8) == integers[mode][i] &&
+                  p.reference.read<int>(data+12) == integers[3][i] && (cpu.x87.status & 63) == 32,
+                  "FIST rounding control, FISTTP truncation or inexact");
+            p.run(cpu,{0xdd,0x01});
+            p.run(cpu,{0xd9,0xfc}); // frndint
+            p.run(cpu,{0xdd,0x59,16});
+            check(p.reference.read<double>(data+16) == integers[mode][i],"FRNDINT rounding mode");
+        }
+    }
+    p.run(cpu,{0xdb,0xe3});
+    p.put(data,0x1p63);
+    p.run(cpu,{0xdd,0x01});
+    p.run(cpu,{0xdf,0x79,8});
+    check(p.reference.read<Va>(data+8) == 0x8000000000000000 && (cpu.x87.status & 63) == 1,
+          "out of range FISTP must write integer indefinite");
+    // A bit below the binary64 precision limit changes rounding to binary32.
+    // 1 + 2^-24 + 2^-63 is strictly above the binary32 halfway point.
+    p.put(data,Va{0x8000008000000001});
+    p.put(data+8,std::uint16_t{0x3fff});
+    p.run(cpu,{0xdb,0x29});
+    p.run(cpu,{0xd9,0x59,16});
+    check(p.reference.read<unsigned>(data+16) == 0x3f800001,"binary80 to binary32 double rounding");
+}
+
+void conversion_reference(Pair& p) {
+    // All finite binary64 inputs are exactly representable in binary80.
+    // The host's direct IEEE binary64 -> binary32 instruction gives an
+    // independent answer for their correctly rounded binary32 stores.
+    std::mt19937_64 random(0xb180'2026u);
+    constexpr int modes[]{FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    std::fenv_t saved;
+    std::feholdexcept(&saved);
+    Cpu cpu;
+    cpu.gpr[Rcx] = data;
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        std::fesetround(modes[mode]);
+        cpu.x87.control = static_cast<std::uint16_t>(0x037f | mode << 10);
+        for (unsigned n = 0; n < 512; ++n) {
+            // Include gradual underflow, overflow, finite signed zeros,
+            // normal midpoints and some barely-normalized results.
+            auto bits = random();
+            if (n & 1) bits = (bits & 0x800fffffffffffffull) | ((random() % 312 + 860) << 52);
+            if ((bits & 0x7ff0000000000000) == 0x7ff0000000000000) bits &= ~(Va{1} << 52);
+            if (n < 2) bits = Va{n} << 63;
+            volatile double source = std::bit_cast<double>(bits);
+            const auto answer = std::bit_cast<unsigned>(static_cast<float>(source));
+            p.put(data,bits);
+            p.run(cpu,{0xdd,0x01}); // fld m64
+            p.run(cpu,{0xd9,0x59,16}); // fstp m32
+            check(p.reference.read<unsigned>(data+16) == answer,"native IEEE narrowing disagreement");
+        }
+    }
+    std::fesetenv(&saved);
+}
+
+void stack_faults(Pair& p) {
+    for (bool protected_page : {false,true}) {
+        p.install({0x83,0xc3,1,0xdb,0x39,0x31,0xc0}); // add ebx,1 / fstp m80 / xor eax,eax
+        p.put(data+page_size-8,Va{0x1122334455667788});
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rcx] = data + page_size - (protected_page ? 8 : 10);
+            cpu.x87.status = 0x3800;
+            cpu.x87.tags = 0x3fff;
+            cpu.x87.regs[7] = {0x8000000000000001,0x3fff};
+            const auto prior = cpu.x87;
+            bool fault = false;
+            try {
+                if (engine == &p.interp) engine->step(cpu,1);
+                engine->step(cpu,2);
+            } catch (const MemoryFault& e) { fault = e.address == data + page_size && e.access == Write; }
+            const auto& memory = engine == &p.interp ? p.reference : p.translated;
+            check(cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 && fault == protected_page,
+                  "x87 access violated 10-byte boundary or erased preceding flags");
+            if (protected_page) check(cpu.rip == code + 3 && cpu.x87 == prior &&
+                memory.read<Va>(data+page_size-8) == 0x1122334455667788,"faulting FSTP popped or modified memory");
+            else check(cpu.x87.tags == 0xffff && memory.read<Va>(data+page_size-10) == 0x8000000000000001,
+                       "FSTP page-edge store");
+        }
+    }
+}
+
 void pending(Pair& p) {
     // FLDCW unmasks an existing sticky invalid flag. The following
     // non-waiting FNSTSW can inspect ES/B, and FWAIT then raises #MF.
@@ -181,6 +362,10 @@ int main() try {
     Pair pair;
     const auto start = std::chrono::steady_clock::now();
     environment(pair);
+    stack(pair);
+    conversions(pair);
+    conversion_reference(pair);
+    stack_faults(pair);
     pending(pair);
     faults(pair);
     const auto elapsed = std::chrono::steady_clock::now() - start;

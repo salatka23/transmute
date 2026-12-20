@@ -324,15 +324,49 @@ private:
         const auto m = modrm(16);
         const auto second = bytes_[offset];
         if (m.rm.kind == Kind::Mem) {
-            if (opcode == 0xd9 && m.group == 5) x87_op(LoadControl,m.rm,16);
-            else if (opcode == 0xd9 && m.group == 7) x87_op(StoreControl,m.rm,16,true);
-            else if (opcode == 0xdd && m.group == 7) x87_op(StoreStatus,m.rm,16,true);
-            else fail("unsupported x87 memory operation");
+            const auto key = ((opcode & 7) << 4) | m.group;
+            switch (key) {
+            case 0x15: x87_op(LoadControl,m.rm,16); break;
+            case 0x17: x87_op(StoreControl,m.rm,16,true); break;
+            case 0x57: x87_op(StoreStatus,m.rm,16,true); break;
+            case 0x10: case 0x50: x87_op(LoadReal,m.rm,opcode == 0xd9 ? 32 : 64); break;
+            case 0x12: case 0x13: case 0x52: case 0x53:
+                x87_op(m.group == 2 ? StoreReal : PopReal,m.rm,opcode == 0xd9 ? 32 : 64,true);
+                break;
+            case 0x35: x87_op(LoadReal,m.rm,80); break;
+            case 0x37: x87_op(PopReal,m.rm,80,true); break;
+            case 0x70: case 0x30: x87_op(LoadInteger,m.rm,opcode == 0xdf ? 16 : 32); break;
+            case 0x75: x87_op(LoadInteger,m.rm,64); break;
+            case 0x72: case 0x73: case 0x32: case 0x33:
+                x87_op(m.group == 2 ? StoreInteger : PopInteger,m.rm,opcode == 0xdf ? 16 : 32,true);
+                break;
+            case 0x77: x87_op(PopInteger,m.rm,64,true); break;
+            case 0x31: case 0x51: case 0x71:
+                x87_op(TruncateInteger,m.rm,opcode == 0xdb ? 32 : opcode == 0xdd ? 64 : 16,true);
+                break;
+            default: fail("unsupported x87 memory operation");
+            }
         } else if (opcode == 0xdf && second == 0xe0) x87_op(StatusAx);
         else if (opcode == 0xdb && second == 0xe2) x87_op(Clear);
         else if (opcode == 0xdb && second == 0xe3) x87_op(Init);
-        else fail("unsupported x87 register operation");
-        d_.aux.imm = ((opcode & 7) << 8) | second;
+        else if (opcode == 0xdd && m.group == 0) x87_op(Free);
+        else if (opcode == 0xdd && m.group == 2) x87_op(StoreReg);
+        else if (opcode == 0xdd && m.group == 3) x87_op(PopReg);
+        else if (opcode == 0xd9) {
+            if (second < 0xc8) x87_op(LoadReg);
+            else if (second < 0xd0) x87_op(Exchange);
+            else if (second == 0xd0) x87_op(Noop);
+            else if (second == 0xe0) x87_op(ChangeSign);
+            else if (second == 0xe1) x87_op(Abs);
+            else if (second == 0xe5) x87_op(Examine);
+            else if (second >= 0xe8 && second <= 0xee) x87_op(LoadConstant);
+            else if (second == 0xf6) x87_op(DecTop);
+            else if (second == 0xf7) x87_op(IncTop);
+            else if (second == 0xfc) x87_op(Round);
+            else fail("unsupported x87 register operation");
+        } else fail("unsupported x87 register operation");
+        const auto width = d_.src.width ? d_.src.width : d_.dst.width;
+        d_.aux.imm = (width << 12) | ((opcode & 7) << 8) | second;
     }
 
     void mxcsr() {

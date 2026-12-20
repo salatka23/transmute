@@ -1,4 +1,5 @@
 #include "win64/x64/x87.hpp"
+#include "win64/x64/binary80.hpp"
 
 #include <bit>
 #include <cstring>
@@ -10,7 +11,6 @@ namespace {
 using U16 = std::uint16_t;
 using U32 = std::uint32_t;
 using U64 = std::uint64_t;
-constexpr U64 integer_bit = U64{1} << 63;
 constexpr U16 summary = 0x8080; // ES and busy mirror pending unmasked exceptions.
 
 unsigned top(const X87State& f) { return (f.status >> 11) & 7; }
@@ -100,6 +100,126 @@ void restore(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     std::memcpy(cpu.xmm,image.bytes.data()+160,sizeof(cpu.xmm));
 }
 
+unsigned tag(const X87State& f, unsigned index) { return (f.tags >> (2*index)) & 3; }
+
+void set_tag(X87State& f, unsigned index, unsigned type) {
+    const auto shift = 2*index;
+    f.tags = (f.tags & ~(3u << shift)) | (type << shift);
+}
+
+void set_reg(X87State& f, unsigned index, Binary80 value) {
+    f.regs[index] = value;
+    set_tag(f,index,classify(value));
+}
+
+void set_top(X87State& f, unsigned index) {
+    f.status = (f.status & ~0x3800) | ((index & 7) << 11);
+}
+
+void pop(X87State& f) {
+    set_tag(f,top(f),3);
+    set_top(f,top(f)+1);
+}
+
+void examine(X87State& f) {
+    const auto index = top(f);
+    const auto value = f.regs[index];
+    const auto e = value.sign_exponent & 0x7fff;
+    f.status &= ~(c0 | c1 | c2 | c3);
+    if (value.sign_exponent & 0x8000) f.status |= c1;
+    if (tag(f,index) == 3) f.status |= c3 | c0;
+    else if (!e) f.status |= value.significand ? c3 | c2 : c3;
+    else if (!(value.significand & integer_bit)) return; // unsupported
+    else if (e == 0x7fff) f.status |= value.significand == integer_bit ? c2 | c0 : c0;
+    else f.status |= c2;
+}
+
+Binary80 read_operand(Arithmetic& env, const Memory& memory, Va at, unsigned bits, bool integer) {
+    if (bits == 80) {
+        const auto data = memory.read<std::array<std::uint8_t,10>>(at);
+        Binary80 value;
+        std::memcpy(&value.significand,data.data(),8);
+        std::memcpy(&value.sign_exponent,data.data()+8,2);
+        return value;
+    }
+    U64 raw{};
+    memory.read(at,&raw,bits/8);
+    return integer ? env.load_integer(raw,bits) : env.load_real(raw,bits);
+}
+
+// An invalid (or denormal) operation with its exception unmasked records
+// the fault in the environment. FWAIT or the next waiting x87 instruction
+// reports it. FLD is special: a denormal still reaches the stack.
+bool signal(X87State& f, unsigned flags, unsigned suppress = invalid | denormal) {
+    f.status |= flags;
+    update_pending(f);
+    return flags & ~f.control & suppress;
+}
+
+template<Action op>
+void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
+    using enum Action;
+    const auto i = top(f);
+    const auto operand = controls & 7;
+    const auto other = (i+operand) & 7;
+    const auto bits = (controls >> 12) & 255;
+    Arithmetic env(f.control);
+    if constexpr (op == IncTop || op == DecTop) set_top(f,i + (op == IncTop ? 1 : 7));
+    else if constexpr (op == Examine) examine(f);
+    else if constexpr (op == Free) set_tag(f,other,3);
+    else if constexpr (op == LoadReal || op == LoadInteger || op == LoadConstant || op == LoadReg) {
+        Binary80 value;
+        if constexpr (op == LoadConstant) value = env.constant(operand);
+        else if constexpr (op == LoadReg) {
+            value = f.regs[other];
+            if (tag(f,other) == 3) env.flags = invalid | stack_fault;
+        } else value = read_operand(env,memory,at,bits,op == LoadInteger);
+        const auto dest = (i+7) & 7;
+        if (tag(f,dest) != 3) env.flags = invalid | stack_fault | c1;
+        if (signal(f,env.flags,invalid)) return;
+        set_top(f,dest);
+        set_reg(f,dest,env.flags & stack_fault ? indefinite : value);
+    } else {
+        const bool empty = tag(f,i) == 3;
+        const Binary80 value = empty ? indefinite : f.regs[i];
+        if (empty && signal(f,invalid | stack_fault)) return;
+        if constexpr (op == Exchange) {
+            const bool missing = tag(f,other) == 3;
+            if (missing && signal(f,invalid | stack_fault)) return;
+            set_reg(f,i,missing ? indefinite : f.regs[other]);
+            set_reg(f,other,value);
+        } else if constexpr (op == StoreReg || op == PopReg) {
+            set_reg(f,other,value);
+            if constexpr (op == PopReg) pop(f);
+        } else if constexpr (op == ChangeSign || op == Abs) {
+            auto result = value;
+            if (!empty) {
+                if constexpr (op == Abs) result.sign_exponent &= 0x7fff;
+                else result.sign_exponent ^= 0x8000;
+            }
+            set_reg(f,i,result);
+        } else if constexpr (op == Round) {
+            const auto result = env.round_integer(value);
+            if (!signal(f,env.flags)) set_reg(f,i,result);
+        } else {
+            static_assert(op == StoreReal || op == PopReal || op == StoreInteger ||
+                          op == PopInteger || op == TruncateInteger);
+            if (bits == 80) {
+                std::array<std::uint8_t,10> bytes;
+                std::memcpy(bytes.data(),&value.significand,8);
+                std::memcpy(bytes.data()+8,&value.sign_exponent,2);
+                memory.write(at,bytes);
+            } else {
+                const auto raw = op == StoreReal || op == PopReal ? env.store_real(value,bits) :
+                    env.store_integer(value,bits,op == TruncateInteger);
+                if (signal(f,env.flags,invalid | overflow | underflow)) return;
+                memory.write(at,&raw,bits/8);
+            }
+            if constexpr (op != StoreReal && op != StoreInteger) pop(f);
+        }
+    }
+}
+
 template<Action op>
 void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     auto& f = cpu.x87;
@@ -120,6 +240,18 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
         if constexpr (op == Action::LoadControl) {
             f.control = control_word(memory.read<U16>(at));
             update_pending(f);
+        } else if constexpr (op != Action::Wait) {
+            // An unaligned m80 may cross a guest page. Stage the stack and
+            // pointers until the checked transfer succeeds in its entirety.
+            X87State next = f;
+            next.ip = cpu.rip;
+            next.opcode = controls & 0x7ff;
+            if (controls >> 12) next.dp = at;
+            if constexpr (op != Action::Noop) {
+                next.status &= ~c1;
+                stack<op>(next,memory,at,controls);
+            }
+            f = next;
         }
     }
 }

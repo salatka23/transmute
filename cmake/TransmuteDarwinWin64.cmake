@@ -11,7 +11,7 @@ target_link_libraries(win64_pe PUBLIC win64_host)
 target_compile_options(win64_pe PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(win64_oracle src/win64/x64/decode.cpp src/win64/x64/interpret.cpp src/win64/x64/simd.cpp
-    src/win64/x64/x87.cpp)
+    src/win64/x64/x87.cpp src/win64/x64/binary80.cpp)
 target_link_libraries(win64_oracle PUBLIC win64_host)
 target_compile_options(win64_oracle PRIVATE -Wall -Wextra -Wpedantic)
 
