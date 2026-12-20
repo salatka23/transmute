@@ -11,6 +11,7 @@ enum Status : unsigned {
     inexact = 32, stack_fault = 64, c0 = 0x100, c1 = 0x200, c2 = 0x400, c3 = 0x4000
 };
 
+enum class Circular { Sine, Cosine, Tangent, SineCosine };
 enum class Math { Add, Subtract, Multiply, Divide };
 
 // Each operation accumulates only its own flags. The architectural stack
@@ -33,6 +34,9 @@ struct Arithmetic {
     Binary80 scale(Binary80 value, Binary80 by);
     Binary80 exp_minus_one(Binary80 value);
     Binary80 log_product(Binary80 value, Binary80 multiplier, bool plus_one);
+    struct CircularResult { Binary80 result, pushed; };
+    CircularResult circular(Circular op, Binary80 value);
+    Binary80 angle(Binary80 x, Binary80 y);
     Binary80 square_root(Binary80 value);
     Binary80 remainder(Binary80 dividend, Binary80 divisor, bool nearest);
     unsigned compare(Binary80 x, Binary80 y, bool unordered);

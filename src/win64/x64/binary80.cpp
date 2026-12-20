@@ -523,6 +523,159 @@ Binary80 Arithmetic::log_product(Binary80 value, Binary80 multiplier, bool plus_
     return finish_series(*this,multiply(magnitude,normalized(y.sig)),power+y.e,minus,irrational);
 }
 
+namespace {
+
+// pi rounded at the series precision. Argument reduction uses the separate
+// 66-bit value specified by Intel SDM Vol. 1 §8.3.8, including near poles.
+constexpr U128 pi = (U128{0x0c90fdaa22168c23} << 64) | 0x4c4c6628b80dc1cd;
+constexpr U128 half_pi_units = (U128{3} << 64) | 0x243f6a8885a308d3;
+
+struct Reduced {
+    U128 factor;
+    int power;
+    unsigned quadrant;
+    bool minus;
+};
+
+Reduced reduce_angle(Finite x) {
+    if (x.e < -1) return {normalized(x.sig),x.e,0,false};
+    // Binary80 values in [1/2,2^63) are exact integers in units of 2^-65.
+    // The full dividend fits in 128 bits, and no nonzero 64-bit significand
+    // can represent an exact multiple of the odd 66-bit divisor.
+    const auto value = U128{x.sig} << (x.e+2);
+    auto turns = value / half_pi_units;
+    auto delta = value % half_pi_units;
+    const bool minus = delta*2 > half_pi_units;
+    if (minus) {
+        ++turns;
+        delta = half_pi_units-delta;
+    }
+    const auto leading = 127-int(leading_zeros(delta));
+    return {delta << (fraction-leading),leading-65,unsigned(turns & 3),minus};
+}
+
+U128 reciprocal(U128 divisor) {
+    // All denominators lie in [1/2,2]. The initial relative error is
+    // at most 1/2. Eight Newton steps exceed the working precision.
+    U128 inverse = divisor <= unit+unit/2 ? unit : unit/2;
+    for (unsigned i = 0; i < 8; ++i) inverse = multiply(inverse,2*unit-multiply(divisor,inverse));
+    return inverse;
+}
+
+U128 atan_ratio(U128 t) {
+    // atan(t)/t, |t| <= 1/2. The caller retains the scale of tiny t.
+    const auto square = multiply(t,t);
+    U128 sum = unit, term = unit;
+    for (unsigned n = 3; term; n += 2) {
+        term = multiply(term,square);
+        if (n & 2) sum -= term/n;
+        else sum += term/n;
+    }
+    return sum;
+}
+
+} // namespace
+
+Arithmetic::CircularResult Arithmetic::circular(Circular op, Binary80 value) {
+    constexpr Binary80 one{integer_bit,bias};
+    if (unsupported(value) || is_infinite(value)) {
+        flags |= invalid;
+        return {indefinite,indefinite};
+    }
+    if (is_nan(value)) {
+        const auto result = nan_result(*this,value,{});
+        return {result,result};
+    }
+    if (!value.significand) return {op == Circular::Cosine ? one : value,one};
+    if (tiny_input(value)) flags |= denormal;
+    const auto x = unpack(value);
+    if (x.e >= 63) {
+        flags |= c2;
+        return {value,{}};
+    }
+    const auto [factor,power,quadrant,minus] = reduce_angle(x);
+    const auto t = power <= -128 ? 0 : factor >> -power;
+    const auto square = multiply(t,t);
+    // Evaluate sin(t)/t and cos(t) for the reduced |t| <= pi/4.
+    U128 sine = unit, cosine = unit, a = unit, b = unit;
+    for (unsigned n = 2; b; n += 2) {
+        a = multiply(a,square)/(n*(n+1));
+        b = multiply(b,square)/(n*(n-1));
+        if (n & 2) { sine -= a; cosine -= b; }
+        else { sine += a; cosine += b; }
+    }
+    // Even when the quadratic correction vanishes at working precision,
+    // sin(t)/t and cos(t) are strictly below 1. Keep that direction for RC.
+    sine = std::min(factor-1,multiply(factor,sine));
+    cosine = std::min(unit-1,cosine);
+    const bool odd = quadrant & 1;
+    const bool sin_minus = x.minus ^ bool(quadrant & 2) ^ (!odd && minus);
+    const bool cos_minus = bool(quadrant & 2) ^ (odd && !minus);
+    if (op == Circular::Tangent) {
+        auto ratio = odd ? multiply(cosine,reciprocal(sine)) : multiply(sine,reciprocal(cosine));
+        if (!odd) ratio = std::max(factor+1,ratio);
+        else if (factor == unit) ratio = std::min(unit-1,ratio);
+        return {finish_series(*this,ratio,odd ? -power : power,sin_minus != cos_minus,true),one};
+    }
+    const auto cos_result = [&] {
+        return finish_series(*this,odd ? sine : cosine,odd ? power : 0,cos_minus,true);
+    };
+    if (op == Circular::Cosine) return {cos_result(),{}};
+    const auto result = finish_series(*this,odd ? cosine : sine,odd ? 0 : power,sin_minus,true);
+    if (op == Circular::Sine) return {result,{}};
+    flags &= ~c1; // FSINCOS reports rounding direction for the new ST(0).
+    return {result,cos_result()};
+}
+
+Binary80 Arithmetic::angle(Binary80 x, Binary80 y) {
+    if (unsupported(x) || unsupported(y)) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (is_nan(x) || is_nan(y)) return nan_result(*this,x,y);
+    if (tiny_input(x) || tiny_input(y)) flags |= denormal;
+    const auto a = unpack(x), b = unpack(y);
+    const auto result = [&](U128 value) { return finish_series(*this,value,0,b.minus,true); };
+    if (is_infinite(x) && is_infinite(y)) return result(a.minus ? 3*pi/4 : pi/4);
+    if (!b.sig || is_infinite(x)) return a.minus ? result(pi) : make(0,0,b.minus);
+    if (!a.sig || is_infinite(y)) return result(pi/2);
+
+    // Divide the smaller magnitude by the larger. Two integer divisions
+    // produce the full fractional quotient without an intermediate FP value.
+    const bool swap = b.e > a.e || (b.e == a.e && b.sig > a.sig);
+    const auto lo = swap ? a : b, hi = swap ? b : a;
+    const int power = lo.e-hi.e;
+    const auto top = U128{lo.sig} << 63;
+    const auto tail = (top % hi.sig) << (fraction-63);
+    const auto factor = ((top / hi.sig) << (fraction-63)) + tail/hi.sig;
+    if (power <= -58 && !swap && !a.minus) {
+        // For tiny slopes the cubic correction can cross a rounding
+        // boundary even when t^2 vanishes at series precision. Compare
+        // the division remainder and t^3/3 with 64 extra fractional bits.
+        // The next term is below 2^-100 of a series unit in this range.
+        const auto residual = ((tail % hi.sig) << 64)/hi.sig;
+        const auto cube = multiply(multiply(factor,factor),factor)/3;
+        const int shift = -2*power-64;
+        const auto loss = shift >= 128 ? 0 : cube >> shift;
+        const bool borrow = U64(loss) > residual || (!loss && !residual);
+        return finish_series(*this,factor-(loss >> 64)-borrow,power,b.minus,true);
+    }
+    const auto t = power <= -128 ? 0 : factor >> -power;
+    U128 angle;
+    if (t > unit/2) {
+        // atan(t) = pi/4 - atan((1-t)/(1+t)) for 1/2 < t <= 1.
+        const auto reduced = multiply(unit-t,reciprocal(unit+t));
+        angle = pi/4-multiply(reduced,atan_ratio(reduced));
+    } else {
+        auto magnitude = multiply(factor,atan_ratio(t));
+        if (magnitude == factor && tail % hi.sig == 0) --magnitude;
+        if (!swap && !a.minus) return finish_series(*this,magnitude,power,b.minus,true);
+        angle = power <= -128 ? 0 : magnitude >> -power;
+    }
+    if (swap) angle = pi/2-angle;
+    return result(a.minus ? pi-angle : angle);
+}
+
 Binary80 Arithmetic::square_root(Binary80 value) {
     if (unsupported(value) || (negative(value) && value.significand && !is_nan(value))) {
         flags |= invalid;

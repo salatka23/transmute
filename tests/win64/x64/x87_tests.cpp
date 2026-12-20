@@ -855,6 +855,150 @@ void logarithm_faults(Pair& p) {
     }
 }
 
+void circular(Pair& p) {
+    constexpr Va high = Va{1} << 63;
+    constexpr Binary80 zero{}, negative_zero{0,0x8000}, one{high,0x3fff}, inf{high,0x7fff},
+        neg_inf{high,0xffff}, invalid{0xc000000000000000,0xffff}, nan{0xc00000000000002a,0x7fff},
+        sin1{0xd76aa47848677021,0x3ffe}, cos1{0x8a51407da8345c92,0x3ffe},
+        tan1{0xc75922e5f71d2dc5,0x3fff}, half_pi{0xc90fdaa22168c235,0x3fff};
+    const auto test = [&](std::uint8_t op, Binary80 x, Binary80 expected, unsigned flags,
+                          Binary80 pushed = {}) {
+        Cpu c;
+        c.x87.status = 0x600; // C1 and C2 initially set
+        c.x87.tags = 0xfffc;
+        c.x87.regs[0] = x;
+        const bool push = (op == 0xf2 || op == 0xfb) && !(flags & 0x400);
+        p.run(c,{0xd9,op});
+        check(c.x87.regs[0] == expected && c.x87.status == ((push ? 0x3800 : 0) | flags) &&
+              c.x87.regs[7] == pushed && ((c.x87.tags >> 14) == 3) == !push,
+              "x87 circular result, status, or stack mismatch");
+    };
+    test(0xfe,one,sin1,0x220);
+    test(0xff,one,cos1,0x220);
+    test(0xfb,one,sin1,0x220,cos1);
+    test(0xf2,one,tan1,0x20,one);
+    // The nearest binary80 pi/2 exceeds Intel's finite pi/2 by 2^-65.
+    test(0xff,half_pi,{high,0xbfbe},0x220);
+    test(0xf2,half_pi,{high,0xc040},0x220,one);
+    test(0xfe,{UINT64_MAX,0x403d},{0xe0ab9300da6d2684,0x3ffe},0x20); // 2^63 - 1/2
+    for (auto z : {zero,negative_zero}) {
+        test(0xfe,z,z,0);
+        test(0xff,z,one,0);
+        test(0xfb,z,z,0,one);
+        test(0xf2,z,z,0,one);
+    }
+    for (std::uint8_t op : {0xfe,0xff,0xfb,0xf2}) {
+        const bool push = op == 0xfb || op == 0xf2;
+        for (auto v : {Binary80{high,0x403e},Binary80{high,0xc03e},Binary80{UINT64_MAX,0x7ffe}})
+            test(op,v,v,0x400); // |x| >= 2^63 leaves ST(0) and TOP unchanged.
+        for (auto v : {inf,neg_inf,Binary80{1,0x4000}}) test(op,v,invalid,1,push ? invalid : zero);
+        test(op,nan,nan,0,push ? nan : zero);
+        test(op,{high+42,0x7fff},nan,1,push ? nan : zero);
+        Cpu c;
+        p.run(c,{0xd9,op});
+        check(c.x87.status == (push ? 0x3841 : 0x41) && c.x87.regs[0] == invalid &&
+              (!push || c.x87.regs[7] == invalid),"circular stack underflow");
+        if (push) {
+            c = Cpu{};
+            c.x87.tags = 0;
+            c.x87.regs[0] = one;
+            p.run(c,{0xd9,op});
+            check(c.x87.status == 0x3a41 && c.x87.regs[0] == invalid && c.x87.regs[7] == invalid,
+                  "circular stack overflow");
+        }
+    }
+
+    // Intel SDM Vol. 2, Table 3-39. FPATAN uses signs independently,
+    // including the cases 0/0 and infinity/infinity.
+    const auto angle = [&](Binary80 x, Binary80 y, Binary80 expected, unsigned flags) {
+        Cpu c;
+        c.x87.status = 0x3800;
+        c.x87.tags = 0x3ffc;
+        c.x87.regs[7] = x;
+        c.x87.regs[0] = y;
+        p.run(c,{0xd9,0xf3});
+        check(c.x87.regs[0] == expected && c.x87.status == flags && (c.x87.tags >> 14) == 3,
+              "FPATAN signed quadrant, status, or pop");
+    };
+    angle(zero,negative_zero,negative_zero,0);
+    angle(negative_zero,zero,{0xc90fdaa22168c235,0x4000},0x220);
+    angle(negative_zero,negative_zero,{0xc90fdaa22168c235,0xc000},0x220);
+    angle(zero,one,half_pi,0x220);
+    angle(one,neg_inf,{0xc90fdaa22168c235,0xbfff},0x220);
+    angle(neg_inf,inf,{0x96cbe3f9990e91a8,0x4000},0x220);
+    angle(inf,neg_inf,{0xc90fdaa22168c235,0xbffe},0x220);
+    angle(one,one,{0xc90fdaa22168c235,0x3ffe},0x220);
+    angle(inf,one,zero,0);
+    angle(one,{high+42,0x7fff},nan,1);
+    angle(nan,one,nan,0);
+    angle({1,1},one,invalid,1);
+
+    // Normalized slopes 2/(2^63 ± 1) and 3/(2^63 ± 1) are so close to
+    // rounding boundaries that the cubic term changes the low bit or C1.
+    angle({high+1,1},{2,0},{UINT64_MAX-1,0x3fc0},0x222);
+    angle({high+1,1},{3,0},{0xbffffffffffffffe,0x3fc1},0x22);
+    angle({high-1,0},{3,0},{0xc000000000000001,0x3fc1},0x22);
+    for (bool above : {false,true}) {
+        Cpu c;
+        c.x87.control = 0x0f7f;
+        c.x87.tags = 0xfff8;
+        c.x87.regs[0] = above ? Binary80{high+1,1} : Binary80{high-1,0};
+        c.x87.regs[1] = {2,0};
+        p.run(c,{0xd9,0xf3});
+        check(c.x87.regs[1] == (above ? Binary80{UINT64_MAX-2,0x3fc0} : Binary80{high,0x3fc1}) &&
+              c.x87.status == 0x822,"FPATAN lost the cubic correction when truncating");
+    }
+}
+
+void circular_faults(Pair& p) {
+    constexpr Va high = Va{1} << 63;
+    constexpr Binary80 one{high,0x3fff};
+    struct Fault {
+        std::uint8_t op;
+        std::uint16_t tags;
+        Binary80 x;
+        unsigned exception, flags, status;
+    };
+    for (const auto& test : std::array<Fault,8>{{
+            {0xfe,0xfffe,{high,0x7fff},1,1,0xc0000090},
+            {0xff,0xfffe,{1,0},2,2,0xc000008d},
+            {0xf2,0,one,1,0x241,0xc0000092},
+            {0xfb,0xffff,{},1,0x41,0xc0000092},
+            {0xf3,0xfffc,one,1,0x41,0xc0000092},
+            {0xfb,0xfffc,one,32,0x3a20,0xc000008f},
+            {0xf3,0xfff0,one,32,0x0a20,0xc000008f},
+            {0xf2,0xfffe,{1,0},16,0x3832,0xc0000093}
+        }}) {
+        p.install({0x83,0xc3,1,0xd9,test.op,0x9b,0x31,0xc0});
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rbx] = 0x7fffffff;
+            c.x87.control &= ~test.exception;
+            c.x87.tags = test.tags;
+            c.x87.regs[0] = test.x;
+            c.x87.regs[1] = one;
+            bool fault = false;
+            try {
+                if (engine == &p.interp) { engine->step(c,1); engine->step(c,1); }
+                engine->step(c,4);
+            } catch (const CpuFault& e) { fault = e.address == code+5 && e.code == test.status; }
+            check(fault && c.rip == code+5 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                  c.x87.ip == code+3 && c.x87.status == (0x8080 | test.flags),"circular deferred #MF state");
+            if (test.exception == 16)
+                check(c.x87.regs[0] == Binary80{high,0x5fc2} && c.x87.regs[7] == one,
+                      "FPTAN #U result scaled by 2^24576");
+            else if (test.exception != 32)
+                check(c.x87.tags == test.tags && c.x87.regs[0] == test.x && c.x87.regs[1] == one,
+                      "circular pre-computation fault changed stack");
+            else if (test.op == 0xfb)
+                check(c.x87.regs[0] == Binary80{0xd76aa47848677021,0x3ffe} &&
+                      c.x87.regs[7] == Binary80{0x8a51407da8345c92,0x3ffe},"FSINCOS #P result");
+            else check(c.x87.regs[1] == Binary80{0xc90fdaa22168c235,0x3ffe},"FPATAN #P result");
+        }
+    }
+}
+
 void remainders(Pair& p) {
     // At 10.5 / 3 the quotient is exactly 3.5. FPREM truncates to 3,
     // FPREM1 chooses even 4, independently of the x87 RC/PC settings.
@@ -954,7 +1098,8 @@ int binary80_reference(Pair& pair) {
     std::cin.tie(nullptr);
     constexpr std::array<std::uint8_t,2> ops[]{
         {0xd8,0xc1}, {0xd8,0xe1}, {0xd8,0xc9}, {0xd8,0xf1}, {0xd9,0xfa}, {0xd9,0xfd},
-        {0xd9,0xf0}, {0xd9,0xf1}, {0xd9,0xf9}
+        {0xd9,0xf0}, {0xd9,0xf1}, {0xd9,0xf9},
+        {0xd9,0xfe}, {0xd9,0xff}, {0xd9,0xf2}, {0xd9,0xfb}, {0xd9,0xf3}
     };
     for (unsigned i = 0; i < std::size(ops); ++i) {
         pair.reference.write(code+16*i,ops[i]);
@@ -975,11 +1120,16 @@ int binary80_reference(Pair& pair) {
         pair.interp.step(a,1);
         pair.jit.step(b,1);
         check(a.x87 == b.x87 && a.rip == b.rip && a.rflags == b.rflags,"binary80 interpreter/JIT mismatch");
-        const bool pop = op == 7 || op == 8;
-        if (pop) check((b.x87.status & 0x3800) == 0x800 && (b.x87.tags & 3) == 3,"logarithm did not pop");
+        const bool pop = op == 7 || op == 8 || op == 13;
+        if (pop) check((b.x87.status & 0x3800) == 0x800 && (b.x87.tags & 3) == 3,"x87 result did not pop");
         const auto& result = b.x87.regs[pop];
         std::cout << result.significand << ' ' << result.sign_exponent << ' '
-                  << (b.x87.status & 0x23f) << '\n';
+                  << (b.x87.status & 0x23f);
+        if (op == 11 || op == 12) {
+            check((b.x87.status & 0x3c00) == 0x3800 && (b.x87.tags >> 14) != 3,"circular result did not push");
+            std::cout << ' ' << b.x87.regs[7].significand << ' ' << b.x87.regs[7].sign_exponent;
+        }
+        std::cout << '\n';
         ++count;
     }
     check(count && pair.jit.counters().jit_instructions == count && !pair.jit.counters().fallback,
@@ -1419,6 +1569,8 @@ int main(int argc, char** argv) try {
     free_operations(pair);
     exponential_and_log(pair);
     logarithm_faults(pair);
+    circular(pair);
+    circular_faults(pair);
     remainders(pair);
     scale_and_extract(pair);
     scale_special(pair);

@@ -460,6 +460,8 @@ private:
             else if (second >= 0xe8 && second <= 0xee) x87_op(LoadConstant);
             else if (second == 0xf0) x87_op(ExpMinusOne);
             else if (second == 0xf1) x87_op(Log);
+            else if (second == 0xf2) x87_op(Tangent);
+            else if (second == 0xf3) x87_op(Arctangent);
             else if (second == 0xf4) x87_op(Extract);
             else if (second == 0xf5) x87_op(IeeeRemainder);
             else if (second == 0xf6) x87_op(DecTop);
@@ -467,8 +469,11 @@ private:
             else if (second == 0xf8) x87_op(Remainder);
             else if (second == 0xf9) x87_op(LogOnePlus);
             else if (second == 0xfa) x87_op(SquareRoot);
+            else if (second == 0xfb) x87_op(SineCosine);
             else if (second == 0xfc) x87_op(Round);
             else if (second == 0xfd) x87_op(Scale);
+            else if (second == 0xfe) x87_op(Sine);
+            else if (second == 0xff) x87_op(Cosine);
             else fail("unsupported x87 register operation");
         } else fail("unsupported x87 register operation");
         const auto width = d_.src.width ? d_.src.width : d_.dst.width;

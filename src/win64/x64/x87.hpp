@@ -26,7 +26,8 @@ enum class Action : std::uint16_t {
     Remainder, IeeeRemainder,
     StoreEnvironment, LoadEnvironment, SaveLegacy, RestoreLegacy,
     SaveExtended, RestoreExtended, ReadXcr, WriteXcr,
-    Extract, Scale, LoadDecimal, PopDecimal, FreePop, ExpMinusOne, Log, LogOnePlus, Count
+    Extract, Scale, LoadDecimal, PopDecimal, FreePop, ExpMinusOne, Log, LogOnePlus,
+    Sine, Cosine, Tangent, SineCosine, Arctangent, Count
 };
 inline constexpr unsigned wide_pointer = 1u << 20;
 inline constexpr unsigned xstate_size = 832;

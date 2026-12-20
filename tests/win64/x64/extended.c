@@ -124,5 +124,34 @@ unsigned entry(void) {
         : "m"(half), "m"(three), "m"(large_power), "m"(tiny) : "memory", "st");
     if (exp != 0x3fda827999fcef32ull || log != 0x40a2c00000000000ull ||
         log1p != 0x39b71547652b82feull || (status & 0x383f) != 0x20) return 8;
+
+    // Check both outputs of FSINCOS, the extra 1.0 pushed by FPTAN,
+    // atan2(1,1), and the signed cosine at the binary80 pi/2 neighbor.
+    unsigned long long sin1, cos1, tan1, unit, angle, pole;
+    __asm__ volatile(
+        "fninit\n\t"
+        "fld1\n\t"
+        "fsincos\n\t"
+        "fstpl %1\n\t"
+        "fstpl %0\n\t"
+        "fld1\n\t"
+        "fptan\n\t"
+        "fstpl %3\n\t"
+        "fstpl %2\n\t"
+        "fld1\n\t"
+        "fld1\n\t"
+        "fpatan\n\t"
+        "fstpl %4\n\t"
+        "fldpi\n\t"
+        "fmull %7\n\t"
+        "fcos\n\t"
+        "fstpl %5\n\t"
+        "fnstsw %6"
+        : "=m"(sin1), "=m"(cos1), "=m"(tan1), "=m"(unit), "=m"(angle), "=m"(pole), "=m"(status)
+        : "m"(half) : "memory", "st");
+    if (sin1 != 0x3feaed548f090ceeull || cos1 != 0x3fe14a280fb5068cull ||
+        tan1 != 0x3ff8eb245cbee3a6ull || unit != 0x3ff0000000000000ull ||
+        angle != 0x3fe921fb54442d18ull || pole != 0xbbe0000000000000ull ||
+        (status & 0x3c3f) != 0x20) return 9;
     return 0;
 }

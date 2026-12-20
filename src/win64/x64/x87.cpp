@@ -341,8 +341,8 @@ template<Action op>
 void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned controls) {
     using enum Action;
     constexpr bool remainder = op == Remainder || op == IeeeRemainder;
-    constexpr bool logarithm = op == Log || op == LogOnePlus;
-    const auto i = top(f), other = (i + (remainder || logarithm || op == Scale ? 1 : controls)) & 7;
+    constexpr bool pop_result = op == Log || op == LogOnePlus || op == Arctangent;
+    const auto i = top(f), other = (i + (remainder || pop_result || op == Scale ? 1 : controls)) & 7;
     const auto bits = (controls >> 12) & 255;
     const auto opcode = (controls >> 8) & 7;
     Arithmetic env(f.control);
@@ -351,8 +351,9 @@ void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned con
     else if constexpr (op != TestZero) rhs = f.regs[other];
     const bool empty = tag(f,i) == 3 || (!bits && op != TestZero && tag(f,other) == 3);
     if (empty) env.flags = invalid | stack_fault;
-    if constexpr (logarithm) {
-        const auto result = empty ? indefinite : env.log_product(f.regs[i],rhs,op == LogOnePlus);
+    if constexpr (pop_result) {
+        const auto result = empty ? indefinite : op == Arctangent ? env.angle(f.regs[i],rhs) :
+                            env.log_product(f.regs[i],rhs,op == LogOnePlus);
         if (signal(f,env.flags,invalid | denormal | divide_by_zero)) return;
         set_reg(f,other,result);
         pop(f);
@@ -408,6 +409,22 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
     else if constexpr (op == Free || op == FreePop) {
         set_tag(f,other,3);
         if constexpr (op == FreePop) pop(f);
+    } else if constexpr (op == Sine || op == Cosine || op == Tangent || op == SineCosine) {
+        constexpr bool push = op == Tangent || op == SineCosine;
+        constexpr auto operation = op == Sine ? Circular::Sine : op == Cosine ? Circular::Cosine :
+                                   op == Tangent ? Circular::Tangent : Circular::SineCosine;
+        const auto dest = (i+7) & 7;
+        Arithmetic::CircularResult pair{indefinite,indefinite};
+        if (push && tag(f,dest) != 3) env.flags = invalid | stack_fault | c1;
+        else if (tag(f,i) == 3) env.flags = invalid | stack_fault;
+        else pair = env.circular(operation,f.regs[i]);
+        if (signal(f,env.flags) || (env.flags & c2)) return;
+        f.status &= ~c2;
+        set_reg(f,i,pair.result);
+        if constexpr (push) {
+            set_top(f,dest);
+            set_reg(f,dest,pair.pushed);
+        }
     } else if constexpr (op == Extract) {
         const auto dest = (i+7) & 7;
         Arithmetic::Parts parts{indefinite,indefinite};
@@ -526,7 +543,8 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
             if constexpr (op != Action::Noop) {
                 next.status &= ~c1;
                 if constexpr ((op >= Action::Add && op <= Action::IeeeRemainder) ||
-                              op == Action::Scale || op == Action::Log || op == Action::LogOnePlus)
+                              op == Action::Scale || op == Action::Log || op == Action::LogOnePlus ||
+                              op == Action::Arctangent)
                     compute<op>(next,cpu.rflags,memory,at,controls);
                 else stack<op>(next,memory,at,controls);
             }
