@@ -1,0 +1,34 @@
+#pragma once
+
+#include "win64/memory.hpp"
+
+#include <string_view>
+
+namespace transmute::win64 {
+
+class File;
+class Files;
+
+// Native backing and lifetime of a Windows file-mapping object. The caller
+// checks each handle's reduced access separately from the section's maximum.
+class FileSection final : public std::enable_shared_from_this<FileSection> {
+public:
+    using Ptr = std::shared_ptr<FileSection>;
+
+    static Ptr disk(Files& files, std::shared_ptr<File> file, Va size, unsigned protection);
+    static Ptr pagefile(Files& files, std::u16string_view name, Va size, unsigned protection,
+                        bool create, bool& existing);
+    ~FileSection();
+
+    Va size() const;
+    unsigned protection() const;
+    std::shared_ptr<MemoryView> view(Va offset, Va length, unsigned rights, bool copy);
+
+private:
+    FileSection();
+    struct Impl;
+    struct View;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace transmute::win64

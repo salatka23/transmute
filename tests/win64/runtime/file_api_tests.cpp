@@ -153,6 +153,48 @@ void views(Process& p) {
     check(p("DeleteFileW", {path}), "delete after unmap");
 }
 
+void coherent_views(Process& p, const fs::path& prefix) {
+    auto& m = p.memory;
+    p.string(path, u"two-views.bin");
+    p.string(path2, u"Local\\two-views");
+    const auto file = p("CreateFileW", {path, rw, 7, 0, 2, 0x80, 0});
+    check(file != invalid, "mapping file creation");
+    p.string(data, "head");
+    check(p("WriteFile", {file, data, 4, count, 0}), "mapping header write");
+    const auto section = p("CreateFileMappingW", {file, 0, 4, 0, 0x12000, path2});
+    check(section && p("GetFileSize", {file, 0}) == 0x12000, "writable mapping must extend backing file");
+    const auto ro = p("OpenFileMappingW", {4, 0, path2});
+    check(ro && !p("MapViewOfFile", {ro, 2, 0, 0, 0}) && p.last == 5, "limited mapping handle");
+    const auto a = p("MapViewOfFile", {section, 2, 0, 0, 0});
+    const auto b = p("MapViewOfFile", {ro, 4, 0, 65536, 0});
+    const auto copy = p("MapViewOfFile", {section, 1, 0, 65536, 0});
+    check(a && b && copy && a != b && m.rights(a) == (Read | Write) && m.rights(b) == Read &&
+          m.read<unsigned>(a) == 0x64616568 && !m.read<Va>(b), "view offsets and rights");
+    check(!p("MapViewOfFile", {section, 4, 0, 65536, 8193}) && p.last == 87, "view past section");
+    check(!p("MapViewOfFileEx", {section, 4, 0, 0, 1, a}) && p.last == 487, "view address collision");
+    check(!p("SetEndOfFile", {file}) && p.last == 1224 &&
+          p("CreateFileW", {path, rw, 7, 0, 2, 0, 0}) == invalid && p.last == 1224,
+          "another guest call truncated a mapped file");
+    check(p("CloseHandle", {file}) && p("CloseHandle", {section}) && p("CloseHandle", {ro}),
+          "section handle lifetime");
+    m.write(a + 65536 + 4093, Va{0x3837363534333231ull});
+    check(m.read<Va>(b+4093) == 0x3837363534333231ull, "overlapping views not coherent");
+    m.write(copy + 4093, Va{0x1111111111111111ull});
+    check(m.read<Va>(b+4093) == 0x3837363534333231ull, "copy-on-write modified shared bytes");
+    try { m.write(b, 1u); throw std::runtime_error("wrote read-only mapping"); }
+    catch (const MemoryFault& fault) { check(fault.access == Write, "write protection fault"); }
+    check(!p("FlushViewOfFile", {b+8191, 2}) && p.last == 87 &&
+          p("FlushViewOfFile", {a+65536+4093, 8}) && p("FlushViewOfFile", {copy, 0}), "flush range");
+    std::ifstream disk(prefix / "two-views.bin", std::ios::binary);
+    char bytes[8];
+    check(disk.seekg(65536+4093).read(bytes,8) && std::string_view(bytes,8) == "12345678",
+          "independent disk readback");
+    check(p("UnmapViewOfFile", {a}) && !m.mapped(a) && m.read<Va>(b+4093) == 0x3837363534333231ull &&
+          p("UnmapViewOfFile", {b}) && p("UnmapViewOfFile", {copy}), "view lifetimes");
+    check(!p("OpenFileMappingW", {4, 0, path2}) && p.last == 2, "stale section");
+    check(p("DeleteFileW", {path}), "delete after last section close");
+}
+
 void blocked_ports(Process& p) {
     auto& m = p.memory;
     for (bool shutdown : {false,true}) {
@@ -236,6 +278,7 @@ int main(int argc, char** argv) try {
     const auto start = std::chrono::steady_clock::now();
     regular_files(p, root);
     views(p);
+    coherent_views(p, root);
     time_and_paths(p);
     blocked_ports(p);
     std::printf("file_api_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(

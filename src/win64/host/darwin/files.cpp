@@ -54,6 +54,19 @@ constexpr std::uint64_t ticks_per_second = 10000000;
     throw FileError(code, operation);
 }
 
+// Cooperating runners hold a shared advisory lock for each disk section.
+// Shrinking a live mmap would otherwise let a guest provoke a host SIGBUS.
+void resize_file(int fd, off_t length) {
+    while (flock(fd, LOCK_EX | LOCK_NB)) {
+        if (errno == EWOULDBLOCK) throw FileError(1224, "file has active mapped views");
+        if (errno != EINTR) fail("lock file for resize");
+    }
+    const auto rc = ftruncate(fd, length);
+    const auto error = errno;
+    if (flock(fd, LOCK_UN)) fail("unlock file after resize");
+    if (rc) fail("set file size", error);
+}
+
 class Descriptor {
 public:
     explicit Descriptor(int fd) : fd_(fd) {}
@@ -312,14 +325,15 @@ void File::set_size(std::int64_t length) {
     std::lock_guard lock(impl_->mutex);
     if (!impl_->access.write) throw FileError(5, "truncate access denied");
     if (length < 0) throw FileError(87, "negative file size");
-    if (ftruncate(impl_->fd.get(), length)) fail("set file size");
+    resize_file(impl_->fd.get(), length);
 }
 
 void File::truncate() {
     std::lock_guard lock(impl_->mutex);
     if (!impl_->access.write) throw FileError(5, "truncate access denied");
     const auto position = lseek(impl_->fd.get(), 0, SEEK_CUR);
-    if (position == -1 || ftruncate(impl_->fd.get(), position)) fail("truncate");
+    if (position == -1) fail("truncate position");
+    resize_file(impl_->fd.get(), position);
 }
 
 void File::flush() {
@@ -485,7 +499,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
             if (disposition == create_always && (flags & normal) &&
                 (prior & (hidden | system_file) & ~flags)) throw FileError(5, "protected file attributes");
         }
-        if (truncating && ftruncate(fd.get(), 0)) fail("truncate existing file");
+        if (truncating) resize_file(fd.get(), 0);
     } else {
         fd = Descriptor(openat(where.dir.get(), leaf.name.c_str(), safe_open | open_flags | O_CREAT | O_EXCL, 0600));
         if (fd.get() < 0) fail("create file");
@@ -632,15 +646,48 @@ void Files::set_attributes(std::u16string_view path, std::uint32_t attributes) {
     save_attributes(where.open().get(), attributes);
 }
 
-void Files::update_state(std::string_view name, std::size_t limit,
-                         const std::function<bool(std::vector<std::byte>&)>& edit) {
-    if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != name.npos)
-        throw std::invalid_argument("invalid prefix state name");
+int Files::section_descriptor(const File& file, bool writable, std::uint64_t& length) const {
+    // Open a separate description so another handle, including the original
+    // file handle, cannot upgrade or release this section's lifetime lock.
+    if (!file.impl_->access.read || (writable && !file.impl_->access.write))
+        throw FileError(5, "section access exceeds file access");
+    const auto name = final_name(file);
+    std::lock_guard lock(impl_->mutex);
+    const auto source = details(file.descriptor());
+    auto where = impl_->locate(name);
+    if (!where.leaf.exists || !S_ISREG(source.st_mode) || source.st_dev != where.leaf.status.st_dev ||
+        source.st_ino != where.leaf.status.st_ino) throw FileError(5, "mapping file identity changed");
+    auto fd = where.open(writable ? O_RDWR : O_RDONLY);
+    if (length > INT64_MAX) throw FileError(87, "invalid section length");
+    if (length > static_cast<std::uint64_t>(details(fd.get()).st_size)) {
+        if (!writable) throw FileError(5, "mapping extension requires a writable file");
+        resize_file(fd.get(), static_cast<off_t>(length));
+    }
+    while (flock(fd.get(), LOCK_SH | LOCK_NB)) {
+        if (errno == EWOULDBLOCK) throw FileError(32, "concurrent file resize");
+        if (errno != EINTR) fail("lock mapping source");
+    }
+    const auto size = static_cast<std::uint64_t>(details(fd.get()).st_size);
+    if (!length) length = size;
+    if (!length) throw FileError(1006, "empty file");
+    if (length > size) throw FileError(32, "concurrent file resize");
+    return fd.release();
+}
+
+int Files::state_directory() const {
     const auto drive = impl_->drive.get();
     if (mkdirat(drive, ".transmute", 0700) && errno != EEXIST) fail("create prefix metadata");
     auto location = lookup(drive, u".transmute", impl_->device);
     if (!location.exists || !S_ISDIR(location.status.st_mode)) throw FileError(5, "invalid prefix metadata");
     auto dir = checked(drive, location.name.c_str(), location.status, O_DIRECTORY);
+    return dir.release();
+}
+
+void Files::update_state(std::string_view name, std::size_t limit,
+                         const std::function<bool(std::vector<std::byte>&)>& edit) {
+    if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != name.npos)
+        throw std::invalid_argument("invalid prefix state name");
+    Descriptor dir(state_directory());
     Descriptor lock(openat(dir.get(), "lock", safe_open | O_CREAT | O_RDWR, 0600));
     if (lock.get() < 0) fail("open prefix lock");
     auto st = details(lock.get());

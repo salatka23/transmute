@@ -26,6 +26,7 @@ add_library(win64_vm src/win64/runtime/vm.cpp)
 target_link_libraries(win64_vm PUBLIC win64_engine)
 target_compile_options(win64_vm PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
+    src/win64/host/darwin/sections.cpp
     src/win64/runtime/file_api.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp src/win64/runtime/registry.cpp)
 target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)

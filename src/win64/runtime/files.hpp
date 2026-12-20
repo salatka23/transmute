@@ -92,6 +92,9 @@ public:
     void set_current_directory(std::u16string_view path);
 
 private:
+    friend class FileSection;
+    int state_directory() const;
+    int section_descriptor(const File& file, bool writable, std::uint64_t& size) const;
     friend class Registry;
     friend class LibraryPaths;
     // Pin the application directory, including inherited child image checks.

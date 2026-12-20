@@ -145,3 +145,11 @@ add_test(NAME win64_corpus_function_tables
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_function_tables.exe" "${corpus_local}/function_tables.txt" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_function_tables PROPERTIES TIMEOUT 20)
+
+win64_fixture(fx_sections SOURCE "${corpus_local}/sections.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+add_test(NAME win64_corpus_sections
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/sections.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_sections.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_sections PROPERTIES TIMEOUT 65)

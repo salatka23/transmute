@@ -461,6 +461,8 @@ struct VirtualMemory::Impl {
             // allocations must never be treated as one reservation.
             const auto first = memory.region(begin);
             if (!first.allocation_base) throw Failure{invalid_address};
+            if (first.origin == MappingOrigin::MappedView && (rights & ~(first.allocation_rights | Guard)))
+                throw Failure{5}; // A view cannot acquire rights not granted at map time.
             for (auto end = first.end; end < stop;) {
                 const auto next = memory.region(end);
                 if (first.allocation_base != next.allocation_base) throw Failure{invalid_address};
@@ -498,6 +500,9 @@ struct VirtualMemory::Impl {
                     info.state = reserve;
                     info.protection = 0;
                 }
+            } else if (region.origin == MappingOrigin::MappedView) {
+                info.type = 0x40000; // MEM_MAPPED
+                info.allocation_protection = protection(region.allocation_rights);
             } else if (const auto image = images.find(allocation); image != images.end()) {
                 info.type = image_region;
                 info.allocation_protection = 0x80; // PAGE_EXECUTE_WRITECOPY

@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/nt_file.hpp"
+#include "win64/runtime/sections.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,7 +36,8 @@ constexpr std::string_view plain[]{
     "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
     "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
-    "MapViewOfFile", "UnmapViewOfFile", "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
+    "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile", "FlushViewOfFile",
+    "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
     "FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToDosDateTime", "DosDateTimeToFileTime",
     "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime", "GetTimeZoneInformation",
     "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime", "GetSystemTime", "GetLocalTime"
@@ -259,17 +261,30 @@ struct Search {
     bool stream{};
 };
 
-struct Section {
-    FilePtr file;
-    Va size;
+struct SectionHandle {
+    FileSection::Ptr section;
+    unsigned rights;
 };
-using SectionPtr = std::shared_ptr<Section>;
-using Handle = std::variant<OpenFile, Search, SectionPtr>;
+using Handle = std::variant<OpenFile, Search, SectionHandle>;
 
-struct View {
-    SectionPtr section;
-    std::size_t length;
-};
+unsigned section_rights(unsigned protection) {
+    switch (protection) {
+    case 2: case 8: return Read; // PAGE_READONLY and PAGE_WRITECOPY
+    case 4: return Read | Write;
+    case 0x20: case 0x80: return Read | Execute;
+    case 0x40: return Read | Write | Execute;
+    default: throw FileError(87,"invalid section protection");
+    }
+}
+
+unsigned view_rights(unsigned flags) {
+    const auto execute = (flags & 0x20) ? Execute : None;
+    switch (flags & ~0x20u) {
+    case 1: case 4: return Read | execute; // copy-on-write requires read access
+    case 2: case 6: case 0xf001f: return Read | Write | execute;
+    default: throw FileError(87,"invalid view access");
+    }
+}
 
 } // namespace
 
@@ -278,8 +293,8 @@ struct FileApi::Impl {
     std::mutex mutex;
     CompletionPorts ports;
     std::map<Va, Handle> handles;
-    std::map<std::u16string, std::weak_ptr<Section>> named;
-    std::map<Va, View> views;
+    std::map<std::u16string, std::weak_ptr<FileSection>> named;
+    std::map<Va, std::shared_ptr<MemoryView>> views;
     Va next_handle{first_handle}, next_view{view_base};
     bool ansi{true}; // both virtual code pages use UTF-8
 
@@ -300,73 +315,99 @@ struct FileApi::Impl {
         return std::get<T>(it->second);
     }
 
+    Va section_handle(bool create, Request r) {
+        const auto key_arg = create ? 5u : 2u;
+        auto key = r.arg(key_arg) ? r.path(key_arg) : std::u16string{};
+        if ((!create && key.empty()) || key.size() >= 260) throw FileError(87, "invalid mapping name");
+        if (key.starts_with(u"Local\\")) key.erase(0,6);
+        const auto name_start = key.starts_with(u"Global\\") ? 7u : 0u;
+        if (key.find(u'\\',name_start) != key.npos || (r.arg(key_arg) && key.size() == name_start))
+            throw FileError(123,"invalid mapping namespace");
+        if (create && r.arg(1)) {
+            const auto attributes = r.arg(1);
+            if (r.call.memory.read<Dword>(attributes) < 24) throw FileError(87,"security attributes");
+            if (r.call.memory.read<Va>(attributes+8)) throw FileError(50,"custom mapping ACL");
+        }
+        auto requested = create ? (Va{r.dword(3)} << 32) | r.dword(4) : 0;
+        const auto protection = create ? r.dword(2) & ~0x08000000u : 0; // SEC_COMMIT
+        if (create) (void)section_rights(protection);
+        FileSection::Ptr object;
+        if (!key.empty()) {
+            auto found = named.find(key);
+            if (found != named.end()) {
+                object = found->second.lock();
+                if (!object) named.erase(found);
+            }
+        }
+        bool existing = bool(object);
+        if (!object) {
+            if (create && r.arg(0) != UINT64_MAX)
+                object = FileSection::disk(files,get<OpenFile>(r.arg(0)).file,requested,protection);
+            else object = FileSection::pagefile(files,key,requested,protection,create,existing);
+            if (!key.empty()) named[key] = object;
+        }
+        const auto available = section_rights(object->protection());
+        const auto access = create ? available : view_rights(r.dword(0));
+        if (access & ~available) throw FileError(5,"mapping access denied");
+        if (create) r.call.error(existing ? 183 : 0);
+        return add(SectionHandle{std::move(object),access});
+    }
+
     Va section(std::string_view op, Request r) {
         auto& m = r.call.memory;
         if (op == "UnmapViewOfFile") {
             auto it = views.find(r.arg(0));
             if (it == views.end()) throw FileError(487, "unknown file view");
-            m.unmap(it->first, it->second.length);
+            m.unmap(it->first, it->second->bytes().size());
             views.erase(it);
             return 1;
         }
-        if (op == "CreateFileMapping" || op == "OpenFileMapping") {
-            const bool create = op == "CreateFileMapping";
-            const unsigned name_arg = create ? 5 : 2;
-            auto key = r.arg(name_arg) ? r.path(name_arg) : std::u16string{};
-            if (!create && r.dword(0) != 4) throw FileError(5, "read-only mapping");
-            if (!key.empty()) {
-                auto found = named.find(key);
-                if (found != named.end()) {
-                    if (auto existing = found->second.lock()) {
-                        if (create) r.call.error(183);
-                        return add(existing);
-                    }
-                    named.erase(found);
-                }
-            }
-            if (!create) throw FileError(2, "named section missing");
-            if ((r.dword(2) & ~0x08000000u) != 2 || r.arg(0) == UINT64_MAX)
-                throw FileError(50, "only read-only disk sections are implemented");
-            auto file = get<OpenFile>(r.arg(0)).file;
-            char probe{};
-            file->read_at(&probe, 0, 0); // validate FILE_READ_DATA even before the first view
-            const auto available = file->size();
-            const auto requested = (Va{r.dword(3)} << 32) | r.dword(4);
-            if (!available) throw FileError(1006, "empty file");
-            if (requested > available) throw FileError(5, "section larger than file");
-            auto object = std::make_shared<Section>(Section{file, requested ? requested : available});
-            if (!key.empty()) named[key] = object;
-            r.call.error(0);
-            return add(object);
+        if (op == "FlushViewOfFile") {
+            auto it = views.upper_bound(r.arg(0));
+            if (it == views.begin()) throw FileError(487,"unknown flush address");
+            --it;
+            const auto offset = r.arg(0)-it->first;
+            if (offset >= it->second->bytes().size()) throw FileError(487,"unknown flush address");
+            it->second->flush(offset,r.arg(1));
+            return 1;
         }
-        auto object = get<SectionPtr>(r.arg(0));
-        if (r.dword(1) != 4) throw FileError(5, "read-only mapping");
+        if (op.ends_with("FileMapping")) return section_handle(op == "CreateFileMapping",r);
+        const auto& handle = get<SectionHandle>(r.arg(0));
+        auto& object = *handle.section;
+        const auto access = view_rights(r.dword(1));
+        if (access & ~handle.rights) throw FileError(5,"view access denied");
         const auto offset = (Va{r.dword(2)} << 32) | r.dword(3);
-        if (offset & 65535) throw FileError(1132, "unaligned view offset");
-        if (offset >= object->size || r.arg(4) > object->size - offset) throw FileError(87, "invalid view range");
-        const auto bytes = r.arg(4) ? r.arg(4) : object->size - offset;
-        // A view is a read-only guest snapshot. Handle lifetime is separate
-        // from the view. Coherent writable mappings need a shared VM backing.
-        if (bytes > view_limit - next_view) throw FileError(8, "file mapping address space exhausted");
+        if (offset & 65535) throw FileError(1132,"unaligned view offset");
+        if (offset >= object.size() || r.arg(4) > object.size()-offset) throw FileError(87,"invalid view range");
+        const auto bytes = r.arg(4) ? r.arg(4) : object.size()-offset;
         const auto length = (bytes + page_size - 1) & ~(page_size - 1);
-        const auto base = next_view;
-        next_view += (length + 65535) & ~Va{65535};
-        m.map(base, length, Read | Write);
-        try {
-            std::array<std::byte, 65536> chunk;
-            for (Va pos = 0; pos < bytes;) {
-                const auto n = std::min<std::size_t>(bytes - pos, chunk.size());
-                if (object->file->read_at(chunk.data(), n, offset + pos) != n)
-                    throw FileError(38, "mapping source truncated");
-                m.write(base + pos, chunk.data(), n);
-                pos += n;
-            }
-            m.protect(base, length, Read);
-            views.emplace(base, View{object, length});
-        } catch (...) {
-            m.unmap(base, length);
-            throw;
+        auto base = op == "MapViewOfFileEx" ? r.arg(5) : 0;
+        if (base) {
+            if (base & 65535) throw FileError(1132,"unaligned view address");
+            if (base >= service_base || length > service_base-base) throw FileError(487,"invalid view address");
+            const auto gap = m.region(base);
+            if (gap.allocation_base || gap.end-base < length) throw FileError(487,"view address conflict");
+        } else {
+            auto find = [&](Va start, Va end) -> Va {
+                while (start < end && length <= end-start) {
+                    const auto gap = m.region(start);
+                    if (!gap.allocation_base && gap.end-start >= length) return start;
+                    start = (gap.end + 65535) & ~Va{65535};
+                }
+                return 0;
+            };
+            base = find(next_view,view_limit);
+            if (!base) base = find(view_base,view_limit);
+            if (!base) throw FileError(8,"file mapping address space exhausted");
+            next_view = (base + length + 65535) & ~Va{65535};
         }
+        const bool copy = (r.dword(1) & ~0x20u) == 1;
+        const auto rights = access | (copy ? Write : None);
+        auto view = object.view(offset,bytes,rights,copy);
+        try { m.map_view(base,rights,view); }
+        catch (const MemoryFault&) { throw FileError(487,"view address conflict"); }
+        try { views.emplace(base,std::move(view)); }
+        catch (...) { m.unmap(base,length); throw; }
         return base;
     }
 
@@ -533,7 +574,8 @@ struct FileApi::Impl {
             return nt_file_call(files, file, op, r.call);
         }
         if (op.starts_with("Find")) return search(op, r);
-        if (op.ends_with("FileMapping") || op.ends_with("ViewOfFile")) return section(op, r);
+        if (op.ends_with("FileMapping") || op.ends_with("ViewOfFile") || op == "MapViewOfFileEx")
+            return section(op, r);
         if (op.ends_with("CurrentDirectory") || op.starts_with("GetLogicalDrive") ||
             op.starts_with("GetDiskFreeSpace") || op == "GetDriveType" || op == "GetFullPathName" ||
             op == "GetTempPath") return disk(op, r);

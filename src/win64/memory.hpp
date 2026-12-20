@@ -18,7 +18,7 @@ enum Access : unsigned { None = 0, Read = 1, Write = 2, Execute = 4, Guard = 8 }
 
 // Allocation provenance survives protection changes, decommit and splits.
 // It does not grant any access rights.
-enum class MappingOrigin { Internal, GuestAllocation };
+enum class MappingOrigin { Internal, GuestAllocation, MappedView };
 enum class DiscardMode { RequireReadWrite, PreserveRights, Decommit };
 
 struct CodePage {
@@ -29,6 +29,19 @@ struct CodePage {
 struct MemoryRegion {
     Va base, end, allocation_base;
     unsigned rights;
+    MappingOrigin origin{};
+    unsigned allocation_rights{};
+};
+
+// A native backing retained by a guest mapping. The guest sees only its own
+// virtual address and page permissions. Aliases share a revision counter.
+class MemoryView {
+public:
+    virtual ~MemoryView() = default;
+    virtual std::span<std::byte> bytes() const noexcept = 0;
+    virtual Va revision() const noexcept = 0;
+    virtual void changed() noexcept = 0;
+    virtual void flush(std::size_t offset, std::size_t length) = 0;
 };
 
 struct MemoryFault : std::runtime_error {
@@ -49,6 +62,7 @@ public:
 
     // Page-aligned, nonempty mappings. Protect returns the first page's old rights.
     void map(Va base, std::size_t size, unsigned rights, MappingOrigin origin = MappingOrigin::Internal);
+    void map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view);
     void unmap(Va base, std::size_t size);
     unsigned protect(Va base, std::size_t size, unsigned rights);
     // Replace private guest pages without changing provenance or reservation.

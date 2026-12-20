@@ -57,7 +57,7 @@ class Engine::Translator {
         Block block;
         const auto page = memory.code_page(pc);
         block.generation = page.generation;
-        block.guest_allocation = page.origin == MappingOrigin::GuestAllocation;
+        block.guest_allocation = page.origin != MappingOrigin::Internal;
         const auto limit = (pc & ~(page_size - 1)) + page_size;
         if (limit - pc < 15) block.last_generation = memory.generation(limit);
         std::array<std::uint8_t,64*15> source;

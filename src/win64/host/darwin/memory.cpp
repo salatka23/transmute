@@ -48,16 +48,25 @@ struct Backing {
     MappingOrigin origin;
     std::unique_ptr<Page, decltype(&std::free)> pages;
     std::byte* bytes;
+    std::shared_ptr<MemoryView> view;
+    Va revision{}, revision_epoch{};
 
-    Backing(Va base, std::size_t size, Page initial, MappingOrigin origin)
+    Backing(Va base, std::size_t size, Page initial, MappingOrigin origin,
+            std::shared_ptr<MemoryView> external = {})
         : base(base), size(size), initial(initial), origin(origin),
-          pages(static_cast<Page*>(std::calloc(size / page_size, sizeof(Page))), &std::free) {
+          pages(static_cast<Page*>(std::calloc(size / page_size, sizeof(Page))), &std::free),
+          view(std::move(external)) {
         if (!pages) throw std::bad_alloc();
+        if (view) {
+            bytes = view->bytes().data();
+            revision = view->revision();
+            return;
+        }
         void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "guest mmap");
         bytes = static_cast<std::byte*>(p);
     }
-    ~Backing() { munmap(bytes, size); }
+    ~Backing() { if (!view) munmap(bytes, size); }
 
     Page& page(Va address) {
         // Leave large reservations demand-zero until their first use.
@@ -106,7 +115,10 @@ struct Memory::Impl {
             }
             if ((page.rights & access) != access) throw MemoryFault(address, access);
             const auto length = std::min(end - address, page_size - (address & page_mask));
-            action(page, store->bytes + (address - store->base), length);
+            auto* data = store->bytes + (address - store->base);
+            if constexpr (std::is_invocable_v<F, Page&, std::byte*, std::size_t, Backing&>)
+                action(page, data, length, *store);
+            else action(page, data, length);
             address += length;
         }
     }
@@ -133,10 +145,11 @@ struct Memory::Impl {
 
     void store(Va address, const void* src, std::size_t size) {
         auto* in = static_cast<const std::byte*>(src);
-        transfer(address, size, Write, [&](Page& page, std::byte* bytes, std::size_t n) {
+        transfer(address, size, Write, [&](Page& page, std::byte* bytes, std::size_t n, Backing& store) {
             std::memcpy(bytes, in, n);
             in += n;
             page.generation = ++epoch;
+            if (store.view) store.view->changed();
         });
     }
 };
@@ -146,6 +159,7 @@ Memory::~Memory() = default;
 
 void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origin) {
     require_range(base, size, rights);
+    if (origin == MappingOrigin::MappedView) throw std::invalid_argument("missing view backing");
     std::lock_guard lock(impl_->mutex);
     auto& segments = impl_->segments;
     auto next = segments.lower_bound(base);
@@ -153,6 +167,21 @@ void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origi
         (next != segments.begin() && std::prev(next)->second.end > base))
         throw std::runtime_error("overlapping guest memory mappings");
     auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights}, origin);
+    segments.emplace_hint(next, base, Segment{base + size, std::move(backing)});
+}
+
+void Memory::map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view) {
+    if (!view || !view->bytes().data()) throw std::invalid_argument("invalid view backing");
+    const auto size = view->bytes().size();
+    require_range(base, size, rights);
+    std::lock_guard lock(impl_->mutex);
+    auto& segments = impl_->segments;
+    auto next = segments.lower_bound(base);
+    if ((next != segments.end() && next->first < base + size) ||
+        (next != segments.begin() && std::prev(next)->second.end > base))
+        throw MemoryFault(base, None);
+    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights},
+                                             MappingOrigin::MappedView, std::move(view));
     segments.emplace_hint(next, base, Segment{base + size, std::move(backing)});
 }
 
@@ -184,7 +213,9 @@ void Memory::unmap(Va base, std::size_t size) {
 unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
     require_range(base, size, rights);
     std::lock_guard lock(impl_->mutex);
-    impl_->validate(base, size, None);
+    impl_->visit(base, size, None, [&](Page&, std::byte*, std::size_t, Backing& store) {
+        if (store.view && (rights & ~(store.initial.rights | Guard))) throw MemoryFault(base, None);
+    });
     const auto previous = impl_->find(base)->page(base).rights;
     impl_->visit(base, size, None, [&](Page& page, std::byte*, std::size_t) {
         page = {++impl_->epoch, rights};
@@ -257,7 +288,7 @@ MemoryRegion Memory::region(Va address) const {
     const auto rights = rights_at(lo);
     while (lo > start && rights_at(lo - page_size) == rights) lo -= page_size;
     while (hi < segment.end && rights_at(hi) == rights) hi += page_size;
-    return {lo, hi, store.base, rights};
+    return {lo, hi, store.base, rights, store.origin, store.initial.rights};
 }
 
 void Memory::read(Va address, void* dst, std::size_t size) const {
@@ -368,7 +399,19 @@ void Memory::flush_line(Va address) {
 CodePage Memory::code_page(Va address) const {
     std::lock_guard lock(impl_->mutex);
     auto* store = impl_->find(address);
-    return store ? CodePage{store->page(address).generation,store->origin} : CodePage{};
+    if (!store) return {};
+    auto tag = store->page(address).generation;
+    if (store->view) {
+        // Any shared write can affect code visible through another view,
+        // including views in another process. Retire this view's old tags.
+        const auto revision = store->view->revision();
+        if (store->revision != revision) {
+            store->revision = revision;
+            store->revision_epoch = ++impl_->epoch;
+        }
+        tag = std::max(tag, store->revision_epoch);
+    }
+    return {tag,store->origin};
 }
 
 Memory::ReadWindow Memory::try_read_window(Va base, std::size_t size) const {
@@ -377,7 +420,7 @@ Memory::ReadWindow Memory::try_read_window(Va base, std::size_t size) const {
     if (!size || size > page_size - (base & page_mask)) return {};
     std::unique_lock lock(impl_->mutex);
     auto* store = impl_->find(base);
-    if (!store || (store->page(base).rights & (Guard|Read)) != Read) return {};
+    if (!store || store->view || (store->page(base).rights & (Guard|Read)) != Read) return {};
     return {std::move(lock),{store->bytes + (base - store->base),size}};
 }
 
@@ -385,9 +428,9 @@ Memory::CallSlot Memory::try_call_slot(Va address, Va code, Va generation) {
     if (sizeof(Va) > page_size - (address & page_mask)) return {};
     std::unique_lock lock(impl_->mutex);
     auto* program = impl_->find(code);
-    if (!program || program->page(code).generation != generation) return {};
+    if (!program || program->view || program->page(code).generation != generation) return {};
     auto* store = impl_->find(address);
-    if (!store || store->page(address).rights != (Read|Write)) return {};
+    if (!store || store->view || store->page(address).rights != (Read|Write)) return {};
     store->page(address).generation = ++impl_->epoch;
     return {std::move(lock),store->bytes+(address-store->base)};
 }
