@@ -10,9 +10,7 @@ namespace {
 Va load(Frame* f, Va address, unsigned bytes) noexcept {
     Va result{};
     try {
-        if (bytes & load_for_update)
-            f->memory->read_for_update(address,&result,bytes & ~load_for_update);
-        else f->memory->read(address, &result, bytes);
+        f->read(address,&result,bytes & ~load_for_update,bytes & load_for_update);
     } catch (...) {
         *f->error = std::current_exception();
         f->failed = 1;
@@ -22,7 +20,7 @@ Va load(Frame* f, Va address, unsigned bytes) noexcept {
 
 void store(Frame* f, Va address, Va value, unsigned bytes) noexcept {
     try {
-        f->memory->write(address, &value, bytes);
+        f->write(address,&value,bytes);
     } catch (...) {
         *f->error = std::current_exception();
         f->failed = 1;

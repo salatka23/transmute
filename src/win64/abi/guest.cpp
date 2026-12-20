@@ -122,7 +122,7 @@ void GuestThread::run_until_return() {
                 // including a POPF that changes it. Only a successful
                 // retirement (one iteration for REP) delivers #DB.
                 const bool stepping = cpu.rflags & trap_flag;
-                engine.step(cpu, stepping ? 1 : instruction_limit - count);
+                engine.step(cpu, stepping ? 1 : instruction_limit - count,service_base);
                 if (stepping) {
                     cpu.rflags &= ~trap_flag;
                     throw CpuFault(0x80000004,cpu.rip,"x64 #DB single step");

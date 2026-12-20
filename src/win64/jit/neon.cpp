@@ -898,17 +898,17 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
             const auto width = access & wide_mask ? 8u : access & byte_mask ? 1u : 4u;
             if (n/width < 32 && (mask >> (n/width))) throw std::logic_error("invalid vector memory mask");
             if (access & store_access)
-                return frame->memory->write_masked(address,frame->vector_scratch,width,mask);
+                return frame->ordinary().write_masked(address,frame->vector_scratch,width,mask);
             std::memset(frame->vector_scratch,0,n);
             for (auto selected = mask; selected; selected &= selected-1) {
                 const auto offset = std::countr_zero(selected)*width;
                 if (offset > UINT64_MAX - address) throw MemoryFault(address,Read);
-                frame->memory->read(address+offset,frame->vector_scratch+offset,width);
+                frame->read(address+offset,frame->vector_scratch+offset,width);
             }
             return;
         }
-        if (access & store_access) frame->memory->write(address, frame->vector_scratch, n);
-        else frame->memory->read(address, frame->vector_scratch, n);
+        if (access & store_access) frame->write(address, frame->vector_scratch, n);
+        else frame->read(address, frame->vector_scratch, n);
         if (access & load_mxcsr) {
             U value;
             std::memcpy(&value,frame->vector_scratch,sizeof(value));

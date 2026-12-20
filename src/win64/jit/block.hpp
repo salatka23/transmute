@@ -30,7 +30,7 @@ using ConditionFn = bool (*)(Va, std::uint8_t);
 // Generated blocks are position independent. Helper addresses are provided
 // by the runner, never embedded in or loaded from the guest address space.
 struct Frame {
-    Memory* memory;
+    Memory* address_space;
     std::exception_ptr* error;
     Va (*load)(Frame*, Va, unsigned);
     void (*store)(Frame*, Va, Va, unsigned);
@@ -51,6 +51,23 @@ struct Frame {
     decltype(&compare_pair) compare_exchange{compare_pair};
     std::byte* call_slot{};
     decltype(&probe_stack) check_stack{probe_stack};
+    Memory::Batch* batch{};
+
+    // Only the two operand operations below can retain a lock. All
+    // other helpers must go through ordinary() to allow VM reentry.
+    Memory& ordinary() {
+        if (batch) batch->release();
+        return *address_space;
+    }
+    void read(Va address,void* data,std::size_t bytes,bool update=false) {
+        if (batch) batch->read(address,data,bytes,update);
+        else if (update) address_space->read_for_update(address,data,bytes);
+        else address_space->read(address,data,bytes);
+    }
+    void write(Va address,const void* data,std::size_t bytes) {
+        if (batch) batch->write(address,data,bytes);
+        else address_space->write(address,data,bytes);
+    }
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);

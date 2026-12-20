@@ -414,6 +414,23 @@ MemoryRegion Memory::region(Va address) const {
     return {lo, hi, store.base, rights, store.origin, store.initial.rights};
 }
 
+Memory::Batch::Batch(Memory& memory)
+    : memory_(memory), lock_(memory.impl_->mutex,std::defer_lock) {}
+
+void Memory::Batch::read(Va address, void* dst, std::size_t size, bool update) {
+    if (!lock_) lock_.lock();
+    auto& vm = *memory_.impl_;
+    if (vm.scalar<false>(address,dst,nullptr,size,update ? Read|Write : Read)) return;
+    if (update) vm.validate(address,size,Write);
+    vm.load(address,dst,size,Read);
+}
+
+void Memory::Batch::write(Va address, const void* src, std::size_t size) {
+    if (!lock_) lock_.lock();
+    auto& vm = *memory_.impl_;
+    if (!vm.scalar<true>(address,nullptr,src,size,Write)) vm.store(address,src,size);
+}
+
 void Memory::read(Va address, void* dst, std::size_t size) const {
     std::lock_guard lock(impl_->mutex);
     if (!impl_->scalar<false>(address,dst,nullptr,size,Read))

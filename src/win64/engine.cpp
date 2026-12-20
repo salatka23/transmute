@@ -153,7 +153,7 @@ public:
 
     void attach(jit::CodeCache& store) { persistent=&store; }
 
-    bool run(Cpu& cpu, Va remaining) {
+    bool run(Cpu& cpu, Va remaining, Va service_limit) {
         const auto pc = cpu.rip;
         auto& link = links[(pc ^ (pc >> 9)) % links.size()];
         auto* target = link.pc == pc ? link.target : nullptr;
@@ -171,7 +171,7 @@ public:
             } else if (target->length <= remaining &&
                        (!target->budget_prefix || target->length == remaining)) {
                 ++counters.cache_hits;
-                return execute(cpu,remaining,*target);
+                return dispatch(cpu,remaining,*target,service_limit);
             }
         }
         Block block;
@@ -199,11 +199,35 @@ public:
                                                     : cache.insert_or_assign(pc,block);
             link = {pc,&cached.first->second};
         }
-        return execute(cpu,remaining,block);
+        return dispatch(cpu,remaining,block,service_limit);
     }
 
 private:
-    bool execute(Cpu& cpu,Va remaining,const Block& block) {
+    bool dispatch(Cpu& cpu,Va remaining,const Block& first,Va service_limit) {
+        // No cache insertion or arena retirement is possible here. Stop
+        // before any callback, service, trap flag, generation change, or
+        // block that would require decoding a shorter budget prefix.
+        Memory::Batch access(memory);
+        frame.batch=&access;
+        struct Reset {
+            jit::Frame& frame;
+            ~Reset() { frame.batch=nullptr; }
+        } reset{frame};
+        auto used = execute(cpu,remaining,first);
+        const auto limit = std::min<Va>(remaining,256);
+        for (unsigned hop=1;hop<32 && used<limit && cpu.rip<service_limit && !(cpu.rflags&0x100);++hop) {
+            const auto pc=cpu.rip;
+            const auto& link=links[(pc ^ (pc >> 9)) % links.size()];
+            const auto* next=link.target;
+            if (link.pc!=pc || !next || !next->revision || next->fast_offset || next->budget_prefix ||
+                next->length>limit-used || next->revision!=revision.load(std::memory_order_acquire)) break;
+            ++counters.cache_hits;
+            used += execute(cpu,limit-used,*next);
+        }
+        return true;
+    }
+
+    Va execute(Cpu& cpu,Va remaining,const Block& block) {
         // Region polling also bounds time to observe code invalidation by
         // another thread. Never round a partial instruction budget up.
         frame.failed = 0;
@@ -251,7 +275,7 @@ private:
         if (block.guest_allocation) counters.guest_jit_instructions += executed;
         if (failure) std::rethrow_exception(std::exchange(failure,{}));
         if (!executed || executed > remaining) throw std::logic_error("invalid JIT progress");
-        return true;
+        return executed;
     }
 };
 
@@ -265,9 +289,9 @@ void Engine::attach(jit::CodeCache& cache) {
     jit_->attach(cache);
 }
 
-void Engine::step(Cpu& cpu, Va remaining) try {
+void Engine::step(Cpu& cpu, Va remaining, Va service_limit) try {
     if (!remaining) throw std::runtime_error("guest instruction limit reached");
-    if (jit_ && jit_->run(cpu, remaining)) return;
+    if (jit_ && jit_->run(cpu, remaining,service_limit)) return;
     auto d = decode(memory_, cpu.rip);
     interpret(cpu, memory_, d);
     ++counters_.interpreted;

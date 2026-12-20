@@ -9,7 +9,7 @@ namespace transmute::win64::jit {
 
 void probe_stack(Frame* frame, Va address) noexcept {
     try {
-        frame->memory->check_write(address,1);
+        frame->ordinary().check_write(address,1);
     } catch (...) {
         *frame->error = std::current_exception();
         frame->failed = 1;
@@ -18,7 +18,7 @@ void probe_stack(Frame* frame, Va address) noexcept {
 
 void flush_line(Frame* frame, Va address) noexcept {
     try {
-        frame->memory->flush_line(address);
+        frame->ordinary().flush_line(address);
     } catch (...) {
         *frame->error = std::current_exception();
         frame->failed = 1;
@@ -30,7 +30,7 @@ Memory::Pair compare_pair(Frame* frame, Va address, unsigned bytes, Va low, Va h
     try {
         if (bytes == 16 && (address & 15))
             throw CpuFault(0xc0000005,rip,"x64 misaligned CMPXCHG16B");
-        return frame->memory->compare_exchange_pair(address,bytes,{low,high},{new_low,new_high});
+        return frame->ordinary().compare_exchange_pair(address,bytes,{low,high},{new_low,new_high});
     } catch (...) {
         *frame->error = std::current_exception();
         frame->failed = 1;
@@ -502,7 +502,7 @@ Va atomic_update(Frame* f, Va at, unsigned tag, Va value, Va accumulator, Va car
     const auto op = static_cast<Op>(tag >> 8);
     const auto bits = tag & 255;
     try {
-        return f->memory->atomic_update(at, bits / 8, [&](Va old) -> Va {
+        return f->ordinary().atomic_update(at, bits / 8, [&](Va old) -> Va {
             switch (op) {
             case Op::Xchg: return value;
             case Op::Cmpxchg: return old == accumulator ? value : old;

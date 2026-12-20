@@ -35,7 +35,9 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     void attach(jit::CodeCache& cache);
-    void step(Cpu& cpu, std::uint64_t remaining);
+    // A nonzero limit permits following cached direct edges strictly
+    // below the first service token. Single-block callers keep the default.
+    void step(Cpu& cpu, std::uint64_t remaining, Va service_limit = 0);
     const Counters& counters() const { return counters_; }
 
 private:

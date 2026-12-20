@@ -16,7 +16,7 @@ namespace {
 template<std::size_t Index>
 void x87_entry(Frame* frame, Cpu* cpu, Va at, unsigned controls) noexcept {
     try {
-        x87::primitives[Index](*cpu,*frame->memory,at,controls);
+        x87::primitives[Index](*cpu,frame->ordinary(),at,controls);
     } catch (...) {
         *frame->error = std::current_exception();
         frame->failed = 1;

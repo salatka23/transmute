@@ -147,6 +147,19 @@ public:
     std::uint64_t generation(Va address) const { return code_page(address).generation; }
     void flush(Va address, std::size_t size);
 
+    // A translated run may retain the VM lock for a bounded sequence of
+    // ordinary operands. The first access acquires it lazily. Drop it before
+    // calling any other Memory API, invoking services or raising guest faults.
+    class Batch {
+        Memory& memory_;
+        std::unique_lock<std::mutex> lock_;
+    public:
+        explicit Batch(Memory& memory);
+        void release() { if (lock_) lock_.unlock(); }
+        void read(Va address, void* dst, std::size_t size, bool update);
+        void write(Va address, const void* src, std::size_t size);
+    };
+
     // Non-faulting probe for a statically bounded read-only JIT region.
     // The guard keeps mapping, protection and bytes stable. Hold it only
     // across a bounded run of pure operations that cannot reenter Memory.

@@ -779,8 +779,8 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
         const auto address = bits<Va>(f->vector_scratch);
         const auto bytes = tag & ymm ? 16 : 8;
         try {
-            if (trap) f->memory->check_write(address,bytes);
-            else f->memory->write(address,result,bytes);
+            if (trap) f->ordinary().check_write(address,bytes);
+            else f->write(address,result,bytes);
         } catch (...) {
             *f->error = std::current_exception();
             f->failed = 1;
