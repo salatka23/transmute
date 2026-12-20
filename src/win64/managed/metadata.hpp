@@ -1,0 +1,96 @@
+#pragma once
+
+#include "win64/managed/managed.hpp"
+
+#include <array>
+#include <map>
+
+namespace transmute::win64::managed::detail {
+
+using Byte = std::uint8_t;
+using Word = std::uint32_t;
+using Bytes = std::span<const Byte>;
+using Token = Word;
+
+struct Error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] void fail(std::string_view message);
+std::string hex(Va value, unsigned digits = 8);
+Bytes range(Bytes bytes, std::size_t offset, std::size_t size);
+
+struct Reader {
+    Bytes bytes;
+    std::size_t pos{};
+    Byte byte();
+    Word number(unsigned size);
+    Word compressed();
+};
+
+// ECMA-335 II.23.1.16 codes, including type tokens on class references.
+enum Element : Byte {
+    Void = 1, Boolean, Char, I1, U1, I2, U2, I4, U4, I8, U8, R4, R8, String,
+    Pointer, ByRef, ValueType, Class, Var, Array, GenericInst, TypedRef,
+    NativeInt = 0x18, NativeUInt, Object = 0x1c, Vector, MethodVar
+};
+struct Type {
+    Byte kind{}, element{};
+    Token token{};
+    bool operator==(const Type&) const = default;
+};
+struct Signature {
+    bool instance{};
+    Type result;
+    std::vector<Type> args;
+    bool operator==(const Signature&) const = default;
+};
+
+struct Method {
+    Token token{}, owner{};
+    std::string name, type;
+    Signature signature;
+    std::vector<Type> locals;
+    std::vector<Byte> code;
+    Word max_stack{};
+    std::string dll, symbol;
+};
+
+class Metadata {
+public:
+    Metadata(const Memory& memory, Va base, Word image_size, PeDirectory directory);
+    Token entry() const { return entry_; }
+    const Method& method(Token token);
+    std::u16string user_string(Token token) const;
+    std::string type_name(Token token) const;
+    Word cell(unsigned table, Word rid, unsigned column) const;
+    Word count(unsigned table) const;
+    std::string string(Word offset) const;
+    Bytes blob(Word offset) const;
+    Type type(Reader& in, unsigned depth = 0) const;
+    Token owner(Token member) const;
+
+private:
+    struct Table {
+        Word rows{}, offset{}, size{}, columns{};
+        std::array<Byte,10> offsets{};
+    };
+    const Memory& memory_;
+    Va base_;
+    Word size_;
+    Token entry_;
+    std::vector<Byte> data_;
+    Bytes tables_, strings_, blobs_, users_;
+    std::array<Table,45> layout_{};
+    std::map<Token,Method> methods_;
+    std::map<Token,Word> imports_;
+
+    std::vector<Byte> load(Word offset, Word length) const;
+    void streams();
+    void tables();
+    Signature signature(Word offset) const;
+    Method describe(Token token) const;
+    void body(Method& method, Word rva) const;
+};
+
+} // namespace transmute::win64::managed::detail

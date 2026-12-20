@@ -14,6 +14,10 @@ add_library(win64_pe src/fx/loader/pe.cpp src/win64/loader/pe.cpp src/win64/load
 target_link_libraries(win64_pe PUBLIC win64_host)
 target_compile_options(win64_pe PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(win64_managed src/win64/managed/metadata.cpp src/win64/managed/managed.cpp)
+target_link_libraries(win64_managed PUBLIC win64_pe)
+target_compile_options(win64_managed PRIVATE -Wall -Wextra -Wpedantic)
+
 add_library(win64_oracle src/win64/x64/decode.cpp src/win64/x64/interpret.cpp src/win64/x64/simd.cpp
     src/win64/x64/x87.cpp src/win64/x64/binary80.cpp)
 target_link_libraries(win64_oracle PUBLIC win64_host)
@@ -73,6 +77,7 @@ else()
     find_package(LibXml2 REQUIRED)
 endif()
 add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
+    src/win64/runtime/managed.cpp
     src/win64/runtime/system_exports.cpp src/win64/runtime/desktop_services.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
     src/win64/runtime/text.cpp src/win64/runtime/automation.cpp
@@ -93,7 +98,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2)
-target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_vm win64_files win64_seh win64_gui win64_graphics)
+target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(transmute-win64 src/win64/main.cpp)
 target_link_libraries(transmute-win64 PRIVATE win64_runtime)

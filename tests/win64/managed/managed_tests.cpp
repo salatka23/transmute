@@ -1,0 +1,142 @@
+#include "win64/managed/metadata.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <stdexcept>
+
+using namespace transmute::win64;
+
+namespace {
+
+using Word = std::uint32_t;
+using Byte = std::uint8_t;
+void check(bool good, const char* message) {
+    if (!good) throw std::runtime_error(message);
+}
+
+struct Fixture {
+    PeImage image;
+    Memory memory;
+    Va base;
+    PeDirectory cli;
+    std::string output;
+    unsigned native_calls{};
+    std::vector<Va> progress;
+    bool permit_native{};
+    managed::Host host{
+        [this](std::string_view bytes) { output += bytes; },
+        [this](std::string_view dll, std::string_view symbol, std::span<const Va> args) -> Va {
+            check(permit_native && dll == "bridge.dll" && symbol == "weighted" && args.size() == 6,
+                  "unexpected native target or signature");
+            for (unsigned i = 1; i < 6; ++i) check(args[i] == i,"Win64 P/Invoke argument order");
+            ++native_calls;
+            return 11*args[0]+61;
+        },
+        [this](Va n) {
+            check(progress.empty() || n >= progress.back(),"non-monotonic managed progress");
+            progress.push_back(n);
+        }
+    };
+    explicit Fixture(const char* path) : image(PeImage::load(path)), base(image.preferred_base()) {
+        image.map(memory,base);
+        const auto nt = memory.read<Word>(base+0x3c);
+        const auto dir = memory.read<PeDirectory>(base+nt+24+112+14*8);
+        cli = image.cli_directory();
+        check(dir.rva == cli.rva && dir.size == cli.size,"PE loader CLI directory");
+        check(cli.rva && cli.size == 72 && image.entry_rva() && image.imports().size() == 1 &&
+              image.imports()[0].dll == "mscoree.dll" && image.imports()[0].symbol == "_CorExeMain",
+              "PE32+ CLR descriptor and mscoree import");
+        memory.protect(base+cli.rva,page_size,Read | Write);
+    }
+    managed::Result run(std::string arg, Va limit = 100000) {
+        output.clear();
+        progress.clear();
+        std::vector<std::string> args;
+        if (!arg.empty()) args.push_back(std::move(arg));
+        return managed::execute(memory,base,image.size(),cli,args,limit,host);
+    }
+    void rejects(std::string_view reason, std::string arg = {}, Va budget = 100000) {
+        try {
+            run(std::move(arg),budget);
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()).find(reason) != std::string_view::npos) return;
+            std::fprintf(stderr,"expected %.*s, got %s\n",static_cast<int>(reason.size()),reason.data(),e.what());
+        }
+        throw std::runtime_error("managed invalid case accepted or misclassified");
+    }
+    template<class T>
+    void corrupt(Va at, T value, std::string_view reason) {
+        const auto before = memory.read<T>(at);
+        memory.write(at,value);
+        rejects(reason);
+        memory.write(at,before);
+    }
+};
+
+} // namespace
+
+int main(int argc, char** argv) try {
+    check(argc == 2,"expected owned managed.exe");
+    Fixture f(argv[1]);
+    const auto start = std::chrono::steady_clock::now();
+    const auto header = f.base + f.cli.rva;
+    const auto root = f.base + f.memory.read<Word>(header+8);
+    managed::detail::Metadata metadata(f.memory,f.base,f.image.size(),f.cli);
+    const auto entry = metadata.entry();
+    check(entry == 0x06000001 && metadata.count(6) == 4 && metadata.count(10) == 4 &&
+          metadata.method(entry).name == "Main" && metadata.method(entry).locals.size() == 4 &&
+          metadata.method(0x06000003).name == "Factorial","CLI table, fat/tiny header or heap");
+    const auto body = f.base + metadata.cell(6,1,0);
+    const auto il = body + 12;
+    f.corrupt(header,Word{71},"CLR header");
+    f.corrupt(header+8,Word{0xfffffff0},"RVA outside image");
+    f.corrupt(header+16,Word{3},"WoW64");
+    f.corrupt(header+20,Word{0x06000005},"entry point token");
+    f.corrupt(root,Word{0},"metadata signature");
+    f.corrupt(root+32,Word{0},"overlapping metadata streams");
+    f.corrupt(body+4,Word{0x7fffffff},"method body size");
+    f.corrupt(body+8,Word{0x110000ff},"method 0x06000001 IL_0000");
+    f.corrupt(body+2,std::uint16_t{0},"evaluation stack overflow");
+    f.corrupt(il,Byte{0xff},"method 0x06000001 IL_0000");
+    f.corrupt(il,Byte{0x26},"stack underflow");
+    f.corrupt(il+1,Word{0x70ffffff},"method 0x06000001 IL_0000");
+    f.corrupt(il+6,Word{0x0affffff},"method 0x0affffff IL_0000");
+    f.corrupt(il+14,Word{0xfffffff0},"branch target");
+    f.rejects("instruction limit","100",32);
+    f.rejects("instruction limit","100",1030);
+    check(!f.progress.empty() && f.progress.back() == 1024,"managed loop cancellation checkpoint");
+    f.rejects("array length","-1");
+    f.rejects("array length","2147483647");
+    f.rejects("integer format","12x");
+    check(!f.native_calls,"invalid input reached host callback");
+    f.permit_native = true;
+    Va instructions{}, methods{}, allocations{};
+    for (unsigned i = 0; i < 14; ++i) {
+        const auto n = i == 13 ? 6 : i;
+        const auto result = f.run(i == 13 ? "" : std::to_string(n));
+        // Independent formula for sum(1^2..n^2), six native arguments
+        // reduced algebraically, and a non-recursive factorial.
+        const auto squares = n*(n+1)*(2*n+1)/6;
+        const auto weighted = 11*n+61;
+        unsigned factorial = 1;
+        for (unsigned j = 2; j <= n; ++j) factorial *= j;
+        const auto expected = "Transmute λ "+std::to_string(squares)+"\r\n"+
+                               std::to_string(weighted)+"\r\n"+std::to_string(factorial)+"\r\n";
+        check(f.output == expected && result.exit_code == ((squares+weighted+factorial)&127) &&
+              result.native_calls == 1 && result.instructions && result.allocations &&
+              result.methods >= n+2,"managed known answer or counters");
+        check(f.progress.size() == 6 && f.progress.back() == result.instructions,
+              "managed host call/exit progress count");
+        instructions += result.instructions;
+        methods += result.methods;
+        allocations += result.allocations;
+    }
+    check(f.native_calls == 14,"native callback count");
+    std::printf("managed cases=14 rejected=19 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+                instructions,methods,f.native_calls,allocations,
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"managed: %s\n",e.what());
+    return 1;
+}

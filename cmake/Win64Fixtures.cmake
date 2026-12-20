@@ -44,6 +44,27 @@ function(win64_fixture name)
 endfunction()
 
 win64_fixture(compute)
+
+set(managed_tests "${PROJECT_SOURCE_DIR}/tests/win64/managed")
+set(managed_build "${PROJECT_SOURCE_DIR}/scripts/win64/managed/build.py")
+set(managed_dir "${guest_dir}/managed")
+set(managed_outputs "${managed_dir}/managed.exe" "${managed_dir}/managed-direct.exe" "${managed_dir}/bridge.dll")
+add_custom_command(OUTPUT ${managed_outputs}
+    COMMAND "${Python3_EXECUTABLE}" -B "${managed_build}" --clang "${WIN64_clang}"
+        --lld-link "${WIN64_lld_link}" --dlltool "${WIN64_llvm_dlltool}" --output "${managed_dir}"
+    DEPENDS "${managed_build}" "${managed_tests}/entry.s" "${managed_tests}/mscoree.def"
+        "${managed_tests}/bridge.c" "${managed_tests}/program.py"
+    VERBATIM)
+add_custom_target(win64_fixture_managed ALL DEPENDS ${managed_outputs})
+add_executable(win64_managed_tests "${managed_tests}/managed_tests.cpp")
+target_link_libraries(win64_managed_tests PRIVATE win64_managed)
+target_compile_options(win64_managed_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_dependencies(win64_managed_tests win64_fixture_managed)
+add_test(NAME win64_managed_tests COMMAND win64_managed_tests "${managed_dir}/managed.exe")
+add_test(NAME win64_m6_managed COMMAND "${Python3_EXECUTABLE}" -B "${managed_tests}/integration.py"
+    "$<TARGET_FILE:transmute-win64>" "${managed_dir}")
+set_tests_properties(win64_managed_tests win64_m6_managed PROPERTIES TIMEOUT 60)
+
 add_test(NAME win64_private_assembly
     COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/win64/runtime/assembly.py"
         "$<TARGET_FILE:transmute-win64>" "${WIN64_clang}" "${WIN64_lld_link}"
@@ -116,6 +137,8 @@ endfunction()
 win64_import_library(kernel32)
 set(api_header "${guest_source}/api.h")
 set(kernel_lib "${guest_dir}/kernel32.lib")
+win64_fixture(managed_redirect SOURCE "${managed_tests}/managed_redirect.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_fixture(math64 DLL ENTRY DllMain HEADERS "${api_header}" "${guest_source}/math64.def"
     LINK_FLAGS "/def:${guest_source}/math64.def" /base:0x140000000)
 win64_fixture(late64 DLL ENTRY DllMain HEADERS "${api_header}")

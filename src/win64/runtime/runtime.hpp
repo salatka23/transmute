@@ -57,6 +57,7 @@ struct Launch {
 struct ProcessStats {
     ChildReport children;
     Va workers{}, worker_services{}, worker_callbacks{}, cache_rejected{}, events{};
+    Va managed_instructions{}, managed_methods{}, managed_native_calls{}, managed_allocations{};
     Va dll_attaches{}, dll_detaches{}, relocations{}, tls_callbacks{}, exceptions{};
 };
 
@@ -138,7 +139,8 @@ private:
     std::vector<Va> order_;
     Va image_base_{}, next_base_ = 0x500000000, native_base_ = 0x700000000000;
     std::array<bool,512> static_tls_{};
-    bool collecting_{};
+    bool collecting_{}, managed_started_{};
+    Va run_managed(GuestThread& thread);
     static constexpr Va peb = 0x7ff00000;
     static constexpr Va parameters = peb + 0x1000;
     static constexpr Va process_strings = peb + 0x2000;

@@ -98,6 +98,10 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"jit_blocks\":" << c.jit_blocks << ",\"jit_instructions\":" << c.jit_instructions
               << ",\"guest_jit_blocks\":" << c.guest_jit_blocks
               << ",\"guest_jit_instructions\":" << c.guest_jit_instructions
+              << ",\"managed_instructions\":" << process.managed_instructions
+              << ",\"managed_methods\":" << process.managed_methods
+              << ",\"managed_native_calls\":" << process.managed_native_calls
+              << ",\"managed_allocations\":" << process.managed_allocations
               << ",\"interpreted\":" << c.interpreted << ",\"fallback\":" << c.fallback
               << ",\"translations\":" << c.translations << ",\"cache_hits\":" << c.cache_hits
               << ",\"translation_retries\":" << c.translation_retries

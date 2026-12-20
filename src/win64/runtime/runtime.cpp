@@ -186,7 +186,11 @@ std::uint32_t Runtime::run() try {
             stats_.cache_rejected = cache_->rejected();
             main_.engine.attach(*cache_);
         }
-        value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
+        // A CLI-only PE32+ may have no native bootstrap. Enter the same
+        // service through the ABI so nested P/Invoke sees a valid guest stack.
+        const auto entry = exe.image->entry_rva();
+        value = entry ? main_.call(base+entry,options_.entry_args,false)
+                      : main_.call(register_service("mscoree.dll","_CorExeMain"),{},false);
         if (main_.exited && !stopping_) {
             // An explicit thread exit does not terminate other threads.
             const auto code = main_.exit_code;
@@ -352,6 +356,11 @@ void Runtime::dispatch(GuestThread& t) {
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     if (service.unavailable)
         throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    if (service.library=="mscoree.dll" && name=="_CorExeMain") {
+        const auto result = run_managed(t);
+        if (!t.exited) t.complete(result);
+        return;
+    }
     Call call(t);
     if (name=="NtClose" || name=="ZwClose" || name=="CloseHandle") {
         const auto token=call.arg(0);

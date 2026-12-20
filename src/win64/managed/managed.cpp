@@ -1,0 +1,611 @@
+#include "win64/managed/metadata.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cmath>
+#include <deque>
+#include <iomanip>
+#include <locale>
+#include <sstream>
+
+namespace transmute::win64::managed {
+namespace {
+
+using namespace detail;
+
+// CIL stack values are explicitly tagged. Object references index the
+// invocation's managed heap. No CIL integer can become a native pointer.
+enum class Kind { Int, Long, Native, Float, Ref };
+struct Value {
+    Va bits{};
+    Kind kind{};
+    static Value i4(Word value) { return {value,Kind::Int}; }
+    static Value ref(Va id = 0) { return {id,Kind::Ref}; }
+    static Value fp(double n) { return {std::bit_cast<Va>(n),Kind::Float}; }
+    double real() const { return std::bit_cast<double>(bits); }
+    std::int64_t integer() const {
+        if (kind == Kind::Float || kind == Kind::Ref) fail("expected integer value");
+        if (kind == Kind::Int) return std::bit_cast<std::int32_t>(static_cast<Word>(bits));
+        return std::bit_cast<std::int64_t>(bits);
+    }
+    Value resized(Va result) const {
+        if (kind == Kind::Int) return i4(static_cast<Word>(result));
+        if (kind == Kind::Native || kind == Kind::Long) return {result,kind};
+        fail("expected numeric value");
+    }
+};
+
+Value initial(Type type) {
+    switch (type.kind) {
+    case String: case Object: case Class: case Vector: return Value::ref();
+    case I8: case U8: return {0,Kind::Long};
+    case NativeInt: case NativeUInt: return {0,Kind::Native};
+    case R4: case R8: return Value::fp(0);
+    default: return {};
+    }
+}
+
+Value convert(Value value, Byte kind) {
+    if (kind == R4 || kind == R8) {
+        const double n = value.kind == Kind::Float ? value.real() : static_cast<double>(value.integer());
+        return Value::fp(kind == R4 ? static_cast<float>(n) : n);
+    }
+    const auto bits = static_cast<Va>(value.integer());
+    switch (kind) {
+    case I1: return Value::i4(static_cast<std::int8_t>(bits));
+    case Boolean: case U1: return Value::i4(bits & 255);
+    case I2: return Value::i4(static_cast<std::int16_t>(bits));
+    case Char: case U2: return Value::i4(bits & 65535);
+    case I4: case U4: return Value::i4(bits);
+    case I8: return {bits,Kind::Long};
+    case U8: return {value.bits,Kind::Long};
+    case NativeInt: return {bits,Kind::Native};
+    case NativeUInt: return {value.bits,Kind::Native};
+    default: fail("unsupported numeric conversion");
+    }
+}
+
+Value arithmetic(unsigned op, Value a, Value b) {
+    if (a.kind == Kind::Float && b.kind == Kind::Float) {
+        switch (op) {
+        case 0x58: return Value::fp(a.real() + b.real());
+        case 0x59: return Value::fp(a.real() - b.real());
+        case 0x5a: return Value::fp(a.real() * b.real());
+        case 0x5b: return Value::fp(a.real() / b.real());
+        case 0x5d: return Value::fp(std::fmod(a.real(),b.real()));
+        default: fail("invalid floating arithmetic");
+        }
+    }
+    const auto x = a.integer(), y = b.integer();
+    const auto count = b.bits & (a.kind == Kind::Int ? 31 : 63);
+    if (op < 0x62 && a.kind != b.kind) {
+        if (a.kind == Kind::Native && b.kind == Kind::Int) b = convert(b,NativeInt);
+        else if (a.kind == Kind::Int && b.kind == Kind::Native) a = convert(a,NativeInt);
+        else fail("incompatible numeric operands");
+    }
+    if (op >= 0x5b && op <= 0x5e && !y) fail("integer divide by zero");
+    switch (op) {
+    case 0x58: return a.resized(a.bits + b.bits);
+    case 0x59: return a.resized(a.bits - b.bits);
+    case 0x5a: return a.resized(a.bits * b.bits);
+    case 0x5b: case 0x5d:
+        if (y == -1 && x == (a.kind == Kind::Int ? INT32_MIN : INT64_MIN)) {
+            if (op == 0x5d) return a.resized(0);
+            fail("integer division overflow");
+        }
+        return a.resized(op == 0x5b ? x/y : x%y);
+    case 0x5c: return a.resized(a.bits / b.bits);
+    case 0x5e: return a.resized(a.bits % b.bits);
+    case 0x5f: return a.resized(a.bits & b.bits);
+    case 0x60: return a.resized(a.bits | b.bits);
+    case 0x61: return a.resized(a.bits ^ b.bits);
+    case 0x62: return a.resized(a.bits << count);
+    case 0x63: return a.resized(x >> count);
+    case 0x64: return a.resized(a.bits >> count);
+    default: fail("invalid arithmetic");
+    }
+}
+
+// Short-form branch codes. The .un variants include unordered FP values.
+bool compare(unsigned op, Value a, Value b) {
+    if (a.kind == Kind::Float && b.kind == Kind::Float) {
+        if (std::isunordered(a.real(),b.real())) return op >= 0x33;
+    } else if (a.kind == Kind::Ref || b.kind == Kind::Ref) {
+        if (a.kind != b.kind || (op != 0x2e && op != 0x33 && op != 0x35)) fail("bad reference comparison");
+        return op == 0x2e ? a.bits == b.bits : a.bits != b.bits;
+    }
+    const auto order = [&](auto x, auto y) {
+        switch (op) {
+        case 0x2e: return x == y;
+        case 0x2f: case 0x34: return x >= y;
+        case 0x30: case 0x35: return x > y;
+        case 0x31: case 0x36: return x <= y;
+        case 0x32: case 0x37: return x < y;
+        case 0x33: return x != y;
+        default: fail("invalid comparison");
+        }
+    };
+    if (a.kind == Kind::Float && b.kind == Kind::Float) return order(a.real(),b.real());
+    if (op >= 0x33) return order(a.bits,b.bits);
+    return order(a.integer(),b.integer());
+}
+
+std::u16string widen(std::string_view text) {
+    std::u16string out;
+    for (std::size_t i = 0; i < text.size();) {
+        Word cp = static_cast<Byte>(text[i++]);
+        unsigned n = 0;
+        if (cp >= 0x80) {
+            if (cp < 0xc2 || cp > 0xf4) fail("invalid UTF-8 argument");
+            n = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+            cp &= 0x7f >> (n+1);
+        }
+        for (unsigned j = 0; j < n; ++j) {
+            if (i == text.size() || (text[i]&0xc0) != 0x80) fail("invalid UTF-8 continuation");
+            cp = (cp << 6) | (text[i++] & 63);
+        }
+        if ((n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) || cp > 0x10ffff ||
+            (cp >= 0xd800 && cp <= 0xdfff)) fail("invalid UTF-8 code point");
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out.push_back(0xd800 + (cp >> 10));
+            cp = 0xdc00 + (cp & 1023);
+        }
+        out.push_back(static_cast<char16_t>(cp));
+    }
+    return out;
+}
+
+std::string narrow(std::u16string_view text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        Word c = text[i];
+        if (c >= 0xd800 && c <= 0xdfff) {
+            if (c < 0xdc00 && i+1 < text.size() && text[i+1] >= 0xdc00 && text[i+1] <= 0xdfff)
+                c = 0x10000 + ((c-0xd800) << 10) + text[++i]-0xdc00;
+            else c = 0xfffd;
+        }
+        if (c < 128) out += static_cast<char>(c);
+        else {
+            if (c >= 0x10000) {
+                out += static_cast<char>(0xf0 | (c >> 18));
+                out += static_cast<char>(0x80 | ((c >> 12) & 63));
+            } else if (c >= 0x800) out += static_cast<char>(0xe0 | (c >> 12));
+            if (c >= 0x800) out += static_cast<char>(0x80 | ((c >> 6) & 63));
+            else out += static_cast<char>(0xc0 | (c >> 6));
+            out += static_cast<char>(0x80 | (c & 63));
+        }
+    }
+    return out;
+}
+
+struct Item {
+    enum Tag { Text, Sequence, Instance, Box } tag;
+    Token type{};
+    std::u16string text;
+    std::vector<Value> elements;
+    std::map<Token,Value> fields;
+};
+
+// ECMA-335 III.1.7.5. A branch may not enter the operand of a CIL
+// instruction. Decode the structural boundaries once per method.
+std::vector<bool> boundaries(Bytes code) {
+    std::vector<bool> starts(code.size());
+    Reader in{code};
+    while (in.pos < code.size()) {
+        starts[in.pos] = true;
+        const auto op = in.byte();
+        if (op == 0xfe) {
+            const auto ext = in.byte();
+            if (ext >= 9 && ext <= 14) in.pos += 2;
+            if (ext == 0x12 || ext == 0x19) ++in.pos;
+            if (ext == 6 || ext == 7 || ext == 0x15 || ext == 0x16 || ext == 0x1c) in.pos += 4;
+        } else if ((op >= 0x0e && op <= 0x13) || op == 0x1f ||
+                   (op >= 0x2b && op <= 0x37) || op == 0xde) ++in.pos;
+        else if (op == 0x21 || op == 0x23) in.pos += 8;
+        else if (op == 0x45) {
+            const auto count = in.number(4);
+            in.pos += Va{count} * 4;
+        } else if (op == 0x20 || op == 0x22 || (op >= 0x27 && op <= 0x29) ||
+                   (op >= 0x38 && op <= 0x44) || (op >= 0x6f && op <= 0x75) ||
+                   (op >= 0x79 && op <= 0x81) || op == 0x8c || op == 0x8d || op == 0x8f ||
+                   (op >= 0xa3 && op <= 0xa5) || op == 0xc2 || op == 0xc6 || op == 0xd0 || op == 0xdd)
+            in.pos += 4;
+        if (in.pos > code.size()) fail("truncated CIL operand");
+    }
+    return starts;
+}
+
+class Machine {
+    Metadata metadata_;
+    const Host& host_;
+    Va budget_;
+    Result result_;
+    std::deque<Item> heap_;
+    std::map<Token,Value> literals_, statics_;
+    std::map<Token,std::vector<bool>> starts_;
+    static constexpr Va heap_limit = 64u << 20;
+    Va used_{};
+
+    void progress() const { if (host_.progress) host_.progress(result_.instructions); }
+    void charge(Va amount) {
+        if (amount > heap_limit-used_) fail("managed heap limit");
+        used_ += amount;
+    }
+    Value allocate(Item::Tag tag, Token type = 0) {
+        charge(sizeof(Item));
+        auto& obj = heap_.emplace_back();
+        obj.tag = tag;
+        obj.type = type;
+        ++result_.allocations;
+        return Value::ref(heap_.size());
+    }
+    Value text(std::u16string s) {
+        charge(s.size()*sizeof(char16_t));
+        const auto ref = allocate(Item::Text);
+        heap_.back().text = std::move(s);
+        return ref;
+    }
+    Value sequence(Va length, Token type, Value zero) {
+        if (length > heap_limit/sizeof(Value)) fail("invalid array length");
+        charge(length*sizeof(Value));
+        const auto ref = allocate(Item::Sequence,type);
+        heap_.back().elements.resize(length,zero);
+        return ref;
+    }
+    Item& object(Value ref) {
+        if (ref.kind != Kind::Ref || !ref.bits || ref.bits > heap_.size()) fail("null or invalid object reference");
+        return heap_[ref.bits-1];
+    }
+    Item& object(Value ref, Item::Tag tag) {
+        auto& item = object(ref);
+        if (item.tag != tag) fail("object type mismatch");
+        return item;
+    }
+    Value& element(Value ref, Value index) {
+        auto& items = object(ref,Item::Sequence).elements;
+        if (static_cast<Va>(index.integer()) >= items.size()) fail("array index out of bounds");
+        return items[index.bits];
+    }
+    std::u16string format(Value value, Byte type = 0) {
+        if (value.kind == Kind::Ref) {
+            if (!value.bits) return {};
+            auto& item = object(value);
+            if (item.tag == Item::Text) return item.text;
+            if (item.tag == Item::Box) return format(item.elements.at(0));
+            fail("unsupported object formatting");
+        }
+        if (type == Boolean) return value.bits ? u"True" : u"False";
+        if (type == Char) return std::u16string(1,static_cast<char16_t>(value.bits));
+        if (value.kind == Kind::Float) {
+            std::ostringstream stream;
+            stream.imbue(std::locale::classic());
+            stream << std::setprecision(type == R4 ? 7 : 15) << value.real();
+            return widen(stream.str());
+        }
+        if (type == U4 || type == U8) return widen(std::to_string(value.bits));
+        return widen(std::to_string(value.integer()));
+    }
+
+    Value external(const Method& m, std::span<const Value> args) {
+        const auto& type = m.type;
+        const auto& name = m.name;
+        if (type == "System.Console" && (name == "WriteLine" || name == "Write") &&
+            !m.signature.instance && args.size() <= 1) {
+            if (!host_.write) fail("no managed stdout service");
+            auto message = args.empty() ? std::string{} : narrow(format(args[0],m.signature.args[0].kind));
+            if (name == "WriteLine") message += "\r\n";
+            progress();
+            host_.write(message);
+            return {};
+        }
+        if ((type == "System.Int32" || type == "System.Int64") && name == "Parse" && args.size() == 1) {
+            const auto input = narrow(object(args[0],Item::Text).text);
+            std::string_view s = input;
+            while (!s.empty() && (s.front() == ' ' || (s.front() >= 9 && s.front() <= 13))) s.remove_prefix(1);
+            while (!s.empty() && (s.back() == ' ' || (s.back() >= 9 && s.back() <= 13))) s.remove_suffix(1);
+            if (!s.empty() && s.front() == '+') s.remove_prefix(1);
+            std::int64_t n{};
+            const auto parsed = std::from_chars(s.data(),s.data()+s.size(),n);
+            if (parsed.ec != std::errc{} || parsed.ptr != s.data()+s.size()) fail("integer format or overflow");
+            if (type == "System.Int64") return {static_cast<Va>(n),Kind::Long};
+            if (n < INT32_MIN || n > INT32_MAX) fail("integer overflow");
+            return Value::i4(n);
+        }
+        if (type == "System.String") {
+            if (name == "get_Length" && args.size() == 1) return Value::i4(object(args[0],Item::Text).text.size());
+            if (name == "get_Chars" && args.size() == 2) {
+                const auto& s = object(args[0],Item::Text).text;
+                if (args[1].bits >= s.size()) fail("string index out of bounds");
+                return Value::i4(s[args[1].bits]);
+            }
+            if ((name == "op_Equality" || name == "op_Inequality" || name == "Equals") && args.size() == 2) {
+                const bool equal = args[0].bits == args[1].bits || (args[0].bits && args[1].bits &&
+                    object(args[0],Item::Text).text == object(args[1],Item::Text).text);
+                return Value::i4(equal != (name == "op_Inequality"));
+            }
+            if (name == "Concat") {
+                std::u16string output;
+                for (auto v : args) {
+                    auto part = format(v);
+                    if (part.size()+output.size() > heap_limit/2) fail("string length limit");
+                    output += part;
+                }
+                return text(std::move(output));
+            }
+        }
+        if (type == "System.Object" && name == ".ctor" && args.size() == 1) return {};
+        if ((type == "System.Object" || type == "System.String") && name == "ToString" && args.size() == 1)
+            return text(format(args[0]));
+        if (type == "System.Math" && (name == "Min" || name == "Max") && args.size() == 2) {
+            const bool less = compare(0x32,args[0],args[1]);
+            return args[less == (name == "Max")];
+        }
+        fail("unsupported managed member " + type + "::" + name);
+    }
+
+    Value native(const Method& m, std::span<const Value> args) {
+        if (!host_.invoke) fail("no guest P/Invoke service");
+        if (args.size() > 32) fail("P/Invoke argument limit");
+        auto integral = [](Byte kind) { return (kind >= Boolean && kind <= U8) ||
+                                                kind == NativeInt || kind == NativeUInt; };
+        std::vector<Va> words;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            const auto kind = m.signature.args[i].kind;
+            if (!integral(kind)) fail("unsupported P/Invoke argument");
+            words.push_back(convert(args[i],kind).bits);
+        }
+        const auto kind = m.signature.result.kind;
+        if (kind != Void && !integral(kind)) fail("unsupported P/Invoke result");
+        ++result_.native_calls;
+        progress();
+        const auto bits = host_.invoke(m.dll,m.symbol,words);
+        return kind == Void ? Value{} : convert({bits,Kind::Long},kind);
+    }
+
+    Value call(const Method& m, std::vector<Value> args, unsigned depth) {
+        std::size_t ip = 0;
+        try {
+            if (depth >= 256) fail("managed recursion depth limit");
+            if (args.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
+            ++result_.methods;
+            if (!m.dll.empty()) return native(m,args);
+            if ((m.token >> 24) == 10) return external(m,args);
+            if (!starts_.contains(m.token)) starts_.emplace(m.token,boundaries(m.code));
+            const auto& starts = starts_.at(m.token);
+            Reader in{m.code};
+            std::vector<Value> stack, locals;
+            for (const auto& t : m.locals) locals.push_back(initial(t));
+            auto pop = [&]() {
+                if (stack.empty()) fail("evaluation stack underflow");
+                const auto top = stack.back();
+                stack.pop_back();
+                return top;
+            };
+            auto push = [&](Value value) {
+                if (stack.size() >= m.max_stack) fail("evaluation stack overflow");
+                stack.push_back(value);
+            };
+            auto slot = [](std::vector<Value>& values, Word index) -> Value& {
+                if (index >= values.size()) fail("invalid local or argument index");
+                return values[index];
+            };
+            auto branch = [&](std::int64_t relative) {
+                const auto target = static_cast<std::int64_t>(in.pos)+relative;
+                if (target < 0 || static_cast<Va>(target) >= starts.size() || !starts[target])
+                    fail("invalid branch target");
+                in.pos = static_cast<std::size_t>(target);
+            };
+
+            while (in.pos < in.bytes.size()) {
+                ip = in.pos;
+                if (result_.instructions >= budget_) fail("managed instruction limit reached");
+                ++result_.instructions;
+                if (!(result_.instructions & 1023)) progress();
+                unsigned op = in.byte();
+                if (op == 0xfe) op = 0xfe00 | in.byte();
+                if (op >= 2 && op <= 5) { push(slot(args,op-2)); continue; }
+                if (op >= 6 && op <= 9) { push(slot(locals,op-6)); continue; }
+                if (op >= 10 && op <= 13) { slot(locals,op-10) = pop(); continue; }
+                if (op >= 0x15 && op <= 0x1e) { push(Value::i4(op-0x16)); continue; }
+                if (op >= 0x2b && op <= 0x44) {
+                    const bool short_form = op < 0x38;
+                    const auto delta = short_form ? static_cast<std::int8_t>(in.byte()) :
+                                                   std::bit_cast<std::int32_t>(in.number(4));
+                    if (!short_form) op -= 13;
+                    bool take = op == 0x2b;
+                    if (op == 0x2c || op == 0x2d) take = !!pop().bits == (op == 0x2d);
+                    if (op >= 0x2e) {
+                        const auto rhs = pop(), lhs = pop();
+                        take = compare(op,lhs,rhs);
+                    }
+                    if (take) branch(delta);
+                    continue;
+                }
+                if (op >= 0x58 && op <= 0x64) {
+                    const auto rhs = pop(), lhs = pop();
+                    push(arithmetic(op,lhs,rhs));
+                    continue;
+                }
+                if (op >= 0x67 && op <= 0x6e) {
+                    constexpr Byte conversions[]{I1,I2,I4,I8,R4,R8,U4,U8};
+                    push(convert(pop(),conversions[op-0x67]));
+                    continue;
+                }
+                if (op >= 0x90 && op <= 0x9a) {
+                    const auto index = pop(), array = pop();
+                    auto value = element(array,index);
+                    constexpr Byte kinds[]{I1,U1,I2,U2,I4,U4,I8,NativeInt,R4,R8,Object};
+                    if (op != 0x9a) value = convert(value,kinds[op-0x90]);
+                    push(value);
+                    continue;
+                }
+                if (op >= 0x9b && op <= 0xa2) {
+                    auto value = pop();
+                    const auto index = pop(), array = pop();
+                    constexpr Byte kinds[]{NativeInt,I1,I2,I4,I8,R4,R8,Object};
+                    if (op != 0xa2) value = convert(value,kinds[op-0x9b]);
+                    element(array,index) = value;
+                    continue;
+                }
+                switch (op) {
+                case 0x00: break;
+                case 0x0e: case 0xfe09: push(slot(args,in.number(op == 0x0e ? 1 : 2))); break;
+                case 0x10: case 0xfe0b: slot(args,in.number(op == 0x10 ? 1 : 2)) = pop(); break;
+                case 0x11: case 0xfe0c: push(slot(locals,in.number(op == 0x11 ? 1 : 2))); break;
+                case 0x13: case 0xfe0e: slot(locals,in.number(op == 0x13 ? 1 : 2)) = pop(); break;
+                case 0x14: push(Value::ref()); break;
+                case 0x1f: push(Value::i4(static_cast<std::int8_t>(in.byte()))); break;
+                case 0x20: push(Value::i4(in.number(4))); break;
+                case 0x21: case 0x23: {
+                    const auto lo = in.number(4);
+                    push({lo | (Va{in.number(4)} << 32),op == 0x21 ? Kind::Long : Kind::Float});
+                    break;
+                }
+                case 0x22: push(Value::fp(std::bit_cast<float>(in.number(4)))); break;
+                case 0x25: { const auto v = pop(); push(v); push(v); break; }
+                case 0x26: pop(); break;
+                case 0x28: case 0x6f: case 0x73: {
+                    const auto& target = metadata_.method(in.number(4));
+                    const bool create = op == 0x73;
+                    if (create && (!target.signature.instance || target.name != ".ctor")) fail("invalid constructor");
+                    if (op == 0x6f && !target.signature.instance) fail("callvirt of static method");
+                    const auto n = target.signature.args.size() + (target.signature.instance && !create);
+                    if (n > stack.size()) fail("call stack underflow");
+                    std::vector<Value> actual(stack.end()-n,stack.end());
+                    stack.resize(stack.size()-n);
+                    Value self;
+                    if (create) {
+                        self = allocate(Item::Instance,target.owner);
+                        actual.insert(actual.begin(),self);
+                    } else if (op == 0x6f) object(actual.front());
+                    const auto value = call(target,std::move(actual),depth+1);
+                    if (create) push(self);
+                    else if (target.signature.result.kind != Void) push(value);
+                    break;
+                }
+                case 0x2a: {
+                    const auto value = m.signature.result.kind == Void ? Value{} : pop();
+                    if (!stack.empty()) fail("nonempty stack on return");
+                    return value;
+                }
+                case 0x45: {
+                    const auto count = in.number(4);
+                    const auto index = pop().bits;
+                    Reader offsets{range(in.bytes,in.pos,Va{count}*4)};
+                    in.pos += Va{count}*4;
+                    if (index < count) {
+                        offsets.pos = index*4;
+                        branch(std::bit_cast<std::int32_t>(offsets.number(4)));
+                    }
+                    break;
+                }
+                case 0x65: case 0x66: {
+                    const auto value = pop();
+                    if (op == 0x65 && value.kind == Kind::Float) push(Value::fp(-value.real()));
+                    else push(value.resized(op == 0x65 ? 0-value.bits : ~value.bits));
+                    break;
+                }
+                case 0x72: {
+                    const auto token = in.number(4);
+                    if (!literals_.contains(token)) literals_[token] = text(metadata_.user_string(token));
+                    push(literals_.at(token));
+                    break;
+                }
+                case 0x76: push(Value::fp(static_cast<double>(pop().bits))); break;
+                case 0x7b: case 0x7d: case 0x7e: case 0x80: {
+                    const auto token = in.number(4), rid = token & 0xffffff;
+                    const bool shared = op == 0x7e || op == 0x80;
+                    const bool store = op == 0x7d || op == 0x80;
+                    if ((token >> 24) != 4 || !!(metadata_.cell(4,rid,0)&16) != shared) fail("invalid field");
+                    const auto value = store ? pop() : Value{};
+                    auto& fields = shared ? statics_ : object(pop(),Item::Instance).fields;
+                    if (!fields.contains(token)) {
+                        Reader sig{metadata_.blob(metadata_.cell(4,rid,2))};
+                        if (sig.byte() != 6) fail("invalid field signature");
+                        charge(64);
+                        fields[token] = initial(metadata_.type(sig));
+                    }
+                    if (store) fields[token] = value;
+                    else push(fields.at(token));
+                    break;
+                }
+                case 0x8c: {
+                    const auto type = in.number(4);
+                    const auto v = pop();
+                    const auto ref = allocate(Item::Box,type);
+                    heap_.back().elements.push_back(v);
+                    push(ref);
+                    break;
+                }
+                case 0x8d: {
+                    const auto type = in.number(4);
+                    const auto name = metadata_.type_name(type);
+                    Value zero;
+                    if (name == "System.Int64" || name == "System.UInt64") zero.kind = Kind::Long;
+                    else if (name == "System.Double" || name == "System.Single") zero.kind = Kind::Float;
+                    else if (name == "System.String" || name == "System.Object" || (type >> 24) == 2) zero = Value::ref();
+                    push(sequence(static_cast<Va>(pop().integer()),type,zero));
+                    break;
+                }
+                case 0x8e: push({object(pop(),Item::Sequence).elements.size(),Kind::Native}); break;
+                case 0xa5: {
+                    const auto type = in.number(4);
+                    auto& boxed = object(pop(),Item::Box);
+                    if (boxed.type != type) fail("invalid unbox type");
+                    push(boxed.elements.at(0));
+                    break;
+                }
+                case 0xd1: push(convert(pop(),U2)); break;
+                case 0xd2: push(convert(pop(),U1)); break;
+                case 0xd3: push(convert(pop(),NativeInt)); break;
+                case 0xe0: push(convert(pop(),NativeUInt)); break;
+                case 0xfe01: case 0xfe02: case 0xfe03: case 0xfe04: case 0xfe05: {
+                    constexpr Byte match[]{0x2e,0x30,0x35,0x32,0x37};
+                    const auto b = pop(), a = pop();
+                    push(Value::i4(compare(match[op-0xfe01],a,b)));
+                    break;
+                }
+                default: fail("unsupported CIL opcode 0x" + hex(op,2));
+                }
+            }
+            fail("method falls through without ret");
+        } catch (const Error& e) {
+            throw std::runtime_error("managed method 0x" + hex(m.token) + " IL_" + hex(ip,4) + ": " + e.what());
+        }
+    }
+
+public:
+    Machine(const Memory& memory, Va base, Word size, PeDirectory cli, Va budget, const Host& host)
+        : metadata_(memory,base,size,cli),host_(host),budget_(budget) {}
+
+    Result run(std::span<const std::string> arguments) {
+        const auto& entry = metadata_.method(metadata_.entry());
+        const auto& sig = entry.signature;
+        if (sig.instance || (sig.result.kind != Void && sig.result.kind != I4 && sig.result.kind != U4) ||
+            (!sig.args.empty() && (sig.args.size() != 1 || sig.args[0].kind != Vector || sig.args[0].element != String)))
+            fail("invalid managed Main signature");
+        std::vector<Value> args;
+        if (!sig.args.empty()) {
+            const auto ref = sequence(arguments.size(),0,Value::ref());
+            for (std::size_t i = 0; i < arguments.size(); ++i)
+                object(ref).elements[i] = text(widen(arguments[i]));
+            args.push_back(ref);
+        }
+        const auto returned = call(entry,std::move(args),0);
+        if (sig.result.kind != Void && returned.kind != Kind::Int) fail("invalid Main result");
+        result_.exit_code = static_cast<Word>(returned.bits);
+        progress();
+        return result_;
+    }
+};
+
+} // namespace
+
+Result execute(const Memory& memory, Va base, Word size, PeDirectory cli,
+               std::span<const std::string> arguments, Va budget, const Host& host) {
+    return Machine(memory,base,size,cli,budget,host).run(arguments);
+}
+
+} // namespace transmute::win64::managed
