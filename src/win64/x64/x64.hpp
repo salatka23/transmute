@@ -1,0 +1,71 @@
+#pragma once
+
+#include "win64/cpu.hpp"
+#include "win64/memory.hpp"
+
+#include <cstdint>
+#include <stdexcept>
+
+namespace transmute::win64 {
+
+struct CpuFault : std::runtime_error {
+    std::uint32_t code;
+    std::uint64_t address;
+    CpuFault(std::uint32_t code, std::uint64_t address, const char* message)
+        : std::runtime_error(message), code(code), address(address) {}
+};
+
+// Operand widths are in bits. Register indices follow the ModR/M encoding.
+// High 8-bit registers use the underlying index (AH => 0) with high set.
+enum class Kind : std::uint8_t { None, Reg, Imm, Mem, Xmm };
+inline constexpr std::uint8_t no_reg = 0xff;
+
+struct Address {
+    std::uint8_t base{no_reg}, index{no_reg}, scale{1};
+    bool gs{}, rip_relative{}, addr32{};
+    std::int64_t disp{};
+};
+
+struct Operand {
+    Kind kind{};
+    std::uint8_t reg{};
+    std::uint16_t width{};
+    bool high{};
+    std::uint64_t imm{};
+    Address mem{};
+};
+
+enum class Op : std::uint16_t {
+    Nop, Mov, Movzx, Movsx, Lea, Xchg,
+    Add, Adc, Sub, Sbb, Cmp, Test, And, Or, Xor, Not, Neg, Inc, Dec,
+    Imul, Mul, Div, Idiv, Shl, Shr, Sar, Rol, Ror, Rcl, Rcr, Shld, Shrd,
+    Push, Pop, Call, Ret, Jmp, Jcc, Setcc, Cmov, Leave, Pushf, Popf,
+    Cbw, Cwd, Bswap, Bsf, Bsr, Bt, Bts, Btr, Btc, Tzcnt, Lzcnt, Popcnt,
+    Xadd, Cmpxchg, Clc, Stc, Cmc, Cld, Std, Lahf, Sahf,
+    Movs, Cmps, Stos, Lods, Scas, Loop, Jcxz,
+    Cpuid, Rdtsc, Fence, Int3, Ud2,
+    // More SIMD operations share the integer address decoder. Lowerers can
+    // decline a variant without treating it as an integer move or no-op.
+    Simd
+};
+
+struct Decoded {
+    Op op{};
+    std::uint64_t rip{}, next{};
+    Operand dst{}, src{}, aux{};
+    std::uint8_t cc{};
+    bool lock{}, addr32{};
+    std::uint8_t rep{}; // 0, 0xf2 or 0xf3
+    std::uint16_t variant{};
+};
+
+// Binary operations use dst <- dst OP src. Three-operand IMUL uses
+// dst <- src * aux. One-operand MUL/IMUL and DIV/IDIV use src only.
+// Branches and PUSH use dst. A direct branch has an absolute Imm target.
+// RET has an optional Imm in src. RIP-relative addresses are based on next.
+Decoded decode(const Memory& memory, std::uint64_t rip);
+void interpret(Cpu& cpu, Memory& memory, const Decoded& instruction);
+std::uint64_t effective_address(const Cpu& cpu, const Decoded& instruction, const Operand& operand);
+bool condition(std::uint64_t rflags, std::uint8_t cc);
+
+} // namespace transmute::win64

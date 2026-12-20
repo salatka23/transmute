@@ -1,0 +1,97 @@
+#pragma once
+
+#include "win64/memory.hpp"
+
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace transmute::win64 {
+
+struct PeDirectory {
+    std::uint32_t rva{}, size{};
+};
+
+struct PeImport {
+    std::string dll, symbol;  // Empty symbol selects an ordinal.
+    std::uint16_t ordinal{};
+    std::uint32_t iat_rva{};
+    bool delayed{};
+    std::uint32_t module_handle_rva{};
+};
+
+struct PeExport {
+    std::string name;
+    std::uint16_t ordinal{};
+    std::uint32_t rva{};     // Zero for a forwarder.
+    std::string forwarder;   // DLL.Name or DLL.#Ordinal
+};
+
+struct PeTls {
+    std::uint32_t index_rva{}, template_rva{}, template_size{}, zero_fill{}, alignment{};
+    // Callback RVAs in invocation order. Read the initial bytes from the
+    // mapped template so pointers inside it have already been relocated.
+    std::vector<std::uint32_t> callbacks;
+};
+
+using ImportResolver =
+    std::function<Va(std::string_view dll, std::string_view symbol, std::uint16_t ordinal)>;
+using ModuleResolver = std::function<Va(std::string_view dll)>;
+
+// A validated, re-mappable AMD64 PE32+ image. The loader owns no host process
+// handles or thunks. Module discovery, lifetime and calls belong to the runtime.
+class PeImage {
+public:
+    static PeImage load(const std::filesystem::path& path);
+    static PeImage parse(std::span<const std::uint8_t> file);
+
+    Va preferred_base() const noexcept { return preferred_base_; }
+    std::uint32_t size() const noexcept { return size_; } // page-rounded mapping extent
+    std::uint32_t entry_rva() const noexcept { return entry_rva_; }
+    bool is_dll() const noexcept { return is_dll_; }
+    bool relocatable() const noexcept { return relocatable_; }
+    Va stack_reserve() const noexcept { return stack_reserve_; }
+    Va stack_commit() const noexcept { return stack_commit_; }
+
+    const std::vector<PeImport>& imports() const noexcept { return imports_; }
+    const std::vector<PeExport>& exports() const noexcept { return exports_; }
+    const PeExport* find_export(std::string_view name, std::uint16_t ordinal = 0) const;
+    const std::optional<PeTls>& tls() const noexcept { return tls_; }
+    PeDirectory exception_directory() const noexcept { return exception_directory_; }
+    PeDirectory resource_directory() const noexcept { return resource_directory_; }
+
+    // Map before binding to support circular imports. Bind resolves everything
+    // first, then makes only IAT pages writable until the new slots are set.
+    // Leave delay thunks to the guest's helper unless eager binding is requested
+    // by supplying a module-handle resolver.
+    void map(Memory& memory, Va base) const;
+    void bind(Memory& memory, Va base, const ImportResolver& resolve,
+              const ModuleResolver& eager_delay = {}) const;
+
+private:
+    friend class PeReader;
+    struct Segment {
+        std::uint32_t rva;
+        std::vector<std::uint8_t> data;
+    };
+    struct Relocation {
+        std::uint32_t rva;
+        unsigned width;
+    };
+    Va preferred_base_{}, stack_reserve_{}, stack_commit_{};
+    std::uint32_t size_{}, entry_rva_{};
+    bool is_dll_{}, relocatable_{};
+    PeDirectory exception_directory_, resource_directory_;
+    std::vector<Segment> segments_;
+    std::vector<std::uint8_t> page_rights_;
+    std::vector<Relocation> relocations_;
+    std::vector<PeImport> imports_;
+    std::vector<PeExport> exports_;
+    std::optional<PeTls> tls_;
+};
+
+} // namespace transmute::win64

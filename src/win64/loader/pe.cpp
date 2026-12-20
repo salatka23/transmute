@@ -1,0 +1,514 @@
+#include "win64/loader/pe.hpp"
+
+#include "fx/loader/pe.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <utility>
+
+namespace transmute::win64 {
+namespace {
+
+namespace pe = fx::loader;
+using Bytes = std::span<const std::uint8_t>;
+using Rva = std::uint32_t;
+using Ordinal = std::uint16_t;
+using std::string_view;
+
+static_assert(std::endian::native == std::endian::little);
+constexpr Va max_image = 1ull << 30;
+constexpr Va address_limit = 1ull << 47;
+constexpr Va ordinal_flag = 1ull << 63;
+
+[[noreturn]] void fail(const std::string& reason) {
+    throw std::runtime_error("AMD64 PE: " + reason);
+}
+
+bool contains(Va size, Va offset, Va count) {
+    return offset <= size && count <= size - offset;
+}
+
+// Every slice given to this helper has been bounded by a header, section or
+// directory check. PE data may be unaligned, including individual IAT slots.
+template<class T>
+T number(Bytes bytes, std::size_t offset = 0) {
+    if (!contains(bytes.size(), offset, sizeof(T))) fail("truncated field");
+    T value;
+    std::memcpy(&value, bytes.data() + offset, sizeof(T));
+    return value;
+}
+
+unsigned section_rights(const pe::PeSection& s) {
+    const auto flags = s.characteristics;
+    unsigned rights = None;
+    if (flags & 0x20000000) rights |= Execute;
+    if (flags & 0x40000000) rights |= Read;
+    if (flags & 0x80000000) rights |= Read | Write;
+    return rights;
+}
+
+Rva extent(const pe::PeSection& s) {
+    return std::max(s.virtual_size, s.raw_size);
+}
+
+void check_base(Va base, Rva size) {
+    if (base < 0x10000 || (base & 0xffff) || !contains(address_limit, base, size))
+        fail("invalid load base");
+}
+
+} // namespace
+
+// Translate an RVA to a bounded range of *file* bytes. A zero-filled tail
+// or a gap between sections cannot supply a missing string/table terminator.
+// Layouts follow https://learn.microsoft.com/windows/win32/debug/pe-format
+class PeReader {
+public:
+    explicit PeReader(Bytes file) : file_(file) {}
+
+    PeImage parse() {
+        headers();
+        relocations();
+        imports(false);
+        imports(true);
+        exports();
+        tls();
+        exceptions();
+        return std::move(image_);
+    }
+
+private:
+    Bytes file_;
+    pe::PeHeaders h_;
+    PeImage image_;
+    // Repeated references to a single long name must not amplify a tiny file
+    // into an unbounded allocation.
+    std::size_t name_budget_ = 32u << 20;
+
+    const pe::PeSection& section(Va rva, Va size, string_view what) const {
+        auto after = std::upper_bound(h_.sections.begin(), h_.sections.end(), rva,
+            [](Va address, const auto& s) { return address < s.rva; });
+        if (after != h_.sections.begin()) {
+            const auto& s = *std::prev(after);
+            if (contains(extent(s), rva - s.rva, size)) return s;
+        }
+        fail(std::string(what) + " outside mapped section");
+    }
+
+    Bytes bytes(Va rva, Va size, string_view what) const {
+        const auto& s = section(rva, size, what);
+        if (!contains(s.raw_size, rva - s.rva, size)) fail(std::string(what) + " outside raw data");
+        return file_.subspan(s.raw_offset + (rva - s.rva), size);
+    }
+
+    void account(std::size_t n) {
+        if (n > name_budget_) fail("too many import/export names");
+        name_budget_ -= n;
+    }
+
+    std::string name(Va rva, string_view what, Va limit = 65536) {
+        const auto& s = section(rva, 1, what);
+        const auto offset = rva - s.rva;
+        if (offset >= s.raw_size) fail(std::string(what) + " name outside raw data");
+        const auto n = std::min<Va>({s.raw_size - offset, limit, 65536});
+        const auto* start = reinterpret_cast<const char*>(file_.data() + s.raw_offset + offset);
+        const auto* end = static_cast<const char*>(std::memchr(start, 0, n));
+        if (!end || start == end) fail("empty or unterminated " + std::string(what));
+        account(end - start);
+        return {start, end};
+    }
+
+    void headers();
+    void relocations();
+    void imports(bool delayed);
+    void exports();
+    void tls();
+    void exceptions();
+};
+
+void PeReader::headers() {
+    const auto machine = pe::pe_machine(file_);
+    if (machine == 0x14c) fail("32-bit x86 executable requires WoW64");
+    if (machine && machine != pe::kMachineAmd64) fail("expected AMD64 machine");
+    std::string error;
+    if (!pe::parse_pe_headers(file_, h_, error) || !pe::validate_image_layout(h_, file_.size(), error))
+        fail(error);
+    if (h_.machine != pe::kMachineAmd64 || !(h_.file_characteristics & 2) || h_.sections.empty())
+        fail("expected AMD64 executable image");
+
+    // The shared header reader tolerates excess directories for inspection.
+    // Executing the file requires the declared arrays to fit exactly.
+    const Va opt = h_.nt_offset + 24ull;
+    const auto opt_size = number<Ordinal>(file_, opt - 4);
+    if (number<Rva>(file_, opt + 108) != h_.directory_count) fail("invalid directory count");
+    if (!contains(h_.size_of_headers, opt + opt_size, h_.sections.size() * 40))
+        fail("section table exceeds headers");
+    if (h_.size_of_image > max_image || h_.size_of_image % h_.section_alignment ||
+        !std::has_single_bit(h_.file_alignment) || h_.file_alignment > 65536 ||
+        h_.file_alignment > h_.section_alignment || h_.size_of_headers % h_.file_alignment ||
+        (h_.section_alignment < page_size ? h_.file_alignment != h_.section_alignment
+                                          : h_.file_alignment < 512))
+        fail("invalid image or file alignment");
+
+    image_.size_ = (h_.size_of_image + page_size - 1) & ~(page_size - 1);
+    check_base(h_.image_base, image_.size_);
+    image_.preferred_base_ = h_.image_base;
+    image_.entry_rva_ = h_.entry_rva;
+    image_.stack_reserve_ = h_.stack_reserve;
+    image_.stack_commit_ = h_.stack_commit;
+    image_.is_dll_ = h_.is_dll();
+
+    auto& pages = image_.page_rights_;
+    pages.resize(image_.size_ / page_size);
+    std::fill_n(pages.begin(), (h_.size_of_headers + page_size - 1) / page_size, Read);
+    image_.segments_.push_back({0, {file_.begin(), file_.begin() + h_.size_of_headers}});
+
+    std::erase_if(h_.sections, [](const auto& s) { return !extent(s); });
+    std::sort(h_.sections.begin(), h_.sections.end(),
+              [](const auto& a, const auto& b) { return a.rva < b.rva; });
+    Va prior_end = h_.size_of_headers;
+    for (const auto& s : h_.sections) {
+        if (s.rva < prior_end) fail("overlapping sections or headers");
+        if (s.rva % h_.section_alignment || !contains(h_.size_of_image, s.rva, extent(s)))
+            fail("invalid section extent");
+        prior_end = Va{s.rva} + extent(s);
+        if (s.raw_size) {
+            if (s.raw_offset < h_.size_of_headers || s.raw_offset % h_.file_alignment ||
+                (h_.section_alignment < page_size && s.raw_offset != s.rva) ||
+                !contains(file_.size(), s.raw_offset, s.raw_size))
+                fail("invalid section raw data");
+            const auto raw = file_.subspan(s.raw_offset, s.raw_size);
+            image_.segments_.push_back({s.rva, {raw.begin(), raw.end()}});
+        }
+        // Low-alignment images can have several sections on one guest page.
+        for (auto page = s.rva / page_size; page <= (prior_end - 1) / page_size; ++page)
+            pages[page] |= section_rights(s);
+    }
+
+    if (h_.entry_rva) {
+        if (!(section_rights(section(h_.entry_rva, 1, "entry point")) & Execute))
+            fail("entry point is not executable");
+    } else if (!h_.is_dll()) {
+        fail("missing EXE entry point");
+    }
+    for (unsigned i = 0; i < h_.directory_count; ++i) {
+        const auto d = h_.dir(i);
+        if (!d.size) continue;
+        // A certificate table uses a file offset. It need not be mapped.
+        if (i == pe::dir_security) {
+            if (!contains(file_.size(), d.rva, d.size)) fail("invalid certificate directory");
+        } else {
+            section(d.rva, d.size, "data directory");
+        }
+    }
+    const auto resources = h_.dir(pe::dir_resource);
+    image_.resource_directory_ = {resources.rva, resources.size};
+}
+
+void PeReader::relocations() {
+    const auto dir = h_.dir(pe::dir_basereloc);
+    if (!dir.size) return;
+    if (h_.relocs_stripped()) fail("stripped image has a relocation table");
+    auto table = bytes(dir.rva, dir.size, "relocation table");
+    auto& actions = image_.relocations_;
+    while (!table.empty()) {
+        if (table.size() < 8) fail("truncated relocation block");
+        const auto page = number<Rva>(table);
+        const auto size = number<Rva>(table, 4);
+        if (page % page_size || size < 8 || size % 4 || size > table.size())
+            fail("invalid relocation block");
+        for (Va at = 8; at < size; at += 2) {
+            const auto item = number<Ordinal>(table, at);
+            const auto type = item >> 12;
+            if (type == 0) continue; // ABSOLUTE padding
+            const unsigned width = type == 10 ? 8 : type == 3 ? 4 : 0;
+            if (!width) fail("unsupported relocation type " + std::to_string(type));
+            const Rva target = page + (item & 0xfff);
+            section(target, width, "relocation target");
+            if (actions.size() >= (1u << 24)) fail("too many relocations");
+            actions.push_back({target, width});
+        }
+        table = table.subspan(size);
+    }
+    std::sort(actions.begin(), actions.end(), [](auto a, auto b) { return a.rva < b.rva; });
+    for (std::size_t i = 1; i < actions.size(); ++i)
+        if (actions[i - 1].rva + actions[i - 1].width > actions[i].rva)
+            fail("overlapping relocation targets");
+    image_.relocatable_ = !actions.empty();
+}
+
+void PeReader::imports(bool delayed) {
+    const auto dir = h_.dir(delayed ? pe::dir_delay_import : pe::dir_import);
+    if (!dir.size) return;
+    const auto stride = delayed ? 32u : 20u;
+    auto table = bytes(dir.rva, dir.size, "import table");
+    for (; table.size() >= stride; table = table.subspan(stride)) {
+        const auto descriptor = table.first(stride);
+        if (std::all_of(descriptor.begin(), descriptor.end(), [](auto b) { return b == 0; })) return;
+        if (delayed && number<Rva>(descriptor) != 1) fail("unsupported delay import attributes");
+        const auto dll = name(number<Rva>(descriptor, delayed ? 4 : 12), "import DLL");
+        const auto handle = delayed ? number<Rva>(descriptor, 8) : 0;
+        if (delayed) section(handle, 8, "delay module handle");
+        const auto iat = number<Rva>(descriptor, delayed ? 12 : 16);
+        const auto lookup = number<Rva>(descriptor, delayed ? 16 : 0);
+        if (delayed && !lookup) fail("missing delay import name table");
+        const Va names = lookup ? lookup : iat;
+        for (Va offset = 0; ; offset += 8) {
+            const auto target = number<Va>(bytes(names + offset, 8, "import lookup"));
+            section(iat + offset, 8, "import address");
+            if (!target) break;
+            if (image_.imports_.size() >= (1u << 18)) fail("too many imports");
+            account(dll.size());
+            PeImport item{dll, {}, 0, static_cast<Rva>(iat + offset), delayed, handle};
+            if (target & ordinal_flag) {
+                if (target & ~(ordinal_flag | 0xffff)) fail("invalid import ordinal");
+                item.ordinal = static_cast<Ordinal>(target);
+            } else {
+                if (target > 0x7fffffffu) fail("invalid import name RVA");
+                bytes(target, 2, "import hint");
+                item.symbol = name(target + 2, "import symbol");
+            }
+            image_.imports_.push_back(std::move(item));
+        }
+    }
+    fail("unterminated import directory");
+}
+
+void PeReader::exports() {
+    const auto dir = h_.dir(pe::dir_export);
+    if (!dir.size) return;
+    if (dir.size < 40) fail("truncated export directory");
+    const auto d = bytes(dir.rva, 40, "export directory");
+    const auto first = number<Rva>(d, 16);
+    const auto count = number<Rva>(d, 20);
+    const auto named = number<Rva>(d, 24);
+    if (Va{first} + count > 65536 || named > 65536) fail("too many export ordinals or names");
+    auto& out = image_.exports_;
+    out.resize(count);
+    if (count) {
+        const auto eat = bytes(number<Rva>(d, 28), count * 4, "export address table");
+        for (Rva i = 0; i < count; ++i) {
+            const auto target = number<Rva>(eat, i * 4);
+            if (!target) continue; // An ordinal gap is never a pointer to the DOS header.
+            auto& e = out[i];
+            e.ordinal = static_cast<Ordinal>(first + i);
+            if (target < dir.rva || target - dir.rva >= dir.size) {
+                section(target, 1, "export");
+                e.rva = target;
+                continue;
+            }
+            e.forwarder = name(target, "forwarder", dir.rva + dir.size - target);
+            const auto dot = e.forwarder.rfind('.');
+            if (!dot || dot == std::string::npos || dot + 1 == e.forwarder.size())
+                fail("invalid export forwarder");
+            if (e.forwarder[dot + 1] == '#') {
+                const auto* begin = e.forwarder.data() + dot + 2;
+                const auto* end = e.forwarder.data() + e.forwarder.size();
+                Ordinal ordinal;
+                const auto result = std::from_chars(begin, end, ordinal);
+                if (result.ec != std::errc{} || result.ptr != end)
+                    fail("invalid forwarder ordinal");
+            }
+        }
+    }
+
+    if (named) {
+        const auto names = bytes(number<Rva>(d, 32), named * 4, "export names");
+        const auto ordinals = bytes(number<Rva>(d, 36), named * 2, "export ordinals");
+        for (Rva i = 0; i < named; ++i) {
+            const auto index = number<Ordinal>(ordinals, 2 * i);
+            if (index >= count) fail("invalid export ordinal");
+            const auto& e = out[index];
+            if (!e.rva && e.forwarder.empty()) fail("named export has no target");
+            auto symbol = name(number<Rva>(names, i * 4), "export name");
+            if (e.name.empty()) {
+                out[index].name = std::move(symbol);
+            } else {
+                // Multiple names can refer to one ordinal.
+                account(e.forwarder.size());
+                out.push_back({std::move(symbol), e.ordinal, e.rva, e.forwarder});
+            }
+        }
+    }
+    std::erase_if(out, [](const auto& e) { return !e.rva && e.forwarder.empty(); });
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    for (std::size_t i = 1; i < out.size(); ++i)
+        if (!out[i].name.empty() && out[i - 1].name == out[i].name) fail("duplicate export name");
+}
+
+void PeReader::tls() {
+    const auto dir = h_.dir(pe::dir_tls);
+    if (!dir.size) return;
+    if (dir.size < 40) fail("truncated TLS directory");
+    const auto d = bytes(dir.rva, 40, "TLS directory");
+    const auto begin = number<Va>(d);
+    const auto end = number<Va>(d, 8);
+    const auto index = number<Va>(d, 16);
+    const auto callbacks = number<Va>(d, 24);
+    auto& tls = image_.tls_.emplace();
+    tls.zero_fill = number<Rva>(d, 32);
+    const auto alignment = (number<Rva>(d, 36) >> 20) & 15;
+    if (alignment == 15) fail("invalid TLS alignment");
+    tls.alignment = alignment ? 1u << (alignment - 1) : 16u;
+    auto rva = [&](Va address, Va size, string_view what) -> Rva {
+        if (address < h_.image_base || !contains(h_.size_of_image, address - h_.image_base, size))
+            fail(std::string(what) + " outside image");
+        const auto relative = static_cast<Rva>(address - h_.image_base);
+        section(relative, size, what);
+        return relative;
+    };
+    constexpr Va max_tls = 16u << 20;
+    if (end < begin || end - begin > max_tls || tls.zero_fill > max_tls - (end - begin))
+        fail("invalid TLS allocation size");
+    if (begin || end) {
+        tls.template_size = static_cast<Rva>(end - begin);
+        tls.template_rva = rva(begin, tls.template_size, "TLS template");
+    }
+    tls.index_rva = rva(index, 4, "TLS index");
+    if (!(section_rights(section(tls.index_rva, 4, "TLS index")) & Write))
+        fail("TLS index is not writable");
+    if (callbacks) {
+        const auto table = rva(callbacks, 8, "TLS callbacks");
+        for (Va i = 0; i < 4096; ++i) {
+            const auto pointer = number<Va>(bytes(table + i * 8, 8, "TLS callbacks"));
+            if (!pointer) return;
+            const auto callback = rva(pointer, 1, "TLS callback");
+            if (!(section_rights(section(callback, 1, "TLS callback")) & Execute))
+                fail("TLS callback is not executable");
+            tls.callbacks.push_back(callback);
+        }
+        fail("unterminated TLS callbacks");
+    }
+}
+
+void PeReader::exceptions() {
+    const auto dir = h_.dir(pe::dir_exception);
+    if (!dir.size) return;
+    if (dir.rva % 4 || dir.size % 12) fail("invalid exception directory size or alignment");
+    const auto table = bytes(dir.rva, dir.size, "exception directory");
+    Rva prior_end = 0;
+    for (std::size_t i = 0; i < table.size(); i += 12) {
+        const auto start = number<Rva>(table, i);
+        const auto end = number<Rva>(table, i + 4);
+        const auto unwind = number<Rva>(table, i + 8);
+        if (start >= end || start < prior_end ||
+            !(section_rights(section(start, end - start, "exception function")) & Execute))
+            fail("invalid exception function range");
+        // Bit zero indicates an indirect RUNTIME_FUNCTION, not UNWIND_INFO.
+        if (unwind & 2) fail("unaligned unwind info");
+        bytes(unwind & ~1u, unwind & 1 ? 12 : 4, "unwind info");
+        prior_end = end;
+    }
+    image_.exception_directory_ = {dir.rva, dir.size};
+}
+
+PeImage PeImage::parse(Bytes file) {
+    return PeReader(file).parse();
+}
+
+PeImage PeImage::load(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) fail("cannot open " + path.string());
+    const auto length = input.tellg();
+    if (length <= 0 || static_cast<Va>(length) > max_image) fail("invalid file size for " + path.string());
+    std::vector<std::uint8_t> file(static_cast<std::size_t>(length));
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(file.data()), length)) fail("cannot read " + path.string());
+    return parse(file);
+}
+
+const PeExport* PeImage::find_export(string_view name, Ordinal ordinal) const {
+    if (name.empty()) {
+        for (const auto& e : exports_)
+            if (e.ordinal == ordinal) return &e;
+        return nullptr;
+    }
+    const auto it = std::lower_bound(exports_.begin(), exports_.end(), name,
+        [](const auto& e, string_view n) { return e.name < n; });
+    return it != exports_.end() && it->name == name ? &*it : nullptr;
+}
+
+void PeImage::map(Memory& memory, Va base) const {
+    check_base(base, size_);
+    const auto delta = base - preferred_base_;
+    if (delta && !relocatable_) fail("image has no usable relocations");
+    memory.map(base, size_, Read | Write);
+    try {
+        for (const auto& segment : segments_)
+            memory.write(base + segment.rva, segment.data.data(), segment.data.size());
+        if (delta) {
+            for (const auto& [rva, width] : relocations_) {
+                const auto at = base + rva;
+                if (width == 8) memory.write(at, memory.read<Va>(at) + delta);
+                else memory.write(at, memory.read<Rva>(at) + static_cast<Rva>(delta));
+            }
+        }
+        // Coalesce equal permissions across 4 KiB guest pages. Gaps remain
+        // reserved and inaccessible even within one native 16 KiB page.
+        for (std::size_t start = 0; start < page_rights_.size();) {
+            const auto rights = page_rights_[start];
+            auto end = start + 1;
+            while (end < page_rights_.size() && page_rights_[end] == rights) ++end;
+            memory.protect(base + start * page_size, (end - start) * page_size, rights);
+            start = end;
+        }
+    } catch (...) {
+        memory.unmap(base, size_);
+        throw;
+    }
+}
+
+void PeImage::bind(Memory& memory, Va base, const ImportResolver& resolve,
+                   const ModuleResolver& eager_delay) const {
+    check_base(base, size_);
+    std::map<Rva, Va> patches;
+    std::map<Va, unsigned> pages;
+    auto patch = [&](Rva rva, Va value) {
+        if (!patches.emplace(rva, value).second) fail("duplicate import address");
+        const Va last = (base + rva + 7) & ~(page_size - 1);
+        for (Va page = (base + rva) & ~(page_size - 1); page <= last; page += page_size)
+            pages.try_emplace(page, None);
+    };
+    for (const auto& item : imports_) {
+        if (item.delayed) {
+            if (!eager_delay) continue;
+            if (!patches.contains(item.module_handle_rva)) {
+                const auto handle = eager_delay(item.dll);
+                if (!handle) fail("unresolved delay module " + item.dll);
+                patch(item.module_handle_rva, handle);
+            }
+        }
+        const auto value = resolve(item.dll, item.symbol, item.ordinal);
+        if (!value) {
+            const auto symbol = item.symbol.empty() ? "#" + std::to_string(item.ordinal) : item.symbol;
+            fail("unresolved import " + item.dll + "!" + symbol);
+        }
+        patch(item.iat_rva, value);
+    }
+    Rva end = 0;
+    for (const auto& [rva, _] : patches) {
+        if (rva < end) fail("overlapping import addresses");
+        end = rva + 8;
+    }
+
+    auto changed = pages.begin();
+    auto restore = [&] {
+        for (auto it = pages.begin(); it != changed; ++it)
+            memory.protect(it->first, page_size, it->second);
+    };
+    try {
+        for (; changed != pages.end(); ++changed)
+            changed->second = memory.protect(changed->first, page_size, Read | Write);
+        for (const auto& [rva, value] : patches)
+            memory.write(base + rva, value);
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+}
+
+} // namespace transmute::win64

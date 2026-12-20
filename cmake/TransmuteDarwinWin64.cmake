@@ -6,6 +6,14 @@ add_library(win64_host
 target_include_directories(win64_host PUBLIC src)
 target_compile_options(win64_host PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(win64_pe src/fx/loader/pe.cpp src/win64/loader/pe.cpp)
+target_link_libraries(win64_pe PUBLIC win64_host)
+target_compile_options(win64_pe PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(win64_oracle src/win64/x64/decode.cpp src/win64/x64/interpret.cpp)
+target_link_libraries(win64_oracle PUBLIC win64_host)
+target_compile_options(win64_oracle PRIVATE -Wall -Wextra -Wpedantic)
+
 if(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     function(win64_test name file)
@@ -14,6 +22,9 @@ if(BUILD_TESTING)
         add_test(NAME win64_${name} COMMAND win64_${name})
         set_tests_properties(win64_${name} PROPERTIES TIMEOUT 30)
     endfunction()
+    win64_test(oracle_tests x64/oracle_tests.cpp win64_oracle)
+    win64_test(pe_tests loader/pe_tests.cpp win64_pe)
+    win64_test(fault_probe host/fault_probe.cpp win64_host)
     win64_test(memory_tests host/memory_tests.cpp win64_host)
     win64_test(jit_probe host/jit_probe.cpp win64_host)
     add_test(NAME win64_hardened_jit COMMAND sh

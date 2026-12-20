@@ -1,0 +1,9 @@
+LIBRARY fixture
+EXPORTS
+    ordinal_answer @37 NONAME
+    named_answer @38
+    forward=KERNEL32.GetLastError
+    ordinal_forward=other.#17
+    anchor DATA
+    pointer DATA
+    on_tls

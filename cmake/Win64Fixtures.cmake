@@ -48,3 +48,6 @@ add_test(NAME win64_pe_toolchain
     COMMAND "${WIN64_llvm_readobj}" --file-headers "${guest_dir}/compute.exe")
 set_tests_properties(win64_pe_toolchain PROPERTIES
     PASS_REGULAR_EXPRESSION "IMAGE_FILE_MACHINE_AMD64.*Magic: 0x20B")
+add_test(NAME win64_loader_linked COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/win64/loader/linked.py"
+    "${WIN64_clang}" "${WIN64_lld_link}" "$<TARGET_FILE:win64_pe_tests>" "${CMAKE_CURRENT_BINARY_DIR}")

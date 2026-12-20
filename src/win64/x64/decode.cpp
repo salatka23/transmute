@@ -1,0 +1,353 @@
+#include "win64/x64/x64.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <sstream>
+
+namespace transmute::win64 {
+namespace {
+
+using Word = std::uint64_t;
+using Byte = std::uint8_t;
+constexpr std::array alu{Op::Add, Op::Or, Op::Adc, Op::Sbb, Op::And, Op::Sub, Op::Xor, Op::Cmp};
+constexpr std::array shifts{Op::Rol, Op::Ror, Op::Rcl, Op::Rcr, Op::Shl, Op::Shr, Op::Shl, Op::Sar};
+constexpr std::array bitops{Op::Bt, Op::Bts, Op::Btr, Op::Btc};
+
+Operand literal(Word value, unsigned width) {
+    Operand o;
+    o.kind = Kind::Imm;
+    o.width = width;
+    o.imm = value & (UINT64_MAX >> (64 - width));
+    return o;
+}
+
+bool lockable(Op op) {
+    switch (op) {
+    case Op::Add: case Op::Adc: case Op::Sub: case Op::Sbb:
+    case Op::And: case Op::Or: case Op::Xor: case Op::Xadd: case Op::Cmpxchg:
+    case Op::Inc: case Op::Dec: case Op::Not: case Op::Neg:
+    case Op::Bts: case Op::Btr: case Op::Btc: case Op::Xchg:
+        return true;
+    default: return false;
+    }
+}
+
+class Decoder {
+public:
+    Decoder(const Memory& memory, Word rip) : memory_(memory) { d_.next = d_.rip = rip; }
+
+    Decoded run() {
+        for (;;) {
+            const Byte b = byte();
+            if ((b & 0xf0) == 0x40) { rex_ = b; continue; }
+            switch (b) {
+            case 0x66: short_ = true; break;
+            case 0x67: d_.addr32 = true; break;
+            case 0x65: gs_ = true; break;
+            case 0x64: fail("unsupported FS prefix");
+            case 0x2e: case 0x36: case 0x3e: case 0x26: break;
+            case 0xf0: d_.lock = true; break;
+            case 0xf2: case 0xf3: d_.rep = b; break;
+            default:
+                primary(b);
+                if (d_.lock && (d_.dst.kind != Kind::Mem || !lockable(d_.op))) fail("invalid LOCK");
+                return d_;
+            }
+            // Only a REX immediately preceding the opcode takes effect.
+            rex_ = 0;
+        }
+    }
+
+private:
+    struct ModRM { Byte group; Operand reg, rm; };
+    const Memory& memory_;
+    Decoded d_{};
+    bool short_{}, gs_{};
+    Byte rex_{};
+    Byte bytes_[15]{};
+
+    [[noreturn]] void fail(const char* reason = "unsupported opcode") const {
+        std::ostringstream s;
+        s << "x64 " << reason << " at 0x" << std::hex << d_.rip << " [";
+        for (Word i = 0; i < d_.next - d_.rip; ++i) {
+            if (i) s << ' ';
+            if (bytes_[i] < 16) s << '0';
+            s << unsigned(bytes_[i]);
+        }
+        throw std::runtime_error(s.str() + "]");
+    }
+
+    Byte byte() {
+        const auto n = d_.next - d_.rip;
+        if (n >= sizeof(bytes_)) fail("instruction exceeds 15 bytes");
+        memory_.fetch(d_.next, &bytes_[n], 1);
+        ++d_.next;
+        return bytes_[n];
+    }
+
+    Word raw(unsigned bits, bool extend = false) {
+        Word result = 0;
+        for (unsigned i = 0; i < bits; i += 8) result |= Word{byte()} << i;
+        if (!extend) return result;
+        const Word sign = Word{1} << (bits - 1);
+        return (result ^ sign) - sign;
+    }
+
+    Operand imm(unsigned width, unsigned encoded = 0) {
+        // Most 64-bit ALU opcodes have a sign-extended 32-bit immediate.
+        const auto bits = encoded ? encoded : std::min(width, 32u);
+        return literal(raw(bits, bits < width), width);
+    }
+
+    unsigned size() const { return (rex_ & 8) ? 64 : short_ ? 16 : 32; }
+    unsigned even_byte(Byte b) const { return (b & 1) ? size() : 8; }
+    unsigned stack_width() const { return short_ ? 16 : 64; }
+
+    Operand reg(unsigned index, unsigned bits) const {
+        Operand o;
+        o.kind = Kind::Reg;
+        o.width = bits;
+        o.high = !rex_ && bits == 8 && index >= 4 && index < 8;
+        o.reg = index - (o.high ? 4 : 0);
+        return o;
+    }
+
+    Operand opcode_reg(Byte b, unsigned bits) const { return reg((b & 7) | ((rex_ & 1) << 3), bits); }
+
+    Operand mem(unsigned width) const {
+        Operand o;
+        o.kind = Kind::Mem;
+        o.width = width;
+        o.mem.gs = gs_;
+        o.mem.addr32 = d_.addr32;
+        return o;
+    }
+
+    // Decode addresses symbolically. RIP-relative displacements use d.next
+    // after any trailing immediate, and POP [rsp+...] uses the updated RSP.
+    ModRM modrm(unsigned bits, unsigned reg_bits = 0) {
+        const Byte b = byte(), mode = b >> 6, rm = b & 7, group = (b >> 3) & 7;
+        ModRM m{group, reg(group | ((rex_ & 4) << 1), reg_bits ? reg_bits : bits), {}};
+        if (mode == 3) {
+            m.rm = opcode_reg(b, bits);
+            return m;
+        }
+        m.rm = mem(bits);
+        auto& a = m.rm.mem;
+        if (rm == 4) {
+            const Byte sib = byte();
+            a.scale = 1u << (sib >> 6);
+            const Byte index = ((sib >> 3) & 7) | ((rex_ & 2) << 2);
+            if (index != Rsp) a.index = index;
+            if (mode || (sib & 7) != 5) a.base = (sib & 7) | ((rex_ & 1) << 3);
+        } else if (mode == 0 && rm == 5) {
+            a.rip_relative = true;
+        } else {
+            a.base = rm | ((rex_ & 1) << 3);
+        }
+        if (mode == 1 || mode == 2 || a.base == no_reg)
+            a.disp = std::bit_cast<std::int64_t>(raw(mode == 1 ? 8 : 32, true));
+        return m;
+    }
+
+    void set(Op op, Operand dst = {}, Operand src = {}, Operand aux = {}) {
+        d_.op = op;
+        d_.dst = dst;
+        d_.src = src;
+        d_.aux = aux;
+    }
+
+    void binary(Op op, unsigned bits, bool to_reg = false) {
+        const auto m = modrm(bits);
+        if (to_reg) set(op, m.reg, m.rm);
+        else set(op, m.rm, m.reg);
+    }
+
+    void relative(Op op, unsigned bits, Byte cc = 0) {
+        const auto offset = raw(bits, true);
+        set(op, literal(d_.next + offset, 64));
+        d_.cc = cc;
+    }
+
+    void primary(Byte b) {
+        const auto w = size(), bw = even_byte(b);
+        if (b < 0x40 && (b & 7) <= 5) {
+            const auto op = alu[b >> 3];
+            if (b & 4) set(op, reg(Rax, bw), imm(bw));
+            else binary(op, bw, b & 2);
+            return;
+        }
+        if (b >= 0x50 && b <= 0x5f) return set(b & 8 ? Op::Pop : Op::Push, opcode_reg(b, stack_width()));
+        if (b >= 0x70 && b <= 0x7f) return relative(Op::Jcc, 8, b & 15);
+        if (b >= 0x90 && b <= 0x97) {
+            const auto other = opcode_reg(b, w);
+            if (other.reg == Rax) return set(Op::Nop);
+            return set(Op::Xchg, reg(Rax, w), other);
+        }
+        if (b >= 0xb0 && b <= 0xbf) {
+            const auto bits = b & 8 ? w : 8;
+            return set(Op::Mov, opcode_reg(b, bits), imm(bits, bits));
+        }
+        switch (b) {
+        case 0x0f: return extended(byte());
+        case 0x63: {
+            const auto m = modrm(std::min(w, 32u), w);
+            return set(Op::Movsx, m.reg, m.rm);
+        }
+        case 0x68: case 0x6a: return set(Op::Push, imm(stack_width(), b == 0x6a ? 8 : 0));
+        case 0x69: case 0x6b: {
+            const auto m = modrm(w);
+            return set(Op::Imul, m.reg, m.rm, imm(w, b == 0x6b ? 8 : 0));
+        }
+        case 0x80: case 0x81: case 0x83: {
+            const auto m = modrm(bw);
+            return set(alu[m.group], m.rm, imm(bw, b == 0x83 ? 8 : 0));
+        }
+        case 0x84: case 0x85: return binary(Op::Test, bw);
+        case 0x86: case 0x87: return binary(Op::Xchg, bw);
+        case 0x88: case 0x89: case 0x8a: case 0x8b: return binary(Op::Mov, bw, b & 2);
+        case 0x8d: {
+            const auto m = modrm(w);
+            if (m.rm.kind != Kind::Mem) fail("invalid LEA");
+            return set(Op::Lea, m.reg, m.rm);
+        }
+        case 0x8f: {
+            const auto m = modrm(stack_width());
+            if (m.group) fail();
+            return set(Op::Pop, m.rm);
+        }
+        case 0x98: return set(Op::Cbw, reg(Rax, w), reg(Rax, w / 2));
+        case 0x99: return set(Op::Cwd, reg(Rdx, w), reg(Rax, w));
+        case 0x9c: return set(Op::Pushf, literal(0, stack_width()));
+        case 0x9d: return set(Op::Popf, literal(0, stack_width()));
+        case 0x9e: return set(Op::Sahf);
+        case 0x9f: return set(Op::Lahf);
+        case 0xa0: case 0xa1: case 0xa2: case 0xa3: {
+            auto o = mem(bw);
+            o.mem.disp = std::bit_cast<std::int64_t>(raw(d_.addr32 ? 32 : 64));
+            if (b & 2) return set(Op::Mov, o, reg(Rax, bw));
+            return set(Op::Mov, reg(Rax, bw), o);
+        }
+        case 0xa8: case 0xa9: return set(Op::Test, reg(Rax, bw), imm(bw));
+        case 0xa4: case 0xa5: case 0xa6: case 0xa7: case 0xaa: case 0xab:
+        case 0xac: case 0xad: case 0xae: case 0xaf: {
+            constexpr std::array ops{Op::Movs, Op::Cmps, Op::Test, Op::Stos, Op::Lods, Op::Scas};
+            auto src = mem(bw), dst = mem(bw);
+            src.mem.base = Rsi;
+            dst.mem.base = Rdi;
+            dst.mem.gs = false;
+            return set(ops[(b - 0xa4) >> 1], dst, src);
+        }
+        case 0xc0: case 0xc1: case 0xd0: case 0xd1: case 0xd2: case 0xd3: {
+            const auto m = modrm(bw);
+            return set(shifts[m.group], m.rm, b < 0xd0 ? imm(8) : b & 2 ? reg(Rcx, 8) : literal(1, 8));
+        }
+        case 0xc2: return set(Op::Ret, {}, imm(16));
+        case 0xc3: return set(Op::Ret);
+        case 0xc6: case 0xc7: {
+            const auto m = modrm(bw);
+            if (m.group) fail();
+            return set(Op::Mov, m.rm, imm(bw));
+        }
+        case 0xc9: return set(Op::Leave, reg(Rbp, stack_width()));
+        case 0xcc: return set(Op::Int3);
+        case 0xe0: case 0xe1: case 0xe2: return relative(Op::Loop, 8, b & 3);
+        case 0xe3: return relative(Op::Jcxz, 8);
+        case 0xe8: return relative(Op::Call, 32);
+        case 0xe9: return relative(Op::Jmp, 32);
+        case 0xeb: return relative(Op::Jmp, 8);
+        case 0xf5: return set(Op::Cmc);
+        case 0xf6: case 0xf7: {
+            const auto m = modrm(bw);
+            switch (m.group) {
+            case 0: case 1: return set(Op::Test, m.rm, imm(bw));
+            case 2: return set(Op::Not, m.rm);
+            case 3: return set(Op::Neg, m.rm);
+            case 4: return set(Op::Mul, {}, m.rm);
+            case 5: return set(Op::Imul, {}, m.rm);
+            case 6: return set(Op::Div, {}, m.rm);
+            case 7: return set(Op::Idiv, {}, m.rm);
+            }
+            fail();
+        }
+        case 0xf8: return set(Op::Clc);
+        case 0xf9: return set(Op::Stc);
+        case 0xfc: return set(Op::Cld);
+        case 0xfd: return set(Op::Std);
+        case 0xfe: case 0xff: {
+            auto m = modrm(bw);
+            if (m.group < 2) return set(m.group ? Op::Dec : Op::Inc, m.rm);
+            if (b == 0xfe) fail();
+            m.rm.width = m.group == 6 ? stack_width() : 64;
+            if (m.group == 2) return set(Op::Call, m.rm);
+            if (m.group == 4) return set(Op::Jmp, m.rm);
+            if (m.group == 6) return set(Op::Push, m.rm);
+            fail();
+        }
+        default: fail();
+        }
+    }
+
+    void extended(Byte b) {
+        const auto w = size();
+        if (b >= 0x40 && b <= 0x4f) {
+            d_.cc = b & 15;
+            return binary(Op::Cmov, w, true);
+        }
+        if (b >= 0x80 && b <= 0x8f) return relative(Op::Jcc, 32, b & 15);
+        if (b >= 0x90 && b <= 0x9f) {
+            d_.cc = b & 15;
+            return set(Op::Setcc, modrm(8).rm);
+        }
+        if (b >= 0xc8 && b <= 0xcf && w >= 32) return set(Op::Bswap, opcode_reg(b, w));
+        switch (b) {
+        case 0x0b: return set(Op::Ud2);
+        case 0x18: case 0x1f: modrm(w); return set(Op::Nop);
+        case 0x1e: {
+            const auto mod = byte();
+            if (d_.rep == 0xf3 && (mod == 0xfa || mod == 0xfb)) return set(Op::Nop);
+            fail();
+        }
+        case 0x31: return set(Op::Rdtsc);
+        case 0xa2: return set(Op::Cpuid);
+        case 0xa3: case 0xab: case 0xb3: case 0xbb: return binary(bitops[(b >> 3) & 3], w);
+        case 0xa4: case 0xa5: case 0xac: case 0xad: {
+            const auto m = modrm(w);
+            return set(b & 8 ? Op::Shrd : Op::Shld, m.rm, m.reg, b & 1 ? reg(Rcx, 8) : imm(8));
+        }
+        case 0xae: {
+            const auto m = modrm(w);
+            if (m.rm.kind == Kind::Reg && m.group >= 5) return set(Op::Fence);
+            fail();
+        }
+        case 0xaf: return binary(Op::Imul, w, true);
+        case 0xb0: case 0xb1: return binary(Op::Cmpxchg, even_byte(b));
+        case 0xb6: case 0xb7: case 0xbe: case 0xbf: {
+            const auto m = modrm(b & 1 ? 16 : 8, w);
+            return set(b & 8 ? Op::Movsx : Op::Movzx, m.reg, m.rm);
+        }
+        case 0xb8:
+            if (d_.rep == 0xf3) return binary(Op::Popcnt, w, true);
+            fail();
+        case 0xba: {
+            const auto m = modrm(w);
+            if (m.group < 4) fail();
+            return set(bitops[m.group - 4], m.rm, imm(8));
+        }
+        case 0xbc: case 0xbd:
+            if (d_.rep == 0xf3) return binary(b & 1 ? Op::Lzcnt : Op::Tzcnt, w, true);
+            return binary(b & 1 ? Op::Bsr : Op::Bsf, w, true);
+        case 0xc0: case 0xc1: return binary(Op::Xadd, even_byte(b));
+        default: fail();
+        }
+    }
+};
+
+} // namespace
+
+Decoded decode(const Memory& memory, std::uint64_t rip) {
+    return Decoder(memory, rip).run();
+}
+
+} // namespace transmute::win64
