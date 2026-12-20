@@ -372,6 +372,14 @@ void Memory::read(Va address, void* dst, std::size_t size) const {
     impl_->load(address, dst, size, Read);
 }
 
+void Memory::read_for_update(Va address, void* dst, std::size_t size) const {
+    std::lock_guard lock(impl_->mutex);
+    // Guard consumption and the first inaccessible byte must describe
+    // the modifying access in the guest exception record.
+    impl_->validate(address, size, Write);
+    impl_->load(address, dst, size, Read);
+}
+
 void Memory::fetch(Va address, void* dst, std::size_t size) const {
     std::lock_guard lock(impl_->mutex);
     impl_->load(address, dst, size, Execute);

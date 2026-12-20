@@ -29,9 +29,10 @@ void merge(Word& flags, Word which, Word update) {
     flags = (flags & ~which) | update;
 }
 
-Word load(const Memory& memory, Word address, unsigned bits) {
+Word load(const Memory& memory, Word address, unsigned bits, bool update = false) {
     Word result{};
-    memory.read(address, &result, bits / 8);
+    if (update) memory.read_for_update(address, &result, bits / 8);
+    else memory.read(address, &result, bits / 8);
     return result;
 }
 
@@ -135,9 +136,10 @@ void modify(Cpu& cpu, Memory& memory, const Decoded& d) {
     if (dst.kind == Kind::Mem && (d.lock || d.op == Op::Xchg)) {
         memory.atomic_update(address, bits / 8, transform);
     } else {
-        const Word value = transform(dst.kind == Kind::Mem ? load(memory, address, bits)
+        const bool update = d.op != Op::Cmp && d.op != Op::Test && d.op != Op::Bt;
+        const Word value = transform(dst.kind == Kind::Mem ? load(memory, address, bits, update)
                                                            : get(cpu, memory, d, dst));
-        if (d.op != Op::Cmp && d.op != Op::Test && d.op != Op::Bt) {
+        if (update) {
             if (dst.kind == Kind::Mem) store(memory, address, value, bits);
             else {
                 // Register XADD permits both operands to name the same register.
@@ -205,7 +207,8 @@ void shift(Cpu& cpu, Memory& memory, const Decoded& d) {
     const auto full = mask(bits);
     const bool two = d.op == Op::Shld || d.op == Op::Shrd;
     const auto count = get(cpu, memory, d, two ? d.aux : d.src) & (bits == 64 ? 63 : 31);
-    const auto original = get(cpu, memory, d, d.dst);
+    const auto original = d.dst.kind == Kind::Mem
+        ? load(memory, effective_address(cpu,d,d.dst), bits, true) : get(cpu, memory, d, d.dst);
     Word result = original, flags = cpu.rflags;
     const bool through = d.op == Op::Rcl || d.op == Op::Rcr;
     const bool rotate = through || d.op == Op::Rol || d.op == Op::Ror;

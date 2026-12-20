@@ -340,6 +340,71 @@ void wide_compare_exchange(Pair& p) {
     }
 }
 
+void read_modify_write_faults(Pair& p) {
+    // A modifying destination needs write permission even on failing
+    // CMPXCHG or a masked shift count of zero. CMP/TEST/BT and the source
+    // of an untaken CMOV instead require only read access.
+    struct AccessCase { Bytes op; bool update; };
+    const AccessCase cases[]{
+        {{0x01,0x17},true}, {{0x11,0x17},true}, {{0x19,0x17},true}, {{0x29,0x17},true},
+        {{0x09,0x17},true}, {{0x21,0x17},true}, {{0x31,0x17},true}, {{0xf7,0x17},true},
+        {{0xf7,0x1f},true}, {{0xff,0x07},true}, {{0xff,0x0f},true},
+        {{0x0f,0xab,0x17},true}, {{0x0f,0xb3,0x17},true}, {{0x0f,0xbb,0x17},true},
+        {{0x0f,0xc1,0x17},true}, {{0x0f,0xb1,0x17},true}, {{0x87,0x17},true},
+        {{0xc1,0x27,32},true}, {{0xd1,0x2f},true}, {{0xd1,0x3f},true},
+        {{0xd1,0x07},true}, {{0xd1,0x0f},true}, {{0xd1,0x17},true}, {{0xd1,0x1f},true},
+        {{0x0f,0xa4,0x17,1},true}, {{0x0f,0xac,0x17,1},true},
+        {{0xf0,0x01,0x17},true}, {{0xf0,0x0f,0xb1,0x17},true},
+        {{0x39,0x17},false}, {{0x85,0x17},false}, {{0x0f,0xa3,0x17},false},
+        {{0x0f,0x44,0x17},false}, {{0x6b,0x17,3},false}, {{0x03,0x17},false}
+    };
+    struct Page { unsigned rights; Va offset; };
+    unsigned caught{};
+    const auto start = std::chrono::steady_clock::now();
+    for (const auto& test : cases) {
+        Bytes block{0x83,0xc3,1};
+        block.insert(block.end(),test.op.begin(),test.op.end());
+        block.insert(block.end(),{0x31,0xc0});
+        p.install(block);
+        for (const auto scenario : {Page{None,0},Page{Write,0},Page{Read,0},
+                                    Page{Read | Write | Guard,0},Page{Read | Write,page_size-2}}) {
+            if (!test.update && scenario.rights == Read) continue;
+            for (auto engine : {&p.interp,&p.jit}) {
+                auto& memory = engine == &p.interp ? p.reference : p.translated;
+                const auto snapshot = memory.read<std::array<std::uint8_t,page_size>>(data);
+                memory.protect(data,page_size,scenario.rights);
+                const auto generation = memory.generation(data);
+                const auto expected = test.update && scenario.rights != Write ? Write : Read;
+                const bool guard = scenario.rights & Guard;
+                Cpu c;
+                c.rip = code;
+                c.gpr[Rax] = 0x1122334455667788;
+                c.gpr[Rdx] = 1;
+                c.gpr[Rbx] = 0x7fffffff;
+                c.gpr[Rdi] = data + scenario.offset;
+                const auto before = engine->counters().instructions();
+                bool fault = false;
+                try {
+                    if (engine == &p.interp) engine->step(c,1);
+                    engine->step(c,3);
+                } catch (const MemoryFault& e) {
+                    fault = e.address == (scenario.offset ? end : data) && e.access == expected && e.guard == guard;
+                }
+                check(fault && c.rip == code+3 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                      c.gpr[Rax] == 0x1122334455667788 && c.gpr[Rdx] == 1 &&
+                      engine->counters().instructions() == before+1 && !engine->counters().fallback &&
+                      (memory.generation(data) != generation) == guard &&
+                      memory.rights(data) == (scenario.rights & ~Guard),"RMW access or retirement on fault");
+                memory.protect(data,page_size,Read | Write);
+                check(memory.read<std::array<std::uint8_t,page_size>>(data) == snapshot,"partial RMW on fault");
+                ++caught;
+            }
+        }
+    }
+    const auto elapsed = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start);
+    std::printf("RMW/reader forms=%zu faults=%u fallback=0 time_ms=%.3f\n",std::size(cases),caught,elapsed.count());
+}
+
 void wide_faults(Pair& p) {
     struct FaultCase { Bytes op; Va at; unsigned rights, reason; };
     for (const auto& test : {
@@ -530,6 +595,7 @@ int main() try {
     timestamps_and_flush(pair);
     wide_compare_exchange(pair);
     wide_faults(pair);
+    read_modify_write_faults(pair);
     randomized(pair);
     fault_and_concurrency(pair);
     wide_concurrency(pair);

@@ -201,6 +201,9 @@ win64_fixture(file_io LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
 win64_integration(m3_jit_smc jit_smc)
 win64_integration(m3_seh seh)
+win64_fixture(rmw SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/rmw.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(rmw_exception rmw)
 win64_fixture(seh_callback LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"
     FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
 win64_integration(m3_seh_callback seh_callback)

@@ -8,6 +8,9 @@
 
 namespace transmute::win64::jit {
 
+// OR this bit into the scalar load byte count for an unlocked RMW destination.
+inline constexpr unsigned load_for_update = 0x100;
+
 struct Frame;
 using X87Entry = void (*)(Frame*, Cpu*, Va, unsigned) noexcept;
 const X87Entry* x87_entries() noexcept;

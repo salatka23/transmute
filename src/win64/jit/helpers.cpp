@@ -10,7 +10,9 @@ namespace {
 Va load(Frame* f, Va address, unsigned bytes) noexcept {
     Va result{};
     try {
-        f->memory->read(address, &result, bytes);
+        if (bytes & load_for_update)
+            f->memory->read_for_update(address,&result,bytes & ~load_for_update);
+        else f->memory->read(address, &result, bytes);
     } catch (...) {
         *f->error = std::current_exception();
         f->failed = 1;

@@ -90,6 +90,10 @@ public:
 
     // Check the whole range before any store, including cross-page stores.
     void read(Va address, void* dst, std::size_t size) const;
+    // Check an ordinary read-modify-write destination as a write at
+    // first access. Only the read is serialized here. LOCK instructions
+    // use atomic_update or compare_exchange_pair for the whole operation.
+    void read_for_update(Va address, void* dst, std::size_t size) const;
     void fetch(Va address, void* dst, std::size_t size) const;
     void write(Va address, const void* src, std::size_t size);
     // Check an exception-suppressed store without modifying guest bytes

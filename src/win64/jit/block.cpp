@@ -118,9 +118,9 @@ class Emitter : public IntegerCode {
     }
 
     // x1 contains the address. Scalar values are zero extended on load.
-    void read_memory(U dest, U bytes) {
+    void read_memory(U dest, U bytes, bool update = false) {
         mov(0, frame);
-        imm(2, bytes);
+        imm(2, bytes | (update ? load_for_update : 0));
         helper(offsetof(Frame, load));
         check();
         mov(dest, 0);
@@ -132,7 +132,7 @@ class Emitter : public IntegerCode {
         helper(offsetof(Frame, store));
         check();
     }
-    void get(const Decoded& d, const Operand& o, U dest) {
+    void get(const Decoded& d, const Operand& o, U dest, bool update = false) {
         switch (o.kind) {
         case Kind::Imm: imm(dest, o.imm); break;
         case Kind::Reg:
@@ -141,7 +141,7 @@ class Emitter : public IntegerCode {
             break;
         case Kind::Mem:
             address(d, o, 1);
-            read_memory(dest, o.width / 8);
+            read_memory(dest, o.width / 8, update);
             break;
         default: throw std::logic_error("unsupported JIT source");
         }
@@ -302,7 +302,7 @@ class Emitter : public IntegerCode {
         if (atomic) {
             address(d,d.dst,1);
             atomic_access(d);
-        } else get(d,d.dst,lhs);
+        } else get(d,d.dst,lhs,true);
         if (d.op == Op::Cmpxchg) {
             load(aux,cpu,reg(Rax));
             extract(aux,aux,bits);
@@ -365,7 +365,7 @@ class Emitter : public IntegerCode {
         if (memory) {
             mov(1,aux);
             if (d.lock) atomic_access(d);
-            else read_memory(lhs,bits / 8);
+            else read_memory(lhs,bits / 8,d.op != Op::Bt);
         } else get(d,d.dst,lhs);
         if (!d.lock && d.op != Op::Bt) {
             if (d.op == Op::Bts) rr(0x2a000000,result,lhs,rhs);
@@ -387,7 +387,8 @@ class Emitter : public IntegerCode {
         const bool three = d.aux.kind != Kind::None;
         const auto bits = d.dst.width;
         const bool wide = bits == 64;
-        if (!d.lock) get(d, three ? d.src : d.dst, lhs);
+        const bool update = d.op != Op::Test && d.op != Op::Cmp;
+        if (!d.lock) get(d, three ? d.src : d.dst, lhs, !three && update);
         if (d.src.kind == Kind::None) imm(rhs, 1);
         else get(d, three ? d.aux : d.src, rhs);
         if (d.lock) {
@@ -427,7 +428,7 @@ class Emitter : public IntegerCode {
         case Op::Rol: case Op::Ror: rotate(d); break;
         default: throw std::logic_error("unsupported JIT opcode");
         }
-        if (!d.lock && d.op != Op::Test && d.op != Op::Cmp) put(d, result);
+        if (!d.lock && update) put(d, result);
         if (live && d.op != Op::Not) update_flags(d.op,bits,lhs,rhs,result);
     }
 
@@ -669,14 +670,14 @@ class Emitter : public IntegerCode {
             put(d, result);
             break;
         case Op::Rcl: case Op::Rcr:
-            get(d,d.dst,lhs);
+            get(d,d.dst,lhs,true);
             get(d,d.src,rhs);
             rotate_carry(d);
             put(d,result);
             if (live) store(aux,cpu,flags_at);
             break;
         case Op::Shld: case Op::Shrd:
-            get(d,d.dst,lhs);
+            get(d,d.dst,lhs,true);
             get(d,d.aux,rhs);
             get(d,d.src,aux);
             double_shift(d);
