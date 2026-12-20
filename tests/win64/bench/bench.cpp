@@ -14,20 +14,32 @@
 using namespace transmute::win64;
 
 extern "C" unsigned entry(unsigned, unsigned);
+extern "C" unsigned suite(unsigned, unsigned, unsigned, const unsigned*);
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr unsigned seed = 0x12345678, rounds = 262144;
-// Independently evaluated with unbounded Python integer arithmetic, masking
-// the multiply/add and the rotate to 32 bits after every round.
-constexpr unsigned expected = 0xbe5145d0;
+constexpr unsigned seed = 0x12345678;
+constexpr Va data_address = 0x200000;
+struct Kernel {
+    std::string_view name;
+    unsigned rounds, checksum;
+};
+// Independent scalar arithmetic in reference.py. These values also guard
+// the standalone benchmark when run without the Python regression.
+constexpr Kernel kernels[]{
+    {"register",262144,0xbe5145d0}, {"indexed",131072,0x6af6af9f},
+    {"calls",131072,0xc05dca6d}, {"vector",131072,0x041b9dfe},
+};
 
-template<class F> double sample(F&& run) {
+template<class F> double sample(F&& run, unsigned expected) {
     auto begin = Clock::now();
     const auto value = run();
     auto end = Clock::now();
-    if (value != expected) throw std::runtime_error("kernel checksum mismatch");
+    if (value != expected) {
+        std::fprintf(stderr,"checksum %08x, expected %08x\n",static_cast<unsigned>(value),expected);
+        throw std::runtime_error("kernel checksum mismatch");
+    }
     return std::chrono::duration<double, std::micro>(end - begin).count();
 }
 
@@ -39,33 +51,47 @@ double median(std::vector<double> values) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc != 3 || (std::string_view(argv[2]) != "interp" && std::string_view(argv[2]) != "jit"))
-        throw std::runtime_error("usage: win64_bench kernel.exe jit|interp");
+    if ((argc != 3 && argc != 4) || (std::string_view(argv[2]) != "interp" && std::string_view(argv[2]) != "jit"))
+        throw std::runtime_error("usage: win64_bench file.exe jit|interp [register|indexed|calls|vector]");
+    const std::string_view name = argc == 4 ? argv[3] : "register";
+    unsigned kind = 0;
+    while (kind != std::size(kernels) && name != kernels[kind].name) ++kind;
+    if (kind == std::size(kernels)) throw std::runtime_error("unknown benchmark");
+    const auto rounds = kernels[kind].rounds;
+    const auto expected = kernels[kind].checksum;
     const auto mode = std::string_view(argv[2]) == "jit" ? Mode::Jit : Mode::Interpreter;
     Memory memory;
     const auto pe = PeImage::load(argv[1]);
     pe.map(memory, pe.preferred_base());
     memory.map(0x100000, 65536, Read | Write);
     GuestThread thread(memory, mode, 100000000);
-    constexpr std::array<Va,2> args{seed, rounds};
-    const auto native = [] { return entry(seed, rounds); };
+    alignas(4096) std::array<unsigned,1024> data;
+    for (unsigned i = 0; i < data.size(); ++i)
+        data[i] = (i+1) * 0x9e3779b1u ^ i * 0x6a09e667u;
+    memory.map(data_address,sizeof(data),Read | Write);
+    memory.write(data_address,data);
+    memory.protect(data_address,sizeof(data),Read);
+    const std::array<Va,4> args{seed, rounds, kind, data_address};
+    const auto native = [&] {
+        return kind ? suite(seed, rounds, kind, data.data()) : entry(seed, rounds);
+    };
     const auto guest = [&] {
         thread.cpu = {};
         thread.cpu.gpr[Rsp] = 0x110000;
         return thread.call(pe.preferred_base() + pe.entry_rva(), args, false);
     };
-    const auto cold_native = sample(native);
-    const auto cold_guest = sample(guest);
+    const auto cold_native = sample(native,expected);
+    const auto cold_guest = sample(guest,expected);
     const auto cold = thread.engine.counters();
     std::vector<double> times_native, times_guest, ratios;
     for (unsigned i = 0; i < 9; ++i) {
         double a,b;
         if (i % 2) {
-            b = sample(guest);
-            a = sample(native);
+            b = sample(guest,expected);
+            a = sample(native,expected);
         } else {
-            a = sample(native);
-            b = sample(guest);
+            a = sample(native,expected);
+            b = sample(guest,expected);
         }
         times_native.push_back(a);
         times_guest.push_back(b);
@@ -81,11 +107,11 @@ int main(int argc, char** argv) try {
     rusage usage{};
     if (getrusage(RUSAGE_SELF,&usage)) throw std::runtime_error("getrusage");
     auto [low,high] = std::minmax_element(ratios.begin(), ratios.end());
-    std::printf("engine=%s rounds=%u checksum=%08x samples=%zu cold_arm_us=%.3f cold_guest_us=%.3f "
+    std::printf("engine=%s kernel=%s rounds=%u checksum=%08x samples=%zu cold_arm_us=%.3f cold_guest_us=%.3f "
                 "arm_us=%.3f guest_us=%.3f native_pct=%.5f range=[%.5f,%.5f] "
                 "peak_rss_bytes=%ld cold_translations=%llu warm_translations=%llu code_bytes=%llu "
                 "jit_blocks=%llu jit_instructions=%llu interpreted=%llu fallback=%llu\n",
-                argv[2], rounds, expected, ratios.size(), cold_native,cold_guest,median(times_native),
+                argv[2], name.data(), rounds, expected, ratios.size(), cold_native,cold_guest,median(times_native),
                 median(times_guest),median(ratios),*low,*high,usage.ru_maxrss,cold.translations,
                 c.translations-cold.translations,c.code_bytes,c.jit_blocks,c.jit_instructions,c.interpreted,c.fallback);
     return 0;
