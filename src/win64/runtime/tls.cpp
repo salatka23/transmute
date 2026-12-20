@@ -112,6 +112,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         com_.thread_exit(teb);
         platform_.thread_exit(teb);
         signals_.thread_exit(teb);
+        crt_time_.thread_exit(teb);
         crt_locale_.thread_exit(teb);
         streams_.thread_exit(teb);
         std::lock_guard modules_lock(modules_mutex_);

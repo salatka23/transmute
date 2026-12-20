@@ -53,6 +53,7 @@ std::string name_group(Va list) {
 } // namespace
 
 bool Runtime::is_crt_data(std::string_view name) {
+    if (crt::Time::is_data(name)) return true;
     constexpr std::string_view exports[]{
         "_iob","_fmode","_commode","__initenv","__winitenv","_environ","_wenviron",
         "__argc","__argv","__wargv","_acmdln","_wcmdln","_HUGE","__pioinfo","_sys_nerr","_sys_errlist"
@@ -62,6 +63,7 @@ bool Runtime::is_crt_data(std::string_view name) {
 
 Va Runtime::crt_data(std::string_view name) {
     if (!is_crt_data(name)) return 0;
+    if (crt::Time::is_data(name)) return crt_time_.data(memory_,name);
     if (name == "_sys_nerr" || name == "_sys_errlist")
         return streams_.error_table(memory_,name=="_sys_nerr");
     if (name == "__pioinfo") return streams_.descriptor_table(memory_);
@@ -86,6 +88,7 @@ Va Runtime::crt_data(std::string_view name) {
 }
 
 std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& t) {
+    if (crt::Time::supports(name)) return crt_time_.dispatch(name,c,streams_,t.cpu.gs_base);
     if (crt::Locale::supports(name)) return crt_locale_.dispatch(name,c,streams_,t.cpu.gs_base);
     if (crt::Signals::supports(name)) return signals_.dispatch(name,c,t,streams_);
     if (name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp") {

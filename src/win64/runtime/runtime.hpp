@@ -27,6 +27,7 @@
 #include "win64/runtime/com.hpp"
 #include "win64/runtime/streams.hpp"
 #include "win64/runtime/crt_locale.hpp"
+#include "win64/runtime/crt_time.hpp"
 #include "win64/runtime/crt_signals.hpp"
 #include "win64/runtime/stl_sync.hpp"
 #include "win64/runtime/library_paths.hpp"
@@ -103,6 +104,7 @@ private:
     FunctionTables function_tables_;
     Streams streams_{files_,vm_};
     crt::Locale crt_locale_{vm_};
+    crt::Time crt_time_{vm_,crt_locale_};
     crt::Signals signals_{vm_};
     StlSync stl_sync_{memory_,vm_};
     SystemServices system_services_{files_,vm_};

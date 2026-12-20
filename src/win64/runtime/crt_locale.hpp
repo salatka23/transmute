@@ -22,6 +22,7 @@ public:
 
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Streams& streams, Va teb);
+    bool english_time(Va teb) const;
     void thread_exit(Va teb);
 
 private:

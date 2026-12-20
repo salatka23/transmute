@@ -1,0 +1,38 @@
+LIBRARY msvcr120.dll
+EXPORTS
+    _time64
+    _time32
+    _ftime64_s
+    _ftime32_s
+    _localtime64
+    _localtime32
+    _localtime64_s
+    _localtime32_s
+    _gmtime64
+    _gmtime32
+    _gmtime64_s
+    _gmtime32_s
+    _mktime64
+    _mktime32
+    _mkgmtime64
+    _mkgmtime32
+    _difftime64
+    _difftime32
+    asctime
+    asctime_s
+    _ctime64
+    _wctime64_s
+    strftime
+    wcsftime
+    _tzset
+    _get_timezone
+    _get_daylight
+    _get_dstbias
+    _get_tzname
+    _timezone DATA
+    _daylight DATA
+    _dstbias DATA
+    _tzname DATA
+    _errno
+    setlocale
+    printf
