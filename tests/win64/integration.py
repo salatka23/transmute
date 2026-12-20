@@ -55,6 +55,7 @@ EXPECTED = {
     "thread_times": b"thread CPU times and guest priorities OK\n",
     "desktop_services": b"GLU projection, serial team and offline devices OK\n",
     "crt_env": b"guest FILE and environment OK\r\nbinary LF\n",
+    "crt_float": b"CRT decimal parsing, rounding and scalar math OK\n",
     "crt_numbers": b"CRT integer ranges, bases and errno OK\n",
     "crt_strings": b"bounded CRT strings at 4 KiB page ends OK\n",
     "crt_startup": b"CRT heap, locks, argv, environment and exit tables OK\n",

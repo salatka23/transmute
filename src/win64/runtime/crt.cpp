@@ -344,7 +344,7 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         return data;
     }
     if (!name.empty() && (name.front()=='_' || (name.front()>='a' && name.front()<='z')))
-        return crt::math(name,c,t);
+        return crt::math(name,c,t,streams_);
     return std::nullopt;
 }
 

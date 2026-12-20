@@ -4,9 +4,12 @@
 
 #include <optional>
 
-namespace transmute::win64::crt {
+namespace transmute::win64 {
+class Streams;
+namespace crt {
 
 bool math_export(std::string_view name);
-std::optional<Va> math(std::string_view name, Call& call, GuestThread& thread);
+std::optional<Va> math(std::string_view name, Call& call, GuestThread& thread, Streams& streams);
 
-} // namespace transmute::win64::crt
+} // namespace crt
+} // namespace transmute::win64
