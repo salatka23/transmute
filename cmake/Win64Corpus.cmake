@@ -349,3 +349,14 @@ add_test(NAME win64_corpus_file_replace
 set_tests_properties(win64_corpus_file_replace PROPERTIES TIMEOUT 40)
 
 win64_test(file_replace_tests runtime/file_replace_tests.cpp win64_files)
+
+win64_import_library(fx_volume "${corpus_local}")
+win64_import_library(fx_nt_volume "${corpus_local}")
+win64_fixture(fx_volume SOURCE "${corpus_local}/volume.c" ENTRY entry
+    LIBS "${guest_dir}/fx_volume.lib" "${guest_dir}/fx_nt_volume.lib")
+add_test(NAME win64_corpus_volume
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/volume.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_volume.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_volume PROPERTIES TIMEOUT 40)
+
+win64_test(volume_tests runtime/volume_tests.cpp win64_files)

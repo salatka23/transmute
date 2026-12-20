@@ -34,7 +34,8 @@ constexpr std::string_view paired[]{
     "ReplaceFile", "CreateHardLink", "FindFirstFile", "FindFirstFileEx", "FindNextFile", "GetFullPathName",
     "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetLogicalDriveStrings", "GetDriveType",
     "GetDiskFreeSpace", "GetDiskFreeSpaceEx", "CreateFileMapping", "OpenFileMapping",
-    "GetFileSecurity", "SetFileSecurity", "GetFinalPathNameByHandle", "GetVolumePathName"
+    "GetFileSecurity", "SetFileSecurity", "GetFinalPathNameByHandle", "GetVolumePathName",
+    "GetVolumeInformation", "GetCompressedFileSize"
 };
 constexpr std::string_view plain[]{
     "CreateIoCompletionPort", "SetFileCompletionNotificationModes", "GetOverlappedResult",
@@ -44,7 +45,7 @@ constexpr std::string_view plain[]{
     "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
     "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
     "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
-    "GetFileInformationByHandleEx", "SetFileInformationByHandle",
+    "GetFileInformationByHandleEx", "SetFileInformationByHandle", "GetVolumeInformationByHandleW",
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
     "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile", "FlushViewOfFile",
     "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
@@ -63,7 +64,8 @@ std::string_view operation(std::string_view name) {
 
 Va failure(std::string_view op) {
     if (op == "CreateFile" || op.starts_with("FindFirst")) return UINT64_MAX;
-    if (op == "GetFileAttributes" || op == "GetFileSize" || op == "SetFilePointer") return UINT32_MAX;
+    if (op == "GetFileAttributes" || op == "GetFileSize" || op == "GetCompressedFileSize" ||
+        op == "SetFilePointer") return UINT32_MAX;
     if (op == "GetDriveType") return 1; // DRIVE_NO_ROOT_DIR
     return 0;
 }
@@ -128,7 +130,7 @@ void write_info(Memory& memory, Va address, const FileInfo& info, Layout layout)
     put(size_offset + 4, static_cast<Dword>(info.size));
     std::size_t length = 36;
     if (layout == Layout::handle) {
-        put(28, 0x54524e53u); // virtual C: volume
+        put(28, VolumeIdentity::serial);
         put(40, 1u);
         put(44, static_cast<Dword>(info.index >> 32));
         put(48, static_cast<Dword>(info.index));
@@ -536,6 +538,42 @@ struct FileApi::Impl {
     }
 
     Va disk(std::string_view op, Request r) {
+        if (op.starts_with("GetVolumeInformation")) {
+            if (op == "GetVolumeInformationByHandleW") {
+                (void)get<OpenFile>(r.arg(0));
+            } else if (r.arg(0)) {
+                const auto root = r.path(0);
+                if (root.empty() || (root.back() != u'\\' && root.back() != u'/') ||
+                    files.absolute(root) != u"C:\\") throw FileError(144, "volume root required");
+            }
+            // Both optional strings count the terminator in the capacity.
+            // Validate every output before publishing any part of the record.
+            const auto prepare = [&](unsigned index, std::u16string_view text) {
+                if (!r.arg(index)) return;
+                const auto size = (r.wide ? text.size() : utf8(text).size()) + 1;
+                if (r.dword(index + 1) < size) throw FileError(234, "volume name buffer too small");
+                r.call.memory.check_write(r.arg(index), size * (r.wide ? 2 : 1));
+            };
+            prepare(1, VolumeIdentity::label);
+            prepare(6, VolumeIdentity::filesystem);
+            for (unsigned i = 3; i <= 5; ++i)
+                if (r.arg(i)) r.call.memory.check_write(r.arg(i), sizeof(Dword));
+            if (r.arg(1)) r.string(VolumeIdentity::label, r.dword(2), r.arg(1));
+            if (r.arg(6)) r.string(VolumeIdentity::filesystem, r.dword(7), r.arg(6));
+            r.output(3, VolumeIdentity::serial);
+            r.output(4, VolumeIdentity::max_component);
+            r.output(5, VolumeIdentity::flags);
+            return 1;
+        }
+        if (op == "GetCompressedFileSize") {
+            // The virtual disk exposes neither compression nor sparse files.
+            // Host allocation and deduplication do not change its byte count.
+            const auto info = files.info(r.path(0));
+            if (info.attributes & 0x10) throw FileError(5, "directory has no compressed size");
+            r.output(1, Dword(info.size >> 32));
+            if (Dword(info.size) == UINT32_MAX) r.call.error(0);
+            return Dword(info.size);
+        }
         if (op=="GetVolumePathName") {
             const auto path=r.path(0);
             if (path.empty()) { r.call.error(0); return 0; }
@@ -797,7 +835,7 @@ struct FileApi::Impl {
             return section(op, r);
         if (op.ends_with("CurrentDirectory") || op.starts_with("GetLogicalDrive") ||
             op.starts_with("GetDiskFreeSpace") || op == "GetDriveType" || op == "GetFullPathName" ||
-            op == "GetTempPath" || op == "GetVolumePathName") return disk(op, r);
+            op == "GetTempPath" || op.starts_with("GetVolume") || op == "GetCompressedFileSize") return disk(op, r);
         if (op == "AreFileApisANSI") return ansi;
         if (op == "SetFileApisToOEM" || op == "SetFileApisToANSI") {
             ansi = op == "SetFileApisToANSI";

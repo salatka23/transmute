@@ -15,7 +15,6 @@ constexpr Dword bad_class = 0xc0000003u, bad_length = 0xc0000004u, bad_memory = 
 constexpr Dword bad_handle = 0xc0000008u, bad_parameter = 0xc000000du, no_file = 0xc000000fu;
 constexpr Dword bad_device = 0xc0000010u, unsupported = 0xc00000bbu, not_directory = 0xc0000103u;
 constexpr Dword overflow = 0x80000005u, no_more = 0x80000006u;
-constexpr Dword volume_id = 0x54524e53;
 Va allocation(const FileInfo& info) {
     return std::max(info.allocation_size,(info.size+page_size-1)&~(page_size-1));
 }
@@ -124,7 +123,7 @@ Bytes query(Files& files, OpenFile& object, Dword kind) {
         break;
     case 59: // FileIdInformation
         result.resize(24);
-        put(result, 0, Va{volume_id});
+        put(result, 0, Va{VolumeIdentity::serial});
         put(result, 8, info.index);
         break;
     case 71: // FileCaseSensitiveInformation
@@ -140,9 +139,9 @@ Bytes volume(Files& files, Dword kind) {
     Bytes result;
     switch (kind) {
     case 1: { // FileFsVolumeInformation
-        constexpr char16_t label[] = u"Transmute";
+        constexpr auto& label = VolumeIdentity::label;
         result.resize(18 + sizeof(label)-2);
-        put(result, 8, volume_id);
+        put(result, 8, VolumeIdentity::serial);
         put(result, 12, static_cast<Dword>(sizeof(label)-2));
         std::memcpy(result.data()+18, label, sizeof(label)-2);
         break;
@@ -163,10 +162,10 @@ Bytes volume(Files& files, Dword kind) {
         put(result, 0, 7u); // FILE_DEVICE_DISK
         break;
     case 5: { // FileFsAttributeInformation
-        constexpr char16_t fs[] = u"Transmute";
+        constexpr auto& fs = VolumeIdentity::filesystem;
         result.resize(12 + sizeof(fs)-2);
-        put(result, 0, 6u); // case-preserving, Unicode names
-        put(result, 4, 255u);
+        put(result, 0, VolumeIdentity::flags);
+        put(result, 4, VolumeIdentity::max_component);
         put(result, 8, static_cast<Dword>(sizeof(fs)-2));
         std::memcpy(result.data()+12, fs, sizeof(fs)-2);
         break;

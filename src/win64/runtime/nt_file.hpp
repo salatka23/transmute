@@ -9,6 +9,14 @@ namespace transmute::win64 {
 
 class Call;
 
+// One private C: per prefix. Advertise only guest filesystem guarantees
+// (preserved filename case and Unicode names), irrespective of host media.
+struct VolumeIdentity {
+    static constexpr char16_t label[] = u"Transmute";
+    static constexpr char16_t filesystem[] = u"Transmute";
+    static constexpr std::uint32_t serial = 0x54524e53, max_component = 255, flags = 0x02 | 0x04;
+};
+
 // FileApi owns both the Win32 descriptor and its NT directory cursor.
 // NtQuery... and ordinary Win32 operations share a position and access checks.
 struct OpenFile {

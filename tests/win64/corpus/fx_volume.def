@@ -1,0 +1,13 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    GetVolumeInformationW
+    GetVolumeInformationA
+    GetVolumeInformationByHandleW
+    GetCompressedFileSizeW
+    GetCompressedFileSizeA
+    GetFileInformationByHandle
+    GetFileInformationByHandleEx
+    GetLastError
+    SetLastError
+    CreateFileW
+    CloseHandle
