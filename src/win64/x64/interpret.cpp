@@ -1,5 +1,6 @@
 #include "win64/x64/features.hpp"
 #include "win64/x64/simd.hpp"
+#include "win64/x64/x87.hpp"
 
 #include <array>
 #include <atomic>
@@ -430,6 +431,12 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
     case Op::Int3: throw CpuFault(0x80000003, d.rip, "x64 INT3 breakpoint");
     case Op::Ud2: throw CpuFault(0xc000001d, d.rip, "x64 #UD illegal instruction");
     case Op::Simd: interpret_simd(cpu, memory, d); break;
+    case Op::X87: {
+        const auto& operand = d.dst.kind == Kind::Mem ? d.dst : d.src;
+        const auto address = operand.kind == Kind::Mem ? effective_address(cpu,d,operand) : 0;
+        x87::primitives.at(d.variant)(cpu,memory,address,d.aux.imm);
+        break;
+    }
     }
     cpu.rip = next;
 }

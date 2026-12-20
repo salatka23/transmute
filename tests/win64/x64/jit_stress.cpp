@@ -39,7 +39,7 @@ Outcome execute(Engine& engine, Cpu& cpu) {
 bool equal_state(const Cpu& x, const Cpu& y) {
     return x.rip == y.rip && x.rflags == y.rflags && x.gs_base == y.gs_base && x.mxcsr == y.mxcsr &&
            !std::memcmp(x.gpr,y.gpr,sizeof(x.gpr)) && !std::memcmp(x.xmm,y.xmm,sizeof(x.xmm)) &&
-           !std::memcmp(x.ymm_hi,y.ymm_hi,sizeof(x.ymm_hi));
+           !std::memcmp(x.ymm_hi,y.ymm_hi,sizeof(x.ymm_hi)) && x.x87 == y.x87;
 }
 
 template<std::size_t N>
@@ -62,6 +62,7 @@ void bias(std::mt19937_64& random, Bytes& bytes, unsigned n) {
     case 9: bytes[0] = 0xc4; bytes[1] = 0xe3; bytes[2] = random(); break;
     case 10: bytes[0] = 0x66; bytes[1] = 0x0f; bytes[2] = 0x38; break;
     case 11: bytes[0] = 0x66; bytes[1] = 0x0f; bytes[2] = 0x3a; break;
+    case 12: bytes[0] = 0xd8 | (bytes[0] & 7); break;
     }
 }
 
@@ -102,6 +103,12 @@ int main(int argc, char** argv) {
         }
         if (!jit::supported(d)) { ++no_lowering; continue; }
         if (d.op == Op::Simd) ++vectors;
+        if (d.op == Op::X87) {
+            initial.x87.control = (random() & 0x1f3f) | 0x40;
+            initial.x87.status = random() & 0x7f7f;
+            initial.x87.tags = random();
+            for (auto& r : initial.x87.regs) r = {random(),static_cast<std::uint16_t>(random())};
+        }
         auto a = initial, b = initial;
         const auto before = jit.counters().jit_blocks;
         try {

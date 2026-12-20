@@ -1,5 +1,7 @@
 #pragma once
 
+#include "win64/x64/x87_state.hpp"
+
 #include <cstdint>
 
 namespace transmute::win64 {
@@ -18,6 +20,7 @@ struct Cpu {
     alignas(16) std::uint8_t xmm[16][16]{};
     std::uint32_t mxcsr{0x1f80};
     alignas(16) std::uint8_t ymm_hi[16][16]{};
+    X87State x87{};
 };
 
 } // namespace transmute::win64

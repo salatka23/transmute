@@ -9,6 +9,8 @@
 namespace transmute::win64::jit {
 
 struct Frame;
+using X87Entry = void (*)(Frame*, Cpu*, Va, unsigned) noexcept;
+const X87Entry* x87_entries() noexcept;
 void vector_memory(Frame*, Va address, unsigned access, Va rip) noexcept;
 void commit_fp(Frame*, Cpu*, unsigned descriptor, unsigned fpsr, std::uint8_t* result) noexcept;
 void divide_wide(Frame*, Cpu*, unsigned tag, Va divisor) noexcept;
@@ -35,6 +37,7 @@ struct Frame {
     void (*divide)(Frame*, Cpu*, unsigned, Va){divide_wide};
     Va (*atomic)(Frame*, Va, unsigned, Va, Va, Va){atomic_update};
     void (*trap)(Frame*, Cpu*, unsigned){guest_trap};
+    const X87Entry* x87{x87_entries()};
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);

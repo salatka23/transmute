@@ -10,7 +10,8 @@ add_library(win64_pe src/fx/loader/pe.cpp src/win64/loader/pe.cpp)
 target_link_libraries(win64_pe PUBLIC win64_host)
 target_compile_options(win64_pe PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(win64_oracle src/win64/x64/decode.cpp src/win64/x64/interpret.cpp src/win64/x64/simd.cpp)
+add_library(win64_oracle src/win64/x64/decode.cpp src/win64/x64/interpret.cpp src/win64/x64/simd.cpp
+    src/win64/x64/x87.cpp)
 target_link_libraries(win64_oracle PUBLIC win64_host)
 target_compile_options(win64_oracle PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -88,6 +89,7 @@ if(BUILD_TESTING)
     win64_test(neon_fp_tests x64/neon_fp_tests.cpp win64_engine)
     win64_test(neon_tests x64/neon_tests.cpp win64_engine)
     win64_test(simd_tests x64/simd_tests.cpp win64_oracle)
+    win64_test(x87_tests x64/x87_tests.cpp win64_engine)
     win64_test(oracle_tests x64/oracle_tests.cpp win64_oracle)
     win64_test(pe_tests loader/pe_tests.cpp win64_pe)
     win64_test(fault_probe host/fault_probe.cpp win64_host)

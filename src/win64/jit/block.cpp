@@ -2,11 +2,29 @@
 #include "win64/jit/block.hpp"
 #include "win64/jit/neon.hpp"
 #include "win64/jit/loop.hpp"
+#include "win64/x64/x87.hpp"
 
+#include <array>
 #include <bit>
+#include <utility>
 
 namespace transmute::win64::jit {
 namespace {
+
+template<std::size_t Index>
+void x87_entry(Frame* frame, Cpu* cpu, Va at, unsigned controls) noexcept {
+    try {
+        x87::primitives[Index](*cpu,*frame->memory,at,controls);
+    } catch (...) {
+        *frame->error = std::current_exception();
+        frame->failed = 1;
+    }
+}
+
+template<std::size_t... I>
+constexpr auto make_x87_entries(std::index_sequence<I...>) {
+    return std::array<X87Entry,x87::count>{x87_entry<I>...};
+}
 
 bool branch(Op op) {
     return op == Op::Jmp || op == Op::Jcc || op == Op::Call || op == Op::Ret ||
@@ -16,7 +34,7 @@ bool branch(Op op) {
 
 bool may_fault(const Decoded& d) {
     return d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea)
-        || (d.op == Op::Simd && neon_fp(d)) || d.op == Op::Div || d.op == Op::Idiv
+        || d.op == Op::X87 || (d.op == Op::Simd && neon_fp(d)) || d.op == Op::Div || d.op == Op::Idiv
         || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop
         || d.op == Op::Leave || d.op == Op::Pushf || d.op == Op::Popf
         || d.op == Op::Int3 || d.op == Op::Ud2;
@@ -396,6 +414,50 @@ class Emitter : public IntegerCode {
         helper(offsetof(Frame, vector_io));
         check();
     }
+    void floating_stack(const Decoded& d) {
+        constexpr U base = offsetof(Cpu,x87), status = base + offsetof(X87State,status);
+        using enum x87::Action;
+        const auto action = static_cast<x87::Action>(d.variant);
+        switch (action) {
+        case Init:
+            static_assert(offsetof(X87State,control) == 0 && offsetof(X87State,status) == 2 &&
+                          offsetof(X87State,tags) == 4 && offsetof(X87State,opcode) == 6);
+            imm(9,0x0000ffff0000037f);
+            store(9,cpu,base);
+            store(zr,cpu,base + offsetof(X87State,ip));
+            store(zr,cpu,base + offsetof(X87State,dp));
+            return;
+        case Clear:
+            mem(0x79400000,9,cpu,status,2); // LDRH
+            imm(10,0x7f00);
+            rr(0x0a000000,9,9,10);
+            mem(0x79000000,9,cpu,status,2); // STRH
+            return;
+        case StatusAx:
+            mem(0x79400000,9,cpu,status,2);
+            mem(0x79000000,9,cpu,reg(Rax),2);
+            return;
+        case StoreStatus: case StoreControl:
+            address(d,d.dst,1);
+            mem(0x79400000,9,cpu,action == StoreStatus ? status : base,2);
+            write_memory(9,2);
+            return;
+        default: break;
+        }
+        // ARM has no binary80 data type. Select a specialized helper at
+        // translation time and pass the already computed guest address.
+        const auto& operand = d.dst.kind == Kind::Mem ? d.dst : d.src;
+        if (operand.kind == Kind::Mem) address(d,operand,2);
+        else mov(2,zr);
+        mov(0,frame);
+        mov(1,cpu);
+        imm(3,d.aux.imm);
+        load(16,frame,offsetof(Frame,x87));
+        load(16,16,8 * d.variant);
+        call(16);
+        check();
+    }
+
     void instruction(const Decoded& d, bool live) {
         if (may_fault(d)) {
             imm(9, d.rip);
@@ -403,6 +465,7 @@ class Emitter : public IntegerCode {
         }
         switch (d.op) {
         case Op::Nop: break;
+        case Op::X87: floating_stack(d); break;
         case Op::Simd:
             if (d.src.kind == Kind::Mem) vector_memory_access(d, d.src);
             if (neon_fp(d)) {
@@ -606,10 +669,16 @@ public:
 
 } // namespace
 
+const X87Entry* x87_entries() noexcept {
+    static constexpr auto table = make_x87_entries(std::make_index_sequence<x87::count>{});
+    return table.data();
+}
+
 bool supported(const Decoded& d) {
     // The decoder validates LOCK and restricts it to memory RMW operations.
     if (d.lock && d.dst.kind != Kind::Mem) return false;
     if (d.op == Op::Simd) return neon_supported(d) || neon_fp(d);
+    if (d.op == Op::X87) return d.variant < x87::count;
     switch (d.op) {
     case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Lea:
     case Op::Add: case Op::Sub: case Op::Adc: case Op::Sbb: case Op::Cmp: case Op::Test:

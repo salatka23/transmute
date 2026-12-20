@@ -46,7 +46,7 @@ enum class Op : std::uint16_t {
     Cpuid, Rdtsc, Fence, Int3, Ud2,
     // More SIMD operations share the integer address decoder. Lowerers can
     // decline a variant without treating it as an integer move or no-op.
-    Simd
+    Simd, X87
 };
 
 struct Decoded {

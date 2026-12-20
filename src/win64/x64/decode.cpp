@@ -1,4 +1,5 @@
 #include "win64/x64/x64.hpp"
+#include "win64/x64/x87.hpp"
 
 #include <algorithm>
 #include <array>
@@ -192,6 +193,7 @@ private:
             const auto bits = b & 8 ? w : 8;
             return set(Op::Mov, opcode_reg(b, bits), imm(bits, bits));
         }
+        if (b >= 0xd8 && b <= 0xdf) return floating_stack(b);
         switch (b) {
         case 0x0f: return extended(byte());
         case 0x63: {
@@ -222,6 +224,7 @@ private:
         }
         case 0x98: return set(Op::Cbw, reg(Rax, w), reg(Rax, w / 2));
         case 0x99: return set(Op::Cwd, reg(Rdx, w), reg(Rax, w));
+        case 0x9b: return x87_op(x87::Action::Wait);
         case 0x9c: return set(Op::Pushf, literal(0, stack_width()));
         case 0x9d: return set(Op::Popf, literal(0, stack_width()));
         case 0x9e: return set(Op::Sahf);
@@ -309,8 +312,36 @@ private:
         simd(byte());
     }
 
+    void x87_op(x87::Action op, Operand operand = {}, unsigned bits = 0, bool store = false) {
+        d_.variant = static_cast<std::uint16_t>(op);
+        operand.width = bits;
+        set(Op::X87,store ? operand : Operand{},store ? Operand{} : operand);
+    }
+
+    void floating_stack(Byte opcode) {
+        using enum x87::Action;
+        const auto offset = d_.next - d_.rip;
+        const auto m = modrm(16);
+        const auto second = bytes_[offset];
+        if (m.rm.kind == Kind::Mem) {
+            if (opcode == 0xd9 && m.group == 5) x87_op(LoadControl,m.rm,16);
+            else if (opcode == 0xd9 && m.group == 7) x87_op(StoreControl,m.rm,16,true);
+            else if (opcode == 0xdd && m.group == 7) x87_op(StoreStatus,m.rm,16,true);
+            else fail("unsupported x87 memory operation");
+        } else if (opcode == 0xdf && second == 0xe0) x87_op(StatusAx);
+        else if (opcode == 0xdb && second == 0xe2) x87_op(Clear);
+        else if (opcode == 0xdb && second == 0xe3) x87_op(Init);
+        else fail("unsupported x87 register operation");
+        d_.aux.imm = ((opcode & 7) << 8) | second;
+    }
+
     void mxcsr() {
         const auto m = modrm(32);
+        if (!d_.vex && !short_ && !d_.rep && m.rm.kind == Kind::Mem && m.group <= 1) {
+            x87_op(m.group ? x87::Action::Restore : x87::Action::Save,m.rm,4096,!m.group);
+            if (rex_ & 8) d_.aux.imm = x87::wide_pointer;
+            return;
+        }
         if (!d_.vex && m.rm.kind == Kind::Reg && m.group >= 5) return set(Op::Fence);
         if (m.rm.kind != Kind::Mem || (m.group != 2 && m.group != 3)) fail();
         d_.variant = 0xae;
