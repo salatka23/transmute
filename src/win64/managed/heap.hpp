@@ -55,12 +55,13 @@ struct Function {
 };
 
 struct Item {
-    enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak } tag;
+    enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak, List } tag;
     std::string exception_type; // first framework base for user-defined exceptions
     std::unique_ptr<Function> function;
     Value weak = Value::ref();
     Value inner = Value::ref();
     Token type{};
+    Word version{};
     Type content{}; // actual element or boxed type, including type arguments
     std::u16string text;
     std::vector<Value> elements;

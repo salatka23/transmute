@@ -200,6 +200,15 @@ void Metadata::tables() {
         in.pos += std::size_t{table.size} * table.rows;
         if (in.pos > tables_.size()) fail("truncated metadata table " + std::to_string(t));
     }
+    if (count(41)) {
+        enclosing_.resize(count(2)+1);
+        for (Word rid = 1; rid <= count(41); ++rid) {
+            const auto inner = cell(41,rid,0), outer = cell(41,rid,1);
+            if (!inner || !outer || inner > count(2) || outer > count(2) || inner == outer ||
+                enclosing_[inner]) fail("invalid NestedClass row");
+            enclosing_[inner] = 0x02000000 | outer;
+        }
+    }
     for (Word rid = 1; rid <= count(42); ++rid) {
         const auto owner = coded(cell(42,rid,2),GenericOwner);
         if (cell(42,rid,0) != arities_[owner]++ || arities_[owner] > 256)
@@ -311,11 +320,40 @@ Type Metadata::type_spec(Token token) const {
     return t;
 }
 
-std::string Metadata::type_name(Token token) const {
+// TypeRef.ResolutionScope and NestedClass describe the same nesting
+// relation on opposite sides of an assembly reference (II.22.32,38).
+Token Metadata::enclosing(Token token) const {
     const auto table = token >> 24, rid = token & 0xffffff;
-    if (table != 1 && table != 2) fail("unsupported type token 0x" + hex(token));
-    auto ns = string(cell(table,rid,2));
-    return (ns.empty() ? ns : ns+".") + string(cell(table,rid,1));
+    if (table == 1) {
+        const auto scope = cell(1,rid,0);
+        if ((scope&3) == 3) return 0x01000000 | (scope>>2);
+    } else if (table == 2 && rid < enclosing_.size()) return enclosing_[rid];
+    return 0;
+}
+
+bool Metadata::exported(Token token) const {
+    for (unsigned depth = 0; depth < 32; ++depth) {
+        const auto parent = enclosing(token);
+        if ((cell(2,token&0xffffff,0)&7) != (parent ? 2u : 1u)) return false;
+        if (!parent) return true;
+        token = parent;
+    }
+    fail("nested type limit");
+}
+
+std::string Metadata::type_name(Token token) const {
+    std::string result;
+    for (unsigned depth = 0; depth < 32; ++depth) {
+        const auto table = token >> 24, rid = token & 0xffffff;
+        if (table != 1 && table != 2) fail("unsupported type token 0x" + hex(token));
+        if (depth) result.insert(0,"+");
+        result.insert(0,string(cell(table,rid,1)));
+        auto ns = string(cell(table,rid,2));
+        if (!ns.empty()) result.insert(0,ns+".");
+        token = enclosing(token);
+        if (!token) return result;
+    }
+    fail("nested type limit");
 }
 
 Token Metadata::owner(Token member) const {

@@ -357,7 +357,8 @@ class Machine {
     Value initial(Type type) {
         if (type.kind != ValueType) return initial_scalar(type);
         type = assemblies_.definition(type);
-        if (!type.image || !type.image->record(type.token)) fail("unsupported managed value type");
+        if (!type.image || (!type.image->record(type.token) && !iterator_type(*type.image,type.token)))
+            fail("unsupported managed value type");
         return {0,Kind::Record,class_id(*type.image,type.token,{})};
     }
     Value storage(Value& record) {
@@ -509,6 +510,12 @@ class Machine {
             if (item.tag == Item::Sequence) return expected.image->type_name(expected.token) == "System.Array";
             if (item.tag == Item::Box && item.content.kind == ValueType)
                 return assemblies_.assignable({Class,0,item.content.token,item.content.image},expected);
+            if (item.tag == Item::List) {
+                const auto type = expected.image->type_name(expected.token);
+                return type == list_name || type == "System.Collections.Generic.IList`1" ||
+                       type == "System.Collections.Generic.IEnumerable`1" ||
+                       type == "System.Collections.Generic.ICollection`1" || type == "System.Collections.IEnumerable";
+            }
             if (item.tag == Item::Delegate) {
                 if (assemblies_.same(classes_.at(item.type-1).type(),expected)) return true;
                 const auto type = expected.image->type_name(expected.token);
@@ -868,7 +875,12 @@ class Machine {
         fail("unsupported managed member " + method.type + "::" + name);
     }
 
-    Value external(const Method& m, std::span<const Value> args, Byte constraint) {
+#include "collections.inc"
+
+    Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context) {
+        if (m.type == list_name) return list_api(m,args,context);
+        if (m.type == list_iterator || (constraint == ValueType && m.type == "System.IDisposable" &&
+            m.name == "Dispose")) return iterator_api(m,args);
         if (m.type == "System.GC" || m.type == "System.WeakReference") return memory_api(m,args);
         if (m.type == "System.Delegate" || m.type == "System.MulticastDelegate") return delegate_api(m,args);
         const auto& type = m.type;
@@ -1003,7 +1015,7 @@ class Machine {
             if ((m.token >> 24) == 6 && m.name != ".cctor" && (!m.signature.instance || m.name == ".ctor"))
                 initialize(class_id(*m.image,m.owner,context.owner),false,depth);
             if (!m.dll.empty()) return native(m,incoming);
-            if ((m.token >> 24) == 10) return external(m,incoming,constraint);
+            if ((m.token >> 24) == 10) return external(m,incoming,constraint,context);
             if (!starts_.contains(&m)) {
                 const auto starts = boundaries(m.code);
                 auto valid = [&](Word pos) { return pos == starts.size() || (pos < starts.size() && starts[pos]); };
@@ -1297,6 +1309,10 @@ class Machine {
                             } else self = allocate(Item::Instance,id);
                         } else if (!exception_base(target.type).empty()) self = exception(target.type,{});
                         else if (target.type == "System.WeakReference") self = allocate(Item::Weak);
+                        else if (target.type == list_name && next.owner.size() == 1) {
+                            self = allocate(Item::List);
+                            object(self).content = assemblies_.definition(next.owner[0]);
+                        }
                         else fail("unsupported external constructor " + target.type);
                         suspended = self;
                         actual.insert(actual.begin(),self);
@@ -1312,7 +1328,7 @@ class Machine {
                     const Method* resolved = &target;
                     if (op == 0x6f && constrained == ValueType) {
                         auto& record = dereference(actual.front());
-                        resolved = &virtual_method(target,storage(record),next);
+                        if (!iterator_value(record)) resolved = &virtual_method(target,storage(record),next);
                     } else if (op == 0x6f && actual.front().kind == Kind::Ref) {
                         auto& receiver = object(actual.front());
                         const auto tag = receiver.tag;

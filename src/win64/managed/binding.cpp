@@ -36,6 +36,10 @@ Identity identity(const Metadata& image, Word ref) {
 const Metadata* Assemblies::assembly(const Metadata& source, Token reference) {
     // Core type references are served by the bounded CLI intrinsics. No
     // framework assembly or local installation is searched for them.
+    for (unsigned depth = 0; source.enclosing(reference); ++depth) {
+        if (depth >= 32) fail("nested TypeRef limit");
+        reference = source.enclosing(reference);
+    }
     const auto scope = source.cell(1,reference & 0xffffff,0);
     if ((scope&3) != 2 || !(scope>>2)) fail("unsupported managed TypeRef scope");
     const auto expected = identity(source,scope>>2);
@@ -72,7 +76,7 @@ Type Assemblies::definition(Type type) {
             const auto name = source.type_name(type.token);
             Token found{};
             for (Word i = 1; i <= target->count(2); ++i) {
-                if ((target->cell(2,i,0)&7) != 1 || target->type_name(0x02000000|i) != name) continue;
+                if (!target->exported(0x02000000|i) || target->type_name(0x02000000|i) != name) continue;
                 if (found) fail("ambiguous public managed type " + name);
                 found = 0x02000000|i;
             }

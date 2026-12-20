@@ -108,8 +108,11 @@ private:
     std::array<Table,45> layout_{};
     mutable std::map<Token,Method> methods_;
     std::map<Token,Word> imports_, arities_;
+    std::vector<Token> enclosing_;
     std::pair<Word,Word> members(Token type, bool field) const;
     Token base(Token type) const;
+    Token enclosing(Token type) const;
+    bool exported(Token type) const;
     Token member_parent(Token member) const;
 
     std::vector<Byte> load(Word offset, Word length) const;
