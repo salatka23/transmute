@@ -306,6 +306,7 @@ struct File::Impl {
     AccessMode access;
     bool existed;
     bool list_directory{};
+    bool unbuffered{};
     std::shared_ptr<Share> share;
     std::unique_ptr<ByteLocks> locks;
     mutable std::mutex mutex;
@@ -325,6 +326,8 @@ struct File::Impl {
             if (at < 0) fail("get file position for lock check");
             offset = static_cast<std::uint64_t>(at);
         }
+        if (unbuffered && (offset % FileSpace::sector_size || length % FileSpace::sector_size))
+            throw FileError(87, "unaligned unbuffered disk transfer");
         locks->check(offset, length, write);
     }
 
@@ -656,8 +659,10 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
             throw FileError(5, "directory handle");
         mode.read = mode.write = mode.append = false;
     }
+    const bool direct = !folder && (flags & 0x20000000u);
+    const bool synchronous = (mode.write || mode.append) && (flags & 0x80000000u);
     const int open_flags = (mode.write || mode.append ? (mode.read ? O_RDWR : O_WRONLY) : O_RDONLY) |
-                           (mode.append ? O_APPEND : 0);
+                           (mode.append ? O_APPEND : 0) | (synchronous ? O_SYNC : 0);
     if (reserve && (!leaf.exists || truncating || replace)) {
         const auto reusable=truncating ? std::uint64_t(leaf.status.st_blocks)*512 : 0;
         if (reserve>reusable && reserve-reusable>space().available) throw FileError(112,"insufficient allocation space");
@@ -667,10 +672,14 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     // requested access before installing it in the guest table.
     const int creation_flags=reserve && !mode.write && !mode.append ? O_RDWR : open_flags;
     Descriptor fd(-1);
+    auto apply_buffering=[&] {
+        if (direct && fcntl(fd.get(),F_NOCACHE,1)) fail("set unbuffered file access");
+    };
     auto initialize=[&](int parent,const std::string& name) {
         if (flags & stored_attributes) save_attributes(fd.get(),flags|archive);
         if (reserve) allocate_file(fd.get(),reserve);
         if (creation_flags!=open_flags) fd=checked(parent,name.c_str(),details(fd.get()),open_flags);
+        apply_buffering();
     };
     std::shared_ptr<Deletion> deletion;
     if (replace) {
@@ -693,6 +702,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     } else if (leaf.exists) {
         deletion=impl_->check_sharing(leaf.status,mode.required,share,nullptr,native!=nullptr);
         fd = where.open(open_flags);
+        apply_buffering();
         if (mode.write || mode.append) {
             const auto prior = attributes(fd.get(), leaf.status);
             if (prior & readonly) throw FileError(5, "read-only file");
@@ -727,6 +737,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     auto object = std::make_unique<File::Impl>(std::move(fd), utf16(leaf.name), mode, leaf.exists, share);
     object->share->deletion=deletion ? std::move(deletion) : std::make_shared<Deletion>();
     object->list_directory = list_directory;
+    object->unbuffered = direct;
     if (!impl_->lock_domain) impl_->lock_domain = ByteLocks::domain(impl_->drive.get());
     object->locks = std::make_unique<ByteLocks>(impl_->lock_domain, object->share->ino);
     if (flags & delete_on_close) impl_->disposition(*object,9);

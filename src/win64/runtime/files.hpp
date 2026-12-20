@@ -41,6 +41,7 @@ struct PendingMoves {
 };
 
 struct FileSpace {
+    static constexpr std::uint32_t sector_size = 512; // guest logical sector, independent of host page size
     std::uint64_t available{}, total{}, free{};
     std::uint32_t allocation_unit{};
 };

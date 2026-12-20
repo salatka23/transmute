@@ -360,3 +360,13 @@ add_test(NAME win64_corpus_volume
 set_tests_properties(win64_corpus_volume PROPERTIES TIMEOUT 40)
 
 win64_test(volume_tests runtime/volume_tests.cpp win64_files)
+
+win64_import_library(fx_reopen "${corpus_local}")
+win64_fixture(fx_reopen SOURCE "${corpus_local}/reopen.c" ENTRY entry
+    LIBS "${guest_dir}/fx_reopen.lib")
+add_test(NAME win64_corpus_reopen
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/reopen.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_reopen.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_reopen PROPERTIES TIMEOUT 40)
+
+win64_test(reopen_tests runtime/reopen_tests.cpp win64_files)

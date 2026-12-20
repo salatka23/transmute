@@ -1,0 +1,15 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    CreateFileW
+    ReOpenFile
+    ReadFile
+    WriteFile
+    GetLastError
+    GetFileAttributesW
+    CloseHandle
+    MoveFileW
+    DeleteFileW
+    GetFileInformationByHandleEx
+    GetTempFileNameW
+    GetTempFileNameA
+    SetFileCompletionNotificationModes

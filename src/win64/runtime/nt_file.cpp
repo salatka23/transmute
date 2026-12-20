@@ -148,13 +148,13 @@ Bytes volume(Files& files, Dword kind) {
     }
     case 3: case 7: { // FileFsSizeInformation / FileFsFullSizeInformation
         const auto capacity = files.space();
-        const auto unit = std::max(512u, capacity.allocation_unit);
+        const auto unit = std::max(FileSpace::sector_size, capacity.allocation_unit);
         result.resize(kind == 3 ? 24 : 32);
         put(result, 0, capacity.total / unit);
         put(result, 8, capacity.available / unit);
         if (kind == 7) put(result, 16, capacity.free / unit);
-        put(result, result.size()-8, unit/512);
-        put(result, result.size()-4, 512u);
+        put(result, result.size()-8, unit/FileSpace::sector_size);
+        put(result, result.size()-4, FileSpace::sector_size);
         break;
     }
     case 4: // FileFsDeviceInformation
@@ -182,6 +182,7 @@ void update(OpenFile& object, Call& c, Dword kind, Dword size) {
         const auto offset = c.memory.read<std::int64_t>(input);
         if (offset < 0) throw Status{bad_parameter};
         if (kind != 14 && !(object.access & 2)) throw FileError(5,"missing file write access");
+        if (kind == 14 && (object.mode & 8) && offset % FileSpace::sector_size) throw Status{bad_parameter};
         if (kind == 14) object.file->seek(offset, 0);
         else if (kind == 19) object.file->set_allocation(offset);
         else object.file->set_size(offset);
@@ -304,9 +305,9 @@ void get_file_information(Files& files, OpenFile& object, Call& c) try {
         return;
     case 13: throw FileError(50,"local volume has no remote protocol");
     case 16: { // FILE_STORAGE_INFO describes the same volume as GetDiskFreeSpace.
-        const Dword unit=std::max(512u,files.space().allocation_unit);
+        const Dword unit=std::max(FileSpace::sector_size,files.space().allocation_unit);
         data.resize(28);
-        put(data,0,512u);
+        put(data,0,FileSpace::sector_size);
         put(data,4,unit);
         put(data,8,unit);
         put(data,12,unit);

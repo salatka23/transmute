@@ -154,7 +154,8 @@ Va nt_open_call(Files& files,std::string_view name,Call& c,Word access,
         // Win32 sharing, pending delete and byte locks use the same File object
         // regardless of the ABI used to obtain this handle.
         constexpr std::array<Word,6> dispositions{2,3,1,4,5,2};
-        const auto flags=attributes|0x02000000u|((options & delete_on_close) ? 0x04000000u : 0u);
+        const auto flags=attributes|0x02000000u|((options & delete_on_close) ? 0x04000000u : 0u)|
+                         ((options & 2) ? 0x80000000u : 0u)|((options & 8) ? 0x20000000u : 0u);
         std::shared_ptr<File> file;
         try {
             file=files.open(object.path,access,share,dispositions[disposition],flags,&native);

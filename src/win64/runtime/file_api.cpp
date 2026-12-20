@@ -35,14 +35,14 @@ constexpr std::string_view paired[]{
     "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetLogicalDriveStrings", "GetDriveType",
     "GetDiskFreeSpace", "GetDiskFreeSpaceEx", "CreateFileMapping", "OpenFileMapping",
     "GetFileSecurity", "SetFileSecurity", "GetFinalPathNameByHandle", "GetVolumePathName",
-    "GetVolumeInformation", "GetCompressedFileSize"
+    "GetVolumeInformation", "GetCompressedFileSize", "GetTempFileName"
 };
 constexpr std::string_view plain[]{
     "CreateIoCompletionPort", "SetFileCompletionNotificationModes", "GetOverlappedResult",
     "FindFirstChangeNotificationW", "FindFirstChangeNotificationA", "FindNextChangeNotification",
     "FindCloseChangeNotification", "ReadDirectoryChangesW", "CancelIo", "CancelIoEx",
     "LockFile", "LockFileEx", "UnlockFile", "UnlockFileEx",
-    "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
+    "DuplicateHandle", "GetHandleInformation", "SetHandleInformation", "ReOpenFile",
     "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
     "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
     "GetFileInformationByHandleEx", "SetFileInformationByHandle", "GetVolumeInformationByHandleW",
@@ -63,7 +63,7 @@ std::string_view operation(std::string_view name) {
 }
 
 Va failure(std::string_view op) {
-    if (op == "CreateFile" || op.starts_with("FindFirst")) return UINT64_MAX;
+    if (op == "CreateFile" || op == "ReOpenFile" || op.starts_with("FindFirst")) return UINT64_MAX;
     if (op == "GetFileAttributes" || op == "GetFileSize" || op == "GetCompressedFileSize" ||
         op == "SetFilePointer") return UINT32_MAX;
     if (op == "GetDriveType") return 1; // DRIVE_NO_ROOT_DIR
@@ -339,6 +339,7 @@ struct FileApi::Impl {
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
     std::map<Va, std::shared_ptr<MemoryView>> views;
     Va next_handle{first_handle}, next_view{view_base};
+    Dword next_temp{};
     bool ansi{true}; // both virtual code pages use UTF-8
 
     explicit Impl(Files& files) : files(files) {}
@@ -537,7 +538,57 @@ struct FileApi::Impl {
         return 1;
     }
 
+    Va temporary_name(Request r) {
+        auto folder = r.path(0);
+        auto prefix = r.path(1);
+        const auto requested = r.dword(2);
+        const auto out = r.arg(3);
+        if ((r.wide ? folder.size() : utf8(folder).size()) > 260 - 14)
+            throw FileError(111, "temporary directory name too long");
+        if (folder.empty() || !out) throw FileError(87, "invalid temporary file arguments");
+        if (prefix.size() > 3) {
+            prefix.resize(3);
+            if (prefix.back() >= 0xd800 && prefix.back() <= 0xdbff) prefix.pop_back();
+        }
+        if (prefix.find_first_of(u"\\/:") != prefix.npos) throw FileError(123, "invalid temporary prefix");
+        if (folder.back() != u'\\' && folder.back() != u'/') folder.push_back(u'\\');
+        auto name = folder + prefix + u"0000.TMP";
+        const auto capacity = (r.wide ? name.size() : utf8(name).size()) + 1;
+        if (capacity > 260) throw FileError(111, "temporary filename too long");
+        r.call.memory.check_write(out, capacity * (r.wide ? 2 : 1));
+        if (!requested && !next_temp) {
+            using namespace std::chrono;
+            const auto ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+            next_temp = std::max(1u, Dword(ms) & 0xffffu);
+        }
+        // A supplied value requests formatting only. Automatic names must
+        // be reserved atomically even if a separate runner chose this seed.
+        for (unsigned attempt = 0; attempt < 65535; ++attempt) {
+            const auto number = requested ? requested : next_temp;
+            if (!requested) next_temp = number == 65535 ? 1 : number + 1;
+            for (unsigned i = 0; i < 4; ++i)
+                name[name.size() - 5 - i] = u"0123456789ABCDEF"[(number >> (4 * i)) & 15];
+            const auto path = files.absolute(name);
+            FilePtr created;
+            if (!requested) {
+                try { created = files.open(path, 0x40010000, 0, 1); } // GENERIC_WRITE | DELETE, CREATE_NEW
+                catch (const FileError& error) {
+                    if (error.code == 80 || error.code == 183) continue;
+                    throw;
+                }
+            }
+            try { r.string(name, 260, out); }
+            catch (...) {
+                if (created) files.set_disposition(*created, 1);
+                throw;
+            }
+            return number;
+        }
+        throw FileError(80, "temporary names exhausted");
+    }
+
     Va disk(std::string_view op, Request r) {
+        if (op == "GetTempFileName") return temporary_name(r);
         if (op.starts_with("GetVolumeInformation")) {
             if (op == "GetVolumeInformationByHandleW") {
                 (void)get<OpenFile>(r.arg(0));
@@ -609,9 +660,9 @@ struct FileApi::Impl {
             r.output(2, space.total);
             r.output(3, space.free);
         } else {
-            const auto unit = std::max(512u, space.allocation_unit);
-            r.output(1, unit / 512);
-            r.output(2, 512u);
+            const auto unit = std::max(FileSpace::sector_size, space.allocation_unit);
+            r.output(1, unit / FileSpace::sector_size);
+            r.output(2, FileSpace::sector_size);
             r.output(3, Dword(std::min<Va>(UINT32_MAX, space.available / unit)));
             r.output(4, Dword(std::min<Va>(UINT32_MAX, space.total / unit)));
         }
@@ -701,6 +752,25 @@ struct FileApi::Impl {
         }
         auto& object = get<OpenFile>(r.arg(0));
         auto& file = *object.file;
+        if (op == "ReOpenFile") {
+            constexpr Dword delete_on_close = 0x04000000;
+            const auto options = r.dword(3);
+            if (options & ~0xff300000u) throw FileError(87, "invalid reopen flags or file attributes");
+            auto path = files.final_name(file);
+            const auto access = r.dword(1) | ((options & delete_on_close) ? 0x10000u : 0u);
+            // Revalidate the identity of the newly pinned descriptor before
+            // arming delete-on-close. The guest pathname may have changed.
+            auto fresh = files.open(path, access, r.dword(2), 3, options & ~delete_on_close);
+            if (fresh->info().index != file.info().index) throw FileError(5, "reopen target changed");
+            const auto token = add_file(fresh, std::move(path), access, options);
+            try {
+                if (options & delete_on_close) files.set_disposition(*fresh, 9);
+            } catch (...) {
+                close(token);
+                throw;
+            }
+            return token;
+        }
         if (op == "SetFileCompletionNotificationModes") {
             const auto flags = static_cast<std::uint8_t>(r.arg(1));
             if (flags & ~3u || ((flags & 1) && !object.state->completion.overlapped))
@@ -780,7 +850,12 @@ struct FileApi::Impl {
                     distance = std::bit_cast<std::int64_t>((Va{high} << 32) | r.dword(1));
                 } else distance = std::bit_cast<std::int32_t>(r.dword(1));
             }
-            const auto pos = file.seek(distance, r.dword(3));
+            const auto origin = r.dword(3);
+            if (object.mode & 8) {
+                const auto base = origin == 1 ? file.seek(0, 1) : origin == 2 ? file.size() : 0;
+                if ((base + Va(distance)) % FileSpace::sector_size) throw FileError(87, "unaligned file pointer");
+            }
+            const auto pos = file.seek(distance, origin);
             if (extended) r.output(2, pos);
             else {
                 r.output(2, Dword(pos >> 32));
@@ -835,7 +910,8 @@ struct FileApi::Impl {
             return section(op, r);
         if (op.ends_with("CurrentDirectory") || op.starts_with("GetLogicalDrive") ||
             op.starts_with("GetDiskFreeSpace") || op == "GetDriveType" || op == "GetFullPathName" ||
-            op == "GetTempPath" || op.starts_with("GetVolume") || op == "GetCompressedFileSize") return disk(op, r);
+            op == "GetTempPath" || op == "GetTempFileName" || op.starts_with("GetVolume") ||
+            op == "GetCompressedFileSize") return disk(op, r);
         if (op == "AreFileApisANSI") return ansi;
         if (op == "SetFileApisToOEM" || op == "SetFileApisToANSI") {
             ansi = op == "SetFileApisToANSI";
