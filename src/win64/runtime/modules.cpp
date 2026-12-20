@@ -53,6 +53,7 @@ std::string automation_ordinal(unsigned ordinal) {
     case 8: return "VariantInit";
     case 9: return "VariantClear";
     case 10: return "VariantCopy";
+    case 11: return "VariantCopyInd";
     case 15: return "SafeArrayCreate";
     case 16: return "SafeArrayDestroy";
     case 17: return "SafeArrayGetDim";

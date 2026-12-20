@@ -20,6 +20,22 @@ private:
     struct Arrays;
     std::unique_ptr<Arrays> arrays_;
     Va array_api(std::string_view name, Call& call);
+    // Win64 VARIANT, including the second payload word used by records.
+    struct Value {
+        std::uint16_t type{}, reserved[3]{};
+        Va payload{}, extra{};
+    };
+    static_assert(sizeof(Value)==24 && offsetof(Value,payload)==8);
+    static unsigned width(std::uint16_t type);
+    static bool valid(std::uint16_t type, bool property = false);
+    Va alloc_string(Memory& memory, Va source, Va bytes);
+    bool free_string(Memory& memory, Va address);
+    unsigned duplicate(Call& call, Value& value);
+    unsigned release(Call& call, const Value& value);
+    unsigned clear(Call& call, Va out, std::uint16_t element = 12, bool property = false);
+    unsigned assign(Call& call, Va out, Value value, std::uint16_t element, bool replace);
+    unsigned copy_array(Call& call, Va source, Va& result);
+    unsigned destroy_array(Call& call, Va source);
 };
 
 } // namespace transmute::win64

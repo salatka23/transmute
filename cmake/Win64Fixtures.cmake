@@ -651,6 +651,14 @@ add_test(NAME win64_m6_com_safearray
         "${guest_dir}/com_safearray.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_safearray PROPERTIES TIMEOUT 60)
 
+win64_fixture(com_variant SOURCE "${com_tests}/variant.c"
+    LIBS "${guest_dir}/safearray.lib" "${guest_dir}/activation_kernel.lib" "${guest_dir}/activation.lib" "${guest_dir}/registration.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/safearray.h")
+add_test(NAME win64_m6_com_variant
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/variant.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_variant.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_variant PROPERTIES TIMEOUT 60)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"
