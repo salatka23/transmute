@@ -79,11 +79,38 @@ constexpr Guid interfaces[KindCount] = {
     {0x54ec77fa,0x1377,0x44e6,{0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c}}
 };
 
+// Keep DXGI format numbers at the guest boundary. The Metal backend uses
+// the same texel width for creation, mips, transfers and staging maps.
+constexpr std::optional<metal::Format> texture_format(Dword format) {
+    using F = metal::Format;
+    switch (format) {
+    case 2: return F::Rgba32F;
+    case 10: return F::Rgba16F;
+    case 11: return F::Rgba16;
+    case 16: return F::Rg32F;
+    case 24: return F::Rgb10A2;
+    case rgba8: return F::Rgba8;
+    case 29: return F::Rgba8Srgb;
+    case 34: return F::Rg16F;
+    case 35: return F::Rg16;
+    case d32_float: return F::Depth32;
+    case 41: return F::R32F;
+    case 49: return F::Rg8;
+    case 54: return F::R16F;
+    case 56: return F::R16;
+    case 61: return F::R8;
+    case bgra8: return F::Bgra8;
+    case 91: return F::Bgra8Srgb;
+    default: return {};
+    }
+}
+
 struct Description {
     Dword width, height, mips, layers, format, samples, quality, usage, bind, cpu, misc;
     Dword mip_width(Dword level) const { return std::max(1u,width >> level); }
     Dword mip_height(Dword level) const { return std::max(1u,height >> level); }
-    Va mip_bytes(Dword level) const { return Va{mip_width(level)} * mip_height(level) * 4; }
+    Dword stride() const { return metal::texel_width(texture_format(format).value()); }
+    Va mip_bytes(Dword level) const { return Va{mip_width(level)} * mip_height(level) * stride(); }
     Va size() const {
         Va bytes{};
         for (Dword level = 0; level < mips; ++level) bytes += mip_bytes(level);
@@ -235,7 +262,7 @@ Dword format_support(Dword format) {
         throw Failure{0x80004005}; // E_FAIL for an unknown format
     Dword flags = vertex_format(format) ? buffer | vertex_input : 0;
     if (format == 42 || format == 57) flags |= buffer | index_input;
-    if (format == rgba8 || format == bgra8)
+    if (format != d32_float && texture_format(format))
         flags |= texture2d | sample | mip | autogen | target | blend | cpu_lockable;
     if (format == d32_float) flags |= texture2d | depth;
     return flags;
@@ -1029,8 +1056,8 @@ struct Graphics::Impl {
         const auto maximum = Dword(std::bit_width(std::max(desc.width,desc.height)));
         if (!desc.mips) desc.mips = maximum;
         if (desc.mips > maximum) return invalid;
-        if (desc.samples != 1 || desc.quality || (desc.misc & ~generate_mips) ||
-            (desc.format != rgba8 && desc.format != bgra8 && desc.format != d32_float)) return unsupported;
+        const auto format = texture_format(desc.format);
+        if (!format || desc.samples != 1 || desc.quality || (desc.misc & ~generate_mips)) return unsupported;
         if ((desc.misc & generate_mips) &&
             (desc.usage || !(desc.bind & render_target) || !(desc.bind & shader_resource))) return invalid;
         if (desc.format == d32_float) {
@@ -1038,15 +1065,16 @@ struct Graphics::Impl {
                 desc.mips != 1 || desc.layers != 1) return unsupported;
         } else if (desc.usage == staging) {
             if (desc.bind || !desc.cpu || desc.cpu & ~(cpu_read | cpu_write)) return invalid;
+        } else if (desc.usage == dynamic) {
+            if (desc.cpu != cpu_write || desc.bind & ~shader_resource) return invalid;
+            if (desc.mips != 1 || desc.layers != 1) return unsupported;
         } else {
             if (desc.usage > 1 || desc.cpu || (desc.bind & ~(render_target | shader_resource))) return unsupported;
             if (desc.usage == 1 && (!c.arg(2) || (desc.bind & render_target))) return invalid;
         }
         if (!out) return 1; // S_FALSE, descriptor validation without creation
         if (allocated_bytes + desc.size() > graphics_budget) return no_memory;
-        auto format = desc.format == d32_float ? metal::Format::Depth32 :
-                      desc.format == rgba8 ? metal::Format::Rgba8 : metal::Format::Bgra8;
-        auto image = queue->texture(desc.width, desc.height, format, desc.bind & render_target,
+        auto image = queue->texture(desc.width, desc.height, *format, desc.bind & render_target,
                                     desc.mips, desc.layers);
         if (auto initial = c.arg(2)) {
             // D3D11CalcSubresource orders mip levels inside each array slice.
@@ -1054,7 +1082,7 @@ struct Graphics::Impl {
                 const auto level = index % desc.mips, layer = index / desc.mips;
                 const auto source = memory.read<Va>(initial + index*16);
                 const auto pitch = memory.read<Dword>(initial + index*16 + 8);
-                const auto row = desc.mip_width(level)*4;
+                const auto row = desc.mip_width(level)*desc.stride();
                 auto data = texels(source,pitch,row,desc.mip_height(level));
                 queue->upload(image,data,row,level,layer);
             }
@@ -1257,10 +1285,13 @@ struct Graphics::Impl {
             pitch = size = desc.size;
         } else {
             const auto& desc = obj.desc;
-            if (!staging_access(desc)) return invalid;
+            // WRITE_DISCARD publishes fresh bytes on Unmap. Completed Metal
+            // commands cannot still reference the texture's old contents.
+            const bool discard = desc.usage == dynamic && mode == 4 && !flags;
+            if (!discard && !staging_access(desc)) return invalid;
             level = index % desc.mips;
             layer = index / desc.mips;
-            pitch = (desc.mip_width(level) * 4 + 255) & ~255u;
+            pitch = (desc.mip_width(level) * desc.stride() + 255) & ~255u;
             size = pitch * desc.mip_height(level);
         }
         if (obj.maps.contains(index)) return invalid_call;
@@ -1327,7 +1358,7 @@ struct Graphics::Impl {
             memory.read(c.arg(4), data.data(), data.size());
             queue->update_buffer(dst.buffer, box.left, data);
         } else {
-            const auto pitch = Dword(c.arg(5)), row = (box.right - box.left)*4;
+            const auto pitch = Dword(c.arg(5)), row = (box.right - box.left)*dst.desc.stride();
             if (pitch < row) throw std::runtime_error("D3D11 short UpdateSubresource source pitch");
             auto data = texels(c.arg(4),pitch,row,box.bottom-box.top);
             queue->upload_region(dst.texture, box.left, box.top, box.right-box.left, box.bottom-box.top,
@@ -1614,8 +1645,9 @@ struct Graphics::Impl {
             if (ps.program.textures & (1u << i)) {
                 if (!state.resources[i]) throw std::runtime_error("D3D11 unbound pixel texture t" + std::to_string(i));
                 const auto& view = get(state.resources[i],ShaderView,ctx.device);
-                const auto& desc = get(view.resource,Texture,ctx.device).desc;
-                if (bool(ps.program.array_textures & (1u << i)) != (desc.layers>1))
+                const auto& resource = get(view.resource,Texture,ctx.device);
+                if (!resource.maps.empty()) throw std::runtime_error("D3D11 mapped pixel texture t" + std::to_string(i));
+                if (bool(ps.program.array_textures & (1u << i)) != (resource.desc.layers>1))
                     throw std::runtime_error("D3D11 texture dimension mismatch");
                 resources.textures[i] = view.texture;
             }

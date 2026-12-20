@@ -851,9 +851,9 @@ win64_fixture(gl_arrays SOURCE "${graphics_tests}/gl_arrays.c" SUBSYSTEM windows
 add_test(NAME win64_m6_gl_arrays COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl_arrays.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl_arrays.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_gl_arrays PROPERTIES TIMEOUT 65)
-foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect queries dxgi flip)
+foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect queries dxgi flip formats)
     set(graphics_imports "")
-    if(program MATCHES "^(dxgi|flip)$")
+    if(program MATCHES "^(dxgi|flip|formats)$")
         list(APPEND graphics_imports "${guest_dir}/dxgi.lib")
     endif()
     set(graphics_headers "${api_header}")

@@ -14,6 +14,7 @@ namespace transmute::win64::metal {
 class Texture {
 public:
     id<MTLTexture> object;
+    Format format{};
     bool render_target{};
 };
 
@@ -38,6 +39,29 @@ struct Queue::Impl {
 };
 
 namespace {
+
+MTLPixelFormat pixel_format(Format format) {
+    switch (format) {
+    case Format::R8: return MTLPixelFormatR8Unorm;
+    case Format::Rg8: return MTLPixelFormatRG8Unorm;
+    case Format::Rgba8: return MTLPixelFormatRGBA8Unorm;
+    case Format::Bgra8: return MTLPixelFormatBGRA8Unorm;
+    case Format::Rgba8Srgb: return MTLPixelFormatRGBA8Unorm_sRGB;
+    case Format::Bgra8Srgb: return MTLPixelFormatBGRA8Unorm_sRGB;
+    case Format::Rgb10A2: return MTLPixelFormatRGB10A2Unorm;
+    case Format::R16: return MTLPixelFormatR16Unorm;
+    case Format::Rg16: return MTLPixelFormatRG16Unorm;
+    case Format::Rgba16: return MTLPixelFormatRGBA16Unorm;
+    case Format::R16F: return MTLPixelFormatR16Float;
+    case Format::Rg16F: return MTLPixelFormatRG16Float;
+    case Format::Rgba16F: return MTLPixelFormatRGBA16Float;
+    case Format::R32F: return MTLPixelFormatR32Float;
+    case Format::Rg32F: return MTLPixelFormatRG32Float;
+    case Format::Rgba32F: return MTLPixelFormatRGBA32Float;
+    case Format::Depth32: return MTLPixelFormatDepth32Float;
+    }
+    throw std::invalid_argument("invalid Metal texture format");
+}
 
 MTLVertexFormat attribute_format(VertexFormat type) {
     switch (type) {
@@ -142,7 +166,8 @@ MTLRegion region(const Image& image, unsigned level, unsigned layer) {
 MTLRegion transfer(const Image& image, unsigned level, unsigned layer,
                    std::size_t length, std::size_t pitch) {
     auto rect = region(image,level,layer);
-    if (pitch < rect.size.width*4 || pitch%4 || rect.size.height > length/pitch)
+    const auto stride = texel_width(image->format);
+    if (pitch < rect.size.width*stride || pitch%stride || rect.size.height > length/pitch)
         throw std::invalid_argument("invalid Metal texture buffer");
     return rect;
 }
@@ -176,8 +201,7 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
         levels > unsigned(std::bit_width(std::max(width,height))) || !layers || layers > 2048)
         throw std::invalid_argument("invalid Metal texture size");
     @autoreleasepool {
-        auto encoding = format == Format::Depth32 ? MTLPixelFormatDepth32Float :
-                        format == Format::Rgba8 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+        const auto encoding = pixel_format(format);
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:encoding
                                                                      width:width height:height mipmapped:levels>1];
         desc.textureType = layers == 1 ? MTLTextureType2D : MTLTextureType2DArray;
@@ -196,6 +220,7 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
         auto image = std::make_shared<Texture>();
         image->object = [impl_->device newTextureWithDescriptor:desc];
         if (!image->object) throw std::bad_alloc();
+        image->format = format;
         image->render_target = render_target;
         return image;
     }
@@ -218,6 +243,7 @@ Image Queue::view(const Image& image, unsigned first_level, unsigned levels,
                                                                levels:NSMakeRange(first_level,levels)
                                                                slices:NSMakeRange(first_layer,layers)];
         if (!result->object) throw std::runtime_error("Metal texture view unavailable");
+        result->format = image->format;
         result->render_target = image->render_target;
         return result;
     }
@@ -643,9 +669,10 @@ void Queue::read(const Image& image, std::span<std::byte> destination, std::size
 void Queue::read_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
                         std::span<std::byte> destination, std::size_t row_pitch) {
     const auto rect = region(image,0,0);
-    const auto row = std::size_t(width)*4;
+    const auto stride = texel_width(image->format);
+    const auto row = std::size_t(width)*stride;
     if (!width || !height || x > rect.size.width || width > rect.size.width-x ||
-        y > rect.size.height || height > rect.size.height-y || row_pitch < row || row_pitch%4 ||
+        y > rect.size.height || height > rect.size.height-y || row_pitch < row || row_pitch%stride ||
         destination.size() < row || height-1 > (destination.size()-row)/row_pitch)
         throw std::invalid_argument("invalid Metal texture read region");
     @autoreleasepool {
@@ -676,13 +703,14 @@ void Queue::upload(const Image& image, std::span<const std::byte> source, std::s
 void Queue::upload_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
                           std::span<const std::byte> source, unsigned level, unsigned layer) {
     const auto rect = region(image,level,layer);
+    const auto stride = texel_width(image->format);
     if (!width || !height || x > rect.size.width || width > rect.size.width - x ||
         y > rect.size.height || height > rect.size.height - y ||
-        source.size() != std::size_t(width)*height*4)
+        source.size() != std::size_t(width)*height*stride)
         throw std::invalid_argument("invalid Metal subresource upload");
     @autoreleasepool {
         [image->object replaceRegion:MTLRegionMake2D(x,y,width,height) mipmapLevel:level slice:layer
-                           withBytes:source.data() bytesPerRow:width*4 bytesPerImage:0];
+                           withBytes:source.data() bytesPerRow:width*stride bytesPerImage:0];
     }
 }
 

@@ -11,7 +11,21 @@
 
 namespace transmute::win64::metal {
 
-enum class Format { Rgba8, Bgra8, Depth32 };
+enum class Format {
+    R8, Rg8, Rgba8, Bgra8, Rgba8Srgb, Bgra8Srgb, Rgb10A2,
+    R16, Rg16, Rgba16, R16F, Rg16F, Rgba16F, R32F, Rg32F, Rgba32F, Depth32
+};
+
+constexpr unsigned texel_width(Format format) {
+    switch (format) {
+    case Format::R8: return 1;
+    case Format::Rg8: case Format::R16: case Format::R16F: return 2;
+    case Format::Rgba16: case Format::Rgba16F: case Format::Rg32F: return 8;
+    case Format::Rgba32F: return 16;
+    default: return 4;
+    }
+}
+
 enum class Compare { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
 enum class Cull { None, Front, Back };
 struct Raster {
