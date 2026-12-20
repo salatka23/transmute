@@ -155,6 +155,29 @@ void io(Files& files, const fs::path& root) {
     files.move(u"Data.bin", u"DATA.BIN");
     check(files.find(u"data.bin").front().name == u"DATA.BIN", "case-only rename lost spelling");
     files.move(u"data.bin", u"renamed");
+    // Existing hidden destinations must fail before truncation. An installer
+    // stages updates under a different name, then renames after verification.
+    files.make_directory(u"更新");
+    auto prior = files.open(u"更新/old", rw, 0, create_new);
+    prior->write("previous", 8);
+    prior.reset();
+    files.set_attributes(u"更新/old", 2);
+    error(5, [&] { files.copy(u"renamed", u"更新/old", false); });
+    error(5, [&] { files.open(u"更新/old", rw, 0, create_always, 0x80); });
+    check(bytes(root / "更新" / "old") == "previous", "hidden destination truncated");
+    files.set_attributes(u"更新/old", 0x80);
+    files.set_attributes(u"renamed", 1 | 2 | 0x20);
+    const auto source_info = files.info(u"renamed");
+    files.copy(u"renamed", u"更新/staged", false);
+    files.move(u"更新/staged", u"更新/old", true);
+    const auto updated = files.info(u"更新/old");
+    check(updated.write_time == source_info.write_time && updated.attributes == source_info.attributes &&
+          bytes(root / "更新" / "old") == sample, "staged update lost data or metadata");
+    files.set_attributes(u"更新/old", 0x80);
+    files.remove(u"更新/old");
+    files.remove(u"更新", true);
+    files.set_attributes(u"renamed", 0x80);
+    error(32, [&] { files.copy(u"renamed", u"RENAMED", false); });
     files.copy(u"renamed", u"copy.bin", true);
     check(bytes(root / "copy.bin") == sample, "copied bytes");
     error(80, [&] { files.copy(u"renamed", u"copy.bin", true); });

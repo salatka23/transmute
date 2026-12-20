@@ -1,7 +1,6 @@
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
-#include <array>
 
 namespace transmute::win64 {
 namespace {
@@ -150,27 +149,6 @@ bool Files::matches(std::u16string_view pattern, std::u16string_view name) {
     }
     while (p < pattern.size() && pattern[p] == u'*') ++p;
     return p == pattern.size();
-}
-
-void Files::copy(std::u16string_view from, std::u16string_view to, bool fail_if_exists) {
-    auto source = open(from, 0x80000000u, 1, 3);
-    const auto metadata = source->info();
-    auto dest = open(to, 0x40000000u, 0, fail_if_exists ? 1 : 2);
-    try {
-        std::array<std::byte, 65536> buffer;
-        while (const auto n = source->read(buffer.data(), buffer.size())) {
-            if (dest->write(buffer.data(), n) != n) throw FileError(112, "short file copy");
-        }
-        dest->set_times(0, 0, metadata.write_time);
-    } catch (...) {
-        if (!dest->existed()) {
-            dest.reset();
-            try { remove(to); } catch (const FileError&) {}
-        }
-        throw;
-    }
-    dest.reset();
-    set_attributes(to, metadata.attributes);
 }
 
 } // namespace transmute::win64

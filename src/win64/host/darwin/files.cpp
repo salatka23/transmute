@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <climits>
 #include <mutex>
@@ -23,9 +24,9 @@ namespace transmute::win64 {
 namespace {
 
 constexpr unsigned read_share = 1, write_share = 2, delete_share = 4;
-constexpr unsigned readonly = 1, directory = 0x10, archive = 0x20, normal = 0x80;
-constexpr unsigned stored_attributes = readonly | 2 | 4 | archive | 0x100 | 0x1000 | 0x2000;
-constexpr unsigned create_new = 1, create_always = 2, existing = 3, truncate_existing = 5;
+constexpr unsigned readonly = 1, hidden = 2, system_file = 4, directory = 0x10, archive = 0x20, normal = 0x80;
+constexpr unsigned stored_attributes = readonly | hidden | system_file | archive | 0x100 | 0x1000 | 0x2000;
+constexpr unsigned create_new = 1, create_always = 2, existing = 3, open_always = 4, truncate_existing = 5;
 constexpr unsigned backup_semantics = 0x02000000, delete_on_close = 0x04000000;
 constexpr int safe_open = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
 constexpr char attributes_key[] = "org.transmute.win32.attributes";
@@ -424,8 +425,12 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     if (leaf.exists) {
         impl_->check_sharing(leaf.status, mode.required, share);
         fd = where.open(open_flags);
-        if ((mode.write || mode.append) && (attributes(fd.get(), leaf.status) & readonly))
-            throw FileError(5, "read-only file");
+        if (mode.write || mode.append) {
+            const auto prior = attributes(fd.get(), leaf.status);
+            if (prior & readonly) throw FileError(5, "read-only file");
+            if (disposition == create_always && (flags & normal) &&
+                (prior & (hidden | system_file) & ~flags)) throw FileError(5, "protected file attributes");
+        }
         if (truncating && ftruncate(fd.get(), 0)) fail("truncate existing file");
     } else {
         fd = Descriptor(openat(where.dir.get(), leaf.name.c_str(), safe_open | open_flags | O_CREAT | O_EXCL, 0600));
@@ -473,6 +478,40 @@ std::vector<FileInfo> Files::find(std::u16string_view pattern) const {
     if (entries.empty()) throw FileError(2, "no files found");
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     return entries;
+}
+
+void Files::copy(std::u16string_view from, std::u16string_view to, bool fail_if_exists) {
+    std::u16string source_name, dest_name;
+    {
+        // Resolve both arguments against the same snapshot of the guest cwd.
+        std::lock_guard lock(impl_->mutex);
+        source_name = full_name(resolve(from, impl_->cwd));
+        dest_name = full_name(resolve(to, impl_->cwd));
+    }
+    auto source = open(source_name, 0x80000000u, read_share, existing);
+    const auto metadata = source->info();
+    auto dest = open(dest_name, 0x40000000u, 0, fail_if_exists ? create_new : open_always);
+    try {
+        if (dest->existed()) {
+            if (dest->info().attributes & hidden) throw FileError(5, "hidden copy destination");
+            dest->truncate();
+        }
+        std::array<std::byte, 65536> buffer;
+        while (const auto n = source->read(buffer.data(), buffer.size())) {
+            if (dest->write(buffer.data(), n) != n) throw FileError(112, "short file copy");
+        }
+        dest->set_times(0, 0, metadata.write_time);
+        save_attributes(dest->descriptor(), metadata.attributes);
+    } catch (...) {
+        // Do not remove a replacement that appeared at the same path.
+        if (!dest->existed()) try {
+            std::lock_guard lock(impl_->mutex);
+            auto where = impl_->locate(dest_name);
+            if (where.leaf.exists && where.leaf.status.st_ino == details(dest->descriptor()).st_ino)
+                unlinkat(where.dir.get(), where.leaf.name.c_str(), 0);
+        } catch (const FileError&) {}
+        throw;
+    }
 }
 
 void Files::move(std::u16string_view from, std::u16string_view to, bool replace) {
