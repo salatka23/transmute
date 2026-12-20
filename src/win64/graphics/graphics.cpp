@@ -24,7 +24,7 @@ using Name = std::string_view;
 constexpr Dword invalid = 0x80070057, no_interface = 0x80004002, bad_pointer = 0x80004003;
 constexpr Dword no_memory = 0x8007000e, unsupported = 0x887a0004, invalid_call = 0x887a0001;
 constexpr Dword depth_target = 0x40, render_target = 0x20, shader_resource = 8, constant_buffer = 4;
-constexpr Dword dynamic = 2, staging = 3;
+constexpr Dword dynamic = 2, staging = 3, draw_indirect_args = 0x10;
 constexpr Dword cpu_read = 0x20000, cpu_write = 0x10000;
 constexpr Dword rgba8 = 28, d32_float = 40, bgra8 = 87, view_texture2d = 4, dsv_texture2d = 3;
 constexpr Dword view_texture2d_array = 5, generate_mips = 1;
@@ -254,8 +254,9 @@ constexpr Slot context[] = {
     {16,"PSSetConstantBuffers"}, {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"},
     {20,"DrawIndexedInstanced"}, {21,"DrawInstanced"}, {24,"IASetPrimitiveTopology"},
     {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {36,"OMSetDepthStencilState"},
+    {39,"DrawIndexedInstancedIndirect"}, {40,"DrawInstancedIndirect"},
     {43,"RSSetState"}, {44,"RSSetViewports"}, {45,"RSSetScissorRects"},
-    {47,"CopyResource"}, {48,"UpdateSubresource"}, {50,"ClearRenderTargetView"}, {53,"ClearDepthStencilView"},
+    {46,"CopySubresourceRegion"}, {47,"CopyResource"}, {48,"UpdateSubresource"}, {50,"ClearRenderTargetView"}, {53,"ClearDepthStencilView"},
     {54,"GenerateMips"},
     {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {75,"PSGetSamplers"},
     {77,"PSGetConstantBuffers"}, {78,"IAGetInputLayout"}, {79,"IAGetVertexBuffers"}, {80,"IAGetIndexBuffer"},
@@ -801,18 +802,21 @@ struct Graphics::Impl {
         const auto out = c.arg(5);
         const auto index = Dword(c.arg(2));
         if (!out || (obj.kind == Buffer ? index != 0 : index >= obj.desc.mips*obj.desc.layers)) return invalid;
+        auto staging_access = [&](const auto& desc) {
+            return desc.usage == staging && mode >= 1 && mode <= 3 && !(flags & ~0x100000u) &&
+                   (mode == 2 || (desc.cpu & cpu_read)) && (mode == 1 || (desc.cpu & cpu_write));
+        };
         Dword pitch, size, level{}, layer{};
         if (obj.kind == Buffer) {
             const auto& desc = obj.buffer_desc;
             // WRITE_NO_OVERWRITE in D3D11.0 applies only to VB/IB data.
-            if (desc.usage != dynamic || flags || (mode != 4 && mode != 5) ||
-                (mode == 5 && desc.bind == constant_buffer)) return invalid;
+            const bool dynamic_write = desc.usage == dynamic && !flags &&
+                                       (mode == 4 || (mode == 5 && (desc.bind & 3)));
+            if (!dynamic_write && !staging_access(desc)) return invalid;
             pitch = size = desc.size;
         } else {
             const auto& desc = obj.desc;
-            if (desc.usage != staging || mode < 1 || mode > 3 ||
-                (flags & ~0x100000u) || (mode != 2 && !(desc.cpu & cpu_read)) ||
-                (mode != 1 && !(desc.cpu & cpu_write))) return invalid;
+            if (!staging_access(desc)) return invalid;
             level = index % desc.mips;
             layer = index / desc.mips;
             pitch = (desc.mip_width(level) * 4 + 255) & ~255u;
@@ -825,8 +829,10 @@ struct Graphics::Impl {
         try {
             if (mode == 5 || mode == 1 || mode == 3) {
                 std::vector<std::byte> data(size);
-                if (obj.kind == Buffer) queue->read_buffer(obj.buffer, data);
-                else {
+                if (obj.kind == Buffer) {
+                    queue->read_buffer(obj.buffer, data);
+                    if (obj.buffer_desc.usage == staging) stats.readback_bytes += size;
+                } else {
                     queue->read(obj.texture,data,pitch,level,layer);
                     stats.readback_bytes += obj.desc.mip_bytes(level);
                 }
@@ -969,8 +975,14 @@ struct Graphics::Impl {
         if (!desc.size || (desc.usage == 1 && !c.arg(2))) return invalid;
         if ((desc.bind & constant_buffer) && (desc.bind != constant_buffer || desc.size % 16 || desc.size > 65536))
             return invalid;
-        if (!desc.bind || (desc.bind & ~7u) || desc.usage > dynamic || desc.misc || desc.stride) return unsupported;
-        if (desc.cpu != (desc.usage == dynamic ? cpu_write : 0)) return invalid;
+        if ((desc.bind & ~7u) || desc.usage > staging || (desc.misc & ~draw_indirect_args) || desc.stride)
+            return unsupported;
+        if (desc.usage == staging) {
+            if (desc.bind || desc.misc || !desc.cpu || desc.cpu & ~(cpu_read|cpu_write)) return invalid;
+        } else {
+            if (desc.cpu != (desc.usage == dynamic ? cpu_write : 0)) return invalid;
+            if (desc.usage == dynamic && (desc.misc || !desc.bind)) return invalid;
+        }
         const auto source = c.arg(2) ? memory.read<Va>(c.arg(2)) : 0;
         if (c.arg(2) && !source) return invalid;
         if (!out) return 1;
@@ -1075,7 +1087,8 @@ struct Graphics::Impl {
     }
 
     void draw(Object& ctx, Dword count, Dword first, bool indexed = false, std::int32_t base = 0,
-              Dword instances = 1, Dword start_instance = 0) {
+              Dword instances = 1, Dword start_instance = 0,
+              const metal::Vertices& indirect = {}, Dword indirect_offset = 0) {
         if (!count || !instances) return;
         auto& state = ctx.bindings;
         auto vp = state.viewport;
@@ -1096,6 +1109,8 @@ struct Graphics::Impl {
                 throw std::runtime_error("D3D11.Draw unmatched shader varying");
         }
         metal::DrawResources resources;
+        resources.indirect = indirect;
+        resources.indirect_offset = indirect_offset;
         if (state.rasterizer) {
             const auto& desc = *get(state.rasterizer, RasterState, ctx.device).raster_desc;
             resources.raster = raster::translate(desc, state.scissor, target.desc.width, target.desc.height);
@@ -1169,6 +1184,25 @@ struct Graphics::Impl {
             layout.attributes, vp, first, count, resources);
         ++stats.metal_commands;
         ++stats.metal_draws;
+        if (indirect) ++stats.metal_indirect_draws;
+    }
+
+    void draw_indirect(Object& ctx, Call& c, bool indexed) {
+        auto& args = get(c.arg(1), Buffer, ctx.device);
+        if (!(args.buffer_desc.misc & draw_indirect_args))
+            throw std::runtime_error("D3D11 buffer lacks DRAWINDIRECT_ARGS");
+        const auto offset = Dword(c.arg(2));
+        const auto size = indexed ? 20u : 16u;
+        if (!args.maps.empty() || (offset & 3) || offset > args.buffer_desc.size ||
+            size > args.buffer_desc.size-offset)
+            throw std::runtime_error("D3D11 invalid indirect argument range");
+        // Validate vertex/index/instance fetches with the same bounds as a
+        // direct draw. The queue is synchronous and the dispatch lock keeps
+        // the GPU buffer stable until Metal has consumed the argument record.
+        std::array<Dword,5> words{};
+        queue->read_buffer(args.buffer,std::as_writable_bytes(std::span(words)).first(size),offset);
+        draw(ctx,words[0],words[2],indexed,indexed ? std::bit_cast<std::int32_t>(words[3]) : 0,
+             words[1],words[indexed ? 4 : 3],args.buffer,offset);
     }
 
     void output_reference(Va out, Va id) {
@@ -1205,6 +1239,8 @@ struct Graphics::Impl {
         auto& state = ctx.bindings;
         if (op == "Draw") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)));
         else if (op == "DrawIndexed") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)), true, std::int32_t(c.arg(3)));
+        else if (op == "DrawInstancedIndirect" || op == "DrawIndexedInstancedIndirect")
+            draw_indirect(ctx, c, op == "DrawIndexedInstancedIndirect");
         else if (op == "DrawInstanced")
             draw(ctx, Dword(c.arg(1)), Dword(c.arg(3)), false, 0, Dword(c.arg(2)), Dword(c.arg(4)));
         else if (op == "DrawIndexedInstanced")
@@ -1295,6 +1331,55 @@ struct Graphics::Impl {
         return 0;
     }
 
+    void copy_buffer(Object& dst, Dword to, const Object& src, Dword from, Dword size) {
+        if (auto elapsed = queue->copy_buffer(dst.buffer,to,src.buffer,from,size)) {
+            stats.metal_ns += *elapsed;
+            ++stats.metal_commands;
+        }
+    }
+
+    Va copy_region(Object& ctx, Call& c) {
+        auto& dst = get(c.arg(1), KindCount, ctx.device);
+        if (dst.kind != Texture && dst.kind != Buffer) return invalid;
+        const auto& src = get(c.arg(6), dst.kind, ctx.device);
+        const bool buffer = dst.kind == Buffer;
+        const auto to = Dword(c.arg(2)), from = Dword(c.arg(7));
+        const auto x = Dword(c.arg(3)), y = Dword(c.arg(4)), z = Dword(c.arg(5));
+        if (&src == &dst && from == to) throw std::runtime_error("D3D11 identical copy subresource");
+        if (src.maps.contains(from) || dst.maps.contains(to))
+            throw std::runtime_error("D3D11 mapped copy subresource");
+        if ((buffer ? dst.buffer_desc.usage : dst.desc.usage) == 1 ||
+            (!buffer && dst.desc.format != src.desc.format))
+            throw std::runtime_error("D3D11 incompatible copy resources");
+        auto dimensions = [&](const Object& obj, Dword index) -> std::pair<Dword,Dword> {
+            if (buffer ? index != 0 : index >= obj.desc.mips*obj.desc.layers)
+                throw std::runtime_error("D3D11 invalid copy subresource index");
+            if (buffer) return {obj.buffer_desc.size,1};
+            const auto level = index % obj.desc.mips;
+            return {obj.desc.mip_width(level),obj.desc.mip_height(level)};
+        };
+        const auto [sw,sh] = dimensions(src,from);
+        const auto [dw,dh] = dimensions(dst,to);
+        const auto box = c.arg(8) ? memory.read<Box>(c.arg(8)) : Box{0,0,0,sw,sh,1};
+        if (box.left >= box.right || box.top >= box.bottom || box.front >= box.back) return 0;
+        if (box.right > sw || box.bottom > sh || box.back > 1)
+            throw std::runtime_error("D3D11 invalid copy source region");
+        const auto width = box.right-box.left, height = box.bottom-box.top;
+        if (x > dw || width > dw-x || y > dh || height > dh-y || z)
+            throw std::runtime_error("D3D11 invalid copy destination region");
+        if (buffer) {
+            copy_buffer(dst,x,src,box.left,width);
+        } else {
+            if (src.desc.format == d32_float && (c.arg(8) || x || y || dw != sw || dh != sh))
+                throw std::runtime_error("D3D11 depth copy requires a whole subresource");
+            stats.metal_ns += queue->copy_region(
+                dst.texture,{to % dst.desc.mips,to / dst.desc.mips,x,y},
+                src.texture,{from % src.desc.mips,from / src.desc.mips,box.left,box.top},width,height);
+            ++stats.metal_commands;
+        }
+        return 0;
+    }
+
     Va commands(Name op, Object& ctx, Call& c) {
         if (op == "Flush" || op == "GetType" || op == "GetContextFlags") return 0;
         if (op == "ClearDepthStencilView") {
@@ -1322,18 +1407,24 @@ struct Graphics::Impl {
             return 0;
         }
         if (op == "UpdateSubresource") return update_subresource(ctx, c);
+        if (op == "CopySubresourceRegion") return copy_region(ctx,c);
         if (op != "Map" && op != "Unmap" && op != "CopyResource") return pipeline(op, ctx, c);
         auto& dst = get(c.arg(1), KindCount, ctx.device);
-        if (dst.kind != Texture && (dst.kind != Buffer || op == "CopyResource")) return invalid;
+        if (dst.kind != Texture && dst.kind != Buffer) return invalid;
         if (op == "Map") return map(dst, c);
         if (op == "Unmap") {
             unmap(dst,Dword(c.arg(2)));
             return 0;
         }
         if (op == "CopyResource") {
-            auto& src = get(c.arg(2), Texture, ctx.device);
-            if (!src.maps.empty() || !dst.maps.empty() || &src == &dst ||
-                src.desc.width != dst.desc.width || src.desc.height != dst.desc.height ||
+            auto& src = get(c.arg(2), dst.kind, ctx.device);
+            if (!src.maps.empty() || !dst.maps.empty() || &src == &dst) return invalid;
+            if (dst.kind == Buffer) {
+                if (src.buffer_desc.size != dst.buffer_desc.size || dst.buffer_desc.usage == 1) return invalid;
+                copy_buffer(dst,0,src,0,dst.buffer_desc.size);
+                return 0;
+            }
+            if (src.desc.width != dst.desc.width || src.desc.height != dst.desc.height ||
                 src.desc.layers != dst.desc.layers || src.desc.mips != dst.desc.mips ||
                 dst.desc.usage == 1 || src.desc.format != dst.desc.format) return invalid;
             stats.metal_ns += queue->copy(dst.texture, src.texture);

@@ -280,6 +280,54 @@ std::uint64_t Queue::copy(const Image& dst, const Image& src) {
     }
 }
 
+std::uint64_t Queue::copy_region(const Image& dst, ImageOrigin to, const Image& src, ImageOrigin from,
+                                 unsigned width, unsigned height) {
+    auto fits = [&](const Image& image, ImageOrigin p) {
+        if (!image || p.level >= image->object.mipmapLevelCount || p.layer >= image->object.arrayLength)
+            return false;
+        const auto w = std::max<NSUInteger>(1, image->object.width >> p.level);
+        const auto h = std::max<NSUInteger>(1, image->object.height >> p.level);
+        return p.x <= w && width <= w-p.x && p.y <= h && height <= h-p.y;
+    };
+    if (!width || !height || !fits(src,from) || !fits(dst,to) ||
+        (src == dst && from.layer == to.layer && from.level == to.level) ||
+        src->object.pixelFormat != dst->object.pixelFormat)
+        throw std::invalid_argument("invalid Metal texture copy region");
+    @autoreleasepool {
+        auto commands = [impl_->commands commandBuffer];
+        auto blit = [commands blitCommandEncoder];
+        if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
+        [blit copyFromTexture:src->object sourceSlice:from.layer sourceLevel:from.level
+                 sourceOrigin:MTLOriginMake(from.x,from.y,0) sourceSize:MTLSizeMake(width,height,1)
+                    toTexture:dst->object destinationSlice:to.layer destinationLevel:to.level
+            destinationOrigin:MTLOriginMake(to.x,to.y,0)];
+        [blit endEncoding];
+        return complete(commands);
+    }
+}
+
+std::optional<std::uint64_t> Queue::copy_buffer(const Vertices& dst, unsigned to, const Vertices& src,
+                                                 unsigned from, unsigned size) {
+    if (!dst || !src || !size || src == dst || from > src->object.length ||
+        size > src->object.length-from || to > dst->object.length || size > dst->object.length-to)
+        throw std::invalid_argument("invalid Metal buffer copy region");
+    if ((from | to | size) & 3) {
+        // Metal on macOS requires byte offsets and length divisible by four.
+        // All buffers here are shared and prior commands have completed.
+        std::memcpy(static_cast<std::byte*>(dst->object.contents) + to,
+                    static_cast<const std::byte*>(src->object.contents) + from, size);
+        return std::nullopt;
+    }
+    @autoreleasepool {
+        auto commands = [impl_->commands commandBuffer];
+        auto blit = [commands blitCommandEncoder];
+        if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
+        [blit copyFromBuffer:src->object sourceOffset:from toBuffer:dst->object destinationOffset:to size:size];
+        [blit endEncoding];
+        return complete(commands);
+    }
+}
+
 Shader Queue::compile(std::string_view source, bool vertex) {
     @autoreleasepool {
         auto* text = [[NSString alloc] initWithBytes:source.data() length:source.size()
@@ -318,10 +366,10 @@ Vertices Queue::vertices(std::span<const std::byte> bytes) {
 
 // Every command completes before returning to the guest. The process owns
 // the only mappings and copies through guest memory, never Metal pointers.
-void Queue::read_buffer(const Vertices& buffer, std::span<std::byte> bytes) {
-    if (!buffer || bytes.size() != buffer->object.length)
-        throw std::invalid_argument("invalid Metal buffer read size");
-    std::memcpy(bytes.data(), buffer->object.contents, bytes.size());
+void Queue::read_buffer(const Vertices& buffer, std::span<std::byte> bytes, unsigned offset) {
+    if (!buffer || offset > buffer->object.length || bytes.size() > buffer->object.length-offset)
+        throw std::invalid_argument("invalid Metal buffer read range");
+    std::memcpy(bytes.data(), static_cast<const std::byte*>(buffer->object.contents) + offset, bytes.size());
 }
 
 void Queue::update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes) {
@@ -387,6 +435,38 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                 last_vertex = std::max(last_vertex, std::uint64_t(vertex_id));
             }
         }
+        // The guest and Metal wire layouts match. Keep the actual GPU
+        // buffer and byte offset for normal draws. For a non-unit divisor,
+        // rebase the input streams below and zero the base instance in a
+        // private argument copy, preserving D3D's relative step counter.
+        id<MTLBuffer> arguments = nil;
+        auto arguments_offset = resources.indirect_offset;
+        bool rebase = !resources.indirect;
+        if (resources.indirect) {
+            static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == 16 &&
+                          sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == 20);
+            const auto arg_count = resources.indices ? 5u : 4u;
+            std::array<std::uint32_t,5> expected{count,resources.instance_count,first,
+                                                 std::uint32_t(resources.base_vertex),0};
+            expected[arg_count-1] = resources.first_instance;
+            const auto bytes = arg_count * sizeof(std::uint32_t);
+            arguments = resources.indirect->object;
+            if ((arguments_offset & 3) || arguments_offset > arguments.length ||
+                bytes > arguments.length-arguments_offset ||
+                std::memcmp(static_cast<const std::byte*>(arguments.contents) + arguments_offset,
+                            expected.data(), bytes))
+                throw std::invalid_argument("inconsistent Metal indirect arguments");
+            rebase = resources.first_instance && std::ranges::any_of(attributes, [](const Attribute& a) {
+                return a.per_instance && a.step != 1;
+            });
+            if (rebase) {
+                expected[arg_count-1] = 0;
+                arguments = [impl_->device newBufferWithBytes:expected.data() length:bytes
+                                                    options:MTLResourceStorageModeShared];
+                if (!arguments) throw std::bad_alloc();
+                arguments_offset = 0;
+            }
+        }
         // Logical IA slots run to 31, while Metal shares its argument
         // indices with vertex-stage constants. Only map referenced streams
         // and reserve indices 1..8 for DXBC constant buffers.
@@ -416,7 +496,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             if (!slots[attr.slot]) {
                 if (next_slot >= 31) throw std::invalid_argument("too many Metal vertex streams");
                 const auto index = slots[attr.slot] = next_slot++;
-                offsets[attr.slot] = offset;
+                offsets[attr.slot] = rebase ? offset : stream.offset;
                 auto* layout = inputs.layouts[index];
                 layout.stride = stride ? stride : 2048;
                 if (!stride || (attr.per_instance && !attr.step)) {
@@ -507,11 +587,23 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         }
         if (const auto& indices = resources.indices) {
             const auto type = resources.index_size == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
-            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:type
-                              indexBuffer:indices->object indexBufferOffset:index_offset
-                            instanceCount:resources.instance_count baseVertex:resources.base_vertex baseInstance:0];
-        } else [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count
-                         instanceCount:resources.instance_count];
+            if (arguments) {
+                // startIndex is already in the argument record.
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:type indexBuffer:indices->object
+                             indexBufferOffset:resources.index_offset indirectBuffer:arguments
+                          indirectBufferOffset:arguments_offset];
+            } else {
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:type
+                                  indexBuffer:indices->object indexBufferOffset:index_offset
+                                instanceCount:resources.instance_count baseVertex:resources.base_vertex baseInstance:0];
+            }
+        } else if (arguments) {
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:arguments
+               indirectBufferOffset:arguments_offset];
+        } else {
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count
+                       instanceCount:resources.instance_count];
+        }
         [encoder endEncoding];
         return complete(commands);
     }

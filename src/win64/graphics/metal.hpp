@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -74,10 +75,11 @@ struct DrawResources {
     std::array<Image, 8> textures{};
     std::array<Sampling, 8> samplers{};
     std::array<Vertices, 8> vertex_constants{}, pixel_constants{};
-    Vertices indices;
-    unsigned index_offset{}, index_size{};
+    Vertices indices, indirect;
+    unsigned index_offset{}, index_size{}, indirect_offset{};
     std::int32_t base_vertex{};
 };
+struct ImageOrigin { unsigned level, layer, x, y; };
 struct Viewport { float left, top, width, height, near_z, far_z; };
 
 // Headless GPU operations only. No NSApplication, display, window or
@@ -98,11 +100,16 @@ public:
     std::uint64_t clear(const Image& image, const std::array<float, 4>& rgba);
     std::uint64_t clear_depth(const Image& image, float value);
     std::uint64_t copy(const Image& dst, const Image& src);
+    std::uint64_t copy_region(const Image& dst, ImageOrigin to, const Image& src, ImageOrigin from,
+                              unsigned width, unsigned height);
+    // Unaligned macOS transfers use shared storage without submitting a blit.
+    std::optional<std::uint64_t> copy_buffer(const Vertices& dst, unsigned to, const Vertices& src,
+                                             unsigned from, unsigned size);
     void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch,
               unsigned level = 0, unsigned layer = 0);
     Shader compile(std::string_view msl, bool vertex);
     Vertices vertices(std::span<const std::byte> bytes);
-    void read_buffer(const Vertices& buffer, std::span<std::byte> bytes);
+    void read_buffer(const Vertices& buffer, std::span<std::byte> bytes, unsigned offset = 0);
     void update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes);
     Sampling sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w,
                      bool mip_linear = false, float minimum = 0, float maximum = 16);

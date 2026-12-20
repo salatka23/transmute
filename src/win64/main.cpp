@@ -128,7 +128,8 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"audio_frames\":" << audio.frames << ",\"audio_checksum\":" << audio.checksum
               << ",\"metal_commands\":" << gpu.metal_commands << ",\"metal_ns\":" << gpu.metal_ns
               << ",\"presents\":" << gpu.presents
-              << ",\"metal_draws\":" << gpu.metal_draws << ",\"translated_shaders\":" << gpu.translated_shaders
+              << ",\"metal_draws\":" << gpu.metal_draws << ",\"metal_indirect_draws\":" << gpu.metal_indirect_draws
+              << ",\"translated_shaders\":" << gpu.translated_shaders
               << ",\"readback_bytes\":" << gpu.readback_bytes << ",\"live_objects\":" << gpu.live_objects
               << ",\"live_d2d_objects\":" << runtime.live_d2d_objects()
               << ",\"live_dwrite_objects\":" << runtime.live_dwrite_objects()

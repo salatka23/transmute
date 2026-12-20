@@ -21,6 +21,7 @@ struct GraphicsStats {
     Va live_objects{};
     Va metal_draws{}, translated_shaders{};
     Va presents{};       // completed offscreen swap-chain frames
+    Va metal_indirect_draws{}; // completed MTL indirect draw commands
 };
 
 class Graphics {
