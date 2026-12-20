@@ -1,0 +1,13 @@
+LIBRARY SHLWAPI.dll
+EXPORTS
+    PathRemoveFileSpecW
+    PathCombineW
+    PathAppendW
+    PathIsRelativeW
+    PathCanonicalizeW
+    PathFindExtensionW
+    PathFindFileNameW
+    PathRemoveExtensionW
+    PathGetDriveNumberW
+    PathStripPathW
+    PathIsNetworkPathW

@@ -124,6 +124,8 @@ private:
     std::optional<Va> exception_api(std::string_view name, Call& call, GuestThread& thread);
     Va crt_data(std::string_view name);
     std::optional<Va> crt_api(std::string_view name, Call& call, GuestThread& thread);
+    static bool shell_supports(std::string_view name);
+    std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);

@@ -8,6 +8,8 @@ import tempfile
 
 
 EXPECTED = {
+    "shell": b"shell paths, argv and module addresses OK\n",
+    "desktop": b"GUI virtual desktop, position and controls OK\n",
     "window": b"GUI callbacks, paint and pixels OK\n",
     "edit": b"GUI Unicode edit, save and reopen OK\n",
     "threads_tls": b"worker=566 TLS=100 slots FLS=2 TEB isolated\n",
@@ -25,7 +27,7 @@ def run(runner, image, scratch):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
             env = os.environ.copy()
-            if image.stem in ("window", "edit"):
+            if image.stem in ("window", "edit", "desktop"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -40,6 +42,10 @@ def run(runner, image, scratch):
                 assert s["appkit_events"] >= 3 and s["paints"] >= 2, s
                 if image.stem == "edit":
                     assert (Path(root) / "editor-π.txt").read_bytes() == "Hi Ω🚀\r\nFX".encode("utf-16le")
+            if image.stem == "desktop":
+                assert s["windows"] == 3 and s["callbacks"] > 0 and s["messages"] > 0, s
+            if image.stem == "shell":
+                assert (Path(root) / "Users/Transmute/AppData/Roaming").is_dir()
             if image.stem == "threads_tls":
                 assert s["workers"] == 1 and s["tls_callbacks"] == 4, s
             if image.stem == "file_io":

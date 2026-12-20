@@ -257,6 +257,30 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         c.error(6);
         return 0;
     }
+    if (name == "RtlPcToFileHeader") {
+        const auto info = module_for(c.arg(0));
+        const auto base = info ? info->base : 0;
+        if (c.arg(1)) memory_.write(c.arg(1),base);
+        return base;
+    }
+    if (name == "GetModuleHandleExW" || name == "GetModuleHandleExA") {
+        std::lock_guard lock(modules_mutex_);
+        const auto flags = static_cast<unsigned>(c.arg(0));
+        if ((flags & ~7u) || (flags & 3) == 3 || !c.arg(2)) { c.error(87); return 0; }
+        Va base = image_base_;
+        if (flags & 4) {
+            const auto mod = module_for(c.arg(1));
+            base = mod ? mod->base : 0;
+        } else if (c.arg(1)) {
+            base = lookup(name.back() == 'A' ? c.narrow(c.arg(1)) : utf8(c.wide(c.arg(1))));
+        }
+        memory_.write(c.arg(2),base);
+        if (!base) { c.error(126); return 0; }
+        auto& m = modules_.at(base);
+        if (flags & 1) m.pinned = true;
+        if (!(flags & 2)) ++m.references;
+        return 1;
+    }
     if (name == "ImageNtHeader" || name == "RtlImageNtHeader") {
         const auto p = c.arg(0);
         std::lock_guard lock(modules_mutex_);

@@ -3,7 +3,9 @@
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <pthread.h>
 #include <stdexcept>
 
@@ -80,6 +82,7 @@ struct Surface::Impl {
     NSPanel* panel{};
     NSImageView* view{};
     CGContextRef context{};
+    bool child{};
 
     ~Impl() {
         if (context) CGContextRelease(context);
@@ -91,16 +94,20 @@ struct Surface::Impl {
     }
 };
 
-Surface::Surface(int width, int height, Surface* parent, int x, int y)
+Surface::Surface(int width, int height, Surface* parent, int x, int y, bool bitmap_only)
         : impl_(std::make_unique<Impl>()) {
     @autoreleasepool {
         if (!main_thread()) throw std::runtime_error("AppKit needs the main thread");
-        impl_->view = [NSImageView new];
+        if (bitmap_only) {
+            reframe(0, 0, width, height);
+            return;
+        }
         if (parent) {
+            impl_->view = [NSImageView new];
+            impl_->child = true;
             auto view = parent->impl_->view;
             impl_->panel = parent->impl_->panel;
-            const auto top = view.isFlipped ? y : view.bounds.size.height - double(y) - height;
-            impl_->view.frame = NSMakeRect(x, top, width, height);
+            impl_->view.autoresizingMask = view.isFlipped ? NSViewMaxYMargin : NSViewMinYMargin;
             [view addSubview:impl_->view];
         } else {
             auto app = [NSApplication sharedApplication];
@@ -117,21 +124,48 @@ Surface::Surface(int width, int height, Surface* parent, int x, int y)
             panel.restorable = NO;
             panel.ignoresMouseEvents = YES;
             impl_->panel = panel;
+            impl_->view = [NSImageView new];
             panel.contentView = impl_->view;
         }
         check_hidden(impl_->panel);
+        reframe(x, y, width, height);
+    }
+}
 
+void Surface::reframe(int x, int y, int width, int height) {
+    @autoreleasepool {
+        if (impl_->child) {
+            auto parent = impl_->view.superview;
+            const auto top = parent.isFlipped ? y : parent.bounds.size.height - double(y) - height;
+            impl_->view.frame = NSMakeRect(x, top, width, height);
+        } else if (impl_->panel) {
+            [impl_->panel setContentSize:NSMakeSize(width, height)];
+        }
+        if (impl_->panel) check_hidden(impl_->panel);
+        auto old = impl_->context;
+        if (old && CGBitmapContextGetWidth(old) == std::size_t(width) &&
+            CGBitmapContextGetHeight(old) == std::size_t(height)) return;
         auto space = CGColorSpaceCreateDeviceRGB();
         auto info = CGBitmapInfo(kCGImageAlphaPremultipliedLast) | CGBitmapInfo(kCGBitmapByteOrder32Big);
-        impl_->context = CGBitmapContextCreate(nullptr, width, height, 8, 4 * width, space, info);
+        auto context = CGBitmapContextCreate(nullptr, width, height, 8, 4 * width, space, info);
         CGColorSpaceRelease(space);
-        auto context = impl_->context;
         if (!context) throw std::runtime_error("CoreGraphics bitmap allocation failed");
+        impl_->context = context;
         // Win32 has a top-left origin. The backing store is byte-ordered RGBA.
         CGContextTranslateCTM(context, 0, height);
         CGContextScaleCTM(context, 1, -1);
         CGContextSetShouldAntialias(context, false);
         fill({0, 0, width, height}, 0xffffff);
+        if (old) {
+            const auto rows = std::min(CGBitmapContextGetHeight(old), std::size_t(height));
+            const auto prior = CGBitmapContextGetBytesPerRow(old);
+            const auto current = CGBitmapContextGetBytesPerRow(context);
+            auto* src = static_cast<unsigned char*>(CGBitmapContextGetData(old));
+            auto* dst = static_cast<unsigned char*>(CGBitmapContextGetData(context));
+            for (std::size_t row = 0; row < rows; ++row)
+                std::memcpy(dst + row * current, src + row * prior, std::min(prior, current));
+            CGContextRelease(old);
+        }
     }
 }
 
@@ -182,6 +216,7 @@ void Surface::text(std::span<const Rect> clip, int x, int y, std::u16string_view
 }
 
 void Surface::present() {
+    if (!impl_->view) return;
     @autoreleasepool {
         auto snapshot = CGBitmapContextCreateImage(impl_->context);
         if (!snapshot) throw std::runtime_error("CoreGraphics snapshot failed");

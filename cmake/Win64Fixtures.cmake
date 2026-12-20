@@ -155,12 +155,12 @@ add_test(NAME win64_m4_registry COMMAND "${Python3_EXECUTABLE}"
 set_tests_properties(win64_m4_registry PROPERTIES TIMEOUT 60)
 
 set(gui_tests "${PROJECT_SOURCE_DIR}/tests/win64/gui")
-foreach(library user32 gdi32)
+foreach(library user32 gdi32 comctl32)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
-foreach(program window edit)
+foreach(program window edit desktop)
     win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
-        LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+        LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
     win64_integration(m5_${program} ${program})
 endforeach()
 
@@ -214,3 +214,10 @@ add_test(NAME win64_environment_children COMMAND "${Python3_EXECUTABLE}"
     "${runtime_tests}/environment.py" "$<TARGET_FILE:transmute-win64>"
     "${guest_dir}/environment.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_environment_children PROPERTIES TIMEOUT 65)
+
+win64_import_library(shell32 "${runtime_tests}")
+win64_import_library(shlwapi "${runtime_tests}")
+win64_fixture(shell SOURCE "${runtime_tests}/shell.c"
+    LIBS "${kernel_lib}" "${guest_dir}/shlwapi.lib" "${guest_dir}/shell32.lib"
+    HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+win64_integration(shell shell)

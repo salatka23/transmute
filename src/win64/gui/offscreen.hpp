@@ -21,11 +21,13 @@ unsigned receive(bool wait);
 
 class Surface {
 public:
-    Surface(int width, int height, Surface* parent = nullptr, int x = 0, int y = 0);
+    Surface(int width, int height, Surface* parent = nullptr, int x = 0, int y = 0,
+            bool bitmap_only = false);
     ~Surface();
     Surface(const Surface&) = delete;
     Surface& operator=(const Surface&) = delete;
 
+    void reframe(int x, int y, int width, int height);
     Color pixel(int x, int y) const;
     void fill(Rect area, Color color);
     Size measure(std::u16string_view text) const;

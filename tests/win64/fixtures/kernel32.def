@@ -61,3 +61,6 @@ EXPORTS
     ExpandEnvironmentStringsW
     RemoveDirectoryW
     MoveFileW
+    LocalFree
+    GetModuleHandleExW
+    RtlPcToFileHeader

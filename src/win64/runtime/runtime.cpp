@@ -127,14 +127,15 @@ bool Runtime::supports(std::string_view name) {
         "ExitProcess","GetLastError","SetLastError","GetCurrentProcess","GetCurrentThread",
         "GetCurrentThreadId","GetCurrentProcessId","GetStdHandle","ReadFile","WriteFile",
         "GetCommandLineA","GetCommandLineW","InitOnceExecuteOnce","GetModuleHandleA",
-        "GetModuleHandleW","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
+        "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
+        "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
         "GetProcAddress","FreeLibrary","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
         "RaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
         "SetUnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        Environment::supports(name) || ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) || Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
+        shell_supports(name) || Environment::supports(name) || ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) || Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
@@ -244,6 +245,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = exception_api(name,call,t);
     if (!result) result = crt_api(name,call,t);
     if (!result) result = tls_api(name,call,t);
+    if (!result) result = shell_api(name,call);
     if (!result && Environment::supports(name)) result = env_.dispatch(name,call);
     if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,call);
     if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);

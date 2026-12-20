@@ -33,3 +33,21 @@ EXPORTS
     GetWindowTextLengthW
     GetWindowTextW
     SetWindowTextW
+    GetSystemMetrics
+    SystemParametersInfoW
+    SystemParametersInfoA
+    MonitorFromPoint
+    MonitorFromRect
+    MonitorFromWindow
+    GetMonitorInfoW
+    EnumDisplayMonitors
+    RegisterWindowMessageW
+    RegisterClassW
+    FindWindowW
+    FindWindowExW
+    SetWindowPos
+    GetWindowRect
+    ClientToScreen
+    ScreenToClient
+    IsChild
+    CallWindowProcW

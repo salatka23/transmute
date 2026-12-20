@@ -1,0 +1,242 @@
+#include "win64/gui/desktop.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+
+namespace transmute::win64::desktop {
+namespace {
+
+using offscreen::Rect;
+using Word = std::uint32_t;
+struct Point { int x, y; };
+
+constexpr std::string_view names[]{
+    "GetSystemMetrics", "GetDpiForSystem", "GetDoubleClickTime", "GetCaretBlinkTime",
+    "GetSysColor", "GetSysColorBrush", "SystemParametersInfoW", "SystemParametersInfoA",
+    "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
+    "SetRect", "SetRectEmpty", "IsRectEmpty", "CopyRect", "EqualRect", "PtInRect",
+    "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "AdjustWindowRectEx",
+    "AdjustWindowRect"
+};
+
+unsigned metric(int i) {
+    switch (i) {
+    case 0: case 78: return screen.right;
+    case 1: case 79: return screen.bottom;
+    case 2: case 3: case 9: case 10: case 20: case 21: return 17;
+    case 4: return 23;
+    case 5: case 6: case 19: case 75: case 80: case 81: return 1;
+    case 7: case 8: return 3;
+    case 11: case 12: case 13: case 14: return 32;
+    case 15: return 19;
+    case 16: return work.right;
+    case 17: return work.bottom - metric(4);
+    case 28: case 34: return 112;
+    case 29: case 35: return 39;
+    case 30: case 31: return 23;
+    case 32: case 33: case 36: case 37: case 68: case 69: case 92: return 4;
+    case 38: case 39: return 75;
+    case 43: return 3;
+    case 45: case 46: return 2;
+    case 49: case 50: return 16;
+    case 51: case 52: case 53: return 17;
+    case 54: case 55: return 19;
+    case 59: case 61: return work.right + 16;
+    case 60: case 62: return work.bottom + 16;
+    case 71: case 72: return 15;
+    default: return 0;
+    }
+}
+
+template<class Char>
+struct LogFont {
+    int height{-12}, width{}, escapement{}, orientation{}, weight{400};
+    std::uint8_t italic{}, underline{}, strike{}, charset{1}, precision{}, clip{}, quality{}, pitch{};
+    Char family[32]{'S','y','s','t','e','m'};
+};
+
+template<class Char>
+struct Metrics {
+    Word size{};
+    int border{1}, scroll_width{17}, scroll_height{17}, caption_width{23}, caption_height{23};
+    LogFont<Char> caption{};
+    int small_width{17}, small_height{17};
+    LogFont<Char> small{};
+    int menu_width{19}, menu_height{19};
+    LogFont<Char> menu{}, status{}, message{};
+    int padding{4};
+};
+static_assert(sizeof(Metrics<char16_t>) == 504 && sizeof(Metrics<char>) == 344);
+
+template<class Char>
+bool parameters(Call& c) {
+    auto action = Word(c.arg(0)), size = Word(c.arg(1));
+    auto dest = c.arg(2);
+    auto& m = c.memory;
+    if (!dest) return false;
+    switch (action) {
+    case 0x30: m.write(dest, work); return true; // SPI_GETWORKAREA
+    case 0x29: { // SPI_GETNONCLIENTMETRICS, including the pre-Vista size
+        Metrics<Char> data;
+        if ((size != sizeof(data) && size != sizeof(data) - 4) || m.read<Word>(dest) != size) return false;
+        data.size = size;
+        m.write(dest, &data, size);
+        return true;
+    }
+    case 0x1f: { // SPI_GETICONTITLELOGFONT
+        LogFont<Char> font;
+        if (size && size < sizeof(font)) return false;
+        m.write(dest, font);
+        return true;
+    }
+    case 0x42: { // SPI_GETHIGHCONTRAST, disabled on the virtual display
+        if (size != 16 || m.read<Word>(dest) != 16) return false;
+        m.write(dest, std::array<Word, 4>{16, 0, 0, 0});
+        return true;
+    }
+    case 0x05: case 0x4a: case 0x1048: // border, font smoothing, UI effects
+        m.write(dest, 1u); return true;
+    case 0x68: case 0x6c: m.write(dest, 3u); return true; // wheel lines and characters
+    case 0x6a: m.write(dest, 400u); return true; // menu show delay
+    case 0x2006: m.write(dest, 1u); return true; // caret width
+    default: return false; // no setters, persistence or system broadcasts
+    }
+}
+
+template<class Char>
+bool monitor_info(Call& c) {
+    struct Info {
+        Word size;
+        Rect bounds{screen}, area{work};
+        Word flags{1};
+        Char name[32]{'\\','\\','.','\\','D','I','S','P','L','A','Y','1'};
+    };
+    static_assert(sizeof(Info) == 40 + sizeof(Char) * 32);
+    if (c.arg(0) != monitor || !c.arg(1)) return false;
+    auto size = c.memory.read<Word>(c.arg(1));
+    if (size != 40 && size != sizeof(Info)) return false;
+    auto info = Info{size};
+    c.memory.write(c.arg(1), &info, size);
+    return true;
+}
+
+// Guest LONG arithmetic wraps modulo 2^32, including at the screen edges.
+int add(int a, int b) { return int(Word(a) + Word(b)); }
+int sub(int a, int b) { return int(Word(a) - Word(b)); }
+
+Va rectangle(std::string_view name, Call& c) {
+    auto& m = c.memory;
+    auto dest = c.arg(0);
+    if (!dest) return name == "IsRectEmpty";
+    if (name == "SetRect") {
+        m.write(dest, Rect{int(c.arg(1)), int(c.arg(2)), int(c.arg(3)), int(c.arg(4))});
+        return 1;
+    }
+    if (name == "SetRectEmpty") { m.write(dest, Rect{}); return 1; }
+    if (name == "CopyRect") { m.write(dest, m.read<Rect>(c.arg(1))); return 1; }
+    if (name == "IntersectRect" || name == "UnionRect") {
+        auto a = m.read<Rect>(c.arg(1)), b = m.read<Rect>(c.arg(2));
+        if (name == "IntersectRect") {
+            a = {std::max(a.left, b.left), std::max(a.top, b.top),
+                 std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
+        } else if (a.empty()) a = b;
+        else if (!b.empty()) {
+            a = {std::min(a.left, b.left), std::min(a.top, b.top),
+                 std::max(a.right, b.right), std::max(a.bottom, b.bottom)};
+        }
+        m.write(dest, a.empty() ? Rect{} : a);
+        return !a.empty();
+    }
+    auto r = m.read<Rect>(dest);
+    if (name == "IsRectEmpty") return r.empty();
+    if (name == "PtInRect") return r.contains(int(c.arg(1)), int(c.arg(1) >> 32));
+    if (name == "EqualRect") {
+        auto other = m.read<Rect>(c.arg(1));
+        return std::memcmp(&r, &other, sizeof(r)) == 0;
+    }
+    if (name.starts_with("AdjustWindowRect")) {
+        auto style = Word(c.arg(1));
+        auto ex = name.ends_with("Ex") ? Word(c.arg(3)) : 0u;
+        int inset = (style & 0x40000) ? 8 : (style & 0x400000) ? 3 : (style & 0x800000) ? 1 : 0;
+        if (ex & 0x200) inset += 2;
+        r.left = sub(r.left, inset);
+        r.top = sub(r.top, inset);
+        r.right = add(r.right, inset);
+        r.bottom = add(r.bottom, inset);
+        if ((style & 0xc00000) == 0xc00000) r.top = sub(r.top, metric(4));
+        if (Word(c.arg(2))) r.top = sub(r.top, metric(15));
+    } else {
+        const int x = int(c.arg(1)), y = int(c.arg(2));
+        auto change = name == "InflateRect" ? sub : add;
+        r = {change(r.left, x), change(r.top, y), add(r.right, x), add(r.bottom, y)};
+    }
+    m.write(dest, r);
+    return 1;
+}
+
+} // namespace
+
+unsigned color(unsigned index) {
+    // COLORREF palette used by both GetSysColor and virtual system brushes.
+    constexpr unsigned colors[color_count]{
+        0xc8c8c8, 0x000000, 0xd1b499, 0xdbcdbf, 0xf0f0f0, 0xffffff, 0x646464, 0, 0, 0,
+        0xb4b4b4, 0xfcf7f4, 0xababab, 0xd77800, 0xffffff, 0xf0f0f0, 0xa0a0a0, 0x6d6d6d,
+        0, 0, 0xffffff, 0x696969, 0xe3e3e3, 0, 0xe1ffff, 0, 0xcc6600, 0xead1b9, 0xf2e4d7,
+        0xd77800, 0xf0f0f0
+    };
+    return index < color_count ? colors[index] : 0;
+}
+
+unsigned device_caps(int index) {
+    switch (index) {
+    case 0: return 0x400;
+    case 2: return 1; // DT_RASDISPLAY
+    case 4: return 508; // physical millimetres at 96 dpi
+    case 6: return 286;
+    case 8: case 118: return screen.right;
+    case 10: case 117: return screen.bottom;
+    case 12: return 32;
+    case 14: return 1;
+    case 16: case 18: case 24: return Word(-1);
+    case 88: case 90: return dpi;
+    case 116: return 60;
+    default: return 0;
+    }
+}
+
+bool supports(std::string_view name) {
+    return std::ranges::find(names, name) != std::end(names);
+}
+
+std::optional<Va> dispatch(std::string_view name, Call& c) {
+    if (!supports(name)) return std::nullopt;
+    if (name == "GetSystemMetrics") return metric(int(c.arg(0)));
+    if (name == "GetDpiForSystem") return dpi;
+    if (name == "GetDoubleClickTime") return 500;
+    if (name == "GetCaretBlinkTime") return 530;
+    if (name == "GetSysColor") return color(Word(c.arg(0)));
+    if (name == "GetSysColorBrush") return Word(c.arg(0)) < color_count ? brush_base + c.arg(0) : 0;
+    if (name == "MonitorFromPoint") {
+        auto point = c.arg(0);
+        return screen.contains(int(point), int(point >> 32)) || Word(c.arg(1)) ? monitor : 0;
+    }
+    if (name == "MonitorFromRect") {
+        auto r = c.memory.read<Rect>(c.arg(0));
+        bool inside = !r.empty() && r.left < screen.right && r.top < screen.bottom && r.right > 0 && r.bottom > 0;
+        return inside || Word(c.arg(1)) ? monitor : 0;
+    }
+    if (name.starts_with("GetMonitorInfo")) {
+        if (name.ends_with('W') ? monitor_info<char16_t>(c) : monitor_info<char>(c)) return 1;
+        c.error(c.arg(0) == monitor ? 87 : 1461);
+        return 0;
+    }
+    if (name.starts_with("SystemParametersInfo")) {
+        if (name.ends_with('W') ? parameters<char16_t>(c) : parameters<char>(c)) return 1;
+        c.error(87);
+        return 0;
+    }
+    return rectangle(name, c);
+}
+
+} // namespace transmute::win64::desktop
