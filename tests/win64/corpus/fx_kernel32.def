@@ -55,3 +55,43 @@ EXPORTS
     SetUnhandledExceptionFilter
     CreateProcessW
     GetExitCodeProcess
+    WaitForMultipleObjects
+    InitializeCriticalSectionAndSpinCount
+    InitializeCriticalSection
+    EnterCriticalSection
+    LeaveCriticalSection
+    TryEnterCriticalSection
+    DeleteCriticalSection
+    AcquireSRWLockExclusive
+    ReleaseSRWLockExclusive
+    AcquireSRWLockShared
+    ReleaseSRWLockShared
+    TryAcquireSRWLockExclusive
+    InitializeConditionVariable
+    SleepConditionVariableCS
+    WakeConditionVariable
+    WakeAllConditionVariable
+    InitOnceExecuteOnce
+    CreateEventW
+    SetEvent
+    ResetEvent
+    CreateSemaphoreW
+    ReleaseSemaphore
+    CreateMutexW
+    ReleaseMutex
+    WakeByAddressSingle
+    WaitOnAddress
+    ResumeThread
+    Sleep
+    SleepEx
+    SwitchToThread
+    GetCurrentThreadId
+    GetSystemInfo
+    TlsAlloc
+    TlsSetValue
+    TlsGetValue
+    TlsFree
+    FlsAlloc
+    FlsSetValue
+    FlsGetValue
+    FlsFree

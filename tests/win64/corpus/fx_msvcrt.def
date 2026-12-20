@@ -41,3 +41,4 @@ EXPORTS
     rename
     remove
     __C_specific_handler
+    _beginthreadex

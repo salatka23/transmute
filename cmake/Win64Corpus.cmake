@@ -15,7 +15,18 @@ function(win64_corpus name)
     set(flags "-I${corpus_local}" -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
     set(libraries "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
     set(headers "${corpus_local}/compat.h")
-    if(name STREQUAL "fxcorpus_dll")
+    if(name STREQUAL "tls" OR name STREQUAL "threads")
+        set(file "${corpus_src}/${name}.cpp")
+        set(unit "${guest_dir}/fx_${name}.cpp")
+        list(APPEND flags -std=c++20 -fno-exceptions -fno-rtti)
+        list(APPEND headers "${corpus_local}/thread_api.h")
+        if(name STREQUAL "tls")
+            list(APPEND headers "${corpus_local}/tls_start.h")
+            list(APPEND link_flags /include:_tls_used)
+        else()
+            list(APPEND headers "${corpus_local}/sync_win32.hpp")
+        endif()
+    elseif(name STREQUAL "fxcorpus_dll")
         set(target fxcorpus_dll)
         set(dll DLL)
         set(entry dll_start)
@@ -29,7 +40,7 @@ function(win64_corpus name)
     endif()
     add_custom_command(OUTPUT "${unit}"
         COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/prepare.py" "${file}" "${unit}"
-        DEPENDS "${file}" "${corpus_local}/prepare.py" "${corpus_src}/fxcorpus_dll.h"
+        DEPENDS "${file}" "${corpus_local}/prepare.py" "${corpus_local}/adapt.py" "${corpus_src}/fxcorpus_dll.h"
         VERBATIM)
     win64_fixture("${target}" ${dll} SOURCE "${unit}" ENTRY "${entry}" FLAGS ${flags}
         HEADERS ${headers} LIBS ${libraries} LINK_FLAGS ${link_flags})
@@ -46,7 +57,7 @@ function(win64_corpus name)
     set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 380)
 endfunction()
 
-foreach(program fxcorpus_dll dll_user dynload file_io seh)
+foreach(program fxcorpus_dll dll_user dynload file_io seh tls threads)
     win64_corpus("${program}")
 endforeach()
 

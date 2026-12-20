@@ -19,4 +19,14 @@ if source.stem == "fxcorpus_dll":
     prefix += '#include "dll_start.h"\n'
 if source.stem == "seh":
     prefix += '#include "exceptions.h"\n'
+if source.suffix == ".cpp":
+    sys.dont_write_bytecode = True
+    import adapt
+    prefix += '#include "thread_api.h"\n'
+    body = adapt.replace(body, "int main() {", 'extern "C" int main() {')
+    if source.stem == "tls":
+        prefix += '#include "tls_start.h"\n'
+        body = adapt.tls(body)
+    elif source.stem == "threads":
+        body = adapt.threads(body)
 output.write_text(prefix + f'#line 1 "{source.name}"\n' + body)
