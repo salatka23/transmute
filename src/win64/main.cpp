@@ -103,6 +103,10 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"managed_methods\":" << process.managed_methods
               << ",\"managed_native_calls\":" << process.managed_native_calls
               << ",\"managed_allocations\":" << process.managed_allocations
+              << ",\"managed_collections\":" << process.managed_collections
+              << ",\"managed_reclaimed\":" << process.managed_reclaimed
+              << ",\"managed_live_bytes\":" << process.managed_live_bytes
+              << ",\"managed_peak_bytes\":" << process.managed_peak_bytes
               << ",\"interpreted\":" << c.interpreted << ",\"fallback\":" << c.fallback
               << ",\"translations\":" << c.translations << ",\"cache_hits\":" << c.cache_hits
               << ",\"translation_retries\":" << c.translation_retries

@@ -60,6 +60,7 @@ struct ProcessStats {
     ChildReport children;
     Va workers{}, worker_services{}, worker_callbacks{}, cache_rejected{}, events{};
     Va managed_instructions{}, managed_methods{}, managed_native_calls{}, managed_allocations{};
+    Va managed_collections{}, managed_reclaimed{}, managed_live_bytes{}, managed_peak_bytes{};
     Va dll_attaches{}, dll_detaches{}, relocations{}, tls_callbacks{}, exceptions{};
 };
 

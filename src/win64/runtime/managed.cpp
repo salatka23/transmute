@@ -132,6 +132,10 @@ Va Runtime::run_managed(GuestThread& t) {
         stats_.managed_methods = result.methods;
         stats_.managed_native_calls = result.native_calls;
         stats_.managed_allocations = result.allocations;
+        stats_.managed_collections = result.collections;
+        stats_.managed_reclaimed = result.reclaimed;
+        stats_.managed_live_bytes = result.live_bytes;
+        stats_.managed_peak_bytes = result.peak_bytes;
         return result.exit_code;
     } catch (const Stopped&) {
         return t.exit_code;

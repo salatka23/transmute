@@ -1,4 +1,5 @@
 #include "win64/managed/binding.hpp"
+#include "win64/managed/heap.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -14,32 +15,6 @@ namespace transmute::win64::managed {
 namespace {
 
 using namespace detail;
-
-// CIL stack values are explicitly tagged. Object references index the
-// invocation's managed heap. No CIL integer can become a native pointer.
-enum class Kind { Int, Long, Native, Float, Ref, Handle, Function, Record, Argument, Local, Element, Field, Static, Box };
-struct Value {
-    Va bits{};
-    Kind kind{};
-    Word shape{};
-    bool operator==(const Value&) const = default;
-    static Value i4(Word value) { return {value,Kind::Int}; }
-    static Value ref(Va id = 0) { return {id,Kind::Ref}; }
-    static Value address(Kind kind, Va owner, Word slot) { return {(owner << 32) | slot,kind}; }
-    bool address() const { return kind >= Kind::Argument; }
-    static Value fp(double n) { return {std::bit_cast<Va>(n),Kind::Float}; }
-    double real() const { return std::bit_cast<double>(bits); }
-    std::int64_t integer() const {
-        if (kind != Kind::Int && kind != Kind::Long && kind != Kind::Native) fail("expected integer value");
-        if (kind == Kind::Int) return std::bit_cast<std::int32_t>(static_cast<Word>(bits));
-        return std::bit_cast<std::int64_t>(bits);
-    }
-    Value resized(Va result) const {
-        if (kind == Kind::Int) return i4(static_cast<Word>(result));
-        if (kind == Kind::Native || kind == Kind::Long) return {result,kind};
-        fail("expected numeric value");
-    }
-};
 
 // Validation errors and missing framework APIs must never be swallowed by a
 // guest catch clause. Only managed throws and specified runtime failures enter
@@ -225,17 +200,6 @@ std::string narrow(std::u16string_view text) {
     return out;
 }
 
-struct Item {
-    enum Tag { Text, Sequence, Instance, Box, Exception, Delegate } tag;
-    std::string exception_type; // first framework base for user-defined exceptions
-    Value inner = Value::ref();
-    Token type{};
-    Type content{}; // actual element or boxed type, including type arguments
-    std::u16string text;
-    std::vector<Value> elements;
-    std::map<Token,Value> fields;
-};
-
 // ECMA-335 III.1.7.5. A branch may not enter the operand of a CIL
 // instruction. Decode the structural boundaries once per method.
 std::vector<bool> boundaries(Bytes code) {
@@ -265,33 +229,13 @@ std::vector<bool> boundaries(Bytes code) {
     return starts;
 }
 
-struct Context {
-    std::vector<Type> method, owner;
-    bool operator==(const Context&) const = default;
-    Type bind(Type t) const {
-        const auto var = t.element ? t.element : t.kind;
-        if (var != MethodVar && var != Var) return t;
-        const auto& arguments = var == MethodVar ? method : owner;
-        if (t.token >= arguments.size()) fail("unbound generic parameter");
-        const auto bound = arguments[t.token];
-        return t.element ? Type{t.kind,bound.kind,bound.token,bound.image} : bound;
-    }
-};
-
 class Machine {
     Metadata program_;
     Assemblies assemblies_;
     const Host& host_;
     Va budget_;
     Result result_;
-    std::deque<Item> heap_;
-    struct Function {
-        const Method* method;
-        Context context;
-        Value receiver;
-        bool operator==(const Function&) const = default;
-    };
-    std::deque<Function> functions_;
+    Heap heap_{result_};
     using LocalToken = std::pair<const Metadata*,Token>;
     std::map<LocalToken,Value> literals_;
     std::map<LocalToken,Word> field_ids_;
@@ -328,40 +272,31 @@ class Machine {
         ~SearchScope() { machine.search_floor_ = previous; }
     };
     Va frame_slots_{};
-    static constexpr Va heap_limit = 64u << 20;
-    Va used_{};
+    static constexpr Va heap_limit = Heap::limit;
 
     void progress() const { if (host_.progress) host_.progress(result_.instructions); }
-    void charge(Va amount) {
-        if (amount > heap_limit-used_) fail("managed heap limit");
-        used_ += amount;
-    }
-    Value allocate(Item::Tag tag, Token type = 0) {
-        charge(sizeof(Item));
-        auto& obj = heap_.emplace_back();
-        obj.tag = tag;
-        obj.type = type;
-        ++result_.allocations;
-        return Value::ref(heap_.size());
-    }
+    Value allocate(Item::Tag tag, Token type = 0) { return heap_.allocate(tag,type); }
     Value text(std::u16string s) {
-        charge(s.size()*sizeof(char16_t));
         const auto ref = allocate(Item::Text);
-        heap_.back().text = std::move(s);
+        heap_.grow(ref,s.size()*sizeof(char16_t));
+        object(ref).text = std::move(s);
         return ref;
     }
     Value sequence(Va length, Type element) {
         if (length > heap_limit/sizeof(Value)) fault("System.OverflowException","invalid array length");
-        charge(length*sizeof(Value));
+        const auto bytes = length*sizeof(Value);
+        if (heap_.due(bytes)) heap_.collect();
         const auto ref = allocate(Item::Sequence);
-        heap_.back().content = element;
-        heap_.back().elements.resize(length,initial(element));
+        heap_.grow(ref,bytes);
+        auto& item = object(ref);
+        item.content = element;
+        item.elements.resize(length,initial(element));
         return ref;
     }
     Item& object(Value ref) {
-        if (ref.kind != Kind::Ref || ref.bits > heap_.size()) fail("invalid object reference");
+        if (ref.kind != Kind::Ref) fail("invalid object reference");
         if (!ref.bits) fault("System.NullReferenceException","null or invalid object reference");
-        return heap_[ref.bits-1];
+        return heap_.at(ref);
     }
     Item& object(Value ref, Item::Tag tag) {
         auto& item = object(ref);
@@ -400,7 +335,7 @@ class Machine {
     Word field_id(const Metadata& image, Token token) {
         const LocalToken key{&image,token};
         if (const auto it = field_ids_.find(key); it != field_ids_.end()) return it->second;
-        charge(80);
+        heap_.keep(80);
         fields_.push_back(key);
         return field_ids_.emplace(key,static_cast<Word>(fields_.size())).first->second;
     }
@@ -410,7 +345,7 @@ class Machine {
         if (const auto it = class_ids_.find(key); it != class_ids_.end()) return it->second;
         if (arguments.size() != image.arity(definition) &&
             !image.delegate(definition,arguments.size())) fail("generic class arity mismatch");
-        charge(sizeof(ClosedType)+2*arguments.size()*sizeof(Type));
+        heap_.keep(sizeof(ClosedType)+2*arguments.size()*sizeof(Type));
         classes_.push_back({&image,definition,arguments,{},false});
         const auto id = static_cast<Word>(classes_.size());
         class_ids_.emplace(key,id);
@@ -437,7 +372,7 @@ class Machine {
         const auto& source = object(Value::ref(value.bits),Item::Instance).fields;
         value.bits = 0;
         auto& target = object(storage(value)).fields;
-        charge(64*source.size());
+        heap_.grow(value,64*source.size());
         for (const auto& [id,field] : source) target.emplace(id,copy(field,depth+1));
         return value;
     }
@@ -461,7 +396,7 @@ class Machine {
         }
         if (source) for (const auto& [id,field] : *source) {
             if (fields.contains(id)) continue;
-            charge(64);
+            heap_.grow(slot,64);
             fields.emplace(id,field);
         }
     }
@@ -516,7 +451,8 @@ class Machine {
         if (!fields.contains(slot)) {
             Reader sig{image->blob(image->cell(4,rid,2))};
             if (sig.byte() != 6) fail("invalid field signature");
-            charge(64);
+            if (shared) heap_.keep(64);
+            else heap_.grow(ref,64);
             fields[slot] = initial(bound.bind(image->type(sig)));
         }
         return Value::address(shared ? Kind::Static : Kind::Field,shared ? id : ref.bits,slot);
@@ -762,15 +698,9 @@ class Machine {
     Value pointer(const Method& method, const Context& context, Value receiver) {
         if ((method.flags & 0x400) || method.name == ".ctor" || method.name == ".cctor")
             fail("invalid method pointer target");
-        charge(sizeof(Function) + sizeof(Type)*(context.owner.size()+context.method.size()));
-        functions_.push_back({&method,context,receiver});
-        return {functions_.size(),Kind::Function};
+        return heap_.pointer(method,context,receiver);
     }
-    const Function& function(Value address) const {
-        if (address.kind != Kind::Function || !address.bits || address.bits > functions_.size())
-            fail("invalid method pointer");
-        return functions_[address.bits-1];
-    }
+    const Function& function(Value address) const { return heap_.function(address); }
     const Method& virtual_method(const Method& target, Value self, Context& next) {
         const auto id = object(self,Item::Instance).type;
         const auto& receiver = classes_.at(id-1);
@@ -803,7 +733,7 @@ class Machine {
         if (bound_signature(invoke,context) != bound_signature(method.signature,target.context))
             fail("incompatible delegate signature");
         const auto ref = allocate(Item::Delegate,class_id(*ctor.image,ctor.owner,context.owner));
-        charge(sizeof(Value));
+        heap_.grow(ref,sizeof(Value));
         object(ref).elements.push_back(target.receiver == args[0] ? args[1] :
                                        pointer(method,target.context,args[0]));
         ++result_.methods;
@@ -835,9 +765,9 @@ class Machine {
             const auto& item = object(args.front(),Item::Delegate);
             const auto refs = sequence(item.elements.size(),{Class,0,m.owner,m.image});
             auto& out = object(refs).elements;
-            charge(item.elements.size()*sizeof(Value));
             for (std::size_t i = 0; i < out.size(); ++i) {
                 out[i] = allocate(Item::Delegate,item.type);
+                heap_.grow(out[i],sizeof(Value));
                 object(out[i]).elements.push_back(item.elements[i]);
             }
             return refs;
@@ -886,8 +816,8 @@ class Machine {
             if (skip == x.size()) return Value::ref();
         }
         const auto count = x.size() + (skip ? 0 : y.size()) - skip;
-        charge(count*sizeof(Value));
         const auto ref = allocate(Item::Delegate,left.type);
+        heap_.grow(ref,count*sizeof(Value));
         auto& out = object(ref).elements;
         out.reserve(count);
         out.insert(out.end(),x.begin(),x.begin()+cut);
@@ -896,7 +826,50 @@ class Machine {
         return ref;
     }
 
+    Value memory_api(const Method& method, std::span<const Value> args) {
+        const auto& name = method.name;
+        if (method.type == "System.WeakReference" && method.signature.instance && !args.empty()) {
+            auto& handle = object(args.front(),Item::Weak);
+            if ((name == ".ctor" || name == "set_Target") && (args.size() == 2 || args.size() == 3)) {
+                if (args.size() == 3 && args[2].integer()) fail("resurrection tracking is unsupported");
+                if (args[1].kind != Kind::Ref) fail("invalid weak target");
+                if (args[1].bits) object(args[1]);
+                handle.weak = args[1];
+                return {};
+            }
+            if (args.size() == 1) {
+                if (name == "get_Target") return handle.weak;
+                if (name == "get_IsAlive") return Value::i4(handle.weak.bits != 0);
+                if (name == "get_TrackResurrection") return Value::i4(0);
+            }
+        }
+        // This is a single-generation collector. Every collection visits
+        // all objects. No objects are promoted to a fictitious generation.
+        if (method.type == "System.GC" && !method.signature.instance) {
+            if (name == "get_MaxGeneration" && args.empty()) return Value::i4(0);
+            if (name == "KeepAlive" && args.size() == 1) return {};
+            if (name == "GetGeneration" && args.size() == 1) {
+                if (!args[0].bits) fault("System.ArgumentNullException","null GC target");
+                object(args[0]);
+                return Value::i4(0);
+            }
+            if (name == "GetTotalMemory" && args.size() == 1) {
+                if (args[0].integer()) heap_.collect();
+                return {result_.live_bytes,Kind::Long};
+            }
+            if ((name == "CollectionCount" && args.size() == 1) || (name == "Collect" && args.size() <= 1)) {
+                const auto generation = args.empty() ? 0 : args[0].integer();
+                if (generation < 0) fault("System.ArgumentOutOfRangeException","negative generation");
+                if (name == "CollectionCount") return Value::i4(generation ? 0 : result_.collections);
+                heap_.collect();
+                return {};
+            }
+        }
+        fail("unsupported managed member " + method.type + "::" + name);
+    }
+
     Value external(const Method& m, std::span<const Value> args, Byte constraint) {
+        if (m.type == "System.GC" || m.type == "System.WeakReference") return memory_api(m,args);
         if (m.type == "System.Delegate" || m.type == "System.MulticastDelegate") return delegate_api(m,args);
         const auto& type = m.type;
         const auto& name = m.name;
@@ -910,7 +883,7 @@ class Machine {
                 } else if (error.tag != Item::Exception) fail("invalid exception constructor target");
                 if (args.size() >= 2 && args[1].bits) {
                     const auto& message = object(args[1],Item::Text).text;
-                    charge(message.size()*sizeof(char16_t));
+                    heap_.grow(args[0],message.size()*sizeof(char16_t));
                     error.text = message;
                 }
                 if (args.size() == 3) {
@@ -1015,6 +988,11 @@ class Machine {
         std::size_t ip = 0;
         try {
             if (depth >= 256) fail("managed recursion depth limit");
+            // Includes argument vectors waiting for type initialization,
+            // external methods and multicast calls before a frame exists.
+            Heap::Roots incoming_roots(heap_,[&] {
+                for (auto v : incoming) heap_.trace(v);
+            });
             if (context.method.size() != m.signature.arity) fail("generic method arity mismatch");
             if (incoming.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
             ++result_.methods;
@@ -1067,6 +1045,7 @@ class Machine {
         auto& item = object(ref);
         item.exception_type = type;
         item.text = widen(message);
+        heap_.grow(ref,item.exception_type.size()+item.text.size()*sizeof(char16_t));
         return ref;
     }
     Raised search(Value object, Token method, Word offset) {
@@ -1074,6 +1053,7 @@ class Machine {
         // running a single cleanup. A filter sees its original locals and
         // a separate evaluation stack. A throw escaping it means no match.
         Raised event{object,method,offset};
+        Heap::Roots searching(heap_,[&] { heap_.trace(object); });
         for (auto it = frames_.rbegin(); it != frames_.rend() && it->first > search_floor_; ++it) {
             auto& frame = it->second;
             for (const auto& c : frame.method->clauses) {
@@ -1133,6 +1113,16 @@ class Machine {
         };
         std::vector<Transfer> pending;
         std::map<const Clause*,Value> caught;
+        // A store may suspend for a .cctor, or newobj for the constructor.
+        // Keep the popped source/receiver alive until the operation retires.
+        Value suspended;
+        Heap::Roots evaluating(heap_,[&] {
+            for (auto v : stack) heap_.trace(v);
+            for (const auto& [clause,value] : caught) heap_.trace(value);
+            for (const auto& transfer : pending)
+                if (transfer.exception) heap_.trace(transfer.exception->object);
+            heap_.trace(suspended);
+        });
         bool advance = false;
         auto transfer = [&](Word destination, std::optional<Raised> event) {
             while (!pending.empty()) {
@@ -1178,6 +1168,8 @@ class Machine {
             if (filter && ip >= filter->handler) fail("filter falls through without endfilter");
             try {
                 if (result_.instructions >= budget_) fail("managed instruction limit reached");
+                suspended = {};
+                if (heap_.due()) heap_.collect();
                 ++result_.instructions;
                 if (!(result_.instructions & 1023)) progress();
                 unsigned op = in.byte();
@@ -1299,11 +1291,14 @@ class Machine {
                                 // temporary addressable storage and pushes
                                 // its value, not an object reference.
                                 const auto tmp = allocate(Item::Box);
+                                heap_.grow(tmp,sizeof(Value));
                                 object(tmp).elements.push_back({0,Kind::Record,id});
                                 self = Value::address(Kind::Box,tmp.bits,0);
                             } else self = allocate(Item::Instance,id);
                         } else if (!exception_base(target.type).empty()) self = exception(target.type,{});
+                        else if (target.type == "System.WeakReference") self = allocate(Item::Weak);
                         else fail("unsupported external constructor " + target.type);
+                        suspended = self;
                         actual.insert(actual.begin(),self);
                     } else if (op == 0x6f) {
                         if (constrained) {
@@ -1432,6 +1427,7 @@ class Machine {
                     const auto token = in.number(4);
                     const bool shared = op >= 0x7e, store = op == 0x7d || op == 0x80;
                     const auto value = store ? pop() : Value{};
+                    suspended = value;
                     const auto ref = field_address(*m.image,token,shared,shared ? Value{} : pop(),depth,context);
                     if (value.address()) fail("storing a managed address");
                     if (store) assign(dereference(ref),value);
@@ -1446,8 +1442,9 @@ class Machine {
                     if (type.kind == ValueType && (v.kind != Kind::Record || v.shape != initial(type).shape))
                         fail("invalid boxed value type");
                     const auto ref = allocate(Item::Box);
-                    heap_.back().content = type;
-                    heap_.back().elements.push_back(v);
+                    heap_.grow(ref,sizeof(Value));
+                    object(ref).content = type;
+                    object(ref).elements.push_back(v);
                     push(ref);
                     break;
                 }
@@ -1528,6 +1525,17 @@ public:
           host_(host),budget_(budget) {}
 
     Result run(std::span<const std::string> arguments) {
+        Heap::Roots globals(heap_,[&] {
+            for (const auto& [token,value] : literals_) heap_.trace(value);
+            for (const auto& type : classes_) {
+                heap_.trace(type.failed);
+                for (const auto& [field,value] : type.fields) heap_.trace(value);
+            }
+            for (const auto& [id,frame] : frames_) {
+                for (auto v : frame.args) heap_.trace(v);
+                for (auto v : frame.locals) heap_.trace(v);
+            }
+        });
         const auto& entry = program_.method(program_.entry());
         const auto& sig = entry.signature;
         if (sig.instance || sig.arity || (sig.result.kind != Void && sig.result.kind != I4 && sig.result.kind != U4) ||

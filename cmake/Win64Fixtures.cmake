@@ -65,10 +65,16 @@ add_test(NAME win64_m6_managed COMMAND "${Python3_EXECUTABLE}" -B "${managed_tes
     "$<TARGET_FILE:transmute-win64>" "${managed_dir}")
 set_tests_properties(win64_managed_tests win64_m6_managed PROPERTIES TIMEOUT 60)
 
+add_executable(win64_managed_heap_tests "${managed_tests}/heap_tests.cpp")
+target_link_libraries(win64_managed_heap_tests PRIVATE win64_managed)
+target_compile_options(win64_managed_heap_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME win64_managed_heap_tests COMMAND win64_managed_heap_tests)
+set_tests_properties(win64_managed_heap_tests PROPERTIES TIMEOUT 60)
+
 # Mono is a test-only cross compiler and independent managed oracle.
 set(WIN64_MCS_DIR "${PROJECT_SOURCE_DIR}/artifacts/tools/mcs" CACHE PATH
     "Optional C# test compiler (see scripts/win64/bootstrap-mcs.sh)")
-foreach(program Polynomial Primitives Statics Generics Classes Exceptions Faults Delegates LibraryClient Structs)
+foreach(program Polynomial Primitives Statics Generics Classes Exceptions Faults Delegates LibraryClient Structs Collection)
     add_test(NAME win64_csharp_${program}
         COMMAND "${Python3_EXECUTABLE}" -B "${managed_tests}/compiler.py"
             "$<TARGET_FILE:transmute-win64>" "${WIN64_MCS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" "${program}")

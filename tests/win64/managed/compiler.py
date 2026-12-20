@@ -112,6 +112,12 @@ def run(runner, prefix, scratch, name):
                     assert not stats["exceptions"] and not stats["fallback"], stats
                     assert bool(stats["jit_instructions"]) == (engine == "jit"), stats
                     assert bool(stats["interpreted"]) == (engine == "interp"), stats
+                    if name == "Collection":
+                        # Each hot iteration discards a large byte array.
+                        # Live nested, interior and delegate roots must survive.
+                        assert stats["managed_collections"] >= 10, stats
+                        assert 4999 <= stats["managed_reclaimed"] < stats["managed_allocations"], stats
+                        assert 0 < stats["managed_live_bytes"] < stats["managed_peak_bytes"] < 4 << 20, stats
                     if dll:
                         assert not stats["dll_attaches"] and not stats["tls_callbacks"], stats
                     executions += 1
