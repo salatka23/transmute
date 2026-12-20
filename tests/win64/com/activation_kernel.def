@@ -17,3 +17,8 @@ EXPORTS
     HeapAlloc
     HeapFree
     HeapSize
+    GlobalAlloc
+    GlobalFree
+    GlobalLock
+    GlobalUnlock
+    GlobalSize

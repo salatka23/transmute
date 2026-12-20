@@ -19,6 +19,7 @@ void Com::bind(const RegisterService& service) {
     // under an object lock, and no private method is an exported DLL name.
     for (unsigned i=0;i<allocator_slots_.size();++i)
         allocator_slots_[i]=service(std::string(allocator_prefix)+std::to_string(i));
+    bind_streams(service);
 }
 
 Com::~Com() {
@@ -29,6 +30,7 @@ Com::~Com() {
 // cannot invalidate an outstanding task block and recycle it under a new owner.
 // These helpers run with native_mutex_ held and never invoke guest code.
 Va Com::heap(Memory& memory,std::string_view operation,Va value,Va size) {
+    if (operation=="HeapFree" && !value) return 0;
     if (!task_heap_ && operation=="HeapAlloc") {
         const std::array<Va,3> options{};
         Call create(memory,options);

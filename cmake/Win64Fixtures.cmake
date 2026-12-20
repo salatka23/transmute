@@ -605,6 +605,15 @@ add_test(NAME win64_m6_com_allocator
         "${guest_dir}/com_allocator.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_allocator PROPERTIES TIMEOUT 60)
 
+win64_import_library(stream "${com_tests}")
+win64_fixture(com_stream SOURCE "${com_tests}/stream.c"
+    LIBS "${guest_dir}/stream.lib" "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/stream.h")
+add_test(NAME win64_m6_com_stream
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/stream.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_stream.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_stream PROPERTIES TIMEOUT 60)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"

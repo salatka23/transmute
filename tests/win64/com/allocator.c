@@ -66,7 +66,9 @@ D entry(void) {
     bytes[0]=0xab;
     bytes[14]=0x11;
     CHECK(!a->v->reallocate(a,bytes,~0ull) && a->v->owns(a,bytes)==1);
+    CoTaskMemFree(0);
     a->v->minimize(a);
+    CHECK(a->v->owns(a,bytes)==1 && bytes[0]==0xab);
     H t=CreateThread(0,0,worker,bytes,0,0);
     D code;
     CHECK(t && WaitForSingleObject(t,5000)==0 && GetExitCodeThread(t,&code) && !code && CloseHandle(t));

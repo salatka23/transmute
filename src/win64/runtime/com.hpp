@@ -60,6 +60,10 @@ private:
     Va heap(Memory& memory, std::string_view operation, Va value = 0, Va size = 0);
     Va resize_task(Memory& memory, Va address, Va size);
     Va task_string(Memory& memory, Va output, std::u16string_view value);
+    struct NativeStreams;
+    void bind_streams(const RegisterService& service);
+    Va stream(std::string_view name, Call& call);
+    std::shared_ptr<NativeStreams> streams_;
     VirtualMemory& vm_;
     Gui& gui_;
     Registry* registry_;
