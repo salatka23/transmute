@@ -285,8 +285,9 @@ void faults_and_strings() {
     t.memory.write(code, long_nop);
     require(decode(t.memory, code + 1).next == code + 16, "valid 15-byte NOP");
     bool rejected = false;
-    try { decode(t.memory, code); } catch (const std::runtime_error&) { rejected = true; }
-    require(rejected, "overlong x64 instruction accepted");
+    try { decode(t.memory, code); }
+    catch (const CpuFault& fault) { rejected = fault.code == 0xc0000005 && fault.address == code; }
+    require(rejected, "overlong x64 instruction must raise #GP at its first byte");
 }
 
 void atomics() {

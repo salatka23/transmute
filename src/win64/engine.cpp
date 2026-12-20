@@ -214,13 +214,20 @@ void Engine::attach(jit::CodeCache& cache) {
     jit_->attach(cache);
 }
 
-void Engine::step(Cpu& cpu, Va remaining) {
+void Engine::step(Cpu& cpu, Va remaining) try {
     if (!remaining) throw std::runtime_error("guest instruction limit reached");
     if (jit_ && jit_->run(cpu, remaining)) return;
     auto d = decode(memory_, cpu.rip);
     interpret(cpu, memory_, d);
     ++counters_.interpreted;
     if (jit_) ++counters_.fallback;
+} catch (const MemoryFault& fault) {
+    // The VM identifies the first inaccessible byte of the actual
+    // access, including split or masked operands. In the noncanonical
+    // hole this is an address-generation fault, not a page fault.
+    if (!canonical_address(fault.address))
+        throw CpuFault(0xc0000005,cpu.rip,"x64 #GP noncanonical address");
+    throw;
 }
 
 } // namespace transmute::win64

@@ -206,7 +206,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             if image.stem == "umip":
                 assert s["exceptions"] == s["callbacks"] == 12, s
             if image.stem == "targets":
-                assert s["exceptions"] == s["callbacks"] == 23, s
+                assert s["exceptions"] == s["callbacks"] == 27, s
             if image.stem == "rmw":
                 assert s["exceptions"] == s["callbacks"] == 8, s
             if image.stem == "seh":

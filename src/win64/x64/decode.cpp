@@ -85,7 +85,8 @@ private:
 
     Byte byte() {
         const auto n = d_.next - d_.rip;
-        if (n >= sizeof(bytes_)) fail("instruction exceeds 15 bytes");
+        if (n >= sizeof(bytes_))
+            throw CpuFault(0xc0000005,d_.rip,"x64 #GP instruction exceeds 15 bytes");
         memory_.fetch(d_.next, &bytes_[n], 1);
         ++d_.next;
         return bytes_[n];
@@ -269,8 +270,10 @@ private:
         case 0xc3: return set(Op::Ret);
         case 0xc4: case 0xc5: return vex(b);
         case 0xc6: case 0xc7: {
+            const auto offset = d_.next - d_.rip;
             const auto m = modrm(bw);
-            if (m.group) fail();
+            if (bytes_[offset] == 0xf8) fail("unsupported RTM instruction"); // XABORT, XBEGIN
+            if (m.group) return set(Op::Ud2);
             return set(Op::Mov, m.rm, imm(bw));
         }
         case 0xc8: {
@@ -320,12 +323,13 @@ private:
         case 0xfe: case 0xff: {
             auto m = modrm(bw);
             if (m.group < 2) return set(m.group ? Op::Dec : Op::Inc, m.rm);
-            if (b == 0xfe) fail();
+            if (b == 0xfe || m.group == 7) return set(Op::Ud2);
             m.rm.width = m.group == 6 ? stack_width() : 64;
             if (m.group == 2) return set(Op::Call, m.rm);
             if (m.group == 4) return set(Op::Jmp, m.rm);
             if (m.group == 6) return set(Op::Push, m.rm);
-            fail();
+            if (m.rm.kind == Kind::Reg) return set(Op::Ud2);
+            fail("unsupported far branch");
         }
         default: fail();
         }
@@ -903,7 +907,7 @@ private:
             // CPL0 independently. No host descriptor state is involved.
             if (m.group <= 3) return set(Op::Privileged);
             if (m.group == 4 || m.group == 5) return set(m.group == 4 ? Op::Verr : Op::Verw,{},m.rm);
-            fail();
+            return set(Op::Ud2);
         }
         case 0x01: {
             const auto offset = d_.next - d_.rip;
@@ -993,7 +997,7 @@ private:
             fail();
         case 0xba: {
             const auto m = modrm(w);
-            if (m.group < 4) fail();
+            if (m.group < 4) return set(Op::Ud2);
             return set(bitops[m.group - 4], m.rm, imm(8));
         }
         case 0xbc: case 0xbd:

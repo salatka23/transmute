@@ -24,9 +24,9 @@ static int inspect(void* raw) {
     __builtin_memcpy(&rsp,p->context+0x98,8);
     __builtin_memcpy(&rbx,p->context+0x90,8);
     __builtin_memcpy(&flags,p->context+0x44,4);
-    if (++hits > 23) return 0;
+    if (++hits > 27) return 0;
     const int fetch = !general_protection && action < Read;
-    const u64 access = fetch ? 8 : action == Write ? 1 : 0;
+    const u64 access = fetch ? 8 : !general_protection && action == Write ? 1 : 0;
     u64 expected_sp = sp;
     if (general_protection && (action == Return || action == Return16)) expected_sp -= 8;
     if (fetch && action == Call) expected_sp -= 8;
@@ -71,6 +71,15 @@ unsigned entry(void) {
         TRY("pushq %%rcx; ", "retq $16");
     }
     general_protection = 1;
+    target = addresses[0];
+    action = Read;
+    TRY("", "movq (%%rcx), %%r8");
+    action = Write;
+    TRY("", "movq %%r8, (%%rcx)");
+    TRY("", "lock addq $1, (%%rcx)");
+    // The first NOP is legal, the second is over 15 bytes.
+    TRY("", ".rept 14; .byte 0x66; .endr; .byte 0x90");
+    TRY("", ".rept 15; .byte 0x66; .endr; .byte 0x90");
     target = (u64)page + 1;
     action = Misaligned;
     TRY("", "movaps (%%rcx), %%xmm0");
@@ -82,6 +91,6 @@ unsigned entry(void) {
     action = Write;
     TRY("", "movq %%r8, (%%rcx)");
     if (!RemoveVectoredExceptionHandler(token) || !VirtualFree(page,0,0x8000)) return 3;
-    if (hits != 23 || bad) return 16+bad;
+    if (hits != 27 || bad) return 16+bad;
     return PRINT("Branch targets and access records OK\n") ? 0 : 4;
 }
