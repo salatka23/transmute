@@ -62,6 +62,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
+    if (crt && (name=="_setjmp" || name=="_setjmpex" || name=="longjmp")) return true;
     if (crt && transmute::win64::crt::Signals::supports(name)) return true;
     if (library == "ucrtbase.dll") {
         constexpr Name init[]{
@@ -78,7 +79,7 @@ bool Runtime::system_export(Name library, Name name) {
     }
     if (library=="msvcr120.dll" && name=="__clean_type_info_names_internal") return true;
     if (library == "vcruntime140.dll") {
-        constexpr Name runtime[]{"memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr",
+        constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr",
                                  "memchr","strchr","strrchr","strstr","wcschr","wcsrchr",
                                  "__std_type_info_compare","__std_type_info_name","__std_type_info_destroy_list"};
         return contains(runtime,name);

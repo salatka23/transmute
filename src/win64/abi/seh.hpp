@@ -26,6 +26,7 @@ struct SehCallbacks {
     // runtime can identify which service implements __C_specific_handler.
     std::function<bool(Va)> is_c_specific;
     std::function<Va(Va target, std::span<const Va> arguments)> invoke;
+    std::function<bool(Cpu& cursor)> unwind_bridge{};
 };
 
 struct SehFrame {

@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/abi/jump.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -78,7 +79,8 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
             return service != services_.end() && !service->second.unavailable &&
                    service->second.name == "__C_specific_handler";
         },
-        [&t](Va va, std::span<const Va> args) { return t.call(va,args); }
+        [&t](Va va, std::span<const Va> args) { return t.call(va,args); },
+        [&t](Cpu& frame) { return t.unwind_bridge(frame); }
     };
 }
 
@@ -92,12 +94,29 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
         ~Restore() { --depth; }
     } restore{t.exception_depth};
     const auto scratch = t.cpu.gs_base + 0x4000 + page_size * t.exception_depth++;
-    const bool restoring = name == "RtlRestoreContext";
-    const auto record_address = c.arg(restoring ? 1 : 2);
-    const auto context = restoring ? c.arg(0) : name == "RtlUnwindEx" ? c.arg(4) : scratch;
     Cpu next = t.cpu;
     next.rip = memory_.read<Va>(next.gpr[Rsp]);
     next.gpr[Rsp] += 8;
+    constexpr unsigned long_jump=0x80000026;
+    if (name=="longjmp") {
+        const auto address=c.arg(0);
+        const auto saved=memory_.read<JumpBuffer>(address);
+        saved.validate(next,memory_);
+        const auto value=static_cast<unsigned>(c.arg(1));
+        const auto result=value ? value : 1u;
+        // A null frame selects the non-unwinding form. Otherwise invoke
+        // language termination handlers before installing nonvolatile state.
+        if (saved.frame) {
+            const SehException record{long_jump,0,next.rip,{address}};
+            unwind_seh(next,memory_,record,seh_callbacks(t),scratch,saved.frame,saved.rip,result);
+        }
+        saved.restore(next);
+        next.gpr[Rax]=result;
+        throw GuestTransfer(next);
+    }
+    const bool restoring = name == "RtlRestoreContext";
+    const auto record_address = c.arg(restoring ? 1 : 2);
+    const auto context = restoring ? c.arg(0) : name == "RtlUnwindEx" ? c.arg(4) : scratch;
     auto record = record_address ? read_exception_record(memory_,record_address)
                                  : SehException{0xc0000027u,0,next.rip,{}};
     if (restoring) {
@@ -118,8 +137,12 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
         // asking the guest language runtime for its continuation address.
         next.rip = t.call(record.arguments[0],std::array<Va,1>{record_address});
         memory_.write(context+0xf8,next.rip);
-    } else if (record.code == 0x80000026u) {
-        throw std::runtime_error("STATUS_LONGJUMP context is not supported");
+    } else if (record.code==long_jump) {
+        if (record.arguments.empty()) throw std::runtime_error("missing AMD64 jump buffer");
+        const auto saved=memory_.read<JumpBuffer>(record.arguments[0]);
+        saved.validate(next,memory_);
+        saved.restore(next);
+        write_context(memory_,context,next);
     }
     if (!(memory_.rights(next.rip) & Execute) || (next.gpr[Rsp] & 7) ||
         next.gpr[Rsp] < memory_.read<Va>(t.cpu.gs_base+16) ||
@@ -129,6 +152,10 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
 }
 
 std::optional<Va> Runtime::exception_api(std::string_view name, Call& c, GuestThread& t) {
+    if (name=="_setjmp" || name=="_setjmpex" || name=="__intrinsic_setjmp") {
+        memory_.write(c.arg(0),JumpBuffer::capture(t.cpu,memory_,c.arg(1)));
+        return 0;
+    }
     if (FunctionTables::supports(name)) return function_tables_.dispatch(name,c);
     if (name == "AddVectoredExceptionHandler" || name == "RtlAddVectoredExceptionHandler") {
         std::lock_guard lock(exception_mutex_);

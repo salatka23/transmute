@@ -563,6 +563,7 @@ void unwind_seh(Cpu& cpu, Memory& memory, const SehException& exception,
     for (unsigned depth = 0; depth < 4096; ++depth) {
         const auto module = callbacks.lookup(cursor.rip);
         if (!module && !(memory.rights(cursor.rip) & Execute)) {
+            if (callbacks.unwind_bridge && callbacks.unwind_bridge(cursor)) continue;
             if (target_frame) fail("unreachable target frame");
             Handler exit{};
             d.cleanup(pending, exit, 0);

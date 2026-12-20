@@ -246,7 +246,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (service.unavailable)
         throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
     Call call(t);
-    if (name == "RtlUnwind" || name == "RtlUnwindEx" || name == "RtlRestoreContext")
+    if (name == "RtlUnwind" || name == "RtlUnwindEx" || name == "RtlRestoreContext" || name == "longjmp")
         transfer_context(name,call,t);
     if (name == "RaiseException" || name == "RtlRaiseException") {
         SehException record;

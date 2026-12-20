@@ -194,6 +194,14 @@ win64_integration(m3_jit_smc jit_smc)
 win64_integration(m3_seh seh)
 win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_unwind unwind)
+win64_import_library(jump_crt)
+win64_import_library(jump_vcr)
+win64_fixture(jump SOURCE "${guest_source}/jump.S" FLAGS -Qunused-arguments
+    LIBS "${kernel_lib}" "${guest_dir}/jump_crt.lib" "${guest_dir}/jump_vcr.lib")
+add_test(NAME win64_m3_jump COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/win64/abi/jump.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/jump.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m3_jump PROPERTIES TIMEOUT 45)
 win64_fixture(filters LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m3_filters filters)
 win64_fixture(crt_signals LIBS "${kernel_lib}" HEADERS "${api_header}")

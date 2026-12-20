@@ -41,6 +41,16 @@ struct GuestThread {
     std::atomic<bool>* stop{};
     unsigned exception_depth{};
     const Cpu* exception_origin{};
+
+    // Nested Win64 callbacks have no guest return address for the intervening
+    // native service. Retain the suspended invocation only while it is live.
+    struct CallbackFrame {
+        Va sp;
+        const Cpu& caller;
+        const CallbackFrame* previous;
+    };
+    const CallbackFrame* bridge{};
+    bool unwind_bridge(Cpu& cursor) const;
     Va service_count{}, callbacks{};
     bool exited{};
     std::uint32_t exit_code{};

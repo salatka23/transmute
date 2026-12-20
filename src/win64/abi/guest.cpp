@@ -17,6 +17,22 @@ void GuestThread::complete(Va result) {
     cpu.gpr[Rax] = result;
 }
 
+bool GuestThread::unwind_bridge(Cpu& cursor) const {
+    if (cursor.rip!=return_pc) return false;
+    for (auto frame=bridge;frame;frame=frame->previous) {
+        if (cursor.gpr[Rsp]!=frame->sp+8) continue;
+        auto next=frame->caller;
+        if (next.rip>=service_base && next.rip!=return_pc) {
+            next.rip=memory.read<Va>(next.gpr[Rsp]);
+            next.gpr[Rsp]+=8;
+        }
+        if (!next.rip || next.gpr[Rsp]<=cursor.gpr[Rsp]) return false;
+        cursor=next;
+        return true;
+    }
+    return false;
+}
+
 Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested) {
     const auto saved = cpu;
     if (arguments.size() > 64) throw std::runtime_error("too many guest arguments");
@@ -31,7 +47,13 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested) {
     }
     cpu.gpr[Rsp] = sp;
     cpu.rip = address;
-    if (nested) ++callbacks;
+    const CallbackFrame frame{sp,saved,bridge};
+    struct RestoreBridge {
+        GuestThread& thread;
+        const CallbackFrame* previous;
+        ~RestoreBridge() { thread.bridge=previous; }
+    } restore{*this,bridge};
+    if (nested) { ++callbacks; bridge=&frame; }
     for (;;) {
         try {
             run_until_return();
