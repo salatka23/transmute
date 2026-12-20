@@ -6,7 +6,7 @@
 namespace transmute::win64 {
 
 // Synthetic, host-independent user-mode profile. The baseline has MMX,
-// SSE through SSE4.2, AVX/AVX2 and standard XSAVE state components 0..2.
+// SSE through SSE4.2, AVX/AVX2, F16C and standard XSAVE state components 0..2.
 // FMA, MONITOR and dedicated accelerators remain unadvertised.
 // Each row gives EAX, EBX, ECX, EDX. Indexed leaves also check ECX on input.
 struct FeatureLeaf {
@@ -23,7 +23,7 @@ inline constexpr std::array feature_leaves{
     FeatureLeaf{1, {0x600, 0,
         (1u << 0) | (1u << 9) | (1u << 19) | (1u << 20) | // SSE3, SSSE3, SSE4.1, SSE4.2
         (1u << 13) | (1u << 23) | // CMPXCHG16B, POPCNT
-        (1u << 26) | (1u << 27) | (1u << 28), // XSAVE, OSXSAVE, AVX
+        (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29), // XSAVE, OSXSAVE, AVX, F16C
         (1u << 4) | (1u << 8) | (1u << 15) | // TSC, CMPXCHG8B, CMOV
         (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26)}}, // MMX, FXSR, SSE, SSE2
     FeatureLeaf{7, {0, 1u << 5, 0, 0}, 0}, // AVX2

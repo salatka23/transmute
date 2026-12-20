@@ -99,6 +99,23 @@ static unsigned avx2(void) {
     return 0;
 }
 
+static unsigned half_roundtrip(void) {
+    // Includes -0, maximum finite, smallest subnormal and rounding ties
+    // whose lower candidate has an even or an odd significand.
+    static const f32x8 source = {1,-2,65504,-0.f,0x1p-24f,0x1p-25f,0x1.002p0f,0x1.006p0f};
+    static const unsigned short words[] = {0x3c00,0xc000,0x7bff,0x8000,1,0,0x3c00,0x3c02};
+    static const unsigned singles[] = {0x3f800000,0xc0000000,0x477fe000,0x80000000,
+                                       0x33800000,0,0x3f800000,0x3f804000};
+    unsigned short packed[8];
+    unsigned expanded[8];
+    __asm__ volatile("vmovups %2, %%ymm1; vcvtps2ph $0, %%ymm1, %0;"
+                     "vcvtph2ps %0, %%ymm2; vmovups %%ymm2, %1"
+                     : "=m"(packed), "=m"(expanded) : "m"(source) : "ymm1","ymm2");
+    for (unsigned i = 0; i < 8; ++i)
+        if (packed[i] != words[i] || expanded[i] != singles[i]) return 1;
+    return 0;
+}
+
 unsigned entry(void) {
     // V8 and other AMD64 programs require the XMM baseline before
     // dispatching to any specialized math implementation.
@@ -112,6 +129,7 @@ unsigned entry(void) {
     if (sse42()) return 13;
     if ((ecx & 0x1c000000u) != 0x1c000000u || avx_state()) return 14;
     if (avx2()) return 15;
+    if (!(ecx & (1u << 29)) || half_roundtrip()) return 16;
 
     // Run a four-element signed dot product in the physical MMX file.
     // EMMS must free all eight x87 slots for the following stack operation.

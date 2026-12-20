@@ -111,9 +111,9 @@ void cpuid(Pair& p) {
           cpu.gpr[Rcx] == 0x6c65746e && cpu.rflags == 0x8d7, "CPUID synthetic vendor leaf");
     cpu.gpr[Rax] = 1;
     p.compare(cpu);
-    check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x1c982201 &&
+    check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x3c982201 &&
           cpu.gpr[Rdx] == 0x07808110 && cpu.rflags == 0x8d7,
-          "CPUID leaf 1 must expose AVX, XSAVE and OSXSAVE without FMA");
+          "CPUID leaf 1 must expose AVX, XSAVE, OSXSAVE and F16C without FMA");
     for (unsigned subleaf : {0,1,2,3}) {
         cpu.gpr[Rax] = 7;
         cpu.gpr[Rcx] = 0xff00'0000'0000'0000 | subleaf;
