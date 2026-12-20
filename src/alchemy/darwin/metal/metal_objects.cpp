@@ -161,6 +161,9 @@ struct EventState final : Held {
 struct ListenerState final : Held { Address queue{}; };
 struct ArgumentEncoderState final : Held {
     Address device{}, buffer{};
+    std::shared_ptr<Buffer> bound_buffer;
+    std::uint8_t* mapped{};
+    std::uint64_t mapped_length{};
     std::uint64_t offset{}, length{}, alignment{8};
     // An array of `count` elements answers indices index .. index + count - 1,
     // element e at offset + e * stride.
@@ -171,7 +174,14 @@ struct ArgumentEncoderState final : Held {
         std::uint64_t stride{8};
         std::shared_ptr<ArgumentEncoderState> nested;
     };
+    struct FlatSlot {
+        std::uint64_t offset{};
+        std::uint64_t size{};
+        bool valid{};
+    };
     std::map<std::uint32_t, Slot> slots;
+    std::vector<FlatSlot> flat_slots;
+    bool flat_built{};
 };
 struct FunctionHandleState final : Held {
     Address device{};
@@ -703,15 +713,17 @@ void install_encoder_common(Address cls) {
     // guest releases a bindless resource or placement heap before commit.
     const auto retain_resource = [](EncoderState& e, Address object, std::uint64_t usage, std::uint64_t stages) {
         if (!object) return;
-        if (const auto b = optional_state<BufferState>(object)) {
+        const auto held = runtime().objc.find_host_state<Held>(object);
+        if (!held) return;
+        if (const auto* b = dynamic_cast<const BufferState*>(held.get())) {
             e.commands->use_resource(b->buffer, usage, stages);
             if (b->heap) e.commands->retain(b->heap);
-        } else if (const auto t = optional_state<TextureState>(object)) {
+        } else if (const auto* t = dynamic_cast<const TextureState*>(held.get())) {
             e.commands->use_resource(t->texture, usage, stages);
             if (t->heap) e.commands->retain(t->heap);
-        } else if (const auto a = optional_state<AccelerationStructureState>(object)) {
+        } else if (const auto* a = dynamic_cast<const AccelerationStructureState*>(held.get())) {
             e.commands->retain(a->as);
-        } else if (const auto icb = optional_state<IndirectBufferState>(object)) {
+        } else if (const auto* icb = dynamic_cast<const IndirectBufferState*>(held.get())) {
             e.commands->retain(icb->commands);
             if (icb->commands) {
                 std::lock_guard lock(icb->commands->mutex);
@@ -2721,6 +2733,7 @@ std::shared_ptr<air::ForeignPipeline> foreign_render_pipeline(Address device, Ad
         auto f = extract_preloaded_libraries(frag_pre);
         preloaded.foreign.insert(preloaded.foreign.end(), f.foreign.begin(), f.foreign.end());
     }
+    if (const auto d_obj = device_of_object(device)) d_obj->has_foreign_pipelines.store(true, std::memory_order_relaxed);
     return foreign_pipeline(device, library, d, preloaded.foreign);
 }
 
@@ -2742,6 +2755,7 @@ std::shared_ptr<air::ForeignPipeline> foreign_compute_pipeline(
     Address device, Address function_object, std::uint32_t max_threads, bool multiple_of_width = false,
     const std::vector<std::shared_ptr<const air::DynamicLibrary>>& preloaded = {}) {
     auto [library, d] = extract_foreign_compute_pipeline(function_object, max_threads, multiple_of_width);
+    if (const auto d_obj = device_of_object(device)) d_obj->has_foreign_pipelines.store(true, std::memory_order_relaxed);
     return foreign_pipeline(device, library, d, preloaded);
 }
 
@@ -3132,29 +3146,59 @@ void install_argument_encoder() {
     const auto what = "MTLArgumentEncoder";
     r.method(cls, "encodedLength", on<ArgumentEncoderState>(what, [](ArgumentEncoderState& a, CpuState& s, GuestMemory&) { s.x[0] = a.length; }), false, "Q@:");
     r.method(cls, "alignment", on<ArgumentEncoderState>(what, [](ArgumentEncoderState& a, CpuState& s, GuestMemory&) { s.x[0] = a.alignment; }), false, "Q@:");
-    r.method(cls, "setArgumentBuffer:offset:", on<ArgumentEncoderState>(what, [](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
-        a.buffer = s.x[2];
-        a.offset = s.x[3];
+    const auto bind_argument_buffer = [](ArgumentEncoderState& a, Address buf_obj, std::uint64_t off) {
+        a.buffer = buf_obj;
+        a.offset = off;
+        a.bound_buffer = buf_obj ? buffer_of(buf_obj) : nullptr;
+        a.mapped = a.bound_buffer ? a.bound_buffer->contents() : nullptr;
+        a.mapped_length = a.bound_buffer ? a.bound_buffer->length : 0;
+    };
+    r.method(cls, "setArgumentBuffer:offset:", on<ArgumentEncoderState>(what, [bind_argument_buffer](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
+        bind_argument_buffer(a, s.x[2], s.x[3]);
     }), false, "v@:@Q");
-    r.method(cls, "setArgumentBuffer:startOffset:arrayElement:", on<ArgumentEncoderState>(what, [](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
-        a.buffer = s.x[2];
-        a.offset = s.x[3] + s.x[4] * a.length;
+    r.method(cls, "setArgumentBuffer:startOffset:arrayElement:", on<ArgumentEncoderState>(what, [bind_argument_buffer](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
+        bind_argument_buffer(a, s.x[2], s.x[3] + s.x[4] * a.length);
     }), false, "v@:@QQ");
     const auto slot = [](ArgumentEncoderState& a, std::uint64_t index) -> std::uint8_t* {
-        // The slot at `index`, or the element of the array slot that covers it.
-        auto found = a.slots.upper_bound(static_cast<std::uint32_t>(index));
-        if (found == a.slots.begin() || index >= (--found)->first + std::max(1U, found->second.count))
-            throw std::runtime_error("Alchemy Metal: argument encoder has no index " + std::to_string(index));
-        const auto offset = found->second.offset + (index - found->first) * found->second.stride;
-        const auto buffer = buffer_of(a.buffer);
-        if (!buffer || !buffer->contents()) throw std::runtime_error("Alchemy Metal: argument buffer must be CPU-visible");
-        if (a.offset + offset + std::max<std::uint64_t>(1, found->second.stride) > buffer->length)
+        if (!a.flat_built) {
+            a.flat_built = true;
+            std::uint32_t max_idx = 0;
+            for (const auto& [k, v] : a.slots) {
+                const auto end = k + std::max(1U, v.count);
+                if (end <= 2048 && end > max_idx) max_idx = end;
+            }
+            if (max_idx) {
+                a.flat_slots.assign(max_idx, {});
+                for (const auto& [k, v] : a.slots) {
+                    const auto cnt = std::max(1U, v.count);
+                    const auto sz = std::max<std::uint64_t>(1, v.stride);
+                    for (std::uint32_t i = 0; i < cnt && k + i < max_idx; ++i)
+                        a.flat_slots[k + i] = {v.offset + static_cast<std::uint64_t>(i) * v.stride, sz, true};
+                }
+            }
+        }
+        std::uint64_t offset = 0, elem_size = 1;
+        if (index < a.flat_slots.size() && a.flat_slots[index].valid) {
+            offset = a.flat_slots[index].offset;
+            elem_size = a.flat_slots[index].size;
+        } else {
+            auto found = a.slots.upper_bound(static_cast<std::uint32_t>(index));
+            if (found == a.slots.begin() || index >= (--found)->first + std::max(1U, found->second.count))
+                throw std::runtime_error("Alchemy Metal: argument encoder has no index " + std::to_string(index));
+            offset = found->second.offset + (index - found->first) * found->second.stride;
+            elem_size = std::max<std::uint64_t>(1, found->second.stride);
+        }
+        if (!a.mapped) throw std::runtime_error("Alchemy Metal: argument buffer must be CPU-visible");
+        if (a.offset + offset + elem_size > a.mapped_length)
             throw std::runtime_error("Alchemy Metal: argument buffer too small");
-        return buffer->contents() + a.offset + offset;
+        return a.mapped + a.offset + offset;
     };
     r.method(cls, "setBuffer:offset:atIndex:", on<ArgumentEncoderState>(what, [slot](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
-        const auto buffer = buffer_of(s.x[2]);
-        const std::uint64_t address = buffer ? buffer->address + s.x[3] : 0;
+        std::uint64_t address = 0;
+        if (s.x[2]) {
+            const auto buffer = buffer_of(s.x[2]);
+            if (buffer) address = buffer->address + s.x[3];
+        }
         std::memcpy(slot(a, s.x[4]), &address, 8);
     }), false, "v@:@QQ");
     r.method(cls, "setBuffers:offsets:withRange:", on<ArgumentEncoderState>(what, [slot](ArgumentEncoderState& a, CpuState& s, GuestMemory& m) {

@@ -290,12 +290,26 @@ private:
                                    intersection_function_table<IftTags...> ift, Payload* payload) {
         const __global __msl_ift_gpu* tbl = reinterpret_cast<const __global __msl_ift_gpu*>(ift.__id);
         const __global uint* inst_masks = nullptr;
+        uint hw_mask = mask & 0xffu;
         if (tbl != nullptr && tbl->tlas_masks_table != 0ull && accel.__h < 1024u) {
             const ulong ptr = reinterpret_cast<const __global ulong*>(tbl->tlas_masks_table)[accel.__h];
-            inst_masks = reinterpret_cast<const __global uint*>(ptr);
+            if ((ptr & 1ull) != 0ull) {
+                const __global uint* bit_masks = reinterpret_cast<const __global uint*>(ptr & ~1ull);
+                hw_mask = 0u;
+                if ((mask & bit_masks[0]) != 0u) hw_mask |= 1u;
+                if ((mask & bit_masks[1]) != 0u) hw_mask |= 2u;
+                if ((mask & bit_masks[2]) != 0u) hw_mask |= 4u;
+                if ((mask & bit_masks[3]) != 0u) hw_mask |= 8u;
+                if ((mask & bit_masks[4]) != 0u) hw_mask |= 16u;
+                if ((mask & bit_masks[5]) != 0u) hw_mask |= 32u;
+                if ((mask & bit_masks[6]) != 0u) hw_mask |= 64u;
+                if ((mask & bit_masks[7]) != 0u) hw_mask |= 128u;
+            } else if (ptr != 0ull) {
+                inst_masks = reinterpret_cast<const __global uint*>(ptr);
+                hw_mask = (mask | (mask >> 8) | (mask >> 16) | (mask >> 24)) & 0xffu;
+                flags = (flags & ~1u) | 2u;
+            }
         }
-        const uint hw_mask = (mask | (mask >> 8) | (mask >> 16) | (mask >> 24)) & 0xffu;
-        if (inst_masks != nullptr) flags = (flags & ~1u) | 2u;
         __msl_rq_init(0u, accel.__h, flags, hw_mask, r.origin.v, r.min_distance, r.direction.v, r.max_distance);
         while (__msl_rq_proceed(0u)) {
             const uint inst_id = __msl_rq_candidate_inst_id(0u);

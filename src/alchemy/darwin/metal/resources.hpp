@@ -444,16 +444,22 @@ public:
     [[nodiscard]] std::uint32_t bindless_slot();
     // Resolves a bindless slot or device address back to its VkAccelerationStructure device address (0 if unknown).
     [[nodiscard]] static std::uint64_t lookup_device_address(const Device& device, std::uint64_t id);
-    // Stores optional per-instance 32-bit visibility masks (for Metal extended_limits masks > 8 bits).
-    void set_instance_masks(std::span<const std::uint32_t> masks);
+    // Stores optional 32-bit visibility mask metadata for Metal extended_limits (> 8-bit) masks.
+    // When `packed` is true, `masks` is an 8-entry table mapping hardware mask bit j -> 32-bit
+    // instance mask (exact hardware filtering, no NoOpaqueKHR fallback). Otherwise `masks` is
+    // per-instance 32-bit masks for shader-side filtering.
+    void set_instance_masks(std::span<const std::uint32_t> masks, bool packed = false);
+    // Propagates 32-bit visibility mask metadata when copying/compacting a TLAS.
+    void copy_instance_masks_from(const AccelerationStructure& src);
     // GPU address of the per-device 1024-entry TLAS mask-buffer pointer table (indexed by TLAS bindless slot).
     [[nodiscard]] static std::uint64_t tlas_mask_table_address(Device& device);
 
 private:
     AccelerationStructure(std::shared_ptr<Device> owner, std::uint64_t bytes) : device(std::move(owner)), size(bytes) {}
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::uint32_t bindless_slot_{};
     std::shared_ptr<Buffer> instance_masks_;
+    bool instance_masks_packed_{};
 };
 
 struct AccelerationStructureBoundingBoxGeometry {

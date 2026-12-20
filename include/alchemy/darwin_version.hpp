@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -42,7 +43,14 @@ inline constexpr std::uint32_t macos_packed_version =
 
 // Optional override via ALCHEMY_MACOS_VERSION=major[.minor[.patch]] for guests
 // that gate features on point releases (e.g., @available(macOS 14.1, *)).
-inline std::tuple<std::int64_t, std::int64_t, std::int64_t> effective_macos_version() {
+// Cached in an atomic so hot __availability_version_check calls (~1M/render)
+// never hit the CRT environment lock (_dupenv_s / getenv).
+namespace detail {
+inline std::atomic<std::uint32_t>& macos_version_cache() noexcept {
+    static std::atomic<std::uint32_t> cached{0};
+    return cached;
+}
+inline std::uint32_t read_macos_packed_version_uncached() {
     std::string raw_storage;
 #ifdef _MSC_VER
     {
@@ -57,24 +65,40 @@ inline std::tuple<std::int64_t, std::int64_t, std::int64_t> effective_macos_vers
 #else
     const char* raw = std::getenv("ALCHEMY_MACOS_VERSION");
 #endif
-    if (!raw || !*raw) return {macos_major, macos_minor, macos_patch};
+    if (!raw || !*raw) return macos_packed_version;
     std::int64_t parts[3] = {0, 0, 0};
     const char* p = raw;
     for (int i = 0; i < 3 && *p; ++i) {
         char* end = nullptr;
         const long long v = std::strtoll(p, &end, 10);
-        if (end == p || v < 0 || v > 255) return {macos_major, macos_minor, macos_patch};
+        if (end == p || v < 0 || v > 255) return macos_packed_version;
         parts[i] = static_cast<std::int64_t>(v);
         if (*end == '.') p = end + 1;
         else if (*end == '\0') break;
-        else return {macos_major, macos_minor, macos_patch};
+        else return macos_packed_version;
     }
-    return {parts[0], parts[1], parts[2]};
+    return static_cast<std::uint32_t>((parts[0] << 16) | (parts[1] << 8) | parts[2]);
+}
+} // namespace detail
+
+inline void invalidate_macos_version_cache() noexcept {
+    detail::macos_version_cache().store(0, std::memory_order_relaxed);
 }
 
 inline std::uint32_t effective_macos_packed_version() {
-    const auto [maj, min, pat] = effective_macos_version();
-    return static_cast<std::uint32_t>((maj << 16) | (min << 8) | pat);
+    auto& cache = detail::macos_version_cache();
+    std::uint32_t packed = cache.load(std::memory_order_relaxed);
+    if (packed) return packed;
+    packed = detail::read_macos_packed_version_uncached();
+    cache.store(packed, std::memory_order_relaxed);
+    return packed;
+}
+
+inline std::tuple<std::int64_t, std::int64_t, std::int64_t> effective_macos_version() {
+    const auto packed = effective_macos_packed_version();
+    return {static_cast<std::int64_t>((packed >> 16) & 0xffU),
+            static_cast<std::int64_t>((packed >> 8) & 0xffU),
+            static_cast<std::int64_t>(packed & 0xffU)};
 }
 
 inline std::string effective_macos_product_version() {

@@ -2397,6 +2397,7 @@ void test_macos_version_override(Fixture& f) {
             if (value && *value) setenv("ALCHEMY_MACOS_VERSION", value, 1);
             else unsetenv("ALCHEMY_MACOS_VERSION");
 #endif
+            alchemy::invalidate_macos_version_cache();
         }
         ~EnvRestore() { set(had ? saved.c_str() : nullptr); }
     } restore;
@@ -2415,6 +2416,14 @@ void test_macos_version_override(Fixture& f) {
     require(f.sys("___isPlatformVersionAtLeast", {1, 14, 2, 1}) == 1 &&
                 f.sys("___isPlatformVersionAtLeast", {1, 14, 3, 0}) == 0,
             "___isPlatformVersionAtLeast honors ALCHEMY_MACOS_VERSION");
+    const auto avail_buf = f.process.allocate_guest(16);
+    f.engine.write32(avail_buf, 1);
+    f.engine.write32(avail_buf + 4, 0x000e0201U);
+    require(f.sys("__availability_version_check", {1, avail_buf}) == 1,
+            "__availability_version_check honors cached 14.2.1");
+    f.engine.write32(avail_buf + 4, 0x000e0300U);
+    require(f.sys("__availability_version_check", {1, avail_buf}) == 0,
+            "__availability_version_check rejects 14.3.0 under 14.2.1");
     const auto out = f.process.allocate_guest(32), len = f.process.allocate_guest(8);
     f.engine.write64(len, 32);
     require(f.sys("_sysctlbyname", {f.text("kern.osproductversion"), out, len, 0, 0}) == 0 &&

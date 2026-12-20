@@ -475,17 +475,25 @@ void report_exit() {
         write_latency(r.out, "run, from posting", r.run_latency_posted);
     } else {
         snapshot_counters(counters);
-        // No frame deltas or timings here. Snapshot just active slots so the
-        // sort uses stable values even if a late worker is still counting.
-        struct CallCount { std::size_t index; std::uint64_t total, main; };
+        const double ms_per_tick = tick_seconds() * 1000.0;
+        struct CallCount { std::size_t index; std::uint64_t total, main, ticks_all, ticks_main; };
         std::vector<CallCount> calls;
         for (std::size_t i = 0; i < slot_count; ++i) {
             const auto total = g_state.slot_calls[i].load(std::memory_order_relaxed);
-            if (total) calls.push_back({i, total, std::min(total, g_state.slot_calls_main[i].load(std::memory_order_relaxed))});
+            if (total)
+                calls.push_back({i, total, std::min(total, g_state.slot_calls_main[i].load(std::memory_order_relaxed)),
+                                 g_state.slot_ticks[i].load(std::memory_order_relaxed),
+                                 g_state.slot_ticks_main[i].load(std::memory_order_relaxed)});
         }
         std::fprintf(r.out, "[alchemy perf] no frame was presented; totals:\n");
-        for (unsigned c = 0; c < counter_count; ++c)
-            if (counters[c]) std::fprintf(r.out, "[alchemy perf]   %s=%llu\n", counter_name(c), static_cast<unsigned long long>(counters[c]));
+        for (unsigned c = 0; c < counter_count; ++c) {
+            if (!counters[c]) continue;
+            if (is_ticks(c))
+                std::fprintf(r.out, "[alchemy perf]   %s=%llu (%.2f ms)\n", counter_name(c),
+                             static_cast<unsigned long long>(counters[c]), static_cast<double>(counters[c]) * ms_per_tick);
+            else
+                std::fprintf(r.out, "[alchemy perf]   %s=%llu\n", counter_name(c), static_cast<unsigned long long>(counters[c]));
+        }
         // Headless runs (renders, tests): the busiest synthetic calls of the whole run.
         const auto limit = calls.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(40, calls.size()));
         std::partial_sort(calls.begin(), limit, calls.end(), [](const CallCount& a, const CallCount& b) {
@@ -495,6 +503,20 @@ void report_exit() {
         for (auto it = calls.begin(); it != limit; ++it)
             std::fprintf(r.out, "[alchemy perf]     %12llu %12llu  %s\n", static_cast<unsigned long long>(it->total),
                          static_cast<unsigned long long>(it->main), slot_name(it->index).c_str());
+        if (timing()) {
+            const auto tlimit = calls.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(40, calls.size()));
+            std::partial_sort(calls.begin(), tlimit, calls.end(), [](const CallCount& a, const CallCount& b) {
+                return a.ticks_all == b.ticks_all ? a.index < b.index : a.ticks_all > b.ticks_all;
+            });
+            std::fprintf(r.out, "[alchemy perf]   host calls by inclusive time, all threads (ms, calls, ns/call, main ms):\n");
+            for (auto it = calls.begin(); it != tlimit && it->ticks_all; ++it) {
+                const double ms = static_cast<double>(it->ticks_all) * ms_per_tick;
+                const double main_ms = static_cast<double>(it->ticks_main) * ms_per_tick;
+                const double ns_per = it->total ? (ms * 1e6 / static_cast<double>(it->total)) : 0.0;
+                std::fprintf(r.out, "[alchemy perf]     %9.2f ms %10llu %8.0f ns %9.2f ms  %s\n", ms,
+                             static_cast<unsigned long long>(it->total), ns_per, main_ms, slot_name(it->index).c_str());
+            }
+        }
     }
     std::fflush(r.out);
     r.report_flushed_ms = now_ms_since_creation();

@@ -895,6 +895,42 @@ std::uint64_t Texture::copy_size(std::uint64_t bytes_per_row, std::uint64_t byte
            static_cast<std::uint64_t>((region.width + info->block_width - 1) / info->block_width) * info->block_bytes;
 }
 
+namespace {
+
+struct TextureStagingPool {
+    std::mutex mutex;
+    std::vector<std::shared_ptr<Buffer>> free;
+    std::shared_ptr<Buffer> acquire(const std::shared_ptr<Device>& device, VkDeviceSize size) {
+        {
+            std::lock_guard lock(mutex);
+            for (auto it = free.begin(); it != free.end(); ++it) {
+                if ((*it)->length >= size && (*it)->length <= std::max<VkDeviceSize>(size * 2, 1ULL << 20)) {
+                    auto buf = std::move(*it);
+                    free.erase(it);
+                    return buf;
+                }
+            }
+        }
+        const auto alloc_size = std::max<VkDeviceSize>(size, 65536);
+        return Buffer::create(device, alloc_size, {StorageMode::shared, 1});
+    }
+    void release(std::shared_ptr<Buffer> buf) {
+        if (!buf || buf->length > (32ULL << 20)) return;
+        std::lock_guard lock(mutex);
+        if (free.size() < 8) free.push_back(std::move(buf));
+    }
+    void cleanup() {
+        std::lock_guard lock(mutex);
+        free.clear();
+    }
+};
+
+TextureStagingPool& texture_staging_pool(Device& device) {
+    return device.extension<TextureStagingPool>("metal.texture_staging", [] { return std::make_shared<TextureStagingPool>(); });
+}
+
+} // namespace
+
 void Texture::replace_region(const Region& region, std::uint32_t level, std::uint32_t slice,
     std::span<const std::uint8_t> bytes, std::uint64_t bytes_per_row, std::uint64_t bytes_per_image) {
     if (is_buffer()) {
@@ -906,13 +942,30 @@ void Texture::replace_region(const Region& region, std::uint32_t level, std::uin
     }
     const auto size = copy_size(bytes_per_row, bytes_per_image, region);
     if (bytes.size() < size) throw std::out_of_range("Alchemy Metal: replaceRegion source is too small");
-    auto staging = Buffer::create(device, copy_size(0, 0, region), {StorageMode::shared, 1});
+    const auto tight = copy_size(0, 0, region);
+    auto& pool = texture_staging_pool(*device);
+    auto staging = pool.acquire(device, tight);
     repack(bytes.data(), bytes_per_row, bytes_per_image, staging->contents(), 0, 0, region);
     const auto aspect = view_aspects();
     const auto copy = copy_region(0, 0, 0, region, level, slice, aspect);
-    device->immediate([&](VkCommandBuffer command) {
-        device->vk.vkCmdCopyBufferToImage(command, staging->buffer, image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-    });
+    const VkBuffer src_buffer = staging->buffer;
+    const VkImage dst_image = image;
+    Device* dev = device.get();
+    device->submit_async(
+        [dev, src_buffer, dst_image, copy](VkCommandBuffer command) {
+            dev->vk.vkCmdCopyBufferToImage(command, src_buffer, dst_image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+            VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &barrier;
+            dev->vk.vkCmdPipelineBarrier2(command, &dep);
+        },
+        /*sync_shadows=*/false,
+        [&pool, staging = std::move(staging)]() mutable { pool.release(std::move(staging)); });
 }
 
 void Texture::get_bytes(std::span<std::uint8_t> bytes, std::uint64_t bytes_per_row, std::uint64_t bytes_per_image,
@@ -931,7 +984,7 @@ void Texture::get_bytes(std::span<std::uint8_t> bytes, std::uint64_t bytes_per_r
     const auto copy = copy_region(0, 0, 0, region, level, slice, aspect);
     device->immediate([&](VkCommandBuffer command) {
         device->vk.vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_GENERAL, staging->buffer, 1, &copy);
-    });
+    }, /*sync_shadows=*/false);
     repack(staging->contents(), 0, 0, bytes.data(), bytes_per_row, bytes_per_image, region);
 }
 
@@ -948,6 +1001,11 @@ void Texture::repack(const std::uint8_t* source, std::uint64_t source_row, std::
     if (!destination_row) destination_row = row_bytes;
     if (!source_image) source_image = source_row * rows;
     if (!destination_image) destination_image = destination_row * rows;
+    if (source_row == row_bytes && destination_row == row_bytes &&
+        (region.depth == 1 || (source_image == row_bytes * rows && destination_image == row_bytes * rows))) {
+        std::memcpy(destination, source, static_cast<std::size_t>(row_bytes * rows * region.depth));
+        return;
+    }
     for (std::uint32_t z = 0; z < region.depth; ++z)
         for (std::uint64_t y = 0; y < rows; ++y)
             std::memcpy(destination + z * destination_image + y * destination_row, source + z * source_image + y * source_row,
@@ -1209,10 +1267,12 @@ std::uint64_t AccelerationStructure::tlas_mask_table_address(Device& device) {
     return TlasMaskTable::of(device).address;
 }
 
-void AccelerationStructure::set_instance_masks(std::span<const std::uint32_t> masks) {
+void AccelerationStructure::set_instance_masks(std::span<const std::uint32_t> masks, bool packed) {
     std::lock_guard lock(mutex_);
+    instance_masks_packed_ = packed;
     if (masks.empty()) {
         instance_masks_.reset();
+        instance_masks_packed_ = false;
         if (bindless_slot_) TlasMaskTable::of(*device).set(bindless_slot_, 0);
         return;
     }
@@ -1220,7 +1280,25 @@ void AccelerationStructure::set_instance_masks(std::span<const std::uint32_t> ma
     if (!instance_masks_ || instance_masks_->length < bytes)
         instance_masks_ = Buffer::create(device, bytes, {StorageMode::shared, 1});
     if (auto* p = instance_masks_->contents()) std::memcpy(p, masks.data(), static_cast<std::size_t>(bytes));
-    if (bindless_slot_) TlasMaskTable::of(*device).set(bindless_slot_, instance_masks_->address);
+    if (bindless_slot_)
+        TlasMaskTable::of(*device).set(bindless_slot_, instance_masks_->address | (packed ? 1ULL : 0ULL));
+}
+
+void AccelerationStructure::copy_instance_masks_from(const AccelerationStructure& src) {
+    if (&src == this) return;
+    std::shared_ptr<Buffer> masks;
+    bool packed = false;
+    {
+        std::lock_guard lock(src.mutex_);
+        masks = src.instance_masks_;
+        packed = src.instance_masks_packed_;
+    }
+    std::lock_guard lock(mutex_);
+    instance_masks_ = std::move(masks);
+    instance_masks_packed_ = packed;
+    if (bindless_slot_)
+        TlasMaskTable::of(*device).set(
+            bindless_slot_, instance_masks_ ? (instance_masks_->address | (instance_masks_packed_ ? 1ULL : 0ULL)) : 0);
 }
 
 AccelerationStructure::~AccelerationStructure() {
@@ -1259,7 +1337,9 @@ std::uint32_t AccelerationStructure::bindless_slot() {
         std::lock_guard map_lock(g_accel_slot_mutex);
         g_accel_slot_addresses[{device.get(), bindless_slot_}] = device_address;
     }
-    if (bindless_slot_) TlasMaskTable::of(*device).set(bindless_slot_, instance_masks_ ? instance_masks_->address : 0);
+    if (bindless_slot_)
+        TlasMaskTable::of(*device).set(
+            bindless_slot_, instance_masks_ ? (instance_masks_->address | (instance_masks_packed_ ? 1ULL : 0ULL)) : 0);
     return bindless_slot_;
 #else
     return 0;

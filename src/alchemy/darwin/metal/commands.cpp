@@ -268,8 +268,15 @@ struct KernelProfileTotals {
         std::uint64_t wg_sum{};
         double gpu_ms{};
     };
+    struct CbSpan {
+        std::uint64_t submit_ns{};
+        std::uint64_t complete_ns{};
+        double gpu_ms{};
+    };
     std::mutex mutex;
     std::map<std::string, Entry> entries;
+    std::vector<CbSpan> cb_spans;
+    std::map<std::uint32_t, std::uint64_t> tlas_masks;
     std::uint64_t command_buffers{};
     ~KernelProfileTotals() {
         if (entries.empty()) return;
@@ -287,6 +294,44 @@ struct KernelProfileTotals {
                          name.c_str(), static_cast<unsigned long long>(e.calls), e.gpu_ms, pct,
                          static_cast<unsigned long long>(e.calls ? e.threads / e.calls : 0),
                          static_cast<unsigned long long>(e.calls ? e.wg_sum / e.calls : 0));
+        }
+        if (!cb_spans.empty()) {
+            std::sort(cb_spans.begin(), cb_spans.end(),
+                      [](const CbSpan& a, const CbSpan& b) { return a.submit_ns < b.submit_ns; });
+            const std::uint64_t first_sub = cb_spans.front().submit_ns;
+            std::uint64_t max_end = cb_spans.front().complete_ns;
+            double inflight_sum_ms = 0.0, cpu_gap_ms = 0.0, union_active_ms = 0.0;
+            std::uint64_t cur_start = first_sub, cur_end = max_end;
+            std::uint64_t pipelined = 0;
+            for (std::size_t i = 0; i < cb_spans.size(); ++i) {
+                const auto& c = cb_spans[i];
+                if (c.complete_ns > c.submit_ns) inflight_sum_ms += static_cast<double>(c.complete_ns - c.submit_ns) * 1e-6;
+                if (i > 0) {
+                    if (c.submit_ns < cur_end) {
+                        ++pipelined;
+                        if (c.complete_ns > cur_end) cur_end = c.complete_ns;
+                    } else {
+                        union_active_ms += static_cast<double>(cur_end - cur_start) * 1e-6;
+                        cpu_gap_ms += static_cast<double>(c.submit_ns - cur_end) * 1e-6;
+                        cur_start = c.submit_ns;
+                        cur_end = c.complete_ns;
+                    }
+                }
+                if (c.complete_ns > max_end) max_end = c.complete_ns;
+            }
+            union_active_ms += static_cast<double>(cur_end - cur_start) * 1e-6;
+            const double wall_span_ms = static_cast<double>(max_end - first_sub) * 1e-6;
+            std::fprintf(stderr,
+                         "=== CB TIMELINE (%zu compute CBs): wall_span=%.2f ms, union_inflight=%.2f ms, "
+                         "sum_inflight=%.2f ms, inter_cb_cpu_gap=%.2f ms, pipelined=%llu ===\n",
+                         cb_spans.size(), wall_span_ms, union_active_ms, inflight_sum_ms, cpu_gap_ms,
+                         static_cast<unsigned long long>(pipelined));
+        }
+        if (!tlas_masks.empty()) {
+            std::fprintf(stderr, "=== TLAS INSTANCE MASKS (%zu distinct): ", tlas_masks.size());
+            for (const auto& [m, cnt] : tlas_masks)
+                std::fprintf(stderr, "0x%x(%llu) ", m, static_cast<unsigned long long>(cnt));
+            std::fprintf(stderr, "===\n");
         }
         std::fflush(stderr);
     }
@@ -566,6 +611,7 @@ void CommandBuffer::resolve_times() {
             auto& totals = kernel_profile_totals();
             std::lock_guard plock(totals.mutex);
             ++totals.command_buffers;
+            double cb_gpu_ms = 0.0;
             for (const auto& d : profile_dispatches_) {
                 const auto dt_ns = static_cast<double>((ticks[d.query_start + 1] - ticks[d.query_start]) & mask) * period;
                 auto& e = totals.entries[d.name];
@@ -573,7 +619,9 @@ void CommandBuffer::resolve_times() {
                 e.threads += d.threads;
                 e.wg_sum += d.wg;
                 e.gpu_ms += dt_ns * 1e-6;
+                cb_gpu_ms += dt_ns * 1e-6;
             }
+            if (submit_ns_ && complete_ns_ >= submit_ns_) totals.cb_spans.push_back({submit_ns_, complete_ns_, cb_gpu_ms});
         }
         profile_dispatches_.clear();
     } else if (profile_pool_) {
@@ -1326,21 +1374,33 @@ void CommandBuffer::end_encoding() {
 
 void CommandBuffer::use_resource(std::shared_ptr<Buffer> buffer, std::uint64_t usage, std::uint64_t stages) {
     if (!buffer) return;
-    retain(buffer);
-    used_resources_.push_back({std::move(buffer), {}, {}, usage, stages});
+    if (device->has_foreign_pipelines.load(std::memory_order_relaxed)) {
+        retain(buffer);
+        used_resources_.push_back({std::move(buffer), {}, {}, usage, stages});
+    } else {
+        retain(std::move(buffer));
+    }
 }
 
 void CommandBuffer::use_resource(std::shared_ptr<Texture> texture, std::uint64_t usage, std::uint64_t stages) {
     if (!texture) return;
-    retain(texture);
-    used_resources_.push_back({{}, std::move(texture), {}, usage, stages});
+    if (device->has_foreign_pipelines.load(std::memory_order_relaxed)) {
+        retain(texture);
+        used_resources_.push_back({{}, std::move(texture), {}, usage, stages});
+    } else {
+        retain(std::move(texture));
+    }
 }
 
 void CommandBuffer::use_heap(std::shared_ptr<Heap> heap, std::uint64_t stages) {
     if (!heap) return;
-    retain(heap);
     if (heap->placement) retain(heap->placement);
-    used_resources_.push_back({{}, {}, std::move(heap), 3, stages});
+    if (device->has_foreign_pipelines.load(std::memory_order_relaxed)) {
+        retain(heap);
+        used_resources_.push_back({{}, {}, std::move(heap), 3, stages});
+    } else {
+        retain(std::move(heap));
+    }
 }
 
 void CommandBuffer::push_debug_group(const std::string& name) {
@@ -1963,6 +2023,9 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
             const auto up = upload(sizeof(VkAccelerationStructureInstanceKHR) * desc.instance_count, 16);
             auto* out = reinterpret_cast<VkAccelerationStructureInstanceKHR*>(up.pointer);
             std::vector<std::uint32_t> full_masks(desc.instance_count, 0);
+            std::array<std::uint32_t, 8> unique_masks{};
+            std::uint32_t unique_count = 0;
+            bool unique_overflow = false;
             bool any_extended_mask = false;
             for (std::uint32_t i = 0; i < desc.instance_count; ++i) {
                 const auto* s = src_bytes + stride * i;
@@ -1996,8 +2059,17 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
                 vk_inst.instanceCustomIndex = user_id & 0xffffffU;
                 full_masks[i] = mask;
                 if (mask > 0xffU) any_extended_mask = true;
-                // Fold 32-bit Metal mask into 8-bit Vulkan hardware mask (no false negatives);
-                // exact 32-bit filtering happens in shader when any_extended_mask is true.
+                if (mask && !unique_overflow) {
+                    std::uint32_t found = unique_count;
+                    for (std::uint32_t u = 0; u < unique_count; ++u) {
+                        if (unique_masks[u] == mask) { found = u; break; }
+                    }
+                    if (found == unique_count) {
+                        if (unique_count < 8) unique_masks[unique_count++] = mask;
+                        else unique_overflow = true;
+                    }
+                }
+                // Provisional mask (replaced with 1<<bit below when packed into 8 hardware bits).
                 vk_inst.mask = (mask | (mask >> 8) | (mask >> 16) | (mask >> 24)) & 0xffU;
                 vk_inst.instanceShaderBindingTableRecordOffset = sbt_off & 0xffffffU;
                 std::uint32_t flags = 0;
@@ -2008,8 +2080,28 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
                 vk_inst.flags = flags;
                 out[i] = vk_inst;
             }
-            dst->set_instance_masks(any_extended_mask ? std::span<const std::uint32_t>(full_masks)
-                                                      : std::span<const std::uint32_t>{});
+            if (!any_extended_mask) {
+                dst->set_instance_masks({}, false);
+            } else if (!unique_overflow) {
+                // <= 8 distinct 32-bit visibility masks: assign each distinct mask its own
+                // hardware bit (1 << j). The shader expands the 32-bit ray mask against this
+                // 8-entry table once per ray, keeping 100% hardware opaque traversal.
+                for (std::uint32_t i = 0; i < desc.instance_count; ++i) {
+                    const auto m = full_masks[i];
+                    if (!m) { out[i].mask = 0; continue; }
+                    for (std::uint32_t u = 0; u < unique_count; ++u) {
+                        if (unique_masks[u] == m) { out[i].mask = 1U << u; break; }
+                    }
+                }
+                dst->set_instance_masks(unique_masks, /*packed=*/true);
+            } else {
+                dst->set_instance_masks(full_masks, /*packed=*/false);
+            }
+            if (profile_dispatches_enabled()) {
+                auto& totals = kernel_profile_totals();
+                std::lock_guard plock(totals.mutex);
+                for (const auto m : full_masks) ++totals.tlas_masks[m];
+            }
             inst_addr = up.address;
         }
         VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
@@ -2022,33 +2114,30 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
         r.primitiveCount = desc.instance_count;
         ranges.push_back(r);
     } else {
-        // Snapshot host-visible BLAS input buffers into immutable device-local storage at
-        // encode time so concurrent guest reuse of shared/staging buffers cannot race with
-        // the GPU acceleration structure build, and so the build always reads from VRAM.
-        const auto snapshot_input = [&](std::shared_ptr<Buffer>& buf, std::uint64_t& off, std::uint64_t max_bytes) {
-            if (!buf || !buf->contents() || buf->length <= off) return;
-            const auto avail = buf->length - off;
-            const auto sz = max_bytes ? std::min<std::uint64_t>(avail, max_bytes) : avail;
-            if (!sz || sz > (64ULL << 20)) return;
+        // Snapshot host-visible BLAS input buffers into device-local storage via an in-CB
+        // copy so concurrent guest reuse cannot race with the GPU build and the build always
+        // reads from VRAM (zero extra submits or CPU waits).
+        const auto snapshot_input = [&](const std::shared_ptr<Buffer>& buf, std::uint64_t off, std::uint64_t max_bytes,
+                                        VkDeviceAddress& out_addr, std::uint64_t& out_avail) {
+            out_addr = buf ? buf->address + off : 0;
+            out_avail = (buf && buf->length > off) ? (buf->length - off) : 0;
+            if (!buf) return;
+            if (!buf->contents() || !out_avail) { retain(buf); return; }
+            const auto sz = max_bytes ? std::min<std::uint64_t>(out_avail, max_bytes) : out_avail;
+            if (!sz || sz > (64ULL << 20)) { retain(buf); return; }
             auto copy = Buffer::create(device, sz, {StorageMode::private_, 0});
             copy->write(0, std::span(buf->contents() + off, static_cast<std::size_t>(sz)));
-            buf = std::move(copy);
-            off = 0;
+            out_addr = copy->address;
+            out_avail = sz;
+            retain(std::move(copy));
         };
         for (const auto& t : desc.triangles) {
-            auto vb = t.vertex_buffer;
-            auto ib = t.index_buffer;
-            auto tfm = t.transform_buffer;
-            std::uint64_t voff = t.vertex_offset;
-            std::uint64_t ioff = t.index_offset;
-            std::uint64_t toff = t.transform_offset;
-            snapshot_input(vb, voff, 0);
+            VkDeviceAddress vaddr{}, iaddr{}, taddr{};
+            std::uint64_t vavail{}, iavail{}, tavail{};
+            snapshot_input(t.vertex_buffer, t.vertex_offset, 0, vaddr, vavail);
             const std::uint64_t ib_bytes = t.triangle_count ? std::uint64_t{t.triangle_count} * 3 * (t.index_type == 0 ? 2 : 4) : 0;
-            snapshot_input(ib, ioff, ib_bytes);
-            snapshot_input(tfm, toff, 48);
-            if (vb) retain(vb);
-            if (ib) retain(ib);
-            if (tfm) retain(tfm);
+            snapshot_input(t.index_buffer, t.index_offset, ib_bytes, iaddr, iavail);
+            snapshot_input(t.transform_buffer, t.transform_offset, 48, taddr, tavail);
             VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
             g.flags = t.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
@@ -2057,31 +2146,30 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
             tri.vertexFormat = t.vertex_format == 29 ? VK_FORMAT_R32G32_SFLOAT
                              : (t.vertex_format == 25 || t.vertex_format == 26 || t.vertex_format == 27) ? VK_FORMAT_R16G16B16A16_SFLOAT
                              : VK_FORMAT_R32G32B32_SFLOAT;
-            tri.vertexData.deviceAddress = vb ? vb->address + voff : 0;
+            tri.vertexData.deviceAddress = vaddr;
             tri.vertexStride = t.vertex_stride ? t.vertex_stride : 12;
-            const std::uint64_t avail = vb && vb->length > voff
-                ? (vb->length - voff) / tri.vertexStride : 0;
+            const std::uint64_t avail = vavail / tri.vertexStride;
             tri.maxVertex = avail > 0 ? static_cast<std::uint32_t>(avail - 1) : 0;
-            tri.indexType = ib ? (t.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32)
-                               : VK_INDEX_TYPE_NONE_KHR;
-            tri.indexData.deviceAddress = ib ? ib->address + ioff : 0;
-            tri.transformData.deviceAddress = tfm ? tfm->address + toff : 0;
+            tri.indexType = t.index_buffer ? (t.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32)
+                                           : VK_INDEX_TYPE_NONE_KHR;
+            tri.indexData.deviceAddress = iaddr;
+            tri.transformData.deviceAddress = taddr;
             geoms.push_back(g);
             VkAccelerationStructureBuildRangeInfoKHR r{};
             r.primitiveCount = t.triangle_count;
             ranges.push_back(r);
         }
         for (const auto& b : desc.bounding_boxes) {
-            auto bb = b.bounding_box_buffer;
-            std::uint64_t boff = b.bounding_box_offset;
+            VkDeviceAddress baddr{};
+            std::uint64_t bavail{};
             const std::uint64_t bstride = b.bounding_box_stride ? b.bounding_box_stride : 24;
-            snapshot_input(bb, boff, b.bounding_box_count ? bstride * b.bounding_box_count : 0);
-            if (bb) retain(bb);
+            snapshot_input(b.bounding_box_buffer, b.bounding_box_offset,
+                           b.bounding_box_count ? bstride * b.bounding_box_count : 0, baddr, bavail);
             VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             g.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
             g.flags = b.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
             g.geometry.aabbs = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR};
-            g.geometry.aabbs.data.deviceAddress = bb ? bb->address + boff : 0;
+            g.geometry.aabbs.data.deviceAddress = baddr;
             g.geometry.aabbs.stride = bstride;
             geoms.push_back(g);
             VkAccelerationStructureBuildRangeInfoKHR r{};
@@ -2118,6 +2206,7 @@ void CommandBuffer::copy_acceleration_structure(const std::shared_ptr<Accelerati
         throw std::runtime_error("Metal acceleration structures are not supported on " + device->profile().name);
     if (!src || !dst || !src->handle) throw std::runtime_error("Metal acceleration structure copy with unbuilt source or nil destination");
     dst->ensure_created(src->kind == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+    dst->copy_instance_masks_from(*src);
     retain(src);
     retain(dst);
     VkCopyAccelerationStructureInfoKHR info{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};

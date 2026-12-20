@@ -201,6 +201,10 @@ public:
     void forget_semaphore(VkSemaphore semaphore);
     // Runs `record` in a one-shot command buffer, submits it and waits.
     void immediate(const std::function<void(VkCommandBuffer)>& record, bool sync_shadows = true);
+    // Records one primary command buffer, submits it asynchronously (chained on the
+    // device timeline), and invokes `on_done` when the GPU finishes.
+    void submit_async(const std::function<void(VkCommandBuffer)>& record, bool sync_shadows = true,
+                      std::function<void()> on_done = {});
     // Discrete-GPU VRAM-backed coherent shadowing for large MTLStorageModeShared
     // buffers (GPU reads/writes full-bandwidth DEVICE_LOCAL VRAM; CPU reads/writes
     // cached system RAM with demand-paged GPU DMA sync on fault/submit).
@@ -264,6 +268,9 @@ public:
 
     // Debug names (VK_EXT_debug_utils when enabled; otherwise nothing).
     void set_name(VkObjectType type, std::uint64_t handle, const std::string& name) const;
+    // Set when a precompiled (metallib) pipeline is created on this device; lets
+    // CommandBuffer::use_resource skip tracking foreign-only resource lists otherwise.
+    std::atomic<bool> has_foreign_pipelines{false};
 
     // Per-device state of other Metal layers (upload chunk pools, fallback
     // descriptors), created once per key. Extensions hold the Device by raw
@@ -321,6 +328,7 @@ private:
     std::map<VkImage, VkImageAspectFlags> initial_layouts_;
     std::mutex deferred_mutex_;
     std::deque<Deferred> deferred_;
+    std::atomic<std::size_t> deferred_count_{0};
     std::mutex recycle_mutex_;
     std::vector<CommandContext> free_commands_;
     std::vector<VkDescriptorPool> free_descriptor_pools_;

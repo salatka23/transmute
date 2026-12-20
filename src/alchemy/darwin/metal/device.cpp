@@ -990,6 +990,69 @@ void* g_shadow_veh_handle = nullptr;
 
 constexpr VkDeviceSize kShadowStagingMax = 32ULL << 20;
 
+bool device_profile_enabled() {
+    static const bool enabled = [] {
+        char* buffer = nullptr;
+        std::size_t length = 0;
+        bool value = false;
+        if (_dupenv_s(&buffer, &length, "ALCHEMY_METAL_PROFILE") == 0 && buffer) {
+            value = buffer[0] && std::strcmp(buffer, "0") != 0;
+            std::free(buffer);
+        }
+        return value;
+    }();
+    return enabled;
+}
+
+struct DeviceProfileStats {
+    std::atomic<std::uint64_t> shadow_upload_calls{};
+    std::atomic<std::uint64_t> shadow_upload_bytes{};
+    std::atomic<std::uint64_t> shadow_upload_ns{};
+    std::atomic<std::uint64_t> shadow_veh_reads{};
+    std::atomic<std::uint64_t> shadow_veh_writes{};
+    std::atomic<std::uint64_t> shadow_download_calls{};
+    std::atomic<std::uint64_t> shadow_download_bytes{};
+    std::atomic<std::uint64_t> shadow_download_ns{};
+    std::atomic<std::uint64_t> shadow_vprotect_calls{};
+    std::atomic<std::uint64_t> shadow_vprotect_ns{};
+    std::atomic<std::uint64_t> submit_calls{};
+    std::atomic<std::uint64_t> submit_total_ns{};
+    std::atomic<std::uint64_t> submit_shadow_ns{};
+    std::atomic<std::uint64_t> submit_vk_ns{};
+    ~DeviceProfileStats() {
+        if (!device_profile_enabled() || !submit_calls.load()) return;
+        std::fprintf(stderr,
+                     "=== DEVICE PROFILE: submits=%llu (total=%.2f ms, shadow_sync=%.2f ms, vkQueueSubmit2=%.2f ms) ===\n"
+                     "=== SHADOW PROFILE: uploads=%llu (%.1f MiB, %.2f ms), downloads=%llu (%.1f MiB, %.2f ms), "
+                     "veh_reads=%llu, veh_writes=%llu, vprotect=%llu (%.2f ms) ===\n",
+                     static_cast<unsigned long long>(submit_calls.load()),
+                     static_cast<double>(submit_total_ns.load()) * 1e-6,
+                     static_cast<double>(submit_shadow_ns.load()) * 1e-6,
+                     static_cast<double>(submit_vk_ns.load()) * 1e-6,
+                     static_cast<unsigned long long>(shadow_upload_calls.load()),
+                     static_cast<double>(shadow_upload_bytes.load()) / (1024.0 * 1024.0),
+                     static_cast<double>(shadow_upload_ns.load()) * 1e-6,
+                     static_cast<unsigned long long>(shadow_download_calls.load()),
+                     static_cast<double>(shadow_download_bytes.load()) / (1024.0 * 1024.0),
+                     static_cast<double>(shadow_download_ns.load()) * 1e-6,
+                     static_cast<unsigned long long>(shadow_veh_reads.load()),
+                     static_cast<unsigned long long>(shadow_veh_writes.load()),
+                     static_cast<unsigned long long>(shadow_vprotect_calls.load()),
+                     static_cast<double>(shadow_vprotect_ns.load()) * 1e-6);
+        std::fflush(stderr);
+    }
+};
+
+DeviceProfileStats& device_profile_stats() {
+    static DeviceProfileStats stats;
+    return stats;
+}
+
+std::uint64_t profile_now_ns() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 } // namespace
 
 long __stdcall shadow_buffer_veh(void* exception_pointers) {
@@ -1014,13 +1077,26 @@ long __stdcall shadow_buffer_veh(void* exception_pointers) {
     std::lock_guard lock(dev->shadow_mutex_);
     if (entry->destroyed) return EXCEPTION_CONTINUE_SEARCH;
     DWORD old_protect = 0;
+    const bool prof = device_profile_enabled();
+    if (prof) {
+        auto& st = device_profile_stats();
+        if (is_write) st.shadow_veh_writes.fetch_add(1, std::memory_order_relaxed);
+        else st.shadow_veh_reads.fetch_add(1, std::memory_order_relaxed);
+    }
     if (entry->state == ShadowState::gpu_dirty) {
         const auto last = dev->submitted_value();
         if (last > 0) dev->wait(last, UINT64_MAX);
         // Download into the permanently-READWRITE alias while host_ptr stays
         // PAGE_NOACCESS, so concurrent reader threads stay parked on shadow_mutex_
         // until the entire GPU->CPU transfer has completed.
+        const auto dl0 = prof ? profile_now_ns() : 0;
         dev->copy_vram_to_host(entry->vram_buffer, entry->rw_ptr, entry->length);
+        if (prof) {
+            auto& st = device_profile_stats();
+            st.shadow_download_calls.fetch_add(1, std::memory_order_relaxed);
+            st.shadow_download_bytes.fetch_add(entry->length, std::memory_order_relaxed);
+            st.shadow_download_ns.fetch_add(profile_now_ns() - dl0, std::memory_order_relaxed);
+        }
         if (is_write) {
             VirtualProtect(entry->host_ptr, entry->host_size, PAGE_READWRITE, &old_protect);
             entry->state = ShadowState::host_dirty;
@@ -1179,16 +1255,36 @@ void Device::sync_shadows_for_submit() {
 #ifdef _WIN32
     if (shadow_buffers_.empty()) return;
     DWORD old_protect = 0;
+    const bool prof = device_profile_enabled();
     for (const auto& s : shadow_buffers_) {
         if (s->state == ShadowState::host_dirty) {
+            const auto vp0 = prof ? profile_now_ns() : 0;
             VirtualProtect(s->host_ptr, s->host_size, PAGE_READONLY, &old_protect);
+            if (prof) {
+                auto& st = device_profile_stats();
+                st.shadow_vprotect_calls.fetch_add(1, std::memory_order_relaxed);
+                st.shadow_vprotect_ns.fetch_add(profile_now_ns() - vp0, std::memory_order_relaxed);
+            }
+            const auto up0 = prof ? profile_now_ns() : 0;
             copy_host_to_vram(s->vram_buffer, s->rw_ptr, s->length);
+            if (prof) {
+                auto& st = device_profile_stats();
+                st.shadow_upload_calls.fetch_add(1, std::memory_order_relaxed);
+                st.shadow_upload_bytes.fetch_add(s->length, std::memory_order_relaxed);
+                st.shadow_upload_ns.fetch_add(profile_now_ns() - up0, std::memory_order_relaxed);
+            }
             s->state = ShadowState::synced_clean;
         }
     }
     for (const auto& s : shadow_buffers_) {
         if (s->state == ShadowState::synced_clean) {
+            const auto vp0 = prof ? profile_now_ns() : 0;
             VirtualProtect(s->host_ptr, s->host_size, PAGE_NOACCESS, &old_protect);
+            if (prof) {
+                auto& st = device_profile_stats();
+                st.shadow_vprotect_calls.fetch_add(1, std::memory_order_relaxed);
+                st.shadow_vprotect_ns.fetch_add(profile_now_ns() - vp0, std::memory_order_relaxed);
+            }
             s->state = ShadowState::gpu_dirty;
         }
     }
@@ -1197,10 +1293,20 @@ void Device::sync_shadows_for_submit() {
 
 std::uint64_t Device::submit(std::vector<Batch>& batches, bool sync_shadows) {
     if (batches.empty()) batches.emplace_back();
+#ifdef _WIN32
+    const bool prof = device_profile_enabled();
+    const auto sub0 = prof ? profile_now_ns() : 0;
+#endif
     std::unique_lock shadow_lock(shadow_mutex_, std::defer_lock);
     if (sync_shadows && use_shadowed_shared_) {
         shadow_lock.lock();
+#ifdef _WIN32
+        const auto sh0 = prof ? profile_now_ns() : 0;
+#endif
         sync_shadows_for_submit();
+#ifdef _WIN32
+        if (prof) device_profile_stats().submit_shadow_ns.fetch_add(profile_now_ns() - sh0, std::memory_order_relaxed);
+#endif
     }
     std::uint64_t value{};
     std::optional<CommandContext> initial;
@@ -1309,13 +1415,26 @@ std::uint64_t Device::submit(std::vector<Batch>& batches, bool sync_shadows) {
             info.pSignalSemaphoreInfos = batch.signals.data();
             infos.push_back(info);
         }
+#ifdef _WIN32
+        const auto vk0 = prof ? profile_now_ns() : 0;
+#endif
         check(vk.vkQueueSubmit2(queue, static_cast<std::uint32_t>(infos.size()), infos.data(), VK_NULL_HANDLE),
               "vkQueueSubmit2");
+#ifdef _WIN32
+        if (prof) device_profile_stats().submit_vk_ns.fetch_add(profile_now_ns() - vk0, std::memory_order_relaxed);
+#endif
         perf::add(perf::mtl_queue_submits);
         submitted_.store(value);
     }
     layout_lock.unlock();
     if (shadow_lock.owns_lock()) shadow_lock.unlock();
+#ifdef _WIN32
+    if (prof) {
+        auto& st = device_profile_stats();
+        st.submit_calls.fetch_add(1, std::memory_order_relaxed);
+        st.submit_total_ns.fetch_add(profile_now_ns() - sub0, std::memory_order_relaxed);
+    }
+#endif
     if (auto dirty = cache_dirty_ms_.load(std::memory_order_relaxed); dirty) {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1327,7 +1446,7 @@ std::uint64_t Device::submit(std::vector<Batch>& batches, bool sync_shadows) {
         auto shared = std::make_shared<CommandContext>(std::move(*initial));
         defer([this, shared] { recycle_commands(std::move(*shared)); });
     }
-    collect();
+    if (deferred_count_.load(std::memory_order_relaxed) >= 8) collect();
     return value;
 }
 
@@ -1390,23 +1509,60 @@ void Device::immediate(const std::function<void(VkCommandBuffer)>& record, bool 
     collect();
 }
 
+void Device::submit_async(const std::function<void(VkCommandBuffer)>& record, bool sync_shadows,
+                          std::function<void()> on_done) {
+    auto context = acquire_commands();
+    VkCommandBuffer buffer{};
+    if (context.buffers.empty()) {
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = context.pool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        check(vk.vkAllocateCommandBuffers(device, &allocate, &buffer), "vkAllocateCommandBuffers");
+        context.buffers.push_back(buffer);
+    } else {
+        buffer = context.buffers[0];
+    }
+    context.used = 1;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vk.vkBeginCommandBuffer(buffer, &begin), "vkBeginCommandBuffer");
+    record(buffer);
+    check(vk.vkEndCommandBuffer(buffer), "vkEndCommandBuffer");
+    std::vector<Batch> batches(1);
+    batches[0].command_buffers.push_back(buffer);
+    submit(batches, sync_shadows);
+    auto shared = std::make_shared<CommandContext>(std::move(context));
+    defer([this, shared, done = std::move(on_done)]() mutable {
+        recycle_commands(std::move(*shared));
+        if (done) done();
+    });
+}
+
 void Device::defer(std::function<void()> destroy) {
     const auto value = submitted_.load();
     if (completed_value() >= value) { destroy(); return; }
     std::lock_guard lock(deferred_mutex_);
     deferred_.push_back({value, std::move(destroy)});
+    deferred_count_.store(deferred_.size(), std::memory_order_relaxed);
 }
 
 void Device::collect() {
     std::vector<std::function<void()>> due;
     {
         std::lock_guard lock(deferred_mutex_);
-        if (deferred_.empty()) return;
-        const auto completed = completed_value();
-        for (auto it = deferred_.begin(); it != deferred_.end();) {
-            if (it->value <= completed) { due.push_back(std::move(it->destroy)); it = deferred_.erase(it); }
-            else ++it;
+        if (deferred_.empty()) {
+            deferred_count_.store(0, std::memory_order_relaxed);
+            return;
         }
+        const auto completed = completed_value();
+        std::deque<Deferred> remaining;
+        for (auto& item : deferred_) {
+            if (item.value <= completed) due.push_back(std::move(item.destroy));
+            else remaining.push_back(std::move(item));
+        }
+        deferred_.swap(remaining);
+        deferred_count_.store(deferred_.size(), std::memory_order_relaxed);
     }
     for (auto& destroy : due) destroy();
 }

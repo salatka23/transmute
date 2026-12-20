@@ -1576,6 +1576,8 @@ fragment float4 dual_f(texture2d<float> c [[texture(0)]], depth2d<float> d [[tex
                 "ray_query acceleration_structure reflection");
         require(spirv_has_opcode(k.spirv, 4472) && spirv_has_opcode(k.spirv, 4473) && spirv_has_opcode(k.spirv, 4477),
                 "ray_query SPIR-V emits OpTypeRayQueryKHR, OpRayQueryInitializeKHR, OpRayQueryProceedKHR");
+        require(spirv_has_opcode(k.spirv, 6031) && !spirv_has_opcode(k.spirv, 6032),
+                "ray_query pure getters keep used ObjectToWorldKHR (6031) and DCE unused WorldToObjectKHR (6032)");
         // Nested argument buffer (pointer + inline) + bindless acceleration_structure + intersection_query.
         const auto rt_adv = msl::compile(
             "#include <metal_stdlib>\n"
