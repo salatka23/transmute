@@ -2,7 +2,7 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `5c2a23c1` passed 192, failed 0, skipped 0 in 331.88 s. It includes Notepad++ editing, 7-Zip install and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. This gate includes the deployment, floating-point, console, signal, file dialog and embedded Python suites. Later commits have separate checks listed below. The SDK 15.2 build ran 155 tests with 20 optional skips before the separate application pass covered all skipped cases and the real CLI. Run these commands from the repository root.
+**Latest clean Release gate** at `cee647ea` passed 226, failed 0, skipped 0 in 358.37 s. It includes Windows ripgrep, Notepad++ editing, 7-Zip install, archive navigation and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. This gate includes the deployment, floating-point, console, signal, file dialog and embedded Python suites. Later commits have separate checks listed below. The SDK 15.2 build ran 155 tests with 20 optional skips before the separate application pass covered all skipped cases and the real CLI. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
@@ -11,6 +11,7 @@ arch -arm64 /bin/zsh
 ./scripts/win64/fetch-7zip.sh
 ./scripts/win64/fetch-7zip-setup.sh
 ./scripts/win64/fetch-sqlite.sh
+./scripts/win64/fetch-ripgrep.sh
 ./scripts/win64/fetch-notepad.sh
 ./scripts/win64/fetch-node.sh
 ./scripts/win64/fetch-python353.sh
@@ -20,7 +21,7 @@ ctest --test-dir build-darwin --output-on-failure
 git log --oneline 00745dbc..HEAD
 ```
 
-Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The installer, SQLite, Notepad++, Node and CPython tests skip when the corresponding executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
+Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The installer, archive viewer, ripgrep, SQLite, Notepad++, Node and CPython tests skip when the corresponding executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
 
 ## Measuring compatibility
 
@@ -34,7 +35,7 @@ python3 -B scripts/win64/import-coverage.py build-darwin/transmute-win64 \
   artifacts/win64/sqlite/sqlite3.exe
 ```
 
-At `c705b116`, the five images above imported 415, 633, 145, 76 and 147 slots respectively. The number of missing native bindings was 143, 85, 6, 3 and 10. A separate local survey that also included selected 7-Zip, Blender, Python, TBB and multimedia images found 1,203 distinct missing native exports across 29 files. `UnhandledExceptionFilter` was imported by 22. At `14bac149` the same 29-file set had 1,039 missing native exports and 49 separate external DLL names. The first five images had 124, 80, 5, 2 and 4 unbound native slots respectively. This sample is biased toward desktop and media workloads. External DLL names are reported separately because the application may supply them. Delay imports may never execute. Neither import counts nor a single successful launch measure full compatibility. The execution tests below exercise specific behavior.
+At `c705b116`, the five images above imported 415, 633, 145, 76 and 147 slots respectively. The number of missing native bindings was 143, 85, 6, 3 and 10. A separate local survey that also included selected 7-Zip, Blender, Python, TBB and multimedia images found 1,203 distinct missing native exports across 29 files. `UnhandledExceptionFilter` was imported by 22. At `14bac149` the same 29-file set had 1,039 missing native exports and 49 separate external DLL names. The first five images had 124, 80, 5, 2 and 4 unbound native slots respectively. At `06cd15bb` the same group had 968 distinct missing native exports, 49 external DLL names and 115, 76, 1, 2 and 3 unbound slots in the five applications. This sample is biased toward desktop and media workloads. External DLL names are reported separately because the application may supply them. Delay imports may never execute. Neither import counts nor a single successful launch measure full compatibility. The execution tests below exercise specific behavior.
 
 ## Optional guest window presentation
 
@@ -59,11 +60,20 @@ python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 version --eng
 python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 eval --engine jit
 python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 v8 --engine jit
 python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 wasm --engine jit
+python3 -B tests/win64/corpus/ripgrep.py build-darwin/transmute-win64 --engine jit
+python3 -B tests/win64/gui/file_manager.py build-darwin/transmute-win64 artifacts/win64/7zip/7z2606-x64.exe --engine jit
 python3 -B tests/win64/corpus/node_files.py build-darwin/transmute-win64 --engine jit
+python3 -B tests/win64/corpus/node_files.py build-darwin/transmute-win64 --engine jit --watch
 python3 -B tests/win64/corpus/node_workers.py build-darwin/transmute-win64 --engine jit
 python3 -B tests/win64/corpus/node_spawn.py build-darwin/transmute-win64 --engine jit
 ctest --test-dir build-darwin -V -R 'win64_m6_7zip_setup|win64_m4_sqlite|win64_python_'
 ```
+
+The [Windows x64 ripgrep 16.0.0 release](https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0) searched 24 files in Unicode directories with four workers. Python verified all 72 submatches, byte spans, line numbers and paths. A positive glob includes one otherwise ignored match. A no-match run returns 1. Mapped and streaming reads find captures across a 16 KiB boundary. The clean gate logged 3,196,913 JIT instructions for the parallel search and 25,833,629 for the mapped search with no fallback.
+
+Windows `7zFM.exe` and `7z.dll` opened independently generated ZIPs in an isolated prefix. The guest navigated into a folder, read its three Unicode rows and returned to the root. Both engines executed 752,059 guest instructions on this path with 11 logical windows and 23 paints. Incorrect and missing labels fail the test. The windows remain offscreen.
+
+At `31ad612d`, Windows Node `fs.watch` tracked a Unicode rename across a change of recursive scope. A checked JIT run executed 89,718,666 instructions, including 2,148,220 in guest-generated code, and fell back zero times. Directory changes use coalesced Darwin vnode notifications and bounded snapshots. Up to 4,096 live descriptors and 65,536 entries are tracked per scan. A create followed immediately by a delete may disappear between scans. Pure access-time changes may generate no vnode event.
 
 [CPython 3.5.3](https://www.python.org/ftp/python/3.5.3/) runs as an unmodified Windows x64 DLL inside an owned x64 embedding application. The fetch script verifies a specific open-source member from the [Windows Blender 2.79b package](https://download.blender.org/release/Blender2.79/) using the pinned directory, compressed bytes, uncompressed SHA-256 and CRC. It downloads only those ranges and verifies the separate PSF source archive in full. Each disposable prefix gets a checked selection of 615 matching pure Python files. No system DLLs or user Python paths are used. At `276082ac` initialization, Python arithmetic, marshal I/O, Unicode file creation, finalization and DLL detach completed in both engines. The check compares the exact bytes `7f 85 32 51` and `Python 707264\r\n`, stdout and an exit code of zero. It rejects exceptions, .pyc writes and fallback. The JIT ran 275,435,638 instructions and 233,846 services in 8.12 s. The interpreter ran 275,151,468 instructions in 26.68 s. These individual integration timings include initialization.
 
@@ -184,8 +194,15 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `796335f2`, `8b561b65` | UTC conversion and calendar formatting over 376,565 days, per-thread buffers and registered class lifetimes across threads |
 | `1d825ac8`, `b06210da` | Cross-process registry enumeration, Unicode lengths, last-write times and old prefix migration. Real Windows CPython reads and writes named and default registry values in the disposable prefix |
 | `aa87593e` | Eight process-exit paths including a spinning main thread, blocked waits, nested callbacks, _exit and TerminateProcess. Full DWORD codes, caller TLS and detach order passed 512 repeated launches across both engines and 61 targeted tests |
+| `90ad9bf6`, `2534994d`, `776d1cdf` | Per-thread multibyte conversions, Unicode scalar enumeration, guest ProcessPrng and virtual identity |
+| `7f3e290b`, `eb7ddac9`, `4c1d332b`, `95fe94cd`, `cee647ea` | ListView and header notifications, rebars, combo boxes, accelerator tables and keyboard navigation. Sparse selection checks cover 100 million virtual items |
+| `bf5e8cbb`, `4f2d22f1`, `7e324555` | Independent FS/GS selectors, write fault classification for read-modify-write instructions and descriptor privilege checks |
+| `a8008f81`, `980fe40b`, `8d25eb7b` | C++ exception ownership and termination handlers, stack guarantee and guard recovery, waitable timers with issuer APCs |
+| `26c0b156`, `f9c95870`, `69d15575`, `fc034ffa`, `12827ae6` | Registry notifications, shared file metadata and position, NT transfers, delete/rename lifetimes and [duplicated file and section handles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle) |
+| `614ef78f`, `741b22b5`, `06cd15bb` | x87 logarithms, exponentials and trigonometry. Independent Decimal checks. Decoding classified all 2,048 D8–DF ModR/M combinations, including 188 reserved forms. CPUID advertises FPU. The activation gate passed 36 tests |
+| `31ad612d`, `87a48ccc` | File watches with waits, cancellation, APCs and IOCP passed 58 checks. [Native handle closure](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwclose) preserves last error across object families. Its 57 tests passed |
 
-The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
+The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. `class=SysListView32 expect-row 0 Ω.txt` checks guest row zero. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
 ## Machine and capability probes
 
@@ -251,8 +268,8 @@ A separate set of 131,071-round loops showed how much performance still depends 
 
 ## Current blockers and next steps
 
-1. Extend C++ runtime coverage to termination handlers and compressed `vcruntime140_1.dll!__CxxFrameHandler4` metadata. Verify independent cases for catch scopes within a catch and for cleanup during nested exceptional exits.
-2. Improve common module, thread, registry, locale and GUI behavior. The installed 7-Zip File Manager opening an owned ZIP reached a missing `SysListView32` control after 592,096 JIT instructions and three windows at `8b561b65`. File dialogs remain scripted without hooks or custom templates. The console is virtual and has no terminal presentation or VT interpreter.
+1. Verify nested handlers and object destruction within the same C++ function. A new Clang-generated FH3 case resumed at a bogus guest PC `0x100000000` on a normal inner catch return. Compressed `vcruntime140_1.dll!__CxxFrameHandler4` metadata remains open.
+2. Fill missing NT open operations, CRT and A/W message conversion paths. At `12827ae6` ripgrep still imported unsupported `ntdll.dll!NtOpenFile` and `NtCreateNamedPipeFile` on unexercised paths. File dialogs remain scripted without hooks or custom templates. The console is virtual and has no terminal presentation or VT interpreter.
 3. Exercise earlier macOS systems when available and expand quiet compute measurements to floating-point and vector-memory workloads. Only one physical Apple M1 has been exercised. Broader graphics, audio, COM, .NET, Electron, Chrome, games, installer families and general application compatibility remain open.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
