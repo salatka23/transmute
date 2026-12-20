@@ -93,6 +93,29 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         memory_.write(crt_data(wide ? "_wenviron" : "_environ"),env);
         return 0;
     }
+    if (name == "__dllonexit") {
+        // This vector belongs to a DLL's guest CRT. That CRT walks the
+        // callbacks on detach. They must never join the process exit list.
+        std::lock_guard lock(crt_mutex_);
+        const auto fn = c.arg(0), first = c.arg(1), last = c.arg(2);
+        if (!fn || !first || !last || first == last) return 0;
+        auto base = memory_.read<Va>(first);
+        const auto end = memory_.read<Va>(last);
+        if (end < base || (end-base)%sizeof(Va) || (!base && end)) return 0;
+        const auto used = end-base;
+        const auto size = base ? vm_.allocation_size(base) : 0;
+        constexpr Va limit = 65536 * sizeof(Va);
+        if (size == ~Va{} || used > size || used >= limit) return 0;
+        if (size-used < sizeof(Va)) {
+            const auto grown = vm_.resize(base,std::min(limit,used + 16 * sizeof(Va)));
+            if (!grown) return 0;
+            base = grown;
+        }
+        memory_.write(base+used,fn);
+        memory_.write(first,base);
+        memory_.write(last,base+used+sizeof(Va));
+        return fn;
+    }
     if (name == "_onexit" || name == "atexit") {
         std::lock_guard lock(crt_mutex_);
         on_exit_.push_back(c.arg(0));

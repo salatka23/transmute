@@ -7,3 +7,6 @@ EXPORTS
     memset
     _acmdln DATA
     _wcmdln DATA
+    __dllonexit
+    malloc
+    free
