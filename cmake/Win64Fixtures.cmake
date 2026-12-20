@@ -100,6 +100,11 @@ win64_fixture(late64 DLL ENTRY DllMain HEADERS "${api_header}")
 win64_fixture(modules LIBS "${kernel_lib}" "${guest_dir}/math64.lib" HEADERS "${api_header}")
 add_dependencies(win64_fixture_modules win64_fixture_late64)
 win64_integration(m2_modules modules)
+win64_import_library(delay_optional)
+win64_fixture(delay HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/late64.lib" "${guest_dir}/delay_optional.lib"
+    LINK_FLAGS /delayload:late64.dll /delayload:delay_optional.dll)
+win64_integration(m2_delay delay)
 win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)
 add_test(NAME win64_m2_nested

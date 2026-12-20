@@ -173,9 +173,11 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
             memory_.write(base + tls->index_rva,current.tls_index);
             setup_tls(t,current);
         }
+        // Leave delay IAT slots pointing to the image's own thunks. Its
+        // helper decides when to load a DLL and how to handle absence.
         current.image->bind(memory_,base,[&](std::string_view dll,std::string_view symbol,std::uint16_t ordinal) {
             return resolve(t,load(t,dll,true),symbol,ordinal,true);
-        },[&](std::string_view dll) { return load(t,dll,true); });
+        });
         notify(t,current,1);
         current.initialized = true;
         order_.push_back(base);

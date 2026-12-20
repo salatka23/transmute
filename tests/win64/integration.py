@@ -44,6 +44,7 @@ EXPECTED = {
     "seh": b"SEH filter/finally/handler=123 VEH=1 AV=write guard=once\n",
     "file_io": b"file bytes=200004 offset=123456 Unicode OK\n",
     "release_thread": b"worker released DLL, status and detach sequence OK\n",
+    "delay": b"guest delay load and missing optional DLL OK\n",
     "exit_table": b"DLL-owned exit table OK\n",
     "crt_cmdline": b"CRT command line data exports OK\n",
     "system_exports": b"system module exports and ordinals OK\n",
@@ -148,6 +149,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                     assert s["guest_jit_instructions"] == 4 and s["guest_jit_blocks"] == 2, s
             if image.stem == "modules" or engine == "interp":
                 assert s["guest_jit_instructions"] == s["guest_jit_blocks"] == 0, s
+            if image.stem == "delay":
+                assert s["dll_attaches"] == s["dll_detaches"] == 1, s
             if image.stem == "exit_table":
                 assert s["dll_attaches"] == s["dll_detaches"] == 2, s
             if image.stem == "modules":
