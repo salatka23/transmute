@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/graphics/metal.hpp"
+#include "win64/graphics/raster.hpp"
 #include "win64/graphics/dxbc.hpp"
 #include "win64/runtime/vm.hpp"
 
@@ -21,15 +22,15 @@ using Dword = std::uint32_t;
 using Name = std::string_view;
 constexpr Dword invalid = 0x80070057, no_interface = 0x80004002, bad_pointer = 0x80004003;
 constexpr Dword no_memory = 0x8007000e, unsupported = 0x887a0004, invalid_call = 0x887a0001;
-constexpr Dword render_target = 0x20, shader_resource = 8, constant_buffer = 4;
+constexpr Dword depth_target = 0x40, render_target = 0x20, shader_resource = 8, constant_buffer = 4;
 constexpr Dword dynamic = 2, staging = 3;
 constexpr Dword cpu_read = 0x20000, cpu_write = 0x10000;
-constexpr Dword rgba8 = 28, bgra8 = 87, view_texture2d = 4;
+constexpr Dword rgba8 = 28, d32_float = 40, bgra8 = 87, view_texture2d = 4, dsv_texture2d = 3;
 constexpr Va graphics_budget = 512ull << 20;
 
 enum Kind : unsigned {
     Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, SwapChain,
-    ShaderView, Sampler, BlendState, KindCount
+    ShaderView, Sampler, BlendState, DepthView, DepthState, RasterState, KindCount
 };
 struct Failure { Dword code; };
 
@@ -57,7 +58,10 @@ constexpr Guid interfaces[KindCount] = {
     {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}},
     {0xb0e06fe0,0x8192,0x4e1a,{0xb1,0xca,0x36,0xd7,0x41,0x47,0x10,0xb2}},
     {0xda6fea51,0x564c,0x4487,{0x98,0x10,0xf0,0xd0,0xf9,0xb4,0xe3,0xa5}},
-    {0x75b68faa,0x347d,0x4159,{0x8f,0x45,0xa0,0x64,0x0f,0x01,0xcd,0x9a}}
+    {0x75b68faa,0x347d,0x4159,{0x8f,0x45,0xa0,0x64,0x0f,0x01,0xcd,0x9a}},
+    {0x9fdac92a,0x1876,0x48c3,{0xaf,0xad,0x25,0xb9,0x4f,0x84,0xa9,0xb6}},
+    {0x03823efb,0x8d8f,0x4e1c,{0x9a,0xa2,0xf6,0x4b,0xb2,0xcb,0xfd,0xf1}},
+    {0x9bb4ab81,0xab1a,0x4d8f,{0xb5,0x06,0xfc,0x04,0x20,0x0b,0x6e,0xe7}}
 };
 
 struct Description {
@@ -159,7 +163,9 @@ struct Chain {
 struct DrawState {
     Va target{}, layout{}, vertices{}, vertex{}, pixel{}, indices{};
     Dword topology{}, stride{}, offset{}, index_format{}, index_offset{};
-    Va blend{};
+    Va blend{}, depth_view{}, depth{}, rasterizer{};
+    Dword stencil_ref{};
+    std::optional<raster::Rect> scissor;
     std::array<float, 4> blend_color{1,1,1,1};
     Dword sample_mask{UINT32_MAX};
     std::array<Va, 8> resources{}, samplers{}, vertex_constants{}, pixel_constants{};
@@ -185,6 +191,8 @@ struct Object {
     SamplerDesc sampler_desc{};
     metal::Sampling sampler;
     std::unique_ptr<BlendDesc> blend_desc;
+    std::unique_ptr<raster::Depth> depth_desc;
+    std::unique_ptr<raster::State> raster_desc;
 };
 
 // Vtables contain only guest service tokens. Unsupported entries keep their
@@ -193,19 +201,22 @@ struct Slot { unsigned index; Name name; };
 constexpr Slot common[] = {{0,"QueryInterface"},{1,"AddRef"},{2,"Release"}};
 constexpr Slot device[] = {
     {3,"CreateBuffer"}, {5,"CreateTexture2D"}, {7,"CreateShaderResourceView"}, {9,"CreateRenderTargetView"},
-    {11,"CreateInputLayout"}, {12,"CreateVertexShader"}, {15,"CreatePixelShader"},
-    {20,"CreateBlendState"}, {23,"CreateSamplerState"}, {37,"GetFeatureLevel"},
+    {10,"CreateDepthStencilView"}, {11,"CreateInputLayout"}, {12,"CreateVertexShader"}, {15,"CreatePixelShader"},
+    {20,"CreateBlendState"}, {21,"CreateDepthStencilState"}, {22,"CreateRasterizerState"},
+    {23,"CreateSamplerState"}, {37,"GetFeatureLevel"},
     {38,"GetCreationFlags"}, {39,"GetDeviceRemovedReason"}, {40,"GetImmediateContext"}
 };
 constexpr Slot context[] = {
     {3,"GetDevice"}, {7,"VSSetConstantBuffers"}, {8,"PSSetShaderResources"}, {9,"PSSetShader"}, {10,"PSSetSamplers"},
     {11,"VSSetShader"}, {12,"DrawIndexed"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
     {16,"PSSetConstantBuffers"}, {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"}, {24,"IASetPrimitiveTopology"},
-    {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {44,"RSSetViewports"},
-    {47,"CopyResource"}, {48,"UpdateSubresource"}, {50,"ClearRenderTargetView"},
+    {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {36,"OMSetDepthStencilState"},
+    {43,"RSSetState"}, {44,"RSSetViewports"}, {45,"RSSetScissorRects"},
+    {47,"CopyResource"}, {48,"UpdateSubresource"}, {50,"ClearRenderTargetView"}, {53,"ClearDepthStencilView"},
     {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {75,"PSGetSamplers"},
     {77,"PSGetConstantBuffers"}, {80,"IAGetIndexBuffer"},
-    {91,"OMGetBlendState"}, {110,"ClearState"},
+    {89,"OMGetRenderTargets"}, {91,"OMGetBlendState"}, {92,"OMGetDepthStencilState"},
+    {94,"RSGetState"}, {96,"RSGetScissorRects"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
 constexpr Slot swap_chain[] = {
@@ -215,6 +226,9 @@ constexpr Slot swap_chain[] = {
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
 constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
 constexpr Slot sampled_view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"ShaderViewDescription"}};
+constexpr Slot depth_view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"DepthViewDescription"}};
+constexpr Slot depth_state[] = {{3,"GetDevice"}, {7,"DepthDescription"}};
+constexpr Slot raster_state[] = {{3,"GetDevice"}, {7,"RasterDescription"}};
 constexpr Slot blend_state[] = {{3,"GetDevice"}, {7,"BlendDescription"}};
 constexpr Slot sampler[] = {{3,"GetDevice"}, {7,"SamplerDescription"}};
 constexpr Slot device_child[] = {{3,"GetDevice"}};
@@ -226,14 +240,17 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11Buffer",11,buffer}, {"ID3D11InputLayout",7,device_child},
     {"ID3D11VertexShader",7,device_child}, {"ID3D11PixelShader",7,device_child},
     {"IDXGISwapChain",18,swap_chain}, {"ID3D11ShaderResourceView",9,sampled_view},
-    {"ID3D11SamplerState",8,sampler}, {"ID3D11BlendState",8,blend_state}
+    {"ID3D11SamplerState",8,sampler}, {"ID3D11BlendState",8,blend_state},
+    {"ID3D11DepthStencilView",9,depth_view}, {"ID3D11DepthStencilState",8,depth_state},
+    {"ID3D11RasterizerState",8,raster_state}
 };
 
 bool accepts(Kind kind, const Guid& id) {
     if (kind == SwapChain)
         return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind];
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
-           ((kind == Texture || kind == Buffer) && id == resource) || ((kind == View || kind == ShaderView) && id == base_view);
+           ((kind == Texture || kind == Buffer) && id == resource) ||
+           ((kind == View || kind == ShaderView || kind == DepthView) && id == base_view);
 }
 
 Dword feature_level(Call& c) {
@@ -513,8 +530,10 @@ struct Graphics::Impl {
         if (!desc.width || !desc.height || desc.width > 16384 || desc.height > 16384 ||
             !desc.mips || !desc.layers || !desc.samples) return invalid;
         if (desc.mips != 1 || desc.layers != 1 || desc.samples != 1 || desc.quality || desc.misc ||
-            (desc.format != rgba8 && desc.format != bgra8)) return unsupported;
-        if (desc.usage == staging) {
+            (desc.format != rgba8 && desc.format != bgra8 && desc.format != d32_float)) return unsupported;
+        if (desc.format == d32_float) {
+            if (desc.bind != depth_target || desc.usage || desc.cpu || c.arg(2)) return unsupported;
+        } else if (desc.usage == staging) {
             if (desc.bind || !desc.cpu || desc.cpu & ~(cpu_read | cpu_write)) return invalid;
         } else {
             if (desc.usage > 1 || desc.cpu || (desc.bind & ~(render_target | shader_resource))) return unsupported;
@@ -522,7 +541,8 @@ struct Graphics::Impl {
         }
         if (!out) return 1; // S_FALSE, descriptor validation without creation
         if (allocated_bytes + desc.size() > graphics_budget) return no_memory;
-        auto format = desc.format == rgba8 ? metal::Format::Rgba8 : metal::Format::Bgra8;
+        auto format = desc.format == d32_float ? metal::Format::Depth32 :
+                      desc.format == rgba8 ? metal::Format::Rgba8 : metal::Format::Bgra8;
         auto image = queue->texture(desc.width, desc.height, format, desc.bind & render_target);
         if (auto initial = c.arg(2)) {
             const auto source = memory.read<Va>(initial);
@@ -553,6 +573,20 @@ struct Graphics::Impl {
         return 0;
     }
 
+    Va create_depth_view(Va device, Call& c) {
+        auto out = c.arg(3);
+        if (out) memory.write(out, Va{});
+        const auto& texture = get(c.arg(1), Texture, device);
+        if (!(texture.desc.bind & depth_target)) return invalid;
+        if (auto desc = c.arg(2)) {
+            const auto v = memory.read<std::array<Dword, 4>>(desc);
+            if ((v[0] && v[0] != d32_float) || v[1] != dsv_texture2d || v[2] || v[3]) return invalid;
+        }
+        if (!out) return 1;
+        memory.write(out, create(DepthView, device, c.arg(1)));
+        return 0;
+    }
+
     Va create_shader_view(Va device, Call& c) {
         auto out = c.arg(3);
         if (out) memory.write(out, Va{});
@@ -568,6 +602,50 @@ struct Graphics::Impl {
         return 0;
     }
 
+    // Identical immutable state objects on a device have COM identity.
+    template<class T>
+    Va cache_state(Va device, Va out, Kind kind, const T& desc, std::unique_ptr<T> Object::*field) {
+        if (!out) return 1;
+        for (auto& [id, obj] : objects) {
+            if (obj.kind == kind && obj.device == device && *(obj.*field) == desc) {
+                memory.write(out, id);
+                ++obj.references;
+                return 0;
+            }
+        }
+        auto state = std::make_unique<T>(desc);
+        auto id = create(kind, device);
+        get(id).*field = std::move(state);
+        memory.write(out, id);
+        return 0;
+    }
+
+    Va create_depth_state(Va device, Call& c) {
+        auto out = c.arg(2);
+        if (out) memory.write(out, Va{});
+        if (!c.arg(1)) return invalid;
+        auto desc = memory.read<raster::Depth>(c.arg(1));
+        if (desc.stencil) return unsupported;
+        if (desc.write > 1 || !desc.compare || desc.compare > 8) return invalid;
+        desc.enabled = desc.enabled != 0;
+        desc.pad = {};
+        return cache_state(device, out, DepthState, desc, &Object::depth_desc);
+    }
+
+    Va create_raster_state(Va device, Call& c) {
+        auto out = c.arg(2);
+        if (out) memory.write(out, Va{});
+        if (!c.arg(1)) return invalid;
+        auto desc = memory.read<raster::State>(c.arg(1));
+        if (desc.cull < 1 || desc.cull > 3) return invalid;
+        if (desc.fill != 3 || desc.bias || desc.clamp != 0 || desc.slope != 0 || desc.multisample || desc.antialias)
+            return unsupported;
+        desc.counter_clockwise = desc.counter_clockwise != 0;
+        desc.depth_clip = desc.depth_clip != 0;
+        desc.scissor = desc.scissor != 0;
+        return cache_state(device, out, RasterState, desc, &Object::raster_desc);
+    }
+
     Va create_blend(Va device, Call& c) {
         auto out = c.arg(2);
         if (out) memory.write(out, Va{});
@@ -581,19 +659,7 @@ struct Graphics::Impl {
         target.pad = {};
         target.enabled = target.enabled != 0;
         blending(target);
-        if (!out) return 1;
-        for (auto& [id, obj] : objects) {
-            if (obj.kind == BlendState && obj.device == device && *obj.blend_desc == desc) {
-                memory.write(out, id);
-                ++obj.references;
-                return 0;
-            }
-        }
-        auto state = std::make_unique<BlendDesc>(desc);
-        auto id = create(BlendState, device);
-        get(id).blend_desc = std::move(state);
-        memory.write(out, id);
-        return 0;
+        return cache_state(device, out, BlendState, desc, &Object::blend_desc);
     }
 
     Va create_sampler(Va device, Call& c) {
@@ -691,7 +757,7 @@ struct Graphics::Impl {
 
     Va update_subresource(Object& ctx, Call& c) {
         auto& dst = get(c.arg(1), KindCount, ctx.device);
-        if (Dword(c.arg(2)) || dst.mapping.address ||
+        if (Dword(c.arg(2)) || dst.mapping.address || dst.desc.format == d32_float ||
             !((dst.kind == Buffer && !dst.buffer_desc.usage) || (dst.kind == Texture && !dst.desc.usage)))
             throw std::runtime_error("D3D11 UpdateSubresource requires an unmapped default resource");
         const bool buffer = dst.kind == Buffer;
@@ -814,7 +880,8 @@ struct Graphics::Impl {
 
     void clear_state(Object& ctx) {
         auto state = std::exchange(ctx.bindings, DrawState{});
-        for (auto object : {state.target, state.layout, state.vertices, state.indices, state.vertex, state.pixel, state.blend})
+        for (auto object : {state.target, state.layout, state.vertices, state.indices, state.vertex, state.pixel,
+                            state.blend, state.depth_view, state.depth, state.rasterizer})
             if (object) release(object);
         for (auto id : state.resources) if (id) release(id);
         for (auto id : state.samplers) if (id) release(id);
@@ -874,6 +941,18 @@ struct Graphics::Impl {
                 throw std::runtime_error("D3D11.Draw unmatched shader varying");
         }
         metal::DrawResources resources;
+        if (state.rasterizer) {
+            const auto& desc = *get(state.rasterizer, RasterState, ctx.device).raster_desc;
+            resources.raster = raster::translate(desc, state.scissor, target.desc.width, target.desc.height);
+        }
+        if (state.depth_view) {
+            resources.depth = get(get(state.depth_view, DepthView, ctx.device).resource).texture;
+            if (state.depth) {
+                const auto& desc = *get(state.depth, DepthState, ctx.device).depth_desc;
+                resources.comparison = desc.enabled ? raster::comparison(desc.compare) : metal::Compare::Always;
+                resources.depth_write = desc.enabled && desc.write;
+            }
+        }
         if (vb.mapping.address) throw std::runtime_error("D3D11 mapped vertex buffer");
         auto bind_constants = [&](const dxbc::Program& program, const auto& slots, auto& buffers) {
             for (unsigned i = 0; i < slots.size(); ++i) {
@@ -923,6 +1002,35 @@ struct Graphics::Impl {
         ++stats.metal_draws;
     }
 
+    void output_reference(Va out, Va id) {
+        if (!out) return;
+        memory.write(out, id);
+        if (id) ++get(id).references;
+    }
+
+    void set_targets(Object& ctx, Call& c) {
+        auto& state = ctx.bindings;
+        const auto count = Dword(c.arg(1));
+        if (count > 1) throw std::runtime_error("D3D11 multiple color targets unsupported");
+        const auto color = count ? memory.read<Va>(c.arg(2)) : 0;
+        const auto depth = c.arg(3);
+        // Validate the pair before changing either reference.
+        const auto output = color ? get(color, View, ctx.device).resource : 0;
+        const auto z = depth ? get(depth, DepthView, ctx.device).resource : 0;
+        if (output && z) {
+            const auto& a = get(output).desc;
+            const auto& b = get(z).desc;
+            if (a.width != b.width || a.height != b.height)
+                throw std::runtime_error("D3D11 color and depth target sizes differ");
+        }
+        set(state.target, color, View, ctx.device);
+        set(state.depth_view, depth, DepthView, ctx.device);
+        if (output) {
+            for (auto& input : state.resources)
+                if (input && get(input).resource == output) set(input, 0, ShaderView, ctx.device);
+        }
+    }
+
     Va pipeline(Name op, Object& ctx, Call& c) {
         auto& state = ctx.bindings;
         if (op == "Draw") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)));
@@ -963,6 +1071,27 @@ struct Graphics::Impl {
             if (Dword(c.arg(3))) throw std::runtime_error("D3D11 shader class instances unsupported");
             if (op == "VSSetShader") set(state.vertex, c.arg(1), VertexShader, ctx.device);
             else set(state.pixel, c.arg(1), PixelShader, ctx.device);
+        } else if (op == "RSSetState") {
+            set(state.rasterizer, c.arg(1), RasterState, ctx.device);
+        } else if (op == "RSGetState") {
+            output_reference(c.arg(1), state.rasterizer);
+        } else if (op == "RSSetScissorRects") {
+            const auto count = Dword(c.arg(1));
+            if (count > 1) throw std::runtime_error("D3D11 multiple scissors unsupported");
+            if (!count) state.scissor.reset();
+            else {
+                const auto box = memory.read<raster::Rect>(c.arg(2));
+                if (box.left > box.right || box.top > box.bottom)
+                    throw std::runtime_error("D3D11 inverted scissor rectangle");
+                state.scissor = box;
+            }
+        } else if (op == "RSGetScissorRects") {
+            Dword count = state.scissor.has_value();
+            if (c.arg(2)) {
+                count = std::min(count, memory.read<Dword>(c.arg(1)));
+                if (count) memory.write(c.arg(2), *state.scissor);
+            }
+            memory.write(c.arg(1), count);
         } else if (op == "RSSetViewports") {
             if (Dword(c.arg(1)) > 1) throw std::runtime_error("D3D11 multiple viewports unsupported");
             state.viewport = Dword(c.arg(1)) ? memory.read<metal::Viewport>(c.arg(2)) : metal::Viewport{};
@@ -976,25 +1105,40 @@ struct Graphics::Impl {
         } else if (op == "OMGetBlendState") {
             if (c.arg(2)) memory.write(c.arg(2), state.blend_color);
             if (c.arg(3)) memory.write(c.arg(3), state.sample_mask);
-            if (c.arg(1)) {
-                memory.write(c.arg(1), state.blend);
-                if (state.blend) ++get(state.blend).references;
-            }
+            output_reference(c.arg(1), state.blend);
+        } else if (op == "OMSetDepthStencilState") {
+            set(state.depth, c.arg(1), DepthState, ctx.device);
+            state.stencil_ref = Dword(c.arg(2));
+        } else if (op == "OMGetDepthStencilState") {
+            if (c.arg(2)) memory.write(c.arg(2), state.stencil_ref);
+            output_reference(c.arg(1), state.depth);
         } else if (op == "OMSetRenderTargets") {
-            if (Dword(c.arg(1)) > 1 || c.arg(3))
-                throw std::runtime_error("D3D11 requires a single color target without depth");
-            set(state.target, Dword(c.arg(1)) ? memory.read<Va>(c.arg(2)) : 0, View, ctx.device);
-            if (state.target) {
-                const auto output = get(state.target).resource;
-                for (auto& input : state.resources)
-                    if (input && get(input).resource == output) set(input, 0, ShaderView, ctx.device);
+            set_targets(ctx, c);
+        } else if (op == "OMGetRenderTargets") {
+            const auto count = Dword(c.arg(1));
+            if (count > 8) throw std::runtime_error("D3D11 invalid render target count");
+            if (count && c.arg(2)) {
+                std::array<Va,8> targets{state.target};
+                memory.write(c.arg(2), targets.data(), count*sizeof(Va));
+                if (state.target) ++get(state.target).references;
             }
+            output_reference(c.arg(3), state.depth_view);
         } else return invalid;
         return 0;
     }
 
     Va commands(Name op, Object& ctx, Call& c) {
         if (op == "Flush" || op == "GetType" || op == "GetContextFlags") return 0;
+        if (op == "ClearDepthStencilView") {
+            auto& view = get(c.arg(1), DepthView, ctx.device);
+            auto& target = get(view.resource, Texture, ctx.device);
+            if (Dword(c.arg(2)) != 1) throw std::runtime_error("D3D11 D32_FLOAT only supports clearing depth");
+            const auto z = c.fp<float>(3);
+            if (std::isnan(z)) throw std::runtime_error("D3D11 NaN depth clear");
+            stats.metal_ns += queue->clear_depth(target.texture, std::clamp(z, 0.f, 1.f));
+            ++stats.metal_commands;
+            return 0;
+        }
         if (op == "ClearRenderTargetView") {
             auto& view = get(c.arg(1), View, ctx.device);
             auto& target = get(view.resource, Texture, ctx.device);
@@ -1056,6 +1200,9 @@ struct Graphics::Impl {
             if (op == "CreateVertexShader" || op == "CreatePixelShader")
                 return create_shader(self, c, op == "CreateVertexShader");
             if (op == "CreateRenderTargetView") return create_view(self, c);
+            if (op == "CreateDepthStencilView") return create_depth_view(self, c);
+            if (op == "CreateDepthStencilState") return create_depth_state(self, c);
+            if (op == "CreateRasterizerState") return create_raster_state(self, c);
             if (op == "CreateShaderResourceView") return create_shader_view(self, c);
             if (op == "CreateSamplerState") return create_sampler(self, c);
             if (op == "CreateBlendState") return create_blend(self, c);
@@ -1070,6 +1217,10 @@ struct Graphics::Impl {
         else if (o.kind == Buffer && op == "BufferDescription") memory.write(c.arg(1), o.buffer_desc);
         else if (o.kind == Buffer && op == "ResourceType") memory.write(c.arg(1), 1u);
         else if (o.kind == Texture && op == "ResourceType") memory.write(c.arg(1), 3u);
+        else if (o.kind == DepthView && op == "DepthViewDescription")
+            memory.write(c.arg(1), std::array<Dword,6>{d32_float, dsv_texture2d, 0, 0, 0, 0});
+        else if (o.kind == DepthState && op == "DepthDescription") memory.write(c.arg(1), *o.depth_desc);
+        else if (o.kind == RasterState && op == "RasterDescription") memory.write(c.arg(1), *o.raster_desc);
         else if (o.kind == BlendState && op == "BlendDescription") memory.write(c.arg(1), *o.blend_desc);
         else if (o.kind == Sampler && op == "SamplerDescription") memory.write(c.arg(1), o.sampler_desc);
         else if (o.kind == ShaderView && op == "ShaderViewDescription") {

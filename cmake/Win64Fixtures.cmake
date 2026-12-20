@@ -340,9 +340,9 @@ win64_integration(associations associations)
 
 set(graphics_tests "${PROJECT_SOURCE_DIR}/tests/win64/graphics")
 win64_import_library(d3d11 "${graphics_tests}")
-foreach(program d3d11 triangle swapchain texture composite dynamic)
+foreach(program d3d11 triangle swapchain texture composite dynamic depth)
     set(graphics_headers "${api_header}")
-    if(program MATCHES "^(texture|composite|dynamic)$")
+    if(program MATCHES "^(texture|composite|dynamic|depth)$")
         list(APPEND graphics_headers "${graphics_tests}/quad.h")
     endif()
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"

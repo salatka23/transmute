@@ -10,7 +10,14 @@
 
 namespace transmute::win64::metal {
 
-enum class Format { Rgba8, Bgra8 };
+enum class Format { Rgba8, Bgra8, Depth32 };
+enum class Compare { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
+enum class Cull { None, Front, Back };
+struct Raster {
+    Cull cull{Cull::Back};
+    bool counter_clockwise{}, depth_clip{true}, scissor{};
+    unsigned x{}, y{}, width{}, height{};
+};
 class Texture;
 using Image = std::shared_ptr<Texture>;
 class Function;
@@ -34,6 +41,10 @@ struct Blend {
 };
 struct DrawResources {
     Blend blend;
+    Raster raster;
+    Image depth;
+    Compare comparison{Compare::Less};
+    bool depth_write{true};
     std::array<float, 4> blend_color{1,1,1,1};
     std::array<Image, 8> textures{};
     std::array<Sampling, 8> samplers{};
@@ -57,6 +68,7 @@ public:
     std::string device_name() const;
     Image texture(unsigned width, unsigned height, Format format, bool render_target);
     std::uint64_t clear(const Image& image, const std::array<float, 4>& rgba);
+    std::uint64_t clear_depth(const Image& image, float value);
     std::uint64_t copy(const Image& dst, const Image& src);
     void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch);
     Shader compile(std::string_view msl, bool vertex);

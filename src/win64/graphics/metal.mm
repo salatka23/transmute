@@ -38,6 +38,20 @@ struct Queue::Impl {
 
 namespace {
 
+MTLCompareFunction comparison(Compare op) {
+    switch (op) {
+    case Compare::Never: return MTLCompareFunctionNever;
+    case Compare::Less: return MTLCompareFunctionLess;
+    case Compare::Equal: return MTLCompareFunctionEqual;
+    case Compare::LessEqual: return MTLCompareFunctionLessEqual;
+    case Compare::Greater: return MTLCompareFunctionGreater;
+    case Compare::NotEqual: return MTLCompareFunctionNotEqual;
+    case Compare::GreaterEqual: return MTLCompareFunctionGreaterEqual;
+    case Compare::Always: return MTLCompareFunctionAlways;
+    }
+    throw std::invalid_argument("invalid Metal depth comparison");
+}
+
 MTLBlendFactor factor(Factor f, bool alpha) {
     switch (f) {
     case Factor::Zero: return MTLBlendFactorZero;
@@ -126,14 +140,20 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
     if (!width || !height || width > 16384 || height > 16384)
         throw std::invalid_argument("invalid Metal texture size");
     @autoreleasepool {
-        auto encoding = format == Format::Rgba8 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+        auto encoding = format == Format::Depth32 ? MTLPixelFormatDepth32Float :
+                        format == Format::Rgba8 ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:encoding
                                                                      width:width height:height mipmapped:NO];
-        // Shared storage supports host upload and readback after explicit
-        // command completion. Rendering and copies still happen on the GPU.
-        desc.storageMode = MTLStorageModeShared;
-        desc.usage = render_target ? MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead
-                                   : MTLTextureUsageShaderRead;
+        // Only color textures support CPU transfer. Depth data stays on
+        // the GPU across command boundaries, including separate clears.
+        if (format == Format::Depth32) {
+            desc.storageMode = MTLStorageModePrivate;
+            desc.usage = MTLTextureUsageRenderTarget;
+        } else {
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = render_target ? MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead
+                                       : MTLTextureUsageShaderRead;
+        }
         auto image = std::make_shared<Texture>();
         image->object = [impl_->device newTextureWithDescriptor:desc];
         if (!image->object) throw std::bad_alloc();
@@ -154,6 +174,23 @@ std::uint64_t Queue::clear(const Image& image, const std::array<float, 4>& rgba)
         auto commands = [impl_->commands commandBuffer];
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal render encoder unavailable");
+        [encoder endEncoding];
+        return complete(commands);
+    }
+}
+
+std::uint64_t Queue::clear_depth(const Image& image, float value) {
+    if (!image || image->object.pixelFormat != MTLPixelFormatDepth32Float || !(value >= 0 && value <= 1))
+        throw std::invalid_argument("invalid Metal depth clear");
+    @autoreleasepool {
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture = image->object;
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        pass.depthAttachment.clearDepth = value;
+        auto commands = [impl_->commands commandBuffer];
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) throw std::runtime_error("Metal depth encoder unavailable");
         [encoder endEncoding];
         return complete(commands);
     }
@@ -289,7 +326,29 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         desc.vertexFunction = vertex->object;
         desc.fragmentFunction = pixel->object;
         desc.colorAttachments[0].pixelFormat = image->object.pixelFormat;
-        apply(desc.colorAttachments[0], resources.blend);
+        const auto& raster = resources.raster;
+        const bool empty = raster.scissor && (!raster.width || !raster.height);
+        if (raster.scissor && !empty &&
+            (raster.x > image->object.width || raster.width > image->object.width - raster.x ||
+             raster.y > image->object.height || raster.height > image->object.height - raster.y))
+            throw std::invalid_argument("invalid Metal scissor rectangle");
+        // Metal requires a nonempty scissor. The supported shaders have no
+        // other side effects, so mask all writes for an empty intersection.
+        auto blend_state = resources.blend;
+        if (empty) blend_state.write_mask = 0;
+        apply(desc.colorAttachments[0], blend_state);
+        id<MTLDepthStencilState> depth_state = nil;
+        if (const auto& depth = resources.depth) {
+            if (depth->object.pixelFormat != MTLPixelFormatDepth32Float ||
+                depth->object.width != image->object.width || depth->object.height != image->object.height)
+                throw std::invalid_argument("invalid Metal depth attachment");
+            desc.depthAttachmentPixelFormat = depth->object.pixelFormat;
+            auto* state = [[MTLDepthStencilDescriptor alloc] init];
+            state.depthCompareFunction = comparison(resources.comparison);
+            state.depthWriteEnabled = !empty && resources.depth_write;
+            depth_state = [impl_->device newDepthStencilStateWithDescriptor:state];
+            if (!depth_state) throw std::runtime_error("Metal depth state unavailable");
+        }
         NSError* error = nil;
         auto pipeline = [impl_->device newRenderPipelineStateWithDescriptor:desc error:&error];
         if (!pipeline) {
@@ -301,6 +360,11 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         color.texture = image->object;
         color.loadAction = MTLLoadActionLoad;
         color.storeAction = MTLStoreActionStore;
+        if (resources.depth) {
+            pass.depthAttachment.texture = resources.depth->object;
+            pass.depthAttachment.loadAction = MTLLoadActionLoad;
+            pass.depthAttachment.storeAction = MTLStoreActionStore;
+        }
         auto commands = [impl_->commands commandBuffer];
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal draw encoder unavailable");
@@ -310,8 +374,13 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         [encoder setVertexBuffer:buffer->object offset:offset atIndex:0];
         [encoder setViewport:MTLViewport{viewport.left, viewport.top, viewport.width, viewport.height,
                                          viewport.near_z, viewport.far_z}];
-        [encoder setFrontFacingWinding:MTLWindingClockwise];
-        [encoder setCullMode:MTLCullModeBack];
+        if (depth_state) [encoder setDepthStencilState:depth_state];
+        [encoder setFrontFacingWinding:raster.counter_clockwise ? MTLWindingCounterClockwise : MTLWindingClockwise];
+        [encoder setCullMode:raster.cull == Cull::None ? MTLCullModeNone :
+                             raster.cull == Cull::Front ? MTLCullModeFront : MTLCullModeBack];
+        [encoder setDepthClipMode:raster.depth_clip ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
+        if (raster.scissor && !empty)
+            [encoder setScissorRect:MTLScissorRect{raster.x, raster.y, raster.width, raster.height}];
         for (unsigned i = 0; i < resources.textures.size(); ++i) {
             if (const auto& constants = resources.vertex_constants[i])
                 [encoder setVertexBuffer:constants->object offset:0 atIndex:i+1];
