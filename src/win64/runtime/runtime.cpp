@@ -114,7 +114,7 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     t.cpu.gs_base = teb;
     // Keep virtual CPU identity stable across host scheduling and callbacks.
     // The guest topology exposes one group with eight logical processors.
-    t.cpu.tsc_aux = (slot-1)&7;
+    t.cpu.tsc_aux = threads_.virtual_processor((slot-1)&7);
     t.cpu.gpr[Rsp] = stack+size;
     t.cpu.rflags = 0x202;
     memory_.write(teb+8,stack+size);
@@ -290,6 +290,8 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
     if (name == "GetCurrentProcess") return ~Va{0};
     if (name == "GetCurrentThread") return ~Va{1};
     if (name == "GetCurrentProcessId") return ProcessApi::current_id();
+    if (name == "GetCurrentProcessorNumber" || name == "GetCurrentProcessorNumberEx")
+        t.cpu.tsc_aux = threads_.virtual_processor(t.cpu.tsc_aux);
     if (name == "GetCurrentProcessorNumber") return t.cpu.tsc_aux;
     if (name == "GetCurrentProcessorNumberEx") {
         // PROCESSOR_NUMBER has a 16-bit group, 8-bit number and reserved byte.
@@ -455,7 +457,11 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Text::supports(name)) result = Text::dispatch(name,call);
     if (!result && Platform::supports(name)) result = platform_.dispatch(name,call,t.cpu.gs_base);
     if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,call);
-    if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,call);
+    if (!result && ThreadApi::supports(name)) {
+        result = threads_.dispatch(name,call);
+        if (name.starts_with("SetThread") || name.starts_with("WaitFor"))
+            t.cpu.tsc_aux = threads_.virtual_processor(t.cpu.tsc_aux);
+    }
     if (!result && Registry::supports(name)) result = registry_.dispatch(name,call,t.cpu.gs_base);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);

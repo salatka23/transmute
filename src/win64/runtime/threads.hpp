@@ -10,6 +10,7 @@
 namespace transmute::win64 {
 
 class Call;
+class VirtualMemory;
 struct GuestThread;
 
 // Process-local synchronization namespace. Each live guest worker has a
@@ -17,7 +18,8 @@ struct GuestThread;
 class ThreadApi {
 public:
     using RunThread = std::function<unsigned(unsigned id, Va entry, std::span<const Va> arguments)>;
-    explicit ThreadApi(RunThread run);
+    explicit ThreadApi(RunThread run, VirtualMemory* vm = nullptr);
+    unsigned virtual_processor(unsigned current);
     ~ThreadApi();
     ThreadApi(const ThreadApi&) = delete;
     ThreadApi& operator=(const ThreadApi&) = delete;

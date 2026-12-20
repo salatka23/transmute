@@ -12,6 +12,7 @@ API D GetCurrentProcessId(void);
 API D GetCurrentThreadId(void);
 API H GetCurrentThread(void);
 API D GetThreadId(H);
+API D GetProcessIdOfThread(H);
 API H CreateThread(H,U,D (*)(H),H,D,D*);
 API int GetExitCodeThread(H,D*);
 API H GetCurrentProcess(void);
@@ -47,6 +48,8 @@ static D spawn(W *command, D *id, D *tid) {
     CHECK(CreateProcessW(0,command,0,0,1,0,0,0,startup,&p));
     CHECK(p.pid && p.pid != GetCurrentProcessId() && GetProcessId(p.process) == p.pid);
     CHECK(p.tid && p.tid!=GetCurrentThreadId() && GetThreadId(p.thread)==p.tid);
+    CHECK(GetProcessIdOfThread(p.thread)==p.pid);
+    CHECK(!GetProcessIdOfThread(p.process) && GetLastError()==6);
     *tid=p.tid;
     H q = OpenProcess(0x1000,0,p.pid);
     CHECK(q && q!=p.process && GetProcessId(q)==p.pid);

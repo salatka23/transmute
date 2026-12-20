@@ -184,7 +184,7 @@ private:
     // Destroy the worker pool before the resources accessible by its callbacks.
     ThreadApi threads_{[this](unsigned id, Va entry, std::span<const Va> arguments) {
         return worker(id,entry,arguments);
-    }};
+    },&vm_};
 
     unsigned worker(unsigned id, Va entry, std::span<const Va> arguments);
     void destroy_fls(GuestThread& thread);

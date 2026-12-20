@@ -21,6 +21,7 @@ EXPORTS
     WaitForSingleObject
     CloseHandle
     GetThreadId
+    GetProcessIdOfThread
     GetCurrentThreadId
     GetCurrentThread
     CreateThread

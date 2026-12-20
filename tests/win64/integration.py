@@ -79,6 +79,7 @@ EXPECTED = {
     "crt_collections": b"CRT spans, nested search, sort and per-thread sequences OK\n",
     "type_names": b"scoped CRT type name cache cleanup OK\n",
     "descriptor": b"guest security descriptor fields OK\n",
+    "thread_handles": b"Thread handles, names and virtual processor preferences OK\n",
     "thread_times": b"thread CPU times and guest priorities OK\n",
     "desktop_services": b"GLU projection, serial team and offline devices OK\n",
     "crt_env": b"guest FILE and environment OK\r\nbinary LF\n",

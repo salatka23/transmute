@@ -1,4 +1,5 @@
 #include "win64/runtime/threads.hpp"
+#include "win64/runtime/vm.hpp"
 #include "win64/runtime/thread_pool.hpp"
 #include "win64/runtime/deadline.hpp"
 
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -57,6 +59,8 @@ struct Object {
     Word id{}, exit_code{still_active};
     std::optional<host::ThreadClock> clock;
     int priority{};
+    Word ideal{64};
+    std::u16string description;
     bool suspended{}, completed{};
     Va entry{}, affinity{0xff};
     std::vector<Va> arguments;
@@ -146,13 +150,14 @@ bool owns(Va handle) {
 // failed wait-all never consumes a semaphore token, a mutex or an auto event.
 // The monitor is never held while executing a guest callback or joining.
 struct ThreadApi::Impl {
-    explicit Impl(RunThread run) : run(std::move(run)) {
+    Impl(RunThread run, VirtualMemory* vm) : run(std::move(run)), vm(vm) {
         main->id = 1;
         main->clock->start();
         live.emplace(main->id,main);
     }
 
     RunThread run;
+    VirtualMemory* vm;
     std::function<WaitSource(Va)> external_wait;
     std::mutex mutex;
     std::condition_variable changed;
@@ -437,6 +442,89 @@ struct ThreadApi::Impl {
             throw Failure{8};
         }
         task->suspended = false;
+    }
+
+    Va open_thread(Call& call) {
+        const auto task = live.find(Word(call.arg(2)));
+        if (task == live.end()) throw Failure{invalid_parameter};
+        // Only live threads of this guest process can be opened by ID.
+        // Query and set access include their corresponding limited rights.
+        const auto requested = Word(call.arg(0));
+        Word rights = requested & 0x1fffffu;
+        if (requested & 0x12000000u) rights = 0x1fffffu; // GENERIC_ALL or MAXIMUM_ALLOWED
+        if (requested & 0x80000000u) rights |= 0x20048u;
+        if (requested & 0x40000000u) rights |= 0x203b2u;
+        if (requested & 0x20000000u) rights |= 0x120000u;
+        if (requested & ~0xf21fffffu) throw Failure{5};
+        if (rights & 0x40) rights |= 0x800;
+        if (rights & 0x20) rights |= 0x400;
+        return insert(task->second,rights,call.arg(1) ? inherit : 0);
+    }
+
+    Va thread_description(Call& call, bool set) {
+        // Unlike the older BOOL APIs these functions return HRESULT. The
+        // caller owns a separate LocalFree-compatible copy on each query.
+        try {
+            auto task = get(call.arg(0),Kind::Thread,set ? 0x420 : 0x840);
+            const auto arg = call.arg(1);
+            if (!arg) return 0x80004003u;
+            if (set) {
+                task->description = call.wide(arg);
+            } else {
+                if (!vm) return 0x80004001u;
+                call.memory.check_write(arg,sizeof(Va));
+                const auto bytes = (task->description.size()+1)*sizeof(char16_t);
+                const auto copy = vm->allocate(bytes);
+                if (!copy) return 0x8007000eu;
+                try {
+                    call.memory.write(copy,task->description.c_str(),bytes);
+                    call.memory.write(arg,copy);
+                } catch (...) {
+                    vm->release(copy);
+                    throw;
+                }
+            }
+            return 0;
+        } catch (Failure e) { return 0x80070000u | e.error; }
+        catch (const MemoryFault&) { return 0x80004003u; }
+        catch (const std::bad_alloc&) { return 0x8007000eu; }
+        catch (const std::runtime_error&) { return 0x80070057u; }
+    }
+
+    Va processor_info(string_view name, Call& call) {
+        const bool query = name.starts_with("Get");
+        const auto task = get(call.arg(0),Kind::Thread,query ? 0x840 : 0x20);
+        const auto arg = call.arg(1);
+        const auto old = task->ideal == 64 ? 0u : task->ideal;
+        if (name == "SetThreadIdealProcessor") {
+            if (Word(arg) == 64) return old; // MAXIMUM_PROCESSORS means query
+            if (Word(arg) >= 8) throw Failure{invalid_parameter};
+            task->ideal = Word(arg);
+            return old;
+        }
+        // PROCESSOR_NUMBER and GROUP_AFFINITY use a single virtual group.
+        // Write the previous value before committing so a bad output cannot
+        // change scheduling state. Requested and previous buffers may alias.
+        if (name.ends_with("IdealProcessorEx")) {
+            if (query) call.memory.write<Word>(arg,old<<16);
+            else {
+                const auto value = call.memory.read<Word>(arg);
+                if (value & ~0x70000u) throw Failure{invalid_parameter};
+                if (call.arg(2)) call.memory.write<Word>(call.arg(2),old<<16);
+                task->ideal = value>>16;
+            }
+        } else {
+            using Affinity = std::array<Va,2>;
+            const Affinity previous{task->affinity,0};
+            if (query) call.memory.write(arg,previous);
+            else {
+                const auto group = call.memory.read<Affinity>(arg);
+                if (!group[0] || group[0] > 0xff || group[1]) throw Failure{invalid_parameter};
+                if (call.arg(2)) call.memory.write(call.arg(2),previous);
+                task->affinity = group[0];
+            }
+        }
+        return 1;
     }
 
     Va create_thread(Call& call) {
@@ -773,7 +861,16 @@ struct ThreadApi::Impl {
             launch(object);
             return 1;
         }
+        if (name == "OpenThread") return open_thread(call);
         if (name == "GetThreadId") return get(call.arg(0), Kind::Thread, 0x840)->id;
+        if (name == "GetProcessIdOfThread") {
+            get(call.arg(0), Kind::Thread, 0x840);
+            return call.process_id();
+        }
+        if (name == "GetThreadDescription" || name == "SetThreadDescription")
+            return thread_description(call, name.starts_with("Set"));
+        if (name == "SetThreadIdealProcessor" || name.ends_with("ThreadIdealProcessorEx") ||
+            name.ends_with("ThreadGroupAffinity")) return processor_info(name,call);
         if (name == "GetThreadTimes") {
             const auto time=get(call.arg(0),Kind::Thread,0x840)->clock->sample();
             for (unsigned i=1;i<=4;++i) if (!call.arg(i)) throw Failure{998};
@@ -876,7 +973,15 @@ struct ThreadApi::Impl {
     }
 };
 
-ThreadApi::ThreadApi(RunThread run) : impl_(std::make_shared<Impl>(std::move(run))) {}
+ThreadApi::ThreadApi(RunThread run, VirtualMemory* vm) : impl_(std::make_shared<Impl>(std::move(run),vm)) {}
+
+unsigned ThreadApi::virtual_processor(unsigned current) {
+    Lock lock(impl_->mutex);
+    const auto task = impl_->self();
+    if (task->ideal < 8 && (task->affinity & (Va{1} << task->ideal))) return task->ideal;
+    if (current < 8 && (task->affinity & (Va{1} << current))) return current;
+    return std::countr_zero(task->affinity);
+}
 
 ThreadApi::~ThreadApi() {
     request_stop();
@@ -1019,6 +1124,9 @@ bool ThreadApi::supports(string_view name) {
     static constexpr string_view names[] = {
         "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
         "CreateThread", "_beginthreadex", "ResumeThread", "GetThreadId", "GetExitCodeThread",
+        "OpenThread", "GetProcessIdOfThread", "GetThreadDescription", "SetThreadDescription",
+        "GetThreadGroupAffinity", "SetThreadGroupAffinity", "GetThreadIdealProcessorEx",
+        "SetThreadIdealProcessor", "SetThreadIdealProcessorEx",
         "GetThreadTimes", "GetThreadPriority", "SetThreadPriority",
         "SetThreadAffinityMask", "QueueUserAPC", "CloseHandle", "Sleep", "SleepEx", "SwitchToThread",
         "CreateWaitableTimerA", "CreateWaitableTimerW", "CreateWaitableTimerExA", "CreateWaitableTimerExW",
@@ -1064,7 +1172,8 @@ std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
         call.error(998);
     }
     if (name == "GetThreadPriority") return 0x7fffffffu;
-    if (name.starts_with("WaitFor") || name == "SignalObjectAndWait" || name == "ResumeThread")
+    if (name.starts_with("WaitFor") || name == "SignalObjectAndWait" || name == "ResumeThread" ||
+        name == "SetThreadIdealProcessor")
         return wait_failed;
     return 0;
 }

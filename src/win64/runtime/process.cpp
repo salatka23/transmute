@@ -68,7 +68,7 @@ constexpr std::string_view names[]{
     "CreateJobObjectA","CreateJobObjectW","SetInformationJobObject","QueryInformationJobObject",
     "AssignProcessToJobObject","IsProcessInJob","TerminateJobObject","TerminateProcess",
     "DuplicateHandle", "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
-    "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId",
+    "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId", "GetProcessIdOfThread",
     "GetStartupInfoW", "GetStartupInfoA", "WaitForSingleObject", "WaitForSingleObjectEx",
     "CloseHandle", "ReadFile", "WriteFile", "GetFileType",
     "GetNamedPipeInfo", "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
@@ -792,10 +792,10 @@ struct ProcessApi::Impl {
             return child->wait(Dword(call.arg(1)),stop,primary) ? 0u : wait_timeout;
         }
         if (!(object.access & (object.thread ? 0x840 : 0x1400))) throw FileError(5,"missing query access");
-        if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId"))
+        if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId" || name == "GetProcessIdOfThread"))
             throw FileError(6, "wrong process handle kind");
         if (name == "GetThreadId") return child->id()+1;
-        if (name == "GetProcessId") return child ? child->id() : current_id();
+        if (name == "GetProcessId" || name == "GetProcessIdOfThread") return child ? child->id() : current_id();
         call.memory.write(call.arg(1), child ? child->exit_code(object.thread).value_or(still_active) : still_active);
         return 1;
     }
