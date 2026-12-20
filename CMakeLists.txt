@@ -62,6 +62,19 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# The reverse direction has its own host, guest ABI and fixture toolchain.
+option(TRANSMUTE_DARWIN_WIN64 "Build the native Apple Silicon Windows AMD64 runner and tests only" OFF)
+if(TRANSMUTE_DARWIN_WIN64)
+    if(NOT APPLE OR NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR
+       NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64" OR
+       (CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
+        message(FATAL_ERROR "TRANSMUTE_DARWIN_WIN64 needs a native arm64 macOS build")
+    endif()
+    include(CTest)
+    include(cmake/TransmuteDarwinWin64.cmake)
+    return()
+endif()
+
 # The fx engine (docs/FX_ENGINE.md). TRANSMUTE_FX_ONLY builds just fx, its
 # oracle and tests; TRANSMUTE_WITH_FX adds fx to the full build.
 option(TRANSMUTE_FX_ONLY "Build only the fx engine, its oracle and its tests" OFF)

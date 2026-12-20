@@ -1,0 +1,69 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <type_traits>
+
+namespace transmute::win64 {
+
+using Va = std::uint64_t;
+inline constexpr Va page_size = 4096;
+enum Access : unsigned { None = 0, Read = 1, Write = 2, Execute = 4, Guard = 8 };
+
+struct MemoryFault : std::runtime_error {
+    Va address;
+    unsigned access;
+    bool guard;
+    MemoryFault(Va address, unsigned access, bool guard = false);
+};
+
+// All addresses crossing this interface are guest VAs. No pointer returned to
+// a Windows program ever aliases the Darwin JIT arena or a host C++ object.
+class Memory {
+public:
+    Memory();
+    ~Memory();
+    Memory(const Memory&) = delete;
+    Memory& operator=(const Memory&) = delete;
+
+    // Page-aligned, nonempty mappings. Protect returns the first page's old rights.
+    void map(Va base, std::size_t size, unsigned rights);
+    void unmap(Va base, std::size_t size);
+    unsigned protect(Va base, std::size_t size, unsigned rights);
+    bool mapped(Va address) const;
+    unsigned rights(Va address) const;
+
+    // Check the whole range before any store, including cross-page stores.
+    void read(Va address, void* dst, std::size_t size) const;
+    void fetch(Va address, void* dst, std::size_t size) const;
+    void write(Va address, const void* src, std::size_t size);
+    template<class T> T read(Va address) const {
+        static_assert(std::is_trivially_copyable_v<T>);
+        T value;
+        read(address, &value, sizeof(value));
+        return value;
+    }
+    template<class T> void write(Va address, const T& value) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        write(address, &value, sizeof(value));
+    }
+
+    // LOCKed operations share synchronization with all regular memory access.
+    // The transform runs under the memory lock and may not reenter Memory.
+    std::uint64_t atomic_update(Va address, std::size_t bytes,
+        const std::function<std::uint64_t(std::uint64_t)>& transform);
+
+    // Translation tags must not be reused across writes, protection changes,
+    // manual cache flushes or unmap/remap of the same guest code page.
+    std::uint64_t generation(Va address) const;
+    void flush(Va address, std::size_t size);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace transmute::win64

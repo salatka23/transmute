@@ -1,0 +1,249 @@
+#include "win64/memory.hpp"
+
+#include <sys/mman.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <system_error>
+
+namespace transmute::win64 {
+namespace {
+
+constexpr Va end_of_user_space = Va{1} << 47;
+constexpr Va page_mask = page_size - 1;
+
+void require_range(Va base, std::size_t size, unsigned rights = None) {
+    if (!size || ((base | size) & page_mask) || base >= end_of_user_space ||
+        size > end_of_user_space - base || (rights & ~(Read | Write | Execute | Guard)))
+        throw std::invalid_argument("invalid guest memory range or protection");
+}
+
+std::string describe(Va address, unsigned access, bool guard) {
+    const char* type = access == Write ? "write" : access == Execute ? "execute" : access == Read ? "read" : "VM";
+    char buffer[96];
+    std::snprintf(buffer, sizeof(buffer), "guest %s %s at %#llx", type, guard ? "guard fault" : "fault", address);
+    return buffer;
+}
+
+// The backing bytes are always non-executable. The guest can have four
+// different protections inside a single Darwin page, enforced at every
+// access, including instruction fetches and LOCKed read-modify-writes.
+struct Page {
+    std::uint64_t generation;
+    unsigned rights;
+};
+
+struct Backing {
+    Va base;
+    std::size_t size;
+    Page initial;
+    std::unique_ptr<Page, decltype(&std::free)> pages;
+    std::byte* bytes;
+
+    Backing(Va base, std::size_t size, Page initial)
+        : base(base), size(size), initial(initial),
+          pages(static_cast<Page*>(std::calloc(size / page_size, sizeof(Page))), &std::free) {
+        if (!pages) throw std::bad_alloc();
+        void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "guest mmap");
+        bytes = static_cast<std::byte*>(p);
+    }
+    ~Backing() { munmap(bytes, size); }
+
+    Page& page(Va address) {
+        // Leave large reservations demand-zero until their first use.
+        Page& state = pages.get()[(address - base) / page_size];
+        if (!state.generation) state = initial;
+        return state;
+    }
+};
+
+struct Segment {
+    Va end;
+    std::shared_ptr<Backing> storage; // partial unmap can split a mapping
+};
+
+} // namespace
+
+MemoryFault::MemoryFault(Va address, unsigned access, bool guard)
+    : std::runtime_error(describe(address, access, guard)), address(address), access(access), guard(guard) {}
+
+struct Memory::Impl {
+    std::mutex mutex;
+    std::map<Va, Segment> segments;
+    std::uint64_t epoch{};
+
+    Backing* find(Va address) {
+        auto it = segments.upper_bound(address);
+        if (it == segments.begin()) return nullptr;
+        auto& segment = std::prev(it)->second;
+        return address < segment.end ? segment.storage.get() : nullptr;
+    }
+
+    // Caller holds the memory lock. A guard is consumed exactly once, and
+    // faults name the first inaccessible byte of an unaligned operand.
+    template<class F>
+    void visit(Va address, std::size_t size, unsigned access, F&& action) {
+        if (size && (address >= end_of_user_space || size > end_of_user_space - address))
+            throw MemoryFault(address >= end_of_user_space ? address : end_of_user_space, access);
+        for (auto end = address + size; address < end;) {
+            auto* store = find(address);
+            if (!store) throw MemoryFault(address, access);
+            auto& page = store->page(address);
+            if (access && (page.rights & Guard)) {
+                page.rights &= ~Guard;
+                page.generation = ++epoch;
+                throw MemoryFault(address, access, true);
+            }
+            if ((page.rights & access) != access) throw MemoryFault(address, access);
+            const auto length = std::min(end - address, page_size - (address & page_mask));
+            action(page, store->bytes + (address - store->base), length);
+            address += length;
+        }
+    }
+
+    void validate(Va address, std::size_t size, unsigned access) {
+        visit(address, size, access, [](Page&, std::byte*, std::size_t) {});
+    }
+
+    template<class F>
+    void transfer(Va address, std::size_t size, unsigned access, F&& action) {
+        // Preflight crossing stores and reads so an exception cannot expose
+        // a partial result. The common single-page case needs one lookup.
+        if (size > page_size - (address & page_mask)) validate(address, size, access);
+        visit(address, size, access, action);
+    }
+
+    void load(Va address, void* dst, std::size_t size, unsigned access) {
+        auto* out = static_cast<std::byte*>(dst);
+        transfer(address, size, access, [&](Page&, std::byte* bytes, std::size_t n) {
+            std::memcpy(out, bytes, n);
+            out += n;
+        });
+    }
+
+    void store(Va address, const void* src, std::size_t size) {
+        auto* in = static_cast<const std::byte*>(src);
+        transfer(address, size, Write, [&](Page& page, std::byte* bytes, std::size_t n) {
+            std::memcpy(bytes, in, n);
+            in += n;
+            page.generation = ++epoch;
+        });
+    }
+};
+
+Memory::Memory() : impl_(std::make_unique<Impl>()) {}
+Memory::~Memory() = default;
+
+void Memory::map(Va base, std::size_t size, unsigned rights) {
+    require_range(base, size, rights);
+    std::lock_guard lock(impl_->mutex);
+    auto& segments = impl_->segments;
+    auto next = segments.lower_bound(base);
+    if ((next != segments.end() && next->first < base + size) ||
+        (next != segments.begin() && std::prev(next)->second.end > base))
+        throw std::runtime_error("overlapping guest memory mappings");
+    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights});
+    segments.emplace_hint(next, base, Segment{base + size, std::move(backing)});
+}
+
+void Memory::unmap(Va base, std::size_t size) {
+    require_range(base, size);
+    std::lock_guard lock(impl_->mutex);
+    auto& segments = impl_->segments;
+    const auto end = base + size;
+    // Validate before changing the map. Scan segments instead of touching
+    // hundreds of thousands of zero pages for a large reservation.
+    auto first = segments.upper_bound(base);
+    if (first == segments.begin()) throw MemoryFault(base, None);
+    --first;
+    auto last = first;
+    for (Va pos = base;; ++last) {
+        if (last == segments.end() || last->first > pos || last->second.end <= pos)
+            throw MemoryFault(pos, None);
+        pos = last->second.end;
+        if (pos >= end) break;
+    }
+    if (last->second.end > end) segments.emplace(end, last->second);
+    if (first->first < base) {
+        first->second.end = base;
+        ++first;
+    }
+    segments.erase(first, segments.lower_bound(end));
+}
+
+unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
+    require_range(base, size, rights);
+    std::lock_guard lock(impl_->mutex);
+    impl_->validate(base, size, None);
+    const auto previous = impl_->find(base)->page(base).rights;
+    impl_->visit(base, size, None, [&](Page& page, std::byte*, std::size_t) {
+        page = {++impl_->epoch, rights};
+    });
+    return previous;
+}
+
+bool Memory::mapped(Va address) const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->find(address) != nullptr;
+}
+
+unsigned Memory::rights(Va address) const {
+    std::lock_guard lock(impl_->mutex);
+    auto* store = impl_->find(address);
+    return store ? store->page(address).rights : None;
+}
+
+void Memory::read(Va address, void* dst, std::size_t size) const {
+    std::lock_guard lock(impl_->mutex);
+    impl_->load(address, dst, size, Read);
+}
+
+void Memory::fetch(Va address, void* dst, std::size_t size) const {
+    std::lock_guard lock(impl_->mutex);
+    impl_->load(address, dst, size, Execute);
+}
+
+void Memory::write(Va address, const void* src, std::size_t size) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->store(address, src, size);
+}
+
+std::uint64_t Memory::atomic_update(Va address, std::size_t bytes,
+        const std::function<std::uint64_t(std::uint64_t)>& transform) {
+    if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)
+        throw std::invalid_argument("invalid atomic width");
+    std::lock_guard lock(impl_->mutex);
+    impl_->validate(address, bytes, Write);
+    std::uint64_t old{};
+    impl_->load(address, &old, bytes, Read);
+    const auto value = transform(old);
+    impl_->store(address, &value, bytes);
+    return old;
+}
+
+std::uint64_t Memory::generation(Va address) const {
+    std::lock_guard lock(impl_->mutex);
+    auto* store = impl_->find(address);
+    return store ? store->page(address).generation : 0;
+}
+
+void Memory::flush(Va address, std::size_t size) {
+    std::lock_guard lock(impl_->mutex);
+    auto invalidate = [&](Page& page, std::byte*, std::size_t) { page.generation = ++impl_->epoch; };
+    if (!address && !size) {
+        for (const auto& [base, segment] : impl_->segments)
+            impl_->visit(base, segment.end - base, None, invalidate);
+    } else {
+        impl_->validate(address, size, None);
+        impl_->visit(address, size, None, invalidate);
+    }
+}
+
+} // namespace transmute::win64
