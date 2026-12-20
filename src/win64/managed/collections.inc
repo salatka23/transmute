@@ -3,6 +3,12 @@
     static constexpr std::string_view list_name = "System.Collections.Generic.List`1";
     static constexpr std::string_view list_iterator = "System.Collections.Generic.List`1+Enumerator";
 
+    static constexpr std::string_view array_list_name = "System.Collections.ArrayList";
+    static constexpr Token array_list_tag = 1;
+    static bool array_list_type(std::string_view name) {
+        return name == array_list_name || name == "System.Collections.IList" || name == "System.Collections.ICollection";
+    }
+
     bool iterator_type(const Metadata& image, Token token) const {
         if ((token >> 24) != 1) return false;
         const auto name = image.type_name(token);
@@ -103,10 +109,14 @@
     }
 
     Value list_api(const Method& m, std::span<const Value> args, const Context& context) {
-        if (!m.signature.instance || args.empty() || context.owner.size() != 1) fail("invalid generic list method");
+        if (!m.signature.instance || args.empty()) fail("invalid list method");
         const auto self = args[0];
         auto& list = object(self,Item::List);
-        if (!assemblies_.same(list.content,context.owner[0])) fail("invalid generic list receiver");
+        const bool legacy = list.type == array_list_tag;
+        if (legacy) {
+            if (!array_list_type(m.type)) fail("incompatible ArrayList receiver");
+        } else if (context.owner.size() != 1 || !assemblies_.same(list.content,context.owner[0]))
+            fail("invalid generic list receiver");
         auto& values = list.elements;
         const auto& name = m.name;
         auto index = [&](Value argument, bool allow_end = false) -> std::size_t {
@@ -130,9 +140,30 @@
                 fail("unsupported collection source");
             const auto count = source.elements.size(); // self-add takes a snapshot of the original length
             list_reserve(self,values.size()+count,name == ".ctor");
-            for (std::size_t i = 0; i < count; ++i) values.push_back(checked(source.elements[i]));
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto element = source.elements[i];
+                values.push_back(legacy ? reflection_box(element,source.content) : checked(element));
+            }
             ++list.version;
             return {};
+        }
+        if (legacy && args.size() == 1) {
+            if (name == "get_IsFixedSize" || name == "get_IsReadOnly" || name == "get_IsSynchronized")
+                return Value::i4(0);
+            if (name == "get_SyncRoot") return self;
+            if (name == "GetEnumerator") return cursor(self);
+            if (name == "Clone") {
+                const auto ref = allocate(Item::List,array_list_tag);
+                heap_.grow(ref,values.size()*sizeof(Value));
+                object(ref).content = {Object};
+                object(ref).elements = values; // shallow copy of object references
+                return ref;
+            }
+        }
+        if (legacy && name == "ToArray" && args.size() == 2) {
+            const auto result = sequence(values.size(),reflected_type(args[1]));
+            array_copy(list,0,object(result),0,values.size());
+            return result;
         }
         if (name == "get_Count" && args.size() == 1) return Value::i4(values.size());
         if (name == "get_Capacity" && args.size() == 1) return Value::i4(values.capacity());
@@ -147,7 +178,7 @@
             list_reserve(self,values.size()+1);
             values.insert(values.begin()+pos,checked(args.back()));
             ++list.version;
-            return {};
+            return legacy && name == "Add" ? Value::i4(pos) : Value{};
         }
         if (name == "RemoveAt" && args.size() == 2) {
             values.erase(values.begin()+index(args[1]));
@@ -186,5 +217,5 @@
             ++list.version;
             return {};
         }
-        fail("unsupported generic list member " + name);
+        fail("unsupported list member " + name);
     }

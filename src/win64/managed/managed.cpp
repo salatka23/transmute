@@ -523,6 +523,8 @@ class Machine {
             }
             if (item.tag == Item::List) {
                 const auto type = expected.image->type_name(expected.token);
+                if (item.type == array_list_tag)
+                    return array_list_type(type) || type == "System.Collections.IEnumerable" || type == "System.ICloneable";
                 return type == list_name || type == "System.Collections.Generic.IList`1" ||
                        type == "System.Collections.Generic.IEnumerable`1" ||
                        type == "System.Collections.Generic.ICollection`1" || type == "System.Collections.IEnumerable";
@@ -990,7 +992,7 @@ class Machine {
         if (m.type == "System.Char" && !m.signature.instance) return char_api(m,args);
         if (m.type == "System.Text.StringBuilder") return builder_api(m,args);
         if (m.type == "System.Buffer") return buffer_api(m,args);
-        if (m.type == list_name) return list_api(m,args,context);
+        if (m.type == list_name || array_list_type(m.type)) return list_api(m,args,context);
         if (m.type == dictionary_name) return dictionary_api(m,args,context);
         if (m.type == pair_name) return pair_api(m,args,context);
         if (m.type == "System.StringComparer" && !m.signature.instance && args.empty() &&
@@ -1419,7 +1421,10 @@ class Machine {
                         else if (target.type == "System.IO.BinaryWriter") self = allocate(Item::BinaryWriter);
                         else if (!exception_base(target.type).empty()) self = exception(target.type,{});
                         else if (target.type == "System.WeakReference") self = allocate(Item::Weak);
-                        else if (target.type == list_name && next.owner.size() == 1) {
+                        else if (target.type == array_list_name) {
+                            self = allocate(Item::List,array_list_tag);
+                            object(self).content = {Object};
+                        } else if (target.type == list_name && next.owner.size() == 1) {
                             self = allocate(Item::List);
                             object(self).content = assemblies_.definition(next.owner[0]);
                         } else if (target.type == dictionary_name && next.owner.size() == 2) {

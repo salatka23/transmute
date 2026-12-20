@@ -1,0 +1,7 @@
+[
+  {"args":["-17"],"exit":35,"stdout":"4 items -221\n"},
+  {"args":["-1"],"exit":51,"stdout":"4 items -13\n"},
+  {"args":["0"],"exit":0,"stdout":"4 items 0\n"},
+  {"args":["9"],"exit":53,"stdout":"4 items 117\n"},
+  {"args":["14791"],"exit":27,"stdout":"4 items 192283\n"}
+]

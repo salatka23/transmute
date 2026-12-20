@@ -48,6 +48,8 @@
         auto& item = object(ref);
         item.content = type;
         item.inner = source;
+        if (object(source).tag == Item::List && object(source).type == array_list_tag)
+            item.type = array_list_tag;
         item.cursor = std::make_unique<CursorState>();
         item.cursor->version = object(source).version;
         item.elements = {initial(type),Value::ref()}; // current and upstream cursor
@@ -55,7 +57,9 @@
     }
     void finish_cursor(Item& item) {
         item.cursor->done = true;
-        item.inner = item.elements[1] = Value::ref();
+        // The non-generic ArrayList enumerator can Reset after exhaustion.
+        if (item.type != array_list_tag) item.inner = Value::ref();
+        item.elements[1] = Value::ref();
         item.elements[0] = initial(item.content);
     }
     bool advance(Value ref, unsigned depth) {
@@ -66,6 +70,8 @@
         if (!(query_steps_ & 1023)) progress();
         auto& item = object(ref,Item::Cursor);
         auto& state = *item.cursor;
+        if (item.type == array_list_tag && object(item.inner).version != state.version)
+            fault("System.InvalidOperationException","collection was modified");
         if (state.done) return false;
         if (state.active) fault("System.InvalidOperationException","recursive enumerator advance");
         struct Active {
@@ -129,8 +135,18 @@
             finish_cursor(item);
             return {};
         }
-        if (m.name == "Reset") fault("System.NotSupportedException","enumerator reset");
+        if (m.name == "Reset") {
+            if (item.type != array_list_tag) fault("System.NotSupportedException","enumerator reset");
+            if (item.cursor->version != object(item.inner).version)
+                fault("System.InvalidOperationException","collection was modified");
+            item.cursor->done = false;
+            item.cursor->index = 0;
+            item.elements[0] = Value::ref();
+            return {};
+        }
         if (m.name == "get_Current") {
+            if (item.type == array_list_tag && (!item.cursor->index || item.cursor->done))
+                fault("System.InvalidOperationException","enumerator has no current item");
             const auto value = copy(item.elements[0]);
             if (m.type != "System.Collections.IEnumerator" || value.kind == Kind::Ref) return value;
             const auto result = allocate(Item::Box);
