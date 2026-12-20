@@ -2,6 +2,7 @@
 #include "win64/runtime/format.hpp"
 
 #include "win64/runtime/crt_math.hpp"
+#include "win64/runtime/crt_strings.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -60,12 +61,8 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
     }
     if (name == "strlen" || name == "lstrlenA") return c.narrow(c.arg(0),1<<24).size();
     if (name == "wcslen" || name == "lstrlenW") return c.wide(c.arg(0),1<<23).size();
-    if (name == "strcmp") return static_cast<unsigned>(c.narrow(c.arg(0)).compare(c.narrow(c.arg(1))));
-    if (name == "wcscmp") return static_cast<unsigned>(c.wide(c.arg(0)).compare(c.wide(c.arg(1))));
-    if (name == "wcsstr") {
-        auto at = c.wide(c.arg(0)).find(c.wide(c.arg(1)));
-        return at == std::u16string::npos ? 0 : c.arg(0)+2*at;
-    }
+    if (!name.empty() && (name.front()=='_' || name.front()=='m' || name.front()=='s' || name.front()=='w'))
+        if (auto value=crt::strings(name,c,vm_)) return value;
     if (name == "_Thrd_id") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
     if (name == "_Thrd_hardware_concurrency") return 8; // Same virtual CPUs as GetSystemInfo.
     if (name == "_Thrd_yield") { std::this_thread::yield(); return 0; }

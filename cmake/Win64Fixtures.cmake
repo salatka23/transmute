@@ -144,6 +144,8 @@ win64_fixture(crt_versions LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_crt_versions crt_versions)
 win64_fixture(crt_startup LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_crt_startup crt_startup)
+win64_fixture(crt_strings LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(m2_crt_strings crt_strings)
 win64_fixture(jit_smc SOURCE "${guest_dir}/jit_smc.c" ENTRY main LIBS "${kernel_lib}" "${crt_lib}"
     HEADERS "${api_header}" "${guest_source}/fx_compat.h")
 win64_fixture(seh LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"

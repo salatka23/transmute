@@ -1,6 +1,7 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/runtime/crt_math.hpp"
+#include "win64/runtime/crt_strings.hpp"
 
 #include <algorithm>
 
@@ -65,7 +66,8 @@ bool Runtime::system_export(Name library, Name name) {
         if (contains(legacy,name)) return true;
     }
     if (library == "vcruntime140.dll") {
-        constexpr Name runtime[]{"memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr"};
+        constexpr Name runtime[]{"memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr",
+                                 "memchr","strchr","strrchr","strstr","wcschr","wcsrchr"};
         return contains(runtime,name);
     }
     if (library == "msvcp140.dll") {
@@ -74,7 +76,7 @@ bool Runtime::system_export(Name library, Name name) {
         return contains(threads,name);
     }
     if (library == "msvcp140_2.dll") return name=="__std_smf_hypot3" || name=="__std_smf_hypot3f";
-    if (crt && transmute::win64::crt::math_export(name)) return true;
+    if (crt && (transmute::win64::crt::math_export(name) || transmute::win64::crt::string_export(name))) return true;
     const bool nt = library == "ntdll.dll";
     constexpr Name strings[]{
         "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"
