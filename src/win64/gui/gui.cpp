@@ -11,6 +11,7 @@
 #include "win64/gui/theme.hpp"
 #include "win64/gui/text.hpp"
 #include "win64/gui/dialogs.hpp"
+#include "win64/gui/task_dialog.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -194,6 +195,7 @@ struct Window {
     Rect area{}, screen{};
     std::unique_ptr<offscreen::Surface> surface;
     std::optional<dialogs::State> dialog;
+    std::optional<dialogs::Task> task;
     Va control_font{};
     Word check{};
     std::optional<Edit> edit;
@@ -880,6 +882,72 @@ struct Gui::Impl {
         return 0;
     }
 
+    void modal_pump(Call& c, const Hwnd& win) {
+        // The guest may finish a modal dialog in WM_INITDIALOG or by posting
+        // its own requests. Never synthesize a user's answer or open host UI.
+        Scratch page(c.memory);
+        std::array<Va, 5> args{page.address, 0, 0, 0, 1};
+        Call pump(c.memory, args);
+        while (!win->dialog->result && !win->destroying) {
+            if (!next(pump, true)) {
+                c.error(1459); // ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+                break;
+            }
+            auto msg = c.memory.read<Message>(page.address);
+            if (msg.id == quit) { post(c, 0, quit, msg.w, 0); break; }
+            if (msg.id == 0x113 && msg.l)
+                c.callback(msg.l, std::array<Va, 4>{msg.hwnd, msg.id, msg.w, msg.time});
+            else if (auto receiver = window(msg.hwnd)) send(c, receiver, msg.id, msg.w, msg.l);
+        }
+    }
+
+    Va task_dialog(Call& c) {
+        Scratch page(c.memory);
+        dialogs::Task task;
+        try {
+            task = dialogs::Task::parse(c, resources, page.address);
+        } catch (const dialogs::Invalid& e) { return 0x80070000u | (e.code & 0xffff); }
+        catch (const MemoryFault&) { return dialogs::Task::invalid; }
+        if (!task.callback) return dialogs::Task::interactive;
+        if (task.parent && !window(task.parent)) return dialogs::Task::invalid;
+        auto make = [&](Va klass, Va parent, Va id, Word style, int y, const std::u16string& text) {
+            auto bytes = (text.size() + 1) * 2;
+            Scratch title(c.memory, bytes);
+            c.memory.write(title.address, text.c_str(), bytes);
+            int height = klass == 0x8002 ? 360 : 22;
+            return create_window(c, CreateInfo{0, 0, id, parent, height, 320, 8, y, style, 0,
+                                               title.address, klass, 0});
+        };
+        auto win = window(make(0x8002, task.parent, 0, 0x80c00000, 8, task.title));
+        if (!win) return dialogs::Task::invalid;
+        win->dialog->modal = true;
+        auto& t = win->task.emplace(std::move(task));
+        int y = 8;
+        auto add = [&](Va klass, Va id, Word style, const std::u16string& text) {
+            auto hwnd = make(klass, win->hwnd, id, style | child_style | visible, y, text);
+            y += 24;
+            return window(hwnd);
+        };
+        if (!t.instruction.empty()) add(0x82, 0xffff, 0, t.instruction);
+        if (!t.content.empty()) add(0x82, 0xffff, 0, t.content);
+        for (const auto& radio : t.radios)
+            if (auto item = add(0x80, radio.id, 9, radio.label)) item->check = radio.id == t.radio;
+        if (!t.verification.empty())
+            if (auto check = add(0x80, 0xfffe, 3, t.verification)) check->check = t.checked;
+        for (const auto& button : t.buttons) add(0x80, button.id, 0, button.label);
+        t.notify(c, win->hwnd, 7); // TDN_DIALOG_CONSTRUCTED
+        if (!win->destroying) t.notify(c, win->hwnd, 0); // TDN_CREATED
+        if (!win->destroying && !win->dialog->result) modal_pump(c, win);
+        auto result = win->dialog->result;
+        if (!win->destroying) remove(c, win);
+        t.notify(c, win->hwnd, 5); // TDN_DESTROYED, HWND no longer valid.
+        if (!result) return dialogs::Task::interactive;
+        if (c.arg(1)) c.memory.write(c.arg(1), Word(*result));
+        if (c.arg(2)) c.memory.write(c.arg(2), t.radio);
+        if (c.arg(3)) c.memory.write(c.arg(3), Word(t.checked));
+        return 0;
+    }
+
     Va dialog_box(std::string_view name, Call& c) {
         bool modal = name.starts_with("DialogBox");
         Va failure = modal ? Va(-1) : 0;
@@ -945,22 +1013,7 @@ struct Gui::Impl {
             show(c, win, true);
         if (!modal) return win->destroying ? 0 : win->hwnd;
 
-        // A guest may finish a modal dialog in WM_INITDIALOG or by posting
-        // its own requests. Never synthesize a user's answer or open host UI.
-        Scratch page(c.memory);
-        std::array<Va, 5> args{page.address, 0, 0, 0, 1};
-        Call pump(c.memory, args);
-        while (!state.result && !win->destroying) {
-            if (!next(pump, true)) {
-                c.error(1459); // ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
-                break;
-            }
-            auto msg = c.memory.read<Message>(page.address);
-            if (msg.id == quit) { post(c, 0, quit, msg.w, 0); break; }
-            if (msg.id == 0x113 && msg.l)
-                c.callback(msg.l, std::array<Va, 4>{msg.hwnd, msg.id, msg.w, msg.time});
-            else if (auto receiver = window(msg.hwnd)) send(c, receiver, msg.id, msg.w, msg.l);
-        }
+        modal_pump(c, win);
         const auto result = state.result.value_or(failure);
         if (!win->destroying) remove(c, win);
         if (disable && !parent->destroying) {
@@ -972,6 +1025,10 @@ struct Gui::Impl {
     }
 
     Va dialog_proc(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+        if (win->task) {
+            auto value = win->task->message(c, win->hwnd, *win->dialog, id, first, second);
+            if (value) return *value;
+        }
         Va proc{};
         std::memcpy(&proc, win->extra.data() + 8, sizeof(proc));
         if (proc) {
@@ -1717,6 +1774,8 @@ struct Gui::Impl {
             return register_class(c, name == "RegisterClassExW");
         if (name == "UnregisterClassW") return unregister_class(c);
         if (name == "CreateWindowExW") return create_window(c);
+        if (name == "TaskDialogIndirect") return task_dialog(c);
+        if (name == "TaskDialog") return dialogs::Task::interactive;
         if (name.starts_with("CreateDialog") || name.starts_with("DialogBox")) return dialog_box(name, c);
         if (name == "GetDialogBaseUnits") {
             dialogs::Units units;
@@ -2041,6 +2100,7 @@ bool Gui::supports(std::string_view name) {
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
         "RegisterClassW", "RegisterClassExW", "UnregisterClassW", "CreateWindowExW",
         "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
+        "TaskDialogIndirect", "TaskDialog",
         "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus", "CreateDialogParamW",
         "CreateDialogIndirectParamW", "DialogBoxParamW", "DialogBoxIndirectParamW", "EndDialog",
         "GetDlgItemTextA", "GetDlgItemTextW", "SetDlgItemTextA", "SetDlgItemTextW", "GetDlgItemInt",

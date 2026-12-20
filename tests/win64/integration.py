@@ -20,6 +20,7 @@ EXPECTED = {
     "subclass": b"GUI subclass chains OK\n",
     "icons": b"GUI icons and guest cursors OK\n",
     "bitmaps": b"GUI bitmaps and image lists OK\n",
+    "taskdlg": b"GUI task dialog callbacks OK\n",
     "family": b"GUI CoreText family callbacks OK\n",
     "drag": b"GUI private drag and mouse tracking OK\n",
     "fonts": b"GUI font metrics and selection OK\n",
@@ -44,7 +45,7 @@ def run(runner, image, scratch):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "menus", "dialogs", "bitmaps", "icons", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "menus", "dialogs", "bitmaps", "icons", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -66,6 +67,8 @@ def run(runner, image, scratch):
                     assert (Path(root) / "editor-π.txt").read_bytes() == "Hi Ω🚀\r\nFX".encode("utf-16le")
             if image.stem in ("fonts", "bitmaps", "icons", "text"):
                 assert s["windows"] == s["callbacks"] == 0, s
+            if image.stem == "taskdlg":
+                assert s["windows"] == 8 and s["callbacks"] >= 7 and s["messages"] >= 68, s
             if image.stem == "family":
                 assert s["windows"] == 0 and s["callbacks"] >= 2, s
             if image.stem == "drag":

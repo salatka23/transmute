@@ -28,3 +28,4 @@ EXPORTS
     ImageList_GetDragImage
     ImageList_EndDrag
     _TrackMouseEvent
+    TaskDialogIndirect @345 NONAME
