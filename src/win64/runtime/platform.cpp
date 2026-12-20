@@ -30,7 +30,7 @@ bool Platform::supports(std::string_view name) {
     constexpr std::string_view api[]{
         "GetApplicationRestartSettings","RegisterApplicationRestart","UnregisterApplicationRestart",
         "GetErrorMode","SetErrorMode","GetUserProfileDirectoryW","GetUserProfileDirectoryA",
-        "GetAdaptersAddresses","timeGetTime",
+        "GetAdaptersAddresses","timeGetTime","LsaOpenPolicy","GetUserNameW","GetUserNameA",
         "WinVerifyTrust","IsNetworkAlive","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
         "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GetSystemTimeAsFileTime",
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
@@ -52,6 +52,23 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
     if (auto result = Locale::dispatch(name, c)) return result;
     auto& m = c.memory;
     auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
+    if (name == "LsaOpenPolicy") {
+        // The guest has no authority over local or remote security policy.
+        // Return NTSTATUS directly, without changing Win32 last error.
+        if (!c.arg(1) || !c.arg(3)) return 0xc000000du;
+        return 0xc0000022u;
+    }
+    if (name == "GetUserNameW" || name == "GetUserNameA") {
+        constexpr char user[] = "Transmute";
+        constexpr char16_t wide[] = u"Transmute";
+        if (!c.arg(1)) return fail(87);
+        const auto capacity = m.read<unsigned>(c.arg(1));
+        m.write<unsigned>(c.arg(1),std::size(user));
+        if (capacity < std::size(user) || !c.arg(0)) return fail(122);
+        if (name.ends_with('W')) m.write(c.arg(0),wide,sizeof(wide));
+        else m.write(c.arg(0),user,sizeof(user));
+        return 1;
+    }
     // Registration belongs to this guest process only. No host login item,
     // service, or restart action is created.
     constexpr unsigned invalid_argument = 0x80070057u;

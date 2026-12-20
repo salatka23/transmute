@@ -72,6 +72,7 @@ bool Runtime::system_export(Name library, Name name) {
         name == "realloc" || name == "free") return crt;
     if (name == "RtlGenRandom" || name == "SystemFunction036" || name.starts_with("Crypt") ||
         name.starts_with("Event") || Registry::supports(name) || name == "OpenProcessToken" ||
+        name == "LsaOpenPolicy" || name.starts_with("GetUserName") ||
         name == "GetTokenInformation" || name.starts_with("LookupPrivilegeValue") ||
         name == "AdjustTokenPrivileges" || name.find("Sid") != name.npos || name == "CheckTokenMembership" ||
         name.starts_with("GetFileSecurity") || name.starts_with("SetFileSecurity"))

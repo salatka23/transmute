@@ -208,6 +208,23 @@ int main() try {
     memory.write<unsigned>(out,64);
     require(run(platform,"GlobalMemoryStatusEx",{out}) && memory.read<Va>(out+8)>0 &&
             memory.read<Va>(out+16)<=memory.read<Va>(out+8),"physical memory range");
+    // The guest account is a standard user. No host security operation or
+    // administrator prompt can result from requesting LSA policy access.
+    memory.write<Va>(out,0);
+    require(run(platform,"LsaOpenPolicy",{0,scratch,0xf0fff,out})==0xc0000022u &&
+            !memory.read<Va>(out),"deny administrative policy access");
+    require(run(platform,"LsaOpenPolicy",{0,scratch,0,0})==0xc000000du,"missing policy handle output");
+    constexpr char16_t user[]=u"Transmute";
+    for (auto name : {"GetUserNameW","GetUserNameA"}) {
+        memory.write<unsigned>(scratch,2);
+        require(!run(platform,name,{out,scratch}) && error==122 &&
+                memory.read<unsigned>(scratch)==std::size(user),"short account name buffer");
+        require(run(platform,name,{out,scratch}) && memory.read<unsigned>(scratch)==std::size(user),
+                "account name length includes the terminator");
+        for (unsigned i=0;i<std::size(user);++i)
+            require((name[11]=='W' ? memory.read<char16_t>(out+2*i) : memory.read<unsigned char>(out+i))
+                    ==user[i],"guest-only account name");
+    }
     require(run(platform,"OpenProcessToken",{~Va{},0x28,out}),"guest token");
     const auto token=memory.read<Va>(out);
     require(!run(platform,"GetErrorMode",{}) && !run(platform,"SetErrorMode",{0x8003}) &&
