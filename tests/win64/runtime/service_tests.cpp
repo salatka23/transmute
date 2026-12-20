@@ -5,6 +5,7 @@
 #include "win64/runtime/vm.hpp"
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
@@ -35,6 +36,25 @@ int main() try {
     };
     constexpr Va in=0x10ffc, out=0x12500, scratch=out+256;
     memory.map(0x10000,0x3000,Read|Write);
+    {
+        GuestThread t(memory, Mode::Interpreter, 64);
+        t.cpu.gpr[Rsp] = out;
+        t.cpu.gpr[Rax] = 0x55;
+        t.cpu.xmm[0][15] = 17;
+        t.cpu.xmm[6][0] = 18;
+        memory.write<Va>(out,return_pc);
+        memory.write<double>(out+40,42.5);
+        Call invoke(t);
+        require(invoke.fp<double>(4)==42.5,"fifth argument above Win64 home space");
+        invoke.return_float(std::bit_cast<float>(0xffc00042u));
+        require(std::bit_cast<unsigned>(invoke.fp<float>(0))==0xffc00042u &&
+                t.cpu.gpr[Rax]==0x55,"scalar float return uses XMM0");
+        invoke.return_float(-0.0);
+        t.complete(0);
+        require(std::bit_cast<Va>(invoke.fp<double>(0))==(Va{1}<<63) &&
+                t.cpu.rip==return_pc && t.cpu.gpr[Rsp]==out+8 &&
+                t.cpu.xmm[0][15]==17 && t.cpu.xmm[6][0]==18,"scalar return survives dispatch");
+    }
     constexpr Va size_addr = out+128, flags_addr = out+132;
     const auto settings = [&](Va buffer, unsigned n, Va flags = 0) {
         memory.write<unsigned>(size_addr,n);

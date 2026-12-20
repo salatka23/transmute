@@ -49,6 +49,14 @@ public:
         return value;
     }
 
+    // Win64 scalar FP results use XMM0, independent of the integer return
+    // slot filled by GuestThread::complete. Copy bits to preserve NaN payloads.
+    template<class T> void return_float(T value) {
+        static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
+        if (!thread_) throw std::logic_error("floating-point return outside guest execution");
+        std::memcpy(thread_->cpu.xmm[0], &value, sizeof(value));
+    }
+
     void error(unsigned value) {
         if (thread_) memory.write(thread_->cpu.gs_base + 0x68, value);
         else last_error_ = value;
