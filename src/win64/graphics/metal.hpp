@@ -95,6 +95,11 @@ struct VertexStream {
     Vertices buffer;
     unsigned stride{}, offset{};
 };
+struct TextureBindings {
+    unsigned loads{};
+    std::array<Image,8> textures{};
+    std::array<Sampling,8> samplers{};
+};
 struct DrawResources {
     std::array<VertexStream, 32> streams{};
     unsigned first_instance{}, instance_count{1};
@@ -106,9 +111,7 @@ struct DrawResources {
     bool depth_write{true};
     std::array<float, 4> blend_color{1,1,1,1};
     bool generated_ids{};
-    unsigned loads{};
-    std::array<Image, 8> textures{};
-    std::array<Sampling, 8> samplers{};
+    TextureBindings vertex, pixel;
     std::array<Vertices, 8> vertex_constants{}, pixel_constants{};
     Vertices indices, indirect;
     unsigned index_offset{}, index_size{}, indirect_offset{};
@@ -122,11 +125,11 @@ struct StorageBinding {
 struct ComputeResources {
     std::array<StorageBinding,16> storage{}; // t0..7, u0..7
     std::array<unsigned,3> groups{}, threads{};
-    std::array<Image,8> textures{}, outputs{};
-    std::array<Sampling,8> samplers{};
+    TextureBindings input;
+    std::array<Image,8> outputs{};
     std::array<Vertices,8> constants{};
     Vertices indirect;
-    unsigned indirect_offset{}, loads{};
+    unsigned indirect_offset{};
 };
 struct ImageOrigin { unsigned level, layer, x, y; };
 struct Viewport { float left, top, width, height, near_z, far_z; };

@@ -52,8 +52,15 @@ constexpr Name core[] = {
     "glInterleavedArrays", "glDrawArrays", "glDrawElements", "glArrayElement",
     "glEnable", "glDisable", "glIsEnabled", "glDepthFunc", "glDepthMask", "glColorMask", "glShadeModel",
     "glScissor", "glCullFace", "glFrontFace", "glPolygonMode", "glBlendFunc", "glLineWidth", "glPointSize",
+    "glLightf", "glLighti", "glLightfv", "glLightiv", "glGetLightfv", "glGetLightiv",
+    "glLightModelf", "glLightModeli", "glLightModelfv", "glLightModeliv",
+    "glMaterialf", "glMateriali", "glMaterialfv", "glMaterialiv", "glGetMaterialfv", "glGetMaterialiv",
+    "glColorMaterial", "glFogf", "glFogi", "glFogfv", "glFogiv", "glHint",
+    "glClipPlane", "glGetClipPlane", "glDepthRange", "glPolygonOffset", "glAlphaFunc",
+    "glStencilFunc", "glStencilMask", "glStencilOp",
     "glMatrixMode", "glLoadIdentity", "glLoadMatrixf", "glMultMatrixf", "glPushMatrix", "glPopMatrix",
-    "glTranslatef", "glRotatef", "glScalef", "glOrtho", "glFrustum"
+    "glTranslatef", "glRotatef", "glScalef", "glOrtho", "glFrustum",
+    "glLoadMatrixd", "glMultMatrixd", "glTranslated", "glRotated", "glScaled"
 };
 template<std::size_t N>
 bool contains(const Name (&set)[N], Name name) { return std::ranges::find(set,name) != std::end(set); }
@@ -202,7 +209,7 @@ struct Context {
     std::shared_ptr<TextureGroup> textures;
     Texture default_texture;
     std::shared_ptr<Texture> binding;
-    GLint max_texture_size{};
+    GLint max_texture_size{}, max_lights{}, max_clip_planes{};
     Arrays arrays = default_arrays();
     std::array<SavedClientState,16> client_stack{};
     unsigned client_depth{};
@@ -246,6 +253,7 @@ struct Context {
 
 #include "gl_arrays.inc"
 #include "gl_texture.inc"
+#include "gl_lighting.inc"
 
 template<class T, class Query>
 Va get_parameter(Context& ctx, Call& c, Query query) {
@@ -271,21 +279,36 @@ Va get_parameter(Context& ctx, Call& c, Query query) {
     case GL_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX:
         count=16; query(key,values.data()); break;
     case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_CURRENT_COLOR: case GL_CURRENT_TEXTURE_COORDS:
-    case GL_COLOR_WRITEMASK: case GL_COLOR_CLEAR_VALUE:
+    case GL_COLOR_WRITEMASK: case GL_COLOR_CLEAR_VALUE: case GL_LIGHT_MODEL_AMBIENT: case GL_FOG_COLOR:
         count=4; query(key,values.data()); break;
     case GL_CURRENT_NORMAL: count=3; query(key,values.data()); break;
-    case GL_MAX_VIEWPORT_DIMS: case GL_DEPTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE:
+    case GL_MAX_VIEWPORT_DIMS: case GL_DEPTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE: case GL_POLYGON_MODE:
         count=2; query(key,values.data()); break;
     case GL_CURRENT_INDEX: case GL_EDGE_FLAG:
     case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS:
     case GL_DEPTH_BITS: case GL_STENCIL_BITS: case GL_TEXTURE_2D: case GL_MAX_TEXTURE_UNITS:
-    case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_LIGHTS: case GL_MATRIX_MODE:
+    case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_LIGHTS: case GL_MAX_CLIP_PLANES: case GL_MATRIX_MODE:
+    case GL_MODELVIEW_STACK_DEPTH: case GL_PROJECTION_STACK_DEPTH: case GL_TEXTURE_STACK_DEPTH:
+    case GL_MAX_MODELVIEW_STACK_DEPTH: case GL_MAX_PROJECTION_STACK_DEPTH: case GL_MAX_TEXTURE_STACK_DEPTH:
+    case GL_LIGHTING: case GL_LIGHT_MODEL_LOCAL_VIEWER: case GL_LIGHT_MODEL_TWO_SIDE: case GL_NORMALIZE:
+    case GL_COLOR_MATERIAL: case GL_COLOR_MATERIAL_FACE: case GL_COLOR_MATERIAL_PARAMETER: case GL_SHADE_MODEL:
+    case GL_FOG: case GL_FOG_MODE: case GL_FOG_DENSITY: case GL_FOG_START: case GL_FOG_END: case GL_FOG_INDEX:
+    case GL_ALPHA_TEST: case GL_ALPHA_TEST_FUNC: case GL_ALPHA_TEST_REF:
+    case GL_STENCIL_TEST: case GL_STENCIL_CLEAR_VALUE: case GL_STENCIL_FUNC: case GL_STENCIL_VALUE_MASK:
+    case GL_STENCIL_FAIL: case GL_STENCIL_PASS_DEPTH_FAIL: case GL_STENCIL_PASS_DEPTH_PASS:
+    case GL_STENCIL_REF: case GL_STENCIL_WRITEMASK:
+    case GL_POLYGON_OFFSET_FACTOR: case GL_POLYGON_OFFSET_UNITS: case GL_POLYGON_OFFSET_FILL:
+    case GL_POLYGON_OFFSET_POINT: case GL_POLYGON_OFFSET_LINE: case GL_FRONT_FACE: case GL_CULL_FACE_MODE:
+    case GL_BLEND_SRC: case GL_BLEND_DST:
     case GL_STEREO: case GL_AUX_BUFFERS: case GL_SAMPLES: case GL_SAMPLE_BUFFERS:
     case GL_SCISSOR_TEST: case GL_DEPTH_TEST: case GL_BLEND: case GL_DITHER: case GL_CULL_FACE:
     case GL_LINE_WIDTH: case GL_POINT_SIZE: case GL_LIST_BASE: case GL_LIST_INDEX: case GL_LIST_MODE:
     case GL_MAX_LIST_NESTING: case GL_DEPTH_WRITEMASK: case GL_DEPTH_FUNC: case GL_DEPTH_CLEAR_VALUE:
         query(key,values.data()); break;
-    default: return ctx.reject(GL_INVALID_ENUM);
+    default:
+        if (!light_index(ctx,key) && !clip_index(ctx,key) && !hint_target(key))
+            return ctx.reject(GL_INVALID_ENUM);
+        query(key,values.data()); break;
     }
     if constexpr (std::is_same_v<T,GLboolean>) values[0] = values[0] != 0;
     c.memory.write(addr,values.data(),count*sizeof(T));
@@ -410,6 +433,8 @@ struct Gl::Impl {
         if (!ctx->used) {
             glGetIntegerv(GL_MAX_TEXTURE_SIZE,&ctx->max_texture_size);
             ctx->max_texture_size=std::min(ctx->max_texture_size,4096);
+            glGetIntegerv(GL_MAX_LIGHTS,&ctx->max_lights);
+            glGetIntegerv(GL_MAX_CLIP_PLANES,&ctx->max_clip_planes);
         }
         bindings[thread]=id;
         ctx->dc=dc;
@@ -506,7 +531,14 @@ struct Gl::Impl {
         }
         if (name=="glCallList") { glCallList(e(0)); return 0; }
         if (name=="glCallLists") return call_lists(ctx,c);
+        if (name.starts_with("glMaterial")) return lighting_parameter(ctx,c,name,Lighting::Material);
         if (ctx.begun) return ctx.reject(GL_INVALID_OPERATION);
+        if (name.starts_with("glGetMaterial")) return lighting_parameter(ctx,c,name,Lighting::Material);
+        if (name.starts_with("glLightModel")) return lighting_parameter(ctx,c,name,Lighting::Model);
+        if (name.starts_with("glLight") || name.starts_with("glGetLight"))
+            return lighting_parameter(ctx,c,name,Lighting::Light);
+        if (name.starts_with("glFog")) return lighting_parameter(ctx,c,name,Lighting::Fog);
+        if (name=="glClipPlane" || name=="glGetClipPlane") return clip_plane(ctx,c,name=="glGetClipPlane");
         if (name=="glDrawArrays" || name=="glDrawElements") return draw_arrays(ctx,c,name=="glDrawElements");
         if (name.ends_with("Pointer")) return array_pointer(ctx,c,name);
         if (name=="glInterleavedArrays") return interleaved(ctx,c);
@@ -584,7 +616,25 @@ struct Gl::Impl {
         else if (name=="glClearDepth") glClearDepth(d(0));
         else if (name=="glClearStencil") glClearStencil(GLint(e(0)));
         else if (name=="glClear") glClear(e(0));
-        else if (name=="glDepthFunc") glDepthFunc(e(0));
+        else if (name=="glDepthRange") glDepthRange(d(0),d(1));
+        else if (name=="glDepthFunc" || name=="glAlphaFunc" || name=="glStencilFunc") {
+            if (e(0)<GL_NEVER || e(0)>GL_ALWAYS) return ctx.reject(GL_INVALID_ENUM);
+            if (name=="glDepthFunc") glDepthFunc(e(0));
+            else if (name=="glAlphaFunc") glAlphaFunc(e(0),f(1));
+            else glStencilFunc(e(0),GLint(e(1)),e(2));
+        } else if (name=="glStencilOp") {
+            if (!stencil_operation(e(0)) || !stencil_operation(e(1)) || !stencil_operation(e(2)))
+                return ctx.reject(GL_INVALID_ENUM);
+            glStencilOp(e(0),e(1),e(2));
+        } else if (name=="glHint") {
+            if (!hint_target(e(0)) || (e(1)!=GL_DONT_CARE && e(1)!=GL_FASTEST && e(1)!=GL_NICEST))
+                return ctx.reject(GL_INVALID_ENUM);
+            glHint(e(0),e(1));
+        } else if (name=="glColorMaterial") {
+            if ((e(0)!=GL_FRONT && e(0)!=GL_BACK && e(0)!=GL_FRONT_AND_BACK) ||
+                lighting_components(Lighting::Material,e(1),false)!=4) return ctx.reject(GL_INVALID_ENUM);
+            glColorMaterial(e(0),e(1));
+        } else if (name=="glStencilMask") glStencilMask(e(0));
         else if (name=="glDepthMask") glDepthMask(b(0));
         else if (name=="glColorMask") glColorMask(b(0),b(1),b(2),b(3));
         else if (name=="glShadeModel") glShadeModel(e(0));
@@ -592,6 +642,7 @@ struct Gl::Impl {
         else if (name=="glCullFace") glCullFace(e(0));
         else if (name=="glFrontFace") glFrontFace(e(0));
         else if (name=="glPolygonMode") glPolygonMode(e(0),e(1));
+        else if (name=="glPolygonOffset") glPolygonOffset(f(0),f(1));
         else if (name=="glBlendFunc") glBlendFunc(e(0),e(1));
         else if (name=="glLineWidth") glLineWidth(f(0));
         else if (name=="glPointSize") glPointSize(f(0));
@@ -599,11 +650,16 @@ struct Gl::Impl {
         else if (name=="glLoadIdentity") glLoadIdentity();
         else if (name=="glLoadMatrixf") glLoadMatrixf(c.memory.read<std::array<float,16>>(c.arg(0)).data());
         else if (name=="glMultMatrixf") glMultMatrixf(c.memory.read<std::array<float,16>>(c.arg(0)).data());
+        else if (name=="glLoadMatrixd") glLoadMatrixd(c.memory.read<std::array<double,16>>(c.arg(0)).data());
+        else if (name=="glMultMatrixd") glMultMatrixd(c.memory.read<std::array<double,16>>(c.arg(0)).data());
         else if (name=="glPushMatrix") glPushMatrix();
         else if (name=="glPopMatrix") glPopMatrix();
         else if (name=="glTranslatef") glTranslatef(f(0),f(1),f(2));
         else if (name=="glRotatef") glRotatef(f(0),f(1),f(2),f(3));
         else if (name=="glScalef") glScalef(f(0),f(1),f(2));
+        else if (name=="glTranslated") glTranslated(d(0),d(1),d(2));
+        else if (name=="glRotated") glRotated(d(0),d(1),d(2),d(3));
+        else if (name=="glScaled") glScaled(d(0),d(1),d(2));
         else if (name=="glOrtho") glOrtho(d(0),d(1),d(2),d(3),d(4),d(5));
         else if (name=="glFrustum") glFrustum(d(0),d(1),d(2),d(3),d(4),d(5));
         else if (name=="glFlush") glFlush();

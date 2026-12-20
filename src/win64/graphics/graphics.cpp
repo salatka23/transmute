@@ -306,7 +306,11 @@ static_assert(sizeof(QueryDesc) == 8);
 struct DrawState {
     Va layout{}, vertex{}, pixel{}, indices{}, compute{};
     std::array<Va,8> targets{};
-    std::array<Va,8> compute_resources{}, compute_samplers{}, compute_constants{}, unordered{};
+    std::array<Va,8> unordered{};
+    // Preserve all API slots, including unreferenced high bindings.
+    std::array<Va,128> vertex_resources{}, resources{}, compute_resources{};
+    std::array<Va,16> vertex_samplers{}, samplers{}, compute_samplers{};
+    std::array<Va,14> vertex_constants{}, pixel_constants{}, compute_constants{};
     Va predicate{};
     Dword predicate_value{};
     std::vector<VertexBinding> streams;
@@ -316,7 +320,6 @@ struct DrawState {
     std::optional<raster::Rect> scissor;
     std::array<float, 4> blend_color{1,1,1,1};
     Dword sample_mask{UINT32_MAX};
-    std::array<Va, 8> resources{}, samplers{}, vertex_constants{}, pixel_constants{};
     metal::Viewport viewport{};
 };
 
@@ -334,7 +337,8 @@ struct Object {
     TextureRange range;
     struct Access { Mapping mapping; Dword mode; };
     std::map<Dword,Access> maps;
-    DrawState bindings;
+    // Only device contexts own the complete shader-state tables.
+    std::unique_ptr<DrawState> bindings;
     // Query brackets survive ClearState. Active entries are weak so the
     // application may abandon a query simply by releasing the object.
     std::vector<Va> active_queries;
@@ -372,6 +376,7 @@ constexpr Slot context[] = {
     {11,"VSSetShader"}, {12,"DrawIndexed"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
     {16,"PSSetConstantBuffers"}, {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"},
     {20,"DrawIndexedInstanced"}, {21,"DrawInstanced"}, {24,"IASetPrimitiveTopology"},
+    {25,"VSSetShaderResources"}, {26,"VSSetSamplers"},
     {27,"Begin"}, {28,"End"}, {29,"GetData"}, {30,"SetPredication"},
     {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {36,"OMSetDepthStencilState"},
     {39,"DrawIndexedInstancedIndirect"}, {40,"DrawInstancedIndirect"},
@@ -382,7 +387,7 @@ constexpr Slot context[] = {
     {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {74,"PSGetShader"}, {75,"PSGetSamplers"},
     {76,"VSGetShader"},
     {77,"PSGetConstantBuffers"}, {78,"IAGetInputLayout"}, {79,"IAGetVertexBuffers"}, {80,"IAGetIndexBuffer"},
-    {83,"IAGetPrimitiveTopology"}, {86,"GetPredication"},
+    {83,"IAGetPrimitiveTopology"}, {84,"VSGetShaderResources"}, {85,"VSGetSamplers"}, {86,"GetPredication"},
     {89,"OMGetRenderTargets"}, {91,"OMGetBlendState"}, {92,"OMGetDepthStencilState"},
     {94,"RSGetState"}, {96,"RSGetScissorRects"}, {105,"CSGetShaderResources"},
     {106,"CSGetUnorderedAccessViews"}, {107,"CSGetShader"}, {108,"CSGetSamplers"},
@@ -513,6 +518,7 @@ struct Graphics::Impl {
     }
 
     Va create(Kind kind, Va owner = 0, Va target = 0) {
+        auto bindings = kind == Context ? std::make_unique<DrawState>() : nullptr;
         auto table = vtable(kind);
         auto p = allocate(sizeof(Va));
         try {
@@ -521,6 +527,7 @@ struct Graphics::Impl {
             if (!inserted) throw Failure{invalid};
             auto& o = it->second;
             o.kind = kind;
+            o.bindings = std::move(bindings);
             o.device = owner;
             o.resource = target;
             // Each view holds its texture. A texture or context holds the
@@ -916,10 +923,10 @@ struct Graphics::Impl {
     void advance_chain(Object& o) {
         const auto& buffers = o.chain->buffers;
         if (auto context = get(o.device).context) {
-            auto& bindings = get(context).bindings;
+            auto& bindings = *get(context,Context).bindings;
             for (auto& target : bindings.targets)
                 if (target && get(target).resource == o.resource) set(target,0,View,o.device);
-            for (auto slots : {&bindings.resources,&bindings.compute_resources})
+            for (auto slots : {&bindings.vertex_resources,&bindings.resources,&bindings.compute_resources})
                 for (auto& input : *slots)
                     if (input && get(input).resource == o.resource) set(input,0,ShaderView,o.device);
         }
@@ -1591,12 +1598,14 @@ struct Graphics::Impl {
     }
 
     void clear_state(Object& ctx) {
-        auto state = std::exchange(ctx.bindings, DrawState{});
+        auto state = std::exchange(*ctx.bindings, DrawState{});
         for (auto id : state.targets) if (id) release(id);
         for (auto object : {state.layout, state.indices, state.vertex, state.pixel, state.compute,
                             state.blend, state.depth_view, state.depth, state.rasterizer, state.predicate})
             if (object) release(object);
         for (auto stream : state.streams) if (stream.buffer) release(stream.buffer);
+        for (auto id : state.vertex_resources) if (id) release(id);
+        for (auto id : state.vertex_samplers) if (id) release(id);
         for (auto id : state.resources) if (id) release(id);
         for (auto id : state.samplers) if (id) release(id);
         for (auto id : state.vertex_constants) if (id) release(id);
@@ -1616,8 +1625,8 @@ struct Graphics::Impl {
     }
 
     void unbind_reads(Object& ctx, Va output) {
-        auto& state = ctx.bindings;
-        for (auto slots : {&state.resources,&state.compute_resources})
+        auto& state = *ctx.bindings;
+        for (auto slots : {&state.vertex_resources,&state.resources,&state.compute_resources})
             for (auto& id : *slots)
                 if (overlaps(id,output)) set(id,0,ShaderView,ctx.device);
     }
@@ -1626,13 +1635,16 @@ struct Graphics::Impl {
         const auto first = Dword(c.arg(1)), count = Dword(c.arg(2));
         if (!count) return;
         const bool constants = op.ends_with("ConstantBuffers"), sampling = op.ends_with("Samplers");
-        auto& state = ctx.bindings;
+        auto& state = *ctx.bindings;
         const bool compute = op.starts_with("CS"), writing = op.ends_with("UnorderedAccessViews");
-        auto& slots = writing ? state.unordered :
-                      constants ? (compute ? state.compute_constants :
-                                   op.starts_with("VS") ? state.vertex_constants : state.pixel_constants) :
-                      sampling ? (compute ? state.compute_samplers : state.samplers) :
-                      compute ? state.compute_resources : state.resources;
+        const bool vertex = op.starts_with("VS");
+        std::span<Va> slots;
+        if (writing) slots = state.unordered;
+        else if (constants) slots = compute ? state.compute_constants :
+                                    vertex ? state.vertex_constants : state.pixel_constants;
+        else if (sampling) slots = compute ? state.compute_samplers :
+                                   vertex ? state.vertex_samplers : state.samplers;
+        else slots = compute ? state.compute_resources : vertex ? state.vertex_resources : state.resources;
         if (first >= slots.size() || count > slots.size() - first)
             throw std::runtime_error("D3D11 shader input slot out of range");
         if (op.substr(2, 3) == "Get") {
@@ -1641,7 +1653,7 @@ struct Graphics::Impl {
                 if (auto id = slots[first+i]) ++get(id).references;
             return;
         }
-        std::array<Va, 8> values{};
+        std::array<Va,128> values{};
         memory.read(c.arg(3), values.data(), count*sizeof(Va));
         auto kind = writing ? UnorderedView : constants ? Buffer : sampling ? Sampler : ShaderView;
         for (Dword i = 0; i < count; ++i) {
@@ -1663,7 +1675,7 @@ struct Graphics::Impl {
         }
         // Retain every replacement before unbinding conflicts. In a slot
         // exchange the context may own the only references to both objects.
-        for (auto id : values) if (id) ++get(id).references;
+        for (auto id : std::span(values).first(count)) if (id) ++get(id).references;
         for (Dword i = 0; i < count; ++i) {
             if (writing && values[i]) {
                 unbind_reads(ctx,values[i]);
@@ -1684,7 +1696,7 @@ struct Graphics::Impl {
         std::array<Dword,32> strides{}, offsets{};
         if (start >= ids.size() || count > ids.size()-start)
             throw std::runtime_error("D3D11 vertex input slot out of range");
-        auto& streams = ctx.bindings.streams;
+        auto& streams = ctx.bindings->streams;
         if (reading) {
             for (Dword i = 0; i < count && start+i < streams.size(); ++i) {
                 const auto& input = streams[start+i];
@@ -1730,9 +1742,9 @@ struct Graphics::Impl {
         return image;
     }
 
-    void bind_constants(Object& ctx, const dxbc::Program& program, const std::array<Va,8>& slots,
+    void bind_constants(Object& ctx, const dxbc::Program& program, const std::array<Va,14>& slots,
                         std::array<metal::Vertices,8>& buffers) {
-        for (unsigned i = 0; i < slots.size(); ++i) {
+        for (unsigned i = 0; i < buffers.size(); ++i) {
             if (!program.constants[i]) continue;
             auto label = [&] {
                 const auto* stage = program.stage == dxbc::Stage::Vertex ? "VS" :
@@ -1748,14 +1760,15 @@ struct Graphics::Impl {
         }
     }
 
-    void bind_textures(Object& ctx, const dxbc::Program& program, const std::array<Va,8>& textures,
-                       const std::array<Va,8>& samplers, auto& resources) {
+    void bind_textures(Object& ctx, const dxbc::Program& program, const std::array<Va,128>& textures,
+                       const std::array<Va,16>& samplers, metal::TextureBindings& resources) {
         resources.loads = program.loads;
-        for (unsigned i = 0; i < textures.size(); ++i) {
+        for (unsigned i = 0; i < resources.textures.size(); ++i) {
             const auto bit = 1u << i;
             auto label = [&](const char* type) {
-                return std::string(program.stage == dxbc::Stage::Compute ? "compute " : "pixel ") +
-                       type + std::to_string(i);
+                const auto* stage = program.stage == dxbc::Stage::Vertex ? "vertex " :
+                                    program.stage == dxbc::Stage::Compute ? "compute " : "pixel ";
+                return std::string(stage) + type + std::to_string(i);
             };
             if ((program.textures & bit) && !textures[i])
                 throw std::runtime_error("D3D11 unbound " + label("texture t"));
@@ -1799,7 +1812,7 @@ struct Graphics::Impl {
     }
 
     void dispatch_compute(Object& ctx, Call& c, bool indirect) {
-        const auto& state = ctx.bindings;
+        const auto& state = *ctx.bindings;
         metal::ComputeResources resources;
         if (indirect) {
             const auto& args = get(c.arg(1),Buffer,ctx.device);
@@ -1822,7 +1835,7 @@ struct Graphics::Impl {
         const auto& program = shader.program;
         resources.threads = program.threads;
         bind_constants(ctx,program,state.compute_constants,resources.constants);
-        bind_textures(ctx,program,state.compute_resources,state.compute_samplers,resources);
+        bind_textures(ctx,program,state.compute_resources,state.compute_samplers,resources.input);
         for (unsigned i = 0; i < state.unordered.size(); ++i) {
             if (program.buffer_inputs[i].used) resources.storage[i] =
                 storage_binding(ctx.device,state.compute_resources[i],program.buffer_inputs[i],false,i);
@@ -1845,7 +1858,7 @@ struct Graphics::Impl {
               Dword instances = 1, Dword start_instance = 0,
               const metal::Vertices& indirect = {}, Dword indirect_offset = 0) {
         if (!count || !instances) return;
-        auto& state = ctx.bindings;
+        auto& state = *ctx.bindings;
         auto vp = state.viewport;
         const auto first_target = std::ranges::find_if(state.targets,[](Va id) { return id != 0; });
         if (state.topology != 4 || first_target == state.targets.end() || !state.vertex || !state.pixel)
@@ -1921,7 +1934,8 @@ struct Graphics::Impl {
             resources.index_offset = state.index_offset;
             resources.base_vertex = base;
         }
-        bind_textures(ctx,ps.program,state.resources,state.samplers,resources);
+        bind_textures(ctx,vs.program,state.vertex_resources,state.vertex_samplers,resources.vertex);
+        bind_textures(ctx,ps.program,state.resources,state.samplers,resources.pixel);
         std::uint64_t samples{};
         auto* counter = covered && !ctx.active_queries.empty() ? &samples : nullptr;
         stats.metal_ns += queue->draw(target.texture, vs.shader, ps.shader,
@@ -1957,7 +1971,7 @@ struct Graphics::Impl {
     }
 
     void set_targets(Object& ctx, Call& c) {
-        auto& state = ctx.bindings;
+        auto& state = *ctx.bindings;
         const auto count = Dword(c.arg(1));
         std::array<Va,8> colors{};
         if (count > colors.size()) throw std::runtime_error("D3D11 invalid render target count");
@@ -1992,7 +2006,7 @@ struct Graphics::Impl {
     }
 
     Va pipeline(Name op, Object& ctx, Call& c) {
-        auto& state = ctx.bindings;
+        auto& state = *ctx.bindings;
         if (op == "Draw") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)));
         else if (op == "DrawIndexed") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)), true, std::int32_t(c.arg(3)));
         else if (op == "DrawInstancedIndirect" || op == "DrawIndexedInstancedIndirect")
@@ -2207,7 +2221,7 @@ struct Graphics::Impl {
     }
 
     Va query_command(Name op, Object& ctx, Call& c) {
-        auto& state = ctx.bindings;
+        auto& state = *ctx.bindings;
         const auto id = c.arg(1);
         if (op == "GetPredication") {
             if (c.arg(2)) memory.write(c.arg(2),state.predicate_value);
@@ -2256,7 +2270,7 @@ struct Graphics::Impl {
             op == "SetPredication" || op == "GetPredication") return query_command(op,ctx,c);
         // D3D11.3 functional spec §20.2. State changes and Map/Unmap
         // remain active when rendering and transfers are predicated away.
-        const auto& state = ctx.bindings;
+        const auto& state = *ctx.bindings;
         if (state.predicate && (op.starts_with("Draw") || op.starts_with("Copy") || op.starts_with("Dispatch") ||
             op == "ClearRenderTargetView" || op == "ClearDepthStencilView" ||
             op == "UpdateSubresource" || op == "GenerateMips") &&

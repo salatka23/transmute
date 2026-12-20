@@ -39,7 +39,7 @@ struct PixelFormatInfo {
     GLenum describe(GLenum format, GLenum type, bool framebuffer) {
         unsigned n{};
         switch (format) {
-        case GL_DEPTH_COMPONENT:
+        case GL_DEPTH_COMPONENT: case GL_STENCIL_INDEX:
             if (!framebuffer) return GL_INVALID_ENUM;
             n=1; break;
         case GL_RED: case GL_GREEN: case GL_BLUE: case GL_ALPHA: case GL_LUMINANCE: n=1; break;

@@ -258,8 +258,11 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
         if (has_vertex_id) parameter("uint tm_vid [[vertex_id]]");
         if (has_instance_id) parameter("uint tm_iid [[instance_id]]");
         program.generated_ids = has_vertex_id || has_instance_id;
-        if (program.generated_ids) parameter("constant uint2& tm_base [[buffer(0)]]");
-        if (program.loads) parameter("constant uint& tm_implicit_alpha [[buffer(0)]]");
+        // The vertex-stage built-ins share one constant binding, even
+        // when a texture load also consumes SV_VertexID or SV_InstanceID.
+        if (vertex && (program.generated_ids || program.loads))
+            parameter("constant uint4& tm_base [[buffer(0)]]");
+        else if (program.loads) parameter("constant uint& tm_implicit_alpha [[buffer(0)]]");
         if (buffer_access) parameter("constant uint4* tm_bounds [[buffer(25)]]");
         for (unsigned i = 0; i < 8; ++i) {
             const auto slot = std::to_string(i);
@@ -295,6 +298,7 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
             }
         }
         program.msl += compute ? ") {\n" : ") {\nOutputs dst = {};\n";
+        if (vertex && program.loads) program.msl += "const uint tm_implicit_alpha = tm_base.z;\n";
         // Register lifetimes span branches. The zero initializer keeps
         // unused vector lanes well defined in the generated Metal code.
         for (unsigned i = 0; i < temporaries; ++i)
@@ -374,7 +378,6 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
             return;
         }
         if (opcode == 88 || opcode == 90) {
-            check(!vertex);
             if (opcode == 88) { // dcl_resource, float4
                 auto index = operand(words, 0x107000);
                 const bool cube = controls == 6 || controls == 10;
@@ -508,7 +511,7 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
     }
 
     std::string sample(Words& words, bool explicit_lod) {
-        check(!vertex && (!compute || explicit_lod));
+        check(explicit_lod || (!vertex && !compute)); // only fragments provide implicit gradients
         const auto coordinates = source(words);
         const auto shape = words.read(), texture = words.read();
         check((shape & ~0xff0u) == 0x107006 && texture < 8 &&
@@ -533,7 +536,6 @@ inline void tm_write_words(device uint* base, uint4 bounds, uint element, uint o
     }
 
     std::string load(Words& words) {
-        check(!vertex);
         auto coords = source(words,false,false);
         const auto shape = words.read(), texture = words.read();
         check((shape & ~0xff0u) == 0x107006 && texture < 8 &&

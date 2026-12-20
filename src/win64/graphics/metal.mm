@@ -524,16 +524,16 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
         auto encoder = [commands computeCommandEncoder];
         if (!encoder) throw std::runtime_error("Metal compute encoder unavailable");
         [encoder setComputePipelineState:shader->compute];
-        if (resources.loads) {
-            const auto alpha = implicit_alpha(resources.textures,resources.loads);
+        if (resources.input.loads) {
+            const auto alpha = implicit_alpha(resources.input.textures,resources.input.loads);
             [encoder setBytes:&alpha length:sizeof(alpha) atIndex:0];
         }
         // Separate SRV and UAV register spaces. Slot 0 in the buffer
         // namespace carries the format mask, as in the fragment stage.
-        for (unsigned i = 0; i < resources.textures.size(); ++i) {
-            if (const auto& texture = resources.textures[i]) [encoder setTexture:texture->object atIndex:i];
+        for (unsigned i = 0; i < resources.input.textures.size(); ++i) {
+            if (const auto& texture = resources.input.textures[i]) [encoder setTexture:texture->object atIndex:i];
             if (const auto& output = resources.outputs[i]) [encoder setTexture:output->object atIndex:i+8];
-            if (const auto& sampler = resources.samplers[i]) [encoder setSamplerState:sampler->object atIndex:i];
+            if (const auto& sampler = resources.input.samplers[i]) [encoder setSamplerState:sampler->object atIndex:i];
             if (const auto& buffer = resources.constants[i]) [encoder setBuffer:buffer->object offset:0 atIndex:i+1];
         }
         if (has_storage) {
@@ -742,27 +742,32 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         [encoder setDepthClipMode:raster.depth_clip ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
         if (raster.scissor && !empty)
             [encoder setScissorRect:MTLScissorRect{raster.x, raster.y, raster.width, raster.height}];
-        if (resources.generated_ids) {
+        if (resources.generated_ids || resources.vertex.loads) {
             // D3D11 IDs are relative to the draw or raw index. Metal has
             // already added vertexStart/baseVertex and baseInstance.
             const std::uint32_t bases[] = {
                 resources.indices ? std::uint32_t(resources.base_vertex) : first,
-                rebase ? 0u : resources.first_instance
+                rebase ? 0u : resources.first_instance,
+                implicit_alpha(resources.vertex.textures,resources.vertex.loads), 0u
             };
             [encoder setVertexBytes:bases length:sizeof(bases) atIndex:0];
         }
-        if (resources.loads) {
-            const auto alpha = implicit_alpha(resources.textures,resources.loads);
+        if (resources.pixel.loads) {
+            const auto alpha = implicit_alpha(resources.pixel.textures,resources.pixel.loads);
             [encoder setFragmentBytes:&alpha length:sizeof(alpha) atIndex:0];
         }
-        for (unsigned i = 0; i < resources.textures.size(); ++i) {
+        for (unsigned i = 0; i < resources.pixel.textures.size(); ++i) {
             if (const auto& constants = resources.vertex_constants[i])
                 [encoder setVertexBuffer:constants->object offset:0 atIndex:i+1];
             if (const auto& constants = resources.pixel_constants[i])
                 [encoder setFragmentBuffer:constants->object offset:0 atIndex:i+1];
-            if (const auto& tex = resources.textures[i])
+            if (const auto& tex = resources.vertex.textures[i])
+                [encoder setVertexTexture:tex->object atIndex:i];
+            if (const auto& sampler = resources.vertex.samplers[i])
+                [encoder setVertexSamplerState:sampler->object atIndex:i];
+            if (const auto& tex = resources.pixel.textures[i])
                 [encoder setFragmentTexture:tex->object atIndex:i];
-            if (const auto& sampler = resources.samplers[i])
+            if (const auto& sampler = resources.pixel.samplers[i])
                 [encoder setFragmentSamplerState:sampler->object atIndex:i];
         }
         if (const auto& indices = resources.indices) {

@@ -974,7 +974,14 @@ win64_fixture(gl_texture SOURCE "${graphics_tests}/gl_texture.c" SUBSYSTEM windo
 add_test(NAME win64_m6_gl_texture COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl_texture.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl_texture.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_gl_texture PROPERTIES TIMEOUT 65)
-foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect queries dxgi flip formats postprocess compute_gpu storage flow blocks cubes mrt)
+win64_import_library(gl_lighting "${graphics_tests}")
+win64_fixture(gl_lighting SOURCE "${graphics_tests}/gl_lighting.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gl_opengl32.lib" "${guest_dir}/gl_gdi32.lib" "${guest_dir}/gl_arrays.lib" "${guest_dir}/gl_lighting.lib"
+    HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+add_test(NAME win64_m6_gl_lighting COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl_lighting.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl_lighting.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_gl_lighting PROPERTIES TIMEOUT 65)
+foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect queries dxgi flip formats postprocess compute_gpu storage flow blocks cubes mrt vertex_fetch)
     set(graphics_imports "")
     if(program MATCHES "^(dxgi|flip|formats|postprocess|compute_gpu|storage|flow)$")
         list(APPEND graphics_imports "${guest_dir}/dxgi.lib")
@@ -983,7 +990,7 @@ foreach(program d3d11 triangle swapchain texture composite dynamic depth instanc
     if(program MATCHES "^(compute_gpu|storage|flow)$")
         list(APPEND graphics_headers "${graphics_tests}/compute.h")
     endif()
-    if(program MATCHES "^(texture|composite|dynamic|depth|instanced|mipmaps|lighting|indirect|queries|dxgi|flip|formats|postprocess|compute_gpu|storage|flow|blocks|cubes|mrt)$")
+    if(program MATCHES "^(texture|composite|dynamic|depth|instanced|mipmaps|lighting|indirect|queries|dxgi|flip|formats|postprocess|compute_gpu|storage|flow|blocks|cubes|mrt|vertex_fetch)$")
         list(APPEND graphics_headers "${graphics_tests}/quad.h")
     endif()
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
