@@ -165,6 +165,9 @@ win64_fixture(descriptor LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_descriptor descriptor)
 win64_fixture(type_names LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_type_names type_names)
+win64_import_library(msvcp_sync)
+win64_fixture(stl_sync LIBS "${kernel_lib}" "${guest_dir}/msvcp_sync.lib" HEADERS "${api_header}")
+win64_integration(m3_stl_sync stl_sync)
 win64_fixture(jit_smc SOURCE "${guest_dir}/jit_smc.c" ENTRY main LIBS "${kernel_lib}" "${crt_lib}"
     HEADERS "${api_header}" "${guest_source}/fx_compat.h")
 win64_fixture(seh LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"

@@ -47,6 +47,7 @@ EXPECTED = {
     "release_thread": b"worker released DLL, status and detach sequence OK\n",
     "delay": b"guest delay load and missing optional DLL OK\n",
     "exit_table": b"DLL-owned exit table OK\n",
+    "stl_sync": b"C++ locks, conditions and thread lifecycle OK\n",
     "type_names": b"scoped CRT type name cache cleanup OK\n",
     "descriptor": b"guest security descriptor fields OK\n",
     "thread_times": b"thread CPU times and guest priorities OK\n",
@@ -135,6 +136,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert (Path(root) / "Users/Transmute/AppData/Roaming").is_dir()
             if image.stem == "once":
                 assert s["workers"] == 1 and s["callbacks"] == 2, s
+            if image.stem == "stl_sync":
+                assert s["workers"] == 3 and not s["exceptions"], s
             if image.stem == "threads_tls":
                 assert s["workers"] == 1 and s["tls_callbacks"] == 4, s
             if image.stem == "file_io":

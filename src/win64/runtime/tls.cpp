@@ -108,6 +108,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
     const auto allocation = memory_.read<Va>(teb+0x10)-page_size;
     const auto size = memory_.read<Va>(teb+8)-allocation;
     auto cleanup = [&] {
+        stl_sync_.discard(id);
         com_.thread_exit(teb);
         std::lock_guard lock(tls_mutex_);
         std::erase(tebs_,teb);
@@ -132,6 +133,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
         t.exited = false;
         destroy_fls(t);
+        stl_sync_.thread_exit(threads_,id);
         std::lock_guard lock(modules_mutex_);
         const auto order = order_;
         for (auto it=order.rbegin(); it!=order.rend(); ++it)
