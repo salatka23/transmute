@@ -140,3 +140,5 @@ EXPORTS
     GetClassNameA
     GetWindowTextA
     MoveWindow
+    DrawTextW
+    DrawTextExW

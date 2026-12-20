@@ -33,3 +33,13 @@ EXPORTS
     SetStretchBltMode
     PatBlt
     StretchDIBits
+    SetTextAlign
+    GetTextAlign
+    MoveToEx
+    GetCurrentPositionEx
+    SetROP2
+    GetROP2
+    SetBkColor
+    GetTextExtentExPointA
+    ExtTextOutW
+    ExtTextOutA

@@ -9,6 +9,7 @@
 #include "win64/gui/controls.hpp"
 #include "win64/gui/events.hpp"
 #include "win64/gui/theme.hpp"
+#include "win64/gui/text.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -216,7 +217,9 @@ static_assert(sizeof(Pen) == 16);
 struct DcState {
     Region clip;
     Color ink{}, background{0xffffff};
-    int mode{2}, stretch{1};
+    int mode{2}, stretch{1}, rop2{13};
+    Word align{};
+    Point current{};
     Va bitmap{};
     Va font{gdi::stock + 13}, pen{gdi::stock + 7}, brush{gdi::stock};
 };
@@ -318,6 +321,24 @@ struct Gui::Impl {
         auto found = dcs.find(c.arg(0));
         if (found == dcs.end()) return fail(c, 6);
         auto& dc = found->second;
+        if (name == "SetTextAlign") return std::exchange(dc.align, Word(c.arg(1)) & 0x11fu);
+        if (name == "GetTextAlign") return dc.align;
+        if (name == "GetROP2") return dc.rop2;
+        if (name == "SetROP2") {
+            int mode = int(c.arg(1));
+            if (mode < 1 || mode > 16) return fail(c, 87);
+            return std::exchange(dc.rop2, mode);
+        }
+        if (name == "MoveToEx") {
+            if (c.arg(3)) c.memory.write(c.arg(3), dc.current);
+            dc.current = {int(c.arg(1)), int(c.arg(2))};
+            return 1;
+        }
+        if (name == "GetCurrentPositionEx") {
+            if (!c.arg(1)) return fail(c, 87);
+            c.memory.write(c.arg(1), dc.current);
+            return 1;
+        }
         if (name == "SetStretchBltMode") {
             int mode = int(c.arg(1));
             if (mode < 1 || mode > 4) return fail(c, 87);
@@ -1263,15 +1284,10 @@ struct Gui::Impl {
             return mode == 1 || mode == 2 ? std::exchange(dc.mode, mode) : 0;
         }
         if (name.starts_with("GetTextExtent")) return measure(name, c, dc);
-        auto length = Word(c.arg(4));
-        if (length > 65535) return fail(c, 87);
-        std::u16string text(length, 0);
-        if (length) c.memory.read(c.arg(3), text.data(), length * 2);
-        for (auto rect : dc.clip) bitmaps.prepare(dc.bitmap, rect);
-        surface.text(dc.clip, int(c.arg(1)), int(c.arg(2)), text, dc.ink, dc.background, dc.mode == 2,
-                     gdi::style(fonts.at(dc.font)));
-        for (auto rect : dc.clip) bitmaps.publish(dc.bitmap, rect);
-        return 1;
+        gdi::Text text{target(it->first), bitmaps, gdi::style(fonts.at(dc.font)),
+                       dc.mode == 2, dc.align, dc.current.x, dc.current.y};
+        if (name.starts_with("DrawText")) return text.formatted(c, name == "DrawTextExW");
+        return text.output(c, name.ends_with('W'), name.starts_with("Ext"));
     }
 
     Va default_proc(Call& c, const Hwnd& win, Word id, Va first, Va second) {
@@ -1421,7 +1437,9 @@ struct Gui::Impl {
             auto id = gdi::stock + Word(c.arg(0));
             return fonts.contains(id) || pens.contains(id) || brushes.contains(id) ? id : 0;
         }
-        if (name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
+        if (name == "SetTextAlign" || name == "GetTextAlign" || name == "MoveToEx" ||
+            name == "GetCurrentPositionEx" || name == "SetROP2" || name == "GetROP2" ||
+            name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
             name == "GetTextMetricsW" || name == "GetTextMetricsA") return drawing_state(name, c);
         if (name == "CreateSolidBrush") {
             auto brush = handle();
@@ -1463,7 +1481,8 @@ struct Gui::Impl {
         }
         if (name == "FillRect" || name == "GetPixel" || name == "SetPixel" ||
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
-            name.starts_with("GetTextExtent") || name == "TextOutW") return draw(name, c);
+            name.starts_with("GetTextExtent") || name.starts_with("DrawText") ||
+            name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
         if (name == "GetDeviceCaps") return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1))) : 0;
         if (name == "GetDC" && !c.arg(0)) {
             if (!desktop_dc) {
@@ -1709,11 +1728,13 @@ bool Gui::supports(std::string_view name) {
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
         "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
+        "SetTextAlign", "GetTextAlign", "MoveToEx", "GetCurrentPositionEx", "SetROP2", "GetROP2",
         "CreateCompatibleDC", "DeleteDC", "SetStretchBltMode",
         "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",
         "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32A", "GetTextExtentExPointW",
         "GetTextExtentExPointA", "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "GetPixel", "SetPixel", "SetTextColor",
-        "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW"
+        "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
+        "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
     return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name);
