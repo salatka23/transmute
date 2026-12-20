@@ -224,13 +224,15 @@ win64_integration(shell shell)
 
 set(graphics_tests "${PROJECT_SOURCE_DIR}/tests/win64/graphics")
 win64_import_library(d3d11 "${graphics_tests}")
-win64_fixture(d3d11 SOURCE "${graphics_tests}/d3d11.c"
+foreach(program d3d11 triangle)
+win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
     LIBS "${kernel_lib}" "${guest_dir}/d3d11.lib" HEADERS "${api_header}"
     FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
-add_test(NAME win64_m6_d3d11 COMMAND "${Python3_EXECUTABLE}"
-    "${graphics_tests}/d3d11.py" "$<TARGET_FILE:transmute-win64>"
-    "${guest_dir}/d3d11.exe" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(win64_m6_d3d11 PROPERTIES TIMEOUT 65)
+add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}"
+    "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/${program}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
+endforeach()
 
 add_test(NAME win64_persistent_cache COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/win64/jit/persistent.py" "$<TARGET_FILE:transmute-win64>"

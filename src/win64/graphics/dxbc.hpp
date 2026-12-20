@@ -1,0 +1,28 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace transmute::win64::dxbc {
+
+enum class Stage { Vertex, Pixel };
+struct Semantic {
+    std::string name;
+    unsigned index{}, reg{}, system{};
+    bool operator==(const Semantic&) const = default;
+};
+struct Program {
+    Stage stage{};
+    std::vector<Semantic> inputs, outputs;
+    std::string msl;
+};
+
+// Restricted DXContainer 1.0, SHDR shader model 4.0, float4 registers.
+// Unknown instruction, operand, declaration or interface forms are rejected.
+std::optional<Program> translate(std::span<const std::byte> container, Stage stage);
+
+} // namespace transmute::win64::dxbc

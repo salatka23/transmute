@@ -14,6 +14,16 @@ public:
     bool render_target{};
 };
 
+class Function {
+public:
+    id<MTLFunction> object;
+};
+
+class Buffer {
+public:
+    id<MTLBuffer> object;
+};
+
 struct Queue::Impl {
     id<MTLDevice> device;
     id<MTLCommandQueue> commands;
@@ -104,6 +114,88 @@ std::uint64_t Queue::copy(const Image& dst, const Image& src) {
         if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
         [blit copyFromTexture:src->object toTexture:dst->object];
         [blit endEncoding];
+        return complete(commands);
+    }
+}
+
+Shader Queue::compile(std::string_view source, bool vertex) {
+    @autoreleasepool {
+        auto* text = [[NSString alloc] initWithBytes:source.data() length:source.size()
+                                           encoding:NSUTF8StringEncoding];
+        if (!text) throw std::invalid_argument("invalid generated MSL");
+        NSError* error = nil;
+        auto library = [impl_->device newLibraryWithSource:text options:nil error:&error];
+        if (!library) {
+            const auto* detail = error.localizedDescription.UTF8String;
+            throw std::runtime_error(detail ? detail : "Metal shader compilation failed");
+        }
+        auto function = std::make_shared<Function>();
+        function->object = [library newFunctionWithName:vertex ? @"tm_vertex" : @"tm_pixel"];
+        if (!function->object) throw std::runtime_error("generated Metal function unavailable");
+        return function;
+    }
+}
+
+Vertices Queue::vertices(std::span<const std::byte> bytes) {
+    if (bytes.empty()) throw std::invalid_argument("empty Metal vertex buffer");
+    @autoreleasepool {
+        auto buffer = std::make_shared<Buffer>();
+        buffer->object = [impl_->device newBufferWithBytes:bytes.data() length:bytes.size()
+                                                   options:MTLResourceStorageModeShared];
+        if (!buffer->object) throw std::bad_alloc();
+        return buffer;
+    }
+}
+
+std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader& pixel,
+                          const Vertices& buffer, std::span<const Attribute> attributes,
+                          const Viewport& viewport, unsigned stride, unsigned offset,
+                          unsigned first, unsigned count) {
+    if (!image || !image->render_target || !vertex || !pixel || !buffer || !count ||
+        attributes.empty() || !stride || stride > 2048 || stride % 4 || offset % 4)
+        throw std::invalid_argument("incomplete Metal draw");
+    @autoreleasepool {
+        auto* inputs = [MTLVertexDescriptor vertexDescriptor];
+        inputs.layouts[0].stride = stride;
+        inputs.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        inputs.layouts[0].stepRate = 1;
+        const auto last = (std::uint64_t{first} + count - 1) * stride + offset;
+        for (auto attr : attributes) {
+            if (attr.index >= 8 || attr.offset > stride || stride - attr.offset < 16 ||
+                last + attr.offset + 16 > buffer->object.length)
+                throw std::invalid_argument("vertex fetch outside Metal buffer");
+            auto* slot = inputs.attributes[attr.index];
+            slot.format = MTLVertexFormatFloat4;
+            slot.offset = attr.offset;
+            slot.bufferIndex = 0;
+        }
+        auto* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexDescriptor = inputs;
+        desc.vertexFunction = vertex->object;
+        desc.fragmentFunction = pixel->object;
+        desc.colorAttachments[0].pixelFormat = image->object.pixelFormat;
+        NSError* error = nil;
+        auto pipeline = [impl_->device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (!pipeline) {
+            const auto* detail = error.localizedDescription.UTF8String;
+            throw std::runtime_error(detail ? detail : "Metal pipeline compilation failed");
+        }
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto* color = pass.colorAttachments[0];
+        color.texture = image->object;
+        color.loadAction = MTLLoadActionLoad;
+        color.storeAction = MTLStoreActionStore;
+        auto commands = [impl_->commands commandBuffer];
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) throw std::runtime_error("Metal draw encoder unavailable");
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setVertexBuffer:buffer->object offset:offset atIndex:0];
+        [encoder setViewport:MTLViewport{viewport.left, viewport.top, viewport.width, viewport.height,
+                                         viewport.near_z, viewport.far_z}];
+        [encoder setFrontFacingWinding:MTLWindingClockwise];
+        [encoder setCullMode:MTLCullModeBack];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
+        [encoder endEncoding];
         return complete(commands);
     }
 }

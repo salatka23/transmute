@@ -6,12 +6,19 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace transmute::win64::metal {
 
 enum class Format { Rgba8, Bgra8 };
 class Texture;
 using Image = std::shared_ptr<Texture>;
+class Function;
+class Buffer;
+using Shader = std::shared_ptr<Function>;
+using Vertices = std::shared_ptr<Buffer>;
+struct Attribute { unsigned index, offset; };
+struct Viewport { float left, top, width, height, near_z, far_z; };
 
 // Headless GPU operations only. No NSApplication, display, window or
 // drawable is created. All host Metal pointers stay inside metal.mm.
@@ -27,6 +34,12 @@ public:
     std::uint64_t clear(const Image& image, const std::array<float, 4>& rgba);
     std::uint64_t copy(const Image& dst, const Image& src);
     void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch);
+    Shader compile(std::string_view msl, bool vertex);
+    Vertices vertices(std::span<const std::byte> bytes);
+    std::uint64_t draw(const Image& image, const Shader& vertex, const Shader& pixel,
+                       const Vertices& buffer, std::span<const Attribute> attributes,
+                       const Viewport& viewport, unsigned stride, unsigned offset,
+                       unsigned first, unsigned count);
     void upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch);
 
 private:

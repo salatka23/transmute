@@ -15,6 +15,7 @@ struct GraphicsStats {
     Va metal_ns{};       // wall-clock time from commit through completion
     Va readback_bytes{}; // logical bytes, excluding row padding
     Va live_objects{};
+    Va metal_draws{}, translated_shaders{};
 };
 
 class Graphics {

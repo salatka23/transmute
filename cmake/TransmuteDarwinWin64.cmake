@@ -37,7 +37,8 @@ target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_L
 target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files
     "-framework AppKit" "-framework CoreGraphics" "-framework CoreText")
 
-add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/metal.mm)
+add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
+    src/win64/graphics/metal.mm)
 set_target_properties(win64_graphics PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_graphics PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE "-framework Metal" "-framework Foundation")

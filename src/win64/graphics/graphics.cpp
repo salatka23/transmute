@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/graphics/metal.hpp"
+#include "win64/graphics/dxbc.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace transmute::win64 {
@@ -21,9 +23,9 @@ constexpr Dword no_memory = 0x8007000e, unsupported = 0x887a0004, invalid_call =
 constexpr Dword render_target = 0x20, shader_resource = 8, staging = 3;
 constexpr Dword cpu_read = 0x20000, cpu_write = 0x10000;
 constexpr Dword rgba8 = 28, bgra8 = 87, view_texture2d = 4;
-constexpr Va texture_budget = 512ull << 20;
+constexpr Va graphics_budget = 512ull << 20;
 
-enum Kind : unsigned { Device, Context, Texture, View, KindCount };
+enum Kind : unsigned { Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, KindCount };
 struct Failure { Dword code; };
 
 struct Guid {
@@ -40,7 +42,11 @@ constexpr Guid interfaces[KindCount] = {
     {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}},
     {0xc0bfa96c,0xe089,0x44fb,{0x8e,0xaf,0x26,0xf8,0x79,0x61,0x90,0xda}},
     {0x6f15aaf2,0xd208,0x4e89,{0x9a,0xb4,0x48,0x95,0x35,0xd3,0x4f,0x9c}},
-    {0xdfdba067,0x0b8d,0x4865,{0x87,0x5b,0xd7,0xb4,0x51,0x6c,0xc1,0x64}}
+    {0xdfdba067,0x0b8d,0x4865,{0x87,0x5b,0xd7,0xb4,0x51,0x6c,0xc1,0x64}},
+    {0x48570b85,0xd1ee,0x4fcd,{0xa2,0x50,0xeb,0x35,0x07,0x22,0xb0,0x37}},
+    {0xe4819ddc,0x4cf0,0x4025,{0xbd,0x26,0x5d,0xe8,0x2a,0x3e,0x07,0xb7}},
+    {0x3b301d64,0xd678,0x4289,{0x88,0x97,0x22,0xf8,0x92,0x8b,0x72,0xf3}},
+    {0xea82e40d,0x51dc,0x4f33,{0x93,0xd4,0xdb,0x7c,0x91,0x25,0xae,0x8c}}
 };
 
 struct Description {
@@ -49,6 +55,16 @@ struct Description {
 };
 struct Mapping { Va address{}; Dword pitch{}, size{}; };
 static_assert(sizeof(Guid) == 16 && sizeof(Description) == 44 && sizeof(Mapping) == 16);
+
+struct InputElement { Va name; Dword index, format, slot, offset, classification, step; };
+struct BufferDescription { Dword size, usage, bind, cpu, misc, stride; };
+static_assert(sizeof(InputElement) == 32 && sizeof(BufferDescription) == 24 && sizeof(metal::Viewport) == 24);
+
+struct DrawState {
+    Va target{}, layout{}, vertices{}, vertex{}, pixel{};
+    Dword topology{}, stride{}, offset{};
+    metal::Viewport viewport{};
+};
 
 struct Object {
     Kind kind{};
@@ -59,6 +75,12 @@ struct Object {
     metal::Image texture;
     Mapping mapping;
     Dword map_mode{};
+    DrawState bindings;
+    BufferDescription buffer_desc{};
+    metal::Vertices buffer;
+    metal::Shader shader;
+    dxbc::Program program;
+    std::vector<metal::Attribute> attributes;
 };
 
 // Vtables contain only guest service tokens. Unsupported entries keep their
@@ -66,24 +88,32 @@ struct Object {
 struct Slot { unsigned index; Name name; };
 constexpr Slot common[] = {{0,"QueryInterface"},{1,"AddRef"},{2,"Release"}};
 constexpr Slot device[] = {
-    {5,"CreateTexture2D"}, {9,"CreateRenderTargetView"}, {37,"GetFeatureLevel"},
+    {3,"CreateBuffer"}, {5,"CreateTexture2D"}, {9,"CreateRenderTargetView"}, {11,"CreateInputLayout"},
+    {12,"CreateVertexShader"}, {15,"CreatePixelShader"}, {37,"GetFeatureLevel"},
     {38,"GetCreationFlags"}, {39,"GetDeviceRemovedReason"}, {40,"GetImmediateContext"}
 };
 constexpr Slot context[] = {
-    {3,"GetDevice"}, {14,"Map"}, {15,"Unmap"}, {47,"CopyResource"}, {50,"ClearRenderTargetView"},
+    {3,"GetDevice"}, {9,"PSSetShader"}, {11,"VSSetShader"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
+    {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {24,"IASetPrimitiveTopology"},
+    {33,"OMSetRenderTargets"}, {44,"RSSetViewports"}, {47,"CopyResource"}, {50,"ClearRenderTargetView"},
+    {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
+constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
+constexpr Slot device_child[] = {{3,"GetDevice"}};
 constexpr Slot view[] = {{3,"GetDevice"}, {7,"GetResource"}, {8,"ViewDescription"}};
 struct Interface { Name name; unsigned count; std::span<const Slot> slots; };
 constexpr Interface layout[KindCount] = {
     {"ID3D11Device",43,device}, {"ID3D11DeviceContext",115,context},
-    {"ID3D11Texture2D",11,texture}, {"ID3D11RenderTargetView",9,view}
+    {"ID3D11Texture2D",11,texture}, {"ID3D11RenderTargetView",9,view},
+    {"ID3D11Buffer",11,buffer}, {"ID3D11InputLayout",7,device_child},
+    {"ID3D11VertexShader",7,device_child}, {"ID3D11PixelShader",7,device_child}
 };
 
 bool accepts(Kind kind, const Guid& id) {
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
-           (kind == Texture && id == resource) || (kind == View && id == base_view);
+           ((kind == Texture || kind == Buffer) && id == resource) || (kind == View && id == base_view);
 }
 
 Dword feature_level(Call& c) {
@@ -109,7 +139,7 @@ struct Graphics::Impl {
     std::array<Va, KindCount> tables{};
     std::map<Va, Object> objects;
     GraphicsStats stats;
-    Va texture_bytes{};
+    Va allocated_bytes{};
 
     Impl(Memory& memory, VirtualMemory& vm) : memory(memory), vm(vm) {}
 
@@ -167,8 +197,12 @@ struct Graphics::Impl {
         auto& o = get(p);
         if (--o.references) return o.references;
         const auto owner = o.resource ? o.resource : o.device;
-        if (o.kind == Context) get(o.device).context = 0;
-        if (o.kind == Texture) texture_bytes -= o.desc.size();
+        if (o.kind == Context) {
+            get(o.device).context = 0;
+            clear_state(o);
+        }
+        if (o.kind == Buffer) allocated_bytes -= o.buffer_desc.size;
+        if (o.kind == Texture) allocated_bytes -= o.desc.size();
         if (o.mapping.address) vm.release(o.mapping.address);
         objects.erase(p);
         vm.release(p);
@@ -229,7 +263,7 @@ struct Graphics::Impl {
             if (desc.bind || !desc.cpu || desc.cpu & ~(cpu_read | cpu_write)) return invalid;
         } else if (desc.usage != 0 || desc.cpu || (desc.bind & ~(render_target | shader_resource))) return unsupported;
         if (!out) return 1; // S_FALSE, descriptor validation without creation
-        if (texture_bytes + desc.size() > texture_budget) return no_memory;
+        if (allocated_bytes + desc.size() > graphics_budget) return no_memory;
         auto format = desc.format == rgba8 ? metal::Format::Rgba8 : metal::Format::Bgra8;
         auto image = queue->texture(desc.width, desc.height, format, desc.bind & render_target);
         if (auto initial = c.arg(2)) {
@@ -246,7 +280,7 @@ struct Graphics::Impl {
         auto& o = get(p);
         o.desc = desc;
         o.texture = std::move(image);
-        texture_bytes += desc.size();
+        allocated_bytes += desc.size();
         memory.write(out, p);
         return 0;
     }
@@ -309,6 +343,160 @@ struct Graphics::Impl {
         mapping = {};
     }
 
+    dxbc::Program program(Va address, Va length, dxbc::Stage stage) {
+        if (!address || !length || length > (1u << 20)) throw Failure{invalid};
+        std::vector<std::byte> bytes(length);
+        memory.read(address, bytes.data(), bytes.size());
+        auto result = dxbc::translate(bytes, stage);
+        if (!result) throw Failure{invalid};
+        return std::move(*result);
+    }
+
+    Va create_shader(Va d, Call& c, bool vertex) {
+        const auto out = c.arg(4);
+        if (out) memory.write(out, Va{});
+        if (c.arg(3)) return unsupported;
+        auto code = program(c.arg(1), c.arg(2), vertex ? dxbc::Stage::Vertex : dxbc::Stage::Pixel);
+        if (!out) return 1;
+        auto fn = queue->compile(code.msl, vertex);
+        auto p = create(vertex ? VertexShader : PixelShader, d);
+        auto& o = get(p);
+        o.program = std::move(code);
+        o.shader = std::move(fn);
+        memory.write(out, p);
+        ++stats.translated_shaders;
+        return 0;
+    }
+
+    Va create_layout(Va d, Call& c) {
+        const auto out = c.arg(5);
+        if (out) memory.write(out, Va{});
+        auto code = program(c.arg(3), c.arg(4), dxbc::Stage::Vertex);
+        auto count = Dword(c.arg(2));
+        if (!count || count != code.inputs.size()) return invalid;
+        std::vector<metal::Attribute> attributes;
+        Dword end{};
+        for (unsigned i = 0; i < count; ++i) {
+            const auto element = memory.read<InputElement>(c.arg(1) + i * sizeof(InputElement));
+            if (element.format != 2 || element.slot || element.classification || element.step) return unsupported;
+            std::string name;
+            for (unsigned j = 0; j <= 64; ++j) {
+                auto ch = memory.read<char>(element.name + j);
+                if (!ch) break;
+                if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+                name.push_back(ch);
+            }
+            auto match = std::ranges::find_if(code.inputs, [&](const auto& sem) {
+                return sem.name == name && sem.index == element.index;
+            });
+            if (match == code.inputs.end() ||
+                std::ranges::find(attributes, match->reg, &metal::Attribute::index) != attributes.end()) return invalid;
+            const auto offset = element.offset == UINT32_MAX ? end : element.offset;
+            if (offset > 2032 || offset % 4) return invalid;
+            attributes.push_back({match->reg, offset});
+            end = offset + 16;
+        }
+        if (!out) return 1;
+        auto p = create(Layout, d);
+        auto& o = get(p);
+        o.program = std::move(code);
+        o.attributes = std::move(attributes);
+        memory.write(out, p);
+        return 0;
+    }
+
+    Va create_buffer(Va d, Call& c) {
+        const auto out = c.arg(3);
+        if (out) memory.write(out, Va{});
+        const auto desc = memory.read<BufferDescription>(c.arg(1));
+        if (!desc.size || !c.arg(2)) return invalid;
+        if (desc.bind != 1 || desc.usage > 1 || desc.cpu || desc.misc || desc.stride) return unsupported;
+        const auto source = memory.read<Va>(c.arg(2));
+        if (!source) return invalid;
+        if (!out) return 1;
+        if (allocated_bytes + desc.size > graphics_budget) return no_memory;
+        std::vector<std::byte> data(desc.size);
+        memory.read(source, data.data(), data.size());
+        auto buffer = queue->vertices(data);
+        const auto p = create(Buffer, d);
+        auto& o = get(p);
+        o.buffer = std::move(buffer);
+        o.buffer_desc = desc;
+        allocated_bytes += desc.size;
+        memory.write(out, p);
+        return 0;
+    }
+
+    void set(Va& slot, Va target, Kind kind, Va owner) {
+        if (target) ++get(target, kind, owner).references;
+        auto old = std::exchange(slot, target);
+        if (old) release(old);
+    }
+
+    void clear_state(Object& ctx) {
+        auto state = std::exchange(ctx.bindings, DrawState{});
+        for (auto object : {state.target, state.layout, state.vertices, state.vertex, state.pixel})
+            if (object) release(object);
+    }
+
+    void draw(Object& ctx, Dword count, Dword first) {
+        if (!count) return;
+        auto& state = ctx.bindings;
+        auto vp = state.viewport;
+        if (state.topology != 4 || !state.target || !state.vertex || !state.pixel ||
+            !state.vertices || !state.layout || !state.stride)
+            throw std::runtime_error("D3D11.Draw needs a complete triangle-list pipeline");
+        auto& target = get(get(state.target).resource);
+        auto& vs = get(state.vertex);
+        auto& ps = get(state.pixel);
+        auto& layout = get(state.layout);
+        auto& vb = get(state.vertices);
+        if (!(vp.left >= 0 && vp.top >= 0 && vp.width > 0 && vp.height > 0 &&
+              vp.left + vp.width <= target.desc.width && vp.top + vp.height <= target.desc.height &&
+              vp.near_z >= 0 && vp.near_z <= vp.far_z && vp.far_z <= 1))
+            throw std::runtime_error("D3D11.Draw unsupported viewport");
+        if (layout.program.inputs != vs.program.inputs)
+            throw std::runtime_error("D3D11.Draw vertex shader and input signature differ");
+        for (const auto& input : ps.program.inputs) {
+            if (std::ranges::find(vs.program.outputs, input) == vs.program.outputs.end())
+                throw std::runtime_error("D3D11.Draw unmatched shader varying");
+        }
+        stats.metal_ns += queue->draw(target.texture, vs.shader, ps.shader, vb.buffer,
+            layout.attributes, vp, state.stride, state.offset, first, count);
+        ++stats.metal_commands;
+        ++stats.metal_draws;
+    }
+
+    Va pipeline(Name op, Object& ctx, Call& c) {
+        auto& state = ctx.bindings;
+        if (op == "Draw") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)));
+        else if (op == "ClearState") clear_state(ctx);
+        else if (op == "IASetInputLayout") set(state.layout, c.arg(1), Layout, ctx.device);
+        else if (op == "IASetPrimitiveTopology") state.topology = Dword(c.arg(1));
+        else if (op == "IASetVertexBuffers") {
+            if (Dword(c.arg(1)) || Dword(c.arg(2)) != 1)
+                throw std::runtime_error("D3D11 requires one vertex buffer in slot 0");
+            const auto vb = memory.read<Va>(c.arg(3));
+            const auto stride = memory.read<Dword>(c.arg(4));
+            const auto offset = memory.read<Dword>(c.arg(5));
+            set(state.vertices, vb, Buffer, ctx.device);
+            state.stride = stride;
+            state.offset = offset;
+        } else if (op == "VSSetShader" || op == "PSSetShader") {
+            if (Dword(c.arg(3))) throw std::runtime_error("D3D11 shader class instances unsupported");
+            if (op == "VSSetShader") set(state.vertex, c.arg(1), VertexShader, ctx.device);
+            else set(state.pixel, c.arg(1), PixelShader, ctx.device);
+        } else if (op == "RSSetViewports") {
+            if (Dword(c.arg(1)) > 1) throw std::runtime_error("D3D11 multiple viewports unsupported");
+            state.viewport = Dword(c.arg(1)) ? memory.read<metal::Viewport>(c.arg(2)) : metal::Viewport{};
+        } else if (op == "OMSetRenderTargets") {
+            if (Dword(c.arg(1)) > 1 || c.arg(3))
+                throw std::runtime_error("D3D11 requires a single color target without depth");
+            set(state.target, Dword(c.arg(1)) ? memory.read<Va>(c.arg(2)) : 0, View, ctx.device);
+        } else return invalid;
+        return 0;
+    }
+
     Va commands(Name op, Object& ctx, Call& c) {
         if (op == "Flush" || op == "GetType" || op == "GetContextFlags") return 0;
         if (op == "ClearRenderTargetView") {
@@ -319,6 +507,7 @@ struct Graphics::Impl {
             ++stats.metal_commands;
             return 0;
         }
+        if (op != "Map" && op != "Unmap" && op != "CopyResource") return pipeline(op, ctx, c);
         auto& dst = get(c.arg(1), Texture, ctx.device);
         if (op == "Map") return map(dst, c);
         if (op == "Unmap") {
@@ -363,6 +552,10 @@ struct Graphics::Impl {
             if (op == "GetCreationFlags") return o.flags;
             if (op == "GetDeviceRemovedReason") return 0;
             if (op == "CreateTexture2D") return create_texture(self, c);
+            if (op == "CreateBuffer") return create_buffer(self, c);
+            if (op == "CreateInputLayout") return create_layout(self, c);
+            if (op == "CreateVertexShader" || op == "CreatePixelShader")
+                return create_shader(self, c, op == "CreateVertexShader");
             if (op == "CreateRenderTargetView") return create_view(self, c);
             if (op == "GetImmediateContext") {
                 memory.write(c.arg(1), Va{});
@@ -372,6 +565,8 @@ struct Graphics::Impl {
         }
         if (o.kind == Context) return commands(op, o, c);
         if (o.kind == Texture && op == "TextureDescription") memory.write(c.arg(1), o.desc);
+        else if (o.kind == Buffer && op == "BufferDescription") memory.write(c.arg(1), o.buffer_desc);
+        else if (o.kind == Buffer && op == "ResourceType") memory.write(c.arg(1), 1u);
         else if (o.kind == Texture && op == "ResourceType") memory.write(c.arg(1), 3u);
         else if (o.kind == View && op == "ViewDescription") {
             const auto format = get(o.resource, Texture).desc.format;
