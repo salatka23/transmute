@@ -115,6 +115,15 @@ def chunks(value):
     return tuple((value >> shift) & ((1 << 64) - 1) for shift in range(0, 256, 64))
 
 
+def exceptions(csr, raised):
+    if raised & 7 & ~(csr >> 7):
+        raised &= 7
+    unmasked = raised & ~(csr >> 7)
+    codes = (0xc0000090, 0xc000008d, 0xc000008e, 0xc0000091, 0xc0000093, 0xc000008f)
+    status = codes[(unmasked & -unmasked).bit_length() - 1] if unmasked else 0
+    return status, csr | raised
+
+
 def sample(rng, form, slot, block):
     src, dst = form.source, form.dest
     width, size = abs(src), abs(dst)
@@ -146,11 +155,7 @@ def sample(rng, form, slot, block):
         converted, flags = lane(form, value, csr)
         result |= converted << (size * i)
         raised |= flags
-    if raised & 7 & ~(csr >> 7):
-        raised &= 7
-    unmasked = raised & ~(csr >> 7)
-    codes = (0xc0000090, 0xc000008d, 0xc000008e, 0xc0000091, 0xc0000093, 0xc000008f)
-    status = codes[(unmasked & -unmasked).bit_length() - 1] if unmasked else 0
+    status, state = exceptions(csr, raised)
     rax = 0x1122334455667788
     low = int.from_bytes(b"\xa5" * 16, "little")
     high = int.from_bytes(b"\x5a" * 16, "little") << 128
@@ -163,22 +168,21 @@ def sample(rng, form, slot, block):
             output = (merge >> size << size) | result
         else:
             output = result | (0 if form.vex else high)
-    return row, (status, csr | raised, rax, *chunks(output))
+    return row, (status, state, rax, *chunks(output))
 
 
-def main():
+def verify(inputs, sample, option, default_count, default_seed):
     start = time.monotonic()
-    count = int(sys.argv[2]) if len(sys.argv) > 2 else 10400
-    seed = int(sys.argv[3], 0) if len(sys.argv) > 3 else 0xc07e125
+    count = int(sys.argv[2]) if len(sys.argv) > 2 else default_count
+    seed = int(sys.argv[3], 0) if len(sys.argv) > 3 else default_seed
     if count <= 0:
         raise ValueError("sample count must be positive")
     rng = random.Random(seed)
-    inputs = list(forms())
     header = str(len(inputs)) + "\n" + "".join(
         f"{int.from_bytes(f.opcode, 'little')} {len(f.opcode)}\n" for f in inputs)
     rows, expected = zip(*(sample(rng, inputs[i % len(inputs)], i % len(inputs), i // len(inputs))
                            for i in range(count)))
-    output = subprocess.check_output([sys.argv[1], "--convert"], input=header + "".join(rows), text=True)
+    output = subprocess.check_output([sys.argv[1], option], input=header + "".join(rows), text=True)
     results = output.splitlines()
     if len(results) != count:
         raise RuntimeError(f"received {len(results)} results for {count} cases")
@@ -193,4 +197,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    verify(list(forms()), sample, "--convert", 10400, 0xc07e125)

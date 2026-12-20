@@ -154,6 +154,10 @@ if(BUILD_TESTING)
         "${PROJECT_SOURCE_DIR}/tests/win64/x64/conversion_reference.py"
         "$<TARGET_FILE:win64_neon_fp_tests>")
     set_tests_properties(win64_conversion_reference PROPERTIES TIMEOUT 60)
+    add_test(NAME win64_arithmetic_reference COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/win64/x64/arithmetic_reference.py"
+        "$<TARGET_FILE:win64_neon_fp_tests>")
+    set_tests_properties(win64_arithmetic_reference PROPERTIES TIMEOUT 60)
     win64_test(oracle_tests x64/oracle_tests.cpp win64_oracle)
     win64_test(decoder_stress x64/decoder_stress.cpp win64_oracle)
     win64_test(pe_tests loader/pe_tests.cpp win64_pe)

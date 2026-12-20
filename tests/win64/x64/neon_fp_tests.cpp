@@ -1066,46 +1066,53 @@ void randomized(Pair& p) {
         std::chrono::duration<double,std::milli>(elapsed).count());
 }
 
-// Feed synthesized conversion encodings and raw lanes from the exact
+// Feed synthesized FP encodings and raw lanes from the exact
 // integer reference. Neither native floating-point casts nor host NaN
 // handling participate in generating the independent expected results.
-int conversion_reference(Pair& pair) {
+int fp_reference(Pair& pair, bool arithmetic) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     std::size_t forms;
-    check(bool(std::cin >> forms) && forms && forms <= 128, "invalid conversion form count");
+    check(bool(std::cin >> forms) && forms && forms <= page_size/16, "invalid FP form count");
     std::vector<unsigned> length(forms);
     for (unsigned slot = 0; slot < forms; ++slot) {
         Va bytes;
         check(bool(std::cin >> bytes >> length[slot]) && length[slot] && length[slot] <= sizeof(bytes),
-              "invalid conversion opcode");
+              "invalid FP opcode");
         pair.memory.write(code+16*slot,bytes);
     }
     unsigned slot, mxcsr;
     Va input[4], rcx, count = 0, faults = 0;
     while (std::cin >> slot >> mxcsr >> rcx >> input[0] >> input[1] >> input[2] >> input[3]) {
-        check(slot < forms && mxcsr <= 0xffff, "invalid conversion oracle input");
+        check(slot < forms && mxcsr <= 0xffff, "invalid FP oracle input");
         Cpu initial;
         initial.rip = code+16*slot;
         initial.mxcsr = mxcsr;
         initial.gpr[Rax] = 0x1122334455667788;
         initial.gpr[Rcx] = rcx;
-        std::memset(initial.xmm[0],0xa5,16);
-        std::memset(initial.ymm_hi[0],0x5a,16);
+        if (arithmetic) {
+            Va lhs[4];
+            check(bool(std::cin >> lhs[0] >> lhs[1] >> lhs[2] >> lhs[3]),"missing FP arithmetic input");
+            std::memcpy(initial.xmm[0],lhs,16);
+            std::memcpy(initial.ymm_hi[0],lhs+2,16);
+        } else {
+            std::memset(initial.xmm[0],0xa5,16);
+            std::memset(initial.ymm_hi[0],0x5a,16);
+        }
         std::memcpy(initial.xmm[1],input,16);
         std::memcpy(initial.ymm_hi[1],input+2,16);
         std::memset(initial.xmm[2],0xc3,16);
         auto execute = [&](Engine& engine, Cpu& cpu) {
             try {
                 engine.step(cpu,1);
-                check(cpu.rip == initial.rip+length[slot],"conversion decoded wrong length");
+                check(cpu.rip == initial.rip+length[slot],"FP decoded wrong length");
                 return 0u;
             } catch (const CpuFault& fault) {
                 check(fault.address == initial.rip && cpu.rip == initial.rip &&
                       !std::memcmp(cpu.gpr,initial.gpr,sizeof(cpu.gpr)) &&
                       !std::memcmp(cpu.xmm,initial.xmm,sizeof(cpu.xmm)) &&
                       !std::memcmp(cpu.ymm_hi,initial.ymm_hi,sizeof(cpu.ymm_hi)),
-                      "faulting conversion changed guest state");
+                      "faulting FP changed guest state");
                 return fault.code;
             }
         };
@@ -1115,7 +1122,7 @@ int conversion_reference(Pair& pair) {
         check(status == native && a.mxcsr == b.mxcsr && a.rflags == initial.rflags &&
               b.rflags == initial.rflags && !std::memcmp(a.gpr,b.gpr,sizeof(a.gpr)) &&
               !std::memcmp(a.xmm,b.xmm,sizeof(a.xmm)) && !std::memcmp(a.ymm_hi,b.ymm_hi,sizeof(a.ymm_hi)),
-              "conversion interpreter/JIT mismatch");
+              "FP interpreter/JIT mismatch");
         Va result[4];
         std::memcpy(result,a.xmm[0],16);
         std::memcpy(result+2,a.ymm_hi[0],16);
@@ -1127,7 +1134,7 @@ int conversion_reference(Pair& pair) {
     }
     const auto& c = pair.jit.counters();
     check(count && c.jit_blocks == count && c.jit_instructions + faults == count && !c.fallback,
-          "conversion reference lacked MAP_JIT coverage");
+          "FP reference lacked MAP_JIT coverage");
     return 0;
 }
 
@@ -1177,7 +1184,8 @@ int fma_reference(Pair& pair) {
 int main(int argc, char** argv) try {
     Pair pair;
     if (argc == 2 && std::string_view(argv[1]) == "--fma") return fma_reference(pair);
-    if (argc == 2 && std::string_view(argv[1]) == "--convert") return conversion_reference(pair);
+    if (argc == 2 && std::string_view(argv[1]) == "--convert") return fp_reference(pair,false);
+    if (argc == 2 && std::string_view(argv[1]) == "--arithmetic") return fp_reference(pair,true);
     check(argc == 1,"unknown FP test option");
     std::fesetround(FE_DOWNWARD);
     std::feraiseexcept(FE_OVERFLOW);
