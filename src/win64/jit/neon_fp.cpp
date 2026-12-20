@@ -1,0 +1,184 @@
+#include "win64/jit/neon.hpp"
+
+#include "win64/jit/a64.hpp"
+#include "win64/jit/block.hpp"
+
+#include <bit>
+#include <cstring>
+
+namespace transmute::win64::jit {
+namespace {
+
+using U = std::uint32_t;
+using Byte = std::uint8_t;
+using Code = a64::Code;
+
+// The integer-only status helper sees the original operands and the
+// generated NEON result. It never evaluates a floating-point operation.
+enum Format : U {
+    scalar = 1u << 12, binary64 = 1u << 13, ymm = 1u << 14, vex = 1u << 15,
+    memory_operand = 1u << 16, square_root = 1u << 17
+};
+
+U descriptor(const Decoded& d) {
+    const auto p = d.variant >> 8;
+    const unsigned lhs = d.vex ? d.vvvv : d.dst.reg;
+    U tag = d.dst.reg | (lhs << 4) | (d.src.reg << 8);
+    if (p == 0xf2 || p == 0xf3) tag |= scalar;
+    if (p == 0xf2 || p == 0x66) tag |= binary64;
+    if (d.vector_bits == 256) tag |= ymm;
+    if (d.vex) tag |= vex;
+    if (d.src.kind == Kind::Mem) tag |= memory_operand;
+    if ((d.variant & 255) == 0x51) tag |= square_root;
+    return tag;
+}
+
+constexpr unsigned vector_at(unsigned reg, unsigned half) {
+    return (half == 0 ? offsetof(Cpu,xmm) : offsetof(Cpu,ymm_hi)) + 16 * reg;
+}
+
+// ARM's flush-to-zero bit combines input and output treatment. x64 has
+// separate DAZ and FTZ controls. With FPCR.FZ clear, strip the mantissa
+// from exponent-zero inputs for DAZ, preserving the original sign bit.
+void denormals_are_zero(Code& a, bool wide, U vector) {
+    a.emit((wide ? 0x4f415402 : 0x4f215402) | (vector << 5)); // SHL v2,vN,#1
+    a.emit(wide ? 0x6f4b0442 : 0x6f280442); // USHR v2,v2,#53/24
+    a.emit(wide ? 0x4ee09842 : 0x4ea09842); // CMEQ v2,v2,#0
+    a.emit(wide ? 0x6f7f0442 : 0x6f3f0442); // USHR v2,v2,#1
+    a.emit(0x4e621c00 | (vector << 5) | vector); // BIC vN.16B,vN.16B,v2.16B
+}
+
+U fp_word(const Decoded& d, U tag) {
+    const bool one = tag & scalar;
+    U op;
+    switch (d.variant & 255) {
+    case 0x51: op = one ? 0x1e21c022 : 0x6ea1f820; break; // FSQRT
+    case 0x58: op = one ? 0x1e212802 : 0x4e21d400; break; // FADD
+    case 0x59: op = one ? 0x1e210802 : 0x6e21dc00; break; // FMUL
+    case 0x5c: op = one ? 0x1e213802 : 0x4ea1d400; break; // FSUB
+    case 0x5e: op = one ? 0x1e211802 : 0x6e21fc00; break; // FDIV
+    default: throw std::logic_error("unhandled NEON FP operation");
+    }
+    return op | (tag & binary64 ? 1u << 22 : 0);
+}
+
+template<class T> T bits(const Byte* src) {
+    T value;
+    std::memcpy(&value,src,sizeof(value));
+    return value;
+}
+
+// x86 and ARM use different NaN propagation and indefinite NaN encodings.
+// Translate them without disturbing the live Darwin FP exception state.
+template<class T>
+unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
+    constexpr T sign = T{1} << (8 * sizeof(T) - 1);
+    constexpr T quiet = T{1} << (sizeof(T) == 4 ? 22 : 51);
+    constexpr T exponent = sign - 2*quiet;
+    constexpr T mantissa = 2*quiet - 1;
+    const auto subnormal = [](T v) { return !(v & exponent) && (v & mantissa); };
+    const auto nan = [](T v) { return (v & exponent) == exponent && (v & mantissa); };
+    const auto first = (tag >> 4) & 15, second = (tag >> 8) & 15;
+    const unsigned bytes = tag & scalar ? sizeof(T) : tag & ymm ? 32 : 16;
+    unsigned raised = 0;
+    for (unsigned i = 0; i < bytes; i += sizeof(T)) {
+        const auto src = [&](unsigned reg) { return (i < 16 ? cpu->xmm[reg] : cpu->ymm_hi[reg]) + (i & 15); };
+        const T x = tag & square_root ? 0 : bits<T>(src(first));
+        const T y = bits<T>(tag & memory_operand ? f->vector_scratch + i : src(second));
+        if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) raised |= 2;
+        T value = bits<T>(result + i);
+        if (nan(value)) {
+            value = nan(x) ? x | quiet : nan(y) ? y | quiet : sign | exponent | quiet;
+            std::memcpy(result + i,&value,sizeof(T));
+        } else if ((cpu->mxcsr & 0x8000) && subnormal(value)) {
+            value &= sign;
+            std::memcpy(result + i,&value,sizeof(T));
+            raised |= 16 | 32;
+        }
+    }
+    return raised;
+}
+
+} // namespace
+
+bool neon_fp(const Decoded& d) {
+    if (d.simd_map != 1) return false;
+    switch (d.variant & 255) {
+    case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5e:
+        return d.vector_bits == 128 || (d.variant >> 8) < 0xf2;
+    default: return false;
+    }
+}
+
+void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
+    const auto tag = descriptor(d);
+    const auto word = fp_word(d,tag);
+    const auto first = (tag >> 4) & 15;
+    a.offset(31,31,-32); // A 16-byte aligned temporary, independent of the guest stack.
+    a.emit(0xd53b440a); // MRS x10,FPCR
+    a.emit(0xd53b442b); // MRS x11,FPSR
+    a.mem(0xb9400000,13,cpu,offsetof(Cpu,mxcsr),4);
+    // MXCSR 13:14 select RD/RU in the opposite order from FPCR 22:23.
+    a.extract(12,13,1,13);
+    a.extract(14,13,1,14);
+    a.emit(0xaa0c5fec); // ORR x12,xzr,x12,LSL #23
+    a.emit(0xaa0e598c); // ORR x12,x12,x14,LSL #22
+    a.emit(0xd51b440c); // MSR FPCR,x12
+    a.emit(0xd51b443f); // MSR FPSR,xzr
+    a.extract(14,13,1,6);
+    for (U half = 0; half < d.vector_bits / 128u; ++half) {
+        if (!(tag & square_root)) a.mem(0x3dc00000,0,cpu,vector_at(first,half),16);
+        if (d.src.kind == Kind::Mem) {
+            const unsigned offset = offsetof(Frame,vector_scratch) + 16 * half;
+            if (tag & scalar) {
+                if (tag & binary64) a.mem(0xfd400000,1,frame,offset,8);
+                else a.mem(0xbd400000,1,frame,offset,4);
+            } else a.mem(0x3dc00000,1,frame,offset,16);
+        } else a.mem(0x3dc00000,1,cpu,vector_at(d.src.reg,half),16);
+        const auto skip = a.mark();
+        a.emit(0xb400000e); // CBZ x14,skip
+        if (!(tag & square_root)) denormals_are_zero(a,tag & binary64,0);
+        denormals_are_zero(a,tag & binary64,1);
+        a.fix19(skip,a.mark());
+        a.emit(word);
+        a.mem(0x3d800000,tag & scalar ? 2 : 0,31,16 * half,16);
+    }
+    a.emit(0xd53b4423); // MRS x3,FPSR
+    a.emit(0xd51b440a); // MSR FPCR,x10
+    a.emit(0xd51b442b); // MSR FPSR,x11
+    a.mov(0,frame);
+    a.mov(1,cpu);
+    a.imm(2,tag);
+    a.offset(4,31,0);
+    a.load(16,frame,offsetof(Frame,fp_status));
+    a.call(16);
+    a.offset(31,31,32);
+}
+
+void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) noexcept {
+    // ARM IOC,DZC,OFC,UFC,IXC map to x86 IE,ZE,OE,UE,PE. x86 DE has
+    // no direct equivalent when the hardware FPCR.FZ control is clear.
+    unsigned raised = (fpsr & 1) | ((fpsr & 0x1e) << 1);
+    raised |= tag & binary64 ? normalize<Va>(f,cpu,tag,result) : normalize<U>(f,cpu,tag,result);
+    cpu->mxcsr |= raised;
+    if (const auto trap = raised & ~(cpu->mxcsr >> 7)) {
+        constexpr unsigned codes[]{0xc0000090,0xc000008d,0xc000008e,0xc0000091,0xc0000093,0xc000008f};
+        try {
+            throw CpuFault(codes[std::countr_zero(trap)], cpu->rip, "x64 SIMD floating-point exception");
+        } catch (...) {
+            *f->error = std::current_exception();
+            f->failed = 1;
+        }
+        return;
+    }
+    const auto dest = tag & 15;
+    if (tag & scalar) {
+        const unsigned n = tag & binary64 ? 8 : 4;
+        std::memcpy(result + n,cpu->xmm[(tag >> 4) & 15] + n,16 - n);
+    }
+    std::memcpy(cpu->xmm[dest],result,16);
+    if (tag & ymm) std::memcpy(cpu->ymm_hi[dest],result + 16,16);
+    else if (tag & vex) std::memset(cpu->ymm_hi[dest],0,16);
+}
+
+} // namespace transmute::win64::jit

@@ -66,3 +66,27 @@ target_link_libraries(win64_bench PRIVATE win64_engine win64_pe)
 add_dependencies(win64_bench win64_fixture_kernel)
 add_test(NAME win64_benchmark_checksum COMMAND win64_bench "${guest_dir}/kernel.exe" jit)
 set_tests_properties(win64_benchmark_checksum PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+
+function(win64_import_library name)
+    add_custom_command(OUTPUT "${guest_dir}/${name}.lib"
+        COMMAND "${WIN64_llvm_dlltool}" -m i386:x86-64 -d "${guest_source}/${name}.def"
+            -l "${guest_dir}/${name}.lib"
+        DEPENDS "${guest_source}/${name}.def" VERBATIM)
+endfunction()
+
+function(win64_integration name fixture)
+    add_test(NAME win64_${name} COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/win64/integration.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/${fixture}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(win64_${name} PROPERTIES TIMEOUT 60)
+endfunction()
+
+win64_import_library(kernel32)
+set(api_header "${guest_source}/api.h")
+set(kernel_lib "${guest_dir}/kernel32.lib")
+win64_fixture(math64 DLL ENTRY DllMain HEADERS "${api_header}" "${guest_source}/math64.def"
+    LINK_FLAGS "/def:${guest_source}/math64.def" /base:0x140000000)
+win64_fixture(late64 DLL ENTRY DllMain HEADERS "${api_header}")
+win64_fixture(modules LIBS "${kernel_lib}" "${guest_dir}/math64.lib" HEADERS "${api_header}")
+add_dependencies(win64_fixture_modules win64_fixture_late64)
+win64_integration(m2_modules modules)

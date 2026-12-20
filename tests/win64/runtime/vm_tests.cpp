@@ -1,6 +1,7 @@
 #include "win64/runtime/vm.hpp"
 #include "win64/abi/call.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -190,6 +191,87 @@ void heaps() {
     check(local && !h.memory.read<Va>(local) && !h("LocalFree", {local}), "local allocation");
 }
 
+// Same deterministic choices and byte checksum as tests/fx/corpus/src/heap_stress.c.
+// The expected result comes from the existing Windows corpus, independently of
+// both guest engines. Bulk guest transfers keep this native regression short.
+void corpus_heap() {
+    Harness h;
+    Va seed = 0x9e3779b97f4a7c15;
+    auto random = [&] {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return static_cast<Word>(seed >> 16);
+    };
+    auto size = [&] {
+        const auto r = random();
+        const auto n = r >> 8;
+        switch (r & 15) {
+        case 0: return 0u;
+        case 1: return n % 8 + 1;
+        case 2: case 3: case 4: case 5: return n % 128;
+        case 6: case 7: case 8: return n % 1024;
+        case 9: case 10: return n % 16384;
+        case 11: return (r & 0x30) ? n % 2048 : 65536 + n % 200000;
+        default: return n % 4096;
+        }
+    };
+    struct Block {
+        Va address{};
+        Word length{}, pattern{};
+    };
+    std::array<Block, 2048> slots{};
+    std::vector<Byte> bytes;
+    Va checksum = 0;
+    for (unsigned i = 0; i < 150000; ++i) {
+        const auto r = random();
+        auto& block = slots[r % slots.size()];
+        const auto operation = (r >> 12) % 5;
+        if (block.address) {
+            bytes.resize(block.length);
+            if (block.length) h.memory.read(block.address, bytes.data(), bytes.size());
+            for (Word j = 0; j < block.length; ++j)
+                check(bytes[j] == static_cast<Byte>(block.pattern + 31 * j), "heap corpus pattern");
+            if (operation == 4) {
+                for (Word j = 0; j < block.length; j += 61) checksum = checksum * 131 + bytes[j];
+            }
+            if (operation != 3) {
+                check(h.vm.release(block.address), "heap corpus release");
+                block.address = 0;
+            }
+        }
+        Word keep = 0;
+        if (operation <= 2) {
+            const bool zero = operation == 2;
+            block.length = size() / (zero ? 4 : 1);
+            block.address = h.vm.allocate(block.length, zero);
+            block.pattern = zero ? r >> 3 : r;
+            check(block.address, "heap corpus allocation");
+            if (zero && block.length) {
+                bytes.resize(block.length);
+                h.memory.read(block.address, bytes.data(), bytes.size());
+                for (const auto value : bytes) check(!value, "heap corpus calloc");
+            }
+        } else if (operation == 3 && block.address) {
+            const auto length = size() + 1;
+            keep = std::min(length, block.length);
+            block.address = h.vm.resize(block.address, length);
+            block.length = length;
+            check(block.address, "heap corpus resize");
+        } else {
+            continue;
+        }
+        bytes.resize(block.length);
+        for (Word j = keep; j < block.length; ++j) bytes[j] = static_cast<Byte>(block.pattern + j * 31);
+        if (block.length > keep)
+            h.memory.write(block.address + keep, bytes.data() + keep, block.length - keep);
+    }
+    for (const auto& block : slots) {
+        if (block.address) check(h.vm.release(block.address), "heap corpus final release");
+    }
+    check(checksum == 0x3256c1e916cd744d, "heap corpus checksum");
+}
+
 void concurrent_heap() {
     Harness h;
     std::atomic<unsigned> failures{};
@@ -221,6 +303,7 @@ int main() try {
     smc();
     heaps();
     concurrent_heap();
+    corpus_heap();
     std::cout << "virtual memory and heap tests passed in "
               << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
               << " ms\n";

@@ -1,0 +1,12 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    GetStdHandle
+    WriteFile
+    ExitProcess
+    GetLastError
+    SetLastError
+    LoadLibraryW
+    GetProcAddress
+    FreeLibrary
+    GetModuleHandleW
+    InitOnceExecuteOnce

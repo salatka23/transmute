@@ -1,0 +1,202 @@
+#include "win64/runtime/runtime.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <sstream>
+
+namespace transmute::win64 {
+namespace {
+
+// Windows quoted command lines double the backslashes that precede a
+// literal quote or the closing delimiter of a quoted argument.
+std::u16string quote(std::u16string_view value) {
+    if (!value.empty() && value.find_first_of(u" \t\"") == value.npos) return std::u16string(value);
+    std::u16string result = u"\"";
+    std::size_t count = 0;
+    for (auto ch : value) {
+        if (ch == u'\\') { ++count; continue; }
+        result.append(ch == u'"' ? 2*count+1 : count, u'\\');
+        result += ch;
+        count = 0;
+    }
+    result.append(2*count,u'\\');
+    return result + u'"';
+}
+
+} // namespace
+
+Runtime::Runtime(Launch options)
+    : options_(std::move(options)), files_(options_.prefix),
+      main_(memory_,options_.mode,options_.limit) {
+    options_.image = std::filesystem::absolute(options_.image);
+    if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
+    environment();
+}
+
+void Runtime::environment() {
+    memory_.map(peb,0x40000,Read|Write);
+    memory_.write(peb+0x20,parameters);
+    memory_.write(peb+0x30,VirtualMemory::process_heap);
+    memory_.write<unsigned>(peb+0xb8,4);
+    memory_.write<unsigned>(peb+0x118,10);
+    memory_.write<std::uint16_t>(peb+0x120,19045);
+    image_name_ = u"C:\\" + utf16(options_.image.filename().string());
+    std::u16string command = quote(image_name_);
+    if (!options_.command_line.empty()) command = utf16(options_.command_line);
+    else for (const auto& value : options_.arguments) command += u" " + quote(utf16(value));
+    if (command.size() >= 32767 || image_name_.size() > 32767)
+        throw std::runtime_error("Windows command line too long");
+    auto unicode = [&](Va descriptor, Va storage, const std::u16string& text) {
+        memory_.write<std::uint16_t>(descriptor,2*text.size());
+        memory_.write<std::uint16_t>(descriptor+2,2*text.size()+2);
+        memory_.write(descriptor+8,storage);
+        memory_.write(storage,text.c_str(),2*(text.size()+1));
+    };
+    command_w_ = process_strings;
+    command_a_ = process_strings+0x10000;
+    unicode(parameters+0x70,command_w_,command);
+    unicode(parameters+0x60,process_strings+0x30000,image_name_);
+    const auto ansi = utf8(command);
+    memory_.write(command_a_,ansi.c_str(),ansi.size()+1);
+    for (unsigned i=0; i<3; ++i) memory_.write<Va>(parameters+0x20+8*i,0x100+i);
+}
+
+void Runtime::setup_thread(GuestThread& t, unsigned id) {
+    const Va allocation = 0x50000000000ull + id * 0x10000000ull;
+    const Va stack = allocation + page_size;
+    const Va size = 4 << 20;
+    const Va teb = allocation + 0xff00000;
+    memory_.map(allocation,page_size,Read|Write|Guard);
+    memory_.map(stack,size,Read|Write);
+    memory_.map(teb,0x20000,Read|Write);
+    t.cpu.gs_base = teb;
+    t.cpu.gpr[Rsp] = stack+size;
+    t.cpu.rflags = 0x202;
+    memory_.write(teb+8,stack+size);
+    memory_.write(teb+0x10,stack);
+    memory_.write(teb+0x30,teb);
+    memory_.write<Va>(teb+0x40,1);
+    memory_.write<Va>(teb+0x48,id);
+    memory_.write(teb+0x58,teb+0x3000);
+    memory_.write(teb+0x60,peb);
+    t.service = [this](GuestThread& thread) { dispatch(thread); };
+}
+
+std::uint32_t Runtime::run() {
+    setup_thread(main_,1);
+    const auto base = load(main_,options_.image.filename().string(),true,true);
+    auto& exe = modules_.at(base);
+    const auto value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
+    const auto code = main_.exited ? main_.exit_code : static_cast<std::uint32_t>(value);
+    const auto saved = main_.cpu;
+    main_.exited = false;
+    const auto order = order_;
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        if (auto found = modules_.find(*it); found != modules_.end() && found->second.initialized)
+            notify(main_,found->second,0,true);
+    }
+    main_.cpu = saved;
+    return code;
+}
+
+bool Runtime::supports(std::string_view name) {
+    constexpr std::string_view known[]{
+        "ExitProcess","GetLastError","SetLastError","GetCurrentProcess","GetCurrentThread",
+        "GetCurrentThreadId","GetCurrentProcessId","GetStdHandle","ReadFile","WriteFile",
+        "GetCommandLineA","GetCommandLineW","InitOnceExecuteOnce","GetModuleHandleA",
+        "GetModuleHandleW","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
+        "GetProcAddress","FreeLibrary"
+    };
+    return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
+        VirtualMemory::supports(name) || FileApi::supports(name);
+}
+
+std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
+    if (name == "ExitProcess" || name == "exit" || name == "_exit") {
+        t.exited = true;
+        t.exit_code = static_cast<std::uint32_t>(c.arg(0));
+        return 0;
+    }
+    if (name == "SetLastError") {
+        c.error(static_cast<unsigned>(c.arg(0)));
+        return 0;
+    }
+    if (name == "GetLastError") return c.error();
+    if (name == "GetCurrentProcess") return ~Va{0};
+    if (name == "GetCurrentThread") return ~Va{1};
+    if (name == "GetCurrentProcessId") return 1;
+    if (name == "GetCurrentThreadId") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
+    if (name == "GetCommandLineW") return command_w_;
+    if (name == "GetCommandLineA") return command_a_;
+    if (name == "GetStdHandle") {
+        const auto i = 0u - static_cast<unsigned>(c.arg(0));
+        if (i >= 10 && i <= 12) return 0x100+i-10;
+        c.error(6);
+        return ~Va{0};
+    }
+    if (name == "WriteFile" && (c.arg(0) == 0x101 || c.arg(0) == 0x102)) {
+        auto* file = c.arg(0) == 0x101 ? stdout : stderr;
+        const auto size = static_cast<unsigned>(c.arg(2));
+        if (c.arg(3)) memory_.write<unsigned>(c.arg(3),0);
+        std::array<char,16384> data;
+        unsigned written = 0;
+        while (written < size) {
+            const auto part = std::min<std::size_t>(size-written,data.size());
+            memory_.read(c.arg(1)+written,data.data(),part);
+            const auto n = std::fwrite(data.data(),1,part,file);
+            written += n;
+            if (n != part) break;
+        }
+        if (c.arg(3)) memory_.write(c.arg(3),written);
+        if (written == size && std::fflush(file) == 0) return 1;
+        c.error(109);
+        return 0;
+    }
+    if (name == "InitOnceExecuteOnce") {
+        std::lock_guard lock(init_mutex_);
+        const auto once = c.arg(0), target = c.arg(1), out = c.arg(3);
+        auto state = memory_.read<Va>(once);
+        if (!state) {
+            memory_.write<Va>(once,1);
+            const Va context = vm_.allocate(8,true);
+            if (!context) { memory_.write<Va>(once,0); c.error(8); return 0; }
+            const auto ok = c.callback(target,std::array<Va,3>{once,c.arg(2),context});
+            state = memory_.read<Va>(context);
+            vm_.release(context);
+            if (!ok || (state & 3)) {
+                memory_.write<Va>(once,0);
+                if (ok) c.error(87);
+                return 0;
+            }
+            state |= 2;
+            memory_.write(once,state);
+        }
+        if ((state & 3) != 2) { c.error(87); return 0; }
+        if (out) memory_.write(out,state & ~Va{3});
+        return 1;
+    }
+    return std::nullopt;
+}
+
+void Runtime::dispatch(GuestThread& t) {
+    Service service;
+    {
+        std::lock_guard lock(modules_mutex_);
+        auto found = services_.find(t.cpu.rip);
+        if (found == services_.end()) throw MemoryFault(t.cpu.rip,Execute);
+        service = found->second;
+    }
+    const auto& name = service.name;
+    if (options_.trace) std::fprintf(stderr, "%s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
+        service.library.c_str(),name.c_str(),t.argument(0),t.argument(1),t.argument(2),t.argument(3),
+        memory_.read<Va>(t.cpu.gpr[Rsp]));
+    Call call(t);
+    auto result = system_api(name,call,t);
+    if (!result) result = library_api(name,call,t);
+    if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
+    if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
+    if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    if (!t.exited) t.complete(*result);
+}
+
+} // namespace transmute::win64

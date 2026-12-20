@@ -1,0 +1,87 @@
+#pragma once
+
+#include "win64/abi/call.hpp"
+#include "win64/abi/seh.hpp"
+#include "win64/runtime/file_api.hpp"
+#include "win64/runtime/files.hpp"
+#include "win64/runtime/vm.hpp"
+
+#include <array>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace transmute::win64 {
+
+struct Launch {
+    Mode mode = Mode::Jit;
+    Va limit = 100'000'000;
+    std::filesystem::path image, prefix;
+    std::vector<Va> entry_args;
+    std::vector<std::string> arguments;
+    std::string command_line, cwd;
+    bool trace{};
+};
+
+struct ProcessStats {
+    Va dll_attaches{}, dll_detaches{}, relocations{}, tls_callbacks{}, exceptions{};
+};
+
+class Runtime {
+public:
+    explicit Runtime(Launch options);
+    std::uint32_t run();
+    const GuestThread& main_thread() const { return main_; }
+    const ProcessStats& statistics() const { return stats_; }
+
+private:
+    struct Module {
+        std::string name;
+        Va base{};
+        std::optional<PeImage> image;
+        unsigned references{}, tls_index{};
+        bool pinned{}, initialized{};
+        std::map<std::string,Va,std::less<>> symbols;
+    };
+    struct Service {
+        std::string library, name;
+    };
+
+    Launch options_;
+    Memory memory_;
+    VirtualMemory vm_{memory_};
+    Files files_;
+    FileApi file_api_{files_};
+    GuestThread main_;
+    ProcessStats stats_;
+    std::recursive_mutex modules_mutex_, init_mutex_;
+    std::map<Va,Module> modules_;
+    std::map<std::string,Va,std::less<>> names_;
+    std::map<Va,Service> services_;
+    std::vector<Va> order_;
+    Va image_base_{}, next_base_ = 0x500000000, native_base_ = 0x700000000000;
+    unsigned next_tls_{};
+    static constexpr Va peb = 0x7ff00000;
+    static constexpr Va parameters = peb + 0x1000;
+    static constexpr Va process_strings = peb + 0x2000;
+    Va command_w_{}, command_a_{};
+    std::u16string image_name_;
+
+    void environment();
+    void setup_thread(GuestThread& thread, unsigned id);
+    void setup_tls(GuestThread& thread, const Module& module);
+    void notify(GuestThread& thread, Module& module, unsigned reason, bool terminating = false);
+    Va load(GuestThread& thread, std::string_view name, bool pinned, bool main = false);
+    Va resolve(GuestThread& thread, Va base, std::string_view name, unsigned ordinal,
+               bool binding, unsigned depth = 0);
+    bool unload(GuestThread& thread, Va base);
+    Va lookup(std::string_view name);
+    std::optional<Va> library_api(std::string_view name, Call& call, GuestThread& thread);
+    static bool supports(std::string_view name);
+    void dispatch(GuestThread& thread);
+    std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);
+};
+
+} // namespace transmute::win64

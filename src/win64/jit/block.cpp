@@ -12,8 +12,9 @@ bool branch(Op op) {
     return op == Op::Jmp || op == Op::Jcc || op == Op::Call || op == Op::Ret;
 }
 
-bool accesses_memory(const Decoded& d) {
+bool may_fault(const Decoded& d) {
     return d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea)
+        || (d.op == Op::Simd && neon_fp(d))
         || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop;
 }
 
@@ -29,7 +30,7 @@ bool defines_status(Op op) {
 // (INC/DEC, shifts, IMUL) cannot by themselves kill the preceding status.
 bool need_flags(std::span<const Decoded> tail) {
     for (const auto& d : tail) {
-        if (accesses_memory(d)) break;
+        if (may_fault(d)) break;
         if (defines_status(d.op)) return false;
         switch (d.op) {
         case Op::Adc: case Op::Sbb: case Op::Setcc: case Op::Cmov: case Op::Jcc: return true;
@@ -219,7 +220,7 @@ class Emitter : public a64::Code {
         check();
     }
     void instruction(const Decoded& d, bool live) {
-        if (accesses_memory(d)) {
+        if (may_fault(d)) {
             imm(9, d.rip);
             store(9, cpu, rip_at);
         }
@@ -227,7 +228,10 @@ class Emitter : public a64::Code {
         case Op::Nop: break;
         case Op::Simd:
             if (d.src.kind == Kind::Mem) vector_memory_access(d, d.src);
-            emit_neon(*this, d, cpu, frame);
+            if (neon_fp(d)) {
+                emit_neon_fp(*this, d, cpu, frame);
+                check(); // unmasked guest MXCSR fault
+            } else emit_neon(*this, d, cpu, frame);
             if (d.dst.kind == Kind::Mem) vector_memory_access(d, d.dst);
             break;
         case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw:
@@ -315,7 +319,7 @@ public:
 
 bool supported(const Decoded& d) {
     if (d.lock) return false;
-    if (d.op == Op::Simd) return neon_supported(d);
+    if (d.op == Op::Simd) return neon_supported(d) || neon_fp(d);
     switch (d.op) {
     case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Lea:
     case Op::Add: case Op::Sub: case Op::Adc: case Op::Sbb: case Op::Cmp: case Op::Test:

@@ -1,5 +1,4 @@
-#include "win64/abi/guest.hpp"
-#include "win64/loader/pe.hpp"
+#include "win64/runtime/runtime.hpp"
 
 #include <charconv>
 #include <iostream>
@@ -21,7 +20,9 @@ Va number(std::string_view text) {
     return value;
 }
 
-void stats(const GuestThread& thread, std::uint32_t code) {
+void stats(const Runtime& runtime, std::uint32_t code) {
+    const auto& thread = runtime.main_thread();
+    const auto& process = runtime.statistics();
     const auto& c = thread.engine.counters();
     const auto& cpu = thread.cpu;
     std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << code
@@ -30,56 +31,59 @@ void stats(const GuestThread& thread, std::uint32_t code) {
               << ",\"translations\":" << c.translations << ",\"cache_hits\":" << c.cache_hits
               << ",\"invalidations\":" << c.invalidations << ",\"code_bytes\":" << c.code_bytes
               << ",\"services\":" << thread.service_count << ",\"callbacks\":" << thread.callbacks
+              << ",\"dll_attaches\":" << process.dll_attaches << ",\"dll_detaches\":" << process.dll_detaches
+              << ",\"relocations\":" << process.relocations << ",\"tls_callbacks\":" << process.tls_callbacks
+              << ",\"exceptions\":" << process.exceptions
               << ",\"cpu\":{\"rip\":" << cpu.rip << ",\"rflags\":" << cpu.rflags
               << ",\"gs_base\":" << cpu.gs_base << ",\"gpr\":[";
     for (unsigned i = 0; i < 16; ++i) std::cerr << (i ? "," : "") << cpu.gpr[i];
-    std::cerr << "]}}\n";
+    std::cerr << "],\"mxcsr\":" << cpu.mxcsr << ",\"xmm\":\"";
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto& reg : cpu.xmm)
+        for (auto v : reg) std::cerr << hex[v >> 4] << hex[v & 15];
+    std::cerr << "\"}}\n";
 }
 
 int run(int argc, char** argv) {
-    Mode mode = Mode::Jit;
+    Launch options;
     bool show_stats = false;
-    std::vector<Va> args;
-    Va limit = 100'000'000;
-    std::filesystem::path path;
+    options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         const auto next = [&]() -> std::string_view {
             if (++i == argc) throw std::runtime_error("missing option value");
             return argv[i];
         };
+        if (!options.image.empty()) {
+            options.arguments.emplace_back(arg);
+            continue;
+        }
         if (arg == "--stats") show_stats = true;
         else if (arg == "--engine") {
             auto engine = next();
-            if (engine == "jit") mode = Mode::Jit;
-            else if (engine == "interp") mode = Mode::Interpreter;
+            if (engine == "jit") options.mode = Mode::Jit;
+            else if (engine == "interp") options.mode = Mode::Interpreter;
             else throw std::runtime_error("--engine expects jit or interp");
-        } else if (arg == "--arg") args.push_back(number(next()));
-        else if (arg == "--limit") limit = number(next());
+        } else if (arg == "--arg") options.entry_args.push_back(number(next()));
+        else if (arg == "--limit") options.limit = number(next());
+        else if (arg == "--trace") options.trace = true;
+        else if (arg == "--prefix") options.prefix = next();
+        else if (arg == "--cwd") options.cwd = next();
+        else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--limit N] [--arg N]... image.exe\n";
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--limit N] [--arg N]... [--trace] [--prefix DIR] [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
             return 0;
-        } else if (!path.empty() || arg.starts_with('-')) throw std::runtime_error("unexpected argument");
-        else path = arg;
+        } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
+        else options.image = arg;
     }
-    if (path.empty()) throw std::runtime_error("expected a Windows AMD64 executable");
-    const auto image = PeImage::load(path);
-    if (image.is_dll()) throw std::runtime_error("entry image must be an executable");
-    if (!image.imports().empty()) throw std::runtime_error("unbound import " + image.imports().front().symbol);
-    Memory memory;
-    image.map(memory, image.preferred_base());
-    constexpr Va stack_base = 0x10000000;
-    constexpr Va stack_size = 1 << 20;
-    memory.map(stack_base, stack_size, Read | Write);
-    GuestThread thread(memory, mode, limit);
-    thread.cpu.gpr[Rsp] = stack_base + stack_size;
-    thread.cpu.rflags = 0x202;
+    if (options.image.empty()) throw std::runtime_error("expected a Windows AMD64 executable");
+    Runtime runtime(std::move(options));
     try {
-        auto code = static_cast<std::uint32_t>(thread.call(image.preferred_base() + image.entry_rva(), args, false));
-        if (show_stats) stats(thread, code);
+        auto code = runtime.run();
+        if (show_stats) stats(runtime, code);
         return static_cast<int>(code & 255);
     } catch (const std::exception&) {
-        std::cerr << "at guest RIP 0x" << std::hex << thread.cpu.rip << std::dec << " ";
+        std::cerr << "at guest RIP 0x" << std::hex << runtime.main_thread().cpu.rip << std::dec << " ";
         throw;
     }
 }
