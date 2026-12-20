@@ -6,7 +6,6 @@
 #include <cmath>
 #include <deque>
 #include <cstring>
-#include <set>
 #include <iomanip>
 #include <locale>
 #include <sstream>
@@ -244,8 +243,15 @@ class Machine {
     Va budget_;
     Result result_;
     std::deque<Item> heap_;
-    std::map<Token,Value> literals_, statics_;
-    std::set<Token> initialized_;
+    std::map<Token,Value> literals_;
+    struct ClosedType {
+        Token definition;
+        std::vector<Type> arguments;
+        std::map<Token,Value> fields;
+        bool initialized;
+    };
+    std::deque<ClosedType> classes_;
+    std::map<std::pair<Token,std::vector<Type>>,Word> class_ids_;
     std::map<Token,std::vector<bool>> starts_;
     struct Frame { std::vector<Value> args, locals; };
     std::map<Word,Frame> frames_;
@@ -311,40 +317,60 @@ class Machine {
             return slot(address.kind == Kind::Argument ? frame->second.args : frame->second.locals,index);
         }
         case Kind::Element: return element(Value::ref(owner),Value::i4(index));
-        case Kind::Static: return statics_.at(index);
+        case Kind::Static: return classes_.at(owner-1).fields.at(index);
         case Kind::Field: return object(Value::ref(owner),Item::Instance).fields.at(index);
         case Kind::Box: return object(Value::ref(owner),Item::Box).elements.at(0);
         default: fail("expected managed address");
         }
     }
+    Word class_id(Token definition, const std::vector<Type>& arguments) {
+        const auto key = std::pair{definition,arguments};
+        if (const auto it = class_ids_.find(key); it != class_ids_.end()) return it->second;
+        if (arguments.size() != metadata_.arity(definition)) fail("generic class arity mismatch");
+        charge(sizeof(ClosedType)+2*arguments.size()*sizeof(Type));
+        classes_.push_back({definition,arguments,{},false});
+        const auto id = static_cast<Word>(classes_.size());
+        class_ids_.emplace(key,id);
+        return id;
+    }
     // ECMA-335 I.8.9.5 and II.10.5.3. Single-threaded managed execution:
     // recursive access during initialization observes the current fields.
-    // BeforeFieldInit classes can defer work until first static field use.
-    void initialize(Token owner, bool field, unsigned depth) {
-        if (initialized_.contains(owner)) return;
-        if (!field && (metadata_.cell(2,owner & 0xffffff,0) & 0x100000)) return;
-        initialized_.insert(owner);
-        if (const auto token = metadata_.initializer(owner)) {
+    // Each closed type has its own static data and initialization state.
+    void initialize(Word id, bool field, unsigned depth) {
+        auto& type = classes_.at(id-1);
+        if (type.initialized) return;
+        if (!field && (metadata_.cell(2,type.definition & 0xffffff,0) & 0x100000)) return;
+        type.initialized = true;
+        if (const auto token = metadata_.initializer(type.definition)) {
             const auto& init = metadata_.method(token);
             if (init.signature.instance || !init.signature.args.empty() || init.signature.result.kind != Void ||
                 !init.dll.empty()) fail("invalid type initializer");
-            call(init,{},depth+1);
+            call(init,{},depth+1,0,Context{{},type.arguments});
         }
     }
-    Value field_address(Token token, bool shared, Value ref, unsigned depth) {
+    Value field_address(Token token, bool shared, Value ref, unsigned depth, const Context& context) {
+        Context bound;
+        token = metadata_.member(token,true,bound.owner);
+        for (auto& t : bound.owner) t = context.bind(t);
         const auto rid = token & 0xffffff;
         if ((token >> 24) != 4 || !!(metadata_.cell(4,rid,0)&16) != shared) fail("invalid field");
         const auto owner = metadata_.owner(token);
-        if (shared) initialize(owner,true,depth);
-        else if (owner != object(ref,Item::Instance).type) fail("invalid field owner");
-        auto& fields = shared ? statics_ : object(ref).fields;
+        if (bound.owner.empty() && metadata_.arity(owner)) bound.owner = context.owner;
+        const auto id = class_id(owner,bound.owner);
+        if (shared) initialize(id,true,depth);
+        else {
+            const auto actual = object(ref,Item::Instance).type;
+            if (actual != id && (!bound.owner.empty() || !metadata_.assignable(classes_.at(actual-1).definition,owner)))
+                fail("invalid field owner");
+        }
+        auto& fields = shared ? classes_.at(id-1).fields : object(ref).fields;
         if (!fields.contains(token)) {
             Reader sig{metadata_.blob(metadata_.cell(4,rid,2))};
             if (sig.byte() != 6) fail("invalid field signature");
             charge(64);
-            fields[token] = initial(metadata_.type(sig));
+            fields[token] = initial(bound.bind(metadata_.type(sig)));
         }
-        return Value::address(shared ? Kind::Static : Kind::Field,ref.bits,token);
+        return Value::address(shared ? Kind::Static : Kind::Field,shared ? id : ref.bits,token);
     }
     Type resolve_type(Token token, const Context& context) {
         if ((token >> 24) == 27) return context.bind(metadata_.type_spec(token));
@@ -357,10 +383,42 @@ class Machine {
         if (name.starts_with("System.")) {
             for (Byte k = Boolean; k <= String; ++k)
                 if (name.substr(7) == names[k]) return k;
+            if (name == "System.Object") return Object;
             if (name == "System.IntPtr") return NativeInt;
             if (name == "System.UIntPtr") return NativeUInt;
         }
         return Class;
+    }
+    static bool reference_type(Type type) {
+        return type.kind == Class || type.kind == String || type.kind == Object || type.kind == Vector;
+    }
+    bool matches(Value ref, Type expected) {
+        if (ref.kind != Kind::Ref) return false;
+        if (!ref.bits) return reference_type(expected);
+        const auto& item = object(ref);
+        if (expected.kind == Object) return true;
+        if (expected.kind == String) return item.tag == Item::Text;
+        if (expected.kind == Vector) {
+            if (item.tag != Item::Sequence) return false;
+            const Type element{expected.element,0,expected.token};
+            if (item.content == element) return true;
+            if (!reference_type(item.content)) return false;
+            if (element.kind == Object) return true;
+            return item.content.kind == Class && element.kind == Class &&
+                   metadata_.assignable(item.content.token,element.token);
+        }
+        if (expected.kind == Class) {
+            if (item.tag == Item::Sequence) return metadata_.type_name(expected.token) == "System.Array";
+            return item.tag == Item::Instance &&
+                   metadata_.assignable(classes_.at(item.type-1).definition,expected.token);
+        }
+        return item.tag == Item::Box && item.content == expected;
+    }
+    void store_reference(Value array, Value index, Value ref) {
+        auto& target = element(array,index);
+        const auto element_type = object(array).content;
+        if (!reference_type(element_type) || !matches(ref,element_type)) fail("array type mismatch");
+        target = ref;
     }
     static bool integer_type(Byte kind) {
         return (kind >= I1 && kind <= U8) || kind == NativeInt || kind == NativeUInt;
@@ -622,8 +680,9 @@ class Machine {
             if (context.method.size() != m.signature.arity) fail("generic method arity mismatch");
             if (incoming.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
             ++result_.methods;
+            if (m.flags & 0x400) fail("abstract method invocation");
             if ((m.token >> 24) == 6 && m.name != ".cctor" && (!m.signature.instance || m.name == ".ctor"))
-                initialize(m.owner,false,depth);
+                initialize(class_id(m.owner,context.owner),false,depth);
             if (!m.dll.empty()) return native(m,incoming);
             if ((m.token >> 24) == 10) return external(m,incoming,constraint);
             if (!starts_.contains(m.token)) starts_.emplace(m.token,boundaries(m.code));
@@ -726,8 +785,8 @@ class Machine {
                     auto value = pop();
                     const auto index = pop(), array = pop();
                     constexpr Byte kinds[]{NativeInt,I1,I2,I4,I8,R4,R8,Object};
-                    if (op != 0xa2) value = convert(value,kinds[op-0x9b]);
-                    element(array,index) = value;
+                    if (op == 0xa2) store_reference(array,index,value);
+                    else element(array,index) = convert(value,kinds[op-0x9b]);
                     continue;
                 }
                 switch (op) {
@@ -756,9 +815,12 @@ class Machine {
                 case 0x26: pop(); break;
                 case 0x28: case 0x6f: case 0x73: {
                     Context next;
-                    const auto token = metadata_.method_spec(in.number(4),next.method);
+                    const auto open = metadata_.method_spec(in.number(4),next.method);
+                    const auto token = metadata_.member(open,false,next.owner);
                     for (auto& t : next.method) t = context.bind(t);
+                    for (auto& t : next.owner) t = context.bind(t);
                     const auto& target = metadata_.method(token);
+                    if (next.owner.empty() && metadata_.arity(target.owner)) next.owner = context.owner;
                     const bool create = op == 0x73;
                     if (create && (!target.signature.instance || target.name != ".ctor")) fail("invalid constructor");
                     if (op == 0x6f && !target.signature.instance) fail("callvirt of static method");
@@ -768,7 +830,9 @@ class Machine {
                     stack.resize(stack.size()-n);
                     Value self;
                     if (create) {
-                        self = allocate(Item::Instance,target.owner);
+                        if ((target.owner >> 24) != 2) fail("unsupported external constructor " + target.type);
+                        if (metadata_.cell(2,target.owner & 0xffffff,0) & 0x80) fail("cannot instantiate abstract class");
+                        self = allocate(Item::Instance,class_id(target.owner,next.owner));
                         actual.insert(actual.begin(),self);
                     } else if (op == 0x6f) {
                         if (constrained) {
@@ -779,7 +843,19 @@ class Machine {
                             }
                         } else object(actual.front());
                     }
-                    const auto value = call(target,std::move(actual),depth+1,constrained,next);
+                    const Method* resolved = &target;
+                    if (op == 0x6f && (target.token >> 24) == 6) {
+                        const auto id = object(actual.front(),Item::Instance).type;
+                        const auto& receiver = classes_.at(id-1);
+                        if (!metadata_.assignable(receiver.definition,target.owner) ||
+                            (target.owner == receiver.definition && next.owner != receiver.arguments))
+                            fail("virtual receiver type mismatch");
+                        const auto slot = metadata_.virtual_target(target,receiver.definition);
+                        resolved = &metadata_.method(slot);
+                        if (resolved->signature != target.signature) fail("mismatched virtual slot");
+                        if (resolved->owner == receiver.definition) next.owner = receiver.arguments;
+                    }
+                    const auto value = call(*resolved,std::move(actual),depth+1,constrained,next);
                     constrained = 0;
                     if (create) push(self);
                     else if (target.signature.result.kind != Void) push(value);
@@ -816,6 +892,14 @@ class Machine {
                     push(literals_.at(token));
                     break;
                 }
+                case 0x74: case 0x75: {
+                    const auto type = resolve_type(in.number(4),context);
+                    const auto value = pop();
+                    if (!value.bits || matches(value,type)) push(value);
+                    else if (op == 0x75) push(Value::ref());
+                    else fail("invalid managed cast");
+                    break;
+                }
                 case 0x76: push(Value::fp(static_cast<double>(pop().bits))); break;
                 case 0x70: case 0x71: case 0x81: case 0xfe15: {
                     const auto type = resolve_type(in.number(4),context);
@@ -832,7 +916,7 @@ class Machine {
                     const auto token = in.number(4);
                     const bool shared = op >= 0x7e, store = op == 0x7d || op == 0x80;
                     const auto value = store ? pop() : Value{};
-                    const auto ref = field_address(token,shared,shared ? Value{} : pop(),depth);
+                    const auto ref = field_address(token,shared,shared ? Value{} : pop(),depth,context);
                     if (value.address()) fail("storing a managed address");
                     if (store) dereference(ref) = value;
                     else push(op == 0x7c || op == 0x7f ? ref : dereference(ref));
@@ -865,13 +949,19 @@ class Machine {
                     else if (op == 0xa3) push(target);
                     else {
                         if (value.address()) fail("storing a managed address");
-                        target = value;
+                        if (reference_type(type)) store_reference(array,index,value);
+                        else target = value;
                     }
                     break;
                 }
                 case 0x79: case 0xa5: {
                     const auto type = resolve_type(in.number(4),context);
                     const auto ref = pop();
+                    if (op == 0xa5 && reference_type(type)) {
+                        if (!matches(ref,type)) fail("invalid managed cast");
+                        push(ref);
+                        break;
+                    }
                     auto& boxed = object(ref,Item::Box);
                     if (boxed.content != type) fail("invalid unbox type");
                     push(op == 0x79 ? Value::address(Kind::Box,ref.bits,0) : boxed.elements.at(0));

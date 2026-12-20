@@ -196,6 +196,11 @@ void Metadata::tables() {
         in.pos += std::size_t{table.size} * table.rows;
         if (in.pos > tables_.size()) fail("truncated metadata table " + std::to_string(t));
     }
+    for (Word rid = 1; rid <= count(42); ++rid) {
+        const auto owner = coded(cell(42,rid,2),GenericOwner);
+        if (cell(42,rid,0) != arities_[owner]++ || arities_[owner] > 256)
+            fail("invalid generic parameter sequence");
+    }
     for (Word rid = 1; rid <= count(28); ++rid) {
         const auto token = coded(cell(28,rid,1),Forwarded);
         if (!imports_.emplace(token,rid).second) fail("duplicate ImplMap record");
@@ -323,12 +328,96 @@ Token Metadata::owner(Token member) const {
     return 0x02000000 | (first-1);
 }
 
-Token Metadata::initializer(Token type) const {
-    if ((type >> 24) != 2) fail("type initializer requires a TypeDef");
+std::pair<Word,Word> Metadata::members(Token type, bool field) const {
+    if ((type >> 24) != 2) fail("expected local class");
     const auto rid = type & 0xffffff;
-    const auto start = cell(2,rid,5);
-    const auto end = rid < count(2) ? cell(2,rid+1,5) : count(6)+1;
-    if (!start || start > end || end > count(6)+1) fail("invalid TypeDef method range");
+    const unsigned column = field ? 4 : 5, table = field ? 4 : 6;
+    const auto start = cell(2,rid,column);
+    const auto end = rid < count(2) ? cell(2,rid+1,column) : count(table)+1;
+    if (!start || start > end || end > count(table)+1) fail("invalid TypeDef member range");
+    return {start,end};
+}
+
+Token Metadata::member(Token token, bool field, std::vector<Type>& arguments) const {
+    if ((token >> 24) != 10) return token;
+    const auto rid = token & 0xffffff;
+    if (!rid || rid > count(10)) return token; // normal descriptor validation reports the token
+    auto owner = coded(cell(10,rid,0),Parent);
+    if ((owner >> 24) == 27) {
+        Reader in{blob(cell(27,owner & 0xffffff,0))};
+        if (in.byte() != GenericInst) fail("expected generic MemberRef parent");
+        const auto definition = type(in);
+        if (definition.kind != Class && definition.kind != ValueType) fail("invalid generic owner");
+        owner = definition.token;
+        const auto n = in.compressed();
+        if (!n || n > 256) fail("invalid class arity");
+        for (Word i = 0; i < n; ++i) arguments.push_back(type(in));
+        if (in.pos != in.bytes.size()) fail("invalid generic class signature");
+    }
+    if ((owner >> 24) != 2) return token;
+    const auto [start,end] = members(owner,field);
+    const auto name = string(cell(10,rid,1));
+    const auto expected = blob(cell(10,rid,2));
+    Token selected{};
+    // Match open signatures before substituting the caller's arguments.
+    // Two overloads can become indistinguishable after closing the class.
+    for (Word i = start; i < end; ++i) {
+        const auto table = field ? 4u : 6u;
+        if (string(cell(table,i,field ? 1 : 3)) != name) continue;
+        const auto candidate = blob(cell(table,i,field ? 2 : 4));
+        if (!std::ranges::equal(expected,candidate)) continue;
+        if (selected) fail("ambiguous MemberRef " + name);
+        selected = (table << 24) | i;
+    }
+    if (!selected) fail("unresolved MemberRef " + name);
+    return selected;
+}
+
+Token Metadata::base(Token type) const {
+    if ((type >> 24) != 2) return 0;
+    const auto raw = cell(2,type & 0xffffff,3);
+    return raw ? coded(raw,TypeRef) : 0;
+}
+
+bool Metadata::assignable(Token actual, Token expected) const {
+    for (unsigned depth = 0; actual && depth < 128; ++depth, actual = base(actual)) {
+        if (actual == expected) return true;
+        if ((actual >> 24) != 2) break;
+        for (Word i = 1; i <= count(9); ++i) {
+            if (cell(9,i,0) == (actual & 0xffffff) && coded(cell(9,i,1),TypeRef) == expected) return true;
+        }
+    }
+    return false;
+}
+
+Token Metadata::virtual_target(const Method& target, Token actual) const {
+    if (!(target.flags & 0x40)) return target.token;
+    const bool interface = cell(2,target.owner & 0xffffff,0) & 0x20;
+    for (unsigned depth = 0; (actual >> 24) == 2 && depth < 128; ++depth, actual = base(actual)) {
+        if (actual == target.owner) return target.token;
+        // An explicit MethodImpl can have a different name from the slot.
+        for (Word i = 1; i <= count(25); ++i) {
+            if (cell(25,i,0) == (actual & 0xffffff) && coded(cell(25,i,2),MethodRef) == target.token)
+                return coded(cell(25,i,1),MethodRef);
+        }
+        const auto [start,end] = members(actual,false);
+        for (Word i = start; i < end; ++i) {
+            const auto flags = cell(6,i,2);
+            if (!(flags & 0x40) || (!interface && (flags & 0x100))) continue; // newslot
+            if (string(cell(6,i,3)) == target.name && signature(cell(6,i,4)) == target.signature)
+                return 0x06000000 | i;
+        }
+    }
+    return target.token;
+}
+
+Word Metadata::arity(Token type) const {
+    const auto it = arities_.find(type);
+    return it != arities_.end() ? it->second : 0;
+}
+
+Token Metadata::initializer(Token type) const {
+    const auto [start,end] = members(type,false);
     Token found{};
     for (Word i = start; i < end; ++i) {
         if ((cell(6,i,2) & 0x1000) && string(cell(6,i,3)) == ".cctor") {
@@ -383,8 +472,12 @@ Method Metadata::describe(Token token) const {
         m.name = string(cell(6,rid,3));
         m.signature = signature(cell(6,rid,4));
         const auto flags = cell(6,rid,2), rva = cell(6,rid,0);
+        m.flags = flags;
         if (m.signature.instance == !!(flags & 0x10)) fail("inconsistent static method signature");
-        if (flags & 0x2000) {
+        if (m.signature.arity != arity(token)) fail("inconsistent generic method signature");
+        if (flags & 0x400) {
+            if (rva || !(flags & 0x40)) fail("invalid abstract method");
+        } else if (flags & 0x2000) {
             const auto row = imports_.find(token);
             if (rva || row == imports_.end() || m.signature.instance) fail("invalid P/Invoke mapping");
             m.dll = string(cell(26,cell(28,row->second,3),0));

@@ -113,6 +113,13 @@ int main(int argc, char** argv) try {
     f.corrupt(adjust+8,Word{0x04000002},"invalid field");
     // A type initializer cannot store into an instance field using stsfld.
     f.corrupt(f.base+metadata.cell(6,9,0)+3,Word{0x04000001},"method 0x06000009 IL_0001");
+    // A covariant object[] view still has the actual string[] store check.
+    // args[0] = (object)1 must fail before changing the array.
+    const std::array<Byte,9> bad_store{0x02,0x16,0x17,0x8c,2,0,0,1,0xa2};
+    const auto original = f.memory.read<std::array<Byte,9>>(il);
+    f.memory.write(il,bad_store);
+    f.rejects("array type mismatch","1");
+    f.memory.write(il,original);
     f.rejects("instruction limit","100",32);
     f.rejects("instruction limit","100",1030);
     check(!f.progress.empty() && f.progress.back() == 1024,"managed loop cancellation checkpoint");
@@ -143,7 +150,7 @@ int main(int argc, char** argv) try {
         allocations += result.allocations;
     }
     check(f.native_calls == 14,"native callback count");
-    std::printf("managed cases=14 rejected=27 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+    std::printf("managed cases=14 rejected=28 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
                 instructions,methods,f.native_calls,allocations,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;

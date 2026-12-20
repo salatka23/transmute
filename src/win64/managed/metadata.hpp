@@ -3,6 +3,7 @@
 #include "win64/managed/managed.hpp"
 
 #include <array>
+#include <compare>
 #include <map>
 
 namespace transmute::win64::managed::detail {
@@ -37,7 +38,7 @@ enum Element : Byte {
 struct Type {
     Byte kind{}, element{};
     Token token{};
-    bool operator==(const Type&) const = default;
+    auto operator<=>(const Type&) const = default;
 };
 struct Signature {
     bool instance{};
@@ -53,7 +54,7 @@ struct Method {
     Signature signature;
     std::vector<Type> locals;
     std::vector<Byte> code;
-    Word max_stack{};
+    Word max_stack{}, flags{};
     std::string dll, symbol;
 };
 
@@ -73,6 +74,10 @@ public:
     Type type(Reader& in, unsigned depth = 0) const;
     Token owner(Token member) const;
     Token initializer(Token type) const;
+    Word arity(Token type) const;
+    Token member(Token token, bool field, std::vector<Type>& arguments) const;
+    bool assignable(Token actual, Token expected) const;
+    Token virtual_target(const Method& target, Token actual) const;
     std::vector<Byte> field_data(Token field, Word length) const;
 
 private:
@@ -88,7 +93,9 @@ private:
     Bytes tables_, strings_, blobs_, users_;
     std::array<Table,45> layout_{};
     std::map<Token,Method> methods_;
-    std::map<Token,Word> imports_;
+    std::map<Token,Word> imports_, arities_;
+    std::pair<Word,Word> members(Token type, bool field) const;
+    Token base(Token type) const;
 
     std::vector<Byte> load(Word offset, Word length) const;
     void streams();

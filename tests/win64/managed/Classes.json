@@ -1,0 +1,8 @@
+[
+  {"args": ["-31", "éclair"], "exit": 7, "stdout": "-31:-147:-149\nlabel|éclair\n12/11\noverloads=3147\n"},
+  {"args": ["0", ""], "exit": 9, "stdout": "0:8:6\nlabel|\n12/11\noverloads=3147\n"},
+  {"args": ["7", "α β 🚀"], "exit": 3, "stdout": "7:43:41\nlabel|α β 🚀\n12/11\noverloads=3147\n"},
+  {"args": ["321", "a|b"], "exit": 2, "stdout": "321:1613:1611\nlabel|a|b\n12/11\noverloads=3147\n"},
+  {"args": ["-2147483648", "日本語"], "exit": 10, "stdout": "-2147483648:-2147483640:-2147483642\nlabel|日本語\n12/11\noverloads=3147\n"},
+  {"args": ["2147483647", "Z"], "exit": 4, "stdout": "2147483647:-2147483645:-2147483647\nlabel|Z\n12/11\noverloads=3147\n"}
+]
