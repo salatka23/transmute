@@ -169,6 +169,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     names_.emplace(name,base); // make exports visible during circular binding
     try {
         resources_.set_image(base,current.image->resource_directory(),main);
+        if (main) library_paths_.manifest(memory_,base,current.image->resource_directory());
         if (const auto& tls = current.image->tls()) {
             if (next_tls_ >= 512) throw std::runtime_error("too many static TLS slots");
             current.tls_index = next_tls_++;

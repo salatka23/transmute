@@ -1,4 +1,5 @@
 #include "win64/runtime/library_paths.hpp"
+#include "win64/runtime/assembly.hpp"
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/process.hpp"
 #include "win64/runtime/files.hpp"
@@ -68,6 +69,7 @@ Va put_string(Call& c, Va output, unsigned capacity, const std::basic_string<T>&
 struct LibraryPaths::Impl {
     Files& files;
     std::unique_ptr<Files> application;
+    assembly::Redirects redirects;
     std::u16string image, app_path;
     std::optional<std::u16string> directory;
     std::map<Va, std::u16string> extra;
@@ -101,6 +103,13 @@ struct LibraryPaths::Impl {
             const auto full = files.absolute(name);
             const auto at = full.find_last_of(u'\\');
             return lookup(full.substr(0, at), full.substr(at+1));
+        }
+
+        // The activation context redirects exact basenames before the
+        // normal DLL search. Explicit paths bypass private assembly lookup.
+        if (auto match = redirects.find(fold_case(name)); match != redirects.end()) {
+            if (!application || match->second.empty()) return std::nullopt;
+            return read_dll(*application, match->second, app_path);
         }
 
         if (!flags) flags = defaults;
@@ -177,11 +186,19 @@ void LibraryPaths::initialize(std::u16string_view image_name, const std::filesys
     impl_->image = image_name;
     impl_->app_path = impl_->canonical(image_name.substr(0, image_name.find_last_of(u'\\')));
     impl_->application.reset();
+    impl_->redirects.clear();
     try {
         impl_->application = impl_->files.application_directory(host_image, darwin::inherited_image_descriptor());
     } catch (const FileError&) {
         // No trusted application directory. Keep prefix-only search available.
     }
+}
+
+void LibraryPaths::manifest(const Memory& memory, Va base, PeDirectory resources) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->redirects.clear();
+    if (impl_->application)
+        impl_->redirects = assembly::discover(*impl_->application, memory, base, resources);
 }
 
 bool LibraryPaths::supports(std::string_view name) {

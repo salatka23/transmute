@@ -55,6 +55,7 @@ add_custom_command(OUTPUT "${unicode_pages}"
     DEPENDS "${PROJECT_SOURCE_DIR}/scripts/win64/unicode-types.py" VERBATIM)
 set_source_files_properties(src/win64/runtime/text.cpp PROPERTIES
     OBJECT_DEPENDS "${unicode_pages}" INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/generated")
+find_package(LibXml2 REQUIRED)
 add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
     src/win64/runtime/system_exports.cpp src/win64/runtime/desktop_services.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
@@ -65,11 +66,13 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/clipboard.cpp src/win64/runtime/com.cpp
     src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp
-    src/win64/runtime/library_paths.cpp src/win64/runtime/format.cpp src/win64/runtime/streams.cpp
+    src/win64/runtime/library_paths.cpp src/win64/runtime/assembly.cpp
+    src/win64/runtime/format.cpp src/win64/runtime/streams.cpp
     src/win64/runtime/crt.cpp src/win64/runtime/crt_math.cpp src/win64/runtime/crt_strings.cpp
     src/win64/runtime/exceptions.cpp src/win64/runtime/function_tables.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp)
+target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_vm win64_files win64_seh win64_gui win64_graphics)
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(transmute-win64 src/win64/main.cpp)

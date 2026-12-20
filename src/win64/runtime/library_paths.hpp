@@ -15,6 +15,8 @@ public:
     LibraryPaths& operator=(const LibraryPaths&) = delete;
 
     void initialize(std::u16string_view image_name, const std::filesystem::path& host_image);
+    // Install redirects from the main executable before resolving its IAT.
+    void manifest(const Memory& memory, Va base, PeDirectory resources);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
     struct Library {
