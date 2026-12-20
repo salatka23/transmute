@@ -94,7 +94,7 @@ def run(runner, prefix, scratch, name):
                 compile_image(dll, source.with_name("Library.cs"), "-target:library")
                 library = check_executable(dll)
                 compile_image(exe, source, "-r:"+str(dll))
-            elif name == "Linq":
+            elif name in ("Linq", "Ledger"):
                 # Compile against the reference assembly only. The guest
                 # receives no compiler framework libraries.
                 compile_image(exe, source, "-r:"+str(bcl / "System.Core.dll"))
@@ -105,7 +105,7 @@ def run(runner, prefix, scratch, name):
             if name == "Interop":
                 guest_exe = work / "guest" / exe.name
                 guest_exe.write_bytes(original)
-            for case in cases:
+            for index, case in enumerate(cases):
                 args = case["args"] if isinstance(case, dict) else case
                 expected_files = case.get("files",{}) if isinstance(case,dict) else {}
                 for filename in expected_files:
@@ -139,6 +139,9 @@ def run(runner, prefix, scratch, name):
                     assert bool(stats["jit_instructions"]) == (engine == "jit"), stats
                     assert bool(stats["interpreted"]) == (engine == "interp"), stats
                     check_files(work / engine)
+                    if name == "Ledger":
+                        assert stats["managed_native_calls"] == 1, stats
+                        assert stats["managed_suspensions"] == stats["managed_resumptions"] == (5,7,6,4,0)[index], stats
                     if name == "Tasks":
                         assert stats["managed_suspensions"] == stats["managed_resumptions"] == 1, stats
                     if name == "Async":

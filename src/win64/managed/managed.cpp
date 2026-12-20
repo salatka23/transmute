@@ -554,6 +554,64 @@ class Machine {
         return kind == U1 || kind == U2 || kind == U4 || kind == U8 || kind == NativeUInt;
     }
 
+    // ECMA-335 III.3.28–29. The .un suffix describes how to interpret the
+    // input bits, independently of the signedness of the result. Comparing
+    // floating inputs against exact powers of two avoids rounding INT64_MAX
+    // or UINT64_MAX up to the first unrepresentable result.
+    static Value checked_conversion(unsigned op, Value value) {
+        constexpr Byte from_unsigned[]{I1,I2,I4,I8,U1,U2,U4,U8,NativeInt,NativeUInt};
+        constexpr Byte from_signed[]{I1,U1,I2,U2,I4,U4,I8,U8};
+        const bool un = op >= 0x82 && op <= 0x8b;
+        const Byte target = un ? from_unsigned[op-0x82] : op <= 0xba ? from_signed[op-0xb3] :
+                            op == 0xd4 ? Byte{NativeInt} : Byte{NativeUInt};
+        const bool positive = is_unsigned(target);
+        const auto magnitude = integer_bits(target) - (positive ? 0 : 1);
+        Va bits{};
+        if (value.kind == Kind::Float) {
+            const auto n = std::trunc(value.real());
+            const auto upper = std::ldexp(1.0,static_cast<int>(magnitude));
+            if (!(n >= (positive ? 0.0 : -upper) && n < upper))
+                fault("System.OverflowException","floating conversion overflow");
+            bits = n < 0 ? static_cast<Va>(static_cast<std::int64_t>(n)) : static_cast<Va>(n);
+        } else {
+            const auto n = value.integer();
+            const auto high = UINT64_MAX >> (64-magnitude);
+            if (!un && n < 0) {
+                bits = static_cast<Va>(n);
+                if (positive || bits < ~high) fault("System.OverflowException","negative conversion overflow");
+            } else {
+                bits = value.bits;
+                if (bits > high) fault("System.OverflowException","integer conversion overflow");
+            }
+        }
+        return convert({bits,Kind::Long},target);
+    }
+
+    // Checked arithmetic operates at the stack width. Narrowing or relying
+    // on signed wraparound before the overflow test loses the exception.
+    static Value checked_arithmetic(unsigned op, Value a, Value b) {
+        const auto x = a.integer(), y = b.integer();
+        if (a.kind != b.kind) {
+            if (a.kind == Kind::Native && b.kind == Kind::Int) b = convert(b,NativeInt);
+            else if (a.kind == Kind::Int && b.kind == Kind::Native) a = convert(a,NativeInt);
+            else fail("incompatible checked operands");
+        }
+        auto apply = [&](auto lhs, auto rhs) {
+            decltype(lhs) result{};
+            const bool overflow = op < 0xd8 ? __builtin_add_overflow(lhs,rhs,&result) :
+                                  op < 0xda ? __builtin_mul_overflow(lhs,rhs,&result) :
+                                              __builtin_sub_overflow(lhs,rhs,&result);
+            if (overflow) fault("System.OverflowException","checked arithmetic overflow");
+            return a.resized(static_cast<Va>(result));
+        };
+        if (op & 1) {
+            if (a.kind == Kind::Int) return apply(static_cast<Word>(a.bits),static_cast<Word>(b.bits));
+            return apply(a.bits,b.bits);
+        }
+        if (a.kind == Kind::Int) return apply(static_cast<std::int32_t>(x),static_cast<std::int32_t>(y));
+        return apply(x,y);
+    }
+
     // NumberStyles.Integer in the guest's invariant culture. Parse the
     // magnitude first to keep the negative endpoint representable.
     std::optional<Value> parse_integer(Byte kind, Value input, bool strict = false) {
@@ -1245,6 +1303,15 @@ class Machine {
                 if (op >= 0x67 && op <= 0x6e) {
                     constexpr Byte conversions[]{I1,I2,I4,I8,R4,R8,U4,U8};
                     push(convert(pop(),conversions[op-0x67]));
+                    continue;
+                }
+                if ((op >= 0x82 && op <= 0x8b) || (op >= 0xb3 && op <= 0xba) || op == 0xd4 || op == 0xd5) {
+                    push(checked_conversion(op,pop()));
+                    continue;
+                }
+                if (op >= 0xd6 && op <= 0xdb) {
+                    const auto rhs = pop(), lhs = pop();
+                    push(checked_arithmetic(op,lhs,rhs));
                     continue;
                 }
                 if (op >= 0x90 && op <= 0x9a) {

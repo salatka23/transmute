@@ -1,0 +1,22 @@
+[
+  {"args":["-2147483648"],"exit":32,"stdout":"checked 32\n"},
+  {"args":["-715827883"],"exit":32,"stdout":"checked 96\n"},
+  {"args":["-715827882"],"exit":32,"stdout":"checked 224\n"},
+  {"args":["-32769"],"exit":32,"stdout":"checked 224\n"},
+  {"args":["-32768"],"exit":36,"stdout":"checked 228\n"},
+  {"args":["-129"],"exit":36,"stdout":"checked 228\n"},
+  {"args":["-128"],"exit":38,"stdout":"checked 230\n"},
+  {"args":["-1"],"exit":38,"stdout":"checked 230\n"},
+  {"args":["0"],"exit":63,"stdout":"checked 255\n"},
+  {"args":["127"],"exit":63,"stdout":"checked 255\n"},
+  {"args":["128"],"exit":61,"stdout":"checked 253\n"},
+  {"args":["255"],"exit":61,"stdout":"checked 253\n"},
+  {"args":["256"],"exit":60,"stdout":"checked 252\n"},
+  {"args":["32767"],"exit":60,"stdout":"checked 252\n"},
+  {"args":["32768"],"exit":56,"stdout":"checked 248\n"},
+  {"args":["65535"],"exit":56,"stdout":"checked 248\n"},
+  {"args":["65536"],"exit":48,"stdout":"checked 240\n"},
+  {"args":["715827882"],"exit":48,"stdout":"checked 240\n"},
+  {"args":["715827883"],"exit":48,"stdout":"checked 112\n"},
+  {"args":["2147483647"],"exit":16,"stdout":"checked 80\n"}
+]

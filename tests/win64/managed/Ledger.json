@@ -1,0 +1,85 @@
+[
+  {
+    "args": [
+      "Gross",
+      "13",
+      "sofa=2",
+      "lamp=3",
+      "lamp=-1",
+      " shelf = 8 ",
+      "=5",
+      "bad"
+    ],
+    "exit": 46,
+    "stdout": "Gross: 4 entries, 2 skipped\nnet 156, refunds -13, 48 bytes\n",
+    "files": {
+      "ledger.tsv": "item\tamount\nlamp\t26\nshelf\t104\nsofa\t26\ntotal\t156\n"
+    }
+  },
+  {
+    "args": [
+      "Bulk",
+      "17",
+      "β=20",
+      "Asia=3",
+      "β=-3",
+      "♨=11",
+      "lamp=9",
+      "lamp=10"
+    ],
+    "exit": 59,
+    "stdout": "Bulk: 6 entries, 0 skipped\nnet 781, refunds -51, 54 bytes\n",
+    "files": {
+      "ledger.tsv": "item\tamount\nAsia\t51\nlamp\t306\nβ\t255\n♨\t169\ntotal\t781\n"
+    }
+  },
+  {
+    "args": [
+      "Gross",
+      "5",
+      "Ω=1",
+      "🐟=2",
+      "Ω=-7",
+      "𐐷=4",
+      "🐟=1",
+      "a=b=c"
+    ],
+    "exit": 47,
+    "stdout": "Gross: 5 entries, 1 skipped\nnet 5, refunds -35, 43 bytes\n",
+    "files": {
+      "ledger.tsv": "item\tamount\nΩ\t-30\n𐐷\t20\n🐟\t15\ntotal\t5\n"
+    }
+  },
+  {
+    "args": [
+      "Bulk",
+      "91",
+      "empty=0",
+      "none=2",
+      "none=-2",
+      "x=2147483648",
+      "=7"
+    ],
+    "exit": 33,
+    "stdout": "Bulk: 3 entries, 2 skipped\nnet 0, refunds -182, 35 bytes\n",
+    "files": {
+      "ledger.tsv": "item\tamount\nempty\t0\nnone\t0\ntotal\t0\n"
+    }
+  },
+  {
+    "args": [
+      "Gross",
+      "31",
+      "?",
+      "=2",
+      "a=",
+      "b=x",
+      "=="
+    ],
+    "exit": 17,
+    "stdout": "Gross: 0 entries, 5 skipped\nnet 0, refunds 0, 20 bytes\n",
+    "files": {
+      "ledger.tsv": "item\tamount\ntotal\t0\n"
+    }
+  }
+]

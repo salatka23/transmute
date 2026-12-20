@@ -1,5 +1,7 @@
 #include "win64/managed/metadata.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
@@ -206,6 +208,74 @@ int main(int argc, char** argv) try {
     f.corrupt(il+1,Byte{7},"ldvirtftn of static method");
     f.corrupt(il+2,Byte{8},"invalid method pointer target");
     f.memory.write(body,saved_body);
+
+    // ECMA-335 III.3.28–29. Exercise every signed/unsigned source and
+    // destination combination, including native ints, without depending on
+    // a C# compiler's ability to select a particular conversion opcode.
+    struct Cast { Byte signed_source, unsigned_source; Va maximum; bool signed_target; };
+    const Cast conversions[]{
+        {0xb3,0x82,INT8_MAX,true}, {0xb4,0x86,UINT8_MAX,false},
+        {0xb5,0x83,INT16_MAX,true}, {0xb6,0x87,UINT16_MAX,false},
+        {0xb7,0x84,INT32_MAX,true}, {0xb8,0x88,UINT32_MAX,false},
+        {0xb9,0x85,INT64_MAX,true}, {0xba,0x89,UINT64_MAX,false},
+        {0xd4,0x8a,INT64_MAX,true}, {0xd5,0x8b,UINT64_MAX,false}
+    };
+    unsigned successes{};
+    Va checked_il{};
+    const auto checked_start = std::chrono::steady_clock::now();
+    const auto rejected_before = f.rejections;
+    auto cast = [&](Byte op, Va bits, bool signed_target, bool fits, std::optional<double> real = {}) {
+        // ldc.i8, checked conversion, extend to 64 bits, compare all bits.
+        Body bytes{3,0x30,2,0,23,0,0,0,0,0,0,0,0x21};
+        if (real) bytes[12] = 0x23; // ldc.r8
+        const auto input = real ? std::bit_cast<Va>(*real) : bits;
+        bytes[21] = op;
+        bytes[22] = signed_target ? 0x6a : 0x6e;
+        bytes[23] = 0x21;
+        for (unsigned j = 0; j < 8; ++j) {
+            bytes[13+j] = static_cast<Byte>(input>>(8*j));
+            bytes[24+j] = static_cast<Byte>(bits>>(8*j));
+        }
+        bytes[32] = 0xfe;
+        bytes[33] = 1;
+        bytes[34] = 0x2a;
+        f.memory.write(body,bytes);
+        if (!fits) {
+            f.rejects("IL_0009: unhandled System.OverflowException");
+            return;
+        }
+        const auto result = f.run({});
+        check(result.exit_code == 1 && !result.native_calls,"checked CIL conversion lost bits");
+        checked_il += result.instructions;
+        ++successes;
+    };
+    for (const auto& c : conversions) {
+        cast(c.signed_source,std::min<Va>(INT64_MAX,c.maximum),c.signed_target,true);
+        cast(c.signed_source,c.signed_target ? ~c.maximum : UINT64_MAX,c.signed_target,c.signed_target);
+        if (c.maximum < INT64_MAX) {
+            cast(c.signed_source,c.maximum+1,c.signed_target,false);
+            if (c.signed_target) cast(c.signed_source,~c.maximum-1,true,false);
+        }
+        cast(c.unsigned_source,c.maximum,c.signed_target,true);
+        if (c.maximum < UINT64_MAX) cast(c.unsigned_source,c.maximum+1,c.signed_target,false);
+    }
+    // The local ARM64 Mono 6.14.1 oracle accepts exactly +2^63 as a
+    // checked double-to-long conversion. ECMA-335 III.3.28 requires
+    // OverflowException because the truncated value cannot fit Int64.
+    // Keep this known disagreement independent of the C# comparison.
+    cast(0xb9,0,true,false,0x1p63);
+    cast(0xb9,UINT64_C(1)<<63,true,true,-0x1p63);
+    cast(0xb9,(UINT64_C(1)<<63)-1024,true,true,0x1.fffffffffffffp62);
+    cast(0xb9,0,true,false,-0x1.0000000000001p63);
+    cast(0xba,0,false,false,0x1p64);
+    cast(0xba,UINT64_MAX-2047,false,true,0x1.fffffffffffffp63);
+    cast(0xba,0,false,true,-0.75);
+    cast(0xba,0,false,false,-1.0);
+    f.memory.write(body,saved_body);
+    check(successes == 29 && f.rejections-rejected_before == 26,"checked conversion matrix incomplete");
+    std::printf("managed checked conversions=%u rejected=%u success_il=%llu %.3f ms\n",successes,
+                f.rejections-rejected_before,checked_il,
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-checked_start).count());
 
     // Probe the marshaller independently from the guest VM adapter. Patch
     // only this in-memory copy of the owned PE. These three signatures have
