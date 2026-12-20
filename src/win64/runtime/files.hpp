@@ -87,6 +87,7 @@ public:
     void make_directory(std::u16string_view path);
     void set_attributes(std::u16string_view path, std::uint32_t attributes);
     std::u16string absolute(std::u16string_view path) const;
+    std::u16string final_name(const File& file) const;
     std::u16string current_directory() const;
     void set_current_directory(std::u16string_view path);
 

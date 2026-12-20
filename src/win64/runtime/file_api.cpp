@@ -28,7 +28,7 @@ constexpr std::string_view paired[]{
     "CreateHardLink", "FindFirstFile", "FindFirstFileEx", "FindNextFile", "GetFullPathName",
     "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetLogicalDriveStrings", "GetDriveType",
     "GetDiskFreeSpace", "GetDiskFreeSpaceEx", "CreateFileMapping", "OpenFileMapping",
-    "GetFileSecurity", "SetFileSecurity"
+    "GetFileSecurity", "SetFileSecurity", "GetFinalPathNameByHandle"
 };
 constexpr std::string_view plain[]{
     "CreateIoCompletionPort", "SetFileCompletionNotificationModes", "GetOverlappedResult",
@@ -466,6 +466,19 @@ struct FileApi::Impl {
             m.write(r.arg(2), m.read<Dword>(r.arg(1) + 8));
             if (status) throw FileError(status == 0xc0000011 ? 38 : 31, "unsuccessful overlapped I/O");
             return 1;
+        }
+        if (op == "GetFinalPathNameByHandle") {
+            const auto flags = r.dword(3);
+            if ((flags & ~15u) || std::popcount(flags & 7) > 1)
+                throw FileError(87, "invalid volume name flags");
+            auto path = flags & 8 ? object.path : files.final_name(file);
+            switch (flags & 7) {
+            case 0: path = u"\\\\?\\" + path; break;
+            case 1: throw FileError(3, "guest volume has no mount GUID");
+            case 2: path = u"\\Device\\HarddiskVolume1" + path.substr(2); break;
+            case 4: path.erase(0, 2); break;
+            }
+            return r.string(path, r.dword(2), r.arg(1));
         }
         if (op == "GetFileType") return 1;
         if (op == "ReadFile" || op == "WriteFile") return transfer(r, object, op == "WriteFile", ports);

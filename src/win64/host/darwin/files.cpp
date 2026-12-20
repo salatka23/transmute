@@ -683,6 +683,31 @@ void Files::update_state(std::string_view name, std::size_t limit,
     }
 }
 
+std::u16string Files::final_name(const File& file) const {
+    std::lock_guard lock(impl_->mutex);
+    if (!std::ranges::any_of(impl_->shares, [&](const auto& owner) {
+        return owner.lock() == file.impl_->share;
+    })) throw FileError(5, "foreign file handle");
+
+    // Recover a renamed object's path only if it is still reachable at the
+    // same identity from the pinned guest root. No host paths reach the guest.
+    std::array<char, PATH_MAX> root{}, path{};
+    if (fcntl(impl_->drive.get(), F_GETPATH, root.data()) ||
+        fcntl(file.descriptor(), F_GETPATH, path.data())) fail("final handle path");
+    const std::string_view prefix(root.data());
+    std::string_view relative(path.data());
+    if (!relative.starts_with(prefix)) throw FileError(5, "file outside guest root");
+    relative.remove_prefix(prefix.size());
+    if ((!relative.empty() && relative.front() != '/') || relative.find('\\') != relative.npos)
+        throw FileError(5, "invalid final path");
+    const auto name = relative.empty() ? std::u16string(u"C:\\") : full_name(resolve(utf16(relative), {}));
+    const auto pinned = details(file.descriptor());
+    const auto where = impl_->locate(name, true);
+    if (!where.leaf.exists || where.leaf.status.st_ino != pinned.st_ino ||
+        where.leaf.status.st_dev != pinned.st_dev) throw FileError(5, "final handle changed");
+    return name;
+}
+
 std::u16string Files::absolute(std::u16string_view path) const {
     std::lock_guard lock(impl_->mutex);
     return full_name(resolve(path, impl_->cwd));

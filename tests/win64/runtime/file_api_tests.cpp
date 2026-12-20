@@ -68,6 +68,17 @@ void regular_files(Process& p, const fs::path& prefix) {
     check(h >= 0x10000 && h < 0x20000 && !p.last, "CreateFileW failed");
     check(p("CreateFileW", {path, rw, 0, 0, 2, 0, 0}) == invalid && p.last == 32, "shared truncation");
     check(p("GetFileType", {h}) == 1, "not a disk handle");
+    const std::u16string final = uR"(\\?\C:\Данные.txt)";
+    m.write(result, 0x1234u);
+    check(p("GetFinalPathNameByHandleW", {h, 0, 0, 0}) == final.size()+1 &&
+          p("GetFinalPathNameByHandleW", {h, result, final.size(), 0}) == final.size()+1 &&
+          m.read<unsigned>(result) == 0x1234, "final path size and no short write");
+    check(p("GetFinalPathNameByHandleW", {h, result, 128, 0}) == final.size() &&
+          Call(m, {}).wide(result) == final, "full normalized DOS path");
+    check(p("GetFinalPathNameByHandleA", {h, result, 128, 4}) == utf8(final.substr(6)).size() &&
+          Call(m, {}).narrow(result) == utf8(final.substr(6)), "relative UTF-8 volume path");
+    check(!p("GetFinalPathNameByHandleW", {h, result, 128, 3}) && p.last == 87,
+          "conflicting final path volume flags");
     p.string(data, "first second");
     check(p("WriteFile", {h, data, 12, count, 0}) && m.read<unsigned>(count) == 12, "write");
     check(p("WriteFile", {h, 0x13fff, 2, count, 0}) == 0 && p.last == 998 && !m.read<unsigned>(count),
@@ -77,7 +88,7 @@ void regular_files(Process& p, const fs::path& prefix) {
     check(p("SetFilePointer", {h, static_cast<unsigned>(-6), 0, 2}) == 6, "seek signed");
     check(!p("ReadFile", {h, 0x13fff, 2, count, 0}) && p.last == 998, "bad destination");
     check(p("ReadFile", {h, result, 10, count, 0}) && m.read<unsigned>(count) == 6, "EOF short read");
-    check(Call(m, {}).narrow(result) == "second", "offset data");
+    check(m.read<std::array<char,6>>(result) == std::array{'s','e','c','o','n','d'}, "offset data");
     check(p("ReadFile", {h, result, 10, count, 0}) && !m.read<unsigned>(count), "EOF read");
     m.write(overlap + 16, Va{1});
     check(p("ReadFile", {h, result, 5, count, overlap}) && m.read<Va>(overlap + 8) == 5,
@@ -99,7 +110,13 @@ void regular_files(Process& p, const fs::path& prefix) {
     check(reopened != invalid && p.last == 183, "OPEN_ALWAYS existing file last error");
     check(p("CloseHandle", {reopened}), "close reopened");
     p.string(path2, u"renamed.BIN");
-    check(p("MoveFileW", {path, path2}), "move");
+    const auto pinned = p("CreateFileW", {path, read_only, 7, 0, 3, 0, 0});
+    check(pinned != invalid && p("MoveFileW", {path, path2}), "move");
+    check(p("GetFinalPathNameByHandleW", {pinned, result, 128, 2}) &&
+          Call(m, {}).wide(result) == uR"(\Device\HarddiskVolume1\renamed.BIN)" &&
+          p("GetFinalPathNameByHandleW", {pinned, result, 128, 8}) &&
+          Call(m, {}).wide(result) == final && p("CloseHandle", {pinned}),
+          "normalized and original opened names after rename");
     p.string(path2, "renamed.bin");
     check(p("GetFileAttributesExA", {path2, 0, result}) && m.read<unsigned>(result+32) == 5, "attribute data");
     p.string(path, u"*.bin");

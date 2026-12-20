@@ -115,6 +115,7 @@ void confinement(Files& files, const fs::path& root) {
     Files foreign(outside);
     auto other = foreign.open(u"C:\\", read_access, 7, open_existing, 0x02000000);
     error(5, [&] { files.find(*other, u"*"); });
+    error(5, [&] { files.final_name(*other); });
     files.make_directory(u"folder");
     files.open(u"folder/inside", rw, 7, create_new)->write("owned", 5);
     auto dir = files.open(u"folder", read_access, 7, open_existing, 0x02000000);
@@ -126,7 +127,11 @@ void confinement(Files& files, const fs::path& root) {
     const auto pinned = files.find(*dir,u"*");
     check(pinned.size() == 1 && pinned.front().name == u"inside", "directory cursor escaped by rename");
     fs::remove(root / "folder");
-    files.remove(u"renamed-dir/inside");
+    check(files.final_name(*dir) == u"C:\\renamed-dir", "renamed directory identity");
+    auto inside = files.open(u"renamed-dir/inside", read_access, 7, open_existing);
+    fs::rename(root / "renamed-dir/inside", outside / "moved");
+    error(5, [&] { files.final_name(*inside); });
+    fs::remove(outside / "moved");
     files.remove(u"renamed-dir",true);
 }
 
