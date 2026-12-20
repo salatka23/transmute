@@ -44,7 +44,16 @@ set_target_properties(win64_graphics PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDA
 target_compile_options(win64_graphics PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE "-framework Metal" "-framework Foundation")
 
-add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
+# Generate Unicode property pages from the build host's public Unicode
+# database. The native runner never embeds Python or loads Windows data.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(unicode_pages "${CMAKE_CURRENT_BINARY_DIR}/generated/unicode_types.inc")
+add_custom_command(OUTPUT "${unicode_pages}"
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${PROJECT_SOURCE_DIR}/scripts/win64/unicode-types.py" "${unicode_pages}"
+    DEPENDS "${PROJECT_SOURCE_DIR}/scripts/win64/unicode-types.py" VERBATIM)
+set_source_files_properties(src/win64/runtime/text.cpp PROPERTIES
+    OBJECT_DEPENDS "${unicode_pages}" INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/generated")
+add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
     src/win64/runtime/text.cpp src/win64/runtime/automation.cpp
     src/win64/runtime/system_services.cpp src/win64/runtime/message.cpp src/win64/runtime/random.cpp
@@ -63,7 +72,6 @@ add_executable(transmute-win64 src/win64/main.cpp)
 target_link_libraries(transmute-win64 PRIVATE win64_runtime)
 
 if(BUILD_TESTING)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     function(win64_test name file)
         add_executable(win64_${name} tests/win64/${file})
         target_link_libraries(win64_${name} PRIVATE ${ARGN})

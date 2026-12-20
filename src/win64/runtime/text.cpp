@@ -9,6 +9,8 @@
 
 namespace transmute::win64 {
 namespace {
+#include "unicode_types.inc"
+
 constexpr unsigned max_length = 1u << 24;
 
 CFStringEncoding encoding(unsigned cp) {
@@ -76,6 +78,47 @@ std::string encode_lossy(std::u16string text) {
     return utf8(text);
 }
 
+std::optional<std::u16string> legacy_decode(std::string_view text, CFStringEncoding enc) {
+    auto string = CFStringCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(text.data()),
+                                         text.size(),enc,false);
+    if (!string) return std::nullopt;
+    auto length = CFStringGetLength(string);
+    std::u16string out(length,0);
+    CFStringGetCharacters(string,CFRangeMake(0,length),reinterpret_cast<UniChar*>(out.data()));
+    CFRelease(string);
+    return out;
+}
+
+Va classify(Call& c, std::string_view name) {
+    auto fail = [&](unsigned code) -> Va { c.error(code); return 0; };
+    // Only the non-Ex wide entry omits LCID.
+    const auto at = name == "GetStringTypeW" ? 0u : 1u;
+    const auto type = static_cast<unsigned>(c.arg(at));
+    const auto src = c.arg(at+1), dst = c.arg(at+3);
+    const auto count = static_cast<int>(c.arg(at+2));
+    if (type != 1 && type != 2 && type != 4) return fail(1004);
+    if (!src || !dst || src == dst || !count || count > int(max_length)) return fail(87);
+    const auto n = count < 0 ? -1 : count;
+    std::u16string text;
+    if (name.ends_with('W')) text = input<char16_t>(c,src,n);
+    else {
+        const auto bytes = input<char>(c,src,n);
+        const auto locale = static_cast<unsigned>(c.arg(0));
+        if (locale == 0x409) {
+            auto decoded = legacy_decode(bytes,kCFStringEncodingWindowsLatin1);
+            if (!decoded) return fail(1113);
+            text = std::move(*decoded);
+        } else text = decode_lossy(bytes); // guest system ACP is UTF-8
+    }
+    const auto column = type == 4 ? 2 : type-1;
+    std::vector<std::uint16_t> result;
+    result.reserve(text.size());
+    for (char16_t ch : text)
+        result.push_back(character_types[type_pages[type_index[ch >> 8]][ch & 255]][column]);
+    c.memory.write(dst,result.data(),result.size()*2);
+    return 1;
+}
+
 Va convert(Call& c, bool wide_input) {
     auto fail = [&](unsigned code) -> Va { c.error(code); return 0; };
     const auto cp = static_cast<unsigned>(c.arg(0)), flags = static_cast<unsigned>(c.arg(1));
@@ -96,14 +139,8 @@ Va convert(Call& c, bool wide_input) {
                 return output(c,dst,capacity,decode_lossy(text));
             }
         }
-        auto string = CFStringCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(text.data()),
-                                              text.size(),enc,false);
-        if (!string) return fail(1113);
-        auto length = CFStringGetLength(string);
-        std::u16string out(length,0);
-        CFStringGetCharacters(string,CFRangeMake(0,length),reinterpret_cast<UniChar*>(out.data()));
-        CFRelease(string);
-        return output(c,dst,capacity,out);
+        auto out = legacy_decode(text,enc);
+        return out ? output(c,dst,capacity,*out) : fail(1113);
     }
     if (cp == 65001 && (c.arg(6) || c.arg(7))) return fail(87);
     const auto text = input<char16_t>(c,src,n);
@@ -152,6 +189,7 @@ char16_t change_case(char16_t ch, bool upper) {
 
 bool Text::supports(std::string_view name) {
     constexpr std::string_view api[]{
+        "GetStringTypeW","GetStringTypeA","GetStringTypeExW","GetStringTypeExA",
         "MultiByteToWideChar","WideCharToMultiByte","CharUpperW","CharLowerW","CharUpperBuffW",
         "CharLowerBuffW","CharPrevExA","CharPrevA","CharNextA","IsValidCodePage","IsDBCSLeadByte",
         "IsDBCSLeadByteEx","lstrcpynA","lstrcpynW","lstrcpyA","lstrcpyW","lstrcatA","lstrcatW",
@@ -161,6 +199,7 @@ bool Text::supports(std::string_view name) {
 }
 
 std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
+    if (name.starts_with("GetStringType")) return classify(c,name);
     if (name == "MultiByteToWideChar" || name == "WideCharToMultiByte") return convert(c,name.front() == 'W');
     if (name.starts_with("lstr")) {
         const auto dst=c.arg(0), src=c.arg(1);

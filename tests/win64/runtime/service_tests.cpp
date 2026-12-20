@@ -59,6 +59,29 @@ int main() try {
     memory.write<char16_t>(in,u'π');
     require(run(text,"WideCharToMultiByte",{1252,0,in,1,out,5,0,scratch})==1 &&
             memory.read<char>(out)=='?' && memory.read<unsigned>(scratch)==1,"lossy CP1252");
+    constexpr char16_t classes[] = u"Ae9X β?!\t\n語ハあ🚀";
+    memory.write(in,classes,sizeof(classes));
+    auto kind = [&](unsigned i) { return memory.read<std::uint16_t>(out+2*i); };
+    require(run(text,"GetStringTypeW",{1,in,0xfffffffe,out}),"GetStringTypeW");
+    require((kind(0)&0x1ff)==0x181 && (kind(1)&0x1ff)==0x182 && (kind(2)&0x1ff)==0x84 &&
+            (kind(3)&0x1ff)==0x101 && (kind(4)&0x1ff)==0x48 && (kind(5)&0x1ff)==0x102 &&
+            (kind(6)&0x1ff)==0x10 && (kind(8)&0x1ff)==0x68 && (kind(9)&0x1ff)==0x28 &&
+            (kind(10)&0x100) && (kind(std::size(classes)-1)&0x20),"case, spacing, digit and NUL types");
+    require(run(text,"GetStringTypeExW",{0x409,4,in,std::size(classes),out}) &&
+            (kind(10)&0x8100)==0x8100 && (kind(11)&0x8010)==0x8010 && (kind(12)&0x8020)==0x8020 &&
+            kind(13)==0x800 && kind(14)==0x1000,"script, ideograph and surrogate categories");
+    constexpr char16_t bidi[] = u"Aאع9٣€ \t\n";
+    memory.write(in,bidi,sizeof(bidi));
+    require(run(text,"GetStringTypeW",{2,in,std::size(bidi),out}),"bidirectional query");
+    constexpr unsigned directions[]{1,2,2,3,6,5,10,9,8,0};
+    for (unsigned i=0;i<std::size(directions);++i) require(kind(i)==directions[i],"bidirectional categories");
+    require(!run(text,"GetStringTypeW",{3,in,1,out}) && error==1004 &&
+            !run(text,"GetStringTypeW",{1,in,1,in}) && error==87 &&
+            !run(text,"GetStringTypeW",{1,in,0,out}) && error==87,"character type validation");
+    memory.write(in,"F\xcf\x80",4);
+    require(run(text,"GetStringTypeA",{0x400,1,in,UINT32_MAX,out}) &&
+            (kind(0)&0x1ff)==0x181 && (kind(1)&0x1ff)==0x102 && (kind(2)&0x1ff)==0x20,
+            "UTF-8 system locale type per converted unit");
     require(run(text,"CharUpperW",{u'π'})==u'Π',"single character uppercase");
 
     memory.write(in,"abCD",5);
