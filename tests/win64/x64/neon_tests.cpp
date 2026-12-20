@@ -744,8 +744,114 @@ void differential(Pair& pair) {
         std::chrono::duration<double,std::milli>(elapsed).count());
 }
 
+void vex_validation(Pair& pair) {
+    // Intel SDM Vol. 2 VEX instructions. Unused vvvv fields must be
+    // encoded as 1111b. Register VMOVSS/SD instead merge from that input.
+    for (bool wide : {false,true}) {
+        const Bytes bytes{0xc5,std::uint8_t(wide ? 0xf3 : 0xf2),0x10,0xc2};
+        Cpu c;
+        std::memset(c.xmm[0],0x11,16);
+        std::memset(c.xmm[1],0x22,16);
+        std::memset(c.xmm[2],0x33,16);
+        std::memset(c.ymm_hi[0],0x44,16);
+        pair.install(bytes);
+        pair.compare(c,bytes);
+        for (int i = 0; i < 16; ++i)
+            check(c.xmm[0][i] == (i < (wide ? 8 : 4) ? 0x33 : 0x22) && !c.ymm_hi[0][i],
+                  "VMOVSS/SD register merge or upper clearing");
+    }
+
+    // AVX1 VZEROUPPER leaves every low 128-bit lane intact. VZEROALL
+    // clears both halves of all sixteen logical YMM registers in 64-bit mode.
+    for (bool all : {false,true}) {
+        const Bytes bytes{0xc5,std::uint8_t(all ? 0xfc : 0xf8),0x77};
+        Cpu c;
+        std::memset(c.xmm,0xa5,sizeof(c.xmm));
+        std::memset(c.ymm_hi,0x5a,sizeof(c.ymm_hi));
+        pair.install(bytes);
+        pair.compare(c,bytes);
+        for (int reg = 0; reg < 16; ++reg) for (int i = 0; i < 16; ++i)
+            check(c.xmm[reg][i] == (all ? 0 : 0xa5) && !c.ymm_hi[reg][i],
+                  "VZEROUPPER/ALL register mask");
+    }
+
+    // An invalid encoding must raise #UD before checking a memory operand.
+    // The guard remains armed and flags from the preceding ADD survive.
+    constexpr auto guard = data + page_size;
+    for (auto mem : {&pair.reference,&pair.translated}) mem->map(guard,page_size,Read | Write | Guard);
+    const Bytes invalid[]{
+        {0xc5,0xf0,0x77},               // VZEROUPPER, reserved vvvv
+        {0xc5,0xf4,0x77},               // VZEROALL
+        {0xc5,0xf4,0x28,0x01},          // VMOVAPS
+        {0xc5,0xf2,0x10,0x01},          // VMOVSS load
+        {0xc5,0xf3,0x11,0x01},          // VMOVSD store
+        {0xc5,0xf5,0x51,0xc2},          // VSQRTPD
+        {0xc5,0xf5,0x5a,0xc2},          // VCVTPD2PS
+        {0xc5,0xf6,0x6f,0x01},          // VMOVDQU
+        {0xc5,0xf5,0x70,0xc2,1},        // VPSHUFD
+        {0xc5,0xf0,0x50,0xc2},          // VMOVMSKPS
+        {0xc5,0xf2,0x2c,0xc2},          // VCVTTSS2SI
+        {0xc5,0xf3,0xf0,0x01},          // VLDDQU
+        {0xc5,0xf8,0x2b,0xc2},          // VMOVNTPS requires memory
+        {0xc5,0xfd,0x6e,0xc2},          // VMOVD L=1
+        {0xc5,0xfc,0x13,0x01},          // VMOVLPS L=1
+        {0xc5,0xf9,0x72,0xc2,2},        // invalid packed shift group
+        {0xc4,0xe2,0xfd,0x0c,0xc1},     // VPERMILPS W=1
+        {0xc4,0xe2,0xfd,0x0d,0xc1},     // VPERMILPD W=1
+        {0xc4,0xe2,0xfd,0x0e,0xc1},     // VTESTPS W=1
+        {0xc4,0xe2,0x7d,0x2c,0xc1},     // VMASKMOVPS requires memory
+        {0xc4,0xe2,0xfd,0x2f,0x01},     // VMASKMOVPD W=1
+        {0xc4,0xe2,0x75,0x18,0x01},     // VBROADCASTSS reserved vvvv
+        {0xc4,0xe2,0x79,0x1a,0x01},     // VBROADCASTF128 L=0
+        {0xc4,0xe2,0x71,0x1c,0xc1},     // VPABSB
+        {0xc4,0xe2,0x71,0x30,0xc1},     // VPMOVZXBW
+        {0xc4,0xe3,0x75,0x08,0xc1,1},   // VROUNDPS
+        {0xc4,0xe3,0x71,0x14,0xc1,2},   // VPEXTRB
+        {0xc4,0xe3,0x79,0x18,0xc1,1},   // VINSERTF128 L=0
+        {0xc4,0xe3,0x75,0x19,0xc1,1},   // VEXTRACTF128 reserved vvvv
+        {0xc4,0xe3,0x79,0x06,0xc1,1},   // VPERM2F128 L=0
+        {0xc4,0xe3,0x75,0x04,0xc1,1},   // VPERMILPS reserved vvvv
+        {0x66,0xc5,0xf8,0x77},          // illegal legacy or REX prefixes
+        {0xf2,0xc5,0xf8,0x77},
+        {0xf3,0xc5,0xf8,0x77},
+        {0xf0,0xc5,0xf8,0x77},
+        {0x48,0xc5,0xf8,0x77}
+    };
+    for (const auto& bytes : invalid) {
+        Bytes block{0x83,0xc3,1};
+        block.insert(block.end(),bytes.begin(),bytes.end());
+        block.insert(block.end(),{0x31,0xc0});
+        pair.install(block);
+        for (auto engine : {&pair.interp,&pair.jit}) {
+            auto& memory = engine == &pair.interp ? pair.reference : pair.translated;
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rcx] = guard;
+            c.gpr[Rbx] = 0x7fffffff;
+            std::memset(c.xmm,0x80,sizeof(c.xmm));
+            std::memset(c.ymm_hi,0x80,sizeof(c.ymm_hi));
+            const auto prior = c;
+            bool fault = false;
+            try {
+                if (engine == &pair.interp) engine->step(c,1);
+                engine->step(c,3);
+            } catch (const CpuFault& e) { fault = e.address == code + 3 && e.code == 0xc000001d; }
+            if (!fault) {
+                std::fprintf(stderr,"expected #UD for");
+                for (auto b : bytes) std::fprintf(stderr," %02x",b);
+                std::fprintf(stderr,"\n");
+            }
+            check(fault && c.rip == code+3 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                  c.mxcsr == prior.mxcsr && !std::memcmp(c.xmm,prior.xmm,sizeof(c.xmm)) &&
+                  !std::memcmp(c.ymm_hi,prior.ymm_hi,sizeof(c.ymm_hi)) && (memory.rights(guard) & Guard),
+                  "invalid VEX form did not raise a precise #UD");
+        }
+    }
+    for (auto mem : {&pair.reference,&pair.translated}) mem->unmap(guard,page_size);
+}
+
 void masked_memory(Pair& pair) {
-    // All byte values below are distinctive. Only the sign bit of each
+    // Intel SDM Vol. 2 VMASKMOVPS/PD. Only the sign bit of each
     // dword/qword mask participates, even when mask == destination.
     using Block = std::array<std::uint8_t,32>;
     constexpr auto address = data + 13;
@@ -837,14 +943,16 @@ void masked_memory(Pair& pair) {
 
     for (std::uint8_t op : {0x8c,0x8e,0x2d,0x2f}) {
         pair.install({0x83,0xc3,1,0xc4,0xe2,0x6d,op,0x01,0x31,0xc0});
-        for (auto engine : {&pair.interp,&pair.jit}) {
+        // Probe both a later active lane and a first active lane that
+        // itself straddles the inaccessible page.
+        for (unsigned valid : {8u,3u}) for (auto engine : {&pair.interp,&pair.jit}) {
             auto& mem = engine == &pair.interp ? pair.reference : pair.translated;
             mem.write<Va>(limit-8,0x1122334455667788);
             const auto version = mem.generation(limit-8);
             Cpu cpu;
             cpu.rip = code;
             cpu.gpr[Rbx] = 0x7fffffff;
-            cpu.gpr[Rcx] = limit-8;
+            cpu.gpr[Rcx] = limit-valid;
             std::memset(cpu.xmm[0],0x5c,16);
             std::memset(cpu.ymm_hi[0],0x61,16);
             std::memset(cpu.xmm[2],0xff,16);
@@ -918,6 +1026,7 @@ int main() try {
     ssse3(pair);
     blends(pair);
     permutes(pair);
+    vex_validation(pair);
     masked_memory(pair);
     differential(pair);
     memory(pair);

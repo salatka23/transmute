@@ -297,7 +297,7 @@ private:
     }
 
     void vex(Byte escape) {
-        if (d_.lock || d_.rep || short_ || rex_) fail("invalid VEX prefix");
+        if (d_.lock || d_.rep || short_ || rex_) return set(Op::Ud2);
         const auto first = byte();
         const bool three = escape == 0xc4;
         const auto last = three ? byte() : first;
@@ -310,6 +310,41 @@ private:
         short_ = (last & 3) == 1;
         if (last & 2) d_.rep = (last & 1) ? 0xf2 : 0xf3;
         simd(byte());
+        if (d_.op == Op::Simd && invalid_vex()) set(Op::Ud2);
+    }
+
+    // Intel SDM Vol. 2 VEX syntax. vvvv is already inverted, so an
+    // unused field must decode to zero. Distinguish invalid encodings
+    // of implemented instructions (#UD) from unsupported opcodes.
+    bool invalid_vex() const {
+        const auto op = d_.variant & 255;
+        const bool extra = d_.vvvv != 0;
+        const bool wide = d_.vector_bits == 256;
+        const bool scalar = d_.rep != 0;
+        const bool memory = d_.dst.kind == Kind::Mem || d_.src.kind == Kind::Mem;
+        if (d_.simd_map == 1) {
+            switch (op) {
+            case 0x10: case 0x11: return extra && (!scalar || memory);
+            case 0x12: case 0x16: return scalar ? extra : wide;
+            case 0x13: case 0x17: case 0x6e: case 0x7e: case 0xc5: case 0xd6:
+                return wide || extra;
+            case 0xc4: return wide;
+            case 0x51: case 0x52: case 0x53: case 0x5a: return extra && !scalar;
+            case 0x28: case 0x29: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+            case 0x50: case 0x5b: case 0x6f: case 0x70: case 0x77: case 0x7f:
+            case 0xd7: case 0xe6: case 0xe7: case 0xf0: return extra;
+            default: return false;
+            }
+        }
+        if (d_.simd_map == 2) {
+            if (op >= 0x0c && op <= 0x0f) return d_.rex_w;
+            return extra && ((op >= 0x1c && op <= 0x1e) ||
+                (op >= 0x20 && op <= 0x25) || (op >= 0x30 && op <= 0x35));
+        }
+        if (op == 8 || op == 9) return extra;
+        if (op >= 0x14 && op <= 0x17) return extra || wide;
+        if (op >= 0x20 && op <= 0x22) return wide;
+        return false;
     }
 
     void x87_op(x87::Action op, Operand operand = {}, unsigned bits = 0, bool store = false) {
@@ -416,7 +451,10 @@ private:
             return set(Op::Clflush,{},address); // CLFLUSH or CLFLUSHOPT
         }
         if (!d_.vex && m.rm.kind == Kind::Reg && m.group >= 5) return set(Op::Fence);
-        if (m.rm.kind != Kind::Mem || (m.group != 2 && m.group != 3)) fail();
+        if (m.rm.kind != Kind::Mem || (m.group != 2 && m.group != 3)) {
+            if (d_.vex) return set(Op::Ud2);
+            fail();
+        }
         d_.variant = 0xae;
         d_.cc = m.group;
         if (m.group == 2) set(Op::Simd,{},m.rm);
@@ -526,7 +564,8 @@ private:
         const unsigned vl = d_.vector_bits, integer = d_.rex_w ? 64 : 32;
         if (d_.vex && scalar_vex(b,prefix,integer)) return;
         if (!d_.vex && mmx(b,prefix)) return;
-        if (map == 1 && b == 0x77 && d_.vex && !prefix) return set(Op::Simd);
+        if (map == 1 && b == 0x77 && d_.vex) return set(prefix ? Op::Ud2 : Op::Simd);
+        bool invalid = false;
         bool to_rm = false, immediate = false, group = false;
         bool reg_gpr = false, rm_gpr = false, memory_only = false, register_only = false;
         unsigned reg_bits = vl, rm_bits = vl, memory_bits = 0;
@@ -592,7 +631,7 @@ private:
                 if (!packed && !twice) fail();
                 break;
             case 0xae:
-                if (!d_.vex || prefix || d_.vvvv || vl != 128) fail("invalid VEX MXCSR");
+                if (!d_.vex || prefix || d_.vvvv || vl != 128) return set(Op::Ud2);
                 return mxcsr();
             case 0x6e: case 0x7e:
                 if (b == 0x7e && single) { rm_bits = 64; break; }
@@ -664,14 +703,16 @@ private:
             }
         } else if (map == 2 && packed) {
             if ((b <= 0x0b) || (!d_.vex && (b == 0x10 || b == 0x14 || b == 0x15)) ||
-                (d_.vex && !d_.rex_w && (b == 0x0c || b == 0x0d || (vl == 256 && (b == 0x16 || b == 0x36)))) ||
+                (d_.vex && (b == 0x0c || b == 0x0d)) ||
+                (d_.vex && !d_.rex_w && vl == 256 && (b == 0x16 || b == 0x36)) ||
                 b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x28 || b == 0x29 ||
                 b == 0x2b || b == 0x37 || (b >= 0x38 && b <= 0x40) ||
                 (d_.vex && b >= 0x45 && b <= 0x47 && (b != 0x46 || !d_.rex_w))) {
                 // Both vector operands have the selected vector length.
             } else if ((d_.vex && (b == 0x0e || b == 0x0f)) || b == 0x2a || b == 0x41) {
                 memory_only = b == 0x2a; // MOVNTDQA
-            } else if (d_.vex && ((b >= 0x2c && b <= 0x2f && !d_.rex_w) || b == 0x8c || b == 0x8e)) {
+            } else if (d_.vex && ((b >= 0x2c && b <= 0x2f) || b == 0x8c || b == 0x8e)) {
+                invalid = b < 0x80 && d_.rex_w;
                 memory_only = true;
                 to_rm = b & 2;
             } else if (d_.vex && b >= 0x96 && b <= 0xbf && (b & 15) >= 6) {
@@ -684,7 +725,7 @@ private:
             } else if (d_.vex && ((b >= 0x18 && b <= 0x1a) || (b >= 0x58 && b <= 0x5a) ||
                                   b == 0x78 || b == 0x79)) {
                 if (d_.rex_w || d_.vvvv || ((b == 0x19 || b == 0x1a || b == 0x5a) && vl != 256))
-                    fail("invalid VEX broadcast");
+                    invalid = true;
                 memory_only = b == 0x1a || b == 0x5a;
                 rm_bits = (b >= 0x78 ? 8u : 32u) << (b & 3);
             } else if ((b >= 0x20 && b <= 0x25) || (b >= 0x30 && b <= 0x35)) {
@@ -695,19 +736,19 @@ private:
             immediate = true;
             if (d_.vex && (b < 2 || b == 4 || b == 5)) {
                 if (d_.vvvv || (b < 2 ? !d_.rex_w || vl != 256 : d_.rex_w))
-                    fail("invalid VEX immediate permutation");
+                    invalid = true;
             } else if (d_.vex && (b == 6 || b == 0x46)) {
-                if (d_.rex_w || vl != 256) fail("invalid VEX 128-bit lane selection");
+                if (d_.rex_w || vl != 256) invalid = true;
             } else if ((b >= 0x0c && b <= 0x0e) || (d_.vex && (b == 2 || (b >= 0x4a && b <= 0x4c)))) {
-                if (d_.vex && d_.rex_w && (b == 2 || b >= 0x4a)) fail("invalid VEX blend");
+                if (d_.vex && d_.rex_w && (b == 2 || b >= 0x4a)) invalid = true;
             } else if (b >= 0x60 && b <= 0x63) {
-                if (d_.vex && (d_.vvvv || vl != 128)) fail("invalid VEX packed string comparison");
+                if (d_.vex && (d_.vvvv || vl != 128)) invalid = true;
             } else if (b >= 0x14 && b <= 0x17) {
                 to_rm = rm_gpr = true;
                 memory_bits = b == 0x16 ? integer : b == 0x17 ? 32 : 8u << (b - 0x14);
                 rm_bits = std::max(memory_bits, 32u);
             } else if (d_.vex && (b == 0x18 || b == 0x19 || b == 0x38 || b == 0x39)) {
-                if (vl != 256 || d_.rex_w || ((b & 1) && d_.vvvv)) fail("invalid VEX lane operation");
+                if (vl != 256 || d_.rex_w || ((b & 1) && d_.vvvv)) invalid = true;
                 to_rm = b & 1;
                 rm_bits = 128;
             } else if (b == 0x21) {
@@ -724,8 +765,17 @@ private:
         } else fail();
 
         auto m = modrm(rm_bits, reg_bits);
-        if (map == 1 && (b == 0x52 || b == 0x53) && d_.vex && !prefix && d_.vvvv)
+        if (d_.vex && (invalid || (m.rm.kind == Kind::Mem ? register_only : memory_only))) {
+            if (immediate) byte();
             return set(Op::Ud2);
+        }
+        // A scalar LIG encoding merges into XMM, never into 256 bits.
+        const bool scalar_fp = scalar && (b == 0x10 || b == 0x11 || b == 0x2a ||
+            b == 0x2c || b == 0x2d || b == 0x51 || b == 0x58 || b == 0x59 ||
+            b == 0x5a || (b >= 0x5c && b <= 0x5f) || b == 0xc2);
+        if (d_.vex && ((map == 1 && (scalar_fp || b == 0x2e || b == 0x2f)) ||
+                       (map == 3 && (b == 0x0a || b == 0x0b))))
+            d_.vector_bits = 128;
         if (map == 2 && (b == 0x0e || b == 0x0f || b == 0x17 || b == 0x2a || b == 0x41)) {
             if ((b == 0x41 && vl != 128) || (d_.vex && d_.vvvv) ||
                 (b == 0x2a && m.rm.kind != Kind::Mem)) return set(Op::Ud2);
@@ -745,7 +795,11 @@ private:
         if (group) {
             d_.cc = m.group;
             if (m.group != 2 && m.group != 6 && !(b != 0x73 && m.group == 4) &&
-                    !(b == 0x73 && (m.group == 3 || m.group == 7))) fail();
+                    !(b == 0x73 && (m.group == 3 || m.group == 7))) {
+                if (!d_.vex) fail();
+                byte(); // consume imm8
+                return set(Op::Ud2);
+            }
             m.reg = m.rm;
             if (d_.vex) m.reg.reg = d_.vvvv;
         }
