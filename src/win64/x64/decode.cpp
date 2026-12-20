@@ -854,7 +854,9 @@ private:
         } else fail();
 
         auto m = modrm(rm_bits, reg_bits);
-        if (d_.vex && (invalid || (m.rm.kind == Kind::Mem ? register_only : memory_only))) {
+        // The ModR/M class is architectural for both legacy and VEX
+        // encodings. Consume the immediate without reading a data operand.
+        if (invalid || (m.rm.kind == Kind::Mem ? register_only : memory_only)) {
             if (immediate) byte();
             return set(Op::Ud2);
         }
@@ -866,8 +868,7 @@ private:
                        (map == 3 && (b == 0x0a || b == 0x0b))))
             d_.vector_bits = 128;
         if (map == 2 && (b == 0x0e || b == 0x0f || b == 0x17 || b == 0x2a || b == 0x41)) {
-            if ((b == 0x41 && vl != 128) || (d_.vex && d_.vvvv) ||
-                (b == 0x2a && m.rm.kind != Kind::Mem)) return set(Op::Ud2);
+            if ((b == 0x41 && vl != 128) || (d_.vex && d_.vvvv)) return set(Op::Ud2);
         }
         if (map == 3 && (b == 0x21 || b == 0x41) && vl != 128) {
             byte(); // consume imm8
@@ -875,17 +876,14 @@ private:
         }
         if (!reg_gpr) m.reg.kind = Kind::Xmm;
         if (m.rm.kind == Kind::Mem) {
-            if (register_only) fail("SIMD instruction requires register");
             if (memory_bits) m.rm.width = memory_bits;
         } else {
-            if (memory_only) fail("SIMD instruction requires memory");
             if (!rm_gpr) m.rm.kind = Kind::Xmm;
         }
         if (group) {
             d_.cc = m.group;
             if (m.group != 2 && m.group != 6 && !(b != 0x73 && m.group == 4) &&
                     !(b == 0x73 && (m.group == 3 || m.group == 7))) {
-                if (!d_.vex) fail();
                 byte(); // consume imm8
                 return set(Op::Ud2);
             }
