@@ -187,25 +187,6 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
         c.error(6);
         return ~Va{0};
     }
-    if (name == "WriteFile" && (c.arg(0) == 0x101 || c.arg(0) == 0x102)) {
-        if (auto result = process_.dispatch(name,c)) return result;
-        auto* file = c.arg(0) == 0x101 ? stdout : stderr;
-        const auto size = static_cast<unsigned>(c.arg(2));
-        if (c.arg(3)) memory_.write<unsigned>(c.arg(3),0);
-        std::array<char,16384> data;
-        unsigned written = 0;
-        while (written < size) {
-            const auto part = std::min<std::size_t>(size-written,data.size());
-            memory_.read(c.arg(1)+written,data.data(),part);
-            const auto n = std::fwrite(data.data(),1,part,file);
-            written += n;
-            if (n != part) break;
-        }
-        if (c.arg(3)) memory_.write(c.arg(3),written);
-        if (written == size && std::fflush(file) == 0) return 1;
-        c.error(109);
-        return 0;
-    }
     return once_.dispatch(name,c,t.cpu.gs_base);
 }
 

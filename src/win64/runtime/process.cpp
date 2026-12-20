@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -61,10 +62,11 @@ constexpr Va first_handle = 0x40000, handle_limit = 0x50000;
 constexpr Dword inherit = 1, protect_from_close = 2;
 constexpr Dword still_active = 259, wait_timeout = 258;
 constexpr std::string_view names[]{
-    "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
+    "DuplicateHandle", "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
     "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId",
     "GetStartupInfoW", "GetStartupInfoA", "WaitForSingleObject", "WaitForSingleObjectEx",
-    "CloseHandle", "ReadFile", "WriteFile", "GetFileType"
+    "CloseHandle", "ReadFile", "WriteFile", "GetFileType",
+    "NtQueryInformationFile", "NtQueryVolumeInformationFile"
 };
 
 struct Object {
@@ -72,6 +74,8 @@ struct Object {
     ChildPtr child;
     Dword flags;
     bool thread{};
+    int stream{-1};
+    Dword access{UINT32_MAX};
 };
 
 void check_buffer(Memory& memory, Va address, Va length, unsigned access = Write) {
@@ -102,6 +106,55 @@ void check_image(File& file) {
     if (pe[4] != 0x64 || pe[5] != 0x86) throw FileError(216, "expected AMD64 executable");
     if (pe[24] != 0x0b || pe[25] != 0x02 || !(pe[22] & 2) || (pe[23] & 0x20))
         throw FileError(193, "expected PE32+ executable");
+}
+
+Va stream_information(std::string_view name, Call& call, unsigned type, bool reader, Dword access) {
+    constexpr Dword bad_class = 0xc0000003u, bad_length = 0xc0000004u, bad_address = 0xc0000005u;
+    auto finish = [&](Dword code, Dword size = 0) -> Va {
+        call.memory.write(call.arg(1),std::array<Va,2>{code,size});
+        return code;
+    };
+    try {
+        const auto kind = Dword(call.arg(4));
+        std::array<Dword,2> result{};
+        Dword length = 4;
+        if (name == "NtQueryVolumeInformationFile") {
+            if (kind != 4) return finish(bad_class);
+            // FileFsDeviceInformation. FILE_DEVICE_NAMED_PIPE, DISK, CONSOLE.
+            result[0] = type == 3 ? 0x11 : type == 1 ? 7 : 0x50;
+            length = 8;
+        } else if (kind == 8) { // FileAccessInformation
+            result[0] = reader ? 0x120089u : 0x120116u;
+            if (!(access & (reader ? 0x90000000u : 0x50000000u))) result[0] &= access;
+        } else if (kind == 16) { // FileModeInformation, synchronous non-alertable
+            result[0] = 0x20;
+        } else if (kind == 23 && type == 3) {
+            // FilePipeInformation. A synchronous byte stream queues blocking I/O.
+            length = 8;
+        } else return finish(bad_class);
+        if (Dword(call.arg(3)) < length) return finish(bad_length);
+        call.memory.write(call.arg(2),result.data(),length);
+        return finish(0,length);
+    } catch (const MemoryFault&) { return bad_address; }
+}
+
+Va write_standard(Call& call, unsigned stream) {
+    auto* file = stream == 1 ? stdout : stderr;
+    const auto size = Dword(call.arg(2));
+    if (call.arg(3)) call.memory.write(call.arg(3),0u);
+    check_buffer(call.memory,call.arg(1),size,Read);
+    std::array<char,16384> data;
+    Dword written = 0;
+    while (written < size) {
+        const auto part = std::min<std::size_t>(size-written,data.size());
+        call.memory.read(call.arg(1)+written,data.data(),part);
+        const auto n = std::fwrite(data.data(),1,part,file);
+        written += Dword(n);
+        if (n != part) break;
+    }
+    if (call.arg(3)) call.memory.write(call.arg(3),written);
+    if (written != size || std::fflush(file)) throw FileError(109,"standard output pipe closed");
+    return 1;
 }
 
 Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe) {
@@ -175,6 +228,46 @@ struct ProcessApi::Impl {
         return it->second;
     }
 
+    std::optional<Va> duplicate(Call& call) {
+        const auto token = call.arg(1), target = call.arg(2);
+        const auto options = Dword(call.arg(6));
+        const auto standard_handle = token >= 0x100 && token <= 0x102;
+        if (!standard_handle && token != UINT64_MAX && (token < first_handle || token >= handle_limit))
+            return std::nullopt;
+        auto local = [&](Va value) {
+            if (value == UINT64_MAX) return true;
+            const auto& item = get(value);
+            return !item.child && !item.pipe && item.stream < 0 && (item.access & 0x40);
+        };
+        if (!local(call.arg(0))) throw FileError(6,"nonlocal source process");
+        Object source{};
+        if (standard_handle) {
+            const auto index = unsigned(token - 0x100);
+            if (!standard[index]) throw FileError(6,"closed standard handle");
+            source.stream = int(index);
+            source.flags = *standard[index];
+        } else if (token != UINT64_MAX) source = get(token);
+        if ((options & 1) && token != UINT64_MAX) {
+            if (source.flags & protect_from_close) throw FileError(6,"protected handle");
+            if (standard_handle) standard[token-0x100].reset();
+            else handles.erase(token);
+        }
+        if (options & ~3u) throw FileError(87,"invalid duplicate options");
+        if (!target && (options & 1)) return 1;
+        if (!local(target)) throw FileError(6,"nonlocal target process");
+        if (!(options & 2)) {
+            const auto desired = Dword(call.arg(4));
+            if (desired & ~source.access) throw FileError(5,"handle access escalation");
+            source.access = desired;
+        }
+        if (!call.arg(3)) throw FileError(87,"missing duplicate output");
+        source.flags = call.arg(5) ? inherit : 0;
+        const auto copy = add(std::move(source));
+        try { call.memory.write(call.arg(3),copy); }
+        catch (...) { handles.erase(copy); throw; }
+        return 1;
+    }
+
     Va create_pipe(Call& call) {
         auto& m = call.memory;
         const auto reader = call.arg(0), writer = call.arg(1);
@@ -245,9 +338,16 @@ struct ProcessApi::Impl {
                 continue;
             }
             const auto& object = get(token);
-            if (!arg(4) || !(object.flags & inherit) || !object.pipe || object.pipe->readable() != (index == 0))
-                throw FileError(6, "invalid inherited pipe");
-            streams[index].pipe = object.pipe;
+            if (!arg(4) || !(object.flags & inherit) || !(object.access & (index ? 0x50000006u : 0x90000001u)))
+                throw FileError(6, "unavailable inherited stream");
+            if (object.stream >= 0) {
+                if ((index == 0) != (object.stream == 0)) throw FileError(6,"wrong stream direction");
+                if (index != 0 || input) streams[index].standard = object.stream;
+            } else {
+                if (!object.pipe || object.pipe->readable() != (index == 0))
+                    throw FileError(6, "invalid inherited pipe");
+                streams[index].pipe = object.pipe;
+            }
         }
         if (handles.size() > handle_limit - first_handle - 2) throw FileError(4, "process handle table full");
         auto block = arg(6) ? Environment::read_block(m, arg(6), Dword(arg(5)) & 0x400u)
@@ -272,9 +372,25 @@ struct ProcessApi::Impl {
 
     std::optional<Va> invoke(std::string_view name, Call& call) {
         std::unique_lock lock(mutex);
+        if (name == "DuplicateHandle") return duplicate(call);
         if (name == "CreatePipe") return create_pipe(call);
         if (name == "CreateProcessW" || name == "CreateProcessA") return launch(call, name.ends_with('W'));
         const auto handle = call.arg(0);
+        if (name == "NtQueryInformationFile" || name == "NtQueryVolumeInformationFile") {
+            if (handle >= 0x100 && handle <= 0x102) {
+                const auto index = unsigned(handle - 0x100);
+                if (!standard[index]) return 0xc0000008u;
+                return stream_information(name,call,Pipe::standard_type(index),!index,UINT32_MAX);
+            }
+            if (handle < first_handle || handle >= handle_limit) return std::nullopt;
+            const auto it = handles.find(handle);
+            if (it == handles.end()) return 0xc0000008u;
+            const auto& object = it->second;
+            if (object.stream >= 0)
+                return stream_information(name,call,Pipe::standard_type(object.stream),!object.stream,object.access);
+            if (object.pipe) return stream_information(name,call,3,object.pipe->readable(),object.access);
+            return 0xc0000008u;
+        }
         if (name == "GetStartupInfoA" || name == "GetStartupInfoW") {
             std::array<Dword, 26> startup{};
             startup[0] = 104;
@@ -297,15 +413,19 @@ struct ProcessApi::Impl {
             if (name == "CloseHandle" && (flags & protect_from_close)) throw FileError(6, "protected handle");
             return std::nullopt;
         };
-        if (handle >= 0x100 && handle <= 0x102) {
-            auto& flags = standard[handle - 0x100];
-            if (!flags) throw FileError(6, "closed standard handle");
-            if (auto result = information(*flags)) return result;
-            if (name == "CloseHandle") { flags.reset(); return 1; }
-            if (name == "GetFileType") return Pipe::standard_type(static_cast<unsigned>(handle - 0x100));
-            if (name == "WriteFile" && handle != 0x100) return std::nullopt; // Runtime owns stdout/stderr
+        auto check_access = [&](Dword access) {
+            if (name == "WriteFile" && !(access & 0x50000006u)) throw FileError(5,"missing write access");
+            if ((name == "ReadFile" || name == "PeekNamedPipe") && !(access & 0x90000001u))
+                throw FileError(5,"missing read access");
+        };
+        auto stream = [&](unsigned index) -> Va {
+            if (name == "GetFileType") return Pipe::standard_type(index);
+            if (name == "WriteFile" && index != 0) {
+                lock.unlock();
+                return write_standard(call,index);
+            }
             if (name == "ReadFile" || name == "PeekNamedPipe") {
-                if (handle != 0x100) throw FileError(5, "reading a standard output");
+                if (index != 0) throw FileError(5, "reading a standard output");
                 if (!input) {
                     // The launcher has no interactive console. Represent stdin as an empty stream.
                     if (name == "PeekNamedPipe") throw FileError(6, "no input pipe");
@@ -317,6 +437,13 @@ struct ProcessApi::Impl {
                 return transfer(name, call, input);
             }
             throw FileError(name == "WriteFile" ? 5 : 6, "invalid standard handle operation");
+        };
+        if (handle >= 0x100 && handle <= 0x102) {
+            auto& flags = standard[handle - 0x100];
+            if (!flags) throw FileError(6, "closed standard handle");
+            if (auto result = information(*flags)) return result;
+            if (name == "CloseHandle") { flags.reset(); return 1; }
+            return stream(unsigned(handle - 0x100));
         }
         if (name == "GetExitCodeProcess" && handle == UINT64_MAX) {
             call.memory.write(call.arg(1), still_active);
@@ -329,6 +456,8 @@ struct ProcessApi::Impl {
             handles.erase(handle);
             return 1;
         }
+        check_access(object.access);
+        if (object.stream >= 0) return stream(unsigned(object.stream));
         if (name == "GetFileType") {
             if (!object.pipe) throw FileError(6, "not a pipe");
             return 3;
@@ -340,15 +469,21 @@ struct ProcessApi::Impl {
             return transfer(name, call, pipe);
         }
         auto child = object.child;
-        if (!child) throw FileError(6, "not a process");
+        if (object.pipe) throw FileError(6, "not a process");
         if (name.starts_with("WaitForSingleObject")) {
+            if (!(object.access & 0x100000)) throw FileError(5, "missing synchronize access");
+            if (!child) {
+                if (Dword(call.arg(1))) throw FileError(50, "blocking self-wait unsupported");
+                return wait_timeout;
+            }
             lock.unlock();
             return child->wait(Dword(call.arg(1))) ? 0u : wait_timeout;
         }
+        if (!(object.access & (object.thread ? 0x840 : 0x1400))) throw FileError(5,"missing query access");
         if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId"))
             throw FileError(6, "wrong process handle kind");
-        if (name == "GetProcessId" || name == "GetThreadId") return object.thread ? 1u : child->id();
-        call.memory.write(call.arg(1), child->exit_code().value_or(still_active));
+        if (name == "GetProcessId" || name == "GetThreadId") return object.thread || !child ? 1u : child->id();
+        call.memory.write(call.arg(1), child ? child->exit_code().value_or(still_active) : still_active);
         return 1;
     }
 };

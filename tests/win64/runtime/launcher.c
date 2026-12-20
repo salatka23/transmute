@@ -45,6 +45,11 @@ u32 entry(void) {
         !SetHandleInformation(guest_error, 3, 3) || CloseHandle(guest_error) || GetLastError() != 6 ||
         !SetHandleInformation(guest_error, 2, 0)) return 35;
     si.err = child_error;
+    typedef int (*Duplicate)(handle,handle,handle,handle*,u32,int,u32);
+    Duplicate duplicate = (Duplicate)GetProcAddress(GetModuleHandleW(W("kernel32.dll")),"DuplicateHandle");
+    handle self = GetCurrentProcess(), prior = si.out;
+    if (!duplicate || !duplicate(self,prior,self,&si.out,0,1,3) || CloseHandle(prior) || GetLastError() != 6)
+        return 37;
     // Peeking must leave the entire stream in the kernel for the new reader.
     u32 code = 0, done = 0, word = 0, available = 0;
     if (!WriteFile(input, "ping", 4, &done, 0) || done != 4 ||
