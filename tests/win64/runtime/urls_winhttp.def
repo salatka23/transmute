@@ -1,0 +1,6 @@
+LIBRARY WINHTTP.dll
+EXPORTS
+    WinHttpCrackUrl
+    WinHttpCreateUrl
+    WinHttpTimeFromSystemTime
+    WinHttpTimeToSystemTime

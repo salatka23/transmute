@@ -1,0 +1,12 @@
+LIBRARY WININET.dll
+EXPORTS
+    InternetCrackUrlA
+    InternetCrackUrlW
+    InternetCreateUrlA
+    InternetCreateUrlW
+    InternetCanonicalizeUrlA
+    InternetCanonicalizeUrlW
+    InternetTimeFromSystemTimeA
+    InternetTimeFromSystemTimeW
+    InternetTimeToSystemTimeA
+    InternetTimeToSystemTimeW

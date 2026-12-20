@@ -1,5 +1,6 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/loopback.hpp"
+#include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/runtime/desktop_services.hpp"
 #include "win64/runtime/crt_math.hpp"
@@ -134,6 +135,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (!supports(name)) return false;
     if (name.starts_with("WSA") || Loopback::supports(name) || name == "htons" || name == "htonl" ||
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
+    if (Urls::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
     if (Gui::supports(name)) return library == gui_module(name);
     if (Clipboard::supports(name) || name.starts_with("LoadString") || name.starts_with("Char") ||
         name.starts_with("wsprintf") || name.starts_with("wvsprintf")) return library == "user32.dll";

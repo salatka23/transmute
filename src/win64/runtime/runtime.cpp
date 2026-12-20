@@ -2,6 +2,7 @@
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
 #include "win64/runtime/nt_io.hpp"
+#include "win64/runtime/urls.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -263,7 +264,7 @@ bool Runtime::supports(std::string_view name) {
         FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
         Direct2D::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
-        shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) ||
+        shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) || Urls::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
         psapi_supports(name) || Toolhelp::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) ||
@@ -453,6 +454,8 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,call);
     if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);
     if (!result && Digests::supports(name)) result = digests_.dispatch(name,call);
+    if (!result && (service.library=="wininet.dll" || service.library=="winhttp.dll"))
+        result = Urls::dispatch(name,call);
     if (!result && service.library=="winmm.dll") result = multimedia_.dispatch(name,call);
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);

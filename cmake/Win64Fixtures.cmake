@@ -490,6 +490,14 @@ if(EXISTS "${WIN64_7ZIP}")
 endif()
 
 set(runtime_tests "${PROJECT_SOURCE_DIR}/tests/win64/runtime")
+win64_import_library(urls_wininet "${runtime_tests}")
+win64_import_library(urls_winhttp "${runtime_tests}")
+win64_fixture(urls SOURCE "${runtime_tests}/urls.c"
+    LIBS "${kernel_lib}" "${guest_dir}/urls_wininet.lib" "${guest_dir}/urls_winhttp.lib"
+    HEADERS "${api_header}")
+add_test(NAME win64_m4_urls COMMAND "${Python3_EXECUTABLE}" -B "${runtime_tests}/urls.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/urls.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m4_urls PROPERTIES TIMEOUT 65)
 win64_fixture(once SOURCE "${runtime_tests}/once.c" LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(init_once once)
 win64_import_library(advapi32 "${runtime_tests}")
