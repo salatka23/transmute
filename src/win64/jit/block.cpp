@@ -1,5 +1,6 @@
 #include "win64/jit/a64.hpp"
 #include "win64/jit/block.hpp"
+#include "win64/jit/loop.hpp"
 
 #include <bit>
 
@@ -322,6 +323,7 @@ bool ends_block(const Decoded& d) {
 
 std::vector<std::uint32_t> lower(std::span<const Decoded> block) {
     if (block.empty()) throw std::logic_error("empty translation");
+    if (auto loop = lower_loop(block); !loop.empty()) return loop;
     return Emitter{}.compile(block);
 }
 

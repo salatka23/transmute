@@ -87,7 +87,9 @@ public:
             cache.insert_or_assign(cpu.rip, block);
         }
         std::exception_ptr failure;
-        auto frame = jit::frame(memory, failure, remaining);
+        // Region polling also bounds time to observe code invalidation by
+        // another thread. Never round a partial instruction budget up.
+        auto frame = jit::frame(memory, failure, std::min<Va>(4096, remaining / block.length));
         const auto executed = block.entry(&cpu, &frame);
         ++counters.jit_blocks;
         counters.jit_instructions += executed;

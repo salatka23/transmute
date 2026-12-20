@@ -49,3 +49,9 @@ The example intentionally returns Windows code 1511775106 (shell status 130), wi
 The unlinked JIT spent one dispatch per loop iteration. Next steps are native loop links with precise flags, service and DLL dispatch, then TLS and guest-JIT regression fixtures.
 
 Clean M1 Release verification of the staged tree passed all 11 CTests with no failures or skips.
+
+## Register-loop optimization
+
+`ea132e61` is the M1 baseline. `a363b9ef` adds independent SIMD, file and unwind tests. The loop compiler keeps register-only, single-entry loops in A64 registers, folds shift/XOR and multiply/add pairs with dead intermediate flags, and reconstructs arithmetic flags including incoming carry at the exit. It polls the instruction budget and code generations at least every 4,096 iterations. 27 loop variants compare final and budget-limited CPU states with the interpreter. This specialization does not apply to memory-heavy workloads.
+
+In a dedicated session with all workers paused, byte-identical PE and ARM object inputs were measured in baseline, candidate, candidate, baseline order. Each run has nine alternating pairs. Baseline medians were 3.149% and 3.818%. Candidate medians were 96.583% (76.471–112.876%) and 96.689% (91.773–100.268%). Both completed 20,971,570 guest instructions across ten calls. Dispatcher entries fell from 2,621,460 to 670. The second candidate had 527.083 µs native, 628.291 µs cold JIT and 545.500 µs warm JIT, 1,802,240 bytes peak RSS, 4 cold translations, 0 warm translations, 0 interpreter instructions and 0 fallbacks. Interpreter median was 0.399% (0.394–0.425%), 494.042 µs native, 125,871.709 µs cold and 123,804.042 µs warm, 1,769,472 bytes peak RSS. The first unisolated candidate run had a 49–150% spread and is excluded from the performance decision.
