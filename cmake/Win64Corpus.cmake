@@ -279,3 +279,11 @@ add_test(NAME win64_corpus_registry_notify
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/registry_notify.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_registry_notify.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_registry_notify PROPERTIES TIMEOUT 60)
+
+win64_import_library(fx_file_info "${corpus_local}")
+win64_fixture(fx_file_info SOURCE "${corpus_local}/file_info.c" ENTRY entry
+    LIBS "${kernel_lib}" "${guest_dir}/fx_file_info.lib")
+add_test(NAME win64_corpus_file_info
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/file_info.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_file_info.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_file_info PROPERTIES TIMEOUT 40)

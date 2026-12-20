@@ -193,25 +193,43 @@ timespec timestamp(std::uint64_t time) {
             static_cast<long>(time % ticks_per_second * 100)};
 }
 
-unsigned attributes(int fd, const struct stat& st) {
-    std::uint32_t value{};
-    auto n = fgetxattr(fd, attributes_key, &value, sizeof(value), 0, 0);
-    if (n != sizeof(value)) value = S_ISDIR(st.st_mode) ? 0 : archive;
+// Darwin's change time is read-only. Keep an explicitly assigned guest
+// ChangeTime with the guest attributes, valid until the data changes.
+// The original four-byte attribute record remains the common case.
+struct AttributeState {
+    std::uint32_t value, version;
+    std::uint64_t change, write;
+};
+
+unsigned attributes(int fd, const struct stat& st, std::uint64_t* change=nullptr) {
+    AttributeState state{};
+    auto n = fgetxattr(fd, attributes_key, &state, sizeof(state), 0, 0);
+    const bool extended = n==sizeof(state) && state.version==1;
+    if (change) *change = extended && state.write==ticks(st.st_mtimespec)
+        ? state.change : ticks(st.st_ctimespec);
+    unsigned value = state.value;
+    if (n != sizeof(value) && !extended) value = S_ISDIR(st.st_mode) ? 0 : archive;
     value &= stored_attributes;
     if (S_ISDIR(st.st_mode)) value |= directory;
     if (!(st.st_mode & S_IWUSR)) value |= readonly;
     return value ? value : normal;
 }
 
-void save_attributes(int fd, unsigned attributes) {
-    const std::uint32_t value = attributes & stored_attributes;
-    if (fsetxattr(fd, attributes_key, &value, sizeof(value), 0, 0)) fail("set file attributes");
+void save_attributes(int fd, unsigned attributes, std::uint64_t change=0) {
+    AttributeState state{attributes & stored_attributes,1,change,0};
+    if (change) state.write=ticks(details(fd).st_mtimespec);
+    const auto size = change ? sizeof(state) : sizeof(state.value);
+    if (fsetxattr(fd, attributes_key, &state, size, 0, 0)) fail("set file attributes");
 }
 
 FileInfo metadata(int fd, std::u16string name) {
     auto st = details(fd);
-    return {std::move(name), attributes(fd, st), S_ISDIR(st.st_mode) ? 0 : static_cast<std::uint64_t>(st.st_size),
-            ticks(st.st_birthtimespec), ticks(st.st_atimespec), ticks(st.st_mtimespec), st.st_ino};
+    std::uint64_t change;
+    const auto flags = attributes(fd,st,&change);
+    const auto size = S_ISDIR(st.st_mode) ? 0 : static_cast<std::uint64_t>(st.st_size);
+    const auto allocated = S_ISDIR(st.st_mode) ? 0 : std::uint64_t(st.st_blocks)*512;
+    return {std::move(name),flags,size,ticks(st.st_birthtimespec),ticks(st.st_atimespec),
+            ticks(st.st_mtimespec),st.st_ino,change,allocated};
 }
 
 struct AccessMode {
@@ -358,6 +376,22 @@ void File::set_size(std::int64_t length) {
     resize_file(impl_->fd.get(), length);
 }
 
+void File::set_allocation(std::int64_t length) {
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->access.write) throw FileError(5,"allocation access denied");
+    if (length<0) throw FileError(87,"negative allocation size");
+    const int fd=impl_->fd.get();
+    const auto st=details(fd);
+    if (length<st.st_size) return resize_file(fd,length);
+    const auto current=st.st_blocks*512;
+    if (length<=current) return;
+    fstore_t request{};
+    request.fst_flags=F_ALLOCATEALL;
+    request.fst_posmode=F_PEOFPOSMODE;
+    request.fst_length=length-current;
+    if (fcntl(fd,F_PREALLOCATE,&request)<0) fail("reserve allocation");
+}
+
 void File::truncate() {
     std::lock_guard lock(impl_->mutex);
     if (!impl_->access.write) throw FileError(5, "truncate access denied");
@@ -373,16 +407,31 @@ void File::flush() {
 }
 
 void File::set_times(std::uint64_t creation, std::uint64_t access, std::uint64_t write) {
+    set_basic(creation,access,write,0,0);
+}
+
+void File::set_basic(std::uint64_t creation, std::uint64_t access, std::uint64_t write,
+                     std::uint64_t change, std::uint32_t attrs) {
     std::lock_guard lock(impl_->mutex);
     if (!impl_->access.set_times) throw FileError(5, "set times access denied");
+    if (attrs & ~(stored_attributes|directory|normal)) throw FileError(87,"unsupported file attributes");
+    if ((attrs & directory) && !S_ISDIR(details(impl_->fd.get()).st_mode))
+        throw FileError(87,"file cannot become a directory");
+    for (auto value : {creation,access,write,change})
+        if (value>INT64_MAX && value!=UINT64_MAX) throw FileError(87,"invalid file time");
     timespec times[]{timestamp(access), timestamp(write)};
     if ((access || write) && futimens(impl_->fd.get(), times)) fail("set file times");
     if (creation && creation != UINT64_MAX) {
-        struct attrlist attrs{};
-        attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
-        attrs.commonattr = ATTR_CMN_CRTIME;
+        struct attrlist list{};
+        list.bitmapcount = ATTR_BIT_MAP_COUNT;
+        list.commonattr = ATTR_CMN_CRTIME;
         auto birth = timestamp(creation);
-        if (fsetattrlist(impl_->fd.get(), &attrs, &birth, sizeof(birth), 0)) fail("set creation time");
+        if (fsetattrlist(impl_->fd.get(), &list, &birth, sizeof(birth), 0)) fail("set creation time");
+    }
+    if (change==UINT64_MAX) change=0;
+    if (attrs || change) {
+        const auto fd=impl_->fd.get();
+        save_attributes(fd,attrs ? attrs : attributes(fd,details(fd)),change);
     }
 }
 

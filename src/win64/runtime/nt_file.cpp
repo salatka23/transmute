@@ -16,7 +16,9 @@ constexpr Dword bad_handle = 0xc0000008u, bad_parameter = 0xc000000du, no_file =
 constexpr Dword bad_device = 0xc0000010u, unsupported = 0xc00000bbu, not_directory = 0xc0000103u;
 constexpr Dword overflow = 0x80000005u, no_more = 0x80000006u;
 constexpr Dword volume_id = 0x54524e53;
-constexpr Va allocation(Va size) { return (size + page_size-1) & ~(page_size-1); }
+Va allocation(const FileInfo& info) {
+    return std::max(info.allocation_size,(info.size+page_size-1)&~(page_size-1));
+}
 
 struct Status { Dword code; };
 
@@ -31,10 +33,10 @@ void times(Bytes& buffer, std::size_t first, const FileInfo& info) {
     put(buffer, first, info.creation_time);
     put(buffer, first+8, info.access_time);
     put(buffer, first+16, info.write_time);
-    put(buffer, first+24, info.write_time);
+    put(buffer, first+24, info.change_time);
 }
 
-Bytes query(OpenFile& object, Dword kind) {
+Bytes query(Files& files, OpenFile& object, Dword kind) {
     const auto info = object.file->info();
     Bytes result;
     switch (kind) {
@@ -45,7 +47,7 @@ Bytes query(OpenFile& object, Dword kind) {
         break;
     case 5: // FileStandardInformation
         result.resize(24);
-        put(result, 0, allocation(info.size));
+        put(result, 0, allocation(info));
         put(result, 8, info.size);
         put(result, 16, 1u);
         result[21] = std::byte(bool(info.attributes & 0x10));
@@ -61,8 +63,8 @@ Bytes query(OpenFile& object, Dword kind) {
         result.resize(4);
         put(result, 0, object.access);
         break;
-    case 9: { // FileNameInformation, relative to the virtual volume.
-        auto name = std::u16string_view(object.path).substr(2);
+    case 9: case 48: { // FileNameInformation and FileNormalizedNameInformation
+        const auto name = files.final_name(*object.file).substr(2);
         result.resize(4 + 2*name.size());
         put(result, 0, static_cast<Dword>(2*name.size()));
         std::memcpy(result.data()+4, name.data(), name.size()*2);
@@ -77,11 +79,11 @@ Bytes query(OpenFile& object, Dword kind) {
         put(result, 0, object.mode);
         break;
     case 18: { // FILE_ALL_INFORMATION, followed by a counted name, no NUL.
-        const auto name = std::u16string_view(object.path).substr(2);
+        const auto name = files.final_name(*object.file).substr(2);
         result.resize(100 + 2 * name.size());
         times(result, 0, info);
         put(result, 32, info.attributes);
-        put(result, 40, allocation(info.size));
+        put(result, 40, allocation(info));
         put(result, 48, info.size);
         put(result, 56, 1u);
         result[61] = std::byte(bool(info.attributes & 0x10));
@@ -93,10 +95,24 @@ Bytes query(OpenFile& object, Dword kind) {
         std::memcpy(result.data() + 100, name.data(), name.size() * 2);
         break;
     }
+    case 22: { // FileStreamInformation, the primary unnamed data stream
+        if (info.attributes&0x10) throw FileError(38,"directory has no data stream");
+        constexpr std::u16string_view stream=u"::$DATA";
+        result.resize(24+stream.size()*2);
+        put(result,4,Dword(stream.size()*2));
+        put(result,8,info.size);
+        put(result,16,allocation(info));
+        std::memcpy(result.data()+24,stream.data(),stream.size()*2);
+        break;
+    }
+    case 28: // FileCompressionInformation, uncompressed virtual volume
+        result.resize(16);
+        put(result,0,info.size);
+        break;
     case 34: // FileNetworkOpenInformation
         result.resize(56);
         times(result, 0, info);
-        put(result, 32, allocation(info.size));
+        put(result, 32, allocation(info));
         put(result, 40, info.size);
         put(result, 48, info.attributes);
         break;
@@ -108,6 +124,10 @@ Bytes query(OpenFile& object, Dword kind) {
         result.resize(24);
         put(result, 0, Va{volume_id});
         put(result, 8, info.index);
+        break;
+    case 71: // FileCaseSensitiveInformation
+        if (!(info.attributes&0x10)) throw Status{not_directory};
+        result.resize(4);
         break;
     default: throw Status{bad_class};
     }
@@ -156,17 +176,17 @@ Bytes volume(Files& files, Dword kind) {
 
 void update(OpenFile& object, Call& c, Dword kind, Dword size) {
     const auto input = c.arg(2);
-    if (kind == 14 || kind == 20) {
+    if (kind == 14 || kind == 19 || kind == 20) {
         if (size < 8) throw Status{bad_length};
         const auto offset = c.memory.read<std::int64_t>(input);
         if (offset < 0) throw Status{bad_parameter};
         if (kind == 14) object.file->seek(offset, 0);
+        else if (kind == 19) object.file->set_allocation(offset);
         else object.file->set_size(offset);
     } else if (kind == 4) {
         if (size < 40) throw Status{bad_length};
         const auto basic = c.memory.read<std::array<Va,5>>(input);
-        if (static_cast<Dword>(basic[4])) throw Status{unsupported};
-        object.file->set_times(basic[0],basic[1],basic[2]);
+        object.file->set_basic(basic[0],basic[1],basic[2],basic[3],Dword(basic[4]));
     } else throw Status{bad_class};
 }
 
@@ -180,10 +200,9 @@ std::u16string filter(Call& c) {
     return pattern.empty() ? u"*" : pattern;
 }
 
-Va directory(Files& files, OpenFile& object, Call& c) {
+Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dword kind,
+             bool single, bool restart, bool win32) {
     if (!(object.file->info().attributes & 0x10)) throw Status{not_directory};
-    const auto size = static_cast<Dword>(c.arg(6)), kind = static_cast<Dword>(c.arg(7));
-    const bool single = c.arg(8) & 0xff, restart = c.arg(10) & 0xff;
     unsigned header;
     switch (kind) {
     case 1: header = 64; break; // FileDirectoryInformation
@@ -192,12 +211,18 @@ Va directory(Files& files, OpenFile& object, Call& c) {
     case 12: header = 12; break; // FileNamesInformation
     case 37: header = 104; break;
     case 38: header = 80; break;
+    case 60: header = 88; break; // FileIdExtdDirectoryInformation
     default: throw Status{bad_class};
     }
     if (size < header) throw Status{bad_length};
     if (!object.entries || restart) {
-        if (!object.entries) object.pattern = filter(c);
-        object.entries = files.find(*object.file, object.pattern);
+        if (win32) object.pattern = u"*";
+        else if (!object.entries) object.pattern = filter(c);
+        try { object.entries = files.find(*object.file, object.pattern); }
+        catch (const FileError& e) {
+            if (!win32 || e.code!=2) throw;
+            object.entries.emplace();
+        }
         object.next = 0;
     }
     auto next = object.next;
@@ -217,15 +242,16 @@ Va directory(Files& files, OpenFile& object, Call& c) {
         else {
             times(result, offset+8, info);
             put(result, offset+40, info.size);
-            put(result, offset+48, allocation(info.size));
+            put(result, offset+48, allocation(info));
             put(result, offset+56, info.attributes);
             put(result, offset+60, static_cast<Dword>(length));
             if (kind == 37 || kind == 38) put(result, offset+header-8, info.index);
+            if (kind == 60) put(result,offset+72,info.index);
         }
         std::memcpy(result.data()+offset+header, info.name.data(), length);
     }
     if (result.empty()) throw Status{overflow};
-    c.memory.write(c.arg(5), result.data(), result.size());
+    c.memory.write(output,result.data(),result.size());
     object.next = next;
     return result.size();
 }
@@ -244,6 +270,73 @@ Dword file_status(unsigned error) {
 }
 
 } // namespace
+
+// Win32 and NT have different information class numbers but many of the
+// records are byte-for-byte identical. Reuse the NT encoders and cursor.
+void get_file_information(Files& files, OpenFile& object, Call& c) try {
+    const auto kind=Dword(c.arg(1)), size=Dword(c.arg(3));
+    const auto output=c.arg(2);
+    Bytes data;
+    switch (kind) {
+    case 0: data=query(files,object,4); break;
+    case 1: data=query(files,object,5); break;
+    case 2: case 24:
+        if (size<8) throw Status{bad_length};
+        data=query(files,object,kind==2 ? 9 : 48);
+        if (data.size()>size) {
+            c.memory.write(output,data.data(),size&~1u);
+            throw Status{overflow};
+        }
+        break;
+    case 7:
+        data=query(files,object,22);
+        if (size>=24 && size<data.size()) throw Status{overflow};
+        break;
+    case 8: data=query(files,object,28); break;
+    case 9: data=query(files,object,35); break;
+    case 10: case 11: case 14: case 15: case 19: case 20:
+        directory(files,object,c,output,size,kind<14 ? 37 : kind<19 ? 2 : 60,
+                  false,kind==11 || kind==15 || kind==20,true);
+        return;
+    case 13: throw FileError(50,"local volume has no remote protocol");
+    case 16: { // FILE_STORAGE_INFO describes the same volume as GetDiskFreeSpace.
+        const Dword unit=std::max(512u,files.space().allocation_unit);
+        data.resize(28);
+        put(data,0,512u);
+        put(data,4,unit);
+        put(data,8,unit);
+        put(data,12,unit);
+        put(data,16,3u); // device and partition aligned
+        break;
+    }
+    case 17: data=query(files,object,17); break;
+    case 18: data=query(files,object,59); break;
+    case 23: data=query(files,object,71); break;
+    default: throw FileError(87,"invalid file query class");
+    }
+    if (data.size()>size) throw Status{bad_length};
+    c.memory.write(output,data.data(),data.size());
+} catch (Status status) {
+    switch (status.code) {
+    case no_more: throw FileError(18,"end of directory");
+    case bad_length: throw FileError(122,"file information buffer too small");
+    case overflow: throw FileError(234,"incomplete file information");
+    case not_directory: throw FileError(267,"not a directory");
+    default: throw FileError(87,"file information query");
+    }
+}
+
+void set_file_information(OpenFile& object, Call& c) try {
+    const auto kind=Dword(c.arg(1)), size=Dword(c.arg(3));
+    switch (kind) {
+    case 0: update(object,c,4,size); break;
+    case 5: update(object,c,19,size); break;
+    case 6: update(object,c,20,size); break;
+    default: throw FileError(87,"invalid file update class");
+    }
+} catch (Status status) {
+    throw FileError(status.code==bad_length ? 122 : 87,"file information update");
+}
 
 bool nt_file_service(std::string_view name) {
     return name == "NtQueryInformationFile" || name == "NtSetInformationFile" ||
@@ -265,7 +358,8 @@ Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& c) 
         if (extended) {
             if (c.arg(1) || c.arg(2)) return finish(unsupported); // synchronous disk handles only
             if (name == "NtDeviceIoControlFile") return finish(bad_device);
-            return finish(0, directory(files, *object, c));
+            return finish(0,directory(files,*object,c,c.arg(5),Dword(c.arg(6)),Dword(c.arg(7)),
+                                      c.arg(8)&0xff,c.arg(10)&0xff,false));
         }
         const auto size = static_cast<Dword>(c.arg(3)), kind = static_cast<Dword>(c.arg(4));
         if (name == "NtSetInformationFile") {
@@ -273,9 +367,9 @@ Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& c) 
             return finish(0);
         }
         const bool on_volume = name == "NtQueryVolumeInformationFile";
-        const auto data = on_volume ? volume(files, kind) : query(*object, kind);
+        const auto data = on_volume ? volume(files, kind) : query(files,*object,kind);
         const auto minimum = on_volume ? (kind == 1 ? 24u : kind == 5 ? 16u : 0u) :
-                                       (kind == 9 ? 8u : kind == 18 ? 104u : 0u);
+                                       (kind == 9 || kind == 48 ? 8u : kind == 18 ? 104u : 0u);
         if (minimum) {
             if (size < minimum) return finish(bad_length);
             // The basic record and full UTF-16 byte count survive truncation.

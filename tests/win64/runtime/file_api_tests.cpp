@@ -65,6 +65,88 @@ struct Process {
     }
 };
 
+void handle_metadata(const fs::path& prefix) {
+    Process p(prefix);
+    auto& m=p.memory;
+    constexpr auto get="GetFileInformationByHandleEx", set="SetFileInformationByHandle";
+    p.string(path,u"C:\\Case-雪");
+    const auto h=p("CreateFileW",{path,rw,7,0,2,0,0});
+    check(h!=invalid,"create metadata target");
+    p.string(data,"abcdef");
+    check(p("WriteFile",{h,data,6,count,0}),"write metadata target");
+    constexpr std::array<std::pair<unsigned,unsigned>,7> fixed{{
+        {0,40},{1,24},{8,16},{9,8},{16,28},{17,4},{18,24}
+    }};
+    for (auto [kind,bytes] : fixed) {
+        m.write(result,UINT64_MAX);
+        m.write(result+bytes,UINT64_MAX);
+        check(!p(get,{h,kind,result,bytes-1}) && p.last==122 && m.read<Va>(result)==UINT64_MAX,
+              "short fixed structure wrote a partial field");
+        check(p(get,{h,kind,result,bytes}) && m.read<Va>(result+bytes)==UINT64_MAX,
+              "information record overrun");
+        m.write(0x13ffc,0xa5a5a5a5u);
+        check(!p(get,{h,kind,0x14001-bytes,bytes}) && p.last==998 &&
+              m.read<unsigned>(0x13ffc)==0xa5a5a5a5u,"faulting metadata output");
+    }
+    check(p(get,{h,18,result,24}) && m.read<Va>(result)==0x54524e53 && !m.read<Va>(result+16),
+          "virtual volume and high part of file ID");
+    const auto id=m.read<Va>(result+8);
+    check(id && p("GetFileInformationByHandle",{h,result}) &&
+          ((Va{m.read<unsigned>(result+44)}<<32)|m.read<unsigned>(result+48))==id,
+          "file ID differs across Win32 APIs");
+    check(!p(get,{h,2,result,8}) && p.last==234 && m.read<unsigned>(result)==14 &&
+          m.read<char16_t>(result+4)==u'\\', "volume-relative name length after truncation");
+    m.write(result+18,0xa5a5a5a5u);
+    check(p(get,{h,2,result,18}) && m.read<unsigned>(result+18)==0xa5a5a5a5u,
+          "counted name must not append NUL");
+    check(!p(get,{h,13,result,512}) && p.last==50, "local files do not claim remote protocol");
+    check(!p(get,{h,23,result,4}) && p.last==267, "directory-only information");
+    check(!p(get,{h,99,result,512}) && p.last==87, "unknown information class");
+    check(!p(set,{h,1,data,24}) && p.last==87, "write to read-only information class");
+    check(!p(set,{h,6,data,7}) && p.last==122, "short EOF");
+    check(!p(set,{h,0,0x13ff0,40}) && p.last==998, "unreadable basic information");
+    m.write(data,UINT64_MAX);
+    check(!p(set,{h,5,data,8}) && p.last==87 && !p(set,{h,6,data,8}) && p.last==87,
+          "negative allocation or length");
+    check(p(get,{h,1,result,24}) && m.read<Va>(result+8)==6, "failed setters changed file length");
+    m.write(data,std::array<Va,5>{0,0,0,0,0x10});
+    check(!p(set,{h,0,data,40}) && p.last==87,"setting directory attribute on a file");
+    m.write(data,std::array<Va,5>{0,jan_2024,jan_2024+100,jan_2024+200,0x22});
+    check(p(set,{h,0,data,40}),"set file metadata");
+    check(p(get,{h,0,result,40}) && m.read<Va>(result+8)==jan_2024 &&
+          m.read<Va>(result+16)==jan_2024+100 && m.read<Va>(result+24)==jan_2024+200 &&
+          m.read<unsigned>(result+32)==0x22,"file metadata offsets or 100 ns precision");
+    m.write(data,Va{3});
+    check(p(set,{h,5,data,8}) && fs::file_size(prefix/"Case-雪")==3,
+          "smaller allocation did not truncate");
+    p.string(path2,u"C:\\New.txt");
+    check(p("MoveFileW",{path,path2}),"rename by path");
+    check(p(get,{h,24,result,32}) && m.read<unsigned>(result)==16 &&
+          m.read<char16_t>(result+6)==u'N',"name stale after rename");
+    check(!p(get,{h,7,result,37}) && p.last==234 && p(get,{h,7,result,38}) &&
+          !m.read<unsigned>(result) && m.read<unsigned>(result+4)==14 && m.read<Va>(result+8)==3,
+          "primary stream layout");
+    check(p("CloseHandle",{h}),"metadata close");
+    Process other(prefix);
+    other.string(path,u"C:\\new.TXT");
+    const auto second=other("CreateFileW",{path,0,7,0,3,0,0});
+    check(second!=invalid && other(get,{second,18,result,24}) && other.memory.read<Va>(result+8)==id,
+          "file ID changed across independent runtime");
+    check(other("CloseHandle",{second}),"second metadata close");
+    p.string(path,u"C:\\");
+    const auto dir=p("CreateFileW",{path,1,7,0,3,0x02000000,0});
+    check(dir!=invalid,"open root for metadata");
+    check(!p(get,{dir,20,0x13ffe,128}) && p.last==998,"directory metadata output fault");
+    check(p(get,{dir,19,result,128}) && m.read<Va>(result+72)==id &&
+          m.read<unsigned>(result+60)==14 && m.read<char16_t>(result+88)==u'N',
+          "failed directory query advanced cursor or exposed metadata");
+    check(!p(get,{dir,19,result,128}) && p.last==18,"unexpected extra directory entries");
+    check(p("CloseHandle",{dir}),"directory metadata close");
+    check(!p("GetVolumePathNameW",{path,result,2}) && p.last==206,"short volume root");
+    p.string(path,u"\\\\server\\share");
+    check(!p("GetVolumePathNameW",{path,result,64}),"network path claimed as local");
+}
+
 void regular_files(Process& p, const fs::path& prefix) {
     auto& m = p.memory;
     p.string(path, u"C:\\Данные.txt");
@@ -611,6 +693,10 @@ int main(int argc, char** argv) try {
         check(!p.api.dispatch(service, other), "stole a non-file service");
     check(!FileApi::supports("CreateFileXYZ") && !p.api.dispatch("CreateFileXYZ", other), "unsupported name");
     const auto start = std::chrono::steady_clock::now();
+    const auto metadata_start=std::chrono::steady_clock::now();
+    handle_metadata(scratch.path/"metadata");
+    std::printf("handle_metadata_us=%.1f\n",std::chrono::duration<double,std::micro>(
+        std::chrono::steady_clock::now()-metadata_start).count());
     regular_files(p, root);
     views(p);
     coherent_views(p, root);

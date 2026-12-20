@@ -31,6 +31,7 @@ struct FileInfo {
     std::uint64_t size{};
     std::uint64_t creation_time{}, access_time{}, write_time{}; // FILETIME ticks
     std::uint64_t index{};
+    std::uint64_t change_time{}, allocation_size{};
 };
 
 struct PendingMoves {
@@ -63,9 +64,12 @@ public:
     void cancel_locks() noexcept;
     void check_io(bool write, bool positioned, std::uint64_t offset, std::uint64_t length);
     void set_size(std::int64_t length);
+    void set_allocation(std::int64_t length);
     void truncate(); // SetEndOfFile at current offset
     void flush();
     void set_times(std::uint64_t creation, std::uint64_t access, std::uint64_t write);
+    void set_basic(std::uint64_t creation, std::uint64_t access, std::uint64_t write,
+                   std::uint64_t change, std::uint32_t attributes);
 
 private:
     friend class Files;

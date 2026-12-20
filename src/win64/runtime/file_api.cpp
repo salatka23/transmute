@@ -30,13 +30,14 @@ constexpr std::string_view paired[]{
     "CreateHardLink", "FindFirstFile", "FindFirstFileEx", "FindNextFile", "GetFullPathName",
     "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetLogicalDriveStrings", "GetDriveType",
     "GetDiskFreeSpace", "GetDiskFreeSpaceEx", "CreateFileMapping", "OpenFileMapping",
-    "GetFileSecurity", "SetFileSecurity", "GetFinalPathNameByHandle"
+    "GetFileSecurity", "SetFileSecurity", "GetFinalPathNameByHandle", "GetVolumePathName"
 };
 constexpr std::string_view plain[]{
     "CreateIoCompletionPort", "SetFileCompletionNotificationModes", "GetOverlappedResult",
     "LockFile", "LockFileEx", "UnlockFile", "UnlockFileEx",
     "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
     "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
+    "GetFileInformationByHandleEx", "SetFileInformationByHandle",
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
     "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile", "FlushViewOfFile",
     "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
@@ -496,6 +497,17 @@ struct FileApi::Impl {
     }
 
     Va disk(std::string_view op, Request r) {
+        if (op=="GetVolumePathName") {
+            const auto path=r.path(0);
+            if (path.empty()) { r.call.error(0); return 0; }
+            // C: is the only guest volume. Existence of trailing components
+            // isn't required, but device, network and escaping paths fail.
+            if (path!=u"C:" && path!=u"c:") (void)files.absolute(path);
+            const auto capacity=r.dword(2);
+            if (capacity<3) throw FileError(206,"volume path buffer too small");
+            r.string(capacity==3 ? u"C:" : u"C:\\",capacity,r.arg(1));
+            return 1;
+        }
         if (op == "GetLogicalDrives") return 4;
         if (op == "GetLogicalDriveStrings") return r.string({u"C:\\\0", 4}, r.dword(0), r.arg(1));
         if (op == "GetCurrentDirectory") return r.string(files.current_directory(), r.dword(0), r.arg(1));
@@ -580,6 +592,8 @@ struct FileApi::Impl {
         else if (op == "SetEndOfFile") file.truncate();
         else if (op == "FlushFileBuffers") file.flush();
         else if (op == "GetFileInformationByHandle") write_info(m, r.arg(1), file.info(), Layout::handle);
+        else if (op == "GetFileInformationByHandleEx") get_file_information(files,object,r.call);
+        else if (op == "SetFileInformationByHandle") set_file_information(object,r.call);
         else if (op == "SetFilePointerEx" || op == "SetFilePointer") {
             const bool extended = op == "SetFilePointerEx";
             if (r.arg(2)) check_range(m, r.arg(2), extended ? 8 : 4, Write);
@@ -640,7 +654,7 @@ struct FileApi::Impl {
             return section(op, r);
         if (op.ends_with("CurrentDirectory") || op.starts_with("GetLogicalDrive") ||
             op.starts_with("GetDiskFreeSpace") || op == "GetDriveType" || op == "GetFullPathName" ||
-            op == "GetTempPath") return disk(op, r);
+            op == "GetTempPath" || op == "GetVolumePathName") return disk(op, r);
         if (op == "AreFileApisANSI") return ansi;
         if (op == "SetFileApisToOEM" || op == "SetFileApisToANSI") {
             ansi = op == "SetFileApisToANSI";

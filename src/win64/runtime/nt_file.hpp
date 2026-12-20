@@ -23,5 +23,7 @@ struct OpenFile {
 
 bool nt_file_service(std::string_view name);
 Va nt_file_call(Files& files, OpenFile* object, std::string_view name, Call& call);
+void get_file_information(Files& files, OpenFile& object, Call& call);
+void set_file_information(OpenFile& object, Call& call);
 
 } // namespace transmute::win64
