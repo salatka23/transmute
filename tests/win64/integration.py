@@ -10,6 +10,7 @@ import tempfile
 EXPECTED = {
     "once": b"InitOnce retry, async winner and waiting worker OK\n",
     "computation": b"",
+    "events": b"GUI timers and scroll state OK\n",
     "controls": b"GUI common controls OK\n",
     "subclass": b"GUI subclass chains OK\n",
     "icons": b"GUI icons and guest cursors OK\n",
@@ -35,7 +36,7 @@ def run(runner, image, scratch):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons", "controls", "subclass"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons", "controls", "subclass", "events"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -59,6 +60,8 @@ def run(runner, image, scratch):
                 assert s["windows"] == s["callbacks"] == 0, s
             if image.stem == "menus":
                 assert s["windows"] == 1 and s["callbacks"] >= 8, s
+            if image.stem == "events":
+                assert s["windows"] == 1 and s["callbacks"] >= 9 and s["appkit_events"] >= 2, s
             if image.stem == "controls":
                 assert s["windows"] == 3 and s["paints"] >= 2 and s["callbacks"] >= 8, s
             if image.stem == "subclass":

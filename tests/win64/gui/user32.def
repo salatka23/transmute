@@ -98,3 +98,21 @@ EXPORTS
     SetCapture
     GetCapture
     ReleaseCapture
+    GetMessageTime
+    SetTimer
+    KillTimer
+    SetScrollInfo
+    GetScrollInfo
+    SetScrollRange
+    GetScrollRange
+    SetScrollPos
+    GetScrollPos
+    ShowScrollBar
+    CreateCaret
+    ShowCaret
+    HideCaret
+    GetCaretPos
+    SetCaretPos
+    DestroyCaret
+    GetKeyState
+    GetKeyboardState

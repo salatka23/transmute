@@ -7,9 +7,11 @@
 #include "win64/gui/menus.hpp"
 #include "win64/gui/bitmaps.hpp"
 #include "win64/gui/controls.hpp"
+#include "win64/gui/events.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -184,6 +186,7 @@ struct Window {
     std::unique_ptr<offscreen::Surface> surface;
     std::optional<Edit> edit;
     std::optional<StatusBar> status;
+    std::array<events::Scroll, 2> scroll;
     std::optional<controls::Tabs> tabs;
     std::optional<controls::Toolbar> toolbar;
     bool builtin() const { return edit || status || tabs || toolbar; }
@@ -255,7 +258,12 @@ struct Gui::Impl {
 
     // Workers may post to a window on the main thread. They look up the
     // handle under this lock, and never touch AppKit views or issue callbacks.
+    events::Timers timers;
+    events::Keyboard keyboard;
+    events::Caret caret;
+    Word message_time{};
     std::mutex queue_mutex;
+    std::condition_variable queue_changed;
     std::deque<Message> queue;
     bool have_app{};
 
@@ -802,6 +810,8 @@ struct Gui::Impl {
             if (child->parent == win->hwnd) children.push_back(child);
         for (const auto& child : children) remove(c, child);
         send(c, win, nc_destroy);
+        timers.remove(win->hwnd);
+        if (caret.owner == win->hwnd) caret = {};
         if (!(win->style & child_style) && win->menu) menus.destroy(win->menu);
         std::erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
         std::lock_guard lock(queue_mutex);
@@ -900,6 +910,7 @@ struct Gui::Impl {
         if (queue.size() >= 10000) return fail(c, 1816);
         queue.push_back({hwnd, id, 0, w, l, now_ms()});
         if (have_app) offscreen::signal();
+        else queue_changed.notify_one();
         return 1;
     }
 
@@ -924,7 +935,11 @@ struct Gui::Impl {
                 if (found != queue.end()) {
                     auto event = *found;
                     c.memory.write(c.arg(0), event);
-                    if (!peek || (c.arg(4) & 1)) queue.erase(found);
+                    message_time = event.time;
+                    if (!peek || (c.arg(4) & 1)) {
+                        keyboard.consume(event.id, event.w);
+                        queue.erase(found);
+                    }
                     return peek || event.id != quit;
                 }
             }
@@ -934,12 +949,46 @@ struct Gui::Impl {
                 Message event{id, paint, 0, 0, 0, now_ms()};
                 if (shown(win) && !win->dirty.empty() && match(event)) {
                     c.memory.write(c.arg(0), event);
+                    message_time = event.time;
                     return 1;
                 }
             }
+            // WM_TIMER is generated on demand, after posted and paint
+            // messages. A PM_NOREMOVE observation materializes a queued
+            // message which survives a subsequent KillTimer.
+            using Clock = events::Timers::Clock;
+            auto deadline = Clock::time_point::max();
+            auto candidate = timers.pending.end();
+            for (auto it = timers.pending.begin(); it != timers.pending.end(); ++it) {
+                if (it->second.due < deadline && match({it->first.first, 0x113})) {
+                    candidate = it;
+                    deadline = it->second.due;
+                }
+            }
+            auto now = Clock::now();
+            if (candidate != timers.pending.end() && deadline <= now) {
+                auto& timer = candidate->second;
+                Message event{candidate->first.first, 0x113, 0, candidate->first.second,
+                              timer.callback, now_ms()};
+                timer.due = now + timer.interval;
+                if (peek && !(c.arg(4) & 1)) {
+                    std::lock_guard lock(queue_mutex);
+                    queue.push_back(event);
+                }
+                c.memory.write(c.arg(0), event);
+                message_time = event.time;
+                return 1;
+            }
             if (peek) return 0;
-            if (!have_app) return fail(c, 1444, Va(-1));
-            stats.appkit_events += offscreen::receive(true);
+            if (have_app) {
+                const auto wait = candidate == timers.pending.end() ? ~0u :
+                    unsigned(std::chrono::ceil<events::Timers::Millis>(deadline - now).count());
+                stats.appkit_events += offscreen::receive(true, wait);
+            } else {
+                if (candidate == timers.pending.end()) return fail(c, 1444, Va(-1));
+                std::unique_lock lock(queue_mutex);
+                queue_changed.wait_until(lock, deadline, [&] { return std::ranges::any_of(queue, match); });
+            }
         }
     }
 
@@ -1129,10 +1178,23 @@ struct Gui::Impl {
         if (name == "UnregisterClassW") return unregister_class(c);
         if (name == "CreateWindowExW") return create_window(c);
         if (name == "GetMessageW" || name == "PeekMessageW") return next(c, name == "PeekMessageW");
+        if (name == "GetMessageTime") return message_time;
+        if (name == "GetKeyboardState" || name == "GetKeyState") return keyboard.query(name, c);
+        if (name == "SetTimer") {
+            if (c.arg(0) && !window(c.arg(0))) return fail(c, 1400);
+            return timers.set(c.arg(0), c.arg(1), Word(c.arg(2)), c.arg(3));
+        }
+        if (name == "KillTimer") return timers.pending.erase({c.arg(0), c.arg(1)});
+        if (name == "DestroyCaret" || name == "ShowCaret" || name == "HideCaret" ||
+            name == "SetCaretPos" || name == "GetCaretPos") return caret.message(name, c);
         if (name == "PostQuitMessage") return post(c, 0, quit, Word(c.arg(0)), 0);
         if (name == "TranslateMessage") return translate(c);
         if (name == "DispatchMessageW") {
             auto m = c.memory.read<Message>(c.arg(0));
+            if (m.id == 0x113 && m.l) {
+                c.callback(m.l, std::array<Va, 4>{m.hwnd, m.id, m.w, m.time});
+                return 0;
+            }
             auto win = window(m.hwnd);
             return win ? send(c, win, m.id, m.w, m.l) : 0;
         }
@@ -1218,6 +1280,24 @@ struct Gui::Impl {
         if (name == "IsWindow") return bool(win);
         if (!win) return fail(c, 1400);
         if (name == "IsWindowVisible") return shown(win);
+        if (name == "CreateCaret") {
+            if (c.arg(1) > 1 && !bitmaps.surface(c.arg(1))) return fail(c, 6);
+            caret = {win->hwnd, c.arg(1), std::max(1, int(c.arg(2))), std::max(1, int(c.arg(3)))};
+            return 1;
+        }
+        if (name == "ShowScrollBar") {
+            auto bar = Word(c.arg(1));
+            if (bar > 3 || bar == 2) return fail(c, 87);
+            Word mask = bar == 0 ? 0x100000 : bar == 1 ? 0x200000 : 0x300000;
+            if (c.arg(2)) win->style |= mask;
+            else win->style &= ~mask;
+            return 1;
+        }
+        if (name.starts_with("SetScroll") || name.starts_with("GetScroll")) {
+            auto bar = Word(c.arg(1));
+            if (bar >= win->scroll.size()) return fail(c, 87);
+            return win->scroll[bar].message(name, c);
+        }
         if (name == "SetWindowSubclass" || name == "RemoveWindowSubclass" ||
             name == "GetWindowSubclass" || name == "DefSubclassProc") return subclass(name, c, win);
         if (name == "SetPropW" || name == "GetPropW" || name == "RemovePropW") {
@@ -1337,6 +1417,10 @@ bool Gui::supports(std::string_view name) {
         "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus",
         "SetPropW", "GetPropW", "RemovePropW", "SetCapture", "GetCapture", "ReleaseCapture",
         "SetWindowSubclass", "GetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
+        "SetScrollInfo", "GetScrollInfo", "SetScrollRange", "GetScrollRange", "GetScrollPos",
+        "SetScrollPos", "ShowScrollBar", "GetMessageTime", "GetKeyboardState", "GetKeyState",
+        "SetTimer", "KillTimer", "CreateCaret", "DestroyCaret", "SetCaretPos", "GetCaretPos",
+        "ShowCaret", "HideCaret",
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
         "GetWindowTextW", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",

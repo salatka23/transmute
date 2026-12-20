@@ -109,14 +109,16 @@ void signal() {
     }
 }
 
-unsigned receive(bool wait) {
+unsigned receive(bool wait, unsigned timeout_ms) {
     @autoreleasepool {
         unsigned count = 0;
         // Only wakeups for the private queue. Never dispatch desktop input,
         // activate the app, or run the application-wide event loop.
+        NSDate* deadline = timeout_ms == ~0u ? [NSDate distantFuture] :
+            [NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
         for (;;) {
             auto event = [NSApp nextEventMatchingMask:NSEventMaskApplicationDefined
-                           untilDate:wait ? [NSDate distantFuture] : [NSDate distantPast]
+                           untilDate:wait ? deadline : [NSDate distantPast]
                            inMode:NSDefaultRunLoopMode dequeue:YES];
             if (!event) return count;
             if (event.subtype == wake_tag) ++count;

@@ -25,7 +25,7 @@ Metrics metrics(Style style);
 
 bool main_thread();
 void signal(); // Thread-safe AppKit wakeup for a posted guest message.
-unsigned receive(bool wait);
+unsigned receive(bool wait, unsigned timeout_ms = ~0u);
 
 class Surface {
 public:
