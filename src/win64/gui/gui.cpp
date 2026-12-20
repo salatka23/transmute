@@ -189,6 +189,11 @@ struct Subclass {
 };
 
 struct Window {
+    // Capture guest identity before publishing the HWND. The backing-only
+    // desktop DC has no HWND and is never registered in the shared map.
+    const Word process_id,thread_id;
+    explicit Window(Word pid=0,Word tid=0) : process_id(pid),thread_id(tid) {}
+
     window_classes::Ref registration;
     Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{}, system_menu{};
     Word atom{}, style{}, extended{};
@@ -588,7 +593,6 @@ struct Gui::Impl {
     Va enumerate(Call& c, bool thread) {
         auto parent = c.arg(0);
         if (!c.arg(1)) return fail(c, 87);
-        if (thread && Word(parent) != 1) return fail(c, 1444);
         if (!thread && parent && !window(parent)) return fail(c, 1400);
         std::vector<Va> ids;
         // A guest visitor may create and destroy windows. Snapshot once,
@@ -596,7 +600,7 @@ struct Gui::Impl {
         for (auto id : order) {
             auto w = window(id);
             if (thread || !parent) {
-                if (!container(w)) ids.push_back(id);
+                if (!container(w) && (!thread || w->thread_id==Word(parent))) ids.push_back(id);
             } else {
                 while (w && container(w)) {
                     if (container(w) == parent) { ids.push_back(id); break; }
@@ -604,6 +608,7 @@ struct Gui::Impl {
                 }
             }
         }
+        if (thread && ids.empty()) return 0;
         for (auto id : ids)
             if (window(id) && !Word(c.callback(c.arg(1), std::array<Va, 2>{id, c.arg(2)}))) return 0;
         return 1;
@@ -2411,7 +2416,7 @@ struct Gui::Impl {
             return before_send.erase(c.arg(0)) || after_send.erase(c.arg(0)) ? 1 : fail(c, 1404);
         const auto type = Word(c.arg(0));
         if (!Word(c.arg(3))) return fail(c, 5); // No global hooks.
-        if (Word(c.arg(3)) != 1) return fail(c, 1444);
+        if (Word(c.arg(3)) != c.thread_id()) return fail(c, 1444);
         if (type != 4 && type != 12) return fail(c, 1426);
         if (!c.arg(1)) return fail(c, 1427);
         auto& chain = type == 4 ? before_send : after_send;
@@ -2529,7 +2534,7 @@ struct Gui::Impl {
         if (!valid_size(info.x, info.y, info.width, info.height)) return fail(c, 87);
         if (!child && info.menu && !menus.contains(info.menu)) return fail(c, 1401);
         if (!child && !info.menu && bound.data.menu) info.menu = menus.load(c, info.instance, bound.data.menu);
-        auto win = std::make_shared<Window>();
+        auto win = std::make_shared<Window>(c.process_id(),c.thread_id());
         win->registration = bound.entry;
         win->hwnd = handle();
         win->proc = bound.data.proc;
@@ -3456,6 +3461,23 @@ struct Gui::Impl {
     }
 
     Va invoke(std::string_view name, Call& c) {
+        if (name=="GetWindowThreadProcessId") {
+            // A worker can query the immutable identifiers during teardown.
+            // Copy only scalars while holding the same lock as insertion and
+            // erasure. Never prolong a host surface's lifetime on the worker.
+            auto hwnd=c.arg(0);
+            Word pid{},tid{};
+            {
+                std::lock_guard lock(queue_mutex);
+                if (auto it=windows.find(hwnd);it!=windows.end()) {
+                    pid=it->second->process_id;
+                    tid=it->second->thread_id;
+                }
+            }
+            if (!tid) return fail(c,1400);
+            if (auto output=c.arg(1)) c.memory.write(output,pid);
+            return tid;
+        }
         if (name=="PostMessageW" || name=="PostMessageA")
             return post(c,c.arg(0),Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
         if (window_classes::Registry::supports(name)) {
@@ -3825,10 +3847,6 @@ struct Gui::Impl {
             return 0;
         }
         if (name == "GetDpiForWindow") return desktop::dpi;
-        if (name == "GetWindowThreadProcessId") {
-            if (c.arg(1)) c.memory.write(c.arg(1), 1u);
-            return 1;
-        }
         if (name == "MonitorFromWindow")
             return !intersection(screen_rect(win), desktop::screen).empty() || Word(c.arg(1)) ? desktop::monitor : 0;
         if (name == "ClientToScreen") return map_points(c, win->hwnd, 0, c.arg(1), 1, false);

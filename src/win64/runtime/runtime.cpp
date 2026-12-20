@@ -34,6 +34,8 @@ Runtime::Runtime(Launch options)
     options_.image = std::filesystem::absolute(options_.image);
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
+    // Inherited launch information is available after environment setup.
+    threads_.bind_ids(ProcessApi::current_id()+1,[this] { return process_.allocate_thread_id(); });
     streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
@@ -95,7 +97,10 @@ void Runtime::environment() {
 }
 
 void Runtime::setup_thread(GuestThread& t, unsigned id) {
-    const Va allocation = 0x50000000000ull + id * 0x10000000ull;
+    // A public thread ID is unique across descendants. Only a local
+    // stack slot participates in virtual address and CPU placement.
+    const auto slot = ++next_stack_slot_;
+    const Va allocation = 0x50000000000ull + slot * 0x10000000ull;
     const Va stack = allocation + page_size;
     const Va size = 4 << 20;
     const Va teb = allocation + 0xff00000;
@@ -108,7 +113,7 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     t.cpu.gs_base = teb;
     // Keep virtual CPU identity stable across host scheduling and callbacks.
     // The guest topology exposes one group with eight logical processors.
-    t.cpu.tsc_aux = (id-1)&7;
+    t.cpu.tsc_aux = (slot-1)&7;
     t.cpu.gpr[Rsp] = stack+size;
     t.cpu.rflags = 0x202;
     memory_.write(teb+8,stack+size);
@@ -170,7 +175,8 @@ std::uint32_t Runtime::run() try {
         // main. Join them on all error paths before reporting CPU state.
         // A worker INT 29h also stops a main thread executing pure guest code.
         main_.stop = &stopping_;
-        setup_thread(main_,1);
+        const auto primary = ProcessApi::current_id()+1;
+        setup_thread(main_,primary);
         load(main_,"ntdll.dll",true);
         const auto base = load(main_,options_.image.filename().string(),true,true);
         auto& exe = modules_.at(base);
@@ -184,10 +190,10 @@ std::uint32_t Runtime::run() try {
         if (main_.exited && !stopping_) {
             // An explicit thread exit does not terminate other threads.
             const auto code = main_.exit_code;
-            leave_thread(main_,1,code);
+            leave_thread(main_,primary,code);
             if (!stopping_) {
                 const auto& stack = main_.stack;
-                release_thread(1,main_.cpu.gs_base,stack.bottom,stack.top-stack.bottom);
+                release_thread(primary,main_.cpu.gs_base,stack.bottom,stack.top-stack.bottom);
                 threads_.retire_primary(code);
                 report_primary_exit(code);
                 threads_.wait_for_stop();
@@ -284,7 +290,7 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
         memory_.write<unsigned>(c.arg(0),t.cpu.tsc_aux<<16);
         return 0;
     }
-    if (name == "GetCurrentThreadId") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
+    if (name == "GetCurrentThreadId") return c.thread_id();
     if (name=="IsThreadAFiber") return 0; // Every guest context is presently a thread.
     if (name=="GetCurrentThreadStackLimits") {
         memory_.write(c.arg(0),t.stack.bottom);

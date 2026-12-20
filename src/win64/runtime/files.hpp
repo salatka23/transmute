@@ -12,7 +12,7 @@
 
 namespace transmute::win64 {
 
-namespace darwin { class Child; class DirectoryObserver; }
+namespace darwin { class Child; class DirectoryObserver; class Identifiers; }
 
 struct FileError : std::runtime_error {
     unsigned code; // Win32 last-error value
@@ -130,6 +130,7 @@ public:
 private:
     friend class FileSection;
     friend class darwin::DirectoryObserver;
+    friend class darwin::Identifiers;
     int state_directory() const;
     int section_descriptor(const File& file, bool writable, std::uint64_t& size) const;
     friend class Registry;

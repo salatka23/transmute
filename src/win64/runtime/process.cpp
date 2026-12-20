@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -75,19 +74,6 @@ constexpr std::string_view names[]{
     "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
     "NtQueryInformationFile", "NtQueryVolumeInformationFile"
 };
-
-// Each child ordinal is a self-delimiting Elias gamma suffix on its
-// parent's PID. Descendants and siblings have disjoint IDs without a shared
-// system-wide counter, and no guest PID is ever used as a host PID.
-constexpr Dword child_id(Dword parent, Dword ordinal) {
-    if (!parent || !ordinal) return 0;
-    const unsigned bits = 2*std::bit_width(ordinal)-1;
-    if (std::bit_width(parent)+bits > 32) return 0;
-    const Dword id = (parent << bits) | ordinal;
-    return id == UINT32_MAX ? 0 : id;
-}
-static_assert(child_id(1,1) == 3 && child_id(1,2) == 10 && child_id(3,1) == 7);
-static_assert(!child_id(1,65536) && !child_id(0x80000000u,1) && !child_id(0x7fffffffu,1));
 
 struct Job {
     Dword limits{};
@@ -252,7 +238,7 @@ struct ProcessApi::Impl {
     std::mutex mutex;
     std::map<Va, Object> handles;
     std::map<Dword, std::weak_ptr<darwin::Child>> children;
-    Dword next_child{1};
+    darwin::Identifiers identifiers;
     Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stdin();
     // Guest handle state must never close or modify the runner's file descriptors.
@@ -584,18 +570,16 @@ struct ProcessApi::Impl {
             mode == Mode::Jit ? "jit" : "interp", "--limit", std::to_string(limit),
             "--command-line", utf8(command), "--cwd", utf8(cwd)};
         if (wait_children) arguments.push_back("--wait-children");
-        const auto id = child_id(current_id(),next_child);
-        if (!id) throw FileError(1816,"guest process ID space exhausted");
-        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id);
-        ++next_child;
-        if (!(id & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.expired(); });
+        const auto [id,channel] = identifiers.process(files);
+        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel);
+        if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.expired(); });
         children.emplace(id,child);
         if (wait_children) supervised.push_back(child);
         auto process = add({{}, child, process_flags});
         Va thread{};
         try {
             thread = add({{}, child, thread_flags, true});
-            std::array<Va, 3> out{process, thread, (Va{1} << 32) | child->id()};
+            std::array<Va, 3> out{process, thread, (Va{id+1} << 32) | id};
             m.write(info, out);
         } catch (...) {
             handles.erase(process);
@@ -775,7 +759,7 @@ struct ProcessApi::Impl {
         if (!(object.access & (object.thread ? 0x840 : 0x1400))) throw FileError(5,"missing query access");
         if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId"))
             throw FileError(6, "wrong process handle kind");
-        if (name == "GetThreadId") return 1;
+        if (name == "GetThreadId") return child->id()+1;
         if (name == "GetProcessId") return child ? child->id() : current_id();
         call.memory.write(call.arg(1), child ? child->exit_code(object.thread).value_or(still_active) : still_active);
         return 1;
@@ -787,6 +771,7 @@ ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va
     : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit, env, wait_children, ports)) {}
 ProcessApi::~ProcessApi() = default;
 std::uint32_t ProcessApi::current_id() { return darwin::guest_process_id(); }
+std::uint32_t ProcessApi::allocate_thread_id() { return impl_->identifiers.thread(); }
 void ProcessApi::bind_parameters(Va parameters) { impl_->parameters = parameters; }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));

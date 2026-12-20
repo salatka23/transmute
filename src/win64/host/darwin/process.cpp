@@ -27,7 +27,7 @@
 namespace transmute::win64 {
 namespace {
 
-constexpr int status_fd = 3, image_fd = 4, environment_fd = 5;
+constexpr int status_fd = 3, image_fd = 4, environment_fd = 5, identifiers_fd = 6;
 struct LaunchInfo { std::uint32_t guest_id, units; };
 std::atomic<std::uint32_t> current_id{1};
 constexpr std::uint32_t status_magic = 0x32584554; // TEX2
@@ -111,8 +111,8 @@ std::size_t available(int fd) {
 }
 
 Fd duplicate(int fd) {
-    // All spawn action sources are above the six target descriptor slots.
-    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, environment_fd + 1));
+    // Keep every source above all spawn redirection targets.
+    Fd copy(fcntl(fd, F_DUPFD_CLOEXEC, identifiers_fd + 1));
     if (copy.value < 0) fail("duplicate descriptor");
     return copy;
 }
@@ -179,13 +179,65 @@ std::optional<std::u16string> inherited_environment() {
         throw FileError(6, "missing child environment descriptor");
     LaunchInfo info{};
     read_exact(input.value, &info, sizeof(info));
-    if (info.guest_id <= 1 || info.guest_id == UINT32_MAX ||
+    if (info.guest_id <= 2 || info.guest_id >= UINT32_MAX-1 ||
         info.units < 2 || info.units > Environment::max_block_units)
         throw FileError(13, "invalid guest launch information");
     std::u16string block(info.units, 0);
     read_exact(input.value, block.data(), block.size() * sizeof(char16_t));
     current_id = info.guest_id;
     return block;
+}
+
+Identifiers::Identifiers() {
+    if (!runner_child()) return;
+    struct stat status{};
+    if (fstat(identifiers_fd,&status) || !S_ISREG(status.st_mode) ||
+        status.st_nlink != 0 || status.st_size != 0 || status.st_uid != geteuid() ||
+        fcntl(identifiers_fd,F_SETFD,FD_CLOEXEC) < 0)
+        throw FileError(6,"missing launch-tree identifier descriptor");
+    fd_ = identifiers_fd;
+}
+
+Identifiers::~Identifiers() {
+    if (fd_ >= 0) close(fd_);
+}
+
+std::uint32_t Identifiers::reserve(unsigned count) {
+    // All inherited descriptors refer to the same open file description.
+    // SEEK_CUR reserves a contiguous range in a single atomic operation,
+    // with no file content and no host PID or thread ID exposed to guests.
+    if (fd_ >= 0) {
+        const auto end = lseek(fd_,count,SEEK_CUR);
+        if (end < 0 || end > UINT32_MAX || end <= count) return 0;
+        return static_cast<std::uint32_t>(end-count);
+    }
+    if (next_ > UINT32_MAX-count) return 0;
+    const auto id = next_;
+    next_ += count;
+    return id;
+}
+
+std::uint32_t Identifiers::thread() {
+    std::lock_guard lock(mutex_);
+    return reserve(1);
+}
+
+std::pair<std::uint32_t,int> Identifiers::process(Files& files) {
+    std::lock_guard lock(mutex_);
+    if (fd_ < 0) {
+        // Stay entirely in memory in single-process programs. An unlinked
+        // descriptor is automatically reclaimed with the last descendant.
+        Fd dir(files.state_directory());
+        const auto name = "launch-ids-" + std::to_string(arc4random());
+        Fd file(openat(dir.value,name.c_str(),O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600));
+        if (file.value < 0) fail("create launch identifier descriptor");
+        if (unlinkat(dir.value,name.c_str(),0)) fail("unlink launch identifier descriptor");
+        if (lseek(file.value,next_,SEEK_SET) < 0) fail("initialize launch identifiers");
+        fd_ = file.release();
+    }
+    const auto id = reserve(2); // Reserve the primary TID together with the PID.
+    if (!id) throw FileError(1816,"guest identifier space exhausted");
+    return {id,fd_};
 }
 
 std::array<Pipe::Ptr, 2> Pipe::create() {
@@ -338,7 +390,7 @@ std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {
 
 std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> arguments,
                                     const std::array<Redirect, 3>& redirects,
-                                    std::u16string environment, std::uint32_t guest_id) {
+                                    std::u16string environment, std::uint32_t guest_id, int identifiers) {
     std::uint32_t length{};
     _NSGetExecutablePath(nullptr, &length);
     std::vector<char> host(length);
@@ -359,6 +411,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     auto report = duplicate(status[1].value);
     auto channel = private_pipe();
     auto input = duplicate(channel[0].value);
+    auto ids = duplicate(identifiers);
     SpawnActions launch;
     if (auto err = posix_spawnattr_setflags(&launch.attributes, POSIX_SPAWN_CLOEXEC_DEFAULT))
         fail("close unrelated descriptors", err);
@@ -372,6 +425,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     launch.redirect(report.value, status_fd);
     launch.redirect(executable.value, image_fd);
     launch.redirect(input.value, environment_fd);
+    launch.redirect(ids.value, identifiers_fd);
 
     struct Pending {
         std::shared_ptr<Child> child;

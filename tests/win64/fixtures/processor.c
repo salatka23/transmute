@@ -4,6 +4,7 @@ typedef u32 (*Current)(void);
 typedef void (*CurrentEx)(void*);
 static Current current;
 static CurrentEx current_ex;
+static volatile u32 reported_thread;
 
 static u64 sample(u32* id) {
     u32 lo,hi,aux;
@@ -13,6 +14,7 @@ static u64 sample(u32* id) {
 }
 
 static u32 check(void* arg) {
+    reported_thread=GetCurrentThreadId();
     u32 expected=(u32)(u64)arg;
     u32 number=0xffffffff,aux,aux2;
     u64 earlier=sample(&aux);
@@ -35,7 +37,8 @@ int entry(void) {
         u32 code,id;
         handle worker=CreateThread(0,0,check,(void*)(u64)(i%8),0,&id);
         if (!worker || WaitForSingleObject(worker,5000)) return 12;
-        if (id!=i+1 || !GetExitCodeThread(worker,&code) || !CloseHandle(worker)) return 13;
+        if (!id || id==GetCurrentThreadId() || id!=reported_thread ||
+             !GetExitCodeThread(worker,&code) || !CloseHandle(worker)) return 13;
         if (code) return 20+code;
     }
     if (check(0)) return 14;

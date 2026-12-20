@@ -168,6 +168,12 @@ struct ThreadApi::Impl {
     Queue conditions, addresses;
     Va next_handle = first_handle;
     Word next_id = 2;
+    std::function<Word()> allocate_id;
+    Word new_id() {
+        const auto id = allocate_id ? allocate_id() : next_id++;
+        if (!id) throw Failure{1816}; // ERROR_NOT_ENOUGH_QUOTA
+        return id;
+    }
     bool stopping{};
     std::exception_ptr failure;
     Va next_timer_id{1};
@@ -197,7 +203,7 @@ struct ThreadApi::Impl {
             {
                 std::lock_guard lock(mutex);
                 if (stopping) return;
-                task->id = next_id++;
+                task->id = new_id();
                 task->entry = entry;
                 task->arguments.assign(arguments.begin(), arguments.end());
                 live.emplace(task->id,task);
@@ -438,7 +444,7 @@ struct ThreadApi::Impl {
         const auto flags = static_cast<Word>(call.arg(4));
         if (flags & ~0x10004u) throw Failure{invalid_parameter};
         const auto task = std::make_shared<Object>(Kind::Thread);
-        task->id = next_id++;
+        task->id = new_id();
         task->entry = call.arg(2);
         task->arguments = {call.arg(3)};
         task->suspended = flags & 4;
@@ -879,6 +885,14 @@ ThreadApi::~ThreadApi() {
     } catch (...) {
         // Explicit join_all is the reporting path for guest worker failures.
     }
+}
+
+void ThreadApi::bind_ids(unsigned primary, std::function<unsigned()> allocate) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->live.erase(impl_->main->id);
+    impl_->main->id = primary;
+    impl_->live.emplace(primary,impl_->main);
+    impl_->allocate_id = std::move(allocate);
 }
 
 void ThreadApi::bind_waits(ExternalWait source) {

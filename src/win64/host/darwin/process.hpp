@@ -19,12 +19,30 @@
 namespace transmute::win64 {
 
 class File;
+class Files;
 
 namespace darwin {
 
 std::optional<std::u16string> inherited_environment();
 int inherited_image_descriptor();
 std::uint32_t guest_process_id();
+
+// IDs are private to one launch tree. The first spawn shares an
+// unlinked descriptor whose file position is the next free identifier.
+class Identifiers {
+public:
+    Identifiers();
+    ~Identifiers();
+    Identifiers(const Identifiers&) = delete;
+    Identifiers& operator=(const Identifiers&) = delete;
+    std::uint32_t thread();
+    std::pair<std::uint32_t,int> process(Files& files);
+private:
+    std::mutex mutex_;
+    int fd_{-1};
+    std::uint32_t next_{3}; // Root PID 1 and primary TID 2.
+    std::uint32_t reserve(unsigned count);
+};
 
 class Pipe {
 public:
@@ -68,7 +86,7 @@ class Child {
 public:
     static std::shared_ptr<Child> spawn(const File& image, std::vector<std::string> arguments,
                                         const std::array<Redirect, 3>& redirects,
-                                        std::u16string environment, std::uint32_t guest_id);
+                                        std::u16string environment, std::uint32_t guest_id, int identifiers);
     std::uint32_t id() const { return id_; }
     bool wait(std::uint32_t milliseconds, Cancellation& stop, bool primary = false);
     bool terminate(std::uint32_t exit_code);

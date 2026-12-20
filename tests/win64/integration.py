@@ -24,6 +24,7 @@ EXPECTED = {
     "related": b"GUI related windows and theme state OK\n",
     "events": b"GUI timers and scroll state OK\n",
     "classes": b"GUI registered class lifetimes OK\n",
+    "window_owner": b"GUI window ownership OK\n",
     "dialog_acp": b"GUI ANSI dialogs OK\n",
     "progress": b"GUI progress bars OK\n",
     "tree": b"GUI tree views OK\n",
@@ -102,7 +103,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             if signing_wrapper:
                 cmd = ["sh", signing_wrapper, runner, scratch, *cmd[1:]]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "message_acp", "listbox", "tree", "progress", "dialog_acp", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "message_acp", "listbox", "tree", "progress", "dialog_acp", "window_owner", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -184,6 +185,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert s["workers"] == 9 and s["cpu"]["tsc_aux"] == 0 and not s["exceptions"], s
             if image.stem == "stl_sync":
                 assert s["workers"] == 3 and not s["exceptions"], s
+            if image.stem == "window_owner":
+                assert s["workers"] == 1, s
             if image.stem == "threads_tls":
                 assert s["workers"] == 1 and s["tls_callbacks"] == 4, s
             if image.stem == "file_io":

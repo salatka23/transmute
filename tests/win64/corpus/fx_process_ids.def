@@ -20,3 +20,8 @@ EXPORTS
     WriteFile
     WaitForSingleObject
     CloseHandle
+    GetThreadId
+    GetCurrentThreadId
+    GetCurrentThread
+    CreateThread
+    GetExitCodeThread

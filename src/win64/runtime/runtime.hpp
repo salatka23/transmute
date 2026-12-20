@@ -160,6 +160,7 @@ private:
     std::vector<Va> tebs_;
     std::array<std::optional<Va>,1088> tls_{}, fls_{};
     std::atomic<bool> stopping_{};
+    std::atomic<Va> next_stack_slot_{};
     // Keep an exiting worker's guest stack and TEB alive through process
     // detach. The main host thread takes ownership only after joining it.
     struct Worker {

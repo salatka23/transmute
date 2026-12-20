@@ -30,6 +30,14 @@ public:
     explicit Call(GuestThread& thread) : thread_(&thread), memory(thread.memory) {}
     Call(Memory& m, std::span<const Va> args) : arguments_(args), memory(m) {}
 
+    // Native tests without a guest thread use a single synthetic caller.
+    unsigned process_id() const {
+        return thread_ ? memory.read<unsigned>(thread_->cpu.gs_base + 0x40) : 1;
+    }
+    unsigned thread_id() const {
+        return thread_ ? memory.read<unsigned>(thread_->cpu.gs_base + 0x48) : 1;
+    }
+
     Va arg(unsigned index) const {
         if (thread_) return thread_->argument(index);
         if (index >= arguments_.size()) throw std::out_of_range("missing service argument");

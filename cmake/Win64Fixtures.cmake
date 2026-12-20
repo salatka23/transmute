@@ -447,6 +447,11 @@ win64_fixture(dialog_acp SOURCE "${gui_tests}/dialog_acp.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/message_acp_user32.lib" "${guest_dir}/dialog_acp_user32.lib"
          "${guest_dir}/dialog_acp.res" HEADERS "${api_header}")
 win64_integration(m5_dialog_acp dialog_acp)
+win64_import_library(window_owner_kernel32 "${gui_tests}")
+win64_import_library(window_owner_user32 "${gui_tests}")
+win64_fixture(window_owner SOURCE "${gui_tests}/window_owner.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/window_owner_kernel32.lib" "${guest_dir}/window_owner_user32.lib" HEADERS "${api_header}")
+win64_integration(m5_window_owner window_owner)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

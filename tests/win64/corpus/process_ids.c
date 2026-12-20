@@ -9,6 +9,11 @@ struct process { H process, thread; D pid, tid; };
 API H OpenProcess(D,int,D);
 API D GetProcessId(H);
 API D GetCurrentProcessId(void);
+API D GetCurrentThreadId(void);
+API H GetCurrentThread(void);
+API D GetThreadId(H);
+API H CreateThread(H,U,D (*)(H),H,D,D*);
+API int GetExitCodeThread(H,D*);
 API H GetCurrentProcess(void);
 API const W *GetCommandLineW(void);
 API int GetExitCodeProcess(H,D*);
@@ -30,12 +35,19 @@ API int CloseHandle(H);
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 #define OUT ((D)-11)
 #define INVALID ((H)-1)
-struct record { D self, parent_observed; };
-static D spawn(W *command, D *id) {
+struct record { D self, parent_observed, primary, worker; };
+static D thread_entry(H unused) {
+    U id;
+    __asm__ volatile ("movq %%gs:0x48,%0" : "=r"(id));
+    return id==GetCurrentThreadId() && GetThreadId(GetCurrentThread())==id ? (D)id : 0;
+}
+static D spawn(W *command, D *id, D *tid) {
     D startup[26] = {104};
     struct process p;
     CHECK(CreateProcessW(0,command,0,0,1,0,0,0,startup,&p));
     CHECK(p.pid && p.pid != GetCurrentProcessId() && GetProcessId(p.process) == p.pid);
+    CHECK(p.tid && p.tid!=GetCurrentThreadId() && GetThreadId(p.thread)==p.tid);
+    *tid=p.tid;
     H q = OpenProcess(0x1000,0,p.pid);
     CHECK(q && q!=p.process && GetProcessId(q)==p.pid);
     CHECK(WaitForSingleObject(q,0) == ~0u && GetLastError()==5);
@@ -55,12 +67,12 @@ static D branch(W *command, struct record *result, D count) {
     __asm__ volatile ("movq %%gs:0x60,%0" : "=r"(peb));
     U parameters=*(volatile U*)(peb+0x20);
     CHECK(*(volatile H*)(parameters+0x28)==out);
-    D child=0, code=spawn(command,&child);
+    D child=0,tid=0,code=spawn(command,&child,&tid);
     if (code) return code;
     CHECK(SetStdHandle(OUT,previous) && CloseHandle(out));
     D bytes=0;
     CHECK(ReadFile(in,result,count*sizeof(*result),&bytes,0) && bytes==count*sizeof(*result));
-    CHECK(result[count-1].self==child && CloseHandle(in));
+    CHECK(result[count-1].self==child && result[count-1].primary==tid && CloseHandle(in));
     return 0;
 }
 D entry(void) {
@@ -68,6 +80,13 @@ D entry(void) {
     U client_id;
     __asm__ volatile ("movq %%gs:0x40,%0" : "=r"(client_id));
     CHECK(client_id==self && GetProcessId(GetCurrentProcess())==self);
+    struct record r={self,0,thread_entry(0),0};
+    CHECK(r.primary && r.primary!=self);
+    D observed=0;
+    H worker=CreateThread(0,0,thread_entry,0,0,&r.worker);
+    CHECK(worker && r.worker && r.worker!=self && r.worker!=r.primary);
+    CHECK(GetThreadId(worker)==r.worker && WaitForSingleObject(worker,5000)==0);
+    CHECK(GetExitCodeThread(worker,&observed) && observed==r.worker && CloseHandle(worker));
     H own=OpenProcess(0x1000,0,self);
     CHECK(own && GetProcessId(own)==self && CloseHandle(own));
     CHECK(!OpenProcess(0x1000,0,0) && GetLastError()==87);
@@ -84,11 +103,10 @@ D entry(void) {
     const W *s=GetCommandLineW();
     while (*s) ++s;
     if (s[-1]=='1' || s[-1]=='2') {
-        struct record r={self,0};
         CHECK(self!=1 && !OpenProcess(0x1000,0,1) && GetLastError()==87);
         if (s[-1]=='1') {
             W grandchild[]=L"pids.exe 2";
-            D code=spawn(grandchild,&r.parent_observed);
+            D tid=0,code=spawn(grandchild,&r.parent_observed,&tid);
             if (code) return code;
         }
         D written;
@@ -107,7 +125,7 @@ D entry(void) {
     CHECK(first[0].self==first[1].parent_observed);
     CHECK(first[0].self!=first[1].self && first[0].self!=second.self && first[1].self!=second.self);
     CHECK(!OpenProcess(0x1000,0,first[0].self) && GetLastError()==87);
-    struct record report[]={first[1],first[0],second};
+    struct record report[]={r,first[1],first[0],second};
     D written;
     CHECK(WriteFile(GetStdHandle(OUT),report,sizeof(report),&written,0) && written==sizeof(report));
     return 0;
