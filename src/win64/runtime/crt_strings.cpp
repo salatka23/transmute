@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstring>
 
 namespace transmute::win64::crt {
@@ -29,6 +30,22 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
             offset+=n;
         }
         return 0;
+    }
+    if (name.ends_with("spn") || name.ends_with("pbrk")) {
+        const auto set=c.arg(1);
+        std::bitset<1u << (width*8)> members;
+        for (Va i=0;;++i) {
+            const auto unit=read(set,i);
+            if (!unit) break;
+            members.set(unit);
+        }
+        const bool pointer=name.ends_with("pbrk");
+        const bool reject=pointer || name.ends_with("cspn");
+        for (Va n=0;;++n) {
+            const auto unit=read(first,n);
+            if (!unit) return pointer ? 0 : n;
+            if (members.test(unit)==reject) return pointer ? first+width*n : n;
+        }
     }
     if (name.ends_with("nlen")) {
         const auto limit=c.arg(1);
@@ -111,6 +128,7 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
 bool string_export(Name name) {
     constexpr Name names[]{
         "strcmp","wcscmp","strncmp","wcsncmp","_stricmp","_wcsicmp","_strnicmp","_wcsnicmp",
+        "strspn","wcsspn","strcspn","wcscspn","strpbrk","wcspbrk",
         "memchr","strchr","strrchr","wcschr","strstr","wcsstr","strnlen","wcsnlen",
         "wcscpy","strncpy","wcsncpy","strcat","wcscat","_strdup","_wcsdup"
     };

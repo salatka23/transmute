@@ -67,14 +67,15 @@ constexpr unsigned crt_error(unsigned win32) {
 // inconsistent orderings. Heapsort keeps every address within the original
 // guest array even for an inconsistent comparator. No host iterator crosses
 // the callback boundary.
-void sort_guest(Call& c) {
+void sort_guest(Call& c, bool with_context) {
     const auto base = c.arg(0), count = c.arg(1), width = c.arg(2), comparator = c.arg(3);
     if (count < 2) return;
     if (!width || !base || !comparator || count > (UINT64_MAX-base)/width)
         throw FileError(87, "invalid sort range");
+    const auto context=with_context ? c.arg(4) : 0;
     auto less = [&](Va a, Va b) {
-        const std::array<Va, 2> args{base + a*width, base + b*width};
-        return static_cast<std::int32_t>(c.callback(comparator, args)) < 0;
+        const std::array<Va,3> args{context, base+a*width, base+b*width};
+        return static_cast<std::int32_t>(c.callback(comparator,std::span(args).subspan(!with_context))) < 0;
     };
     auto exchange = [&](Va a, Va b) {
         std::array<std::byte, 4096> left, right;
@@ -105,6 +106,25 @@ void sort_guest(Call& c) {
     }
 }
 
+Va search_guest(Call& c,bool with_context) {
+    const auto key=c.arg(0), base=c.arg(1), count=c.arg(2), width=c.arg(3), compare=c.arg(4);
+    if (!count) return 0;
+    if (!base || !compare || !width || count>(UINT64_MAX-base)/width)
+        throw FileError(87,"invalid binary search range");
+    const auto context=with_context ? c.arg(5) : 0;
+    Va low=0, high=count;
+    while (low<high) {
+        const auto middle=low+(high-low)/2;
+        const auto item=base+middle*width;
+        const std::array<Va,3> args{context,key,item};
+        const auto order=static_cast<std::int32_t>(c.callback(compare,std::span(args).subspan(!with_context)));
+        if (!order) return item;
+        if (order>0) low=middle+1;
+        else high=middle;
+    }
+    return 0;
+}
+
 bool stdout_print(std::string_view name) {
     return name == "printf" || name == "vprintf" || name == "puts";
 }
@@ -113,7 +133,8 @@ bool stream_print(std::string_view name) {
 }
 
 std::optional<Va> strings(std::string_view name, Call& c) {
-    if (name == "qsort") { sort_guest(c); return 0; }
+    if (name=="qsort" || name=="qsort_s") { sort_guest(c,name.ends_with("_s")); return 0; }
+    if (name=="bsearch" || name=="bsearch_s") return search_guest(c,name.ends_with("_s"));
     if (name == "lstrlenA") return c.arg(0) ? c.narrow(c.arg(0), 1u<<24).size() : 0;
     if (name == "lstrlenW") return c.arg(0) ? c.wide(c.arg(0), 1u<<23).size() : 0;
     if (name == "wsprintfA" || name == "wsprintfW" || name == "wvsprintfA" || name == "wvsprintfW")
@@ -142,10 +163,6 @@ std::optional<Va> strings(std::string_view name, Call& c) {
         const auto ch = static_cast<char16_t>(c.arg(1));
         const auto pos = ch ? text.rfind(ch) : text.size();
         return pos == text.npos ? 0 : c.arg(0) + pos*2;
-    }
-    if (name == "strcspn") {
-        const auto text = c.narrow(c.arg(0), 1u << 24);
-        return std::min(text.size(), text.find_first_of(c.narrow(c.arg(1))));
     }
     if (name == "CharUpperA") {
         auto upper = [](unsigned char ch) -> unsigned char {
@@ -1057,7 +1074,7 @@ bool Streams::supports(std::string_view name) {
         "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
         "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
         "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf", "printf", "puts", "vprintf", "vfprintf",
-        "strcspn", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
+        "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
         "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "fscanf", "rename", "remove"};
     return std::find(std::begin(names), std::end(names), name) != std::end(names) || supports_buffer_format(name);
@@ -1072,6 +1089,7 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
     } catch (const FileError& e) {
         std::lock_guard lock(impl_->mutex);
         c.memory.write(impl_->error_cell(teb), crt_error(e.code));
+        if (name=="bsearch" || name=="bsearch_s") return 0;
         if (name == "_chsize_s" || name == "strerror_s" || name == "_wcserror_s") return crt_error(e.code);
         if (name == "_isatty" || name == "_getcwd" || name == "_wgetcwd" || name == "_fdopen" ||
             name == "_wfdopen" || name == "_wfopen" || name == "fopen" || name == "fread" ||

@@ -67,6 +67,7 @@ EXPECTED = {
     "stl_sync": b"C++ locks, conditions and thread lifecycle OK\n",
     "nt_close": b"NT handles and Win32 status isolation OK\n",
     "duplicate_disk": b"Duplicated disk handles and sections OK\n",
+    "crt_collections": b"CRT spans, nested search, sort and per-thread sequences OK\n",
     "type_names": b"scoped CRT type name cache cleanup OK\n",
     "descriptor": b"guest security descriptor fields OK\n",
     "thread_times": b"thread CPU times and guest priorities OK\n",

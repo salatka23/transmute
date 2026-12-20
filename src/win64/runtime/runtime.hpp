@@ -149,6 +149,8 @@ private:
     Va next_handler_ = 1, top_filter_{};
     std::map<std::string,Va,std::less<>> crt_data_;
     std::vector<Va> on_exit_;
+    // Independent rand() sequences per guest TEB and CRT family.
+    std::map<Va,std::array<std::uint32_t,3>> crt_random_;
     std::recursive_mutex crt_mutex_;
     unsigned app_type_{};
     Va math_error_{};
@@ -203,7 +205,7 @@ private:
     std::optional<Va> exception_api(std::string_view name, Call& call, GuestThread& thread);
     static bool is_crt_data(std::string_view name);
     Va crt_data(std::string_view name);
-    std::optional<Va> crt_api(std::string_view name, Call& call, GuestThread& thread);
+    std::optional<Va> crt_api(std::string_view name, Call& call, GuestThread& thread, std::string_view owner);
     static bool shell_supports(std::string_view name);
     std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);

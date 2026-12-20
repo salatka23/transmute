@@ -110,6 +110,10 @@ void Runtime::release_worker(Worker& worker) {
     crt_time_.thread_exit(teb);
     crt_locale_.thread_exit(teb);
     streams_.thread_exit(teb);
+    {
+        std::lock_guard lock(crt_mutex_);
+        crt_random_.erase(teb);
+    }
     std::lock_guard modules_lock(modules_mutex_);
     std::lock_guard lock(tls_mutex_);
     std::erase(tebs_,teb);

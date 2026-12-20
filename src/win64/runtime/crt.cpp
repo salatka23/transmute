@@ -87,7 +87,17 @@ Va Runtime::crt_data(std::string_view name) {
     return data;
 }
 
-std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& t) {
+std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& t, std::string_view owner) {
+    if (name=="rand" || name=="srand") {
+        std::lock_guard lock(crt_mutex_);
+        auto& sequences=crt_random_.try_emplace(t.cpu.gs_base,std::array<std::uint32_t,3>{1,1,1}).first->second;
+        auto& state=sequences[owner=="msvcrt.dll" ? 0 : owner=="msvcr120.dll" ? 1 : 2];
+        if (name=="srand") { state=static_cast<std::uint32_t>(c.arg(0)); return 0; }
+        // The deterministic 15-bit Microsoft CRT sequence is only for
+        // guest rand(). System random APIs have a separate host backend.
+        state=state*214013u + 2531011u;
+        return (state>>16)&32767u;
+    }
     if (crt::Time::supports(name)) return crt_time_.dispatch(name,c,streams_,t.cpu.gs_base);
     if (crt::Locale::supports(name)) return crt_locale_.dispatch(name,c,streams_,t.cpu.gs_base);
     if (name=="__std_terminate" || name=="?terminate@@YAXXZ") name="terminate";
@@ -250,7 +260,7 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         if (mode==2 && c.wide(command_w_).find_first_of(u"*?")!=std::u16string::npos) return 22;
         const std::array<Va,3> outputs{crt_data("__argc"),argv,crt_data(wide ? "_wenviron" : "_environ")};
         Call prepare(memory_,outputs);
-        return crt_api(wide ? "__wgetmainargs" : "__getmainargs",prepare,t).value() ? 12 : 0;
+        return crt_api(wide ? "__wgetmainargs" : "__getmainargs",prepare,t,owner).value() ? 12 : 0;
     }
     if (name == "__set_app_type" || name == "_set_app_type") { app_type_ = static_cast<unsigned>(c.arg(0)); return 0; }
     if (name == "__setusermatherr") { math_error_ = c.arg(0); return 0; }
@@ -317,6 +327,34 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
     if (name == "_cexit" || name == "_c_exit") {
         if (name == "_cexit") crt_exit(t);
         return 0;
+    }
+    if (name=="?raw_name@type_info@@QEBAPEBDXZ") return c.arg(0)+16;
+    if (name=="??8type_info@@QEBAHAEBV0@@Z" || name=="??9type_info@@QEBAHAEBV0@@Z" ||
+        name=="?before@type_info@@QEBAHAEBV1@@Z") {
+        const auto order=c.narrow(c.arg(0)+16).compare(c.narrow(c.arg(1)+16));
+        if (name.starts_with("??8")) return order==0;
+        if (name.starts_with("??9")) return order!=0;
+        return order<0;
+    }
+    if (name=="??1type_info@@UEAA@XZ" || name=="?name@type_info@@QEBAPEBDXZ") {
+        // Old type_info owns a name per descriptor, unlike the modern
+        // per-module list. The spare pointer is not proof of ownership.
+        const auto key="legacy.rtti."+std::to_string(c.arg(0));
+        std::lock_guard lock(crt_mutex_);
+        if (name.starts_with("??1")) {
+            if (auto entry=crt_data_.extract(key)) {
+                if (entry.mapped()) vm_.release(entry.mapped());
+            }
+            return 0;
+        }
+        auto& address=crt_data_[key];
+        if (!address) {
+            const auto label=type_label(c.narrow(c.arg(0)+16));
+            address=vm_.allocate(label.size()+1);
+            if (!address) return c.arg(0)+16;
+            memory_.write(address,label.c_str(),label.size()+1);
+        }
+        return address;
     }
     if (name=="__std_type_info_compare") {
         if (c.arg(0)==c.arg(1)) return 0;

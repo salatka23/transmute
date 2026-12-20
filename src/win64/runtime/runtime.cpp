@@ -403,7 +403,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = exception_api(name,call,t);
     if (!result) result = library_paths_.dispatch(name,call);
     if (!result) result = streams_.dispatch(name,call,t.cpu.gs_base);
-    if (!result) result = crt_api(name,call,t);
+    if (!result) result = crt_api(name,call,t,service.library);
     if (!result) result = tls_api(name,call,t);
     if (!result) result = shell_api(name,call);
     if (!result && Environment::supports(name)) result = env_.dispatch(name,call);

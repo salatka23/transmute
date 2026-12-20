@@ -63,6 +63,13 @@ bool Runtime::system_export(Name library, Name name) {
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
+    if (crt && (name=="srand" || name=="rand")) return true;
+    if (library=="msvcrt.dll") {
+        constexpr Name rtti[]{"??1type_info@@UEAA@XZ","?name@type_info@@QEBAPEBDXZ",
+            "?raw_name@type_info@@QEBAPEBDXZ","?before@type_info@@QEBAHAEBV1@@Z",
+            "??8type_info@@QEBAHAEBV0@@Z","??9type_info@@QEBAHAEBV0@@Z"};
+        if (contains(rtti,name)) return true;
+    }
     if (crt && (name=="_setjmp" || name=="_setjmpex" || name=="longjmp" || name=="_resetstkoflw"))
         return true;
     if (crt && transmute::win64::crt::Signals::supports(name)) return true;
