@@ -26,7 +26,7 @@ Platform::Platform(VirtualMemory& vm) : vm_(vm), created_(timestamp()) {
 
 bool Platform::supports(std::string_view name) {
     constexpr std::string_view api[]{
-        "MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
+        "WinVerifyTrust","IsNetworkAlive","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
         "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GetSystemTimeAsFileTime",
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
@@ -199,6 +199,14 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
         // RDTSC and NX. No XSAVE, AVX, or unimplemented SIMD extensions.
         const auto feature = static_cast<unsigned>(c.arg(0));
         return feature == 8 || feature == 12;
+    }
+    // No Authenticode trust provider is registered. Never report success
+    // for an unchecked file or display a host trust dialog.
+    if (name == "WinVerifyTrust") return 0x800b0001u; // TRUST_E_PROVIDER_UNKNOWN
+    if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") {
+        // This guest currently has no network interface.
+        if (name == "IsNetworkAlive" && c.arg(0)) m.write<unsigned>(c.arg(0),0);
+        return fail(0);
     }
     if (name == "MulDiv") {
         const std::int64_t a=static_cast<int>(c.arg(0)), b=static_cast<int>(c.arg(1));

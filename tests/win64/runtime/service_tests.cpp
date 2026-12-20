@@ -99,6 +99,8 @@ int main() try {
     require(run(platform,"InterlockedPopEntrySList",{out})==scratch+16 &&
             run(platform,"InterlockedFlushSList",{out})==scratch &&
             !run(platform,"InterlockedPopEntrySList",{out}),"SList order");
+    require(run(platform,"WinVerifyTrust",{0,in,out})==0x800b0001u, "unknown provider must fail closed");
+    require(!run(platform,"IsNetworkAlive",{out}) && !memory.read<unsigned>(out),"isolated network");
     require(run(platform,"MulDiv",{18,96,96})==18 && run(platform,"MulDiv",{3,5,2})==8 &&
             run(platform,"MulDiv",{3,5,0xfffffffeu})==0xfffffff8u &&
             run(platform,"MulDiv",{0x7fffffffu,2,1})==UINT32_MAX && run(platform,"MulDiv",{1,2,0})==UINT32_MAX,
