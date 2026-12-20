@@ -48,12 +48,20 @@ struct Signature {
     bool operator==(const Signature&) const = default;
 };
 
+struct Clause {
+    enum { Catch = 0, Filter = 1, Finally = 2, Fault = 4 };
+    Word kind, start, end, handler, finish, value;
+    bool protects(std::size_t ip) const { return ip >= start && ip < end; }
+    bool handles(std::size_t ip) const { return ip >= handler && ip < finish; }
+};
+
 struct Method {
     Token token{}, owner{};
     std::string name, type;
     Signature signature;
     std::vector<Type> locals;
     std::vector<Byte> code;
+    std::vector<Clause> clauses;
     Word max_stack{}, flags{};
     std::string dll, symbol;
 };

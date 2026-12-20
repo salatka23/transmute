@@ -39,6 +39,42 @@ struct Value {
     }
 };
 
+// Validation errors and missing framework APIs must never be swallowed by a
+// guest catch clause. Only managed throws and specified runtime failures enter
+// the two-pass CLI exception search.
+struct Signal {
+    Value object;
+    std::string_view type, message;
+};
+[[noreturn]] void fault(std::string_view type, std::string_view message) {
+    throw Signal{{},type,message};
+}
+
+struct Raised {
+    Value object;
+    Token method;
+    Word offset;
+    Word target_frame{};
+    const Clause* target{};
+};
+
+std::string_view exception_base(std::string_view name) {
+    if (name == "System.Exception") return "System.Object";
+    if (name == "System.SystemException" || name == "System.ApplicationException") return "System.Exception";
+    if (name == "System.DivideByZeroException" || name == "System.OverflowException")
+        return "System.ArithmeticException";
+    if (name == "System.ArgumentNullException" || name == "System.ArgumentOutOfRangeException")
+        return "System.ArgumentException";
+    if (name == "System.ObjectDisposedException") return "System.InvalidOperationException";
+    constexpr std::string_view system[]{
+        "System.InvalidOperationException","System.ArgumentException","System.FormatException",
+        "System.ArithmeticException","System.ArrayTypeMismatchException","System.IndexOutOfRangeException",
+        "System.NullReferenceException","System.InvalidCastException","System.NotSupportedException",
+        "System.NotImplementedException","System.IO.IOException","System.TypeInitializationException"
+    };
+    return std::ranges::find(system,name) == std::end(system) ? "" : "System.SystemException";
+}
+
 Value initial(Type type) {
     switch (type.kind) {
     case String: case Object: case Class: case Vector: return Value::ref();
@@ -87,7 +123,7 @@ Value arithmetic(unsigned op, Value a, Value b) {
         else if (a.kind == Kind::Int && b.kind == Kind::Native) a = convert(a,NativeInt);
         else fail("incompatible numeric operands");
     }
-    if (op >= 0x5b && op <= 0x5e && !y) fail("integer divide by zero");
+    if (op >= 0x5b && op <= 0x5e && !y) fault("System.DivideByZeroException","integer divide by zero");
     switch (op) {
     case 0x58: return a.resized(a.bits + b.bits);
     case 0x59: return a.resized(a.bits - b.bits);
@@ -95,7 +131,7 @@ Value arithmetic(unsigned op, Value a, Value b) {
     case 0x5b: case 0x5d:
         if (y == -1 && x == (a.kind == Kind::Int ? INT32_MIN : INT64_MIN)) {
             if (op == 0x5d) return a.resized(0);
-            fail("integer division overflow");
+            fault("System.OverflowException","integer division overflow");
         }
         return a.resized(op == 0x5b ? x/y : x%y);
     case 0x5c: return a.resized(a.bits / b.bits);
@@ -188,7 +224,8 @@ std::string narrow(std::u16string_view text) {
 }
 
 struct Item {
-    enum Tag { Text, Sequence, Instance, Box } tag;
+    enum Tag { Text, Sequence, Instance, Box, Exception } tag;
+    std::string exception_type;
     Token type{};
     Type content{}; // actual element or boxed type, including type arguments
     std::u16string text;
@@ -217,7 +254,7 @@ std::vector<bool> boundaries(Bytes code) {
             in.pos += Va{count} * 4;
         } else if (op == 0x20 || op == 0x22 || (op >= 0x27 && op <= 0x29) ||
                    (op >= 0x38 && op <= 0x44) || (op >= 0x6f && op <= 0x75) ||
-                   (op >= 0x79 && op <= 0x81) || op == 0x8c || op == 0x8d || op == 0x8f ||
+                   (op == 0x79 || (op >= 0x7b && op <= 0x81)) || op == 0x8c || op == 0x8d || op == 0x8f ||
                    (op >= 0xa3 && op <= 0xa5) || op == 0xc2 || op == 0xc6 || op == 0xd0 || op == 0xdd)
             in.pos += 4;
         if (in.pos > code.size()) fail("truncated CIL operand");
@@ -253,9 +290,14 @@ class Machine {
     std::deque<ClosedType> classes_;
     std::map<std::pair<Token,std::vector<Type>>,Word> class_ids_;
     std::map<Token,std::vector<bool>> starts_;
-    struct Frame { std::vector<Value> args, locals; };
+    struct Frame {
+        std::vector<Value> args, locals;
+        const Method* method{};
+        std::size_t ip{};
+        std::function<bool(const Clause&,Value)> filter;
+    };
     std::map<Word,Frame> frames_;
-    Word next_frame_{};
+    Word next_frame_{}, filter_floor_{};
     Va frame_slots_{};
     static constexpr Va heap_limit = 64u << 20;
     Va used_{};
@@ -280,7 +322,7 @@ class Machine {
         return ref;
     }
     Value sequence(Va length, Type element) {
-        if (length > heap_limit/sizeof(Value)) fail("invalid array length");
+        if (length > heap_limit/sizeof(Value)) fault("System.OverflowException","invalid array length");
         charge(length*sizeof(Value));
         const auto ref = allocate(Item::Sequence);
         heap_.back().content = element;
@@ -288,7 +330,8 @@ class Machine {
         return ref;
     }
     Item& object(Value ref) {
-        if (ref.kind != Kind::Ref || !ref.bits || ref.bits > heap_.size()) fail("null or invalid object reference");
+        if (ref.kind != Kind::Ref || ref.bits > heap_.size()) fail("invalid object reference");
+        if (!ref.bits) fault("System.NullReferenceException","null or invalid object reference");
         return heap_[ref.bits-1];
     }
     Item& object(Value ref, Item::Tag tag) {
@@ -298,7 +341,7 @@ class Machine {
     }
     Value& element(Value ref, Value index) {
         auto& items = object(ref,Item::Sequence).elements;
-        if (static_cast<Va>(index.integer()) >= items.size()) fail("array index out of bounds");
+        if (static_cast<Va>(index.integer()) >= items.size()) fault("System.IndexOutOfRangeException","array index out of bounds");
         return items[index.bits];
     }
     // Managed references identify a live owner and a slot. Frame IDs never
@@ -408,6 +451,12 @@ class Machine {
                    metadata_.assignable(item.content.token,element.token);
         }
         if (expected.kind == Class) {
+            if (item.tag == Item::Exception) {
+                const auto type = metadata_.type_name(expected.token);
+                for (std::string_view name = item.exception_type; !name.empty(); name = exception_base(name))
+                    if (name == type) return true;
+                return false;
+            }
             if (item.tag == Item::Sequence) return metadata_.type_name(expected.token) == "System.Array";
             return item.tag == Item::Instance &&
                    metadata_.assignable(classes_.at(item.type-1).definition,expected.token);
@@ -417,7 +466,7 @@ class Machine {
     void store_reference(Value array, Value index, Value ref) {
         auto& target = element(array,index);
         const auto element_type = object(array).content;
-        if (!reference_type(element_type) || !matches(ref,element_type)) fail("array type mismatch");
+        if (!reference_type(element_type) || !matches(ref,element_type)) fault("System.ArrayTypeMismatchException","array type mismatch");
         target = ref;
     }
     static bool integer_type(Byte kind) {
@@ -582,6 +631,14 @@ class Machine {
         const auto& type = m.type;
         const auto& name = m.name;
         const auto kind = primitive(type);
+        if (!exception_base(type).empty() && m.signature.instance && !args.empty()) {
+            auto& error = object(args[0],Item::Exception);
+            if (name == ".ctor" && args.size() <= 2) {
+                if (args.size() == 2 && args[1].bits) error.text = object(args[1],Item::Text).text;
+                return {};
+            }
+            if (name == "get_Message" && args.size() == 1) return text(error.text);
+        }
         if (type == "System.Runtime.CompilerServices.RuntimeHelpers" && name == "InitializeArray" && args.size() == 2) {
             initialize_array(args[0],args[1]);
             return {};
@@ -599,7 +656,7 @@ class Machine {
         if (integer_type(kind) && !m.signature.instance) {
             if (name == "Parse" && args.size() == 1) {
                 const auto parsed = parse_integer(kind,args[0]);
-                if (!parsed) fail("integer format or overflow");
+                if (!parsed) fault("System.FormatException","integer format or overflow");
                 return *parsed;
             }
             if (name == "TryParse" && args.size() == 2 && m.signature.args[1].kind == ByRef &&
@@ -625,7 +682,7 @@ class Machine {
             if (name == "get_Length" && args.size() == 1) return Value::i4(object(args[0],Item::Text).text.size());
             if (name == "get_Chars" && args.size() == 2) {
                 const auto& s = object(args[0],Item::Text).text;
-                if (args[1].bits >= s.size()) fail("string index out of bounds");
+                if (args[1].bits >= s.size()) fault("System.IndexOutOfRangeException","string index out of bounds");
                 return Value::i4(s[args[1].bits]);
             }
             if ((name == "op_Equality" || name == "op_Inequality" || name == "Equals") && args.size() == 2) {
@@ -685,9 +742,15 @@ class Machine {
                 initialize(class_id(m.owner,context.owner),false,depth);
             if (!m.dll.empty()) return native(m,incoming);
             if ((m.token >> 24) == 10) return external(m,incoming,constraint);
-            if (!starts_.contains(m.token)) starts_.emplace(m.token,boundaries(m.code));
-            const auto& starts = starts_.at(m.token);
-            Reader in{m.code};
+            if (!starts_.contains(m.token)) {
+                const auto starts = boundaries(m.code);
+                auto valid = [&](Word pos) { return pos == starts.size() || (pos < starts.size() && starts[pos]); };
+                for (const auto& c : m.clauses) {
+                    if (!valid(c.start) || !valid(c.end) || !valid(c.handler) || !valid(c.finish) ||
+                        (c.kind == Clause::Filter && !valid(c.value))) fail("invalid exception range boundary");
+                }
+                starts_.emplace(m.token,std::move(starts));
+            }
             const auto frame_id = ++next_frame_;
             const auto slots = incoming.size() + m.locals.size() + m.max_stack;
             if (!frame_id || frame_slots_+slots > (1u << 20)) fail("managed frame limit");
@@ -703,30 +766,135 @@ class Machine {
                     machine.frame_slots_ -= slots;
                 }
             } scope{*this,frame_id,slots};
-            auto& args = current.args;
-            auto& locals = current.locals;
-            std::vector<Value> stack;
-            for (const auto& t : m.locals) locals.push_back(initial(context.bind(t)));
-            auto pop = [&]() {
-                if (stack.empty()) fail("evaluation stack underflow");
-                const auto top = stack.back();
-                stack.pop_back();
-                return top;
+            current.method = &m;
+            for (const auto& t : m.locals) current.locals.push_back(initial(context.bind(t)));
+            current.filter = [&](const Clause& clause, Value object) {
+                std::size_t offset = clause.value;
+                return evaluate(m,current,frame_id,depth,context,offset,&clause,object).bits != 0;
             };
-            auto push = [&](Value value) {
-                if (stack.size() >= m.max_stack) fail("evaluation stack overflow");
-                stack.push_back(value);
-            };
-            auto branch = [&](std::int64_t relative) {
-                const auto target = static_cast<std::int64_t>(in.pos)+relative;
-                if (target < 0 || static_cast<Va>(target) >= starts.size() || !starts[target])
-                    fail("invalid branch target");
-                in.pos = static_cast<std::size_t>(target);
-            };
+            return evaluate(m,current,frame_id,depth,context,ip,nullptr,{});
+        } catch (const Error& e) {
+            throw std::runtime_error("managed method 0x" + hex(m.token) + " IL_" + hex(ip,4) + ": " + e.what());
+        }
+    }
 
-            Byte constrained{};
-            while (in.pos < in.bytes.size()) {
-                ip = in.pos;
+    Value exception(std::string_view type, std::string_view message) {
+        const auto ref = allocate(Item::Exception);
+        auto& item = object(ref);
+        item.exception_type = type;
+        item.text = widen(message);
+        return ref;
+    }
+    Raised search(Value object, Token method, Word offset) {
+        // ECMA-335 I.12.4.2. Search across the still-live callers before
+        // running a single cleanup. A filter sees its original locals and
+        // a separate evaluation stack. A throw escaping it means no match.
+        Raised event{object,method,offset};
+        for (auto it = frames_.rbegin(); it != frames_.rend() && it->first > filter_floor_; ++it) {
+            auto& frame = it->second;
+            for (const auto& c : frame.method->clauses) {
+                if (!c.protects(frame.ip)) continue;
+                if (c.kind == Clause::Catch) {
+                    if (!matches(object,resolve_type(c.value,{}))) continue;
+                } else if (c.kind == Clause::Filter) {
+                    const auto previous = filter_floor_;
+                    filter_floor_ = next_frame_;
+                    bool match{};
+                    try {
+                        match = frame.filter(c,object);
+                    } catch (const Signal&) {
+                    } catch (const Raised&) {
+                    }
+                    filter_floor_ = previous;
+                    if (!match) continue;
+                } else continue;
+                event.target_frame = it->first;
+                event.target = &c;
+                return event;
+            }
+        }
+        return event;
+    }
+
+    Value evaluate(const Method& m, Frame& current, Word frame_id, unsigned depth, const Context& context,
+                   std::size_t& ip, const Clause* filter, Value exception_object) {
+        const auto& starts = starts_.at(m.token);
+        Reader in{m.code,ip};
+        auto& args = current.args;
+        auto& locals = current.locals;
+        std::vector<Value> stack;
+        auto pop = [&]() {
+            if (stack.empty()) fail("evaluation stack underflow");
+            const auto top = stack.back();
+            stack.pop_back();
+            return top;
+        };
+        auto push = [&](Value value) {
+            if (stack.size() >= m.max_stack) fail("evaluation stack overflow");
+            stack.push_back(value);
+        };
+        auto branch = [&](std::int64_t relative) {
+            const auto target = static_cast<std::int64_t>(in.pos)+relative;
+            if (target < 0 || static_cast<Va>(target) >= starts.size() || !starts[target])
+                fail("invalid branch target");
+            in.pos = static_cast<std::size_t>(target);
+        };
+
+        // A transfer can suspend for several nested cleanup clauses.
+        // A leave within cleanup nests another transfer. A new exception
+        // leaving that cleanup replaces the old transfer.
+        struct Transfer {
+            Word destination{};
+            std::optional<Raised> exception;
+            std::vector<const Clause*> cleanup;
+            std::size_t next{};
+        };
+        std::vector<Transfer> pending;
+        std::map<const Clause*,Value> caught;
+        bool advance = false;
+        auto transfer = [&](Word destination, std::optional<Raised> event) {
+            while (!pending.empty()) {
+                const auto& prior = pending.back();
+                if (prior.next && prior.cleanup[prior.next-1]->handles(destination)) break;
+                pending.pop_back();
+            }
+            std::erase_if(caught,[&](const auto& entry) { return !entry.first->handles(destination); });
+            Transfer work{destination,event,{},0};
+            for (const auto& c : m.clauses) {
+                if (c.protects(ip) && !c.protects(destination) &&
+                    (c.kind == Clause::Finally || (event && c.kind == Clause::Fault)))
+                    work.cleanup.push_back(&c);
+            }
+            pending.push_back(std::move(work));
+            advance = true;
+        };
+        auto propagate = [&](const Raised& event) {
+            transfer(event.target_frame == frame_id ? event.target->handler : UINT32_MAX,event);
+        };
+        if (filter) push(exception_object);
+        Byte constrained{};
+        while (advance || in.pos < in.bytes.size()) {
+            if (advance) {
+                advance = false;
+                constrained = 0;
+                stack.clear();
+                auto& work = pending.back();
+                if (work.next < work.cleanup.size()) {
+                    in.pos = work.cleanup[work.next++]->handler;
+                } else {
+                    if (work.destination == UINT32_MAX) throw *work.exception;
+                    in.pos = work.destination;
+                    if (work.exception) {
+                        caught[work.exception->target] = work.exception->object;
+                        push(work.exception->object);
+                    }
+                    pending.pop_back();
+                }
+            }
+            ip = in.pos;
+            if (!filter) current.ip = ip;
+            if (filter && ip >= filter->handler) fail("filter falls through without endfilter");
+            try {
                 if (result_.instructions >= budget_) fail("managed instruction limit reached");
                 ++result_.instructions;
                 if (!(result_.instructions & 1023)) progress();
@@ -830,9 +998,11 @@ class Machine {
                     stack.resize(stack.size()-n);
                     Value self;
                     if (create) {
-                        if ((target.owner >> 24) != 2) fail("unsupported external constructor " + target.type);
-                        if (metadata_.cell(2,target.owner & 0xffffff,0) & 0x80) fail("cannot instantiate abstract class");
-                        self = allocate(Item::Instance,class_id(target.owner,next.owner));
+                        if ((target.owner >> 24) == 2) {
+                            if (metadata_.cell(2,target.owner & 0xffffff,0) & 0x80) fail("cannot instantiate abstract class");
+                            self = allocate(Item::Instance,class_id(target.owner,next.owner));
+                        } else if (!exception_base(target.type).empty()) self = exception(target.type,{});
+                        else fail("unsupported external constructor " + target.type);
                         actual.insert(actual.begin(),self);
                     } else if (op == 0x6f) {
                         if (constrained) {
@@ -844,7 +1014,8 @@ class Machine {
                         } else object(actual.front());
                     }
                     const Method* resolved = &target;
-                    if (op == 0x6f && (target.token >> 24) == 6) {
+                    if (op == 0x6f && ((target.token >> 24) == 6 ||
+                        (actual.front().kind == Kind::Ref && object(actual.front()).tag == Item::Instance))) {
                         const auto id = object(actual.front(),Item::Instance).type;
                         const auto& receiver = classes_.at(id-1);
                         if (!metadata_.assignable(receiver.definition,target.owner) ||
@@ -863,6 +1034,7 @@ class Machine {
                 }
                 case 0x2a: {
                     const auto value = m.signature.result.kind == Void ? Value{} : pop();
+                    if (filter || !pending.empty()) fail("ret inside filter or cleanup");
                     if (!stack.empty()) fail("nonempty stack on return");
                     if (value.address() != (m.signature.result.kind == ByRef)) fail("invalid byref return type");
                     if ((value.kind == Kind::Local || value.kind == Kind::Argument) && value.bits >> 32 == frame_id)
@@ -897,7 +1069,7 @@ class Machine {
                     const auto value = pop();
                     if (!value.bits || matches(value,type)) push(value);
                     else if (op == 0x75) push(Value::ref());
-                    else fail("invalid managed cast");
+                    else fault("System.InvalidCastException","invalid managed cast");
                     break;
                 }
                 case 0x76: push(Value::fp(static_cast<double>(pop().bits))); break;
@@ -910,6 +1082,42 @@ class Machine {
                         if (value.address()) fail("storing a managed address");
                         dereference(pop()) = value;
                     }
+                    break;
+                }
+                case 0x7a: {
+                    const auto value = pop();
+                    if (value.kind != Kind::Ref) fail("throw requires an object");
+                    if (!value.bits) fault("System.NullReferenceException","throw null");
+                    if (object(value).tag != Item::Exception) fail("throw requires a managed exception");
+                    throw Signal{value,{},{}};
+                }
+                case 0xfe1a: {
+                    const Clause* active{};
+                    for (const auto& [clause,value] : caught)
+                        if (clause->handles(ip) && (!active || active->handler < clause->handler)) active = clause;
+                    if (!active) fail("rethrow outside catch");
+                    throw Signal{caught.at(active),{},{}};
+                }
+                case 0xfe11: {
+                    if (!filter || in.pos != filter->handler) fail("endfilter outside filter");
+                    const auto accepted = pop();
+                    if (accepted.kind != Kind::Int || accepted.bits > 1 || !stack.empty())
+                        fail("invalid filter result");
+                    return accepted;
+                }
+                case 0xdc: {
+                    if (pending.empty() || !pending.back().next || !stack.empty() ||
+                        !pending.back().cleanup[pending.back().next-1]->handles(ip))
+                        fail("endfinally outside cleanup");
+                    advance = true;
+                    break;
+                }
+                case 0xdd: case 0xde: {
+                    if (filter) fail("leave inside filter");
+                    const auto delta = op == 0xde ? static_cast<std::int8_t>(in.byte()) :
+                                                   std::bit_cast<std::int32_t>(in.number(4));
+                    branch(delta);
+                    transfer(static_cast<Word>(in.pos),{});
                     break;
                 }
                 case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80: {
@@ -944,7 +1152,7 @@ class Machine {
                     const auto value = op == 0xa4 ? pop() : Value{};
                     const auto index = pop(), array = pop();
                     auto& target = element(array,index);
-                    if (object(array).content != type) fail("array type mismatch");
+                    if (object(array).content != type) fault("System.ArrayTypeMismatchException","array type mismatch");
                     if (op == 0x8f) push(Value::address(Kind::Element,array.bits,static_cast<Word>(index.bits)));
                     else if (op == 0xa3) push(target);
                     else {
@@ -958,12 +1166,12 @@ class Machine {
                     const auto type = resolve_type(in.number(4),context);
                     const auto ref = pop();
                     if (op == 0xa5 && reference_type(type)) {
-                        if (!matches(ref,type)) fail("invalid managed cast");
+                        if (!matches(ref,type)) fault("System.InvalidCastException","invalid managed cast");
                         push(ref);
                         break;
                     }
                     auto& boxed = object(ref,Item::Box);
-                    if (boxed.content != type) fail("invalid unbox type");
+                    if (boxed.content != type) fault("System.InvalidCastException","invalid unbox type");
                     push(op == 0x79 ? Value::address(Kind::Box,ref.bits,0) : boxed.elements.at(0));
                     break;
                 }
@@ -991,11 +1199,16 @@ class Machine {
                 }
                 default: fail("unsupported CIL opcode 0x" + hex(op,2));
                 }
+            } catch (const Signal& signal) {
+                if (filter) throw;
+                const auto ref = signal.object.bits ? signal.object : exception(signal.type,signal.message);
+                propagate(search(ref,m.token,static_cast<Word>(ip)));
+            } catch (const Raised& event) {
+                if (filter) throw;
+                propagate(event);
             }
-            fail("method falls through without ret");
-        } catch (const Error& e) {
-            throw std::runtime_error("managed method 0x" + hex(m.token) + " IL_" + hex(ip,4) + ": " + e.what());
         }
+        fail("method falls through without ret");
     }
 
 public:
@@ -1015,7 +1228,14 @@ public:
                 object(ref).elements[i] = text(widen(arguments[i]));
             args.push_back(ref);
         }
-        const auto returned = call(entry,std::move(args),0);
+        Value returned;
+        try {
+            returned = call(entry,std::move(args),0);
+        } catch (const Raised& event) {
+            const auto& item = object(event.object,Item::Exception);
+            throw std::runtime_error("managed method 0x" + hex(event.method) + " IL_" + hex(event.offset,4) +
+                                     ": unhandled " + item.exception_type + ": " + narrow(item.text));
+        }
         if (sig.result.kind != Void && returned.kind != Kind::Int) fail("invalid Main result");
         result_.exit_code = static_cast<Word>(returned.bits);
         progress();

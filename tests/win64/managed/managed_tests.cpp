@@ -120,6 +120,51 @@ int main(int argc, char** argv) try {
     f.memory.write(il,bad_store);
     f.rejects("array type mismatch","1");
     f.memory.write(il,original);
+    // Synthetic tiny protected body: throw null and write from cleanup.
+    // Test both ECMA-335 II.25.4.6 clause layouts. No handler catches the
+    // exception, so a successful unwind must still report the original PC.
+    using Body = std::array<Byte,64>;
+    const auto saved_body = f.memory.read<Body>(body);
+    for (bool fat : {false,true}) {
+        Body bytes{0x0b,0x30,1,0,13,0,0,0,0,0,0,0,
+                   0x14,0x7a,0x72,1,0,0,0x70,0x28,1,0,0,0x0a,0xdc};
+        bytes[28] = fat ? 0x41 : 1;
+        bytes[29] = fat ? 28 : 16;
+        bytes[32] = fat ? 4 : 2; // fault / finally
+        bytes[fat ? 40 : 36] = 2;
+        bytes[fat ? 44 : 37] = 2;
+        bytes[fat ? 48 : 39] = 11;
+        f.memory.write(body,bytes);
+        f.rejects("IL_0001: unhandled System.NullReferenceException");
+        check(f.output == "Transmute λ ","cleanup skipped while propagating an uncaught exception");
+        f.corrupt(body+29,Byte{15},"invalid exception section");
+        f.corrupt(body+(fat ? 48 : 39),Byte{12},"invalid exception range");
+        f.corrupt(body+(fat ? 44 : 37),Byte{3},"invalid exception range");
+    }
+    // ECMA-335 III.3.34. An exception raised by the filter is ignored,
+    // preserving the original exception. Replacing the divide with an add
+    // returns 1 (execute handler), proving that the filter was evaluated.
+    Body filter{0x0b,0x30,2,0,13,0,0,0,0,0,0,0,
+                0x14,0x7a, 0x26,0x17,0x16,0x5b,0xfe,0x11, 0x26,0xde,0, 0x17,0x2a};
+    filter[28] = 1;
+    filter[29] = 16;
+    filter[32] = 1;
+    filter[36] = 2;
+    filter[37] = 8;
+    filter[39] = 3;
+    filter[40] = 2;
+    f.memory.write(body,filter);
+    f.rejects("IL_0001: unhandled System.NullReferenceException");
+    f.memory.write(il+5,Byte{0x58});
+    check(f.run("").exit_code == 1,"accepted exception filter did not resume handler");
+    f.corrupt(body+40,Byte{8},"invalid filter range");
+    f.corrupt(body+40,Byte{7},"invalid exception range boundary");
+    f.corrupt(il+5,Byte{0x2a},"ret inside filter");
+    f.corrupt(il+4,Byte{0xde},"leave inside filter");
+    f.corrupt(il+8,Byte{0xdc},"endfinally outside cleanup");
+    f.corrupt(il+11,std::uint16_t{0x1afe},"rethrow outside catch");
+    f.corrupt(il+11,std::uint16_t{0x11fe},"endfilter outside filter");
+    f.memory.write(body,saved_body);
     f.rejects("instruction limit","100",32);
     f.rejects("instruction limit","100",1030);
     check(!f.progress.empty() && f.progress.back() == 1024,"managed loop cancellation checkpoint");
@@ -150,7 +195,7 @@ int main(int argc, char** argv) try {
         allocations += result.allocations;
     }
     check(f.native_calls == 14,"native callback count");
-    std::printf("managed cases=14 rejected=28 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+    std::printf("managed cases=14 rejected=44 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
                 instructions,methods,f.native_calls,allocations,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;

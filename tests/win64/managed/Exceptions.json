@@ -1,0 +1,8 @@
+[
+  {"args": ["-5"], "exit": 109, "stdout": "bad\n-1:1234578\n"},
+  {"args": ["-1"], "exit": 109, "stdout": "bad\n-1:1234578\n"},
+  {"args": ["0"], "exit": 69, "stdout": "bad\n-1:123578\n"},
+  {"args": ["1"], "exit": 120, "stdout": "120:13568\n"},
+  {"args": ["3"], "exit": 40, "stdout": "40:13568\n"},
+  {"args": ["121"], "exit": 0, "stdout": "0:13568\n"}
+]

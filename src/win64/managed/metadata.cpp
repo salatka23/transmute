@@ -391,8 +391,9 @@ bool Metadata::assignable(Token actual, Token expected) const {
 }
 
 Token Metadata::virtual_target(const Method& target, Token actual) const {
-    if (!(target.flags & 0x40)) return target.token;
-    const bool interface = cell(2,target.owner & 0xffffff,0) & 0x20;
+    const bool external = (target.token >> 24) == 10;
+    if (!external && !(target.flags & 0x40)) return target.token;
+    const bool interface = external || (cell(2,target.owner & 0xffffff,0) & 0x20);
     for (unsigned depth = 0; (actual >> 24) == 2 && depth < 128; ++depth, actual = base(actual)) {
         if (actual == target.owner) return target.token;
         // An explicit MethodImpl can have a different name from the slot.
@@ -504,6 +505,7 @@ const Method& Metadata::method(Token token) {
 void Metadata::body(Method& m, Word rva) const {
     const auto first = load(rva,1).front();
     Word header{}, size{};
+    bool sections{};
     if ((first & 3) == 2) {
         m.max_stack = 8;
         header = 1;
@@ -514,7 +516,7 @@ void Metadata::body(Method& m, Word rva) const {
         const auto flags = in.number(2);
         header = (flags >> 12)*4;
         if ((rva & 3) || header < 12) fail("invalid fat method header");
-        if (flags & 8) fail("CIL exception sections unsupported");
+        sections = flags & 8;
         m.max_stack = in.number(2);
         size = in.number(4);
         const auto local = in.number(4);
@@ -530,6 +532,48 @@ void Metadata::body(Method& m, Word rva) const {
     } else fail("invalid method header");
     if (!size || size > max_body || header > size_-rva) fail("invalid method body size");
     m.code = load(rva+header,size);
+    // ECMA-335 II.25.4.5-6. MoreSects uses absolute four-byte alignment.
+    // The small record has 16-bit offsets and byte lengths. The fat form
+    // uses 32-bit cells throughout. DataSize includes the four-byte header.
+    auto next = (rva+header+size+3) & ~3u;
+    while (sections) {
+        const auto head = load(next,4);
+        const bool fat = head[0] & 0x40;
+        sections = head[0] & 0x80;
+        const Word width = fat ? 24 : 12;
+        Reader h{head,1};
+        const auto length = h.number(fat ? 3 : 1);
+        if ((head[0]&63) != 1 || length < 4+width || (length-4)%width ||
+            m.clauses.size()+(length-4)/width > 4096) fail("invalid exception section");
+        const auto records = load(next,length);
+        Reader in{records,4};
+        while (in.pos < length) {
+            Clause c{};
+            c.kind = in.number(fat ? 4 : 2);
+            c.start = in.number(fat ? 4 : 2);
+            const auto tries = in.number(fat ? 4 : 1);
+            c.handler = in.number(fat ? 4 : 2);
+            const auto handles = in.number(fat ? 4 : 1);
+            c.value = in.number(4);
+            if (!tries || c.start > size || tries > size-c.start ||
+                !handles || c.handler > size || handles > size-c.handler) fail("invalid exception range");
+            c.end = c.start+tries;
+            c.finish = c.handler+handles;
+            if (c.start < c.finish && c.handler < c.end) fail("overlapping try and handler");
+            if (c.kind == Clause::Catch) {
+                type_name(c.value);
+            } else if (c.kind == Clause::Filter) {
+                if (c.value >= c.handler) fail("invalid filter range");
+            } else if (c.kind != Clause::Finally && c.kind != Clause::Fault) fail("invalid exception clause");
+            m.clauses.push_back(c);
+        }
+        next += length;
+    }
+    // Preserve lexical order among sibling catches. Nested try locations
+    // search and unwind from the inside out.
+    std::stable_sort(m.clauses.begin(),m.clauses.end(),[](const Clause& a, const Clause& b) {
+        return a.end-a.start < b.end-b.start;
+    });
 }
 
 } // namespace transmute::win64::managed::detail
