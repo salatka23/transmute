@@ -395,6 +395,8 @@ private:
         const auto m = modrm(16);
         const auto second = bytes_[offset];
         constexpr std::array math{Add,Multiply,Compare,ComparePop,Subtract,ReverseSubtract,Divide,ReverseDivide};
+        // Intel SDM Vol. 3 §23.18.9 defines the legacy register aliases.
+        // Keep the original FOP even when an alias shares a primitive.
         if (!(opcode & 1) && m.rm.kind == Kind::Mem) {
             const unsigned width = opcode == 0xdc ? 64 : opcode == 0xde ? 16 : 32;
             x87_op(math[m.group],m.rm,width);
@@ -430,18 +432,21 @@ private:
                 break;
             default: fail("unsupported x87 memory operation");
             }
-        } else if (opcode == 0xd8) x87_op(math[m.group]);
+        } else if (opcode == 0xd8 || opcode == 0xdc) x87_op(math[m.group]);
         else if (opcode == 0xde && second == 0xd9) x87_op(ComparePopTwice);
-        else if ((opcode == 0xdc || opcode == 0xde) && m.group != 2 && m.group != 3)
-            x87_op(math[m.group]);
+        else if (opcode == 0xde && m.group != 3) x87_op(m.group == 2 ? ComparePop : math[m.group]);
         else if (opcode == 0xda && second == 0xe9) x87_op(CompareQuietPopTwice);
         else if ((opcode == 0xda || opcode == 0xdb) && m.group < 4) x87_op(ConditionalMove);
         else if (opcode == 0xdb && m.group == 5) x87_op(CompareQuietFlags);
         else if (opcode == 0xdb && m.group == 6) x87_op(CompareFlags);
         else if (opcode == 0xdf && m.group == 0) x87_op(FreePop);
+        else if ((opcode == 0xdd || opcode == 0xdf) && m.group == 1) x87_op(Exchange);
+        else if (opcode == 0xdf && (m.group == 2 || m.group == 3)) x87_op(PopReg);
         else if (opcode == 0xdf && m.group == 5) x87_op(CompareQuietFlagsPop);
         else if (opcode == 0xdf && m.group == 6) x87_op(CompareFlagsPop);
         else if (opcode == 0xdf && second == 0xe0) x87_op(StatusAx);
+        else if (opcode == 0xdb && (second == 0xe0 || second == 0xe1 || second == 0xe4))
+            return set(Op::Nop); // FENI, FDISI, FSETPM leave all FPU state alone.
         else if (opcode == 0xdb && second == 0xe2) x87_op(Clear);
         else if (opcode == 0xdb && second == 0xe3) x87_op(Init);
         else if (opcode == 0xdd && m.group == 0) x87_op(Free);
@@ -453,6 +458,7 @@ private:
             if (second < 0xc8) x87_op(LoadReg);
             else if (second < 0xd0) x87_op(Exchange);
             else if (second == 0xd0) x87_op(Noop);
+            else if (m.group == 3) x87_op(PopReg); // D9 D8+i suppresses #IS
             else if (second == 0xe0) x87_op(ChangeSign);
             else if (second == 0xe1) x87_op(Abs);
             else if (second == 0xe4) x87_op(TestZero);

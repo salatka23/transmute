@@ -112,8 +112,8 @@ void cpuid(Pair& p) {
     cpu.gpr[Rax] = 1;
     p.compare(cpu);
     check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x3cd83201 &&
-          cpu.gpr[Rdx] == 0x07808110 && cpu.rflags == 0x8d7,
-          "CPUID leaf 1 must expose XSAVE, OSXSAVE, AVX, FMA, F16C and MOVBE");
+          cpu.gpr[Rdx] == 0x07808111 && cpu.rflags == 0x8d7,
+          "CPUID leaf 1 must expose x87, XSAVE, OSXSAVE, AVX, FMA, F16C and MOVBE");
     for (unsigned subleaf : {0,1,2,3}) {
         cpu.gpr[Rax] = 7;
         cpu.gpr[Rcx] = 0xff00'0000'0000'0000 | subleaf;

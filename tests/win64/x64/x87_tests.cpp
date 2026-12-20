@@ -1,4 +1,5 @@
 #include "win64/engine.hpp"
+#include "win64/jit/block.hpp"
 #include "win64/x64/x64.hpp"
 
 #include <array>
@@ -999,6 +1000,101 @@ void circular_faults(Pair& p) {
     }
 }
 
+void legacy_registers(Pair& p) {
+    // Intel SDM Vol. 3 §23.18.9. The obsolete 8087 and 287 controls act
+    // as integer NOPs, including while an x87 exception is pending.
+    constexpr Binary80 one{0x8000000000000000,0x3fff}, two{0x8000000000000000,0x4000};
+    for (std::uint8_t op : {0xe0,0xe1,0xe4}) {
+        Cpu c;
+        c.x87.control &= ~1;
+        c.x87.status = 0x8281;
+        c.x87.ip = 0x1234;
+        c.x87.tags = 0xfffc;
+        c.x87.regs[0] = one;
+        const auto before = c.x87;
+        p.run(c,{0xdb,op});
+        check(c.x87 == before && c.rip == code+2,"obsolete FPU control waited or changed state");
+    }
+
+    enum Kind { Compare, ComparePop, Exchange, Pop };
+    struct Form { std::uint8_t op, field; Kind action; };
+    for (const Form test : {Form{0xdc,0xd0,Compare},Form{0xdc,0xd8,ComparePop},Form{0xde,0xd0,ComparePop},
+                            Form{0xdd,0xc8,Exchange},Form{0xdf,0xc8,Exchange},
+                            Form{0xdf,0xd0,Pop},Form{0xdf,0xd8,Pop},Form{0xd9,0xd8,Pop}}) {
+        for (unsigned top = 0; top < 8; ++top) for (unsigned i = 0; i < 8; ++i) {
+            Cpu c;
+            c.x87.tags = 0;
+            c.x87.status = (top << 11) | 0x200;
+            for (auto& value : c.x87.regs) value = two;
+            c.x87.regs[top] = one;
+            const auto mod = std::uint8_t(test.field+i);
+            p.run(c,{test.op,mod});
+            const bool pop = test.action == Pop || test.action == ComparePop;
+            const unsigned flags = test.action == Compare || test.action == ComparePop ? (i ? 0x100 : 0x4000) : 0;
+            check(c.x87.status == ((((top+pop)&7) << 11) | flags) && c.x87.tags == (pop ? 3 << (2*top) : 0) &&
+                  c.x87.opcode == (((test.op & 7) << 8) | mod),"legacy x87 alias status, tag or FOP");
+            for (unsigned j = 0; j < 8; ++j) {
+                const bool dest = j == ((top+i)&7);
+                const bool is_one = test.action == Exchange ? dest : (j == top || (test.action == Pop && dest));
+                check(c.x87.regs[j] == (is_one ? one : two),"legacy x87 register operand");
+            }
+        }
+        // Regular aliases signal #IS before any unmasked pop or write.
+        // D9 D8+i is the documented non-signaling FSTP encoding.
+        for (const bool masked : {false,true}) {
+            Cpu c;
+            if (!masked) c.x87.control &= ~1;
+            c.x87.tags = 3;
+            c.x87.regs[1] = two;
+            p.run(c,{test.op,std::uint8_t(test.field+1)});
+            if (test.op == 0xd9) {
+                check(c.x87.status == 0x800 && (c.x87.tags & 3) == 3,"non-signaling FSTP raised #IS");
+            } else if (masked) {
+                check((c.x87.status & 0x80c1) == 0x41,"legacy x87 masked underflow");
+            } else {
+                check(c.x87.status == 0x80c1 && c.x87.tags == 3 && c.x87.regs[1] == two,
+                      "legacy x87 unmasked underflow committed data");
+            }
+        }
+    }
+}
+
+void x87_inventory(Pair& p) {
+    // One bit per memory ModR/M.reg. The register cases follow the
+    // instruction tables plus documented aliases, independent of decode().
+    constexpr unsigned memory_forms[]{0xff,0xfd,0xff,0xaf,0xff,0xdf,0xff,0xff};
+    const auto reg_form = [](unsigned op, unsigned mod) {
+        switch (op) {
+        case 0xd8: case 0xdc: return true;
+        case 0xd9: return mod <= 0xd0 || (mod >= 0xd8 && mod <= 0xe1) || mod == 0xe4 ||
+                          mod == 0xe5 || (mod >= 0xe8 && mod <= 0xee) || mod >= 0xf0;
+        case 0xda: return mod < 0xe0 || mod == 0xe9;
+        case 0xdb: return mod <= 0xe4 || (mod >= 0xe8 && mod <= 0xf7);
+        case 0xdd: return mod <= 0xef;
+        case 0xde: return mod <= 0xd7 || mod == 0xd9 || mod >= 0xe0;
+        default: return mod <= 0xe0 || (mod >= 0xe8 && mod <= 0xf7);
+        }
+    };
+    unsigned recognized{};
+    for (unsigned op = 0xd8; op <= 0xdf; ++op) for (unsigned mod = 0; mod < 256; ++mod) {
+        const bool memory = mod < 0xc0;
+        const bool legal = memory ? memory_forms[op-0xd8] & (1u << ((mod>>3)&7)) : reg_form(op,mod);
+        const std::array<std::uint8_t,7> bytes{std::uint8_t(op),std::uint8_t(mod)};
+        p.reference.write(code,bytes);
+        bool supported = false;
+        try {
+            const auto d = decode(p.reference,code);
+            const bool sib = memory && (mod & 7) == 4;
+            const auto disp = (mod & 0xc7) == 5 || (mod >> 6) == 2 ? 4 : (mod >> 6) == 1 ? 1 : 0;
+            const auto size = 2 + sib + disp;
+            supported = (d.op == Op::X87 || d.op == Op::Nop) && d.next == code+size && jit::supported(d);
+        } catch (const std::runtime_error&) {}
+        check(supported == legal,"x87 register or memory inventory mismatch");
+        recognized += supported;
+    }
+    std::printf("x87 ModR/M inventory legal=%u reserved=%u\n",recognized,2048-recognized);
+}
+
 void remainders(Pair& p) {
     // At 10.5 / 3 the quotient is exactly 3.5. FPREM truncates to 3,
     // FPREM1 chooses even 4, independently of the x87 RC/PC settings.
@@ -1571,6 +1667,8 @@ int main(int argc, char** argv) try {
     logarithm_faults(pair);
     circular(pair);
     circular_faults(pair);
+    legacy_registers(pair);
+    x87_inventory(pair);
     remainders(pair);
     scale_and_extract(pair);
     scale_special(pair);

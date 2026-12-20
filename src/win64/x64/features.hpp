@@ -5,7 +5,7 @@
 
 namespace transmute::win64 {
 
-// Synthetic, host-independent user-mode profile. The baseline has MMX,
+// Synthetic, host-independent user-mode profile. The baseline has x87, MMX,
 // SSE through SSE4.2, AVX/AVX2, F16C and standard XSAVE state components 0..2.
 // FMA3, MOVBE, BMI1/2, ADX, RDTSCP and RDPID are enabled. MONITOR stays disabled.
 // Each row gives EAX, EBX, ECX, EDX. Indexed leaves also check ECX on input.
@@ -24,7 +24,7 @@ inline constexpr std::array feature_leaves{
         (1u << 0) | (1u << 9) | (1u << 19) | (1u << 20) | // SSE3, SSSE3, SSE4.1, SSE4.2
         (1u << 12) | (1u << 13) | (1u << 22) | (1u << 23) | // FMA, CMPXCHG16B, MOVBE, POPCNT
         (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29), // XSAVE, OSXSAVE, AVX, F16C
-        (1u << 4) | (1u << 8) | (1u << 15) | // TSC, CMPXCHG8B, CMOV
+        1u | (1u << 4) | (1u << 8) | (1u << 15) | // x87, TSC, CMPXCHG8B, CMOV
         (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26)}}, // MMX, FXSR, SSE, SSE2
     // CPUID advertises UMIP support. This guest keeps CR4.UMIP enabled.
     FeatureLeaf{7, {0, (1u << 3) | (1u << 5) | (1u << 8) | (1u << 19), // BMI1, AVX2, BMI2, ADX

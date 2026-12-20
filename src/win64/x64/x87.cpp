@@ -457,7 +457,9 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
     } else {
         const bool empty = tag(f,i) == 3;
         const Binary80 value = empty ? indefinite : f.regs[i];
-        if (empty && signal(f,invalid | stack_fault)) return;
+        // D9 D8+i has the FSTP register effect without stack underflow.
+        const bool quiet_pop = op == PopReg && (controls & 0x7f8) == 0x1d8;
+        if (empty && !quiet_pop && signal(f,invalid | stack_fault)) return;
         if constexpr (op == Exchange) {
             const bool missing = tag(f,other) == 3;
             if (missing && signal(f,invalid | stack_fault)) return;

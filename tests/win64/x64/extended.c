@@ -1,11 +1,14 @@
 // Freestanding binary80 and floating-environment exercise. No CRT, SDK,
-// external DLL, compiler long-double semantics, or CPUID gate is required.
+// external DLL or compiler long-double semantics are required.
 int _fltused;
 static const unsigned long long large = 1ull << 62;
 static const double three = 3.0, two = 2.0, large_power = 0x1p800;
 static unsigned char saved[512] __attribute__((aligned(16)));
 
 unsigned entry(void) {
+    unsigned eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+    if (!(edx & 1)) return 10; // x87 FPU present
     long long difference;
     unsigned short status;
     // 2^62 + 1 survives binary80 precision. A binary64 intermediate
