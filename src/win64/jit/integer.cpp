@@ -27,6 +27,88 @@ void IntegerCode::write_pair(U bits) {
     }
 }
 
+void IntegerCode::rotate(const Decoded& d) {
+    const auto bits = d.dst.width;
+    const bool left = d.op == Op::Rol;
+    // RORV operates on 32 or 64 bits. Replicate a narrow operand to
+    // fill a word so the same masked count also wraps at 8 or 16 bits.
+    if (bits < 32) {
+        rr(0x2a000000 | (bits << 10),9,lhs,lhs,false);
+        if (bits == 8) rr(0x2a000000 | (16 << 10),9,9,9,false);
+    }
+    if (left) rr(0x4b000000,10,zr,rhs,bits == 64);
+    rr(0x1ac02c00,result,bits < 32 ? 9 : lhs,left ? 10 : rhs,bits == 64);
+}
+
+void IntegerCode::rotate_carry(const Decoded& d) {
+    const auto bits = d.dst.width;
+    const bool left = d.op == Op::Rcl;
+    load(aux,cpu,flags_at);
+    mov(result,lhs);
+    extract(14,rhs,bits == 64 ? 6 : 5);
+    // The byte and word forms reduce the masked count modulo 9 or 17.
+    // The dword and qword counts are already smaller than the ring.
+    if (bits < 32) {
+        imm(12,bits + 1);
+        rr(0x1ac00800,13,14,12,false); // UDIV
+        rr(0x1b008000 | (14 << 10),9,13,12,false); // MSUB w9,w13,w12,w14
+    } else mov(9,14);
+    const auto skip = mark();
+    emit(0xb4000009); // CBZ x9,skip
+    imm(10,bits);
+    rr(0x4b000000,10,10,9); // bits - count
+    offset(11,9,-1);
+    extract(12,aux,1);
+    // Arrange the 65-bit case without ever shifting an ARM register
+    // by 64. x13 supplies the new CF and the wraparound portion.
+    if (left) {
+        rr(0x1ac02000,result,lhs,9);
+        rr(0x1ac02400,13,lhs,10);
+        rr(0x1ac02000,12,12,11);
+        rr(0x2a400000 | (1 << 10),result,result,13); // ORR ...,x13,LSR #1
+    } else {
+        rr(0x1ac02400,result,lhs,9);
+        rr(0x1ac02400,13,lhs,11);
+        rr(0x1ac02000,12,12,10);
+        rr(0x1ac02000,11,lhs,10);
+        rr(0x2a000000 | (1 << 10),result,result,11); // ORR ...,x11,LSL #1
+    }
+    rr(0x2a000000,result,result,12);
+    insert(aux,13,1,0);
+    emit(0xf10005df); // CMP x14,#1
+    const auto preserve_of = mark();
+    emit(0x54000001); // B.NE
+    if (!left) extract(13,result,1,bits-2);
+    extract(9,result,1,bits-1);
+    rr(0x4a000000,9,9,13);
+    insert(aux,9,1,11);
+    fix19(preserve_of,mark());
+    fix19(skip,mark());
+}
+
+void IntegerCode::double_shift(const Decoded& d) {
+    const auto bits = d.dst.width;
+    const bool left = d.op == Op::Shld;
+    extract(rhs,rhs,bits == 64 ? 6 : 5);
+    const U shift = left ? 0x1ac02000 : 0x1ac02400; // LSLV or LSRV
+    if (bits == 16) {
+        // Keep the entire pair for the deterministic count > 16 case,
+        // whose architectural result is undefined.
+        rr(0x2a000000 | (16 << 10),aux,left ? aux : lhs,left ? lhs : aux,false);
+        rr(shift,result,aux,rhs,false);
+        if (left) extract(result,result,16,16);
+        return;
+    }
+    mov(result,lhs);
+    const auto skip = mark();
+    emit(0xb4000000 | rhs); // CBZ
+    rr(shift,result,lhs,rhs,bits == 64);
+    rr(0x4b000000,9,zr,rhs);
+    rr(left ? 0x1ac02400 : 0x1ac02000,10,aux,9,bits == 64);
+    rr(0x2a000000,result,result,10);
+    fix19(skip,mark());
+}
+
 void IntegerCode::scan(const Decoded& d) {
     const auto bits = d.dst.width;
     const bool count = d.op == Op::Lzcnt || d.op == Op::Tzcnt;

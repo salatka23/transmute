@@ -121,6 +121,61 @@ void known(Pair& p) {
     check(cpu.gpr[Rcx] == 0xefcdab8967452301, "BSWAP");
 }
 
+void shifts(Pair& p) {
+    Cpu cpu;
+    cpu.gpr[Rax] = 0xfeedface0000cafe;
+    cpu.rflags = 0x802;
+    p.install({0x66,0xc1,0xc8,0x08}); // ROR AX,8
+    p.compare(cpu);
+    check(cpu.gpr[Rax] == 0xfeedface0000feca && cpu.rflags == 0x803,
+          "16-bit rotate must preserve the enclosing register and masked flags");
+
+    cpu.gpr[Rax] = 0x280;
+    cpu.rflags = 3;
+    p.install({0xd0,0xd0}); // RCL AL,1
+    p.compare(cpu);
+    check(cpu.gpr[Rax] == 0x201 && cpu.rflags == 0x803, "RCL AL incoming and outgoing carry");
+    p.install({0xd0,0xdc}); // RCR AH,1
+    p.compare(cpu);
+    check(cpu.gpr[Rax] == 0x8101 && cpu.rflags == 0x802, "RCR AH overflow and byte aliasing");
+    p.install({0xc0,0xd4,9}); // RCL AH,9
+    p.compare(cpu);
+    check(cpu.gpr[Rax] == 0x8101 && cpu.rflags == 0x802, "RCL byte full carry cycle");
+
+    cpu.gpr[Rax] = 0xfedcba9812345678;
+    cpu.gpr[Rdx] = 0x9abcdef0;
+    p.install({0x0f,0xa4,0xd0,4}); // SHLD EAX,EDX,4
+    p.compare(cpu);
+    check(cpu.gpr[Rax] == 0x23456789 && (cpu.rflags & 1), "SHLD immediate and carry");
+    cpu.gpr[Rax] = cpu.gpr[Rdx] = 1;
+    cpu.gpr[Rcx] = 65;
+    cpu.rflags = 2;
+    p.install({0x48,0x0f,0xad,0xd0}); // SHRD RAX,RDX,CL
+    p.compare(cpu);
+    check(cpu.gpr[Rax] == 0x8000000000000000 && cpu.rflags == 0x887, "SHRD count mask and overflow");
+
+    cpu.gpr[Rcx] = data + 9;
+    cpu.rflags = 3;
+    p.reference.write<Va>(data+9,1);
+    p.translated.write<Va>(data+9,1);
+    p.install({0x48,0xd1,0x19}); // RCR qword ptr [rcx],1
+    p.compare(cpu);
+    check(p.translated.read<Va>(data+9) == 0x8000000000000000 && cpu.rflags == 0x803,
+          "unaligned RCR memory destination");
+
+    // A following XOR writes all status bits. The ADD is still live
+    // because RCL consumes its carry, even if RCL's output flags die.
+    p.install({0x83,0xc3,1,0xd1,0xd0,0x31,0xdb});
+    cpu.rip = code;
+    cpu.gpr[Rax] = 2;
+    cpu.gpr[Rbx] = UINT32_MAX;
+    cpu.rflags = 2;
+    const auto retired = p.jit.counters().jit_instructions;
+    p.jit.step(cpu,3);
+    check(cpu.gpr[Rax] == 5 && !cpu.gpr[Rbx] && cpu.rflags == 0x46 && cpu.rip == code + 7 &&
+          p.jit.counters().jit_instructions == retired + 3, "RCL carry-in lost by flag elimination");
+}
+
 void randomized(Pair& p) {
     std::mt19937_64 random(0xb17'5ca1);
     std::vector<Bytes> forms{{0xf6,0xe1},{0xf6,0xe9},{0xf6,0xf1},{0xf6,0xf9},
@@ -139,6 +194,18 @@ void randomized(Pair& p) {
             forms.push_back(bytes);
         }
     }
+    for (std::uint8_t rm : {0xc0,0xc8,0xd0,0xd8}) {
+        forms.push_back({0xd2,rm});
+        forms.push_back({0xd2,static_cast<std::uint8_t>(rm | 4)}); // AH
+        forms.push_back({0x66,0xd3,rm});
+        forms.push_back({0xd3,rm});
+        forms.push_back({0x49,0xd3,rm}); // R8
+    }
+    for (std::uint8_t op : {0xa5,0xad}) {
+        forms.push_back({0x66,0x0f,op,0xd0});
+        forms.push_back({0x0f,op,0xd0});
+        forms.push_back({0x4d,0x0f,op,0xd0});
+    }
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
         p.install(bytes);
@@ -151,6 +218,7 @@ void randomized(Pair& p) {
             if (i < 64) cpu.gpr[Rcx] = (Va{1} << i) - (i & 1);
             if (i == 64) cpu.gpr[Rcx] = 0;
             if (i == 65) cpu.gpr[Rcx] = UINT64_MAX;
+            if (i >= 256) cpu.gpr[Rcx] = i & 255; // exercise every CL value
             p.compare(cpu);
         }
     }
@@ -163,7 +231,8 @@ void randomized(Pair& p) {
 
 void faults(Pair& p) {
     for (auto op : {Bytes{0x48,0xf7,0xf1}, Bytes{0x48,0xf7,0xf9}, Bytes{0x48,0xf7,0x21},
-                    Bytes{0x0f,0xbd,0x01},Bytes{0xf3,0xa4},Bytes{0xf3,0xab}}) {
+                    Bytes{0x0f,0xbd,0x01},Bytes{0xf3,0xa4},Bytes{0xf3,0xab},
+                    Bytes{0x48,0xd1,0x19},Bytes{0x0f,0xa4,0x11,1}}) {
         Bytes block{0x83,0xc3,1}; // add ebx,1
         block.insert(block.end(),op.begin(),op.end());
         block.insert(block.end(),{0x31,0xc0}); // xor eax,eax must not suppress the ADD's flags.
@@ -238,6 +307,7 @@ void strings(Pair& p) {
 int main() try {
     Pair pair;
     known(pair);
+    shifts(pair);
     randomized(pair);
     strings(pair);
     faults(pair);

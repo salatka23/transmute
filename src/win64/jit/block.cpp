@@ -34,7 +34,8 @@ bool need_flags(std::span<const Decoded> tail) {
         if (may_fault(d)) break;
         if (defines_status(d.op)) return false;
         switch (d.op) {
-        case Op::Adc: case Op::Sbb: case Op::Setcc: case Op::Cmov: case Op::Jcc: return true;
+        case Op::Adc: case Op::Sbb: case Op::Rcl: case Op::Rcr:
+        case Op::Setcc: case Op::Cmov: case Op::Jcc: return true;
         default: break;
         }
     }
@@ -309,10 +310,7 @@ class Emitter : public IntegerCode {
             extract(9, lhs, bits, 0, true);
             rr(0x1ac02800, result, 9, rhs, wide);
             break;
-        case Op::Rol: case Op::Ror:
-            if (d.op == Op::Rol) rr(0x4b000000, 9, zr, rhs, wide);
-            rr(0x1ac02c00, result, lhs, d.op == Op::Rol ? 9 : rhs, wide);
-            break;
+        case Op::Rol: case Op::Ror: rotate(d); break;
         default: throw std::logic_error("unsupported JIT opcode");
         }
         if (!d.lock && d.op != Op::Test && d.op != Op::Cmp) put(d, result);
@@ -414,6 +412,40 @@ class Emitter : public IntegerCode {
             if (d.op == Op::Movsx || d.op == Op::Cbw)
                 extract(result, result, d.src.width, 0, true);
             put(d, result);
+            break;
+        case Op::Rcl: case Op::Rcr:
+            get(d,d.dst,lhs);
+            get(d,d.src,rhs);
+            rotate_carry(d);
+            put(d,result);
+            if (live) store(aux,cpu,flags_at);
+            break;
+        case Op::Shld: case Op::Shrd:
+            get(d,d.dst,lhs);
+            get(d,d.aux,rhs);
+            get(d,d.src,aux);
+            double_shift(d);
+            put(d,result);
+            if (live) {
+                const bool left = d.op == Op::Shld;
+                update_flags(left ? Op::Shl : Op::Shr,d.dst.width,lhs,rhs,result);
+                if (d.dst.width == 16) {
+                    // For counts 17..31 select the outgoing bit from
+                    // the concatenated pair, as in the reference CPU.
+                    emit(0xf10046df); // CMP x22,#17
+                    const auto done = mark();
+                    emit(0x54000003); // B.LO
+                    if (left) {
+                        imm(9,32);
+                        rr(0x4b000000,9,9,rhs);
+                    } else offset(9,rhs,-1);
+                    rr(0x1ac02400,9,aux,9);
+                    load(10,cpu,flags_at);
+                    insert(10,9,1,0);
+                    store(10,cpu,flags_at);
+                    fix19(done,mark());
+                }
+            }
             break;
         case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: exchange(d); break;
         case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc: bit_operation(d); break;
@@ -548,7 +580,8 @@ bool supported(const Decoded& d) {
     case Op::Movs: case Op::Lods: case Op::Stos: case Op::Cmps: case Op::Scas: case Op::Cld: case Op::Std:
         return true;
     case Op::Pop: return d.dst.kind == Kind::Reg;
-    case Op::Rol: case Op::Ror: return d.dst.width >= 32;
+    case Op::Rol: case Op::Ror: case Op::Rcl: case Op::Rcr: case Op::Shld: case Op::Shrd:
+        return true;
     default: return false;
     }
 }

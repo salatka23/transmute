@@ -137,6 +137,21 @@ void movemask(Code& a, unsigned half) {
     else a.emit(0xaa09418c); // ORR x12,x12,x9,LSL #16
 }
 
+void floating_mask(Code& a, bool doubles, unsigned half) {
+    // Pack the dword sign bits of each 64-bit lane into its low two
+    // bits. The W-register ORR discards the leftover high dword.
+    if (doubles) a.emit(0x6f410420); // USHR v0.2D,v1.2D,#63
+    else {
+        a.emit(0x6f210420); // USHR v0.4S,v1.4S,#31
+        a.emit(0x6f611400); // USRA v0.2D,v0.2D,#31
+    }
+    a.emit(0x9e660009); // FMOV x9,d0
+    a.emit(0x4e183c0a); // UMOV x10,v0.D[1]
+    a.rr(0x2a000000 | ((doubles ? 1u : 2u) << 10),9,9,10,false);
+    if (!half) a.mov(12,9);
+    else a.rr(0x2a000000 | ((doubles ? 2u : 4u) << 10),12,12,9,false);
+}
+
 void operation(Code& a, const Decoded& d) {
     if (const auto word = binary_word(d)) return a.emit(word);
     if (d.simd_map == 2 && d.variant == 0x6600) { // PSHUFB
@@ -188,7 +203,7 @@ bool neon_supported(const Decoded& d) {
     case 0x0028: case 0x0029: case 0x6628: case 0x6629: case 0x002b: case 0x662b:
     case 0x666f: case 0x667f: case 0xf36f: case 0xf37f: case 0x66e7: case 0xf2f0:
     case 0x6663: case 0x6667: case 0x666b: case 0x6670: case 0x6671: case 0x6672: case 0x6673:
-    case 0x66d7: case 0xf212: return true;
+    case 0x0050: case 0x6650: case 0x66d7: case 0xf212: return true;
     case 0xf210: case 0xf211: case 0xf310: case 0xf311:
     case 0x0012: case 0x0013: case 0x6612: case 0x6613:
     case 0x0016: case 0x0017: case 0x6616: case 0x6617:
@@ -240,7 +255,8 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
     }
     const auto& src = d.src;
     const auto& dst = d.dst;
-    const bool mask = d.simd_map == 1 && d.variant == 0x66d7;
+    const bool mask = d.simd_map == 1 &&
+        (d.variant == 0x66d7 || d.variant == 0x0050 || d.variant == 0x6650);
     // Saturation changes the ARM cumulative saturation bit. The guest SIMD
     // integer operations must not leak it into the host floating environment.
     if (saturating(d)) a.emit(0xd53b442b); // MRS x11,FPSR
@@ -254,7 +270,8 @@ void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
         else load_vector(a,1,frame,scratch + 16 * half,src.width);
 
         if (mask) {
-            movemask(a,half);
+            if (d.variant == 0x66d7) movemask(a,half);
+            else floating_mask(a,d.variant == 0x6650,half);
             continue;
         }
         operation(a,d);

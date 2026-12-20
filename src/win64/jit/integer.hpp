@@ -13,6 +13,9 @@ protected:
     static constexpr U flags_at = offsetof(Cpu, rflags), rip_at = offsetof(Cpu, rip);
     static constexpr U reg(U guest) { return offsetof(Cpu, gpr) + 8 * guest; }
 
+    void rotate(const Decoded& d);
+    void rotate_carry(const Decoded& d);
+    void double_shift(const Decoded& d);
     void scan(const Decoded& d);
     void wide_product(const Decoded& d);
     void division(const Decoded& d);
