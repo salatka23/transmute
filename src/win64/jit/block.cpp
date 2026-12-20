@@ -624,6 +624,16 @@ class Emitter : public IntegerCode {
             bit_manipulation(d);
             put(d,result);
             break;
+        case Op::Crc32: {
+            get(d,d.dst,lhs);
+            get(d,d.src,rhs);
+            // CRC32CB/CH/CW/CX implement the reflected Castagnoli update
+            // and zero-extend the W result without modifying guest flags.
+            const U size = std::countr_zero(d.src.width) - 3;
+            rr(0x1ac05000 | (size << 10),result,lhs,rhs,d.src.width == 64);
+            put(d,result);
+            break;
+        }
         case Op::Movbe: case Op::Bswap:
             get(d,d.op == Op::Movbe ? d.src : d.dst,rhs);
             emit(d.dst.width == 64 ? 0xdac00ed7 : d.dst.width == 32 ?
@@ -791,6 +801,9 @@ bool supported(const Decoded& d) {
         return true;
     case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: case Op::Cpuid:
     case Op::CmpxchgPair: case Op::Rdtsc: case Op::Clflush:
+#if defined(__ARM_FEATURE_CRC32)
+    case Op::Crc32:
+#endif
     case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc:
     case Op::Movbe: case Op::Adcx: case Op::Adox: case Op::Andn: case Op::Bextr: case Op::Blsi:
     case Op::Blsmsk: case Op::Blsr: case Op::Bzhi: case Op::Mulx: case Op::Pdep:

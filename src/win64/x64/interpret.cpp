@@ -446,6 +446,19 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
     case Op::Pext: case Op::Rorx: case Op::Sarx: case Op::Shlx: case Op::Shrx:
         write(bit_manipulation(cpu,memory,d));
         break;
+    case Op::Crc32: {
+        // Intel SDM CRC32 processes the least significant bit first,
+        // with no initial or final complement. 0x82f63b78 is the reflected
+        // Castagnoli polynomial, distinct from the ordinary ZIP CRC-32.
+        auto remainder = static_cast<std::uint32_t>(read(d.dst));
+        const auto source = read(d.src);
+        for (unsigned bit = 0; bit < d.src.width; ++bit) {
+            const bool feedback = (remainder ^ (source >> bit)) & 1;
+            remainder = (remainder >> 1) ^ (feedback ? 0x82f63b78u : 0u);
+        }
+        write(remainder);
+        break;
+    }
     case Op::Movbe: case Op::Bswap: {
         const auto value = read(d.op == Op::Movbe ? d.src : d.dst);
         write(d.dst.width == 64 ? __builtin_bswap64(value) :

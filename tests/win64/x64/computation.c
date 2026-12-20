@@ -9,12 +9,65 @@ static volatile f32x4 values = {3e9f, -3e9f, -7.9f, __builtin_nanf("")};
 static volatile f32x4 ties = {2.5f, 3.5f, -2.5f, 0.49999997f};
 static f32x8 a[128], b[128];
 
+static unsigned sse3(void) {
+    static const f32x4 a = {1.f,2.f,-3.f,4.f};
+    static const double fraction = -3.75;
+    int sum, trunc;
+    __asm__ volatile("movsldup %2, %%xmm0; movshdup %2, %%xmm1; addsubps %%xmm1, %%xmm0;"
+                     "haddps %%xmm0, %%xmm0; haddps %%xmm0, %%xmm0; cvttss2si %%xmm0, %0;"
+                     "fldl %3; fisttpl %1"
+                     : "=r"(sum), "=m"(trunc) : "m"(a), "m"(fraction) : "xmm0","xmm1","st");
+    // [-1,3,-7,1] sums to -4. FISTTP truncates independently of RC.
+    return sum != -4 || trunc != -3;
+}
+
+static unsigned supplemental(void) {
+    typedef unsigned char unaligned[16];
+    typedef unsigned char x16[16] __attribute__((aligned(16)));
+    static const unsigned char bytes[17] __attribute__((aligned(16))) = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    static const x16 indices = {3,2,1,0};
+    static const x16 factors = {1,-2,3,-5};
+    int out;
+    __asm__ volatile("lddqu %1, %%xmm0; pshufb %2, %%xmm0; pmaddubsw %3, %%xmm0;"
+                     "phaddw %%xmm0, %%xmm0; pextrw $0, %%xmm0, %0"
+                     : "=r"(out) : "m"(*(const unaligned*)(bytes+1)), "m"(indices), "m"(factors) : "xmm0");
+    // Reverse the low bytes and sum 4*1 + 3*(-2) + 2*3 + 1*(-5).
+    return out != 0xffff;
+}
+
+static unsigned sse41(void) {
+    static const unsigned char bytes[4] = {1,2,3,4};
+    int out;
+    __asm__ volatile("pmovzxbd %1, %%xmm0; cvtdq2ps %%xmm0, %%xmm0;"
+                     "dpps $0xf1, %%xmm0, %%xmm0; cvttss2si %%xmm0, %0"
+                     : "=r"(out) : "m"(bytes) : "xmm0");
+    return out != 1 + 4 + 9 + 16;
+}
+
+static unsigned sse42(void) {
+    static const char digits[16] __attribute__((aligned(16))) = "123456789";
+    static const char pattern[16] __attribute__((aligned(16))) = "7";
+    unsigned index;
+    unsigned long long crc = ~0ULL;
+    __asm__ volatile("movdqa %1, %%xmm0; pcmpestri $0, %2, %%xmm0"
+                    : "=c"(index) : "m"(pattern),"m"(digits),"a"(1),"d"(9) : "xmm0","cc");
+    __asm__ volatile("crc32q %1,%0; crc32b %2,%0" : "+r"(crc) : "m"(digits),"m"(digits[8]));
+    // The first '7' is at index 6. The published Castagnoli check for
+    // "123456789" uses an all-ones seed and a final inversion.
+    return index != 6 || (crc ^ 0xffffffffu) != 0xe3069283u;
+}
+
 unsigned entry(void) {
     // V8 and other AMD64 programs require the XMM baseline before
     // dispatching to any specialized math implementation.
     unsigned eax, ebx, ecx, edx;
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
     if ((edx & 0x07800000u) != 0x07800000u) return 7;
+    if ((ecx & 0x00180201u) != 0x00180201u) return 9;
+    if (sse3()) return 10;
+    if (supplemental()) return 11;
+    if (sse41()) return 12;
+    if (sse42()) return 13;
 
     // Run a four-element signed dot product in the physical MMX file.
     // EMMS must free all eight x87 slots for the following stack operation.

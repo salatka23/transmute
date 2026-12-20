@@ -781,6 +781,12 @@ private:
         case 0x38: case 0x3a: {
             d_.simd_map = b == 0x38 ? 2 : 3;
             const auto opcode = byte();
+            if (b == 0x38 && d_.rep == 0xf2 && (opcode == 0xf0 || opcode == 0xf1)) {
+                // A 66 prefix selects a word source only. CRC32 always
+                // writes a zero-extended dword, including the REX.W form.
+                const auto m = modrm(opcode == 0xf0 ? 8 : w,rex_ & 8 ? 64 : 32);
+                return set(Op::Crc32,m.reg,m.rm);
+            }
             if (b == 0x38 && !d_.rep && (opcode == 0xf0 || opcode == 0xf1)) {
                 const auto m = modrm(w);
                 if (m.rm.kind != Kind::Mem) return set(Op::Ud2);

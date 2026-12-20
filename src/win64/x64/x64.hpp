@@ -48,7 +48,7 @@ enum class Op : std::uint16_t {
     // decline a variant without treating it as an integer move or no-op.
     Simd, X87,
     Movbe, Adcx, Adox, Andn, Bextr, Blsi, Blsmsk, Blsr,
-    Bzhi, Mulx, Pdep, Pext, Rorx, Sarx, Shlx, Shrx, Clflush, CmpxchgPair
+    Bzhi, Mulx, Pdep, Pext, Rorx, Sarx, Shlx, Shrx, Clflush, CmpxchgPair, Crc32
 };
 
 struct Decoded {

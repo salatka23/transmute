@@ -111,9 +111,9 @@ void cpuid(Pair& p) {
           cpu.gpr[Rcx] == 0x6c65746e && cpu.rflags == 0x8d7, "CPUID synthetic vendor leaf");
     cpu.gpr[Rax] = 1;
     p.compare(cpu);
-    check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x00802000 &&
+    check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x00982201 &&
           cpu.gpr[Rdx] == 0x07808110 && cpu.rflags == 0x8d7,
-          "CPUID leaf 1 must expose TSC, CX8/16, CMOV, POPCNT, MMX, FXSR, SSE and SSE2 only");
+          "CPUID leaf 1 must expose the checked SSE4.2 baseline without AVX or OSXSAVE");
     cpu.gpr[Rax] = 7;
     p.compare(cpu);
     check(!(cpu.gpr[Rax] | cpu.gpr[Rbx] | cpu.gpr[Rcx] | cpu.gpr[Rdx]),
@@ -121,6 +121,57 @@ void cpuid(Pair& p) {
     cpu.gpr[Rax] = 0x80000001;
     p.compare(cpu);
     check(cpu.gpr[Rdx] == (1 << 29) && cpu.gpr[Rcx] == 0x21, "long mode, LAHF and ABM");
+}
+
+void crc32c(Pair& p) {
+    // The x86 instruction uses Castagnoli CRC32C. Starting with all ones,
+    // the published check value for "123456789" is 0xe3069283 after inversion.
+    // These are the non-inverted remainders for each prefix of that string.
+    constexpr unsigned prefixes[]{0x6f0a661c,0x8caa3b9f,0xef84d04d,0x09c50b11,0xe72edcca,
+                                  0xbeca8e79,0xedbd6815,0x9f787f65,0x1cf96d7c};
+    Cpu c;
+    c.gpr[Rax] = UINT64_MAX;
+    c.rflags = 0x8d7;
+    p.install({0xf2,0x0f,0x38,0xf0,0xc1}); // CRC32 eax,cl
+    for (unsigned i = 0; i < 9; ++i) {
+        c.gpr[Rcx] = '1'+i;
+        p.compare(c);
+        check(c.gpr[Rax] == prefixes[i] && c.rflags == 0x8d7,"CRC32C byte stream");
+    }
+    check((c.gpr[Rax] ^ UINT32_MAX) == 0xe3069283,"CRC32C final check value");
+
+    // Independent long division by 0x11edc6f41 after reversing operand
+    // bits, using initial remainder 0x12345678. Both GPR and unaligned
+    // memory sources consume exactly their encoded number of bytes.
+    constexpr Va seed = 0xabba'feed'1234'5678, input = 0xfedc'ba98'7654'3210;
+    p.place(data+3,input);
+    struct Form { Bytes prefix; unsigned expected; };
+    for (const auto& test : {
+        Form{{0xf2,0x0f,0x38,0xf0},0xeb0dfffb},
+        Form{{0xf2,0x48,0x0f,0x38,0xf0},0xeb0dfffb},
+        Form{{0x66,0xf2,0x0f,0x38,0xf1},0xbbd4f0f7},
+        Form{{0xf2,0x66,0x0f,0x38,0xf1},0xbbd4f0f7},
+        Form{{0xf2,0x0f,0x38,0xf1},0x14f8d626},
+        Form{{0xf2,0x48,0x0f,0x38,0xf1},0x679dfef3}}) {
+        for (auto modrm : {0xc1,0x01}) {
+            Bytes bytes = test.prefix;
+            bytes.push_back(modrm);
+            p.install(bytes);
+            c.gpr[Rax] = seed;
+            c.gpr[Rcx] = modrm == 0xc1 ? input : data+3;
+            p.compare(c);
+            check(c.gpr[Rax] == test.expected && c.rflags == 0x8d7,"CRC32C widths and zero extension");
+        }
+    }
+    c.gpr[Rax] = seed;
+    p.install({0xf2,0x0f,0x38,0xf0,0xc4}); // CRC32 eax,ah
+    p.compare(c);
+    check(c.gpr[Rax] == 0x8cd705af,"CRC32C high-byte alias");
+    c.gpr[R10] = seed;
+    c.gpr[R11] = input;
+    p.install({0xf2,0x4d,0x0f,0x38,0xf1,0xd3});
+    p.compare(c);
+    check(c.gpr[R10] == 0x679dfef3 && c.gpr[R11] == input,"CRC32C extended registers");
 }
 
 void timestamps_and_flush(Pair& p) {
@@ -219,6 +270,9 @@ void wide_faults(Pair& p) {
         FaultCase{{0x48,0x0f,0xc7,0x0f},data,Read | Write | Guard,Write},
         FaultCase{{0x0f,0xae,0x3f},end,Read | Write,Read},
         FaultCase{{0x0f,0xae,0x3f},data,Write,Read},
+        FaultCase{{0xf2,0x48,0x0f,0x38,0xf1,0x07},end-4,Read | Write,Read},
+        FaultCase{{0xf2,0x0f,0x38,0xf0,0x07},data,Write,Read},
+        FaultCase{{0xf0,0xf2,0x0f,0x38,0xf0,0x07},data,Read | Write,0xc000001d},
         FaultCase{{0x0f,0xc7,0xcf},data,Read | Write,0xc000001d}}) {
         Bytes block{0x83,0xc3,1};
         block.insert(block.end(),test.op.begin(),test.op.end());
@@ -250,7 +304,7 @@ void wide_faults(Pair& p) {
                   cpu.gpr[Rax] == 0x9876543210 && cpu.gpr[Rdx] == 0x7070707070707070 &&
                   engine->counters().instructions() == before + 1 &&
                   memory.read<std::array<std::uint8_t,page_size>>(data) == snapshot,
-                  "imprecise compare-exchange or cache flush fault");
+                  "imprecise compare-exchange, CRC32C or cache flush fault");
         }
     }
 }
@@ -295,7 +349,11 @@ void randomized(Pair& p) {
     std::vector<Bytes> forms{{0x0f,0xc0,0xe0},{0x0f,0xb0,0xe3},{0x86,0xc4},{0x49,0x90},
                              {0xf0,0x00,0x21},{0xf0,0x0f,0xc0,0x21},{0xf0,0x0f,0xb0,0x21},
                              {0x0f,0xc7,0x0f},{0xf0,0x0f,0xc7,0x0f},{0x48,0x0f,0xc7,0x0f},
-                             {0xf0,0x48,0x0f,0xc7,0x0f}};
+                             {0xf0,0x48,0x0f,0xc7,0x0f},
+                             {0xf2,0x0f,0x38,0xf0,0xe3},{0xf2,0x0f,0x38,0xf0,0xc4},
+                             {0xf2,0x0f,0x38,0xf0,0x01},{0x66,0xf2,0x0f,0x38,0xf1,0x01},
+                             {0xf2,0x0f,0x38,0xf1,0x01},{0xf2,0x48,0x0f,0x38,0xf1,0x01},
+                             {0xf2,0x4d,0x0f,0x38,0xf1,0xd3},{0xf2,0x48,0x0f,0x38,0xf1,0xc0}};
     for (auto prefix : {Bytes{},Bytes{0x66},Bytes{0x48}}) {
         for (Bytes suffix : {Bytes{0x87,0x11},Bytes{0x0f,0xb1,0xd3},Bytes{0x0f,0xc1,0xd3},
                              Bytes{0x0f,0xa3,0x11},Bytes{0x0f,0xab,0xd3},Bytes{0x0f,0xb3,0xd3},
@@ -387,6 +445,7 @@ int main() try {
     Pair pair;
     known(pair);
     cpuid(pair);
+    crc32c(pair);
     timestamps_and_flush(pair);
     wide_compare_exchange(pair);
     wide_faults(pair);
