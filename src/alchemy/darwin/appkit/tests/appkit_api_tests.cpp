@@ -693,6 +693,16 @@ void c_functions(Fixture& f) {
             "depth accessors");
     const auto depths = f.call(ak, "_NSAvailableWindowDepths");
     require(depths && (f.engine.read64(depths) & 0xffffffff) == 0x208, "NSAvailableWindowDepths");
+    // Exported color space name constants.
+    for (const auto& [sym, expected] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {"_NSDeviceCMYKColorSpace", "NSDeviceCMYKColorSpace"},
+             {"_NSDeviceBlackColorSpace", "NSDeviceBlackColorSpace"},
+             {"_NSCalibratedBlackColorSpace", "NSCalibratedBlackColorSpace"},
+             {"_NSNamedColorSpace", "NSNamedColorSpace"},
+             {"_NSCustomColorSpace", "NSCustomColorSpace"}}) {
+        const auto addr = f.symbol(ak, sym);
+        require(addr != 0 && f.text(f.engine.read64(addr)) == expected, std::string(sym));
+    }
     // Typed pasteboard types.
     const auto typed = f.call(ak, "_NSCreateFilenamePboardType", {f.str("txt")});
     require(f.text(typed) == "NSTypedFilenamesPboardType:txt" && f.text(f.call(ak, "_NSGetFileType", {typed})) == "txt" &&

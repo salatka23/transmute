@@ -2,7 +2,10 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace alchemy {
@@ -36,5 +39,48 @@ inline constexpr std::array<std::string_view, 5> darwin_utsname{
 // dyld_build_version_t encoding (major << 16 | minor << 8 | patch).
 inline constexpr std::uint32_t macos_packed_version =
     static_cast<std::uint32_t>(macos_major << 16 | macos_minor << 8 | macos_patch);
+
+// Optional override via ALCHEMY_MACOS_VERSION=major[.minor[.patch]] for guests
+// that gate features on point releases (e.g., @available(macOS 14.1, *)).
+inline std::tuple<std::int64_t, std::int64_t, std::int64_t> effective_macos_version() {
+    std::string raw_storage;
+#ifdef _MSC_VER
+    {
+        char* buf = nullptr;
+        std::size_t len = 0;
+        if (_dupenv_s(&buf, &len, "ALCHEMY_MACOS_VERSION") == 0 && buf) {
+            raw_storage = buf;
+            std::free(buf);
+        }
+    }
+    const char* raw = raw_storage.c_str();
+#else
+    const char* raw = std::getenv("ALCHEMY_MACOS_VERSION");
+#endif
+    if (!raw || !*raw) return {macos_major, macos_minor, macos_patch};
+    std::int64_t parts[3] = {0, 0, 0};
+    const char* p = raw;
+    for (int i = 0; i < 3 && *p; ++i) {
+        char* end = nullptr;
+        const long long v = std::strtoll(p, &end, 10);
+        if (end == p || v < 0 || v > 255) return {macos_major, macos_minor, macos_patch};
+        parts[i] = static_cast<std::int64_t>(v);
+        if (*end == '.') p = end + 1;
+        else if (*end == '\0') break;
+        else return {macos_major, macos_minor, macos_patch};
+    }
+    return {parts[0], parts[1], parts[2]};
+}
+
+inline std::uint32_t effective_macos_packed_version() {
+    const auto [maj, min, pat] = effective_macos_version();
+    return static_cast<std::uint32_t>((maj << 16) | (min << 8) | pat);
+}
+
+inline std::string effective_macos_product_version() {
+    const auto [maj, min, pat] = effective_macos_version();
+    if (pat != 0) return std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
+    return std::to_string(maj) + "." + std::to_string(min);
+}
 
 } // namespace alchemy

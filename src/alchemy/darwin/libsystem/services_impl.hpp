@@ -785,7 +785,7 @@ inline std::optional<SysctlValue> sysctl_named(std::string_view name) {
     if (name == "kern.osrelease") return sysctl_string(darwin_release);
     if (name == "kern.osversion") return sysctl_string(darwin_build);
     if (name == "kern.osvariant_status") return sysctl_integer(os_variant_status(), 8);
-    if (name == "kern.osproductversion") return sysctl_string(macos_product_version);
+    if (name == "kern.osproductversion") return sysctl_string(effective_macos_product_version());
     if (name == "kern.version") return sysctl_string(darwin_kernel_version);
     if (name == "kern.hostname") return sysctl_string("alchemy");
     if (name == "kern.argmax") return sysctl_integer(1024 * 1024, 4);

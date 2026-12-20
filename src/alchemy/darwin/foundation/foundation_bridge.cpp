@@ -313,16 +313,17 @@ struct FoundationBridge::Impl {
         });
         method(cls, "operatingSystemVersion", [](auto& state, auto& memory) {
             validate_output(memory, state.x[8], 24);
-            memory.write64(state.x[8], static_cast<std::uint64_t>(macos_major));
-            memory.write64(add(state.x[8], 8), static_cast<std::uint64_t>(macos_minor));
-            memory.write64(add(state.x[8], 16), static_cast<std::uint64_t>(macos_patch));
+            const auto [maj, min, pat] = effective_macos_version();
+            memory.write64(state.x[8], static_cast<std::uint64_t>(maj));
+            memory.write64(add(state.x[8], 8), static_cast<std::uint64_t>(min));
+            memory.write64(add(state.x[8], 16), static_cast<std::uint64_t>(pat));
         });
         method(cls, "isOperatingSystemAtLeastVersion:", [](auto& state, auto& memory) {
             const auto major = std::bit_cast<std::int64_t>(memory.read64(state.x[2]));
             const auto minor = std::bit_cast<std::int64_t>(memory.read64(add(state.x[2], 8)));
             const auto patch = std::bit_cast<std::int64_t>(memory.read64(add(state.x[2], 16)));
             if (major < 0 || minor < 0 || patch < 0) throw std::runtime_error("Foundation OS version components must be nonnegative");
-            state.x[0] = std::tuple{macos_major, macos_minor, macos_patch} >= std::tuple{major, minor, patch};
+            state.x[0] = effective_macos_version() >= std::tuple{major, minor, patch};
         });
     }
     static void validate_output(transmute::GuestMemory& memory, std::uint64_t address, std::uint64_t bytes) {
