@@ -332,6 +332,64 @@ void comparison(Pair& p) {
     check(cpu.x87.status == 0x4501 && cpu.x87.tags == 0xffff,"FCOMPP invalid quiet NaN or pop count");
 }
 
+void remainders(Pair& p) {
+    // At 10.5 / 3 the quotient is exactly 3.5. FPREM truncates to 3,
+    // FPREM1 chooses even 4, independently of the x87 RC/PC settings.
+    for (bool ieee : {false,true}) for (unsigned mode = 0; mode < 4; ++mode) {
+        Cpu cpu;
+        cpu.gpr[Rcx] = data;
+        cpu.x87.control = static_cast<std::uint16_t>(0x7f | (mode << 10));
+        p.put(data,3.0);
+        p.put(data+8,10.5);
+        p.run(cpu,{0xdd,0x01});
+        p.run(cpu,{0xdd,0x41,8});
+        p.run(cpu,{0xd9,static_cast<std::uint8_t>(ieee ? 0xf5 : 0xf8)});
+        check(cpu.x87.status == (ieee ? 0x3100 : 0x7200) &&
+              cpu.x87.regs[6] == Binary80{0xc000000000000000,static_cast<std::uint16_t>(ieee ? 0xbfff : 0x3fff)},
+              "FPREM quotient bits, sign or ties-to-even");
+    }
+    Cpu cpu;
+    cpu.gpr[Rcx] = data;
+    p.put(data,3.0);
+    p.put(data+8,0x1p800);
+    p.run(cpu,{0xdd,0x01});
+    p.run(cpu,{0xdd,0x41,8});
+    p.run(cpu,{0xd9,0xf8});
+    check(cpu.x87.status & 0x400,"FPREM must report a partial result");
+    for (unsigned i = 0; i < 32 && (cpu.x87.status & 0x400); ++i) p.run(cpu,{0xd9,0xf8});
+    check(cpu.x87.regs[6] == Binary80{0x8000000000000000,0x3fff} && !(cpu.x87.status & 0x43f),
+          "2^800 modulo 3 must terminate exactly at one without PE");
+    p.run(cpu,{0xdb,0xe3});
+    p.run(cpu,{0xd9,0xee});
+    p.run(cpu,{0xd9,0xe8});
+    p.run(cpu,{0xd9,0xf8});
+    check(cpu.x87.regs[6] == Binary80{0xc000000000000000,0xffff} && (cpu.x87.status & 63) == 1,
+          "FPREM modulo zero must signal invalid");
+
+    std::mt19937_64 random(0xf0d'2026u);
+    const auto sample = [&]() {
+        return std::bit_cast<double>((random() & 0x800fffffffffffffull) | ((random()%2046+1) << 52));
+    };
+    for (unsigned n = 0; n < 512; ++n) {
+        const double x = n < 2 ? -6.0 : sample(), y = n < 2 ? 3.0 : sample();
+        p.put(data,y);
+        p.put(data+8,x);
+        cpu = {};
+        cpu.gpr[Rcx] = data;
+        cpu.x87.control = static_cast<std::uint16_t>(0x7f | ((n & 3) << 10));
+        p.run(cpu,{0xdd,0x01});
+        p.run(cpu,{0xdd,0x41,8});
+        unsigned steps{};
+        do {
+            p.run(cpu,{0xd9,static_cast<std::uint8_t>(n & 1 ? 0xf5 : 0xf8)});
+            check(++steps <= 66 && !(cpu.x87.status & 32),"non-converging or inexact x87 remainder");
+        } while (cpu.x87.status & 0x400);
+        p.run(cpu,{0xdd,0x59,16});
+        const auto answer = n & 1 ? std::remainder(x,y) : std::fmod(x,y);
+        check(p.reference.read<Va>(data+16) == std::bit_cast<Va>(answer),"x87 remainder vs native IEEE reference");
+    }
+}
+
 void arithmetic_reference(Pair& p) {
     std::mt19937_64 random(0xb180'faceu);
     constexpr int modes[]{FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
@@ -575,6 +633,7 @@ int main(int argc, char** argv) try {
     conversions(pair);
     arithmetic(pair);
     comparison(pair);
+    remainders(pair);
     range_exceptions(pair);
     arithmetic_reference(pair);
     conversion_reference(pair);

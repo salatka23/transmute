@@ -336,6 +336,49 @@ Binary80 Arithmetic::square_root(Binary80 value) {
     return finish(*this,sig,x.e >> 1,false);
 }
 
+Binary80 Arithmetic::remainder(Binary80 dividend, Binary80 divisor, bool nearest) {
+    if (unsupported(dividend) || unsupported(divisor)) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (is_nan(dividend) || is_nan(divisor)) return nan_result(*this,dividend,divisor);
+    if (is_infinite(dividend) || !divisor.significand) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (tiny_input(dividend) || tiny_input(divisor)) flags |= denormal;
+    if (!dividend.significand || is_infinite(divisor)) return dividend;
+    const auto a = unpack(dividend), b = unpack(divisor);
+    const int distance = a.e-b.e;
+    if (distance < -1 || (distance == -1 && (!nearest || a.sig <= b.sig))) return dividend;
+    // FPREM permits a reduction step of 32..63 positions. Leave an
+    // integral number of 32-bit groups for later iterations so partial
+    // reductions cannot disturb the final low three quotient bits.
+    const bool partial = distance >= 64;
+    const int step = partial ? 32 + (distance & 31) : distance;
+    const auto numerator = U128{a.sig} << std::max(0,step);
+    const auto denominator = U128{b.sig} << (step == -1);
+    auto quotient = numerator / denominator;
+    auto residue = numerator % denominator;
+    bool minus = a.minus;
+    if (partial) flags |= c2;
+    else {
+        if (nearest && (2*residue > denominator || (2*residue == denominator && (quotient & 1)))) {
+            ++quotient;
+            residue = denominator-residue;
+            minus = !minus;
+        }
+        if (quotient & 4) flags |= c0;
+        if (quotient & 2) flags |= c3;
+        if (quotient & 1) flags |= c1;
+    }
+    // Both instructions produce exact remainders regardless of RC/PC.
+    Arithmetic exact(control | 0x300);
+    const auto result = finish(exact,residue << 64,a.e - std::max(0,step),minus);
+    flags |= exact.flags;
+    return result;
+}
+
 unsigned Arithmetic::compare(Binary80 x, Binary80 y, bool unordered) {
     if (unsupported(x) || unsupported(y) || is_nan(x) || is_nan(y)) {
         if (!unordered || unsupported(x) || unsupported(y) || signaling_nan(x) || signaling_nan(y))

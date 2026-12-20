@@ -161,7 +161,8 @@ bool signal(X87State& f, unsigned flags, unsigned suppress = invalid | denormal)
 template<Action op>
 void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned controls) {
     using enum Action;
-    const auto i = top(f), other = (i+controls) & 7;
+    constexpr bool remainder = op == Remainder || op == IeeeRemainder;
+    const auto i = top(f), other = (i + (remainder ? 1 : controls)) & 7;
     const auto bits = (controls >> 12) & 255;
     const auto opcode = (controls >> 8) & 7;
     Arithmetic env(f.control);
@@ -170,7 +171,13 @@ void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned con
     else if constexpr (op != TestZero) rhs = f.regs[other];
     const bool empty = tag(f,i) == 3 || (!bits && op != TestZero && tag(f,other) == 3);
     if (empty) env.flags = invalid | stack_fault;
-    if constexpr (op == ConditionalMove) {
+    if constexpr (remainder) {
+        const auto result = empty ? indefinite : env.remainder(f.regs[i],rhs,op == IeeeRemainder);
+        constexpr unsigned conditions = c0 | c1 | c2 | c3;
+        if (signal(f,env.flags & ~conditions)) return;
+        f.status = (f.status & ~conditions) | (env.flags & conditions);
+        set_reg(f,i,result);
+    } else if constexpr (op == ConditionalMove) {
         constexpr unsigned masks[]{1,0x40,0x41,4};
         const bool test = rflags & masks[(controls >> 3) & 3];
         if (signal(f,env.flags)) return;

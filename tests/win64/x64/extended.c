@@ -2,7 +2,7 @@
 // external DLL, compiler long-double semantics, or CPUID gate is required.
 int _fltused;
 static const unsigned long long large = 1ull << 62;
-static const double three = 3.0, two = 2.0;
+static const double three = 3.0, two = 2.0, large_power = 0x1p800;
 static unsigned char saved[512] __attribute__((aligned(16)));
 
 unsigned entry(void) {
@@ -45,5 +45,21 @@ unsigned entry(void) {
         "fstp %%st(0)\n\t"
         "fninit"
         : "=qm"(equal) : "m"(three) : "st", "cc");
-    return equal ? 0 : 3;
+    if (!equal) return 3;
+    // 2^800 modulo 3 = 1. FPREM only reduces part of the exponent
+    // distance at a time, so repeat while condition bit C2 is set.
+    unsigned long long remainder;
+    __asm__ volatile(
+        "fldl %1\n\t"
+        "fldl %2\n"
+        "1:\n\t"
+        "fprem\n\t"
+        "fnstsw %%ax\n\t"
+        "testw $0x400, %%ax\n\t"
+        "jnz 1b\n\t"
+        "fstpl %0\n\t"
+        "fstp %%st(0)\n\t"
+        "fninit"
+        : "=m"(remainder) : "m"(three), "m"(large_power) : "ax", "st", "cc");
+    return remainder == 0x3ff0000000000000ull ? 0 : 4;
 }

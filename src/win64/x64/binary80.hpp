@@ -29,6 +29,7 @@ struct Arithmetic {
     Binary80 round_integer(Binary80 value);
     Binary80 binary(Math op, Binary80 x, Binary80 y);
     Binary80 square_root(Binary80 value);
+    Binary80 remainder(Binary80 dividend, Binary80 divisor, bool nearest);
     unsigned compare(Binary80 x, Binary80 y, bool unordered);
 };
 

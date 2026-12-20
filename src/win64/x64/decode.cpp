@@ -377,8 +377,10 @@ private:
             else if (second == 0xe4) x87_op(TestZero);
             else if (second == 0xe5) x87_op(Examine);
             else if (second >= 0xe8 && second <= 0xee) x87_op(LoadConstant);
+            else if (second == 0xf5) x87_op(IeeeRemainder);
             else if (second == 0xf6) x87_op(DecTop);
             else if (second == 0xf7) x87_op(IncTop);
+            else if (second == 0xf8) x87_op(Remainder);
             else if (second == 0xfa) x87_op(SquareRoot);
             else if (second == 0xfc) x87_op(Round);
             else fail("unsupported x87 register operation");
