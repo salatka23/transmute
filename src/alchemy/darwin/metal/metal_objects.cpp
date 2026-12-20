@@ -1275,6 +1275,7 @@ AccelerationStructureBuildDesc extract_accel_descriptor(Address descriptor) {
             tri.triangle_count = static_cast<std::uint32_t>(descriptor_u64(geom, "triangleCount"));
             tri.transform_buffer = buffer_of(descriptor_object(geom, "transformationMatrixBuffer"));
             tri.transform_offset = descriptor_u64(geom, "transformationMatrixBufferOffset");
+            tri.transform_layout = static_cast<std::uint32_t>(descriptor_u64(geom, "transformationMatrixLayout"));
             tri.opaque = descriptor_bool(geom, "opaque");
             out.triangles.push_back(std::move(tri));
         }
@@ -3853,7 +3854,9 @@ void install_device() {
         s.x[0] = r.create(classes.log_state, std::move(value));
     }, false, "@@:@^@");
     r.method(cls, "newBufferWithLength:options:", [](CpuState& s, GuestMemory&) {
-        s.x[0] = new_buffer(s.x[0], ResourceOptions::decode(s.x[3]), s.x[2]);
+        const auto object = new_buffer(s.x[0], ResourceOptions::decode(s.x[3]), s.x[2]);
+        state<BufferState>(object, "MTLBuffer")->buffer->zero_initialize();
+        s.x[0] = object;
     }, false, "@@:QQ");
     r.method(cls, "newBufferWithBytes:length:options:", [](CpuState& s, GuestMemory& m) {
         const auto bytes = guest_bytes(m, s.x[2], s.x[3]);

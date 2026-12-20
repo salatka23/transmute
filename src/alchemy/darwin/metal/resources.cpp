@@ -241,6 +241,7 @@ std::shared_ptr<Buffer> Buffer::import_host(std::shared_ptr<Device> device, std:
 Buffer::~Buffer() {
     if (!buffer) return;
     Device* owner = device.get();
+    owner->cancel_initial_zero(buffer);
     if (shadow_) {
         owner->destroy_shadow_buffer(shadow_);
         shadow_.reset();
@@ -266,6 +267,18 @@ Buffer::~Buffer() {
         owner->vk.vkDestroyBuffer(owner->device, handle, nullptr);
         owner->free(allocation);
     });
+}
+
+void Buffer::zero_initialize() {
+    if (!length || !buffer) return;
+    // Shadowed shared buffers are backed by a fresh OS anonymous file mapping,
+    // which is already zero-filled and starts host_dirty for upload on submit.
+    if (shadow_) return;
+    if (memory.mapped) {
+        std::memset(memory.mapped, 0, static_cast<std::size_t>(length));
+        return;
+    }
+    device->queue_initial_zero(buffer);
 }
 
 void Buffer::write(VkDeviceSize offset, std::span<const std::uint8_t> bytes) {
@@ -1315,6 +1328,16 @@ AccelerationStructure::~AccelerationStructure() {
             if (auto* b = Bindless::of(*owner)) b->remove_acceleration_structure(slot);
         });
     }
+    if (wrapper_tlas_) {
+        const auto wt = wrapper_tlas_;
+        auto wstorage = wrapper_tlas_storage_;
+        owner->defer([owner, wt, wstorage = std::move(wstorage)] {
+            if (owner->vk.vkDestroyAccelerationStructureKHR)
+                owner->vk.vkDestroyAccelerationStructureKHR(owner->device, wt, nullptr);
+        });
+        wrapper_tlas_ = VK_NULL_HANDLE;
+        wrapper_tlas_storage_.reset();
+    }
     if (!handle) return;
     const auto h = handle;
     auto backing = storage;
@@ -1329,17 +1352,95 @@ std::uint32_t AccelerationStructure::bindless_slot() {
 #ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
     std::lock_guard lock(mutex_);
     if (bindless_slot_) return bindless_slot_;
-    if (!handle || kind != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) return 0;
+    if (!handle) return 0;
     auto* bindless = Bindless::of(*device);
     if (!bindless) return 0;
-    bindless_slot_ = bindless->add_acceleration_structure(handle);
+    VkAccelerationStructureKHR descriptor_handle = handle;
+    if (kind == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) {
+        // Vulkan OpRayQueryInitializeKHR requires a TLAS descriptor; wrap a BLAS in a
+        // 1-instance identity-transform TLAS so Metal primitive_acceleration_structure
+        // direct ray queries trace the exact BLAS in object space.
+        if (!device_address || !device->vk.vkGetAccelerationStructureBuildSizesKHR ||
+            !device->vk.vkCmdBuildAccelerationStructuresKHR)
+            return 0;
+        if (!wrapper_tlas_) {
+            VkAccelerationStructureInstanceKHR inst{};
+            inst.transform.matrix[0][0] = 1.0f;
+            inst.transform.matrix[1][1] = 1.0f;
+            inst.transform.matrix[2][2] = 1.0f;
+            inst.mask = 0xffU;
+            inst.accelerationStructureReference = device_address;
+            auto inst_buf = Buffer::create(device, sizeof(inst), {StorageMode::shared, 1});
+            std::memcpy(inst_buf->contents(), &inst, sizeof(inst));
+            VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            geom.geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+            geom.geometry.instances.arrayOfPointers = VK_FALSE;
+            geom.geometry.instances.data.deviceAddress = inst_buf->address;
+            VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+            build.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+            build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+            build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            build.geometryCount = 1;
+            build.pGeometries = &geom;
+            const std::uint32_t prim_count = 1;
+            VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+            device->vk.vkGetAccelerationStructureBuildSizesKHR(
+                device->device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build, &prim_count, &sizes);
+            wrapper_tlas_storage_ = Buffer::create(device, std::max<VkDeviceSize>(sizes.accelerationStructureSize, 256),
+                                                   {StorageMode::private_, 0});
+            VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+            ci.buffer = wrapper_tlas_storage_->buffer;
+            ci.offset = 0;
+            ci.size = wrapper_tlas_storage_->length;
+            ci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+            check(device->vk.vkCreateAccelerationStructureKHR(device->device, &ci, nullptr, &wrapper_tlas_),
+                  "vkCreateAccelerationStructureKHR(BLAS wrapper TLAS)");
+            auto scratch = Buffer::create(device, std::max<VkDeviceSize>(sizes.buildScratchSize, 256),
+                                          {StorageMode::private_, 0});
+            build.dstAccelerationStructure = wrapper_tlas_;
+            build.scratchData.deviceAddress = scratch->address;
+            VkAccelerationStructureBuildRangeInfoKHR range{};
+            range.primitiveCount = 1;
+            const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = &range;
+            device->immediate([&](VkCommandBuffer cmd) {
+                VkMemoryBarrier2 pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                pre.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                pre.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                pre.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                pre.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT |
+                                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+                VkDependencyInfo dep_pre{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep_pre.memoryBarrierCount = 1;
+                dep_pre.pMemoryBarriers = &pre;
+                device->vk.vkCmdPipelineBarrier2(cmd, &dep_pre);
+                device->vk.vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build, &range_ptr);
+                VkMemoryBarrier2 post{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                post.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                post.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+                post.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                post.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT;
+                VkDependencyInfo dep_post{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep_post.memoryBarrierCount = 1;
+                dep_post.pMemoryBarriers = &post;
+                device->vk.vkCmdPipelineBarrier2(cmd, &dep_post);
+            }, /*sync_shadows=*/false);
+        }
+        descriptor_handle = wrapper_tlas_;
+    } else if (kind != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+        return 0;
+    }
+    bindless_slot_ = bindless->add_acceleration_structure(descriptor_handle);
     if (bindless_slot_ && device_address) {
         std::lock_guard map_lock(g_accel_slot_mutex);
         g_accel_slot_addresses[{device.get(), bindless_slot_}] = device_address;
     }
     if (bindless_slot_)
         TlasMaskTable::of(*device).set(
-            bindless_slot_, instance_masks_ ? (instance_masks_->address | (instance_masks_packed_ ? 1ULL : 0ULL)) : 0);
+            bindless_slot_,
+            (kind == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR && instance_masks_)
+                ? (instance_masks_->address | (instance_masks_packed_ ? 1ULL : 0ULL))
+                : 0);
     return bindless_slot_;
 #else
     return 0;
@@ -1362,6 +1463,15 @@ void AccelerationStructure::ensure_created(bool top_level) {
     const auto wanted = top_level ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
                                   : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
     if (handle && kind == wanted) return;
+    if (wrapper_tlas_) {
+        Device* owner = device.get();
+        const auto wt = std::exchange(wrapper_tlas_, VkAccelerationStructureKHR{});
+        auto wstorage = std::move(wrapper_tlas_storage_);
+        owner->defer([owner, wt, wstorage = std::move(wstorage)] {
+            if (owner->vk.vkDestroyAccelerationStructureKHR)
+                owner->vk.vkDestroyAccelerationStructureKHR(owner->device, wt, nullptr);
+        });
+    }
     if (handle) {
         Device* owner = device.get();
         const auto old = handle;

@@ -2495,6 +2495,152 @@ void test_large_shared_buffer_coherency(const std::shared_ptr<metal::Device>& de
            "large shared buffer pass 2 CPU write -> GPU -> CPU coherency");
 }
 
+void test_buffer_zero_initialize(const std::shared_ptr<metal::Device>& device) {
+    // Shared buffer reuse from sub-allocator must start zero-filled after zero_initialize().
+    constexpr std::size_t size = 4096;
+    {
+        auto dirty = shared_buffer(device, size);
+        std::memset(dirty->contents(), 0xab, size);
+    }
+    device->collect();
+    {
+        auto clean = shared_buffer(device, size);
+        clean->zero_initialize();
+        const auto* bytes = clean->contents();
+        bool all_zero = bytes != nullptr;
+        for (std::size_t i = 0; all_zero && i < size; ++i) all_zero = (bytes[i] == 0);
+        expect(all_zero, "zero_initialize() zeroes reused shared buffer memory");
+    }
+
+    // Private buffer reuse must also start zero-filled once submitted.
+    {
+        auto dirty_priv = metal::Buffer::create(device, size, {metal::StorageMode::private_, 0});
+        std::vector<std::uint8_t> ones(size, 0xcd);
+        dirty_priv->write(0, ones);
+    }
+    device->collect();
+    {
+        auto clean_priv = metal::Buffer::create(device, size, {metal::StorageMode::private_, 0});
+        clean_priv->zero_initialize();
+        std::vector<std::uint8_t> back(size, 0xff);
+        clean_priv->read(0, back);
+        bool all_zero = true;
+        for (std::uint8_t b : back) if (b != 0) { all_zero = false; break; }
+        expect(all_zero, "zero_initialize() zeroes reused private buffer memory before first GPU use");
+    }
+
+    // Destroying a queued private buffer before any submission must cleanly cancel its fill.
+    {
+        auto ephemeral = metal::Buffer::create(device, 256, {metal::StorageMode::private_, 0});
+        ephemeral->zero_initialize();
+    }
+    auto cb = metal::CommandBuffer::create(device);
+    cb->commit();
+    expect(cb->wait(UINT64_MAX), "submitting after cancelling an unused private buffer zero-fill succeeds");
+}
+
+void test_blas_direct_ray_query_and_transform(const std::shared_ptr<metal::Device>& device) {
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    if (!device->acceleration_structure || !device->ray_query) {
+        std::cout << "SKIP: BLAS direct ray query + transform (no ray query / AS support)\n";
+        return;
+    }
+    // Unit triangle in XY plane at z = 0, translated by (+10, +20, 0) via column-major MTLPackedFloat4x3.
+    const float verts[9] = {
+        -1.0f, -1.0f, 0.0f,
+         3.0f, -1.0f, 0.0f,
+        -1.0f,  3.0f, 0.0f,
+    };
+    const float col_major_tfm[12] = {
+        1.0f, 0.0f, 0.0f,   // col 0
+        0.0f, 1.0f, 0.0f,   // col 1
+        0.0f, 0.0f, 1.0f,   // col 2
+        10.0f, 20.0f, 0.0f, // col 3 (translation)
+    };
+    auto vbuf = shared_buffer(device, sizeof(verts));
+    std::memcpy(vbuf->contents(), verts, sizeof(verts));
+    auto tbuf = shared_buffer(device, sizeof(col_major_tfm));
+    std::memcpy(tbuf->contents(), col_major_tfm, sizeof(col_major_tfm));
+
+    metal::AccelerationStructureBuildDesc desc{};
+    desc.is_instance = false;
+    metal::AccelerationStructureTriangleGeometry tri{};
+    tri.vertex_buffer = vbuf;
+    tri.vertex_stride = 12;
+    tri.triangle_count = 1;
+    tri.transform_buffer = tbuf;
+    tri.transform_offset = 0;
+    tri.transform_layout = 0;   // MTLMatrixLayoutColumnMajor
+    tri.opaque = true;
+    desc.triangles.push_back(tri);
+
+    const auto sizes = metal::query_acceleration_structure_sizes(*device, desc);
+    auto blas = metal::AccelerationStructure::create(device, sizes.acceleration_structure_size);
+    auto scratch = metal::Buffer::create(device, std::max<std::uint64_t>(sizes.build_scratch_size, 256),
+                                         {metal::StorageMode::private_, 0});
+    {
+        auto cb = metal::CommandBuffer::create(device);
+        cb->begin_acceleration_structure();
+        cb->build_acceleration_structure(blas, desc, scratch, 0, nullptr);
+        cb->end_encoding();
+        cb->commit();
+        expect(cb->wait(UINT64_MAX), "BLAS build with column-major transform completes");
+    }
+
+    // Direct bindless ray query against the BLAS (wraps in lazy 1-instance identity TLAS).
+    const auto slot = blas->bindless_slot();
+    expect(slot != 0, "BLAS bindless_slot() allocates a valid wrapper TLAS slot");
+    if (!slot) return;
+
+    const auto compiled = msl::compile(R"(
+#include <metal_stdlib>
+using namespace metal;
+using namespace metal::raytracing;
+struct Args { primitive_acceleration_structure blas; };
+kernel void trace_blas(constant Args& args [[buffer(0)]],
+                       device float* out [[buffer(1)]],
+                       uint tid [[thread_position_in_grid]]) {
+    ray r;
+    r.origin = (tid == 0) ? float3(10.0f, 20.0f, -5.0f) : float3(0.0f, 0.0f, -5.0f);
+    r.direction = float3(0.0f, 0.0f, 1.0f);
+    r.min_distance = 0.01f;
+    r.max_distance = 100.0f;
+    intersector<triangle_data> isec;
+    auto hit = isec.intersect(r, args.blas);
+    out[tid] = (hit.type == intersection_type::triangle) ? hit.distance : -1.0f;
+}
+)", {});
+    expect(compiled.success(), "direct BLAS ray query MSL compiles: " + msl::format_diagnostics(compiled.diagnostics));
+    if (!compiled.success()) return;
+
+    auto shader = std::make_shared<metal::ShaderFunction>(device, std::make_shared<msl::Function>(compiled.functions.at(0)));
+    auto pipeline = metal::ComputePipeline::create(device, shader);
+    auto args = shared_buffer(device, 16);
+    const std::uint64_t slot64 = slot;
+    std::memcpy(args->contents(), &slot64, 8);
+    auto out = shared_buffer(device, 16);
+    {
+        auto cb = metal::CommandBuffer::create(device);
+        cb->begin_compute(false);
+        cb->set_compute_pipeline(pipeline);
+        cb->set_buffer(metal::Stage::kernel, 0, args, 0);
+        cb->set_buffer(metal::Stage::kernel, 1, out, 0);
+        cb->dispatch_threads({2, 1, 1}, {2, 1, 1});
+        cb->end_encoding();
+        cb->commit();
+        expect(cb->wait(UINT64_MAX), "direct BLAS ray query dispatch completes");
+    }
+    float dists[2]{};
+    std::memcpy(dists, out->contents(), sizeof(dists));
+    expect(std::fabs(dists[0] - 5.0f) < 1e-3f,
+           "ray at transformed position (10,20,-5) hits BLAS at distance 5.0 (got " + std::to_string(dists[0]) + ")");
+    expect(dists[1] < 0.0f,
+           "ray at untransformed origin (0,0,-5) misses transformed BLAS (got " + std::to_string(dists[1]) + ")");
+#else
+    (void)device;
+#endif
+}
+
 int main() {
     std::shared_ptr<metal::Device> device;
     try {
@@ -2509,6 +2655,7 @@ int main() {
     try {
         test_profile(device);
         test_buffers(device);
+        test_buffer_zero_initialize(device);
         test_host_buffers(device);
         test_textures(device);
         test_attachment_usage(device);
@@ -2545,6 +2692,7 @@ int main() {
         test_barycentric_coordinates(device);
         test_bindless_argument_buffers(device);
         test_argument_buffer_samplers(device);
+        test_blas_direct_ray_query_and_transform(device);
 #else
         std::cout << "SKIP: shader tests (glslangValidator was not found at configure time)\n";
 #endif

@@ -965,6 +965,16 @@ void Device::cancel_initial_layout(VkImage image) {
     initial_layouts_.erase(image);
 }
 
+void Device::queue_initial_zero(VkBuffer buffer) {
+    std::lock_guard lock(layout_mutex_);
+    initial_zero_buffers_.insert(buffer);
+}
+
+void Device::cancel_initial_zero(VkBuffer buffer) {
+    std::lock_guard lock(layout_mutex_);
+    initial_zero_buffers_.erase(buffer);
+}
+
 // ---- discrete-GPU coherent VRAM shadowing for shared buffers --------------------
 
 enum class ShadowState : std::uint8_t { host_dirty, synced_clean, gpu_dirty };
@@ -1317,7 +1327,9 @@ std::uint64_t Device::submit(std::vector<Batch>& batches, bool sync_shadows) {
     {
         std::map<VkImage, VkImageAspectFlags> images;
         images.swap(initial_layouts_);
-        if (!images.empty()) {
+        std::set<VkBuffer> zero_buffers;
+        zero_buffers.swap(initial_zero_buffers_);
+        if (!images.empty() || !zero_buffers.empty()) {
             initial = acquire_commands();
             VkCommandBuffer buffer{};
             if (initial->buffers.empty()) {
@@ -1333,6 +1345,8 @@ std::uint64_t Device::submit(std::vector<Batch>& batches, bool sync_shadows) {
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             check(vk.vkBeginCommandBuffer(buffer, &begin), "vkBeginCommandBuffer");
+            for (const auto zb : zero_buffers)
+                vk.vkCmdFillBuffer(buffer, zb, 0, VK_WHOLE_SIZE, 0);
             std::vector<VkImageMemoryBarrier2> barriers;
             for (const auto& [image, aspects] : images) {
                 VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -1348,7 +1362,16 @@ std::uint64_t Device::submit(std::vector<Batch>& batches, bool sync_shadows) {
                 barrier.subresourceRange = {aspects & ~preinitialized_bit, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
                 barriers.push_back(barrier);
             }
+            VkMemoryBarrier2 zero_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            zero_barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            zero_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            zero_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            zero_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
             VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            if (!zero_buffers.empty()) {
+                dependency.memoryBarrierCount = 1;
+                dependency.pMemoryBarriers = &zero_barrier;
+            }
             dependency.imageMemoryBarrierCount = static_cast<std::uint32_t>(barriers.size());
             dependency.pImageMemoryBarriers = barriers.data();
             vk.vkCmdPipelineBarrier2(buffer, &dependency);

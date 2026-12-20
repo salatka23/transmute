@@ -113,6 +113,9 @@ public:
     // a staging buffer and a synchronous submission for private storage.
     void write(VkDeviceSize offset, std::span<const std::uint8_t> bytes);
     void read(VkDeviceSize offset, std::span<std::uint8_t> bytes);
+    // Zero-initializes a freshly created device buffer (Metal guarantees
+    // -[MTLDevice newBufferWithLength:options:] starts zero-filled).
+    void zero_initialize();
 
 private:
     explicit Buffer(std::shared_ptr<Device> owner) : device(std::move(owner)) {}
@@ -416,6 +419,7 @@ struct AccelerationStructureTriangleGeometry {
     std::uint32_t triangle_count{};
     std::shared_ptr<Buffer> transform_buffer;
     std::uint64_t transform_offset{};
+    std::uint32_t transform_layout{0};   // MTLMatrixLayoutColumnMajor = 0, RowMajor = 1
     bool opaque{true};
 };
 
@@ -460,6 +464,12 @@ private:
     std::uint32_t bindless_slot_{};
     std::shared_ptr<Buffer> instance_masks_;
     bool instance_masks_packed_{};
+#ifdef VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME
+    // Lazy 1-instance identity wrapper TLAS used when a BLAS (primitive_acceleration_structure)
+    // is traced directly via bindless ray queries (e.g. local subsurface intersection).
+    VkAccelerationStructureKHR wrapper_tlas_{};
+    std::shared_ptr<Buffer> wrapper_tlas_storage_;
+#endif
 };
 
 struct AccelerationStructureBoundingBoxGeometry {

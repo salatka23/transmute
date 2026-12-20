@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -221,6 +222,11 @@ public:
     // Marks a preinitialized image in initial_layouts_ (no aspect uses it).
     static constexpr VkImageAspectFlags preinitialized_bit = 0x80000000U;
     void cancel_initial_layout(VkImage image);   // the image is destroyed before any submission
+    // Private buffers from -[MTLDevice newBufferWithLength:options:] must start
+    // zero-initialized per the Metal specification; queue vkCmdFillBuffer(0)
+    // before the next submission (zero-stall, coalesced with initial layouts).
+    void queue_initial_zero(VkBuffer buffer);
+    void cancel_initial_zero(VkBuffer buffer);   // the buffer is destroyed before any submission
     // Destroys `destroy` once the GPU completed everything submitted so far.
     void defer(std::function<void()> destroy);
     // Runs due deferred work (called by submit and the completion paths).
@@ -326,6 +332,7 @@ private:
     std::atomic<std::uint64_t> submitted_{0};
     std::mutex layout_mutex_;
     std::map<VkImage, VkImageAspectFlags> initial_layouts_;
+    std::set<VkBuffer> initial_zero_buffers_;
     std::mutex deferred_mutex_;
     std::deque<Deferred> deferred_;
     std::atomic<std::size_t> deferred_count_{0};

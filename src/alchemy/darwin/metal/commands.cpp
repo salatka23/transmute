@@ -2133,11 +2133,34 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
         };
         for (const auto& t : desc.triangles) {
             VkDeviceAddress vaddr{}, iaddr{}, taddr{};
-            std::uint64_t vavail{}, iavail{}, tavail{};
+            std::uint64_t vavail{}, iavail{};
             snapshot_input(t.vertex_buffer, t.vertex_offset, 0, vaddr, vavail);
             const std::uint64_t ib_bytes = t.triangle_count ? std::uint64_t{t.triangle_count} * 3 * (t.index_type == 0 ? 2 : 4) : 0;
             snapshot_input(t.index_buffer, t.index_offset, ib_bytes, iaddr, iavail);
-            snapshot_input(t.transform_buffer, t.transform_offset, 48, taddr, tavail);
+            if (t.transform_buffer && t.transform_buffer->length >= t.transform_offset + 48) {
+                std::array<std::uint8_t, 48> raw{};
+                if (const auto* p = t.transform_buffer->contents()) {
+                    std::memcpy(raw.data(), p + t.transform_offset, 48);
+                } else {
+                    t.transform_buffer->read(t.transform_offset, raw);
+                }
+                VkTransformMatrixKHR vk_tfm{};
+                if (t.transform_layout == 1) {
+                    // MTLMatrixLayoutRowMajor: already 3x4 row-major.
+                    std::memcpy(&vk_tfm, raw.data(), 48);
+                } else {
+                    // MTLMatrixLayoutColumnMajor (default): 4 columns of 3 floats -> 3x4 row-major.
+                    float cols[12]{};
+                    std::memcpy(cols, raw.data(), 48);
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 4; ++c)
+                            vk_tfm.matrix[r][c] = cols[c * 3 + r];
+                }
+                auto tfm_copy = Buffer::create(device, 48, {StorageMode::private_, 0});
+                tfm_copy->write(0, std::span(reinterpret_cast<const std::uint8_t*>(&vk_tfm), 48));
+                taddr = tfm_copy->address;
+                retain(std::move(tfm_copy));
+            }
             VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
             g.flags = t.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
