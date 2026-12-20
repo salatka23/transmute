@@ -49,3 +49,5 @@ EXPORTS
     GetFileType
     PeekNamedPipe
     GetModuleFileNameW
+    RemoveDirectoryW
+    MoveFileW

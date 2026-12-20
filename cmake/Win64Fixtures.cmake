@@ -185,3 +185,24 @@ endfunction()
 win64_resource_fixture(version)
 win64_import_library(resources_user32 "${runtime_tests}")
 win64_resource_fixture(resources "${guest_dir}/resources_user32.lib")
+
+set(installer "${PROJECT_SOURCE_DIR}/tests/win64/install")
+add_custom_command(OUTPUT "${guest_dir}/payload.res"
+    COMMAND "${Python3_EXECUTABLE}" "${installer}/package.py"
+        "${guest_dir}/edit.exe" "${guest_dir}/payload.res"
+    DEPENDS "${installer}/package.py" "${guest_dir}/edit.exe" VERBATIM)
+win64_fixture(setup SOURCE "${installer}/setup.c" HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/resources.lib" "${guest_dir}/advapi32.lib" "${guest_dir}/payload.res"
+    FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+# A genuine PE32 bootstrapper makes WoW64 detection independent of the loader.
+add_custom_command(OUTPUT "${guest_dir}/bootstrap32.exe" BYPRODUCTS "${guest_dir}/bootstrap32.obj"
+    COMMAND "${WIN64_clang}" --target=i686-pc-windows-msvc -O2 -ffreestanding -nostdinc
+        -c "${installer}/bootstrap32.c" -o "${guest_dir}/bootstrap32.obj"
+    COMMAND "${WIN64_lld_link}" /nologo /machine:x86 /nodefaultlib /timestamp:0 /entry:entry
+        /subsystem:windows "/out:${guest_dir}/bootstrap32.exe" "${guest_dir}/bootstrap32.obj"
+    DEPENDS "${installer}/bootstrap32.c" VERBATIM)
+add_custom_target(win64_fixture_bootstrap32 ALL DEPENDS "${guest_dir}/bootstrap32.exe")
+add_test(NAME win64_m6_install_cycle COMMAND "${Python3_EXECUTABLE}" "${installer}/cycle.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/setup.exe" "${guest_dir}/edit.exe"
+    "${guest_dir}/bootstrap32.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_install_cycle PROPERTIES TIMEOUT 90)
