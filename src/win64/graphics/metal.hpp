@@ -37,6 +37,7 @@ struct DrawResources {
     std::array<float, 4> blend_color{1,1,1,1};
     std::array<Image, 8> textures{};
     std::array<Sampling, 8> samplers{};
+    std::array<Vertices, 8> vertex_constants{}, pixel_constants{};
     Vertices indices;
     unsigned index_offset{}, index_size{};
     std::int32_t base_vertex{};
@@ -60,12 +61,16 @@ public:
     void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch);
     Shader compile(std::string_view msl, bool vertex);
     Vertices vertices(std::span<const std::byte> bytes);
+    void read_buffer(const Vertices& buffer, std::span<std::byte> bytes);
+    void update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes);
     Sampling sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w);
     std::uint64_t draw(const Image& image, const Shader& vertex, const Shader& pixel,
                        const Vertices& buffer, std::span<const Attribute> attributes,
                        const Viewport& viewport, unsigned stride, unsigned offset,
                        unsigned first, unsigned count, const DrawResources& resources = {});
     void upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch);
+    void upload_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
+                       std::span<const std::byte> source);
 
 private:
     struct Impl;

@@ -202,6 +202,20 @@ Vertices Queue::vertices(std::span<const std::byte> bytes) {
     }
 }
 
+// Every command completes before returning to the guest. The process owns
+// the only mappings and copies through guest memory, never Metal pointers.
+void Queue::read_buffer(const Vertices& buffer, std::span<std::byte> bytes) {
+    if (!buffer || bytes.size() != buffer->object.length)
+        throw std::invalid_argument("invalid Metal buffer read size");
+    std::memcpy(bytes.data(), buffer->object.contents, bytes.size());
+}
+
+void Queue::update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes) {
+    if (!buffer || offset > buffer->object.length || bytes.size() > buffer->object.length - offset)
+        throw std::invalid_argument("invalid Metal buffer write range");
+    std::memcpy(static_cast<std::byte*>(buffer->object.contents) + offset, bytes.data(), bytes.size());
+}
+
 Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w) {
     auto mode = [](Address address) {
         switch (address) {
@@ -247,8 +261,8 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             if ((size != 2 && size != 4) || index_offset % size ||
                 index_offset + std::uint64_t{count} * size > indices->object.length)
                 throw std::invalid_argument("index fetch outside Metal buffer");
-            // Immutable shared buffers permit a checked fetch range before
-            // any command is sent to Metal. Preserve negative base vertices.
+            // Submitted work is synchronous and the caller serializes buffer
+            // writes. Validate every signed base-vertex sum before submission.
             const auto* values = static_cast<const std::byte*>(indices->object.contents) + index_offset;
             last_vertex = 0;
             for (std::uint64_t i = 0; i < count; ++i) {
@@ -299,6 +313,10 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         [encoder setFrontFacingWinding:MTLWindingClockwise];
         [encoder setCullMode:MTLCullModeBack];
         for (unsigned i = 0; i < resources.textures.size(); ++i) {
+            if (const auto& constants = resources.vertex_constants[i])
+                [encoder setVertexBuffer:constants->object offset:0 atIndex:i+1];
+            if (const auto& constants = resources.pixel_constants[i])
+                [encoder setFragmentBuffer:constants->object offset:0 atIndex:i+1];
             if (const auto& tex = resources.textures[i])
                 [encoder setFragmentTexture:tex->object atIndex:i];
             if (const auto& sampler = resources.samplers[i])
@@ -326,6 +344,18 @@ void Queue::upload(const Image& image, std::span<const std::byte> source, std::s
     const auto rect = region(image, source.size(), row_pitch);
     @autoreleasepool {
         [image->object replaceRegion:rect mipmapLevel:0 withBytes:source.data() bytesPerRow:row_pitch];
+    }
+}
+
+void Queue::upload_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
+                          std::span<const std::byte> source) {
+    if (!image || !width || !height || x > image->object.width || width > image->object.width - x ||
+        y > image->object.height || height > image->object.height - y ||
+        source.size() != std::size_t(width)*height*4)
+        throw std::invalid_argument("invalid Metal subresource upload");
+    @autoreleasepool {
+        [image->object replaceRegion:MTLRegionMake2D(x,y,width,height) mipmapLevel:0
+                           withBytes:source.data() bytesPerRow:width*4];
     }
 }
 

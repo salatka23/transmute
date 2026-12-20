@@ -52,7 +52,7 @@ typedef struct {
     u32 magic,digest[4],version,size,parts,offset[3];
     u32 isgn,ilen; signature input;
     u32 osgn,olen; signature output;
-    u32 shdr,slen,words[26];
+    u32 shdr,slen,words[48];
 } program;
 _Static_assert(sizeof(signature)==88 && __builtin_offsetof(program,words)==244,"DXBC offsets");
 #define HEADER(n) 0x43425844,{0},1,244+4*(n),3,{44,140,236},0x4e475349,88

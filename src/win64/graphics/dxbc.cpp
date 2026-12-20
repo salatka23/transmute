@@ -92,6 +92,9 @@ struct Words {
 struct Lowering {
     Program program;
     Mask inputs, outputs, declared_in, declared_out, assigned, resources, samplers;
+    std::array<unsigned, 8> constant_sizes{};
+    std::bitset<64> written;
+    unsigned temporaries{};
     std::string body;
     bool vertex{};
 
@@ -130,6 +133,12 @@ struct Lowering {
         bool comma = inputs.any();
         for (unsigned i = 0; i < 8; ++i) {
             const auto slot = std::to_string(i);
+            if (program.constants[i]) {
+                if (comma) program.msl += ", ";
+                // Metal buffer zero holds the vertex stream.
+                program.msl += "constant float4* cb" + slot + " [[buffer(" + std::to_string(i+1) + ")]]";
+                comma = true;
+            }
             if (program.textures & (1u << i)) {
                 if (comma) program.msl += ", ";
                 program.msl += "texture2d<float> t" + slot + " [[texture(" + slot + ")]]";
@@ -153,6 +162,19 @@ struct Lowering {
 
     void declaration(unsigned opcode, Dword controls, Words& words) {
         check(body.empty());
+        if (opcode == 104) { // dcl_temps
+            check(!controls && !temporaries);
+            temporaries = words.read();
+            check(temporaries && temporaries <= written.size());
+            return;
+        }
+        if (opcode == 89) { // dcl_constantbuffer cbN[size], immediateIndexed
+            const auto buffer = operand(words, 0x208e46);
+            const auto size = words.read();
+            check(!controls && !constant_sizes[buffer] && size && size <= 4096);
+            constant_sizes[buffer] = size;
+            return;
+        }
         if (opcode == 88 || opcode == 90) {
             check(!vertex);
             if (opcode == 88) { // dcl_resource_texture2d, four float components
@@ -199,20 +221,33 @@ struct Lowering {
             }
             return expression + "))";
         }
-        // One-dimensional input register with a four-component swizzle.
-        check((token & ~0xff0u) == 0x101006);
+        const auto shape = token & ~0xff0u;
         const auto index = words.read();
-        check(index < 8 && declared_in[index]);
+        if (shape == 0x208006) {
+            const auto vector = words.read();
+            check(index < constant_sizes.size() && vector < constant_sizes[index]);
+            auto& count = program.constants[index];
+            count = std::max(count, std::uint16_t(vector+1));
+            return "cb" + std::to_string(index) + "[" + std::to_string(vector) + "]" + swizzle(token);
+        }
+        if (shape == 0x100006) {
+            check(index < temporaries && written[index]);
+            return "r" + std::to_string(index) + swizzle(token);
+        }
+        check(shape == 0x101006 && index < 8 && declared_in[index]);
         return "src.v" + std::to_string(index) + swizzle(token);
     }
 
     void instruction(Dword opcode, Dword controls, Words& words) {
-        if (opcode == 88 || opcode == 90 || opcode == 95 || opcode == 98 || opcode == 101 || opcode == 103)
+        if ((opcode >= 88 && opcode <= 90) || opcode == 95 || opcode == 98 ||
+            opcode == 101 || opcode == 103 || opcode == 104)
             return declaration(opcode, controls, words);
         check(!controls && (opcode == 54 || opcode == 0 || opcode == 56 || (!vertex && opcode == 69)));
         check(inputs == declared_in && outputs == declared_out);
-        const auto index = operand(words, 0x1020f2);
-        check(outputs[index]);
+        const auto dest = words.read(), index = words.read();
+        const bool temp = dest == 0x1000f2;
+        if (temp) check(index < temporaries);
+        else check(dest == 0x1020f2 && index < 8 && outputs[index]);
         auto expression = source(words);
         if (opcode == 69) { // sample dest, uv, texture, sampler
             const auto shape = words.read(), texture = words.read();
@@ -224,8 +259,15 @@ struct Lowering {
             expression = "t" + std::to_string(texture) + ".sample(s" + std::to_string(sampler) +
                          ", (" + expression + ").xy)" + swizzle(shape);
         } else if (opcode != 54) expression += (opcode == 0 ? " + " : " * ") + source(words);
-        body += (vertex ? "dst.v" + std::to_string(index) : std::string("dst")) + " = " + expression + ";\n";
-        assigned.set(index);
+        if (temp) {
+            if (!written[index]) body += "float4 ";
+            body += "r" + std::to_string(index);
+            written.set(index);
+        } else {
+            body += vertex ? "dst.v" + std::to_string(index) : std::string("dst");
+            assigned.set(index);
+        }
+        body += " = " + expression + ";\n";
     }
 
     Program run(Parts parts, Stage stage) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -21,6 +22,8 @@ struct Program {
     std::string msl;
     // Register masks for sampled PS textures and samplers, slots 0..7.
     std::uint8_t textures{}, samplers{};
+    // Highest referenced float4 index plus one, separately for each stage.
+    std::array<std::uint16_t, 8> constants{};
 };
 
 // Restricted DXContainer 1.0, SHDR shader model 4.0, float4 registers.

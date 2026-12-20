@@ -21,7 +21,8 @@ using Dword = std::uint32_t;
 using Name = std::string_view;
 constexpr Dword invalid = 0x80070057, no_interface = 0x80004002, bad_pointer = 0x80004003;
 constexpr Dword no_memory = 0x8007000e, unsupported = 0x887a0004, invalid_call = 0x887a0001;
-constexpr Dword render_target = 0x20, shader_resource = 8, staging = 3;
+constexpr Dword render_target = 0x20, shader_resource = 8, constant_buffer = 4;
+constexpr Dword dynamic = 2, staging = 3;
 constexpr Dword cpu_read = 0x20000, cpu_write = 0x10000;
 constexpr Dword rgba8 = 28, bgra8 = 87, view_texture2d = 4;
 constexpr Va graphics_budget = 512ull << 20;
@@ -63,6 +64,7 @@ struct Description {
     Dword width, height, mips, layers, format, samples, quality, usage, bind, cpu, misc;
     Va size() const { return Va{width} * height * 4; }
 };
+struct Box { Dword left, top, front, right, bottom, back; };
 struct Mapping { Va address{}; Dword pitch{}, size{}; };
 static_assert(sizeof(Guid) == 16 && sizeof(Description) == 44 && sizeof(Mapping) == 16);
 
@@ -160,7 +162,7 @@ struct DrawState {
     Va blend{};
     std::array<float, 4> blend_color{1,1,1,1};
     Dword sample_mask{UINT32_MAX};
-    std::array<Va, 8> resources{}, samplers{};
+    std::array<Va, 8> resources{}, samplers{}, vertex_constants{}, pixel_constants{};
     metal::Viewport viewport{};
 };
 
@@ -196,12 +198,13 @@ constexpr Slot device[] = {
     {38,"GetCreationFlags"}, {39,"GetDeviceRemovedReason"}, {40,"GetImmediateContext"}
 };
 constexpr Slot context[] = {
-    {3,"GetDevice"}, {8,"PSSetShaderResources"}, {9,"PSSetShader"}, {10,"PSSetSamplers"},
+    {3,"GetDevice"}, {7,"VSSetConstantBuffers"}, {8,"PSSetShaderResources"}, {9,"PSSetShader"}, {10,"PSSetSamplers"},
     {11,"VSSetShader"}, {12,"DrawIndexed"}, {13,"Draw"}, {14,"Map"}, {15,"Unmap"},
-    {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"}, {24,"IASetPrimitiveTopology"},
+    {16,"PSSetConstantBuffers"}, {17,"IASetInputLayout"}, {18,"IASetVertexBuffers"}, {19,"IASetIndexBuffer"}, {24,"IASetPrimitiveTopology"},
     {33,"OMSetRenderTargets"}, {35,"OMSetBlendState"}, {44,"RSSetViewports"},
-    {47,"CopyResource"}, {50,"ClearRenderTargetView"},
-    {73,"PSGetShaderResources"}, {75,"PSGetSamplers"}, {80,"IAGetIndexBuffer"},
+    {47,"CopyResource"}, {48,"UpdateSubresource"}, {50,"ClearRenderTargetView"},
+    {72,"VSGetConstantBuffers"}, {73,"PSGetShaderResources"}, {75,"PSGetSamplers"},
+    {77,"PSGetConstantBuffers"}, {80,"IAGetIndexBuffer"},
     {91,"OMGetBlendState"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
@@ -628,30 +631,43 @@ struct Graphics::Impl {
         return 0;
     }
 
-    Va map(Object& texture, Call& c) {
+    Va map(Object& obj, Call& c) {
         const auto mode = Dword(c.arg(3)), flags = Dword(c.arg(4));
         const auto out = c.arg(5);
-        const auto& desc = texture.desc;
-        if (!out || desc.usage != staging || Dword(c.arg(2)) || mode < 1 || mode > 3 ||
-            (flags & ~0x100000u) || (mode != 2 && !(desc.cpu & cpu_read)) ||
-            (mode != 1 && !(desc.cpu & cpu_write))) return invalid;
-        if (texture.mapping.address) return invalid_call;
+        if (!out || Dword(c.arg(2))) return invalid;
+        Dword pitch, size;
+        if (obj.kind == Buffer) {
+            const auto& desc = obj.buffer_desc;
+            // WRITE_NO_OVERWRITE in D3D11.0 applies only to VB/IB data.
+            if (desc.usage != dynamic || flags || (mode != 4 && mode != 5) ||
+                (mode == 5 && desc.bind == constant_buffer)) return invalid;
+            pitch = size = desc.size;
+        } else {
+            const auto& desc = obj.desc;
+            if (desc.usage != staging || mode < 1 || mode > 3 ||
+                (flags & ~0x100000u) || (mode != 2 && !(desc.cpu & cpu_read)) ||
+                (mode != 1 && !(desc.cpu & cpu_write))) return invalid;
+            pitch = (desc.width * 4 + 255) & ~255u;
+            size = pitch * desc.height;
+        }
+        if (obj.mapping.address) return invalid_call;
         // Guest memory is isolated. Its pitch need not match physical Metal
         // storage and no returned pointer can alias Darwin memory.
-        const auto pitch = (desc.width * 4 + 255) & ~255u;
-        const auto size = pitch * desc.height;
         const auto ptr = allocate(size);
         try {
-            if (mode != 2) {
+            if (mode == 5 || mode == 1 || mode == 3) {
                 std::vector<std::byte> data(size);
-                queue->read(texture.texture, data, pitch);
+                if (obj.kind == Buffer) queue->read_buffer(obj.buffer, data);
+                else {
+                    queue->read(obj.texture, data, pitch);
+                    stats.readback_bytes += obj.desc.size();
+                }
                 memory.write(ptr, data.data(), size);
-                stats.readback_bytes += desc.size();
             }
             Mapping mapped{ptr, pitch, size};
             memory.write(out, mapped);
-            texture.mapping = mapped;
-            texture.map_mode = mode;
+            obj.mapping = mapped;
+            obj.map_mode = mode;
         } catch (...) {
             vm.release(ptr);
             throw;
@@ -659,16 +675,47 @@ struct Graphics::Impl {
         return 0;
     }
 
-    void unmap(Object& texture) {
-        auto& mapping = texture.mapping;
+    void unmap(Object& obj) {
+        auto& mapping = obj.mapping;
         if (!mapping.address) throw Failure{invalid_call};
-        if (texture.map_mode != 1) {
+        if (obj.map_mode != 1) {
             std::vector<std::byte> data(mapping.size);
             memory.read(mapping.address, data.data(), data.size());
-            queue->upload(texture.texture, data, mapping.pitch);
+            if (obj.kind == Buffer) queue->update_buffer(obj.buffer, 0, data);
+            else queue->upload(obj.texture, data, mapping.pitch);
         }
         vm.release(mapping.address);
         mapping = {};
+        obj.map_mode = 0;
+    }
+
+    Va update_subresource(Object& ctx, Call& c) {
+        auto& dst = get(c.arg(1), KindCount, ctx.device);
+        if (Dword(c.arg(2)) || dst.mapping.address ||
+            !((dst.kind == Buffer && !dst.buffer_desc.usage) || (dst.kind == Texture && !dst.desc.usage)))
+            throw std::runtime_error("D3D11 UpdateSubresource requires an unmapped default resource");
+        const bool buffer = dst.kind == Buffer;
+        const Dword width = buffer ? dst.buffer_desc.size : dst.desc.width;
+        const Dword height = buffer ? 1 : dst.desc.height;
+        const auto box = c.arg(3) ? memory.read<Box>(c.arg(3)) : Box{0,0,0,width,height,1};
+        if (box.left >= box.right || box.top >= box.bottom || box.front >= box.back) return 0;
+        if (box.right > width || box.bottom > height || box.back > 1 || !c.arg(4))
+            throw std::runtime_error("D3D11 invalid UpdateSubresource region");
+        if (buffer) {
+            if (dst.buffer_desc.bind == constant_buffer && c.arg(3))
+                throw std::runtime_error("D3D11 constant buffer requires a full update");
+            std::vector<std::byte> data(box.right - box.left);
+            memory.read(c.arg(4), data.data(), data.size());
+            queue->update_buffer(dst.buffer, box.left, data);
+        } else {
+            const auto pitch = Dword(c.arg(5)), row = (box.right - box.left)*4;
+            if (pitch < row) throw std::runtime_error("D3D11 short UpdateSubresource source pitch");
+            std::vector<std::byte> data(row * (box.bottom - box.top));
+            for (Va y = 0; y < box.bottom - box.top; ++y)
+                memory.read(c.arg(4) + y*pitch, data.data() + y*row, row);
+            queue->upload_region(dst.texture, box.left, box.top, box.right - box.left, box.bottom - box.top, data);
+        }
+        return 0;
     }
 
     dxbc::Program program(Va address, Va length, dxbc::Stage stage) {
@@ -736,16 +783,19 @@ struct Graphics::Impl {
     Va create_buffer(Va d, Call& c) {
         const auto out = c.arg(3);
         if (out) memory.write(out, Va{});
+        if (!c.arg(1)) return invalid;
         const auto desc = memory.read<BufferDescription>(c.arg(1));
-        if (!desc.size || !c.arg(2)) return invalid;
-        if (!desc.bind || (desc.bind & ~3u) || desc.usage > 1 || desc.cpu || desc.misc || desc.stride)
-            return unsupported;
-        const auto source = memory.read<Va>(c.arg(2));
-        if (!source) return invalid;
+        if (!desc.size || (desc.usage == 1 && !c.arg(2))) return invalid;
+        if ((desc.bind & constant_buffer) && (desc.bind != constant_buffer || desc.size % 16 || desc.size > 65536))
+            return invalid;
+        if (!desc.bind || (desc.bind & ~7u) || desc.usage > dynamic || desc.misc || desc.stride) return unsupported;
+        if (desc.cpu != (desc.usage == dynamic ? cpu_write : 0)) return invalid;
+        const auto source = c.arg(2) ? memory.read<Va>(c.arg(2)) : 0;
+        if (c.arg(2) && !source) return invalid;
         if (!out) return 1;
         if (allocated_bytes + desc.size > graphics_budget) return no_memory;
         std::vector<std::byte> data(desc.size);
-        memory.read(source, data.data(), data.size());
+        if (source) memory.read(source, data.data(), data.size());
         auto buffer = queue->vertices(data);
         const auto p = create(Buffer, d);
         auto& o = get(p);
@@ -768,17 +818,20 @@ struct Graphics::Impl {
             if (object) release(object);
         for (auto id : state.resources) if (id) release(id);
         for (auto id : state.samplers) if (id) release(id);
+        for (auto id : state.vertex_constants) if (id) release(id);
+        for (auto id : state.pixel_constants) if (id) release(id);
     }
 
     void shader_bindings(Name op, Object& ctx, Call& c) {
         const auto first = Dword(c.arg(1)), count = Dword(c.arg(2));
         if (!count) return;
-        const bool sampling = op.ends_with("Samplers");
+        const bool constants = op.ends_with("ConstantBuffers"), sampling = op.ends_with("Samplers");
         auto& state = ctx.bindings;
-        auto& slots = sampling ? state.samplers : state.resources;
+        auto& slots = constants ? (op.starts_with("VS") ? state.vertex_constants : state.pixel_constants)
+                                : (sampling ? state.samplers : state.resources);
         if (first >= slots.size() || count > slots.size() - first)
-            throw std::runtime_error("D3D11 pixel input slot out of range");
-        if (op.starts_with("PSGet")) {
+            throw std::runtime_error("D3D11 shader input slot out of range");
+        if (op.substr(2, 3) == "Get") {
             memory.write(c.arg(3), slots.data() + first, count*sizeof(Va));
             for (Dword i = 0; i < count; ++i)
                 if (auto id = slots[first+i]) ++get(id).references;
@@ -786,12 +839,14 @@ struct Graphics::Impl {
         }
         std::array<Va, 8> values{};
         memory.read(c.arg(3), values.data(), count*sizeof(Va));
-        auto kind = sampling ? Sampler : ShaderView;
+        auto kind = constants ? Buffer : sampling ? Sampler : ShaderView;
         for (Dword i = 0; i < count; ++i) {
             if (!values[i]) continue;
             const auto& obj = get(values[i], kind, ctx.device);
+            if (constants && obj.buffer_desc.bind != constant_buffer)
+                throw std::runtime_error("D3D11 expected constant buffer");
             // A resource bound for output cannot be read in the same pass.
-            if (!sampling && state.target && obj.resource == get(state.target).resource) values[i] = 0;
+            if (kind == ShaderView && state.target && obj.resource == get(state.target).resource) values[i] = 0;
         }
         for (Dword i = 0; i < count; ++i) set(slots[first+i], values[i], kind, ctx.device);
     }
@@ -819,6 +874,24 @@ struct Graphics::Impl {
                 throw std::runtime_error("D3D11.Draw unmatched shader varying");
         }
         metal::DrawResources resources;
+        if (vb.mapping.address) throw std::runtime_error("D3D11 mapped vertex buffer");
+        auto bind_constants = [&](const dxbc::Program& program, const auto& slots, auto& buffers) {
+            for (unsigned i = 0; i < slots.size(); ++i) {
+                if (!program.constants[i]) continue;
+                auto label = [&] {
+                    const char* stage = program.stage == dxbc::Stage::Vertex ? "VS" : "PS";
+                    return std::string(stage) + " constant buffer b" + std::to_string(i);
+                };
+                if (!slots[i]) throw std::runtime_error("D3D11 unbound " + label());
+                const auto& obj = get(slots[i], Buffer, ctx.device);
+                if (obj.mapping.address) throw std::runtime_error("D3D11 mapped " + label());
+                if (obj.buffer_desc.size < program.constants[i]*16u)
+                    throw std::runtime_error("D3D11 short " + label());
+                buffers[i] = obj.buffer;
+            }
+        };
+        bind_constants(vs.program, state.vertex_constants, resources.vertex_constants);
+        bind_constants(ps.program, state.pixel_constants, resources.pixel_constants);
         if (state.blend) resources.blend = blending(get(state.blend, BlendState, ctx.device).blend_desc->targets[0]);
         resources.blend_color = state.blend_color;
         // All supported textures are single-sample. Masking sample zero
@@ -826,7 +899,9 @@ struct Graphics::Impl {
         if (!(state.sample_mask & 1)) resources.blend.write_mask = 0;
         if (indexed) {
             if (!state.indices) throw std::runtime_error("D3D11.DrawIndexed requires an index buffer");
-            resources.indices = get(state.indices, Buffer, ctx.device).buffer;
+            auto& indices = get(state.indices, Buffer, ctx.device);
+            if (indices.mapping.address) throw std::runtime_error("D3D11 mapped index buffer");
+            resources.indices = indices.buffer;
             resources.index_size = state.index_format == 57 ? 2 : 4;
             resources.index_offset = state.index_offset;
             resources.base_vertex = base;
@@ -852,7 +927,7 @@ struct Graphics::Impl {
         auto& state = ctx.bindings;
         if (op == "Draw") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)));
         else if (op == "DrawIndexed") draw(ctx, Dword(c.arg(1)), Dword(c.arg(2)), true, std::int32_t(c.arg(3)));
-        else if (op == "PSSetShaderResources" || op == "PSSetSamplers" ||
+        else if (op.ends_with("ConstantBuffers") || op == "PSSetShaderResources" || op == "PSSetSamplers" ||
                  op == "PSGetShaderResources" || op == "PSGetSamplers") shader_bindings(op, ctx, c);
         else if (op == "ClearState") clear_state(ctx);
         else if (op == "IASetInputLayout") set(state.layout, c.arg(1), Layout, ctx.device);
@@ -928,8 +1003,10 @@ struct Graphics::Impl {
             ++stats.metal_commands;
             return 0;
         }
+        if (op == "UpdateSubresource") return update_subresource(ctx, c);
         if (op != "Map" && op != "Unmap" && op != "CopyResource") return pipeline(op, ctx, c);
-        auto& dst = get(c.arg(1), Texture, ctx.device);
+        auto& dst = get(c.arg(1), KindCount, ctx.device);
+        if (dst.kind != Texture && (dst.kind != Buffer || op == "CopyResource")) return invalid;
         if (op == "Map") return map(dst, c);
         if (op == "Unmap") {
             if (Dword(c.arg(2))) return invalid;
