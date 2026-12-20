@@ -18,6 +18,7 @@
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
 #include "win64/runtime/once.hpp"
+#include "win64/runtime/clipboard.hpp"
 #include "win64/runtime/streams.hpp"
 #include "win64/runtime/library_paths.hpp"
 
@@ -83,6 +84,7 @@ private:
     Automation automation_{vm_};
     Platform platform_{vm_};
     Gui gui_{&resources_};
+    Clipboard clipboard_{vm_,gui_};
     Digests digests_;
     Graphics graphics_{memory_,vm_};
     std::unique_ptr<PersistentCache> cache_;

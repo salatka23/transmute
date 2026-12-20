@@ -1,0 +1,21 @@
+LIBRARY user32.dll
+EXPORTS
+    RegisterClipboardFormatW
+    RegisterClipboardFormatA
+    GetClipboardFormatNameW
+    AddClipboardFormatListener
+    RemoveClipboardFormatListener
+    GetClipboardSequenceNumber
+    GetClipboardOwner
+    GetOpenClipboardWindow
+    OpenClipboard
+    CloseClipboard
+    EmptyClipboard
+    SetClipboardData
+    GetClipboardData
+    IsClipboardFormatAvailable
+    CountClipboardFormats
+    EnumClipboardFormats
+    SetClipboardViewer
+    ChangeClipboardChain
+    GetClipboardViewer

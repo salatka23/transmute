@@ -32,7 +32,12 @@ public:
     Va allocate(std::size_t bytes, bool zero = false);
     bool release(Va address);
     Va resize(Va address, std::size_t bytes, bool zero = false);
-    Va allocation_size(Va address) const; // SIZE_T(-1) for an invalid pointer
+    Va allocation_size(Va address) const;
+
+    // SetClipboardData transfers a movable allocation to the system. The
+    // guest can still read it with GlobalLock, but cannot resize or free it.
+    bool take_global(Va handle);
+    void release_global(Va handle); // SIZE_T(-1) for an invalid pointer
 
 private:
     struct Impl;

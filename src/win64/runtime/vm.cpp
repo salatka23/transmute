@@ -314,6 +314,7 @@ struct VirtualMemory::Impl {
     struct Movable {
         Va address;
         Word locks{};
+        bool system_owned{};
     };
     std::map<Va, Movable> movable;
     Va vm_hint = vm_start;
@@ -492,6 +493,10 @@ struct VirtualMemory::Impl {
         const auto it = movable.find(key);
         const bool moves = it != movable.end();
         const auto pointer = moves ? it->second.address : key;
+        if (moves && it->second.system_owned && (name == "Free" || name == "ReAlloc")) {
+            call.error(5);
+            return name == "Free" ? key : 0;
+        }
         if (name == "Free") {
             if (!heap.release(memory, pointer)) {
                 call.error(invalid_handle);
@@ -685,6 +690,24 @@ Va VirtualMemory::resize(Va address, std::size_t bytes, bool zero) {
         return 0;
     }
     return heap.resize(impl_->memory, address, bytes, zero, false);
+}
+
+bool VirtualMemory::take_global(Va handle) {
+    std::lock_guard lock(impl_->mutex);
+    auto it = impl_->movable.find(handle);
+    if (it == impl_->movable.end() || it->second.system_owned) return false;
+    it->second.system_owned = true;
+    return true;
+}
+
+void VirtualMemory::release_global(Va handle) {
+    std::lock_guard lock(impl_->mutex);
+    auto it = impl_->movable.find(handle);
+    if (it == impl_->movable.end() || !it->second.system_owned) return;
+    auto& heap = impl_->heaps.at(process_heap);
+    heap.release(impl_->memory,it->second.address);
+    heap.release(impl_->memory,handle-2);
+    impl_->movable.erase(it);
 }
 
 Va VirtualMemory::allocation_size(Va address) const {

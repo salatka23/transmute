@@ -172,6 +172,12 @@ foreach(program window edit desktop fonts controls subclass events)
     win64_integration(m5_${program} ${program})
 endforeach()
 
+win64_import_library(clipboard "${gui_tests}")
+win64_fixture(clipboard SOURCE "${gui_tests}/clipboard.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/clipboard.lib"
+    HEADERS "${api_header}")
+win64_integration(m5_clipboard clipboard)
+
 function(win64_resource_fixture name)
     set(script "${runtime_tests}/${name}.py")
     set(resource "${guest_dir}/${name}.res")

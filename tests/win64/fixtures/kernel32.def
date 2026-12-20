@@ -9,6 +9,11 @@ EXPORTS
     GetProcAddress
     FreeLibrary
     GetModuleHandleW
+    GlobalAlloc
+    GlobalFree
+    GlobalSize
+    GlobalLock
+    GlobalUnlock
     InitOnceInitialize
     InitOnceBeginInitialize
     InitOnceComplete
