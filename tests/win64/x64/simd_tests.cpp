@@ -185,6 +185,25 @@ void vex() {
     for (unsigned i = 0; i < 8; ++i) require(t.get<float>(4,i) == 9, "AVX lane arithmetic");
     t.run({0xc5,0xe9,0xef,0xcb}); // vpxor xmm1,xmm2,xmm3
     require(t.get<float>(1) == 8 && t.get<Va>(1,2) == 0, "VEX.128 clears high half");
+    for (unsigned i = 0; i < 16; ++i) {
+        t.cpu.xmm[1][i] = i;
+        t.cpu.xmm[2][i] = i + 16;
+        t.cpu.ymm_hi[2][i] = i + 32;
+    }
+    t.run({0xc4,0xe3,0x75,0x38,0xd2,1}); // vinserti128 ymm2,ymm1,xmm2,1
+    for (unsigned i = 0; i < 16; ++i) {
+        require(t.cpu.xmm[2][i] == i && t.cpu.ymm_hi[2][i] == 16 + i, "aliased VINSERTI128");
+    }
+    t.run({0xc4,0xe3,0x7d,0x19,0xd2,1}); // vextractf128 xmm2,ymm2,1
+    require(t.cpu.xmm[2][0] == 16 && t.cpu.xmm[2][15] == 31 && !t.get<Va>(2,2), "VEXTRACTF128");
+    t.run({0xc4,0xe2,0x7d,0x79,0xd1}); // vpbroadcastw ymm2,xmm1
+    for (unsigned i = 0; i < 16; ++i) require(t.get<std::uint16_t>(2,i) == 0x100, "VPBROADCASTW");
+    t.cpu.gpr[Rcx] = data + page_size - 16;
+    t.memory.write<Va>(t.cpu.gpr[Rcx], 0x1020304050607080);
+    t.memory.write<Va>(t.cpu.gpr[Rcx]+8, 0x8192a3b4c5d6e7f8);
+    t.run({0xc4,0xe2,0x7d,0x1a,0x11}); // vbroadcastf128 ymm2,[rcx]
+    require(t.get<Va>(2,2) == 0x1020304050607080 && t.get<Va>(2,3) == 0x8192a3b4c5d6e7f8,
+            "VBROADCASTF128 memory width");
     t.run({0xc5,0xf8,0x77}); // vzeroupper
     require(t.get<float>(4) == 9 && t.get<Va>(4,2) == 0 && t.get<Va>(2,3) == 0, "VZEROUPPER");
 }

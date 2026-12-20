@@ -507,11 +507,25 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
     const auto p = d.variant >> 8;
     Vector out;
     if (d.simd_map == 3) {
+        if (op == 0x18 || op == 0x38) { // VINSERTF128, VINSERTI128
+            out = a;
+            std::memcpy(&out.bytes[16 * (d.aux.imm & 1)],b.bytes.data(),16);
+            return out;
+        }
+        if (op == 0x19 || op == 0x39) { // VEXTRACTF128, VEXTRACTI128
+            std::memcpy(out.bytes.data(),&b.bytes[16 * (d.aux.imm & 1)],16);
+            return out;
+        }
         if (op == 0x0f) return shuffle(d,a,b);
         if (op >= 8 && op <= 11) return op & 1 ? floating<double>(cpu,d,a,b) : floating<float>(cpu,d,a,b);
         return insert_extract(d,a,b);
     }
     if (d.simd_map == 2) {
+        if ((op >= 0x18 && op <= 0x1a) || (op >= 0x58 && op <= 0x5a) || op == 0x78 || op == 0x79) {
+            const unsigned bytes = d.src.width / 8;
+            for (unsigned i = 0; i < n; i += bytes) std::memcpy(&out.bytes[i],b.bytes.data(),bytes);
+            return out;
+        }
         if (op == 0x17) { // PTEST
             Word both{}, other{};
             for (unsigned i = 0; i < n; ++i) {

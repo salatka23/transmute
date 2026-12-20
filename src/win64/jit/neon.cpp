@@ -20,7 +20,9 @@ constexpr U vector_at(unsigned reg, unsigned half) {
 }
 
 void load_vector(Code& a, U v, U base, U offset, U bits = 128) {
-    if (bits == 32) a.mem(0xbd400000, v, base, offset, 4);
+    if (bits == 8) a.mem(0x3d400000, v, base, offset, 1);
+    else if (bits == 16) a.mem(0x7d400000, v, base, offset, 2);
+    else if (bits == 32) a.mem(0xbd400000, v, base, offset, 4);
     else if (bits == 64) a.mem(0xfd400000, v, base, offset, 8);
     else a.mem(0x3dc00000, v, base, offset, 16);
 }
@@ -152,8 +154,61 @@ void floating_mask(Code& a, bool doubles, unsigned half) {
     else a.rr(0x2a000000 | ((doubles ? 2u : 4u) << 10),12,12,9,false);
 }
 
+bool broadcast(const Decoded& d) {
+    if (d.simd_map != 2 || !d.vex) return false;
+    switch (d.variant) {
+    case 0x6618: case 0x6619: case 0x661a: case 0x6658:
+    case 0x6659: case 0x665a: case 0x6678: case 0x6679: return true;
+    default: return false;
+    }
+}
+
+bool lane_transfer(const Decoded& d) {
+    return d.simd_map == 3 && d.vex && (d.variant == 0x6618 || d.variant == 0x6619 ||
+                                          d.variant == 0x6638 || d.variant == 0x6639);
+}
+
+// These instructions transfer a lane between the two 128-bit halves.
+// Read every source first to handle destination/source aliasing.
+void transfer(Code& a, const Decoded& d, U cpu, U frame) {
+    const auto index = static_cast<U>(d.aux.imm & 1);
+    const auto& src = d.src;
+    const auto& dst = d.dst;
+    if (lane_transfer(d) && (d.variant & 1)) {
+        load_vector(a,0,cpu,vector_at(src.reg,index));
+        if (dst.kind == Kind::Mem) store_vector(a,0,frame,scratch);
+        else {
+            store_vector(a,0,cpu,vector_at(dst.reg,0));
+            a.emit(0x6f00e400); // zero upper half
+            store_vector(a,0,cpu,vector_at(dst.reg,1));
+        }
+        return;
+    }
+    if (src.kind == Kind::Xmm) load_vector(a,1,cpu,vector_at(src.reg,0));
+    else load_vector(a,1,frame,scratch,src.width);
+    if (broadcast(d)) {
+        if (src.width == 128) a.emit(0x4ea11c20); // MOV v0,v1
+        else a.emit(0x4e000420 | ((src.width/8) << 16)); // DUP v0,v1[0]
+        store_vector(a,0,cpu,vector_at(dst.reg,0));
+        if (d.vector_bits == 128) a.emit(0x6f00e400);
+        store_vector(a,0,cpu,vector_at(dst.reg,1));
+    } else {
+        load_vector(a,0,cpu,vector_at(d.vvvv,index ^ 1));
+        store_vector(a,0,cpu,vector_at(dst.reg,index ^ 1));
+        store_vector(a,1,cpu,vector_at(dst.reg,index));
+    }
+}
+
 void operation(Code& a, const Decoded& d) {
     if (const auto word = binary_word(d)) return a.emit(word);
+    if (d.simd_map == 3 && d.variant == 0x660f) { // PALIGNR
+        const auto count = static_cast<U>(d.aux.imm);
+        if (count < 16) return a.emit(0x6e000020 | (count << 11)); // EXT v0,v1,v0,#count
+        if (count >= 32) return a.emit(0x6f00e400);
+        a.emit(0x6f00e402);
+        return a.emit(0x6e020000 | ((count - 16) << 11)); // EXT v0,v0,v2,#(count-16)
+    }
+
     if (d.simd_map == 2 && d.variant == 0x6600) { // PSHUFB
         a.emit(0x4f04e5e2); // MOVI v2.16B,#0x8f
         a.emit(0x4e221c21); // AND v1.16B,v1.16B,v2.16B
@@ -194,7 +249,8 @@ void operation(Code& a, const Decoded& d) {
 } // namespace
 
 bool neon_supported(const Decoded& d) {
-    if (binary_word(d)) return true;
+    if (binary_word(d) || broadcast(d) || lane_transfer(d)) return true;
+    if (d.simd_map == 3) return d.variant == 0x660f;
     if (d.simd_map == 2) return d.variant == 0x6600;
     if (d.simd_map != 1) return false;
     switch (d.variant) {
@@ -245,6 +301,7 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
 }
 
 void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
+    if (broadcast(d) || lane_transfer(d)) return transfer(a,d,cpu,frame);
     if (d.simd_map == 1 && d.variant == 0x77) {
         a.emit(0x6f00e400); // MOVI v0.2D,#0
         for (unsigned r = 0; r < 16; ++r) {

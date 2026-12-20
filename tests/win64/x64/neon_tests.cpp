@@ -90,6 +90,47 @@ void known_answers(Pair& pair) {
 
 }
 
+void lanes(Pair& pair) {
+    Cpu cpu;
+    for (unsigned i = 0; i < 16; ++i) {
+        cpu.xmm[1][i] = i;
+        cpu.xmm[2][i] = i + 16;
+        cpu.ymm_hi[1][i] = i + 32;
+        cpu.ymm_hi[2][i] = i + 48;
+    }
+    const Bytes align{0xc4,0xe3,0x75,0x0f,0xd2,15}; // vpalignr ymm2,ymm1,ymm2,15
+    pair.install(align);
+    pair.compare(cpu,align);
+    check(cpu.xmm[2][0] == 31 && cpu.xmm[2][1] == 0 && cpu.ymm_hi[2][0] == 63 &&
+          cpu.ymm_hi[2][1] == 32, "VPALIGNR must not cross 128-bit lanes");
+    const Bytes insert{0xc4,0xe3,0x75,0x38,0xd2,1};
+    pair.install(insert);
+    pair.compare(cpu,insert);
+    check(cpu.xmm[2][0] == 0 && cpu.ymm_hi[2][0] == 31, "VINSERTI128 source alias");
+    const Bytes extract{0xc4,0xe3,0x7d,0x39,0xd2,1};
+    pair.install(extract);
+    pair.compare(cpu,extract);
+    check(cpu.xmm[2][0] == 31 && !cpu.ymm_hi[2][0], "VEXTRACTI128 must clear upper half");
+
+    cpu.gpr[Rcx] = data + page_size - 1;
+    pair.reference.write<std::uint8_t>(cpu.gpr[Rcx],0xc7);
+    pair.translated.write<std::uint8_t>(cpu.gpr[Rcx],0xc7);
+    const Bytes broadcast{0xc4,0xe2,0x7d,0x78,0x11}; // vpbroadcastb ymm2,[rcx]
+    pair.install(broadcast);
+    pair.compare(cpu,broadcast);
+    check(cpu.xmm[2][0] == 0xc7 && cpu.ymm_hi[2][15] == 0xc7, "VPBROADCASTB page edge");
+    cpu.gpr[Rcx] = data + 57;
+    const Bytes write{0xc4,0xe3,0x7d,0x39,0x11,1}; // vextracti128 [rcx],ymm2,1
+    pair.install(write);
+    pair.compare(cpu,write);
+    check(pair.translated.read<Va>(data+65) == 0xc7c7c7c7c7c7c7c7 && !pair.translated.read<Va>(data+73),
+          "VEXTRACTI128 must write exactly 16 bytes");
+    const Bytes repeat{0xc4,0xe2,0x7d,0x5a,0x19}; // vbroadcasti128 ymm3,[rcx]
+    pair.install(repeat);
+    pair.compare(cpu,repeat);
+    check(cpu.xmm[3][0] == 0xc7 && cpu.ymm_hi[3][15] == 0xc7, "VBROADCASTI128");
+}
+
 void differential(Pair& pair) {
     std::mt19937_64 random(0x5eed'2026u);
     std::vector<Bytes> forms{
@@ -119,6 +160,16 @@ void differential(Pair& pair) {
         }
         forms.push_back({0x66,0x0f,0x73,0xd8,count});
         forms.push_back({0x66,0x0f,0x73,0xf8,count});
+    }
+    for (std::uint8_t op : {0x18,0x19,0x58,0x59,0x78,0x79}) {
+        forms.push_back({0xc4,0xe2,0x7d,op,0xd1});
+        if (op != 0x19) forms.push_back({0xc4,0xe2,0x79,op,0xd1});
+    }
+    for (std::uint8_t index : {0,1,7,15,16,17,31,32,255}) {
+        forms.push_back({0x66,0x0f,0x3a,0x0f,0xd1,index});
+        forms.push_back({0xc4,0xe3,0x75,0x0f,0xd2,index});
+        for (std::uint8_t op : {0x18,0x38}) forms.push_back({0xc4,0xe3,0x75,op,0xd2,index});
+        for (std::uint8_t op : {0x19,0x39}) forms.push_back({0xc4,0xe3,0x7d,op,0xd2,index});
     }
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
@@ -156,19 +207,26 @@ void memory(Pair& pair) {
     pair.install(store);
     pair.compare(cpu,store);
     check(pair.translated.read<decltype(bytes)>(cpu.gpr[Rcx]) == bytes, "unaligned AVX store");
-    cpu.gpr[Rcx] = data + page_size - 16;
-    cpu.rip = code;
-    bool fault = false;
-    try { pair.jit.step(cpu,1); }
-    catch (const MemoryFault& e) { fault = e.access == Write && e.address == data + page_size; }
-    check(fault && cpu.rip == code && pair.translated.read<Va>(cpu.gpr[Rcx]) == 0,
-          "partial store across a non-writable page");
-    pair.install({0x0f,0x28,0x01}); // movaps xmm0,[rcx]
-    cpu.gpr[Rcx] = data + 1;
-    fault = false;
-    try { pair.jit.step(cpu,1); }
-    catch (const CpuFault& e) { fault = e.code == 0xc0000005 && e.address == code; }
-    check(fault && cpu.rip == code, "misaligned MOVAPS accepted");
+    for (const Bytes& faulting : {store,Bytes{0xc4,0xe3,0x7d,0x39,0x11,1},Bytes{0x0f,0x28,0x01}}) {
+        Bytes block{0x83,0xc3,1}; // add ebx,1
+        block.insert(block.end(),faulting.begin(),faulting.end());
+        block.insert(block.end(),{0x31,0xc0});
+        pair.install(block);
+        const bool aligned = faulting.front() == 0x0f; // MOVAPS
+        cpu.rip = code;
+        cpu.gpr[Rbx] = 0x7fffffff;
+        cpu.gpr[Rcx] = aligned ? data + 1 : data + page_size - 8;
+        pair.translated.write<Va>(data + page_size - 8,0x1122334455667788);
+        const auto retired = pair.jit.counters().jit_instructions;
+        bool fault = false;
+        try { pair.jit.step(cpu,3); }
+        catch (const MemoryFault& e) { fault = !aligned && e.access == Write && e.address == data + page_size; }
+        catch (const CpuFault& e) { fault = aligned && e.code == 0xc0000005 && e.address == code + 3; }
+        check(fault && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+              pair.jit.counters().jit_instructions == retired + 1 &&
+              pair.translated.read<Va>(data + page_size - 8) == 0x1122334455667788,
+              "imprecise SIMD memory fault or partial store");
+    }
 }
 
 } // namespace
@@ -176,6 +234,7 @@ void memory(Pair& pair) {
 int main() try {
     Pair pair;
     known_answers(pair);
+    lanes(pair);
     differential(pair);
     memory(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON JIT");

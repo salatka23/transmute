@@ -428,6 +428,12 @@ private:
             if (b == 0 || b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x29 || b == 0x37 ||
                 (b >= 0x38 && b <= 0x40)) {
                 // Both vector operands have the selected vector length.
+            } else if (d_.vex && ((b >= 0x18 && b <= 0x1a) || (b >= 0x58 && b <= 0x5a) ||
+                                  b == 0x78 || b == 0x79)) {
+                if (d_.rex_w || d_.vvvv || ((b == 0x19 || b == 0x1a || b == 0x5a) && vl != 256))
+                    fail("invalid VEX broadcast");
+                memory_only = b == 0x1a || b == 0x5a;
+                rm_bits = (b >= 0x78 ? 8u : 32u) << (b & 3);
             } else if ((b >= 0x20 && b <= 0x25) || (b >= 0x30 && b <= 0x35)) {
                 constexpr unsigned expansion[]{2, 4, 8, 2, 4, 2};
                 rm_bits = vl / expansion[b & 7];
@@ -438,6 +444,10 @@ private:
                 to_rm = rm_gpr = true;
                 memory_bits = b == 0x16 ? integer : b == 0x17 ? 32 : 8u << (b - 0x14);
                 rm_bits = std::max(memory_bits, 32u);
+            } else if (d_.vex && (b == 0x18 || b == 0x19 || b == 0x38 || b == 0x39)) {
+                if (vl != 256 || d_.rex_w || ((b & 1) && d_.vvvv)) fail("invalid VEX lane operation");
+                to_rm = b & 1;
+                rm_bits = 128;
             } else if (b == 0x20 || b == 0x22) {
                 rm_gpr = true;
                 rm_bits = b == 0x20 ? 32 : integer;
