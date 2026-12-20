@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1030,6 +1031,15 @@ Va Bitmaps::get_object(Call& c) {
 
 void Bitmaps::prepare(Va id, Rect area) { impl_->sync(id, area, false); }
 void Bitmaps::publish(Va id, Rect area) { impl_->sync(id, area, true); }
+void Bitmaps::blend_row(Va id, Rect line, std::span<Color> row, bool store) {
+    auto& bitmap = impl_->object(id);
+    auto bounds = bitmap.surface.area();
+    if (line.empty() || line.left < 0 || line.top < 0 || line.right > bounds.right ||
+        line.bottom > bounds.bottom || line.bottom - line.top != 1 ||
+        std::size_t(line.right - line.left) != row.size())
+        throw std::logic_error("invalid bitmap row transfer");
+    bitmap.blend_row(line, row, store);
+}
 
 std::optional<offscreen::Size> Bitmaps::item_size(Va id, int index) const {
     auto list = impl_->lists.find(id);

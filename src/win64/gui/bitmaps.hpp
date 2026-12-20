@@ -43,6 +43,8 @@ public:
     // rectangle, and publish only touched pixels before returning to x64.
     void prepare(Va id, offscreen::Rect area);
     void publish(Va id, offscreen::Rect area);
+    // Transfer a single clipped row, retaining alpha for a 32-bit bitmap.
+    void blend_row(Va id, offscreen::Rect line, std::span<offscreen::Color> row, bool store);
 
 private:
     struct Impl;

@@ -2654,6 +2654,14 @@ std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {
 
 GuiStats Gui::statistics() const { return impl_->stats; }
 
+bool Gui::with_dc(Va handle, const std::function<void(const gdi::Target&,gdi::Bitmaps&)>& visit) {
+    if (!offscreen::main_thread()) return false;
+    const auto dc = impl_->target(handle);
+    if (!dc.surface) return false;
+    visit(dc,impl_->bitmaps);
+    return true;
+}
+
 void Gui::script(std::vector<GuiCommand> commands) {
     std::deque<GuiCommand> checked;
     for (auto& item : commands) {

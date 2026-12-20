@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -13,6 +14,7 @@
 namespace transmute::win64 {
 
 class ResourceApi;
+namespace gdi { struct Target; class Bitmaps; }
 
 // Scalar, process-local messages for the offscreen guest queue. Class names
 // are matched at delivery so a script can span creation of new controls.
@@ -41,6 +43,10 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
     GuiStats statistics() const;
+
+    // A native compositor may borrow a DC only for a synchronous draw on
+    // the GUI thread. Neither the surface nor the clip may escape the visit.
+    bool with_dc(Va handle, const std::function<void(const gdi::Target&,gdi::Bitmaps&)>& visit);
 
     void script(std::vector<GuiCommand> commands);
     std::size_t pending_script() const;

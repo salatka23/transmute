@@ -213,6 +213,11 @@ win64_import_library(dwrite "${gui_tests}")
 win64_fixture(dwrite SOURCE "${gui_tests}/dwrite.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/dwrite.lib" HEADERS "${api_header}")
 win64_integration(m6_dwrite dwrite)
+win64_import_library(d2d "${gui_tests}")
+win64_fixture(d2d SOURCE "${gui_tests}/d2d.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/dwrite.lib" "${guest_dir}/d2d.lib"
+        "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+win64_integration(m6_d2d d2d)
 
 win64_import_library(imm32 "${gui_tests}")
 win64_fixture(ime SOURCE "${gui_tests}/ime.c" SUBSYSTEM windows

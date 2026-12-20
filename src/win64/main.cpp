@@ -107,6 +107,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"metal_commands\":" << gpu.metal_commands << ",\"metal_ns\":" << gpu.metal_ns
               << ",\"metal_draws\":" << gpu.metal_draws << ",\"translated_shaders\":" << gpu.translated_shaders
               << ",\"readback_bytes\":" << gpu.readback_bytes << ",\"live_objects\":" << gpu.live_objects
+              << ",\"live_d2d_objects\":" << runtime.live_d2d_objects()
               << ",\"live_dwrite_objects\":" << runtime.live_dwrite_objects()
               << ",\"windows\":" << gui.windows << ",\"paints\":" << gui.paints
               << ",\"events\":" << process.events << ",\"pending_events\":" << runtime.pending_events()
