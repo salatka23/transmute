@@ -342,6 +342,10 @@ win64_import_library(timers_kernel)
 win64_fixture(wait_timer LIBS "${kernel_lib}" "${guest_dir}/timers_kernel.lib" HEADERS "${api_header}")
 win64_integration(m3_wait_timer wait_timer)
 set(abi_tests "${PROJECT_SOURCE_DIR}/tests/win64/abi")
+add_executable(win64_callback_fp "${abi_tests}/callback_fp.cpp")
+target_compile_options(win64_callback_fp PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(win64_callback_fp PRIVATE win64_engine)
+add_test(NAME win64_callback_fp COMMAND win64_callback_fp)
 win64_import_library(cxx_vcr "${abi_tests}")
 win64_fixture(cxx_eh SOURCE "${abi_tests}/cxx_eh.cpp"
     LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}"
@@ -687,6 +691,14 @@ add_test(NAME win64_m6_com_std_dispatch
     COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/std_dispatch.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/com_std_dispatch.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_std_dispatch PROPERTIES TIMEOUT 60)
+
+win64_fixture(com_dispatch_fp SOURCE "${com_tests}/dispatch_fp.c"
+    LIBS "${guest_dir}/std_dispatch.lib" "${guest_dir}/safearray.lib" "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/safearray.h" "${com_tests}/dispatch.h" "${com_tests}/std_dispatch.h")
+add_test(NAME win64_m6_com_dispatch_fp
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/dispatch_fp.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_dispatch_fp.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_dispatch_fp PROPERTIES TIMEOUT 60)
 
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows

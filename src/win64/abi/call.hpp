@@ -90,6 +90,10 @@ public:
         if (!thread_) throw std::runtime_error("callback outside guest execution");
         return thread_->call(target, args);
     }
+    Va callback_fp(Va target, std::span<const Va> args, const CallbackFp& layout) {
+        if (!thread_) throw std::runtime_error("callback outside guest execution");
+        return thread_->call_fp(target, args, layout);
+    }
 };
 
 } // namespace transmute::win64

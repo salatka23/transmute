@@ -323,7 +323,9 @@ struct Automation::TypeInfos {
         if (property && !assigned) return no_parameter;
         Word next=args.count;
         for (auto& index : indices) if (index==UINT32_MAX) index=--next;
-        if (entry.type==4 || entry.type==5 || entry.type==14 || (entry.type&byref)) return bad_type;
+        if (entry.type==14 || (entry.type&byref)) return bad_type;
+        CallbackFp layout;
+        if (entry.type==4 || entry.type==5) layout.result_bytes=width(entry.type);
         std::vector<Va> words(args.count+1);
         words[0]=instance;
         std::vector<Value> temporaries(args.count);
@@ -344,7 +346,10 @@ struct Automation::TypeInfos {
                 if (!word) return fail(index,mismatch);
                 continue;
             }
-            if (formal==4 || formal==5 || formal==14) return fail(index,bad_type);
+            if (formal==14) return fail(index,bad_type);
+            // The implicit instance pointer occupies the first register.
+            if (i+1<layout.slot_bytes.size() && (formal==4 || formal==5))
+                layout.slot_bytes[i+1]=width(formal);
             Value converted{};
             if (formal==12) {
                 converted=actual;
@@ -361,7 +366,7 @@ struct Automation::TypeInfos {
                 m.write(word,converted);
             } else word=converted.payload;
         }
-        const auto result=c.callback(method(c,instance,entry.index),words);
+        const auto result=c.callback_fp(method(c,instance,entry.index),words,layout);
         if (entry.type==25) return Word(result); // VT_HRESULT
         Value answer{};
         if (entry.type!=24 && entry.type) {

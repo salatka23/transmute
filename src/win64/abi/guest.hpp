@@ -16,6 +16,14 @@ inline constexpr Va service_base = 0x7fff00000000ull;
 inline constexpr Va return_pc = 0x7fffffffffe0ull;
 inline constexpr std::array argument_registers{Rcx, Rdx, R8, R9};
 
+// Prototyped Win64 calls select a register by argument position. A zero
+// width keeps that integer register (or RAX for the return). Widths 4/8
+// select scalar float/double in XMM0..3, including XMM0 for the return.
+struct CallbackFp {
+    std::array<std::uint8_t,4> slot_bytes{};
+    std::uint8_t result_bytes{};
+};
+
 // A native service can transfer control to a caller above an active guest
 // callback. Propagate only through C++ dispatcher frames, never emitted code.
 struct GuestTransfer : std::runtime_error {
@@ -71,6 +79,11 @@ struct GuestThread {
     void complete(Va result);
     void run_until_return();
     Va call(Va address, std::span<const Va> arguments, bool nested = true, const Cpu* unwind_caller = nullptr);
+    Va call_fp(Va address, std::span<const Va> arguments, const CallbackFp& layout);
+
+private:
+    Va invoke(Va address, std::span<const Va> arguments, bool nested, const Cpu* unwind_caller,
+              const CallbackFp* layout);
 };
 
 } // namespace transmute::win64

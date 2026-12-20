@@ -3,6 +3,7 @@
 #include "win64/x64/x64.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace transmute::win64 {
 namespace {
@@ -37,6 +38,22 @@ bool GuestThread::unwind_bridge(Cpu& cursor) const {
 }
 
 Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested, const Cpu* unwind_caller) {
+    return invoke(address,arguments,nested,unwind_caller,nullptr);
+}
+
+Va GuestThread::call_fp(Va address, std::span<const Va> arguments, const CallbackFp& layout) {
+    const auto valid=[](unsigned bytes) { return !bytes || bytes==4 || bytes==8; };
+    if (!valid(layout.result_bytes)) throw std::invalid_argument("invalid Win64 floating return width");
+    for (std::size_t i=0;i<layout.slot_bytes.size();++i) {
+        const auto bytes=layout.slot_bytes[i];
+        if (!valid(bytes) || (bytes && i>=arguments.size()))
+            throw std::invalid_argument("invalid Win64 floating argument slot");
+    }
+    return invoke(address,arguments,true,nullptr,&layout);
+}
+
+Va GuestThread::invoke(Va address, std::span<const Va> arguments, bool nested, const Cpu* unwind_caller,
+                       const CallbackFp* layout) {
     const auto saved = cpu;
     if (arguments.size() > 64) throw std::runtime_error("too many guest arguments");
     // Reserve four home slots even for a parameterless call. At function
@@ -45,8 +62,12 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested, con
     const auto sp = ((cpu.gpr[Rsp] - area) & ~Va{15}) - 8;
     memory.write(sp, return_pc);
     for (std::size_t i = 0; i < arguments.size(); ++i) {
-        if (i < 4) cpu.gpr[argument_registers[i]] = arguments[i];
-        else memory.write(sp + 8 * (i + 1), arguments[i]);
+        // https://learn.microsoft.com/cpp/build/x64-calling-convention
+        // Prototyped FP parameters do not receive a vararg GPR duplicate.
+        if (i >= 4) memory.write(sp + 8 * (i + 1), arguments[i]);
+        else if (layout && layout->slot_bytes[i])
+            std::memcpy(cpu.xmm[i], &arguments[i], layout->slot_bytes[i]);
+        else cpu.gpr[argument_registers[i]] = arguments[i];
     }
     cpu.gpr[Rsp] = sp;
     cpu.rip = address;
@@ -73,7 +94,11 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested, con
             cpu = resume.context;
         }
     }
-    const auto value = cpu.gpr[Rax];
+    Va value = cpu.gpr[Rax];
+    if (layout && layout->result_bytes) {
+        value = 0;
+        std::memcpy(&value, cpu.xmm[0], layout->result_bytes);
+    }
     if (nested && !exited) cpu = saved;
     return value;
 }
