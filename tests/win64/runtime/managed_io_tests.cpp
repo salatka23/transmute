@@ -65,6 +65,16 @@ int main() {
     CHECK(!io(Action::Delete,name).error && !fs::exists(disk));
     CHECK(io(Action::Delete,name).error==2);
     CHECK(!io(Action::Append,name,{5,6}).error && io(Action::Read,path).data==Bytes({5,6}));
+    // UTF-16LE's BOM followed by a NUL looks like a UTF-32LE BOM.
+    // The encoder supplies the exact preamble length to avoid guessing.
+    const Bytes text{2,0xff,0xfe,0,0,'A',0};
+    CHECK(io(Action::AppendEncoded,u"absent",{}).error==87);
+    CHECK(io(Action::AppendEncoded,u"absent",{4,0xff,0xfe}).error==87);
+    CHECK(!fs::exists(root/"temp"/"absent"));
+    CHECK(!io(Action::Write,name).error);
+    CHECK(!io(Action::AppendEncoded,name,text).error);
+    CHECK(!io(Action::AppendEncoded,name,text).error);
+    CHECK(io(Action::Read,name).data==Bytes({0xff,0xfe,0,0,'A',0,0,0,'A',0}));
     // Do not allocate a huge object for a sparse input.
     fs::resize_file(disk,(64ull<<20)+1);
     const auto large=io(Action::Read,name);

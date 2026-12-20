@@ -1,0 +1,7 @@
+[
+  {"args": ["A"], "exit": 1, "stdout": "1:1:65\n"},
+  {"args": ["xy"], "exit": 42, "stdout": "2:2:362\n"},
+  {"args": ["λ"], "exit": 4, "stdout": "1:2:580\n"},
+  {"args": ["🙂"], "exit": 1, "stdout": "2:4:1537\n"},
+  {"args": ["A🐟λ"], "exit": 10, "stdout": "4:7:4938\n"}
+]

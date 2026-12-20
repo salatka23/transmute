@@ -105,6 +105,17 @@ Va Runtime::run_managed(GuestThread& t) {
     auto file = [&](managed::FileAction action, std::u16string_view name, std::span<const std::uint8_t> data) {
         return managed_file(files_,action,name,data);
     };
+    auto full_path = [&](std::u16string_view name) -> managed::PathReply {
+        try {
+            if (name.size() >= 32768) return {206,{}};
+            if (name.find(u'\0') != name.npos) return {123,{}};
+            auto path = name.empty() ? files_.current_directory() : files_.absolute(name);
+            if (path.size() >= 32768) return {206,{}};
+            return {0,std::move(path)};
+        } catch (const FileError& error) {
+            return {error.code,{}};
+        }
+    };
     auto invoke = [&](std::string_view dll, std::string_view symbol, std::span<const Va> args) {
         // Use the ordinary PE dependency graph and service tokens. A managed
         // module name or symbol can never select a Darwin library or pointer.
@@ -130,7 +141,7 @@ Va Runtime::run_managed(GuestThread& t) {
         progress(0);
         const auto budget = limit - t.engine.counters().instructions();
         auto result = managed::execute(memory_,image_base_,image.size(),cli,arguments,budget,
-                                      {write,invoke,progress,assembly,file});
+                                      {write,invoke,progress,assembly,file,full_path});
         progress(result.instructions);
         stats_.managed_methods = result.methods;
         stats_.managed_native_calls = result.native_calls;

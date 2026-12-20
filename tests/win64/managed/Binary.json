@@ -1,0 +1,7 @@
+[
+  {"args":["x"], "exit":34, "stdout":"1 bytes in 35\n"},
+  {"args":["λ"], "exit":39, "stdout":"2 bytes in 37\n"},
+  {"args":["🙂"], "exit":45, "stdout":"4 bytes in 41\n"},
+  {"args":["A🐟λ"], "exit":40, "stdout":"7 bytes in 47\n"},
+  {"args":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "exit":34, "stdout":"128 bytes in 290\n"}
+]

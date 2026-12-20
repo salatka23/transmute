@@ -63,11 +63,25 @@ struct DictionaryData {
     std::vector<Word> free;
 };
 
+enum class Codec : Byte { Utf8, Utf16LE, Utf16BE, Utf32LE, Utf32BE, Ascii };
+struct EncodingInfo {
+    Codec codec{Codec::Utf8};
+    bool preamble{}, strict{};
+};
+
+struct StreamState {
+    Word origin{}, length{}, capacity{}, position{};
+    bool open{true}, writable{true}, exposed{}, expandable{}, leave_open{};
+};
+
 struct Item {
-    enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak, List, Builder, Dictionary, StringComparer } tag;
+    enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak, List, Builder, Dictionary,
+               StringComparer, Encoding, Stream, BinaryReader, BinaryWriter } tag;
+    EncodingInfo encoding;
     std::string exception_type; // first framework base for user-defined exceptions
     std::unique_ptr<Function> function;
     std::unique_ptr<DictionaryData> dictionary;
+    std::unique_ptr<StreamState> stream;
     Value weak = Value::ref();
     Value inner = Value::ref();
     Token type{};

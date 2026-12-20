@@ -198,6 +198,7 @@ class Machine {
     using LocalToken = std::pair<const Metadata*,Token>;
     std::map<LocalToken,Value> literals_;
     std::map<Type,Value> empty_arrays_;
+    std::map<Codec,Value> encodings_;
     Value empty_text_ = Value::ref();
     std::map<LocalToken,Word> field_ids_;
     std::vector<LocalToken> fields_;
@@ -474,6 +475,17 @@ class Machine {
             if (item.tag == Item::Sequence) return expected.image->type_name(expected.token) == "System.Array";
             if (item.tag == Item::Box && item.content.kind == ValueType)
                 return assemblies_.assignable({Class,0,item.content.token,item.content.image},expected);
+            if (item.tag == Item::BinaryReader || item.tag == Item::BinaryWriter) {
+                const auto type = expected.image->type_name(expected.token);
+                return type == "System.IDisposable" || type == (item.tag == Item::BinaryReader ?
+                       "System.IO.BinaryReader" : "System.IO.BinaryWriter");
+            }
+            if (item.tag == Item::Stream) {
+                const auto type = expected.image->type_name(expected.token);
+                return type == "System.IO.Stream" || type == "System.IO.MemoryStream" || type == "System.IDisposable";
+            }
+            if (item.tag == Item::Encoding)
+                return encoding_matches(item.encoding.codec,expected.image->type_name(expected.token));
             if (item.tag == Item::Builder) return expected.image->type_name(expected.token) == "System.Text.StringBuilder";
             if (item.tag == Item::Dictionary) {
                 const auto type = expected.image->type_name(expected.token);
@@ -842,9 +854,22 @@ class Machine {
 #include "strings.inc"
 #include "dictionary.inc"
 #include "files.inc"
+#include "encoding.inc"
+#include "paths.inc"
+#include "streams.inc"
+#include "binary.inc"
 
     Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context) {
+        if (encoding_class(m.type)) return encoding_api(m,args);
         if (m.type == "System.IO.File") return file_api(m,args);
+        if (m.type == "System.IO.Stream" || m.type == "System.IO.MemoryStream") return stream_api(m,args);
+        if (m.type == "System.IO.BinaryReader" || m.type == "System.IO.BinaryWriter") return binary_api(m,args);
+        if (m.type == "System.IDisposable" && m.name == "Dispose" && args.size() == 1 && args[0].kind == Kind::Ref) {
+            const auto tag = object(args[0]).tag;
+            if (tag == Item::Stream) return stream_api(m,args);
+            if (tag == Item::BinaryReader || tag == Item::BinaryWriter) return binary_api(m,args);
+        }
+        if (m.type == "System.IO.Path" || m.type == "System.IO.Directory") return path_api(m,args);
         if (m.type == "System.Array") return array_api(m,args,context);
         if (m.type == "System.Char" && !m.signature.instance) return char_api(m,args);
         if (m.type == "System.Text.StringBuilder") return builder_api(m,args);
@@ -1275,6 +1300,10 @@ class Machine {
                             push(make_string(target,actual));
                             break;
                         } else if (target.type == "System.Text.StringBuilder") self = allocate(Item::Builder);
+                        else if (encoding_class(target.type)) self = allocate(Item::Encoding);
+                        else if (target.type == "System.IO.MemoryStream") self = allocate(Item::Stream);
+                        else if (target.type == "System.IO.BinaryReader") self = allocate(Item::BinaryReader);
+                        else if (target.type == "System.IO.BinaryWriter") self = allocate(Item::BinaryWriter);
                         else if (!exception_base(target.type).empty()) self = exception(target.type,{});
                         else if (target.type == "System.WeakReference") self = allocate(Item::Weak);
                         else if (target.type == list_name && next.owner.size() == 1) {
@@ -1420,15 +1449,27 @@ class Machine {
                 }
                 case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80: {
                     const auto token = in.number(4);
-                    if (op == 0x7e && (token>>24) == 10 &&
-                        m.image->string(m.image->cell(10,token&0xffffff,1)) == "Empty") {
-                        const auto [image,field] = assemblies_.field(*m.image,token);
-                        if ((field>>24) == 10 && image->type_name(image->member_parent(field)) == "System.String") {
-                            const auto signature = image->blob(image->cell(10,field&0xffffff,2));
-                            if (signature.size() != 2 || signature[0] != 6 || signature[1] != String)
-                                fail("invalid String.Empty field");
-                            push(text({}));
-                            break;
+                    if (op == 0x7e && (token>>24) == 10) {
+                        const auto name = m.image->string(m.image->cell(10,token&0xffffff,1));
+                        const auto path_char = path_field(name);
+                        if (name == "Empty" || path_char) {
+                            const auto [image,field] = assemblies_.field(*m.image,token);
+                            if ((field>>24) == 10) {
+                                const auto owner = image->type_name(image->member_parent(field));
+                                const auto signature = image->blob(image->cell(10,field&0xffffff,2));
+                                if (name == "Empty" && owner == "System.String") {
+                                    if (signature.size() != 2 || signature[0] != 6 || signature[1] != String)
+                                        fail("invalid String.Empty field");
+                                    push(text({}));
+                                    break;
+                                }
+                                if (path_char && owner == "System.IO.Path") {
+                                    if (signature.size() != 2 || signature[0] != 6 || signature[1] != Char)
+                                        fail("invalid Path character field");
+                                    push(Value::i4(*path_char));
+                                    break;
+                                }
+                            }
                         }
                     }
                     const bool shared = op >= 0x7e, store = op == 0x7d || op == 0x80;
@@ -1535,6 +1576,7 @@ public:
             for (const auto& [token,value] : literals_) heap_.trace(value);
             for (const auto& [type,value] : empty_arrays_) heap_.trace(value);
             heap_.trace(empty_text_);
+            for (const auto& [codec,value] : encodings_) heap_.trace(value);
             for (const auto& type : classes_) {
                 heap_.trace(type.failed);
                 for (const auto& [field,value] : type.fields) heap_.trace(value);

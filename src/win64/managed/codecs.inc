@@ -1,7 +1,6 @@
 // Unicode scalar and maximal-subpart handling is independent of the host
 // locale. CLI argument decoding rejects malformed bytes, while text readers
 // consume malformed subsequences as replacement characters.
-enum class Codec { Utf8, Utf16LE, Utf16BE, Utf32LE, Utf32BE, Ascii };
 enum class BadText { Replace, Argument, Fallback };
 
 void bad_text(BadText policy, bool encoding) {

@@ -36,11 +36,16 @@ inline managed::FileReply managed_file(Files& files, managed::FileAction action,
             }
             return reply;
         }
-        if (action != Action::Write && action != Action::Append) return {87,{}};
+        const bool encoded = action == Action::AppendEncoded;
+        if (!encoded && action != Action::Write && action != Action::Append) return {87,{}};
+        if (encoded && (data.empty() || data.front() >= data.size())) return {87,{}};
         // FILE_APPEND_DATA on its own selects atomic O_APPEND positioning.
-        const bool append = action == Action::Append;
+        const bool append = action != Action::Write;
         const auto file = files.open(path,append ? 4u : 0x40000000u,share_read,
                                      append ? open_always : create_always);
+        // Decide under the open object's write-exclusive share. Never infer
+        // a preamble from the text bytes or reopen between check and append.
+        if (encoded) data = data.subspan(1 + (file->size() ? data.front() : 0));
         if (!data.empty() && file->write(data.data(),data.size()) != data.size()) return {112,{}};
         return {};
     } catch (const FileError& error) {

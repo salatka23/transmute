@@ -5,10 +5,12 @@
         progress();
         auto reply = host_.file(action,path,data);
         if (!reply.error || action == FileAction::Exists) return reply;
-        switch (reply.error) {
-        case 2:
-            if (action == FileAction::Delete) return {};
-            fault("System.IO.FileNotFoundException","file not found");
+        if (reply.error == 2 && action == FileAction::Delete) return {};
+        file_error(reply.error);
+    }
+    [[noreturn]] static void file_error(Word code) {
+        switch (code) {
+        case 2: fault("System.IO.FileNotFoundException","file not found");
         case 3: case 15: case 267:
             fault("System.IO.DirectoryNotFoundException","directory not found");
         case 5: fault("System.UnauthorizedAccessException","access denied");
@@ -19,7 +21,7 @@
         default: fault("System.IO.IOException","file operation failed");
         }
     }
-    static Text file_decode(Bytes data) {
+    static Text file_decode(Bytes data, EncodingInfo info) {
         // Test the longest preambles first: UTF-32LE begins with the entire
         // UTF-16LE preamble. A BOM overrides the reader's default codec.
         if (data.size() >= 4) {
@@ -34,7 +36,7 @@
             return decode_text(data.subspan(2),Codec::Utf16LE);
         if (data.size() >= 2 && data[0] == 254 && data[1] == 255)
             return decode_text(data.subspan(2),Codec::Utf16BE);
-        return decode_text(data,Codec::Utf8);
+        return decode_text(data,info.codec,fallback(info));
     }
     Value byte_array(Bytes bytes) {
         const auto array = sequence(bytes.size(),{U1});
@@ -85,10 +87,11 @@
             file_request(FileAction::Delete,path);
             return {};
         }
-        if (args.size() == 1 && (name == "ReadAllText" || name == "ReadAllBytes" || name == "ReadAllLines")) {
-            const auto reply = file_request(FileAction::Read,path);
-            if (name == "ReadAllBytes") return byte_array(reply.data);
-            auto decoded = file_decode(reply.data);
+        if (args.size() == 1 && name == "ReadAllBytes")
+            return byte_array(file_request(FileAction::Read,path).data);
+        if ((args.size() == 1 || args.size() == 2) && (name == "ReadAllText" || name == "ReadAllLines")) {
+            const auto info = args.size() == 2 ? encoding_info(args[1]) : EncodingInfo{};
+            auto decoded = file_decode(file_request(FileAction::Read,path).data,info);
             if (name == "ReadAllLines") return file_lines(decoded);
             return text(std::move(decoded));
         }
@@ -97,8 +100,8 @@
             file_request(FileAction::Write,path,data);
             return {};
         }
-        if (args.size() == 2 && (name == "WriteAllText" || name == "AppendAllText" ||
-                                 name == "WriteAllLines" || name == "AppendAllLines")) {
+        if ((args.size() == 2 || args.size() == 3) && (name == "WriteAllText" || name == "AppendAllText" ||
+                                                       name == "WriteAllLines" || name == "AppendAllLines")) {
             Text joined;
             View input;
             if (name.ends_with("Lines")) {
@@ -112,8 +115,21 @@
                 }
                 input = joined;
             } else input = string_view(args[1],true);
-            const auto data = encode_text(input,Codec::Utf8,BadText::Fallback);
+            const auto info = args.size() == 3 ? encoding_info(args[2]) : EncodingInfo{Codec::Utf8,false,true};
             const auto action = name.starts_with("Append") ? FileAction::Append : FileAction::Write;
+            auto data = encode_text(input,info.codec,fallback(info));
+            if (info.preamble) {
+                auto prefix = preamble(info);
+                if (action == FileAction::Append) {
+                    // Carry the exact preamble length. UTF-16LE followed
+                    // by U+0000 is indistinguishable from UTF-32LE by bytes.
+                    prefix.insert(0,1,static_cast<char>(prefix.size()));
+                    data.insert(0,prefix);
+                    file_request(FileAction::AppendEncoded,path,byte_view(data));
+                    return {};
+                }
+                data.insert(0,prefix);
+            }
             file_request(action,path,byte_view(data));
             return {};
         }

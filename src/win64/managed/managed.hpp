@@ -14,10 +14,16 @@ struct AssemblyImage {
 };
 
 // UTF-16 paths and Win32 error codes stay inside the guest file namespace.
-enum class FileAction { Read, Write, Append, Delete, Exists };
+// AppendEncoded payload is [one-byte preamble length][preamble][content].
+// The guest file adapter writes the preamble only when the file is empty.
+enum class FileAction { Read, Write, Append, Delete, Exists, AppendEncoded };
 struct FileReply {
     std::uint32_t error{};
     std::vector<std::uint8_t> data;
+};
+struct PathReply {
+    std::uint32_t error{};
+    std::u16string path;
 };
 
 // The CLI interpreter never holds host library or function pointers for
@@ -29,6 +35,7 @@ struct Host {
     std::function<void(Va)> progress{}; // cumulative IL count for cancellation and shared budgets
     std::function<std::optional<AssemblyImage>(std::string_view simple_name)> assembly{};
     std::function<FileReply(FileAction, std::u16string_view, std::span<const std::uint8_t>)> file{};
+    std::function<PathReply(std::u16string_view)> path{}; // empty requests the guest current directory
 };
 
 struct Result {

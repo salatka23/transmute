@@ -1,0 +1,7 @@
+[
+  {"args":["a.txt"], "exit":5, "stdout":"a|.txt|root/branch/a.bak\n"},
+  {"args":["archive.tar.gz"], "exit":14, "stdout":"archive.tar|.gz|root/branch/archive.tar.bak\n"},
+  {"args":["README"], "exit":6, "stdout":"README||root/branch/README.bak\n"},
+  {"args":["Ω🐟.λ"], "exit":5, "stdout":"Ω🐟|.λ|root/branch/Ω🐟.bak\n"},
+  {"args":[".profile"], "exit":8, "stdout":"|.profile|root/branch/.bak\n"}
+]
