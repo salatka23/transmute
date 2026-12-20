@@ -12,6 +12,10 @@ IMPORT int PathGetDriveNumberW(const u16*);
 IMPORT void PathStripPathW(u16*);
 IMPORT int PathIsNetworkPathW(const u16*);
 IMPORT u32 SHGetFolderPathW(handle,int,handle,u32,u16*);
+IMPORT u32 SHGetSpecialFolderLocation(handle,int,void**);
+IMPORT int SHGetSpecialFolderPathW(handle,u16*,int,int);
+IMPORT int SHGetPathFromIDListW(const void*,u16*);
+IMPORT void CoTaskMemFree(void*);
 IMPORT u16** CommandLineToArgvW(const u16*,int*);
 IMPORT handle LocalFree(handle);
 IMPORT int GetModuleHandleExW(u32,const u16*,handle*);
@@ -41,6 +45,18 @@ int entry(void) {
     if (!same(path,W("first")) || !PathIsNetworkPathW(W("\\\\server\\share"))) return 6;
     if (!PathCanonicalizeW(path,W("C:\\x\\y\\..\\.\\two")) || !same(path,W("C:\\x\\two"))) return 7;
     if (SHGetFolderPathW(0,0x801a,0,0,path) || !same(path,W("C:\\Users\\Transmute\\AppData\\Roaming"))) return 8;
+    void *list=0;
+    if (SHGetSpecialFolderLocation(0,0x11,&list) || !list || SHGetPathFromIDListW(list,path)) return 16;
+    CoTaskMemFree(list);
+    if (!SHGetSpecialFolderPathW(0,path,5,1) || !same(path,W("C:\\Users\\Transmute\\Documents"))) return 17;
+    if (SHGetSpecialFolderLocation(0,5,&list) || !list || !SHGetPathFromIDListW(list,path) ||
+        !same(path,W("C:\\Users\\Transmute\\Documents"))) return 18;
+    CoTaskMemFree(list);
+    list=(void*)1;
+    if (SHGetSpecialFolderLocation(0,0xff,&list)!=0x80070057u || list ||
+        SHGetSpecialFolderLocation(0,0x11,0)!=0x80070057u) return 19;
+    u16 malformed[]={8,123,0,0,0};
+    if (SHGetPathFromIDListW(malformed,path) || SHGetPathFromIDListW(0,path)) return 20;
     int n=0;
     u16** args=CommandLineToArgvW(W("\"prog dir\\app\" \"α β\" \"\" 42"),&n);
     if (!args || n!=4 || !same(args[0],W("prog dir\\app")) || !same(args[1],W("α β")) ||

@@ -332,7 +332,7 @@ set_tests_properties(win64_environment_children PROPERTIES TIMEOUT 65)
 win64_import_library(shell32 "${runtime_tests}")
 win64_import_library(shlwapi "${runtime_tests}")
 win64_fixture(shell SOURCE "${runtime_tests}/shell.c"
-    LIBS "${kernel_lib}" "${guest_dir}/shlwapi.lib" "${guest_dir}/shell32.lib"
+    LIBS "${kernel_lib}" "${guest_dir}/shlwapi.lib" "${guest_dir}/shell32.lib" "${guest_dir}/ole32.lib"
     HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 win64_integration(shell shell)
 win64_fixture(associations HEADERS "${api_header}" LIBS "${kernel_lib}" "${guest_dir}/advapi32.lib")

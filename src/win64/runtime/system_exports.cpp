@@ -98,7 +98,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (VersionApi::supports(name)) return library == "version.dll";
     if (name.starts_with("Path") || name.starts_with("Color") || name.starts_with("Assoc"))
         return library == "shlwapi.dll";
-    if (name.starts_with("SHGetFolderPath") || name == "CommandLineToArgvW") return library == "shell32.dll";
+    if (name.starts_with("SHGet") || name == "CommandLineToArgvW") return library == "shell32.dll";
     if (Com::supports(name) || name == "PropVariantClear") return library == "ole32.dll";
     if (Automation::supports(name)) return library == "oleaut32.dll";
     if (DirectWrite::supports(name)) return library == "dwrite.dll";

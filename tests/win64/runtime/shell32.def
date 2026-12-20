@@ -2,3 +2,6 @@ LIBRARY SHELL32.dll
 EXPORTS
     SHGetFolderPathW
     CommandLineToArgvW
+    SHGetSpecialFolderLocation
+    SHGetSpecialFolderPathW
+    SHGetPathFromIDListW

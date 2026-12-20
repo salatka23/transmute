@@ -116,6 +116,43 @@ String known_folder(unsigned n) {
     default: return {};
     }
 }
+
+// The application owns this opaque ITEMIDLIST. Serialize a single typed
+// item followed by a zero-length terminator, with no host pointers.
+struct FolderId {
+    std::uint16_t size{8}, tag{0x5354}, version{1}, id{}, terminator{};
+};
+static_assert(sizeof(FolderId)==10);
+
+bool virtual_folder(unsigned id) {
+    return id==0x11 || id==0x12; // Computer or Network
+}
+
+std::optional<unsigned> folder_id(Memory& memory, Va list) {
+    if (!list || memory.read<std::uint16_t>(list)!=8) return std::nullopt;
+    auto item=memory.read<FolderId>(list);
+    if (item.size!=8 || item.tag!=0x5354 || item.version!=1 || item.terminator ||
+        item.id>255 || (!virtual_folder(item.id) && known_folder(item.id).empty())) return std::nullopt;
+    return item.id;
+}
+
+unsigned ensure_folder(Files& files,const String& path,unsigned id) {
+    if (path.empty()) return invalid_arg;
+    if (id&0x4000) return 0; // CSIDL_FLAG_DONT_VERIFY
+    try {
+        if (id&0x8000) {
+            for (auto end=path.find(u'\\',3);;end=path.find(u'\\',end+1)) {
+                auto part=path.substr(0,end);
+                try { files.make_directory(part); }
+                catch (const FileError& e) {
+                    if (e.code!=183 || !(files.info(part).attributes&0x10)) throw;
+                }
+                if (end==path.npos) break;
+            }
+        } else if (!(files.info(path).attributes&0x10)) return 0x80070003u;
+    } catch (const FileError& e) { return 0x80070000u | e.code; }
+    return 0;
+}
 } // namespace
 
 bool Runtime::shell_supports(std::string_view name) {
@@ -125,6 +162,8 @@ bool Runtime::shell_supports(std::string_view name) {
         "PathRemoveFileSpecW","PathCombineW","PathAppendW","PathIsRelativeW","PathCanonicalizeW",
         "PathFindExtensionW","PathFindFileNameW","PathRemoveExtensionW","PathGetDriveNumberW",
         "PathStripPathW","PathIsNetworkPathW","PathFileExistsW","PathIsDirectoryW",
+        "SHGetSpecialFolderLocation","SHGetSpecialFolderPathW","SHGetSpecialFolderPathA",
+        "SHGetPathFromIDListW","SHGetPathFromIDListA",
         "SHGetFolderPathW","SHGetFolderPathA","CommandLineToArgvW","GetWindowsDirectoryW",
         "GetSystemWindowsDirectoryW","GetSystemDirectoryW","GetLongPathNameW","GetShortPathNameW"
     };
@@ -231,34 +270,51 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         memory_.write<unsigned>(c.arg(1),args.size());
         return array;
     }
-    if (name=="SHGetFolderPathW" || name=="SHGetFolderPathA") {
-        auto dest=c.arg(4);
-        if (!dest || c.arg(3)>1) return invalid_arg;
-        const auto id=static_cast<unsigned>(c.arg(1));
+    if (name=="SHGetSpecialFolderLocation") {
+        const auto output=c.arg(2);
+        if (!output) return invalid_arg;
+        memory_.write<Va>(output,0);
+        const auto flags=static_cast<unsigned>(c.arg(1));
+        const auto id=static_cast<std::uint16_t>(flags&0xff);
+        if (!virtual_folder(id)) {
+            if (auto result=ensure_folder(files_,known_folder(id),flags)) return result;
+        }
+        auto item=vm_.allocate(sizeof(FolderId));
+        if (!item) return 0x8007000eu;
+        memory_.write(item,FolderId{.id=id});
+        memory_.write(output,item);
+        return 0;
+    }
+    if (name.starts_with("SHGetPathFromIDList") || name.starts_with("SHGetSpecialFolderPath") ||
+        name.starts_with("SHGetFolderPath")) {
+        const bool from_id=name.starts_with("SHGetPathFromIDList");
+        const bool hresult=name.starts_with("SHGetFolderPath");
+        auto dest=c.arg(hresult ? 4 : 1);
+        if (!dest) return hresult ? invalid_arg : 0;
+        if (hresult && c.arg(3)>1) return invalid_arg;
+        unsigned id;
+        if (from_id) {
+            auto item=folder_id(memory_,p);
+            if (!item || virtual_folder(*item)) return 0;
+            id=*item;
+        } else {
+            id=static_cast<unsigned>(c.arg(hresult ? 1 : 2));
+            if (!hresult && c.arg(3)) id|=0x8000;
+        }
         const auto path=known_folder(id);
-        memory_.write<std::uint8_t>(dest,0);
-        if (name.back()=='W') memory_.write<std::uint8_t>(dest+1,0);
-        if (path.empty()) return invalid_arg;
-        if (!(id&0x4000)) {
-            try {
-                if (id&0x8000) {
-                    for (auto end=path.find(u'\\',3);;end=path.find(u'\\',end+1)) {
-                        auto part=path.substr(0,end);
-                        try { files_.make_directory(part); }
-                        catch (const FileError& e) {
-                            if (e.code!=183 || !(files_.info(part).attributes&0x10)) throw;
-                        }
-                        if (end==path.npos) break;
-                    }
-                } else if (!(files_.info(path).attributes&0x10)) return 0x80070003u;
-            } catch (const FileError& e) { return 0x80070000u | e.code; }
+        const auto error=from_id ? 0u : ensure_folder(files_,path,id);
+        if (error || path.size()>=max_path) {
+            if (name.back()=='W') memory_.write<std::uint16_t>(dest,0);
+            else memory_.write<std::uint8_t>(dest,0);
+            return hresult ? (error ? error : 0x800700ceu) : 0;
         }
         if (name.back()=='W') write(dest,path);
         else {
+            // All current shell-folder paths are ASCII.
             auto bytes=utf8(path);
             memory_.write(dest,bytes.c_str(),bytes.size()+1);
         }
-        return 0;
+        return !hresult;
     }
     if (name.starts_with("Get")) {
         bool expand=name=="GetLongPathNameW" || name=="GetShortPathNameW";
