@@ -12,6 +12,7 @@
 #include "win64/gui/list_view.hpp"
 #include "win64/gui/listbox.hpp"
 #include "win64/gui/tree.hpp"
+#include "win64/gui/progress.hpp"
 #include "win64/gui/rebar.hpp"
 #include "win64/gui/combo.hpp"
 #include "win64/gui/buttons.hpp"
@@ -217,11 +218,12 @@ struct Window {
     std::unique_ptr<lists::View> list;
     std::unique_ptr<controls::ListBox> list_box;
     std::unique_ptr<controls::Tree> tree;
+    std::optional<controls::Progress> progress;
     std::shared_ptr<lists::Header> header;
     std::unique_ptr<controls::Rebar> rebar;
     std::shared_ptr<controls::Combo> combo;
     bool builtin() const {
-        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || tree || header || rebar || combo;
+        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || tree || progress || header || rebar || combo;
     }
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
@@ -1922,6 +1924,19 @@ struct Gui::Impl {
                 return *result;
             }
         }
+        if (win->progress) {
+            auto& bar=*win->progress;
+            if (id==paint) {
+                win->dirty.clear();
+                win->erase=false;
+                bar.draw(*win->surface,win->area,win->style);
+                ++stats.paints;
+                return 0;
+            }
+            auto result=bar.message(c,timers,win->hwnd,win->style,id,first,second);
+            if (std::exchange(bar.dirty,false)) win->invalidate(win->area,false);
+            if (result) return *result;
+        }
         if (win->list_box) {
             if (auto result=list_box_control(c,win,id,first,second)) return *result;
         }
@@ -2430,6 +2445,7 @@ struct Gui::Impl {
         if (bound.entry->system && bound.entry->atom == 0x91) win->toolbar.emplace().style = info.style;
         if (bound.entry->system && bound.entry->atom == 0x92) win->tabs.emplace();
         if (bound.entry->system && bound.entry->atom == 0x93) win->tips.emplace();
+        if (bound.entry->system && bound.entry->atom==0x99) win->progress.emplace();
         if (bound.entry->system && bound.entry->atom==0x98)
             win->tree=std::make_unique<controls::Tree>(win->style);
         if (bound.entry->system && bound.entry->atom == 0x94)

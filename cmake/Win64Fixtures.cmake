@@ -435,6 +435,9 @@ win64_integration(m5_listbox listbox)
 win64_fixture(tree SOURCE "${gui_tests}/tree.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
 win64_integration(m5_tree tree)
+win64_fixture(progress SOURCE "${gui_tests}/progress.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
+win64_integration(m5_progress progress)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")
