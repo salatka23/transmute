@@ -143,9 +143,53 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
     std::cerr << "]}}}\n";
 }
 
+// PE import names are byte strings. Escape high bytes too, so even a
+// non-ASCII export spelling cannot invalidate a machine-readable report.
+void json_bytes(std::string_view s) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::cout << '"';
+    for (unsigned char ch : s) {
+        if (ch < 32 || ch >= 127 || ch == '\\' || ch == '"')
+            std::cout << "\\u00" << hex[ch>>4] << hex[ch&15];
+        else std::cout << ch;
+    }
+    std::cout << '"';
+}
+
+int inspect_imports(const std::filesystem::path& path) {
+    auto pe = PeImage::load(path);
+    std::cout << "{\"machine\":\"amd64\",\"dll\":" << (pe.is_dll() ? "true" : "false")
+              << ",\"imports\":[";
+    bool first = true;
+    for (auto& i : pe.imports()) {
+        auto binding = Runtime::classify_import(i.dll,i.symbol,i.ordinal);
+        if (!first) std::cout << ',';
+        first = false;
+        std::cout << "{\"dll\":";
+        json_bytes(i.dll);
+        std::cout << ",\"symbol\":";
+        json_bytes(i.symbol.empty() ? "#" + std::to_string(i.ordinal) : i.symbol);
+        std::cout << ",\"delayed\":" << (i.delayed ? "true" : "false")
+                  << ",\"iat_rva\":" << i.iat_rva << ",\"library\":";
+        json_bytes(binding.library);
+        std::cout << ",\"target\":";
+        json_bytes(binding.target);
+        std::cout << ",\"binding\":";
+        switch (binding.kind) {
+        case Runtime::ImportBinding::Service: json_bytes("service"); break;
+        case Runtime::ImportBinding::Data: json_bytes("data"); break;
+        case Runtime::ImportBinding::External: json_bytes("external"); break;
+        case Runtime::ImportBinding::Missing: json_bytes("missing"); break;
+        }
+        std::cout << '}';
+    }
+    std::cout << "]}\n";
+    return 0;
+}
+
 int run(int argc, char** argv) {
     Launch options;
-    bool show_stats = false, explicit_prefix = false, reboot = false;
+    bool show_stats = false, explicit_prefix = false, reboot = false, inspect = false;
     options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -158,6 +202,7 @@ int run(int argc, char** argv) {
             continue;
         }
         if (arg == "--stats") show_stats = true;
+        else if (arg == "--inspect-imports") inspect = true;
         else if (arg == "--engine") {
             auto engine = next();
             if (engine == "jit") options.mode = Mode::Jit;
@@ -183,10 +228,16 @@ int run(int argc, char** argv) {
         else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--help") {
             std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n"
+                         "transmute-win64 --inspect-imports image.exe|library.dll\n"
                          "transmute-win64 --prefix DIR --prefix-reboot\n";
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
         else options.image = arg;
+    }
+    if (inspect) {
+        if (options.image.empty() || !options.arguments.empty() || reboot)
+            throw std::runtime_error("--inspect-imports requires exactly one PE file");
+        return inspect_imports(options.image);
     }
     if (reboot) {
         if (!explicit_prefix || options.prefix.empty() || !options.image.empty())

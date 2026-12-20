@@ -195,6 +195,37 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     return base;
 }
 
+Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::string_view symbol,
+                                                unsigned ordinal) {
+    auto library = key(dll);
+    auto name = std::string(symbol);
+    if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
+    if (name.empty() && library == "comctl32.dll") {
+        switch (ordinal) {
+        case 17: name = "InitCommonControls"; break;
+        case 344: name = "TaskDialog"; break;
+        case 345: name = "TaskDialogIndirect"; break;
+        case 380: name = "LoadIconMetric"; break;
+        case 381: name = "LoadIconWithScaleDown"; break;
+        }
+    }
+    // COMCTL32 historically exported the subclass helpers by ordinal.
+    if (name.empty() && library == "comctl32.dll" && ordinal >= 410 && ordinal <= 413) {
+        constexpr std::string_view helpers[]{
+            "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc"
+        };
+        name = helpers[ordinal - 410];
+    }
+    if (name.empty()) name = SystemServices::ordinal(library,ordinal);
+    if (name.empty()) name = "#" + std::to_string(ordinal);
+    ImportBinding::Kind kind;
+    if (!system_library(library)) kind = ImportBinding::External;
+    else if ((library == "msvcrt.dll" || library == "msvcr120.dll") && is_crt_data(name))
+        kind = ImportBinding::Data;
+    else kind = system_export(library,name) ? ImportBinding::Service : ImportBinding::Missing;
+    return {std::move(library),std::move(name),kind};
+}
+
 Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned ordinal,
                     bool binding, unsigned depth) {
     std::lock_guard lock(modules_mutex_);
@@ -219,32 +250,12 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
         }
         return resolve(t,target,name,number,binding,depth+1);
     }
-    auto name = std::string(symbol);
-    if (name.empty() && mod.name == "oleaut32.dll") name = automation_ordinal(ordinal);
-    if (name.empty() && mod.name == "comctl32.dll") {
-        switch (ordinal) {
-        case 17: name = "InitCommonControls"; break;
-        case 344: name = "TaskDialog"; break;
-        case 345: name = "TaskDialogIndirect"; break;
-        case 380: name = "LoadIconMetric"; break;
-        case 381: name = "LoadIconWithScaleDown"; break;
-        }
-    }
-    // COMCTL32 historically exported the subclass helpers by ordinal.
-    if (name.empty() && mod.name == "comctl32.dll" && ordinal >= 410 && ordinal <= 413) {
-        constexpr std::string_view helpers[]{
-            "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc"
-        };
-        name = helpers[ordinal - 410];
-    }
-    if (name.empty()) name = SystemServices::ordinal(mod.name,ordinal);
-    if (name.empty()) name = "#" + std::to_string(ordinal);
-    if (mod.name == "msvcrt.dll" || mod.name == "msvcr120.dll") {
-        if (const auto data = crt_data(name)) return data;
-    }
+    const auto entry = classify_import(mod.name,symbol,ordinal);
+    const auto& name = entry.target;
+    if (entry.kind == ImportBinding::Data) return crt_data(name);
     // A cached static import can be an unsupported-service trap. Never
     // publish that slot as an export to a dynamic caller.
-    const bool available = system_export(mod.name,name);
+    const bool available = entry.kind == ImportBinding::Service;
     if (!binding && !available) return 0;
     if (auto existing = mod.symbols.find(name); existing != mod.symbols.end()) return existing->second;
     // The guest can only reach a named native service through a registered

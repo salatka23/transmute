@@ -52,12 +52,17 @@ std::string name_group(Va list) {
 }
 } // namespace
 
+bool Runtime::is_crt_data(std::string_view name) {
+    constexpr std::string_view exports[]{
+        "_iob","_fmode","_commode","__initenv","__winitenv","_environ","_wenviron",
+        "__argc","__argv","__wargv","_acmdln","_wcmdln","_HUGE","__pioinfo"
+    };
+    return std::ranges::find(exports,name) != std::end(exports);
+}
+
 Va Runtime::crt_data(std::string_view name) {
+    if (!is_crt_data(name)) return 0;
     if (name == "__pioinfo") return streams_.descriptor_table(memory_);
-    if (name != "_iob" && name != "_fmode" && name != "_commode" && name != "__initenv" &&
-        name != "__winitenv" && name != "_environ" && name != "_wenviron" &&
-        name != "__argc" && name != "__argv" && name != "__wargv" &&
-        name != "_acmdln" && name != "_wcmdln" && name != "_HUGE") return 0;
     std::lock_guard lock(crt_mutex_);
     auto& data = crt_data_[std::string(name)];
     if (!data) {

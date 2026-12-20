@@ -124,6 +124,10 @@ add_test(NAME win64_m2_wrong_dll
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/win64/loader/wrong_dll.py"
         "$<TARGET_FILE:transmute-win64>" "${guest_dir}/system_exports.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m2_wrong_dll PROPERTIES TIMEOUT 40)
+add_test(NAME win64_m2_imports
+    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/win64/loader/imports.py"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}" "${WIN64_llvm_readobj}" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m2_imports PROPERTIES TIMEOUT 40)
 
 win64_fixture(release_worker DLL ENTRY DllMain HEADERS "${api_header}")
 win64_fixture(release_thread HEADERS "${api_header}" LIBS "${kernel_lib}")

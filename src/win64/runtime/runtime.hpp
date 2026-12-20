@@ -56,6 +56,13 @@ struct ProcessStats {
 
 class Runtime {
 public:
+    struct ImportBinding {
+        enum Kind { Service, Data, Missing, External };
+        std::string library, target;
+        Kind kind;
+    };
+    // Pure classification. Never allocates service slots or calls into a PE.
+    static ImportBinding classify_import(std::string_view library, std::string_view name, unsigned ordinal);
     explicit Runtime(Launch options);
     std::uint32_t run();
     Counters counters() const;
@@ -162,6 +169,7 @@ private:
     SehCallbacks seh_callbacks(GuestThread& t);
     [[noreturn]] void transfer_context(std::string_view name, Call& call, GuestThread& t);
     std::optional<Va> exception_api(std::string_view name, Call& call, GuestThread& thread);
+    static bool is_crt_data(std::string_view name);
     Va crt_data(std::string_view name);
     std::optional<Va> crt_api(std::string_view name, Call& call, GuestThread& thread);
     static bool shell_supports(std::string_view name);
