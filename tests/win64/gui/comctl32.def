@@ -13,3 +13,8 @@ EXPORTS
     ImageList_Draw
     ImageList_Remove
     ImageList_Destroy
+    ImageList_GetImageInfo
+    SetWindowSubclass @410 NONAME
+    GetWindowSubclass @411 NONAME
+    RemoveWindowSubclass @412 NONAME
+    DefSubclassProc @413 NONAME

@@ -211,6 +211,13 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     }
     auto name = std::string(symbol);
     if (name.empty() && mod.name == "oleaut32.dll") name = automation_ordinal(ordinal);
+    // COMCTL32 historically exported the subclass helpers by ordinal.
+    if (name.empty() && mod.name == "comctl32.dll" && ordinal >= 410 && ordinal <= 413) {
+        constexpr std::string_view helpers[]{
+            "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc"
+        };
+        name = helpers[ordinal - 410];
+    }
     if (name.empty()) name = "#" + std::to_string(ordinal);
     if (mod.name == "msvcrt.dll" || mod.name == "ucrtbase.dll") {
         if (const auto data = crt_data(name)) return data;

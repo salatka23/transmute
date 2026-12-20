@@ -167,11 +167,17 @@ struct Class {
     WindowClass data;
 };
 
+struct Subclass {
+    Va proc, key, data, order;
+};
+
 struct Window {
     Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{};
     Word atom{}, style{}, extended{};
     Va background{};
     std::u16string title, name;
+    std::map<std::pair<Word, std::u16string>, Va> properties;
+    std::vector<Subclass> subclasses;
     std::vector<std::uint8_t> extra;
     Rect area{}, screen{};
     std::unique_ptr<offscreen::Surface> surface;
@@ -237,6 +243,11 @@ struct Gui::Impl {
     std::map<Va, Color> brushes;
     std::map<Va, Pen> pens;
     std::map<Va, gdi::Font> fonts;
+    struct Chain {
+        Va hwnd, before;
+    };
+    Chain active{};
+    Va subclass_order{};
 
     // Workers may post to a window on the main thread. They look up the
     // handle under this lock, and never touch AppKit views or issue callbacks.
@@ -697,11 +708,57 @@ struct Gui::Impl {
         }
     }
 
-    Va send(Call& c, const Hwnd& win, Word id, Va first = 0, Va second = 0) {
-        ++stats.messages;
+    Va subclass(std::string_view name, Call& c, const Hwnd& win) {
+        if (name == "DefSubclassProc") {
+            if (active.hwnd != win->hwnd)
+                return default_proc(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
+            return forward(c, win, Word(c.arg(1)), c.arg(2), c.arg(3), active.before);
+        }
+        auto proc = c.arg(1), key = c.arg(2);
+        if (!proc) return fail(c, 87);
+        auto& chain = win->subclasses;
+        auto found = std::ranges::find_if(chain, [&](const Subclass& item) {
+            return item.proc == proc && item.key == key;
+        });
+        if (name == "SetWindowSubclass") {
+            if (found != chain.end()) found->data = c.arg(3);
+            else {
+                if (chain.size() >= 256) return fail(c, 8);
+                chain.push_back({proc, key, c.arg(3), ++subclass_order});
+            }
+            return 1;
+        }
+        if (found == chain.end()) return 0;
+        if (name == "RemoveWindowSubclass") chain.erase(found);
+        else if (c.arg(3)) c.memory.write(c.arg(3), found->data);
+        return 1;
+    }
+
+    Va forward(Call& c, const Hwnd& win, Word id, Va first, Va second, Va before) {
+        // Use installation order as a continuation. A callback can remove
+        // itself, replace data, or invoke SendMessage recursively. Never
+        // retain an iterator across a transition into guest code.
+        struct Restore {
+            Chain& active;
+            Chain saved;
+            ~Restore() { active = saved; }
+        } restore{active, active};
+        for (auto it = win->subclasses.rbegin(); it != win->subclasses.rend(); ++it) {
+            if (it->order >= before) continue;
+            const auto handler = *it;
+            active = {win->hwnd, handler.order};
+            return c.callback(handler.proc,
+                std::array<Va, 6>{win->hwnd, id, first, second, handler.key, handler.data});
+        }
+        active = {};
         if (win->proc == control_proc && (win->edit || win->status))
             return system_control(c, win, id, first, second);
         return c.callback(win->proc, std::array<Va, 4>{win->hwnd, id, first, second});
+    }
+
+    Va send(Call& c, const Hwnd& win, Word id, Va first = 0, Va second = 0) {
+        ++stats.messages;
+        return forward(c, win, id, first, second, std::numeric_limits<Va>::max());
     }
 
     void remove(Call& c, const Hwnd& win, bool nonclient_only = false) {
@@ -1121,6 +1178,26 @@ struct Gui::Impl {
         if (name == "IsWindow") return bool(win);
         if (!win) return fail(c, 1400);
         if (name == "IsWindowVisible") return shown(win);
+        if (name == "SetWindowSubclass" || name == "RemoveWindowSubclass" ||
+            name == "GetWindowSubclass" || name == "DefSubclassProc") return subclass(name, c, win);
+        if (name == "SetPropW" || name == "GetPropW" || name == "RemovePropW") {
+            // A property key is either an atom or a case-insensitive name.
+            // Copy string names; their guest buffers may be temporary.
+            const auto arg = c.arg(1);
+            if (!arg) return fail(c, 87);
+            std::pair<Word, std::u16string> key;
+            if (arg <= 0xffff) key.first = Word(arg);
+            else key.second = folded(c.wide(arg, 256));
+            if (name == "SetPropW") {
+                win->properties[std::move(key)] = c.arg(2);
+                return 1;
+            }
+            auto at = win->properties.find(key);
+            if (at == win->properties.end()) return 0;
+            auto data = at->second;
+            if (name == "RemovePropW") win->properties.erase(at);
+            return data;
+        }
         if (name == "GetMenu") return win->style & child_style ? 0 : win->menu;
         if (name == "SetMenu") {
             if ((win->style & child_style) || (c.arg(1) && !menus.contains(c.arg(1)))) return fail(c, 1401);
@@ -1218,6 +1295,8 @@ bool Gui::supports(std::string_view name) {
         "RegisterClassW", "RegisterClassExW", "UnregisterClassW", "CreateWindowExW",
         "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
         "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus",
+        "SetPropW", "GetPropW", "RemovePropW",
+        "SetWindowSubclass", "GetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
         "GetWindowTextW", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",

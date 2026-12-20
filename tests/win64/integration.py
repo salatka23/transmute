@@ -9,6 +9,7 @@ import tempfile
 
 EXPECTED = {
     "computation": b"",
+    "subclass": b"GUI subclass chains OK\n",
     "icons": b"GUI icons and guest cursors OK\n",
     "bitmaps": b"GUI bitmaps and image lists OK\n",
     "fonts": b"GUI font metrics and selection OK\n",
@@ -32,7 +33,7 @@ def run(runner, image, scratch):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons", "subclass"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))

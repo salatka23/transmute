@@ -92,3 +92,9 @@ EXPORTS
     GetCursor
     GetCursorPos
     ShowCursor
+    SetPropW
+    GetPropW
+    RemovePropW
+    SetCapture
+    GetCapture
+    ReleaseCapture
