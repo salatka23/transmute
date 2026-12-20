@@ -28,6 +28,7 @@ Platform::Platform(VirtualMemory& vm) : vm_(vm), created_(timestamp()) {
 
 bool Platform::supports(std::string_view name) {
     constexpr std::string_view api[]{
+        "GetApplicationRestartSettings","RegisterApplicationRestart","UnregisterApplicationRestart",
         "GetErrorMode","SetErrorMode","GetUserProfileDirectoryW","GetUserProfileDirectoryA",
         "GetAdaptersAddresses","timeGetTime",
         "WinVerifyTrust","IsNetworkAlive","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
@@ -51,6 +52,46 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
     if (auto result = Locale::dispatch(name, c)) return result;
     auto& m = c.memory;
     auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
+    // Registration belongs to this guest process only. No host login item,
+    // service, or restart action is created.
+    constexpr unsigned invalid_argument = 0x80070057u;
+    if (name == "RegisterApplicationRestart") {
+        const auto flags = static_cast<unsigned>(c.arg(1));
+        if (flags & ~15u) return invalid_argument;
+        std::u16string args;
+        if (const Va input = c.arg(0)) {
+            for (unsigned i=0;;++i) {
+                const auto ch = m.read<char16_t>(input+i*2);
+                if (!ch) break;
+                if (i == 1024) return invalid_argument;
+                args += ch;
+            }
+        }
+        std::lock_guard lock(mutex_);
+        restart_args_ = std::move(args);
+        restart_flags_ = flags;
+        return 0;
+    }
+    if (name == "UnregisterApplicationRestart") {
+        std::lock_guard lock(mutex_);
+        restart_args_.reset();
+        return 0;
+    }
+    if (name == "GetApplicationRestartSettings") {
+        if (c.arg(0) != ~Va{} || !c.arg(2)) return invalid_argument;
+        const auto capacity = m.read<unsigned>(c.arg(2));
+        if (!c.arg(1) && capacity) return invalid_argument;
+        std::lock_guard lock(mutex_);
+        if (!restart_args_) return 0x80070490u; // ERROR_NOT_FOUND
+        const unsigned needed = restart_args_->size()+1;
+        m.write<unsigned>(c.arg(2),needed);
+        if (c.arg(1)) {
+            if (capacity < needed) return 0x8007007au;
+            m.write(c.arg(1),restart_args_->c_str(),needed*2);
+        }
+        if (c.arg(3)) m.write<unsigned>(c.arg(3),restart_flags_);
+        return 0;
+    }
     if (name == "GetErrorMode") return error_mode_.load();
     if (name == "SetErrorMode") {
         // Process-local guest policy. SEM_NOALIGNMENTFAULTEXCEPT is sticky.

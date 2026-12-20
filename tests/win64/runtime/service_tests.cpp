@@ -35,6 +35,35 @@ int main() try {
     };
     constexpr Va in=0x10ffc, out=0x12500, scratch=out+256;
     memory.map(0x10000,0x3000,Read|Write);
+    constexpr Va size_addr = out+128, flags_addr = out+132;
+    const auto settings = [&](Va buffer, unsigned n, Va flags = 0) {
+        memory.write<unsigned>(size_addr,n);
+        return run(platform,"GetApplicationRestartSettings",{~Va{},buffer,size_addr,flags});
+    };
+    require(settings(0,0)==0x80070490,"restart initially unregistered");
+    constexpr char16_t args[] = u"-open π🚀";
+    memory.write(in,args,sizeof(args));
+    require(!run(platform,"RegisterApplicationRestart",{in,5}),"register restart");
+    memory.write<char16_t>(in,u'?');
+    require(!settings(0,0,flags_addr) && memory.read<unsigned>(size_addr)==std::size(args) &&
+            memory.read<unsigned>(flags_addr)==5,"restart query size includes NUL");
+    memory.write<unsigned>(out,0xfefefefe);
+    require(settings(out,std::size(args)-1)==0x8007007a &&
+            memory.read<unsigned>(size_addr)==std::size(args) &&
+            memory.read<unsigned>(out)==0xfefefefe,"restart short buffer");
+    require(!settings(out,40) && Call(memory,{}).wide(out)==args &&
+            memory.read<unsigned>(size_addr)==std::size(args),"restart settings are copied");
+    require(run(platform,"RegisterApplicationRestart",{0,16})==0x80070057 &&
+            settings(0,2)==0x80070057,"restart invalid arguments");
+    const std::u16string too_long(1025,u'a');
+    memory.write(in,too_long.c_str(),2052);
+    require(run(platform,"RegisterApplicationRestart",{in,0})==0x80070057 &&
+            !settings(out,40) && Call(memory,{}).wide(out)==args,"restart bounded replacement");
+    require(!run(platform,"RegisterApplicationRestart",{0,8}) &&
+            !settings(out,1,flags_addr) && !memory.read<char16_t>(out) &&
+            memory.read<unsigned>(flags_addr)==8,"restart clear command");
+    require(!run(platform,"UnregisterApplicationRestart",{}) &&
+            settings(0,0)==0x80070490,"restart unregister");
     constexpr char bytes[] = "A\0\xcf\x80\xf0\x9f\x9a\x80";
     constexpr char16_t unicode[] = u"A\0π🚀";
     memory.write(in,bytes,sizeof(bytes));

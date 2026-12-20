@@ -6,6 +6,7 @@
 #include <mutex>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -31,6 +32,8 @@ private:
     Va next_token_ = 0x60000;
     std::vector<Va> console_handlers_;
     bool ignore_ctrl_c_{};
+    std::optional<std::u16string> restart_args_;
+    unsigned restart_flags_{};
 };
 
 } // namespace transmute::win64
