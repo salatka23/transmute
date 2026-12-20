@@ -179,7 +179,7 @@ Va write_standard(Call& call, unsigned stream) {
     return 1;
 }
 
-Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe) {
+Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, std::stop_token stop) {
     auto& m = call.memory;
     auto arg = [&](unsigned i) { return call.arg(i); };
     const auto buffer = arg(1);
@@ -202,14 +202,14 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe) {
     if (reading != pipe->readable()) throw FileError(5, "wrong pipe direction");
     check_buffer(m, buffer, bytes, reading ? Write : Read);
     if (reading) {
-        const auto n = pipe->read(chunk.data(), std::min<std::size_t>(bytes, chunk.size()));
+        const auto n = pipe->read(chunk.data(),std::min<std::size_t>(bytes,chunk.size()),stop);
         m.write(buffer, chunk.data(), n);
         m.write(arg(3), Dword(n));
     } else {
         for (Dword done = 0; done < bytes;) {
             const auto part = std::min<std::size_t>(bytes - done, chunk.size());
             m.read(buffer + done, chunk.data(), part);
-            const auto sent = pipe->write(chunk.data(), part);
+            const auto sent = pipe->write(chunk.data(),part,stop);
             done += Dword(sent);
             m.write(arg(3), done);
             if (sent != part) break;
@@ -229,6 +229,7 @@ struct ProcessApi::Impl {
     bool wait_children{};
     std::vector<ChildPtr> supervised;
     NamedPipes named;
+    std::stop_source stop;
     std::mutex mutex;
     std::map<Va, Object> handles;
     Va next{first_handle};
@@ -585,7 +586,7 @@ struct ProcessApi::Impl {
                     return 1;
                 }
                 lock.unlock();
-                return transfer(name, call, input);
+                return transfer(name,call,input,stop.get_token());
             }
             throw FileError(name == "WriteFile" ? 5 : 6, "invalid standard handle operation");
         };
@@ -617,18 +618,20 @@ struct ProcessApi::Impl {
             auto pipe = object.pipe;
             if (!pipe) throw FileError(6, "not a pipe");
             lock.unlock(); // the peer may need this same table to send data or close
-            return transfer(name, call, pipe);
+            return transfer(name,call,pipe,stop.get_token());
         }
         auto child = object.child;
         if (object.pipe || object.job) throw FileError(6, "not a process");
         if (name.starts_with("WaitForSingleObject")) {
+            // Alertable waits must observe the caller's APC queue as well.
+            if (name.ends_with("Ex") && call.arg(2)) return std::nullopt;
             if (!(object.access & 0x100000)) throw FileError(5, "missing synchronize access");
             if (!child) {
                 if (Dword(call.arg(1))) throw FileError(50, "blocking self-wait unsupported");
                 return wait_timeout;
             }
             lock.unlock();
-            return child->wait(Dword(call.arg(1))) ? 0u : wait_timeout;
+            return child->wait(Dword(call.arg(1)),stop.get_token()) ? 0u : wait_timeout;
         }
         if (!(object.access & (object.thread ? 0x840 : 0x1400))) throw FileError(5,"missing query access");
         if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId"))
@@ -647,16 +650,24 @@ void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));
 }
 
-void ProcessApi::request_stop() { impl_->named.request_stop(); }
+void ProcessApi::request_stop() {
+    impl_->stop.request_stop();
+    impl_->named.request_stop();
+}
 
-std::function<bool()> ProcessApi::wait_source(Va handle, std::function<void()> wake) {
-    if (handle < first_handle || handle >= handle_limit) return {};
+WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
+    if (handle == UINT64_MAX) return {[] { return false; }}; // the current process
+    if (handle < first_handle || handle >= handle_limit) return {{},6};
     std::lock_guard lock(impl_->mutex);
     auto it = impl_->handles.find(handle);
-    if (it == impl_->handles.end() || !(it->second.access & 0x100000) || !it->second.child) return {};
-    auto child = it->second.child;
+    if (it == impl_->handles.end()) return {{},6};
+    const auto& object = it->second;
+    if (object.job || object.pipe || object.stream >= 0) return {{},6};
+    if (!(object.access & 0x100000)) return {{},5}; // SYNCHRONIZE
+    if (!object.child) return {[] { return false; }};
+    auto child = object.child;
     child->notify_exit(std::move(wake));
-    return [child] { return child->exit_code().has_value(); };
+    return {[child] { return child->exit_code().has_value(); }};
 }
 
 ChildReport ProcessApi::finish_children() {

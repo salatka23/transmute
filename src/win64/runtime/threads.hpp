@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include "win64/runtime/wait_source.hpp"
 
 #include <optional>
 #include <span>
@@ -21,7 +22,7 @@ public:
     ThreadApi(const ThreadApi&) = delete;
     ThreadApi& operator=(const ThreadApi&) = delete;
 
-    using ExternalWait = std::function<std::function<bool()>(Va, std::function<void()>)>;
+    using ExternalWait = std::function<WaitSource(Va, std::function<void()>)>;
     void bind_waits(ExternalWait source);
     std::function<void()> io_event(Va handle);
     static bool supports(std::string_view name);
@@ -38,7 +39,6 @@ public:
 private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
-    ExternalWait external_wait_;
 };
 
 } // namespace transmute::win64

@@ -32,13 +32,14 @@ constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{
 using Failure = ThreadFailure;
 struct Stop {};
 
-enum class Kind { Thread, Event, Mutex, Semaphore };
+enum class Kind { Thread, Event, Mutex, Semaphore, External };
 
 struct Object {
     explicit Object(Kind kind) : kind(kind) {
         if (kind==Kind::Thread) clock.emplace();
     }
     Kind kind;
+    std::function<bool()> external;
     Word count{}, maximum{};
     bool manual{}, abandoned{};
     Identity owner;
@@ -52,6 +53,7 @@ struct Object {
     std::deque<std::pair<Va, Va>> apcs;
 
     bool ready(Identity self) const {
+        if (kind == Kind::External) return external();
         if (kind == Kind::Mutex) return !count || owner == self;
         if (kind == Kind::Thread) return completed;
         return count != 0;
@@ -70,6 +72,7 @@ struct Object {
             --count;
             break;
         case Kind::Thread:
+        case Kind::External:
             break;
         }
         return false;
@@ -131,6 +134,7 @@ struct ThreadApi::Impl {
     }
 
     RunThread run;
+    std::function<WaitSource(Va)> external_wait;
     std::mutex mutex;
     std::condition_variable changed;
     std::map<Va, Entry> handles;
@@ -382,6 +386,7 @@ struct ThreadApi::Impl {
             object->owner = {};
             break;
         case Kind::Thread:
+        case Kind::External:
             throw Failure{invalid_handle};
         }
         changed.notify_all();
@@ -424,6 +429,20 @@ struct ThreadApi::Impl {
         return result;
     }
 
+    Handle wait_handle(Lock& lock, Va token) {
+        if (owns(token) || !external_wait) return get(token,synchronize);
+        // A pipe completion can signal a thread event. Never acquire the
+        // process/pipe locks while holding the thread monitor.
+        lock.unlock();
+        auto source = external_wait(token);
+        lock.lock();
+        check_stop();
+        if (!source.ready) throw Failure{source.error ? source.error : invalid_handle};
+        auto object = std::make_shared<Object>(Kind::External);
+        object->external = std::move(source.ready);
+        return object;
+    }
+
     Va multiple(Lock& lock, Call& call, bool alertable) {
         const auto count = static_cast<Word>(call.arg(0));
         if (!count || count > 64) throw Failure{invalid_parameter};
@@ -431,9 +450,9 @@ struct ThreadApi::Impl {
         call.memory.read(call.arg(1), values.data(), count * sizeof(Va));
         std::array<Handle, 64> objects;
         for (Word i = 0; i < count; ++i) {
-            const auto obj = get(values[i], synchronize);
+            const auto obj = wait_handle(lock,values[i]);
             for (Word j = 0; j < i; ++j)
-                if (obj == objects[j]) throw Failure{invalid_parameter};
+                if (values[i] == values[j] || obj == objects[j]) throw Failure{invalid_parameter};
             objects[i] = obj;
         }
         return wait_objects(lock, std::span(objects).first(count), call.arg(2), call.arg(3),
@@ -684,7 +703,7 @@ struct ThreadApi::Impl {
         }
         if (name.starts_with("WaitForSingleObject") || name == "SignalObjectAndWait") {
             const auto index = name == "SignalObjectAndWait" ? 1u : 0u;
-            const auto object = get(call.arg(index), synchronize);
+            const auto object = wait_handle(lock,call.arg(index));
             const Word milliseconds = call.arg(index + 1);
             if (index) {
                 const auto token = call.arg(0);
@@ -724,7 +743,16 @@ ThreadApi::~ThreadApi() {
     }
 }
 
-void ThreadApi::bind_waits(ExternalWait source) { external_wait_ = std::move(source); }
+void ThreadApi::bind_waits(ExternalWait source) {
+    impl_->external_wait = [source=std::move(source),weak=std::weak_ptr(impl_)](Va token) {
+        return source(token,[weak] {
+            if (auto monitor = weak.lock()) {
+                Lock lock(monitor->mutex);
+                monitor->changed.notify_all();
+            }
+        });
+    };
+}
 
 std::function<void()> ThreadApi::io_event(Va handle) {
     Lock lock(impl_->mutex);
@@ -801,24 +829,18 @@ std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
     if (!supports(name)) return std::nullopt;
     if (name == "DuplicateHandle" && !owns(call.arg(1))) return std::nullopt;
     if ((name == "CloseHandle" || name == "GetHandleInformation" || name == "SetHandleInformation" ||
-         name.starts_with("WaitForSingleObject")) && !owns(call.arg(0)))
+         name.starts_with("WaitForSingleObject")) && !owns(call.arg(0)) &&
+        !(impl_->external_wait && name == "WaitForSingleObjectEx" && call.arg(2)))
         return std::nullopt;
-    // Resolve external tokens before entering the thread monitor. Never
-    // take the process/pipe locks while a completion could signal an event.
-    ThreadPool::Ready source;
-    if (external_wait_ && (name == "RegisterWaitForSingleObject" || name == "SetThreadpoolWait") &&
-        !owns(call.arg(1))) {
-        source = external_wait_(call.arg(1),[weak = std::weak_ptr(impl_)] {
-            if (auto monitor = weak.lock()) {
-                Lock lock(monitor->mutex);
-                monitor->changed.notify_all();
-            }
-        });
-    }
     Lock lock(impl_->mutex);
     try {
         impl_->check_stop();
-        if (ThreadPool::supports(name)) return impl_->pool.dispatch(lock,name,call,std::move(source));
+        if (ThreadPool::supports(name)) {
+            ThreadPool::Ready source;
+            if (impl_->external_wait && (name == "RegisterWaitForSingleObject" || name == "SetThreadpoolWait") &&
+                call.arg(1) && !owns(call.arg(1))) source = impl_->wait_handle(lock,call.arg(1))->external;
+            return impl_->pool.dispatch(lock,name,call,std::move(source));
+        }
         return impl_->invoke(lock, name, call);
     } catch (Failure e) {
         call.error(e.error);

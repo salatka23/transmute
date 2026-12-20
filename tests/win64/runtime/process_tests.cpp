@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <stdexcept>
 #include <thread>
@@ -344,7 +345,24 @@ void assigned_jobs(Process& p, const fs::path& prefix) {
               p("AssignProcessToJobObject",{job,child}) && p("IsProcessInJob",{child,job,result}) &&
               m.read<unsigned>(result) == 1 && p("IsProcessInJob",{child,0,result}) && m.read<unsigned>(result) == 1,
               "only the guest child belongs to job");
-        constexpr Va registration = 0x12f00;
+        constexpr Va vector = 0x12c00, registration = 0x12f00;
+        const auto event = p("CreateEventW",{0,0,1,0});
+        m.write(vector,std::array<Va,2>{child,event});
+        check(event && p("WaitForMultipleObjects",{2,vector,1,0}) == 258 &&
+              p("WaitForMultipleObjectsEx",{2,vector,0,0,1}) == 1 &&
+              p("WaitForSingleObject",{event,0}) == 258,"mixed wait-all preserves unsatisfied event state");
+        check(p("SignalObjectAndWait",{event,child,0,0}) == 258 && !p("WaitForSingleObject",{event,0}),
+              "signal guest event and wait on child");
+        m.write(vector+8,child);
+        check(p("WaitForMultipleObjects",{2,vector,0,0}) == UINT32_MAX && p.last == 87,
+              "mixed wait rejects duplicate tokens");
+        check(p("DuplicateHandle",{UINT64_MAX,child,UINT64_MAX,outputs,0x400,0,0}),"child query-only handle");
+        const auto limited = m.read<Va>(outputs);
+        m.write(vector+8,limited);
+        check(p("WaitForMultipleObjects",{2,vector,0,0}) == UINT32_MAX && p.last == 5 &&
+              p("CloseHandle",{limited}) && p("WaitForMultipleObjects",{2,vector,0,0}) == UINT32_MAX && p.last == 6,
+              "child wait requires synchronize and a live token");
+        m.write(vector+8,event);
         check(p("RegisterWaitForSingleObject",{registration,child,0x1234,0x5678,2000,8}),
               "register child process exit wait");
         if (attempt == 0) {
@@ -356,6 +374,9 @@ void assigned_jobs(Process& p, const fs::path& prefix) {
         } else {
             check(p("TerminateProcess",{child,0x98765432}),"terminate child by process handle");
         }
+        check(!p("WaitForMultipleObjects",{2,vector,0,3000}) && p("SetEvent",{event}) &&
+              !p("WaitForMultipleObjects",{2,vector,1,0}) && p("WaitForSingleObject",{event,0}) == 258 &&
+              p("CloseHandle",{event}),"child wake and atomic wait-all consume only the event");
         check(!p("WaitForSingleObject",{child,3000}) && p("GetExitCodeProcess",{child,result}) &&
               m.read<unsigned>(result) == (attempt ? 0x98765432u : 0xc0000001u) &&
               !p("TerminateProcess",{child,12}) && p.last == 5,
@@ -367,6 +388,53 @@ void assigned_jobs(Process& p, const fs::path& prefix) {
               p("UnregisterWaitEx",{m.read<Va>(registration),UINT64_MAX}),"registered completion exactly once");
         check(p("CloseHandle",{thread}) && p("CloseHandle",{child}) && (!attempt || p("CloseHandle",{job})),
               "close assigned child handles");
+    }
+}
+
+struct Completion {
+    Va result;
+    unsigned error;
+};
+
+void cancellation(const fs::path& prefix) {
+    // All operations are bounded by a cooperating peer even on regression.
+    using namespace std::chrono_literals;
+    for (unsigned kind=0; kind<3; ++kind) {
+        Process p(prefix);
+        auto& m = p.memory;
+        const bool reader = kind == 0, writer = kind == 1;
+        Va target{}, peer{};
+        if (reader || writer) {
+            check(p("CreatePipe",{outputs,outputs+8,0,0}),"create cancellation pipe");
+            const auto rx = m.read<Va>(outputs), tx = m.read<Va>(outputs+8);
+            target = reader ? rx : tx;
+            peer = reader ? tx : rx;
+            if (writer) m.map(0x20000,2u<<20,Read|Write);
+        } else {
+            p.string(command,u"job-child.exe");
+            check(p("CreateProcessW",{command,0,0,0,0,0,0,0,startup,process_info}),"start interruptible child");
+            target = m.read<Va>(process_info);
+        }
+        auto request = std::async(std::launch::async,[&] {
+            std::array<Va,5> args{target,reader ? data : 0x20000,writer ? 2u<<20 : 1,count,0};
+            if (!reader && !writer) args[1] = UINT32_MAX;
+            Call c(m,args);
+            auto response = p.api.dispatch(reader ? "ReadFile" : writer ? "WriteFile" : "WaitForSingleObject",c);
+            check(bool(response),"missing cancellation service");
+            return Completion{*response,c.error()};
+        });
+        check(request.wait_for(10ms) == std::future_status::timeout,"request did not block");
+        const auto start = std::chrono::steady_clock::now();
+        p.api.request_stop();
+        const auto ready = request.wait_for(500ms) == std::future_status::ready;
+        if (peer) p("CloseHandle",{peer});
+        else p("TerminateProcess",{target,41});
+        const auto completion = request.get();
+        check(ready && completion.error == 995 && completion.result == (peer ? 0u : UINT32_MAX),
+              reader ? "empty synchronous ReadFile did not cancel" :
+              writer ? "saturated synchronous WriteFile did not cancel" : "child wait did not cancel");
+        const auto latency = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+        std::printf("cancel_%s_us=%.1f\n",reader ? "read" : writer ? "write" : "child",latency);
     }
 }
 
@@ -412,6 +480,7 @@ int main(int argc, char** argv) try {
     pipe_completions(p);
     jobs(p);
     assigned_jobs(p,prefix);
+    cancellation(prefix);
     standard(p);
     std::printf("process_pipe_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());

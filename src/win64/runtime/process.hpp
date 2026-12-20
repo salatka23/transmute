@@ -2,6 +2,7 @@
 
 #include "win64/engine.hpp"
 #include "win64/child_report.hpp"
+#include "win64/runtime/wait_source.hpp"
 
 #include <functional>
 #include <optional>
@@ -33,7 +34,7 @@ public:
     ProcessApi(const ProcessApi&) = delete;
     ProcessApi& operator=(const ProcessApi&) = delete;
 
-    std::function<bool()> wait_source(Va handle, std::function<void()> wake);
+    WaitSource wait_source(Va handle, std::function<void()> wake);
     void bind_events(std::function<std::function<void()>(Va)> events);
     void request_stop();
     ChildReport finish_children();

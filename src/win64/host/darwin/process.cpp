@@ -9,6 +9,7 @@
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <signal.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/param.h>
 #include <sys/socket.h>
@@ -255,54 +256,51 @@ Pipe::Ptr Pipe::inherited_stdin() {
 Pipe::~Pipe() { close(fd_); }
 
 void Pipe::nowait(bool mode) {
-    // Darwin can block send(2) on a full Unix socket even with MSG_DONTWAIT.
-    // Only the writer endpoint of a private guest socketpair changes flags.
-    // Reader mode uses recv flags, including for inherited standard input.
-    if (!readable_ && nowait() != mode) {
-        const int flags = fcntl(fd_, F_GETFL);
-        if (flags < 0 || fcntl(fd_, F_SETFL, mode ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) < 0)
-            fail("set byte-pipe wait mode");
-    }
+    // All socket attempts are nonblocking. Only the local guest policy
+    // controls whether readiness is awaited after an EWOULDBLOCK result.
     nowait_.store(mode);
 }
 
-std::size_t Pipe::read(void* data, std::size_t size) {
-    if (!readable_) throw FileError(5, "not a pipe reader");
-    if (!size) return 0;
-    std::unique_lock lock(mutex_, std::defer_lock);
-    ssize_t n;
-    if (nowait()) {
-        // Per-operation flags preserve inherited descriptors and host settings.
-        do { n = recv(fd_, data, size, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            throw FileError(232, "empty pipe");
-    } else {
-        lock.lock();
-        n = read_retry(fd_, data, size);
-    }
-    if (n < 0) fail("read pipe");
-    if (!n) throw FileError(109, "pipe closed");
-    return static_cast<std::size_t>(n);
+namespace {
+
+// Allocate a wakeup fd only when a synchronous transfer would block. A
+// shutdown() would also close endpoints inherited by another guest process.
+void wait_pipe(int descriptor, short events, std::stop_token stop) {
+    auto wake = private_pipe();
+    std::stop_callback interrupt(stop,[&] {
+        const char byte{};
+        write_exact(wake[1].value,&byte,1);
+    });
+    pollfd polls[]{{descriptor,events,0},{wake[0].value,POLLIN,0}};
+    int ready;
+    do { ready = poll(polls,2,-1); } while (ready < 0 && errno == EINTR);
+    if (ready < 0) fail("wait for synchronous pipe transfer");
+    if (stop.stop_requested() || polls[1].revents) throw FileError(995,"pipe operation interrupted");
 }
 
-std::size_t Pipe::write(const void* data, std::size_t size) {
-    if (!writable_) throw FileError(5, "not a pipe writer");
-    if (nowait()) {
-        ssize_t n;
-        do { n = send(fd_, data, size, MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
-        if (n < 0) fail("write pipe");
-        return static_cast<std::size_t>(n);
+} // namespace
+
+std::size_t Pipe::read(void* data, std::size_t size, std::stop_token stop) {
+    if (!readable_) throw FileError(5,"not a pipe reader");
+    if (!size) return 0;
+    for (;;) {
+        if (stop.stop_requested()) throw FileError(995,"pipe read interrupted");
+        if (const auto received = try_read(data,size)) return *received;
+        if (nowait()) throw FileError(232,"empty pipe");
+        wait_pipe(fd_,POLLIN,stop);
     }
+}
+
+std::size_t Pipe::write(const void* data, std::size_t size, std::stop_token stop) {
+    if (!writable_) throw FileError(5,"not a pipe writer");
     std::lock_guard lock(mutex_);
     auto* bytes = static_cast<const std::byte*>(data);
-    for (std::size_t pos = 0; pos < size;) {
-        auto n = ::write(fd_, bytes + pos, size - pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return pos;
-        if (n < 0) fail("write pipe");
-        if (!n) throw FileError(109, "pipe closed");
-        pos += static_cast<std::size_t>(n);
+    for (std::size_t pos=0; pos<size;) {
+        if (stop.stop_requested()) throw FileError(995,"pipe write interrupted");
+        const auto sent = try_write(bytes+pos,size-pos);
+        pos += sent;
+        if (nowait()) return pos;
+        if (!sent) wait_pipe(fd_,POLLOUT,stop);
     }
     return size;
 }
@@ -436,14 +434,17 @@ bool Child::terminate(std::uint32_t exit_code) {
     return true;
 }
 
-bool Child::wait(std::uint32_t milliseconds) {
+bool Child::wait(std::uint32_t milliseconds, std::stop_token stop) {
+    std::stop_callback interrupt(stop,[this] {
+        std::lock_guard lock(mutex_);
+        changed_.notify_all();
+    });
     std::unique_lock lock(mutex_);
-    const auto finished = [&] { return code_.has_value(); };
-    if (milliseconds == UINT32_MAX) {
-        changed_.wait(lock, finished);
-        return true;
-    }
-    return changed_.wait_for(lock, std::chrono::milliseconds(milliseconds), finished);
+    const auto finished = [&] { return code_.has_value() || stop.stop_requested(); };
+    if (milliseconds == UINT32_MAX) changed_.wait(lock,finished);
+    else changed_.wait_for(lock,std::chrono::milliseconds(milliseconds),finished);
+    if (!code_ && stop.stop_requested()) throw FileError(995,"child wait interrupted");
+    return code_.has_value();
 }
 
 ChildReport Child::join() {
