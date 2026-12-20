@@ -406,6 +406,150 @@ struct Registry::Impl {
     }
 };
 
+namespace {
+
+// Windows exposes the delayed operations as an ordered REG_MULTI_SZ. An
+// empty destination means delete. These pairs live only in the virtual HKLM
+// owned by this prefix, never in the settings of the machine running it.
+constexpr auto session_path = u"system\\currentcontrolset\\control\\session manager";
+constexpr auto pending_name = u"pendingfilerenameoperations";
+constexpr std::u16string_view nt_path = u"\\??\\";
+
+struct PendingMove {
+    std::u16string from, to;
+    bool replace;
+};
+
+[[noreturn]] void malformed_move() { throw FileError(13,"invalid pending file operation"); }
+
+void canonical(Files& files, std::u16string_view path) {
+    // A forged registry value cannot supply a relative, device or network
+    // path. Re-resolve every path before applying any item in the batch.
+    if (!path.starts_with(u"C:\\") || path.size() <= 3 || files.absolute(path) != path) malformed_move();
+    (void)utf8(path);
+}
+
+std::vector<PendingMove> decode_moves(Files& files, const Value& value) {
+    if (value.type != 7 || value.data.size() < 4 || (value.data.size() & 1)) malformed_move();
+    std::u16string text(value.data.size()/2,0);
+    std::memcpy(text.data(),value.data.data(),value.data.size());
+    std::u16string_view rest(text);
+    if (rest.size() == 2 && !rest.front() && !rest.back()) return {};
+    auto next = [&] {
+        const auto n = rest.find(u'\0');
+        if (n == rest.npos || n > 32767 + nt_path.size() + 1) malformed_move();
+        const auto part = rest.substr(0,n);
+        rest.remove_prefix(n+1);
+        return part;
+    };
+    auto decode = [&](std::u16string_view part) {
+        if (part.starts_with(nt_path)) part.remove_prefix(nt_path.size());
+        std::u16string path(part);
+        if (path.starts_with(u"c:")) path.front() = u'C';
+        canonical(files,path);
+        return path;
+    };
+    std::vector<PendingMove> moves;
+    while (!rest.empty() && rest.front()) {
+        auto source = decode(next());
+        auto target = next();
+        const bool replace = target.starts_with(u'!');
+        if (replace) target.remove_prefix(1);
+        if (replace && target.empty()) malformed_move();
+        auto destination = target.empty() ? std::u16string{} : decode(target);
+        moves.push_back({std::move(source),std::move(destination),replace});
+    }
+    // A final empty destination may itself supply the second NUL.
+    if (rest.empty() && !moves.empty() && moves.back().to.empty()) return moves;
+    if (rest.size() != 1 || rest.front()) malformed_move();
+    return moves;
+}
+
+Value encode_moves(const std::vector<PendingMove>& moves) {
+    std::u16string list;
+    for (const auto& move : moves) {
+        list.append(nt_path).append(move.from).push_back(0);
+        if (!move.to.empty()) {
+            if (move.replace) list.push_back(u'!');
+            list.append(nt_path).append(move.to);
+        }
+        list.push_back(0);
+    }
+    list.push_back(0);
+    const auto data = std::as_bytes(std::span(list));
+    return {7,{data.begin(),data.end()}};
+}
+
+} // namespace
+
+void Files::defer_move(std::u16string_view from, std::u16string_view to, bool replace) {
+    const auto cwd = resolve(current_directory(),{});
+    auto prepare = [&](std::u16string_view input) {
+        auto path = full_name(resolve(input,cwd));
+        if (path.size() <= 3) throw FileError(5,"cannot schedule drive root");
+        canonical(*this,path);
+        // Missing paths may be created by an earlier scheduled operation.
+        // Reject links already present, and check again at replay time.
+        try { (void)info(path); }
+        catch (const FileError& e) { if (e.code != 2 && e.code != 3) throw; }
+        return path;
+    };
+    PendingMove move{prepare(from),to.empty() ? std::u16string{} : prepare(to),replace};
+    update_state("registry-v1",state_limit,[&](Bytes& bytes) {
+        Store store(bytes);
+        const OpenKey machine{u"hklm",store.keys.at(u"hklm").id,all_access};
+        auto key = store.open(machine,session_path,all_access,true).first;
+        auto& values = store.keys.at(key.path).values;
+        std::vector<PendingMove> moves;
+        if (const auto it = values.find(pending_name); it != values.end())
+            moves = decode_moves(*this,it->second);
+        moves.push_back(std::move(move));
+        values[pending_name] = encode_moves(moves);
+        store.publish(bytes);
+        return true;
+    });
+}
+
+PendingMoves Files::apply_pending_moves() {
+    PendingMoves result;
+    update_state("registry-v1",state_limit,[&](Bytes& bytes) {
+        Store store(bytes);
+        const auto key = store.keys.find(std::u16string(u"hklm\\") + session_path);
+        if (key == store.keys.end()) return false;
+        auto& values = key->second.values;
+        const auto pending = values.find(pending_name);
+        if (pending == values.end()) return false;
+        auto moves = decode_moves(*this,pending->second);
+        std::vector<PendingMove> retry;
+        for (auto& item : moves) {
+            bool lookup = true;
+            try {
+                const auto source = info(item.from);
+                lookup = false;
+                if (item.to.empty()) remove(item.from,(source.attributes & 0x10) != 0);
+                else move(item.from,item.to,item.replace);
+                ++result.applied;
+            } catch (const FileError& e) {
+                // Missing sources also cover a replay after an interruption
+                // between the file operation and publication of the registry.
+                if (lookup && (e.code == 2 || e.code == 3)) {
+                    ++result.missing;
+                    continue;
+                }
+                if (!result.first_error) result.first_error = e.code;
+                ++result.failed;
+                retry.push_back(std::move(item));
+            }
+        }
+        if (retry.size() == moves.size() && !retry.empty()) return false;
+        if (retry.empty()) values.erase(pending);
+        else pending->second = encode_moves(retry);
+        store.publish(bytes);
+        return true;
+    });
+    return result;
+}
+
 Registry::Registry(Files& files, Expand expand) : impl_(std::make_unique<Impl>(files,std::move(expand))) {}
 Registry::~Registry() = default;
 

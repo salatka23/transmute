@@ -101,4 +101,12 @@ with tempfile.TemporaryDirectory(prefix="7zip-setup-", dir=runner.parent) as tem
     # Windows queues removal of this copy of the running helper at reboot.
     helpers = list((prefix / "Temp").glob("*/Uninst.exe"))
     assert len(helpers) == 1 and hashlib.sha256(helpers[0].read_bytes()).hexdigest() == expected["Uninstall.exe"]
-    print(f"verified {len(actual)} files, extracted SHA-256 {saved}, removed program and registration")
+    # Replay only the saved guest queue. Repeating it must have no effect.
+    for applied in (2, 0):
+        result = subprocess.run([runner, "--prefix", prefix, "--prefix-reboot"], capture_output=True,
+                                env=env, stdin=subprocess.DEVNULL, check=True, timeout=10)
+        assert json.loads(result.stdout) == dict(applied=applied, missing=0, failed=0, first_error=0)
+        assert not any((prefix / "Temp").iterdir())
+        assert (prefix / "owned.zip").read_bytes() == original_archive
+        assert hashlib.sha256(extracted.read_bytes()).hexdigest() == saved
+    print(f"verified {len(actual)} files, extracted SHA-256 {saved}, removed program, registration and helper")

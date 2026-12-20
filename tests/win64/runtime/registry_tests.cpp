@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <stdexcept>
 #include <thread>
@@ -210,6 +211,155 @@ void confinement(const fs::path& scratch) {
           fs::is_empty(outside), "registry wrote through a symlink");
 }
 
+template<class Operation>
+void rejected(unsigned expected, Operation operation) {
+    try { operation(); }
+    catch (const FileError& error) {
+        check(error.code == expected, "incorrect pending move failure");
+        return;
+    }
+    throw std::runtime_error("accepted unsafe pending move");
+}
+
+void pending_moves(const fs::path& prefix) {
+    const auto start = std::chrono::steady_clock::now();
+    fs::create_directories(prefix / "first");
+    std::ofstream(prefix / "first/source") << "abc";
+    std::ofstream(prefix / "retry") << "xyz";
+    {
+        Files files(prefix);
+        files.set_current_directory(u"first");
+        files.defer_move(u"source",u"..\\middle",false);
+        // The intermediate source does not exist when the move is scheduled.
+        files.defer_move(u"C:\\middle",u"C:\\Край",false);
+        files.defer_move(u"C:\\first",{},false);
+        files.defer_move(u"C:\\first\\missing",{},false);
+        files.defer_move(u"C:\\retry",u"C:\\missing-parent\\ok",false);
+        rejected(5,[&] { files.defer_move(u"C:\\",{},false); });
+        rejected(5,[&] { files.defer_move(u"source",u"..\\..\\outside",false); });
+        rejected(5,[&] { files.defer_move(u"source",u"\\\\remote\\volume\\x",false); });
+        rejected(5,[&] { files.defer_move(u"C:\\.transmute\\registry-v1",{},false); });
+        check(fs::exists(prefix / "first/source") && !fs::exists(prefix / "middle"),"queue ran too early");
+    }
+    Files reboot(prefix);
+    const auto applied = reboot.apply_pending_moves();
+    check(applied.applied == 3 && applied.missing == 1 && applied.failed == 1 && applied.first_error == 3,
+          "pending order or missing destination parent");
+    std::string test;
+    check((std::ifstream(prefix / "Край") >> test) && test == "abc" && !fs::exists(prefix / "first"),
+          "queued relative path resolution");
+    fs::create_directory(prefix / "missing-parent");
+    const auto retry = reboot.apply_pending_moves();
+    check(retry.applied == 1 && !retry.missing && !retry.failed && !retry.first_error &&
+          (std::ifstream(prefix / "missing-parent/ok") >> test) && test == "xyz", "pending retry");
+    const auto none = reboot.apply_pending_moves();
+    check(!none.applied && !none.missing && !none.failed && !none.first_error, "non-idempotent replay");
+    std::printf("pending_move_replay_us=%.1f\n",std::chrono::duration<double,std::micro>(
+        std::chrono::steady_clock::now() - start).count());
+}
+
+void pending_confinement(const fs::path& scratch) {
+    const auto root = scratch / "queued", outside = scratch / "foreign";
+    fs::create_directories(root / "dir");
+    fs::create_directory(outside);
+    std::ofstream(outside / "owned") << "owned";
+    std::ofstream(root / "dir/owned") << "local";
+    std::ofstream(root / "move-me") << "move";
+    Files files(root);
+    files.defer_move(u"dir\\owned",{},false);
+    files.defer_move(u"move-me",u"dir\\replaced",true);
+    fs::rename(root / "dir",root / "held");
+    fs::create_directory_symlink(outside,root / "dir");
+    rejected(5,[&] { files.defer_move(u"dir\\owned",{},false); });
+    const auto denied = files.apply_pending_moves();
+    check(denied.failed == 2 && denied.first_error == 5 && !denied.applied &&
+          !fs::exists(outside / "replaced"),"deferred operation followed a substituted directory");
+    std::string contents;
+    check((std::ifstream(outside / "owned") >> contents) && contents == "owned", "deleted outside prefix");
+    fs::remove(root / "dir");
+    fs::rename(root / "held",root / "dir");
+    check(files.apply_pending_moves().applied == 2 && (std::ifstream(root / "dir/replaced") >> contents) &&
+          contents == "move", "retry after directory restoration");
+    fs::create_hard_link(outside / "owned",root / "linked");
+    rejected(5,[&] { files.defer_move(u"linked",{},false); });
+}
+
+void forged_moves(const fs::path& prefix) {
+    Process p(prefix);
+    p.string(path,u"SYSTEM\\CurrentControlSet\\Control\\Session Manager");
+    p.string(name,u"PendingFileRenameOperations");
+    const auto key = p.create(hklm);
+    std::ofstream(prefix / "keep") << "abc";
+    auto inject = [&](unsigned kind, const auto& text, unsigned bytes) {
+        p.string(data,text);
+        check(!p("RegSetValueExW",{key,name,0,kind,data,bytes}),"install malformed deferred operation");
+    };
+    constexpr char16_t unsafe[] = u"C:\\keep\0\0C:\\..\\foreign\0\0";
+    inject(7,unsafe,sizeof unsafe);
+    rejected(5,[&] { (void)p.files.apply_pending_moves(); });
+    check(fs::exists(prefix / "keep"), "executed a partial batch before validation");
+    constexpr char16_t metadata[] = u"C:\\keep\0C:\\.TRANSMUTE\\registry-v1\0";
+    inject(7,metadata,sizeof metadata);
+    rejected(5,[&] { (void)p.files.apply_pending_moves(); });
+    constexpr char16_t odd[] = u"C:\\keep\0\0";
+    for (unsigned bytes : {1u,3u,unsigned(sizeof odd - 4)}) {
+        inject(7,odd,bytes);
+        rejected(13,[&] { (void)p.files.apply_pending_moves(); });
+    }
+    inject(1,odd,sizeof odd);
+    rejected(13,[&] { p.files.defer_move(u"keep",{},false); });
+    rejected(13,[&] { (void)p.files.apply_pending_moves(); });
+    check(fs::exists(prefix / "keep"),"corrupt queue removed original");
+    // A final empty destination may coincide with the MULTI_SZ terminator.
+    // Accept the two-terminator form documented for a single deletion too.
+    constexpr char16_t one_delete[] = u"\\??\\c:\\keep\0";
+    inject(7,one_delete,sizeof one_delete);
+    const auto removed = p.files.apply_pending_moves();
+    check(removed.applied == 1 && !removed.failed && !fs::exists(prefix / "keep"), "REG_MULTI_SZ deletion");
+    std::ofstream(prefix / "keep") << "abc";
+    constexpr char16_t empty[] = u"\0";
+    inject(7,empty,sizeof empty);
+    const auto idle = p.files.apply_pending_moves();
+    check(!idle.applied && !idle.failed && !idle.missing && fs::exists(prefix / "keep"), "empty pending list");
+    const auto registry = prefix / ".transmute/registry-v1";
+    std::ofstream(registry,std::ios::trunc) << "TRG1";
+    rejected(1009,[&] { (void)p.files.apply_pending_moves(); });
+    check(fs::file_size(registry)==4 && fs::exists(prefix / "keep"),"corrupt state was overwritten");
+}
+
+void pending_concurrent(const fs::path& prefix) {
+    Files first(prefix), second(prefix);
+    for (unsigned i = 0; i < 16; ++i) std::ofstream(prefix / std::to_string(i)) << i;
+    auto queue = [](Files& files,unsigned start) {
+        for (auto i = start; i < 16; i += 2) files.defer_move(utf16(std::to_string(i)),{},false);
+    };
+    auto task = std::async(std::launch::async,queue,std::ref(first),0);
+    queue(second,1);
+    task.get();
+    auto reboot = std::async(std::launch::async,[&] { return first.apply_pending_moves(); });
+    const auto a = second.apply_pending_moves(), b = reboot.get();
+    check(a.applied + b.applied == 16 && !a.missing && !b.missing && !a.failed && !b.failed,
+          "concurrent pending updates lost or duplicated");
+    for (unsigned i = 0; i < 16; ++i) check(!fs::exists(prefix / std::to_string(i)), "unapplied queued delete");
+}
+
+void pending_metadata(const fs::path& scratch) {
+    const auto sentinel = scratch / "preserve";
+    std::ofstream(sentinel) << "owned";
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto prefix = scratch / ("reboot-hostile-" + std::to_string(i));
+        fs::create_directories(prefix / ".transmute");
+        const auto state = prefix / ".transmute" / (i & 1 ? "registry-v1" : "lock");
+        if (i < 2) fs::create_symlink(sentinel,state);
+        else fs::create_hard_link(sentinel,state);
+        Files files(prefix);
+        rejected(5,[&] { files.defer_move(u"owned",{},false); });
+        rejected(5,[&] { (void)files.apply_pending_moves(); });
+    }
+    std::string contents;
+    check((std::ifstream(sentinel) >> contents) && contents == "owned", "prefix metadata followed a link");
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -227,6 +377,11 @@ int main(int argc, char** argv) try {
         restored.files.find(u"*");
         throw std::runtime_error("registry metadata exposed");
     } catch (const FileError& e) { check(e.code == 2, "unexpected listing error"); }
+    pending_moves(scratch.path / "delayed");
+    pending_confinement(scratch.path);
+    pending_concurrent(scratch.path / "concurrent-moves");
+    pending_metadata(scratch.path);
+    forged_moves(scratch.path / "forged");
     confinement(scratch.path);
     concurrent_writers(scratch.path / "concurrent");
     corruption(scratch.path / "corrupt");

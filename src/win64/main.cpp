@@ -145,7 +145,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
 
 int run(int argc, char** argv) {
     Launch options;
-    bool show_stats = false;
+    bool show_stats = false, explicit_prefix = false, reboot = false;
     options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -172,15 +172,29 @@ int run(int argc, char** argv) {
         else if (arg == "--trace") options.trace = true;
         else if (arg == "--cache") options.cache = true;
         else if (arg == "--wait-children") options.wait_children = true;
-        else if (arg == "--prefix") options.prefix = next();
+        else if (arg == "--prefix") {
+            options.prefix = next();
+            explicit_prefix = true;
+        }
+        else if (arg == "--prefix-reboot") reboot = true;
         else if (arg == "--env") options.environment.emplace_back(next());
         else if (arg == "--cwd") options.cwd = next();
         else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n"
+                         "transmute-win64 --prefix DIR --prefix-reboot\n";
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
         else options.image = arg;
+    }
+    if (reboot) {
+        if (!explicit_prefix || options.prefix.empty() || !options.image.empty())
+            throw std::runtime_error("--prefix-reboot requires an explicit --prefix DIR and no executable");
+        Files files(options.prefix);
+        const auto result = files.apply_pending_moves();
+        std::cout << "{\"applied\":" << result.applied << ",\"missing\":" << result.missing
+                  << ",\"failed\":" << result.failed << ",\"first_error\":" << result.first_error << "}\n";
+        return result.failed ? 1 : 0;
     }
     if (options.image.empty()) throw std::runtime_error("expected a Windows AMD64 executable");
     Runtime runtime(std::move(options));

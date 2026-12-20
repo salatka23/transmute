@@ -33,6 +33,11 @@ struct FileInfo {
     std::uint64_t index{};
 };
 
+struct PendingMoves {
+    std::size_t applied{}, missing{}, failed{};
+    unsigned first_error{};
+};
+
 struct FileSpace {
     std::uint64_t available{}, total{}, free{};
     std::uint32_t allocation_unit{};
@@ -87,6 +92,10 @@ public:
     std::vector<FileInfo> find(std::u16string_view pattern) const;
     std::vector<FileInfo> find(const File& directory, std::u16string_view pattern) const;
     void move(std::u16string_view from, std::u16string_view to, bool replace = false);
+    // A null MoveFileEx destination is represented by an empty view here.
+    // Replaying the prefix queue is explicit and never reboots the host.
+    void defer_move(std::u16string_view from, std::u16string_view to, bool replace);
+    PendingMoves apply_pending_moves();
     void copy(std::u16string_view from, std::u16string_view to, bool fail_if_exists);
     void remove(std::u16string_view path, bool directory = false);
     void make_directory(std::u16string_view path);

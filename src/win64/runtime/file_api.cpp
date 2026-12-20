@@ -663,8 +663,16 @@ struct FileApi::Impl {
         else if (op == "MoveFile" || op == "MoveFileEx" || op == "MoveFileWithProgress") {
             // All files live on one drive and rename never has to copy bytes.
             const auto flags = op == "MoveFile" ? 0u : r.dword(op == "MoveFileEx" ? 2 : 4);
-            if (flags & ~0xbu) throw FileError(50, "unsupported move operation");
-            files.move(r.path(0), r.path(1), flags & 1);
+            if (flags & ~0xfu) throw FileError(50, "unsupported move operation");
+            if (flags & 4) {
+                if (flags & 2) throw FileError(87, "delayed move cannot copy across volumes");
+                const auto destination = r.arg(1) ? r.path(1) : std::u16string{};
+                if (r.arg(1) && destination.empty()) throw FileError(123, "empty move destination");
+                files.defer_move(r.path(0), destination, flags & 1);
+            } else {
+                if (!r.arg(1)) throw FileError(87, "missing move destination");
+                files.move(r.path(0), r.path(1), flags & 1);
+            }
         } else if (op == "CopyFile") files.copy(r.path(0), r.path(1), r.dword(2));
         else if (op == "CreateHardLink" || op == "GetFileSecurity" || op == "SetFileSecurity")
             throw FileError(50, "hard links and host ACLs are unsupported");
