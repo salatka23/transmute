@@ -2,7 +2,7 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `c705b116` passed 165, failed 0, skipped 0 in 277.20 s. It includes Notepad++ editing, 7-Zip install and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. Through `ebb784b5` the subsequent cancellation, C++ threading, exception state and stream redirection suites passed 27, 32, 26 and 66 targeted tests respectively. Run these commands from the repository root.
+**Latest clean Release gate** at `c705b116` passed 165, failed 0, skipped 0 in 277.20 s. It includes Notepad++ editing, 7-Zip install and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. Through `14bac149` the deployment, floating-point, console, signal, file dialog and embedded Python suites also passed their targeted checks. The SDK 15.2 build ran 155 tests with 20 optional skips before the separate application pass covered all skipped cases and the real CLI. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
@@ -13,13 +13,14 @@ arch -arm64 /bin/zsh
 ./scripts/win64/fetch-sqlite.sh
 ./scripts/win64/fetch-notepad.sh
 ./scripts/win64/fetch-node.sh
+./scripts/win64/fetch-python353.sh
 cmake -S . -B build-darwin -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON
 cmake --build build-darwin -j4
 ctest --test-dir build-darwin --output-on-failure
 git log --oneline 00745dbc..HEAD
 ```
 
-Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The installer, SQLite, Notepad++ and Node tests skip when the corresponding executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
+Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The installer, SQLite, Notepad++, Node and CPython tests skip when the corresponding executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
 
 ## Measuring compatibility
 
@@ -33,7 +34,7 @@ python3 -B scripts/win64/import-coverage.py build-darwin/transmute-win64 \
   artifacts/win64/sqlite/sqlite3.exe
 ```
 
-At `c705b116`, the five images above imported 415, 633, 145, 76 and 147 slots respectively. The number of missing native bindings was 143, 85, 6, 3 and 10. A separate local survey that also included selected 7-Zip, Blender, Python, TBB and multimedia images found 1,203 distinct missing native exports across 29 files. `UnhandledExceptionFilter` was imported by 22. This sample is biased toward desktop and media workloads. External DLL names are reported separately because the application may supply them. Delay imports may never execute. Neither import counts nor a single successful launch measure full compatibility. The execution tests below exercise specific behavior.
+At `c705b116`, the five images above imported 415, 633, 145, 76 and 147 slots respectively. The number of missing native bindings was 143, 85, 6, 3 and 10. A separate local survey that also included selected 7-Zip, Blender, Python, TBB and multimedia images found 1,203 distinct missing native exports across 29 files. `UnhandledExceptionFilter` was imported by 22. At `14bac149` the same 29-file set had 1,039 missing native exports and 49 separate external DLL names. The first five images had 124, 80, 5, 2 and 4 unbound native slots respectively. This sample is biased toward desktop and media workloads. External DLL names are reported separately because the application may supply them. Delay imports may never execute. Neither import counts nor a single successful launch measure full compatibility. The execution tests below exercise specific behavior.
 
 ## Optional guest window presentation
 
@@ -61,8 +62,10 @@ python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 wasm --engine
 python3 -B tests/win64/corpus/node_files.py build-darwin/transmute-win64 --engine jit
 python3 -B tests/win64/corpus/node_workers.py build-darwin/transmute-win64 --engine jit
 python3 -B tests/win64/corpus/node_spawn.py build-darwin/transmute-win64 --engine jit
-ctest --test-dir build-darwin -V -R 'win64_m6_7zip_setup|win64_m4_sqlite'
+ctest --test-dir build-darwin -V -R 'win64_m6_7zip_setup|win64_m4_sqlite|win64_python_'
 ```
+
+[CPython 3.5.3](https://www.python.org/ftp/python/3.5.3/) runs as an unmodified Windows x64 DLL inside an owned x64 embedding application. The fetch script verifies a specific open-source member from the [Windows Blender 2.79b package](https://download.blender.org/release/Blender2.79/) using the pinned directory, compressed bytes, uncompressed SHA-256 and CRC. It downloads only those ranges and verifies the separate PSF source archive in full. Each disposable prefix gets a checked selection of 615 matching pure Python files. No system DLLs or user Python paths are used. At `276082ac` initialization, Python arithmetic, marshal I/O, Unicode file creation, finalization and DLL detach completed in both engines. The check compares the exact bytes `7f 85 32 51` and `Python 707264\r\n`, stdout and an exit code of zero. It rejects exceptions, .pyc writes and fallback. The JIT ran 275,435,638 instructions and 233,846 services in 8.12 s. The interpreter ran 275,151,468 instructions in 26.68 s. These individual integration timings include initialization.
 
 [Official portable x64 Notepad++ 8.9.9.1](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) opens, edits, saves, exits, reopens and edits the same document again. The test verifies the executable (SHA-256 `5518ad65f576b993c48da1878bda83a62f7a101d246aefab472379ca8800390c`) and four XML resources. It uses no plugins or updater. A disposable prefix receives `Guest file` with CRLF exactly once. Each launch sends characters to the guest Scintilla control and invokes Notepad++ Save and Exit via its own message queue. No host files are edited outside the test directory.
 
@@ -168,6 +171,14 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `4a10066c`, `9409ca8f`, `c705b116` | Wide CRT streams and file descriptors, fixed-function WGL and import coverage. Hidden CGL drew 9,216 checked pixels with 261,179 x64 instructions and 3,217 services per engine |
 | `55135532`, `0efaf116`, `0decfaee`, `ebb784b5` | Interruptible pipes, mixed waits, MSVCP mutexes and conditions, x87 CONTEXT and redirected standard streams |
 | `34243a7d` | Read-only datafile and image resource handles for PE32 and PE32+, including no DLL initialization, no executable permission and in-process share checks. 45 targeted passes |
+| `bfba2384`, `38f469da`, `a6449d2b` | INT 29h, last-chance exception filters and rollback after failed DLL initialization. Eight load and unload cases, including 516 repeated TLS loads, and 14 fully instrumented sanitizer passes |
+| `8805a108`, `09b22b51` | macOS 11 deployment target, ARM64 loader checks and portable cross-process cancellation on older Apple SDKs |
+| `a2df3067`, `5f71089a`, `b4c44ad2` | LLP64 integer ranges, formatted output, direct binary32 and binary64 parsing under guest rounding, and typed scalar math |
+| `b60a2141`, `245b3d5e`, `4155f4ff` | Four-process ID and handle test, guest ordering, stack frames and per-thread virtual processor identity. Nine workers verified RDTSCP, RDPID and Win32 |
+| `69c04d0f`, `043f5807`, `34080207`, `276082ac` | CRT error tables, guest signal handlers and abort, character classification and C or UTF-8 locales. CPython passed both engines |
+| `6a5de2bb`, `9b28d2a2`, `14bac149` | Button state, Open and Save dialogs, an isolated 80×25 text console, file types and shell images. File selection used 332 scripted events and checked 12,552 guest instructions per engine |
+| `5c2a23c1` | Win64 setjmp, longjmp and STATUS_LONGJUMP. Five successful paths, including unwind from a callback, plus a malformed buffer that must fail before cleanup. All 46 selected tests passed |
+| `b71ad4a8` | Host FPCR and FPSR isolation. The independent conversion check caught 304 discrepancies in 52,000 cases at the normal boundary. Two larger 104,000-case seeds passed after correction |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
@@ -180,6 +191,27 @@ Command Line Tools at `/Library/Developer/CommandLineTools` supply SDK 27.0 and 
 Ad hoc and hardened signing with only `com.apple.security.cs.allow-jit` both executed generated ARM64 code using pthread JIT write protection and instruction-cache invalidation. The alternate signal stack observed SIGBUS (10/1) for an RX JIT write, PROT_NONE guard and protected SMC write, SIGSEGV (11/2) for an unmapped read, and SIGILL (4/2) for UDF. The VM keeps guest bytes non-executable on the host. Software checks enforce independent 4 KiB permissions even across subpage boundaries.
 
 Run `sh tests/win64/host/compat_probe.sh build-darwin` on SDK 27. Both signing modes reported the two cross-architecture entitlements absent. The x86_64 support query returned 1. Setting the 4 KiB spawn attribute returned 0 followed by spawn error 88 (EBADMACHO). The x86 VA layout variant also failed with 88. Mapping at 0x7ffe0000 returned Mach error 1, TSO via thread_set_x86_64_compat(1) returned 5, and the x18 switch enabled and restored in an isolated child. The runner uses none of those extensions.
+
+At `09b22b51` the runner compiled with Apple Clang 21 against the installed 15.2 SDK and minimum macOS 11.0. The first run passed 155 tests, skipped 20 optional application cases and failed zero in 65.51 s. After supplying the pinned executable paths, all 22 selected checks passed in 251.37 s, including the 20 previously skipped cases. The default 27.0 SDK passed all 41 targeted portability tests. Both builds ran here on macOS 27.0. Earlier SDK compilation and validation of Mach-O load commands do not establish execution on older hardware or older systems.
+
+```sh
+sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk
+cmake -S . -B build-sdk15 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTRANSMUTE_DARWIN_WIN64=ON -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+cmake --build build-sdk15 -j4
+ctest --test-dir build-sdk15 --output-on-failure
+```
+
+For the sanitizer pass, instrument the entire runner and native test clients consistently. The selected checks passed 14/14 in 9.17 s at `a6449d2b`.
+
+```sh
+flags="-O1 -gline-tables-only -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
+cmake -S . -B build-sanitized -G Ninja -DCMAKE_BUILD_TYPE=Debug -DTRANSMUTE_DARWIN_WIN64=ON \
+  -DCMAKE_CXX_FLAGS_DEBUG="$flags" -DCMAKE_OBJCXX_FLAGS_DEBUG="$flags"
+cmake --build build-sanitized -j4
+ctest --test-dir build-sanitized --output-on-failure \
+  -R '^win64_(m3_(stl_sync|filters|jit_smc)|m2_modules|x87_context|seh_tests|loader_(linked|lifecycle|datafile)|private_assembly|threads_tests|process_tests|vm_tests|streams_tests)$'
+```
 
 ## Paired performance
 
@@ -214,9 +246,9 @@ A separate set of 131,071-round loops showed how much performance still depends 
 
 ## Current blockers and next steps
 
-1. Close recurring Win32 and C/C++ runtime gaps across applications. Start with exception filters, guest I/O, locale and conversion routines, and MSVC C++ unwinding. The unmodified CPython 3.5.3 DLL reaches `msvcr120.dll!_vsnprintf`. The installed 7-Zip File Manager needs `shell32.dll!SHGetFileInfoW`.
-2. Finish rollback on failed DllMain, TLS and DLL dependency lifetimes. Extend resource file sharing checks across processes. Add precise fast-fail and privileged instruction results. Continue testing real guest-generated code, mixed process waits and thread teardown.
-3. Validate deployment against earlier macOS targets and expand quiet compute measurements to floating-point and vector-memory workloads. Only one physical Apple M1 has been exercised. Broader graphics, audio, COM, .NET, Electron, Chrome, games, installer families and general application compatibility remain open.
+1. Extend MSVC C++ exception unwinding and object cleanup across guest callbacks. `vcruntime140.dll!_CxxThrowException` and `__CxxFrameHandler3` remain unimplemented.
+2. Improve common module, thread, registry, locale and GUI behavior. The installed 7-Zip File Manager on an owned ZIP reached `user32.dll!GetClassInfoW` after 581,877 JIT instructions and 137 callbacks. File dialogs remain scripted without hooks or custom templates. The console is virtual and has no terminal presentation or VT interpreter.
+3. Exercise earlier macOS systems when available and expand quiet compute measurements to floating-point and vector-memory workloads. Only one physical Apple M1 has been exercised. Broader graphics, audio, COM, .NET, Electron, Chrome, games, installer families and general application compatibility remain open.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
 
