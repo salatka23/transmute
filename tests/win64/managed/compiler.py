@@ -139,6 +139,10 @@ def run(runner, prefix, scratch, name):
                     assert bool(stats["jit_instructions"]) == (engine == "jit"), stats
                     assert bool(stats["interpreted"]) == (engine == "interp"), stats
                     check_files(work / engine)
+                    if name == "Tasks":
+                        assert stats["managed_suspensions"] == stats["managed_resumptions"] == 1, stats
+                    if name == "Async":
+                        assert stats["managed_suspensions"] == stats["managed_resumptions"] == 3, stats
                     if name == "Interop":
                         assert stats["managed_native_calls"] >= 8, stats
                         assert stats["jit_instructions"] + stats["interpreted"] > 100, stats

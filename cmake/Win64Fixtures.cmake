@@ -90,7 +90,7 @@ target_compile_options(win64_interop_oracle PRIVATE -O2 -Wall -Werror)
 # Mono is a test-only cross compiler and independent managed oracle.
 set(WIN64_MCS_DIR "${PROJECT_SOURCE_DIR}/artifacts/tools/mcs" CACHE PATH
     "Optional C# test compiler (see scripts/win64/bootstrap-mcs.sh)")
-foreach(program Polynomial Primitives Statics Generics Classes Exceptions Faults Delegates LibraryClient Structs Collection Lists Arrays Strings Dictionaries Report Encodings Paths Streams Binary Linq Interop)
+foreach(program Polynomial Primitives Statics Generics Classes Exceptions Faults Delegates LibraryClient Structs Collection Lists Arrays Strings Dictionaries Report Encodings Paths Streams Binary Linq Interop Reflection Async Tasks)
     add_test(NAME win64_csharp_${program}
         COMMAND "${Python3_EXECUTABLE}" -B "${managed_tests}/compiler.py"
             "$<TARGET_FILE:transmute-win64>" "${WIN64_MCS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" "${program}")

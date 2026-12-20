@@ -1,0 +1,7 @@
+[
+  {"args":["-17"],"exit":12,"stdout":"batch -10164\n"},
+  {"args":["-1"],"exit":44,"stdout":"batch 5740\n"},
+  {"args":["0"],"exit":14,"stdout":"batch 6734\n"},
+  {"args":["9"],"exit":0,"stdout":"batch 15680\n"},
+  {"args":["14791"],"exit":60,"stdout":"batch 14708988\n"}
+]

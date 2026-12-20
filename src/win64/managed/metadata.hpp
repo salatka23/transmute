@@ -94,6 +94,8 @@ public:
     Token member_parent(Token member) const;
     Token initializer(Token type) const;
     bool record(Token type) const;
+    std::pair<Word,Word> members(Token type, bool field) const;
+    Token base(Token type) const;
     std::optional<Signature> delegate(Token type, Word arguments) const;
     Word arity(Token type) const;
     Token member(Token token, bool field, std::vector<Type>& arguments) const;
@@ -117,8 +119,6 @@ private:
     mutable std::map<Token,Method> methods_;
     std::map<Token,Word> imports_, arities_, marshals_;
     std::vector<Token> enclosing_;
-    std::pair<Word,Word> members(Token type, bool field) const;
-    Token base(Token type) const;
     Token enclosing(Token type) const;
     bool exported(Token type) const;
 

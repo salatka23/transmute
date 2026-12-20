@@ -102,6 +102,8 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"managed_instructions\":" << process.managed_instructions
               << ",\"managed_methods\":" << process.managed_methods
               << ",\"managed_native_calls\":" << process.managed_native_calls
+              << ",\"managed_suspensions\":" << process.managed_suspensions
+              << ",\"managed_resumptions\":" << process.managed_resumptions
               << ",\"managed_allocations\":" << process.managed_allocations
               << ",\"managed_collections\":" << process.managed_collections
               << ",\"managed_reclaimed\":" << process.managed_reclaimed

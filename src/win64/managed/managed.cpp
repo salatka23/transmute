@@ -37,6 +37,9 @@ struct Raised {
 
 std::string_view exception_base(std::string_view name) {
     if (name == "System.Exception") return "System.Object";
+    if (name == "System.Threading.Tasks.TaskCanceledException") return "System.OperationCanceledException";
+    if (name == "System.OperationCanceledException") return "System.SystemException";
+    if (name == "System.AggregateException") return "System.Exception";
     if (name == "System.SystemException" || name == "System.ApplicationException") return "System.Exception";
     if (name == "System.DivideByZeroException" || name == "System.OverflowException")
         return "System.ArithmeticException";
@@ -47,13 +50,19 @@ std::string_view exception_base(std::string_view name) {
         return "System.IO.IOException";
     if (name == "System.Text.EncoderFallbackException" || name == "System.Text.DecoderFallbackException")
         return "System.ArgumentException";
+    if (name == "System.Reflection.TargetException" || name == "System.Reflection.TargetInvocationException" ||
+        name == "System.Reflection.TargetParameterCountException") return "System.ApplicationException";
+    if (name == "System.MissingMethodException") return "System.MissingMemberException";
+    if (name == "System.FieldAccessException" || name == "System.MissingMemberException")
+        return "System.MemberAccessException";
     if (name == "System.ObjectDisposedException") return "System.InvalidOperationException";
     constexpr std::string_view system[]{
         "System.InvalidOperationException","System.ArgumentException","System.FormatException",
         "System.ArithmeticException","System.ArrayTypeMismatchException","System.IndexOutOfRangeException",
         "System.NullReferenceException","System.InvalidCastException","System.NotSupportedException",
         "System.NotImplementedException","System.IO.IOException","System.TypeInitializationException",
-        "System.Collections.Generic.KeyNotFoundException","System.UnauthorizedAccessException"
+        "System.Collections.Generic.KeyNotFoundException","System.UnauthorizedAccessException",
+        "System.MemberAccessException","System.Reflection.AmbiguousMatchException","System.TypeLoadException"
     };
     return std::ranges::find(system,name) == std::end(system) ? "" : "System.SystemException";
 }
@@ -199,6 +208,9 @@ class Machine {
     std::map<LocalToken,Value> literals_;
     std::map<Type,Value> empty_arrays_;
     std::map<Codec,Value> encodings_;
+    std::map<std::pair<Type,Token>,Value> reflection_;
+    std::map<Type,const Method*> state_methods_;
+    std::deque<Value> ready_;
     Value empty_text_ = Value::ref();
     std::map<LocalToken,Word> field_ids_;
     std::vector<LocalToken> fields_;
@@ -321,8 +333,10 @@ class Machine {
     Value initial(Type type) {
         if (type.kind != ValueType) return initial_scalar(type);
         type = assemblies_.definition(type);
+        if ((type.token>>24) == 1 && type.image && type.image->type_name(type.token) == "System.RuntimeTypeHandle")
+            return {0,Kind::Handle,1};
         if (!type.image || (!type.image->record(type.token) && !iterator_type(*type.image,type.token) &&
-                            !pair_type(*type.image,type.token)))
+                            !pair_type(*type.image,type.token) && !async_type(*type.image,type.token)))
             fail("unsupported managed value type");
         return {0,Kind::Record,class_id(*type.image,type.token,{})};
     }
@@ -475,6 +489,13 @@ class Machine {
             if (item.tag == Item::Sequence) return expected.image->type_name(expected.token) == "System.Array";
             if (item.tag == Item::Box && item.content.kind == ValueType)
                 return assemblies_.assignable({Class,0,item.content.token,item.content.image},expected);
+            if (item.tag == Item::Task || item.tag == Item::CompletionSource) {
+                const auto type = expected.image->type_name(expected.token);
+                return item.tag == Item::Task ? (type == task_name || type == result_task) : type == completion_source;
+            }
+            if (item.tag == Item::RuntimeType || item.tag == Item::AssemblyInfo ||
+                item.tag == Item::ReflectedMethod || item.tag == Item::ReflectedField)
+                return reflection_receiver(item.tag,expected.image->type_name(expected.token));
             if (item.tag == Item::BinaryReader || item.tag == Item::BinaryWriter) {
                 const auto type = expected.image->type_name(expected.token);
                 return type == "System.IDisposable" || type == (item.tag == Item::BinaryReader ?
@@ -665,7 +686,7 @@ class Machine {
     }
 
     void initialize_array(Value array, Value handle) {
-        if (handle.kind != Kind::Handle) fail("InitializeArray requires a field handle");
+        if (handle.kind != Kind::Handle || handle.shape) fail("InitializeArray requires a field handle");
         auto& item = object(array,Item::Sequence);
         const auto kind = item.content.kind;
         const auto size = primitive_size(kind);
@@ -868,9 +889,22 @@ class Machine {
 #include "streams.inc"
 #include "binary.inc"
 #include "linq.inc"
+#include "reflection.inc"
+#include "async.inc"
 
     Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context,
                    unsigned depth) {
+        if (task_type(m.type)) return async_api(m,args,context,depth);
+        if (m.type == "System.Collections.ObjectModel.ReadOnlyCollection`1" && !args.empty()) {
+            const auto& list = object(args[0],Item::ErrorList).elements;
+            if (m.name == "get_Count" && args.size() == 1) return Value::i4(list.size());
+            if (m.name == "get_Item" && args.size() == 2) {
+                if (args[1].bits >= list.size()) fault("System.ArgumentOutOfRangeException","invalid exception index");
+                return list[args[1].bits];
+            }
+        }
+        if (reflection_type(m.type) || (m.type == "System.Object" && m.name == "GetType"))
+            return reflection_api(m,args,depth);
         if (m.type == "System.Linq.Enumerable") return linq_api(m,args,context,depth);
         if (m.type == enumerable_type || m.type == cursor_type || m.type == "System.Collections.IEnumerable" ||
             m.type == "System.Collections.IEnumerator") return cursor_api(m,args,depth);
@@ -925,6 +959,8 @@ class Machine {
                 return {};
             }
             if (error.exception_type.empty()) fail("invalid exception receiver");
+            if (type == "System.AggregateException" && name == "get_InnerExceptions" &&
+                args.size() == 1 && error.fields.contains(0)) return error.fields.at(0);
             if (name == "get_Message" && args.size() == 1) return text(error.text);
             if (name == "get_InnerException" && args.size() == 1) return error.inner;
         }
@@ -1299,6 +1335,7 @@ class Machine {
                             break;
                         } else if (target.type == "System.Text.StringBuilder") self = allocate(Item::Builder);
                         else if (encoding_class(target.type)) self = allocate(Item::Encoding);
+                        else if (target.type == completion_source) self = allocate(Item::CompletionSource);
                         else if (target.type == "System.IO.MemoryStream") self = allocate(Item::Stream);
                         else if (target.type == "System.IO.BinaryReader") self = allocate(Item::BinaryReader);
                         else if (target.type == "System.IO.BinaryWriter") self = allocate(Item::BinaryWriter);
@@ -1332,10 +1369,11 @@ class Machine {
                         } else object(actual.front());
                     }
                     const Method* resolved = &target;
-                    if (op == 0x6f && constrained == ValueType) {
+                    const bool get_type = target.type == "System.Object" && target.name == "GetType";
+                    if (op == 0x6f && constrained == ValueType && !get_type) {
                         auto& record = dereference(actual.front());
                         if (!iterator_value(record)) resolved = &virtual_method(target,storage(record),next);
-                    } else if (op == 0x6f && actual.front().kind == Kind::Ref) {
+                    } else if (op == 0x6f && !get_type && actual.front().kind == Kind::Ref) {
                         auto& receiver = object(actual.front());
                         const auto tag = receiver.tag;
                         if (tag == Item::Instance) resolved = &virtual_method(target,actual.front(),next);
@@ -1530,6 +1568,11 @@ class Machine {
                 }
                 case 0xd0: {
                     const auto token = in.number(4);
+                    if ((token>>24) == 1 || (token>>24) == 2 || (token>>24) == 27) {
+                        const auto ref = type_object(resolve_type(*m.image,token,context));
+                        push({ref.bits,Kind::Handle,1});
+                        break;
+                    }
                     if ((token >> 24) != 4) fail("unsupported ldtoken operand");
                     m.image->owner(token); // validate the field before publishing the handle
                     push({field_id(*m.image,token),Kind::Handle});
@@ -1575,6 +1618,8 @@ public:
             for (const auto& [type,value] : empty_arrays_) heap_.trace(value);
             heap_.trace(empty_text_);
             for (const auto& [codec,value] : encodings_) heap_.trace(value);
+            for (const auto& [key,value] : reflection_) heap_.trace(value);
+            for (auto saved : ready_) heap_.trace(saved);
             for (const auto& type : classes_) {
                 heap_.trace(type.failed);
                 for (const auto& [field,value] : type.fields) heap_.trace(value);

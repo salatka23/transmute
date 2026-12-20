@@ -1,0 +1,7 @@
+[
+  {"args":["-17"], "exit":48, "stdout":"Calculator! -40 -80\n"},
+  {"args":["-1"], "exit":16, "stdout":"Calculator! 8 16\n"},
+  {"args":["0"], "exit":22, "stdout":"Calculator! 11 22\n"},
+  {"args":["9"], "exit":12, "stdout":"Calculator! 38 76\n"},
+  {"args":["14791"], "exit":0, "stdout":"Calculator! 44384 88768\n"}
+]

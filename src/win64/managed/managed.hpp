@@ -55,6 +55,8 @@ struct Result {
     // Collected object count and tracked object + payload storage. These
     // are managed heap counters, independent of host allocator overhead.
     Va collections{}, reclaimed{}, live_bytes{}, peak_bytes{};
+    // A synchronously completed await does not save or resume a state machine.
+    Va suspensions{}, resumptions{};
 };
 
 Result execute(const Memory& memory, Va image_base, std::uint32_t image_size, PeDirectory cli,

@@ -81,7 +81,9 @@ struct CursorState {
 
 struct Item {
     enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak, List, Builder, Dictionary,
-               StringComparer, Encoding, Stream, BinaryReader, BinaryWriter, Query, Cursor } tag;
+               StringComparer, Encoding, Stream, BinaryReader, BinaryWriter, Query, Cursor,
+               RuntimeType, AssemblyInfo, ReflectedMethod, ReflectedField, Task, CompletionSource,
+               TaskGroup, ErrorList } tag;
     EncodingInfo encoding;
     std::string exception_type; // first framework base for user-defined exceptions
     std::unique_ptr<Function> function;

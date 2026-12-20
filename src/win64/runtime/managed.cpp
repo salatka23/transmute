@@ -182,6 +182,8 @@ Va Runtime::run_managed(GuestThread& t) {
         progress(result.instructions);
         stats_.managed_methods = result.methods;
         stats_.managed_native_calls = result.native_calls;
+        stats_.managed_suspensions = result.suspensions;
+        stats_.managed_resumptions = result.resumptions;
         stats_.managed_allocations = result.allocations;
         stats_.managed_collections = result.collections;
         stats_.managed_reclaimed = result.reclaimed;

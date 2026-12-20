@@ -1,0 +1,7 @@
+[
+  {"args":["-17"], "exit":34, "stdout":"ABCDE:-30\n"},
+  {"args":["-1"], "exit":18, "stdout":"ABCDE:18\n"},
+  {"args":["0"], "exit":21, "stdout":"ABCDE:21\n"},
+  {"args":["9"], "exit":48, "stdout":"ABCDE:48\n"},
+  {"args":["14791"], "exit":42, "stdout":"ABCDE:44394\n"}
+]
