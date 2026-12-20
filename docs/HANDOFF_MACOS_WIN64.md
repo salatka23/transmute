@@ -2,28 +2,32 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `9da684ec` passed 86, failed 0, skipped 0 in 37.87 s including the official x64 7-Zip application test. Ten exception and ABI tests passed after `6544bc62` and 22 GUI, installer and exception tests after `0309a9f`. Run these commands from the repository root.
+**Latest clean Release gate** at `16b2fe2d` passed 101, failed 0, skipped 0 in 42.59 s. This includes the official x64 7-Zip archive tests and Node version checks in both engines. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
 arch -arm64 /bin/zsh
 ./scripts/win64/bootstrap-llvm.sh
 ./scripts/win64/fetch-7zip.sh
+./scripts/win64/fetch-node.sh
 cmake -S . -B build-darwin -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON
 cmake --build build-darwin -j4
 ctest --test-dir build-darwin --output-on-failure
 git log --oneline 00745dbc..HEAD
 ```
 
-Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
+Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The Node tests skip when the executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
 
-## Real x64 workload
+## Real x64 workloads
 
 ```sh
 python3 tests/win64/real_cli.py build-darwin/transmute-win64 artifacts/win64/7zip/x64/7za.exe build-darwin
+python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 version --engine jit
 ```
 
 [Official 7-Zip Extra 26.06](https://github.com/ip7z/7zip/releases/tag/26.06) x64 `7za.exe` has SHA-256 `dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa`. Both engines extract a Deflate ZIP into an empty prefix and verify SHA-256 for 6,896 bytes across three files including a nested Unicode name and an empty file. Both create ZIP and multi-file 7z archives, read independently with Python and macOS tar. A measured extraction exited 0 after 377,033 JIT instructions and 4,265 native calls with zero interpreter instructions or fallback. ZIP creation ran 646,912 translated instructions and 7z creation ran 1,266,004. The optional `--cache` reduced fresh translations on the archive test from 8,456 to 16, restoring 8,440 authenticated code blocks. Tests cover a changed image, damaged cache and key rotation. Only eligible read-only image blocks persist. Guest-generated code is always revalidated in memory.
+
+[Official Node v24.24.0](https://nodejs.org/download/release/v24.24.0/SHASUMS256.txt) for Windows x64 has SHA-256 `48d1892809ac34d21aed7b21b3fbf6d6a4273b34a6637215e02f2d8fcefcb38e`. The pinned version test prints `v24.24.0` and exits 0. Both engines retired 2,030,810 instructions at `16b2fe2d`, with 13,318 services and seven callbacks. The JIT used zero interpreted instructions and zero fallback. JavaScript evaluation is a separate workload.
 
 ## Reproducible checkpoints
 
@@ -60,6 +64,17 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `6544bc62` | Explicit Win64 unwind and context restoration through language callbacks, including target cleanup and consolidation |
 | `b4ef3b29` | Typed registry queries, missing string terminators, zero on failure and expansion of private guest variables |
 
+| `8c127d03`, `f45609a4`, `a9b4c0f5`, `4fa5becb`, `2fd25b3a`, `fe6bbc28` | BMI, pair atomics, SSE2 feature reporting, masked and streaming operations, x87 save and restore, NEON packed dot products |
+| `c8aaf3b3`, `50349827`, `f6d37fa9`, `64065972`, `16b2fe2d` | NT queries, Windows Node version, I/O completion ports, guest event provider registration and duplicated handles |
+| `ca0e0b21`, `c3487517`, `87df5ca4`, `03e4e489`, `7dd0367` | PNG icons, private input scripts, thread hooks, explicit guest modal choices and GDI clipping regions |
+| `8043312c`, `7dc7144a`, `5c86e1e9` | Unicode character properties, code page metadata, casing and comparison |
+| `73003f30`, `e9db4a11` | Conditional paths and direct leaf calls with guarded stack slots, dynamic x64 unwind tables |
+| `eb1a7f51`, `ffb6e9b3` | Per-page guest call-target metadata. The 104-test incremental gate passed in 36.35 s. Both signatures ran the original FX self-modification program with 19,428 guest-generated instructions in 2,016 translations and 2,007 invalidations |
+| `1fc3b34a`, `60a04b62`, `50207968` | Application restart settings scoped to the guest, premultiplied GDI alpha blending, menu nesting limits, locked paints and Win32 send timeouts |
+| `61992a2d`, `e53bbc16` | Two worker threads exit from a self-unloading guest DLL, plus redirected pipe aliases and standard stream duplication |
+
+The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
+
 ## Machine and capability probes
 
 2026-12-20 baseline on macOS 27.0 (26A428), Darwin 27.0.0, native Apple M1, 4 performance and 4 efficiency cores, 16 GiB RAM, zero swap used, 42 GiB free and 16,384-byte host pages. General Rosetta was absent by path, oahd process and RosettaUpdateAuto receipt. The Linux-specific installation is separate. Track B is disabled.
@@ -81,33 +96,32 @@ Use a quiet machine. LLVM 21.1.8 -O2 compiled each source twice. The register ke
 
 | Work | Mode | ARM64 µs | Guest cold µs | Guest warm µs | Native % (min–max) | JIT instructions | Interpreted | Fallback | Peak RSS bytes |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| register | jit | 526.417 | 573.167 | 544.500 | 96.694 (96.164–100.291) | 20971570 | 0 | 0 | 1900544 |
-| register | interp | 491.083 | 134753.625 | 130730.625 | 0.378 (0.365–0.398) | 0 | 20971570 | 0 | 1818624 |
-| indexed | jit | 338.708 | 397.958 | 339.750 | 99.706 (98.331–99.763) | 17039540 | 0 | 0 | 1933312 |
-| indexed | interp | 327.459 | 127950.583 | 124516.500 | 0.265 (0.262–0.279) | 0 | 17039540 | 0 | 1835008 |
-| calls | jit | 472.125 | 28564.208 | 26610.541 | 1.775 (1.726–1.829) | 16384480 | 0 | 0 | 1949696 |
-| calls | interp | 474.209 | 106317.041 | 107151.458 | 0.449 (0.397–0.460) | 0 | 16384480 | 0 | 1835008 |
-| vector | jit | 529.375 | 629.750 | 533.167 | 99.817 (94.565–100.860) | 14418200 | 0 | 0 | 1949696 |
-| vector | interp | 490.959 | 129099.417 | 126894.292 | 0.387 (0.368–0.389) | 0 | 14418200 | 0 | 1867776 |
+| register | jit | 526.500 | 596.416 | 544.458 | 96.524 (94.339–96.709) | 20971570 | 0 | 0 | 1933312 |
+| register | interp | 492.958 | 129873.875 | 130935.833 | 0.376 (0.361–0.383) | 0 | 20971570 | 0 | 1818624 |
+| indexed | jit | 350.917 | 395.209 | 352.125 | 99.645 (99.598–99.716) | 17039540 | 0 | 0 | 1966080 |
+| indexed | interp | 327.416 | 125515.625 | 125055.292 | 0.263 (0.244–0.266) | 0 | 17039540 | 0 | 1835008 |
+| calls | jit | 479.625 | 564.209 | 483.042 | 99.647 (99.028–105.101) | 16384480 | 0 | 0 | 1933312 |
+| calls | interp | 475.042 | 105695.750 | 104370.625 | 0.454 (0.446–0.470) | 0 | 16384480 | 0 | 1835008 |
+| vector | jit | 526.459 | 642.584 | 528.042 | 99.708 (99.278–99.755) | 14418200 | 0 | 0 | 1966080 |
+| vector | interp | 490.916 | 133563.750 | 128570.542 | 0.382 (0.371–0.388) | 0 | 14418200 | 0 | 1867776 |
 
 These are isolated microbenchmarks on this M1. They exclude loading and application I/O. All builds and tests were paused during measurement. Each experiment used identical native and PE objects in baseline, candidate, candidate, baseline order.
 
 * Scalar link medians were 3.149%, 96.583%, 96.689%, 3.818%. Dispatches fell from 2,621,460 to 670. A noisy unisolated 49–150% run was excluded.
 * Vector link medians were 7.465%, 99.812%, 98.929%, 11.187%. Dispatches fell from 1,310,780 to 390. Every run retired 14,418,200 guest instructions. Unrelated register and memory timing fluctuations are inconclusive.
-* Indexed load medians were 5.062%, 99.644%, 99.475%, 3.613%. Combining adjacent compatible register operations separately measured 79.996%, 99.644%, 99.475%, 79.583%. The final full run used 320 bounded reads and no misses. Conditional calls still required 5,898,620 dispatcher entries.
+* Indexed load medians were 5.062%, 99.644%, 99.475%, 3.613%. Combining adjacent compatible register operations separately measured 79.996%, 99.644%, 99.475%, 79.583%. The final full run used 320 bounded reads and no misses.
+* Conditional call medians were 2.574%, 100.007%, 99.353%, 1.625%. Dispatcher entries fell from 5,898,620 to 390. The final run used 320 bounded call regions, no misses and the same 16,384,480 guest instructions in both engines. Regressions check stack writes, protections, code invalidation, flags and budget exits.
 
 ## Current blockers and next steps
 
-1. [Portable Notepad++ 8.9.9.1](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) reported a missing icon through `user32!MessageBoxW` at guest return address `0x140021926` after two loads of resource 501 failed. The probe at `b4ef3b29` created six offscreen windows with 209 callbacks, 39,910,494 JIT instructions, zero fallback and no guest exceptions. Complete resource support, then use an explicit guest input script to open, edit, save and reopen the owned file.
-2. [Windows x64 Node v24.24.0](https://nodejs.org/download/release/v24.24.0/SHASUMS256.txt) enters its runtime and requires additional dynamic ntdll file and system queries starting with `RtlNtStatusToDosError`. Test the CLI version, then real V8 evaluation and code invalidation. The guest is offline. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available.
-3. Link eligible branches and leaf calls with checked return slots. Preserve registers, flags, precise faults and instruction budgets. The current isolated performance numbers do not establish throughput for complete applications. Full Windows API and instruction coverage, general installer compatibility, games, Chrome, Electron and .NET remain open.
+1. [Portable Notepad++ 8.9.9.1](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) reached `user32.dll!LockWindowUpdate` at guest return address `0x140106fd2` after 43,601,274 JIT instructions at `1fc3b34a`. The next probe at `50207968` reaches `shlwapi.dll!AssocQueryStringW` at `0x140066b25` with 41 offscreen windows and 1,785 callbacks. Finish prefix associations, then drive the actual editor with guest input and independently verify the saved and reopened file.
+2. On `e53bbc16`, Node evaluation reached `kernel32.dll!SetNamedPipeHandleState` at `0x7fff00001720` with 78,668,556 JIT instructions including 1,344,477 in private guest allocations, 5 workers and 0 fallback. Finish pipe state queries and thread shutdown. Require actual guest-generated instruction counts and a separate checksum for V8 and WebAssembly. PAGE_TARGETS flags are tracked as guest metadata. Full CFG enforcement is open. The guest is offline and WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available.
+3. Restrict dynamic symbol resolution to the requested system module and exercise real text layout through DirectWrite and CoreText. Profile complete applications separately from the isolated compute loops. General installer compatibility, games, Chrome, Electron, .NET and full ISA and API coverage remain open.
 
 ```sh
 ./scripts/win64/fetch-notepad.sh
 python3 -B scripts/win64/probe-notepad.py build-darwin/transmute-win64 --engine jit --tail 8
-./scripts/win64/fetch-node.sh
-mkdir -p build-darwin/node-prefix
-build-darwin/transmute-win64 --engine jit --stats --prefix build-darwin/node-prefix artifacts/win64/node/node.exe --version
+python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 eval --engine jit
 ```
 
-These last two probes diagnose incomplete applications. A runner error reports status 125, a null guest exit code, the stopped PC and the failed service. They are separate from the passing CTest workloads.
+These probes diagnose incomplete applications. A runner error reports status 125, a null guest exit code, the stopped PC and failed service. They are separate from the passing CTest workloads.
