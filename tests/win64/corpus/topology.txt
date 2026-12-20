@@ -1,0 +1,1 @@
+topology cores=8 mask=ff package=1 numa=1 arch=AMD64

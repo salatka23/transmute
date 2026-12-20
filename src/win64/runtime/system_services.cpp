@@ -79,6 +79,30 @@ Va verify_version(Call& c, bool wide) {
     return result ? 1 : fail(1150);
 }
 
+Va processor_topology(Call& c) {
+    // One virtual package and NUMA node, eight independent CPU cores. The
+    // guest does not expose host cache geometry or an SMT relationship.
+    struct Relation {
+        Va mask;
+        Dword kind, reserved;
+        std::array<Va,2> detail;
+    };
+    static_assert(sizeof(Relation) == 32);
+    std::array<Relation,10> entries{};
+    for (unsigned i = 0; i < 8; ++i) entries[i].mask = Va{1} << i;
+    entries[8] = {0xff,1,0,{}};
+    entries[9] = {0xff,3,0,{}};
+    if (!c.arg(1)) { c.error(87); return 0; }
+    try {
+        const auto capacity = c.memory.read<Dword>(c.arg(1));
+        c.memory.write<Dword>(c.arg(1),sizeof(entries));
+        if (capacity < sizeof(entries)) { c.error(122); return 0; }
+        if (!c.arg(0)) { c.error(87); return 0; }
+        c.memory.write(c.arg(0),entries);
+        return 1;
+    } catch (const MemoryFault&) { c.error(998); return 0; }
+}
+
 Va query_information(Call& c, Va teb, bool process) {
     if (process && c.arg(0) != UINT64_MAX) return bad_handle;
     const unsigned start = process ? 1 : 0;
@@ -125,7 +149,9 @@ Va query_information(Call& c, Va teb, bool process) {
             (pages ? pages-1 : 0) << 32, 65536, 65536, 0x7ffffffeffff, 0xff, 8});
     }
     if (kind == 1) { // SYSTEM_PROCESSOR_INFORMATION, virtual AMD64
-        const std::array<Word,6> cpu{9,6,0x3a09,8,0,0};
+        // Family/model/stepping match CPUID and GetNativeSystemInfo. The
+        // NT kernel's private feature mask is distinct from CPUID bits.
+        const std::array<Word,6> cpu{9,6,0,8,0,0};
         return send(cpu);
     }
     return bad_class;
@@ -293,7 +319,8 @@ std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
 }
 
 bool SystemServices::supports(Name name) {
-    return name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
+    return name == "GetLogicalProcessorInformation" ||
+           name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
            name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
            RandomProviders::supports(name) || EventProviders::supports(name) || Winsock::supports(name);
@@ -302,6 +329,7 @@ bool SystemServices::supports(Name name) {
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
     if (EventProviders::supports(name)) return impl_->events.dispatch(name, c);
     if (RandomProviders::supports(name)) return impl_->random.dispatch(name, c);
+    if (name == "GetLogicalProcessorInformation") return processor_topology(c);
     if (name == "VerSetConditionMask") return set_version_mask(c);
     if (name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA") return verify_version(c, name.ends_with('W'));
     if (name == "FormatMessageA" || name == "FormatMessageW")
