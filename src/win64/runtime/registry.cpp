@@ -25,7 +25,7 @@ constexpr Dword legacy_format = 0x31475254; // TRG1 stored case-folded names onl
 constexpr Dword format = 0x32475254; // TRG2 adds spelling, key classes and modification time
 constexpr std::string_view paired[]{
     "RegOpenKey", "RegOpenKeyEx", "RegCreateKey", "RegCreateKeyEx", "RegSetValueEx",
-    "RegEnumKey", "RegEnumKeyEx", "RegEnumValue", "RegQueryInfoKey",
+    "RegEnumKey", "RegEnumKeyEx", "RegEnumValue", "RegQueryInfoKey", "RegQueryValue", "RegSetValue",
     "RegGetValue", "RegQueryValueEx", "RegDeleteValue", "RegDeleteKey", "RegDeleteKeyEx", "RegDeleteTree"
 };
 
@@ -358,6 +358,21 @@ void enum_key(const Store& store, const OpenKey& base, bool wide, bool extended,
     if (const auto stamp = call.arg(7)) m.write(stamp,child->modified);
 }
 
+void copy_value(const Value& value, bool wide, Memory& m, Va type, Va data, Va bytes) {
+    if (data && !bytes) throw FileError(87,"missing registry data capacity");
+    const auto capacity = data ? m.read<Dword>(bytes) : 0;
+    if (type) m.write(type,value.type);
+    if (!bytes) return;
+    const bool convert = !wide && string_type(value.type);
+    const Bytes converted = convert ? to_narrow(value.data) : Bytes{};
+    const auto& contents = convert ? converted : value.data;
+    m.write(bytes,Dword(contents.size()));
+    if (data && !contents.empty()) {
+        if (capacity < contents.size()) throw FileError(234,"insufficient value buffer");
+        m.write(data,contents.data(),contents.size());
+    }
+}
+
 void enum_value(const Store& store, const OpenKey& base, bool wide, Call& call) {
     base.require(query_value);
     auto& m = call.memory;
@@ -370,19 +385,9 @@ void enum_value(const Store& store, const OpenKey& base, bool wide, Call& call) 
     const auto& value = std::next(values.begin(),index)->second;
     const EncodedName name(value.name,wide);
     if (m.read<Dword>(n) <= name.length()) throw FileError(234,"insufficient value name buffer");
-    const auto capacity = data ? m.read<Dword>(bytes) : 0;
     name.put(m,out);
     m.write(n,name.length());
-    if (const auto type = call.arg(5)) m.write(type,value.type);
-    if (!bytes) return;
-    const bool convert = !wide && string_type(value.type);
-    const Bytes converted = convert ? to_narrow(value.data) : Bytes{};
-    const auto& contents = convert ? converted : value.data;
-    m.write(bytes,Dword(contents.size()));
-    if (data && !contents.empty()) {
-        if (capacity < contents.size()) throw FileError(234,"insufficient enumerated data buffer");
-        m.write(data,contents.data(),contents.size());
-    }
+    copy_value(value,wide,m,call.arg(5),data,bytes);
 }
 
 } // namespace
@@ -471,7 +476,10 @@ struct Registry::Impl {
         auto dword = [&](unsigned i) { return static_cast<Dword>(call.arg(i)); };
         auto text = [&](unsigned i) {
             if (!arg(i)) return std::u16string{};
-            return wide ? call.wide(arg(i)) : utf16(call.narrow(arg(i)));
+            try { return wide ? call.wide(arg(i)) : utf16(call.narrow(arg(i))); }
+            catch (const MemoryFault&) { throw; }
+            catch (const FileError&) { throw; }
+            catch (const std::runtime_error&) { throw FileError(87,"unterminated registry string"); }
         };
 
         // Defer handle publication until durable storage succeeds.
@@ -506,7 +514,26 @@ struct Registry::Impl {
                 get_value(store,base,name,flags,wide,call);
                 return false;
             }
-            if (op.starts_with("RegOpenKey") || op.starts_with("RegCreateKey")) {
+            if (op == "RegSetValue" || op == "RegQueryValue") {
+                // Legacy calls name a subkey, not a value. RegSetValue only
+                // accepts a NUL-terminated REG_SZ and deliberately ignores cbData.
+                const bool set = op == "RegSetValue";
+                base.require(set ? set_value : query_value);
+                if (set && (dword(2) != 1 || !arg(3))) throw FileError(87,"invalid default value");
+                if (!subkey.empty()) base = store.open(base,subkey,base.rights,set).first;
+                auto& key = store.keys.at(base.path);
+                if (!set) {
+                    if (arg(2) && !arg(3)) throw FileError(87,"missing default value capacity");
+                    const auto it = key.values.find(u"");
+                    if (it == key.values.end()) throw FileError(2,"default value missing");
+                    copy_value(it->second,wide,m,0,arg(2),arg(3));
+                    return false;
+                }
+                const auto value = text(3);
+                const auto bytes = std::as_bytes(std::span(value.c_str(),value.size()+1));
+                key.values[u""] = Value{1,{bytes.begin(),bytes.end()},{}};
+                key.touch();
+            } else if (op.starts_with("RegOpenKey") || op.starts_with("RegCreateKey")) {
                 const bool create = op.starts_with("RegCreateKey");
                 const bool ex = op.ends_with("Ex");
                 if (ex && dword(2)) throw FileError(87, "invalid registry options");
@@ -559,15 +586,7 @@ struct Registry::Impl {
                     if (arg(2) || (arg(4) && !arg(5))) throw FileError(87, "invalid query parameters");
                     auto found = values.find(name);
                     if (found == values.end()) throw FileError(2, "value missing");
-                    auto& [type, data, display] = found->second;
-                    if (!wide && string_type(type)) data = to_narrow(data);
-                    const auto capacity = arg(4) ? m.read<Dword>(arg(5)) : 0;
-                    if (arg(3)) m.write(arg(3), type);
-                    if (arg(5)) m.write(arg(5), Dword(data.size()));
-                    if (arg(4)) {
-                        if (capacity < data.size()) throw FileError(234, "insufficient value buffer");
-                        m.write(arg(4), data.data(), data.size());
-                    }
+                    copy_value(found->second,wide,m,arg(3),arg(4),arg(5));
                     return false;
                 }
                 store.keys.at(base.path).touch();

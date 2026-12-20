@@ -224,6 +224,43 @@ void enumerate(const fs::path& prefix) {
           "closed enumeration handle");
 }
 
+void default_values(const fs::path& prefix) {
+    Process p(prefix);
+    auto& m = p.memory;
+    const auto key = p.create(hkcu), reader = p.reopen(hkcu,1), writer = p.reopen(hkcu,2);
+    p.string(path,u"Nested\\Child");
+    p.string(data,u"雪Ω");
+    check(p("RegSetValueW",{reader,path,1,data,0})==5, "default write requires KEY_SET_VALUE");
+    check(p("RegSetValueW",{key,path,3,data,0})==87, "legacy write must be REG_SZ");
+    check(p("RegSetValueW",{key,path,1,0,1})==87, "invalid NULL legacy string");
+    check(p("RegQueryValueW",{key,path,0,size})==2, "failed writes published missing key");
+    check(!p("RegSetValueW",{key,path,1,data,0}), "legacy creation ignored cbData");
+    check(p("RegQueryValueW",{writer,path,0,size})==5, "default query requires KEY_QUERY_VALUE");
+    check(!p("RegQueryValueW",{reader,path,0,size}) && m.read<unsigned>(size)==6,
+          "legacy wide query size includes NUL");
+    check(p("RegQueryValueW",{key,path,output,0})==87, "default query requires capacity");
+    m.write(size,5u);
+    m.write(output,UINT64_MAX);
+    check(p("RegQueryValueW",{key,path,output,size})==234 && m.read<unsigned>(size)==6 &&
+          m.read<Va>(output)==UINT64_MAX, "legacy size retry");
+    check(!p("RegQueryValueW",{key,path,output,size}) && Call(m,{}).wide(output)==u"雪Ω",
+          "legacy default query");
+    check(!p("RegOpenKeyExW",{key,path,0,all_access,result}), "legacy child not created");
+    const auto child = m.read<Va>(result);
+    check(!p("RegQueryValueExW",{child,0,0,type,0,size}) && m.read<unsigned>(type)==1 &&
+          m.read<unsigned>(size)==6, "unnamed value not shared with Ex API");
+    p.string(data,"À\u03bb");
+    check(!p("RegSetValueA",{child,0,1,data,~0u}), "ANSI null subkey and ignored length");
+    p.string(path,"nested\\CHILD");
+    check(!p("RegQueryValueA",{reader,path,0,size}) && m.read<unsigned>(size)==5,
+          "legacy ANSI byte width");
+    check(!p("RegQueryValueA",{child,0,output,size}) && Call(m,{}).narrow(output)=="À\u03bb",
+          "legacy ANSI output");
+    check(!p("RegQueryValueW",{child,0,0,size}) && m.read<unsigned>(size)==6, "legacy wide width");
+    check(p("RegQueryValueW",{child,0,0x13ffe,size})==998, "invalid legacy output");
+    check(p("RegSetValueW",{child,0,1,0x13fff,1})==998, "invalid legacy input");
+}
+
 void legacy_registry(const fs::path& prefix) {
     // Independent encoder for the prefix's original TRG1 record layout.
     fs::create_directories(prefix / ".transmute");
@@ -497,6 +534,7 @@ int main(int argc, char** argv) try {
     confinement(scratch.path);
     concurrent_writers(scratch.path / "concurrent");
     enumerate(scratch.path / "enumerate");
+    default_values(scratch.path / "defaults");
     legacy_registry(scratch.path / "legacy");
     corruption(scratch.path / "corrupt");
     std::printf("registry_reopen_delete_us=%.1f\n", std::chrono::duration<double, std::micro>(

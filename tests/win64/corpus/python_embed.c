@@ -57,6 +57,22 @@ int entry(unsigned mode) {
         "assert sys.path == ['C:\\\\Lib']\n"
         "with open('C:/Temp/result-\\u03A9.txt', 'w', encoding='utf-8') as f:\n"
         "    print('Python', sum(i*i for i in range(129)), file=f)\n"
+        "import winreg as reg\n"
+        "with reg.CreateKeyEx(reg.HKEY_CURRENT_USER, r'Software\\Embedded', 0, reg.KEY_ALL_ACCESS) as base:\n"
+        "    reg.SetValue(base, 'Child', reg.REG_SZ, 'old-form-Ω')\n"
+        "    reg.SetValueEx(base, 'Label-雪', 0, reg.REG_SZ, 'guest')\n"
+        "    reg.SetValueEx(base, 'Number', 0, reg.REG_DWORD, 700700)\n"
+        "    assert reg.QueryInfoKey(base)[:2] == (1, 2)\n"
+        "    child = reg.EnumKey(base, 0)\n"
+        "    assert child == 'Child'\n"
+        "    values = sorted(reg.EnumValue(base, i) for i in range(2))\n"
+        "    assert values == [('Label-雪', 'guest', reg.REG_SZ), ('Number', 700700, reg.REG_DWORD)]\n"
+        "    with open('C:/Temp/registry.bin', 'wb') as f:\n"
+        "        f.write(reg.QueryValue(base, child.upper()).encode('utf-8'))\n"
+        "        f.write(values[1][1].to_bytes(4, 'little'))\n"
+        "    reg.DeleteKey(base, 'child')\n"
+        "    reg.DeleteValue(base, 'NUMBER')\n"
+        "    assert reg.QueryInfoKey(base)[:2] == (0, 1)\n"
         "print('embedded Python OK')\n");
     Py_Finalize();
     CHECK(!failed && !Py_IsInitialized());
