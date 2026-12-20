@@ -325,7 +325,7 @@ void DarwinServices::Impl::install_all() {
             catch (const ServiceError&) {} // exit status is independent of late I/O failures
         }, "alchemy.internal");
     context.register_finalizer(stdio_cleanup, 0, 0);
-    install("___error", [this](auto&, auto&) { return context.current_thread()->errno_address; });
+    install("___error", [this](auto&, auto&) { return context.current_thread_raw()->errno_address; });
     install("__NSGetEnviron", [this](auto&, auto& m) {
         std::lock_guard lock(mutex);
         return environment_location(m);
@@ -1466,9 +1466,9 @@ void DarwinServices::Impl::install_all() {
     install_terminals();
     install_darwin_support(context);
     install_darwin_libsystem_extra(context, {
-        [this] { const auto identity = context.current_thread()->identity; std::lock_guard lock(mutex); return signal_masks[identity]; },
+        [this] { const auto identity = context.current_thread_raw()->identity; std::lock_guard lock(mutex); return signal_masks[identity]; },
         [this](std::uint32_t value) {
-            const auto identity = context.current_thread()->identity;
+            const auto identity = context.current_thread_raw()->identity;
             std::lock_guard lock(mutex); signal_masks[identity] = value & ~((1U << 8) | (1U << 16)); // SIGKILL/SIGSTOP stay unblocked
             publish_signal_masks();
         }});

@@ -437,6 +437,8 @@ private:
 };
 // Inside memory registered with register_guest_code_memory. Lock-free.
 bool in_registered_code_memory(std::uint64_t address) noexcept;
+// True when any registered guest code range overlaps [begin, end). Lock-free.
+bool registered_code_overlaps(std::uint64_t begin, std::uint64_t end) noexcept;
 // Registered guest code memory that is NOT a guest module's immutable text
 // section (volatile JIT buffers, V8 copies, dynamic code). Lock-free.
 bool in_non_image_code_memory(std::uint64_t address) noexcept;

@@ -81,6 +81,8 @@ public:
     // fx::unmap_shared_guest_memory call. Returns false if any part is not a shared region.
     bool unmap_shared_pages(std::uint64_t base, std::uint64_t size);
     void* duplicate_section(std::uint64_t address, std::uint64_t& offset, std::uint64_t& size, bool& writable) const;
+    void* duplicate_section_range(std::uint64_t address, std::uint64_t length, std::uint64_t& offset,
+                                  std::uint64_t& size, bool& writable, bool& ambiguous) const;
     [[nodiscard]] std::optional<RegionInfo> region_from(std::uint64_t address) const;
     // Bytes of [address, address + size) the host has committed: Darwin's
     // resident pages, since anonymous memory commits on first touch (large

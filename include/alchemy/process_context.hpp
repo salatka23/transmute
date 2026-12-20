@@ -206,6 +206,11 @@ public:
     [[nodiscard]] std::shared_ptr<ThreadContext> thread(transmute::ReferenceEngine& engine);
     void release_thread(transmute::ReferenceEngine& engine);
     [[nodiscard]] std::shared_ptr<ThreadContext> current_thread();
+    // Borrowed pointer backed by the calling thread's thread_local cache (avoids
+    // atomic shared_ptr refcount traffic on hot synthetic calls; valid until this
+    // thread next calls thread()/thread_raw() or exits).
+    [[nodiscard]] ThreadContext* thread_raw(transmute::ReferenceEngine& engine);
+    [[nodiscard]] ThreadContext* current_thread_raw();
     // Identities of the threads that have a context now (Mach task_threads).
     [[nodiscard]] std::vector<std::uint64_t> thread_identities() const;
     // How many threads have had a context so far (ended ones included).

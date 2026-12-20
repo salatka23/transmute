@@ -487,6 +487,19 @@ void* engine_duplicate_section(Engine& engine, std::uint64_t address, std::uint6
         return nullptr;
 }
 
+template <class Engine>
+bool engine_duplicate_section_range(Engine& engine, std::uint64_t address, std::uint64_t length, void*& out,
+                                    std::uint64_t& offset, std::uint64_t& size, bool& writable, bool& ambiguous) {
+    if constexpr (requires { engine.duplicate_section_range(address, length, offset, size, writable, ambiguous); }) {
+        out = engine.duplicate_section_range(address, length, offset, size, writable, ambiguous);
+        return true;
+    } else {
+        out = nullptr;
+        ambiguous = false;
+        return false;
+    }
+}
+
 // Optional engine capability: hold the main executable's load range from the
 // start of the process (alchemy-fx: host memory and guest memory share one
 // address space). Called first thing in main.

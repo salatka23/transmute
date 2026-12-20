@@ -661,9 +661,12 @@ void restore_page(std::uint64_t page) {
 // Map lock held exclusively. Returns true if any region died. Regions die if
 // their guest bytes overlap [begin, end) (not merely share a page with it).
 bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_protection) {
-    std::vector<Region*> victims;
-    std::vector<std::uint64_t> alias_pages;
-    std::unordered_set<Region*> seen;
+    thread_local std::vector<Region*> victims;
+    thread_local std::vector<std::uint64_t> alias_pages;
+    thread_local std::unordered_set<Region*> seen;
+    victims.clear();
+    alias_pages.clear();
+    seen.clear();
     const auto first = begin & ~(kPage - 1);
     // A huge range (a code range unregistered or made writable, a terabyte
     // reservation) visits only the pages that hold regions or protection.
@@ -3016,6 +3019,67 @@ void invalidate_guest_code(std::uint64_t address, std::uint64_t size) {
     rt::drop_reusable(address, end);
     rt::drop_guest_code_copies(address, end);
     rt::g_access_epoch.fetch_add(1, std::memory_order_acq_rel);
+    // Common case for data heap discards/unmaps and Mojo IPC buffers: no
+    // translated regions, SMC-protected pages, readonly ranges, or shared
+    // aliases overlap [first, end). Verify under the shared map lock first so
+    // non-code VM operations never stall translators or bump g.epoch.
+    const auto first = address & ~(rt::kPage - 1);
+    if (!rt::shared_memory_has_alias(first, end)) {
+        rt::SharedLock shared(rt::g.map);
+        bool needs_exclusive = false;
+        if (!rt::g.readonly_ranges.empty()) {
+            auto it = rt::g.readonly_ranges.upper_bound(first);
+            if (it != rt::g.readonly_ranges.begin() && std::prev(it)->second > first) needs_exclusive = true;
+            else if (it != rt::g.readonly_ranges.end() && it->first < end) needs_exclusive = true;
+        }
+        if (!needs_exclusive) {
+            const bool sparse = end - first > 64 * rt::kPage;
+            if (sparse) {
+                for (const auto& [page, saved] : rt::g.protected_pages) {
+                    (void)saved;
+                    if (page >= first && page < end) {
+                        needs_exclusive = true;
+                        break;
+                    }
+                }
+                if (!needs_exclusive) {
+                    rt::g.pages.for_each_page([&](std::uint64_t page) {
+                        if (needs_exclusive || page < first || page >= end) return;
+                        rt::g.pages.for_each(page, [&](rt::Region* r) {
+                            if (rt::overlaps(*r, address, end)) needs_exclusive = true;
+                        });
+                    });
+                }
+            } else {
+                for (auto page = first; page < end && !needs_exclusive; page += rt::kPage) {
+                    if (!rt::g.protected_pages.empty() && rt::g.protected_pages.count(page)) {
+                        needs_exclusive = true;
+                        break;
+                    }
+                    rt::g.pages.for_each(page, [&](rt::Region* r) {
+                        if (rt::overlaps(*r, address, end)) needs_exclusive = true;
+                    });
+                }
+            }
+        }
+        if (!needs_exclusive) {
+            bool touches_code = rt::registered_code_overlaps(first, end);
+            if (!touches_code) {
+                if (end - first > (64u << 20)) {
+                    touches_code = true;
+                } else {
+                    const auto* m = find_guest_module(first);
+                    if (m && first < m->text_end && end > m->text_begin) touches_code = true;
+                    else if (end > first + rt::kPage) {
+                        const auto* m2 = find_guest_module(end - 1);
+                        if (m2 && first < m2->text_end && end > m2->text_begin) touches_code = true;
+                    }
+                }
+            }
+            if (touches_code) rt::g.epoch.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
+    }
     rt::ExclusiveLock lock(rt::g.map);
     rt::invalidate_locked(address, end, true);
 }

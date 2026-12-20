@@ -151,6 +151,17 @@ bool read_pdata_words(const std::uint32_t* entry, std::uint32_t& begin, std::uin
 
 bool in_registered_code_memory(std::uint64_t address) noexcept { return in_registered_ranges(address); }
 
+bool registered_code_overlaps(std::uint64_t begin, std::uint64_t end) noexcept {
+    if (end <= begin) return false;
+    const auto* set = g_ranges.load(std::memory_order_acquire);
+    if (!set || set->ranges.empty()) return false;
+    const auto& r = set->ranges;
+    auto it = std::upper_bound(r.begin(), r.end(), begin,
+                               [](std::uint64_t a, const auto& range) { return a < range.first; });
+    if (it != r.begin() && std::prev(it)->second > begin) return true;
+    return it != r.end() && it->first < end;
+}
+
 bool in_non_image_code_memory(std::uint64_t address) noexcept {
     if (!in_registered_ranges(address)) return false;
     const auto* module = find_guest_module(address & ~std::uint64_t{0xfff});

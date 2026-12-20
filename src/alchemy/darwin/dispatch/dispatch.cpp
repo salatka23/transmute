@@ -451,7 +451,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     std::uint64_t call_address(std::uint64_t address, std::initializer_list<std::uint64_t> arguments) {
         return EngineAdapter(process.calling_engine()).call(address, std::span(arguments.begin(), arguments.size()));
     }
-    std::uint64_t identity() { return process.current_thread()->identity; }
+    std::uint64_t identity() { return process.current_thread_raw()->identity; }
     bool exiting() const { return process.requested_exit().has_value(); }
     // Blocked dispatch waits end when the process exits: workers unwind, the
     // main thread reports the missing engine stop.
@@ -1437,7 +1437,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
     // Worker body: runs queued work until the queue has nothing runnable.
     void drain(std::uint64_t address, std::shared_ptr<Queue> value = nullptr) {
         if (!value) value = find_queue(address);
-        const auto thread = process.current_thread();
+        const auto thread = process.current_thread_raw();
         const auto self = thread->identity;
         const bool concurrent = value->kind == Kind::concurrent;
         Entered entered(*this, address);
@@ -1532,7 +1532,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (should_retire) try_retire(address, value);
         while (claimed) {
             std::exception_ptr error;
-            attempt(error, [&] { execute(work, thread.get()); });
+            attempt(error, [&] { execute(work, thread); });
             Work finished = std::move(work);
             step(true, error, finished, more, yield_target, notify, should_retire, claimed);
             if (notify) value->changed.notify_all();
@@ -1807,7 +1807,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
         if (&process.calling_engine() != &process.main_engine())
             throw std::runtime_error("the dispatch main queue drains only on the main thread");
         const auto value = find_queue(main_queue);
-        const auto thread = process.current_thread();
+        const auto thread = process.current_thread_raw();
         std::optional<Entered> entered;
         std::size_t count{};
         while (count < limit) {
@@ -1823,7 +1823,7 @@ struct Dispatch : std::enable_shared_from_this<Dispatch> {
             }
             if (!entered) entered.emplace(*this, main_queue);
             std::exception_ptr error;
-            attempt(error, [&] { execute(work, thread.get()); });
+            attempt(error, [&] { execute(work, thread); });
             ++count;
             bool notify{};
             {

@@ -68,7 +68,16 @@ std::optional<std::pair<Section, std::uint64_t>> section_of(ProcessContext& cont
     auto& engine = context.calling_engine();
     std::uint64_t offset{}, extent{}, last_offset{}, last_extent{};
     bool writable{}, last_writable{};
-    // The engine hands out duplicates of its host section handles.
+    // Fast path: verify contiguity of [address, address + size) inside the engine's
+    // view map under one shared lock and duplicate the section handle exactly once.
+    void* fast_raw = nullptr;
+    bool ambiguous = false;
+    if (engine_duplicate_section_range(engine, address, size, fast_raw, offset, extent, writable, ambiguous)) {
+        if (fast_raw) return std::pair{Section{owned(handle_of(fast_raw)), extent, writable}, offset};
+        if (!ambiguous) return std::nullopt;
+    }
+    // Fallback (engines without range queries, or contiguous views backed by distinct
+    // Section wrappers of the same underlying kernel section): per-page handle check.
     const auto first = handle_of(engine_duplicate_section(engine, address, offset, extent, writable));
     if (!first) return std::nullopt;
     auto section = owned(first);

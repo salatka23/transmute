@@ -3187,7 +3187,8 @@ struct QuartzCore : std::enable_shared_from_this<QuartzCore> {
     }
     static std::string_view core_text_library() { return "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText"; }
     static void note_unsupported(std::string_view what) {
-        if (std::getenv("ALCHEMY_TRACE_LAYERS")) std::fprintf(stderr, "Alchemy QuartzCore: %.*s\n", static_cast<int>(what.size()), what.data());
+        static const bool trace = std::getenv("ALCHEMY_TRACE_LAYERS") != nullptr;
+        if (trace) std::fprintf(stderr, "Alchemy QuartzCore: %.*s\n", static_cast<int>(what.size()), what.data());
     }
     // `flipped`: the layer's space is flipped relative to the root (an odd
     // number of geometry-flipped superlayers): its visual top is its min y.

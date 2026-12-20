@@ -272,6 +272,13 @@ void map_file_copy_guest_memory(std::uint64_t base, std::uint64_t size, void* se
 // section's mapped size and writability. Null for other memory.
 void* duplicate_shared_guest_section(std::uint64_t address, std::uint64_t* offset, std::uint64_t* size,
                                      bool* writable) noexcept;
+// (additive) Like duplicate_shared_guest_section, verifying that all of
+// [address, address + length) is a single contiguous run of the same Section
+// object under one lock without per-page handle duplication. If contiguous
+// views match offsets but wrap distinct Section objects, sets *ambiguous = true
+// and returns null so the caller can fall back to handle-identity checks.
+void* duplicate_shared_guest_section_range(std::uint64_t address, std::uint64_t length, std::uint64_t* offset,
+                                           std::uint64_t* size, bool* writable, bool* ambiguous = nullptr) noexcept;
 // Unmaps whole views covering [base, base + size) (gaps that are fx
 // placeholders are allowed); drops their translations.
 void unmap_shared_guest_memory(std::uint64_t base, std::uint64_t size);

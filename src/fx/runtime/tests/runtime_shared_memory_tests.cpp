@@ -405,3 +405,47 @@ FX_TEST(shared_memory_alias_tracking_and_reclamation) {
     unmap_shared_guest_memory(b, 0x8000);
     unmap_shared_guest_memory(a, 0x20000);
 }
+
+// duplicate_shared_guest_section_range verifies multi-granule contiguity under
+// one shared lock and duplicates the section handle once, rejecting gaps,
+// non-contiguous offsets, and unmapped ranges, and flagging distinct Section
+// wrappers at matching offsets as ambiguous.
+FX_TEST(shared_memory_duplicate_section_range) {
+    rt::ensure_initialized();
+    const std::uint64_t a = free_range(0x30000);
+    const std::uint64_t b = a + 0x20000;
+    map_shared_guest_memory(a, 0x20000, 0x4000, PAGE_READWRITE);
+    std::uint64_t offset = 999, size = 0;
+    bool writable = false, ambiguous = true;
+    void* h = duplicate_shared_guest_section_range(a + 0x1000, 0x1e000, &offset, &size, &writable, &ambiguous);
+    FX_REQUIRE(h != nullptr);
+    FX_CHECK(!ambiguous);
+    FX_CHECK_EQ(offset, 0x1000u);
+    FX_CHECK_EQ(size, 0x20000u);
+    FX_CHECK(writable);
+    CloseHandle(static_cast<HANDLE>(h));
+
+    // Past the end fails with ambiguous=false.
+    ambiguous = true;
+    FX_CHECK(duplicate_shared_guest_section_range(a + 0x1000, 0x20000, &offset, &size, &writable, &ambiguous) == nullptr);
+    FX_CHECK(!ambiguous);
+
+    // Unmapped range fails with ambiguous=false.
+    ambiguous = true;
+    FX_CHECK(duplicate_shared_guest_section_range(b, 0x4000, &offset, &size, &writable, &ambiguous) == nullptr);
+    FX_CHECK(!ambiguous);
+
+    // Gap in the middle fails cleanly.
+    unmap_shared_guest_memory(a + 0x8000, 0x4000);
+    ambiguous = true;
+    FX_CHECK(duplicate_shared_guest_section_range(a, 0x10000, &offset, &size, &writable, &ambiguous) == nullptr);
+    FX_CHECK(!ambiguous);
+
+    // Non-contiguous offset (aliased out of order into the hole) fails cleanly.
+    alias_guest_memory(a + 0x8000, a, 0x4000, PAGE_READWRITE);
+    ambiguous = true;
+    FX_CHECK(duplicate_shared_guest_section_range(a, 0x10000, &offset, &size, &writable, &ambiguous) == nullptr);
+    FX_CHECK(!ambiguous);
+
+    unmap_shared_guest_memory(a, 0x20000);
+}

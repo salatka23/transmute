@@ -281,18 +281,18 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     const std::uint64_t serial = [] { static std::atomic<std::uint64_t> next{1}; return next.fetch_add(1); }();
     std::uint64_t own_tsd() {
         auto& cache = tsd_cache();
-        const auto thread = process.current_thread();
+        const auto* thread = process.current_thread_raw();
         const auto identity = thread->identity;
         if (cache.owner == serial && cache.identity == identity && cache.array) return cache.array;
         if (thread->mach_only) return 0;
         const auto handle = self();
-        cache = {serial, identity, tsd_array(*thread, handle)};
+        cache = {serial, identity, tsd_array(*process.current_thread_raw(), handle)};
         set_engine_thread_readonly_pointer(process.calling_engine(), cache.array);   // from inside the thread's guest call
         return cache.array;
     }
 
     std::uint64_t self() {
-        const auto thread = process.current_thread();
+        const auto* thread = process.current_thread_raw();
         if (thread->mach_only) return 0;
         if (ProcessContext::fork_child_guard() && thread->pthread_storage)
             return thread->engine->read64(thread->pthread_storage);
@@ -438,7 +438,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
 
     std::uint32_t mutex_lock(const std::shared_ptr<Mutex>& value, bool attempt) {
         if (!value) return einval;
-        const auto identity = process.current_thread()->identity;
+        const auto identity = process.current_thread_raw()->identity;
         std::unique_lock lock(value->gate);
         if (value->owner == identity) {
             if (value->type == 2) { ++value->depth; return 0; }
@@ -460,7 +460,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
 
     std::uint32_t mutex_unlock(const std::shared_ptr<Mutex>& value) {
         if (!value) return einval;
-        const auto identity = process.current_thread()->identity;
+        const auto identity = process.current_thread_raw()->identity;
         std::lock_guard lock(value->gate);
         if (value->owner == 0) return eperm;
         // PTHREAD_MUTEX_NORMAL (type == 0) permits cross-thread unlock when held;
@@ -486,6 +486,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
     // host address, so the state words are host atomics.
     static constexpr std::uint64_t mutex_signature = 0x32aaaba7, cond_signature = 0x3cb0b1bb;
     static constexpr std::uint32_t pshared_mutex_magic = 0x53504c41, pshared_cond_magic = 0x43504c41;
+    static constexpr std::uint32_t table_mutex_magic = 0x54504c41;
     static constexpr std::uint64_t rwlock_signature = 0x52574c4b, rwlock_initializer = 0x2da8b3b4;
     static constexpr std::uint32_t pshared_rwlock_magic = 0x52504c41;
     std::optional<std::string> shared_key(std::uint64_t address) {
@@ -692,13 +693,15 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         }
         return 0;
     }
-    // Either kind of mutex (a condition variable may pair with both).
-    std::uint32_t lock_any(transmute::GuestMemory& memory, std::uint64_t address) {
-        if (pshared_mutex(memory, address)) return pshared_lock(memory, address, false);
-        return mutex_lock(object(mutexes, memory, address, mutex_size), false);
+    // Either kind of mutex (a condition variable may pair with all three).
+    std::uint32_t lock_any(transmute::GuestMemory& memory, std::uint64_t address, bool attempt = false) {
+        if (pshared_mutex(memory, address)) return pshared_lock(memory, address, attempt);
+        if (fast_normal_mutex(memory, address)) return fast_mutex_lock_in_memory(memory, address, attempt);
+        return mutex_lock(object(mutexes, memory, address, mutex_size), attempt);
     }
     std::uint32_t unlock_any(transmute::GuestMemory& memory, std::uint64_t address) {
         if (pshared_mutex(memory, address)) return pshared_unlock(memory, address);
+        if (fast_normal_mutex(memory, address)) return fast_mutex_unlock_in_memory(memory, address);
         return mutex_unlock(object(mutexes, memory, address, mutex_size));
     }
     // pthread_cond_[timed]wait on a process-shared condition variable.
@@ -1261,7 +1264,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             throw std::runtime_error("os_unfair_lock_lock failed (recursive acquisition or invalid lock)");
         }
         static_cast<void>(own_tsd());
-        const auto me = unfair_token(process.current_thread()->identity);
+        const auto me = unfair_token(process.current_thread_raw()->identity);
         auto atom = word(address);
         std::uint32_t expected = 0;
         if (atom.compare_exchange_strong(expected, me, std::memory_order_acquire, std::memory_order_relaxed)) return true;
@@ -1298,7 +1301,7 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         if (!address || (address & 3) != 0 || !accessible(memory, address, 4))
             throw std::runtime_error("os_unfair_lock_unlock of a lock not owned by this thread");
         static_cast<void>(own_tsd());
-        const auto me = unfair_token(process.current_thread()->identity);
+        const auto me = unfair_token(process.current_thread_raw()->identity);
         auto atom = word(address);
         std::uint32_t current = atom.load(std::memory_order_relaxed);
         if ((current & ~1u) != me)
@@ -1314,15 +1317,85 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
         bucket.changed.notify_all();
     }
 
+    // ---- in-memory PTHREAD_MUTEX_NORMAL (engines with TPIDRRO_EL0 / direct host VA) ----
+    // Layout inside the 64-byte guest pthread_mutex_t (8-byte aligned):
+    //   +0  (u64): 0x32aaaba7 (PTHREAD_MUTEX_INITIALIZER / mutex_signature)
+    //   +8  (u32): 0 for fast-normal; table_mutex_magic for RECURSIVE/ERRORCHECK;
+    //              pshared_mutex_magic for PTHREAD_PROCESS_SHARED
+    //   +16 (u32): atomic lock word (0 = free, owner_token = locked, owner_token | 1 = waiters)
+    // Both PTHREAD_MUTEX_INITIALIZER and pthread_mutex_init(&m, NULL) match (+0 == sig, +8 == 0, +16 == 0).
+    static bool fast_normal_mutex(transmute::GuestMemory& memory, std::uint64_t address) {
+        if constexpr (!engine_has_thread_readonly_pointer<transmute::ReferenceEngine>) {
+            static_cast<void>(memory);
+            static_cast<void>(address);
+            return false;
+        } else {
+            return address && (address & 7) == 0 && accessible(memory, address, mutex_size) &&
+                   memory.read64(address) == mutex_signature && memory.read32(address + 8) == 0;
+        }
+    }
+
+    std::uint32_t fast_mutex_lock_in_memory(transmute::GuestMemory& memory, std::uint64_t address, bool attempt) {
+        if (!address || (address & 7) != 0 || !accessible(memory, address, mutex_size)) return einval;
+        static_cast<void>(own_tsd());
+        const auto me = unfair_token(process.current_thread_raw()->identity);
+        auto atom = word(address + 16);
+        std::uint32_t expected = 0;
+        if (atom.compare_exchange_strong(expected, me, std::memory_order_acquire, std::memory_order_relaxed)) return 0;
+        if (attempt) return ebusy;
+        auto& bucket = unfair_bucket(address + 16);
+        std::unique_lock lock(bucket.gate);
+        for (;;) {
+            std::uint32_t current = atom.load(std::memory_order_acquire);
+            if (current == 0) {
+                if (atom.compare_exchange_strong(current, me | 1u, std::memory_order_acquire, std::memory_order_relaxed))
+                    return 0;
+                continue;
+            }
+            if ((current & 1u) == 0) {
+                if (!atom.compare_exchange_strong(current, current | 1u, std::memory_order_relaxed, std::memory_order_relaxed))
+                    continue;
+            }
+            bucket.changed.wait_for(lock, poll_period);
+            if (stopping()) {
+                lock.unlock();
+                stop_point();
+                return ecanceled;
+            }
+        }
+    }
+
+    std::uint32_t fast_mutex_unlock_in_memory(transmute::GuestMemory& memory, std::uint64_t address) {
+        if (!address || (address & 7) != 0 || !accessible(memory, address, mutex_size)) return einval;
+        auto atom = word(address + 16);
+        std::uint32_t current = atom.load(std::memory_order_acquire);
+        if (current == 0) return eperm;
+        // PTHREAD_MUTEX_NORMAL permits cross-thread unlock when held.
+        if ((current & 1u) == 0) {
+            if (atom.compare_exchange_strong(current, 0, std::memory_order_release, std::memory_order_relaxed))
+                return 0;
+            if (current == 0) return eperm;
+        }
+        auto& bucket = unfair_bucket(address + 16);
+        {
+            std::lock_guard lock(bucket.gate);
+            if (atom.load(std::memory_order_relaxed) == 0) return eperm;
+            atom.store(0, std::memory_order_release);
+        }
+        bucket.changed.notify_all();
+        return 0;
+    }
+
     // Guest ARM64 fast paths packed into one read-execute page (zero host transitions):
     //   _pthread_equal, _pthread_self, _pthread_getspecific,
+    //   _pthread_mutex_{lock,trylock,unlock},
     //   _os_unfair_lock_{trylock,lock,lock_with_options,unlock}.
     std::uint64_t fast_path_page{};
     std::uint64_t fast_path_cursor{};
     std::uint64_t emit_fast_path(std::span<const std::uint32_t> code, std::optional<std::uint64_t> slow_host) {
         auto& memory = process.main_engine();
         if (!fast_path_page) {
-            fast_path_page = process.allocate_guest(1024, 16);
+            fast_path_page = process.allocate_guest(2048, 16);
             fast_path_cursor = fast_path_page;
         }
         const auto start = (fast_path_cursor + 15) & ~std::uint64_t{15};
@@ -1897,13 +1970,59 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
             if (failure) std::rethrow_exception(failure);
             s.x[0] = 0;
         });
-        for (const auto& [name, attempt] : std::array<std::pair<const char*, bool>, 2>{{{"_pthread_mutex_lock", false}, {"_pthread_mutex_trylock", true}}}) {
-            add(name, [attempt](auto& self, auto& s, auto& m) {
-                if (self.pshared_mutex(m, s.x[0])) { s.x[0] = self.pshared_lock(m, s.x[0], attempt); return; }
-                s.x[0] = self.mutex_lock(self.object(self.mutexes, m, s.x[0], mutex_size), attempt);
-            });
+        if constexpr (engine_has_thread_readonly_pointer<transmute::ReferenceEngine>) {
+            if (process.fast_path_allowed("_pthread_mutex_lock")) {
+                const auto host = process.install_function("__alchemy_pthread_mutex_lock_slow",
+                    [owned](auto& s, auto& m) { s.x[0] = owned->lock_any(m, s.x[0], false); },
+                    "alchemy.internal");
+                // Fast in-memory PTHREAD_MUTEX_NORMAL lock (+0 == 0x32aaaba7, +8 == 0, CAS +16: 0 -> owner_token).
+                static constexpr std::array<std::uint32_t, 24> code{
+                    0xb40002c0u, 0xf240081fu, 0x54000281u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
+                    0xeb06003fu, 0x540001e1u, 0xb9400801u, 0x350001a1u, 0xd53bd062u, 0xb4000162u,
+                    0xb9580043u, 0x91004001u, 0x885ffc24u, 0x35000064u, 0x8805fc23u, 0x35ffffa5u,
+                    0x35000064u, 0x52800000u, 0xd65f03c0u, 0xd5033f5fu, 0x58000050u, 0xd61f0200u};
+                process.install_export("/usr/lib/libSystem.B.dylib", "_pthread_mutex_lock", {emit_fast_path(code, host)});
+            } else {
+                add("_pthread_mutex_lock", [](auto& self, auto& s, auto& m) { s.x[0] = self.lock_any(m, s.x[0], false); });
+            }
+            if (process.fast_path_allowed("_pthread_mutex_trylock")) {
+                const auto host = process.install_function("__alchemy_pthread_mutex_trylock_slow",
+                    [owned](auto& s, auto& m) { s.x[0] = owned->lock_any(m, s.x[0], true); },
+                    "alchemy.internal");
+                // Fast in-memory PTHREAD_MUTEX_NORMAL trylock (returns 0 or EBUSY=16).
+                static constexpr std::array<std::uint32_t, 26> code{
+                    0xb4000300u, 0xf240081fu, 0x540002c1u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
+                    0xeb06003fu, 0x54000221u, 0xb9400801u, 0x350001e1u, 0xd53bd062u, 0xb40001a2u,
+                    0xb9580043u, 0x91004001u, 0x885ffc24u, 0x35000064u, 0x8805fc23u, 0x35ffffa5u,
+                    0x35000064u, 0x52800000u, 0xd65f03c0u, 0xd5033f5fu, 0x52800200u, 0xd65f03c0u,
+                    0x58000050u, 0xd61f0200u};
+                process.install_export("/usr/lib/libSystem.B.dylib", "_pthread_mutex_trylock", {emit_fast_path(code, host)});
+            } else {
+                add("_pthread_mutex_trylock", [](auto& self, auto& s, auto& m) { s.x[0] = self.lock_any(m, s.x[0], true); });
+            }
+            if (process.fast_path_allowed("_pthread_mutex_unlock")) {
+                const auto host = process.install_function("__alchemy_pthread_mutex_unlock_slow",
+                    [owned](auto& s, auto& m) { s.x[0] = owned->unlock_any(m, s.x[0]); },
+                    "alchemy.internal");
+                // Fast in-memory PTHREAD_MUTEX_NORMAL unlock (CAS +16: owner_token -> 0; waiters/cross-thread/EPERM fall to slow).
+                static constexpr std::array<std::uint32_t, 26> code{
+                    0xb4000300u, 0xf240081fu, 0x540002c1u, 0xf9400001u, 0x529574e6u, 0x72a65546u,
+                    0xeb06003fu, 0x54000221u, 0xb9400801u, 0x350001e1u, 0xd53bd062u, 0xb40001a2u,
+                    0xb9580043u, 0x91004001u, 0x885ffc24u, 0x6b03009fu, 0x54000061u, 0x8805fc3fu,
+                    0x35ffff85u, 0x6b03009fu, 0x54000061u, 0x52800000u, 0xd65f03c0u, 0xd5033f5fu,
+                    0x58000050u, 0xd61f0200u};
+                process.install_export("/usr/lib/libSystem.B.dylib", "_pthread_mutex_unlock", {emit_fast_path(code, host)});
+            } else {
+                add("_pthread_mutex_unlock", [](auto& self, auto& s, auto& m) { s.x[0] = self.unlock_any(m, s.x[0]); });
+            }
+        } else {
+            for (const auto& [name, attempt] : std::array<std::pair<const char*, bool>, 2>{{{"_pthread_mutex_lock", false}, {"_pthread_mutex_trylock", true}}}) {
+                add(name, [attempt](auto& self, auto& s, auto& m) {
+                    s.x[0] = self.lock_any(m, s.x[0], attempt);
+                });
+            }
+            add("_pthread_mutex_unlock", [](auto& self, auto& s, auto& m) { s.x[0] = self.unlock_any(m, s.x[0]); });
         }
-        add("_pthread_mutex_unlock", [](auto& self, auto& s, auto& m) { s.x[0] = self.unlock_any(m, s.x[0]); });
         add("_pthread_mutex_init", [](auto& self, auto& s, auto& m) {
             unsigned type = 0;
             bool process_shared = false;
@@ -1911,18 +2030,51 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 if (found == self.attributes.end()) { s.x[0] = einval; return; } type = found->second;
                 const auto scope = self.mutex_shared.find(s.x[1]);
                 process_shared = scope != self.mutex_shared.end() && scope->second == 1; }
+            if (!s.x[0] || !accessible(m, s.x[0], mutex_size)) { s.x[0] = einval; return; }
             // PTHREAD_PROCESS_SHARED inside a shared file mapping: the state lives in the object.
-            if (process_shared && s.x[0] % 8 == 0 && accessible(m, s.x[0], mutex_size) && self.shared_key(s.x[0])) {
+            if (process_shared && s.x[0] % 8 == 0 && self.shared_key(s.x[0])) {
                 if (self.pshared_mutex(m, s.x[0]) && Impl::word(s.x[0] + 16).load() != 0) { s.x[0] = ebusy; return; }
                 m.write64(s.x[0] + 8, 0); m.write64(s.x[0] + 16, 0); m.write64(s.x[0] + 24, 0);
                 m.write32(s.x[0] + 12, type); m.write32(s.x[0] + 8, Impl::pshared_mutex_magic);
                 m.write64(s.x[0], Impl::mutex_signature); s.x[0] = 0; return;
             }
+            if constexpr (engine_has_thread_readonly_pointer<transmute::ReferenceEngine>) {
+                if (type == 0 && (s.x[0] & 7) == 0) {
+                    if (self.fast_normal_mutex(m, s.x[0]) && Impl::word(s.x[0] + 16).load(std::memory_order_acquire) != 0) {
+                        s.x[0] = ebusy; return;
+                    }
+                    // If this address previously held a table-backed mutex (without destroy), check and retire it.
+                    if (m.read32(s.x[0] + 8) == Impl::table_mutex_magic) {
+                        std::shared_ptr<Mutex> prior;
+                        {
+                            std::lock_guard lock(self.metadata);
+                            if (const auto found = self.mutexes.find(s.x[0]); found != self.mutexes.end()) prior = found->second;
+                        }
+                        if (prior) {
+                            std::lock_guard object_lock(prior->gate);
+                            if (prior->owner != 0 || prior->waiters != 0) { s.x[0] = ebusy; return; }
+                            std::lock_guard lock(self.metadata);
+                            self.mutexes.erase(s.x[0]);
+                        }
+                    }
+                    m.write64(s.x[0] + 8, 0);
+                    m.write64(s.x[0] + 16, 0);
+                    m.write64(s.x[0], Impl::mutex_signature);
+                    s.x[0] = 0;
+                    return;
+                }
+                if (self.fast_normal_mutex(m, s.x[0]) && Impl::word(s.x[0] + 16).load(std::memory_order_acquire) != 0) {
+                    s.x[0] = ebusy; return;
+                }
+            }
             const auto value = self.object(self.mutexes, m, s.x[0], mutex_size);
             if (!value) { s.x[0] = einval; return; }
             std::lock_guard lock(value->gate);
             if (value->owner != 0 || value->waiters != 0) { s.x[0] = ebusy; return; }
-            value->type = type; m.write64(s.x[0], 0x32aaaba7); s.x[0] = 0;
+            value->type = type;
+            m.write32(s.x[0] + 8, Impl::table_mutex_magic);
+            m.write64(s.x[0], Impl::mutex_signature);
+            s.x[0] = 0;
         });
         add("_pthread_mutex_destroy", [](auto& self, auto& s, auto& m) {
             const auto address = s.x[0];
@@ -1930,11 +2082,15 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 if (Impl::word(address + 16).load() != 0) { s.x[0] = ebusy; return; }
                 m.write64(address + 8, 0); m.write64(address, 0); s.x[0] = 0; return;
             }
+            if (self.fast_normal_mutex(m, address)) {
+                if (Impl::word(address + 16).load(std::memory_order_acquire) != 0) { s.x[0] = ebusy; return; }
+                m.write64(address, 0); s.x[0] = 0; return;
+            }
             const auto value = self.object(self.mutexes, m, address, mutex_size);
             if (!value) { s.x[0] = einval; return; }
             std::lock_guard object_lock(value->gate);
             if (value->owner != 0 || value->waiters != 0) { s.x[0] = ebusy; return; }
-            std::lock_guard lock(self.metadata); self.mutexes.erase(address); m.write64(address, 0); s.x[0] = 0;
+            std::lock_guard lock(self.metadata); self.mutexes.erase(address); m.write64(address + 8, 0); m.write64(address, 0); s.x[0] = 0;
         });
         add("_pthread_mutexattr_init", [](auto& self, auto& s, auto& m) {
             if (!accessible(m, s.x[0], 16)) { s.x[0] = einval; return; }
@@ -2022,8 +2178,9 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 const bool shared_condition = self.pshared_cond(m, s.x[0]);
                 const auto condition = shared_condition ? nullptr : self.object(self.conditions, m, s.x[0], cond_size);
                 const bool shared_mutex = self.pshared_mutex(m, s.x[1]);
-                const auto mutex = shared_mutex ? nullptr : self.object(self.mutexes, m, s.x[1], mutex_size);
-                if ((!shared_condition && !condition) || (!shared_mutex && !mutex)) { s.x[0] = einval; return; }
+                const bool fast_mutex = !shared_mutex && self.fast_normal_mutex(m, s.x[1]);
+                const auto mutex = (shared_mutex || fast_mutex) ? nullptr : self.object(self.mutexes, m, s.x[1], mutex_size);
+                if ((!shared_condition && !condition) || (!shared_mutex && !fast_mutex && !mutex)) { s.x[0] = einval; return; }
                 auto deadline = std::chrono::system_clock::time_point::max();
                 if (timed && s.x[2]) {   // a NULL abstime waits without a deadline, as libpthread's does
                     if (!accessible(m, s.x[2], 16, false)) { s.x[0] = einval; return; }
@@ -2044,7 +2201,9 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 if (self.cancel_point(s)) return;
                 if (shared_condition) { s.x[0] = self.pshared_cond_wait(m, s.x[0], s.x[1], deadline); return; }
                 std::unique_lock lock(condition->gate);
-                const auto released = shared_mutex ? self.pshared_unlock(m, s.x[1]) : self.mutex_unlock(mutex);
+                const auto released = shared_mutex ? self.pshared_unlock(m, s.x[1])
+                                    : fast_mutex   ? self.fast_mutex_unlock_in_memory(m, s.x[1])
+                                                   : self.mutex_unlock(mutex);
                 if (released != 0) { s.x[0] = released; return; }
                 const auto woken = std::make_shared<bool>(false);
                 condition->queue.push_back(woken);
@@ -2064,7 +2223,9 @@ struct DarwinThreads::Impl : std::enable_shared_from_this<Impl> {
                 else std::erase(condition->queue, woken);
                 --condition->waiters; lock.unlock();
                 if (error == ecanceled) self.stop_point();
-                const auto acquired = shared_mutex ? self.pshared_lock(m, s.x[1], false) : self.mutex_lock(mutex, false);
+                const auto acquired = shared_mutex ? self.pshared_lock(m, s.x[1], false)
+                                    : fast_mutex   ? self.fast_mutex_lock_in_memory(m, s.x[1], false)
+                                                   : self.mutex_lock(mutex, false);
                 if (cancelled && acquired == 0) { self.act_on_cancel(s); return; }
                 s.x[0] = acquired != 0 ? acquired : error;
             });

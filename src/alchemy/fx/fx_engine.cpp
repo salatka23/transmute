@@ -3544,6 +3544,11 @@ void* FxEngine::duplicate_section(std::uint64_t address, std::uint64_t& offset, 
     return fx::duplicate_shared_guest_section(address, &offset, &size, &writable);
 }
 
+void* FxEngine::duplicate_section_range(std::uint64_t address, std::uint64_t length, std::uint64_t& offset,
+                                        std::uint64_t& size, bool& writable, bool& ambiguous) const {
+    return fx::duplicate_shared_guest_section_range(address, length, &offset, &size, &writable, &ambiguous);
+}
+
 void FxEngine::map_external_memory(std::uint64_t, std::uint8_t*, std::size_t, bool) {
     throw std::runtime_error("alchemy-fx: external guest mappings are not supported");
 }

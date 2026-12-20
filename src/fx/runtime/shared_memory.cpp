@@ -905,6 +905,38 @@ void* duplicate_shared_guest_section(std::uint64_t address, std::uint64_t* offse
     return copy;
 }
 
+void* duplicate_shared_guest_section_range(std::uint64_t address, std::uint64_t length, std::uint64_t* offset,
+                                           std::uint64_t* size, bool* writable, bool* ambiguous) noexcept {
+    if (ambiguous) *ambiguous = false;
+    if (!length || address > UINT64_MAX - length) return nullptr;
+    rt::State& s = rt::S();
+    rt::Shared lock(s.lock);
+    auto it = s.views.upper_bound(address);
+    if (it == s.views.begin()) return nullptr;
+    --it;
+    if (address - it->first >= it->second.size || it->second.section->copy_on_write) return nullptr;
+    const rt::Section* const first_section = it->second.section.get();
+    const std::uint64_t first_offset = it->second.offset + (address - it->first);
+    const std::uint64_t end = address + length;
+    std::uint64_t covered = it->first + it->second.size;
+    while (covered < end) {
+        ++it;
+        if (it == s.views.end() || it->first != covered || it->second.section->copy_on_write) return nullptr;
+        if (it->second.offset != first_offset + (covered - address)) return nullptr;
+        if (it->second.section.get() != first_section) {
+            if (ambiguous) *ambiguous = true;
+            return nullptr;
+        }
+        covered = it->first + it->second.size;
+    }
+    void* copy = rt::vm::duplicate_section(first_section->handle);
+    if (!copy) return nullptr;
+    if (offset) *offset = first_offset;
+    if (size) *size = first_section->size;
+    if (writable) *writable = first_section->writable;
+    return copy;
+}
+
 void unmap_shared_guest_range(std::uint64_t base, std::uint64_t size) {
     rt::check_range(base, size);
     rt::ensure_initialized();

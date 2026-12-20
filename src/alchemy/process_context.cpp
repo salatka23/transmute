@@ -201,19 +201,24 @@ std::uint64_t ThreadContext::darwin_id(std::uint64_t local_id) noexcept {
     return (static_cast<std::uint64_t>(host::process::current_pid()) << 32) | local_id;
 }
 
-std::shared_ptr<ThreadContext> ProcessContext::thread(transmute::ReferenceEngine& engine) {
+namespace {
+struct ThreadLookupCache {
+    const ProcessContext* owner{};
+    const transmute::ReferenceEngine* engine{};
+    std::uint64_t generation{};
+    std::shared_ptr<ThreadContext> value;
+};
+thread_local ThreadLookupCache t_thread_cache;
+} // namespace
+
+ThreadContext* ProcessContext::thread_raw(transmute::ReferenceEngine& engine) {
     // Per-thread cache of the last answer (__tlv_bootstrap, errno and every
     // libSystem call ask, thousands of times per frame): valid while no
     // thread context was released since (generation).
-    struct Cache {
-        const ProcessContext* owner{};
-        const transmute::ReferenceEngine* engine{};
-        std::uint64_t generation{};
-        std::shared_ptr<ThreadContext> value;
-    };
-    thread_local Cache cache;
+    auto& cache = t_thread_cache;
     const auto generation = thread_generation.load(std::memory_order_acquire);
-    if (cache.owner == this && cache.engine == &engine && cache.generation == generation && cache.value) return cache.value;
+    if (cache.owner == this && cache.engine == &engine && cache.generation == generation && cache.value)
+        return cache.value.get();
     {
         std::lock_guard lock(mutex_);
         const auto found = threads_.find(&engine);
@@ -222,7 +227,7 @@ std::shared_ptr<ThreadContext> ProcessContext::thread(transmute::ReferenceEngine
             if (!found->second->host_thread && &engine == &calling_engine())
                 found->second->host_thread = host::process::current_thread_id();
             cache = {this, &engine, generation, found->second};
-            return found->second;
+            return cache.value.get();
         }
     }
     const auto errno_address = allocate_guest(8);
@@ -242,8 +247,16 @@ std::shared_ptr<ThreadContext> ProcessContext::thread(transmute::ReferenceEngine
         else result = position->second;
     }
     if (!inserted) release_guest(errno_address);
-    return result;
+    cache = {this, &engine, generation, std::move(result)};
+    return cache.value.get();
 }
+
+std::shared_ptr<ThreadContext> ProcessContext::thread(transmute::ReferenceEngine& engine) {
+    static_cast<void>(thread_raw(engine));
+    return t_thread_cache.value;
+}
+
+ThreadContext* ProcessContext::current_thread_raw() { return thread_raw(calling_engine()); }
 
 std::shared_ptr<ThreadContext> ProcessContext::current_thread() { return thread(calling_engine()); }
 

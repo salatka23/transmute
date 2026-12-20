@@ -5872,8 +5872,8 @@ struct ObjcRuntime::Impl {
             } else s.x[0] = value;
         });
         const auto pool_push = function("_objc_autoreleasePoolPush", [this](auto& s, auto&) {
-            s.x[0] = push_pool(*process.current_thread()); });
-        const auto pool_pop = function("_objc_autoreleasePoolPop", [this](auto& s, auto&) { drain(*process.current_thread(), s.x[0]); });
+            s.x[0] = push_pool(*process.current_thread_raw()); });
+        const auto pool_pop = function("_objc_autoreleasePoolPop", [this](auto& s, auto&) { drain(*process.current_thread_raw(), s.x[0]); });
         // _objc_autoreleasePoolPush / Pop: objc4's SPI names of the same calls (NSObject.mm), which some
         // frameworks' code links directly.
         process.install_export(objc_library, "__objc_autoreleasePoolPush", {pool_push, ExportKind::function});
@@ -5884,7 +5884,7 @@ struct ObjcRuntime::Impl {
         // void objc_autoreleasePoolPrint(void): the calling thread's pools and the objects each will release, on
         // the guest's stderr (a debugging aid; the layout is Alchemy's).
         function("_objc_autoreleasePoolPrint", [this](auto&, auto&) {
-            const auto& thread = *process.current_thread();
+            const auto& thread = *process.current_thread_raw();
             const auto prefix = diagnostic_prefix();
             std::size_t pending = thread.unpooled_autoreleases.size();
             for (const auto& pool : thread.autorelease_pools) pending += pool.objects.size();
