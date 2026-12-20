@@ -58,6 +58,7 @@ EXPECTED = {
     "guest_identity": b"Guest machine and DOS devices OK\n",
     "wait_timer": b"Waitable timers, reset, cancellation and APC delivery OK\n",
     "rmw": b"RMW access records and guard retry OK\n",
+    "umip": b"UMIP and descriptor privilege checks OK\n",
     "seh": b"SEH filter/finally/handler=123 VEH=1 AV=write guard=once\n",
     "file_io": b"file bytes=200004 offset=123456 Unicode OK\n",
     "release_thread": b"worker released DLL, status and detach sequence OK\n",
@@ -197,6 +198,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert s["workers"] == 1 and s["exceptions"] == 3, s
             if image.stem == "seh_callback":
                 assert s["exceptions"] == 1 and s["callbacks"] == 7, s
+            if image.stem == "umip":
+                assert s["exceptions"] == s["callbacks"] == 12, s
             if image.stem == "rmw":
                 assert s["exceptions"] == s["callbacks"] == 8, s
             if image.stem == "seh":

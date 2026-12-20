@@ -1,4 +1,5 @@
 #include "win64/jit/integer.hpp"
+#include "win64/x64/descriptors.hpp"
 #include "win64/x64/features.hpp"
 
 #include <bit>
@@ -446,6 +447,30 @@ void guest_trap(Frame* f, Cpu* cpu, unsigned code) noexcept {
     } catch (...) {
         *f->error = std::current_exception();
         f->failed = 1;
+    }
+}
+
+void IntegerCode::descriptor_query(const Decoded& d) {
+    // Drop the RPL bits but retain TI. Every valid result is nonzero,
+    // so the selected descriptor value can also drive ZF directly.
+    extract(rhs,rhs,14,2);
+    mov(result,zr);
+    for (const auto& entry : flat_descriptors) {
+        if (d.op == Op::Verw && entry.code) continue;
+        imm(10,d.op == Op::Lsl ? UINT32_MAX : entry.access_rights());
+        emit(0xf100001f | ((entry.selector >> 2) << 10) | (rhs << 5)); // CMP rhs,#index
+        emit(0x9a800000 | (result << 16) | (10 << 5) | result); // CSEL result,x10,result,EQ
+    }
+    emit(0xf100001f | (result << 5)); // CMP result,#0
+    emit(0x9a9f07e9); // CSET x9,NE
+    load(aux,cpu,flags_at);
+    insert(aux,9,1,6);
+    store(aux,cpu,flags_at);
+    if (d.op == Op::Lar || d.op == Op::Lsl) {
+        const auto miss = mark();
+        emit(0x54000000); // B.EQ, leave the original destination intact
+        write_part(d.dst.reg,d.dst.width,result);
+        fix19(miss,mark());
     }
 }
 

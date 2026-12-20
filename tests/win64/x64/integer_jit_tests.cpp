@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 using namespace transmute::win64;
@@ -280,6 +281,26 @@ void privilege_matrix(Pair& p) {
         ++probes;
     };
     test({0xcd,0x29},0xc0000409);
+    test({0x0f,0x33}); // RDPMC, CR4.PCE=0
+    // CR4.UMIP=1 prevents SGDT, SIDT, SLDT, SMSW and STR at CPL3.
+    // LLDT, LTR, LGDT, LIDT, LMSW and INVLPG always require CPL0.
+    // Check privilege before touching an inaccessible operand, including
+    // full SIB and displacement forms. LOCK has higher priority (#UD).
+    for (std::uint8_t group : {0,1,2,3,4,6,7}) {
+        for (std::uint8_t op : {0,1}) {
+            if (!op && group >= 4) continue;
+            const auto mod = std::uint8_t(group << 3);
+            test({0x0f,op,std::uint8_t(mod+7)});
+            test({0x66,0x67,0x0f,op,std::uint8_t(mod+4),0x24});
+            test({0x48,0x0f,op,std::uint8_t(mod+0x84),0x24,0,0,0,0});
+            test({0xf0,0x0f,op,std::uint8_t(mod+7)},ud);
+            if (!op || group == 4 || group == 6) {
+                test({0x0f,op,std::uint8_t(mod+0xc0)});
+                test({0x66,0x0f,op,std::uint8_t(mod+0xc1)});
+                test({0x49,0x0f,op,std::uint8_t(mod+0xc7)});
+            }
+        }
+    }
     test({0xf0,0x0f,0x01,0xf9},ud); // LOCK RDTSCP
     test({0xf0,0xf3,0x0f,0xc7,0xf8},ud); // LOCK RDPID
     test({0xf3,0x0f,0xc7,0x3e},ud); // memory destination is invalid
@@ -309,6 +330,87 @@ void privilege_matrix(Pair& p) {
     std::printf("CPL3 probes=%u jit=%llu bytes=%llu fallback=%llu %.3f ms\n",probes,
                 c.jit_instructions - before.jit_instructions,c.code_bytes - before.code_bytes,c.fallback,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+}
+
+void descriptor_queries(Pair& p) {
+    // Only three DPL3 entries exist in this guest. Each accepts any
+    // requested privilege level. TI=1 selects the absent LDT.
+    constexpr Va sentinel = 0x1122334455667788;
+    const auto start = std::chrono::steady_clock::now();
+    const auto before = p.jit.counters();
+    unsigned probes{};
+    struct Query { std::uint8_t opcode, field; };
+    for (const Query q : {Query{2,0},Query{3,0},Query{0,0x20},Query{0,0x28}}) {
+        const auto result = [&](Va selector, Va prior, unsigned bits) {
+            const unsigned entry = (selector & 0xffff) >> 2;
+            const bool code = entry == 12;
+            const bool data = entry == 10 || entry == 20;
+            const bool valid = data || (code && q.field != 0x28);
+            const Va rights = code ? 0x00a0fb00 : 0x00c0f300;
+            const Va value = q.opcode == 2 ? rights : UINT32_MAX;
+            const auto narrowed = bits == 16 ? (prior & ~Va{0xffff}) | (value & 0xffff) : value;
+            return std::pair{valid && q.opcode ? narrowed : prior,valid};
+        };
+        p.install({0x0f,q.opcode,std::uint8_t(0xc1 | q.field)});
+        for (Va selector = 0; selector <= 0xffff; ++selector) {
+            Cpu c;
+            c.gpr[Rax] = sentinel;
+            c.gpr[Rcx] = 0x123456789abc0000 | selector;
+            const auto [value,valid] = result(selector,sentinel,32);
+            c.rflags = valid ? 0x897 : 0x8d7; // force a ZF transition
+            check(!p.compare(c).code && c.gpr[Rax] == value && c.gpr[Rcx] == (0x123456789abc0000 | selector) &&
+                  c.rflags == (valid ? 0x8d7 : 0x897),"LAR/LSL/VERR/VERW accessibility or ZF");
+            ++probes;
+        }
+
+        // Every memory form reads exactly two bytes. Vary destination
+        // width, REX.R and the RPL of a long code and a flat data selector.
+        for (unsigned bits : {16,32,64}) for (std::uint16_t selector : {0,0x29,0x33,0x52,0x56,0xffff}) {
+            Bytes bytes;
+            if (bits == 16) bytes.push_back(0x66);
+            bytes.push_back(bits == 64 ? 0x4c : 0x44);
+            bytes.insert(bytes.end(),{0x0f,q.opcode,std::uint8_t(q.opcode ? 0x19 : q.field | 1)});
+            p.install(bytes);
+            p.reference.write(end-2,selector);
+            p.translated.write(end-2,selector);
+            Cpu c;
+            c.gpr[Rcx] = end-2;
+            c.gpr[R11] = sentinel;
+            c.rflags = 0x403;
+            const auto [value,valid] = result(selector,sentinel,bits);
+            check(!p.compare(c).code && c.gpr[R11] == value && c.rflags == (valid ? 0x443 : 0x403),
+                  "descriptor m16 source or REX destination");
+            ++probes;
+        }
+        for (bool lock : {false,true}) {
+            Bytes block{0x83,0xc3,1};
+            if (lock) block.push_back(0xf0);
+            block.insert(block.end(),{0x0f,q.opcode,std::uint8_t(q.field | 1),0x31,0xc0});
+            p.install(block);
+            for (auto engine : {&p.interp,&p.jit}) {
+                Cpu c;
+                c.rip = code;
+                c.gpr[Rax] = sentinel;
+                c.gpr[Rcx] = end-1;
+                c.gpr[Rbx] = 0x7fffffff;
+                bool caught = false;
+                try {
+                    if (engine == &p.interp) engine->step(c,1);
+                    engine->step(c,3);
+                } catch (const MemoryFault& e) { caught = !lock && e.address == end && e.access == Read; }
+                  catch (const CpuFault& e) { caught = lock && e.address == code+3 && e.code == 0xc000001d; }
+                check(caught && c.rip == code+3 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                      c.gpr[Rax] == sentinel && c.gpr[Rcx] == end-1,"descriptor fault precision");
+            }
+            ++probes;
+        }
+    }
+    const auto counts = p.jit.counters();
+    check(counts.jit_instructions-before.jit_instructions == probes && !counts.fallback,
+          "descriptor query lost native coverage");
+    const auto elapsed = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start);
+    std::printf("descriptor probes=%u bytes=%llu fallback=0 time_ms=%.3f\n",probes,
+                counts.code_bytes-before.code_bytes,elapsed.count());
 }
 
 void control_faults(Pair& p) {
@@ -849,6 +951,7 @@ void strings(Pair& p) {
 int main() try {
     Pair pair;
     privilege_matrix(pair);
+    descriptor_queries(pair);
     known(pair);
     shifts(pair);
     prefetch(pair);

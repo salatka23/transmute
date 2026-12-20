@@ -119,8 +119,8 @@ void cpuid(Pair& p) {
         cpu.gpr[Rcx] = 0xff00'0000'0000'0000 | subleaf;
         p.compare(cpu);
         check(!cpu.gpr[Rax] && cpu.gpr[Rbx] == (subleaf == 0 ? 0x80128u : 0) &&
-              cpu.gpr[Rcx] == (subleaf == 0 ? 1u << 22 : 0) && !cpu.gpr[Rdx] && cpu.rflags == 0x8d7,
-              "CPUID BMI1/2, ADX, AVX2, RDPID or structured subleaf selection");
+              cpu.gpr[Rcx] == (subleaf == 0 ? (1u << 22) | 4u : 0) && !cpu.gpr[Rdx] && cpu.rflags == 0x8d7,
+              "CPUID BMI1/2, ADX, AVX2, RDPID, UMIP or structured subleaf selection");
     }
     cpu.gpr[Rax] = 8;
     p.compare(cpu);

@@ -706,6 +706,10 @@ class Emitter : public IntegerCode {
         case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: exchange(d); break;
         case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc: bit_operation(d); break;
         case Op::CmpxchgPair: exchange_pair(d); break;
+        case Op::Lar: case Op::Lsl: case Op::Verr: case Op::Verw:
+            get(d,d.src,rhs);
+            descriptor_query(d);
+            break;
         case Op::Cpuid: cpuid(); break;
         case Op::Rdpid:
             mem(0xb9400000,result,cpu,offsetof(Cpu,tsc_aux),4);
@@ -920,6 +924,7 @@ bool supported(const Decoded& d) {
     case Op::Shl: case Op::Shr: case Op::Sar: case Op::Push:
     case Op::Call: case Op::Ret: case Op::Jmp: case Op::Jcc: case Op::Setcc: case Op::Cmov:
         return true;
+    case Op::Lar: case Op::Lsl: case Op::Verr: case Op::Verw:
     case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: case Op::Cpuid:
     case Op::CmpxchgPair: case Op::Rdtsc: case Op::Rdtscp: case Op::Rdpid: case Op::Clflush:
 #if defined(__ARM_FEATURE_CRC32)

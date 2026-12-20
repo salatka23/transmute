@@ -204,6 +204,9 @@ win64_integration(m3_seh seh)
 win64_fixture(rmw SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/rmw.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(rmw_exception rmw)
+win64_fixture(umip SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/umip.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(umip_exception umip)
 win64_fixture(seh_callback LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"
     FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
 win64_integration(m3_seh_callback seh_callback)

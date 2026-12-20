@@ -886,14 +886,36 @@ private:
         }
         if (b >= 0xc8 && b <= 0xcf && w >= 32) return set(Op::Bswap, opcode_reg(b, w));
         switch (b) {
-        case 0x01:
-            switch (byte()) {
+        case 0x00: {
+            const auto m = modrm(16);
+            // SLDT/STR are blocked by guest CR4.UMIP. LLDT/LTR require
+            // CPL0 independently. No host descriptor state is involved.
+            if (m.group <= 3) return set(Op::Privileged);
+            if (m.group == 4 || m.group == 5) return set(m.group == 4 ? Op::Verr : Op::Verw,{},m.rm);
+            fail();
+        }
+        case 0x01: {
+            const auto offset = d_.next - d_.rip;
+            const auto m = modrm(16);
+            // Decode all addressing bytes before checking privilege.
+            // SGDT/SIDT/SMSW are blocked by UMIP, LGDT/LIDT/LMSW/INVLPG
+            // always require CPL0. Register forms have separate encodings.
+            if (m.group == 4 || m.group == 6 ||
+                (m.rm.kind == Kind::Mem && (m.group <= 3 || m.group == 7)))
+                return set(Op::Privileged);
+            switch (bytes_[offset]) {
             case 0xd0: return x87_op(x87::Action::ReadXcr);
             case 0xd1: return x87_op(x87::Action::WriteXcr);
             case 0xf8: return set(Op::Privileged); // SWAPGS
             case 0xf9: return set(Op::Rdtscp);
             default: fail();
             }
+        }
+        case 0x02: case 0x03: {
+            const auto m = modrm(16,w);
+            return set(b == 0x02 ? Op::Lar : Op::Lsl,m.reg,m.rm);
+        }
+        case 0x33: // RDPMC, guest CR4.PCE=0
         case 0x06: case 0x08: case 0x09: // CLTS, INVD, WBINVD
         case 0x30: case 0x32: return set(Op::Privileged); // WRMSR, RDMSR
         case 0x20: case 0x21: case 0x22: case 0x23: {

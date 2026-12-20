@@ -26,7 +26,9 @@ inline constexpr std::array feature_leaves{
         (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29), // XSAVE, OSXSAVE, AVX, F16C
         (1u << 4) | (1u << 8) | (1u << 15) | // TSC, CMPXCHG8B, CMOV
         (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26)}}, // MMX, FXSR, SSE, SSE2
-    FeatureLeaf{7, {0, (1u << 3) | (1u << 5) | (1u << 8) | (1u << 19), 1u << 22, 0}, 0}, // BMI1, AVX2, BMI2, ADX, RDPID
+    // CPUID advertises UMIP support. This guest keeps CR4.UMIP enabled.
+    FeatureLeaf{7, {0, (1u << 3) | (1u << 5) | (1u << 8) | (1u << 19), // BMI1, AVX2, BMI2, ADX
+        (1u << 2) | (1u << 22), 0}, 0}, // UMIP, RDPID
     FeatureLeaf{0xd, {7, 832, 832, 0}, 0}, // XCR0 bits, enabled size, maximal size
     FeatureLeaf{0xd, {256, 576, 0, 0}, 2}, // YMM high halves in standard layout
     FeatureLeaf{0x80000000, {0x80000001, 0, 0, 0}},

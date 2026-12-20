@@ -1,3 +1,4 @@
+#include "win64/x64/descriptors.hpp"
 #include "win64/x64/features.hpp"
 #include "win64/x64/simd.hpp"
 #include "win64/x64/x87.hpp"
@@ -536,6 +537,20 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
         const auto n = cpu.gpr[Rcx] & mask(bits);
         if (d.op == Op::Jcxz ? !n : n && (d.cc == 2 || bool(cpu.rflags & zf) == (d.cc == 1)))
             next = read(d.dst);
+        break;
+    }
+    case Op::Lar: case Op::Lsl: case Op::Verr: case Op::Verw: {
+        const auto selector = read(d.src);
+        cpu.rflags &= ~zf;
+        for (const auto& entry : flat_descriptors) {
+            // All DPLs here permit any RPL. Keep the table indicator.
+            if ((selector >> 2) != (entry.selector >> 2)) continue;
+            if (d.op == Op::Verw && entry.code) break;
+            if (d.op == Op::Lar) write(entry.access_rights());
+            if (d.op == Op::Lsl) write(UINT32_MAX);
+            cpu.rflags |= zf;
+            break;
+        }
         break;
     }
     case Op::Cpuid: cpuid(cpu); break;
