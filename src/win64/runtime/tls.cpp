@@ -130,8 +130,8 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
     t.stop = &stopping_;
     setup_thread(t,id);
     const auto teb = owner->teb = t.cpu.gs_base;
-    owner->allocation = memory_.read<Va>(teb+0x10)-page_size;
-    owner->size = memory_.read<Va>(teb+8)-owner->allocation;
+    owner->allocation = t.stack.bottom;
+    owner->size = t.stack.top-t.stack.bottom;
     unsigned result;
     try {
         {

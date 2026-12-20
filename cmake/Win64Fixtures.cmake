@@ -204,6 +204,12 @@ win64_integration(m3_seh seh)
 win64_fixture(seh_callback LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}"
     FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
 win64_integration(m3_seh_callback seh_callback)
+win64_import_library(stack_kernel)
+win64_import_library(stack_crt)
+win64_fixture(stack_guard LIBS "${kernel_lib}" "${crt_lib}"
+    "${guest_dir}/stack_kernel.lib" "${guest_dir}/stack_crt.lib" HEADERS "${api_header}"
+    FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
+win64_integration(m3_stack_guard stack_guard)
 set(abi_tests "${PROJECT_SOURCE_DIR}/tests/win64/abi")
 win64_import_library(cxx_vcr "${abi_tests}")
 win64_fixture(cxx_eh SOURCE "${abi_tests}/cxx_eh.cpp"

@@ -36,6 +36,13 @@ struct GuestThread {
     Memory& memory;
     Engine engine;
     Cpu cpu;
+    // The guest stack is a separate address range even inside reentrant
+    // callbacks. Do not derive trusted VM bounds from a guest-writable TEB.
+    struct Stack {
+        Va bottom{},top{},guard{};
+        unsigned guarantee{};
+        bool exhausted{};
+    } stack;
     Va instruction_limit;
     std::function<void(GuestThread&)> service;
     std::function<bool(GuestThread&, unsigned, Va, std::span<const Va>)> exception;

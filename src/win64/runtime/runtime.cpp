@@ -95,8 +95,11 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     const Va stack = allocation + page_size;
     const Va size = 4 << 20;
     const Va teb = allocation + 0xff00000;
-    memory_.map(allocation,page_size,Read|Write|Guard);
-    memory_.map(stack,size,Read|Write);
+    // The stack is committed eagerly. Leave at least two x64 pages below
+    // the one-shot guard so a guest filter can run after real exhaustion.
+    t.stack={allocation,stack+size,allocation+2*page_size};
+    memory_.map(allocation,size+page_size,Read|Write);
+    memory_.protect(t.stack.guard,page_size,Read|Write|Guard);
     memory_.map(teb,0x20000,Read|Write);
     t.cpu.gs_base = teb;
     // Keep virtual CPU identity stable across host scheduling and callbacks.
@@ -105,7 +108,8 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     t.cpu.gpr[Rsp] = stack+size;
     t.cpu.rflags = 0x202;
     memory_.write(teb+8,stack+size);
-    memory_.write(teb+0x10,stack);
+    memory_.write(teb+0x10,t.stack.guard+page_size);
+    memory_.write(teb+0x1478,allocation);
     memory_.write(teb+0x30,teb);
     memory_.write<Va>(teb+0x40,ProcessApi::current_id());
     memory_.write<Va>(teb+0x48,id);
@@ -117,6 +121,14 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
         tebs_.push_back(teb);
     }
     t.exception = [this](GuestThread& thread, unsigned code, Va address, std::span<const Va> info) {
+        if (code==0x80000001 && info.size()==2 && !thread.stack.exhausted &&
+            info[1]-thread.stack.guard<page_size) {
+            // Memory consumed this stack's guard. An unrelated PAGE_GUARD
+            // allocation keeps STATUS_GUARD_PAGE_VIOLATION.
+            thread.stack.exhausted=true;
+            memory_.write(thread.cpu.gs_base+16,thread.stack.bottom);
+            code=0xc00000fd; // STATUS_STACK_OVERFLOW
+        }
         return raise(thread,SehException{code,0,address,{info.begin(),info.end()}});
     };
     t.service = [this](GuestThread& thread) { dispatch(thread); };
@@ -205,6 +217,7 @@ bool Runtime::supports(std::string_view name) {
     constexpr std::string_view known[]{
         "ExitProcess","GetLastError","SetLastError","GetCurrentProcess","GetCurrentThread",
         "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx",
+        "GetCurrentThreadStackLimits","SetThreadStackGuarantee","IsThreadAFiber",
         "GetCurrentThreadId","GetCurrentProcessId","ReadFile","WriteFile",
         "GetCommandLineA","GetCommandLineW","GetModuleHandleA",
         "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
@@ -253,6 +266,48 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
         return 0;
     }
     if (name == "GetCurrentThreadId") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
+    if (name=="IsThreadAFiber") return 0; // Every guest context is presently a thread.
+    if (name=="GetCurrentThreadStackLimits") {
+        memory_.write(c.arg(0),t.stack.bottom);
+        memory_.write(c.arg(1),t.stack.top);
+        return 0;
+    }
+    if (name=="SetThreadStackGuarantee" || name=="_resetstkoflw") {
+        auto& stack=t.stack;
+        const bool reset=name=="_resetstkoflw";
+        const auto output=reset ? 0 : c.arg(0);
+        const auto prior=stack.guarantee;
+        Va requested=prior;
+        if (!reset) {
+            if (!output) { c.error(87); return 0; }
+            requested=memory_.read<unsigned>(output);
+            memory_.check_write(output,sizeof(unsigned));
+            if (requested<=prior) {
+                memory_.write(output,prior);
+                return 1;
+            }
+        }
+        const Va reserve=std::max<Va>(2*page_size,(requested+page_size-1)&~(page_size-1));
+        const auto guard=stack.bottom+reserve;
+        // Leave the active stack, its return address and home slots intact.
+        // An impossible request must not weaken the existing protection.
+        if (guard+page_size>t.cpu.gpr[Rsp] || guard+page_size>=stack.top ||
+            (!reset && stack.exhausted)) {
+            if (!reset) c.error(87);
+            return 0;
+        }
+        memory_.protect(guard,page_size,Read|Write|Guard);
+        if (!stack.exhausted && stack.guard!=guard) memory_.protect(stack.guard,page_size,Read|Write);
+        stack.guard=guard;
+        stack.exhausted=false;
+        memory_.write(t.cpu.gs_base+16,guard+page_size);
+        if (!reset) {
+            stack.guarantee=static_cast<unsigned>(reserve);
+            memory_.write(t.cpu.gs_base+0x1748,stack.guarantee);
+            memory_.write(output,prior);
+        }
+        return 1;
+    }
     if (name == "GetCommandLineW") return command_w_;
     if (name == "GetCommandLineA") return command_a_;
     return once_.dispatch(name,c,t.cpu.gs_base);
