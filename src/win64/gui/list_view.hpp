@@ -152,10 +152,104 @@ struct View : Items {
         return header->set_width(i,value);
     }
 
+    struct Label {
+        Va hwnd;
+        int index;
+        Va generation;
+        Ref row;
+        Text original;
+        bool ending{};
+    };
+    std::shared_ptr<Label> label;
+
+    int editing(const Label& active) const {
+        if (owner && revision!=active.generation) return -1;
+        return locate(active.index,active.row);
+    }
+
+    struct Press { int item; Word message; Va generation; };
+    std::optional<Press> pressed;
+
+    void action(Host& h,int code,int i,int sub,int x,int y) {
+        struct Activation { Change item; Word keys,pad; };
+        static_assert(sizeof(Activation)==72);
+        Activation n{};
+        n.item.hdr={h.hwnd,h.id,code,0};
+        n.item.index=i;
+        n.item.sub=sub;
+        n.item.x=x;
+        n.item.y=y;
+        n.item.data=valid(i) ? data(i) : 0;
+        n.keys=h.modifiers;
+        auto p=h.scratch(sizeof(n));
+        h.call.memory.write(p,n);
+        h.notify(p);
+    }
+
+    void mouse(Host& h,Word id,Va buttons,Va point) {
+        const int x=std::int16_t(point), y=std::int16_t(point>>16);
+        int sub{};
+        Word flags{};
+        int i=hit(h,x,y,sub,flags);
+        if (sub && !(extended&0x20)) i=-1; // LVS_EX_FULLROWSELECT
+        h.modifiers|=(buttons&4) | ((buttons&8)>>2); // MK_SHIFT, MK_CONTROL
+        const auto generation=revision;
+        const bool right=id>=0x204;
+        if (id==0x201 || id==0x204) { // button down
+            pressed=Press{i,id,generation};
+            if (i<0) {
+                if (!(h.modifiers&6)) states(h,-1,0,2);
+                return;
+            }
+            if (right && (state(i)&2)) change_state(h,i,1,1);
+            else navigate(h,i,true);
+            if (!right && flags==8 && !owner && !h.destroying && generation==revision)
+                change_state(h,i,(state(i)&0xf000)==0x2000 ? 0x1000 : 0x2000,0xf000);
+            return;
+        }
+        const bool twice=id==0x203 || id==0x206;
+        auto down=std::exchange(pressed,{});
+        if (!twice && (!down || down->message+1!=id || down->generation!=generation ||
+                       down->item!=i)) return;
+        action(h,right ? (twice ? -6 : -5) : (twice ? -3 : -2),i,sub,x,y);
+        if (right || h.destroying || generation!=revision || !valid(i) || flags==8) return;
+        if (twice==!(extended&0x40)) // LVS_EX_ONECLICKACTIVATE
+            action(h,-114,i,sub,x,y);
+    }
+
+    void navigate(Host& h,int target,bool click) {
+        const auto generation=revision;
+        bool control=h.modifiers&2;
+        bool range=(h.modifiers&4) && !(style&4);
+        if (range && !valid(mark)) mark=std::max(next(-1,1),0);
+        if (click && control && !range && !(style&4)) {
+            mark=target;
+            if (change_state(h,target,(state(target)^2)|1,3) && generation==revision)
+                ensure(h,target);
+            return;
+        }
+        if (owner && range) {
+            int first=std::min(mark,target), end=std::max(mark,target)+1;
+            if (!control && (!select_range(h,0,first,false) ||
+                             !select_range(h,end,count(),false))) return;
+            if (!select_range(h,first,end,true)) return;
+        } else {
+            bool only_target=!range && (state(target)&2) && selected_count()==1;
+            if (!control && !only_target && !states(h,-1,0,2)) return;
+            if (h.destroying || generation!=revision) return;
+            if (range) {
+                for (int j=std::min(mark,target), last=std::max(mark,target); j<=last; ++j) {
+                    if (!change_state(h,j,2,2) || generation!=revision) return;
+                }
+            } else if (!control) mark=target;
+        }
+        if (!change_state(h,target,3,control ? 1 : 3) || generation!=revision) return;
+        ensure(h,target);
+    }
+
     void key_down(Host& h,Word key) {
         struct Key { Notification hdr; std::uint16_t code,pad; Word flags; };
-        struct Activation { Change item; Word keys,pad; };
-        static_assert(sizeof(Key)==32 && sizeof(Activation)==72);
+        static_assert(sizeof(Key)==32);
         auto generation=revision;
         auto p=h.scratch(sizeof(Key));
         h.call.memory.write(p,Key{{h.hwnd,h.id,-155,0},std::uint16_t(key),0,0}); // LVN_KEYDOWN
@@ -166,14 +260,7 @@ struct View : Items {
             notify(h,-4,-1,0); // NM_RETURN
             if (h.destroying || generation!=revision || !valid(focused) ||
                 next(-1,1)!=focused) return;
-            Activation activate{};
-            activate.item.hdr={h.hwnd,h.id,-114,0}; // LVN_ITEMACTIVATE
-            activate.item.index=focused;
-            activate.item.data=data(focused);
-            activate.keys=h.modifiers;
-            p=h.scratch(sizeof(activate));
-            h.call.memory.write(p,activate);
-            h.notify(p);
+            action(h,-114,focused,0,0,0); // LVN_ITEMACTIVATE
             return;
         }
         if (key==32 && valid(focused)) {
@@ -194,25 +281,7 @@ struct View : Items {
         default: return;
         }
         target=std::clamp(target,0,count()-1);
-        bool control=h.modifiers&2;
-        bool range=(h.modifiers&4) && !(style&4);
-        if (range && !valid(mark)) mark=std::max(focused,0);
-        if (owner && range) {
-            int first=std::min(mark,target), end=std::max(mark,target)+1;
-            if (!control && (!select_range(h,0,first,false) ||
-                             !select_range(h,end,count(),false))) return;
-            if (!select_range(h,first,end,true)) return;
-        } else {
-            if (!control && !states(h,-1,0,2)) return;
-            if (h.destroying || generation!=revision) return;
-            if (range) {
-                for (int j=std::min(mark,target), last=std::max(mark,target); j<=last; ++j) {
-                    if (!change_state(h,j,2,2) || generation!=revision) return;
-                }
-            } else if (!control) mark=target;
-        }
-        if (!change_state(h,target,3,control ? 1 : 3) || generation!=revision) return;
-        ensure(h,target);
+        navigate(h,target,false);
     }
 
     std::optional<Va> message(Host& h, Word id, Va first, Va second) {
@@ -222,6 +291,8 @@ struct View : Items {
         if (id==0x2005) return std::exchange(unicode,first!=0);
         if (id==0x2006) return unicode;
         if (id==0x100) { key_down(h,Word(first)); return 0; }
+        if (id>=0x201 && id<=0x206) { mouse(h,id,first,second); return 0; }
+        if (id==0x1f || id==0x215) { pressed.reset(); return 0; }
         if (id==0x87) return 0x81; // DLGC_WANTARROWS | DLGC_WANTCHARS
         if (id<0x1000 || id>=0x1100) return {};
         auto op=id-0x1000;

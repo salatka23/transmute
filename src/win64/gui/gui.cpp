@@ -1637,6 +1637,96 @@ struct Gui::Impl {
         return result;
     }
 
+    using Label = lists::View::Label;
+
+    Va label_notice(Call& c,const Hwnd& win,const Label& label,int index,
+                    int code,const std::u16string* text) {
+        auto parent=window(win->parent);
+        if (!parent || parent->destroying || win->destroying) return 0;
+        bool wide=win->list->unicode;
+        const auto capacity=text ? (wide ? text->size() : utf8(*text).size())+1 : 0;
+        Scratch temp(c.memory,sizeof(lists::Display)+capacity*(wide ? 2 : 1));
+        lists::Display n{{win->hwnd,win->menu,code,0},{}};
+        n.item.index=index;
+        n.item.mask=1|4;
+        n.item.data=label.row ? label.row->data : 0;
+        if (text) {
+            n.item.text=temp.address+sizeof(n);
+            n.item.capacity=int(capacity);
+            lists::copy_text(c,n.item.text,int(capacity),*text,wide);
+        }
+        c.memory.write(temp.address,n);
+        return send(c,parent,0x4e,win->menu,temp.address);
+    }
+
+    void close_label(Call& c,const Hwnd& win,const std::shared_ptr<Label>& active) {
+        auto& view=*win->list;
+        if (view.label==active) view.label.reset();
+        auto editor=window(active->hwnd);
+        if (editor && focus==active->hwnd && !win->destroying) set_focus(c,win->hwnd);
+        if (editor && !editor->destroying) remove(c,editor);
+        if (!win->destroying) win->invalidate(win->area,false);
+    }
+
+    void finish_label(Call& c,const Hwnd& win,bool cancel) {
+        auto& view=*win->list;
+        auto active=view.label;
+        if (!active || active->ending) return;
+        active->ending=true;
+        auto editor=window(active->hwnd);
+        int i=view.editing(*active);
+        // Keep a copy across WM_NOTIFY. A parent can recursively end the edit,
+        // delete or reorder the item, or even destroy the entire control.
+        auto text=editor && editor->edit ? editor->edit->state.text : active->original;
+        bool changed=!cancel && i>=0 && text!=active->original;
+        bool accept=label_notice(c,win,*active,i>=0 ? i : active->index,
+                                 view.unicode ? -176 : -106,changed ? &text : nullptr);
+        if (changed && accept && !win->destroying && view.label==active &&
+            (i=view.editing(*active))>=0) {
+            if (view.owner || active->row->cells[0].callback)
+                label_notice(c,win,*active,i,view.unicode ? -178 : -151,&text); // LVN_SETDISPINFO
+            else active->row->cells[0].text=std::move(text);
+        }
+        close_label(c,win,active);
+    }
+
+    Va start_label(Call& c,const Hwnd& win,lists::Host& host,int index) {
+        auto& view=*win->list;
+        if (index==-1) { finish_label(c,win,true); return 0; }
+        if (view.label || !(win->style&0x200) || !view.valid(index) ||
+            focus!=win->hwnd || win->destroying) return 0;
+        lists::View::Cell cell;
+        auto generation=view.revision;
+        if (!view.cell(host,index,0,1,cell,32768) || view.revision!=generation ||
+            view.label || win->destroying || !view.ensure(host,index)) return 0;
+        auto r=view.part(host,index,0,2);
+        auto width=std::clamp(r.right-r.left,1,std::max(1,win->area.right));
+        auto editor=window(create_window(c,CreateInfo{0,win->instance,0,win->hwnd,
+            r.bottom-r.top,width,r.top,r.left,child_style|0x80,0,0,0x81,0}));
+        if (!editor) return 0;
+        if (!editor->edit || win->destroying || view.revision!=generation || view.label) {
+            remove(c,editor);
+            return 0;
+        }
+        editor->control_font=win->control_font;
+        editor->edit->reset(cell.text);
+        editor->edit->select(0,-1);
+        auto active=std::make_shared<Label>(Label{editor->hwnd,index,generation,
+            view.owner ? nullptr : view.rows[index],std::move(cell.text)});
+        // LVM_GETEDITCONTROL is valid inside LVN_BEGINLABELEDIT, but the
+        // editor does not become visible or receive focus until approval.
+        view.label=active;
+        auto veto=label_notice(c,win,*active,index,view.unicode ? -175 : -105,&active->original);
+        if (veto || win->destroying || editor->destroying || view.label!=active ||
+            view.editing(*active)<0) {
+            close_label(c,win,active);
+            return 0;
+        }
+        show(c,editor,true);
+        if (!editor->destroying && view.label==active) set_focus(c,editor->hwnd);
+        return view.label==active && !editor->destroying ? editor->hwnd : 0;
+    }
+
     std::optional<Va> list_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         auto style = fonts.contains(win->control_font) ? gdi::style(fonts.at(win->control_font)) :
                      offscreen::Style{};
@@ -1670,8 +1760,24 @@ struct Gui::Impl {
                 if (keyboard.keys[17]&128) host.modifiers|=2;
                 if (keyboard.keys[16]&128) host.modifiers|=4;
             }
+            if (id>=0x201 && id<=0x206) {
+                if (!enabled(win)) return 0;
+                if (keyboard.keys[18]&128) host.modifiers|=1;
+                if (id==0x201 || id==0x204 || id==0x203 || id==0x206) {
+                    set_focus(c,win->hwnd);
+                    if (win->destroying) return 0;
+                    if (id==0x201 || id==0x204) set_capture(c,win->hwnd);
+                    if (win->destroying) return 0;
+                }
+            }
+            if (id==0x1018) return view.label ? view.label->hwnd : 0; // LVM_GETEDITCONTROL
+            if (id==0x1017 || id==0x1076) return start_label(c,win,host,int(first));
+            if (id==0x10b3 || id==0x1f) finish_label(c,win,true);
+            if (id==0x10b3) return 0; // LVM_CANCELEDITLABEL
             if (id == paint) view.draw(host);
             else result = view.message(host,id,first,second);
+            if (view.label && view.editing(*view.label)<0) finish_label(c,win,true);
+            if ((id==0x202 || id==0x205 || id==0x1f) && capture==win->hwnd) set_capture(c,0);
             if (view.dirty) {
                 view.top = std::min(view.top, std::max(0,view.count()-1));
                 win->invalidate(win->area,false);
@@ -1859,6 +1965,20 @@ struct Gui::Impl {
 
     Va edit_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         auto& edit = *win->edit;
+        auto parent=window(win->parent);
+        if (parent && parent->list && parent->list->label && parent->list->label->hwnd==win->hwnd &&
+            !win->destroying && !parent->destroying) {
+            if (id==0x1f || ((id==0x100 || id==0x102) && (first==13 || first==27))) {
+                finish_label(c,parent,id==0x1f || first==27);
+                return 0;
+            }
+            if (id==kill_focus) {
+                notify(c,win,0x200);
+                if (parent->list->label && parent->list->label->hwnd==win->hwnd)
+                    finish_label(c,parent,false);
+                return 0;
+            }
+        }
         switch (id) {
         case nc_create: return 1;
         case close: remove(c, win); return 0;
@@ -2077,8 +2197,11 @@ struct Gui::Impl {
         send(c, win, nc_destroy);
         if (win->combo && win->combo->inner==win->hwnd) win->combo->inner=0;
         if (win->edit) {
-            if (auto parent=window(win->parent); parent && parent->combo && parent->combo->edit==win->hwnd)
+            auto parent=window(win->parent);
+            if (parent && parent->combo && parent->combo->edit==win->hwnd)
                 parent->combo->edit=0;
+            if (parent && parent->list && parent->list->label && parent->list->label->hwnd==win->hwnd)
+                parent->list->label.reset();
         }
         if (win->list) win->list->dispose(c,bitmaps);
         if (win->toolbar && win->toolbar->owned_list)

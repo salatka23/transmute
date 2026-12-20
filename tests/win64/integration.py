@@ -24,6 +24,7 @@ EXPECTED = {
     "events": b"GUI timers and scroll state OK\n",
     "classes": b"GUI registered class lifetimes OK\n",
     "listview": b"GUI list views and headers OK\n",
+    "listedit": b"GUI list mouse and editing OK\n",
     "combo": b"GUI combo boxes OK\n",
     "accelerators": b"GUI accelerator tables OK\n",
     "rebar": b"GUI rebars and toolbars OK\n",
@@ -95,7 +96,7 @@ def run(runner, image, scratch, signing_wrapper=None):
             if signing_wrapper:
                 cmd = ["sh", signing_wrapper, runner, scratch, *cmd[1:]]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "listview", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "geometry", "d2d", "dwrite", "ime", "regions", "menus", "dialogs", "bitmaps", "icons", "buttons", "classes", "listview", "listedit", "combo", "accelerators", "rebar", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))

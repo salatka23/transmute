@@ -404,6 +404,10 @@ win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")
 win64_integration(m5_listview listview)
+win64_fixture(listedit SOURCE "${gui_tests}/listedit.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/comctl32.lib"
+    HEADERS "${api_header}")
+win64_integration(m5_listedit listedit)
 win64_fixture(listkeys SOURCE "${gui_tests}/listkeys.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
 add_test(NAME win64_m5_listkeys COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/listkeys.py"
