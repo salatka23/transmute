@@ -89,6 +89,10 @@ private:
     struct Shell;
     std::shared_ptr<Shell> shell_;
     void bind_shell(const RegisterService& service);
+    struct Operations;
+    std::shared_ptr<Operations> operations_;
+    void bind_operations(const RegisterService& service);
+    Va operation_call(std::string_view name,Call& call);
     std::optional<std::u16string> item_path(Va item);
     unsigned create_item(Memory& memory,std::u16string path,Va out);
     void drop_item(Memory& memory,Va item);

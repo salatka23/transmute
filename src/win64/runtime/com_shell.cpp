@@ -394,6 +394,7 @@ void Com::bind_shell(const RegisterService& service) {
     for (unsigned i=0;i<shell_->slots.size();++i)
         shell_->slots[i]=service(std::string(prefix)+std::to_string(i));
     bind_dialogs(service);
+    bind_operations(service);
 }
 
 std::optional<std::u16string> Com::item_path(Va item) {
