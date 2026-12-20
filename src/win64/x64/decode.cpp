@@ -337,7 +337,8 @@ private:
             }
         }
         if (d_.simd_map == 2) {
-            if (op >= 0x0c && op <= 0x0f) return d_.rex_w;
+            if (op == 0x16 || op == 0x36) return d_.rex_w || !wide; // VPERMPS/D
+            if ((op >= 0x0c && op <= 0x0f) || op == 0x46) return d_.rex_w;
             return extra && ((op >= 0x1c && op <= 0x1e) ||
                 (op >= 0x20 && op <= 0x25) || (op >= 0x30 && op <= 0x35));
         }
@@ -720,10 +721,10 @@ private:
         } else if (map == 2 && packed) {
             if ((b <= 0x0b) || (!d_.vex && (b == 0x10 || b == 0x14 || b == 0x15)) ||
                 (d_.vex && (b == 0x0c || b == 0x0d)) ||
-                (d_.vex && !d_.rex_w && vl == 256 && (b == 0x16 || b == 0x36)) ||
+                (d_.vex && (b == 0x16 || b == 0x36)) ||
                 b == 0x17 || (b >= 0x1c && b <= 0x1e) || b == 0x28 || b == 0x29 ||
                 b == 0x2b || b == 0x37 || (b >= 0x38 && b <= 0x40) ||
-                (d_.vex && b >= 0x45 && b <= 0x47 && (b != 0x46 || !d_.rex_w))) {
+                (d_.vex && b >= 0x45 && b <= 0x47)) {
                 // Both vector operands have the selected vector length.
             } else if ((d_.vex && (b == 0x0e || b == 0x0f)) || b == 0x2a || b == 0x41) {
                 memory_only = b == 0x2a; // MOVNTDQA

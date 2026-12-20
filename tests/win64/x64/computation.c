@@ -77,6 +77,28 @@ static unsigned avx_state(void) {
     return 0;
 }
 
+static unsigned avx2(void) {
+    unsigned eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+    if (!(ebx & (1u << 5))) return 1;
+
+    static const int values[] = {2,3,5,7,11,13,17,19};
+    static const int indices[] = {-4,-3,3,0x40000000,1,-1,0,2};
+    static const int active[] = {-1,-1,-2,99,-1,0,-1,-1};
+    static const int counts[] = {1,2,3,4,0,31,32,1};
+    int out[8], mask[8];
+    __asm__ volatile("vmovdqu %3, %%ymm2; vmovdqu %4, %%ymm3; vpxor %%ymm1, %%ymm1, %%ymm1;"
+                     "vpgatherdd %%ymm3, (%2,%%ymm2,4), %%ymm1; vpsllvd %5, %%ymm1, %%ymm1;"
+                     "vpermd %%ymm1, %%ymm2, %%ymm1; vmovdqu %%ymm1, %0; vmovdqu %%ymm3, %1"
+                     : "=m"(out), "=m"(mask) : "r"(values+4), "m"(indices), "m"(active),
+                       "m"(counts), "m"(values) : "ymm1","ymm2","ymm3");
+    // Gather [2,3,19,0,13,0,11,17], shift to [4,12,152,0,13,0,0,34],
+    // then permute by the low three bits of each signed index.
+    static const int expected[] = {13,0,0,4,12,34,4,152};
+    for (int i = 0; i < 8; ++i) if (mask[i] || out[i] != expected[i]) return 1;
+    return 0;
+}
+
 unsigned entry(void) {
     // V8 and other AMD64 programs require the XMM baseline before
     // dispatching to any specialized math implementation.
@@ -89,6 +111,7 @@ unsigned entry(void) {
     if (sse41()) return 12;
     if (sse42()) return 13;
     if ((ecx & 0x1c000000u) != 0x1c000000u || avx_state()) return 14;
+    if (avx2()) return 15;
 
     // Run a four-element signed dot product in the physical MMX file.
     // EMMS must free all eight x87 slots for the following stack operation.

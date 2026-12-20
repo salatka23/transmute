@@ -445,7 +445,7 @@ void IntegerCode::cpuid() {
     for (U r = 10; r <= 13; ++r) mov(r,zr);
     for (const auto& leaf : feature_leaves) {
         imm(14,leaf.selector | (Va{leaf.subleaf} << 32));
-        rr(0x6b000000,zr,leaf.selector == 0xd ? 15 : 9,14); // Only leaf D has subleaves.
+        rr(0x6b000000,zr,indexed_feature_leaf(leaf.selector) ? 15 : 9,14);
         for (U i = 0; i < leaf.values.size(); ++i) {
             if (!leaf.values[i]) continue;
             imm(14,leaf.values[i]);

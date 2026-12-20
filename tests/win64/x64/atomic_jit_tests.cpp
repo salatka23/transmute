@@ -113,8 +113,16 @@ void cpuid(Pair& p) {
     p.compare(cpu);
     check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x1c982201 &&
           cpu.gpr[Rdx] == 0x07808110 && cpu.rflags == 0x8d7,
-          "CPUID leaf 1 must expose AVX, XSAVE and OSXSAVE without AVX2 or FMA");
-    cpu.gpr[Rax] = 7;
+          "CPUID leaf 1 must expose AVX, XSAVE and OSXSAVE without FMA");
+    for (unsigned subleaf : {0,1,2,3}) {
+        cpu.gpr[Rax] = 7;
+        cpu.gpr[Rcx] = 0xff00'0000'0000'0000 | subleaf;
+        p.compare(cpu);
+        check(!cpu.gpr[Rax] && cpu.gpr[Rbx] == (subleaf == 0 ? 1u << 5 : 0) &&
+              !cpu.gpr[Rcx] && !cpu.gpr[Rdx] && cpu.rflags == 0x8d7,
+              "CPUID AVX2 feature or structured subleaf selection");
+    }
+    cpu.gpr[Rax] = 8;
     p.compare(cpu);
     check(!(cpu.gpr[Rax] | cpu.gpr[Rbx] | cpu.gpr[Rcx] | cpu.gpr[Rdx]),
           "unknown feature leaf must be empty");

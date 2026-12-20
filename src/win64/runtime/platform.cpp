@@ -292,6 +292,9 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
         case 37: return (ecx >> 19) & 1; // SSE4.1
         case 38: return (ecx >> 20) & 1; // SSE4.2
         case 39: return ((ecx >> 26) & 7) == 7; // XSAVE + OSXSAVE + AVX
+        case 40: // AVX2
+            static_assert(feature_leaves[2].selector == 7 && feature_leaves[2].subleaf == 0);
+            return ((ecx >> 26) & 7) == 7 && (feature_leaves[2].values[1] & (1u << 5));
         default: return 0;
         }
     }

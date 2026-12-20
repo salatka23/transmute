@@ -6,14 +6,18 @@
 namespace transmute::win64 {
 
 // Synthetic, host-independent user-mode profile. The baseline has MMX,
-// SSE through SSE4.2, AVX and standard XSAVE state components 0..2.
-// AVX2, FMA, MONITOR and dedicated accelerators remain unadvertised.
-// Each row gives EAX, EBX, ECX, EDX. Leaf 0xD also checks ECX on input.
+// SSE through SSE4.2, AVX/AVX2 and standard XSAVE state components 0..2.
+// FMA, MONITOR and dedicated accelerators remain unadvertised.
+// Each row gives EAX, EBX, ECX, EDX. Indexed leaves also check ECX on input.
 struct FeatureLeaf {
     std::uint32_t selector;
     std::array<std::uint32_t,4> values;
     std::uint32_t subleaf{};
 };
+constexpr bool indexed_feature_leaf(std::uint32_t leaf) {
+    return leaf == 7 || leaf == 0xd;
+}
+
 inline constexpr std::array feature_leaves{
     FeatureLeaf{0, {0xd, 0x756e6547, 0x6c65746e, 0x49656e69}},
     FeatureLeaf{1, {0x600, 0,
@@ -22,6 +26,7 @@ inline constexpr std::array feature_leaves{
         (1u << 26) | (1u << 27) | (1u << 28), // XSAVE, OSXSAVE, AVX
         (1u << 4) | (1u << 8) | (1u << 15) | // TSC, CMPXCHG8B, CMOV
         (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26)}}, // MMX, FXSR, SSE, SSE2
+    FeatureLeaf{7, {0, 1u << 5, 0, 0}, 0}, // AVX2
     FeatureLeaf{0xd, {7, 832, 832, 0}, 0}, // XCR0 bits, enabled size, maximal size
     FeatureLeaf{0xd, {256, 576, 0, 0}, 2}, // YMM high halves in standard layout
     FeatureLeaf{0x80000000, {0x80000001, 0, 0, 0}},

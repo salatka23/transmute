@@ -744,6 +744,44 @@ void differential(Pair& pair) {
         std::chrono::duration<double,std::milli>(elapsed).count());
 }
 
+void variable_shifts(Pair& pair) {
+    // AVX2 variable shifts consume the entire count element. In particular
+    // 256 and 2^32 must not become zero through an A64 low-byte shift count.
+    auto verify = [&](std::uint8_t op, const auto& input, const auto& counts, const auto& result) {
+        static_assert(sizeof(input) == 32 && sizeof(counts) == 32 && sizeof(result) == 32);
+        for (bool ymm : {false,true}) {
+            const auto prefix = 0x71 | (sizeof(input[0]) == 8 ? 0x80 : 0) | (ymm ? 4 : 0);
+            const Bytes bytes{0xc4,0xe2,std::uint8_t(prefix),op,0xd2}; // destination aliases counts
+            Cpu cpu;
+            cpu.rflags = 0x8d7;
+            std::memcpy(cpu.xmm[1],input,16);
+            std::memcpy(cpu.ymm_hi[1],reinterpret_cast<const std::uint8_t*>(input)+16,16);
+            std::memcpy(cpu.xmm[2],counts,16);
+            std::memcpy(cpu.ymm_hi[2],reinterpret_cast<const std::uint8_t*>(counts)+16,16);
+            std::uint8_t high[16]{};
+            if (ymm) std::memcpy(high,reinterpret_cast<const std::uint8_t*>(result)+16,16);
+            pair.install(bytes);
+            pair.compare(cpu,bytes);
+            check(!std::memcmp(cpu.xmm[2],result,16) && !std::memcmp(cpu.ymm_hi[2],high,16) &&
+                  cpu.rflags == 0x8d7,"AVX2 shift count saturation, alias or lane width");
+        }
+    };
+    constexpr unsigned neg = 0x80000003, pos = 0x7ffffffd;
+    const unsigned input[]{neg,neg,neg,neg,pos,pos,neg,neg};
+    const unsigned counts[]{0,1,31,32,33,127,256,UINT32_MAX};
+    const unsigned right[]{neg,0x40000001,1,0,0,0,0,0};
+    const unsigned left[]{neg,6,0x80000000,0,0,0,0,0};
+    const unsigned signed_right[]{neg,0xc0000001,UINT32_MAX,UINT32_MAX,0,0,UINT32_MAX,UINT32_MAX};
+    verify(0x45,input,counts,right);
+    verify(0x46,input,counts,signed_right);
+    verify(0x47,input,counts,left);
+    constexpr Va n = 0x8000000000000003ull;
+    const Va qwords[]{n,n,n,n}, qcounts[]{1,63,64,Va{1} << 32};
+    const Va qright[]{0x4000000000000001ull,1,0,0}, qleft[]{6,Va{1} << 63,0,0};
+    verify(0x45,qwords,qcounts,qright);
+    verify(0x47,qwords,qcounts,qleft);
+}
+
 void vex_validation(Pair& pair) {
     // Intel SDM Vol. 2 VEX instructions. Unused vvvv fields must be
     // encoded as 1111b. Register VMOVSS/SD instead merge from that input.
@@ -799,6 +837,11 @@ void vex_validation(Pair& pair) {
         {0xc4,0xe2,0xfd,0x0c,0xc1},     // VPERMILPS W=1
         {0xc4,0xe2,0xfd,0x0d,0xc1},     // VPERMILPD W=1
         {0xc4,0xe2,0xfd,0x0e,0xc1},     // VTESTPS W=1
+        {0xc4,0xe2,0x71,0x16,0x01},     // VPERMPS L=0
+        {0xc4,0xe2,0xf5,0x16,0x01},     // VPERMPS W=1
+        {0xc4,0xe2,0x71,0x36,0x01},     // VPERMD L=0
+        {0xc4,0xe2,0xf5,0x36,0x01},     // VPERMD W=1
+        {0xc4,0xe2,0xf5,0x46,0x01},     // VPSRAVD W=1
         {0xc4,0xe2,0x7d,0x2c,0xc1},     // VMASKMOVPS requires memory
         {0xc4,0xe2,0xfd,0x2f,0x01},     // VMASKMOVPD W=1
         {0xc4,0xe2,0x75,0x18,0x01},     // VBROADCASTSS reserved vvvv
@@ -1026,6 +1069,7 @@ int main() try {
     ssse3(pair);
     blends(pair);
     permutes(pair);
+    variable_shifts(pair);
     vex_validation(pair);
     masked_memory(pair);
     differential(pair);
