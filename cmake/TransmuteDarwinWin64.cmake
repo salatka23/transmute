@@ -29,13 +29,21 @@ add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.
 target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
+enable_language(OBJCXX)
+add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/offscreen.mm)
+set_target_properties(win64_gui PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE
+    "-framework AppKit" "-framework CoreGraphics" "-framework CoreText")
+
 add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
+    src/win64/runtime/version.cpp
     src/win64/runtime/text.cpp src/win64/runtime/automation.cpp
     src/win64/runtime/platform.cpp src/win64/host/darwin/metrics.cpp
     src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp
     src/win64/runtime/crt.cpp src/win64/runtime/exceptions.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp)
-target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_vm win64_files win64_seh)
+target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_vm win64_files win64_seh win64_gui)
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(transmute-win64 src/win64/main.cpp)
 target_link_libraries(transmute-win64 PRIVATE win64_runtime)

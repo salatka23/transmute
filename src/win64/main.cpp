@@ -23,6 +23,7 @@ Va number(std::string_view text) {
 void stats(const Runtime& runtime, std::uint32_t code) {
     const auto& thread = runtime.main_thread();
     const auto& process = runtime.statistics();
+    const auto gui = runtime.gui_statistics();
     const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
     std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << code
@@ -35,6 +36,8 @@ void stats(const Runtime& runtime, std::uint32_t code) {
               << ",\"dll_attaches\":" << process.dll_attaches << ",\"dll_detaches\":" << process.dll_detaches
               << ",\"relocations\":" << process.relocations << ",\"tls_callbacks\":" << process.tls_callbacks
               << ",\"exceptions\":" << process.exceptions
+              << ",\"windows\":" << gui.windows << ",\"paints\":" << gui.paints
+              << ",\"messages\":" << gui.messages << ",\"appkit_events\":" << gui.appkit_events
               << ",\"cpu\":{\"rip\":" << cpu.rip << ",\"rflags\":" << cpu.rflags
               << ",\"gs_base\":" << cpu.gs_base << ",\"gpr\":[";
     for (unsigned i = 0; i < 16; ++i) std::cerr << (i ? "," : "") << cpu.gpr[i];

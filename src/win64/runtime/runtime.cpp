@@ -132,7 +132,7 @@ bool Runtime::supports(std::string_view name) {
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
+        VersionApi::supports(name) || Gui::supports(name) || Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
@@ -242,6 +242,8 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = exception_api(name,call,t);
     if (!result) result = crt_api(name,call,t);
     if (!result) result = tls_api(name,call,t);
+    if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);
+    if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
     if (!result && Automation::supports(name)) result = automation_.dispatch(name,call);
     if (!result && Text::supports(name)) result = Text::dispatch(name,call);
     if (!result && Platform::supports(name)) result = platform_.dispatch(name,call);

@@ -1,5 +1,6 @@
 """Run owned PE programs with isolated prefixes and compare observable state."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +8,8 @@ import tempfile
 
 
 EXPECTED = {
+    "window": b"GUI callbacks, paint and pixels OK\n",
+    "edit": b"GUI Unicode edit, save and reopen OK\n",
     "threads_tls": b"worker=566 TLS=100 slots FLS=2 TEB isolated\n",
     "jit_smc": (Path(__file__).parents[1] / "fx/corpus/expected/jit_smc.txt").read_bytes(),
     "seh": b"SEH filter/finally/handler=123 VEH=1 AV=write guard=once\n",
@@ -21,11 +24,22 @@ def run(runner, image, scratch):
     for engine in ("interp", "jit"):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
-            result = subprocess.run(cmd, capture_output=True, timeout=25)
+            env = os.environ.copy()
+            if image.stem in ("window", "edit"):
+                home = Path(root) / ".home"
+                home.mkdir()
+                env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
+            result = subprocess.run(cmd, env=env, capture_output=True, timeout=25)
             assert result.returncode == 0, (cmd, result)
             assert result.stdout == expected, (cmd, result)
             s = json.loads(result.stderr)
             assert s["exit_code"] == 0 and s["services"] > 0, s
+            if image.stem in ("window", "edit"):
+                assert s["windows"] == (1 if image.stem == "window" else 3), s
+                assert s["callbacks"] >= 14 and s["messages"] >= 14, s
+                assert s["appkit_events"] >= 3 and s["paints"] >= 2, s
+                if image.stem == "edit":
+                    assert (Path(root) / "editor-π.txt").read_bytes() == "Hi Ω🚀\r\nFX".encode("utf-16le")
             if image.stem == "threads_tls":
                 assert s["workers"] == 1 and s["tls_callbacks"] == 4, s
             if image.stem == "file_io":

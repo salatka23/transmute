@@ -1,11 +1,13 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/gui.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/runtime/registry.hpp"
+#include "win64/runtime/version.hpp"
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/automation.hpp"
@@ -41,6 +43,7 @@ public:
     std::uint32_t run();
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
+    GuiStats gui_statistics() const { return gui_.statistics(); }
     const ProcessStats& statistics() const { return stats_; }
 
 private:
@@ -62,9 +65,11 @@ private:
     Files files_;
     FileApi file_api_{files_};
     Registry registry_{files_};
+    VersionApi version_{files_};
     ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit};
     Automation automation_{vm_};
     Platform platform_;
+    Gui gui_;
     GuestThread main_;
     ProcessStats stats_;
     std::recursive_mutex modules_mutex_, init_mutex_;

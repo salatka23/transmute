@@ -152,6 +152,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     vm_.register_image(base,mod.image->size());
     if (main) {
         image_base_ = base;
+        version_.set_image(image_name_,memory_,base,mod.image->resource_directory());
         memory_.write(peb+0x10,base);
     }
     auto& current = modules_.emplace(base,std::move(mod)).first->second;

@@ -153,3 +153,30 @@ add_test(NAME win64_m4_registry COMMAND "${Python3_EXECUTABLE}"
     "${runtime_tests}/registry.py" "$<TARGET_FILE:transmute-win64>"
     "${guest_dir}/registry.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_registry PROPERTIES TIMEOUT 60)
+
+set(gui_tests "${PROJECT_SOURCE_DIR}/tests/win64/gui")
+foreach(library user32 gdi32)
+    win64_import_library(${library} "${gui_tests}")
+endforeach()
+foreach(program window edit)
+    win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
+        LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+    win64_integration(m5_${program} ${program})
+endforeach()
+
+function(win64_resource_fixture name)
+    set(script "${runtime_tests}/${name}.py")
+    set(resource "${guest_dir}/${name}.res")
+    add_custom_command(OUTPUT "${resource}"
+        COMMAND "${Python3_EXECUTABLE}" "${script}" --make-resource "${resource}"
+        DEPENDS "${script}" VERBATIM)
+    win64_import_library(${name} "${runtime_tests}")
+    win64_fixture(${name} SOURCE "${runtime_tests}/${name}.c"
+        LIBS "${kernel_lib}" "${guest_dir}/${name}.lib" "${resource}" ${ARGN}
+        HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+    add_test(NAME win64_${name} COMMAND "${Python3_EXECUTABLE}" "${script}"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}/${name}.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+        "${WIN64_llvm_readobj}")
+    set_tests_properties(win64_${name} PROPERTIES TIMEOUT 45)
+endfunction()
+win64_resource_fixture(version)

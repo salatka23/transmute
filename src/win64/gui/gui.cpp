@@ -1,0 +1,756 @@
+#include "win64/gui/gui.hpp"
+#include "win64/gui/offscreen.hpp"
+#include "win64/gui/edit.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace transmute::win64 {
+namespace {
+
+using Word = std::uint32_t;
+using offscreen::Color;
+using offscreen::Rect;
+using Region = std::vector<Rect>;
+
+enum : Word {
+    create = 1, destroy = 2, move = 3, size = 5, gain_focus = 7, kill_focus = 8,
+    set_text = 12, get_text = 13, text_length = 14,
+    paint = 15, close = 16, quit = 18, erase_background = 20, show_window = 24,
+    nc_create = 129, nc_destroy = 130, nc_calc_size = 131, command = 0x111
+};
+constexpr Word visible = 0x10000000;
+constexpr Word invalid_color = 0xffffffff;
+// A previous built-in WNDPROC can be passed back to CallWindowProcW.
+// It is an opaque token, never a guest executable address or host pointer.
+constexpr Va edit_proc = 0x5ffff;
+constexpr Va scratch = 0x60000000000;
+
+// Win64 structures live only in Memory. No HWND, HDC or pointer passed to
+// a window procedure can be interpreted as a native AppKit object.
+struct WindowClass {
+    Word bytes{}, style{};
+    Va proc{};
+    int class_extra{}, window_extra{};
+    Va instance{}, icon{}, cursor{}, background{}, menu{}, name{}, small_icon{};
+};
+struct CreateInfo {
+    Va param{}, instance{}, menu{}, parent{};
+    int height{}, width{}, y{}, x{};
+    Word style{}, pad{};
+    Va title{}, klass{};
+    Word extended{}, tail{};
+};
+struct Message {
+    Va hwnd{};
+    Word id{}, pad{};
+    Va w{}, l{};
+    Word time{};
+    int x{}, y{};
+    Word reserved{};
+};
+struct Paint {
+    Va dc{};
+    Word erase{};
+    Rect area{};
+    Word restore{}, update{};
+    std::uint8_t reserved[32]{};
+    Word pad{};
+};
+static_assert(sizeof(WindowClass) == 80 && sizeof(CreateInfo) == 80);
+static_assert(sizeof(Message) == 48 && sizeof(Paint) == 72 && sizeof(Rect) == 16);
+
+Word now_ms() {
+    using namespace std::chrono;
+    return Word(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+Rect intersection(Rect a, Rect b) {
+    return {std::max(a.left, b.left), std::max(a.top, b.top),
+            std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
+}
+
+Rect bounds(const Region& region) {
+    if (region.empty()) return {};
+    auto area = region.front();
+    for (auto r : region) {
+        area.left = std::min(area.left, r.left);
+        area.top = std::min(area.top, r.top);
+        area.right = std::max(area.right, r.right);
+        area.bottom = std::max(area.bottom, r.bottom);
+    }
+    return area;
+}
+
+// Keep disjoint invalidations separate. The bounding rectangle returned in
+// PAINTSTRUCT can contain gaps where the paint DC must not draw.
+void subtract(Region& region, Rect remove) {
+    Region next;
+    auto add = [&](Rect part) { if (!part.empty()) next.push_back(part); };
+    for (auto r : region) {
+        auto cut = intersection(r, remove);
+        if (cut.empty()) { add(r); continue; }
+        add({r.left, r.top, r.right, cut.top});
+        add({r.left, cut.bottom, r.right, r.bottom});
+        add({r.left, cut.top, cut.left, cut.bottom});
+        add({cut.right, cut.top, r.right, cut.bottom});
+    }
+    region = std::move(next);
+}
+
+std::u16string folded(std::u16string text) {
+    for (auto& ch : text) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    return text;
+}
+
+Va fail(Call& c, Word error, Va result = 0) {
+    c.error(error);
+    return result;
+}
+
+Va copy_text(Call& c, Va target, int count, std::u16string_view text) {
+    if (!target || count <= 0) return 0;
+    auto length = std::min(text.size(), std::size_t(count - 1));
+    if (length) c.memory.write(target, text.data(), length * 2);
+    c.memory.write(target + length * 2, char16_t{});
+    return length;
+}
+
+struct Scratch {
+    Memory& memory;
+    Va address = scratch;
+    explicit Scratch(Memory& m) : memory(m) {
+        // Nested CreateWindowEx calls can have several live CREATESTRUCTs.
+        while (memory.mapped(address)) {
+            address += page_size;
+            if (address >= scratch + 0x100000) throw std::runtime_error("GUI callback nesting limit");
+        }
+        memory.map(address, page_size, Read | Write);
+    }
+    ~Scratch() { memory.unmap(address, page_size); }
+};
+
+struct Class {
+    Word atom;
+    std::u16string name;
+    WindowClass data;
+};
+
+struct Window {
+    Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{};
+    Word atom{}, style{}, extended{};
+    Va background{};
+    std::u16string title, name;
+    std::vector<std::uint8_t> extra;
+    Rect area{}, screen{};
+    std::unique_ptr<offscreen::Surface> surface;
+    std::optional<Edit> edit;
+    Region dirty;
+    bool erase{}, destroying{};
+
+    void invalidate(Rect rect, bool clear) {
+        rect = intersection(area, rect);
+        if (rect.empty()) return;
+        subtract(dirty, rect);
+        dirty.push_back(rect);
+        erase |= clear;
+    }
+};
+using Hwnd = std::shared_ptr<Window>;
+
+struct Dc {
+    Hwnd window;
+    Region clip;
+    bool painting{};
+    Color ink{}, background{0xffffff};
+    int mode{2};
+
+    bool contains(int x, int y) const {
+        return std::any_of(clip.begin(), clip.end(), [&](Rect r) { return r.contains(x, y); });
+    }
+};
+
+} // namespace
+
+struct Gui::Impl {
+    GuiStats stats;
+    Word next_atom = 0xc000;
+    Va next_handle = 0x50000, focus{};
+    std::map<Word, Class> classes;
+    std::map<Va, Hwnd> windows;
+    std::map<Va, Dc> dcs;
+    std::map<Va, Color> brushes;
+
+    // Workers may post to a window on the main thread. They look up the
+    // handle under this lock, and never touch AppKit views or issue callbacks.
+    std::mutex queue_mutex;
+    std::deque<Message> queue;
+    bool have_app{};
+
+    Va handle() {
+        if (next_handle >= edit_proc) throw std::runtime_error("Win32 GUI handle limit reached");
+        return next_handle++;
+    }
+
+    Hwnd window(Va id) {
+        auto found = windows.find(id);
+        return found == windows.end() ? nullptr : found->second;
+    }
+
+    Class* find_class(Call& c, Va key, Va instance) {
+        auto name = key > 0xffff ? folded(c.wide(key, 257)) : std::u16string{};
+        for (auto& [atom, klass] : classes) {
+            if (instance && klass.data.instance && instance != klass.data.instance) continue;
+            if (key <= 0xffff ? atom == key : folded(klass.name) == name) return &klass;
+        }
+        return nullptr;
+    }
+
+    Va register_class(Call& c, bool extended) {
+        WindowClass data;
+        auto src = c.arg(0);
+        if (extended && c.memory.read<Word>(src) != sizeof(data)) return fail(c, 87);
+        c.memory.read(src, &data, extended ? sizeof(data) : sizeof(data) - sizeof(Va));
+        if (!extended) data.style = data.bytes;
+        if (!data.proc || data.name <= 0xffff || data.window_extra < 0 || data.window_extra > 65536 ||
+            data.class_extra < 0 || data.class_extra > 65536) return fail(c, 87);
+        if (find_class(c, data.name, data.instance)) return fail(c, 1410);
+        auto name = c.wide(data.name, 257);
+        if (name.empty()) return fail(c, 87);
+        if (next_atom > 0xffff) return fail(c, 8);
+        const auto atom = next_atom++;
+        classes.emplace(atom, Class{atom, std::move(name), data});
+        return atom;
+    }
+
+    Va unregister_class(Call& c) {
+        auto* klass = find_class(c, c.arg(0), c.arg(1));
+        if (!klass) return fail(c, 1411);
+        for (const auto& [id, w] : windows) if (w->atom == klass->atom) return fail(c, 1412);
+        classes.erase(klass->atom);
+        return 1;
+    }
+
+    Va set_focus(Call& c, Va hwnd) {
+        const auto next = window(hwnd);
+        if (hwnd && (!next || next->destroying)) return fail(c, 1400);
+        if (next && (next->style & 0x08000000)) return fail(c, 87);
+        const auto old = std::exchange(focus, hwnd);
+        if (old == hwnd) return old;
+        if (auto prior = window(old)) send(c, prior, kill_focus, hwnd);
+        // WM_KILLFOCUS may synchronously destroy or redirect focus.
+        if (next && !next->destroying && focus == hwnd) send(c, next, gain_focus, old);
+        return old;
+    }
+
+    void notify(Call& c, const Hwnd& win, Word code) {
+        auto parent = window(win->parent);
+        if (parent) send(c, parent, command, (code << 16) | (win->menu & 0xffff), win->hwnd);
+    }
+
+    void render_edit(const Hwnd& win) {
+        const auto& edit = *win->edit;
+        auto& surface = *win->surface;
+        const auto focused = focus == win->hwnd;
+        const auto highlight = focused || (win->style & 0x100); // ES_NOHIDESEL
+        const auto text = std::u16string_view(edit.state.text);
+        const int height = std::max(1, surface.measure(u"M").height);
+        const std::array clip{win->area};
+        surface.fill(win->area, 0xffffff);
+        std::size_t offset = 0;
+        for (int y = 1; y < win->area.bottom; y += height) {
+            const auto next = text.find(u'\n', offset);
+            auto line = text.substr(offset, next - offset);
+            if (line.ends_with(u'\r')) line.remove_suffix(1);
+            auto x_at = [&](std::size_t pos) {
+                return 2 + surface.measure(line.substr(0, pos - offset)).width;
+            };
+            auto start = std::max(offset, edit.start());
+            auto end = std::min(offset + line.size(), edit.end());
+            if (highlight && start < end)
+                surface.fill({x_at(start), y, x_at(end), y + height}, 0xffc080);
+            surface.text(clip, 2, y, line, 0, 0xffffff, false);
+            if (focused && edit.start() == edit.end() && edit.start() >= offset &&
+                edit.start() <= offset + line.size()) {
+                const auto x = x_at(edit.start());
+                surface.fill({x, y, x + 1, y + height}, 0);
+            }
+            if (next == text.npos || !edit.multiline) break;
+            offset = next + 1;
+        }
+        win->dirty.clear();
+        win->erase = false;
+        surface.present();
+        ++stats.paints;
+    }
+
+    void changed(Call& c, const Hwnd& win, bool notification = true) {
+        if (notification) notify(c, win, 0x400); // EN_UPDATE, before display
+        if (win->destroying) return;
+        win->invalidate(win->area, false);
+        if (win->style & visible) render_edit(win);
+        if (notification) notify(c, win, 0x300); // EN_CHANGE, after display
+    }
+
+    Va edit_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+        auto& edit = *win->edit;
+        switch (id) {
+        case nc_create: return 1;
+        case close: remove(c, win); return 0;
+        case gain_focus: case kill_focus:
+            win->invalidate(win->area, false);
+            notify(c, win, id == gain_focus ? 0x100 : 0x200);
+            return 0;
+        case paint: render_edit(win); return 0;
+        case set_text:
+            edit.reset(second ? c.wide(second, 1 << 20) : std::u16string{});
+            changed(c, win, !edit.multiline);
+            return 1;
+        case text_length: return edit.state.text.size();
+        case get_text: return copy_text(c, second, int(first), edit.state.text);
+        case 0x87: return edit.multiline ? 0x8d : 0x89; // WM_GETDLGCODE
+        case 0xb0: { // EM_GETSEL
+            auto begin = Word(edit.start()), end = Word(edit.end());
+            if (first) c.memory.write(first, begin);
+            if (second) c.memory.write(second, end);
+            return end > 0xffff ? Va(-1) : begin | (end << 16);
+        }
+        case 0xb1: // EM_SETSEL
+            edit.select(int(first), int(second));
+            win->invalidate(win->area, false);
+            return 0;
+        case 0xb8: return edit.state.modified;
+        case 0xb9: edit.state.modified = Word(first) != 0; return 0;
+        case 0xba: return edit.lines();
+        case 0xc2: // EM_REPLACESEL
+            if (second && edit.replace(c.wide(second, 1 << 20), Word(first) != 0)) changed(c, win);
+            return 0;
+        case 0xc5: // EM_SETLIMITTEXT
+            edit.limit = Word(first) ? Word(first) : edit.multiline ? 0xffff : 0x7ffffffe;
+            return 0;
+        case 0xc6: return bool(edit.previous);
+        case 0xc7: case 0x304: // EM_UNDO, WM_UNDO
+            if (!edit.undo()) return 0;
+            changed(c, win);
+            return 1;
+        case 0xcd: edit.previous.reset(); return 0;
+        case 0xcf: // EM_SETREADONLY
+            edit.readonly = Word(first) != 0;
+            if (edit.readonly) win->style |= 0x800;
+            else win->style &= ~Word{0x800};
+            return 1;
+        case 0xd5: return edit.limit;
+        case 0x100: // WM_KEYDOWN, unmodified cursor movement and Delete
+            switch (Word(first)) {
+            case 0x24: edit.select(0, 0); break;
+            case 0x23: edit.select(0, -1); edit.select(-1, -1); break;
+            case 0x25: {
+                int pos = int(edit.start() < edit.end() ? edit.start() : edit.before(edit.start()));
+                edit.select(pos, pos);
+                break;
+            }
+            case 0x27: {
+                int pos = int(edit.start() < edit.end() ? edit.end() : edit.after(edit.end()));
+                edit.select(pos, pos);
+                break;
+            }
+            case 0x2e:
+                if (edit.readonly) return 0;
+                if (edit.start() == edit.end()) edit.state.caret = edit.after(edit.end());
+                if (edit.replace({}, true)) changed(c, win);
+                return 0;
+            default: return 0;
+            }
+            win->invalidate(win->area, false);
+            return 0;
+        case 0x102: // WM_CHAR carries one UTF-16 code unit.
+            if (edit.character(char16_t(first))) changed(c, win);
+            return 0;
+        default: return 0;
+        }
+    }
+
+    Va send(Call& c, const Hwnd& win, Word id, Va first = 0, Va second = 0) {
+        ++stats.messages;
+        if (win->proc == edit_proc && win->edit) return edit_message(c, win, id, first, second);
+        return c.callback(win->proc, std::array<Va, 4>{win->hwnd, id, first, second});
+    }
+
+    void remove(Call& c, const Hwnd& win, bool nonclient_only = false) {
+        if (win->destroying) return;
+        win->destroying = true;
+        if (focus == win->hwnd) set_focus(c, 0);
+        if (!nonclient_only) send(c, win, destroy);
+        std::vector<Hwnd> children;
+        for (const auto& [id, child] : windows)
+            if (child->parent == win->hwnd) children.push_back(child);
+        for (const auto& child : children) remove(c, child);
+        send(c, win, nc_destroy);
+        std::erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
+        std::lock_guard lock(queue_mutex);
+        windows.erase(win->hwnd);
+    }
+
+    Va create_window(Call& c) {
+        const auto* cls = find_class(c, c.arg(1), c.arg(10));
+        Class builtin{0x81, u"Edit", {}};
+        if (!cls && (c.arg(1) == 0x81 || (c.arg(1) > 0xffff && folded(c.wide(c.arg(1), 257)) == u"edit"))) {
+            builtin.data.proc = edit_proc;
+            cls = &builtin;
+        }
+        if (!cls) return fail(c, 1407);
+        auto coordinate = [](int v, int fallback) { return v == std::numeric_limits<int>::min() ? fallback : v; };
+        CreateInfo info{c.arg(11), c.arg(10), c.arg(9), c.arg(8), coordinate(int(c.arg(7)), 480),
+                        coordinate(int(c.arg(6)), 640), coordinate(int(c.arg(5)), 0),
+                        coordinate(int(c.arg(4)), 0), Word(c.arg(3)), 0, c.arg(2), c.arg(1), Word(c.arg(0))};
+        const bool child = info.style & 0x40000000;
+        auto parent = window(info.parent);
+        if ((info.parent || child) && (!parent || parent->destroying)) return fail(c, 1400);
+        if (info.width < 0 || info.height < 0 || info.width > 8192 || info.height > 8192 ||
+            info.width * info.height > 16 * 1024 * 1024 ||
+            info.x > std::numeric_limits<int>::max() - info.width ||
+            info.y > std::numeric_limits<int>::max() - info.height) return fail(c, 87);
+        auto win = std::make_shared<Window>();
+        win->hwnd = handle();
+        win->proc = cls->data.proc;
+        win->atom = cls->atom;
+        win->name = cls->name;
+        win->extra.resize(cls->data.window_extra);
+        win->background = cls->data.background;
+        win->style = info.style;
+        win->extended = info.extended;
+        win->instance = info.instance;
+        win->menu = info.menu;
+        win->parent = info.parent;
+        if (info.title > 0xffff) win->title = c.wide(info.title);
+        if (cls == &builtin) {
+            auto& edit = win->edit.emplace();
+            edit.multiline = info.style & 4;
+            edit.readonly = info.style & 0x800;
+            edit.reset(std::move(win->title));
+        }
+        win->area = {0, 0, info.width, info.height};
+        win->screen = {info.x, info.y, info.x + info.width, info.y + info.height};
+        win->surface = std::make_unique<offscreen::Surface>(std::max(1, info.width), std::max(1, info.height),
+            child ? parent->surface.get() : nullptr, info.x, info.y);
+        Scratch page(c.memory);
+        c.memory.write(page.address, info);
+        {
+            std::lock_guard lock(queue_mutex);
+            windows.emplace(win->hwnd, win);
+            have_app = true;
+        }
+        ++stats.windows;
+        if (!send(c, win, nc_create, 0, page.address)) {
+            remove(c, win, true);
+            return 0;
+        }
+        if (win->destroying) return 0;
+        const auto rect = page.address + sizeof(info);
+        c.memory.write(rect, win->screen);
+        send(c, win, nc_calc_size, 0, rect);
+        if (win->destroying) return 0;
+        if (Word(send(c, win, create, 0, page.address)) == Word(-1)) {
+            remove(c, win);
+            return 0;
+        }
+        if (!win->destroying) send(c, win, size, 0, Word(info.width) | (Word(info.height) << 16));
+        if (!win->destroying) send(c, win, move, 0, (Word(info.x) & 0xffff) | (Word(info.y) << 16));
+        if (!win->destroying && (win->style & visible)) {
+            win->invalidate(win->area, true);
+            send(c, win, show_window, 1);
+        }
+        return win->destroying ? 0 : win->hwnd;
+    }
+
+    Va post(Call& c, Va hwnd, Word id, Va w, Va l) {
+        std::lock_guard lock(queue_mutex);
+        if (hwnd && !windows.contains(hwnd)) return fail(c, 1400);
+        if (queue.size() >= 10000) return fail(c, 1816);
+        queue.push_back({hwnd, id, 0, w, l, now_ms()});
+        if (have_app) offscreen::signal();
+        return 1;
+    }
+
+    Va next(Call& c, bool peek) {
+        auto hwnd = c.arg(1);
+        Word first = Word(c.arg(2)), last = Word(c.arg(3));
+        if (hwnd && hwnd != Va(-1) && !window(hwnd)) return fail(c, 1400, peek ? 0 : Va(-1));
+        auto match = [&](const Message& event) {
+            if (event.id == quit) return true;
+            if (first || last) if (event.id < first || event.id > last) return false;
+            if (!hwnd) return true;
+            if (hwnd == Va(-1)) return !event.hwnd;
+            for (auto win = window(event.hwnd); win; win = window(win->parent))
+                if (win->hwnd == hwnd) return true;
+            return false;
+        };
+        for (;;) {
+            if (have_app) stats.appkit_events += offscreen::receive(false);
+            {
+                std::lock_guard lock(queue_mutex);
+                auto found = std::find_if(queue.begin(), queue.end(), match);
+                if (found != queue.end()) {
+                    auto event = *found;
+                    c.memory.write(c.arg(0), event);
+                    if (!peek || (c.arg(4) & 1)) queue.erase(found);
+                    return peek || event.id != quit;
+                }
+            }
+            // WM_PAINT has lower priority than posted messages. It remains
+            // pending until BeginPaint or ValidateRect consumes the region.
+            for (const auto& [id, win] : windows) {
+                Message event{id, paint, 0, 0, 0, now_ms()};
+                if ((win->style & visible) && !win->dirty.empty() && match(event)) {
+                    c.memory.write(c.arg(0), event);
+                    return 1;
+                }
+            }
+            if (peek) return 0;
+            if (!have_app) return fail(c, 1444, Va(-1));
+            stats.appkit_events += offscreen::receive(true);
+        }
+    }
+
+    Va acquire(Call& c, const Hwnd& win, bool painting) {
+        const auto id = handle();
+        dcs.emplace(id, Dc{win, painting ? win->dirty : Region{win->area}, painting});
+        if (painting) {
+            Paint ps{id, 0, bounds(win->dirty)};
+            win->dirty.clear();
+            if (std::exchange(win->erase, false)) ps.erase = !send(c, win, erase_background, id);
+            if (!dcs.contains(id)) return 0;
+            c.memory.write(c.arg(1), ps);
+        }
+        return id;
+    }
+
+    Va release(Call& c, const Hwnd& win, bool painting) {
+        const auto id = painting ? c.memory.read<Va>(c.arg(1)) : c.arg(1);
+        auto it = dcs.find(id);
+        if (it == dcs.end() || it->second.window != win || it->second.painting != painting) return 0;
+        win->surface->present();
+        if (painting) ++stats.paints;
+        dcs.erase(it);
+        return 1;
+    }
+
+    bool fill(Va id, Rect area, Va brush) {
+        auto it = dcs.find(id);
+        auto color = brushes.find(brush);
+        if (it == dcs.end() || color == brushes.end()) return false;
+        for (auto r : it->second.clip)
+            it->second.window->surface->fill(intersection(r, area), color->second);
+        return true;
+    }
+
+    Va draw(std::string_view name, Call& c) {
+        auto it = dcs.find(c.arg(0));
+        if (it == dcs.end()) {
+            const bool color = name == "GetPixel" || name == "SetPixel" ||
+                               name == "SetTextColor" || name == "SetBkColor";
+            return fail(c, 6, color ? invalid_color : 0);
+        }
+        auto& dc = it->second;
+        auto& surface = *dc.window->surface;
+        if (name == "FillRect") return fill(it->first, c.memory.read<Rect>(c.arg(1)), c.arg(2));
+        if (name == "GetPixel" || name == "SetPixel") {
+            int x = int(c.arg(1)), y = int(c.arg(2));
+            if (!dc.contains(x, y)) return invalid_color;
+            if (name == "SetPixel") surface.fill({x, y, x + 1, y + 1}, Color(c.arg(3)));
+            return surface.pixel(x, y);
+        }
+        if (name == "SetTextColor") return std::exchange(dc.ink, Color(c.arg(1)) & 0xffffff);
+        if (name == "SetBkColor") return std::exchange(dc.background, Color(c.arg(1)) & 0xffffff);
+        if (name == "SetBkMode") {
+            auto mode = int(c.arg(1));
+            return mode == 1 || mode == 2 ? std::exchange(dc.mode, mode) : 0;
+        }
+        bool measure = name == "GetTextExtentPoint32W";
+        auto length = Word(c.arg(measure ? 2 : 4));
+        if (length > 65535) return fail(c, 87);
+        std::u16string text(length, 0);
+        if (length) c.memory.read(c.arg(measure ? 1 : 3), text.data(), length * 2);
+        if (measure) c.memory.write(c.arg(3), surface.measure(text));
+        else surface.text(dc.clip, int(c.arg(1)), int(c.arg(2)), text, dc.ink, dc.background, dc.mode == 2);
+        return 1;
+    }
+
+    Va default_proc(Call& c, const Hwnd& win) {
+        switch (Word(c.arg(1))) {
+        case nc_create: return 1;
+        case close: remove(c, win); return 0;
+        case paint:
+            if (win->erase && brushes.contains(win->background))
+                for (auto r : win->dirty) win->surface->fill(r, brushes.at(win->background));
+            win->dirty.clear();
+            win->erase = false;
+            win->surface->present();
+            return 0;
+        case erase_background: return fill(c.arg(2), win->area, win->background);
+        case set_text:
+            win->title = c.arg(3) ? c.wide(c.arg(3)) : std::u16string{};
+            return 1;
+        case text_length: return win->title.size();
+        case get_text: return copy_text(c, c.arg(3), int(c.arg(2)), win->title);
+        default: return 0;
+        }
+    }
+
+    Va window_data(std::string_view name, Call& c, const Hwnd& win) {
+        const auto index = int(c.arg(1));
+        bool write = name.starts_with("Set");
+        auto bytes = name.ends_with("PtrW") ? sizeof(Va) : sizeof(Word);
+        Va old{}, value = write ? c.arg(2) : 0;
+        if (bytes == sizeof(Word)) value = Word(value);
+        auto field = [&](auto& target) {
+            old = target;
+            if (write) target = value;
+        };
+        switch (index) {
+        case -21: field(win->user); break;
+        case -20: field(win->extended); break;
+        case -16: field(win->style); break;
+        case -12: field(win->menu); break;
+        case -8:
+            if (write) return fail(c, 87);
+            old = win->parent;
+            break;
+        case -6: field(win->instance); break;
+        case -4:
+            if (write && !value) return fail(c, 87);
+            field(win->proc);
+            break;
+        default:
+            if (index < 0 || std::size_t(index) + bytes > win->extra.size()) return fail(c, 1413);
+            std::memcpy(&old, win->extra.data() + index, bytes);
+            if (write) std::memcpy(win->extra.data() + index, &value, bytes);
+        }
+        return bytes == sizeof(Va) ? old : Word(old);
+    }
+
+    Va invoke(std::string_view name, Call& c) {
+        if (name == "PostMessageW") return post(c, c.arg(0), Word(c.arg(1)), c.arg(2), c.arg(3));
+        if (!offscreen::main_thread()) return fail(c, 1444);
+        if (name == "RegisterClassW" || name == "RegisterClassExW")
+            return register_class(c, name == "RegisterClassExW");
+        if (name == "UnregisterClassW") return unregister_class(c);
+        if (name == "CreateWindowExW") return create_window(c);
+        if (name == "GetMessageW" || name == "PeekMessageW") return next(c, name == "PeekMessageW");
+        if (name == "PostQuitMessage") return post(c, 0, quit, Word(c.arg(0)), 0);
+        if (name == "TranslateMessage") {
+            auto m = c.memory.read<Message>(c.arg(0));
+            return m.id == 0x100 || m.id == 0x101 || m.id == 0x104 || m.id == 0x105;
+        }
+        if (name == "DispatchMessageW") {
+            auto m = c.memory.read<Message>(c.arg(0));
+            auto win = window(m.hwnd);
+            return win ? send(c, win, m.id, m.w, m.l) : 0;
+        }
+        if (name == "CallWindowProcW") {
+            ++stats.messages;
+            if (c.arg(0) == edit_proc) {
+                auto win = window(c.arg(1));
+                if (!win || !win->edit) return fail(c, 1400);
+                return edit_message(c, win, Word(c.arg(2)), c.arg(3), c.arg(4));
+            }
+            return c.callback(c.arg(0), std::array<Va, 4>{c.arg(1), Word(c.arg(2)), c.arg(3), c.arg(4)});
+        }
+        if (name == "CreateSolidBrush") {
+            auto brush = handle();
+            brushes.emplace(brush, Word(c.arg(0)) & 0xffffff);
+            return brush;
+        }
+        if (name == "DeleteObject") return brushes.erase(c.arg(0));
+        if (name == "FillRect" || name == "GetPixel" || name == "SetPixel" ||
+            name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
+            name == "GetTextExtentPoint32W" || name == "TextOutW") return draw(name, c);
+        if (name == "SetFocus") return set_focus(c, c.arg(0));
+        if (name == "GetFocus") return focus;
+        auto win = window(c.arg(0));
+        if (name == "IsWindow") return bool(win);
+        if (!win) return fail(c, 1400);
+        if (name == "IsWindowVisible") return !!(win->style & visible);
+        if (name == "DefWindowProcW") return default_proc(c, win);
+        if (name == "DestroyWindow") { remove(c, win); return 1; }
+        if (name == "SendMessageW") return send(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
+        if (name == "GetClassNameW") return copy_text(c, c.arg(1), int(c.arg(2)), win->name);
+        if (name == "GetParent") return win->parent;
+        if (name == "GetDlgCtrlID") return Word(win->menu);
+        if (name == "GetDlgItem") {
+            for (const auto& [id, child] : windows)
+                if (child->parent == win->hwnd && Word(child->menu) == Word(c.arg(1))) return id;
+            return fail(c, 1421);
+        }
+        if (name == "SetWindowTextW") return send(c, win, set_text, 0, c.arg(1));
+        if (name == "GetWindowTextW") return send(c, win, get_text, Word(c.arg(2)), c.arg(1));
+        if (name == "GetWindowTextLengthW") return send(c, win, text_length);
+        if (name.starts_with("GetWindowLong") || name.starts_with("SetWindowLong"))
+            return window_data(name, c, win);
+        if (name == "ShowWindow") {
+            const bool was = win->style & visible;
+            const bool show = Word(c.arg(1)) != 0;
+            if (show != was) {
+                if (show) { win->style |= visible; win->invalidate(win->area, true); }
+                else win->style &= ~visible;
+                send(c, win, show_window, show);
+            }
+            return was;
+        }
+        if (name == "GetClientRect" || name == "GetWindowRect") {
+            c.memory.write(c.arg(1), name == "GetClientRect" ? win->area : win->screen);
+            return 1;
+        }
+        if (name == "GetDC" || name == "BeginPaint") return acquire(c, win, name == "BeginPaint");
+        if (name == "ReleaseDC" || name == "EndPaint") return release(c, win, name == "EndPaint");
+        if (name == "UpdateWindow") {
+            if (!win->dirty.empty()) send(c, win, paint);
+            return 1;
+        }
+        if (name == "InvalidateRect" || name == "ValidateRect") {
+            const auto rect = c.arg(1) ? c.memory.read<Rect>(c.arg(1)) : win->area;
+            if (name == "InvalidateRect") win->invalidate(rect, Word(c.arg(2)) != 0);
+            else {
+                subtract(win->dirty, rect);
+                if (win->dirty.empty()) win->erase = false;
+            }
+            return 1;
+        }
+        throw std::logic_error("missing GUI service " + std::string(name));
+    }
+};
+
+Gui::Gui() : impl_(std::make_unique<Impl>()) {}
+Gui::~Gui() = default;
+
+bool Gui::supports(std::string_view name) {
+    constexpr std::string_view entries[]{
+        "RegisterClassW", "RegisterClassExW", "UnregisterClassW", "CreateWindowExW",
+        "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
+        "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus",
+        "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
+        "GetWindowTextW", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
+        "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",
+        "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
+        "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
+        "CreateSolidBrush", "DeleteObject", "FillRect", "GetPixel", "SetPixel", "SetTextColor",
+        "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW"
+    };
+    return std::find(std::begin(entries), std::end(entries), name) != std::end(entries);
+}
+
+std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {
+    if (!supports(name)) return std::nullopt;
+    return impl_->invoke(name, c);
+}
+
+GuiStats Gui::statistics() const { return impl_->stats; }
+
+} // namespace transmute::win64

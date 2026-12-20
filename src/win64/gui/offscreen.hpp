@@ -1,0 +1,41 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string_view>
+
+namespace transmute::win64::offscreen {
+
+using Color = std::uint32_t; // COLORREF in 0x00bbggrr order.
+struct Rect {
+    int left{}, top{}, right{}, bottom{};
+    bool empty() const { return left >= right || top >= bottom; }
+    bool contains(int x, int y) const { return x >= left && x < right && y >= top && y < bottom; }
+};
+struct Size { int width, height; };
+
+bool main_thread();
+void signal(); // Thread-safe AppKit wakeup for a posted guest message.
+unsigned receive(bool wait);
+
+class Surface {
+public:
+    Surface(int width, int height, Surface* parent = nullptr, int x = 0, int y = 0);
+    ~Surface();
+    Surface(const Surface&) = delete;
+    Surface& operator=(const Surface&) = delete;
+
+    Color pixel(int x, int y) const;
+    void fill(Rect area, Color color);
+    Size measure(std::u16string_view text) const;
+    void text(std::span<const Rect> clip, int x, int y, std::u16string_view text,
+              Color ink, Color background, bool opaque);
+    void present();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace transmute::win64::offscreen
