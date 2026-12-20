@@ -34,6 +34,7 @@ Runtime::Runtime(Launch options)
     environment();
     stats_.events = options_.events.size();
     gui_.script(std::move(options_.events));
+    dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
     graphics_.bind([this](std::string_view name) { return register_service("d3d11.dll",name); });
 }
 
@@ -156,7 +157,7 @@ bool Runtime::supports(std::string_view name) {
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
         FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
-        Graphics::supports(name) || shell_supports(name) || Environment::supports(name) ||
+        DirectWrite::supports(name) || Graphics::supports(name) || shell_supports(name) || Environment::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
         ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) ||
@@ -240,6 +241,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,call);
     if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);
     if (!result && Digests::supports(name)) result = digests_.dispatch(name,call);
+    if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
     if (!result && service.library=="d3d11.dll") result = graphics_.dispatch(name,call);
     if (!result && Com::supports(name)) result = com_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,call,t.cpu.gs_base);

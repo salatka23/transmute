@@ -209,6 +209,11 @@ win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     HEADERS "${api_header}")
 win64_integration(com com)
 
+win64_import_library(dwrite "${gui_tests}")
+win64_fixture(dwrite SOURCE "${gui_tests}/dwrite.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/dwrite.lib" HEADERS "${api_header}")
+win64_integration(m6_dwrite dwrite)
+
 win64_import_library(imm32 "${gui_tests}")
 win64_fixture(ime SOURCE "${gui_tests}/ime.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/imm32.lib"

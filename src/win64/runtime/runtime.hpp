@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/gui.hpp"
+#include "win64/gui/dwrite.hpp"
 #include "win64/graphics/graphics.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
@@ -57,6 +58,7 @@ public:
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
     GraphicsStats graphics_statistics() const { return graphics_.statistics(); }
+    Va live_dwrite_objects() const { return dwrite_.live_objects(); }
     GuiStats gui_statistics() const { return gui_.statistics(); }
     std::size_t pending_events() const { return gui_.pending_script(); }
     const ProcessStats& statistics() const { return stats_; }
@@ -91,6 +93,7 @@ private:
     Automation automation_{vm_};
     Platform platform_{vm_};
     Gui gui_{&resources_};
+    DirectWrite dwrite_{memory_,vm_};
     Clipboard clipboard_{vm_,gui_};
     Com com_{vm_,gui_};
     Digests digests_;
