@@ -8,6 +8,8 @@
 
 namespace transmute::win64 {
 
+class ResourceApi;
+
 struct GuiStats {
     Va windows{}, paints{}, messages{}, appkit_events{};
 };
@@ -17,6 +19,7 @@ struct GuiStats {
 class Gui {
 public:
     Gui();
+    explicit Gui(ResourceApi* resources);
     ~Gui();
     Gui(const Gui&) = delete;
     Gui& operator=(const Gui&) = delete;

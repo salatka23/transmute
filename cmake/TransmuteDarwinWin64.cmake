@@ -30,7 +30,8 @@ target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFo
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_language(OBJCXX)
-add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/gui/offscreen.mm)
+add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/gui/menus.cpp
+    src/win64/gui/offscreen.mm)
 set_target_properties(win64_gui PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files
@@ -45,7 +46,7 @@ add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/module
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
     src/win64/runtime/text.cpp src/win64/runtime/automation.cpp
     src/win64/runtime/platform.cpp src/win64/host/darwin/metrics.cpp
-    src/win64/host/darwin/cache.cpp
+    src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp
     src/win64/runtime/crt.cpp src/win64/runtime/exceptions.cpp
@@ -64,6 +65,7 @@ if(BUILD_TESTING)
         set_tests_properties(win64_${name} PROPERTIES TIMEOUT 30)
     endfunction()
     win64_test(seh_tests abi/seh_tests.cpp win64_seh)
+    win64_test(graphics_tests graphics/graphics_tests.cpp win64_graphics)
     win64_test(metal_probe graphics/metal_probe.cpp win64_graphics)
     win64_test(service_tests runtime/service_tests.cpp win64_runtime)
     win64_test(environment_tests runtime/environment_tests.cpp win64_runtime)

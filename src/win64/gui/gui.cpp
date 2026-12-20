@@ -3,6 +3,8 @@
 #include "win64/gui/edit.hpp"
 #include "win64/gui/desktop.hpp"
 #include "win64/gui/status.hpp"
+#include "win64/gui/font.hpp"
+#include "win64/gui/menus.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -194,12 +196,20 @@ struct Pen {
 };
 static_assert(sizeof(Pen) == 16);
 
-struct Dc {
-    Hwnd window;
+struct DcState {
     Region clip;
-    bool painting{};
     Color ink{}, background{0xffffff};
     int mode{2};
+    Va font{gdi::stock + 13}, pen{gdi::stock + 7}, brush{gdi::stock};
+};
+
+struct Dc : DcState {
+    Hwnd window;
+    bool painting{};
+    std::vector<DcState> saved;
+
+    Dc(Hwnd win, Region area, bool paint)
+        : DcState{std::move(area)}, window(std::move(win)), painting(paint) {}
 
     bool contains(int x, int y) const {
         return std::any_of(clip.begin(), clip.end(), [&](Rect r) { return r.contains(x, y); });
@@ -210,6 +220,7 @@ struct Dc {
 
 struct Gui::Impl {
     GuiStats stats;
+    Menus menus;
     Word next_atom = 0xc000;
     Va next_handle = 0x50000, focus{};
     std::map<Word, Class> classes;
@@ -221,12 +232,115 @@ struct Gui::Impl {
     std::map<Va, Dc> dcs;
     std::map<Va, Color> brushes;
     std::map<Va, Pen> pens;
+    std::map<Va, gdi::Font> fonts;
 
     // Workers may post to a window on the main thread. They look up the
     // handle under this lock, and never touch AppKit views or issue callbacks.
     std::mutex queue_mutex;
     std::deque<Message> queue;
     bool have_app{};
+
+    explicit Impl(ResourceApi* resources) : menus(resources) {
+        for (auto index : {10, 11, 12, 13, 14, 16, 17}) {
+            gdi::Font font;
+            if (index == 10 || index == 11 || index == 16) {
+                font.attr.pitch = 0x31;
+                gdi::set_family<char16_t>(font, u"Monospace");
+            }
+            fonts.emplace(gdi::stock + index, font);
+        }
+        constexpr Color shades[]{0xffffff, 0xc0c0c0, 0x808080, 0x404040, 0, 0};
+        for (unsigned i = 0; i < std::size(shades); ++i) brushes.emplace(gdi::stock + i, shades[i]);
+        pens.emplace(gdi::stock + 6, Pen{0, 1, 0, 0xffffff});
+        pens.emplace(gdi::stock + 7, Pen{0, 1, 0, 0});
+        pens.emplace(gdi::stock + 8, Pen{5, 1, 0, 0});
+        brushes.emplace(gdi::stock + 18, 0xffffff);
+        pens.emplace(gdi::stock + 19, Pen{0, 1, 0, 0});
+    }
+
+    bool selected(Va object) const {
+        auto using_object = [=](const DcState& state) {
+            return state.font == object || state.pen == object || state.brush == object;
+        };
+        for (const auto& [id, dc] : dcs)
+            if (using_object(dc) || std::ranges::any_of(dc.saved, using_object)) return true;
+        return false;
+    }
+
+    Va drawing_state(std::string_view name, Call& c) {
+        auto found = dcs.find(c.arg(0));
+        if (found == dcs.end()) return fail(c, 6);
+        auto& dc = found->second;
+        if (name == "SaveDC") {
+            if (dc.saved.size() >= 1024) return fail(c, 8);
+            dc.saved.push_back(dc);
+            return dc.saved.size();
+        }
+        if (name == "RestoreDC") {
+            auto index = int(c.arg(1));
+            if (!index) return 0;
+            auto at = index < 0 ? int(dc.saved.size()) + index : index - 1;
+            if (at < 0 || std::size_t(at) >= dc.saved.size()) return 0;
+            static_cast<DcState&>(dc) = std::move(dc.saved[at]);
+            dc.saved.resize(at);
+            return 1;
+        }
+        if (name == "SelectObject") {
+            auto id = c.arg(1);
+            if (fonts.contains(id)) return std::exchange(dc.font, id);
+            if (pens.contains(id)) return std::exchange(dc.pen, id);
+            if (brushes.contains(id)) return std::exchange(dc.brush, id);
+            return fail(c, 6);
+        }
+        auto& font = fonts.at(dc.font);
+        if (name == "GetTextMetricsW") c.memory.write(c.arg(1), gdi::metric<char16_t>(font));
+        else if (name == "GetTextMetricsA") c.memory.write(c.arg(1), gdi::metric<unsigned char>(font));
+        else throw std::logic_error("unrecognized device context operation");
+        return 1;
+    }
+
+    Va measure(std::string_view name, Call& c, const Dc& dc) {
+        bool extended = name.starts_with("GetTextExtentExPoint");
+        bool wide = name.ends_with('W');
+        auto length = Word(c.arg(2));
+        if (length > (1u << 20)) return fail(c, 87);
+        std::u16string text;
+        std::string bytes;
+        if (wide) {
+            text.resize(length);
+            c.memory.read(c.arg(1), text.data(), length * 2);
+        } else {
+            bytes.resize(length);
+            c.memory.read(c.arg(1), bytes.data(), length);
+            text = utf16(bytes);
+        }
+        auto style = gdi::style(fonts.at(dc.font));
+        std::vector<int> widths;
+        if (extended && (c.arg(4) || c.arg(5))) widths.resize(text.size());
+        auto extent = dc.window->surface->measure(text, style, widths);
+        if (extended) {
+            if (!wide && !widths.empty()) {
+                // A APIs count bytes. All bytes of a UTF-8 scalar refer to
+                // the same completed glyph advance, including non-BMP text.
+                std::vector<int> expanded;
+                for (std::size_t i = 0, n = 0; i < bytes.size();) {
+                    auto ch = static_cast<unsigned char>(bytes[i]);
+                    unsigned count = ch < 0x80 ? 1 : ch < 0xe0 ? 2 : ch < 0xf0 ? 3 : 4;
+                    n += count == 4 ? 2 : 1;
+                    expanded.insert(expanded.end(), count, widths.at(n - 1));
+                    i += count;
+                }
+                widths = std::move(expanded);
+            }
+            if (c.arg(4)) {
+                auto fit = std::find_if(widths.begin(), widths.end(), [&](int x) { return x > int(c.arg(3)); });
+                c.memory.write(c.arg(4), int(fit - widths.begin()));
+            }
+            if (c.arg(5)) c.memory.write(c.arg(5), widths.data(), widths.size() * sizeof(int));
+        }
+        c.memory.write(c.arg(extended ? 6 : 3), extent);
+        return 1;
+    }
 
     Va handle() {
         if (next_handle >= 0x58000) throw std::runtime_error("Win32 GUI handle limit reached");
@@ -572,6 +686,7 @@ struct Gui::Impl {
             if (child->parent == win->hwnd) children.push_back(child);
         for (const auto& child : children) remove(c, child);
         send(c, win, nc_destroy);
+        if (!(win->style & child_style) && win->menu) menus.destroy(win->menu);
         std::erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
         std::lock_guard lock(queue_mutex);
         windows.erase(win->hwnd);
@@ -600,6 +715,8 @@ struct Gui::Impl {
         auto parent = window(info.parent);
         if ((info.parent || child) && (!parent || parent->destroying)) return fail(c, 1400);
         if (!valid_size(info.x, info.y, info.width, info.height)) return fail(c, 87);
+        if (!child && info.menu && !menus.contains(info.menu)) return fail(c, 1401);
+        if (!child && !info.menu && cls->data.menu) info.menu = menus.load(c, info.instance, cls->data.menu);
         auto win = std::make_shared<Window>();
         win->hwnd = handle();
         win->proc = cls->data.proc;
@@ -731,6 +848,7 @@ struct Gui::Impl {
         auto it = dcs.find(id);
         if (it == dcs.end()) return false;
         Color value{};
+        if (brush == gdi::stock + 5) return true;
         if (brush && brush <= desktop::color_count) value = desktop::color(unsigned(brush - 1));
         else if (brush >= desktop::brush_base && brush < desktop::brush_base + desktop::color_count)
             value = desktop::color(unsigned(brush - desktop::brush_base));
@@ -763,13 +881,13 @@ struct Gui::Impl {
             auto mode = int(c.arg(1));
             return mode == 1 || mode == 2 ? std::exchange(dc.mode, mode) : 0;
         }
-        bool measure = name == "GetTextExtentPoint32W";
-        auto length = Word(c.arg(measure ? 2 : 4));
+        if (name.starts_with("GetTextExtent")) return measure(name, c, dc);
+        auto length = Word(c.arg(4));
         if (length > 65535) return fail(c, 87);
         std::u16string text(length, 0);
-        if (length) c.memory.read(c.arg(measure ? 1 : 3), text.data(), length * 2);
-        if (measure) c.memory.write(c.arg(3), surface.measure(text));
-        else surface.text(dc.clip, int(c.arg(1)), int(c.arg(2)), text, dc.ink, dc.background, dc.mode == 2);
+        if (length) c.memory.read(c.arg(3), text.data(), length * 2);
+        surface.text(dc.clip, int(c.arg(1)), int(c.arg(2)), text, dc.ink, dc.background, dc.mode == 2,
+                     gdi::style(fonts.at(dc.font)));
         return 1;
     }
 
@@ -837,6 +955,7 @@ struct Gui::Impl {
         if (name == "PostMessageW") return post(c, c.arg(0), Word(c.arg(1)), c.arg(2), c.arg(3));
         if (!offscreen::main_thread()) return fail(c, 1444);
         if (auto result = desktop::dispatch(name, c)) return *result;
+        if (auto result = menus.dispatch(name, c)) return *result;
         if (name == "InitCommonControls") { common_controls |= 0xff; return 0; }
         if (name == "InitCommonControlsEx") {
             if (!c.arg(0) || c.memory.read<Word>(c.arg(0)) != 8) return fail(c, 87);
@@ -878,6 +997,18 @@ struct Gui::Impl {
             }
             return c.callback(c.arg(0), std::array<Va, 4>{c.arg(1), Word(c.arg(2)), c.arg(3), c.arg(4)});
         }
+        if (name.starts_with("CreateFont")) {
+            auto id = handle();
+            auto font = gdi::create_font(c, name.starts_with("CreateFontIndirect"), name.ends_with('W'));
+            fonts.emplace(id, font);
+            return id;
+        }
+        if (name == "GetStockObject") {
+            auto id = gdi::stock + Word(c.arg(0));
+            return fonts.contains(id) || pens.contains(id) || brushes.contains(id) ? id : 0;
+        }
+        if (name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
+            name == "GetTextMetricsW" || name == "GetTextMetricsA") return drawing_state(name, c);
         if (name == "CreateSolidBrush") {
             auto brush = handle();
             brushes.emplace(brush, Word(c.arg(0)) & 0xffffff);
@@ -900,6 +1031,8 @@ struct Gui::Impl {
                 return sizeof(data);
             };
             auto id = c.arg(0);
+            if (auto font = fonts.find(id); font != fonts.end())
+                return name.ends_with('W') ? object(font->second) : object(gdi::ansi(font->second));
             if (auto pen = pens.find(id); pen != pens.end()) return object(pen->second);
             if (auto brush = brushes.find(id); brush != brushes.end()) {
                 struct Brush { Word style, color; Va hatch; };
@@ -907,10 +1040,15 @@ struct Gui::Impl {
             }
             return fail(c, 6);
         }
-        if (name == "DeleteObject") return brushes.erase(c.arg(0)) || pens.erase(c.arg(0));
+        if (name == "DeleteObject") {
+            auto id = c.arg(0);
+            if (id >= gdi::stock) return brushes.contains(id) || pens.contains(id) || fonts.contains(id);
+            if (selected(id)) return 0;
+            return brushes.erase(id) || pens.erase(id) || fonts.erase(id);
+        }
         if (name == "FillRect" || name == "GetPixel" || name == "SetPixel" ||
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
-            name == "GetTextExtentPoint32W" || name == "TextOutW") return draw(name, c);
+            name.starts_with("GetTextExtent") || name == "TextOutW") return draw(name, c);
         if (name == "GetDeviceCaps") return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1))) : 0;
         if (name == "GetDC" && !c.arg(0)) {
             if (!desktop_dc) {
@@ -928,6 +1066,26 @@ struct Gui::Impl {
         if (name == "IsWindow") return bool(win);
         if (!win) return fail(c, 1400);
         if (name == "IsWindowVisible") return shown(win);
+        if (name == "GetMenu") return win->style & child_style ? 0 : win->menu;
+        if (name == "SetMenu") {
+            if ((win->style & child_style) || (c.arg(1) && !menus.contains(c.arg(1)))) return fail(c, 1401);
+            win->menu = c.arg(1);
+            win->invalidate(win->area, true);
+            return 1;
+        }
+        if (name == "DrawMenuBar") {
+            if ((win->style & child_style) || !menus.contains(win->menu)) return 0;
+            win->invalidate(win->area, false);
+            return 1;
+        }
+        if (name == "TranslateAcceleratorW") {
+            auto msg = c.memory.read<Message>(c.arg(2));
+            auto id = menus.command(c.arg(1), msg.id, msg.w);
+            if (!id) return 0;
+            if (menus.enabled(win->menu, id) && !(win->style & 0x08000000))
+                send(c, win, command, 0x10000 | id);
+            return 1;
+        }
         if (name == "IsChild") {
             for (auto node = window(c.arg(1)); node && (node->style & child_style); node = window(node->parent))
                 if (node->parent == win->hwnd) return 1;
@@ -992,11 +1150,13 @@ struct Gui::Impl {
     }
 };
 
-Gui::Gui() : impl_(std::make_unique<Impl>()) {}
+Gui::Gui() : Gui(nullptr) {}
+Gui::Gui(ResourceApi* resources) : impl_(std::make_unique<Impl>(resources)) {}
 Gui::~Gui() = default;
 
 bool Gui::supports(std::string_view name) {
     constexpr std::string_view entries[]{
+        "GetMenu", "SetMenu", "DrawMenuBar", "TranslateAcceleratorW",
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",
         "SetWindowPos", "MoveWindow", "ClientToScreen", "ScreenToClient", "MapWindowPoints", "IsChild",
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
@@ -1008,10 +1168,13 @@ bool Gui::supports(std::string_view name) {
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
-        "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "GetPixel", "SetPixel", "SetTextColor",
+        "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
+        "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",
+        "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32A", "GetTextExtentExPointW",
+        "GetTextExtentExPointA", "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "GetPixel", "SetPixel", "SetTextColor",
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW"
     };
-    return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name);
+    return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name) || Menus::supports(name);
 }
 
 std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {

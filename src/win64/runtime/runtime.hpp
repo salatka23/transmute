@@ -13,6 +13,7 @@
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/cache.hpp"
+#include "win64/runtime/digest.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
@@ -76,7 +77,8 @@ private:
     ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit,&env_};
     Automation automation_{vm_};
     Platform platform_;
-    Gui gui_;
+    Gui gui_{&resources_};
+    Digests digests_;
     Graphics graphics_{memory_,vm_};
     std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;

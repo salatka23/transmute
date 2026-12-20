@@ -158,7 +158,7 @@ set(gui_tests "${PROJECT_SOURCE_DIR}/tests/win64/gui")
 foreach(library user32 gdi32 comctl32)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
-foreach(program window edit desktop)
+foreach(program window edit desktop fonts)
     win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
         LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
     win64_integration(m5_${program} ${program})
@@ -236,3 +236,18 @@ add_test(NAME win64_persistent_cache COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/win64/jit/persistent.py" "$<TARGET_FILE:transmute-win64>"
     "${guest_dir}/compute.exe" "${guest_dir}/jit_smc.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_persistent_cache PROPERTIES TIMEOUT 90)
+
+add_custom_command(OUTPUT "${guest_dir}/menus.res"
+    COMMAND "${Python3_EXECUTABLE}" "${gui_tests}/menus.py" --make-resource "${guest_dir}/menus.res"
+    DEPENDS "${gui_tests}/menus.py" VERBATIM)
+win64_fixture(menus SOURCE "${gui_tests}/menus.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/menus.res"
+    HEADERS "${api_header}")
+win64_integration(m5_menus menus)
+win64_import_library(bcrypt "${runtime_tests}")
+win64_fixture(bcrypt SOURCE "${runtime_tests}/bcrypt.c" LIBS "${kernel_lib}" "${guest_dir}/bcrypt.lib"
+    HEADERS "${api_header}" FLAGS -fno-unroll-loops)
+add_test(NAME win64_bcrypt COMMAND "${Python3_EXECUTABLE}"
+    "${runtime_tests}/bcrypt.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/bcrypt.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_bcrypt PROPERTIES TIMEOUT 40)

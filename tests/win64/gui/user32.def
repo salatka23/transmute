@@ -51,3 +51,31 @@ EXPORTS
     ScreenToClient
     IsChild
     CallWindowProcW
+    LoadMenuW
+    CreateMenu
+    CreatePopupMenu
+    IsMenu
+    DestroyMenu
+    GetMenuItemCount
+    GetMenuItemID
+    GetSubMenu
+    GetMenuState
+    GetMenuStringW
+    AppendMenuW
+    AppendMenuA
+    InsertMenuW
+    ModifyMenuW
+    DeleteMenu
+    RemoveMenu
+    CheckMenuItem
+    CheckMenuRadioItem
+    EnableMenuItem
+    InsertMenuItemW
+    GetMenuItemInfoW
+    SetMenuItemInfoW
+    GetMenu
+    SetMenu
+    DrawMenuBar
+    CreateAcceleratorTableW
+    DestroyAcceleratorTable
+    TranslateAcceleratorW

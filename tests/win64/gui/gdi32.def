@@ -11,3 +11,12 @@ EXPORTS
     GetDeviceCaps
     CreatePen
     GetObjectW
+    CreateFontW
+    CreateFontIndirectW
+    GetStockObject
+    SelectObject
+    GetTextMetricsW
+    GetTextExtentPoint32A
+    GetTextExtentExPointW
+    SaveDC
+    RestoreDC

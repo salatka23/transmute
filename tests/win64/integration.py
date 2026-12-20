@@ -8,6 +8,8 @@ import tempfile
 
 
 EXPECTED = {
+    "fonts": b"GUI font metrics and selection OK\n",
+    "menus": b"GUI menus, commands and resources OK\n",
     "shell": b"shell paths, argv and module addresses OK\n",
     "desktop": b"GUI virtual desktop, position and controls OK\n",
     "window": b"GUI callbacks, paint and pixels OK\n",
@@ -27,7 +29,7 @@ def run(runner, image, scratch):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "menus"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -42,6 +44,10 @@ def run(runner, image, scratch):
                 assert s["appkit_events"] >= 3 and s["paints"] >= 2, s
                 if image.stem == "edit":
                     assert (Path(root) / "editor-π.txt").read_bytes() == "Hi Ω🚀\r\nFX".encode("utf-16le")
+            if image.stem == "fonts":
+                assert s["windows"] == s["callbacks"] == 0, s
+            if image.stem == "menus":
+                assert s["windows"] == 1 and s["callbacks"] >= 8, s
             if image.stem == "desktop":
                 assert s["windows"] == 3 and s["callbacks"] > 0 and s["messages"] > 0, s
             if image.stem == "shell":

@@ -1,0 +1,431 @@
+#include "win64/gui/menus.hpp"
+
+#include "win64/runtime/files.hpp"
+#include "win64/runtime/resources.hpp"
+
+#include <algorithm>
+#include <map>
+#include <utility>
+#include <vector>
+
+namespace transmute::win64 {
+namespace {
+
+using Word = std::uint32_t;
+using Short = std::uint16_t;
+constexpr Word by_position = 0x400, popup = 0x10, separator = 0x800;
+constexpr Word checked = 8, disabled = 3, owner_draw = 0x100, bitmap = 4;
+constexpr Word type_bits = 0x6b64, state_bits = 0x108b;
+constexpr Word missing = 0xffffffff;
+constexpr unsigned max_depth = 64;
+constexpr Va max_template = 16u << 20;
+
+struct Item {
+    Word type{}, state{}, id{};
+    Va submenu{}, checked_bitmap{}, unchecked_bitmap{}, data{}, image{};
+    std::u16string text;
+};
+
+struct Info {
+    Word size{}, mask{}, type{}, state{}, id{}, pad{};
+    Va submenu{}, checked_bitmap{}, unchecked_bitmap{}, data{}, text{};
+    Word length{}, tail{};
+    Va image{};
+};
+struct Accelerator { std::uint8_t flags, pad; Short key, command; };
+static_assert(sizeof(Info) == 80 && sizeof(Accelerator) == 6);
+
+struct Menu {
+    Va parent{};
+    std::vector<Item> items;
+};
+struct Location { Va menu{}; std::size_t index{}; };
+struct Invalid { Word code; };
+
+struct Reader {
+    const Memory& memory;
+    Va cursor, end;
+    bool extended{};
+
+    template<class T> T get() {
+        if (cursor > end || end - cursor < sizeof(T)) throw Invalid{13};
+        auto value = memory.read<T>(cursor);
+        cursor += sizeof(T);
+        return value;
+    }
+    std::u16string title() {
+        std::u16string result;
+        while (auto ch = get<char16_t>()) {
+            if (result.size() == 65535) throw Invalid{13};
+            result.push_back(ch);
+        }
+        return result;
+    }
+    void align() { cursor = (cursor + 3) & ~Va{3}; }
+};
+
+Word copy_text(Call& c, Va target, Word capacity, const std::u16string& text) {
+    if (!target || !capacity) return Word(text.size());
+    auto copy = text.substr(0, capacity - 1);
+    c.memory.write(target, copy.c_str(), (copy.size() + 1) * 2);
+    return Word(copy.size());
+}
+
+Item legacy(Call& c, Word flags, Va id, Va text, bool ansi) {
+    Item result;
+    result.type = flags & type_bits;
+    result.state = flags & state_bits;
+    if (flags & popup) result.submenu = id;
+    else result.id = Word(id);
+    if (flags & bitmap) result.image = text;
+    else if (flags & owner_draw) result.data = text;
+    else if (!(flags & separator) && text) result.text = ansi ? utf16(c.narrow(text)) : c.wide(text);
+    return result;
+}
+
+Info info(Call& c, Va address) {
+    auto size = c.memory.read<Word>(address);
+    if (size != 72 && size != sizeof(Info)) throw Invalid{87};
+    Info result;
+    c.memory.read(address, &result, size);
+    return result;
+}
+
+void apply(Call& c, Item& item, const Info& data) {
+    if (data.mask & 1) item.state = data.state;
+    if (data.mask & 2) item.id = data.id;
+    if (data.mask & 4) item.submenu = data.submenu;
+    if (data.mask & 8) {
+        item.checked_bitmap = data.checked_bitmap;
+        item.unchecked_bitmap = data.unchecked_bitmap;
+    }
+    if (data.mask & 0x110) item.type = data.type;
+    if (data.mask & 0x20) item.data = data.data;
+    if (data.mask & 0x80) item.image = data.image;
+    if ((data.mask & 0x10) && (item.type & bitmap)) item.image = data.text;
+    else if ((data.mask & 0x10) && (item.type & owner_draw)) item.data = data.text;
+    else if (data.mask & 0x50) item.text = data.text ? c.wide(data.text) : std::u16string{};
+}
+
+void query(Call& c, const Item& item, Va address) {
+    auto data = info(c, address);
+    if (data.mask & 1) data.state = item.state;
+    if (data.mask & 2) data.id = item.id;
+    if (data.mask & 4) data.submenu = item.submenu;
+    if (data.mask & 8) {
+        data.checked_bitmap = item.checked_bitmap;
+        data.unchecked_bitmap = item.unchecked_bitmap;
+    }
+    if (data.mask & 0x110) data.type = item.type;
+    if (data.mask & 0x20) data.data = item.data;
+    if (data.mask & 0x80) data.image = item.image;
+    if ((data.mask & 0x10) && (item.type & (bitmap | owner_draw))) {
+        data.text = item.type & bitmap ? item.image : item.data;
+        data.length = 0;
+    } else if (data.mask & 0x50) data.length = copy_text(c, data.text, data.length, item.text);
+    c.memory.write(address, &data, data.size);
+}
+
+} // namespace
+
+struct Menus::Impl {
+    ResourceApi* resources;
+    std::map<Va, Menu> menus;
+    std::map<Va, std::vector<Accelerator>> keys;
+    Va next = 0x58000;
+
+    explicit Impl(ResourceApi* api) : resources(api) {}
+
+    Va issue() {
+        if (next == 0x5fe00) throw Invalid{8};
+        return next++;
+    }
+
+    Va create(Va parent = 0) {
+        auto handle = issue();
+        menus.emplace(handle, Menu{parent, {}});
+        return handle;
+    }
+
+    void erase(Va handle) {
+        auto found = menus.find(handle);
+        if (found == menus.end()) return;
+        auto& menu = found->second;
+        if (menu.parent) {
+            auto& owner = menus.at(menu.parent).items;
+            std::erase_if(owner, [&](const auto& item) { return item.submenu == handle; });
+        }
+        for (const auto& child : menu.items) if (child.submenu) {
+            menus.at(child.submenu).parent = 0;
+            erase(child.submenu);
+        }
+        menus.erase(found);
+    }
+
+    Location locate(Va handle, Word which, bool position, unsigned depth = 0) {
+        if (depth >= max_depth) throw Invalid{87};
+        const auto& items = menus.at(handle).items;
+        if (position) return which < items.size() ? Location{handle, which} : Location{};
+        for (unsigned i = 0; i < items.size(); ++i) {
+            if (items[i].id == which) return {handle, i};
+            if (items[i].submenu) {
+                auto where = locate(items[i].submenu, which, false, depth + 1);
+                if (where.menu) return where;
+            }
+        }
+        return {};
+    }
+
+    void update(Location where, Item value, bool insert) {
+        auto& items = menus.at(where.menu).items;
+        auto old = insert ? 0 : items[where.index].submenu;
+        if (value.submenu && value.submenu != old) {
+            if (!menus.contains(value.submenu) || menus.at(value.submenu).parent) throw Invalid{1401};
+            unsigned depth = 0;
+            for (Va p = where.menu; p; p = menus.at(p).parent)
+                if (p == value.submenu || ++depth >= max_depth) throw Invalid{87};
+        }
+        const auto child = value.submenu;
+        if (insert) items.insert(items.begin() + where.index, std::move(value));
+        else items[where.index] = std::move(value);
+        if (old && old != child) menus.at(old).parent = 0;
+        if (child) menus.at(child).parent = where.menu;
+    }
+
+    Va parse_menu(Reader& reader, Va parent, unsigned depth) {
+        if (depth >= max_depth) throw Invalid{13};
+        auto handle = create(parent);
+        auto& items = menus.at(handle).items;
+        for (;;) {
+            Item entry;
+            bool child, last;
+            if (reader.extended) {
+                reader.align();
+                entry.type = reader.get<Word>();
+                entry.state = reader.get<Word>();
+                entry.id = reader.get<Word>();
+                auto flags = reader.get<Short>();
+                child = flags & 1;
+                last = flags & 0x80;
+            } else {
+                auto flags = reader.get<Short>();
+                child = flags & popup;
+                last = flags & 0x80;
+                entry.type = flags & type_bits;
+                entry.state = flags & (state_bits & ~0x80u);
+                if (!child) entry.id = reader.get<Short>();
+            }
+            entry.text = reader.title();
+            if (child) {
+                if (reader.extended) { reader.align(); reader.get<Word>(); } // context help ID
+                entry.submenu = parse_menu(reader, handle, depth + 1);
+            } else if (!entry.id && entry.text.empty()) entry.type |= separator;
+            if (items.size() >= 65535) throw Invalid{13};
+            items.push_back(std::move(entry));
+            if (last) return handle;
+        }
+    }
+
+    Va parse(Call& c, Va address, Va length) {
+        if (!address || length > max_template || address >= (Va{1} << 47) || !length) throw Invalid{13};
+        auto before = next;
+        try {
+            Reader reader{c.memory, address, address + length};
+            auto version = reader.get<Short>();
+            auto skip = reader.get<Short>();
+            if (version > 1 || (version && skip < 4)) throw Invalid{13};
+            reader.extended = version == 1;
+            reader.cursor += skip;
+            return parse_menu(reader, 0, 0);
+        } catch (...) {
+            // A partial tree is never published, even when a nested title
+            // crosses the end of the resource or a protected guest page.
+            menus.erase(menus.lower_bound(before), menus.end());
+            next = before;
+            throw;
+        }
+    }
+
+    Va load(Call& c, Va module, Va name) {
+        if (!resources) throw Invalid{1812};
+        auto api = [&](std::string_view operation, std::initializer_list<Va> args) {
+            Call request(c.memory, args);
+            auto value = resources->dispatch(operation, request).value();
+            if (!value) throw Invalid{request.error() ? request.error() : 1812};
+            return value;
+        };
+        auto info = api("FindResourceW", {module, name, 4});
+        auto length = api("SizeofResource", {module, info});
+        auto data = api("LoadResource", {module, info});
+        return parse(c, api("LockResource", {data}), length);
+    }
+
+    Va change(Call& c, std::string_view name, Va handle) {
+        const auto which = Word(c.arg(1));
+        const auto flags = Word(c.arg(2));
+        bool extended = name == "InsertMenuItemW" || name == "SetMenuItemInfoW";
+        bool position = extended ? flags != 0 : (flags & by_position) != 0;
+        bool insert = name == "InsertMenuW" || name == "InsertMenuItemW";
+        auto where = locate(handle, which, position);
+        auto count = menus.at(handle).items.size();
+        if (!where.menu && insert && position && which >= count) where = {handle, count};
+        if (!where.menu) throw Invalid{1456};
+        Item value;
+        if (extended) {
+            if (!insert) value = menus.at(where.menu).items[where.index];
+            apply(c, value, info(c, c.arg(3)));
+        } else value = legacy(c, flags, c.arg(3), c.arg(4), false);
+        update(where, std::move(value), insert);
+        return 1;
+    }
+
+    Va invoke(std::string_view name, Call& c) {
+        if (name == "CreateMenu" || name == "CreatePopupMenu") return create();
+        auto handle = c.arg(0);
+        if (name == "LoadMenuW") return load(c, handle, c.arg(1));
+        if (name == "LoadMenuIndirectW") return parse(c, handle, max_template);
+        if (name == "IsMenu") return menus.contains(handle);
+        if (name == "CreateAcceleratorTableW") {
+            auto count = Word(c.arg(1));
+            if (!count || count > 32767) throw Invalid{87};
+            std::vector<Accelerator> entries(count);
+            c.memory.read(handle, entries.data(), entries.size() * sizeof(Accelerator));
+            auto result = issue();
+            keys.emplace(result, std::move(entries));
+            return result;
+        }
+        if (name == "DestroyAcceleratorTable") return keys.erase(handle);
+        if (!menus.contains(handle)) throw Invalid{1401};
+        if (name == "DestroyMenu") { erase(handle); return 1; }
+        auto& items = menus.at(handle).items;
+        if (name == "GetMenuItemCount") return items.size();
+        if (name == "AppendMenuW" || name == "AppendMenuA") {
+            auto value = legacy(c, Word(c.arg(1)), c.arg(2), c.arg(3), name.ends_with('A'));
+            update({handle, items.size()}, std::move(value), true);
+            return 1;
+        }
+        if (name == "InsertMenuW" || name == "ModifyMenuW" ||
+            name == "InsertMenuItemW" || name == "SetMenuItemInfoW") return change(c, name, handle);
+
+        auto which = Word(c.arg(1));
+        if (name == "GetMenuItemID") {
+            if (which >= items.size() || items[which].submenu) return missing;
+            return items[which].id;
+        }
+        if (name == "GetSubMenu") return which < items.size() ? items[which].submenu : 0;
+        if (name == "CheckMenuRadioItem") {
+            auto end = Word(c.arg(2)), target = Word(c.arg(3));
+            bool position = c.arg(4) & by_position, set = false;
+            for (unsigned i = 0; i < items.size(); ++i) {
+                auto& item = items[i];
+                auto key = position ? i : item.id;
+                if (key < which || key > end || (item.type & separator)) continue;
+                if (key == target) { item.state |= checked; item.type |= 0x200; set = true; }
+                else item.state &= ~checked;
+            }
+            return set;
+        }
+        Word flags = Word(c.arg(name == "GetMenuStringW" ? 4 : 2));
+        bool position = name == "GetMenuItemInfoW" ? flags != 0 : (flags & by_position) != 0;
+        auto where = locate(handle, which, position);
+        if (!where.menu) throw Invalid{1456};
+        auto& owner = menus.at(where.menu).items;
+        auto& item = owner[where.index];
+        if (name == "GetMenuItemInfoW") {
+            query(c, item, c.arg(3));
+            return 1;
+        }
+        if (name == "GetMenuStringW") return copy_text(c, c.arg(2), Word(c.arg(3)), item.text);
+        if (name == "GetMenuState") {
+            auto state = item.type | item.state;
+            if (!item.submenu) return state;
+            return ((state | popup) & 0xff) | ((menus.at(item.submenu).items.size() & 0xff) << 8);
+        }
+        if (name == "CheckMenuItem" || name == "EnableMenuItem") {
+            auto mask = name == "CheckMenuItem" ? checked : disabled;
+            auto was = item.state & mask;
+            item.state = (item.state & ~mask) | (flags & mask);
+            return was;
+        }
+        if (name == "SetMenuItemBitmaps") {
+            item.unchecked_bitmap = c.arg(3);
+            item.checked_bitmap = c.arg(4);
+            return 1;
+        }
+        if (name == "DeleteMenu" || name == "RemoveMenu") {
+            auto sub = item.submenu;
+            owner.erase(owner.begin() + where.index);
+            if (sub) {
+                menus.at(sub).parent = 0;
+                if (name == "DeleteMenu") erase(sub);
+            }
+            return 1;
+        }
+        throw std::logic_error("unrecognized menu operation");
+    }
+};
+
+Menus::Menus(ResourceApi* api) : impl_(std::make_unique<Impl>(api)) {}
+Menus::~Menus() = default;
+
+bool Menus::contains(Va menu) const { return impl_->menus.contains(menu); }
+
+bool Menus::destroy(Va menu) {
+    if (!contains(menu)) return false;
+    impl_->erase(menu);
+    return true;
+}
+
+unsigned Menus::command(Va handle, unsigned message, Va key) const {
+    auto table = impl_->keys.find(handle);
+    if (table == impl_->keys.end()) return 0;
+    bool vk = message == 0x100 || message == 0x104;
+    bool alt = message == 0x104 || message == 0x106;
+    if (!vk && message != 0x102 && message != 0x106) return 0;
+    for (auto k : table->second)
+        if (k.key == key && vk == bool(k.flags & 1) && alt == bool(k.flags & 16) && !(k.flags & 12))
+            return k.command;
+    return 0;
+}
+
+bool Menus::enabled(Va menu, unsigned id) {
+    if (!contains(menu)) return true;
+    auto where = impl_->locate(menu, id, false);
+    return !where.menu || !(impl_->menus.at(where.menu).items[where.index].state & disabled);
+}
+
+Va Menus::load(Call& c, Va module, Va name) {
+    try { return impl_->load(c, module, name); }
+    catch (const Invalid& e) { c.error(e.code); return 0; }
+    catch (const MemoryFault&) { c.error(998); return 0; }
+}
+
+bool Menus::supports(std::string_view name) {
+    constexpr std::string_view names[]{
+        "CreateMenu", "CreatePopupMenu", "DestroyMenu", "IsMenu", "LoadMenuW", "LoadMenuIndirectW",
+        "AppendMenuW", "AppendMenuA", "InsertMenuW", "ModifyMenuW", "DeleteMenu", "RemoveMenu",
+        "GetMenuItemCount", "GetMenuItemID", "GetSubMenu", "GetMenuStringW", "GetMenuState",
+        "InsertMenuItemW", "SetMenuItemInfoW", "GetMenuItemInfoW", "SetMenuItemBitmaps",
+        "CheckMenuItem", "CheckMenuRadioItem", "EnableMenuItem",
+        "CreateAcceleratorTableW", "DestroyAcceleratorTable"
+    };
+    return std::ranges::find(names, name) != std::end(names);
+}
+
+std::optional<Va> Menus::dispatch(std::string_view name, Call& c) {
+    if (!supports(name)) return std::nullopt;
+    try {
+        return impl_->invoke(name, c);
+    } catch (const Invalid& e) {
+        c.error(e.code);
+    } catch (const MemoryFault&) {
+        c.error(998);
+    } catch (const FileError& e) {
+        c.error(e.code);
+    }
+    if (name == "GetMenuItemCount" || name == "GetMenuItemID" || name == "GetMenuState" ||
+        name == "CheckMenuItem" || name == "EnableMenuItem") return missing;
+    return 0;
+}
+
+} // namespace transmute::win64

@@ -14,6 +14,14 @@ struct Rect {
     bool contains(int x, int y) const { return x >= left && x < right && y >= top && y < bottom; }
 };
 struct Size { int width, height; };
+struct Style {
+    int height{-13}, weight{400};
+    bool mono{}, italic{}, underline{}, strike{};
+};
+struct Metrics {
+    int ascent, descent, leading, em, average, maximum;
+};
+Metrics metrics(Style style);
 
 bool main_thread();
 void signal(); // Thread-safe AppKit wakeup for a posted guest message.
@@ -30,9 +38,9 @@ public:
     void reframe(int x, int y, int width, int height);
     Color pixel(int x, int y) const;
     void fill(Rect area, Color color);
-    Size measure(std::u16string_view text) const;
+    Size measure(std::u16string_view text, Style style = {}, std::span<int> widths = {}) const;
     void text(std::span<const Rect> clip, int x, int y, std::u16string_view text,
-              Color ink, Color background, bool opaque);
+              Color ink, Color background, bool opaque, Style style = {});
     void present();
 
 private:

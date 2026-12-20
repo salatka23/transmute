@@ -30,27 +30,73 @@ void check_hidden(NSPanel* panel) {
 
 // CoreText owns font selection, glyph shaping and measurement. Never load a
 // font path provided by the guest or copy a system font into its prefix.
+struct Face {
+    CTFontRef font;
+
+    explicit Face(Style style) {
+        auto kind = style.mono ? kCTFontUIFontUserFixedPitch : kCTFontUIFontSystem;
+        auto requested = std::clamp(style.height, -1024, 1024);
+        CGFloat points = requested ? std::abs(requested) : 13;
+        font = CTFontCreateUIFontForLanguage(kind, points, nullptr);
+        if (!font) throw std::runtime_error("CoreText system font unavailable");
+        if (requested > 0) {
+            // Positive LOGFONT height requests a cell, negative requests em.
+            auto cell = CTFontGetAscent(font) + CTFontGetDescent(font);
+            if (cell > 0) {
+                auto scaled = std::max<CGFloat>(1, std::floor(points * points / cell));
+                replace(CTFontCreateCopyWithAttributes(font, scaled, nullptr, nullptr));
+            }
+        }
+        CTFontSymbolicTraits traits = 0;
+        if (style.weight >= 600) traits |= kCTFontTraitBold;
+        if (style.italic) traits |= kCTFontTraitItalic;
+        if (traits) replace(CTFontCreateCopyWithSymbolicTraits(font, 0, nullptr, traits, traits));
+    }
+
+    void replace(CTFontRef other) {
+        if (!other) return;
+        CFRelease(font);
+        font = other;
+    }
+
+    ~Face() { CFRelease(font); }
+};
+
 struct Line {
     CTLineRef line;
     CGFloat ascent{}, descent{}, leading{};
     Size size;
 
-    explicit Line(std::u16string_view text) {
+    Line(std::u16string_view text, Style style) {
+        Face face(style);
         auto source = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(text.data())
                                                    length:text.size()];
         auto attributed = [[NSAttributedString alloc] initWithString:source attributes:@{
-            NSFontAttributeName: [NSFont systemFontOfSize:13],
+            (__bridge NSString*)kCTFontAttributeName: (__bridge id)face.font,
+            (__bridge NSString*)kCTUnderlineStyleAttributeName: @(style.underline ? 1 : 0),
             (__bridge NSString*)kCTForegroundColorFromContextAttributeName: @YES
         }];
         line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attributed);
         if (!line) throw std::runtime_error("CoreText line creation failed");
         const auto width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-        size = {int(std::ceil(width)), int(std::ceil(ascent + descent + leading))};
+        size = {int(std::ceil(width)),
+                int(std::ceil(CTFontGetAscent(face.font))) + int(std::ceil(CTFontGetDescent(face.font)))};
     }
     ~Line() { CFRelease(line); }
 };
 
 } // namespace
+
+Metrics metrics(Style style) {
+    @autoreleasepool {
+        Face face(style);
+        const auto font = face.font;
+        const auto average = std::max(1, Line(u"x", style).size.width);
+        return {int(std::ceil(CTFontGetAscent(font))), int(std::ceil(CTFontGetDescent(font))),
+                int(std::ceil(CTFontGetLeading(font))), int(std::round(CTFontGetSize(font))),
+                average, std::max(average, int(std::ceil(CTFontGetBoundingBox(font).size.width)))};
+    }
+}
 
 bool main_thread() { return pthread_main_np() != 0; }
 
@@ -186,18 +232,21 @@ void Surface::fill(Rect area, Color color) {
     CGContextFillRect(impl_->context, cg_rect(area));
 }
 
-Size Surface::measure(std::u16string_view text) const {
+Size Surface::measure(std::u16string_view text, Style style, std::span<int> widths) const {
     @autoreleasepool {
-        return Line(text).size;
+        Line shaped(text, style);
+        for (std::size_t i = 0; i < widths.size() && i < text.size(); ++i)
+            widths[i] = int(std::ceil(CTLineGetOffsetForStringIndex(shaped.line, i + 1, nullptr)));
+        return shaped.size;
     }
 }
 
 void Surface::text(std::span<const Rect> clip, int x, int y, std::u16string_view text,
-                   Color ink, Color background, bool opaque) {
+                   Color ink, Color background, bool opaque, Style style) {
     if (clip.empty() || text.empty()) return;
     @autoreleasepool {
         auto context = impl_->context;
-        Line shaped(text);
+        Line shaped(text, style);
         CGContextSaveGState(context);
         CGContextBeginPath(context);
         for (auto r : clip) CGContextAddRect(context, cg_rect(r));
@@ -211,6 +260,7 @@ void Surface::text(std::span<const Rect> clip, int x, int y, std::u16string_view
         CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
         CGContextSetTextPosition(context, x, y + shaped.ascent);
         CTLineDraw(shaped.line, context);
+        if (style.strike) CGContextFillRect(context, CGRectMake(x, y + shaped.ascent * .6, shaped.size.width, 1));
         CGContextRestoreGState(context);
     }
 }

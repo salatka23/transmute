@@ -143,7 +143,7 @@ bool Runtime::supports(std::string_view name) {
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        Graphics::supports(name) || shell_supports(name) || Environment::supports(name) || ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) || Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
+        Digests::supports(name) || Graphics::supports(name) || shell_supports(name) || Environment::supports(name) || ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) || Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
@@ -257,6 +257,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Environment::supports(name)) result = env_.dispatch(name,call);
     if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,call);
     if (!result && VersionApi::supports(name)) result = version_.dispatch(name,call);
+    if (!result && Digests::supports(name)) result = digests_.dispatch(name,call);
     if (!result && service.library=="d3d11.dll") result = graphics_.dispatch(name,call);
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
     if (!result && Automation::supports(name)) result = automation_.dispatch(name,call);
