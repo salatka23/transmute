@@ -306,7 +306,31 @@ void Com::bind_shell(const RegisterService& service) {
     shell_=std::make_shared<Shell>(*this);
     for (unsigned i=0;i<shell_->slots.size();++i)
         shell_->slots[i]=service(std::string(prefix)+std::to_string(i));
+    bind_dialogs(service);
 }
+
+std::optional<std::u16string> Com::item_path(Va item) {
+    std::lock_guard lock(shell_->mutex);
+    const auto it=shell_->items.find(item);
+    if (it==shell_->items.end()) return {};
+    return it->second->path;
+}
+
+unsigned Com::create_item(Memory& memory,std::u16string path,Va out) {
+    if (!out) return bad_pointer;
+    memory.write<Va>(out,0);
+    std::lock_guard lock(shell_->mutex);
+    return shell_->publish(memory,std::move(path),item_id,out);
+}
+
+void Com::drop_item(Memory& memory,Va item) {
+    std::lock_guard lock(shell_->mutex);
+    const std::array args{item};
+    Call release(memory,args);
+    shell_->invoke(release,2);
+}
+
+unsigned Com::item_attributes(std::u16string_view path) { return shell_->attributes(path); }
 
 std::optional<Va> Com::shell(std::string_view name,Call& c) {
     if (!name.starts_with(prefix) && !shell_supports(name)) return std::nullopt;

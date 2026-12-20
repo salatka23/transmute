@@ -82,6 +82,14 @@ private:
     struct Shell;
     std::shared_ptr<Shell> shell_;
     void bind_shell(const RegisterService& service);
+    std::optional<std::u16string> item_path(Va item);
+    unsigned create_item(Memory& memory,std::u16string path,Va out);
+    void drop_item(Memory& memory,Va item);
+    unsigned item_attributes(std::u16string_view path);
+    struct Dialogs;
+    std::shared_ptr<Dialogs> dialogs_;
+    void bind_dialogs(const RegisterService& service);
+    Va dialog_call(std::string_view name,Call& call);
     Va create_instance_{};
     std::shared_ptr<NativeStreams> streams_;
     VirtualMemory& vm_;

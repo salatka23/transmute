@@ -52,6 +52,11 @@ public:
     // File dialogs share the guest process's drive and current directory.
     void bind_files(Files& files);
 
+    // Shell pickers share the standard dialog's explicit offscreen events.
+    unsigned choose_path(Call&, Va owner, std::u16string_view title,
+                         std::u16string_view action, std::u16string& field, std::u16string_view label);
+    unsigned confirm_replace(Call&, Va owner, std::u16string_view path);
+
     // Safe for shell lookups on workers. This does not create a host DC,
     // start AppKit or touch a window. Only the returned HICON is owned.
     shell_images::Handles shell_icon(shell_images::Glyph glyph, unsigned flags);

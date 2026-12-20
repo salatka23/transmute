@@ -4199,6 +4199,32 @@ Gui::Gui() : Gui(nullptr) {}
 Gui::Gui(ResourceApi* resources) : impl_(std::make_unique<Impl>(resources)) {}
 Gui::~Gui() = default;
 void Gui::bind_files(Files& files) { impl_->files = &files; }
+
+unsigned Gui::choose_path(Call& c, Va owner, std::u16string_view title,
+                          std::u16string_view action, std::u16string& field, std::u16string_view label) {
+    if (!offscreen::main_thread()) return unsigned(fail(c,1444));
+    Impl::Constructing building(impl_->constructing);
+    dialogs::Task task;
+    task.parent=owner;
+    task.title=title;
+    task.content=label;
+    task.buttons={{1,std::u16string(action)},{2,u"Cancel"}};
+    try { return unsigned(impl_->scripted_choice(c,std::move(task),&field)); }
+    catch (const regions::Limit&) { return unsigned(fail(c,8)); }
+}
+
+unsigned Gui::confirm_replace(Call& c, Va owner, std::u16string_view path) {
+    if (!offscreen::main_thread()) return unsigned(fail(c,1444));
+    Impl::Constructing building(impl_->constructing);
+    dialogs::Task task;
+    task.parent=owner;
+    task.title=u"Confirm Save As";
+    task.content=path;
+    task.buttons={{6,u"Yes"},{7,u"No"}};
+    try { return unsigned(impl_->scripted_choice(c,std::move(task))); }
+    catch (const regions::Limit&) { return unsigned(fail(c,8)); }
+}
+
 shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) {
     return impl_->bitmaps.shell_icon(glyph,flags);
 }
