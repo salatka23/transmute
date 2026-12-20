@@ -2,7 +2,7 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `e2739b5b` passed 145, failed 0, skipped 0 in 233.42 s. It includes official x64 Notepad++ editing, 7-Zip install and removal, Node JavaScript, WebAssembly, shared-memory workers and asynchronous file I/O in both engines. The later panel and input changes at `8911df43` passed 45 targeted checks. Run these commands from the repository root.
+**Latest clean Release gate** at `c705b116` passed 165, failed 0, skipped 0 in 277.20 s. It includes Notepad++ editing, 7-Zip install and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. Through `ebb784b5` the subsequent cancellation, C++ threading, exception state and stream redirection suites passed 27, 32, 26 and 66 targeted tests respectively. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
@@ -21,7 +21,21 @@ git log --oneline 00745dbc..HEAD
 
 Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The installer, SQLite, Notepad++ and Node tests skip when the corresponding executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
 
-## Guest window demo
+## Measuring compatibility
+
+`--inspect-imports` reads a single AMD64 PE from disk. It shares the runner's import resolver, including DLL ownership, aliases, data exports and ordinals. It never creates a prefix or calls any guest code. The optional report groups missing native exports by the number of images importing them.
+
+```sh
+build-darwin/transmute-win64 --inspect-imports artifacts/win64/node/node.exe
+python3 -B scripts/win64/import-coverage.py build-darwin/transmute-win64 \
+  artifacts/win64/node/node.exe artifacts/win64/notepad/notepad++.exe \
+  artifacts/win64/7zip/x64/7za.exe artifacts/win64/7zip/7z2606-x64.exe \
+  artifacts/win64/sqlite/sqlite3.exe
+```
+
+At `c705b116`, the five images above imported 415, 633, 145, 76 and 147 slots respectively. The number of missing native bindings was 143, 85, 6, 3 and 10. A separate local survey that also included selected 7-Zip, Blender, Python, TBB and multimedia images found 1,203 distinct missing native exports across 29 files. `UnhandledExceptionFilter` was imported by 22. This sample is biased toward desktop and media workloads. External DLL names are reported separately because the application may supply them. Delay imports may never execute. Neither import counts nor a single successful launch measure full compatibility. The execution tests below exercise specific behavior.
+
+## Optional guest window presentation
 
 The default is offscreen. The following manual command opts in to a non-activating NSPanel with a Windows x64 text field, button and color swatch. Leave off `--show-window` for automated runs and use `ctest --test-dir build-darwin -R 'win64_(m5_viewer|presentation_tests)' -V`. No visible panel was ordered during engineering. Native onscreen presentation still needs manual verification.
 
@@ -46,6 +60,7 @@ python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 v8 --engine j
 python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 wasm --engine jit
 python3 -B tests/win64/corpus/node_files.py build-darwin/transmute-win64 --engine jit
 python3 -B tests/win64/corpus/node_workers.py build-darwin/transmute-win64 --engine jit
+python3 -B tests/win64/corpus/node_spawn.py build-darwin/transmute-win64 --engine jit
 ctest --test-dir build-darwin -V -R 'win64_m6_7zip_setup|win64_m4_sqlite'
 ```
 
@@ -83,6 +98,8 @@ In the `e2739b5b` clean run two Windows Node V8 isolates exchanged a SharedArray
 | wasm | `win32 x64 3380997205` | 105,588,929 | 12,822,952 | 5 | 0 |
 
 An earlier V8 run produced the correct output with one unwanted interpreter step. The regression changes guest code during translation. The JIT checks the page generation again after publishing and retries stale translations. Retries are bounded and reported separately.
+
+The Windows Node child-process test checks Unicode arguments, the working directory, distinct environment variables, three redirected streams and a full 32-bit child exit code of `0x12345678`. At `c705b116` the parent returned 0 after 101,454,660 JIT instructions, 3,093,827 of them from generated guest code. The child ran another 95,127,813. Both reported zero fallback, interpreted instructions and exceptions. Elapsed time was 4,789.94 ms on the JIT and 24,031.25 ms in the interpreter. These are individual integration test timings.
 
 The separate Node file application runs from a Unicode path, writes 39 UTF-8 bytes, verifies size, renames, and reads synchronously and asynchronously. At `4304606f` it retired 94,560,385 JIT instructions, 2,189,420 of those from guest-generated code, with nine workers, 44 callbacks and zero fallback.
 
@@ -145,6 +162,12 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `688ac71b`, `1d72afcb`, `d9d2d3f2`, `a72fbda8`, `89b9aca7` | SIMD and x87 exceptions, memory alignment, REP fault restart and independent vector byte searches |
 | `09753c77`, `e2739b5b`, `9b2863d8`, `d33a837c`, `f2ffcdf9` | V8 isolates, versioned CRT, floating-point service arguments, DLL startup, page-bounded strings and standard streams |
 | `8911df43` | Interactive viewer and opt-in AppKit presentation |
+| `ce16268f`, `e585a9d0`, `d537253a`, `8e716af3` | GLU transforms, private assembly manifests, ANSI paths, Node child process and IOCP pipe verification |
+| `6c557b2f`, `ce32ac12`, `e7a3d7f8` | Thread CPU time, security descriptor layouts, MSVC RTTI storage and scoped cleanup |
+| `28353e81`, `7930f0a8`, `9c0b8b44`, `ba37f327` | F16C, fused multiply-add exception priority, CPUID gates for MOVBE, BMI1/2, ADX and FMA3 |
+| `4a10066c`, `9409ca8f`, `c705b116` | Wide CRT streams and file descriptors, fixed-function WGL and import coverage. Hidden CGL drew 9,216 checked pixels with 261,179 x64 instructions and 3,217 services per engine |
+| `55135532`, `0efaf116`, `0decfaee`, `ebb784b5` | Interruptible pipes, mixed waits, MSVCP mutexes and conditions, x87 CONTEXT and redirected standard streams |
+| `34243a7d` | Read-only datafile and image resource handles for PE32 and PE32+, including no DLL initialization, no executable permission and in-process share checks. 45 targeted passes |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
@@ -187,10 +210,14 @@ These are isolated microbenchmarks on this M1. They exclude loading and applicat
 
 The 722-form NEON FP regression measured 345.318 ms before the exception fix and 349.879 ms afterward over seven pairs. Ranges overlapped and a speculative fast path was dropped. REP string restart tests reduced emitted bytes from 480 to 464, with no speed gain distinguishable from timing noise.
 
+A separate set of 131,071-round loops showed how much performance still depends on the instruction mix. Nine quiet alternating pairs verified all checksums with zero interpreter fallback. VADDPS and VFMADD231PS register loops ran at 1.194% and 1.799% of native. Indexed VADDPS, VFMADD231PS and VPADDD ran at 1.081%, 1.078% and 0.849%. Indexed FMA used 169.541 µs native, 15,819.833 µs cold JIT, 15,757.500 µs warm JIT and 67,665.375 µs warm interpreter. The JIT range was 1.070–1.116%, peak RSS 7,258,112 bytes. These still return to the dispatcher about once per iteration. The exploratory harness is in the ignored `build-oracle/loop-audit` directory. The four faster kernels above do not establish an overall application speed.
+
 ## Current blockers and next steps
 
-1. Reach an unmodified Windows Blender version report and then an owned background Cycles CPU render. [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) initializes the CPU check DLL and stops resolving `tbb12.dll` from a private assembly. [2.79b](https://download.blender.org/release/Blender2.79/) now reaches `Secur32.dll!AcquireCredentialsHandleA` while binding FFmpeg. Both builds remain in startup. No render or interactive viewport is verified.
-2. Finish child-process pipes in Node and verify asynchronous completion, cancellation, child job lifetime and exact redirected data. The installed 7-Zip File Manager still needs `shell32.dll!SHGetFileInfoW`.
-3. Extend measured coverage to FP memory loops and application workloads. Check F16C, graphics contexts and guest-JIT memory costs. General installers, games, Chrome, Electron, .NET and full ISA and API coverage remain open.
+1. Close recurring Win32 and C/C++ runtime gaps across applications. Start with exception filters, guest I/O, locale and conversion routines, and MSVC C++ unwinding. The unmodified CPython 3.5.3 DLL reaches `msvcr120.dll!_vsnprintf`. The installed 7-Zip File Manager needs `shell32.dll!SHGetFileInfoW`.
+2. Finish rollback on failed DllMain, TLS and DLL dependency lifetimes. Extend resource file sharing checks across processes. Add precise fast-fail and privileged instruction results. Continue testing real guest-generated code, mixed process waits and thread teardown.
+3. Validate deployment against earlier macOS targets and expand quiet compute measurements to floating-point and vector-memory workloads. Only one physical Apple M1 has been exercised. Broader graphics, audio, COM, .NET, Electron, Chrome, games, installer families and general application compatibility remain open.
+
+[Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
 
 The guest is offline. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
