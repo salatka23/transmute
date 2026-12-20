@@ -366,11 +366,12 @@ void Surface::write(Rect r, std::span<const Color> pixels) {
     }
 }
 
-bool Surface::load_bitmap(std::span<const std::uint8_t> bmp) {
+bool Surface::load_bitmap(std::span<const std::uint8_t> bytes,
+                          std::span<std::uint8_t> premultiplied_rgba) {
     @autoreleasepool {
         // The PE parser has already validated depth, dimensions and payload.
         // Decode bytes only. No path, URL, clipboard or desktop image source.
-        auto data = CFDataCreateWithBytesNoCopy(nullptr, bmp.data(), bmp.size(), kCFAllocatorNull);
+        auto data = CFDataCreateWithBytesNoCopy(nullptr, bytes.data(), bytes.size(), kCFAllocatorNull);
         if (!data) return false;
         auto source = CGImageSourceCreateWithData(data, nullptr);
         CFRelease(data);
@@ -379,16 +380,21 @@ bool Surface::load_bitmap(std::span<const std::uint8_t> bmp) {
         CFRelease(source);
         if (!image) return false;
         const auto r = area();
-        const bool valid = CGImageGetWidth(image) == std::size_t(r.right) &&
+        auto context = impl_->context;
+        const auto size = CGBitmapContextGetBytesPerRow(context) * r.bottom;
+        const bool valid = (premultiplied_rgba.empty() || premultiplied_rgba.size() == size) &&
+                           CGImageGetWidth(image) == std::size_t(r.right) &&
                            CGImageGetHeight(image) == std::size_t(r.bottom);
         if (valid) {
-            auto context = impl_->context;
             CGContextSaveGState(context);
+            if (!premultiplied_rgba.empty()) CGContextSetBlendMode(context, kCGBlendModeCopy);
             CGContextTranslateCTM(context, 0, r.bottom);
             CGContextScaleCTM(context, 1, -1);
             CGContextSetInterpolationQuality(context, kCGInterpolationNone);
             CGContextDrawImage(context, cg_rect(r), image);
             CGContextRestoreGState(context);
+            if (!premultiplied_rgba.empty())
+                std::memcpy(premultiplied_rgba.data(), CGBitmapContextGetData(context), size);
         }
         CGImageRelease(image);
         return valid;

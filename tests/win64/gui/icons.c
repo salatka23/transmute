@@ -15,6 +15,7 @@ IMPORT u32 GetPixel(handle,int,int);
 IMPORT int PatBlt(handle,int,int,int,int,u32);
 IMPORT handle LoadImageW(handle,const u16*,u32,int,int,u32);
 IMPORT handle LoadIconW(handle,const u16*);
+IMPORT u32 LoadIconWithScaleDown(handle,const u16*,int,int,handle*);
 IMPORT int GetIconInfo(handle,icon_info*);
 IMPORT handle CreateIconIndirect(const icon_info*);
 IMPORT int DestroyIcon(handle);
@@ -63,6 +64,25 @@ int entry(void) {
     if (!cursor || !DeleteObject(details.color) || !DeleteObject(details.mask) ||
         !GetIconInfo(cursor,&details) || details.icon || details.x != 2 || details.y != 3 ||
         !DeleteObject(details.color) || !DeleteObject(details.mask) || !DestroyCursor(cursor)) return 10;
+    // PNG RT_ICONs use a single top-down straight RGBA image with no AND
+    // mask. A 128/255 green source over white must produce (127,255,127).
+    handle png, direct = LoadImageW(self,ID(102),1,16,16,0);
+    if (!direct || LoadIconWithScaleDown(self,ID(102),16,16,&png) || !png) return 13;
+    if (!PatBlt(b,0,0,4,2,WHITENESS) || !DrawIconEx(b,0,0,direct,2,2,0,0,3) ||
+        !DrawIconEx(b,2,0,png,2,2,0,0,3) || !DestroyIcon(png) || !DestroyIcon(direct)) return 14;
+    for (int x = 0; x < 4; x += 2)
+        if (GetPixel(b,x,0) != WHITE || GetPixel(b,x+1,0) != RED ||
+            GetPixel(b,x,1) != 0x7fff7f || GetPixel(b,x+1,1) != BLUE) return 15;
+    for (int i = 103; i <= 105; ++i) {
+        png = (handle)1;
+        if (!LoadIconWithScaleDown(self,ID(i),16,16,&png) || png ||
+            LoadImageW(self,ID(i),1,16,16,0)) return 16;
+    }
+    // The closer 2x2 DIB contains opaque green, so this also proves that
+    // LoadIconWithScaleDown chose to reduce the larger PNG rather than enlarge.
+    if (LoadIconWithScaleDown(self,ID(106),4,4,&png) || !png ||
+        !PatBlt(b,0,0,4,2,WHITENESS) || !DrawIconEx(b,0,0,png,2,2,0,0,3) ||
+        GetPixel(b,0,1) != 0x7fff7f || !DestroyIcon(png)) return 17;
     if (SelectObject(b,old) != target || !DeleteObject(target) || !DeleteDC(b) || !ReleaseDC(0,screen))
         return 11;
     return PRINT("GUI icons and guest cursors OK\n") ? 0 : 12;

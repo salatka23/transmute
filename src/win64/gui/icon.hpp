@@ -4,7 +4,9 @@
 #include "win64/memory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -46,13 +48,76 @@ inline std::optional<Entry> choose(Memory& memory, Va data, Va length, int width
     return selected;
 }
 
+// A PNG RT_ICON has no doubled height or separate mask. Bound dimensions,
+// check framing and CRCs, and keep only the image chunks before calling
+// ImageIO. No metadata, color profile or path is needed for a guest icon.
+inline std::vector<offscreen::Color> png(Memory& m, Va data, Va size, Entry entry) {
+    if (size < 57 || size > (4u << 20)) return {};
+    std::vector<std::uint8_t> bytes(size);
+    m.read(data, bytes.data(), bytes.size());
+    auto be = [&](std::size_t i) {
+        return (unsigned(bytes[i]) << 24) | (bytes[i+1] << 16) | (bytes[i+2] << 8) | bytes[i+3];
+    };
+    if (be(0) != 0x89504e47 || be(4) != 0x0d0a1a0a || be(8) != 13 || be(12) != 0x49484452 ||
+        be(16) != unsigned(entry.width) || be(20) != unsigned(entry.height)) return {};
+    static constexpr auto table = [] {
+        std::array<unsigned, 256> result{};
+        for (auto i = 0u; i < result.size(); ++i) {
+            auto value = i;
+            for (int j = 0; j < 8; ++j) value = (value >> 1) ^ ((value & 1) ? 0xedb88320u : 0);
+            result[i] = value;
+        }
+        return result;
+    }();
+    std::size_t kept = 8;
+    bool image{}, end{};
+    for (std::size_t pos = 8; pos < size;) {
+        if (size - pos < 12 || end) return {};
+        const auto length = be(pos);
+        if (length > size - pos - 12) return {};
+        const auto type = be(pos + 4);
+        const auto limit = pos + 8 + length;
+        auto crc = ~0u;
+        for (auto i = pos + 4; i < limit; ++i) crc = table[(crc ^ bytes[i]) & 255] ^ (crc >> 8);
+        if (~crc != be(limit)) return {};
+        if (type == 0x49484452 && pos != 8) return {}; // IHDR
+        if (type == 0x49444154 && length) image = true; // IDAT
+        if (type == 0x49454e44) { // IEND
+            if (length || !image) return {};
+            end = true;
+        }
+        if (!(type & 0x20000000) || type == 0x74524e53) { // critical chunks and tRNS
+            std::memmove(bytes.data() + kept, bytes.data() + pos, length + 12);
+            kept += length + 12;
+        }
+        pos = limit + 4;
+    }
+    if (!end) return {};
+    bytes.resize(kept);
+    offscreen::Surface surface(entry.width, entry.height, nullptr, 0, 0, true);
+    std::vector<offscreen::Color> output(entry.width * entry.height);
+    std::vector<std::uint8_t> rgba(output.size() * 4);
+    if (!surface.load_bitmap(bytes, rgba)) return {};
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        auto pixel = rgba.data() + i * 4;
+        const unsigned a = pixel[3];
+        if (!a) { output[i] = 0xffffffff; continue; }
+        auto straight = [&](unsigned channel) { return std::min(255u, (channel * 255 + a / 2) / a); };
+        output[i] = straight(pixel[0]) | (straight(pixel[1]) << 8) | (straight(pixel[2]) << 16) |
+                    ((a == 255 ? 0u : a) << 24);
+    }
+    return output;
+}
+
 // Win32's bitmap icon encodes the XOR plane followed by a one-bit AND mask.
 // The header's doubled height includes both planes. An alpha-bearing BGRA
 // image takes precedence over its legacy mask. COLORREF's high byte is free
 // for partial opacity; 0xffffffff is reserved for transparent pixels.
 inline std::vector<offscreen::Color> decode(Memory& m, Va data, Va size, Entry entry) {
     const auto w = entry.width, h = entry.height;
-    if (size < 40 || entry.bytes != size || m.read<unsigned>(data) != 40 ||
+    if (size < 40 || entry.bytes != size || w < 1 || h < 1 || w > 256 || h > 256) return {};
+    if (m.read<unsigned>(data) == 0x474e5089) return png(m, data, size, entry);
+    if (m.read<unsigned>(data) != 40 ||
         m.read<int>(data + 4) != w || m.read<int>(data + 8) != h * 2 ||
         m.read<std::uint16_t>(data + 12) != 1 || m.read<unsigned>(data + 16) != 0) return {};
     const auto depth = m.read<std::uint16_t>(data + 14);
