@@ -18,6 +18,7 @@ class File;
 namespace darwin {
 
 std::optional<std::u16string> inherited_environment();
+int inherited_image_descriptor();
 
 class Pipe {
 public:

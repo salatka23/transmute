@@ -44,6 +44,7 @@ void Runtime::environment() {
     memory_.write<unsigned>(peb+0x118,10);
     memory_.write<std::uint16_t>(peb+0x120,19045);
     image_name_ = u"C:\\" + utf16(options_.image.filename().string());
+    library_paths_.initialize(image_name_,options_.image);
     std::u16string command = quote(image_name_);
     if (!options_.command_line.empty()) command = utf16(options_.command_line);
     else for (const auto& value : options_.arguments) command += u" " + quote(utf16(value));
@@ -143,7 +144,12 @@ bool Runtime::supports(std::string_view name) {
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        Digests::supports(name) || Graphics::supports(name) || shell_supports(name) || Environment::supports(name) || ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) || Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
+        Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
+        Graphics::supports(name) || shell_supports(name) || Environment::supports(name) ||
+        ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
+        Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
+        ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) ||
+        FileApi::supports(name) || Registry::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
@@ -251,6 +257,8 @@ void Runtime::dispatch(GuestThread& t) {
     auto result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
     if (!result) result = exception_api(name,call,t);
+    if (!result) result = library_paths_.dispatch(name,call);
+    if (!result) result = streams_.dispatch(name,call,t.cpu.gs_base);
     if (!result) result = crt_api(name,call,t);
     if (!result) result = tls_api(name,call,t);
     if (!result) result = shell_api(name,call);

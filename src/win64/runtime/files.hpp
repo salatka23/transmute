@@ -90,6 +90,10 @@ public:
 
 private:
     friend class Registry;
+    friend class LibraryPaths;
+    // Pin the application directory, including inherited child image checks.
+    std::unique_ptr<Files> application_directory(const std::filesystem::path& image, int image_fd);
+    Files() = default;
     friend class PersistentCache;
     // Serialize a prefix state update between processes. The callback
     // returns true to atomically replace the previous state.

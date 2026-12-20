@@ -17,6 +17,8 @@
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
+#include "win64/runtime/streams.hpp"
+#include "win64/runtime/library_paths.hpp"
 
 #include <array>
 #include <map>
@@ -70,6 +72,8 @@ private:
     VirtualMemory vm_{memory_};
     Files files_;
     FileApi file_api_{files_};
+    Streams streams_{files_,vm_};
+    LibraryPaths library_paths_{files_};
     Registry registry_{files_};
     VersionApi version_{files_};
     ResourceApi resources_;
@@ -120,7 +124,8 @@ private:
     void setup_thread(GuestThread& thread, unsigned id);
     void setup_tls(GuestThread& thread, const Module& module);
     void notify(GuestThread& thread, Module& module, unsigned reason, bool terminating = false);
-    Va load(GuestThread& thread, std::string_view name, bool pinned, bool main = false);
+    Va load(GuestThread& thread, std::string_view name, bool pinned, bool main = false,
+            unsigned search_flags = 0);
     Va resolve(GuestThread& thread, Va base, std::string_view name, unsigned ordinal,
                bool binding, unsigned depth = 0);
     bool unload(GuestThread& thread, Va base);

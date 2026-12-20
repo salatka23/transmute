@@ -51,6 +51,7 @@ add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/module
     src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp
+    src/win64/runtime/library_paths.cpp src/win64/runtime/format.cpp src/win64/runtime/streams.cpp
     src/win64/runtime/crt.cpp src/win64/runtime/exceptions.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_vm win64_files win64_seh win64_gui win64_graphics)

@@ -341,6 +341,8 @@ struct Files::Impl {
     std::mutex mutex;
     std::vector<std::weak_ptr<Share>> shares;
 
+    explicit Impl(Descriptor root) : drive(std::move(root)), device(details(drive.get()).st_dev) {}
+
     explicit Impl(const std::filesystem::path& prefix) : drive(-1) {
         if (prefix.empty()) throw FileError(3, "missing prefix");
         if (mkdir(prefix.c_str(), 0700) && errno != EEXIST) fail("create prefix");
@@ -399,6 +401,49 @@ struct Files::Impl {
 
 Files::Files(const std::filesystem::path& prefix) : impl_(std::make_unique<Impl>(prefix)) {}
 Files::~Files() = default;
+
+std::unique_ptr<Files> Files::application_directory(const std::filesystem::path& image, int image_fd) {
+    Descriptor parent(-1);
+    if (image_fd >= 0) {
+        // The child's main image came from a prevalidated descriptor. Anchor
+        // every directory lookup at the prefix, then verify the leaf is still
+        // that very object. A renamed or relinked parent cannot redirect us.
+        std::lock_guard lock(impl_->mutex);
+        std::array<char, PATH_MAX> path{};
+        if (fcntl(impl_->drive.get(), F_GETPATH, path.data())) fail("prefix path");
+        const std::filesystem::path root(path.data());
+        auto part = image.begin();
+        for (const auto& component : root) {
+            if (part == image.end() || fold_case(utf16(part->string())) != fold_case(utf16(component.string())))
+                throw FileError(5, "child image outside prefix");
+            ++part;
+        }
+        Path guest;
+        for (; part != image.end(); ++part) {
+            auto name = utf16(part->string());
+            if (name.empty() || name == u"." || name == u".." || name.find(u'\\') != name.npos)
+                throw FileError(5, "invalid child image component");
+            guest.push_back(std::move(name));
+        }
+        auto where = impl_->locate(full_name(guest));
+        const auto opened = details(image_fd);
+        if (!where.leaf.exists || !S_ISREG(opened.st_mode) || !safe_node(opened, impl_->device) ||
+            opened.st_dev != where.leaf.status.st_dev || opened.st_ino != where.leaf.status.st_ino)
+            throw FileError(5, "child image changed during launch");
+        parent = std::move(where.dir);
+    } else {
+        const auto directory = std::filesystem::absolute(image).parent_path();
+        parent = Descriptor(::open(directory.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY));
+        if (parent.get() < 0) fail("open application directory");
+        struct stat st{};
+        if (fstatat(parent.get(), image.filename().c_str(), &st, AT_SYMLINK_NOFOLLOW) ||
+            !S_ISREG(st.st_mode) || !safe_node(st, details(parent.get()).st_dev))
+            throw FileError(5, "invalid launch image");
+    }
+    std::unique_ptr<Files> result(new Files());
+    result->impl_ = std::make_unique<Impl>(std::move(parent));
+    return result;
+}
 
 std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access, std::uint32_t share,
                                   std::uint32_t disposition, std::uint32_t flags) {

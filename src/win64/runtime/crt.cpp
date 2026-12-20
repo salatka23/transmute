@@ -1,54 +1,11 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/format.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cstdio>
 #include <cstring>
 
 namespace transmute::win64 {
-namespace {
-
-// Deliberately parse guest formats. Darwin's va_list, long and wchar_t have
-// different representations, so a guest format is never passed to printf.
-std::string format(Call& c, Va address, unsigned arg) {
-    auto text = c.narrow(address);
-    std::string result;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        if (text[i] != '%') { result += text[i]; continue; }
-        if (text.at(++i) == '%') { result += '%'; continue; }
-        const bool zero = text[i] == '0';
-        unsigned width = 0;
-        while (text.at(i) >= '0' && text[i] <= '9') {
-            width = width*10 + text[i++] - '0';
-            if (width > 4096) throw std::runtime_error("excessive guest printf width");
-        }
-        bool wide = false;
-        if (text.at(i) == 'l') {
-            ++i;
-            if (text.at(i) == 'l') { ++i; wide = true; }
-        } else if (text[i] == 'z') { ++i; wide = true; }
-        const auto value = c.arg(arg++);
-        const auto type = text.at(i);
-        std::string field;
-        if (type == 's') field = value ? c.narrow(value) : "(null)";
-        else if (type == 'c') field += static_cast<char>(value);
-        else if (type == 'i' || type == 'd') {
-            field = std::to_string(wide ? static_cast<std::int64_t>(value) : static_cast<std::int32_t>(value));
-        } else if (type == 'u' || type == 'x' || type == 'X') {
-            char buffer[32];
-            auto end = std::to_chars(buffer,buffer+sizeof(buffer),wide ? value : static_cast<unsigned>(value),
-                                     type == 'u' ? 10 : 16).ptr;
-            field.assign(buffer,end);
-            if (type == 'X') for (auto& ch : field) if (ch >= 'a' && ch <= 'f') ch -= 'a'-'A';
-        } else throw std::runtime_error("unsupported guest printf format");
-        if (field.size() < width) result.append(width-field.size(),zero ? '0' : ' ');
-        result += field;
-        if (result.size() > (1u<<20)) throw std::runtime_error("excessive guest printf output");
-    }
-    return result;
-}
-
-} // namespace
 
 Va Runtime::crt_data(std::string_view name) {
     if (name != "_iob" && name != "_fmode" && name != "_commode" && name != "__initenv" &&
@@ -143,7 +100,7 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
     if (name == "_isatty") return 0;
     if (name == "_get_osfhandle") return c.arg(0) < 3 ? 0x100+c.arg(0) : ~Va{};
     if (name == "printf" || name == "puts") {
-        auto text = name == "printf" ? format(c,c.arg(0),1) : c.narrow(c.arg(0)) + "\n";
+        auto text = name == "printf" ? format_guest(c,c.arg(0),1) : c.narrow(c.arg(0)) + "\n";
         return std::fwrite(text.data(),1,text.size(),stdout) == text.size() ? text.size() : ~Va{};
     }
     if (name == "fflush" || name == "fputc" || name == "fputs" || name == "fgetc") {

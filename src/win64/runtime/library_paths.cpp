@@ -1,0 +1,207 @@
+#include "win64/runtime/library_paths.hpp"
+#include "win64/abi/call.hpp"
+#include "win64/host/darwin/process.hpp"
+#include "win64/runtime/files.hpp"
+
+#include <algorithm>
+#include <map>
+#include <mutex>
+
+namespace transmute::win64 {
+namespace {
+
+constexpr unsigned dll_load_dir = 0x100, app_dir = 0x200, user_dirs = 0x400, system32 = 0x800;
+constexpr unsigned default_dirs = 0x1000, search_dirs = app_dir | user_dirs | system32;
+constexpr unsigned allowed_default = default_dirs | search_dirs;
+
+bool local_absolute(std::u16string_view text) {
+    return text.size() >= 2 && (text[0] == u'C' || text[0] == u'c') && text[1] == u':' &&
+           (text.size() == 2 || text[2] == u'\\' || text[2] == u'/');
+}
+
+std::u16string join(std::u16string directory, std::u16string_view name) {
+    if (!directory.empty() && directory.back() != u'\\') directory += u'\\';
+    directory += name;
+    return directory;
+}
+
+std::optional<PeImage> read_dll(Files& files, std::u16string_view name) {
+    std::shared_ptr<File> file;
+    try {
+        file = files.open(name, 0x80000000u, 1, 3);
+    } catch (const FileError& e) {
+        if (e.code == 2 || e.code == 3) return std::nullopt;
+        throw;
+    }
+    const auto n = file->size();
+    if (!n || n > (1ull << 30)) throw FileError(193, "invalid DLL size");
+    std::vector<std::uint8_t> bytes(n);
+    for (Va pos = 0; pos < n;) {
+        const auto loaded = file->read(bytes.data() + pos, n - pos);
+        if (!loaded) throw FileError(193, "truncated DLL");
+        pos += loaded;
+    }
+    auto image = PeImage::parse(bytes);
+    if (!image.is_dll()) throw FileError(193, "expected DLL");
+    return image;
+}
+
+template<class T>
+Va put_string(Call& c, Va output, unsigned capacity, const std::basic_string<T>& text,
+              Va length_ptr, bool directory) {
+    if (text.size() >= capacity) {
+        if (directory) return text.empty() ? 0 : text.size() + 1;
+        throw FileError(122, "short image name buffer");
+    }
+    if (!output) throw FileError(87, "missing output buffer");
+    c.memory.write(output, text.c_str(), (text.size()+1) * sizeof(T));
+    if (length_ptr) c.memory.write<std::uint32_t>(length_ptr, text.size());
+    return length_ptr ? 1 : text.size();
+}
+
+} // namespace
+
+struct LibraryPaths::Impl {
+    Files& files;
+    std::unique_ptr<Files> application;
+    std::u16string image, app_path;
+    std::optional<std::u16string> directory;
+    std::map<Va, std::u16string> extra;
+    Va next_cookie = 0x51000000;
+    unsigned defaults{};
+    std::mutex mutex;
+
+    explicit Impl(Files& fs) : files(fs) {}
+
+    std::u16string canonical(std::u16string_view path) const {
+        // The parent of the virtual image C:\name.exe is often passed to
+        // directory APIs with its trailing separator removed.
+        if (path.size() == 2 && local_absolute(path)) return u"C:\\";
+        return files.absolute(path);
+    }
+
+    std::optional<PeImage> lookup(std::u16string_view dir, std::u16string_view name) const {
+        const auto resolved = canonical(dir);
+        if (application && fold_case(resolved) == app_path) {
+            if (auto result = read_dll(*application, join(u"C:\\", name))) return result;
+        }
+        return read_dll(files, join(resolved, name));
+    }
+
+    std::optional<PeImage> load(std::u16string name, unsigned flags) const {
+        if (name.empty() || (flags & ~(allowed_default | dll_load_dir))) return std::nullopt;
+        if ((flags & dll_load_dir) && !local_absolute(name)) return std::nullopt;
+        const auto separator = name.find_last_of(u"\\/:");
+        if (name.substr(separator + 1).find(u'.') == name.npos) name += u".dll";
+        if (separator != name.npos) {
+            const auto full = files.absolute(name);
+            const auto at = full.find_last_of(u'\\');
+            return lookup(full.substr(0, at), full.substr(at+1));
+        }
+
+        if (!flags) flags = defaults;
+        const bool legacy = !flags;
+        if (legacy || (flags & default_dirs)) flags |= search_dirs;
+        if ((flags & app_dir) && application)
+            if (auto value = read_dll(*application, name)) return value;
+        if (flags & user_dirs) {
+            if (directory && !directory->empty())
+                if (auto value = lookup(*directory, name)) return value;
+            for (const auto& [cookie, path] : extra)
+                if (auto value = lookup(path, name)) return value;
+        }
+        if (flags & system32)
+            if (auto value = read_dll(files, join(u"C:\\Windows\\System32", name))) return value;
+        if (legacy && !directory) return read_dll(files, name);
+        return std::nullopt;
+    }
+
+    Va call(std::string_view name, Call& c) {
+        const bool wide = name.ends_with('W');
+        if (name == "SetDllDirectoryA" || name == "SetDllDirectoryW") {
+            if (!c.arg(0)) directory.reset();
+            else {
+                auto path = wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0)));
+                if (!path.empty()) canonical(path);
+                directory = std::move(path);
+            }
+            return 1;
+        }
+        if (name == "GetDllDirectoryA" || name == "GetDllDirectoryW") {
+            const auto path = directory.value_or(u"");
+            if (wide) return put_string(c, c.arg(1), c.arg(0), path, 0, true);
+            return put_string(c, c.arg(1), c.arg(0), utf8(path), 0, true);
+        }
+        if (name == "SetDefaultDllDirectories") {
+            const auto flags = static_cast<unsigned>(c.arg(0));
+            if (!flags || (flags & ~allowed_default)) throw FileError(87, "invalid DLL search flags");
+            defaults = flags;
+            return 1;
+        }
+        if (name == "AddDllDirectory") {
+            if (!c.arg(0)) throw FileError(87, "missing DLL search path");
+            const auto path = c.wide(c.arg(0));
+            if (!local_absolute(path)) throw FileError(87, "relative DLL search path");
+            const auto normalized = canonical(path);
+            if (!(files.info(normalized).attributes & 0x10)) throw FileError(3, "missing DLL directory");
+            if (extra.size() >= 1024) throw FileError(8, "too many DLL directories");
+            const auto cookie = next_cookie++;
+            extra.emplace(cookie, normalized);
+            return cookie;
+        }
+        if (name == "RemoveDllDirectory") {
+            if (!extra.erase(c.arg(0))) throw FileError(87, "bad DLL directory cookie");
+            return 1;
+        }
+        const bool query = name.starts_with("QueryFullProcessImageName");
+        if (c.arg(0) != UINT64_MAX) throw FileError(6, "unsupported process");
+        const auto flags = query ? static_cast<unsigned>(c.arg(1)) : 1u;
+        if (flags > 1 || (query && !c.arg(3))) throw FileError(87, "invalid image query");
+        const auto path = flags ? u"\\Device\\HarddiskVolume1\\" + image.substr(3) : image;
+        const auto output = c.arg(query ? 2 : 1), length = query ? c.arg(3) : 0;
+        const auto capacity = query ? c.memory.read<unsigned>(length) : static_cast<unsigned>(c.arg(2));
+        if (wide) return put_string(c, output, capacity, path, length, false);
+        return put_string(c, output, capacity, utf8(path), length, false);
+    }
+};
+
+LibraryPaths::LibraryPaths(Files& files) : impl_(std::make_unique<Impl>(files)) {}
+LibraryPaths::~LibraryPaths() = default;
+
+void LibraryPaths::initialize(std::u16string_view image_name, const std::filesystem::path& host_image) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->image = image_name;
+    impl_->app_path = fold_case(impl_->canonical(image_name.substr(0, image_name.find_last_of(u'\\'))));
+    impl_->application.reset();
+    try {
+        impl_->application = impl_->files.application_directory(host_image, darwin::inherited_image_descriptor());
+    } catch (const FileError&) {
+        // No trusted application directory. Keep prefix-only search available.
+    }
+}
+
+bool LibraryPaths::supports(std::string_view name) {
+    static constexpr std::string_view names[]{
+        "SetDllDirectoryW", "SetDllDirectoryA", "GetDllDirectoryW", "GetDllDirectoryA",
+        "AddDllDirectory", "RemoveDllDirectory", "SetDefaultDllDirectories",
+        "QueryFullProcessImageNameA", "QueryFullProcessImageNameW",
+        "K32GetProcessImageFileNameA", "K32GetProcessImageFileNameW",
+        "GetProcessImageFileNameA", "GetProcessImageFileNameW"};
+    return std::find(std::begin(names), std::end(names), name) != std::end(names);
+}
+
+std::optional<Va> LibraryPaths::dispatch(std::string_view name, Call& call) {
+    if (!supports(name)) return std::nullopt;
+    std::lock_guard lock(impl_->mutex);
+    try { return impl_->call(name, call); }
+    catch (const FileError& e) { call.error(e.code); return 0; }
+    catch (const MemoryFault&) { call.error(998); return 0; }
+}
+
+std::optional<PeImage> LibraryPaths::load(std::string_view requested, unsigned flags) const {
+    std::lock_guard lock(impl_->mutex);
+    try { return impl_->load(utf16(requested), flags); }
+    catch (const FileError&) { return std::nullopt; }
+}
+
+} // namespace transmute::win64

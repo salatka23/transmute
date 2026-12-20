@@ -1,0 +1,48 @@
+# Keep the original FX program bodies and known answers in one place. The
+# generated units use freestanding declarations and our SDK-free entry code.
+set(corpus_src "${PROJECT_SOURCE_DIR}/tests/fx/corpus/src")
+set(corpus_local "${PROJECT_SOURCE_DIR}/tests/win64/corpus")
+win64_import_library(fx_kernel32 "${corpus_local}")
+win64_import_library(fx_msvcrt "${corpus_local}")
+
+function(win64_corpus name)
+    set(file "${corpus_src}/${name}.c")
+    set(unit "${guest_dir}/fx_${name}.c")
+    set(target "fx_${name}")
+    set(entry main)
+    set(dll "")
+    set(link_flags "")
+    set(flags "-I${corpus_local}" -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
+    set(libraries "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+    set(headers "${corpus_local}/compat.h")
+    if(name STREQUAL "fxcorpus_dll")
+        set(target fxcorpus_dll)
+        set(dll DLL)
+        set(entry dll_start)
+        list(APPEND link_flags /include:_tls_used "/def:${corpus_src}/fxcorpus_dll.def")
+        list(APPEND headers "${corpus_local}/dll_start.h" "${corpus_src}/fxcorpus_dll.def")
+    elseif(name STREQUAL "dll_user")
+        list(APPEND libraries "${guest_dir}/fxcorpus_dll.lib")
+    endif()
+    add_custom_command(OUTPUT "${unit}"
+        COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/prepare.py" "${file}" "${unit}"
+        DEPENDS "${file}" "${corpus_local}/prepare.py" "${corpus_src}/fxcorpus_dll.h"
+        VERBATIM)
+    win64_fixture("${target}" ${dll} SOURCE "${unit}" ENTRY "${entry}" FLAGS ${flags}
+        HEADERS ${headers} LIBS ${libraries} LINK_FLAGS ${link_flags})
+    if(name STREQUAL "fxcorpus_dll")
+        return()
+    elseif(name STREQUAL "dynload")
+        add_dependencies(win64_fixture_fx_dynload win64_fixture_fxcorpus_dll)
+    endif()
+    add_test(NAME "win64_corpus_${name}"
+        COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py"
+            "$<TARGET_FILE:transmute-win64>" "${guest_dir}/${target}.exe"
+            "${PROJECT_SOURCE_DIR}/tests/fx/corpus/expected/${name}.txt"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 380)
+endfunction()
+
+foreach(program fxcorpus_dll dll_user dynload file_io)
+    win64_corpus("${program}")
+endforeach()

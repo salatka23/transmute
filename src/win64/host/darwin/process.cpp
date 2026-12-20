@@ -151,6 +151,8 @@ void report_child_exit(std::uint32_t code) noexcept {
 
 namespace darwin {
 
+int inherited_image_descriptor() { return runner_child() ? image_fd : -1; }
+
 std::optional<std::u16string> inherited_environment() {
     if (!runner_child()) return std::nullopt;
     Fd input(environment_fd);

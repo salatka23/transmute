@@ -1,0 +1,35 @@
+"""Run an FX corpus PE in both native Darwin engines against its checked-in answers."""
+
+from difflib import unified_diff
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+runner, fixture, expected, scratch = map(Path, sys.argv[1:])
+case = expected.stem
+answer = expected.read_text()
+for mode in ("interp", "jit"):
+    with tempfile.TemporaryDirectory(dir=scratch) as root:
+        start = time.perf_counter()
+        run = subprocess.run([runner, "--engine", mode, "--stats", "--prefix", root,
+                              "--limit", "500000000", fixture],
+                             capture_output=True, timeout=180)
+        ms = 1000 * (time.perf_counter() - start)
+        output = run.stdout.decode().replace("\r\n", "\n")
+        if run.returncode or output != answer:
+            print("".join(unified_diff(answer.splitlines(True), output.splitlines(True),
+                                       str(expected), mode)), file=sys.stderr)
+            raise SystemExit(f"{mode}: exit={run.returncode}, {run.stderr.decode()}")
+        stats = json.loads(run.stderr)
+        assert stats["services"] > 0
+        if mode == "jit":
+            assert stats["jit_instructions"] and not stats["fallback"]
+        if case in ("dll_user", "dynload"):
+            assert stats["dll_attaches"] and stats["dll_detaches"]
+        if case == "file_io":
+            assert not (Path(root) / "fx_io_dir").exists()
+        print(f"{case} {mode} {ms:.2f} ms, {stats['services']} services, "
+              f"{stats['jit_instructions']} JIT ops, {stats['fallback']} fallback")

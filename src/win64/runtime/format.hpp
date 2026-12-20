@@ -1,0 +1,14 @@
+#pragma once
+
+#include "win64/memory.hpp"
+#include <string>
+
+namespace transmute::win64 {
+
+class Call;
+
+// Win64 varargs are guest integer register / stack slots, including the
+// integer-register copies of variadic floating-point arguments.
+std::string format_guest(Call& call, Va format, unsigned first);
+
+} // namespace transmute::win64

@@ -28,7 +28,7 @@ bool system_library(std::string_view name) {
         "ole32.dll", "comctl32.dll", "comdlg32.dll", "version.dll", "shlwapi.dll",
         "winmm.dll", "bcrypt.dll", "ws2_32.dll", "dbghelp.dll", "crypt32.dll",
         "wintrust.dll", "sensapi.dll", "wininet.dll", "imm32.dll", "msimg32.dll",
-        "uxtheme.dll", "dwmapi.dll", "d3d11.dll"
+        "uxtheme.dll", "dwmapi.dll", "d3d11.dll", "psapi.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native);
 }
@@ -99,7 +99,7 @@ void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminatin
     if (!attaching) callbacks();
 }
 
-Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool main) {
+Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool main, unsigned search_flags) {
     std::lock_guard lock(modules_mutex_);
     const auto name = key(requested);
     if (const auto found = names_.find(name); found != names_.end()) {
@@ -124,14 +124,12 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         return base;
     }
 
-    auto path = options_.image;
-    if (!main) {
-        // Only a sibling, ordinary DLL can be opened. Never pass a guest
-        // directory, drive or traversal sequence through to the host.
-        path = path.parent_path() / name;
-        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path))) return 0;
+    if (main) {
+        mod.image.emplace(PeImage::load(child_image_source(options_.image)));
+    } else {
+        mod.image = library_paths_.load(requested,search_flags);
+        if (!mod.image) return 0;
     }
-    mod.image.emplace(PeImage::load(main ? child_image_source(path) : path));
     if (main == mod.image->is_dll()) throw std::runtime_error("unexpected PE image type for " + name);
     mod.base = mod.image->preferred_base();
     auto free_at = [&](Va address) {
@@ -263,7 +261,8 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
     auto path = [&] { return name.back() == 'W' ? utf8(c.wide(c.arg(0))) : c.narrow(c.arg(0)); };
     if (name == "LoadLibraryW" || name == "LoadLibraryA" ||
         name == "LoadLibraryExW" || name == "LoadLibraryExA") {
-        auto result = c.arg(0) ? load(t,path(),false) : 0;
+        const auto flags = name.starts_with("LoadLibraryEx") ? static_cast<unsigned>(c.arg(2)) : 0u;
+        auto result = c.arg(0) ? load(t,path(),false,false,flags) : 0;
         if (!result) c.error(126);
         return result;
     }
