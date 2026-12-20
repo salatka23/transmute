@@ -95,3 +95,26 @@ EXPORTS
     FlsSetValue
     FlsGetValue
     FlsFree
+    CreateThreadpoolWork
+    SubmitThreadpoolWork
+    WaitForThreadpoolWorkCallbacks
+    CloseThreadpoolWork
+    TrySubmitThreadpoolCallback
+    CreateThreadpoolTimer
+    SetThreadpoolTimer
+    WaitForThreadpoolTimerCallbacks
+    CloseThreadpoolTimer
+    CreateThreadpoolWait
+    SetThreadpoolWait
+    WaitForThreadpoolWaitCallbacks
+    CloseThreadpoolWait
+    CreateTimerQueue
+    CreateTimerQueueTimer
+    DeleteTimerQueueTimer
+    DeleteTimerQueueEx
+    QueueUserWorkItem
+    RegisterWaitForSingleObject
+    UnregisterWaitEx
+    QueueUserAPC
+    WaitForSingleObjectEx
+    WaitForMultipleObjectsEx

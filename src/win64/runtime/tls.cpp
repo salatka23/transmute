@@ -120,6 +120,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
             for (auto module : order) setup_tls(t,modules_.at(module));
             for (auto module : order) notify(t,modules_.at(module),2);
         }
+        threads_.deliver_apcs(t);
         auto rc = t.call(entry,arguments,false);
         result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
         t.exited = false;

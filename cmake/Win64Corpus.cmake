@@ -32,6 +32,8 @@ function(win64_corpus name)
         set(entry dll_start)
         list(APPEND link_flags /include:_tls_used "/def:${corpus_src}/fxcorpus_dll.def")
         list(APPEND headers "${corpus_local}/dll_start.h" "${corpus_src}/fxcorpus_dll.def")
+    elseif(name STREQUAL "win32_callbacks")
+        list(APPEND headers "${corpus_local}/thread_api.h" "${corpus_local}/callback_api.h")
     elseif(name STREQUAL "seh")
         list(APPEND flags -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
         list(APPEND headers "${corpus_local}/exceptions.h")
@@ -57,7 +59,7 @@ function(win64_corpus name)
     set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 380)
 endfunction()
 
-foreach(program fxcorpus_dll dll_user dynload file_io seh tls threads)
+foreach(program fxcorpus_dll dll_user dynload file_io seh tls threads win32_callbacks)
     win64_corpus("${program}")
 endforeach()
 
@@ -70,3 +72,11 @@ add_test(NAME win64_corpus_boundary
         "${guest_dir}" "${PROJECT_SOURCE_DIR}/tests/fx/corpus/expected/dll_user.txt"
         "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_boundary PROPERTIES TIMEOUT 60)
+
+win64_fixture(fx_apc SOURCE "${corpus_local}/apc.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h" "${corpus_local}/callback_api.h" "${corpus_local}/thread_api.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+add_test(NAME win64_corpus_apc
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_apc.exe" "${corpus_local}/apc.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_apc PROPERTIES TIMEOUT 20)

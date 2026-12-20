@@ -54,7 +54,8 @@ add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/module
     src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp
     src/win64/runtime/library_paths.cpp src/win64/runtime/format.cpp src/win64/runtime/streams.cpp
     src/win64/runtime/crt.cpp src/win64/runtime/exceptions.cpp
-    src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp)
+    src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
+    src/win64/runtime/thread_pool.cpp)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_vm win64_files win64_seh win64_gui win64_graphics)
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(transmute-win64 src/win64/main.cpp)

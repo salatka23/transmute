@@ -24,7 +24,9 @@ void check(bool value, const char* message) {
 struct Harness {
     Memory memory;
     std::function<Word(Word, Va, Va)> body;
+    ThreadApi::RunThread task;
     ThreadApi api{[this](Word id, Va pc, std::span<const Va> args) {
+        if (task) return task(id, pc, args);
         check(args.size() == 1, "CreateThread argument count");
         return body(id, pc, args[0]);
     }};
@@ -227,6 +229,106 @@ void wait_address() {
     h.api.join_all();
 }
 
+void pool() {
+    Harness h;
+    const auto gate = h("CreateEventW", {0, 1, 0, 0});
+    const auto entered = h("CreateSemaphoreW", {0, 0, 16, 0});
+    const auto done = h.event();
+    const auto work = h("CreateThreadpoolWork", {1, 0x1234, 0});
+    const auto canceled = h("CreateThreadpoolWork", {2, 0x5678, 0});
+    std::atomic<unsigned> blockers{}, started{}, timers{}, waits{}, result{};
+    check(!h("CreateThreadpoolWork", {0, 0, 0}, 87), "null pool callback");
+    check(!h("CreateThreadpoolTimer", {1, 0, 1}, 50), "unsupported callback environment");
+    h.task = [&](Word id, Va pc, std::span<const Va> args) -> Word {
+        check(id > 1, "pool work executed on submitter");
+        if (pc == 1) {
+            check(args.size() == 3 && args[0] && args[1] == 0x1234 && args[2] == work, "work ABI");
+            h("ReleaseSemaphore", {entered, 1, 0});
+            h.wait(gate);
+            ++blockers;
+        } else if (pc == 2) {
+            check(args.size() == 3 && args[1] == 0x5678 && args[2] == canceled, "queued ABI");
+            ++started;
+        } else if (pc == 3) {
+            check(args.size() == 3 && args[0] && args[1] == 13 && args[2], "timer ABI");
+            ++timers;
+            h.signal(done);
+        } else if (pc == 4) {
+            check(args.size() == 4 && args[0] && args[1] == 14 && args[2], "wait ABI");
+            ++waits;
+            result = static_cast<unsigned>(args[3]);
+            h.signal(done);
+        } else if (pc == 5) {
+            check(args.size() == 2 && args[0] == 15 && !args[1], "registered wait ABI");
+            h("ReleaseSemaphore", {entered, 1, 0});
+            h.wait(gate);
+        } else throw std::runtime_error("unexpected pool callback");
+        return 0;
+    };
+
+    // Occupy all four workers, then cancel a separate target while its work
+    // is still queued. No sleep or ordering assumption about callback starts.
+    for (unsigned i = 0; i < 4; ++i) h("SubmitThreadpoolWork", {work});
+    for (unsigned i = 0; i < 4; ++i) h.wait(entered);
+    for (unsigned i = 0; i < 16; ++i) h("SubmitThreadpoolWork", {canceled});
+    h("WaitForThreadpoolWorkCallbacks", {canceled, 1});
+    h.signal(gate);
+    h("WaitForThreadpoolWorkCallbacks", {work, 0});
+    check(blockers == 4 && !started, "cancel pending without canceling running work");
+    h("SubmitThreadpoolWork", {canceled});
+    h("WaitForThreadpoolWorkCallbacks", {canceled, 0});
+    check(started == 1, "work object not reusable after cancellation");
+    h("CloseThreadpoolWork", {work});
+    h("CloseThreadpoolWork", {canceled});
+    h("SubmitThreadpoolWork", {work}, 6);
+
+    const auto timer = h("CreateThreadpoolTimer", {3, 13, 0});
+    h.memory.write<Va>(data, Va{1} << 63);
+    h("SetThreadpoolTimer", {timer, data, 0, 0});
+    check(h("IsThreadpoolTimerSet", {timer}), "large negative FILETIME");
+    h("SetThreadpoolTimer", {timer, 0, 0, 0});
+    check(!h("IsThreadpoolTimerSet", {timer}) && !timers, "cancel timer");
+    h.memory.write<Va>(data, 0); // absolute FILETIME 1601 is in the past
+    h("SetThreadpoolTimer", {timer, data, 0, 0});
+    h.wait(done);
+    h("WaitForThreadpoolTimerCallbacks", {timer, 0});
+    check(timers == 1, "absolute FILETIME expired exactly once");
+    h("CloseThreadpoolTimer", {timer});
+
+    const auto wait = h("CreateThreadpoolWait", {4, 14, 0});
+    const auto first = h.event(), second = h.event();
+    h("SetThreadpoolWait", {wait, first, 0});
+    h("SetThreadpoolWait", {wait, second, 0});
+    h.signal(first);
+    h.signal(second);
+    h.wait(done);
+    h("WaitForThreadpoolWaitCallbacks", {wait, 0});
+    check(waits == 1 && result == 0 && !h("WaitForSingleObject", {first, 0}) &&
+          h("WaitForSingleObject", {second, 0}) == timeout, "wait trigger replacement");
+    h("SetThreadpoolWait", {wait, second, data});
+    h.wait(done);
+    h("WaitForThreadpoolWaitCallbacks", {wait, 0});
+    check(waits == 2 && result == timeout, "timer wait result");
+    h("CloseThreadpoolWait", {wait});
+
+    h("ResetEvent", {gate});
+    check(h("RegisterWaitForSingleObject", {data, first, 5, 15, infinite, 8}), "register wait");
+    const auto registered = h.memory.read<Va>(data);
+    h.signal(first);
+    h.wait(entered);
+    check(h("UnregisterWaitEx", {registered, done}), "asynchronous unregister");
+    check(h("WaitForSingleObject", {done, 0}) == timeout, "completion signaled before callback returned");
+    h.signal(gate);
+    h.wait(done);
+    check(!h("UnregisterWait", {registered}, 6), "stale wait token");
+    const auto queue = h("CreateTimerQueue", {});
+    check(h("CreateTimerQueueTimer", {data, queue, 3, 13, infinite, 0, 8}), "queue timer");
+    check(h("DeleteTimerQueueEx", {queue, ~Va{}}), "delete pending queue");
+    check(!h("DeleteTimerQueueTimer", {queue, h.memory.read<Va>(data), ~Va{}}, 6), "retired queue timer");
+    h.api.request_stop();
+    h.api.join_all();
+}
+
 void shutdown() {
     Harness h;
     const auto gate = h.event(), ready = h.event();
@@ -262,6 +364,7 @@ int main() try {
     workers();
     conditions();
     wait_address();
+    pool();
     shutdown();
     std::cout << "thread, synchronization and shutdown tests passed in "
               << std::chrono::duration<double, std::milli>(Clock::now() - start).count() << " ms\n";

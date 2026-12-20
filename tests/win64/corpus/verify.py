@@ -27,6 +27,12 @@ for mode in ("interp", "jit"):
         assert stats["services"] > 0
         if mode == "jit":
             assert stats["jit_instructions"] and not stats["fallback"]
+        else:
+            assert stats["interpreted"] and not stats["jit_instructions"]
+        if case == "apc":
+            assert stats["callbacks"] == 7 and stats["workers"] == 1
+        if case == "win32_callbacks":
+            assert stats["workers"] >= 24 and stats["callbacks"] >= 3
         if case in ("dll_user", "dynload"):
             assert stats["dll_attaches"] and stats["dll_detaches"]
         if case == "file_io":

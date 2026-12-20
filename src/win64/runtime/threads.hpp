@@ -9,6 +9,7 @@
 namespace transmute::win64 {
 
 class Call;
+struct GuestThread;
 
 // Process-local synchronization namespace. Each live guest worker has a
 // native thread; its TEB, TLS and guest entry/exit run entirely in RunThread.
@@ -22,6 +23,9 @@ public:
 
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
+
+    // QueueUserAPC may target a suspended thread before its first entry.
+    void deliver_apcs(GuestThread& thread);
 
     // Interrupted waits leave through the worker wrapper. An ordinary
     // join_all waits for active callbacks and propagates worker errors.

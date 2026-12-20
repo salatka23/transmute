@@ -19,6 +19,8 @@ if source.stem == "fxcorpus_dll":
     prefix += '#include "dll_start.h"\n'
 if source.stem == "seh":
     prefix += '#include "exceptions.h"\n'
+if source.stem == "win32_callbacks":
+    prefix += '#include "callback_api.h"\n'
 if source.suffix == ".cpp":
     sys.dont_write_bytecode = True
     import adapt

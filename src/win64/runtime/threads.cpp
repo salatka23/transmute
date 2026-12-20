@@ -1,10 +1,12 @@
 #include "win64/runtime/threads.hpp"
+#include "win64/runtime/thread_pool.hpp"
 
 #include "win64/abi/call.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <list>
 #include <map>
 #include <mutex>
@@ -25,9 +27,7 @@ constexpr Word wait_abandoned = 0x80, wait_timeout = 258, still_active = 259;
 constexpr Word invalid_handle = 6, invalid_parameter = 87, error_timeout = 1460;
 constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{1};
 
-struct Failure {
-    Word error;
-};
+using Failure = ThreadFailure;
 struct Stop {};
 
 enum class Kind { Thread, Event, Mutex, Semaphore };
@@ -43,6 +43,7 @@ struct Object {
     bool suspended{}, completed{};
     Va entry{}, affinity{0xff};
     std::vector<Va> arguments;
+    std::deque<std::pair<Va, Va>> apcs;
 
     bool ready(Identity self) const {
         if (kind == Kind::Mutex) return !count || owner == self;
@@ -120,6 +121,40 @@ struct ThreadApi::Impl {
     bool stopping{};
     std::exception_ptr failure;
 
+    ThreadPool pool{ThreadPool::Host{
+        mutex, changed, stopping,
+        [this] { check_stop(); },
+        [this](Va handle) {
+            const auto object = get(handle);
+            if (object->kind == Kind::Mutex) throw Failure{invalid_handle};
+            return [object] {
+                const auto key = std::this_thread::get_id();
+                if (!object->ready(key)) return false;
+                object->acquire(key);
+                return true;
+            };
+        },
+        [this](Va handle) {
+            auto event = get(handle, Kind::Event);
+            return [this, event] { signal(event); };
+        },
+        [this](Va entry, std::span<const Va> arguments) {
+            auto task = std::make_shared<Object>(Kind::Thread);
+            {
+                std::lock_guard lock(mutex);
+                if (stopping) return;
+                task->id = next_id++;
+            }
+            task->entry = entry;
+            task->arguments.assign(arguments.begin(), arguments.end());
+            execute(task);
+        },
+        [this](std::exception_ptr error) {
+            if (!failure) failure = error;
+            stopping = true;
+        }
+    }};
+
     Handle self() const {
         const auto it = active.find(std::this_thread::get_id());
         return it == active.end() ? main : it->second;
@@ -167,43 +202,45 @@ struct ThreadApi::Impl {
         return true;
     }
 
+    void execute(const Handle& task) {
+        const auto key = std::this_thread::get_id();
+        Word code = 995;
+        std::exception_ptr error;
+        try {
+            {
+                std::lock_guard lock(mutex);
+                active.emplace(key, task);
+                check_stop();
+            }
+            code = run(task->id, task->entry, task->arguments);
+        } catch (Stop&) {
+            // Process teardown interrupts workers blocked in a service.
+        } catch (...) {
+            error = std::current_exception();
+            code = 0xc0000001;
+        }
+        std::lock_guard lock(mutex);
+        active.erase(key);
+        for (auto& [_, obj] : handles) {
+            if (obj->kind == Kind::Mutex && obj->owner == key) {
+                obj->owner = {};
+                obj->count = 0;
+                obj->abandoned = true;
+            }
+        }
+        task->exit_code = code;
+        task->completed = true;
+        if (error && !failure) {
+            failure = error;
+            stopping = true;
+        }
+        changed.notify_all();
+    }
+
     void launch(const Handle& task) {
         check_stop();
         try {
-            workers.emplace_back([this, task] {
-                const auto key = std::this_thread::get_id();
-                Word code = 995;
-                std::exception_ptr error;
-                try {
-                    {
-                        std::lock_guard lock(mutex);
-                        active.emplace(key, task);
-                        check_stop();
-                    }
-                    code = run(task->id, task->entry, task->arguments);
-                } catch (Stop&) {
-                    // Process teardown interrupts workers blocked in a service.
-                } catch (...) {
-                    error = std::current_exception();
-                    code = 0xc0000001;
-                }
-                std::lock_guard lock(mutex);
-                active.erase(key);
-                for (auto& [_, obj] : handles) {
-                    if (obj->kind == Kind::Mutex && obj->owner == key) {
-                        obj->owner = {};
-                        obj->count = 0;
-                        obj->abandoned = true;
-                    }
-                }
-                task->exit_code = code;
-                task->completed = true;
-                if (error && !failure) {
-                    failure = error;
-                    stopping = true;
-                }
-                changed.notify_all();
-            });
+            workers.emplace_back([this, task] { execute(task); });
         } catch (const std::system_error&) {
             throw Failure{8};
         }
@@ -290,14 +327,33 @@ struct ThreadApi::Impl {
         changed.notify_all();
     }
 
-    Va wait_objects(Lock& lock, std::span<const Handle> objects, bool all, Word milliseconds) {
+    void deliver(Lock& lock, Call& call, const Handle& task) {
+        while (!task->apcs.empty()) {
+            const auto [callback, value] = task->apcs.front();
+            task->apcs.pop_front();
+            lock.unlock();
+            try { call.callback(callback, std::array<Va, 1>{value}); }
+            catch (...) { lock.lock(); throw; }
+            lock.lock();
+            check_stop();
+        }
+    }
+
+    Va wait_objects(Lock& lock, std::span<const Handle> objects, bool all, Word milliseconds,
+                    Call* alertable = nullptr) {
+        const auto task = alertable ? self() : Handle{};
         const auto key = std::this_thread::get_id();
         auto ready = [&](const Handle& obj) { return obj->ready(key); };
         const auto available = [&] {
+            if (task && !task->apcs.empty()) return true;
             return all ? std::all_of(objects.begin(), objects.end(), ready)
                        : std::any_of(objects.begin(), objects.end(), ready);
         };
         if (!wait(lock, milliseconds, available)) return wait_timeout;
+        if (task && !task->apcs.empty()) {
+            deliver(lock, *alertable, task);
+            return 192; // WAIT_IO_COMPLETION
+        }
         Word result = 0;
         for (Word i = 0; i < objects.size(); ++i) {
             if (!all && !ready(objects[i])) continue;
@@ -308,7 +364,7 @@ struct ThreadApi::Impl {
         return result;
     }
 
-    Va multiple(Lock& lock, Call& call) {
+    Va multiple(Lock& lock, Call& call, bool alertable) {
         const auto count = static_cast<Word>(call.arg(0));
         if (!count || count > 64) throw Failure{invalid_parameter};
         std::array<Va, 64> values;
@@ -320,7 +376,8 @@ struct ThreadApi::Impl {
                 if (obj == objects[j]) throw Failure{invalid_parameter};
             objects[i] = obj;
         }
-        return wait_objects(lock, std::span(objects).first(count), call.arg(2), call.arg(3));
+        return wait_objects(lock, std::span(objects).first(count), call.arg(2), call.arg(3),
+                            alertable ? &call : nullptr);
     }
 
     void wake(Queue& queue, Va key, bool all) {
@@ -468,6 +525,16 @@ struct ThreadApi::Impl {
     }
 
     Va invoke(Lock& lock, string_view name, Call& call) {
+        if (ThreadPool::supports(name)) return pool.dispatch(lock, name, call);
+        if (name == "QueueUserAPC") {
+            if (!call.arg(0)) throw Failure{invalid_parameter};
+            const auto task = get(call.arg(1), Kind::Thread);
+            if (task->completed) throw Failure{31};
+            if (task->apcs.size() >= 16384) throw Failure{8};
+            task->apcs.emplace_back(call.arg(0), call.arg(2));
+            changed.notify_all();
+            return 1;
+        }
         if (name == "CreateThread" || name == "_beginthreadex") return create_thread(call);
         if (name == "ResumeThread") {
             const auto object = get(call.arg(0), Kind::Thread);
@@ -495,6 +562,12 @@ struct ThreadApi::Impl {
         }
         if (name == "Sleep" || name == "SleepEx" || name == "SwitchToThread") {
             const auto ms = name == "SwitchToThread" ? 0u : static_cast<Word>(call.arg(0));
+            if (name == "SleepEx" && call.arg(1)) {
+                const auto task = self();
+                if (!wait(lock, ms, [&] { return !task->apcs.empty(); })) return 0;
+                deliver(lock, call, task);
+                return 192;
+            }
             if (ms) {
                 wait(lock, ms, [] { return false; });
             } else {
@@ -523,9 +596,11 @@ struct ThreadApi::Impl {
             const auto object = get(call.arg(index));
             const Word milliseconds = call.arg(index + 1);
             if (index) signal(get(call.arg(0)));
-            return wait_objects(lock, std::span(&object, 1), false, milliseconds);
+            const bool alertable = (index || name.ends_with("Ex")) && call.arg(index+2);
+            return wait_objects(lock, std::span(&object, 1), false, milliseconds, alertable ? &call : nullptr);
         }
-        if (name.starts_with("WaitForMultipleObjects")) return multiple(lock, call);
+        if (name.starts_with("WaitForMultipleObjects"))
+            return multiple(lock, call, name.ends_with("Ex") && call.arg(4));
         if (name == "WaitOnAddress") {
             const auto key = call.arg(0), size = call.arg(2);
             if (size != 1 && size != 2 && size != 4 && size != 8) throw Failure{invalid_parameter};
@@ -555,6 +630,12 @@ ThreadApi::~ThreadApi() {
     }
 }
 
+void ThreadApi::deliver_apcs(GuestThread& thread) {
+    Call call(thread);
+    Lock lock(impl_->mutex);
+    impl_->deliver(lock, call, impl_->self());
+}
+
 void ThreadApi::request_stop() {
     std::lock_guard lock(impl_->mutex);
     impl_->stopping = true;
@@ -562,6 +643,7 @@ void ThreadApi::request_stop() {
 }
 
 void ThreadApi::join_all() {
+    impl_->pool.join_all();
     for (;;) {
         std::thread worker;
         {
@@ -580,7 +662,7 @@ void ThreadApi::join_all() {
 bool ThreadApi::supports(string_view name) {
     static constexpr string_view names[] = {
         "CreateThread", "_beginthreadex", "ResumeThread", "GetThreadId", "GetExitCodeThread",
-        "SetThreadAffinityMask", "CloseHandle", "Sleep", "SleepEx", "SwitchToThread",
+        "SetThreadAffinityMask", "QueueUserAPC", "CloseHandle", "Sleep", "SleepEx", "SwitchToThread",
         "CreateEventA", "CreateEventW", "CreateEventExA", "CreateEventExW", "OpenEventA", "OpenEventW",
         "SetEvent", "ResetEvent", "CreateSemaphoreA", "CreateSemaphoreW", "OpenSemaphoreA",
         "OpenSemaphoreW", "CreateSemaphoreExA", "CreateSemaphoreExW", "ReleaseSemaphore",
@@ -595,7 +677,8 @@ bool ThreadApi::supports(string_view name) {
         "InitializeConditionVariable", "SleepConditionVariableCS", "SleepConditionVariableSRW",
         "WakeConditionVariable", "WakeAllConditionVariable"
     };
-    return std::find(std::begin(names), std::end(names), name) != std::end(names);
+    return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
+           ThreadPool::supports(name);
 }
 
 std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
