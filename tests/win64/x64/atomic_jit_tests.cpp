@@ -111,16 +111,16 @@ void cpuid(Pair& p) {
           cpu.gpr[Rcx] == 0x6c65746e && cpu.rflags == 0x8d7, "CPUID synthetic vendor leaf");
     cpu.gpr[Rax] = 1;
     p.compare(cpu);
-    check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x3cd83201 &&
-          cpu.gpr[Rdx] == 0x07808111 && cpu.rflags == 0x8d7,
-          "CPUID leaf 1 must expose x87, XSAVE, OSXSAVE, AVX, FMA, F16C and MOVBE");
+    check(cpu.gpr[Rax] == 0x600 && cpu.gpr[Rbx] == 0x800 && cpu.gpr[Rcx] == 0x3cd83201 &&
+          cpu.gpr[Rdx] == 0x07888111 && cpu.rflags == 0x8d7,
+          "CPUID leaf 1 must expose x87, 64-byte CLFLUSH, XSAVE, OSXSAVE, AVX, FMA, F16C and MOVBE");
     for (unsigned subleaf : {0,1,2,3}) {
         cpu.gpr[Rax] = 7;
         cpu.gpr[Rcx] = 0xff00'0000'0000'0000 | subleaf;
         p.compare(cpu);
-        check(!cpu.gpr[Rax] && cpu.gpr[Rbx] == (subleaf == 0 ? 0x80128u : 0) &&
+        check(!cpu.gpr[Rax] && cpu.gpr[Rbx] == (subleaf == 0 ? 0x01880128u : 0) &&
               cpu.gpr[Rcx] == (subleaf == 0 ? (1u << 22) | 4u : 0) && !cpu.gpr[Rdx] && cpu.rflags == 0x8d7,
-              "CPUID BMI1/2, ADX, AVX2, RDPID, UMIP or structured subleaf selection");
+              "CPUID BMI1/2, ADX, AVX2, RDPID, UMIP, CLFLUSHOPT, CLWB or structured subleaf selection");
     }
     cpu.gpr[Rax] = 8;
     p.compare(cpu);
@@ -279,19 +279,63 @@ void timestamps_and_flush(Pair& p) {
         }
     }
     check(p.jit.counters().fallback == 0, "RDTSC interpreted in a translated block");
-    for (auto op : {Bytes{0x41,0x0f,0xae,0x3a},Bytes{0x66,0x41,0x0f,0xae,0x3a}}) {
-        p.install(op); // CLFLUSH, CLFLUSHOPT [r10]
+    // CLFLUSH, CLFLUSHOPT and CLWB [R10] all require only byte-load
+    // permission in the guest's flat data segment. No dirty bit or
+    // architected register may change.
+    for (auto op : {Bytes{0x41,0x0f,0xae,0x3a},Bytes{0x66,0x41,0x0f,0xae,0x3a},
+                    Bytes{0x66,0x41,0x0f,0xae,0x32}}) {
+        p.install(op);
+        p.place(end-8,0x1122334455667788);
         for (auto m : {&p.reference,&p.translated}) m->protect(data,page_size,Read);
         const auto guest = p.reference.generation(data), native = p.translated.generation(data);
         const auto code_tag = p.translated.generation(code);
         Cpu cpu;
-        cpu.gpr[R10] = end - 1;
+        cpu.gpr[R10] = end-1;
         cpu.rflags = 0x8d7;
         p.compare(cpu);
-        check(cpu.gpr[R10] == end - 1 && cpu.rflags == 0x8d7 &&
+        check(cpu.gpr[R10] == end-1 && cpu.rflags == 0x8d7 &&
               p.reference.generation(data) != guest && p.translated.generation(data) != native &&
-              p.translated.generation(code) == code_tag, "cache flush must invalidate only the addressed page");
-        for (auto m : {&p.reference,&p.translated}) m->protect(data,page_size,Read | Write);
+              p.translated.generation(code) == code_tag,"cache operation invalidated an unrelated page");
+        for (auto engine : {&p.interp,&p.jit}) {
+            auto& m = engine == &p.interp ? p.reference : p.translated;
+            check(m.read<Va>(end-8) == 0x1122334455667788,"cache operation changed memory");
+            for (auto rights : {unsigned(None),unsigned(Read|Guard)}) {
+                m.protect(data,page_size,rights);
+                const auto before = engine->counters().instructions();
+                cpu.rip = code;
+                bool caught{};
+                try { engine->step(cpu,1); }
+                catch (const MemoryFault& fault) {
+                    caught = fault.address == end-1 && fault.access == Read && fault.guard == bool(rights&Guard);
+                }
+                check(caught && cpu.rip == code && cpu.rflags == 0x8d7 && !(m.rights(data)&Guard) &&
+                      engine->counters().instructions() == before,"cache operation lost read fault or retired early");
+                if (rights&Guard) {
+                    engine->step(cpu,1);
+                    check(cpu.rip == code+op.size(),"cache operation did not retry after guard");
+                }
+            }
+            m.protect(data,page_size,Read|Write);
+        }
+        // A guest may target its own code. Prime an instruction in
+        // the same page, then require the JIT to discard that entry.
+        for (auto engine : {&p.interp,&p.jit}) {
+            auto& m = engine == &p.interp ? p.reference : p.translated;
+            constexpr Va target = code+128;
+            m.write(target,std::array<std::uint8_t,5>{0xb8,42,0,0,0});
+            cpu.rip = target;
+            engine->step(cpu,1);
+            cpu.gpr[Rax] = 0;
+            cpu.gpr[R10] = target;
+            cpu.rip = code;
+            engine->step(cpu,1);
+            const auto prior = engine->counters().invalidations;
+            cpu.rip = target;
+            engine->step(cpu,1);
+            check(cpu.gpr[Rax] == 42 && cpu.rip == target+5 &&
+                  engine->counters().invalidations == prior + (engine == &p.jit),
+                  "cache operation retained a translated code page");
+        }
     }
 }
 
@@ -553,13 +597,14 @@ void fault_and_concurrency(Pair& p) {
     cpu.gpr[Rcx] = end - 2;
     cpu.gpr[Rdx] = 1;
     cpu.gpr[Rbx] = 0x7fffffff;
+    p.place(end-8,0xa5bc000000000000);
     p.install({0x83,0xc3,1,0xf0,0x0f,0xc1,0x11,0x31,0xdb});
     bool caught = false;
     const auto before = p.jit.counters().jit_instructions;
     try { p.jit.step(cpu,3); }
     catch (const MemoryFault& e) { caught = e.address == end && e.access == Write; }
     check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rdx] == 1 &&
-          !p.translated.read<std::uint16_t>(end - 2) && p.jit.counters().jit_instructions == before + 1,
+          p.translated.read<std::uint16_t>(end - 2) == 0xa5bc && p.jit.counters().jit_instructions == before + 1,
           "faulting LOCK XADD left partial effects");
     p.install({0xf0,0x0f,0xc1,0x11});
     p.place(data,0);

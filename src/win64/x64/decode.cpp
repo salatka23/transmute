@@ -490,34 +490,41 @@ private:
         d_.aux.imm = (width << 12) | ((opcode & 7) << 8) | second;
     }
 
-    void mxcsr() {
+    // Intel SDM Vol. 2, group 15. The mandatory prefix selects the
+    // operation before any operand access. FSGSBASE, CET, PTWRITE,
+    // WAITPKG and XSAVEOPT are absent from this guest's CPUID profile.
+    void group15() {
         const auto m = modrm(32);
-        if (!d_.vex && !short_ && !d_.rep && m.rm.kind == Kind::Mem && m.group <= 1) {
-            x87_op(m.group ? x87::Action::Restore : x87::Action::Save,m.rm,4096,!m.group);
-            if (rex_ & 8) d_.aux.imm = x87::wide_pointer;
-            return;
+        if (m.rm.kind == Kind::Reg) {
+            if (!d_.vex && !d_.rep && !short_ && m.group >= 5)
+                return set(Op::Fence); // LFENCE, MFENCE, SFENCE ignore r/m.
+            return set(Op::Ud2);
         }
-        if (!d_.vex && !short_ && !d_.rep && m.rm.kind == Kind::Mem && (m.group == 4 || m.group == 5)) {
+        if (d_.rep) return set(Op::Ud2);
+        if (!d_.vex && (m.group == 7 || (short_ && m.group == 6))) {
+            // CLFLUSH, CLFLUSHOPT and CLWB. Guest RAM is coherent.
+            // CLWB permits eviction, so the same checked generation
+            // update handles all three without exposing a host pointer.
+            auto address = m.rm;
+            address.width = 8;
+            return set(Op::Clflush,{},address);
+        }
+        if (short_) return set(Op::Ud2);
+        if (m.group == 2 || m.group == 3) {
+            d_.variant = 0xae;
+            d_.cc = m.group;
+            if (m.group == 2) return set(Op::Simd,{},m.rm); // (V)LDMXCSR
+            return set(Op::Simd,m.rm); // (V)STMXCSR
+        }
+        if (d_.vex || m.group == 6) return set(Op::Ud2);
+        if (m.group <= 1) {
+            x87_op(m.group ? x87::Action::Restore : x87::Action::Save,m.rm,4096,!m.group);
+        } else {
             const bool save = m.group == 4;
             x87_op(save ? x87::Action::SaveExtended : x87::Action::RestoreExtended,
                    m.rm,8*x87::xstate_size,save);
-            if (rex_ & 8) d_.aux.imm = x87::wide_pointer;
-            return;
         }
-        if (!d_.vex && !d_.rep && m.rm.kind == Kind::Mem && m.group == 7) {
-            auto address = m.rm;
-            address.width = 8;
-            return set(Op::Clflush,{},address); // CLFLUSH or CLFLUSHOPT
-        }
-        if (!d_.vex && m.rm.kind == Kind::Reg && m.group >= 5) return set(Op::Fence);
-        if (m.rm.kind != Kind::Mem || (m.group != 2 && m.group != 3)) {
-            if (d_.vex) return set(Op::Ud2);
-            fail();
-        }
-        d_.variant = 0xae;
-        d_.cc = m.group;
-        if (m.group == 2) set(Op::Simd,{},m.rm);
-        else set(Op::Simd,m.rm);
+        if (rex_ & 8) d_.aux.imm = x87::wide_pointer;
     }
 
     // VEX encodes BMI register operands even when XMM/YMM are unused.
@@ -707,7 +714,7 @@ private:
                 break;
             case 0xae:
                 if (!d_.vex || prefix || d_.vvvv || vl != 128) return set(Op::Ud2);
-                return mxcsr();
+                return group15();
             case 0x6e: case 0x7e:
                 if (b == 0x7e && single) { rm_bits = 64; break; }
                 if (!packed) fail();
@@ -985,7 +992,7 @@ private:
             const auto m = modrm(w);
             return set(b & 8 ? Op::Shrd : Op::Shld, m.rm, m.reg, b & 1 ? reg(Rcx, 8) : imm(8));
         }
-        case 0xae: return mxcsr();
+        case 0xae: return group15();
         case 0xaf: return binary(Op::Imul, w, true);
         case 0xb0: case 0xb1: return binary(Op::Cmpxchg, even_byte(b));
         case 0xb6: case 0xb7: case 0xbe: case 0xbf: {

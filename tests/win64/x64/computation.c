@@ -130,6 +130,21 @@ static unsigned bit_operations(void) {
     return result != 32 + 5 + 7;
 }
 
+static unsigned cache_operations(void) {
+    unsigned eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+    if (!(edx & (1u << 19)) || ((ebx >> 8) & 255) * 8 != 64) return 1;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+    if ((ebx & 0x01800000u) != 0x01800000u) return 1;
+    static volatile unsigned char bytes[128] __attribute__((aligned(64)));
+    bytes[0] = 7;
+    bytes[63] = 42;
+    bytes[64] = 91;
+    __asm__ volatile("clflush (%0); clflushopt 63(%0); clwb 64(%0); sfence"
+                     : : "r"(bytes) : "memory");
+    return bytes[0] != 7 || bytes[63] != 42 || bytes[64] != 91;
+}
+
 unsigned entry(void) {
     // V8 and other AMD64 programs require the XMM baseline before
     // dispatching to any specialized math implementation.
@@ -145,6 +160,8 @@ unsigned entry(void) {
     if (avx2()) return 15;
     if (!(ecx & (1u << 29)) || half_roundtrip()) return 16;
     if ((ecx & 0x401000u) != 0x401000u || bit_operations()) return 17; // FMA3, MOVBE
+
+    if (cache_operations()) return 18;
 
     // Run a four-element signed dot product in the physical MMX file.
     // EMMS must free all eight x87 slots for the following stack operation.

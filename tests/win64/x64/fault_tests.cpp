@@ -192,6 +192,46 @@ void invalid_groups(Harness& h) {
     }
 }
 
+// Group 15 multiplexes fences, cache operations, extended state and
+// feature-gated operations. Intel SDM Vol. 2, Table A-6 plus the NP/NFx
+// and CPUID rules of the individual instructions.
+void group15(Harness& h) {
+    auto& m = h.memory;
+    Cpu c;
+    c.gpr[Rcx] = data;
+    c.mxcsr = 0x7f80;
+    m.protect(data,page_size,Read|Write|Guard);
+    const auto generation = m.generation(data);
+    auto test = [&](Bytes prefix, unsigned modrm, unsigned error) {
+        prefix.insert(prefix.end(),{0x0f,0xae,static_cast<std::uint8_t>(modrm)});
+        const auto result = h.probe(prefix,c,error);
+        check(result.mxcsr == c.mxcsr && result.fs_base == c.fs_base && result.gs_base == c.gs_base &&
+              result.gpr[Rcx] == data && m.generation(data) == generation && (m.rights(data)&Guard),
+              "group 15 touched memory, MXCSR, a selector base or a GPR before #UD");
+    };
+    // An unsupported WAITPKG operation cannot silently act as MFENCE.
+    test({0xf3},0xf1,ud); // UMONITOR ECX
+    for (unsigned mod = 0xc0; mod < 0x100; ++mod) {
+        // The r/m field is ignored for all three unprefixed fences.
+        test({},mod,mod >= 0xe8 ? 0 : ud);
+        for (std::uint8_t prefix : {0x66,0xf2,0xf3,0xf0})
+            test({prefix},mod,ud);
+    }
+    for (unsigned group = 0; group < 8; ++group) {
+        const auto mod = 8*group + 1; // [RCX]
+        // FSGSBASE, PTWRITE, CET, WAITPKG and XSAVEOPT are disabled.
+        for (std::uint8_t prefix : {0xf2,0xf3,0xf0}) test({prefix},mod,ud);
+        if (group < 6) test({0x66},mod,ud);
+        if (group == 6) test({},mod,ud);
+        if (group >= 6) {
+            test({0x66,0xf0},mod,ud);
+            test({0x66,0xf3},mod,ud);
+            test({0xf2,0x66},mod,ud);
+        }
+    }
+    m.protect(data,page_size,Read|Write);
+}
+
 } // namespace
 
 int main() try {
@@ -201,6 +241,7 @@ int main() try {
         data_faults(h);
         lengths(h);
         invalid_groups(h);
+        group15(h);
         const auto& stats = h.engine.counters();
         check(!stats.fallback && (mode == Mode::Interpreter || (!stats.interpreted && stats.jit_blocks >= h.probes)),
               "fault handling silently interpreted a block");
