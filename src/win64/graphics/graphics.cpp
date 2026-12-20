@@ -27,6 +27,8 @@ constexpr Dword no_memory = 0x8007000e, unsupported = 0x887a0004, invalid_call =
 constexpr Dword depth_target = 0x40, render_target = 0x20, shader_resource = 8, constant_buffer = 4;
 constexpr Dword dynamic = 2, staging = 3, draw_indirect_args = 0x10;
 constexpr Dword unordered_access = 0x80, typed_uav = 0x2000000;
+constexpr Dword raw_buffer = 0x20, structured_buffer = 0x40, r32_typeless = 39;
+constexpr Dword view_buffer = 1, view_buffer_ex = 11;
 constexpr Dword cpu_read = 0x20000, cpu_write = 0x10000;
 constexpr Dword rgba8 = 28, d32_float = 40, bgra8 = 87, view_texture2d = 4, dsv_texture2d = 3;
 constexpr Dword view_texture2d_array = 5, generate_mips = 1;
@@ -83,7 +85,7 @@ constexpr Guid interfaces[KindCount] = {
 };
 
 // Keep DXGI format numbers at the guest boundary. The Metal backend uses
-// the same texel width for creation, mips, transfers and staging maps.
+// the same storage geometry for creation, mips, transfers and staging maps.
 constexpr std::optional<metal::Format> texture_format(Dword format) {
     using F = metal::Format;
     switch (format) {
@@ -102,8 +104,20 @@ constexpr std::optional<metal::Format> texture_format(Dword format) {
     case 54: return F::R16F;
     case 56: return F::R16;
     case 61: return F::R8;
+    case 71: return F::Bc1;
+    case 72: return F::Bc1Srgb;
+    case 74: return F::Bc2;
+    case 75: return F::Bc2Srgb;
+    case 77: return F::Bc3;
+    case 78: return F::Bc3Srgb;
+    case 80: return F::Bc4;
+    case 81: return F::Bc4Signed;
+    case 83: return F::Bc5;
+    case 84: return F::Bc5Signed;
     case bgra8: return F::Bgra8;
     case 91: return F::Bgra8Srgb;
+    case 98: return F::Bc7;
+    case 99: return F::Bc7Srgb;
     default: return {};
     }
 }
@@ -112,8 +126,12 @@ struct Description {
     Dword width, height, mips, layers, format, samples, quality, usage, bind, cpu, misc;
     Dword mip_width(Dword level) const { return std::max(1u,width >> level); }
     Dword mip_height(Dword level) const { return std::max(1u,height >> level); }
-    Dword stride() const { return metal::texel_width(texture_format(format).value()); }
-    Va mip_bytes(Dword level) const { return Va{mip_width(level)} * mip_height(level) * stride(); }
+    metal::Format encoding() const { return texture_format(format).value(); }
+    Dword row_bytes(Dword pixels) const {
+        return metal::elements(encoding(),pixels) * metal::element_bytes(encoding());
+    }
+    Dword rows(Dword pixels) const { return metal::elements(encoding(),pixels); }
+    Va mip_bytes(Dword level) const { return Va{row_bytes(mip_width(level))} * rows(mip_height(level)); }
     Va size() const {
         Va bytes{};
         for (Dword level = 0; level < mips; ++level) bytes += mip_bytes(level);
@@ -256,7 +274,7 @@ std::optional<metal::VertexFormat> vertex_format(Dword dxgi) {
 }
 
 // Report only tested operations, independently of feature-level negotiation.
-Dword format_support(Dword format, Dword feature_level) {
+Dword format_support(Dword format, Dword feature_level, const metal::Queue& queue) {
     constexpr Dword buffer = 1, vertex_input = 2, index_input = 4, texture2d = 0x20;
     constexpr Dword load = 0x100, sample = 0x200, mip = 0x1000, autogen = 0x2000, target = 0x4000;
     constexpr Dword blend = 0x8000, depth = 0x10000, cpu_lockable = 0x20000;
@@ -265,8 +283,11 @@ Dword format_support(Dword format, Dword feature_level) {
         throw Failure{0x80004005}; // E_FAIL for an unknown format
     Dword flags = vertex_format(format) ? buffer | vertex_input : 0;
     if (format == 42 || format == 57) flags |= buffer | index_input;
-    if (format != d32_float && texture_format(format))
-        flags |= texture2d | load | sample | mip | autogen | target | blend | cpu_lockable;
+    if (const auto encoding = texture_format(format); format != d32_float && encoding) {
+        if (metal::compressed(*encoding)) {
+            if (queue.supports_bc()) flags |= texture2d | load | sample | mip | cpu_lockable;
+        } else flags |= texture2d | load | sample | mip | autogen | target | blend | cpu_lockable;
+    }
     if (feature_level >= 0xb000 && (format == rgba8 || format == 41)) flags |= typed_uav;
     if (format == d32_float) flags |= texture2d | depth;
     return flags;
@@ -316,6 +337,7 @@ struct Object {
     QueryDesc query{};
     std::uint64_t query_result{};
     BufferDescription buffer_desc{};
+    Dword first_element{}, elements{};
     metal::Vertices buffer;
     metal::Shader shader;
     dxbc::Program program;
@@ -449,6 +471,7 @@ struct Graphics::Impl {
     Present present;
     std::unique_ptr<metal::Queue> queue;
     std::array<metal::Image,2> null_textures;
+    metal::Vertices null_buffer;
     std::array<Va, KindCount> tables{};
     std::map<Va, Object> objects;
     GraphicsStats stats;
@@ -1072,8 +1095,12 @@ struct Graphics::Impl {
         if (desc.mips > maximum) return invalid;
         const auto format = texture_format(desc.format);
         if (!format || desc.samples != 1 || desc.quality || (desc.misc & ~generate_mips)) return unsupported;
+        if (metal::compressed(*format)) {
+            if (!queue->supports_bc()) return unsupported;
+            if (((desc.width | desc.height) & 3) || desc.misc || (desc.bind & ~shader_resource)) return invalid;
+        }
         if ((desc.bind & unordered_access) &&
-            (!(format_support(desc.format,get(d).level) & typed_uav) || desc.layers != 1 || desc.usage))
+            (!(format_support(desc.format,get(d).level,*queue) & typed_uav) || desc.layers != 1 || desc.usage))
             return unsupported;
         if ((desc.misc & generate_mips) &&
             (desc.usage || !(desc.bind & render_target) || !(desc.bind & shader_resource))) return invalid;
@@ -1099,8 +1126,8 @@ struct Graphics::Impl {
                 const auto level = index % desc.mips, layer = index / desc.mips;
                 const auto source = memory.read<Va>(initial + index*16);
                 const auto pitch = memory.read<Dword>(initial + index*16 + 8);
-                const auto row = desc.mip_width(level)*desc.stride();
-                auto data = texels(source,pitch,row,desc.mip_height(level));
+                const auto row = desc.row_bytes(desc.mip_width(level));
+                auto data = texels(source,pitch,row,desc.rows(desc.mip_height(level)));
                 queue->upload(image,data,row,level,layer);
             }
         }
@@ -1127,9 +1154,37 @@ struct Graphics::Impl {
         return 0;
     }
 
+    Va create_buffer_view(Va d, Call& c, Kind kind) {
+        const bool write = kind == UnorderedView;
+        const auto& desc = get(c.arg(1),Buffer,d).buffer_desc;
+        if (!(desc.bind & (write ? unordered_access : shader_resource))) return invalid;
+        const bool raw = desc.misc & raw_buffer;
+        if (!raw && !(desc.misc & structured_buffer)) return unsupported;
+        const auto capacity = desc.size / (raw ? 4u : desc.stride);
+        Dword first = 0, count = capacity;
+        if (c.arg(2)) {
+            const auto v = memory.read<std::array<Dword,5>>(c.arg(2));
+            if (v[0] != (raw ? r32_typeless : 0u) || v[1] != (raw && !write ? view_buffer_ex : view_buffer))
+                return invalid;
+            if ((raw && v[4] != 1) || (!raw && write && v[4])) return unsupported;
+            first = v[2];
+            count = v[3];
+            if (!count || first >= capacity || count > capacity-first) return invalid;
+        } else if (raw) return invalid; // raw format and flag must be explicit
+        if (!c.arg(3)) return 1;
+        const auto id = create(kind,d,c.arg(1));
+        auto& view = get(id);
+        view.first_element = first;
+        view.elements = count;
+        memory.write(c.arg(3),id);
+        return 0;
+    }
+
     Va create_view(Va d, Call& c, Kind kind = View) {
         const auto out = c.arg(3);
         if (out) memory.write(out, Va{});
+        if (kind == UnorderedView && get(c.arg(1),KindCount,d).kind == Buffer)
+            return create_buffer_view(d,c,kind);
         const auto& texture = get(c.arg(1),Texture,d).desc;
         if (!(texture.bind & (kind == View ? render_target : unordered_access))) return invalid;
         TextureRange range;
@@ -1166,6 +1221,8 @@ struct Graphics::Impl {
     Va create_shader_view(Va device, Call& c) {
         auto out = c.arg(3);
         if (out) memory.write(out, Va{});
+        if (get(c.arg(1),KindCount,device).kind == Buffer)
+            return create_buffer_view(device,c,ShaderView);
         const auto& texture = get(c.arg(1),Texture,device).desc;
         if (!(texture.bind & shader_resource)) return invalid;
         TextureRange range{0,texture.mips,0,texture.layers};
@@ -1308,8 +1365,8 @@ struct Graphics::Impl {
             if (!discard && !staging_access(desc)) return invalid;
             level = index % desc.mips;
             layer = index / desc.mips;
-            pitch = (desc.mip_width(level) * desc.stride() + 255) & ~255u;
-            size = pitch * desc.mip_height(level);
+            pitch = (desc.row_bytes(desc.mip_width(level)) + 255) & ~255u;
+            size = pitch * desc.rows(desc.mip_height(level));
         }
         if (obj.maps.contains(index)) return invalid_call;
         // Guest memory is isolated. Its pitch need not match physical Metal
@@ -1375,9 +1432,12 @@ struct Graphics::Impl {
             memory.read(c.arg(4), data.data(), data.size());
             queue->update_buffer(dst.buffer, box.left, data);
         } else {
-            const auto pitch = Dword(c.arg(5)), row = (box.right - box.left)*dst.desc.stride();
+            const auto format = dst.desc.encoding();
+            if (!metal::aligned(format,box.left,box.right,width) || !metal::aligned(format,box.top,box.bottom,height))
+                throw std::runtime_error("D3D11 misaligned compressed texture update");
+            const auto pitch = Dword(c.arg(5)), row = dst.desc.row_bytes(box.right-box.left);
             if (pitch < row) throw std::runtime_error("D3D11 short UpdateSubresource source pitch");
-            auto data = texels(c.arg(4),pitch,row,box.bottom-box.top);
+            auto data = texels(c.arg(4),pitch,row,dst.desc.rows(box.bottom-box.top));
             queue->upload_region(dst.texture, box.left, box.top, box.right-box.left, box.bottom-box.top,
                                  data,level,index / dst.desc.mips);
         }
@@ -1469,8 +1529,17 @@ struct Graphics::Impl {
         if (!desc.size || (desc.usage == 1 && !c.arg(2))) return invalid;
         if ((desc.bind & constant_buffer) && (desc.bind != constant_buffer || desc.size % 16 || desc.size > 65536))
             return invalid;
-        if ((desc.bind & ~7u) || desc.usage > staging || (desc.misc & ~draw_indirect_args) || desc.stride)
-            return unsupported;
+        if ((desc.bind & ~(7u | shader_resource | unordered_access)) || desc.usage > staging ||
+            (desc.misc & ~(draw_indirect_args | raw_buffer | structured_buffer))) return unsupported;
+        if ((desc.bind & unordered_access) && (desc.usage || get(d).level < 0xb000)) return unsupported;
+        if (desc.misc & structured_buffer) {
+            if (desc.misc & raw_buffer || desc.bind & 7 || !desc.stride || desc.stride > 2048 ||
+                desc.stride % 4 || desc.size % desc.stride) return invalid;
+        } else {
+            if (desc.stride || ((desc.misc & raw_buffer) && (desc.size%4 || desc.bind & constant_buffer)))
+                return invalid;
+            if ((desc.bind & (shader_resource | unordered_access)) && !(desc.misc & raw_buffer)) return unsupported;
+        }
         if (desc.usage == staging) {
             if (desc.bind || desc.misc || !desc.cpu || desc.cpu & ~(cpu_read|cpu_write)) return invalid;
         } else {
@@ -1669,7 +1738,8 @@ struct Graphics::Impl {
                 resources.textures[i] = null_texture(program.array_textures & bit);
             } else if ((program.textures | program.loads) & bit) {
                 const auto& view = get(textures[i],ShaderView,ctx.device);
-                const auto& resource = get(view.resource,Texture,ctx.device);
+                const auto& resource = get(view.resource,KindCount,ctx.device);
+                if (resource.kind != Texture) throw std::runtime_error("D3D11 texture dimension mismatch");
                 if (!resource.maps.empty()) throw std::runtime_error("D3D11 mapped " + label("texture t"));
                 if (bool(program.array_textures & bit) != (resource.desc.layers>1))
                     throw std::runtime_error("D3D11 texture dimension mismatch");
@@ -1682,6 +1752,26 @@ struct Graphics::Impl {
         }
     }
 
+    metal::StorageBinding storage_binding(Va device, Va id, dxbc::BufferType type, bool write, unsigned slot) {
+        auto label = [&] { return std::string(write ? "compute UAV u" : "compute SRV t") + std::to_string(slot); };
+        if (!id) {
+            if (write) throw std::runtime_error("D3D11 unbound " + label());
+            // A zero-length range causes the generated shader to return
+            // zero for every lane without dereferencing any buffer memory.
+            if (!null_buffer) null_buffer = queue->vertices(std::array<std::byte,4>{});
+            return {null_buffer,0,0,1};
+        }
+        const auto& view = get(id,write ? UnorderedView : ShaderView,device);
+        const auto& buffer = get(view.resource,KindCount,device);
+        const auto& desc = buffer.buffer_desc;
+        if (buffer.kind != Buffer || type.raw != bool(desc.misc & raw_buffer) ||
+            (!type.raw && type.stride != desc.stride))
+            throw std::runtime_error("D3D11 incompatible " + label());
+        if (!buffer.maps.empty()) throw std::runtime_error("D3D11 mapped " + label());
+        if (type.raw) return {buffer.buffer,view.first_element,1,view.elements};
+        return {buffer.buffer,view.first_element*(desc.stride/4),view.elements,desc.stride/4};
+    }
+
     void dispatch_compute(Object& ctx, Call& c, bool indirect) {
         const auto& state = ctx.bindings;
         metal::ComputeResources resources;
@@ -1691,6 +1781,9 @@ struct Graphics::Impl {
             if (!(args.buffer_desc.misc & draw_indirect_args) || !args.maps.empty() ||
                 (offset & 3) || offset > args.buffer_desc.size || args.buffer_desc.size-offset < 12)
                 throw std::runtime_error("D3D11 invalid indirect dispatch arguments");
+            for (auto id : state.unordered)
+                if (id && get(id).resource == c.arg(1))
+                    throw std::runtime_error("D3D11 indirect dispatch buffer bound for writing");
             resources.indirect = args.buffer;
             resources.indirect_offset = offset;
             queue->read_buffer(args.buffer,std::as_writable_bytes(std::span(resources.groups)),offset);
@@ -1705,11 +1798,15 @@ struct Graphics::Impl {
         bind_constants(ctx,program,state.compute_constants,resources.constants);
         bind_textures(ctx,program,state.compute_resources,state.compute_samplers,resources);
         for (unsigned i = 0; i < state.unordered.size(); ++i) {
+            if (program.buffer_inputs[i].used) resources.storage[i] =
+                storage_binding(ctx.device,state.compute_resources[i],program.buffer_inputs[i],false,i);
+            if (program.buffer_outputs[i].used) resources.storage[i+8] =
+                storage_binding(ctx.device,state.unordered[i],program.buffer_outputs[i],true,i);
             const auto bit = 1u << i;
             if (!(program.stores & bit)) continue;
             if (!state.unordered[i]) throw std::runtime_error("D3D11 unbound compute UAV u" + std::to_string(i));
             const auto& view = get(state.unordered[i],UnorderedView,ctx.device);
-            if (((program.unorm_stores & bit) != 0) != (view.desc.format == rgba8))
+            if (!view.texture || ((program.unorm_stores & bit) != 0) != (view.desc.format == rgba8))
                 throw std::runtime_error("D3D11 incompatible compute UAV u" + std::to_string(i));
             resources.outputs[i] = view.texture;
         }
@@ -1992,6 +2089,10 @@ struct Graphics::Impl {
         if (buffer) {
             copy_buffer(dst,x,src,box.left,width);
         } else {
+            const auto format = src.desc.encoding();
+            if (!metal::aligned(format,box.left,box.right,sw) || !metal::aligned(format,box.top,box.bottom,sh) ||
+                !metal::aligned(format,x,x+width,dw) || !metal::aligned(format,y,y+height,dh))
+                throw std::runtime_error("D3D11 misaligned compressed texture copy");
             if (src.desc.format == d32_float && (c.arg(8) || x || y || dw != sw || dh != sh))
                 throw std::runtime_error("D3D11 depth copy requires a whole subresource");
             stats.metal_ns += queue->copy_region(
@@ -2009,13 +2110,13 @@ struct Graphics::Impl {
             if (!c.arg(3)) return invalid;
             memory.write(c.arg(3),0u);
             if (!samples || samples > 32) return invalid;
-            if ((format_support(which,level) & 0x20) && samples == 1) memory.write(c.arg(3),1u);
+            if ((format_support(which,level,*queue) & 0x20) && samples == 1) memory.write(c.arg(3),1u);
             return 0;
         }
         const auto out = c.arg(2);
         if (!out) return invalid;
         if (op == "CheckFormatSupport") {
-            memory.write(out,format_support(which,level));
+            memory.write(out,format_support(which,level,*queue));
             return 0;
         }
         const auto size = Dword(c.arg(3));
@@ -2030,7 +2131,7 @@ struct Graphics::Impl {
             break;
         case 2: case 3: { // FORMAT_SUPPORT and FORMAT_SUPPORT2
             if (size != 8) return invalid;
-            const auto flags = format_support(memory.read<Dword>(out),level);
+            const auto flags = format_support(memory.read<Dword>(out),level,*queue);
             // FORMAT_SUPPORT2_UAV_TYPED_STORE only. Typed UAV loads and
             // atomic read-modify-write instructions need distinct lowering.
             memory.write(out+4,which == 2 ? flags : (flags & typed_uav) ? 0x80u : 0u);
@@ -2232,7 +2333,14 @@ struct Graphics::Impl {
         else if (o.kind == RasterState && op == "RasterDescription") memory.write(c.arg(1), *o.raster_desc);
         else if (o.kind == BlendState && op == "BlendDescription") memory.write(c.arg(1), *o.blend_desc);
         else if (o.kind == Sampler && op == "SamplerDescription") memory.write(c.arg(1), o.sampler_desc);
-        else if (o.kind == ShaderView && op == "ShaderViewDescription") {
+        else if (((o.kind == ShaderView && op == "ShaderViewDescription") ||
+                  (o.kind == UnorderedView && op == "UnorderedViewDescription")) && get(o.resource).kind == Buffer) {
+            const bool raw = get(o.resource).buffer_desc.misc & raw_buffer;
+            const bool srv = o.kind == ShaderView;
+            const std::array<Dword,6> desc{raw ? r32_typeless : 0u, raw && srv ? view_buffer_ex : view_buffer,
+                o.first_element,o.elements,raw ? 1u : 0u,0};
+            memory.write(c.arg(1),desc.data(),(srv ? 6 : 5)*sizeof(Dword));
+        } else if (o.kind == ShaderView && op == "ShaderViewDescription") {
             const auto array = get(o.resource,Texture).desc.layers > 1;
             memory.write(c.arg(1),std::array<Dword,6>{o.desc.format,array ? view_texture2d_array : view_texture2d,
                 o.range.first_level,o.range.levels,o.range.first_layer,array ? o.range.layers : 0});

@@ -13,14 +13,31 @@ namespace transmute::win64::metal {
 
 enum class Format {
     R8, Rg8, Rgba8, Bgra8, Rgba8Srgb, Bgra8Srgb, Rgb10A2,
-    R16, Rg16, Rgba16, R16F, Rg16F, Rgba16F, R32F, Rg32F, Rgba32F, Depth32
+    R16, Rg16, Rgba16, R16F, Rg16F, Rgba16F, R32F, Rg32F, Rgba32F, Depth32,
+    Bc1, Bc1Srgb, Bc2, Bc2Srgb, Bc3, Bc3Srgb, Bc4, Bc4Signed,
+    Bc5, Bc5Signed, Bc7, Bc7Srgb
 };
 
-constexpr unsigned texel_width(Format format) {
+// A compressed storage element covers 4x4 texels. The final row and
+// column each consume whole blocks even in 2x2 and 1x1 mip levels.
+constexpr bool compressed(Format format) { return format >= Format::Bc1; }
+
+constexpr unsigned elements(Format format, unsigned extent) {
+    return compressed(format) ? (extent + 3) / 4 : extent;
+}
+
+constexpr bool aligned(Format format, unsigned start, unsigned end, unsigned extent) {
+    return !compressed(format) || (!(start & 3) && (!(end & 3) || end == extent));
+}
+
+constexpr unsigned element_bytes(Format format) {
     switch (format) {
     case Format::R8: return 1;
     case Format::Rg8: case Format::R16: case Format::R16F: return 2;
+    case Format::Bc1: case Format::Bc1Srgb: case Format::Bc4: case Format::Bc4Signed:
     case Format::Rgba16: case Format::Rgba16F: case Format::Rg32F: return 8;
+    case Format::Bc2: case Format::Bc2Srgb: case Format::Bc3: case Format::Bc3Srgb:
+    case Format::Bc5: case Format::Bc5Signed: case Format::Bc7: case Format::Bc7Srgb:
     case Format::Rgba32F: return 16;
     default: return 4;
     }
@@ -96,7 +113,13 @@ struct DrawResources {
     unsigned index_offset{}, index_size{}, indirect_offset{};
     std::int32_t base_vertex{};
 };
+struct StorageBinding {
+    Vertices buffer;
+    // DWORD units. A raw binding is one record spanning the entire view.
+    unsigned first{}, records{}, words{};
+};
 struct ComputeResources {
+    std::array<StorageBinding,16> storage{}; // t0..7, u0..7
     std::array<unsigned,3> groups{}, threads{};
     std::array<Image,8> textures{}, outputs{};
     std::array<Sampling,8> samplers{};
@@ -118,6 +141,7 @@ public:
 
     std::string device_name() const;
     bool supports_visibility() const;
+    bool supports_bc() const;
     Image texture(unsigned width, unsigned height, Format format, bool render_target,
                   unsigned levels = 1, unsigned layers = 1, bool writable = false);
     Image view(const Image& image, unsigned first_level, unsigned levels,

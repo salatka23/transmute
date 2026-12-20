@@ -16,6 +16,10 @@ struct Semantic {
     unsigned index{}, reg{}, system{}, mask{};
     bool operator==(const Semantic&) const = default;
 };
+struct BufferType {
+    unsigned stride{}; // bytes per element, 4 for raw views
+    bool raw{}, used{};
+};
 struct Program {
     Stage stage{};
     std::vector<Semantic> inputs, outputs;
@@ -26,6 +30,7 @@ struct Program {
     // Shader Model 5 typed stores and declared local workgroup size.
     std::uint8_t stores{}, unorm_stores{};
     std::array<unsigned,3> threads{};
+    std::array<BufferType,8> buffer_inputs{}, buffer_outputs{};
     // Highest referenced float4 index plus one, separately for each stage.
     std::array<std::uint16_t, 8> constants{};
 };

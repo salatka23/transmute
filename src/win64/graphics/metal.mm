@@ -52,6 +52,7 @@ std::uint32_t implicit_alpha(const std::array<Image,8>& textures, unsigned loads
         case Format::R8: case Format::Rg8:
         case Format::R16: case Format::Rg16:
         case Format::R16F: case Format::Rg16F:
+        case Format::Bc4: case Format::Bc4Signed: case Format::Bc5: case Format::Bc5Signed:
         case Format::R32F: case Format::Rg32F: alpha |= 1u << i; break;
         default: break;
         }
@@ -78,6 +79,18 @@ MTLPixelFormat pixel_format(Format format) {
     case Format::Rg32F: return MTLPixelFormatRG32Float;
     case Format::Rgba32F: return MTLPixelFormatRGBA32Float;
     case Format::Depth32: return MTLPixelFormatDepth32Float;
+    case Format::Bc1: return MTLPixelFormatBC1_RGBA;
+    case Format::Bc1Srgb: return MTLPixelFormatBC1_RGBA_sRGB;
+    case Format::Bc2: return MTLPixelFormatBC2_RGBA;
+    case Format::Bc2Srgb: return MTLPixelFormatBC2_RGBA_sRGB;
+    case Format::Bc3: return MTLPixelFormatBC3_RGBA;
+    case Format::Bc3Srgb: return MTLPixelFormatBC3_RGBA_sRGB;
+    case Format::Bc4: return MTLPixelFormatBC4_RUnorm;
+    case Format::Bc4Signed: return MTLPixelFormatBC4_RSnorm;
+    case Format::Bc5: return MTLPixelFormatBC5_RGUnorm;
+    case Format::Bc5Signed: return MTLPixelFormatBC5_RGSnorm;
+    case Format::Bc7: return MTLPixelFormatBC7_RGBAUnorm;
+    case Format::Bc7Srgb: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
     }
     throw std::invalid_argument("invalid Metal texture format");
 }
@@ -185,8 +198,10 @@ MTLRegion region(const Image& image, unsigned level, unsigned layer) {
 MTLRegion transfer(const Image& image, unsigned level, unsigned layer,
                    std::size_t length, std::size_t pitch) {
     auto rect = region(image,level,layer);
-    const auto stride = texel_width(image->format);
-    if (pitch < rect.size.width*stride || pitch%stride || rect.size.height > length/pitch)
+    const auto format = image->format;
+    const auto stride = element_bytes(format);
+    if (pitch < elements(format,rect.size.width)*stride || pitch%stride ||
+        elements(format,rect.size.height) > length/pitch)
         throw std::invalid_argument("invalid Metal texture buffer");
     return rect;
 }
@@ -208,6 +223,8 @@ std::string Queue::device_name() const {
     @autoreleasepool { return impl_->device.name.UTF8String; }
 }
 
+bool Queue::supports_bc() const { return impl_->device.supportsBCTextureCompression; }
+
 bool Queue::supports_visibility() const {
     // All Apple Silicon Macs implement counting visibility queries.
     return [impl_->device supportsFamily:MTLGPUFamilyApple7] ||
@@ -219,6 +236,8 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
     if (!width || !height || width > 16384 || height > 16384 || !levels ||
         levels > unsigned(std::bit_width(std::max(width,height))) || !layers || layers > 2048)
         throw std::invalid_argument("invalid Metal texture size");
+    if (compressed(format) && (!supports_bc() || ((width | height) & 3) || writable || render_target))
+        throw std::invalid_argument("invalid Metal block-compressed texture");
     @autoreleasepool {
         const auto encoding = pixel_format(format);
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:encoding
@@ -339,7 +358,8 @@ std::uint64_t Queue::copy_region(const Image& dst, ImageOrigin to, const Image& 
             return false;
         const auto w = std::max<NSUInteger>(1, image->object.width >> p.level);
         const auto h = std::max<NSUInteger>(1, image->object.height >> p.level);
-        return p.x <= w && width <= w-p.x && p.y <= h && height <= h-p.y;
+        return p.x <= w && width <= w-p.x && p.y <= h && height <= h-p.y &&
+               aligned(image->format,p.x,p.x+width,w) && aligned(image->format,p.y,p.y+height,h);
     };
     if (!width || !height || !fits(src,from) || !fits(dst,to) ||
         (src == dst && from.layer == to.layer && from.level == to.level) ||
@@ -483,6 +503,18 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
             std::memcmp(static_cast<const std::byte*>(args.contents)+offset,resources.groups.data(),12))
             throw std::invalid_argument("invalid Metal indirect dispatch arguments");
     }
+    std::array<std::array<std::uint32_t,4>,16> bounds{};
+    bool has_storage = false;
+    for (unsigned i = 0; i < resources.storage.size(); ++i) {
+        const auto& view = resources.storage[i];
+        if (!view.buffer) continue;
+        const auto words = std::uint64_t{view.records} * view.words;
+        const auto length = view.buffer->object.length/4;
+        if (!view.words || view.first > length || words > length-view.first)
+            throw std::invalid_argument("invalid Metal storage buffer range");
+        bounds[i] = {view.first,view.records,view.words,0};
+        has_storage = true;
+    }
     @autoreleasepool {
         auto commands = [impl_->commands commandBuffer];
         auto encoder = [commands computeCommandEncoder];
@@ -499,6 +531,12 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
             if (const auto& output = resources.outputs[i]) [encoder setTexture:output->object atIndex:i+8];
             if (const auto& sampler = resources.samplers[i]) [encoder setSamplerState:sampler->object atIndex:i];
             if (const auto& buffer = resources.constants[i]) [encoder setBuffer:buffer->object offset:0 atIndex:i+1];
+        }
+        if (has_storage) {
+            for (unsigned i = 0; i < resources.storage.size(); ++i)
+                if (const auto& buffer = resources.storage[i].buffer)
+                    [encoder setBuffer:buffer->object offset:0 atIndex:9+i];
+            [encoder setBytes:bounds.data() length:sizeof(bounds) atIndex:25];
         }
         const auto threads = MTLSizeMake(x,y,z);
         if (resources.indirect) {
@@ -754,11 +792,15 @@ void Queue::read(const Image& image, std::span<std::byte> destination, std::size
 void Queue::read_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
                         std::span<std::byte> destination, std::size_t row_pitch) {
     const auto rect = region(image,0,0);
-    const auto stride = texel_width(image->format);
-    const auto row = std::size_t(width)*stride;
+    const auto format = image->format;
+    const auto stride = element_bytes(format);
     if (!width || !height || x > rect.size.width || width > rect.size.width-x ||
-        y > rect.size.height || height > rect.size.height-y || row_pitch < row || row_pitch%stride ||
-        destination.size() < row || height-1 > (destination.size()-row)/row_pitch)
+        y > rect.size.height || height > rect.size.height-y ||
+        !aligned(format,x,x+width,rect.size.width) || !aligned(format,y,y+height,rect.size.height))
+        throw std::invalid_argument("invalid Metal texture read region");
+    const auto row = elements(format,width)*stride;
+    if (row_pitch < row || row_pitch%stride || destination.size() < row ||
+        elements(format,height)-1 > (destination.size()-row)/row_pitch)
         throw std::invalid_argument("invalid Metal texture read region");
     @autoreleasepool {
         [image->object getBytes:destination.data() bytesPerRow:row_pitch bytesPerImage:0
@@ -788,14 +830,17 @@ void Queue::upload(const Image& image, std::span<const std::byte> source, std::s
 void Queue::upload_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
                           std::span<const std::byte> source, unsigned level, unsigned layer) {
     const auto rect = region(image,level,layer);
-    const auto stride = texel_width(image->format);
+    const auto format = image->format;
     if (!width || !height || x > rect.size.width || width > rect.size.width - x ||
         y > rect.size.height || height > rect.size.height - y ||
-        source.size() != std::size_t(width)*height*stride)
+        !aligned(format,x,x+width,rect.size.width) || !aligned(format,y,y+height,rect.size.height))
+        throw std::invalid_argument("invalid Metal subresource upload");
+    const auto row = elements(format,width)*element_bytes(format);
+    if (source.size() != std::size_t(row)*elements(format,height))
         throw std::invalid_argument("invalid Metal subresource upload");
     @autoreleasepool {
         [image->object replaceRegion:MTLRegionMake2D(x,y,width,height) mipmapLevel:level slice:layer
-                           withBytes:source.data() bytesPerRow:width*stride bytesPerImage:0];
+                           withBytes:source.data() bytesPerRow:row bytesPerImage:0];
     }
 }
 

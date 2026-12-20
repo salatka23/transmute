@@ -81,7 +81,8 @@ static int capabilities(void) {
         format(device,87,&flags) || (flags&0xf220)!=0xf220 || (flags&2) ||
         format(device,40,&flags) || flags!=0x10020 ||
         format(device,57,&flags) || !(flags&4) || (flags&2) ||
-        format(device,71,&flags) || flags || !format(device,0,&flags) ||
+        format(device,71,&flags) || flags!=0x21320 ||
+        format(device,70,&flags) || flags || !format(device,0,&flags) ||
         !format(device,~0u,&flags) || !format(device,28,0)) return 0;
     if (quality(device,28,1,&n) || n!=1 || quality(device,28,4,&n) || n ||
         quality(device,40,1,&n) || n!=1 || !quality(device,28,0,&n)) return 0;
