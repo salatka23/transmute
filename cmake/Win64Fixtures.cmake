@@ -261,7 +261,7 @@ add_test(NAME win64_persistent_cache COMMAND "${Python3_EXECUTABLE}"
     "${guest_dir}/compute.exe" "${guest_dir}/jit_smc.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_persistent_cache PROPERTIES TIMEOUT 90)
 
-foreach(program menus bitmaps icons)
+foreach(program menus bitmaps icons dialogs)
     add_custom_command(OUTPUT "${guest_dir}/${program}.res"
         COMMAND "${Python3_EXECUTABLE}" "${gui_tests}/${program}.py"
             --make-resource "${guest_dir}/${program}.res"

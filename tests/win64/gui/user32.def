@@ -142,3 +142,18 @@ EXPORTS
     MoveWindow
     DrawTextW
     DrawTextExW
+    CreateDialogParamW
+    CreateDialogIndirectParamW
+    DialogBoxParamW
+    DialogBoxIndirectParamW
+    EndDialog
+    GetDlgItemTextW
+    GetDlgItemTextA
+    SetDlgItemTextW
+    SetDlgItemTextA
+    GetDlgItemInt
+    SetDlgItemInt
+    SendDlgItemMessageW
+    IsDialogMessageW
+    GetDialogBaseUnits
+    MapDialogRect
