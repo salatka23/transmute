@@ -10,13 +10,16 @@ namespace {
 
 bool branch(Op op) {
     return op == Op::Jmp || op == Op::Jcc || op == Op::Call || op == Op::Ret ||
+           op == Op::Jcxz || op == Op::Loop || op == Op::Int3 || op == Op::Ud2 ||
            op == Op::Movs || op == Op::Lods || op == Op::Stos || op == Op::Cmps || op == Op::Scas;
 }
 
 bool may_fault(const Decoded& d) {
     return d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea)
         || (d.op == Op::Simd && neon_fp(d)) || d.op == Op::Div || d.op == Op::Idiv
-        || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop;
+        || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop
+        || d.op == Op::Leave || d.op == Op::Pushf || d.op == Op::Popf
+        || d.op == Op::Int3 || d.op == Op::Ud2;
 }
 
 bool defines_status(Op op) {
@@ -35,6 +38,7 @@ bool need_flags(std::span<const Decoded> tail) {
         if (defines_status(d.op)) return false;
         switch (d.op) {
         case Op::Adc: case Op::Sbb: case Op::Rcl: case Op::Rcr:
+        case Op::Cmc: case Op::Lahf: case Op::Loop:
         case Op::Setcc: case Op::Cmov: case Op::Jcc: return true;
         default: break;
         }
@@ -148,8 +152,8 @@ class Emitter : public IntegerCode {
         write_memory(value, bytes);
         store(aux, cpu, reg(Rsp));
     }
-    void pop(U dest, U bytes, U extra) {
-        load(aux, cpu, reg(Rsp));
+    void pop(U dest, U bytes, U extra, U base = Rsp) {
+        load(aux, cpu, reg(base));
         mov(1, aux);
         read_memory(dest, bytes);
         offset(aux, aux, bytes + extra);
@@ -476,6 +480,18 @@ class Emitter : public IntegerCode {
             division(d);
             check();
             break;
+        case Op::Clc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
+            status_transfer(d);
+            break;
+        case Op::Loop: case Op::Jcxz: count_branch(d); break;
+        case Op::Fence: emit(0xd5033bbf); break; // DMB ISH
+        case Op::Int3: case Op::Ud2:
+            mov(0,frame);
+            mov(1,cpu);
+            imm(2,d.op == Op::Int3 ? 0x80000003 : 0xc000001d);
+            helper(offsetof(Frame,trap));
+            check();
+            break;
         case Op::Cld: case Op::Std:
             load(9,cpu,flags_at);
             imm(10,d.op == Op::Std);
@@ -524,9 +540,37 @@ class Emitter : public IntegerCode {
             get(d, d.dst, lhs);
             push(lhs, d.dst.width / 8);
             break;
+        case Op::Pushf:
+            load(lhs,cpu,flags_at);
+            imm(9,0xfcffff);
+            rr(0x0a000000,lhs,lhs,9);
+            push(lhs,d.dst.width / 8);
+            break;
+        case Op::Popf:
+            pop(result,d.dst.width / 8,0);
+            status_transfer(d);
+            break;
+        case Op::Leave:
+            pop(result,d.dst.width / 8,0,Rbp);
+            put(d,result);
+            break;
         case Op::Pop:
-            pop(result, d.dst.width / 8, 0);
-            put(d, result);
+            if (d.dst.kind == Kind::Mem) {
+                // A stack-relative destination uses the incremented RSP.
+                // Keep both the load and store restartable on faults.
+                const auto bytes = d.dst.width / 8;
+                load(aux,cpu,reg(Rsp));
+                mov(1,aux);
+                read_memory(result,bytes);
+                auto target = d;
+                if (target.dst.mem.base == Rsp) target.dst.mem.disp += bytes;
+                put(target,result);
+                offset(aux,aux,bytes);
+                store(aux,cpu,reg(Rsp));
+            } else {
+                pop(result,d.dst.width / 8,0);
+                put(d,result);
+            }
             break;
         default: alu(d, live); break;
         }
@@ -579,7 +623,9 @@ bool supported(const Decoded& d) {
     case Op::Bsr: case Op::Bsf: case Op::Tzcnt: case Op::Lzcnt: case Op::Popcnt:
     case Op::Movs: case Op::Lods: case Op::Stos: case Op::Cmps: case Op::Scas: case Op::Cld: case Op::Std:
         return true;
-    case Op::Pop: return d.dst.kind == Kind::Reg;
+    case Op::Pop: case Op::Leave: case Op::Pushf: case Op::Popf:
+    case Op::Clc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
+    case Op::Loop: case Op::Jcxz: case Op::Fence: case Op::Int3: case Op::Ud2:
     case Op::Rol: case Op::Ror: case Op::Rcl: case Op::Rcr: case Op::Shld: case Op::Shrd:
         return true;
     default: return false;
@@ -589,7 +635,7 @@ bool supported(const Decoded& d) {
 bool ends_block(const Decoded& d) {
     // Conservatively redispatch after a store. It may have just replaced
     // the very next instruction in an RWX guest allocation.
-    return branch(d.op) || d.op == Op::Push ||
+    return branch(d.op) || d.op == Op::Push || d.op == Op::Pushf ||
         (d.dst.kind == Kind::Mem && d.op != Op::Cmp && d.op != Op::Test);
 }
 

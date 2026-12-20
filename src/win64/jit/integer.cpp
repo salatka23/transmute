@@ -256,6 +256,65 @@ void divide_wide(Frame* frame, Cpu* cpu, unsigned tag, Va divisor) noexcept {
     }
 }
 
+void IntegerCode::status_transfer(const Decoded& d) {
+    load(9,cpu,flags_at);
+    if (d.op == Op::Lahf) {
+        load(10,cpu,reg(Rax));
+        imm(11,0xd7);
+        rr(0x0a000000,9,9,11);
+        insert(10,9,8,8);
+        store(10,cpu,reg(Rax));
+        return;
+    }
+    if (d.op == Op::Clc || d.op == Op::Cmc) {
+        imm(10,1);
+        rr(d.op == Op::Clc ? 0x0a200000 : 0x4a000000,9,9,10);
+    } else {
+        if (d.op == Op::Sahf) {
+            load(result,cpu,reg(Rax));
+            extract(result,result,8,8);
+            imm(10,0xd5);
+        } else {
+            // In ring 3 POPF cannot change IF, IOPL, VIP or VIF.
+            imm(10,d.dst.width == 16 ? 0x4dd5 : 0x244dd5);
+        }
+        rr(0x0a200000,9,9,10); // BIC
+        rr(0x0a000000,11,result,10);
+        rr(0x2a000000,9,9,11);
+    }
+    store(9,cpu,flags_at);
+}
+
+void IntegerCode::count_branch(const Decoded& d) {
+    load(9,cpu,reg(Rcx));
+    if (d.op == Op::Loop) offset(9,9,-1);
+    if (d.addr32) mov(9,9,false);
+    if (d.op == Op::Loop) {
+        store(9,cpu,reg(Rcx));
+        if (d.cc != 2) {
+            load(10,cpu,flags_at);
+            extract(10,10,1,6);
+            emit(0xf100015f); // CMP x10,#0
+            // LOOPNE requires ZF clear, LOOPE requires it set.
+            emit(0x9a9f0129 | (d.cc << 12)); // CSEL x9,x9,xzr,EQ/NE
+        }
+    }
+    emit(0xf100013f); // CMP x9,#0
+    imm(10,d.dst.imm);
+    imm(11,d.next);
+    emit(0x9a8b0149 | (d.op == Op::Loop ? 1u << 12 : 0)); // CSEL x9,x10,x11,EQ/NE
+    store(9,cpu,rip_at);
+}
+
+void guest_trap(Frame* f, Cpu* cpu, unsigned code) noexcept {
+    try {
+        throw CpuFault(code,cpu->rip,code == 0x80000003 ? "x64 INT3 breakpoint" : "x64 #UD illegal instruction");
+    } catch (...) {
+        *f->error = std::current_exception();
+        f->failed = 1;
+    }
+}
+
 void IntegerCode::cpuid() {
     // Leaf data is compiled into MOV immediates. No host capabilities or
     // feature addresses are exposed to the guest.

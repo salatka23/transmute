@@ -176,6 +176,90 @@ void shifts(Pair& p) {
           p.jit.counters().jit_instructions == retired + 3, "RCL carry-in lost by flag elimination");
 }
 
+void control(Pair& p) {
+    Cpu cpu;
+    cpu.rflags = 0xcd7;
+    cpu.gpr[Rax] = UINT64_MAX;
+    p.install({0x9f}); // LAHF
+    p.compare(cpu);
+    check(cpu.gpr[Rax] == 0xffffffffffffd7ff, "LAHF high-byte result and reserved bit");
+    cpu.gpr[Rax] = 0x2400;
+    p.install({0x9e}); // SAHF
+    p.compare(cpu);
+    check(cpu.rflags == 0xc06, "SAHF must preserve OF and DF");
+    p.install({0xf5}); // CMC
+    p.compare(cpu);
+    check(cpu.rflags == 0xc07, "CMC");
+    p.install({0xf8}); // CLC
+    p.compare(cpu);
+    check(cpu.rflags == 0xc06, "CLC");
+
+    cpu.gpr[Rsp] = data + 256;
+    cpu.rflags = 0x308d7;
+    p.install({0x9c}); // PUSHFQ
+    p.compare(cpu);
+    check(cpu.gpr[Rsp] == data + 248 && p.translated.read<Va>(data+248) == 0x8d7, "PUSHFQ masks VM/RF");
+    cpu.rflags = 0x202;
+    for (auto m : {&p.reference,&p.translated}) m->write<Va>(data+248,UINT64_MAX);
+    p.install({0x9d}); // POPFQ
+    p.compare(cpu);
+    check(cpu.gpr[Rsp] == data + 256 && cpu.rflags == 0x244fd7, "ring-three POPFQ write mask");
+    cpu.gpr[Rbp] = data + 103;
+    for (auto m : {&p.reference,&p.translated}) m->write<Va>(data+103,0x44332211);
+    p.install({0xc9}); // LEAVE
+    p.compare(cpu);
+    check(cpu.gpr[Rbp] == 0x44332211 && cpu.gpr[Rsp] == data+111, "LEAVE frame and stack updates");
+    for (auto m : {&p.reference,&p.translated}) m->write<Va>(data+111,0x0123456789abcdef);
+    p.install({0x8f,0x04,0x24}); // POP [RSP]
+    p.compare(cpu);
+    check(cpu.gpr[Rsp] == data + 119 && p.translated.read<Va>(data + 119) == 0x0123456789abcdef,
+          "POP effective address uses the incremented RSP");
+
+    cpu.gpr[Rcx] = 0xffffffff00000002;
+    cpu.rflags = 0x42;
+    p.install({0x67,0xe1,0xfd}); // LOOPE with ECX
+    p.compare(cpu);
+    check(cpu.gpr[Rcx] == 1 && cpu.rip == code && cpu.rflags == 0x42, "LOOPE decrements ECX without flags");
+    p.compare(cpu);
+    check(cpu.gpr[Rcx] == 0 && cpu.rip == code + 3, "LOOPE zero termination");
+    cpu.gpr[Rcx] = Va{1} << 32;
+    p.install({0x67,0xe3,0x06}); // JECXZ
+    p.compare(cpu);
+    check(cpu.gpr[Rcx] == (Va{1} << 32) && cpu.rip == code + 9, "JECXZ tests, never decrements");
+}
+
+void control_faults(Pair& p) {
+    for (const Bytes& bytes : {Bytes{0xcc},Bytes{0x0f,0x0b},Bytes{0x0f,0x01,0xd0},Bytes{0xf0,0x01,0xc0},
+                               Bytes{0x9c},Bytes{0x9d},Bytes{0xc9},Bytes{0x8f,0x04,0x24}}) {
+        Bytes block{0x83,0xc3,1};
+        block.insert(block.end(),bytes.begin(),bytes.end());
+        block.insert(block.end(),{0x31,0xc0});
+        p.install(block);
+        const auto sp = bytes.front() == 0x9c ? data : bytes.front() == 0x8f ? end-8 : end;
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.gpr[Rax] = 0x11223344;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rsp] = sp;
+            cpu.gpr[Rbp] = end;
+            const auto before = engine->counters().instructions();
+            bool caught = false;
+            try {
+                if (engine == &p.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const CpuFault& e) {
+                caught = e.address == code + 3 && e.code == (bytes.front() == 0xcc ? 0x80000003 : 0xc000001d);
+            } catch (const MemoryFault& e) {
+                caught = e.address == (bytes.front() == 0x9c ? data-8 : end);
+            }
+            check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+                  cpu.gpr[Rax] == 0x11223344 && cpu.gpr[Rsp] == sp && cpu.gpr[Rbp] == end &&
+                  engine->counters().instructions() == before + 1, "imprecise control instruction fault");
+        }
+    }
+}
+
 void randomized(Pair& p) {
     std::mt19937_64 random(0xb17'5ca1);
     std::vector<Bytes> forms{{0xf6,0xe1},{0xf6,0xe9},{0xf6,0xf1},{0xf6,0xf9},
@@ -206,6 +290,12 @@ void randomized(Pair& p) {
         forms.push_back({0x0f,op,0xd0});
         forms.push_back({0x4d,0x0f,op,0xd0});
     }
+    for (std::uint8_t op : {0xf5,0xf8,0x9e,0x9f}) forms.push_back({op});
+    for (std::uint8_t op : {0xe0,0xe1,0xe2,0xe3}) {
+        forms.push_back({op,0xfe});
+        forms.push_back({0x67,op,0x43});
+    }
+    for (std::uint8_t rm : {0xe8,0xf0,0xf8}) forms.push_back({0x0f,0xae,rm});
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
         p.install(bytes);
@@ -308,6 +398,8 @@ int main() try {
     Pair pair;
     known(pair);
     shifts(pair);
+    control(pair);
+    control_faults(pair);
     randomized(pair);
     strings(pair);
     faults(pair);

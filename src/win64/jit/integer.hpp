@@ -20,6 +20,8 @@ protected:
     void wide_product(const Decoded& d);
     void division(const Decoded& d);
     void cpuid();
+    void status_transfer(const Decoded& d);
+    void count_branch(const Decoded& d);
     void write_part(U index, U bits, U value);
 
 private:

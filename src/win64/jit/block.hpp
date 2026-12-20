@@ -13,6 +13,7 @@ void vector_memory(Frame*, Va address, unsigned access, Va rip) noexcept;
 void commit_fp(Frame*, Cpu*, unsigned descriptor, unsigned fpsr, std::uint8_t* result) noexcept;
 void divide_wide(Frame*, Cpu*, unsigned tag, Va divisor) noexcept;
 Va atomic_update(Frame*, Va at, unsigned tag, Va value, Va accumulator, Va carry) noexcept;
+void guest_trap(Frame*, Cpu*, unsigned code) noexcept;
 using Entry = std::uint64_t (*)(Cpu*, Frame*);
 using FlagFn = Va (*)(Va, unsigned, Va, Va, Va);
 using ConditionFn = bool (*)(Va, std::uint8_t);
@@ -33,6 +34,7 @@ struct Frame {
     alignas(16) std::uint8_t vector_scratch[32]{};
     void (*divide)(Frame*, Cpu*, unsigned, Va){divide_wide};
     Va (*atomic)(Frame*, Va, unsigned, Va, Va, Va){atomic_update};
+    void (*trap)(Frame*, Cpu*, unsigned){guest_trap};
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);

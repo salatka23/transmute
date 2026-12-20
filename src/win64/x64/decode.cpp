@@ -51,7 +51,10 @@ public:
             case 0xf2: case 0xf3: d_.rep = b; break;
             default:
                 primary(b);
-                if (d_.lock && (d_.dst.kind != Kind::Mem || !lockable(d_.op))) fail("invalid LOCK");
+                if (d_.lock && (d_.dst.kind != Kind::Mem || !lockable(d_.op))) {
+                    d_.lock = false;
+                    set(Op::Ud2); // architecturally invalid LOCK raises #UD before operand access
+                }
                 return d_;
             }
             // Only a REX immediately preceding the opcode takes effect.
@@ -502,6 +505,11 @@ private:
         }
         if (b >= 0xc8 && b <= 0xcf && w >= 32) return set(Op::Bswap, opcode_reg(b, w));
         switch (b) {
+        case 0x01:
+            // This CPU profile does not expose OSXSAVE. XGETBV therefore
+            // faults even for the otherwise valid XCR0 selector.
+            if (byte() == 0xd0) return set(Op::Ud2);
+            fail();
         case 0x0b: return set(Op::Ud2);
         case 0x18: case 0x1f: modrm(w); return set(Op::Nop);
         case 0x1e: {
