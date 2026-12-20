@@ -1,0 +1,584 @@
+#include "win64/graphics/gl.hpp"
+
+#include "win64/abi/call.hpp"
+#include "win64/gui/gui.hpp"
+#include "win64/runtime/vm.hpp"
+
+// The host probe tests the installed CGL compatibility profile directly.
+// No OpenGL client symbols, host pointers or Darwin contexts reach a guest.
+#define GL_SILENCE_DEPRECATION
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl.h>
+#include <OpenGL/glext.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace transmute::win64 {
+namespace {
+
+using Name = std::string_view;
+using Word = std::uint32_t;
+using Byte = std::uint8_t;
+constexpr Name gdi_names[] = {"ChoosePixelFormat", "DescribePixelFormat", "GetPixelFormat", "SetPixelFormat", "SwapBuffers"};
+constexpr Name wgl[] = {
+    "wglCreateContext", "wglMakeCurrent", "wglDeleteContext", "wglShareLists", "wglGetCurrentContext",
+    "wglGetCurrentDC", "wglGetProcAddress"
+};
+constexpr Name extensions[] = {"wglGetExtensionsStringARB", "wglGetExtensionsStringEXT"};
+constexpr Name extension_string = "WGL_ARB_extensions_string WGL_EXT_extensions_string";
+constexpr Name core[] = {
+    "glBegin", "glEnd", "glClearColor", "glClearDepth", "glClearStencil", "glClear", "glViewport",
+    "glGetString", "glGetError", "glGetIntegerv", "glGetDoublev", "glGetFloatv", "glGetBooleanv",
+    "glReadPixels", "glPixelStorei", "glFlush", "glFinish", "glGenLists", "glNewList", "glEndList",
+    "glIsList", "glCallList", "glCallLists", "glDeleteLists", "glListBase",
+    "glColor3f", "glColor3fv", "glColor4f", "glColor4fv", "glColor3ub", "glColor4ub", "glColor4ubv",
+    "glVertex2f", "glVertex3f", "glVertex2fv", "glVertex3fv", "glVertex4f", "glVertex4fv",
+    "glEnable", "glDisable", "glIsEnabled", "glDepthFunc", "glDepthMask", "glColorMask", "glShadeModel",
+    "glScissor", "glCullFace", "glFrontFace", "glPolygonMode", "glBlendFunc", "glLineWidth", "glPointSize",
+    "glMatrixMode", "glLoadIdentity", "glLoadMatrixf", "glMultMatrixf", "glPushMatrix", "glPopMatrix",
+    "glTranslatef", "glRotatef", "glScalef", "glOrtho", "glFrustum"
+};
+template<std::size_t N>
+bool contains(const Name (&set)[N], Name name) { return std::ranges::find(set,name) != std::end(set); }
+
+constexpr Word invalid_handle = 6, invalid_parameter = 87, busy = 170, invalid_format = 2000;
+Va fail(Call& c, Word error) { c.error(error); return 0; }
+
+struct PixelFormat {
+    std::uint16_t size, version;
+    Word flags;
+    Byte type, bits, red, r_shift, green, g_shift, blue, b_shift, alpha, a_shift;
+    Byte accum, r_accum, g_accum, b_accum, a_accum, depth, stencil, aux, layer, reserved;
+    Word layer_mask, visible, damage;
+};
+static_assert(sizeof(PixelFormat) == 40);
+constexpr PixelFormat format{
+    40, 1, 0x25, // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+    0,32,8,0,8,8,8,16,8,24, 0,0,0,0,0,24,8,0,0,0, 0,0,0
+};
+
+void check(CGLError error) {
+    if (error != kCGLNoError)
+        throw std::runtime_error(std::string("CGL compatibility renderer unavailable: ") + CGLErrorString(error));
+}
+
+// No OpenGL calls execute against whatever host context the caller used.
+// Per-guest-thread bindings persist independently of this native scope.
+struct Bound {
+    CGLContextObj old{CGLGetCurrentContext()};
+    explicit Bound(CGLContextObj next) { check(CGLSetCurrentContext(next)); }
+    ~Bound() { CGLSetCurrentContext(old); }
+};
+
+struct Frame {
+    unsigned width{}, height{};
+    GLuint framebuffer{}, color{}, depth{};
+    Va pixels() const { return Va(width) * height; }
+
+    void release() {
+        if (color) glDeleteRenderbuffersEXT(1,&color);
+        if (depth) glDeleteRenderbuffersEXT(1,&depth);
+        if (framebuffer) glDeleteFramebuffersEXT(1,&framebuffer);
+        *this = {};
+    }
+
+    void resize(unsigned w, unsigned h) {
+        if (width==w && height==h) return;
+        Frame next{w,h};
+        glGenFramebuffersEXT(1,&next.framebuffer);
+        glBindFramebufferEXT(GL_FRAMEBUFFER_EXT,next.framebuffer);
+        glGenRenderbuffersEXT(1,&next.color);
+        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT,next.color);
+        glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT,GL_RGBA8,w,h);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT,GL_COLOR_ATTACHMENT0_EXT,GL_RENDERBUFFER_EXT,next.color);
+        glGenRenderbuffersEXT(1,&next.depth);
+        glBindRenderbufferEXT(GL_RENDERBUFFER_EXT,next.depth);
+        glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT,GL_DEPTH24_STENCIL8_EXT,w,h);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT,GL_DEPTH_ATTACHMENT_EXT,GL_RENDERBUFFER_EXT,next.depth);
+        glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT,GL_STENCIL_ATTACHMENT_EXT,GL_RENDERBUFFER_EXT,next.depth);
+        if (glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) != GL_FRAMEBUFFER_COMPLETE_EXT) {
+            next.release();
+            glBindFramebufferEXT(GL_FRAMEBUFFER_EXT,framebuffer);
+            throw std::runtime_error("CGL could not allocate RGBA8 and D24S8 framebuffer");
+        }
+        // Never expose previously allocated driver memory to a guest. On
+        // resize, clear all attachments regardless of the guest's masks.
+        glPushAttrib(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_SCISSOR_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glStencilMask(~GLuint{});
+        glClearColor(0,0,0,0);
+        glClearDepth(1);
+        glClearStencil(0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        glPopAttrib();
+        if (!framebuffer) {
+            glViewport(0,0,w,h);
+            glScissor(0,0,w,h);
+            // SwapBuffers reads tightly packed rows. glReadPixels temporarily
+            // uses the guest pack alignment to preserve row padding.
+            glPixelStorei(GL_PACK_ALIGNMENT,1);
+        }
+        release();
+        *this = next;
+    }
+};
+
+struct Context {
+    CGLContextObj native{};
+    Frame frame;
+    Va owner{}, dc{}, window{};
+    GLenum error{};
+    unsigned alignment{4};
+    bool begun{}, compiling{}, used{};
+
+    explicit Context(CGLContextObj share = nullptr) {
+        using A = CGLPixelFormatAttribute;
+        const A attr[]{kCGLPFAOpenGLProfile, A(kCGLOGLPVersion_Legacy), kCGLPFAAccelerated,
+                       kCGLPFAColorSize, A(24), kCGLPFAAlphaSize, A(8), A(0)};
+        CGLPixelFormatObj fmt{};
+        GLint count{};
+        check(CGLChoosePixelFormat(attr,&fmt,&count));
+        if (!fmt || !count) {
+            if (fmt) CGLReleasePixelFormat(fmt);
+            throw std::runtime_error("accelerated CGL compatibility profile unavailable");
+        }
+        auto status = CGLCreateContext(fmt,share,&native);
+        CGLReleasePixelFormat(fmt);
+        check(status);
+    }
+    ~Context() {
+        if (!native) return;
+        auto old = CGLGetCurrentContext();
+        if (CGLSetCurrentContext(native)==kCGLNoError) {
+            if (begun) glEnd();
+            if (compiling) glEndList();
+            frame.release();
+            CGLSetCurrentContext(old == native ? nullptr : old);
+        }
+        CGLReleaseContext(native);
+    }
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
+    Va reject(GLenum value) {
+        if (!error) error = value;
+        return 0;
+    }
+};
+
+Va read_pixels(Context& ctx, Call& c) {
+    const auto x=int(c.arg(0)), y=int(c.arg(1)), width=int(c.arg(2)), height=int(c.arg(3));
+    const auto encoding=GLenum(c.arg(4)), type=GLenum(c.arg(5));
+    const auto address=c.arg(6);
+    if (x<0 || y<0 || width<0 || height<0 || unsigned(x)>ctx.frame.width || unsigned(y)>ctx.frame.height ||
+        unsigned(width)>ctx.frame.width-unsigned(x) || unsigned(height)>ctx.frame.height-unsigned(y))
+        return ctx.reject(GL_INVALID_VALUE);
+    if (!width || !height) return 0;
+    if (!address) return ctx.reject(GL_INVALID_OPERATION);
+    unsigned bytes{};
+    if ((encoding==GL_RGBA || encoding==GL_BGRA) && type==GL_UNSIGNED_BYTE) bytes=4;
+    else if ((encoding==GL_RGB || encoding==GL_BGR) && type==GL_UNSIGNED_BYTE) bytes=3;
+    else if (encoding==GL_DEPTH_COMPONENT && type==GL_FLOAT) bytes=4;
+    else return ctx.reject(GL_INVALID_ENUM);
+    const auto row = unsigned(width)*bytes, pitch = (row+ctx.alignment-1)&~(ctx.alignment-1);
+    std::vector<Byte> packed(std::size_t(pitch)*height);
+    glPixelStorei(GL_PACK_ALIGNMENT,GLint(ctx.alignment));
+    glReadPixels(x,y,width,height,encoding,type,packed.data());
+    glPixelStorei(GL_PACK_ALIGNMENT,1);
+    if (row==pitch) c.memory.write(address,packed.data(),packed.size());
+    else {
+        // Preserve the guest's padding and validate all rows before writing.
+        std::vector<Memory::Slice> rows;
+        rows.reserve(height);
+        for (int i=0; i<height; ++i) rows.push_back({std::size_t(i)*pitch,row});
+        c.memory.write_segments(address,packed,rows);
+    }
+    return 0;
+}
+
+template<class T, class Query>
+Va get_parameter(Context& ctx, Call& c, Query query) {
+    const auto key=GLenum(c.arg(0));
+    const auto addr=c.arg(1);
+    if (!addr) return ctx.reject(GL_INVALID_OPERATION);
+    std::array<T,16> values{};
+    unsigned count=1;
+    // Query only enumerants with known output cardinality. A guest cannot
+    // request a pointer or a host-sized variable-length array.
+    switch (key) {
+    case GL_PACK_ALIGNMENT: values[0]=T(ctx.alignment); break;
+    case GL_DOUBLEBUFFER: values[0]=1; break;
+    case GL_DRAW_BUFFER: case GL_READ_BUFFER: values[0]=T(GL_BACK); break;
+    case GL_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX:
+        count=16; query(key,values.data()); break;
+    case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_CURRENT_COLOR:
+    case GL_COLOR_WRITEMASK: case GL_COLOR_CLEAR_VALUE:
+        count=4; query(key,values.data()); break;
+    case GL_CURRENT_NORMAL: count=3; query(key,values.data()); break;
+    case GL_MAX_VIEWPORT_DIMS: case GL_DEPTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE:
+        count=2; query(key,values.data()); break;
+    case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS:
+    case GL_DEPTH_BITS: case GL_STENCIL_BITS: case GL_MAX_TEXTURE_SIZE: case GL_MAX_TEXTURE_UNITS:
+    case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_LIGHTS: case GL_MATRIX_MODE: case GL_UNPACK_ALIGNMENT:
+    case GL_STEREO: case GL_AUX_BUFFERS: case GL_SAMPLES: case GL_SAMPLE_BUFFERS:
+    case GL_SCISSOR_TEST: case GL_DEPTH_TEST: case GL_BLEND: case GL_DITHER: case GL_CULL_FACE:
+    case GL_LINE_WIDTH: case GL_POINT_SIZE: case GL_LIST_BASE: case GL_LIST_INDEX: case GL_LIST_MODE:
+    case GL_MAX_LIST_NESTING: case GL_DEPTH_WRITEMASK: case GL_DEPTH_FUNC: case GL_DEPTH_CLEAR_VALUE:
+        query(key,values.data()); break;
+    default: return ctx.reject(GL_INVALID_ENUM);
+    }
+    if constexpr (std::is_same_v<T,GLboolean>) values[0] = values[0] != 0;
+    c.memory.write(addr,values.data(),count*sizeof(T));
+    return 0;
+}
+
+Va call_lists(Context& ctx, Call& c) {
+    const int count=int(c.arg(0));
+    const auto type=GLenum(c.arg(1));
+    if (count < 0 || count > 65536) return ctx.reject(GL_INVALID_VALUE);
+    if (!count) return 0;
+    unsigned width{};
+    switch (type) {
+    case GL_BYTE: case GL_UNSIGNED_BYTE: width=1; break;
+    case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_2_BYTES: width=2; break;
+    case GL_3_BYTES: width=3; break;
+    case GL_FLOAT: case GL_INT: case GL_UNSIGNED_INT: case GL_4_BYTES: width=4; break;
+    default: return ctx.reject(GL_INVALID_ENUM);
+    }
+    const auto size = width * unsigned(count);
+    std::vector<Word> ids((size+3)/4);
+    c.memory.read(c.arg(2),ids.data(),size);
+    glCallLists(count,type,ids.data());
+    return 0;
+}
+
+Va geometry(Name name, Call& c) {
+    auto f = [&](unsigned i) { return c.fp<float>(i); };
+    auto u = [&](unsigned i) { return Byte(c.arg(i)); };
+    if (name=="glVertex2f") glVertex2f(f(0),f(1));
+    else if (name=="glVertex3f") glVertex3f(f(0),f(1),f(2));
+    else if (name=="glVertex4f") glVertex4f(f(0),f(1),f(2),f(3));
+    else if (name=="glVertex2fv") glVertex2fv(c.memory.read<std::array<float,2>>(c.arg(0)).data());
+    else if (name=="glVertex3fv") glVertex3fv(c.memory.read<std::array<float,3>>(c.arg(0)).data());
+    else if (name=="glVertex4fv") glVertex4fv(c.memory.read<std::array<float,4>>(c.arg(0)).data());
+    else if (name=="glColor3f") glColor3f(f(0),f(1),f(2));
+    else if (name=="glColor4f") glColor4f(f(0),f(1),f(2),f(3));
+    else if (name=="glColor3fv") glColor3fv(c.memory.read<std::array<float,3>>(c.arg(0)).data());
+    else if (name=="glColor4fv") glColor4fv(c.memory.read<std::array<float,4>>(c.arg(0)).data());
+    else if (name=="glColor3ub") glColor3ub(u(0),u(1),u(2));
+    else if (name=="glColor4ub") glColor4ub(u(0),u(1),u(2),u(3));
+    else if (name=="glColor4ubv") glColor4ubv(c.memory.read<std::array<Byte,4>>(c.arg(0)).data());
+    else throw std::logic_error("unhandled GL geometry operation");
+    return 0;
+}
+
+} // namespace
+
+struct Gl::Impl {
+    Gui& gui;
+    VirtualMemory& vm;
+    std::mutex mutex;
+    std::map<Va,std::unique_ptr<Context>> contexts;
+    std::map<Va,Va> bindings;
+    std::set<Va> formatted;
+    std::map<Name,Va> procedures;
+    std::map<std::string,Va> strings;
+    Va next = 0x780000;
+
+    Impl(Gui& gui, VirtualMemory& vm) : gui(gui), vm(vm) {}
+    ~Impl() {
+        for (const auto& [text, address] : strings) vm.release(address);
+    }
+
+    Va guest_string(Call& c, Name text) {
+        auto [it, inserted] = strings.try_emplace(std::string(text),0);
+        if (!inserted && it->second) return it->second;
+        auto address = vm.allocate(text.size()+1);
+        if (!address) return fail(c,8);
+        c.memory.write(address,it->first.c_str(),text.size()+1);
+        return it->second=address;
+    }
+
+    Va pixel_format(Name name, Call& c) {
+        const auto window = gui.window_for_dc(c.arg(0));
+        if (!window) return fail(c,invalid_handle);
+        if (name=="GetPixelFormat") return formatted.contains(window);
+        if (name=="ChoosePixelFormat") {
+            if (!c.arg(1)) return fail(c,invalid_parameter);
+            const auto request = c.memory.read<PixelFormat>(c.arg(1));
+            if (request.size!=sizeof(PixelFormat) || request.version!=1) return fail(c,invalid_parameter);
+            if (request.type || request.layer || (request.flags & 0x0au)) return fail(c,invalid_format);
+            return 1;
+        }
+        if (name=="DescribePixelFormat") {
+            if (c.arg(3)) {
+                if (Word(c.arg(1))!=1) return fail(c,invalid_format);
+                if (Word(c.arg(2))<sizeof(PixelFormat)) return fail(c,invalid_parameter);
+                c.memory.write(c.arg(3),format);
+            }
+            return 1;
+        }
+        if (Word(c.arg(1))!=1 || !formatted.insert(window).second) return fail(c,invalid_format);
+        return 1;
+    }
+
+    Context* get(Va id) {
+        const auto it=contexts.find(id);
+        return it==contexts.end() ? nullptr : it->second.get();
+    }
+
+    Va bound(Va thread) {
+        const auto it=bindings.find(thread);
+        return it==bindings.end() ? 0 : it->second;
+    }
+
+    void unbind(Va thread) {
+        auto* ctx=get(bound(thread));
+        if (!ctx) return;
+        Bound scope(ctx->native);
+        if (!ctx->begun) glFlush();
+        ctx->owner=ctx->dc=ctx->window=0;
+        bindings.erase(thread);
+    }
+
+    bool resize(Context& ctx, Va window) {
+        unsigned w{},h{};
+        if (!gui.present_window(window,w,h,false,{})) return false;
+        // Bound total color + packed depth/stencil storage to 512 MiB.
+        Va pixels=Va(w)*h;
+        for (const auto& [id,other]:contexts) if (&ctx!=other.get()) pixels+=other->frame.pixels();
+        if (pixels > (64u<<20)) return false;
+        ctx.frame.resize(w,h);
+        return true;
+    }
+
+    Va make_current(Call& c, Va thread) {
+        // A failed wglMakeCurrent also removes the old thread binding.
+        unbind(thread);
+        const auto id=c.arg(1);
+        if (!id) return 1;
+        auto* ctx=get(id);
+        if (!ctx) return fail(c,invalid_handle);
+        if (ctx->owner) return fail(c,busy);
+        const auto dc=c.arg(0), window=gui.window_for_dc(dc);
+        if (!window) return fail(c,invalid_handle);
+        if (!formatted.contains(window)) return fail(c,invalid_format);
+        Bound scope(ctx->native);
+        if (ctx->begun || ctx->compiling) return fail(c,busy);
+        if (!resize(*ctx,window)) return fail(c,8);
+        bindings[thread]=id;
+        ctx->dc=dc;
+        ctx->window=window;
+        ctx->owner=thread;
+        ctx->used=true;
+        return 1;
+    }
+
+    Va swap(Call& c, Context* ctx) {
+        if (!ctx || c.arg(0)!=ctx->dc || !ctx->window || gui.window_for_dc(ctx->dc)!=ctx->window)
+            return fail(c,invalid_handle);
+        if (ctx->begun) return fail(c,busy);
+        Bound scope(ctx->native);
+        auto width=ctx->frame.width,height=ctx->frame.height;
+        std::vector<std::byte> data(ctx->frame.pixels()*4);
+        glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,data.data());
+        const auto stride = std::size_t(width)*4;
+        for (unsigned y=0;y<height/2;++y) {
+            auto* row=data.data()+y*stride;
+            std::swap_ranges(row,row+stride,data.data()+(height-1-y)*stride);
+        }
+        return gui.present_window(ctx->window,width,height,false,data);
+    }
+
+    Va context_api(Name name, Call& c, Va thread) {
+        const auto id=bound(thread);
+        auto* ctx=get(id);
+        if (name=="wglGetCurrentContext") return id;
+        if (name=="wglGetCurrentDC") return ctx ? ctx->dc : 0;
+        if (name=="wglMakeCurrent") return make_current(c,thread);
+        if (name=="SwapBuffers") return swap(c,ctx);
+        if (name=="wglCreateContext") {
+            const auto window=gui.window_for_dc(c.arg(0));
+            if (!window) return fail(c,invalid_handle);
+            if (!formatted.contains(window)) return fail(c,invalid_format);
+            if (contexts.size()>=64) return fail(c,8);
+            contexts.emplace(next,std::make_unique<Context>());
+            return next++;
+        }
+        if (name=="wglDeleteContext") {
+            auto* discard=get(c.arg(0));
+            if (!discard) return fail(c,invalid_handle);
+            if (discard->owner && discard->owner!=thread) return fail(c,busy);
+            if (discard==ctx) unbind(thread);
+            contexts.erase(c.arg(0));
+            return 1;
+        }
+        if (name=="wglShareLists") {
+            auto* from=get(c.arg(0));
+            auto* to=get(c.arg(1));
+            if (!from || !to || from==to) return fail(c,invalid_handle);
+            // CGL share groups are chosen during creation. Recreate only a
+            // pristine destination so this cannot discard live GL state.
+            if (to->used || to->owner) return fail(c,busy);
+            contexts.at(c.arg(1))=std::make_unique<Context>(from->native);
+            return 1;
+        }
+        if (!ctx) return 0;
+        if (name=="wglGetProcAddress") {
+            if (!c.arg(0)) return 0;
+            const auto proc=c.narrow(c.arg(0),256);
+            auto it=procedures.find(proc);
+            return it==procedures.end() ? 0 : it->second;
+        }
+        if (name=="wglGetExtensionsStringARB" && !gui.window_for_dc(c.arg(0))) return fail(c,invalid_handle);
+        return guest_string(c,extension_string);
+    }
+
+    Va gl_api(Name name, Call& c, Context& ctx) {
+        Bound scope(ctx.native);
+        auto e = [&](unsigned i) { return GLenum(c.arg(i)); };
+        auto f = [&](unsigned i) { return c.fp<float>(i); };
+        auto d = [&](unsigned i) { return c.fp<double>(i); };
+        auto b = [&](unsigned i) { return GLboolean(c.arg(i)); };
+        if (name=="glBegin") {
+            if (ctx.begun) return ctx.reject(GL_INVALID_OPERATION);
+            if (e(0)>GL_POLYGON) return ctx.reject(GL_INVALID_ENUM);
+            glBegin(e(0));
+            ctx.begun=true;
+            return 0;
+        }
+        if (name=="glEnd") {
+            if (!ctx.begun) return ctx.reject(GL_INVALID_OPERATION);
+            glEnd();
+            ctx.begun=false;
+            return 0;
+        }
+        if (name.starts_with("glVertex") || (name.starts_with("glColor") && name!="glColorMask"))
+            return geometry(name,c);
+        if (name=="glCallList") { glCallList(e(0)); return 0; }
+        if (name=="glCallLists") return call_lists(ctx,c);
+        if (ctx.begun) return ctx.reject(GL_INVALID_OPERATION);
+        if (name=="glGenLists") {
+            if (e(0)>4096) return ctx.reject(GL_INVALID_VALUE);
+            return glGenLists(GLsizei(e(0)));
+        }
+        if (name=="glIsList") return glIsList(e(0));
+        if (name=="glListBase") { glListBase(e(0)); return 0; }
+        if (name=="glNewList") {
+            if (ctx.compiling) return ctx.reject(GL_INVALID_OPERATION);
+            if (!e(0)) return ctx.reject(GL_INVALID_VALUE);
+            if (e(1)!=GL_COMPILE && e(1)!=GL_COMPILE_AND_EXECUTE) return ctx.reject(GL_INVALID_ENUM);
+            glNewList(e(0),e(1));
+            ctx.compiling=true;
+            return 0;
+        }
+        if (name=="glEndList") {
+            if (!ctx.compiling) return ctx.reject(GL_INVALID_OPERATION);
+            glEndList();
+            ctx.compiling=false;
+            return 0;
+        }
+        if (name=="glDeleteLists") {
+            if (e(1)>65536) return ctx.reject(GL_INVALID_VALUE);
+            glDeleteLists(e(0),GLsizei(e(1)));
+            return 0;
+        }
+        if (name=="glGetError") return ctx.error ? std::exchange(ctx.error,0u) : glGetError();
+        if (name=="glGetString") {
+            if (e(0)==GL_EXTENSIONS) return guest_string(c,"");
+            if (e(0)!=GL_VERSION && e(0)!=GL_VENDOR && e(0)!=GL_RENDERER) return ctx.reject(GL_INVALID_ENUM);
+            const auto* text=reinterpret_cast<const char*>(glGetString(e(0)));
+            return text ? guest_string(c,text) : 0;
+        }
+        if (name=="glGetIntegerv") return get_parameter<GLint>(ctx,c,glGetIntegerv);
+        if (name=="glGetFloatv") return get_parameter<GLfloat>(ctx,c,glGetFloatv);
+        if (name=="glGetDoublev") return get_parameter<GLdouble>(ctx,c,glGetDoublev);
+        if (name=="glGetBooleanv") return get_parameter<GLboolean>(ctx,c,glGetBooleanv);
+        if (name=="glReadPixels") return read_pixels(ctx,c);
+        if (name=="glIsEnabled") return glIsEnabled(e(0));
+        if (name=="glPixelStorei") {
+            if (e(0)!=GL_PACK_ALIGNMENT && e(0)!=GL_UNPACK_ALIGNMENT) return ctx.reject(GL_INVALID_ENUM);
+            auto n=e(1);
+            if (n!=1 && n!=2 && n!=4 && n!=8) return ctx.reject(GL_INVALID_VALUE);
+            if (e(0)==GL_PACK_ALIGNMENT) ctx.alignment=n;
+            else glPixelStorei(GL_UNPACK_ALIGNMENT,GLint(n));
+        } else if (name=="glViewport") {
+            if (!ctx.compiling && (gui.window_for_dc(ctx.dc)!=ctx.window || !resize(ctx,ctx.window)))
+                return ctx.reject(GL_INVALID_OPERATION);
+            glViewport(GLint(e(0)),GLint(e(1)),GLsizei(e(2)),GLsizei(e(3)));
+        } else if (name=="glClearColor") glClearColor(f(0),f(1),f(2),f(3));
+        else if (name=="glClearDepth") glClearDepth(d(0));
+        else if (name=="glClearStencil") glClearStencil(GLint(e(0)));
+        else if (name=="glClear") glClear(e(0));
+        else if (name=="glEnable") glEnable(e(0));
+        else if (name=="glDisable") glDisable(e(0));
+        else if (name=="glDepthFunc") glDepthFunc(e(0));
+        else if (name=="glDepthMask") glDepthMask(b(0));
+        else if (name=="glColorMask") glColorMask(b(0),b(1),b(2),b(3));
+        else if (name=="glShadeModel") glShadeModel(e(0));
+        else if (name=="glScissor") glScissor(GLint(e(0)),GLint(e(1)),GLsizei(e(2)),GLsizei(e(3)));
+        else if (name=="glCullFace") glCullFace(e(0));
+        else if (name=="glFrontFace") glFrontFace(e(0));
+        else if (name=="glPolygonMode") glPolygonMode(e(0),e(1));
+        else if (name=="glBlendFunc") glBlendFunc(e(0),e(1));
+        else if (name=="glLineWidth") glLineWidth(f(0));
+        else if (name=="glPointSize") glPointSize(f(0));
+        else if (name=="glMatrixMode") glMatrixMode(e(0));
+        else if (name=="glLoadIdentity") glLoadIdentity();
+        else if (name=="glLoadMatrixf") glLoadMatrixf(c.memory.read<std::array<float,16>>(c.arg(0)).data());
+        else if (name=="glMultMatrixf") glMultMatrixf(c.memory.read<std::array<float,16>>(c.arg(0)).data());
+        else if (name=="glPushMatrix") glPushMatrix();
+        else if (name=="glPopMatrix") glPopMatrix();
+        else if (name=="glTranslatef") glTranslatef(f(0),f(1),f(2));
+        else if (name=="glRotatef") glRotatef(f(0),f(1),f(2),f(3));
+        else if (name=="glScalef") glScalef(f(0),f(1),f(2));
+        else if (name=="glOrtho") glOrtho(d(0),d(1),d(2),d(3),d(4),d(5));
+        else if (name=="glFrustum") glFrustum(d(0),d(1),d(2),d(3),d(4),d(5));
+        else if (name=="glFlush") glFlush();
+        else if (name=="glFinish") glFinish();
+        else throw std::logic_error("unhandled OpenGL operation");
+        return 0;
+    }
+};
+
+Gl::Gl(Gui& gui,VirtualMemory& vm) : impl_(std::make_unique<Impl>(gui,vm)) {}
+Gl::~Gl() = default;
+
+std::string_view Gl::owner(Name name) {
+    if (contains(gdi_names,name)) return "gdi32.dll";
+    if (contains(wgl,name) || contains(core,name) || contains(extensions,name)) return "opengl32.dll";
+    return {};
+}
+
+void Gl::bind(std::function<Va(Name)> register_service) {
+    for (auto name : extensions) impl_->procedures.emplace(name,register_service(name));
+}
+
+std::optional<Va> Gl::dispatch(Name name, Call& c, Va teb) {
+    if (owner(name).empty()) return std::nullopt;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if (name=="SwapBuffers" || name.starts_with("wgl")) return impl_->context_api(name,c,teb);
+        if (contains(gdi_names,name)) return impl_->pixel_format(name,c);
+        auto* ctx=impl_->get(impl_->bound(teb));
+        return ctx ? impl_->gl_api(name,c,*ctx) : 0;
+    } catch (const MemoryFault&) {
+        if (auto* ctx=impl_->get(impl_->bound(teb)); ctx && name.starts_with("gl"))
+            return ctx->reject(GL_INVALID_OPERATION);
+        return fail(c,998);
+    } catch (const std::bad_alloc&) {
+        return fail(c,8);
+    }
+}
+
+} // namespace transmute::win64

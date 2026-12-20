@@ -1,0 +1,34 @@
+#pragma once
+
+#include "win64/memory.hpp"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string_view>
+
+namespace transmute::win64 {
+
+class Call;
+class Gui;
+class VirtualMemory;
+
+// CGL runs on private framebuffer objects. Only checked guest addresses,
+// handles and service tokens cross the WGL / OpenGL call boundary.
+class Gl {
+public:
+    Gl(Gui& gui, VirtualMemory& vm);
+    ~Gl();
+    Gl(const Gl&) = delete;
+    Gl& operator=(const Gl&) = delete;
+
+    static std::string_view owner(std::string_view name);
+    void bind(std::function<Va(std::string_view)> register_service);
+    std::optional<Va> dispatch(std::string_view name, Call& call, Va teb);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace transmute::win64

@@ -5,6 +5,7 @@
 #include "win64/gui/dwrite.hpp"
 #include "win64/gui/d2d.hpp"
 #include "win64/graphics/graphics.hpp"
+#include "win64/graphics/gl.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/function_tables.hpp"
@@ -99,6 +100,7 @@ private:
     Automation automation_{vm_};
     Platform platform_{vm_};
     Gui gui_{&resources_};
+    Gl gl_{gui_,vm_};
     DirectWrite dwrite_{memory_,vm_};
     Direct2D d2d_{memory_,vm_,gui_,dwrite_};
     Clipboard clipboard_{vm_,gui_};

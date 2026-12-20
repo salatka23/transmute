@@ -51,6 +51,7 @@ Name gui_module(Name name) {
 } // namespace
 
 bool Runtime::system_export(Name library, Name name) {
+    if (auto owner=Gl::owner(name); !owner.empty()) return library==owner;
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";

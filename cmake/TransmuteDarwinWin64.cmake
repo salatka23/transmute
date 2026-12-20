@@ -41,10 +41,10 @@ target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
     "-framework AppKit" "-framework CoreGraphics" "-framework CoreText" "-framework ImageIO" "-framework Foundation")
 
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
-    src/win64/graphics/metal.mm)
+    src/win64/graphics/metal.mm src/win64/graphics/gl.cpp)
 set_target_properties(win64_graphics PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_graphics PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE "-framework Metal" "-framework Foundation")
+target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE win64_gui "-framework OpenGL" "-framework Metal" "-framework Foundation")
 
 # Generate Unicode property pages from the build host's public Unicode
 # database. The native runner never embeds Python or loads Windows data.
@@ -88,6 +88,7 @@ if(BUILD_TESTING)
     win64_test(seh_tests abi/seh_tests.cpp win64_seh)
     win64_test(graphics_tests graphics/graphics_tests.cpp win64_graphics)
     win64_test(metal_probe graphics/metal_probe.cpp win64_graphics)
+    win64_test(gl_probe graphics/gl_probe.cpp win64_graphics)
     win64_test(service_tests runtime/service_tests.cpp win64_runtime)
     win64_test(presentation_tests gui/presentation_tests.cpp win64_runtime)
     set(presentation_home "${CMAKE_CURRENT_BINARY_DIR}/presentation-home")

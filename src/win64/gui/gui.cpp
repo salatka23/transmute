@@ -2832,6 +2832,14 @@ bool Gui::with_dc(Va handle, const std::function<void(const gdi::Target&,gdi::Bi
     return true;
 }
 
+Va Gui::window_for_dc(Va handle) const {
+    if (!offscreen::main_thread()) return 0;
+    const auto it = impl_->dcs.find(handle);
+    if (it == impl_->dcs.end() || it->second.bitmap) return 0;
+    const auto& win = it->second.window;
+    return win && !win->destroying ? win->hwnd : 0;
+}
+
 bool Gui::present_window(Va window, unsigned& width, unsigned& height, bool bgra,
                          std::span<const std::byte> data) {
     if (!offscreen::main_thread()) return false;

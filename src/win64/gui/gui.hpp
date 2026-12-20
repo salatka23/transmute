@@ -50,6 +50,10 @@ public:
     // the GUI thread. Neither the surface nor the clip may escape the visit.
     bool with_dc(Va handle, const std::function<void(const gdi::Target&,gdi::Bitmaps&)>& visit);
 
+    // Stable guest HWND behind a live window DC. Memory, desktop and
+    // released DCs cannot be used as native presentation targets.
+    Va window_for_dc(Va handle) const;
+
     // Empty data queries the client extent. Otherwise consume a complete
     // top-down frame into the guest's hidden backing surface synchronously.
     bool present_window(Va window, unsigned& width, unsigned& height, bool bgra,

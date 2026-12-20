@@ -368,6 +368,14 @@ win64_integration(associations associations)
 
 set(graphics_tests "${PROJECT_SOURCE_DIR}/tests/win64/graphics")
 win64_import_library(d3d11 "${graphics_tests}")
+win64_import_library(gl_opengl32 "${graphics_tests}")
+win64_import_library(gl_gdi32 "${graphics_tests}")
+win64_fixture(gl SOURCE "${graphics_tests}/gl.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gl_opengl32.lib" "${guest_dir}/gl_gdi32.lib"
+    HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+add_test(NAME win64_m6_gl COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_gl PROPERTIES TIMEOUT 65)
 foreach(program d3d11 triangle swapchain texture composite dynamic depth)
     set(graphics_headers "${api_header}")
     if(program MATCHES "^(texture|composite|dynamic|depth)$")
