@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory(dir=scratch, prefix="cache-") as tmp:
     for i in range(2):
         run, stats = launch(smc)
         assert run.returncode == 0 and run.stdout == (Path(__file__).parents[2] /
-            "fx/corpus/expected/jit_smc.txt").read_bytes()
+            "fx/corpus/expected/jit_smc.txt").read_text(encoding="utf-8").replace("\n", "\r\n").encode()
         assert stats["invalidations"] >= 2000, stats
         if i:
             assert stats["persistent_hits"] > 0, stats

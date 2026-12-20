@@ -37,3 +37,8 @@ EXPORTS
     fseek
     ftell
     fflush
+    printf
+    puts
+    setvbuf
+    exit
+    _exit

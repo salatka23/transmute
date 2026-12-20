@@ -184,3 +184,10 @@ add_test(NAME win64_corpus_wide_streams
 set_tests_properties(win64_corpus_wide_streams PROPERTIES TIMEOUT 30)
 
 win64_test(streams_tests runtime/streams_tests.cpp win64_runtime)
+
+win64_fixture(fx_stdio_exit SOURCE "${corpus_local}/stdio_exit.c" ENTRY entry
+    LIBS "${kernel_lib}" "${guest_dir}/fx_wide_streams.lib")
+add_test(NAME win64_corpus_stdio_exit
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/stdio_exit.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_stdio_exit.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_stdio_exit PROPERTIES TIMEOUT 60)

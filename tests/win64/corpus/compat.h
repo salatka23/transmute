@@ -85,7 +85,8 @@ API DLL_DIRECTORY_COOKIE AddDllDirectory(const WCHAR*);
 API BOOL RemoveDllDirectory(DLL_DIRECTORY_COOKIE);
 
 typedef struct FileStream FILE;
-#define stdout ((FILE*)1)
+API FILE* __iob_func(void);
+#define stdout ((FILE*)((unsigned char*)__iob_func()+48))
 #define errno (*_errno())
 API int* _errno(void);
 API int printf(const char*,...);

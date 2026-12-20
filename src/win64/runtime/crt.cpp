@@ -1,5 +1,4 @@
 #include "win64/runtime/runtime.hpp"
-#include "win64/runtime/format.hpp"
 
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
@@ -8,7 +7,6 @@
 #include <chrono>
 #include <limits>
 #include <thread>
-#include <cstdio>
 #include <cstring>
 
 namespace transmute::win64 {
@@ -341,20 +339,6 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         if (wide) memory_.write(data,value->c_str(),length);
         else memory_.write(data,bytes.c_str(),length);
         return data;
-    }
-    if (name == "printf" || name == "puts") {
-        auto text = name == "printf" ? format_guest(c,c.arg(0),1) : c.narrow(c.arg(0)) + "\n";
-        return std::fwrite(text.data(),1,text.size(),stdout) == text.size() ? text.size() : ~Va{};
-    }
-    if (name == "fflush" || name == "fputc" || name == "fputs" || name == "fgetc") {
-        const auto stream = c.arg(name == "fflush" || name == "fgetc" ? 0 : 1);
-        const auto iob = crt_data("_iob");
-        auto* file = stream == iob+96 ? stderr : stdout;
-        if (name == "fflush") return static_cast<unsigned>(std::fflush(file));
-        if (stream < iob || stream > iob+96 || (stream-iob)%48) return ~Va{};
-        if (name == "fgetc") return ~Va{}; // no input redirected
-        if (name == "fputc") return static_cast<unsigned>(std::fputc(static_cast<unsigned char>(c.arg(0)),file));
-        return static_cast<unsigned>(std::fputs(c.narrow(c.arg(0),1<<24).c_str(),file));
     }
     if (!name.empty() && (name.front()=='_' || (name.front()>='a' && name.front()<='z')))
         return crt::math(name,c,t);

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <stdexcept>
 
@@ -89,7 +90,41 @@ void descriptor_io(Process& p) {
           "pipe EOF and descriptor ownership");
 }
 
+void cooperating_threads(Process& p) {
+    using namespace std::chrono_literals;
+    for (unsigned kind=0; kind<3; ++kind) {
+        check(p("CreatePipe",{storage,storage+8,0,0}),"create blocking pair");
+        const auto reader = p("_open_osfhandle",{p.memory.read<Va>(storage),kind ? 0x4000u : 0x8000u});
+        const auto writer = p("_open_osfhandle",{p.memory.read<Va>(storage+8),kind ? 0x4001u : 0x8001u});
+        p.string(data,"a\nb");
+        p.string(mode,"rt");
+        const auto input = kind == 2 ? p("_fdopen",{reader,mode}) : 0;
+        p.string(mode,"wt");
+        const auto output = kind == 2 ? p("_fdopen",{writer,mode}) : 0;
+        if (kind == 2) check(input && output && !p("setvbuf",{output,0,0,32}),"buffered pipe streams");
+        auto receive = std::async(std::launch::async,[&] {
+            return input ? p("fread",{storage,1,2,input},7) : p("_read",{reader,storage,kind ? 2u : 3u},7);
+        });
+        check(receive.wait_for(10ms) == std::future_status::timeout,"read must wait for bytes");
+        auto send = std::async(std::launch::async,[&] {
+            if (!output) return p("_write",{writer,data,3},8);
+            auto count = p("fwrite",{data,1,3,output},8);
+            return p("fflush",{output},8) ? failed : count;
+        });
+        const auto ready = receive.wait_for(500ms) == std::future_status::ready;
+        if (!ready) p.pipes.request_stop();
+        const auto sent = send.get(), received = receive.get();
+        check(ready && sent == 3 && received == (kind ? 2 : 3) &&
+              p.memory.read<char>(storage) == 'a' && p.memory.read<char>(storage+1) == '\n',
+              "blocked CRT read must not hold the unrelated writer's table lock");
+        if (kind) check(p("_read",{reader,storage,1}) == 1 && p.memory.read<char>(storage) == 'b',
+                        "translated residual pipe data");
+        check(!p("_close",{reader}) && !p("_close",{writer}),"release both pipe descriptors");
+    }
+}
+
 void buffering(Process& p, const fs::path& host) {
+    p.string(data,"ABC");
     p.string(mode,u"wb");
     auto file = p("_wfopen",{path,mode});
     check(file && !p("setvbuf",{file,storage,0,64}),"enable bounded output buffer");
@@ -127,6 +162,7 @@ int main(int argc,char** argv) try {
     Process process(scratch.directory);
     const auto started = std::chrono::steady_clock::now();
     descriptor_io(process);
+    cooperating_threads(process);
     buffering(process,scratch.directory/"файл.bin");
     std::printf("streams_us=%.1f\n",std::chrono::duration<double,std::micro>(
         std::chrono::steady_clock::now()-started).count());

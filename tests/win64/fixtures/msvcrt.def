@@ -1,6 +1,7 @@
 LIBRARY msvcrt.dll
 EXPORTS
     __C_specific_handler
+    __iob_func
     printf
     fflush
     memcpy

@@ -18,6 +18,7 @@ EXPORTS
     free
     qsort
     _errno
+    __iob_func
     _stat64
     _open
     _close

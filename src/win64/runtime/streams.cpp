@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -140,9 +141,9 @@ struct ProcessIO {
     VirtualMemory& vm;
     ProcessApi* api{};
     Memory* memory{};
-    Va scratch{};
+    Va duplicate_output{};
 
-    Va buffer() {
+    Va buffer(Va& scratch) {
         if (!scratch) scratch = vm.allocate(buffer_size + sizeof(Va));
         if (!scratch) throw FileError(8,"CRT transfer buffer");
         return scratch;
@@ -159,8 +160,8 @@ struct ProcessIO {
         return *result;
     }
 
-    std::size_t read(Va token, void* bytes, std::size_t size) {
-        const auto count = buffer()+buffer_size;
+    std::size_t read(Va token, Va& scratch, void* bytes, std::size_t size) {
+        const auto count = buffer(scratch)+buffer_size;
         if (!call("ReadFile",{token,scratch,size,count,0})) return 0;
         const auto n = memory->read<unsigned>(count);
         if (n > size) throw FileError(87,"invalid read count");
@@ -168,8 +169,8 @@ struct ProcessIO {
         return n;
     }
 
-    void write(Va token, std::string_view bytes) {
-        const auto count = buffer()+buffer_size;
+    void write(Va token, Va& scratch, std::string_view bytes) {
+        const auto count = buffer(scratch)+buffer_size;
         while (!bytes.empty()) {
             const auto part = std::min(buffer_size,bytes.size());
             memory->write(scratch,bytes.data(),part);
@@ -181,7 +182,7 @@ struct ProcessIO {
     }
 
     Va duplicate(Va token) {
-        auto output = buffer();
+        auto output = buffer(duplicate_output);
         call("DuplicateHandle",{failed,token,failed,output,0,0,2});
         return memory->read<Va>(output);
     }
@@ -190,7 +191,8 @@ struct ProcessIO {
 struct Stream {
     std::shared_ptr<File> file;
     ProcessIO* process{};
-    Va handle{}, token{};
+    Va handle{}, token{}, scratch{};
+    enum Activity { Idle, Reading, Writing } active{Idle};
     bool text{}, eof{}, failure{}, no_inherit{}, append{}, can_push{};
     bool readable{}, writable{};
     int pushed{-1}, ahead{-1};
@@ -225,7 +227,7 @@ struct Stream {
         if (file) {
             if (append) file->seek(0,2);
             file->write(bytes.data(),bytes.size());
-        } else process->write(token,bytes);
+        } else process->write(token,scratch,bytes);
     }
 
     void flush() {
@@ -249,7 +251,7 @@ struct Stream {
     }
 
     std::size_t input(void* bytes, std::size_t size) {
-        return file ? file->read(bytes,size) : process->read(token,bytes,size);
+        return file ? file->read(bytes,size) : process->read(token,scratch,bytes,size);
     }
 
     std::size_t read(void* bytes, std::size_t size, bool raw = false) {
@@ -537,6 +539,7 @@ struct Streams::Impl {
             else bridge.call("CloseHandle",{stream.token});
         }
         if (stream.own_buffer) vm.release(stream.buffer);
+        if (stream.scratch) vm.release(stream.scratch);
         if (stream.handle) {
             handles.erase(stream.handle);
             vm.release(stream.handle);
@@ -615,7 +618,7 @@ struct Streams::Impl {
         if (fd < 0 || fd >= 2048) throw FileError(6,"invalid duplicate descriptor");
         if (fd == source) return 0;
         auto copy = stream;
-        copy.handle = copy.buffer = 0;
+        copy.handle = copy.buffer = copy.scratch = 0;
         copy.capacity = copy.used = copy.consumed = 0;
         copy.started = copy.own_buffer = copy.reading = false;
         copy.stream_read = copy.stream_write = true;
@@ -708,7 +711,8 @@ struct Streams::Impl {
         if (name == "fflush") { stream.flush(); return 0; }
         const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" ||
                              name == "ungetc" || name == "fscanf";
-        const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" || name == "fprintf";
+        const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
+                             name == "fprintf" || name == "printf" || name == "puts";
         if ((reading && !stream.stream_read) || (writing && !stream.stream_write))
             throw FileError(6,"stream access mode");
         if (reading || writing) stream.started = true;
@@ -785,20 +789,85 @@ struct Streams::Impl {
             if (!stream.file) throw FileError(87,"unsupported non-disk scan");
             return stream.scan(c);
         }
-        if (name == "fprintf") {
-            const auto text = format_guest(c,c.arg(1),2);
+        if (name == "fprintf" || name == "printf" || name == "puts") {
+            const auto index = name == "fprintf" ? 1u : 0u;
+            const auto text = name == "puts" ? c.narrow(c.arg(0),1u<<24)+"\n" :
+                                              format_guest(c,c.arg(index),index+1);
             stream.write(text);
             return text.size();
         }
         throw std::logic_error("missing stream implementation");
     }
 
-    void flush_all() {
-        for (auto& [fd,stream] : descriptors) if (stream.used && !stream.reading) stream.flush();
+    using Lock = std::unique_lock<std::mutex>;
+    std::condition_variable idle;
+
+    // Stateful operations on one stream stay serialized. A blocked pipe
+    // must not prevent another guest thread from using the opposite end.
+    // close and dup2 honor the same reservation before replacing an entry.
+    struct ActiveIO {
+        Lock& lock;
+        std::condition_variable& idle;
+        Stream& stream;
+        ActiveIO(Lock& l, std::condition_variable& cv, Stream& s, bool writing)
+            : lock(l), idle(cv), stream(s) {
+            stream.active = writing ? Stream::Writing : Stream::Reading;
+            lock.unlock();
+        }
+        ~ActiveIO() {
+            lock.lock();
+            stream.active = Stream::Idle;
+            idle.notify_all();
+        }
+    };
+
+    void flush(Lock& lock, Stream& stream) {
+        if (!stream.used || stream.reading) return;
+        ActiveIO operation(lock,idle,stream,true);
+        stream.flush();
     }
 
-    std::optional<Va> call(std::string_view name, Call& c, Va teb) {
-        bridge.memory = &c.memory;
+    void flush_all(Lock& lock) {
+        int fd{};
+        for (;;) {
+            auto entry = descriptors.lower_bound(fd);
+            if (entry == descriptors.end()) return;
+            fd = entry->first;
+            auto& stream = entry->second;
+            if (stream.active == Stream::Writing) {
+                idle.wait(lock);
+                continue;
+            }
+            if (stream.active == Stream::Idle) flush(lock,stream);
+            ++fd;
+        }
+    }
+
+    Stream& reserve(Lock& lock, int fd, int replace) {
+        const auto initial = descriptors.find(fd);
+        if (initial == descriptors.end()) throw FileError(6,"invalid CRT descriptor");
+        const auto token = initial->second.token;
+        for (;;) {
+            auto entry = descriptors.find(fd);
+            if (entry == descriptors.end() || entry->second.token != token)
+                throw FileError(6,"closed CRT descriptor");
+            auto target = replace >= 0 && fd != replace ? descriptors.find(replace) : descriptors.end();
+            if (entry->second.active != Stream::Idle ||
+                (target != descriptors.end() && target->second.active != Stream::Idle)) {
+                idle.wait(lock);
+                continue;
+            }
+            if (target != descriptors.end() && target->second.used && !target->second.reading) {
+                flush(lock,target->second);
+                continue; // the source may have been closed during the flush
+            }
+            return entry->second;
+        }
+    }
+
+
+    std::optional<Va> call(Lock& lock, std::string_view name, Call& c, Va teb) {
+        if (!bridge.memory) bridge.memory = &c.memory;
         if (name == "_errno") return error_cell(teb);
         if (name == "fopen" || name == "_wfopen" || name == "_open" || name == "_wopen")
             return open(c,name.ends_with("fopen"),name.starts_with("_w"));
@@ -822,37 +891,40 @@ struct Streams::Impl {
             return std::nullopt; // Standard descriptors use the CRT's _iob array.
         }
         int fd{};
-        if (name.front() == '_' && name != "_fseeki64" && name != "_ftelli64") fd = static_cast<int>(c.arg(0));
+        if (name == "printf" || name == "puts") fd = 1;
+        else if (name.front() == '_' && name != "_fseeki64" && name != "_ftelli64") fd = static_cast<int>(c.arg(0));
         else {
             const unsigned index = name == "fread" || name == "fwrite" ? 3 : name == "fgets" ? 2 :
                 name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc" ? 1 : 0;
             const auto pointer = c.arg(index);
-            if (name == "fflush" && !pointer) { flush_all(); return 0; }
+            if (name == "fflush" && !pointer) { flush_all(lock); return 0; }
             const auto found = handles.find(pointer);
             if (found != handles.end()) fd = found->second;
             else {
                 const auto offset = iob ? pointer-iob() : failed;
-                if (offset > 96 || offset%48) {
-                    if (name == "fflush" || name == "fputs" || name == "fputc" || name == "fgetc")
-                        return std::nullopt;
-                    throw FileError(6,"invalid FILE pointer");
-                }
+                if (offset > 96 || offset%48) throw FileError(6,"invalid FILE pointer");
                 fd = static_cast<int>(offset/48);
             }
         }
-        const auto item = descriptors.find(fd);
-        if (item == descriptors.end()) throw FileError(6,"invalid CRT descriptor");
+        const int replace = name == "_dup2" ? static_cast<int>(c.arg(1)) : -1;
+        auto& stream = reserve(lock,fd,replace);
         if (name == "fclose" || name == "_close") {
-            release(fd,item->second);
+            flush(lock,stream);
+            release(fd,stream);
             update_descriptor(c.memory,fd);
             return 0;
         }
+        const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || name == "fscanf";
+        const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
+                             name == "fprintf" || name == "fflush" || name == "printf" || name == "puts";
         try {
-            return operate(name,c,fd,item->second);
+            if (reading || writing || name == "_read" || name == "_write") {
+                ActiveIO operation(lock,idle,stream,writing || name == "_write");
+                return operate(name,c,fd,stream);
+            }
+            return operate(name,c,fd,stream);
         } catch (const FileError&) {
-            if (name == "fread" || name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
-                name == "fprintf" || name == "fgetc" || name == "getc" || name == "fgets" || name == "fscanf")
-                item->second.failure = true;
+            if (reading || writing) stream.failure = true;
             throw;
         }
     }
@@ -876,8 +948,8 @@ void Streams::bind(FileApi& file_api, ProcessApi& process, std::function<Va()> i
 }
 
 void Streams::flush_all() {
-    std::lock_guard lock(impl_->mutex);
-    impl_->flush_all();
+    std::unique_lock lock(impl_->mutex);
+    impl_->flush_all(lock);
 }
 
 Va Streams::descriptor_table(Memory& memory) {
@@ -898,7 +970,7 @@ bool Streams::supports(std::string_view name) {
         "_lseeki64", "_fseeki64", "_ftelli64", "_telli64", "_tell", "_filelengthi64", "_commit", "_chsize_s",
         "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
         "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
-        "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf",
+        "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf", "printf", "puts",
         "strcspn", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
         "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "fscanf", "rename", "remove"};
@@ -909,8 +981,8 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
     if (!supports(name)) return std::nullopt;
     try {
         if (auto result = strings(name, c)) return result;
-        std::lock_guard lock(impl_->mutex);
-        return impl_->call(name, c, teb);
+        std::unique_lock lock(impl_->mutex);
+        return impl_->call(lock,name,c,teb);
     } catch (const FileError& e) {
         std::lock_guard lock(impl_->mutex);
         c.memory.write(impl_->error_cell(teb), crt_error(e.code));
