@@ -188,10 +188,11 @@ void PeReader::headers() {
             pages[page] |= section_rights(s);
     }
 
+    const auto cli = h_.dir(14); // PE32+ CLR Runtime Header
     if (h_.entry_rva) {
         if (!(section_rights(section(h_.entry_rva, 1, "entry point")) & Execute))
             fail("entry point is not executable");
-    } else if (!h_.is_dll()) {
+    } else if (!h_.is_dll() && !cli.size) {
         fail("missing EXE entry point");
     }
     for (unsigned i = 0; i < h_.directory_count; ++i) {
@@ -203,6 +204,26 @@ void PeReader::headers() {
         } else {
             section(d.rva, d.size, "data directory");
         }
+    }
+    if (cli.size) {
+        // ECMA-335 II.25.3.3 and II.24.2.1. Require both the header and the
+        // declared metadata root to be file-backed before admitting an EXE
+        // without a native start address. Stream and table checks belong to
+        // the managed engine, which reads the mapped image.
+        const auto header = bytes(cli.rva, cli.size, "CLI header");
+        if (header.size() < 72 || number<Rva>(header) < 72 || number<Rva>(header) > cli.size)
+            fail("invalid CLI header size");
+        const auto metadata = bytes(number<Rva>(header, 8), number<Rva>(header, 12), "CLI metadata");
+        if (metadata.size() < 16 || number<Rva>(metadata) != 0x424a5342)
+            fail("invalid CLI metadata root");
+        if (!h_.is_dll() && !h_.entry_rva) {
+            const auto flags = number<Rva>(header, 16);
+            const auto token = number<Rva>(header, 20);
+            const auto table = token >> 24; // MethodDef or File
+            if ((flags & 0x10) || !(token & 0xffffff) || (table != 6 && table != 0x26))
+                fail("invalid managed entry point");
+        }
+        image_.cli_directory_ = {cli.rva, cli.size};
     }
     const auto resources = h_.dir(pe::dir_resource);
     image_.resource_directory_ = {resources.rva, resources.size};

@@ -211,6 +211,51 @@ void valid_image() {
     }
 }
 
+void managed_image() {
+    // ECMA-335 II.25.3.3 allows IL-only AMD64 images to omit the native stub.
+    auto file = make_dll();
+    put<std::uint16_t>(file, coff + 18, 0x22);
+    put(file, opt + 16, 0u);
+    reject([&] { PeImage::parse(file); }, "entry point");
+    constexpr auto dir = dirs + 14 * 8;
+    constexpr auto header = rdata + 0x600;
+    put(file, dir, 0x2600u);
+    put(file, dir + 4, 72u);
+    put(file, header, 72u);
+    put(file, header + 4, 0x00050002u);
+    put(file, header + 8, 0x2700u);
+    put(file, header + 12, 64u);
+    put(file, header + 16, 1u);
+    put(file, header + 20, 0x06000001u);
+    put(file, rdata + 0x700, 0x424a5342u);
+    const auto image = PeImage::parse(file);
+    check(!image.is_dll() && image.entry_rva() == 0, "direct managed entry");
+    const auto cli = image.cli_directory();
+    check(cli.rva == 0x2600 && cli.size == 72, "CLI directory");
+    Memory memory;
+    image.map(memory, preferred);
+    check(memory.read<unsigned>(preferred + cli.rva + 20) == 0x06000001 &&
+          memory.read<unsigned>(preferred + 0x2700) == 0x424a5342, "mapped CLI metadata");
+    auto invalid = [&](unsigned at, unsigned value, const char* message) {
+        auto copy = file;
+        put(copy, at, value);
+        reject([&] { PeImage::parse(copy); }, message);
+    };
+    invalid(dir + 4, 32, "CLI header");
+    invalid(header, 64, "CLI header");
+    invalid(header, 73, "CLI header");
+    invalid(header + 8, 0xfffffff0, "CLI metadata");
+    invalid(header + 8, 0x3300, "CLI metadata");
+    invalid(header + 12, 3, "CLI metadata");
+    invalid(header + 12, 257, "CLI metadata");
+    invalid(rdata + 0x700, 0, "CLI metadata");
+    for (auto token : {0u, 0x06000000u, 0x01000001u})
+        invalid(header + 20, token, "managed entry");
+    invalid(header + 16, 0x11, "managed entry");
+    put(file, opt + 16, 0x1000u);
+    check(PeImage::parse(file).entry_rva() == 0x1000, "CLI bootstrap stub");
+}
+
 void invalid_images() {
     const Bytes valid = make_dll();
     auto invalid = [&](std::size_t offset, auto value, std::string_view reason) {
@@ -355,6 +400,7 @@ int main(int argc, char** argv) try {
     const auto start = std::chrono::steady_clock::now();
     if (argc == 1) {
         valid_image();
+        managed_image();
         invalid_images();
         datafile_layout();
     } else {

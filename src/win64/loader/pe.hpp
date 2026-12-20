@@ -68,6 +68,7 @@ public:
     const PeExport* find_export(std::string_view name, std::uint16_t ordinal = 0) const;
     const std::optional<PeTls>& tls() const noexcept { return tls_; }
     PeDirectory exception_directory() const noexcept { return exception_directory_; }
+    PeDirectory cli_directory() const noexcept { return cli_directory_; }
     PeDirectory resource_directory() const noexcept { return resource_directory_; }
 
     // Map before binding to support circular imports. Bind resolves everything
@@ -91,7 +92,7 @@ private:
     Va preferred_base_{}, stack_reserve_{}, stack_commit_{};
     std::uint32_t size_{}, entry_rva_{};
     bool is_dll_{}, relocatable_{};
-    PeDirectory exception_directory_, resource_directory_;
+    PeDirectory exception_directory_, resource_directory_, cli_directory_;
     std::vector<Segment> segments_;
     std::vector<std::uint8_t> page_rights_;
     std::vector<Relocation> relocations_;
