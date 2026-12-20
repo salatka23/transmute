@@ -1,7 +1,9 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace transmute::win64 {
 
@@ -9,7 +11,12 @@ class Call;
 
 // Win64 varargs are guest integer register / stack slots, including the
 // integer-register copies of variadic floating-point arguments.
-std::string format_guest(Call& call, Va format, unsigned first);
+std::string format_guest(Call& call, Va format, unsigned first, bool indirect = false);
+
+// CRT string formatting. Legacy counted, C99, secure and positional entry
+// points differ in the result and in whether a truncated string ends in NUL.
+bool supports_buffer_format(std::string_view name);
+std::optional<Va> format_buffer(Call&, std::string_view name);
 
 // USER32 wsprintf and wvsprintf use the same integer conversion rules but
 // count destination code units. Indirect arguments are a guest Win64 va_list.

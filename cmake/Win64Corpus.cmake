@@ -191,3 +191,11 @@ add_test(NAME win64_corpus_stdio_exit
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/stdio_exit.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_stdio_exit.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_stdio_exit PROPERTIES TIMEOUT 60)
+
+win64_import_library(fx_formatting "${corpus_local}")
+win64_fixture(fx_formatting SOURCE "${corpus_local}/formatting.c" ENTRY main
+    LIBS "${kernel_lib}" "${guest_dir}/fx_formatting.lib")
+add_test(NAME win64_corpus_formatting
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_formatting.exe" "${corpus_local}/formatting.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_formatting PROPERTIES TIMEOUT 20)

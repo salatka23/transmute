@@ -31,6 +31,8 @@ constexpr unsigned crt_error(unsigned win32) {
     case 109: return 32;               // EPIPE
     case 122: return 34;               // ERANGE
     case 112: return 28;               // ENOSPC
+    case 998: return 14;               // EFAULT
+    case 1113: return 42;              // EILSEQ
     default: return 22;                // EINVAL
     }
 }
@@ -77,22 +79,20 @@ void sort_guest(Call& c) {
     }
 }
 
+bool stdout_print(std::string_view name) {
+    return name == "printf" || name == "vprintf" || name == "puts";
+}
+bool stream_print(std::string_view name) {
+    return name == "fprintf" || name == "vfprintf" || stdout_print(name);
+}
+
 std::optional<Va> strings(std::string_view name, Call& c) {
     if (name == "qsort") { sort_guest(c); return 0; }
     if (name == "lstrlenA") return c.arg(0) ? c.narrow(c.arg(0), 1u<<24).size() : 0;
     if (name == "lstrlenW") return c.arg(0) ? c.wide(c.arg(0), 1u<<23).size() : 0;
     if (name == "wsprintfA" || name == "wsprintfW" || name == "wvsprintfA" || name == "wvsprintfW")
         return format_user(c, name.ends_with('W'), name[1] == 'v');
-    if (name == "snprintf") {
-        const auto cap = c.arg(1);
-        const auto text = format_guest(c, c.arg(2), 3);
-        if (cap) {
-            const auto copied = std::min<Va>(text.size(), cap-1);
-            c.memory.write(c.arg(0), text.data(), copied);
-            c.memory.write<char>(c.arg(0) + copied, 0);
-        }
-        return text.size();
-    }
+    if (auto result = format_buffer(c, name)) return result;
     if (name == "strcpy" || name == "strncat") {
         auto dst = c.arg(0);
         const auto src = c.arg(1);
@@ -712,7 +712,7 @@ struct Streams::Impl {
         const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" ||
                              name == "ungetc" || name == "fscanf";
         const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
-                             name == "fprintf" || name == "printf" || name == "puts";
+                             stream_print(name);
         if ((reading && !stream.stream_read) || (writing && !stream.stream_write))
             throw FileError(6,"stream access mode");
         if (reading || writing) stream.started = true;
@@ -789,10 +789,10 @@ struct Streams::Impl {
             if (!stream.file) throw FileError(87,"unsupported non-disk scan");
             return stream.scan(c);
         }
-        if (name == "fprintf" || name == "printf" || name == "puts") {
-            const auto index = name == "fprintf" ? 1u : 0u;
+        if (stream_print(name)) {
+            const auto index = stdout_print(name) ? 0u : 1u;
             const auto text = name == "puts" ? c.narrow(c.arg(0),1u<<24)+"\n" :
-                                              format_guest(c,c.arg(index),index+1);
+                                              format_guest(c,c.arg(index),index+1,name.starts_with('v'));
             stream.write(text);
             return text.size();
         }
@@ -891,7 +891,7 @@ struct Streams::Impl {
             return std::nullopt; // Standard descriptors use the CRT's _iob array.
         }
         int fd{};
-        if (name == "printf" || name == "puts") fd = 1;
+        if (stdout_print(name)) fd = 1;
         else if (name.front() == '_' && name != "_fseeki64" && name != "_ftelli64") fd = static_cast<int>(c.arg(0));
         else {
             const unsigned index = name == "fread" || name == "fwrite" ? 3 : name == "fgets" ? 2 :
@@ -916,7 +916,7 @@ struct Streams::Impl {
         }
         const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || name == "fscanf";
         const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
-                             name == "fprintf" || name == "fflush" || name == "printf" || name == "puts";
+                             name == "fflush" || stream_print(name);
         try {
             if (reading || writing || name == "_read" || name == "_write") {
                 ActiveIO operation(lock,idle,stream,writing || name == "_write");
@@ -964,17 +964,17 @@ Va Streams::descriptor_table(Memory& memory) {
 
 bool Streams::supports(std::string_view name) {
     static constexpr std::string_view names[]{
-        "lstrlenA", "lstrlenW", "qsort", "snprintf", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
+        "lstrlenA", "lstrlenW", "qsort", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
         "CharUpperA", "strcpy", "strncat",
         "_wfopen", "_wopen", "_wstat64i32", "_wstat64", "_stat64i32", "_fstat64", "_fstat64i32",
         "_lseeki64", "_fseeki64", "_ftelli64", "_telli64", "_tell", "_filelengthi64", "_commit", "_chsize_s",
         "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
         "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
-        "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf", "printf", "puts",
+        "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf", "printf", "puts", "vprintf", "vfprintf",
         "strcspn", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
         "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "fscanf", "rename", "remove"};
-    return std::find(std::begin(names), std::end(names), name) != std::end(names);
+    return std::find(std::begin(names), std::end(names), name) != std::end(names) || supports_buffer_format(name);
 }
 
 std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {

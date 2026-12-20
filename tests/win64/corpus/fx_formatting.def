@@ -1,0 +1,17 @@
+LIBRARY MSVCR120.dll
+EXPORTS
+    _errno
+    puts
+    sprintf
+    snprintf
+    _snprintf
+    vsnprintf
+    _vsnprintf
+    _scprintf
+    _vscprintf
+    _sprintf_p
+    _vsprintf_p
+    _snwprintf
+    _vsnwprintf
+    sprintf_s
+    _snprintf_s
