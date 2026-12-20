@@ -116,6 +116,87 @@ Metrics metrics(Style style) {
     }
 }
 
+void font_families(std::u16string_view requested, unsigned charset,
+                   const std::function<bool(const Family&)>& visitor) {
+    @autoreleasepool {
+        // CoreText supplies metadata for installed faces. No font URL,
+        // table payload, font file or native reference crosses into the PE.
+        NSArray<NSString*>* installed = CFBridgingRelease(CTFontManagerCopyAvailableFontFamilyNames());
+        auto filter = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(requested.data())
+                                                   length:requested.size()];
+        for (NSString* family in [installed sortedArrayUsingSelector:@selector(compare:)]) {
+            if (!family.length || family.length >= 32) continue;
+            if (filter.length && [family caseInsensitiveCompare:filter] != NSOrderedSame) continue;
+            @autoreleasepool {
+                auto attributes = @{(__bridge NSString*)kCTFontFamilyNameAttribute: family};
+                auto descriptor = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attributes);
+                auto keys = [NSSet setWithObject:(__bridge NSString*)kCTFontFamilyNameAttribute];
+                NSArray* matching = CFBridgingRelease(CTFontDescriptorCreateMatchingFontDescriptors(
+                    descriptor, (__bridge CFSetRef)keys));
+                CFRelease(descriptor);
+                for (id value in matching) {
+                    auto font = CTFontCreateWithFontDescriptor((__bridge CTFontDescriptorRef)value, 13, nullptr);
+                    if (!font) continue;
+                    auto traits = CTFontGetSymbolicTraits(font);
+                    Family info{};
+                    auto copy = [](NSString* name) {
+                        std::u16string result(name.length, 0);
+                        if (name.length) [name getCharacters:reinterpret_cast<unichar*>(result.data())];
+                        return result;
+                    };
+                    info.name = copy(family);
+                    info.full = copy(CFBridgingRelease(CTFontCopyFullName(font)));
+                    info.style = copy(CFBridgingRelease(CTFontCopyName(font, kCTFontStyleNameKey)));
+                    if (info.full.empty()) info.full = info.name;
+                    if (info.style.empty()) info.style = u"Regular";
+                    info.bold = traits & kCTFontBoldTrait;
+                    info.italic = traits & kCTFontItalicTrait;
+                    info.mono = traits & kCTFontMonoSpaceTrait;
+                    auto& m = info.metrics;
+                    m.ascent = int(std::ceil(CTFontGetAscent(font)));
+                    m.descent = int(std::ceil(CTFontGetDescent(font)));
+                    m.leading = int(std::ceil(CTFontGetLeading(font)));
+                    m.em = 13;
+                    m.average = 7;
+                    UniChar letter = 'n';
+                    CGGlyph glyph;
+                    if (CTFontGetGlyphsForCharacters(font, &letter, &glyph, 1))
+                        m.average = std::max(1, int(std::round(CTFontGetAdvancesForGlyphs(
+                            font, kCTFontOrientationHorizontal, &glyph, nullptr, 1))));
+                    m.maximum = std::max(m.average, int(std::ceil(CTFontGetBoundingBox(font).size.width)));
+                    info.units = CTFontGetUnitsPerEm(font);
+                    struct Script { unsigned charset, codepage, range; UniChar sample; const char16_t* name; };
+                    constexpr Script scripts[]{
+                        {0, 0, 0, 'A', u"Western"}, {161, 3, 7, 0x03a9, u"Greek"},
+                        {204, 2, 9, 0x0416, u"Cyrillic"}, {177, 5, 11, 0x05d0, u"Hebrew"},
+                        {178, 6, 13, 0x0627, u"Arabic"}, {222, 16, 24, 0x0e01, u"Thai"},
+                        {128, 17, 49, 0x3042, u"Japanese"}, {129, 19, 56, 0xac00, u"Korean"},
+                        {134, 18, 59, 0x4e2d, u"Chinese"}, {136, 20, 59, 0x570b, u"Chinese"}
+                    };
+                    bool match = charset == 1;
+                    info.charset = 2;
+                    info.script = u"Symbol";
+                    for (auto script : scripts) {
+                        if (!CTFontGetGlyphsForCharacters(font, &script.sample, &glyph, 1)) continue;
+                        info.codepages |= 1u << script.codepage;
+                        info.unicode[script.range / 32] |= 1u << (script.range % 32);
+                        if (charset == script.charset || (charset == 1 && info.charset == 2)) {
+                            match = true;
+                            info.charset = script.charset;
+                            info.script = script.name;
+                        }
+                    }
+                    if (charset == 2 && !info.codepages) match = true;
+                    CFRelease(font);
+                    if (!match || !info.units || m.ascent + m.descent <= 0) continue;
+                    if (!visitor(info)) return;
+                    if (filter.length == 0) break;
+                }
+            }
+        }
+    }
+}
+
 bool main_thread() { return pthread_main_np() != 0; }
 
 void signal() {

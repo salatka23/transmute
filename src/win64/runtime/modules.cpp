@@ -210,6 +210,15 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     }
     auto name = std::string(symbol);
     if (name.empty() && mod.name == "oleaut32.dll") name = automation_ordinal(ordinal);
+    if (name.empty() && mod.name == "comctl32.dll") {
+        switch (ordinal) {
+        case 17: name = "InitCommonControls"; break;
+        case 344: name = "TaskDialog"; break;
+        case 345: name = "TaskDialogIndirect"; break;
+        case 380: name = "LoadIconMetric"; break;
+        case 381: name = "LoadIconWithScaleDown"; break;
+        }
+    }
     // COMCTL32 historically exported the subclass helpers by ordinal.
     if (name.empty() && mod.name == "comctl32.dll" && ordinal >= 410 && ordinal <= 413) {
         constexpr std::string_view helpers[]{

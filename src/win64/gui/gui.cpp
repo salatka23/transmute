@@ -276,6 +276,13 @@ struct Gui::Impl {
 
     // Workers may post to a window on the main thread. They look up the
     // handle under this lock, and never touch AppKit views or issue callbacks.
+    struct Tracking {
+        Word size{24}, flags{};
+        Va hwnd{};
+        Word hover{}, pad{};
+    } tracking;
+    static_assert(sizeof(Tracking) == 24);
+    events::Timers::Clock::time_point hover_due{};
     events::Timers timers;
     events::Keyboard keyboard;
     events::Caret caret;
@@ -1271,6 +1278,7 @@ struct Gui::Impl {
         for (const auto& child : children) remove(c, child);
         send(c, win, nc_destroy);
         timers.remove(win->hwnd);
+        if (tracking.hwnd == win->hwnd) tracking = {};
         if (caret.owner == win->hwnd) caret = {};
         if (win->dialog && win->dialog->own_font && !selected(win->dialog->own_font))
             fonts.erase(win->dialog->own_font);
@@ -1381,6 +1389,35 @@ struct Gui::Impl {
         return win->destroying ? 0 : win->hwnd;
     }
 
+    Va track(Call& c) {
+        if (!c.arg(0) || c.memory.read<Word>(c.arg(0)) != sizeof(Tracking)) return fail(c, 87);
+        auto request = c.memory.read<Tracking>(c.arg(0));
+        if (request.flags & 0x40000000) { // TME_QUERY
+            c.memory.write(c.arg(0), tracking);
+            return 1;
+        }
+        auto win = window(request.hwnd);
+        if (!win) return fail(c, 1400);
+        if (request.flags & 0x80000000) { // TME_CANCEL
+            if (tracking.hwnd == request.hwnd) {
+                tracking.flags &= ~(request.flags & 3);
+                if (!(tracking.flags & 3)) tracking = {};
+            }
+            return 1;
+        }
+        if (!(request.flags & 3) || (request.flags & ~0x13u)) return fail(c, 87);
+        // Only the guest pointer is observed. Its initial location is (0,0).
+        if (!shown(win) || !screen_rect(win).contains(0, 0) || (request.flags & 0x10)) {
+            if (request.flags & 2) post(c, request.hwnd, request.flags & 0x10 ? 0x2a2 : 0x2a3, 0, 0);
+            tracking = {};
+            return 1;
+        }
+        tracking = request;
+        if (!tracking.hover || tracking.hover == 0xffffffff) tracking.hover = 400;
+        hover_due = events::Timers::Clock::now() + events::Timers::Millis(tracking.hover);
+        return 1;
+    }
+
     Va post(Call& c, Va hwnd, Word id, Va w, Va l) {
         std::lock_guard lock(queue_mutex);
         if (hwnd && !windows.contains(hwnd)) return fail(c, 1400);
@@ -1443,6 +1480,19 @@ struct Gui::Impl {
                 }
             }
             auto now = Clock::now();
+            if ((tracking.flags & 1) && match({tracking.hwnd, 0x2a1})) {
+                if (hover_due <= now) {
+                    if (auto win = window(tracking.hwnd)) {
+                        auto r = screen_rect(win);
+                        auto xy = ((-Word(r.top)) << 16) | ((-Word(r.left)) & 0xffff);
+                        post(c, tracking.hwnd, 0x2a1, 0, xy); // WM_MOUSEHOVER
+                    }
+                    tracking.flags &= ~1u;
+                    if (!(tracking.flags & 2)) tracking = {};
+                    continue;
+                }
+                if (hover_due < deadline) { deadline = hover_due; candidate = timers.pending.end(); }
+            }
             if (candidate != timers.pending.end() && deadline <= now) {
                 auto& timer = candidate->second;
                 Message event{candidate->first.first, 0x113, 0, candidate->first.second,
@@ -1458,7 +1508,7 @@ struct Gui::Impl {
             }
             if (peek) return 0;
             if (have_app) {
-                const auto wait = candidate == timers.pending.end() ? ~0u :
+                const auto wait = deadline == Clock::time_point::max() ? ~0u :
                     unsigned(std::chrono::ceil<events::Timers::Millis>(deadline - now).count());
                 stats.appkit_events += offscreen::receive(true, wait);
             } else {
@@ -1467,6 +1517,16 @@ struct Gui::Impl {
                 queue_changed.wait_until(lock, deadline, [&] { return std::ranges::any_of(queue, match); });
             }
         }
+    }
+
+    Hwnd desktop() {
+        if (!desktop_dc) {
+            desktop_dc = std::make_shared<Window>();
+            desktop_dc->area = desktop::screen;
+            desktop_dc->surface = std::make_unique<offscreen::Surface>(
+                desktop::screen.right, desktop::screen.bottom, nullptr, 0, 0, true);
+        }
+        return desktop_dc;
     }
 
     Va acquire(Call& c, const Hwnd& win, bool painting) {
@@ -1609,7 +1669,14 @@ struct Gui::Impl {
         if (auto result = desktop::dispatch(name, c)) return *result;
         if (auto result = theme::classic(name, c)) return *result;
         if (auto result = menus.dispatch(name, c)) return *result;
-        auto lookup = [this](Va id) { return target(id); };
+        const bool drag = name.starts_with("ImageList_") && name.find("Drag") != name.npos;
+        auto lookup = [this, drag](Va id) {
+            if (!drag) return target(id);
+            auto win = id ? window(id) : desktop();
+            gdi::Target result;
+            if (win) result.surface = win->surface.get();
+            return result;
+        };
         if (auto result = bitmaps.dispatch(name, c, lookup)) return *result;
         if (name == "CreateCompatibleDC") {
             if (c.arg(0) && !dcs.contains(c.arg(0))) return fail(c, 6);
@@ -1685,6 +1752,11 @@ struct Gui::Impl {
             }
             return c.callback(c.arg(0), std::array<Va, 4>{c.arg(1), Word(c.arg(2)), c.arg(3), c.arg(4)});
         }
+        if (name == "EnumFontFamiliesExW") {
+            if (!dcs.contains(c.arg(0))) return fail(c, 6);
+            Scratch page(c.memory);
+            return gdi::enumerate_fonts(c, page.address);
+        }
         if (name.starts_with("CreateFont")) {
             auto id = handle();
             auto font = gdi::create_font(c, name.starts_with("CreateFontIndirect"), name.ends_with('W'));
@@ -1742,15 +1814,7 @@ struct Gui::Impl {
             name.starts_with("GetTextExtent") || name.starts_with("DrawText") ||
             name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
         if (name == "GetDeviceCaps") return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1))) : 0;
-        if (name == "GetDC" && !c.arg(0)) {
-            if (!desktop_dc) {
-                desktop_dc = std::make_shared<Window>();
-                desktop_dc->area = desktop::screen;
-                desktop_dc->surface = std::make_unique<offscreen::Surface>(
-                    desktop::screen.right, desktop::screen.bottom, nullptr, 0, 0, true);
-            }
-            return acquire(c, desktop_dc, false);
-        }
+        if (name == "GetDC" && !c.arg(0)) return acquire(c, desktop(), false);
         if (name == "ReleaseDC" && !c.arg(0)) return desktop_dc && release(c, desktop_dc, false);
         if (name == "EnumChildWindows" || name == "EnumThreadWindows")
             return enumerate(c, name == "EnumThreadWindows");
@@ -1758,6 +1822,7 @@ struct Gui::Impl {
             return from_point(c, name == "ChildWindowFromPointEx");
         if (name == "GetActiveWindow" || name == "GetForegroundWindow") return active_window;
         if (name.ends_with("DeferWindowPos")) return defer(name, c);
+        if (name == "TrackMouseEvent" || name == "_TrackMouseEvent") return track(c);
         if (name == "SetCapture") return set_capture(c, c.arg(0));
         if (name == "GetCapture") return capture;
         if (name == "ReleaseCapture") { set_capture(c, 0); return 1; }
@@ -1980,6 +2045,7 @@ bool Gui::supports(std::string_view name) {
         "CreateDialogIndirectParamW", "DialogBoxParamW", "DialogBoxIndirectParamW", "EndDialog",
         "GetDlgItemTextA", "GetDlgItemTextW", "SetDlgItemTextA", "SetDlgItemTextW", "GetDlgItemInt",
         "SetDlgItemInt", "SendDlgItemMessageW", "IsDialogMessageW", "MapDialogRect", "GetDialogBaseUnits",
+        "TrackMouseEvent", "_TrackMouseEvent",
         "SetPropW", "GetPropW", "RemovePropW", "SetCapture", "GetCapture", "ReleaseCapture",
         "SetWindowSubclass", "GetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
         "SetScrollInfo", "GetScrollInfo", "SetScrollRange", "GetScrollRange", "GetScrollPos",
@@ -1996,7 +2062,7 @@ bool Gui::supports(std::string_view name) {
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
-        "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
+        "EnumFontFamiliesExW", "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
         "SetTextAlign", "GetTextAlign", "MoveToEx", "GetCurrentPositionEx", "SetROP2", "GetROP2",
         "CreateCompatibleDC", "DeleteDC", "SetStretchBltMode",
         "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",

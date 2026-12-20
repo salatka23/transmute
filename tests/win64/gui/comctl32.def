@@ -18,3 +18,13 @@ EXPORTS
     GetWindowSubclass @411 NONAME
     RemoveWindowSubclass @412 NONAME
     DefSubclassProc @413 NONAME
+    InitCommonControlsOrdinal @17 NONAME
+    LoadIconWithScaleDown @381 NONAME
+    ImageList_BeginDrag
+    ImageList_DragEnter
+    ImageList_DragLeave
+    ImageList_DragMove
+    ImageList_DragShowNolock
+    ImageList_GetDragImage
+    ImageList_EndDrag
+    _TrackMouseEvent

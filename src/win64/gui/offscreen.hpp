@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <span>
 #include <string_view>
 
@@ -22,6 +24,14 @@ struct Metrics {
     int ascent, descent, leading, em, average, maximum;
 };
 Metrics metrics(Style style);
+struct Family {
+    std::u16string name, full, style, script;
+    Metrics metrics;
+    bool mono, bold, italic;
+    unsigned units, charset, codepages, unicode[4];
+};
+void font_families(std::u16string_view requested, unsigned charset,
+                   const std::function<bool(const Family&)>& visitor);
 
 bool main_thread();
 void signal(); // Thread-safe AppKit wakeup for a posted guest message.

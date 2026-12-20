@@ -215,6 +215,13 @@ struct Bitmaps::Impl {
     std::map<Va, Image> icons;
     std::map<std::tuple<Va, Va, int, int, bool>, Va> shared;
     std::map<Va, std::pair<Word, Word>> hotspots;
+    struct Drag {
+        Va list{}, window{};
+        int hot_x{}, hot_y{}, x{}, y{};
+        bool entered{}, visible{};
+        Rect saved{};
+        std::optional<Image> prior;
+    } drag;
     Va current_cursor{};
     int cursor_count{};
 
@@ -466,7 +473,7 @@ struct Bitmaps::Impl {
         return snapshot(decoded, 0, decoded.area());
     }
 
-    Va load_icon(std::string_view name, Call& c) {
+    Va load_icon(std::string_view name, Call& c, bool scale_down = false) {
         const bool extended = name == "LoadImageW";
         const bool cursor = name == "LoadCursorW" || (extended && Word(c.arg(2)) == 2);
         Word flags = extended ? Word(c.arg(5)) : 0x8040; // LR_SHARED | LR_DEFAULTSIZE
@@ -491,7 +498,7 @@ struct Bitmaps::Impl {
         }
         Image image(32, 32);
         if (module) {
-            auto entry = icon::choose(c.memory, source, length, w, h);
+            auto entry = icon::choose(c.memory, source, length, w, h, scale_down);
             if (!entry || !entry->id) throw Invalid{13};
             auto [bits, size] = find(c, module, entry->id, 3);
             auto pixels = icon::decode(c.memory, bits, size, *entry);
@@ -526,6 +533,21 @@ struct Bitmaps::Impl {
     }
 
     Va load(std::string_view name, Call& c) {
+        if (name == "LoadIconWithScaleDown" || name == "LoadIconMetric") {
+            const bool metric = name == "LoadIconMetric";
+            const auto dest = c.arg(metric ? 3 : 4);
+            if (!dest) return 0x80004003u;
+            c.memory.write(dest, Va{});
+            const int w = metric ? (Word(c.arg(2)) ? 32 : 16) : int(c.arg(2));
+            const int h = metric ? w : int(c.arg(3));
+            if (!valid(w, h) || (metric && Word(c.arg(2)) > 1)) return 0x80070057u;
+            std::array<Va, 6> args{c.arg(0), c.arg(1), 1, Va(w), Va(h), 0};
+            Call request(c.memory, args);
+            try {
+                c.memory.write(dest, load_icon("LoadImageW", request, true));
+                return 0;
+            } catch (const Invalid& e) { return 0x80070000u | (e.error & 0xffff); }
+        }
         if (name == "LoadIconW" || name == "LoadCursorW" ||
             (name == "LoadImageW" && (Word(c.arg(2)) == 1 || Word(c.arg(2)) == 2)))
             return load_icon(name, c);
@@ -693,6 +715,86 @@ struct Bitmaps::Impl {
         return 1;
     }
 
+    // Save and restore only the rectangle covered by the private drag
+    // image. Coordinates here are guest client pixels, never NSEvents.
+    void hide_drag(const Lookup& windows) {
+        if (!drag.prior) return;
+        auto surface = windows(drag.window).surface;
+        if (surface) {
+            auto r = cut(drag.saved, surface->area());
+            if (!r.empty()) {
+                for (auto y = r.top; y < r.bottom; ++y)
+                    surface->write({r.left, y, r.right, y + 1},
+                                   {&drag.prior->at(0, y - r.top), std::size_t(r.right - r.left)});
+                surface->present();
+            }
+        }
+        drag.prior.reset();
+    }
+
+    void show_drag(const Lookup& windows) {
+        if (!drag.entered || !drag.visible || drag.prior) return;
+        auto surface = windows(drag.window).surface;
+        if (!surface) throw Invalid{1400};
+        const auto& image = lists.at(drag.list).images.front();
+        auto x = std::int64_t(drag.x) - drag.hot_x, y = std::int64_t(drag.y) - drag.hot_y;
+        if (x + image.width <= 0 || y + image.height <= 0 ||
+            x >= surface->area().right || y >= surface->area().bottom) return;
+        auto area = cut(rectangle(int(x), int(y), image.width, image.height), surface->area());
+        drag.prior = snapshot(*surface, 0, area);
+        drag.saved = area;
+        draw(Target{surface, {&area,1}}, int(x), int(y), image.width, image.height, &image);
+        surface->present();
+    }
+
+    Va dragging(std::string_view name, Call& c, const Lookup& windows) {
+        if (name == "ImageList_BeginDrag") {
+            auto it = lists.find(c.arg(0));
+            auto index = Word(c.arg(1));
+            if (drag.list || it == lists.end() || index >= it->second.images.size()) throw Invalid{};
+            const auto& source = it->second;
+            auto id = handle();
+            lists.emplace(id, ImageList{source.width, source.height, source.flags, {source.images[index]}, {}});
+            drag.list = id;
+            drag.hot_x = int(c.arg(2));
+            drag.hot_y = int(c.arg(3));
+            return 1;
+        }
+        if (!drag.list) return 0;
+        if (name == "ImageList_GetDragImage") {
+            if (c.arg(0)) c.memory.write(c.arg(0), std::array{drag.x, drag.y});
+            if (c.arg(1)) c.memory.write(c.arg(1), std::array{drag.hot_x, drag.hot_y});
+            return drag.list;
+        }
+        if (name == "ImageList_EndDrag") {
+            hide_drag(windows);
+            retire(lists.at(drag.list));
+            lists.erase(drag.list);
+            drag = {};
+            return 0;
+        }
+        if (name == "ImageList_DragEnter") {
+            if (drag.entered || !windows(c.arg(0)).surface) return 0;
+            drag.window = c.arg(0);
+            drag.x = int(c.arg(1));
+            drag.y = int(c.arg(2));
+            drag.entered = drag.visible = true;
+        } else if (name == "ImageList_DragLeave") {
+            if (!drag.entered || drag.window != c.arg(0)) return 0;
+            hide_drag(windows);
+            drag.entered = false;
+        } else if (name == "ImageList_DragMove") {
+            hide_drag(windows);
+            drag.x = int(c.arg(0));
+            drag.y = int(c.arg(1));
+        } else if (name == "ImageList_DragShowNolock") {
+            drag.visible = Word(c.arg(0)) != 0;
+            if (!drag.visible) hide_drag(windows);
+        } else throw std::logic_error("unrecognized image drag operation");
+        show_drag(windows);
+        return 1;
+    }
+
     Va images(std::string_view name, Call& c, const Lookup& dc) {
         if (name == "ImageList_Create") {
             int w = int(c.arg(0)), h = int(c.arg(1));
@@ -713,6 +815,8 @@ struct Bitmaps::Impl {
         auto it = lists.find(c.arg(0));
         if (it == lists.end()) throw Invalid{6};
         auto& list = it->second;
+        if (drag.list == it->first && !name.starts_with("ImageList_Get") && name != "ImageList_Draw")
+            throw Invalid{};
         if (name == "ImageList_Destroy") {
             retire(list);
             lists.erase(it);
@@ -837,7 +941,9 @@ bool Bitmaps::supports(std::string_view name) {
     constexpr std::string_view names[]{
         "CreateCompatibleBitmap", "CreateBitmap", "CreateDIBSection", "GetDIBits", "SetDIBits",
         "BitBlt", "StretchBlt", "PatBlt", "StretchDIBits", "LoadBitmapW", "LoadImageW", "GdiFlush",
-        "LoadIconW", "LoadCursorW", "GetIconInfo", "CreateIconIndirect", "SetCursor", "GetCursor",
+        "LoadIconWithScaleDown", "LoadIconMetric", "ImageList_BeginDrag", "ImageList_GetDragImage",
+        "ImageList_DragEnter", "ImageList_DragLeave", "ImageList_DragMove", "ImageList_DragShowNolock",
+        "ImageList_EndDrag", "LoadIconW", "LoadCursorW", "GetIconInfo", "CreateIconIndirect", "SetCursor", "GetCursor",
         "DestroyCursor", "ShowCursor", "GetCursorPos",
         "ImageList_Create", "ImageList_Add", "ImageList_AddMasked", "ImageList_GetImageCount",
         "ImageList_GetIconSize", "ImageList_SetIconSize", "ImageList_Draw", "ImageList_Remove",
@@ -849,6 +955,8 @@ bool Bitmaps::supports(std::string_view name) {
 std::optional<Va> Bitmaps::dispatch(std::string_view name, Call& c, const Lookup& dc) {
     if (!supports(name)) return std::nullopt;
     try {
+        if (name.starts_with("ImageList_") && name.find("Drag") != name.npos)
+            return impl_->dragging(name, c, dc);
         if (name == "GdiFlush") return 1; // Draws publish DIB changes synchronously.
         if (name.starts_with("Load")) return impl_->load(name, c);
         if (name == "GetIconInfo" || name == "CreateIconIndirect" || name == "DestroyIcon" ||

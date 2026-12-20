@@ -107,4 +107,65 @@ TextMetric<Char> metric(const Font& font) {
     return result;
 }
 
+struct EnumFont {
+    Font logical;
+    char16_t full[64]{}, style[32]{}, script[32]{};
+};
+struct NewMetric {
+    TextMetric<char16_t> text;
+    unsigned flags{}, em{}, cell{}, average{}, unicode[4]{}, codepages[2]{};
+};
+static_assert(sizeof(EnumFont) == 348 && sizeof(NewMetric) == 100);
+
+inline Va enumerate_fonts(Call& c, Va scratch) {
+    if (!c.arg(1) || !c.arg(2) || unsigned(c.arg(4))) { c.error(87); return 0; }
+    const auto query = c.memory.read<Font>(c.arg(1));
+    const auto callback = c.arg(2), context = c.arg(3);
+    unsigned result = 1;
+    offscreen::font_families(family(query), query.attr.charset, [&](const offscreen::Family& face) {
+        EnumFont font{};
+        const auto& m = face.metrics;
+        auto& attr = font.logical.attr;
+        attr.height = m.ascent + m.descent;
+        attr.width = m.average;
+        attr.weight = face.bold ? 700 : 400;
+        attr.italic = face.italic;
+        attr.charset = face.charset;
+        attr.pitch = face.mono ? 0x31 : 0x22;
+        set_family<char16_t>(font.logical, face.name);
+        auto copy = [](auto& dest, const auto& text) {
+            std::copy_n(text.begin(), std::min(text.size(), std::size(dest) - 1), std::begin(dest));
+        };
+        copy(font.full, face.full);
+        copy(font.style, face.style);
+        copy(font.script, face.script);
+        NewMetric metrics{};
+        auto& tm = metrics.text;
+        tm.height = attr.height;
+        tm.ascent = m.ascent;
+        tm.descent = m.descent;
+        tm.internal = std::max(0, tm.height - m.em);
+        tm.external = m.leading;
+        tm.average = m.average;
+        tm.maximum = m.maximum;
+        tm.weight = attr.weight;
+        tm.italic = attr.italic;
+        tm.charset = attr.charset;
+        tm.pitch = face.mono ? 0x36 : 0x27;
+        metrics.flags = (face.bold ? 32u : 0u) | (face.italic ? 1u : 0u);
+        if (!metrics.flags) metrics.flags = 64;
+        metrics.em = face.units;
+        metrics.cell = unsigned(tm.height) * face.units / m.em;
+        metrics.average = unsigned(tm.average) * face.units / m.em;
+        std::copy_n(face.unicode, 4, metrics.unicode);
+        metrics.codepages[0] = face.codepages;
+        const auto dest = scratch + sizeof(EnumFont);
+        c.memory.write(scratch, font);
+        c.memory.write(dest, metrics);
+        result = unsigned(c.callback(callback, std::array<Va, 4>{scratch, dest, 4, context}));
+        return result != 0;
+    });
+    return result;
+}
+
 } // namespace transmute::win64::gdi

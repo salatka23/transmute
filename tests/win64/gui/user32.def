@@ -157,3 +157,4 @@ EXPORTS
     IsDialogMessageW
     GetDialogBaseUnits
     MapDialogRect
+    TrackMouseEvent

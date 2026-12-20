@@ -18,7 +18,8 @@ struct Entry {
     unsigned depth{}, bytes{}, id{};
 };
 
-inline std::optional<Entry> choose(Memory& memory, Va data, Va length, int width, int height) {
+inline std::optional<Entry> choose(Memory& memory, Va data, Va length, int width, int height,
+                                   bool scale_down = false) {
     auto u16 = [&](Va at) { return memory.read<std::uint16_t>(at); };
     if (length < 6 || u16(data) || u16(data + 2) != 1) return {};
     auto count = u16(data + 4);
@@ -33,7 +34,10 @@ inline std::optional<Entry> choose(Memory& memory, Va data, Va length, int width
         h = h ? h : 256;
         const auto bits = u16(p + 6);
         if (!width && !height) { width = w; height = h; }
-        const int distance = std::abs(w - width) + std::abs(h - height);
+        // LoadIconWithScaleDown prefers any sufficiently large image over
+        // upscaling one that happens to be nearer the requested dimensions.
+        const int distance = std::abs(w - width) + std::abs(h - height) +
+                             (scale_down && (w < width || h < height) ? 20000 : 0);
         if (distance < best || (distance == best && bits > selected.depth)) {
             best = distance;
             selected = {w, h, bits, memory.read<std::uint32_t>(p + 8), u16(p + 12)};
