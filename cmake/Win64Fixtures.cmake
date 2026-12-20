@@ -166,6 +166,15 @@ add_test(NAME win64_m4_processes COMMAND "${Python3_EXECUTABLE}"
     "${guest_dir}/detached.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_processes PROPERTIES TIMEOUT 50)
 
+set(WIN64_SQLITE "${PROJECT_SOURCE_DIR}/artifacts/win64/sqlite/sqlite3.exe" CACHE FILEPATH
+    "Optional SQLite 3.55.0 Windows AMD64 shell from scripts/win64/fetch-sqlite.sh")
+foreach(mode interp jit)
+    add_test(NAME win64_m4_sqlite_${mode} COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/win64/sqlite_cli.py" "$<TARGET_FILE:transmute-win64>"
+        "${WIN64_SQLITE}" --engine "${mode}")
+    set_tests_properties(win64_m4_sqlite_${mode} PROPERTIES TIMEOUT 100 SKIP_RETURN_CODE 77)
+endforeach()
+
 set(WIN64_7ZIP "${PROJECT_SOURCE_DIR}/artifacts/win64/7zip/x64/7za.exe" CACHE FILEPATH
     "Optional official x64 7-Zip Extra 26.06 (scripts/win64/fetch-7zip.sh)")
 if(EXISTS "${WIN64_7ZIP}")
