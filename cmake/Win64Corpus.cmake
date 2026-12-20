@@ -131,11 +131,14 @@ foreach(workload version eval v8 wasm)
     endforeach()
 endforeach()
 
-foreach(engine interp jit)
-    add_test(NAME "win64_node_files_${engine}"
-        COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/node_files.py" "$<TARGET_FILE:transmute-win64>"
-            --engine "${engine}" --exe "${WIN64_NODE}")
-    set_tests_properties("win64_node_files_${engine}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+foreach(workload files workers)
+    foreach(engine interp jit)
+        set(test_name "win64_node_${workload}_${engine}")
+        add_test(NAME "${test_name}"
+            COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/node_${workload}.py" "$<TARGET_FILE:transmute-win64>"
+                --engine "${engine}" --exe "${WIN64_NODE}")
+        set_tests_properties("${test_name}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+    endforeach()
 endforeach()
 
 win64_fixture(fx_function_tables SOURCE "${corpus_local}/function_tables.c" ENTRY main
