@@ -70,7 +70,8 @@ std::vector<Semantic> signature(Bytes data) {
         entry.system = field(data, at + 8);
         entry.reg = field(data, at + 16);
         check(entry.reg < registers.size() && !registers[entry.reg]);
-        check(field(data, at + 12) == 3 && (field(data, at + 20) & 0xff) == 15);
+        const auto mask = field(data, at + 20);
+        check(field(data, at + 12) == 3 && (mask & 0xfffff0ffu) == 15);
         registers.set(entry.reg);
         entries.push_back(std::move(entry));
     }
@@ -125,7 +126,6 @@ struct Lowering {
         if (!in.empty()) program.msl += "Inputs src [[stage_in]]";
         program.msl += vertex ? ") {\nOutputs dst;\n" : ") {\nfloat4 dst;\n";
     }
-
 
     static unsigned operand(Words& words, Dword shape) {
         check(words.read() == shape);

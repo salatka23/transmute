@@ -1,5 +1,6 @@
 #include "win64/abi/call.hpp"
 #include "win64/graphics/graphics.hpp"
+#include "win64/graphics/dxbc.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <array>
@@ -9,6 +10,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace transmute::win64;
 
@@ -50,6 +52,36 @@ struct Harness {
         return *result;
     }
 };
+
+void shader_checks() {
+    // Independent one-output SM4 pixel shader with no inputs. Fixed byte
+    // offsets allow one-field regressions for each container boundary.
+    const std::array<Dword,44> valid{
+        0x43425844,0,0,0,0,1,176,3,44,60,112,
+        0x4e475349,8,0,8,
+        0x4e47534f,44,1,8,32,0,64,3,0,15,0x545f5653,0x65677261,0x74,
+        0x52444853,56,0x40,14,0x03000065,0x1020f2,0,
+        0x08000036,0x1020f2,0,0x4002,0x3f800000,0,0,0x3f800000,0x0100003e
+    };
+    const auto input = std::as_bytes(std::span(valid));
+    using enum dxbc::Stage;
+    auto parsed = dxbc::translate(input, Pixel);
+    check(parsed && parsed->inputs.empty() && parsed->outputs.size() == 1 &&
+          parsed->outputs.front().name == "SV_TARGET", "fixed pixel shader");
+    check(!dxbc::translate(input, Vertex), "pixel program accepted as vertex program");
+    for (unsigned length = 0; length < input.size(); ++length)
+        check(!dxbc::translate(input.first(length), Pixel), "truncated DXBC accepted");
+    constexpr std::pair<unsigned,Dword> invalid_fields[]{
+        {6, UINT32_MAX}, {8, 0}, {9, 44}, {10, UINT32_MAX}, {16, UINT32_MAX}, {19, 44},
+        {23, 8}, {24, 0x1000f}, {31, 15}, {32, 0x03001065}, {33, 0x1020e2},
+        {35, 0x080007ff}, {35, 0x07000036}, {37, UINT32_MAX}, {38, 0x4001}, {43, 0}
+    };
+    for (auto [index, word] : invalid_fields) {
+        auto changed = valid;
+        changed[index] = word;
+        check(!dxbc::translate(std::as_bytes(std::span(changed)), Pixel), "invalid shader field accepted");
+    }
+}
 
 void test(Harness& h) {
     auto& m = h.memory;
@@ -108,6 +140,7 @@ void test(Harness& h) {
 
 int main() try {
     const auto start = std::chrono::steady_clock::now();
+    shader_checks();
     Harness h;
     test(h);
     std::printf("graphics_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
