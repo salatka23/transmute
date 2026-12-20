@@ -49,8 +49,13 @@ void stats(const Runtime& runtime, std::uint32_t code) {
     for (unsigned i = 0; i < 16; ++i) std::cerr << (i ? "," : "") << cpu.gpr[i];
     std::cerr << "],\"mxcsr\":" << cpu.mxcsr << ",\"xmm\":\"";
     constexpr char hex[] = "0123456789abcdef";
-    for (const auto& reg : cpu.xmm)
-        for (auto v : reg) std::cerr << hex[v >> 4] << hex[v & 15];
+    auto vector_bytes = [&](const auto& bank) {
+        for (const auto& reg : bank)
+            for (auto v : reg) std::cerr << hex[v >> 4] << hex[v & 15];
+    };
+    vector_bytes(cpu.xmm);
+    std::cerr << "\",\"ymm_hi\":\"";
+    vector_bytes(cpu.ymm_hi);
     std::cerr << "\"}}\n";
 }
 

@@ -1,0 +1,35 @@
+// Adapted from tests/fx/corpus/src/{fp_math,neon}.c. A freestanding guest
+// deliberately issues FMA3, independent of the conservative CPUID profile.
+int _fltused;
+typedef float f32x8 __attribute__((vector_size(32)));
+typedef float f32x4 __attribute__((vector_size(16)));
+typedef int i32x4 __attribute__((vector_size(16)));
+static volatile double third = 1.0 / 3.0, tenth = 0.1;
+static volatile f32x4 values = {3e9f, -3e9f, -7.9f, __builtin_nanf("")};
+static volatile f32x4 ties = {2.5f, 3.5f, -2.5f, 0.49999997f};
+static f32x8 a[128], b[128];
+
+unsigned entry(void) {
+    // Exact products of the rounded input constants require >53 bits.
+    // Rounding before subtraction would return zero for both cases.
+    if (__builtin_fma(third, 3.0, -1.0) != -0x1p-54) return 1;
+    if (__builtin_fma(tenth, 10.0, -1.0) != 0x1p-54) return 2;
+    const i32x4 trunc = __builtin_ia32_cvttps2dq(values);
+    // x64's masked out-of-range conversion produces integer indefinite.
+    if (trunc[0] != (int)0x80000000u || trunc[1] != (int)0x80000000u ||
+        trunc[2] != -7 || trunc[3] != (int)0x80000000u) return 3;
+    const i32x4 rounded = __builtin_ia32_cvtps2dq(ties);
+    if (rounded[0] != 2 || rounded[1] != 4 || rounded[2] != -2 || rounded[3] != 0) return 4;
+
+    for (int i = 0; i != 1024; ++i) {
+        a[i / 8][i % 8] = (float)(i % 17 - 8) * 0.125f;
+        b[i / 8][i % 8] = (float)(i % 13 + 8) * 0.0625f;
+    }
+    f32x8 acc = {};
+    for (int i = 0; i != 128; ++i)
+        acc = __builtin_elementwise_fma(a[i], b[i], acc);
+    float dot = 0.0f;
+    for (int i = 0; i != 8; ++i) dot += acc[i];
+    // Exactly sum((i % 17 - 8) * (i % 13 + 8) for i in range(1024)) / 128.
+    return dot == -410.0f / 128.0f ? 0 : 5;
+}

@@ -258,3 +258,7 @@ add_test(NAME win64_bcrypt COMMAND "${Python3_EXECUTABLE}"
     "${runtime_tests}/bcrypt.py" "$<TARGET_FILE:transmute-win64>"
     "${guest_dir}/bcrypt.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_bcrypt PROPERTIES TIMEOUT 40)
+
+win64_fixture(computation SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/x64/computation.c"
+    FLAGS -mavx2 -mfma -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+win64_integration(fma_computation computation)

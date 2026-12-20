@@ -8,6 +8,7 @@ import tempfile
 
 
 EXPECTED = {
+    "computation": b"",
     "bitmaps": b"GUI bitmaps and image lists OK\n",
     "fonts": b"GUI font metrics and selection OK\n",
     "menus": b"GUI menus, commands and resources OK\n",
@@ -38,7 +39,12 @@ def run(runner, image, scratch):
             assert result.returncode == 0, (cmd, result)
             assert result.stdout == expected, (cmd, result)
             s = json.loads(result.stderr)
-            assert s["exit_code"] == 0 and s["services"] > 0, s
+            assert s["exit_code"] == 0, s
+            if image.stem == "computation":
+                assert s["services"] == 0 and s["cpu"]["gpr"][0] == 0, s
+                assert len(s["cpu"]["ymm_hi"]) == 512, s
+            else:
+                assert s["services"] > 0, s
             if image.stem in ("window", "edit"):
                 assert s["windows"] == (1 if image.stem == "window" else 3), s
                 assert s["callbacks"] >= 14 and s["messages"] >= 14, s

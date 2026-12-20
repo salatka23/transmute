@@ -407,6 +407,35 @@ T calculate(FP& fp, Byte op, T x, T y, unsigned predicate) {
     return fp.output(result);
 }
 
+// Intel SDM vol. 1 table 14-17 gives priority to the first NaN in
+// arithmetic order x*y+z. Negations never change propagated NaN signs.
+template<class T>
+Vector fused(Cpu& cpu, const Decoded& d, const Vector& second, const Vector& third) {
+    FP fp(cpu.mxcsr);
+    Vector out = vector_register(cpu,d.dst.reg);
+    const auto op = d.variant & 15;
+    const auto order = (d.variant >> 4) & 15;
+    const bool scalar = op >= 8 && (op & 1);
+    const auto count = scalar ? 1u : d.vector_bits / 8 / sizeof(T);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto first = out.get<T>(i);
+        const auto x = order == 9 ? first : second.get<T>(i);
+        const auto y = order == 10 ? first : third.get<T>(i);
+        const auto z = order == 9 ? second.get<T>(i) : order == 10 ? third.get<T>(i) : first;
+        if (signaling(x) || signaling(y) || signaling(z)) fp.signal(1);
+        if (std::isnan(x) || std::isnan(y) || std::isnan(z)) {
+            out.put<T>(quiet(std::isnan(x) ? x : std::isnan(y) ? y : z),i);
+            continue;
+        }
+        const bool subtract = op < 8 ? (op & 1) == (i & 1) : op & 2;
+        const auto value = std::fma(op >= 12 ? -fp.input(x) : fp.input(x),fp.input(y),
+                                    subtract ? -fp.input(z) : fp.input(z));
+        out.put<T>(std::isnan(value) ? -std::numeric_limits<T>::quiet_NaN() : fp.output(value),i);
+    }
+    fp.finish(cpu,d);
+    return out;
+}
+
 template<class T>
 Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
     FP fp(cpu.mxcsr);
@@ -603,6 +632,8 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
         return insert_extract(d,a,b);
     }
     if (d.simd_map == 2) {
+        if (op >= 0x96 && op <= 0xbf && (op & 15) >= 6)
+            return d.rex_w ? fused<double>(cpu,d,a,b) : fused<float>(cpu,d,a,b);
         if ((op >= 0x18 && op <= 0x1a) || (op >= 0x58 && op <= 0x5a) || op == 0x78 || op == 0x79) {
             const unsigned bytes = d.src.width / 8;
             for (unsigned i = 0; i < n; i += bytes) std::memcpy(&out.bytes[i],b.bytes.data(),bytes);

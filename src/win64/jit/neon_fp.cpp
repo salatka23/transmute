@@ -21,7 +21,9 @@ enum Format : U {
     from_integer = 1u << 18, to_integer = 1u << 19, integer64 = 1u << 20,
     compare = 1u << 21, change_precision = 1u << 22,
     minmax = 1u << 23, lane_compare = 1u << 24, signal_quiet_nan = 1u << 25,
-    round_integral = 1u << 26
+    round_integral = 1u << 26, fused = 1u << 27,
+    order_132 = 1u << 28, order_213 = 1u << 29,
+    packed_integer = 1u << 30
 };
 
 U descriptor(const Decoded& d) {
@@ -30,10 +32,19 @@ U descriptor(const Decoded& d) {
     const bool cmp = op == 0x2e || op == 0x2f;
     const unsigned lhs = d.vex && !cmp ? d.vvvv : d.dst.reg;
     U tag = d.dst.reg | (lhs << 4) | (d.src.reg << 8);
-    if (d.simd_map == 3) {
+    if (d.simd_map == 2) {
+        tag |= fused;
+        if (op < 0xa0) tag |= order_132;
+        else if (op < 0xb0) tag |= order_213;
+        if ((op & 15) >= 8 && (op & 1)) tag |= scalar;
+        if (d.rex_w) tag |= binary64;
+    } else if (d.simd_map == 3) {
         tag |= round_integral;
         if (op >= 10) tag |= scalar;
         if (op & 1) tag |= binary64;
+    } else if ((op == 0x5b && p) || (op == 0xe6 && p != 0xf3)) {
+        tag |= packed_integer;
+        if (op == 0xe6) tag |= binary64;
     } else {
         if ((p == 0xf2 || p == 0xf3) && op != 0xe6) tag |= scalar;
         if (p == 0xf2 || p == 0x66) tag |= binary64;
@@ -108,6 +119,54 @@ void select_lanes(Code& a, const Decoded& d, U tag) {
     }
     if ((predicate >= 3 && predicate <= 6) || (predicate >= 8 && predicate <= 10) || predicate == 15)
         a.emit(0x6e205842); // MVN
+}
+
+// v3 is the old destination, v0 is VEX.vvvv and v1 is ModRM.r/m.
+// Keep one destination register v2 for both scalar and vector results.
+void multiply_add(Code& a, const Decoded& d, U tag) {
+    const U x = tag & order_132 ? 3 : 0;
+    const U y = tag & order_213 ? 3 : 1;
+    const U z = tag & order_132 ? 0 : tag & order_213 ? 1 : 3;
+    const U format = tag & binary64 ? 1u << 22 : 0;
+    const U form = d.variant & 15;
+    const auto negate = [&](U v) { a.emit(0x6ea0f800 | format | (v << 5) | v); }; // FNEG
+    if (form >= 12) negate(x);
+    if (form < 8) { // ADDSUB and SUBADD alternate sign bits in the addend.
+        const U shift = (tag & binary64) || (form & 1) ? 63 : 31;
+        a.imm(9,Va{1} << shift);
+        a.emit(0x6f00e404); // MOVI v4.2D,#0
+        if (tag & binary64) a.emit(0x4e081d24 | ((form & 1) << 20)); // INS v4.d[lane],x9
+        else a.emit(0x4e080d24); // DUP v4.2D,x9
+        a.emit(0x6e241c00 | (z << 5) | z); // EOR vZ,vZ,v4
+    } else if (form & 2) negate(z);
+    if (tag & scalar) a.emit(0x1f000002 | format | (y << 16) | (z << 10) | (x << 5)); // FMADD
+    else {
+        a.emit(0x4ea01c02 | (z << 16) | (z << 5)); // MOV v2,vZ
+        a.emit(0x4e20cc02 | format | (y << 16) | (x << 5)); // FMLA
+    }
+}
+
+// FCVTZS saturates on ARM, whereas x86 supplies INT32_MIN. Track FPSR
+// independently for each lane so that an invalid rounded lane suppresses
+// its own inexact indication without losing precision from other lanes.
+void packed_convert(Code& a, const Decoded& d, U tag, U half) {
+    const bool wide = tag & binary64;
+    const U count = wide ? 2 : 4;
+    const U format = wide ? 1u << 22 : 0;
+    const bool truncate = d.variant == 0x66e6 || d.variant == 0xf35b;
+    for (U lane = 0; lane < count; ++lane) {
+        const U index = (2 * lane + 1) << (wide ? 3 : 2);
+        a.emit(0xd51b443f); // MSR FPSR,xzr
+        a.emit(0x5e000422 | (index << 16)); // DUP s2/d2,v1[lane]
+        if (!truncate) a.emit(0x1e274042 | format); // FRINTX s2,s2
+        a.emit(0x1e380049 | format); // FCVTZS w9,s2
+        a.emit(0xd53b4430); // MRS x16,FPSR
+        a.emit(0x7200021f); // TST w16,#1
+        a.emit(0x1a891189); // CSEL w9,w12,w9,ne
+        a.emit(0x1a9011b0); // CSEL w16,w13,w16,ne
+        a.emit(0x2a1001ef); // ORR w15,w15,w16
+        a.mem(0xb9000000,9,31,4 * (count * half + lane),4);
+    }
 }
 
 U fp_word(const Decoded& d, U tag) {
@@ -195,6 +254,22 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
         const auto src = [&](unsigned reg) { return (i < 16 ? cpu->xmm[reg] : cpu->ymm_hi[reg]) + (i & 15); };
         const T x = tag & square_root ? 0 : bits<T>(src(first));
         const T y = bits<T>(tag & memory_operand ? f->vector_scratch + i : src(second));
+        if (tag & fused) {
+            const T dest = bits<T>(src(tag & 15));
+            if (nan(x) || nan(y) || nan(dest)) {
+                if ((nan(x) && !(x & quiet)) || (nan(y) && !(y & quiet)) ||
+                    (nan(dest) && !(dest & quiet))) raised |= 1;
+                // FMA propagation follows multiplicand, multiplier, addend.
+                const T left = tag & order_132 ? dest : x;
+                const T right = tag & order_213 ? dest : y;
+                const T addend = tag & order_132 ? x : tag & order_213 ? y : dest;
+                const T value = (nan(left) ? left : nan(right) ? right : addend) | quiet;
+                std::memcpy(result + i,&value,sizeof(T));
+                continue;
+            }
+            if (!(cpu->mxcsr & 64) && subnormal(dest)) raised |= 2;
+            if (nan(bits<T>(result+i))) raised |= 1; // 0*infinity or opposite infinities
+        }
         if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) raised |= 2;
         if (tag & compare) continue; // The generated result contains NZCV.
         if (tag & (minmax | lane_compare)) {
@@ -218,13 +293,15 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
 } // namespace
 
 bool neon_fp(const Decoded& d) {
+    if (d.simd_map == 2) return d.vex && d.variant >= 0x6696 && d.variant <= 0x66bf &&
+        (d.variant & 15) >= 6;
     if (d.simd_map == 3) return d.variant >= 0x6608 && d.variant <= 0x660b &&
         (d.variant < 0x660a || d.vector_bits == 128);
     if (d.simd_map != 1) return false;
     switch (d.variant & 255) {
     case 0x2a: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
         return d.vector_bits == 128;
-    case 0x5b: case 0xe6: return d.variant == 0x005b || d.variant == 0xf3e6;
+    case 0x5b: case 0xe6: return true;
     case 0x51: case 0x58: case 0x59: case 0x5a: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0xc2:
         return d.vector_bits == 128 || (d.variant >> 8) < 0xf2;
     default: return false;
@@ -234,7 +311,7 @@ bool neon_fp(const Decoded& d) {
 void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     const auto tag = descriptor(d);
     const bool select = tag & (minmax | lane_compare);
-    const auto word = select ? 0 : fp_word(d,tag);
+    const auto word = select || (tag & (fused | packed_integer)) ? 0 : fp_word(d,tag);
     const auto first = (tag >> 4) & 15;
     a.offset(31,31,-32); // A 16-byte aligned temporary, independent of the guest stack.
     a.emit(0xd53b440a); // MRS x10,FPCR
@@ -253,6 +330,11 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     a.emit(0xd51b440c); // MSR FPCR,x12
     a.emit(0xd51b443f); // MSR FPSR,xzr
     a.extract(14,13,1,6);
+    if (tag & packed_integer) {
+        a.imm(12,0x80000000u);
+        a.imm(13,1);
+        a.imm(15,0);
+    }
     for (U half = 0; half < d.vector_bits / 128u; ++half) {
         const bool memory = tag & memory_operand;
         const U source = memory ? frame : cpu;
@@ -264,8 +346,9 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
             a.mem(0x3d800000,2,31,0,16);
             continue;
         }
-        const bool binary = !(tag & (square_root | to_integer | from_integer | change_precision | round_integral));
+        const bool binary = !(tag & (square_root | to_integer | from_integer | change_precision | round_integral | packed_integer));
         if (binary) a.mem(0x3dc00000,0,cpu,vector_at(first,half),16);
+        if (tag & fused) a.mem(0x3dc00000,3,cpu,vector_at(d.dst.reg,half),16);
         const bool widen = d.variant == 0x005a || d.variant == 0xf3e6;
         const unsigned offset = memory ? offsetof(Frame,vector_scratch) + half*(widen ? 8 : 16) :
             widen ? vector_at(d.src.reg,0) + 8*half : vector_at(d.src.reg,half);
@@ -278,20 +361,27 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
             const auto skip = a.mark();
             a.emit(0xb400000e); // CBZ x14,skip
             if (binary) denormals_are_zero(a,tag & binary64,0);
+            if (tag & fused) denormals_are_zero(a,tag & binary64,3);
             denormals_are_zero(a,tag & binary64,1);
             a.fix19(skip,a.mark());
+        }
+        if (tag & packed_integer) {
+            packed_convert(a,d,tag,half);
+            continue;
         }
         // FCVTZS truncates regardless of FPCR. CVT (without the second
         // T) must first round under MXCSR and record precision via FRINTX.
         if ((d.variant & 255) == 0x2d) a.emit(tag & binary64 ? 0x1e674021 : 0x1e274021);
-        if (select) select_lanes(a,d,tag);
+        if (tag & fused) multiply_add(a,d,tag);
+        else if (select) select_lanes(a,d,tag);
         else a.emit(word);
         if (tag & compare) a.emit(0xd53b4209); // MRS x9,NZCV
         if (tag & (to_integer | compare)) a.store(9,31,0);
         else if (d.variant == 0x665a) a.mem(0xfd000000,0,31,8 * half,8);
-        else a.mem(0x3d800000,select || (tag & scalar) ? 2 : 0,31,16 * half,16);
+        else a.mem(0x3d800000,select || (tag & (scalar | fused)) ? 2 : 0,31,16 * half,16);
     }
-    a.emit(0xd53b4423); // MRS x3,FPSR
+    if (tag & packed_integer) a.mov(3,15);
+    else a.emit(0xd53b4423); // MRS x3,FPSR
     a.emit(0xd51b440a); // MSR FPCR,x10
     a.emit(0xd51b442b); // MSR FPSR,x11
     a.mov(0,frame);
@@ -307,8 +397,13 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
     // ARM IOC,DZC,OFC,UFC,IXC map to x86 IE,ZE,OE,UE,PE. x86 DE has
     // no direct equivalent when the hardware FPCR.FZ control is clear.
     unsigned raised = (fpsr & 1) | ((fpsr & 0x1e) << 1);
-    if (tag & (minmax | lane_compare)) raised &= ~1u;
-    if (tag & change_precision) {
+    if (tag & (minmax | lane_compare | fused)) raised &= ~1u;
+    if (tag & packed_integer) {
+        if (tag & binary64) {
+            const unsigned bytes = tag & ymm ? 16 : 8;
+            std::memset(result + bytes,0,32 - bytes);
+        }
+    } else if (tag & change_precision) {
         raised |= tag & binary64 ? conversion_status<Va,U>(f,cpu,tag,result) :
                                    conversion_status<U,Va>(f,cpu,tag,result);
     } else if (!(tag & (from_integer | to_integer | round_integral))) {
@@ -343,7 +438,8 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
     }
     if (tag & scalar) {
         const unsigned n = bool(tag & binary64) != bool(tag & change_precision) ? 8 : 4;
-        std::memcpy(result + n,cpu->xmm[(tag >> 4) & 15] + n,16 - n);
+        const auto merge = tag & fused ? dest : (tag >> 4) & 15;
+        std::memcpy(result + n,cpu->xmm[merge] + n,16 - n);
     }
     std::memcpy(cpu->xmm[dest],result,16);
     if (tag & ymm) std::memcpy(cpu->ymm_hi[dest],result + 16,16);

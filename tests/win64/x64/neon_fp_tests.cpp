@@ -274,6 +274,99 @@ void selection(Pair& p) {
     check(get<double>(cpu,0) == 1 && cpu.mxcsr == 0x5f80, "ROUNDSD suppresses precision and denormal");
 }
 
+void fused(Pair& p) {
+    // Independent exact results from the FX neon and fp_math inputs.
+    // 0x1.5555555555555p-2 * 3 and 0x1.999999999999ap-4 * 10
+    // are 1-2^-54 and 1+2^-54 before the single rounding.
+    Cpu cpu;
+    const Bytes fma{0xc4,0xe2,0xf1,0xa9,0xc2}; // vfmadd213sd xmm0,xmm1,xmm2
+    p.install(fma);
+    put(cpu,0,3.0); put(cpu,1,1.0/3.0); put(cpu,2,-1.0);
+    cpu.xmm[0][15] = 0xba;
+    cpu.xmm[1][15] = 0xab;
+    cpu.ymm_hi[0][15] = 1;
+    p.compare(cpu,fma);
+    check(get<double>(cpu,0) == -0x1p-54 && cpu.mxcsr == 0x1f80 &&
+          cpu.xmm[0][15] == 0xba && !cpu.ymm_hi[0][15], "213 fused cancellation or scalar merge");
+    put(cpu,0,10.0); put(cpu,1,0.1);
+    p.compare(cpu,fma);
+    check(get<double>(cpu,0) == 0x1p-54 && cpu.mxcsr == 0x1f80, "fused tenth cancellation");
+    // Intel SDM vol. 1 table 14-17 selects x before y before z, even
+    // when an operand later in the multiplication order is signaling.
+    put(cpu,0,Va{0x7ff0000000000333}); put(cpu,1,Va{0xfff8000000000444});
+    put(cpu,2,Va{0x7ff8000000000555});
+    p.compare(cpu,fma);
+    check(get<Va>(cpu,0) == 0xfff8000000000444 && cpu.mxcsr == 0x1f81, "213 NaN priority");
+    put(cpu,0,Va{0x7ff0000000000000}); put(cpu,1,0.0);
+    cpu.mxcsr = 0x1f80;
+    p.compare(cpu,fma);
+    check(get<Va>(cpu,0) == 0x7ff8000000000555 && cpu.mxcsr == 0x1f80, "quiet NaN addend");
+    put(cpu,0,Va{0x7ff0000000000000}); put(cpu,2,1.0);
+    p.compare(cpu,fma);
+    check(get<Va>(cpu,0) == 0xfff8000000000000 && cpu.mxcsr == 0x1f81, "infinity times zero");
+    // Constants 2,3,5 distinguish all six signed combinations and all
+    // three register orderings without using floating-point arithmetic.
+    constexpr int expected[][6]{{13,7,-7,-13,7,13},{11,1,-1,-11,1,11},{17,13,-13,-17,13,17}};
+    constexpr unsigned ops[]{8,10,12,14,6,7};
+    for (unsigned order = 0; order < 3; ++order) for (unsigned i = 0; i < 6; ++i) {
+        const auto opcode = static_cast<std::uint8_t>(0x90 + 16 * order + ops[i]);
+        const Bytes packed{0xc4,0xe2,0x75,opcode,0xc2};
+        p.install(packed);
+        for (auto regs : {cpu.xmm,cpu.ymm_hi}) {
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                for (unsigned j = 0; j < 3; ++j) {
+                    const float values[]{2,3,5};
+                    std::memcpy(regs[j] + lane * 4,&values[j],4);
+                }
+            }
+        }
+        cpu.mxcsr = 0x1f80;
+        p.compare(cpu,packed);
+        for (auto regs : {cpu.xmm,cpu.ymm_hi}) for (unsigned lane = 0; lane < 4; ++lane) {
+            float value;
+            std::memcpy(&value,regs[0] + lane * 4,4);
+            const auto index = i >= 4 ? i ^ (lane & 1) : i;
+            check(value == expected[order][index] && cpu.mxcsr == 0x1f80, "packed fused sign/order");
+        }
+    }
+}
+
+void packed_conversion(Pair& p) {
+    Cpu cpu;
+    const Bytes trunc{0xf3,0x0f,0x5b,0xc1};
+    p.install(trunc);
+    const float values[]{3e9f,-3e9f,-7.9f,std::bit_cast<float>(0x7fc00123u)};
+    std::memcpy(cpu.xmm[1],values,16);
+    std::memset(cpu.ymm_hi[0],0xaa,16);
+    p.compare(cpu,trunc);
+    const unsigned expected[]{0x80000000u,0x80000000u,0xfffffff9u,0x80000000u};
+    check(!std::memcmp(cpu.xmm[0],expected,16) && cpu.mxcsr == 0x1fa1 && cpu.ymm_hi[0][15] == 0xaa,
+          "packed truncation, independent sticky exceptions or legacy upper lanes");
+    const Bytes rounded{0xc5,0xff,0xe6,0xc1}; // vcvtpd2dq xmm0,ymm1
+    p.install(rounded);
+    const double ties[]{2.5,3.5,-2.5,0.49999999999999994};
+    std::memcpy(cpu.xmm[1],ties,16);
+    std::memcpy(cpu.ymm_hi[1],ties+2,16);
+    cpu.mxcsr = 0x1f80;
+    p.compare(cpu,rounded);
+    const int nearest[]{2,4,-2,0};
+    check(!std::memcmp(cpu.xmm[0],nearest,16) && cpu.mxcsr == 0x1fa0 && !cpu.ymm_hi[0][15],
+          "packed nearest-even narrowing or zero upper lanes");
+    const Bytes narrow{0xf2,0x0f,0xe6,0xc1};
+    p.install(narrow);
+    const double edge[]{2147483647.75,-2147483648.25};
+    std::memcpy(cpu.xmm[1],edge,16);
+    cpu.mxcsr = 0x5f80;
+    p.compare(cpu,narrow);
+    check(get<Va>(cpu,0) == 0x8000000080000000 && !cpu.xmm[0][15] && cpu.mxcsr == 0x5fa1,
+          "packed integer indefinite with another inexact lane");
+    put(cpu,1,2147483647.75);
+    std::memset(cpu.xmm[1]+8,0,8);
+    cpu.mxcsr = 0x5f80;
+    p.compare(cpu,narrow);
+    check(cpu.mxcsr == 0x5f81, "out-of-range rounding must suppress precision for its lane");
+}
+
 void fault(Pair& p) {
     // Preceding arithmetic must retire, faulting DIVSD must not commit, and
     // a later XOR must not erase the old flags during dead-flag elimination.
@@ -307,6 +400,31 @@ void fault(Pair& p) {
     check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
           cpu.gpr[Rax] == 0x1122334455667788 && cpu.mxcsr == 0x1f01 &&
           p.jit.counters().jit_instructions == retired + 1, "imprecise unmasked SIMD conversion");
+
+    for (const Bytes& operation : {Bytes{0xc4,0xe2,0xf5,0xa8,0xc2},Bytes{0xc5,0xff,0xe6,0xc1}}) {
+        Bytes block{0x83,0xc3,1};
+        block.insert(block.end(),operation.begin(),operation.end());
+        block.insert(block.end(),{0x31,0xc0});
+        p.install(block);
+        for (auto engine : {&p.interp,&p.jit}) {
+            cpu = {};
+            cpu.rip = code;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.mxcsr = 0x1f00;
+            const Va snan = 0x7ff0000000000001;
+            std::memcpy(cpu.ymm_hi[1],&snan,8);
+            put(cpu,0,1.0);
+            cpu.ymm_hi[0][15] = 0x5f;
+            caught = false;
+            try {
+                if (engine == &p.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const CpuFault& e) { caught = e.code == 0xc0000090 && e.address == code + 3; }
+            check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+                  get<double>(cpu,0) == 1 && cpu.ymm_hi[0][15] == 0x5f && cpu.mxcsr == 0x1f01,
+                  "packed high-lane invalid must suppress all destination writes");
+        }
+    }
 
     // Overflow in the second YMM half must prevent even the low result
     // from becoming visible. The preceding ADD remains committed.
@@ -371,6 +489,23 @@ void randomized(Pair& p) {
              Bytes{0xc5,0xfd,0x5a,0x11},Bytes{0xc5,0xfe,0xe6,0x11},Bytes{0xc5,0xfc,0x5b,0x11}}) {
         forms.push_back(bytes);
     }
+    for (std::uint8_t base : {0x90,0xa0,0xb0}) for (std::uint8_t form = 6; form < 16; ++form) {
+        const auto op = static_cast<std::uint8_t>(base + form);
+        for (std::uint8_t width : {0x71,0xf1}) {
+            forms.push_back({0xc4,0xe2,width,op,0xc2});
+            forms.push_back({0xc4,0xe2,width,op,0x01});
+            if (form >= 8 && (form & 1)) continue;
+            const auto ymm = static_cast<std::uint8_t>(width | 4);
+            forms.push_back({0xc4,0xe2,ymm,op,0xc2});
+            forms.push_back({0xc4,0xe2,ymm,op,0x01});
+        }
+    }
+    for (const Bytes& bytes : {Bytes{0x66,0x0f,0x5b,0xc1},Bytes{0xf3,0x0f,0x5b,0xc1},
+            Bytes{0xf2,0x0f,0xe6,0xc1},Bytes{0x66,0x0f,0xe6,0xc1},
+            Bytes{0xc5,0xfd,0x5b,0xc1},Bytes{0xc5,0xfe,0x5b,0xc1},
+            Bytes{0xc5,0xff,0xe6,0xc1},Bytes{0xc5,0xfd,0xe6,0xc1},
+            Bytes{0xc5,0xfd,0x5b,0x01},Bytes{0xc5,0xfe,0x5b,0x01},
+            Bytes{0xc5,0xff,0xe6,0x01},Bytes{0xc5,0xfd,0xe6,0x01}}) forms.push_back(bytes);
     for (std::uint8_t index = 0; index < 32; ++index) {
         forms.push_back({0xc5,0xf4,0xc2,0xc2,index});
         forms.push_back({0xc5,0xf5,0xc2,0xc2,index});
@@ -416,6 +551,8 @@ int main() try {
     conversions(pair);
     precision(pair);
     selection(pair);
+    fused(pair);
+    packed_conversion(pair);
     randomized(pair);
     fault(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON FP JIT");
