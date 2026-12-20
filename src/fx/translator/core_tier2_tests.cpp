@@ -832,7 +832,7 @@ FX_TEST(core_fast_tier0_acyclic_and_loop) {
         const std::vector<std::uint32_t> prog{
             add_imm(true, false, false, 0, 0, 7),
             add_imm(true, false, false, 19, 19, 3),
-            add_reg(true, false, false, 0, 0, 19),
+            add_shift(true, false, false, 0, 19, 0, 0, 0),
             nop(),
         };
         auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
@@ -853,13 +853,13 @@ FX_TEST(core_fast_tier0_acyclic_and_loop) {
     // 2. Cyclic region modifying convention pins (x19, x20) tiers up cleanly.
     {
         const std::vector<std::uint32_t> prog{
-            movz(true, 1, 200, 0),
+            movw(true, 2, 0, 200, 1),
             add_imm(true, false, false, 19, 19, 5),      // loop header
             add_imm(true, false, false, 20, 20, 1),
-            add_reg(true, false, false, 0, 0, 19),
-            add_reg(true, false, false, 0, 0, 20),
-            sub_imm(true, true, false, 1, 1, 1),
-            b_cond(Cond::ne, -5),
+            add_shift(true, false, false, 0, 19, 0, 0, 0),
+            add_shift(true, false, false, 0, 20, 0, 0, 0),
+            add_imm(true, true, true, 1, 1, 1),
+            bcond(1, -5),
             nop(),
         };
         r.machine.options = {};
