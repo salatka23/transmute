@@ -1014,6 +1014,143 @@ void masked_memory(Pair& pair) {
     }
 }
 
+void alignment_matrix(Pair& pair) {
+    // Intel SDM Vol. 1 Tables 14-21 through 14-23, with alignment
+    // checking disabled. VEX arithmetic permits arbitrary byte alignment.
+    constexpr auto end = data + page_size;
+    using Block = std::array<std::uint8_t,32>;
+    Block initial, source;
+    for (unsigned i = 0; i < 32; ++i) {
+        initial[i] = 0xb0+i;
+        source[i] = 0x30+i;
+    }
+    for (auto mem : {&pair.reference,&pair.translated}) mem->map(end,page_size,Read | Write);
+    for (unsigned encoding : {0,1,2}) {
+        const bool vex = encoding != 0;
+        const unsigned width = encoding == 2 ? 32 : 16;
+        auto transfer = [&](unsigned prefix, unsigned opcode, bool aligned, bool store, bool logical = false) {
+            Bytes op;
+            const bool extra_map = opcode == 0x2a; // MOVNTDQA
+            if (vex) {
+                op.push_back(extra_map ? 0xc4 : 0xc5);
+                if (extra_map) op.push_back(0xe2);
+                const auto pp = prefix == 0x66 ? 1 : prefix == 0xf3 ? 2 : prefix == 0xf2 ? 3 : 0;
+                op.push_back(0xf8 | pp | (width == 32 ? 4 : 0));
+                if (extra_map) op.back() &= 0x7f; // W=0
+            } else {
+                if (prefix) op.push_back(prefix);
+                op.push_back(0x0f);
+                if (extra_map) op.push_back(0x38);
+            }
+            op.insert(op.end(),{std::uint8_t(opcode),0x01});
+            Bytes block{0x83,0xc3,1};
+            block.insert(block.end(),op.begin(),op.end());
+            block.insert(block.end(),{0x31,0xc0});
+            pair.install(block);
+
+            for (auto engine : {&pair.interp,&pair.jit}) for (unsigned overlap = 1; overlap < width; ++overlap) {
+                auto& memory = engine == &pair.interp ? pair.reference : pair.translated;
+                const auto at = end-overlap;
+                memory.write(at,initial);
+                memory.protect(end,page_size,Read | Write | Guard);
+                const auto prior = memory.generation(at);
+                Cpu cpu;
+                cpu.rip = code;
+                const auto ac = overlap & 1 ? 0x40000u : 0u;
+                cpu.rflags |= ac;
+                cpu.gpr[Rbx] = 0x7fffffff;
+                cpu.gpr[Rcx] = at;
+                std::memcpy(cpu.xmm[0],source.data(),16);
+                std::memcpy(cpu.ymm_hi[0],source.data()+16,16);
+                bool caught = false;
+                try {
+                    if (engine == &pair.interp) engine->step(cpu,1);
+                    engine->step(cpu,3);
+                } catch (const CpuFault& e) {
+                    caught = aligned && e.address == code+3 && e.code == 0xc0000005;
+                } catch (const MemoryFault& e) {
+                    caught = !aligned && e.address == end && e.guard && e.access == (store ? Write : Read);
+                }
+                check(caught && cpu.rip == code+3 && cpu.rflags == (0x896 | ac) && cpu.gpr[Rbx] == 0x80000000 &&
+                      bool(memory.rights(end) & Guard) == aligned && memory.generation(at) == prior &&
+                      !std::memcmp(cpu.xmm[0],source.data(),16) && !std::memcmp(cpu.ymm_hi[0],source.data()+16,16),
+                      "SIMD alignment precedence, guard or faulting destination");
+                if (aligned) memory.protect(end,page_size,Read | Write);
+                check(memory.read<Block>(at) == initial,"SIMD transfer partially stored on fault");
+                // Correct the address after #GP. Otherwise retry the same
+                // unaligned transfer after the one-shot guard was consumed.
+                const auto retry = aligned ? end-width : at;
+                if (aligned) {
+                    cpu.gpr[Rcx] = retry;
+                    memory.write(retry,initial);
+                }
+                engine->step(cpu,1);
+                Block reg = source, target = initial;
+                for (unsigned i = 0; i < width; ++i) {
+                    if (store) target[i] = source[i];
+                    else reg[i] = logical ? source[i]^initial[i] : initial[i];
+                }
+                if (!store && vex && width == 16) std::fill(reg.begin()+16,reg.end(),0);
+                check(cpu.rip == code+3+op.size() && cpu.rflags == (0x896 | ac) && target == memory.read<Block>(retry) &&
+                      !std::memcmp(cpu.xmm[0],reg.data(),16) && !std::memcmp(cpu.ymm_hi[0],reg.data()+16,16),
+                      "unaligned retry, destination width or upper-half preservation");
+            }
+        };
+        for (unsigned prefix : {0,0x66}) {
+            transfer(prefix,0x28,true,false); // (V)MOVAPS/PD
+            transfer(prefix,0x29,true,true);
+            transfer(prefix,0x2b,true,true);  // (V)MOVNTPS/PD
+            transfer(prefix,0x10,false,false); // (V)MOVUPS/PD
+            transfer(prefix,0x11,false,true);
+        }
+        transfer(0x66,0x6f,true,false); // (V)MOVDQA
+        transfer(0x66,0x7f,true,true);
+        transfer(0x66,0xe7,true,true);  // (V)MOVNTDQ
+        transfer(0x66,0x2a,true,false); // (V)MOVNTDQA
+        transfer(0xf3,0x6f,false,false); // (V)MOVDQU
+        transfer(0xf3,0x7f,false,true);
+        transfer(0xf2,0xf0,false,false); // (V)LDDQU
+        transfer(0x66,0xef,!vex,false,true); // PXOR versus VPXOR
+    }
+    // The guest models CR0.AM=0. Setting RFLAGS.AC alone must not
+    // prevent unaligned 2/4/8-byte loads and stores, including across pages.
+    struct Narrow { bool vex; unsigned width; Bytes load, store; };
+    const Narrow narrow[]{
+        {false,2,{0x66,0x0f,0xc4,0x01,3},{0x66,0x0f,0x3a,0x15,0x01,3}}, // PINSRW, PEXTRW
+        {true, 2,{0xc5,0xf9,0xc4,0x01,3},{0xc4,0xe3,0x79,0x15,0x01,3}},
+        {false,4,{0x66,0x0f,0x6e,0x01},{0x66,0x0f,0x7e,0x01}}, // MOVD
+        {true, 4,{0xc5,0xf9,0x6e,0x01},{0xc5,0xf9,0x7e,0x01}},
+        {false,8,{0xf3,0x0f,0x7e,0x01},{0x66,0x0f,0xd6,0x01}}, // MOVQ
+        {true, 8,{0xc5,0xfa,0x7e,0x01},{0xc5,0xf9,0xd6,0x01}},
+    };
+    for (const auto& [vex,width,load,store] : narrow) {
+        for (unsigned overlap = 1; overlap < width; ++overlap) {
+            Cpu cpu;
+            cpu.rflags = 0x408d7;
+            cpu.gpr[Rcx] = end-overlap;
+            std::memcpy(cpu.xmm[0],source.data(),16);
+            std::memcpy(cpu.ymm_hi[0],source.data()+16,16);
+            for (auto mem : {&pair.reference,&pair.translated}) mem->write(end-overlap,initial);
+            pair.install(load);
+            pair.compare(cpu,load);
+            auto expected = source;
+            if (width > 2) std::fill_n(expected.begin(),16,0);
+            std::copy_n(initial.begin(),width,expected.begin()+(width == 2 ? 6 : 0));
+            if (vex) std::fill(expected.begin()+16,expected.end(),0);
+            check(cpu.rflags == 0x408d7 && !std::memcmp(cpu.xmm[0],expected.data(),16) &&
+                  !std::memcmp(cpu.ymm_hi[0],expected.data()+16,16),"unaligned narrow load with AC set");
+            for (auto mem : {&pair.reference,&pair.translated}) mem->write(end-overlap,source);
+            pair.install(store);
+            pair.compare(cpu,store);
+            auto answer = source;
+            std::copy_n(initial.begin(),width,answer.begin());
+            check(cpu.rflags == 0x408d7 && pair.reference.read<Block>(end-overlap) == answer &&
+                  pair.translated.read<Block>(end-overlap) == answer,"unaligned narrow store with AC set");
+        }
+    }
+    for (auto mem : {&pair.reference,&pair.translated}) mem->unmap(end,page_size);
+}
+
 void memory(Pair& pair) {
     Cpu cpu;
     cpu.gpr[Rcx] = data + 7;
@@ -1072,6 +1209,7 @@ int main() try {
     variable_shifts(pair);
     vex_validation(pair);
     masked_memory(pair);
+    alignment_matrix(pair);
     differential(pair);
     memory(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON JIT");
