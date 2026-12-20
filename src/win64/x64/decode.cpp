@@ -495,6 +495,13 @@ private:
                 reg_gpr = register_only = true;
                 reg_bits = 32;
                 break;
+            case 0x52: case 0x53: // RSQRTPS/SS and RCPPS/SS
+                if (prefix && !single) fail();
+                if (single) {
+                    reg_bits = rm_bits = 32;
+                    d_.vector_bits = 128;
+                }
+                break;
             case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0xc2:
                 if (scalar) reg_bits = rm_bits = fpbits;
                 immediate = b == 0xc2;
@@ -643,6 +650,8 @@ private:
         } else fail();
 
         auto m = modrm(rm_bits, reg_bits);
+        if (map == 1 && (b == 0x52 || b == 0x53) && d_.vex && !prefix && d_.vvvv)
+            return set(Op::Ud2);
         if (map == 2 && (b == 0x0e || b == 0x0f || b == 0x17 || b == 0x2a || b == 0x41)) {
             if ((b == 0x41 && vl != 128) || (d_.vex && d_.vvvv) ||
                 (b == 0x2a && m.rm.kind != Kind::Mem)) return set(Op::Ud2);

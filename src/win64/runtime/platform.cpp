@@ -1,5 +1,6 @@
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/locale.hpp"
+#include "win64/x64/features.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/metrics.hpp"
@@ -232,9 +233,25 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
         return 1;
     }
     if (name == "IsProcessorFeaturePresent") {
-        // RDTSC and NX. No XSAVE, AVX, or unimplemented SIMD extensions.
-        const auto feature = static_cast<unsigned>(c.arg(0));
-        return feature == 8 || feature == 12;
+        // Match the exact guest CPUID profile, independent of Darwin's ISA.
+        static_assert(feature_leaves[1].selector == 1);
+        constexpr auto ecx = feature_leaves[1].values[2], edx = feature_leaves[1].values[3];
+        switch (static_cast<unsigned>(c.arg(0))) {
+        case 2: return (edx >> 8) & 1;   // CMPXCHG8B
+        case 3: return (edx >> 23) & 1;  // MMX
+        case 6: return (edx >> 25) & 1;  // SSE
+        case 8: return (edx >> 4) & 1;   // RDTSC
+        case 10: return (edx >> 26) & 1; // SSE2
+        case 11: return (edx >> 25) & 1; // MXCSR DAZ is implemented
+        case 12: return 1;               // emulated NX protections
+        case 13: return ecx & 1;         // SSE3
+        case 14: return (ecx >> 13) & 1; // CMPXCHG16B
+        case 17: return (ecx >> 27) & 1; // OSXSAVE
+        case 36: return (ecx >> 9) & 1;  // SSSE3
+        case 37: return (ecx >> 19) & 1; // SSE4.1
+        case 38: return (ecx >> 20) & 1; // SSE4.2
+        default: return 0;
+        }
     }
     // No Authenticode trust provider is registered. Never report success
     // for an unchecked file or display a host trust dialog.

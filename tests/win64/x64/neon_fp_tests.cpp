@@ -5,6 +5,7 @@
 #include <bit>
 #include <cfenv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -402,6 +403,67 @@ void horizontal(Pair& p) {
           cpu.ymm_hi[0][15] == 0x9a,"HADDPD NaN result and legacy lane preservation");
 }
 
+void estimates(Pair& p) {
+    // Intel SDM Vol. 2, RCPPS/RSQRTPS. The estimate is implementation
+    // dependent, with a relative error bound of 1.5 * 2^-12. MXCSR is
+    // ignored, including unmasked invalid and divide-by-zero exceptions.
+    const unsigned source[]{0,0x80000000,1,0x80000001,0x7f800000,0xff800000,0x7f800023,0xffc00042};
+    const unsigned reciprocal[]{0x7f800000,0xff800000,0x7f800000,0xff800000,
+                                0,0x80000000,0x7fc00023,0xffc00042};
+    const unsigned square_root[]{0x7f800000,0xff800000,0x7f800000,0xff800000,
+                                 0,0xffc00000,0x7fc00023,0xffc00042};
+    std::mt19937_64 random(0x5ee25eed);
+    for (std::uint8_t op : {0x52,0x53}) {
+        const bool root = op == 0x52;
+        const Bytes packed{0xc5,0xfc,op,0xc1};
+        p.install(packed);
+        const auto expected = root ? square_root : reciprocal;
+        for (auto mxcsr : {0,0x1f80,0x3fc0,0x9fc0,0xffff}) {
+            Cpu cpu;
+            cpu.mxcsr = mxcsr;
+            std::memcpy(cpu.xmm[1],source,16);
+            std::memcpy(cpu.ymm_hi[1],source+4,16);
+            p.compare(cpu,packed);
+            check(!std::memcmp(cpu.xmm[0],expected,16) && !std::memcmp(cpu.ymm_hi[0],expected+4,16) &&
+                  cpu.mxcsr == unsigned(mxcsr), "reciprocal special cases or MXCSR propagation");
+        }
+        // Compare normal values across all binary32 exponents to an
+        // independent higher-precision result. Tiny reciprocals flush.
+        for (unsigned exponent = 1; exponent < 255; ++exponent) {
+            Cpu cpu;
+            cpu.mxcsr = (exponent & 3) << 13;
+            for (unsigned i = 0; i < 8; ++i) {
+                unsigned raw = (exponent << 23) | (i ? random() & 0x7fffff : 0);
+                if (!root && (i & 1)) raw |= 0x80000000;
+                std::memcpy((i < 4 ? cpu.xmm[1] : cpu.ymm_hi[1])+4*(i & 3),&raw,4);
+            }
+            p.compare(cpu,packed);
+            for (unsigned i = 0; i < 8; ++i) {
+                float input, output;
+                std::memcpy(&input,(i < 4 ? cpu.xmm[1] : cpu.ymm_hi[1])+4*(i & 3),4);
+                std::memcpy(&output,(i < 4 ? cpu.xmm[0] : cpu.ymm_hi[0])+4*(i & 3),4);
+                const auto reference = 1.0 / (root ? std::sqrt(double(input)) : double(input));
+                if (std::abs(reference) < 0x1p-126)
+                    check(output == 0 && std::signbit(output) == std::signbit(input), "tiny RCP flush");
+                else check(std::abs(output / reference - 1.0) <= 1.5 * 0x1p-12, "estimate relative error bound");
+            }
+        }
+        for (auto form : {Bytes{0xf3,0x0f,op,0x01},Bytes{0xc5,0xea,op,0x01}}) {
+            p.install(form);
+            Cpu cpu;
+            cpu.gpr[Rcx] = data + page_size - 4;
+            std::memset(cpu.xmm[0],0x57,16);
+            std::memset(cpu.xmm[2],0x63,16);
+            std::memset(cpu.ymm_hi[0],0xaf,16);
+            p.memory.write<float>(cpu.gpr[Rcx],4.0f);
+            p.compare(cpu,form);
+            const bool vex = form.front() == 0xc5;
+            check(get<float>(cpu,0) == (root ? 0.5f : 0.25f) && cpu.xmm[0][15] == (vex ? 0x63 : 0x57) &&
+                  cpu.ymm_hi[0][15] == (vex ? 0 : 0xaf), "scalar reciprocal m32, merge and upper lanes");
+        }
+    }
+}
+
 void dot_products(Pair& p) {
     // Powers of two make the masked dot product equal to the numeric
     // value of the high nibble. Masking a result never suppresses a multiply.
@@ -651,6 +713,14 @@ void randomized(Pair& p) {
             Bytes{0xc5,0xff,0xe6,0xc1},Bytes{0xc5,0xfd,0xe6,0xc1},
             Bytes{0xc5,0xfd,0x5b,0x01},Bytes{0xc5,0xfe,0x5b,0x01},
             Bytes{0xc5,0xff,0xe6,0x01},Bytes{0xc5,0xfd,0xe6,0x01}}) forms.push_back(bytes);
+    for (std::uint8_t op : {0x52,0x53}) {
+        forms.push_back({0x0f,op,0xc1});
+        forms.push_back({0xf3,0x0f,op,0xc1});
+        forms.push_back({0xc5,0xfc,op,0xc1});
+        forms.push_back({0xc5,0xea,op,0xc2});
+        forms.push_back({0xc5,0xfc,op,0x01});
+        forms.push_back({0xc5,0xea,op,0x01});
+    }
     for (std::uint8_t mask : {0,0x11,0x21,0x32,0x54,0x83,0xc1,0xf0,0xf1,0xff}) {
         forms.push_back({0x66,0x0f,0x3a,0x40,0xc1,mask});
         forms.push_back({0x66,0x0f,0x3a,0x41,0xc1,mask});
@@ -707,6 +777,7 @@ int main() try {
     fused(pair);
     packed_conversion(pair);
     horizontal(pair);
+    estimates(pair);
     dot_products(pair);
     dot_faults(pair);
     randomized(pair);

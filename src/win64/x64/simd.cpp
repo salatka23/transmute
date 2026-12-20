@@ -723,6 +723,30 @@ Vector permute(const Decoded& d, const Vector& a, const Vector& b) {
     return out;
 }
 
+Vector reciprocal(const Decoded& d, Vector result, const Vector& source) {
+    // The ISA permits a bounded approximation. A binary32 division with
+    // fixed nearest-even rounding comfortably meets that bound. RCP/RSQRT
+    // never report exceptions and always treat subnormals as signed zero.
+    FP environment(0x9fc0);
+    const bool root = (d.variant & 255) == 0x52;
+    const unsigned lanes = d.variant >> 8 ? 1 : d.vector_bits/32;
+    for (unsigned i = 0; i < lanes; ++i) {
+        const auto raw = source.get<unsigned>(i);
+        const auto magnitude = raw & 0x7fffffffu, sign = raw & 0x80000000u;
+        unsigned value;
+        if (magnitude < 0x00800000u) value = sign | 0x7f800000u;
+        else if (magnitude > 0x7f800000u) value = raw | 0x00400000u;
+        else if (root && sign) value = 0xffc00000u;
+        else {
+            const auto x = std::bit_cast<float>(raw);
+            value = std::bit_cast<unsigned>(1.0f / (root ? std::sqrt(x) : x));
+            if ((value & 0x7fffffffu) < 0x00800000u) value = sign;
+        }
+        result.put<unsigned>(value,i);
+    }
+    return result;
+}
+
 Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) {
     if (const auto width = blend_lane_bytes(d)) return blend(cpu,d,a,b,width);
     if (vector_permute(d)) return permute(d,a,b);
@@ -798,6 +822,7 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
         return integer_vector(d,a,b);
     }
     switch (op) {
+    case 0x52: case 0x53: return reciprocal(d,a,b);
     case 0x7c: case 0x7d: case 0xd0:
         return p == 0x66 ? floating<double>(cpu,d,a,b) : floating<float>(cpu,d,a,b);
     case 0x10: case 0x11:

@@ -111,8 +111,9 @@ void cpuid(Pair& p) {
           cpu.gpr[Rcx] == 0x6c65746e && cpu.rflags == 0x8d7, "CPUID synthetic vendor leaf");
     cpu.gpr[Rax] = 1;
     p.compare(cpu);
-    check(cpu.gpr[Rcx] == (1 << 23) && cpu.gpr[Rdx] == ((1 << 4) | (1 << 15)),
-          "CPUID must not advertise incomplete ISA extensions");
+    check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x00802000 &&
+          cpu.gpr[Rdx] == 0x07008110 && cpu.rflags == 0x8d7,
+          "CPUID leaf 1 must expose TSC, CX8/16, CMOV, POPCNT, FXSR, SSE and SSE2 only");
     cpu.gpr[Rax] = 7;
     p.compare(cpu);
     check(!(cpu.gpr[Rax] | cpu.gpr[Rbx] | cpu.gpr[Rcx] | cpu.gpr[Rdx]),

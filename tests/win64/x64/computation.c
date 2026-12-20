@@ -10,6 +10,11 @@ static volatile f32x4 ties = {2.5f, 3.5f, -2.5f, 0.49999997f};
 static f32x8 a[128], b[128];
 
 unsigned entry(void) {
+    // V8 and other AMD64 programs require the XMM baseline before
+    // dispatching to any specialized math implementation.
+    unsigned eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+    if ((edx & 0x07000000u) != 0x07000000u) return 7;
     // Exact products of the rounded input constants require >53 bits.
     // Rounding before subtraction would return zero for both cases.
     if (__builtin_fma(third, 3.0, -1.0) != -0x1p-54) return 1;

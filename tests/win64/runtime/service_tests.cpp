@@ -146,7 +146,10 @@ int main() try {
     run(platform,"GetSystemInfo",{out});
     require(memory.read<unsigned>(out)==9 && memory.read<unsigned>(out+4)==4096 &&
             memory.read<unsigned>(out+40)==65536,"SYSTEM_INFO layout");
-    require(!run(platform,"IsProcessorFeaturePresent",{17}),"unsupported XSAVE reported");
+    for (unsigned feature : {2,6,8,10,11,12,14})
+        require(run(platform,"IsProcessorFeaturePresent",{feature})==1,"missing x64 baseline capability");
+    for (unsigned feature : {3,13,17,19,36,37,38,39,40,41,255})
+        require(!run(platform,"IsProcessorFeaturePresent",{feature}),"unsupported capability reported");
     require(run(platform,"QueryPerformanceFrequency",{out}) && memory.read<Va>(out)==1000000000,
             "performance counter frequency");
     run(platform,"QueryPerformanceCounter",{out});

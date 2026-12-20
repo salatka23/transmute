@@ -626,7 +626,32 @@ void sliding_sad(Code& a, unsigned control) {
     a.emit(0x4e431840); // UZP1 v0.8H,v2.8H,v3.8H
 }
 
+void reciprocal(Code& a, const Decoded& d) {
+    // FRECPE alone has insufficient precision for the x86 1.5*2^-12
+    // bound. Use binary32 arithmetic in a fixed nearest-even, FZ-enabled
+    // environment, then restore both Darwin FP control and sticky status.
+    a.emit(0xd53b440a); // MRS x10,FPCR
+    a.emit(0xd53b442b); // MRS x11,FPSR
+    a.imm(9,1u << 24);
+    a.emit(0xd51b4409); // MSR FPCR,x9
+    a.emit(0x4f03f602); // FMOV v2.4S,#1.0
+    if ((d.variant & 255) == 0x52) {
+        a.emit(0x6ea1f823); // FSQRT v3.4S,v1.4S
+        a.emit(0x6e23fc42); // FDIV v2.4S,v2.4S,v3.4S
+        // x86 uses the negative indefinite NaN for negative nonzero
+        // operands. FCMLT excludes all NaNs and treats denormals as zero.
+        a.emit(0x4ea0e823); // FCMLT v3.4S,v1.4S,#0
+        a.emit(0x4f3f5463); // SHL v3.4S,v3.4S,#31
+        a.emit(0x4ea31c42); // ORR v2.16B,v2.16B,v3.16B
+    } else a.emit(0x6e21fc42); // FDIV v2.4S,v2.4S,v1.4S
+    a.emit(d.variant >> 8 ? 0x6e040440 : 0x4ea21c40); // INS S[0] or MOV
+    a.emit(0xd51b440a); // MSR FPCR,x10
+    a.emit(0xd51b442b); // MSR FPSR,x11
+}
+
 void operation(Code& a, const Decoded& d, U half) {
+    if (d.simd_map == 1 && ((d.variant & 255) == 0x52 || (d.variant & 255) == 0x53))
+        return reciprocal(a,d);
     if (masked_lane_bytes(d)) return a.emit(0x4ea11c20); // MOV v0,v1
     if (d.simd_map == 2 && d.variant == 0x6641) return minimum_position(a);
     if (d.simd_map == 3 && d.variant == 0x6642) return sliding_sad(a,d.aux.imm >> (3*half));
@@ -731,6 +756,7 @@ bool neon_supported(const Decoded& d) {
     if (d.simd_map != 1) return false;
     switch (d.variant) {
     case 0x0077: return d.vex;
+    case 0x0052: case 0x0053: case 0xf352: case 0xf353: return true;
     case 0x66e4: case 0x66e5: case 0x66f4: case 0x66f5: case 0x66f6: return true;
     case 0x00ae: case 0xf312: case 0xf316: case 0xf270: case 0xf370:
     case 0x00c6: case 0x66c6: return true;
