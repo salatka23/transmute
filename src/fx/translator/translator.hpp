@@ -243,6 +243,12 @@ struct TranslateOptions {
     bool lazy = false;
     unsigned lazy_max_instructions = 4096;
     bool lazy_split_calls = false;
+    // (additive) Fast-compile first-tier mode for volatile/non-image guest JIT
+    // code (e.g. V8 Sparkplug/Maglev): skips multi-pass liveness, pin-weight
+    // selection, cross-block cache carry, Belady lookahead, and call inlining
+    // while keeping global convention registers pinned and promoting to full
+    // Tier-2 on tier-up. Not part of the persistent-cache key.
+    bool fast_tier0 = false;
     // (additive) Initial value of a tier-0 region's own counter slot.
     unsigned tier_threshold = 4096;
     // (additive) Synthetic function bounds [pc - window_backward, pc +

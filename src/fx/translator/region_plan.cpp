@@ -1010,6 +1010,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     constexpr std::uint64_t kCheckEntry = 1ULL << 63;
 
     const bool lazy = options.lazy && !overrides.eager;
+    const bool fast_tier0 = lazy && options.fast_tier0;
     const unsigned full_insts = std::max(1u, options.max_instructions);
     const unsigned max_insts = lazy ? std::max(1u, std::min(full_insts, options.lazy_max_instructions)) : full_insts;
     plan.truncated = false;
@@ -1029,8 +1030,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     plan.rbit_fusion = !overrides.no_rbit_fusion;
     plan.write_back = !overrides.no_write_back;
     plan.reuse_dest = !overrides.no_reuse_dest;
-    plan.vec_facts = !overrides.no_vec_facts;
-    plan.vzero_join = !overrides.no_vzero_join;
+    plan.vec_facts = !fast_tier0 && !overrides.no_vec_facts;
+    plan.vzero_join = !fast_tier0 && !overrides.no_vzero_join;
     const bool tier2 = options.optimize > 0 || (options.optimize < 0 && overrides.tier2);
     plan.count_hot = tier2 && options.lazy;
     plan.count_loops = plan.count_hot && (overrides.t2_loops || options.optimize == 2);
@@ -1039,9 +1040,9 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     plan.t2_checks = plan.optimize && !overrides.t2_no_checks;
     plan.t2_align = plan.optimize && !overrides.t2_no_align;
     plan.t2_alloc = plan.optimize && !overrides.t2_no_alloc;
-    plan.t2_dead = !overrides.t2_no_dead;
+    plan.t2_dead = !fast_tier0 && !overrides.t2_no_dead;
     plan.t2_lend = plan.optimize && overrides.t2_lend && !overrides.no_pins;
-    plan.t2_galias = !overrides.t2_no_galias && !overrides.no_galias;
+    plan.t2_galias = !fast_tier0 && !overrides.t2_no_galias && !overrides.no_galias;
     plan.t2_derived = plan.optimize && !overrides.t2_no_derived;
     // Tier-up: counted first-tier regions count loop iterations at their loop
     // headers (a region without loops is final), or, with t2entries (the
@@ -1049,8 +1050,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     plan.count_loop_headers = plan.count_hot && !overrides.t2_entries && options.optimize != 3 && !plan.count_loops;
     plan.wb_fault_flush = !overrides.wb_unsafe;
     plan.fault_maps = !overrides.no_fault_maps;
-    plan.carry = !overrides.no_carry;
-    plan.belady = !overrides.lru;
+    plan.carry = !fast_tier0 && !overrides.no_carry;
+    plan.belady = !fast_tier0 && !overrides.lru;
     plan.cold_layout = !overrides.old_layout;
     plan.inline_entries = !overrides.cold_entries;
     plan.align_loops = overrides.align_loops;
@@ -1192,7 +1193,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     thread_local std::vector<std::uint64_t> body_stack;
     bodies.clear();
     body_list.clear();
-    const bool inline_on = !overrides.no_inline && overrides.inline_max != 0;
+    const bool inline_on = !fast_tier0 && !overrides.no_inline && overrides.inline_max != 0;
     const bool defer_inline = lazy && overrides.inline_hot;   // tier 0: counted, inlined at tier 1
     bool deferred_inline = false;
     unsigned inlined_total = 0;
@@ -1660,7 +1661,7 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     // Complete first-tier regions (including loop-free final handlers such as
     // V8 LoadIC/Call): enable fast single-pass dead-store elimination and
     // zero-cost GPR copy aliases without 2-pass re-JIT overhead.
-    if (tier2 && !plan.optimize && !plan.truncated) {
+    if (tier2 && !fast_tier0 && !plan.optimize && !plan.truncated) {
         if (!overrides.t2_no_dead && plan.insts.size() <= 2048) plan.t2_dead = true;
         if (!overrides.t2_no_galias && !overrides.no_galias) plan.t2_galias = true;
     }
@@ -2044,31 +2045,36 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     }
 
     // Possibly-dirty guest registers (forward). Entries start clean.
-    for (std::int32_t pass_start = 0, pass = 0;; ++pass) {
-        bool back_changed = false;
-        for (std::int32_t i = pass_start; i < n; ++i) {
-            const auto& pi = plan.insts[i];
-            const auto out = pi.dirty_in | pi.writes;
-            const auto vout = pi.vdirty_in | pi.vwrites;
-            if ((out | vout) == 0) continue;
-            const auto prop = [&](std::int32_t s) {
-                auto& t = plan.insts[static_cast<std::size_t>(s)];
-                if ((t.dirty_in | out) != t.dirty_in || (t.vdirty_in | vout) != t.vdirty_in) {
-                    t.dirty_in |= out;
-                    t.vdirty_in |= vout;
-                    if (s <= i) back_changed = true;
+    // Skipped in fast_tier0: only global convention registers are pinned,
+    // which are never loaded/flushed on intra-region exits and always
+    // included in interrupt/tier-up flushes.
+    if (!fast_tier0) {
+        for (std::int32_t pass_start = 0, pass = 0;; ++pass) {
+            bool back_changed = false;
+            for (std::int32_t i = pass_start; i < n; ++i) {
+                const auto& pi = plan.insts[i];
+                const auto out = pi.dirty_in | pi.writes;
+                const auto vout = pi.vdirty_in | pi.vwrites;
+                if ((out | vout) == 0) continue;
+                const auto prop = [&](std::int32_t s) {
+                    auto& t = plan.insts[static_cast<std::size_t>(s)];
+                    if ((t.dirty_in | out) != t.dirty_in || (t.vdirty_in | vout) != t.vdirty_in) {
+                        t.dirty_in |= out;
+                        t.vdirty_in |= vout;
+                        if (s <= i) back_changed = true;
+                    }
+                };
+                if (pi.fall >= 0) prop(pi.fall);
+                if (pi.taken >= 0) prop(pi.taken);
+                if (pi.table >= 0) {
+                    const auto& tbl = plan.tables[static_cast<std::size_t>(pi.table)];
+                    for (std::uint32_t k = 0; k < tbl.count; ++k)
+                        if (const auto s = plan.table_targets[tbl.first + k]; s >= 0) prop(s);
                 }
-            };
-            if (pi.fall >= 0) prop(pi.fall);
-            if (pi.taken >= 0) prop(pi.taken);
-            if (pi.table >= 0) {
-                const auto& tbl = plan.tables[static_cast<std::size_t>(pi.table)];
-                for (std::uint32_t k = 0; k < tbl.count; ++k)
-                    if (const auto s = plan.table_targets[tbl.first + k]; s >= 0) prop(s);
             }
+            if (!back_changed || !back_edges) break;
+            if (pass == 0) pass_start = plan.min_back_target;
         }
-        if (!back_changed || !back_edges) break;
-        if (pass == 0) pass_start = plan.min_back_target;
     }
 
     // Region-static pinning: hottest guest registers (loop-weighted).
@@ -2082,7 +2088,20 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
     const auto& conv = translator_register_convention();
     plan.globals = 0;
     plan.evicted = conv.guest_mask;   // without pins: every convention register lives in the context
-    if (!overrides.no_pins && n > 0) {
+    if (fast_tier0 && !overrides.no_pins && n > 0) {
+        // Fast Tier-0: keep the cross-region convention registers pinned in
+        // their convention hosts with zero entry/exit pin spills, skipping
+        // loop-weighted pin selection and vector pinning until tier-up.
+        plan.globals = conv.guest_mask;
+        plan.evicted = 0;
+        plan.pinned = conv.guest_mask;
+        for (unsigned g = 0; g < 32; ++g) {
+            if ((conv.guest_mask >> g) & 1u) {
+                plan.pin_host[g] = conv.host[g];
+                plan.pin_hosts |= 1u << static_cast<unsigned>(conv.host[g]);
+            }
+        }
+    } else if (!overrides.no_pins && n > 0) {
         bool family_free = true;
         if (overrides.family_pins7)
             for (const auto& pi : plan.insts) family_free &= pi.family < 0 && !pi.try_family;

@@ -2362,7 +2362,7 @@ void RegionEmitter::start_block(std::int32_t index) {
     if (pi.loop_header && options_.interrupt_checks &&
         (s_.no_check.empty() || !s_.no_check[static_cast<std::size_t>(index)])) {
         a_.cmp(32, ctx_mem(offsetof(GuestContext, interrupt_pending)), 0);
-        const std::uint64_t dirty = (pi.dirty_in & plan_.pinned) |
+        const std::uint64_t dirty = ((pi.dirty_in | plan_.globals) & plan_.pinned) |
                                     (static_cast<std::uint64_t>(pi.vdirty_in & plan_.vpinned) << 32);
         const auto snap = dirty_snap();
         a_.jcc(Cond::ne, add_stub(Stub::K::interrupt, FlagsState::ctx, dirty, pi.pc, index, snap));
@@ -2886,7 +2886,8 @@ void RegionEmitter::run() {
     bool has_loops = false;
     for (std::int32_t i = 0; i < n && !has_loops; ++i) has_loops = plan_.insts[static_cast<std::size_t>(i)].loop_header;
     const bool selective_entry_counter =
-        options_.lazy && !plan_.truncated && plan_.count_hot && plan_.count_loop_headers && !has_loops && n >= 48;
+        options_.lazy && !plan_.truncated && plan_.count_hot && plan_.count_loop_headers && !has_loops &&
+        (n >= 48 || options_.fast_tier0);
     const bool entry_counter =
         options_.lazy && (plan_.truncated || (plan_.count_hot && !plan_.count_loop_headers) || selective_entry_counter);
     loop_counting_ = options_.lazy && !entry_counter && plan_.count_loop_headers && has_loops && options_.interrupt_checks;

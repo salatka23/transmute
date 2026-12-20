@@ -946,10 +946,13 @@ struct TierConfig {
     std::uint32_t window_backward = 2048;
     // First tier of registered (non-image) code, e.g. V8's JIT code: much of
     // it runs a few times and is freed (TRANSMUTE_FX_JIT_CODE_BUDGET,
-    // TRANSMUTE_FX_JIT_CODE_WINDOW=<fwd>[,<back>]; default: as above).
-    unsigned jit_budget = 4096;
-    std::uint32_t jit_window_forward = 8192;
-    std::uint32_t jit_window_backward = 2048;
+    // TRANSMUTE_FX_JIT_CODE_WINDOW=<fwd>[,<back>], TRANSMUTE_FX_JIT_CODE_SPLIT,
+    // TRANSMUTE_FX_JIT_FAST_TIER0).
+    unsigned jit_budget = 128;
+    bool jit_split = true;
+    bool jit_fast_tier0 = true;
+    std::uint32_t jit_window_forward = 1024;
+    std::uint32_t jit_window_backward = 256;
 };
 const TierConfig& tier_config() {
     static const TierConfig c = [] {
@@ -967,11 +970,12 @@ const TierConfig& tier_config() {
                                                          std::strtoul(end + 1, nullptr, 0), 1u << 24))
                                                    : t.window_forward / 4;
         }
-        t.jit_budget = t.budget;
-        t.jit_window_forward = t.window_forward;
-        t.jit_window_backward = t.window_backward;
         if (host::get_env("TRANSMUTE_FX_JIT_CODE_BUDGET", value, sizeof(value)) > 0)
             t.jit_budget = static_cast<unsigned>(std::clamp<unsigned long>(std::strtoul(value, nullptr, 10), 16, 4096));
+        if (host::get_env("TRANSMUTE_FX_JIT_CODE_SPLIT", value, sizeof(value)) > 0)
+            t.jit_split = value[0] == '1';
+        if (host::get_env("TRANSMUTE_FX_JIT_FAST_TIER0", value, sizeof(value)) > 0)
+            t.jit_fast_tier0 = value[0] == '1';
         if (host::get_env("TRANSMUTE_FX_JIT_CODE_WINDOW", value, sizeof(value)) > 0) {
             char* end = nullptr;
             t.jit_window_forward = static_cast<std::uint32_t>(std::min<unsigned long>(std::strtoul(value, &end, 0), 1u << 24));
@@ -1248,6 +1252,8 @@ TranslateOptions first_tier_options(std::uint64_t pc) {
     TranslateOptions topts = jit_translate_options();
     if (in_non_image_code_memory(pc)) {
         topts.lazy_max_instructions = tier_config().jit_budget;
+        topts.lazy_split_calls = tier_config().jit_split;
+        topts.fast_tier0 = tier_config().jit_fast_tier0;
         topts.window_forward = tier_config().jit_window_forward;
         topts.window_backward = tier_config().jit_window_backward;
     }
@@ -1712,6 +1718,7 @@ void tier_up(std::uint64_t pc) {
     if (!pending()) return;   // another thread tiered it up (or it was invalidated)
     TranslateOptions topts = jit_translate_options();
     topts.lazy = false;
+    topts.fast_tier0 = false;
     const bool cache = options().enable_translation_cache;
     if (cache) {
         // A tier-1 record from an earlier run (or a tier-1 region covering pc).

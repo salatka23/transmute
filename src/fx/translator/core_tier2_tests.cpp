@@ -817,3 +817,58 @@ FX_TEST(core_tier2_selective_entry_counter) {
     }
     r.machine.options.optimize = -1;
 }
+
+// Fast Tier-0 mode for volatile/non-image JIT code: skips multi-pass liveness,
+// pin-weight selection, cross-block carry, and Belady lookahead while keeping
+// global convention pins intact, counting both small acyclic and cyclic regions
+// for Tier-2 promotion, and preserving exact guest state across tier-up.
+FX_TEST(core_fast_tier0_acyclic_and_loop) {
+    register_families();
+    DiffRunner r;
+    using namespace a64;
+
+    // 1. Small acyclic region (< 48 insts) still gets tier 0 + entry counter.
+    {
+        const std::vector<std::uint32_t> prog{
+            add_imm(true, false, false, 0, 0, 7),
+            add_imm(true, false, false, 19, 19, 3),
+            add_reg(true, false, false, 0, 0, 19),
+            nop(),
+        };
+        auto* program = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(r.program_base()));
+        std::memcpy(program, prog.data(), prog.size() * 4);
+        const BufferCode code(r.code_base(), r.program_base() + prog.size() * 4);
+        TranslateOptions opt;
+        opt.lazy = true;
+        opt.fast_tier0 = true;
+        opt.optimize = 1;
+        opt.tier_threshold = 4;
+        const auto reg = translate_region(r.program_base(), code, opt);
+        FX_CHECK_EQ(reg.tier, 0u);
+        FX_CHECK(reg.tier_counter != 0u);
+        r.machine.options = opt;
+        FX_CHECK(r.run(prog, r.context(0xf601), "fast_tier0 acyclic"));
+    }
+
+    // 2. Cyclic region modifying convention pins (x19, x20) tiers up cleanly.
+    {
+        const std::vector<std::uint32_t> prog{
+            movz(true, 1, 200, 0),
+            add_imm(true, false, false, 19, 19, 5),      // loop header
+            add_imm(true, false, false, 20, 20, 1),
+            add_reg(true, false, false, 0, 0, 19),
+            add_reg(true, false, false, 0, 0, 20),
+            sub_imm(true, true, false, 1, 1, 1),
+            b_cond(Cond::ne, -5),
+            nop(),
+        };
+        r.machine.options = {};
+        r.machine.options.lazy = true;
+        r.machine.options.fast_tier0 = true;
+        r.machine.options.optimize = 1;
+        r.machine.options.tier_threshold = 4;
+        FX_CHECK(r.run(prog, r.context(0xf602), "fast_tier0 loop"));
+        FX_CHECK(r.last.tier_ups >= 1u);
+    }
+    r.machine.options = {};
+}
