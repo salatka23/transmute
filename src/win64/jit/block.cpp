@@ -987,6 +987,8 @@ bool supported(const Decoded& d) {
 }
 
 bool ends_block(const Decoded& d) {
+    // POPF can arm single stepping for the very next instruction.
+    if (d.op == Op::Popf) return true;
     // Conservatively redispatch after a store. It may have just replaced
     // the very next instruction in an RWX guest allocation.
     return branch(d.op) || d.op == Op::Clflush || d.op == Op::Push || d.op == Op::Pushf ||

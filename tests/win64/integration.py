@@ -14,6 +14,7 @@ EXPECTED = {
     "cxx_client": b"C++ exceptions across a DLL and native callback OK\n",
     "cxx_eh": b"MS x64 typed catches, base adjustment and unwind order OK\n",
     "filters": b"exception filters, thread modes and diagnostics OK\n",
+    "step": b"Single-step retirement and retry OK\n",
     "context": b"x87 context and YMM preservation OK\n",
     "computation": b"",
     "search": b"",
@@ -184,6 +185,8 @@ def run(runner, image, scratch, signing_wrapper=None):
             if image.stem == "file_io":
                 data = bytes(((i * 7) ^ (i >> 8)) & 255 for i in range(200000))
                 assert (Path(root) / "資料/café-π.bin").read_bytes() == data + b"tail"
+            if image.stem == "step":
+                assert s["exceptions"] == s["callbacks"] == 9, s
             if image.stem == "context":
                 assert s["exceptions"] == 1 and s["callbacks"] == 1, s
             if image.stem == "filters":

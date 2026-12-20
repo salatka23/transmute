@@ -5,6 +5,9 @@
 #include <algorithm>
 
 namespace transmute::win64 {
+namespace {
+constexpr Va trap_flag = 1u << 8;
+}
 
 Va GuestThread::argument(unsigned index) const {
     if (index < argument_registers.size()) return cpu.gpr[argument_registers[index]];
@@ -47,6 +50,9 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested, con
     }
     cpu.gpr[Rsp] = sp;
     cpu.rip = address;
+    // A handler starts with TF clear. A faulted instruction keeps its
+    // own TF in the interrupted context, so it can be stepped on retry.
+    if (nested && exception_depth) cpu.rflags &= ~trap_flag;
     // A catch funclet's caller during unwind is the caller of its parent
     // function. Normal callback return still restores the interrupted CPU.
     const CallbackFrame frame{sp,unwind_caller ? *unwind_caller : saved,bridge};
@@ -87,7 +93,15 @@ void GuestThread::run_until_return() {
                 ++service_count;
                 service(*this);
             } else {
-                engine.step(cpu, instruction_limit - count);
+                // Intel SDM Vol. 3 §18.3.1.4. Sample TF before execution,
+                // including a POPF that changes it. Only a successful
+                // retirement (one iteration for REP) delivers #DB.
+                const bool stepping = cpu.rflags & trap_flag;
+                engine.step(cpu, stepping ? 1 : instruction_limit - count);
+                if (stepping) {
+                    cpu.rflags &= ~trap_flag;
+                    throw CpuFault(0x80000004,cpu.rip,"x64 #DB single step");
+                }
             }
         } catch (const MemoryFault& fault) {
             // An unregistered service slot is an inaccessible execute

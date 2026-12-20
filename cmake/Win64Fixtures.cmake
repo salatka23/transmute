@@ -309,6 +309,9 @@ set_tests_properties(win64_m3_crt_signals PROPERTIES TIMEOUT 40)
 win64_fixture(context SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/abi/context.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}" FLAGS -mavx)
 win64_integration(x87_context context)
+win64_fixture(step SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/abi/step.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(m3_step step)
 win64_fixture(fastfail SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/abi/fastfail.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}")
 add_test(NAME win64_fastfail COMMAND "${Python3_EXECUTABLE}" -B
