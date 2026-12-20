@@ -81,3 +81,15 @@ for engine in ("jit", "interp"):
             assert body == data, path
         print(f"7za.exe 7z writer {engine} jit={stats['jit_instructions']} "
               f"interp={stats['interpreted']} fallback={stats['fallback']}")
+
+        if engine == "jit":
+            check = [runner, "--engine", "jit", "--cache", "--stats", "--prefix", root, exe, "t", "owned.zip"]
+            launches = [subprocess.run(check, capture_output=True, timeout=60) for _ in range(2)]
+            for p in launches:
+                assert p.returncode == 0 and b"Everything is Ok" in p.stdout, p
+            cold, warm = (json.loads(p.stderr) for p in launches)
+            assert not cold["persistent_hits"] and warm["persistent_hits"] > 1000, (cold, warm)
+            assert not warm["cache_rejected"] and not warm["fallback"] and not warm["interpreted"], warm
+            assert warm["translations"] < cold["translations"] // 10, (cold, warm)
+            print(f"7za.exe cache restored={warm['persistent_hits']} "
+                  f"new translations={cold['translations']}->{warm['translations']}")

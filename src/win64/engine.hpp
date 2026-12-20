@@ -8,10 +8,13 @@
 
 namespace transmute::win64 {
 
+namespace jit { class CodeCache; }
+
 enum class Mode { Interpreter, Jit };
 struct Counters {
     std::uint64_t interpreted{}, jit_blocks{}, jit_instructions{}, fallback{};
     std::uint64_t translations{}, cache_hits{}, invalidations{}, code_bytes{};
+    std::uint64_t persistent_hits{}, persistent_stores{};
     std::uint64_t instructions() const { return interpreted + jit_instructions; }
 };
 
@@ -25,6 +28,7 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
+    void attach(jit::CodeCache& cache);
     void step(Cpu& cpu, std::uint64_t remaining);
     const Counters& counters() const { return counters_; }
 

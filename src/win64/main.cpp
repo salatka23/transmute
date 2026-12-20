@@ -31,6 +31,8 @@ void stats(const Runtime& runtime, std::uint32_t code) {
               << ",\"jit_blocks\":" << c.jit_blocks << ",\"jit_instructions\":" << c.jit_instructions
               << ",\"interpreted\":" << c.interpreted << ",\"fallback\":" << c.fallback
               << ",\"translations\":" << c.translations << ",\"cache_hits\":" << c.cache_hits
+              << ",\"persistent_hits\":" << c.persistent_hits << ",\"persistent_stores\":" << c.persistent_stores
+              << ",\"cache_rejected\":" << process.cache_rejected
               << ",\"invalidations\":" << c.invalidations << ",\"code_bytes\":" << c.code_bytes
               << ",\"services\":" << thread.service_count + process.worker_services << ",\"callbacks\":" << thread.callbacks + process.worker_callbacks
               << ",\"workers\":" << process.workers
@@ -74,12 +76,13 @@ int run(int argc, char** argv) {
         } else if (arg == "--arg") options.entry_args.push_back(number(next()));
         else if (arg == "--limit") options.limit = number(next());
         else if (arg == "--trace") options.trace = true;
+        else if (arg == "--cache") options.cache = true;
         else if (arg == "--prefix") options.prefix = next();
         else if (arg == "--env") options.environment.emplace_back(next());
         else if (arg == "--cwd") options.cwd = next();
         else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--limit N] [--arg N]... [--trace] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--limit N] [--arg N]... [--trace] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
         else options.image = arg;

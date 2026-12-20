@@ -98,6 +98,12 @@ std::uint32_t Runtime::run() {
     load(main_,"ntdll.dll",true);
     const auto base = load(main_,options_.image.filename().string(),true,true);
     auto& exe = modules_.at(base);
+    if (options_.cache) {
+        if (options_.mode != Mode::Jit) throw std::runtime_error("--cache requires --engine jit");
+        cache_ = std::make_unique<PersistentCache>(files_,options_.prefix,base,exe.image->size());
+        stats_.cache_rejected = cache_->rejected();
+        main_.engine.attach(*cache_);
+    }
     Va value;
     try {
         value = main_.call(base+exe.image->entry_rva(),options_.entry_args,false);
@@ -120,6 +126,7 @@ std::uint32_t Runtime::run() {
             notify(main_,found->second,0,true);
     }
     main_.cpu = saved;
+    if (cache_) cache_->save();
     return code;
 }
 

@@ -12,6 +12,7 @@
 #include "win64/runtime/resources.hpp"
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/environment.hpp"
+#include "win64/runtime/cache.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
@@ -32,11 +33,11 @@ struct Launch {
     std::vector<Va> entry_args;
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
-    bool trace{};
+    bool trace{}, cache{};
 };
 
 struct ProcessStats {
-    Va workers{}, worker_services{}, worker_callbacks{};
+    Va workers{}, worker_services{}, worker_callbacks{}, cache_rejected{};
     Va dll_attaches{}, dll_detaches{}, relocations{}, tls_callbacks{}, exceptions{};
 };
 
@@ -77,6 +78,7 @@ private:
     Platform platform_;
     Gui gui_;
     Graphics graphics_{memory_,vm_};
+    std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;
     ProcessStats stats_;
     std::recursive_mutex modules_mutex_, init_mutex_;

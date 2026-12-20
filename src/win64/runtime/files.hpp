@@ -90,6 +90,7 @@ public:
 
 private:
     friend class Registry;
+    friend class PersistentCache;
     // Serialize a prefix state update between processes. The callback
     // returns true to atomically replace the previous state.
     void update_state(std::string_view name, std::size_t limit,

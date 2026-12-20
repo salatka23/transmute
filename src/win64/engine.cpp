@@ -2,6 +2,7 @@
 
 #include "win64/host/darwin/jit_arena.hpp"
 #include "win64/jit/block.hpp"
+#include "win64/jit/cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,10 +23,24 @@ class Engine::Translator {
     Counters& counters;
     std::unique_ptr<JitArena> arena = std::make_unique<JitArena>();
     std::unordered_map<Va, Block> cache;
+    jit::CodeCache* persistent{};
 
     bool valid(const Block& b, Va pc) const {
         return b.generation && b.generation == memory.generation(pc) &&
             (!b.last || b.last_generation == memory.generation(b.last));
+    }
+
+    Block publish(Block block,std::span<const std::uint32_t> words) {
+        if (arena->used() + 16 + words.size_bytes() > arena->capacity()) {
+            // Generated code never recurses into this translator. There are
+            // no live entries on the host stack when a slab is retired.
+            cache.clear();
+            arena.reset();
+            arena = std::make_unique<JitArena>();
+        }
+        block.entry = std::bit_cast<jit::Entry>(arena->publish(words));
+        counters.code_bytes += words.size_bytes();
+        return block;
     }
 
     Block translate(Va pc, Va remaining) {
@@ -36,6 +51,22 @@ class Engine::Translator {
         block.generation = memory.generation(pc);
         const auto limit = (pc & ~(page_size - 1)) + page_size;
         if (limit - pc < 15) block.last_generation = memory.generation(limit);
+        std::array<std::uint8_t,64*15> source;
+        const bool cacheable = persistent && (memory.rights(pc) & (Execute|Write|Guard)) == Execute;
+        if (cacheable) {
+            const auto* hit=persistent->lookup(pc);
+            // Never fetch beyond the current executable page or skip a
+            // prefix-only budget. A changed instruction forces translation.
+            if (hit && hit->length<=remaining && hit->source.size()<=source.size() &&
+                hit->source.size()<=limit-pc) {
+                memory.fetch(pc,source.data(),hit->source.size());
+                if (std::equal(hit->source.begin(),hit->source.end(),source.begin()) && valid(block,pc)) {
+                    block.length=hit->length;
+                    ++counters.persistent_hits;
+                    return publish(block,hit->words);
+                }
+            }
+        }
         auto at = pc;
         while (block.length < std::min<Va>(decoded.size(), remaining)) {
             if (block.length && (at >= limit || limit - at < 15)) break;
@@ -54,21 +85,20 @@ class Engine::Translator {
         }
         if (!block.length || !valid(block, pc)) return {};
         const auto words = jit::lower(std::span(decoded.data(), block.length));
-        if (arena->used() + 16 + words.size() * sizeof(words[0]) > arena->capacity()) {
-            // Generated code never recurses into this translator. There are
-            // no live entries on the host stack when a slab is retired.
-            cache.clear();
-            arena.reset();
-            arena = std::make_unique<JitArena>();
+        if (cacheable && !block.last && at>pc && at-pc<=source.size()) {
+            memory.fetch(pc,source.data(),at-pc);
+            if (!valid(block,pc)) return {};
+            if (persistent->remember(pc,block.length,std::span(source.data(),at-pc),words))
+                ++counters.persistent_stores;
         }
-        block.entry = std::bit_cast<jit::Entry>(arena->publish(words));
-        counters.code_bytes += words.size() * sizeof(words[0]);
         ++counters.translations;
-        return block;
+        return publish(block,words);
     }
 
 public:
     Translator(Memory& memory, Counters& counters) : memory(memory), counters(counters) {}
+
+    void attach(jit::CodeCache& store) { persistent=&store; }
 
     bool run(Cpu& cpu, Va remaining) {
         Block block;
@@ -103,6 +133,11 @@ Engine::Engine(Memory& memory, Mode mode) : memory_(memory) {
     if (mode == Mode::Jit) jit_ = std::make_unique<Translator>(memory_, counters_);
 }
 Engine::~Engine() = default;
+
+void Engine::attach(jit::CodeCache& cache) {
+    if (!jit_) throw std::logic_error("a persistent code cache requires the JIT");
+    jit_->attach(cache);
+}
 
 void Engine::step(Cpu& cpu, Va remaining) {
     if (!remaining) throw std::runtime_error("guest instruction limit reached");

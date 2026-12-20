@@ -21,6 +21,8 @@ void add(Counters& total, const Counters& c) {
     total.cache_hits += c.cache_hits;
     total.invalidations += c.invalidations;
     total.code_bytes += c.code_bytes;
+    total.persistent_stores += c.persistent_stores;
+    total.persistent_hits += c.persistent_hits;
 }
 
 } // namespace
