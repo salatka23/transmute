@@ -135,12 +135,7 @@ Va classify(Call& c, std::string_view name) {
     if (name.ends_with('W')) text = input<char16_t>(c,src,n);
     else {
         const auto bytes = input<char>(c,src,n);
-        const auto locale = static_cast<unsigned>(c.arg(0));
-        if (locale == 0x409) {
-            auto decoded = legacy_decode(bytes,kCFStringEncodingWindowsLatin1);
-            if (!decoded) return fail(1113);
-            text = std::move(*decoded);
-        } else text = decode_lossy(bytes); // guest system ACP is UTF-8
+        text = decode_lossy(bytes); // guest locale and system ACP are UTF-8
     }
     const auto column = type == 4 ? 2 : type-1;
     std::vector<std::uint16_t> result;

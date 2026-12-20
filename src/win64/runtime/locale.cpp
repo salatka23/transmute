@@ -3,7 +3,9 @@
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
+#include <memory>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -232,6 +234,108 @@ Field locale_field(Dword id, Dword type) {
     }
 }
 
+// Mapping and comparison are linguistic operations. Keep their explicit
+// guest locale separate from CompareStringOrdinal's binary UTF-16 ordering.
+using LocalString = std::unique_ptr<std::remove_pointer_t<CFMutableStringRef>,decltype(&CFRelease)>;
+using LocalLocale = std::unique_ptr<std::remove_pointer_t<CFLocaleRef>,decltype(&CFRelease)>;
+
+Text read_text(Call& c, unsigned at, bool wide) {
+    constexpr int limit = 1 << 24;
+    auto ptr = c.arg(at);
+    const auto count = static_cast<int>(c.arg(at+1));
+    if (!ptr || count > limit) throw FileError(invalid,"invalid locale string");
+    if (count < 0) return wide ? c.wide(ptr,limit) : utf16(c.narrow(ptr,limit));
+    if (wide) {
+        Text text(count,0);
+        if (count) c.memory.read(ptr,text.data(),count*2);
+        return text;
+    }
+    std::string bytes(count,0);
+    if (count) c.memory.read(ptr,bytes.data(),count);
+    return utf16(bytes);
+}
+
+LocalString local_string(View text) {
+    LocalString result(CFStringCreateMutable(nullptr,0),CFRelease);
+    if (!result) throw FileError(8,"cannot allocate locale string");
+    if (!text.empty())
+        CFStringAppendCharacters(result.get(),reinterpret_cast<const UniChar*>(text.data()),text.size());
+    return result;
+}
+
+void transform(CFMutableStringRef text, CFStringRef operation, bool reverse = false) {
+    if (!CFStringTransform(text,nullptr,operation,reverse))
+        throw FileError(1113,"unsupported Unicode transformation");
+}
+
+bool symbol(char16_t ch) {
+    return CFCharacterSetIsCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetPunctuation),ch) ||
+           CFCharacterSetIsCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetSymbol),ch) ||
+           CFCharacterSetIsCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline),ch);
+}
+
+Va map_string(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
+    constexpr Dword lower=0x100, upper=0x200, reverse=0x800, hiragana=0x100000, katakana=0x200000;
+    constexpr Dword half=0x400000, full=0x800000, linguistic=0x1000000, accents=2, symbols=4;
+    const auto which = flags & (lower|upper);
+    if (!(flags & ~linguistic) ||
+        (flags & ~(lower|upper|reverse|hiragana|katakana|half|full|linguistic|accents|symbols)) ||
+        ((flags & (symbols|accents)) && (flags & ~(symbols|accents|reverse))) ||
+        ((flags & linguistic) && !which) || ((flags & hiragana) && (flags & katakana)) ||
+        ((flags & half) && (flags & full))) throw FileError(bad_flags,"invalid mapping flags");
+    const auto dst = c.arg(4);
+    const auto count = static_cast<int>(c.arg(3)), capacity = static_cast<int>(c.arg(5));
+    if (!count || (dst && dst == c.arg(2) && which != lower && which != upper))
+        throw FileError(invalid,"invalid mapping buffer");
+    auto text = read_text(c,2,wide);
+    if (flags & symbols) std::erase_if(text,symbol);
+    auto mapped = local_string(text);
+    if (flags & full) transform(mapped.get(),kCFStringTransformFullwidthHalfwidth,true);
+    if (flags & (hiragana|katakana)) transform(mapped.get(),kCFStringTransformHiraganaKatakana,flags & hiragana);
+    if (flags & half) transform(mapped.get(),kCFStringTransformFullwidthHalfwidth);
+    if (flags & accents) transform(mapped.get(),kCFStringTransformStripCombiningMarks);
+    if (which == lower) CFStringLowercase(mapped.get(),locale);
+    else if (which == upper) CFStringUppercase(mapped.get(),locale);
+    else if (which) CFStringCapitalize(mapped.get(),locale);
+    text.resize(CFStringGetLength(mapped.get()));
+    if (!text.empty()) CFStringGetCharacters(mapped.get(),CFRangeMake(0,text.size()),
+                                             reinterpret_cast<UniChar*>(text.data()));
+    if (flags & reverse) for (auto& ch : text) ch = __builtin_bswap16(ch);
+    if (count < 0) text += u'\0';
+    if (wide) {
+        check_output(dst,capacity,text.size());
+        if (capacity && !text.empty()) c.memory.write(dst,text.data(),text.size()*2);
+        return text.size();
+    }
+    const auto bytes = utf8(text);
+    check_output(dst,capacity,bytes.size());
+    if (capacity && !bytes.empty()) c.memory.write(dst,bytes.data(),bytes.size());
+    return bytes.size();
+}
+
+Va compare_strings(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
+    constexpr Dword nocase=1, accents=2, symbols=4, numbers=8, linguistic_case=0x10,
+        diacritics=0x20, kana=0x10000, width=0x20000, casing=0x08000000;
+    if (flags & ~(nocase|accents|symbols|numbers|linguistic_case|diacritics|kana|width|casing))
+        throw FileError(bad_flags,"unsupported comparison flags");
+    auto read = [&](unsigned at) {
+        auto text = read_text(c,at,wide);
+        std::erase_if(text,[&](char16_t ch){ return ch == 0x640 || ((flags & symbols) && symbol(ch)); });
+        auto value = local_string(text);
+        if (flags & kana) transform(value.get(),kCFStringTransformHiraganaKatakana);
+        return value;
+    };
+    auto a = read(2), b = read(4);
+    CFStringCompareFlags options = kCFCompareNonliteral;
+    if (flags & (nocase|linguistic_case)) options |= kCFCompareCaseInsensitive;
+    if (flags & (accents|diacritics)) options |= kCFCompareDiacriticInsensitive;
+    if (flags & numbers) options |= kCFCompareNumerically;
+    if (flags & width) options |= kCFCompareWidthInsensitive;
+    auto range = CFRangeMake(0,CFStringGetLength(a.get()));
+    auto order = CFStringCompareWithOptionsAndLocale(a.get(),b.get(),range,options,locale);
+    return order < 0 ? 1 : order > 0 ? 3 : 2;
+}
+
 Va locale_info(Call& c, Dword id, bool wide) {
     const auto flags = static_cast<Dword>(c.arg(1));
     const auto field = locale_field(id, flags & ~(no_override | use_acp | return_number));
@@ -249,6 +353,7 @@ Va locale_info(Call& c, Dword id, bool wide) {
 
 bool Locale::supports(std::string_view name) {
     constexpr std::string_view names[]{
+        "LCMapStringA", "LCMapStringW", "LCMapStringEx", "CompareStringW", "CompareStringA", "CompareStringEx",
         "GetDateFormatA", "GetDateFormatW", "GetDateFormatEx", "GetTimeFormatA", "GetTimeFormatW",
         "GetTimeFormatEx", "GetLocaleInfoA", "GetLocaleInfoW", "GetLocaleInfoEx", "IsValidLocale",
         "IsValidLocaleName", "GetUserDefaultLCID", "GetSystemDefaultLCID", "GetThreadLocale",
@@ -264,6 +369,15 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
         const bool extended = name.ends_with("Ex"), wide = !name.ends_with('A');
         if (name.starts_with("GetDateFormat") || name.starts_with("GetTimeFormat"))
             return format(c, name.starts_with("GetDate"), extended, wide);
+        if (name.starts_with("LCMapString") || name.starts_with("CompareString")) {
+            if (extended && (c.arg(6) || c.arg(7) || c.arg(8))) throw FileError(invalid,"unsupported sort data");
+            const auto id = extended ? locale_name(c,c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
+            const auto flags = static_cast<Dword>(c.arg(1)) & ~use_acp;
+            LocalLocale locale(CFLocaleCreate(nullptr,id == invariant ? CFSTR("en_US_POSIX") : CFSTR("en_US")),CFRelease);
+            if (!locale) throw FileError(8,"cannot allocate guest locale");
+            if (name.starts_with("LCMapString")) return map_string(c,wide,locale.get(),flags);
+            return compare_strings(c,wide,locale.get(),flags);
+        }
         if (name.starts_with("GetLocaleInfo")) {
             const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
             return locale_info(c, id, wide);

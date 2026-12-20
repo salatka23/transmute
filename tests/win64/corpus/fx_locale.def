@@ -1,5 +1,11 @@
 LIBRARY KERNEL32.dll
 EXPORTS
+    LCMapStringA
+    LCMapStringW
+    LCMapStringEx
+    CompareStringA
+    CompareStringW
+    CompareStringEx
     GetDateFormatW
     GetDateFormatA
     GetDateFormatEx
