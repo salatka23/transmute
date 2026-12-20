@@ -127,6 +127,18 @@ int main(int argc, char** argv) {
         try {
             const auto outcome = execute(interp,a), native = execute(jit,b);
             if (outcome.code) ++faults;
+            if (d.op == Op::Rdtsc) {
+                // Engines execute consecutively. RDTSC is ordered here
+                // but the two clock samples can differ by any duration.
+                const auto ticks = [](const Cpu& c) {
+                    if ((c.gpr[Rax] | c.gpr[Rdx]) > UINT32_MAX)
+                        throw std::runtime_error("RDTSC high halves not cleared");
+                    return (c.gpr[Rdx] << 32) | c.gpr[Rax];
+                };
+                if (ticks(a) > ticks(b)) throw std::runtime_error("TSC went backwards");
+                a.gpr[Rax] = b.gpr[Rax];
+                a.gpr[Rdx] = b.gpr[Rdx];
+            }
             if (outcome != native || !equal_state(a,b) || jit.counters().jit_blocks != before + 1 ||
                 jit.counters().fallback || !equal_range<page_size>(reference,translated,code) ||
                 !equal_range<2*page_size>(reference,translated,data)) {

@@ -412,6 +412,11 @@ bool condition(std::uint64_t flags, std::uint8_t cc) {
     return values[(cc >> 1) & 7] != bool(cc & 1);
 }
 
+std::uint64_t read_tsc() noexcept {
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(ticks).count();
+}
+
 void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
     const auto read = [&](const Operand& o) { return get(cpu, memory, d, o); };
     const auto write = [&](Word value) { put(cpu, memory, d, d.dst, value); };
@@ -487,10 +492,28 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
     }
     case Op::Cpuid: cpuid(cpu); break;
     case Op::Rdtsc: {
-        const auto ticks = std::chrono::steady_clock::now().time_since_epoch();
-        const Word ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ticks).count();
+        const Word ns = read_tsc();
         cpu.gpr[Rax] = static_cast<std::uint32_t>(ns);
         cpu.gpr[Rdx] = ns >> 32;
+        break;
+    }
+    case Op::Clflush: memory.flush_line(effective_address(cpu,d,d.src)); break;
+    case Op::CmpxchgPair: {
+        const auto at = effective_address(cpu,d,d.dst);
+        const bool wide = d.dst.width == 128;
+        if (wide && (at & 15)) throw CpuFault(0xc0000005,d.rip,"x64 misaligned CMPXCHG16B");
+        const auto pair = [&](unsigned lo, unsigned hi) -> Memory::Pair {
+            if (wide) return {cpu.gpr[lo],cpu.gpr[hi]};
+            return {std::uint32_t(cpu.gpr[lo]) | (cpu.gpr[hi] << 32),0};
+        };
+        const auto expected = pair(Rax,Rdx);
+        const auto old = memory.compare_exchange_pair(at,d.dst.width/8,expected,pair(Rbx,Rcx));
+        if (old == expected) cpu.rflags |= zf;
+        else {
+            cpu.rflags &= ~zf;
+            cpu.gpr[Rax] = wide ? old[0] : std::uint32_t(old[0]);
+            cpu.gpr[Rdx] = wide ? old[1] : old[0] >> 32;
+        }
         break;
     }
     case Op::Fence: std::atomic_thread_fence(std::memory_order_seq_cst); break;

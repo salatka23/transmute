@@ -16,6 +16,9 @@ void commit_fp(Frame*, Cpu*, unsigned descriptor, unsigned fpsr, std::uint8_t* r
 void divide_wide(Frame*, Cpu*, unsigned tag, Va divisor) noexcept;
 Va atomic_update(Frame*, Va at, unsigned tag, Va value, Va accumulator, Va carry) noexcept;
 void guest_trap(Frame*, Cpu*, unsigned code) noexcept;
+void flush_line(Frame*, Va address) noexcept;
+Memory::Pair compare_pair(Frame*, Va address, unsigned bytes, Va low, Va high,
+                          Va new_low, Va new_high, Va rip) noexcept;
 using Entry = std::uint64_t (*)(Cpu*, Frame*);
 using FlagFn = Va (*)(Va, unsigned, Va, Va, Va);
 using ConditionFn = bool (*)(Va, std::uint8_t);
@@ -39,6 +42,9 @@ struct Frame {
     void (*trap)(Frame*, Cpu*, unsigned){guest_trap};
     const X87Entry* x87{x87_entries()};
     const std::byte* read_window{};
+    Va (*timestamp)() noexcept{read_tsc};
+    void (*flush)(Frame*,Va) noexcept{flush_line};
+    decltype(&compare_pair) compare_exchange{compare_pair};
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);

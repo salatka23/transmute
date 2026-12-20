@@ -6,6 +6,28 @@
 
 namespace transmute::win64::jit {
 
+void flush_line(Frame* frame, Va address) noexcept {
+    try {
+        frame->memory->flush_line(address);
+    } catch (...) {
+        *frame->error = std::current_exception();
+        frame->failed = 1;
+    }
+}
+
+Memory::Pair compare_pair(Frame* frame, Va address, unsigned bytes, Va low, Va high,
+                          Va new_low, Va new_high, Va rip) noexcept {
+    try {
+        if (bytes == 16 && (address & 15))
+            throw CpuFault(0xc0000005,rip,"x64 misaligned CMPXCHG16B");
+        return frame->memory->compare_exchange_pair(address,bytes,{low,high},{new_low,new_high});
+    } catch (...) {
+        *frame->error = std::current_exception();
+        frame->failed = 1;
+        return {};
+    }
+}
+
 void IntegerCode::write_part(U index, U bits, U value) {
     if (bits < 32) {
         load(9,cpu,reg(index));

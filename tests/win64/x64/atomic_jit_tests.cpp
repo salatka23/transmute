@@ -122,10 +122,179 @@ void cpuid(Pair& p) {
     check(cpu.gpr[Rdx] == (1 << 29) && cpu.gpr[Rcx] == 0x21, "long mode, LAHF and ABM");
 }
 
+void timestamps_and_flush(Pair& p) {
+    const auto now = []() -> Va {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    p.install({0x0f,0x31}); // RDTSC, synthetic 1 GHz monotonic counter
+    Va previous{};
+    for (int i = 0; i < 128; ++i) {
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.rflags = 0x8d7;
+            cpu.gpr[Rax] = cpu.gpr[Rcx] = cpu.gpr[Rdx] = UINT64_MAX;
+            const auto before = now();
+            engine->step(cpu,1);
+            const auto after = now();
+            const auto ticks = (cpu.gpr[Rdx] << 32) | cpu.gpr[Rax];
+            check(cpu.gpr[Rdx] <= UINT32_MAX && cpu.gpr[Rax] <= UINT32_MAX &&
+                  ticks >= before && ticks <= after && ticks >= previous &&
+                  cpu.gpr[Rcx] == UINT64_MAX && cpu.rflags == 0x8d7 && cpu.rip == code + 2,
+                  "RDTSC must return the monotonically sampled clock in EDX:EAX");
+            previous = ticks;
+        }
+    }
+    check(p.jit.counters().fallback == 0, "RDTSC interpreted in a translated block");
+    for (auto op : {Bytes{0x41,0x0f,0xae,0x3a},Bytes{0x66,0x41,0x0f,0xae,0x3a}}) {
+        p.install(op); // CLFLUSH, CLFLUSHOPT [r10]
+        for (auto m : {&p.reference,&p.translated}) m->protect(data,page_size,Read);
+        const auto guest = p.reference.generation(data), native = p.translated.generation(data);
+        const auto code_tag = p.translated.generation(code);
+        Cpu cpu;
+        cpu.gpr[R10] = end - 1;
+        cpu.rflags = 0x8d7;
+        p.compare(cpu);
+        check(cpu.gpr[R10] == end - 1 && cpu.rflags == 0x8d7 &&
+              p.reference.generation(data) != guest && p.translated.generation(data) != native &&
+              p.translated.generation(code) == code_tag, "cache flush must invalidate only the addressed page");
+        for (auto m : {&p.reference,&p.translated}) m->protect(data,page_size,Read | Write);
+    }
+}
+
+void wide_compare_exchange(Pair& p) {
+    for (unsigned bytes : {0,4,12,17}) {
+        const auto generation = p.translated.generation(data);
+        bool rejected = false;
+        try { p.translated.compare_exchange_pair(data,bytes,{},{1,2}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected && generation == p.translated.generation(data), "invalid compare-exchange width");
+    }
+    // Intel SDM Vol. 2A, CMPXCHG8B/CMPXCHG16B. Both outcomes write to
+    // memory, and ZF is the only flag modified. EDX:EAX is low-half first.
+    for (auto lock : {Bytes{},Bytes{0xf0}}) {
+        auto op = lock;
+        op.insert(op.end(),{0x0f,0xc7,0x0f});
+        p.install(op);
+        Cpu cpu;
+        cpu.gpr[Rdi] = data + 7;
+        cpu.gpr[Rax] = cpu.gpr[Rdx] = UINT64_MAX;
+        cpu.gpr[Rbx] = 0xabababab76543210;
+        cpu.gpr[Rcx] = 0xcdcdcdcdaabbccdd;
+        cpu.rflags = 0x8d7;
+        p.place(data + 7,0x1234567887654321);
+        const auto old_tag = p.translated.generation(data);
+        p.compare(cpu);
+        check(cpu.gpr[Rax] == 0x87654321 && cpu.gpr[Rdx] == 0x12345678 &&
+              p.translated.read<Va>(data+7) == 0x1234567887654321 && cpu.rflags == 0x897 &&
+              p.translated.generation(data) != old_tag, "CMPXCHG8B mismatch and write-back");
+        p.compare(cpu);
+        check(cpu.gpr[Rax] == 0x87654321 && cpu.gpr[Rdx] == 0x12345678 &&
+              p.translated.read<Va>(data+7) == 0xaabbccdd76543210 && cpu.rflags == 0x8d7,
+              "CMPXCHG8B unaligned success");
+        op.insert(op.begin()+lock.size(),0x48);
+        p.install(op);
+        cpu.gpr[Rdi] = data + 32;
+        p.place(data+32,0x1234567887654321);
+        p.place(data+40,0xffffffff77777777);
+        p.compare(cpu);
+        check(cpu.gpr[Rax] == 0x1234567887654321 && cpu.gpr[Rdx] == 0xffffffff77777777 &&
+              cpu.rflags == 0x897, "CMPXCHG16B mismatch must return a coherent pair");
+        p.compare(cpu);
+        check(p.translated.read<Va>(data+32) == 0xabababab76543210 &&
+              p.translated.read<Va>(data+40) == 0xcdcdcdcdaabbccdd && cpu.rflags == 0x8d7,
+              "CMPXCHG16B stores RCX:RBX on success");
+    }
+}
+
+void wide_faults(Pair& p) {
+    struct FaultCase { Bytes op; Va at; unsigned rights, reason; };
+    for (const auto& test : {
+        FaultCase{{0xf0,0x0f,0xc7,0x0f},end-4,Read | Write,Write},
+        FaultCase{{0xf0,0x48,0x0f,0xc7,0x0f},data+1,Read | Write,0xc0000005},
+        FaultCase{{0x48,0x0f,0xc7,0x0f},data,Read,Write},
+        FaultCase{{0x48,0x0f,0xc7,0x0f},data,Write,Read},
+        FaultCase{{0x48,0x0f,0xc7,0x0f},data,Read | Write | Guard,Write},
+        FaultCase{{0x0f,0xae,0x3f},end,Read | Write,Read},
+        FaultCase{{0x0f,0xae,0x3f},data,Write,Read},
+        FaultCase{{0x0f,0xc7,0xcf},data,Read | Write,0xc000001d}}) {
+        Bytes block{0x83,0xc3,1};
+        block.insert(block.end(),test.op.begin(),test.op.end());
+        block.insert(block.end(),{0x31,0xc0});
+        p.install(block);
+        for (auto engine : {&p.interp,&p.jit}) {
+            auto& memory = engine == &p.interp ? p.reference : p.translated;
+            const auto snapshot = memory.read<std::array<std::uint8_t,page_size>>(data);
+            memory.protect(data,page_size,test.rights);
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.gpr[Rax] = 0x9876543210;
+            cpu.gpr[Rdx] = 0x7070707070707070;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rdi] = test.at;
+            const auto before = engine->counters().instructions();
+            bool caught = false;
+            try {
+                if (engine == &p.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const MemoryFault& e) {
+                caught = e.address == (test.at >= end-4 ? end : test.at) && e.access == test.reason &&
+                         e.guard == bool(test.rights & Guard);
+            } catch (const CpuFault& e) {
+                caught = e.address == code + 3 && e.code == test.reason;
+            }
+            memory.protect(data,page_size,Read | Write);
+            check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+                  cpu.gpr[Rax] == 0x9876543210 && cpu.gpr[Rdx] == 0x7070707070707070 &&
+                  engine->counters().instructions() == before + 1 &&
+                  memory.read<std::array<std::uint8_t,page_size>>(data) == snapshot,
+                  "imprecise compare-exchange or cache flush fault");
+        }
+    }
+}
+
+void wide_concurrency(Pair& p) {
+    p.install({0xf0,0x48,0x0f,0xc7,0x0f}); // LOCK CMPXCHG16B [rdi]
+    p.place(data,0);
+    p.place(data + 8,UINT64_MAX);
+    // Each successful writer increments a 64-bit sequence and stores its
+    // complement in the same operation. Even failed comparisons must never
+    // observe halves belonging to two different writes.
+    std::array<bool,2> ok{};
+    auto worker = [&](unsigned id) {
+        Engine engine(p.translated,Mode::Jit);
+        Cpu cpu;
+        cpu.gpr[Rdi] = data;
+        cpu.gpr[Rdx] = UINT64_MAX;
+        unsigned successes{};
+        for (unsigned attempt = 0; attempt < 8192 && successes < 2048; ++attempt) {
+            cpu.gpr[Rbx] = cpu.gpr[Rax] + 1;
+            cpu.gpr[Rcx] = ~cpu.gpr[Rbx];
+            cpu.rip = code;
+            engine.step(cpu,1);
+            if (cpu.gpr[Rax] != ~cpu.gpr[Rdx]) return;
+            if (cpu.rflags & 64) {
+                ++successes;
+                cpu.gpr[Rax] = cpu.gpr[Rbx];
+                cpu.gpr[Rdx] = cpu.gpr[Rcx];
+            }
+        }
+        ok[id] = successes == 2048 && !engine.counters().fallback;
+    };
+    std::thread thread(worker,1);
+    worker(0);
+    thread.join();
+    check(ok[0] && ok[1] && p.translated.read<Va>(data) == 4096 &&
+          p.translated.read<Va>(data+8) == ~Va{4096}, "concurrent paired compare-exchange");
+}
+
 void randomized(Pair& p) {
     std::mt19937_64 random(0xb17'5eed);
     std::vector<Bytes> forms{{0x0f,0xc0,0xe0},{0x0f,0xb0,0xe3},{0x86,0xc4},{0x49,0x90},
-                             {0xf0,0x00,0x21},{0xf0,0x0f,0xc0,0x21},{0xf0,0x0f,0xb0,0x21}};
+                             {0xf0,0x00,0x21},{0xf0,0x0f,0xc0,0x21},{0xf0,0x0f,0xb0,0x21},
+                             {0x0f,0xc7,0x0f},{0xf0,0x0f,0xc7,0x0f},{0x48,0x0f,0xc7,0x0f},
+                             {0xf0,0x48,0x0f,0xc7,0x0f}};
     for (auto prefix : {Bytes{},Bytes{0x66},Bytes{0x48}}) {
         for (Bytes suffix : {Bytes{0x87,0x11},Bytes{0x0f,0xb1,0xd3},Bytes{0x0f,0xc1,0xd3},
                              Bytes{0x0f,0xa3,0x11},Bytes{0x0f,0xab,0xd3},Bytes{0x0f,0xb3,0xd3},
@@ -148,13 +317,23 @@ void randomized(Pair& p) {
     const auto start = std::chrono::steady_clock::now();
     for (const auto& bytes : forms) {
         p.install(bytes);
+        const auto instruction = decode(p.reference,code);
         for (int i = 0; i < 256; ++i) {
             Cpu cpu;
             for (auto& r : cpu.gpr) r = random();
             cpu.rflags |= random() & 0x8d5;
-            cpu.gpr[Rcx] = data + 41;
-            cpu.gpr[Rdx] = i - 128;
-            p.place(cpu.gpr[Rcx],i % 3 ? random() : cpu.gpr[Rax]);
+            if (instruction.op == Op::CmpxchgPair) {
+                const bool wide = instruction.dst.width == 128;
+                cpu.gpr[Rdi] = data + 64;
+                const auto lo = wide ? cpu.gpr[Rax] :
+                    std::uint32_t(cpu.gpr[Rax]) | (cpu.gpr[Rdx] << 32);
+                p.place(data + 64,i % 3 == 1 ? random() : lo);
+                p.place(data + 72,i % 3 == 2 ? random() : cpu.gpr[Rdx]);
+            } else {
+                cpu.gpr[Rcx] = data + 41;
+                cpu.gpr[Rdx] = i - 128;
+                p.place(cpu.gpr[Rcx],i % 3 ? random() : cpu.gpr[Rax]);
+            }
             p.compare(cpu);
         }
     }
@@ -207,8 +386,12 @@ int main() try {
     Pair pair;
     known(pair);
     cpuid(pair);
+    timestamps_and_flush(pair);
+    wide_compare_exchange(pair);
+    wide_faults(pair);
     randomized(pair);
     fault_and_concurrency(pair);
+    wide_concurrency(pair);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"atomic JIT: %s\n",e.what());

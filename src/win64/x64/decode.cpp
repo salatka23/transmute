@@ -26,7 +26,7 @@ Operand literal(Word value, unsigned width) {
 bool lockable(Op op) {
     switch (op) {
     case Op::Add: case Op::Adc: case Op::Sub: case Op::Sbb:
-    case Op::And: case Op::Or: case Op::Xor: case Op::Xadd: case Op::Cmpxchg:
+    case Op::And: case Op::Or: case Op::Xor: case Op::Xadd: case Op::Cmpxchg: case Op::CmpxchgPair:
     case Op::Inc: case Op::Dec: case Op::Not: case Op::Neg:
     case Op::Bts: case Op::Btr: case Op::Btc: case Op::Xchg:
         return true;
@@ -396,6 +396,11 @@ private:
             if (rex_ & 8) d_.aux.imm = x87::wide_pointer;
             return;
         }
+        if (!d_.vex && !d_.rep && m.rm.kind == Kind::Mem && m.group == 7) {
+            auto address = m.rm;
+            address.width = 8;
+            return set(Op::Clflush,{},address); // CLFLUSH or CLFLUSHOPT
+        }
         if (!d_.vex && m.rm.kind == Kind::Reg && m.group >= 5) return set(Op::Fence);
         if (m.rm.kind != Kind::Mem || (m.group != 2 && m.group != 3)) fail();
         d_.variant = 0xae;
@@ -704,6 +709,11 @@ private:
             if (d_.rep == 0xf3) return binary(b & 1 ? Op::Lzcnt : Op::Tzcnt, w, true);
             return binary(b & 1 ? Op::Bsr : Op::Bsf, w, true);
         case 0xc0: case 0xc1: return binary(Op::Xadd, even_byte(b));
+        case 0xc7: {
+            const auto m = modrm(rex_ & 8 ? 128 : 64);
+            if (m.group != 1) fail();
+            return m.rm.kind == Kind::Mem ? set(Op::CmpxchgPair,m.rm) : set(Op::Ud2);
+        }
         default: return simd(b);
         }
     }

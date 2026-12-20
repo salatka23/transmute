@@ -270,6 +270,25 @@ std::uint64_t Memory::atomic_update(Va address, std::size_t bytes,
     return old;
 }
 
+Memory::Pair Memory::compare_exchange_pair(Va address, unsigned bytes, Pair expected, Pair replacement) {
+    if (bytes != 8 && bytes != 16) throw std::invalid_argument("invalid compare-exchange width");
+    std::lock_guard lock(impl_->mutex);
+    impl_->validate(address,bytes,Write);
+    Pair observed{};
+    impl_->load(address,observed.data(),bytes,Read);
+    if (bytes == 8) expected[1] = 0;
+    const auto& value = observed == expected ? replacement : observed;
+    impl_->store(address,value.data(),bytes);
+    return observed;
+}
+
+void Memory::flush_line(Va address) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->visit(address,1,Read,[&](Page& page, std::byte*, std::size_t) {
+        page.generation = ++impl_->epoch;
+    });
+}
+
 std::uint64_t Memory::generation(Va address) const {
     std::lock_guard lock(impl_->mutex);
     auto* store = impl_->find(address);

@@ -48,7 +48,7 @@ enum class Op : std::uint16_t {
     // decline a variant without treating it as an integer move or no-op.
     Simd, X87,
     Movbe, Adcx, Adox, Andn, Bextr, Blsi, Blsmsk, Blsr,
-    Bzhi, Mulx, Pdep, Pext, Rorx, Sarx, Shlx, Shrx
+    Bzhi, Mulx, Pdep, Pext, Rorx, Sarx, Shlx, Shrx, Clflush, CmpxchgPair
 };
 
 struct Decoded {
@@ -76,5 +76,7 @@ Decoded decode(const Memory& memory, std::uint64_t rip);
 void interpret(Cpu& cpu, Memory& memory, const Decoded& instruction);
 std::uint64_t effective_address(const Cpu& cpu, const Decoded& instruction, const Operand& operand);
 bool condition(std::uint64_t rflags, std::uint8_t cc);
+// The synthetic TSC counts monotonic nanoseconds, independent of host DVFS.
+std::uint64_t read_tsc() noexcept;
 
 } // namespace transmute::win64

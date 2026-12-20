@@ -204,6 +204,49 @@ class Emitter : public IntegerCode {
         check();
         mov(lhs,0);
     }
+    void exchange_pair(const Decoded& d) {
+        const bool wide = d.dst.width == 128;
+        address(d,d.dst,1);
+        mov(0,frame);
+        imm(2,d.dst.width/8);
+        load(lhs,cpu,reg(Rax));
+        load(rhs,cpu,reg(Rdx));
+        load(5,cpu,reg(Rbx));
+        load(6,cpu,reg(Rcx));
+        if (!wide) {
+            insert(lhs,rhs,32,32);
+            insert(5,6,32,32);
+            mov(rhs,zr);
+            mov(6,zr);
+        }
+        mov(3,lhs);
+        mov(4,rhs);
+        imm(7,d.rip);
+        // Only the checked compare/exchange crosses the native boundary.
+        // AAPCS64 returns the old pair in x0:x1, low word first.
+        static_assert(sizeof(Memory::Pair) == 16);
+        helper(offsetof(Frame,compare_exchange));
+        check();
+        rr(0x4a000000,9,0,lhs);
+        if (wide) {
+            rr(0x4a000000,10,1,rhs);
+            rr(0x2a000000,9,9,10);
+        }
+        emit(0xf100013f); // CMP x9,#0
+        emit(0x9a9f17e9); // CSET x9,EQ
+        load(aux,cpu,flags_at);
+        insert(aux,9,1,6);
+        store(aux,cpu,flags_at);
+        const auto success = mark();
+        emit(0x54000000); // B.EQ
+        if (!wide) {
+            extract(1,0,32,32);
+            mov(0,0,false);
+        }
+        store(0,cpu,reg(Rax));
+        store(1,cpu,reg(Rdx));
+        fix19(success,mark());
+    }
     void exchange(const Decoded& d) {
         const auto bits = d.dst.width;
         const bool memory = d.dst.kind == Kind::Mem;
@@ -518,7 +561,21 @@ class Emitter : public IntegerCode {
             break;
         case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: exchange(d); break;
         case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc: bit_operation(d); break;
+        case Op::CmpxchgPair: exchange_pair(d); break;
         case Op::Cpuid: cpuid(); break;
+        case Op::Rdtsc:
+            helper(offsetof(Frame,timestamp));
+            extract(1,0,32,32);
+            mov(0,0,false);
+            store(0,cpu,reg(Rax));
+            store(1,cpu,reg(Rdx));
+            break;
+        case Op::Clflush:
+            address(d,d.src,1);
+            mov(0,frame);
+            helper(offsetof(Frame,flush));
+            check();
+            break;
         case Op::Cwd:
             get(d,d.src,result);
             extract(result,result,1,d.src.width-1,true);
@@ -699,6 +756,7 @@ bool supported(const Decoded& d) {
     case Op::Call: case Op::Ret: case Op::Jmp: case Op::Jcc: case Op::Setcc: case Op::Cmov:
         return true;
     case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: case Op::Cpuid:
+    case Op::CmpxchgPair: case Op::Rdtsc: case Op::Clflush:
     case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc:
     case Op::Movbe: case Op::Adcx: case Op::Adox: case Op::Andn: case Op::Bextr: case Op::Blsi:
     case Op::Blsmsk: case Op::Blsr: case Op::Bzhi: case Op::Mulx: case Op::Pdep:
@@ -719,7 +777,7 @@ bool supported(const Decoded& d) {
 bool ends_block(const Decoded& d) {
     // Conservatively redispatch after a store. It may have just replaced
     // the very next instruction in an RWX guest allocation.
-    return branch(d.op) || d.op == Op::Push || d.op == Op::Pushf ||
+    return branch(d.op) || d.op == Op::Clflush || d.op == Op::Push || d.op == Op::Pushf ||
         (d.dst.kind == Kind::Mem && d.op != Op::Cmp && d.op != Op::Test);
 }
 

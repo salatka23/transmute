@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -67,6 +68,14 @@ public:
     // The transform runs under the memory lock and may not reenter Memory.
     std::uint64_t atomic_update(Va address, std::size_t bytes,
         const std::function<std::uint64_t(std::uint64_t)>& transform);
+
+    // The pair is an 8- or 16-byte little-endian value. Unused high
+    // words are zero for an 8-byte access. Both outcomes write back.
+    using Pair = std::array<Va,2>;
+    Pair compare_exchange_pair(Va address, unsigned bytes, Pair expected, Pair replacement);
+    // CLFLUSH requires read access to the addressed byte and invalidates
+    // the containing guest code page at the translation cache granularity.
+    void flush_line(Va address);
 
     // Translation tags must not be reused across writes, protection changes,
     // manual cache flushes or unmap/remap of the same guest code page.
