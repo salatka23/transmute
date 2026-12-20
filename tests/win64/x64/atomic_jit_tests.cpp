@@ -130,10 +130,10 @@ void cpuid(Pair& p) {
         cpu.gpr[Rax] = 0xd;
         cpu.gpr[Rcx] = 0xaa00'0000'0000'0000 | subleaf;
         p.compare(cpu);
-        check(cpu.gpr[Rax] == (subleaf == 0 ? 7 : subleaf == 1 ? 5 : subleaf == 2 ? 256 : 0) &&
-              cpu.gpr[Rbx] == (subleaf == 0 ? 832 : subleaf == 2 ? 576 : 0) &&
+        check(cpu.gpr[Rax] == (subleaf < 2 ? 7 : subleaf == 2 ? 256 : 0) &&
+              cpu.gpr[Rbx] == (subleaf < 2 ? 832 : subleaf == 2 ? 576 : 0) &&
               cpu.gpr[Rcx] == (subleaf == 0 ? 832 : 0) && !cpu.gpr[Rdx] && cpu.rflags == 0x8d7,
-              "CPUID XSTATE layout, XSAVEOPT, XGETBV1 or subleaf selection");
+              "CPUID XSTATE layout, XSAVEOPT, XSAVEC, XGETBV1 or subleaf selection");
     }
     cpu.gpr[Rax] = 0x80000001;
     p.compare(cpu);

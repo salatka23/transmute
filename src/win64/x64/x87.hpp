@@ -31,6 +31,7 @@ enum class Action : std::uint16_t {
 };
 inline constexpr unsigned wide_pointer = 1u << 20;
 inline constexpr unsigned optimize_init = 1u << 21;
+inline constexpr unsigned compact_layout = 1u << 22;
 inline constexpr unsigned xstate_size = 832;
 inline constexpr std::uint64_t xcr0 = 7; // x87, XMM and YMM upper halves
 inline constexpr auto count = static_cast<unsigned>(Action::Count);

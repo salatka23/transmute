@@ -1022,6 +1022,12 @@ private:
                 m.rm.width = 64;
                 return m.rm.kind == Kind::Reg ? set(Op::Rdpid,m.rm) : set(Op::Ud2);
             }
+            if (m.group == 4) {
+                if (d_.rep || short_ || m.rm.kind != Kind::Mem) return set(Op::Ud2);
+                x87_op(x87::Action::SaveExtended,m.rm,8*x87::xstate_size,true);
+                d_.aux.imm = x87::compact_layout | (rex_ & 8 ? x87::wide_pointer : 0);
+                return;
+            }
             if (m.group != 1) fail();
             return m.rm.kind == Kind::Mem ? set(Op::CmpxchgPair,m.rm) : set(Op::Ud2);
         }

@@ -115,23 +115,24 @@ void restore(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     std::memcpy(cpu.xmm,image.bytes.data()+160,sizeof(cpu.xmm));
 }
 
-// Intel SDM Vol. 1 sec. 13.7-8, standard (noncompacted) layout. Separate
-// ranges preserve software bytes and inaccessible, unselected components.
-// The header's XSTATE_BV is a masked read-modify-write on XSAVE.
+// Intel SDM Vol. 1 sec. 13.7-8, 13.10. YMM_Hi128 is the only supported
+// extended component, so it starts at offset 576 in both layouts.
+// XSAVE and XSAVEOPT merge XSTATE_BV. XSAVEC replaces both header words.
+constexpr U64 compact_bit = U64{1} << 63;
 struct Components {
     std::array<Memory::Slice,6> pieces{};
     unsigned count{};
 
-    Components(U64 requested, U64 present, bool saving) {
+    Components(U64 requested, U64 present, bool saving, bool compact) {
         const auto active = requested & present;
-        if (saving) pieces[count++] = {512,8,requested};
+        if (saving) pieces[count++] = compact ? Memory::Slice{512,16} : Memory::Slice{512,8,requested};
         if (active & 1) {
             pieces[count++] = {0,24};
             pieces[count++] = {32,128};
         }
-        // Even a YMM-only transfer includes MXCSR. Standard XRSTOR
-        // loads it independently of XSTATE_BV and ignores MXCSR_MASK.
-        if (requested & 6) pieces[count++] = {24,saving ? 8u : 4u};
+        // Only standard format transfers MXCSR on a YMM-only request.
+        // Neither restore form reads MXCSR_MASK.
+        if (compact ? active & 2 : requested & 6) pieces[count++] = {24,saving ? 8u : 4u};
         if (active & 2) pieces[count++] = {160,256};
         if (active & 4) pieces[count++] = {576,256};
     }
@@ -140,11 +141,12 @@ struct Components {
 };
 
 // Intel SDM Vol. 1 sec. 13.6. Determine XINUSE from current state instead
-// of instrumenting every register write. MXCSR is handled independently.
-U64 in_use(const Cpu& cpu) {
+// of instrumenting every register write. XSAVEC and XGETBV(1) include
+// nonreset MXCSR when determining whether the SSE component is active.
+U64 in_use(const Cpu& cpu, bool include_mxcsr) {
     constexpr std::array<std::uint8_t,256> zero{};
     U64 active = cpu.x87 == X87State{} ? 0 : 1;
-    if (std::memcmp(cpu.xmm,zero.data(),zero.size())) active |= 2;
+    if ((include_mxcsr && cpu.mxcsr != 0x1f80) || std::memcmp(cpu.xmm,zero.data(),zero.size())) active |= 2;
     if (std::memcmp(cpu.ymm_hi,zero.data(),zero.size())) active |= 4;
     return active;
 }
@@ -154,24 +156,33 @@ void save_extended(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     Image<xstate_size> image;
     encode_legacy(cpu,controls,image);
     std::memcpy(image.bytes.data()+576,cpu.ymm_hi,sizeof(cpu.ymm_hi));
-    const auto active = in_use(cpu);
-    image.put(512,active);
+    const bool compact = controls & compact_layout;
+    const auto active = in_use(cpu,compact);
     const auto requested = cpu.gpr[Rax] & xcr0;
-    // XSAVEOPT skips initial components. Conservatively treat every
-    // non-initial component as modified, including after XRSTOR.
-    const auto present = controls & optimize_init ? active : xcr0;
-    memory.write_segments(at,image.bytes,Components(requested,present,true).ranges());
+    image.put(512,active & requested);
+    if (compact) image.put(520,compact_bit | requested);
+    // XSAVEOPT and XSAVEC skip initial components. Conservatively treat
+    // every non-initial component as modified, including after XRSTOR.
+    const auto present = controls & (optimize_init | compact_layout) ? active : xcr0;
+    memory.write_segments(at,image.bytes,Components(requested,present,true,compact).ranges());
 }
 
 void restore_extended(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     if (at & 63) throw CpuFault(0xc0000005,cpu.rip,"misaligned XRSTOR area");
     Image<xstate_size> image;
-    memory.read_segments(at,image.bytes,std::array{Memory::Slice{512,24}});
+    memory.read_segments(at,image.bytes,std::array{Memory::Slice{512,64}});
     const auto present = image.get<U64>(512);
-    if ((present & ~xcr0) || image.get<U64>(520) || image.get<U64>(528))
-        throw CpuFault(0xc0000005,cpu.rip,"invalid or compacted XRSTOR header");
+    const auto layout = image.get<U64>(520);
+    const bool compact = layout & compact_bit;
+    if (compact) {
+        if ((layout & ~(compact_bit | xcr0)) || (present & ~layout) ||
+            image.get<std::array<U64,6>>(528) != std::array<U64,6>{})
+            throw CpuFault(0xc0000005,cpu.rip,"invalid compacted XRSTOR header");
+    } else if ((present & ~xcr0) || layout || image.get<U64>(528)) {
+        throw CpuFault(0xc0000005,cpu.rip,"invalid standard XRSTOR header");
+    }
     const auto requested = cpu.gpr[Rax] & xcr0;
-    memory.read_segments(at,image.bytes,Components(requested,present,false).ranges());
+    memory.read_segments(at,image.bytes,Components(requested,present,false,compact).ranges());
     const auto mxcsr = image.get<U32>(24);
     if (mxcsr & ~0xffffu) throw CpuFault(0xc0000005,cpu.rip,"XRSTOR reserved MXCSR bits");
     // All checks precede any architectural update. An absent, requested
@@ -180,7 +191,9 @@ void restore_extended(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
         if (present & 1) decode_stack(cpu.x87,controls,image);
         else cpu.x87 = {};
     }
-    if (requested & 6) cpu.mxcsr = mxcsr;
+    if (compact) {
+        if (requested & 2) cpu.mxcsr = present & 2 ? mxcsr : 0x1f80;
+    } else if (requested & 6) cpu.mxcsr = mxcsr;
     if (requested & 2) std::memcpy(cpu.xmm,image.bytes.data()+160,sizeof(cpu.xmm));
     if (requested & 4) std::memcpy(cpu.ymm_hi,image.bytes.data()+576,sizeof(cpu.ymm_hi));
 }
@@ -526,7 +539,7 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     else if constexpr (op == Action::ReadXcr) {
         const auto selector = static_cast<U32>(cpu.gpr[Rcx]);
         if (selector > 1) throw CpuFault(0xc0000005,cpu.rip,"invalid XGETBV selector");
-        cpu.gpr[Rax] = selector ? in_use(cpu) | (cpu.mxcsr != 0x1f80 ? 2 : 0) : xcr0;
+        cpu.gpr[Rax] = selector ? in_use(cpu,true) : xcr0;
         cpu.gpr[Rdx] = 0;
     } else if constexpr (op == Action::WriteXcr) {
         throw CpuFault(0xc0000096,cpu.rip,"privileged XSETBV instruction");

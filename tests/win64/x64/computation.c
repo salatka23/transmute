@@ -62,7 +62,7 @@ static unsigned avx_state(void) {
     __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
     if (eax != 7 || edx) return 1;
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(13u), "c"(1u));
-    if (eax != 5 || ebx || ecx || edx) return 1; // XSAVEOPT and XGETBV(1)
+    if (eax != 7 || ebx != 832 || ecx || edx) return 1; // XSAVEOPT, XSAVEC, XGETBV(1)
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(13u), "c"(2u));
     if (eax != 256 || ebx != 576 || ecx || edx) return 1;
 
@@ -88,6 +88,13 @@ static unsigned avx_state(void) {
                      : "=m"(restored), "+m"(area) : "m"(changed), "a"(6u), "d"(0u) : "ymm7");
     if (area[512] != 6) return 1;
     for (int i = 0; i < 8; ++i) if (restored[i] != changed[i]) return 1;
+
+    // Compaction overwrites both header words. RFBM=6 selects SSE + AVX.
+    __asm__ volatile("vmovups %2, %%ymm7; xsavec64 %1; vxorps %%ymm7, %%ymm7, %%ymm7;"
+                     "xrstor64 %1; vmovups %%ymm7, %0"
+                     : "=m"(restored), "+m"(area) : "m"(lanes), "a"(6u), "d"(0u) : "ymm7");
+    if (area[512] != 6 || area[520] != 6 || area[527] != 0x80) return 1;
+    for (int i = 0; i < 8; ++i) if (restored[i] != lanes[i]) return 1;
     return 0;
 }
 
