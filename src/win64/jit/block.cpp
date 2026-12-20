@@ -705,7 +705,16 @@ class Emitter : public IntegerCode {
         case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc: bit_operation(d); break;
         case Op::CmpxchgPair: exchange_pair(d); break;
         case Op::Cpuid: cpuid(); break;
-        case Op::Rdtsc:
+        case Op::Rdpid:
+            mem(0xb9400000,result,cpu,offsetof(Cpu,tsc_aux),4);
+            put(d,result);
+            break;
+        case Op::Rdtsc: case Op::Rdtscp:
+            if (d.op == Op::Rdtscp) {
+                emit(0xd503399f); // DSB ISHLD, complete preceding loads before sampling
+                mem(0xb9400000,result,cpu,offsetof(Cpu,tsc_aux),4);
+                store(result,cpu,reg(Rcx));
+            }
             helper(offsetof(Frame,timestamp));
             extract(1,0,32,32);
             mov(0,0,false);
@@ -910,7 +919,7 @@ bool supported(const Decoded& d) {
     case Op::Call: case Op::Ret: case Op::Jmp: case Op::Jcc: case Op::Setcc: case Op::Cmov:
         return true;
     case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: case Op::Cpuid:
-    case Op::CmpxchgPair: case Op::Rdtsc: case Op::Clflush:
+    case Op::CmpxchgPair: case Op::Rdtsc: case Op::Rdtscp: case Op::Rdpid: case Op::Clflush:
 #if defined(__ARM_FEATURE_CRC32)
     case Op::Crc32:
 #endif

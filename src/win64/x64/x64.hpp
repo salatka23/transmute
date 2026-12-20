@@ -49,7 +49,7 @@ enum class Op : std::uint16_t {
     Simd, X87,
     Movbe, Adcx, Adox, Andn, Bextr, Blsi, Blsmsk, Blsr,
     Bzhi, Mulx, Pdep, Pext, Rorx, Sarx, Shlx, Shrx, Clflush, CmpxchgPair, Crc32,
-    Privileged, FastFail, Enter, Xlat
+    Privileged, FastFail, Enter, Xlat, Rdtscp, Rdpid
 };
 
 struct Decoded {

@@ -49,7 +49,7 @@ struct Pair {
         interp.step(cpu,1);
         jit.step(other,1);
         if (jit.counters().fallback || jit.counters().jit_instructions != before + 1 ||
-            cpu.rip != other.rip || cpu.rflags != other.rflags ||
+            cpu.rip != other.rip || cpu.rflags != other.rflags || cpu.tsc_aux != other.tsc_aux ||
             !std::equal(std::begin(cpu.gpr),std::end(cpu.gpr),std::begin(other.gpr)) ||
             reference.read<std::array<std::uint8_t,96>>(data) != translated.read<std::array<std::uint8_t,96>>(data)) {
             std::fprintf(stderr,"atomic bytes");
@@ -119,8 +119,8 @@ void cpuid(Pair& p) {
         cpu.gpr[Rcx] = 0xff00'0000'0000'0000 | subleaf;
         p.compare(cpu);
         check(!cpu.gpr[Rax] && cpu.gpr[Rbx] == (subleaf == 0 ? 0x80128u : 0) &&
-              !cpu.gpr[Rcx] && !cpu.gpr[Rdx] && cpu.rflags == 0x8d7,
-              "CPUID BMI1/2, ADX, AVX2 or structured subleaf selection");
+              cpu.gpr[Rcx] == (subleaf == 0 ? 1u << 22 : 0) && !cpu.gpr[Rdx] && cpu.rflags == 0x8d7,
+              "CPUID BMI1/2, ADX, AVX2, RDPID or structured subleaf selection");
     }
     cpu.gpr[Rax] = 8;
     p.compare(cpu);
@@ -137,7 +137,7 @@ void cpuid(Pair& p) {
     }
     cpu.gpr[Rax] = 0x80000001;
     p.compare(cpu);
-    check(cpu.gpr[Rdx] == (1 << 29) && cpu.gpr[Rcx] == 0x21, "long mode, LAHF and ABM");
+    check(cpu.gpr[Rdx] == ((1 << 29) | (1 << 27)) && cpu.gpr[Rcx] == 0x21, "long mode, RDTSCP, LAHF and ABM");
     p.install({0x0f,0x01,0xd0}); // XGETBV
     cpu.gpr[Rcx] = 0xffff'ffff'0000'0000;
     cpu.gpr[Rax] = cpu.gpr[Rdx] = UINT64_MAX;
@@ -195,6 +195,63 @@ void crc32c(Pair& p) {
     p.install({0xf2,0x4d,0x0f,0x38,0xf1,0xd3});
     p.compare(c);
     check(c.gpr[R10] == 0x679dfef3 && c.gpr[R11] == input,"CRC32C extended registers");
+}
+
+// Intel SDM Vol. 2, RDPID/RDTSCP. The synthetic IA32_TSC_AUX travels
+// with Cpu and remains separate from guest GPRs, flags and Darwin TLS.
+void identity(Pair& p) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto before = p.jit.counters();
+    const auto now = []() -> Va {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    for (unsigned reg = 0; reg < 16; ++reg) for (unsigned prefix = 0; prefix < 4; ++prefix) {
+        Bytes bytes{0xf3};
+        if (prefix & 1) bytes.push_back(0x66);
+        if (reg >= 8 || (prefix & 2)) bytes.push_back(0x40 | (reg >> 3) | ((prefix & 2) << 2));
+        bytes.insert(bytes.end(),{0x0f,0xc7,std::uint8_t(0xf8 | (reg & 7))});
+        p.install(bytes);
+        for (auto id : {0u,1u,7u,0xa5cc0023u,UINT32_MAX}) {
+            Cpu cpu;
+            cpu.tsc_aux = id;
+            cpu.rflags = 0xcd7;
+            for (auto& r : cpu.gpr) r = UINT64_MAX;
+            p.compare(cpu);
+            for (unsigned r = 0; r < 16; ++r)
+                check(cpu.gpr[r] == (r == reg ? Va{id} : UINT64_MAX), "RDPID result or register selection");
+            check(cpu.tsc_aux == id && cpu.rflags == 0xcd7 && cpu.rip == code+bytes.size(),
+                  "RDPID changed auxiliary state, flags or RIP");
+        }
+    }
+
+    p.install({0x0f,0x01,0xf9});
+    Va previous{};
+    for (unsigned i = 0; i < 256; ++i) {
+        const auto id = (i << 24) | (i & 7);
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.tsc_aux = id;
+            cpu.rflags = 0xcd7;
+            cpu.gpr[Rax] = cpu.gpr[Rcx] = cpu.gpr[Rdx] = cpu.gpr[Rbx] = UINT64_MAX;
+            const auto low = now();
+            engine->step(cpu,1);
+            const auto high = now();
+            const auto ticks = (cpu.gpr[Rdx] << 32) | cpu.gpr[Rax];
+            check(cpu.gpr[Rdx] <= UINT32_MAX && cpu.gpr[Rax] <= UINT32_MAX &&
+                  ticks >= low && ticks <= high && ticks >= previous &&
+                  cpu.gpr[Rcx] == id && cpu.tsc_aux == id && cpu.gpr[Rbx] == UINT64_MAX &&
+                  cpu.rflags == 0xcd7 && cpu.rip == code+3, "RDTSCP counter, TSC_AUX or state");
+            previous = ticks;
+        }
+    }
+    const auto c = p.jit.counters();
+    check(c.jit_instructions == before.jit_instructions+576 && !c.fallback,
+          "processor identity instruction did not run natively");
+    std::printf("identity jit=%llu bytes=%llu fallback=%llu %.3f ms\n",c.jit_instructions-before.jit_instructions,
+                c.code_bytes-before.code_bytes,c.fallback,
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
 }
 
 void timestamps_and_flush(Pair& p) {
@@ -467,6 +524,7 @@ void fault_and_concurrency(Pair& p) {
 int main() try {
     Pair pair;
     known(pair);
+    identity(pair);
     cpuid(pair);
     crc32c(pair);
     timestamps_and_flush(pair);

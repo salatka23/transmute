@@ -19,6 +19,7 @@ struct Cpu {
     std::uint64_t gs_base{};
     alignas(16) std::uint8_t xmm[16][16]{};
     std::uint32_t mxcsr{0x1f80};
+    std::uint32_t tsc_aux{}; // guest processor identity shared by RDTSCP, RDPID and Win32
     alignas(16) std::uint8_t ymm_hi[16][16]{};
     X87State x87{};
 };

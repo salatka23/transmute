@@ -96,6 +96,9 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     memory_.map(stack,size,Read|Write);
     memory_.map(teb,0x20000,Read|Write);
     t.cpu.gs_base = teb;
+    // Keep virtual CPU identity stable across host scheduling and callbacks.
+    // The guest topology exposes one group with eight logical processors.
+    t.cpu.tsc_aux = (id-1)&7;
     t.cpu.gpr[Rsp] = stack+size;
     t.cpu.rflags = 0x202;
     memory_.write(teb+8,stack+size);
@@ -175,6 +178,7 @@ std::uint32_t Runtime::run() try {
 bool Runtime::supports(std::string_view name) {
     constexpr std::string_view known[]{
         "ExitProcess","GetLastError","SetLastError","GetCurrentProcess","GetCurrentThread",
+        "GetCurrentProcessorNumber","GetCurrentProcessorNumberEx",
         "GetCurrentThreadId","GetCurrentProcessId","ReadFile","WriteFile",
         "GetCommandLineA","GetCommandLineW","GetModuleHandleA",
         "GetModuleHandleW","GetModuleHandleExA","GetModuleHandleExW","RtlPcToFileHeader",
@@ -212,6 +216,12 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
     if (name == "GetCurrentProcess") return ~Va{0};
     if (name == "GetCurrentThread") return ~Va{1};
     if (name == "GetCurrentProcessId") return ProcessApi::current_id();
+    if (name == "GetCurrentProcessorNumber") return t.cpu.tsc_aux;
+    if (name == "GetCurrentProcessorNumberEx") {
+        // PROCESSOR_NUMBER has a 16-bit group, 8-bit number and reserved byte.
+        memory_.write<unsigned>(c.arg(0),t.cpu.tsc_aux<<16);
+        return 0;
+    }
     if (name == "GetCurrentThreadId") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
     if (name == "GetCommandLineW") return command_w_;
     if (name == "GetCommandLineA") return command_a_;

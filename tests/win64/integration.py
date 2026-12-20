@@ -56,6 +56,7 @@ EXPECTED = {
     "desktop_services": b"GLU projection, serial team and offline devices OK\n",
     "crt_env": b"guest FILE and environment OK\r\nbinary LF\n",
     "crt_float": b"CRT decimal parsing, rounding and scalar math OK\n",
+    "processor": b"Eight virtual processors agree across x64, Win32 and thread creation\n",
     "crt_numbers": b"CRT integer ranges, bases and errno OK\n",
     "crt_strings": b"bounded CRT strings at 4 KiB page ends OK\n",
     "crt_startup": b"CRT heap, locks, argv, environment and exit tables OK\n",
@@ -140,6 +141,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert (Path(root) / "Users/Transmute/AppData/Roaming").is_dir()
             if image.stem == "once":
                 assert s["workers"] == 1 and s["callbacks"] == 2, s
+            if image.stem == "processor":
+                assert s["workers"] == 9 and s["cpu"]["tsc_aux"] == 0 and not s["exceptions"], s
             if image.stem == "stl_sync":
                 assert s["workers"] == 3 and not s["exceptions"], s
             if image.stem == "threads_tls":

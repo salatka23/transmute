@@ -38,7 +38,7 @@ Outcome execute(Engine& engine, Cpu& cpu) {
 
 bool equal_state(const Cpu& x, const Cpu& y) {
     return x.rip == y.rip && x.rflags == y.rflags && x.gs_base == y.gs_base && x.mxcsr == y.mxcsr &&
-           !std::memcmp(x.gpr,y.gpr,sizeof(x.gpr)) && !std::memcmp(x.xmm,y.xmm,sizeof(x.xmm)) &&
+           x.tsc_aux == y.tsc_aux && !std::memcmp(x.gpr,y.gpr,sizeof(x.gpr)) && !std::memcmp(x.xmm,y.xmm,sizeof(x.xmm)) &&
            !std::memcmp(x.ymm_hi,y.ymm_hi,sizeof(x.ymm_hi)) && x.x87 == y.x87;
 }
 
@@ -108,6 +108,7 @@ int main(int argc, char** argv) {
         initial.rflags |= random() & 0xcd5;
         initial.mxcsr = (random() & 0xffff) | (n & 1 ? 0x1f80 : 0);
         initial.gs_base = data;
+        initial.tsc_aux = 0xad000000u | n;
         for (auto& v : initial.xmm) for (auto& b : v) b = random();
         for (auto& v : initial.ymm_hi) for (auto& b : v) b = random();
         for (auto& b : bytes) b = random();
@@ -134,7 +135,7 @@ int main(int argc, char** argv) {
         try {
             const auto outcome = execute(interp,a), native = execute(jit,b);
             if (outcome.code) ++faults;
-            if (d.op == Op::Rdtsc) {
+            if (d.op == Op::Rdtsc || d.op == Op::Rdtscp) {
                 // Engines execute consecutively. RDTSC is ordered here
                 // but the two clock samples can differ by any duration.
                 const auto ticks = [](const Cpu& c) {
@@ -146,7 +147,8 @@ int main(int argc, char** argv) {
                 a.gpr[Rax] = b.gpr[Rax];
                 a.gpr[Rdx] = b.gpr[Rdx];
             }
-            if (outcome != native || !equal_state(a,b) || jit.counters().jit_blocks != before + 1 ||
+            if (outcome != native || !equal_state(a,b) || a.tsc_aux != initial.tsc_aux ||
+                jit.counters().jit_blocks != before + 1 ||
                 jit.counters().fallback || !equal_range<page_size>(reference,translated,code) ||
                 !equal_range<2*page_size>(reference,translated,data)) {
                 std::fprintf(stderr,"fault %#x@%#llx vs %#x@%#llx RIP %#llx/%#llx flags %#llx/%#llx MXCSR %#x/%#x\n",

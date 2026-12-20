@@ -190,10 +190,12 @@ void serialization() {
     m.write(scratch + 0x290, Byte{0x57});
     Cpu restored;
     restored.gs_base = 0x11220000;
+    restored.tsc_aux = 7;
     restored.ymm_hi[4][3] = 0xac;
     read_context(m, scratch, restored);
     check(restored.gpr[Rax] == 12 && restored.rip == caller && restored.gpr[Rsp] == sp &&
-          restored.xmm[15][0] == 0x57 && restored.gs_base == 0x11220000 && restored.ymm_hi[4][3] == 0xac,
+          restored.xmm[15][0] == 0x57 && restored.gs_base == 0x11220000 &&
+          restored.tsc_aux == 7 && restored.ymm_hi[4][3] == 0xac,
           "guest CONTEXT edits or non-CONTEXT state");
     m.write(scratch + 0x30, Word{0x100001}); // control only
     m.write(scratch + 0x78, Va{22});

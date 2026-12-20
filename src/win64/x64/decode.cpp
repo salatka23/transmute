@@ -872,6 +872,7 @@ private:
             case 0xd0: return x87_op(x87::Action::ReadXcr);
             case 0xd1: return x87_op(x87::Action::WriteXcr);
             case 0xf8: return set(Op::Privileged); // SWAPGS
+            case 0xf9: return set(Op::Rdtscp);
             default: fail();
             }
         case 0x06: case 0x08: case 0x09: // CLTS, INVD, WBINVD
@@ -949,7 +950,12 @@ private:
             return set(Op::Mov,m.rm,m.reg); // MOVNTI, normal write to coherent guest RAM
         }
         case 0xc7: {
-            const auto m = modrm(rex_ & 8 ? 128 : 64);
+            auto m = modrm(rex_ & 8 ? 128 : 64);
+            if (d_.rep == 0xf3 && m.group == 7) {
+                // In long mode RDPID writes a full GPR even with a 66h prefix.
+                m.rm.width = 64;
+                return m.rm.kind == Kind::Reg ? set(Op::Rdpid,m.rm) : set(Op::Ud2);
+            }
             if (m.group != 1) fail();
             return m.rm.kind == Kind::Mem ? set(Op::CmpxchgPair,m.rm) : set(Op::Ud2);
         }

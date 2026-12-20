@@ -536,8 +536,12 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
         break;
     }
     case Op::Cpuid: cpuid(cpu); break;
-    case Op::Rdtsc: {
+    case Op::Rdpid: write(cpu.tsc_aux); break;
+    case Op::Rdtsc: case Op::Rdtscp: {
+        // RDTSCP waits for preceding loads before sampling the counter.
+        if (d.op == Op::Rdtscp) std::atomic_thread_fence(std::memory_order_acquire);
         const Word ns = read_tsc();
+        if (d.op == Op::Rdtscp) cpu.gpr[Rcx] = cpu.tsc_aux;
         cpu.gpr[Rax] = static_cast<std::uint32_t>(ns);
         cpu.gpr[Rdx] = ns >> 32;
         break;
