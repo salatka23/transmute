@@ -1197,18 +1197,26 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         const std::uint64_t host_span = max_host - min_host;
         const std::uint64_t pc_span = max_pc - min_pc;
         const std::uint64_t min_seq = min_old_seq == UINT64_MAX ? 0 : min_old_seq;
+        ThreadState* const self = current_thread_state();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         for_each_thread_state([&](ThreadState& ts) {
             if (min_seq != 0 && ts.guest_inactive_seq.load(std::memory_order_acquire) < min_seq) return;
             GuestContext& ctx = *ts.ctx;
-            for (auto& slot : ctx.rsb) {
-                const auto h = reinterpret_cast<std::uint64_t>(slot.host_entry);
-                if (h - min_host > host_span) continue;
-                for (const auto& rp : replaced)
-                    if (slot.guest_return == rp.pc && slot.host_entry == rp.old_host) {
-                        slot.host_entry = rp.host;
-                        break;
-                    }
+            // Only rewrite software RSB host_entry in-place on the calling thread:
+            // mutating another running thread's live RSB slot races with its BL
+            // push ({guest_return, host_entry}) and could pair a new return PC with
+            // rp.host. Other threads' old tier-0 code remains valid until reclaim
+            // suspends all threads and scrubs RSBs safely.
+            if (&ts == self) {
+                for (auto& slot : ctx.rsb) {
+                    const auto h = reinterpret_cast<std::uint64_t>(slot.host_entry);
+                    if (h - min_host > host_span) continue;
+                    for (const auto& rp : replaced)
+                        if (slot.guest_return == rp.pc && slot.host_entry == rp.old_host) {
+                            slot.host_entry = rp.host;
+                            break;
+                        }
+                }
             }
             if (ctx.hw_rsb_free < kHwRsbEntries)
                 for (auto& gpc : ctx.hw_rsb_guest) {
