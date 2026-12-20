@@ -2,7 +2,7 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `c705b116` passed 165, failed 0, skipped 0 in 277.20 s. It includes Notepad++ editing, 7-Zip install and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. Through `14bac149` the deployment, floating-point, console, signal, file dialog and embedded Python suites also passed their targeted checks. The SDK 15.2 build ran 155 tests with 20 optional skips before the separate application pass covered all skipped cases and the real CLI. Run these commands from the repository root.
+**Latest clean Release gate** at `5c2a23c1` passed 192, failed 0, skipped 0 in 331.88 s. It includes Notepad++ editing, 7-Zip install and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. This gate includes the deployment, floating-point, console, signal, file dialog and embedded Python suites. Later commits have separate checks listed below. The SDK 15.2 build ran 155 tests with 20 optional skips before the separate application pass covered all skipped cases and the real CLI. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
@@ -179,6 +179,11 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `6a5de2bb`, `9b28d2a2`, `14bac149` | Button state, Open and Save dialogs, an isolated 80×25 text console, file types and shell images. File selection used 332 scripted events and checked 12,552 guest instructions per engine |
 | `5c2a23c1` | Win64 setjmp, longjmp and STATUS_LONGJUMP. Five successful paths, including unwind from a callback, plus a malformed buffer that must fail before cleanup. All 46 selected tests passed |
 | `b71ad4a8` | Host FPCR and FPSR isolation. The independent conversion check caught 304 discrepancies in 52,000 cases at the normal boundary. Two larger 104,000-case seeds passed after correction |
+| `ce26e55e`, `044678b6`, `4a6acd32` | IEEE underflow behavior, 230 SSE and AVX arithmetic forms with exact reference answers, x87 FXTRACT and FSCALE across all exponents, and 18-digit packed decimal round trips |
+| `9e836c37`, `be7f0954`, `d2f5837c` | MSVC FH3 metadata emitted by Clang, typed catches, copies, inheritance, rethrows and destructor order. Nested SEH crossed two native callbacks and left both initialization objects reusable. A separate EXE and rebased DLL completed three C++ exceptions in 591 JIT instructions without fallback |
+| `796335f2`, `8b561b65` | UTC conversion and calendar formatting over 376,565 days, per-thread buffers and registered class lifetimes across threads |
+| `1d825ac8`, `b06210da` | Cross-process registry enumeration, Unicode lengths, last-write times and old prefix migration. Real Windows CPython reads and writes named and default registry values in the disposable prefix |
+| `aa87593e` | Eight process-exit paths including a spinning main thread, blocked waits, nested callbacks, _exit and TerminateProcess. Full DWORD codes, caller TLS and detach order passed 512 repeated launches across both engines and 61 targeted tests |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
@@ -202,7 +207,7 @@ cmake --build build-sdk15 -j4
 ctest --test-dir build-sdk15 --output-on-failure
 ```
 
-For the sanitizer pass, instrument the entire runner and native test clients consistently. The selected checks passed 14/14 in 9.17 s at `a6449d2b`.
+For the sanitizer pass, instrument the entire runner and native test clients consistently. The first selection passed 14/14 in 9.17 s at `a6449d2b`. The expanded set including C++, SEH, signals and nonlocal jumps passed 21/21 in 12.45 s at `d2f5837c`.
 
 ```sh
 flags="-O1 -gline-tables-only -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
@@ -210,7 +215,7 @@ cmake -S . -B build-sanitized -G Ninja -DCMAKE_BUILD_TYPE=Debug -DTRANSMUTE_DARW
   -DCMAKE_CXX_FLAGS_DEBUG="$flags" -DCMAKE_OBJCXX_FLAGS_DEBUG="$flags"
 cmake --build build-sanitized -j4
 ctest --test-dir build-sanitized --output-on-failure \
-  -R '^win64_(m3_(stl_sync|filters|jit_smc)|m2_modules|x87_context|seh_tests|loader_(linked|lifecycle|datafile)|private_assembly|threads_tests|process_tests|vm_tests|streams_tests)$'
+  -R '^win64_(m3_(cxx_.*|jump|crt_signals|seh_callback|stl_sync|filters|jit_smc)|m2_modules|x87_context|seh_tests|loader_(linked|lifecycle|datafile)|private_assembly|threads_tests|process_tests|vm_tests|streams_tests)$'
 ```
 
 ## Paired performance
@@ -246,8 +251,8 @@ A separate set of 131,071-round loops showed how much performance still depends 
 
 ## Current blockers and next steps
 
-1. Extend MSVC C++ exception unwinding and object cleanup across guest callbacks. `vcruntime140.dll!_CxxThrowException` and `__CxxFrameHandler3` remain unimplemented.
-2. Improve common module, thread, registry, locale and GUI behavior. The installed 7-Zip File Manager on an owned ZIP reached `user32.dll!GetClassInfoW` after 581,877 JIT instructions and 137 callbacks. File dialogs remain scripted without hooks or custom templates. The console is virtual and has no terminal presentation or VT interpreter.
+1. Extend C++ runtime coverage to termination handlers and compressed `vcruntime140_1.dll!__CxxFrameHandler4` metadata. Verify independent cases for catch scopes within a catch and for cleanup during nested exceptional exits.
+2. Improve common module, thread, registry, locale and GUI behavior. The installed 7-Zip File Manager opening an owned ZIP reached a missing `SysListView32` control after 592,096 JIT instructions and three windows at `8b561b65`. File dialogs remain scripted without hooks or custom templates. The console is virtual and has no terminal presentation or VT interpreter.
 3. Exercise earlier macOS systems when available and expand quiet compute measurements to floating-point and vector-memory workloads. Only one physical Apple M1 has been exercised. Broader graphics, audio, COM, .NET, Electron, Chrome, games, installer families and general application compatibility remain open.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
