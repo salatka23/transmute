@@ -412,6 +412,40 @@ Token Metadata::virtual_target(const Method& target, Token actual) const {
     return target.token;
 }
 
+// ECMA-335 II.14.6.1. A local delegate is a sealed MulticastDelegate
+// subtype with runtime-supplied .ctor and Invoke. Framework Func and
+// Action have the same object model, with the signature given by arity.
+std::optional<Signature> Metadata::delegate(Token type, Word arguments) const {
+    Signature sig;
+    sig.instance = true;
+    if ((type >> 24) == 1) {
+        const auto name = type_name(type);
+        const auto suffix = arguments ? "`" + std::to_string(arguments) : std::string{};
+        const bool func = arguments && name == "System.Func" + suffix;
+        if (!func && name != "System.Action" + suffix) return {};
+        if (arguments > 16u + func) fail("invalid framework delegate arity");
+        for (Word i = 0; i < arguments - func; ++i) sig.args.push_back({Var,0,i});
+        sig.result = func ? Type{Var,0,arguments-1} : Type{Void};
+        return sig;
+    }
+    const auto parent = base(type);
+    if ((parent >> 24) != 1 || type_name(parent) != "System.MulticastDelegate") return {};
+    if (!(cell(2,type & 0xffffff,0) & 0x100) || arguments != arity(type))
+        fail("invalid delegate type");
+    const auto [start,end] = members(type,false);
+    Word found{};
+    for (Word i = start; i < end; ++i) {
+        if (string(cell(6,i,3)) != "Invoke") continue;
+        if (found || cell(6,i,0) || (cell(6,i,1)&7) != 3 || !(cell(6,i,2)&0x40))
+            fail("invalid delegate Invoke");
+        found = i;
+    }
+    if (!found) fail("missing delegate Invoke");
+    sig = signature(cell(6,found,4));
+    if (!sig.instance || sig.arity) fail("invalid delegate signature");
+    return sig;
+}
+
 Word Metadata::arity(Token type) const {
     const auto it = arities_.find(type);
     return it != arities_.end() ? it->second : 0;
@@ -466,6 +500,11 @@ Method Metadata::describe(Token token) const {
     m.token = token;
     if (table == 10) {
         m.owner = coded(cell(10,rid,0),Parent);
+        if ((m.owner >> 24) == 27) {
+            const auto closed = type_spec(m.owner);
+            if (closed.kind != Class && closed.kind != ValueType) fail("invalid MemberRef type");
+            m.owner = closed.token;
+        }
         m.name = string(cell(10,rid,1));
         m.signature = signature(cell(10,rid,2));
     } else if (table == 6) {
@@ -484,6 +523,9 @@ Method Metadata::describe(Token token) const {
             m.dll = string(cell(26,cell(28,row->second,3),0));
             m.symbol = string(cell(28,row->second,2));
             if (m.dll.empty() || m.symbol.empty()) fail("empty P/Invoke name");
+        } else if (!rva && (cell(6,rid,1)&7) == 3 && m.signature.instance &&
+                   (m.name == ".ctor" || m.name == "Invoke") && delegate(m.owner,arity(m.owner))) {
+            // Synchronous delegate entry points are implemented by the CLI.
         } else {
             if (!rva || (cell(6,rid,1) & 7)) fail("expected a managed IL method body");
             body(m,rva);

@@ -164,6 +164,14 @@ int main(int argc, char** argv) try {
     f.corrupt(il+8,Byte{0xdc},"endfinally outside cleanup");
     f.corrupt(il+11,std::uint16_t{0x1afe},"rethrow outside catch");
     f.corrupt(il+11,std::uint16_t{0x11fe},"endfilter outside filter");
+    // A method pointer is a symbolic CLI value. Conversion cannot turn
+    // it into a native pointer, number, or callable constructor.
+    Body pointer{0x03,0x30,1,0,8,0,0,0,0,0,0,0, 0xfe,6,6,0,0,6,0xd3,0x2a};
+    f.memory.write(body,pointer);
+    f.rejects("expected integer value");
+    f.corrupt(il+6,Byte{0x76},"expected integer value");
+    f.corrupt(il+1,Byte{7},"ldvirtftn of static method");
+    f.corrupt(il+2,Byte{8},"invalid method pointer target");
     f.memory.write(body,saved_body);
     f.rejects("instruction limit","100",32);
     f.rejects("instruction limit","100",1030);
@@ -200,7 +208,7 @@ int main(int argc, char** argv) try {
         allocations += result.allocations;
     }
     check(f.native_calls == 14,"native callback count");
-    std::printf("managed cases=14 rejected=48 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+    std::printf("managed cases=14 rejected=52 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
                 instructions,methods,f.native_calls,allocations,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;

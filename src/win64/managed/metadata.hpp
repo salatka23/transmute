@@ -82,6 +82,7 @@ public:
     Type type(Reader& in, unsigned depth = 0) const;
     Token owner(Token member) const;
     Token initializer(Token type) const;
+    std::optional<Signature> delegate(Token type, Word arguments) const;
     Word arity(Token type) const;
     Token member(Token token, bool field, std::vector<Type>& arguments) const;
     bool assignable(Token actual, Token expected) const;

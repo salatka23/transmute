@@ -17,10 +17,11 @@ using namespace detail;
 
 // CIL stack values are explicitly tagged. Object references index the
 // invocation's managed heap. No CIL integer can become a native pointer.
-enum class Kind { Int, Long, Native, Float, Ref, Handle, Argument, Local, Element, Field, Static, Box };
+enum class Kind { Int, Long, Native, Float, Ref, Handle, Function, Argument, Local, Element, Field, Static, Box };
 struct Value {
     Va bits{};
     Kind kind{};
+    bool operator==(const Value&) const = default;
     static Value i4(Word value) { return {value,Kind::Int}; }
     static Value ref(Va id = 0) { return {id,Kind::Ref}; }
     static Value address(Kind kind, Va owner, Word slot) { return {(owner << 32) | slot,kind}; }
@@ -224,7 +225,7 @@ std::string narrow(std::u16string_view text) {
 }
 
 struct Item {
-    enum Tag { Text, Sequence, Instance, Box, Exception } tag;
+    enum Tag { Text, Sequence, Instance, Box, Exception, Delegate } tag;
     std::string exception_type; // first framework base for user-defined exceptions
     Value inner = Value::ref();
     Token type{};
@@ -265,6 +266,7 @@ std::vector<bool> boundaries(Bytes code) {
 
 struct Context {
     std::vector<Type> method, owner;
+    bool operator==(const Context&) const = default;
     Type bind(Type t) const {
         const auto var = t.element ? t.element : t.kind;
         if (var != MethodVar && var != Var) return t;
@@ -281,6 +283,13 @@ class Machine {
     Va budget_;
     Result result_;
     std::deque<Item> heap_;
+    struct Function {
+        const Method* method;
+        Context context;
+        Value receiver;
+        bool operator==(const Function&) const = default;
+    };
+    std::deque<Function> functions_;
     std::map<Token,Value> literals_;
     struct ClosedType {
         Token definition;
@@ -382,7 +391,8 @@ class Machine {
     Word class_id(Token definition, const std::vector<Type>& arguments) {
         const auto key = std::pair{definition,arguments};
         if (const auto it = class_ids_.find(key); it != class_ids_.end()) return it->second;
-        if (arguments.size() != metadata_.arity(definition)) fail("generic class arity mismatch");
+        if (arguments.size() != metadata_.arity(definition) &&
+            !metadata_.delegate(definition,arguments.size())) fail("generic class arity mismatch");
         charge(sizeof(ClosedType)+2*arguments.size()*sizeof(Type));
         classes_.push_back({definition,arguments,{},false});
         const auto id = static_cast<Word>(classes_.size());
@@ -479,6 +489,11 @@ class Machine {
                 return false;
             }
             if (item.tag == Item::Sequence) return metadata_.type_name(expected.token) == "System.Array";
+            if (item.tag == Item::Delegate) {
+                if (classes_.at(item.type-1).definition == expected.token) return true;
+                const auto type = metadata_.type_name(expected.token);
+                return type == "System.Delegate" || type == "System.MulticastDelegate";
+            }
             return item.tag == Item::Instance &&
                    metadata_.assignable(classes_.at(item.type-1).definition,expected.token);
         }
@@ -656,7 +671,146 @@ class Machine {
         }
     }
 
+    // ldftn and ldvirtftn produce opaque indices. They cannot be supplied
+    // by native integers or converted to a host function address.
+    Value pointer(const Method& method, const Context& context, Value receiver) {
+        if ((method.flags & 0x400) || method.name == ".ctor" || method.name == ".cctor")
+            fail("invalid method pointer target");
+        charge(sizeof(Function) + sizeof(Type)*(context.owner.size()+context.method.size()));
+        functions_.push_back({&method,context,receiver});
+        return {functions_.size(),Kind::Function};
+    }
+    const Function& function(Value address) const {
+        if (address.kind != Kind::Function || !address.bits || address.bits > functions_.size())
+            fail("invalid method pointer");
+        return functions_[address.bits-1];
+    }
+    const Method& virtual_method(const Method& target, Value self, Context& next) {
+        const auto id = object(self,Item::Instance).type;
+        const auto& receiver = classes_.at(id-1);
+        if (!matches(self,{Class,0,target.owner}) ||
+            (target.owner == receiver.definition && next.owner != receiver.arguments))
+            fail("virtual receiver type mismatch");
+        const auto& resolved = metadata_.method(metadata_.virtual_target(target,receiver.definition));
+        if (resolved.signature != target.signature) fail("mismatched virtual slot");
+        if (resolved.owner == receiver.definition) next.owner = receiver.arguments;
+        return resolved;
+    }
+    static Signature bound_signature(Signature signature, const Context& context) {
+        signature.instance = false;
+        signature.arity = 0;
+        signature.result = context.bind(signature.result);
+        for (auto& t : signature.args) t = context.bind(t);
+        return signature;
+    }
+    Value bind_delegate(const Method& ctor, const Signature& invoke, const Context& context,
+                        const std::vector<Value>& args) {
+        if (ctor.signature != Signature{true,0,{Void},{{Object},{NativeInt}}} ||
+            args.size() != 2 || args[0].kind != Kind::Ref) fail("invalid delegate constructor");
+        const auto& target = function(args[1]);
+        const auto& method = *target.method;
+        if (target.receiver.bits && target.receiver != args[0]) fail("mismatched virtual target");
+        if (method.signature.instance) {
+            if (!args[0].bits) fault("System.ArgumentException","null delegate target");
+            if (!matches(args[0],{Class,0,method.owner})) fail("invalid delegate target");
+        } else if (args[0].bits) fail("unsupported closed static delegate");
+        if (bound_signature(invoke,context) != bound_signature(method.signature,target.context))
+            fail("incompatible delegate signature");
+        const auto ref = allocate(Item::Delegate,class_id(ctor.owner,context.owner));
+        charge(sizeof(Value));
+        object(ref).elements.push_back(target.receiver == args[0] ? args[1] :
+                                       pointer(method,target.context,args[0]));
+        ++result_.methods;
+        return ref;
+    }
+    Value invoke_delegate(const Method& invoke, std::span<const Value> args, const Context& context,
+                          unsigned depth) {
+        const auto& item = object(args.front(),Item::Delegate);
+        const auto& type = classes_.at(item.type-1);
+        if (type.definition != invoke.owner || type.arguments != context.owner ||
+            metadata_.delegate(invoke.owner,context.owner.size()) != invoke.signature)
+            fail("invalid delegate invocation");
+        Value last;
+        // Invocation lists never mutate in place. A called method can
+        // replace its source delegate, throw, or invoke the list again.
+        for (const auto handle : item.elements) {
+            const auto& target = function(handle);
+            std::vector<Value> actual;
+            if (target.method->signature.instance) actual.push_back(target.receiver);
+            actual.insert(actual.end(),args.begin()+1,args.end());
+            last = call(*target.method,std::move(actual),depth+1,0,target.context);
+        }
+        return last;
+    }
+    Value delegate_api(const Method& m, std::span<const Value> args) {
+        const auto& name = m.name;
+        if (name == "GetInvocationList" && m.signature.instance && args.size() == 1) {
+            const auto& item = object(args.front(),Item::Delegate);
+            const auto refs = sequence(item.elements.size(),{Class,0,m.owner});
+            auto& out = object(refs).elements;
+            charge(item.elements.size()*sizeof(Value));
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                out[i] = allocate(Item::Delegate,item.type);
+                object(out[i]).elements.push_back(item.elements[i]);
+            }
+            return refs;
+        }
+        const bool compare = name == "op_Equality" || name == "op_Inequality";
+        if (m.signature.instance || args.size() != 2 ||
+            (!compare && name != "Combine" && name != "Remove"))
+            fail("unsupported delegate operation " + name);
+        const auto a = args[0], b = args[1];
+        if (a.kind != Kind::Ref || b.kind != Kind::Ref) fail("invalid delegate argument");
+        if (!a.bits || !b.bits) {
+            if (compare) return Value::i4((a == b) == (name == "op_Equality"));
+            return a.bits || name == "Remove" ? a : b;
+        }
+        const auto& left = object(a,Item::Delegate);
+        const auto& right = object(b,Item::Delegate);
+        const auto& x = left.elements;
+        const auto& y = right.elements;
+        auto equal = [&](Value p, Value q) { return function(p) == function(q); };
+        if (compare) {
+            const bool same = left.type == right.type && std::ranges::equal(x,y,equal);
+            return Value::i4(same == (name == "op_Equality"));
+        }
+        if (left.type != right.type) fault("System.ArgumentException","delegate type mismatch");
+        std::size_t cut = x.size(), skip{};
+        if (name == "Remove") {
+            if (y.size() > x.size()) return a;
+            // Delete only the last occurrence, including overlapping
+            // matches. Prefix lengths bound work even on repeated handlers.
+            std::vector<std::size_t> prefix(y.size());
+            for (std::size_t i = 1, n = 0; i < y.size(); ++i) {
+                while (n && !equal(y[i],y[n])) n = prefix[n-1];
+                if (equal(y[i],y[n])) ++n;
+                prefix[i] = n;
+            }
+            for (std::size_t i = 0, n = 0; i < x.size(); ++i) {
+                while (n && !equal(x[i],y[n])) n = prefix[n-1];
+                if (equal(x[i],y[n])) ++n;
+                if (n == y.size()) {
+                    cut = i+1-n;
+                    skip = n;
+                    n = prefix[n-1];
+                }
+            }
+            if (!skip) return a;
+            if (skip == x.size()) return Value::ref();
+        }
+        const auto count = x.size() + (skip ? 0 : y.size()) - skip;
+        charge(count*sizeof(Value));
+        const auto ref = allocate(Item::Delegate,left.type);
+        auto& out = object(ref).elements;
+        out.reserve(count);
+        out.insert(out.end(),x.begin(),x.begin()+cut);
+        if (skip) out.insert(out.end(),x.begin()+cut+skip,x.end());
+        else out.insert(out.end(),y.begin(),y.end());
+        return ref;
+    }
+
     Value external(const Method& m, std::span<const Value> args, Byte constraint) {
+        if (m.type == "System.Delegate" || m.type == "System.MulticastDelegate") return delegate_api(m,args);
         const auto& type = m.type;
         const auto& name = m.name;
         const auto kind = primitive(type);
@@ -778,6 +932,9 @@ class Machine {
             if (incoming.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
             ++result_.methods;
             if (m.flags & 0x400) fail("abstract method invocation");
+            if (m.name == "Invoke" && m.signature.instance && incoming.front().kind == Kind::Ref &&
+                object(incoming.front()).tag == Item::Delegate)
+                return invoke_delegate(m,incoming,context,depth);
             if ((m.token >> 24) == 6 && m.name != ".cctor" && (!m.signature.instance || m.name == ".ctor"))
                 initialize(class_id(m.owner,context.owner),false,depth);
             if (!m.dll.empty()) return native(m,incoming);
@@ -1019,7 +1176,7 @@ class Machine {
                 case 0x22: push(Value::fp(std::bit_cast<float>(in.number(4)))); break;
                 case 0x25: { const auto v = pop(); push(v); push(v); break; }
                 case 0x26: pop(); break;
-                case 0x28: case 0x6f: case 0x73: {
+                case 0x28: case 0x6f: case 0x73: case 0xfe06: case 0xfe07: {
                     Context next;
                     const auto open = metadata_.method_spec(in.number(4),next.method);
                     const auto token = metadata_.member(open,false,next.owner);
@@ -1027,6 +1184,13 @@ class Machine {
                     for (auto& t : next.owner) t = context.bind(t);
                     const auto& target = metadata_.method(token);
                     if (next.owner.empty() && metadata_.arity(target.owner)) next.owner = context.owner;
+                    if (op == 0xfe06 || op == 0xfe07) {
+                        if (op == 0xfe07 && !target.signature.instance) fail("ldvirtftn of static method");
+                        const auto self = op == 0xfe07 ? pop() : Value::ref();
+                        const auto& fn = op == 0xfe07 ? virtual_method(target,self,next) : target;
+                        push(pointer(fn,next,self));
+                        break;
+                    }
                     const bool create = op == 0x73;
                     if (create && (!target.signature.instance || target.name != ".ctor")) fail("invalid constructor");
                     if (op == 0x6f && !target.signature.instance) fail("callvirt of static method");
@@ -1036,6 +1200,10 @@ class Machine {
                     stack.resize(stack.size()-n);
                     Value self;
                     if (create) {
+                        if (auto invoke = metadata_.delegate(target.owner,next.owner.size())) {
+                            push(bind_delegate(target,*invoke,next,actual));
+                            break;
+                        }
                         if ((target.owner >> 24) == 2) {
                             if (metadata_.cell(2,target.owner & 0xffffff,0) & 0x80) fail("cannot instantiate abstract class");
                             self = allocate(Item::Instance,class_id(target.owner,next.owner));
@@ -1052,17 +1220,11 @@ class Machine {
                         } else object(actual.front());
                     }
                     const Method* resolved = &target;
-                    if (op == 0x6f && ((target.token >> 24) == 6 ||
-                        (actual.front().kind == Kind::Ref && object(actual.front()).tag == Item::Instance))) {
-                        const auto id = object(actual.front(),Item::Instance).type;
-                        const auto& receiver = classes_.at(id-1);
-                        if (!matches(actual.front(),{Class,0,target.owner}) ||
-                            (target.owner == receiver.definition && next.owner != receiver.arguments))
+                    if (op == 0x6f && actual.front().kind == Kind::Ref) {
+                        const auto tag = object(actual.front()).tag;
+                        if (tag == Item::Instance) resolved = &virtual_method(target,actual.front(),next);
+                        else if ((target.token >> 24) == 6 && (tag != Item::Delegate || target.name != "Invoke"))
                             fail("virtual receiver type mismatch");
-                        const auto slot = metadata_.virtual_target(target,receiver.definition);
-                        resolved = &metadata_.method(slot);
-                        if (resolved->signature != target.signature) fail("mismatched virtual slot");
-                        if (resolved->owner == receiver.definition) next.owner = receiver.arguments;
                     }
                     const auto value = call(*resolved,std::move(actual),depth+1,constrained,next);
                     constrained = 0;
@@ -1110,7 +1272,12 @@ class Machine {
                     else fault("System.InvalidCastException","invalid managed cast");
                     break;
                 }
-                case 0x76: push(Value::fp(static_cast<double>(pop().bits))); break;
+                case 0x76: {
+                    const auto value = pop();
+                    value.integer(); // conv.r.un accepts only integral stack types
+                    push(Value::fp(static_cast<double>(value.bits)));
+                    break;
+                }
                 case 0x70: case 0x71: case 0x81: case 0xfe15: {
                     const auto type = resolve_type(in.number(4),context);
                     if (op == 0xfe15) dereference(pop()) = initial(type);
@@ -1172,7 +1339,7 @@ class Machine {
                     const auto type = resolve_type(in.number(4),context);
                     const auto v = pop();
                     if (v.kind == Kind::Ref) { push(v); break; }
-                    if (v.address()) fail("cannot box a managed address");
+                    if (v.address() || v.kind == Kind::Function) fail("cannot box a managed address");
                     const auto ref = allocate(Item::Box);
                     heap_.back().content = type;
                     heap_.back().elements.push_back(v);
