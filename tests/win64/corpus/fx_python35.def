@@ -1,0 +1,18 @@
+LIBRARY python35.dll
+EXPORTS
+    Py_GetVersion
+    Py_GetPlatform
+    Py_IsInitialized
+    Py_InitializeEx
+    Py_SetPath
+    Py_SetProgramName
+    PyRun_SimpleString
+    Py_Finalize
+    PyErr_Occurred
+    PyMarshal_WriteLongToFile
+    PyMarshal_ReadLongFromFile
+    Py_NoSiteFlag DATA
+    Py_NoUserSiteDirectory DATA
+    Py_IsolatedFlag DATA
+    Py_IgnoreEnvironmentFlag DATA
+    Py_DontWriteBytecodeFlag DATA

@@ -223,3 +223,21 @@ add_test(NAME win64_corpus_crt_locale
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_crt_locale.exe" "${corpus_local}/crt_locale.txt" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_crt_locale PROPERTIES TIMEOUT 20)
+
+set(WIN64_PYTHON35 "${PROJECT_SOURCE_DIR}/artifacts/win64/blender279/python35.dll" CACHE FILEPATH
+    "Optional Windows x64 CPython 3.5.3 DLL from scripts/win64/fetch-python353.sh")
+set(WIN64_PYTHON353_SOURCE "${PROJECT_SOURCE_DIR}/artifacts/win64/python353/Python-3.5.3.tar.xz" CACHE FILEPATH
+    "Optional PSF source archive for CPython's matching pure Python standard library")
+win64_import_library(fx_python35 "${corpus_local}")
+win64_fixture(fx_python_embed SOURCE "${corpus_local}/python_embed.c" ENTRY entry
+    LIBS "${guest_dir}/fx_python35.lib" "${guest_dir}/fx_wide_streams.lib")
+add_test(NAME win64_python_version
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/python_embed.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_python_embed.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+        "${WIN64_PYTHON35}" "${WIN64_PYTHON353_SOURCE}" version)
+set_tests_properties(win64_python_version PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
+add_test(NAME win64_python_embed
+    COMMAND "${Python3_EXECUTABLE}" -B "${corpus_local}/python_embed.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_python_embed.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+        "${WIN64_PYTHON35}" "${WIN64_PYTHON353_SOURCE}" embed)
+set_tests_properties(win64_python_embed PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
