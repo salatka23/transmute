@@ -38,6 +38,8 @@ struct FileSpace {
     std::uint32_t allocation_unit{};
 };
 
+class ByteLocks;
+
 class File {
 public:
     ~File();
@@ -52,6 +54,9 @@ public:
     std::uint64_t size() const;
     FileInfo info() const;
     bool existed() const; // CREATE_ALWAYS / OPEN_ALWAYS last-error handling
+    ByteLocks& byte_locks();
+    void cancel_locks() noexcept;
+    void check_io(bool write, bool positioned, std::uint64_t offset, std::uint64_t length);
     void set_size(std::int64_t length);
     void truncate(); // SetEndOfFile at current offset
     void flush();

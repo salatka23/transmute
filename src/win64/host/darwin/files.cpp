@@ -1,4 +1,5 @@
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/byte_locks.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
@@ -242,6 +243,7 @@ struct File::Impl {
     bool existed;
     bool list_directory{};
     std::shared_ptr<Share> share;
+    std::unique_ptr<ByteLocks> locks;
     mutable std::mutex mutex;
 
     Impl(Descriptor handle, std::u16string name, AccessMode access, bool existed, unsigned allowed)
@@ -250,9 +252,21 @@ struct File::Impl {
         share = std::make_shared<Share>(Share{st.st_dev, st.st_ino, access.required, allowed});
     }
 
+    void check_io(bool write, bool positioned, std::uint64_t offset, std::uint64_t length) {
+        if (!length) return;
+        if (write && access.append) offset = static_cast<std::uint64_t>(details(fd.get()).st_size);
+        else if (!positioned) {
+            const auto at = lseek(fd.get(), 0, SEEK_CUR);
+            if (at < 0) fail("get file position for lock check");
+            offset = static_cast<std::uint64_t>(at);
+        }
+        locks->check(offset, length, write);
+    }
+
     std::size_t read(void* data, std::size_t size, bool positioned, std::uint64_t offset) {
         if (!access.read) throw FileError(5, "read access denied");
         if (offset > INT64_MAX) throw FileError(87, "invalid read offset");
+        check_io(false, positioned, offset, size);
         const auto n = std::min<std::size_t>(size, INT_MAX);
         ssize_t result;
         do {
@@ -265,6 +279,7 @@ struct File::Impl {
     std::size_t write(const void* data, std::size_t size, bool positioned, std::uint64_t offset) {
         if (!access.write && !access.append) throw FileError(5, "write access denied");
         if (offset > INT64_MAX || size > INT64_MAX - offset) throw FileError(87, "invalid write offset");
+        check_io(true, positioned, offset, size);
         std::size_t done = 0;
         while (done < size) {
             const auto* src = static_cast<const std::byte*>(data) + done;
@@ -283,6 +298,19 @@ struct File::Impl {
 File::File(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 File::~File() = default;
 int File::descriptor() const noexcept { return impl_->fd.get(); }
+
+ByteLocks& File::byte_locks() {
+    if (!impl_->access.read && !impl_->access.write && !impl_->access.append)
+        throw FileError(5, "file lock requires read or write access");
+    return *impl_->locks;
+}
+
+void File::cancel_locks() noexcept { impl_->locks->close(); }
+
+void File::check_io(bool write, bool positioned, std::uint64_t offset, std::uint64_t length) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->check_io(write, positioned, offset, length);
+}
 
 std::size_t File::read(void* data, std::size_t size) {
     std::lock_guard lock(impl_->mutex);
@@ -358,6 +386,7 @@ void File::set_times(std::uint64_t creation, std::uint64_t access, std::uint64_t
 
 struct Files::Impl {
     Descriptor drive;
+    std::shared_ptr<ByteLocks::Domain> lock_domain;
     dev_t device;
     Path cwd;
     std::mutex mutex;
@@ -507,6 +536,8 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     }
     auto object = std::make_unique<File::Impl>(std::move(fd), utf16(leaf.name), mode, leaf.exists, share);
     object->list_directory = list_directory;
+    if (!impl_->lock_domain) impl_->lock_domain = ByteLocks::domain(impl_->drive.get());
+    object->locks = std::make_unique<ByteLocks>(impl_->lock_domain, object->share->ino);
     impl_->shares.push_back(object->share);
     return std::shared_ptr<File>(new File(std::move(object)));
 }

@@ -153,3 +153,12 @@ add_test(NAME win64_corpus_sections
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/sections.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_sections.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_sections PROPERTIES TIMEOUT 65)
+
+win64_import_library(fx_byte_locks "${corpus_local}")
+win64_fixture(fx_byte_locks SOURCE "${corpus_local}/byte_locks.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_byte_locks.lib")
+add_test(NAME win64_corpus_byte_locks
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_byte_locks.exe" "${corpus_local}/byte_locks.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_byte_locks PROPERTIES TIMEOUT 20)

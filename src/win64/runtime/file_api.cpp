@@ -1,6 +1,7 @@
 #include "win64/runtime/file_api.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/byte_locks.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/nt_file.hpp"
 #include "win64/runtime/sections.hpp"
@@ -33,6 +34,7 @@ constexpr std::string_view paired[]{
 };
 constexpr std::string_view plain[]{
     "CreateIoCompletionPort", "SetFileCompletionNotificationModes", "GetOverlappedResult",
+    "LockFile", "LockFileEx", "UnlockFile", "UnlockFileEx",
     "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
     "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
@@ -232,6 +234,9 @@ Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports) {
     // Complete ordinary disk I/O synchronously in bounded chunks. Host
     // pointers never reach the guest and no untrusted count sizes an allocation.
     std::array<std::byte, 65536> chunk;
+    // A conflict in a later chunk must fail the entire transfer without
+    // modifying the guest buffer, cursor or earlier bytes on disk.
+    if (bytes > chunk.size()) file.check_io(write, overlap != 0, offset, bytes);
     Dword done{};
     while (done < bytes) {
         const auto n = std::min<std::size_t>(bytes - done, chunk.size());
@@ -292,6 +297,7 @@ struct FileApi::Impl {
     Files& files;
     std::mutex mutex;
     CompletionPorts ports;
+    bool stopping{};
     std::map<Va, Handle> handles;
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
     std::map<Va, std::shared_ptr<MemoryView>> views;
@@ -313,6 +319,45 @@ struct FileApi::Impl {
         auto it = handles.find(token);
         if (it == handles.end() || !std::holds_alternative<T>(it->second)) throw FileError(6, "bad file handle");
         return std::get<T>(it->second);
+    }
+
+    Va lock_file(std::string_view op, Request r) {
+        FilePtr file;
+        CompletionPorts::Binding completion;
+        {
+            std::lock_guard lock(mutex);
+            if (stopping) throw FileError(995, "lock operation cancelled");
+            auto& handle = get<OpenFile>(r.arg(0));
+            file = handle.file;
+            completion = handle.completion;
+        }
+        // A synchronous wait must not hold the file table mutex. Other guest
+        // threads must still be able to unlock or close either handle.
+        const bool acquire = op.starts_with("Lock"), extended = op.ends_with("Ex");
+        auto& m = r.call.memory;
+        auto pair = [&](unsigned low) -> Va { return r.dword(low) | (Va{r.dword(low+1)} << 32); };
+        const auto length = pair(extended && !acquire ? 2 : 3);
+        Va at{}, overlap{};
+        Dword flags = 3; // LockFile acquires exclusively and never waits.
+        if (extended) {
+            overlap = r.arg(acquire ? 5 : 4);
+            flags = acquire ? r.dword(1) : 0;
+            if (!overlap || r.dword(acquire ? 2 : 1) || (flags & ~3u))
+                throw FileError(87, "invalid extended lock arguments");
+            check_range(m, overlap, 32, Read);
+            check_range(m, overlap, 16, Write);
+            at = m.read<Va>(overlap + 16);
+            if (completion.overlapped && m.read<Va>(overlap + 24))
+                throw FileError(50, "overlapped file lock event unsupported");
+        } else at = pair(1);
+        auto& locks = file->byte_locks();
+        if (acquire) locks.acquire(at, length, flags & 2, flags & 1, completion.overlapped);
+        else locks.release(at, length);
+        if (extended) {
+            m.write(overlap, std::array<Va,2>{});
+            if (completion.port) ports.complete(completion, overlap, 0);
+        }
+        return 1;
     }
 
     Va section_handle(bool create, Request r) {
@@ -488,6 +533,7 @@ struct FileApi::Impl {
         if (op == "CloseHandle") {
             auto it = handles.find(r.arg(0));
             if (it == handles.end() || std::holds_alternative<Search>(it->second)) throw FileError(6, "bad handle");
+            if (auto* object = std::get_if<OpenFile>(&it->second)) object->file->cancel_locks();
             handles.erase(it);
             return 1;
         }
@@ -628,7 +674,13 @@ struct FileApi::Impl {
 
 FileApi::FileApi(Files& files) : impl_(std::make_unique<Impl>(files)) {}
 FileApi::~FileApi() = default;
-void FileApi::request_stop() { impl_->ports.request_stop(); }
+void FileApi::request_stop() {
+    impl_->ports.request_stop();
+    std::lock_guard lock(impl_->mutex);
+    impl_->stopping = true;
+    for (auto& [token, handle] : impl_->handles)
+        if (auto* file = std::get_if<OpenFile>(&handle)) file->file->cancel_locks();
+}
 
 bool FileApi::supports(std::string_view name) { return !operation(name).empty(); }
 
@@ -643,6 +695,8 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
             const auto handle = call.arg(0);
             if (handle < first_handle || handle >= handle_limit) return std::nullopt;
         }
+        if (op == "LockFile" || op == "UnlockFile" || op == "LockFileEx" || op == "UnlockFileEx")
+            return impl_->lock_file(op, Request{call, false});
         std::lock_guard lock(impl_->mutex);
         return impl_->invoke(op, Request{call, name.ends_with('W')});
     } catch (const FileError& e) {

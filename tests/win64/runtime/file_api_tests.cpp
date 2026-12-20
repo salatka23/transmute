@@ -2,10 +2,14 @@
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/files.hpp"
 
+#include <spawn.h>
+#include <sys/wait.h>
+
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <stdexcept>
 #include <thread>
@@ -195,6 +199,109 @@ void coherent_views(Process& p, const fs::path& prefix) {
     check(p("DeleteFileW", {path}), "delete after last section close");
 }
 
+void lock_child(const fs::path& prefix) {
+    Process p(prefix);
+    p.string(path, "locks.bin");
+    const auto h = p("CreateFileA", {path,rw,7,0,3,0,0});
+    check(h != invalid, "native child open");
+    check(!p("ReadFile", {h,data,4,count,0}) && p.last == 33 && !p.memory.read<unsigned>(count) &&
+          !p("WriteFile", {h,data,4,count,0}) && p.last == 33, "other process accessed exclusive bytes");
+    p.memory.write(overlap+16, Va{3});
+    check(!p("LockFileEx", {h,1,0,1,0,overlap}) && p.last == 33, "other process overlapping shared lock");
+    check(!p("UnlockFile", {h,2,0,4,0}) && p.last == 158, "foreign range release");
+    check(p("LockFile", {h,6,0,2,0}), "adjacent unrelated lock");
+    // Process teardown, without an explicit unlock, releases the adjacent lock.
+}
+
+void byte_locks(Process& p, const fs::path& prefix, char* executable) {
+    auto& m = p.memory;
+    p.string(path, "locks.bin");
+    const auto a = p("CreateFileA", {path,rw,7,0,2,0,0});
+    const auto b = p("CreateFileA", {path,read_only,7,0,3,0,0});
+    const auto metadata = p("CreateFileA", {path,0,7,0,3,0,0});
+    check(a != invalid && b != invalid && metadata != invalid, "open handles for byte locking");
+    check(!p("LockFile", {metadata,0,0,1,0}) && p.last == 5 && p("CloseHandle", {metadata}),
+          "metadata-only handles cannot lock data");
+    p.string(data, "abcdefgh");
+    check(p("WriteFile", {a,data,8,count,0}) && p("LockFile", {b,2,0,4,0}), "read-only exclusive lock");
+    const auto start = std::chrono::steady_clock::now();
+    pid_t pid{};
+    auto root = prefix.string();
+    char child[] = "--lock-child";
+    char* args[]{executable, child, root.data(), nullptr};
+    char* env[]{nullptr};
+    check(!posix_spawn(&pid, executable, nullptr, nullptr, args, env), "spawn native lock child");
+    int status{};
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "native lock child failed");
+    check(p("LockFile", {a,6,0,2,0}) && p("UnlockFile", {a,6,0,2,0}) &&
+          !p("LockFile", {a,5,0,1,0}) && p.last == 33, "child exit released only its own locks");
+    std::printf("lock_process_us=%.1f\n", std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - start).count());
+
+    m.write(overlap, std::array<Va,4>{});
+    check(!p("LockFileEx", {b,1,0,1,0,0x13fe1}) && p.last == 998 &&
+          !p("LockFile", {b,0,0,0,0}) && p.last == 87 &&
+          !p("LockFile", {b,0xfffffff0,0x7fffffff,24,0}) && p.last == 87,
+          "unsafe overlap / unrepresentable ranges");
+    // Installing the shared [0,8) piece by piece must roll back [0,2)
+    // when the same owner already has [2,6) and [6,8) is locked by a.
+    check(p("LockFile", {a,6,0,2,0}) && !p("LockFileEx", {b,1,0,8,0,overlap}) && p.last == 33 &&
+          p("LockFile", {a,0,0,2,0}) && p("UnlockFile", {a,0,0,2,0}) && p("UnlockFile", {a,6,0,2,0}),
+          "failed compound lock leaked a subrange");
+    check(p("LockFileEx", {b,1,0,8,0,overlap}) && p("LockFileEx", {b,1,0,8,0,overlap}) &&
+          p("UnlockFile", {b,0,0,8,0}) && !p("WriteFile", {a,data,8,count,overlap}) && p.last == 33 &&
+          p("UnlockFile", {b,0,0,8,0}) && p("WriteFile", {a,data,2,count,overlap}) &&
+          !p("ReadFile", {a,data,8,count,overlap}) && p.last == 33 && p("UnlockFile", {b,2,0,4,0}),
+          "duplicate shared locks and stronger exclusive remainder");
+    constexpr Va big = 0x100000;
+    m.map(big, 17 * page_size, Read | Write);
+    check(p("LockFile", {b,65536,0,1,0}) && !p("WriteFile", {a,big,65537,count,overlap}) && p.last == 33 &&
+          !m.read<unsigned>(count) && p("GetFileSize", {a,0}) == 8 && p("UnlockFile", {b,65536,0,1,0}),
+          "large locked transfer committed an earlier chunk");
+    m.unmap(big, 17 * page_size);
+
+    const auto async = p("CreateFileA", {path,rw,7,0,3,0x40000000,0});
+    check(async != invalid && p("LockFile", {b,0,0,4,0}) &&
+          !p("LockFileEx", {async,2,0,4,0,overlap}) && p.last == 50 &&
+          !p("LockFileEx", {async,3,0,4,0,overlap}) && p.last == 33 &&
+          p("UnlockFile", {b,0,0,4,0}), "unsupported asynchronous waits or immediate conflict");
+    const auto port = p("CreateIoCompletionPort", {async,0,313,1});
+    check(port && p("LockFileEx", {async,3,0,4,0,overlap}) &&
+          p("GetQueuedCompletionStatus", {port,count,result,result+8,0}) &&
+          !m.read<unsigned>(count) && m.read<Va>(result) == 313 && m.read<Va>(result+8) == overlap &&
+          p("CloseHandle", {async}) && p("CloseHandle", {port}), "immediate overlapped lock completion");
+    const auto perf = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < 1000; ++i)
+        check(p("LockFile", {a,0,0,8,0}) && p("UnlockFile", {a,0,0,8,0}), "lock cycle");
+    std::printf("lock_unlock_1000_us=%.1f\n", std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - perf).count());
+    for (unsigned action = 0; action < 3; ++action) {
+        Process waiter(prefix);
+        waiter.string(path, "locks.bin");
+        const auto h = waiter("CreateFileA", {path,rw,7,0,3,0,0});
+        check(h != invalid && p("LockFile", {b,0,0,4,0}), "wait precondition");
+        std::promise<void> entered;
+        auto future = std::async(std::launch::async, [&] {
+            std::array<Va,6> args{h,2,0,4,0,overlap};
+            Call call(waiter.memory,args);
+            entered.set_value();
+            auto result = waiter.api.dispatch("LockFileEx",call);
+            return std::pair{result, call.error()};
+        });
+        entered.get_future().wait();
+        check(future.wait_for(std::chrono::milliseconds(12)) == std::future_status::timeout, "did not block");
+        if (action == 0) check(p("UnlockFile", {b,0,0,4,0}), "release waiting lock");
+        if (action == 1) check(waiter("CloseHandle", {h}), "close waiting lock");
+        if (action == 2) waiter.api.request_stop();
+        check(future.wait_for(std::chrono::seconds(2)) == std::future_status::ready, "lock waiter hung");
+        auto [outcome,error] = future.get();
+        check(action == 0 ? outcome == 1 : (outcome == 0 && error == 995), "wrong lock wait status");
+        if (action != 0) check(p("UnlockFile", {b,0,0,4,0}), "locked after cancellation");
+    }
+    check(p("CloseHandle", {a}) && p("CloseHandle", {b}) && p("DeleteFileA", {path}), "lock cleanup");
+}
+
 void blocked_ports(Process& p) {
     auto& m = p.memory;
     for (bool shutdown : {false,true}) {
@@ -267,6 +374,10 @@ void time_and_paths(Process& p) {
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 3 && std::string_view(argv[1]) == "--lock-child") {
+        lock_child(argv[2]);
+        return 0;
+    }
     Scratch scratch(argc > 1 ? fs::path(argv[1]) : fs::current_path());
     const auto root = scratch.path / "drive-c";
     Process p(root);
@@ -280,6 +391,7 @@ int main(int argc, char** argv) try {
     views(p);
     coherent_views(p, root);
     time_and_paths(p);
+    byte_locks(p, root, argv[0]);
     blocked_ports(p);
     std::printf("file_api_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());
