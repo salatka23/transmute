@@ -402,6 +402,108 @@ void horizontal(Pair& p) {
           cpu.ymm_hi[0][15] == 0x9a,"HADDPD NaN result and legacy lane preservation");
 }
 
+void dot_products(Pair& p) {
+    // Powers of two make the masked dot product equal to the numeric
+    // value of the high nibble. Masking a result never suppresses a multiply.
+    for (unsigned control = 0; control < 256; ++control) {
+        const auto mask = static_cast<std::uint8_t>(control);
+        const Bytes packed{0xc4,0xe3,0x6d,0x40,0xc1,mask};
+        p.install(packed);
+        Cpu cpu;
+        cpu.rflags = 0x8d7;
+        const float low[]{1,2,4,8}, high[]{16,32,64,128}, ones[]{1,1,1,1};
+        std::memcpy(cpu.xmm[2],low,16);
+        std::memcpy(cpu.ymm_hi[2],high,16);
+        std::memcpy(cpu.xmm[1],ones,16);
+        std::memcpy(cpu.ymm_hi[1],ones,16);
+        p.compare(cpu,packed);
+        for (unsigned i = 0; i < 4; ++i) {
+            const float target = control & (1u << i) ? control >> 4 : 0;
+            const float upper = target * 16;
+            check(get<std::array<float,4>>(cpu,0)[i] == target &&
+                  !std::memcmp(cpu.ymm_hi[0]+4*i,&upper,4) &&
+                  cpu.rflags == 0x8d7 && cpu.mxcsr == 0x1f80, "VDPPS input/output mask or lane boundary");
+        }
+        const Bytes doubles{0x66,0x0f,0x3a,0x41,0xc1,mask};
+        p.install(doubles);
+        const double a[]{1,2}, b[]{1,1};
+        std::memcpy(cpu.xmm[0],a,16);
+        std::memcpy(cpu.xmm[1],b,16);
+        std::memset(cpu.ymm_hi[0],0x57,16);
+        p.compare(cpu,doubles);
+        for (unsigned i = 0; i < 2; ++i) {
+            const double target = control & (1u << i) ? (control >> 4) & 3 : 0;
+            check(get<std::array<double,2>>(cpu,0)[i] == target &&
+                  cpu.ymm_hi[0][15] == 0x57 && cpu.mxcsr == 0x1f80, "DPPD ignores unused mask bits");
+        }
+    }
+    const Bytes dot{0x66,0x0f,0x3a,0x40,0xc1,0xf1};
+    p.install(dot);
+    Cpu cpu;
+    const float a[]{0x1p25f,1,-0x1p25f,1}, ones[]{1,1,1,1};
+    std::memcpy(cpu.xmm[0],a,16);
+    std::memcpy(cpu.xmm[1],ones,16);
+    p.compare(cpu,dot);
+    check(get<unsigned>(cpu,0) == 0 && cpu.mxcsr == 0x1fa0,
+          "DPPS pairwise sums must round separately before cancellation");
+    const Bytes selected{0xc4,0xe3,0x69,0x41,0xc1,0x11};
+    p.install(selected);
+    const Va raw[]{0x3ff0000000000000,0x7ff0000000000042};
+    std::memcpy(cpu.xmm[2],raw,16);
+    std::memcpy(cpu.xmm[1],raw,16);
+    cpu.mxcsr = 0x1f00;
+    p.compare(cpu,selected);
+    check(get<double>(cpu,0) == 1 && cpu.mxcsr == 0x1f00 && !cpu.ymm_hi[0][15],
+          "VDPPD masked-off SNaNs must not raise invalid");
+    cpu = {};
+    p.install(dot);
+    put(cpu,0,0x7f800123u);
+    put(cpu,1,1.0f);
+    p.compare(cpu,dot);
+    check(get<unsigned>(cpu,0) == 0x7fc00123 && cpu.mxcsr == 0x1f81,
+          "DPPS signaling NaN payload and sticky invalid");
+    for (unsigned mode : {0x1f80,0x1fc0,0x9f80,0x9fc0}) {
+        cpu = {};
+        put(cpu,0,0x00800000u);
+        put(cpu,1,0.5f);
+        cpu.mxcsr = mode;
+        p.compare(cpu,dot);
+        check(get<unsigned>(cpu,0) == (mode == 0x1f80 ? 0x00400000u : 0u) &&
+              cpu.mxcsr == (mode | (mode & 0x8000 ? 0x30u : mode & 64 ? 0u : 2u)),
+              "DPPS must apply DAZ and FTZ at intermediate arithmetic stages");
+    }
+}
+
+void dot_faults(Pair& p) {
+    for (bool memory : {false,true}) {
+        // The entire m256 is read even with mask zero. The same output
+        // mask in a register operation must still report an enabled 0*inf.
+        const std::uint8_t rm = memory ? 0x01 : 0xc1;
+        const std::uint8_t mask = memory ? 0 : 0x10;
+        p.install({0x83,0xc3,1,0xc4,0xe3,0x6d,0x40,rm,mask,0x31,0xc0});
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu cpu;
+            cpu.rip = code;
+            cpu.gpr[Rbx] = 0x7fffffff;
+            cpu.gpr[Rcx] = data + page_size - 16;
+            cpu.mxcsr = 0x1f00;
+            cpu.xmm[0][1] = 0x91;
+            cpu.ymm_hi[0][7] = 0x63;
+            const auto infinity = 0x7f800000u;
+            std::memcpy(cpu.ymm_hi[1],&infinity,4);
+            bool caught = false;
+            try {
+                if (engine == &p.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const CpuFault& e) { caught = !memory && e.address == code+3 && e.code == 0xc0000090; }
+            catch (const MemoryFault& e) { caught = memory && e.address == data+page_size && e.access == Read; }
+            check(caught && cpu.rip == code+3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
+                  cpu.xmm[0][1] == 0x91 && cpu.ymm_hi[0][7] == 0x63 && cpu.mxcsr == (memory ? 0x1f00u : 0x1f01u),
+                  "VDPPS protected read or upper half unmasked invalid");
+        }
+    }
+}
+
 void fault(Pair& p) {
     // Preceding arithmetic must retire, faulting DIVSD must not commit, and
     // a later XOR must not erase the old flags during dead-flag elimination.
@@ -549,6 +651,14 @@ void randomized(Pair& p) {
             Bytes{0xc5,0xff,0xe6,0xc1},Bytes{0xc5,0xfd,0xe6,0xc1},
             Bytes{0xc5,0xfd,0x5b,0x01},Bytes{0xc5,0xfe,0x5b,0x01},
             Bytes{0xc5,0xff,0xe6,0x01},Bytes{0xc5,0xfd,0xe6,0x01}}) forms.push_back(bytes);
+    for (std::uint8_t mask : {0,0x11,0x21,0x32,0x54,0x83,0xc1,0xf0,0xf1,0xff}) {
+        forms.push_back({0x66,0x0f,0x3a,0x40,0xc1,mask});
+        forms.push_back({0x66,0x0f,0x3a,0x41,0xc1,mask});
+        forms.push_back({0xc4,0xe3,0x69,0x40,0xc1,mask});
+        forms.push_back({0xc4,0xe3,0x69,0x41,0xc1,mask});
+        forms.push_back({0xc4,0xe3,0x6d,0x40,0xc0,mask});
+        forms.push_back({0xc4,0xe3,0x6d,0x40,0x01,mask});
+    }
     for (std::uint8_t index = 0; index < 32; ++index) {
         forms.push_back({0xc5,0xf4,0xc2,0xc2,index});
         forms.push_back({0xc5,0xf5,0xc2,0xc2,index});
@@ -597,6 +707,8 @@ int main() try {
     fused(pair);
     packed_conversion(pair);
     horizontal(pair);
+    dot_products(pair);
+    dot_faults(pair);
     randomized(pair);
     fault(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON FP JIT");

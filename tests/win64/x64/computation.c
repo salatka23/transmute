@@ -31,5 +31,8 @@ unsigned entry(void) {
     float dot = 0.0f;
     for (int i = 0; i != 8; ++i) dot += acc[i];
     // Exactly sum((i % 17 - 8) * (i % 13 + 8) for i in range(1024)) / 128.
-    return dot == -410.0f / 128.0f ? 0 : 5;
+    if (dot != -410.0f / 128.0f) return 5;
+    const f32x8 ones = {1,1,1,1,1,1,1,1};
+    const f32x8 sums = __builtin_ia32_dpps256(acc,ones,0xf1);
+    return sums[0] + sums[4] == dot && sums[1] == 0.0f && sums[7] == 0.0f ? 0 : 6;
 }

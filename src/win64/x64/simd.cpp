@@ -476,7 +476,25 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
     const bool scalar = prefix == 0xf2 || prefix == 0xf3;
     const unsigned lanes = d.vector_bits / 8 / sizeof(T);
     Vector out;
-    if (d.simd_map == 3) {
+    if (d.simd_map == 3 && (op == 0x40 || op == 0x41)) {
+        // DPPS/DPPD evaluate selected multiplies and a pairwise tree of
+        // separately rounded additions. The output mask is applied last.
+        constexpr unsigned count = 16/sizeof(T);
+        const auto control = d.aux.imm;
+        for (unsigned base = 0; base < lanes; base += count) {
+            T values[count]{};
+            for (unsigned i = 0; i < count; ++i) {
+                if (!(control & (0x10u << i))) continue;
+                values[i] = calculate(fp,0x59,fp.input(a.get<T>(base+i)),fp.input(b.get<T>(base+i)),0);
+            }
+            for (unsigned n = count; n > 1; n /= 2) {
+                for (unsigned i = 0; i < n/2; ++i)
+                    values[i] = calculate(fp,0x58,fp.input(values[2*i]),fp.input(values[2*i+1]),0);
+            }
+            for (unsigned i = 0; i < count; ++i)
+                if (control & (1u << i)) out.put<T>(values[0],base+i);
+        }
+    } else if (d.simd_map == 3) {
         const auto mode = d.aux.imm;
         if (!(mode & 4)) fp.round(mode & 3);
         out = a;
@@ -744,7 +762,8 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
             return out;
         }
         if (op == 0x0f) return shuffle(d,a,b);
-        if (op >= 8 && op <= 11) return op & 1 ? floating<double>(cpu,d,a,b) : floating<float>(cpu,d,a,b);
+        if ((op >= 8 && op <= 11) || op == 0x40 || op == 0x41)
+            return op & 1 ? floating<double>(cpu,d,a,b) : floating<float>(cpu,d,a,b);
         return insert_extract(d,a,b);
     }
     if (d.simd_map == 2) {

@@ -631,8 +631,8 @@ private:
                 rm_bits = 128;
             } else if (b == 0x21) {
                 memory_bits = 32; // INSERTPS selects a full register lane or an m32
-            } else if (b == 0x42) {
-                // MPSADBW uses independent three-bit controls in each 128-bit half.
+            } else if (b >= 0x40 && b <= 0x42) {
+                // DPPS/DPPD and MPSADBW consume full vector sources.
             } else if (b == 0x20 || b == 0x22) {
                 rm_gpr = true;
                 rm_bits = b == 0x20 ? 32 : integer;
@@ -647,7 +647,7 @@ private:
             if ((b == 0x41 && vl != 128) || (d_.vex && d_.vvvv) ||
                 (b == 0x2a && m.rm.kind != Kind::Mem)) return set(Op::Ud2);
         }
-        if (map == 3 && b == 0x21 && vl != 128) {
+        if (map == 3 && (b == 0x21 || b == 0x41) && vl != 128) {
             byte(); // consume imm8
             return set(Op::Ud2);
         }

@@ -23,7 +23,10 @@ enum Format : U {
     minmax = 1u << 23, lane_compare = 1u << 24, signal_quiet_nan = 1u << 25,
     round_integral = 1u << 26, fused = 1u << 27,
     order_132 = 1u << 28, order_213 = 1u << 29,
-    packed_integer = 1u << 30, horizontal = 1u << 31
+    packed_integer = 1u << 30, horizontal = 1u << 31,
+    // These FMA orders are mutually exclusive. Together they identify
+    // the staged product and pair sums for DPPS/DPPD.
+    dot_product = order_132 | order_213
 };
 
 U descriptor(const Decoded& d) {
@@ -39,8 +42,11 @@ U descriptor(const Decoded& d) {
         if ((op & 15) >= 8 && (op & 1)) tag |= scalar;
         if (d.rex_w) tag |= binary64;
     } else if (d.simd_map == 3) {
-        tag |= round_integral;
-        if (op >= 10) tag |= scalar;
+        if (op == 0x40 || op == 0x41) tag |= dot_product;
+        else {
+            tag |= round_integral;
+            if (op >= 10) tag |= scalar;
+        }
         if (op & 1) tag |= binary64;
     } else if (op == 0x7c || op == 0x7d || op == 0xd0) {
         if (op != 0xd0) tag |= horizontal;
@@ -172,6 +178,34 @@ void packed_convert(Code& a, const Decoded& d, U tag, U half) {
     }
 }
 
+// The dot-product temporary contains results, products, first pair sums
+// (32 bytes each) and an immediate. Nothing is visible before commit_fp.
+constexpr unsigned product_at = 32, pairs_at = 64, mask_at = 96;
+void dot(Code& a, const Decoded& d, bool wide, U half) {
+    // Clear BOTH inactive operands before multiplication, so even an
+    // infinity or signaling NaN in a deselected lane cannot raise IOC.
+    for (U i = 0; i < (wide ? 2u : 4u); ++i) if (!(d.aux.imm & (0x10u << i))) {
+        const auto clear = wide ? 0x4e081fe0 | (i << 20) : 0x4e041fe0 | (i << 19);
+        a.emit(clear); // INS v0.S[i],wzr or v0.D[i],xzr
+        a.emit(clear | 1);
+    }
+    const auto intermediate = [&](U offset) {
+        a.mem(0x3d800000,0,31,offset + half*16,16);
+        const auto skip = a.mark();
+        a.emit(0xb400000f); // CBZ x15,skip (neither DAZ nor FTZ)
+        denormals_are_zero(a,wide,0);
+        a.fix19(skip,a.mark());
+    };
+    a.emit(wide ? 0x6e61dc00 : 0x6e21dc00); // FMUL v0,v0,v1
+    intermediate(product_at);
+    a.emit(wide ? 0x6e60d400 : 0x6e20d400); // FADDP v0,v0,v0
+    if (!wide) {
+        intermediate(pairs_at);
+        a.emit(0x6e20d400); // FADDP v0.4S,v0.4S,v0.4S
+    }
+    a.mem(0x3d800000,0,31,half*16,16);
+}
+
 U fp_word(const Decoded& d, U tag) {
     const bool one = tag & scalar;
     U op;
@@ -244,6 +278,50 @@ unsigned conversion_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result)
     return raised;
 }
 
+// Process integer representations only. Hardware performed all multiplies
+// and adds. Reconstruct the x86 indefinite NaN and use deterministic left
+// precedence when horizontal NaN propagation is implementation dependent.
+template<class T>
+unsigned dot_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
+    constexpr T sign = T{1} << (8 * sizeof(T) - 1);
+    constexpr T quiet = T{1} << (sizeof(T) == 4 ? 22 : 51);
+    constexpr T exponent = sign - 2*quiet;
+    constexpr unsigned count = 16/sizeof(T);
+    const auto control = result[mask_at];
+    unsigned raised{};
+    const auto stage = [&](T x, T y, T value) -> T {
+        const auto nan = [](T v) { return (v & ~sign) > exponent; };
+        if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) raised |= 2;
+        if (nan(value)) return nan(x) ? x | quiet : nan(y) ? y | quiet : sign | exponent | quiet;
+        if ((cpu->mxcsr & 0x8000) && subnormal(value)) {
+            raised |= 16 | 32;
+            return value & sign;
+        }
+        return value;
+    };
+    for (unsigned base = 0; base < (tag & ymm ? 32u : 16u); base += 16) {
+        const auto src = [&](unsigned reg) { return base ? cpu->ymm_hi[reg] : cpu->xmm[reg]; };
+        const auto lhs = src((tag >> 4) & 15);
+        const auto rhs = tag & memory_operand ? f->vector_scratch + base : src((tag >> 8) & 15);
+        T v[count]{};
+        for (unsigned i = 0; i < count; ++i) if (control & (0x10u << i)) {
+            const auto offset = i*sizeof(T);
+            v[i] = stage(bits<T>(lhs+offset),bits<T>(rhs+offset),
+                         bits<T>(result+product_at+base+offset));
+        }
+        if constexpr (count == 4) {
+            v[0] = stage(v[0],v[1],bits<T>(result+pairs_at+base));
+            v[1] = stage(v[2],v[3],bits<T>(result+pairs_at+base+sizeof(T)));
+        }
+        const auto value = stage(v[0],v[1],bits<T>(result+base));
+        for (unsigned i = 0; i < count; ++i) {
+            const T out = control & (1u << i) ? value : 0;
+            std::memcpy(result+base+i*sizeof(T),&out,sizeof(T));
+        }
+    }
+    return raised;
+}
+
 // x86 and ARM use different NaN propagation and indefinite NaN encodings.
 // Translate them without disturbing the live Darwin FP exception state.
 template<class T>
@@ -310,6 +388,7 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
 bool neon_fp(const Decoded& d) {
     if (d.simd_map == 2) return d.vex && d.variant >= 0x6696 && d.variant <= 0x66bf &&
         (d.variant & 15) >= 6;
+    if (d.simd_map == 3 && (d.variant == 0x6640 || d.variant == 0x6641)) return true;
     if (d.simd_map == 3) return d.variant >= 0x6608 && d.variant <= 0x660b &&
         (d.variant < 0x660a || d.vector_bits == 128);
     if (d.simd_map != 1) return false;
@@ -326,9 +405,11 @@ bool neon_fp(const Decoded& d) {
 void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     const auto tag = descriptor(d);
     const bool select = tag & (minmax | lane_compare);
-    const auto word = select || (tag & (fused | packed_integer)) ? 0 : fp_word(d,tag);
+    const bool is_dot = (tag & dot_product) == dot_product;
+    const auto word = select || is_dot || (tag & (fused | packed_integer)) ? 0 : fp_word(d,tag);
     const auto first = (tag >> 4) & 15;
-    a.offset(31,31,-32); // A 16-byte aligned temporary, independent of the guest stack.
+    const int temporary = is_dot ? 112 : 32;
+    a.offset(31,31,-temporary); // 16-byte aligned, independent of the guest stack.
     a.emit(0xd53b440a); // MRS x10,FPCR
     a.emit(0xd53b442b); // MRS x11,FPSR
     a.mem(0xb9400000,13,cpu,offsetof(Cpu,mxcsr),4);
@@ -345,6 +426,12 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     a.emit(0xd51b440c); // MSR FPCR,x12
     a.emit(0xd51b443f); // MSR FPSR,xzr
     a.extract(14,13,1,6);
+    if (is_dot) {
+        a.imm(9,d.aux.imm);
+        a.mem(0x39000000,9,31,mask_at,1);
+        a.extract(15,13,1,15); // FTZ
+        a.rr(0x2a000000,15,15,14); // intermediate output FTZ or next input DAZ
+    }
     if (tag & packed_integer) {
         a.imm(12,0x80000000u);
         a.imm(13,1);
@@ -380,6 +467,10 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
             denormals_are_zero(a,tag & binary64,1);
             a.fix19(skip,a.mark());
         }
+        if (is_dot) {
+            dot(a,d,tag & binary64,half);
+            continue;
+        }
         if (tag & packed_integer) {
             packed_convert(a,d,tag,half);
             continue;
@@ -414,7 +505,7 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
     a.offset(4,31,0);
     a.load(16,frame,offsetof(Frame,fp_status));
     a.call(16);
-    a.offset(31,31,32);
+    a.offset(31,31,temporary);
 }
 
 void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) noexcept {
@@ -422,7 +513,9 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
     // no direct equivalent when the hardware FPCR.FZ control is clear.
     unsigned raised = (fpsr & 1) | ((fpsr & 0x1e) << 1);
     if (tag & (minmax | lane_compare | fused)) raised &= ~1u;
-    if (tag & packed_integer) {
+    if ((tag & dot_product) == dot_product) {
+        raised |= tag & binary64 ? dot_status<Va>(f,cpu,tag,result) : dot_status<U>(f,cpu,tag,result);
+    } else if (tag & packed_integer) {
         if (tag & binary64) {
             const unsigned bytes = tag & ymm ? 16 : 8;
             std::memset(result + bytes,0,32 - bytes);
