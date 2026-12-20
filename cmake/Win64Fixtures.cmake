@@ -240,6 +240,17 @@ win64_fixture(cxx_eh SOURCE "${abi_tests}/cxx_eh.cpp"
     LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}"
     FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
 win64_integration(m3_cxx_eh cxx_eh)
+add_executable(win64_scopes_native "${abi_tests}/cxx_scopes.cpp")
+target_compile_features(win64_scopes_native PRIVATE cxx_std_20)
+foreach(level 0 2)
+    win64_fixture(cxx_scopes_O${level} SOURCE "${abi_tests}/cxx_scopes.cpp"
+        LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}"
+        FLAGS -O${level} -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
+    add_test(NAME win64_m3_cxx_scopes_O${level} COMMAND "${Python3_EXECUTABLE}" -B
+        "${abi_tests}/cxx_scopes.py" "$<TARGET_FILE:transmute-win64>" "$<TARGET_FILE:win64_scopes_native>"
+        "${guest_dir}/cxx_scopes_O${level}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(win64_m3_cxx_scopes_O${level} PROPERTIES TIMEOUT 60)
+endforeach()
 win64_fixture(cxx_nested SOURCE "${abi_tests}/cxx_nested.cpp"
     LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}"
     FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)

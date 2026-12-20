@@ -15,6 +15,10 @@ struct ActiveCatch {
     Va proc, frame, destroy;
     std::int32_t catch_state;
     const Cpu& parent;
+    // A catch nested inside another catch can branch back to a live
+    // funclet. Its stack and nonvolatiles differ from the parent function.
+    Va containing_entry;
+    const Cpu& containing_context;
 };
 
 namespace {
@@ -245,11 +249,16 @@ struct Frame {
             const auto a=actions.at(i);
             if (a.next< -1 || a.next>=i) malformed("unwind transition");
             if (a.proc) pending.push_back({image.code(a.proc),0});
-            if (active && active->destroy && i>=active->catch_state && a.next<active->catch_state) {
-                const auto object=active->record.arguments.at(1);
+            // Several active catches can share the same parent frame.
+            // Retire each exception at its own state transition, unless
+            // that exact object is being rethrown outside this scope.
+            for (auto scope=active;scope && scope->frame==frame;scope=scope->previous) {
+                if (!scope->destroy || i<scope->catch_state || a.next>=scope->catch_state) continue;
+                const auto object=scope->record.arguments.at(1);
                 const bool rethrow=in_flight.code==exception_code && in_flight.arguments.size()==4 &&
                                    in_flight.arguments[1]==object;
-                if (!rethrow) pending.push_back({active->destroy,object});
+                if (!rethrow && std::ranges::none_of(pending,[&](const Cleanup& item){return item.object==object;}))
+                    pending.push_back({scope->destroy,object});
             }
             i=a.next;
         }
@@ -304,12 +313,18 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
     if (active) owner=active->parent;
     else read_context(t.memory,dispatch[5],owner);
     const auto caller=virtual_unwind(t.memory,frame.image.module,owner).caller;
-    const auto destroy=exception.info.destroy ? exception.image.code(exception.info.destroy) : 0;
+    auto destroy=exception.info.destroy ? exception.image.code(exception.info.destroy) : 0;
+    if (destroy && active) {
+        // A bare throw may be caught inside the very catch which owns the
+        // object. It remains alive until the last retaining scope exits.
+        const auto stop=frame.target_state(proc);
+        for (auto scope=active;scope && scope->frame==parent;scope=scope->previous)
+            if (scope->catch_state<=stop && scope->record.arguments.at(1)==exception.object) destroy=0;
+    }
     exception.bind(t,*selected,parent);
     unwind_seh(next,t.memory,record,hooks,scratch,stack,proc,0);
-    if (active) next=owner;
-
-    const ActiveCatch activation{t.active_catch,record,proc,parent,destroy,selected->state,owner};
+    const ActiveCatch activation{t.active_catch,record,proc,parent,destroy,selected->state,
+                                 owner,dispatch[2],next};
     Va resume;
     {
         struct Reset {
@@ -323,6 +338,17 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
     if (destroy) t.call(destroy,std::array<Va,1>{exception.object});
     if (resume<frame.image.module.base || resume-frame.image.module.base>=frame.image.module.size ||
         !(t.memory.rights(resume)&Execute)) malformed("catch continuation");
+    if (active) {
+        const auto entry=lookup_runtime_function(t.memory,frame.image.module,resume);
+        const Cpu* continuation=&owner;
+        for (auto scope=&activation;scope && scope->frame==parent;scope=scope->previous) {
+            if (entry && entry==scope->containing_entry) {
+                continuation=&scope->containing_context;
+                break;
+            }
+        }
+        next=*continuation;
+    }
     next.rip=resume;
     throw GuestTransfer(next);
 }
