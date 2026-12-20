@@ -19,5 +19,7 @@ struct Image {
 };
 enum class Decode { Success, Unknown, Malformed, TooLarge, Unsupported };
 Decode decode_png(std::span<const std::uint8_t> data,Image& output);
+enum class Encode { Success, Invalid, TooLarge, Failure };
+Encode encode_png(const Image& image,double dpi_x,double dpi_y,std::vector<std::uint8_t>& output);
 
 } // namespace transmute::win64::imaging

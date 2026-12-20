@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 namespace transmute::win64::imaging {
@@ -160,6 +161,57 @@ Decode decode_png(Bytes encoded,Image& output) {
     }
     output=std::move(image);
     return Decode::Success;
+}
+
+// https://developer.apple.com/documentation/imageio/cgimagedestinationcreatewithdataconsumer(_:_:_:_:)
+// A bounded consumer receives the entire image before a single guest Write.
+// Never let allocation exceptions propagate through the native C callback.
+Encode encode_png(const Image& image,double dpi_x,double dpi_y,std::vector<Byte>& output) {
+    const auto width=image.width,height=image.height;
+    if (!width || !height || !std::isfinite(dpi_x) || !std::isfinite(dpi_y) || dpi_x<=0 || dpi_y<=0)
+        return Encode::Invalid;
+    if (width>dimension_limit || height>dimension_limit || width>pixel_limit/4/height) return Encode::TooLarge;
+    if (image.bgra.size()!=4*width*height) return Encode::Invalid;
+    struct Sink {
+        std::vector<Byte> bytes;
+        Encode status{Encode::Success};
+    } sink;
+    const CGDataConsumerCallbacks callbacks{
+        [](void* context,const void* source,std::size_t count) noexcept -> std::size_t {
+            auto& target=*static_cast<Sink*>(context);
+            if (target.status!=Encode::Success) return 0;
+            if (count>encoded_limit-target.bytes.size()) {
+                target.status=Encode::TooLarge;
+                return 0;
+            }
+            const auto bytes=static_cast<const Byte*>(source);
+            try { if (count) target.bytes.insert(target.bytes.end(),bytes,bytes+count); }
+            catch (...) { target.status=Encode::Failure; return 0; }
+            return count;
+        },nullptr
+    };
+    Owned consumer{CGDataConsumerCreate(&sink,&callbacks)};
+    Owned space{CGColorSpaceCreateWithName(kCGColorSpaceSRGB)};
+    Owned source{CGDataProviderCreateWithData(nullptr,image.bgra.data(),image.bgra.size(),nullptr)};
+    if (!consumer.value || !space.value || !source.value) return Encode::Failure;
+    const auto flags=CGBitmapInfo(kCGBitmapByteOrder32Little)|CGBitmapInfo(kCGImageAlphaFirst);
+    Owned bitmap{CGImageCreate(width,height,8,32,width*4,space.value,flags,source.value,nullptr,false,
+                               kCGRenderingIntentDefault)};
+    Owned destination{CGImageDestinationCreateWithDataConsumer(consumer.value,CFSTR("public.png"),1,nullptr)};
+    Owned x{CFNumberCreate(nullptr,kCFNumberDoubleType,&dpi_x)};
+    Owned y{CFNumberCreate(nullptr,kCFNumberDoubleType,&dpi_y)};
+    if (!bitmap.value || !destination.value || !x.value || !y.value) return Encode::Failure;
+    const void* keys[]{kCGImagePropertyDPIWidth,kCGImagePropertyDPIHeight};
+    const void* values[]{x.value,y.value};
+    Owned options{CFDictionaryCreate(nullptr,keys,values,2,&kCFTypeDictionaryKeyCallBacks,
+                                     &kCFTypeDictionaryValueCallBacks)};
+    if (!options.value) return Encode::Failure;
+    CGImageDestinationAddImage(destination.value,bitmap.value,options.value);
+    const auto ok=CGImageDestinationFinalize(destination.value);
+    if (sink.status!=Encode::Success) return sink.status;
+    if (!ok || sink.bytes.empty()) return Encode::Failure;
+    output=std::move(sink.bytes);
+    return Encode::Success;
 }
 
 } // namespace transmute::win64::imaging

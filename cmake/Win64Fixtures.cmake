@@ -737,6 +737,14 @@ add_test(NAME win64_m6_com_wic_stream
         "${guest_dir}/com_wic_stream.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_wic_stream PROPERTIES TIMEOUT 65)
 
+win64_fixture(com_wic_encode SOURCE "${com_tests}/wic_encode.c"
+    LIBS "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib" "${guest_dir}/stream.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/stream.h" "${com_tests}/wic.h" "${com_tests}/wic_sample.h")
+add_test(NAME win64_m6_com_wic_encode
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/wic_encode.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_wic_encode.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_wic_encode PROPERTIES TIMEOUT 65)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"

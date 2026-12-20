@@ -19,7 +19,9 @@ def verify(name, expected, *, callbacks=0, workers=None):
             if run.returncode:
                 raise SystemExit(f"{label} fixture line or status {run.returncode}: "
                                  f"{run.stderr[:96]!r} ... {run.stderr[-240:]!r}")
-            if run.stdout != expected:
+            if callable(expected):
+                expected(run.stdout)
+            elif run.stdout != expected:
                 raise SystemExit(f"{label} expected {expected!r}, got {run.stdout[:128]!r}")
             stats = json.loads(run.stderr)
             if (stats["exit_code"] or stats["fallback"] or stats["exceptions"] or

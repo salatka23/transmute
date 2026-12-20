@@ -49,6 +49,16 @@ int main() try {
     refuse(bytes);
     bytes.resize(encoded_limit+1);
     refuse(bytes);
+    std::vector<std::uint8_t> encoded{1,2,3};
+    if (encode_png(result,0,96,encoded)!=Encode::Invalid ||
+        encode_png(Image{1,1,{1}},96,96,encoded)!=Encode::Invalid ||
+        encode_png(Image{8192,8192,{}},96,96,encoded)!=Encode::TooLarge ||
+        encoded!=std::vector<std::uint8_t>{1,2,3})
+        throw std::runtime_error("invalid PNG encode inputs changed output");
+    Image recovered;
+    if (encode_png(result,96,96,encoded)!=Encode::Success || decode_png(encoded,recovered)!=Decode::Success ||
+        recovered.width!=3 || recovered.height!=2 || recovered.bgra!=known)
+        throw std::runtime_error("straight-alpha round trip failed");
     std::printf("ImageIO pixel oracle and %u rejected PNG inputs %.3f ms\n",
                 rejected,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
 } catch (const std::exception& e) {

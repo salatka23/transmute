@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace transmute::win64 {
@@ -29,11 +30,11 @@ constexpr Guid source_id=wic_id(0x120);
 constexpr Guid png=id(0x1b7cfaf4,0x713f,0x473c,0xbbcd6137425faeaf);
 constexpr Guid microsoft=id(0xf0e749ca,0xedef,0x4589,0xa73aee0e626a2a2b);
 
-enum class Kind { Factory, Decoder, Frame, Bitmap, Converter, Lock };
+enum class Kind { Factory, Decoder, Frame, Bitmap, Converter, Lock, Encoder, EncodeFrame };
 constexpr Guid interfaces[]{imaging_factory,id(0x9edde9e7,0x8dee,0x47ea,0x99dfe6faf2ed44bf),
                             id(0x3b16811b,0x6a43,0x4ec9,0xa8133d930c13b940),
-                            wic_id(0x121),wic_id(0x301),wic_id(0x123)};
-constexpr Word slots[]{28,14,11,11,10,7};
+                            wic_id(0x121),wic_id(0x301),wic_id(0x123),wic_id(0x103),wic_id(0x105)};
+constexpr Word slots[]{28,14,11,11,10,7,13,14};
 constexpr std::string_view prefix="COM.WIC.";
 
 // https://learn.microsoft.com/windows/win32/wic/-wic-codec-error-codes
@@ -43,6 +44,7 @@ constexpr Word not_initialized=0x88982f0c, already_locked=0x88982f0d, no_palette
 constexpr Word no_component=0x88982f50, too_large=0x88982f51, bad_image=0x88982f60;
 constexpr Word no_frame=0x88982f62, read_error=0x88982f72, bad_format=0x88982f80;
 constexpr Word unsupported=0x88982f81, insufficient=0x88982f8c;
+constexpr Word write_error=0x88982f71;
 
 // https://learn.microsoft.com/windows/win32/wic/-wic-codec-native-pixel-formats
 struct Format {
@@ -96,12 +98,14 @@ struct Bitmap {
         return address+Va(rect.y)*stride+Va(rect.x)*format.bytes;
     }
 };
+struct Encoding;
 struct Object {
     VirtualMemory& vm;
     Kind kind;
     Va self{};
     Word refs{1};
     std::shared_ptr<Bitmap> pixels;
+    std::shared_ptr<Encoding> encoding;
     const Format* output{};
     Rect area{};
     Word flags{};
@@ -118,6 +122,172 @@ struct Scratch {
 Va required(Word stride,Word rows,Word row_bytes) { return Va(stride)*(rows-1)+row_bytes; }
 bool dimensions(Word width,Word height) {
     return width && height && width<=imaging::dimension_limit && height<=imaging::dimension_limit;
+}
+bool resolution(double x,double y) {
+    constexpr double limit=UINT32_MAX*0.0254; // PNG pHYs has unsigned 32-bit samples per metre
+    return x>0 && y>0 && x<=limit && y<=limit;
+}
+
+// https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicbitmapencoder-commit
+// The frame and its encoder share one retained guest IStream. They may be
+// released in either order, even while that stream is inside Write or AddRef.
+struct Encoding {
+    VirtualMemory& vm;
+    Va stream{};
+    Word owners{1},rows{};
+    bool created{},initialized{},frame_done{},finished{},busy{};
+    const Format* input{};
+    imaging::Image image;
+    double dpi_x{},dpi_y{};
+    explicit Encoding(VirtualMemory& vm) : vm(vm) {}
+
+    void cleanup(Call& c,std::unique_lock<std::mutex>& lock) {
+        if (busy || owners || !stream) return;
+        const auto target=std::exchange(stream,0);
+        const auto drop=c.memory.read<Va>(c.memory.read<Va>(target)+16);
+        lock.unlock();
+        if (drop) c.callback(drop,std::array{target});
+    }
+
+    template<class Action>
+    Word outside(Call& c,std::unique_lock<std::mutex>& lock,Action action) {
+        busy=true;
+        lock.unlock();
+        Word hr;
+        try { hr=action(); }
+        catch (...) {
+            lock.lock();
+            busy=false;
+            cleanup(c,lock);
+            throw;
+        }
+        lock.lock();
+        busy=false;
+        cleanup(c,lock);
+        return hr;
+    }
+
+    Word initialize(Call& c,std::unique_lock<std::mutex>& lock) {
+        if (stream) return wrong_state;
+        const auto target=c.arg(1);
+        if (!target || Word(c.arg(2))>2) return invalid;
+        const auto table=c.memory.read<Va>(target);
+        const auto retain=c.memory.read<Va>(table+8);
+        if (!retain || !c.memory.read<Va>(table+16) || !c.memory.read<Va>(table+32)) return invalid;
+        const auto hr=outside(c,lock,[&] {
+            c.callback(retain,std::array{target});
+            stream=target;
+            return 0u;
+        });
+        return owners ? hr : wrong_state;
+    }
+
+    Word commit(Call& c) {
+        std::vector<Byte> encoded;
+        switch (imaging::encode_png(image,dpi_x ? dpi_x : 96,dpi_y ? dpi_y : 96,encoded)) {
+        case imaging::Encode::Invalid: return invalid;
+        case imaging::Encode::TooLarge: return too_large;
+        case imaging::Encode::Failure: return bad_image;
+        case imaging::Encode::Success: break;
+        }
+        constexpr Va chunk=65536;
+        Scratch scratch{vm,vm.allocate(chunk+8)};
+        if (!scratch.address) return no_memory;
+        const auto write=c.memory.read<Va>(c.memory.read<Va>(stream)+32);
+        if (!write) return invalid;
+        // A short write is terminal. Retrying could silently append an
+        // extra PNG signature after the already accepted byte prefix.
+        finished=true;
+        for (Va offset=0;offset<encoded.size();) {
+            const auto count=std::min<Va>(chunk,encoded.size()-offset);
+            c.memory.write<Word>(scratch.address,0);
+            c.memory.write(scratch.address+8,encoded.data()+offset,count);
+            const std::array args{stream,scratch.address+8,count,scratch.address};
+            const auto hr=Word(c.callback(write,args));
+            if (hr>>31) return hr;
+            if (c.memory.read<Word>(scratch.address)!=count) return write_error;
+            offset+=count;
+        }
+        return 0;
+    }
+
+    Word pixels(Call& c) {
+        if (!input || !image.width) return wrong_state;
+        const auto lines=Word(c.arg(1)),pitch=Word(c.arg(2)),capacity=Word(c.arg(3));
+        const auto data=c.arg(4);
+        const auto row_bytes=image.width*input->bytes;
+        if (!data || !lines || lines>image.height-rows || pitch<row_bytes) return invalid;
+        const auto size=required(pitch,lines,row_bytes);
+        if (capacity<size) return insufficient;
+        if (data>UINT64_MAX-size) return invalid;
+        std::vector<Byte> row(row_bytes);
+        image.bgra.resize(4*image.width*image.height);
+        for (Word y=0;y<lines;++y) {
+            c.memory.read(data+Va(y)*pitch,row.data(),row_bytes);
+            convert(*input,formats[0],row.data(),image.bgra.data()+4*(rows+y)*image.width,image.width);
+        }
+        rows+=lines;
+        return 0;
+    }
+    Word source(Call& c,Va from,Va rectangle);
+};
+
+// https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicbitmapframeencode-writesource
+// Use the public IWICBitmapSource vtable even for a guest-provided source.
+// Stream scanline groups through a fixed-size guest scratch area, publishing
+// new dimensions and the row cursor only after every callback succeeded.
+Word Encoding::source(Call& c,Va from,Va rectangle) {
+    if (!from) return invalid;
+    constexpr Word capacity=65536;
+    Scratch temp{vm,vm.allocate(capacity+64)};
+    if (!temp.address) return no_memory;
+    const auto out=temp.address;
+    auto& m=c.memory;
+    const auto table=m.read<Va>(from);
+    const auto size=m.read<Va>(table+24),pixel=m.read<Va>(table+32);
+    const auto resolution_fn=m.read<Va>(table+40),copy=m.read<Va>(table+56);
+    if (!size || !pixel || !copy) return invalid;
+    if (const auto hr=Word(c.callback(size,std::array{from,out,out+4}))) return hr;
+    const auto w=m.read<Word>(out),h=m.read<Word>(out+4);
+    if (!dimensions(w,h)) return too_large;
+    const auto area=rectangle ? m.read<Rect>(rectangle) : Rect{0,0,int(w),int(h)};
+    if (area.x<0 || area.y<0 || area.width<=0 || area.height<=0 || Word(area.x)>=w || Word(area.y)>=h ||
+        Word(area.width)>w-Word(area.x) || Word(area.height)>h-Word(area.y)) return invalid;
+    const auto width=Word(area.width),lines=Word(area.height);
+    const auto height=image.height ? image.height : lines;
+    if ((image.width && image.width!=width) || lines>height-rows) return invalid;
+    if (width>imaging::pixel_limit/4/height) return too_large;
+    if (const auto hr=Word(c.callback(pixel,std::array{from,out}))) return hr;
+    const auto source_format=format(m.read<Guid>(out));
+    if (!source_format) return bad_format;
+    double x=dpi_x,y=dpi_y;
+    if (!x && resolution_fn) {
+        if (const auto hr=Word(c.callback(resolution_fn,std::array{from,out,out+8}))) return hr;
+        x=m.read<double>(out);
+        y=m.read<double>(out+8);
+        if (!resolution(x,y)) return invalid;
+    }
+    const auto stride=width*source_format->bytes;
+    std::vector<Byte> row(stride);
+    image.bgra.resize(4*width*height);
+    for (Word line=0;line<lines;) {
+        const auto count=std::min(lines-line,capacity/stride);
+        m.write(out,Rect{area.x,area.y+int(line),area.width,int(count)});
+        const std::array<Va,5> args{from,out,stride,stride*count,out+64};
+        if (const auto hr=Word(c.callback(copy,args))) return hr;
+        for (Word n=0;n<count;++n) {
+            m.read(out+64+n*stride,row.data(),stride);
+            convert(*source_format,formats[0],row.data(),image.bgra.data()+4*(rows+line+n)*width,width);
+        }
+        line+=count;
+    }
+    image.width=width;
+    image.height=height;
+    rows+=lines;
+    if (!input) input=source_format;
+    dpi_x=x;
+    dpi_y=y;
+    return 0;
 }
 
 // https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicbitmapsource-copypixels
@@ -230,6 +400,16 @@ struct Com::Wic {
             lock.lock();
             return publish(m,decoder,out);
         }
+        if (slot==8) {
+            const auto vendor=c.arg(2),out=c.arg(3);
+            if (!out) return invalid;
+            m.write<Va>(out,0);
+            if (!c.arg(1)) return invalid;
+            if (m.read<Guid>(c.arg(1))!=png || (vendor && m.read<Guid>(vendor)!=microsoft)) return no_component;
+            auto object=std::make_shared<Object>(vm,Kind::Encoder);
+            object->encoding=std::make_shared<Encoding>(vm);
+            return publish(m,object,out);
+        }
         if (slot==14) {
             lock.unlock();
             return owner.create_wic_stream(m,c.arg(1));
@@ -287,6 +467,79 @@ struct Com::Wic {
         auto frame=std::make_shared<Object>(vm,Kind::Frame);
         frame->pixels=object.pixels;
         return publish(m,frame,out);
+    }
+
+    Word encode(Call& c,Object& object,unsigned slot,std::unique_lock<std::mutex>& lock) {
+        auto& m=c.memory;
+        auto& state=*object.encoding;
+        if (state.busy) return wrong_state;
+        if (object.kind==Kind::Encoder) {
+            if (slot==4) { m.write(c.arg(1),png); return 0; }
+            if (state.finished) return wrong_state;
+            if (slot==3) return state.initialize(c,lock);
+            if (slot==10) {
+                const auto out=c.arg(1),options=c.arg(2);
+                if (!out) return invalid;
+                m.write<Va>(out,0);
+                if (options) m.write<Va>(options,0);
+                if (!state.stream) return not_initialized;
+                if (state.created) return wrong_state;
+                if (options) return not_implemented; // optional IPropertyBag2
+                auto frame=std::make_shared<Object>(vm,Kind::EncodeFrame);
+                frame->encoding=object.encoding;
+                if (const auto hr=publish(m,frame,out)) return hr;
+                ++state.owners;
+                state.created=true;
+                return 0;
+            }
+            if (slot!=11) return not_implemented;
+            if (!state.frame_done) return wrong_state;
+            return state.outside(c,lock,[&] { return state.commit(c); });
+        }
+        if (state.frame_done) return wrong_state;
+        if (slot==3) {
+            if (state.initialized) return wrong_state;
+            if (c.arg(1)) return not_implemented;
+            state.initialized=true;
+            return 0;
+        }
+        if (!state.initialized) return not_initialized;
+        if (slot==12) {
+            if (!state.rows || state.rows!=state.image.height) return wrong_state;
+            state.frame_done=true;
+            return 0;
+        }
+        if (slot==10) return state.pixels(c);
+        if (slot==11) {
+            const auto source=c.arg(1),rectangle=c.arg(2);
+            return state.outside(c,lock,[&] { return state.source(c,source,rectangle); });
+        }
+        if (state.rows) return wrong_state;
+        if (slot==4) {
+            const auto width=Word(c.arg(1)),height=Word(c.arg(2));
+            if (!width || !height) return invalid;
+            if (!dimensions(width,height) || width>imaging::pixel_limit/4/height) return too_large;
+            state.image.width=width;
+            state.image.height=height;
+            return 0;
+        }
+        if (slot==5) {
+            const auto x=c.fp<double>(1),y=c.fp<double>(2);
+            if (!resolution(x,y)) return invalid;
+            state.dpi_x=x;
+            state.dpi_y=y;
+            return 0;
+        }
+        if (slot==6) {
+            if (!c.arg(1)) return invalid;
+            const auto requested=format(m.read<Guid>(c.arg(1)));
+            // Return the chosen format to the caller for conversion before WritePixels.
+            const auto chosen=requested && !requested->premultiplied ? requested : &formats[0];
+            m.write(c.arg(1),chosen->id);
+            state.input=chosen;
+            return 0;
+        }
+        return not_implemented;
     }
 
     Word converter(Call& c,Object& object,unsigned slot) {
@@ -385,11 +638,16 @@ struct Com::Wic {
                     else --object->pixels->readers;
                 }
                 objects.erase(it);
+                if (object->encoding) {
+                    --object->encoding->owners;
+                    object->encoding->cleanup(c,lock);
+                }
             }
             return object->refs;
         }
         if (object->kind==Kind::Factory) return factory(c,slot,lock);
         if (object->kind==Kind::Decoder) return decoder(c,*object,slot);
+        if (object->encoding) return encode(c,*object,slot,lock);
         if (object->kind==Kind::Lock) return window(c,*object,slot);
         if (slot>=8) {
             if (object->kind==Kind::Converter) return converter(c,*object,slot);
