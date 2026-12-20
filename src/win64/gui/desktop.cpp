@@ -96,8 +96,10 @@ bool parameters(Call& c) {
         m.write(dest, std::array<Word, 4>{16, 0, 0, 0});
         return true;
     }
-    case 0x05: case 0x4a: case 0x1048: // border, font smoothing, UI effects
+    case 0x05: case 0x4a: // border, grayscale font smoothing
         m.write(dest, 1u); return true;
+    case 0x103e: case 0x1048: // UI effects and ClearType are disabled.
+        m.write(dest, 0u); return true;
     case 0x68: case 0x6c: m.write(dest, 3u); return true; // wheel lines and characters
     case 0x6a: m.write(dest, 400u); return true; // menu show delay
     case 0x2006: m.write(dest, 1u); return true; // caret width

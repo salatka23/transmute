@@ -2,3 +2,4 @@ LIBRARY dwmapi.dll
 EXPORTS
     DwmGetColorizationColor
     DwmIsCompositionEnabled
+    DwmSetWindowAttribute

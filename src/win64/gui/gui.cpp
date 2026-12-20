@@ -8,6 +8,7 @@
 #include "win64/gui/bitmaps.hpp"
 #include "win64/gui/controls.hpp"
 #include "win64/gui/events.hpp"
+#include "win64/gui/theme.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -36,6 +37,7 @@ enum : Word {
     nc_create = 129, nc_destroy = 130, nc_calc_size = 131, command = 0x111
 };
 constexpr Word visible = 0x10000000, child_style = 0x40000000;
+constexpr Word minimized = 0x20000000, maximized = 0x01000000, disabled = 0x08000000;
 constexpr Word invalid_color = 0xffffffff;
 // A previous built-in WNDPROC can be passed back to CallWindowProcW.
 // It is an opaque token, never a guest executable address or host pointer.
@@ -186,6 +188,7 @@ struct Window {
     std::unique_ptr<offscreen::Surface> surface;
     std::optional<Edit> edit;
     std::optional<StatusBar> status;
+    theme::State theme;
     std::array<events::Scroll, 2> scroll;
     std::optional<controls::Tabs> tabs;
     std::optional<controls::Toolbar> toolbar;
@@ -243,6 +246,8 @@ struct Gui::Impl {
     std::map<Word, Class> classes;
     std::map<Va, Hwnd> windows;
     std::vector<Va> order;
+    Va active_window{};
+    std::map<Va, std::vector<WindowPos>> deferred;
     std::map<std::u16string, Word> registered;
     Word common_controls{};
     Hwnd desktop_dc;
@@ -455,6 +460,203 @@ struct Gui::Impl {
             r = shifted(r, win->screen.left, win->screen.top);
         }
         return r;
+    }
+
+    bool enabled(Hwnd win) {
+        while (win) {
+            if (win->style & disabled) return false;
+            if (!(win->style & child_style)) break;
+            win = window(win->parent);
+        }
+        return true;
+    }
+
+    Va root(Hwnd win, bool owners = false) {
+        while (win->parent && (owners || (win->style & child_style))) {
+            auto next = window(win->parent);
+            if (!next) break;
+            win = next;
+        }
+        return win->hwnd;
+    }
+
+    static Va container(const Hwnd& win) {
+        return win->style & child_style ? win->parent : 0;
+    }
+
+    Va relative(const Hwnd& win, Word which) {
+        if (which == 4) return win->style & child_style ? 0 : win->parent; // GW_OWNER
+        if (which == 6) {
+            for (auto id : order) {
+                auto popup = window(id);
+                if (popup->parent == win->hwnd && !(popup->style & child_style) &&
+                    enabled(popup)) return id;
+            }
+            return win->hwnd;
+        }
+        auto parent = which == 5 ? win->hwnd : container(win);
+        Va previous{};
+        bool after{};
+        for (auto id : order) {
+            if (container(window(id)) != parent) continue;
+            if (which == 0 || which == 5 || (which == 2 && after)) return id;
+            if (id == win->hwnd) {
+                if (which == 3) return previous;
+                after = true;
+            }
+            previous = id;
+        }
+        return which == 1 ? previous : 0;
+    }
+
+    Va enumerate(Call& c, bool thread) {
+        auto parent = c.arg(0);
+        if (!c.arg(1)) return fail(c, 87);
+        if (thread && Word(parent) != 1) return fail(c, 1444);
+        if (!thread && parent && !window(parent)) return fail(c, 1400);
+        std::vector<Va> ids;
+        // A guest visitor may create and destroy windows. Snapshot once,
+        // recheck each handle immediately before crossing the ABI boundary.
+        for (auto id : order) {
+            auto w = window(id);
+            if (thread || !parent) {
+                if (!container(w)) ids.push_back(id);
+            } else {
+                while (w && container(w)) {
+                    if (container(w) == parent) { ids.push_back(id); break; }
+                    w = window(w->parent);
+                }
+            }
+        }
+        for (auto id : ids)
+            if (window(id) && !Word(c.callback(c.arg(1), std::array<Va, 2>{id, c.arg(2)}))) return 0;
+        return 1;
+    }
+
+    Va from_point(Call& c, bool child) {
+        const auto point = c.arg(child ? 1 : 0);
+        auto parent = child ? c.arg(0) : 0;
+        auto flags = child ? Word(c.arg(2)) : 3;
+        int x = int(point), y = int(point >> 32);
+        if (child) {
+            auto w = window(parent);
+            if (!w || !w->area.contains(x, y)) return 0;
+            auto origin = screen_rect(w);
+            x = int(Word(x) + Word(origin.left));
+            y = int(Word(y) + Word(origin.top));
+        }
+        for (;;) {
+            Va match{};
+            for (auto id : order) {
+                auto w = window(id);
+                if (container(w) != parent || ((flags & 1) && !shown(w)) ||
+                    ((flags & 2) && !enabled(w)) || ((flags & 4) && (w->extended & 0x20))) continue;
+                if (screen_rect(w).contains(x, y)) { match = id; break; }
+            }
+            if (!match) return parent;
+            if (child) return match;
+            parent = match;
+        }
+    }
+
+    Va reparent(Call& c, const Hwnd& win) {
+        auto replacement = window(c.arg(1));
+        if (c.arg(1) && (!replacement || replacement->destroying)) return fail(c, 1400);
+        for (auto w = replacement; w; w = window(w->parent))
+            if (w == win) return fail(c, 87);
+        auto old = win->parent;
+        if (old == c.arg(1)) return old;
+        if (win->style & child_style)
+            win->surface->reparent(replacement ? replacement->surface.get() : nullptr,
+                                   win->screen.left, win->screen.top);
+        win->parent = c.arg(1);
+        return old;
+    }
+
+    Va activate(Call& c, const Hwnd& win) {
+        if (!enabled(win) || win->destroying) return 0;
+        auto top = root(win);
+        std::erase(order, win->hwnd);
+        order.insert(order.begin(), win->hwnd);
+        auto old = std::exchange(active_window, top);
+        if (old != top) {
+            if (auto prior = window(old)) send(c, prior, 6, 0, top);
+            if (auto current = window(top); current && active_window == top)
+                send(c, current, 6, 1, old);
+        }
+        return 1;
+    }
+
+    Va enable(Call& c, const Hwnd& win) {
+        bool was_disabled = win->style & disabled;
+        bool enable = Word(c.arg(1)) != 0;
+        if (enable != was_disabled) return was_disabled;
+        if (!enable) {
+            send(c, win, 0x1f); // WM_CANCELMODE precedes WM_ENABLE.
+            if (win->destroying) return was_disabled;
+            win->style |= disabled;
+            if (focus == win->hwnd) set_focus(c, 0);
+            if (capture == win->hwnd) set_capture(c, 0);
+        } else win->style &= ~disabled;
+        if (!win->destroying) send(c, win, 0x0a, enable);
+        return was_disabled;
+    }
+
+    Va defer(std::string_view name, Call& c) {
+        if (name == "BeginDeferWindowPos") {
+            if (int(c.arg(0)) < 0 || c.arg(0) > 65535) return fail(c, 87);
+            auto id = handle();
+            deferred[id].reserve(c.arg(0));
+            return id;
+        }
+        auto it = deferred.find(c.arg(0));
+        if (it == deferred.end()) return fail(c, 6);
+        if (name == "DeferWindowPos") {
+            auto w = window(c.arg(1));
+            auto& batch = it->second;
+            auto first = batch.empty() ? w : window(batch.front().hwnd);
+            if (!w || !first || container(w) != container(first) || batch.size() >= 65535) {
+                deferred.erase(it);
+                return fail(c, 87);
+            }
+            batch.push_back({w->hwnd, c.arg(2), int(c.arg(3)), int(c.arg(4)),
+                             int(c.arg(5)), int(c.arg(6)), Word(c.arg(7))});
+            return it->first;
+        }
+        auto batch = std::move(it->second);
+        deferred.erase(it);
+        for (const auto& item : batch) {
+            auto w = window(item.hwnd);
+            if (!w || !position(c, w, item)) return 0;
+        }
+        return 1;
+    }
+
+    Va placement(Call& c, const Hwnd& win, bool set) {
+        struct Placement { Word length, flags, show; Point min, max; Rect normal; };
+        static_assert(sizeof(Placement) == 44);
+        if (!c.arg(1) || c.memory.read<Word>(c.arg(1)) != sizeof(Placement)) return fail(c, 87);
+        if (!set) {
+            Word state = win->style & minimized ? 2 : win->style & maximized ? 3 : 1;
+            c.memory.write(c.arg(1), Placement{sizeof(Placement), 0, state, {-1,-1}, {-1,-1}, win->screen});
+            return 1;
+        }
+        const auto p = c.memory.read<Placement>(c.arg(1));
+        auto r = p.normal;
+        if (r.empty() || std::int64_t(r.right) - r.left > 8192 || std::int64_t(r.bottom) - r.top > 8192)
+            return fail(c, 87);
+        if (!position(c, win, {win->hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14}))
+            return 0;
+        if (!win->destroying) display(c, win, p.show);
+        return 1;
+    }
+
+    void display(Call& c, const Hwnd& win, Word command) {
+        if (command == 2 || command == 6 || command == 7 || command == 11)
+            win->style = (win->style & ~maximized) | minimized;
+        else if (command == 3) win->style = (win->style & ~minimized) | maximized;
+        else if (command == 1 || command == 4 || command == 9) win->style &= ~(minimized | maximized);
+        show(c, win, command != 0);
     }
 
     Va find_window(Call& c, bool extended) {
@@ -812,6 +1014,7 @@ struct Gui::Impl {
         send(c, win, nc_destroy);
         timers.remove(win->hwnd);
         if (caret.owner == win->hwnd) caret = {};
+        if (active_window == win->hwnd) active_window = 0;
         if (!(win->style & child_style) && win->menu) menus.destroy(win->menu);
         std::erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
         std::lock_guard lock(queue_mutex);
@@ -1135,6 +1338,7 @@ struct Gui::Impl {
         if (name == "PostMessageW") return post(c, c.arg(0), Word(c.arg(1)), c.arg(2), c.arg(3));
         if (!offscreen::main_thread()) return fail(c, 1444);
         if (auto result = desktop::dispatch(name, c)) return *result;
+        if (auto result = theme::classic(name, c)) return *result;
         if (auto result = menus.dispatch(name, c)) return *result;
         auto lookup = [this](Va id) { return target(id); };
         if (auto result = bitmaps.dispatch(name, c, lookup)) return *result;
@@ -1271,6 +1475,12 @@ struct Gui::Impl {
             return acquire(c, desktop_dc, false);
         }
         if (name == "ReleaseDC" && !c.arg(0)) return desktop_dc && release(c, desktop_dc, false);
+        if (name == "EnumChildWindows" || name == "EnumThreadWindows")
+            return enumerate(c, name == "EnumThreadWindows");
+        if (name == "WindowFromPoint" || name == "ChildWindowFromPointEx")
+            return from_point(c, name == "ChildWindowFromPointEx");
+        if (name == "GetActiveWindow" || name == "GetForegroundWindow") return active_window;
+        if (name.ends_with("DeferWindowPos")) return defer(name, c);
         if (name == "SetCapture") return set_capture(c, c.arg(0));
         if (name == "GetCapture") return capture;
         if (name == "ReleaseCapture") { set_capture(c, 0); return 1; }
@@ -1278,8 +1488,74 @@ struct Gui::Impl {
         if (name == "GetFocus") return focus;
         auto win = window(c.arg(0));
         if (name == "IsWindow") return bool(win);
+        if (theme::supports(name) && name != "SetLayeredWindowAttributes") {
+            if (!win) return theme::invalid_handle;
+            if (name == "SetWindowTheme") {
+                win->theme.app = c.arg(1) ? c.wide(c.arg(1)) : std::u16string{};
+                win->theme.classes = c.arg(2) ? c.wide(c.arg(2)) : std::u16string{};
+                send(c, win, 0x31a); // WM_THEMECHANGED
+                return 0;
+            }
+            if (name == "DwmSetWindowAttribute") {
+                if (!c.arg(2) || !Word(c.arg(3))) return theme::invalid_arg;
+                return theme::composition_disabled;
+            }
+            if (name == "EnableThemeDialogTexture") {
+                win->theme.texture = Word(c.arg(1));
+                return 0;
+            }
+            if (name == "DrawThemeParentBackground") {
+                if (!dcs.contains(c.arg(1))) return theme::invalid_handle;
+                if (auto parent = window(win->parent)) {
+                    send(c, parent, erase_background, c.arg(1));
+                    if (!parent->destroying) send(c, parent, 0x318, c.arg(1), 4); // WM_PRINTCLIENT
+                }
+                return 0;
+            }
+            if (name == "BufferedPaintStopAllAnimations") return 0;
+        }
         if (!win) return fail(c, 1400);
         if (name == "IsWindowVisible") return shown(win);
+        if (name == "GetWindow") return relative(win, Word(c.arg(1)));
+        if (name == "GetAncestor") {
+            if (Word(c.arg(1)) == 1) return container(win);
+            if (Word(c.arg(1)) == 2 || Word(c.arg(1)) == 3) return root(win, Word(c.arg(1)) == 3);
+            return fail(c, 87);
+        }
+        if (name == "GetLastActivePopup") {
+            auto current = window(active_window);
+            return current && current->parent == win->hwnd ? current->hwnd : win->hwnd;
+        }
+        if (name == "SetParent") return reparent(c, win);
+        if (name == "EnableWindow") return enable(c, win);
+        if (name == "IsWindowEnabled") return enabled(win);
+        if (name == "SetForegroundWindow" || name == "BringWindowToTop") return activate(c, win);
+        if (name == "GetWindowPlacement" || name == "SetWindowPlacement")
+            return placement(c, win, name == "SetWindowPlacement");
+        if (name == "IsIconic") return bool(win->style & minimized);
+        if (name == "IsZoomed") return bool(win->style & maximized);
+        if (name == "SetLayeredWindowAttributes") {
+            const Word flags = Word(c.arg(3));
+            if (!(win->extended & 0x80000) || !flags || flags & ~3u) return fail(c, 87);
+            win->theme.layer_flags = flags;
+            if (flags & 1) win->theme.color_key = Word(c.arg(1));
+            if (flags & 2) win->theme.alpha = Word(c.arg(2)) & 255;
+            return 1;
+        }
+        if (name == "GetClassNameA" || name == "GetWindowTextA") {
+            const auto capacity = int(c.arg(2));
+            if (capacity <= 0 || !c.arg(1)) return 0;
+            const auto& text = name == "GetClassNameA" ? win->name :
+                               win->edit ? win->edit->state.text : win->title;
+            auto bytes = utf8(text);
+            if (int(bytes.size()) >= capacity) {
+                auto end = std::size_t(capacity - 1);
+                while (end && (bytes[end] & 0xc0) == 0x80) --end;
+                bytes.resize(end);
+            }
+            c.memory.write(c.arg(1), bytes.c_str(), bytes.size() + 1);
+            return bytes.size();
+        }
         if (name == "CreateCaret") {
             if (c.arg(1) > 1 && !bitmaps.surface(c.arg(1))) return fail(c, 6);
             caret = {win->hwnd, c.arg(1), std::max(1, int(c.arg(2))), std::max(1, int(c.arg(3)))};
@@ -1376,14 +1652,15 @@ struct Gui::Impl {
                                      int(c.arg(3)), int(c.arg(4)), c.arg(5) ? 0x14u : 0x1cu});
         if (name == "ShowWindow") {
             const bool was = win->style & visible;
-            show(c, win, Word(c.arg(1)) != 0);
+            display(c, win, Word(c.arg(1)));
             return was;
         }
         if (name == "GetClientRect" || name == "GetWindowRect") {
             c.memory.write(c.arg(1), name == "GetClientRect" ? win->area : screen_rect(win));
             return 1;
         }
-        if (name == "GetDC" || name == "BeginPaint") return acquire(c, win, name == "BeginPaint");
+        if (name == "GetWindowDC" || name == "GetDC" || name == "BeginPaint")
+            return acquire(c, win, name == "BeginPaint");
         if (name == "ReleaseDC" || name == "EndPaint") return release(c, win, name == "EndPaint");
         if (name == "UpdateWindow") {
             if (!win->dirty.empty()) send(c, win, paint);
@@ -1421,6 +1698,11 @@ bool Gui::supports(std::string_view name) {
         "SetScrollPos", "ShowScrollBar", "GetMessageTime", "GetKeyboardState", "GetKeyState",
         "SetTimer", "KillTimer", "CreateCaret", "DestroyCaret", "SetCaretPos", "GetCaretPos",
         "ShowCaret", "HideCaret",
+        "GetWindow", "GetAncestor", "GetActiveWindow", "GetForegroundWindow", "GetLastActivePopup",
+        "SetForegroundWindow", "BringWindowToTop", "EnableWindow", "IsWindowEnabled", "SetParent",
+        "EnumChildWindows", "EnumThreadWindows", "WindowFromPoint", "ChildWindowFromPointEx",
+        "IsIconic", "IsZoomed", "GetWindowPlacement", "SetWindowPlacement", "BeginDeferWindowPos",
+        "DeferWindowPos", "EndDeferWindowPos", "GetWindowDC", "GetClassNameA", "GetWindowTextA",
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
         "GetWindowTextW", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",
@@ -1434,7 +1716,7 @@ bool Gui::supports(std::string_view name) {
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW"
     };
     return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name) ||
-           Menus::supports(name) || gdi::Bitmaps::supports(name);
+           Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name);
 }
 
 std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {

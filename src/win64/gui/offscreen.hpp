@@ -36,6 +36,7 @@ public:
     Surface& operator=(const Surface&) = delete;
 
     void reframe(int x, int y, int width, int height);
+    void reparent(Surface* parent, int x, int y);
     Rect area() const;
     Color pixel(int x, int y) const;
     void read(Rect area, std::span<Color> pixels) const;

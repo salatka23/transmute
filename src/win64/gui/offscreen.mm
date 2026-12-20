@@ -29,6 +29,23 @@ void check_hidden(NSPanel* panel) {
         throw std::runtime_error("offscreen AppKit window invariant violated");
 }
 
+NSPanel* hidden_panel(int width, int height) {
+    auto app = [NSApplication sharedApplication];
+    if (app.activationPolicy != NSApplicationActivationPolicyAccessory &&
+        ![app setActivationPolicy:NSApplicationActivationPolicyAccessory])
+        throw std::runtime_error("AppKit accessory activation policy unavailable");
+    // Even a guest ShowWindow call only changes Win32 state. The panel
+    // stays unordered, non-activating and outside the desktop bounds.
+    auto panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(-32768, -32768, width, height)
+                  styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                  backing:NSBackingStoreBuffered defer:YES];
+    panel.releasedWhenClosed = NO;
+    panel.excludedFromWindowsMenu = YES;
+    panel.restorable = NO;
+    panel.ignoresMouseEvents = YES;
+    return panel;
+}
+
 // CoreText owns font selection, glyph shaping and measurement. Never load a
 // font path provided by the guest or copy a system font into its prefix.
 struct Face {
@@ -159,25 +176,34 @@ Surface::Surface(int width, int height, Surface* parent, int x, int y, bool bitm
             impl_->view.autoresizingMask = view.isFlipped ? NSViewMaxYMargin : NSViewMinYMargin;
             [view addSubview:impl_->view];
         } else {
-            auto app = [NSApplication sharedApplication];
-            if (app.activationPolicy != NSApplicationActivationPolicyAccessory &&
-                ![app setActivationPolicy:NSApplicationActivationPolicyAccessory])
-                throw std::runtime_error("AppKit accessory activation policy unavailable");
-            // Even a guest ShowWindow call only changes Win32 state. The panel
-            // stays unordered, non-activating and outside the desktop bounds.
-            auto panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(-32768, -32768, width, height)
-                          styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                          backing:NSBackingStoreBuffered defer:YES];
-            panel.releasedWhenClosed = NO;
-            panel.excludedFromWindowsMenu = YES;
-            panel.restorable = NO;
-            panel.ignoresMouseEvents = YES;
+            auto panel = hidden_panel(width, height);
             impl_->panel = panel;
             impl_->view = [NSImageView new];
             panel.contentView = impl_->view;
         }
         check_hidden(impl_->panel);
         reframe(x, y, width, height);
+    }
+}
+
+void Surface::reparent(Surface* parent, int x, int y) {
+    @autoreleasepool {
+        check_hidden(impl_->panel);
+        const auto size = area();
+        if (impl_->child) [impl_->view removeFromSuperview];
+        else impl_->panel.contentView = nil;
+        impl_->child = parent != nullptr;
+        if (parent) {
+            impl_->panel = parent->impl_->panel;
+            auto view = parent->impl_->view;
+            impl_->view.autoresizingMask = view.isFlipped ? NSViewMaxYMargin : NSViewMinYMargin;
+            [view addSubview:impl_->view];
+        } else {
+            impl_->panel = hidden_panel(size.right, size.bottom);
+            impl_->panel.contentView = impl_->view;
+        }
+        check_hidden(impl_->panel);
+        reframe(x, y, size.right, size.bottom);
     }
 }
 

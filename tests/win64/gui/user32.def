@@ -116,3 +116,27 @@ EXPORTS
     DestroyCaret
     GetKeyState
     GetKeyboardState
+    GetWindow
+    GetAncestor
+    GetActiveWindow
+    GetLastActivePopup
+    SetForegroundWindow
+    BringWindowToTop
+    EnableWindow
+    IsWindowEnabled
+    SetParent
+    EnumChildWindows
+    EnumThreadWindows
+    WindowFromPoint
+    ChildWindowFromPointEx
+    IsIconic
+    IsZoomed
+    GetWindowPlacement
+    SetWindowPlacement
+    BeginDeferWindowPos
+    DeferWindowPos
+    EndDeferWindowPos
+    GetWindowDC
+    GetClassNameA
+    GetWindowTextA
+    MoveWindow

@@ -1,0 +1,13 @@
+LIBRARY UxTheme.dll
+EXPORTS
+    IsThemeActive
+    IsAppThemed
+    SetWindowTheme
+    OpenThemeData
+    CloseThemeData
+    EnableThemeDialogTexture
+    DrawThemeParentBackground
+    BeginBufferedAnimation
+    BufferedPaintRenderAnimation
+    BufferedPaintStopAllAnimations
+    EndBufferedAnimation
