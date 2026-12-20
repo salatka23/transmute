@@ -158,3 +158,12 @@ EXPORTS
     GetDialogBaseUnits
     MapDialogRect
     TrackMouseEvent
+    SetWindowsHookExW
+    CallNextHookEx
+    UnhookWindowsHookEx
+    GetKeyboardLayout
+    GetKeyboardLayoutNameW
+    GetKeyboardLayoutList
+    MapVirtualKeyW
+    ToAscii
+    ToUnicode

@@ -41,6 +41,13 @@ IMPORT int SetCaretPos(int,int);
 IMPORT int DestroyCaret(void);
 IMPORT short GetKeyState(int);
 IMPORT int GetKeyboardState(u8*);
+IMPORT handle GetKeyboardLayout(u32);
+IMPORT int GetKeyboardLayoutNameW(u16*);
+IMPORT int GetKeyboardLayoutList(int,handle*);
+IMPORT u32 MapVirtualKeyW(u32,u32);
+IMPORT int ToAscii(u32,u32,const u8*,u16*,u32);
+IMPORT int ToUnicode(u32,u32,const u8*,u16*,int,u32);
+IMPORT int TranslateMessage(const message*);
 
 static window_class cls;
 static scroll info = {28,7,-4,100,10,1000,0};
@@ -88,6 +95,30 @@ int entry(void) {
         GetMessageW(&m,h,0x100,0x101) != 1 || m.id != 0x100 || GetKeyState('X') >= 0 ||
         !GetKeyboardState(keys) || !(keys['X'] & 128) || GetMessageTime() != m.time ||
         GetMessageW(&m,h,0x100,0x101) != 1 || m.id != 0x101 || GetKeyState('X') < 0) return 8;
+    handle layout;
+    u16 name[9], ch=0;
+    if (GetKeyboardLayoutList(0,0)!=1 || GetKeyboardLayoutList(1,&layout)!=1 ||
+        GetKeyboardLayout(0)!=layout || ((u64)layout&0xffff)!=0x409 ||
+        !GetKeyboardLayoutNameW(name)) return 15;
+    for (int i=0;i<9;++i) if (name[i]!=W("00000409")[i]) return 16;
+    // Independent US set-1 scan codes, including extended right Control.
+    if (MapVirtualKeyW('A',0)!=0x1e || MapVirtualKeyW(0x1e,1)!='A' ||
+        MapVirtualKeyW(0x36,3)!=0xa1 || MapVirtualKeyW(0x36,1)!=0x10 ||
+        MapVirtualKeyW(0xe01d,3)!=0xa3 || MapVirtualKeyW(0xa3,4)!=0xe01d ||
+        MapVirtualKeyW('X',2)!='X' || MapVirtualKeyW(0xbf,2)!='/' || MapVirtualKeyW(0xff,0)) return 17;
+    if (ToAscii('A',0x1e,keys,&ch,0)!=1 || ch!='a') return 18;
+    keys[0x10]=128;
+    if (ToAscii('1',2,keys,&ch,0)!=1 || ch!='!' ||
+        ToUnicode(0xbf,0x35,keys,&ch,1,0)!=1 || ch!='?') return 19;
+    keys[0x14]=1;
+    if (ToAscii('A',0x1e,keys,&ch,0)!=1 || ch!='a') return 20;
+    keys[0x10]=0; keys[0x11]=128;
+    if (ToAscii('C',0x2e,keys,&ch,0)!=1 || ch!=3 ||
+        ToAscii(0x70,0x3b,keys,&ch,0)) return 21;
+    if (!PostMessageW(h,0x100,0x10,1) || !PostMessageW(h,0x100,0xbf,1) ||
+        GetMessageW(&m,h,0x100,0x100)!=1 || !TranslateMessage(&m) ||
+        GetMessageW(&m,h,0x100,0x100)!=1 || !TranslateMessage(&m) ||
+        !PeekMessageW(&m,h,0x102,0x102,1) || m.w!='?') return 22;
     const u64 tag = 0x1234567887654321ull;
     if (SetTimer(h,tag,20000,tick) != tag || SetTimer(h,tag,1,0) != tag ||
         !PostMessageW(h,0x8002,0,0) || GetMessageW(&m,0,0,0) != 1 || m.id != 0x8002) return 9;

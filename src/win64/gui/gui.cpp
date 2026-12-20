@@ -72,6 +72,19 @@ struct Message {
     int x{}, y{};
     Word reserved{};
 };
+// CWPSTRUCT and CWPRETSTRUCT use 64-bit WPARAM, LPARAM and LRESULT.
+// Guest hooks observe copies. Their edits cannot replace the sent message.
+struct Sent {
+    Va l, w;
+    Word message, pad;
+    Va hwnd;
+};
+struct Returned {
+    Va result;
+    Sent sent;
+};
+static_assert(sizeof(Sent) == 32 && sizeof(Returned) == 40);
+
 struct WindowPos {
     Va hwnd{}, after{};
     int x{}, y{}, width{}, height{};
@@ -278,6 +291,15 @@ struct Gui::Impl {
     };
     Chain active{};
     Va subclass_order{};
+
+    // Local to the guest window thread. Never register host event monitors
+    // or forward hooks across guest processes or threads.
+    using Hooks = std::map<Va, Va>;
+    Hooks before_send, after_send;
+    struct HookFrame {
+        Hooks* hooks{};
+        Va before{};
+    } observing;
 
     // Workers may post to a window on the main thread. They look up the
     // handle under this lock, and never touch AppKit views or issue callbacks.
@@ -809,12 +831,9 @@ struct Gui::Impl {
         auto m = c.memory.read<Message>(c.arg(0));
         if (m.id == 0x101 || m.id == 0x105) return 1;
         if (m.id != 0x100 && m.id != 0x104) return 0;
-        // Only the guest's unmodified US virtual keys generate text. No
-        // host keyboard state is observed and no input is sent to AppKit.
-        Word key = Word(m.w), ch = 0;
-        if (key >= 'A' && key <= 'Z') ch = key + ('a' - 'A');
-        else if ((key >= '0' && key <= '9') || key == 8 || key == 9 || key == 13 || key == 32) ch = key;
-        if (ch) post(c, m.hwnd, m.id + 2, ch, m.l);
+        // Use the same guest-only layout and modifier state as ToUnicode.
+        if (auto ch = keyboard.character(Word(m.w), keyboard.keys))
+            post(c, m.hwnd, m.id + 2, *ch, m.l);
         return 1;
     }
 
@@ -910,7 +929,7 @@ struct Gui::Impl {
             if (msg.id == quit) { post(c, 0, quit, msg.w, 0); break; }
             if (msg.id == 0x113 && msg.l)
                 c.callback(msg.l, std::array<Va, 4>{msg.hwnd, msg.id, msg.w, msg.time});
-            else if (auto receiver = window(msg.hwnd)) send(c, receiver, msg.id, msg.w, msg.l);
+            else if (auto receiver = window(msg.hwnd)) deliver(c, receiver, msg.id, msg.w, msg.l);
         }
     }
 
@@ -1348,9 +1367,59 @@ struct Gui::Impl {
         return c.callback(win->proc, std::array<Va, 4>{win->hwnd, id, first, second});
     }
 
-    Va send(Call& c, const Hwnd& win, Word id, Va first = 0, Va second = 0) {
+    Va next_hook(Call& c, HookFrame frame, Word code, Va current, Va record) {
+        if (!frame.hooks) return 0;
+        auto& hooks = *frame.hooks;
+        auto next = hooks.lower_bound(frame.before);
+        if (next == hooks.begin()) return 0;
+        // A hook can unhook itself, install a new hook or send a nested
+        // message. Continue by monotonic handle without retaining iterators.
+        const auto [id, proc] = *std::prev(next);
+        struct Restore {
+            HookFrame& active;
+            HookFrame saved;
+            ~Restore() { active = saved; }
+        } restore{observing, observing};
+        observing = {&hooks, id};
+        return c.callback(proc, std::array<Va, 3>{code, current, record});
+    }
+
+    Va hooks(std::string_view name, Call& c) {
+        if (name == "CallNextHookEx")
+            return next_hook(c, observing, Word(c.arg(1)), c.arg(2), c.arg(3));
+        if (name == "UnhookWindowsHookEx")
+            return before_send.erase(c.arg(0)) || after_send.erase(c.arg(0)) ? 1 : fail(c, 1404);
+        const auto type = Word(c.arg(0));
+        if (!Word(c.arg(3))) return fail(c, 5); // No global hooks.
+        if (Word(c.arg(3)) != 1) return fail(c, 1444);
+        if (type != 4 && type != 12) return fail(c, 1426);
+        if (!c.arg(1)) return fail(c, 1427);
+        auto& chain = type == 4 ? before_send : after_send;
+        if (chain.size() >= 256) return fail(c, 8);
+        const auto id = handle();
+        chain.emplace(id, c.arg(1));
+        return id;
+    }
+
+    Va deliver(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         ++stats.messages;
         return forward(c, win, id, first, second, std::numeric_limits<Va>::max());
+    }
+
+    Va send(Call& c, const Hwnd& win, Word id, Va first = 0, Va second = 0) {
+        const Sent sent{second, first, id, 0, win->hwnd};
+        auto observe = [&](Hooks& hooks, const auto& record) {
+            Scratch page(c.memory);
+            c.memory.write(page.address, record);
+            next_hook(c, {&hooks, std::numeric_limits<Va>::max()}, 0, 1, page.address);
+        };
+        if (!before_send.empty()) {
+            observe(before_send, sent);
+            if (!window(win->hwnd)) return 0; // Hook destroyed the receiver.
+        }
+        const auto result = deliver(c, win, id, first, second);
+        if (!after_send.empty()) observe(after_send, Returned{result, sent});
+        return result;
     }
 
     void remove(Call& c, const Hwnd& win, bool nonclient_only = false) {
@@ -1802,6 +1871,8 @@ struct Gui::Impl {
     Va invoke(std::string_view name, Call& c) {
         if (name == "PostMessageW") return post(c, c.arg(0), Word(c.arg(1)), c.arg(2), c.arg(3));
         if (!offscreen::main_thread()) return fail(c, 1444);
+        if (name == "SetWindowsHookExW" || name == "CallNextHookEx" ||
+            name == "UnhookWindowsHookEx") return hooks(name, c);
         if (auto result = desktop::dispatch(name, c)) return *result;
         if (auto result = theme::classic(name, c)) return *result;
         if (auto result = menus.dispatch(name, c)) return *result;
@@ -1863,6 +1934,8 @@ struct Gui::Impl {
         if (name == "GetMessageW" || name == "PeekMessageW") return next(c, name == "PeekMessageW");
         if (name == "GetMessageTime") return message_time;
         if (name == "GetKeyboardState" || name == "GetKeyState") return keyboard.query(name, c);
+        if (name.starts_with("GetKeyboardLayout") || name.starts_with("MapVirtualKey") ||
+            name.starts_with("ToAscii") || name.starts_with("ToUnicode")) return keyboard.layout(name, c);
         if (name == "SetTimer") {
             if (c.arg(0) && !window(c.arg(0))) return fail(c, 1400);
             return timers.set(c.arg(0), c.arg(1), Word(c.arg(2)), c.arg(3));
@@ -1879,7 +1952,7 @@ struct Gui::Impl {
                 return 0;
             }
             auto win = window(m.hwnd);
-            return win ? send(c, win, m.id, m.w, m.l) : 0;
+            return win ? deliver(c, win, m.id, m.w, m.l) : 0;
         }
         if (name == "CallWindowProcW") {
             ++stats.messages;
@@ -2187,8 +2260,12 @@ bool Gui::supports(std::string_view name) {
         "TrackMouseEvent", "_TrackMouseEvent",
         "SetPropW", "GetPropW", "RemovePropW", "SetCapture", "GetCapture", "ReleaseCapture",
         "SetWindowSubclass", "GetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
+        "SetWindowsHookExW", "CallNextHookEx", "UnhookWindowsHookEx",
         "SetScrollInfo", "GetScrollInfo", "SetScrollRange", "GetScrollRange", "GetScrollPos",
         "SetScrollPos", "ShowScrollBar", "GetMessageTime", "GetKeyboardState", "GetKeyState",
+        "GetKeyboardLayout", "GetKeyboardLayoutList", "GetKeyboardLayoutNameW", "MapVirtualKeyW",
+        "MapVirtualKeyA", "MapVirtualKeyExW", "MapVirtualKeyExA", "ToAscii", "ToAsciiEx",
+        "ToUnicode", "ToUnicodeEx",
         "SetTimer", "KillTimer", "CreateCaret", "DestroyCaret", "SetCaretPos", "GetCaretPos",
         "ShowCaret", "HideCaret",
         "GetWindow", "GetAncestor", "GetActiveWindow", "GetForegroundWindow", "GetLastActivePopup",
