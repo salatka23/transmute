@@ -438,6 +438,15 @@ win64_integration(m5_tree tree)
 win64_fixture(progress SOURCE "${gui_tests}/progress.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
 win64_integration(m5_progress progress)
+win64_import_library(dialog_acp_user32 "${gui_tests}")
+add_custom_command(OUTPUT "${guest_dir}/dialog_acp.res"
+    COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/dialog_acp.py"
+        --make-resource "${guest_dir}/dialog_acp.res"
+    DEPENDS "${gui_tests}/dialog_acp.py" VERBATIM)
+win64_fixture(dialog_acp SOURCE "${gui_tests}/dialog_acp.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/message_acp_user32.lib" "${guest_dir}/dialog_acp_user32.lib"
+         "${guest_dir}/dialog_acp.res" HEADERS "${api_header}")
+win64_integration(m5_dialog_acp dialog_acp)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

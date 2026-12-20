@@ -1,0 +1,11 @@
+LIBRARY USER32.dll
+EXPORTS
+    CreateDialogParamA
+    CreateDialogIndirectParamA
+    DialogBoxParamA
+    DialogBoxIndirectParamA
+    IsDialogMessageA
+    SendDlgItemMessageA
+    DefDlgProcA
+    DefDlgProcW
+    GetNextDlgTabItem

@@ -882,8 +882,7 @@ struct Gui::Impl {
         return 1;
     }
 
-    Va translate(Call& c) {
-        auto m = c.memory.read<Message>(c.arg(0));
+    Va translate(Call& c, const Message& m) {
         if (m.id == 0x101 || m.id == 0x105) return 1;
         if (m.id != 0x100 && m.id != 0x104) return 0;
         // Use the same guest-only layout and modifier state as ToUnicode.
@@ -967,32 +966,98 @@ struct Gui::Impl {
         return start;
     }
 
-    Va dialog_key(Call& c, const Hwnd& win) {
-        auto event = c.memory.read<Message>(c.arg(1));
-        if (!win->dialog || event.id != 0x100) return 0;
-        auto w = window(event.hwnd);
-        while (w && w != win) w = window(w->parent);
-        if (!w) return 0;
+    bool dialog_member(const Hwnd& win,Hwnd target) {
+        while (target && target!=win && (target->style&child_style)) target=window(target->parent);
+        return target==win;
+    }
+
+    void dialog_focus(Call& c,const Hwnd& win,const Hwnd& next) {
+        if (!next || next==win || next->destroying || !enabled(next) || !dialog_member(win,next)) return;
+        set_focus(c,next->hwnd);
+        if (next->destroying || win->destroying || focus!=next->hwnd) return;
+        auto code=send(c,next,0x87); // DLGC_HASSETSEL
+        if (!next->destroying && focus==next->hwnd && (code&8)) send(c,next,0xb1,0,Va(-1));
+    }
+
+    bool dialog_access_key(Call& c,const Hwnd& win,char16_t key) {
+        if (key<32 || acp::high(key) || acp::low(key)) return false;
+        auto requested=fold_case(std::u16string_view(&key,1));
+        std::vector<Hwnd> matches;
+        for (const auto& [id,item] : windows) {
+            if (item->parent!=win->hwnd || !(item->style&child_style) || !(item->style&visible) ||
+                item->destroying || !enabled(item)) continue;
+            if (item->atom!=0x80 && (item->atom!=0x82 || (item->style&0x80))) continue;
+            const auto& text=item->title;
+            for (std::size_t k=0;k+1<text.size();++k) {
+                if (text[k]!=u'&') continue;
+                auto ch=text[++k];
+                if (ch==u'&') continue; // escaped ampersand
+                if (!acp::high(ch) && !acp::low(ch) &&
+                    fold_case(std::u16string_view(&ch,1))==requested) matches.push_back(item);
+                break;
+            }
+        }
+        if (matches.empty()) return false;
+        auto chosen=matches.front();
+        // Repeated access keys cycle focus. A unique button invokes its
+        // normal click chain, while a static label names the next tab stop.
+        for (std::size_t i=1;i<matches.size();++i)
+            if (matches[i-1]->hwnd==focus) chosen=matches[i];
+        if (chosen->atom==0x82 || buttons::kind(chosen->style)==buttons::group)
+            dialog_focus(c,win,window(next_control(win,chosen->hwnd,false,false)));
+        else {
+            dialog_focus(c,win,chosen);
+            if (matches.size()==1 && !chosen->destroying && chosen->parent==win->hwnd && !win->destroying)
+                send(c,chosen,0xf5);
+        }
+        return true;
+    }
+
+    Va dialog_key(Call& c,const Hwnd& win,Va address,bool ansi=false) {
+        if (!address) return 0;
+        auto event=c.memory.read<Message>(address);
+        if (event.id<0x100 || event.id>0x107) return 0;
         auto from=window(event.hwnd);
-        if (from && from!=win && (event.w==9 || (event.w>=37 && event.w<=40))) {
-            const bool group=event.w!=9;
-            const auto code=send(c,from,0x87,event.w,c.arg(1)); // WM_GETDLGCODE
-            if (code & (group ? 5 : 6)) return 0; // DLGC_WANTALLKEYS, WANTARROWS or WANTTAB
-            const bool previous=group ? event.w<=38 : (keyboard.keys[16] & 128)!=0;
-            auto next=window(next_control(win,from->hwnd,previous,group));
-            if (!next) return 0;
-            set_focus(c,next->hwnd);
-            if (group && !next->destroying && next->atom==0x80 &&
-                buttons::kind(next->style)==buttons::auto_radio && !next->button.check)
-                send(c,next,0xf5);
-            return 1;
+        if (!from || !dialog_member(win,from)) return 0;
+        const bool down=event.id==0x100;
+        auto code=down || acp::character(event.id) ? send(c,from,0x87,event.w,address,ansi) : 0;
+        // A control may reparent or destroy itself in WM_GETDLGCODE.
+        if (win->destroying || from->destroying || !dialog_member(win,from)) return 1;
+        if (event.id==0x106 && !(code&4) && (!ansi || event.w<128) &&
+            dialog_access_key(c,win,char16_t(event.w))) return 1;
+        if (down && !(code&4)) { // DLGC_WANTALLKEYS / DLGC_WANTMESSAGE
+            bool arrows=event.w>=37 && event.w<=40;
+            if ((event.w==9 && !(code&2)) || (arrows && !(code&1))) {
+                const bool previous=arrows ? event.w<=38 : (keyboard.keys[16] & 128)!=0;
+                auto next=window(next_control(win,from==win ? 0 : from->hwnd,previous,arrows));
+                if (!next) return 0;
+                dialog_focus(c,win,next);
+                if (arrows && !next->destroying && next->atom==0x80 &&
+                    buttons::kind(next->style)==buttons::auto_radio && !next->button.check)
+                    send(c,next,0xf5);
+                return 1;
+            }
+            if (event.w==13 || event.w==27) {
+                Word choice=2;
+                if (event.w==13) {
+                    if (code&0x30) choice=Word(from->menu);
+                    else {
+                        auto selected=Word(send(c,win,0x400)); // DM_GETDEFID
+                        if (win->destroying) return 1;
+                        choice=selected>>16==0x534b ? selected&0xffff : 1;
+                    }
+                }
+                auto target=control(win,choice);
+                if (!target || (!target->destroying && enabled(target)))
+                    send(c,win,command,choice,target ? target->hwnd : 0);
+                return 1;
+            }
         }
-        if (event.w == 13 || event.w == 27) {
-            auto item = control(win, event.w == 13 ? 1 : 2);
-            send(c, win, command, event.w == 13 ? 1 : 2, item ? item->hwnd : 0);
-            return 1;
-        }
-        return 0;
+        // The caller must not translate or dispatch messages consumed by
+        // IsDialogMessage. Deliver requested keys and characters exactly once.
+        translate(c,event);
+        deliver(c,from,event.id,event.w,event.l,ansi);
+        return 1;
     }
 
     void modal_pump(Call& c, const Hwnd& win) {
@@ -1008,6 +1073,7 @@ struct Gui::Impl {
             }
             auto msg = c.memory.read<Message>(page.address);
             if (msg.id == quit) { post(c, 0, quit, msg.w, 0); break; }
+            if (dialog_key(c,win,page.address)) continue;
             if (msg.id == 0x113 && msg.l)
                 c.callback(msg.l, std::array<Va, 4>{msg.hwnd, msg.id, msg.w, msg.time});
             else if (auto receiver = window(msg.hwnd)) deliver(c, receiver, msg.id, msg.w, msg.l);
@@ -1205,13 +1271,16 @@ struct Gui::Impl {
     Va dialog_box(std::string_view name, Call& c) {
         Constructing building(constructing);
         bool modal = name.starts_with("DialogBox");
+        // The API suffix selects the resource-name and callback encoding.
+        // DLGTEMPLATE and DLGTEMPLATEEX always contain UTF-16 strings.
+        const bool ansi=name.ends_with('A');
         Va failure = modal ? Va(-1) : 0;
         auto module = c.arg(0), source = c.arg(1), owner = c.arg(2), proc = c.arg(3);
         dialogs::Template parsed;
         try {
             Va length = 16u << 20;
             if (name.find("Indirect") == name.npos)
-                std::tie(source, length) = dialogs::resource(c, resources, module, source);
+                std::tie(source, length) = dialogs::resource(c, resources, module, source, ansi);
             parsed = dialogs::parse(c.memory, source, length);
         } catch (const dialogs::Invalid& e) { return fail(c, e.code, failure); }
         catch (const MemoryFault&) { return fail(c, 13, failure); }
@@ -1244,10 +1313,13 @@ struct Gui::Impl {
                 return failure;
             }
             if (auto item = window(child)) {
+                if (!state.default_id && item->atom==0x80 &&
+                    buttons::kind(item->style)==buttons::default_push) state.default_id=spec.id;
                 if (state.own_font) send(c, item, 0x30, state.own_font, 0);
             }
             if (win->destroying) return failure;
         }
+        if (proc) win->procedure_ansi.try_emplace(proc,ansi);
         std::memcpy(win->extra.data() + 8, &proc, sizeof(proc)); // DWLP_DLGPROC
         const auto first=next_control(win,0,false,false);
         auto parent = window(owner);
@@ -1274,24 +1346,55 @@ struct Gui::Impl {
         return result;
     }
 
-    Va dialog_proc(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+    Va dialog_default(Call& c,const Hwnd& win,Word id,Va first,Va second,bool ansi) {
+        auto& state=*win->dialog;
+        if (id==0x400) // DM_GETDEFID
+            return state.default_id ? 0x534b0000u|(state.default_id&0xffff) : 0;
+        if (id==0x401) { // DM_SETDEFID
+            auto previous=std::exchange(state.default_id,Word(first));
+            if (state.default_id!=previous) {
+                if (auto old=control(win,previous);old && old->atom==0x80 &&
+                    buttons::kind(old->style)==buttons::default_push) send(c,old,0xf4,0,1);
+                if (auto target=control(win,state.default_id);!win->destroying && target &&
+                    target->atom==0x80 && buttons::kind(target->style)==buttons::push)
+                    send(c,target,0xf4,1,1);
+            }
+            return 1;
+        }
+        if (id==0x28) { // WM_NEXTDLGCTL
+            Va target=(second&0xffff) ? first : next_control(win,focus,first!=0,false);
+            dialog_focus(c,win,window(target));
+            return 0;
+        }
+        return default_proc(c,win,id,first,second,ansi);
+    }
+
+    Va dialog_proc(Call& c,const Hwnd& win,Word id,Va first,Va second,bool ansi=false) {
         if (win->task) {
             auto value = win->task->message(c, win->hwnd, *win->dialog, id, first, second);
             if (value) return *value;
         }
         Va proc{};
         std::memcpy(&proc, win->extra.data() + 8, sizeof(proc));
-        if (proc) {
+        if (!proc) return dialog_default(c,win,id,first,second,ansi);
+        const auto encoding=win->procedure_ansi.find(proc);
+        const bool receiver_ansi=encoding!=win->procedure_ansi.end() && encoding->second;
+        auto invoke=[&](Word message,Va w,Va l) {
             std::fill_n(win->extra.data(), sizeof(Va), 0);
-            auto handled = c.callback(proc, std::array<Va, 4>{win->hwnd, id, first, second});
-            if (id == 0x110 || (id >= 0x132 && id <= 0x138)) return handled;
+            auto handled=c.callback(proc,std::array<Va,4>{win->hwnd,message,w,l});
+            // These messages use the callback result directly. All other
+            // handled messages return DWLP_MSGRESULT, which nested sends reset.
+            if (message==0x110 || message==0x2e || message==0x2f || message==0x37 ||
+                message==0x39 || (message>=0x132 && message<=0x138)) return handled;
             if (handled || win->destroying) {
                 Va result{};
-                std::memcpy(&result, win->extra.data(), sizeof(result));
+                std::memcpy(&result,win->extra.data(),sizeof(result));
                 return result;
             }
-        }
-        return default_proc(c, win, id, first, second);
+            return dialog_default(c,win,message,w,l,receiver_ansi);
+        };
+        return ansi==receiver_ansi ? invoke(id,first,second) :
+               bridge(c,win,id,first,second,ansi,invoke);
     }
 
     // Snapshot the group before a BM_SETCHECK crosses a guest subclass.
@@ -2274,6 +2377,7 @@ struct Gui::Impl {
         }
         active = {};
         const bool system=win->proc==control_proc && win->builtin();
+        if (system && win->dialog) return dialog_proc(c,win,id,first,second,ansi);
         auto encoding=win->procedure_ansi.find(win->proc);
         const bool native_ansi=!system && encoding!=win->procedure_ansi.end() && encoding->second;
         auto invoke=[&](Word message,Va w,Va l) {
@@ -3344,6 +3448,8 @@ struct Gui::Impl {
         default:
             if (index < 0 || std::size_t(index) + bytes > win->extra.size()) return fail(c, 1413);
             std::memcpy(&old, win->extra.data() + index, bytes);
+            if (write && win->dialog && index==8 && bytes==sizeof(Va) && value)
+                win->procedure_ansi.try_emplace(value,name.ends_with('A'));
             if (write) std::memcpy(win->extra.data() + index, &value, bytes);
         }
         return bytes == sizeof(Va) ? old : Word(old);
@@ -3492,7 +3598,7 @@ struct Gui::Impl {
         if (name == "DestroyCaret" || name == "ShowCaret" || name == "HideCaret" ||
             name == "SetCaretPos" || name == "GetCaretPos") return caret.message(name, c);
         if (name == "PostQuitMessage") return post(c, 0, quit, Word(c.arg(0)), 0);
-        if (name == "TranslateMessage") return translate(c);
+        if (name == "TranslateMessage") return translate(c,c.memory.read<Message>(c.arg(0)));
         if (name=="DispatchMessageW" || name=="DispatchMessageA") {
             auto m = c.memory.read<Message>(c.arg(0));
             if (m.id == 0x113 && m.l) {
@@ -3727,6 +3833,11 @@ struct Gui::Impl {
             return !intersection(screen_rect(win), desktop::screen).empty() || Word(c.arg(1)) ? desktop::monitor : 0;
         if (name == "ClientToScreen") return map_points(c, win->hwnd, 0, c.arg(1), 1, false);
         if (name == "ScreenToClient") return map_points(c, 0, win->hwnd, c.arg(1), 1, false);
+        if (name=="DefDlgProcA" || name=="DefDlgProcW") {
+            if (win->extra.size()<30) return fail(c,87);
+            if (!win->dialog) win->dialog.emplace();
+            return dialog_proc(c,win,Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
+        }
         if (name == "DefWindowProcW" || name == "DefWindowProcA")
             return default_proc(c, win, Word(c.arg(1)), c.arg(2), c.arg(3),name.ends_with('A'));
         if (name == "DestroyWindow") { remove(c, win); return 1; }
@@ -3764,7 +3875,7 @@ struct Gui::Impl {
             if (!c.arg(1) && name == "GetNextDlgTabItem") return fail(c,87);
             return next_control(win,c.arg(1),c.arg(2)!=0,name == "GetNextDlgGroupItem");
         }
-        if (name == "IsDialogMessageW" || name == "IsDialogMessageA") return dialog_key(c, win);
+        if (name == "IsDialogMessageW" || name == "IsDialogMessageA") return dialog_key(c,win,c.arg(1),name.ends_with('A'));
         if (name == "SetWindowTextW" || name=="SetWindowTextA")
             return send(c,win,set_text,0,c.arg(1),name.ends_with('A'));
         if (name == "GetWindowTextW" || name=="GetWindowTextA")
@@ -3835,6 +3946,8 @@ bool Gui::supports(std::string_view name) {
         "MessageBoxExA", "MessageBoxIndirectW", "MessageBoxIndirectA",
         "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus", "CreateDialogParamW",
         "CreateDialogIndirectParamW", "DialogBoxParamW", "DialogBoxIndirectParamW", "EndDialog",
+        "CreateDialogParamA", "CreateDialogIndirectParamA", "DialogBoxParamA", "DialogBoxIndirectParamA",
+        "DefDlgProcA", "DefDlgProcW",
         "GetDlgItemTextA", "GetDlgItemTextW", "SetDlgItemTextA", "SetDlgItemTextW", "GetDlgItemInt",
         "CheckDlgButton", "CheckRadioButton", "IsDlgButtonChecked", "SendDlgItemMessageA",
         "SetDlgItemInt", "SendDlgItemMessageW", "GetNextDlgGroupItem", "GetNextDlgTabItem",

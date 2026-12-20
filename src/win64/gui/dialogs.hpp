@@ -34,6 +34,7 @@ struct Units {
 struct State {
     Units units;
     Va own_font{};
+    Word default_id{};
     bool modal{};
     std::optional<Va> result;
 };
@@ -84,7 +85,7 @@ struct Reader {
     }
 };
 
-inline std::pair<Va, Va> resource(Call& c, ResourceApi* resources, Va module, Va name) {
+inline std::pair<Va, Va> resource(Call& c, ResourceApi* resources, Va module, Va name, bool ansi) {
     if (!resources) throw Invalid{1812};
     auto api = [&](std::string_view operation, std::initializer_list<Va> args) {
         Call request(c.memory, args);
@@ -92,7 +93,7 @@ inline std::pair<Va, Va> resource(Call& c, ResourceApi* resources, Va module, Va
         if (!value) throw Invalid{request.error() ? request.error() : 1812};
         return value;
     };
-    auto token = api("FindResourceW", {module, name, 5});
+    auto token = api(ansi ? "FindResourceA" : "FindResourceW", {module, name, 5});
     auto size = api("SizeofResource", {module, token});
     auto loaded = api("LoadResource", {module, token});
     return {api("LockResource", {loaded}), size};
