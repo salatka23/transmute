@@ -174,9 +174,14 @@ function(win64_resource_fixture name)
     win64_fixture(${name} SOURCE "${runtime_tests}/${name}.c"
         LIBS "${kernel_lib}" "${guest_dir}/${name}.lib" "${resource}" ${ARGN}
         HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+    if(name STREQUAL "resources")
+        set(resource_linker "${WIN64_lld_link}")
+    endif()
     add_test(NAME win64_${name} COMMAND "${Python3_EXECUTABLE}" "${script}"
         "$<TARGET_FILE:transmute-win64>" "${guest_dir}/${name}.exe" "${CMAKE_CURRENT_BINARY_DIR}"
-        "${WIN64_llvm_readobj}")
+        "${WIN64_llvm_readobj}" ${resource_linker})
     set_tests_properties(win64_${name} PROPERTIES TIMEOUT 45)
 endfunction()
 win64_resource_fixture(version)
+win64_import_library(resources_user32 "${runtime_tests}")
+win64_resource_fixture(resources "${guest_dir}/resources_user32.lib")

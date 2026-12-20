@@ -1,0 +1,10 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    FindResourceW
+    FindResourceA
+    FindResourceExW
+    FindResourceExA
+    LoadResource
+    LockResource
+    SizeofResource
+    FreeResource

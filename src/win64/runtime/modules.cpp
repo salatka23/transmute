@@ -26,7 +26,9 @@ bool system_library(std::string_view name) {
         "kernel32.dll", "kernelbase.dll", "ntdll.dll", "msvcrt.dll", "ucrtbase.dll",
         "advapi32.dll", "user32.dll", "gdi32.dll", "shell32.dll", "oleaut32.dll",
         "ole32.dll", "comctl32.dll", "comdlg32.dll", "version.dll", "shlwapi.dll",
-        "winmm.dll", "bcrypt.dll", "ws2_32.dll"
+        "winmm.dll", "bcrypt.dll", "ws2_32.dll", "dbghelp.dll", "crypt32.dll",
+        "wintrust.dll", "sensapi.dll", "wininet.dll", "imm32.dll", "msimg32.dll",
+        "uxtheme.dll", "dwmapi.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native);
 }
@@ -159,6 +161,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     auto& current = modules_.emplace(base,std::move(mod)).first->second;
     names_.emplace(name,base); // make exports visible during circular binding
     try {
+        resources_.set_image(base,current.image->resource_directory(),main);
         if (const auto& tls = current.image->tls()) {
             if (next_tls_ >= 512) throw std::runtime_error("too many static TLS slots");
             current.tls_index = next_tls_++;
@@ -172,6 +175,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         current.initialized = true;
         order_.push_back(base);
     } catch (...) {
+        resources_.unload(base);
         vm_.unregister_image(base);
         memory_.unmap(base,current.image->size());
         names_.erase(name);
@@ -232,6 +236,7 @@ bool Runtime::unload(GuestThread& t, Va base) {
     m.initialized = false;
     notify(t,m,0);
     std::erase(order_,base);
+    resources_.unload(base);
     vm_.unregister_image(base);
     memory_.unmap(base,m.image->size());
     names_.erase(m.name);
@@ -251,6 +256,16 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         if (unload(t,c.arg(0))) return 1;
         c.error(6);
         return 0;
+    }
+    if (name == "ImageNtHeader" || name == "RtlImageNtHeader") {
+        const auto p = c.arg(0);
+        std::lock_guard lock(modules_mutex_);
+        const auto it = modules_.find(p);
+        if (it == modules_.end() || !it->second.image || memory_.read<std::uint16_t>(p) != 0x5a4d)
+            return 0;
+        const auto offset = memory_.read<unsigned>(p+0x3c);
+        if (offset > it->second.image->size()-4 || memory_.read<unsigned>(p+offset) != 0x4550) return 0;
+        return p+offset;
     }
     if (name == "GetModuleFileNameW" || name == "GetModuleFileNameA") {
         std::u16string result;

@@ -8,6 +8,7 @@
 #include "win64/runtime/vm.hpp"
 #include "win64/runtime/registry.hpp"
 #include "win64/runtime/version.hpp"
+#include "win64/runtime/resources.hpp"
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/automation.hpp"
@@ -66,6 +67,7 @@ private:
     FileApi file_api_{files_};
     Registry registry_{files_};
     VersionApi version_{files_};
+    ResourceApi resources_;
     ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit};
     Automation automation_{vm_};
     Platform platform_;

@@ -3,9 +3,9 @@
 #include "fx/loader/pe.hpp"
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/resources.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 
 namespace transmute::win64 {
@@ -29,44 +29,12 @@ template<class T> T field(const Bytes& data, std::size_t offset) {
     return value;
 }
 
-// All directory offsets are relative to the root. Only IMAGE_RESOURCE_DATA_ENTRY
-// uses an RVA for its payload. Read only the three tables and the selected value.
-template<class ReadBytes>
-Bytes resource(PeDirectory dir, ReadBytes read) {
+Bytes resource(PeDirectory dir, const ResourceReader& read) {
     if (!dir.size || !dir.rva) throw FileError(1812, "image has no resources");
-    auto at = [&](Va offset, std::size_t length) {
-        if (offset > dir.size || length > dir.size - offset) malformed();
-        return read(offset, length);
-    };
-    constexpr Dword directory = 0x80000000u;
-    std::array<Dword, 3> parents{};
-    Dword offset{};
-    for (unsigned level = 0; level < 3; ++level) {
-        parents[level] = offset;
-        const auto header = at(offset, 16);
-        const auto named = field<Word>(header, 12), count = field<Word>(header, 14);
-        const auto entries = at(Va{offset} + 16 + 8 * named, 8 * count);
-        // RT_VERSION, VS_VERSION_INFO, then neutral or the first available
-        // language. No satellite .mui file is opened on the host.
-        const Dword wanted[] = {16, 1, 0};
-        std::optional<Dword> child;
-        for (unsigned i = 0; i < count; ++i) {
-            const auto id = field<Dword>(entries, i * 8);
-            if (id > UINT16_MAX) malformed();
-            if (id == wanted[level] || (level == 2 && !child)) {
-                child = field<Dword>(entries, i * 8 + 4);
-                if (id == wanted[level]) break;
-            }
-        }
-        if (!child) throw FileError(1813 + level, "version resource not found");
-        if (bool(*child & directory) != (level < 2)) malformed();
-        offset = *child & ~directory;
-        if ((offset & 3) || std::ranges::find(parents, offset) != parents.end()) malformed();
-    }
-    const auto item = at(offset, 16);
-    const auto rva = field<Dword>(item, 0), size = field<Dword>(item, 4);
-    if (rva < dir.rva || size < 8 || size > 65536) malformed();
-    return at(rva - dir.rva, size);
+    const auto item = find_resource(dir, read, 16, 1); // RT_VERSION, VS_VERSION_INFO
+    if (!item) throw FileError(1813, "version resource not found");
+    if (item->size < 8 || item->size > 65536) malformed();
+    return read(item->offset, item->size);
 }
 
 Bytes from_file(File& file) {

@@ -37,7 +37,7 @@ target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE
     "-framework AppKit" "-framework CoreGraphics" "-framework CoreText")
 
 add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
-    src/win64/runtime/version.cpp
+    src/win64/runtime/version.cpp src/win64/runtime/resources.cpp
     src/win64/runtime/text.cpp src/win64/runtime/automation.cpp
     src/win64/runtime/platform.cpp src/win64/host/darwin/metrics.cpp
     src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp
