@@ -11,6 +11,7 @@
 #include "win64/gui/controls.hpp"
 #include "win64/gui/list_view.hpp"
 #include "win64/gui/listbox.hpp"
+#include "win64/gui/tree.hpp"
 #include "win64/gui/rebar.hpp"
 #include "win64/gui/combo.hpp"
 #include "win64/gui/buttons.hpp"
@@ -215,11 +216,12 @@ struct Window {
     std::optional<controls::Toolbar> toolbar;
     std::unique_ptr<lists::View> list;
     std::unique_ptr<controls::ListBox> list_box;
+    std::unique_ptr<controls::Tree> tree;
     std::shared_ptr<lists::Header> header;
     std::unique_ptr<controls::Rebar> rebar;
     std::shared_ptr<controls::Combo> combo;
     bool builtin() const {
-        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || header || rebar || combo;
+        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || tree || header || rebar || combo;
     }
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
@@ -1778,8 +1780,40 @@ struct Gui::Impl {
     std::optional<Va> list_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         auto style = fonts.contains(win->control_font) ? gdi::style(fonts.at(win->control_font)) :
                      offscreen::Style{};
-        auto& header = win->list ? *win->list->header : *win->header;
+        std::optional<Scratch> page;
+        auto make_host=[&]() {
+            return lists::Host{c,win->hwnd,win->menu,win->destroying,
+                [&](Va bytes) {
+                    if (!page || page->length < bytes) page.emplace(c.memory,bytes);
+                    return page->address;
+                },
+                [&](Va record) -> Va {
+                    if (auto parent = window(win->parent); parent && !parent->destroying)
+                        return send(c,parent,0x4e,win->menu,record);
+                    return 0;
+                },*win->surface,bitmaps,win->area,style};
+        };
         std::optional<Va> result;
+        if (win->tree) {
+            if (id==0x201 || id==0x203) {
+                if (!enabled(win)) return 0;
+                set_focus(c,win->hwnd);
+                if (win->destroying) return 0;
+            }
+            auto host=make_host();
+            auto& view=*win->tree;
+            if (id==paint) {
+                win->dirty.clear();
+                win->erase=false;
+                view.draw(host);
+                ++stats.paints;
+                return 0;
+            }
+            result=view.message(host,id,first,second);
+            if (std::exchange(view.dirty,false) && !win->destroying) win->invalidate(win->area,false);
+            return result;
+        }
+        auto& header = win->list ? *win->list->header : *win->header;
         if (win->list) {
             auto& view = *win->list;
             if (id == create && view.view == 1) {
@@ -1792,17 +1826,7 @@ struct Gui::Impl {
                 if (auto child = window(header.hwnd); child && child->area.right != win->area.right)
                     position(c, child, {child->hwnd,0,0,0,win->area.right,lists::Header::height,0x16});
             }
-            std::optional<Scratch> page;
-            lists::Host host{c,win->hwnd,win->menu,win->destroying,
-                [&](Va bytes) {
-                    if (!page || page->length < bytes) page.emplace(c.memory,bytes);
-                    return page->address;
-                },
-                [&](Va record) -> Va {
-                    if (auto parent = window(win->parent); parent && !parent->destroying)
-                        return send(c,parent,0x4e,win->menu,record);
-                    return 0;
-                },*win->surface,bitmaps,win->area,style};
+            auto host=make_host();
             if (id == 0x100) {
                 if (keyboard.keys[18]&128) host.modifiers|=1; // LVKF_ALT
                 if (keyboard.keys[17]&128) host.modifiers|=2;
@@ -1907,7 +1931,7 @@ struct Gui::Impl {
         if (win->rebar) {
             if (auto result = rebar_control(c,win,id,first,second)) return *result;
         }
-        if (win->list || win->header) {
+        if (win->list || win->tree || win->header) {
             if (auto result = list_control(c,win,id,first,second)) return *result;
         }
         if (win->tabs || win->toolbar) {
@@ -2406,6 +2430,8 @@ struct Gui::Impl {
         if (bound.entry->system && bound.entry->atom == 0x91) win->toolbar.emplace().style = info.style;
         if (bound.entry->system && bound.entry->atom == 0x92) win->tabs.emplace();
         if (bound.entry->system && bound.entry->atom == 0x93) win->tips.emplace();
+        if (bound.entry->system && bound.entry->atom==0x98)
+            win->tree=std::make_unique<controls::Tree>(win->style);
         if (bound.entry->system && bound.entry->atom == 0x94)
             win->list = std::make_unique<lists::View>(win->style);
         if (bound.entry->system && bound.entry->atom == 0x95) {
