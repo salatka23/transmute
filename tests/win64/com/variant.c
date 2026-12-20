@@ -94,6 +94,10 @@ D entry(void) {
     H ole=GetModuleHandleW(L"oleaut32.dll");
     H indirect=GetProcAddress(ole,"VariantCopyInd");
     CHECK(indirect && indirect==GetProcAddress(ole,(const char*)11));
+    D (*clear_property)(Variant*)=(D(*)(Variant*))GetProcAddress(GetModuleHandleW(L"ole32.dll"),"PropVariantClear");
+    CHECK(clear_property && !GetProcAddress(ole,"PropVariantClear"));
+    Variant filetime={.type=64,.number=0x12345678};
+    CHECK(VariantClear(&filetime)==BAD_TYPE && !clear_property(&filetime) && !filetime.type);
     D cookie;
     CHECK(!CoRegisterClassObject(&outer_id,&factory,1,1,&cookie));
     Dispatch* object;

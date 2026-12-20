@@ -674,6 +674,15 @@ add_test(NAME win64_m6_com_dispatch
         "${guest_dir}/com_dispatch.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_dispatch PROPERTIES TIMEOUT 60)
 
+win64_import_library(std_dispatch "${com_tests}")
+win64_fixture(com_std_dispatch SOURCE "${com_tests}/std_dispatch.c"
+    LIBS "${guest_dir}/std_dispatch.lib" "${guest_dir}/dispatch.lib" "${guest_dir}/safearray.lib" "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/safearray.h" "${com_tests}/dispatch.h" "${com_tests}/std_dispatch.h")
+add_test(NAME win64_m6_com_std_dispatch
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/std_dispatch.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_std_dispatch.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_std_dispatch PROPERTIES TIMEOUT 60)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"

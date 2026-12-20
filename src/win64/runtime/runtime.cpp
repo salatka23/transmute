@@ -50,6 +50,7 @@ Runtime::Runtime(Launch options)
     gui_.bind_files(files_);
     gui_.script(std::move(options_.events));
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
+    automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
     graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
@@ -463,7 +464,9 @@ void Runtime::dispatch(GuestThread& t) {
     }
     if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
-    if (!result && Automation::supports(name)) result = automation_.dispatch(name,call);
+    if (!result && (Automation::supports(name) ||
+                    (service.library=="oleaut32.dll" && name.starts_with("AUTO."))))
+        result = automation_.dispatch(name,call);
     if (!result && Text::supports(name)) result = Text::dispatch(name,call);
     if (!result && Platform::supports(name)) result = platform_.dispatch(name,call,t.cpu.gs_base);
     if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,call);

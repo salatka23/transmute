@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -11,13 +12,17 @@ class VirtualMemory;
 
 class Automation {
 public:
+    using RegisterService = std::function<Va(std::string_view)>;
     explicit Automation(VirtualMemory& vm);
     ~Automation();
+    void bind(const RegisterService& service);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 private:
     VirtualMemory& vm_;
     struct Arrays;
+    struct TypeInfos;
+    std::shared_ptr<TypeInfos> types_;
     std::unique_ptr<Arrays> arrays_;
     Va array_api(std::string_view name, Call& call);
     // Win64 VARIANT, including the second payload word used by records.
@@ -39,6 +44,7 @@ private:
     unsigned convert(Call& call, Value input, std::uint16_t target, std::uint16_t flags,
                      unsigned locale, Value& result);
     Va dispatch_api(std::string_view name, Call& call);
+    Va type_api(std::string_view name, Call& call);
     unsigned copy_array(Call& call, Va source, Va& result);
     unsigned destroy_array(Call& call, Va source);
 };

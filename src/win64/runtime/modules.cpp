@@ -71,6 +71,8 @@ std::string automation_ordinal(unsigned ordinal) {
     case 28: return "DispGetParam";
     case 29: return "DispGetIDsOfNames";
     case 30: return "DispInvoke";
+    case 31: return "CreateDispTypeInfo";
+    case 32: return "CreateStdDispatch";
     case 40: return "SafeArrayRedim";
     case 77: return "SafeArrayGetVartype";
     case 147: return "VariantChangeTypeEx";
