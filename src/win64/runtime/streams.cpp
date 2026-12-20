@@ -75,16 +75,17 @@ std::optional<Va> strings(std::string_view name, Call& c) {
     if (name == "qsort") { sort_guest(c); return 0; }
     if (name == "lstrlenA") return c.arg(0) ? c.narrow(c.arg(0), 1u<<24).size() : 0;
     if (name == "lstrlenW") return c.arg(0) ? c.wide(c.arg(0), 1u<<23).size() : 0;
-    if (name == "snprintf" || name == "wsprintfA") {
-        const bool bounded = name == "snprintf";
-        const auto cap = bounded ? c.arg(1) : 1024;
-        const auto text = format_guest(c, c.arg(bounded ? 2 : 1), bounded ? 3 : 2);
+    if (name == "wsprintfA" || name == "wsprintfW" || name == "wvsprintfA" || name == "wvsprintfW")
+        return format_user(c, name.ends_with('W'), name[1] == 'v');
+    if (name == "snprintf") {
+        const auto cap = c.arg(1);
+        const auto text = format_guest(c, c.arg(2), 3);
         if (cap) {
             const auto copied = std::min<Va>(text.size(), cap-1);
             c.memory.write(c.arg(0), text.data(), copied);
             c.memory.write<char>(c.arg(0) + copied, 0);
         }
-        return !bounded && text.size() >= cap ? 0 : text.size();
+        return text.size();
     }
     if (name == "strcpy" || name == "strncat") {
         auto dst = c.arg(0);
@@ -425,7 +426,8 @@ Streams::~Streams() = default;
 
 bool Streams::supports(std::string_view name) {
     static constexpr std::string_view names[]{
-        "lstrlenA", "lstrlenW", "qsort", "snprintf", "wsprintfA", "CharUpperA", "strcpy", "strncat",
+        "lstrlenA", "lstrlenW", "qsort", "snprintf", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
+        "CharUpperA", "strcpy", "strncat",
         "strcspn", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
         "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "fscanf", "rename", "remove"};

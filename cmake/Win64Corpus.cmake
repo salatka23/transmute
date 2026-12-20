@@ -80,3 +80,12 @@ add_test(NAME win64_corpus_apc
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_apc.exe" "${corpus_local}/apc.txt" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_apc PROPERTIES TIMEOUT 20)
+
+win64_import_library(fx_user32 "${corpus_local}")
+win64_fixture(fx_wsprintf SOURCE "${corpus_local}/wsprintf.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_user32.lib")
+add_test(NAME win64_corpus_wsprintf
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_wsprintf.exe" "${corpus_local}/wsprintf.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_wsprintf PROPERTIES TIMEOUT 20)
