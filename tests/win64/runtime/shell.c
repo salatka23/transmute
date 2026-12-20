@@ -57,6 +57,20 @@ int entry(void) {
         SHGetSpecialFolderLocation(0,0x11,0)!=0x80070057u) return 19;
     u16 malformed[]={8,123,0,0,0};
     if (SHGetPathFromIDListW(malformed,path) || SHGetPathFromIDListW(0,path)) return 20;
+    typedef u32 (*Directory)(char*,u32);
+    handle kernel=GetModuleHandleW(W("kernel32"));
+    Directory system=(Directory)GetProcAddress(kernel,"GetSystemDirectoryA");
+    Directory root=(Directory)GetProcAddress(kernel,"GetSystemWindowsDirectoryA");
+    Directory windows=(Directory)GetProcAddress(kernel,"GetWindowsDirectoryA");
+    if (!system || !root || !windows) return 21;
+    const char expected[]="C:\\Windows\\System32";
+    char out[sizeof(expected)+1];
+    out[0]='!';out[sizeof(expected)]='!';
+    if (system(0,0)!=sizeof(expected) || system(out,sizeof(expected)-1)!=sizeof(expected) ||
+        out[0]!='!' || system(out,sizeof(expected))!=sizeof(expected)-1 || out[sizeof(expected)]!='!') return 22;
+    for (unsigned i=0;i<sizeof(expected);++i) if (expected[i]!=out[i])return 23;
+    if (root(out,sizeof(out))!=10 || out[10] || windows(out,sizeof(out))!=10 || out[10])return 24;
+    for (unsigned i=0;i<10;++i) if (expected[i]!=out[i])return 25;
     int n=0;
     u16** args=CommandLineToArgvW(W("\"prog dir\\app\" \"α β\" \"\" 42"),&n);
     if (!args || n!=4 || !same(args[0],W("prog dir\\app")) || !same(args[1],W("α β")) ||

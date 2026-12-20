@@ -165,7 +165,8 @@ bool Runtime::shell_supports(std::string_view name) {
         "SHGetSpecialFolderLocation","SHGetSpecialFolderPathW","SHGetSpecialFolderPathA",
         "SHGetPathFromIDListW","SHGetPathFromIDListA",
         "SHGetFolderPathW","SHGetFolderPathA","CommandLineToArgvW","GetWindowsDirectoryW",
-        "GetSystemWindowsDirectoryW","GetSystemDirectoryW","GetLongPathNameW","GetShortPathNameW"
+        "GetSystemWindowsDirectoryW","GetSystemDirectoryW","GetLongPathNameW","GetShortPathNameW",
+        "GetWindowsDirectoryA","GetSystemWindowsDirectoryA","GetSystemDirectoryA","GetLongPathNameA","GetShortPathNameA"
     };
     return std::ranges::find(api,name)!=std::end(api);
 }
@@ -317,15 +318,22 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         return !hresult;
     }
     if (name.starts_with("Get")) {
-        bool expand=name=="GetLongPathNameW" || name=="GetShortPathNameW";
-        auto text=expand ? c.wide(p) : known_folder(name=="GetSystemDirectoryW" ? 0x25 : 0x24);
+        const bool expand=name.starts_with("GetLongPathName") || name.starts_with("GetShortPathName");
+        const bool wide=name.ends_with('W');
+        auto text=expand ? (wide ? c.wide(p) : utf16(c.narrow(p))) :
+            known_folder(name.starts_with("GetSystemDirectory") ? 0x25 : 0x24);
         if (expand) {
             try { files_.info(text); }
             catch (const FileError& e) { c.error(e.code); return 0; }
         }
-        if (static_cast<unsigned>(c.arg(expand ? 2 : 1)) <= text.size()) return text.size()+1;
-        write(c.arg(expand ? 1 : 0),text);
-        return text.size();
+        auto bytes=wide ? std::string{} : utf8(text);
+        auto count=wide ? text.size() : bytes.size();
+        if (static_cast<unsigned>(c.arg(expand ? 2 : 1)) <= count) return count+1;
+        auto out=c.arg(expand ? 1 : 0);
+        if (!out) { c.error(87); return 0; }
+        if (wide) write(out,text);
+        else memory_.write(out,bytes.c_str(),count+1);
+        return count;
     }
     auto path = p && name!="PathCombineW" && name!="PathCanonicalizeW" ? c.wide(p) : String{};
     if (name=="PathIsRelativeW") return relative(path);
