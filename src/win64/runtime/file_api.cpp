@@ -655,6 +655,7 @@ struct FileApi::Impl {
             return 1;
         }
         if (op == "CloseHandle") {
+            if (flags(handle(r.arg(0))) & 2) return r.call.protected_close();
             close(r.arg(0));
             return 1;
         }

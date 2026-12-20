@@ -693,7 +693,7 @@ struct ProcessApi::Impl {
                 flags = (flags & ~mask) | (Dword(call.arg(2)) & mask);
                 return 1;
             }
-            if (name == "CloseHandle" && (flags & protect_from_close)) throw FileError(6, "protected handle");
+            if (name == "CloseHandle" && (flags & protect_from_close)) return call.protected_close();
             return std::nullopt;
         };
         auto check_access = [&](Dword access) {

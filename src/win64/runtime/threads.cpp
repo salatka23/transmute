@@ -789,6 +789,7 @@ struct ThreadApi::Impl {
             return std::exchange(task->affinity, mask);
         }
         if (name == "CloseHandle") {
+            if (entry(call.arg(0)).flags & protect_from_close) return call.protected_close();
             close(call.arg(0));
             return 1;
         }

@@ -12,7 +12,7 @@ namespace transmute::win64 {
 class Call {
     GuestThread* thread_{};
     std::span<const Va> arguments_;
-    unsigned last_error_{};
+    unsigned last_error_{}, native_status_{};
 
     template<class T>
     std::basic_string<T> string(Va address, std::size_t limit) const {
@@ -57,6 +57,14 @@ public:
         std::memcpy(thread_->cpu.xmm[0], &value, sizeof(value));
     }
 
+    // A native caller may need a more specific status than the equivalent
+    // Win32 last-error code. Keep that information local to the dispatch.
+    unsigned native_status() const { return native_status_; }
+    Va protected_close() {
+        native_status_ = 0xc0000235u; // STATUS_HANDLE_NOT_CLOSABLE
+        error(6);
+        return 0;
+    }
     void error(unsigned value) {
         if (thread_) memory.write(thread_->cpu.gs_base + 0x68, value);
         else last_error_ = value;

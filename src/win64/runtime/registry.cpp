@@ -983,6 +983,7 @@ std::optional<std::u16string> Registry::class_string(
     return result;
 }
 
+bool Registry::owns_handle(Va token) { return token>=first_handle && token<handle_limit; }
 bool Registry::supports(std::string_view name) { return !operation(name).empty(); }
 
 void Registry::bind_events(Events events) {

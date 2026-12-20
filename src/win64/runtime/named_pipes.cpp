@@ -376,7 +376,11 @@ struct NamedPipes::Impl {
         auto h = get(token);
         auto& ep = *h.end;
         auto& m = c.memory;
-        if (name == "CloseHandle") { close(token); return 1; }
+        if (name == "CloseHandle") {
+            if (h.flags & 2) return c.protected_close();
+            close(token);
+            return 1;
+        }
         if (name == "GetHandleInformation") { m.write(c.arg(1),h.flags); return 1; }
         if (name == "SetHandleInformation") {
             const auto mask = Word(c.arg(1));

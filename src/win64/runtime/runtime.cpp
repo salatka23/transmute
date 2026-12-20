@@ -335,6 +335,26 @@ void Runtime::dispatch(GuestThread& t) {
     if (service.unavailable)
         throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
     Call call(t);
+    if (name=="NtClose" || name=="ZwClose" || name=="CloseHandle") {
+        const auto token=call.arg(0);
+        const bool nt=name!="CloseHandle";
+        // An NT call uses the same object tables and close side effects,
+        // but cannot change the last-error value in the guest TEB.
+        const std::array<Va,1> args{token};
+        Call proxy(memory_,args);
+        auto& request=nt ? proxy : call;
+        auto closed=platform_.dispatch("CloseHandle",request,t.cpu.gs_base);
+        if (!closed) closed=process_.dispatch("CloseHandle",request);
+        if (!closed) closed=threads_.dispatch("CloseHandle",request);
+        if (!closed) closed=file_api_.dispatch("CloseHandle",request);
+        if (!closed && nt && Registry::owns_handle(token))
+            closed=registry_.dispatch("RegCloseKey",request,t.cpu.gs_base).value()==0;
+        if (!closed) request.error(6);
+        if (!nt) t.complete(closed.value_or(0));
+        else if (closed.value_or(0)) t.complete(0);
+        else t.complete(proxy.native_status() ? proxy.native_status() : 0xc0000008u);
+        return;
+    }
     if (name == "RtlUnwind" || name == "RtlUnwindEx" || name == "RtlRestoreContext" || name == "longjmp")
         transfer_context(name,call,t);
     if (name=="__CxxFrameHandler3" || name=="__CxxFrameHandler") {

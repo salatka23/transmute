@@ -101,6 +101,8 @@ bool Runtime::system_export(Name library, Name name) {
                 transmute::win64::crt::number_export(name) || transmute::win64::crt::ctype_export(name) ||
                 transmute::win64::crt::Locale::supports(name) || transmute::win64::crt::Time::supports(name))) return true;
     const bool nt = library == "ntdll.dll";
+    if (name=="NtClose" || name=="ZwClose") return nt;
+    if (name=="ZwOpenFile" || name=="ZwCreateFile") return nt && FileApi::supports(name);
     constexpr Name strings[]{
         "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"
     };
