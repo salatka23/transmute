@@ -9,6 +9,7 @@
 #include <spawn.h>
 #include <sys/ioctl.h>
 #include <sys/param.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -54,7 +55,7 @@ struct Fd {
     int release() { return std::exchange(value, -1); }
 };
 
-std::array<Fd, 2> new_pipe() {
+std::array<Fd, 2> status_pipe() {
     int fds[2];
     if (pipe(fds)) fail("pipe");
     std::array<Fd, 2> pair{Fd(fds[0]), Fd(fds[1])};
@@ -127,7 +128,15 @@ void report_child_exit(std::uint32_t code) noexcept {
 namespace darwin {
 
 std::array<Pipe::Ptr, 2> Pipe::create() {
-    auto fds = new_pipe();
+    // A one-way local stream provides a real non-consuming MSG_PEEK. Keeping
+    // prefetched bytes in this process would hide them from inherited readers.
+    int raw[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, raw)) fail("create pipe");
+    std::array<Fd, 2> fds{Fd(raw[0]), Fd(raw[1])};
+    const int enabled = 1;
+    if (fcntl(raw[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(raw[1], F_SETFD, FD_CLOEXEC) < 0 ||
+        shutdown(raw[0], SHUT_WR) ||
+        setsockopt(raw[1], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled))) fail("configure pipe");
     return {Ptr(new Pipe(fds[0].release(), true)), Ptr(new Pipe(fds[1].release(), false))};
 }
 
@@ -151,18 +160,10 @@ std::size_t Pipe::read(void* data, std::size_t size) {
     if (!readable_) throw FileError(5, "not a pipe reader");
     if (!size) return 0;
     std::lock_guard lock(mutex_);
-    auto* out = static_cast<std::byte*>(data);
-    const auto buffered = std::min(pending_.size(), size);
-    if (buffered) {
-        std::memcpy(out, pending_.data(), buffered);
-        pending_.erase(pending_.begin(), pending_.begin() + buffered);
-        size = std::min(size - buffered, available(fd_));
-        if (!size) return buffered;
-    }
-    auto n = read_retry(fd_, out + buffered, size);
+    auto n = read_retry(fd_, data, size);
     if (n < 0) fail("read pipe");
-    if (!n && !buffered) throw FileError(109, "pipe closed");
-    return buffered + static_cast<std::size_t>(n);
+    if (!n) throw FileError(109, "pipe closed");
+    return static_cast<std::size_t>(n);
 }
 
 void Pipe::write(const void* data, std::size_t size) {
@@ -181,21 +182,18 @@ void Pipe::write(const void* data, std::size_t size) {
 std::pair<std::size_t, std::size_t> Pipe::peek(void* data, std::size_t size) {
     if (!readable_) throw FileError(5, "not a pipe reader");
     std::lock_guard lock(mutex_);
-    const auto total = pending_.size() + available(fd_);
-    auto n = std::min(size, total);
-    if (n > pending_.size()) {
-        auto previous = pending_.size();
-        pending_.resize(n);
-        auto got = read_retry(fd_, pending_.data() + previous, n - previous);
-        if (got < 0) {
-            pending_.resize(previous);
-            fail("peek pipe");
-        }
-        n = previous + static_cast<std::size_t>(got);
-        pending_.resize(n);
-    }
-    if (n) std::memcpy(data, pending_.data(), n);
-    return {n, total};
+    // Probe a single byte for size-only requests so EOF remains distinguishable
+    // from an empty pipe whose writer is still open.
+    std::byte probe{};
+    ssize_t n;
+    do {
+        n = recv(fd_, size ? data : &probe, size ? size : 1, MSG_PEEK | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return {0, 0};
+    if (n < 0) fail("peek pipe");
+    if (!n) throw FileError(109, "pipe closed");
+    const auto count = static_cast<std::size_t>(n);
+    return {size ? count : 0, std::max(count, available(fd_))};
 }
 
 std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> arguments,
@@ -216,7 +214,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     argv.push_back(nullptr);
     char marker[] = "TRANSMUTE_WIN64_CHILD=1";
     char* env[]{marker, nullptr};
-    auto status = new_pipe();
+    auto status = status_pipe();
     auto report = duplicate(status[1].value);
     SpawnActions launch;
     if (auto err = posix_spawnattr_setflags(&launch.attributes, POSIX_SPAWN_CLOEXEC_DEFAULT))

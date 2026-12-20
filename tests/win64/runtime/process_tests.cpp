@@ -76,6 +76,8 @@ void parsing() {
 void pipes(Process& p) {
     auto& m = p.memory;
     check(!p("CreatePipe", {outputs, 0x13fff, attributes, 0}) && p.last == 998, "invalid handle buffer");
+    check(!p("CreatePipe", {outputs, outputs, 0, 0}) && p.last == 87, "aliased handles leak a pipe end");
+    check(!p("CreatePipe", {outputs + 4, outputs, 0, 0}) && p.last == 87, "overlapping handle outputs");
     check(p("CreatePipe", {outputs, outputs + 8, attributes, 0}), "pipe creation");
     const auto read = m.read<Va>(outputs), write = m.read<Va>(outputs + 8);
     check(read != write && read >= 0x40000 && write < 0x50000, "pipe token range");
@@ -83,6 +85,8 @@ void pipes(Process& p) {
     check(p("GetHandleInformation", {read, count}) && m.read<unsigned>(count) == 1, "inherit bit missing");
     check(p("SetHandleInformation", {read, 1, 0}) &&
           p("GetHandleInformation", {read, count}) && !m.read<unsigned>(count), "inherit bit clear");
+    check(p("PeekNamedPipe", {read, destination, 2, count, count + 4, count + 8}) &&
+          !m.read<unsigned>(count) && !m.read<unsigned>(count + 4), "nonblocking empty peek");
     p.string(data, "pipe");
     check(p("WriteFile", {write, data, 4, count, 0}) && m.read<unsigned>(count) == 4, "write pipe");
     check(!p("WriteFile", {read, data, 4, count, 0}) && p.last == 5, "write to reader");
@@ -103,7 +107,11 @@ void pipes(Process& p) {
     check(p("WriteFile", {write, data, 4, count, 0}), "write to blocked reader");
     reader.join();
     check(result == 1 && m.read<unsigned>(count + 4) == 4, "blocked read did not complete");
+    check(p("SetHandleInformation", {write, 2, 2}) &&
+          !p("CloseHandle", {write}) && p.last == 6 &&
+          p("SetHandleInformation", {write, 2, 0}), "protected pipe end");
     check(p("CloseHandle", {write}), "writer close");
+    check(!p("PeekNamedPipe", {read, 0, 0, 0, count, 0}) && p.last == 109, "peek after writer close");
     check(!p("ReadFile", {read, destination, 8, count, 0}) && p.last == 109 && !m.read<unsigned>(count),
           "broken pipe at EOF");
     check(p("CloseHandle", {read}) && !p("CloseHandle", {read}) && p.last == 6, "read handle reuse");
@@ -111,6 +119,12 @@ void pipes(Process& p) {
     check(p("CloseHandle", {m.read<Va>(outputs)}), "second pipe close");
     check(!p("WriteFile", {m.read<Va>(outputs + 8), data, 4, count, 0}) && p.last == 109, "SIGPIPE handling");
     check(p("CloseHandle", {m.read<Va>(outputs + 8)}), "close broken pipe");
+    // More pairs than the default Darwin per-process soft descriptor limit.
+    for (unsigned i = 0; i < 256; ++i) {
+        check(p("CreatePipe", {outputs, outputs + 8, 0, 0}) &&
+              p("CloseHandle", {m.read<Va>(outputs)}) &&
+              p("CloseHandle", {m.read<Va>(outputs + 8)}), "pipe descriptor recycling");
+    }
 }
 
 void failures(Process& p, const fs::path& prefix) {

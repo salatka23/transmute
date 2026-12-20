@@ -7,6 +7,7 @@ struct process { handle process, thread; u32 pid, tid; };
 _Static_assert(sizeof(struct startup) == 104 && sizeof(struct process) == 24, "Win64 ABI");
 
 IMPORT int CreatePipe(handle*,handle*,struct security*,u32);
+IMPORT int PeekNamedPipe(handle,void*,u32,u32*,u32*,u32*);
 IMPORT int SetHandleInformation(handle,u32,u32);
 IMPORT int CreateProcessW(const u16*,u16*,void*,void*,int,u32,void*,const u16*,struct startup*,struct process*);
 IMPORT int GetExitCodeProcess(handle,u32*);
@@ -32,12 +33,20 @@ u32 entry(void) {
         !SetHandleInformation(error, 1, 0)) return 22;
     si.cb = sizeof(si);
     si.flags = 0x100;
+    if (CreateProcessW(0, command, 0, 0, 0, 0, 0, 0, &si, &pi) || GetLastError() != 6) return 32;
+    if (!SetHandleInformation(si.out, 1, 0) ||
+        CreateProcessW(0, command, 0, 0, 1, 0, 0, 0, &si, &pi) || GetLastError() != 6 ||
+        !SetHandleInformation(si.out, 1, 1)) return 33;
+    // Peeking must leave the entire stream in the kernel for the new reader.
+    u32 code = 0, done = 0, word = 0, available = 0;
+    if (!WriteFile(input, "ping", 4, &done, 0) || done != 4 ||
+        !PeekNamedPipe(si.in, &word, 2, &done, &available, 0) ||
+        done != 2 || available != 4 || word != 0x6970) return 34;
     if (!CreateProcessW(0, command, 0, 0, 1, 0x08000000, 0, W("C:\\рабочая"), &si, &pi)) return 23;
-    u32 code = 0, done = 0;
     if (!CloseHandle(si.in) || !CloseHandle(si.out) || !CloseHandle(si.err)) return 24;
     if (!pi.pid || !pi.tid || WaitForSingleObject(pi.process, 0) != 258 ||
         !GetExitCodeProcess(pi.process, &code) || code != 259) return 25;
-    if (!WriteFile(input, "ping", 4, &done, 0) || done != 4 || !CloseHandle(input)) return 26;
+    if (!WriteFile(input, "pong", 4, &done, 0) || done != 4 || !CloseHandle(input)) return 26;
     if (WaitForSingleObject(pi.process, 10000) || WaitForSingleObject(pi.thread, 0)) return 27;
     if (!GetExitCodeProcess(pi.process, &code) || code != 0xbadc0ffeu) return 28;
     if (!check_pipe(output, "child-out\n") || !check_pipe(error, "child-err\n")) return 29;

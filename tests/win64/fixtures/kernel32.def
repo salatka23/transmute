@@ -47,3 +47,4 @@ EXPORTS
     GetCommandLineW
     GetCurrentDirectoryW
     GetFileType
+    PeekNamedPipe

@@ -38,7 +38,6 @@ private:
     int fd_;
     bool readable_;
     std::mutex mutex_;
-    std::vector<std::byte> pending_;
 };
 
 struct Redirect {

@@ -176,6 +176,8 @@ struct ProcessApi::Impl {
         const auto reader = call.arg(0), writer = call.arg(1);
         check_buffer(m, reader, sizeof(Va));
         check_buffer(m, writer, sizeof(Va));
+        if (reader < writer + sizeof(Va) && writer < reader + sizeof(Va))
+            throw FileError(87, "overlapping pipe handle outputs");
         auto flags = inheritance(m, call.arg(2));
         auto pair = Pipe::create();
         auto a = add({pair[0], {}, flags});
@@ -273,7 +275,7 @@ struct ProcessApi::Impl {
         }
         if (name == "GetFileType" && handle >= 0x100 && handle <= 0x102)
             return Pipe::standard_type(static_cast<unsigned>(handle - 0x100));
-        if (name == "ReadFile" && handle == 0x100 && input) {
+        if ((name == "ReadFile" || name == "PeekNamedPipe") && handle == 0x100 && input) {
             lock.unlock();
             return transfer(name, call, input);
         }
