@@ -23,6 +23,42 @@ def check_executable(image):
     return data
 
 
+def reject_library(runner, exe, dll, alternate):
+    # Deliberately broken copies stay in a private test directory. A missing
+    # DLL, a matching filename with the wrong identity and non-IL code each
+    # have a distinct diagnostic and must fail before any native initializer.
+    original = dll.read_bytes()
+    mixed = bytearray(original)
+    pe, = struct.unpack_from("<I", mixed, 0x3c)
+    cli, = struct.unpack_from("<I", mixed, pe+24+112+14*8)
+    sections, = struct.unpack_from("<H", mixed, pe+6)
+    optional, = struct.unpack_from("<H", mixed, pe+20)
+    for i in range(sections):
+        va, size, offset = struct.unpack_from("<III", mixed, pe+24+optional+40*i+12)
+        if va <= cli and cli+72 <= va+size:
+            struct.pack_into("<I", mixed, offset+cli-va+16, 0x10)
+            break
+    else:
+        raise AssertionError("CLI header is not file-backed")
+    try:
+        for image, reason in ((None, b"missing managed assembly Library"),
+                              (alternate, b"managed assembly identity mismatch"),
+                              (mixed, b"expected pure IL library")):
+            if image is None:
+                dll.unlink()
+            else:
+                dll.write_bytes(image)
+            for engine in ("jit", "interp"):
+                p = subprocess.run([runner, "--engine", engine, "--prefix", exe.parent / engine,
+                                    "--stats", exe, "1"], cwd=exe.parent, timeout=10,
+                                   stdin=subprocess.DEVNULL, capture_output=True)
+                assert p.returncode == 125 and not p.stdout and reason in p.stderr, (reason, p.stderr[-300:])
+                stats = json.loads(p.stderr.splitlines()[0])
+                assert stats["exit_code"] is None and not stats["dll_attaches"] and not stats["fallback"]
+    finally:
+        dll.write_bytes(original)
+
+
 def run(runner, prefix, scratch, name):
     mono = prefix / "bin/mono-sgen"
     bcl = prefix / "lib/mono/4.5"
@@ -42,9 +78,19 @@ def run(runner, prefix, scratch, name):
                    MONO_CFG_DIR=str(prefix / "etc"), MONO_GAC_PREFIX=str(prefix))
         for mode in ("+", "-"):
             exe = work / (name+mode+".exe")
-            subprocess.run([mono, mcs, "-noconfig", "-nostdlib", "-r:"+str(bcl / "mscorlib.dll"),
-                            "-optimize"+mode, "-platform:x64", "-out:"+str(exe), source],
-                           check=True, env=env, cwd=work, timeout=30)
+            def compile_image(output, input_file, *flags):
+                subprocess.run([mono, mcs, "-noconfig", "-nostdlib", "-r:"+str(bcl / "mscorlib.dll"),
+                                "-optimize"+mode, "-platform:x64", *flags, "-out:"+str(output), input_file],
+                               check=True, env=env, cwd=work, timeout=30)
+
+            dll = None
+            if name == "LibraryClient":
+                dll = work / "Library.dll"
+                compile_image(dll, source.with_name("Library.cs"), "-target:library")
+                library = check_executable(dll)
+                compile_image(exe, source, "-r:"+str(dll))
+            else:
+                compile_image(exe, source)
             original = check_executable(exe)
             for case in cases:
                 args = case["args"] if isinstance(case, dict) else case
@@ -66,9 +112,16 @@ def run(runner, prefix, scratch, name):
                     assert not stats["exceptions"] and not stats["fallback"], stats
                     assert bool(stats["jit_instructions"]) == (engine == "jit"), stats
                     assert bool(stats["interpreted"]) == (engine == "interp"), stats
+                    if dll:
+                        assert not stats["dll_attaches"] and not stats["tls_callbacks"], stats
                     executions += 1
                     il += stats["managed_instructions"]
                     native += stats["jit_instructions"] + stats["interpreted"]
+            if dll:
+                assert dll.read_bytes() == library, "guest changed the managed DLL"
+                wrong = work / "Other.dll"
+                compile_image(wrong, source.with_name("Library.cs"), "-target:library")
+                reject_library(runner, exe, dll, check_executable(wrong))
             assert original == exe.read_bytes(), "guest changed the compiler output"
     assert executions == len(cases)*4 > 0
     print(f"{name} compiler modes=2 guest runs={executions} IL={il} x64={native} "

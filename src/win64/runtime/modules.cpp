@@ -145,7 +145,7 @@ void Runtime::activate(GuestThread& t, Module& m) {
 }
 
 void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminating) {
-    if (!m.image) return;
+    if (!m.image || m.managed_only) return;
     const std::array<Va,3> args{m.base,reason,terminating ? Va{1} : Va{0}};
     auto callbacks = [&] {
         if (m.image->tls()) {
@@ -171,7 +171,7 @@ void Runtime::notify(GuestThread& t, Module& m, unsigned reason, bool terminatin
 }
 
 Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool main,
-                 unsigned search_flags, Module* importer) {
+                 unsigned search_flags, Module* importer, bool managed_reference) {
     std::lock_guard lock(modules_mutex_);
     const auto name = key(requested);
     auto link = [&](Module& target) {
@@ -184,6 +184,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     if (const auto found = lookup(requested)) {
         auto& m = modules_.at(found);
         if (m.detaching) throw LoadError(1114,"module is detaching: " + name);
+        if (managed_reference && !il_library(m)) return 0;
         link(m);
         return m.base;
     }
@@ -193,6 +194,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     mod.name = name;
     mod.pinned = pinned;
     if (!main && system_library(name)) {
+        if (managed_reference) return 0;
         mod.path = u"C:\\Windows\\System32\\" + utf16(name);
         mod.base = native_base_;
         native_base_ += 0x10000;
@@ -242,6 +244,13 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     auto& current = modules_.emplace(base,std::move(mod)).first->second;
     names_.emplace(name,base); // make exports visible during circular binding
     try {
+        // AssemblyRef is a metadata lookup. Check the mapped image before
+        // allocating TLS, resolving dependencies or invoking any guest code.
+        // The only permitted native import is the CLR bootstrap itself.
+        if (managed_reference) {
+            if (!il_library(current)) throw LoadError(193,"expected pure IL library: " + name);
+            current.managed_only = true;
+        }
         resources_.set_image(base,current.image->resource_directory(),main);
         if (main) library_paths_.manifest(memory_,base,current.image->resource_directory());
         if (const auto& tls = current.image->tls()) {

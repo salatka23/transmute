@@ -91,7 +91,7 @@ private:
         std::optional<PeImage> image;
         // Explicit LoadLibrary references are independent of IAT edges.
         unsigned references{}, tls_index{512};
-        bool pinned{}, initialized{}, activating{}, detaching{};
+        bool pinned{}, initialized{}, activating{}, detaching{}, managed_only{};
         std::vector<Va> dependencies;
         std::map<Va,Va> tls_storage; // TEB -> original allocation, before alignment
         std::map<std::string,Va,std::less<>> symbols;
@@ -200,7 +200,8 @@ private:
     void collect_modules(GuestThread& thread);
     void notify(GuestThread& thread, Module& module, unsigned reason, bool terminating = false);
     Va load(GuestThread& thread, std::string_view name, bool pinned, bool main = false,
-            unsigned search_flags = 0, Module* importer = nullptr);
+            unsigned search_flags = 0, Module* importer = nullptr, bool managed_reference = false);
+    bool il_library(const Module& module) const;
     Va resolve(GuestThread& thread, Va base, std::string_view name, unsigned ordinal,
                bool binding, unsigned depth = 0);
     bool unload(GuestThread& thread, Va base);

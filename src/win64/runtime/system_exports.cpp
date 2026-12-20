@@ -61,7 +61,7 @@ Name gui_module(Name name) {
 bool Runtime::system_export(Name library, Name name) {
     if (auto owner=Gl::owner(name); !owner.empty()) return library==owner;
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
-    if (library=="mscoree.dll") return name=="_CorExeMain";
+    if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";

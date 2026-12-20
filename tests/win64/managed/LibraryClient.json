@@ -1,0 +1,8 @@
+[
+  {"args": ["-101"], "exit": 4, "stdout": "-281:-284:-667\n102:4:EXE + DLL\nnegative\n"},
+  {"args": ["-5"], "exit": 36, "stdout": "7:4:5\n102:4:EXE + DLL\nnegative\n"},
+  {"args": ["0"], "exit": 15, "stdout": "22:19:40\n102:4:EXE + DLL\n"},
+  {"args": ["1"], "exit": 2, "stdout": "25:22:47\n102:4:EXE + DLL\n"},
+  {"args": ["21"], "exit": 30, "stdout": "85:82:187\n102:4:EXE + DLL\n"},
+  {"args": ["100000"], "exit": 47, "stdout": "300022:300019:700040\n102:4:EXE + DLL\n"}
+]

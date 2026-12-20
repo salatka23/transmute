@@ -360,6 +360,14 @@ void Runtime::dispatch(GuestThread& t) {
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     if (service.unavailable)
         throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    if (service.library=="mscoree.dll" && name=="_CorDllMain") {
+        // A pure IL DLL without a managed startup token needs no user
+        // entry callback. Its initializers run on first managed access.
+        std::lock_guard lock(modules_mutex_);
+        const auto module = modules_.find(t.argument(0));
+        t.complete(module != modules_.end() && t.argument(1) <= 3 && il_library(module->second));
+        return;
+    }
     if (service.library=="mscoree.dll" && name=="_CorExeMain") {
         const auto result = run_managed(t);
         if (!t.exited) t.complete(result);

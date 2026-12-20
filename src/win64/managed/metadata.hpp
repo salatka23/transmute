@@ -35,9 +35,11 @@ enum Element : Byte {
     Pointer, ByRef, ValueType, Class, Var, Array, GenericInst, TypedRef,
     NativeInt = 0x18, NativeUInt, Object = 0x1c, Vector, MethodVar
 };
+class Metadata;
 struct Type {
     Byte kind{}, element{};
     Token token{};
+    const Metadata* image{};
     auto operator<=>(const Type&) const = default;
 };
 struct Signature {
@@ -56,6 +58,7 @@ struct Clause {
 };
 
 struct Method {
+    const Metadata* image{};
     Token token{}, owner{};
     std::string name, type;
     Signature signature;
@@ -68,9 +71,9 @@ struct Method {
 
 class Metadata {
 public:
-    Metadata(const Memory& memory, Va base, Word image_size, PeDirectory directory);
+    Metadata(const Memory& memory, Va base, Word image_size, PeDirectory directory, bool library = false);
     Token entry() const { return entry_; }
-    const Method& method(Token token);
+    const Method& method(Token token) const;
     Token method_spec(Token token, std::vector<Type>& arguments) const;
     Type type_spec(Token token) const;
     std::u16string user_string(Token token) const;
@@ -90,6 +93,7 @@ public:
     std::vector<Byte> field_data(Token field, Word length) const;
 
 private:
+    friend class Assemblies;
     struct Table {
         Word rows{}, offset{}, size{}, columns{};
         std::array<Byte,10> offsets{};
@@ -101,10 +105,11 @@ private:
     std::vector<Byte> data_;
     Bytes tables_, strings_, blobs_, users_;
     std::array<Table,45> layout_{};
-    std::map<Token,Method> methods_;
+    mutable std::map<Token,Method> methods_;
     std::map<Token,Word> imports_, arities_;
     std::pair<Word,Word> members(Token type, bool field) const;
     Token base(Token type) const;
+    Token member_parent(Token member) const;
 
     std::vector<Byte> load(Word offset, Word length) const;
     void streams();

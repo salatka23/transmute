@@ -7,6 +7,21 @@
 
 namespace transmute::win64 {
 
+bool Runtime::il_library(const Module& module) const {
+    if (!module.image || !module.image->is_dll() || module.image->tls()) return false;
+    const auto cli = module.image->cli_directory();
+    if (!cli.size) return false;
+    const auto header = module.base + cli.rva;
+    // ECMA-335 II.25.3.3. Require ILONLY and exclude 32BITREQUIRED,
+    // native entry points and libraries with managed bootstrap code.
+    if ((memory_.read<unsigned>(header+16) & 0x13) != 1 || memory_.read<unsigned>(header+20))
+        return false;
+    return std::ranges::all_of(module.image->imports(),[](const PeImport& item) {
+        return !item.delayed && fold_case(utf16(item.dll)) == fold_case(u"mscoree.dll") &&
+               item.symbol == "_CorDllMain";
+    });
+}
+
 Va Runtime::run_managed(GuestThread& t) {
     // Bootstrap exactly once on the primary thread. The main image stays
     // pinned. Do not retain the loader lock across CIL, I/O or callbacks.
@@ -27,6 +42,22 @@ Va Runtime::run_managed(GuestThread& t) {
         arguments.clear();
         for (std::size_t i = 1; i < parts.size(); ++i) arguments.push_back(utf8(parts[i]));
     }
+
+    auto assembly = [&](std::string_view simple) -> std::optional<managed::AssemblyImage> {
+        // Resolve only a sibling of the executable. Explicit guest paths
+        // bypass DLL search directories, the CWD and manifest redirects.
+        if (simple.empty() || simple.size() > 1024 || simple == "." || simple == ".." ||
+            simple.find_first_of("\\/:*?\"<>|") != simple.npos || simple.find('\0') != simple.npos)
+            return std::nullopt;
+        const auto leaf = utf16(simple) + u".dll";
+        if (leaf.size() > 255) return std::nullopt;
+        const auto path = utf8(image_name_.substr(0,image_name_.find_last_of(u'\\')+1) + leaf);
+        std::lock_guard lock(modules_mutex_);
+        const auto base = load(t,path,false,false,0,importer,true);
+        if (!base) return std::nullopt;
+        const auto& library = *modules_.at(base).image;
+        return managed::AssemblyImage{base,library.size(),library.cli_directory()};
+    };
 
     struct Stopped {};
     const auto limit = t.instruction_limit;
@@ -96,7 +127,7 @@ Va Runtime::run_managed(GuestThread& t) {
         progress(0);
         const auto budget = limit - t.engine.counters().instructions();
         auto result = managed::execute(memory_,image_base_,image.size(),cli,arguments,budget,
-                                      {write,invoke,progress});
+                                      {write,invoke,progress,assembly});
         progress(result.instructions);
         stats_.managed_methods = result.methods;
         stats_.managed_native_calls = result.native_calls;

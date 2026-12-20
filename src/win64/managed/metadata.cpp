@@ -104,7 +104,7 @@ std::vector<Byte> Metadata::load(Word offset, Word length) const {
     return bytes;
 }
 
-Metadata::Metadata(const Memory& memory, Va base, Word size, PeDirectory cli)
+Metadata::Metadata(const Memory& memory, Va base, Word size, PeDirectory cli, bool library)
     : memory_(memory), base_(base), size_(size) {
     if (base > UINT64_MAX-size || !cli.rva || cli.size < 72 || cli.rva > size || cli.size > size-cli.rva)
         fail("invalid CLR directory");
@@ -121,6 +121,10 @@ Metadata::Metadata(const Memory& memory, Va base, Word size, PeDirectory cli)
     data_ = load(meta,length);
     streams();
     tables();
+    if (library) {
+        if (entry_) fail("managed library has a CLI entry point");
+        return;
+    }
     if ((entry_ >> 24) != 6 || !(entry_ & 0xffffff) || (entry_ & 0xffffff) > count(6))
         fail("invalid managed entry point token 0x" + hex(entry_));
 }
@@ -249,10 +253,10 @@ Type Metadata::type(Reader& in, unsigned depth) const {
         if (kind != 0x45) in.compressed();
         kind = in.byte();
     }
-    if (kind == Class || kind == ValueType) return {kind,0,coded(in.compressed(),TypeRef)};
+    if (kind == Class || kind == ValueType) return {kind,0,coded(in.compressed(),TypeRef),this};
     if (kind == Vector || kind == Pointer || kind == ByRef) {
         const auto inner = type(in,depth+1);
-        return {kind,inner.kind,inner.token};
+        return {kind,inner.kind,inner.token,inner.image};
     }
     if (kind == GenericInst) {
         const auto base = type(in,depth+1);
@@ -494,17 +498,21 @@ std::vector<Byte> Metadata::field_data(Token field, Word length) const {
     return load(rva,length);
 }
 
+Token Metadata::member_parent(Token member) const {
+    const auto owner = coded(cell(10,member & 0xffffff,0),Parent);
+    if ((owner >> 24) != 27) return owner;
+    const auto closed = type_spec(owner);
+    if (closed.kind != Class && closed.kind != ValueType) fail("invalid MemberRef type");
+    return closed.token;
+}
+
 Method Metadata::describe(Token token) const {
     const auto table = token >> 24, rid = token & 0xffffff;
     Method m;
+    m.image = this;
     m.token = token;
     if (table == 10) {
-        m.owner = coded(cell(10,rid,0),Parent);
-        if ((m.owner >> 24) == 27) {
-            const auto closed = type_spec(m.owner);
-            if (closed.kind != Class && closed.kind != ValueType) fail("invalid MemberRef type");
-            m.owner = closed.token;
-        }
+        m.owner = member_parent(token);
         m.name = string(cell(10,rid,1));
         m.signature = signature(cell(10,rid,2));
     } else if (table == 6) {
@@ -535,7 +543,7 @@ Method Metadata::describe(Token token) const {
     return m;
 }
 
-const Method& Metadata::method(Token token) {
+const Method& Metadata::method(Token token) const {
     if (const auto it = methods_.find(token); it != methods_.end()) return it->second;
     try {
         return methods_.emplace(token,describe(token)).first->second;

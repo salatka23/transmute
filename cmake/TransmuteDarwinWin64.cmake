@@ -14,7 +14,8 @@ add_library(win64_pe src/fx/loader/pe.cpp src/win64/loader/pe.cpp src/win64/load
 target_link_libraries(win64_pe PUBLIC win64_host)
 target_compile_options(win64_pe PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(win64_managed src/win64/managed/metadata.cpp src/win64/managed/managed.cpp)
+add_library(win64_managed src/win64/managed/metadata.cpp src/win64/managed/binding.cpp
+    src/win64/managed/managed.cpp)
 target_link_libraries(win64_managed PUBLIC win64_pe)
 target_compile_options(win64_managed PRIVATE -Wall -Wextra -Wpedantic)
 
