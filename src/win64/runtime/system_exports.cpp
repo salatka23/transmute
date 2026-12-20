@@ -51,6 +51,19 @@ Name gui_module(Name name) {
 bool Runtime::system_export(Name library, Name name) {
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
+    if (library == "ucrtbase.dll") {
+        constexpr Name init[]{
+            "_initialize_onexit_table","_register_onexit_function","_execute_onexit_table","_crt_atexit",
+            "_configure_narrow_argv","_configure_wide_argv","__p___argc","__p___argv","__p___wargv",
+            "_initialize_narrow_environment","_initialize_wide_environment",
+            "_get_initial_narrow_environment","_get_initial_wide_environment","_set_app_type"
+        };
+        if (contains(init,name)) return true;
+    }
+    if (library == "msvcr120.dll" || library == "msvcrt.dll") {
+        constexpr Name legacy[]{"_malloc_crt","_calloc_crt","_lock","_unlock"};
+        if (contains(legacy,name)) return true;
+    }
     if (library == "vcruntime140.dll") {
         constexpr Name runtime[]{"memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr"};
         return contains(runtime,name);

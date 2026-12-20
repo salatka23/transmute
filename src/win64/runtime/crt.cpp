@@ -15,6 +15,7 @@ namespace transmute::win64 {
 Va Runtime::crt_data(std::string_view name) {
     if (name != "_iob" && name != "_fmode" && name != "_commode" && name != "__initenv" &&
         name != "__winitenv" && name != "_environ" && name != "_wenviron" &&
+        name != "__argc" && name != "__argv" && name != "__wargv" &&
         name != "_acmdln" && name != "_wcmdln" && name != "_HUGE") return 0;
     std::lock_guard lock(crt_mutex_);
     auto& data = crt_data_[std::string(name)];
@@ -72,7 +73,108 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
     if (name == "_Query_perf_counter")
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (name == "__set_app_type") { app_type_ = static_cast<unsigned>(c.arg(0)); return 0; }
+    if (name=="_malloc_crt" || name=="_calloc_crt")
+        return vm_.dispatch(name=="_malloc_crt" ? "malloc" : "calloc",c);
+    if (name=="_lock" || name=="_unlock") {
+        // Numbered CRT locks are recursive, independent of the loader lock.
+        auto index=static_cast<unsigned>(c.arg(0));
+        if (index>4095) throw std::runtime_error("invalid CRT lock number");
+        std::array<Va,1> key{};
+        Call request(memory_,key);
+        {
+            std::lock_guard lock(crt_mutex_);
+            auto& address=crt_data_["lock."+std::to_string(index)];
+            if (!address) {
+                key[0]=vm_.allocate(40,true);
+                if (!key[0] || !threads_.dispatch("InitializeCriticalSection",request).value_or(0))
+                    throw std::runtime_error("CRT lock allocation failed");
+                address=key[0];
+            }
+            key[0]=address;
+        }
+        threads_.dispatch(name=="_lock" ? "EnterCriticalSection" : "LeaveCriticalSection",request);
+        if (request.error()) throw std::runtime_error("invalid CRT lock operation");
+        return 0;
+    }
+    if (name=="_initialize_onexit_table" || name=="_register_onexit_function" || name=="_execute_onexit_table") {
+        const auto address=c.arg(0);
+        if (!address) return UINT32_MAX;
+        struct Table { Va begin{},next{},end{}; };
+        static_assert(sizeof(Table)==24);
+        for (;;) {
+            Va fn;
+            {
+                std::lock_guard lock(crt_mutex_);
+                if (name=="_initialize_onexit_table") {
+                    memory_.write(address,Table{});
+                    return 0;
+                }
+                auto table=memory_.read<Table>(address);
+                constexpr Va limit=65536*sizeof(Va);
+                auto size=table.begin ? vm_.allocation_size(table.begin) : 0;
+                if (size==~Va{} || table.next<table.begin || table.next>table.end ||
+                    table.end-table.begin>std::min(size,limit) || (table.next-table.begin)%8 ||
+                    (table.end-table.begin)%8) return UINT32_MAX;
+                if (name=="_register_onexit_function") {
+                    if (!c.arg(1)) return UINT32_MAX;
+                    if (table.next==table.end) {
+                        auto used=table.next-table.begin;
+                        if (used==limit) return UINT32_MAX;
+                        auto bytes=std::min(limit,std::max<Va>(256,used*2));
+                        auto base=vm_.resize(table.begin,bytes);
+                        if (!base) return UINT32_MAX;
+                        table={base,base+used,base+bytes};
+                    }
+                    memory_.write(table.next,c.arg(1));
+                    table.next+=8;
+                    memory_.write(address,table);
+                    return 0;
+                }
+                if (table.next==table.begin) {
+                    memory_.write(address,Table{});
+                    if (table.begin) vm_.release(table.begin);
+                    return 0;
+                }
+                table.next-=8;
+                fn=memory_.read<Va>(table.next);
+                memory_.write(address,table);
+            }
+            // Guest callbacks may register another function or run a second
+            // module's table. Reload the descriptor after every callback.
+            if (fn) c.callback(fn,{});
+            if (t.exited) return 0;
+        }
+    }
+    if (name=="_initialize_narrow_environment" || name=="_initialize_wide_environment" ||
+        name=="_get_initial_narrow_environment" || name=="_get_initial_wide_environment") {
+        std::lock_guard lock(crt_mutex_);
+        const bool wide=name.find("wide")!=name.npos;
+        auto initial=crt_data(wide ? "__winitenv" : "__initenv");
+        auto array=memory_.read<Va>(initial);
+        if (!array) {
+            array=env_.crt_array(wide);
+            if (!array) return name.starts_with("_get") ? 0 : 12;
+            memory_.write(initial,array);
+            memory_.write(crt_data(wide ? "_wenviron" : "_environ"),array);
+        }
+        return name.starts_with("_get") ? array : 0;
+    }
+    if (name=="__p___argc" || name=="__p___argv" || name=="__p___wargv")
+        return crt_data(name.substr(4));
+    if (name=="_configure_narrow_argv" || name=="_configure_wide_argv") {
+        const unsigned mode=c.arg(0);
+        if (!mode) return 0;
+        if (mode>2) return 22;
+        std::lock_guard lock(crt_mutex_);
+        const bool wide=name=="_configure_wide_argv";
+        auto argv=crt_data(wide ? "__wargv" : "__argv");
+        if (memory_.read<Va>(argv)) return 0;
+        if (mode==2 && c.wide(command_w_).find_first_of(u"*?")!=std::u16string::npos) return 22;
+        const std::array<Va,3> outputs{crt_data("__argc"),argv,crt_data(wide ? "_wenviron" : "_environ")};
+        Call prepare(memory_,outputs);
+        return crt_api(wide ? "__wgetmainargs" : "__getmainargs",prepare,t).value() ? 12 : 0;
+    }
+    if (name == "__set_app_type" || name == "_set_app_type") { app_type_ = static_cast<unsigned>(c.arg(0)); return 0; }
     if (name == "__setusermatherr") { math_error_ = c.arg(0); return 0; }
     if (name == "_initterm" || name == "_initterm_e") {
         const auto start = c.arg(0), end = c.arg(1);
@@ -129,7 +231,7 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         memory_.write(last,base+used+sizeof(Va));
         return fn;
     }
-    if (name == "_onexit" || name == "atexit") {
+    if (name == "_onexit" || name == "atexit" || name == "_crt_atexit") {
         std::lock_guard lock(crt_mutex_);
         on_exit_.push_back(c.arg(0));
         return name == "_onexit" ? c.arg(0) : 0;
