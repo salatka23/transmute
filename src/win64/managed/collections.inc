@@ -4,12 +4,24 @@
     static constexpr std::string_view list_iterator = "System.Collections.Generic.List`1+Enumerator";
 
     bool iterator_type(const Metadata& image, Token token) const {
-        return (token >> 24) == 1 && image.type_name(token) == list_iterator;
+        if ((token >> 24) != 1) return false;
+        const auto name = image.type_name(token);
+        return name == list_iterator || name == dictionary_iterator;
     }
     bool iterator_value(Value value) const {
         if (value.kind != Kind::Record || !value.shape || value.shape > classes_.size()) return false;
         const auto& type = classes_[value.shape-1];
         return iterator_type(*type.image,type.definition);
+    }
+
+    Value checked_element(Type type, Value value) {
+        if (reference_type(type)) {
+            if (!matches(value,type)) fault("System.InvalidCastException","incompatible collection element");
+        } else {
+            const auto expected = initial(type);
+            if (value.kind != expected.kind || value.shape != expected.shape) fail("invalid collection element type");
+        }
+        return copy(value);
     }
 
     bool equal_values(Value a, Value b) {
@@ -19,6 +31,8 @@
         if (a.kind == Kind::Ref && a.bits && b.bits) {
             const auto& left = object(a);
             const auto& right = object(b);
+            if (left.tag == Item::Box && right.tag == Item::Box && assemblies_.same(left.content,right.content))
+                return equal_values(left.elements.at(0),right.elements.at(0));
             return left.tag == Item::Text && right.tag == Item::Text && left.text == right.text;
         }
         if (a.kind == Kind::Record) fail("unsupported managed value equality");
@@ -38,19 +52,20 @@
         values.reserve(count);
     }
 
-    // Enumerator is a mutable value type. Its list and Current fields are
+    // Enumerator is a mutable value type. Its source and Current fields are
     // normal traced slots, including while suspended inside a foreach body.
-    enum IteratorSlot : Word { Source, Index, Version, Current };
-    Value list_enumerator(Value self, Type result) {
+    enum IteratorSlot : Word { Source, Index, Version, Current, Secondary };
+    Value collection_enumerator(Value self, Type result) {
         auto iterator = initial(result);
         const auto backing = storage(iterator);
         auto& fields = object(backing).fields;
-        auto& list = object(self,Item::List);
-        heap_.grow(backing,4*64);
+        const auto& source = object(self);
+        heap_.grow(backing,source.dictionary ? 5*64 : 4*64);
         fields[Source] = self;
         fields[Index] = Value::i4(0);
-        fields[Version] = Value::i4(list.version);
-        fields[Current] = initial(list.content);
+        fields[Version] = Value::i4(source.version);
+        fields[Current] = initial(source.content);
+        if (source.dictionary) fields[Secondary] = initial(source.dictionary->value);
         return iterator;
     }
     Value iterator_api(const Method& m, std::span<const Value> args) {
@@ -61,17 +76,27 @@
         if (m.name == "Dispose") return {};
         auto& fields = object(storage(iterator)).fields;
         if (!fields.contains(Source)) fault("System.NullReferenceException","uninitialized enumerator");
-        if (m.name == "get_Current") return copy(fields.at(Current));
-        auto& list = object(fields.at(Source),Item::List);
-        if (list.version != fields.at(Version).bits)
+        const auto& source = object(fields.at(Source));
+        if (m.name == "get_Current") {
+            if (!source.dictionary) return copy(fields.at(Current));
+            return make_pair(m.signature.result,fields.at(Current),fields.at(Secondary));
+        }
+        if (source.version != fields.at(Version).bits)
             fault("System.InvalidOperationException","collection was modified");
         if (m.name == "MoveNext") {
             auto& index = fields.at(Index);
-            if (index.bits < list.elements.size()) {
-                assign(fields.at(Current),copy(list.elements[index.bits++]));
+            while (index.bits < source.elements.size()) {
+                const auto first = source.elements[index.bits++];
+                if (source.dictionary) {
+                    const auto second = source.elements.at(index.bits++);
+                    if (first == Value::ref()) continue; // removed slot
+                    assign(fields.at(Secondary),copy(second));
+                }
+                assign(fields.at(Current),copy(first));
                 return Value::i4(1);
             }
-            assign(fields.at(Current),initial(list.content));
+            assign(fields.at(Current),initial(source.content));
+            if (source.dictionary) assign(fields.at(Secondary),initial(source.dictionary->value));
             return Value::i4(0);
         }
         fail("unsupported collection enumerator member " + m.name);
@@ -90,15 +115,7 @@
                 fault("System.ArgumentOutOfRangeException","invalid list index");
             return n;
         };
-        auto checked = [&](Value value) {
-            if (reference_type(list.content)) {
-                if (!matches(value,list.content)) fault("System.InvalidCastException","incompatible list element");
-            } else {
-                const auto expected = initial(list.content);
-                if (value.kind != expected.kind || value.shape != expected.shape) fail("invalid list element type");
-            }
-            return copy(value);
-        };
+        auto checked = [&](Value value) { return checked_element(list.content,value); };
         if (name == ".ctor" && args.size() == 1) return {};
         if (name == ".ctor" && args.size() == 2 && m.signature.args[0].kind == I4) {
             const auto capacity = args[1].integer();
@@ -161,7 +178,7 @@
             for (std::size_t i = 0; i < values.size(); ++i) array[i] = copy(values[i]);
             return result;
         }
-        if (name == "GetEnumerator" && args.size() == 1) return list_enumerator(self,m.signature.result);
+        if (name == "GetEnumerator" && args.size() == 1) return collection_enumerator(self,m.signature.result);
         if (args.size() == 1 && (name == "Sort" || name == "Reverse" || name == "Clear")) {
             if (name == "Clear") values.clear();
             else if (name == "Reverse") std::ranges::reverse(values);

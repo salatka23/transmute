@@ -47,7 +47,8 @@ std::string_view exception_base(std::string_view name) {
         "System.InvalidOperationException","System.ArgumentException","System.FormatException",
         "System.ArithmeticException","System.ArrayTypeMismatchException","System.IndexOutOfRangeException",
         "System.NullReferenceException","System.InvalidCastException","System.NotSupportedException",
-        "System.NotImplementedException","System.IO.IOException","System.TypeInitializationException"
+        "System.NotImplementedException","System.IO.IOException","System.TypeInitializationException",
+        "System.Collections.Generic.KeyNotFoundException"
     };
     return std::ranges::find(system,name) == std::end(system) ? "" : "System.SystemException";
 }
@@ -361,7 +362,8 @@ class Machine {
     Value initial(Type type) {
         if (type.kind != ValueType) return initial_scalar(type);
         type = assemblies_.definition(type);
-        if (!type.image || (!type.image->record(type.token) && !iterator_type(*type.image,type.token)))
+        if (!type.image || (!type.image->record(type.token) && !iterator_type(*type.image,type.token) &&
+                            !pair_type(*type.image,type.token)))
             fail("unsupported managed value type");
         return {0,Kind::Record,class_id(*type.image,type.token,{})};
     }
@@ -515,6 +517,11 @@ class Machine {
             if (item.tag == Item::Box && item.content.kind == ValueType)
                 return assemblies_.assignable({Class,0,item.content.token,item.content.image},expected);
             if (item.tag == Item::Builder) return expected.image->type_name(expected.token) == "System.Text.StringBuilder";
+            if (item.tag == Item::Dictionary) {
+                const auto type = expected.image->type_name(expected.token);
+                return type == dictionary_name || type == "System.Collections.Generic.IDictionary`2" ||
+                       type == "System.Collections.Generic.IEnumerable`1" || type == "System.Collections.IEnumerable";
+            }
             if (item.tag == Item::List) {
                 const auto type = expected.image->type_name(expected.token);
                 return type == list_name || type == "System.Collections.Generic.IList`1" ||
@@ -875,6 +882,7 @@ class Machine {
 #include "collections.inc"
 #include "arrays.inc"
 #include "strings.inc"
+#include "dictionary.inc"
 
     Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context) {
         if (m.type == "System.Array") return array_api(m,args,context);
@@ -882,7 +890,15 @@ class Machine {
         if (m.type == "System.Text.StringBuilder") return builder_api(m,args);
         if (m.type == "System.Buffer") return buffer_api(m,args);
         if (m.type == list_name) return list_api(m,args,context);
-        if (m.type == list_iterator || (constraint == ValueType && m.type == "System.IDisposable" &&
+        if (m.type == dictionary_name) return dictionary_api(m,args,context);
+        if (m.type == pair_name) return pair_api(m,args,context);
+        if (m.type == "System.StringComparer" && !m.signature.instance && args.empty() &&
+            (m.name == "get_Ordinal" || m.name == "get_OrdinalIgnoreCase")) {
+            const auto comparer = allocate(Item::StringComparer);
+            object(comparer).version = m.name == "get_OrdinalIgnoreCase";
+            return comparer;
+        }
+        if (m.type == list_iterator || m.type == dictionary_iterator || (constraint == ValueType && m.type == "System.IDisposable" &&
             m.name == "Dispose")) return iterator_api(m,args);
         if (m.type == "System.GC" || m.type == "System.WeakReference") return memory_api(m,args);
         if (m.type == "System.Delegate" || m.type == "System.MulticastDelegate") return delegate_api(m,args);
@@ -1304,8 +1320,19 @@ class Machine {
                         else if (target.type == list_name && next.owner.size() == 1) {
                             self = allocate(Item::List);
                             object(self).content = assemblies_.definition(next.owner[0]);
-                        }
-                        else fail("unsupported external constructor " + target.type);
+                        } else if (target.type == dictionary_name && next.owner.size() == 2) {
+                            self = allocate(Item::Dictionary);
+                            heap_.grow(self,sizeof(DictionaryData));
+                            auto& item = object(self);
+                            item.content = assemblies_.definition(next.owner[0]);
+                            item.dictionary = std::make_unique<DictionaryData>();
+                            item.dictionary->value = assemblies_.definition(next.owner[1]);
+                        } else if (target.type == pair_name && next.owner.size() == 2) {
+                            const auto tmp = allocate(Item::Box);
+                            heap_.grow(tmp,sizeof(Value));
+                            object(tmp).elements.push_back(initial({ValueType,0,target.owner,target.image}));
+                            self = Value::address(Kind::Box,tmp.bits,0);
+                        } else fail("unsupported external constructor " + target.type);
                         suspended = self;
                         actual.insert(actual.begin(),self);
                     } else if (op == 0x6f) {

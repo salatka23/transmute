@@ -54,10 +54,20 @@ struct Function {
     bool operator==(const Function&) const = default;
 };
 
+// Only indices and scalar configuration live outside normal traced slots.
+// A key or value is always rooted by the owning Item's elements vector.
+struct DictionaryData {
+    Type value;
+    bool folded{};
+    std::unordered_multimap<std::size_t,Word> buckets;
+    std::vector<Word> free;
+};
+
 struct Item {
-    enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak, List, Builder } tag;
+    enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak, List, Builder, Dictionary, StringComparer } tag;
     std::string exception_type; // first framework base for user-defined exceptions
     std::unique_ptr<Function> function;
+    std::unique_ptr<DictionaryData> dictionary;
     Value weak = Value::ref();
     Value inner = Value::ref();
     Token type{};
