@@ -10,6 +10,7 @@
 #include "win64/gui/controls.hpp"
 #include "win64/gui/list_view.hpp"
 #include "win64/gui/rebar.hpp"
+#include "win64/gui/combo.hpp"
 #include "win64/gui/buttons.hpp"
 #include "win64/gui/classes.hpp"
 #include "win64/gui/tooltips.hpp"
@@ -179,7 +180,7 @@ struct Subclass {
 
 struct Window {
     window_classes::Ref registration;
-    Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{};
+    Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{}, system_menu{};
     Word atom{}, style{}, extended{};
     std::u16string title, name;
     std::map<std::pair<Word, std::u16string>, Va> properties;
@@ -203,8 +204,9 @@ struct Window {
     std::unique_ptr<lists::View> list;
     std::shared_ptr<lists::Header> header;
     std::unique_ptr<controls::Rebar> rebar;
+    std::shared_ptr<controls::Combo> combo;
     bool builtin() const {
-        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || header || rebar;
+        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || header || rebar || combo;
     }
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
@@ -814,6 +816,51 @@ struct Gui::Impl {
         return 1;
     }
 
+    Va window_menu(Call& c,const Hwnd& win) {
+        if (!(win->style&0x80000)) return 0; // WS_SYSMENU
+        if (!menus.contains(win->system_menu)) win->system_menu=menus.system_menu(c,win->style);
+        return win->system_menu;
+    }
+
+    Va translate_accelerator(Call& c,const Hwnd& win) {
+        if (!c.arg(2)) return fail(c,87);
+        auto msg=c.memory.read<Message>(c.arg(2));
+        unsigned modifiers=0;
+        if (keyboard.keys[16]&128) modifiers|=4;
+        if (keyboard.keys[17]&128) modifiers|=8;
+        if ((keyboard.keys[18]&128) || ((msg.id==0x104 || msg.id==0x106) && (msg.l&0x20000000)))
+            modifiers|=16;
+        auto id=menus.command(c.arg(1),msg.id,msg.w,modifiers);
+        if (!id) return 0;
+        Va sys=win->system_menu;
+        if (*id>=0xf000) sys=window_menu(c,win);
+        bool system=menus.action(sys,*id).has_value();
+        auto menu=system ? sys : (win->style&child_style) ? 0 : win->menu;
+        auto action=menus.action(menu,*id);
+        if (!enabled(win) || win->destroying || (action && (capture || (!system && (win->style&minimized)))))
+            return 1;
+        if (action) {
+            // Callbacks may remove or disable a command, replace the menu,
+            // or destroy the window. Never reuse an iterator after sending.
+            auto current=[&]() -> std::optional<Menus::Action> {
+                if (win->destroying || !enabled(win) || capture ||
+                    menu!=(system ? win->system_menu : win->menu)) return {};
+                return menus.action(menu,*id);
+            };
+            send(c,win,0x116,menu); // WM_INITMENU
+            action=current();
+            if (!action) return 1;
+            if (system || action->popup) {
+                send(c,win,0x117,action->popup ? action->popup : menu,
+                     action->position | (system ? 0x10000u : 0));
+                action=current();
+            }
+            if (!action || !action->enabled) return 1;
+        }
+        send(c,win,system ? 0x112 : command,0x10000u | *id);
+        return 1;
+    }
+
     Va translate(Call& c) {
         auto m = c.memory.read<Message>(c.arg(0));
         if (m.id == 0x101 || m.id == 0x105) return 1;
@@ -1351,6 +1398,108 @@ struct Gui::Impl {
         }
     }
 
+    void layout_combo(Call& c,const Hwnd& outer) {
+        auto& model=*outer->combo;
+        auto inner=window(model.inner);
+        if (!inner || inner->destroying || outer->destroying) return;
+        auto fit=[&](const Hwnd& child,int x,int y,int width,int height) {
+            if (!child || child->destroying) return;
+            Rect area{x,y,x+width,y+height};
+            if (area!=child->screen) position(c,child,{child->hwnd,0,x,y,width,height,0x14});
+        };
+        auto area=outer->area;
+        if (inner!=outer) fit(inner,0,0,area.right,area.bottom);
+        int start=2;
+        if (!(model.extended&3)) {
+            if (auto pic=bitmaps.item_size(model.images,0)) start+=pic->width+5;
+        }
+        if (!inner->destroying)
+            fit(window(model.edit),start,1,std::max(0,area.right-start-19),std::max(0,area.bottom-2));
+    }
+
+    std::optional<Va> combo_control(Call& c,const Hwnd& win,Word id,Va first,Va second) {
+        auto& model=*win->combo;
+        auto outer=window(model.outer);
+        if (!outer) return {};
+        auto edit=window(model.edit);
+        if (id==create) {
+            if (model.enhanced && win==outer) {
+                auto child=create_window(c,CreateInfo{0,win->instance,0,win->hwnd,
+                    win->area.bottom,win->area.right,0,0,child_style|visible|(model.style&0xffff),0,0,0x85,0});
+                if (!child) return Va(-1);
+            } else if (model.editable()) {
+                model.edit=create_window(c,CreateInfo{0,win->instance,0,win->hwnd,
+                    std::max(0,win->area.bottom-2),std::max(0,win->area.right-21),1,2,
+                    child_style|visible|0x80,0,0,0x81,0});
+                edit=window(model.edit);
+                if (!edit || !edit->edit) return Va(-1);
+                edit->edit->reset(model.field->text);
+            }
+            return 0;
+        }
+        if (id==size && win==outer) layout_combo(c,outer);
+        if (id==paint) {
+            model.draw(*win->surface,win->area,bitmaps);
+            win->dirty.clear();
+            win->erase=false;
+            ++stats.paints;
+            return 0;
+        }
+        if (id==command && edit && second==edit->hwnd) {
+            switch (Word(first)>>16) {
+            case 0x100: notify(c,outer,3); break; // EN_SETFOCUS -> CBN_SETFOCUS
+            case 0x200: notify(c,outer,4); break;
+            case 0x300:
+                model.field->text=outer->title=edit->edit->state.text;
+                model.modified=edit->edit->state.modified;
+                model.selected=-1;
+                notify(c,outer,5); // CBN_EDITCHANGE
+                break;
+            case 0x400: notify(c,outer,6); break;
+            }
+            return 0;
+        }
+        if (edit) {
+            if (id==get_text || id==text_length || id==set_text || id==0x102)
+                return send(c,edit,id,first,second);
+            if (id==0x140) return send(c,edit,0xb0,first,second); // CB_GETEDITSEL
+            if (id==0x141) return send(c,edit,0xc5,first,0); // CB_LIMITTEXT
+            if (id==0x142) {
+                send(c,edit,0xb1,Va(std::int16_t(second)),Va(std::int16_t(second>>16)));
+                return 0;
+            }
+        }
+        std::optional<Scratch> page;
+        controls::Combo::Host host{c,outer->menu,outer->destroying,
+            [&](Va bytes) {
+                if (!page || page->length<bytes) page.emplace(c.memory,bytes);
+                return page->address;
+            },
+            [&](Va address)->Va {
+                if (auto parent=window(outer->parent); parent && !parent->destroying)
+                    return send(c,parent,0x4e,outer->menu,address);
+                return 0;
+            },
+            [&](Word code){ notify(c,outer,code); },
+            [&](const std::u16string& text,bool select) {
+                outer->title=text;
+                if (auto combo=window(model.inner)) combo->title=text;
+                if (edit && !edit->destroying) {
+                    edit->edit->reset(text);
+                    if (select) edit->edit->select(0,-1);
+                    edit->invalidate(edit->area,true);
+                }
+            }};
+        auto result=model.message(host,id,first,second);
+        if (model.dirty && !outer->destroying) {
+            model.dirty=false;
+            outer->invalidate(outer->area,true);
+            if (auto inner=window(model.inner)) inner->invalidate(inner->area,true);
+            if (id==0x402 || id==0x408 || id==0x40e) layout_combo(c,outer);
+        }
+        return result;
+    }
+
     Va toolbar_image(Call& c, std::string_view name, std::initializer_list<Va> arguments) {
         Call operation(c.memory,{arguments.begin(),arguments.size()});
         auto result = bitmaps.dispatch(name,operation,{}).value();
@@ -1589,6 +1738,9 @@ struct Gui::Impl {
                     win->invalidate(win->area, true);
                 return *result;
             }
+        }
+        if (win->combo) {
+            if (auto result = combo_control(c,win,id,first,second)) return *result;
         }
         if (win->rebar) {
             if (auto result = rebar_control(c,win,id,first,second)) return *result;
@@ -1918,6 +2070,11 @@ struct Gui::Impl {
             if (child->parent == win->hwnd) children.push_back(child);
         for (const auto& child : children) remove(c, child);
         send(c, win, nc_destroy);
+        if (win->combo && win->combo->inner==win->hwnd) win->combo->inner=0;
+        if (win->edit) {
+            if (auto parent=window(win->parent); parent && parent->combo && parent->combo->edit==win->hwnd)
+                parent->combo->edit=0;
+        }
         if (win->list) win->list->dispose(c,bitmaps);
         if (win->toolbar && win->toolbar->owned_list)
             toolbar_image(c,"ImageList_Destroy",{win->toolbar->owned_list});
@@ -1930,6 +2087,7 @@ struct Gui::Impl {
             fonts.erase(win->dialog->own_font);
         if (active_window == win->hwnd) active_window = 0;
         if (!(win->style & child_style) && win->menu) menus.destroy(win->menu);
+        if (win->system_menu) menus.destroy(win->system_menu);
         std::erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
         std::lock_guard lock(queue_mutex);
         windows.erase(win->hwnd);
@@ -2008,6 +2166,21 @@ struct Gui::Impl {
         if (bound.entry->system && bound.entry->atom == 0x96) {
             win->rebar = std::make_unique<controls::Rebar>();
             win->rebar->target = info.parent;
+        }
+        if (bound.entry->system && (bound.entry->atom == 0x85 || bound.entry->atom == 0x97)) {
+            if (bound.entry->atom == 0x85 && parent && parent->combo && parent->combo->enhanced &&
+                !parent->combo->inner) {
+                win->combo=parent->combo;
+            } else {
+                win->combo=std::make_shared<controls::Combo>();
+                win->combo->outer=win->hwnd;
+                win->combo->style=win->style;
+                win->combo->enhanced=bound.entry->atom==0x97;
+                win->combo->field->text=win->title;
+                win->combo->drop_width=info.width;
+            }
+            if (bound.entry->atom==0x85) win->combo->inner=win->hwnd;
+            if ((win->style&3)!=1) info.height=std::min(info.height,win->combo->field_height);
         }
         if (bound.entry->system && bound.entry->atom == 0x81) {
             auto& edit = win->edit.emplace();
@@ -2894,6 +3067,11 @@ struct Gui::Impl {
         if (name == "GetMessageW" || name == "PeekMessageW") return next(c, name == "PeekMessageW");
         if (name == "GetMessageTime") return message_time;
         if (name == "GetKeyboardState" || name == "GetKeyState") return keyboard.query(name, c);
+        if (name == "SetKeyboardState") {
+            if (!c.arg(0)) return fail(c,87);
+            keyboard.keys = c.memory.read<events::Keyboard::State>(c.arg(0));
+            return 1;
+        }
         if (name.starts_with("GetKeyboardLayout") || name.starts_with("MapVirtualKey") ||
             name.starts_with("ToAscii") || name.starts_with("ToUnicode")) return keyboard.layout(name, c);
         if (name == "SetTimer") {
@@ -3112,14 +3290,13 @@ struct Gui::Impl {
             win->invalidate(win->area, false);
             return 1;
         }
-        if (name == "TranslateAcceleratorW") {
-            auto msg = c.memory.read<Message>(c.arg(2));
-            auto id = menus.command(c.arg(1), msg.id, msg.w);
-            if (!id) return 0;
-            if (menus.enabled(win->menu, id) && !(win->style & 0x08000000))
-                send(c, win, command, 0x10000 | id);
-            return 1;
+        if (name == "GetSystemMenu") {
+            if (!c.arg(1)) return window_menu(c,win);
+            menus.destroy(std::exchange(win->system_menu,Va{}));
+            return 0;
         }
+        if (name == "TranslateAcceleratorW" || name == "TranslateAcceleratorA")
+            return translate_accelerator(c,win);
         if (name == "IsChild") {
             for (auto node = window(c.arg(1)); node && (node->style & child_style); node = window(node->parent))
                 if (node->parent == win->hwnd) return 1;
@@ -3223,7 +3400,8 @@ shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) 
 
 bool Gui::supports(std::string_view name) {
     constexpr std::string_view entries[]{
-        "GetMenu", "SetMenu", "DrawMenuBar", "TranslateAcceleratorW",
+        "GetMenu", "SetMenu", "GetSystemMenu", "DrawMenuBar",
+        "TranslateAcceleratorW", "TranslateAcceleratorA", "SetKeyboardState",
         "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx",
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",
         "SetWindowPos", "MoveWindow", "ClientToScreen", "ScreenToClient", "MapWindowPoints", "IsChild",

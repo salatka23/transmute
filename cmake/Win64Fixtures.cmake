@@ -371,6 +371,19 @@ win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")
 win64_integration(m5_listview listview)
+win64_fixture(combo SOURCE "${gui_tests}/combo.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
+    HEADERS "${api_header}")
+win64_integration(m5_combo combo)
+win64_import_library(accelerators_user32 "${gui_tests}")
+add_custom_command(OUTPUT "${guest_dir}/accelerators.res"
+    COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/accelerators.py"
+        --make-resource "${guest_dir}/accelerators.res"
+    DEPENDS "${gui_tests}/accelerators.py" VERBATIM)
+win64_fixture(accelerators SOURCE "${gui_tests}/accelerators.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/accelerators_user32.lib"
+        "${guest_dir}/accelerators.res" HEADERS "${api_header}")
+win64_integration(m5_accelerators accelerators)
 
 win64_fixture(scripted SOURCE "${gui_tests}/scripted.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" HEADERS "${api_header}")

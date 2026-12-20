@@ -145,7 +145,7 @@ class Registry {
             {0x90,u"msctls_statusbar32",4}, {0x91,u"ToolbarWindow32",4},
             {0x92,u"SysTabControl32",8}, {0x93,u"tooltips_class32"},
             {0x94,u"SysListView32",1}, {0x95,u"SysHeader32",1},
-            {0x96,u"ReBarWindow32",0x400}
+            {0x96,u"ReBarWindow32",0x400}, {0x97,u"ComboBoxEx32",0x200}
         };
         for (const auto& item : table) {
             if (item.controls && !(controls&item.controls)) continue;

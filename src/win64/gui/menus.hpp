@@ -20,8 +20,10 @@ public:
     Va load(Call& c, Va module, Va name);
     bool contains(Va menu) const;
     bool destroy(Va menu);
-    unsigned command(Va handle, unsigned message, Va key) const;
-    bool enabled(Va menu, unsigned id);
+    std::optional<unsigned> command(Va handle, unsigned message, Va key, unsigned modifiers) const;
+    struct Action { Va popup; unsigned position; bool enabled; };
+    std::optional<Action> action(Va menu, unsigned id) const;
+    Va system_menu(Call& c,unsigned style);
 
 private:
     struct Impl;

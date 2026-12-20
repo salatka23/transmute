@@ -32,7 +32,16 @@ struct Info {
     Word length{}, tail{};
     Va image{};
 };
-struct Accelerator { std::uint8_t flags, pad; Short key, command; };
+struct Accelerator {
+    std::uint8_t flags, pad;
+    Short key, command;
+    bool operator==(const Accelerator&) const = default;
+};
+struct Table {
+    std::vector<Accelerator> entries;
+    Va resource{};
+    unsigned references{1};
+};
 static_assert(sizeof(Info) == 80 && sizeof(Accelerator) == 6);
 
 struct Menu {
@@ -131,7 +140,7 @@ void query(Call& c, const Item& item, Va address) {
 struct Menus::Impl {
     ResourceApi* resources;
     std::map<Va, Menu> menus;
-    std::map<Va, std::vector<Accelerator>> keys;
+    std::map<Va, Table> keys;
     Va next = 0x58000;
 
     explicit Impl(ResourceApi* api) : resources(api) {}
@@ -253,7 +262,8 @@ struct Menus::Impl {
         }
     }
 
-    Va load(Call& c, Va module, Va name) {
+    struct Resource { Va address, length; };
+    Resource resource(Call& c,Va module,Va name,Word type,bool ansi) {
         if (!resources) throw Invalid{1812};
         auto api = [&](std::string_view operation, std::initializer_list<Va> args) {
             Call request(c.memory, args);
@@ -261,10 +271,45 @@ struct Menus::Impl {
             if (!value) throw Invalid{request.error() ? request.error() : 1812};
             return value;
         };
-        auto info = api("FindResourceW", {module, name, 4});
+        auto info = api(ansi ? "FindResourceA" : "FindResourceW", {module, name, type});
         auto length = api("SizeofResource", {module, info});
         auto data = api("LoadResource", {module, info});
-        return parse(c, api("LockResource", {data}), length);
+        return {api("LockResource", {data}), length};
+    }
+
+    Va load(Call& c, Va module, Va name) {
+        auto [address,length] = resource(c,module,name,4,false);
+        return parse(c,address,length);
+    }
+
+    Va accelerators(Call& c,Va module,Va name,bool ansi) {
+        // RT_ACCELERATOR has no header. The last 8-byte resource entry
+        // carries bit 7, which is not part of a 6-byte application ACCEL.
+        struct Entry { Short flags,key,command,padding; };
+        static_assert(sizeof(Entry)==8);
+        auto [address,length] = resource(c,module,name,9,ansi);
+        if (!length || length%sizeof(Entry) || length/sizeof(Entry)>32767) throw Invalid{13};
+        Table table;
+        table.resource=address;
+        table.entries.reserve(length/sizeof(Entry));
+        for (Va offset=0;offset<length;offset+=sizeof(Entry)) {
+            auto entry=c.memory.read<Entry>(address+offset);
+            if ((entry.flags&~0x9fu) || bool(entry.flags&0x80)!=(offset+sizeof(Entry)==length))
+                throw Invalid{13};
+            table.entries.push_back({std::uint8_t(entry.flags&0x1f),0,entry.key,entry.command});
+        }
+        // An unloaded module's address may be reused. Compare the table
+        // contents before sharing a previous handle at the same address.
+        for (auto& [handle,loaded] : keys) {
+            if (loaded.resource==address && loaded.entries==table.entries) {
+                if (loaded.references==~0u) throw Invalid{8};
+                ++loaded.references;
+                return handle;
+            }
+        }
+        auto handle=issue();
+        keys.emplace(handle,std::move(table));
+        return handle;
     }
 
     Va change(Call& c, std::string_view name, Va handle) {
@@ -292,16 +337,35 @@ struct Menus::Impl {
         if (name == "LoadMenuW") return load(c, handle, c.arg(1));
         if (name == "LoadMenuIndirectW") return parse(c, handle, max_template);
         if (name == "IsMenu") return menus.contains(handle);
-        if (name == "CreateAcceleratorTableW") {
+        if (name == "LoadAcceleratorsW" || name == "LoadAcceleratorsA")
+            return accelerators(c,handle,c.arg(1),name.ends_with('A'));
+        if (name == "CreateAcceleratorTableW" || name == "CreateAcceleratorTableA") {
             auto count = Word(c.arg(1));
             if (!count || count > 32767) throw Invalid{87};
             std::vector<Accelerator> entries(count);
             c.memory.read(handle, entries.data(), entries.size() * sizeof(Accelerator));
             auto result = issue();
-            keys.emplace(result, std::move(entries));
+            for (auto& entry : entries) { entry.flags&=0x1f; entry.pad=0; }
+            keys.emplace(result, Table{std::move(entries)});
             return result;
         }
-        if (name == "DestroyAcceleratorTable") return keys.erase(handle);
+        if (name == "DestroyAcceleratorTable" || name == "CopyAcceleratorTableW" ||
+            name == "CopyAcceleratorTableA") {
+            auto it=keys.find(handle);
+            if (it==keys.end()) throw Invalid{1403};
+            auto& table=it->second;
+            if (name=="DestroyAcceleratorTable") {
+                if (--table.references) return 0;
+                keys.erase(it);
+                return 1;
+            }
+            if (!c.arg(1)) return table.entries.size();
+            int requested=int(c.arg(2));
+            if (requested<0) throw Invalid{87};
+            auto n=std::min(table.entries.size(),std::size_t(requested));
+            if (n) c.memory.write(c.arg(1),table.entries.data(),n*sizeof(Accelerator));
+            return n;
+        }
         if (!menus.contains(handle)) throw Invalid{1401};
         if (name == "DestroyMenu") { erase(handle); return 1; }
         auto& items = menus.at(handle).items;
@@ -383,22 +447,52 @@ bool Menus::destroy(Va menu) {
     return true;
 }
 
-unsigned Menus::command(Va handle, unsigned message, Va key) const {
-    auto table = impl_->keys.find(handle);
-    if (table == impl_->keys.end()) return 0;
-    bool vk = message == 0x100 || message == 0x104;
-    bool alt = message == 0x104 || message == 0x106;
-    if (!vk && message != 0x102 && message != 0x106) return 0;
-    for (auto k : table->second)
-        if (k.key == key && vk == bool(k.flags & 1) && alt == bool(k.flags & 16) && !(k.flags & 12))
+std::optional<unsigned> Menus::command(Va handle,unsigned message,Va key,unsigned modifiers) const {
+    auto table=impl_->keys.find(handle);
+    if (table==impl_->keys.end()) return {};
+    bool vk=message==0x100 || message==0x104;
+    if (!vk && message!=0x102 && message!=0x106) return {};
+    // The Shift/Ctrl translation is already reflected in a character code.
+    unsigned mask=vk ? 0x1c : 0x10;
+    for (auto& k : table->second.entries)
+        if (k.key==key && vk==bool(k.flags&1) && ((k.flags^modifiers)&mask)==0)
             return k.command;
-    return 0;
+    return {};
 }
 
-bool Menus::enabled(Va menu, unsigned id) {
-    if (!contains(menu)) return true;
-    auto where = impl_->locate(menu, id, false);
-    return !where.menu || !(impl_->menus.at(where.menu).items[where.index].state & disabled);
+std::optional<Menus::Action> Menus::action(Va menu,unsigned id) const {
+    if (!contains(menu)) return {};
+    auto where=impl_->locate(menu,id,false);
+    if (!where.menu) return {};
+    auto& container=impl_->menus.at(where.menu);
+    bool enabled=!(container.items[where.index].state&disabled);
+    if (!container.parent) return Action{0,0,enabled};
+    auto& siblings=impl_->menus.at(container.parent).items;
+    auto item=std::ranges::find(siblings,where.menu,&Item::submenu);
+    if (item==siblings.end()) return {};
+    return Action{where.menu,unsigned(item-siblings.begin()),enabled && !(item->state&disabled)};
+}
+
+Va Menus::system_menu(Call& c,unsigned style) {
+    try {
+        auto id=impl_->create();
+        auto& menu=impl_->menus.at(id);
+        auto add=[&](Word command,const char16_t* name,bool enabled=true) {
+            Item entry;
+            entry.id=command;
+            entry.text=name;
+            entry.state=enabled ? 0 : disabled;
+            menu.items.push_back(std::move(entry));
+        };
+        add(0xf120,u"Restore",style&0x21000000);
+        add(0xf010,u"Move",!(style&0x01000000));
+        add(0xf000,u"Size",(style&0x40000) && !(style&0x21000000));
+        add(0xf020,u"Minimize",(style&0x20000) && !(style&0x20000000));
+        add(0xf030,u"Maximize",(style&0x10000) && !(style&0x01000000));
+        menu.items.emplace_back().type=separator;
+        add(0xf060,u"Close");
+        return id;
+    } catch (const Invalid& e) { c.error(e.code); return 0; }
 }
 
 Va Menus::load(Call& c, Va module, Va name) {
@@ -414,7 +508,8 @@ bool Menus::supports(std::string_view name) {
         "GetMenuItemCount", "GetMenuItemID", "GetSubMenu", "GetMenuStringW", "GetMenuState",
         "InsertMenuItemW", "SetMenuItemInfoW", "GetMenuItemInfoW", "SetMenuItemBitmaps",
         "CheckMenuItem", "CheckMenuRadioItem", "EnableMenuItem",
-        "CreateAcceleratorTableW", "DestroyAcceleratorTable"
+        "CreateAcceleratorTableW", "CreateAcceleratorTableA", "DestroyAcceleratorTable",
+        "LoadAcceleratorsW", "LoadAcceleratorsA", "CopyAcceleratorTableW", "CopyAcceleratorTableA"
     };
     return std::ranges::find(names, name) != std::end(names);
 }
