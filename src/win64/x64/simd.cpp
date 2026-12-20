@@ -361,8 +361,20 @@ public:
         return value;
     }
 
+    template<class T> bool operands(T& x, T& y, Byte op) {
+        // Intel SDM vol. 1 §4.9.2. In one lane, a NaN, invalid operation
+        // or divide by zero preempts a denormal-operand exception.
+        const bool unordered = std::isnan(x) || std::isnan(y);
+        const bool priority = unordered || (op == 0x51 && y < 0) || (op == 0x5e && y == 0);
+        x = input(x,!priority);
+        y = input(y,!priority);
+        return unordered;
+    }
+
     template<class T> T output(T value) {
-        if ((mxcsr_ & 0x8000) && std::fpclassify(value) == FP_SUBNORMAL) {
+        if (std::fpclassify(value) != FP_SUBNORMAL) return value;
+        if (!(mxcsr_ & 0x800)) signal(16); // unmasked tiny result, including exact
+        else if (mxcsr_ & 0x8000) {
             signal(16 | 32);
             return std::copysign(T{0}, value);
         }
@@ -376,6 +388,9 @@ public:
         if (raised & FE_OVERFLOW) signal(8);
         if (raised & FE_UNDERFLOW) signal(16);
         if (raised & FE_INEXACT) signal(32);
+        // An unmasked pre-computation exception stops all lanes before
+        // overflow, underflow or precision can update the sticky bits.
+        if (exceptions_ & 7 & ~(mxcsr_ >> 7)) exceptions_ &= 7;
         cpu.mxcsr |= exceptions_;
         const auto trap = exceptions_ & ~(mxcsr_ >> 7);
         if (trap) {
@@ -413,7 +428,7 @@ Word to_integer(FP& fp, T value, unsigned bits, bool truncate) {
 template<class T>
 T calculate(FP& fp, Byte op, T x, T y, unsigned predicate) {
     using U = Raw<T>;
-    const bool unordered = std::isnan(x) || std::isnan(y);
+    const bool unordered = fp.operands(x,y,op);
     if (signaling(x) || signaling(y)) fp.signal(1);
     if (op == 0xc2) { // compare packed or scalar, including AVX predicates
         constexpr unsigned signal_mask = 0x99996666u;
@@ -430,8 +445,7 @@ T calculate(FP& fp, Byte op, T x, T y, unsigned predicate) {
         if (unordered) { fp.signal(1); return y; }
         return (op == 0x5d ? x < y : x > y) ? x : y;
     }
-    if (std::isnan(x)) return quiet(x);
-    if (std::isnan(y)) return quiet(y);
+    if (unordered) return quiet(std::isnan(x) ? x : y);
     T result;
     switch (op) {
     case 0x51: result = std::sqrt(y); break;
@@ -493,11 +507,11 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
             T values[count]{};
             for (unsigned i = 0; i < count; ++i) {
                 if (!(control & (0x10u << i))) continue;
-                values[i] = calculate(fp,0x59,fp.input(a.get<T>(base+i)),fp.input(b.get<T>(base+i)),0);
+                values[i] = calculate(fp,0x59,a.get<T>(base+i),b.get<T>(base+i),0);
             }
             for (unsigned n = count; n > 1; n /= 2) {
                 for (unsigned i = 0; i < n/2; ++i)
-                    values[i] = calculate(fp,0x58,fp.input(values[2*i]),fp.input(values[2*i+1]),0);
+                    values[i] = calculate(fp,0x58,values[2*i],values[2*i+1],0);
             }
             for (unsigned i = 0; i < count; ++i)
                 if (control & (1u << i)) out.put<T>(values[0],base+i);
@@ -524,13 +538,12 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
                 const auto index = base + (2*i) % per_half;
                 const auto x = pair ? group.get<T>(index) : a.get<T>(base+i);
                 const auto y = pair ? group.get<T>(index+1) : b.get<T>(base+i);
-                out.put<T>(calculate(fp,sub ? 0x5c : 0x58,fp.input(x),fp.input(y),0),base+i);
+                out.put<T>(calculate(fp,sub ? 0x5c : 0x58,x,y,0),base+i);
             }
         }
     } else if (op == 0x2e || op == 0x2f) {
-        const auto x = fp.input(a.get<T>());
-        const auto y = fp.input(b.get<T>());
-        const bool unordered = std::isnan(x) || std::isnan(y);
+        auto x = a.get<T>(), y = b.get<T>();
+        const bool unordered = fp.operands(x,y,op);
         if (signaling(x) || signaling(y) || (op == 0x2f && unordered)) fp.signal(1);
         const Word flags = unordered ? 0x45 : x == y ? 0x40 : x < y ? 1 : 0;
         fp.finish(cpu,d);
@@ -572,8 +585,8 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
         out = a;
         const unsigned predicate = d.aux.imm & (d.vex ? 31 : 7);
         for (unsigned i = 0; i < (scalar ? 1u : lanes); ++i) {
-            const auto x = op == 0x51 ? T{} : fp.input(a.get<T>(i));
-            out.put<T>(calculate(fp, op, x, fp.input(b.get<T>(i)), predicate), i);
+            const auto x = op == 0x51 ? T{} : a.get<T>(i);
+            out.put<T>(calculate(fp, op, x, b.get<T>(i), predicate), i);
         }
     }
     fp.finish(cpu,d);

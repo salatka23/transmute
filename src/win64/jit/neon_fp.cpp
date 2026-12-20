@@ -26,7 +26,9 @@ enum Format : U {
     packed_integer = 1u << 30, horizontal = 1u << 31,
     // These FMA orders are mutually exclusive. Together they identify
     // the staged product and pair sums for DPPS/DPPD.
-    dot_product = order_132 | order_213
+    dot_product = order_132 | order_213,
+    // Outside lane comparisons the signaling-predicate bit denotes DIV.
+    division = signal_quiet_nan
 };
 
 U descriptor(const Decoded& d) {
@@ -62,6 +64,7 @@ U descriptor(const Decoded& d) {
     if (d.vex) tag |= vex;
     if (d.src.kind == Kind::Mem) tag |= memory_operand;
     if (op == 0x51) tag |= square_root;
+    if (op == 0x5e) tag |= division;
     if (op == 0x2a || d.variant == 0x005b) tag |= from_integer;
     if (d.variant == 0xf3e6) tag |= from_integer | binary64;
     if (op == 0x5a) tag |= change_precision;
@@ -255,6 +258,18 @@ template<class T> constexpr bool subnormal(T value) {
     return magnitude && magnitude < min_normal;
 }
 
+// FTZ applies only to masked underflow. Otherwise an exact denormal
+// result also traps, even when ARM reports neither UFC nor IXC.
+template<class T> T tiny_result(T value, unsigned mxcsr, unsigned& raised) {
+    if (!subnormal(value)) return value;
+    if (!(mxcsr & 0x800)) raised |= 16;
+    else if (mxcsr & 0x8000) {
+        raised |= 16 | 32;
+        return value & (T{1} << (8*sizeof(T)-1));
+    }
+    return value;
+}
+
 // A widening input spans one half as many bytes as its result. A narrow
 // conversion reverses this, so its denormal and FTZ checks cannot use the
 // same element size. FCVT preserves the representable NaN payload bits.
@@ -269,12 +284,8 @@ unsigned conversion_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result)
                          (offset < 16 ? cpu->xmm[source] : cpu->ymm_hi[source]) + (offset & 15);
         if (!(cpu->mxcsr & 64) && subnormal(bits<In>(src))) raised |= 2;
         auto dst = result + lane * sizeof(Out);
-        auto value = bits<Out>(dst);
-        if ((cpu->mxcsr & 0x8000) && subnormal(value)) {
-            value &= Out{1} << (8 * sizeof(Out) - 1);
-            std::memcpy(dst,&value,sizeof(Out));
-            raised |= 16 | 32;
-        }
+        const auto value = tiny_result(bits<Out>(dst),cpu->mxcsr,raised);
+        std::memcpy(dst,&value,sizeof(Out));
     }
     if (!(tag & scalar) && sizeof(Out) == 4) {
         const auto bytes = count * sizeof(Out);
@@ -296,13 +307,9 @@ unsigned dot_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
     unsigned raised{};
     const auto stage = [&](T x, T y, T value) -> T {
         const auto nan = [](T v) { return (v & ~sign) > exponent; };
-        if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) raised |= 2;
         if (nan(value)) return nan(x) ? x | quiet : nan(y) ? y | quiet : sign | exponent | quiet;
-        if ((cpu->mxcsr & 0x8000) && subnormal(value)) {
-            raised |= 16 | 32;
-            return value & sign;
-        }
-        return value;
+        if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) raised |= 2;
+        return tiny_result(value,cpu->mxcsr,raised);
     };
     for (unsigned base = 0; base < (tag & ymm ? 32u : 16u); base += 16) {
         const auto src = [&](unsigned reg) { return base ? cpu->ymm_hi[reg] : cpu->xmm[reg]; };
@@ -368,7 +375,11 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
             if (!(cpu->mxcsr & 64) && subnormal(dest)) raised |= 2;
             if (nan(bits<T>(result+i))) raised |= 1; // 0*infinity or opposite infinities
         }
-        if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) raised |= 2;
+        if (!(cpu->mxcsr & 64) && (subnormal(x) || subnormal(y))) {
+            const bool negative_root = (tag & square_root) && (y & sign);
+            const bool zero_divisor = (tag & (division | lane_compare)) == division && !(y & ~sign);
+            if (!nan(x) && !nan(y) && !negative_root && !zero_divisor) raised |= 2;
+        }
         if (tag & compare) continue; // The generated result contains NZCV.
         if (tag & (minmax | lane_compare)) {
             const bool signal = tag & (minmax | signal_quiet_nan);
@@ -378,12 +389,8 @@ unsigned normalize(Frame* f, const Cpu* cpu, unsigned tag, Byte* result) {
         T value = bits<T>(result + i);
         if (nan(value)) {
             value = nan(x) ? x | quiet : nan(y) ? y | quiet : sign | exponent | quiet;
-            std::memcpy(result + i,&value,sizeof(T));
-        } else if ((cpu->mxcsr & 0x8000) && subnormal(value)) {
-            value &= sign;
-            std::memcpy(result + i,&value,sizeof(T));
-            raised |= 16 | 32;
-        }
+        } else value = tiny_result(value,cpu->mxcsr,raised);
+        std::memcpy(result + i,&value,sizeof(T));
     }
     return raised;
 }
@@ -537,6 +544,9 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
     // A rounded out-of-range conversion raises only invalid, even if the
     // intermediate FRINTX also raised precision.
     if ((tag & to_integer) && (raised & 1)) raised = 1;
+    // MXCSR reports all pre-computation exceptions together. Once an
+    // unmasked one traps, ARM post-computation flags cannot be committed.
+    if (raised & 7 & ~(cpu->mxcsr >> 7)) raised &= 7;
     cpu->mxcsr |= raised;
     if (const auto trap = raised & ~(cpu->mxcsr >> 7)) {
         constexpr unsigned codes[]{0xc0000090,0xc000008d,0xc000008e,0xc0000091,0xc0000093,0xc000008f};

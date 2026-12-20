@@ -646,6 +646,117 @@ void fault(Pair& p) {
 
 }
 
+void exception_priority(Pair& p) {
+    // Intel SDM Vol. 1 §§4.9.2, 10.2.3.3 and 11.5.2–3. Tiny exact
+    // results fault if UM is clear. FTZ only affects masked underflow.
+    unsigned errors{};
+    auto fault = [&](const char* name, Bytes bytes, Cpu initial, unsigned status, unsigned raised) {
+        Bytes block{0x83,0xc3,1};
+        block.insert(block.end(),bytes.begin(),bytes.end());
+        block.insert(block.end(),{0x31,0xc0});
+        p.install(block);
+        initial.gpr[Rbx] = 0x7fffffff;
+        initial.rip = code;
+        initial.ymm_hi[0][15] = 0x74;
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu cpu = initial;
+            bool caught = false;
+            try {
+                if (engine == &p.interp) engine->step(cpu,1);
+                engine->step(cpu,3);
+            } catch (const CpuFault& e) { caught = e.code == status && e.address == code + 3; }
+            if (!caught || cpu.rip != code+3 || cpu.rflags != 0x896 || cpu.gpr[Rbx] != 0x80000000 ||
+                cpu.mxcsr != (initial.mxcsr | raised) || std::memcmp(cpu.xmm,initial.xmm,sizeof(cpu.xmm)) ||
+                std::memcmp(cpu.ymm_hi,initial.ymm_hi,sizeof(cpu.ymm_hi))) {
+                std::fprintf(stderr,"%s %s trap=%d MXCSR=%#x expected=%#x\n",name,
+                             engine == &p.interp ? "interpreter" : "JIT",caught,cpu.mxcsr,initial.mxcsr|raised);
+                ++errors;
+            }
+        }
+    };
+    for (unsigned mode : {0x1780,0x9780}) {
+        Cpu c;
+        c.mxcsr = mode;
+        put(c,0,0x1p-126f);
+        put(c,1,0.5f);
+        fault("MULSS tiny exact",{0xf3,0x0f,0x59,0xc1},c,0xc0000093,16);
+        put(c,1,0x1p-127);
+        fault("CVTSD2SS tiny exact",{0xf2,0x0f,0x5a,0xc1},c,0xc0000093,16);
+        c = {};
+        c.mxcsr = mode;
+        const double a = 0x1p-1022, b = 0.5;
+        std::memcpy(c.ymm_hi[2]+8,&a,8);
+        std::memcpy(c.ymm_hi[1]+8,&b,8);
+        fault("VMULPD high tiny exact",{0xc5,0xed,0x59,0xc1},c,0xc0000093,16);
+    }
+
+    // One lane raises #Z before another can report overflow or precision.
+    // Flags set by an earlier instruction (DE in this case) remain sticky.
+    Cpu c;
+    c.mxcsr = 0x1d82;
+    const float numerators[]{1,0x1p127f,1,2}, divisors[]{0,0.25f,3,2};
+    std::memcpy(c.xmm[0],numerators,16);
+    std::memcpy(c.xmm[1],divisors,16);
+    fault("DIVPS pre-computation priority",{0x0f,0x5e,0xc1},c,0xc000008e,4);
+    c.mxcsr = 0x1f80;
+    const Bytes div{0x0f,0x5e,0xc1};
+    p.install(div);
+    p.compare(c,div);
+    check(c.mxcsr == 0x1fac,"masked DIVPS must report all enabled stages");
+
+    c = {};
+    c.mxcsr = 0x1f00;
+    const float invalid[]{0x1p34f,1.5f,1,2};
+    std::memcpy(c.xmm[1],invalid,16);
+    fault("CVTPS2DQ pre-computation priority",{0x66,0x0f,0x5b,0xc1},c,0xc0000090,1);
+
+    // Within a single lane, NaNs, invalid operations and division by
+    // zero take precedence over a denormal operand.
+    auto scalar = [&](const char* name, std::uint8_t opcode, unsigned a, unsigned b,
+                      unsigned value, unsigned raised) {
+        Cpu cpu;
+        put(cpu,0,a);
+        put(cpu,1,b);
+        const Bytes bytes{0xf3,0x0f,opcode,0xc1};
+        p.install(bytes);
+        p.compare(cpu,bytes);
+        if (cpu.mxcsr != (0x1f80 | raised) || get<unsigned>(cpu,0) != value) {
+            std::fprintf(stderr,"%s MXCSR=%#x expected=%#x bits=%#x\n",name,cpu.mxcsr,0x1f80|raised,
+                         get<unsigned>(cpu,0));
+            ++errors;
+        }
+    };
+    scalar("ADDSS QNaN",0x58,0x7fc00123,1,0x7fc00123,0);
+    scalar("SUBSS SNaN",0x5c,1,0x7f800123,0x7fc00123,1);
+    scalar("MINSS QNaN",0x5d,0x7fc00123,1,1,1);
+    scalar("DIVSS zero",0x5e,0x80000001,0,0xff800000,4);
+    scalar("SQRTSS negative",0x51,0,0x80000001,0xffc00000,1);
+    scalar("ADDSS denormal",0x58,1,2,3,2);
+    scalar("MULSS tiny masked",0x59,0x00800000,0x3f000000,0x00400000,0);
+    for (std::uint8_t op : {0x2e,0x2f}) {
+        Cpu cmp;
+        const Bytes bytes{0x0f,op,0xc1};
+        cmp.rflags = 0x8d7;
+        put(cmp,0,1u);
+        put(cmp,1,0x7fc00123u);
+        p.install(bytes);
+        p.compare(cmp,bytes);
+        check(cmp.rflags == 0x47 && cmp.mxcsr == (op == 0x2e ? 0x1f80u : 0x1f81u),
+              "COMISS/UCOMISS NaN priority over denormal");
+    }
+
+    // A masked invalid operation in one lane is still reported alongside
+    // an unmasked denormal in another, but subsequent precision is not.
+    c = {};
+    c.mxcsr = 0x1e80;
+    const unsigned left[]{0x7f800123,1,0x3f800000,0x3f800000};
+    const unsigned right[]{0,0x3f800000,0x33800000,0};
+    std::memcpy(c.xmm[0],left,16);
+    std::memcpy(c.xmm[1],right,16);
+    fault("ADDPS mixed masked + unmasked",{0x0f,0x58,0xc1},c,0xc000008d,3);
+    check(!errors,"SIMD exception ordering, exact underflow or FTZ");
+}
+
 void randomized(Pair& p) {
     std::mt19937_64 random(0x5eed'face);
     std::vector<Bytes> forms;
@@ -780,6 +891,7 @@ int main() try {
     estimates(pair);
     dot_products(pair);
     dot_faults(pair);
+    exception_priority(pair);
     randomized(pair);
     fault(pair);
     check(!pair.jit.counters().fallback && pair.jit.counters().jit_instructions, "missing NEON FP JIT");
