@@ -246,7 +246,8 @@ void control(Pair& p) {
 
 void control_faults(Pair& p) {
     for (const Bytes& bytes : {Bytes{0xcc},Bytes{0x0f,0x0b},Bytes{0x0f,0x01,0xd0},Bytes{0xf0,0x01,0xc0},
-                               Bytes{0x9c},Bytes{0x9d},Bytes{0xc9},Bytes{0x8f,0x04,0x24}}) {
+                               Bytes{0x0f,0x38,0xf0,0xc1},Bytes{0xc4,0xe2,0xec,0xf2,0xc1},
+                               Bytes{0xc4,0xe3,0xf3,0xf0,0xc2,0x41},Bytes{0x9c},Bytes{0x9d},Bytes{0xc9},Bytes{0x8f,0x04,0x24}}) {
         Bytes block{0x83,0xc3,1};
         block.insert(block.end(),bytes.begin(),bytes.end());
         block.insert(block.end(),{0x31,0xc0});
@@ -276,6 +277,89 @@ void control_faults(Pair& p) {
     }
 }
 
+void bitops(Pair& p) {
+    // All byte streams are from freestanding LLVM MC x86-64 assembly.
+    Cpu cpu;
+    cpu.gpr[Rcx] = data + 3;
+    cpu.rflags = 0x8d7;
+    for (auto m : {&p.reference,&p.translated}) m->write<Va>(data+3,0x0123456789abcdef);
+    for (auto prefix : {Bytes{0x66},Bytes{},Bytes{0x48}}) {
+        Bytes op = prefix;
+        op.insert(op.end(),{0x0f,0x38,0xf0,0x01}); // MOVBE load
+        p.install(op);
+        cpu.gpr[Rax] = UINT64_MAX;
+        p.compare(cpu);
+        check(cpu.gpr[Rax] == (prefix.empty() ? 0xefcdab89 : prefix[0] == 0x66 ?
+              0xffffffffffffefcd : 0xefcdab8967452301) && cpu.rflags == 0x8d7, "MOVBE load width");
+        op[op.size()-2] = 0xf1;
+        p.install(op);
+        for (auto m : {&p.reference,&p.translated}) m->write<Va>(data+3,0x0123456789ab0000);
+        p.compare(cpu);
+        for (auto m : {&p.reference,&p.translated})
+            check(m->read<Va>(data+3) == 0x0123456789abcdef && cpu.rflags == 0x8d7,
+                  "MOVBE store must preserve adjacent bytes");
+    }
+    for (std::uint8_t prefix : {0x66,0xf3}) {
+        const Va flag = prefix == 0x66 ? 1 : 0x800;
+        p.install({prefix,0x48,0x0f,0x38,0xf6,0xc2});
+        cpu.gpr[Rax] = 1;
+        cpu.gpr[Rdx] = 2;
+        cpu.rflags = 0x8d7;
+        p.compare(cpu);
+        check(cpu.gpr[Rax] == 4 && cpu.rflags == (0x8d7 ^ flag), "independent carry in");
+        cpu.gpr[Rax] = UINT64_MAX;
+        p.compare(cpu);
+        check(cpu.gpr[Rax] == 1 && cpu.rflags == 0x8d7, "independent carry out");
+        p.install({0x83,0xc3,1, prefix,0x0f,0x38,0xf6,0xc2, 0x31,0xc9});
+        cpu.rip = code;
+        cpu.rflags = 2;
+        cpu.gpr[Rbx] = prefix == 0x66 ? UINT32_MAX : INT32_MAX;
+        cpu.gpr[Rax] = 0x7777777700000001;
+        p.jit.step(cpu,3);
+        check(cpu.gpr[Rax] == 4 && cpu.rip == code + 10 && cpu.rflags == 0x46,
+              "following XOR cannot kill ADD carry consumed by ADCX/ADOX");
+    }
+    const auto run = [&](Bytes op, Va cx, Va dx, Va ax, Va flags, Va defined = 0x8d5) {
+        p.install(std::move(op));
+        cpu.rflags = 0x8d7;
+        cpu.gpr[Rax] = UINT64_MAX;
+        cpu.gpr[Rcx] = cx;
+        cpu.gpr[Rdx] = dx;
+        check(!p.compare(cpu).code && cpu.gpr[Rax] == ax && (cpu.rflags & defined) == flags,
+              "BMI known-answer result or defined flags");
+    };
+    run({0xc4,0xe2,0xe8,0xf2,0xc1},0xf3,0xaa,0x51,0,0x8c1); // ANDN
+    run({0xc4,0xe2,0xf8,0xf3,0xd9},0,0,0,0x40,0x8c1);       // BLSI
+    run({0xc4,0xe2,0xf8,0xf3,0xd1},0,0,UINT64_MAX,0x81,0x8c1); // BLSMSK
+    run({0xc4,0xe2,0xf8,0xf3,0xc9},0,0,0,0x41,0x8c1);       // BLSR
+    run({0xc4,0xe2,0xf8,0xf3,0xd9},0x28,0,8,1,0x8c1);
+    run({0xc4,0xe2,0xf8,0xf3,0xc9},0x28,0,0x20,0,0x8c1);
+    cpu.gpr[R12] = Va{1} << 63;
+    p.install({0xc4,0xc2,0xa0,0xf3,0xdc});
+    p.compare(cpu);
+    check(cpu.gpr[R11] == (Va{1} << 63) && (cpu.rflags & 0x8c1) == 0x81, "BLSI high registers");
+    for (auto control : {0x0404,0xff3c,0x0001,0x4040}) {
+        const auto expected = control == 0x0404 ? 0xa : control == 0xff3c ? 0xc : 0;
+        run({0xc4,0xe2,0xf0,0xf7,0xc2},control,0xc0000000000000ab,expected,expected ? 0 : 0x40,0x841);
+    }
+    run({0xc4,0xe2,0xf0,0xf5,0xc2},0x100,UINT64_MAX,0,0x40,0x8c1); // BZHI low byte
+    run({0xc4,0xe2,0xf0,0xf5,0xc2},64,UINT64_MAX,UINT64_MAX,0x81,0x8c1);
+    run({0xc4,0xe2,0xf1,0xf7,0xc2},65,0x71,0xe2,0x8d5); // SHLX
+    run({0xc4,0xe2,0x73,0xf7,0xc2},33,0x80000000,0x40000000,0x8d5); // SHRX
+    run({0xc4,0xe2,0x72,0xf7,0xc2},33,0x80000000,0xc0000000,0x8d5); // SARX
+    run({0xc4,0xe3,0xfb,0xf0,0xc2,0x41},0,1,Va{1} << 63,0x8d5); // RORX
+    run({0xc4,0xe2,0xea,0xf5,0xc1},0x55,0x51,0xd,0x8d5); // PEXT
+    run({0xc4,0xe2,0xeb,0xf5,0xc1},0x55,0xd,0x51,0x8d5); // PDEP
+    run({0xc4,0xe2,0xe3,0xf6,0xc1},3,UINT64_MAX,2,0x8d5);
+    check(cpu.gpr[Rbx] == UINT64_MAX - 2, "MULX low half");
+    run({0xc4,0xe2,0xfb,0xf6,0xc1},3,UINT64_MAX,2,0x8d5); // high wins if destinations alias
+    p.install({0xc4,0xe2,0xf3,0xf6,0x11});
+    cpu.gpr[Rcx] = data + 3;
+    p.compare(cpu);
+    check(cpu.gpr[Rcx] == -Va{0x0123456789abcdef} && cpu.gpr[Rdx] == 0x0123456789abcdee,
+          "MULX must read both implicit operands before either destination write");
+}
+
 void randomized(Pair& p) {
     std::mt19937_64 random(0xb17'5ca1);
     std::vector<Bytes> forms{{0xf6,0xe1},{0xf6,0xe9},{0xf6,0xf1},{0xf6,0xf9},
@@ -293,6 +377,21 @@ void randomized(Pair& p) {
             bytes.insert(bytes.end(),{0x0f,op,0xc1});
             forms.push_back(bytes);
         }
+    }
+    for (Bytes form : {Bytes{0xc4,0xe2,0xe8,0xf2,0xc1},Bytes{0xc4,0xe2,0xf8,0xf3,0xd9},
+                       Bytes{0xc4,0xe2,0xf8,0xf3,0xd1},Bytes{0xc4,0xe2,0xf8,0xf3,0xc9},
+                       Bytes{0xc4,0xe2,0xf0,0xf7,0xc2},Bytes{0xc4,0xe2,0xf0,0xf5,0xc2},
+                       Bytes{0xc4,0xe2,0xf1,0xf7,0xc2},Bytes{0xc4,0xe2,0xf3,0xf7,0xc2},
+                       Bytes{0xc4,0xe2,0xf2,0xf7,0xc2},Bytes{0xc4,0xe3,0xfb,0xf0,0xc2,0x41},
+                       Bytes{0xc4,0xe2,0xea,0xf5,0xc1},Bytes{0xc4,0xe2,0xeb,0xf5,0xc1},
+                       Bytes{0xc4,0xe2,0xe3,0xf6,0xc1},Bytes{0xc4,0xe2,0xfb,0xf6,0xc1}}) {
+        forms.push_back(form);
+        form[2] &= 0x7f; // VEX.W=0
+        forms.push_back(form);
+    }
+    for (std::uint8_t prefix : {0x66,0xf3}) {
+        forms.push_back({prefix,0x0f,0x38,0xf6,0xc2});
+        forms.push_back({prefix,0x48,0x0f,0x38,0xf6,0xc2});
     }
     for (std::uint8_t rm : {0xc0,0xc8,0xd0,0xd8}) {
         forms.push_back({0xd2,rm});
@@ -338,6 +437,9 @@ void randomized(Pair& p) {
 void faults(Pair& p) {
     for (auto op : {Bytes{0x48,0xf7,0xf1}, Bytes{0x48,0xf7,0xf9}, Bytes{0x48,0xf7,0x21},
                     Bytes{0x0f,0xbd,0x01},Bytes{0xf3,0xa4},Bytes{0xf3,0xab},
+                    Bytes{0x48,0x0f,0x38,0xf0,0x01},Bytes{0x48,0x0f,0x38,0xf1,0x01},
+                    Bytes{0x66,0x48,0x0f,0x38,0xf6,0x01},Bytes{0xf3,0x48,0x0f,0x38,0xf6,0x01},
+                    Bytes{0xc4,0xe2,0xf3,0xf6,0x11},Bytes{0xc4,0xe2,0xe8,0xf2,0x01},
                     Bytes{0x48,0xd1,0x19},Bytes{0x0f,0xa4,0x11,1}}) {
         Bytes block{0x83,0xc3,1}; // add ebx,1
         block.insert(block.end(),op.begin(),op.end());
@@ -347,13 +449,13 @@ void faults(Pair& p) {
         cpu.rip = code;
         cpu.gpr[Rbx] = 0x7fffffff;
         cpu.gpr[Rax] = 0x1234;
-        cpu.gpr[Rcx] = op.front() == 0xf3 ? 5 : 0;
+        cpu.gpr[Rcx] = op.front() == 0xf3 && op.size() == 2 ? 5 : 0;
         cpu.gpr[Rsi] = data;
         cpu.gpr[Rdi] = end;
         const auto before = p.jit.counters().jit_instructions;
         bool caught = false;
         try { p.jit.step(cpu,3); }
-        catch (const MemoryFault& e) { caught = e.address == (op.front() == 0xf3 ? end : 0); }
+        catch (const MemoryFault& e) { caught = e.address == (op.front() == 0xf3 && op.size() == 2 ? end : 0); }
         catch (const CpuFault& e) { caught = e.address == code + 3 && e.code == 0xc0000094; }
         check(caught && cpu.rip == code + 3 && cpu.rflags == 0x896 && cpu.gpr[Rbx] == 0x80000000 &&
               cpu.gpr[Rax] == 0x1234 && cpu.gpr[Rdi] == end && cpu.gpr[Rsi] == data &&
@@ -417,6 +519,7 @@ int main() try {
     prefetch(pair);
     control(pair);
     control_faults(pair);
+    bitops(pair);
     randomized(pair);
     strings(pair);
     faults(pair);

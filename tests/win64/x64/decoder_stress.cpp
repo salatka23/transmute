@@ -33,7 +33,7 @@ int main() {
         for (auto& b : bytes) b = random();
         // Keep some unmodified inputs and bias the rest toward real
         // multibyte instructions, including memory operands and VEX forms.
-        switch (n % 8) {
+        switch (n % 9) {
         case 0: bytes[0] = 0x66; bytes[1] = 0x0f; break;
         case 1: bytes[0] = 0xc4; bytes[1] = 0xe2; bytes[2] = 0x6d; break;
         case 2: bytes[0] = 0xf2; bytes[1] = 0x0f; break;
@@ -41,6 +41,12 @@ int main() {
         case 4: bytes[0] = 0x0f; break;
         case 5: bytes[0] = 0x48; break;
         case 6: bytes[0] = 0xd8 | (bytes[0] & 7); break;
+        case 7:
+            bytes[0] = 0xc4;
+            bytes[1] = (bytes[1] & 0xe0) | 2;
+            bytes[2] &= 0xfb;
+            bytes[3] = 0xf2 + bytes[3] % 6; // BMI controls, including oversize shifts
+            break;
         }
         memory.write(code,bytes);
         try {

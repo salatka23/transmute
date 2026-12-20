@@ -404,6 +404,32 @@ private:
         else set(Op::Simd,m.rm);
     }
 
+    // VEX encodes BMI register operands even when XMM/YMM are unused.
+    bool scalar_vex(Byte b, Byte prefix, unsigned bits) {
+        Op op;
+        if (d_.simd_map == 3 && b == 0xf0 && prefix == 0xf2) op = Op::Rorx;
+        else if (d_.simd_map != 2) return false;
+        else if (b == 0xf2 && !prefix) op = Op::Andn;
+        else if (b == 0xf3 && !prefix) {
+            const auto m = modrm(bits);
+            constexpr std::array bls{Op::Ud2,Op::Blsr,Op::Blsmsk,Op::Blsi};
+            if (d_.vector_bits != 128 || !m.group || m.group >= bls.size()) set(Op::Ud2);
+            else set(bls[m.group],reg(d_.vvvv,bits),m.rm);
+            return true;
+        } else if (b == 0xf5 && prefix != 0x66) {
+            op = !prefix ? Op::Bzhi : prefix == 0xf2 ? Op::Pdep : Op::Pext;
+        } else if (b == 0xf6 && prefix == 0xf2) op = Op::Mulx;
+        else if (b == 0xf7) {
+            op = !prefix ? Op::Bextr : prefix == 0x66 ? Op::Shlx :
+                 prefix == 0xf3 ? Op::Sarx : Op::Shrx;
+        } else return false;
+        const auto m = modrm(bits);
+        const auto extra = op == Op::Rorx ? imm(8) : reg(d_.vvvv,bits);
+        if (d_.vector_bits != 128 || (op == Op::Rorx && d_.vvvv)) set(Op::Ud2);
+        else set(op,m.reg,m.rm,extra);
+        return true;
+    }
+
     void simd(Byte b) {
         const auto map = d_.simd_map;
         const Byte prefix = d_.rep ? d_.rep : short_ ? 0x66 : 0;
@@ -413,6 +439,7 @@ private:
         d_.variant = (unsigned(prefix) << 8) | b;
         d_.rex_w = rex_ & 8;
         const unsigned vl = d_.vector_bits, integer = d_.rex_w ? 64 : 32;
+        if (d_.vex && scalar_vex(b,prefix,integer)) return;
         if (map == 1 && b == 0x77 && d_.vex && !prefix) return set(Op::Simd);
         bool to_rm = false, immediate = false, group = false;
         bool reg_gpr = false, rm_gpr = false, memory_only = false, register_only = false;
@@ -640,9 +667,18 @@ private:
             fail();
         }
         case 0x31: return set(Op::Rdtsc);
-        case 0x38: case 0x3a:
+        case 0x38: case 0x3a: {
             d_.simd_map = b == 0x38 ? 2 : 3;
-            return simd(byte());
+            const auto opcode = byte();
+            if (b == 0x38 && !d_.rep && (opcode == 0xf0 || opcode == 0xf1)) {
+                const auto m = modrm(w);
+                if (m.rm.kind != Kind::Mem) return set(Op::Ud2);
+                return opcode == 0xf0 ? set(Op::Movbe,m.reg,m.rm) : set(Op::Movbe,m.rm,m.reg);
+            }
+            if (b == 0x38 && opcode == 0xf6 && (d_.rep == 0xf3 || (!d_.rep && short_)))
+                return binary(d_.rep ? Op::Adox : Op::Adcx,(rex_ & 8) ? 64 : 32,true);
+            return simd(opcode);
+        }
         case 0xa2: return set(Op::Cpuid);
         case 0xa3: case 0xab: case 0xb3: case 0xbb: return binary(bitops[(b >> 3) & 3], w);
         case 0xa4: case 0xa5: case 0xac: case 0xad: {

@@ -16,6 +16,7 @@ protected:
     void rotate(const Decoded& d);
     void rotate_carry(const Decoded& d);
     void double_shift(const Decoded& d);
+    void bit_manipulation(const Decoded& d);
     void scan(const Decoded& d);
     void wide_product(const Decoded& d);
     void division(const Decoded& d);

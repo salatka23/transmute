@@ -55,6 +55,7 @@ bool need_flags(std::span<const Decoded> tail) {
         if (may_fault(d)) break;
         if (defines_status(d.op)) return false;
         switch (d.op) {
+        case Op::Adcx: case Op::Adox:
         case Op::Adc: case Op::Sbb: case Op::Rcl: case Op::Rcr:
         case Op::Cmc: case Op::Lahf: case Op::Loop:
         case Op::Setcc: case Op::Cmov: case Op::Jcc: return true;
@@ -523,9 +524,19 @@ class Emitter : public IntegerCode {
             extract(result,result,1,d.src.width-1,true);
             put(d,result);
             break;
-        case Op::Bswap:
-            get(d,d.dst,rhs);
-            emit(d.dst.width == 64 ? 0xdac00ed7 : 0x5ac00ad7); // REV x23,x22 or w23,w22
+        case Op::Adcx: case Op::Adox: case Op::Andn: case Op::Bextr: case Op::Blsi:
+        case Op::Blsmsk: case Op::Blsr: case Op::Bzhi: case Op::Mulx: case Op::Pdep:
+        case Op::Pext: case Op::Rorx: case Op::Sarx: case Op::Shlx: case Op::Shrx:
+            get(d,d.src,rhs);
+            if (d.op == Op::Adcx || d.op == Op::Adox) get(d,d.dst,lhs);
+            else if (d.aux.kind != Kind::None && d.op != Op::Mulx) get(d,d.aux,lhs);
+            bit_manipulation(d);
+            put(d,result);
+            break;
+        case Op::Movbe: case Op::Bswap:
+            get(d,d.op == Op::Movbe ? d.src : d.dst,rhs);
+            emit(d.dst.width == 64 ? 0xdac00ed7 : d.dst.width == 32 ?
+                 0x5ac00ad7 : 0x5ac006d7); // REV x23,x22 or w23,w22 or REV16 w23,w22
             put(d,result);
             break;
         case Op::Bsr: case Op::Bsf: case Op::Lzcnt: case Op::Tzcnt: case Op::Popcnt:
@@ -689,6 +700,9 @@ bool supported(const Decoded& d) {
         return true;
     case Op::Xchg: case Op::Xadd: case Op::Cmpxchg: case Op::Cpuid:
     case Op::Bt: case Op::Bts: case Op::Btr: case Op::Btc:
+    case Op::Movbe: case Op::Adcx: case Op::Adox: case Op::Andn: case Op::Bextr: case Op::Blsi:
+    case Op::Blsmsk: case Op::Blsr: case Op::Bzhi: case Op::Mulx: case Op::Pdep:
+    case Op::Pext: case Op::Rorx: case Op::Sarx: case Op::Shlx: case Op::Shrx:
     case Op::Imul: case Op::Mul: case Op::Div: case Op::Idiv: case Op::Cwd: case Op::Bswap:
     case Op::Bsr: case Op::Bsf: case Op::Tzcnt: case Op::Lzcnt: case Op::Popcnt:
     case Op::Movs: case Op::Lods: case Op::Stos: case Op::Cmps: case Op::Scas: case Op::Cld: case Op::Std:

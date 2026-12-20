@@ -46,7 +46,9 @@ enum class Op : std::uint16_t {
     Cpuid, Rdtsc, Fence, Int3, Ud2,
     // More SIMD operations share the integer address decoder. Lowerers can
     // decline a variant without treating it as an integer move or no-op.
-    Simd, X87
+    Simd, X87,
+    Movbe, Adcx, Adox, Andn, Bextr, Blsi, Blsmsk, Blsr,
+    Bzhi, Mulx, Pdep, Pext, Rorx, Sarx, Shlx, Shrx
 };
 
 struct Decoded {
@@ -66,6 +68,8 @@ struct Decoded {
 
 // Binary operations use dst <- dst OP src. Three-operand IMUL uses
 // dst <- src * aux. One-operand MUL/IMUL and DIV/IDIV use src only.
+// BMI uses src for r/m and aux for VEX.vvvv or an immediate count.
+// MULX writes aux (low) then dst (high). BLS* writes VEX.vvvv as dst.
 // Branches and PUSH use dst. A direct branch has an absolute Imm target.
 // RET has an optional Imm in src. RIP-relative addresses are based on next.
 Decoded decode(const Memory& memory, std::uint64_t rip);

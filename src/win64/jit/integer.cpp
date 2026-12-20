@@ -27,6 +27,104 @@ void IntegerCode::write_pair(U bits) {
     }
 }
 
+void IntegerCode::bit_manipulation(const Decoded& d) {
+    const auto bits = d.dst.width;
+    const bool wide = bits == 64;
+    switch (d.op) {
+    case Op::Adcx: case Op::Adox: {
+        // Both guest chains use unsigned carry. They select different
+        // RFLAGS bits on input and output and never affect each other.
+        const auto bit = d.op == Op::Adcx ? 0 : 11;
+        load(aux,cpu,flags_at);
+        extract(9,aux,1,bit);
+        emit(0xf100053f); // CMP x9,#1
+        rr(0x3a000000,result,lhs,rhs,wide); // ADCS
+        emit(0x9a9f37e9); // CSET x9,HS
+        insert(aux,9,1,bit);
+        store(aux,cpu,flags_at);
+        return;
+    }
+    case Op::Mulx:
+        load(lhs,cpu,reg(Rdx));
+        if (!wide) mov(lhs,lhs,false);
+        emit(0x9b167eb7); // MUL x23,x21,x22
+        if (wide) emit(0x9bd67eb8); // UMULH x24,x21,x22
+        else extract(aux,result,32,32);
+        write_part(d.aux.reg,bits,result);
+        mov(result,aux);
+        return;
+    case Op::Rorx: rr(0x1ac02c00,result,rhs,lhs,wide); return;
+    case Op::Shlx: rr(0x1ac02000,result,rhs,lhs,wide); return;
+    case Op::Shrx: rr(0x1ac02400,result,rhs,lhs,wide); return;
+    case Op::Sarx: rr(0x1ac02800,result,rhs,lhs,wide); return;
+    case Op::Pdep: case Op::Pext: {
+        // Iterate over set bits only. x9 is the dense bit and x10 the
+        // corresponding sparse bit. The mask is exhausted after <=64 trips.
+        const bool deposit = d.op == Op::Pdep;
+        mov(result,zr);
+        imm(9,1);
+        const auto empty = mark();
+        emit(0xb4000000 | rhs); // CBZ
+        const auto loop = mark();
+        rr(0x4b000000,10,zr,rhs);
+        rr(0x0a000000,10,10,rhs);
+        emit(deposit ? 0xea0902bf : 0xea0a02bf); // TST x21,x9 or x10
+        emit(deposit ? 0x9a9f114b : 0x9a9f112b); // CSEL x11,x10 or x9,xzr,NE
+        rr(0x2a000000,result,result,11);
+        rr(0x4a000000,rhs,rhs,10);
+        add(9,9,9);
+        const auto repeat = mark();
+        emit(0xb5000000 | rhs); // CBNZ
+        fix19(repeat,loop);
+        fix19(empty,mark());
+        return;
+    }
+    case Op::Andn:
+        rr(0x0a200000,result,rhs,lhs,wide); // BIC
+        mov(9,zr);
+        break;
+    case Op::Blsi: case Op::Blsmsk: case Op::Blsr:
+        if (d.op == Op::Blsi) rr(0x4b000000,result,zr,rhs,wide);
+        else offset(result,rhs,-1);
+        rr(d.op == Op::Blsmsk ? 0x4a000000 : 0x0a000000,result,result,rhs,wide);
+        emit(0xf10002df); // CMP x22,#0
+        emit(d.op == Op::Blsi ? 0x9a9f07e9 : 0x9a9f17e9); // CSET x9,NE or EQ
+        break;
+    case Op::Bextr: case Op::Bzhi:
+        imm(11,bits);
+        extract(13,lhs,8,d.op == Op::Bextr ? 8 : 0);
+        if (d.op == Op::Bextr) {
+            extract(12,lhs,8);
+            rr(0x1ac02400,14,rhs,12,wide);
+            emit(0xeb0b019f); // CMP x12,x11
+            emit(0x9a9f31ce); // CSEL x14,x14,xzr,LO (start < width)
+        } else mov(14,rhs);
+        // ARM variable shifts wrap. An index >= width instead keeps all
+        // source bits and sets CF for BZHI. BEXTR always clears CF.
+        imm(9,1);
+        rr(0x1ac02000,10,9,13,wide);
+        offset(10,10,-1);
+        rr(0x0a000000,result,14,10,wide);
+        emit(0xeb0b01bf); // CMP x13,x11
+        emit(0x9a9721d7); // CSEL x23,x14,x23,HS
+        if (d.op == Op::Bzhi) emit(0x9a9f37e9); // CSET x9,HS
+        else mov(9,zr);
+        break;
+    default: throw std::logic_error("A64 invalid bit manipulation operation");
+    }
+    load(aux,cpu,flags_at);
+    insert(aux,zr,1,11);
+    insert(aux,9,1,0);
+    emit(0xf10002ff); // CMP x23,#0
+    emit(0x9a9f17e9); // CSET x9,EQ
+    insert(aux,9,1,6);
+    if (d.op != Op::Bextr) {
+        extract(9,result,1,bits-1);
+        insert(aux,9,1,7);
+    }
+    store(aux,cpu,flags_at);
+}
+
 void IntegerCode::rotate(const Decoded& d) {
     const auto bits = d.dst.width;
     const bool left = d.op == Op::Rol;

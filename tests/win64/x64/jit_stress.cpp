@@ -63,6 +63,19 @@ void bias(std::mt19937_64& random, Bytes& bytes, unsigned n) {
     case 10: bytes[0] = 0x66; bytes[1] = 0x0f; bytes[2] = 0x38; break;
     case 11: bytes[0] = 0x66; bytes[1] = 0x0f; bytes[2] = 0x3a; break;
     case 12: bytes[0] = 0xd8 | (bytes[0] & 7); break;
+    case 13:
+        bytes[0] = 0xc4;
+        bytes[1] = (bytes[1] & 0xe0) | 2;
+        bytes[2] &= 0xfb;
+        bytes[3] = 0xf2 + bytes[3] % 6; // VEX BMI1/2, including unrestricted r/m and VEX.vvvv
+        break;
+    case 14:
+        bytes[0] = bytes[0] & 1 ? 0x66 : 0xf3;
+        bytes[1] = 0x40 | (bytes[1] & 15);
+        bytes[2] = 0x0f;
+        bytes[3] = 0x38;
+        bytes[4] = 0xf6; // independent carry chains
+        break;
     }
 }
 

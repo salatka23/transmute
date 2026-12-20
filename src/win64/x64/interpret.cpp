@@ -2,6 +2,7 @@
 #include "win64/x64/simd.hpp"
 #include "win64/x64/x87.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -251,6 +252,65 @@ void shift(Cpu& cpu, Memory& memory, const Decoded& d) {
     cpu.rflags = flags;
 }
 
+Word bit_manipulation(Cpu& cpu, Memory& memory, const Decoded& d) {
+    const unsigned bits = d.dst.width;
+    const auto src = get(cpu,memory,d,d.src);
+    if (d.op == Op::Adcx || d.op == Op::Adox) {
+        const auto flag = d.op == Op::Adcx ? cf : of;
+        const auto sum = Wide{get(cpu,memory,d,d.dst)} + src + bool(cpu.rflags & flag);
+        merge(cpu.rflags,flag,(sum >> bits) ? flag : 0);
+        return static_cast<Word>(sum);
+    }
+    if (d.op == Op::Mulx) {
+        // Read both sources before committing either result. If the two
+        // destinations alias, only the upper half is observable.
+        const auto product = Wide{src} * (cpu.gpr[Rdx] & mask(bits));
+        write_reg(cpu,d.aux.reg,static_cast<Word>(product),bits);
+        return static_cast<Word>(product >> bits);
+    }
+    const auto extra = d.aux.kind != Kind::None ? get(cpu,memory,d,d.aux) : 0;
+    const auto count = extra & (bits - 1);
+    Word value{}, carry{};
+    switch (d.op) {
+    case Op::Rorx: return bits == 64 ? std::rotr(src,count) : std::rotr(std::uint32_t(src),count);
+    case Op::Shlx: return src << count;
+    case Op::Shrx: return src >> count;
+    case Op::Sarx: return std::bit_cast<std::int64_t>(extend(src,bits)) >> count;
+    case Op::Pdep: case Op::Pext: {
+        // Walk bit positions in ascending order. Only selected positions
+        // advance the index in the densely packed operand.
+        unsigned packed{};
+        for (unsigned i = 0; i < bits; ++i) if ((src >> i) & 1) {
+            const auto from = d.op == Op::Pdep ? packed : i;
+            const auto to = d.op == Op::Pdep ? i : packed;
+            value |= ((extra >> from) & 1) << to;
+            ++packed;
+        }
+        return value;
+    }
+    case Op::Bextr: {
+        const unsigned start = extra & 255, length = (extra >> 8) & 255;
+        if (start < bits && length) value = (src >> start) & mask(std::min(length,bits));
+        merge(cpu.rflags,of | cf | zf,value ? 0 : zf);
+        return value;
+    }
+    case Op::Bzhi: {
+        const unsigned index = extra & 255;
+        carry = index >= bits;
+        value = carry ? src : src & ((Word{1} << index) - 1);
+        break;
+    }
+    case Op::Andn: value = ~extra & src; break;
+    case Op::Blsi: value = src & -src; carry = src != 0; break;
+    case Op::Blsmsk: value = (src ^ (src-1)) & mask(bits); carry = src == 0; break;
+    case Op::Blsr: value = src & (src-1); carry = src == 0; break;
+    default: throw std::logic_error("x64 invalid bit manipulation operation");
+    }
+    // Preserve architecturally undefined AF/PF for deterministic replay.
+    merge(cpu.rflags,of | cf | sf | zf,carry | (szp(value,bits) & (sf | zf)));
+    return value;
+}
+
 void scan(Cpu& cpu, Memory& memory, const Decoded& d) {
     const auto value = get(cpu, memory, d, d.src);
     const auto bits = d.src.width;
@@ -376,9 +436,15 @@ void interpret(Cpu& cpu, Memory& memory, const Decoded& d) {
     case Op::Bsf: case Op::Bsr: case Op::Tzcnt: case Op::Lzcnt: case Op::Popcnt:
         scan(cpu, memory, d);
         break;
-    case Op::Bswap: {
-        const auto value = read(d.dst);
-        write(d.dst.width == 64 ? __builtin_bswap64(value) : __builtin_bswap32(value));
+    case Op::Adcx: case Op::Adox: case Op::Andn: case Op::Bextr: case Op::Blsi:
+    case Op::Blsmsk: case Op::Blsr: case Op::Bzhi: case Op::Mulx: case Op::Pdep:
+    case Op::Pext: case Op::Rorx: case Op::Sarx: case Op::Shlx: case Op::Shrx:
+        write(bit_manipulation(cpu,memory,d));
+        break;
+    case Op::Movbe: case Op::Bswap: {
+        const auto value = read(d.op == Op::Movbe ? d.src : d.dst);
+        write(d.dst.width == 64 ? __builtin_bswap64(value) :
+              d.dst.width == 32 ? __builtin_bswap32(value) : __builtin_bswap16(value));
         break;
     }
     case Op::Jmp: next = read(d.dst); break;
