@@ -114,7 +114,7 @@ class Loop : public a64::Code {
         if (!window || indexed || &d == body.data() || d.aux.kind != Kind::None ||
             (d.op != Op::Mov && !full(d.op))) return false;
         const auto& m = d.src.mem;
-        if (m.addr32 || m.gs || m.rip_relative || m.base == no_reg || m.index == no_reg ||
+        if (m.addr32 || m.segmented() || m.rip_relative || m.base == no_reg || m.index == no_reg ||
             (d.src.width != 32 && d.src.width != 64) || d.src.width != d.dst.width ||
             m.scale != d.src.width / 8) return false;
         // A 32-bit AND zero-extends its result. A 64-bit AND is also safe
@@ -143,7 +143,7 @@ class Loop : public a64::Code {
             if (d.lock || d.dst.kind != Kind::Reg || !operand(d.dst)) return false;
             if (d.op == Op::Lea) {
                 const auto& m = d.src.mem;
-                if (!window || m.addr32 || m.gs || m.rip_relative || m.disp ||
+                if (!window || m.addr32 || m.segmented() || m.rip_relative || m.disp ||
                     !address_reg(m.base) || !address_reg(m.index)) return false;
             } else if (d.src.kind == Kind::Mem) {
                 if (!plan_read(d)) return false;

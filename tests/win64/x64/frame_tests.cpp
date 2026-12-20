@@ -1,8 +1,10 @@
 #include "win64/engine.hpp"
+#include "win64/x64/x64.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -201,6 +203,204 @@ struct Tests {
         }
     }
 
+    // Intel SDM Vol. 2, MOV 8C /r and PUSH FS/GS. Encoded segment
+    // order is ES,CS,SS,DS,FS,GS, unlike the AMD64 CONTEXT layout.
+    void selectors() {
+        constexpr Va expected[]{0x2b,0x33,0x2b,0x2b,0x53,0x2b};
+        for (unsigned s = 0; s < 6; ++s) {
+            for (unsigned dst = 0; dst < 16; ++dst) for (unsigned width : {16,32,64}) {
+                Bytes bytes;
+                if (width == 16) bytes.push_back(0x66);
+                if (width == 64 || dst >= 8) bytes.push_back(0x40 | (width == 64 ? 8 : 0) | (dst >= 8));
+                bytes.insert(bytes.end(),{0x8c,Byte(0xc0 | (s << 3) | (dst & 7))});
+                install(bytes);
+                Cpu c;
+                c.rip = code;
+                c.rflags = 0xcd7;
+                c.gpr[dst] = initial;
+                step(c);
+                const Va answer = (width == 16 ? initial & ~Va{0xffff} : 0) | expected[s];
+                check(c.rip == code+bytes.size() && c.gpr[dst] == answer && c.rflags == 0xcd7,
+                      "MOV selector destination width or selector index");
+            }
+            // Even REX.W stores exactly two bytes to a memory operand.
+            constexpr Va edge = region+0x30000;
+            for (Byte rex : {0x40,0x48}) {
+                install({rex,0x8c,Byte(0x01 | (s << 3))});
+                memory.write<Va>(edge-8,initial);
+                Cpu c;
+                c.rip = code;
+                c.gpr[Rcx] = edge-2;
+                step(c);
+                check(memory.read<Va>(edge-8) == ((initial & 0x0000ffffffffffff) | (expected[s] << 48)),
+                      "MOV selector store exceeded m16");
+            }
+        }
+        for (unsigned seg : {4,5}) for (const auto& prefix : {Bytes{},Bytes{0x66},Bytes{0x67},
+                                                              Bytes{0x66,0x48},Bytes{0x48,0x66}}) {
+            auto bytes = prefix;
+            bytes.insert(bytes.end(),{0x0f,Byte(seg == 4 ? 0xa0 : 0xa8)});
+            install(bytes);
+            const bool narrow = !prefix.empty() && prefix.back() == 0x66;
+            memory.write<Va>(stack-8,initial);
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rsp] = stack;
+            c.rflags = 0x8d7;
+            step(c);
+            const auto answer = narrow ? (initial & 0x0000ffffffffffff) | (expected[seg] << 48) : expected[seg];
+            check(c.rip == code+bytes.size() && c.gpr[Rsp] == stack-(narrow ? 2 : 8) &&
+                  c.rflags == 0x8d7 && memory.read<Va>(stack-8) == answer,
+                  "PUSH selector failed to use a zero-extended value or full RSP");
+        }
+    }
+
+    void segments() {
+        static_assert(offsetof(Cpu,gs_base) == 144 && offsetof(Cpu,fs_base) == 152 &&
+                      offsetof(Cpu,xmm) == 160 && offsetof(Cpu,x87) == 688 && sizeof(Cpu) == 848);
+        Cpu c;
+        check(!c.gs_base && !c.fs_base,"guest inherited a host TLS pointer");
+        constexpr Va fs = region+0x1000, gs = region+0x2000;
+        c.fs_base = fs;
+        c.gs_base = gs;
+        c.rflags = 0x8d7;
+        c.gpr[Rcx] = UINT64_MAX-7;
+        c.gpr[Rax] = 0x100000002;
+        memory.write(fs+8,initial);
+        memory.write(gs+8,~initial);
+        const auto run = [&](const Bytes& bytes) {
+            install(bytes);
+            c.rip = code;
+            step(c);
+            check(c.rip == code+bytes.size() && c.fs_base == fs && c.gs_base == gs,
+                  "segment prefix consumed wrong length or changed a base");
+        };
+        // Offset wraps to 8, then and only then is the 64-bit base added.
+        for (Byte prefix : {0x64,0x65}) {
+            run({0x67,prefix,0x48,0x8b,0x14,0xc1}); // mov rdx,seg:[ecx+eax*8]
+            check(c.gpr[Rdx] == (prefix == 0x64 ? initial : ~initial) && c.rflags == 0x8d7,
+                  "wrong segment base for SIB or address-size override");
+            run({prefix,0x67,0x48,0x8d,0x14,0xc1});
+            check(c.gpr[Rdx] == 8,"LEA included a segment base");
+        }
+        run({0x64,0x48,0xa1,8,0,0,0,0,0,0,0});
+        check(c.gpr[Rax] == initial,"FS moffs64");
+        // REX before a legacy prefix is not effective.
+        c.gpr[Rdx] = initial;
+        c.gpr[R10] = initial;
+        run({0x41,0x64,0x8c,0xe2});
+        check(c.gpr[Rdx] == 0x53 && c.gpr[R10] == initial,"legacy prefix failed to invalidate REX.B");
+        run({0x64,0x41,0x8c,0xea});
+        check(c.gpr[R10] == 0x2b,"adjacent REX.B did not extend the GPR");
+        run({0x44,0x8c,0xca});
+        check(c.gpr[Rdx] == 0x33,"REX.R incorrectly extended the segment index");
+        run({0x64,0x8c,0x0c,0x25,0x10,0,0,0}); // mov fs:[16],cs
+        check(memory.read<std::uint16_t>(fs+16) == 0x33,"FS absolute selector store");
+
+        // Segment overrides are honored on ordinary x87 and vector
+        // memory forms, including page-aligned and unaligned inputs.
+        memory.write(fs+24,3.0);
+        run({0x64,0xdd,0x04,0x25,24,0,0,0});
+        check(c.x87.regs[7] == Binary80{0xc000000000000000,0x4000} && c.x87.dp == fs+24,
+              "FS x87 source");
+        run({0x64,0xf3,0x0f,0x6f,0x04,0x25,9,0,0,0});
+        const auto unaligned = memory.read<std::array<Byte,16>>(fs+9);
+        check(!std::memcmp(c.xmm[0],unaligned.data(),16),"FS MOVDQU source");
+
+        // A signed bit index adjusts the offset before segmentation.
+        c.gpr[Rax] = UINT64_MAX-3;
+        c.gpr[Rcx] = 32;
+        memory.write<unsigned>(fs,0);
+        run({0x64,0x67,0xf0,0x0f,0xab,0x08});
+        check(memory.read<unsigned>(fs) == 1 && !(c.rflags & 1),"LOCK BTS FS wrapped the linear address");
+        c.gpr[Rax] = 4;
+        c.gpr[Rcx] = UINT64_MAX-31;
+        run({0x64,0x67,0x0f,0xa3,0x08});
+        check((c.rflags & 1) && memory.read<unsigned>(fs) == 1,"BT FS lost signed bit index");
+
+        // MOVS overrides its source only. The destination remains ES.
+        c.gpr[Rsi] = 0x100000008;
+        c.gpr[Rdi] = 0x100000000+table;
+        c.gpr[Rcx] = 8;
+        memory.write<Va>(table,0);
+        install({0x64,0x67,0xf3,0xa4});
+        c.rip = code;
+        for (int i = 0; i < 8; ++i) step(c);
+        check(c.rip == code+4 && !c.gpr[Rcx] && c.gpr[Rsi] == 16 && c.gpr[Rdi] == table+8 &&
+              memory.read<Va>(table) == initial,"FS REP MOVSB source or destination segment");
+
+        // A VSIB gather uses the same ordering for *each* lane offset.
+        c.gpr[Rcx] = UINT64_MAX-7;
+        for (unsigned i = 0; i < 8; ++i) {
+            auto* index = i < 4 ? c.xmm[4] : c.ymm_hi[4];
+            auto* mask = i < 4 ? c.xmm[1] : c.ymm_hi[1];
+            index[4*(i & 3)] = 16+i;
+            mask[4*(i & 3)+3] = 0x80;
+        }
+        run({0x64,0x67,0xc4,0xe2,0x75,0x90,0x04,0x21});
+        for (unsigned i = 0; i < 8; ++i) {
+            unsigned word;
+            std::memcpy(&word,(i < 4 ? c.xmm[0] : c.ymm_hi[0]) + 4*(i & 3),4);
+            check(word == memory.read<unsigned>(fs+8+i),"FS gather applied the wrong base");
+        }
+
+        // A guarded host read window may cover the flat GPR value, but
+        // it must never be selected for an FS/GS-relative load.
+        install({0x83,0xe1,3,0x64,0x03,0x04,0x8b,0xff,0xca,0x75,0xf5});
+        c.rip = code;
+        c.fs_base = fs-table;
+        c.gpr[Rax] = 0;
+        c.gpr[Rbx] = table;
+        c.gpr[Rcx] = 15;
+        c.gpr[Rdx] = 10;
+        memory.write<unsigned>(table+12,1);
+        memory.write<unsigned>(fs+12,7);
+        const auto indexed = engine.counters().indexed_blocks;
+        for (unsigned i = 0; i < 40 && c.rip != code+11; ++i) engine.step(c,40);
+        check(c.rip == code+11 && c.gpr[Rax] == 70 && !c.gpr[Rdx] &&
+              engine.counters().indexed_blocks == indexed,"indexed loop bypassed FS");
+    }
+
+    void segment_faults() {
+        constexpr Va edge = region+0x30000;
+        const auto first = initial & 0x7fffffff;
+        for (const auto& instruction : {Bytes{0x8c,0x30},Bytes{0x8c,0xf9},Bytes{0x8e,0x08},
+                                        Bytes{0xf0,0x8c,0x20},Bytes{0xf0,0x0f,0xa8},
+                                        Bytes{0x64,0x48,0x8b,0x00},Bytes{0x48,0x8c,0x28},
+                                        Bytes{0x0f,0xa0},Bytes{0x66,0x0f,0xa8}}) {
+            const bool read = instruction[0] == 0x64;
+            const bool store = instruction[0] == 0x48;
+            const bool push = instruction[0] == 0x0f || instruction[0] == 0x66;
+            Bytes bytes{0x83,0xc3,1};
+            bytes.insert(bytes.end(),instruction.begin(),instruction.end());
+            bytes.insert(bytes.end(),{0x31,0xc0});
+            install(bytes);
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rbx] = 0x7fffffff;
+            c.gpr[Rax] = read ? first : edge-1;
+            c.fs_base = edge-first-1;
+            c.gs_base = table;
+            const auto prior_rsp = edge+(instruction[0] == 0x66 ? 1 : 7);
+            c.gpr[Rsp] = prior_rsp;
+            memory.write(edge-8,initial);
+            const auto generation = memory.generation(edge-8);
+            bool fault = false;
+            try {
+                if (mode == Mode::Interpreter) step(c);
+                engine.step(c,3);
+            } catch (const MemoryFault& e) {
+                fault = (read || store || push) && e.address == edge && e.access == (read ? Read : Write);
+            } catch (const CpuFault& e) {
+                fault = !read && !store && !push && e.code == 0xc000001d && e.address == code+3;
+            }
+            check(fault && c.rip == code+3 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                  c.gpr[Rsp] == prior_rsp && c.fs_base == edge-first-1 && c.gs_base == table &&
+                  memory.read<Va>(edge-8) == initial && generation == memory.generation(edge-8),
+                  "segment #UD or fault exposed partial selector, RIP, stack or flags");
+        }
+    }
+
     void xlat() {
         std::array<Byte,256> entries;
         for (unsigned i = 0; i < entries.size(); ++i) entries[i] = Byte(i*31+73);
@@ -238,6 +438,9 @@ struct Tests {
 void run(Mode mode) {
     const auto start = std::chrono::steady_clock::now();
     Tests t(mode);
+    t.selectors();
+    t.segments();
+    t.segment_faults();
     t.prefix_width();
     t.nested();
     t.xlat();

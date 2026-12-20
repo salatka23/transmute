@@ -93,7 +93,9 @@ void write_context(Memory& memory, Va address, const Cpu& cpu) {
     Record<context_size> record;
     record.put(0x30, Word{0x10000f}); // AMD64 control, integer, segments, floating point
     record.put(0x34, cpu.mxcsr);
-    record.put(0x38, std::array<std::uint16_t, 6>{0x33, 0x2b, 0x2b, 0x53, 0x2b, 0x2b});
+    using enum SegmentRegister;
+    record.put(0x38, std::array{guest_selector(Cs), guest_selector(Ds), guest_selector(Es),
+                                guest_selector(Fs), guest_selector(Gs), guest_selector(Ss)});
     record.put(0x44, static_cast<Word>(cpu.rflags));
     record.put(0x78, cpu.gpr);
     record.put(0xf8, cpu.rip);

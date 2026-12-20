@@ -122,7 +122,8 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"events\":" << process.events << ",\"pending_events\":" << runtime.pending_events()
               << ",\"messages\":" << gui.messages << ",\"appkit_events\":" << gui.appkit_events
               << ",\"cpu\":{\"rip\":" << cpu.rip << ",\"rflags\":" << cpu.rflags
-              << ",\"gs_base\":" << cpu.gs_base << ",\"tsc_aux\":" << cpu.tsc_aux << ",\"gpr\":[";
+              << ",\"gs_base\":" << cpu.gs_base << ",\"fs_base\":" << cpu.fs_base
+              << ",\"tsc_aux\":" << cpu.tsc_aux << ",\"gpr\":[";
     for (unsigned i = 0; i < 16; ++i) std::cerr << (i ? "," : "") << cpu.gpr[i];
     std::cerr << "],\"mxcsr\":" << cpu.mxcsr << ",\"xmm\":\"";
     constexpr char hex[] = "0123456789abcdef";

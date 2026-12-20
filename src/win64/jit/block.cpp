@@ -111,8 +111,8 @@ class Emitter : public IntegerCode {
             add(dest, dest, vsib_index, std::countr_zero(a.scale));
         }
         if (a.addr32) mov(dest, dest, false);
-        if (a.gs && d.op != Op::Lea) {
-            load(10, cpu, offsetof(Cpu, gs_base));
+        if (a.segmented() && d.op != Op::Lea) {
+            load(10,cpu,a.segment == SegmentRegister::Fs ? offsetof(Cpu,fs_base) : offsetof(Cpu,gs_base));
             add(dest, dest, 10);
         }
     }
@@ -345,7 +345,7 @@ class Emitter : public IntegerCode {
         get(d,d.src,rhs);
         if (memory) {
             auto m = d.dst;
-            m.mem.gs = false;
+            m.mem.segment = SegmentRegister::Ds;
             address(d,m,aux);
             if (d.src.kind == Kind::Reg) {
                 // A register can index a signed bit string, while an imm8
@@ -353,8 +353,9 @@ class Emitter : public IntegerCode {
                 extract(9,rhs,bits-shift,shift,true);
                 add(aux,aux,9,shift-3,!m.mem.addr32);
             }
-            if (d.dst.mem.gs) {
-                load(9,cpu,offsetof(Cpu,gs_base));
+            if (d.dst.mem.segmented()) {
+                const bool fs = d.dst.mem.segment == SegmentRegister::Fs;
+                load(9,cpu,fs ? offsetof(Cpu,fs_base) : offsetof(Cpu,gs_base));
                 add(aux,aux,9);
             }
         }

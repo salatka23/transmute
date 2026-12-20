@@ -37,7 +37,8 @@ Outcome execute(Engine& engine, Cpu& cpu) {
 }
 
 bool equal_state(const Cpu& x, const Cpu& y) {
-    return x.rip == y.rip && x.rflags == y.rflags && x.gs_base == y.gs_base && x.mxcsr == y.mxcsr &&
+    return x.rip == y.rip && x.rflags == y.rflags && x.gs_base == y.gs_base && x.fs_base == y.fs_base &&
+           x.mxcsr == y.mxcsr &&
            x.tsc_aux == y.tsc_aux && !std::memcmp(x.gpr,y.gpr,sizeof(x.gpr)) && !std::memcmp(x.xmm,y.xmm,sizeof(x.xmm)) &&
            !std::memcmp(x.ymm_hi,y.ymm_hi,sizeof(x.ymm_hi)) && x.x87 == y.x87;
 }
@@ -81,6 +82,8 @@ void bias(std::mt19937_64& random, Bytes& bytes, unsigned n) {
             bytes[0] = 0x0f;
             bytes[1] = 0x38;
             bytes[2] %= 12; // supplemental packed MMX arithmetic
+        } else if (bytes[0] & 2) {
+            bytes[0] = bytes[0] & 4 ? 0x64 : 0x65; // synthetic FS or GS
         }
         break;
     }
@@ -108,6 +111,7 @@ int main(int argc, char** argv) {
         initial.rflags |= random() & 0xcd5;
         initial.mxcsr = (random() & 0xffff) | (n & 1 ? 0x1f80 : 0);
         initial.gs_base = data;
+        initial.fs_base = page_size;
         initial.tsc_aux = 0xad000000u | n;
         for (auto& v : initial.xmm) for (auto& b : v) b = random();
         for (auto& v : initial.ymm_hi) for (auto& b : v) b = random();

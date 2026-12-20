@@ -106,7 +106,7 @@ void modify(Cpu& cpu, Memory& memory, const Decoded& d) {
         if (dst.kind == Kind::Mem && d.src.kind == Kind::Reg) {
             // Signed bit indices can select words preceding the base address.
             const auto displacement = std::bit_cast<std::int64_t>(extend(b, bits) & ~Word(bits - 1));
-            const Word segment = dst.mem.gs ? cpu.gs_base : 0;
+            const Word segment = dst.mem.segment_base(cpu);
             address += displacement / 8;
             if (dst.mem.addr32) address = segment + static_cast<std::uint32_t>(address - segment);
         }
@@ -432,7 +432,7 @@ std::uint64_t effective_address(const Cpu& cpu, const Decoded& d, const Operand&
         result += (d.op == Op::Xlat ? index & 255 : index) * a.scale;
     }
     if (a.addr32) result = static_cast<std::uint32_t>(result);
-    if (a.gs && d.op != Op::Lea) result += cpu.gs_base;
+    if (d.op != Op::Lea) result += a.segment_base(cpu);
     return result;
 }
 

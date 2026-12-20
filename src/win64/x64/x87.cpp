@@ -508,11 +508,11 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
             // pointers until the checked transfer succeeds in its entirety.
             X87State next = f;
             next.ip = cpu.rip;
-            next.ip_selector = 0x33; // guest user code, matching the AMD64 exception context
+            next.ip_selector = guest_selector(SegmentRegister::Cs);
             next.opcode = controls & 0x7ff;
             if (controls >> 12) {
                 next.dp = at;
-                next.dp_selector = 0x2b; // guest user data
+                next.dp_selector = guest_selector(SegmentRegister::Ds);
             }
             if constexpr (op != Action::Noop) {
                 next.status &= ~c1;

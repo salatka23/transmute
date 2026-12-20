@@ -1065,7 +1065,7 @@ void gather(Cpu& cpu, const Memory& memory, const Decoded& d) {
         const Word delta = d.aux.width == 64 ? index.get<Word>(i) : Word(index.get<std::int32_t>(i));
         Word address = base + delta*a.scale;
         if (a.addr32) address = std::uint32_t(address);
-        if (a.gs) address += cpu.gs_base;
+        address += a.segment_base(cpu);
         Word value{};
         memory.read(address,&value,width);
         std::memcpy(lane(d.dst.reg,i*width),&value,width);

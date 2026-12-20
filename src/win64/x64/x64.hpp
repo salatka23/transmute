@@ -22,8 +22,14 @@ inline constexpr std::uint8_t no_reg = 0xff;
 
 struct Address {
     std::uint8_t base{no_reg}, index{no_reg}, scale{1};
-    bool gs{}, rip_relative{}, addr32{};
+    SegmentRegister segment{SegmentRegister::Ds};
+    bool rip_relative{}, addr32{};
     std::int64_t disp{};
+
+    bool segmented() const { return segment == SegmentRegister::Fs || segment == SegmentRegister::Gs; }
+    std::uint64_t segment_base(const Cpu& cpu) const {
+        return segment == SegmentRegister::Fs ? cpu.fs_base : segment == SegmentRegister::Gs ? cpu.gs_base : 0;
+    }
 };
 
 struct Operand {

@@ -21,6 +21,22 @@ static u64 quad(const u8* at) {
 static void put_quad(u8* at, u64 value) { __builtin_memcpy(at,&value,8); }
 static void put_word(u8* at, u16 value) { __builtin_memcpy(at,&value,2); }
 
+// CONTEXT.SegCs..SegSs must agree with the live guest selector reads.
+// A 64-bit FS-relative read with the linear TEB pointer as its offset
+// also checks that the default FS base is zero and independent of GS.
+static int selectors(const u8* c) {
+    u16 current[6];
+    u64 fs, gs, teb, self;
+    __asm__ volatile(
+        "movw %%cs,%0; movw %%ds,%1; movw %%es,%2; movw %%fs,%3; movw %%gs,%4; movw %%ss,%5;"
+        "pushq %%fs; popq %6; pushq %%gs; popq %7; movq %%gs:0x30,%8"
+        : "=m"(current[0]), "=m"(current[1]), "=m"(current[2]), "=m"(current[3]),
+          "=m"(current[4]), "=m"(current[5]), "=r"(fs), "=r"(gs), "=r"(teb) : : "memory");
+    __asm__ volatile("movq %%fs:0x30(%1),%0" : "=r"(self) : "r"(teb) : "memory");
+    for (unsigned i = 0; i < 6; ++i) if (word(c+0x38+2*i) != current[i]) return 0;
+    return fs == current[3] && gs == current[4] && teb && self == teb;
+}
+
 static int captured(const u8* c) {
     return (c[0x30] & 8) && word(c+0x100) == 0x037f && (word(c+0x102) & 0x3800) == 0x3000 &&
            c[0x104] == 0xc0 && quad(c+0x120) == 0 && word(c+0x128) == 0 &&
@@ -56,6 +72,7 @@ unsigned entry(void) {
                      : "m"(initial) : "ymm3","st","st(1)","memory");
     if (!RemoveVectoredExceptionHandler(token)) return 2;
     if (!captured(capture)) return 3;
+    if (!selectors(capture)) return 7;
     if (hits != 1 || mode != 0x0f7f || first != 2 || second != 1 || (status & 0x3800)) return 4;
     if (result[0] != 19 || result[1] != 11 || result[2] != 13 || result[3] != 17) return 5;
     return PRINT("x87 context and YMM preservation OK\n") ? 0 : 6;

@@ -178,7 +178,12 @@ void serialization() {
     s.cpu.xmm[6][15] = 0x44;
     s.cpu.mxcsr = 0x5f80;
     s.cpu.rflags = 0x246;
+    s.cpu.fs_base = 0x123450000;
+    s.cpu.gs_base = 0x234560000;
     write_context(m, scratch, s.cpu);
+    check(m.read<std::array<std::uint16_t,6>>(scratch+0x38) ==
+          std::array<std::uint16_t,6>{0x33,0x2b,0x2b,0x53,0x2b,0x2b},
+          "CONTEXT selectors must remain independent of FS/GS bases");
     check(m.read<Word>(scratch + 0x30) == 0x10000f && m.read<Word>(scratch + 0x34) == 0x5f80 &&
           m.read<Word>(scratch + 0x44) == 0x246 && m.read<Word>(scratch + 0x118) == 0x5f80,
           "CONTEXT flags and MXCSR");
@@ -190,11 +195,12 @@ void serialization() {
     m.write(scratch + 0x290, Byte{0x57});
     Cpu restored;
     restored.gs_base = 0x11220000;
+    restored.fs_base = 0x33440000;
     restored.tsc_aux = 7;
     restored.ymm_hi[4][3] = 0xac;
     read_context(m, scratch, restored);
     check(restored.gpr[Rax] == 12 && restored.rip == caller && restored.gpr[Rsp] == sp &&
-          restored.xmm[15][0] == 0x57 && restored.gs_base == 0x11220000 &&
+          restored.xmm[15][0] == 0x57 && restored.gs_base == 0x11220000 && restored.fs_base == 0x33440000 &&
           restored.tsc_aux == 7 && restored.ymm_hi[4][3] == 0xac,
           "guest CONTEXT edits or non-CONTEXT state");
     m.write(scratch + 0x30, Word{0x100001}); // control only

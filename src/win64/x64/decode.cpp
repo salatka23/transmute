@@ -45,9 +45,9 @@ public:
             switch (b) {
             case 0x66: short_ = true; break;
             case 0x67: d_.addr32 = true; break;
-            case 0x65: gs_ = true; break;
-            case 0x64: fail("unsupported FS prefix");
-            case 0x2e: case 0x36: case 0x3e: case 0x26: break;
+            case 0x64: segment_ = SegmentRegister::Fs; break;
+            case 0x65: segment_ = SegmentRegister::Gs; break;
+            case 0x2e: case 0x36: case 0x3e: case 0x26: segment_ = SegmentRegister::Ds; break;
             case 0xf0: d_.lock = true; break;
             case 0xf2: case 0xf3: d_.rep = b; break;
             default:
@@ -67,7 +67,8 @@ private:
     struct ModRM { Byte group; Operand reg, rm; };
     const Memory& memory_;
     Decoded d_{};
-    bool short_{}, gs_{};
+    bool short_{};
+    SegmentRegister segment_{SegmentRegister::Ds};
     Byte rex_{};
     Byte bytes_[15]{};
 
@@ -123,7 +124,7 @@ private:
         Operand o;
         o.kind = Kind::Mem;
         o.width = width;
-        o.mem.gs = gs_;
+        o.mem.segment = segment_;
         o.mem.addr32 = d_.addr32;
         return o;
     }
@@ -217,6 +218,16 @@ private:
         case 0x84: case 0x85: return binary(Op::Test, bw);
         case 0x86: case 0x87: return binary(Op::Xchg, bw);
         case 0x88: case 0x89: case 0x8a: case 0x8b: return binary(Op::Mov, bw, b & 2);
+        case 0x8c: case 0x8e: {
+            // REX.B can select a high GPR. The three-bit segment index
+            // is not extended. Even with REX.W the memory operand is m16.
+            auto m = modrm(16);
+            if (m.group >= 6 || (b == 0x8e && m.group == 1)) return set(Op::Ud2);
+            if (b == 0x8e) fail("unsupported segment register write");
+            if (m.rm.kind == Kind::Reg) m.rm.width = w;
+            const auto selector = guest_selector(static_cast<SegmentRegister>(m.group));
+            return set(Op::Mov,m.rm,literal(selector,m.rm.width));
+        }
         case 0x8d: {
             const auto m = modrm(w);
             if (m.rm.kind != Kind::Mem) return set(Op::Ud2);
@@ -247,7 +258,7 @@ private:
             auto src = mem(bw), dst = mem(bw);
             src.mem.base = Rsi;
             dst.mem.base = Rdi;
-            dst.mem.gs = false;
+            dst.mem.segment = SegmentRegister::Es;
             return set(ops[(b - 0xa4) >> 1], dst, src);
         }
         case 0xc0: case 0xc1: case 0xd0: case 0xd1: case 0xd2: case 0xd3: {
@@ -922,6 +933,10 @@ private:
             if (b == 0x38 && opcode == 0xf6 && (d_.rep == 0xf3 || (!d_.rep && short_)))
                 return binary(d_.rep ? Op::Adox : Op::Adcx,(rex_ & 8) ? 64 : 32,true);
             return simd(opcode);
+        }
+        case 0xa0: case 0xa8: {
+            const auto reg = b == 0xa0 ? SegmentRegister::Fs : SegmentRegister::Gs;
+            return set(Op::Push,literal(guest_selector(reg),stack_width()));
         }
         case 0xa2: return set(Op::Cpuid);
         case 0xa3: case 0xab: case 0xb3: case 0xbb: return binary(bitops[(b >> 3) & 3], w);
