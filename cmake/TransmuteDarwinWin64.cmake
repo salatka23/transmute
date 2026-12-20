@@ -89,6 +89,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/host/darwin/cache.cpp src/win64/host/darwin/digest.cpp src/win64/host/darwin/decimal.cpp
     src/win64/runtime/shell.cpp src/win64/runtime/environment.cpp
     src/win64/runtime/clipboard.cpp src/win64/runtime/com.cpp src/win64/runtime/com_activation.cpp
+    src/win64/runtime/com_builtin.cpp src/win64/runtime/com_wic.cpp src/win64/host/darwin/wic.mm
     src/win64/runtime/com_native.cpp src/win64/runtime/com_stream.cpp src/win64/runtime/com_persist.cpp
     src/win64/runtime/process.cpp src/win64/runtime/toolhelp.cpp src/win64/runtime/psapi.cpp
     src/win64/host/darwin/process.cpp src/win64/runtime/named_pipes.cpp
@@ -104,7 +105,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/thread_pool.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)
-target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 add_executable(transmute-win64 src/win64/main.cpp)
 target_link_libraries(transmute-win64 PRIVATE win64_runtime)
 
@@ -123,6 +124,7 @@ if(BUILD_TESTING)
     win64_test(metal_probe graphics/metal_probe.cpp win64_graphics)
     win64_test(gl_probe graphics/gl_probe.cpp win64_graphics)
     win64_test(service_tests runtime/service_tests.cpp win64_runtime)
+    win64_test(wic_host com/wic_host.cpp win64_runtime)
     win64_test(presentation_tests gui/presentation_tests.cpp win64_runtime)
     set(presentation_home "${CMAKE_CURRENT_BINARY_DIR}/presentation-home")
     file(MAKE_DIRECTORY "${presentation_home}")

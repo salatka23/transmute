@@ -134,21 +134,28 @@ Va Com::activate(std::string_view name, Call& c, const Modules& modules, Va thre
     }};
 
     std::u16string library;
+    Va builtin{};
     if (!local) {
-        if (!(context & 1) || !modules || !registry_) return fail(no_class);
+        if (!(context & 1)) return fail(no_class);
         const auto subkey=class_key(clsid)+u"\\InprocServer32";
-        auto path=registry_->class_string(subkey,u"",true);
-        if (!path || path->empty()) return fail(no_class);
-        if (path->size()>1 && path->front()==u'"' && path->back()==u'"') *path=path->substr(1,path->size()-2);
-        if (!simple_path(*path)) return fail(missing_dll);
-        // https://learn.microsoft.com/windows/win32/com/inprocserver32
-        const auto model=fold_case(registry_->class_string(subkey,u"ThreadingModel",true).value_or(u""));
-        // Do not hand a raw apartment-affine interface to the wrong thread.
-        // Proxy/stub marshaling and host apartments are separate COM facilities.
-        if (model!=u"both" && !(model==u"free" && *apartment==1) &&
-            !(model==u"apartment" && *apartment!=1) && !(model.empty() && *apartment==3))
-            return fail(wrong_thread);
-        library=std::move(*path);
+        auto path=registry_ ? registry_->class_string(subkey,u"",true) : std::nullopt;
+        // Explicit guest registrations take precedence over a native class.
+        if (!path) {
+            builtin=builtin_entry(clsid);
+            if (!builtin) return fail(no_class);
+        } else {
+            if (!modules || path->empty()) return fail(no_class);
+            if (path->size()>1 && path->front()==u'"' && path->back()==u'"') *path=path->substr(1,path->size()-2);
+            if (!simple_path(*path)) return fail(missing_dll);
+            // https://learn.microsoft.com/windows/win32/com/inprocserver32
+            const auto model=fold_case(registry_->class_string(subkey,u"ThreadingModel",true).value_or(u""));
+            // Do not hand a raw apartment-affine interface to the wrong thread.
+            // Proxy/stub marshaling and host apartments are separate COM facilities.
+            if (model!=u"both" && !(model==u"free" && *apartment==1) &&
+                !(model==u"apartment" && *apartment!=1) && !(model.empty() && *apartment==3))
+                return fail(wrong_thread);
+            library=std::move(*path);
+        }
     }
 
     constexpr char get_class[]="DllGetClassObject", can_unload[]="DllCanUnloadNow";
@@ -157,17 +164,17 @@ Va Com::activate(std::string_view name, Call& c, const Modules& modules, Va thre
     if (!base) return fail(no_memory);
     const Va iid=base+16, cell=base+32;
     memory.write(base,clsid);
-    Va module{}, entry{};
+    Va module{}, entry=builtin;
     if (local) {
         entry=method(c,local->object,0); // IUnknown::QueryInterface
-    } else {
+    } else if (!builtin) {
         memory.write(base+48,get_class,sizeof(get_class));
         memory.write(base+80,can_unload,sizeof(can_unload));
         memory.write(base+128,library.c_str(),(library.size()+1)*2);
         module=modules("LoadLibraryW",std::array{base+128});
         if (!module) return fail(missing_dll);
     }
-    bool keep=local!=nullptr, entered=false;
+    bool keep=!module, entered=false;
     auto drop_reference=[&] {
         if (!std::exchange(keep,true)) modules("FreeLibrary",std::array{module});
     };
