@@ -294,6 +294,45 @@ void Memory::write_masked(Va address, const void* src, unsigned lane_bytes, unsi
     }
 }
 
+void Memory::write_segments(Va base, std::span<const std::uint8_t> src, std::span<const Slice> ranges) {
+    std::lock_guard lock(impl_->mutex);
+    for (const auto& range : ranges) {
+        if (range.offset > src.size() || range.size > src.size()-range.offset ||
+            (range.write_mask != UINT64_MAX && range.size != 8))
+            throw std::invalid_argument("invalid segmented store");
+        if (range.offset > UINT64_MAX-base) throw MemoryFault(base,Write);
+        if (range.write_mask != UINT64_MAX) impl_->validate(base+range.offset,range.size,Read);
+        impl_->validate(base+range.offset,range.size,Write);
+    }
+    for (const auto& range : ranges) {
+        if (!range.size) continue;
+        const auto address = base + range.offset;
+        const auto* bytes = src.data() + range.offset;
+        if (range.write_mask == UINT64_MAX) {
+            impl_->store(address,bytes,range.size);
+        } else {
+            std::uint64_t old, value;
+            impl_->load(address,&old,8,Read);
+            std::memcpy(&value,bytes,8);
+            value = (old & ~range.write_mask) | (value & range.write_mask);
+            impl_->store(address,&value,8);
+        }
+    }
+}
+
+void Memory::read_segments(Va base, std::span<std::uint8_t> dst, std::span<const Slice> ranges) const {
+    std::lock_guard lock(impl_->mutex);
+    for (const auto& range : ranges) {
+        if (range.offset > dst.size() || range.size > dst.size()-range.offset ||
+            range.write_mask != UINT64_MAX)
+            throw std::invalid_argument("invalid segmented load");
+        if (range.offset > UINT64_MAX-base) throw MemoryFault(base,Read);
+        impl_->validate(base+range.offset,range.size,Read);
+    }
+    for (const auto& range : ranges)
+        if (range.size) impl_->load(base+range.offset,dst.data()+range.offset,range.size,Read);
+}
+
 std::uint64_t Memory::atomic_update(Va address, std::size_t bytes,
         const std::function<std::uint64_t(std::uint64_t)>& transform) {
     if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)

@@ -54,22 +54,21 @@ struct Image {
     }
 };
 
-void save(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
-    if (at & 15) throw CpuFault(0xc0000005,cpu.rip,"misaligned FXSAVE area");
+template<std::size_t N>
+void encode_legacy(const Cpu& cpu, unsigned controls, Image<N>& image) {
     const auto& f = cpu.x87;
-    Image<464> image;
     image.put(0,f.control);
     image.put(2,f.status);
     image.put(6,f.opcode);
     const auto mask = controls & wide_pointer ? UINT64_MAX : UINT32_MAX;
-    image.put<U64>(8,f.ip & mask);
-    image.put<U64>(16,f.dp & mask);
+    image.template put<U64>(8,f.ip & mask);
+    image.template put<U64>(16,f.dp & mask);
     if (!(controls & wide_pointer)) {
         image.put(12,f.ip_selector);
         image.put(20,f.dp_selector);
     }
     image.put(24,cpu.mxcsr);
-    image.put<U32>(28,0xffff);
+    image.template put<U32>(28,0xffff);
     for (unsigned i = 0; i < 8; ++i) {
         const auto reg = (top(f)+i) & 7;
         if (((f.tags >> (2*reg)) & 3) != 3) image.bytes[4] |= 1u << reg;
@@ -77,6 +76,32 @@ void save(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
         image.put(40+i*16,f.regs[reg].sign_exponent);
     }
     std::memcpy(image.bytes.data()+160,cpu.xmm,sizeof(cpu.xmm));
+}
+
+template<std::size_t N>
+void decode_stack(X87State& f, unsigned controls, const Image<N>& image) {
+    f.control = control_word(image.template get<U16>(0));
+    f.status = image.template get<U16>(2);
+    f.opcode = image.template get<U16>(6) & 0x7ff;
+    const auto mask = controls & wide_pointer ? UINT64_MAX : UINT32_MAX;
+    f.ip = image.template get<U64>(8) & mask;
+    f.dp = image.template get<U64>(16) & mask;
+    f.ip_selector = controls & wide_pointer ? 0 : image.template get<U16>(12);
+    f.dp_selector = controls & wide_pointer ? 0 : image.template get<U16>(20);
+    f.tags = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto reg = (top(f)+i) & 7;
+        f.regs[reg] = {image.template get<U64>(32+i*16),image.template get<U16>(40+i*16)};
+        const auto tag = (image.bytes[4] & (1u << reg)) ? classify(f.regs[reg]) : 3;
+        f.tags |= tag << (2*reg);
+    }
+    update_pending(f);
+}
+
+void save(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
+    if (at & 15) throw CpuFault(0xc0000005,cpu.rip,"misaligned FXSAVE area");
+    Image<464> image;
+    encode_legacy(cpu,controls,image);
     memory.write(at,image.bytes);
 }
 
@@ -85,26 +110,72 @@ void restore(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     const auto image = memory.read<Image<464>>(at);
     const auto mxcsr = image.get<U32>(24);
     if (mxcsr & ~0xffffu) throw CpuFault(0xc0000005,cpu.rip,"FXRSTOR reserved MXCSR bits");
-    // All range and value checks precede any architectural update.
-    auto& f = cpu.x87;
-    f.control = control_word(image.get<U16>(0));
-    f.status = image.get<U16>(2);
-    f.opcode = image.get<U16>(6) & 0x7ff;
-    const auto mask = controls & wide_pointer ? UINT64_MAX : UINT32_MAX;
-    f.ip = image.get<U64>(8) & mask;
-    f.dp = image.get<U64>(16) & mask;
-    f.ip_selector = controls & wide_pointer ? 0 : image.get<U16>(12);
-    f.dp_selector = controls & wide_pointer ? 0 : image.get<U16>(20);
-    f.tags = 0;
-    for (unsigned i = 0; i < 8; ++i) {
-        const auto reg = (top(f)+i) & 7;
-        f.regs[reg] = {image.get<U64>(32+i*16),image.get<U16>(40+i*16)};
-        const auto tag = (image.bytes[4] & (1u << reg)) ? classify(f.regs[reg]) : 3;
-        f.tags |= tag << (2*reg);
-    }
-    update_pending(f);
+    decode_stack(cpu.x87,controls,image);
     cpu.mxcsr = mxcsr;
     std::memcpy(cpu.xmm,image.bytes.data()+160,sizeof(cpu.xmm));
+}
+
+// Intel SDM Vol. 1 sec. 13.7-8, standard (noncompacted) layout. Separate
+// ranges preserve software bytes and inaccessible, unselected components.
+// The header's XSTATE_BV is a masked read-modify-write on XSAVE.
+struct Components {
+    std::array<Memory::Slice,6> pieces{};
+    unsigned count{};
+
+    Components(U64 requested, U64 present, bool saving) {
+        const auto active = requested & present;
+        if (saving) pieces[count++] = {512,8,requested};
+        if (active & 1) {
+            pieces[count++] = {0,24};
+            pieces[count++] = {32,128};
+        }
+        // Even a YMM-only transfer includes MXCSR. Standard XRSTOR
+        // loads it independently of XSTATE_BV and ignores MXCSR_MASK.
+        if (requested & 6) pieces[count++] = {24,saving ? 8u : 4u};
+        if (active & 2) pieces[count++] = {160,256};
+        if (active & 4) pieces[count++] = {576,256};
+    }
+
+    std::span<const Memory::Slice> ranges() const { return {pieces.data(),count}; }
+};
+
+void save_extended(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
+    if (at & 63) throw CpuFault(0xc0000005,cpu.rip,"misaligned XSAVE area");
+    Image<xstate_size> image;
+    encode_legacy(cpu,controls,image);
+    std::memcpy(image.bytes.data()+576,cpu.ymm_hi,sizeof(cpu.ymm_hi));
+    // A component may be recorded as in use even in its initial state.
+    // Recompute the exact register contents rather than storing dirty
+    // bits in the live CPU or instrumenting every vector write.
+    constexpr std::array<std::uint8_t,256> zero{};
+    U64 in_use = cpu.x87 == X87State{} ? 0 : 1;
+    if (std::memcmp(cpu.xmm,zero.data(),zero.size())) in_use |= 2;
+    if (std::memcmp(cpu.ymm_hi,zero.data(),zero.size())) in_use |= 4;
+    image.put(512,in_use);
+    const auto requested = cpu.gpr[Rax] & xcr0;
+    memory.write_segments(at,image.bytes,Components(requested,xcr0,true).ranges());
+}
+
+void restore_extended(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
+    if (at & 63) throw CpuFault(0xc0000005,cpu.rip,"misaligned XRSTOR area");
+    Image<xstate_size> image;
+    memory.read_segments(at,image.bytes,std::array{Memory::Slice{512,24}});
+    const auto present = image.get<U64>(512);
+    if ((present & ~xcr0) || image.get<U64>(520) || image.get<U64>(528))
+        throw CpuFault(0xc0000005,cpu.rip,"invalid or compacted XRSTOR header");
+    const auto requested = cpu.gpr[Rax] & xcr0;
+    memory.read_segments(at,image.bytes,Components(requested,present,false).ranges());
+    const auto mxcsr = image.get<U32>(24);
+    if (mxcsr & ~0xffffu) throw CpuFault(0xc0000005,cpu.rip,"XRSTOR reserved MXCSR bits");
+    // All checks precede any architectural update. An absent, requested
+    // vector component is restored from the zero-initialized staging area.
+    if (requested & 1) {
+        if (present & 1) decode_stack(cpu.x87,controls,image);
+        else cpu.x87 = {};
+    }
+    if (requested & 6) cpu.mxcsr = mxcsr;
+    if (requested & 2) std::memcpy(cpu.xmm,image.bytes.data()+160,sizeof(cpu.xmm));
+    if (requested & 4) std::memcpy(cpu.ymm_hi,image.bytes.data()+576,sizeof(cpu.ymm_hi));
 }
 
 void initialize(X87State& f) {
@@ -358,6 +429,8 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     else if constexpr (op == Action::StoreControl) memory.write(at,f.control);
     else if constexpr (op == Action::Save) save(cpu,memory,at,controls);
     else if constexpr (op == Action::Restore) restore(cpu,memory,at,controls);
+    else if constexpr (op == Action::SaveExtended) save_extended(cpu,memory,at,controls);
+    else if constexpr (op == Action::RestoreExtended) restore_extended(cpu,memory,at,controls);
     else if constexpr (op == Action::StoreEnvironment || op == Action::SaveLegacy)
         legacy(f,memory,at,controls >> 15,op == Action::SaveLegacy,true);
     else {

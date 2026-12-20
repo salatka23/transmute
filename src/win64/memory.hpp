@@ -66,6 +66,17 @@ public:
     // Bit i selects lane i in both source and destination. Inactive lanes
     // are never touched, including guard checks and invalidation tags.
     void write_masked(Va address, const void* src, unsigned lane_bytes, unsigned mask);
+
+    // Noncontiguous guest records. Offsets apply to both the guest base
+    // and the host buffer. Validate the entire transfer before copying.
+    // A masked 8-byte write merges selected bits under the same lock.
+    struct Slice {
+        std::size_t offset, size;
+        std::uint64_t write_mask{UINT64_MAX};
+    };
+    void write_segments(Va base, std::span<const std::uint8_t> src, std::span<const Slice> ranges);
+    void read_segments(Va base, std::span<std::uint8_t> dst, std::span<const Slice> ranges) const;
+
     template<class T> T read(Va address) const {
         static_assert(std::is_trivially_copyable_v<T>);
         T value;

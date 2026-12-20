@@ -18,9 +18,12 @@ enum class Action : std::uint16_t {
     Compare, ComparePop, ComparePopTwice, CompareQuiet, CompareQuietPop, CompareQuietPopTwice,
     CompareFlags, CompareFlagsPop, CompareQuietFlags, CompareQuietFlagsPop, TestZero, ConditionalMove,
     Remainder, IeeeRemainder,
-    StoreEnvironment, LoadEnvironment, SaveLegacy, RestoreLegacy, Count
+    StoreEnvironment, LoadEnvironment, SaveLegacy, RestoreLegacy,
+    SaveExtended, RestoreExtended, Count
 };
 inline constexpr unsigned wide_pointer = 1u << 20;
+inline constexpr unsigned xstate_size = 832;
+inline constexpr std::uint64_t xcr0 = 7; // x87, XMM and YMM upper halves
 inline constexpr auto count = static_cast<unsigned>(Action::Count);
 using Primitive = void (*)(Cpu&, Memory&, Va address, unsigned controls);
 extern const std::array<Primitive,count> primitives;

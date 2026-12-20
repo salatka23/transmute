@@ -403,6 +403,13 @@ private:
             if (rex_ & 8) d_.aux.imm = x87::wide_pointer;
             return;
         }
+        if (!d_.vex && !short_ && !d_.rep && m.rm.kind == Kind::Mem && (m.group == 4 || m.group == 5)) {
+            const bool save = m.group == 4;
+            x87_op(save ? x87::Action::SaveExtended : x87::Action::RestoreExtended,
+                   m.rm,8*x87::xstate_size,save);
+            if (rex_ & 8) d_.aux.imm = x87::wide_pointer;
+            return;
+        }
         if (!d_.vex && !d_.rep && m.rm.kind == Kind::Mem && m.group == 7) {
             auto address = m.rm;
             address.width = 8;

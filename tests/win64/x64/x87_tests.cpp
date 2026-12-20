@@ -732,6 +732,131 @@ void faults(Pair& p) {
     }
 }
 
+// Intel SDM Vol. 1 sec. 13.4, 13.7 and 13.8. The standard image is a
+// 512-byte legacy area, 64-byte header and sixteen 128-bit upper halves.
+void xsave(Pair& p) {
+    using Image = std::array<std::uint8_t,832>;
+    constexpr auto marker = Va{0xa5a5a5a5a5a5a5a5};
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        for (bool wide : {false,true}) {
+            Image blank;
+            blank.fill(0xa5);
+            p.put(data,blank);
+            p.put(data+512,Va{0x1000});
+            Cpu c;
+            c.gpr[Rax] = 0x100u | mask; // unsupported mask bits are ignored
+            c.gpr[Rdx] = 0xffffffff;
+            c.gpr[Rcx] = data;
+            c.rflags = 0x8d7;
+            c.x87.status = 0x3000;
+            c.x87.tags = 0xcfff; // R6 is ST(0)
+            c.x87.regs[6] = {0x8000000000000000,0x3fff};
+            c.x87.ip = 0x1234'5678'89ab'cdef;
+            c.x87.dp = 0x4321'5678'9876'5432;
+            c.x87.ip_selector = 0x33;
+            c.x87.dp_selector = 0x2b;
+            c.mxcsr = 0x5fa0;
+            std::memset(c.xmm,0x11,sizeof(c.xmm));
+            std::memset(c.ymm_hi,0x22,sizeof(c.ymm_hi));
+            p.run(c,wide ? Bytes{0x48,0x0f,0xae,0x21} : Bytes{0x0f,0xae,0x21});
+            const auto get = [&](unsigned offset) { return p.reference.read<Va>(data+offset); };
+            check(c.rflags == 0x8d7 && get(512) == (0x1000|mask) && get(520) == marker &&
+                  get(568) == marker && get(504) == marker && get(416) == marker,
+                  "XSAVE overwrote unrequested bitmap bits, XCOMP_BV or reserved state");
+            check(get(8) == (mask & 1 ? wide ? c.x87.ip : 0x33'89ab'cdef : marker) &&
+                  get(16) == (mask & 1 ? wide ? c.x87.dp : 0x2b'9876'5432 : marker) &&
+                  get(32) == (mask & 1 ? 0x8000000000000000 : marker) &&
+                  p.reference.read<std::uint8_t>(data+4) == (mask & 1 ? 0x40 : 0xa5),
+                  "XSAVE x87 physical tag, logical payload or pointer width");
+            check(get(24) == (mask & 6 ? 0xffff'0000'5fa0 : marker) &&
+                  get(160) == (mask & 2 ? 0x1111111111111111 : marker) && get(408) == get(160) &&
+                  get(576) == (mask & 4 ? 0x2222222222222222 : marker) && get(824) == get(576),
+                  "XSAVE MXCSR, XMM or YMM component selection");
+
+            p.put(data+512,Va{mask});
+            p.put(data+520,std::array<std::uint8_t,56>{});
+            c.x87 = {};
+            c.mxcsr = 0x1f80;
+            std::memset(c.xmm,0x33,sizeof(c.xmm));
+            std::memset(c.ymm_hi,0x44,sizeof(c.ymm_hi));
+            p.run(c,wide ? Bytes{0x48,0x0f,0xae,0x29} : Bytes{0x0f,0xae,0x29});
+            check(c.x87.tags == (mask & 1 ? 0xcfff : 0xffff) &&
+                  c.x87.ip == (mask & 1 ? wide ? 0x1234'5678'89ab'cdef : 0x89ab'cdef : 0) &&
+                  c.x87.regs[6].significand == (mask & 1 ? 0x8000000000000000 : 0) &&
+                  c.mxcsr == (mask & 6 ? 0x5fa0u : 0x1f80u) && c.rflags == 0x8d7 &&
+                  c.xmm[0][0] == (mask & 2 ? 0x11 : 0x33) && c.xmm[15][15] == c.xmm[0][0] &&
+                  c.ymm_hi[0][0] == (mask & 4 ? 0x22 : 0x44) && c.ymm_hi[15][15] == c.ymm_hi[0][0],
+                  "XRSTOR mismatched component-selection or pointer semantics");
+
+            // A clear XSTATE_BV bit initializes requested components. MXCSR
+            // still comes from memory whenever SSE or AVX was requested.
+            p.put(data+512,Va{});
+            p.put(data+24,std::uint32_t{0x3f80});
+            p.run(c,{0x0f,0xae,0x29});
+            check(c.x87 == X87State{} && c.mxcsr == (mask & 6 ? 0x3f80u : 0x1f80u) &&
+                  c.xmm[15][15] == (mask & 2 ? 0 : 0x33) && c.ymm_hi[15][15] == (mask & 4 ? 0 : 0x44),
+                  "XRSTOR initialization or MXCSR independent of XSTATE_BV");
+        }
+    }
+}
+
+void xsave_faults(Pair& p) {
+    constexpr Va end = data + page_size;
+    using Page = std::array<std::uint8_t,page_size>;
+    for (auto mem : {&p.reference,&p.translated}) mem->map(end,page_size,Read | Write);
+    for (unsigned test = 0; test < 8; ++test) {
+        const bool store = test == 0 || test == 1;
+        p.install({0x83,0xc3,1,0x48,0x0f,0xae,std::uint8_t(store ? 0x21 : 0x29),0x31,0xc0});
+        const Va at = test < 3 ? end-576 : test == 3 ? data+32 : data;
+        p.put(data,Page{});
+        p.put(at+512,test == 4 ? Va{8} : Va{7});
+        p.put(at+520,test == 5 ? Va{1} << 63 : Va{});
+        p.put(at+528,test == 6 ? Va{1} : Va{});
+        p.put(at+24,test == 7 ? std::uint32_t{0x10000} : std::uint32_t{0x1f80});
+        for (auto engine : {&p.interp,&p.jit}) {
+            auto& memory = engine == &p.interp ? p.reference : p.translated;
+            const auto prior = memory.read<Page>(data);
+            const auto generation = memory.generation(data);
+            memory.protect(end,page_size,test == 0 ? Read : Read | Write | Guard);
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rax] = 7;
+            c.gpr[Rbx] = 0x7fffffff;
+            c.gpr[Rcx] = at;
+            c.x87.status = 0x100;
+            c.xmm[0][1] = 0x55;
+            c.ymm_hi[0][2] = 0x66;
+            bool fault = false;
+            try {
+                if (engine == &p.interp) engine->step(c,1);
+                engine->step(c,3);
+            } catch (const MemoryFault& e) {
+                fault = test < 3 && e.address == end && e.access == (store ? Write : Read) &&
+                        e.guard == (test != 0) && !(memory.rights(end) & Guard);
+            } catch (const CpuFault& e) {
+                fault = test >= 3 && e.code == 0xc0000005 && e.address == code + 3;
+            }
+            check(fault && c.rip == code+3 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                  c.x87.status == 0x100 && c.xmm[0][1] == 0x55 && c.ymm_hi[0][2] == 0x66 &&
+                  c.mxcsr == 0x1f80 && memory.read<Page>(data) == prior && memory.generation(data) == generation,
+                  "XSAVE/XRSTOR fault lost prior flags, partially committed or skipped a guard");
+        }
+    }
+    for (auto mem : {&p.reference,&p.translated}) mem->unmap(end,page_size);
+    // The YMM area starts on an inaccessible page, but XSAVE of XMM
+    // state and an init-only XRSTOR of YMM require no upper-half access.
+    Cpu c;
+    c.gpr[Rax] = 2;
+    c.gpr[Rcx] = end-576;
+    c.xmm[15][15] = 0x5a;
+    c.ymm_hi[15][15] = 0x6a;
+    p.put(data,Page{});
+    p.run(c,{0x0f,0xae,0x21});
+    c.gpr[Rax] = 4;
+    p.run(c,{0x0f,0xae,0x29});
+    check(c.ymm_hi[15][15] == 0 && c.xmm[15][15] == 0x5a,"XRSTOR attempted absent YMM load");
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -753,6 +878,8 @@ int main(int argc, char** argv) try {
     stack_faults(pair);
     pending(pair);
     faults(pair);
+    xsave(pair);
+    xsave_faults(pair);
     const auto elapsed = std::chrono::steady_clock::now() - start;
     const auto& c = pair.jit.counters();
     check(c.jit_instructions && !c.fallback,"x87 MAP_JIT coverage");
