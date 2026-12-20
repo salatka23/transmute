@@ -34,6 +34,7 @@
 #include "fx/runtime/runtime_internal.hpp"
 #include "fx/host/env.hpp"
 #include "fx/host/file.hpp"
+#include "fx/host/guard.hpp"
 #include "fx/host/process.hpp"
 #include "fx/host/sample.hpp"
 
@@ -248,9 +249,12 @@ void dump_regions(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ho
         if (++shown > p.window.dump_regions) break;
         const RegionSample& r = p.region_info[code];
         ReportFile bin(p.path + L".r" + std::to_wstring(shown) + L".bin", "wb");
-        if (bin.f) {
-            std::fwrite(reinterpret_cast<const void*>(r.code), 1, r.size, bin.f);
-            bin.commit();
+        if (bin.f && r.size > 0) {
+            std::vector<std::uint8_t> copy(r.size);
+            if (host::guarded_move(copy.data(), reinterpret_cast<const void*>(r.code), r.size)) {
+                std::fwrite(copy.data(), 1, r.size, bin.f);
+                bin.commit();
+            }
         }
         const GuestModule* m = find_guest_module(r.guest_start);
         std::fprintf(index, "region %u %s guest 0x%llx module_base 0x%llx host 0x%llx size %u samples %llu hot %u\n", shown,

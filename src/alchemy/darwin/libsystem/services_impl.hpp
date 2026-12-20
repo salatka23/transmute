@@ -109,6 +109,20 @@ public:
         const auto bytes = bytes_.fetch_add(block.size, std::memory_order_relaxed) + block.size;
         auto peak = peak_.load(std::memory_order_relaxed);
         while (bytes > peak && !peak_.compare_exchange_weak(peak, bytes, std::memory_order_relaxed)) {}
+        if (on_insert_) on_insert_(address);
+    }
+    void set_on_insert(std::function<void(std::uint64_t)> hook) {
+        on_insert_ = std::move(hook);
+        if (!on_insert_) return;
+        for (const auto& shard : shards_) {
+            std::vector<std::uint64_t> existing;
+            {
+                std::lock_guard lock(shard.mutex);
+                existing.reserve(shard.blocks.size());
+                for (const auto& [address, block] : shard.blocks) existing.push_back(address);
+            }
+            for (const auto address : existing) on_insert_(address);
+        }
     }
     // heap_only: a mapped guest region (base 0) stays and is not returned.
     std::optional<Block> take(std::uint64_t address, bool heap_only = false) {
@@ -158,6 +172,7 @@ private:
     const Shard& shard_of(std::uint64_t address) const { return shards_[((address >> 4) * 0x9e3779b97f4a7c15ULL) >> 59]; }
     std::array<Shard, shard_count> shards_;
     std::atomic<std::uint64_t> count_{}, bytes_{}, peak_{};
+    std::function<void(std::uint64_t)> on_insert_;
 };
 
 inline constexpr std::uint32_t eperm = 1, enoent = 2, eio = 5, ebadf = 9, enomem = 12,

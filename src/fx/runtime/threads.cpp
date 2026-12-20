@@ -269,6 +269,11 @@ void for_each_context(const std::function<void(GuestContext&)>& fn) {
     for (ThreadState* ts : g_threads) fn(*ts->ctx);
 }
 
+void for_each_thread_state(const std::function<void(ThreadState&)>& fn) {
+    SharedLock lock(g_registry);
+    for (ThreadState* ts : g_threads) fn(*ts);
+}
+
 void fast_lookup_scrub(std::uint64_t pc) noexcept {
     const auto slot = fast_lookup_index(pc);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -284,9 +289,9 @@ void fast_lookup_scrub(std::uint64_t pc) noexcept {
     }
 }
 
-void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexcept {
+void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count, std::uint64_t min_install_seq) noexcept {
     if (count == 0) return;
-    if (count == 1) {
+    if (count == 1 && min_install_seq == 0) {
         fast_lookup_scrub(pcs[0]);
         return;
     }
@@ -303,6 +308,8 @@ void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexce
     std::atomic_thread_fence(std::memory_order_seq_cst);
     SharedLock lock(g_registry);
     for (ThreadState* ts : g_threads) {
+        if (min_install_seq != 0 && ts->guest_inactive_seq.load(std::memory_order_acquire) < min_install_seq)
+            continue;
         std::uint64_t* const fl = ts->ctx->fast_lookup;
         if (!fl) continue;
         for (std::size_t i = 0; i < count; ++i) {

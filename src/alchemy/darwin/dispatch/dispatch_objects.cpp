@@ -214,7 +214,7 @@ void install_dispatch_objects(Support& support) {
     // -autorelease queues the object in the thread's innermost pool; the
     // pool's drain sends -release.
     support.method(dispatch_object, "autorelease", [&support](CpuState& s, GuestMemory&) {
-        const auto thread = support.process.current_thread();
+        auto* thread = support.process.current_thread_raw();
         if (thread->autorelease_pools.empty()) thread->unpooled_autoreleases.push_back(s.x[0]);
         else thread->autorelease_pools.back().objects.push_back(s.x[0]);
     }, "@@:");
@@ -487,7 +487,7 @@ void install_dispatch_objects(Support& support) {
             return;
         }
         if (operation.barrier) {
-            const auto thread = support.process.current_thread()->identity;
+            const auto thread = support.process.current_thread_raw()->identity;
             {
                 std::lock_guard lock(channels->mutex);
                 channels->objects.at(operation.channel).barrier_thread = thread;
@@ -1026,7 +1026,7 @@ void install_dispatch_objects(Support& support) {
         maybe_cleanup(s.x[0]);
     });
     support.function(libsystem, "_dispatch_io_get_descriptor", [&support, channels, open_path](CpuState& s, GuestMemory&) {
-        const auto thread = support.process.current_thread()->identity;
+        const auto thread = support.process.current_thread_raw()->identity;
         bool request_open{};
         {
             std::lock_guard lock(channels->mutex);

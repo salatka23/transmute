@@ -47,6 +47,7 @@ namespace transmute::fx::rt {
 namespace {
 
 constexpr std::uint64_t kPage = 0x1000;
+std::atomic<std::uint64_t> g_install_seq{0};
 
 struct MapEntry {
     const void* host;
@@ -617,7 +618,11 @@ void kill_core(Region& r, Kill why, std::vector<std::uint64_t>* batch_pcs,
         batch_code->emplace_back(begin, end);
     } else {
         const void* redispatch = g_stubs.rsb_redispatch;
-        for_each_context([&](GuestContext& ctx) {
+        const std::uint64_t region_seq = r.install_seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for_each_thread_state([&](ThreadState& ts) {
+            if (region_seq != 0 && ts.guest_inactive_seq.load(std::memory_order_acquire) < region_seq) return;
+            GuestContext& ctx = *ts.ctx;
             for (auto& entry : ctx.rsb) {
                 const auto host = reinterpret_cast<std::uint64_t>(entry.host_entry);
                 if (host >= begin && host < end) entry.host_entry = redispatch;
@@ -729,11 +734,15 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
     }
     std::vector<std::uint64_t> batch_pcs;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> batch_code;
+    std::uint64_t min_victim_seq = UINT64_MAX;
     if (!victims.empty()) {
         batch_pcs.reserve(victims.size() * 2);
         batch_code.reserve(victims.size());
-        for (Region* r : victims) kill_core(*r, Kill::invalidated, &batch_pcs, &batch_code);
-        fast_lookup_scrub_batch(batch_pcs.data(), batch_pcs.size());
+        for (Region* r : victims) {
+            if (r->install_seq < min_victim_seq) min_victim_seq = r->install_seq;
+            kill_core(*r, Kill::invalidated, &batch_pcs, &batch_code);
+        }
+        fast_lookup_scrub_batch(batch_pcs.data(), batch_pcs.size(), min_victim_seq == UINT64_MAX ? 0 : min_victim_seq);
         std::sort(batch_code.begin(), batch_code.end());
     }
     if (!g.readonly_ranges.empty()) forget_readonly(begin & ~(kPage - 1), end);
@@ -762,7 +771,11 @@ bool invalidate_locked(std::uint64_t begin, std::uint64_t end, bool restore_prot
             if (range.second > batch_max) batch_max = range.second;
         const std::uint64_t batch_span = batch_max - batch_min;
         const bool single = batch_code.size() == 1;
-        for_each_context([&](GuestContext& ctx) {
+        const std::uint64_t min_seq = min_victim_seq == UINT64_MAX ? 0 : min_victim_seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for_each_thread_state([&](ThreadState& ts) {
+            if (min_seq != 0 && ts.guest_inactive_seq.load(std::memory_order_acquire) < min_seq) return;
+            GuestContext& ctx = *ts.ctx;
             for (auto& entry : ctx.rsb) {
                 const auto host = reinterpret_cast<std::uint64_t>(entry.host_entry);
                 if (host - batch_min >= batch_span) continue;
@@ -1136,6 +1149,7 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
     }
 
     Region* r = region;
+    r->install_seq = g_install_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
     add_to_chunk(r);
     const void* result = nullptr;
     struct Replaced {
@@ -1168,16 +1182,22 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
         // replacement (both are valid; this keeps the old code cold).
         std::uint64_t min_host = UINT64_MAX, max_host = 0;
         std::uint64_t min_pc = UINT64_MAX, max_pc = 0;
+        std::uint64_t min_old_seq = UINT64_MAX;
         for (const auto& rp : replaced) {
             const auto h = reinterpret_cast<std::uint64_t>(rp.old_host);
             if (h < min_host) min_host = h;
             if (h > max_host) max_host = h;
             if (rp.pc < min_pc) min_pc = rp.pc;
             if (rp.pc > max_pc) max_pc = rp.pc;
+            if (rp.old && rp.old->install_seq < min_old_seq) min_old_seq = rp.old->install_seq;
         }
         const std::uint64_t host_span = max_host - min_host;
         const std::uint64_t pc_span = max_pc - min_pc;
-        for_each_context([&](GuestContext& ctx) {
+        const std::uint64_t min_seq = min_old_seq == UINT64_MAX ? 0 : min_old_seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        for_each_thread_state([&](ThreadState& ts) {
+            if (min_seq != 0 && ts.guest_inactive_seq.load(std::memory_order_acquire) < min_seq) return;
+            GuestContext& ctx = *ts.ctx;
             for (auto& slot : ctx.rsb) {
                 const auto h = reinterpret_cast<std::uint64_t>(slot.host_entry);
                 if (h - min_host > host_span) continue;
@@ -1231,6 +1251,8 @@ const void* install(const TranslatedRegion& t, std::uint64_t pc, std::uint64_t e
 }
 
 } // namespace
+
+std::uint64_t current_install_seq() noexcept { return g_install_seq.load(std::memory_order_acquire); }
 
 TranslateOptions jit_translate_options() noexcept {
     TranslateOptions topts;
@@ -3040,7 +3062,7 @@ void invalidate_guest_code(std::uint64_t address, std::uint64_t size) {
             else if (it != rt::g.readonly_ranges.end() && it->first < end) needs_exclusive = true;
         }
         if (!needs_exclusive) {
-            const bool sparse = end - first > 64 * rt::kPage;
+            const bool sparse = (end - first) / rt::kPage > rt::g.pages.pages() + rt::g.protected_pages.size();
             if (sparse) {
                 for (const auto& [page, saved] : rt::g.protected_pages) {
                     (void)saved;
@@ -3129,7 +3151,7 @@ void flush_guest_code(std::uint64_t address, std::uint64_t size) {
     if (!rt::shared_memory_has_alias(first, end)) {
         rt::SharedLock shared(rt::g.map);
         bool needs_exclusive = false;
-        const bool sparse = end - first > 64 * rt::kPage;
+        const bool sparse = (end - first) / rt::kPage > rt::g.pages.pages() + rt::g.protected_pages.size();
         if (sparse) {
             for (const auto& [page, saved] : rt::g.protected_pages) {
                 (void)saved;

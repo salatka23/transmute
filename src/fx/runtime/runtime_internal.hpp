@@ -208,7 +208,7 @@ void lookup_install(std::uint64_t pc, const void* host) noexcept;
 void lookup_remove(std::uint64_t pc, const void* host) noexcept;
 void lookup_remove_noscrub(std::uint64_t pc, const void* host) noexcept;
 void fast_lookup_scrub(std::uint64_t pc) noexcept;
-void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count) noexcept;
+void fast_lookup_scrub_batch(const std::uint64_t* pcs, std::size_t count, std::uint64_t min_install_seq = 0) noexcept;
 
 // ---- table shadows (GuestContext::table_shadow, runtime.hpp) ------------------------------
 void table_shadow_initialize();   // after generate_stubs
@@ -289,7 +289,13 @@ struct Region {
     // ranges) at install, never 0; 0 = not hashed (cached and image regions).
     // A JIT write window's pages are checked against it (regions.cpp).
     std::uint64_t guest_hash{};
+    // Monotonic sequence assigned when this region was installed (regions.cpp),
+    // paired with ThreadState::guest_inactive_seq so RSB and fast_lookup scrubs
+    // skip threads that have been idle in host code since before install.
+    std::uint64_t install_seq{};
 };
+
+std::uint64_t current_install_seq() noexcept;
 
 // The options every JIT translation uses (also the translation-cache key).
 TranslateOptions jit_translate_options() noexcept;
@@ -500,6 +506,11 @@ struct ThreadState {
     // Reclaim's handle for suspending and reading the thread (host::sample;
     // opened by the reclaimer, closed with the state).
     void* scan_handle{};
+    // Guest activity watermark (paired with Region::install_seq): UINT64_MAX
+    // while executing guest code (or looking up code to enter); otherwise the
+    // install sequence observed on leaving guest code (0 before first entry).
+    std::atomic<std::uint64_t> guest_inactive_seq{0};
+    std::uint32_t guest_active_depth{0};
 };
 
 ThreadState* current_thread_state() noexcept;
@@ -533,6 +544,8 @@ bool scan_guest_threads(const ThreadScan& scan);
 void clear_stack_residue() noexcept;
 // Calls `fn` for every live context while holding the registry lock.
 void for_each_context(const std::function<void(GuestContext&)>& fn);
+// Calls `fn` for every live ThreadState while holding the registry lock.
+void for_each_thread_state(const std::function<void(ThreadState&)>& fn);
 void threads_initialize();
 // Registered (live) thread states, for diagnostics and leak tests.
 std::size_t live_thread_states();

@@ -39,6 +39,10 @@ struct HostHeap {
     // (allocate / release then run).
     std::function<std::uint64_t(std::uint64_t size)> allocate_small;
     std::function<bool(std::uint64_t address)> release_small;
+    // Optional callback registrar invoked on every system-zone allocation
+    // (including blocks already live when registered) so guest fast paths
+    // can keep a sound bloom filter of HostHeap addresses.
+    std::function<void(std::function<void(std::uint64_t)>)> observe_allocations;
 };
 
 // Installs malloc, calloc, valloc, free, realloc, reallocf, malloc_size,

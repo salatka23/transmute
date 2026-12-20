@@ -521,11 +521,11 @@ void ProcessContext::release_guest(std::uint64_t address) {
 }
 
 void ProcessContext::set_errno(std::uint32_t value) {
-    const auto current = current_thread();
+    auto* current = current_thread_raw();
     calling_engine().write32(current->errno_address, value);
 }
 
-void ProcessContext::set_dlerror(std::string message) { current_thread()->dlerror = std::move(message); }
+void ProcessContext::set_dlerror(std::string message) { current_thread_raw()->dlerror = std::move(message); }
 
 OutputResult ProcessContext::output(unsigned descriptor, std::span<const std::uint8_t> bytes) const {
     if (descriptor_output) return descriptor_output(descriptor, bytes);
@@ -673,7 +673,7 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
                 return value ? static_cast<std::size_t>(std::strtoull(value->c_str(), nullptr, 10)) : std::size_t{0};
             }();
             if (ring) {
-                const auto current = current_thread();
+                auto* current = current_thread_raw();
                 if (!current) { inner(state, memory); return; }
                 if (current->call_ring.size() != ring) current->call_ring.resize(ring);
                 const auto index = current->call_ring_next++;
@@ -696,7 +696,7 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
             const auto process = static_cast<unsigned long long>(host::process::current_pid());
             auto thread = (process << 16) | (std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffff);
             if (after_exit) {   // pid, then the guest thread number of the fault messages
-                const auto current = current_thread();
+                auto* current = current_thread_raw();
                 thread = (process << 16) | (current ? current->identity & 0xffff : 0);
             }
             std::snprintf(line, sizeof(line), "[call %llx] %s(0x%llx, 0x%llx, 0x%llx, 0x%llx)", thread, name.c_str(),
@@ -721,7 +721,7 @@ std::uint64_t ProcessContext::install_function(std::string symbol,
             // A failure result (-1 as int or pointer) shows the guest errno.
             if (static_cast<std::uint32_t>(state.x[0]) == UINT32_MAX) {
                 std::uint32_t error{};
-                try { if (const auto current = current_thread()) error = memory.read32(current->errno_address); } catch (...) {}
+                try { if (auto* current = current_thread_raw()) error = memory.read32(current->errno_address); } catch (...) {}
                 std::fprintf(stderr, "[call %llx] %s -> 0x%llx (errno %u)\n", thread, name.c_str(), static_cast<unsigned long long>(state.x[0]), error);
                 return;
             }

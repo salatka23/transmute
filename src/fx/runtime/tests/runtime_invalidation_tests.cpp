@@ -571,3 +571,61 @@ FX_TEST(dense_page_multi_region_flush_and_protection_tracking) {
     FX_CHECK_EQ(guest_page_protection(code.at(0)), 0u);
     set_mini_translator(false);
 }
+
+// Idle-thread watermark (ThreadState::guest_inactive_seq vs Region::install_seq):
+// a thread paused inside a host SVC must still have its RSB scrubbed for any
+// region installed before it went idle, while newer regions installed and killed
+// while it was idle cannot be in its RSB.
+FX_TEST(idle_thread_rsb_watermark_invalidation_soundness) {
+    init();
+    set_mini_translator(false);
+    GuestCode code({});
+    // caller (at 0): stp x29, x30, [sp, #-16]!; bl callee; movz x0, #11; ldp x29, x30, [sp], #16; ret
+    // callee (at 16): svc #0x1234; ret
+    // newer  (at 32): movz x0, #99; ret
+    code.words()[0] = 0xa9bf7bfdu;   // stp x29, x30, [sp, #-16]!
+    code.words()[1] = 0x9400000fu;   // bl +60 (word 16)
+    code.words()[2] = movz(0, 11);
+    code.words()[3] = 0xa8c17bfdu;   // ldp x29, x30, [sp], #16
+    code.words()[4] = kRet;
+    code.words()[16] = 0xd4024681u;  // svc #0x1234
+    code.words()[17] = kRet;
+    code.words()[32] = movz(0, 99);
+    code.words()[33] = kRet;
+
+    std::atomic<bool> in_svc{false};
+    std::atomic<bool> release_svc{false};
+    set_svc_handler([](GuestContext&, std::uint32_t) {});
+    struct ClearSvc { ~ClearSvc() { set_svc_handler(nullptr); } } clear_svc;
+    static std::atomic<bool>* g_in_svc = nullptr;
+    static std::atomic<bool>* g_release_svc = nullptr;
+    g_in_svc = &in_svc;
+    g_release_svc = &release_svc;
+    set_svc_handler([](GuestContext&, std::uint32_t imm) {
+        if (imm == 0x1234) {
+            g_in_svc->store(true, std::memory_order_release);
+            while (!g_release_svc->load(std::memory_order_acquire)) std::this_thread::yield();
+        }
+    });
+
+    std::uint64_t worker_result = 0;
+    std::thread worker([&]() { worker_result = run(code.at(0)); });
+    while (!in_svc.load(std::memory_order_acquire)) std::this_thread::yield();
+
+    // Translate and invalidate a newer region while worker is idle in SVC.
+    FX_CHECK_EQ(run(code.at(32)), 99u);
+    unprotect_unseen(code.at(32));
+    code.words()[32] = movz(0, 100);
+    flush_guest_code(code.at(32), 8);
+    FX_CHECK_EQ(run(code.at(32)), 100u);
+
+    // Rewrite caller's continuation (installed BEFORE worker entered SVC) and
+    // flush it while worker is still paused: worker's RSB must be scrubbed.
+    unprotect_unseen(code.at(0));
+    code.words()[2] = movz(0, 42);
+    flush_guest_code(code.at(0), 20);
+
+    release_svc.store(true, std::memory_order_release);
+    worker.join();
+    FX_CHECK_EQ(worker_result, 42u);
+}

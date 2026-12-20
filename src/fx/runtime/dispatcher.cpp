@@ -154,8 +154,35 @@ void raise_brk(GuestContext& ctx, std::uint32_t immediate) {
     }
 }
 
+struct GuestActiveScope {
+    ThreadState& ts;
+    bool was_inactive;
+    explicit GuestActiveScope(ThreadState& state) noexcept
+        : ts(state), was_inactive(state.guest_inactive_seq.load(std::memory_order_relaxed) != UINT64_MAX) {
+        ++ts.guest_active_depth;
+        if (was_inactive) ts.guest_inactive_seq.exchange(UINT64_MAX, std::memory_order_seq_cst);
+    }
+    ~GuestActiveScope() noexcept {
+        --ts.guest_active_depth;
+        if (was_inactive) ts.guest_inactive_seq.store(current_install_seq(), std::memory_order_release);
+    }
+};
+
+struct GuestHostCallScope {
+    ThreadState& ts;
+    bool suspended;
+    explicit GuestHostCallScope(ThreadState& state) noexcept
+        : ts(state), suspended(state.guest_inactive_seq.load(std::memory_order_relaxed) == UINT64_MAX) {
+        if (suspended) ts.guest_inactive_seq.store(current_install_seq(), std::memory_order_release);
+    }
+    ~GuestHostCallScope() noexcept {
+        if (suspended) ts.guest_inactive_seq.exchange(UINT64_MAX, std::memory_order_seq_cst);
+    }
+};
+
 void handle_svc(GuestContext& ctx, std::uint32_t immediate) {
     if (auto handler = g_svc_handler.load(std::memory_order_acquire)) {
+        GuestHostCallScope host_scope(*static_cast<ThreadState*>(ctx.thread));
         handler(ctx, immediate);
         return;
     }
@@ -442,6 +469,7 @@ const void* handle_exit(GuestContext& ctx, ThreadState& ts, std::uint32_t reason
 
 void run_guest_from_code(GuestContext& ctx, const void* code) {
     auto& ts = *static_cast<ThreadState*>(ctx.thread);
+    GuestActiveScope active_scope(ts);
     const bool trace = options().trace_exits;
     while (code) {
         if (ctx.interrupt_pending) {
@@ -475,6 +503,7 @@ void run_guest_from_code(GuestContext& ctx, const void* code) {
 }
 
 void run_guest(GuestContext& ctx) {
+    GuestActiveScope active_scope(*static_cast<ThreadState*>(ctx.thread));
     run_guest_from_code(ctx, code_for_pc(ctx));
 }
 
@@ -662,6 +691,8 @@ RepeatedGuestCall::~RepeatedGuestCall() {
 }
 
 std::uint64_t RepeatedGuestCall::call(std::uint64_t call_sp) {
+    auto& ts = *static_cast<rt::ThreadState*>(thread_);
+    rt::GuestActiveScope active_scope(ts);
     ctx_.x[31] = call_sp;
     ctx_.x[30] = kReturnToHostPc;
     ctx_.pc = entry_;
@@ -682,7 +713,6 @@ std::uint64_t RepeatedGuestCall::call(std::uint64_t call_sp) {
                 const auto reason = ctx_.exit_reason;
                 const auto arg = ctx_.exit_arg;
                 ctx_.exit_arg = 0;
-                auto& ts = *static_cast<rt::ThreadState*>(thread_);
                 ++ts.exits[reason & 15];
                 if (reason == static_cast<std::uint32_t>(ExitReason::return_to_host)) return ctx_.x[0];
                 nzcv_normalize(ctx_);

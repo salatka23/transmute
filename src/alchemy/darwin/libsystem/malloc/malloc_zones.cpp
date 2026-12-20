@@ -27,10 +27,31 @@ constexpr std::uint32_t kern_success = 0, kern_invalid_argument = 4;
 
 namespace layout = zone_layout;
 
+struct HostBloom {
+    std::array<std::atomic<std::uint64_t>, 64> words{};
+    std::mutex publish_mutex;
+    std::uint64_t guest_bloom{};
+    ProcessContext* context{};
+
+    void mark(std::uint64_t address) {
+        const auto idx = (address >> 16) & 4095u;
+        const auto word = idx >> 6;
+        const auto bit = std::uint64_t{1} << (idx & 63u);
+        if ((words[word].load(std::memory_order_relaxed) & bit) != 0) return;
+        const auto prev = words[word].fetch_or(bit, std::memory_order_acq_rel);
+        if ((prev & bit) != 0) return;
+        std::lock_guard lock(publish_mutex);
+        const auto current = words[word].load(std::memory_order_acquire);
+        context->calling_engine().write64(guest_bloom + word * 8, current);
+    }
+};
+
 class Zones {
 public:
-    Zones(ProcessContext& context, HostHeap heap, std::uint64_t system_zone)
-        : context_(context), heap_(std::move(heap)), system_(system_zone), default_(system_zone) {
+    Zones(ProcessContext& context, HostHeap heap, std::uint64_t system_zone, std::uint64_t fast_state = 0,
+          bool has_bloom = false)
+        : context_(context), heap_(std::move(heap)), system_(system_zone), default_(system_zone),
+          fast_state_(fast_state), has_bloom_(has_bloom) {
         zones_ = std::make_shared<const std::vector<std::uint64_t>>(1, system_zone);
     }
 
@@ -81,6 +102,16 @@ public:
             return system_;
         }
         if (!has_guest_zones()) return 0;
+        if (const auto single = single_guest_.load(std::memory_order_acquire)) {
+            const auto function = slot(single, layout::size);
+            if (!function) return 0;
+            const std::array<std::uint64_t, 2> arguments{single, address};
+            if (const auto bytes = call(function, arguments)) {
+                if (size) *size = bytes;
+                return single;
+            }
+            return 0;
+        }
         const auto list = zones();
         for (const auto zone : *list) {
             if (zone == system_) continue;
@@ -277,10 +308,25 @@ private:
         return {array_, count};
     }
     void publish(std::shared_ptr<std::vector<std::uint64_t>> next) {
-        default_.store(next->empty() ? system_ : next->front(), std::memory_order_release);
-        guest_zones_.store(std::any_of(next->begin(), next->end(), [this](auto zone) { return zone != system_; }),
-                           std::memory_order_release);
+        const auto def = next->empty() ? system_ : next->front();
+        std::uint64_t only_guest = 0;
+        std::size_t guest_count = 0;
+        for (const auto zone : *next) {
+            if (zone != system_) {
+                only_guest = zone;
+                ++guest_count;
+            }
+        }
+        const auto single = guest_count == 1 ? only_guest : 0;
+        default_.store(def, std::memory_order_release);
+        guest_zones_.store(guest_count != 0, std::memory_order_release);
+        single_guest_.store(single, std::memory_order_release);
         zones_ = std::move(next);
+        if (fast_state_) {
+            auto& memory = context_.calling_engine();
+            memory.write64(fast_state_ + 0, def);
+            memory.write64(fast_state_ + 16, has_bloom_ ? single : 0);
+        }
         static_cast<void>(fill(*zones_));
     }
 
@@ -289,6 +335,9 @@ private:
     const std::uint64_t system_;
     std::atomic<std::uint64_t> default_;
     std::atomic<bool> guest_zones_{};
+    std::atomic<std::uint64_t> single_guest_{};
+    const std::uint64_t fast_state_{};
+    const bool has_bloom_{};
     mutable std::mutex mutex_;
     std::shared_ptr<const std::vector<std::uint64_t>> zones_;
     std::mutex array_mutex_;
@@ -415,24 +464,133 @@ void complete_system_zone(ProcessContext& context, const std::shared_ptr<Zones>&
 } // namespace
 
 void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t system_zone) {
-    auto zones = std::make_shared<Zones>(context, std::move(heap), system_zone);
+    // Guest fast-path state (576 bytes, 64-byte aligned):
+    //   +0  default_zone  +8 system_zone  +16 single_guest  +24 reserved
+    //   +32 host_bloom[64] (4096-bit monotonic filter of HostHeap 64 KiB buckets).
+    // When a guest malloc zone (PartitionAlloc in Chrome) is registered, hot
+    // malloc/calloc/valloc/free/realloc/malloc_size/malloc_zone_* calls dispatch
+    // directly into the guest zone in pure ARM64 without a host transition.
+    const bool use_fast_paths = context.fast_path_allowed("_malloc");
+    std::uint64_t fast_state = 0;
+    bool has_bloom = false;
+    if (use_fast_paths) {
+        fast_state = context.allocate_guest(576, 64);
+        auto& memory = context.main_engine();
+        memory.fill_bytes(fast_state, 0, 576);
+        memory.write64(fast_state + 0, system_zone);
+        memory.write64(fast_state + 8, system_zone);
+        if (heap.observe_allocations) {
+            auto bloom = std::make_shared<HostBloom>();
+            bloom->guest_bloom = fast_state + 32;
+            bloom->context = &context;
+            heap.observe_allocations([bloom = std::move(bloom)](std::uint64_t address) { bloom->mark(address); });
+            has_bloom = true;
+        }
+    }
+    auto zones = std::make_shared<Zones>(context, std::move(heap), system_zone, fast_state, has_bloom);
     complete_system_zone(context, zones);
     using Operation = std::function<std::uint64_t(transmute::CpuState&, transmute::GuestMemory&)>;
     // A failed allocation returns 0 with errno ENOMEM.
     auto* process = &context;
-    const auto install = [process](const char* name, Operation operation) {
-        return process->install_function(name, [process, operation = std::move(operation)](auto& s, auto& m) {
-            try { s.x[0] = operation(s, m); }
-            catch (const std::bad_alloc&) { process->set_errno(enomem); s.x[0] = 0; }
-        });
+    const auto install = [process](const char* name, Operation operation, const char* library = nullptr) {
+        return process->install_function(
+            name,
+            [process, operation = std::move(operation)](auto& s, auto& m) {
+                try { s.x[0] = operation(s, m); }
+                catch (const std::bad_alloc&) { process->set_errno(enomem); s.x[0] = 0; }
+            },
+            library ? std::string(library) : std::string(libsystem));
     };
+    std::uint64_t fast_page = 0, fast_cursor = 0;
+    const auto emit_fast = [&](std::span<const std::uint32_t> code, std::uint64_t state_addr,
+                               std::optional<std::uint64_t> slow_host) {
+        auto& memory = context.main_engine();
+        if (!fast_page) {
+            fast_page = context.allocate_guest(2048, 16);
+            fast_cursor = fast_page;
+        }
+        const auto start = (fast_cursor + 15) & ~std::uint64_t{15};
+        for (std::size_t i = 0; i < code.size(); ++i) memory.write32(start + i * 4, code[i]);
+        auto end = start + code.size() * 4;
+        memory.write64(end, state_addr);
+        end += 8;
+        if (slow_host) {
+            memory.write64(end, *slow_host);
+            end += 8;
+        }
+        fast_cursor = end;
+        return start;
+    };
+    const auto install_fast = [&](const char* export_name, const char* slow_name,
+                                  std::span<const std::uint32_t> code, Operation operation) -> std::uint64_t {
+        if (!use_fast_paths || !context.fast_path_allowed(export_name)) return install(export_name, std::move(operation));
+        const auto slow = install(slow_name, std::move(operation), "alchemy.internal");
+        const auto stub = emit_fast(code, fast_state, slow);
+        context.install_export(std::string(libsystem), export_name, {stub});
+        return slow;
+    };
+
+    // Clang-verified ARM64 fast paths (see design above; literal pool: [state, slow_host]).
+    static constexpr std::array<std::uint32_t, 4> kFpDefaultZone{
+        0x58000090u, 0xf9400200u, 0xd65f03c0u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 12> kFpMalloc{
+        0x58000190u, 0xa9403e11u, 0xeb0f023fu, 0x540000c0u, 0xf9400e30u, 0xb4000090u,
+        0xaa0003e1u, 0xaa1103e0u, 0xd61f0200u, 0x580000b0u, 0xd61f0200u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 12> kFpCalloc{
+        0x58000190u, 0xa9403e11u, 0xeb0f023fu, 0x540000e0u, 0xf9401230u, 0xb40000b0u,
+        0xaa0103e2u, 0xaa0003e1u, 0xaa1103e0u, 0xd61f0200u, 0x58000090u, 0xd61f0200u};
+    static constexpr std::array<std::uint32_t, 12> kFpValloc{
+        0x58000190u, 0xa9403e11u, 0xeb0f023fu, 0x540000c0u, 0xf9401630u, 0xb4000090u,
+        0xaa0003e1u, 0xaa1103e0u, 0xd61f0200u, 0x580000b0u, 0xd61f0200u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 12> kFpZoneMalloc{
+        0x58000190u, 0xb5000040u, 0xf9400200u, 0xf9400611u, 0xeb11001fu, 0x54000080u,
+        0xf9400c10u, 0xb4000050u, 0xd61f0200u, 0x580000b0u, 0xd61f0200u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 12> kFpZoneCalloc{
+        0x58000190u, 0xb5000040u, 0xf9400200u, 0xf9400611u, 0xeb11001fu, 0x54000080u,
+        0xf9401010u, 0xb4000050u, 0xd61f0200u, 0x580000b0u, 0xd61f0200u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 12> kFpZoneValloc{
+        0x58000190u, 0xb5000040u, 0xf9400200u, 0xf9400611u, 0xeb11001fu, 0x54000080u,
+        0xf9401410u, 0xb4000050u, 0xd61f0200u, 0x580000b0u, 0xd61f0200u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 12> kFpZoneRealloc{
+        0x58000190u, 0xb5000040u, 0xf9400200u, 0xf9400611u, 0xeb11001fu, 0x54000080u,
+        0xf9401c10u, 0xb4000050u, 0xd61f0200u, 0x580000b0u, 0xd61f0200u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 14> kFpZoneFree{
+        0xb4000141u, 0x580001b0u, 0xb5000040u, 0xf9400200u, 0xf9400611u, 0xeb11001fu, 0x540000a0u,
+        0xf9401810u, 0xb4000070u, 0xd61f0200u, 0xd65f03c0u, 0x580000b0u, 0xd61f0200u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 34> kFpFree{
+        0xb4000400u, 0x5800042fu, 0xf94009eeu, 0xb400036eu, 0xd3506c10u, 0xd346fe11u, 0x910081efu, 0xf87179f1u,
+        0x9ad02631u, 0x370002b1u, 0xf94009d0u, 0xb4000270u, 0xa9be53f3u, 0xf9000bfeu, 0xaa0003f3u, 0xaa0e03f4u,
+        0xaa0003e1u, 0xaa0e03e0u, 0xd63f0200u, 0xb4000100u, 0xf9401a90u, 0xb40000d0u, 0xaa1403e0u, 0xaa1303e1u,
+        0xf9400bfeu, 0xa8c253f3u, 0xd61f0200u, 0xaa1303e0u, 0xf9400bfeu, 0xa8c253f3u, 0x580000d0u, 0xd61f0200u,
+        0xd65f03c0u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 42> kFpRealloc{
+        0x5800054fu, 0xb5000100u, 0xa94039f1u, 0xeb0e023fu, 0x54000480u, 0xf9400e30u, 0xb4000450u, 0xaa1103e0u,
+        0xd61f0200u, 0xf94009eeu, 0xb40003ceu, 0xd3506c10u, 0xd346fe11u, 0x910081efu, 0xf87179f1u, 0x9ad02631u,
+        0x37000311u, 0xf94009d0u, 0xb40002d0u, 0xa9be53f3u, 0xa9017bf5u, 0xaa0003f3u, 0xaa0103f4u, 0xaa0e03f5u,
+        0xaa0003e1u, 0xaa0e03e0u, 0xd63f0200u, 0xb4000120u, 0xf9401eb0u, 0xb40000f0u, 0xaa1503e0u, 0xaa1303e1u,
+        0xaa1403e2u, 0xa9417bf5u, 0xa8c253f3u, 0xd61f0200u, 0xaa1303e0u, 0xaa1403e1u, 0xa9417bf5u, 0xa8c253f3u,
+        0x58000090u, 0xd61f0200u};
+    static constexpr std::array<std::uint32_t, 26> kFpMallocSize{
+        0xb4000300u, 0x5800032fu, 0xf94009eeu, 0xb400026eu, 0xd3506c10u, 0xd346fe11u, 0x910081efu, 0xf87179f1u,
+        0x9ad02631u, 0x370001b1u, 0xf94009d0u, 0xb4000170u, 0xa9bf7bf3u, 0xaa0003f3u, 0xaa0003e1u, 0xaa0e03e0u,
+        0xd63f0200u, 0xb4000060u, 0xa8c17bf3u, 0xd65f03c0u, 0xaa1303e0u, 0xa8c17bf3u, 0x580000d0u, 0xd61f0200u,
+        0xd65f03c0u, 0xd503201fu};
+    static constexpr std::array<std::uint32_t, 30> kFpZoneFromPtr{
+        0xb40003a0u, 0x580003afu, 0xf94009eeu, 0xb400030eu, 0xd3506c10u, 0xd346fe11u, 0x910081efu, 0xf87179f1u,
+        0x9ad02631u, 0x37000251u, 0xf94009d0u, 0xb4000210u, 0xa9be53f3u, 0xf9000bfeu, 0xaa0003f3u, 0xaa0e03f4u,
+        0xaa0003e1u, 0xaa0e03e0u, 0xd63f0200u, 0xb40000a0u, 0xaa1403e0u, 0xf9400bfeu, 0xa8c253f3u, 0xd65f03c0u,
+        0xaa1303e0u, 0xf9400bfeu, 0xa8c253f3u, 0x580000b0u, 0xd61f0200u, 0xd65f03c0u};
 
     // malloc(3): allocation goes to the default zone; free, realloc and
     // malloc_size to the zone that owns the pointer.
-    const auto malloc_call = install("_malloc", [zones](auto& s, auto&) { return zones->zone_malloc(zones->default_zone(), s.x[0]); });
-    const auto calloc_call = install("_calloc", [zones](auto& s, auto&) { return zones->zone_calloc(zones->default_zone(), s.x[0], s.x[1]); });
-    install("_valloc", [zones](auto& s, auto&) { return zones->zone_valloc(zones->default_zone(), s.x[0]); });
-    const auto free_call = install("_free", [zones](auto& s, auto&) { return zones->free_pointer(s.x[0]); });
+    const auto malloc_call = install_fast("_malloc", "__alchemy_malloc_slow", kFpMalloc,
+        [zones](auto& s, auto&) { return zones->zone_malloc(zones->default_zone(), s.x[0]); });
+    const auto calloc_call = install_fast("_calloc", "__alchemy_calloc_slow", kFpCalloc,
+        [zones](auto& s, auto&) { return zones->zone_calloc(zones->default_zone(), s.x[0], s.x[1]); });
+    install_fast("_valloc", "__alchemy_valloc_slow", kFpValloc,
+        [zones](auto& s, auto&) { return zones->zone_valloc(zones->default_zone(), s.x[0]); });
+    const auto free_call = install_fast("_free", "__alchemy_free_slow", kFpFree,
+        [zones](auto& s, auto&) { return zones->free_pointer(s.x[0]); });
     // Engines that run provider leaves (fx) take malloc, calloc and free
     // from translated code without the handler while the host heap can
     // (Zones::malloc_leaf); operator new and delete are the guest libc++'s
@@ -446,14 +604,16 @@ void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t 
         context.set_call_leaf(calloc_call, "_calloc", &Zones::calloc_leaf, zones.get());
         context.set_call_leaf(free_call, "_free", &Zones::free_leaf, zones.get());
     }
-    install("_realloc", [zones](auto& s, auto&) { return zones->realloc_pointer(s.x[0], s.x[1]); });
+    install_fast("_realloc", "__alchemy_realloc_slow", kFpRealloc,
+        [zones](auto& s, auto&) { return zones->realloc_pointer(s.x[0], s.x[1]); });
     // reallocf frees the old block when the reallocation fails.
     install("_reallocf", [zones](auto& s, auto&) {
         const auto result = zones->realloc_pointer(s.x[0], s.x[1]);
         if (!result && s.x[1]) static_cast<void>(zones->free_pointer(s.x[0]));
         return result;
     });
-    install("_malloc_size", [zones](auto& s, auto&) { return zones->size_of(s.x[0]); });
+    install_fast("_malloc_size", "__alchemy_malloc_size_slow", kFpMallocSize,
+        [zones](auto& s, auto&) { return zones->size_of(s.x[0]); });
     // posix_memalign returns the error instead of setting errno.
     install("_posix_memalign", [zones, process](auto& s, auto& m) -> std::uint64_t {
         const auto alignment = s.x[1];
@@ -469,7 +629,12 @@ void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t 
     });
 
     // ---- the zone registry ----
-    install("_malloc_default_zone", [zones](auto&, auto&) { return zones->default_zone(); });
+    if (use_fast_paths && context.fast_path_allowed("_malloc_default_zone")) {
+        context.install_export(std::string(libsystem), "_malloc_default_zone",
+                               {emit_fast(kFpDefaultZone, fast_state, std::nullopt)});
+    } else {
+        install("_malloc_default_zone", [zones](auto&, auto&) { return zones->default_zone(); });
+    }
     // The purgeable zone is the system zone: Alchemy has no purgeable memory.
     install("_malloc_default_purgeable_zone", [zones](auto&, auto&) { return zones->system(); });
     install("_malloc_zone_register", [zones](auto& s, auto&) {
@@ -499,7 +664,8 @@ void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t 
         context.install_export(std::string(libsystem), "_malloc_num_zones", {variables + 8, ExportKind::data});
         zones->export_list(variables, variables + 8);
     }
-    install("_malloc_zone_from_ptr", [zones](auto& s, auto&) { return zones->owner(s.x[0]); });
+    install_fast("_malloc_zone_from_ptr", "__alchemy_malloc_zone_from_ptr_slow", kFpZoneFromPtr,
+        [zones](auto& s, auto&) { return zones->owner(s.x[0]); });
     // One shared host heap: a created zone is the system zone, and destroying it frees nothing.
     install("_malloc_create_zone", [zones](auto&, auto&) { return zones->system(); });
     install("_malloc_destroy_zone", [zones](auto& s, auto&) {
@@ -531,11 +697,12 @@ void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t 
     });
 
     // ---- malloc_zone_* calls on one zone ----
-    install("_malloc_zone_malloc", [zones](auto& s, auto&) { return zones->zone_malloc(zone_argument(*zones, s.x[0]), s.x[1]); });
-    install("_malloc_zone_calloc", [zones](auto& s, auto&) {
-        return zones->zone_calloc(zone_argument(*zones, s.x[0]), s.x[1], s.x[2]);
-    });
-    install("_malloc_zone_valloc", [zones](auto& s, auto&) { return zones->zone_valloc(zone_argument(*zones, s.x[0]), s.x[1]); });
+    install_fast("_malloc_zone_malloc", "__alchemy_malloc_zone_malloc_slow", kFpZoneMalloc,
+        [zones](auto& s, auto&) { return zones->zone_malloc(zone_argument(*zones, s.x[0]), s.x[1]); });
+    install_fast("_malloc_zone_calloc", "__alchemy_malloc_zone_calloc_slow", kFpZoneCalloc,
+        [zones](auto& s, auto&) { return zones->zone_calloc(zone_argument(*zones, s.x[0]), s.x[1], s.x[2]); });
+    install_fast("_malloc_zone_valloc", "__alchemy_malloc_zone_valloc_slow", kFpZoneValloc,
+        [zones](auto& s, auto&) { return zones->zone_valloc(zone_argument(*zones, s.x[0]), s.x[1]); });
     install("_malloc_zone_memalign", [zones](auto& s, auto&) {
         return zones->zone_memalign(zone_argument(*zones, s.x[0]), s.x[1], s.x[2]);
     });
@@ -551,11 +718,11 @@ void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t 
     install("_malloc_zone_malloc_with_options_np", with_options);
     install("_malloc_type_zone_malloc_with_options", typed_options);
     install("_malloc_type_zone_malloc_with_options_internal", typed_options);
-    install("_malloc_zone_free", [zones](auto& s, auto&) {
+    install_fast("_malloc_zone_free", "__alchemy_malloc_zone_free_slow", kFpZoneFree, [zones](auto& s, auto&) {
         zones->zone_free(zone_argument(*zones, s.x[0]), s.x[1]);
         return std::uint64_t{0};
     });
-    install("_malloc_zone_realloc", [zones](auto& s, auto&) {
+    install_fast("_malloc_zone_realloc", "__alchemy_malloc_zone_realloc_slow", kFpZoneRealloc, [zones](auto& s, auto&) {
         return zones->zone_realloc(zone_argument(*zones, s.x[0]), s.x[1], s.x[2]);
     });
     // (zone, size, void **results, unsigned count) -> number allocated.
@@ -735,6 +902,7 @@ void install_malloc_zones(ProcessContext& context, HostHeap heap, std::uint64_t 
         const std::array<std::uint64_t, 5> result{total[3], total[0], total[1], 0, total[3] - std::min(total[3], total[1])};
         for (std::size_t index = 0; index < result.size(); ++index) m.write64(s.x[8] + index * 8, result[index]);
     }));
+    if (fast_page) context.main_engine().set_memory_access(fast_page, true, false, true);
 }
 
 } // namespace alchemy::libsystem

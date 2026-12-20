@@ -385,16 +385,18 @@ void test_guest_misc(Fixture& f) {
         require(f.sys("_pthread_cond_timedwait_relative_np", {cond, mutex, wait}) == 60, "relative wait times out");
         require(f.sys("_pthread_mutex_unlock", {mutex}) == 0, "mutex unlock");
     }
-    // A known mutex is not validated again on each lock and unlock (each check was a VirtualQuery under
-    // alchemy-fx); a new address still is.
+    // In-memory normal mutex fast path (lock/trylock/unlock/destroy) and
+    // accessible() check on pthread_mutex_init against an inaccessible page.
     {
         const auto page = f.sys("_mmap", {0, 4096, 3, 0x1002, UINT64_MAX, 0});   // PROT_READ|WRITE, MAP_PRIVATE|ANON
         require(page != UINT64_MAX, "mmap a page");
         require(f.sys("_pthread_mutex_init", {page, 0}) == 0 && f.sys("_pthread_mutex_lock", {page}) == 0, "lock in the page");
-        require(f.sys("_mprotect", {page, 4096, 0}) == 0, "mprotect PROT_NONE");
+        require(f.sys("_pthread_mutex_trylock", {page}) == 16, "locked normal mutex trylock returns EBUSY");
         require(f.sys("_pthread_mutex_unlock", {page}) == 0 && f.sys("_pthread_mutex_lock", {page}) == 0 &&
-                f.sys("_pthread_mutex_unlock", {page}) == 0, "the known mutex works without another check");
-        require(f.sys("_pthread_mutex_lock", {page + 64}) == 22, "a new address in an inaccessible page: EINVAL");
+                f.sys("_pthread_mutex_unlock", {page}) == 0, "normal mutex lock/unlock round trip");
+        require(f.sys("_pthread_mutex_destroy", {page}) == 0, "normal mutex destroy");
+        require(f.sys("_mprotect", {page, 4096, 0}) == 0, "mprotect PROT_NONE");
+        require(f.sys("_pthread_mutex_init", {page + 64, 0}) == 22, "pthread_mutex_init on an inaccessible page: EINVAL");
         require(f.sys("_munmap", {page, 4096}) == 0, "munmap");
     }
     // proc_name: the executable's file name.
