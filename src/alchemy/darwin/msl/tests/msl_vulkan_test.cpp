@@ -386,14 +386,16 @@ void run(Harness& vk) {
     api.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     api.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
                                 stage_descriptor_set(Stage::kernel), 1, &set, 0, nullptr);
-    // dispatchThreadgroups: the grid is groups x threads, uniform.
-    const std::uint32_t uniform_grid[4] = {padded, 1, 1, 0};
-    api.vkCmdPushConstants(commands, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uniform_grid), uniform_grid);
+    // dispatchThreads: with a non-uniform grid (1000 threads, workgroup 64)
+    // on a kernel that uses threadgroup_barrier. Out-of-grid threads in the
+    // tail workgroup must still reach the barrier without deadlocking.
+    const std::uint32_t non_uniform_grid[4] = {element_count, 1, 1, 1};
+    api.vkCmdPushConstants(commands, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(non_uniform_grid),
+                           non_uniform_grid);
     api.vkCmdDispatch(commands, groups, 1, 1);
     // grid_guard twice: dispatchThreads: of element_count threads (non-uniform),
     // then an indirect-style dispatch with no pushed grid.
     api.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, guard_pipeline);
-    const std::uint32_t non_uniform_grid[4] = {element_count, 1, 1, 1};
     api.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
                                 stage_descriptor_set(Stage::kernel), 1, &sets[1], 0, nullptr);
     api.vkCmdPushConstants(commands, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(non_uniform_grid),

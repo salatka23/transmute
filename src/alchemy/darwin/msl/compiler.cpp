@@ -175,9 +175,10 @@ CompileResult compile_uncached(std::string_view source, const CompileOptions& op
         result.diagnostics.push_back(error(std::string("internal: unsupported LLVM IR from the front end: ") + failure.what()));
         return result;
     }
+    detail::StructuredCache structured_cache;
     for (const auto& entry : rewritten.entries) {
         const auto started = std::chrono::steady_clock::now();
-        auto lowered = detail::lower(*module, entry, rewritten.function_constants, options);
+        auto lowered = detail::lower(*module, entry, rewritten.function_constants, options, &structured_cache);
         if (PhaseTimer::enabled())
             std::cerr << "alchemy-msl: lower " << entry.name << ' '
                       << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() << "ms\n";
@@ -294,7 +295,7 @@ std::string compiler_version() {
     // and the front end's version are folded in automatically.
     static const std::string value = [] {
         std::ostringstream out;
-        out << "alchemy-msl 18 stdlib-" << std::hex << detail::stdlib_fingerprint();
+        out << "alchemy-msl 21 stdlib-" << std::hex << detail::stdlib_fingerprint();
         const auto& tools = toolchain();
         if (tools.available) out << ' ' << tools.version;
         return out.str();
