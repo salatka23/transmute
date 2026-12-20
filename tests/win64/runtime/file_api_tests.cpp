@@ -1,0 +1,192 @@
+#include "win64/abi/call.hpp"
+#include "win64/runtime/file_api.hpp"
+#include "win64/runtime/files.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <initializer_list>
+#include <stdexcept>
+
+using namespace transmute::win64;
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr Va path = 0x11000, path2 = 0x11200, data = 0x12000, result = 0x13000, count = 0x13400;
+constexpr Va overlap = 0x13500;
+constexpr Va read_only = 0x80000000u, rw = 0xc0000000u;
+constexpr Va invalid = UINT64_MAX;
+constexpr Va jan_2024 = 133485408000000000ULL; // 2024-01-01 00:00:00 UTC, Monday
+
+void check(bool valid, const char* message) {
+    if (!valid) throw std::runtime_error(message);
+}
+
+struct Scratch {
+    fs::path path;
+    explicit Scratch(const fs::path& base) {
+        path = base / ("win64-api-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        check(fs::create_directory(path), "cannot create scratch directory");
+    }
+    ~Scratch() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+struct Process {
+    Memory memory;
+    Files files;
+    FileApi api;
+    unsigned last{};
+    explicit Process(const fs::path& prefix) : files(prefix), api(files) {
+        memory.map(0x10000, 4 * page_size, Read | Write);
+    }
+    Va operator()(std::string_view name, std::initializer_list<Va> args) {
+        check(FileApi::supports(name), "API missing from support table");
+        Call call(memory, std::span(args.begin(), args.size()));
+        auto response = api.dispatch(name, call);
+        if (!response) throw std::runtime_error("unhandled " + std::string(name));
+        last = call.error();
+        return *response;
+    }
+    template<class T, std::size_t N> void string(Va address, const T (&s)[N]) {
+        memory.write(address, s, sizeof(s));
+    }
+};
+
+void regular_files(Process& p, const fs::path& prefix) {
+    auto& m = p.memory;
+    p.string(path, u"C:\\Данные.txt");
+    p.string(path2, "c:/renamed.BIN");
+    check(p("GetFileAttributesW", {path}) == UINT32_MAX && p.last == 2, "missing attrs");
+    check(p("CreateFileW", {path, read_only, 1, 0, 3, 0, 0}) == invalid && p.last == 2, "OPEN_EXISTING");
+    const auto h = p("CreateFileW", {path, rw, 0, 0, 2, 0x80, 0});
+    check(h >= 0x10000 && h < 0x20000 && !p.last, "CreateFileW failed");
+    check(p("CreateFileW", {path, rw, 0, 0, 2, 0, 0}) == invalid && p.last == 32, "shared truncation");
+    check(p("GetFileType", {h}) == 1, "not a disk handle");
+    p.string(data, "first second");
+    check(p("WriteFile", {h, data, 12, count, 0}) && m.read<unsigned>(count) == 12, "write");
+    check(p("WriteFile", {h, 0x13fff, 2, count, 0}) == 0 && p.last == 998 && !m.read<unsigned>(count),
+          "bad source must fail before writing");
+    check(p("GetFileSize", {h, count}) == 12 && !m.read<unsigned>(count), "file size/high part");
+    check(p("GetFileSizeEx", {h, count}) && m.read<Va>(count) == 12, "file size ex");
+    check(p("SetFilePointer", {h, static_cast<unsigned>(-6), 0, 2}) == 6, "seek signed");
+    check(!p("ReadFile", {h, 0x13fff, 2, count, 0}) && p.last == 998, "bad destination");
+    check(p("ReadFile", {h, result, 10, count, 0}) && m.read<unsigned>(count) == 6, "EOF short read");
+    check(Call(m, {}).narrow(result) == "second", "offset data");
+    check(p("ReadFile", {h, result, 10, count, 0}) && !m.read<unsigned>(count), "EOF read");
+    m.write(overlap + 16, Va{1});
+    check(p("ReadFile", {h, result, 5, count, overlap}) && m.read<Va>(overlap + 8) == 5,
+          "OVERLAPPED read byte count");
+    check(m.read<std::uint32_t>(result) == 0x74737269, "OVERLAPPED offset data");
+    check(p("SetFilePointerEx", {h, 5, count, 0}) && m.read<Va>(count) == 5, "seek ex");
+    check(p("SetEndOfFile", {h}) && p("FlushFileBuffers", {h}), "truncate and flush");
+    m.write(count, jan_2024);
+    check(p("SetFileTime", {h, count, 0, count}) && p("GetFileTime", {h, 0, 0, result}) &&
+          m.read<Va>(result) == jan_2024, "set/get times");
+    check(p("GetFileInformationByHandle", {h, result}) &&
+          m.read<Va>(result+20) == jan_2024 && m.read<unsigned>(result+36) == 5 &&
+          m.read<unsigned>(result+40) == 1 && m.read<unsigned>(result+48), "by-handle guest layout");
+    check(p("CloseHandle", {h}) && !p("CloseHandle", {h}) && p.last == 6, "closed handle");
+    std::string bytes;
+    std::ifstream(prefix / "Данные.txt") >> bytes;
+    check(bytes == "first", "independent host bytes");
+    auto reopened = p("CreateFileW", {path, read_only, 1, 0, 4, 0, 0});
+    check(reopened != invalid && p.last == 183, "OPEN_ALWAYS existing file last error");
+    check(p("CloseHandle", {reopened}), "close reopened");
+    p.string(path2, u"renamed.BIN");
+    check(p("MoveFileW", {path, path2}), "move");
+    p.string(path2, "renamed.bin");
+    check(p("GetFileAttributesExA", {path2, 0, result}) && m.read<unsigned>(result+32) == 5, "attribute data");
+    p.string(path, u"*.bin");
+    const auto find = p("FindFirstFileW", {path, result});
+    check(find != invalid && m.read<unsigned>(result+32) == 5 &&
+          Call(m, {}).wide(result+44) == u"renamed.BIN", "WIN32_FIND_DATAW layout");
+    check(!p("FindNextFileW", {find, result}) && p.last == 18, "find exhaustion");
+    check(p("FindClose", {find}), "find close");
+    p.string(path, u"renamed.bin");
+    const auto stream = p("FindFirstStreamW", {path, 0, result, 0});
+    check(stream != invalid && m.read<Va>(result) == 5 && Call(m, {}).wide(result+8) == u"::$DATA", "stream");
+    check(!p("FindNextStreamW", {stream, result}) && p.last == 38, "stream exhaustion");
+    check(p("FindClose", {stream}), "stream close");
+    check(!p("CreateHardLinkW", {path, path, 0}) && p.last == 50, "hard links explicitly unsupported");
+}
+
+void views(Process& p) {
+    auto& m = p.memory;
+    p.string(path, u"renamed.bin");
+    p.string(path2, u"fixture-snapshot");
+    const auto h = p("CreateFileW", {path, read_only, 1, 0, 3, 0, 0});
+    check(h != invalid, "mapping file open");
+    check(!p("OpenFileMappingW", {4, 0, path2}) && p.last == 2, "nonexistent map");
+    const auto section = p("CreateFileMappingW", {h, 0, 2, 0, 0, path2});
+    check(section && p("CloseHandle", {h}), "mapping creation");
+    const auto duplicate = p("OpenFileMappingW", {4, 0, path2});
+    check(duplicate && p("CloseHandle", {section}), "named mapping");
+    check(!p("MapViewOfFile", {duplicate, 4, 0, 1, 0}) && p.last == 1132, "mapping alignment");
+    const auto view = p("MapViewOfFile", {duplicate, 4, 0, 0, 0});
+    check(view && !(view & 65535) && p("CloseHandle", {duplicate}), "mapped view lifetime");
+    check(m.rights(view) == Read && Call(m, {}).narrow(view) == "first", "mapped content or rights");
+    check(p("UnmapViewOfFile", {view}) && !m.mapped(view), "unmap");
+    check(!p("UnmapViewOfFile", {view}) && p.last == 487, "double unmap");
+    check(p("DeleteFileW", {path}), "delete after unmap");
+}
+
+void time_and_paths(Process& p) {
+    auto& m = p.memory;
+    m.write(data, jan_2024);
+    check(p("FileTimeToSystemTime", {data, result}) &&
+          m.read<std::uint16_t>(result) == 2024 && m.read<std::uint16_t>(result+2) == 1 &&
+          m.read<std::uint16_t>(result+4) == 1 && m.read<std::uint16_t>(result+6) == 1 &&
+          m.read<Va>(result+8) == 0, "SYSTEMTIME layout");
+    check(p("SystemTimeToFileTime", {result, count}) && m.read<Va>(count) == jan_2024, "time reverse");
+    check(p("FileTimeToDosDateTime", {data, result, result+2}) && m.read<unsigned>(result) == 0x5821,
+          "DOS date 2024-01-01");
+    check(p("DosDateTimeToFileTime", {0x5821, 0, result}) && m.read<Va>(result) == jan_2024, "DOS reverse");
+    check(!p("DosDateTimeToFileTime", {0, 0, result}) && p.last == 87, "invalid DOS date");
+    check(p("GetCurrentDirectoryW", {0, 0}) == 4 && p("GetCurrentDirectoryW", {4, result}) == 3 &&
+          Call(m, {}).wide(result) == u"C:\\", "cwd buffer lengths");
+    p.string(path, u"child");
+    check(p("CreateDirectoryW", {path, 0}) && p("SetCurrentDirectoryW", {path}), "enter subdirectory");
+    p.string(path, u".\\file.txt");
+    check(p("GetFullPathNameW", {path, 260, result, count}) == 17 &&
+          Call(m, {}).wide(result) == u"C:\\child\\file.txt" && Call(m, {}).wide(m.read<Va>(count)) == u"file.txt",
+          "full path or file part");
+    check(p("GetLogicalDriveStringsW", {0, 0}) == 5 && p("GetLogicalDriveStringsW", {5, result}) == 4 &&
+          m.read<std::uint16_t>(result+8) == 0, "logical drives MULTI_SZ");
+    check(p("GetDiskFreeSpaceExW", {0, result, result+8, result+16}) &&
+          m.read<Va>(result) <= m.read<Va>(result+8) && m.read<Va>(result+8) > 0, "disk totals");
+    check(p("GetTempPathW", {260, result}) > 0 && Call(m, {}).wide(result).ends_with(u"\\"), "temp path");
+    p.string(path, u"..");
+    check(p("SetCurrentDirectoryW", {path}), "return to root");
+    p.string(path, u"child");
+    check(p("RemoveDirectoryW", {path}), "remove directory");
+    p.string(path, u"..\\outside");
+    check(!p("CreateDirectoryW", {path, 0}) && p.last == 5, "escape");
+}
+
+} // namespace
+
+int main(int argc, char** argv) try {
+    Scratch scratch(argc > 1 ? fs::path(argv[1]) : fs::current_path());
+    const auto root = scratch.path / "drive-c";
+    Process p(root);
+    Va args[]{17};
+    Call other(p.memory, args);
+    for (auto service : {"ReadFile", "WriteFile", "CloseHandle", "GetFileType"})
+        check(!p.api.dispatch(service, other), "stole a non-file service");
+    check(!FileApi::supports("CreateFileXYZ") && !p.api.dispatch("CreateFileXYZ", other), "unsupported name");
+    const auto start = std::chrono::steady_clock::now();
+    regular_files(p, root);
+    views(p);
+    time_and_paths(p);
+    std::printf("file_api_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - start).count());
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "file_api: %s\n", e.what());
+    return 1;
+}

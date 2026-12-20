@@ -6,6 +6,7 @@
 #include <sys/attr.h>
 #include <sys/stat.h>
 #include <sys/stdio.h>
+#include <sys/statvfs.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -187,7 +188,7 @@ void save_attributes(int fd, unsigned attributes) {
 FileInfo metadata(int fd, std::u16string name) {
     auto st = details(fd);
     return {std::move(name), attributes(fd, st), S_ISDIR(st.st_mode) ? 0 : static_cast<std::uint64_t>(st.st_size),
-            ticks(st.st_birthtimespec), ticks(st.st_atimespec), ticks(st.st_mtimespec)};
+            ticks(st.st_birthtimespec), ticks(st.st_atimespec), ticks(st.st_mtimespec), st.st_ino};
 }
 
 struct AccessMode {
@@ -433,6 +434,13 @@ FileInfo Files::info(std::u16string_view path) const {
     std::lock_guard lock(impl_->mutex);
     auto where = impl_->locate(path, true);
     return metadata(where.open().get(), utf16(where.leaf.name));
+}
+
+FileSpace Files::space() const {
+    struct statvfs stats{};
+    if (fstatvfs(impl_->drive.get(), &stats)) fail("drive space");
+    auto unit = static_cast<std::uint64_t>(stats.f_frsize ? stats.f_frsize : stats.f_bsize);
+    return {stats.f_bavail * unit, stats.f_blocks * unit, stats.f_bfree * unit, static_cast<std::uint32_t>(unit)};
 }
 
 std::vector<FileInfo> Files::find(std::u16string_view pattern) const {

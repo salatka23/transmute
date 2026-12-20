@@ -1,5 +1,6 @@
 #include "win64/jit/a64.hpp"
 #include "win64/jit/block.hpp"
+#include "win64/jit/neon.hpp"
 #include "win64/jit/loop.hpp"
 
 #include <bit>
@@ -209,6 +210,14 @@ class Emitter : public a64::Code {
         }
     }
 
+    void vector_memory_access(const Decoded& d, const Operand& o) {
+        address(d, o, 1);
+        mov(0, frame);
+        imm(2, vector_access(d, o));
+        imm(3, d.rip);
+        helper(offsetof(Frame, vector_io));
+        check();
+    }
     void instruction(const Decoded& d, bool live) {
         if (accesses_memory(d)) {
             imm(9, d.rip);
@@ -216,6 +225,11 @@ class Emitter : public a64::Code {
         }
         switch (d.op) {
         case Op::Nop: break;
+        case Op::Simd:
+            if (d.src.kind == Kind::Mem) vector_memory_access(d, d.src);
+            emit_neon(*this, d, cpu, frame);
+            if (d.dst.kind == Kind::Mem) vector_memory_access(d, d.dst);
+            break;
         case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw:
             get(d, d.src, result);
             if (d.op == Op::Movsx || d.op == Op::Cbw)
@@ -301,6 +315,7 @@ public:
 
 bool supported(const Decoded& d) {
     if (d.lock) return false;
+    if (d.op == Op::Simd) return neon_supported(d);
     switch (d.op) {
     case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Lea:
     case Op::Add: case Op::Sub: case Op::Adc: case Op::Sbb: case Op::Cmp: case Op::Test:

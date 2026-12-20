@@ -1,0 +1,231 @@
+#include "win64/runtime/vm.hpp"
+#include "win64/abi/call.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+using namespace transmute::win64;
+
+namespace {
+
+using Word = std::uint32_t;
+using Byte = std::uint8_t;
+constexpr Va output = 0x10000000;
+constexpr Va current = ~Va{};
+constexpr Word reserve = 0x2000, commit = 0x1000, decommit = 0x4000, release = 0x8000;
+constexpr Word readonly = 2, rw = 4, rx = 0x20, rwx = 0x40;
+
+void check(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+
+struct Harness {
+    Memory memory;
+    VirtualMemory vm{memory};
+    Word error{};
+    Harness() { memory.map(output, 0x10000, Read | Write); }
+    Va operator()(std::string_view name, std::initializer_list<Va> args) {
+        Call call(memory, std::span(args.begin(), args.size()));
+        check(VirtualMemory::supports(name), "API missing from GetProcAddress");
+        auto result = vm.dispatch(name, call);
+        check(result.has_value(), "advertised VM API missing");
+        error = call.error();
+        return *result;
+    }
+    void query(Va address, Va allocation, Va size, Word state, Word protection, Word type = 0x20000) {
+        check((*this)("VirtualQuery", {address, output, 48}) == 48, "VirtualQuery length");
+        // Public AMD64 MEMORY_BASIC_INFORMATION offsets.
+        check(memory.read<Va>(output) == (address & ~Va{4095}) &&
+              memory.read<Va>(output + 8) == allocation && memory.read<Va>(output + 24) == size &&
+              memory.read<Word>(output + 32) == state && memory.read<Word>(output + 36) == protection &&
+              memory.read<Word>(output + 40) == type, "MEMORY_BASIC_INFORMATION fields");
+    }
+};
+
+void reservations() {
+    Harness h;
+    auto& m = h.memory;
+    constexpr Va requested = 0x1234500123;
+    constexpr Va base = 0x1234500000;
+    check(h("VirtualAlloc", {requested, 0x3000, reserve, rw}) == base, "reserve rounding");
+    h.query(base + 77, base, 0x4000, reserve, 0);
+    check(m.rights(base) == None && h.memory.read<Word>(output + 16) == rw, "reservation protection");
+    check(!h("VirtualAlloc", {base, 1, reserve | commit, rw}) && h.error == 487, "overlap");
+    check(h("VirtualAlloc", {base + 4095, 2, commit, rw}) == base, "cross-page commit");
+    h.query(base, base, 0x2000, commit, rw);
+    h.query(base + 0x2000, base, 0x2000, reserve, 0);
+
+    m.write(base + 4095, Word{0x55667788});
+    check(h("VirtualAlloc", {base, 4096, commit, rw}) == base &&
+          m.read<Word>(base + 4095) == 0x55667788, "repeated commit erased data");
+    check(!h("VirtualProtect", {base + 0x1fff, 2, rx, output}) &&
+          m.rights(base + 4096) == (Read | Write), "partial protection on reserved page");
+    check(!h("VirtualProtect", {base, 1, rx, 0}) && m.rights(base) == (Read | Write),
+          "changed protection with null output");
+    check(h("VirtualProtect", {base + 4095, 2, rx, output}) && m.read<Word>(output) == rw,
+          "unaligned protection");
+    h.query(base + 31, base, 8192, commit, rx);
+    check(h("VirtualProtect", {base, 1, 0x104, output}) && m.read<Word>(output) == rx, "guard rights");
+    h.query(base, base, 4096, commit, 0x104);
+    try {
+        m.write(base, Word{1});
+        throw std::runtime_error("guard write did not fault");
+    } catch (const MemoryFault& fault) {
+        check(fault.guard && fault.address == base && fault.access == Write, "guard fault metadata");
+    }
+    h.query(base, base, 4096, commit, rw);
+    check(h("VirtualFree", {base + 4096, 4096, decommit}) &&
+          h("VirtualFree", {base + 4096, 4096, decommit}), "repeat decommit");
+    h.query(base + 4096, base, 0x3000, reserve, 0);
+    check(h("VirtualAlloc", {base + 4096, 4096, commit, rw}) == base + 4096 &&
+          m.read<Word>(base + 4095) == 0x88, "recommit must zero only the discarded page");
+    check(h("VirtualProtect", {base, 8192, 1, output}), "PAGE_NOACCESS");
+    h.query(base, base, 8192, commit, 1);
+    check(h("VirtualFree", {base, 0, decommit}), "full decommit");
+    h.query(base, base, 0x4000, reserve, 0);
+    check(!h("VirtualFree", {base + 4096, 0, release}) && !h("VirtualFree", {base, 1, release}),
+          "partial release");
+    check(h("VirtualFree", {base, 0, release}) && !m.mapped(base), "release");
+    check(!h("VirtualAlloc", {base, 4096, commit, rw}) && h.error == 487, "commit without reserve");
+    check(!h("VirtualAlloc", {0, 0, reserve, rw}) &&
+          !h("VirtualAlloc", {0, ~Va{}, reserve, rw}) &&
+          !h("VirtualAlloc", {0, 1, commit | reserve, 3}), "invalid allocation arguments");
+    check(!h("VirtualQuery", {base, output, 47}) &&
+          !h("VirtualQuery", {~Va{}, output, 48}), "invalid query");
+    check(!h("VirtualAllocEx", {44, 0, 1, reserve, rw}) && h.error == 6, "foreign process");
+    const auto automatic = h("VirtualAllocEx", {current, 0, 1, commit, rw});
+    check(automatic && !(automatic & 0xffff), "automatic commit");
+    check(h("VirtualFreeEx", {current, automatic, 0, release}), "free ex");
+}
+
+void external_mappings() {
+    Harness h;
+    constexpr Va image = 0x140000000;
+    h.memory.map(image, 0x5000, Read);
+    h.memory.protect(image + 4096, 8192, Read | Execute);
+    h.vm.register_image(image, 0x5000);
+    h.query(image + 4097, image, 8192, commit, rx, 0x1000000);
+    check(h("VirtualProtect", {image + 4096, 4096, readonly, output}), "protect image text");
+    h.query(image + 4097, image, 4096, commit, readonly, 0x1000000);
+    h.query(output + 8192, output, 0xe000, commit, rw);
+    check(!h("VirtualFree", {image, 0, release}), "direct release of PE mapping");
+    h.vm.unregister_image(image);
+    h.memory.unmap(image, 0x5000);
+    h.memory.map(image + 0x8000, 4096, Read);
+    h.query(image + 0x5010, 0, 0x3000, 0x10000, 0, 0);
+    h.memory.map(image + 0x9000, 4096, Read);
+    check(!h("VirtualProtect", {image + 0x8fff, 2, rw, output}), "spanning adjacent allocations");
+}
+
+void smc() {
+    Harness h;
+    GuestThread t(h.memory, Mode::Jit, 5000);
+    t.cpu.gpr[Rsp] = output + 0x10000;
+    const auto address = h("VirtualAlloc", {0, 0x4000, reserve | commit, rw});
+    check(address && !(address & 0xffff), "JIT allocation");
+    auto patch = [&](Word value) {
+        const std::array<Byte, 6> code{0xb8, static_cast<Byte>(value), static_cast<Byte>(value >> 8), 0, 0, 0xc3};
+        h.memory.write(address, code);
+    };
+    patch(11);
+    check(h("VirtualProtect", {address, 4096, rx, output}), "publish code");
+    check(t.call(address, {}) == 11 && t.call(address, {}) == 11, "first code");
+    check(h("VirtualProtect", {address, 4096, rw, output}), "unpublish code");
+    patch(22);
+    check(h("VirtualProtect", {address, 4096, rx, output}), "republish code");
+    const auto before = h.memory.generation(address);
+    check(h("FlushInstructionCache", {current, address, 6}) && h.memory.generation(address) != before,
+          "flush generation");
+    check(t.call(address, {}) == 22 && h.memory.rights(address + 4096) == (Read | Write), "patched code");
+    check(h("VirtualFree", {address, 0, release}) &&
+          h("VirtualAlloc", {address, 0x4000, reserve | commit, rwx}) == address, "fixed reallocation");
+    patch(4321);
+    check(t.call(address, {}) == 4321, "stale code across unmap");
+    patch(1234);
+    check(t.call(address, {}) == 1234, "stale code after RWX write");
+    const auto& c = t.engine.counters();
+    check(c.jit_blocks >= 5 && c.cache_hits && c.invalidations >= 3 && !c.interpreted && !c.fallback,
+          "SMC did not execute entirely in translated blocks");
+    std::cout << "SMC blocks=" << c.jit_blocks << " invalidations=" << c.invalidations
+              << " fallback=" << c.fallback << '\n';
+}
+
+void heaps() {
+    Harness h;
+    const auto process = h("GetProcessHeap", {});
+    check(process == VirtualMemory::process_heap, "default process heap");
+    const auto heap = h("HeapCreate", {0, 0, 0});
+    check(heap && heap != process, "private heap");
+    const auto p = h("HeapAlloc", {heap, 8, 24});
+    check(p && !(p & 15) && !h.memory.read<Va>(p), "zeroed and aligned");
+    h.memory.write(p + 16, Va{0xabcd});
+    check(h("HeapSize", {heap, 0, p}) == 24 && h("HeapSize", {process, 0, p}) == ~Va{}, "heap ownership");
+    check(!h("HeapReAlloc", {heap, 16, p, 0x20000}) && h.memory.read<Va>(p + 16) == 0xabcd,
+          "in-place-only realloc");
+    const auto q = h("HeapReAlloc", {heap, 8, p, 0x20000});
+    check(q && h.memory.read<Va>(q + 16) == 0xabcd && !h.memory.read<Va>(q + 24) &&
+          !h.memory.read<Va>(q + 0x1fff8), "resizing zeroed heap");
+    check(h("HeapValidate", {heap, 0, q}) && !h("HeapFree", {process, 0, q}) &&
+          h("HeapFree", {heap, 0, q}) && !h("HeapFree", {heap, 0, q}), "heap ownership and double free");
+    check(h("HeapDestroy", {heap}) && !h("HeapDestroy", {process}), "destroy");
+    const auto crt = h("malloc", {1000});
+    h.memory.write(crt, Word{42});
+    check(h("_msize", {crt}) == 1000 && !h("realloc", {crt, ~Va{}}) &&
+          h.memory.read<Word>(crt) == 42, "failed realloc must preserve original");
+    check(!h("realloc", {crt, 0}) && !h("calloc", {Va{1} << 63, 2}), "zero-size or overflow");
+    for (Va alignment = 8; alignment <= 65536; alignment *= 2) {
+        const auto block = h("_aligned_malloc", {alignment + 3, alignment});
+        check(block && !(block % alignment), "aligned allocation");
+        h.memory.write(block, Word{123});
+        const auto larger = h("_aligned_realloc", {block, alignment * 2, alignment});
+        check(larger && !(larger % alignment) && h.memory.read<Word>(larger) == 123, "aligned realloc");
+        h("_aligned_free", {larger});
+    }
+    const auto local = h("LocalAlloc", {0x40, 16});
+    check(local && !h.memory.read<Va>(local) && !h("LocalFree", {local}), "local allocation");
+}
+
+void concurrent_heap() {
+    Harness h;
+    std::atomic<unsigned> failures{};
+    std::vector<std::thread> threads;
+    for (unsigned worker = 1; worker <= 4; ++worker) {
+        threads.emplace_back([&, worker] {
+            for (Va i = 0; i < 1000; ++i) {
+                const auto n = (i * 131 + worker * 11) % 4096 + 8;
+                const auto p = h.vm.allocate(n, true);
+                const auto marker = i | (Va{worker} << 48);
+                if (!p || (p & 15) || h.memory.read<Va>(p)) { ++failures; continue; }
+                h.memory.write(p, marker);
+                const auto q = h.vm.resize(p, n + 333, true);
+                if (!q || h.vm.allocation_size(q) != n + 333 || h.memory.read<Va>(q) != marker ||
+                    h.memory.read<Va>(q + n) || !h.vm.release(q)) ++failures;
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    check(!failures, "concurrent heap damage");
+}
+
+} // namespace
+
+int main() try {
+    const auto start = std::chrono::steady_clock::now();
+    reservations();
+    external_mappings();
+    smc();
+    heaps();
+    concurrent_heap();
+    std::cout << "virtual memory and heap tests passed in "
+              << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
+              << " ms\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "VM tests failed: " << e.what() << '\n';
+    return 1;
+}

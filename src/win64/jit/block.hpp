@@ -9,6 +9,7 @@
 namespace transmute::win64::jit {
 
 struct Frame;
+void vector_memory(Frame*, Va address, unsigned access, Va rip) noexcept;
 using Entry = std::uint64_t (*)(Cpu*, Frame*);
 using FlagFn = Va (*)(Va, unsigned, Va, Va, Va);
 using ConditionFn = bool (*)(Va, std::uint8_t);
@@ -24,6 +25,8 @@ struct Frame {
     ConditionFn test;
     Va failed{};
     Va budget{};
+    void (*vector_io)(Frame*, Va, unsigned, Va){vector_memory};
+    alignas(16) std::uint8_t vector_scratch[32]{};
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);

@@ -1,0 +1,528 @@
+#include "win64/runtime/file_api.hpp"
+
+#include "win64/abi/call.hpp"
+#include "win64/runtime/files.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <variant>
+
+namespace transmute::win64 {
+namespace {
+
+using Dword = std::uint32_t;
+using Word = std::uint16_t;
+using FilePtr = std::shared_ptr<File>;
+constexpr Va first_handle = 0x10000, handle_limit = 0x20000;
+constexpr Va view_base = 0x300000000000, view_limit = 0x310000000000;
+
+constexpr std::string_view paired[]{
+    "CreateFile", "GetFileAttributes", "GetFileAttributesEx", "SetFileAttributes", "CreateDirectory",
+    "RemoveDirectory", "DeleteFile", "MoveFile", "MoveFileEx", "MoveFileWithProgress", "CopyFile",
+    "CreateHardLink", "FindFirstFile", "FindFirstFileEx", "FindNextFile", "GetFullPathName",
+    "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetLogicalDriveStrings", "GetDriveType",
+    "GetDiskFreeSpace", "GetDiskFreeSpaceEx", "CreateFileMapping", "OpenFileMapping",
+    "GetFileSecurity", "SetFileSecurity"
+};
+constexpr std::string_view plain[]{
+    "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
+    "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
+    "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
+    "MapViewOfFile", "UnmapViewOfFile", "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
+    "FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToDosDateTime", "DosDateTimeToFileTime",
+    "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime"
+};
+
+std::string_view operation(std::string_view name) {
+    if (std::ranges::find(plain, name) != std::end(plain)) return name;
+    if (!name.ends_with('A') && !name.ends_with('W')) return {};
+    name.remove_suffix(1);
+    return std::ranges::find(paired, name) != std::end(paired) ? name : std::string_view{};
+}
+
+Va failure(std::string_view op) {
+    if (op == "CreateFile" || op.starts_with("FindFirst")) return UINT64_MAX;
+    if (op == "GetFileAttributes" || op == "GetFileSize" || op == "SetFilePointer") return UINT32_MAX;
+    if (op == "GetDriveType") return 1; // DRIVE_NO_ROOT_DIR
+    return 0;
+}
+
+void check_range(Memory& memory, Va address, Va length, unsigned access) {
+    if (!length) return;
+    if (!address || length > UINT64_MAX - address) throw FileError(998, "invalid guest buffer");
+    const auto end = address + length;
+    for (Va p = address; p < end;) {
+        if ((memory.rights(p) & (access | Guard)) != access) throw FileError(998, "invalid guest buffer");
+        p += page_size - (p & (page_size - 1));
+    }
+}
+
+struct Request {
+    Call& call;
+    bool wide;
+    Va arg(unsigned index) const { return call.arg(index); }
+    Dword dword(unsigned index) const { return static_cast<Dword>(arg(index)); }
+    std::u16string path(unsigned index) const {
+        if (!arg(index)) throw FileError(123, "missing file name");
+        return wide ? call.wide(arg(index)) : utf16(call.narrow(arg(index)));
+    }
+    template<class T> void output(unsigned index, const T& value) const {
+        if (arg(index)) call.memory.write(arg(index), value);
+    }
+    Va string(std::u16string_view text, Dword capacity, Va result, Va part = 0) const {
+        const auto narrow = wide ? std::string{} : utf8(text);
+        const auto length = wide ? text.size() : narrow.size();
+        if (capacity <= length) return length + 1;
+        if (part) check_range(call.memory, part, sizeof(Va), Write);
+        // Build a terminated copy so a short/guarded buffer cannot leave a
+        // partial write, including the final NUL of a drive-list MULTI_SZ.
+        if (wide) {
+            const std::u16string terminated(text);
+            call.memory.write(result, terminated.c_str(), (length + 1) * sizeof(char16_t));
+        } else call.memory.write(result, narrow.c_str(), length + 1);
+        if (part) {
+            const auto offset = wide ? text.rfind(u'\\') + 1 : narrow.rfind('\\') + 1;
+            const Va address = offset == length ? 0 : result + offset * (wide ? 2 : 1);
+            call.memory.write(part, address);
+        }
+        return length;
+    }
+};
+
+// Windows metadata structures have 4-byte alignment for FILETIME, unlike
+// Darwin's uint64_t. Write explicit guest offsets in a single checked copy.
+enum class Layout { attributes, handle, find_ansi, find_wide };
+
+void write_info(Memory& memory, Va address, const FileInfo& info, Layout layout) {
+    std::array<std::byte, 592> result{};
+    auto put = [&](unsigned offset, auto value) {
+        std::memcpy(result.data() + offset, &value, sizeof(value));
+    };
+    put(0, info.attributes);
+    put(4, info.creation_time);
+    put(12, info.access_time);
+    put(20, info.write_time);
+    const auto size_offset = layout == Layout::handle ? 32 : 28;
+    put(size_offset, static_cast<Dword>(info.size >> 32));
+    put(size_offset + 4, static_cast<Dword>(info.size));
+    std::size_t length = 36;
+    if (layout == Layout::handle) {
+        put(28, 0x54524e53u); // virtual C: volume
+        put(40, 1u);
+        put(44, static_cast<Dword>(info.index >> 32));
+        put(48, static_cast<Dword>(info.index));
+        length = 52;
+    } else if (layout == Layout::find_wide) {
+        if (info.name.size() >= 260) throw FileError(206, "find name too long");
+        std::memcpy(result.data() + 44, info.name.data(), info.name.size() * 2);
+        length = 592;
+    } else if (layout == Layout::find_ansi) {
+        const auto name = utf8(info.name);
+        if (name.size() >= 260) throw FileError(206, "find name too long");
+        std::memcpy(result.data() + 44, name.data(), name.size());
+        length = 320;
+    }
+    memory.write(address, result.data(), length);
+}
+
+// FILETIME counts 100 ns units since 1601-01-01. The guest timezone is UTC,
+// independent of the current date and the user's Darwin timezone.
+using SystemTime = std::array<Word, 8>;
+constexpr std::chrono::sys_days epoch = std::chrono::year{1601}/1/1;
+constexpr Va day_ticks = 86400ULL * 10000000;
+SystemTime system_time(Va ticks) {
+    using namespace std::chrono;
+    if (ticks > INT64_MAX) throw FileError(87, "invalid FILETIME");
+    const auto day = epoch + days{static_cast<int>(ticks / day_ticks)};
+    const year_month_day date{day};
+    const auto ms = ticks % day_ticks / 10000;
+    return {static_cast<Word>(int(date.year())), static_cast<Word>(unsigned(date.month())),
+            static_cast<Word>(weekday{day}.c_encoding()), static_cast<Word>(unsigned(date.day())),
+            static_cast<Word>(ms / 3600000), static_cast<Word>(ms / 60000 % 60),
+            static_cast<Word>(ms / 1000 % 60), static_cast<Word>(ms % 1000)};
+}
+
+Va file_time(const SystemTime& fields) {
+    using namespace std::chrono;
+    const auto date = year{fields[0]}/month{fields[1]}/day{fields[3]};
+    if (fields[0] < 1601 || fields[0] > 30827 || fields[1] > 12 || fields[3] > 31 || !date.ok() ||
+        fields[4] > 23 || fields[5] > 59 || fields[6] > 59 || fields[7] > 999)
+        throw FileError(87, "invalid SYSTEMTIME");
+    auto days = (sys_days{date} - epoch).count();
+    Va ms = ((fields[4] * 60u + fields[5]) * 60u + fields[6]) * 1000u + fields[7];
+    return static_cast<Va>(days) * day_ticks + ms * 10000;
+}
+
+Va convert_time(std::string_view op, Request r) {
+    auto& m = r.call.memory;
+    if (op == "SystemTimeToFileTime") {
+        m.write(r.arg(1), file_time(m.read<SystemTime>(r.arg(0))));
+    } else if (op == "DosDateTimeToFileTime") {
+        const auto date = static_cast<Word>(r.arg(0)), time = static_cast<Word>(r.arg(1));
+        SystemTime fields{Word(1980 + (date >> 9)), Word((date >> 5) & 15), 0, Word(date & 31),
+                          Word(time >> 11), Word((time >> 5) & 63), Word((time & 31) * 2), 0};
+        m.write(r.arg(2), file_time(fields));
+    } else {
+        const auto ticks = m.read<Va>(r.arg(0));
+        if (op == "CompareFileTime") {
+            const auto rhs = m.read<Va>(r.arg(1));
+            return ticks < rhs ? UINT32_MAX : ticks > rhs ? 1 : 0;
+        }
+        if (op == "FileTimeToDosDateTime") {
+            const auto t = system_time(ticks);
+            if (t[0] < 1980 || t[0] > 2107) throw FileError(87, "date outside DOS range");
+            m.write(r.arg(1), Word(((t[0] - 1980) << 9) | (t[1] << 5) | t[3]));
+            m.write(r.arg(2), Word((t[4] << 11) | (t[5] << 5) | (t[6] >> 1)));
+        } else if (op == "FileTimeToSystemTime") m.write(r.arg(1), system_time(ticks));
+        else m.write(r.arg(1), ticks); // FILETIME to/from UTC local file time
+    }
+    return 1;
+}
+
+Va transfer(Request r, File& file, bool write) {
+    auto& memory = r.call.memory;
+    const auto bytes = r.dword(2);
+    const auto buffer = r.arg(1), overlap = r.arg(4);
+    if (!overlap && !r.arg(3)) throw FileError(87, "missing I/O byte count");
+    r.output(3, Dword{0});
+    check_range(memory, buffer, bytes, write ? Read : Write);
+    Va offset{};
+    if (overlap) {
+        check_range(memory, overlap, 16, Write);
+        offset = memory.read<Va>(overlap + 16);
+        if (offset > INT64_MAX || bytes > INT64_MAX - offset) throw FileError(87, "invalid file offset");
+    }
+    // Complete ordinary disk I/O synchronously in bounded chunks. Host
+    // pointers never reach the guest and no untrusted count sizes an allocation.
+    std::array<std::byte, 65536> chunk;
+    Dword done{};
+    while (done < bytes) {
+        const auto n = std::min<std::size_t>(bytes - done, chunk.size());
+        std::size_t processed;
+        if (write) {
+            memory.read(buffer + done, chunk.data(), n);
+            processed = overlap ? file.write_at(chunk.data(), n, offset + done) : file.write(chunk.data(), n);
+        } else {
+            processed = overlap ? file.read_at(chunk.data(), n, offset + done) : file.read(chunk.data(), n);
+            memory.write(buffer + done, chunk.data(), processed);
+        }
+        done += static_cast<Dword>(processed);
+        if (processed < n) break;
+    }
+    if (overlap) {
+        memory.write(overlap, Va{0});
+        memory.write(overlap + 8, Va{done});
+    }
+    r.output(3, done);
+    return 1;
+}
+
+struct Search {
+    std::vector<FileInfo> entries;
+    std::size_t next{1};
+    bool stream{};
+};
+
+struct Section {
+    FilePtr file;
+    Va size;
+};
+using SectionPtr = std::shared_ptr<Section>;
+using Handle = std::variant<FilePtr, Search, SectionPtr>;
+
+struct View {
+    SectionPtr section;
+    std::size_t length;
+};
+
+} // namespace
+
+struct FileApi::Impl {
+    Files& files;
+    std::mutex mutex;
+    std::map<Va, Handle> handles;
+    std::map<std::u16string, std::weak_ptr<Section>> named;
+    std::map<Va, View> views;
+    Va next_handle{first_handle}, next_view{view_base};
+    bool ansi{true}; // both virtual code pages use UTF-8
+
+    explicit Impl(Files& files) : files(files) {}
+
+    Va add(Handle object) {
+        if (handles.size() >= handle_limit - first_handle) throw FileError(4, "file handle table full");
+        for (;;) {
+            auto token = next_handle++;
+            if (next_handle == handle_limit) next_handle = first_handle;
+            if (handles.try_emplace(token, std::move(object)).second) return token;
+        }
+    }
+
+    template<class T> T& get(Va token) {
+        auto it = handles.find(token);
+        if (it == handles.end() || !std::holds_alternative<T>(it->second)) throw FileError(6, "bad file handle");
+        return std::get<T>(it->second);
+    }
+
+    Va section(std::string_view op, Request r) {
+        auto& m = r.call.memory;
+        if (op == "UnmapViewOfFile") {
+            auto it = views.find(r.arg(0));
+            if (it == views.end()) throw FileError(487, "unknown file view");
+            m.unmap(it->first, it->second.length);
+            views.erase(it);
+            return 1;
+        }
+        if (op == "CreateFileMapping" || op == "OpenFileMapping") {
+            const bool create = op == "CreateFileMapping";
+            const unsigned name_arg = create ? 5 : 2;
+            auto key = r.arg(name_arg) ? r.path(name_arg) : std::u16string{};
+            if (!create && r.dword(0) != 4) throw FileError(5, "read-only mapping");
+            if (!key.empty()) {
+                auto found = named.find(key);
+                if (found != named.end()) {
+                    if (auto existing = found->second.lock()) {
+                        if (create) r.call.error(183);
+                        return add(existing);
+                    }
+                    named.erase(found);
+                }
+            }
+            if (!create) throw FileError(2, "named section missing");
+            if ((r.dword(2) & ~0x08000000u) != 2 || r.arg(0) == UINT64_MAX)
+                throw FileError(50, "only read-only disk sections are implemented");
+            auto file = get<FilePtr>(r.arg(0));
+            char probe{};
+            file->read_at(&probe, 0, 0); // validate FILE_READ_DATA even before the first view
+            const auto available = file->size();
+            const auto requested = (Va{r.dword(3)} << 32) | r.dword(4);
+            if (!available) throw FileError(1006, "empty file");
+            if (requested > available) throw FileError(5, "section larger than file");
+            auto object = std::make_shared<Section>(Section{file, requested ? requested : available});
+            if (!key.empty()) named[key] = object;
+            r.call.error(0);
+            return add(object);
+        }
+        auto object = get<SectionPtr>(r.arg(0));
+        if (r.dword(1) != 4) throw FileError(5, "read-only mapping");
+        const auto offset = (Va{r.dword(2)} << 32) | r.dword(3);
+        if (offset & 65535) throw FileError(1132, "unaligned view offset");
+        if (offset >= object->size || r.arg(4) > object->size - offset) throw FileError(87, "invalid view range");
+        const auto bytes = r.arg(4) ? r.arg(4) : object->size - offset;
+        // A view is a read-only guest snapshot. Handle lifetime is separate
+        // from the view. Coherent writable mappings need a shared VM backing.
+        if (bytes > view_limit - next_view) throw FileError(8, "file mapping address space exhausted");
+        const auto length = (bytes + page_size - 1) & ~(page_size - 1);
+        const auto base = next_view;
+        next_view += (length + 65535) & ~Va{65535};
+        m.map(base, length, Read | Write);
+        try {
+            std::array<std::byte, 65536> chunk;
+            for (Va pos = 0; pos < bytes;) {
+                const auto n = std::min<std::size_t>(bytes - pos, chunk.size());
+                if (object->file->read_at(chunk.data(), n, offset + pos) != n)
+                    throw FileError(38, "mapping source truncated");
+                m.write(base + pos, chunk.data(), n);
+                pos += n;
+            }
+            m.protect(base, length, Read);
+            views.emplace(base, View{object, length});
+        } catch (...) {
+            m.unmap(base, length);
+            throw;
+        }
+        return base;
+    }
+
+    Va search(std::string_view op, Request r) {
+        auto& m = r.call.memory;
+        const auto layout = r.wide ? Layout::find_wide : Layout::find_ansi;
+        if (op == "FindFirstStreamW") {
+            if (r.dword(1) != 0 || r.dword(3)) throw FileError(87, "invalid stream search");
+            auto info = files.info(r.path(0));
+            if (info.attributes & 0x10) throw FileError(38, "directory has no data stream");
+            std::array<std::byte, 600> data{};
+            constexpr char16_t name[] = u"::$DATA";
+            std::memcpy(data.data(), &info.size, sizeof(info.size));
+            std::memcpy(data.data() + 8, name, sizeof(name));
+            m.write(r.arg(2), data);
+            return add(Search{{}, 0, true});
+        }
+        if (op == "FindFirstFile" || op == "FindFirstFileEx") {
+            const bool extended = op == "FindFirstFileEx";
+            if (extended && (r.dword(1) > 1 || r.dword(3) > 1 || (r.dword(5) & ~2u)))
+                throw FileError(87, "unsupported search flags");
+            auto entries = files.find(r.path(0));
+            if (extended && r.dword(3) == 1) {
+                std::erase_if(entries, [](const auto& entry) { return !(entry.attributes & 0x10); });
+                if (entries.empty()) throw FileError(2, "no matching directories");
+            }
+            write_info(m, r.arg(extended ? 2 : 1), entries.front(), layout);
+            return add(Search{std::move(entries)});
+        }
+        auto& search = get<Search>(r.arg(0));
+        if (op == "FindClose") {
+            handles.erase(r.arg(0));
+            return 1;
+        }
+        if (search.stream != (op == "FindNextStreamW")) throw FileError(6, "wrong search type");
+        if (search.next >= search.entries.size()) throw FileError(search.stream ? 38 : 18, "end of search");
+        write_info(m, r.arg(1), search.entries[search.next], layout);
+        ++search.next;
+        return 1;
+    }
+
+    Va disk(std::string_view op, Request r) {
+        if (op == "GetLogicalDrives") return 4;
+        if (op == "GetLogicalDriveStrings") return r.string({u"C:\\\0", 4}, r.dword(0), r.arg(1));
+        if (op == "GetCurrentDirectory") return r.string(files.current_directory(), r.dword(0), r.arg(1));
+        if (op == "SetCurrentDirectory") {
+            files.set_current_directory(r.path(0));
+            return 1;
+        }
+        if (op == "GetFullPathName") return r.string(files.absolute(r.path(0)), r.dword(1), r.arg(2), r.arg(3));
+        if (op == "GetTempPath") {
+            constexpr auto temp = u"C:\\Temp\\";
+            try { files.make_directory(temp); }
+            catch (const FileError& e) {
+                if (e.code != 183 || !(files.info(temp).attributes & 0x10)) throw;
+            }
+            return r.string(temp, r.dword(0), r.arg(1));
+        }
+        if (r.arg(0) && !(files.info(r.path(0)).attributes & 0x10)) throw FileError(267, "not a directory");
+        if (op == "GetDriveType") return 3;
+        const auto space = files.space();
+        if (op == "GetDiskFreeSpaceEx") {
+            r.output(1, space.available);
+            r.output(2, space.total);
+            r.output(3, space.free);
+        } else {
+            const auto unit = std::max(512u, space.allocation_unit);
+            r.output(1, unit / 512);
+            r.output(2, 512u);
+            r.output(3, Dword(std::min<Va>(UINT32_MAX, space.available / unit)));
+            r.output(4, Dword(std::min<Va>(UINT32_MAX, space.total / unit)));
+        }
+        return 1;
+    }
+
+    Va on_handle(std::string_view op, Request r) {
+        auto& m = r.call.memory;
+        if (op == "CloseHandle") {
+            auto it = handles.find(r.arg(0));
+            if (it == handles.end() || std::holds_alternative<Search>(it->second)) throw FileError(6, "bad handle");
+            handles.erase(it);
+            return 1;
+        }
+        auto& file = *get<FilePtr>(r.arg(0));
+        if (op == "GetFileType") return 1;
+        if (op == "ReadFile" || op == "WriteFile") return transfer(r, file, op == "WriteFile");
+        if (op == "GetFileSize") {
+            const auto size = file.size();
+            r.output(1, Dword(size >> 32));
+            if (Dword(size) == UINT32_MAX) r.call.error(0);
+            return Dword(size);
+        }
+        if (op == "GetFileSizeEx") m.write(r.arg(1), file.size());
+        else if (op == "SetEndOfFile") file.truncate();
+        else if (op == "FlushFileBuffers") file.flush();
+        else if (op == "GetFileInformationByHandle") write_info(m, r.arg(1), file.info(), Layout::handle);
+        else if (op == "SetFilePointerEx" || op == "SetFilePointer") {
+            const bool extended = op == "SetFilePointerEx";
+            if (r.arg(2)) check_range(m, r.arg(2), extended ? 8 : 4, Write);
+            auto distance = std::bit_cast<std::int64_t>(r.arg(1));
+            if (!extended) {
+                if (r.arg(2)) {
+                    const auto high = m.read<Dword>(r.arg(2));
+                    distance = std::bit_cast<std::int64_t>((Va{high} << 32) | r.dword(1));
+                } else distance = std::bit_cast<std::int32_t>(r.dword(1));
+            }
+            const auto pos = file.seek(distance, r.dword(3));
+            if (extended) r.output(2, pos);
+            else {
+                r.output(2, Dword(pos >> 32));
+                if (Dword(pos) == UINT32_MAX) r.call.error(0);
+                return Dword(pos);
+            }
+        } else if (op == "SetFileTime") {
+            auto time = [&](unsigned i) { return r.arg(i) ? m.read<Va>(r.arg(i)) : Va{}; };
+            file.set_times(time(1), time(2), time(3));
+        } else if (op == "GetFileTime") {
+            const auto info = file.info();
+            r.output(1, info.creation_time);
+            r.output(2, info.access_time);
+            r.output(3, info.write_time);
+        } else if (op == "DeviceIoControl") throw FileError(1, "unsupported disk control");
+        else throw std::logic_error("file service missing dispatch");
+        return 1;
+    }
+
+    Va invoke(std::string_view op, Request r) {
+        if (op.starts_with("Find")) return search(op, r);
+        if (op.ends_with("FileMapping") || op.ends_with("ViewOfFile")) return section(op, r);
+        if (op.ends_with("CurrentDirectory") || op.starts_with("GetLogicalDrive") ||
+            op.starts_with("GetDiskFreeSpace") || op == "GetDriveType" || op == "GetFullPathName" ||
+            op == "GetTempPath") return disk(op, r);
+        if (op == "AreFileApisANSI") return ansi;
+        if (op == "SetFileApisToOEM" || op == "SetFileApisToANSI") {
+            ansi = op == "SetFileApisToANSI";
+            return 0;
+        }
+        if (op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
+            op == "LocalFileTimeToFileTime" || op == "CompareFileTime") return convert_time(op, r);
+        if (op == "CreateFile") {
+            auto object = files.open(r.path(0), r.dword(1), r.dword(2), r.dword(4), r.dword(5));
+            if (r.dword(4) == 2 || r.dword(4) == 4) r.call.error(object->existed() ? 183 : 0);
+            return add(std::move(object));
+        }
+        if (op == "CreateDirectory") files.make_directory(r.path(0));
+        else if (op == "RemoveDirectory" || op == "DeleteFile") files.remove(r.path(0), op == "RemoveDirectory");
+        else if (op == "GetFileAttributes") return files.info(r.path(0)).attributes;
+        else if (op == "GetFileAttributesEx") {
+            if (r.dword(1) != 0) throw FileError(87, "invalid attribute info level");
+            write_info(r.call.memory, r.arg(2), files.info(r.path(0)), Layout::attributes);
+        } else if (op == "SetFileAttributes") files.set_attributes(r.path(0), r.dword(1));
+        else if (op == "MoveFile" || op == "MoveFileEx" || op == "MoveFileWithProgress") {
+            // All files live on one drive and rename never has to copy bytes.
+            const auto flags = op == "MoveFile" ? 0u : r.dword(op == "MoveFileEx" ? 2 : 4);
+            if (flags & ~0xbu) throw FileError(50, "unsupported move operation");
+            files.move(r.path(0), r.path(1), flags & 1);
+        } else if (op == "CopyFile") files.copy(r.path(0), r.path(1), r.dword(2));
+        else if (op == "CreateHardLink" || op == "GetFileSecurity" || op == "SetFileSecurity")
+            throw FileError(50, "hard links and host ACLs are unsupported");
+        else return on_handle(op, r);
+        return 1;
+    }
+};
+
+FileApi::FileApi(Files& files) : impl_(std::make_unique<Impl>(files)) {}
+FileApi::~FileApi() = default;
+
+bool FileApi::supports(std::string_view name) { return !operation(name).empty(); }
+
+std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
+    const auto op = operation(name);
+    if (op.empty()) return std::nullopt;
+    try {
+        if (op == "CloseHandle" || op == "ReadFile" || op == "WriteFile" ||
+            op == "GetFileType" || op == "FlushFileBuffers") {
+            const auto handle = call.arg(0);
+            if (handle < first_handle || handle >= handle_limit) return std::nullopt;
+        }
+        std::lock_guard lock(impl_->mutex);
+        return impl_->invoke(op, Request{call, name.ends_with('W')});
+    } catch (const FileError& e) {
+        call.error(e.code);
+    } catch (const MemoryFault&) {
+        call.error(998); // ERROR_NOACCESS
+    } catch (const std::bad_alloc&) {
+        call.error(8);
+    }
+    return failure(op);
+}
+
+} // namespace transmute::win64

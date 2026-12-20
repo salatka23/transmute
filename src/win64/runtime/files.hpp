@@ -26,6 +26,12 @@ struct FileInfo {
     std::uint32_t attributes{};
     std::uint64_t size{};
     std::uint64_t creation_time{}, access_time{}, write_time{}; // FILETIME ticks
+    std::uint64_t index{};
+};
+
+struct FileSpace {
+    std::uint64_t available{}, total{}, free{};
+    std::uint32_t allocation_unit{};
 };
 
 class File {
@@ -65,6 +71,7 @@ public:
     std::shared_ptr<File> open(std::u16string_view path, std::uint32_t access,
                                std::uint32_t share, std::uint32_t disposition, std::uint32_t flags = 0);
     FileInfo info(std::u16string_view path) const;
+    FileSpace space() const;
     std::vector<FileInfo> find(std::u16string_view pattern) const;
     void move(std::u16string_view from, std::u16string_view to, bool replace = false);
     void copy(std::u16string_view from, std::u16string_view to, bool fail_if_exists);

@@ -1,0 +1,42 @@
+#pragma once
+
+#include "win64/memory.hpp"
+
+#include <optional>
+#include <string_view>
+
+namespace transmute::win64 {
+
+class Call;
+
+// Process-local Windows reservations and heaps. All guest-visible storage
+// uses Memory so interpreter, translated code and native services observe the
+// same permissions, guards and translation generations.
+class VirtualMemory {
+public:
+    static constexpr Va process_heap = 0x20000000000;
+
+    explicit VirtualMemory(Memory& memory);
+    ~VirtualMemory();
+    VirtualMemory(const VirtualMemory&) = delete;
+    VirtualMemory& operator=(const VirtualMemory&) = delete;
+
+    static bool supports(std::string_view name);
+    std::optional<Va> dispatch(std::string_view name, Call& call);
+
+    void register_image(Va base, std::size_t size);
+    void unregister_image(Va base);
+
+    // CRT-like operations against the default process heap. A failed resize
+    // preserves the old block. A zero-sized resize releases a non-null block.
+    Va allocate(std::size_t bytes, bool zero = false);
+    bool release(Va address);
+    Va resize(Va address, std::size_t bytes, bool zero = false);
+    Va allocation_size(Va address) const; // SIZE_T(-1) for an invalid pointer
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace transmute::win64

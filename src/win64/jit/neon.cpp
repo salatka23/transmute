@@ -1,0 +1,275 @@
+#include "win64/jit/neon.hpp"
+
+#include "win64/jit/a64.hpp"
+#include "win64/jit/block.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <stdexcept>
+
+namespace transmute::win64::jit {
+namespace {
+
+using U = std::uint32_t;
+using Code = a64::Code;
+constexpr U store_access = 0x80, aligned_access = 0x40;
+constexpr U scratch = offsetof(Frame, vector_scratch);
+constexpr U vector_at(unsigned reg, unsigned half) {
+    return (half == 0 ? offsetof(Cpu,xmm) : offsetof(Cpu,ymm_hi)) + 16 * reg;
+}
+
+void load_vector(Code& a, U v, U base, U offset, U bits = 128) {
+    if (bits == 32) a.mem(0xbd400000, v, base, offset, 4);
+    else if (bits == 64) a.mem(0xfd400000, v, base, offset, 8);
+    else a.mem(0x3dc00000, v, base, offset, 16);
+}
+
+void store_vector(Code& a, U v, U base, U offset, U bits = 128) {
+    if (bits == 32) a.mem(0xbd000000, v, base, offset, 4);
+    else if (bits == 64) a.mem(0xfd000000, v, base, offset, 8);
+    else a.mem(0x3d800000, v, base, offset, 16);
+}
+
+// Each half of a 256-bit operation uses v0 = first source, v1 = second
+// source, v2 = scratch. The selected encodings all write v0 directly.
+U binary_word(const Decoded& d) {
+    if (d.simd_map == 2) {
+        switch (d.variant) {
+        case 0x661c: return 0x4e20b820; // ABS .16B
+        case 0x661d: return 0x4e60b820;
+        case 0x661e: return 0x4ea0b820;
+        case 0x6629: return 0x6ee18c00; // CMEQ .2D
+        case 0x6637: return 0x4ee13400; // CMGT .2D
+        case 0x6638: return 0x4e216c00; // SMIN .16B
+        case 0x6639: return 0x4ea16c00;
+        case 0x663a: return 0x6e616c00; // UMIN .8H
+        case 0x663b: return 0x6ea16c00;
+        case 0x663c: return 0x4e216400; // SMAX .16B
+        case 0x663d: return 0x4ea16400;
+        case 0x663e: return 0x6e616400; // UMAX .8H
+        case 0x663f: return 0x6ea16400;
+        case 0x6640: return 0x4ea19c00; // MUL .4S
+        default: return 0;
+        }
+    }
+    if (d.simd_map != 1) return 0;
+    const auto size = (d.variant & 3u) << 22;
+    switch (d.variant) {
+    case 0x0054: case 0x6654: case 0x66db: return 0x4e211c00; // AND
+    case 0x0055: case 0x6655: case 0x66df: return 0x4e601c20; // BIC v0,v1,v0
+    case 0x0056: case 0x6656: case 0x66eb: return 0x4ea11c00; // ORR
+    case 0x0057: case 0x6657: case 0x66ef: return 0x6e211c00; // EOR
+    case 0x66fc: case 0x66fd: case 0x66fe: return 0x4e218400 | size; // ADD
+    case 0x66d4: return 0x4ee18400;
+    case 0x66f8: case 0x66f9: case 0x66fa: case 0x66fb: return 0x6e218400 | size; // SUB
+    case 0x6674: case 0x6675: case 0x6676: return 0x6e218c00 | size; // CMEQ
+    case 0x6664: case 0x6665: case 0x6666: return 0x4e213400 | size; // CMGT
+    case 0x6660: case 0x6661: case 0x6662: return 0x4e013800 | size; // ZIP1
+    case 0x6668: case 0x6669: case 0x666a: return 0x4e017800 | size; // ZIP2
+    case 0x666c: case 0x6614: return 0x4ec13800;
+    case 0x666d: case 0x6615: return 0x4ec17800;
+    case 0x0014: return 0x4e813800;
+    case 0x0015: return 0x4e817800;
+    case 0x66d5: return 0x4e619c00; // MUL .8H
+    case 0x66da: return 0x6e216c00; // UMIN .16B
+    case 0x66de: return 0x6e216400; // UMAX .16B
+    case 0x66ea: return 0x4e616c00; // SMIN .8H
+    case 0x66ee: return 0x4e616400; // SMAX .8H
+    case 0x66e0: return 0x6e211400; // URHADD
+    case 0x66e3: return 0x6e611400;
+    case 0x66dc: case 0x66dd: return 0x6e210c00 | size; // UQADD
+    case 0x66d8: case 0x66d9: return 0x6e212c00 | size; // UQSUB
+    case 0x66ec: case 0x66ed: return 0x4e210c00 | size; // SQADD
+    case 0x66e8: case 0x66e9: return 0x4e212c00 | size; // SQSUB
+    default: return 0;
+    }
+}
+
+bool saturating(const Decoded& d) {
+    if (d.simd_map != 1) return false;
+    switch (d.variant) {
+    case 0x6663: case 0x6667: case 0x666b: case 0x66dc: case 0x66dd: case 0x66d8:
+    case 0x66d9: case 0x66ec: case 0x66ed: case 0x66e8: case 0x66e9: return true;
+    default: return false;
+    }
+}
+
+void shift(Code& a, const Decoded& d) {
+    const auto amount = static_cast<unsigned>(d.aux.imm);
+    const auto bits = 16u << (d.variant - 0x6671);
+    if (!amount) return a.emit(0x4ea11c20); // MOV v0,v1
+    if (d.cc == 3 || d.cc == 7) {
+        if (amount >= 16) return a.emit(0x6f00e400); // zero
+        a.emit(0x6f00e402); // MOVI v2.2D,#0
+        if (d.cc == 3) a.emit(0x6e020020 | (amount << 11)); // EXT v0,v1,v2,#n
+        else a.emit(0x6e010040 | ((16 - amount) << 11)); // EXT v0,v2,v1,#(16-n)
+    } else if (d.cc == 4) {
+        a.emit(0x4f000420 | ((2*bits - std::min(amount,bits)) << 16)); // SSHR
+    } else if (amount >= bits) {
+        a.emit(0x6f00e400);
+    } else if (d.cc == 6) {
+        a.emit(0x4f005420 | ((bits + amount) << 16)); // SHL
+    } else {
+        a.emit(0x6f000420 | ((2*bits - amount) << 16)); // USHR
+    }
+}
+
+void shuffle(Code& a, unsigned imm) {
+    std::array<std::uint8_t,16> positions;
+    for (unsigned i = 0; i < 16; ++i) positions[i] = 4*((imm >> (2*(i/4))) & 3) + i%4;
+    const auto halves = std::bit_cast<std::array<std::uint64_t,2>>(positions);
+    a.imm(9, halves[0]);
+    a.imm(10, halves[1]);
+    a.emit(0x9e670122); // FMOV d2,x9
+    a.emit(0x4e181d42); // MOV v2.D[1],x10
+    a.emit(0x4e020020); // TBL v0.16B,{v1.16B},v2.16B
+}
+
+void movemask(Code& a, unsigned half) {
+    a.imm(9, 0x8040201008040201ULL);
+    a.emit(0x4e080d22); // DUP v2.2D,x9
+    a.emit(0x6f090420); // USHR v0.16B,v1.16B,#7
+    a.emit(0x4e229c00); // MUL v0.16B,v0.16B,v2.16B
+    for (unsigned i = 0; i < 3; ++i) a.emit(0x4e20bc00); // ADDP reduce signs in each 8-byte lane.
+    a.emit(0x0e023c09); // UMOV w9,v0.H[0]
+    if (half == 0) a.mov(12,9);
+    else a.emit(0xaa09418c); // ORR x12,x12,x9,LSL #16
+}
+
+void operation(Code& a, const Decoded& d) {
+    if (const auto word = binary_word(d)) return a.emit(word);
+    if (d.simd_map == 2 && d.variant == 0x6600) { // PSHUFB
+        a.emit(0x4f04e5e2); // MOVI v2.16B,#0x8f
+        a.emit(0x4e221c21); // AND v1.16B,v1.16B,v2.16B
+        return a.emit(0x4e010000); // TBL v0.16B,{v0.16B},v1.16B
+    }
+    switch (d.variant) {
+    case 0xf210: case 0xf211: case 0xf310: case 0xf311:
+        if (d.src.kind == Kind::Xmm && d.dst.kind == Kind::Xmm) {
+            // VEX scalar register moves merge from vvvv. Legacy scalar
+            // loads from guest memory instead zero the upper elements.
+            return a.emit(d.src.width == 64 ? 0x6e080420 : 0x6e040420);
+        }
+        return a.emit(0x4ea11c20); // MOV v0,v1
+    case 0x0012: case 0x6612: return a.emit(d.src.kind == Kind::Mem ? 0x6e080420 : 0x6e084420);
+    case 0x0016: case 0x6616: return a.emit(0x6e180420);
+    case 0x0017: case 0x6617: return a.emit(0x5e180420); // MOV d0,v1.D[1]
+    case 0xf212: return a.emit(0x4e080420); // DUP v0.2D,v1.D[0]
+    case 0x666e: case 0x667e: case 0xf37e: case 0x66d6:
+        return a.emit(0x5e080420); // MOV d0,v1.D[0] zeroes upper half
+    case 0x6663: case 0x666b: {
+        const auto size = d.variant == 0x666b ? 1u << 22 : 0;
+        a.emit(0x0e214800 | size); // SQXTN
+        return a.emit(0x4e214820 | size); // SQXTN2
+    }
+    case 0x6667:
+        a.emit(0x2e212800); // SQXTUN
+        return a.emit(0x6e212820); // SQXTUN2
+    case 0x6670: return shuffle(a,d.aux.imm);
+    case 0x6671: case 0x6672: case 0x6673: return shift(a,d);
+    case 0x0010: case 0x0011: case 0x6610: case 0x6611: case 0x0013: case 0x6613:
+    case 0x0028: case 0x0029: case 0x6628: case 0x6629: case 0x002b: case 0x662b:
+    case 0x666f: case 0x667f: case 0xf36f: case 0xf37f: case 0x66e7: case 0xf2f0:
+        return a.emit(0x4ea11c20);
+    default: throw std::logic_error("unhandled NEON operation");
+    }
+}
+
+} // namespace
+
+bool neon_supported(const Decoded& d) {
+    if (binary_word(d)) return true;
+    if (d.simd_map == 2) return d.variant == 0x6600;
+    if (d.simd_map != 1) return false;
+    switch (d.variant) {
+    case 0x0077: return d.vex;
+    case 0x0010: case 0x0011: case 0x6610: case 0x6611:
+    case 0x0028: case 0x0029: case 0x6628: case 0x6629: case 0x002b: case 0x662b:
+    case 0x666f: case 0x667f: case 0xf36f: case 0xf37f: case 0x66e7: case 0xf2f0:
+    case 0x6663: case 0x6667: case 0x666b: case 0x6670: case 0x6671: case 0x6672: case 0x6673:
+    case 0x66d7: case 0xf212: return true;
+    case 0xf210: case 0xf211: case 0xf310: case 0xf311:
+    case 0x0012: case 0x0013: case 0x6612: case 0x6613:
+    case 0x0016: case 0x0017: case 0x6616: case 0x6617:
+    case 0x666e: case 0x667e: case 0xf37e: case 0x66d6: return d.vector_bits == 128;
+    default: return false;
+    }
+}
+
+unsigned vector_access(const Decoded& d, const Operand& m) {
+    const auto bytes = m.width / 8;
+    bool aligned = !d.vex;
+    if (d.simd_map == 1) {
+        switch (d.variant) {
+        case 0x0010: case 0x0011: case 0x6610: case 0x6611:
+        case 0xf36f: case 0xf37f: case 0xf2f0: aligned = false; break;
+        case 0x0028: case 0x0029: case 0x6628: case 0x6629: case 0x002b: case 0x662b:
+        case 0x666f: case 0x667f: case 0x66e7: aligned = true; break;
+        default: break;
+        }
+    }
+    return bytes | ((aligned && bytes >= 16) ? aligned_access : 0) |
+           (d.dst.kind == Kind::Mem ? store_access : 0);
+}
+
+// A single VM operation covers both halves of a YMM transfer. No partial
+// writes escape when the upper half hits a protected guest page.
+void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
+    try {
+        const auto n = access & 63;
+        if (!n || n > sizeof(frame->vector_scratch)) throw std::logic_error("invalid vector transfer size");
+        if ((access & aligned_access) && (address & (n - 1)))
+            throw CpuFault(0xc0000005, rip, "x64 misaligned SIMD operand");
+        if (access & store_access) frame->memory->write(address, frame->vector_scratch, n);
+        else frame->memory->read(address, frame->vector_scratch, n);
+    } catch (...) {
+        *frame->error = std::current_exception();
+        frame->failed = 1;
+    }
+}
+
+void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
+    if (d.simd_map == 1 && d.variant == 0x77) {
+        a.emit(0x6f00e400); // MOVI v0.2D,#0
+        for (unsigned r = 0; r < 16; ++r) {
+            store_vector(a,0,cpu,vector_at(r,1));
+            if (d.vector_bits == 256) store_vector(a,0,cpu,vector_at(r,0));
+        }
+        return;
+    }
+    const auto& src = d.src;
+    const auto& dst = d.dst;
+    const bool mask = d.simd_map == 1 && d.variant == 0x66d7;
+    // Saturation changes the ARM cumulative saturation bit. The guest SIMD
+    // integer operations must not leak it into the host floating environment.
+    if (saturating(d)) a.emit(0xd53b442b); // MRS x11,FPSR
+    for (U half = 0; half < d.vector_bits / 128u; ++half) {
+        if (dst.kind == Kind::Xmm) {
+            const auto first = d.vex ? d.vvvv : dst.reg;
+            load_vector(a,0,cpu,vector_at(first,half));
+        }
+        if (src.kind == Kind::Xmm) load_vector(a,1,cpu,vector_at(src.reg,half));
+        else if (src.kind == Kind::Reg) load_vector(a,1,cpu,offsetof(Cpu,gpr) + 8*src.reg,src.width);
+        else load_vector(a,1,frame,scratch + 16 * half,src.width);
+
+        if (mask) {
+            movemask(a,half);
+            continue;
+        }
+        operation(a,d);
+        if (dst.kind == Kind::Xmm) store_vector(a,0,cpu,vector_at(dst.reg,half));
+        else if (dst.kind == Kind::Reg) {
+            a.emit(dst.width == 64 ? 0x9e660009 : 0x1e260009); // FMOV x9,d0 or w9,s0
+            a.store(9,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
+        } else store_vector(a,0,frame,scratch + 16 * half,dst.width);
+    }
+    if (saturating(d)) a.emit(0xd51b442b); // MSR FPSR,x11
+    if (mask) a.store(12,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
+    if (dst.kind == Kind::Xmm && d.vex && d.vector_bits == 128) {
+        a.emit(0x6f00e400);
+        store_vector(a,0,cpu,vector_at(dst.reg,1));
+    }
+}
+
+} // namespace transmute::win64::jit
