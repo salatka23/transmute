@@ -444,7 +444,8 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && service.library=="winmm.dll") result = multimedia_.dispatch(name,call);
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
-    if (!result && service.library=="d3d11.dll") result = graphics_.dispatch(name,call);
+    if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll"))
+        result = graphics_.dispatch(name,call);
     if (!result && (Com::supports(name) ||
                     (service.library=="ole32.dll" && name.starts_with("COM.")))) {
         result = com_.dispatch(name,call,t.cpu.gs_base,[&](std::string_view op, std::span<const Va> args) -> Va {

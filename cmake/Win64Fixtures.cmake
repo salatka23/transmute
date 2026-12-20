@@ -794,6 +794,7 @@ win64_integration(associations associations)
 
 set(graphics_tests "${PROJECT_SOURCE_DIR}/tests/win64/graphics")
 win64_import_library(d3d11 "${graphics_tests}")
+win64_import_library(dxgi "${graphics_tests}")
 win64_import_library(gl_opengl32 "${graphics_tests}")
 win64_import_library(gl_gdi32 "${graphics_tests}")
 win64_fixture(gl SOURCE "${graphics_tests}/gl.c" SUBSYSTEM windows
@@ -802,13 +803,17 @@ win64_fixture(gl SOURCE "${graphics_tests}/gl.c" SUBSYSTEM windows
 add_test(NAME win64_m6_gl COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_gl PROPERTIES TIMEOUT 65)
-foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect queries)
+foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect queries dxgi)
+    set(graphics_imports "")
+    if(program STREQUAL "dxgi")
+        list(APPEND graphics_imports "${guest_dir}/dxgi.lib")
+    endif()
     set(graphics_headers "${api_header}")
-    if(program MATCHES "^(texture|composite|dynamic|depth|instanced|mipmaps|lighting|indirect|queries)$")
+    if(program MATCHES "^(texture|composite|dynamic|depth|instanced|mipmaps|lighting|indirect|queries|dxgi)$")
         list(APPEND graphics_headers "${graphics_tests}/quad.h")
     endif()
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
-        LIBS "${kernel_lib}" "${guest_dir}/d3d11.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+        LIBS "${kernel_lib}" ${graphics_imports} "${guest_dir}/d3d11.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
         HEADERS ${graphics_headers}
         FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
     add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}"

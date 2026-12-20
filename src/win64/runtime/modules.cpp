@@ -35,7 +35,7 @@ bool system_library(std::string_view name) {
         "ole32.dll", "comctl32.dll", "comdlg32.dll", "version.dll", "shlwapi.dll",
         "winmm.dll", "bcrypt.dll", "bcryptprimitives.dll", "ws2_32.dll", "dbghelp.dll", "crypt32.dll",
         "wintrust.dll", "sensapi.dll", "wininet.dll", "imm32.dll", "msimg32.dll",
-        "uxtheme.dll", "dwmapi.dll", "dwrite.dll", "d2d1.dll", "d3d11.dll", "psapi.dll",
+        "uxtheme.dll", "dwmapi.dll", "dwrite.dll", "d2d1.dll", "d3d11.dll", "dxgi.dll", "psapi.dll",
         "iphlpapi.dll", "userenv.dll", "secur32.dll", "avicap32.dll", "avifil32.dll",
         "glu32.dll", "opengl32.dll", "shfolder.dll", "vcomp120.dll", "mscoree.dll"
     };

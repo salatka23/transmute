@@ -4,6 +4,7 @@
 #include "win64/graphics/metal.hpp"
 #include "win64/graphics/raster.hpp"
 #include "win64/graphics/dxbc.hpp"
+#include "win64/graphics/dxgi.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -32,7 +33,8 @@ constexpr Va graphics_budget = 512ull << 20;
 
 enum Kind : unsigned {
     Device, Context, Texture, View, Buffer, Layout, VertexShader, PixelShader, SwapChain,
-    ShaderView, Sampler, BlendState, DepthView, DepthState, RasterState, Query, Predicate, KindCount
+    ShaderView, Sampler, BlendState, DepthView, DepthState, RasterState, Query, Predicate,
+    DxgiFactory, DxgiAdapter, DxgiOutput, DxgiDevice, KindCount
 };
 struct Failure { Dword code; };
 
@@ -49,6 +51,8 @@ constexpr Guid base_view{0x839d1216,0xbb2e,0x412b,{0xb7,0xf4,0xa9,0xdb,0xeb,0xe0
 constexpr Guid dxgi_object{0xaec22fb8,0x76f3,0x4639,{0x9b,0xe0,0x28,0xeb,0x43,0xa6,0x7a,0x2e}};
 constexpr Guid dxgi_child{0x3d3e0379,0xf9de,0x4d58,{0xbb,0x6c,0x18,0xd6,0x29,0x92,0xf1,0xa6}};
 constexpr Guid asynchronous{0x4b35d0cd,0x1e15,0x4258,{0x9c,0x98,0x1b,0x13,0x33,0xf6,0xdd,0x3b}};
+constexpr Guid dxgi_factory{0x7b7166ec,0x21c7,0x44ae,{0xb2,0x1a,0xc9,0xae,0x32,0x1a,0xe3,0x69}};
+constexpr Guid dxgi_adapter{0x2411e7e1,0x12ac,0x4ccf,{0xbd,0x14,0x97,0x98,0xe8,0x53,0x4d,0xc0}};
 constexpr Guid interfaces[KindCount] = {
     {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}},
     {0xc0bfa96c,0xe089,0x44fb,{0x8e,0xaf,0x26,0xf8,0x79,0x61,0x90,0xda}},
@@ -66,7 +70,11 @@ constexpr Guid interfaces[KindCount] = {
     {0x03823efb,0x8d8f,0x4e1c,{0x9a,0xa2,0xf6,0x4b,0xb2,0xcb,0xfd,0xf1}},
     {0x9bb4ab81,0xab1a,0x4d8f,{0xb5,0x06,0xfc,0x04,0x20,0x0b,0x6e,0xe7}},
     {0xd6c00747,0x87b7,0x425e,{0xb8,0x4d,0x44,0xd1,0x08,0x56,0x0a,0xfd}},
-    {0x9eb576dd,0x9f77,0x4d86,{0x81,0xaa,0x8b,0xab,0x5f,0xe4,0x90,0xe2}}
+    {0x9eb576dd,0x9f77,0x4d86,{0x81,0xaa,0x8b,0xab,0x5f,0xe4,0x90,0xe2}},
+    {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}},
+    {0x29038f61,0x3839,0x4626,{0x91,0xfd,0x08,0x68,0x79,0x01,0x1a,0x05}},
+    {0xae02eedb,0xc735,0x4690,{0x8d,0x52,0x5a,0x8d,0xc2,0x02,0x13,0xaa}},
+    {0x54ec77fa,0x1377,0x44e6,{0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c}}
 };
 
 struct Description {
@@ -245,6 +253,9 @@ struct Object {
     Kind kind{};
     Dword references{1};
     Va device{}, context{}, resource{};
+    // Children retain the DXGI parent. Enumeration caches a weak child.
+    // A device's secondary DXGI interface shares its IUnknown and refcount.
+    Va parent{}, enumerated{}, alias{}, association{};
     Dword level{}, flags{};
     Description desc{};
     metal::Image texture;
@@ -300,9 +311,25 @@ constexpr Slot context[] = {
     {94,"RSGetState"}, {96,"RSGetScissorRects"}, {110,"ClearState"},
     {111,"Flush"}, {112,"GetType"}, {113,"GetContextFlags"}
 };
+constexpr Slot factory_methods[] = {
+    {6,"GetParent"}, {7,"EnumAdapters"}, {8,"MakeWindowAssociation"}, {9,"GetWindowAssociation"},
+    {10,"CreateSwapChain"}, {11,"CreateSoftwareAdapter"}, {12,"EnumAdapters1"}, {13,"IsCurrent"}
+};
+constexpr Slot adapter_methods[] = {
+    {6,"GetParent"}, {7,"EnumOutputs"}, {8,"AdapterDescription"}, {9,"CheckInterfaceSupport"},
+    {10,"AdapterDescription1"}
+};
+constexpr Slot output_methods[] = {
+    {6,"GetParent"}, {7,"OutputDescription"}, {8,"GetDisplayModeList"}, {9,"FindClosestMatchingMode"}
+};
+constexpr Slot dxgi_device_methods[] = {
+    {6,"GetParent"}, {7,"GetAdapter"}, {8,"CreateSurface"}, {9,"QueryResourceResidency"},
+    {10,"SetGPUThreadPriority"}, {11,"GetGPUThreadPriority"}
+};
 constexpr Slot swap_chain[] = {
-    {7,"ChainDevice"}, {8,"Present"}, {9,"GetBuffer"}, {10,"SetFullscreenState"},
-    {11,"GetFullscreenState"}, {12,"ChainDescription"}, {13,"ResizeBuffers"}, {17,"GetLastPresentCount"}
+    {6,"GetParent"}, {7,"ChainDevice"}, {8,"Present"}, {9,"GetBuffer"}, {10,"SetFullscreenState"},
+    {11,"GetFullscreenState"}, {12,"ChainDescription"}, {13,"ResizeBuffers"}, {15,"GetContainingOutput"},
+    {17,"GetLastPresentCount"}
 };
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
 constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
@@ -325,12 +352,17 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11SamplerState",8,sampler}, {"ID3D11BlendState",8,blend_state},
     {"ID3D11DepthStencilView",9,depth_view}, {"ID3D11DepthStencilState",8,depth_state},
     {"ID3D11RasterizerState",8,raster_state},
-    {"ID3D11Query",9,query_methods}, {"ID3D11Predicate",9,query_methods}
+    {"ID3D11Query",9,query_methods}, {"ID3D11Predicate",9,query_methods},
+    {"IDXGIFactory1",14,factory_methods}, {"IDXGIAdapter1",11,adapter_methods},
+    {"IDXGIOutput",19,output_methods}, {"IDXGIDevice",12,dxgi_device_methods}
 };
 
 bool accepts(Kind kind, const Guid& id) {
     if (kind == SwapChain)
         return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind];
+    if (kind == DxgiFactory || kind == DxgiAdapter || kind == DxgiOutput || kind == DxgiDevice)
+        return id == unknown || id == dxgi_object || id == interfaces[kind] ||
+               (kind == DxgiFactory && id == dxgi_factory) || (kind == DxgiAdapter && id == dxgi_adapter);
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
            ((kind == Texture || kind == Buffer) && id == resource) ||
            ((kind == Query || kind == Predicate) && (id == asynchronous || id == interfaces[Query])) ||
@@ -419,6 +451,12 @@ struct Graphics::Impl {
         auto& o = get(p);
         if (--o.references) return o.references;
         const auto owner = o.resource ? o.resource : o.device;
+        const auto parent = o.parent;
+        if (parent && get(parent).enumerated == p) get(parent).enumerated = 0;
+        if (o.alias) {
+            objects.erase(o.alias);
+            vm.release(o.alias);
+        }
         if (o.kind == Context) {
             get(o.device).context = 0;
             clear_state(o);
@@ -432,6 +470,7 @@ struct Graphics::Impl {
         objects.erase(p);
         vm.release(p);
         if (owner) release(owner);
+        if (parent) release(parent);
         return 0;
     }
 
@@ -492,6 +531,187 @@ struct Graphics::Impl {
         return chain;
     }
 
+    Va create_factory(Name op, Call& c) {
+        const unsigned base = op == "CreateDXGIFactory2" ? 1 : 0;
+        const auto out = c.arg(base+1);
+        if (!out) return bad_pointer;
+        memory.write(out,Va{});
+        const auto flags = base ? Dword(c.arg(0)) : 0;
+        if (flags & ~1u) return invalid;
+        if (flags) return 0x887a002d; // DXGI debug layer unavailable
+        if (!accepts(DxgiFactory,memory.read<Guid>(c.arg(base)))) return no_interface;
+        if (!queue) queue = std::make_unique<metal::Queue>();
+        memory.write(out,create(DxgiFactory));
+        return 0;
+    }
+
+    // Return a new reference. The adapter/output retains its enumerator,
+    // allowing GetParent even after the application's original reference dies.
+    Va enumerate(Va parent, Kind kind) {
+        auto& root = get(parent);
+        if (root.enumerated) {
+            ++get(root.enumerated,kind).references;
+            return root.enumerated;
+        }
+        const auto result = create(kind);
+        get(result).parent = parent;
+        ++root.references;
+        root.enumerated = result;
+        return result;
+    }
+
+    Va adapter_for(Va device) {
+        auto& object = get(device,Device);
+        if (!object.parent) {
+            // D3D11CreateDevice(NULL, HARDWARE, ...) selects the same
+            // backend as DXGI adapter zero and supports the same parent walk.
+            const auto implicit_factory = create(DxgiFactory);
+            try { object.parent = enumerate(implicit_factory,DxgiAdapter); }
+            catch (...) { release(implicit_factory); throw; }
+            release(implicit_factory);
+        }
+        return object.parent;
+    }
+
+    Va query_interface(Va source, const Guid& id, Va out) {
+        if (!out) return bad_pointer;
+        memory.write(out,Va{});
+        auto& root = get(source);
+        auto result = source;
+        if (root.kind == Device && (id == dxgi_object || id == interfaces[DxgiDevice])) {
+            if (!root.alias) {
+                root.alias = create(DxgiDevice);
+                get(root.alias).device = source; // weak reference to the controlling identity
+            }
+            result = root.alias;
+        } else if (!accepts(root.kind,id)) return no_interface;
+        memory.write(out,result);
+        ++root.references;
+        return 0;
+    }
+
+    Va parent_of(Object& object, Call& c) {
+        if (!c.arg(2)) return bad_pointer;
+        memory.write(c.arg(2),Va{});
+        auto parent = object.parent;
+        if (object.kind == DxgiDevice) parent = adapter_for(object.device);
+        if (object.kind == SwapChain && !parent) parent = get(adapter_for(object.device)).parent;
+        if (!parent) return no_interface;
+        return query_interface(parent,memory.read<Guid>(c.arg(1)),c.arg(2));
+    }
+
+    Va factory_method(Name op, Va self, Object& factory, Call& c) {
+        if (op == "IsCurrent") return 1;
+        if (op == "GetWindowAssociation") {
+            if (!c.arg(1)) return invalid_call;
+            memory.write(c.arg(1),factory.association);
+            return 0;
+        }
+        if (op == "MakeWindowAssociation") {
+            const auto window = c.arg(1);
+            const auto flags = Dword(c.arg(2));
+            if ((flags & ~7u) || (!window && flags)) return invalid_call;
+            unsigned width{}, height{};
+            if (window && (!present || !present(window,width,height,false,{}))) return invalid_call;
+            // Host window managers, hotkeys and capture settings are untouched.
+            factory.association = window;
+            return 0;
+        }
+        if (op == "CreateSoftwareAdapter") {
+            if (c.arg(2)) memory.write(c.arg(2),Va{});
+            return unsupported;
+        }
+        if (op != "CreateSwapChain") return invalid_call;
+        const auto out = c.arg(3);
+        if (!out) return invalid_call;
+        memory.write(out,Va{});
+        if (!c.arg(1) || !c.arg(2)) return invalid_call;
+        const auto& supplied = get(c.arg(1));
+        const auto device = supplied.kind == DxgiDevice ? supplied.device : c.arg(1);
+        auto& d = get(device,Device);
+        auto desc = memory.read<ChainDesc>(c.arg(2));
+        if (const auto status = check_chain(desc)) return status;
+        if (!d.parent) d.parent = enumerate(self,DxgiAdapter);
+        const auto chain = make_chain(device,desc);
+        get(chain).parent = self;
+        ++factory.references;
+        memory.write(out,chain);
+        return 0;
+    }
+
+    Va output_method(Name op, Call& c) {
+        if (op == "OutputDescription") {
+            if (!c.arg(1)) return invalid;
+            memory.write(c.arg(1),dxgi::OutputDesc{});
+            return 0;
+        }
+        dxgi::Mode mode;
+        if (op == "GetDisplayModeList") {
+            if (!c.arg(3) || Dword(c.arg(2)) & ~3u) return invalid_call;
+            mode.format = Dword(c.arg(1));
+            const Dword count = mode.format == rgba8 || mode.format == bgra8;
+            const auto capacity = c.arg(4) ? memory.read<Dword>(c.arg(3)) : 0;
+            memory.write(c.arg(3),count);
+            if (!count || !c.arg(4)) return 0;
+            if (!capacity) return dxgi::more_data;
+            memory.write(c.arg(4),mode);
+            return 0;
+        }
+        if (op != "FindClosestMatchingMode" || !c.arg(1) || !c.arg(2)) return invalid_call;
+        const auto requested = memory.read<dxgi::Mode>(c.arg(1));
+        if (bool(requested.width) != bool(requested.height) || (!requested.format && !c.arg(3)))
+            return invalid_call;
+        mode.format = requested.format ? requested.format : rgba8;
+        if (mode.format != rgba8 && mode.format != bgra8) return dxgi::not_found;
+        memory.write(c.arg(2),mode);
+        return 0;
+    }
+
+    Va dxgi_method(Name op, Va self, Object& object, Call& c) {
+        if (op == "EnumAdapters" || op == "EnumAdapters1" || op == "EnumOutputs") {
+            if (!c.arg(2)) return invalid_call;
+            memory.write(c.arg(2),Va{});
+            if (Dword(c.arg(1))) return dxgi::not_found;
+            memory.write(c.arg(2),enumerate(self,op == "EnumOutputs" ? DxgiOutput : DxgiAdapter));
+            return 0;
+        }
+        if (object.kind == DxgiFactory) return factory_method(op,self,object,c);
+        if (object.kind == DxgiOutput) return output_method(op,c);
+        if (object.kind == DxgiAdapter) {
+            if (op == "CheckInterfaceSupport") return unsupported;
+            if (!c.arg(1)) return invalid;
+            dxgi::AdapterDesc1 desc;
+            desc.base.shared = graphics_budget;
+            if (op == "AdapterDescription") memory.write(c.arg(1),desc.base);
+            else if (op == "AdapterDescription1") memory.write(c.arg(1),desc);
+            else return invalid_call;
+            return 0;
+        }
+        if (op == "GetAdapter") {
+            if (!c.arg(1)) return invalid_call;
+            output_reference(c.arg(1),adapter_for(object.device));
+            return 0;
+        }
+        if (op == "QueryResourceResidency") {
+            const auto count = Dword(c.arg(3));
+            if (count && (!c.arg(1) || !c.arg(2))) return invalid;
+            for (Dword i = 0; i < count; ++i) {
+                const auto& resource = get(memory.read<Va>(c.arg(1)+i*sizeof(Va)),KindCount,object.device);
+                if (resource.kind != Texture && resource.kind != Buffer) return invalid;
+            }
+            for (Dword i = 0; i < count; ++i)
+                memory.write(c.arg(2)+i*sizeof(Dword),1u); // fully resident in unified memory
+            return 0;
+        }
+        if (op == "GetGPUThreadPriority") {
+            if (!c.arg(1)) return invalid;
+            memory.write(c.arg(1),0u);
+            return 0;
+        }
+        if (op == "SetGPUThreadPriority" && !Dword(c.arg(1))) return 0;
+        return unsupported;
+    }
+
     Va factory(Call& c, bool with_chain) {
         const auto base = with_chain ? 9u : 7u;
         const auto out_device = c.arg(base), out_level = c.arg(base+1), out_context = c.arg(base+2);
@@ -500,10 +720,13 @@ struct Graphics::Impl {
         if (out_device) memory.write(out_device, Va{});
         if (out_context) memory.write(out_context, Va{});
         if (out_level) memory.write(out_level, 0u);
-        if (Dword(c.arg(6)) != 7 || !Dword(c.arg(1)) || c.arg(0) || c.arg(2)) return invalid;
+        const auto selected = c.arg(0);
+        const auto driver = Dword(c.arg(1));
+        if (Dword(c.arg(6)) != 7 || c.arg(2) || (selected ? driver != 0 : driver == 0)) return invalid;
+        if (selected) get(selected,DxgiAdapter);
         const auto flags = Dword(c.arg(3));
         if (flags & 2) return 0x887a002d; // no native D3D debug layer
-        if (Dword(c.arg(1)) != 1 || (flags & ~0x21u)) return unsupported;
+        if ((!selected && driver != 1) || (flags & ~0x21u)) return unsupported;
         const auto level = feature_level(c);
         ChainDesc desc{};
         if (with_chain) {
@@ -520,6 +743,10 @@ struct Graphics::Impl {
         }
         const auto d = create(Device);
         auto& o = get(d);
+        if (selected) {
+            o.parent = selected;
+            ++get(selected).references;
+        }
         o.level = level;
         o.flags = flags;
         Va ctx{}, chain{};
@@ -556,10 +783,12 @@ struct Graphics::Impl {
             memory.write(out, Va{});
             if (buffer && Dword(c.arg(1))) return invalid_call;
             auto id = memory.read<Guid>(c.arg(buffer ? 2 : 1));
-            if (!accepts(buffer ? Texture : Device, id)) return no_interface;
-            auto result = buffer ? o.resource : o.device;
-            memory.write(out, result);
-            ++get(result).references;
+            return query_interface(buffer ? o.resource : o.device,id,out);
+        }
+        if (op == "GetContainingOutput") {
+            if (!c.arg(1)) return invalid_call;
+            memory.write(c.arg(1),Va{});
+            memory.write(c.arg(1),enumerate(adapter_for(o.device),DxgiOutput));
             return 0;
         }
         if (op == "SetFullscreenState") {
@@ -1596,17 +1825,14 @@ struct Graphics::Impl {
     Va method(Name op, Call& c) {
         const auto self = c.arg(0);
         auto& o = get(self);
-        if (op == "Release") return release(self);
-        if (op == "AddRef") return ++o.references;
-        if (op == "QueryInterface") {
-            if (!c.arg(2)) return bad_pointer;
-            memory.write(c.arg(2), Va{});
-            if (!accepts(o.kind, memory.read<Guid>(c.arg(1)))) return no_interface;
-            memory.write(c.arg(2), self);
-            ++o.references;
-            return 0;
-        }
+        const auto identity = o.kind == DxgiDevice ? o.device : self;
+        if (op == "Release") return release(identity);
+        if (op == "AddRef") return ++get(identity).references;
+        if (op == "QueryInterface") return query_interface(identity,memory.read<Guid>(c.arg(1)),c.arg(2));
+        if (op == "GetParent") return parent_of(o,c);
         if (o.kind == SwapChain) return chain_method(op, o, c);
+        if (o.kind == DxgiFactory || o.kind == DxgiAdapter || o.kind == DxgiOutput || o.kind == DxgiDevice)
+            return dxgi_method(op,self,o,c);
         if (op == "GetDevice" || op == "GetResource") {
             const auto target = op == "GetDevice" ? o.device : o.resource;
             if (!target) return invalid;
@@ -1683,13 +1909,15 @@ void Graphics::bind_present(Present present) {
 }
 
 bool Graphics::supports(Name name) {
-    return name == "D3D11CreateDevice" || name == "D3D11CreateDeviceAndSwapChain";
+    return name == "D3D11CreateDevice" || name == "D3D11CreateDeviceAndSwapChain" ||
+           name == "CreateDXGIFactory" || name == "CreateDXGIFactory1" || name == "CreateDXGIFactory2";
 }
 
 std::optional<Va> Graphics::dispatch(Name name, Call& call) {
     if (!supports(name) && !name.starts_with("D3D11.")) return std::nullopt;
     std::lock_guard lock(impl_->mutex);
     try {
+        if (name.starts_with("CreateDXGIFactory")) return impl_->create_factory(name,call);
         if (supports(name)) return impl_->factory(call, name == "D3D11CreateDeviceAndSwapChain");
         return impl_->method(name.substr(6), call);
     } catch (const Failure& error) {
