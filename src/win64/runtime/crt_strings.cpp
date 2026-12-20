@@ -1,4 +1,5 @@
 #include "win64/runtime/crt_strings.hpp"
+#include "win64/runtime/streams.hpp"
 #include "win64/runtime/vm.hpp"
 
 #include <algorithm>
@@ -123,6 +124,143 @@ Va string_call(Name name,Call& c,VirtualMemory& heap) {
     }
     return first;
 }
+
+// Keep the checked UCRT entry points separate from the legacy export set.
+enum class Op { copy, copy_n, append, append_n, copy_memory, move_memory, token, set, set_n };
+struct CheckedName { Name narrow, wide; Op op; };
+constexpr CheckedName checked_names[]{
+    {"strcpy_s", "wcscpy_s", Op::copy},
+    {"strncpy_s", "wcsncpy_s", Op::copy_n},
+    {"strcat_s", "wcscat_s", Op::append},
+    {"strncat_s", "wcsncat_s", Op::append_n},
+    {"memcpy_s", "wmemcpy_s", Op::copy_memory},
+    {"memmove_s", "wmemmove_s", Op::move_memory},
+    {"strtok_s", "wcstok_s", Op::token},
+    {"_strset_s", "_wcsset_s", Op::set},
+    {"_strnset_s", "_wcsnset_s", Op::set_n}
+};
+
+const CheckedName* checked_name(Name name) {
+    for (const auto& entry:checked_names)
+        if (name==entry.narrow || name==entry.wide) return &entry;
+    return nullptr;
+}
+
+constexpr unsigned invalid=22, range=34, bad_address=14, truncated=80;
+constexpr Va truncate_count=~Va{}, rsize_max=truncate_count>>1;
+
+// src == 0 requests the full destination reset required by memcpy_s.
+// Keep scratch independent of guest sizes and preserve overlap across blocks.
+void transfer(Memory& m,Va dst,Va src,Va bytes) {
+    if (!bytes) return;
+    std::array<std::uint8_t,page_size> block;
+    if (!src) block.fill(0);
+    if (bytes>block.size()) m.check_write(dst,bytes);
+    const bool backwards=src && dst>src && dst-src<bytes;
+    for (Va done=0;done<bytes;) {
+        const auto n=std::min<Va>(bytes-done,block.size());
+        const auto offset=backwards ? bytes-done-n : done;
+        if (src) m.read(src+offset,block.data(),n);
+        m.write(dst+offset,block.data(),n);
+        done+=n;
+    }
+}
+
+unsigned checked_memory(Call& c,Op op,Va width) {
+    const Va dst=c.arg(0), capacity=c.arg(1), src=c.arg(2), count=c.arg(3);
+    if (!count) return 0;
+    if (!dst || capacity>rsize_max) return invalid;
+    // Validate in elements before scaling a possibly enormous wide count.
+    if (!src || count>capacity) {
+        if (op==Op::copy_memory) transfer(c.memory,dst,0,capacity*width);
+        return src ? range : invalid;
+    }
+    transfer(c.memory,dst,src,count*width);
+    return 0;
+}
+
+template<class Unit>
+Va bounded_length(Memory& m,Va address,Va limit) {
+    Va n=0;
+    while (n<limit && m.read<Unit>(address+n*sizeof(Unit))) ++n;
+    return n;
+}
+
+template<class Unit>
+unsigned checked_text(Call& c,Op op) {
+    constexpr auto width=sizeof(Unit);
+    auto& m=c.memory;
+    const Va dst=c.arg(0), capacity=c.arg(1), arg=c.arg(2);
+    const bool counted=op==Op::copy_n || op==Op::append_n || op==Op::set_n;
+    const Va count=counted ? c.arg(3) : truncate_count;
+    if (!count && !dst && !capacity) return 0;
+    if (!dst || !capacity || capacity>rsize_max) return invalid;
+    auto reset=[&](unsigned error) {
+        m.write(dst,Unit{});
+        return error;
+    };
+
+    const bool setting=op==Op::set || op==Op::set_n;
+    if (!setting && count && !arg) return reset(invalid);
+    const bool append=op==Op::append || op==Op::append_n;
+    const Va length=append || setting ? bounded_length<Unit>(m,dst,capacity) : 0;
+    if (length==capacity) return reset(invalid);
+    if (setting) {
+        if (counted && count>capacity) return reset(invalid);
+        const auto n=std::min(length,count);
+        for (Va i=0;i<n;++i) m.write(dst+i*width,static_cast<Unit>(arg));
+        return 0;
+    }
+
+    // Inspect at most the available space, including the slot for the NUL.
+    // A finite count may end at an unreadable page without a terminator.
+    const auto room=capacity-length;
+    auto n=bounded_length<Unit>(m,arg,std::min(room,count));
+    const bool shortened=n==room;
+    if (shortened) {
+        if (!counted || count!=truncate_count) return reset(range);
+        --n;
+    }
+    const auto out=dst+length*width;
+    transfer(m,out,arg,n*width);
+    m.write(out+n*width,Unit{});
+    return shortened ? truncated : 0;
+}
+
+// nullopt denotes an invalid call. A zero guest pointer with a valid
+// context instead means the input is exhausted and leaves errno alone.
+template<class Unit>
+std::optional<Va> next_token(Call& c) {
+    constexpr auto width=sizeof(Unit);
+    auto& m=c.memory;
+    const Va input=c.arg(0), delimiters=c.arg(1), context=c.arg(2);
+    if (!delimiters || !context) return std::nullopt;
+    Va p=input ? input : m.read<Va>(context);
+    if (!p) return std::nullopt;
+    std::bitset<1u << (width*8)> members;
+    for (Va d=delimiters;;d+=width) {
+        const auto unit=m.read<Unit>(d);
+        if (!unit) break;
+        members.set(unit);
+    }
+    auto unit=m.read<Unit>(p);
+    while (members.test(unit)) {
+        p+=width;
+        unit=m.read<Unit>(p);
+    }
+    const Va start=p;
+    while (unit && !members.test(unit)) {
+        p+=width;
+        unit=m.read<Unit>(p);
+    }
+    m.check_write(context,sizeof(Va));
+    if (unit) {
+        m.write(p,Unit{});
+        p+=width;
+    }
+    m.write(context,p);
+    return p==start ? 0 : start;
+}
 } // namespace
 
 bool string_export(Name name) {
@@ -139,5 +277,30 @@ std::optional<Va> strings(Name name,Call& c,VirtualMemory& heap) {
     if (!string_export(name)) return std::nullopt;
     return name.starts_with("wcs") || name.starts_with("_wcs") ?
         string_call<std::uint16_t>(name,c,heap) : string_call<std::uint8_t>(name,c,heap);
+}
+
+bool checked_string_export(Name name) {
+    return checked_name(name)!=nullptr;
+}
+
+std::optional<Va> checked_strings(Name name,Call& c,Streams& streams,Va teb) {
+    const auto* entry=checked_name(name);
+    if (!entry) return std::nullopt;
+    const auto op=entry->op;
+    const bool wide=name==entry->wide;
+    unsigned error;
+    try {
+        if (op==Op::token) {
+            const auto token=wide ? next_token<std::uint16_t>(c) : next_token<std::uint8_t>(c);
+            if (token) return token;
+            error=invalid;
+        } else if (op==Op::copy_memory || op==Op::move_memory) {
+            error=checked_memory(c,op,wide ? 2 : 1);
+        } else {
+            error=wide ? checked_text<std::uint16_t>(c,op) : checked_text<std::uint8_t>(c,op);
+        }
+    } catch (const MemoryFault&) { error=bad_address; }
+    if (error && error!=truncated) c.memory.write(*streams.dispatch("_errno",c,teb),error);
+    return op==Op::token ? 0 : error;
 }
 } // namespace transmute::win64::crt

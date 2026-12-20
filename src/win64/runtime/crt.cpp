@@ -146,6 +146,8 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         }
         return name == "memcmp" ? 0 : dst;
     }
+    if (owner=="ucrtbase.dll" && name.ends_with("_s"))
+        if (auto value=crt::checked_strings(name,c,streams_,t.cpu.gs_base)) return value;
     if (name == "strlen" || name == "lstrlenA") return c.narrow(c.arg(0),1<<24).size();
     if (name == "wcslen" || name == "lstrlenW") return c.wide(c.arg(0),1<<23).size();
     if (!name.empty() && (name.front()=='_' || name.front()=='m' || name.front()=='s' || name.front()=='w'))

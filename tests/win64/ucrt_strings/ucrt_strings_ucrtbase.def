@@ -1,0 +1,21 @@
+LIBRARY ucrtbase.dll
+EXPORTS
+    _errno
+    strcpy_s
+    wcscpy_s
+    strncpy_s
+    wcsncpy_s
+    strcat_s
+    wcscat_s
+    strncat_s
+    wcsncat_s
+    memcpy_s
+    memmove_s
+    wmemcpy_s
+    wmemmove_s
+    strtok_s
+    wcstok_s
+    _strset_s
+    _wcsset_s
+    _strnset_s
+    _wcsnset_s

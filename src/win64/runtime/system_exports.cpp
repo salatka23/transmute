@@ -77,6 +77,7 @@ bool Runtime::system_export(Name library, Name name) {
         return true;
     if (crt && transmute::win64::crt::Signals::supports(name)) return true;
     if (library == "ucrtbase.dll") {
+        if (transmute::win64::crt::checked_string_export(name)) return true;
         constexpr Name init[]{
             "_initialize_onexit_table","_register_onexit_function","_execute_onexit_table","_crt_atexit",
             "_configure_narrow_argv","_configure_wide_argv","__p___argc","__p___argv","__p___wargv",

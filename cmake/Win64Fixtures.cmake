@@ -249,6 +249,15 @@ win64_fixture(crt_strings LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_crt_strings crt_strings)
 win64_fixture(crt_numbers LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_crt_numbers crt_numbers)
+set(ucrt_strings_tests "${PROJECT_SOURCE_DIR}/tests/win64/ucrt_strings")
+win64_import_library(ucrt_strings_kernel32 "${ucrt_strings_tests}")
+win64_import_library(ucrt_strings_ucrtbase "${ucrt_strings_tests}")
+win64_fixture(ucrt_strings SOURCE "${ucrt_strings_tests}/ucrt_strings.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/ucrt_strings_kernel32.lib" "${guest_dir}/ucrt_strings_ucrtbase.lib")
+add_test(NAME win64_ucrt_strings COMMAND "${Python3_EXECUTABLE}" -B "${ucrt_strings_tests}/ucrt_strings.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/ucrt_strings.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_ucrt_strings PROPERTIES TIMEOUT 60)
+
 win64_fixture(processor LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_processor processor)
 win64_fixture(crt_float LIBS "${kernel_lib}" HEADERS "${api_header}")
