@@ -299,6 +299,8 @@ void invalidate_guest_code(std::uint64_t address, std::uint64_t size) {
     stubs().invalidated.emplace_back(address, size);
 }
 
+void notify_image_modules_changed() noexcept {}
+
 void* allocate_code(std::size_t size, std::size_t alignment) {
     static std::mutex lock;
     static std::uint8_t* cursor = nullptr;
