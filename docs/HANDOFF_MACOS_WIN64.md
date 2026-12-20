@@ -2,7 +2,7 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `4304606f` passed 134, failed 0, skipped 0 in 158.70 s. It includes official x64 Notepad++ editing, 7-Zip install and removal, Node JavaScript, WebAssembly and asynchronous file I/O in both engines. Run these commands from the repository root.
+**Latest clean Release gate** at `e2739b5b` passed 145, failed 0, skipped 0 in 233.42 s. It includes official x64 Notepad++ editing, 7-Zip install and removal, Node JavaScript, WebAssembly, shared-memory workers and asynchronous file I/O in both engines. The later panel and input changes at `8911df43` passed 45 targeted checks. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
@@ -21,6 +21,19 @@ git log --oneline 00745dbc..HEAD
 
 Choose a new build directory for a fresh test. The 7-Zip test registers only if the pinned binary is present at configure time. The installer, SQLite, Notepad++ and Node tests skip when the corresponding executable is absent. The runner alone builds without LLVM cross tools with `-DBUILD_TESTING=OFF`. Python generates compact UTF-16 classification tables at build time (Unicode 15.1 here, 96 combinations in 72 pages). The runner has no Python dependency. Build output, tool packages, prefixes, archives and all third-party executables stay under ignored paths.
 
+## Guest window demo
+
+The default is offscreen. The following manual command opts in to a non-activating NSPanel with a Windows x64 text field, button and color swatch. Leave off `--show-window` for automated runs and use `ctest --test-dir build-darwin -R 'win64_(m5_viewer|presentation_tests)' -V`. No visible panel was ordered during engineering. Native onscreen presentation still needs manual verification.
+
+```sh
+mkdir -p build-darwin/viewer-prefix build-darwin/viewer-home
+HOME="$PWD/build-darwin/viewer-home" CFFIXED_USER_HOME="$PWD/build-darwin/viewer-home" \
+  build-darwin/transmute-win64 --engine jit --stats --arg 0 --show-window \
+  --prefix "$PWD/build-darwin/viewer-prefix" build-darwin/fixtures/viewer.exe
+```
+
+An independent capture test checked all 120 pixels of a clipped hierarchy, input routing, stale events and close. The scripted viewer ran three guest windows, seven paints and 21 callbacks in each engine with zero fallback. The local `build-darwin/viewer-demo` copy pins the working runner and owned PE from `8911df43`.
+
 ## Real x64 workloads
 
 ```sh
@@ -32,6 +45,7 @@ python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 eval --engine
 python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 v8 --engine jit
 python3 -B tests/win64/corpus/node.py build-darwin/transmute-win64 wasm --engine jit
 python3 -B tests/win64/corpus/node_files.py build-darwin/transmute-win64 --engine jit
+python3 -B tests/win64/corpus/node_workers.py build-darwin/transmute-win64 --engine jit
 ctest --test-dir build-darwin -V -R 'win64_m6_7zip_setup|win64_m4_sqlite'
 ```
 
@@ -46,7 +60,7 @@ The final bytes are `Again First Guest file\r\n`. Both launches consumed all eig
 
 [Official 7-Zip Extra 26.06](https://github.com/ip7z/7zip/releases/tag/26.06) x64 `7za.exe` has SHA-256 `dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa`. Both engines extract a Deflate ZIP into an empty prefix and verify SHA-256 for 6,896 bytes across three files including a nested Unicode name and an empty file. Both create ZIP and multi-file 7z archives, read independently with Python and macOS tar. A measured extraction exited 0 after 377,033 JIT instructions and 4,265 native calls with zero interpreter instructions or fallback. ZIP creation ran 646,912 translated instructions and 7z creation ran 1,266,004. The optional `--cache` reduced fresh translations on the archive test from 8,456 to 16, restoring 8,440 authenticated code blocks. Tests cover a changed image, damaged cache and key rotation. Only eligible read-only image blocks persist. Guest-generated code is always revalidated in memory.
 
-The [official 7-Zip 26.06 x64 installer](https://github.com/ip7z/7zip/releases/tag/26.06) has SHA-256 `9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec`. Both engines installed 107 files (5,899,436 bytes). The tests hash each path and file against an independent macOS tar extraction. A fresh Windows process checks the virtual registration. Two more run the installed `7z.exe` and `7z.dll` to test and extract an owned ZIP. The uninstaller starts a second guest process. `--wait-children` verifies its exit, engine and fallback counts even after the guest parent closes both handles. The application directory and uninstall registration disappear. User data remains intact. A temporary copy of the running helper remains until the disposable prefix is removed.
+The [official 7-Zip 26.06 x64 installer](https://github.com/ip7z/7zip/releases/tag/26.06) has SHA-256 `9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec`. Both engines installed 107 files (5,899,436 bytes). The tests hash each path and file against an independent macOS tar extraction. A fresh Windows process checks the virtual registration. Two more run the installed `7z.exe` and `7z.dll` to test and extract an owned ZIP. The uninstaller starts a second guest process. `--wait-children` verifies its exit, engine and fallback counts even after the guest parent closes both handles. The application directory and uninstall registration disappear. User data remains intact. The installer queues its running helper and temporary directory for removal. `transmute-win64 --prefix DIR --prefix-reboot` replays only the guest registry queue. Both engines verified two removals, a second empty replay and preservation of the archive and document. It never requests a host reboot.
 
 | Installer test at `4304606f` | Interpreter ms | ARM64 JIT ms | JIT instructions | Fallback |
 |---|---:|---:|---:|---:|
@@ -58,6 +72,8 @@ The [official 7-Zip 26.06 x64 installer](https://github.com/ip7z/7zip/releases/t
 These are single process-launch timings from CTest. Both engines produced the SHA-256 `51657fd57ed223a7fb943d5e7b6cb014f2526b2632e5cdf3ee39e9610dfbfdc8` for the 18,200-byte extracted file.
 
 [Official Node v24.24.0](https://nodejs.org/download/release/v24.24.0/SHASUMS256.txt) for Windows x64 has SHA-256 `48d1892809ac34d21aed7b21b3fbf6d6a4273b34a6637215e02f2d8fcefcb38e`. The two compute tests use a dynamically constructed JavaScript function and a small WebAssembly module. Python independently calculates the answer for 50,000 iterations. All four scenarios passed in both engines. Each ARM64 JIT run exited 0 with zero interpreted instructions and zero fallback. Counts for concurrent workloads vary.
+
+In the `e2739b5b` clean run two Windows Node V8 isolates exchanged a SharedArrayBuffer. Exactly one waiter woke. Both engines produced `win32 x64 ok 1 0 1268639352 305383032 32768 73`. The interpreter ran 268,194,003 instructions in 40.55 s. The JIT ran 260,760,409 in 10.35 s including 18,995,100 from guest-generated code, six workers, 40 callbacks, 29 generation retries and zero fallback or guest exceptions. Scheduling changes the instruction count between runs.
 
 | Node at `fa3af03` | Output | JIT instructions | From generated x64 code | Workers | Translation retries |
 |---|---|---:|---:|---:|---:|
@@ -123,6 +139,12 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `13e21606`, `47b05c5b`, `cdf8d9b` | Cross-process section views and OFD byte locks. A guest child patches executable code to return 91 and a remapped alias updates it again to return 7. The JIT executed 192 generated instructions with two invalidations |
 | `b4787d86`, `22221727`, `31beee5c`, `8eed0b2b`, `5b1155c5`, `4304606f` | CRT command-line globals, nested image paths, DLL exit tables, binary BSTR ordinals, child supervision and the x64 installer |
 | `23d2232e` | SQLite WAL, rollback, Unicode database, concurrency and two-way host compatibility |
+| `a40aaceb`, `9a30621d`, `1eb8de62` | Delay import policy, virtual account and shell item lists |
+| `93728fcc`, `685d88e9`, `ce78f503` | Cross-process mapped atomics, 4 KiB copy-on-write, APFS lock creation, explicit prefix cleanup |
+| `4bd9b0b0`, `c98c64a0`, `b227e0f5`, `c5c346b8` | Indexed textured quads, scissor and alpha composition, dynamic buffers, D32 depth, culling and exact Metal readbacks |
+| `688ac71b`, `1d72afcb`, `d9d2d3f2`, `a72fbda8`, `89b9aca7` | SIMD and x87 exceptions, memory alignment, REP fault restart and independent vector byte searches |
+| `09753c77`, `e2739b5b`, `9b2863d8`, `d33a837c`, `f2ffcdf9` | V8 isolates, versioned CRT, floating-point service arguments, DLL startup, page-bounded strings and standard streams |
+| `8911df43` | Interactive viewer and opt-in AppKit presentation |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
@@ -163,10 +185,12 @@ These are isolated microbenchmarks on this M1. They exclude loading and applicat
 * Indexed load medians were 5.062%, 99.644%, 99.475%, 3.613%. Combining adjacent compatible register operations separately measured 79.996%, 99.644%, 99.475%, 79.583%. The final full run used 320 bounded reads and no misses.
 * Conditional call medians were 2.574%, 100.007%, 99.353%, 1.625%. Dispatcher entries fell from 5,898,620 to 390. The final run used 320 bounded call regions, no misses and the same 16,384,480 guest instructions in both engines. Regressions check stack writes, protections, code invalidation, flags and budget exits.
 
+The 722-form NEON FP regression measured 345.318 ms before the exception fix and 349.879 ms afterward over seven pairs. Ranges overlapped and a speculative fast path was dropped. REP string restart tests reduced emitted bytes from 480 to 464, with no speed gain distinguishable from timing noise.
+
 ## Current blockers and next steps
 
-1. Launch the installed 7-Zip File Manager offscreen. With guest delay-load thunks left intact and administrative LSA policy denied to the standard user, it reaches `shell32.dll!SHGetSpecialFolderLocation` with CSIDL_DRIVES (0x11). Extend guest shell namespace support and verify archive navigation.
-2. Finish prefix-only pending moves for delayed uninstall cleanup. Confirm mapped atomic operations across separate hosts and keep the 4 KiB copy-on-write boundary intact. Async blocking file locks currently return ERROR_NOT_SUPPORTED. Immediate overlapped operations post completion.
-3. Check FP exception priorities and less common ISA encodings against independent answers. Profile memory writes, calls and full application workloads. General installer compatibility, games, Chrome, Electron, .NET and full ISA and API coverage remain open.
+1. Reach an unmodified Windows Blender version report and then an owned background Cycles CPU render. [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) initializes the CPU check DLL and stops resolving `tbb12.dll` from a private assembly. [2.79b](https://download.blender.org/release/Blender2.79/) now reaches `Secur32.dll!AcquireCredentialsHandleA` while binding FFmpeg. Both builds remain in startup. No render or interactive viewport is verified.
+2. Finish child-process pipes in Node and verify asynchronous completion, cancellation, child job lifetime and exact redirected data. The installed 7-Zip File Manager still needs `shell32.dll!SHGetFileInfoW`.
+3. Extend measured coverage to FP memory loops and application workloads. Check F16C, graphics contexts and guest-JIT memory costs. General installers, games, Chrome, Electron, .NET and full ISA and API coverage remain open.
 
 The guest is offline. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
