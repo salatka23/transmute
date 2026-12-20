@@ -53,6 +53,8 @@ constexpr Guid dxgi_child{0x3d3e0379,0xf9de,0x4d58,{0xbb,0x6c,0x18,0xd6,0x29,0x9
 constexpr Guid asynchronous{0x4b35d0cd,0x1e15,0x4258,{0x9c,0x98,0x1b,0x13,0x33,0xf6,0xdd,0x3b}};
 constexpr Guid dxgi_factory{0x7b7166ec,0x21c7,0x44ae,{0xb2,0x1a,0xc9,0xae,0x32,0x1a,0xe3,0x69}};
 constexpr Guid dxgi_adapter{0x2411e7e1,0x12ac,0x4ccf,{0xbd,0x14,0x97,0x98,0xe8,0x53,0x4d,0xc0}};
+constexpr Guid factory2_id{0x50c83a1c,0xe072,0x4c48,{0x87,0xb0,0x36,0x30,0xfa,0x36,0xa6,0xd0}};
+constexpr Guid chain1_id{0x790a45f7,0x0d42,0x4876,{0x98,0x3a,0x0a,0x55,0xcf,0xe6,0xf4,0xaa}};
 constexpr Guid interfaces[KindCount] = {
     {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}},
     {0xc0bfa96c,0xe089,0x44fb,{0x8e,0xaf,0x26,0xf8,0x79,0x61,0x90,0xda}},
@@ -182,9 +184,21 @@ struct ChainDesc {
 };
 static_assert(sizeof(ChainDesc) == 72 && offsetof(ChainDesc, window) == 48);
 
+constexpr Dword flip_sequential = 3, flip_discard = 4;
+bool flip_model(const ChainDesc& desc) {
+    return desc.effect == flip_sequential || desc.effect == flip_discard;
+}
+Va composition_bytes(const ChainDesc& desc) {
+    return desc.effect == flip_sequential ? Va{desc.width} * desc.height * 4 : 0;
+}
 struct Chain {
     ChainDesc desc;
-    Dword presents{};
+    Dword presents{}, scaling{}, alpha{};
+    Va restricted{};
+    std::array<float,4> background{0,0,0,1};
+    // Index zero is also the chain's ordinary resource reference.
+    std::vector<Va> buffers;
+    std::vector<std::byte> previous;
 };
 
 struct VertexBinding {
@@ -256,6 +270,7 @@ struct Object {
     // Children retain the DXGI parent. Enumeration caches a weak child.
     // A device's secondary DXGI interface shares its IUnknown and refcount.
     Va parent{}, enumerated{}, alias{}, association{};
+    bool read_only{};
     Dword level{}, flags{};
     Description desc{};
     metal::Image texture;
@@ -313,7 +328,9 @@ constexpr Slot context[] = {
 };
 constexpr Slot factory_methods[] = {
     {6,"GetParent"}, {7,"EnumAdapters"}, {8,"MakeWindowAssociation"}, {9,"GetWindowAssociation"},
-    {10,"CreateSwapChain"}, {11,"CreateSoftwareAdapter"}, {12,"EnumAdapters1"}, {13,"IsCurrent"}
+    {10,"CreateSwapChain"}, {11,"CreateSoftwareAdapter"}, {12,"EnumAdapters1"}, {13,"IsCurrent"},
+    {14,"IsWindowedStereoEnabled"}, {15,"CreateSwapChainForHwnd"}, {16,"CreateSwapChainForCoreWindow"},
+    {17,"GetSharedResourceAdapterLuid"}, {24,"CreateSwapChainForComposition"}
 };
 constexpr Slot adapter_methods[] = {
     {6,"GetParent"}, {7,"EnumOutputs"}, {8,"AdapterDescription"}, {9,"CheckInterfaceSupport"},
@@ -329,7 +346,9 @@ constexpr Slot dxgi_device_methods[] = {
 constexpr Slot swap_chain[] = {
     {6,"GetParent"}, {7,"ChainDevice"}, {8,"Present"}, {9,"GetBuffer"}, {10,"SetFullscreenState"},
     {11,"GetFullscreenState"}, {12,"ChainDescription"}, {13,"ResizeBuffers"}, {15,"GetContainingOutput"},
-    {17,"GetLastPresentCount"}
+    {17,"GetLastPresentCount"}, {18,"ChainDescription1"}, {19,"GetFullscreenDesc"}, {20,"GetHwnd"},
+    {21,"GetCoreWindow"}, {22,"Present1"}, {23,"IsTemporaryMonoSupported"}, {24,"GetRestrictToOutput"},
+    {25,"SetBackgroundColor"}, {26,"GetBackgroundColor"}, {27,"SetRotation"}, {28,"GetRotation"}
 };
 constexpr Slot texture[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"TextureDescription"}};
 constexpr Slot buffer[] = {{3,"GetDevice"}, {7,"ResourceType"}, {10,"BufferDescription"}};
@@ -348,21 +367,21 @@ constexpr Interface layout[KindCount] = {
     {"ID3D11Texture2D",11,texture}, {"ID3D11RenderTargetView",9,view},
     {"ID3D11Buffer",11,buffer}, {"ID3D11InputLayout",7,device_child},
     {"ID3D11VertexShader",7,device_child}, {"ID3D11PixelShader",7,device_child},
-    {"IDXGISwapChain",18,swap_chain}, {"ID3D11ShaderResourceView",9,sampled_view},
+    {"IDXGISwapChain1",29,swap_chain}, {"ID3D11ShaderResourceView",9,sampled_view},
     {"ID3D11SamplerState",8,sampler}, {"ID3D11BlendState",8,blend_state},
     {"ID3D11DepthStencilView",9,depth_view}, {"ID3D11DepthStencilState",8,depth_state},
     {"ID3D11RasterizerState",8,raster_state},
     {"ID3D11Query",9,query_methods}, {"ID3D11Predicate",9,query_methods},
-    {"IDXGIFactory1",14,factory_methods}, {"IDXGIAdapter1",11,adapter_methods},
+    {"IDXGIFactory2",25,factory_methods}, {"IDXGIAdapter1",11,adapter_methods},
     {"IDXGIOutput",19,output_methods}, {"IDXGIDevice",12,dxgi_device_methods}
 };
 
 bool accepts(Kind kind, const Guid& id) {
     if (kind == SwapChain)
-        return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind];
+        return id == unknown || id == dxgi_object || id == dxgi_child || id == interfaces[kind] || id == chain1_id;
     if (kind == DxgiFactory || kind == DxgiAdapter || kind == DxgiOutput || kind == DxgiDevice)
         return id == unknown || id == dxgi_object || id == interfaces[kind] ||
-               (kind == DxgiFactory && id == dxgi_factory) || (kind == DxgiAdapter && id == dxgi_adapter);
+               (kind == DxgiFactory && (id == dxgi_factory || id == factory2_id)) || (kind == DxgiAdapter && id == dxgi_adapter);
     return id == unknown || id == interfaces[kind] || (kind != Device && id == child) ||
            ((kind == Texture || kind == Buffer) && id == resource) ||
            ((kind == Query || kind == Predicate) && (id == asynchronous || id == interfaces[Query])) ||
@@ -457,6 +476,12 @@ struct Graphics::Impl {
             objects.erase(o.alias);
             vm.release(o.alias);
         }
+        if (o.kind == SwapChain) {
+            const auto& chain = *o.chain;
+            for (std::size_t i = 1; i < chain.buffers.size(); ++i) release(chain.buffers[i]);
+            if (chain.restricted) release(chain.restricted);
+            allocated_bytes -= composition_bytes(chain.desc);
+        }
         if (o.kind == Context) {
             get(o.device).context = 0;
             clear_state(o);
@@ -491,13 +516,14 @@ struct Graphics::Impl {
     }
 
     Dword check_chain(ChainDesc& desc) {
-        // Only the windowed bitblt model has an implementation. Never
-        // change host display modes in response to a fullscreen request.
-        if (!desc.windowed || desc.effect > 1 || desc.flags || desc.samples != 1 || desc.quality ||
+        // Keep both presentation models windowed. Never modify a host display.
+        if (!desc.windowed || (desc.effect > 1 && !flip_model(desc)) || desc.flags ||
+            desc.samples != 1 || desc.quality ||
             (desc.format != rgba8 && desc.format != bgra8) || (desc.usage & ~0x30u)) return unsupported;
         if (!(desc.usage & 0x20u) || !desc.buffers || desc.buffers > 16 ||
             desc.scanline > 3 || desc.scaling > 2) return invalid_call;
         if (desc.effect == 1 && desc.buffers != 1) return unsupported;
+        if (flip_model(desc) && desc.buffers < 2) return invalid_call;
         unsigned width{}, height{};
         if (!present || !present(desc.window, width, height, false, {})) return invalid_call;
         if (!desc.width) desc.width = width;
@@ -509,7 +535,6 @@ struct Graphics::Impl {
     }
 
     Va back_buffer(Va device, const ChainDesc& chain) {
-        // DISCARD exposes buffer zero. The front image is the GUI surface.
         auto bind = render_target | ((chain.usage & 0x10) ? shader_resource : 0);
         Description desc{chain.width, chain.height, 1, 1, chain.format, 1, 0, 0, bind, 0, 0};
         if (allocated_bytes + desc.size() > graphics_budget) throw Failure{no_memory};
@@ -517,16 +542,48 @@ struct Graphics::Impl {
         return store_texture(device, desc, queue->texture(desc.width, desc.height, format, true));
     }
 
+    std::vector<Va> back_buffers(Va device, const ChainDesc& desc) {
+        const auto count = flip_model(desc) ? desc.buffers : 1;
+        const auto requested = Va{desc.width}*desc.height*4*count + composition_bytes(desc);
+        if (requested > graphics_budget-allocated_bytes) throw Failure{no_memory};
+        std::vector<Va> ids;
+        ids.reserve(count);
+        try {
+            for (unsigned i = 0; i < count; ++i) {
+                auto p = back_buffer(device,desc);
+                if (i) {
+                    get(p).read_only = true;
+                    get(p).desc.bind &= ~render_target;
+                }
+                ids.push_back(p);
+            }
+        } catch (...) {
+            for (auto id : ids) release(id);
+            throw;
+        }
+        return ids;
+    }
+
     Va make_chain(Va device, const ChainDesc& desc) {
+        if (flip_model(desc)) {
+            for (const auto& entry : objects) {
+                const auto& existing = entry.second.chain;
+                if (existing && existing->desc.window == desc.window && flip_model(existing->desc))
+                    throw Failure{invalid_call};
+            }
+        }
         auto state = std::make_unique<Chain>();
         state->desc = desc;
-        auto back = back_buffer(device, desc);
+        state->buffers = back_buffers(device,desc);
+        auto back = state->buffers.front();
         Va chain{};
         try { chain = create(SwapChain, device, back); }
-        catch (...) { release(back); throw; }
-        // The chain owns one reference to the buffer. As with an RTV, the
-        // buffer keeps the device alive, even if the chain is released.
+        catch (...) {
+            for (auto id : state->buffers) release(id);
+            throw;
+        }
         release(back);
+        allocated_bytes += composition_bytes(desc);
         get(chain).chain = std::move(state);
         return chain;
     }
@@ -573,9 +630,10 @@ struct Graphics::Impl {
         return object.parent;
     }
 
-    Va query_interface(Va source, const Guid& id, Va out) {
+    Va query_interface(Va source, Va iid, Va out) {
         if (!out) return bad_pointer;
         memory.write(out,Va{});
+        const auto id = memory.read<Guid>(iid);
         auto& root = get(source);
         auto result = source;
         if (root.kind == Device && (id == dxgi_object || id == interfaces[DxgiDevice])) {
@@ -597,11 +655,14 @@ struct Graphics::Impl {
         if (object.kind == DxgiDevice) parent = adapter_for(object.device);
         if (object.kind == SwapChain && !parent) parent = get(adapter_for(object.device)).parent;
         if (!parent) return no_interface;
-        return query_interface(parent,memory.read<Guid>(c.arg(1)),c.arg(2));
+        return query_interface(parent,c.arg(1),c.arg(2));
     }
 
     Va factory_method(Name op, Va self, Object& factory, Call& c) {
         if (op == "IsCurrent") return 1;
+        if (op == "IsWindowedStereoEnabled") return 0;
+        if (op == "CreateSwapChainForCoreWindow" || op == "CreateSwapChainForComposition" ||
+            op == "GetSharedResourceAdapterLuid") return unsupported;
         if (op == "GetWindowAssociation") {
             if (!c.arg(1)) return invalid_call;
             memory.write(c.arg(1),factory.association);
@@ -621,18 +682,36 @@ struct Graphics::Impl {
             if (c.arg(2)) memory.write(c.arg(2),Va{});
             return unsupported;
         }
-        if (op != "CreateSwapChain") return invalid_call;
-        const auto out = c.arg(3);
+        const bool modern = op == "CreateSwapChainForHwnd";
+        if (!modern && op != "CreateSwapChain") return invalid_call;
+        const auto out = c.arg(modern ? 6 : 3);
         if (!out) return invalid_call;
         memory.write(out,Va{});
         if (!c.arg(1) || !c.arg(2)) return invalid_call;
         const auto& supplied = get(c.arg(1));
         const auto device = supplied.kind == DxgiDevice ? supplied.device : c.arg(1);
         auto& d = get(device,Device);
-        auto desc = memory.read<ChainDesc>(c.arg(2));
+        ChainDesc desc{};
+        dxgi::ChainDesc1 info;
+        Va restriction{};
+        if (modern) {
+            if (!c.arg(3)) return invalid_call;
+            info = memory.read<dxgi::ChainDesc1>(c.arg(3));
+            if (info.stereo || info.scaling || (info.alpha && info.alpha != 3)) return unsupported;
+            const auto full = c.arg(4) ? memory.read<dxgi::FullscreenDesc>(c.arg(4)) : dxgi::FullscreenDesc{};
+            restriction = c.arg(5);
+            if (restriction) get(restriction,DxgiOutput);
+            desc = {info.width,info.height,full.numerator,full.denominator,info.format,full.scanline,full.scaling,
+                    info.samples,info.quality,info.usage,info.buffers,0,c.arg(2),full.windowed,info.effect,info.flags,0};
+        } else desc = memory.read<ChainDesc>(c.arg(2));
         if (const auto status = check_chain(desc)) return status;
         if (!d.parent) d.parent = enumerate(self,DxgiAdapter);
         const auto chain = make_chain(device,desc);
+        auto& state = *get(chain).chain;
+        state.alpha = info.alpha;
+        state.scaling = info.scaling;
+        state.restricted = restriction;
+        if (restriction) ++get(restriction).references;
         get(chain).parent = self;
         ++factory.references;
         memory.write(out,chain);
@@ -669,7 +748,7 @@ struct Graphics::Impl {
 
     Va dxgi_method(Name op, Va self, Object& object, Call& c) {
         if (op == "EnumAdapters" || op == "EnumAdapters1" || op == "EnumOutputs") {
-            if (!c.arg(2)) return invalid_call;
+            if (object.kind != (op == "EnumOutputs" ? DxgiAdapter : DxgiFactory) || !c.arg(2)) return invalid_call;
             memory.write(c.arg(2),Va{});
             if (Dword(c.arg(1))) return dxgi::not_found;
             memory.write(c.arg(2),enumerate(self,op == "EnumOutputs" ? DxgiOutput : DxgiAdapter));
@@ -767,9 +846,110 @@ struct Graphics::Impl {
         return 0;
     }
 
+    void advance_chain(Object& o) {
+        const auto& buffers = o.chain->buffers;
+        if (auto context = get(o.device).context) {
+            auto& bindings = get(context).bindings;
+            if (bindings.target && get(bindings.target).resource == o.resource)
+                set(bindings.target,0,View,o.device);
+            for (auto& input : bindings.resources)
+                if (input && get(input).resource == o.resource) set(input,0,ShaderView,o.device);
+        }
+        std::array<metal::Image,16> images;
+        for (std::size_t i = 0; i < buffers.size(); ++i) images[i] = get(buffers[i]).texture;
+        queue->rotate(std::span(images).first(buffers.size()));
+    }
+
+    Va present_frame(Object& o, Dword interval, Dword flags, const dxgi::PresentParameters& params) {
+        auto& state = *o.chain;
+        const auto& desc = state.desc;
+        if (interval > 4 || (flags & ~0x4bu) || ((flags & 0x40) && !state.restricted)) return invalid_call;
+        unsigned width{}, height{};
+        if (!present || !present(desc.window,width,height,false,{})) return invalid_call;
+        if (flags & 1) return 0; // TEST performs no readback, rotation or unbinding.
+        const auto& image = get(o.resource,Texture,o.device);
+        const auto pitch = desc.width*4u;
+        std::vector<std::byte> bytes;
+        if (!params.count && !params.scroll && !params.offset) {
+            bytes.resize(image.desc.size());
+            queue->read(image.texture,bytes,pitch);
+            stats.readback_bytes += bytes.size();
+        } else {
+            using offscreen::Rect;
+            if (desc.effect != flip_sequential || (params.count && !params.dirty) ||
+                (!params.scroll && params.offset) || Va{params.count}*sizeof(Rect) > graphics_budget)
+                return invalid_call;
+            auto fits = [&](const Rect& r) {
+                return !r.empty() && r.left >= 0 && r.top >= 0 &&
+                       Dword(r.right) <= desc.width && Dword(r.bottom) <= desc.height;
+            };
+            std::vector<Rect> dirty;
+            for (Dword i = 0; i < params.count; ++i) {
+                const auto rect = memory.read<Rect>(params.dirty+i*sizeof(Rect));
+                if (!fits(rect)) return invalid_call;
+                dirty.push_back(rect);
+            }
+            bytes = state.previous;
+            if (params.scroll) {
+                const auto dest = memory.read<Rect>(params.scroll);
+                const auto delta = params.offset ? memory.read<dxgi::Offset>(params.offset) : dxgi::Offset{};
+                const auto sx = std::int64_t(dest.left)-delta.x, sy = std::int64_t(dest.top)-delta.y;
+                if (bytes.empty() || !fits(dest) || sx < 0 || sy < 0 ||
+                    sx+dest.right-dest.left > desc.width || sy+dest.bottom-dest.top > desc.height)
+                    return invalid_call;
+                // The scroll rectangle is the destination. Read only the
+                // previous composited frame, even when the regions overlap.
+                for (int y = dest.top; y < dest.bottom; ++y)
+                    std::copy_n(state.previous.data() + (sy+y-dest.top)*pitch + sx*4,
+                                (dest.right-dest.left)*4,bytes.data() + y*pitch + dest.left*4);
+            }
+            if (bytes.empty()) bytes.resize(image.desc.size());
+            // Dirty rectangles override scrolled pixels. Restrict Metal
+            // readback to those rectangles, respecting the full frame pitch.
+            for (const auto& r : dirty) {
+                const auto w = r.right-r.left, h = r.bottom-r.top;
+                auto output = std::span(bytes).subspan(r.top*pitch + r.left*4);
+                queue->read_region(image.texture,r.left,r.top,w,h,output,pitch);
+                stats.readback_bytes += Va(w)*h*4;
+            }
+        }
+        width = desc.width;
+        height = desc.height;
+        if (!present(desc.window,width,height,desc.format == bgra8,bytes)) return invalid_call;
+        if (desc.effect == flip_sequential) state.previous = std::move(bytes);
+        if (flip_model(desc) && !(flags & 2)) advance_chain(o);
+        ++state.presents;
+        ++stats.presents;
+        return 0;
+    }
+
     Va chain_method(Name op, Object& o, Call& c) {
         auto& state = *o.chain;
         auto& desc = state.desc;
+        if (op == "IsTemporaryMonoSupported") return 0;
+        if (op == "SetRotation") return Dword(c.arg(1)) == 1 ? 0 : unsupported;
+        if (op == "ChainDescription1" || op == "GetFullscreenDesc" || op == "GetHwnd" ||
+            op == "GetRestrictToOutput" || op == "GetRotation" || op == "SetBackgroundColor" ||
+            op == "GetBackgroundColor") {
+            const auto out = c.arg(1);
+            if (!out) return invalid_call;
+            if (op == "ChainDescription1") {
+                memory.write(out,dxgi::ChainDesc1{desc.width,desc.height,desc.format,0,desc.samples,
+                    desc.quality,desc.usage,desc.buffers,state.scaling,desc.effect,state.alpha,desc.flags});
+            } else if (op == "GetFullscreenDesc") {
+                memory.write(out,dxgi::FullscreenDesc{desc.numerator,desc.denominator,desc.scanline,
+                                                       desc.scaling,desc.windowed});
+            } else if (op == "GetHwnd") memory.write(out,desc.window);
+            else if (op == "GetRestrictToOutput") output_reference(out,state.restricted);
+            else if (op == "GetRotation") memory.write(out,1u);
+            else if (op == "GetBackgroundColor") memory.write(out,state.background);
+            else state.background = memory.read<std::array<float,4>>(out);
+            return 0;
+        }
+        if (op == "GetCoreWindow") {
+            if (c.arg(2)) memory.write(c.arg(2),Va{});
+            return no_interface;
+        }
         if (op == "ChainDescription" || op == "GetLastPresentCount") {
             if (!c.arg(1)) return bad_pointer;
             if (op == "ChainDescription") memory.write(c.arg(1), desc);
@@ -781,9 +961,9 @@ struct Graphics::Impl {
             auto out = c.arg(buffer ? 3 : 2);
             if (!out) return bad_pointer;
             memory.write(out, Va{});
-            if (buffer && Dword(c.arg(1))) return invalid_call;
-            auto id = memory.read<Guid>(c.arg(buffer ? 2 : 1));
-            return query_interface(buffer ? o.resource : o.device,id,out);
+            const auto index = Dword(c.arg(1));
+            if (buffer && index >= state.buffers.size()) return invalid_call;
+            return query_interface(buffer ? state.buffers[index] : o.device,c.arg(buffer ? 2 : 1),out);
         }
         if (op == "GetContainingOutput") {
             if (!c.arg(1)) return invalid_call;
@@ -803,7 +983,8 @@ struct Graphics::Impl {
         if (op == "ResizeBuffers") {
             // Views and context bindings contribute transitive references.
             // Keep the old texture live if validation or allocation fails.
-            if (get(o.resource, Texture, o.device).references != 1) return invalid_call;
+            for (auto buffer : state.buffers)
+                if (get(buffer,Texture,o.device).references != 1) return invalid_call;
             auto next = desc;
             if (Dword(c.arg(1))) next.buffers = Dword(c.arg(1));
             next.width = Dword(c.arg(2));
@@ -811,31 +992,21 @@ struct Graphics::Impl {
             if (Dword(c.arg(4))) next.format = Dword(c.arg(4));
             next.flags = Dword(c.arg(5));
             if (auto status = check_chain(next)) return status;
-            auto replacement = back_buffer(o.device, next);
-            auto old = std::exchange(o.resource, replacement);
+            auto replacements = back_buffers(o.device,next);
+            std::swap(replacements,state.buffers);
+            o.resource = state.buffers.front();
+            allocated_bytes -= composition_bytes(desc);
+            allocated_bytes += composition_bytes(next);
+            state.previous = std::vector<std::byte>();
             desc = next;
-            release(old);
+            for (auto old : replacements) release(old);
             return 0;
         }
-        if (op != "Present") return invalid;
-        auto interval = Dword(c.arg(1)), flags = Dword(c.arg(2));
-        if (interval > 4 || (flags & ~9u)) return invalid_call;
-        unsigned width{}, height{};
-        if (!present || !present(desc.window, width, height, false, {})) return invalid_call;
-        if (flags & 1) return 0; // DXGI_PRESENT_TEST never publishes or reads a frame.
-
-        // Queue submissions are already synchronized at command completion.
-        // No physical display, host redraw service or vsync is involved.
-        auto& image = get(o.resource, Texture, o.device);
-        std::vector<std::byte> bytes(image.desc.size());
-        queue->read(image.texture, bytes, desc.width*4);
-        stats.readback_bytes += bytes.size();
-        width = desc.width;
-        height = desc.height;
-        if (!present(desc.window, width, height, desc.format == bgra8, bytes)) return invalid_call;
-        ++state.presents;
-        ++stats.presents;
-        return 0;
+        if (op != "Present" && op != "Present1") return invalid;
+        if (op == "Present1" && !c.arg(3)) return invalid_call;
+        const auto params = op == "Present1" ? memory.read<dxgi::PresentParameters>(c.arg(3))
+                                              : dxgi::PresentParameters{};
+        return present_frame(o,Dword(c.arg(1)),Dword(c.arg(2)),params);
     }
 
     std::vector<std::byte> texels(Va source, Dword pitch, Dword row, Dword height) {
@@ -1136,7 +1307,7 @@ struct Graphics::Impl {
     Va update_subresource(Object& ctx, Call& c) {
         auto& dst = get(c.arg(1), KindCount, ctx.device);
         const auto index = Dword(c.arg(2));
-        if (!dst.maps.empty() || dst.desc.format == d32_float ||
+        if (dst.read_only || !dst.maps.empty() || dst.desc.format == d32_float ||
             !((dst.kind == Buffer && !dst.buffer_desc.usage) || (dst.kind == Texture && !dst.desc.usage)))
             throw std::runtime_error("D3D11 UpdateSubresource requires an unmapped default resource");
         const bool buffer = dst.kind == Buffer;
@@ -1624,7 +1795,7 @@ struct Graphics::Impl {
         if (&src == &dst && from == to) throw std::runtime_error("D3D11 identical copy subresource");
         if (src.maps.contains(from) || dst.maps.contains(to))
             throw std::runtime_error("D3D11 mapped copy subresource");
-        if ((buffer ? dst.buffer_desc.usage : dst.desc.usage) == 1 ||
+        if (dst.read_only || (buffer ? dst.buffer_desc.usage : dst.desc.usage) == 1 ||
             (!buffer && dst.desc.format != src.desc.format))
             throw std::runtime_error("D3D11 incompatible copy resources");
         auto dimensions = [&](const Object& obj, Dword index) -> std::pair<Dword,Dword> {
@@ -1806,7 +1977,7 @@ struct Graphics::Impl {
         }
         if (op == "CopyResource") {
             auto& src = get(c.arg(2), dst.kind, ctx.device);
-            if (!src.maps.empty() || !dst.maps.empty() || &src == &dst) return invalid;
+            if (dst.read_only || !src.maps.empty() || !dst.maps.empty() || &src == &dst) return invalid;
             if (dst.kind == Buffer) {
                 if (src.buffer_desc.size != dst.buffer_desc.size || dst.buffer_desc.usage == 1) return invalid;
                 copy_buffer(dst,0,src,0,dst.buffer_desc.size);
@@ -1828,7 +1999,7 @@ struct Graphics::Impl {
         const auto identity = o.kind == DxgiDevice ? o.device : self;
         if (op == "Release") return release(identity);
         if (op == "AddRef") return ++get(identity).references;
-        if (op == "QueryInterface") return query_interface(identity,memory.read<Guid>(c.arg(1)),c.arg(2));
+        if (op == "QueryInterface") return query_interface(identity,c.arg(1),c.arg(2));
         if (op == "GetParent") return parent_of(o,c);
         if (o.kind == SwapChain) return chain_method(op, o, c);
         if (o.kind == DxgiFactory || o.kind == DxgiAdapter || o.kind == DxgiOutput || o.kind == DxgiDevice)

@@ -35,6 +35,19 @@ struct Mode {
     UInt format{}, scanline{1}, scaling{};
 };
 
+struct ChainDesc1 {
+    UInt width{}, height{}, format{}, stereo{}, samples{}, quality{}, usage{}, buffers{};
+    UInt scaling{}, effect{}, alpha{}, flags{};
+};
+struct FullscreenDesc {
+    UInt numerator{}, denominator{}, scanline{}, scaling{}, windowed{1};
+};
+struct PresentParameters {
+    UInt count{}, pad{};
+    Va dirty{}, scroll{}, offset{};
+};
+struct Offset { int x{}, y{}; };
+static_assert(sizeof(ChainDesc1) == 48 && sizeof(FullscreenDesc) == 20 && sizeof(PresentParameters) == 32);
 static_assert(sizeof(AdapterDesc) == 304 && offsetof(AdapterDesc,luid) == 296 && sizeof(AdapterDesc1) == 312);
 static_assert(sizeof(OutputDesc) == 96 && offsetof(OutputDesc,monitor) == 88 && sizeof(Mode) == 28);
 

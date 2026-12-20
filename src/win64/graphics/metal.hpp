@@ -108,6 +108,9 @@ public:
                                              unsigned from, unsigned size);
     void read(const Image& image, std::span<std::byte> destination, std::size_t row_pitch,
               unsigned level = 0, unsigned layer = 0);
+    void read_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
+                     std::span<std::byte> destination, std::size_t row_pitch);
+    void rotate(std::span<const Image> buffers);
     Shader compile(std::string_view msl, bool vertex);
     Vertices vertices(std::span<const std::byte> bytes);
     void read_buffer(const Vertices& buffer, std::span<std::byte> bytes, unsigned offset = 0);

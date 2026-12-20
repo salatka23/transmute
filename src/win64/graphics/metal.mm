@@ -640,6 +640,30 @@ void Queue::read(const Image& image, std::span<std::byte> destination, std::size
     }
 }
 
+void Queue::read_region(const Image& image, unsigned x, unsigned y, unsigned width, unsigned height,
+                        std::span<std::byte> destination, std::size_t row_pitch) {
+    const auto rect = region(image,0,0);
+    const auto row = std::size_t(width)*4;
+    if (!width || !height || x > rect.size.width || width > rect.size.width-x ||
+        y > rect.size.height || height > rect.size.height-y || row_pitch < row || row_pitch%4 ||
+        destination.size() < row || height-1 > (destination.size()-row)/row_pitch)
+        throw std::invalid_argument("invalid Metal texture read region");
+    @autoreleasepool {
+        [image->object getBytes:destination.data() bytesPerRow:row_pitch bytesPerImage:0
+                     fromRegion:MTLRegionMake2D(x,y,width,height) mipmapLevel:0 slice:0];
+    }
+}
+
+void Queue::rotate(std::span<const Image> buffers) {
+    if (buffers.size() < 2) throw std::invalid_argument("incomplete Metal flip chain");
+    // All uses of a swap-chain buffer share its single-level, single-layer
+    // image. Rotate the storage in place so retained D3D11 views follow it.
+    auto first = buffers.front()->object;
+    for (std::size_t i = 1; i < buffers.size(); ++i)
+        buffers[i-1]->object = buffers[i]->object;
+    buffers.back()->object = first;
+}
+
 void Queue::upload(const Image& image, std::span<const std::byte> source, std::size_t row_pitch,
                    unsigned level, unsigned layer) {
     const auto rect = transfer(image,level,layer,source.size(),row_pitch);
