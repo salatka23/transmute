@@ -226,6 +226,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
         };
         name = helpers[ordinal - 410];
     }
+    if (name.empty()) name = SystemServices::ordinal(mod.name,ordinal);
     if (name.empty()) name = "#" + std::to_string(ordinal);
     if (mod.name == "msvcrt.dll" || mod.name == "ucrtbase.dll") {
         if (const auto data = crt_data(name)) return data;

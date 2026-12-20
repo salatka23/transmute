@@ -99,3 +99,11 @@ add_test(NAME win64_corpus_locale
         "${guest_dir}/fx_locale.exe" "${corpus_local}/locale.txt" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_locale PROPERTIES TIMEOUT 20)
 win64_test(locale_tests corpus/locale_tests.cpp win64_runtime)
+
+win64_fixture(fx_winsock SOURCE "${corpus_local}/winsock.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+add_test(NAME win64_corpus_winsock
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_winsock.exe" "${corpus_local}/winsock.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_winsock PROPERTIES TIMEOUT 20)

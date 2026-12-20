@@ -149,7 +149,7 @@ bool Runtime::supports(std::string_view name) {
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
         Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
-        Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
+        SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
         Graphics::supports(name) || shell_supports(name) || Environment::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
@@ -236,7 +236,9 @@ void Runtime::dispatch(GuestThread& t) {
         }
         return;
     }
-    auto result = system_api(name,call,t);
+    std::optional<Va> result;
+    if (SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
+    if (!result) result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
     if (!result) result = exception_api(name,call,t);
     if (!result) result = library_paths_.dispatch(name,call);

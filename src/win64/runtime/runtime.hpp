@@ -15,6 +15,7 @@
 #include "win64/runtime/cache.hpp"
 #include "win64/runtime/digest.hpp"
 #include "win64/runtime/platform.hpp"
+#include "win64/runtime/system_services.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
 #include "win64/runtime/once.hpp"
@@ -76,6 +77,7 @@ private:
     Files files_;
     FileApi file_api_{files_};
     Streams streams_{files_,vm_};
+    SystemServices system_services_{files_,vm_};
     LibraryPaths library_paths_{files_};
     Registry registry_{files_};
     VersionApi version_{files_};
