@@ -84,6 +84,7 @@ public:
     Bytes blob(Word offset) const;
     Type type(Reader& in, unsigned depth = 0) const;
     Token owner(Token member) const;
+    Token member_parent(Token member) const;
     Token initializer(Token type) const;
     bool record(Token type) const;
     std::optional<Signature> delegate(Token type, Word arguments) const;
@@ -113,7 +114,6 @@ private:
     Token base(Token type) const;
     Token enclosing(Token type) const;
     bool exported(Token type) const;
-    Token member_parent(Token member) const;
 
     std::vector<Byte> load(Word offset, Word length) const;
     void streams();

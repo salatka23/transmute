@@ -1,0 +1,8 @@
+[
+  {"args": ["  alpha,,x;beta  "], "exit": 13, "stdout": "#out:alpha|xy|beta [03]\n**xy|beta\n13:5:8\n"},
+  {"args": ["x,x"], "exit": 6, "stdout": "#out:xy|xy [02]\n**xy\n3:2:2\n"},
+  {"args": [" Ω;λ;x;;π　"], "exit": 7, "stdout": "#out:Ω|λ|xy|π [04]\n**λ|xy|π\n8:1:6\n"},
+  {"args": ["🙂;x;終"], "exit": 6, "stdout": "#out:🙂|xy|終 [03]\n**xy|終\n6:2:5\n"},
+  {"args": ["  x,,,;;xxy;🚀,end  "], "exit": 22, "stdout": "#out:xy|xyxyy|🚀|end [04]\n**xyxyy|🚀|end\n16:2:11\n"},
+  {"args": ["  еди;два;три  "], "exit": 4, "stdout": "#out:еди|два|три [03]\n**два|три\n11:3:7\n"}
+]

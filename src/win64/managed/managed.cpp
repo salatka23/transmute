@@ -239,6 +239,7 @@ class Machine {
     using LocalToken = std::pair<const Metadata*,Token>;
     std::map<LocalToken,Value> literals_;
     std::map<Type,Value> empty_arrays_;
+    Value empty_text_ = Value::ref();
     std::map<LocalToken,Word> field_ids_;
     std::vector<LocalToken> fields_;
     struct ClosedType {
@@ -278,7 +279,9 @@ class Machine {
     void progress() const { if (host_.progress) host_.progress(result_.instructions); }
     Value allocate(Item::Tag tag, Token type = 0) { return heap_.allocate(tag,type); }
     Value text(std::u16string s) {
+        if (s.empty() && empty_text_.bits) return empty_text_;
         const auto ref = allocate(Item::Text);
+        if (s.empty()) empty_text_ = ref;
         heap_.grow(ref,s.size()*sizeof(char16_t));
         object(ref).text = std::move(s);
         return ref;
@@ -511,6 +514,7 @@ class Machine {
             if (item.tag == Item::Sequence) return expected.image->type_name(expected.token) == "System.Array";
             if (item.tag == Item::Box && item.content.kind == ValueType)
                 return assemblies_.assignable({Class,0,item.content.token,item.content.image},expected);
+            if (item.tag == Item::Builder) return expected.image->type_name(expected.token) == "System.Text.StringBuilder";
             if (item.tag == Item::List) {
                 const auto type = expected.image->type_name(expected.token);
                 return type == list_name || type == "System.Collections.Generic.IList`1" ||
@@ -579,7 +583,7 @@ class Machine {
         if (value.kind == Kind::Ref) {
             if (!value.bits) return {};
             auto& item = object(value);
-            if (item.tag == Item::Text) return item.text;
+            if (item.tag == Item::Text || item.tag == Item::Builder) return item.text;
             if (item.tag == Item::Box) return format(item.elements.at(0),item.content.kind,spec);
             fail("unsupported object formatting");
         }
@@ -639,7 +643,7 @@ class Machine {
                 n = n*10 + pattern[i++]-'0';
                 if (n > 1000000) fail("composite alignment limit");
             }
-            if (i == start) fail("missing composite format number");
+            if (i == start) fault("System.FormatException","missing composite format number");
             return n;
         };
         while (i < pattern.size()) {
@@ -648,9 +652,9 @@ class Machine {
                 out += ch;
                 continue;
             }
-            if (ch == '}') fail("unmatched composite format brace");
+            if (ch == '}') fault("System.FormatException","unmatched composite format brace");
             const auto index = number();
-            if (index >= args.size()) fail("composite format index out of range");
+            if (index >= args.size()) fault("System.FormatException","composite format index out of range");
             while (consume(' ')) {}
             bool left = false;
             unsigned width = 0;
@@ -666,7 +670,7 @@ class Machine {
                 while (i < pattern.size() && pattern[i] != '}') ++i;
                 spec = std::u16string_view(pattern).substr(start,i-start);
             }
-            if (!consume('}')) fail("unterminated composite format field");
+            if (!consume('}')) fault("System.FormatException","unterminated composite format field");
             const auto part = format(args[index],0,spec);
             const auto padding = width > part.size() ? width-part.size() : 0;
             if (out.size()+part.size()+padding > heap_limit/2) fail("composite string length limit");
@@ -870,9 +874,12 @@ class Machine {
 
 #include "collections.inc"
 #include "arrays.inc"
+#include "strings.inc"
 
     Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context) {
         if (m.type == "System.Array") return array_api(m,args,context);
+        if (m.type == "System.Char" && !m.signature.instance) return char_api(m,args);
+        if (m.type == "System.Text.StringBuilder") return builder_api(m,args);
         if (m.type == "System.Buffer") return buffer_api(m,args);
         if (m.type == list_name) return list_api(m,args,context);
         if (m.type == list_iterator || (constraint == ValueType && m.type == "System.IDisposable" &&
@@ -936,32 +943,7 @@ class Machine {
             if (args.size() == 2 && args[1].bits) spec = object(args[1],Item::Text).text;
             return text(format(dereference(args[0]),receiver,spec));
         }
-        if (type == "System.String") {
-            if (name == "Format" && args.size() >= 2 && m.signature.args[0].kind == String)
-                return text(composite(args));
-            if (name == "IsNullOrEmpty" && args.size() == 1)
-                return Value::i4(!args[0].bits || object(args[0],Item::Text).text.empty());
-            if (name == "get_Length" && args.size() == 1) return Value::i4(object(args[0],Item::Text).text.size());
-            if (name == "get_Chars" && args.size() == 2) {
-                const auto& s = object(args[0],Item::Text).text;
-                if (args[1].bits >= s.size()) fault("System.IndexOutOfRangeException","string index out of bounds");
-                return Value::i4(s[args[1].bits]);
-            }
-            if ((name == "op_Equality" || name == "op_Inequality" || name == "Equals") && args.size() == 2) {
-                const bool equal = args[0].bits == args[1].bits || (args[0].bits && args[1].bits &&
-                    object(args[0],Item::Text).text == object(args[1],Item::Text).text);
-                return Value::i4(equal != (name == "op_Inequality"));
-            }
-            if (name == "Concat") {
-                std::u16string output;
-                for (auto v : args) {
-                    auto part = format(v);
-                    if (part.size()+output.size() > heap_limit/2) fail("string length limit");
-                    output += part;
-                }
-                return text(std::move(output));
-            }
-        }
+        if (type == "System.String") return string_api(m,args);
         if (type == "System.Object" && name == ".ctor" && args.size() == 1) return {};
         if ((type == "System.Object" || type == "System.String") && name == "ToString" && args.size() == 1)
             return text(format(args[0]));
@@ -1313,7 +1295,11 @@ class Machine {
                                 object(tmp).elements.push_back({0,Kind::Record,id});
                                 self = Value::address(Kind::Box,tmp.bits,0);
                             } else self = allocate(Item::Instance,id);
-                        } else if (!exception_base(target.type).empty()) self = exception(target.type,{});
+                        } else if (target.type == "System.String") {
+                            push(make_string(target,actual));
+                            break;
+                        } else if (target.type == "System.Text.StringBuilder") self = allocate(Item::Builder);
+                        else if (!exception_base(target.type).empty()) self = exception(target.type,{});
                         else if (target.type == "System.WeakReference") self = allocate(Item::Weak);
                         else if (target.type == list_name && next.owner.size() == 1) {
                             self = allocate(Item::List);
@@ -1447,6 +1433,17 @@ class Machine {
                 }
                 case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80: {
                     const auto token = in.number(4);
+                    if (op == 0x7e && (token>>24) == 10 &&
+                        m.image->string(m.image->cell(10,token&0xffffff,1)) == "Empty") {
+                        const auto [image,field] = assemblies_.field(*m.image,token);
+                        if ((field>>24) == 10 && image->type_name(image->member_parent(field)) == "System.String") {
+                            const auto signature = image->blob(image->cell(10,field&0xffffff,2));
+                            if (signature.size() != 2 || signature[0] != 6 || signature[1] != String)
+                                fail("invalid String.Empty field");
+                            push(text({}));
+                            break;
+                        }
+                    }
                     const bool shared = op >= 0x7e, store = op == 0x7d || op == 0x80;
                     const auto value = store ? pop() : Value{};
                     suspended = value;
@@ -1550,6 +1547,7 @@ public:
         Heap::Roots globals(heap_,[&] {
             for (const auto& [token,value] : literals_) heap_.trace(value);
             for (const auto& [type,value] : empty_arrays_) heap_.trace(value);
+            heap_.trace(empty_text_);
             for (const auto& type : classes_) {
                 heap_.trace(type.failed);
                 for (const auto& [field,value] : type.fields) heap_.trace(value);
