@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdlib>
 #include <condition_variable>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -20,17 +21,42 @@ namespace {
 constexpr Va failed = ~Va{};
 constexpr unsigned read_access = 0x80000000u, write_access = 0x40000000u, append_access = 4;
 constexpr std::size_t buffer_size = 16384, max_field = 1u << 20;
+
+// The legacy Windows CRT errno space is separate from Win32 last-error
+// values and Darwin errno. Keep the reserved indices so a guest can index
+// the exported pointer array directly. Never pass an errno to host strerror.
+constexpr std::string_view unknown_error = "Unknown error";
+constexpr std::array<std::string_view,43> messages{
+    "No error", "Operation not permitted", "No such file or directory", "No such process",
+    "Interrupted function call", "Input/output error", "No such device or address",
+    "Argument list too long", "Exec format error", "Bad file descriptor", "No child processes",
+    "Resource temporarily unavailable", "Not enough memory", "Permission denied", "Bad address",
+    unknown_error, "Device or resource busy", "File exists", "Cross-device link", "No such device",
+    "Not a directory", "Is a directory", "Invalid argument", "System file table full",
+    "Too many open files", "Inappropriate I/O control operation", unknown_error, "File too large",
+    "No space left on device", "Illegal seek", "Read-only file system", "Too many links",
+    "Broken pipe", "Domain error", "Result too large", unknown_error, "Resource deadlock avoided",
+    unknown_error, "Filename too long", "No locks available", "Function not implemented",
+    "Directory not empty", "Invalid multibyte sequence"
+};
+constexpr std::size_t error_chars = 64;
+static_assert(std::ranges::all_of(messages,[](auto text) { return !text.empty() && text.size() < error_chars; }));
+
 constexpr unsigned crt_error(unsigned win32) {
     switch (win32) {
     case 2: case 3: case 15: return 2;  // ENOENT
     case 4: return 24;                 // EMFILE
-    case 5: case 32: return 13;         // EACCES
+    case 5: case 32: case 33: return 13; // EACCES
     case 6: return 9;                  // EBADF
     case 8: return 12;                 // ENOMEM
+    case 17: return 18;                // EXDEV
     case 80: case 183: return 17;       // EEXIST
     case 109: return 32;               // EPIPE
     case 122: return 34;               // ERANGE
     case 112: return 28;               // ENOSPC
+    case 145: return 41;               // ENOTEMPTY
+    case 206: return 38;               // ENAMETOOLONG
+    case 267: return 20;               // ENOTDIR
     case 998: return 14;               // EFAULT
     case 1113: return 42;              // EILSEQ
     default: return 22;                // EINVAL
@@ -444,6 +470,7 @@ struct Streams::Impl {
     VirtualMemory& vm;
     std::mutex mutex;
     std::map<Va, Va> errors;
+    Va error_list{};
     std::map<int, Stream> descriptors;
     std::map<Va, int> handles;
     FileApi* file_api{};
@@ -489,10 +516,55 @@ struct Streams::Impl {
     Va error_cell(Va teb) {
         auto& value = errors[teb];
         if (!value) {
-            value = vm.allocate(4, true);
+            // errno, padding, then separate narrow and UTF-16 message buffers.
+            value = vm.allocate(8+error_chars*3, true);
             if (!value) throw std::runtime_error("CRT errno allocation failed");
         }
         return value;
+    }
+
+    Va error_table(Memory& memory, bool count) {
+        if (!error_list) {
+            // The first slot stores _sys_nerr, followed by aligned pointers
+            // and NUL-terminated strings. Only the guest reads the mirror.
+            constexpr auto slots = messages.size()+2;
+            std::array<char,slots*(sizeof(Va)+error_chars)> contents{};
+            const auto base = vm.allocate(contents.size(),false);
+            if (!base) throw FileError(8,"CRT message table allocation failed");
+            const auto size = static_cast<unsigned>(messages.size());
+            std::memcpy(contents.data(),&size,sizeof(size));
+            auto offset = slots*sizeof(Va);
+            for (std::size_t i=0; i<=messages.size(); ++i) {
+                const auto message = i < messages.size() ? messages[i] : unknown_error;
+                const auto pointer = base+offset;
+                std::memcpy(contents.data()+(i+1)*sizeof(Va),&pointer,sizeof(pointer));
+                std::memcpy(contents.data()+offset,message.data(),message.size());
+                offset += message.size()+1;
+            }
+            try { memory.write(base,contents); }
+            catch (...) { vm.release(base); throw; }
+            error_list = base;
+        }
+        return count ? error_list : error_list+sizeof(Va);
+    }
+
+    Va error_string(Call& c, Va teb, bool wide, bool secure) {
+        const auto code = static_cast<unsigned>(c.arg(secure ? 2 : 0));
+        auto text = code < messages.size() ? messages[code] : unknown_error;
+        const auto dst = secure ? c.arg(0) : error_cell(teb)+8+(wide ? error_chars : 0);
+        const auto size = secure ? c.arg(1) : error_chars;
+        if (!dst || !size) throw FileError(87,"invalid CRT error string destination");
+        text = text.substr(0,size-1);
+        try {
+            if (wide) {
+                const std::u16string result(text.begin(),text.end());
+                c.memory.write(dst,result.c_str(),(result.size()+1)*sizeof(char16_t));
+            } else {
+                const std::string result(text);
+                c.memory.write(dst,result.c_str(),result.size()+1);
+            }
+        } catch (const MemoryFault&) { throw FileError(998,"invalid CRT error string address"); }
+        return secure ? 0 : dst;
     }
 
     int available() const {
@@ -869,6 +941,9 @@ struct Streams::Impl {
     std::optional<Va> call(Lock& lock, std::string_view name, Call& c, Va teb) {
         if (!bridge.memory) bridge.memory = &c.memory;
         if (name == "_errno") return error_cell(teb);
+        if (name == "__sys_nerr" || name == "__sys_errlist") return error_table(c.memory,name == "__sys_nerr");
+        if (name == "strerror" || name == "strerror_s" || name == "_wcserror" || name == "_wcserror_s")
+            return error_string(c,teb,name.starts_with("_w"),name.ends_with("_s"));
         if (name == "fopen" || name == "_wfopen" || name == "_open" || name == "_wopen")
             return open(c,name.ends_with("fopen"),name.starts_with("_w"));
         if (name == "_open_osfhandle") return from_handle(c);
@@ -952,6 +1027,16 @@ void Streams::flush_all() {
     impl_->flush_all(lock);
 }
 
+Va Streams::error_table(Memory& memory, bool count) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->error_table(memory,count);
+}
+
+void Streams::thread_exit(Va teb) {
+    std::lock_guard lock(impl_->mutex);
+    if (auto cell = impl_->errors.extract(teb); !cell.empty()) impl_->vm.release(cell.mapped());
+}
+
 Va Streams::descriptor_table(Memory& memory) {
     std::lock_guard lock(impl_->mutex);
     if (!impl_->table) {
@@ -965,7 +1050,8 @@ Va Streams::descriptor_table(Memory& memory) {
 bool Streams::supports(std::string_view name) {
     static constexpr std::string_view names[]{
         "lstrlenA", "lstrlenW", "qsort", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
-        "CharUpperA", "strcpy", "strncat",
+        "CharUpperA", "strcpy", "strncat", "__sys_nerr", "__sys_errlist",
+        "strerror", "strerror_s", "_wcserror", "_wcserror_s",
         "_wfopen", "_wopen", "_wstat64i32", "_wstat64", "_stat64i32", "_fstat64", "_fstat64i32",
         "_lseeki64", "_fseeki64", "_ftelli64", "_telli64", "_tell", "_filelengthi64", "_commit", "_chsize_s",
         "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
@@ -986,7 +1072,7 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
     } catch (const FileError& e) {
         std::lock_guard lock(impl_->mutex);
         c.memory.write(impl_->error_cell(teb), crt_error(e.code));
-        if (name == "_chsize_s") return crt_error(e.code);
+        if (name == "_chsize_s" || name == "strerror_s" || name == "_wcserror_s") return crt_error(e.code);
         if (name == "_isatty" || name == "_getcwd" || name == "_wgetcwd" || name == "_fdopen" ||
             name == "_wfdopen" || name == "_wfopen" || name == "fopen" || name == "fread" ||
             name == "fwrite" || name == "fgets") return 0;

@@ -1,6 +1,14 @@
 LIBRARY MSVCR120.dll
 EXPORTS
     _errno
+    __sys_nerr
+    __sys_errlist
+    _sys_nerr DATA
+    _sys_errlist DATA
+    strerror
+    strerror_s
+    _wcserror
+    _wcserror_s
     __iob_func
     _msize
     __pioinfo DATA

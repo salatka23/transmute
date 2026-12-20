@@ -22,6 +22,8 @@ public:
     Streams& operator=(const Streams&) = delete;
     void bind(FileApi& file_api, ProcessApi& process, std::function<Va()> iob);
     Va descriptor_table(Memory& memory);
+    Va error_table(Memory& memory, bool count);
+    void thread_exit(Va teb);
     void flush_all();
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb);

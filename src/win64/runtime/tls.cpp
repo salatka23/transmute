@@ -111,6 +111,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         stl_sync_.discard(id);
         com_.thread_exit(teb);
         platform_.thread_exit(teb);
+        streams_.thread_exit(teb);
         std::lock_guard modules_lock(modules_mutex_);
         std::lock_guard lock(tls_mutex_);
         std::erase(tebs_,teb);

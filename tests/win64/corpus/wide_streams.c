@@ -14,6 +14,14 @@ typedef struct {
 _Static_assert(sizeof(Stat)==48, "Win64 _stat64i32 layout");
 #define API __declspec(dllimport)
 API int *_errno(void);
+API int *__sys_nerr(void);
+API const char *const *__sys_errlist(void);
+API extern int _sys_nerr;
+API extern const char *const _sys_errlist[];
+API char *strerror(int);
+API int strerror_s(char*,U,int);
+API W *_wcserror(int);
+API int _wcserror_s(W*,U,int);
 API U _msize(void*);
 API extern byte *__pioinfo[];
 API Stream *__iob_func(void);
@@ -64,6 +72,11 @@ static const W input[] = L"C:\\Temp\\данни-猫.bin", output[] = L"C:\\Temp\
 static const W report[] = L"C:\\Temp\\γραμμή.txt";
 static byte bytes[128];
 
+static int equal(const char *a,const char *b) {
+    while (*a && *a==*b) ++a,++b;
+    return *a==*b;
+}
+
 // Inspect the exported descriptor rows through guest memory, including
 // the second group after _dup2. Discover stride from guest allocation size.
 static int visible(int fd, I token, int text) {
@@ -89,6 +102,16 @@ int main(void) {
     fp = _wfopen(input,L"rt");
     REQUIRE(fp && getc(fp)==0 && getc(fp)==10 && getc(fp)==-1 && feof(fp) && fclose(fp)==0);
     REQUIRE(!_wfopen(L"C:\\missing.bin",L"rb") && errno==2);
+    REQUIRE(__sys_nerr()==&_sys_nerr && _sys_nerr>42 && __sys_errlist()==_sys_errlist);
+    REQUIRE(equal(_sys_errlist[errno],"No such file or directory"));
+    REQUIRE(equal(strerror(13),"Permission denied") && errno==2);
+    REQUIRE(equal(strerror(-1),"Unknown error") && equal(strerror(0x7fffffff),"Unknown error"));
+    REQUIRE(_wcserror(9)[0]=='B' && _wcserror(9)[1]=='a');
+    char narrow[6]={'#','#','#','#','#','#'};
+    W wide[6]={'#','#','#','#','#','#'};
+    REQUIRE(!strerror_s(narrow,5,13) && equal(narrow,"Perm") && narrow[5]=='#');
+    REQUIRE(!_wcserror_s(wide,5,22) && wide[0]=='I' && wide[3]=='a' && !wide[4] && wide[5]=='#');
+    REQUIRE(strerror_s(0,0,9)==22 && errno==22);
     REQUIRE(!_wfopen(L"C:\\..\\outside.bin",L"wb") && errno==13);
     REQUIRE(!_wfopen(L"C:\\Temp\\escape.bin",L"wb") && errno==13);
 

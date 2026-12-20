@@ -67,6 +67,22 @@ void descriptor_io(Process& p) {
     check(first != second && !m.read<unsigned>(first) && !m.read<unsigned>(second),"per-thread errno cells");
     check(p("_wopen",{path,0x8000}) == failed && m.read<unsigned>(first) == 2 &&
           p("_close",{12345},2) == failed && m.read<unsigned>(second) == 9,"distinct thread failures");
+    const auto missing = p("strerror",{2},1), denied = p("strerror",{13},2);
+    Call guest(m,{});
+    check(missing != denied && guest.narrow(missing) == "No such file or directory" &&
+          guest.narrow(denied) == "Permission denied" && guest.wide(p("_wcserror",{9},2)) == u"Bad file descriptor",
+          "thread-local CRT error strings");
+    const auto messages = p("__sys_errlist",{}), size = p("__sys_nerr",{});
+    check(m.read<unsigned>(size) > 42 && guest.narrow(m.read<Va>(messages+9*8)) == "Bad file descriptor",
+          "guest errno table bounds and EBADF");
+    m.write<Va>(messages+9*8,UINT64_MAX);
+    check(guest.narrow(p("strerror",{9},2)) == "Bad file descriptor",
+          "guest edits to the legacy table must never become native pointers");
+    const auto recycled = p("_errno",{},3);
+    m.write<unsigned>(recycled,77);
+    p.streams.thread_exit(3);
+    check(!m.read<unsigned>(p("_errno",{},3)) && m.read<unsigned>(second)==9,
+          "a reused TEB begins with fresh errno and does not reset a live thread");
     check(p("_wopen",{path,0x8000|0x100|0x400|2,0x180}) == 3 &&
           p("_wopen",{path,0x8000|0x100|0x400|2,0x180}) == failed && m.read<unsigned>(first) == 17,
           "exclusive create and EEXIST");

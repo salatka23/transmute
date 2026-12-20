@@ -54,13 +54,15 @@ std::string name_group(Va list) {
 bool Runtime::is_crt_data(std::string_view name) {
     constexpr std::string_view exports[]{
         "_iob","_fmode","_commode","__initenv","__winitenv","_environ","_wenviron",
-        "__argc","__argv","__wargv","_acmdln","_wcmdln","_HUGE","__pioinfo"
+        "__argc","__argv","__wargv","_acmdln","_wcmdln","_HUGE","__pioinfo","_sys_nerr","_sys_errlist"
     };
     return std::ranges::find(exports,name) != std::end(exports);
 }
 
 Va Runtime::crt_data(std::string_view name) {
     if (!is_crt_data(name)) return 0;
+    if (name == "_sys_nerr" || name == "_sys_errlist")
+        return streams_.error_table(memory_,name=="_sys_nerr");
     if (name == "__pioinfo") return streams_.descriptor_table(memory_);
     std::lock_guard lock(crt_mutex_);
     auto& data = crt_data_[std::string(name)];
