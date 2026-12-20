@@ -76,6 +76,11 @@ def expected(op, precision, mode, x, y):
         negative = bool((x[1] ^ y[1]) & 32768)
         num, den, power = (a*b, 1, ea+eb) if op == 2 else (a, b, ea-eb)
 
+    return encode(num, den, power, negative, flags, precision, mode, root)
+
+
+def encode(num, den, power, negative, flags, precision, mode, root=False):
+    """Round a ratio times 2**power to the x87 destination, including range flags."""
     e = power + num.bit_length() - den.bit_length()
     scaled_num, scaled_den = scale(num, den, power-e)
     if scaled_num < scaled_den:

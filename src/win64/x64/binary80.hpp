@@ -31,6 +31,8 @@ struct Arithmetic {
     struct Parts { Binary80 significand, exponent; };
     Parts extract(Binary80 value);
     Binary80 scale(Binary80 value, Binary80 by);
+    Binary80 exp_minus_one(Binary80 value);
+    Binary80 log_product(Binary80 value, Binary80 multiplier, bool plus_one);
     Binary80 square_root(Binary80 value);
     Binary80 remainder(Binary80 dividend, Binary80 divisor, bool nearest);
     unsigned compare(Binary80 x, Binary80 y, bool unordered);

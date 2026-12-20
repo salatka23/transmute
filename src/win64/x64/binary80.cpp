@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace transmute::win64::x87 {
@@ -386,6 +387,140 @@ Binary80 Arithmetic::scale(Binary80 value, Binary80 by) {
     const auto result = finish(exact,U128{x.sig} << 64,e,x.minus);
     flags |= exact.flags;
     return result;
+}
+
+namespace {
+
+// Keep the argument's power of two separate from the fractional series.
+// This preserves relative accuracy even for the least binary80 subnormal.
+// 122 fractional bits leave over 50 guard bits after range reduction.
+// The constants are ln(2) and 1/ln(2) rounded to the nearest 2^-122.
+constexpr int fraction = 122;
+constexpr U128 unit = U128{1} << fraction;
+constexpr U128 ln2 = (U128{0x02c5c85fdf473de6} << 64) | 0xaf278ece600fcbdb;
+constexpr U128 log2e = (U128{0x05c551d94ae0bf85} << 64) | 0xddf43ff68348e9f4;
+
+U128 normalized(U64 sig) { return U128{sig} << (fraction-63); }
+
+// Floor the full 256-bit product divided by 2^122. All intermediate
+// magnitudes in the series are below 8, including the final product.
+U128 multiply(U128 a, U128 b) {
+    const U64 al = a, bl = b, ah = a >> 64, bh = b >> 64;
+    const auto low = U128{al} * bl;
+    const auto left = U128{ah} * bl + (low >> 64);
+    const auto right = U128{al} * bh + U64(left);
+    const auto high = U128{ah} * bh + (left >> 64) + (right >> 64);
+    return (high << (128-fraction)) | (U64(right) >> (fraction-64));
+}
+
+// log2(1+t) / t = log2(e) * (1 + z^2/3 + z^4/5 + ...) / (1+t/2),
+// where z=t/(2+t). Solve for 1/(1+t/2) by Newton iteration. Starting
+// at 1 with |t| <= 1/2, each step squares the relative error.
+U128 log_ratio(U128 magnitude, bool minus) {
+    const auto divisor = minus ? unit-magnitude/2 : unit+magnitude/2;
+    U128 inverse = unit;
+    for (unsigned i = 0; i < 7; ++i) inverse = multiply(inverse,2*unit-multiply(divisor,inverse));
+    const auto z = multiply(magnitude,inverse)/2;
+    const auto square = multiply(z,z);
+    U128 sum = unit, term = unit;
+    for (unsigned n = 3; term; n += 2) {
+        term = multiply(term,square);
+        sum += term/n;
+    }
+    return multiply(log2e,multiply(inverse,sum));
+}
+
+// These three operations always use the full x87 significand, independent
+// of precision control. Preserve the sticky bit for irrational results.
+Binary80 finish_series(Arithmetic& env, U128 value, int power, bool minus, bool irrational) {
+    Arithmetic exact(env.control | 0x300);
+    const auto result = finish(exact,value | irrational,power+127-fraction,minus);
+    env.flags |= exact.flags;
+    return result;
+}
+
+} // namespace
+
+Binary80 Arithmetic::exp_minus_one(Binary80 value) {
+    if (unsupported(value)) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (is_nan(value)) return nan_result(*this,value,{});
+    if (tiny_input(value)) flags |= denormal;
+    if (!value.significand) return value;
+    const auto x = unpack(value);
+    if (!x.e && x.sig == integer_bit) return make(integer_bit,bias-x.minus,x.minus);
+    // F2XM1 leaves the result undefined outside [-1,1]. Preserve the input.
+    if (x.e >= 0) return value;
+    // Evaluate (exp(t)-1)/t at t=x*ln(2) without subtracting nearly equal
+    // values. Keep t's leading factor normalized until the final rounding.
+    const auto factor = multiply(normalized(x.sig),ln2);
+    const auto t = x.e <= -128 ? 0 : factor >> -x.e;
+    U128 term = unit, sum = unit;
+    for (unsigned n = 2; term; ++n) {
+        term = multiply(term,t)/n;
+        if (x.minus && !(n & 1)) sum -= term;
+        else sum += term;
+    }
+    return finish_series(*this,multiply(factor,sum),x.e,x.minus,true);
+}
+
+Binary80 Arithmetic::log_product(Binary80 value, Binary80 multiplier, bool plus_one) {
+    if (unsupported(value) || unsupported(multiplier)) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (is_nan(value) || is_nan(multiplier)) return nan_result(*this,value,multiplier);
+    const auto x = unpack(value), y = unpack(multiplier);
+    const auto x_inf = is_infinite(value), y_inf = is_infinite(multiplier);
+    const auto zero_log = plus_one ? !x.sig : x.e == 0 && x.sig == integer_bit;
+    if ((!plus_one && ((x.minus && x.sig) || ((!x.sig || x_inf) && !y.sig))) || (zero_log && y_inf)) {
+        flags |= invalid;
+        return indefinite;
+    }
+    if (!plus_one && !x.sig) {
+        if (!y_inf) flags |= divide_by_zero;
+        return make(integer_bit,0x7fff,!y.minus);
+    }
+    if (tiny_input(value) || tiny_input(multiplier)) flags |= denormal;
+    const auto minus = y.minus != (plus_one ? x.minus : x.e < 0);
+    if (zero_log || !y.sig) return make(0,0,minus);
+    if (x_inf || y_inf) return make(integer_bit,0x7fff,minus);
+
+    U128 magnitude;
+    int power;
+    bool irrational = true;
+    if (plus_one) {
+        // FYL2XP1 only defines a narrow interval around zero. Preserve the
+        // input outside the convergence interval used here.
+        if (x.e >= 0 || (x.e == -1 && x.sig != integer_bit)) return value;
+        const auto factor = normalized(x.sig);
+        const auto delta = x.e <= -128 ? 0 : factor >> -x.e;
+        magnitude = multiply(factor,log_ratio(delta,x.minus));
+        power = x.e;
+    } else {
+        // x = 2^e * (1+t), -1/4 <= t < 1/2. Keep |t| normalized when
+        // e=0 so even the two adjacent values to 1 retain all guard bits.
+        auto m = normalized(x.sig);
+        int e = x.e;
+        if (m >= unit+unit/2) { m >>= 1; ++e; }
+        const auto below = m < unit;
+        const auto delta = below ? unit-m : m-unit;
+        irrational = delta != 0;
+        if (!e) {
+            power = 127-fraction-int(leading_zeros(delta));
+            magnitude = multiply(delta << -power,log_ratio(delta,below));
+        } else {
+            const unsigned whole = std::abs(e);
+            power = int(std::bit_width(whole))-1;
+            magnitude = U128{whole} << (fraction-power);
+            const auto part = multiply(delta,log_ratio(delta,below)) >> power;
+            if ((e < 0) == below) magnitude += part;
+            else magnitude -= part;
+        }
+    }
+    return finish_series(*this,multiply(magnitude,normalized(y.sig)),power+y.e,minus,irrational);
 }
 
 Binary80 Arithmetic::square_root(Binary80 value) {

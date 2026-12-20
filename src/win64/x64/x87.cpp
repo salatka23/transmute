@@ -341,7 +341,8 @@ template<Action op>
 void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned controls) {
     using enum Action;
     constexpr bool remainder = op == Remainder || op == IeeeRemainder;
-    const auto i = top(f), other = (i + (remainder || op == Scale ? 1 : controls)) & 7;
+    constexpr bool logarithm = op == Log || op == LogOnePlus;
+    const auto i = top(f), other = (i + (remainder || logarithm || op == Scale ? 1 : controls)) & 7;
     const auto bits = (controls >> 12) & 255;
     const auto opcode = (controls >> 8) & 7;
     Arithmetic env(f.control);
@@ -350,7 +351,12 @@ void compute(X87State& f, U64& rflags, const Memory& memory, Va at, unsigned con
     else if constexpr (op != TestZero) rhs = f.regs[other];
     const bool empty = tag(f,i) == 3 || (!bits && op != TestZero && tag(f,other) == 3);
     if (empty) env.flags = invalid | stack_fault;
-    if constexpr (op == Scale) {
+    if constexpr (logarithm) {
+        const auto result = empty ? indefinite : env.log_product(f.regs[i],rhs,op == LogOnePlus);
+        if (signal(f,env.flags,invalid | denormal | divide_by_zero)) return;
+        set_reg(f,other,result);
+        pop(f);
+    } else if constexpr (op == Scale) {
         const auto result = empty ? indefinite : env.scale(f.regs[i],rhs);
         if (!signal(f,env.flags)) set_reg(f,i,result);
     } else if constexpr (remainder) {
@@ -399,8 +405,10 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
     Arithmetic env(f.control);
     if constexpr (op == IncTop || op == DecTop) set_top(f,i + (op == IncTop ? 1 : 7));
     else if constexpr (op == Examine) examine(f);
-    else if constexpr (op == Free) set_tag(f,other,3);
-    else if constexpr (op == Extract) {
+    else if constexpr (op == Free || op == FreePop) {
+        set_tag(f,other,3);
+        if constexpr (op == FreePop) pop(f);
+    } else if constexpr (op == Extract) {
         const auto dest = (i+7) & 7;
         Arithmetic::Parts parts{indefinite,indefinite};
         if (tag(f,dest) != 3) env.flags = invalid | stack_fault | c1;
@@ -448,8 +456,9 @@ void stack(X87State& f, Memory& memory, Va at, unsigned controls) {
                 else result.sign_exponent ^= 0x8000;
             }
             set_reg(f,i,result);
-        } else if constexpr (op == Round || op == SquareRoot) {
-            const auto result = op == Round ? env.round_integer(value) : env.square_root(value);
+        } else if constexpr (op == Round || op == SquareRoot || op == ExpMinusOne) {
+            const auto result = op == Round ? env.round_integer(value) :
+                                op == ExpMinusOne ? env.exp_minus_one(value) : env.square_root(value);
             if (!signal(f,env.flags)) set_reg(f,i,result);
         } else if constexpr (op == PopDecimal) {
             const auto digits = store_decimal(env,value);
@@ -516,7 +525,8 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
             }
             if constexpr (op != Action::Noop) {
                 next.status &= ~c1;
-                if constexpr ((op >= Action::Add && op <= Action::IeeeRemainder) || op == Action::Scale)
+                if constexpr ((op >= Action::Add && op <= Action::IeeeRemainder) ||
+                              op == Action::Scale || op == Action::Log || op == Action::LogOnePlus)
                     compute<op>(next,cpu.rflags,memory,at,controls);
                 else stack<op>(next,memory,at,controls);
             }

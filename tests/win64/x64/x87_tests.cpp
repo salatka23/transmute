@@ -736,6 +736,125 @@ void decimal_faults(Pair& p) {
     }
 }
 
+void free_operations(Pair& p) {
+    for (unsigned top = 0; top < 8; ++top) for (unsigned i = 0; i < 8; ++i) {
+        for (auto tags : {0,0x1be4,0xffff}) for (bool pop : {false,true}) {
+            Cpu c;
+            c.x87.control &= ~1;
+            c.x87.status = top << 11;
+            c.x87.tags = tags;
+            for (unsigned j = 0; j < 8; ++j) c.x87.regs[j] = {0x8000000000000000 + j,0x3fff};
+            p.run(c,{std::uint8_t(pop ? 0xdf : 0xdd),std::uint8_t(0xc0+i)});
+            const auto freed = 3 << (2*((top+i)&7));
+            check(c.x87.tags == (tags | freed | (pop ? 3 << (2*top) : 0)) &&
+                  c.x87.status == ((top+pop)&7) << 11,"FFREE(P) tag or TOP change");
+            for (unsigned j = 0; j < 8; ++j)
+                check(c.x87.regs[j] == Binary80{0x8000000000000000 + j,0x3fff},"FFREE(P) changed data");
+        }
+    }
+}
+
+void exponential_and_log(Pair& p) {
+    // Intel SDM Vol. 2, Tables 3-25, 3-57 and 3-58. The finite irrational
+    // constants here are rounded from 150 decimal places.
+    constexpr Va high = Va{1} << 63;
+    constexpr Binary80 zero{}, negative_zero{0,0x8000}, one{high,0x3fff}, minus_one{high,0xbfff},
+        half{high,0x3ffe}, neg_half{high,0xbffe}, inf{high,0x7fff}, neg_inf{high,0xffff},
+        invalid{0xc000000000000000,0xffff}, snan{high+42,0x7fff}, qnan{0xc00000000000002a,0x7fff};
+    const auto test = [&](std::uint8_t op, Binary80 x, Binary80 y, Binary80 expected, unsigned flags) {
+        const auto pop = op != 0xf0;
+        for (unsigned top : {0,7}) {
+            Cpu c;
+            c.x87.status = (top << 11) | 0x200;
+            c.x87.tags = 0;
+            c.x87.regs[top] = x;
+            c.x87.regs[(top+1)&7] = y;
+            p.run(c,{0xd9,op});
+            const unsigned dest = (top + pop) & 7;
+            check(c.x87.regs[dest] == expected && c.x87.status == ((dest << 11) | flags) &&
+                  (!pop || (c.x87.tags & (3 << (2*top))) == (3 << (2*top))),
+                  "x87 exponential/logarithm result, status, or stack mismatch");
+        }
+    };
+    test(0xf0,zero,one,zero,0);
+    test(0xf0,negative_zero,one,negative_zero,0);
+    test(0xf0,one,zero,one,0);
+    test(0xf0,minus_one,zero,neg_half,0);
+    test(0xf0,half,zero,{0xd413cccfe7799211,0x3ffd},32);
+    test(0xf0,neg_half,zero,{0x95f619980c4336f7,0xbffd},32);
+    test(0xf0,{1,0},zero,{1,0},0x232);
+    test(0xf1,minus_one,one,invalid,1);
+    test(0xf1,neg_inf,one,invalid,1);
+    test(0xf1,zero,zero,invalid,1);
+    test(0xf1,one,inf,invalid,1);
+    test(0xf1,inf,negative_zero,invalid,1);
+    test(0xf1,negative_zero,minus_one,inf,4);
+    test(0xf1,zero,one,neg_inf,4);
+    test(0xf1,zero,neg_inf,inf,0);
+    test(0xf1,half,inf,neg_inf,0);
+    test(0xf1,half,negative_zero,zero,0);
+    test(0xf1,one,minus_one,negative_zero,0);
+    test(0xf1,inf,minus_one,neg_inf,0);
+    test(0xf1,{high,0x4002},{high,0x4000},{0xc000000000000000,0x4001},0);
+    test(0xf9,negative_zero,one,negative_zero,0);
+    test(0xf9,negative_zero,minus_one,zero,0);
+    test(0xf9,zero,inf,invalid,1);
+    test(0xf9,{high,0xbffd},inf,neg_inf,0);
+    test(0xf9,{high,0x3ffd},one,{0xa4d3c25e68dc57f2,0x3ffd},32);
+    for (std::uint8_t op : {0xf0,0xf1,0xf9}) {
+        test(op,snan,one,qnan,1);
+        test(op,qnan,one,qnan,0);
+        test(op,{1,0x4000},one,invalid,1);
+        Cpu c;
+        p.run(c,{0xd9,op});
+        const auto dest = unsigned(op != 0xf0);
+        check(c.x87.status == ((dest << 11) | 0x41) && c.x87.regs[dest] == invalid,
+              "masked exponential/logarithm stack underflow");
+    }
+}
+
+void logarithm_faults(Pair& p) {
+    constexpr Va high = Va{1} << 63;
+    constexpr Binary80 one{high,0x3fff};
+    struct Fault {
+        std::uint8_t opcode;
+        Binary80 x, y;
+        unsigned exception, flags, status;
+        Binary80 result{};
+    };
+    for (const auto& test : std::array<Fault,7>{{
+            {0xf0,{high+1,0x7fff},one,1,1,0xc0000090},
+            {0xf1,{high,0xbfff},one,1,1,0xc0000090},
+            {0xf1,{},one,4,4,0xc000008e},
+            {0xf9,{1,0},one,2,2,0xc000008d},
+            {0xf9,{high,0x3ffd},one,32,32,0xc000008f,{0xa4d3c25e68dc57f2,0x3ffd}},
+            {0xf1,{high,0x4001},{high,0x7ffe},8,8,0xc0000091,{high,0x1fff}},
+            {0xf1,{0xc000000000000000,0x3fff},{high,1},16,0x230,0xc0000093,
+             {0x95c01a39fbd687a0,0x6000}}
+        }}) {
+        p.install({0x83,0xc3,1,0xd9,test.opcode,0x9b,0x31,0xc0});
+        for (auto engine : {&p.interp,&p.jit}) {
+            Cpu c;
+            c.rip = code;
+            c.gpr[Rbx] = 0x7fffffff;
+            c.x87.control &= ~test.exception;
+            c.x87.tags = 0xfff0;
+            c.x87.regs[0] = test.x;
+            c.x87.regs[1] = test.y;
+            bool fault = false;
+            try {
+                if (engine == &p.interp) { engine->step(c,1); engine->step(c,1); }
+                engine->step(c,4);
+            } catch (const CpuFault& e) { fault = e.address == code+5 && e.code == test.status; }
+            const bool pop = test.exception >= 8;
+            check(fault && c.rip == code+5 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
+                  c.x87.ip == code+3 && c.x87.status == (0x8080 | (unsigned(pop)<<11) | test.flags) &&
+                  c.x87.tags == (pop ? 0xfff3 : 0xfff0) && c.x87.regs[0] == test.x &&
+                  c.x87.regs[1] == (pop ? test.result : test.y),"exponential/logarithm deferred #MF state");
+        }
+    }
+}
+
 void remainders(Pair& p) {
     // At 10.5 / 3 the quotient is exactly 3.5. FPREM truncates to 3,
     // FPREM1 chooses even 4, independently of the x87 RC/PC settings.
@@ -829,12 +948,13 @@ void arithmetic_reference(Pair& p) {
 }
 
 // Feed actual guest opcodes to both CPU paths. The companion Python test
-// derives its answers independently using exact unbounded rational arithmetic.
+// derives independent rational or high-precision decimal answers.
 int binary80_reference(Pair& pair) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     constexpr std::array<std::uint8_t,2> ops[]{
-        {0xd8,0xc1}, {0xd8,0xe1}, {0xd8,0xc9}, {0xd8,0xf1}, {0xd9,0xfa}, {0xd9,0xfd}
+        {0xd8,0xc1}, {0xd8,0xe1}, {0xd8,0xc9}, {0xd8,0xf1}, {0xd9,0xfa}, {0xd9,0xfd},
+        {0xd9,0xf0}, {0xd9,0xf1}, {0xd9,0xf9}
     };
     for (unsigned i = 0; i < std::size(ops); ++i) {
         pair.reference.write(code+16*i,ops[i]);
@@ -855,7 +975,10 @@ int binary80_reference(Pair& pair) {
         pair.interp.step(a,1);
         pair.jit.step(b,1);
         check(a.x87 == b.x87 && a.rip == b.rip && a.rflags == b.rflags,"binary80 interpreter/JIT mismatch");
-        std::cout << b.x87.regs[0].significand << ' ' << b.x87.regs[0].sign_exponent << ' '
+        const bool pop = op == 7 || op == 8;
+        if (pop) check((b.x87.status & 0x3800) == 0x800 && (b.x87.tags & 3) == 3,"logarithm did not pop");
+        const auto& result = b.x87.regs[pop];
+        std::cout << result.significand << ' ' << result.sign_exponent << ' '
                   << (b.x87.status & 0x23f) << '\n';
         ++count;
     }
@@ -1293,6 +1416,9 @@ int main(int argc, char** argv) try {
     conversions(pair);
     arithmetic(pair);
     comparison(pair);
+    free_operations(pair);
+    exponential_and_log(pair);
+    logarithm_faults(pair);
     remainders(pair);
     scale_and_extract(pair);
     scale_special(pair);

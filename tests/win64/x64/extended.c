@@ -99,5 +99,30 @@ unsigned entry(void) {
         : "m"(decimal), "m"(amount) : "memory", "st");
     if (decoded != amount || exponent != 58 || status) return 6;
     for (unsigned i = 0; i < sizeof(stored); ++i) if (stored[i] != decimal[i]) return 7;
+
+    // 2^-100 is too small to survive a separate binary80 addition to 1.
+    // FYL2XP1 must still return log2(1 + 2^-100) with full relative precision.
+    static const double half = 0.5, tiny = 0x1p-100;
+    unsigned long long exp, log, log1p;
+    __asm__ volatile(
+        "fninit\n\t"
+        "fldl %4\n\t"
+        "f2xm1\n\t"
+        "fstpl %0\n\t"
+        "fldl %5\n\t"
+        "fldl %6\n\t"
+        "fyl2x\n\t"
+        "fstpl %1\n\t"
+        "fld1\n\t"
+        "fldl %7\n\t"
+        "fyl2xp1\n\t"
+        "fstpl %2\n\t"
+        "fld1\n\t"
+        "ffreep %%st(0)\n\t"
+        "fnstsw %3"
+        : "=m"(exp), "=m"(log), "=m"(log1p), "=m"(status)
+        : "m"(half), "m"(three), "m"(large_power), "m"(tiny) : "memory", "st");
+    if (exp != 0x3fda827999fcef32ull || log != 0x40a2c00000000000ull ||
+        log1p != 0x39b71547652b82feull || (status & 0x383f) != 0x20) return 8;
     return 0;
 }
