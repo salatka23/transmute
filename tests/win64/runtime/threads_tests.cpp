@@ -54,7 +54,7 @@ void objects() {
     h.memory.write(data, name);
     const auto manual = h("CreateEventW", {0, 1, 0, data});
     const auto duplicate = h("CreateEventW", {0, 0, 1, data}, 183);
-    const auto opened = h("OpenEventW", {2, 0, data});
+    const auto opened = h("OpenEventW", {0x100002, 0, data}); // SYNCHRONIZE | EVENT_MODIFY_STATE
     check(manual && duplicate && opened && manual != duplicate &&
           !h("CreateMutexW", {0, 0, data}, 6), "named object or namespace collision");
     check(h("WaitForSingleObject", {manual, 0}) == timeout, "creation changed existing event");

@@ -25,6 +25,7 @@ using std::string_view;
 constexpr Word wait_failed = 0xffffffff, infinite = 0xffffffff;
 constexpr Word wait_abandoned = 0x80, wait_timeout = 258, still_active = 259;
 constexpr Word invalid_handle = 6, invalid_parameter = 87, error_timeout = 1460;
+constexpr Word synchronize = 0x100000, inherit = 1, protect_from_close = 2;
 constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{1};
 
 using Failure = ThreadFailure;
@@ -71,6 +72,23 @@ struct Object {
 };
 using Handle = std::shared_ptr<Object>;
 
+// Handle rights and flags belong to the token. All aliases reference the
+// same object, including its event state, APC queue, and thread exit code.
+struct Entry {
+    Handle object;
+    Word access{UINT32_MAX};
+    Word flags{};
+};
+
+Word security_flags(Call& call) {
+    const auto address = call.arg(0);
+    if (!address) return 0;
+    if (call.memory.read<Word>(address) < 24) throw Failure{invalid_parameter};
+    if (call.memory.read<Va>(address+8)) throw Failure{50};
+    return call.memory.read<Word>(address+16) ? inherit : 0;
+}
+
+
 struct UserLock {
     bool critical{};
     Identity owner;
@@ -109,7 +127,7 @@ struct ThreadApi::Impl {
     RunThread run;
     std::mutex mutex;
     std::condition_variable changed;
-    std::map<Va, Handle> handles;
+    std::map<Va, Entry> handles;
     std::map<std::u16string, std::weak_ptr<Object>> names;
     std::list<std::thread> workers;
     std::map<Identity, Handle> active;
@@ -125,7 +143,7 @@ struct ThreadApi::Impl {
         mutex, changed, stopping,
         [this] { check_stop(); },
         [this](Va handle) {
-            const auto object = get(handle);
+            const auto object = get(handle, synchronize);
             if (object->kind == Kind::Mutex) throw Failure{invalid_handle};
             return [object] {
                 const auto key = std::this_thread::get_id();
@@ -135,7 +153,7 @@ struct ThreadApi::Impl {
             };
         },
         [this](Va handle) {
-            auto event = get(handle, Kind::Event);
+            auto event = get(handle, Kind::Event, 2);
             return [this, event] { signal(event); };
         },
         [this](Va entry, std::span<const Va> arguments) {
@@ -160,27 +178,57 @@ struct ThreadApi::Impl {
         return it == active.end() ? main : it->second;
     }
 
-    Va insert(const Handle& object) {
+    Va insert(const Handle& object, Word access = UINT32_MAX, Word flags = 0) {
         for (Va i = first_handle; i < end_handle; i += 4) {
             const auto candidate = next_handle;
             next_handle += 4;
             if (next_handle == end_handle) next_handle = first_handle;
-            if (handles.emplace(candidate, object).second) return candidate;
+            if (handles.emplace(candidate, Entry{object,access,flags}).second) return candidate;
         }
         throw Failure{4}; // ERROR_TOO_MANY_OPEN_FILES
     }
 
-    Handle get(Va handle) const {
-        if (handle == current_thread) return self();
+    Entry& entry(Va handle) {
         const auto it = handles.find(handle);
         if (it == handles.end()) throw Failure{invalid_handle};
         return it->second;
     }
 
-    Handle get(Va handle, Kind kind) const {
-        const auto object = get(handle);
+    Handle get(Va handle, Word any = 0) {
+        if (handle == current_thread) return self();
+        const auto& item = entry(handle);
+        if (any && !(item.access & any)) throw Failure{5};
+        return item.object;
+    }
+
+    Handle get(Va handle, Kind kind, Word any = 0) {
+        const auto object = get(handle, any);
         if (object->kind != kind) throw Failure{invalid_handle};
         return object;
+    }
+
+    void close(Va token) {
+        if (entry(token).flags & protect_from_close) throw Failure{invalid_handle};
+        handles.erase(token);
+    }
+
+    Va duplicate(Call& call) {
+        const auto token = call.arg(1), target = call.arg(2);
+        const auto options = Word(call.arg(6));
+        if (call.arg(0) != UINT64_MAX) throw Failure{invalid_handle};
+        auto source = token == current_thread ? Entry{self()} : entry(token);
+        // DUPLICATE_CLOSE_SOURCE also closes on a failed target write.
+        if ((options & 1) && token != current_thread) close(token);
+        if (options & ~3u) throw Failure{invalid_parameter};
+        if (!target && (options & 1)) return 1;
+        if (target != UINT64_MAX) throw Failure{invalid_handle};
+        const auto rights = options & 2 ? source.access : Word(call.arg(4));
+        if (rights & ~source.access) throw Failure{5};
+        if (!call.arg(3)) throw Failure{invalid_parameter};
+        const auto copy = insert(source.object,rights,call.arg(5) ? inherit : 0);
+        try { call.memory.write(call.arg(3),copy); }
+        catch (...) { handles.erase(copy); throw; }
+        return 1;
     }
 
     void check_stop() const {
@@ -221,7 +269,8 @@ struct ThreadApi::Impl {
         }
         std::lock_guard lock(mutex);
         active.erase(key);
-        for (auto& [_, obj] : handles) {
+        for (auto& [_, item] : handles) {
+            auto& obj = item.object;
             if (obj->kind == Kind::Mutex && obj->owner == key) {
                 obj->owner = {};
                 obj->count = 0;
@@ -256,7 +305,7 @@ struct ThreadApi::Impl {
         task->entry = call.arg(2);
         task->arguments = {call.arg(3)};
         task->suspended = flags & 4;
-        const auto result = insert(task);
+        const auto result = insert(task,UINT32_MAX,security_flags(call));
         try {
             if (const auto output = call.arg(5)) call.memory.write(output, task->id);
             if (!task->suspended) launch(task);
@@ -274,13 +323,16 @@ struct ThreadApi::Impl {
                           name.find("Mutex") != string_view::npos ? Kind::Mutex : Kind::Semaphore;
         const auto index = open ? 2 : kind == Kind::Semaphore ? 3 : extended ? 1 : kind == Kind::Mutex ? 2 : 3;
         const auto key = object_name(call, call.arg(index), name.ends_with('W'));
+        const auto flags = open ? Word(call.arg(1) != 0) : security_flags(call);
+        const auto rights = open ? Word(call.arg(0)) : extended ? Word(call.arg(kind == Kind::Semaphore ? 5 : 3))
+                                                                : UINT32_MAX;
         if (!key.empty()) {
             const auto existing = names.find(key);
             if (existing != names.end()) {
                 if (const auto object = existing->second.lock()) {
                     if (object->kind != kind) throw Failure{invalid_handle};
                     if (!open) call.error(183); // ERROR_ALREADY_EXISTS
-                    return insert(object);
+                    return insert(object,rights,flags);
                 }
                 names.erase(existing);
             }
@@ -302,7 +354,7 @@ struct ThreadApi::Impl {
             names.emplace(key, object);
             call.error(0);
         }
-        return insert(object);
+        return insert(object,rights,flags);
     }
 
     void signal(const Handle& object, Word amount = 1, Memory* memory = nullptr, Va previous = 0) {
@@ -371,7 +423,7 @@ struct ThreadApi::Impl {
         call.memory.read(call.arg(1), values.data(), count * sizeof(Va));
         std::array<Handle, 64> objects;
         for (Word i = 0; i < count; ++i) {
-            const auto obj = get(values[i]);
+            const auto obj = get(values[i], synchronize);
             for (Word j = 0; j < i; ++j)
                 if (obj == objects[j]) throw Failure{invalid_parameter};
             objects[i] = obj;
@@ -526,9 +578,21 @@ struct ThreadApi::Impl {
 
     Va invoke(Lock& lock, string_view name, Call& call) {
         if (ThreadPool::supports(name)) return pool.dispatch(lock, name, call);
+        if (name == "DuplicateHandle") return duplicate(call);
+        if (name == "GetHandleInformation") {
+            call.memory.write(call.arg(1), entry(call.arg(0)).flags);
+            return 1;
+        }
+        if (name == "SetHandleInformation") {
+            auto& flags = entry(call.arg(0)).flags;
+            const auto mask = Word(call.arg(1));
+            if (mask & ~(inherit | protect_from_close)) throw Failure{invalid_parameter};
+            flags = (flags & ~mask) | (Word(call.arg(2)) & mask);
+            return 1;
+        }
         if (name == "QueueUserAPC") {
             if (!call.arg(0)) throw Failure{invalid_parameter};
-            const auto task = get(call.arg(1), Kind::Thread);
+            const auto task = get(call.arg(1), Kind::Thread, 0x10);
             if (task->completed) throw Failure{31};
             if (task->apcs.size() >= 16384) throw Failure{8};
             task->apcs.emplace_back(call.arg(0), call.arg(2));
@@ -537,27 +601,27 @@ struct ThreadApi::Impl {
         }
         if (name == "CreateThread" || name == "_beginthreadex") return create_thread(call);
         if (name == "ResumeThread") {
-            const auto object = get(call.arg(0), Kind::Thread);
+            const auto object = get(call.arg(0), Kind::Thread, 2);
             if (!object->suspended) return 0;
             launch(object);
             return 1;
         }
-        if (name == "GetThreadId") return get(call.arg(0), Kind::Thread)->id;
+        if (name == "GetThreadId") return get(call.arg(0), Kind::Thread, 0x840)->id;
         if (name == "GetExitCodeThread") {
-            const auto object = get(call.arg(0), Kind::Thread);
+            const auto object = get(call.arg(0), Kind::Thread, 0x840);
             call.memory.write(call.arg(1), object->exit_code);
             return 1;
         }
         if (name == "SetThreadAffinityMask") {
             // Maintain the guest mask without changing the Mac's scheduling
             // policy. Darwin is free to migrate the native worker.
-            const auto task = get(call.arg(0), Kind::Thread);
+            const auto task = get(call.arg(0), Kind::Thread, 0x420);
             const auto mask = call.arg(1);
             if (!mask || (mask & ~Va{0xff})) throw Failure{invalid_parameter};
             return std::exchange(task->affinity, mask);
         }
         if (name == "CloseHandle") {
-            if (!handles.erase(call.arg(0))) throw Failure{invalid_handle};
+            close(call.arg(0));
             return 1;
         }
         if (name == "Sleep" || name == "SleepEx" || name == "SwitchToThread") {
@@ -578,24 +642,27 @@ struct ThreadApi::Impl {
         }
         if (name.starts_with("Create") || name.starts_with("Open")) return named(name, call);
         if (name == "SetEvent" || name == "ResetEvent") {
-            const auto obj = get(call.arg(0), Kind::Event);
+            const auto obj = get(call.arg(0), Kind::Event, 2);
             if (name == "SetEvent") signal(obj);
             else obj->count = 0;
             return 1;
         }
         if (name == "ReleaseMutex") {
-            signal(get(call.arg(0), Kind::Mutex));
+            signal(get(call.arg(0), Kind::Mutex, 1));
             return 1;
         }
         if (name == "ReleaseSemaphore") {
-            signal(get(call.arg(0), Kind::Semaphore), call.arg(1), &call.memory, call.arg(2));
+            signal(get(call.arg(0), Kind::Semaphore, 2), call.arg(1), &call.memory, call.arg(2));
             return 1;
         }
         if (name.starts_with("WaitForSingleObject") || name == "SignalObjectAndWait") {
             const auto index = name == "SignalObjectAndWait" ? 1u : 0u;
-            const auto object = get(call.arg(index));
+            const auto object = get(call.arg(index), synchronize);
             const Word milliseconds = call.arg(index + 1);
-            if (index) signal(get(call.arg(0)));
+            if (index) {
+                const auto token = call.arg(0);
+                signal(get(token, get(token)->kind == Kind::Mutex ? 1 : 2));
+            }
             const bool alertable = (index || name.ends_with("Ex")) && call.arg(index+2);
             return wait_objects(lock, std::span(&object, 1), false, milliseconds, alertable ? &call : nullptr);
         }
@@ -661,6 +728,7 @@ void ThreadApi::join_all() {
 
 bool ThreadApi::supports(string_view name) {
     static constexpr string_view names[] = {
+        "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
         "CreateThread", "_beginthreadex", "ResumeThread", "GetThreadId", "GetExitCodeThread",
         "SetThreadAffinityMask", "QueueUserAPC", "CloseHandle", "Sleep", "SleepEx", "SwitchToThread",
         "CreateEventA", "CreateEventW", "CreateEventExA", "CreateEventExW", "OpenEventA", "OpenEventW",
@@ -683,7 +751,9 @@ bool ThreadApi::supports(string_view name) {
 
 std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
     if (!supports(name)) return std::nullopt;
-    if ((name == "CloseHandle" || name.starts_with("WaitForSingleObject")) && !owns(call.arg(0)))
+    if (name == "DuplicateHandle" && !owns(call.arg(1))) return std::nullopt;
+    if ((name == "CloseHandle" || name == "GetHandleInformation" || name == "SetHandleInformation" ||
+         name.starts_with("WaitForSingleObject")) && !owns(call.arg(0)))
         return std::nullopt;
     Lock lock(impl_->mutex);
     try {

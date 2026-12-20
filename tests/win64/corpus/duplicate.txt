@@ -1,0 +1,1 @@
+duplicates thread=77 event=shared protect=1 restricted=1
