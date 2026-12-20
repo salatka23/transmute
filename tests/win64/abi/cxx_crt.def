@@ -1,0 +1,11 @@
+LIBRARY ucrtbase.dll
+EXPORTS
+    set_terminate
+    _get_terminate
+    terminate
+    _get_purecall_handler
+    _set_purecall_handler
+    signal
+    malloc
+    free
+    _msize

@@ -230,6 +230,14 @@ win64_fixture(cxx_client SOURCE "${abi_tests}/cxx_client.cpp"
     HEADERS "${api_header}" "${abi_tests}/cxx_packet.hpp"
     FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
 win64_integration(m3_cxx_dll cxx_client)
+win64_import_library(cxx_dispatch "${abi_tests}")
+win64_import_library(cxx_crt "${abi_tests}")
+win64_fixture(cxx_runtime SOURCE "${abi_tests}/cxx_runtime.cpp"
+    LIBS "${kernel_lib}" "${guest_dir}/cxx_dispatch.lib" "${guest_dir}/cxx_crt.lib"
+    HEADERS "${api_header}" FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
+add_test(NAME win64_m3_cxx_runtime COMMAND "${Python3_EXECUTABLE}" -B "${abi_tests}/cxx_runtime.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_runtime.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m3_cxx_runtime PROPERTIES TIMEOUT 35)
 win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_unwind unwind)
 win64_import_library(jump_crt)

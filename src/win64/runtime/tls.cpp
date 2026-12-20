@@ -153,6 +153,9 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
                 if (auto found=modules_.find(*it); found!=modules_.end()) notify(t,found->second,3);
         }
     } catch (...) {
+        // A failed worker may have a main thread blocked in a native pipe,
+        // lock or completion port, outside the instruction dispatch loop.
+        request_stop();
         release_worker(*owner);
         throw;
     }

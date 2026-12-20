@@ -20,11 +20,13 @@ class Signals {
     using Actions=std::array<Va,23>;
     struct Local {
         Actions actions{};
-        Va info{};
+        Va info{}, terminate{};
+        bool terminating{};
     };
     VirtualMemory& vm_;
     std::mutex mutex_;
     Actions process_{};
+    Va purecall_{};
     std::map<Va,Local> locals_;
     Va info(Va teb);
 public:

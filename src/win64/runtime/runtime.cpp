@@ -273,13 +273,19 @@ void Runtime::dispatch(GuestThread& t) {
     Call call(t);
     if (name == "RtlUnwind" || name == "RtlUnwindEx" || name == "RtlRestoreContext" || name == "longjmp")
         transfer_context(name,call,t);
-    if (name=="__CxxFrameHandler3") {
+    if (name=="__CxxFrameHandler3" || name=="__CxxFrameHandler") {
         t.complete(cxx::frame_handler(t,call,seh_callbacks(t)));
         return;
     }
     if (name == "RaiseException" || name == "RtlRaiseException" || name=="_CxxThrowException") {
         SehException record;
-        if (name=="_CxxThrowException") record=cxx::make_exception(t,call,seh_callbacks(t));
+        if (name=="_CxxThrowException") {
+            if (!call.arg(0) && !call.arg(1) && !t.active_catch) {
+                signals_.dispatch("terminate",call,t,streams_);
+                return;
+            }
+            record=cxx::make_exception(t,call,seh_callbacks(t));
+        }
         else if (name == "RtlRaiseException") record = read_exception_record(memory_,call.arg(0));
         else {
             record.code = static_cast<unsigned>(call.arg(0));
@@ -293,6 +299,10 @@ void Runtime::dispatch(GuestThread& t) {
         t.complete(0); // continuation is the caller's post-call PC and RSP
         if (!record.address) record.address = t.cpu.rip;
         if (!raise(t,record)) {
+            if (name=="_CxxThrowException") {
+                signals_.dispatch("terminate",call,t,streams_);
+                return;
+            }
             std::ostringstream error;
             error << "unhandled exception 0x" << std::hex << record.code;
             throw std::runtime_error(error.str());

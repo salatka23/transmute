@@ -36,7 +36,9 @@ bool per_thread(unsigned sig) {
 
 bool Signals::supports(std::string_view name) {
     return name=="signal" || name=="raise" || name=="abort" || name=="_XcptFilter" ||
-           name=="_seh_filter_exe" || name=="__pxcptinfoptrs" || name=="__fpecode";
+           name=="_seh_filter_exe" || name=="__pxcptinfoptrs" || name=="__fpecode" ||
+           name=="terminate" || name=="set_terminate" || name=="_get_terminate" ||
+           name=="_purecall" || name=="_get_purecall_handler" || name=="_set_purecall_handler";
 }
 
 Va Signals::info(Va teb) {
@@ -57,6 +59,29 @@ void Signals::thread_exit(Va teb) {
 
 Va Signals::dispatch(std::string_view name,Call& c,GuestThread& t,Streams& streams) {
     const auto teb=t.cpu.gs_base;
+    if (name=="_set_purecall_handler" || name=="_get_purecall_handler" ||
+        name=="set_terminate" || name=="_get_terminate") {
+        std::lock_guard lock(mutex_);
+        if (name=="_set_purecall_handler") return std::exchange(purecall_,c.arg(0));
+        if (name=="_get_purecall_handler") return purecall_;
+        auto& current=locals_[teb].terminate;
+        return name=="set_terminate" ? std::exchange(current,c.arg(0)) : current;
+    }
+    if (name=="terminate" || name=="_purecall") {
+        Va action;
+        {
+            std::lock_guard lock(mutex_);
+            auto& current=locals_[teb];
+            // A pure virtual call has one process-wide hook. terminate()
+            // has a different hook for every guest thread. Returning from
+            // either hook still terminates this process.
+            action=current.terminating ? 0 : name=="terminate" ? current.terminate : purecall_;
+            current.terminating=true;
+        }
+        if (action) c.callback(action,{});
+        if (t.exited) return 0;
+        name="abort";
+    }
     if (name=="__pxcptinfoptrs") return info(teb);
     if (name=="__fpecode") return info(teb)+8;
     const bool filter=name=="_XcptFilter" || name=="_seh_filter_exe";
@@ -111,7 +136,7 @@ Va Signals::dispatch(std::string_view name,Call& c,GuestThread& t,Streams& strea
             c.memory.write(cell,saved);
         } else c.callback(action,std::array<Va,1>{sig});
     }
-    if (aborting) stop(t);
+    if (aborting && !t.exited) stop(t);
     return filter ? static_cast<Va>(UINT32_MAX) : 0; // EXCEPTION_CONTINUE_EXECUTION
 }
 

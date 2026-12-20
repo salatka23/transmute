@@ -90,7 +90,32 @@ Va Runtime::crt_data(std::string_view name) {
 std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& t) {
     if (crt::Time::supports(name)) return crt_time_.dispatch(name,c,streams_,t.cpu.gs_base);
     if (crt::Locale::supports(name)) return crt_locale_.dispatch(name,c,streams_,t.cpu.gs_base);
+    if (name=="__std_terminate" || name=="?terminate@@YAXXZ") name="terminate";
     if (crt::Signals::supports(name)) return signals_.dispatch(name,c,t,streams_);
+    if (name=="__std_exception_copy" || name=="__std_exception_destroy") {
+        // The ABI passes a pointer to the message fields following the
+        // object's vtable. Literals are borrowed. Owned strings are cloned.
+        const auto src=c.arg(0);
+        const auto dst=name=="__std_exception_copy" ? c.arg(1) : src;
+        auto text=memory_.read<Va>(src);
+        bool owned=memory_.read<unsigned char>(src+8)!=0;
+        memory_.check_write(dst,9);
+        if (name=="__std_exception_destroy") {
+            if (owned && text) vm_.release(text);
+            text=0;
+            owned=false;
+        } else if (src==dst) {
+            return 0;
+        } else if (owned && text) {
+            const auto bytes=c.narrow(text,1u<<24);
+            text=vm_.allocate(bytes.size()+1,false);
+            if (text) memory_.write(text,bytes.c_str(),bytes.size()+1);
+            else owned=false;
+        } else owned=false;
+        memory_.write(dst,text);
+        memory_.write<unsigned char>(dst+8,owned);
+        return 0;
+    }
     if (name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp") {
         const auto dst = c.arg(0), src = c.arg(1), n = c.arg(2);
         // Keep host scratch bounded even on large guest transfers. Copy
