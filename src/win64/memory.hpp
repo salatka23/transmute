@@ -16,6 +16,15 @@ using Va = std::uint64_t;
 inline constexpr Va page_size = 4096;
 enum Access : unsigned { None = 0, Read = 1, Write = 2, Execute = 4, Guard = 8 };
 
+// Allocation provenance survives protection changes, decommit and splits.
+// It does not grant any access rights.
+enum class MappingOrigin { Internal, GuestAllocation };
+
+struct CodePage {
+    std::uint64_t generation{};
+    MappingOrigin origin{};
+};
+
 struct MemoryRegion {
     Va base, end, allocation_base;
     unsigned rights;
@@ -38,7 +47,7 @@ public:
     Memory& operator=(const Memory&) = delete;
 
     // Page-aligned, nonempty mappings. Protect returns the first page's old rights.
-    void map(Va base, std::size_t size, unsigned rights);
+    void map(Va base, std::size_t size, unsigned rights, MappingOrigin origin = MappingOrigin::Internal);
     void unmap(Va base, std::size_t size);
     unsigned protect(Va base, std::size_t size, unsigned rights);
     bool mapped(Va address) const;
@@ -79,7 +88,8 @@ public:
 
     // Translation tags must not be reused across writes, protection changes,
     // manual cache flushes or unmap/remap of the same guest code page.
-    std::uint64_t generation(Va address) const;
+    CodePage code_page(Va address) const;
+    std::uint64_t generation(Va address) const { return code_page(address).generation; }
     void flush(Va address, std::size_t size);
 
     // Non-faulting probe for a statically bounded read-only JIT region.

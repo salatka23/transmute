@@ -16,6 +16,8 @@ void add(Counters& total, const Counters& c) {
     total.interpreted += c.interpreted;
     total.jit_instructions += c.jit_instructions;
     total.jit_blocks += c.jit_blocks;
+    total.guest_jit_instructions += c.guest_jit_instructions;
+    total.guest_jit_blocks += c.guest_jit_blocks;
     total.fallback += c.fallback;
     total.translations += c.translations;
     total.cache_hits += c.cache_hits;

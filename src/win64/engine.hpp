@@ -13,6 +13,9 @@ namespace jit { class CodeCache; }
 enum class Mode { Interpreter, Jit };
 struct Counters {
     std::uint64_t interpreted{}, jit_blocks{}, jit_instructions{}, fallback{};
+    // Subtotals for code fetched from private guest allocations. A new
+    // translation after patching the same PC is a new guest JIT block.
+    std::uint64_t guest_jit_blocks{}, guest_jit_instructions{};
     std::uint64_t translations{}, cache_hits{}, invalidations{}, code_bytes{};
     std::uint64_t persistent_hits{}, persistent_stores{};
     std::uint64_t indexed_blocks{}, indexed_misses{};

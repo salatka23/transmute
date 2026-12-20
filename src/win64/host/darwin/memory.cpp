@@ -44,11 +44,12 @@ struct Backing {
     Va base;
     std::size_t size;
     Page initial;
+    MappingOrigin origin;
     std::unique_ptr<Page, decltype(&std::free)> pages;
     std::byte* bytes;
 
-    Backing(Va base, std::size_t size, Page initial)
-        : base(base), size(size), initial(initial),
+    Backing(Va base, std::size_t size, Page initial, MappingOrigin origin)
+        : base(base), size(size), initial(initial), origin(origin),
           pages(static_cast<Page*>(std::calloc(size / page_size, sizeof(Page))), &std::free) {
         if (!pages) throw std::bad_alloc();
         void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -142,7 +143,7 @@ struct Memory::Impl {
 Memory::Memory() : impl_(std::make_unique<Impl>()) {}
 Memory::~Memory() = default;
 
-void Memory::map(Va base, std::size_t size, unsigned rights) {
+void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origin) {
     require_range(base, size, rights);
     std::lock_guard lock(impl_->mutex);
     auto& segments = impl_->segments;
@@ -150,7 +151,7 @@ void Memory::map(Va base, std::size_t size, unsigned rights) {
     if ((next != segments.end() && next->first < base + size) ||
         (next != segments.begin() && std::prev(next)->second.end > base))
         throw std::runtime_error("overlapping guest memory mappings");
-    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights});
+    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights}, origin);
     segments.emplace_hint(next, base, Segment{base + size, std::move(backing)});
 }
 
@@ -289,10 +290,10 @@ void Memory::flush_line(Va address) {
     });
 }
 
-std::uint64_t Memory::generation(Va address) const {
+CodePage Memory::code_page(Va address) const {
     std::lock_guard lock(impl_->mutex);
     auto* store = impl_->find(address);
-    return store ? store->page(address).generation : 0;
+    return store ? CodePage{store->page(address).generation,store->origin} : CodePage{};
 }
 
 Memory::ReadWindow Memory::try_read_window(Va base, std::size_t size) const {

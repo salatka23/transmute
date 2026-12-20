@@ -124,13 +124,11 @@ win64_integration(m3_file_io file_io)
 win64_fixture(threads_tls LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-unroll-loops LINK_FLAGS /include:_tls_used)
 win64_integration(m3_threads_tls threads_tls)
-add_test(NAME win64_m3_hardened_smc COMMAND sh
-    "${PROJECT_SOURCE_DIR}/tests/win64/host/hardened_jit.sh"
-    "$<TARGET_FILE:transmute-win64>" "${CMAKE_CURRENT_BINARY_DIR}"
-    --engine jit --stats "${guest_dir}/jit_smc.exe")
-set_tests_properties(win64_m3_hardened_smc PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"jit_instructions\":[1-9][0-9]+,\"interpreted\":0,\"fallback\":0.*\"invalidations\":2[0-9][0-9][0-9]"
-    TIMEOUT 30)
+add_test(NAME win64_m3_hardened_smc COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/win64/integration.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/jit_smc.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "${PROJECT_SOURCE_DIR}/tests/win64/host/hardened_jit.sh")
+set_tests_properties(win64_m3_hardened_smc PROPERTIES TIMEOUT 60)
 
 foreach(program child launcher)
     win64_fixture(${program} SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/runtime/${program}.c"

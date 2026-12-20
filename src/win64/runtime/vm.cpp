@@ -404,7 +404,7 @@ struct VirtualMemory::Impl {
         const bool committed = type & commit;
         Reservation info{begin + size, protect, {{begin, committed ? State::Committed : State::Reserved}}, {}};
         if (committed && (protect & targets_modifier)) info.mark_targets(begin,info.end,true);
-        memory.map(begin, size, committed ? rights : None);
+        memory.map(begin, size, committed ? rights : None, MappingOrigin::GuestAllocation);
         try {
             reservations.emplace(begin, std::move(info));
         } catch (...) {

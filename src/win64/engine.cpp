@@ -19,7 +19,7 @@ class Engine::Translator {
         Va last{};
         unsigned length{}, fast_offset{}, call_cost{};
         jit::LoopRead read{};
-        bool budget_prefix{};
+        bool budget_prefix{}, guest_allocation{};
     };
 
     Memory& memory;
@@ -51,11 +51,13 @@ class Engine::Translator {
         // may straddle two pages, so both generations become dependencies.
         std::array<Decoded, 64> decoded;
         Block block;
-        block.generation = memory.generation(pc);
+        const auto page = memory.code_page(pc);
+        block.generation = page.generation;
+        block.guest_allocation = page.origin == MappingOrigin::GuestAllocation;
         const auto limit = (pc & ~(page_size - 1)) + page_size;
         if (limit - pc < 15) block.last_generation = memory.generation(limit);
         std::array<std::uint8_t,64*15> source;
-        const bool cacheable = persistent && (memory.rights(pc) & (Execute|Write|Guard)) == Execute;
+        const bool cacheable = persistent && !block.guest_allocation && (memory.rights(pc) & (Execute|Write|Guard)) == Execute;
         if (cacheable) {
             const auto* hit=persistent->lookup(pc);
             // Never fetch beyond the current executable page or skip a
@@ -109,6 +111,7 @@ class Engine::Translator {
                 ++counters.persistent_stores;
         }
         ++counters.translations;
+        if (block.guest_allocation) ++counters.guest_jit_blocks;
         return publish(block,words);
     }
 
@@ -169,6 +172,7 @@ public:
         } else executed = block.entry(&cpu,&frame);
         ++counters.jit_blocks;
         counters.jit_instructions += executed;
+        if (block.guest_allocation) counters.guest_jit_instructions += executed;
         if (failure) std::rethrow_exception(failure);
         if (!executed || executed > remaining) throw std::logic_error("invalid JIT progress");
         return true;

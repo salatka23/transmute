@@ -42,12 +42,14 @@ EXPECTED = {
 }
 
 
-def run(runner, image, scratch):
+def run(runner, image, scratch, signing_wrapper=None):
     states = []
     expected = EXPECTED[image.stem]
     for engine in ("interp", "jit"):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
+            if signing_wrapper:
+                cmd = ["sh", signing_wrapper, runner, scratch, *cmd[1:]]
             env = os.environ.copy()
             if image.stem in ("window", "edit", "desktop", "fonts", "family", "drag", "taskdlg", "tips", "hooks", "regions", "menus", "dialogs", "bitmaps", "icons", "controls", "subclass", "events", "related", "text", "clipboard", "com"):
                 home = Path(root) / ".home"
@@ -56,7 +58,10 @@ def run(runner, image, scratch):
             result = subprocess.run(cmd, env=env, capture_output=True, timeout=25)
             assert result.returncode == 0, (cmd, result)
             assert result.stdout == expected, (cmd, result)
-            s = json.loads(result.stderr)
+            # The ad-hoc signing utility can also write diagnostics to stderr.
+            reports = [json.loads(line) for line in result.stderr.splitlines() if line.startswith(b"{")]
+            assert len(reports) == 1, result.stderr
+            s = reports[0]
             assert s["exit_code"] == 0, s
             if image.stem in ("computation", "extended"):
                 assert s["services"] == 0 and s["cpu"]["gpr"][0] == 0, s
@@ -116,6 +121,14 @@ def run(runner, image, scratch):
                 assert s["exceptions"] == 4, s
             if image.stem == "jit_smc" and engine == "jit":
                 assert s["invalidations"] >= 2000, s
+                # Six two-op calls, 2,000 rewrites, 102 generated loops
+                # (4 fixed ops plus 5 per iteration), one tail call and
+                # three two-op calls after release or recommit.
+                generated = 2 * (6 + 2000 + 1 + 3) + 4 * 102 + 5 * 3000
+                assert s["guest_jit_instructions"] == generated, s
+                assert 2000 <= s["guest_jit_blocks"] <= s["translations"], s
+            if image.stem == "modules" or engine == "interp":
+                assert s["guest_jit_instructions"] == s["guest_jit_blocks"] == 0, s
             if image.stem == "modules":
                 assert s["callbacks"] >= 2 and s["dll_attaches"] == s["dll_detaches"] == 2 and s["relocations"] >= 1, s
             if engine == "jit":

@@ -89,6 +89,8 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
     const auto& cpu = thread.cpu;
     std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << (code ? std::to_string(*code) : "null")
               << ",\"jit_blocks\":" << c.jit_blocks << ",\"jit_instructions\":" << c.jit_instructions
+              << ",\"guest_jit_blocks\":" << c.guest_jit_blocks
+              << ",\"guest_jit_instructions\":" << c.guest_jit_instructions
               << ",\"interpreted\":" << c.interpreted << ",\"fallback\":" << c.fallback
               << ",\"translations\":" << c.translations << ",\"cache_hits\":" << c.cache_hits
               << ",\"persistent_hits\":" << c.persistent_hits << ",\"persistent_stores\":" << c.persistent_stores
