@@ -155,12 +155,12 @@ add_test(NAME win64_m4_registry COMMAND "${Python3_EXECUTABLE}"
 set_tests_properties(win64_m4_registry PROPERTIES TIMEOUT 60)
 
 set(gui_tests "${PROJECT_SOURCE_DIR}/tests/win64/gui")
-foreach(library user32 gdi32 comctl32)
+foreach(library user32 gdi32 comctl32 dwmapi)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
 foreach(program window edit desktop fonts)
     win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
-        LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
+        LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib" "${guest_dir}/dwmapi.lib" HEADERS "${api_header}")
     win64_integration(m5_${program} ${program})
 endforeach()
 

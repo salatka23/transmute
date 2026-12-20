@@ -22,7 +22,15 @@ static int same(const u16* p,const u16* q) {
     return *p==*q;
 }
 static u16 path[260]=L"C:\\example.exe";
+IMPORT void ColorRGBToHLS(u32,u16*,u16*,u16*);
+IMPORT u32 ColorHLSToRGB(u16,u16,u16);
+IMPORT u32 ColorAdjustLuma(u32,int,int);
 int entry(void) {
+    u16 h,l,s;
+    ColorRGBToHLS(0xff00,&h,&l,&s);
+    if (h!=80 || l!=120 || s!=240 || ColorHLSToRGB(h,l,s)!=0xff00 ||
+        ColorHLSToRGB(0,120,240)!=255 || ColorHLSToRGB(160,120,240)!=0xff0000) return 14;
+    if (ColorAdjustLuma(0x123456,1000,1)!=0xffffff || ColorAdjustLuma(0x123456,-1000,1)) return 15;
     if (!PathRemoveFileSpecW(path) || !same(path,W("C:\\")) || PathRemoveFileSpecW(path)) return 1;
     if (!PathAppendW(path,W("資料\\one")) || !same(path,W("C:\\資料\\one"))) return 2;
     if (PathCombineW(path,path,W("..\\first.ini"))!=path || !same(path,W("C:\\資料\\first.ini"))) return 3;

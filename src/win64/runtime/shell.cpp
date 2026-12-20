@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace transmute::win64 {
 namespace {
@@ -68,6 +69,35 @@ std::size_t extension(View path) {
     return at==path.npos || path[at]!=u'.' ? path.size() : at;
 }
 
+// HLS units in the shell API range from 0 to 240. A COLORREF stores
+// red in its least-significant byte, regardless of the host pixel format.
+struct Hls { int h,l,s; };
+Hls from_rgb(unsigned value) {
+    const int r=value&255, g=(value>>8)&255, b=(value>>16)&255;
+    const int low=std::min({r,g,b}), high=std::max({r,g,b});
+    const int sum=low+high, delta=high-low;
+    const int light=(sum*240+255)/510;
+    if (!delta) return {160,light,0};
+    const int scale=sum<=255 ? sum : 510-sum;
+    const int saturation=(delta*240+scale/2)/scale;
+    auto part=[&](int c) { return ((high-c)*40+delta/2)/delta; };
+    const int hue=high==r ? part(b)-part(g) : high==g ? 80+part(r)-part(b) : 160+part(g)-part(r);
+    return {(hue+240)%240,light,saturation};
+}
+
+unsigned to_rgb(Hls c) {
+    const int l=std::clamp(c.l,0,240), s=std::clamp(c.s,0,240);
+    const int upper=l<=120 ? (l*(240+s)+120)/240 : l+s-(l*s+120)/240;
+    const int lower=2*l-upper;
+    auto channel=[&](int angle) {
+        const int h=(angle+240)%240;
+        const int value=h<40 ? lower+((upper-lower)*h+20)/40 : h<120 ? upper
+            : h<160 ? lower+((upper-lower)*(160-h)+20)/40 : lower;
+        return (value*255+120)/240;
+    };
+    return channel(c.h+80) | (channel(c.h)<<8) | (channel(c.h-80)<<16);
+}
+
 String known_folder(unsigned n) {
     switch (n & 0xff) {
     case 0: case 0x10: return u"C:\\Users\\Transmute\\Desktop";
@@ -90,6 +120,7 @@ String known_folder(unsigned n) {
 
 bool Runtime::shell_supports(std::string_view name) {
     constexpr std::string_view api[]{
+        "ColorRGBToHLS","ColorHLSToRGB","ColorAdjustLuma",
         "PathRemoveFileSpecW","PathCombineW","PathAppendW","PathIsRelativeW","PathCanonicalizeW",
         "PathFindExtensionW","PathFindFileNameW","PathRemoveExtensionW","PathGetDriveNumberW",
         "PathStripPathW","PathIsNetworkPathW","PathFileExistsW","PathIsDirectoryW",
@@ -105,6 +136,22 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         memory_.write(dst,text.c_str(),2*(text.size()+1));
     };
     const auto p=c.arg(0);
+    if (name=="ColorRGBToHLS") {
+        auto color=from_rgb(p);
+        memory_.write<std::uint16_t>(c.arg(1),color.h);
+        memory_.write<std::uint16_t>(c.arg(2),color.l);
+        memory_.write<std::uint16_t>(c.arg(3),color.s);
+        return 0;
+    }
+    if (name=="ColorHLSToRGB")
+        return to_rgb({int(p&0xffff),int(c.arg(1)&0xffff),int(c.arg(2)&0xffff)});
+    if (name=="ColorAdjustLuma") {
+        auto color=from_rgb(p);
+        const auto n=std::clamp(static_cast<int>(c.arg(1)),-1000,1000);
+        color.l=static_cast<int>(c.arg(2)) ? color.l + n*(n>0 ? 240-color.l : color.l)/1000 :
+            std::max(n,0)*240/1000;
+        return to_rgb(color);
+    }
     if (name=="CommandLineToArgvW") {
         if (!p || !c.arg(1)) { c.error(87); return 0; }
         auto args = split_command_line(c.wide(p));

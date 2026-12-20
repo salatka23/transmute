@@ -1,0 +1,4 @@
+LIBRARY dwmapi.dll
+EXPORTS
+    DwmGetColorizationColor
+    DwmIsCompositionEnabled

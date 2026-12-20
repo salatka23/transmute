@@ -99,7 +99,14 @@ static u64 hooked(handle h, u32 id, u64 w, u64 l) {
     return CallWindowProcW(previous,h,id,w,l);
 }
 
+IMPORT u32 DwmGetColorizationColor(u32*,int*);
+IMPORT u32 DwmIsCompositionEnabled(int*);
 int entry(void) {
+    u32 accent=0;
+    int opaque=0, composition=1;
+    if (DwmGetColorizationColor(&accent,&opaque) || accent!=0xff0078d7 || !opaque ||
+        DwmIsCompositionEnabled(&composition) || composition ||
+        DwmGetColorizationColor(0,&opaque)!=0x80070057u) return 50;
     handle pen = CreatePen(0,1,0xc0c0c0);
     u32 lp[4];
     if (!pen || GetObjectW(pen,sizeof(lp),lp) != sizeof(lp) || lp[0] || lp[1] != 1 || lp[2] ||

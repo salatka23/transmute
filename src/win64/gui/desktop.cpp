@@ -12,6 +12,7 @@ using Word = std::uint32_t;
 struct Point { int x, y; };
 
 constexpr std::string_view names[]{
+    "DwmGetColorizationColor", "DwmIsCompositionEnabled", "IsThemeActive", "IsAppThemed",
     "GetSystemMetrics", "GetDpiForSystem", "GetDoubleClickTime", "GetCaretBlinkTime",
     "GetSysColor", "GetSysColorBrush", "SystemParametersInfoW", "SystemParametersInfoA",
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
@@ -211,6 +212,20 @@ bool supports(std::string_view name) {
 
 std::optional<Va> dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
+    if (name == "DwmGetColorizationColor") {
+        if (!c.arg(0) || !c.arg(1)) return 0x80070057u;
+        // The fixed offscreen highlight is a COLORREF. DWM reports ARGB.
+        const auto rgb = color(13);
+        c.memory.write<unsigned>(c.arg(0),0xff000000u | ((rgb & 255)<<16) | (rgb & 0xff00) | (rgb>>16));
+        c.memory.write<unsigned>(c.arg(1),1);
+        return 0;
+    }
+    if (name == "DwmIsCompositionEnabled") {
+        if (!c.arg(0)) return 0x80070057u;
+        c.memory.write<unsigned>(c.arg(0),0);
+        return 0;
+    }
+    if (name == "IsThemeActive" || name == "IsAppThemed") return 0;
     if (name == "GetSystemMetrics") return metric(int(c.arg(0)));
     if (name == "GetDpiForSystem") return dpi;
     if (name == "GetDoubleClickTime") return 500;

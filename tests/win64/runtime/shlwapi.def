@@ -11,3 +11,6 @@ EXPORTS
     PathGetDriveNumberW
     PathStripPathW
     PathIsNetworkPathW
+    ColorRGBToHLS
+    ColorHLSToRGB
+    ColorAdjustLuma
