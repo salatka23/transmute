@@ -9,12 +9,17 @@
 namespace alchemy::gui::presented {
 namespace {
 
+struct Entry {
+    Pixels copied;
+    std::shared_ptr<Backing> backing;
+};
+
 std::mutex& mutex() {
     static std::mutex value;
     return value;
 }
-std::map<WindowId, Pixels>& store() {
-    static std::map<WindowId, Pixels> value;
+std::map<WindowId, Entry>& store() {
+    static std::map<WindowId, Entry> value;
     return value;
 }
 WindowId& latest_window() {
@@ -22,7 +27,26 @@ WindowId& latest_window() {
     return value;
 }
 
+std::optional<Pixels> read_entry(const Entry& entry) {
+    if (entry.backing) {
+        std::lock_guard backing_lock(entry.backing->mutex);
+        if (entry.backing->width == 0 || entry.backing->height == 0 || entry.backing->bgra.empty()) return std::nullopt;
+        return Pixels{entry.backing->width, entry.backing->height, entry.backing->bgra};
+    }
+    if (entry.copied.width == 0 || entry.copied.height == 0 || entry.copied.bgra.empty()) return std::nullopt;
+    return entry.copied;
+}
+
 } // namespace
+
+void note_backing(WindowId window, std::shared_ptr<Backing> backing) {
+    if (!window || !backing) return;
+    std::lock_guard lock(mutex());
+    latest_window() = window;
+    auto& entry = store()[window];
+    entry.backing = std::move(backing);
+    entry.copied = {};
+}
 
 void record(const WindowServer& server, WindowId window, const WindowServer::BitmapView& pixels, std::optional<Rect> content_rect) {
     if (!window || !pixels.bgra || !pixels.width || !pixels.height || pixels.stride < static_cast<std::size_t>(pixels.width) * 4) return;
@@ -40,7 +64,16 @@ void record(const WindowServer& server, WindowId window, const WindowServer::Bit
     }
     std::lock_guard lock(mutex());
     latest_window() = window;
-    auto& kept = store()[window];
+    auto& entry = store()[window];
+    if (entry.backing) {
+        // Materialize prior shared backing before applying a partial software update.
+        std::lock_guard backing_lock(entry.backing->mutex);
+        entry.copied.width = entry.backing->width;
+        entry.copied.height = entry.backing->height;
+        entry.copied.bgra = entry.backing->bgra;
+        entry.backing.reset();
+    }
+    auto& kept = entry.copied;
     if (kept.width != pixels.width || kept.height != pixels.height) {
         kept.width = pixels.width;
         kept.height = pixels.height;
@@ -53,19 +86,35 @@ void record(const WindowServer& server, WindowId window, const WindowServer::Bit
 }
 
 std::optional<Pixels> snapshot(WindowId window) {
-    std::lock_guard lock(mutex());
-    const auto found = store().find(window);
-    if (found == store().end()) return std::nullopt;
-    return found->second;
+    std::shared_ptr<Backing> backing;
+    {
+        std::lock_guard lock(mutex());
+        const auto found = store().find(window);
+        if (found == store().end()) return std::nullopt;
+        if (!found->second.backing) return read_entry(found->second);
+        backing = found->second.backing;
+    }
+    std::lock_guard backing_lock(backing->mutex);
+    if (backing->width == 0 || backing->height == 0 || backing->bgra.empty()) return std::nullopt;
+    return Pixels{backing->width, backing->height, backing->bgra};
 }
 
 std::optional<Pixels> latest_snapshot() {
-    std::lock_guard lock(mutex());
-    if (const auto id = latest_window()) {
-        if (const auto found = store().find(id); found != store().end()) return found->second;
+    std::shared_ptr<Backing> backing;
+    {
+        std::lock_guard lock(mutex());
+        auto found = store().end();
+        if (const auto id = latest_window()) found = store().find(id);
+        if (found == store().end()) {
+            if (store().empty()) return std::nullopt;
+            found = store().begin();
+        }
+        if (!found->second.backing) return read_entry(found->second);
+        backing = found->second.backing;
     }
-    if (store().empty()) return std::nullopt;
-    return store().begin()->second;
+    std::lock_guard backing_lock(backing->mutex);
+    if (backing->width == 0 || backing->height == 0 || backing->bgra.empty()) return std::nullopt;
+    return Pixels{backing->width, backing->height, backing->bgra};
 }
 
 void forget(WindowId window) {

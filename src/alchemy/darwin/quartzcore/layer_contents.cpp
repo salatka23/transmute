@@ -23,6 +23,9 @@
 #include <fstream>
 #include <map>
 #include <set>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 // CALayer trees of view backing layers composited into their windows and
 // presented through WindowServer::present_bitmap (see
@@ -58,7 +61,7 @@ constexpr double retry_seconds = 0.25;               // trees waiting for their 
 
 struct Composite {
     std::uint32_t width{}, height{};
-    std::vector<std::uint8_t> bgra;
+    std::shared_ptr<presented::Backing> backing{std::make_shared<presented::Backing>()};
     std::uint64_t frames{};
     std::chrono::steady_clock::time_point last_capture{};
     TimerId trailing_capture{};   // writes a frame the throttle held back
@@ -143,7 +146,8 @@ void write_capture(WindowId window, Composite& composite) {
 
 void write_capture_files(WindowId window, const Composite& composite) {
     const auto& directory = capture_directory();
-    if (directory.empty() || composite.bgra.empty()) return;
+    if (directory.empty() || !composite.backing || composite.backing->bgra.empty()) return;
+    const auto& bgra = composite.backing->bgra;
     const auto stem = "window-" + std::to_string(window);
     const auto path = directory / (stem + ".bmp");
     const auto temporary = directory / (stem + ".bmp.tmp");
@@ -165,7 +169,7 @@ void write_capture_files(WindowId window, const Composite& composite) {
         std::memcpy(header + 28, &bits, 2);
         std::memcpy(header + 34, &image_size, 4);
         out.write(reinterpret_cast<const char*>(header), sizeof header);
-        out.write(reinterpret_cast<const char*>(composite.bgra.data()), static_cast<std::streamsize>(composite.bgra.size()));
+        out.write(reinterpret_cast<const char*>(bgra.data()), static_cast<std::streamsize>(bgra.size()));
     }
     std::error_code error;
     std::filesystem::rename(temporary, path, error);
@@ -183,16 +187,28 @@ struct Pixels {
 bool all_opaque(const std::vector<std::uint8_t>& bgra) {
     const std::size_t pixels = bgra.size() / 4;
     const auto* ptr = bgra.data();
-    std::uint32_t acc = 0xFF000000u;
     std::size_t i = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    __m128i acc = alpha_mask;
+    for (; i + 16 <= pixels; i += 16) {
+        const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + (i + 0) * 4));
+        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + (i + 4) * 4));
+        const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + (i + 8) * 4));
+        const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + (i + 12) * 4));
+        acc = _mm_and_si128(acc, _mm_and_si128(_mm_and_si128(a, b), _mm_and_si128(c, d)));
+        if ((_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(acc, alpha_mask), alpha_mask))) != 0xFFFF) return false;
+    }
+#endif
+    std::uint32_t tail = 0xFF000000u;
     for (; i + 4 <= pixels; i += 4) {
         std::uint32_t p0, p1, p2, p3;
         std::memcpy(&p0, ptr + (i + 0) * 4, 4);
         std::memcpy(&p1, ptr + (i + 1) * 4, 4);
         std::memcpy(&p2, ptr + (i + 2) * 4, 4);
         std::memcpy(&p3, ptr + (i + 3) * 4, 4);
-        acc &= p0 & p1 & p2 & p3;
-        if ((acc & 0xFF000000u) != 0xFF000000u) return false;
+        tail &= p0 & p1 & p2 & p3;
+        if ((tail & 0xFF000000u) != 0xFF000000u) return false;
     }
     for (; i < pixels; ++i)
         if (ptr[i * 4 + 3] != 255) return false;
@@ -392,6 +408,54 @@ bool overlaps(const Rect& a, const Rect& b) {
            a.origin.y < b.origin.y + b.size.height && b.origin.y < a.origin.y + a.size.height;
 }
 
+// Returns the single full-window leaf contents_object if `snapshot` is a simple
+// axis-aligned chain of opaque, unstyled layers ending in one full-window
+// contents leaf matching `frame`/`content` 1:1. Lets composite_window copy the
+// IOSurface once straight into the window backing instead of memset + temp copy
+// + tree::compose.
+Address single_full_surface_leaf(const quartzcore::tree::Layer& snapshot, const Rect& frame, Size content, double scale) {
+    const auto near = [](double a, double b) { return std::abs(a - b) < 1e-3; };
+    if (!near(frame.origin.x, 0) || !near(frame.origin.y, 0) ||
+        !near(frame.size.width, content.width) || !near(frame.size.height, content.height))
+        return 0;
+    const quartzcore::tree::Layer* cur = &snapshot;
+    bool is_root = true;
+    for (;;) {
+        if (cur->hidden || cur->opacity < 1.0f || cur->background || cur->border || cur->shadow || cur->mask ||
+            cur->corner_radius > 0.0 || !cur->transform.identity() || !cur->sublayer_transform.identity() ||
+            cur->transform3d || cur->sublayer_transform3d || cur->transform_layer ||
+            cur->owned_contents || cur->contents_frame)
+            return 0;
+        const quartzcore::tree::Layer* only_child = nullptr;
+        for (const auto& sub : cur->sublayers) {
+            if (sub.hidden) continue;
+            if (only_child) return 0;
+            only_child = &sub;
+        }
+        if (cur->contents_object) {
+            if (only_child) return 0;
+            if (!near(cur->contents_rect.origin.x, 0) || !near(cur->contents_rect.origin.y, 0) ||
+                !near(cur->contents_rect.size.width, 1) || !near(cur->contents_rect.size.height, 1))
+                return 0;
+            if (!near(cur->bounds.size.width, content.width) || !near(cur->bounds.size.height, content.height))
+                return 0;
+            if (cur->gravity != quartzcore::tree::Gravity::resize && !near(cur->contents_scale, scale))
+                return 0;
+            return cur->contents_object;
+        }
+        if (!only_child) return 0;
+        // Verify child's bounds map 1:1 onto parent's bounds origin (0, 0).
+        const double ox = only_child->position.x - (only_child->bounds.origin.x + only_child->anchor.x * only_child->bounds.size.width);
+        const double oy = only_child->position.y - (only_child->bounds.origin.y + only_child->anchor.y * only_child->bounds.size.height);
+        if (!near(ox, 0) || !near(oy, 0) ||
+            !near(only_child->bounds.size.width, is_root ? content.width : cur->bounds.size.width) ||
+            !near(only_child->bounds.size.height, is_root ? content.height : cur->bounds.size.height))
+            return 0;
+        cur = only_child;
+        is_root = false;
+    }
+}
+
 // Recomposites `area` (content points) of `window` from every tree shown in
 // it and presents that area.
 void composite_window(Support& support, WindowServer& server, WindowId window, Rect area) {
@@ -401,21 +465,8 @@ void composite_window(Support& support, WindowServer& server, WindowId window, R
     const auto width = static_cast<std::uint32_t>(std::max(1.0, std::ceil(content.width * scale - 1e-6)));
     const auto height = static_cast<std::uint32_t>(std::max(1.0, std::ceil(content.height * scale - 1e-6)));
     auto& composite = s.windows[window];
-    if (composite.width != width || composite.height != height) {
-        composite.width = width;
-        composite.height = height;
-        composite.bgra.assign(static_cast<std::size_t>(width) * height * 4, 0);
-        area = {{0, 0}, content};
-    }
-    namespace tree = quartzcore::tree;
-    const tree::PixelRect clip{std::max(0L, static_cast<long>(std::floor(area.origin.x * scale))),
-                               std::max(0L, static_cast<long>(std::floor((content.height - area.origin.y - area.size.height) * scale))),
-                               std::min(static_cast<long>(width), static_cast<long>(std::ceil((area.origin.x + area.size.width) * scale))),
-                               std::min(static_cast<long>(height), static_cast<long>(std::ceil((content.height - area.origin.y) * scale)))};
-    if (clip.empty()) return;
-    for (long y = clip.y0; y < clip.y1; ++y)
-        std::memset(composite.bgra.data() + (static_cast<std::size_t>(y) * width + static_cast<std::size_t>(clip.x0)) * 4, 0,
-                    static_cast<std::size_t>(clip.x1 - clip.x0) * 4);
+    if (!composite.backing) composite.backing = std::make_shared<presented::Backing>();
+    auto& backing = *composite.backing;
     std::vector<std::pair<std::uint64_t, Address>> order;
     for (const auto& [root, info] : s.roots)
         if (info.window == window && overlaps(info.frame, area)) order.emplace_back(info.order, root);
@@ -425,28 +476,83 @@ void composite_window(Support& support, WindowServer& server, WindowId window, R
         server.invalidate(window, area);
         return;
     }
-    tree::Target target{width, height, static_cast<std::size_t>(width) * 4, composite.bgra.data()};
-    for (const auto& [rank, root] : order) {
-        static_cast<void>(rank);
-        if (!support.process.objects().try_retain(root)) continue;
-        struct Release { Support& support; Address object; ~Release() { support.release(object); } } held{support, root};
-        auto snapshot = quartzcore::snapshot_tree(support.objc, root);
-        std::vector<std::unique_ptr<Pixels>> keep;
-        resolve(support, snapshot, keep, &s.read_pool);
-        if (layer_trace_enabled() && (composite.frames < 3 || composite.frames % 50 == 0)) dump_layer(snapshot, 0);
-        const auto stats = tree::compose(snapshot, {s.roots[root].frame, content.height, scale}, target, clip);
-        for (auto& item : keep) {
-            if (s.read_pool.size() < 4 && !item->bgra.empty()) s.read_pool.push_back(std::move(item->bgra));
+    namespace tree = quartzcore::tree;
+    const bool resized = composite.width != width || composite.height != height;
+    if (resized) area = {{0, 0}, content};
+    const tree::PixelRect clip{std::max(0L, static_cast<long>(std::floor(area.origin.x * scale))),
+                               std::max(0L, static_cast<long>(std::floor((content.height - area.origin.y - area.size.height) * scale))),
+                               std::min(static_cast<long>(width), static_cast<long>(std::ceil((area.origin.x + area.size.width) * scale))),
+                               std::min(static_cast<long>(height), static_cast<long>(std::ceil((content.height - area.origin.y) * scale)))};
+    if (clip.empty()) return;
+    {
+        std::lock_guard backing_lock(backing.mutex);
+        if (resized || backing.bgra.size() != static_cast<std::size_t>(width) * height * 4) {
+            composite.width = width;
+            composite.height = height;
+            backing.width = width;
+            backing.height = height;
+            backing.bgra.assign(static_cast<std::size_t>(width) * height * 4, 0);
         }
-        if (stats.unsupported_transforms && !s.transform_reported) {
-            s.transform_reported = true;
-            diagnostic("unsupported: a CALayer whose transform maps it to nothing or reaches behind the viewer, or a transformed or masked layer larger than 8192 pixels, is not composited");
+        bool direct_done = false;
+        const bool full_clip = clip.x0 == 0 && clip.y0 == 0 &&
+                               clip.x1 == static_cast<long>(width) && clip.y1 == static_cast<long>(height);
+        if (order.size() == 1 && full_clip && !layer_trace_enabled()) {
+            const Address root = order[0].second;
+            if (support.process.objects().try_retain(root)) {
+                struct Release { Support& support; Address object; ~Release() { support.release(object); } } held{support, root};
+                auto snapshot = quartzcore::snapshot_tree(support.objc, root);
+                if (const Address leaf_obj = single_full_surface_leaf(snapshot, s.roots[root].frame, content, scale);
+                    leaf_obj && support.process.objects().try_retain(leaf_obj)) {
+                    struct ReleaseLeaf { Support& support; Address object; ~ReleaseLeaf() { support.release(object); } } held_leaf{support, leaf_obj};
+                    if (auto surface = surface_view(support, leaf_obj)) {
+                        wait_for_surface_gpu_writes(support, leaf_obj);
+                        surface = surface_view(support, leaf_obj);
+                        if (surface &&
+                            (surface->pixel_format == format_bgra || (surface->pixel_format == 0 && surface->bytes_per_element == 4)) &&
+                            surface->width == width && surface->height == height) {
+                            auto& memory = support.memory();
+                            const auto row_bytes = static_cast<std::size_t>(width) * 4;
+                            if (surface->bytes_per_row == row_bytes) {
+                                memory.read_bytes(surface->base, backing.bgra);
+                            } else {
+                                for (std::uint32_t y = 0; y < height; ++y)
+                                    memory.read_bytes(surface->base + y * surface->bytes_per_row,
+                                                      std::span(backing.bgra.data() + y * row_bytes, row_bytes));
+                            }
+                            if (all_opaque(backing.bgra)) direct_done = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!direct_done) {
+            for (long y = clip.y0; y < clip.y1; ++y)
+                std::memset(backing.bgra.data() + (static_cast<std::size_t>(y) * width + static_cast<std::size_t>(clip.x0)) * 4, 0,
+                            static_cast<std::size_t>(clip.x1 - clip.x0) * 4);
+            tree::Target target{width, height, static_cast<std::size_t>(width) * 4, backing.bgra.data()};
+            for (const auto& [rank, root] : order) {
+                static_cast<void>(rank);
+                if (!support.process.objects().try_retain(root)) continue;
+                struct Release { Support& support; Address object; ~Release() { support.release(object); } } held{support, root};
+                auto snapshot = quartzcore::snapshot_tree(support.objc, root);
+                std::vector<std::unique_ptr<Pixels>> keep;
+                resolve(support, snapshot, keep, &s.read_pool);
+                if (layer_trace_enabled() && (composite.frames < 3 || composite.frames % 50 == 0)) dump_layer(snapshot, 0);
+                const auto stats = tree::compose(snapshot, {s.roots[root].frame, content.height, scale}, target, clip);
+                for (auto& item : keep) {
+                    if (s.read_pool.size() < 4 && !item->bgra.empty()) s.read_pool.push_back(std::move(item->bgra));
+                }
+                if (stats.unsupported_transforms && !s.transform_reported) {
+                    s.transform_reported = true;
+                    diagnostic("unsupported: a CALayer whose transform maps it to nothing or reaches behind the viewer, or a transformed or masked layer larger than 8192 pixels, is not composited");
+                }
+            }
         }
     }
-    const WindowServer::BitmapView view{width, height, static_cast<std::size_t>(width) * 4, composite.bgra.data()};
+    const WindowServer::BitmapView view{width, height, static_cast<std::size_t>(width) * 4, backing.bgra.data()};
     const Rect presented{{clip.x0 / scale, content.height - clip.y1 / scale}, {(clip.x1 - clip.x0) / scale, (clip.y1 - clip.y0) / scale}};
     server.present_bitmap(window, view, presented);
-    gui::presented::record(server, window, view, presented);   // own-content capture (screencapturekit/)
+    gui::presented::note_backing(window, composite.backing);   // zero-copy own-content capture (screencapturekit/)
     perf::frame_presented();
     fx_profile_window::frame_presented();
     ++composite.frames;

@@ -2623,7 +2623,8 @@ void build_plan(std::uint64_t guest_pc, const CodeSource& code, const TranslateO
         }
         const unsigned vlimit = std::min(overrides.vector_pin_limit, 12u);
         const bool vpressure = std::popcount(vused) > 12;
-        const bool integer_fast_path = has_loops && has_fast_exit && loop_free_count > 16 && vfast_used == 0;
+        const bool integer_fast_path =
+            has_loops && has_fast_exit && plan.entries.size() > 2 && loop_free_count > 16 && vfast_used == 0;
         for (unsigned k = 0, used_v = 0; k < 32 && used_v < vlimit; ++k) {
             const auto r = vorder[k];
             if (vbenefit[r] < kPinScale) break;

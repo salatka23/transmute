@@ -18,10 +18,25 @@
 #include "alchemy/gui/window_server.hpp"
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
 namespace alchemy::gui::presented {
+
+// Shared full-window backing buffer (premultiplied BGRA rows, top first) owned
+// by the compositor so per-frame presents update it in place without copying
+// millions of pixels unless a reader actually asks for a snapshot.
+struct Backing {
+    std::mutex mutex;
+    std::uint32_t width{}, height{};
+    std::vector<std::uint8_t> bgra;
+};
+
+// Registers `backing` as the current full-window presented pixels of `window`
+// in O(1) with zero pixel copies. Main thread.
+void note_backing(WindowId window, std::shared_ptr<Backing> backing);
 
 // Records `pixels` (covering the whole content area of `window`) in the part
 // `content_rect` (content points, bottom-left origin; nullopt: all of it) as
