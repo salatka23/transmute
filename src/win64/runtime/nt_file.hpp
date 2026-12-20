@@ -14,11 +14,16 @@ class Call;
 struct OpenFile {
     std::shared_ptr<File> file;
     std::u16string path;
-    std::optional<std::vector<FileInfo>> entries;
-    std::size_t next{};
-    std::u16string pattern;
-    CompletionPorts::Binding completion;
-    std::uint32_t access{}, mode{};
+    // Duplicates share enumeration state and the IOCP association. Flags
+    // and granted access belong to each handle table entry separately.
+    struct State {
+        std::optional<std::vector<FileInfo>> entries;
+        std::size_t next{};
+        std::u16string pattern;
+        CompletionPorts::Binding completion;
+    };
+    std::shared_ptr<State> state = std::make_shared<State>();
+    std::uint32_t access{}, mode{}, handle_flags{};
 };
 
 bool nt_file_service(std::string_view name);

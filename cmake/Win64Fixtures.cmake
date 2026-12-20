@@ -190,6 +190,9 @@ win64_fixture(descriptor LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_descriptor descriptor)
 win64_fixture(type_names LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_type_names type_names)
+win64_import_library(dup_kernel)
+win64_fixture(duplicate_disk LIBS "${kernel_lib}" "${guest_dir}/dup_kernel.lib" HEADERS "${api_header}")
+win64_integration(m2_duplicate_disk duplicate_disk)
 win64_import_library(msvcp_sync)
 win64_fixture(stl_sync LIBS "${kernel_lib}" "${guest_dir}/msvcp_sync.lib" HEADERS "${api_header}")
 win64_integration(m3_stl_sync stl_sync)
@@ -307,6 +310,15 @@ add_test(NAME win64_m4_processes COMMAND "${Python3_EXECUTABLE}"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/launcher.exe" "${guest_dir}/child.exe"
     "${guest_dir}/detached.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_processes PROPERTIES TIMEOUT 50)
+
+set(WIN64_RIPGREP "${PROJECT_SOURCE_DIR}/artifacts/win64/ripgrep/rg.exe" CACHE FILEPATH
+    "Optional Windows x64 ripgrep 16.0.0 from scripts/win64/fetch-ripgrep.sh")
+foreach(mode interp jit)
+    add_test(NAME win64_m4_ripgrep_${mode} COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/win64/corpus/ripgrep.py" "$<TARGET_FILE:transmute-win64>"
+        --exe "${WIN64_RIPGREP}" --engine "${mode}")
+    set_tests_properties(win64_m4_ripgrep_${mode} PROPERTIES TIMEOUT 250 SKIP_RETURN_CODE 77)
+endforeach()
 
 set(WIN64_SQLITE "${PROJECT_SOURCE_DIR}/artifacts/win64/sqlite/sqlite3.exe" CACHE FILEPATH
     "Optional SQLite 3.55.0 Windows AMD64 shell from scripts/win64/fetch-sqlite.sh")

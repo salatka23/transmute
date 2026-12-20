@@ -65,6 +65,7 @@ EXPECTED = {
     "delay": b"guest delay load and missing optional DLL OK\n",
     "exit_table": b"DLL-owned exit table OK\n",
     "stl_sync": b"C++ locks, conditions and thread lifecycle OK\n",
+    "duplicate_disk": b"Duplicated disk handles and sections OK\n",
     "type_names": b"scoped CRT type name cache cleanup OK\n",
     "descriptor": b"guest security descriptor fields OK\n",
     "thread_times": b"thread CPU times and guest priorities OK\n",

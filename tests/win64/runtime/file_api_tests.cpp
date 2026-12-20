@@ -136,11 +136,24 @@ void handle_metadata(const fs::path& prefix) {
     p.string(path,u"C:\\");
     const auto dir=p("CreateFileW",{path,1,7,0,3,0x02000000,0});
     check(dir!=invalid,"open root for metadata");
+    check(p("DuplicateHandle",{invalid,dir,invalid,data,0,0,2}),"duplicate directory");
+    const auto alias=m.read<Va>(data);
+    check(p("DuplicateHandle",{invalid,dir,invalid,data,0,0,0}),"duplicate directory with no access");
+    const auto limited=m.read<Va>(data);
+    check(!p(get,{limited,20,result,128}) && p.last==5,"directory listing exceeded granted rights");
+    check(p("CloseHandle",{limited}),"close limited directory");
     check(!p(get,{dir,20,0x13ffe,128}) && p.last==998,"directory metadata output fault");
     check(p(get,{dir,19,result,128}) && m.read<Va>(result+72)==id &&
           m.read<unsigned>(result+60)==14 && m.read<char16_t>(result+88)==u'N',
           "failed directory query advanced cursor or exposed metadata");
+    check(!p(get,{alias,19,result,128}) && p.last==18,"duplicate reset directory cursor");
+    check(p(get,{alias,20,result,128}) && m.read<Va>(result+72)==id,"restart via duplicate");
     check(!p(get,{dir,19,result,128}) && p.last==18,"unexpected extra directory entries");
+    check(p("SetHandleInformation",{alias,2,2}) &&
+          !p("DuplicateHandle",{invalid,alias,0,0,0,0,1}) && p.last==6,
+          "close-source on protected directory");
+    check(p("SetHandleInformation",{alias,2,0}) && p("DuplicateHandle",{invalid,alias,0,0,0,0,1}) &&
+          !p("CloseHandle",{alias}) && p.last==6,"close-only duplication");
     check(p("CloseHandle",{dir}),"directory metadata close");
     check(!p("GetVolumePathNameW",{path,result,2}) && p.last==206,"short volume root");
     p.string(path,u"\\\\server\\share");

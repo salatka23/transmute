@@ -36,6 +36,7 @@ constexpr std::string_view paired[]{
 constexpr std::string_view plain[]{
     "CreateIoCompletionPort", "SetFileCompletionNotificationModes", "GetOverlappedResult",
     "LockFile", "LockFileEx", "UnlockFile", "UnlockFileEx",
+    "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
     "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
     "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
     "GetFileInformationByHandleEx", "SetFileInformationByHandle",
@@ -248,22 +249,26 @@ Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports) {
     const auto buffer = r.arg(1), overlap = r.arg(4);
     if (!overlap && !r.arg(3)) throw FileError(87, "missing I/O byte count");
     r.output(3, Dword{0});
+    if (!(object.access & (write ? 6u : 1u))) throw FileError(5,"invalid file access");
     check_range(memory, buffer, bytes, write ? Read : Write);
     Va offset{};
     bool notify{};
     if (overlap) {
-        if (object.completion.port) notify = !(memory.read<Va>(overlap + 24) & 1);
+        if (object.state->completion.port) notify = !(memory.read<Va>(overlap + 24) & 1);
         check_range(memory, overlap, 16, Write);
         offset = memory.read<Va>(overlap + 16);
         if (offset > INT64_MAX || bytes > INT64_MAX - offset) throw FileError(87, "invalid file offset");
     }
-    const auto done = transfer_data(file,memory,write,buffer,bytes,overlap!=0,offset);
+    const bool append = write && (object.access & 6) == 4;
+    if (append) offset = file.size();
+    const auto done = transfer_data(file,memory,write,buffer,bytes,overlap!=0 || append,offset);
+    if (append && !overlap && done) file.seek(offset + done,0);
     if (overlap) {
         memory.write(overlap, Va{0});
         memory.write(overlap + 8, Va{done});
     }
     r.output(3, done);
-    if (notify) ports.complete(object.completion, overlap, done);
+    if (notify) ports.complete(object.state->completion, overlap, done);
     return 1;
 }
 
@@ -276,8 +281,25 @@ struct Search {
 struct SectionHandle {
     FileSection::Ptr section;
     unsigned rights;
+    Dword handle_flags{};
 };
 using Handle = std::variant<OpenFile, Search, SectionHandle>;
+
+Dword file_access(Dword access) {
+    auto granted = access & 0x0fffffffu;
+    if (access & 0x80000000u) granted |= 0x120089u; // FILE_GENERIC_READ
+    if (access & 0x40000000u) granted |= 0x120116u; // FILE_GENERIC_WRITE
+    if (access & 0x20000000u) granted |= 0x1200a0u; // FILE_GENERIC_EXECUTE
+    if (access & 0x10000000u) granted |= 0x1f01ffu; // FILE_ALL_ACCESS
+    return granted;
+}
+
+Dword inherit_flag(Request r, unsigned index) {
+    const auto attr = r.arg(index);
+    if (!attr) return 0;
+    if (r.call.memory.read<Dword>(attr) < 24) throw FileError(87,"short security attributes");
+    return r.call.memory.read<Dword>(attr + 16) != 0;
+}
 
 unsigned section_rights(unsigned protection) {
     switch (protection) {
@@ -335,8 +357,9 @@ struct FileApi::Impl {
             std::lock_guard lock(mutex);
             if (stopping) throw FileError(995, "lock operation cancelled");
             auto& handle = get<OpenFile>(r.arg(0));
+            if (!(handle.access & 3)) throw FileError(5,"missing file lock access");
             file = handle.file;
-            completion = handle.completion;
+            completion = handle.state->completion;
         }
         // A synchronous wait must not hold the file table mutex. Other guest
         // threads must still be able to unlock or close either handle.
@@ -381,6 +404,7 @@ struct FileApi::Impl {
             if (r.call.memory.read<Dword>(attributes) < 24) throw FileError(87,"security attributes");
             if (r.call.memory.read<Va>(attributes+8)) throw FileError(50,"custom mapping ACL");
         }
+        const Dword flags = create ? inherit_flag(r,1) : Dword(r.dword(1) != 0);
         auto requested = create ? (Va{r.dword(3)} << 32) | r.dword(4) : 0;
         const auto protection = create ? r.dword(2) & ~0x08000000u : 0; // SEC_COMMIT
         if (create) (void)section_rights(protection);
@@ -394,16 +418,19 @@ struct FileApi::Impl {
         }
         bool existing = bool(object);
         if (!object) {
-            if (create && r.arg(0) != UINT64_MAX)
-                object = FileSection::disk(files,get<OpenFile>(r.arg(0)).file,requested,protection);
-            else object = FileSection::pagefile(files,key,requested,protection,create,existing);
+            if (create && r.arg(0) != UINT64_MAX) {
+                auto& file = get<OpenFile>(r.arg(0));
+                if (!(file.access & 1) || ((section_rights(protection) & Write) && !(file.access & 2)))
+                    throw FileError(5,"mapping exceeds handle access");
+                object = FileSection::disk(files,file.file,requested,protection);
+            } else object = FileSection::pagefile(files,key,requested,protection,create,existing);
             if (!key.empty()) named[key] = object;
         }
         const auto available = section_rights(object->protection());
         const auto access = create ? available : view_rights(r.dword(0));
         if (access & ~available) throw FileError(5,"mapping access denied");
         if (create) r.call.error(existing ? 183 : 0);
-        return add(SectionHandle{std::move(object),access});
+        return add(SectionHandle{std::move(object),access,flags});
     }
 
     Va section(std::string_view op, Request r) {
@@ -547,22 +574,92 @@ struct FileApi::Impl {
         return 1;
     }
 
+    Handle& handle(Va token) {
+        auto it = handles.find(token);
+        if (it == handles.end() || std::holds_alternative<Search>(it->second))
+            throw FileError(6,"bad file or section handle");
+        return it->second;
+    }
+
+    static Dword& flags(Handle& entry) {
+        if (auto* object = std::get_if<OpenFile>(&entry)) return object->handle_flags;
+        return std::get<SectionHandle>(entry).handle_flags;
+    }
+
+    void close(Va token) {
+        auto& entry = handle(token);
+        if (flags(entry) & 2) throw FileError(6,"protected handle");
+        if (auto* object = std::get_if<OpenFile>(&entry)) {
+            if (object->state.use_count() == 1) object->file->cancel_locks();
+        }
+        handles.erase(token);
+    }
+
+    Va duplicate(Request r) {
+        if (r.arg(0) != UINT64_MAX) throw FileError(6,"foreign source process");
+        const auto token = r.arg(1);
+        auto& source = handle(token);
+        const auto options = r.dword(6);
+        const bool remove = options & 1;
+        if (remove && (flags(source) & 2)) throw FileError(6,"protected handle");
+        try {
+            if (options & ~3u) throw FileError(87,"invalid duplication options");
+            if (r.arg(2) || !remove) {
+                if (r.arg(2) != UINT64_MAX) throw FileError(6,"foreign target process");
+                if (!r.arg(3)) throw FileError(87,"missing output handle");
+                auto copy = source;
+                flags(copy) = r.dword(5) != 0;
+                if (!(options & 2)) {
+                    const auto desired = r.dword(4);
+                    if (auto* file = std::get_if<OpenFile>(&copy)) {
+                        const auto granted = file_access(desired);
+                        if (granted & ~file->access) throw FileError(5,"file access denied");
+                        file->access = granted;
+                    } else {
+                        auto& section = std::get<SectionHandle>(copy);
+                        const auto rights = desired ? view_rights(desired) : 0u;
+                        if (rights & ~section.rights) throw FileError(5,"section access denied");
+                        section.rights = rights;
+                    }
+                }
+                const auto result = add(std::move(copy));
+                try { r.output(3,result); }
+                catch (...) { handles.erase(result); throw; }
+            }
+        } catch (...) {
+            // DUPLICATE_CLOSE_SOURCE consumes the original even on failure.
+            if (remove) close(token);
+            throw;
+        }
+        if (remove) close(token);
+        return 1;
+    }
+
     Va on_handle(std::string_view op, Request r) {
         auto& m = r.call.memory;
+        if (op == "DuplicateHandle") return duplicate(r);
+        if (op == "GetHandleInformation") {
+            m.write(r.arg(1),flags(handle(r.arg(0))));
+            return 1;
+        }
+        if (op == "SetHandleInformation") {
+            auto& current = flags(handle(r.arg(0)));
+            const auto mask = r.dword(1);
+            if (mask & ~3u) throw FileError(87,"invalid file handle flags");
+            current = (current & ~mask) | (r.dword(2) & mask);
+            return 1;
+        }
         if (op == "CloseHandle") {
-            auto it = handles.find(r.arg(0));
-            if (it == handles.end() || std::holds_alternative<Search>(it->second)) throw FileError(6, "bad handle");
-            if (auto* object = std::get_if<OpenFile>(&it->second)) object->file->cancel_locks();
-            handles.erase(it);
+            close(r.arg(0));
             return 1;
         }
         auto& object = get<OpenFile>(r.arg(0));
         auto& file = *object.file;
         if (op == "SetFileCompletionNotificationModes") {
             const auto flags = static_cast<std::uint8_t>(r.arg(1));
-            if (flags & ~3u || ((flags & 1) && !object.completion.overlapped))
+            if (flags & ~3u || ((flags & 1) && !object.state->completion.overlapped))
                 throw FileError(87, "invalid file notification mode");
-            object.completion.modes |= flags;
+            object.state->completion.modes |= flags;
             return 1;
         }
         if (op == "GetOverlappedResult") {
@@ -595,13 +692,18 @@ struct FileApi::Impl {
             return Dword(size);
         }
         if (op == "GetFileSizeEx") m.write(r.arg(1), file.size());
-        else if (op == "SetEndOfFile") file.truncate();
+        else if (op == "SetEndOfFile") {
+            if (!(object.access & 2)) throw FileError(5,"missing file write access");
+            file.truncate();
+        }
         else if (op == "FlushFileBuffers") file.flush();
         else if (op == "GetFileInformationByHandle") write_info(m, r.arg(1), file.info(), Layout::handle);
         else if (op == "GetFileInformationByHandleEx") get_file_information(files,object,r.call);
         else if (op == "SetFileInformationByHandle") {
             const auto kind=r.dword(1), size=r.dword(3);
             const auto input=r.arg(2);
+            if ((kind==3 || kind==22 || kind==4 || kind==21) && !(object.access & 0x10000))
+                throw FileError(5,"missing DELETE access");
             if (kind==3 || kind==22) { // FILE_RENAME_INFO and FileRenameInfoEx
                 if (size<20) throw FileError(122,"short rename header");
                 check_range(m,input,20,Read);
@@ -638,6 +740,7 @@ struct FileApi::Impl {
                 return Dword(pos);
             }
         } else if (op == "SetFileTime") {
+            if (!(object.access & 0x100)) throw FileError(5,"missing attribute write access");
             auto time = [&](unsigned i) { return r.arg(i) ? m.read<Va>(r.arg(i)) : Va{}; };
             file.set_times(time(1), time(2), time(3));
         } else if (op == "GetFileTime") {
@@ -650,15 +753,13 @@ struct FileApi::Impl {
         return 1;
     }
 
-    Va add_file(FilePtr object, std::u16string path, unsigned access, unsigned flags) {
-        OpenFile file{std::move(object), std::move(path), {}, 0, {}, {}};
-        file.completion.overlapped = flags & 0x40000000u;
-        file.access = access & 0x0fffffffu;
-        if (access & 0x80000000u) file.access |= 0x120089u; // FILE_GENERIC_READ
-        if (access & 0x40000000u) file.access |= 0x120116u; // FILE_GENERIC_WRITE
-        if (access & 0x20000000u) file.access |= 0x1200a0u; // FILE_GENERIC_EXECUTE
-        if (access & 0x10000000u) file.access |= 0x1f01ffu; // FILE_ALL_ACCESS
-        file.mode = file.completion.overlapped ? 0u : 0x20u;
+    Va add_file(FilePtr object, std::u16string path, unsigned access, unsigned flags, Dword handle_flags=0) {
+        OpenFile file{std::move(object), std::move(path)};
+        file.state->completion.overlapped = flags & 0x40000000u;
+        file.handle_flags = handle_flags;
+        file.access = file_access(access);
+        if (flags & 0x04000000u) file.access |= 0x10000; // delete on close
+        file.mode = file.state->completion.overlapped ? 0u : 0x20u;
         if (flags & 0x80000000u) file.mode |= 2; // FILE_WRITE_THROUGH
         if (flags & 0x08000000u) file.mode |= 4; // FILE_SEQUENTIAL_ONLY
         if (flags & 0x20000000u) file.mode |= 8; // FILE_NO_INTERMEDIATE_BUFFERING
@@ -667,7 +768,7 @@ struct FileApi::Impl {
 
     Va invoke(std::string_view op, Request r) {
         if (op == "CreateIoCompletionPort") {
-            auto* file = r.arg(0) == UINT64_MAX ? nullptr : &get<OpenFile>(r.arg(0)).completion;
+            auto* file = r.arg(0) == UINT64_MAX ? nullptr : &get<OpenFile>(r.arg(0)).state->completion;
             return ports.create(r.call,file);
         }
         if (nt_file_service(op)) {
@@ -691,10 +792,11 @@ struct FileApi::Impl {
             op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
             op == "LocalFileTimeToFileTime" || op == "CompareFileTime") return convert_time(op, r);
         if (op == "CreateFile") {
+            const auto flags = inherit_flag(r,3);
             auto path = files.absolute(r.path(0));
             auto object = files.open(path, r.dword(1), r.dword(2), r.dword(4), r.dword(5));
             if (r.dword(4) == 2 || r.dword(4) == 4) r.call.error(object->existed() ? 183 : 0);
-            return add_file(std::move(object),std::move(path),r.dword(1),r.dword(5));
+            return add_file(std::move(object),std::move(path),r.dword(1),r.dword(5),flags);
         }
         if (op == "CreateDirectory") files.make_directory(r.path(0));
         else if (op == "RemoveDirectory" || op == "DeleteFile") files.remove(r.path(0), op == "RemoveDirectory");
@@ -736,7 +838,7 @@ bool FileApi::native_transfer(FileTransfer& io) {
     std::lock_guard lock(impl_->mutex);
     auto& object=impl_->get<OpenFile>(io.handle);
     auto& file=*object.file;
-    io.completion=object.completion;
+    io.completion=object.state->completion;
     const bool asynchronous=io.completion.overlapped;
     if ((io.apc && io.completion.port) || (io.extended && !asynchronous))
         throw FileError(87,"invalid completion mode");
@@ -758,7 +860,7 @@ bool FileApi::native_transfer(FileTransfer& io) {
 std::shared_ptr<File> FileApi::stream_file(Va token, unsigned& access) {
     std::lock_guard lock(impl_->mutex);
     const auto& object = impl_->get<OpenFile>(token);
-    if (object.completion.overlapped || (object.file->info().attributes & 0x10))
+    if (object.state->completion.overlapped || (object.file->info().attributes & 0x10))
         throw FileError(87,"unsupported asynchronous file or directory descriptor");
     access = object.access;
     return object.file;
@@ -768,13 +870,15 @@ Va FileApi::duplicate_file(Va token, const File& expected) {
     std::lock_guard lock(impl_->mutex);
     const auto& object = impl_->get<OpenFile>(token);
     if (object.file.get() != &expected) throw FileError(6,"stale CRT file token");
-    return impl_->add(object);
+    auto copy = object;
+    copy.handle_flags = 0;
+    return impl_->add(std::move(copy));
 }
 
 void FileApi::close_file(Va token, const File& expected) {
     std::lock_guard lock(impl_->mutex);
     if (impl_->get<OpenFile>(token).file.get() != &expected) throw FileError(6,"stale CRT file token");
-    impl_->handles.erase(token);
+    impl_->close(token);
 }
 
 CompletionPorts& FileApi::completion_ports() { return impl_->ports; }
@@ -795,8 +899,9 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         if (CompletionPorts::service(op) || (op == "CloseHandle" && CompletionPorts::owns(call.arg(0))))
             return impl_->ports.dispatch(op,call);
         if (op == "CloseHandle" || op == "ReadFile" || op == "WriteFile" ||
+            op == "GetHandleInformation" || op == "SetHandleInformation" || op == "DuplicateHandle" ||
             op == "GetFileType" || op == "FlushFileBuffers") {
-            const auto handle = call.arg(0);
+            const auto handle = call.arg(op == "DuplicateHandle" ? 1 : 0);
             if (handle < first_handle || handle >= handle_limit) return std::nullopt;
         }
         if (op == "LockFile" || op == "UnlockFile" || op == "LockFileEx" || op == "UnlockFileEx")

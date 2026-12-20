@@ -182,12 +182,14 @@ void update(OpenFile& object, Call& c, Dword kind, Dword size) {
         if (size < 8) throw Status{bad_length};
         const auto offset = c.memory.read<std::int64_t>(input);
         if (offset < 0) throw Status{bad_parameter};
+        if (kind != 14 && !(object.access & 2)) throw FileError(5,"missing file write access");
         if (kind == 14) object.file->seek(offset, 0);
         else if (kind == 19) object.file->set_allocation(offset);
         else object.file->set_size(offset);
     } else if (kind == 4) {
         if (size < 40) throw Status{bad_length};
         const auto basic = c.memory.read<std::array<Va,5>>(input);
+        if (!(object.access & 0x100)) throw FileError(5,"missing attribute write access");
         object.file->set_basic(basic[0],basic[1],basic[2],basic[3],Dword(basic[4]));
     } else throw Status{bad_class};
 }
@@ -205,6 +207,7 @@ std::u16string filter(Call& c) {
 Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dword kind,
              bool single, bool restart, bool win32) {
     if (!(object.file->info().attributes & 0x10)) throw Status{not_directory};
+    if (!(object.access & 1)) throw FileError(5,"missing list directory access");
     unsigned header;
     switch (kind) {
     case 1: header = 64; break; // FileDirectoryInformation
@@ -217,22 +220,22 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
     default: throw Status{bad_class};
     }
     if (size < header) throw Status{bad_length};
-    if (!object.entries || restart) {
-        if (win32) object.pattern = u"*";
-        else if (!object.entries) object.pattern = filter(c);
-        try { object.entries = files.find(*object.file, object.pattern); }
+    if (!object.state->entries || restart) {
+        if (win32) object.state->pattern = u"*";
+        else if (!object.state->entries) object.state->pattern = filter(c);
+        try { object.state->entries = files.find(*object.file, object.state->pattern); }
         catch (const FileError& e) {
             if (!win32 || e.code!=2) throw;
-            object.entries.emplace();
+            object.state->entries.emplace();
         }
-        object.next = 0;
+        object.state->next = 0;
     }
-    auto next = object.next;
-    if (next == object.entries->size()) throw Status{no_more};
+    auto next = object.state->next;
+    if (next == object.state->entries->size()) throw Status{no_more};
     Bytes result;
     std::size_t last = 0;
-    for (; next < object.entries->size(); ++next) {
-        const auto& info = (*object.entries)[next];
+    for (; next < object.state->entries->size(); ++next) {
+        const auto& info = (*object.state->entries)[next];
         const auto offset = (result.size()+7) & ~std::size_t{7};
         const auto length = info.name.size()*2;
         const auto end = offset + header + length;
@@ -254,7 +257,7 @@ Va directory(Files& files, OpenFile& object, Call& c, Va output, Dword size, Dwo
     }
     if (result.empty()) throw Status{overflow};
     c.memory.write(output,result.data(),result.size());
-    object.next = next;
+    object.state->next = next;
     return result.size();
 }
 

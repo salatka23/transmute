@@ -1,0 +1,11 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    DuplicateHandle
+    GetHandleInformation
+    GetFileAttributesW
+    SetEndOfFile
+    CreateFileMappingW
+    MapViewOfFile
+    UnmapViewOfFile
+    CreateIoCompletionPort
+    GetQueuedCompletionStatus
