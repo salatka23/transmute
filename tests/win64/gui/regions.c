@@ -18,6 +18,7 @@ IMPORT int DestroyWindow(handle);
 IMPORT u64 DefWindowProcW(handle,u32,u64,u64);
 IMPORT handle GetDC(handle);
 IMPORT handle GetDCEx(handle,handle,u32);
+IMPORT int LockWindowUpdate(handle);
 IMPORT int ReleaseDC(handle,handle);
 IMPORT int SaveDC(handle);
 IMPORT int RestoreDC(handle,int);
@@ -136,6 +137,17 @@ int entry(void) {
     for (int y=0;y<8;++y)
         for (int x=0;x<10;++x)
             if (GetPixel(dc,x,y)!=(truth(x,y,XOR) ? RED : WHITE)) return 11;
+    // Locking alone causes no damage. A drawing attempt through a locked
+    // DC is suppressed and becomes a precise invalidation on unlock.
+    if (!ReleaseDC(h,dc) || !LockWindowUpdate(h) || LockWindowUpdate(h) ||
+        !LockWindowUpdate(0) || GetUpdateRect(h,&r,0) || !LockWindowUpdate(h)) return 14;
+    dc=GetDC(h);
+    if (!dc || GetClipBox(dc,&r)!=EMPTY || SelectClipRgn(dc,0)!=EMPTY ||
+        !FillRect(dc,&gap,brush) || GetUpdateRect(h,&r,0)) return 15;
+    handle bypass=GetDCEx(h,0,0x402);
+    if (!bypass || GetPixel(bypass,3,2)!=WHITE || !ReleaseDC(h,bypass) || !LockWindowUpdate(0) ||
+        !GetUpdateRect(h,&r,0) || r.l!=3 || r.t!=2 || r.r!=6 || r.b!=6 ||
+        GetPixel(dc,3,2)!=WHITE || !ValidateRect(h,0)) return 16;
     if (!ReleaseDC(h,dc) || !DestroyWindow(h) || !DeleteObject(output) ||
         !DeleteObject(right) || !DeleteObject(brush)) return 12;
     return PRINT("GUI clipping and redraw OK\n") ? 0 : 13;

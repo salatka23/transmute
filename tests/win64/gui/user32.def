@@ -178,3 +178,6 @@ EXPORTS
     ValidateRect
     InvalidateRgn
     ValidateRgn
+    SendMessageTimeoutW
+    ChangeWindowMessageFilterEx
+    LockWindowUpdate

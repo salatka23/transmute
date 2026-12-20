@@ -27,6 +27,8 @@ IMPORT handle CreateWindowExW(u32,const u16*,const u16*,u32,int,int,int,int,hand
 IMPORT int DestroyWindow(handle);
 IMPORT u64 DefWindowProcW(handle,u32,u64,u64);
 IMPORT u64 SendMessageW(handle,u32,u64,u64);
+IMPORT u64 SendMessageTimeoutW(handle,u32,u64,u64,u32,u32,u64*);
+IMPORT int ChangeWindowMessageFilterEx(handle,u32,u32,u32*);
 IMPORT int PostMessageW(handle,u32,u64,u64);
 IMPORT int GetMessageW(message*,handle,u32,u32);
 IMPORT u64 DispatchMessageW(const message*);
@@ -104,6 +106,22 @@ int entry(void) {
     if (UnhookWindowsHookEx(newest) || GetLastError()!=1404) return 6;
     visits=0;
     if (SendMessageW(target,LAST,1,2)!=(mask ^ 3) || visits!=134 || errors) return 7;
+    // Same-queue calls are direct even when the timeout is zero. Its
+    // success indicator and full-width LRESULT use separate channels.
+    u64 result=0;
+    visits=0;
+    if (!SendMessageTimeoutW(target,LAST,11,12,2,0,&result) || result!=(mask ^ 7) ||
+        visits!=134 || errors || SendMessageTimeoutW((handle)999,LAST,0,0,0,1,&result) ||
+        GetLastError()!=1400) return 12;
+    u32 filter[2]={8,99};
+    if (!ChangeWindowMessageFilterEx(target,LAST,1,filter) || filter[1]!=0 ||
+        !ChangeWindowMessageFilterEx(target,LAST,1,filter) || filter[1]!=1 ||
+        !ChangeWindowMessageFilterEx(target,LAST,2,filter) || filter[1]!=0 ||
+        !ChangeWindowMessageFilterEx(target,LAST,2,filter) || filter[1]!=2 ||
+        !ChangeWindowMessageFilterEx(target,LAST,0,filter) || filter[1]!=0 ||
+        ChangeWindowMessageFilterEx(target,LAST,4,0)) return 13;
+    filter[0]=4;
+    if (ChangeWindowMessageFilterEx(target,LAST,1,filter) || GetLastError()!=87) return 14;
     // A queued message is dispatched, not synchronously sent.
     visits=0;
     message event;

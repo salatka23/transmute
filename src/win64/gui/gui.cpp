@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -177,6 +178,8 @@ struct Window {
     std::u16string title, name;
     std::map<std::pair<Word, std::u16string>, Va> properties;
     std::vector<Subclass> subclasses;
+    std::set<Word> allowed_messages;
+    Rect deferred_paint{};
     std::vector<std::uint8_t> extra;
     Rect area{}, screen{};
     std::unique_ptr<offscreen::Surface> surface;
@@ -228,14 +231,14 @@ struct DcState {
 struct Dc : DcState {
     Hwnd window;
     Va initial_bitmap{};
-    bool painting{};
+    bool painting{}, suppressed{}, bypass{};
     std::vector<DcState> saved;
 
     Dc(Hwnd win, Region area, bool paint)
         : DcState{std::move(area)}, window(std::move(win)), painting(paint) { system = clip; }
 
     unsigned select(std::optional<Region> selection) {
-        auto result = selection ? regions::combine(system, *selection, 1) : system;
+        auto result = suppressed ? Region{} : selection ? regions::combine(system, *selection, 1) : system;
         application = std::move(selection);
         clip = std::move(result);
         return regions::kind(clip);
@@ -258,7 +261,7 @@ struct Gui::Impl {
     std::map<Word, Class> classes;
     std::map<Va, Hwnd> windows;
     std::vector<Va> order;
-    Va active_window{};
+    Va active_window{}, update_lock{};
     std::map<Va, std::vector<WindowPos>> deferred;
     std::map<std::u16string, Word> registered;
     Word common_controls{};
@@ -392,6 +395,7 @@ struct Gui::Impl {
             if (at < 0 || std::size_t(at) >= dc.saved.size()) return 0;
             static_cast<DcState&>(dc) = std::move(dc.saved[at]);
             dc.saved.resize(at);
+            dc.select(dc.application);
             return 1;
         }
         if (name == "SelectObject") {
@@ -630,6 +634,7 @@ struct Gui::Impl {
             win->surface->reparent(replacement ? replacement->surface.get() : nullptr,
                                    win->screen.left, win->screen.top);
         win->parent = c.arg(1);
+        if (update_lock) for (auto& [id, dc] : dcs) refresh_lock(dc);
         return old;
     }
 
@@ -785,6 +790,8 @@ struct Gui::Impl {
         }
         if (p.flags & 1) { p.width = win->area.right; p.height = win->area.bottom; }
         if (p.flags & 2) { p.x = win->screen.left; p.y = win->screen.top; }
+        if (update_lock == win->hwnd && (p.x != win->screen.left || p.y != win->screen.top))
+            return fail(c, 87);
         if (!valid_size(p.x, p.y, p.width, p.height)) return fail(c, 87);
         if (!(p.flags & 4) && p.after != win->hwnd) {
             if (p.after > 1 && p.after != Va(-1) && p.after != Va(-2) && !window(p.after))
@@ -1467,6 +1474,7 @@ struct Gui::Impl {
     void remove(Call& c, const Hwnd& win, bool nonclient_only = false) {
         if (win->destroying) return;
         win->destroying = true;
+        if (update_lock == win->hwnd) lock_updates(c, 0);
         if (focus == win->hwnd) set_focus(c, 0);
         if (capture == win->hwnd) set_capture(c, 0);
         if (!nonclient_only) send(c, win, destroy);
@@ -1704,7 +1712,7 @@ struct Gui::Impl {
             // pending until BeginPaint or ValidateRect consumes the region.
             for (const auto& [id, win] : windows) {
                 Message event{id, paint, 0, 0, 0, now_ms()};
-                if (shown(win) && (!win->dirty.empty() || win->internal_paint || win->frame_dirty) && match(event)) {
+                if (shown(win) && !locked(win) && (!win->dirty.empty() || win->internal_paint || win->frame_dirty) && match(event)) {
                     if (!peek || (c.arg(4) & 1)) win->internal_paint = false;
                     c.memory.write(c.arg(0), event);
                     message_time = event.time;
@@ -1856,6 +1864,63 @@ struct Gui::Impl {
                                           name == "IntersectClipRect" ? 1 : 4));
     }
 
+    bool locked(Hwnd win) {
+        if (!update_lock) return false;
+        while (win) {
+            if (win->hwnd == update_lock) return true;
+            win = window(container(win));
+        }
+        return false;
+    }
+
+    void refresh_lock(Dc& dc) {
+        bool suppress = !dc.bypass && locked(dc.window);
+        if (suppress == dc.suppressed) return;
+        dc.suppressed = suppress;
+        dc.select(dc.application);
+    }
+
+    Va lock_updates(Call& c, Va id) {
+        if (id) {
+            if (update_lock) return 0;
+            if (!window(id)) return fail(c, 1400);
+        } else if (!update_lock) return 0;
+        update_lock = id;
+        for (auto& [key, dc] : dcs) refresh_lock(dc);
+        if (!id) {
+            for (const auto& [key, win] : windows) {
+                if (win->deferred_paint.empty()) continue;
+                win->invalidate(std::exchange(win->deferred_paint, Rect{}), true);
+            }
+        }
+        return 1;
+    }
+
+    // A locked window still grants a DC, but its visible region is empty.
+    // Save the bounds of attempted output for repaint after unlock. Merely
+    // acquiring a DC or reading a pixel creates no invalidation.
+    void attempted(const Dc& dc, Rect rect) {
+        if (!dc.suppressed) return;
+        auto& pending = dc.window->deferred_paint;
+        auto area = intersection(dc.window->area, rect);
+        if (area.empty()) return;
+        pending = pending.empty() ? area : bounds({pending, area});
+    }
+
+    Va change_filter(Call& c, const Hwnd& win) {
+        const auto id = Word(c.arg(1)), action = Word(c.arg(2));
+        if (action > 2 || id > 0xffff || (c.arg(3) && c.memory.read<Word>(c.arg(3)) != 8))
+            return fail(c, 87);
+        // Guest-only, per-window state. Same-process messages are never
+        // blocked by UIPI, and no host filter or privileges are changed.
+        Word status{};
+        if (action == 1) {
+            if (!win->allowed_messages.insert(id).second) status = 1;
+        } else if (!win->allowed_messages.erase(id) && action == 2) status = 2;
+        if (c.arg(3)) c.memory.write(c.arg(3) + 4, status);
+        return 1;
+    }
+
     Va extended_dc(Call& c, const Hwnd& win) {
         auto flags = Word(c.arg(2));
         if ((flags & 0xc0) == 0xc0) return fail(c, 87);
@@ -1872,13 +1937,15 @@ struct Gui::Impl {
             area = regions::combine(area, at->second, flags & 0x80 ? 1 : 4);
         }
         const auto id = handle();
-        dcs.emplace(id, Dc{win, std::move(area), false});
+        auto& dc = dcs.emplace(id, Dc{win, std::move(area), false}).first->second;
+        dc.bypass = flags & 0x400; // DCX_LOCKWINDOWUPDATE
+        refresh_lock(dc);
         if (flags & 0xc0) shapes.erase(c.arg(1)); // GetDCEx takes ownership.
         return id;
     }
 
     void erase_now(Call& c, const Hwnd& win) {
-        if (win->dirty.empty() || !std::exchange(win->erase, false)) return;
+        if (locked(win) || win->dirty.empty() || !std::exchange(win->erase, false)) return;
         auto id = handle();
         dcs.emplace(id, Dc{win, win->dirty, false});
         if (!send(c, win, erase_background, id)) win->erase = true;
@@ -1886,6 +1953,7 @@ struct Gui::Impl {
     }
 
     void update(Call& c, const Hwnd& win, bool immediate) {
+        if (locked(win)) return;
         if (std::exchange(win->frame_dirty, false)) send(c, win, 0x85, 1); // WM_NCPAINT
         if (win->destroying) return;
         if (immediate) {
@@ -1953,7 +2021,8 @@ struct Gui::Impl {
 
     Va acquire(Call& c, const Hwnd& win, bool painting) {
         const auto id = handle();
-        dcs.emplace(id, Dc{win, painting ? win->dirty : Region{win->area}, painting});
+        auto& dc = dcs.emplace(id, Dc{win, painting ? win->dirty : regions::rectangle(win->area), painting}).first->second;
+        refresh_lock(dc);
         if (painting) {
             Paint ps{id, 0, bounds(win->dirty)};
             win->dirty.clear();
@@ -1984,6 +2053,7 @@ struct Gui::Impl {
             value = desktop::color(unsigned(brush - desktop::brush_base));
         else if (auto color = brushes.find(brush); color != brushes.end()) value = color->second;
         else return false;
+        attempted(it->second, area);
         for (auto r : it->second.clip) {
             auto part = intersection(r, area);
             surface(it->second).fill(part, value);
@@ -2004,6 +2074,8 @@ struct Gui::Impl {
         if (name == "FillRect") return fill(it->first, c.memory.read<Rect>(c.arg(1)), c.arg(2));
         if (name == "GetPixel" || name == "SetPixel") {
             int x = int(c.arg(1)), y = int(c.arg(2));
+            if (name == "SetPixel" && dc.suppressed && dc.window->area.contains(x, y))
+                attempted(dc, {x, y, x + 1, y + 1});
             if (!dc.contains(x, y)) return invalid_color;
             const Rect pixel{x, y, x + 1, y + 1};
             if (name == "SetPixel") {
@@ -2019,6 +2091,8 @@ struct Gui::Impl {
             return mode == 1 || mode == 2 ? std::exchange(dc.mode, mode) : 0;
         }
         if (name.starts_with("GetTextExtent")) return measure(name, c, dc);
+        if (dc.suppressed && !(name.starts_with("DrawText") && (c.arg(4) & 0x400)))
+            attempted(dc, dc.window->area);
         gdi::Text text{target(it->first), bitmaps, gdi::style(fonts.at(dc.font)),
                        dc.mode == 2, dc.align, dc.current.x, dc.current.y};
         if (name.starts_with("DrawText")) return text.formatted(c, name == "DrawTextExW");
@@ -2101,6 +2175,15 @@ struct Gui::Impl {
             if (win) result.surface = win->surface.get();
             return result;
         };
+        if (update_lock && (name.ends_with("Blt") || name.ends_with("AlphaBlend") || name == "StretchDIBits")) {
+            auto dc = dcs.find(c.arg(0));
+            if (dc != dcs.end() && dc->second.suppressed) {
+                int x = int(c.arg(1)), y = int(c.arg(2));
+                int end_x = int(Word(x) + Word(c.arg(3))), end_y = int(Word(y) + Word(c.arg(4)));
+                attempted(dc->second, {std::min(x, end_x), std::min(y, end_y),
+                                       std::max(x, end_x), std::max(y, end_y)});
+            }
+        }
         if (auto result = bitmaps.dispatch(name, c, lookup)) return *result;
         if (name.starts_with("CreateRectRgn") || name == "CombineRgn" || name == "OffsetRgn" ||
             name == "GetRgnBox" || name == "PtInRegion" || name == "RectInRegion" ||
@@ -2265,6 +2348,7 @@ struct Gui::Impl {
         if (name == "GetFocus") return focus;
         auto win = window(c.arg(0));
         if (name == "IsWindow") return bool(win);
+        if (name == "LockWindowUpdate") return lock_updates(c, c.arg(0));
         if (theme::supports(name) && name != "SetLayeredWindowAttributes") {
             if (!win) return theme::invalid_handle;
             if (name == "SetWindowTheme") {
@@ -2408,6 +2492,17 @@ struct Gui::Impl {
         if (name == "DefWindowProcW") return default_proc(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
         if (name == "DestroyWindow") { remove(c, win); return 1; }
         if (name == "SendMessageW") return send(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
+        if (name == "ChangeWindowMessageFilterEx") return change_filter(c, win);
+        if (name == "SendMessageTimeoutW") {
+            // The sole guest GUI thread owns every HWND. Same-queue
+            // messages invoke the procedure directly regardless of timeout.
+            auto flags = Word(c.arg(4));
+            if (flags & ~0x2bu) return fail(c, 87);
+            auto result = send(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
+            if ((flags & 0x20) && win->destroying) return fail(c, 1400);
+            if (c.arg(6)) c.memory.write(c.arg(6), result);
+            return 1;
+        }
         if (name == "GetClassNameW") return copy_text(c, c.arg(1), int(c.arg(2)), win->name);
         if (name == "GetParent") return win->parent;
         if (name == "GetDlgCtrlID") return Word(win->menu);
@@ -2506,6 +2601,7 @@ bool Gui::supports(std::string_view name) {
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
+        "SendMessageTimeoutW", "ChangeWindowMessageFilterEx", "LockWindowUpdate",
         "GetDCEx", "RedrawWindow", "InvalidateRgn", "ValidateRgn", "GetUpdateRect", "GetUpdateRgn",
         "CreateRectRgn", "CreateRectRgnIndirect", "CombineRgn", "GetRgnBox", "OffsetRgn",
         "PtInRegion", "RectInRegion", "GetClipRgn", "SelectClipRgn", "ExtSelectClipRgn",
