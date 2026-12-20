@@ -440,10 +440,12 @@ void IntegerCode::cpuid() {
     // feature addresses are exposed to the guest.
     load(9,cpu,reg(Rax));
     mov(9,9,false);
+    load(15,cpu,reg(Rcx));
+    rr(0x2a000000 | (32u << 10),15,9,15); // ORR x15,x9,x15,LSL #32 (ECX:EAX)
     for (U r = 10; r <= 13; ++r) mov(r,zr);
     for (const auto& leaf : feature_leaves) {
-        imm(14,leaf.selector);
-        rr(0x6b000000,zr,9,14); // CMP x9,x14
+        imm(14,leaf.selector | (Va{leaf.subleaf} << 32));
+        rr(0x6b000000,zr,leaf.selector == 0xd ? 15 : 9,14); // Only leaf D has subleaves.
         for (U i = 0; i < leaf.values.size(); ++i) {
             if (!leaf.values[i]) continue;
             imm(14,leaf.values[i]);

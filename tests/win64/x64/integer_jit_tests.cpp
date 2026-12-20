@@ -245,7 +245,8 @@ void control(Pair& p) {
 }
 
 void control_faults(Pair& p) {
-    for (const Bytes& bytes : {Bytes{0xcc},Bytes{0x0f,0x0b},Bytes{0x0f,0x01,0xd0},Bytes{0xf0,0x01,0xc0},
+    for (const Bytes& bytes : {Bytes{0xcc},Bytes{0x0f,0x0b},Bytes{0x0f,0x01,0xd0},Bytes{0x0f,0x01,0xd1},
+                               Bytes{0xf0,0x0f,0x01,0xd0},Bytes{0xf0,0x01,0xc0},
                                Bytes{0x0f,0x38,0xf0,0xc1},Bytes{0xc4,0xe2,0xec,0xf2,0xc1},
                                Bytes{0xc4,0xe3,0xf3,0xf0,0xc2,0x41},Bytes{0x9c},Bytes{0x9d},Bytes{0xc9},Bytes{0x8f,0x04,0x24}}) {
         Bytes block{0x83,0xc3,1};
@@ -257,6 +258,7 @@ void control_faults(Pair& p) {
             Cpu cpu;
             cpu.rip = code;
             cpu.gpr[Rax] = 0x11223344;
+            cpu.gpr[Rcx] = 1; // XGETBV(1) is unavailable without XGETBV1.
             cpu.gpr[Rbx] = 0x7fffffff;
             cpu.gpr[Rsp] = sp;
             cpu.gpr[Rbp] = end;
@@ -266,7 +268,10 @@ void control_faults(Pair& p) {
                 if (engine == &p.interp) engine->step(cpu,1);
                 engine->step(cpu,3);
             } catch (const CpuFault& e) {
-                caught = e.address == code + 3 && e.code == (bytes.front() == 0xcc ? 0x80000003 : 0xc000001d);
+                auto expected = bytes.front() == 0xcc ? 0x80000003u : 0xc000001du;
+                if (bytes[0] == 0x0f && bytes[1] == 0x01)
+                    expected = bytes[2] == 0xd0 ? 0xc0000005u : 0xc0000096u;
+                caught = e.address == code + 3 && e.code == expected;
             } catch (const MemoryFault& e) {
                 caught = e.address == (bytes.front() == 0x9c ? data-8 : end);
             }

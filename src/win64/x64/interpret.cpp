@@ -381,9 +381,10 @@ Word string_step(Cpu& cpu, Memory& memory, const Decoded& d) {
 
 void cpuid(Cpu& cpu) {
     const auto leaf = static_cast<std::uint32_t>(cpu.gpr[Rax]);
+    const auto subleaf = leaf == 0xd ? static_cast<std::uint32_t>(cpu.gpr[Rcx]) : 0u;
     cpu.gpr[Rax] = cpu.gpr[Rbx] = cpu.gpr[Rcx] = cpu.gpr[Rdx] = 0;
     for (const auto& entry : feature_leaves) {
-        if (entry.selector != leaf) continue;
+        if (entry.selector != leaf || entry.subleaf != subleaf) continue;
         cpu.gpr[Rax] = entry.values[0];
         cpu.gpr[Rbx] = entry.values[1];
         cpu.gpr[Rcx] = entry.values[2];

@@ -464,7 +464,13 @@ class Emitter : public IntegerCode {
         constexpr U base = offsetof(Cpu,x87), status = base + offsetof(X87State,status);
         using enum x87::Action;
         const auto action = static_cast<x87::Action>(d.variant);
+        std::size_t valid_xcr{};
         switch (action) {
+        case ReadXcr:
+            load(9,cpu,reg(Rcx));
+            valid_xcr = mark();
+            emit(0x34000009); // CBZ w9,valid (invalid selectors dispatch #GP)
+            break;
         case Init:
             static_assert(offsetof(X87State,control) == 0 && offsetof(X87State,status) == 2 &&
                           offsetof(X87State,tags) == 4 && offsetof(X87State,opcode) == 6);
@@ -504,6 +510,12 @@ class Emitter : public IntegerCode {
         load(16,16,8 * d.variant);
         call(16);
         check();
+        if (action == ReadXcr) {
+            fix19(valid_xcr,mark());
+            imm(9,x87::xcr0);
+            store(9,cpu,reg(Rax));
+            store(zr,cpu,reg(Rdx));
+        }
     }
 
     void mmx_wait() {

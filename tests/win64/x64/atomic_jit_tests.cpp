@@ -107,20 +107,35 @@ void cpuid(Pair& p) {
     cpu.gpr[Rax] = 0xff00000000000000;
     cpu.rflags = 0x8d7;
     p.compare(cpu);
-    check(cpu.gpr[Rax] == 1 && cpu.gpr[Rbx] == 0x756e6547 && cpu.gpr[Rdx] == 0x49656e69 &&
+    check(cpu.gpr[Rax] == 0xd && cpu.gpr[Rbx] == 0x756e6547 && cpu.gpr[Rdx] == 0x49656e69 &&
           cpu.gpr[Rcx] == 0x6c65746e && cpu.rflags == 0x8d7, "CPUID synthetic vendor leaf");
     cpu.gpr[Rax] = 1;
     p.compare(cpu);
-    check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x00982201 &&
+    check(cpu.gpr[Rax] == 0x600 && !cpu.gpr[Rbx] && cpu.gpr[Rcx] == 0x1c982201 &&
           cpu.gpr[Rdx] == 0x07808110 && cpu.rflags == 0x8d7,
-          "CPUID leaf 1 must expose the checked SSE4.2 baseline without AVX or OSXSAVE");
+          "CPUID leaf 1 must expose AVX, XSAVE and OSXSAVE without AVX2 or FMA");
     cpu.gpr[Rax] = 7;
     p.compare(cpu);
     check(!(cpu.gpr[Rax] | cpu.gpr[Rbx] | cpu.gpr[Rcx] | cpu.gpr[Rdx]),
           "unknown feature leaf must be empty");
+    for (unsigned subleaf : {0,1,2,3,7,63}) {
+        cpu.gpr[Rax] = 0xd;
+        cpu.gpr[Rcx] = 0xaa00'0000'0000'0000 | subleaf;
+        p.compare(cpu);
+        check(cpu.gpr[Rax] == (subleaf == 0 ? 7 : subleaf == 2 ? 256 : 0) &&
+              cpu.gpr[Rbx] == (subleaf == 0 ? 832 : subleaf == 2 ? 576 : 0) &&
+              cpu.gpr[Rcx] == (subleaf == 0 ? 832 : 0) && !cpu.gpr[Rdx] && cpu.rflags == 0x8d7,
+              "CPUID maximal XSTATE size, YMM offset or subleaf selection");
+    }
     cpu.gpr[Rax] = 0x80000001;
     p.compare(cpu);
     check(cpu.gpr[Rdx] == (1 << 29) && cpu.gpr[Rcx] == 0x21, "long mode, LAHF and ABM");
+    p.install({0x0f,0x01,0xd0}); // XGETBV
+    cpu.gpr[Rcx] = 0xffff'ffff'0000'0000;
+    cpu.gpr[Rax] = cpu.gpr[Rdx] = UINT64_MAX;
+    p.compare(cpu);
+    check(cpu.gpr[Rax] == 7 && !cpu.gpr[Rdx] && cpu.gpr[Rcx] == 0xffff'ffff'0000'0000 &&
+          cpu.rflags == 0x8d7,"XGETBV uses ECX and zero-extends EDX:EAX, preserving RFLAGS");
 }
 
 void crc32c(Pair& p) {

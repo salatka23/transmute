@@ -291,6 +291,7 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
         case 36: return (ecx >> 9) & 1;  // SSSE3
         case 37: return (ecx >> 19) & 1; // SSE4.1
         case 38: return (ecx >> 20) & 1; // SSE4.2
+        case 39: return ((ecx >> 26) & 7) == 7; // XSAVE + OSXSAVE + AVX
         default: return 0;
         }
     }

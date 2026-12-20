@@ -431,7 +431,13 @@ void execute(Cpu& cpu, Memory& memory, Va at, unsigned controls) {
     else if constexpr (op == Action::Restore) restore(cpu,memory,at,controls);
     else if constexpr (op == Action::SaveExtended) save_extended(cpu,memory,at,controls);
     else if constexpr (op == Action::RestoreExtended) restore_extended(cpu,memory,at,controls);
-    else if constexpr (op == Action::StoreEnvironment || op == Action::SaveLegacy)
+    else if constexpr (op == Action::ReadXcr) {
+        if (static_cast<U32>(cpu.gpr[Rcx])) throw CpuFault(0xc0000005,cpu.rip,"invalid XGETBV selector");
+        cpu.gpr[Rax] = xcr0;
+        cpu.gpr[Rdx] = 0;
+    } else if constexpr (op == Action::WriteXcr) {
+        throw CpuFault(0xc0000096,cpu.rip,"privileged XSETBV instruction");
+    } else if constexpr (op == Action::StoreEnvironment || op == Action::SaveLegacy)
         legacy(f,memory,at,controls >> 15,op == Action::SaveLegacy,true);
     else {
         wait(cpu);

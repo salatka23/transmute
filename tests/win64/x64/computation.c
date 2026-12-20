@@ -57,6 +57,26 @@ static unsigned sse42(void) {
     return index != 6 || (crc ^ 0xffffffffu) != 0xe3069283u;
 }
 
+static unsigned avx_state(void) {
+    unsigned eax, ebx, ecx, edx;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+    if (eax != 7 || edx) return 1;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(13u), "c"(2u));
+    if (eax != 256 || ebx != 576 || ecx || edx) return 1;
+
+    // The full YMM7 payload must survive a standard XSAVE64 image,
+    // a register clear, and XRSTOR64. The header records both halves.
+    static unsigned char area[832] __attribute__((aligned(64)));
+    static const f32x8 lanes = {2,4,6,8,10,12,14,16};
+    f32x8 restored;
+    __asm__ volatile("vmovups %2, %%ymm7; xsave64 %1; vxorps %%ymm7, %%ymm7, %%ymm7;"
+                     "xrstor64 %1; vmovups %%ymm7, %0"
+                     : "=m"(restored), "+m"(area) : "m"(lanes), "a"(6u), "d"(0u) : "ymm7");
+    if (area[512] != 6) return 1;
+    for (int i = 0; i < 8; ++i) if (restored[i] != lanes[i]) return 1;
+    return 0;
+}
+
 unsigned entry(void) {
     // V8 and other AMD64 programs require the XMM baseline before
     // dispatching to any specialized math implementation.
@@ -68,6 +88,7 @@ unsigned entry(void) {
     if (supplemental()) return 11;
     if (sse41()) return 12;
     if (sse42()) return 13;
+    if ((ecx & 0x1c000000u) != 0x1c000000u || avx_state()) return 14;
 
     // Run a four-element signed dot product in the physical MMX file.
     // EMMS must free all eight x87 slots for the following stack operation.
