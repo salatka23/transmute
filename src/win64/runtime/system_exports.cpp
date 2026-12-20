@@ -3,6 +3,7 @@
 #include "win64/runtime/desktop_services.hpp"
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
+#include "win64/runtime/crt_numbers.hpp"
 
 #include <algorithm>
 
@@ -82,7 +83,8 @@ bool Runtime::system_export(Name library, Name name) {
         return contains(threads,name) || StlSync::supports(name);
     }
     if (library == "msvcp140_2.dll") return name=="__std_smf_hypot3" || name=="__std_smf_hypot3f";
-    if (crt && (transmute::win64::crt::math_export(name) || transmute::win64::crt::string_export(name))) return true;
+    if (crt && (transmute::win64::crt::math_export(name) || transmute::win64::crt::string_export(name) ||
+                transmute::win64::crt::number_export(name))) return true;
     const bool nt = library == "ntdll.dll";
     constexpr Name strings[]{
         "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"

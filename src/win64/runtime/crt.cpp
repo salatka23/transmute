@@ -2,6 +2,7 @@
 
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
+#include "win64/runtime/crt_numbers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -106,6 +107,8 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
     if (name == "wcslen" || name == "lstrlenW") return c.wide(c.arg(0),1<<23).size();
     if (!name.empty() && (name.front()=='_' || name.front()=='m' || name.front()=='s' || name.front()=='w'))
         if (auto value=crt::strings(name,c,vm_)) return value;
+    if (!name.empty() && (name.front()=='_' || name.front()=='a' || name.front()=='s' || name.front()=='w'))
+        if (auto value=crt::numbers(name,c,streams_,t.cpu.gs_base)) return value;
     if (name == "_Thrd_id") return memory_.read<unsigned>(t.cpu.gs_base+0x48);
     if (name == "_Thrd_hardware_concurrency") return 8; // Same virtual CPUs as GetSystemInfo.
     if (name == "_Thrd_yield") { std::this_thread::yield(); return 0; }
