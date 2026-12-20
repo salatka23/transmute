@@ -167,6 +167,16 @@ add_test(NAME win64_m4_registry COMMAND "${Python3_EXECUTABLE}"
     "${guest_dir}/registry.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_registry PROPERTIES TIMEOUT 60)
 
+set(WIN64_NOTEPAD_DIR "${PROJECT_SOURCE_DIR}/artifacts/win64/notepad" CACHE PATH
+    "Optional portable x64 Notepad++ from scripts/win64/fetch-notepad.sh")
+foreach(engine interp jit)
+    add_test(NAME "win64_m5_notepad_${engine}"
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/win64/probe-notepad.py"
+            "$<TARGET_FILE:transmute-win64>" --engine "${engine}" --exercise
+            --portable "${WIN64_NOTEPAD_DIR}")
+    set_tests_properties("win64_m5_notepad_${engine}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+endforeach()
+
 set(gui_tests "${PROJECT_SOURCE_DIR}/tests/win64/gui")
 foreach(library user32 gdi32 comctl32 dwmapi uxtheme)
     win64_import_library(${library} "${gui_tests}")
