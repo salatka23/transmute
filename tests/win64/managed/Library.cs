@@ -9,6 +9,8 @@ namespace Owned
         public int Value;
         static Accumulator() { Calls = 2; }
         public Accumulator(int value) { Value = value; }
+        // The two MemberRef forms differ only inside a generic signature.
+        public int Visit(Func<string,string> transform, int delta) { return -1024; }
         public int Visit(Func<int,int> transform, int delta)
         {
             ++Calls;

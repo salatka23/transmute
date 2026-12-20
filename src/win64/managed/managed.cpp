@@ -17,10 +17,11 @@ using namespace detail;
 
 // CIL stack values are explicitly tagged. Object references index the
 // invocation's managed heap. No CIL integer can become a native pointer.
-enum class Kind { Int, Long, Native, Float, Ref, Handle, Function, Argument, Local, Element, Field, Static, Box };
+enum class Kind { Int, Long, Native, Float, Ref, Handle, Function, Record, Argument, Local, Element, Field, Static, Box };
 struct Value {
     Va bits{};
     Kind kind{};
+    Word shape{};
     bool operator==(const Value&) const = default;
     static Value i4(Word value) { return {value,Kind::Int}; }
     static Value ref(Va id = 0) { return {id,Kind::Ref}; }
@@ -76,7 +77,7 @@ std::string_view exception_base(std::string_view name) {
     return std::ranges::find(system,name) == std::end(system) ? "" : "System.SystemException";
 }
 
-Value initial(Type type) {
+Value initial_scalar(Type type) {
     switch (type.kind) {
     case String: case Object: case Class: case Vector: return Value::ref();
     case I8: case U8: return {0,Kind::Long};
@@ -415,6 +416,56 @@ class Machine {
         class_ids_.emplace(key,id);
         return id;
     }
+    // An unboxed record is a value, never a guest object reference. A zero
+    // record needs only its closed type. Materialize fields on first use,
+    // so even large arrays have the specified all-zero default state.
+    Value initial(Type type) {
+        if (type.kind != ValueType) return initial_scalar(type);
+        type = assemblies_.definition(type);
+        if (!type.image || !type.image->record(type.token)) fail("unsupported managed value type");
+        return {0,Kind::Record,class_id(*type.image,type.token,{})};
+    }
+    Value storage(Value& record) {
+        if (record.kind != Kind::Record || !record.shape || record.shape > classes_.size())
+            fail("expected a managed value type");
+        if (!record.bits) record.bits = allocate(Item::Instance,record.shape).bits;
+        return Value::ref(record.bits);
+    }
+    Value copy(Value value, unsigned depth = 0) {
+        if (value.kind != Kind::Record || !value.bits) return value;
+        if (depth >= 64) fail("managed value nesting limit");
+        const auto& source = object(Value::ref(value.bits),Item::Instance).fields;
+        value.bits = 0;
+        auto& target = object(storage(value)).fields;
+        charge(64*source.size());
+        for (const auto& [id,field] : source) target.emplace(id,copy(field,depth+1));
+        return value;
+    }
+    void assign(Value& slot, Value value, unsigned depth = 0) {
+        // Keep the storage identity of already-materialized slots. If a
+        // caller holds ref parent.Child.X while overwriting parent.Child,
+        // the address must continue to refer to the replacement's X.
+        if (slot.kind == Kind::Record && (value.kind != Kind::Record || value.shape != slot.shape))
+            fail("incompatible value type store");
+        if (slot.kind != Kind::Record || !slot.bits) {
+            slot = value;
+            return;
+        }
+        if (value.bits == slot.bits) return;
+        if (depth >= 64) fail("managed value nesting limit");
+        auto& fields = object(storage(slot)).fields;
+        const auto* source = value.bits ? &object(storage(value)).fields : nullptr;
+        for (auto& [id,field] : fields) {
+            const auto v = source && source->contains(id) ? source->at(id) : Value{0,field.kind,field.shape};
+            assign(field,v,depth+1);
+        }
+        if (source) for (const auto& [id,field] : *source) {
+            if (fields.contains(id)) continue;
+            charge(64);
+            fields.emplace(id,field);
+        }
+    }
+
     // ECMA-335 I.8.9.5 and II.10.5.3. Single-threaded managed execution:
     // recursive access during initialization observes the current fields.
     // Each closed type has its own static data and initialization state.
@@ -451,6 +502,10 @@ class Machine {
         const auto id = class_id(*image,owner,bound.owner);
         if (shared) initialize(id,true,depth);
         else {
+            if (ref.address()) {
+                auto& slot = dereference(ref);
+                ref = slot.kind == Kind::Record ? storage(slot) : slot;
+            } else if (ref.kind == Kind::Record) ref = storage(ref);
             const auto actual = object(ref,Item::Instance).type;
             if (actual != id && (!bound.owner.empty() ||
                 !assemblies_.assignable(classes_.at(actual-1).type(),{Class,0,owner,image})))
@@ -469,7 +524,10 @@ class Machine {
     Type resolve_type(const Metadata& image, Token token, const Context& context) {
         if ((token >> 24) == 27) return assemblies_.definition(context.bind(image.type_spec(token)));
         auto t = assemblies_.definition({Class,0,token,&image});
-        if ((t.token >> 24) != 1) return t;
+        if ((t.token >> 24) != 1) {
+            if (t.image->record(t.token)) t.kind = ValueType;
+            return t;
+        }
         const auto kind = primitive(t.image->type_name(t.token));
         return kind == Class ? t : Type{kind};
     }
@@ -513,6 +571,8 @@ class Machine {
                 return false;
             }
             if (item.tag == Item::Sequence) return expected.image->type_name(expected.token) == "System.Array";
+            if (item.tag == Item::Box && item.content.kind == ValueType)
+                return assemblies_.assignable({Class,0,item.content.token,item.content.image},expected);
             if (item.tag == Item::Delegate) {
                 if (assemblies_.same(classes_.at(item.type-1).type(),expected)) return true;
                 const auto type = expected.image->type_name(expected.token);
@@ -1122,9 +1182,9 @@ class Machine {
                 if (!(result_.instructions & 1023)) progress();
                 unsigned op = in.byte();
                 if (op == 0xfe) op = 0xfe00 | in.byte();
-                if (op >= 2 && op <= 5) { push(slot(args,op-2)); continue; }
-                if (op >= 6 && op <= 9) { push(slot(locals,op-6)); continue; }
-                if (op >= 10 && op <= 13) { slot(locals,op-10) = pop(); continue; }
+                if (op >= 2 && op <= 5) { push(copy(slot(args,op-2))); continue; }
+                if (op >= 6 && op <= 9) { push(copy(slot(locals,op-6))); continue; }
+                if (op >= 10 && op <= 13) { assign(slot(locals,op-10),pop()); continue; }
                 if (op >= 0x15 && op <= 0x1e) { push(Value::i4(op-0x16)); continue; }
                 if (op >= 0x2b && op <= 0x44) {
                     const bool short_form = op < 0x38;
@@ -1181,7 +1241,7 @@ class Machine {
                 }
                 switch (op) {
                 case 0x00: break;
-                case 0x0e: case 0xfe09: push(slot(args,in.number(op == 0x0e ? 1 : 2))); break;
+                case 0x0e: case 0xfe09: push(copy(slot(args,in.number(op == 0x0e ? 1 : 2)))); break;
                 case 0x0f: case 0x12: case 0xfe0a: case 0xfe0d: {
                     const bool local = op == 0x12 || op == 0xfe0d;
                     const auto index = in.number(op < 0x100 ? 1 : 2);
@@ -1189,9 +1249,9 @@ class Machine {
                     push(Value::address(local ? Kind::Local : Kind::Argument,frame_id,index));
                     break;
                 }
-                case 0x10: case 0xfe0b: slot(args,in.number(op == 0x10 ? 1 : 2)) = pop(); break;
-                case 0x11: case 0xfe0c: push(slot(locals,in.number(op == 0x11 ? 1 : 2))); break;
-                case 0x13: case 0xfe0e: slot(locals,in.number(op == 0x13 ? 1 : 2)) = pop(); break;
+                case 0x10: case 0xfe0b: assign(slot(args,in.number(op == 0x10 ? 1 : 2)),pop()); break;
+                case 0x11: case 0xfe0c: push(copy(slot(locals,in.number(op == 0x11 ? 1 : 2)))); break;
+                case 0x13: case 0xfe0e: assign(slot(locals,in.number(op == 0x13 ? 1 : 2)),pop()); break;
                 case 0x14: push(Value::ref()); break;
                 case 0x1f: push(Value::i4(static_cast<std::int8_t>(in.byte()))); break;
                 case 0x20: push(Value::i4(in.number(4))); break;
@@ -1201,7 +1261,7 @@ class Machine {
                     break;
                 }
                 case 0x22: push(Value::fp(std::bit_cast<float>(in.number(4)))); break;
-                case 0x25: { const auto v = pop(); push(v); push(v); break; }
+                case 0x25: { const auto v = pop(); push(v); push(copy(v)); break; }
                 case 0x26: pop(); break;
                 case 0x28: case 0x6f: case 0x73: case 0xfe06: case 0xfe07: {
                     Context next;
@@ -1233,7 +1293,15 @@ class Machine {
                         }
                         if ((target.owner >> 24) == 2) {
                             if (target.image->cell(2,target.owner & 0xffffff,0) & 0x80) fail("cannot instantiate abstract class");
-                            self = allocate(Item::Instance,class_id(*target.image,target.owner,next.owner));
+                            const auto id = class_id(*target.image,target.owner,next.owner);
+                            if (target.image->record(target.owner)) {
+                                // newobj on a value type invokes .ctor on
+                                // temporary addressable storage and pushes
+                                // its value, not an object reference.
+                                const auto tmp = allocate(Item::Box);
+                                object(tmp).elements.push_back({0,Kind::Record,id});
+                                self = Value::address(Kind::Box,tmp.bits,0);
+                            } else self = allocate(Item::Instance,id);
                         } else if (!exception_base(target.type).empty()) self = exception(target.type,{});
                         else fail("unsupported external constructor " + target.type);
                         actual.insert(actual.begin(),self);
@@ -1247,15 +1315,22 @@ class Machine {
                         } else object(actual.front());
                     }
                     const Method* resolved = &target;
-                    if (op == 0x6f && actual.front().kind == Kind::Ref) {
-                        const auto tag = object(actual.front()).tag;
+                    if (op == 0x6f && constrained == ValueType) {
+                        auto& record = dereference(actual.front());
+                        resolved = &virtual_method(target,storage(record),next);
+                    } else if (op == 0x6f && actual.front().kind == Kind::Ref) {
+                        auto& receiver = object(actual.front());
+                        const auto tag = receiver.tag;
                         if (tag == Item::Instance) resolved = &virtual_method(target,actual.front(),next);
-                        else if ((target.token >> 24) == 6 && (tag != Item::Delegate || target.name != "Invoke"))
+                        else if (tag == Item::Box && receiver.content.kind == ValueType) {
+                            resolved = &virtual_method(target,storage(receiver.elements.at(0)),next);
+                            actual.front() = Value::address(Kind::Box,actual.front().bits,0);
+                        } else if ((target.token >> 24) == 6 && (tag != Item::Delegate || target.name != "Invoke"))
                             fail("virtual receiver type mismatch");
                     }
                     const auto value = call(*resolved,std::move(actual),depth+1,constrained,next);
                     constrained = 0;
-                    if (create) push(self);
+                    if (create) push(self.address() ? dereference(self) : self);
                     else if (target.signature.result.kind != Void) push(value);
                     break;
                 }
@@ -1308,12 +1383,12 @@ class Machine {
                 }
                 case 0x70: case 0x71: case 0x81: case 0xfe15: {
                     const auto type = resolve_type(*m.image,in.number(4),context);
-                    if (op == 0xfe15) dereference(pop()) = initial(type);
-                    else if (op == 0x71) push(dereference(pop()));
+                    if (op == 0xfe15) assign(dereference(pop()),initial(type));
+                    else if (op == 0x71) push(copy(dereference(pop())));
                     else {
-                        const auto value = op == 0x70 ? dereference(pop()) : pop();
+                        const auto value = op == 0x70 ? copy(dereference(pop())) : pop();
                         if (value.address()) fail("storing a managed address");
-                        dereference(pop()) = value;
+                        assign(dereference(pop()),value);
                     }
                     break;
                 }
@@ -1359,8 +1434,8 @@ class Machine {
                     const auto value = store ? pop() : Value{};
                     const auto ref = field_address(*m.image,token,shared,shared ? Value{} : pop(),depth,context);
                     if (value.address()) fail("storing a managed address");
-                    if (store) dereference(ref) = value;
-                    else push(op == 0x7c || op == 0x7f ? ref : dereference(ref));
+                    if (store) assign(dereference(ref),value);
+                    else push(op == 0x7c || op == 0x7f ? ref : copy(dereference(ref)));
                     break;
                 }
                 case 0x8c: {
@@ -1368,6 +1443,8 @@ class Machine {
                     const auto v = pop();
                     if (v.kind == Kind::Ref) { push(v); break; }
                     if (v.address() || v.kind == Kind::Function) fail("cannot box a managed address");
+                    if (type.kind == ValueType && (v.kind != Kind::Record || v.shape != initial(type).shape))
+                        fail("invalid boxed value type");
                     const auto ref = allocate(Item::Box);
                     heap_.back().content = type;
                     heap_.back().elements.push_back(v);
@@ -1387,11 +1464,11 @@ class Machine {
                     auto& target = element(array,index);
                     if (!assemblies_.same(object(array).content,type)) fault("System.ArrayTypeMismatchException","array type mismatch");
                     if (op == 0x8f) push(Value::address(Kind::Element,array.bits,static_cast<Word>(index.bits)));
-                    else if (op == 0xa3) push(target);
+                    else if (op == 0xa3) push(copy(target));
                     else {
                         if (value.address()) fail("storing a managed address");
                         if (reference_type(type)) store_reference(array,index,value);
-                        else target = value;
+                        else assign(target,value);
                     }
                     break;
                 }
@@ -1403,9 +1480,10 @@ class Machine {
                         push(ref);
                         break;
                     }
-                    auto& boxed = object(ref,Item::Box);
-                    if (!assemblies_.same(boxed.content,type)) fault("System.InvalidCastException","invalid unbox type");
-                    push(op == 0x79 ? Value::address(Kind::Box,ref.bits,0) : boxed.elements.at(0));
+                    auto& boxed = object(ref);
+                    if (boxed.tag != Item::Box || !assemblies_.same(boxed.content,type))
+                        fault("System.InvalidCastException","invalid unbox type");
+                    push(op == 0x79 ? Value::address(Kind::Box,ref.bits,0) : copy(boxed.elements.at(0)));
                     break;
                 }
                 case 0xd0: {

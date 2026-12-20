@@ -86,6 +86,35 @@ int main(int argc, char** argv) try {
     check(entry == 0x06000001 && metadata.count(6) == 9 && metadata.count(10) == 5 &&
           metadata.method(entry).name == "Main" && metadata.method(entry).locals.size() == 4 &&
           metadata.method(0x06000003).name == "Factorial","CLI table, fat/tiny header or heap");
+    // A managed DLL has no CLI entry point. Identical metadata bytes
+    // are invalid as an executable in that state, and vice versa.
+    bool rejected_exe = false;
+    try {
+        managed::detail::Metadata as_library(f.memory,f.base,f.image.size(),f.cli,true);
+    } catch (const managed::detail::Error& e) {
+        rejected_exe = std::string_view(e.what()).find("library has a CLI entry point") != std::string_view::npos;
+    }
+    check(rejected_exe,"executable used as a CLI module");
+    f.memory.write(header+20,Word{});
+    managed::detail::Metadata library(f.memory,f.base,f.image.size(),f.cli,true);
+    check(library.entry() == 0,"CLI library rejected");
+    f.rejects("entry point token");
+    f.memory.write(header+20,entry);
+
+    // Check assembly paths before consulting the host resolver. Our
+    // fixture's mscorlib reference has a nonempty public key token.
+    std::string md(f.memory.read<Word>(header+12),'\0');
+    f.memory.read(root,md.data(),md.size());
+    const auto name = md.find("mscorlib");
+    check(name != std::string::npos,"missing core assembly identity");
+    unsigned resolutions{};
+    f.host.assembly = [&](std::string_view) -> std::optional<managed::AssemblyImage> {
+        ++resolutions;
+        return {};
+    };
+    f.corrupt(root+name,std::array<char,8>{'.','.','/','o','t','h','e','r'},"invalid managed assembly name");
+    f.corrupt(root+name,std::array<char,8>{'N','o','t','A','C','o','r','e'},"signed managed assembly binding unsupported");
+    check(!resolutions,"invalid assembly name reached the host resolver");
     const auto body = f.base + metadata.cell(6,1,0);
     const auto il = body + 12;
     f.corrupt(header,Word{71},"CLR header");
@@ -208,7 +237,7 @@ int main(int argc, char** argv) try {
         allocations += result.allocations;
     }
     check(f.native_calls == 14,"native callback count");
-    std::printf("managed cases=14 rejected=52 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+    std::printf("managed cases=14 rejected=56 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
                 instructions,methods,f.native_calls,allocations,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;

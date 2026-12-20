@@ -383,6 +383,11 @@ Token Metadata::base(Token type) const {
     return raw ? coded(raw,TypeRef) : 0;
 }
 
+bool Metadata::record(Token type) const {
+    const auto parent = base(type);
+    return (parent >> 24) == 1 && type_name(parent) == "System.ValueType";
+}
+
 bool Metadata::assignable(Token actual, Token expected) const {
     for (unsigned depth = 0; actual && depth < 128; ++depth, actual = base(actual)) {
         if (actual == expected) return true;
