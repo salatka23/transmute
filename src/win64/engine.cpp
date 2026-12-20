@@ -12,6 +12,7 @@
 #include <thread>
 #include <utility>
 #include <unordered_map>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -23,12 +24,22 @@ class Engine::Translator {
         unsigned length{}, fast_offset{}, call_cost{};
         jit::LoopRead read{};
         bool budget_prefix{}, guest_allocation{}, shared{};
+        std::uint8_t slab{};
     };
 
     Memory& memory;
     Counters& counters;
     const std::atomic<Va>& revision{memory.code_revision()};
-    std::unique_ptr<JitArena> arena = std::make_unique<JitArena>();
+    // Each translator starts empty. Short-lived workers use a small
+    // slice of the process mapping, while hot threads keep more code.
+    // Keep the 16 MiB per-engine maximum without reserving it up front.
+    static constexpr unsigned slab_bytes=2*1024*1024, max_slabs=8;
+    struct Slab {
+        std::unique_ptr<JitArena> code;
+        std::vector<Va> sites;
+    };
+    std::vector<Slab> slabs;
+    unsigned current_slab{};
     std::unordered_map<Va, Block> cache;
     // References into the node-based cache survive rehash. Each exact PC
     // has just one possible slot and erasure always clears it first.
@@ -55,16 +66,35 @@ class Engine::Translator {
         return true;
     }
 
-    Block publish(Block block,std::span<const std::uint32_t> words) {
-        if (arena->used() + 16 + words.size_bytes() > arena->capacity()) {
-            // Generated code never recurses into this translator. There are
-            // no live entries on the host stack when a slab is retired.
-            links.fill({});
-            cache.clear();
-            arena.reset();
-            arena = std::make_unique<JitArena>();
+    void next_slab() {
+        if (slabs.size()<max_slabs) {
+            try {
+                slabs.push_back({std::make_unique<JitArena>(slab_bytes),{}});
+                current_slab=static_cast<unsigned>(slabs.size()-1);
+                return;
+            } catch (const JitArena::Exhausted&) {
+                if (slabs.empty()) throw;
+                // Another worker needs the mapping. Reuse our own code.
+            }
         }
-        block.entry = std::bit_cast<jit::Entry>(arena->publish(words));
+        // No generated entry is active when the dispatcher calls publish.
+        // A PC can have been retranslated since it entered this slab.
+        current_slab=(current_slab+1)%slabs.size();
+        auto& old=slabs[current_slab];
+        links.fill({});
+        for (auto pc : old.sites) {
+            auto it=cache.find(pc);
+            if (it!=cache.end() && it->second.slab==current_slab) cache.erase(it);
+        }
+        old.sites.clear();
+        old.code->reset();
+    }
+
+    Block publish(Block block,std::span<const std::uint32_t> words) {
+        if (slabs.empty() || slabs[current_slab].code->used()+16+words.size_bytes()>slab_bytes)
+            next_slab();
+        block.slab=static_cast<std::uint8_t>(current_slab);
+        block.entry = std::bit_cast<jit::Entry>(slabs[current_slab].code->publish(words));
         counters.code_bytes += words.size_bytes();
         return block;
     }
@@ -198,6 +228,9 @@ public:
             }
             // Single stepping should reuse its own prefixes without
             // replacing a longer cached block at the same guest PC.
+            // Record the site before inserting a live entry. An allocation
+            // failure must not leave an untracked pointer into the arena.
+            slabs[block.slab].sites.push_back(pc);
             const auto cached = block.budget_prefix ? cache.try_emplace(pc,block)
                                                     : cache.insert_or_assign(pc,block);
             link = {pc,&cached.first->second};

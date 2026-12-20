@@ -47,7 +47,7 @@ public:
                 return base_ + start * granule;
             }
         }
-        throw std::runtime_error("process JIT mapping exhausted");
+        throw JitArena::Exhausted{};
     }
 
     void release(std::byte* address, std::size_t bytes) {
@@ -68,6 +68,11 @@ CodeMapping& mapping() {
 
 JitArena::JitArena(std::size_t capacity) : base_(mapping().allocate(capacity)), capacity_(capacity) {}
 JitArena::~JitArena() { mapping().release(base_, capacity_); }
+
+void JitArena::reset() {
+    std::lock_guard lock(mutex_);
+    used_.store(0,std::memory_order_relaxed);
+}
 
 const void* JitArena::publish(std::span<const std::uint32_t> words) {
     std::lock_guard lock(mutex_);
