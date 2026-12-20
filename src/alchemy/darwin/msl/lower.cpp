@@ -180,6 +180,7 @@ private:
             if (t->bits == 1) return t_bool();
             if (t->bits <= 32) return t_u32();
             if (t->bits == 64) return t_u64();
+            if (t->bits == 128) return t_vec(t_u64(), 2);
             fail("integer type " + ir::to_string(t) + " is unsupported");
         case ir::Type::Kind::half: case ir::Type::Kind::float_: return t_f32();
         case ir::Type::Kind::double_: fail("64-bit floating point (double) is unsupported");
@@ -187,6 +188,8 @@ private:
         case ir::Type::Kind::vector: {
             if (t->count > 4) fail("vector type " + ir::to_string(t) + " is wider than 4 components");
             if (t->element->is_pointer()) fail("vectors of pointers are unsupported");
+            if (t->element->is_int() && t->element->bits > 64)
+                fail("vector of " + std::to_string(t->element->bits) + "-bit integers is unsupported");
             return t_vec(reg(t->element), static_cast<std::uint32_t>(t->count));
         }
         case ir::Type::Kind::array:
@@ -267,6 +270,7 @@ private:
             if (bits == 1) return m_.constant_bool(c->int_value != 0);
             if (bits <= 32) return c_u32(static_cast<std::uint32_t>(c->int_value));
             if (bits == 64) return c_u64(c->int_value);
+            if (bits == 128) return m_.constant_composite(t_vec(t_u64(), 2), {c_u64(c->int_value), c_u64(c->int_value_hi)});
             fail("integer constant of " + std::to_string(bits) + " bits");
         }
         case Value::Kind::constant_fp: {
@@ -277,7 +281,7 @@ private:
         case Value::Kind::constant_null: {
             if (t->is_int() && t->bits == 1) return m_.constant_bool(false);
             if (t->is_int() && t->bits <= 32) return c_u32(0);
-            if (t->is_int()) return c_u64(0);
+            if (t->is_int() && t->bits == 64) return c_u64(0);
             if (t->is_float()) return m_.constant_f32(0);
             return m_.constant_null(reg(t));
         }
@@ -311,9 +315,15 @@ private:
     std::uint32_t id_of(Value* v) {
         if (v->is_constant() && !v->type->is_pointer()) return constant(v, v->type);
         if (v->type->is_pointer()) return materialise(ptr_of(v));
-        if (wide_.count(v))
+        if (wide_.count(v)) {
+            if (v->type->is_int() && v->type->bits == 128 && !cfg_.demoted.count(demotion_key(v))) {
+                const auto lo = load_wide_part(v, irm_.integer(64), 0);
+                const auto hi = load_wide_part(v, irm_.integer(64), 8);
+                return value_op(sop::CompositeConstruct, t_vec(t_u64(), 2), {lo, hi});
+            }
             fail(std::to_string(v->type->bits) + "-bit integer values are unsupported (only loads split by shifts "
                  "and truncations)");
+        }
         return lowered(v).id;
     }
     const Lowered& lowered(Value* v) {
@@ -2241,15 +2251,84 @@ private:
     void lower_binary(Value* v) {
         const auto* t = v->type;
         if (wide_integer(t)) {
-            // Only a whole-byte right shift of a deferred wide load (moves it).
+            // Fast path: whole-byte right shift of a deferred wide load moves the pointer.
             const auto shift = maybe_const(v->operands[1]);
-            if (v->op != Opcode::lshr || !shift || *shift % 8)
+            if (wide_.count(v->operands[0]) && v->op == Opcode::lshr && shift && *shift % 8 == 0) {
+                auto wide = wide_of(v->operands[0]);
+                wide.ptr.offset += static_cast<std::int64_t>(*shift / 8);
+                wide.align = offset_alignment(wide.align, static_cast<std::int64_t>(*shift / 8));
+                wide_[v] = wide;
+                return;
+            }
+            if (t->bits != 128)
                 fail(std::to_string(t->bits) + "-bit integer arithmetic is unsupported");
-            auto wide = wide_of(v->operands[0]);
-            wide.ptr.offset += static_cast<std::int64_t>(*shift / 8);
-            wide.align = offset_alignment(wide.align, static_cast<std::int64_t>(*shift / 8));
-            wide_[v] = wide;
-            return;
+            const auto t128 = t_vec(t_u64(), 2);
+            const auto a = id_of(v->operands[0]), b = id_of(v->operands[1]);
+            if (v->op == Opcode::and_) return bind(v, value_op(sop::BitwiseAnd, t128, {a, b}));
+            if (v->op == Opcode::or_) return bind(v, value_op(sop::BitwiseOr, t128, {a, b}));
+            if (v->op == Opcode::xor_) return bind(v, value_op(sop::BitwiseXor, t128, {a, b}));
+            const auto a_lo = value_op(sop::CompositeExtract, t_u64(), {a, 0});
+            const auto a_hi = value_op(sop::CompositeExtract, t_u64(), {a, 1});
+            const auto b_lo = value_op(sop::CompositeExtract, t_u64(), {b, 0});
+            const auto b_hi = value_op(sop::CompositeExtract, t_u64(), {b, 1});
+            std::uint32_t r_lo = 0, r_hi = 0;
+            switch (v->op) {
+            case Opcode::add: {
+                r_lo = value_op(sop::IAdd, t_u64(), {a_lo, b_lo});
+                const auto carry = value_op(sop::Select, t_u64(), {value_op(sop::ULessThan, t_bool(), {r_lo, a_lo}), c_u64(1), c_u64(0)});
+                r_hi = value_op(sop::IAdd, t_u64(), {value_op(sop::IAdd, t_u64(), {a_hi, b_hi}), carry});
+                break;
+            }
+            case Opcode::sub: {
+                r_lo = value_op(sop::ISub, t_u64(), {a_lo, b_lo});
+                const auto borrow = value_op(sop::Select, t_u64(), {value_op(sop::ULessThan, t_bool(), {a_lo, b_lo}), c_u64(1), c_u64(0)});
+                r_hi = value_op(sop::ISub, t_u64(), {value_op(sop::ISub, t_u64(), {a_hi, b_hi}), borrow});
+                break;
+            }
+            case Opcode::shl: {
+                const auto s = value_op(sop::BitwiseAnd, t_u64(), {b_lo, c_u64(127)});
+                const auto lt64 = value_op(sop::ULessThan, t_bool(), {s, c_u64(64)});
+                const auto eq0 = value_op(sop::IEqual, t_bool(), {s, c_u64(0)});
+                const auto s_lo = value_op(sop::ShiftLeftLogical, t_u64(), {a_lo, s});
+                const auto inv = value_op(sop::ISub, t_u64(), {c_u64(64), s});
+                const auto carry = value_op(sop::Select, t_u64(), {eq0, c_u64(0), value_op(sop::ShiftRightLogical, t_u64(), {a_lo, inv})});
+                const auto s_hi = value_op(sop::BitwiseOr, t_u64(), {value_op(sop::ShiftLeftLogical, t_u64(), {a_hi, s}), carry});
+                const auto hi_ge = value_op(sop::ShiftLeftLogical, t_u64(), {a_lo, value_op(sop::ISub, t_u64(), {s, c_u64(64)})});
+                r_lo = value_op(sop::Select, t_u64(), {lt64, s_lo, c_u64(0)});
+                r_hi = value_op(sop::Select, t_u64(), {lt64, s_hi, hi_ge});
+                break;
+            }
+            case Opcode::lshr: {
+                const auto s = value_op(sop::BitwiseAnd, t_u64(), {b_lo, c_u64(127)});
+                const auto lt64 = value_op(sop::ULessThan, t_bool(), {s, c_u64(64)});
+                const auto eq0 = value_op(sop::IEqual, t_bool(), {s, c_u64(0)});
+                const auto s_hi = value_op(sop::ShiftRightLogical, t_u64(), {a_hi, s});
+                const auto inv = value_op(sop::ISub, t_u64(), {c_u64(64), s});
+                const auto carry = value_op(sop::Select, t_u64(), {eq0, c_u64(0), value_op(sop::ShiftLeftLogical, t_u64(), {a_hi, inv})});
+                const auto s_lo = value_op(sop::BitwiseOr, t_u64(), {value_op(sop::ShiftRightLogical, t_u64(), {a_lo, s}), carry});
+                const auto lo_ge = value_op(sop::ShiftRightLogical, t_u64(), {a_hi, value_op(sop::ISub, t_u64(), {s, c_u64(64)})});
+                r_lo = value_op(sop::Select, t_u64(), {lt64, s_lo, lo_ge});
+                r_hi = value_op(sop::Select, t_u64(), {lt64, s_hi, c_u64(0)});
+                break;
+            }
+            case Opcode::ashr: {
+                const auto s = value_op(sop::BitwiseAnd, t_u64(), {b_lo, c_u64(127)});
+                const auto lt64 = value_op(sop::ULessThan, t_bool(), {s, c_u64(64)});
+                const auto eq0 = value_op(sop::IEqual, t_bool(), {s, c_u64(0)});
+                const auto s_hi = value_op(sop::ShiftRightArithmetic, t_u64(), {a_hi, s});
+                const auto inv = value_op(sop::ISub, t_u64(), {c_u64(64), s});
+                const auto carry = value_op(sop::Select, t_u64(), {eq0, c_u64(0), value_op(sop::ShiftLeftLogical, t_u64(), {a_hi, inv})});
+                const auto s_lo = value_op(sop::BitwiseOr, t_u64(), {value_op(sop::ShiftRightLogical, t_u64(), {a_lo, s}), carry});
+                const auto lo_ge = value_op(sop::ShiftRightArithmetic, t_u64(), {a_hi, value_op(sop::ISub, t_u64(), {s, c_u64(64)})});
+                const auto sign_hi = value_op(sop::ShiftRightArithmetic, t_u64(), {a_hi, c_u64(63)});
+                r_lo = value_op(sop::Select, t_u64(), {lt64, s_lo, lo_ge});
+                r_hi = value_op(sop::Select, t_u64(), {lt64, s_hi, sign_hi});
+                break;
+            }
+            default:
+                fail(std::to_string(t->bits) + "-bit integer arithmetic is unsupported");
+            }
+            return bind(v, value_op(sop::CompositeConstruct, t128, {r_lo, r_hi}));
         }
         const auto type = reg(t);
         auto a = id_of(v->operands[0]), b = id_of(v->operands[1]);
@@ -2284,6 +2363,30 @@ private:
         auto* rhs = v->operands[1];
         const auto* t = lhs->type;
         const auto result_type = reg(v->type);
+        if (wide_integer(t)) {
+            if (t->bits != 128) fail(std::to_string(t->bits) + "-bit integer comparison is unsupported");
+            const auto a = id_of(lhs), b = id_of(rhs);
+            const auto a_lo = value_op(sop::CompositeExtract, t_u64(), {a, 0});
+            const auto a_hi = value_op(sop::CompositeExtract, t_u64(), {a, 1});
+            const auto b_lo = value_op(sop::CompositeExtract, t_u64(), {b, 0});
+            const auto b_hi = value_op(sop::CompositeExtract, t_u64(), {b, 1});
+            const auto hi_eq = value_op(sop::IEqual, t_bool(), {a_hi, b_hi});
+            std::uint32_t r = 0;
+            switch (v->predicate) {
+            case ir::Predicate::eq: r = value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::IEqual, t_bool(), {a_lo, b_lo})}); break;
+            case ir::Predicate::ne: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::INotEqual, t_bool(), {a_hi, b_hi}), value_op(sop::INotEqual, t_bool(), {a_lo, b_lo})}); break;
+            case ir::Predicate::ult: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::ULessThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::ULessThan, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::ule: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::ULessThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::ULessThanEqual, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::ugt: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::UGreaterThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::UGreaterThan, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::uge: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::UGreaterThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::UGreaterThanEqual, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::slt: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::SLessThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::ULessThan, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::sle: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::SLessThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::ULessThanEqual, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::sgt: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::SGreaterThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::UGreaterThan, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::sge: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::SGreaterThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::UGreaterThanEqual, t_bool(), {a_lo, b_lo})})}); break;
+            default: fail("bad icmp predicate");
+            }
+            return bind(v, r);
+        }
         std::uint32_t a, b;
         if (t->is_pointer()) {
             a = id_of(lhs);
@@ -2383,16 +2486,73 @@ private:
             return bind(v, id);
         }
         if (wide_integer(from)) {
-            // trunc / bitcast of a deferred wide load: load the low bytes as `to`.
-            if (v->op != Opcode::trunc && v->op != Opcode::bitcast)
-                fail(std::to_string(from->bits) + "-bit integer conversion is unsupported");
-            if (to->is_int() && to->bits == 1) {
-                const auto byte = load_wide_part(source, irm_.integer(8), 0);
-                return bind(v, value_op(sop::INotEqual, t_bool(), {value_op(sop::BitwiseAnd, t_u32(), {byte, c_u32(1)}), c_u32(0)}));
+            if (wide_.count(source)) {
+                // trunc / bitcast of a deferred wide load: load the low bytes as `to`.
+                if (v->op != Opcode::trunc && v->op != Opcode::bitcast)
+                    fail(std::to_string(from->bits) + "-bit integer conversion is unsupported");
+                if (to->is_int() && to->bits == 1) {
+                    const auto byte = load_wide_part(source, irm_.integer(8), 0);
+                    return bind(v, value_op(sop::INotEqual, t_bool(), {value_op(sop::BitwiseAnd, t_u32(), {byte, c_u32(1)}), c_u32(0)}));
+                }
+                return bind(v, load_wide_part(source, to, 0));
             }
-            return bind(v, load_wide_part(source, to, 0));
+            if (from->bits != 128) fail(std::to_string(from->bits) + "-bit integer conversion is unsupported");
+            const auto src = id_of(source);
+            if (v->op == Opcode::trunc) {
+                const auto lo = value_op(sop::CompositeExtract, t_u64(), {src, 0});
+                const auto to_bits = scalar_bits(to);
+                if (to_bits == 1)
+                    return bind(v, value_op(sop::INotEqual, t_bool(), {value_op(sop::BitwiseAnd, t_u64(), {lo, c_u64(1)}), c_u64(0)}));
+                if (to_bits == 64) return bind(v, lo);
+                return bind(v, normalise(value_op(sop::UConvert, t_u32(), {lo}), to));
+            }
+            if (v->op == Opcode::bitcast) {
+                if (to->is_vector() && to->count == 2 && scalar_bits(to) == 64) return bind(v, src);
+                if (to->is_vector() && to->count == 4 && scalar_bits(to) == 32) {
+                    const auto lo = value_op(sop::CompositeExtract, t_u64(), {src, 0});
+                    const auto hi = value_op(sop::CompositeExtract, t_u64(), {src, 1});
+                    const auto w0 = value_op(sop::UConvert, t_u32(), {lo});
+                    const auto w1 = value_op(sop::UConvert, t_u32(), {value_op(sop::ShiftRightLogical, t_u64(), {lo, c_u64(32)})});
+                    const auto w2 = value_op(sop::UConvert, t_u32(), {hi});
+                    const auto w3 = value_op(sop::UConvert, t_u32(), {value_op(sop::ShiftRightLogical, t_u64(), {hi, c_u64(32)})});
+                    const auto u4 = value_op(sop::CompositeConstruct, t_vec(t_u32(), 4), {w0, w1, w2, w3});
+                    return bind(v, to->element->is_float() ? value_op(sop::Bitcast, reg(to), {u4}) : u4);
+                }
+            }
+            fail(std::to_string(from->bits) + "-bit integer conversion is unsupported");
         }
-        if (wide_integer(to)) fail(std::to_string(to->bits) + "-bit integer values are unsupported");
+        if (wide_integer(to)) {
+            if (to->bits != 128) fail(std::to_string(to->bits) + "-bit integer values are unsupported");
+            const auto t128 = t_vec(t_u64(), 2);
+            const auto src = id_of(source);
+            const auto from_bits = scalar_bits(from);
+            if (v->op == Opcode::zext) {
+                std::uint32_t lo = src;
+                if (from_bits == 1) lo = value_op(sop::Select, t_u64(), {src, c_u64(1), c_u64(0)});
+                else if (from_bits < 64) lo = value_op(sop::UConvert, t_u64(), {src});
+                return bind(v, value_op(sop::CompositeConstruct, t128, {lo, c_u64(0)}));
+            }
+            if (v->op == Opcode::sext) {
+                std::uint32_t lo = src;
+                if (from_bits == 1) lo = value_op(sop::Select, t_u64(), {src, c_u64(~0ULL), c_u64(0)});
+                else if (from_bits < 64) lo = value_op(sop::SConvert, t_u64(), {sign_extend(src, from)});
+                const auto hi = value_op(sop::Select, t_u64(), {value_op(sop::SLessThan, t_bool(), {lo, c_u64(0)}), c_u64(~0ULL), c_u64(0)});
+                return bind(v, value_op(sop::CompositeConstruct, t128, {lo, hi}));
+            }
+            if (v->op == Opcode::bitcast) {
+                if (from->is_vector() && from->count == 2 && from_bits == 64) return bind(v, src);
+                if (from->is_vector() && from->count == 4 && from_bits == 32) {
+                    const auto u4 = from->element->is_float() ? value_op(sop::Bitcast, t_vec(t_u32(), 4), {src}) : src;
+                    auto lane64 = [&](std::uint32_t idx) {
+                        return value_op(sop::UConvert, t_u64(), {value_op(sop::CompositeExtract, t_u32(), {u4, idx})});
+                    };
+                    const auto lo = value_op(sop::BitwiseOr, t_u64(), {lane64(0), value_op(sop::ShiftLeftLogical, t_u64(), {lane64(1), c_u64(32)})});
+                    const auto hi = value_op(sop::BitwiseOr, t_u64(), {lane64(2), value_op(sop::ShiftLeftLogical, t_u64(), {lane64(3), c_u64(32)})});
+                    return bind(v, value_op(sop::CompositeConstruct, t128, {lo, hi}));
+                }
+            }
+            fail(std::to_string(to->bits) + "-bit integer values are unsupported");
+        }
         const auto id = id_of(source);
         const auto type = reg(to);
         const auto from_bits = scalar_bits(from), to_bits = scalar_bits(to);
@@ -2527,6 +2687,16 @@ private:
         if (p.space == Space::constant) fail("store to a function constant");
         if (value->type->is_pointer()) return store_pointer(p, ptr_of(value), v->alignment, v->is_volatile);
         if (wide_integer(value->type)) {
+            if (!wide_.count(value) && value->type->bits == 128) {
+                const auto src = id_of(value);
+                const auto lo = value_op(sop::CompositeExtract, t_u64(), {src, 0});
+                const auto hi = value_op(sop::CompositeExtract, t_u64(), {src, 1});
+                store(p, irm_.integer(64), lo, offset_alignment(v->alignment, 0), v->is_volatile);
+                Ptr q = p;
+                q.offset += 8;
+                store(q, irm_.integer(64), hi, offset_alignment(v->alignment, 8), v->is_volatile);
+                return;
+            }
             // A copy: move the bytes in 32-bit words (or one 64-bit word).
             const auto bits = value->type->bits;
             if (bits % 32) fail(std::to_string(bits) + "-bit integer store");
@@ -2634,12 +2804,21 @@ private:
         bind(v, value_op(sop::CompositeConstruct, reg(v->type), {old, success}));
     }
 
+    std::uint32_t materialise_ptr_for(Value* operand, Space target_space) {
+        if (operand->is_undef()) return m_.undef(rep_type(target_space));
+        if (operand->kind == Value::Kind::constant_null)
+            return target_space == Space::physical ? c_u64(0) : c_u32(0);
+        const auto p = ptr_of(operand);
+        if (p.space == Space::none) return target_space == Space::physical ? c_u64(0) : c_u32(0);
+        return materialise(p);
+    }
     void lower_select(Value* v) {
         if (v->type->is_pointer()) {
-            const auto a = ptr_of(v->operands[1]), b = ptr_of(v->operands[2]);
             const auto space = spaces_.at(v);
             const auto type = rep_type(space);
-            const auto id = value_op(sop::Select, type, {id_of(v->operands[0]), materialise(a), materialise(b)});
+            const auto id = value_op(sop::Select, type,
+                                     {id_of(v->operands[0]), materialise_ptr_for(v->operands[1], space),
+                                      materialise_ptr_for(v->operands[2], space)});
             return bind_ptr(v, {space, id, 0});
         }
         bind(v, value_op(sop::Select, reg(v->type), {id_of(v->operands[0]), id_of(v->operands[1]), id_of(v->operands[2])}));
@@ -2715,6 +2894,20 @@ private:
     // ---- calls ----------------------------------------------------------------------------------
     std::uint32_t group_scope() { return c_u32(scope_subgroup); }
 
+    // Vulkan 1.3 requires 32-bit integer Base for OpBitCount (VUID-RuntimeSpirv-None-10824).
+    std::uint32_t bit_count(std::uint32_t value, const ir::Type* t) {
+        const auto bits = scalar_bits(t);
+        const auto type = reg(t);
+        if (bits == 64) {
+            const auto lanes = t->lanes();
+            const auto u32_ty = lanes == 1 ? t_u32() : t_vec(t_u32(), lanes);
+            const auto lo = value_op(sop::UConvert, u32_ty, {value});
+            const auto hi = value_op(sop::UConvert, u32_ty, {value_op(sop::ShiftRightLogical, type, {value, splat(type, c_u64(32), lanes)})});
+            const auto sum = value_op(sop::IAdd, u32_ty, {value_op(sop::BitCount, u32_ty, {lo}), value_op(sop::BitCount, u32_ty, {hi})});
+            return value_op(sop::UConvert, type, {sum});
+        }
+        return value_op(sop::BitCount, type, {value});
+    }
     void lower_call(Value* v) {
         const auto& full = v->callee->name;
         const auto name = ir::demangled_identifier(full);
@@ -2741,7 +2934,8 @@ private:
             for (std::size_t i = 1; i < ops.size(); ++i) args.push_back(id_of(ops[i]));
             const auto bits = scalar_bits(v->type);
             switch (op) {
-            case sop::FRem: case sop::Dot: case sop::BitCount: return bind(v, value_op(op, type, args));
+            case sop::FRem: case sop::Dot: return bind(v, value_op(op, type, args));
+            case sop::BitCount: return bind(v, bit_count(args[0], v->type));
             case sop::BitReverse: {
                 auto r = value_op(op, type, args);
                 if (bits < 32) r = value_op(sop::ShiftRightLogical, type, {r, splat_u32(v->type, 32 - bits)});
@@ -3268,7 +3462,7 @@ private:
         if (family == "umax") return glsl2(UMax);
         if (family == "umin") return glsl2(UMin);
         if (family == "abs") return bind(v, normalise(ext(type, SAbs, {sign_extend(id_of(ops[0]), t)}), t));
-        if (family == "ctpop") return bind(v, value_op(sop::BitCount, type, {id_of(ops[0])}));
+        if (family == "ctpop") return bind(v, bit_count(id_of(ops[0]), t));
         if (family == "bitreverse") {
             auto r = value_op(sop::BitReverse, type, {id_of(ops[0])});
             const auto bits = scalar_bits(t);
@@ -3421,8 +3615,9 @@ private:
     bool block_terminated_{};
     struct PhiPatch {
         std::size_t position;     // word index of the value operand in code
+        Value* phi;
+        std::size_t index;
         Value* operand;
-        ir::BasicBlock* pred;
     };
     std::vector<PhiPatch> phi_patches_;
 
@@ -3458,14 +3653,14 @@ private:
         m_.emit(sop::FunctionEnd, {});
         // Patch phi value operands.
         for (const auto& patch : phi_patches_) {
-            const auto found = patch_values_.find({patch.operand, patch.pred});
+            const auto found = patch_values_.find({patch.phi, patch.index});
             if (found == patch_values_.end()) fail("phi operand %" + patch.operand->name + " has no value on its edge");
             m_.code()[patch.position] = found->second;
         }
         auto& vars = m_.function_variables();
         m_.code().insert(m_.code().begin() + static_cast<std::ptrdiff_t>(variables_at), vars.begin(), vars.end());
     }
-    std::map<std::pair<Value*, ir::BasicBlock*>, std::uint32_t> patch_values_;
+    std::map<std::pair<Value*, std::size_t>, std::uint32_t> patch_values_;
 
     void emit_phi(Value* v) {
         std::uint32_t type;
@@ -3486,7 +3681,7 @@ private:
         }
         const auto base = m_.code().size() + 1;   // after the instruction word
         m_.emit(sop::Phi, words);
-        for (const auto& [offset, k] : positions) phi_patches_.push_back({base + offset, v->operands[k], v->targets[k]});
+        for (const auto& [offset, k] : positions) phi_patches_.push_back({base + offset, v, k, v->operands[k]});
         if (v->type->is_pointer()) {
             Lowered l;
             l.is_ptr = true;
@@ -3510,12 +3705,11 @@ private:
                     auto* operand = phi->operands[k];
                     std::uint32_t id;
                     if (phi->type->is_pointer()) {
-                        if (operand->is_undef()) id = m_.undef(rep_type(spaces_.at(phi)));
-                        else id = materialise(ptr_of(operand));
+                        id = materialise_ptr_for(operand, spaces_.at(phi));
                     } else {
                         id = id_of(operand);
                     }
-                    patch_values_[{operand, block}] = id;
+                    patch_values_[{phi, k}] = id;
                 }
             }
         }

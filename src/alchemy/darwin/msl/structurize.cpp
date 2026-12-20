@@ -551,7 +551,7 @@ private:
     bool funnel_loop_entry(BasicBlock* header) {
         // Funnels can feed further duplication; a bounded number keeps a CFG
         // this does not structure from looping.
-        if (++funnels_ > 64) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
+        if (++funnels_ > 256) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
         analyse();
         const auto found_loop = merges_.find(header);
         BasicBlock* continue_target = found_loop != merges_.end() ? found_loop->second.continue_target : nullptr;
@@ -586,9 +586,10 @@ private:
             selection = rpo_[static_cast<std::size_t>(common)];
         }
         // Its merge: the paths that do not enter the loop meet the loop's
-        // paths there.
+        // paths there (or nullptr when the other side exits `region`, e.g.
+        // breaks/continues out of an enclosing loop).
         BasicBlock* rejoin = selection_merge(selection, region);
-        if (!rejoin || rejoin == header) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
+        if (rejoin == header) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
         // The loop's side: blocks reached from the header before the rejoin.
         std::set<BasicBlock*> loop_side;
         {
@@ -601,7 +602,8 @@ private:
             }
         }
         // The selection's other side: blocks reached from it before the loop
-        // and the rejoin; their edges into the rejoin are funnelled too.
+        // and the rejoin; their edges into the rejoin (or out of `region` when
+        // rejoin is null) are funnelled too.
         std::set<BasicBlock*> other_side;
         {
             std::vector<BasicBlock*> work = {selection};
@@ -615,16 +617,19 @@ private:
         }
         // Every edge from the other side into the loop's side (the loop
         // header, and blocks after the loop that the other side also
-        // reaches) or into the rejoin goes through the funnel.
+        // reaches) or into the rejoin (or leaving `region` when rejoin is null)
+        // goes through the funnel.
         std::vector<std::pair<BasicBlock*, BasicBlock*>> edges;
         for (auto* p : entries)
             if (!other_side.count(p)) edges.push_back({p, header});
         for (auto* u : other_side) {
             for (auto* s : u->successors) {
-                if (s != rejoin && !loop_side.count(s)) continue;
+                const bool leaving = rejoin ? (s == rejoin) : !region.count(s);
+                if (!leaving && !loop_side.count(s)) continue;
                 edges.push_back({u, s});
             }
         }
+        if (edges.size() <= 1) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
         std::sort(edges.begin(), edges.end(), [&](auto& a, auto& b) {
             return std::pair(index_[a.first], index_[a.second]) < std::pair(index_[b.first], index_[b.second]); });
         // The target order determines the selector constants and the order

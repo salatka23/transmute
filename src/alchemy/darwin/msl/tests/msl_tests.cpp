@@ -328,6 +328,83 @@ void test_fixtures() {
     }
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::cout << ", " << ms << " ms parallel (" << files.size() << " threads)\n";
+
+    // Regression tests for 128-bit integer lowering, 64-bit popcount (Vulkan 1.3
+    // requires 32-bit OpBitCount), null/physical/function pointer OpPhi/OpSelect,
+    // and loop-entry funneling without an in-region post-dominator.
+    {
+        const char* source = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void i128_and_popcount64(device ulong* in_masks [[buffer(0)]],
+                                device uint* out_counts [[buffer(1)]],
+                                uint tid [[thread_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    ulong m = in_masks[tid];
+    // 64-bit popcount lowers to two 32-bit OpBitCount instructions for Vulkan 1.3.
+    uint c = uint(popcount(m));
+    // Exercise 128-bit integer arithmetic/shifts/comparisons in LLVM IR.
+    using u128 = unsigned _BitInt(128);
+    u128 wide = ((u128(m) << 64) | u128(m ^ 0x5555555555555555ULL));
+    u128 shifted = (wide >> (lane & 63u)) ^ (u128(1) << (lane & 63u));
+    ulong lo = ulong(shifted);
+    ulong hi = ulong(shifted >> 64);
+    out_counts[tid] = c + uint(popcount(lo)) + uint(popcount(hi)) + (shifted > wide ? 1u : 0u);
+}
+
+kernel void pointer_phi_null_mix(device uint* a [[buffer(0)]],
+                                 device uint* b [[buffer(1)]],
+                                 device uint* out [[buffer(2)]],
+                                 uint tid [[thread_position_in_grid]]) {
+    uint local_a = tid + 1u;
+    uint local_b = tid + 2u;
+    device uint* dp = nullptr;
+    thread uint* tp = nullptr;
+    if ((tid & 1u) == 0u) {
+        dp = a + tid;
+        tp = &local_a;
+    } else if ((tid & 2u) != 0u) {
+        dp = b + tid;
+        tp = &local_b;
+    }
+    uint v = 0u;
+    if (dp != nullptr) v += *dp;
+    if (tp != nullptr) v += *tp;
+    out[tid] = v;
+}
+
+kernel void loop_funnel_no_rejoin(device uint* data [[buffer(0)]],
+                                  device uint* out [[buffer(1)]],
+                                  uint tid [[thread_position_in_grid]]) {
+    uint acc = 0u;
+    uint n = data[tid];
+    for (uint i = 0u; i < n; ++i) {
+        uint x = data[tid + i];
+        if (x == 0u) {
+            if ((i & 1u) != 0u) break;
+            acc += 3u;
+            continue;
+        }
+        uint j = 0u;
+        while (j < (x & 7u)) {
+            acc += data[tid + j];
+            if (acc > 1000u) return;
+            ++j;
+        }
+    }
+    out[tid] = acc;
+}
+)";
+        msl::CompileOptions opts;
+        opts.label = "codegen_regressions";
+        const auto reg = msl::compile(source, opts);
+        require(reg.success(), "codegen_regressions: " + msl::format_diagnostics(reg.diagnostics));
+        for (const auto* name : {"i128_and_popcount64", "pointer_phi_null_mix", "loop_funnel_no_rejoin"}) {
+            const auto& fn = function(reg, name);
+            validate_spirv(fn.spirv, std::string("codegen_regressions.") + name);
+        }
+    }
 }
 
 // ---- corpus -----------------------------------------------------------------------------
