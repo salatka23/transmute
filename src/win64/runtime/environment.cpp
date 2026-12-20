@@ -239,6 +239,11 @@ void Environment::initialize(Va parameters, std::span<const std::string> overrid
     impl_->publish(std::move(variables));
 }
 
+Text Environment::expand_strings(View source) const {
+    std::lock_guard lock(impl_->mutex);
+    return expand(source,impl_->variables);
+}
+
 std::optional<Text> Environment::get(View name) const {
     std::lock_guard lock(impl_->mutex);
     auto it = impl_->variables.find(fold_case(name));

@@ -79,10 +79,10 @@ private:
     Streams streams_{files_,vm_};
     SystemServices system_services_{files_,vm_};
     LibraryPaths library_paths_{files_};
-    Registry registry_{files_};
     VersionApi version_{files_};
     ResourceApi resources_;
     Environment env_{memory_,vm_};
+    Registry registry_{files_,[this](std::u16string_view text) { return env_.expand_strings(text); }};
     ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit,&env_};
     Automation automation_{vm_};
     Platform platform_{vm_};

@@ -23,7 +23,7 @@ constexpr std::size_t state_limit = 64 * 1024 * 1024;
 constexpr Dword format = 0x31475254; // TRG1 (Transmute prefix format)
 constexpr std::string_view paired[]{
     "RegOpenKey", "RegOpenKeyEx", "RegCreateKey", "RegCreateKeyEx", "RegSetValueEx",
-    "RegQueryValueEx", "RegDeleteValue", "RegDeleteKey", "RegDeleteKeyEx", "RegDeleteTree"
+    "RegGetValue", "RegQueryValueEx", "RegDeleteValue", "RegDeleteKey", "RegDeleteKeyEx", "RegDeleteTree"
 };
 
 std::string_view operation(std::string_view name) {
@@ -233,7 +233,49 @@ struct Registry::Impl {
     std::map<Va, OpenKey> handles;
     Va next{first_handle};
 
-    explicit Impl(Files& files) : files(files) {}
+    Expand expand;
+    Impl(Files& files, Expand fn) : files(files), expand(std::move(fn)) {}
+
+    // RegGetValue validates types and terminates strings even when a writer
+    // stored an unterminated value. RegQueryValueEx still returns raw bytes.
+    void get_value(const Store& store, const OpenKey& key, const std::u16string& name,
+                   Dword flags, bool wide, Call& call) const {
+        key.require(query_value);
+        const auto& values = store.keys.at(key.path).values;
+        auto found = values.find(fold_case(name));
+        if (found == values.end()) throw FileError(2, "value missing");
+        auto [type,data] = found->second;
+        if (string_type(type)) {
+            if (data.size() % 2) throw FileError(13, "odd UTF-16 registry byte length");
+            std::u16string text(data.size()/2, 0);
+            if (!data.empty()) std::memcpy(text.data(),data.data(),data.size());
+            if (type == 2 && !(flags & 0x10000000)) {
+                if (!expand) throw FileError(50, "environment unavailable");
+                text = expand(std::u16string_view(text).substr(0,text.find(u'\0')));
+                type = 1;
+            }
+            if (text.empty() || text.back()) text += u'\0';
+            if (type == 7 && (text.size() < 2 || text[text.size()-2])) text += u'\0';
+            const auto view = std::as_bytes(std::span(text));
+            data.assign(view.begin(),view.end());
+            if (!wide) data = to_narrow(data);
+        }
+        auto& m = call.memory;
+        const auto output = call.arg(5), size = call.arg(6);
+        const auto capacity = output ? m.read<Dword>(size) : 0;
+        if (call.arg(4)) m.write(call.arg(4),type);
+        if (size) m.write(size,Dword(data.size()));
+        const auto types = flags & 0xffff;
+        constexpr Dword masks[]{1,2,4,8,16,0,0,32,0,0,0,64};
+        if (types && types != 0xffff && (type >= std::size(masks) || !(masks[type] & types)))
+            throw FileError(1630, "registry type restriction");
+        if (type == 3 && ((types == 0x18 && data.size() != 4) || (types == 0x48 && data.size() != 8)))
+            throw FileError(1629, "binary registry value width");
+        if (output && !data.empty()) {
+            if (capacity < data.size()) throw FileError(234, "insufficient value buffer");
+            m.write(output,data.data(),data.size());
+        }
+    }
 
     OpenKey lookup(Store& store, Va handle) const {
         if (auto root = predefined(handle); !root.empty()) {
@@ -281,6 +323,17 @@ struct Registry::Impl {
             auto base = lookup(store, h);
             if (op == "RegFlushKey") return false; // every update already commits synchronously
             auto subkey = text(1);
+            if (op == "RegGetValue") {
+                const auto flags = dword(3);
+                if ((flags & ~0x3003ffffu) || (flags & 0x30000) == 0x30000 || (arg(5) && !arg(6)))
+                    throw FileError(87, "invalid RegGetValue parameters");
+                if (!subkey.empty() && (flags & 0x20000)) throw FileError(50, "WOW64 view unavailable");
+                auto name = text(2);
+                if (name.size() > 16383) throw FileError(87, "registry value name too long");
+                if (!subkey.empty()) base = store.open(base,subkey,query_value,false).first;
+                get_value(store,base,name,flags,wide,call);
+                return false;
+            }
             if (op.starts_with("RegOpenKey") || op.starts_with("RegCreateKey")) {
                 const bool create = op.starts_with("RegCreateKey");
                 const bool ex = op.ends_with("Ex");
@@ -353,7 +406,7 @@ struct Registry::Impl {
     }
 };
 
-Registry::Registry(Files& files) : impl_(std::make_unique<Impl>(files)) {}
+Registry::Registry(Files& files, Expand expand) : impl_(std::make_unique<Impl>(files,std::move(expand))) {}
 Registry::~Registry() = default;
 
 bool Registry::supports(std::string_view name) { return !operation(name).empty(); }
@@ -361,16 +414,35 @@ bool Registry::supports(std::string_view name) { return !operation(name).empty()
 std::optional<Va> Registry::dispatch(std::string_view name, Call& call) {
     auto op = operation(name);
     if (op.empty()) return std::nullopt;
+    Va output = 0;
+    Dword capacity = 0;
+    unsigned status;
     try {
+        if (op == "RegGetValue" && (call.arg(3) & 0x20000000) && call.arg(5) && call.arg(6)) {
+            output = call.arg(5);
+            capacity = call.memory.read<Dword>(call.arg(6));
+        }
         impl_->invoke(op, name.ends_with('W'), call);
         return 0;
     } catch (const FileError& e) {
-        return e.code;
+        status = e.code;
     } catch (const MemoryFault&) {
-        return 998;
+        status = 998;
     } catch (const std::bad_alloc&) {
-        return 8;
+        status = 8;
     }
+    if (capacity) {
+        try {
+            // Zero the caller's original capacity, even if pcbData now
+            // reports a larger required size.
+            writable(call.memory,output,capacity);
+            constexpr std::array<std::byte,page_size> zeros{};
+            for (Va at = 0; at < capacity; at += zeros.size())
+                call.memory.write(output+at,zeros.data(),std::min<Va>(zeros.size(),capacity-at));
+        } catch (const FileError&) { return 998; }
+          catch (const MemoryFault&) { return 998; }
+    }
+    return status;
 }
 
 } // namespace transmute::win64

@@ -3,6 +3,8 @@ EXPORTS
     RegOpenKeyExW
     RegCreateKeyExW
     RegSetValueExW
+    RegGetValueW
+    RegGetValueA
     RegQueryValueExW
     RegDeleteValueW
     RegDeleteKeyW

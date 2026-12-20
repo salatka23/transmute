@@ -25,6 +25,7 @@ public:
 
     void initialize(Va parameters, std::span<const std::string> overrides = {});
     std::optional<std::u16string> get(std::u16string_view name) const;
+    std::u16string expand_strings(std::u16string_view source) const;
     Va crt_array(bool wide) const;
     std::u16string snapshot() const;
     static std::u16string read_block(Memory& memory, Va address, bool wide);
