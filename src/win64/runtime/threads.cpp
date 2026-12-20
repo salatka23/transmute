@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -66,6 +67,7 @@ struct Object {
         Va timer{};
     };
     std::deque<Apc> apcs;
+    std::atomic_size_t reserved_apcs{};
 
     bool ready(Identity self) const {
         if (kind == Kind::External) return external();
@@ -740,7 +742,7 @@ struct ThreadApi::Impl {
             if (!call.arg(0)) throw Failure{invalid_parameter};
             const auto task = get(call.arg(1), Kind::Thread, 0x10);
             if (task->completed) throw Failure{31};
-            if (task->apcs.size() >= 16384) throw Failure{8};
+            if (task->apcs.size()+task->reserved_apcs >= 16384) throw Failure{8};
             task->apcs.push_back({call.arg(0),{call.arg(2)},1});
             changed.notify_all();
             return 1;
@@ -894,11 +896,38 @@ std::function<void()> ThreadApi::io_event(Va handle) {
     } catch (Failure) { return {}; }
 }
 
+std::function<void(unsigned,unsigned)> ThreadApi::io_apc(Va callback, Va overlap) {
+    // The host completing the operation can be unrelated to its issuer.
+    // Reserve room now, releasing it even if the operation is never posted.
+    struct Request {
+        explicit Request(const Handle& task) : issuer(task) { ++task->reserved_apcs; }
+        ~Request() { if (auto task=issuer.lock()) --task->reserved_apcs; }
+        std::weak_ptr<Object> issuer;
+    };
+    Lock lock(impl_->mutex);
+    if (!callback || !overlap || impl_->stopping) return {};
+    auto task=impl_->self();
+    if (task->completed || task->apcs.size()+task->reserved_apcs>=16384) return {};
+    return [weak=std::weak_ptr(impl_),request=std::make_shared<Request>(task),callback,overlap]
+        (unsigned error,unsigned bytes) {
+        if (auto monitor=weak.lock()) {
+            Lock lock(monitor->mutex);
+            auto task=request->issuer.lock();
+            if (!task) return;
+            request->issuer.reset();
+            --task->reserved_apcs;
+            if (task->completed || monitor->stopping) return;
+            task->apcs.push_back({callback,{error,bytes,overlap},3});
+            monitor->changed.notify_all();
+        }
+    };
+}
+
 bool ThreadApi::queue_io_apc(Va callback, Va first, Va second, Va third) {
     std::lock_guard lock(impl_->mutex);
     if (!callback || impl_->stopping) return false;
     auto task=impl_->self();
-    if (task->apcs.size()>=16384) return false;
+    if (task->apcs.size()+task->reserved_apcs>=16384) return false;
     task->apcs.push_back({callback,{first,second,third},3});
     impl_->changed.notify_all();
     return true;
@@ -970,7 +999,7 @@ std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
     if (name == "DuplicateHandle" && !owns(call.arg(1))) return std::nullopt;
     if ((name == "CloseHandle" || name == "GetHandleInformation" || name == "SetHandleInformation" ||
          name.starts_with("WaitForSingleObject")) && !owns(call.arg(0)) &&
-        !(impl_->external_wait && name == "WaitForSingleObjectEx" && call.arg(2)))
+        !(impl_->external_wait && name.starts_with("WaitForSingleObject")))
         return std::nullopt;
     Lock lock(impl_->mutex);
     try {

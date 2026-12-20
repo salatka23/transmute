@@ -131,6 +131,13 @@ foreach(workload version eval v8 wasm)
     endforeach()
 endforeach()
 
+foreach(engine interp jit)
+    add_test(NAME win64_node_watch_${engine}
+        COMMAND "${Python3_EXECUTABLE}" -B "${corpus_local}/node_files.py" "$<TARGET_FILE:transmute-win64>"
+            --watch --engine "${engine}" --exe "${WIN64_NODE}")
+    set_tests_properties(win64_node_watch_${engine} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+endforeach()
+
 foreach(workload files workers spawn)
     foreach(engine interp jit)
         set(test_name "win64_node_${workload}_${engine}")
@@ -294,3 +301,13 @@ add_test(NAME win64_corpus_file_lifetime
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/file_lifetime.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_file_lifetime.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_file_lifetime PROPERTIES TIMEOUT 40)
+
+win64_import_library(fx_directory_changes "${corpus_local}")
+win64_fixture(fx_directory_changes SOURCE "${corpus_local}/directory_changes.c" ENTRY entry
+    LIBS "${guest_dir}/fx_directory_changes.lib")
+add_test(NAME win64_corpus_directory_changes
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/directory_changes.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_directory_changes.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_directory_changes PROPERTIES TIMEOUT 60)
+
+win64_test(directory_changes_tests runtime/directory_changes_tests.cpp win64_files)

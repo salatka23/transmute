@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/byte_locks.hpp"
+#include "win64/runtime/directory_changes.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/nt_file.hpp"
 #include "win64/runtime/nt_io.hpp"
@@ -35,6 +36,8 @@ constexpr std::string_view paired[]{
 };
 constexpr std::string_view plain[]{
     "CreateIoCompletionPort", "SetFileCompletionNotificationModes", "GetOverlappedResult",
+    "FindFirstChangeNotificationW", "FindFirstChangeNotificationA", "FindNextChangeNotification",
+    "FindCloseChangeNotification", "ReadDirectoryChangesW", "CancelIo", "CancelIoEx",
     "LockFile", "LockFileEx", "UnlockFile", "UnlockFileEx",
     "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
     "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
@@ -326,6 +329,7 @@ struct FileApi::Impl {
     Files& files;
     std::mutex mutex;
     CompletionPorts ports;
+    DirectoryChanges changes{files,ports};
     std::atomic<bool> stopping{};
     std::map<Va, Handle> handles;
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
@@ -590,6 +594,7 @@ struct FileApi::Impl {
         auto& entry = handle(token);
         if (flags(entry) & 2) throw FileError(6,"protected handle");
         if (auto* object = std::get_if<OpenFile>(&entry)) {
+            changes.close(token);
             if (object->state.use_count() == 1) object->file->cancel_locks();
         }
         handles.erase(token);
@@ -667,6 +672,8 @@ struct FileApi::Impl {
             const auto status = m.read<Dword>(r.arg(1));
             if (status == 0x103) throw FileError(996, "I/O incomplete");
             m.write(r.arg(2), m.read<Dword>(r.arg(1) + 8));
+            if (status == 0xc0000120) throw FileError(995, "I/O cancelled");
+            if (status == 0xc0000005) throw FileError(998, "I/O memory fault");
             if (status) throw FileError(status == 0xc0000011 ? 38 : 31, "unsuccessful overlapped I/O");
             return 1;
         }
@@ -882,8 +889,16 @@ void FileApi::close_file(Va token, const File& expected) {
 }
 
 CompletionPorts& FileApi::completion_ports() { return impl_->ports; }
+void FileApi::bind_events(Events events, Apcs apcs) { impl_->changes.bind(std::move(events),std::move(apcs)); }
+bool FileApi::owns_wait(Va handle) {
+    return DirectoryChanges::owns(handle) || (handle>=first_handle && handle<handle_limit);
+}
+WaitSource FileApi::wait_source(Va handle, std::function<void()> wake) {
+    return impl_->changes.wait_source(handle,std::move(wake));
+}
 void FileApi::request_stop() {
     impl_->stopping = true;
+    impl_->changes.request_stop();
     impl_->ports.request_stop();
     std::lock_guard lock(impl_->mutex);
     for (auto& [token, handle] : impl_->handles)
@@ -906,7 +921,29 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         }
         if (op == "LockFile" || op == "UnlockFile" || op == "LockFileEx" || op == "UnlockFileEx")
             return impl_->lock_file(op, Request{call, false});
-        std::lock_guard lock(impl_->mutex);
+        if (op.find("ChangeNotification")!=op.npos)
+            return impl_->changes.change_notification(op,call);
+        std::unique_lock lock(impl_->mutex);
+        if (op=="ReadDirectoryChangesW") {
+            auto& object=impl_->get<OpenFile>(call.arg(0));
+            auto wait=impl_->changes.read(object.file,object.state->completion,object.access,call);
+            lock.unlock();
+            if (wait) wait();
+            return 1;
+        }
+        if (op=="CancelIo" || op=="CancelIoEx") {
+            impl_->get<OpenFile>(call.arg(0));
+            const bool extended=op=="CancelIoEx";
+            impl_->changes.cancel(call.arg(0),extended ? call.arg(1) : 0,extended);
+            return 1;
+        }
+        if (op=="GetOverlappedResult" && call.arg(3)) {
+            if (auto wait=impl_->changes.pending(call.arg(0),call.arg(1))) {
+                lock.unlock();
+                wait();
+                lock.lock();
+            }
+        }
         return impl_->invoke(op, Request{call, name.ends_with('W')});
     } catch (const FileError& e) {
         call.error(e.code);

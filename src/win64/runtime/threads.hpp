@@ -25,6 +25,8 @@ public:
     using ExternalWait = std::function<WaitSource(Va, std::function<void()>)>;
     void bind_waits(ExternalWait source);
     std::function<void()> io_event(Va handle);
+    // Capture the issuing thread while submitting overlapped I/O.
+    std::function<void(unsigned,unsigned)> io_apc(Va callback, Va overlap);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 

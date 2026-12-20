@@ -1,0 +1,24 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    CreateDirectoryW
+    RemoveDirectoryW
+    CreateFileW
+    WriteFile
+    CloseHandle
+    MoveFileW
+    DeleteFileW
+    GetLastError
+    CreateEventW
+    WaitForSingleObject
+    WaitForMultipleObjects
+    SleepEx
+    FindFirstChangeNotificationW
+    FindFirstChangeNotificationA
+    FindNextChangeNotification
+    FindCloseChangeNotification
+    ReadDirectoryChangesW
+    CancelIo
+    CancelIoEx
+    CreateIoCompletionPort
+    GetQueuedCompletionStatus
+    GetOverlappedResult

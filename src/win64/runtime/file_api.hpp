@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include "win64/runtime/wait_source.hpp"
 
 #include <optional>
 #include <string_view>
@@ -30,6 +31,11 @@ public:
 
     bool native_transfer(FileTransfer& request);
     CompletionPorts& completion_ports();
+    using Events = std::function<std::function<void()>(Va)>;
+    using Apcs = std::function<std::function<void(unsigned,unsigned)>(Va,Va)>;
+    void bind_events(Events events, Apcs apcs = {});
+    static bool owns_wait(Va handle);
+    WaitSource wait_source(Va handle, std::function<void()> wake);
     void request_stop(); // release any indefinite completion waits before joining guest workers
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);

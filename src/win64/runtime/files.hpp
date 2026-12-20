@@ -12,7 +12,7 @@
 
 namespace transmute::win64 {
 
-namespace darwin { class Child; }
+namespace darwin { class Child; class DirectoryObserver; }
 
 struct FileError : std::runtime_error {
     unsigned code; // Win32 last-error value
@@ -75,6 +75,7 @@ public:
 private:
     friend class Files;
     friend class darwin::Child;
+    friend class darwin::DirectoryObserver;
     int descriptor() const noexcept;
     struct Impl;
     explicit File(std::unique_ptr<Impl>);
@@ -116,6 +117,7 @@ public:
 
 private:
     friend class FileSection;
+    friend class darwin::DirectoryObserver;
     int state_directory() const;
     int section_descriptor(const File& file, bool writable, std::uint64_t& size) const;
     friend class Registry;

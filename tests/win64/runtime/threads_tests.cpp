@@ -7,6 +7,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace transmute::win64;
 
@@ -47,6 +48,47 @@ struct Harness {
     void signal(Va handle) { check((*this)("SetEvent", {handle}), "SetEvent"); }
     void close(Va handle) { check((*this)("CloseHandle", {handle}), "CloseHandle"); }
 };
+
+void asynchronous_io() {
+    using Completion = std::function<void(unsigned,unsigned)>;
+    Completion orphan;
+    {
+        Harness h;
+        check(!h.api.io_apc(0,data) && !h.api.io_apc(1,0),"invalid asynchronous I/O request");
+        std::vector<Completion> pending;
+        for (unsigned i=0;i<16384;++i) {
+            pending.push_back(h.api.io_apc(1,data));
+            check(bool(pending.back()),"reserve callback slot");
+        }
+        check(!h.api.io_apc(1,data) && !h.api.queue_io_apc(1,0,0,data),"APC limit ignored reservations");
+        pending.pop_back();
+        check(bool(h.api.io_apc(1,data)),"abandoned request leaked its reservation");
+        pending.clear();
+        // Completion after issuer exit must never run on the submitting
+        // host thread or be redirected to the main guest thread.
+        h.body = [&](Word,Va,Va) {
+            orphan=h.api.io_apc(1,data);
+            return 0u;
+        };
+        auto worker=h.create(1);
+        h.wait(worker);
+        check(bool(orphan),"worker could not submit I/O");
+        orphan(0,8);
+        h.close(worker);
+        check(h("SleepEx",{0,1})==0,"completion moved to unrelated thread");
+        orphan=h.api.io_apc(1,data);
+        auto copy=orphan;
+        orphan(0,8);
+        copy(995,0);
+        // Only a single APC can be posted by a given request.
+        for (unsigned i=1;i<16384;++i)
+            check(h.api.queue_io_apc(1,0,0,data),"duplicate asynchronous completion");
+        check(!h.api.queue_io_apc(1,0,0,data),"missing asynchronous completion");
+        h.api.request_stop();
+        check(!h.api.io_apc(1,data),"accepted I/O after shutdown");
+    }
+    orphan(995,0); // safe after the dispatcher's lifetime
+}
 
 void objects() {
     Harness h;
@@ -393,6 +435,7 @@ void shutdown() {
 int main() try {
     const auto start = Clock::now();
     objects();
+    asynchronous_io();
     suspended();
     workers();
     conditions();

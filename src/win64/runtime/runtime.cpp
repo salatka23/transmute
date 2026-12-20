@@ -37,7 +37,10 @@ Runtime::Runtime(Launch options)
     streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
+    file_api_.bind_events([this](Va handle) { return threads_.io_event(handle); },
+        [this](Va callback,Va overlap) { return threads_.io_apc(callback,overlap); });
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
+        if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
         return process_.wait_source(handle,std::move(wake));
     });
     stats_.events = options_.events.size();
