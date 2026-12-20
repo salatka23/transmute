@@ -748,6 +748,20 @@ void heaps_and_use_resource(Fixture& f) {
     require(placed_tex != 0 && f.send(placed_tex, "heap") == heap && f.send(placed_tex, "heapOffset") == tex_offset,
             "placed MTLTexture reports real -[MTLTexture heap] and non-zero heapOffset");
 
+    Address placed_as = 0;
+    if (f.send(d, "supportsRaytracing") == 1) {
+        alchemy::CallRegs as_req{};
+        as_req.x[2] = 4096;
+        const auto as_sa = f.objc.send(d, "heapAccelerationStructureSizeAndAlignWithSize:", as_req);
+        require(as_sa.x0 >= 4096 && as_sa.x1 >= 1, "heapAccelerationStructureSizeAndAlignWithSize: returns valid size and alignment");
+        const auto as_align = std::max<std::uint64_t>(as_sa.x1, 4096);
+        const auto as_offset = ((tex_offset + std::max<std::uint64_t>(tex_sa.x0, 4096) + as_align - 1) / as_align) * as_align;
+        placed_as = f.send(heap, "newAccelerationStructureWithSize:offset:", {as_sa.x0, as_offset});
+        require(placed_as != 0 && f.send(placed_as, "heap") == heap && f.send(placed_as, "heapOffset") == as_offset &&
+                    f.send(placed_as, "size") >= 4096,
+                "placed MTLAccelerationStructure reports real heap, heapOffset, and size");
+    }
+
     // useResource:usage: and useHeap: retain resources on the command buffer even if released before commit.
     const auto error = f.block(8);
     const auto lib = f.send(d, "newLibraryWithSource:options:error:", {f.cf.string(R"(
@@ -786,6 +800,7 @@ kernel void copy_indirect(constant Args& a [[buffer(0)]]) { a.dst[0] = a.src[0] 
     static_cast<void>(f.send(cb, "waitUntilCompleted"));
     require(f.send(cb, "status") == 4 && f.engine.read32(f.send(dst, "contents")) == 42,
             "useResource: keeps bindless buffer alive past pre-commit release");
+    if (placed_as) static_cast<void>(f.send(placed_as, "release"));
     for (const auto o : {placed_tex, placed_buf, heap, arg_enc, arg_buf, dst, pipe, fn, lib, queue})
         static_cast<void>(f.send(o, "release"));
 }

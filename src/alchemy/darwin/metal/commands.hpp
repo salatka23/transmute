@@ -174,6 +174,10 @@ public:
     void set_texture(Stage stage, std::uint32_t index, std::shared_ptr<Texture> texture);
     void set_sampler(Stage stage, std::uint32_t index, std::shared_ptr<Sampler> sampler);
     void set_acceleration_structure(Stage stage, std::uint32_t index, std::shared_ptr<AccelerationStructure> acceleration_structure);
+    // Resident resources for argument buffers / device pointers (useResource:/useHeap:).
+    void use_resource(std::shared_ptr<Buffer> buffer, std::uint64_t usage, std::uint64_t stages = 0);
+    void use_resource(std::shared_ptr<Texture> texture, std::uint64_t usage, std::uint64_t stages = 0);
+    void use_heap(std::shared_ptr<Heap> heap, std::uint64_t stages = 0);
 
     // Render state.
     void set_render_pipeline(std::shared_ptr<RenderPipeline> pipeline);
@@ -396,8 +400,10 @@ private:
     // dispatch the translator's commands describe.
     [[nodiscard]] json::Value foreign_state(bool render);
     void foreign_bind(air::ForeignPipeline& pipeline, const json::Value& plan, const json::Value& state,
-                      const json::Value& ranges, VkPipelineBindPoint point);
+                      const json::Value& ranges, const json::Value& descriptor_bytes, VkPipelineBindPoint point);
     void foreign_push(air::ForeignPipeline& pipeline, const json::Value& writes);
+    void foreign_push_holes(air::ForeignPipeline& pipeline, const json::Value& holes, VkDeviceAddress root_table,
+                            VkDeviceAddress exec_status, VkDeviceAddress region_record);
     // `indirect`: the arguments buffer of an indirect draw/dispatch (token 2
     // in the translator's call; the index buffer is token 1).
     void foreign_draw(std::uint32_t primitive, const json::Value& draw, const std::shared_ptr<Buffer>& index_buffer,
@@ -489,6 +495,14 @@ private:
     // Compute encoder state.
     bool concurrent_{};
     bool dispatched_{};
+    struct UsedResourceEntry {
+        std::shared_ptr<Buffer> buffer;
+        std::shared_ptr<Texture> texture;
+        std::shared_ptr<Heap> heap;
+        std::uint64_t usage{};
+        std::uint64_t stages{};
+    };
+    std::vector<UsedResourceEntry> used_resources_;
     std::shared_ptr<ComputePipeline> compute_pipeline_;
     StageState compute_stage_;
     std::vector<std::uint32_t> threadgroup_memory_;

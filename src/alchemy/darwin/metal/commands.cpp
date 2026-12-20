@@ -923,6 +923,7 @@ void CommandBuffer::begin_render(const RenderPass& pass) {
     write_samples(pass.samples.start, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
     end_samples_ = pass.samples.end;
     pass_ = pass;
+    used_resources_.clear();
     raster_variant_ = 0;
     for (const auto& color : pass.colors) { prepare_texture(color.texture); prepare_texture(color.resolve_texture); }
     prepare_texture(pass.depth.texture);
@@ -1177,6 +1178,7 @@ void CommandBuffer::begin_compute(bool concurrent, EncoderSamples samples) {
     compute_pipeline_.reset();
     foreign_compute_.reset();
     compute_stage_ = StageState{};
+    used_resources_.clear();
     threadgroup_memory_.clear();
     bound_pipeline_ = VK_NULL_HANDLE;
     bound_layout_ = VK_NULL_HANDLE;
@@ -1210,7 +1212,27 @@ void CommandBuffer::end_encoding() {
         end_samples_.clear();
     }
     if (encoder_ == EncoderKind::compute) compute_pipeline_.reset();
+    used_resources_.clear();
     encoder_ = EncoderKind::none;
+}
+
+void CommandBuffer::use_resource(std::shared_ptr<Buffer> buffer, std::uint64_t usage, std::uint64_t stages) {
+    if (!buffer) return;
+    retain(buffer);
+    used_resources_.push_back({std::move(buffer), {}, {}, usage, stages});
+}
+
+void CommandBuffer::use_resource(std::shared_ptr<Texture> texture, std::uint64_t usage, std::uint64_t stages) {
+    if (!texture) return;
+    retain(texture);
+    used_resources_.push_back({{}, std::move(texture), {}, usage, stages});
+}
+
+void CommandBuffer::use_heap(std::shared_ptr<Heap> heap, std::uint64_t stages) {
+    if (!heap) return;
+    retain(heap);
+    if (heap->placement) retain(heap->placement);
+    used_resources_.push_back({{}, {}, std::move(heap), 3, stages});
 }
 
 void CommandBuffer::push_debug_group(const std::string& name) {
@@ -2418,6 +2440,7 @@ void CommandBuffer::execute_gpu_commands(const IndirectCommandBuffer& commands, 
             retain(preprocess);
         }
         VkGeneratedCommandsInfoEXT gen{VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT};
+        gen.pNext = &pipe_info;
         gen.shaderStages = stages;
         gen.indirectCommandsLayout = icl;
         gen.indirectAddress = gpu->address + std::uint64_t{first} * stride;

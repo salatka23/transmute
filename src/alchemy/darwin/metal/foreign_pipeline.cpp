@@ -118,8 +118,10 @@ VkSamplerCreateInfo sampler_create_info(const json::Value& desc, VkSamplerReduct
 }
 
 ForeignPipeline::ForeignPipeline(std::shared_ptr<Device> owner, std::shared_ptr<const Pipeline> translated,
-                                 std::shared_ptr<const Library> library, json::Value descriptor)
-    : device(std::move(owner)), pipeline(std::move(translated)), library_(std::move(library)), descriptor_(std::move(descriptor)) {
+                                 std::shared_ptr<const Library> library, json::Value descriptor,
+                                 std::vector<std::shared_ptr<const DynamicLibrary>> preloaded)
+    : device(std::move(owner)), pipeline(std::move(translated)), library_(std::move(library)),
+      descriptor_(std::move(descriptor)), preloaded_(std::move(preloaded)) {
     auto& d = *device;
     const auto& info = pipeline->info();
     check_supported(info);
@@ -233,8 +235,8 @@ ForeignPipeline::Planned ForeignPipeline::plan(const json::Value& state) {
     if (!compiled) {
         auto descriptor = descriptor_;
         descriptor.set("variant", variant);
-        auto translated = std::make_shared<const Pipeline>(TranslatorDevice::of(*device), *library_, descriptor);
-        compiled = std::make_shared<ForeignPipeline>(device, std::move(translated), library_, std::move(descriptor));
+        auto translated = std::make_shared<const Pipeline>(TranslatorDevice::of(*device), *library_, descriptor, preloaded_);
+        compiled = std::make_shared<ForeignPipeline>(device, std::move(translated), library_, std::move(descriptor), preloaded_);
     }
     return compiled->plan(state);
 }

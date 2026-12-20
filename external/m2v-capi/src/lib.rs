@@ -23,10 +23,10 @@ use std::ptr;
 use ash::vk::{self as avk, Handle};
 use metal2vulkan::bind::{BindState, BindingPlan, Dispatch, DrawCall};
 use metal2vulkan::device::{ApiVersion, Device, DeviceDescription, DevicePolicy};
-use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, Library};
+use metal2vulkan::library::{DynamicLibrary, FunctionConstantValue, FunctionConstantValues, Library, LibraryType};
 use metal2vulkan::metal::{self, DataType, PixelFormat};
 use metal2vulkan::pipeline::{
-    ColorAttachmentDescriptor, ComputePipeline, ComputePipelineDescriptor, FunctionDescriptor,
+    ColorAttachmentDescriptor, ComputePipeline, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor,
     RenderPipeline, RenderPipelineDescriptor, Stage, StageModule, StageSource, VertexDescriptor,
 };
 use metal2vulkan::Budget;
@@ -508,7 +508,51 @@ pub unsafe extern "C" fn m2v_library_json(library: *const M2vLibrary) -> *mut c_
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn m2v_library_metadata_json(library: *const M2vLibrary) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let l = borrow(library, "library")?;
+        let ty = match l.0.library_type() {
+            LibraryType::Dynamic => "Dynamic",
+            _ => "Executable",
+        };
+        let deps: Vec<&str> = l.0.dependencies().collect();
+        Ok(out_string(&json!({
+            "type": ty,
+            "install_name": l.0.install_name(),
+            "dependencies": deps,
+        })))
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn m2v_library_destroy(library: *mut M2vLibrary) {
+    if !library.is_null() {
+        drop(Box::from_raw(library));
+    }
+}
+
+pub struct M2vDynamicLibrary(DynamicLibrary);
+
+#[no_mangle]
+pub unsafe extern "C" fn m2v_dynamic_library_create(library: *const M2vLibrary) -> *mut M2vDynamicLibrary {
+    guarded(ptr::null_mut(), || {
+        let l = borrow(library, "library")?;
+        let budget = Budget::standard();
+        let dyn_lib = DynamicLibrary::new(l.0.clone(), &budget)?;
+        Ok(handle(M2vDynamicLibrary(dyn_lib)))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn m2v_dynamic_library_install_name(library: *const M2vDynamicLibrary) -> *mut c_char {
+    guarded(ptr::null_mut(), || {
+        let l = borrow(library, "dynamic_library")?;
+        Ok(out_string(&json!(l.0.install_name())))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn m2v_dynamic_library_destroy(library: *mut M2vDynamicLibrary) {
     if !library.is_null() {
         drop(Box::from_raw(library));
     }
@@ -599,12 +643,15 @@ fn color_attachment(v: &Value) -> Result<(usize, ColorAttachmentDescriptor), Fai
     Ok((index, c))
 }
 
-fn compile(device: &Device, library: &Library, desc: &Value) -> Result<M2vPipeline, Failure> {
+fn compile(device: &Device, library: &Library, desc: &Value, dynamic_libraries: &DynamicLibraries) -> Result<M2vPipeline, Failure> {
     let budget = Budget::standard();
     match desc.get("kind").and_then(Value::as_str) {
         Some("compute") => {
-            let kernel = function(library, desc, "function", "constants")?
+            let mut kernel = function(library, desc, "function", "constants")?
                 .ok_or_else(|| Failure::invalid("compute pipeline without `function`"))?;
+            if !dynamic_libraries.is_empty() {
+                kernel = kernel.with_libraries(dynamic_libraries.clone());
+            }
             let source = match desc.get("variant") {
                 Some(v) if !v.is_null() => {
                     let variant: metal2vulkan::cache::VariantKey = serde_json::from_value(v.clone())?;
@@ -625,10 +672,18 @@ fn compile(device: &Device, library: &Library, desc: &Value) -> Result<M2vPipeli
             Ok(M2vPipeline::Compute(Box::new(device.compile_compute_pipeline(&d, &budget)?)))
         }
         Some("render") => {
-            let vertex = function(library, desc, "vertex", "vertex_constants")?
+            let mut vertex = function(library, desc, "vertex", "vertex_constants")?
                 .ok_or_else(|| Failure::invalid("render pipeline without `vertex`"))?;
+            if !dynamic_libraries.is_empty() {
+                vertex = vertex.with_libraries(dynamic_libraries.clone());
+            }
             let mut d = RenderPipelineDescriptor::new(StageSource::Function(vertex));
-            d.fragment = function(library, desc, "fragment", "fragment_constants")?.map(StageSource::Function);
+            d.fragment = function(library, desc, "fragment", "fragment_constants")?.map(|mut f| {
+                if !dynamic_libraries.is_empty() {
+                    f = f.with_libraries(dynamic_libraries.clone());
+                }
+                StageSource::Function(f)
+            });
             if let Some(list) = desc.get("color_attachments").and_then(Value::as_array) {
                 for c in list {
                     let (index, attachment) = color_attachment(c)?;
@@ -685,7 +740,38 @@ pub unsafe extern "C" fn m2v_pipeline_compile(
         let d = borrow(device, "device")?;
         let l = borrow(library, "library")?;
         let desc = json_arg(descriptor_json, "descriptor_json")?;
-        Ok(handle(compile(&d.device, &l.0, &desc)?))
+        let empty = DynamicLibraries::new();
+        Ok(handle(compile(&d.device, &l.0, &desc, &empty)?))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn m2v_pipeline_compile_with_dynamic_libraries(
+    device: *const M2vDevice,
+    library: *const M2vLibrary,
+    descriptor_json: *const c_char,
+    preloaded: *const *const M2vDynamicLibrary,
+    preloaded_count: usize,
+) -> *mut M2vPipeline {
+    guarded(ptr::null_mut(), || {
+        let d = borrow(device, "device")?;
+        let l = borrow(library, "library")?;
+        let desc = json_arg(descriptor_json, "descriptor_json")?;
+        let mut dyn_libs = DynamicLibraries::new();
+        if preloaded_count > 0 {
+            if preloaded.is_null() {
+                return Err(Failure::invalid("preloaded is null with non-zero count"));
+            }
+            for i in 0..preloaded_count {
+                let item = borrow(*preloaded.add(i), "preloaded dynamic library")?;
+                let name = item.0.install_name();
+                if !name.is_empty() {
+                    dyn_libs.loaded.entry(name.to_owned()).or_insert_with(|| item.0.clone());
+                }
+                dyn_libs.preloaded.push(item.0.clone());
+            }
+        }
+        Ok(handle(compile(&d.device, &l.0, &desc, &dyn_libs)?))
     })
 }
 

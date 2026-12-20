@@ -49,6 +49,7 @@ private:
 
 struct DeviceHandle;
 struct LibraryHandle;
+struct DynamicLibraryHandle;
 struct PipelineHandle;
 struct PlanHandle;
 
@@ -88,17 +89,44 @@ public:
     [[nodiscard]] const json::Value& functions() const noexcept { return functions_; }
     // The function `name` of functions(), or null.
     [[nodiscard]] const json::Value* function(std::string_view name) const;
+    [[nodiscard]] bool is_dynamic() const noexcept { return dynamic_; }
+    [[nodiscard]] const std::string& install_name() const noexcept { return install_name_; }
+    [[nodiscard]] const std::vector<std::string>& dependencies() const noexcept { return dependencies_; }
+    [[nodiscard]] const std::vector<std::uint8_t>& raw_bytes() const noexcept { return bytes_; }
 
 private:
     LibraryHandle* handle_{};
     json::Value functions_;
+    bool dynamic_{};
+    std::string install_name_;
+    std::vector<std::string> dependencies_;
+    std::vector<std::uint8_t> bytes_;
+};
+
+// A validated precompiled dynamic library (MTLDynamicLibrary).
+class DynamicLibrary {
+public:
+    explicit DynamicLibrary(std::shared_ptr<const Library> library);
+    ~DynamicLibrary();
+    DynamicLibrary(const DynamicLibrary&) = delete;
+    DynamicLibrary& operator=(const DynamicLibrary&) = delete;
+
+    [[nodiscard]] DynamicLibraryHandle* handle() const noexcept { return handle_; }
+    [[nodiscard]] const std::shared_ptr<const Library>& library() const noexcept { return library_; }
+    [[nodiscard]] const std::string& install_name() const noexcept { return install_name_; }
+
+private:
+    std::shared_ptr<const Library> library_;
+    DynamicLibraryHandle* handle_{};
+    std::string install_name_;
 };
 
 // A compiled pipeline: SPIR-V per stage and the facts to create and bind it.
 class Pipeline {
 public:
     // `descriptor` as m2v_pipeline_compile documents (external/m2v-capi/include/m2v_capi.h).
-    Pipeline(const TranslatorDevice& device, const Library& library, const json::Value& descriptor);
+    Pipeline(const TranslatorDevice& device, const Library& library, const json::Value& descriptor,
+             std::span<const std::shared_ptr<const DynamicLibrary>> preloaded = {});
     ~Pipeline();
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;

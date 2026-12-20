@@ -1129,6 +1129,16 @@ std::shared_ptr<AccelerationStructure> AccelerationStructure::create(std::shared
     return result;
 }
 
+std::shared_ptr<AccelerationStructure> AccelerationStructure::create_placed(std::shared_ptr<PlacementMemory> placement,
+                                                                            VkDeviceSize offset, std::uint64_t size) {
+    if (!placement->device->acceleration_structure)
+        throw VulkanError("Alchemy Metal: acceleration structures need VK_KHR_acceleration_structure");
+    const std::uint64_t aligned = (std::max<std::uint64_t>(size, 256) + 255) & ~std::uint64_t{255};
+    std::shared_ptr<AccelerationStructure> result(new AccelerationStructure(placement->device, aligned));
+    result->storage = Buffer::create_placed(std::move(placement), offset, aligned, {StorageMode::private_, 0});
+    return result;
+}
+
 namespace {
 std::mutex g_accel_slot_mutex;
 std::map<std::pair<const Device*, std::uint32_t>, std::uint64_t> g_accel_slot_addresses;

@@ -420,6 +420,8 @@ struct AccelerationStructureTriangleGeometry {
 class AccelerationStructure {
 public:
     static std::shared_ptr<AccelerationStructure> create(std::shared_ptr<Device> device, std::uint64_t size);
+    static std::shared_ptr<AccelerationStructure> create_placed(std::shared_ptr<PlacementMemory> placement,
+                                                                VkDeviceSize offset, std::uint64_t size);
     ~AccelerationStructure();
     AccelerationStructure(const AccelerationStructure&) = delete;
     AccelerationStructure& operator=(const AccelerationStructure&) = delete;

@@ -329,7 +329,29 @@ kernel void archived(device uint* out [[buffer(0)]], uint i [[thread_position_in
     const auto empty = make(f, "MTLBinaryArchiveDescriptor");
     const auto archive = f.send(d, "newBinaryArchiveWithDescriptor:error:", {empty, error});
     require(archive != 0, "an empty archive");
+    // MTLPipelineOptionFailOnBinaryArchiveMiss (4): fails when archive has no data, succeeds after adding.
+    {
+        const std::array<Address, 1> items{archive};
+        const auto empty_arr = f.cf.array(items);
+        static_cast<void>(f.send(pipeline, "setBinaryArchives:", {empty_arr}));
+        f.engine.write64(error, 0);
+        require(f.send(d, "newComputePipelineStateWithDescriptor:options:reflection:error:", {pipeline, 4, 0, error}) == 0 &&
+                    f.engine.read64(error) != 0,
+                "MTLPipelineOptionFailOnBinaryArchiveMiss fails on empty archive");
+        static_cast<void>(f.send(empty_arr, "release"));
+    }
     require(f.send(archive, "addComputePipelineFunctionsWithDescriptor:error:", {pipeline, error}) == 1, "a compute pipeline is added");
+    {
+        const std::array<Address, 1> items{archive};
+        const auto populated_arr = f.cf.array(items);
+        static_cast<void>(f.send(pipeline, "setBinaryArchives:", {populated_arr}));
+        f.engine.write64(error, 0);
+        const auto hit = f.send(d, "newComputePipelineStateWithDescriptor:options:reflection:error:", {pipeline, 4, 0, error});
+        require(hit != 0, "MTLPipelineOptionFailOnBinaryArchiveMiss succeeds when archive has data");
+        static_cast<void>(f.send(hit, "release"));
+        static_cast<void>(f.send(populated_arr, "release"));
+        static_cast<void>(f.send(pipeline, "setBinaryArchives:", {0}));
+    }
     f.engine.write64(error, 0);
     require(f.send(archive, "addMeshRenderPipelineFunctionsWithDescriptor:error:", {make(f, "MTLBinaryArchiveDescriptor"), error}) == 0,
             "a mesh pipeline is refused");
@@ -422,27 +444,12 @@ kernel void tier2(constant Material& m [[buffer(0)]], uint i [[thread_position_i
         static_cast<void>(f.send(object, "release"));
 }
 
-// Documented refusals: a dynamic library (supportsDynamicLibraries is NO)
-// fails with MTLLibraryErrorUnsupported, and a texture of a pixel format the
-// device has no format for (ASTC) is nil.
+// Documented refusals: a texture of a pixel format the device has no format for
+// (ASTC) is nil, and tile/nil mesh render pipelines fail with MTLLibraryErrorUnsupported.
 void refusals(Fixture& f) {
     const auto d = device(f);
     if (!d) { std::cout << "  no Metal device (no Vulkan 1.3 GPU): skipped\n"; return; }
     const auto error = f.block(8);
-    const auto options = make(f, "MTLCompileOptions");
-    static_cast<void>(f.send(options, "setLibraryType:", {1}));   // MTLLibraryTypeDynamic
-    const auto library = f.send(d, "newLibraryWithSource:options:error:",
-                                {f.cf.string("kernel void k(device uint* p [[buffer(0)]]) { p[0] = 1; }\n"), options, error});
-    require(library == 0 && f.engine.read64(error) != 0 && f.send(f.engine.read64(error), "code") == 1,
-            "a dynamic library fails with MTLLibraryErrorUnsupported");
-    require(!f.send(d, "supportsDynamicLibraries"), "unsupported dynamic linking must not be advertised");
-    for (const auto* selector : {"newDynamicLibrary:error:", "newDynamicLibraryWithURL:error:"}) {
-        f.engine.write64(error, 0);
-        require(!f.send(d, selector, {0, error}), "cannot create a dynamic library");
-        const auto failure = f.engine.read64(error);
-        require(failure && f.cf.utf8(f.send(failure, "domain")) == "MTLDynamicLibraryDomain" &&
-                    f.send(failure, "code") == 5, "MTLDynamicLibraryErrorUnsupported");
-    }
     const auto descriptor = make(f, "MTLTextureDescriptor");
     static_cast<void>(f.send(descriptor, "setPixelFormat:", {204}));   // MTLPixelFormatASTC_4x4_LDR
     static_cast<void>(f.send(descriptor, "setWidth:", {16}));
@@ -456,6 +463,139 @@ void refusals(Fixture& f) {
                     f.send(f.engine.read64(error), "code") == 1,
                 std::string(selector) + " refuses with an error");
     }
+}
+
+// MTLDynamicLibrary: compilation with MTLLibraryTypeDynamic + installName,
+// validation errors (missing installName, non-dynamic library, missing URL),
+// serializeToURL:/newDynamicLibraryWithURL: round-trip, and compute execution
+// via both MTLCompileOptions.libraries and preloadedLibraries.
+void dynamic_libraries(Fixture& f) {
+    const auto d = device(f);
+    if (!d) { std::cout << "  no Metal device (no Vulkan 1.3 GPU): skipped\n"; return; }
+    require(f.send(d, "supportsDynamicLibraries") == 1, "supportsDynamicLibraries is YES");
+    const auto error = f.block(8);
+
+    // Dynamic library without installName fails with MTLLibraryErrorCompileFailure (3).
+    const auto bad_opts = make(f, "MTLCompileOptions");
+    static_cast<void>(f.send(bad_opts, "setLibraryType:", {1}));   // MTLLibraryTypeDynamic
+    f.engine.write64(error, 0);
+    const auto missing_name = f.send(d, "newLibraryWithSource:options:error:",
+                                     {f.cf.string("#include <metal_stdlib>\nusing namespace metal;\nuint helper_mul(uint x) { return x * 5u; }\n"),
+                                      bad_opts, error});
+    require(missing_name == 0 && f.engine.read64(error) != 0 && f.send(f.engine.read64(error), "code") == 3,
+            "MTLLibraryTypeDynamic without installName fails with CompileFailure");
+
+    // Non-dynamic library refused by newDynamicLibrary:error:.
+    f.engine.write64(error, 0);
+    const auto exec_lib = f.send(d, "newLibraryWithSource:options:error:",
+                                 {f.cf.string("#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device uint* p [[buffer(0)]]) { p[0] = 1; }\n"),
+                                  0, error});
+    require(exec_lib != 0 && f.send(exec_lib, "type") == 0, "executable library has type 0");
+    f.engine.write64(error, 0);
+    require(f.send(d, "newDynamicLibrary:error:", {exec_lib, error}) == 0 &&
+                f.engine.read64(error) != 0 &&
+                f.cf.utf8(f.send(f.engine.read64(error), "domain")) == "MTLDynamicLibraryDomain" &&
+                f.send(f.engine.read64(error), "code") == 2,
+            "newDynamicLibrary: rejects executable MTLLibrary with MTLDynamicLibraryDomain code 2");
+
+    // Valid MTLLibraryTypeDynamic + installName -> MTLDynamicLibrary.
+    const auto dyn_opts = make(f, "MTLCompileOptions");
+    static_cast<void>(f.send(dyn_opts, "setLibraryType:", {1}));
+    static_cast<void>(f.send(dyn_opts, "setInstallName:", {f.cf.string("@executable_path/libhelper.metallib")}));
+    f.engine.write64(error, 0);
+    const auto dyn_src_lib = f.send(d, "newLibraryWithSource:options:error:",
+                                    {f.cf.string("#include <metal_stdlib>\nusing namespace metal;\nuint helper_scale(uint x) { return x * 7u + 3u; }\n"),
+                                     dyn_opts, error});
+    require(dyn_src_lib != 0 && f.send(dyn_src_lib, "type") == 1 &&
+                f.cf.utf8(f.send(dyn_src_lib, "installName")) == "@executable_path/libhelper.metallib",
+            "dynamic MTLLibrary compiles and reports type=1 and installName");
+    f.engine.write64(error, 0);
+    const auto dyn = f.send(d, "newDynamicLibrary:error:", {dyn_src_lib, error});
+    require(dyn != 0 && f.send(dyn, "device") == d &&
+                f.cf.utf8(f.send(dyn, "installName")) == "@executable_path/libhelper.metallib",
+            "newDynamicLibrary:error: succeeds and preserves installName");
+
+    // Serialize to URL and reload via newDynamicLibraryWithURL:error:.
+#ifdef _WIN32
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
+    const auto host_path = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) /
+                           ("alchemy_metal_dylib_" + std::to_string(pid) + ".metallib");
+    std::filesystem::remove(host_path);
+    std::string guest_path = host_path.generic_string();
+    if (f.process.map_guest_path && !host_path.root_name().empty()) {
+        std::string rest = host_path.relative_path().generic_string();
+        guest_path = std::string("/Volumes/") + host_path.root_name().string()[0] + "/" + rest;
+    }
+    const auto url = f.send(f.objc.find_class("NSURL"), "fileURLWithPath:", {f.cf.string(guest_path)});
+    f.engine.write64(error, 0);
+    require(f.send(dyn, "serializeToURL:error:", {url, error}) == 1 && std::filesystem::exists(host_path),
+            "MTLDynamicLibrary serializeToURL:error: writes file");
+    f.engine.write64(error, 0);
+    const auto reloaded = f.send(d, "newDynamicLibraryWithURL:error:", {url, error});
+    require(reloaded != 0 && f.cf.utf8(f.send(reloaded, "installName")) == "@executable_path/libhelper.metallib",
+            "newDynamicLibraryWithURL:error: reloads serialized dynamic library");
+    std::filesystem::remove(host_path);
+
+    // Missing URL fails with MTLDynamicLibraryErrorInvalidFile (1).
+    f.engine.write64(error, 0);
+    const auto missing_url = f.send(f.objc.find_class("NSURL"), "fileURLWithPath:", {f.cf.string(guest_path + ".missing")});
+    require(f.send(d, "newDynamicLibraryWithURL:error:", {missing_url, error}) == 0 &&
+                f.engine.read64(error) != 0 &&
+                f.cf.utf8(f.send(f.engine.read64(error), "domain")) == "MTLDynamicLibraryDomain" &&
+                f.send(f.engine.read64(error), "code") == 1,
+            "newDynamicLibraryWithURL:error: fails with InvalidFile on missing file");
+
+    // Link via allowReferencingUndefinedSymbols + MTLComputePipelineDescriptor.preloadedLibraries and run on GPU.
+    const auto consumer_opts = make(f, "MTLCompileOptions");
+    static_cast<void>(f.send(consumer_opts, "setAllowReferencingUndefinedSymbols:", {1}));
+    f.engine.write64(error, 0);
+    const auto consumer_lib = f.send(d, "newLibraryWithSource:options:error:", {f.cf.string(R"(
+#include <metal_stdlib>
+using namespace metal;
+extern uint helper_scale(uint x);
+kernel void call_dyn(device uint* out [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    out[id] = helper_scale(id);
+}
+)"), consumer_opts, error});
+    require(consumer_lib != 0, "consumer library with allowReferencingUndefinedSymbols compiles");
+    const auto consumer_fn = f.send(consumer_lib, "newFunctionWithName:", {f.cf.string("call_dyn")});
+    require(consumer_fn != 0, "consumer function handle obtained");
+
+    const auto pipe_desc = make(f, "MTLComputePipelineDescriptor");
+    static_cast<void>(f.send(pipe_desc, "setComputeFunction:", {consumer_fn}));
+    // Also verify driverCompilerOptions property round-trips on MTLComputePipelineDescriptor.
+    static_cast<void>(f.send(pipe_desc, "setDriverCompilerOptions:", {f.cf.string("opt")}));
+    require(f.cf.utf8(f.send(pipe_desc, "driverCompilerOptions")) == "opt", "driverCompilerOptions round-trips");
+    const std::array<Address, 1> pre_items{reloaded};
+    const auto pre_arr = f.cf.array(pre_items);
+    static_cast<void>(f.send(pipe_desc, "setPreloadedLibraries:", {pre_arr}));
+    f.engine.write64(error, 0);
+    const auto pipe = f.send(d, "newComputePipelineStateWithDescriptor:options:reflection:error:", {pipe_desc, 0, 0, error});
+    require(pipe != 0, "compute pipeline links preloadedLibraries");
+
+    const auto out_buf = f.send(d, "newBufferWithLength:options:", {16, 0});
+    const auto queue = f.send(d, "newCommandQueue");
+    const auto cb = f.send(queue, "commandBuffer");
+    const auto enc = f.send(cb, "computeCommandEncoder");
+    static_cast<void>(f.send(enc, "setComputePipelineState:", {pipe}));
+    static_cast<void>(f.send(enc, "setBuffer:offset:atIndex:", {out_buf, 0, 0}));
+    const auto grid = f.block(24), tg = f.block(24);
+    f.engine.write64(grid, 4); f.engine.write64(grid + 8, 1); f.engine.write64(grid + 16, 1);
+    f.engine.write64(tg, 4); f.engine.write64(tg + 8, 1); f.engine.write64(tg + 16, 1);
+    static_cast<void>(f.send(enc, "dispatchThreads:threadsPerThreadgroup:", {grid, tg}));
+    static_cast<void>(f.send(enc, "endEncoding"));
+    static_cast<void>(f.send(cb, "commit"));
+    static_cast<void>(f.send(cb, "waitUntilCompleted"));
+    const auto ptr = f.send(out_buf, "contents");
+    require(f.send(cb, "status") == 4 && f.engine.read32(ptr) == 3 && f.engine.read32(ptr + 4) == 10 &&
+                f.engine.read32(ptr + 8) == 17 && f.engine.read32(ptr + 12) == 24,
+            "compute pipeline linked against MTLDynamicLibrary executes correctly on GPU");
+
+    for (const auto o : {queue, out_buf, pipe, pre_arr, consumer_fn, consumer_lib, reloaded, dyn, dyn_src_lib, exec_lib})
+        static_cast<void>(f.send(o, "release"));
 }
 
 Address global_block(Fixture& f, std::string name, transmute::GuestCallHandler handler) {
@@ -497,6 +637,31 @@ kernel void add_ten(device uint* out [[buffer(0)]]) { out[0] = 32u + 10u; }
             "async newLibraryWithSource:options:completionHandler: succeeds");
     const auto fn = f.send(async_lib.load(), "newFunctionWithName:", {f.cf.string("add_ten")});
     require(fn != 0, "async library yields kernel function");
+
+    // Descriptor-based function creation (sync intersection & async function descriptor completion handlers).
+    const auto fn_desc = make(f, "MTLFunctionDescriptor");
+    static_cast<void>(f.send(fn_desc, "setName:", {f.cf.string("add_ten")}));
+    const auto desc_err = f.block(8);
+    f.engine.write64(desc_err, 0);
+    const auto isect_fn = f.send(async_lib.load(), "newIntersectionFunctionWithDescriptor:error:", {fn_desc, desc_err});
+    require(isect_fn != 0 && f.engine.read64(desc_err) == 0,
+            "newIntersectionFunctionWithDescriptor:error: resolves function");
+    static_cast<void>(f.send(isect_fn, "release"));
+    static std::atomic<Address> async_desc_fn{0}, async_desc_err{0};
+    static std::atomic<bool> desc_done{false};
+    async_desc_fn = 0; async_desc_err = 0; desc_done = false;
+    const auto desc_block = global_block(f, "_alchemy_test_async_fn_desc_cb", [&f](transmute::CpuState& s, transmute::GuestMemory&) {
+        async_desc_fn = s.x[1] ? f.send(s.x[1], "retain") : 0;
+        async_desc_err = s.x[2];
+        desc_done = true;
+    });
+    static_cast<void>(f.send(async_lib.load(), "newFunctionWithDescriptor:completionHandler:", {fn_desc, desc_block}));
+    const auto desc_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!desc_done.load() && std::chrono::steady_clock::now() < desc_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(desc_done.load() && async_desc_fn.load() != 0 && async_desc_err.load() == 0,
+            "newFunctionWithDescriptor:completionHandler: resolves function asynchronously");
+    static_cast<void>(f.send(async_desc_fn.load(), "release"));
 
     static std::atomic<Address> async_pipe{0}, async_refl{0}, async_pipe_err{0};
     static std::atomic<bool> pipe_done{false};
@@ -580,6 +745,7 @@ kernel void fc_main(device uint* out [[buffer(0)]]) { out[0] = kFlag ? kScale : 
 int main() {
     return run("metal libraries", {{"libraries and argument buffers", libraries}, {"reflection", reflection},
                                     {"precompiled libraries", precompiled}, {"binary archives", archives},
+                                    {"dynamic libraries", dynamic_libraries},
                                     {"refusals", refusals}, {"tier 2 argument buffers", tier2_arguments},
                                     {"async compilation", async_compilation}});
 }

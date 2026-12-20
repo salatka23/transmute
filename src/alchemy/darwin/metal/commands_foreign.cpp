@@ -118,6 +118,54 @@ ForeignSamplers& foreign_samplers(Device& device) {
     });
 }
 
+// Neutral sink buffer (64 KiB) and ExecutionStatus buffer (256 B) for translated
+// pipelines that read resident root tables or track resident-set misses.
+struct ForeignRuntimeBuffers {
+    static constexpr VkDeviceSize sink_size = 65536;
+    static constexpr VkDeviceSize status_offset = sink_size;
+    static constexpr VkDeviceSize total_size = sink_size + 256;
+    Device* device{};
+    VkBuffer buffer{};
+    Allocation memory;
+    VkDeviceAddress sink_address{};
+    VkDeviceAddress status_address{};
+    void cleanup() {
+        if (buffer) {
+            device->vk.vkDestroyBuffer(device->device, buffer, nullptr);
+            buffer = VK_NULL_HANDLE;
+        }
+        if (memory.memory) device->free(memory);
+    }
+};
+
+ForeignRuntimeBuffers& foreign_runtime_buffers(Device& device) {
+    return device.extension<ForeignRuntimeBuffers>("air-runtime-buffers", [&device] {
+        auto made = std::make_shared<ForeignRuntimeBuffers>();
+        made->device = &device;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = ForeignRuntimeBuffers::total_size;
+        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(device.vk.vkCreateBuffer(device.device, &info, nullptr, &made->buffer), "vkCreateBuffer");
+        VkMemoryRequirements req{};
+        device.vk.vkGetBufferMemoryRequirements(device.device, made->buffer, &req);
+        made->memory = device.allocate(req, MemoryKind::host_visible, false);
+        check(device.vk.vkBindBufferMemory(device.device, made->buffer, made->memory.memory, made->memory.offset), "vkBindBufferMemory");
+        if (made->memory.mapped) std::memset(made->memory.mapped, 0, ForeignRuntimeBuffers::total_size);
+        VkBufferDeviceAddressInfo addr{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        addr.buffer = made->buffer;
+        made->sink_address = device.vk.vkGetBufferDeviceAddress(device.device, &addr);
+        made->status_address = made->sink_address + ForeignRuntimeBuffers::status_offset;
+        return made;
+    });
+}
+
+void write_u64_le(std::uint8_t* dst, std::uint64_t value) {
+    std::memcpy(dst, &value, sizeof(value));
+}
+
 void unsupported_if(const json::Value& value, const char* what) {
     const bool present = !(value.is_null() || (value.is_array() && value.size() == 0) ||
                            (value.as_bool() && !*value.as_bool()));
@@ -207,6 +255,38 @@ json::Value CommandBuffer::foreign_state(bool render) {
         table(compute_stage_, "Kernel", true);
     }
     state.set("stages", std::move(stages));
+    if (!used_resources_.empty()) {
+        auto used = json::Value::array();
+        std::uint32_t token = 0;
+        for (const auto& u : used_resources_) {
+            auto entry = json::Value::object();
+            if (u.buffer) {
+                if (!u.buffer->address) continue;
+                entry.set("class", "Buffer");
+                entry.set("gpu_address", static_cast<std::uint64_t>(u.buffer->address));
+                entry.set("length", static_cast<std::uint64_t>(u.buffer->length));
+                entry.set("device_address", static_cast<std::uint64_t>(u.buffer->address));
+                entry.set("resource_id", nullptr);
+            } else if (u.heap) {
+                continue;
+            } else if (u.texture) {
+                auto cls = json::Value::object();
+                cls.set("Texture", texture_facts(*u.texture));
+                entry.set("class", std::move(cls));
+                entry.set("gpu_address", nullptr);
+                entry.set("length", static_cast<std::uint64_t>(0));
+                entry.set("device_address", nullptr);
+                entry.set("resource_id", nullptr);
+            } else {
+                continue;
+            }
+            entry.set("usage", u.usage);
+            entry.set("stages", render ? u.stages : std::uint64_t{0});
+            entry.set("token", token++);
+            used.push(std::move(entry));
+        }
+        state.set("used_resources", std::move(used));
+    }
     return state;
 }
 
@@ -246,7 +326,7 @@ VkImageView CommandBuffer::foreign_view(const std::shared_ptr<Texture>& texture,
 }
 
 void CommandBuffer::foreign_bind(air::ForeignPipeline& pipeline, const json::Value& plan, const json::Value& state,
-                                 const json::Value& ranges, VkPipelineBindPoint point) {
+                                 const json::Value& ranges, const json::Value& descriptor_bytes, VkPipelineBindPoint point) {
     static_cast<void>(state);
     const bool render = point == VK_PIPELINE_BIND_POINT_GRAPHICS;
     const auto stage_table = [&](const std::string& stage) -> StageState& {
@@ -352,6 +432,35 @@ void CommandBuffer::foreign_bind(air::ForeignPipeline& pipeline, const json::Val
             if (!blob.empty()) std::memcpy(memory.pointer, blob.data(), blob.size());
             buffer_infos.push_back({memory.buffer, memory.offset, std::max<std::size_t>(size, 16)});
             update.pBufferInfo = &buffer_infos.back();
+        } else if (kind == "ArgumentTable" || kind == "HandleTable") {
+            const json::Value* found = nullptr;
+            for (const auto& db : descriptor_bytes.items()) {
+                if (u32(db["set"], "descriptor_bytes set") == set && u32(db["binding"], "descriptor_bytes binding") == update.dstBinding) {
+                    found = &db["bytes"];
+                    break;
+                }
+            }
+            if (!found)
+                throw std::runtime_error("translated binding: missing descriptor_bytes for set " + std::to_string(set) +
+                                         " binding " + std::to_string(update.dstBinding));
+            const auto raw_len = found->size();
+            const auto alloc_len = std::max<std::size_t>((raw_len + 15) & ~std::size_t{15}, 16);
+            const auto memory = upload(alloc_len, 64);
+            std::memset(memory.pointer, 0, alloc_len);
+            for (std::size_t bi = 0; bi < raw_len; ++bi)
+                memory.pointer[bi] = static_cast<std::uint8_t>((*found)[bi].as_u64().value_or(0));
+            const VkDeviceSize bind_len = (kind == "HandleTable" && raw_len > 0) ? raw_len : alloc_len;
+            buffer_infos.push_back({memory.buffer, memory.offset, bind_len});
+            update.pBufferInfo = &buffer_infos.back();
+        } else if (kind == "Neutral") {
+            const auto* neutral = body.as_string();
+            if (neutral && (*neutral == "Sink" || *neutral == "Buffer")) {
+                auto& rt = foreign_runtime_buffers(*device);
+                buffer_infos.push_back({rt.buffer, 0, ForeignRuntimeBuffers::sink_size});
+                update.pBufferInfo = &buffer_infos.back();
+            } else {
+                throw std::runtime_error("Alchemy Metal: a translated pipeline's Neutral(" + body.dump() + ") is not implemented");
+            }
         } else {
             throw std::runtime_error("Alchemy Metal: a translated pipeline's binding source " + (kind.empty() ? source.dump() : kind) +
                                      " is not implemented");
@@ -375,6 +484,27 @@ void CommandBuffer::foreign_push(air::ForeignPipeline& pipeline, const json::Val
     }
 }
 
+void CommandBuffer::foreign_push_holes(air::ForeignPipeline& pipeline, const json::Value& holes, VkDeviceAddress root_table,
+                                       VkDeviceAddress exec_status, VkDeviceAddress region_record) {
+    for (const auto& h : holes.items()) {
+        const auto push_addr = [&](const json::Value& field, VkDeviceAddress addr, const char* what) {
+            if (!addr) throw std::runtime_error(std::string("translated push hole: missing ") + what);
+            std::uint64_t val = static_cast<std::uint64_t>(addr);
+            device->vk.vkCmdPushConstants(current_, pipeline.layout(), u32(field["stages"], "hole stages"),
+                                          u32(field["offset"], "hole offset"), sizeof(val), &val);
+        };
+        if (const auto* f = h.find("RootTableAddress")) {
+            push_addr(*f, root_table, "root table address");
+        } else if (const auto* f = h.find("ExecutionStatusAddress")) {
+            push_addr(*f, exec_status, "execution status address");
+        } else if (const auto* f = h.find("ReplayRegionAddress")) {
+            push_addr(*f, region_record, "region record address");
+        } else {
+            throw std::runtime_error("Alchemy Metal: a translated pipeline's push hole " + h.dump() + " is not implemented");
+        }
+    }
+}
+
 void CommandBuffer::restore_native_state() {
     native_state_lost_ = false;
     if (!viewports_.empty())
@@ -392,13 +522,24 @@ void CommandBuffer::foreign_draw(std::uint32_t primitive, const json::Value& dra
     state.set("primitive_type", name("PrimitiveType", primitive));
     const auto planned = foreign.plan(state);
     const auto commands = planned.plan->draw(state, draw);
-    unsupported_if(commands["descriptor_bytes"], "argument and handle tables");
-    unsupported_if(commands["push_holes"], "device addresses in push constants");
-    unsupported_if(commands["root_tables"], "resident root tables");
     unsupported_if(commands["amplifications"], "vertex amplification");
     unsupported_if(commands["index_bounds_pass"], "index bounds pass");
     unsupported_if(commands["mesh_dispatch"], "mesh dispatch");
     unsupported_if(commands["tessellation_dispatch"], "tessellation dispatch");
+    auto& rt_bufs = foreign_runtime_buffers(*device);
+    std::map<std::uint32_t, VkDeviceAddress> render_roots;
+    for (const auto& pair : commands["root_tables"].items()) {
+        const auto stage_flags = u32(pair[0], "root table stages");
+        const auto& bytes = pair[1]["bytes"];
+        const auto raw_len = bytes.size();
+        const auto alloc_len = std::max<std::size_t>((raw_len + 31) & ~std::size_t{31}, 64);
+        const auto mem = upload(alloc_len, 32);
+        std::memset(mem.pointer, 0, alloc_len);
+        for (std::size_t bi = 0; bi < raw_len; ++bi)
+            mem.pointer[bi] = static_cast<std::uint8_t>(bytes[bi].as_u64().value_or(0));
+        if (alloc_len >= 40) write_u64_le(mem.pointer + 32, rt_bufs.sink_address);
+        render_roots[stage_flags] = mem.address;
+    }
     // An indexed indirect draw whose index fetch nothing bounds needs its
     // arguments on the CPU, which a GPU-written buffer cannot give here.
     if (commands["indirect_needs_arguments"].as_bool().value_or(false))
@@ -443,8 +584,19 @@ void CommandBuffer::foreign_draw(std::uint32_t primitive, const json::Value& dra
         device->vk.vkCmdSetScissor(command, 0, scissor_count, sc.data());
     device->vk.vkCmdSetPrimitiveTopology(command, topology);
     device->vk.vkCmdSetPrimitiveRestartEnable(command, primitive == 2 || primitive == 4 ? VK_TRUE : VK_FALSE);
-    foreign_bind(pipeline, planned.plan->info(), state, commands["descriptor_ranges"], VK_PIPELINE_BIND_POINT_GRAPHICS);
+    foreign_bind(pipeline, planned.plan->info(), state, commands["descriptor_ranges"], commands["descriptor_bytes"],
+                 VK_PIPELINE_BIND_POINT_GRAPHICS);
     foreign_push(pipeline, commands["push_constants"]);
+    for (const auto& h : commands["push_holes"].items()) {
+        if (const auto* f = h.find("RootTableAddress")) {
+            const auto st = u32((*f)["stages"], "hole stages");
+            const auto it = render_roots.find(st);
+            const auto addr = it != render_roots.end() ? it->second : (!render_roots.empty() ? render_roots.begin()->second : 0);
+            foreign_push_holes(pipeline, [&] { auto a = json::Value::array(); a.push(h); return a; }(), addr, rt_bufs.status_address, 0);
+        } else {
+            foreign_push_holes(pipeline, [&] { auto a = json::Value::array(); a.push(h); return a; }(), 0, rt_bufs.status_address, 0);
+        }
+    }
 
     // Vertex buffers the pipeline fetches fixed-function.
     const auto& offsets = commands["buffer_offsets"];
@@ -502,16 +654,35 @@ void CommandBuffer::foreign_dispatch(const json::Value& dispatch, const std::sha
     const auto state = foreign_state(false);
     const auto planned = foreign.plan(state);
     const auto commands = planned.plan->dispatch(state, dispatch);
-    unsupported_if(commands["descriptor_bytes"], "argument and handle tables");
-    unsupported_if(commands["push_holes"], "device addresses in push constants");
-    unsupported_if(commands["root_table"], "resident root table");
+    auto& rt_bufs = foreign_runtime_buffers(*device);
+    VkDeviceAddress root_table_addr{};
+    if (!commands["root_table"].is_null()) {
+        const auto& bytes = commands["root_table"]["bytes"];
+        const auto raw_len = bytes.size();
+        const auto alloc_len = std::max<std::size_t>((raw_len + 31) & ~std::size_t{31}, 64);
+        const auto mem = upload(alloc_len, 32);
+        std::memset(mem.pointer, 0, alloc_len);
+        for (std::size_t bi = 0; bi < raw_len; ++bi)
+            mem.pointer[bi] = static_cast<std::uint8_t>(bytes[bi].as_u64().value_or(0));
+        // RootTable::SINK_HOST_OFFSET = 32 (entry 1, host field).
+        if (alloc_len >= 40) write_u64_le(mem.pointer + 32, rt_bufs.sink_address);
+        root_table_addr = mem.address;
+    }
+    VkDeviceAddress region_record_addr{};
+    if (!commands["region_record"].is_null()) {
+        const auto& rec = commands["region_record"];
+        const auto mem = upload(32, 16);
+        std::memset(mem.pointer, 0, 32);
+        for (std::size_t bi = 0; bi < std::min<std::size_t>(rec.size(), 32); ++bi)
+            mem.pointer[bi] = static_cast<std::uint8_t>(rec[bi].as_u64().value_or(0));
+        region_record_addr = mem.address;
+    }
     // The indirect-clamp prepass (group counts above the device's
     // maxComputeWorkGroupCount) is not recorded: its ClampScratch regions
     // dispatch from Metal's arguments directly, as native pipelines do
     // (CommandBuffer::dispatch_indirect). Counts within the limits are exact.
     const auto& clamp = commands["indirect_clamp"];
     const std::uint64_t clamp_source = clamp.is_null() ? 0 : clamp["source"]["offset"].as_u64().value_or(0);
-    unsupported_if(commands["region_record"], "region record");
     perf::add(perf::mtl_dispatches);
     if (!concurrent_ && dispatched_)
         barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
@@ -532,10 +703,12 @@ void CommandBuffer::foreign_dispatch(const json::Value& dispatch, const std::sha
         const auto vk_pipeline = pipeline.compute(region);
         device->vk.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, vk_pipeline);
         if (!bound) {
-            foreign_bind(pipeline, planned.plan->info(), state, commands["descriptor_ranges"], VK_PIPELINE_BIND_POINT_COMPUTE);
+            foreign_bind(pipeline, planned.plan->info(), state, commands["descriptor_ranges"], commands["descriptor_bytes"],
+                         VK_PIPELINE_BIND_POINT_COMPUTE);
             bound = true;
         }
         foreign_push(pipeline, region["push_constants"]);
+        foreign_push_holes(pipeline, commands["push_holes"], root_table_addr, rt_bufs.status_address, region_record_addr);
         if (from_buffer || from_clamp) {
             if (!indirect) throw std::runtime_error("translated dispatch: an indirect region without its arguments buffer");
             retain(indirect);

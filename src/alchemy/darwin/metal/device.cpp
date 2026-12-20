@@ -624,6 +624,7 @@ void Device::build_profile() {
     p.registry_id = physical_device_registry_id(properties, id);
     p.unified_memory = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                        properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    if (const auto forced = environment("ALCHEMY_METAL_UNIFIED_MEMORY"); !forced.empty()) p.unified_memory = forced != "0";
     p.low_power = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     VkDeviceSize device_local{};
     for (std::uint32_t heap = 0; heap < memory_properties.memoryHeapCount; ++heap)

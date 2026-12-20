@@ -32,7 +32,8 @@ public:
     // message: tessellation, mesh stages, input attachments, ...).
     // `library` and `descriptor` (the compile's) let plans ask for variants.
     ForeignPipeline(std::shared_ptr<Device> device, std::shared_ptr<const Pipeline> pipeline,
-                    std::shared_ptr<const Library> library = nullptr, json::Value descriptor = {});
+                    std::shared_ptr<const Library> library = nullptr, json::Value descriptor = {},
+                    std::vector<std::shared_ptr<const DynamicLibrary>> preloaded = {});
     ~ForeignPipeline();
     ForeignPipeline(const ForeignPipeline&) = delete;
     ForeignPipeline& operator=(const ForeignPipeline&) = delete;
@@ -75,6 +76,7 @@ private:
     std::map<std::string, VkPipeline> pipelines_;   // by specialization (and topology class)
     std::shared_ptr<const Library> library_;
     json::Value descriptor_;
+    std::vector<std::shared_ptr<const DynamicLibrary>> preloaded_;
     std::mutex plan_mutex_;
     std::map<std::string, std::unique_ptr<Plan>> plans_;                       // by bind shape
     std::map<std::string, std::shared_ptr<ForeignPipeline>> variants_;         // by variant key
