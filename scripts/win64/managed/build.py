@@ -69,9 +69,9 @@ class Assembly:
         self.row(32, "IHHHHIHHH", 0, 1, 0, 0, 0, 0, 0, self.string("Managed"), 0)
         self.row(35, "HHHHIHHHH", 4, 0, 0, 0, 0, self.blob(bytes.fromhex("b77a5c561934e089")),
                  self.string("mscorlib"), 0, 0)
-        obj = self.system("Object")
+        self.object_type = self.system("Object")
         self.row(2, "IHHHHH", 0, self.string("<Module>"), 0, 0, 1, 1)
-        self.row(2, "IHHHHH", 0x100181, self.string("Program"), 0, (obj << 2) | 1, 1, 1)
+        self.row(2, "IHHHHH", 0x100101, self.string("Program"), 0, (self.object_type << 2) | 1, 1, 1)
 
     def row(self, table, fmt, *values):
         rows = self.tables.setdefault(table, [])
@@ -101,6 +101,10 @@ class Assembly:
     def member(self, owner, name, signature):
         return 0x0a000000 | self.row(10, "HHH", (owner << 3) | 1, self.string(name), self.blob(signature))
 
+    def field(self, name, signature, shared=False):
+        flags = 6 | (0x10 if shared else 0)
+        return 0x04000000 | self.row(4, "HHH", flags, self.string(name), self.blob([6, *signature]))
+
     def method(self, name, signature, locals_sig=None, native=None):
         token = 0x06000001 + len(self.methods)
         local = 0
@@ -110,18 +114,21 @@ class Assembly:
         if native:
             module = self.row(26, "H", self.string(native[0]))
             self.row(28, "HHHH", 0x101, ((token & 0xffffff) << 1) | 1, self.string(native[1]), module)
-        self.methods.append((self.string(name), self.blob(signature), local, native, body))
+        flags = 0x86 if signature[0] & 0x20 else 0x96
+        if name in (".ctor", ".cctor"):
+            flags |= 0x1800
+        self.methods.append((self.string(name), self.blob(signature), local, native, body, flags))
         return token, body
 
     def image(self, rva):
         body = bytearray(72)
         self.tables[6] = []
-        for name, signature, local, native, method in self.methods:
+        for name, signature, local, native, method, flags in self.methods:
             pos = len(body) + rva
             if not native:
                 body += align(method.finish(local))
             self.row(6, "IHHHHH", 0 if native else pos, 0x80 if native else 0,
-                     0x96 | (0x2000 if native else 0), name, signature, 1)
+                     flags | (0x2000 if native else 0), name, signature, 1)
         ids = sorted(self.tables)
         valid = sum(1 << i for i in ids)
         tables = pack("IBBBBQQ", 0, 2, 0, 0, 1, valid, valid & (1 << 28))

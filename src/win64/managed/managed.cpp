@@ -16,16 +16,18 @@ using namespace detail;
 
 // CIL stack values are explicitly tagged. Object references index the
 // invocation's managed heap. No CIL integer can become a native pointer.
-enum class Kind { Int, Long, Native, Float, Ref };
+enum class Kind { Int, Long, Native, Float, Ref, Argument, Local, Element, Field, Static, Box };
 struct Value {
     Va bits{};
     Kind kind{};
     static Value i4(Word value) { return {value,Kind::Int}; }
     static Value ref(Va id = 0) { return {id,Kind::Ref}; }
+    static Value address(Kind kind, Va owner, Word slot) { return {(owner << 32) | slot,kind}; }
+    bool address() const { return kind >= Kind::Argument; }
     static Value fp(double n) { return {std::bit_cast<Va>(n),Kind::Float}; }
     double real() const { return std::bit_cast<double>(bits); }
     std::int64_t integer() const {
-        if (kind == Kind::Float || kind == Kind::Ref) fail("expected integer value");
+        if (kind != Kind::Int && kind != Kind::Long && kind != Kind::Native) fail("expected integer value");
         if (kind == Kind::Int) return std::bit_cast<std::int32_t>(static_cast<Word>(bits));
         return std::bit_cast<std::int64_t>(bits);
     }
@@ -109,6 +111,10 @@ Value arithmetic(unsigned op, Value a, Value b) {
 
 // Short-form branch codes. The .un variants include unordered FP values.
 bool compare(unsigned op, Value a, Value b) {
+    if (a.address() || b.address()) {
+        if (!a.address() || !b.address() || (op != 0x2e && op != 0x33)) fail("bad managed address comparison");
+        return (a.kind == b.kind && a.bits == b.bits) == (op == 0x2e);
+    }
     if (a.kind == Kind::Float && b.kind == Kind::Float) {
         if (std::isunordered(a.real(),b.real())) return op >= 0x33;
     } else if (a.kind == Kind::Ref || b.kind == Kind::Ref) {
@@ -225,6 +231,10 @@ class Machine {
     std::deque<Item> heap_;
     std::map<Token,Value> literals_, statics_;
     std::map<Token,std::vector<bool>> starts_;
+    struct Frame { std::vector<Value> args, locals; };
+    std::map<Word,Frame> frames_;
+    Word next_frame_{};
+    Va frame_slots_{};
     static constexpr Va heap_limit = 64u << 20;
     Va used_{};
 
@@ -267,6 +277,53 @@ class Machine {
         auto& items = object(ref,Item::Sequence).elements;
         if (static_cast<Va>(index.integer()) >= items.size()) fail("array index out of bounds");
         return items[index.bits];
+    }
+    // Managed references identify a live owner and a slot. Frame IDs never
+    // repeat during one execution, so a stale local cannot alias a later call.
+    static Value& slot(std::vector<Value>& values, Word index) {
+        if (index >= values.size()) fail("invalid local or argument index");
+        return values[index];
+    }
+    Value& dereference(Value address) {
+        const auto owner = static_cast<Word>(address.bits >> 32);
+        const auto index = static_cast<Word>(address.bits);
+        switch (address.kind) {
+        case Kind::Argument: case Kind::Local: {
+            const auto frame = frames_.find(owner);
+            if (frame == frames_.end()) fail("expired managed frame address");
+            return slot(address.kind == Kind::Argument ? frame->second.args : frame->second.locals,index);
+        }
+        case Kind::Element: return element(Value::ref(owner),Value::i4(index));
+        case Kind::Static: return statics_.at(index);
+        case Kind::Field: return object(Value::ref(owner),Item::Instance).fields.at(index);
+        case Kind::Box: return object(Value::ref(owner),Item::Box).elements.at(0);
+        default: fail("expected managed address");
+        }
+    }
+    Value field_address(Token token, bool shared, Value ref) {
+        const auto rid = token & 0xffffff;
+        if ((token >> 24) != 4 || !!(metadata_.cell(4,rid,0)&16) != shared) fail("invalid field");
+        auto& fields = shared ? statics_ : object(ref,Item::Instance).fields;
+        if (!shared && metadata_.owner(token) != object(ref).type) fail("invalid field owner");
+        if (!fields.contains(token)) {
+            Reader sig{metadata_.blob(metadata_.cell(4,rid,2))};
+            if (sig.byte() != 6) fail("invalid field signature");
+            charge(64);
+            fields[token] = initial(metadata_.type(sig));
+        }
+        return Value::address(shared ? Kind::Static : Kind::Field,ref.bits,token);
+    }
+    Byte element_type(Token token) {
+        const auto name = metadata_.type_name(token);
+        constexpr std::string_view names[]{"","", "Boolean","Char","SByte","Byte","Int16","UInt16",
+            "Int32","UInt32","Int64","UInt64","Single","Double","String"};
+        if (name.starts_with("System.")) {
+            for (Byte k = Boolean; k <= String; ++k)
+                if (std::string_view(name).substr(7) == names[k]) return k;
+            if (name == "System.IntPtr") return NativeInt;
+            if (name == "System.UIntPtr") return NativeUInt;
+        }
+        return Class;
     }
     std::u16string format(Value value, Byte type = 0) {
         if (value.kind == Kind::Ref) {
@@ -364,18 +421,35 @@ class Machine {
         return kind == Void ? Value{} : convert({bits,Kind::Long},kind);
     }
 
-    Value call(const Method& m, std::vector<Value> args, unsigned depth) {
+    Value call(const Method& m, std::vector<Value> incoming, unsigned depth) {
         std::size_t ip = 0;
         try {
             if (depth >= 256) fail("managed recursion depth limit");
-            if (args.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
+            if (incoming.size() != m.signature.args.size()+m.signature.instance) fail("method argument count");
             ++result_.methods;
-            if (!m.dll.empty()) return native(m,args);
-            if ((m.token >> 24) == 10) return external(m,args);
+            if (!m.dll.empty()) return native(m,incoming);
+            if ((m.token >> 24) == 10) return external(m,incoming);
             if (!starts_.contains(m.token)) starts_.emplace(m.token,boundaries(m.code));
             const auto& starts = starts_.at(m.token);
             Reader in{m.code};
-            std::vector<Value> stack, locals;
+            const auto frame_id = ++next_frame_;
+            const auto slots = incoming.size() + m.locals.size() + m.max_stack;
+            if (!frame_id || frame_slots_+slots > (1u << 20)) fail("managed frame limit");
+            auto& current = frames_[frame_id];
+            current.args = std::move(incoming);
+            frame_slots_ += slots;
+            struct Scope {
+                Machine& machine;
+                Word id;
+                Va slots;
+                ~Scope() {
+                    machine.frames_.erase(id);
+                    machine.frame_slots_ -= slots;
+                }
+            } scope{*this,frame_id,slots};
+            auto& args = current.args;
+            auto& locals = current.locals;
+            std::vector<Value> stack;
             for (const auto& t : m.locals) locals.push_back(initial(t));
             auto pop = [&]() {
                 if (stack.empty()) fail("evaluation stack underflow");
@@ -386,10 +460,6 @@ class Machine {
             auto push = [&](Value value) {
                 if (stack.size() >= m.max_stack) fail("evaluation stack overflow");
                 stack.push_back(value);
-            };
-            auto slot = [](std::vector<Value>& values, Word index) -> Value& {
-                if (index >= values.size()) fail("invalid local or argument index");
-                return values[index];
             };
             auto branch = [&](std::int64_t relative) {
                 const auto target = static_cast<std::int64_t>(in.pos)+relative;
@@ -423,6 +493,19 @@ class Machine {
                     if (take) branch(delta);
                     continue;
                 }
+                if (op >= 0x46 && op <= 0x50) {
+                    constexpr Byte kinds[]{I1,U1,I2,U2,I4,U4,I8,NativeInt,R4,R8,Object};
+                    const auto v = dereference(pop());
+                    push(op == 0x50 ? v : convert(v,kinds[op-0x46]));
+                    continue;
+                }
+                if ((op >= 0x51 && op <= 0x57) || op == 0xdf) {
+                    constexpr Byte kinds[]{Object,I1,I2,I4,I8,R4,R8};
+                    const auto v = pop(), address = pop();
+                    if (v.address()) fail("storing a managed address");
+                    dereference(address) = op == 0x51 ? v : convert(v,op == 0xdf ? Byte{NativeInt} : kinds[op-0x51]);
+                    continue;
+                }
                 if (op >= 0x58 && op <= 0x64) {
                     const auto rhs = pop(), lhs = pop();
                     push(arithmetic(op,lhs,rhs));
@@ -452,6 +535,13 @@ class Machine {
                 switch (op) {
                 case 0x00: break;
                 case 0x0e: case 0xfe09: push(slot(args,in.number(op == 0x0e ? 1 : 2))); break;
+                case 0x0f: case 0x12: case 0xfe0a: case 0xfe0d: {
+                    const bool local = op == 0x12 || op == 0xfe0d;
+                    const auto index = in.number(op < 0x100 ? 1 : 2);
+                    slot(local ? locals : args,index);
+                    push(Value::address(local ? Kind::Local : Kind::Argument,frame_id,index));
+                    break;
+                }
                 case 0x10: case 0xfe0b: slot(args,in.number(op == 0x10 ? 1 : 2)) = pop(); break;
                 case 0x11: case 0xfe0c: push(slot(locals,in.number(op == 0x11 ? 1 : 2))); break;
                 case 0x13: case 0xfe0e: slot(locals,in.number(op == 0x13 ? 1 : 2)) = pop(); break;
@@ -488,6 +578,9 @@ class Machine {
                 case 0x2a: {
                     const auto value = m.signature.result.kind == Void ? Value{} : pop();
                     if (!stack.empty()) fail("nonempty stack on return");
+                    if (value.address() != (m.signature.result.kind == ByRef)) fail("invalid byref return type");
+                    if ((value.kind == Kind::Local || value.kind == Kind::Argument) && value.bits >> 32 == frame_id)
+                        fail("escaping frame address");
                     return value;
                 }
                 case 0x45: {
@@ -514,21 +607,25 @@ class Machine {
                     break;
                 }
                 case 0x76: push(Value::fp(static_cast<double>(pop().bits))); break;
-                case 0x7b: case 0x7d: case 0x7e: case 0x80: {
-                    const auto token = in.number(4), rid = token & 0xffffff;
-                    const bool shared = op == 0x7e || op == 0x80;
-                    const bool store = op == 0x7d || op == 0x80;
-                    if ((token >> 24) != 4 || !!(metadata_.cell(4,rid,0)&16) != shared) fail("invalid field");
-                    const auto value = store ? pop() : Value{};
-                    auto& fields = shared ? statics_ : object(pop(),Item::Instance).fields;
-                    if (!fields.contains(token)) {
-                        Reader sig{metadata_.blob(metadata_.cell(4,rid,2))};
-                        if (sig.byte() != 6) fail("invalid field signature");
-                        charge(64);
-                        fields[token] = initial(metadata_.type(sig));
+                case 0x70: case 0x71: case 0x81: case 0xfe15: {
+                    const auto kind = element_type(in.number(4));
+                    if (op == 0xfe15) dereference(pop()) = initial({kind});
+                    else if (op == 0x71) push(dereference(pop()));
+                    else {
+                        const auto value = op == 0x70 ? dereference(pop()) : pop();
+                        if (value.address()) fail("storing a managed address");
+                        dereference(pop()) = value;
                     }
-                    if (store) fields[token] = value;
-                    else push(fields.at(token));
+                    break;
+                }
+                case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80: {
+                    const auto token = in.number(4);
+                    const bool shared = op >= 0x7e, store = op == 0x7d || op == 0x80;
+                    const auto value = store ? pop() : Value{};
+                    const auto ref = field_address(token,shared,shared ? Value{} : pop());
+                    if (value.address()) fail("storing a managed address");
+                    if (store) dereference(ref) = value;
+                    else push(op == 0x7c || op == 0x7f ? ref : dereference(ref));
                     break;
                 }
                 case 0x8c: {
@@ -541,20 +638,26 @@ class Machine {
                 }
                 case 0x8d: {
                     const auto type = in.number(4);
-                    const auto name = metadata_.type_name(type);
-                    Value zero;
-                    if (name == "System.Int64" || name == "System.UInt64") zero.kind = Kind::Long;
-                    else if (name == "System.Double" || name == "System.Single") zero.kind = Kind::Float;
-                    else if (name == "System.String" || name == "System.Object" || (type >> 24) == 2) zero = Value::ref();
-                    push(sequence(static_cast<Va>(pop().integer()),type,zero));
+                    push(sequence(static_cast<Va>(pop().integer()),type,initial({element_type(type)})));
                     break;
                 }
                 case 0x8e: push({object(pop(),Item::Sequence).elements.size(),Kind::Native}); break;
-                case 0xa5: {
+                case 0x8f: {
                     const auto type = in.number(4);
-                    auto& boxed = object(pop(),Item::Box);
+                    const auto index = pop(), array = pop();
+                    element(array,index);
+                    const auto actual = object(array).type;
+                    if (actual != type && (actual || metadata_.type_name(type) != "System.String"))
+                        fail("ldelema array type mismatch");
+                    push(Value::address(Kind::Element,array.bits,static_cast<Word>(index.bits)));
+                    break;
+                }
+                case 0x79: case 0xa5: {
+                    const auto type = in.number(4);
+                    const auto ref = pop();
+                    auto& boxed = object(ref,Item::Box);
                     if (boxed.type != type) fail("invalid unbox type");
-                    push(boxed.elements.at(0));
+                    push(op == 0x79 ? Value::address(Kind::Box,ref.bits,0) : boxed.elements.at(0));
                     break;
                 }
                 case 0xd1: push(convert(pop(),U2)); break;

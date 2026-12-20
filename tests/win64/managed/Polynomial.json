@@ -1,0 +1,13 @@
+[
+  {"args":[],"exit":31,"stdout":"C# Ω\n710483231\n"},
+  {"args":["0"],"exit":0,"stdout":"C# Ω\n0\n"},
+  {"args":["1"],"exit":7,"stdout":"C# Ω\n7\n"},
+  {"args":["2"],"exit":30,"stdout":"C# Ω\n222\n"},
+  {"args":["3"],"exit":39,"stdout":"C# Ω\n6887\n"},
+  {"args":["7"],"exit":51,"stdout":"C# Ω\n2065541491\n"},
+  {"args":["9"],"exit":31,"stdout":"C# Ω\n710483231\n"},
+  {"args":["10"],"exit":62,"stdout":"C# Ω\n550143742\n"},
+  {"args":["31"],"exit":11,"stdout":"C# Ω\n-966740213\n"},
+  {"args":["127"],"exit":43,"stdout":"C# Ω\n2115202027\n"},
+  {"args":["2048"],"exit":0,"stdout":"C# Ω\n664989696\n"}
+]
