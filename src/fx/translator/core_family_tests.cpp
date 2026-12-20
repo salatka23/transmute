@@ -540,12 +540,25 @@ FX_TEST(core_inline_indirect_lookup) {
         ret(),                                        // 10
         nop(),                                        // 11
     };
+    auto o = core::default_plan_overrides();
+    o.no_inline_cache = true;
+    core::set_overrides_for_testing(&o);
     for (const bool inline_lookup : {true, false}) {
         r.machine.inline_lookup = inline_lookup;
         auto ctx = r.context(4242);
         FX_CHECK(r.run(prog, ctx, std::string("inline lookup ") + (inline_lookup ? "on" : "off")));
         if (inline_lookup) FX_CHECK(r.last.lookups <= 4u);
         else FX_CHECK(r.last.lookups >= 200u);
+    }
+    core::set_overrides_for_testing(nullptr);
+    // With inline caches enabled (default), both BLR and BR fill their inline
+    // cache entries on the first iteration and avoid indirect lookups.
+    {
+        r.machine.inline_lookup = false;
+        auto ctx = r.context(4242);
+        FX_CHECK(r.run(prog, ctx, "br inline cache"));
+        FX_CHECK(r.last.ic_fills >= 2u);
+        FX_CHECK(r.last.lookups <= 4u);
     }
     r.machine.inline_lookup = true;
 }
@@ -857,6 +870,9 @@ FX_TEST(core_inline_lookup_miss_pc) {
     using namespace a64;
     // Misaligned targets next to an installed entry (the program's own) miss too.
     const std::uint64_t program = r.program_base();
+    auto o = core::default_plan_overrides();
+    o.no_inline_cache = true;
+    core::set_overrides_for_testing(&o);
     for (const std::uint64_t target : {1ull, 5ull, 0x1000ull, 0x3ffffcull, 0x1002ull, 0x7fff00001234ull, 0x7fff00001233ull,
                                        program + 2, program + 1, program + 3}) {
         for (const bool inline_lookup : {true, false}) {
@@ -877,5 +893,6 @@ FX_TEST(core_inline_lookup_miss_pc) {
             FX_CHECK_EQ(ctx.pc, target);
         }
     }
+    core::set_overrides_for_testing(nullptr);
     r.machine.inline_lookup = true;
 }

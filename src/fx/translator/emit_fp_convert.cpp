@@ -324,6 +324,31 @@ void emit_f2i_s32_cold_exact(x64::Assembler* as, Xmm dst, Xmm x, Xmm t0, Xmm t1,
     as->vex_rr(vex_of(op::pand), false, x64::id(dst), x64::id(t0), x64::id(t1));
 }
 
+// Exact AVX unsigned 32-bit float->int conversion (cold fallback for NaN,
+// negative, >= 2^31, or non-RN FPCR.RMode). Leaves `x` untouched unless `dst == x`.
+void emit_f2i_u32_cold_exact(x64::Assembler* as, Xmm dst, Xmm x, Xmm t0, Xmm t1, Xmm t2, const Mem& two31_mem,
+                             bool round_rn) {
+    Xmm src = x;
+    if (round_rn) {
+        as->vex_rr(vex_of(op::roundps), false, x64::id(t2), 0, x64::id(x));
+        as->db(0x00);   // RN (ties to even), exact
+        src = t2;
+    }
+    as->vex_rr(vex_of(op::xorps), false, x64::id(t0), x64::id(t0), x64::id(t0));
+    as->vex_rr(vex_of(op::maxps), false, x64::id(t1), x64::id(src), x64::id(t0));
+    as->vex_rm(vex_of(op::cmpps), false, x64::id(t2), x64::id(t1), two31_mem, 1);
+    as->db(pred_nlt);
+    as->vex_rm(vex_of(op::andps), false, x64::id(t0), x64::id(t2), two31_mem);
+    as->vex_rr(vex_of(op::subps), false, x64::id(t1), x64::id(t1), x64::id(t0));
+    as->vex_rr(vex_of(op::cvttps2dq), false, x64::id(t0), 0, x64::id(t1));
+    as->vex_rr(VexOp{1, 1, 0x72, false}, false, 6, x64::id(t2), x64::id(t2));
+    as->db(31);
+    as->vex_rr(vex_of(op::pxor), false, x64::id(t0), x64::id(t0), x64::id(t2));
+    as->vex_rm(vex_of(op::cmpps), false, x64::id(t1), x64::id(t1), two31_mem, 1);
+    as->db(pred_nlt);
+    as->vex_rr(vex_of(op::por), false, x64::id(dst), x64::id(t0), x64::id(t1));
+}
+
 // Vector float -> integer for S and D elements.
 bool f2i_vector(FpEmit& e, const Inst& in) {
     const Shape s = in.sh;
@@ -339,17 +364,20 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
         x = T[3];
     }
     constexpr std::uint32_t two31 = 0x4f000000u;
-    // Signed 32-bit FCVTZS / FCVTNS fast path (AVX, 128-bit result): x86
-    // vcvttps2dq / vcvtps2dq (when FPCR.RMode == RN) are already bit-exact
-    // and flag-exact whenever every lane is ordered and < 2^31.
-    if (s.es == 32 && !in.is_unsigned && !in.fbits && e.avx() && w == 128 && e.ctx.can_defer_cold() &&
+    // Signed/unsigned 32-bit FCVTZ[SU] / FCVTN[SU] fast path (AVX, 128-bit
+    // result): x86 vcvttps2dq / vcvtps2dq (when FPCR.RMode == RN) are already
+    // bit-exact and flag-exact whenever every lane is ordered and < 2^31
+    // (and has sign bit 0, i.e. >= +0.0f, for unsigned).
+    if (s.es == 32 && !in.fbits && e.avx() && w == 128 && e.ctx.can_defer_cold() &&
         (in.rnd == Rnd::z || in.rnd == Rnd::n)) {
         const bool is_rn = in.rnd == Rnd::n;
+        const bool uns = in.is_unsigned;
         const Xmm d = e.dest(in.rd);
         const LaneGuard guard = rare_guard(e);
         const Mem two31_mem = e.ksplat(32, two31);
         const auto cold = e.as.new_label(), done = e.as.new_label();
         e.op_i(op::cmpps, T[0], x, Opnd::at(two31_mem), pred_nlt_uq);
+        if (uns) e.op(op::orps, T[0], T[0], x);
         if (is_rn) {
             if (guard.jrcxz) {
                 const auto rn_ok = e.as.new_label();
@@ -362,7 +390,7 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
                 e.as.jcc(Cond::ne, cold);
             }
         }
-        if (guard.ptest) {
+        if (!uns && guard.ptest) {
             e.as.vex_rr(vex_of(op::ptest), false, x64::id(T[0]), 0, x64::id(T[0]));
             e.as.jcc(Cond::ne, cold);
         } else if (guard.jrcxz) {
@@ -380,9 +408,10 @@ bool f2i_vector(FpEmit& e, const Inst& in) {
         e.as.bind(done);
         auto* const as = &e.as;
         const Xmm t0 = T[0], t1 = T[1], t2 = T[2];
-        e.ctx.defer_cold([as, cold, done, d, x, t0, t1, t2, two31_mem, is_rn]() {
+        e.ctx.defer_cold([as, cold, done, d, x, t0, t1, t2, two31_mem, is_rn, uns]() {
             as->bind(cold);
-            emit_f2i_s32_cold_exact(as, d, x, t0, t1, t2, two31_mem, is_rn);
+            if (uns) emit_f2i_u32_cold_exact(as, d, x, t0, t1, t2, two31_mem, is_rn);
+            else emit_f2i_s32_cold_exact(as, d, x, t0, t1, t2, two31_mem, is_rn);
             as->jmp(done);
         });
         return true;
@@ -674,16 +703,49 @@ bool i2f_vector(FpEmit& e, const Inst& in) {
         return true;
     }
     if (in.is_unsigned && !in.fbits && e.avx() && e.feat.fma && fp_on(fp_old_cvt)) {
-        // u32 -> single: hi = x >> 16 and lo = x & 0xffff convert exactly;
-        // hi * 65536 + lo in one FMA is a single correct rounding (FPCR mode;
-        // inexact sets IXC only then). 64-bit vectors convert zeroed upper
-        // lanes (+0, no flags), so the result needs no zeroing.
+        // u32 -> single: when every lane has bit 31 clear (< 2^31), vcvtdq2ps
+        // is already bit-exact and FPSR-exact in every FPCR mode; lanes >= 2^31
+        // fall through to the exact FMA split (hi * 65536 + lo) in a cold stub.
         const Xmm lo = e.tmp();
         Xmm src = x;
         if (!s.q && !zsrc) {
             const Xmm c = e.tmp();
             e.movq(c, x);
             src = c;
+        }
+        if (e.ctx.can_defer_cold()) {
+            const Xmm d = e.dest(in.rd);
+            const LaneGuard guard = rare_guard(e);
+            const Mem mask16 = e.ksplat(32, 0xffff);
+            const Mem scale16 = e.ksplat(32, 0x47800000u);
+            const auto cold = e.as.new_label(), done = e.as.new_label();
+            if (guard.jrcxz) {
+                const auto ok = e.as.new_label();
+                e.as.movmskps(Gp::rcx, src);
+                e.as.jrcxz_short(ok);
+                e.as.jmp(cold);
+                e.as.bind(ok);
+            } else {
+                e.as.movmskps(guard.reg, src);
+                e.as.test(32, guard.reg, guard.reg);
+                e.as.jcc(Cond::ne, cold);
+            }
+            e.un(op::cvtdq2ps, d, src);
+            e.as.bind(done);
+            auto* const as = &e.as;
+            e.ctx.defer_cold([as, cold, done, d, src, lo, mask16, scale16]() {
+                as->bind(cold);
+                as->vex_rm(vex_of(op::pand), false, x64::id(lo), x64::id(src), mask16);
+                as->vex_rr(VexOp{1, 1, 0x72, false}, false, 2, x64::id(d), x64::id(src));
+                as->db(16);
+                as->vex_rr(vex_of(op::cvtdq2ps), false, x64::id(d), 0, x64::id(d));
+                as->vex_rr(vex_of(op::cvtdq2ps), false, x64::id(lo), 0, x64::id(lo));
+                const auto fma_op = static_cast<std::uint8_t>(static_cast<unsigned>(FmaForm::f132) +
+                                                              2u * static_cast<unsigned>(FmaKind::fmadd));
+                as->vex_rm(VexOp{1, 2, fma_op, false}, false, x64::id(d), x64::id(lo), scale16);
+                as->jmp(done);
+            });
+            return true;
         }
         e.op(op::pand, lo, src, Opnd::at(e.ksplat(32, 0xffff)));
         const Xmm d = e.dest(in.rd);

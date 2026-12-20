@@ -801,7 +801,8 @@ void RegionEmitter::e_indirect(const PlanInst& pi) {
         if (cold) return;
         a_.bind(miss);
     }
-    emit_indirect_jump();
+    if (d.kind == Kind::branch_reg && plan_.inline_cache_entries) emit_inline_cache();
+    else emit_indirect_jump();
 }
 
 void RegionEmitter::e_trap(const PlanInst& pi) {

@@ -201,6 +201,17 @@ void shift_narrow(V& v, unsigned opc, bool u, unsigned size, unsigned immhb, Xmm
     const unsigned n = 2 * esize - immhb;   // 1..esize
     const unsigned wide = size + 1;
     const bool round = (opc & 1) != 0;
+    if (opc == 0x10 && !u && n == esize) {
+        // SHRN by a whole element width (8/16/32): select the high half of each
+        // wide lane directly with one PSHUFB (also zeroing the upper 64 bits).
+        static const Const128 kTruncateHi[3] = {
+            bytes_const({1, 3, 5, 7, 9, 11, 13, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}),
+            bytes_const({2, 3, 6, 7, 10, 11, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}),
+            bytes_const({4, 5, 6, 7, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}),
+        };
+        v.pshufb(d, x, kTruncateHi[size]);
+        return;
+    }
     const Xmm t = v.temp();
     if (opc == 0x10 || opc == 0x11) {
         if (!u) {   // SHRN / RSHRN: truncating
