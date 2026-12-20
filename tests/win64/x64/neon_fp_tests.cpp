@@ -72,6 +72,64 @@ struct Pair {
     }
 };
 
+// Darwin callers can enter a guest callback with flush-to-zero and
+// default-NaN modes enabled. Guest RC, DAZ, flags and NaN payloads must
+// depend only on MXCSR, even when resuming from a SIMD exception.
+void ambient(Pair& p) {
+    auto fpcr = [] {
+        Va value;
+        __asm__ volatile("mrs %0, fpcr" : "=r"(value));
+        return value;
+    };
+    auto fpsr = [] {
+        Va value;
+        __asm__ volatile("mrs %0, fpsr" : "=r"(value));
+        return value;
+    };
+    const auto host = fpcr();
+    struct Restore {
+        Va control;
+        ~Restore() { __asm__ volatile("msr fpcr, %0" : : "r"(control) : "memory"); }
+    } restore{host};
+    const auto alternate = host | (Va{3} << 24); // DN and FZ
+    __asm__ volatile("msr fpcr, %0" : : "r"(alternate) : "memory");
+    check(fpcr() == alternate, "could not set host FPCR");
+    const auto flags = fpsr();
+    const unsigned left[]{1,0x80000001,0x7f800123,0x3f800000};
+    const unsigned right[]{2,0x80000002,0,0x33800000};
+    const unsigned sum[]{3,0x80000003,0x7fc00123,0x3f800000};
+    for (auto engine : {&p.interp,&p.jit}) {
+        p.install({0x0f,0x58,0xc1}); // ADDPS
+        Cpu cpu;
+        cpu.rip = code;
+        std::memcpy(cpu.xmm[0],left,16);
+        std::memcpy(cpu.xmm[1],right,16);
+        engine->step(cpu,1);
+        check(!std::memcmp(cpu.xmm[0],sum,16) && cpu.mxcsr == 0x1fa3, "host FPCR leaked into ADDPS");
+        check(fpcr() == alternate && fpsr() == flags, "ADDPS changed host FPCR or FPSR");
+        cpu = {};
+        cpu.rip = code;
+        cpu.mxcsr = 0x1e80;
+        std::memcpy(cpu.xmm[0],left,16);
+        std::memcpy(cpu.xmm[1],right,16);
+        bool trapped = false;
+        try { engine->step(cpu,1); }
+        catch (const CpuFault& e) { trapped = e.code == 0xc000008d && e.address == code; }
+        check(trapped && cpu.mxcsr == 0x1e83 && !std::memcmp(cpu.xmm[0],left,16),
+              "host FPCR suppressed guest SIMD trap");
+        check(fpcr() == alternate && fpsr() == flags, "ADDPS trap changed host FPCR or FPSR");
+        p.install({0x0f,0x5a,0xc1}); // CVTPS2PD
+        cpu = {};
+        cpu.rip = code;
+        const unsigned in[]{0x7f800123,1};
+        const Va out[]{0x7ff8000000000000 | (Va{0x123} << 29),Va{1023-149} << 52};
+        std::memcpy(cpu.xmm[1],in,8);
+        engine->step(cpu,1);
+        check(!std::memcmp(cpu.xmm[0],out,16) && cpu.mxcsr == 0x1f83, "host FPCR leaked into CVTPS2PD");
+        check(fpcr() == alternate && fpsr() == flags, "CVTPS2PD changed host FPCR or FPSR");
+    }
+}
+
 void known(Pair& p) {
     Cpu cpu;
     const Bytes add{0xf3,0x0f,0x58,0xc1}; // addss xmm0,xmm1
@@ -183,6 +241,26 @@ void precision(Pair& p) {
     check(!std::memcmp(cpu.xmm[1],singles,16) && cpu.mxcsr == 0x1fa0, "CVTDQ2PS sticky precision");
 
     const Bytes narrow{0x66,0x0f,0x5a,0xf6}; // cvtpd2ps xmm6,xmm6
+    // Tiny is determined after rounding with an unbounded exponent.
+    // These neighbors all round to the same stored magnitude without FTZ.
+    // Only the last pair remains tiny at full binary32 precision.
+    const Bytes boundary{0xc5,0xfd,0x5a,0xc1};
+    const Va near[]{0x380fffffffffffff,0xb80ffffff0000000,0x380fffffefffffff,0xb80fffffe0000000};
+    const unsigned flushed[]{0x00800000,0x80800000,0,0x80000000};
+    p.install(boundary);
+    std::memcpy(cpu.xmm[1],near,16);
+    std::memcpy(cpu.ymm_hi[1],near+2,16);
+    cpu.mxcsr = 0x9f80;
+    p.compare(cpu,boundary);
+    check(!std::memcmp(cpu.xmm[0],flushed,16) && cpu.mxcsr == 0x9fb0, "VCVTPD2PS lane-specific FTZ");
+    p.install(narrow);
+    std::memcpy(cpu.xmm[6],near,16);
+    cpu.mxcsr = 0x1780;
+    p.compare(cpu,narrow);
+    check(get<Va>(cpu,6) == 0x8080000000800000 && cpu.mxcsr == 0x17a0,
+          "CVTPD2PS spuriously unmasked underflow");
+
+    cpu.mxcsr = 0x1fa0;
     const double pair[]{1.0 + 0x1p-24,-0x1p-149};
     std::memcpy(cpu.xmm[6],pair,16);
     std::memset(cpu.ymm_hi[6],0x55,16);
@@ -903,6 +981,71 @@ void randomized(Pair& p) {
         std::chrono::duration<double,std::milli>(elapsed).count());
 }
 
+// Feed synthesized conversion encodings and raw lanes from the exact
+// integer reference. Neither native floating-point casts nor host NaN
+// handling participate in generating the independent expected results.
+int conversion_reference(Pair& pair) {
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+    std::size_t forms;
+    check(bool(std::cin >> forms) && forms && forms <= 128, "invalid conversion form count");
+    std::vector<unsigned> length(forms);
+    for (unsigned slot = 0; slot < forms; ++slot) {
+        Va bytes;
+        check(bool(std::cin >> bytes >> length[slot]) && length[slot] && length[slot] <= sizeof(bytes),
+              "invalid conversion opcode");
+        pair.memory.write(code+16*slot,bytes);
+    }
+    unsigned slot, mxcsr;
+    Va input[4], rcx, count = 0, faults = 0;
+    while (std::cin >> slot >> mxcsr >> rcx >> input[0] >> input[1] >> input[2] >> input[3]) {
+        check(slot < forms && mxcsr <= 0xffff, "invalid conversion oracle input");
+        Cpu initial;
+        initial.rip = code+16*slot;
+        initial.mxcsr = mxcsr;
+        initial.gpr[Rax] = 0x1122334455667788;
+        initial.gpr[Rcx] = rcx;
+        std::memset(initial.xmm[0],0xa5,16);
+        std::memset(initial.ymm_hi[0],0x5a,16);
+        std::memcpy(initial.xmm[1],input,16);
+        std::memcpy(initial.ymm_hi[1],input+2,16);
+        std::memset(initial.xmm[2],0xc3,16);
+        auto execute = [&](Engine& engine, Cpu& cpu) {
+            try {
+                engine.step(cpu,1);
+                check(cpu.rip == initial.rip+length[slot],"conversion decoded wrong length");
+                return 0u;
+            } catch (const CpuFault& fault) {
+                check(fault.address == initial.rip && cpu.rip == initial.rip &&
+                      !std::memcmp(cpu.gpr,initial.gpr,sizeof(cpu.gpr)) &&
+                      !std::memcmp(cpu.xmm,initial.xmm,sizeof(cpu.xmm)) &&
+                      !std::memcmp(cpu.ymm_hi,initial.ymm_hi,sizeof(cpu.ymm_hi)),
+                      "faulting conversion changed guest state");
+                return fault.code;
+            }
+        };
+        Cpu a = initial, b = initial;
+        const auto status = execute(pair.interp,a);
+        const auto native = execute(pair.jit,b);
+        check(status == native && a.mxcsr == b.mxcsr && a.rflags == initial.rflags &&
+              b.rflags == initial.rflags && !std::memcmp(a.gpr,b.gpr,sizeof(a.gpr)) &&
+              !std::memcmp(a.xmm,b.xmm,sizeof(a.xmm)) && !std::memcmp(a.ymm_hi,b.ymm_hi,sizeof(a.ymm_hi)),
+              "conversion interpreter/JIT mismatch");
+        Va result[4];
+        std::memcpy(result,a.xmm[0],16);
+        std::memcpy(result+2,a.ymm_hi[0],16);
+        std::cout << status << ' ' << a.mxcsr << ' ' << a.gpr[Rax];
+        for (auto v : result) std::cout << ' ' << v;
+        std::cout << '\n';
+        ++count;
+        if (status) ++faults;
+    }
+    const auto& c = pair.jit.counters();
+    check(count && c.jit_blocks == count && c.jit_instructions + faults == count && !c.fallback,
+          "conversion reference lacked MAP_JIT coverage");
+    return 0;
+}
+
 // A single selected lane per vector keeps the independent reference's
 // expected exception bits independent of other SIMD lanes.
 int fma_reference(Pair& pair) {
@@ -949,9 +1092,11 @@ int fma_reference(Pair& pair) {
 int main(int argc, char** argv) try {
     Pair pair;
     if (argc == 2 && std::string_view(argv[1]) == "--fma") return fma_reference(pair);
+    if (argc == 2 && std::string_view(argv[1]) == "--convert") return conversion_reference(pair);
     check(argc == 1,"unknown FP test option");
     std::fesetround(FE_DOWNWARD);
     std::feraiseexcept(FE_OVERFLOW);
+    ambient(pair);
     known(pair);
     conversions(pair);
     precision(pair);

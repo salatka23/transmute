@@ -29,7 +29,8 @@ enum Format : U {
     // the staged product and pair sums for DPPS/DPPD.
     dot_product = order_132 | order_213,
     // F16C alone combines a precision change with immediate rounding.
-    // It has no VEX.vvvv source, so bit 4 selects the narrowing direction.
+    // It has no VEX.vvvv source, so bit 4 selects the narrowing direction
+    // and bits 5..7 hold the rounding control.
     binary16 = change_precision | round_integral,
     pack_half = 1u << 4,
     // Outside lane comparisons the signaling-predicate bit denotes DIV.
@@ -44,7 +45,7 @@ U descriptor(const Decoded& d) {
     U tag = d.dst.reg | (lhs << 4) | (d.src.reg << 8);
     if (vector_half(d)) {
         tag |= binary16;
-        if (d.simd_map == 3) tag |= pack_half;
+        if (d.simd_map == 3) tag |= pack_half | ((d.aux.imm & 7) << 5);
         if (d.dst.kind == Kind::Mem) tag |= memory_operand;
     } else if (d.simd_map == 2) {
         tag |= fused;
@@ -279,6 +280,33 @@ template<class T> T tiny_result(T value, unsigned mxcsr, unsigned& raised) {
     return value;
 }
 
+// ARM reports underflow before rounding. Intel SDM Vol. 1 §4.9.1.5
+// tests the magnitude rounded to the target precision with unbounded
+// exponent. Reconstruct the x64 exception from the original lane bits.
+// Returns true if the rounded result is tiny (including exact results).
+template<class In>
+bool tiny_conversion(In raw, unsigned mode, unsigned mxcsr, unsigned& raised) {
+    constexpr unsigned source = sizeof(In) == 8 ? 52 : 23;
+    constexpr unsigned target = sizeof(In) == 8 ? 23 : 10;
+    constexpr unsigned limit = sizeof(In) == 8 ? 1023-126 : 127-14;
+    constexpr In sign = In{1} << (8*sizeof(In)-1);
+    constexpr In normal = In{limit} << source;
+    constexpr In step = In{1} << (source-target);
+    const In mag = raw & ~sign;
+    if (!mag || mag >= normal) return false;
+    if (subnormal(raw)) {
+        if (mxcsr & 64) return false;
+        raised |= 2;
+    }
+    const bool away = mode == (raw & sign ? 1u : 2u);
+    if ((!mode && mag >= normal-step/2) || (away && mag > normal-step)) return false;
+    // Exact subnormal multiples lose no low bits in the destination.
+    const auto exponent = unsigned(mag >> source);
+    if (!(mxcsr & 0x800) || exponent < limit-target ||
+        (mag & ((In{1} << (source + limit - target - exponent))-1))) raised |= 16;
+    return true;
+}
+
 // A widening input spans one half as many bytes as its result. A narrow
 // conversion reverses this, so its denormal and FTZ checks cannot use the
 // same element size. FCVT preserves the representable NaN payload bits.
@@ -291,10 +319,15 @@ unsigned conversion_status(Frame* f, const Cpu* cpu, unsigned tag, Byte* result)
         const unsigned offset = lane * sizeof(In);
         const auto src = tag & memory_operand ? f->vector_scratch + offset :
                          (offset < 16 ? cpu->xmm[source] : cpu->ymm_hi[source]) + (offset & 15);
-        if (!(cpu->mxcsr & 64) && subnormal(bits<In>(src))) raised |= 2;
-        auto dst = result + lane * sizeof(Out);
-        const auto value = tiny_result(bits<Out>(dst),cpu->mxcsr,raised);
-        std::memcpy(dst,&value,sizeof(Out));
+        const auto raw = bits<In>(src);
+        if constexpr (sizeof(In) == 8) {
+            if (tiny_conversion(raw,(cpu->mxcsr >> 13) & 3,cpu->mxcsr,raised) &&
+                (cpu->mxcsr & 0x8800) == 0x8800) {
+                const Out zero = raw >> 32 & 0x80000000;
+                std::memcpy(result+lane*sizeof(Out),&zero,sizeof(Out));
+                raised |= 16 | 32;
+            }
+        } else if (!(cpu->mxcsr & 64) && subnormal(raw)) raised |= 2;
     }
     if (!(tag & scalar) && sizeof(Out) == 4) {
         const auto bytes = count * sizeof(Out);
@@ -553,15 +586,12 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
         if (narrow) {
             const unsigned lanes = tag & ymm ? 8 : 4;
             const auto source = (tag >> 8) & 15;
+            const auto control = (tag >> 5) & 7;
+            const auto mode = (control & 4 ? cpu->mxcsr >> 13 : control) & 3;
+            raised &= ~16u;
             for (unsigned i = 0; i < lanes; ++i) {
                 const auto* src = i < 4 ? cpu->xmm[source] : cpu->ymm_hi[source];
-                const auto magnitude = bits<U>(src+4*(i & 3)) & 0x7fffffff;
-                if (!magnitude || magnitude >= 0x38800000) continue;
-                if (magnitude < 0x00800000) {
-                    if (cpu->mxcsr & 64) continue;
-                    raised |= 2;
-                }
-                if (!(cpu->mxcsr & 0x800)) raised |= 16; // even exact tiny results
+                tiny_conversion(bits<U>(src+4*(i & 3)),mode,cpu->mxcsr,raised);
             }
             std::memset(result+2*lanes,0,32-2*lanes);
         }
@@ -573,6 +603,7 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
             std::memset(result + bytes,0,32 - bytes);
         }
     } else if (tag & change_precision) {
+        raised &= ~16u;
         raised |= tag & binary64 ? conversion_status<Va,U>(f,cpu,tag,result) :
                                    conversion_status<U,Va>(f,cpu,tag,result);
     } else if (!(tag & (from_integer | to_integer | round_integral))) {

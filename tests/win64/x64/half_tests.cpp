@@ -200,7 +200,15 @@ void special(Pair& p) {
                    Example{0x33800000,0,0x9f80,0x0001,0}, // 2^-24
                    Example{0x33000000,0,0x9f80,0x0000,48}, // tie at 2^-25
                    Example{0x33000000,2,0x9f80,0x0001,48},
-                   Example{0x387fffff,0,0x1f80,0x0400,48}, // tiny rounded to normal
+                   // Intel SDM Vol. 1 §4.9.1.5: test tininess after
+                   // rounding to 11 bits with an unbounded exponent.
+                   Example{0x387fffff,0,0x1f80,0x0400,32},
+                   Example{0x387ff000,0,0x1f80,0x0400,32}, // even tie at the normal boundary
+                   Example{0x387fefff,0,0x1f80,0x0400,48},
+                   Example{0x387fe001,2,0x1f80,0x0400,32},
+                   Example{0x387fe000,2,0x1f80,0x0400,48},
+                   Example{0xb87fe001,1,0x1f80,0x8400,32},
+                   Example{0xb87fe000,1,0x1f80,0x8400,48},
                    Example{0x80000001,1,0x9f80,0x8001,50},
                    Example{0x80000001,1,0x9fc0,0x8000,0}, // DAZ
                    Example{0x477ff000,0,0x1f80,0x7c00,40}, // 65520 at overflow tie

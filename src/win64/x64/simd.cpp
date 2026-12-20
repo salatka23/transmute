@@ -391,7 +391,13 @@ unsigned pack_half(unsigned value, unsigned mode, unsigned mxcsr, unsigned& rais
         raised |= 8 | 32;
         return sign | (!mode || away ? 0x7c00 : 0x7bff);
     }
-    if (tiny && (remainder || !(mxcsr & 0x800))) raised |= 16;
+    // Evaluate tininess at the destination precision with unbounded
+    // exponent. A value just below 2^-14 can round up to a normal first.
+    if (tiny && (remainder || !(mxcsr & 0x800))) {
+        const unsigned retained = significand >> 13, lost = significand & 8191;
+        const bool increment = lost && (away || (!mode && (lost > 4096 || (lost == 4096 && (retained & 1)))));
+        if (exponent < 112 || retained + increment < 2048) raised |= 16;
+    }
     return sign | result; // F16C ignores FTZ even for inexact subnormals.
 }
 
@@ -424,7 +430,10 @@ class FP {
     unsigned exceptions_{};
 public:
     explicit FP(unsigned mxcsr) : mxcsr_(mxcsr) {
-        std::feholdexcept(&saved_);
+        // feholdexcept leaves ARM FPCR.FZ and FPCR.DN intact. Native
+        // callbacks can set either one independently of guest MXCSR.
+        std::fegetenv(&saved_);
+        std::fesetenv(FE_DFL_ENV);
         round(mxcsr >> 13);
     }
     ~FP() { std::fesetenv(&saved_); }
@@ -462,6 +471,23 @@ public:
             return std::copysign(T{0}, value);
         }
         return value;
+    }
+
+    float narrow(double value) {
+        // Intel SDM Vol. 1 §4.9.1.5. Within one binade of the normal
+        // boundary, scale into [0.5,1) before rounding to 24 bits. Avoid
+        // ARM's before-rounding underflow when that rounds up to 1.
+        const auto magnitude = std::bit_cast<Word>(value) & (UINT64_MAX >> 1);
+        if (magnitude >= (Word{1023-127} << 52) && magnitude < (Word{1023-126} << 52)) {
+            const auto scaled = static_cast<float>(value * 0x1p126);
+            if (std::abs(scaled) == 1) return std::copysign(0x1p-126f,scaled);
+            if (!(mxcsr_ & 0x800)) signal(16);
+            else if (mxcsr_ & 0x8000) {
+                signal(16 | 32);
+                return std::copysign(0.0f,scaled);
+            }
+        }
+        return output(static_cast<float>(value));
     }
 
     void finish(Cpu& cpu, const Decoded& d) {
@@ -654,7 +680,8 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
         for (unsigned i = 0; i < count; ++i) {
             const auto input = fp.input(b.get<T>(i));
             if (signaling(input)) fp.signal(1);
-            out.put<To>(fp.output(static_cast<To>(input)), i);
+            if constexpr (sizeof(T) == 8) out.put<To>(fp.narrow(input),i);
+            else out.put<To>(static_cast<To>(input),i);
         }
     } else if (op == 0x5b || op == 0xe6) {
         for (unsigned i = 0; i < lanes; ++i) {
