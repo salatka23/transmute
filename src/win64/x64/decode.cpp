@@ -511,6 +511,13 @@ private:
             if (byte() == 0xd0) return set(Op::Ud2);
             fail();
         case 0x0b: return set(Op::Ud2);
+        case 0x0d: {
+            // PREFETCH, PREFETCHW and PREFETCHWT1 are nonfaulting hints.
+            // Decode all addressing bytes without touching the guest VA.
+            const auto m = modrm(8);
+            if (m.rm.kind != Kind::Mem || m.group > 2) fail();
+            return set(Op::Nop);
+        }
         case 0x18: case 0x1f: modrm(w); return set(Op::Nop);
         case 0x1e: {
             const auto mod = byte();

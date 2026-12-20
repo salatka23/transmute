@@ -176,6 +176,22 @@ void shifts(Pair& p) {
           p.jit.counters().jit_instructions == retired + 3, "RCL carry-in lost by flag elimination");
 }
 
+void prefetch(Pair& p) {
+    // Cache hints must not dereference the guest address or alter state.
+    // The first form is emitted in a Windows x64 CRT startup path.
+    for (const Bytes& bytes : {Bytes{0x0f,0x0d,0x4b,0x14},Bytes{0x0f,0x0d,0x03},
+                               Bytes{0x0f,0x0d,0x13},Bytes{0x0f,0x18,0x0b},
+                               Bytes{0x43,0x0f,0x0d,0x8c,0x98,1,2,3,4}}) {
+        Cpu cpu;
+        cpu.gpr[Rbx] = end;
+        cpu.gpr[R8] = 0x1122334455667788;
+        cpu.rflags = 0xcd7;
+        p.install(bytes);
+        check(!p.compare(cpu).code && cpu.rip == code + bytes.size() && cpu.gpr[Rbx] == end &&
+              cpu.gpr[R8] == 0x1122334455667788 && cpu.rflags == 0xcd7, "prefetch touched guest memory");
+    }
+}
+
 void control(Pair& p) {
     Cpu cpu;
     cpu.rflags = 0xcd7;
@@ -398,6 +414,7 @@ int main() try {
     Pair pair;
     known(pair);
     shifts(pair);
+    prefetch(pair);
     control(pair);
     control_faults(pair);
     randomized(pair);
