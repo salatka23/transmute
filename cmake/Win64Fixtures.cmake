@@ -155,6 +155,14 @@ win64_fixture(late64 DLL ENTRY DllMain HEADERS "${api_header}")
 win64_fixture(modules LIBS "${kernel_lib}" "${guest_dir}/math64.lib" HEADERS "${api_header}")
 add_dependencies(win64_fixture_modules win64_fixture_late64)
 win64_integration(m2_modules modules)
+set(nls "${PROJECT_SOURCE_DIR}/tests/win64/nls")
+win64_import_library(locale_formats_kernel32 "${nls}")
+win64_fixture(locale_formats SOURCE "${nls}/locale_formats.c" HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/locale_formats_kernel32.lib")
+add_test(NAME win64_nls_formats COMMAND "${Python3_EXECUTABLE}" -B "${nls}/locale_formats.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/locale_formats.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_nls_formats PROPERTIES TIMEOUT 50)
+
 win64_import_library(delay_optional)
 win64_fixture(delay HEADERS "${api_header}"
     LIBS "${kernel_lib}" "${guest_dir}/late64.lib" "${guest_dir}/delay_optional.lib"

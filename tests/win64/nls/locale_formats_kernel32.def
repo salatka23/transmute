@@ -1,0 +1,24 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    EnumSystemLocalesA
+    EnumSystemLocalesW
+    EnumSystemLocalesEx
+    EnumSystemCodePagesA
+    EnumSystemCodePagesW
+    EnumDateFormatsA
+    EnumDateFormatsW
+    EnumDateFormatsExA
+    EnumDateFormatsExW
+    EnumDateFormatsExEx
+    EnumTimeFormatsA
+    EnumTimeFormatsW
+    EnumTimeFormatsEx
+    GetNumberFormatA
+    GetNumberFormatW
+    GetNumberFormatEx
+    GetCurrencyFormatA
+    GetCurrencyFormatW
+    GetCurrencyFormatEx
+    GetLocaleInfoEx
+    LocaleNameToLCID
+    IsValidCodePage

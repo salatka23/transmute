@@ -2,13 +2,16 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/nls/decimal.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
-#include <memory>
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstddef>
+#include <memory>
+#include <system_error>
 
 namespace transmute::win64 {
 namespace {
@@ -33,9 +36,23 @@ Dword locale_id(Dword id) {
     }
 }
 
+Text bounded_string(Call& c, Va pointer, bool wide, std::size_t limit) {
+    if (!pointer) throw FileError(invalid, "missing locale string");
+    // Limits are in UTF-16 units. At most three UTF-8 bytes per such unit.
+    std::string bytes;
+    try {
+        if (wide) return c.wide(pointer, limit + 1);
+        bytes = c.narrow(pointer, 3 * limit + 1);
+    } catch (const MemoryFault&) { throw FileError(998, "inaccessible locale string"); }
+    catch (const std::runtime_error&) { throw FileError(invalid, "unterminated locale string"); }
+    auto text = utf16(bytes);
+    if (text.size() > limit) throw FileError(invalid, "oversized locale string");
+    return text;
+}
+
 Dword locale_name(Call& call, Va pointer) {
     if (!pointer) return en_us;
-    const auto name = fold_case(call.wide(pointer));
+    const auto name = fold_case(bounded_string(call, pointer, true, 84));
     if (name.empty()) return invariant;
     if (name == u"en-us" || name == u"!x-sys-default-locale") return en_us;
     if (name == u"en") return neutral;
@@ -221,10 +238,12 @@ Field locale_field(Dword id, Dword type) {
     case 0x29: return {u"PM"};
     case 0x50: case 0x100e: case 0x100f: return {u""};
     case 0x51: return {u"-"};
-    case 0x59: case 0x6d: return {u"en"};
+    case 0x59: return {u"en"};
     case 0x5a: return {u"US"};
     case 0x5c: return {name_for(id, allow_neutral)};
     case 0x67: return {u"eng"};
+    case 0x6d: return {id == en_us ? u"en" : u""};
+    case 0x71: return id == neutral ? Field{u"1",1} : Field{u"0",0};
     case 0x78: return {u"MMMM d"};
     case 0x79: return {id == invariant ? u"HH:mm" : u"h:mm tt"};
     case 0x1003: return {time_format(id)};
@@ -232,6 +251,154 @@ Field locale_field(Dword id, Dword type) {
     case 0x100c: return {u"6",6};
     default: throw FileError(bad_flags, "unsupported locale field");
     }
+}
+
+nls::DecimalFormat decimal_format(Call& c, Dword id, Va custom, bool currency, bool wide) {
+    if (!custom) {
+        // Take defaults from the same fields exposed by GetLocaleInfo.
+        return {*locale_field(id, currency ? 0x19 : 0x11).number, *locale_field(id, 0x12).number,
+                nls::grouping_from_locale(locale_field(id, currency ? 0x18 : 0x10).text),
+                *locale_field(id, currency ? 0x1c : 0x1010).number, *locale_field(id, 0x1b).number,
+                Text(locale_field(id, currency ? 0x16 : 0xe).text),
+                Text(locale_field(id, currency ? 0x17 : 0xf).text), Text(locale_field(id, 0x14).text)};
+    }
+
+    // Win64 NUMBERFMT and CURRENCYFMT share their first 36 bytes. Do not
+    // consume padding or require the currency tail for a number request.
+    struct GuestFormat {
+        Dword digits, leading_zero, grouping, padding;
+        Va decimal, thousands;
+        Dword negative_order, positive_order;
+        Va symbol;
+    } guest{};
+    static_assert(offsetof(GuestFormat, positive_order) == 36 && sizeof(GuestFormat) == 48);
+    c.memory.read(custom, &guest, currency ? sizeof(guest) : offsetof(GuestFormat, positive_order));
+    auto component = [&](Va pointer, std::size_t limit) {
+        auto text = bounded_string(c, pointer, wide, limit);
+        if (wide) (void)utf8(text); // Validate surrogate pairs before repeating a separator.
+        return text;
+    };
+    return {guest.digits, guest.leading_zero, guest.grouping, guest.negative_order, guest.positive_order,
+            component(guest.decimal, 3), component(guest.thousands, 3),
+            currency ? component(guest.symbol, 12) : Text{}};
+}
+
+Va format_value(Call& c, bool currency, bool extended, bool wide) {
+    const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
+    const auto flags = static_cast<Dword>(c.arg(1));
+    const auto input = c.arg(2), custom = c.arg(3), output = c.arg(4);
+    const auto capacity = static_cast<int>(c.arg(5));
+    if ((flags & ~no_override) || (custom && flags)) throw FileError(bad_flags, "invalid number format flags");
+    if (capacity && input == output) throw FileError(invalid, "overlapping number buffers");
+    const auto value = bounded_string(c, input, wide, 32767);
+    const auto format = decimal_format(c, id, custom, currency, wide);
+    const auto result = nls::format_decimal(value, format, currency);
+    if (!result) throw FileError(invalid, "invalid decimal or format");
+    return output_string(c, output, capacity, wide, *result);
+}
+
+// Each enumeration owns a temporary guest page, including reentrant calls.
+// Memory::map claims a free page atomically, so no lock crosses guest code.
+class Enumeration {
+    Call& call;
+    Va callback;
+    bool wide;
+    Va address = 0x62000000000;
+
+public:
+    Enumeration(Call& c, bool unicode) : call(c), callback(c.arg(0)), wide(unicode) {
+        if (!callback) throw FileError(invalid, "missing NLS callback");
+        if (!(c.memory.rights(callback) & Execute) && !(callback >= service_base && callback < return_pc))
+            throw FileError(998, "inaccessible NLS callback");
+        while (address < 0x62001000000) {
+            const auto part = call.memory.region(address);
+            if (part.allocation_base) {
+                address = part.end;
+                continue;
+            }
+            try {
+                call.memory.map(address, page_size, Read | Write);
+                return;
+            } catch (const std::system_error&) { break; }
+            catch (const std::runtime_error&) {
+                // A concurrent allocation won the race since region().
+                address += page_size;
+            }
+        }
+        throw FileError(8, "no space for NLS callback");
+    }
+    Enumeration(const Enumeration&) = delete;
+    ~Enumeration() { call.memory.unmap(address, page_size); }
+
+    template<typename... Args> bool emit(View text, Args... extra) {
+        output_string(call, address, page_size / (wide ? 2 : 1), wide, text);
+        const std::array<Va,1 + sizeof...(extra)> args{address, static_cast<Va>(extra)...};
+        return static_cast<Dword>(call.callback(callback, args)) != 0;
+    }
+};
+
+Va enumerate_system(Call& c, bool locales, bool extended, bool wide) {
+    constexpr Dword installed = 1, supported = 2, alternate = 4;
+    constexpr Dword windows = 1, supplemental = 2, neutral_data = 0x10, specific_data = 0x20;
+    const auto flags = static_cast<Dword>(c.arg(1));
+    const auto context = extended ? c.arg(2) : 0;
+    if (!c.arg(0) || (extended && c.arg(3))) throw FileError(invalid, "invalid NLS enumeration arguments");
+    if (!locales) {
+        if (flags != installed && flags != supported) throw FileError(bad_flags, "invalid code page flags");
+    } else if (extended) {
+        if (flags & ~(windows | supplemental | alternate | neutral_data | specific_data))
+            throw FileError(bad_flags, "invalid locale enumeration flags");
+        if ((flags & (windows | supplemental | alternate)) && !(flags & windows)) return 1;
+    } else {
+        if ((flags & ~(installed | supported | alternate)) || ((flags & installed) && (flags & supported)))
+            throw FileError(bad_flags, "invalid LCID enumeration flags");
+        if (flags == alternate) return 1;
+    }
+    Enumeration items(c, wide);
+    if (!locales) {
+        // Concrete encodings handled by Text, excluding the ACP/OEM aliases.
+        constexpr View pages[]{u"437", u"1252", u"20127", u"65001"};
+        for (auto page : pages) if (!items.emit(page)) break;
+    } else if (!extended) {
+        items.emit(u"00000409");
+    } else {
+        const auto kinds = flags & (neutral_data | specific_data);
+        if ((!kinds || (kinds & neutral_data)) &&
+            !items.emit(name_for(neutral, allow_neutral), windows | neutral_data, context))
+            return 1;
+        if (!kinds || (kinds & specific_data)) items.emit(name_for(en_us, 0), windows | specific_data, context);
+    }
+    return 1; // A callback returning FALSE requests a successful early stop.
+}
+
+Va enumerate_formats(Call& c, std::string_view name, bool extended, bool wide) {
+    const auto id = extended ? locale_name(c, c.arg(1)) : locale_id(static_cast<Dword>(c.arg(1)));
+    const auto flags = static_cast<Dword>(c.arg(2)) & ~(wide ? 0u : use_acp);
+    const bool date = name.starts_with("EnumDateFormats");
+    Dword field;
+    if (date) {
+        switch (flags) {
+        case 0: case 1: field = 0x1f; break;
+        case 2: field = 0x20; break;
+        case 8: field = 0x1006; break;
+        case 0x80: field = 0x78; break;
+        default: throw FileError(bad_flags, "invalid date enumeration flags");
+        }
+    } else {
+        if (flags && (!wide || flags != 2)) throw FileError(bad_flags, "invalid time enumeration flags");
+        field = flags ? 0x79 : 0x1003;
+    }
+    // This profile defines one pattern per category and one calendar.
+    // Only the locale-name APIs take LPARAM. Date ExA/W also supply CALID.
+    Enumeration items(c, wide);
+    const auto pattern = locale_field(id, field).text;
+    if (name.starts_with("EnumDateFormatsEx")) {
+        const auto calendar = *locale_field(id, 0x1009).number;
+        if (extended) items.emit(pattern, calendar, c.arg(3));
+        else items.emit(pattern, calendar);
+    } else if (extended) items.emit(pattern, c.arg(3));
+    else items.emit(pattern);
+    return 1;
 }
 
 // Mapping and comparison are linguistic operations. Keep their explicit
@@ -353,6 +520,11 @@ Va locale_info(Call& c, Dword id, bool wide) {
 
 bool Locale::supports(std::string_view name) {
     constexpr std::string_view names[]{
+        "EnumSystemLocalesA", "EnumSystemLocalesW", "EnumSystemLocalesEx", "EnumSystemCodePagesA",
+        "EnumSystemCodePagesW", "GetNumberFormatA", "GetNumberFormatW", "GetNumberFormatEx",
+        "GetCurrencyFormatA", "GetCurrencyFormatW", "GetCurrencyFormatEx",
+        "EnumDateFormatsA", "EnumDateFormatsW", "EnumDateFormatsExA", "EnumDateFormatsExW",
+        "EnumDateFormatsExEx", "EnumTimeFormatsA", "EnumTimeFormatsW", "EnumTimeFormatsEx",
         "LCMapStringA", "LCMapStringW", "LCMapStringEx", "CompareStringW", "CompareStringA", "CompareStringEx",
         "GetDateFormatA", "GetDateFormatW", "GetDateFormatEx", "GetTimeFormatA", "GetTimeFormatW",
         "GetTimeFormatEx", "GetLocaleInfoA", "GetLocaleInfoW", "GetLocaleInfoEx", "IsValidLocale",
@@ -367,6 +539,12 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
     try {
         const bool extended = name.ends_with("Ex"), wide = !name.ends_with('A');
+        if (name.starts_with("EnumSystem"))
+            return enumerate_system(c, name.starts_with("EnumSystemLocales"), extended, wide);
+        if (name.starts_with("EnumDateFormats") || name.starts_with("EnumTimeFormats"))
+            return enumerate_formats(c, name, extended, wide);
+        if (name.starts_with("GetNumberFormat") || name.starts_with("GetCurrencyFormat"))
+            return format_value(c, name.starts_with("GetCurrency"), extended, wide);
         if (name.starts_with("GetDateFormat") || name.starts_with("GetTimeFormat"))
             return format(c, name.starts_with("GetDate"), extended, wide);
         if (name.starts_with("LCMapString") || name.starts_with("CompareString")) {
@@ -402,7 +580,13 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
             return output_string(c, c.arg(0), static_cast<int>(c.arg(1)), true, u"en-US");
         return en_us;
     } catch (const FileError& e) { c.error(e.code); return 0; }
-    catch (const MemoryFault&) { c.error(998); return 0; }
+    catch (const MemoryFault&) {
+        // Faults in guest callback code must propagate through the ABI bridge.
+        if (name.starts_with("Enum")) throw;
+        c.error(998);
+        return 0;
+    }
+    catch (const std::bad_alloc&) { c.error(14); return 0; }
 }
 
 } // namespace transmute::win64
