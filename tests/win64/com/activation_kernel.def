@@ -11,3 +11,5 @@ EXPORTS
     VirtualAlloc
     VirtualProtect
     VirtualFree
+    CreateEventW
+    SetEvent

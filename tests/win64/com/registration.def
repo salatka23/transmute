@@ -1,0 +1,8 @@
+LIBRARY ole32.dll
+EXPORTS
+    CoRegisterClassObject
+    CoRevokeClassObject
+    CoSuspendClassObjects
+    CoResumeClassObjects
+    CoAddRefServerProcess
+    CoReleaseServerProcess

@@ -565,6 +565,15 @@ add_test(NAME win64_m6_com_activation
         "${guest_dir}/client.exe" "${guest_dir}/server.dll" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_activation PROPERTIES TIMEOUT 75)
 
+win64_import_library(registration "${com_tests}")
+win64_fixture(com_registration SOURCE "${com_tests}/registration.c"
+    LIBS "${guest_dir}/registration.lib" "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/activation.h")
+add_test(NAME win64_m6_com_registration
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/registration.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_registration.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_registration PROPERTIES TIMEOUT 60)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"

@@ -9,6 +9,7 @@
 #include <array>
 #include <random>
 #include <string>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -87,6 +88,8 @@ bool Com::supports(std::string_view name) {
         "OleInitialize","OleUninitialize","CoInitialize","CoInitializeEx","CoUninitialize",
         "CoGetApartmentType","CoCreateInstance","CoCreateInstanceEx","CoGetClassObject","CoCreateGuid",
         "CoFreeUnusedLibraries","CoFreeUnusedLibrariesEx","CLSIDFromString","IIDFromString",
+        "CoRegisterClassObject","CoRevokeClassObject","CoSuspendClassObjects","CoResumeClassObjects",
+        "CoAddRefServerProcess","CoReleaseServerProcess",
         "CLSIDFromProgID","CLSIDFromProgIDEx","ProgIDFromCLSID",
         "StringFromGUID2","StringFromCLSID","StringFromIID","CoTaskMemAlloc",
         "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","ReleaseStgMedium"
@@ -94,14 +97,105 @@ bool Com::supports(std::string_view name) {
     return std::find(std::begin(entries),std::end(entries),name) != std::end(entries);
 }
 
-void Com::thread_exit(Va thread) {
-    std::lock_guard lock(mutex_);
-    apartments_.erase(thread);
-    if (thread == sta_) sta_ = 0;
+void Com::thread_exit(Va thread, Call* cleanup) {
+    std::vector<Va> pending;
+    {
+        std::lock_guard lock(mutex_);
+        auto it=apartments_.find(thread);
+        if (it==apartments_.end()) return;
+        const auto type=it->second.type;
+        apartments_.erase(it);
+        if (thread==sta_) sta_=0;
+        if (type==1 && std::ranges::any_of(apartments_,[](const auto& a) { return a.second.type==1; }))
+            return; // the other MTA members still share this apartment
+        std::erase_if(registrations_,[&](const auto& item) {
+            auto& record=*item.second;
+            if (!record.same_apartment(thread,type)) return false;
+            record.revoked=true;
+            if (!record.borrowers) pending.push_back(record.object);
+            return true;
+        });
+    }
+    if (cleanup) for (const auto object : pending) invoke(*cleanup,object,2);
+}
+
+Va Com::registration(std::string_view name, Call& c, Va thread) {
+    // https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-coregisterclassobject
+    // Each cookie owns a distinct reference, even for the same class object.
+    constexpr unsigned multiple=1, suspended=4, agile=16;
+    constexpr unsigned inproc=1, local=4;
+    std::unique_lock lock(mutex_);
+    if (name=="CoAddRefServerProcess") return ++server_references_;
+    if (name=="CoReleaseServerProcess") {
+        if (!server_references_ || --server_references_) return server_references_;
+        name="CoSuspendClassObjects";
+    } else if (!apartments_.contains(thread)) return not_initialized;
+    if (name=="CoSuspendClassObjects" || name=="CoResumeClassObjects") {
+        for (auto& [cookie,entry] : registrations_)
+            entry->suspended=name=="CoSuspendClassObjects";
+        return ok;
+    }
+    const auto type=apartments_.at(thread).type;
+    if (name=="CoRevokeClassObject") {
+        const auto it=registrations_.find(unsigned(c.arg(0)));
+        if (it==registrations_.end()) return 0x800401fbu; // CO_E_OBJNOTREG
+        const auto entry=it->second;
+        if (!entry->same_apartment(thread,type)) return 0x8001010eu;
+        registrations_.erase(it);
+        entry->revoked=true;
+        if (!entry->borrowers) {
+            lock.unlock();
+            invoke(c,entry->object,2);
+        }
+        return ok;
+    }
+    const auto object=c.arg(1), out=c.arg(4);
+    const auto contexts=unsigned(c.arg(2)), flags=unsigned(c.arg(3));
+    if (!object || !out || !c.arg(0) || !(contexts & (inproc|local)) || (flags & 3)==3) return invalid;
+    if (flags & ~(3u|suspended|agile)) return 0x80004001u;
+    auto entry=std::make_shared<Registration>();
+    try {
+        entry->clsid=c.memory.read<Guid>(c.arg(0));
+        c.memory.write<unsigned>(out,0);
+    } catch (const MemoryFault&) { return bad_pointer; }
+    entry->object=object;
+    entry->owner=thread;
+    entry->apartment=type;
+    entry->contexts=contexts & (inproc|local);
+    if ((flags & 3)==multiple && (contexts & local)) entry->contexts|=inproc;
+    entry->flags=flags;
+    entry->suspended=flags & suspended;
+    lock.unlock();
+    invoke(c,object,1);
+    // AddRef may reenter COM or revoke the result page. Never expose a
+    // cookie until both the output and the registration can be published.
+    unsigned status=ok;
+    lock.lock();
+    if (!apartments_.contains(thread) || apartments_.at(thread).type!=type) status=not_initialized;
+    else if (registrations_.size()>=65536) status=no_memory;
+    else {
+        while (!next_cookie_ || registrations_.contains(next_cookie_)) ++next_cookie_;
+        const auto cookie=next_cookie_++;
+        try {
+            registrations_.emplace(cookie,entry);
+            c.memory.write(out,cookie);
+            return ok;
+        } catch (const MemoryFault&) { status=bad_pointer; }
+          catch (const std::bad_alloc&) { status=no_memory; }
+        registrations_.erase(cookie);
+    }
+    lock.unlock();
+    invoke(c,object,2);
+    return status;
 }
 
 std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const Modules& modules) {
     if (!supports(name)) return std::nullopt;
+    if (name=="CoRegisterClassObject" || name=="CoRevokeClassObject" || name=="CoSuspendClassObjects" ||
+        name=="CoResumeClassObjects" || name=="CoAddRefServerProcess" || name=="CoReleaseServerProcess") {
+        try { return registration(name,c,thread); }
+        catch (const std::bad_alloc&) { return no_memory; }
+    }
     auto& m = c.memory;
     if (name == "CoTaskMemAlloc") return vm_.allocate(c.arg(0));
     if (name == "CoTaskMemRealloc") return vm_.resize(c.arg(0),c.arg(1));
@@ -204,8 +298,8 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
             --apt.ole;
         }
         if (!--apt.depth) {
-            if (sta_ == thread) sta_ = 0;
-            apartments_.erase(it);
+            lock.unlock();
+            thread_exit(thread,&c);
         }
         return 0;
     }
@@ -219,7 +313,7 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
     if (name == "CoGetClassObject" || name == "CoCreateInstance" || name == "CoCreateInstanceEx") {
         const auto apartment=it==apartments_.end() ? std::optional<unsigned>{} : it->second.type;
         lock.unlock();
-        try { return activate(name,c,modules,apartment); }
+        try { return activate(name,c,modules,thread,apartment); }
         catch (const std::bad_alloc&) { return no_memory; }
         catch (const FileError&) { return 0x80040150u; }
     }

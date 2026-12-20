@@ -109,6 +109,11 @@ void Runtime::leave_thread(GuestThread& t, unsigned id, unsigned code) {
     t.exited = false;
     destroy_fls(t);
     if (stopping_) return;
+    // Apartment-owned factories must be released while their originating
+    // guest TEB and stack can still run IUnknown callbacks.
+    Call cleanup(t);
+    com_.thread_exit(t.cpu.gs_base,&cleanup);
+    if (stopping_) return;
     stl_sync_.thread_exit(threads_,id);
     std::lock_guard lock(modules_mutex_);
     if (stopping_) return;

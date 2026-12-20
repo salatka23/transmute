@@ -60,7 +60,8 @@ bool simple_path(std::u16string_view path) {
 }
 } // namespace
 
-Va Com::activate(std::string_view name, Call& c, const Modules& modules, std::optional<unsigned> apartment) {
+Va Com::activate(std::string_view name, Call& c, const Modules& modules, Va thread,
+                 std::optional<unsigned> apartment) {
     const bool direct=name=="CoGetClassObject";
     const bool multi=name=="CoCreateInstanceEx";
     const auto destination=c.arg(multi ? 5 : 4);
@@ -98,35 +99,75 @@ Va Com::activate(std::string_view name, Call& c, const Modules& modules, std::op
         return hr;
     };
     if (!apartment) return fail(not_initialized);
-    if (!(context & 1) || !modules || !registry_) return fail(no_class);
     if ((direct && c.arg(2)) || (multi && c.arg(3))) return fail(not_implemented);
     if (outer && (count!=1 || requested[0]!=iunknown)) return fail(no_aggregation);
 
-    const auto subkey=class_key(clsid)+u"\\InprocServer32";
-    auto path=registry_->class_string(subkey,u"",true);
-    if (!path || path->empty()) return fail(no_class);
-    if (path->size()>1 && path->front()==u'"' && path->back()==u'"') *path=path->substr(1,path->size()-2);
-    if (!simple_path(*path)) return fail(missing_dll);
-    // https://learn.microsoft.com/windows/win32/com/inprocserver32
-    const auto model=fold_case(registry_->class_string(subkey,u"ThreadingModel",true).value_or(u""));
-    // Do not hand a raw apartment-affine interface to the wrong thread.
-    // Proxy/stub marshaling and host apartments are separate COM facilities.
-    if (model!=u"both" && !(model==u"free" && *apartment==1) &&
-        !(model==u"apartment" && *apartment!=1) && !(model.empty() && *apartment==3))
-        return fail(wrong_thread);
+    std::shared_ptr<Registration> local;
+    {
+        std::lock_guard lock(mutex_);
+        for (auto& [cookie,entry] : registrations_) {
+            if (entry->clsid!=clsid || !(entry->contexts & context) || entry->consumed || entry->suspended)
+                continue;
+            if (!(entry->flags & 16) && !entry->same_apartment(thread,*apartment)) continue;
+            local=entry;
+            ++local->borrowers;
+            if (!(entry->flags & 3)) entry->consumed=true; // reserve SINGLEUSE through QueryInterface
+            break;
+        }
+    }
+    // A guest may revoke a registration from within QueryInterface. Its
+    // AddRef stays held until the last outstanding lookup has returned.
+    auto finish_lookup=[&](bool success) {
+        if (!local) return;
+        Va pending{};
+        {
+            std::lock_guard lock(mutex_);
+            if (!success) local->consumed=false;
+            if (!--local->borrowers && local->revoked) pending=local->object;
+            local.reset();
+        }
+        release(c,pending);
+    };
+    OnExit borrowed{[&] {
+        try { finish_lookup(false); }
+        catch (...) { /* Preserve a guest exception from QueryInterface. */ }
+    }};
+
+    std::u16string library;
+    if (!local) {
+        if (!(context & 1) || !modules || !registry_) return fail(no_class);
+        const auto subkey=class_key(clsid)+u"\\InprocServer32";
+        auto path=registry_->class_string(subkey,u"",true);
+        if (!path || path->empty()) return fail(no_class);
+        if (path->size()>1 && path->front()==u'"' && path->back()==u'"') *path=path->substr(1,path->size()-2);
+        if (!simple_path(*path)) return fail(missing_dll);
+        // https://learn.microsoft.com/windows/win32/com/inprocserver32
+        const auto model=fold_case(registry_->class_string(subkey,u"ThreadingModel",true).value_or(u""));
+        // Do not hand a raw apartment-affine interface to the wrong thread.
+        // Proxy/stub marshaling and host apartments are separate COM facilities.
+        if (model!=u"both" && !(model==u"free" && *apartment==1) &&
+            !(model==u"apartment" && *apartment!=1) && !(model.empty() && *apartment==3))
+            return fail(wrong_thread);
+        library=std::move(*path);
+    }
 
     constexpr char get_class[]="DllGetClassObject", can_unload[]="DllCanUnloadNow";
-    Storage scratch{vm_,vm_.allocate(128+(path->size()+1)*2,true)};
+    Storage scratch{vm_,vm_.allocate(128+(library.size()+1)*2,true)};
     const auto base=scratch.address;
     if (!base) return fail(no_memory);
     const Va iid=base+16, cell=base+32;
     memory.write(base,clsid);
-    memory.write(base+48,get_class,sizeof(get_class));
-    memory.write(base+80,can_unload,sizeof(can_unload));
-    memory.write(base+128,path->c_str(),(path->size()+1)*2);
-    const Va module=modules("LoadLibraryW",std::array{base+128});
-    if (!module) return fail(missing_dll);
-    bool keep=false;
+    Va module{}, entry{};
+    if (local) {
+        entry=method(c,local->object,0); // IUnknown::QueryInterface
+    } else {
+        memory.write(base+48,get_class,sizeof(get_class));
+        memory.write(base+80,can_unload,sizeof(can_unload));
+        memory.write(base+128,library.c_str(),(library.size()+1)*2);
+        module=modules("LoadLibraryW",std::array{base+128});
+        if (!module) return fail(missing_dll);
+    }
+    bool keep=local!=nullptr, entered=false;
     auto drop_reference=[&] {
         if (!std::exchange(keep,true)) modules("FreeLibrary",std::array{module});
     };
@@ -134,27 +175,32 @@ Va Com::activate(std::string_view name, Call& c, const Modules& modules, std::op
         try { drop_reference(); }
         catch (...) { /* Preserve an in-flight guest unwind. */ }
     }};
-    const Va entry=modules("GetProcAddress",std::array{module,base+48});
-    if (!entry) {
-        drop_reference();
-        return fail(dll_error);
-    }
-    const Va probe=modules("GetProcAddress",std::array{module,base+80});
-    {
-        std::lock_guard lock(mutex_);
-        const auto [it,inserted]=servers_.try_emplace(module);
-        keep=inserted;
-        auto& server=it->second;
-        server.can_unload=probe;
-        ++server.calls;
-        ++server.generation;
-        server.idle.reset();
-    }
     OnExit active{[&] {
-        std::lock_guard lock(mutex_);
-        --servers_.at(module).calls;
+        if (entered) {
+            std::lock_guard lock(mutex_);
+            --servers_.at(module).calls;
+        }
     }};
-    drop_reference(); // a cache hit acquired a redundant loader reference
+    if (module) {
+        entry=modules("GetProcAddress",std::array{module,base+48});
+        if (!entry) {
+            drop_reference();
+            return fail(dll_error);
+        }
+        const Va probe=modules("GetProcAddress",std::array{module,base+80});
+        {
+            std::lock_guard lock(mutex_);
+            const auto [it,inserted]=servers_.try_emplace(module);
+            keep=inserted;
+            auto& server=it->second;
+            server.can_unload=probe;
+            ++server.calls;
+            ++server.generation;
+            server.idle.reset();
+            entered=true;
+        }
+        drop_reference(); // a cache hit acquired a redundant loader reference
+    }
 
     // No registry, loader or apartment mutex spans a guest call. The module
     // remains pinned through nested calls, QueryInterface, and final Release.
@@ -177,7 +223,8 @@ Va Com::activate(std::string_view name, Call& c, const Modules& modules, std::op
         return object ? hr : unexpected;
     };
     memory.write(iid,direct ? requested[0] : iclassfactory);
-    Word hr=receive(factory,entry,std::array{base,iid,cell});
+    Word hr=receive(factory,entry,std::array{local ? local->object : base,iid,cell});
+    finish_lookup(!failed(hr));
     if (failed(hr)) return fail(hr);
     if (direct) {
         outputs[0].object=std::exchange(factory,0);
