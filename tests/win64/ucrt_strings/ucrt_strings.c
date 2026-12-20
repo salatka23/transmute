@@ -39,6 +39,7 @@ static void record(u32 result,u32 next,const void* ptr,u32 size) {
 }
 #define RUN(expr,ptr,size) do { *error=71; record((expr),0,(ptr),(size)); } while (0)
 static u32 offset(const void* base,const void* p) {
+    CHECK(!p || (u64)p-(u64)base < 0xffffffffull);
     return p ? (u32)((u64)p-(u64)base) : ~0u;
 }
 #define TOKEN(expr,base,context,size) do { \
@@ -126,6 +127,8 @@ static void strings(void) {
     RUN(_strnset_s(set,7,0,3),set,7);
     RUN(_strset_s(0,1,'X'),0,0);
     RUN(_strset_s(set,0,'X'),set,1);
+    char short_set[]="ab";
+    RUN(_strnset_s(short_set,3,'Z',4),short_set,1);
     u16 fill[]={'A','B','C',0,'!'};
     RUN(_wcsnset_s(fill,4,0x03a9,2),fill,10);
     RUN(_wcsset_s(fill,4,0x732b),fill,10);
@@ -185,6 +188,9 @@ static void pages(u8* base) {
     RUN(strcpy_s(a,3,p),a,1);
     RUN(strncpy_s(a,3,p,TRUNCATE),a,3);
     RUN(strncpy_s(a,4,p,4),0,0);
+    // Only the final NUL would be outside the mapping. A failed operation
+    // must not expose a partially written string in the preceding page.
+    RUN(strcpy_s(p,4,"xyz"),p,3);
     RUN(strcpy_s(p,3,"a|"),p,3);
     char* state=0;
     TOKEN(strtok_s(p,"|",&state),p,state,3);
@@ -196,6 +202,7 @@ static void pages(u8* base) {
     q[0]=0x1234; q[1]=0x5678;
     RUN(wcsncpy_s(w,3,q,2),w,6);
     RUN(wcsncat_s(w,3,q,1),w,2);
+    RUN(wcscpy_s(q,3,W("ab")),q,4);
     RUN(wcscpy_s(q,2,W("猫")),q,4);
     RUN(wcscat_s(q,2,W("")),q,4);
     RUN(wmemcpy_s(q,2,W("雪"),2),q,4);

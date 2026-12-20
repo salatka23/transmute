@@ -149,13 +149,18 @@ const CheckedName* checked_name(Name name) {
 constexpr unsigned invalid=22, range=34, bad_address=14, truncated=80;
 constexpr Va truncate_count=~Va{}, rsize_max=truncate_count>>1;
 
+// Multi-store operations can end on a page with different permissions.
+// Validate the bytes that will change, without probing unused capacity.
+void check_split_write(Memory& m,Va dst,Va bytes) {
+    if (bytes>page_size-dst%page_size) m.check_write(dst,bytes);
+}
+
 // src == 0 requests the full destination reset required by memcpy_s.
 // Keep scratch independent of guest sizes and preserve overlap across blocks.
 void transfer(Memory& m,Va dst,Va src,Va bytes) {
     if (!bytes) return;
     std::array<std::uint8_t,page_size> block;
     if (!src) block.fill(0);
-    if (bytes>block.size()) m.check_write(dst,bytes);
     const bool backwards=src && dst>src && dst-src<bytes;
     for (Va done=0;done<bytes;) {
         const auto n=std::min<Va>(bytes-done,block.size());
@@ -171,12 +176,12 @@ unsigned checked_memory(Call& c,Op op,Va width) {
     if (!count) return 0;
     if (!dst || capacity>rsize_max) return invalid;
     // Validate in elements before scaling a possibly enormous wide count.
-    if (!src || count>capacity) {
-        if (op==Op::copy_memory) transfer(c.memory,dst,0,capacity*width);
-        return src ? range : invalid;
-    }
-    transfer(c.memory,dst,src,count*width);
-    return 0;
+    const unsigned error=!src ? invalid : count>capacity ? range : 0;
+    if (error && op==Op::move_memory) return error;
+    const Va bytes=(error ? capacity : count)*width;
+    check_split_write(c.memory,dst,bytes);
+    transfer(c.memory,dst,error ? 0 : src,bytes);
+    return error;
 }
 
 template<class Unit>
@@ -208,9 +213,11 @@ unsigned checked_text(Call& c,Op op) {
     if (setting) {
         if (counted && count>capacity) return reset(invalid);
         const auto n=std::min(length,count);
+        check_split_write(m,dst,n*width);
         for (Va i=0;i<n;++i) m.write(dst+i*width,static_cast<Unit>(arg));
         return 0;
     }
+    if (append && !count) return 0;
 
     // Inspect at most the available space, including the slot for the NUL.
     // A finite count may end at an unreadable page without a terminator.
@@ -222,6 +229,7 @@ unsigned checked_text(Call& c,Op op) {
         --n;
     }
     const auto out=dst+length*width;
+    check_split_write(m,out,(n+1)*width);
     transfer(m,out,arg,n*width);
     m.write(out+n*width,Unit{});
     return shortened ? truncated : 0;
