@@ -12,7 +12,7 @@
 #include "win64/gui/theme.hpp"
 #include "win64/gui/text.hpp"
 #include "win64/gui/dialogs.hpp"
-#include "win64/gui/task_dialog.hpp"
+#include "win64/gui/message_box.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -321,7 +321,7 @@ struct Gui::Impl {
     std::optional<Message> staged;
     // Creation runs synchronous guest code, including nested message pumps.
     // Wait until the entire tree and any dialog controls have initialized.
-    unsigned constructing{};
+    unsigned constructing{}, selecting{};
     struct Constructing {
         unsigned& depth;
         explicit Constructing(unsigned& value) : depth(value) { ++depth; }
@@ -933,16 +933,7 @@ struct Gui::Impl {
         }
     }
 
-    Va task_dialog(Call& c) {
-        Constructing building(constructing);
-        Scratch page(c.memory);
-        dialogs::Task task;
-        try {
-            task = dialogs::Task::parse(c, resources, page.address);
-        } catch (const dialogs::Invalid& e) { return 0x80070000u | (e.code & 0xffff); }
-        catch (const MemoryFault&) { return dialogs::Task::invalid; }
-        if (!task.callback) return dialogs::Task::interactive;
-        if (task.parent && !window(task.parent)) return dialogs::Task::invalid;
+    Hwnd make_task(Call& c, dialogs::Task task) {
         auto make = [&](Va klass, Va parent, Va id, Word style, int y, const std::u16string& text) {
             auto bytes = (text.size() + 1) * 2;
             Scratch title(c.memory, bytes);
@@ -952,7 +943,7 @@ struct Gui::Impl {
                                                title.address, klass, 0});
         };
         auto win = window(make(0x8002, task.parent, 0, 0x80c00000, 8, task.title));
-        if (!win) return dialogs::Task::invalid;
+        if (!win) return {};
         win->dialog->modal = true;
         auto& t = win->task.emplace(std::move(task));
         int y = 8;
@@ -968,6 +959,65 @@ struct Gui::Impl {
         if (!t.verification.empty())
             if (auto check = add(0x80, 0xfffe, 3, t.verification)) check->check = t.checked;
         for (const auto& button : t.buttons) add(0x80, button.id, 0, button.label);
+        return win;
+    }
+
+    Va message_box(std::string_view name, Call& c) {
+        Constructing building(constructing);
+        dialogs::Task task;
+        try {
+            Scratch page(c.memory);
+            task = dialogs::message_box(c, name, resources, page.address);
+        } catch (const dialogs::Invalid& e) { return fail(c, e.code); }
+        catch (const MemoryFault&) { return fail(c, 998); }
+        auto owner = window(task.parent);
+        if (task.parent && (!owner || owner->destroying)) return fail(c, 1400);
+        // Only a deliberate command for the standard dialog class can
+        // answer a prompt. Never consume a normal main-window command, a
+        // previously observed queue entry, or a button this box lacks.
+        if (selecting || staged || commands.empty()) return fail(c, 1459);
+        const auto& choice = commands.front();
+        if (choice.target != GuiCommand::Target::Class || choice.class_name != u"#32770" ||
+            choice.message != command ||
+            std::ranges::find(task.buttons, choice.wparam, &dialogs::Task::Choice::id) == task.buttons.end())
+            return fail(c, 1459);
+        const Word selected = Word(choice.wparam);
+        Constructing pending(selecting);
+        auto win = make_task(c, std::move(task));
+        if (!win) return fail(c, 8);
+        const bool disable = owner && !owner->destroying && !(owner->style & disabled);
+        if (disable) {
+            owner->style |= disabled;
+            send(c, owner, 0x0a, 0);
+        }
+        if (!win->destroying) show(c, win, true);
+        auto button = control(win, selected);
+        if (button && !win->destroying && !button->destroying && enabled(button) && shown(button)) {
+            commands.pop_front();
+            send(c, button, 0xf5); // BM_CLICK sends BN_CLICKED to the dialog.
+        }
+        const auto result = win->dialog->result;
+        if (!win->destroying) remove(c, win);
+        if (disable && !owner->destroying) {
+            owner->style &= ~disabled;
+            send(c, owner, 0x0a, 1);
+        }
+        return result ? *result : fail(c, 1459);
+    }
+
+    Va task_dialog(Call& c) {
+        Constructing building(constructing);
+        Scratch page(c.memory);
+        dialogs::Task task;
+        try {
+            task = dialogs::Task::parse(c, resources, page.address);
+        } catch (const dialogs::Invalid& e) { return 0x80070000u | (e.code & 0xffff); }
+        catch (const MemoryFault&) { return dialogs::Task::invalid; }
+        if (!task.callback) return dialogs::Task::interactive;
+        if (task.parent && !window(task.parent)) return dialogs::Task::invalid;
+        auto win = make_task(c, std::move(task));
+        if (!win) return dialogs::Task::invalid;
+        auto& t = *win->task;
         t.notify(c, win->hwnd, 7); // TDN_DIALOG_CONSTRUCTED
         if (!win->destroying) t.notify(c, win->hwnd, 0); // TDN_CREATED
         if (!win->destroying && !win->dialog->result) modal_pump(c, win);
@@ -1924,6 +1974,7 @@ struct Gui::Impl {
             return register_class(c, name == "RegisterClassExW");
         if (name == "UnregisterClassW") return unregister_class(c);
         if (name == "CreateWindowExW") return create_window(c);
+        if (name.starts_with("MessageBox")) return message_box(name, c);
         if (name == "TaskDialogIndirect") return task_dialog(c);
         if (name == "TaskDialog") return dialogs::Task::interactive;
         if (name.starts_with("CreateDialog") || name.starts_with("DialogBox")) return dialog_box(name, c);
@@ -2252,7 +2303,8 @@ bool Gui::supports(std::string_view name) {
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
         "RegisterClassW", "RegisterClassExW", "UnregisterClassW", "CreateWindowExW",
         "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
-        "TaskDialogIndirect", "TaskDialog",
+        "TaskDialogIndirect", "TaskDialog", "MessageBoxW", "MessageBoxA", "MessageBoxExW",
+        "MessageBoxExA", "MessageBoxIndirectW", "MessageBoxIndirectA",
         "GetDlgCtrlID", "GetDlgItem", "SetFocus", "GetFocus", "CreateDialogParamW",
         "CreateDialogIndirectParamW", "DialogBoxParamW", "DialogBoxIndirectParamW", "EndDialog",
         "GetDlgItemTextA", "GetDlgItemTextW", "SetDlgItemTextA", "SetDlgItemTextW", "GetDlgItemInt",

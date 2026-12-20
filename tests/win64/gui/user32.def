@@ -167,3 +167,7 @@ EXPORTS
     MapVirtualKeyW
     ToAscii
     ToUnicode
+    MessageBoxW
+    MessageBoxA
+    MessageBoxExW
+    MessageBoxIndirectW
