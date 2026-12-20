@@ -1,10 +1,12 @@
 #include "win64/gui/bitmaps.hpp"
+#include "win64/gui/icon.hpp"
 #include "win64/runtime/resources.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -208,6 +210,10 @@ struct Bitmaps::Impl {
     std::map<Va, Bitmap> objects;
     std::map<Va, ImageList> lists;
     std::map<Va, Image> icons;
+    std::map<std::tuple<Va, Va, int, int, bool>, Va> shared;
+    std::map<Va, std::pair<Word, Word>> hotspots;
+    Va current_cursor{};
+    int cursor_count{};
 
     Impl(ResourceApi* api, Handles allocate) : resources(api), handle(std::move(allocate)) {}
 
@@ -313,7 +319,16 @@ struct Bitmaps::Impl {
                     const auto sx = image ? (width < 0 ? x - i - 1 : i - x) * image->width / magnitude(width) : 0;
                     auto src = image ? image->at(sx, sy) : 0;
                     auto& pixel = row[i - r.left];
-                    if (src != transparent) pixel = raster(rop, dst.brush, src, pixel);
+                    if (src == transparent) continue;
+                    if (const auto alpha = src >> 24) {
+                        Color mixed{};
+                        for (unsigned shift : {0, 8, 16}) {
+                            auto s = (src >> shift) & 255, d = (pixel >> shift) & 255;
+                            mixed |= ((s * alpha + d * (255 - alpha) + 127) / 255) << shift;
+                        }
+                        src = mixed;
+                    }
+                    pixel = raster(rop, dst.brush, src, pixel);
                 }
                 dst.surface->write(line, row);
             }
@@ -407,7 +422,7 @@ struct Bitmaps::Impl {
         return count;
     }
 
-    Image resource(Call& c, Va module, Va name) {
+    std::pair<Va, Va> find(Call& c, Va module, Va name, Word type) {
         if (!resources || !module || !name) throw Invalid{1812};
         auto api = [&](std::string_view operation, std::initializer_list<Va> args) {
             Call request(c.memory, args);
@@ -415,10 +430,14 @@ struct Bitmaps::Impl {
             if (!value) throw Invalid{request.error() ? request.error() : 1812};
             return value;
         };
-        auto token = api("FindResourceW", {module, name, 2});
+        auto token = api("FindResourceW", {module, name, type});
         auto length = api("SizeofResource", {module, token});
         auto loaded = api("LoadResource", {module, token});
-        auto data = api("LockResource", {loaded});
+        return {api("LockResource", {loaded}), length};
+    }
+
+    Image resource(Call& c, Va module, Va name) {
+        auto [data, length] = find(c, module, name, 2);
         if (length < sizeof(Header)) throw Invalid{13};
         auto h = c.memory.read<Header>(data);
         check(h, true);
@@ -443,7 +462,69 @@ struct Bitmaps::Impl {
         return snapshot(decoded, 0, decoded.area());
     }
 
+    Va load_icon(std::string_view name, Call& c) {
+        const bool extended = name == "LoadImageW";
+        const bool cursor = name == "LoadCursorW" || (extended && Word(c.arg(2)) == 2);
+        Word flags = extended ? Word(c.arg(5)) : 0x8040; // LR_SHARED | LR_DEFAULTSIZE
+        if (flags & ~0x8040u) throw Invalid{50}; // Never load paths supplied by the guest.
+        int w = extended ? int(c.arg(3)) : 0;
+        int h = extended ? int(c.arg(4)) : 0;
+        if (w < 0 || w > 8192 || h < 0 || h > 8192) throw Invalid{};
+        if (flags & 0x40) {
+            if (!w) w = 32;
+            if (!h) h = 32;
+        }
+        auto module = c.arg(0), id = c.arg(1);
+        Va source = id, length{};
+        if (module) {
+            if (cursor) throw Invalid{50};
+            std::tie(source, length) = find(c, module, id, 14);
+        }
+        const auto key = std::tuple(module, source, w, h, cursor);
+        if (flags & 0x8000) {
+            auto known = shared.find(key);
+            if (known != shared.end()) return known->second;
+        }
+        Image image(32, 32);
+        if (module) {
+            auto entry = icon::choose(c.memory, source, length, w, h);
+            if (!entry || !entry->id) throw Invalid{13};
+            auto [bits, size] = find(c, module, entry->id, 3);
+            auto pixels = icon::decode(c.memory, bits, size, *entry);
+            if (pixels.empty()) throw Invalid{13};
+            image.colors = std::move(pixels);
+            image.width = entry->width;
+            image.height = entry->height;
+        } else {
+            // Opaque stock handles backed by original, private geometric
+            // glyphs. Do not query or change the host pointer or desktop.
+            constexpr Va cursors[]{32512,32513,32514,32515,32516,32640,32641,32642,
+                                   32643,32644,32645,32646,32648,32649,32650,32651,32671,32672};
+            if (cursor ? std::ranges::find(cursors, id) == std::end(cursors)
+                       : id < 32512 || id > 32518) throw Invalid{1814};
+            std::ranges::fill(image.colors, transparent);
+            for (int y = 0; y < 32; ++y)
+                for (int x = 0; x < 32; ++x) {
+                    if (cursor) {
+                        if (id == 32513 ? (x == 15 || x == 16) : (x <= y / 2 && y < 24)) image.at(x,y) = 0;
+                    } else if (x >= 4 && x < 28 && y >= 4 && y < 28)
+                        image.at(x,y) = x == y || 31 - x == y ? white : 0x963622;
+                }
+        }
+        if (!w) w = image.width;
+        if (!h) h = image.height;
+        if (w != image.width || h != image.height) image = scale(image, w, h);
+        auto result = handle();
+        icons.emplace(result, std::move(image));
+        if (cursor) hotspots[result] = {0, 0};
+        if (flags & 0x8000) shared.emplace(key, result);
+        return result;
+    }
+
     Va load(std::string_view name, Call& c) {
+        if (name == "LoadIconW" || name == "LoadCursorW" ||
+            (name == "LoadImageW" && (Word(c.arg(2)) == 1 || Word(c.arg(2)) == 2)))
+            return load_icon(name, c);
         const bool extended = name == "LoadImageW";
         const Word flags = extended ? Word(c.arg(5)) : 0;
         if (extended && (Word(c.arg(2)) != 0 || (flags & ~0x2000u))) throw Invalid{50};
@@ -490,6 +571,82 @@ struct Bitmaps::Impl {
         return first;
     }
 
+    Va cursor(std::string_view name, Call& c) {
+        struct Info { Word icon, x, y, pad; Va mask, color; };
+        static_assert(sizeof(Info) == 32);
+        if (name == "GetCursor") return current_cursor;
+        if (name == "SetCursor") {
+            if (c.arg(0) && !hotspots.contains(c.arg(0))) throw Invalid{1402};
+            return std::exchange(current_cursor, c.arg(0));
+        }
+        if (name == "ShowCursor") {
+            cursor_count = int(Word(cursor_count) + (Word(c.arg(0)) ? 1u : -1u));
+            return Word(cursor_count);
+        }
+        if (name == "GetCursorPos") {
+            if (!c.arg(0)) throw Invalid{};
+            // The guest desktop starts with no pointer motion. Never query
+            // the host's live cursor position or synthesize host events.
+            c.memory.write(c.arg(0), Va{});
+            return 1;
+        }
+        if (name == "CreateIconIndirect") {
+            if (!c.arg(0)) throw Invalid{};
+            auto info = c.memory.read<Info>(c.arg(0));
+            if (!info.mask || object(info.mask).info.depth != 1) throw Invalid{};
+            auto mask = snapshot(info.mask);
+            Image image = info.color ? snapshot(info.color) : Image(mask.width, mask.height / 2);
+            if (!image.height || mask.width != image.width ||
+                mask.height != image.height * (info.color ? 1 : 2)) throw Invalid{};
+            for (int y = 0; y < image.height; ++y)
+                for (int x = 0; x < image.width; ++x) {
+                    if (!info.color) image.at(x, y) = mask.at(x, image.height + y);
+                    if (mask.at(x, y)) image.at(x, y) = transparent;
+                }
+            auto id = handle();
+            icons.emplace(id, std::move(image));
+            if (!info.icon) hotspots[id] = {info.x, info.y};
+            return id;
+        }
+        auto id = c.arg(0);
+        auto it = icons.find(id);
+        if (it == icons.end()) throw Invalid{1414};
+        auto spot = hotspots.find(id);
+        if (name == "GetIconInfo") {
+            if (!c.arg(1)) throw Invalid{};
+            auto color = it->second;
+            auto w = color.width, h = color.height;
+            Info info{1, Word(w / 2), Word(h / 2), 0, 0, 0};
+            if (spot != hotspots.end()) {
+                info.icon = 0;
+                std::tie(info.x, info.y) = spot->second;
+            }
+            Image mask(w, h);
+            for (std::size_t i = 0; i < color.colors.size(); ++i) {
+                if (color.colors[i] == transparent) {
+                    color.colors[i] = 0;
+                    mask.colors[i] = white;
+                }
+            }
+            try {
+                info.mask = create({40, w, h, 1, 1}, &mask);
+                info.color = create({40, w, h, 1, 32}, &color);
+                c.memory.write(c.arg(1), info);
+            } catch (...) {
+                objects.erase(info.mask);
+                objects.erase(info.color);
+                throw;
+            }
+            return 1;
+        }
+        if ((name == "DestroyCursor") != (spot != hotspots.end())) throw Invalid{6};
+        if (std::ranges::any_of(shared, [id](const auto& pair) { return pair.second == id; })) return 1;
+        if (current_cursor == id) current_cursor = 0;
+        hotspots.erase(id);
+        icons.erase(it);
+        return 1;
+    }
+
     Va images(std::string_view name, Call& c, const Lookup& dc) {
         if (name == "ImageList_Create") {
             int w = int(c.arg(0)), h = int(c.arg(1));
@@ -498,7 +655,6 @@ struct Bitmaps::Impl {
             lists.emplace(id, ImageList{w, h, Word(c.arg(2)), {}});
             return id;
         }
-        if (name == "DestroyIcon") return icons.erase(c.arg(0));
         if (name == "DrawIconEx") {
             auto it = icons.find(c.arg(3));
             if (it == icons.end() || (Word(c.arg(8)) & 3) != 3 || c.arg(7)) throw Invalid{};
@@ -614,6 +770,8 @@ bool Bitmaps::supports(std::string_view name) {
     constexpr std::string_view names[]{
         "CreateCompatibleBitmap", "CreateBitmap", "CreateDIBSection", "GetDIBits", "SetDIBits",
         "BitBlt", "StretchBlt", "PatBlt", "StretchDIBits", "LoadBitmapW", "LoadImageW", "GdiFlush",
+        "LoadIconW", "LoadCursorW", "GetIconInfo", "CreateIconIndirect", "SetCursor", "GetCursor",
+        "DestroyCursor", "ShowCursor", "GetCursorPos",
         "ImageList_Create", "ImageList_Add", "ImageList_AddMasked", "ImageList_GetImageCount",
         "ImageList_GetIconSize", "ImageList_SetIconSize", "ImageList_Draw", "ImageList_Remove",
         "ImageList_Destroy", "ImageList_GetIcon", "ImageList_ReplaceIcon", "DestroyIcon", "DrawIconEx"
@@ -625,8 +783,10 @@ std::optional<Va> Bitmaps::dispatch(std::string_view name, Call& c, const Lookup
     if (!supports(name)) return std::nullopt;
     try {
         if (name == "GdiFlush") return 1; // Draws publish DIB changes synchronously.
-        if (name.starts_with("Create")) return impl_->allocate(name, c, dc);
         if (name.starts_with("Load")) return impl_->load(name, c);
+        if (name == "GetIconInfo" || name == "CreateIconIndirect" || name == "DestroyIcon" ||
+            name.find("Cursor") != std::string_view::npos) return impl_->cursor(name, c);
+        if (name.starts_with("Create")) return impl_->allocate(name, c, dc);
         if (name.ends_with("Blt")) return impl_->blit(name, c, dc);
         if (name.ends_with("DIBits")) return impl_->dibits(name, c, dc);
         return impl_->images(name, c, dc);

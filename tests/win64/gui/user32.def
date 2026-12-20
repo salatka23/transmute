@@ -83,3 +83,12 @@ EXPORTS
     LoadImageW
     DestroyIcon
     DrawIconEx
+    LoadIconW
+    GetIconInfo
+    CreateIconIndirect
+    LoadCursorW
+    DestroyCursor
+    SetCursor
+    GetCursor
+    GetCursorPos
+    ShowCursor

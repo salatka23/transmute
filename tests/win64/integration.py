@@ -9,6 +9,7 @@ import tempfile
 
 EXPECTED = {
     "computation": b"",
+    "icons": b"GUI icons and guest cursors OK\n",
     "bitmaps": b"GUI bitmaps and image lists OK\n",
     "fonts": b"GUI font metrics and selection OK\n",
     "menus": b"GUI menus, commands and resources OK\n",
@@ -31,7 +32,7 @@ def run(runner, image, scratch):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
             cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
             env = os.environ.copy()
-            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps"):
+            if image.stem in ("window", "edit", "desktop", "fonts", "menus", "bitmaps", "icons"):
                 home = Path(root) / ".home"
                 home.mkdir()
                 env.update(HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -51,7 +52,7 @@ def run(runner, image, scratch):
                 assert s["appkit_events"] >= 3 and s["paints"] >= 2, s
                 if image.stem == "edit":
                     assert (Path(root) / "editor-π.txt").read_bytes() == "Hi Ω🚀\r\nFX".encode("utf-16le")
-            if image.stem in ("fonts", "bitmaps"):
+            if image.stem in ("fonts", "bitmaps", "icons"):
                 assert s["windows"] == s["callbacks"] == 0, s
             if image.stem == "menus":
                 assert s["windows"] == 1 and s["callbacks"] >= 8, s

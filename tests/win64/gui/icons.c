@@ -1,0 +1,69 @@
+#include "api.h"
+
+typedef struct { int icon; u32 x,y; handle mask,color; } icon_info;
+typedef struct { int x,y; } point;
+_Static_assert(sizeof(icon_info) == 32, "Win64 ICONINFO layout");
+
+IMPORT handle GetDC(handle);
+IMPORT int ReleaseDC(handle,handle);
+IMPORT handle CreateCompatibleDC(handle);
+IMPORT int DeleteDC(handle);
+IMPORT handle CreateCompatibleBitmap(handle,int,int);
+IMPORT handle SelectObject(handle,handle);
+IMPORT int DeleteObject(handle);
+IMPORT u32 GetPixel(handle,int,int);
+IMPORT int PatBlt(handle,int,int,int,int,u32);
+IMPORT handle LoadImageW(handle,const u16*,u32,int,int,u32);
+IMPORT handle LoadIconW(handle,const u16*);
+IMPORT int GetIconInfo(handle,icon_info*);
+IMPORT handle CreateIconIndirect(const icon_info*);
+IMPORT int DestroyIcon(handle);
+IMPORT int DrawIconEx(handle,int,int,handle,int,int,u32,handle,u32);
+IMPORT handle LoadCursorW(handle,const u16*);
+IMPORT int DestroyCursor(handle);
+IMPORT handle SetCursor(handle);
+IMPORT handle GetCursor(void);
+IMPORT int GetCursorPos(point*);
+IMPORT int ShowCursor(int);
+
+enum { RED=0x0000ff, GREEN=0x00ff00, BLUE=0xff0000, WHITE=0xffffff, WHITENESS=0xff0062 };
+#define ID(n) ((const u16*)(u64)(n))
+
+int entry(void) {
+    handle self = GetModuleHandleW(0);
+    handle shared = LoadIconW(self,ID(100));
+    if (!shared || LoadIconW(self,ID(100)) != shared || LoadIconW(self,ID(101))) return 1;
+    handle screen = GetDC(0), b = CreateCompatibleDC(screen);
+    handle target = CreateCompatibleBitmap(screen,4,2);
+    handle old = SelectObject(b,target);
+    if (!screen || !b || !target || !old) return 2;
+    handle small = LoadImageW(self,ID(100),1,2,2,0);
+    icon_info details;
+    if (!small || !GetIconInfo(small,&details) || !details.icon || !details.mask || !details.color ||
+        !DestroyIcon(small)) return 3;
+    handle clone = CreateIconIndirect(&details);
+    if (!clone || !DeleteObject(details.mask) || !DeleteObject(details.color) ||
+        !PatBlt(b,0,0,4,2,WHITENESS) || !DrawIconEx(b,0,0,shared,2,2,0,0,3) ||
+        !DrawIconEx(b,2,0,clone,2,2,0,0,3) || !DestroyIcon(clone) ||
+        GetPixel(b,0,0) != WHITE || GetPixel(b,1,0) != RED || GetPixel(b,0,1) != GREEN ||
+        GetPixel(b,1,1) != BLUE || GetPixel(b,2,0) != WHITE || GetPixel(b,3,1) != BLUE) return 4;
+    handle arrow = LoadCursorW(0,ID(32512)), ibeam = LoadCursorW(0,ID(32513));
+    if (!arrow || !ibeam || arrow == ibeam || arrow != LoadCursorW(0,ID(32512)) ||
+        LoadCursorW(0,ID(1234)) || LoadImageW(0,W("unused"),1,0,0,0x10)) return 5;
+    handle previous = SetCursor(arrow);
+    if (GetCursor() != arrow || SetCursor(ibeam) != arrow || GetCursor() != ibeam ||
+        SetCursor(previous) != ibeam || GetCursor() != previous) return 6;
+    int display = ShowCursor(0);
+    if (ShowCursor(1) != display + 1) return 7;
+    point p, q;
+    if (!GetCursorPos(&p) || !GetCursorPos(&q) || p.x != q.x || p.y != q.y) return 8;
+    if (!GetIconInfo(shared,&details)) return 9;
+    details.icon = 0; details.x = 2; details.y = 3;
+    handle cursor = CreateIconIndirect(&details);
+    if (!cursor || !DeleteObject(details.color) || !DeleteObject(details.mask) ||
+        !GetIconInfo(cursor,&details) || details.icon || details.x != 2 || details.y != 3 ||
+        !DeleteObject(details.color) || !DeleteObject(details.mask) || !DestroyCursor(cursor)) return 10;
+    if (SelectObject(b,old) != target || !DeleteObject(target) || !DeleteDC(b) || !ReleaseDC(0,screen))
+        return 11;
+    return PRINT("GUI icons and guest cursors OK\n") ? 0 : 12;
+}
