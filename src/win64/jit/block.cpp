@@ -605,10 +605,18 @@ class Emitter : public IntegerCode {
             if (d.enters_mmx()) mmx_wait();
             if (d.src.kind == Kind::Mem) vector_memory_access(d, d.src);
             if (neon_fp(d)) {
+                // VCVTPS2PH is the FP operation with a memory destination.
+                // Its status helper commits the store and MXCSR together.
+                if (d.dst.kind == Kind::Mem) {
+                    address(d,d.dst,1);
+                    store(1,frame,offsetof(Frame,vector_scratch));
+                }
                 emit_neon_fp(*this, d, cpu, frame);
-                check(); // unmasked guest MXCSR fault
-            } else emit_neon(*this, d, cpu, frame);
-            if (d.dst.kind == Kind::Mem) vector_memory_access(d, d.dst);
+                check();
+            } else {
+                emit_neon(*this, d, cpu, frame);
+                if (d.dst.kind == Kind::Mem) vector_memory_access(d, d.dst);
+            }
             if (d.enters_mmx()) mmx_commit(d);
             break;
         case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw:

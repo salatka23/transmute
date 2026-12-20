@@ -382,6 +382,11 @@ void Memory::write(Va address, const void* src, std::size_t size) {
     impl_->store(address, src, size);
 }
 
+void Memory::check_write(Va address, std::size_t size) const {
+    std::lock_guard lock(impl_->mutex);
+    impl_->validate(address,size,Write);
+}
+
 void Memory::write_masked(Va address, const void* src, unsigned lane_bytes, unsigned mask) {
     if (!std::has_single_bit(lane_bytes) || lane_bytes > 8)
         throw std::invalid_argument("invalid masked store lane width");

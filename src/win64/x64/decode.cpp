@@ -728,6 +728,9 @@ private:
                 // Both vector operands have the selected vector length.
             } else if ((d_.vex && (b == 0x0e || b == 0x0f)) || b == 0x2a || b == 0x41) {
                 memory_only = b == 0x2a; // MOVNTDQA
+            } else if (d_.vex && b == 0x13) { // VCVTPH2PS
+                rm_bits = vl / 2;
+                invalid = d_.rex_w || d_.vvvv;
             } else if (d_.vex && ((b >= 0x2c && b <= 0x2f) || b == 0x8c || b == 0x8e)) {
                 invalid = b < 0x80 && d_.rex_w;
                 memory_only = true;
@@ -768,6 +771,10 @@ private:
                 if (vl != 256 || d_.rex_w || ((b & 1) && d_.vvvv)) invalid = true;
                 to_rm = b & 1;
                 rm_bits = 128;
+            } else if (d_.vex && b == 0x1d) { // VCVTPS2PH
+                to_rm = true;
+                rm_bits = vl / 2;
+                invalid = d_.rex_w || d_.vvvv;
             } else if (b == 0x21) {
                 memory_bits = 32; // INSERTPS selects a full register lane or an m32
             } else if (b >= 0x40 && b <= 0x42) {

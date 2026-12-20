@@ -92,6 +92,9 @@ public:
     void read(Va address, void* dst, std::size_t size) const;
     void fetch(Va address, void* dst, std::size_t size) const;
     void write(Va address, const void* src, std::size_t size);
+    // Check an exception-suppressed store without modifying guest bytes
+    // or invalidating code. Permissions and one-shot guards still apply.
+    void check_write(Va address, std::size_t size) const;
     // Bit i selects lane i in both source and destination. Inactive lanes
     // are never touched, including guard checks and invalidation tags.
     void write_masked(Va address, const void* src, unsigned lane_bytes, unsigned mask);

@@ -31,6 +31,11 @@ inline bool vector_test(const Decoded& d) {
     return d.simd_map == 2 && (d.variant == 0x6617 || d.variant == 0x660e || d.variant == 0x660f);
 }
 
+inline bool vector_half(const Decoded& d) {
+    return d.vex && ((d.simd_map == 2 && d.variant == 0x6613) ||
+                     (d.simd_map == 3 && d.variant == 0x661d));
+}
+
 inline bool vector_gather(const Decoded& d) {
     return d.vex && d.simd_map == 2 && d.variant >= 0x6690 && d.variant <= 0x6693;
 }

@@ -333,6 +333,89 @@ Vector integer_vector(const Decoded& d, const Vector& a, const Vector& b) {
     default: unsupported(d);
     }
 }
+void commit_status(Cpu& cpu, const Decoded& d, unsigned raised) {
+    // An unmasked pre-computation exception stops all lanes before
+    // overflow, underflow or precision can update the sticky bits.
+    if (raised & 7 & ~(cpu.mxcsr >> 7)) raised &= 7;
+    cpu.mxcsr |= raised;
+    const auto trap = raised & ~(cpu.mxcsr >> 7);
+    if (trap) {
+        constexpr unsigned codes[]{0xc0000090, 0xc000008d, 0xc000008e, 0xc0000091, 0xc0000093, 0xc000008f};
+        throw CpuFault(codes[std::countr_zero(trap)], d.rip, "x64 SIMD floating-point exception");
+    }
+}
+
+// Intel SDM Vol. 2, F16C. Use integer arithmetic for the reference
+// conversions. In particular neither Darwin's FPCR nor its half-precision
+// ABI determines the rounding, tininess or NaN rules seen by the guest.
+unsigned expand_half(unsigned h, unsigned& raised) {
+    const unsigned sign = (h & 0x8000) << 16;
+    const unsigned exponent = (h >> 10) & 31, fraction = h & 1023;
+    if (exponent == 31) {
+        if (!fraction) return sign | 0x7f800000;
+        if (!(fraction & 512)) raised |= 1;
+        return sign | 0x7fc00000 | (fraction << 13);
+    }
+    if (exponent) return sign | ((exponent+112) << 23) | (fraction << 13);
+    if (!fraction) return sign;
+    // Half subnormals are multiples of 2^-24. DAZ does not apply.
+    const auto top = std::bit_width(fraction)-1;
+    return sign | ((103+top) << 23) | ((fraction ^ (1u << top)) << (23-top));
+}
+
+unsigned pack_half(unsigned value, unsigned mode, unsigned mxcsr, unsigned& raised) {
+    const unsigned sign = (value >> 16) & 0x8000, magnitude = value & 0x7fffffff;
+    const unsigned exponent = magnitude >> 23, fraction = magnitude & 0x7fffff;
+    if (exponent == 255) {
+        if (!fraction) return sign | 0x7c00;
+        if (!(fraction & 0x400000)) raised |= 1;
+        return sign | 0x7e00 | (fraction >> 13);
+    }
+    if (!exponent) {
+        if (!fraction || (mxcsr & 64)) return sign;
+        raised |= 2;
+    }
+    const bool away = mode == (sign ? 1u : 2u);
+    const bool tiny = exponent < 113;
+    // For magnitudes below 2^-25 all significand bits are sticky. Cap
+    // the shift one bit beyond the longest possible tie.
+    const unsigned shift = tiny ? std::min(126-exponent,25u) : 13;
+    const unsigned significand = fraction | (exponent ? 0x800000 : 0);
+    unsigned result = (tiny ? 0 : (exponent-113) << 10) + (significand >> shift);
+    const unsigned half = 1u << (shift-1), remainder = significand & (2*half-1);
+    if (remainder) {
+        raised |= 32;
+        if (away || (!mode && (remainder > half || (remainder == half && (result & 1))))) ++result;
+    }
+    if (result >= 0x7c00) {
+        raised |= 8 | 32;
+        return sign | (!mode || away ? 0x7c00 : 0x7bff);
+    }
+    if (tiny && (remainder || !(mxcsr & 0x800))) raised |= 16;
+    return sign | result; // F16C ignores FTZ even for inexact subnormals.
+}
+
+void half_conversion(Cpu& cpu, Memory& memory, const Decoded& d) {
+    const auto src = read(cpu,memory,d,d.src);
+    const unsigned mode = (d.aux.imm & 4 ? cpu.mxcsr >> 13 : d.aux.imm) & 3;
+    unsigned raised = 0;
+    Vector result;
+    for (unsigned i = 0; i < d.vector_bits/32u; ++i) {
+        if (d.simd_map == 2) result.put<unsigned>(expand_half(src.get<std::uint16_t>(i),raised),i);
+        else result.put<std::uint16_t>(pack_half(src.get<unsigned>(i),mode,cpu.mxcsr,raised),i);
+    }
+    const bool store = d.dst.kind == Kind::Mem;
+    if (store) {
+        // A faulting destination suppresses both the write and MXCSR
+        // changes. Even an unmasked #XM must check the memory operand.
+        if (raised & ~(cpu.mxcsr >> 7))
+            memory.check_write(memory_address(cpu,d,d.dst),d.dst.width/8);
+        else write(cpu,memory,d,result);
+    }
+    commit_status(cpu,d,raised);
+    if (!store) write(cpu,memory,d,result);
+}
+
 // FP exception flags and rounding modes are guest state. Preserve the
 // caller's environment even on unmasked exceptions and early exits.
 class FP {
@@ -388,15 +471,7 @@ public:
         if (raised & FE_OVERFLOW) signal(8);
         if (raised & FE_UNDERFLOW) signal(16);
         if (raised & FE_INEXACT) signal(32);
-        // An unmasked pre-computation exception stops all lanes before
-        // overflow, underflow or precision can update the sticky bits.
-        if (exceptions_ & 7 & ~(mxcsr_ >> 7)) exceptions_ &= 7;
-        cpu.mxcsr |= exceptions_;
-        const auto trap = exceptions_ & ~(mxcsr_ >> 7);
-        if (trap) {
-            constexpr unsigned codes[]{0xc0000090, 0xc000008d, 0xc000008e, 0xc0000091, 0xc0000093, 0xc000008f};
-            throw CpuFault(codes[std::countr_zero(trap)], d.rip, "x64 SIMD floating-point exception");
-        }
+        commit_status(cpu,d,exceptions_);
     }
 };
 
@@ -936,6 +1011,7 @@ void gather(Cpu& cpu, const Memory& memory, const Decoded& d) {
 
 void execute_vector(Cpu& cpu, Memory& memory, const Decoded& d) {
     if (vector_gather(d)) return gather(cpu,memory,d);
+    if (vector_half(d)) return half_conversion(cpu,memory,d);
     if (const auto width = masked_lane_bytes(d)) {
         const auto mask = width == 1 ? read(cpu,memory,d,d.aux) : vector_register(cpu,d.vvvv);
         const bool store = d.dst.kind == Kind::Mem;
