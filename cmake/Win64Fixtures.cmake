@@ -339,6 +339,10 @@ win64_fixture(classes SOURCE "${gui_tests}/classes.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/classes_user32.lib"
     HEADERS "${api_header}")
 win64_integration(m5_classes classes)
+win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
+    HEADERS "${api_header}")
+win64_integration(m5_listview listview)
 
 win64_fixture(scripted SOURCE "${gui_tests}/scripted.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" HEADERS "${api_header}")
