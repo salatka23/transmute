@@ -1,0 +1,26 @@
+LIBRARY OPENGL32.dll
+EXPORTS
+    glEnableClientState
+    glDisableClientState
+    glIsEnabled
+    glGetPointerv
+    glVertexPointer
+    glColorPointer
+    glNormalPointer
+    glTexCoordPointer
+    glIndexPointer
+    glEdgeFlagPointer
+    glInterleavedArrays
+    glPushClientAttrib
+    glPopClientAttrib
+    glDrawArrays
+    glDrawElements
+    glArrayElement
+    glColor3usv
+    glColor3d
+    glNormal3bv
+    glTexCoord4d
+    glVertex2i
+    glVertex2sv
+    glVertex2d
+    glVertex3iv

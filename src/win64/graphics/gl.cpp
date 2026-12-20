@@ -18,6 +18,7 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -40,8 +41,9 @@ constexpr Name core[] = {
     "glGetString", "glGetError", "glGetIntegerv", "glGetDoublev", "glGetFloatv", "glGetBooleanv",
     "glReadPixels", "glPixelStorei", "glFlush", "glFinish", "glGenLists", "glNewList", "glEndList",
     "glIsList", "glCallList", "glCallLists", "glDeleteLists", "glListBase",
-    "glColor3f", "glColor3fv", "glColor4f", "glColor4fv", "glColor3ub", "glColor4ub", "glColor4ubv",
-    "glVertex2f", "glVertex3f", "glVertex2fv", "glVertex3fv", "glVertex4f", "glVertex4fv",
+    "glEnableClientState", "glDisableClientState", "glGetPointerv", "glPushClientAttrib", "glPopClientAttrib",
+    "glVertexPointer", "glNormalPointer", "glColorPointer", "glTexCoordPointer", "glIndexPointer", "glEdgeFlagPointer",
+    "glInterleavedArrays", "glDrawArrays", "glDrawElements", "glArrayElement",
     "glEnable", "glDisable", "glIsEnabled", "glDepthFunc", "glDepthMask", "glColorMask", "glShadeModel",
     "glScissor", "glCullFace", "glFrontFace", "glPolygonMode", "glBlendFunc", "glLineWidth", "glPointSize",
     "glMatrixMode", "glLoadIdentity", "glLoadMatrixf", "glMultMatrixf", "glPushMatrix", "glPopMatrix",
@@ -134,12 +136,35 @@ struct Frame {
     }
 };
 
+// These are guest descriptors. CGL never owns the pointers or client enables.
+// Keep vertex last, so every other attribute is set before emitting a vertex.
+enum ArraySlot { Edge, TexCoord, Color, Index, Normal, Vertex, NumArrays };
+struct Attribute;
+struct ClientArray {
+    const Attribute* format{};
+    Va address{};
+    GLsizei stride{};
+    bool enabled{};
+};
+using Arrays = std::array<ClientArray,NumArrays>;
+Arrays default_arrays();
+
+struct SavedClientState {
+    GLbitfield mask{};
+    Arrays arrays{};
+    unsigned pack{};
+    GLint unpack{};
+};
+
 struct Context {
     CGLContextObj native{};
     Frame frame;
     Va owner{}, dc{}, window{};
     GLenum error{};
     unsigned alignment{4};
+    Arrays arrays = default_arrays();
+    std::array<SavedClientState,16> client_stack{};
+    unsigned client_depth{};
     bool begun{}, compiling{}, used{};
 
     explicit Context(CGLContextObj share = nullptr) {
@@ -175,6 +200,8 @@ struct Context {
         return 0;
     }
 };
+
+#include "gl_arrays.inc"
 
 Va read_pixels(Context& ctx, Call& c) {
     const auto x=int(c.arg(0)), y=int(c.arg(1)), width=int(c.arg(2)), height=int(c.arg(3));
@@ -215,18 +242,22 @@ Va get_parameter(Context& ctx, Call& c, Query query) {
     unsigned count=1;
     // Query only enumerants with known output cardinality. A guest cannot
     // request a pointer or a host-sized variable-length array.
-    switch (key) {
+    if (auto value=client_parameter(ctx,key)) {
+        if constexpr (std::is_same_v<T,GLboolean>) values[0]=*value!=0;
+        else values[0]=T(*value);
+    } else switch (key) {
     case GL_PACK_ALIGNMENT: values[0]=T(ctx.alignment); break;
     case GL_DOUBLEBUFFER: values[0]=1; break;
     case GL_DRAW_BUFFER: case GL_READ_BUFFER: values[0]=T(GL_BACK); break;
     case GL_MODELVIEW_MATRIX: case GL_PROJECTION_MATRIX: case GL_TEXTURE_MATRIX:
         count=16; query(key,values.data()); break;
-    case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_CURRENT_COLOR:
+    case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_CURRENT_COLOR: case GL_CURRENT_TEXTURE_COORDS:
     case GL_COLOR_WRITEMASK: case GL_COLOR_CLEAR_VALUE:
         count=4; query(key,values.data()); break;
     case GL_CURRENT_NORMAL: count=3; query(key,values.data()); break;
     case GL_MAX_VIEWPORT_DIMS: case GL_DEPTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE:
         count=2; query(key,values.data()); break;
+    case GL_CURRENT_INDEX: case GL_EDGE_FLAG:
     case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS:
     case GL_DEPTH_BITS: case GL_STENCIL_BITS: case GL_MAX_TEXTURE_SIZE: case GL_MAX_TEXTURE_UNITS:
     case GL_MAX_TEXTURE_IMAGE_UNITS: case GL_MAX_LIGHTS: case GL_MATRIX_MODE: case GL_UNPACK_ALIGNMENT:
@@ -259,26 +290,6 @@ Va call_lists(Context& ctx, Call& c) {
     std::vector<Word> ids((size+3)/4);
     c.memory.read(c.arg(2),ids.data(),size);
     glCallLists(count,type,ids.data());
-    return 0;
-}
-
-Va geometry(Name name, Call& c) {
-    auto f = [&](unsigned i) { return c.fp<float>(i); };
-    auto u = [&](unsigned i) { return Byte(c.arg(i)); };
-    if (name=="glVertex2f") glVertex2f(f(0),f(1));
-    else if (name=="glVertex3f") glVertex3f(f(0),f(1),f(2));
-    else if (name=="glVertex4f") glVertex4f(f(0),f(1),f(2),f(3));
-    else if (name=="glVertex2fv") glVertex2fv(c.memory.read<std::array<float,2>>(c.arg(0)).data());
-    else if (name=="glVertex3fv") glVertex3fv(c.memory.read<std::array<float,3>>(c.arg(0)).data());
-    else if (name=="glVertex4fv") glVertex4fv(c.memory.read<std::array<float,4>>(c.arg(0)).data());
-    else if (name=="glColor3f") glColor3f(f(0),f(1),f(2));
-    else if (name=="glColor4f") glColor4f(f(0),f(1),f(2),f(3));
-    else if (name=="glColor3fv") glColor3fv(c.memory.read<std::array<float,3>>(c.arg(0)).data());
-    else if (name=="glColor4fv") glColor4fv(c.memory.read<std::array<float,4>>(c.arg(0)).data());
-    else if (name=="glColor3ub") glColor3ub(u(0),u(1),u(2));
-    else if (name=="glColor4ub") glColor4ub(u(0),u(1),u(2),u(3));
-    else if (name=="glColor4ubv") glColor4ubv(c.memory.read<std::array<Byte,4>>(c.arg(0)).data());
-    else throw std::logic_error("unhandled GL geometry operation");
     return 0;
 }
 
@@ -463,11 +474,27 @@ struct Gl::Impl {
             ctx.begun=false;
             return 0;
         }
-        if (name.starts_with("glVertex") || (name.starts_with("glColor") && name!="glColorMask"))
-            return geometry(name,c);
+        if (name=="glArrayElement") return array_element(ctx,c);
+        if (const auto* attribute=immediate(name)) {
+            if (attribute->slot==Vertex && !ctx.begun && !ctx.compiling) return ctx.reject(GL_INVALID_OPERATION);
+            attribute->call(c,name==attribute->vector);
+            return 0;
+        }
         if (name=="glCallList") { glCallList(e(0)); return 0; }
         if (name=="glCallLists") return call_lists(ctx,c);
         if (ctx.begun) return ctx.reject(GL_INVALID_OPERATION);
+        if (name=="glDrawArrays" || name=="glDrawElements") return draw_arrays(ctx,c,name=="glDrawElements");
+        if (name.ends_with("Pointer")) return array_pointer(ctx,c,name);
+        if (name=="glInterleavedArrays") return interleaved(ctx,c);
+        if (name=="glGetPointerv") return get_pointer(ctx,c);
+        if (name=="glPushClientAttrib" || name=="glPopClientAttrib")
+            return client_stack(ctx,c,name=="glPushClientAttrib");
+        if (name=="glEnableClientState" || name=="glDisableClientState") {
+            auto* array=client_array(ctx,e(0));
+            if (!array) return ctx.reject(GL_INVALID_ENUM);
+            array->enabled=name=="glEnableClientState";
+            return 0;
+        }
         if (name=="glGenLists") {
             if (e(0)>4096) return ctx.reject(GL_INVALID_VALUE);
             return glGenLists(GLsizei(e(0)));
@@ -505,7 +532,14 @@ struct Gl::Impl {
         if (name=="glGetDoublev") return get_parameter<GLdouble>(ctx,c,glGetDoublev);
         if (name=="glGetBooleanv") return get_parameter<GLboolean>(ctx,c,glGetBooleanv);
         if (name=="glReadPixels") return read_pixels(ctx,c);
-        if (name=="glIsEnabled") return glIsEnabled(e(0));
+        if (name=="glIsEnabled" || name=="glEnable" || name=="glDisable") {
+            if (auto* array=client_array(ctx,e(0)))
+                return name=="glIsEnabled" ? Va(array->enabled) : ctx.reject(GL_INVALID_ENUM);
+            if (name=="glIsEnabled") return glIsEnabled(e(0));
+            if (name=="glEnable") glEnable(e(0));
+            else glDisable(e(0));
+            return 0;
+        }
         if (name=="glPixelStorei") {
             if (e(0)!=GL_PACK_ALIGNMENT && e(0)!=GL_UNPACK_ALIGNMENT) return ctx.reject(GL_INVALID_ENUM);
             auto n=e(1);
@@ -520,8 +554,6 @@ struct Gl::Impl {
         else if (name=="glClearDepth") glClearDepth(d(0));
         else if (name=="glClearStencil") glClearStencil(GLint(e(0)));
         else if (name=="glClear") glClear(e(0));
-        else if (name=="glEnable") glEnable(e(0));
-        else if (name=="glDisable") glDisable(e(0));
         else if (name=="glDepthFunc") glDepthFunc(e(0));
         else if (name=="glDepthMask") glDepthMask(b(0));
         else if (name=="glColorMask") glColorMask(b(0),b(1),b(2),b(3));
@@ -556,7 +588,8 @@ Gl::~Gl() = default;
 
 std::string_view Gl::owner(Name name) {
     if (contains(gdi_names,name)) return "gdi32.dll";
-    if (contains(wgl,name) || contains(core,name) || contains(extensions,name)) return "opengl32.dll";
+    if (contains(wgl,name) || contains(extensions,name) ||
+        (name.starts_with("gl") && (contains(core,name) || immediate(name)))) return "opengl32.dll";
     return {};
 }
 
@@ -577,6 +610,8 @@ std::optional<Va> Gl::dispatch(Name name, Call& c, Va teb) {
             return ctx->reject(GL_INVALID_OPERATION);
         return fail(c,998);
     } catch (const std::bad_alloc&) {
+        if (auto* ctx=impl_->get(impl_->bound(teb)); ctx && name.starts_with("gl"))
+            return ctx->reject(GL_OUT_OF_MEMORY);
         return fail(c,8);
     }
 }
