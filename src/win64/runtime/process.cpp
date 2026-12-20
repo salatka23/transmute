@@ -810,6 +810,19 @@ ProcessApi::~ProcessApi() = default;
 std::uint32_t ProcessApi::current_id() { return darwin::guest_process_id(); }
 std::uint32_t ProcessApi::parent_id() { return darwin::guest_parent_id(); }
 
+std::optional<std::u16string> ProcessApi::inspect_process(Va token, unsigned required_access) const {
+    if (token==UINT64_MAX) return std::nullopt;
+    std::lock_guard lock(impl_->mutex);
+    const auto& item=impl_->get(token);
+    if (item.thread || item.pipe || item.job || item.console || item.stream>=0)
+        throw FileError(6,"not a process handle");
+    auto access=item.access;
+    if (access&0x400) access|=0x1000; // QUERY_INFORMATION grants LIMITED_INFORMATION
+    if ((access&required_access)!=required_access) throw FileError(5,"insufficient process access");
+    if (!item.child) return std::nullopt;
+    return impl_->children.at(item.child->id()).path;
+}
+
 std::vector<ProcessApi::ChildInfo> ProcessApi::active_children() const {
     std::lock_guard lock(impl_->mutex);
     std::vector<ChildInfo> result;

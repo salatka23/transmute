@@ -39,16 +39,11 @@ std::vector<std::uint8_t> read_bytes(File& file) {
 }
 
 template<class T>
-Va put_string(Call& c, Va output, unsigned capacity, const std::basic_string<T>& text,
-              Va length_ptr, bool directory) {
-    if (text.size() >= capacity) {
-        if (directory) return text.empty() ? 0 : text.size() + 1;
-        throw FileError(122, "short image name buffer");
-    }
+Va put_directory(Call& c, Va output, unsigned capacity, const std::basic_string<T>& text) {
+    if (text.size() >= capacity) return text.empty() ? 0 : text.size() + 1;
     if (!output) throw FileError(87, "missing output buffer");
     c.memory.write(output, text.c_str(), (text.size()+1) * sizeof(T));
-    if (length_ptr) c.memory.write<std::uint32_t>(length_ptr, text.size());
-    return length_ptr ? 1 : text.size();
+    return text.size();
 }
 
 } // namespace
@@ -57,7 +52,7 @@ struct LibraryPaths::Impl {
     Files& files;
     std::unique_ptr<Files> application;
     assembly::Redirects redirects;
-    std::u16string image, app_path;
+    std::u16string app_path;
     std::optional<std::u16string> directory;
     std::map<Va, std::u16string> extra;
     Va next_cookie = 0x51000000;
@@ -152,8 +147,8 @@ struct LibraryPaths::Impl {
         }
         if (name == "GetDllDirectoryA" || name == "GetDllDirectoryW") {
             const auto path = directory.value_or(u"");
-            if (wide) return put_string(c, c.arg(1), c.arg(0), path, 0, true);
-            return put_string(c, c.arg(1), c.arg(0), utf8(path), 0, true);
+            if (wide) return put_directory(c, c.arg(1), c.arg(0), path);
+            return put_directory(c, c.arg(1), c.arg(0), utf8(path));
         }
         if (name == "SetDefaultDllDirectories") {
             const auto flags = static_cast<unsigned>(c.arg(0));
@@ -176,15 +171,7 @@ struct LibraryPaths::Impl {
             if (!extra.erase(c.arg(0))) throw FileError(87, "bad DLL directory cookie");
             return 1;
         }
-        const bool query = name.starts_with("QueryFullProcessImageName");
-        if (c.arg(0) != UINT64_MAX) throw FileError(6, "unsupported process");
-        const auto flags = query ? static_cast<unsigned>(c.arg(1)) : 1u;
-        if (flags > 1 || (query && !c.arg(3))) throw FileError(87, "invalid image query");
-        const auto path = flags ? u"\\Device\\HarddiskVolume1\\" + image.substr(3) : image;
-        const auto output = c.arg(query ? 2 : 1), length = query ? c.arg(3) : 0;
-        const auto capacity = query ? c.memory.read<unsigned>(length) : static_cast<unsigned>(c.arg(2));
-        if (wide) return put_string(c, output, capacity, path, length, false);
-        return put_string(c, output, capacity, utf8(path), length, false);
+        throw FileError(87, "unknown library directory operation");
     }
 };
 
@@ -193,7 +180,6 @@ LibraryPaths::~LibraryPaths() = default;
 
 void LibraryPaths::initialize(std::u16string_view image_name, const std::filesystem::path& host_image) {
     std::lock_guard lock(impl_->mutex);
-    impl_->image = image_name;
     impl_->app_path = impl_->canonical(image_name.substr(0, image_name.find_last_of(u'\\')));
     impl_->application.reset();
     impl_->redirects.clear();
@@ -214,10 +200,7 @@ void LibraryPaths::manifest(const Memory& memory, Va base, PeDirectory resources
 bool LibraryPaths::supports(std::string_view name) {
     static constexpr std::string_view names[]{
         "SetDllDirectoryW", "SetDllDirectoryA", "GetDllDirectoryW", "GetDllDirectoryA",
-        "AddDllDirectory", "RemoveDllDirectory", "SetDefaultDllDirectories",
-        "QueryFullProcessImageNameA", "QueryFullProcessImageNameW",
-        "K32GetProcessImageFileNameA", "K32GetProcessImageFileNameW",
-        "GetProcessImageFileNameA", "GetProcessImageFileNameW"};
+        "AddDllDirectory", "RemoveDllDirectory", "SetDefaultDllDirectories"};
     return std::find(std::begin(names), std::end(names), name) != std::end(names);
 }
 

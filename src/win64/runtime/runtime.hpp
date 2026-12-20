@@ -126,6 +126,8 @@ private:
     Platform platform_{vm_};
     Toolhelp toolhelp_;
     std::vector<GuestModule> module_list();
+    static bool psapi_supports(std::string_view name);
+    Va process_status(std::string_view name, Call& call);
     std::optional<Va> toolhelp_api(std::string_view name, Call& call);
     Gui gui_{&resources_};
     Gl gl_{gui_,vm_};

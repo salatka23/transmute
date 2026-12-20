@@ -153,7 +153,9 @@ bool Runtime::system_export(Name library, Name name) {
         return nt || (kernel && contains(aliases,name));
     }
     if (name == "ImageNtHeader") return library == "dbghelp.dll";
-    if (name.starts_with("GetProcessImageFileName")) return library == "psapi.dll";
+    if (psapi_supports(name))
+        return (name.starts_with("K32") || name.starts_with("QueryFullProcessImageName"))
+            ? kernel : library=="psapi.dll";
     if (name=="ProcessPrng") return library=="bcryptprimitives.dll";
     if (name.starts_with("BCrypt")) return library == "bcrypt.dll";
     if (name == "GetAdaptersAddresses") return library == "iphlpapi.dll";

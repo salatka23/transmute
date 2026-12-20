@@ -39,6 +39,9 @@ public:
     static std::uint32_t parent_id();
     struct ChildInfo { std::uint32_t id; std::u16string path; bool primary_active; };
     std::vector<ChildInfo> active_children() const;
+    // The local process uses the runtime's own image. A child returns the
+    // canonical guest path retained at launch, even after its image is moved.
+    std::optional<std::u16string> inspect_process(Va token, unsigned required_access) const;
     std::uint32_t allocate_thread_id();
     void bind_parameters(Va parameters);
     WaitSource wait_source(Va handle, std::function<void()> wake);

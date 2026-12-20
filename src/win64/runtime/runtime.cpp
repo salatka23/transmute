@@ -266,7 +266,7 @@ bool Runtime::supports(std::string_view name) {
         shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
-        Toolhelp::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) ||
+        psapi_supports(name) || Toolhelp::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) ||
         VirtualMemory::supports(name) ||
         FileApi::supports(name) || Registry::supports(name);
 }
@@ -443,6 +443,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
     if (!result) result = exception_api(name,call,t);
+    if (!result && psapi_supports(name)) result = process_status(name,call);
     if (!result) result = library_paths_.dispatch(name,call);
     if (!result) result = streams_.dispatch(name,call,t.cpu.gs_base);
     if (!result) result = crt_api(name,call,t,service.library);

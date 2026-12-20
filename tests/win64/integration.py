@@ -79,6 +79,7 @@ EXPECTED = {
     "crt_collections": b"CRT spans, nested search, sort and per-thread sequences OK\n",
     "type_names": b"scoped CRT type name cache cleanup OK\n",
     "descriptor": b"guest security descriptor fields OK\n",
+    "psapi": b"PSAPI names, handles, module extents and truncation OK\n",
     "snapshots": b"Toolhelp frozen processes, threads, heaps and modules OK\n",
     "bool_width": b"Win64 BOOL stack argument width OK\n",
     "thread_handles": b"Thread handles, names and virtual processor preferences OK\n",
