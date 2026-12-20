@@ -1,0 +1,1 @@
+guest targets page=4096 rw=denied rx=42

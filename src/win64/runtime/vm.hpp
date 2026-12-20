@@ -24,6 +24,9 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 
+    // Guest-only control-flow target policy for private allocations. This
+    // tracks page metadata independently of the generated Darwin code.
+    bool valid_call_target(Va address) const;
     void register_image(Va base, std::size_t size);
     void unregister_image(Va base);
 

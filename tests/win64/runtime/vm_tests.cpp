@@ -104,6 +104,35 @@ void reservations() {
     check(h("VirtualFreeEx", {current, automatic, 0, release}), "free ex");
 }
 
+void target_policy() {
+    Harness h;
+    constexpr Word modifier = 0x40000000;
+    const auto base = h("VirtualAlloc", {0,0x4000,reserve | commit,rx | modifier});
+    check(base && !h.vm.valid_call_target(base) && !h.vm.valid_call_target(base+0x3fff),
+          "PAGE_TARGETS_INVALID on initial commit");
+    const auto page = base + 4096;
+    check(h("VirtualProtect", {page,1,rx,output}) && h.vm.valid_call_target(page+16) &&
+          !h.vm.valid_call_target(page-1) && !h.vm.valid_call_target(page+4096),
+          "ordinary publish changed adjacent target maps");
+    check(h("VirtualProtect", {page,4096,rw,output}) && !h.vm.valid_call_target(page),
+          "nonexecutables cannot be call targets");
+    h.memory.write<Word>(page,0xaabbccddu);
+    check(h("VirtualAlloc", {page,1,commit,rx | modifier}) == page &&
+          h.memory.read<Word>(page) == 0xaabbccddu && h.memory.rights(page) == (Read | Execute) &&
+          !h.vm.valid_call_target(page), "RX recommit must preserve code and reset targets");
+    check(h("VirtualProtect", {page,1,rw,output}) &&
+          h("VirtualProtect", {page,1,rx | modifier,output}) && !h.vm.valid_call_target(page),
+          "PAGE_TARGETS_NO_UPDATE lost earlier target state");
+    check(!h("VirtualProtect", {page,1,rw | modifier,output}) && h.error == 87 &&
+          !h("VirtualAlloc", {page,1,commit,readonly | modifier}) && h.error == 87 &&
+          h.memory.rights(page) == (Read | Execute) && !h.vm.valid_call_target(page),
+          "invalid modifier had side effects");
+    check(h("VirtualFree", {page,1,decommit}) && h("VirtualAlloc", {page,1,commit,rx}) == page &&
+          h.vm.valid_call_target(page) && !h.memory.read<Word>(page), "decommit retained target state");
+    check(h("VirtualFree", {base,0,release}) && !h.vm.valid_call_target(page),
+          "release retained target state");
+}
+
 void external_mappings() {
     Harness h;
     constexpr Va image = 0x140000000;
@@ -299,6 +328,7 @@ void concurrent_heap() {
 int main() try {
     const auto start = std::chrono::steady_clock::now();
     reservations();
+    target_policy();
     external_mappings();
     smc();
     heaps();

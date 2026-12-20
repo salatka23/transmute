@@ -109,9 +109,9 @@ add_test(NAME win64_corpus_winsock
 set_tests_properties(win64_corpus_winsock PROPERTIES TIMEOUT 20)
 
 win64_import_library(fx_native "${corpus_local}")
-foreach(name messages native os_version random completion providers duplicate)
+foreach(name messages native os_version random completion providers duplicate page_targets)
     win64_fixture("fx_${name}" SOURCE "${corpus_local}/${name}.c" ENTRY main
-        HEADERS "${corpus_local}/compat.h"
+        HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
         LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib" "${guest_dir}/fx_native.lib")
     add_test(NAME "win64_corpus_${name}"
         COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"

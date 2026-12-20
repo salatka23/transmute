@@ -22,6 +22,9 @@ constexpr Va vm_end = 0x40000000000;
 constexpr Word commit = 0x1000, reserve = 0x2000, decommit = 0x4000, release_all = 0x8000;
 constexpr Word free_region = 0x10000, private_region = 0x20000, image_region = 0x1000000;
 constexpr Word top_down = 0x100000, guard = 0x100;
+// PAGE_TARGETS_INVALID for VirtualAlloc and PAGE_TARGETS_NO_UPDATE for
+// VirtualProtect share the same bit. Neither grants write or execute access.
+constexpr Word targets_modifier = 0x40000000;
 constexpr Word invalid_handle = 6, no_memory = 8, invalid_parameter = 87, invalid_address = 487, no_access = 998;
 constexpr Word heap_zero = 8, heap_in_place = 16;
 
@@ -34,7 +37,8 @@ struct Failure {
 
 unsigned access(Word protection) {
     unsigned rights = protection & guard ? Guard : None;
-    switch (protection & ~guard) {
+    if ((protection & targets_modifier) && !(protection & 0x70)) throw Failure{invalid_parameter};
+    switch (protection & ~(guard | targets_modifier)) {
     case 1: if (!rights) return None; break;
     case 2: return rights | Read;
     case 4: return rights | Read | Write;
@@ -107,6 +111,21 @@ struct Reservation {
     Va end;
     Word initial;
     std::map<Va, State> runs;
+    std::map<Va, bool> blocked;
+
+    bool target_blocked(Va address) const {
+        const auto after = blocked.upper_bound(address);
+        return after != blocked.begin() && std::prev(after)->second;
+    }
+
+    void mark_targets(Va first, Va stop, bool invalid) {
+        if (blocked.empty() && !invalid) return;
+        const bool before = first && target_blocked(first - 1);
+        const bool after = stop != end && target_blocked(stop);
+        blocked.erase(blocked.lower_bound(first),blocked.upper_bound(stop));
+        if (invalid != before) blocked.emplace(first,invalid);
+        if (stop != end && invalid != after) blocked.emplace(stop,after);
+    }
 
     auto split(Va address) {
         return runs.try_emplace(address, std::prev(runs.upper_bound(address))->second).first;
@@ -364,6 +383,7 @@ struct VirtualMemory::Impl {
             const auto it = reservation(begin);
             if (it == reservations.end() || it->second.end < stop) throw Failure{invalid_address};
             it->second.change(memory, begin, stop, true, rights);
+            if (rights & Execute) it->second.mark_targets(begin,stop,protect & targets_modifier);
             return begin;
         }
         auto begin = down(address, granule);
@@ -382,7 +402,8 @@ struct VirtualMemory::Impl {
             if (!begin) throw Failure{no_memory};
         }
         const bool committed = type & commit;
-        Reservation info{begin + size, protect, {{begin, committed ? State::Committed : State::Reserved}}};
+        Reservation info{begin + size, protect, {{begin, committed ? State::Committed : State::Reserved}}, {}};
+        if (committed && (protect & targets_modifier)) info.mark_targets(begin,info.end,true);
         memory.map(begin, size, committed ? rights : None);
         try {
             reservations.emplace(begin, std::move(info));
@@ -410,6 +431,7 @@ struct VirtualMemory::Impl {
             const auto end = length ? range_end(address, length) : info.end;
             if (end > info.end) throw Failure{invalid_address};
             info.change(memory, down(address), end, false);
+            info.mark_targets(down(address),end,false);
         }
         return 1;
     }
@@ -436,6 +458,8 @@ struct VirtualMemory::Impl {
         // Validate the guest out-pointer before changing any page rights.
         memory.write(old, protection(memory.rights(begin)));
         memory.protect(begin, stop - begin, rights);
+        if (it != reservations.end() && (rights & Execute) && !(protect & targets_modifier))
+            it->second.mark_targets(begin,stop,false);
         return 1;
     }
 
@@ -659,6 +683,13 @@ std::optional<Va> VirtualMemory::dispatch(string_view name, Call& call) {
         call.error(no_memory);
     }
     return 0;
+}
+
+bool VirtualMemory::valid_call_target(Va address) const {
+    std::lock_guard lock(impl_->mutex);
+    if ((impl_->memory.rights(address) & (Execute | Guard)) != Execute) return false;
+    const auto it = impl_->reservation(address);
+    return it == impl_->reservations.end() || !it->second.target_blocked(address);
 }
 
 void VirtualMemory::register_image(Va base, std::size_t size) {
