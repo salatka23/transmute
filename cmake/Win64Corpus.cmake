@@ -21,6 +21,9 @@ function(win64_corpus name)
         set(entry dll_start)
         list(APPEND link_flags /include:_tls_used "/def:${corpus_src}/fxcorpus_dll.def")
         list(APPEND headers "${corpus_local}/dll_start.h" "${corpus_src}/fxcorpus_dll.def")
+    elseif(name STREQUAL "seh")
+        list(APPEND flags -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
+        list(APPEND headers "${corpus_local}/exceptions.h")
     elseif(name STREQUAL "dll_user")
         list(APPEND libraries "${guest_dir}/fxcorpus_dll.lib")
     endif()
@@ -43,6 +46,16 @@ function(win64_corpus name)
     set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 380)
 endfunction()
 
-foreach(program fxcorpus_dll dll_user dynload file_io)
+foreach(program fxcorpus_dll dll_user dynload file_io seh)
     win64_corpus("${program}")
 endforeach()
+
+win64_fixture(fx_boundary SOURCE "${corpus_local}/boundary.c" ENTRY main
+    HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+add_dependencies(win64_fixture_fx_boundary win64_fixture_fx_dll_user)
+add_test(NAME win64_corpus_boundary
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/boundary.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}" "${PROJECT_SOURCE_DIR}/tests/fx/corpus/expected/dll_user.txt"
+        "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_boundary PROPERTIES TIMEOUT 60)

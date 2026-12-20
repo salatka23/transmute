@@ -53,3 +53,5 @@ EXPORTS
     AddVectoredExceptionHandler
     RemoveVectoredExceptionHandler
     SetUnhandledExceptionFilter
+    CreateProcessW
+    GetExitCodeProcess
