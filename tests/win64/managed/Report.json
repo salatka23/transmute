@@ -1,0 +1,62 @@
+[
+  {
+    "args": [
+      " pear,apple,pear ",
+      " apple,peach,apple ",
+      "kiwi"
+    ],
+    "exit": 41,
+    "stdout": "7 words, 4 keys, 30 bytes\n",
+    "files": {
+      "report.tsv": "apple\t3\nkiwi\t1\npeach\t1\npear\t2\n"
+    }
+  },
+  {
+    "args": [
+      "Ω,λ,Ω",
+      "🙂,a,å,🙂",
+      "a,λ"
+    ],
+    "exit": 40,
+    "stdout": "9 words, 5 keys, 26 bytes\n",
+    "files": {
+      "report.tsv": "a\t2\nå\t1\nΩ\t2\nλ\t2\n🙂\t2\n"
+    }
+  },
+  {
+    "args": [
+      " , ",
+      " , , ",
+      "  "
+    ],
+    "exit": 0,
+    "stdout": "0 words, 0 keys, 0 bytes\n",
+    "files": {
+      "report.tsv": ""
+    }
+  },
+  {
+    "args": [
+      "abc,Abc,ABC",
+      "abc,Abc,ABC",
+      ",,abc,ABC"
+    ],
+    "exit": 29,
+    "stdout": "8 words, 3 keys, 18 bytes\n",
+    "files": {
+      "report.tsv": "ABC\t3\nAbc\t2\nabc\t3\n"
+    }
+  },
+  {
+    "args": [
+      " a, b,b, c,c,c ",
+      "a,b,c,a,b,c,a,b,c",
+      "abc,a,b,ab,abc,b,c,c,c"
+    ],
+    "exit": 52,
+    "stdout": "24 words, 5 keys, 23 bytes\n",
+    "files": {
+      "report.tsv": "a\t5\nab\t1\nabc\t2\nb\t7\nc\t9\n"
+    }
+  }
+]

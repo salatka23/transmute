@@ -94,11 +94,24 @@ def run(runner, prefix, scratch, name):
             original = check_executable(exe)
             for case in cases:
                 args = case["args"] if isinstance(case, dict) else case
+                expected_files = case.get("files",{}) if isinstance(case,dict) else {}
+                for filename in expected_files:
+                    assert filename and filename == Path(filename).name and filename not in (".",".."), filename
+                    # A previous case cannot supply the bytes being checked.
+                    for drive in (work,work/"jit",work/"interp"):
+                        (drive/filename).unlink(missing_ok=True)
+                def check_files(drive):
+                    for filename, text in expected_files.items():
+                        path = drive / filename
+                        assert path.is_file() and not path.is_symlink(), path
+                        assert path.read_bytes() == text.encode("utf-8"), (drive,filename,args)
+
                 ref = subprocess.run([mono, exe, *args], env=env, cwd=work, timeout=10,
                                      stdin=subprocess.DEVNULL, capture_output=True)
                 assert 0 <= ref.returncode < 125 and not ref.stderr, (args, ref)
                 if isinstance(case, dict):
                     assert (ref.returncode, ref.stdout) == (case["exit"], case["stdout"].encode("utf-8")), (case, ref)
+                check_files(work)
                 expected = ref.stdout.replace(b"\n", b"\r\n")
                 for engine in ("jit", "interp"):
                     p = subprocess.run([runner, "--engine", engine, "--prefix", work / engine,
@@ -112,6 +125,7 @@ def run(runner, prefix, scratch, name):
                     assert not stats["exceptions"] and not stats["fallback"], stats
                     assert bool(stats["jit_instructions"]) == (engine == "jit"), stats
                     assert bool(stats["interpreted"]) == (engine == "interp"), stats
+                    check_files(work / engine)
                     if name == "Collection":
                         # Each hot iteration discards a large byte array.
                         # Live nested, interior and delegate roots must survive.

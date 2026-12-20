@@ -42,13 +42,18 @@ std::string_view exception_base(std::string_view name) {
         return "System.ArithmeticException";
     if (name == "System.ArgumentNullException" || name == "System.ArgumentOutOfRangeException")
         return "System.ArgumentException";
+    if (name == "System.IO.FileNotFoundException" || name == "System.IO.DirectoryNotFoundException" ||
+        name == "System.IO.PathTooLongException" || name == "System.IO.EndOfStreamException")
+        return "System.IO.IOException";
+    if (name == "System.Text.EncoderFallbackException" || name == "System.Text.DecoderFallbackException")
+        return "System.ArgumentException";
     if (name == "System.ObjectDisposedException") return "System.InvalidOperationException";
     constexpr std::string_view system[]{
         "System.InvalidOperationException","System.ArgumentException","System.FormatException",
         "System.ArithmeticException","System.ArrayTypeMismatchException","System.IndexOutOfRangeException",
         "System.NullReferenceException","System.InvalidCastException","System.NotSupportedException",
         "System.NotImplementedException","System.IO.IOException","System.TypeInitializationException",
-        "System.Collections.Generic.KeyNotFoundException"
+        "System.Collections.Generic.KeyNotFoundException","System.UnauthorizedAccessException"
     };
     return std::ranges::find(system,name) == std::end(system) ? "" : "System.SystemException";
 }
@@ -152,54 +157,7 @@ bool compare(unsigned op, Value a, Value b) {
     return order(a.integer(),b.integer());
 }
 
-std::u16string widen(std::string_view text) {
-    std::u16string out;
-    for (std::size_t i = 0; i < text.size();) {
-        Word cp = static_cast<Byte>(text[i++]);
-        unsigned n = 0;
-        if (cp >= 0x80) {
-            if (cp < 0xc2 || cp > 0xf4) fail("invalid UTF-8 argument");
-            n = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
-            cp &= 0x7f >> (n+1);
-        }
-        for (unsigned j = 0; j < n; ++j) {
-            if (i == text.size() || (text[i]&0xc0) != 0x80) fail("invalid UTF-8 continuation");
-            cp = (cp << 6) | (text[i++] & 63);
-        }
-        if ((n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) || cp > 0x10ffff ||
-            (cp >= 0xd800 && cp <= 0xdfff)) fail("invalid UTF-8 code point");
-        if (cp >= 0x10000) {
-            cp -= 0x10000;
-            out.push_back(0xd800 + (cp >> 10));
-            cp = 0xdc00 + (cp & 1023);
-        }
-        out.push_back(static_cast<char16_t>(cp));
-    }
-    return out;
-}
-
-std::string narrow(std::u16string_view text) {
-    std::string out;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        Word c = text[i];
-        if (c >= 0xd800 && c <= 0xdfff) {
-            if (c < 0xdc00 && i+1 < text.size() && text[i+1] >= 0xdc00 && text[i+1] <= 0xdfff)
-                c = 0x10000 + ((c-0xd800) << 10) + text[++i]-0xdc00;
-            else c = 0xfffd;
-        }
-        if (c < 128) out += static_cast<char>(c);
-        else {
-            if (c >= 0x10000) {
-                out += static_cast<char>(0xf0 | (c >> 18));
-                out += static_cast<char>(0x80 | ((c >> 12) & 63));
-            } else if (c >= 0x800) out += static_cast<char>(0xe0 | (c >> 12));
-            if (c >= 0x800) out += static_cast<char>(0x80 | ((c >> 6) & 63));
-            else out += static_cast<char>(0xc0 | (c >> 6));
-            out += static_cast<char>(0x80 | (c & 63));
-        }
-    }
-    return out;
-}
+#include "codecs.inc"
 
 // ECMA-335 III.1.7.5. A branch may not enter the operand of a CIL
 // instruction. Decode the structural boundaries once per method.
@@ -883,8 +841,10 @@ class Machine {
 #include "arrays.inc"
 #include "strings.inc"
 #include "dictionary.inc"
+#include "files.inc"
 
     Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context) {
+        if (m.type == "System.IO.File") return file_api(m,args);
         if (m.type == "System.Array") return array_api(m,args,context);
         if (m.type == "System.Char" && !m.signature.instance) return char_api(m,args);
         if (m.type == "System.Text.StringBuilder") return builder_api(m,args);
