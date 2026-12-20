@@ -6,6 +6,17 @@
 #include <cstring>
 
 namespace transmute::win64::cxx {
+
+// While a catch executes, a bare throw refers to the same exception object.
+// Lifetime and scope belong to this guest stack, including nested callbacks.
+struct ActiveCatch {
+    const ActiveCatch* previous;
+    const SehException& record;
+    Va proc, frame, destroy;
+    std::int32_t catch_state;
+    const Cpu& parent;
+};
+
 namespace {
 
 using Word=std::uint32_t;
@@ -89,6 +100,7 @@ static_assert(sizeof(Type)==28 && sizeof(FrameInfo)==40 && sizeof(Handler)==20 &
 struct Catch {
     Handler handler;
     Type type;
+    Signed state;
 };
 
 struct Thrown {
@@ -208,7 +220,7 @@ struct Frame {
         for (const auto& b : tries) {
             if (state<b.low || state>b.high) continue;
             for (const auto& h : image.array<Handler>(b.handlers,b.count))
-                if (auto match=object.match(image,h)) return Catch{h,*match};
+                if (auto match=object.match(image,h)) return Catch{h,*match,b.high+1};
         }
         return {};
     }
@@ -222,18 +234,29 @@ struct Frame {
         return state_at(target);
     }
 
-    void cleanup(GuestThread& t,Va frame,bool last,Va target) const {
+    void cleanup(GuestThread& t,Va frame,bool last,Va target,const ActiveCatch* active,
+                 const SehException& in_flight) const {
         if (state<0) return;
         const auto stop=last ? target_state(target) : -1;
         const auto actions=image.array<Action>(info.actions,info.states);
-        std::vector<Va> pending;
+        struct Cleanup { Va pc, object; };
+        std::vector<Cleanup> pending;
         for (auto i=state;i>stop;) {
             const auto a=actions.at(i);
             if (a.next< -1 || a.next>=i) malformed("unwind transition");
-            if (a.proc) pending.push_back(image.code(a.proc));
+            if (a.proc) pending.push_back({image.code(a.proc),0});
+            if (active && active->destroy && i>=active->catch_state && a.next<active->catch_state) {
+                const auto object=active->record.arguments.at(1);
+                const bool rethrow=in_flight.code==exception_code && in_flight.arguments.size()==4 &&
+                                   in_flight.arguments[1]==object;
+                if (!rethrow) pending.push_back({active->destroy,object});
+            }
             i=a.next;
         }
-        for (auto fn : pending) t.call(fn,std::array<Va,2>{0,frame});
+        for (const auto& action : pending) {
+            if (action.object) t.call(action.pc,std::array<Va,1>{action.object});
+            else t.call(action.pc,std::array<Va,2>{0,frame});
+        }
     }
 };
 
@@ -241,7 +264,10 @@ struct Frame {
 
 SehException make_exception(GuestThread& t,Call& c,const SehCallbacks& hooks) {
     const auto object=c.arg(0), metadata=c.arg(1);
-    if (!object && !metadata) throw std::runtime_error("C++ rethrow outside a supported catch");
+    if (!object && !metadata) {
+        if (!t.active_catch) throw std::runtime_error("C++ rethrow outside a catch");
+        return {exception_code,1,0,t.active_catch->record.arguments};
+    }
     const auto source=Image(t.memory,hooks,metadata);
     return {exception_code,1,0,{magic,object,metadata,source.module.base}};
 }
@@ -252,8 +278,12 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
     const auto dispatch=t.memory.read<std::array<Va,10>>(c.arg(3));
     const auto target=dispatch[4];
     const Frame frame(t.memory,hooks,dispatch[0],dispatch[1],dispatch[7]);
+    const auto function=frame.image.module.base+t.memory.read<Word>(dispatch[2]);
+    auto active=t.active_catch;
+    while (active && active->proc!=function) active=active->previous;
+    const auto parent=active ? active->frame : stack;
     if (record.flags&2) {
-        frame.cleanup(t,stack,record.flags&0x20,target);
+        frame.cleanup(t,parent,record.flags&0x20,target,active,record);
         return 1; // ExceptionContinueSearch
     }
     if (record.code!=exception_code || record.arguments.size()!=4 || record.arguments[0]!=magic)
@@ -270,11 +300,27 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
     auto next=*t.exception_origin;
     const auto scratch=t.cpu.gs_base+0x4000+page_size*t.exception_depth++;
     struct Restore { unsigned& depth; ~Restore() { --depth; } } restore{t.exception_depth};
-    exception.bind(t,*selected,stack);
+    auto owner=next;
+    if (active) owner=active->parent;
+    else read_context(t.memory,dispatch[5],owner);
+    const auto caller=virtual_unwind(t.memory,frame.image.module,owner).caller;
+    const auto destroy=exception.info.destroy ? exception.image.code(exception.info.destroy) : 0;
+    exception.bind(t,*selected,parent);
     unwind_seh(next,t.memory,record,hooks,scratch,stack,proc,0);
-    const auto resume=t.call(proc,std::array<Va,2>{0,stack});
-    if (exception.info.destroy)
-        t.call(exception.image.code(exception.info.destroy),std::array<Va,1>{exception.object});
+    if (active) next=owner;
+
+    const ActiveCatch activation{t.active_catch,record,proc,parent,destroy,selected->state,owner};
+    Va resume;
+    {
+        struct Reset {
+            GuestThread& thread;
+            const ActiveCatch* previous;
+            ~Reset() { thread.active_catch=previous; }
+        } reset{t,t.active_catch};
+        t.active_catch=&activation;
+        resume=t.call(proc,std::array<Va,2>{0,parent},true,&caller);
+    }
+    if (destroy) t.call(destroy,std::array<Va,1>{exception.object});
     if (resume<frame.image.module.base || resume-frame.image.module.base>=frame.image.module.size ||
         !(t.memory.rights(resume)&Execute)) malformed("catch continuation");
     next.rip=resume;

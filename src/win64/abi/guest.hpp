@@ -9,6 +9,7 @@
 #include <span>
 
 namespace transmute::win64 {
+namespace cxx { struct ActiveCatch; }
 
 // The top of the guest user range is reserved for explicit dispatch tokens.
 inline constexpr Va service_base = 0x7fff00000000ull;
@@ -41,6 +42,7 @@ struct GuestThread {
     std::atomic<bool>* stop{};
     unsigned exception_depth{};
     const Cpu* exception_origin{};
+    const cxx::ActiveCatch* active_catch{};
 
     // Nested Win64 callbacks have no guest return address for the intervening
     // native service. Retain the suspended invocation only while it is live.
@@ -61,7 +63,7 @@ struct GuestThread {
     Va argument(unsigned index) const;
     void complete(Va result);
     void run_until_return();
-    Va call(Va address, std::span<const Va> arguments, bool nested = true);
+    Va call(Va address, std::span<const Va> arguments, bool nested = true, const Cpu* unwind_caller = nullptr);
 };
 
 } // namespace transmute::win64

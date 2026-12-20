@@ -33,7 +33,7 @@ bool GuestThread::unwind_bridge(Cpu& cursor) const {
     return false;
 }
 
-Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested) {
+Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested, const Cpu* unwind_caller) {
     const auto saved = cpu;
     if (arguments.size() > 64) throw std::runtime_error("too many guest arguments");
     // Reserve four home slots even for a parameterless call. At function
@@ -47,7 +47,9 @@ Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested) {
     }
     cpu.gpr[Rsp] = sp;
     cpu.rip = address;
-    const CallbackFrame frame{sp,saved,bridge};
+    // A catch funclet's caller during unwind is the caller of its parent
+    // function. Normal callback return still restores the interrupted CPU.
+    const CallbackFrame frame{sp,unwind_caller ? *unwind_caller : saved,bridge};
     struct RestoreBridge {
         GuestThread& thread;
         const CallbackFrame* previous;

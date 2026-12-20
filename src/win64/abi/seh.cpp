@@ -485,7 +485,10 @@ struct Dispatch {
         std::vector<Handler> pending;
         for (unsigned depth = 0; cursor.rip && depth < 4096; ++depth) {
             const auto module = hooks.lookup(cursor.rip);
-            if (!module && !(memory.rights(cursor.rip) & Execute)) return false;
+            if (!module && !(memory.rights(cursor.rip) & Execute)) {
+                if (hooks.unwind_bridge && hooks.unwind_bridge(cursor)) continue;
+                return false;
+            }
             // Guest-generated code can be a leaf without a PE registration.
             const auto view = module.value_or(SehModule{});
             const auto frame = virtual_unwind(memory, view, cursor);

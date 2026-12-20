@@ -198,6 +198,21 @@ win64_fixture(cxx_eh SOURCE "${abi_tests}/cxx_eh.cpp"
     LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}"
     FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
 win64_integration(m3_cxx_eh cxx_eh)
+win64_fixture(cxx_nested SOURCE "${abi_tests}/cxx_nested.cpp"
+    LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}"
+    FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
+add_test(NAME win64_m3_cxx_nested COMMAND "${Python3_EXECUTABLE}" -B "${abi_tests}/cxx_nested.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_nested.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m3_cxx_nested PROPERTIES TIMEOUT 35)
+win64_fixture(cxx_sender DLL ENTRY DllMain SOURCE "${abi_tests}/cxx_sender.cpp"
+    LIBS "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}" "${abi_tests}/cxx_packet.hpp"
+    FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions
+    LINK_FLAGS /base:0x140000000)
+win64_fixture(cxx_client SOURCE "${abi_tests}/cxx_client.cpp"
+    LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" "${guest_dir}/cxx_sender.lib"
+    HEADERS "${api_header}" "${abi_tests}/cxx_packet.hpp"
+    FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
+win64_integration(m3_cxx_dll cxx_client)
 win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_unwind unwind)
 win64_import_library(jump_crt)

@@ -55,7 +55,10 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
         prepare();
         for (const auto& [_,handler] : handlers) if (invoke(handler)) return true;
     }
-    if (dispatch_seh(t.cpu,memory_,record,seh_callbacks(t),scratch,page_size)) return true;
+    if (dispatch_seh(t.cpu,memory_,record,seh_callbacks(t),scratch,page_size)) {
+        if (t.bridge && t.cpu.gpr[Rsp]>t.bridge->sp) throw GuestTransfer(t.cpu);
+        return true;
+    }
     // A VEH or language handler may have replaced the top-level filter.
     // Read it at the point of last-chance delivery, outside the callbacks.
     Va last;
