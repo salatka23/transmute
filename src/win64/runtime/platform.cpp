@@ -1,0 +1,198 @@
+#include "win64/runtime/platform.hpp"
+#include "win64/abi/call.hpp"
+#include "win64/host/darwin/metrics.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+
+namespace transmute::win64 {
+namespace {
+using namespace std::chrono;
+constexpr Va filetime_epoch = 116444736000000000ull;
+constexpr Va address_max = 0x7ffffffeffff;
+constexpr unsigned build = 19045;
+
+Va timestamp() {
+    return filetime_epoch + duration_cast<duration<Va,std::ratio<1,10000000>>>(
+        system_clock::now().time_since_epoch()).count();
+}
+}
+
+Platform::Platform() : created_(timestamp()) {}
+
+bool Platform::supports(std::string_view name) {
+    constexpr std::string_view api[]{
+        "GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
+        "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GetSystemTimeAsFileTime",
+        "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
+        "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
+        "GetProcessTimes","GetConsoleMode","SetConsoleMode","GetConsoleScreenBufferInfo",
+        "SetConsoleCtrlHandler","GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP",
+        "IsWow64Process","IsWow64Process2","OpenProcessToken","LookupPrivilegeValueW",
+        "LookupPrivilegeValueA","AdjustTokenPrivileges","GetTokenInformation","CloseHandle",
+        "SystemFunction036","RtlGenRandom"
+    };
+    return std::ranges::find(api,name) != std::end(api);
+}
+
+std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
+    auto& m = c.memory;
+    auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
+    if (name == "SystemFunction036" || name == "RtlGenRandom") {
+        std::array<unsigned char,4096> bytes;
+        const unsigned n = c.arg(1);
+        for (unsigned done=0; done<n;) {
+            const auto part = std::min<unsigned>(bytes.size(),n-done);
+            arc4random_buf(bytes.data(),part);
+            m.write(c.arg(0)+done,bytes.data(),part);
+            done += part;
+        }
+        return 1;
+    }
+    // Process tokens describe a single ordinary, non-elevated guest user.
+    // They never grant capabilities on the host.
+    if (name == "OpenProcessToken") {
+        if (c.arg(0) != ~Va{}) return fail(6);
+        std::lock_guard lock(mutex_);
+        if (next_token_ == 0x70000) return fail(4);
+        m.write(c.arg(2),next_token_);
+        tokens_.emplace(next_token_++,static_cast<unsigned>(c.arg(1)));
+        return 1;
+    }
+    if (name == "CloseHandle" && c.arg(0) >= 0x60000 && c.arg(0) < 0x70000) {
+        std::lock_guard lock(mutex_);
+        return tokens_.erase(c.arg(0)) ? 1 : fail(6);
+    }
+    if (name == "LookupPrivilegeValueW" || name == "LookupPrivilegeValueA") {
+        if (c.arg(0)) return fail(53);
+        std::u16string priv;
+        if (name.back() == 'A') {
+            auto text = c.narrow(c.arg(1));
+            priv.assign(text.begin(),text.end());
+        } else priv = c.wide(c.arg(1));
+        for (auto& ch : priv) if (ch >= 'A' && ch <= 'Z') ch += 'a'-'A';
+        constexpr std::pair<std::u16string_view,Va> known[]{
+            {u"selockmemoryprivilege",4}, {u"sesecurityprivilege",8}, {u"sebackupprivilege",17},
+            {u"serestoreprivilege",18}, {u"seshutdownprivilege",19}, {u"sedebugprivilege",20},
+            {u"semanagevolumeprivilege",28}, {u"secreatesymboliclinkprivilege",35}
+        };
+        for (auto [key,id] : known) if (key == priv) { m.write(c.arg(2),id); return 1; }
+        return fail(1313);
+    }
+    if (name == "AdjustTokenPrivileges" || name == "GetTokenInformation") {
+        std::lock_guard lock(mutex_);
+        auto it = tokens_.find(c.arg(0));
+        if (it == tokens_.end()) return fail(6);
+        if (name == "GetTokenInformation") {
+            if (!(it->second & 8)) return fail(5);
+            // TokenElevationTypeDefault and TokenElevation.
+            if (c.arg(1) != 18 && c.arg(1) != 20) return fail(87);
+            m.write<unsigned>(c.arg(4),4);
+            if (c.arg(3) < 4) return fail(122);
+            m.write<unsigned>(c.arg(2),c.arg(1) == 18);
+            return 1;
+        }
+        if (!(it->second & 0x20) || (c.arg(4) && !(it->second & 8))) return fail(5);
+        if (c.arg(4)) {
+            if (c.arg(5)) m.write<unsigned>(c.arg(5),4);
+            if (c.arg(3) < 4) return fail(122);
+            m.write<unsigned>(c.arg(4),0);
+        }
+        if (!c.arg(1) && !c.arg(2)) return fail(87);
+        c.error(!c.arg(1) && m.read<unsigned>(c.arg(2)) ? 1300 : 0); // ERROR_NOT_ALL_ASSIGNED
+        return 1;
+    }
+    if (name == "IsProcessorFeaturePresent") {
+        // RDTSC and NX. No XSAVE, AVX, or unimplemented SIMD extensions.
+        const auto feature = static_cast<unsigned>(c.arg(0));
+        return feature == 8 || feature == 12;
+    }
+    if (name == "GetVersion") return (build << 16) | 10u;
+    if (name == "GetVersionExW" || name == "GetVersionExA" || name == "RtlGetVersion") {
+        const auto p = c.arg(0);
+        const auto n = m.read<unsigned>(p);
+        const auto min = name.ends_with('A') ? 148u : 276u;
+        if (n != min && n != min+8)
+            return name == "RtlGetVersion" ? 0xc000000du : fail(87);
+        std::array<unsigned char,284> zero{};
+        m.write(p,zero.data(),n);
+        m.write(p,std::array<unsigned,5>{n,10,0,build,2});
+        if (n > min) m.write<std::uint8_t>(p+min+6,1);
+        return name != "RtlGetVersion";
+    }
+    if (name == "GetSystemInfo" || name == "GetNativeSystemInfo") {
+        // The AMD64 guest sees eight logical processors and a 4 KiB page.
+        const auto p = c.arg(0);
+        m.write(p,std::array<Va,6>{9 | (page_size<<32),0x10000,address_max,0xff,
+                                   8 | (Va{8664}<<32),0x10000 | (Va{6}<<32)});
+        return 0;
+    }
+    if (name == "GetSystemTimeAsFileTime" || name == "GetSystemTimePreciseAsFileTime") {
+        m.write(c.arg(0),timestamp());
+        return 0;
+    }
+    if (name == "QueryPerformanceFrequency" || name == "QueryPerformanceCounter") {
+        m.write<Va>(c.arg(0),name == "QueryPerformanceFrequency" ? 1000000000 :
+                    duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+        return 1;
+    }
+    if (name == "GetTickCount" || name == "GetTickCount64") {
+        const auto ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        return name == "GetTickCount" ? static_cast<unsigned>(ms) : Va(ms);
+    }
+    if (name == "GlobalMemoryStatusEx") {
+        const auto p = c.arg(0);
+        if (!p || m.read<unsigned>(p) != 64) return fail(87);
+        const auto metrics = host::metrics();
+        if (!metrics.total) return fail(31);
+        const Va free = std::min(metrics.total,metrics.available);
+        const Va load = 100 - 100 * free / metrics.total;
+        constexpr Va user = address_max - 65535;
+        m.write(p,std::array<Va,8>{64 | (load<<32),metrics.total,free,metrics.total,free,user,user,0});
+        return 1;
+    }
+    if (name == "GetProcessAffinityMask" || name == "SetProcessAffinityMask" ||
+        name == "GetProcessTimes" || name == "IsWow64Process" || name == "IsWow64Process2") {
+        if (c.arg(0) != ~Va{}) return fail(6);
+        if (name == "GetProcessAffinityMask") {
+            m.write(c.arg(1),affinity_.load());
+            m.write<Va>(c.arg(2),0xff);
+        } else if (name == "SetProcessAffinityMask") {
+            if (!c.arg(1) || (c.arg(1)&~Va{0xff})) return fail(87);
+            affinity_ = c.arg(1);
+        } else if (name == "IsWow64Process") {
+            m.write<unsigned>(c.arg(1),0);
+        } else if (name == "IsWow64Process2") {
+            m.write<std::uint16_t>(c.arg(1),0);
+            if (c.arg(2)) m.write<std::uint16_t>(c.arg(2),0x8664);
+        } else {
+            const auto used = host::metrics();
+            m.write(c.arg(1),created_);
+            m.write<Va>(c.arg(2),0);
+            m.write(c.arg(3),used.kernel_100ns);
+            m.write(c.arg(4),used.user_100ns);
+        }
+        return 1;
+    }
+    if (name == "GetACP" || name == "GetOEMCP") return 65001;
+    // The host connects the guest's standard handles to byte streams.
+    if (name == "GetConsoleMode" || name == "SetConsoleMode" || name == "GetConsoleScreenBufferInfo" ||
+        name == "GetConsoleCP" || name == "GetConsoleOutputCP") return fail(6);
+    if (name == "SetConsoleCtrlHandler") {
+        std::lock_guard lock(mutex_);
+        const auto fn = c.arg(0);
+        const bool add = static_cast<unsigned>(c.arg(1)) != 0;
+        if (!fn) ignore_ctrl_c_ = add;
+        else if (add) console_handlers_.push_back(fn);
+        else {
+            auto pos = std::find(console_handlers_.rbegin(),console_handlers_.rend(),fn);
+            if (pos == console_handlers_.rend()) return fail(87);
+            console_handlers_.erase(std::prev(pos.base()));
+        }
+        return 1;
+    }
+    return std::nullopt;
+}
+
+} // namespace transmute::win64

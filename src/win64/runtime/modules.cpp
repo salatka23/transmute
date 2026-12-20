@@ -250,6 +250,25 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         c.error(6);
         return 0;
     }
+    if (name == "GetModuleFileNameW" || name == "GetModuleFileNameA") {
+        std::u16string result;
+        {
+            std::lock_guard lock(modules_mutex_);
+            auto it = modules_.find(c.arg(0) ? c.arg(0) : image_base_);
+            if (it == modules_.end()) { c.error(126); return 0; }
+            if (it->first == image_base_) result = image_name_;
+            else result = (it->second.image ? u"C:\\" : u"C:\\Windows\\System32\\") + utf16(it->second.name);
+        }
+        const auto capacity = static_cast<unsigned>(c.arg(2));
+        if (!capacity) { c.error(122); return 0; }
+        auto copy = [&](auto text) -> Va {
+            auto n = text.size();
+            if (n >= capacity) { text.resize(capacity-1); c.error(122); n = capacity; }
+            memory_.write(c.arg(1),text.c_str(),(text.size()+1)*sizeof(text[0]));
+            return n;
+        };
+        return name.back() == 'W' ? copy(result) : copy(utf8(result));
+    }
     if (name == "GetModuleHandleA" || name == "GetModuleHandleW") {
         auto base = c.arg(0) ? lookup(path()) : image_base_;
         if (!base) c.error(126);

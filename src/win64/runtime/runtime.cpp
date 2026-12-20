@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/text.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -124,14 +125,14 @@ bool Runtime::supports(std::string_view name) {
         "ExitProcess","GetLastError","SetLastError","GetCurrentProcess","GetCurrentThread",
         "GetCurrentThreadId","GetCurrentProcessId","GetStdHandle","ReadFile","WriteFile",
         "GetCommandLineA","GetCommandLineW","InitOnceExecuteOnce","GetModuleHandleA",
-        "GetModuleHandleW","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
+        "GetModuleHandleW","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
         "GetProcAddress","FreeLibrary","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
         "RaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
         "SetUnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
+        Automation::supports(name) || Text::supports(name) || Platform::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) || FileApi::supports(name) || Registry::supports(name);
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
@@ -241,6 +242,9 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = exception_api(name,call,t);
     if (!result) result = crt_api(name,call,t);
     if (!result) result = tls_api(name,call,t);
+    if (!result && Automation::supports(name)) result = automation_.dispatch(name,call);
+    if (!result && Text::supports(name)) result = Text::dispatch(name,call);
+    if (!result && Platform::supports(name)) result = platform_.dispatch(name,call);
     if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,call);
     if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,call);
     if (!result && Registry::supports(name)) result = registry_.dispatch(name,call);

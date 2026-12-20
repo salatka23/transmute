@@ -30,6 +30,8 @@ target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFo
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(win64_runtime src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
+    src/win64/runtime/text.cpp src/win64/runtime/automation.cpp
+    src/win64/runtime/platform.cpp src/win64/host/darwin/metrics.cpp
     src/win64/runtime/process.cpp src/win64/host/darwin/process.cpp
     src/win64/runtime/crt.cpp src/win64/runtime/exceptions.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp)
@@ -47,6 +49,7 @@ if(BUILD_TESTING)
         set_tests_properties(win64_${name} PROPERTIES TIMEOUT 30)
     endfunction()
     win64_test(seh_tests abi/seh_tests.cpp win64_seh)
+    win64_test(service_tests runtime/service_tests.cpp win64_runtime)
     win64_test(process_tests runtime/process_tests.cpp win64_runtime)
     win64_test(threads_tests runtime/threads_tests.cpp win64_runtime)
     win64_test(registry_tests runtime/registry_tests.cpp win64_files)

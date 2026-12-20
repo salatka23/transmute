@@ -68,10 +68,14 @@ add_test(NAME win64_benchmark_checksum COMMAND win64_bench "${guest_dir}/kernel.
 set_tests_properties(win64_benchmark_checksum PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 
 function(win64_import_library name)
+    set(def "${guest_source}/${name}.def")
+    if(ARGC GREATER 1)
+        set(def "${ARGV1}/${name}.def")
+    endif()
     add_custom_command(OUTPUT "${guest_dir}/${name}.lib"
-        COMMAND "${WIN64_llvm_dlltool}" -m i386:x86-64 -d "${guest_source}/${name}.def"
+        COMMAND "${WIN64_llvm_dlltool}" -m i386:x86-64 -d "${def}"
             -l "${guest_dir}/${name}.lib"
-        DEPENDS "${guest_source}/${name}.def" VERBATIM)
+        DEPENDS "${def}" VERBATIM)
 endfunction()
 
 function(win64_integration name fixture)
@@ -130,3 +134,22 @@ add_test(NAME win64_m4_processes COMMAND "${Python3_EXECUTABLE}"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/launcher.exe" "${guest_dir}/child.exe"
     "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_processes PROPERTIES TIMEOUT 50)
+
+set(WIN64_7ZIP "${PROJECT_SOURCE_DIR}/artifacts/win64/7zip/x64/7za.exe" CACHE FILEPATH
+    "Optional official x64 7-Zip Extra 26.06 (scripts/win64/fetch-7zip.sh)")
+if(EXISTS "${WIN64_7ZIP}")
+    add_test(NAME win64_m4_real_cli COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/tests/win64/real_cli.py"
+        "$<TARGET_FILE:transmute-win64>" "${WIN64_7ZIP}" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(win64_m4_real_cli PROPERTIES TIMEOUT 200)
+endif()
+
+set(runtime_tests "${PROJECT_SOURCE_DIR}/tests/win64/runtime")
+win64_import_library(advapi32 "${runtime_tests}")
+win64_fixture(registry SOURCE "${runtime_tests}/registry.c"
+    LIBS "${kernel_lib}" "${guest_dir}/advapi32.lib" HEADERS "${api_header}"
+    FLAGS -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
+add_test(NAME win64_m4_registry COMMAND "${Python3_EXECUTABLE}"
+    "${runtime_tests}/registry.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/registry.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m4_registry PROPERTIES TIMEOUT 60)

@@ -1,0 +1,195 @@
+#include "win64/runtime/text.hpp"
+
+#include "win64/abi/call.hpp"
+#include "win64/runtime/files.hpp"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <algorithm>
+#include <string>
+
+namespace transmute::win64 {
+namespace {
+constexpr unsigned max_length = 1u << 24;
+
+CFStringEncoding encoding(unsigned cp) {
+    switch (cp) {
+    case 0: case 1: case 3: case 65001: return kCFStringEncodingUTF8;
+    case 1252: return kCFStringEncodingWindowsLatin1;
+    case 437: return kCFStringEncodingDOSLatinUS;
+    case 20127: return kCFStringEncodingASCII;
+    default: return kCFStringEncodingInvalidId;
+    }
+}
+
+template<class T>
+std::basic_string<T> input(Call& c, Va src, int n) {
+    std::basic_string<T> s;
+    if (n == -1) {
+        if constexpr (sizeof(T) == 1) s = c.narrow(src,max_length);
+        else s = c.wide(src,max_length);
+        s.push_back(0);
+    } else {
+        s.resize(n);
+        c.memory.read(src,s.data(),s.size()*sizeof(T));
+    }
+    return s;
+}
+
+template<class T>
+Va output(Call& c, Va dst, int n, const std::basic_string<T>& text) {
+    if (n) {
+        if (text.size() > static_cast<unsigned>(n)) { c.error(122); return 0; }
+        c.memory.write(dst,text.data(),text.size()*sizeof(T));
+    }
+    return text.size();
+}
+
+// In permissive mode emit one replacement per maximal ill-formed subpart.
+// The strict path uses the same validated UTF-8/16 routines as file names.
+std::u16string decode_lossy(std::string_view bytes) {
+    std::u16string out;
+    while (!bytes.empty()) {
+        auto first = static_cast<unsigned char>(bytes[0]);
+        if (first < 128) { out += first; bytes.remove_prefix(1); continue; }
+        unsigned n = first < 0xc2 || first > 0xf4 ? 0 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+        unsigned i = 1;
+        while (i < n && i < bytes.size()) {
+            auto b = static_cast<unsigned char>(bytes[i]);
+            if (b < 0x80 || b > 0xbf) break;
+            if (i == 1 && ((first == 0xe0 && b < 0xa0) || (first == 0xed && b > 0x9f) ||
+                           (first == 0xf0 && b < 0x90) || (first == 0xf4 && b > 0x8f))) break;
+            ++i;
+        }
+        if (i == n) out += utf16(bytes.substr(0,n));
+        else out += 0xfffd;
+        bytes.remove_prefix(i);
+    }
+    return out;
+}
+
+std::string encode_lossy(std::u16string text) {
+    for (std::size_t i=0; i<text.size(); ++i) {
+        if (text[i] < 0xd800 || text[i] > 0xdfff) continue;
+        if (text[i] <= 0xdbff && i+1 < text.size() && text[i+1] >= 0xdc00 && text[i+1] <= 0xdfff) ++i;
+        else text[i] = 0xfffd;
+    }
+    return utf8(text);
+}
+
+Va convert(Call& c, bool wide_input) {
+    auto fail = [&](unsigned code) -> Va { c.error(code); return 0; };
+    const auto cp = static_cast<unsigned>(c.arg(0)), flags = static_cast<unsigned>(c.arg(1));
+    const auto enc = encoding(cp);
+    const auto src = c.arg(2), dst = c.arg(4);
+    const auto n = static_cast<int>(c.arg(3)), capacity = static_cast<int>(c.arg(5));
+    if (enc == kCFStringEncodingInvalidId || !src || !n || n < -1 || n > int(max_length) ||
+        capacity < 0 || (capacity && !dst) || src == dst) return fail(87);
+    const bool unicode = enc == kCFStringEncodingUTF8;
+    const unsigned strict = wide_input ? 0x80 : 8;
+    if (cp == 65001 && (flags & ~strict)) return fail(1004);
+    if (!wide_input) {
+        const auto text = input<char>(c,src,n);
+        if (unicode) {
+            try { return output(c,dst,capacity,utf16(text)); }
+            catch (const FileError&) {
+                if (flags & strict) return fail(1113);
+                return output(c,dst,capacity,decode_lossy(text));
+            }
+        }
+        auto string = CFStringCreateWithBytes(nullptr,reinterpret_cast<const UInt8*>(text.data()),
+                                              text.size(),enc,false);
+        if (!string) return fail(1113);
+        auto length = CFStringGetLength(string);
+        std::u16string out(length,0);
+        CFStringGetCharacters(string,CFRangeMake(0,length),reinterpret_cast<UniChar*>(out.data()));
+        CFRelease(string);
+        return output(c,dst,capacity,out);
+    }
+    if (cp == 65001 && (c.arg(6) || c.arg(7))) return fail(87);
+    const auto text = input<char16_t>(c,src,n);
+    if (c.arg(7)) c.memory.write<unsigned>(c.arg(7),0);
+    if (unicode) {
+        try { return output(c,dst,capacity,utf8(text)); }
+        catch (const FileError&) {
+            if (flags & strict) return fail(1113);
+            return output(c,dst,capacity,encode_lossy(text));
+        }
+    }
+    const auto replacement = c.arg(6) ? c.memory.read<unsigned char>(c.arg(6)) : static_cast<unsigned char>('?');
+    auto string = CFStringCreateWithCharacters(nullptr,reinterpret_cast<const UniChar*>(text.data()),text.size());
+    if (!string) return fail(1113);
+    std::string out(text.size(),0);
+    auto range = CFRangeMake(0,static_cast<CFIndex>(text.size()));
+    CFIndex used = 0;
+    auto encode = [&](UInt8 loss) {
+        return CFStringGetBytes(string,range,enc,loss,false,reinterpret_cast<UInt8*>(out.data()),out.size(),&used);
+    };
+    const bool replaced = encode(0) != range.length;
+    bool ok = !replaced || encode(replacement) == range.length;
+    CFRelease(string);
+    if (!ok) return fail(1113);
+    if (c.arg(7)) c.memory.write<unsigned>(c.arg(7),replaced);
+    out.resize(used);
+    return output(c,dst,capacity,out);
+}
+
+char16_t change_case(char16_t ch, bool upper) {
+    if (ch <= 127) {
+        if (upper && ch >= u'a' && ch <= u'z') return ch - 32;
+        if (!upper && ch >= u'A' && ch <= u'Z') return ch + 32;
+        return ch;
+    }
+    auto s = CFStringCreateMutable(nullptr,0);
+    const UniChar value = ch;
+    CFStringAppendCharacters(s,&value,1);
+    if (upper) CFStringUppercase(s,nullptr);
+    else CFStringLowercase(s,nullptr);
+    if (CFStringGetLength(s) == 1) ch = CFStringGetCharacterAtIndex(s,0);
+    CFRelease(s);
+    return ch;
+}
+} // namespace
+
+bool Text::supports(std::string_view name) {
+    constexpr std::string_view api[]{
+        "MultiByteToWideChar","WideCharToMultiByte","CharUpperW","CharLowerW","CharUpperBuffW",
+        "CharLowerBuffW","CharPrevExA","CharPrevA","CharNextA","IsValidCodePage","IsDBCSLeadByte",
+        "IsDBCSLeadByteEx"
+    };
+    return std::ranges::find(api,name) != std::end(api);
+}
+
+std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
+    if (name == "MultiByteToWideChar" || name == "WideCharToMultiByte") return convert(c,name.front() == 'W');
+    if (name == "CharUpperW" || name == "CharLowerW" || name == "CharUpperBuffW" || name == "CharLowerBuffW") {
+        const auto p = c.arg(0);
+        const bool upper = name[4] == 'U', counted = name.ends_with("BuffW");
+        if (!counted && p <= 65535) return change_case(p,upper);
+        const auto n = counted ? static_cast<unsigned>(c.arg(1)) : c.wide(p,max_length).size();
+        for (Va i=0; i<n; ++i) {
+            const auto v = c.memory.read<char16_t>(p+2*i);
+            c.memory.write(p+2*i,change_case(v,upper));
+        }
+        return counted ? n : p;
+    }
+    if (name == "IsValidCodePage") return encoding(c.arg(0)) != kCFStringEncodingInvalidId;
+    if (name == "IsDBCSLeadByte" || name == "IsDBCSLeadByteEx") return 0;
+    if (name == "CharPrevExA" || name == "CharPrevA") {
+        auto offset = name == "CharPrevExA" ? 1u : 0u;
+        const auto start = c.arg(offset), p = c.arg(offset+1);
+        if (p <= start) return start;
+        auto at = p-1;
+        if (!offset || encoding(c.arg(0)) == kCFStringEncodingUTF8)
+            while (at > start && p-at < 4 && (c.memory.read<std::uint8_t>(at)&0xc0) == 0x80) --at;
+        return at;
+    }
+    if (name == "CharNextA") {
+        auto p = c.arg(0);
+        if (!c.memory.read<char>(p)) return p;
+        do { ++p; } while (p-c.arg(0)<4 && (c.memory.read<std::uint8_t>(p)&0xc0) == 0x80);
+        return p;
+    }
+    return std::nullopt;
+}
+
+} // namespace transmute::win64

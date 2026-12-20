@@ -1,0 +1,33 @@
+#pragma once
+
+#include "win64/memory.hpp"
+
+#include <atomic>
+#include <mutex>
+#include <map>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+namespace transmute::win64 {
+
+class Call;
+
+// Host-independent Windows process views. Affinity is a virtual mask and
+// console handlers only apply to events sent to this guest.
+class Platform {
+public:
+    Platform();
+    static bool supports(std::string_view name);
+    std::optional<Va> dispatch(std::string_view name, Call& call);
+private:
+    Va created_;
+    std::atomic<Va> affinity_{0xff};
+    std::mutex mutex_;
+    std::map<Va,unsigned> tokens_;
+    Va next_token_ = 0x60000;
+    std::vector<Va> console_handlers_;
+    bool ignore_ctrl_c_{};
+};
+
+} // namespace transmute::win64

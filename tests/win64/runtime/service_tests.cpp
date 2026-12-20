@@ -1,0 +1,103 @@
+#include "win64/abi/call.hpp"
+#include "win64/runtime/automation.hpp"
+#include "win64/runtime/platform.hpp"
+#include "win64/runtime/text.hpp"
+#include "win64/runtime/vm.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <stdexcept>
+
+using namespace transmute::win64;
+
+namespace {
+void require(bool test, const char* message) {
+    if (!test) throw std::runtime_error(message);
+}
+}
+
+int main() try {
+    auto start = std::chrono::steady_clock::now();
+    Memory memory;
+    VirtualMemory vm(memory);
+    Platform platform;
+    Automation automation(vm);
+    Text text;
+    unsigned error = 0;
+    auto run = [&](auto& impl, std::string_view name, std::initializer_list<Va> args) {
+        Call c(memory,args);
+        require(impl.supports(name),"unregistered service");
+        const auto result = impl.dispatch(name,c);
+        require(result.has_value(),"undispatched service");
+        error = c.error();
+        return *result;
+    };
+    constexpr Va in=0x10ffc, out=0x12500, scratch=out+256;
+    memory.map(0x10000,0x3000,Read|Write);
+    constexpr char bytes[] = "A\0\xcf\x80\xf0\x9f\x9a\x80";
+    constexpr char16_t unicode[] = u"A\0π🚀";
+    memory.write(in,bytes,sizeof(bytes));
+    require(run(text,"MultiByteToWideChar",{65001,8,in,8,0,0}) == 5,"UTF-16 unit count");
+    require(run(text,"MultiByteToWideChar",{65001,8,in,8,out,5}) == 5,"UTF-8 decode");
+    for (unsigned i=0;i<5;++i) require(memory.read<char16_t>(out+i*2)==unicode[i],"surrogate value");
+    require(run(text,"MultiByteToWideChar",{65001,0,in,UINT32_MAX,scratch,6}) == 2,"terminated count");
+    memory.write<unsigned>(scratch,0x77777777);
+    require(!run(text,"WideCharToMultiByte",{65001,0,out,5,scratch,7,0,0}) &&
+            error==122 && memory.read<unsigned>(scratch)==0x77777777,"short buffer must stay unchanged");
+    require(run(text,"WideCharToMultiByte",{65001,0x80,out,5,scratch,8,0,0}) == 8,"UTF-16 encode");
+    require(memory.read<Va>(scratch)==memory.read<Va>(in),"roundtrip embedded NUL");
+    require(!run(text,"WideCharToMultiByte",{65001,0,out,5,scratch,8,0,in}) && error==87,"invalid default char");
+    memory.write(in,std::array<std::uint8_t,3>{0xe1,0x80,0x41});
+    require(!run(text,"MultiByteToWideChar",{65001,8,in,3,out,5}) && error==1113,"strict bad UTF-8");
+    require(run(text,"MultiByteToWideChar",{65001,0,in,3,out,5}) == 2 &&
+            memory.read<unsigned>(out)==0x0041fffd,"maximal invalid subsequence");
+    memory.write<char16_t>(in,0xd801);
+    require(!run(text,"WideCharToMultiByte",{65001,0x80,in,1,out,5,0,0}) && error==1113,"unpaired surrogate");
+    require(run(text,"WideCharToMultiByte",{65001,0,in,1,out,5,0,0})==3 &&
+            (memory.read<unsigned>(out)&0xffffff)==0xbdbfef,"replacement character");
+    memory.write<char16_t>(in,u'π');
+    require(run(text,"WideCharToMultiByte",{1252,0,in,1,out,5,0,scratch})==1 &&
+            memory.read<char>(out)=='?' && memory.read<unsigned>(scratch)==1,"lossy CP1252");
+    require(run(text,"CharUpperW",{u'π'})==u'Π',"single character uppercase");
+
+    memory.write(in,unicode,sizeof(unicode));
+    const auto bstr=run(automation,"SysAllocStringLen",{in,5});
+    require(bstr && memory.read<unsigned>(bstr-4)==10 && memory.read<char16_t>(bstr+10)==0 &&
+            memory.read<char16_t>(bstr+4)==u'π',"counted BSTR layout");
+    require(run(automation,"SysStringLen",{bstr})==5 && run(automation,"SysStringByteLen",{bstr})==10,
+            "BSTR ignored embedded terminator");
+    memory.write(out,std::array<Va,3>{0x4008,bstr,0});
+    require(!run(automation,"VariantClear",{out}) && !memory.read<std::uint16_t>(out) &&
+            vm.allocation_size(bstr-8)!=~Va{},"borrowed BSTR");
+    memory.write<Va>(out,8);
+    require(!run(automation,"VariantClear",{out}) && vm.allocation_size(bstr-8)==~Va{},"owned BSTR");
+    require(!run(automation,"SysAllocStringLen",{0,0x80000000u}),"BSTR overflow");
+
+    run(platform,"GetSystemInfo",{out});
+    require(memory.read<unsigned>(out)==9 && memory.read<unsigned>(out+4)==4096 &&
+            memory.read<unsigned>(out+40)==65536,"SYSTEM_INFO layout");
+    require(!run(platform,"IsProcessorFeaturePresent",{17}),"unsupported XSAVE reported");
+    require(run(platform,"QueryPerformanceFrequency",{out}) && memory.read<Va>(out)==1000000000,
+            "performance counter frequency");
+    run(platform,"QueryPerformanceCounter",{out});
+    run(platform,"QueryPerformanceCounter",{scratch});
+    require(memory.read<Va>(scratch)>=memory.read<Va>(out),"monotonic performance counter");
+    require(!run(platform,"GlobalMemoryStatusEx",{out}) && error==87,"invalid MEMORYSTATUSEX");
+    memory.write<unsigned>(out,64);
+    require(run(platform,"GlobalMemoryStatusEx",{out}) && memory.read<Va>(out+8)>0 &&
+            memory.read<Va>(out+16)<=memory.read<Va>(out+8),"physical memory range");
+    require(run(platform,"OpenProcessToken",{~Va{},0x28,out}),"guest token");
+    const auto token=memory.read<Va>(out);
+    memory.write<unsigned>(in,1);
+    require(run(platform,"AdjustTokenPrivileges",{token,0,in,0,0,0}) && error==1300,"no host privileges");
+    require(run(platform,"GetTokenInformation",{token,20,out,4,scratch}) && !memory.read<unsigned>(out),
+            "ordinary guest token");
+    require(run(platform,"CloseHandle",{token}) && !run(platform,"CloseHandle",{token}) && error==6,
+            "stale handle invalid");
+    std::printf("platform, encoding, BSTR and VARIANT checks in %.3f ms\n",
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"%s\n",e.what());
+    return 1;
+}

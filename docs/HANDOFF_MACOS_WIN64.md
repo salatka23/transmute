@@ -63,3 +63,17 @@ In a dedicated session with all workers paused, byte-identical PE and ARM object
 ## M3 threads, exceptions and self-modifying code
 
 `723a0136` is the EXE and DLL checkpoint. The next clean Release build passed 28/28 tests with zero skips, including a separate hardened copy of the complete runner. Reproduce with `build-darwin/transmute-win64 --engine jit --stats build-darwin/fixtures/jit_smc.exe`. The unmodified FX program body and checked-in expected output tested 56,234 translated instructions, 2,007 code invalidations, zero interpreted instructions and zero fallback. Repeat with `--engine interp` for the reference. The other PE cases are `threads_tls.exe` (worker, TEB, 100 dynamic TLS slots, four static TLS callbacks, two FLS destructors), `seh.exe` (VEH, SEH unwind, filter/finally, hardware access and one-shot guard faults) and `file_io.exe` (a Unicode path and 200,004 independently verified bytes). File tests use fresh prefixes. The corpus cases other than jit_smc use new freestanding equivalents. 7-Zip now reaches kernel32!IsProcessorFeaturePresent. Next are process pipes, text and time APIs, and a verified archive extraction.
+
+## M4 portable 7-Zip, pipes and persistent registry
+
+`3f353e92` passed the M3 suite. `610fd332` adds child processes and atomics, `319b2c64` covers scalar FP conversions, `646b3789` fixes inherited pipe peeks and `930cd8ef` lowers rotates and SIMD masks. The M4 clean Release tree passed 34/34 tests, zero skips. Enable the pinned third-party test by fetching its private artifact **before** configuring CMake.
+
+```sh
+./scripts/win64/fetch-7zip.sh
+cmake -S . -B build-darwin -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON
+cmake --build build-darwin -j4
+ctest --test-dir build-darwin -V -R 'win64_m4_'
+python3 tests/win64/real_cli.py build-darwin/transmute-win64 artifacts/win64/7zip/x64/7za.exe build-darwin
+```
+
+[Official 7-Zip Extra 26.06](https://github.com/ip7z/7zip/releases/tag/26.06) x64 7za.exe has SHA-256 `dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa`. No Windows binaries are tracked. Both engines extract three owned ZIP members (6,896 bytes) to a fresh prefix, including a nested Unicode name, with matching SHA-256 values. A second invocation creates a Deflate ZIP that Python verifies independently. Extraction exited 0 with 377,033 JIT instructions, 4,265 service calls, 0 interpreted and 0 fallback. The parent/child test preserves a 32-bit 0xbadc0ffe exit and distinct stdin, stdout and stderr. Registry creation, reopen, deletion and isolation use eight launches across four prefixes. The virtual token remains non-elevated. Creating a multi-file 7z archive separately reaches msvcrt!_CxxThrowException. A first Notepad++ 8.9.9.1 probe reached dbghelp!ImageNtHeader. Next are hidden AppKit editing, resource APIs, and the installer cycle.
