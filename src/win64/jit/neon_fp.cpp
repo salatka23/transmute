@@ -65,8 +65,10 @@ U descriptor(const Decoded& d) {
     if (op == 0x2a || d.variant == 0x005b) tag |= from_integer;
     if (d.variant == 0xf3e6) tag |= from_integer | binary64;
     if (op == 0x5a) tag |= change_precision;
-    if (op == 0x2c || op == 0x2d) tag |= to_integer;
-    if (d.rex_w) tag |= integer64;
+    if (op == 0x2c || op == 0x2d) tag |= d.mmx() ? packed_integer : to_integer;
+    // The integer operand can be one 64-bit scalar or two packed
+    // dwords in a single MMX register. Ignore REX.W on packed forms.
+    if (d.mmx() || (d.rex_w && (tag & scalar))) tag |= integer64;
     if (cmp) tag |= compare | scalar;
     if (op == 0x5d || op == 0x5f) tag |= minmax;
     if (op == 0xc2) {
@@ -160,9 +162,10 @@ void multiply_add(Code& a, const Decoded& d, U tag) {
 // its own inexact indication without losing precision from other lanes.
 void packed_convert(Code& a, const Decoded& d, U tag, U half) {
     const bool wide = tag & binary64;
-    const U count = wide ? 2 : 4;
+    const U count = wide || d.mmx() ? 2 : 4;
     const U format = wide ? 1u << 22 : 0;
-    const bool truncate = d.variant == 0x66e6 || d.variant == 0xf35b;
+    const bool truncate = d.variant == 0x66e6 || d.variant == 0xf35b ||
+                          (d.mmx() && (d.variant & 255) == 0x2c);
     for (U lane = 0; lane < count; ++lane) {
         const U index = (2 * lane + 1) << (wide ? 3 : 2);
         a.emit(0xd51b443f); // MSR FPSR,xzr
@@ -215,7 +218,9 @@ U fp_word(const Decoded& d, U tag) {
         if (d.aux.imm & 8) op = one ? 0x1e27c022 : 0x6ea19820;
         else op = one ? 0x1e274022 : 0x6e219820;
         break;
-    case 0x2a: op = 0x1e220122 | (tag & integer64 ? 1u << 31 : 0); break; // SCVTF s2,w9
+    case 0x2a:
+        op = d.mmx() ? 0x4e21d820 : 0x1e220122 | (tag & integer64 ? 1u << 31 : 0);
+        break; // SCVTF v0,v1 or SCVTF s2,w9
     case 0x2c: case 0x2d:
         op = 0x1e380029 | (tag & integer64 ? 1u << 31 : 0); break; // FCVTZS w9,s1
     case 0x2e: op = 0x1e212000; break; // FCMP s0,s1
@@ -393,8 +398,8 @@ bool neon_fp(const Decoded& d) {
         (d.variant < 0x660a || d.vector_bits == 128);
     if (d.simd_map != 1) return false;
     switch (d.variant & 255) {
-    case 0x2a: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
-        return d.vector_bits == 128;
+    case 0x2a: case 0x2c: case 0x2d: return d.mmx() || d.vector_bits == 128;
+    case 0x2e: case 0x2f: return d.vector_bits == 128;
     case 0x5b: case 0xe6: case 0x7c: case 0x7d: case 0xd0: return true;
     case 0x51: case 0x58: case 0x59: case 0x5a: case 0x5c: case 0x5d: case 0x5e: case 0x5f: case 0xc2:
         return d.vector_bits == 128 || (d.variant >> 8) < 0xf2;
@@ -437,7 +442,7 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         a.imm(13,1);
         a.imm(15,0);
     }
-    for (U half = 0; half < d.vector_bits / 128u; ++half) {
+    for (U half = 0; half < (tag & ymm ? 2u : 1u); ++half) {
         const bool memory = tag & memory_operand;
         const U source = memory ? frame : cpu;
         if ((tag & from_integer) && (tag & scalar)) {
@@ -451,10 +456,13 @@ void emit_neon_fp(Code& a, const Decoded& d, U cpu, U frame) {
         const bool binary = !(tag & (square_root | to_integer | from_integer | change_precision | round_integral | packed_integer));
         if (binary) a.mem(0x3dc00000,0,cpu,vector_at(first,half),16);
         if (tag & fused) a.mem(0x3dc00000,3,cpu,vector_at(d.dst.reg,half),16);
-        const bool widen = d.variant == 0x005a || d.variant == 0xf3e6;
+        const bool widen = d.variant == 0x005a || d.variant == 0xf3e6 ||
+                           (d.mmx() && d.variant == 0x662a);
         const unsigned offset = memory ? offsetof(Frame,vector_scratch) + half*(widen ? 8 : 16) :
+            d.src.kind == Kind::Mmx ? offsetof(Cpu,x87) + offsetof(X87State,regs) + sizeof(Binary80)*d.src.reg :
             widen ? vector_at(d.src.reg,0) + 8*half : vector_at(d.src.reg,half);
-        if (widen || ((tag & scalar) && (tag & binary64))) a.mem(0xfd400000,1,source,offset,8);
+        if (widen || (d.mmx() && d.src.width == 64) || ((tag & scalar) && (tag & binary64)))
+            a.mem(0xfd400000,1,source,offset,8);
         else if (tag & scalar) a.mem(0xbd400000,1,source,offset,4);
         else a.mem(0x3dc00000,1,source,offset,16);
         if (tag & from_integer) {
@@ -541,6 +549,16 @@ void commit_fp(Frame* f, Cpu* cpu, unsigned tag, unsigned fpsr, Byte* result) no
         return;
     }
     const auto dest = tag & 15;
+    if ((tag & integer64) && (tag & packed_integer)) {
+        cpu->x87.regs[dest] = {bits<Va>(result),0xffff};
+        return;
+    }
+    if ((tag & integer64) && (tag & from_integer) && !(tag & (scalar | binary64))) {
+        // CVTPI2PS writes just the low pair. The old high lanes must
+        // survive even when they contain signaling NaNs.
+        std::memcpy(cpu->xmm[dest],result,8);
+        return;
+    }
     if (tag & to_integer) {
         // ARM saturates unrepresentable integers, while x64 writes its
         // signed indefinite value. W9 has already zero-extended a dword.

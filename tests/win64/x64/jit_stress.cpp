@@ -76,6 +76,13 @@ void bias(std::mt19937_64& random, Bytes& bytes, unsigned n) {
         bytes[3] = 0x38;
         bytes[4] = 0xf6; // independent carry chains
         break;
+    case 15:
+        if (bytes[0] & 1) {
+            bytes[0] = 0x0f;
+            bytes[1] = 0x38;
+            bytes[2] %= 12; // supplemental packed MMX arithmetic
+        }
+        break;
     }
 }
 
@@ -116,7 +123,7 @@ int main(int argc, char** argv) {
         }
         if (!jit::supported(d)) { ++no_lowering; continue; }
         if (d.op == Op::Simd) ++vectors;
-        if (d.op == Op::X87) {
+        if (d.op == Op::X87 || d.mmx()) {
             initial.x87.control = (random() & 0x1f3f) | 0x40;
             initial.x87.status = random() & 0x7f7f;
             initial.x87.tags = random();

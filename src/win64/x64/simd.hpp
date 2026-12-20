@@ -32,7 +32,7 @@ inline bool vector_test(const Decoded& d) {
 }
 
 inline unsigned masked_lane_bytes(const Decoded& d) {
-    if (d.simd_map == 1 && d.variant == 0x66f7) return 1;
+    if (d.simd_map == 1 && (d.variant == 0x66f7 || d.variant == 0xf7)) return 1;
     if (d.simd_map != 2 || !d.vex) return 0;
     if (d.variant == 0x668c || d.variant == 0x668e) return d.rex_w ? 8 : 4;
     if (d.variant >= 0x662c && d.variant <= 0x662f) return d.variant & 1 ? 8 : 4;

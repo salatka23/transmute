@@ -17,7 +17,7 @@ struct CpuFault : std::runtime_error {
 
 // Operand widths are in bits. Register indices follow the ModR/M encoding.
 // High 8-bit registers use the underlying index (AH => 0) with high set.
-enum class Kind : std::uint8_t { None, Reg, Imm, Mem, Xmm };
+enum class Kind : std::uint8_t { None, Reg, Imm, Mem, Xmm, Mmx };
 inline constexpr std::uint8_t no_reg = 0xff;
 
 struct Address {
@@ -64,6 +64,14 @@ struct Decoded {
     std::uint16_t variant{}, vector_bits{128};
     std::uint8_t simd_map{1}, vvvv{no_reg};
     bool vex{}, rex_w{};
+
+    // MMX operands refer to physical x87 registers, regardless of TOP.
+    // EMMS also uses a 64-bit vector length and has no explicit operand.
+    bool mmx() const { return op == Op::Simd && vector_bits == 64; }
+    bool enters_mmx() const {
+        // CVTPI2PD xmm,m64 is exempt from the x87/MMX transition.
+        return mmx() && !(variant == 0x662a && src.kind == Kind::Mem);
+    }
 };
 
 // Binary operations use dst <- dst OP src. Three-operand IMUL uses

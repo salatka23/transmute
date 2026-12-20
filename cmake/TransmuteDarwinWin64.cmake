@@ -104,6 +104,7 @@ if(BUILD_TESTING)
     win64_test(neon_tests x64/neon_tests.cpp win64_engine)
     win64_test(simd_tests x64/simd_tests.cpp win64_oracle)
     win64_test(x87_tests x64/x87_tests.cpp win64_engine)
+    win64_test(mmx_tests x64/mmx_tests.cpp win64_engine)
     add_test(NAME win64_binary80_reference COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/win64/x64/binary80_reference.py"
         "$<TARGET_FILE:win64_x87_tests>" 4096)

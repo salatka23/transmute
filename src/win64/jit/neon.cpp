@@ -534,19 +534,24 @@ bool shared_count(const Decoded& d) {
     }
 }
 
-void count_shift(Code& a, const Decoded& d, U cpu, U frame) {
+U prepare_count(Code& a, const Decoded& d) {
     const U size = d.variant & 3;
     const bool arithmetic = (d.variant & 0xf0) == 0xe0;
-    if (d.src.kind == Kind::Mem) a.load(9,frame,scratch);
-    else a.load(9,cpu,vector_at(d.src.reg,0));
     a.imm(10,8u << size);
     a.emit(0xeb0a013f); // CMP x9,x10
     a.emit(0x9a8a3129); // CSEL x9,x9,x10,LO
     if ((d.variant & 0xf0) != 0xf0) a.emit(0xcb0903e9); // NEG x9,x9
     a.emit(0x4e000d21 | ((1u << size) << 16)); // DUP v1,w9/x9
+    return (arithmetic ? 0x4e214400 : 0x6e214400) | (size << 22); // SSHL or USHL
+}
+
+void count_shift(Code& a, const Decoded& d, U cpu, U frame) {
+    if (d.src.kind == Kind::Mem) a.load(9,frame,scratch);
+    else a.load(9,cpu,vector_at(d.src.reg,0));
+    const auto instruction = prepare_count(a,d);
     for (U half = 0; half < d.vector_bits/128u; ++half) {
         load_vector(a,0,cpu,vector_at(d.vex ? d.vvvv : d.dst.reg,half));
-        a.emit((arithmetic ? 0x4e214400 : 0x6e214400) | (size << 22)); // SSHL or USHL
+        a.emit(instruction);
         store_vector(a,0,cpu,vector_at(d.dst.reg,half));
     }
 }
@@ -693,7 +698,7 @@ void operation(Code& a, const Decoded& d, U half) {
     }
 
     if (d.simd_map == 2 && d.variant == 0x6600) { // PSHUFB
-        a.emit(0x4f04e5e2); // MOVI v2.16B,#0x8f
+        a.emit(d.mmx() ? 0x4f04e4e2 : 0x4f04e5e2); // MOVI v2.16B,#0x87 or #0x8f
         a.emit(0x4e221c21); // AND v1.16B,v1.16B,v2.16B
         return a.emit(0x4e010000); // TBL v0.16B,{v0.16B},v1.16B
     }
@@ -742,9 +747,79 @@ void operation(Code& a, const Decoded& d, U half) {
     }
 }
 
+constexpr U mm_at(unsigned reg) {
+    return offsetof(Cpu,x87) + offsetof(X87State,regs) + reg*sizeof(Binary80);
+}
+
+void mmx_operation(Code& a, Decoded d) {
+    // The integer MMX family shares arithmetic with its 66-prefixed
+    // counterpart. Scalar LDR S/D zeroes the rest of the NEON register.
+    const auto op = d.variant & 255;
+    d.variant |= 0x6600;
+    if (d.simd_map == 3) { // PALIGNR
+        if (d.aux.imm >= 16) return a.emit(0x6f00e400);
+        a.emit(0x4ec03822); // ZIP1 v2.2D,v1.2D,v0.2D
+        a.emit(0x6f00e403); // MOVI v3.16B,#0
+        return a.emit(0x6e030040 | (U(d.aux.imm) << 11)); // EXT v0,v2,v3,#n
+    }
+    if (op == 0x70) {
+        d.variant = 0xf270; // PSHUFLW shuffles the low four words as PSHUFW.
+        return shuffle(a,d,0);
+    }
+    if (op == 0xc4) return a.emit(0x6e020420 | (U(d.aux.imm & 3) << 18)); // INS H
+    if (shared_count(d)) {
+        a.emit(0x9e660029); // FMOV x9,d1
+        return a.emit(prepare_count(a,d));
+    }
+    if (op >= 0x68 && op <= 0x6a)
+        return a.emit(binary_word(d) & ~(1u << 30)); // ZIP2 in a 64-bit lane
+    if (saturating(d)) a.emit(0xd53b442b); // MRS x11,FPSR
+    // PACK and horizontal arithmetic concatenate the two 64-bit sources
+    // before narrowing or pairing. PMADDUBSW (op 4) multiplies first.
+    if (op == 0x63 || op == 0x67 || op == 0x6b ||
+        (d.simd_map == 2 && op >= 1 && op <= 7 && op != 4))
+        a.emit(0x4ec13800); // ZIP1 .2D
+    operation(a,d,0);
+    if (saturating(d)) a.emit(0xd51b442b); // MSR FPSR,x11
+}
+
+void mmx(Code& a, const Decoded& d, U cpu, U frame) {
+    if (d.variant == 0x77) return; // EMMS has no data transfer.
+    const auto& src = d.src;
+    const auto& dst = d.dst;
+    if (src.kind == Kind::Mmx) load_vector(a,1,cpu,mm_at(src.reg),64);
+    else if (src.kind == Kind::Xmm) load_vector(a,1,cpu,vector_at(src.reg,0),64);
+    else if (src.kind == Kind::Reg) load_vector(a,1,cpu,offsetof(Cpu,gpr) + 8*src.reg,src.width);
+    else load_vector(a,1,frame,scratch,src.width);
+    if (dst.kind == Kind::Mmx) {
+        U value = 1;
+        switch (d.variant) {
+        case 0x6e: case 0x6f: case 0x7f: case 0xf2d6: break;
+        default:
+            load_vector(a,0,cpu,mm_at(dst.reg),64);
+            mmx_operation(a,d);
+            value = 0;
+        }
+        store_vector(a,value,cpu,mm_at(dst.reg),64);
+        a.imm(9,0xffff);
+        a.mem(0x79000000,9,cpu,mm_at(dst.reg) + offsetof(Binary80,sign_exponent),2);
+    } else if (dst.kind == Kind::Xmm) store_vector(a,1,cpu,vector_at(dst.reg,0));
+    else if (dst.kind == Kind::Reg) {
+        if (d.variant == 0xd7) {
+            movemask(a,0);
+            a.store(12,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
+            return;
+        }
+        if (d.variant == 0xc5) a.emit(0x0e023c29 | (U(d.aux.imm & 3) << 18)); // UMOV w9,v1.H[i]
+        else a.emit(dst.width == 64 ? 0x9e660029 : 0x1e260029); // FMOV x9,d1 or w9,s1
+        a.store(9,cpu,offsetof(Cpu,gpr) + 8*dst.reg);
+    } else store_vector(a,1,frame,scratch,dst.width);
+}
+
 } // namespace
 
 bool neon_supported(const Decoded& d) {
+    if (d.mmx()) return true;
     if (masked_lane_bytes(d) || blend_lane_bytes(d) || vector_permute(d)) return true;
     if (binary_word(d) || broadcast(d) || lane_transfer(d) || element_bytes(d) ||
         widening(d) || shared_count(d)) return true;
@@ -778,6 +853,10 @@ bool neon_supported(const Decoded& d) {
 void emit_vector_mask(Code& a, const Decoded& d, U cpu) {
     const auto width = masked_lane_bytes(d);
     if (!width) return;
+    if (d.mmx()) {
+        load_vector(a,1,cpu,mm_at(d.aux.reg),64);
+        movemask(a,0);
+    }
     for (U half = 0; half < d.vector_bits / 128u; ++half) {
         load_vector(a,1,cpu,vector_at(width == 1 ? d.aux.reg : d.vvvv,half));
         if (width == 1) movemask(a,half);
@@ -842,6 +921,7 @@ void vector_memory(Frame* frame, Va address, unsigned access, Va rip) noexcept {
 }
 
 void emit_neon(Code& a, const Decoded& d, U cpu, U frame) {
+    if (d.mmx()) return mmx(a,d,cpu,frame);
     if (packed_strings(d)) return string_comparison(a,d,cpu,frame);
     if (vector_permute(d)) return permute(a,d,cpu,frame);
     if (d.simd_map == 1 && d.variant == 0xae) {

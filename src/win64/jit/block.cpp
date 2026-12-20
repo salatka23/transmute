@@ -34,7 +34,8 @@ bool branch(Op op) {
 
 bool may_fault(const Decoded& d) {
     return d.dst.kind == Kind::Mem || (d.src.kind == Kind::Mem && d.op != Op::Lea)
-        || d.op == Op::X87 || (d.op == Op::Simd && neon_fp(d)) || d.op == Op::Div || d.op == Op::Idiv
+        || d.op == Op::X87 || d.mmx() || (d.op == Op::Simd && neon_fp(d))
+        || d.op == Op::Div || d.op == Op::Idiv
         || d.op == Op::Call || d.op == Op::Ret || d.op == Op::Push || d.op == Op::Pop
         || d.op == Op::Leave || d.op == Op::Pushf || d.op == Op::Popf
         || d.op == Op::Int3 || d.op == Op::Ud2;
@@ -505,6 +506,35 @@ class Emitter : public IntegerCode {
         check();
     }
 
+    void mmx_wait() {
+        // Check for pending unmasked x87 exceptions before an operand
+        // access. Only the exceptional path needs the #MF dispatcher.
+        constexpr U base = offsetof(Cpu,x87);
+        mem(0x79400000,9,cpu,base + offsetof(X87State,status),2);
+        mem(0x79400000,10,cpu,base + offsetof(X87State,control),2);
+        rr(0x0a200000,9,9,10); // BIC x9,x9,x10
+        extract(9,9,6);
+        const auto clear = mark();
+        emit(0xb4000009); // CBZ x9,clear
+        Decoded wait{};
+        wait.variant = unsigned(x87::Action::Wait);
+        floating_stack(wait);
+        fix19(clear,mark());
+    }
+
+    void mmx_commit(const Decoded& d) {
+        constexpr U base = offsetof(Cpu,x87);
+        if (d.variant == 0x77) {
+            imm(9,0xffff);
+            mem(0x79000000,9,cpu,base + offsetof(X87State,tags),2);
+        } else {
+            mem(0x79400000,9,cpu,base + offsetof(X87State,status),2);
+            insert(9,zr,3,11); // TOP = 0
+            mem(0x79000000,9,cpu,base + offsetof(X87State,status),2);
+            mem(0x79000000,zr,cpu,base + offsetof(X87State,tags),2);
+        }
+    }
+
     void instruction(const Decoded& d, bool live) {
         if (may_fault(d)) {
             imm(9, d.rip);
@@ -514,12 +544,14 @@ class Emitter : public IntegerCode {
         case Op::Nop: break;
         case Op::X87: floating_stack(d); break;
         case Op::Simd:
+            if (d.enters_mmx()) mmx_wait();
             if (d.src.kind == Kind::Mem) vector_memory_access(d, d.src);
             if (neon_fp(d)) {
                 emit_neon_fp(*this, d, cpu, frame);
                 check(); // unmasked guest MXCSR fault
             } else emit_neon(*this, d, cpu, frame);
             if (d.dst.kind == Kind::Mem) vector_memory_access(d, d.dst);
+            if (d.enters_mmx()) mmx_commit(d);
             break;
         case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw:
             get(d, d.src, result);

@@ -1,4 +1,5 @@
 #include "win64/x64/simd.hpp"
+#include "win64/x64/x87.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,7 +59,9 @@ Va memory_address(const Cpu& cpu, const Decoded& d, const Operand& o) {
 Vector read(const Cpu& cpu, const Memory& memory, const Decoded& d, const Operand& o) {
     if (o.kind == Kind::Xmm) return vector_register(cpu, o.reg);
     Vector value;
-    if (o.kind == Kind::Reg) {
+    if (o.kind == Kind::Mmx) {
+        value.put<Word>(cpu.x87.regs[o.reg].significand);
+    } else if (o.kind == Kind::Reg) {
         value.put<Word>(cpu.gpr[o.reg] & (UINT64_MAX >> (64 - o.width)));
     } else if (o.kind == Kind::Mem) {
         memory.read(memory_address(cpu, d, o), value.bytes.data(), o.width / 8);
@@ -74,6 +77,8 @@ void write(Cpu& cpu, Memory& memory, const Decoded& d, const Vector& value) {
             if (d.vector_bits == 256) std::memcpy(cpu.ymm_hi[dst.reg], value.bytes.data() + 16, 16);
             else std::memset(cpu.ymm_hi[dst.reg], 0, 16);
         }
+    } else if (dst.kind == Kind::Mmx) {
+        cpu.x87.regs[dst.reg] = {value.get<Word>(),0xffff};
     } else if (dst.kind == Kind::Reg) {
         cpu.gpr[dst.reg] = value.get<Word>() & (UINT64_MAX >> (64 - dst.width));
     } else if (dst.kind == Kind::Mem) {
@@ -154,8 +159,9 @@ Vector widen(const Vector& src, unsigned bytes) {
 template<class From, class To>
 Vector pack(const Vector& a, const Vector& b, unsigned bytes) {
     Vector result;
-    constexpr unsigned lanes = 16 / sizeof(From);
-    for (unsigned half = 0; half < bytes / 16; ++half) {
+    const unsigned block = std::min(bytes,16u);
+    const unsigned lanes = block / sizeof(From);
+    for (unsigned half = 0; half < bytes / block; ++half) {
         for (unsigned i = 0; i < lanes; ++i) {
             result.put<To>(clamp<To>(a.get<From>(half * lanes + i)), half * lanes * 2 + i);
             result.put<To>(clamp<To>(b.get<From>(half * lanes + i)), half * lanes * 2 + lanes + i);
@@ -166,9 +172,10 @@ Vector pack(const Vector& a, const Vector& b, unsigned bytes) {
 
 Vector unpack(const Vector& a, const Vector& b, unsigned bytes, unsigned width, bool high) {
     Vector result;
+    const auto count = std::min(bytes,16u)/2;
     for (unsigned half = 0; half < bytes; half += 16) {
-        const auto start = half + (high ? 8 : 0);
-        for (unsigned i = 0; i < 8; i += width) {
+        const auto start = half + (high ? count : 0);
+        for (unsigned i = 0; i < count; i += width) {
             std::memcpy(&result.bytes[half + 2*i], &a.bytes[start + i], width);
             std::memcpy(&result.bytes[half + 2*i + width], &b.bytes[start + i], width);
         }
@@ -207,7 +214,7 @@ Vector variable_shift(const Decoded& d, const Vector& a, const Vector& b) {
 
 template<class S>
 Vector horizontal(const Decoded& d, const Vector& a, const Vector& b) {
-    constexpr unsigned lanes = 16 / sizeof(S);
+    const unsigned lanes = (d.mmx() ? 8 : 16) / sizeof(S);
     const bool subtract = d.variant & 4;
     const bool saturate = (d.variant & 3) == 3;
     Vector out;
@@ -232,7 +239,8 @@ Vector integer_vector(const Decoded& d, const Vector& a, const Vector& b) {
         case 0:
             for (unsigned i = 0; i < n; ++i) {
                 const auto mask = b.bytes[i];
-                out.bytes[i] = mask & 128 ? 0 : a.bytes[(i & ~15u) | (mask & 15)];
+                const unsigned index_mask = d.mmx() ? 7 : 15;
+                out.bytes[i] = mask & 128 ? 0 : a.bytes[(i & ~index_mask) | (mask & index_mask)];
             }
             return out;
         case 1: case 3: case 5: case 7: return horizontal<std::int16_t>(d,a,b);
@@ -528,6 +536,14 @@ Vector floating(Cpu& cpu, const Decoded& d, Vector a, const Vector& b) {
         fp.finish(cpu,d);
         cpu.rflags = (cpu.rflags & ~Word{0x8d5}) | flags;
         return {};
+    } else if (d.mmx()) {
+        // CVTPI2PS merges the old high quadword. The double-precision
+        // form overwrites both lanes. FP-to-PI converts exactly two lanes.
+        if (op == 0x2a) out = a;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (op == 0x2a) out.put<T>(static_cast<T>(b.get<std::int32_t>(i)),i);
+            else out.put<unsigned>(to_integer(fp,fp.input(b.get<T>(i),false),32,op == 0x2c),i);
+        }
     } else if (op == 0x2c || op == 0x2d) {
         out.put<Word>(to_integer(fp,fp.input(b.get<T>(),false),d.dst.width,op == 0x2c));
     } else if (op == 0x2a) {
@@ -582,19 +598,21 @@ Vector shuffle(const Decoded& d, const Vector& a, const Vector& b) {
                 out.put<Word>((i ? b : a).get<Word>(base/8 + index), base/8 + i);
             }
             break;
-        case 0xf270: case 0xf370:
-            for (unsigned i = 0; i < 8; ++i) {
+        case 0x70: case 0xf270: case 0xf370:
+            for (unsigned i = 0; i < (d.mmx() ? 4u : 8u); ++i) {
                 const auto index = ((i >= 4) == (d.variant == 0xf370)) ?
                     (i & 4) | ((imm >> (2*(i & 3))) & 3) : i;
                 out.put<std::uint16_t>(b.get<std::uint16_t>(base/2 + index), base/2 + i);
             }
             break;
-        case 0x660f: // PALIGNR shifts the concatenated 32-byte pair.
-            for (unsigned i = 0; i < 16; ++i) {
+        case 0x000f: case 0x660f: { // PALIGNR shifts a concatenated pair.
+            const auto part = d.mmx() ? 8u : 16u;
+            for (unsigned i = 0; i < part; ++i) {
                 const auto index = imm + i;
-                if (index < 32) out.bytes[base+i] = (index < 16 ? b : a).bytes[base + (index & 15)];
+                if (index < part*2) out.bytes[base+i] = (index < part ? b : a).bytes[base + (index % part)];
             }
             break;
+        }
         default: unsupported(d);
         }
     }
@@ -605,7 +623,7 @@ Vector insert_extract(const Decoded& d, Vector a, const Vector& b) {
     const Byte op = d.variant;
     const auto width = d.simd_map == 1 || op == 0x15 ? 2u : op == 0x14 || op == 0x20 ? 1u :
         op != 0x17 && d.rex_w ? 8u : 4u;
-    const unsigned offset = (d.aux.imm & (16 / width - 1)) * width;
+    const unsigned offset = (d.aux.imm & ((d.mmx() ? 8 : 16) / width - 1)) * width;
     if (op == 0xc4 || op == 0x20 || op == 0x22) {
         std::memcpy(&a.bytes[offset], b.bytes.data(), width);
         return a;
@@ -870,11 +888,9 @@ Vector operations(Cpu& cpu, const Decoded& d, const Vector& a, const Vector& b) 
     }
 }
 
-} // namespace
-
-void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
+void execute_vector(Cpu& cpu, Memory& memory, const Decoded& d) {
     if (const auto width = masked_lane_bytes(d)) {
-        const auto mask = vector_register(cpu,width == 1 ? d.aux.reg : d.vvvv);
+        const auto mask = width == 1 ? read(cpu,memory,d,d.aux) : vector_register(cpu,d.vvvv);
         const bool store = d.dst.kind == Kind::Mem;
         const auto address = effective_address(cpu,d,store ? d.dst : d.src);
         unsigned selected{};
@@ -888,7 +904,7 @@ void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
             }
         }
         if (store) {
-            const auto source = vector_register(cpu,d.src.reg);
+            const auto source = read(cpu,memory,d,d.src);
             memory.write_masked(address,source.bytes.data(),width,selected);
         } else write(cpu,memory,d,result);
         return;
@@ -918,10 +934,26 @@ void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
     const bool flags_only = (d.simd_map == 1 && (op == 0x2e || op == 0x2f)) ||
                             vector_test(d);
     const auto first = d.vex && !flags_only ? d.vvvv : d.dst.reg;
-    const auto a = d.dst.kind == Kind::Xmm ? vector_register(cpu, first) : Vector{};
+    const auto a = d.dst.kind == Kind::Xmm ? vector_register(cpu,first) :
+                   d.dst.kind == Kind::Mmx ? read(cpu,memory,d,d.dst) : Vector{};
     const auto b = read(cpu,memory,d,d.src);
     const auto result = operations(cpu,d,a,b);
     if (!flags_only) write(cpu,memory,d,result);
+}
+
+} // namespace
+
+void interpret_simd(Cpu& cpu, Memory& memory, const Decoded& d) {
+    if (!d.enters_mmx()) return execute_vector(cpu,memory,d);
+    x87::primitives[unsigned(x87::Action::Wait)](cpu,memory,0,0);
+    if (d.variant == 0x77) {
+        cpu.x87.tags = 0xffff;
+    } else {
+        execute_vector(cpu,memory,d);
+        // Delay the mode transition until any memory fault has been ruled out.
+        cpu.x87.status &= ~0x3800;
+        cpu.x87.tags = 0;
+    }
 }
 
 } // namespace transmute::win64

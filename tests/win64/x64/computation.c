@@ -14,7 +14,17 @@ unsigned entry(void) {
     // dispatching to any specialized math implementation.
     unsigned eax, ebx, ecx, edx;
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
-    if ((edx & 0x07000000u) != 0x07000000u) return 7;
+    if ((edx & 0x07800000u) != 0x07800000u) return 7;
+
+    // Run a four-element signed dot product in the physical MMX file.
+    // EMMS must free all eight x87 slots for the following stack operation.
+    static const short lhs[] = {1,2,-3,4}, rhs[] = {5,-6,7,8};
+    int product, twice;
+    __asm__ volatile("movq %2, %%mm0; pmaddwd %3, %%mm0; movq %%mm0, %%mm1;"
+                     "psrlq $32, %%mm1; paddd %%mm1, %%mm0; movd %%mm0, %0; emms;"
+                     "fld1; fld1; faddp; fistpl %1"
+                     : "=r"(product), "=m"(twice) : "m"(lhs), "m"(rhs) : "mm0","mm1","st","st(1)");
+    if (product != 5 - 12 - 21 + 32 || twice != 2) return 8;
     // Exact products of the rounded input constants require >53 bits.
     // Rounding before subtraction would return zero for both cases.
     if (__builtin_fma(third, 3.0, -1.0) != -0x1p-54) return 1;

@@ -442,6 +442,72 @@ private:
         return true;
     }
 
+    bool mmx(Byte b, Byte prefix) {
+        if (d_.simd_map == 1 && (!prefix || prefix == 0x66) && (b == 0x2a || b == 0x2c || b == 0x2d)) {
+            const bool to_xmm = b == 0x2a;
+            const auto fp = prefix ? 128 : 64;
+            auto m = modrm(to_xmm ? 64 : fp,to_xmm ? fp : 64);
+            d_.vector_bits = 64;
+            m.reg.kind = to_xmm ? Kind::Xmm : Kind::Mmx;
+            if (!to_xmm) m.reg.reg &= 7;
+            if (m.rm.kind == Kind::Reg) {
+                m.rm.kind = to_xmm ? Kind::Mmx : Kind::Xmm;
+                if (to_xmm) m.rm.reg &= 7;
+            }
+            set(Op::Simd,m.reg,m.rm);
+            return true;
+        }
+        const bool bridge = b == 0xd6 && (prefix == 0xf2 || prefix == 0xf3);
+        const bool align = d_.simd_map == 3 && b == 0x0f;
+        const bool supplemental = d_.simd_map == 2 && (b <= 0x0b || (b >= 0x1c && b <= 0x1e));
+        if (d_.simd_map != 1 && !align && !supplemental) return false;
+        if (prefix && !bridge) return false;
+        if (b == 0x77) {
+            d_.vector_bits = 64;
+            set(Op::Simd); // EMMS
+            return true;
+        }
+        const bool group = b >= 0x71 && b <= 0x73;
+        const bool store = b == 0x7e || b == 0x7f || b == 0xe7;
+        const bool gpr = b == 0x6e || b == 0x7e;
+        const bool result_gpr = b == 0xc5 || b == 0xd7;
+        const bool register_only = result_gpr || group || bridge || b == 0xf7;
+        const bool immediate = group || align || b == 0x70 || b == 0xc4 || b == 0xc5;
+        const bool packed = (b >= 0x60 && b <= 0x6b) || (b >= 0x6f && b <= 0x76) ||
+            (b >= 0xd1 && b <= 0xd5) || (b >= 0xd7 && b <= 0xe5) ||
+            (b >= 0xe8 && b <= 0xef) || (b >= 0xf1 && b <= 0xfe);
+        if (!packed && !bridge && !gpr && !store && !immediate && !supplemental) return false;
+        d_.vector_bits = 64;
+        auto m = modrm((gpr && !d_.rex_w) || b == 0xc4 ? 32 : 64,result_gpr ? 32 : 64);
+        const auto control = immediate ? imm(8) : Operand{};
+        if (m.rm.kind == Kind::Mem ? register_only : b == 0xe7) {
+            set(Op::Ud2);
+            return true;
+        }
+        // REX can extend the XMM, GPR or address register only. MMX
+        // operands have no high register bank.
+        auto select = [](Operand& o, bool xmm) {
+            o.kind = xmm ? Kind::Xmm : Kind::Mmx;
+            if (!xmm) o.reg &= 7;
+        };
+        if (!result_gpr) select(m.reg,prefix == 0xf3);
+        if (m.rm.kind == Kind::Reg) {
+            if (!gpr && b != 0xc4) select(m.rm,prefix == 0xf2);
+        } else if (b >= 0x60 && b <= 0x62) m.rm.width = 32; // PUNPCKL m32
+        else if (b == 0xc4) m.rm.width = 16; // PINSRW m16
+        if (b == 0xf7) {
+            auto target = mem(64);
+            target.mem.base = Rdi;
+            set(Op::Simd,target,m.reg,m.rm); // MASKMOVQ
+        } else if (group) {
+            d_.cc = m.group;
+            if (m.group == 2 || m.group == 6 || (m.group == 4 && b != 0x73))
+                set(Op::Simd,m.rm,m.rm,control);
+            else set(Op::Ud2);
+        } else set(Op::Simd,store ? m.rm : m.reg,store ? m.reg : m.rm,control);
+        return true;
+    }
+
     void simd(Byte b) {
         const auto map = d_.simd_map;
         const Byte prefix = d_.rep ? d_.rep : short_ ? 0x66 : 0;
@@ -452,6 +518,7 @@ private:
         d_.rex_w = rex_ & 8;
         const unsigned vl = d_.vector_bits, integer = d_.rex_w ? 64 : 32;
         if (d_.vex && scalar_vex(b,prefix,integer)) return;
+        if (!d_.vex && mmx(b,prefix)) return;
         if (map == 1 && b == 0x77 && d_.vex && !prefix) return set(Op::Simd);
         bool to_rm = false, immediate = false, group = false;
         bool reg_gpr = false, rm_gpr = false, memory_only = false, register_only = false;
@@ -574,7 +641,7 @@ private:
                 memory_only = true;
                 break;
             case 0xf7: {
-                if (!packed) fail(); // MMX MASKMOVQ is distinct
+                if (!packed) fail();
                 auto m = modrm(128);
                 if (m.rm.kind != Kind::Reg || vl != 128 || (d_.vex && d_.vvvv)) return set(Op::Ud2);
                 m.reg.kind = m.rm.kind = Kind::Xmm;
