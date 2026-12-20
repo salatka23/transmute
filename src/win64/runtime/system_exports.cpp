@@ -78,6 +78,8 @@ bool Runtime::system_export(Name library, Name name) {
         if (contains(legacy,name)) return true;
     }
     if (library=="msvcr120.dll" && name=="__clean_type_info_names_internal") return true;
+    if ((library=="vcruntime140.dll" || library=="msvcr120.dll") &&
+        (name=="__CxxFrameHandler3" || name=="_CxxThrowException")) return true;
     if (library == "vcruntime140.dll") {
         constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr",
                                  "memchr","strchr","strrchr","strstr","wcschr","wcsrchr",

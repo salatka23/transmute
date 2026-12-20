@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
 
 #include <algorithm>
@@ -248,9 +249,14 @@ void Runtime::dispatch(GuestThread& t) {
     Call call(t);
     if (name == "RtlUnwind" || name == "RtlUnwindEx" || name == "RtlRestoreContext" || name == "longjmp")
         transfer_context(name,call,t);
-    if (name == "RaiseException" || name == "RtlRaiseException") {
+    if (name=="__CxxFrameHandler3") {
+        t.complete(cxx::frame_handler(t,call,seh_callbacks(t)));
+        return;
+    }
+    if (name == "RaiseException" || name == "RtlRaiseException" || name=="_CxxThrowException") {
         SehException record;
-        if (name == "RtlRaiseException") record = read_exception_record(memory_,call.arg(0));
+        if (name=="_CxxThrowException") record=cxx::make_exception(t,call,seh_callbacks(t));
+        else if (name == "RtlRaiseException") record = read_exception_record(memory_,call.arg(0));
         else {
             record.code = static_cast<unsigned>(call.arg(0));
             record.flags = static_cast<unsigned>(call.arg(1)) & 1;

@@ -192,6 +192,12 @@ win64_fixture(file_io LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
 win64_integration(m3_jit_smc jit_smc)
 win64_integration(m3_seh seh)
+set(abi_tests "${PROJECT_SOURCE_DIR}/tests/win64/abi")
+win64_import_library(cxx_vcr "${abi_tests}")
+win64_fixture(cxx_eh SOURCE "${abi_tests}/cxx_eh.cpp"
+    LIBS "${kernel_lib}" "${guest_dir}/cxx_vcr.lib" HEADERS "${api_header}"
+    FLAGS -std=c++20 -fno-rtti -funwind-tables -fexceptions -fcxx-exceptions)
+win64_integration(m3_cxx_eh cxx_eh)
 win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_unwind unwind)
 win64_import_library(jump_crt)

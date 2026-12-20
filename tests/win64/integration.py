@@ -11,6 +11,7 @@ EXPECTED = {
     "once": b"InitOnce retry, async winner and waiting worker OK\n",
     "extended": b"",
     "unwind": b"",
+    "cxx_eh": b"MS x64 typed catches, base adjustment and unwind order OK\n",
     "filters": b"exception filters, thread modes and diagnostics OK\n",
     "context": b"x87 context and YMM preservation OK\n",
     "computation": b"",
@@ -155,6 +156,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert s["exceptions"] == 1 and s["callbacks"] == 1, s
             if image.stem == "filters":
                 assert s["workers"] == s["exceptions"] == 1 and s["callbacks"] == 4, s
+            if image.stem == "cxx_eh":
+                assert s["exceptions"] == 3 and s["callbacks"] >= 21, s
             if image.stem == "unwind":
                 assert s["exceptions"] == 1 and s["callbacks"] == 6, s
             if image.stem == "seh":

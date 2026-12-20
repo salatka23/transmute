@@ -23,7 +23,7 @@ add_library(win64_engine src/win64/engine.cpp src/win64/abi/guest.cpp
     src/win64/jit/block.cpp src/win64/jit/helpers.cpp src/win64/jit/loop.cpp src/win64/jit/calls.cpp src/win64/jit/neon.cpp src/win64/jit/neon_fp.cpp src/win64/jit/integer.cpp)
 target_link_libraries(win64_engine PUBLIC win64_oracle)
 target_compile_options(win64_engine PRIVATE -Wall -Wextra -Wpedantic)
-add_library(win64_seh src/win64/abi/seh.cpp src/win64/abi/jump.cpp)
+add_library(win64_seh src/win64/abi/seh.cpp src/win64/abi/jump.cpp src/win64/abi/cxx_eh.cpp)
 target_link_libraries(win64_seh PUBLIC win64_engine win64_pe)
 target_compile_options(win64_seh PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_vm src/win64/runtime/vm.cpp)
