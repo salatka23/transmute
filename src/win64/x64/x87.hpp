@@ -6,6 +6,12 @@
 
 namespace transmute::win64::x87 {
 
+// FXSAVE fields through XMM15, with 32-bit instruction/data offsets and
+// selectors. AMD64 CONTEXT carries its authoritative MXCSR separately.
+using LegacyRegisters = std::array<std::uint8_t,416>;
+LegacyRegisters legacy_registers(const Cpu& cpu);
+void restore_legacy_registers(Cpu& cpu, const LegacyRegisters& registers);
+
 // Decoded::variant selects a primitive at translation time. aux.imm
 // supplies the encoded x87 opcode, operand size and address format.
 enum class Action : std::uint16_t {

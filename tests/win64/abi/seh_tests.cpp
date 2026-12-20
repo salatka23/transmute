@@ -92,6 +92,84 @@ struct Setup {
     }
 };
 
+void floating_context() {
+    // AMD64 FltSave starts at +0x100. Its tag byte identifies physical
+    // registers, while FloatRegisters starts at logical ST(0).
+    Setup setup;
+    auto& m = setup.memory;
+    auto& cpu = setup.cpu;
+    for (unsigned top = 0; top < 8; ++top) for (unsigned valid = 0; valid < 256; ++valid) {
+        auto& f = cpu.x87;
+        f.control = 0x0b7f;
+        f.status = (top << 11) | 0x4101;
+        f.opcode = 0x5d1;
+        f.ip = 0x140000123;
+        f.dp = 0x180003abc;
+        f.ip_selector = 0x33;
+        f.dp_selector = 0x2b;
+        f.tags = 0;
+        for (unsigned r = 0; r < 8; ++r) {
+            unsigned tag;
+            switch (r & 3) {
+            case 0: f.regs[r] = {0x8000000000000000ULL+r,0x3fff}; tag = 0; break;
+            case 1: f.regs[r] = {0,0x8000}; tag = 1; break;
+            case 2: f.regs[r] = {0x8000000000000000ULL,0x7fff}; tag = 2; break;
+            default: f.regs[r] = {r,0}; tag = 2; break;
+            }
+            f.tags |= ((valid >> r) & 1 ? tag : 3) << (2*r);
+        }
+        write_context(m,scratch,cpu);
+        check(m.read<std::uint16_t>(scratch+0x100) == f.control &&
+              m.read<std::uint16_t>(scratch+0x102) == f.status &&
+              m.read<Byte>(scratch+0x104) == valid && m.read<std::uint16_t>(scratch+0x106) == 0x5d1 &&
+              m.read<Word>(scratch+0x108) == 0x40000123 && m.read<std::uint16_t>(scratch+0x10c) == 0x33 &&
+              m.read<Word>(scratch+0x110) == 0x80003abc && m.read<std::uint16_t>(scratch+0x114) == 0x2b,
+              "CONTEXT x87 control, status, tags or pointers");
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto& expected = f.regs[(top+i)%8];
+            check(m.read<Va>(scratch+0x120+16*i) == expected.significand &&
+                  m.read<Va>(scratch+0x128+16*i) == expected.sign_exponent, "CONTEXT logical x87 payload");
+        }
+        Cpu restored;
+        restored.x87.ip = f.ip;
+        restored.x87.dp = f.dp;
+        restored.x87.ip_selector = f.ip_selector;
+        restored.x87.dp_selector = f.dp_selector;
+        restored.ymm_hi[11][12] = 0x71;
+        read_context(m,scratch,restored);
+        check(f == restored.x87 && restored.ymm_hi[11][12] == 0x71, "CONTEXT lost x87 or non-legacy state");
+    }
+    // A handler can replace the stack and expose a previously masked
+    // invalid operation. Rebuild the pending status when restoring.
+    m.write<std::uint16_t>(scratch+0x100,0x37e);
+    m.write<std::uint16_t>(scratch+0x102,1);
+    m.write<Byte>(scratch+0x104,1);
+    m.write<Word>(scratch+0x108,0x1234);
+    m.write<Va>(scratch+0x120,0xe000000000000000);
+    m.write<std::uint16_t>(scratch+0x128,0x3fff);
+    read_context(m,scratch,cpu);
+    check(cpu.x87.control == 0x37e && cpu.x87.status == 0x8081 && cpu.x87.tags == 0xfffc &&
+          cpu.x87.ip == 0x1234 && cpu.x87.regs[0] == Binary80{0xe000000000000000,0x3fff},
+          "CONTEXT x87 edits or pending #MF");
+    const auto saved = cpu.x87;
+    m.write<Word>(scratch+0x30,0x100001);
+    m.write<std::uint16_t>(scratch+0x100,0x37f);
+    read_context(m,scratch,cpu);
+    check(cpu.x87 == saved, "CONTEXT_CONTROL changed x87 state");
+
+    // MMX aliases use valid tags even when their raw encoding is a NaN.
+    cpu.x87 = {};
+    cpu.x87.tags = 0;
+    for (unsigned i = 0; i < 8; ++i) cpu.x87.regs[i] = {UINT64_MAX-i,0xffff};
+    write_context(m,scratch,cpu);
+    check(m.read<Byte>(scratch+0x104) == 0xff, "CONTEXT lost MMX tag bits");
+    m.write<Va>(scratch+0x120,0);
+    m.write<std::uint16_t>(scratch+0x128,0);
+    read_context(m,scratch,cpu);
+    check(cpu.x87.tags == 1 && cpu.x87.regs[0] == Binary80{} &&
+          cpu.x87.regs[1] == Binary80{UINT64_MAX-1,0xffff}, "CONTEXT replaced preserved MMX tags");
+}
+
 void serialization() {
     Setup s;
     auto& m = s.memory;
@@ -393,6 +471,7 @@ void malformed() {
 int main() try {
     const auto start = std::chrono::steady_clock::now();
     serialization();
+    floating_context();
     unwind_frames();
     chained_frames();
     dispatch();

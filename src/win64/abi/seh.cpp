@@ -1,4 +1,5 @@
 #include "win64/abi/seh.hpp"
+#include "win64/x64/x87.hpp"
 
 #include <algorithm>
 #include <array>
@@ -96,10 +97,7 @@ void write_context(Memory& memory, Va address, const Cpu& cpu) {
     record.put(0x44, static_cast<Word>(cpu.rflags));
     record.put(0x78, cpu.gpr);
     record.put(0xf8, cpu.rip);
-    record.put(0x100, std::uint16_t{0x27f});
-    record.put(0x118, cpu.mxcsr);
-    record.put(0x11c, Word{0xffff});
-    record.put(0x1a0, cpu.xmm);
+    record.put(0x100, x87::legacy_registers(cpu));
     memory.write(address, record.bytes);
 }
 
@@ -118,7 +116,7 @@ void read_context(const Memory& memory, Va address, Cpu& cpu) {
     }
     if (flags & 8) {
         cpu.mxcsr = record.get<Word>(0x34) & 0xffff;
-        std::memcpy(cpu.xmm, record.bytes.data() + 0x1a0, sizeof(cpu.xmm));
+        x87::restore_legacy_registers(cpu, record.get<x87::LegacyRegisters>(0x100));
     }
 }
 

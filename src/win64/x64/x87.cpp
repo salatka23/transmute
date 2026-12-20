@@ -479,6 +479,28 @@ constexpr auto make_primitives(std::index_sequence<I...>) {
 
 } // namespace
 
+LegacyRegisters legacy_registers(const Cpu& cpu) {
+    Image<LegacyRegisters{}.size()> image;
+    encode_legacy(cpu,0,image);
+    return image.bytes;
+}
+
+void restore_legacy_registers(Cpu& cpu, const LegacyRegisters& registers) {
+    auto& f = cpu.x87;
+    const auto previous = f;
+    decode_stack(f,0,Image<LegacyRegisters{}.size()>{registers});
+    // A handler editing a legacy context cannot represent the upper halves
+    // of the x87 pointers. Retain them only for unchanged addresses.
+    if (f.ip == U32(previous.ip) && f.ip_selector == previous.ip_selector) f.ip = previous.ip;
+    if (f.dp == U32(previous.dp) && f.dp_selector == previous.dp_selector) f.dp = previous.dp;
+    // MMX sets every physical tag to valid even for special bit patterns.
+    // Keep that distinction when the handler preserved the aliased register.
+    for (unsigned r = 0; r < 8; ++r)
+        if (tag(f,r) != 3 && tag(previous,r) != 3 && f.regs[r] == previous.regs[r])
+            set_tag(f,r,tag(previous,r));
+    std::memcpy(cpu.xmm,registers.data()+160,sizeof(cpu.xmm));
+}
+
 const std::array<Primitive,count> primitives = make_primitives(std::make_index_sequence<count>{});
 
 } // namespace transmute::win64::x87
