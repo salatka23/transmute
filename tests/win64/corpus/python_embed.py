@@ -89,6 +89,7 @@ for engine in ("jit", "interp"):
             expected += b"embedded Python OK\r\n"
             assert (temp / "marshal-Δ.bin").read_bytes() == struct.pack("<I", 0x5132857f)
             assert (temp / "registry.bin").read_bytes() == "old-form-Ω".encode() + struct.pack("<I", 700700)
+            assert (temp / "calendar.txt").read_bytes() == b"2000-02-29 Tuesday 12:34:56\r\n"
             total = 128*129*257//6
             assert (temp / "result-Ω.txt").read_bytes() == f"Python {total}\r\n".encode()
             assert not list(drive.rglob("*.pyc"))

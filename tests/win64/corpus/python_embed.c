@@ -73,6 +73,12 @@ int entry(unsigned mode) {
         "    reg.DeleteKey(base, 'child')\n"
         "    reg.DeleteValue(base, 'NUMBER')\n"
         "    assert reg.QueryInfoKey(base)[:2] == (0, 1)\n"
+        "import time\n"
+        "tick = time.gmtime(951827696)\n"
+        "assert (tick.tm_yday, tick.tm_wday) == (60, 1)\n"
+        "assert time.mktime(tick) == 951827696\n"
+        "with open('C:/Temp/calendar.txt', 'w', encoding='ascii') as f:\n"
+        "    print(time.strftime('%Y-%m-%d %A %H:%M:%S', tick), file=f)\n"
         "print('embedded Python OK')\n");
     Py_Finalize();
     CHECK(!failed && !Py_IsInitialized());

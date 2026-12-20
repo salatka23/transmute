@@ -4,5 +4,13 @@ EXPORTS
     _wsetlocale
     localeconv
     _configthreadlocale
+    mbstowcs
+    wcstombs
+    mbstowcs_s
+    wcstombs_s
+    mbtowc
+    mblen
+    wctomb
+    wctomb_s
     _errno
     puts

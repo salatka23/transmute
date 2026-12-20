@@ -269,3 +269,5 @@ add_test(NAME win64_corpus_registry_enum
     COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/registry_enum.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/fx_registry_enum.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_corpus_registry_enum PROPERTIES TIMEOUT 90)
+
+win64_test(crt_locale_tests runtime/crt_locale_tests.cpp win64_runtime)

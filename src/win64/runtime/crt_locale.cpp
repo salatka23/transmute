@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
+#include <type_traits>
 
 namespace transmute::win64::crt {
 namespace {
@@ -23,6 +25,137 @@ constexpr std::array<std::string_view,count> categories{
 };
 constexpr std::string_view english = "English_United States.65001";
 constexpr unsigned local_mode = 1, shared_mode = 2;
+
+bool conversion(std::string_view name) {
+    return name=="mbstowcs" || name=="wcstombs" || name=="mbstowcs_s" || name=="wcstombs_s" ||
+           name=="mbtowc" || name=="mblen" || name=="wctomb" || name=="wctomb_s";
+}
+
+struct ConversionError { unsigned code; };
+
+// Inspect just one source character. A counted conversion may stop exactly
+// at the last accessible byte of a page, with no trailing NUL in that page.
+struct Character {
+    std::string bytes;
+    std::u16string words;
+};
+
+Character from_bytes(Memory& memory, Va address, Va available, bool unicode) {
+    if (!available) throw ConversionError{42};
+    const auto lead = memory.read<std::uint8_t>(address);
+    if (!unicode || lead < 0x80) return {{char(lead)},{char16_t(lead)}};
+    if (lead < 0xc2 || lead >= 0xf5) throw ConversionError{42};
+    const unsigned size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    if (available < size) throw ConversionError{42};
+    Character value;
+    value.bytes.push_back(char(lead));
+    for (unsigned i=1; i<size; ++i) {
+        const auto next = memory.read<std::uint8_t>(address+i);
+        if ((next & 0xc0) != 0x80) throw ConversionError{42};
+        value.bytes.push_back(char(next));
+    }
+    value.words = utf16(value.bytes);
+    return value;
+}
+
+std::string encode(std::u16string_view words, bool unicode) {
+    if (unicode) return utf8(words);
+    // The guest C locale is single byte. It widens each unsigned byte
+    // directly and cannot encode UTF-16 code units outside that range.
+    if (words.front() > 0xff) throw ConversionError{42};
+    return {char(words.front())};
+}
+
+Character from_words(Memory& memory, Va address, bool unicode) {
+    Character value;
+    const auto lead = memory.read<char16_t>(address);
+    value.words.push_back(lead);
+    if (unicode && lead>=0xd800 && lead<=0xdbff)
+        value.words.push_back(memory.read<char16_t>(address+2));
+    value.bytes = encode(value.words,unicode);
+    return value;
+}
+
+template<class Unit>
+Va convert_string(Call& c, bool secure, bool unicode) {
+    constexpr bool widening = std::is_same_v<Unit,char16_t>;
+    auto& memory = c.memory;
+    const Va result = secure ? c.arg(0) : 0;
+    const Va out = c.arg(secure ? 1 : 0), src = c.arg(secure ? 3 : 1);
+    const Va capacity = c.arg(2), count = secure ? c.arg(4) : capacity;
+    const bool truncate = secure && count == ~Va{};
+    if (result) memory.write(result,Va{});
+    if (capacity > INT_MAX || (secure && bool(out) != bool(capacity))) throw ConversionError{22};
+    if (secure && out) memory.write(out,Unit{});
+    if (!src || (out && !truncate && count > INT_MAX)) throw ConversionError{22};
+    // Query mode ignores count. Secure writes reserve one output unit for
+    // NUL and report it in the resulting size. Raw calls may fill exactly.
+    const Va limit = out && !truncate ? count : ~Va{};
+    const Va room = !out ? ~Va{} : capacity - unsigned(secure);
+    Va read = src, written = 0;
+    bool terminated = false, shortened = false;
+    std::basic_string<Unit> buffer;
+    while (written < limit) {
+        auto value = widening ? from_bytes(memory,read,4,unicode) : from_words(memory,read,unicode);
+        if (!value.words.front()) { terminated = true; break; }
+        const auto units = widening ? value.words.size() : value.bytes.size();
+        if (units > limit-written) break;
+        if (units > room-written) {
+            if (!truncate) throw ConversionError{34};
+            shortened = true;
+            break;
+        }
+        if (out) {
+            if constexpr (widening) buffer.append(value.words);
+            else buffer.append(value.bytes);
+        }
+        written += units;
+        read += widening ? value.bytes.size() : value.words.size()*sizeof(char16_t);
+    }
+    if (out) {
+        const auto size = (written + (secure || terminated))*sizeof(Unit);
+        if (size) memory.write(out,buffer.c_str(),size);
+    }
+    if (result) memory.write(result,written+1);
+    if (!secure) return written;
+    return shortened ? 80 : 0; // STRUNCATE is a successful partial conversion.
+}
+
+Va convert(std::string_view name, Call& c, bool unicode) {
+    auto& m = c.memory;
+    const bool secure = name.ends_with("_s");
+    if (name.starts_with("mbstowcs")) return convert_string<char16_t>(c,secure,unicode);
+    if (name.starts_with("wcstombs")) return convert_string<char>(c,secure,unicode);
+    if (name=="mbtowc" || name=="mblen") {
+        const bool length = name=="mblen";
+        const auto src = c.arg(length ? 0 : 1);
+        if (!src) return 0;
+        const auto value = from_bytes(m,src,c.arg(length ? 1 : 2),unicode);
+        if (!length) {
+            if (value.words.size()!=1) throw ConversionError{42};
+            if (c.arg(0)) m.write(c.arg(0),value.words.front());
+        }
+        return value.words.front() ? value.bytes.size() : 0;
+    }
+    const auto out = c.arg(secure ? 1 : 0);
+    const auto capacity = secure ? c.arg(2) : 4;
+    const auto written = secure ? c.arg(0) : 0;
+    if (secure && (capacity > INT_MAX || bool(out)!=bool(capacity))) throw ConversionError{22};
+    if (!out) {
+        if (written) m.write(written,0);
+        return 0;
+    }
+    const auto unit = char16_t(c.arg(secure ? 3 : 1));
+    if ((unit>=0xd800 && unit<=0xdfff) || (!unicode && unit>0xff)) {
+        if (written) m.write(written,-1);
+        throw ConversionError{42};
+    }
+    const auto bytes = encode({&unit,1},unicode);
+    if (capacity < bytes.size()) throw ConversionError{22};
+    m.write(out,bytes.data(),bytes.size());
+    if (written) m.write(written,int(bytes.size()));
+    return secure ? 0 : bytes.size();
+}
 
 std::optional<Profile> parse_profile(std::string_view value) {
     std::string key(value);
@@ -131,7 +264,7 @@ struct Locale::Impl {
     std::map<Va,Thread> threads;
 
     Va run(std::string_view name, Call& c, Va teb) {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         auto& state = threads[teb];
         if (name == "_configthreadlocale") {
             const auto prior = state.local ? local_mode : shared_mode;
@@ -143,6 +276,11 @@ struct Locale::Impl {
             return prior;
         }
         auto& current = state.local ? *state.local : shared;
+        if (conversion(name)) {
+            const bool unicode = current[ctype] == Profile::en_us;
+            lock.unlock();
+            return convert(name,c,unicode);
+        }
         if (!state.buffer) {
             state.buffer = vm.allocate(data_slot+data_size,true);
             if (!state.buffer) throw FileError(8,"CRT locale buffer");
@@ -172,16 +310,20 @@ Locale::Locale(VirtualMemory& vm) : impl_(std::make_unique<Impl>(vm)) {}
 Locale::~Locale() = default;
 
 bool Locale::supports(std::string_view name) {
-    return name == "setlocale" || name == "_wsetlocale" || name == "localeconv" || name == "_configthreadlocale";
+    return name == "setlocale" || name == "_wsetlocale" || name == "localeconv" ||
+           name == "_configthreadlocale" || conversion(name);
 }
 
 std::optional<Va> Locale::dispatch(std::string_view name, Call& c, Streams& streams, Va teb) {
     if (!supports(name)) return std::nullopt;
     unsigned error;
     try { return impl_->run(name,c,teb); }
+    catch (ConversionError failure) { error = failure.code; }
     catch (const MemoryFault&) { error = 14; }
-    catch (const FileError& failure) { error = failure.code == 8 ? 12 : 22; }
+    catch (const FileError& failure) { error = failure.code == 1113 ? 42 : failure.code == 8 ? 12 : 22; }
+    catch (const std::bad_alloc&) { error = 12; }
     c.memory.write(*streams.dispatch("_errno",c,teb),error);
+    if (conversion(name)) return name.ends_with("_s") ? Va(error) : ~Va{};
     return name == "_configthreadlocale" ? ~Va{} : 0;
 }
 
