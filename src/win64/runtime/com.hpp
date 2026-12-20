@@ -63,6 +63,8 @@ private:
     struct NativeStreams;
     void bind_streams(const RegisterService& service);
     Va stream(std::string_view name, Call& call);
+    Va persist(std::string_view name, Call& call);
+    Va create_instance_{};
     std::shared_ptr<NativeStreams> streams_;
     VirtualMemory& vm_;
     Gui& gui_;

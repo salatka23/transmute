@@ -93,7 +93,8 @@ bool Com::supports(std::string_view name) {
         "CLSIDFromProgID","CLSIDFromProgIDEx","ProgIDFromCLSID",
         "StringFromGUID2","StringFromCLSID","StringFromIID","CoGetMalloc","CoTaskMemAlloc",
         "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","ReleaseStgMedium",
-        "CreateStreamOnHGlobal","GetHGlobalFromStream"
+        "CreateStreamOnHGlobal","GetHGlobalFromStream",
+        "ReadClassStm","WriteClassStm","OleLoadFromStream","OleSaveToStream"
     };
     return std::find(std::begin(entries),std::end(entries),name) != std::end(entries);
 }
@@ -191,6 +192,8 @@ Va Com::registration(std::string_view name, Call& c, Va thread) {
 }
 
 std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const Modules& modules) {
+    if (name=="ReadClassStm" || name=="WriteClassStm" || name=="OleLoadFromStream" || name=="OleSaveToStream")
+        return persist(name,c);
     if (name.starts_with("COM.Stream.") || name=="CreateStreamOnHGlobal" || name=="GetHGlobalFromStream")
         return stream(name,c);
     if (name.starts_with("COM.Malloc.") || name=="CoGetMalloc" || name=="CoTaskMemAlloc" ||
