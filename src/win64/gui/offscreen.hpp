@@ -12,6 +12,7 @@ namespace transmute::win64::offscreen {
 using Color = std::uint32_t; // COLORREF in 0x00bbggrr order.
 struct Rect {
     int left{}, top{}, right{}, bottom{};
+    bool operator==(const Rect&) const = default;
     bool empty() const { return left >= right || top >= bottom; }
     bool contains(int x, int y) const { return x >= left && x < right && y >= top && y < bottom; }
 };
@@ -50,6 +51,8 @@ public:
     Rect area() const;
     Color pixel(int x, int y) const;
     void read(Rect area, std::span<Color> pixels) const;
+    std::uint64_t revision() const;
+    void read_rgba(Rect area, std::span<std::byte> destination, std::size_t stride) const;
     void write(Rect area, std::span<const Color> pixels);
     // The optional output preserves alpha before any background compositing.
     bool load_bitmap(std::span<const std::uint8_t> bytes,

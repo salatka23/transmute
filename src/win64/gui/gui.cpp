@@ -1,5 +1,6 @@
 #include "win64/gui/gui.hpp"
 #include "win64/gui/offscreen.hpp"
+#include "win64/gui/presentation.hpp"
 #include "win64/gui/edit.hpp"
 #include "win64/gui/desktop.hpp"
 #include "win64/gui/status.hpp"
@@ -43,7 +44,7 @@ using regions::subtract;
 enum : Word {
     create = 1, destroy = 2, move = 3, size = 5, gain_focus = 7, kill_focus = 8,
     set_text = 12, get_text = 13, text_length = 14,
-    paint = 15, close = 16, quit = 18, erase_background = 20, show_window = 24,
+    paint = 15, close = 16, quit = 18, erase_background = 20, wm_show_window = 24,
     position_changing = 70, position_changed = 71,
     nc_create = 129, nc_destroy = 130, nc_calc_size = 131, command = 0x111
 };
@@ -315,6 +316,17 @@ struct Gui::Impl {
         ~Constructing() { --depth; }
     };
     bool have_app{};
+    std::shared_ptr<presentation::Endpoint> endpoint;
+    struct Layer {
+        Va hwnd, revision;
+        Rect bounds, clip;
+        bool operator==(const Layer&) const = default;
+    };
+    std::vector<Layer> composition;
+    std::u16string mirror_title;
+    std::vector<std::byte> mirror_frame;
+    Point pointer{}, last_position{};
+    Word mouse_buttons{};
 
     explicit Impl(ResourceApi* api)
         : resources(api), menus(api), bitmaps(api, [this] { return handle(); },
@@ -778,7 +790,7 @@ struct Gui::Impl {
         if (show == bool(win->style & visible)) return;
         if (show) { win->style |= visible; win->invalidate(win->area, true); }
         else win->style &= ~visible;
-        send(c, win, show_window, show);
+        send(c, win, wm_show_window, show);
     }
 
     Va position(Call& c, const Hwnd& win, WindowPos p) {
@@ -1136,6 +1148,19 @@ struct Gui::Impl {
         if (win->edit) return edit_message(c, win, id, first, second);
         if (win->atom == 0x80) {
             switch (id) {
+            case 0x201: // WM_LBUTTONDOWN
+                if (enabled(win)) set_capture(c, win->hwnd);
+                return 0;
+            case 0x202: // WM_LBUTTONUP
+                if (capture == win->hwnd) {
+                    set_capture(c, 0);
+                    if (!win->destroying && win->area.contains(std::int16_t(second), std::int16_t(second >> 16)))
+                        send(c, win, 0xf5);
+                }
+                return 0;
+            case 0x101:
+                if (first == 32 && focus == win->hwnd) send(c, win, 0xf5);
+                return 0;
             case 0xf0: return win->check;
             case 0xf1: win->check = Word(first); win->invalidate(win->area, false); return 0;
             case 0xf5: // BM_CLICK
@@ -1597,7 +1622,7 @@ struct Gui::Impl {
         if (!win->destroying) send(c, win, move, 0, (Word(info.x) & 0xffff) | (Word(info.y) << 16));
         if (!win->destroying && (win->style & visible)) {
             win->invalidate(win->area, true);
-            send(c, win, show_window, 1);
+            send(c, win, wm_show_window, 1);
         }
         return win->destroying ? 0 : win->hwnd;
     }
@@ -1682,6 +1707,142 @@ struct Gui::Impl {
         return true;
     }
 
+    Hwnd presented_root() {
+        auto eligible = [](const Hwnd& win) {
+            return win && !win->destroying && !win->area.empty() &&
+                   (win->style & (visible|child_style|minimized|disabled)) == visible;
+        };
+        if (auto active = window(active_window); eligible(active)) return active;
+        for (const auto& [id, win] : windows)
+            if (!win->parent && eligible(win)) return win;
+        // A modal dialog may disable its owner.
+        for (auto id : order) if (auto win = window(id); eligible(win)) return win;
+        return {};
+    }
+
+    void publish() {
+        if (!endpoint || constructing) return;
+        auto top = presented_root();
+        if (!top) {
+            if (!composition.empty()) {
+                composition.clear();
+                mirror_title.clear();
+                mirror_frame.clear();
+                endpoint->publish({});
+            }
+            return;
+        }
+        // Compose each subtree from back to front and clip it to every
+        // ancestor. Reuse this exact ordering for front-to-back hit tests.
+        std::map<Va, std::vector<Hwnd>> children;
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            const auto win = window(*it);
+            if (win && !win->destroying && (win->style & (visible|child_style)) == (visible|child_style))
+                children[win->parent].push_back(win);
+        }
+        std::vector<Layer> layers;
+        auto collect = [&](auto&& visit, const Hwnd& win, Rect bounds, Rect clip) -> void {
+            layers.push_back({win->hwnd, win->surface->revision(), bounds, clip});
+            auto found = children.find(win->hwnd);
+            if (found == children.end()) return;
+            for (const auto& child : found->second) {
+                const auto area = shifted(child->screen, bounds.left, bounds.top);
+                const auto visible_area = intersection(area, clip);
+                if (!visible_area.empty()) visit(visit, child, area, visible_area);
+            }
+        };
+        collect(collect, top, top->area, top->area);
+        if (composition == layers && mirror_title == top->title) return;
+        const auto width = unsigned(top->area.right), height = unsigned(top->area.bottom);
+        const auto stride = std::size_t(width)*4;
+        mirror_frame.resize(stride*height);
+        for (const auto& layer : layers) {
+            const auto origin = layer.clip.top*stride + layer.clip.left*4;
+            const auto source = shifted(layer.clip, -layer.bounds.left, -layer.bounds.top);
+            window(layer.hwnd)->surface->read_rgba(source, std::span(mirror_frame).subspan(origin), stride);
+        }
+        composition = std::move(layers);
+        mirror_title = top->title;
+        endpoint->publish({top->hwnd, width, height, mirror_title, mirror_frame});
+    }
+
+    static Word packed(Point pt) { return (Word(pt.x) & 0xffff) | (Word(pt.y) << 16); }
+
+    void route(Call& c, const presentation::Input& input) {
+        using presentation::Kind;
+        if (composition.empty() || input.window != composition.front().hwnd) return;
+        auto top = window(input.window);
+        if (!top || top->destroying || !shown(top) || !enabled(top)) return;
+        auto enqueue = [&](Va hwnd, Word id, Va w, Va l) {
+            std::lock_guard lock(queue_mutex);
+            if (!windows.contains(hwnd) || queue.size() >= 10000) return;
+            Message event{hwnd, id, 0, w, l, now_ms(), pointer.x, pointer.y};
+            if (id == 0x200 && !queue.empty() && queue.back().hwnd == hwnd && queue.back().id == id)
+                queue.back() = event;
+            else queue.push_back(event);
+        };
+        if (input.kind == Kind::Close) return enqueue(top->hwnd, close, 0, 0);
+        if (input.kind == Kind::KeyDown || input.kind == Kind::KeyUp || input.kind == Kind::Character) {
+            auto win = window(focus);
+            if (!win || win->destroying || !shown(win) || !enabled(win) || root(win) != top->hwnd) win = top;
+            if (input.kind == Kind::Character) return enqueue(win->hwnd, 0x102, input.code & 0xffff, 1);
+            if (!input.code || input.code > 255) return;
+            const Word scan = events::Keyboard::map(input.code, 4);
+            const bool up = input.kind == Kind::KeyUp;
+            const bool system = input.code == 0x12 || (keyboard.keys[0x12] & 128);
+            Word bits = 1 | ((scan & 255) << 16) | (scan > 255 ? 1u << 24 : 0);
+            if (system) bits |= 1u << 29;
+            if (up || input.repeat) bits |= 1u << 30;
+            if (up) bits |= 1u << 31;
+            return enqueue(win->hwnd, (system ? 0x104 : 0x100) + unsigned(up), input.code, bits);
+        }
+        pointer = {int(Word(top->screen.left)+Word(input.x)), int(Word(top->screen.top)+Word(input.y))};
+        auto win = window(capture);
+        if (!win || root(win) != top->hwnd) {
+            win.reset();
+            for (auto it = composition.rbegin(); it != composition.rend(); ++it) {
+                if (!it->clip.contains(input.x, input.y)) continue;
+                auto candidate = window(it->hwnd);
+                if (candidate && enabled(candidate) && shown(candidate)) { win = candidate; break; }
+            }
+        }
+        if (!win || win->destroying) return;
+        const auto modifiers = input.modifiers & 12u;
+        if (input.kind == Kind::Wheel || input.kind == Kind::HorizontalWheel) {
+            const auto flags = mouse_buttons | modifiers | (Word(input.delta) << 16);
+            return enqueue(win->hwnd, input.kind == Kind::Wheel ? 0x20a : 0x20e, flags, packed(pointer));
+        }
+        Word id = 0x200;
+        if (input.kind == Kind::Down || input.kind == Kind::Up) {
+            constexpr Word masks[] = {1, 2, 16};
+            if (input.code >= std::size(masks)) return;
+            const auto mask = masks[input.code];
+            id = 0x201 + input.code*3;
+            if (input.kind == Kind::Down) {
+                mouse_buttons |= mask;
+                set_focus(c, win->hwnd);
+                if (win->destroying) return;
+            } else {
+                mouse_buttons &= ~mask;
+                ++id;
+            }
+        }
+        const auto bounds = screen_rect(win);
+        const Point local{int(Word(pointer.x)-Word(bounds.left)), int(Word(pointer.y)-Word(bounds.top))};
+        enqueue(win->hwnd, id, mouse_buttons | modifiers, packed(local));
+    }
+
+    void receive(Call& c, bool wait, unsigned timeout = ~0u) {
+        if (!endpoint || constructing) {
+            stats.appkit_events += offscreen::receive(wait, timeout);
+            return;
+        }
+        publish();
+        std::vector<presentation::Input> inputs;
+        stats.appkit_events += endpoint->receive(wait, timeout, inputs);
+        for (const auto& event : inputs) route(c, event);
+    }
+
     Va next(Call& c, bool peek) {
         auto hwnd = c.arg(1);
         Word first = Word(c.arg(2)), last = Word(c.arg(3));
@@ -1696,7 +1857,7 @@ struct Gui::Impl {
             return false;
         };
         for (;;) {
-            if (have_app) stats.appkit_events += offscreen::receive(false);
+            if (have_app) receive(c, false);
             {
                 std::lock_guard lock(queue_mutex);
                 auto found = std::find_if(queue.begin(), queue.end(), match);
@@ -1704,8 +1865,14 @@ struct Gui::Impl {
                     auto event = *found;
                     c.memory.write(c.arg(0), event);
                     message_time = event.time;
+                    last_position = {event.x, event.y};
                     if (!peek || (c.arg(4) & 1)) {
                         keyboard.consume(event.id, event.w);
+                        if (event.id >= 0x200 && event.id <= 0x20e) {
+                            keyboard.keys[1] = event.w & 1 ? 128 : 0;
+                            keyboard.keys[2] = event.w & 2 ? 128 : 0;
+                            keyboard.keys[4] = event.w & 16 ? 128 : 0;
+                        }
                         queue.erase(found);
                     }
                     return peek || event.id != quit;
@@ -1769,7 +1936,7 @@ struct Gui::Impl {
             if (have_app) {
                 const auto wait = deadline == Clock::time_point::max() ? ~0u :
                     unsigned(std::chrono::ceil<events::Timers::Millis>(deadline - now).count());
-                stats.appkit_events += offscreen::receive(true, wait);
+                receive(c, true, wait);
             } else {
                 if (candidate == timers.pending.end() && commands.empty()) return fail(c, 1444, Va(-1));
                 std::unique_lock lock(queue_mutex);
@@ -2180,6 +2347,9 @@ struct Gui::Impl {
     Va invoke(std::string_view name, Call& c) {
         if (name == "PostMessageW") return post(c, c.arg(0), Word(c.arg(1)), c.arg(2), c.arg(3));
         if (!offscreen::main_thread()) return fail(c, 1444);
+        if (name == "GetCursorPos" && endpoint && c.arg(0)) { c.memory.write(c.arg(0), pointer); return 1; }
+        if (name == "GetMessagePos") return packed(last_position);
+        if (name == "GetAsyncKeyState") return keyboard.query(name, c) & 0x8000;
         if (name == "ImmGetContext") {
             if (!window(c.arg(0))) return fail(c,1400);
             return input.acquire(c.arg(0),[&] { return handle(); });
@@ -2612,7 +2782,7 @@ bool Gui::supports(std::string_view name) {
         "SetWindowSubclass", "GetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
         "SetWindowsHookExW", "CallNextHookEx", "UnhookWindowsHookEx",
         "SetScrollInfo", "GetScrollInfo", "SetScrollRange", "GetScrollRange", "GetScrollPos",
-        "SetScrollPos", "ShowScrollBar", "GetMessageTime", "GetKeyboardState", "GetKeyState",
+        "SetScrollPos", "ShowScrollBar", "GetMessageTime", "GetMessagePos", "GetKeyboardState", "GetKeyState", "GetAsyncKeyState",
         "GetKeyboardLayout", "GetKeyboardLayoutList", "GetKeyboardLayoutNameW", "MapVirtualKeyW",
         "MapVirtualKeyA", "MapVirtualKeyExW", "MapVirtualKeyExA", "ToAscii", "ToAsciiEx",
         "ToUnicode", "ToUnicodeEx",
@@ -2691,7 +2861,14 @@ bool Gui::present_window(Va window, unsigned& width, unsigned& height, bool bgra
         win->surface->write({0,y,target.right,y+1}, row);
     }
     win->surface->present();
+    impl_->publish();
     return true;
+}
+
+void Gui::show_window(bool enabled, std::shared_ptr<presentation::Endpoint> endpoint) {
+    if (impl_->have_app) throw std::logic_error("display opt-in must precede guest window creation");
+    if (enabled && !endpoint) endpoint = presentation::native_panel();
+    impl_->endpoint = enabled ? std::move(endpoint) : nullptr;
 }
 
 void Gui::script(std::vector<GuiCommand> commands) {

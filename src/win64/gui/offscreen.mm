@@ -1,4 +1,5 @@
 #include "win64/gui/offscreen.hpp"
+#include "win64/gui/presentation.hpp"
 
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
@@ -230,6 +231,7 @@ struct Surface::Impl {
     NSImageView* view{};
     CGContextRef context{};
     bool child{};
+    std::uint64_t revision{};
 
     ~Impl() {
         if (context) CGContextRelease(context);
@@ -349,8 +351,24 @@ void Surface::read(Rect r, std::span<Color> pixels) const {
     }
 }
 
+std::uint64_t Surface::revision() const { return impl_->revision; }
+
+void Surface::read_rgba(Rect r, std::span<std::byte> out, std::size_t stride) const {
+    const auto limit = area();
+    if (r.empty() || r.left < 0 || r.top < 0 || r.right > limit.right || r.bottom > limit.bottom)
+        throw std::logic_error("invalid presentation region");
+    const auto row = std::size_t(r.right-r.left)*4;
+    if (stride < row || out.size() < row || std::size_t(r.bottom-r.top-1) > (out.size()-row)/stride)
+        throw std::logic_error("short presentation destination");
+    const auto* data = static_cast<const std::byte*>(CGBitmapContextGetData(impl_->context));
+    const auto pitch = CGBitmapContextGetBytesPerRow(impl_->context);
+    for (auto y=r.top; y<r.bottom; ++y)
+        std::memcpy(out.data() + (y-r.top)*stride, data + y*pitch + 4*r.left, row);
+}
+
 void Surface::write(Rect r, std::span<const Color> pixels) {
     check_bulk(r, area(), pixels.size());
+    ++impl_->revision;
     auto* data = static_cast<std::uint8_t*>(CGBitmapContextGetData(impl_->context));
     const auto stride = CGBitmapContextGetBytesPerRow(impl_->context);
     auto* in = pixels.data();
@@ -412,6 +430,7 @@ Color Surface::pixel(int x, int y) const {
 
 void Surface::fill(Rect area, Color color) {
     if (area.empty()) return;
+    ++impl_->revision;
     set_color(impl_->context, color);
     CGContextFillRect(impl_->context, cg_rect(area));
 }
@@ -428,6 +447,7 @@ Size Surface::measure(std::u16string_view text, Style style, std::span<int> widt
 void Surface::text(std::span<const Rect> clip, int x, int y, std::u16string_view text,
                    Color ink, Color background, bool opaque, Style style) {
     if (clip.empty() || text.empty()) return;
+    ++impl_->revision;
     @autoreleasepool {
         auto context = impl_->context;
         Line shaped(text, style);
@@ -450,6 +470,7 @@ void Surface::text(std::span<const Rect> clip, int x, int y, std::u16string_view
 }
 
 void Surface::present() {
+    ++impl_->revision;
     if (!impl_->view) return;
     @autoreleasepool {
         auto snapshot = CGBitmapContextCreateImage(impl_->context);
@@ -461,3 +482,247 @@ void Surface::present() {
 }
 
 } // namespace transmute::win64::offscreen
+
+// This view belongs only to the explicitly requested mirror. All original
+// guest panels remain hidden, with the same invariant checks used by tests.
+using GuestInput = transmute::win64::presentation::Input;
+using InputKind = transmute::win64::presentation::Kind;
+
+@interface TMGuestCanvas : NSImageView <NSWindowDelegate> {
+@public
+    std::uint64_t guest;
+    unsigned pixel_width, pixel_height;
+    std::vector<GuestInput> pending;
+    NSEventModifierFlags held;
+}
+@end
+
+@implementation TMGuestCanvas
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { (void)event; return YES; }
+- (BOOL)needsPanelToBecomeKey { return YES; }
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    (void)sender;
+    pending.push_back({guest, InputKind::Close});
+    return NO; // Only the guest window procedure decides whether to close.
+}
+- (void)pointer:(NSEvent*)event action:(InputKind)kind {
+    const auto size = self.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return;
+    auto point = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!self.isFlipped) point.y = size.height - point.y;
+    auto coordinate = [](CGFloat v) { return int(std::clamp(std::floor(v), -32768., 32767.)); };
+    unsigned flags = (event.modifierFlags & NSEventModifierFlagShift ? 4u : 0u) |
+                     (event.modifierFlags & NSEventModifierFlagControl ? 8u : 0u);
+    const auto button = kind == InputKind::Down || kind == InputKind::Up ? unsigned(event.buttonNumber) : 0u;
+    GuestInput input{guest, kind, coordinate(point.x*pixel_width/size.width),
+                     coordinate(point.y*pixel_height/size.height), button, flags};
+    if (kind == InputKind::Wheel) {
+        const double scale = event.hasPreciseScrollingDeltas ? 3. : 120.;
+        auto scroll = [&](InputKind axis, double amount) {
+            input.kind = axis;
+            input.delta = int(std::clamp(std::round(scale*amount), -32768., 32767.));
+            if (input.delta) pending.push_back(input);
+        };
+        scroll(InputKind::Wheel, event.scrollingDeltaY);
+        scroll(InputKind::HorizontalWheel, -event.scrollingDeltaX);
+    } else pending.push_back(input);
+}
+- (void)mouseDown:(NSEvent*)event {
+    [self.window makeFirstResponder:self];
+    [self pointer:event action:InputKind::Down];
+}
+- (void)rightMouseDown:(NSEvent*)event { [self pointer:event action:InputKind::Down]; }
+- (void)otherMouseDown:(NSEvent*)event { [self pointer:event action:InputKind::Down]; }
+- (void)mouseUp:(NSEvent*)event { [self pointer:event action:InputKind::Up]; }
+- (void)rightMouseUp:(NSEvent*)event { [self pointer:event action:InputKind::Up]; }
+- (void)otherMouseUp:(NSEvent*)event { [self pointer:event action:InputKind::Up]; }
+- (void)mouseMoved:(NSEvent*)event { [self pointer:event action:InputKind::Move]; }
+- (void)mouseDragged:(NSEvent*)event { [self pointer:event action:InputKind::Move]; }
+- (void)rightMouseDragged:(NSEvent*)event { [self pointer:event action:InputKind::Move]; }
+- (void)otherMouseDragged:(NSEvent*)event { [self pointer:event action:InputKind::Move]; }
+- (void)scrollWheel:(NSEvent*)event { [self pointer:event action:InputKind::Wheel]; }
+
+- (void)modifiers:(NSEventModifierFlags)flags {
+    auto changed = held ^ flags;
+    auto send = [&](NSEventModifierFlags mask, unsigned key) {
+        if (changed & mask)
+            pending.push_back({guest, flags & mask ? InputKind::KeyDown : InputKind::KeyUp, 0, 0, key});
+    };
+    send(NSEventModifierFlagShift, 0x10);
+    send(NSEventModifierFlagControl, 0x11);
+    send(NSEventModifierFlagOption, 0x12);
+    send(NSEventModifierFlagCapsLock, 0x14);
+    held = flags;
+}
+- (void)windowDidResignKey:(NSNotification*)note { (void)note; [self modifiers:0]; }
+- (void)flagsChanged:(NSEvent*)event { [self modifiers:event.modifierFlags]; }
+- (void)keyboard:(NSEvent*)event down:(BOOL)down {
+    if (event.modifierFlags & NSEventModifierFlagCommand) return;
+    [self modifiers:event.modifierFlags];
+    NSString* base = event.charactersIgnoringModifiers;
+    NSString* actual = event.characters;
+    const auto ch = base.length ? [base characterAtIndex:0] : 0;
+    unsigned key{};
+    if (ch >= 'a' && ch <= 'z') key = ch - 'a' + 'A';
+    else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) key = ch;
+    else if (ch >= NSF1FunctionKey && ch <= NSF24FunctionKey) key = 0x70 + ch - NSF1FunctionKey;
+    else {
+        constexpr std::u16string_view plain = u";=,-./`[\\]'";
+        constexpr std::u16string_view shift = u":+<_>?~{|}\"";
+        constexpr unsigned codes[]{0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xc0,0xdb,0xdc,0xdd,0xde};
+        auto index = plain.find(char16_t(ch));
+        if (index == plain.npos) index = shift.find(char16_t(ch));
+        if (index != plain.npos) key = codes[index];
+        else switch (ch) {
+        case NSBackspaceCharacter: case NSDeleteCharacter: key = 8; break;
+        case NSTabCharacter: case NSBackTabCharacter: key = 9; break;
+        case NSCarriageReturnCharacter: case NSEnterCharacter: key = 13; break;
+        case 27: case 32: key = ch; break;
+        case NSPageUpFunctionKey: key = 0x21; break;
+        case NSPageDownFunctionKey: key = 0x22; break;
+        case NSEndFunctionKey: key = 0x23; break;
+        case NSHomeFunctionKey: key = 0x24; break;
+        case NSLeftArrowFunctionKey: key = 0x25; break;
+        case NSUpArrowFunctionKey: key = 0x26; break;
+        case NSRightArrowFunctionKey: key = 0x27; break;
+        case NSDownArrowFunctionKey: key = 0x28; break;
+        case NSInsertFunctionKey: key = 0x2d; break;
+        case NSDeleteFunctionKey: key = 0x2e; break;
+        default: break;
+        }
+    }
+    const auto first = actual.length ? [actual characterAtIndex:0] : 0;
+    if (!key || (first >= 128 && first < 0xf700)) {
+        if (down && !(first >= 0xf700 && first <= 0xf8ff))
+            for (NSUInteger i=0; i<actual.length; ++i)
+                pending.push_back({guest, InputKind::Character, 0, 0, [actual characterAtIndex:i]});
+        return;
+    }
+    pending.push_back({guest, down ? InputKind::KeyDown : InputKind::KeyUp, 0, 0, key, 0, 0,
+                       bool(down && event.isARepeat)});
+}
+- (void)keyDown:(NSEvent*)event { [self keyboard:event down:YES]; }
+- (void)keyUp:(NSEvent*)event { [self keyboard:event down:NO]; }
+@end
+
+namespace transmute::win64::presentation {
+namespace {
+std::uint64_t orders{};
+
+class NativePanel final : public Endpoint {
+    NSPanel* panel_{};
+    TMGuestCanvas* canvas_{};
+
+    void create_panel() {
+        // Do not call NSApplication.run or activate the hosting process.
+        // A click in this specific panel may request keyboard focus.
+        panel_ = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,1,1)
+                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                            NSWindowStyleMaskNonactivatingPanel
+                  backing:NSBackingStoreBuffered defer:YES];
+        if (!panel_) throw std::runtime_error("AppKit mirror unavailable");
+        panel_.releasedWhenClosed = NO;
+        panel_.excludedFromWindowsMenu = YES;
+        panel_.restorable = NO;
+        panel_.hidesOnDeactivate = NO;
+        panel_.floatingPanel = NO;
+        panel_.becomesKeyOnlyIfNeeded = YES;
+        panel_.acceptsMouseMovedEvents = YES;
+        panel_.animationBehavior = NSWindowAnimationBehaviorNone;
+        canvas_ = [TMGuestCanvas new];
+        canvas_.imageScaling = NSImageScaleAxesIndependently;
+        canvas_.imageFrameStyle = NSImageFrameNone;
+        panel_.contentView = canvas_;
+        panel_.delegate = canvas_;
+    }
+
+public:
+    ~NativePanel() override {
+        @autoreleasepool {
+            panel_.delegate = nil;
+            [panel_ orderOut:nil];
+            [panel_ close];
+        }
+    }
+    void publish(Frame frame) override {
+        @autoreleasepool {
+            if (!frame.window) {
+                [panel_ orderOut:nil];
+                if (canvas_) {
+                    canvas_->pending.clear();
+                    canvas_->guest = 0;
+                    canvas_.image = nil;
+                }
+                return;
+            }
+            if (!frame.width || !frame.height || frame.rgba.size()!=std::size_t(frame.width)*frame.height*4)
+                throw std::runtime_error("invalid AppKit mirror frame");
+            if (!panel_) create_panel();
+            if (canvas_->guest != frame.window || canvas_->pixel_width != frame.width ||
+                canvas_->pixel_height != frame.height) {
+                canvas_->pending.clear();
+                canvas_->guest = frame.window;
+                canvas_->pixel_width = frame.width;
+                canvas_->pixel_height = frame.height;
+                const auto available = NSScreen.mainScreen.visibleFrame.size;
+                const auto scale = std::min({1., .9*available.width/frame.width, .85*available.height/frame.height});
+                [panel_ setContentSize:NSMakeSize(std::max(1., frame.width*scale),
+                                                 std::max(1., frame.height*scale))];
+                if (!panel_.isVisible) [panel_ center];
+            }
+            auto title = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(frame.title.data())
+                                                      length:frame.title.size()];
+            panel_.title = title.length ? [@"Transmute — " stringByAppendingString:title] : @"Transmute";
+            // The producer can reuse its frame after this transaction.
+            auto data = [NSData dataWithBytes:frame.rgba.data() length:frame.rgba.size()];
+            auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+            auto space = CGColorSpaceCreateDeviceRGB();
+            auto flags = CGBitmapInfo(kCGImageAlphaPremultipliedLast) | CGBitmapInfo(kCGBitmapByteOrder32Big);
+            auto snapshot = CGImageCreate(frame.width, frame.height, 8, 32, 4*frame.width, space, flags,
+                                          provider, nullptr, false, kCGRenderingIntentDefault);
+            CGColorSpaceRelease(space);
+            CGDataProviderRelease(provider);
+            if (!snapshot) throw std::runtime_error("AppKit mirror snapshot failed");
+            canvas_.image = [[NSImage alloc] initWithCGImage:snapshot size:canvas_.bounds.size];
+            CGImageRelease(snapshot);
+            if (!panel_.isVisible) {
+                ++orders;
+                [panel_ orderFront:nil];
+            }
+            [panel_ displayIfNeeded];
+        }
+    }
+
+    unsigned receive(bool wait, unsigned timeout, std::vector<Input>& inputs) override {
+        if (!panel_ || !panel_.isVisible) return offscreen::receive(wait, timeout);
+        @autoreleasepool {
+            auto deadline = timeout == ~0u ? [NSDate distantFuture] :
+                [NSDate dateWithTimeIntervalSinceNow:timeout/1000.];
+            unsigned count{};
+            // Receive events only from this process. Never use global event
+            // monitors or send Cocoa events to any other window.
+            for (unsigned i=0; i<64 && canvas_->pending.empty(); ++i) {
+                auto event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                              untilDate:wait ? deadline : [NSDate distantPast]
+                              inMode:NSDefaultRunLoopMode dequeue:YES];
+                if (!event) break;
+                if (event.type == NSEventTypeApplicationDefined) ++count;
+                else if (event.window == panel_) {
+                    [panel_ sendEvent:event];
+                    ++count;
+                }
+                wait = false;
+            }
+            inputs.swap(canvas_->pending);
+            return count;
+        }
+    }
+};
+} // namespace
+
+std::shared_ptr<Endpoint> native_panel() { return std::make_shared<NativePanel>(); }
+std::uint64_t panel_orders() { return orders; }
+
+} // namespace transmute::win64::presentation

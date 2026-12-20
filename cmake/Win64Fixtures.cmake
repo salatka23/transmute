@@ -236,6 +236,13 @@ add_test(NAME win64_m5_scripted
         "$<TARGET_FILE:transmute-win64>" "${guest_dir}/scripted.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m5_scripted PROPERTIES TIMEOUT 60)
 
+win64_fixture(viewer SOURCE "${gui_tests}/viewer.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+add_test(NAME win64_m5_viewer
+    COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/viewer.py"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}/viewer.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m5_viewer PROPERTIES TIMEOUT 20)
+
 win64_fixture(messagebox SOURCE "${gui_tests}/messagebox.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" HEADERS "${api_header}")
 add_test(NAME win64_m5_messagebox

@@ -44,7 +44,7 @@ struct Launch {
     std::vector<GuiCommand> events;
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
-    bool trace{}, cache{}, wait_children{};
+    bool trace{}, cache{}, wait_children{}, show_window{};
 };
 
 struct ProcessStats {

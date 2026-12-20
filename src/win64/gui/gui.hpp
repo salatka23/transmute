@@ -16,6 +16,7 @@ namespace transmute::win64 {
 
 class ResourceApi;
 namespace gdi { struct Target; class Bitmaps; }
+namespace presentation { class Endpoint; }
 
 // Scalar, process-local messages for the offscreen guest queue. Class names
 // are matched at delivery so a script can span creation of new controls.
@@ -32,7 +33,7 @@ struct GuiStats {
 };
 
 // One per guest process. Constructing this object opens no application,
-// windows or native event sources. A guest window is always offscreen.
+// windows or native event sources. Guest rendering is always offscreen.
 class Gui {
 public:
     Gui();
@@ -53,6 +54,10 @@ public:
     // top-down frame into the guest's hidden backing surface synchronously.
     bool present_window(Va window, unsigned& width, unsigned& height, bool bgra,
                         std::span<const std::byte> data);
+
+    // Host-only startup opt-in. The optional endpoint can consume frames
+    // and supply input without ordering a native panel.
+    void show_window(bool enabled, std::shared_ptr<presentation::Endpoint> endpoint = {});
 
     void script(std::vector<GuiCommand> commands);
     std::size_t pending_script() const;

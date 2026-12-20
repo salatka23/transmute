@@ -169,6 +169,7 @@ int run(int argc, char** argv) {
             if (!options.events.empty()) throw std::runtime_error("duplicate event script");
             options.events = events(next());
         }
+        else if (arg == "--show-window") options.show_window = true;
         else if (arg == "--trace") options.trace = true;
         else if (arg == "--cache") options.cache = true;
         else if (arg == "--wait-children") options.wait_children = true;
@@ -181,7 +182,7 @@ int run(int argc, char** argv) {
         else if (arg == "--cwd") options.cwd = next();
         else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n"
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n"
                          "transmute-win64 --prefix DIR --prefix-reboot\n";
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
