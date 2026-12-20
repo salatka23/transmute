@@ -370,3 +370,14 @@ add_test(NAME win64_corpus_reopen
 set_tests_properties(win64_corpus_reopen PROPERTIES TIMEOUT 40)
 
 win64_test(reopen_tests runtime/reopen_tests.cpp win64_files)
+
+win64_import_library(fx_nt_pipe "${corpus_local}")
+win64_import_library(fx_win_pipe "${corpus_local}")
+win64_fixture(fx_nt_pipe SOURCE "${corpus_local}/nt_pipe.c" ENTRY entry
+    LIBS "${guest_dir}/fx_nt_pipe.lib" "${guest_dir}/fx_win_pipe.lib")
+add_test(NAME win64_corpus_nt_pipe
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/nt_pipe.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_nt_pipe.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_nt_pipe PROPERTIES TIMEOUT 40)
+
+win64_test(nt_pipe_tests runtime/nt_pipe_tests.cpp win64_runtime)

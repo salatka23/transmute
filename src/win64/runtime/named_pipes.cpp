@@ -4,6 +4,8 @@
 #include "win64/host/darwin/process.hpp"
 #include "win64/runtime/completion.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/runtime/nt_open.hpp"
+#include "win64/runtime/process.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,7 +28,8 @@ constexpr std::string_view operations[]{
     "CreateNamedPipeA","CreateNamedPipeW","ConnectNamedPipe","DisconnectNamedPipe",
     "WaitNamedPipeA","WaitNamedPipeW","CreateFileA","CreateFileW","CancelIoEx","CancelIo",
     "CreateIoCompletionPort","GetOverlappedResult","SetFileCompletionNotificationModes",
-    "FlushFileBuffers","GetNamedPipeClientProcessId","GetNamedPipeServerProcessId"
+    "FlushFileBuffers","GetNamedPipeClientProcessId","GetNamedPipeServerProcessId","GetNamedPipeInfo",
+    "NtCreateNamedPipeFile","ZwCreateNamedPipeFile"
 };
 } // namespace
 
@@ -36,13 +39,20 @@ struct Endpoint {
     Pipe::Ptr io;
     Pipe::Ptr waiting;
     bool server{}, closed{};
-    Word access{}, max_instances{}, timeout{};
+    Word direction{}, max_instances{}, timeout{}, inbound{}, outbound{}, mode{};
     CompletionPorts::Binding completion;
 };
 using End = std::shared_ptr<Endpoint>;
 struct Handle {
     End end;
     Word flags, access;
+    // On the server, bit 4 is FILE_CREATE_PIPE_INSTANCE, not write access.
+    bool writable() const { return (access & (end->server ? 2u : 6u)) != 0; }
+};
+
+struct PipeOpen {
+    bool server{}, nowait{};
+    Word access{}, flags{}, mode{}, direction{}, disposition{}, count{}, timeout{}, inbound{}, outbound{};
 };
 
 void check(Memory& memory, Va address, Va size, unsigned rights = Write) {
@@ -134,9 +144,165 @@ struct NamedPipes::Impl {
     }
 
     static void listen(Endpoint& end) {
-        auto pair = Pipe::duplex();
+        auto pair = Pipe::duplex(end.inbound,end.outbound);
+        end.inbound = pair[1]->capacity();
+        end.outbound = pair[0]->capacity();
         end.io = std::move(pair[0]);
         end.waiting = std::move(pair[1]);
+    }
+
+    Va attach(const std::u16string& key, const PipeOpen& options,
+              const std::function<void(Va,Word)>& publish = {}) {
+        const auto instances = servers(key);
+        const auto end = std::make_shared<Endpoint>();
+        end->name = key;
+        end->server = options.server;
+        end->mode = options.mode;
+        end->completion.overlapped = !(options.mode & 0x30);
+        End selected;
+        if (options.server) {
+            if (instances.empty() && options.disposition == 1) throw FileError(2,"pipe not found");
+            if (!instances.empty()) {
+                const auto& original = *instances.front();
+                if (options.disposition == 2) throw FileError(5,"pipe already exists");
+                if (original.max_instances != options.count || original.direction != options.direction ||
+                    original.timeout != options.timeout) throw FileError(5,"inconsistent pipe configuration");
+                if (instances.size() >= options.count) throw FileError(231,"pipe instance limit");
+            }
+            end->max_instances = options.count;
+            end->timeout = options.timeout;
+            end->direction = options.direction;
+            end->inbound = options.inbound;
+            end->outbound = options.outbound;
+            listen(*end);
+            end->io->nowait(options.nowait);
+        } else {
+            if (instances.empty()) throw FileError(2,"pipe not found");
+            for (const auto& server : instances) if (server->waiting) {
+                selected = server;
+                break;
+            }
+            if (!selected) throw FileError(231,"all pipe instances busy");
+            if (((options.access & 1) && !(selected->direction & 2)) ||
+                ((options.access & 6) && !(selected->direction & 1))) throw FileError(5,"wrong pipe access");
+            end->direction = selected->direction;
+            end->max_instances = selected->max_instances;
+            end->inbound = selected->inbound;
+            end->outbound = selected->outbound;
+            end->io = selected->waiting;
+        }
+        // A fault publishing an NT handle must leave the listening endpoint
+        // available, including any previously queued ConnectNamedPipe request.
+        const auto token = add({end,options.flags,options.access});
+        try { if (publish) publish(token,instances.empty() ? 2 : 1); }
+        catch (...) { handles.erase(token); throw; }
+        if (selected) selected->waiting.reset();
+        changed.notify_all();
+        return token;
+    }
+
+    std::optional<Va> native_open(std::string_view name, Call& c) {
+        constexpr Word invalid = 0xc000000d, fault = 0xc0000005, unsupported = 0xc00000bb;
+        constexpr Word denied = 0xc0000022, bad_name = 0xc0000033, bad_path = 0xc000003a;
+        const bool server = name.ends_with("CreateNamedPipeFile");
+        const bool create = name.ends_with("CreateFile");
+        const auto output = c.arg(0), io = c.arg(3);
+        auto failure = [&](Word status) -> Va {
+            try { c.memory.write(io,std::array<Va,2>{status,0}); }
+            catch (const MemoryFault&) { return fault; }
+            return status;
+        };
+        try {
+            c.memory.check_write(output,sizeof(Va));
+            c.memory.check_write(io,16);
+        } catch (const MemoryFault&) { return fault; }
+        try {
+            if (output < io+16 && io < output+8) return failure(invalid);
+            const auto object = nt_object_name(c.memory,c.arg(2));
+            if (object.root) {
+                if (!server) return std::nullopt;
+                return failure(unsupported);
+            }
+            const auto folded = fold_case(object.path);
+            constexpr std::u16string_view prefixes[]{
+                u"\\device\\namedpipe\\",u"\\??\\pipe\\",u"\\dosdevices\\pipe\\"
+            };
+            std::u16string_view tail;
+            for (const auto prefix : prefixes) if (folded.starts_with(prefix)) {
+                tail=std::u16string_view(folded).substr(prefix.size());
+                break;
+            }
+            if (!tail.data()) {
+                if (!server) return std::nullopt; // disk or another device
+                return failure(bad_path);
+            }
+            if (tail.empty() || tail.back()==u'\\' || tail.size()>247 || tail.find_first_of(u"/:")!=tail.npos)
+                return failure(bad_name);
+            for (auto rest=tail;!rest.empty();) {
+                const auto next=rest.find(u'\\');
+                const auto item=rest.substr(0,next);
+                if (item.empty() || item==u"." || item==u"..") return failure(bad_name);
+                if (next==rest.npos) break;
+                rest.remove_prefix(next+1);
+            }
+            std::u16string key=uR"(\\.\pipe\)";
+            key.append(tail);
+            PipeOpen options{};
+            options.server = server;
+            options.access = generic(Word(c.arg(1)));
+            options.flags = object.inherit;
+            const auto share = Word(c.arg(create ? 6 : 4));
+            const auto flags = Word(c.arg(server ? 6 : create ? 8 : 5));
+            if (share>7 || (flags & 0x30)==0x30 || ((flags & 0x30) && !(options.access & 0x100000)))
+                return failure(invalid);
+            if (flags & ~0x72u) return failure(unsupported);
+            options.mode = flags & 0x32;
+            if (server) {
+                const auto type=Word(c.arg(7)), read_mode=Word(c.arg(8)), completion=Word(c.arg(9));
+                options.disposition=Word(c.arg(5));
+                options.count=Word(c.arg(10));
+                if (!share || share>3 || !options.count || type>3 || read_mode>1 || completion>1 ||
+                    options.disposition<1 || options.disposition>3 || (read_mode && !(type & 1)))
+                    return failure(invalid);
+                if (type & 1) return failure(unsupported); // message pipes require message boundaries
+                options.nowait = completion;
+                options.inbound = Word(c.arg(11));
+                options.outbound = Word(c.arg(12));
+                options.timeout = 50;
+                if (const auto address=c.arg(13)) {
+                    const auto time=c.memory.read<std::int64_t>(address);
+                    if (time>0) return failure(invalid);
+                    const auto ms=(Va{0}-Va(time)+9999)/10000;
+                    if (ms) options.timeout=Word(std::min<Va>(ms,UINT32_MAX-1));
+                }
+                // The native share mask specifies the direction offered to
+                // the client, the inverse of the server's data rights.
+                options.direction = ((share & 1)<<1) | ((share & 2)>>1);
+                if ((options.access & 3) & ~options.direction) return failure(denied);
+            } else if (create) {
+                const auto disposition = Word(c.arg(7));
+                if (disposition!=1 && disposition!=3) return failure(invalid);
+                if (Word(c.arg(10)) || (c.arg(4) && c.memory.read<Va>(c.arg(4)))) return failure(unsupported);
+            }
+            if (stopping) return failure(status_cancelled);
+            attach(key,options,[&](Va token,Word information) {
+                c.memory.write(io,std::array<Va,2>{0,information});
+                c.memory.write(output,token);
+            });
+            return 0;
+        } catch (const NtObjectError& e) { return failure(e.code); }
+          catch (const MemoryFault&) { return failure(fault); }
+          catch (const std::bad_alloc&) { return failure(0xc0000017); }
+          catch (const FileError& e) {
+              switch (e.code) {
+              case 2: return failure(0xc0000034);
+              case 4: return failure(0xc000011f);
+              case 5: return failure(denied);
+              case 8: return failure(0xc0000017);
+              case 231: return failure(server ? 0xc00000ab : 0xc00000ac);
+              default: return failure(invalid);
+              }
+          }
     }
 
     std::optional<Va> open(Lock& lock, std::string_view name, Call& c) {
@@ -171,45 +337,31 @@ struct NamedPipes::Impl {
             return 1;
         }
         const auto access = Word(c.arg(1));
-        auto end = std::make_shared<Endpoint>();
-        end->name = key;
+        PipeOpen options{};
+        options.server = !client;
         if (!client) {
             const auto mode = Word(c.arg(2));
             const auto count = Word(c.arg(3));
             if (!count || count > 255 || !(access & 3)) throw FileError(87,"invalid pipe configuration");
             if ((mode & ~9u) || (access & ~(0xc00c0003u)))
                 throw FileError(50,"unsupported pipe mode");
-            if (!instances.empty() && (access & first_instance)) throw FileError(5,"pipe already exists");
-            if (!instances.empty() && instances.front()->max_instances != count)
-                throw FileError(5,"inconsistent instance count");
-            if (instances.size() >= count) throw FileError(231,"pipe instance limit");
-            end->server = true;
-            end->max_instances = count;
-            end->timeout = Word(c.arg(6)) ? Word(c.arg(6)) : 50;
-            end->access = (access & 1 ? read_access : 0) | (access & 2 ? write_access : 0);
-            end->completion.overlapped = access & flag_overlapped;
-            listen(*end);
-            end->io->nowait(mode & 1);
-            const auto token = add({end,attributes(c,7),end->access});
-            changed.notify_all();
-            return token;
+            options.direction = access & 3;
+            options.disposition = access & first_instance ? 2 : 3;
+            options.count = count == 255 ? UINT32_MAX : count;
+            options.timeout = Word(c.arg(6)) ? Word(c.arg(6)) : 50;
+            options.inbound = Word(c.arg(5));
+            options.outbound = Word(c.arg(4));
+            options.access = (access & 1 ? read_access : 0) | (access & 2 ? write_access : 0);
+            options.mode = (access & flag_overlapped ? 0u : 0x20u) | (access & 0x80000000u ? 2u : 0u);
+            options.nowait = mode & 1;
+            options.flags = attributes(c,7);
+        } else {
+            if (Word(c.arg(4)) != 3) throw FileError(87,"pipe requires OPEN_EXISTING");
+            options.access = generic(access);
+            options.mode = Word(c.arg(5)) & flag_overlapped ? 0 : 0x20;
+            options.flags = attributes(c,3);
         }
-        if (Word(c.arg(4)) != 3) throw FileError(87,"pipe requires OPEN_EXISTING");
-        if (instances.empty()) throw FileError(2,"pipe not found");
-        for (const auto& server : instances) {
-            if (!server->waiting) continue;
-            end->access = generic(access);
-            if (((end->access & 1) && !(server->access & 2)) ||
-                ((end->access & 6) && !(server->access & 1))) throw FileError(5,"wrong pipe access");
-            end->max_instances = server->max_instances;
-            end->completion.overlapped = Word(c.arg(5)) & flag_overlapped;
-            end->io = server->waiting;
-            const auto token = add({end,attributes(c,3),end->access});
-            server->waiting.reset();
-            changed.notify_all();
-            return token;
-        }
-        throw FileError(231,"all pipe instances busy");
+        return attach(key,options);
     }
 
     bool advance(Request& request) {
@@ -298,7 +450,7 @@ struct NamedPipes::Impl {
         if (connect && !h.end->server) throw FileError(6,"not a pipe server");
         if (connect && !h.end->waiting) throw FileError(connected,"pipe already connected");
         if (kind == Kind::Read && !(h.access & 1)) throw FileError(5,"pipe read denied");
-        if (kind == Kind::Write && !(h.access & 6)) throw FileError(5,"pipe write denied");
+        if (kind == Kind::Write && !h.writable()) throw FileError(5,"pipe write denied");
         if (count) c.memory.write(count,Word{});
         check(c.memory,buffer,length,kind == Kind::Read ? Write : Read);
         Request request{h.end,&c.memory,kind,c.arg(0),overlap,buffer,length};
@@ -389,6 +541,17 @@ struct NamedPipes::Impl {
             return 1;
         }
         if (name == "GetFileType") return 3;
+        if (name == "GetNamedPipeInfo") {
+            if (!(h.access & 1) && !(h.writable() && (h.access & 0x80)))
+                throw FileError(5,"pipe attributes access denied");
+            const std::array<Word,4> values{Word(ep.server),ep.outbound,ep.inbound,
+                                            std::min(255u,ep.max_instances)};
+            for (unsigned i=1;i<=values.size();++i)
+                if (c.arg(i)) m.check_write(c.arg(i),sizeof(Word));
+            for (unsigned i=1;i<=values.size();++i)
+                if (c.arg(i)) m.write(c.arg(i),values[i-1]);
+            return 1;
+        }
         if (name == "CreateIoCompletionPort") {
             if (!ports) throw FileError(50,"completion ports unavailable");
             return ports->create(c,&ep.completion);
@@ -419,7 +582,7 @@ struct NamedPipes::Impl {
             if (ep.waiting) throw FileError(233,"not connected");
             // Both named ends originate in this same guest process. The
             // child inherits an existing end instead of opening a new one.
-            m.write(c.arg(1),darwin::guest_process_id());
+            m.write(c.arg(1),ProcessApi::current_id());
             return 1;
         }
         if (name == "ConnectNamedPipe") return issue(lock,c,h,Kind::Connect);
@@ -488,22 +651,44 @@ struct NamedPipes::Impl {
         }
         if (name == "NtQueryInformationFile" || name == "NtQueryVolumeInformationFile") {
             const auto kind = Word(c.arg(4));
-            std::array<Word,2> result{};
+            const auto finish = [&](Word status,Word size=0)->Va {
+                m.write(c.arg(1),std::array<Va,2>{status,size});
+                return status;
+            };
+            m.check_write(c.arg(1),16);
+            std::array<Word,10> result{};
             Word length = 4;
             if (name == "NtQueryVolumeInformationFile" && kind == 4) {
-                result[0] = 0x11;
+                result[0] = 0x11; // FILE_DEVICE_NAMED_PIPE
                 length = 8;
             } else if (name == "NtQueryInformationFile" && kind == 8) result[0] = h.access;
-            else if (name == "NtQueryInformationFile" && kind == 16)
-                result[0] = ep.completion.overlapped ? 0 : 0x20;
+            else if (name == "NtQueryInformationFile" && kind == 16) result[0] = ep.mode;
             else if (name == "NtQueryInformationFile" && kind == 23) {
                 result[1] = ep.io->nowait();
                 length = 8;
-            } else return 0xc0000003u;
-            if (Word(c.arg(3)) < length) return 0xc0000004u;
+            } else if (name == "NtQueryInformationFile" && kind == 24) {
+                // MS-FSCC FilePipeLocalInformation. The quotas have a fixed
+                // server perspective; availability depends on the caller's end.
+                length = 40;
+                if (Word(c.arg(3)) < length) return finish(0xc0000004u);
+                Word state = ep.waiting ? 2 : 3;
+                Word available{};
+                if (!ep.waiting) {
+                    try { available = Word(ep.io->peek(nullptr,0).second); }
+                    catch (const FileError& e) {
+                        if (e.code != 109) throw;
+                        state = 4; // closing, peer has drained and disconnected
+                    }
+                }
+                const auto quota = ep.server ? ep.outbound : ep.inbound;
+                const auto queued = ep.io->queued();
+                const auto remaining = queued < quota ? quota - Word(queued) : 0u;
+                result = {0,ep.direction-1,ep.max_instances,Word(servers(ep.name).size()),
+                          ep.inbound,available,ep.outbound,remaining,state,Word(ep.server)};
+            } else return finish(0xc0000003u);
+            if (Word(c.arg(3)) < length) return finish(0xc0000004u);
             m.write(c.arg(2),result.data(),length);
-            m.write(c.arg(1),std::array<Va,2>{0,length});
-            return 0;
+            return finish(0,length);
         }
         throw FileError(6,"invalid named pipe operation");
     }
@@ -531,30 +716,40 @@ void NamedPipes::request_stop() {
 std::shared_ptr<Pipe> NamedPipes::redirect(Va token, bool input) {
     std::lock_guard lock(impl_->mutex);
     const auto& handle = impl_->get(token);
-    if (!(handle.flags & 1) || !(handle.access & (input ? 1 : 6)))
+    if (!(handle.flags & 1) || !(input ? (handle.access & 1) != 0 : handle.writable()))
         throw FileError(6,"pipe cannot be inherited for requested direction");
     if (handle.end->waiting) throw FileError(233,"pipe is not connected");
     return handle.end->io;
 }
 
 bool NamedPipes::supports(std::string_view name) {
-    return std::ranges::find(operations,name) != std::end(operations);
+    return nt_open_service(name) || std::ranges::find(operations,name) != std::end(operations);
 }
 
 std::optional<Va> NamedPipes::dispatch(std::string_view name, Call& c) {
+    if (nt_open_service(name) || name=="NtCreateNamedPipeFile" || name=="ZwCreateNamedPipeFile") {
+        Impl::Lock lock(impl_->mutex);
+        return impl_->native_open(name,c);
+    }
     const bool open = name.starts_with("CreateNamedPipe") || name.starts_with("WaitNamedPipe") ||
                       name == "CreateFileW" || name == "CreateFileA";
     if (!open && !owns(c.arg(name == "DuplicateHandle" ? 1 : 0))) return std::nullopt;
+    const bool native_query = name=="NtQueryInformationFile" || name=="NtQueryVolumeInformationFile";
     try {
         Impl::Lock lock(impl_->mutex);
         if (impl_->stopping) throw FileError(aborted,"process terminating");
         if (open) return impl_->open(lock,name,c);
         return impl_->invoke(lock,name,c);
-    } catch (const FileError& e) { c.error(e.code); }
-    catch (const MemoryFault&) { c.error(998); }
-    catch (const std::bad_alloc&) { c.error(8); }
-    if (name == "NtQueryInformationFile" || name == "NtQueryVolumeInformationFile")
-        return c.error() == 998 ? 0xc0000005u : 0xc0000008u;
+    } catch (const FileError& e) {
+        if (native_query) return e.code == 998 ? 0xc0000005u : 0xc0000008u;
+        c.error(e.code);
+    } catch (const MemoryFault&) {
+        if (native_query) return 0xc0000005u;
+        c.error(998);
+    } catch (const std::bad_alloc&) {
+        if (native_query) return 0xc0000017u;
+        c.error(8);
+    }
     return name.starts_with("Create") && name != "CreateIoCompletionPort" ? UINT64_MAX : 0;
 }
 

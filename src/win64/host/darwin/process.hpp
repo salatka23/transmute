@@ -47,9 +47,10 @@ private:
 class Pipe {
 public:
     using Ptr = std::shared_ptr<Pipe>;
-    static std::array<Ptr, 2> create();
-    static std::array<Ptr, 2> duplex();
-    static Ptr inherited_stdin();
+    static std::array<Ptr, 2> create(unsigned capacity_hint = 0);
+    static std::array<Ptr, 2> duplex(unsigned inbound = 0, unsigned outbound = 0);
+    unsigned capacity() const;
+    static Ptr inherited_stream(unsigned index);
     static unsigned standard_type(unsigned index);
     ~Pipe();
     Pipe(const Pipe&) = delete;

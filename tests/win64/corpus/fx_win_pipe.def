@@ -1,0 +1,19 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CreatePipe
+    CreateNamedPipeW
+    CreateFileW
+    ConnectNamedPipe
+    DisconnectNamedPipe
+    WaitNamedPipeW
+    GetOverlappedResult
+    CancelIoEx
+    GetHandleInformation
+    GetNamedPipeInfo
+    ReadFile
+    WriteFile
+    CloseHandle
+    GetModuleHandleW
+    GetProcAddress
+    GetLastError
+    SetLastError

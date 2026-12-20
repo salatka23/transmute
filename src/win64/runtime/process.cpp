@@ -71,7 +71,7 @@ constexpr std::string_view names[]{
     "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId",
     "GetStartupInfoW", "GetStartupInfoA", "WaitForSingleObject", "WaitForSingleObjectEx",
     "CloseHandle", "ReadFile", "WriteFile", "GetFileType",
-    "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
+    "GetNamedPipeInfo", "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
     "NtQueryInformationFile", "NtQueryVolumeInformationFile"
 };
 
@@ -133,7 +133,7 @@ void check_image(File& file) {
 }
 
 Va stream_information(std::string_view name, Call& call, unsigned type, bool reader, Dword access,
-                      bool nowait = false) {
+                      const Pipe::Ptr& pipe = {}) {
     constexpr Dword bad_class = 0xc0000003u, bad_length = 0xc0000004u, bad_address = 0xc0000005u;
     auto finish = [&](Dword code, Dword size = 0) -> Va {
         call.memory.write(call.arg(1),std::array<Va,2>{code,size});
@@ -141,7 +141,7 @@ Va stream_information(std::string_view name, Call& call, unsigned type, bool rea
     };
     try {
         const auto kind = Dword(call.arg(4));
-        std::array<Dword,2> result{};
+        std::array<Dword,10> result{};
         Dword length = 4;
         if (name == "NtQueryVolumeInformationFile") {
             if (kind != 4) return finish(bad_class);
@@ -155,13 +155,32 @@ Va stream_information(std::string_view name, Call& call, unsigned type, bool rea
             result[0] = 0x20;
         } else if (kind == 23 && type == 3) {
             // FilePipeInformation. ReadMode is byte, CompletionMode is per endpoint.
-            result[1] = nowait;
+            result[1] = pipe && pipe->nowait();
             length = 8;
+        } else if (kind == 24 && type == 3) {
+            // FilePipeLocalInformation describes an anonymous pipe as a
+            // single inbound byte stream. Its read end is the server.
+            length = sizeof(result);
+            if (Dword(call.arg(3)) < length) return finish(bad_length);
+            const auto quota = pipe ? pipe->capacity() : 0u;
+            Dword available{}, remaining{}, state = 3;
+            if (pipe && reader) {
+                try { available = Dword(pipe->peek(nullptr,0).second); }
+                catch (const FileError& e) {
+                    if (e.code != 109) throw;
+                    state = 4;
+                }
+            } else if (pipe) {
+                const auto queued = pipe->queued();
+                if (queued < quota) remaining = quota - Dword(queued);
+            }
+            result = {0,0,1,1,quota,available,0,remaining,state,Dword(reader)};
         } else return finish(bad_class);
         if (Dword(call.arg(3)) < length) return finish(bad_length);
         call.memory.write(call.arg(2),result.data(),length);
         return finish(0,length);
     } catch (const MemoryFault&) { return bad_address; }
+    catch (const FileError&) { return 0xc0000008u; }
 }
 
 Va write_standard(Call& call, unsigned stream) {
@@ -240,7 +259,7 @@ struct ProcessApi::Impl {
     std::map<Dword, std::weak_ptr<darwin::Child>> children;
     darwin::Identifiers identifiers;
     Va next{first_handle};
-    Pipe::Ptr input = Pipe::inherited_stdin();
+    Pipe::Ptr input = Pipe::inherited_stream(0);
     // Guest handle state must never close or modify the runner's file descriptors.
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
     std::array<Va,3> assigned{0x100,0x101,0x102};
@@ -488,7 +507,7 @@ struct ProcessApi::Impl {
         if (reader < writer + sizeof(Va) && writer < reader + sizeof(Va))
             throw FileError(87, "overlapping pipe handle outputs");
         auto flags = inheritance(m, call.arg(2));
-        auto pair = Pipe::create();
+        auto pair = Pipe::create(Dword(call.arg(3)));
         auto a = add({pair[0], {}, flags});
         Va b{};
         try {
@@ -604,26 +623,31 @@ struct ProcessApi::Impl {
         if (Console::supports(name) && !get(handle).console)
             throw FileError(6,"handle is not attached to a console");
         if (name == "NtQueryInformationFile" || name == "NtQueryVolumeInformationFile") {
+            auto standard_pipe = [&](unsigned index) -> Pipe::Ptr {
+                if (!index) return input;
+                return call.arg(4)==24 ? Pipe::inherited_stream(index) : nullptr;
+            };
             if (handle >= 0x100 && handle <= 0x102) {
                 const auto index = unsigned(handle - 0x100);
                 if (!standard[index]) return 0xc0000008u;
                 return stream_information(name,call,Pipe::standard_type(index),!index,UINT32_MAX,
-                                          !index && input && input->nowait());
+                                          standard_pipe(index));
             }
             if (handle < first_handle || handle >= handle_limit) return std::nullopt;
             const auto it = handles.find(handle);
             if (it == handles.end()) return 0xc0000008u;
             const auto& object = it->second;
             if (object.console)
-                return stream_information(name,call,2,object.device == Console::Device::input,object.access,false);
+                return stream_information(name,call,2,object.device == Console::Device::input,object.access);
             if (object.stream >= 0)
                 return stream_information(name,call,Pipe::standard_type(object.stream),!object.stream,object.access,
-                                          !object.stream && input && input->nowait());
+                                          standard_pipe(object.stream));
             if (object.pipe)
-                return stream_information(name,call,3,object.pipe->readable(),object.access,object.pipe->nowait());
+                return stream_information(name,call,3,object.pipe->readable(),object.access,object.pipe);
             return 0xc0000008u;
         }
-        if (name == "SetNamedPipeHandleState" || name.starts_with("GetNamedPipeHandleState")) {
+        if (name == "GetNamedPipeInfo" || name == "SetNamedPipeHandleState" ||
+            name.starts_with("GetNamedPipeHandleState")) {
             int index = -1;
             Dword access = UINT32_MAX;
             Pipe::Ptr pipe;
@@ -640,6 +664,17 @@ struct ProcessApi::Impl {
                 if (Pipe::standard_type(index) != 3) throw FileError(6,"not a pipe");
                 if (!index) pipe = input;
             } else if (!pipe) throw FileError(6,"not a pipe");
+            if (name == "GetNamedPipeInfo") {
+                if (!(access & 0x90000081u)) throw FileError(5,"missing pipe attributes");
+                if (index > 0) pipe = Pipe::inherited_stream(index);
+                const auto server = index >= 0 ? !index : pipe->readable();
+                const std::array<Dword,4> values{Dword(server),0,pipe ? pipe->capacity() : 0u,1};
+                for (unsigned i=1; i<=values.size(); ++i)
+                    if (call.arg(i)) call.memory.check_write(call.arg(i),sizeof(Dword));
+                for (unsigned i=1; i<=values.size(); ++i)
+                    if (call.arg(i)) call.memory.write(call.arg(i),values[i-1]);
+                return 1;
+            }
             if (name == "SetNamedPipeHandleState") {
                 if (!(access & 0x50000100u)) throw FileError(5,"missing write attributes");
                 // Local anonymous pipes have byte mode and no network collection settings.

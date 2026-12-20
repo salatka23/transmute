@@ -240,7 +240,16 @@ std::pair<std::uint32_t,int> Identifiers::process(Files& files) {
     return {id,fd_};
 }
 
-std::array<Pipe::Ptr, 2> Pipe::create() {
+// The requested size is a hint. Keep both socket endpoints consistent and
+// report the actual Darwin quota, bounded independently of guest input.
+static void pipe_quota(unsigned requested, int from, int to) {
+    if (!requested) return;
+    const int size=static_cast<int>(std::clamp(requested,4096u,262144u));
+    if (setsockopt(from,SOL_SOCKET,SO_SNDBUF,&size,sizeof size) ||
+        setsockopt(to,SOL_SOCKET,SO_RCVBUF,&size,sizeof size)) fail("set pipe quota");
+}
+
+std::array<Pipe::Ptr, 2> Pipe::create(unsigned capacity_hint) {
     // A one-way local stream provides a real non-consuming MSG_PEEK. Keeping
     // prefetched bytes in this process would hide them from inherited readers.
     int raw[2];
@@ -250,10 +259,11 @@ std::array<Pipe::Ptr, 2> Pipe::create() {
     if (fcntl(raw[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(raw[1], F_SETFD, FD_CLOEXEC) < 0 ||
         shutdown(raw[0], SHUT_WR) ||
         setsockopt(raw[1], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled))) fail("configure pipe");
+    pipe_quota(capacity_hint,raw[1],raw[0]);
     return {Ptr(new Pipe(fds[0].release(), true)), Ptr(new Pipe(fds[1].release(), false))};
 }
 
-std::array<Pipe::Ptr, 2> Pipe::duplex() {
+std::array<Pipe::Ptr, 2> Pipe::duplex(unsigned inbound, unsigned outbound) {
     // This pair has no filesystem name, listener or externally reachable
     // endpoint. Only an explicit child stdio redirect receives a descriptor.
     int raw[2];
@@ -264,7 +274,16 @@ std::array<Pipe::Ptr, 2> Pipe::duplex() {
         if (fcntl(fd,F_SETFD,FD_CLOEXEC) < 0 ||
             setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&enabled,sizeof enabled)) fail("configure duplex pipe");
     }
+    pipe_quota(inbound,raw[1],raw[0]);
+    pipe_quota(outbound,raw[0],raw[1]);
     return {Ptr(new Pipe(fds[0].release(),true,true)),Ptr(new Pipe(fds[1].release(),true,true))};
+}
+
+unsigned Pipe::capacity() const {
+    int bytes{};
+    socklen_t length=sizeof bytes;
+    if (getsockopt(fd_,SOL_SOCKET,writable_ ? SO_SNDBUF : SO_RCVBUF,&bytes,&length)) fail("pipe buffer capacity");
+    return static_cast<unsigned>(std::max(bytes,0));
 }
 
 void Pipe::disconnect() noexcept { shutdown(fd_,SHUT_RDWR); }
@@ -314,9 +333,11 @@ unsigned Pipe::standard_type(unsigned index) {
     return S_ISREG(st.st_mode) ? 1 : 0;
 }
 
-Pipe::Ptr Pipe::inherited_stdin() {
-    if (!runner_child() || standard_type(0) != 3) return {};
-    return Ptr(new Pipe(duplicate(STDIN_FILENO).release(), true));
+Pipe::Ptr Pipe::inherited_stream(unsigned index) {
+    if (!runner_child() || index >= 3) return {};
+    struct stat status{};
+    if (fstat(static_cast<int>(index),&status) || !S_ISSOCK(status.st_mode)) return {};
+    return Ptr(new Pipe(duplicate(static_cast<int>(index)).release(), !index));
 }
 
 Pipe::~Pipe() { close(fd_); }

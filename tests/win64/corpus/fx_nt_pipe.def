@@ -1,0 +1,9 @@
+LIBRARY ntdll.dll
+EXPORTS
+    NtCreateNamedPipeFile
+    NtCreateFile
+    NtOpenFile
+    NtReadFile
+    NtWriteFile
+    NtQueryInformationFile
+    NtClose

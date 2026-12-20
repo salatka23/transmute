@@ -15,7 +15,7 @@ constexpr Word directory=1,sync_alert=16,sync_nonalert=32,non_directory=64,delet
 constexpr Word synchronize=0x100000,remove_access=0x10000;
 constexpr Word sync_bits=sync_alert|sync_nonalert;
 constexpr Word created=2,opened=1,overwritten=3,superseded=0;
-struct Status { Word code; };
+using Status = NtObjectError;
 
 Word ntstatus(Word error,bool regular) {
     switch (error) {
@@ -40,14 +40,7 @@ Word ntstatus(Word error,bool regular) {
     }
 }
 
-struct Name {
-    Va root;
-    std::u16string path;
-    bool inherit;
-};
-
 std::u16string object_path(std::u16string_view name,bool relative) {
-    if (name.empty() || name.find(u'\0')!=name.npos) throw Status{bad_name};
     if (name.find(u'/')!=name.npos) throw Status{bad_path};
     if (relative) {
         if (name.front()==u'\\' || name.find(u':')!=name.npos) throw Status{bad_path};
@@ -79,7 +72,9 @@ std::u16string object_path(std::u16string_view name,bool relative) {
     return relative ? std::u16string(name) : u"C:\\"+std::u16string(name);
 }
 
-Name object_name(Memory& memory,Va address) {
+} // namespace
+
+NtObjectName nt_object_name(const Memory& memory,Va address) {
     // Capture the complete counted structures before opening anything. Neither
     // MaximumLength nor a NUL in memory can extend the specified byte count.
     struct Object { Word length,pad; Va root,name; Word flags,pad2; Va security,qos; };
@@ -95,10 +90,9 @@ Name object_name(Memory& memory,Va address) {
     if (!text.size || (text.size & 1) || text.size>text.capacity) throw Status{bad_name};
     std::u16string name(text.size/2,u'\0');
     memory.read(text.text,name.data(),text.size);
-    return {object.root,object_path(name,object.root!=0),bool(object.flags & 2)};
+    if (name.find(u'\0')!=name.npos) throw Status{bad_name};
+    return {object.root,std::move(name),bool(object.flags & 2)};
 }
-
-} // namespace
 
 bool nt_open_service(std::string_view name) {
     return name=="NtOpenFile" || name=="NtCreateFile" || name=="ZwOpenFile" || name=="ZwCreateFile";
@@ -122,7 +116,8 @@ Va nt_open_call(Files& files,std::string_view name,Call& c,Word access,
     } catch (const MemoryFault&) { return bad_memory; }
     try {
         if (output<result+16 && result<output+8) throw Status{invalid};
-        auto object=object_name(c.memory,c.arg(2));
+        auto object=nt_object_name(c.memory,c.arg(2));
+        object.path=object_path(object.path,object.root!=0);
         if (access & 0x02000000u) access=(access & ~0x02000000u)|0x1f01ffu; // MAXIMUM_ALLOWED
         const Word share=Word(c.arg(create ? 6 : 4));
         const Word disposition=create ? Word(c.arg(7)) : 1;

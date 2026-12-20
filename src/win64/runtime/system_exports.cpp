@@ -112,6 +112,7 @@ bool Runtime::system_export(Name library, Name name) {
     const bool nt = library == "ntdll.dll";
     if (name=="NtClose" || name=="ZwClose") return nt;
     if (name=="ZwOpenFile" || name=="ZwCreateFile") return nt && FileApi::supports(name);
+    if (name=="ZwCreateNamedPipeFile") return nt && ProcessApi::supports(name);
     constexpr Name strings[]{
         "memcpy","memmove","memset","memcmp","strlen","wcslen","strcmp","wcscmp","wcsstr"
     };
