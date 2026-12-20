@@ -6,11 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <list>
 #include <map>
 #include <mutex>
 #include <set>
 #include <span>
+#include <thread>
 
 namespace transmute::win64 {
 namespace {
@@ -22,7 +25,9 @@ constexpr Dword query_value = 1, set_value = 2, create_sub_key = 4, enumerate_su
 constexpr Dword all_access = 0xf003f;
 constexpr std::size_t state_limit = 64 * 1024 * 1024;
 constexpr Dword legacy_format = 0x31475254; // TRG1 stored case-folded names only
-constexpr Dword format = 0x32475254; // TRG2 adds spelling, key classes and modification time
+constexpr Dword named_format = 0x32475254; // TRG2 adds spelling, key classes and modification time
+constexpr Dword format = 0x33475254; // TRG3 adds notification counters
+constexpr Dword key_notify = 16, change_name = 1, last_set = 4, thread_agnostic = 0x10000000;
 constexpr std::string_view paired[]{
     "RegOpenKey", "RegOpenKeyEx", "RegCreateKey", "RegCreateKeyEx", "RegSetValueEx",
     "RegEnumKey", "RegEnumKeyEx", "RegEnumValue", "RegQueryInfoKey", "RegQueryValue", "RegSetValue",
@@ -30,7 +35,7 @@ constexpr std::string_view paired[]{
 };
 
 std::string_view operation(std::string_view name) {
-    if (name == "RegCloseKey" || name == "RegFlushKey") return name;
+    if (name == "RegCloseKey" || name == "RegFlushKey" || name == "RegNotifyChangeKeyValue") return name;
     if (!name.ends_with('A') && !name.ends_with('W')) return {};
     name.remove_suffix(1);
     return std::ranges::find(paired, name) == std::end(paired) ? std::string_view{} : name;
@@ -58,15 +63,19 @@ Va file_time() {
     return unix_epoch + std::chrono::duration_cast<Tick>(elapsed).count();
 }
 
+struct Revision {
+    Va names{}, values{};
+};
+
 struct Key {
     Va id;
     std::u16string name, category;
     Va modified;
+    Revision local, tree;
     std::map<std::u16string, Value> values;
 
     Key(Va id, std::u16string_view name, std::u16string_view category = {}, Va time = unix_epoch)
         : id(id), name(name), category(category), modified(time) {}
-    void touch() { modified = file_time(); }
 };
 
 struct OpenKey {
@@ -141,7 +150,7 @@ struct Store {
         }
         Reader r{bytes};
         const auto version = r.scalar<Dword>();
-        if (version != format && version != legacy_format) corrupt();
+        if (version != format && version != named_format && version != legacy_format) corrupt();
         next_id = r.scalar<Va>();
         std::set<Va> identities;
         auto count = r.scalar<Dword>();
@@ -150,12 +159,16 @@ struct Store {
             const auto id = r.scalar<Va>();
             if (!id || id >= next_id || !identities.insert(id).second) corrupt();
             const auto leaf = path.substr(path.rfind(u'\\') + 1);
-            auto display = version == format ? r.name() : leaf;
-            auto category = version == format ? r.name() : std::u16string{};
-            auto modified = version == format ? r.scalar<Va>() : unix_epoch;
+            auto display = version != legacy_format ? r.name() : leaf;
+            auto category = version != legacy_format ? r.name() : std::u16string{};
+            auto modified = version != legacy_format ? r.scalar<Va>() : unix_epoch;
             if (display.empty() || fold_case(display) != leaf || !modified) corrupt();
             auto [key, inserted] = keys.try_emplace(std::move(path), id,display,category,modified);
             if (!inserted) corrupt();
+            if (version==format) {
+                key->second.local = {r.scalar<Va>(),r.scalar<Va>()};
+                key->second.tree = {r.scalar<Va>(),r.scalar<Va>()};
+            }
             auto values = r.scalar<Dword>();
             for (Dword j = 0; j < values; ++j) {
                 auto name = r.name();
@@ -189,12 +202,35 @@ struct Store {
             w.name(key.name);
             w.name(key.category);
             w.scalar(key.modified);
+            w.scalar(key.local.names);
+            w.scalar(key.local.values);
+            w.scalar(key.tree.names);
+            w.scalar(key.tree.values);
             w.scalar(Dword(key.values.size()));
             for (const auto& [folded, value] : key.values) {
                 w.name(value.name);
                 w.scalar(value.type);
                 w.blob(value.data.data(), value.data.size());
             }
+        }
+    }
+
+    // Separate name and value counters survive identical writes, coalesced
+    // directory notifications and a child creating and deleting the same
+    // value before the parent sees the commit. Propagate only tree counters.
+    void change(std::u16string path, Dword filter) {
+        auto& key = keys.at(path);
+        key.modified = file_time();
+        auto bump = [&](Revision& revision) {
+            if (filter & change_name) ++revision.names;
+            if (filter & last_set) ++revision.values;
+        };
+        bump(key.local);
+        for (;;) {
+            bump(keys.at(path).tree);
+            const auto part = path.rfind(u'\\');
+            if (part==path.npos) return;
+            path.resize(part);
         }
     }
 
@@ -224,7 +260,7 @@ struct Store {
                 if (!create) throw FileError(2, "key not found");
                 base.require(create_sub_key);
                 if (next_id == UINT64_MAX) throw FileError(8, "registry key ids exhausted");
-                keys.at(full.substr(0,parent)).touch();
+                change(full.substr(0,parent),change_name);
                 keys.try_emplace(full, next_id++,part,path.empty() ? category : std::u16string_view{},file_time());
                 created = true;
             }
@@ -237,15 +273,18 @@ struct Store {
         auto key = open(base, subkey, 0, false).first;
         auto prefix = key.path + u"\\";
         auto next = keys.lower_bound(prefix);
+        bool removed = false;
         while (next != keys.end() && next->first.starts_with(prefix)) {
             if (!tree) throw FileError(5, "key has subkeys");
             next = keys.erase(next);
+            removed = true;
         }
         if (subkey.empty()) {
-            keys.at(key.path).values.clear();
-            keys.at(key.path).touch();
+            auto& values = keys.at(key.path).values;
+            change(key.path,(removed ? change_name : 0) | (values.empty() ? 0 : last_set));
+            values.clear();
         } else {
-            keys.at(key.path.substr(0,key.path.rfind(u'\\'))).touch();
+            change(key.path.substr(0,key.path.rfind(u'\\')),change_name);
             keys.erase(key.path);
         }
     }
@@ -401,6 +440,158 @@ struct Registry::Impl {
     Expand expand;
     Impl(Files& files, Expand fn) : files(files), expand(std::move(fn)) {}
 
+    struct Watch {
+        Va token, teb;
+        Dword filter;
+        bool subtree;
+        OpenKey key;
+        Revision baseline;
+        Event signal;
+        bool done{};
+        unsigned error{};
+
+        bool changed(const Store& store) const {
+            const auto it = store.keys.find(key.path);
+            if (it==store.keys.end() || it->second.id!=key.id) return true;
+            const auto& now = subtree ? it->second.tree : it->second.local;
+            return ((filter & change_name) && baseline.names!=now.names) ||
+                   ((filter & last_set) && baseline.values!=now.values);
+        }
+    };
+
+    using Watches = std::list<std::shared_ptr<Watch>>;
+    Watches pending;
+    struct WatchOptions { Dword filter; bool subtree; };
+    std::map<Va,WatchOptions> options;
+    Events events;
+    bool stopping{};
+    std::condition_variable changed;
+    std::unique_ptr<Files::StateWatch> watcher;
+    std::thread monitor;
+    std::size_t snapshots{};
+
+    ~Impl() {
+        stop();
+        if (monitor.joinable()) monitor.join();
+    }
+
+    // Finish one-shot registrations under the registry mutex but deliver
+    // events outside it, without nesting registry and wait-object locks.
+    void finish(Watches& ready, auto&& matches, unsigned error=0) {
+        for (auto it=pending.begin(); it!=pending.end();) {
+            auto& w = **it;
+            if (!matches(w)) { ++it; continue; }
+            w.done = true;
+            w.error = error;
+            ready.splice(ready.end(),pending,it++);
+        }
+        if (!ready.empty()) {
+            changed.notify_all();
+            if (pending.empty() && watcher) watcher->interrupt();
+        }
+    }
+
+    static void deliver(Watches& ready) {
+        for (auto& w : ready) if (w->signal) w->signal();
+    }
+
+    void stop() {
+        Watches ready;
+        {
+            std::lock_guard lock(mutex);
+            if (stopping) return;
+            stopping = true;
+            finish(ready,[](const Watch&) { return true; },995);
+            changed.notify_all();
+        }
+        deliver(ready);
+    }
+
+    void observe() {
+        std::unique_lock lock(mutex);
+        while (!stopping) {
+            if (pending.empty()) {
+                watcher.reset();
+                changed.wait(lock,[&] { return stopping || !pending.empty(); });
+                continue;
+            }
+            Watches ready;
+            unsigned error{};
+            try {
+                lock.unlock();
+                const bool activity = watcher->wait();
+                lock.lock();
+                if (!activity || stopping || pending.empty()) continue;
+                files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
+                    ++snapshots;
+                    const Store store(bytes);
+                    finish(ready,[&](const Watch& w) { return w.changed(store); });
+                    return false;
+                });
+            } catch (const FileError& failure) { error = failure.code; }
+              catch (const std::bad_alloc&) { error = 8; }
+            if (!lock.owns_lock()) lock.lock();
+            if (error) {
+                finish(ready,[](const Watch&) { return true; },error);
+                watcher.reset();
+            }
+            lock.unlock();
+            deliver(ready);
+            lock.lock();
+        }
+        watcher.reset();
+    }
+
+    void notify(Call& call, Va teb) {
+        const auto token = call.arg(0);
+        const bool subtree = Dword(call.arg(1))!=0, async = Dword(call.arg(4))!=0;
+        const auto filter = Dword(call.arg(2));
+        if (!(filter & 15) || (filter & ~(thread_agnostic|15u)))
+            throw FileError(87,"invalid registry notification filter");
+        std::unique_lock lock(mutex);
+        if (stopping) throw FileError(995,"registry stopping");
+        if (pending.size()>=4096) throw FileError(8,"registry notification limit");
+        // Arm before taking the snapshot. A concurrent prefix writer either
+        // contributes to the baseline or wakes the monitor after the commit.
+        auto first = watcher ? nullptr : std::make_unique<Files::StateWatch>(files);
+        auto w = std::make_shared<Watch>();
+        w->token = token;
+        w->teb = teb;
+        w->filter = filter;
+        w->subtree = subtree;
+        // Windows keeps the first parameters until the key is closed.
+        // A later call can rearm a one-shot event but cannot retarget it.
+        if (const auto it=options.find(token); it!=options.end()) {
+            w->filter = it->second.filter;
+            w->subtree = it->second.subtree;
+        }
+        files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
+            const Store store(bytes);
+            w->key = lookup(store,token);
+            w->key.require(key_notify);
+            const auto& key = store.keys.at(w->key.path);
+            w->baseline = w->subtree ? key.tree : key.local;
+            return false;
+        });
+        if (async) {
+            if (events) w->signal = events(call.arg(3));
+            if (!w->signal) throw FileError(6,"invalid registry event");
+        }
+        if (!monitor.joinable()) {
+            try { monitor = std::thread([this] { observe(); }); }
+            catch (const std::system_error&) { throw FileError(8,"registry watcher thread"); }
+        }
+        Watches registration{w};
+        options.try_emplace(token,WatchOptions{filter,subtree});
+        pending.splice(pending.end(),registration);
+        if (first) watcher = std::move(first);
+        changed.notify_all();
+        if (!async) {
+            changed.wait(lock,[&] { return w->done; });
+            if (w->error) throw FileError(w->error,"registry wait interrupted");
+        }
+    }
+
     // RegGetValue validates types and terminates strings even when a writer
     // stored an unterminated value. RegQueryValueEx still returns raw bytes.
     void get_value(const Store& store, const OpenKey& key, const std::u16string& name,
@@ -442,7 +633,7 @@ struct Registry::Impl {
         }
     }
 
-    OpenKey lookup(Store& store, Va handle) const {
+    OpenKey lookup(const Store& store, Va handle) const {
         if (auto root = predefined(handle); !root.empty()) {
             std::u16string path(root);
             return {path, store.keys.at(path).id, all_access};
@@ -464,11 +655,17 @@ struct Registry::Impl {
         }
     }
 
-    void invoke(std::string_view op, bool wide, Call& call) {
-        std::lock_guard lock(mutex);
+    void invoke(std::string_view op, bool wide, Call& call, Va teb) {
+        if (op=="RegNotifyChangeKeyValue") return notify(call,teb);
+        Watches ready;
+        std::unique_lock lock(mutex);
         auto h = call.arg(0);
         if (op == "RegCloseKey") {
             if (predefined(h).empty() && !handles.erase(h)) throw FileError(6, "invalid registry handle");
+            options.erase(h);
+            finish(ready,[&](const Watch& w) { return w.token==h; });
+            lock.unlock();
+            deliver(ready);
             return;
         }
         auto& m = call.memory;
@@ -486,6 +683,7 @@ struct Registry::Impl {
         std::optional<OpenKey> opened;
         Va token{}, result{}, disposition{};
         Dword action{};
+        std::optional<Store> committed;
         files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
             Store store(bytes);
             auto base = lookup(store, h);
@@ -532,7 +730,7 @@ struct Registry::Impl {
                 const auto value = text(3);
                 const auto bytes = std::as_bytes(std::span(value.c_str(),value.size()+1));
                 key.values[u""] = Value{1,{bytes.begin(),bytes.end()},{}};
-                key.touch();
+                store.change(base.path,last_set);
             } else if (op.starts_with("RegOpenKey") || op.starts_with("RegCreateKey")) {
                 const bool create = op.starts_with("RegCreateKey");
                 const bool ex = op.ends_with("Ex");
@@ -589,9 +787,10 @@ struct Registry::Impl {
                     copy_value(found->second,wide,m,arg(3),arg(4),arg(5));
                     return false;
                 }
-                store.keys.at(base.path).touch();
+                store.change(base.path,last_set);
             }
             store.publish(bytes);
+            if (!pending.empty()) committed.emplace(std::move(store));
             return true;
         });
         if (result) {
@@ -599,6 +798,9 @@ struct Registry::Impl {
             m.write(result, token);
             if (disposition) m.write(disposition, action);
         }
+        if (committed) finish(ready,[&](const Watch& w) { return w.changed(*committed); });
+        lock.unlock();
+        deliver(ready);
     }
 };
 
@@ -701,7 +903,7 @@ void Files::defer_move(std::u16string_view from, std::u16string_view to, bool re
             moves = decode_moves(*this,it->second);
         moves.push_back(std::move(move));
         values[pending_name] = encode_moves(moves);
-        store.keys.at(key.path).touch();
+        store.change(key.path,last_set);
         store.publish(bytes);
         return true;
     });
@@ -741,7 +943,7 @@ PendingMoves Files::apply_pending_moves() {
         if (retry.size() == moves.size() && !retry.empty()) return false;
         if (retry.empty()) values.erase(pending);
         else pending->second = encode_moves(retry);
-        key->second.touch();
+        store.change(key->first,last_set);
         store.publish(bytes);
         return true;
     });
@@ -783,7 +985,30 @@ std::optional<std::u16string> Registry::class_string(
 
 bool Registry::supports(std::string_view name) { return !operation(name).empty(); }
 
-std::optional<Va> Registry::dispatch(std::string_view name, Call& call) {
+void Registry::bind_events(Events events) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->events = std::move(events);
+}
+
+void Registry::thread_exit(Va teb) {
+    Impl::Watches ready;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->finish(ready,[&](const Impl::Watch& w) {
+            return w.teb==teb && !(w.filter & thread_agnostic);
+        });
+    }
+    Impl::deliver(ready);
+}
+
+void Registry::request_stop() { impl_->stop(); }
+
+Registry::WatchStats Registry::watch_stats() const {
+    std::lock_guard lock(impl_->mutex);
+    return {impl_->pending.size(),impl_->snapshots,bool(impl_->watcher)};
+}
+
+std::optional<Va> Registry::dispatch(std::string_view name, Call& call, Va teb) {
     auto op = operation(name);
     if (op.empty()) return std::nullopt;
     Va output = 0;
@@ -794,7 +1019,7 @@ std::optional<Va> Registry::dispatch(std::string_view name, Call& call) {
             output = call.arg(5);
             capacity = call.memory.read<Dword>(call.arg(6));
         }
-        impl_->invoke(op, name.ends_with('W'), call);
+        impl_->invoke(op, name.ends_with('W'), call, teb);
         return 0;
     } catch (const FileError& e) {
         status = e.code;

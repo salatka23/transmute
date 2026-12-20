@@ -271,3 +271,11 @@ add_test(NAME win64_corpus_registry_enum
 set_tests_properties(win64_corpus_registry_enum PROPERTIES TIMEOUT 90)
 
 win64_test(crt_locale_tests runtime/crt_locale_tests.cpp win64_runtime)
+
+win64_import_library(fx_registry_notify "${corpus_local}")
+win64_fixture(fx_registry_notify SOURCE "${corpus_local}/registry_notify.c" ENTRY entry
+    LIBS "${kernel_lib}" "${guest_dir}/fx_registry_notify.lib")
+add_test(NAME win64_corpus_registry_notify
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/registry_notify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_registry_notify.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_registry_notify PROPERTIES TIMEOUT 60)

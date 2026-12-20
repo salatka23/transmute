@@ -35,6 +35,7 @@ Runtime::Runtime(Launch options)
     environment();
     streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
+    registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         return process_.wait_source(handle,std::move(wake));
     });
@@ -126,6 +127,7 @@ void Runtime::request_stop() {
     once_.request_stop();
     process_.request_stop();
     file_api_.request_stop();
+    registry_.request_stop();
     threads_.request_stop();
 }
 
@@ -337,7 +339,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Platform::supports(name)) result = platform_.dispatch(name,call,t.cpu.gs_base);
     if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,call);
     if (!result && ThreadApi::supports(name)) result = threads_.dispatch(name,call);
-    if (!result && Registry::supports(name)) result = registry_.dispatch(name,call);
+    if (!result && Registry::supports(name)) result = registry_.dispatch(name,call,t.cpu.gs_base);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);

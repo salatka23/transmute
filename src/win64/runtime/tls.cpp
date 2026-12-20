@@ -106,6 +106,7 @@ void Runtime::release_worker(Worker& worker) {
     com_.thread_exit(teb);
     platform_.thread_exit(teb);
     signals_.thread_exit(teb);
+    registry_.thread_exit(teb);
     crt_time_.thread_exit(teb);
     crt_locale_.thread_exit(teb);
     streams_.thread_exit(teb);

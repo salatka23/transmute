@@ -17,6 +17,8 @@ class Files;
 class Registry {
 public:
     using Expand = std::function<std::u16string(std::u16string_view)>;
+    using Event = std::function<void()>;
+    using Events = std::function<Event(Va)>;
     explicit Registry(Files& files, Expand expand = {});
     ~Registry();
     Registry(const Registry&) = delete;
@@ -27,7 +29,16 @@ public:
     std::optional<std::u16string> class_string(std::u16string_view key,
         std::u16string_view value, bool user) const;
     static bool supports(std::string_view name);
-    std::optional<Va> dispatch(std::string_view name, Call& call);
+    std::optional<Va> dispatch(std::string_view name, Call& call, Va teb = 0);
+    void bind_events(Events events);
+    void thread_exit(Va teb);
+    void request_stop();
+
+    struct WatchStats {
+        std::size_t pending, snapshots;
+        bool watching;
+    };
+    WatchStats watch_stats() const;
 
 private:
     struct Impl;

@@ -110,6 +110,17 @@ private:
     int state_directory() const;
     int section_descriptor(const File& file, bool writable, std::uint64_t& size) const;
     friend class Registry;
+    // Darwin directory activity is only a wakeup. Registry notifications
+    // are selected by reading the latest committed prefix state.
+    class StateWatch {
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    public:
+        explicit StateWatch(Files&);
+        ~StateWatch();
+        bool wait();
+        void interrupt() noexcept;
+    };
     friend class LibraryPaths;
     // Mirror an open application file's sharing policy into the prefix.
     void track_shared(const File& file);

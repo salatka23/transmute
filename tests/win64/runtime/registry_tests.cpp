@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <future>
 #include <initializer_list>
@@ -261,21 +262,26 @@ void default_values(const fs::path& prefix) {
     check(p("RegSetValueW",{child,0,1,0x13fff,1})==998, "invalid legacy input");
 }
 
-void legacy_registry(const fs::path& prefix) {
-    // Independent encoder for the prefix's original TRG1 record layout.
+void legacy_registry(const fs::path& prefix, bool named) {
+    // Independent encoders for the two older prefix record layouts.
     fs::create_directories(prefix / ".transmute");
     const auto db = prefix / ".transmute" / "registry-v1";
     {
         std::ofstream out(db,std::ios::binary);
         auto scalar = [&](auto value) { out.write(reinterpret_cast<const char*>(&value),sizeof(value)); };
         auto blob = [&](std::string_view s) { scalar(unsigned(s.size())); out.write(s.data(),s.size()); };
-        out << "TRG1";
+        out << (named ? "TRG2" : "TRG1");
         scalar(Va{7});
         scalar(6u);
         Va id=0;
         for (auto s : {"hkcr","hkcu","hklm","hku","hkcc","hkcu\\old"}) {
             blob(s);
             scalar(++id);
+            if (named) {
+                blob(id==6 ? "Old" : s);
+                blob(id==6 ? "PriorClass" : "");
+                scalar(Va{133000000000000000});
+            }
             scalar(unsigned(id==6));
         }
         blob("legacy");
@@ -294,13 +300,108 @@ void legacy_registry(const fs::path& prefix) {
         check(bool(std::ifstream(db,std::ios::binary).read(magic,4)),"state header");
         return std::string(magic,4);
     };
-    check(tag()=="TRG1", "query rewrote legacy store");
+    check(tag()==(named ? "TRG2" : "TRG1"), "query rewrote legacy store");
     p.string(name,u"Updated");
-    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG2", "upgrade on committed update");
+    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG3", "upgrade on committed update");
     p.string(name,"legacy");
     p.memory.write(size,32u);
     check(!p("RegQueryValueExA",{key,name,0,type,output,size})
           && p.memory.read<Va>(output)==0x6c616e696769726full, "lost original value during upgrade");
+    p.memory.write(size,32u);
+    check(!p("RegQueryInfoKeyA",{key,output,size,0,0,0,0,0,0,0,0,0})
+          && Call(p.memory,{}).narrow(output)==(named ? "PriorClass" : ""), "legacy key class");
+}
+
+void notifications(const fs::path& prefix) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    auto micros = [](auto from) { return std::chrono::duration<double,std::micro>(Clock::now()-from).count(); };
+    std::atomic<unsigned> events{};
+    Process p(prefix), writer(prefix), isolated(prefix.parent_path() / "unrelated");
+    auto key = p.create(hkcu);
+    auto right = writer.reopen(hkcu,all_access);
+    p.registry.bind_events([&](Va token)->Registry::Event {
+        if (token!=42) return {};
+        return [&] {
+            // Event delivery must not hold the state or registry lock.
+            (void)p.registry.watch_stats();
+            ++events;
+        };
+    });
+    auto wait_until = [&](auto condition) {
+        const auto limit = Clock::now()+2s;
+        while (!condition() && Clock::now()<limit) std::this_thread::sleep_for(1ms);
+        if (!condition()) {
+            p.registry.request_stop();
+            throw std::runtime_error("registry notification timeout");
+        }
+    };
+    auto idle = [&] {
+        const auto snapshots = p.registry.watch_stats().snapshots;
+        const auto start = std::clock();
+        std::this_thread::sleep_for(25ms);
+        const auto cpu = std::clock()-start;
+        check(p.registry.watch_stats().snapshots==snapshots,"idle watcher polled filesystem");
+        return 1e6*cpu/CLOCKS_PER_SEC;
+    };
+    const auto before = idle();
+    check(!p.registry.watch_stats().watching,"watcher active without subscribers");
+    check(p("RegNotifyChangeKeyValue",{key,0,4,0,1})==6 &&
+          !p.registry.watch_stats().watching, "invalid event leaked watcher");
+    const auto start = Clock::now();
+    check(!p("RegNotifyChangeKeyValue",{key,0,1,42,1}), "name notification");
+    const auto arm = micros(start);
+    check(p.registry.watch_stats().pending==1 && p.registry.watch_stats().watching,"missing watcher");
+    const auto watching = idle();
+    isolated.create(hkcu);
+    writer.memory.write(data,123u);
+    check(!writer("RegSetValueExW",{right,name,0,4,data,4}),"other process set value");
+    wait_until([&] { return p.registry.watch_stats().snapshots>0; });
+    check(!events,"unrelated prefix or wrong filter signaled");
+    writer.string(path,u"Leaf");
+    writer.create(right);
+    wait_until([&] { return events==1 && !p.registry.watch_stats().watching; });
+    const auto after = idle();
+    check(!p("RegCloseKey",{key}), "release name watch configuration");
+    key = p.reopen(hkcu,16);
+
+    auto synchronous = [&](Va handle, Va mask) {
+        return std::async(std::launch::async,[&,handle,mask] {
+            return p("RegNotifyChangeKeyValue",{handle,0,mask,0xbad,0});
+        });
+    };
+    auto sync = synchronous(key,4);
+    wait_until([&] { return p.registry.watch_stats().pending==1; });
+    auto changed = Clock::now();
+    check(!writer("RegSetValueExW",{right,name,0,4,data,4}), "identical write");
+    wait_until([&] { return sync.wait_for(0s)==std::future_status::ready; });
+    check(sync.get()==0, "blocking notification failed");
+    const auto latency = micros(changed);
+    auto close_wait = synchronous(key,4);
+    wait_until([&] { return p.registry.watch_stats().pending==1; });
+    check(!p("RegCloseKey",{key}) && close_wait.get()==0, "close left a synchronous wait pending");
+    key = p.reopen(hkcu,16);
+    check(!p("RegNotifyChangeKeyValue",{key,1,8,42,1}), "key deletion watch");
+    writer.string(path,u"Software\\Тест 🧪\\Settings");
+    check(!writer("RegDeleteTreeW",{hkcu,path}), "delete watched key");
+    writer.create(hkcu);
+    wait_until([&] { return events==2; });
+    check(p("RegNotifyChangeKeyValue",{key,0,4,42,1})==1018,"deleted handle rearm");
+    key = p.reopen(hkcu,16);
+    std::vector<std::future<Va>> waits;
+    for (unsigned i=0;i<6;++i) waits.push_back(synchronous(key,4));
+    wait_until([&] { return p.registry.watch_stats().pending==waits.size(); });
+    const auto cancellation = Clock::now();
+    std::vector<std::thread> stoppers;
+    for (unsigned i=0;i<4;++i) stoppers.emplace_back([&] { p.registry.request_stop(); });
+    for (auto& thread : stoppers) thread.join();
+    for (auto& waiter : waits) check(waiter.get()==995,"stop did not abort a wait");
+    const auto stopped = micros(cancellation);
+    wait_until([&] { return !p.registry.watch_stats().watching; });
+    check(p("RegNotifyChangeKeyValue",{key,0,4,42,1})==995 && events==2, "stopped registry rearmed");
+    std::printf("watcher_arm_us=%.1f sync_change_us=%.1f cancel_six_us=%.1f "
+                "idle_cpu_us_25ms_before_during_after=%.1f/%.1f/%.1f idle_state_reads=0\n",
+                arm, latency, stopped, before, watching, after);
 }
 
 void concurrent_writers(const fs::path& prefix) {
@@ -339,7 +440,7 @@ void corruption(const fs::path& prefix) {
     Process p(prefix);
     p.create(hkcu);
     const auto db = prefix / ".transmute" / "registry-v1";
-    for (auto bytes : {"TRG1", "TRG2", "unknown", ""}) {
+    for (auto bytes : {"TRG1", "TRG2", "TRG3", "unknown", ""}) {
         std::ofstream(db, std::ios::binary | std::ios::trunc) << bytes;
         check(p("RegOpenKeyExW", {hkcu, path, 0, read_key, result}) == 1009, "malformed state accepted");
         check(fs::file_size(db) == std::char_traits<char>::length(bytes), "corruption overwritten");
@@ -535,7 +636,9 @@ int main(int argc, char** argv) try {
     concurrent_writers(scratch.path / "concurrent");
     enumerate(scratch.path / "enumerate");
     default_values(scratch.path / "defaults");
-    legacy_registry(scratch.path / "legacy");
+    legacy_registry(scratch.path / "legacy",false);
+    legacy_registry(scratch.path / "named",true);
+    notifications(scratch.path / "notify");
     corruption(scratch.path / "corrupt");
     std::printf("registry_reopen_delete_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());

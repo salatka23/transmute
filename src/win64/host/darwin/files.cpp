@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/attr.h>
+#include <sys/event.h>
 #include <sys/file.h>
 #include <cstdlib>
 #include <sys/stat.h>
@@ -720,6 +721,42 @@ int Files::state_directory() const {
     if (!location.exists || !S_ISDIR(location.status.st_mode)) throw FileError(5, "invalid prefix metadata");
     auto dir = checked(drive, location.name.c_str(), location.status, O_DIRECTORY);
     return dir.release();
+}
+
+struct Files::StateWatch::Impl {
+    Descriptor directory;
+    Descriptor queue;
+    explicit Impl(Files& files) : directory(files.state_directory()), queue(kqueue()) {
+        if (queue.get()<0 || fcntl(queue.get(),F_SETFD,FD_CLOEXEC)<0) fail("create prefix watcher");
+        struct kevent changes[2];
+        EV_SET(&changes[0],directory.get(),EVFILT_VNODE,EV_ADD|EV_CLEAR,
+               NOTE_WRITE|NOTE_DELETE|NOTE_RENAME|NOTE_REVOKE,0,nullptr);
+        EV_SET(&changes[1],1,EVFILT_USER,EV_ADD|EV_CLEAR,0,0,nullptr);
+        while (kevent(queue.get(),changes,2,nullptr,0,nullptr)<0)
+            if (errno!=EINTR) fail("register prefix watcher");
+    }
+};
+
+Files::StateWatch::StateWatch(Files& files) : impl_(std::make_unique<Impl>(files)) {}
+Files::StateWatch::~StateWatch() = default;
+
+bool Files::StateWatch::wait() {
+    struct kevent event;
+    for (;;) {
+        const auto count=kevent(impl_->queue.get(),nullptr,0,&event,1,nullptr);
+        if (count<0 && errno!=EINTR) fail("wait for prefix update");
+        if (count==1) break;
+    }
+    if (event.flags & EV_ERROR) fail("prefix watcher event",int(event.data));
+    if (event.filter==EVFILT_USER) return false;
+    if (event.fflags & (NOTE_DELETE|NOTE_RENAME|NOTE_REVOKE)) throw FileError(995,"prefix detached");
+    return true;
+}
+
+void Files::StateWatch::interrupt() noexcept {
+    struct kevent change;
+    EV_SET(&change,1,EVFILT_USER,0,NOTE_TRIGGER,0,nullptr);
+    while (kevent(impl_->queue.get(),&change,1,nullptr,0,nullptr)<0 && errno==EINTR) {}
 }
 
 void Files::update_state(std::string_view name, std::size_t limit,
