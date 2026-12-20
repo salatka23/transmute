@@ -104,6 +104,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"persistent_hits\":" << c.persistent_hits << ",\"persistent_stores\":" << c.persistent_stores
               << ",\"cache_rejected\":" << process.cache_rejected
               << ",\"indexed_blocks\":" << c.indexed_blocks << ",\"indexed_misses\":" << c.indexed_misses
+              << ",\"fp_loops\":" << c.fp_loops << ",\"fp_misses\":" << c.fp_misses
               << ",\"call_regions\":" << c.call_regions << ",\"call_misses\":" << c.call_misses
               << ",\"invalidations\":" << c.invalidations << ",\"code_bytes\":" << c.code_bytes
               << ",\"services\":" << thread.service_count + process.worker_services << ",\"callbacks\":" << thread.callbacks + process.worker_callbacks

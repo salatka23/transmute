@@ -22,6 +22,10 @@ for name, expected in checksums():
         assert (int(fields["jit_instructions"]) > 0) == (mode == "jit"), summary
         assert (int(fields["interpreted"]) > 0) == (mode == "interp"), summary
         retired[mode] = int(fields["jit_instructions"]) + int(fields["interpreted"])
+        if mode == "jit" and name.endswith("_mem"):
+            assert int(fields["indexed_blocks"]) and not int(fields["indexed_misses"]), summary
+        if mode == "jit" and name in ("add_reg", "fma_reg", "add_mem", "fma_mem"):
+            assert int(fields["fp_loops"]) and not int(fields["fp_misses"]), summary
         if mode == "jit" and name == "calls":
             assert int(fields["call_regions"]) and not int(fields["call_misses"]), summary
     assert retired["jit"] == retired["interp"], (name, retired)

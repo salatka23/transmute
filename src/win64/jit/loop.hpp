@@ -4,11 +4,13 @@ namespace transmute::win64::jit {
 // Empty output chooses the general block compiler.
 std::vector<std::uint32_t> lower_loop(std::span<const Decoded> block);
 
-// A second entry is usable only with this entire byte range pinned and
-// readable. No backing pointer is ever stored in the translation cache.
+// For a nonempty range the secondary entry requires a pinned readable
+// window. A floating-point entry may also return zero to request precise
+// re-execution. The translation cache never contains backing pointers.
 struct LoopRead {
     unsigned base{}, bytes{};
     std::int64_t displacement{};
+    bool floating{};
 };
 std::vector<std::uint32_t> lower_call_loop(const Memory& memory,
     std::span<const Decoded> head, unsigned& maximum_cost);

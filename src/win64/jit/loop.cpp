@@ -36,9 +36,10 @@ class Loop : public a64::Code {
         return op == Op::Add || op == Op::Sub || op == Op::Cmp || op == Op::And || op == Op::Or ||
                op == Op::Xor || op == Op::Test;
     }
-    // Legacy packed integer operations keep XMM0..15 in the caller-saved
-    // v16..31 bank. No FP status, memory or VEX upper-lane effects here.
-    unsigned vector_inputs{}, vector_outputs{};
+    // XMM0..15 live in the caller-saved v16..31 bank. Commit upper-lane
+    // clearing for VEX.128 only after all guards have succeeded.
+    unsigned vector_inputs{}, vector_outputs{}, upper_zero{};
+    const Decoded* floating{};
     static bool vector_copy(const Decoded& d) {
         switch (d.variant) {
         case 0x666f: case 0x667f: case 0xf36f: case 0xf37f:
@@ -63,19 +64,62 @@ class Loop : public a64::Code {
         default: return 0;
         }
     }
+    bool fixed_base(unsigned base) const {
+        return std::none_of(body.begin(),body.end(),[base](const auto& other) {
+            return other.dst.kind == Kind::Reg && other.dst.reg == base &&
+                   other.op != Op::Test && other.op != Op::Cmp;
+        });
+    }
+    bool plan_vector_read(const Decoded& d) {
+        if (!window || indexed || &d-body.data() < 2 || d.src.width != 128) return false;
+        const auto& m = d.src.mem;
+        if (m.addr32 || m.segmented() || m.rip_relative || m.base == no_reg ||
+            m.index == no_reg || m.scale != 1 || !fixed_base(m.base)) return false;
+        // A byte zero-extension followed immediately by a 4-bit shift
+        // selects one of 256 complete 16-byte vectors in the pinned page.
+        const auto& mask = *(&d-2);
+        const auto& scale = *(&d-1);
+        if (mask.op != Op::Movzx || mask.dst.reg != m.index ||
+            scale.op != Op::Shl || scale.dst.reg != m.index || scale.dst.width != 32 ||
+            scale.src.kind != Kind::Imm || scale.src.imm != 4) return false;
+        indexed = &d;
+        return true;
+    }
     bool plan_vector(const Decoded& d) {
-        if (d.vex || d.lock || d.simd_map != 1 || d.vector_bits != 128 ||
-            d.dst.kind != Kind::Xmm || d.src.kind != Kind::Xmm ||
-            !(vector_copy(d) || vector_shift(d) || vector_binary(d))) return false;
-        vector_inputs |= 1u << d.src.reg;
-        if (vector_binary(d)) vector_inputs |= 1u << d.dst.reg;
+        if (floating || d.lock || d.vector_bits != 128 || d.dst.kind != Kind::Xmm) return false;
+        if (d.vex) {
+            const bool add = d.simd_map == 1 && d.variant == 0x0058;
+            const bool fma = d.simd_map == 2 && d.variant == 0x66b8 && !d.rex_w;
+            if (add || fma) {
+                // One accumulating operation. A quiet NaN must propagate
+                // all the way to exit so the guard can detect it.
+                if (!window || vector_outputs || (add && d.dst.reg != d.vvvv &&
+                    (d.src.kind != Kind::Xmm || d.src.reg != d.dst.reg))) return false;
+                floating = &d;
+                if (fma) vector_inputs |= 1u << d.dst.reg;
+            } else if (d.simd_map != 1 || !vector_binary(d)) return false;
+            if (d.src.kind == Kind::Mem) {
+                if (!plan_vector_read(d)) return false;
+            } else if (d.src.kind != Kind::Xmm) return false;
+            vector_inputs |= 1u << d.vvvv;
+            upper_zero |= 1u << d.dst.reg;
+        } else {
+            if (d.simd_map != 1 || d.src.kind != Kind::Xmm ||
+                !(vector_copy(d) || vector_shift(d) || vector_binary(d))) return false;
+            if (vector_binary(d)) vector_inputs |= 1u << d.dst.reg;
+        }
+        if (d.src.kind == Kind::Xmm) vector_inputs |= 1u << d.src.reg;
         vector_outputs |= 1u << d.dst.reg;
         return true;
     }
     void packed(const Decoded& d, U source) {
         const U dst = d.dst.reg + 16;
         if (auto op = vector_binary(d)) {
-            emit(op | (source << 16) | (dst << 5) | dst);
+            const U left = d.vex ? 16 + d.vvvv : dst;
+            emit(op | (source << 16) | (left << 5) | dst);
+        } else if (&d == floating) {
+            const U op = d.simd_map == 1 ? 0x4e20d400 : 0x4e20cc00; // FADD / FMLA .4S
+            emit(op | (source << 16) | ((16 + d.vvvv) << 5) | dst);
         } else if (vector_copy(d) || !d.aux.imm) {
             if (source != dst) emit(0x4ea01c00 | (source << 16) | (source << 5) | dst);
         } else {
@@ -123,10 +167,7 @@ class Loop : public a64::Code {
         if (mask.op != Op::And || mask.dst.kind != Kind::Reg || mask.dst.reg != m.index ||
             mask.dst.width < 32 || mask.src.kind != Kind::Imm || mask.src.imm >= page_size/m.scale)
             return false;
-        for (const auto& other : body) {
-            if (other.dst.kind == Kind::Reg && other.dst.reg == m.base &&
-                other.op != Op::Test && other.op != Op::Cmp) return false;
-        }
+        if (!fixed_base(m.base)) return false;
         indexed = &d;
         return true;
     }
@@ -145,6 +186,9 @@ class Loop : public a64::Code {
                 const auto& m = d.src.mem;
                 if (!window || m.addr32 || m.segmented() || m.rip_relative || m.disp ||
                     !address_reg(m.base) || !address_reg(m.index)) return false;
+            } else if (d.op == Op::Movzx) {
+                if (!window || d.dst.width != 32 || d.src.kind != Kind::Reg || d.src.high ||
+                    d.src.width != 8 || !address_reg(d.src.reg)) return false;
             } else if (d.src.kind == Kind::Mem) {
                 if (!plan_read(d)) return false;
             } else if (partial(d.op)) {
@@ -158,12 +202,18 @@ class Loop : public a64::Code {
             if (&d != &last && partial(last.op) && (full(d.op) || d.op == Op::Imul ||
                 (shift(d.op) && (d.src.imm & (d.dst.width - 1))))) carry = &d;
         }
-        if (next > 14) return false;
+        if (next > 14 || (floating && (carry || calls))) return false;
         if (window) {
-            if (!indexed) return false;
-            const auto& m = indexed->src.mem;
-            const auto mask = (indexed-1)->src.imm;
-            *window = {m.base,static_cast<unsigned>((mask+1)*m.scale),m.disp};
+            if (!indexed && !floating) return false;
+            *window = {};
+            window->floating = floating != nullptr;
+            if (indexed) {
+                const auto& m = indexed->src.mem;
+                window->base = m.base;
+                window->displacement = m.disp;
+                window->bytes = indexed->op == Op::Simd ? page_size :
+                    static_cast<unsigned>(((indexed-1)->src.imm+1)*m.scale);
+            }
         }
         return true;
     }
@@ -184,7 +234,12 @@ class Loop : public a64::Code {
 
     void instruction(const Decoded& d, bool predicate = false) {
         if (d.op == Op::Nop) return;
-        if (d.op == Op::Simd) return packed(d,16 + d.src.reg);
+        if (d.op == Op::Simd) {
+            if (&d != indexed) return packed(d,16 + d.src.reg);
+            emit(0x3ce06800 | (regs[d.src.mem.index]<<16) | (28<<5)); // LDR Q0,[X28,Xindex]
+            return packed(d,0);
+        }
+        if (d.op == Op::Movzx) return extract(regs[d.dst.reg],regs[d.src.reg],8);
         const bool last = &d == &body.back(), wide = d.dst.width == 64;
         const bool update_nzcv = last || predicate;
         const U dest = operand(d.dst), a = d.aux.kind != Kind::None ? operand(d.src) : dest;
@@ -236,6 +291,10 @@ class Loop : public a64::Code {
             return 2;
         }
         const bool wide = a.dst.width == 64;
+        if (a.op == Op::Movzx && b.op == Op::Shl && b.src.imm == 4) {
+            emit(0x531c1c00 | (regs[a.src.reg]<<5) | regs[a.dst.reg]); // UBFIZ Wd,Wn,#4,#8
+            return 2;
+        }
         if (a.op == Op::Mov && b.op == Op::And && b.src.kind == Kind::Imm) {
             rr(0x0a000000,operand(a.dst),operand(a.src),operand(b.src),wide);
             return 2;
@@ -289,6 +348,45 @@ class Loop : public a64::Code {
         sequence(calls->join,body.size());
     }
 
+    void begin_fp() {
+        // x25..27 are free when there is no prior carry producer or call.
+        // FZ is a *detector* here. A flushed input sets IDC and a tiny
+        // result sets UFC. Neither is allowed to commit, even if masked.
+        emit(0xd53b4419); // MRS X25,FPCR
+        emit(0xd53b443a); // MRS X26,FPSR
+        imm(27,1u<<24);   // nearest, FZ, exceptions disabled
+        emit(0xd51b441b); // MSR FPCR,X27
+        emit(0xd51b443f); // MSR FPSR,XZR
+    }
+    std::array<std::size_t,2> end_fp() {
+        // Preserve NZCV from the loop branch. Quiet NaN propagation may
+        // differ between ISAs without setting IOC. Require all lanes to
+        // be ordered; even a NaN introduced on an earlier iteration must
+        // reach this check because the only vector op is an accumulator.
+        const U acc = 16 + floating->dst.reg;
+        emit(0x4e20e400 | (acc<<16) | (acc<<5)); // FCMEQ V0.4S,Vacc.4S,Vacc.4S
+        emit(0x6eb1a800); // UMINV S0,V0.4S
+        emit(0x1e260011); // FMOV W17,S0
+        emit(0xd53b443b); // MRS X27,FPSR
+        emit(0xd51b4419); // MSR FPCR,X25
+        emit(0xd51b443a); // MSR FPSR,X26
+        const auto unordered = mark();
+        emit(0x34000011); // CBZ W17,retry
+        emit(0x121b7b71); // BIC W17,W27,#16 (allow masked IXC only)
+        const auto exception = mark();
+        emit(0x35000011); // CBNZ W17,retry
+        mem(0xb9400000,17,0,offsetof(Cpu,mxcsr),4);
+        emit(0x2a1b0631); // ORR W17,W17,W27,LSL #1 (IXC -> PE)
+        mem(0xb9000000,17,0,offsetof(Cpu,mxcsr),4);
+        return {unordered,exception};
+    }
+    void restore_and_return() {
+        for (U n=19; n<=27; n+=2)
+            emit(0xa9400000 | ((n-17)<<15) | ((n+1)<<10) | (31<<5) | n);
+        emit(0xa8c67bfd);
+        ret();
+    }
+
     void materialize(const Decoded& d, U a, U b, U result) {
         imm(1,(static_cast<U>(d.op)<<8) | d.dst.width);
         mov(2,a);
@@ -322,6 +420,7 @@ public:
             load(total,1,offsetof(Frame,budget));
             mov(count,total);
         }
+        if (floating) begin_fp();
         const auto head = mark();
         if (calls) alternatives();
         else sequence(0,body.size());
@@ -330,9 +429,16 @@ public:
         const U cc = jump.cc-4; // EQ / NE
         emit(0x54000000 | cc);
         fix19(mark()-1,head);
+        std::array<std::size_t,2> retry{};
+        if (floating) retry = end_fp();
         for (U i=0; i<regs.size(); ++i) if (regs[i]) store(regs[i],0,i*8);
         for (U i=0; i<16; ++i) if (vector_outputs & (1u<<i))
             mem(0x3d800000,16+i,0,offsetof(Cpu,xmm)+16*i,16);
+        if (upper_zero) {
+            emit(0x6f00e400); // MOVI V0.2D,#0
+            for (U i=0; i<16; ++i) if (upper_zero & (1u<<i))
+                mem(0x3d800000,0,0,offsetof(Cpu,ymm_hi)+16*i,16);
+        }
         imm(2,jump.dst.imm);
         imm(3,jump.next);
         emit(0x9a830040 | (cc<<12) | 2); // csel x2,x2,x3,cc
@@ -349,10 +455,12 @@ public:
         materialize(body.back(),19,20,21);
         store(0,22,offsetof(Cpu,rflags));
         mov(0,total);
-        for (U n=19; n<=27; n+=2)
-            emit(0xa9400000 | ((n-17)<<15) | ((n+1)<<10) | (31<<5) | n);
-        emit(0xa8c67bfd);
-        ret();
+        restore_and_return();
+        if (floating) {
+            for (auto branch : retry) fix19(branch,mark());
+            mov(0,zr); // no architectural changes, retire zero instructions
+            restore_and_return();
+        }
         return std::move(words);
     }
 };

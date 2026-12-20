@@ -19,6 +19,7 @@ struct Counters {
     std::uint64_t translations{}, cache_hits{}, invalidations{}, code_bytes{};
     std::uint64_t persistent_hits{}, persistent_stores{}, translation_retries{};
     std::uint64_t indexed_blocks{}, indexed_misses{};
+    std::uint64_t fp_loops{}, fp_misses{};
     std::uint64_t call_regions{}, call_misses{};
     std::uint64_t instructions() const { return interpreted + jit_instructions; }
 };

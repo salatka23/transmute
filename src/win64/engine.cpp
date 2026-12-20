@@ -183,17 +183,26 @@ public:
                 executed = block.entry(&cpu,&frame);
             }
         } else if (block.fast_offset && !block.call_cost) {
-            const auto base = cpu.gpr[block.read.base] + block.read.displacement;
-            auto window = memory.try_read_window(base,block.read.bytes);
-            if (!window.bytes.empty()) {
-                frame.read_window = window.bytes.data();
-                const auto ptr = std::bit_cast<std::uintptr_t>(block.entry) + block.fast_offset;
-                executed = std::bit_cast<jit::Entry>(ptr)(&cpu,&frame);
-                ++counters.indexed_blocks;
-            } else {
-                ++counters.indexed_misses;
-                executed = block.entry(&cpu,&frame);
+            const auto ptr = std::bit_cast<std::uintptr_t>(block.entry) + block.fast_offset;
+            const auto fast = std::bit_cast<jit::Entry>(ptr);
+            // Fast FP loops require round-to-nearest and masked precision.
+            // Other exceptions and NaN results request a precise restart.
+            if (!block.read.floating || (cpu.mxcsr & 0x7000) == 0x1000) {
+                if (block.read.bytes) {
+                    const auto base = cpu.gpr[block.read.base] + block.read.displacement;
+                    auto window = memory.try_read_window(base,block.read.bytes);
+                    if (!window.bytes.empty()) {
+                        frame.read_window = window.bytes.data();
+                        executed = fast(&cpu,&frame);
+                        frame.read_window = nullptr;
+                    }
+                } else executed = fast(&cpu,&frame);
             }
+            if (block.read.bytes) ++(executed ? counters.indexed_blocks : counters.indexed_misses);
+            if (block.read.floating) ++(executed ? counters.fp_loops : counters.fp_misses);
+            // Release the read pin before accessing memory via the normal
+            // JIT. Only instructions it actually retires are counted.
+            if (!executed) executed = block.entry(&cpu,&frame);
         } else executed = block.entry(&cpu,&frame);
         ++counters.jit_blocks;
         counters.jit_instructions += executed;

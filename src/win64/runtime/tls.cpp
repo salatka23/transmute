@@ -28,6 +28,8 @@ void add(Counters& total, const Counters& c) {
     total.persistent_hits += c.persistent_hits;
     total.indexed_blocks += c.indexed_blocks;
     total.indexed_misses += c.indexed_misses;
+    total.fp_loops += c.fp_loops;
+    total.fp_misses += c.fp_misses;
     total.call_regions += c.call_regions;
     total.call_misses += c.call_misses;
 }
