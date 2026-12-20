@@ -29,6 +29,8 @@ Platform::Platform(VirtualMemory& vm) : vm_(vm), created_(timestamp()) {
 bool Platform::supports(std::string_view name) {
     constexpr std::string_view api[]{
         "GetApplicationRestartSettings","RegisterApplicationRestart","UnregisterApplicationRestart",
+        "GetComputerNameA","GetComputerNameW","GetComputerNameExA","GetComputerNameExW",
+        "QueryDosDeviceA","QueryDosDeviceW",
         "GetThreadErrorMode","SetThreadErrorMode","OutputDebugStringA","OutputDebugStringW",
         "GetErrorMode","SetErrorMode","GetUserProfileDirectoryW","GetUserProfileDirectoryA",
         "GetAdaptersAddresses","timeGetTime","LsaOpenPolicy","GetUserNameW","GetUserNameA",
@@ -59,6 +61,61 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     if (auto result = Locale::dispatch(name, c)) return result;
     auto& m = c.memory;
     auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
+    if (name.starts_with("GetComputerName")) {
+        // The guest is a standalone workstation with no DNS suffix. The
+        // process environment is mutable and does not define its identity.
+        const bool extended=name.starts_with("GetComputerNameEx");
+        const auto format=extended ? static_cast<unsigned>(c.arg(0)) : 0u;
+        const auto output=c.arg(extended ? 1 : 0);
+        const auto count=c.arg(extended ? 2 : 1);
+        if (!count || format>7) return fail(87);
+        const std::string_view value=format%4==2 ? "" : "TRANSMUTE";
+        const auto size=static_cast<unsigned>(value.size());
+        if (!output || m.read<unsigned>(count)<=size) {
+            m.write(count,size+1);
+            return fail(extended ? 234 : 111);
+        }
+        if (name.ends_with('W')) {
+            const std::u16string wide(value.begin(),value.end());
+            m.write(output,wide.c_str(),2*(size+1));
+        } else m.write(output,value.data(),size+1);
+        m.write(count,size);
+        return 1;
+    }
+    if (name=="QueryDosDeviceW" || name=="QueryDosDeviceA") {
+        struct Device { std::u16string_view name, target; };
+        static constexpr Device devices[]{
+            {u"C:",u"\\Device\\HarddiskVolume1"},{u"NUL",u"\\Device\\Null"},
+            {u"CONIN$",u"\\Device\\ConDrv\\Input"},{u"CONOUT$",u"\\Device\\ConDrv\\Output"}
+        };
+        const bool wide=name.ends_with('W');
+        std::u16string input;
+        if (c.arg(0)) {
+            if (wide) input=c.wide(c.arg(0));
+            else {
+                const auto bytes=c.narrow(c.arg(0));
+                input.assign(bytes.begin(),bytes.end());
+            }
+            for (auto& ch : input) if (ch>=u'a' && ch<=u'z') ch-=u'a'-u'A';
+        }
+        std::u16string result;
+        for (auto device : devices) {
+            if (c.arg(0) && device.name!=input) continue;
+            result+=c.arg(0) ? device.target : device.name;
+            result.push_back(0);
+        }
+        if (result.empty()) return fail(2);
+        // The extra terminator closes the string list, even for one target.
+        result.push_back(0);
+        if (static_cast<unsigned>(c.arg(2))<result.size()) return fail(122);
+        if (!c.arg(1)) return fail(87);
+        if (wide) m.write(c.arg(1),result.data(),result.size()*2);
+        else {
+            const std::string bytes(result.begin(),result.end());
+            m.write(c.arg(1),bytes.data(),bytes.size());
+        }
+        return result.size();
+    }
     if (name=="InitializeSecurityDescriptor" || name=="SetSecurityDescriptorDacl" ||
         name=="GetSecurityDescriptorDacl" || name=="GetSecurityDescriptorControl") {
         // Absolute Win64 descriptors are guest memory. These fields never

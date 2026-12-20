@@ -53,6 +53,7 @@ EXPECTED = {
     "seh_callback": b"SEH across two native callbacks OK\n",
     "stack_guard": b"Recoverable guest stack overflows OK\n",
     "nt_io": b"NT I/O, offsets, APCs, ports and pipes OK\n",
+    "guest_identity": b"Guest machine and DOS devices OK\n",
     "seh": b"SEH filter/finally/handler=123 VEH=1 AV=write guard=once\n",
     "file_io": b"file bytes=200004 offset=123456 Unicode OK\n",
     "release_thread": b"worker released DLL, status and detach sequence OK\n",

@@ -1,0 +1,11 @@
+LIBRARY kernel32.dll
+EXPORTS
+    GetComputerNameA
+    GetComputerNameW
+    GetComputerNameExA
+    GetComputerNameExW
+    GetEnvironmentVariableW
+    SetEnvironmentVariableW
+    GetFinalPathNameByHandleW
+    QueryDosDeviceA
+    QueryDosDeviceW

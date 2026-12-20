@@ -215,6 +215,9 @@ win64_import_library(io_kernel)
 win64_fixture(nt_io LIBS "${kernel_lib}" "${guest_dir}/nt_io.lib" "${guest_dir}/io_kernel.lib"
     HEADERS "${api_header}")
 win64_integration(m3_nt_io nt_io)
+win64_import_library(identity_kernel)
+win64_fixture(guest_identity LIBS "${kernel_lib}" "${guest_dir}/identity_kernel.lib" HEADERS "${api_header}")
+win64_integration(m2_guest_identity guest_identity)
 set(abi_tests "${PROJECT_SOURCE_DIR}/tests/win64/abi")
 win64_import_library(cxx_vcr "${abi_tests}")
 win64_fixture(cxx_eh SOURCE "${abi_tests}/cxx_eh.cpp"
