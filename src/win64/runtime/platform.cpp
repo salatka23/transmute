@@ -19,7 +19,9 @@ Va timestamp() {
 }
 }
 
-Platform::Platform() : created_(timestamp()) {}
+Platform::Platform() : created_(timestamp()) {
+    arc4random_buf(&pointer_cookie_,sizeof(pointer_cookie_));
+}
 
 bool Platform::supports(std::string_view name) {
     constexpr std::string_view api[]{
@@ -31,7 +33,9 @@ bool Platform::supports(std::string_view name) {
         "SetConsoleCtrlHandler","GetConsoleCP","GetConsoleOutputCP","GetACP","GetOEMCP",
         "IsWow64Process","IsWow64Process2","OpenProcessToken","LookupPrivilegeValueW",
         "LookupPrivilegeValueA","AdjustTokenPrivileges","GetTokenInformation","CloseHandle",
-        "SystemFunction036","RtlGenRandom"
+        "SystemFunction036","RtlGenRandom","InitializeSListHead","QueryDepthSList",
+        "InterlockedPushEntrySList","InterlockedPopEntrySList","InterlockedFlushSList",
+        "EncodePointer","DecodePointer","IsDebuggerPresent","CheckRemoteDebuggerPresent"
     };
     return std::ranges::find(api,name) != std::end(api);
 }
@@ -39,6 +43,40 @@ bool Platform::supports(std::string_view name) {
 std::optional<Va> Platform::dispatch(std::string_view name, Call& c) {
     auto& m = c.memory;
     auto fail = [&](unsigned error) -> Va { c.error(error); return 0; };
+    if (name == "EncodePointer" || name == "DecodePointer") return c.arg(0) ^ pointer_cookie_;
+    if (name == "IsDebuggerPresent") return 0;
+    if (name == "CheckRemoteDebuggerPresent") {
+        if (c.arg(0) != ~Va{}) return fail(6);
+        m.write<unsigned>(c.arg(1),0);
+        return 1;
+    }
+    if (name == "InitializeSListHead" || name == "QueryDepthSList" ||
+        name == "InterlockedPushEntrySList" || name == "InterlockedPopEntrySList" ||
+        name == "InterlockedFlushSList") {
+        // The aligned Win64 head carries a depth and sequence number beside
+        // a 16-byte-aligned first entry. Serialize native list operations.
+        const auto p = c.arg(0);
+        std::lock_guard lock(mutex_);
+        if (name == "InitializeSListHead") {
+            m.write(p,std::array<Va,2>{});
+            return 0;
+        }
+        auto head = m.read<std::array<Va,2>>(p);
+        auto count = static_cast<std::uint16_t>(head[0]);
+        if (name == "QueryDepthSList") return count;
+        const auto first = head[1] & ~Va{15};
+        if (name == "InterlockedPushEntrySList") {
+            m.write(c.arg(1),first);
+            head[1] = c.arg(1);
+            ++count;
+        } else if (first) {
+            head[1] = name == "InterlockedFlushSList" ? 0 : m.read<Va>(first);
+            count = head[1] ? count-1 : 0;
+        } else return 0;
+        head[0] = ((head[0] + 65536) & ~Va{65535}) | count;
+        m.write(p,head);
+        return first;
+    }
     if (name == "SystemFunction036" || name == "RtlGenRandom") {
         std::array<unsigned char,4096> bytes;
         const unsigned n = c.arg(1);

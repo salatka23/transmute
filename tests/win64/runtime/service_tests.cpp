@@ -82,6 +82,15 @@ int main() try {
     require(!run(automation,"VariantClear",{out}) && vm.allocation_size(bstr-8)==~Va{},"owned BSTR");
     require(!run(automation,"SysAllocStringLen",{0,0x80000000u}),"BSTR overflow");
 
+    const auto encoded = run(platform,"EncodePointer",{out});
+    require(run(platform,"DecodePointer",{encoded})==out,"pointer round trip");
+    run(platform,"InitializeSListHead",{out});
+    require(!run(platform,"InterlockedPushEntrySList",{out,scratch}),"push into empty SList");
+    require(run(platform,"InterlockedPushEntrySList",{out,scratch+16})==scratch &&
+            run(platform,"QueryDepthSList",{out})==2,"SList depth");
+    require(run(platform,"InterlockedPopEntrySList",{out})==scratch+16 &&
+            run(platform,"InterlockedFlushSList",{out})==scratch &&
+            !run(platform,"InterlockedPopEntrySList",{out}),"SList order");
     run(platform,"GetSystemInfo",{out});
     require(memory.read<unsigned>(out)==9 && memory.read<unsigned>(out+4)==4096 &&
             memory.read<unsigned>(out+40)==65536,"SYSTEM_INFO layout");
