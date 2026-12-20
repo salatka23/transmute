@@ -26,6 +26,15 @@ struct PathReply {
     std::u16string path;
 };
 
+// Marshal each unique buffer once. Argument numbers in aliases refer to
+// the same temporary guest address and never receive independent copyouts.
+struct NativeBuffer {
+    std::size_t argument{};
+    std::vector<std::uint8_t> data;
+    bool write_back{};
+    std::vector<std::size_t> aliases;
+};
+
 // The CLI interpreter never holds host library or function pointers for
 // guest imports. Runtime lookup and the Win64 call boundary remain shared
 // with native PE modules.
@@ -36,6 +45,8 @@ struct Host {
     std::function<std::optional<AssemblyImage>(std::string_view simple_name)> assembly{};
     std::function<FileReply(FileAction, std::u16string_view, std::span<const std::uint8_t>)> file{};
     std::function<PathReply(std::u16string_view)> path{}; // empty requests the guest current directory
+    std::function<Va(std::string_view dll, std::string_view symbol, std::span<const Va>,
+                     std::span<NativeBuffer>)> invoke_buffers{};
 };
 
 struct Result {

@@ -20,7 +20,7 @@ struct Fixture {
     Va base;
     PeDirectory cli;
     std::string output;
-    unsigned native_calls{};
+    unsigned native_calls{}, rejections{};
     std::vector<Va> progress;
     bool permit_native{};
     managed::Host host{
@@ -59,7 +59,10 @@ struct Fixture {
         try {
             run(std::move(arg),budget);
         } catch (const std::runtime_error& e) {
-            if (std::string_view(e.what()).find(reason) != std::string_view::npos) return;
+            if (std::string_view(e.what()).find(reason) != std::string_view::npos) {
+                ++rejections;
+                return;
+            }
             std::fprintf(stderr,"expected %.*s, got %s\n",static_cast<int>(reason.size()),reason.data(),e.what());
         }
         throw std::runtime_error("managed invalid case accepted or misclassified");
@@ -95,6 +98,7 @@ int main(int argc, char** argv) try {
         rejected_exe = std::string_view(e.what()).find("library has a CLI entry point") != std::string_view::npos;
     }
     check(rejected_exe,"executable used as a CLI module");
+    ++f.rejections;
     f.memory.write(header+20,Word{});
     managed::detail::Metadata library(f.memory,f.base,f.image.size(),f.cli,true);
     check(library.entry() == 0,"CLI library rejected");
@@ -202,6 +206,55 @@ int main(int argc, char** argv) try {
     f.corrupt(il+1,Byte{7},"ldvirtftn of static method");
     f.corrupt(il+2,Byte{8},"invalid method pointer target");
     f.memory.write(body,saved_body);
+
+    // Probe the marshaller independently from the guest VM adapter. Patch
+    // only this in-memory copy of the owned PE. These three signatures have
+    // the same serialized size and do not move any metadata stream.
+    using Sig = std::array<Byte,10>;
+    const Sig original_sig{9,0,6,8,8,8,8,8,8,8};
+    const auto offset = md.find(reinterpret_cast<const char*>(original_sig.data()),0,original_sig.size());
+    check(offset != md.npos,"native signature not present");
+    const auto sig = root+offset;
+    f.corrupt(sig+3,Byte{12},"unsupported P/Invoke result");
+    f.corrupt(sig+4,Byte{12},"unsupported P/Invoke argument");
+    f.corrupt(sig+4,Byte{14},"invalid object reference");
+    f.memory.write(sig,Sig{9,0,6,8,14,14,8,8,8,8});
+    f.memory.write(body,Body{3,0x30,6,0,16,0,0,0,0,0,0,0, 0x72,1,0,0,0x70,0x25,0x18,0x19,0x1a,0x1b,
+                             0x28,4,0,0,6,0x2a});
+    f.rejects("no guest P/Invoke service");
+    bool truncate{};
+    f.host.invoke_buffers = [&](std::string_view dll, std::string_view symbol, std::span<const Va> args,
+                                std::span<managed::NativeBuffer> buffers) -> Va {
+        check(dll == "bridge.dll" && symbol == "weighted" && buffers.size() == 1,"native buffer target");
+        auto& b = buffers.front();
+        check(b.argument == 0 && b.aliases == std::vector<std::size_t>{1} && !args[0] && !args[1],
+              "duplicate arguments did not alias in guest memory");
+        if (args.size() == 6) {
+            const std::string message = "Transmute λ ";
+            std::vector<Byte> expected(message.begin(),message.end());
+            expected.push_back(0);
+            check(!b.write_back && b.data == expected && args[2] == 2 && args[5] == 5,
+                  "expected immutable guest ACP input and ordered scalar words");
+            return 37;
+        }
+        check(args.size() == 4 && b.write_back && b.data == std::vector<Byte>{3,0,0,0},
+              "byref input and alias");
+        b.data = {0x78,0x56,0x34,0x12};
+        if (truncate) b.data.pop_back();
+        return 0;
+    };
+    const auto string_args = f.run({});
+    check(string_args.exit_code == 37 && string_args.native_calls == 1,"native text result");
+    f.memory.write(sig,Sig{9,0,4,8,0x10,8,0x10,8,8,8});
+    f.memory.write(body,Body{0x13,0x30,4,0,15,0,0,0,1,0,0,0x11, 0x19,0x0a,0x12,0,0x25,0x1a,0x1b,
+                             0x28,4,0,0,6,0x26,0x06,0x2a});
+    const auto refs = f.run({});
+    check(refs.exit_code == 0x12345678 && refs.native_calls == 1,"native alias copy-out");
+    truncate = true;
+    f.rejects("P/Invoke buffer size changed");
+    f.host.invoke_buffers = {};
+    f.memory.write(sig,original_sig);
+    f.memory.write(body,saved_body);
     f.rejects("instruction limit","100",32);
     f.rejects("instruction limit","100",1030);
     check(!f.progress.empty() && f.progress.back() == 1024,"managed loop cancellation checkpoint");
@@ -237,8 +290,10 @@ int main(int argc, char** argv) try {
         allocations += result.allocations;
     }
     check(f.native_calls == 14,"native callback count");
-    std::printf("managed cases=14 rejected=56 il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
-                instructions,methods,f.native_calls,allocations,
+    std::printf("managed cases=16 rejected=%u il=%llu methods=%llu native=%u allocations=%llu %.3f ms\n",
+                f.rejections,instructions+string_args.instructions+refs.instructions,
+                methods+string_args.methods+refs.methods,f.native_calls+2,
+                allocations+string_args.allocations+refs.allocations,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     return 0;
 } catch (const std::exception& e) {

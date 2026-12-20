@@ -970,24 +970,7 @@ class Machine {
         fail("unsupported managed member " + type + "::" + name);
     }
 
-    Value native(const Method& m, std::span<const Value> args) {
-        if (!host_.invoke) fail("no guest P/Invoke service");
-        if (args.size() > 32) fail("P/Invoke argument limit");
-        auto integral = [](Byte kind) { return (kind >= Boolean && kind <= U8) ||
-                                                kind == NativeInt || kind == NativeUInt; };
-        std::vector<Va> words;
-        for (std::size_t i = 0; i < args.size(); ++i) {
-            const auto kind = m.signature.args[i].kind;
-            if (!integral(kind)) fail("unsupported P/Invoke argument");
-            words.push_back(convert(args[i],kind).bits);
-        }
-        const auto kind = m.signature.result.kind;
-        if (kind != Void && !integral(kind)) fail("unsupported P/Invoke result");
-        ++result_.native_calls;
-        progress();
-        const auto bits = host_.invoke(m.dll,m.symbol,words);
-        return kind == Void ? Value{} : convert({bits,Kind::Long},kind);
-    }
+#include "marshal.inc"
 
     Value call(const Method& m, std::vector<Value> incoming, unsigned depth,
                Byte constraint = 0, const Context& context = {}) {

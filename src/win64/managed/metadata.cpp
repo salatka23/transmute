@@ -214,6 +214,10 @@ void Metadata::tables() {
         if (cell(42,rid,0) != arities_[owner]++ || arities_[owner] > 256)
             fail("invalid generic parameter sequence");
     }
+    for (Word rid = 1; rid <= count(13); ++rid) {
+        const auto token = coded(cell(13,rid,0),Marshal);
+        if (!marshals_.emplace(token,cell(13,rid,1)).second) fail("duplicate FieldMarshal record");
+    }
     for (Word rid = 1; rid <= count(28); ++rid) {
         const auto token = coded(cell(28,rid,1),Forwarded);
         if (!imports_.emplace(token,rid).second) fail("duplicate ImplMap record");
@@ -549,6 +553,30 @@ Token Metadata::member_parent(Token member) const {
     return closed.token;
 }
 
+// ECMA-335 II.22.17, II.22.33 and II.23.4. Param rows are optional;
+// their Sequence values, not the physical row positions, select arguments.
+void Metadata::native_parameters(Method& m, Word rid) const {
+    const auto first = cell(6,rid,5);
+    const auto end = rid == count(6) ? count(8)+1 : cell(6,rid+1,5);
+    if (!first || end < first || end > count(8)+1) fail("invalid P/Invoke parameter list");
+    m.parameters.resize(1+m.signature.args.size());
+    std::vector<bool> seen(m.parameters.size());
+    for (Word index = first; index < end; ++index) {
+        const auto sequence = cell(8,index,1);
+        if (sequence >= seen.size() || seen[sequence]) fail("invalid P/Invoke parameter sequence");
+        seen[sequence] = true;
+        auto& parameter = m.parameters[sequence];
+        parameter.flags = cell(8,index,0);
+        const auto marshal = marshals_.find(0x08000000 | index);
+        if (bool(parameter.flags & 0x2000) != (marshal != marshals_.end()))
+            fail("inconsistent P/Invoke marshaling flags");
+        if (marshal != marshals_.end()) {
+            parameter.descriptor = blob(marshal->second);
+            if (parameter.descriptor.empty()) fail("empty FieldMarshal descriptor");
+        }
+    }
+}
+
 Method Metadata::describe(Token token) const {
     const auto table = token >> 24, rid = token & 0xffffff;
     Method m;
@@ -571,6 +599,8 @@ Method Metadata::describe(Token token) const {
         } else if (flags & 0x2000) {
             const auto row = imports_.find(token);
             if (rva || row == imports_.end() || m.signature.instance) fail("invalid P/Invoke mapping");
+            m.mapping_flags = cell(28,row->second,0);
+            native_parameters(m,rid);
             m.dll = string(cell(26,cell(28,row->second,3),0));
             m.symbol = string(cell(28,row->second,2));
             if (m.dll.empty() || m.symbol.empty()) fail("empty P/Invoke name");

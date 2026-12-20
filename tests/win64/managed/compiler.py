@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -76,6 +77,10 @@ def run(runner, prefix, scratch, name):
         # the user's home. Guest runs receive neither the CLI paths nor DLLs.
         env = dict(os.environ, HOME=root, CFFIXED_USER_HOME=root, TMPDIR=root, MONO_PATH=str(bcl),
                    MONO_CFG_DIR=str(prefix / "etc"), MONO_GAC_PREFIX=str(prefix))
+        if name == "Interop":
+            (work / "guest").mkdir()
+            shutil.copyfile(scratch / "fixtures/interop.dll", work / "guest/interop.dll")
+            shutil.copyfile(scratch / "fixtures/libinterop.dylib", work / "libinterop.dylib")
         for mode in ("+", "-"):
             exe = work / (name+mode+".exe")
             def compile_image(output, input_file, *flags):
@@ -96,6 +101,10 @@ def run(runner, prefix, scratch, name):
             else:
                 compile_image(exe, source)
             original = check_executable(exe)
+            guest_exe = exe
+            if name == "Interop":
+                guest_exe = work / "guest" / exe.name
+                guest_exe.write_bytes(original)
             for case in cases:
                 args = case["args"] if isinstance(case, dict) else case
                 expected_files = case.get("files",{}) if isinstance(case,dict) else {}
@@ -119,7 +128,7 @@ def run(runner, prefix, scratch, name):
                 expected = ref.stdout.replace(b"\n", b"\r\n")
                 for engine in ("jit", "interp"):
                     p = subprocess.run([runner, "--engine", engine, "--prefix", work / engine,
-                                        "--stats", exe, *args], cwd=work, timeout=10,
+                                        "--stats", guest_exe, *args], cwd=work, timeout=10,
                                        stdin=subprocess.DEVNULL, capture_output=True)
                     if p.returncode != ref.returncode or p.stdout != expected:
                         raise AssertionError((name, mode, engine, args, p.returncode, p.stdout, expected, p.stderr[-280:]))
@@ -130,6 +139,9 @@ def run(runner, prefix, scratch, name):
                     assert bool(stats["jit_instructions"]) == (engine == "jit"), stats
                     assert bool(stats["interpreted"]) == (engine == "interp"), stats
                     check_files(work / engine)
+                    if name == "Interop":
+                        assert stats["managed_native_calls"] >= 8, stats
+                        assert stats["jit_instructions"] + stats["interpreted"] > 100, stats
                     if name == "Collection":
                         # Each hot iteration discards a large byte array.
                         # Live nested, interior and delegate roots must survive.
@@ -146,7 +158,7 @@ def run(runner, prefix, scratch, name):
                 wrong = work / "Other.dll"
                 compile_image(wrong, source.with_name("Library.cs"), "-target:library")
                 reject_library(runner, exe, dll, check_executable(wrong))
-            assert original == exe.read_bytes(), "guest changed the compiler output"
+            assert original == guest_exe.read_bytes() == exe.read_bytes(), "guest changed the compiler output"
     assert executions == len(cases)*4 > 0
     print(f"{name} compiler modes=2 guest runs={executions} IL={il} x64={native} "
           f"fallback=0 elapsed_ms={1000*(time.monotonic()-before):.2f}")

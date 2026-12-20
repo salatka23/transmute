@@ -2,6 +2,7 @@
 #include "win64/runtime/managed_io.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <stdexcept>
 
@@ -137,11 +138,47 @@ Va Runtime::run_managed(GuestThread& t) {
         if (t.exited) throw Stopped{};
         return result;
     };
+    auto invoke_buffers = [&](std::string_view dll, std::string_view symbol, std::span<const Va> args,
+                              std::span<managed::NativeBuffer> buffers) -> Va {
+        if (buffers.empty()) return invoke(dll,symbol,args);
+        // Keep all storage in one call-scoped guest allocation. No pointer
+        // into a managed object or the Darwin heap crosses the Win64 ABI.
+        constexpr std::size_t maximum = 64u << 20;
+        std::array<Va,64> values{};
+        std::array<bool,64> used{};
+        if (args.size() > values.size()) throw std::runtime_error("too many P/Invoke arguments");
+        std::copy(args.begin(),args.end(),values.begin());
+        std::size_t size = 0;
+        auto bind = [&](std::size_t i) {
+            if (i >= args.size() || used[i]) throw std::runtime_error("invalid P/Invoke buffer alias");
+            used[i] = true;
+            values[i] = size;
+        };
+        for (const auto& b : buffers) {
+            bind(b.argument);
+            for (auto alias : b.aliases) bind(alias);
+            // Empty and null arrays are distinct. Reserve a unique aligned
+            // slot even when there are no bytes to transfer.
+            const auto bytes = std::max<std::size_t>(1,b.data.size());
+            if (bytes > maximum - size) throw std::runtime_error("P/Invoke buffer limit exceeded");
+            size += (bytes+15) & ~std::size_t{15};
+        }
+        Buffer scratch{vm_,vm_.allocate(size,true)};
+        if (!scratch.base) throw std::runtime_error("P/Invoke buffer allocation failed");
+        for (std::size_t i = 0; i < args.size(); ++i)
+            if (used[i]) values[i] += scratch.base;
+        for (const auto& b : buffers)
+            if (!b.data.empty()) memory_.write(values[b.argument],b.data.data(),b.data.size());
+        const auto result = invoke(dll,symbol,std::span<const Va>(values).first(args.size()));
+        for (auto& b : buffers)
+            if (b.write_back && !b.data.empty()) memory_.read(values[b.argument],b.data.data(),b.data.size());
+        return result;
+    };
     try {
         progress(0);
         const auto budget = limit - t.engine.counters().instructions();
         auto result = managed::execute(memory_,image_base_,image.size(),cli,arguments,budget,
-                                      {write,invoke,progress,assembly,file,full_path});
+                                      {write,invoke,progress,assembly,file,full_path,invoke_buffers});
         progress(result.instructions);
         stats_.managed_methods = result.methods;
         stats_.managed_native_calls = result.native_calls;

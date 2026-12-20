@@ -13,12 +13,19 @@ set(guest_source "${PROJECT_SOURCE_DIR}/tests/win64/fixtures")
 set(guest_dir "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
 file(MAKE_DIRECTORY "${guest_dir}")
 function(win64_fixture name)
-    cmake_parse_arguments(PE "DLL" "SOURCE;ENTRY;SUBSYSTEM" "LIBS;FLAGS;LINK_FLAGS;HEADERS" ${ARGN})
+    cmake_parse_arguments(PE "DLL;NOENTRY" "SOURCE;ENTRY;SUBSYSTEM" "LIBS;FLAGS;LINK_FLAGS;HEADERS" ${ARGN})
     if(NOT PE_SOURCE)
         set(PE_SOURCE "${guest_source}/${name}.c")
     endif()
-    if(NOT PE_ENTRY)
-        set(PE_ENTRY entry)
+    if(PE_NOENTRY)
+        if(NOT PE_DLL OR PE_ENTRY)
+            message(FATAL_ERROR "NOENTRY needs a DLL without an explicit entry")
+        endif()
+        set(entry_arg /noentry)
+    elseif(PE_ENTRY)
+        set(entry_arg "/entry:${PE_ENTRY}")
+    else()
+        set(entry_arg /entry:entry)
     endif()
     if(NOT PE_SUBSYSTEM)
         set(PE_SUBSYSTEM console)
@@ -36,7 +43,7 @@ function(win64_fixture name)
             -fno-stack-protector -fno-builtin -nostdinc -Wall -Werror
             "-I${guest_source}" ${PE_FLAGS} -c "${PE_SOURCE}" -o "${obj}"
         COMMAND "${WIN64_lld_link}" /nologo /machine:x64 /nodefaultlib /timestamp:0
-            "/entry:${PE_ENTRY}" "/subsystem:${PE_SUBSYSTEM}" "/out:${output}"
+            "${entry_arg}" "/subsystem:${PE_SUBSYSTEM}" "/out:${output}"
             ${PE_LINK_FLAGS} "${obj}" ${PE_LIBS}
         DEPENDS "${PE_SOURCE}" ${PE_HEADERS} ${PE_LIBS}
         VERBATIM)
@@ -71,10 +78,19 @@ target_compile_options(win64_managed_heap_tests PRIVATE -Wall -Wextra -Wpedantic
 add_test(NAME win64_managed_heap_tests COMMAND win64_managed_heap_tests)
 set_tests_properties(win64_managed_heap_tests PROPERTIES TIMEOUT 60)
 
+# Build the same dependency as a freestanding PE for the guest and as a
+# native dylib for the independent oracle. Keep their search paths separate.
+win64_fixture(interop DLL NOENTRY SOURCE "${managed_tests}/interop.c")
+enable_language(C)
+add_library(win64_interop_oracle SHARED "${managed_tests}/interop.c")
+set_target_properties(win64_interop_oracle PROPERTIES
+    OUTPUT_NAME interop LIBRARY_OUTPUT_DIRECTORY "${guest_dir}")
+target_compile_options(win64_interop_oracle PRIVATE -O2 -Wall -Werror)
+
 # Mono is a test-only cross compiler and independent managed oracle.
 set(WIN64_MCS_DIR "${PROJECT_SOURCE_DIR}/artifacts/tools/mcs" CACHE PATH
     "Optional C# test compiler (see scripts/win64/bootstrap-mcs.sh)")
-foreach(program Polynomial Primitives Statics Generics Classes Exceptions Faults Delegates LibraryClient Structs Collection Lists Arrays Strings Dictionaries Report Encodings Paths Streams Binary Linq)
+foreach(program Polynomial Primitives Statics Generics Classes Exceptions Faults Delegates LibraryClient Structs Collection Lists Arrays Strings Dictionaries Report Encodings Paths Streams Binary Linq Interop)
     add_test(NAME win64_csharp_${program}
         COMMAND "${Python3_EXECUTABLE}" -B "${managed_tests}/compiler.py"
             "$<TARGET_FILE:transmute-win64>" "${WIN64_MCS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" "${program}")

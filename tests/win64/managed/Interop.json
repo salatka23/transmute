@@ -1,0 +1,8 @@
+[
+  {"args":["A"], "exit":29, "stdout":"212:73:73\n"},
+  {"args":["abc"], "exit":61, "stdout":"1195:662:105\n"},
+  {"args":["Ω"], "exit":50, "stdout":"2828:574:214\n"},
+  {"args":["A🐟λ"], "exit":63, "stdout":"509125:5498:73\n"},
+  {"args":[" words "], "exit":1, "stdout":"3736:3033:40\n"},
+  {"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], "exit":57, "stdout":"900017:1040776:128\n"}
+]

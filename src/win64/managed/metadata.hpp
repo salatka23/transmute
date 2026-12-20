@@ -57,6 +57,11 @@ struct Clause {
     bool handles(std::size_t ip) const { return ip >= handler && ip < finish; }
 };
 
+struct NativeParameter {
+    Word flags{};
+    Bytes descriptor; // immutable FieldMarshal blob in the owning CLI image
+};
+
 struct Method {
     const Metadata* image{};
     Token token{}, owner{};
@@ -67,6 +72,8 @@ struct Method {
     std::vector<Clause> clauses;
     Word max_stack{}, flags{};
     std::string dll, symbol;
+    Word mapping_flags{};
+    std::vector<NativeParameter> parameters; // slot zero describes the return value
 };
 
 class Metadata {
@@ -108,7 +115,7 @@ private:
     Bytes tables_, strings_, blobs_, users_;
     std::array<Table,45> layout_{};
     mutable std::map<Token,Method> methods_;
-    std::map<Token,Word> imports_, arities_;
+    std::map<Token,Word> imports_, arities_, marshals_;
     std::vector<Token> enclosing_;
     std::pair<Word,Word> members(Token type, bool field) const;
     Token base(Token type) const;
@@ -120,6 +127,7 @@ private:
     void tables();
     Signature signature(Word offset) const;
     Method describe(Token token) const;
+    void native_parameters(Method& method, Word rid) const;
     void body(Method& method, Word rva) const;
 };
 
