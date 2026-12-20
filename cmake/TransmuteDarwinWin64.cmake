@@ -33,7 +33,7 @@ add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.
     src/win64/runtime/directory_changes.cpp src/win64/host/darwin/directory_changes.cpp
     src/win64/host/darwin/sections.cpp src/win64/host/darwin/byte_locks.cpp
     src/win64/runtime/file_api.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
-    src/win64/runtime/nt_open.cpp src/win64/runtime/registry.cpp)
+    src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp)
 target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 

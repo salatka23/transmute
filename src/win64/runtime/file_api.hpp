@@ -27,7 +27,7 @@ public:
     Va add_file(std::shared_ptr<File> file, std::u16string path, unsigned access);
     std::shared_ptr<File> stream_file(Va token, unsigned& access);
     Va duplicate_file(Va token, const File& expected);
-    void close_file(Va token, const File& expected);
+    void close_file(Va token, const File& expected, bool borrowed = false);
 
     bool native_transfer(FileTransfer& request);
     CompletionPorts& completion_ports();

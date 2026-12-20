@@ -1,5 +1,6 @@
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/byte_locks.hpp"
+#include "win64/runtime/file_copy.hpp"
 #include "win64/host/darwin/state_file.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -789,30 +790,107 @@ std::vector<FileInfo> Files::enumerate_directory(int dir, bool root, std::u16str
 }
 
 void Files::copy(std::u16string_view from, std::u16string_view to, bool fail_if_exists) {
+    copy(FileCopy{from,to,unsigned(fail_if_exists)});
+}
+
+void Files::copy(const FileCopy& request) {
+    constexpr unsigned fail_if_exists=1,restartable=2,source_write=4,no_buffering=0x1000;
+    constexpr unsigned supported=fail_if_exists|restartable|source_write|8|0x800|no_buffering|0x10000000;
+    if (request.flags & ~supported) throw FileError(87,"invalid copy flags");
+    const bool restart=request.flags & restartable;
+    const bool exclusive=request.flags & fail_if_exists;
+    auto cancelled=[&] { return request.cancelled && request.cancelled(); };
+    if (cancelled()) throw FileError(1235,"copy cancelled");
     std::u16string source_name, dest_name;
     {
         // Resolve both arguments against the same snapshot of the guest cwd.
         std::lock_guard lock(impl_->mutex);
-        source_name = full_name(resolve(from, impl_->cwd));
-        dest_name = full_name(resolve(to, impl_->cwd));
+        source_name = full_name(resolve(request.from, impl_->cwd));
+        dest_name = full_name(resolve(request.to, impl_->cwd));
     }
-    auto source = open(source_name, 0x80000000u, read_share, existing);
+    auto source=open(source_name,(request.flags & source_write) ? 0xc0000000u : 0x80000000u,read_share,existing);
     const auto metadata = source->info();
-    auto dest = open(dest_name, 0x40000000u, 0, fail_if_exists ? create_new : open_always);
+    auto dest=open(dest_name,restart ? 0xc0000000u : 0x40000000u,0,exclusive && !restart ? create_new : open_always);
+    bool remove_on_error=!dest->existed();
     try {
-        if (dest->existed()) {
-            if (dest->info().attributes & hidden) throw FileError(5, "hidden copy destination");
-            dest->truncate();
+        const auto target=dest->info();
+        if (dest->existed() && (target.attributes & hidden)) throw FileError(5,"hidden copy destination");
+        const auto fd=dest->descriptor();
+        if ((request.flags & no_buffering) &&
+            (fcntl(source->descriptor(),F_NOCACHE,1) || fcntl(fd,F_NOCACHE,1)))
+            fail("disable per-copy file caching");
+
+        constexpr char marker[]="org.transmute.win32.copy.progress";
+        struct Checkpoint { std::uint64_t version,source,size,write_time,target,done; };
+        Checkpoint saved{},state{1,metadata.index,metadata.size,metadata.write_time,target.index,0};
+        std::vector<std::byte> buffer(65536);
+        bool resume=false;
+        if (restart && dest->existed() && fgetxattr(fd,marker,&saved,sizeof(saved),0,0)==sizeof(saved) &&
+            saved.version==state.version && saved.source==state.source && saved.size==state.size &&
+            saved.write_time==state.write_time && saved.target==state.target &&
+            saved.done<=target.size && saved.done<=state.size) {
+            // A checkpoint is a hint only. Validate every byte of the prefix
+            // before skipping it, including after a fresh process launch.
+            std::vector<std::byte> prior(buffer.size());
+            resume=true;
+            for (std::uint64_t pos=0;pos<saved.done;) {
+                if (cancelled()) throw FileError(1235,"copy cancelled");
+                const auto n=std::min<std::uint64_t>(buffer.size(),saved.done-pos);
+                if (source->read_at(buffer.data(),n,pos)!=n || dest->read_at(prior.data(),n,pos)!=n ||
+                    !std::equal(buffer.begin(),buffer.begin()+n,prior.begin())) {
+                    resume=false;
+                    break;
+                }
+                pos+=n;
+            }
+            if (resume) state.done=saved.done;
         }
-        std::array<std::byte, 65536> buffer;
-        while (const auto n = source->read(buffer.data(), buffer.size())) {
-            if (dest->write(buffer.data(), n) != n) throw FileError(112, "short file copy");
+        if (dest->existed() && exclusive && !resume) throw FileError(80,"copy target exists");
+        if (target.size!=state.done) dest->set_size(state.done);
+        auto checkpoint=[&] {
+            if (!restart) return;
+            dest->flush();
+            if (fsetxattr(fd,marker,&state,sizeof(state),0,0)) fail("save restartable copy progress");
+            remove_on_error=false;
+        };
+        auto forget=[&] {
+            if (fremovexattr(fd,marker,0) && errno!=ENOATTR && errno!=ENOTSUP)
+                fail("clear restartable copy progress");
+        };
+        if (!restart && dest->existed()) forget();
+        checkpoint();
+        bool quiet=false;
+        auto notify=[&](bool first) {
+            auto result=FileCopy::proceed;
+            if (!quiet && request.progress && !cancelled())
+                result=request.progress(source,dest,state.size,state.done,first);
+            if (result==FileCopy::cancel || cancelled()) {
+                remove_on_error=true;
+                throw FileError(1235,"copy cancelled");
+            }
+            if (result==FileCopy::stop) {
+                remove_on_error=false;
+                throw FileError(1235,"copy stopped");
+            }
+            if (result==FileCopy::quiet) quiet=true;
+        };
+        notify(true);
+        while (state.done<state.size) {
+            const auto bytes=std::min<std::uint64_t>(state.size-state.done,buffer.size());
+            // Callbacks can operate on both handles, including their cursors.
+            const auto n=source->read_at(buffer.data(),bytes,state.done);
+            if (!n) throw FileError(38,"source shortened during copy");
+            if (dest->write_at(buffer.data(),n,state.done)!=n) throw FileError(112,"short file copy");
+            state.done+=n;
+            checkpoint();
+            notify(false);
         }
         dest->set_times(0, 0, metadata.write_time);
-        save_attributes(dest->descriptor(), metadata.attributes);
+        save_attributes(fd,metadata.attributes);
+        if (restart) forget();
     } catch (...) {
         // Do not remove a replacement that appeared at the same path.
-        if (!dest->existed()) try {
+        if (remove_on_error) try {
             std::lock_guard lock(impl_->mutex);
             auto where = impl_->locate(dest_name);
             if (where.leaf.exists && where.leaf.status.st_ino == details(dest->descriptor()).st_ino)

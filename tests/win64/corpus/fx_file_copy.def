@@ -1,0 +1,12 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    CopyFileExW
+    CopyFileExA
+    GetFileSizeEx
+    GetFileAttributesW
+    SetFileAttributesW
+    GetLastError
+    SetFilePointerEx
+    ReadFile
+    SetCurrentDirectoryW
+    SetHandleInformation

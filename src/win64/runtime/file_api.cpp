@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/runtime/byte_locks.hpp"
 #include "win64/runtime/directory_changes.hpp"
+#include "win64/runtime/file_copy.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/nt_file.hpp"
 #include "win64/runtime/nt_io.hpp"
@@ -29,7 +30,7 @@ constexpr Va view_base = 0x300000000000, view_limit = 0x310000000000;
 
 constexpr std::string_view paired[]{
     "CreateFile", "GetFileAttributes", "GetFileAttributesEx", "SetFileAttributes", "CreateDirectory",
-    "RemoveDirectory", "DeleteFile", "MoveFile", "MoveFileEx", "MoveFileWithProgress", "CopyFile",
+    "RemoveDirectory", "DeleteFile", "MoveFile", "MoveFileEx", "MoveFileWithProgress", "CopyFile", "CopyFileEx",
     "CreateHardLink", "FindFirstFile", "FindFirstFileEx", "FindNextFile", "GetFullPathName",
     "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetLogicalDriveStrings", "GetDriveType",
     "GetDiskFreeSpace", "GetDiskFreeSpaceEx", "CreateFileMapping", "OpenFileMapping",
@@ -833,8 +834,7 @@ struct FileApi::Impl {
                 if (!r.arg(1)) throw FileError(87, "missing move destination");
                 files.move(r.path(0), r.path(1), flags & 1);
             }
-        } else if (op == "CopyFile") files.copy(r.path(0), r.path(1), r.dword(2));
-        else if (op == "CreateHardLink" || op == "GetFileSecurity" || op == "SetFileSecurity")
+        } else if (op == "CreateHardLink" || op == "GetFileSecurity" || op == "SetFileSecurity")
             throw FileError(50, "hard links and host ACLs are unsupported");
         else return on_handle(op, r);
         return 1;
@@ -890,9 +890,11 @@ Va FileApi::duplicate_file(Va token, const File& expected) {
     return impl_->add(std::move(copy));
 }
 
-void FileApi::close_file(Va token, const File& expected) {
+void FileApi::close_file(Va token, const File& expected, bool borrowed) {
     std::lock_guard lock(impl_->mutex);
-    if (impl_->get<OpenFile>(token).file.get() != &expected) throw FileError(6,"stale CRT file token");
+    auto& object=impl_->get<OpenFile>(token);
+    if (object.file.get()!=&expected) throw FileError(6,"stale file token");
+    if (borrowed) object.handle_flags&=~2u;
     impl_->close(token);
 }
 
@@ -931,6 +933,11 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
             return impl_->lock_file(op, Request{call, false});
         if (op.find("ChangeNotification")!=op.npos)
             return impl_->changes.change_notification(op,call);
+        if (op=="CopyFile" || op=="CopyFileEx") {
+            // Reentrant progress callbacks may use the same file table.
+            copy_file(impl_->files,*this,call,op=="CopyFileEx",name.ends_with('W'),impl_->stopping);
+            return 1;
+        }
         std::unique_lock lock(impl_->mutex);
         if (op=="ReadDirectoryChangesW") {
             auto& object=impl_->get<OpenFile>(call.arg(0));

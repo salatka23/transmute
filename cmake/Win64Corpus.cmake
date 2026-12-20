@@ -321,3 +321,21 @@ add_test(NAME win64_corpus_nt_open
 set_tests_properties(win64_corpus_nt_open PROPERTIES TIMEOUT 40)
 
 win64_test(nt_open_tests runtime/nt_open_tests.cpp win64_files)
+
+win64_import_library(fx_file_copy "${corpus_local}")
+win64_fixture(fx_file_copy SOURCE "${corpus_local}/file_copy.c" ENTRY entry
+    LIBS "${guest_dir}/fx_file_copy.lib")
+add_test(NAME win64_corpus_file_copy
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/file_copy.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_file_copy.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_file_copy PROPERTIES TIMEOUT 40)
+
+win64_fixture(fx_file_copy_lifetime SOURCE "${corpus_local}/file_copy_lifetime.c" ENTRY entry
+    LIBS "${kernel_lib}" "${crt_lib}" "${guest_dir}/fx_file_copy.lib"
+    FLAGS -fms-extensions -funwind-tables -fexceptions -fasync-exceptions)
+add_test(NAME win64_corpus_file_copy_lifetime
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/file_copy_lifetime.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_file_copy_lifetime.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_file_copy_lifetime PROPERTIES TIMEOUT 75)
+
+win64_test(file_copy_tests runtime/file_copy_tests.cpp win64_files)

@@ -46,6 +46,7 @@ struct FileSpace {
 };
 
 class ByteLocks;
+struct FileCopy;
 
 class File {
 public:
@@ -115,6 +116,7 @@ public:
     void defer_move(std::u16string_view from, std::u16string_view to, bool replace);
     PendingMoves apply_pending_moves();
     void copy(std::u16string_view from, std::u16string_view to, bool fail_if_exists);
+    void copy(const FileCopy& request);
     void remove(std::u16string_view path, bool directory = false);
     void make_directory(std::u16string_view path);
     void set_attributes(std::u16string_view path, std::uint32_t attributes);
