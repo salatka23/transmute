@@ -32,6 +32,7 @@ struct FileInfo {
     std::uint64_t creation_time{}, access_time{}, write_time{}; // FILETIME ticks
     std::uint64_t index{};
     std::uint64_t change_time{}, allocation_size{};
+    bool delete_pending{};
 };
 
 struct PendingMoves {
@@ -96,6 +97,10 @@ public:
     std::vector<FileInfo> find(std::u16string_view pattern) const;
     std::vector<FileInfo> find(const File& directory, std::u16string_view pattern) const;
     void move(std::u16string_view from, std::u16string_view to, bool replace = false);
+    void rename(const File& object, std::u16string_view name, std::uint32_t flags, const File* root = nullptr);
+    // Sharing and pending-delete ownership are local to this Files instance.
+    // Separate runners do not yet contribute to the last-close decision.
+    void set_disposition(const File& object, std::uint32_t flags);
     // A null MoveFileEx destination is represented by an empty view here.
     // Replaying the prefix queue is explicit and never reboots the host.
     void defer_move(std::u16string_view from, std::u16string_view to, bool replace);

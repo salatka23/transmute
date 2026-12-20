@@ -599,7 +599,27 @@ struct FileApi::Impl {
         else if (op == "FlushFileBuffers") file.flush();
         else if (op == "GetFileInformationByHandle") write_info(m, r.arg(1), file.info(), Layout::handle);
         else if (op == "GetFileInformationByHandleEx") get_file_information(files,object,r.call);
-        else if (op == "SetFileInformationByHandle") set_file_information(object,r.call);
+        else if (op == "SetFileInformationByHandle") {
+            const auto kind=r.dword(1), size=r.dword(3);
+            const auto input=r.arg(2);
+            if (kind==3 || kind==22) { // FILE_RENAME_INFO and FileRenameInfoEx
+                if (size<20) throw FileError(122,"short rename header");
+                check_range(m,input,20,Read);
+                const Dword flags=kind==3 ? Dword(m.read<std::uint8_t>(input)!=0) : m.read<Dword>(input);
+                const auto root=m.read<Va>(input+8);
+                const auto bytes=m.read<Dword>(input+16);
+                if (!bytes || bytes>size-20 || (bytes&1) || bytes>65534)
+                    throw FileError(87,"invalid counted rename target");
+                std::u16string name(bytes/2,0);
+                m.read(input+20,name.data(),bytes);
+                if (name.find(u'\0')!=name.npos) throw FileError(123,"embedded NUL in rename target");
+                files.rename(file,name,flags,root ? get<OpenFile>(root).file.get() : nullptr);
+            } else if (kind==4 || kind==21) { // FILE_DISPOSITION_INFO and FileDispositionInfoEx
+                if (size<(kind==4 ? 1u : 4u)) throw FileError(122,"short disposition");
+                const Dword flags=kind==4 ? Dword(m.read<std::uint8_t>(input)!=0) : m.read<Dword>(input);
+                files.set_disposition(file,flags);
+            } else set_file_information(object,r.call);
+        }
         else if (op == "SetFilePointerEx" || op == "SetFilePointer") {
             const bool extended = op == "SetFilePointerEx";
             if (r.arg(2)) check_range(m, r.arg(2), extended ? 8 : 4, Write);

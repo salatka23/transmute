@@ -50,6 +50,7 @@ Bytes query(Files& files, OpenFile& object, Dword kind) {
         put(result, 0, allocation(info));
         put(result, 8, info.size);
         put(result, 16, 1u);
+        result[20] = std::byte(info.delete_pending);
         result[21] = std::byte(bool(info.attributes & 0x10));
         break;
     case 6: // FileInternalInformation
@@ -86,6 +87,7 @@ Bytes query(Files& files, OpenFile& object, Dword kind) {
         put(result, 40, allocation(info));
         put(result, 48, info.size);
         put(result, 56, 1u);
+        result[60] = std::byte(info.delete_pending);
         result[61] = std::byte(bool(info.attributes & 0x10));
         put(result, 64, info.index);
         put(result, 76, object.access);

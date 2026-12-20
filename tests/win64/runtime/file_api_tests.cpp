@@ -147,6 +147,81 @@ void handle_metadata(const fs::path& prefix) {
     check(!p("GetVolumePathNameW",{path,result,64}),"network path claimed as local");
 }
 
+void handle_lifetime(const fs::path& scratch) {
+    const auto prefix=scratch/"lifetimes";
+    Process p(prefix);
+    auto& m=p.memory;
+    constexpr auto get="GetFileInformationByHandleEx", set="SetFileInformationByHandle";
+    constexpr Va remove_access=0x10000;
+    p.string(path,u"source");
+    const auto f=p("CreateFileW",{path,rw|remove_access,7,0,2,0,0});
+    check(f!=invalid,"create lifetime source");
+    m.write(data,std::array<Va,3>{});
+    check(!p(set,{f,3,data,19}) && p.last==122, "short rename header");
+    check(!p(set,{f,3,data,24}) && p.last==87, "empty rename");
+    m.write(data+16,3u);
+    check(!p(set,{f,3,data,24}) && p.last==87, "odd rename byte count");
+    m.write(data+16,6u);
+    check(!p(set,{f,3,data,24}) && p.last==87, "name exceeds rename buffer");
+    check(!p(set,{f,3,data,26}) && p.last==123, "embedded NUL in counted name");
+    m.write(0x13fec,std::array<unsigned,5>{0,0,0,0,4});
+    check(!p(set,{f,3,0x13fec,24}) && p.last==998, "faulting name leaves source intact");
+    auto rename = [&](std::u16string_view name, Va root, unsigned flags) {
+        m.write(data,flags);
+        m.write(data+8,root);
+        m.write(data+16,unsigned(name.size()*2));
+        m.write(data+20,name.data(),name.size()*2);
+        return p(set,{f,22,data,20+name.size()*2});
+    };
+    check(!rename(u"outside",123,0) && p.last==6, "invalid root directory handle");
+    check(!rename(u"outside",f,0) && p.last==267, "non-directory rename root");
+    check(!rename(u"outside",0,0x80000000u) && p.last==50,"unknown rename flags");
+    check(!rename(u"../outside",0,0),"rename parent escape");
+    check(!rename(u"C:\\.transmute\\registry-v1",0,1),"rename into prefix metadata");
+    const auto sentinel=scratch/"outside";
+    std::ofstream(sentinel)<<"untouched";
+    fs::create_symlink(sentinel,prefix/"link");
+    check(!rename(u"link",0,3) && p.last==5,"POSIX target symlink escape");
+    check(fs::exists(prefix/"source") && fs::is_symlink(prefix/"link"),"failed rename had side effects");
+    check(rename(u"SOURCE",0,0) && fs::exists(prefix/"SOURCE"),"case-only handle rename");
+    m.write(data,1u);
+    check(!p(set,{f,21,data,3}) && p.last==122 && !p(set,{f,4,data,0}) && p.last==122,
+          "short disposition inputs");
+    m.write(data,0x80000001u);
+    check(!p(set,{f,21,data,4}) && p.last==87,"unknown disposition flags");
+    p.files.set_attributes(u"SOURCE",1);
+    m.write(data,1u);
+    check(!p(set,{f,4,data,1}) && p.last==5,"deleted read-only file without override");
+    m.write(data,17u);
+    check(p(set,{f,21,data,4}) && p(get,{f,1,result,24}) && m.read<unsigned char>(result+20)==1,
+          "ignore-readonly disposition");
+    // Replace the marked path from outside the guest. The handle still
+    // identifies its original object, now outside the permitted drive.
+    fs::rename(prefix/"SOURCE",scratch/"relocated");
+    std::ofstream(prefix/"SOURCE")<<"replacement";
+    check(p("CloseHandle",{f}) && fs::exists(scratch/"relocated"),"removed moved-out file");
+    std::string contents;
+    check((std::ifstream(prefix/"SOURCE")>>contents) && contents=="replacement",
+          "deletion followed replacement name");
+    check((std::ifstream(sentinel)>>contents) && contents=="untouched","outside sentinel modified");
+
+    p.string(path,u"held");
+    const auto source=p("CreateFileW",{path,rw|remove_access,7,0,2,0,0});
+    check(source!=invalid,"mapped deletion source");
+    const auto section=p("CreateFileMappingW",{source,0,4,0,4096,0});
+    check(section!=0,"section lifetime");
+    m.write(data,1u);
+    check(!p(set,{source,4,data,1}) && p.last==5,"mapped section deleted");
+    check(p("CloseHandle",{section}),"close deletion section");
+    unsigned access{};
+    auto object=p.api.stream_file(source,access);
+    const auto duplicate=p.api.duplicate_file(source,*object);
+    object.reset();
+    check(duplicate && p(set,{source,4,data,1}) && p("CloseHandle",{source}) &&
+          fs::exists(prefix/"held"), "duplicate failed to pin pending deletion");
+    check(p("CloseHandle",{duplicate}) && !fs::exists(prefix/"held"),"last duplicate close did not delete");
+}
+
 void regular_files(Process& p, const fs::path& prefix) {
     auto& m = p.memory;
     p.string(path, u"C:\\Данные.txt");
@@ -695,6 +770,7 @@ int main(int argc, char** argv) try {
     const auto start = std::chrono::steady_clock::now();
     const auto metadata_start=std::chrono::steady_clock::now();
     handle_metadata(scratch.path/"metadata");
+    handle_lifetime(scratch.path);
     std::printf("handle_metadata_us=%.1f\n",std::chrono::duration<double,std::micro>(
         std::chrono::steady_clock::now()-metadata_start).count());
     regular_files(p, root);

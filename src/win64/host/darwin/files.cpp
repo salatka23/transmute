@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <mutex>
@@ -247,11 +248,39 @@ struct AccessMode {
     }
 };
 
+// A duplicate handle keeps the original File alive. Separate opens in the
+// same Files instance share this disposition until the last object closes.
+struct Deletion {
+    std::mutex mutex;
+    std::atomic<bool> pending{};
+    const void* owner{};
+    bool posix{}, on_close{};
+    std::function<void()> remove;
+
+    void apply() noexcept {
+        if (!remove) return;
+        auto action=std::exchange(remove,{});
+        // Never retry on a replacement path after another actor renamed
+        // or unlinked an open file. Destructors cannot report late errors.
+        try { action(); } catch (const std::exception&) {}
+    }
+
+    void closed(const void* token) noexcept {
+        std::lock_guard lock(mutex);
+        if (owner!=token) return;
+        owner=nullptr;
+        pending=true;
+        if (posix) apply();
+    }
+    ~Deletion() { apply(); }
+};
+
 struct Share {
     dev_t dev;
     ino_t ino;
     unsigned required;
     unsigned allowed;
+    std::shared_ptr<Deletion> deletion;
 };
 
 } // namespace
@@ -269,8 +298,9 @@ struct File::Impl {
     Impl(Descriptor handle, std::u16string name, AccessMode access, bool existed, unsigned allowed)
         : fd(std::move(handle)), name(std::move(name)), access(access), existed(existed) {
         const auto st = details(fd.get());
-        share = std::make_shared<Share>(Share{st.st_dev, st.st_ino, access.required, allowed});
+        share = std::make_shared<Share>(Share{st.st_dev, st.st_ino, access.required, allowed,{}});
     }
+    ~Impl() { if (share->deletion) share->deletion->closed(share.get()); }
 
     void check_io(bool write, bool positioned, std::uint64_t offset, std::uint64_t length) {
         if (!length) return;
@@ -365,7 +395,9 @@ std::uint64_t File::seek(std::int64_t distance, unsigned origin) {
 std::uint64_t File::size() const { return info().size; }
 FileInfo File::info() const {
     std::lock_guard lock(impl_->mutex);
-    return metadata(impl_->fd.get(), impl_->name);
+    auto info=metadata(impl_->fd.get(), impl_->name);
+    info.delete_pending=impl_->share->deletion->pending.load();
+    return info;
 }
 bool File::existed() const { return impl_->existed; }
 
@@ -483,15 +515,30 @@ struct Files::Impl {
         return {std::move(parent), std::move(leaf)};
     }
 
-    void check_sharing(const struct stat& st, unsigned required, unsigned allowed) {
+    std::shared_ptr<Deletion> check_sharing(const struct stat& st, unsigned required, unsigned allowed,
+                                           const Share* own=nullptr) {
         std::erase_if(shares, [](const auto& weak) { return weak.expired(); });
+        std::shared_ptr<Deletion> existing;
         for (const auto& weak : shares) {
             auto share = weak.lock();
             if (!share || share->dev != st.st_dev || share->ino != st.st_ino) continue;
+            existing=share->deletion;
+            if (existing->pending) throw FileError(5,"file pending deletion");
+            if (share.get()==own) continue;
             if ((required & ~share->allowed) || (share->required & ~allowed))
                 throw FileError(32, "sharing violation");
         }
+        return existing;
     }
+
+    std::u16string path_of(int fd) const;
+    void require_owned(const File& file) const {
+        if (!std::ranges::any_of(shares,[&](const auto& owner) {
+            return owner.lock()==file.impl_->share;
+        })) throw FileError(5,"foreign file handle");
+    }
+    void disposition(File::Impl& object, unsigned flags);
+    void rename(Location source, std::u16string_view to, unsigned flags, const Share* owner);
 
     void can_remove(const Location& location) {
         check_sharing(location.leaf.status, delete_share, 7);
@@ -559,7 +606,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     std::lock_guard lock(impl_->mutex);
     if (share > 7 || disposition < create_new || disposition > truncate_existing)
         throw FileError(87, "invalid open arguments");
-    if (flags & delete_on_close) throw FileError(50, "delete-on-close unsupported");
+    if (flags & delete_on_close) access|=0x10000; // DELETE
     auto where = impl_->locate(path, flags & backup_semantics);
     const auto& leaf = where.leaf;
     if (leaf.exists && disposition == create_new) throw FileError(80, "file exists");
@@ -577,8 +624,9 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     const int open_flags = (mode.write || mode.append ? (mode.read ? O_RDWR : O_WRONLY) : O_RDONLY) |
                            (mode.append ? O_APPEND : 0);
     Descriptor fd(-1);
+    std::shared_ptr<Deletion> deletion;
     if (leaf.exists) {
-        impl_->check_sharing(leaf.status, mode.required, share);
+        deletion=impl_->check_sharing(leaf.status, mode.required, share);
         fd = where.open(open_flags);
         if (mode.write || mode.append) {
             const auto prior = attributes(fd.get(), leaf.status);
@@ -593,9 +641,11 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
         if (flags & stored_attributes) save_attributes(fd.get(), flags | archive);
     }
     auto object = std::make_unique<File::Impl>(std::move(fd), utf16(leaf.name), mode, leaf.exists, share);
+    object->share->deletion=deletion ? std::move(deletion) : std::make_shared<Deletion>();
     object->list_directory = list_directory;
     if (!impl_->lock_domain) impl_->lock_domain = ByteLocks::domain(impl_->drive.get());
     object->locks = std::make_unique<ByteLocks>(impl_->lock_domain, object->share->ino);
+    if (flags & delete_on_close) impl_->disposition(*object,9);
     impl_->shares.push_back(object->share);
     return std::shared_ptr<File>(new File(std::move(object)));
 }
@@ -693,23 +743,106 @@ void Files::copy(std::u16string_view from, std::u16string_view to, bool fail_if_
 
 void Files::move(std::u16string_view from, std::u16string_view to, bool replace) {
     std::lock_guard lock(impl_->mutex);
-    auto source = impl_->locate(from);
+    impl_->rename(impl_->locate(from),to,replace,nullptr);
+}
+
+void Files::rename(const File& file, std::u16string_view name, std::uint32_t flags, const File* root) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->require_owned(file);
+    if (!(file.impl_->access.required & delete_share)) throw FileError(5,"rename requires DELETE");
+    if (flags & ~0x43u) throw FileError(50,"unsupported rename flags");
+    if (name.empty() || name.front()==u':') throw FileError(123,"invalid rename target");
+    const auto source=impl_->path_of(file.descriptor());
+    std::u16string relative;
+    if (root) {
+        impl_->require_owned(*root);
+        if (!S_ISDIR(details(root->descriptor()).st_mode)) throw FileError(267,"rename root is not a directory");
+        if (name.front()==u'\\' || name.front()==u'/' || name.find(u':')!=name.npos)
+            throw FileError(87,"absolute name with root handle");
+        relative=impl_->path_of(root->descriptor());
+        if (relative.back()!=u'\\') relative.push_back(u'\\');
+        relative.append(name);
+        name=relative;
+    }
+    impl_->rename(impl_->locate(source),name,flags,file.impl_->share.get());
+}
+
+void Files::Impl::rename(Location source, std::u16string_view to, unsigned flags, const Share* owner) {
     if (!source.leaf.exists) throw FileError(2, "move source missing");
-    auto destination = impl_->locate(to);
-    impl_->check_sharing(source.leaf.status, delete_share, 7);
+    if (owner && (owner->ino!=source.leaf.status.st_ino || owner->dev!=source.leaf.status.st_dev))
+        throw FileError(5,"rename source identity changed");
+    auto destination = locate(to);
+    check_sharing(source.leaf.status,delete_share,7,owner);
+    bool replace=flags&1;
     if (destination.leaf.exists && source.leaf.status.st_ino == destination.leaf.status.st_ino) {
         // A case-only rename must retain the spelling supplied by the caller,
         // even on a case-sensitive volume where lookup found the old name.
-        destination.leaf.name = utf8(resolve(to, impl_->cwd).back());
+        destination.leaf.name = utf8(resolve(to,cwd).back());
         replace = true;
     } else if (destination.leaf.exists) {
         if (!replace) throw FileError(183, "move destination exists");
         if (S_ISDIR(destination.leaf.status.st_mode)) throw FileError(5, "move destination is a directory");
-        impl_->can_remove(destination);
+        if (!(flags&2)) check_sharing(destination.leaf.status,delete_share,7);
+        if (!(flags&0x40) && (attributes(destination.open().get(),destination.leaf.status)&readonly))
+            throw FileError(5,"read-only rename target");
     }
     if (renameatx_np(source.dir.get(), source.leaf.name.c_str(), destination.dir.get(),
                      destination.leaf.name.c_str(), replace ? 0 : RENAME_EXCL))
         fail("move");
+}
+
+void Files::set_disposition(const File& object, std::uint32_t flags) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->require_owned(object);
+    impl_->disposition(*object.impl_,flags);
+}
+
+void Files::Impl::disposition(File::Impl& object, unsigned flags) {
+    if (!(object.access.required & delete_share)) throw FileError(5,"disposition requires DELETE");
+    if (flags & ~31u) throw FileError(87,"invalid disposition flags");
+    auto& state=*object.share->deletion;
+    std::lock_guard lock(state.mutex);
+    if (state.remove && state.owner!=object.share.get()) throw FileError(5,"other handle marked deletion");
+    if (!(flags&1)) {
+        if (state.on_close && !(flags&8)) throw FileError(5,"delete-on-close disposition");
+        state.remove={};
+        state.owner=nullptr;
+        state.pending=state.posix=state.on_close=false;
+        return;
+    }
+    auto where=locate(path_of(object.fd.get()));
+    const auto& st=where.leaf.status;
+    if (!where.leaf.exists || object.share->ino!=st.st_ino || object.share->dev!=st.st_dev)
+        throw FileError(5,"delete target changed");
+    const bool folder=S_ISDIR(st.st_mode);
+    auto fd=where.open();
+    if (folder) {
+        enumerate(fd.get(),[](const char*) { throw FileError(145,"directory not empty"); });
+    } else {
+        if (!(flags&16) && (attributes(fd.get(),st)&readonly)) throw FileError(5,"read-only file");
+        while (flock(fd.get(),LOCK_EX|LOCK_NB)) {
+            if (errno==EWOULDBLOCK) throw FileError(5,"file has an active section");
+            if (errno!=EINTR) fail("check mapped delete target");
+        }
+    }
+    // Keep an independent handle on both the drive and object. Recover the
+    // current name at close and reject symlinks, moved-out objects and inode
+    // swaps instead of unlinking whatever now occupies the original name.
+    auto anchor=std::make_shared<Impl>(walk({}));
+    auto pin=std::make_shared<Descriptor>(fcntl(object.fd.get(),F_DUPFD_CLOEXEC,0));
+    if (pin->get()<0) fail("pin pending delete");
+    state.remove=[anchor,pin,folder] {
+        const auto location=anchor->locate(anchor->path_of(pin->get()));
+        const auto pinned=details(pin->get());
+        if (!location.leaf.exists || location.leaf.status.st_ino!=pinned.st_ino ||
+            location.leaf.status.st_dev!=pinned.st_dev) return;
+        if (unlinkat(location.dir.get(),location.leaf.name.c_str(),folder ? AT_REMOVEDIR : 0))
+            fail("complete pending delete");
+    };
+    state.owner=object.share.get();
+    state.posix=flags&2;
+    state.on_close=flags&8;
+    state.pending=!state.on_close;
 }
 
 void Files::remove(std::u16string_view path, bool is_directory) {
@@ -738,6 +871,7 @@ void Files::set_attributes(std::u16string_view path, std::uint32_t attributes) {
 int Files::section_descriptor(const File& file, bool writable, std::uint64_t& length) const {
     // Open a separate description so another handle, including the original
     // file handle, cannot upgrade or release this section's lifetime lock.
+    if (file.impl_->share->deletion->pending) throw FileError(5,"mapping a pending delete");
     if (!file.impl_->access.read || (writable && !file.impl_->access.write))
         throw FileError(5, "section access exceeds file access");
     const auto name = final_name(file);
@@ -857,15 +991,16 @@ void Files::update_state(std::string_view name, std::size_t limit,
 
 std::u16string Files::final_name(const File& file) const {
     std::lock_guard lock(impl_->mutex);
-    if (!std::ranges::any_of(impl_->shares, [&](const auto& owner) {
-        return owner.lock() == file.impl_->share;
-    })) throw FileError(5, "foreign file handle");
+    impl_->require_owned(file);
+    return impl_->path_of(file.descriptor());
+}
 
+std::u16string Files::Impl::path_of(int fd) const {
     // Recover a renamed object's path only if it is still reachable at the
     // same identity from the pinned guest root. No host paths reach the guest.
     std::array<char, PATH_MAX> root{}, path{};
-    if (fcntl(impl_->drive.get(), F_GETPATH, root.data()) ||
-        fcntl(file.descriptor(), F_GETPATH, path.data())) fail("final handle path");
+    if (fcntl(drive.get(), F_GETPATH, root.data()) ||
+        fcntl(fd, F_GETPATH, path.data())) fail("final handle path");
     const std::string_view prefix(root.data());
     std::string_view relative(path.data());
     if (!relative.starts_with(prefix)) throw FileError(5, "file outside guest root");
@@ -873,8 +1008,8 @@ std::u16string Files::final_name(const File& file) const {
     if ((!relative.empty() && relative.front() != '/') || relative.find('\\') != relative.npos)
         throw FileError(5, "invalid final path");
     const auto name = relative.empty() ? std::u16string(u"C:\\") : full_name(resolve(utf16(relative), {}));
-    const auto pinned = details(file.descriptor());
-    const auto where = impl_->locate(name, true);
+    const auto pinned = details(fd);
+    const auto where = locate(name,true);
     if (!where.leaf.exists || where.leaf.status.st_ino != pinned.st_ino ||
         where.leaf.status.st_dev != pinned.st_dev) throw FileError(5, "final handle changed");
     return name;
