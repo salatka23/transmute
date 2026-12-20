@@ -53,5 +53,17 @@ u32 entry(u32 exercise_wrong_import) {
     if (!length || length("export")!=6 || !absent(user,"_iob")) return 62;
     if (!GetProcAddress(handles[11],"_iob") || !GetProcAddress(handles[10],"RtlVirtualUnwind") ||
         !GetProcAddress(kernel,"RtlVirtualUnwind")) return 63;
+    typedef u8* (*AllocateBytes)(const char*,u32);
+    typedef u32 (*ByteLength)(u8*);
+    typedef void (*Release)(u8*);
+    AllocateBytes bytes=(AllocateBytes)GetProcAddress(handles[5],(const char*)150);
+    ByteLength size=(ByteLength)GetProcAddress(handles[5],"SysStringByteLen");
+    Release release=(Release)GetProcAddress(handles[5],(const char*)6);
+    if (!bytes || bytes!=(AllocateBytes)GetProcAddress(handles[5],"SysAllocStringByteLen") ||
+        !size || size!=(ByteLength)GetProcAddress(handles[5],(const char*)149) || !release) return 65;
+    u8 *binary=bytes("a\0b\x81\xff",5);
+    if (!binary || size(binary)!=5 || binary[0]!='a' || binary[1] || binary[2]!='b' ||
+        binary[3]!=129 || binary[4]!=255 || binary[5] || binary[6]) return 66;
+    release(binary);
     return PRINT("system module exports and ordinals OK\n") ? 0 : 64;
 }

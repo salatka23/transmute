@@ -45,6 +45,8 @@ std::string automation_ordinal(unsigned ordinal) {
     case 8: return "VariantInit";
     case 9: return "VariantClear";
     case 10: return "VariantCopy";
+    case 149: return "SysStringByteLen";
+    case 150: return "SysAllocStringByteLen";
     default: return {};
     }
 }
