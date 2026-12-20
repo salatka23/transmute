@@ -233,7 +233,7 @@ class Machine {
         }
         ~SearchScope() { machine.search_floor_ = previous; }
     };
-    Va frame_slots_{};
+    Va frame_slots_{}, query_steps_{};
     static constexpr Va heap_limit = Heap::limit;
 
     void progress() const { if (host_.progress) host_.progress(result_.instructions); }
@@ -479,6 +479,12 @@ class Machine {
                 const auto type = expected.image->type_name(expected.token);
                 return type == "System.IDisposable" || type == (item.tag == Item::BinaryReader ?
                        "System.IO.BinaryReader" : "System.IO.BinaryWriter");
+            }
+            if (item.tag == Item::Query || item.tag == Item::Cursor) {
+                const auto type = expected.image->type_name(expected.token);
+                if (item.tag == Item::Query)
+                    return type == enumerable_type || type == "System.Collections.IEnumerable";
+                return type == cursor_type || type == "System.Collections.IEnumerator" || type == "System.IDisposable";
             }
             if (item.tag == Item::Stream) {
                 const auto type = expected.image->type_name(expected.token);
@@ -728,6 +734,9 @@ class Machine {
             type.arguments != context.owner ||
             invoke.image->delegate(invoke.owner,context.owner.size()) != invoke.signature)
             fail("invalid delegate invocation");
+        return delegate_targets(item,args.subspan(1),depth);
+    }
+    Value delegate_targets(const Item& item, std::span<const Value> args, unsigned depth) {
         Value last;
         // Invocation lists never mutate in place. A called method can
         // replace its source delegate, throw, or invoke the list again.
@@ -735,7 +744,7 @@ class Machine {
             const auto& target = function(handle);
             std::vector<Value> actual;
             if (target.method->signature.instance) actual.push_back(target.receiver);
-            actual.insert(actual.end(),args.begin()+1,args.end());
+            for (auto v : args) actual.push_back(copy(v));
             last = call(*target.method,std::move(actual),depth+1,0,target.context);
         }
         return last;
@@ -858,14 +867,20 @@ class Machine {
 #include "paths.inc"
 #include "streams.inc"
 #include "binary.inc"
+#include "linq.inc"
 
-    Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context) {
+    Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context,
+                   unsigned depth) {
+        if (m.type == "System.Linq.Enumerable") return linq_api(m,args,context,depth);
+        if (m.type == enumerable_type || m.type == cursor_type || m.type == "System.Collections.IEnumerable" ||
+            m.type == "System.Collections.IEnumerator") return cursor_api(m,args,depth);
         if (encoding_class(m.type)) return encoding_api(m,args);
         if (m.type == "System.IO.File") return file_api(m,args);
         if (m.type == "System.IO.Stream" || m.type == "System.IO.MemoryStream") return stream_api(m,args);
         if (m.type == "System.IO.BinaryReader" || m.type == "System.IO.BinaryWriter") return binary_api(m,args);
         if (m.type == "System.IDisposable" && m.name == "Dispose" && args.size() == 1 && args[0].kind == Kind::Ref) {
             const auto tag = object(args[0]).tag;
+            if (tag == Item::Cursor) return cursor_api(m,args,depth);
             if (tag == Item::Stream) return stream_api(m,args);
             if (tag == Item::BinaryReader || tag == Item::BinaryWriter) return binary_api(m,args);
         }
@@ -994,7 +1009,7 @@ class Machine {
             if ((m.token >> 24) == 6 && m.name != ".cctor" && (!m.signature.instance || m.name == ".ctor"))
                 initialize(class_id(*m.image,m.owner,context.owner),false,depth);
             if (!m.dll.empty()) return native(m,incoming);
-            if ((m.token >> 24) == 10) return external(m,incoming,constraint,context);
+            if ((m.token >> 24) == 10) return external(m,incoming,constraint,context,depth);
             if (!starts_.contains(&m)) {
                 const auto starts = boundaries(m.code);
                 auto valid = [&](Word pos) { return pos == starts.size() || (pos < starts.size() && starts[pos]); };

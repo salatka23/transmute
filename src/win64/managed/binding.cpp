@@ -45,7 +45,9 @@ const Metadata* Assemblies::assembly(const Metadata& source, Token reference) {
     const auto expected = identity(source,scope>>2);
     const auto& key = expected.name;
     if (key == "mscorlib" || key == "system.private.corelib" || key == "system.runtime" ||
-        key == "system.console" || key == "netstandard") return nullptr;
+        key == "system.console" || key == "netstandard" ||
+        ((key == "system.core" || key == "system.linq") &&
+         source.type_name(reference) == "System.Linq.Enumerable")) return nullptr;
     if (expected.signed_key) fail("signed managed assembly binding unsupported");
     const auto simple = source.string(source.cell(35,scope>>2,6));
     const Metadata* target{};

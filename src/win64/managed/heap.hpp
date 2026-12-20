@@ -74,14 +74,20 @@ struct StreamState {
     bool open{true}, writable{true}, exposed{}, expandable{}, leave_open{};
 };
 
+struct CursorState {
+    Word index{}, version{};
+    bool done{}, tail{}, active{};
+};
+
 struct Item {
     enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak, List, Builder, Dictionary,
-               StringComparer, Encoding, Stream, BinaryReader, BinaryWriter } tag;
+               StringComparer, Encoding, Stream, BinaryReader, BinaryWriter, Query, Cursor } tag;
     EncodingInfo encoding;
     std::string exception_type; // first framework base for user-defined exceptions
     std::unique_ptr<Function> function;
     std::unique_ptr<DictionaryData> dictionary;
     std::unique_ptr<StreamState> stream;
+    std::unique_ptr<CursorState> cursor;
     Value weak = Value::ref();
     Value inner = Value::ref();
     Token type{};

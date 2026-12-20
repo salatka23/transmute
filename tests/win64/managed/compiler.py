@@ -89,6 +89,10 @@ def run(runner, prefix, scratch, name):
                 compile_image(dll, source.with_name("Library.cs"), "-target:library")
                 library = check_executable(dll)
                 compile_image(exe, source, "-r:"+str(dll))
+            elif name == "Linq":
+                # Compile against the reference assembly only. The guest
+                # receives no compiler framework libraries.
+                compile_image(exe, source, "-r:"+str(bcl / "System.Core.dll"))
             else:
                 compile_image(exe, source)
             original = check_executable(exe)
