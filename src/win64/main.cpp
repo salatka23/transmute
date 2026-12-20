@@ -101,6 +101,14 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"invalidations\":" << c.invalidations << ",\"code_bytes\":" << c.code_bytes
               << ",\"services\":" << thread.service_count + process.worker_services << ",\"callbacks\":" << thread.callbacks + process.worker_callbacks
               << ",\"workers\":" << process.workers
+              << ",\"children\":{\"count\":" << process.children.count
+              << ",\"missing\":" << process.children.missing
+              << ",\"nonzero\":" << process.children.nonzero
+              << ",\"first_nonzero\":" << process.children.first_nonzero
+              << ",\"jit_instructions\":" << process.children.jit_instructions
+              << ",\"interpreted\":" << process.children.interpreted
+              << ",\"fallback\":" << process.children.fallback
+              << ",\"exceptions\":" << process.children.exceptions << '}'
               << ",\"dll_attaches\":" << process.dll_attaches << ",\"dll_detaches\":" << process.dll_detaches
               << ",\"relocations\":" << process.relocations << ",\"tls_callbacks\":" << process.tls_callbacks
               << ",\"exceptions\":" << process.exceptions
@@ -163,12 +171,13 @@ int run(int argc, char** argv) {
         }
         else if (arg == "--trace") options.trace = true;
         else if (arg == "--cache") options.cache = true;
+        else if (arg == "--wait-children") options.wait_children = true;
         else if (arg == "--prefix") options.prefix = next();
         else if (arg == "--env") options.environment.emplace_back(next());
         else if (arg == "--cwd") options.cwd = next();
         else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--limit N] [--arg N]... [--trace] [--events FILE] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n";
             return 0;
         } else if (arg.starts_with('-')) throw std::runtime_error("unexpected argument");
         else options.image = arg;
@@ -178,7 +187,12 @@ int run(int argc, char** argv) {
     try {
         auto code = runtime.run();
         if (show_stats) stats(runtime, code);
-        report_child_exit(code);
+        const auto counters = runtime.counters();
+        ChildReport tree{.count = 1, .nonzero = code ? 1u : 0u, .first_nonzero = code,
+                         .jit_instructions = counters.jit_instructions, .interpreted = counters.interpreted,
+                         .fallback = counters.fallback, .exceptions = runtime.statistics().exceptions};
+        tree.append(runtime.statistics().children);
+        report_child_exit(code,tree);
         return static_cast<int>(code & 255);
     } catch (const std::exception&) {
         if (show_stats) stats(runtime,std::nullopt);

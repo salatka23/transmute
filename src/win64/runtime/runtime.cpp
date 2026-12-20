@@ -146,6 +146,7 @@ std::uint32_t Runtime::run() {
             notify(main_,found->second,0,true);
     }
     main_.cpu = saved;
+    if (options_.wait_children) stats_.children = process_.finish_children();
     if (cache_) cache_->save();
     if (gui_.pending_script()) throw std::runtime_error(std::to_string(gui_.pending_script()) +
         " unconsumed event script messages, guest exit " + std::to_string(code));

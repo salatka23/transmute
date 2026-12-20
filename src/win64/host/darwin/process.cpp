@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -25,8 +26,12 @@ namespace transmute::win64 {
 namespace {
 
 constexpr int status_fd = 3, image_fd = 4, environment_fd = 5;
-constexpr std::uint32_t status_magic = 0x31584554; // TEX1
-using Status = std::array<std::uint32_t, 2>;
+constexpr std::uint32_t status_magic = 0x32584554; // TEX2
+struct Status {
+    std::uint32_t magic, code;
+    ChildReport report;
+};
+static_assert(sizeof(Status) <= PIPE_BUF);
 
 bool runner_child() {
     const char* marker = std::getenv("TRANSMUTE_WIN64_CHILD");
@@ -139,13 +144,13 @@ std::filesystem::path child_image_source(const std::filesystem::path& fallback) 
     return "/dev/fd/4";
 }
 
-void report_child_exit(std::uint32_t code) noexcept {
+void report_child_exit(std::uint32_t code, const ChildReport& report) noexcept {
     if (!runner_child()) return;
     struct stat st{};
     if (fstat(status_fd, &st) || !S_ISFIFO(st.st_mode)) return;
-    const Status status{status_magic, code};
+    const Status status{status_magic, code, report};
     // One pipe-atomic write. Host exit status alone is only eight bits.
-    while (::write(status_fd, status.data(), sizeof(status)) < 0 && errno == EINTR) {}
+    while (::write(status_fd, &status, sizeof(status)) < 0 && errno == EINTR) {}
     close(status_fd);
 }
 
@@ -333,14 +338,18 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         pid_t waited;
         do { waited = waitpid(job->pid, &state, 0); } while (waited < 0 && errno == EINTR);
         std::uint32_t exit_code = 0xc0000001u;
+        ChildReport report{.count = 1, .missing = 1};
         if (waited == job->pid && WIFEXITED(state)) {
             Status result{};
-            auto n = read_retry(job->status.value, result.data(), sizeof(result));
-            exit_code = n == sizeof(result) && result[0] == status_magic
-                        ? result[1] : static_cast<std::uint32_t>(WEXITSTATUS(state));
+            auto n = read_retry(job->status.value, &result, sizeof(result));
+            if (n == sizeof(result) && result.magic == status_magic) {
+                exit_code = result.code;
+                report = result.report;
+            } else exit_code = static_cast<std::uint32_t>(WEXITSTATUS(state));
         }
         {
             std::lock_guard lock(job->child->mutex_);
+            job->child->report_ = report;
             job->child->code_ = exit_code;
         }
         job->child->changed_.notify_all();
@@ -356,6 +365,12 @@ bool Child::wait(std::uint32_t milliseconds) {
         return true;
     }
     return changed_.wait_for(lock, std::chrono::milliseconds(milliseconds), finished);
+}
+
+ChildReport Child::join() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock,[&] { return code_.has_value(); });
+    return report_;
 }
 
 std::optional<std::uint32_t> Child::exit_code() {

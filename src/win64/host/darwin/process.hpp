@@ -1,5 +1,7 @@
 #pragma once
 
+#include "win64/child_report.hpp"
+
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -60,12 +62,14 @@ public:
     std::uint32_t id() const { return id_; }
     bool wait(std::uint32_t milliseconds);
     std::optional<std::uint32_t> exit_code();
+    ChildReport join();
 
 private:
     std::uint32_t id_{};
     std::mutex mutex_;
     std::condition_variable changed_;
     std::optional<std::uint32_t> code_;
+    ChildReport report_;
 };
 
 } // namespace darwin

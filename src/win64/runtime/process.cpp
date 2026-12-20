@@ -207,6 +207,8 @@ struct ProcessApi::Impl {
     Mode mode;
     Va limit;
     Environment* environment;
+    bool wait_children{};
+    std::vector<ChildPtr> supervised;
     std::mutex mutex;
     std::map<Va, Object> handles;
     Va next{first_handle};
@@ -214,8 +216,9 @@ struct ProcessApi::Impl {
     // Guest handle state must never close or modify the runner's file descriptors.
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
 
-    Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env)
-        : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit), environment(env) {}
+    Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children)
+        : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit),
+          environment(env), wait_children(wait_children) {}
 
     Va add(Object object) {
         if (handles.size() >= handle_limit - first_handle) throw FileError(4, "process handle table full");
@@ -356,10 +359,12 @@ struct ProcessApi::Impl {
         if (handles.size() > handle_limit - first_handle - 2) throw FileError(4, "process handle table full");
         auto block = arg(6) ? Environment::read_block(m, arg(6), Dword(arg(5)) & 0x400u)
                             : environment ? environment->snapshot() : std::u16string(2, 0);
-        auto child = darwin::Child::spawn(*image,
-            {"--prefix", prefix.string(), "--engine", mode == Mode::Jit ? "jit" : "interp",
-             "--limit", std::to_string(limit), "--command-line", utf8(command), "--cwd", utf8(cwd)},
-            streams, std::move(block));
+        std::vector<std::string> arguments{"--prefix", prefix.string(), "--engine",
+            mode == Mode::Jit ? "jit" : "interp", "--limit", std::to_string(limit),
+            "--command-line", utf8(command), "--cwd", utf8(cwd)};
+        if (wait_children) arguments.push_back("--wait-children");
+        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block));
+        if (wait_children) supervised.push_back(child);
         auto process = add({{}, child, process_flags});
         Va thread{};
         try {
@@ -530,9 +535,25 @@ struct ProcessApi::Impl {
     }
 };
 
-ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env)
-    : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit, env)) {}
+ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va limit,
+                       Environment* env, bool wait_children)
+    : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit, env, wait_children)) {}
 ProcessApi::~ProcessApi() = default;
+
+ChildReport ProcessApi::finish_children() {
+    // All guest threads and detach callbacks have finished. Drop the
+    // parent's pipe endpoints before waiting, so readers can observe EOF.
+    std::vector<ChildPtr> children;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->handles.clear();
+        impl_->input.reset();
+        children.swap(impl_->supervised);
+    }
+    ChildReport result;
+    for (const auto& child : children) result.append(child->join());
+    return result;
+}
 
 bool ProcessApi::supports(std::string_view name) {
     return std::ranges::find(names, name) != std::end(names);

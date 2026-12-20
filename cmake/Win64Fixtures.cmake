@@ -155,7 +155,7 @@ add_test(NAME win64_m3_hardened_smc COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/win64/host/hardened_jit.sh")
 set_tests_properties(win64_m3_hardened_smc PROPERTIES TIMEOUT 60)
 
-foreach(program child launcher)
+foreach(program child launcher detached)
     win64_fixture(${program} SOURCE "${PROJECT_SOURCE_DIR}/tests/win64/runtime/${program}.c"
         LIBS "${kernel_lib}" HEADERS "${api_header}"
         FLAGS -fno-vectorize -fno-slp-vectorize -fno-unroll-loops)
@@ -163,7 +163,7 @@ endforeach()
 add_test(NAME win64_m4_processes COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/win64/runtime/processes.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/launcher.exe" "${guest_dir}/child.exe"
-    "${CMAKE_CURRENT_BINARY_DIR}")
+    "${guest_dir}/detached.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_processes PROPERTIES TIMEOUT 50)
 
 set(WIN64_7ZIP "${PROJECT_SOURCE_DIR}/artifacts/win64/7zip/x64/7za.exe" CACHE FILEPATH
