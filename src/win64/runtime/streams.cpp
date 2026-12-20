@@ -20,6 +20,8 @@ namespace {
 
 constexpr Va failed = ~Va{};
 constexpr unsigned read_access = 0x80000000u, write_access = 0x40000000u, append_access = 4;
+constexpr unsigned read_only = 1, directory_attribute = 0x10;
+constexpr unsigned permission_read = 0x100, permission_write = 0x80;
 constexpr std::size_t buffer_size = 16384, max_field = 1u << 20;
 
 // The legacy Windows CRT errno space is separate from Win32 last-error
@@ -60,6 +62,37 @@ constexpr unsigned crt_error(unsigned win32) {
     case 998: return 14;               // EFAULT
     case 1113: return 42;              // EILSEQ
     default: return 22;                // EINVAL
+    }
+}
+
+// Guest path arguments use the same UTF-8/UTF-16 conventions as Files.
+// Check the UTF-16 path length after conversion, not the UTF-8 byte count.
+std::u16string file_argument(Call& c, unsigned index, bool wide, bool mode = false) {
+    const auto address = c.arg(index);
+    if (!address) throw FileError(87,"null CRT file argument");
+    std::string narrow;
+    try {
+        if (wide) return c.wide(address,mode ? 32 : 32768);
+        narrow = c.narrow(address,mode ? 32 : 3*32768);
+    } catch (const MemoryFault&) { throw FileError(998,"invalid CRT file argument"); }
+      catch (const std::runtime_error&) { throw FileError(mode ? 87 : 206,"unterminated CRT file argument"); }
+    return utf16(narrow);
+}
+
+template<class T> void store_result(Memory& memory, Va address, T value) {
+    if (!address) throw FileError(87,"null CRT output");
+    try { memory.write(address,value); }
+    catch (const MemoryFault&) { throw FileError(998,"invalid CRT output"); }
+}
+
+unsigned file_sharing(unsigned mode, bool writable) {
+    switch (mode) {
+    case 0x10: return 0; // _SH_DENYRW
+    case 0x20: return 1; // _SH_DENYWR
+    case 0x30: return 2; // _SH_DENYRD
+    case 0x40: return 3; // _SH_DENYNO
+    case 0x80: return writable ? 0 : 1; // _SH_SECURE
+    default: throw FileError(87,"invalid CRT sharing mode");
     }
 }
 
@@ -248,6 +281,17 @@ struct Stream {
     void reset() {
         eof = can_push = false;
         pushed = ahead = -1;
+    }
+
+    // FILE positions count physical bytes, including text-mode CRLFs. A
+    // buffered append will land at EOF even after a seek to another offset.
+    Va position() const {
+        const auto pending = used-consumed;
+        const auto base = append && pending && !reading ? file->size() : file->seek(0,1);
+        const auto unread = (reading ? pending : 0) + (pushed >= 0);
+        if (base < unread) throw FileError(131,"negative stream position");
+        if (!reading && pending > INT64_MAX-base) throw FileError(87,"stream position overflow");
+        return base-unread+(reading ? 0 : pending);
     }
 
     void configure(Call& c) {
@@ -533,7 +577,8 @@ struct Streams::Impl {
     Va error_cell(Va teb) {
         auto& value = errors[teb];
         if (!value) {
-            // errno, padding, then separate narrow and UTF-16 message buffers.
+            // Two Win64 32-bit cells (errno, _doserrno), followed by
+            // separate narrow and UTF-16 message buffers.
             value = vm.allocate(8+error_chars*3, true);
             if (!value) throw std::runtime_error("CRT errno allocation failed");
         }
@@ -607,6 +652,9 @@ struct Streams::Impl {
 
     Va attach(Memory& memory, Stream& stream, int fd) {
         if (stream.handle) throw FileError(87,"descriptor already has a stream");
+        // Reserve the lazy _iob array before handing out a dynamic FILE*.
+        // Otherwise lookup after fclose can allocate stdin at that freed VA.
+        if (iob) iob();
         const auto ptr = vm.allocate(48,true);
         if (!ptr) throw FileError(8,"FILE allocation failed");
         try {
@@ -636,23 +684,39 @@ struct Streams::Impl {
         descriptors.erase(fd);
     }
 
-    Va open(Call& c, bool high_level, bool wide) {
-        const auto fd = available();
-        const auto path = files.absolute(wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0))));
+    Va open(Call& c, std::string_view name, bool high_level) {
+        const bool wide = name.starts_with("_w"), secure = name.ends_with("_s");
+        const bool shared = name.find("sopen") != name.npos; // _[w]sopen[_s] and _[w]fsopen
+        const unsigned first = secure ? 1 : 0;
+        const auto target = secure ? c.arg(0) : 0;
+        // Validate and initialize the caller's slot before any destructive
+        // disposition. The descriptor ABI writes only four bytes.
+        if (secure) {
+            if (high_level) store_result(c.memory,target,Va{});
+            else store_result(c.memory,target,-1);
+        }
+        const auto filename = file_argument(c,first,wide);
+        if (high_level && filename.empty()) throw FileError(87,"empty CRT file name");
         Stream result{};
         result.process = &bridge;
-        unsigned disposition = 3;
+        unsigned disposition = 3, attributes = 0;
         if (high_level) {
-            const auto mode = wide ? utf8(c.wide(c.arg(1),32)) : c.narrow(c.arg(1),32);
+            const auto mode = utf8(file_argument(c,first+1,wide,true));
             file_mode(result,mode);
             if (result.append) disposition = 4;
             if (mode.front() == 'w') disposition = mode.find('x') == mode.npos ? 2 : 1;
         } else {
-            const auto flags = static_cast<unsigned>(c.arg(1));
+            const auto flags = static_cast<unsigned>(c.arg(first+1));
             const bool create = flags & 0x100, truncate = flags & 0x200;
             if ((flags & 3) == 3 || (flags & 0xc000) == 0xc000 || ((flags & 3) == 0 && truncate) ||
                 (flags & ~(0x8000u|0x4000u|0x700u|0x80u|0x30u|0x08u|3u)))
                 throw FileError(87,"invalid CRT open flags");
+            if (create || secure) {
+                const auto permissions = static_cast<unsigned>(c.arg(first+2+shared));
+                if (secure && (permissions & ~(permission_read|permission_write)))
+                    throw FileError(87,"invalid CRT creation permissions");
+                if (create && !(permissions & permission_write)) attributes |= read_only;
+            }
             result.readable = (flags & 3) != 1;
             result.writable = flags & 3;
             result.no_inherit = flags & 0x80;
@@ -660,17 +724,26 @@ struct Streams::Impl {
             result.text = !(flags & 0x8000);
             disposition = create ? flags & 0x400 ? 1 : truncate ? 2 : 4 : truncate ? 5 : 3;
         }
+        const auto sharing = shared ? static_cast<unsigned>(c.arg(first+2)) : secure ? 0x80u : 0x40u;
+        const auto share = file_sharing(sharing,result.writable);
+        const auto path = files.absolute(filename);
+        const auto fd = available();
         unsigned access = result.readable ? read_access : 0;
         if (result.writable)
             access |= result.append && disposition != 2 && disposition != 5 ? append_access : write_access;
-        result.file = files.open(path,access,3,disposition);
-        if (file_api) result.token = file_api->add_file(result.file,path,access);
+        result.file = files.open(path,access,share,disposition,attributes);
         auto& stream = descriptors.emplace(fd,std::move(result)).first->second;
         try {
+            if (file_api) stream.token = file_api->add_file(stream.file,path,access);
             update_descriptor(c.memory,fd);
-            return high_level ? attach(c.memory,stream,fd) : static_cast<Va>(fd);
+            const auto value = high_level ? attach(c.memory,stream,fd) : static_cast<Va>(fd);
+            if (!secure) return value;
+            if (high_level) store_result(c.memory,target,value);
+            else store_result(c.memory,target,fd);
+            return 0;
         } catch (...) {
             release(fd,stream);
+            update_descriptor(c.memory,fd);
             throw;
         }
     }
@@ -746,6 +819,35 @@ struct Streams::Impl {
         return target;
     }
 
+    Va path_operation(std::string_view name, Call& c) {
+        const auto path = file_argument(c,0,name.starts_with("_w"));
+        if (name == "_mkdir" || name == "_wmkdir") {
+            const auto full = files.absolute(path);
+            if (full == u"C:\\") throw FileError(183,"drive root already exists");
+            files.make_directory(full);
+        } else if (name == "_rmdir" || name == "_wrmdir") {
+            const auto full = files.absolute(path);
+            if (full == u"C:\\" || fold_case(full) == fold_case(files.current_directory()))
+                throw FileError(145,"cannot remove current or root directory");
+            files.remove(full,true);
+        } else if (name == "_chdir" || name == "_wchdir") {
+            files.set_current_directory(path);
+        } else if (name == "_chmod" || name == "_wchmod") {
+            // _S_IWRITE controls just the guest read-only attribute. Preserve
+            // hidden, archive and other flags when changing the permission.
+            const auto full = files.absolute(path);
+            const auto attrs = files.info(full).attributes;
+            files.set_attributes(full,(c.arg(1) & permission_write) ? attrs & ~read_only : attrs | read_only);
+        } else {
+            const auto mode = static_cast<unsigned>(c.arg(1));
+            if (mode & ~6u) throw FileError(87,"invalid CRT access mode");
+            const auto attrs = files.info(path).attributes;
+            if ((mode & 2) && (attrs & read_only) && !(attrs & directory_attribute))
+                throw FileError(5,"read-only file");
+        }
+        return 0;
+    }
+
     static Va stat(Call& c, const FileInfo& info, bool small) {
         const auto output = c.arg(1);
         c.memory.write(output,std::array<std::byte,56>{}.data(),small ? 48 : 56);
@@ -776,7 +878,7 @@ struct Streams::Impl {
         }
         if (name == "_fdopen" || name == "_wfdopen") {
             Stream mode{};
-            file_mode(mode,name == "_wfdopen" ? utf8(c.wide(c.arg(1),32)) : c.narrow(c.arg(1),32));
+            file_mode(mode,utf8(file_argument(c,1,name == "_wfdopen",true)));
             if ((mode.readable && !stream.readable) || (mode.writable && !stream.writable))
                 throw FileError(87,"inconsistent stream and descriptor access");
             auto ptr = attach(c.memory,stream,fd);
@@ -813,13 +915,20 @@ struct Streams::Impl {
             return stream.transfer(c.memory,c.arg(1),1,count,name == "_write",true);
         }
         if (name == "fseek" || name == "_fseeki64" || name == "_lseek" || name == "_lseeki64" ||
-            name == "rewind") {
+            name == "rewind" || name == "fsetpos") {
             if (!stream.file) throw FileError(87,"cannot seek non-disk stream");
+            const bool rewind = name == "rewind", restore = name == "fsetpos";
+            std::int64_t offset{};
+            unsigned origin{};
+            if (restore) {
+                try { offset = c.memory.read<std::int64_t>(c.arg(1)); }
+                catch (const MemoryFault&) { throw FileError(998,"invalid CRT position input"); }
+            } else if (!rewind) {
+                offset = name.ends_with("i64") ? static_cast<std::int64_t>(c.arg(1)) :
+                                                 static_cast<std::int32_t>(c.arg(1));
+                origin = static_cast<unsigned>(c.arg(2));
+            }
             if (!name.starts_with("_lseek")) stream.flush();
-            const bool rewind = name == "rewind";
-            auto offset = rewind ? std::int64_t{} : name.ends_with("i64") ?
-                static_cast<std::int64_t>(c.arg(1)) : static_cast<std::int32_t>(c.arg(1));
-            const auto origin = rewind ? 0 : static_cast<unsigned>(c.arg(2));
             if (origin == 1 && stream.pushed >= 0) {
                 if (offset == INT64_MIN) throw FileError(87,"relative seek overflow");
                 --offset;
@@ -829,12 +938,14 @@ struct Streams::Impl {
             if (rewind) stream.failure = false;
             return name.starts_with("_lseek") ? pos : 0;
         }
-        if (name == "ftell" || name == "_ftelli64" || name == "_tell" || name == "_telli64") {
+        if (name == "ftell" || name == "_ftelli64" || name == "_tell" || name == "_telli64" ||
+            name == "fgetpos") {
             if (!stream.file) throw FileError(87,"cannot tell non-disk stream");
-            auto position = stream.file->seek(0,1);
-            if (name.starts_with("_tell")) return position;
-            const auto pending = stream.used-stream.consumed;
-            return (stream.reading ? position-pending : position+pending)-(stream.pushed >= 0 ? 1 : 0);
+            if (name.starts_with("_tell")) return stream.file->seek(0,1);
+            const auto position = stream.position();
+            if (name != "fgetpos") return position;
+            store_result(c.memory,c.arg(1),position);
+            return 0;
         }
         if (name == "_filelength" || name == "_filelengthi64" || name == "_commit" ||
             name == "_chsize_s" || name.starts_with("_fstat")) {
@@ -963,13 +1074,28 @@ struct Streams::Impl {
     std::optional<Va> call(Lock& lock, std::string_view name, Call& c, Va teb) {
         if (!bridge.memory) bridge.memory = &c.memory;
         if (name == "_errno") return error_cell(teb);
+        if (name == "__doserrno") return error_cell(teb)+4;
+        if (name == "_get_doserrno") {
+            store_result(c.memory,c.arg(0),c.memory.read<unsigned>(error_cell(teb)+4));
+            return 0;
+        }
+        if (name == "_set_doserrno") {
+            c.memory.write<unsigned>(error_cell(teb)+4,c.arg(0));
+            return 0;
+        }
         if (name == "__sys_nerr" || name == "__sys_errlist") return error_table(c.memory,name == "__sys_nerr");
         if (name == "strerror" || name == "strerror_s" || name == "_wcserror" || name == "_wcserror_s")
             return error_string(c,teb,name.starts_with("_w"),name.ends_with("_s"));
-        if (name == "fopen" || name == "_wfopen" || name == "_open" || name == "_wopen")
-            return open(c,name.ends_with("fopen"),name.starts_with("_w"));
+        if (name == "fopen" || name == "_wfopen" || name == "fopen_s" || name == "_wfopen_s" ||
+            name == "_fsopen" || name == "_wfsopen") return open(c,name,true);
+        if (name == "_open" || name == "_wopen" || name == "_sopen" || name == "_wsopen" ||
+            name == "_sopen_s" || name == "_wsopen_s") return open(c,name,false);
         if (name == "_open_osfhandle") return from_handle(c);
         if (name == "_getcwd" || name == "_wgetcwd") return working_directory(c,name == "_wgetcwd");
+        if (name == "_access" || name == "_waccess" || name == "_access_s" || name == "_waccess_s" ||
+            name == "_mkdir" || name == "_wmkdir" || name == "_rmdir" || name == "_wrmdir" ||
+            name == "_chdir" || name == "_wchdir" || name == "_chmod" || name == "_wchmod")
+            return path_operation(name,c);
         if (name.starts_with("_stat") || name.starts_with("_wstat")) {
             const auto path = name.starts_with("_w") ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0)));
             return stat(c,files.info(path),name.ends_with("i32"));
@@ -987,6 +1113,8 @@ struct Streams::Impl {
             if (auto found=handles.find(c.arg(0));found!=handles.end()) return found->second;
             return std::nullopt; // Standard descriptors use the CRT's _iob array.
         }
+        if ((name == "fgetpos" || name == "fsetpos") && (!c.arg(0) || !c.arg(1)))
+            throw FileError(87,"null CRT position argument");
         int fd{};
         // __stdio_common_v[f/fw]printf takes (options, FILE*, format,
         // locale, va_list). Its leading '_' does not designate a raw fd.
@@ -1079,6 +1207,10 @@ bool Streams::supports(std::string_view name) {
         "lstrlenA", "lstrlenW", "qsort", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW",
         "CharUpperA", "strcpy", "strncat", "__sys_nerr", "__sys_errlist",
         "strerror", "strerror_s", "_wcserror", "_wcserror_s",
+        "__doserrno", "_get_doserrno", "_set_doserrno",
+        "_access", "_waccess", "_access_s", "_waccess_s", "_mkdir", "_wmkdir", "_rmdir", "_wrmdir",
+        "_chdir", "_wchdir", "_chmod", "_wchmod", "fopen_s", "_wfopen_s", "_fsopen", "_wfsopen",
+        "_sopen", "_wsopen", "_sopen_s", "_wsopen_s", "fgetpos", "fsetpos",
         "_wfopen", "_wopen", "_wstat64i32", "_wstat64", "_stat64i32", "_fstat64", "_fstat64i32",
         "_lseeki64", "_fseeki64", "_ftelli64", "_telli64", "_tell", "_filelengthi64", "_commit", "_chsize_s",
         "_get_osfhandle", "_open_osfhandle", "_setmode", "_isatty", "_dup", "_dup2", "_fdopen", "_wfdopen",
@@ -1099,12 +1231,18 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
         return impl_->call(lock,name,c,teb);
     } catch (const FileError& e) {
         std::lock_guard lock(impl_->mutex);
-        c.memory.write(impl_->error_cell(teb), crt_error(e.code));
+        const auto cell = impl_->error_cell(teb);
+        const auto error = e.code == 267 && (name == "_rmdir" || name == "_wrmdir") ? 41u : crt_error(e.code);
+        c.memory.write(cell,error);
+        // Parameter checks in the CRT do not report an OS failure.
+        if (e.code != 87) c.memory.write(cell+4,e.code);
         if (name=="bsearch" || name=="bsearch_s") return 0;
-        if (name == "_chsize_s" || name == "strerror_s" || name == "_wcserror_s") return crt_error(e.code);
+        if (name == "_chsize_s" || name == "strerror_s" || name == "_wcserror_s" || name == "_get_doserrno" ||
+            name == "_access_s" || name == "_waccess_s" || name == "fopen_s" || name == "_wfopen_s" ||
+            name == "_sopen_s" || name == "_wsopen_s") return error;
         if (name == "_isatty" || name == "_getcwd" || name == "_wgetcwd" || name == "_fdopen" ||
             name == "_wfdopen" || name == "_wfopen" || name == "fopen" || name == "fread" ||
-            name == "fwrite" || name == "fgets") return 0;
+            name == "fwrite" || name == "fgets" || name == "_fsopen" || name == "_wfsopen") return 0;
         return failed;
     }
 }

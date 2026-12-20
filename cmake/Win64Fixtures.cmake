@@ -498,6 +498,15 @@ win64_fixture(urls SOURCE "${runtime_tests}/urls.c"
 add_test(NAME win64_m4_urls COMMAND "${Python3_EXECUTABLE}" -B "${runtime_tests}/urls.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/urls.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_urls PROPERTIES TIMEOUT 65)
+foreach(crt msvcrt ucrtbase)
+    win64_import_library(stream_paths_${crt} "${runtime_tests}")
+    win64_fixture(stream_paths_${crt} SOURCE "${runtime_tests}/stream_paths.c"
+        LIBS "${kernel_lib}" "${guest_dir}/stream_paths_${crt}.lib")
+    add_test(NAME win64_m4_stream_paths_${crt} COMMAND "${Python3_EXECUTABLE}" -B
+        "${runtime_tests}/stream_paths.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/stream_paths_${crt}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(win64_m4_stream_paths_${crt} PROPERTIES TIMEOUT 65)
+endforeach()
 win64_fixture(once SOURCE "${runtime_tests}/once.c" LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(init_once once)
 win64_import_library(advapi32 "${runtime_tests}")
