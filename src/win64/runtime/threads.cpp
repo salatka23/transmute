@@ -365,7 +365,7 @@ struct ThreadApi::Impl {
         const auto rights = options & 2 ? source.access : Word(call.arg(4));
         if (rights & ~source.access) throw Failure{5};
         if (!call.arg(3)) throw Failure{invalid_parameter};
-        const auto copy = insert(source.object,rights,call.arg(5) ? inherit : 0);
+        const auto copy = insert(source.object,rights,Word(call.arg(5)) ? inherit : 0);
         try { call.memory.write(call.arg(3),copy); }
         catch (...) { handles.erase(copy); throw; }
         return 1;
@@ -974,6 +974,14 @@ struct ThreadApi::Impl {
 };
 
 ThreadApi::ThreadApi(RunThread run, VirtualMemory* vm) : impl_(std::make_shared<Impl>(std::move(run),vm)) {}
+
+std::vector<ThreadApi::ThreadInfo> ThreadApi::live_threads() const {
+    Lock lock(impl_->mutex);
+    std::vector<ThreadInfo> result;
+    result.reserve(impl_->live.size());
+    for (const auto& [id,task] : impl_->live) result.push_back({id,task->priority});
+    return result;
+}
 
 unsigned ThreadApi::virtual_processor(unsigned current) {
     Lock lock(impl_->mutex);

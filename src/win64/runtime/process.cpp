@@ -256,7 +256,8 @@ struct ProcessApi::Impl {
     Cancellation stop;
     std::mutex mutex;
     std::map<Va, Object> handles;
-    std::map<Dword, std::weak_ptr<darwin::Child>> children;
+    struct ChildEntry { std::weak_ptr<darwin::Child> process; std::u16string path; };
+    std::map<Dword, ChildEntry> children;
     darwin::Identifiers identifiers;
     Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stream(0);
@@ -366,7 +367,7 @@ struct ProcessApi::Impl {
         Object object{};
         if (id != current_id()) {
             const auto found = children.find(id);
-            if (found == children.end() || !(object.child = found->second.lock()))
+            if (found == children.end() || !(object.child = found->second.process.lock()))
                 throw FileError(87,"unknown guest process");
         }
         constexpr Dword all = 0x001fffff;
@@ -415,7 +416,7 @@ struct ProcessApi::Impl {
             source.access = desired;
         }
         if (!call.arg(3)) throw FileError(87,"missing duplicate output");
-        source.flags = call.arg(5) ? inherit : 0;
+        source.flags = Dword(call.arg(5)) ? inherit : 0;
         const auto copy = add(std::move(source));
         try { call.memory.write(call.arg(3),copy); }
         catch (...) { handles.erase(copy); throw; }
@@ -551,6 +552,7 @@ struct ProcessApi::Impl {
 
         auto image = files.open(application, 0x80000000u, 1, 3);
         check_image(*image);
+        const auto image_path = files.final_name(*image);
         std::array<darwin::Redirect, 3> streams{};
         const bool redirected = m.read<Dword>(startup + 60) & 0x100;
         for (unsigned index = 0; index < streams.size(); ++index) {
@@ -591,8 +593,8 @@ struct ProcessApi::Impl {
         if (wait_children) arguments.push_back("--wait-children");
         const auto [id,channel] = identifiers.process(files);
         auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel);
-        if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.expired(); });
-        children.emplace(id,child);
+        if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
+        children.emplace(id,ChildEntry{child,image_path});
         if (wait_children) supervised.push_back(child);
         auto process = add({{}, child, process_flags});
         Va thread{};
@@ -806,6 +808,18 @@ ProcessApi::ProcessApi(Files& files, std::filesystem::path prefix, Mode mode, Va
     : impl_(std::make_unique<Impl>(files, std::move(prefix), mode, limit, env, wait_children, ports)) {}
 ProcessApi::~ProcessApi() = default;
 std::uint32_t ProcessApi::current_id() { return darwin::guest_process_id(); }
+std::uint32_t ProcessApi::parent_id() { return darwin::guest_parent_id(); }
+
+std::vector<ProcessApi::ChildInfo> ProcessApi::active_children() const {
+    std::lock_guard lock(impl_->mutex);
+    std::vector<ChildInfo> result;
+    for (const auto& [id,entry] : impl_->children) {
+        auto child = entry.process.lock();
+        if (child && !child->exit_code()) result.push_back({id,entry.path,!child->exit_code(true)});
+    }
+    return result;
+}
+
 std::uint32_t ProcessApi::allocate_thread_id() { return impl_->identifiers.thread(); }
 void ProcessApi::bind_parameters(Va parameters) { impl_->parameters = parameters; }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {

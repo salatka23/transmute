@@ -28,8 +28,8 @@ namespace transmute::win64 {
 namespace {
 
 constexpr int status_fd = 3, image_fd = 4, environment_fd = 5, identifiers_fd = 6;
-struct LaunchInfo { std::uint32_t guest_id, units; };
-std::atomic<std::uint32_t> current_id{1};
+struct LaunchInfo { std::uint32_t guest_id, parent_id, units; };
+std::atomic<std::uint32_t> current_id{1}, parent_id{0};
 constexpr std::uint32_t status_magic = 0x32584554; // TEX2
 constexpr std::uint32_t primary_magic = 0x31544554; // TET1
 struct Status {
@@ -170,6 +170,7 @@ namespace darwin {
 
 int inherited_image_descriptor() { return runner_child() ? image_fd : -1; }
 std::uint32_t guest_process_id() { return current_id.load(); }
+std::uint32_t guest_parent_id() { return parent_id.load(); }
 
 std::optional<std::u16string> inherited_environment() {
     if (!runner_child()) return std::nullopt;
@@ -179,12 +180,13 @@ std::optional<std::u16string> inherited_environment() {
         throw FileError(6, "missing child environment descriptor");
     LaunchInfo info{};
     read_exact(input.value, &info, sizeof(info));
-    if (info.guest_id <= 2 || info.guest_id >= UINT32_MAX-1 ||
+    if (info.guest_id <= 2 || info.guest_id >= UINT32_MAX-1 || !info.parent_id || info.parent_id >= info.guest_id ||
         info.units < 2 || info.units > Environment::max_block_units)
         throw FileError(13, "invalid guest launch information");
     std::u16string block(info.units, 0);
     read_exact(input.value, block.data(), block.size() * sizeof(char16_t));
     current_id = info.guest_id;
+    parent_id = info.parent_id;
     return block;
 }
 
@@ -471,7 +473,7 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         {
             Fd channel(std::move(job->channel));
             auto block = std::move(job->environment);
-            const LaunchInfo info{job->child->id_, static_cast<std::uint32_t>(block.size())};
+            const LaunchInfo info{job->child->id_, guest_process_id(), static_cast<std::uint32_t>(block.size())};
             if (write_exact(channel.value, &info, sizeof(info)))
                 write_exact(channel.value, block.data(), block.size() * sizeof(char16_t));
         }

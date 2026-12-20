@@ -513,7 +513,7 @@ struct NamedPipes::Impl {
             h.access = desired;
         }
         if ((flags & 1) && (h.flags & 2)) throw FileError(6,"protected pipe source");
-        h.flags = c.arg(5) ? 1 : 0;
+        h.flags = Word(c.arg(5)) ? 1 : 0;
         check(c.memory,c.arg(3),8);
         const auto token = add(h);
         try { c.memory.write(c.arg(3),token); }

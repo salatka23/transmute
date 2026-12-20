@@ -762,6 +762,14 @@ void VirtualMemory::unmap_resource(Va base) {
     impl_->resources.erase(found);
 }
 
+std::vector<Va> VirtualMemory::heap_handles() const {
+    std::lock_guard lock(impl_->mutex);
+    std::vector<Va> result;
+    result.reserve(impl_->heaps.size());
+    for (const auto& [handle,heap] : impl_->heaps) result.push_back(handle);
+    return result;
+}
+
 Va VirtualMemory::allocate(std::size_t bytes, bool zero) {
     std::lock_guard lock(impl_->mutex);
     return impl_->heaps.at(process_heap).allocate(impl_->memory, bytes, zero);

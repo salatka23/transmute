@@ -79,6 +79,8 @@ EXPECTED = {
     "crt_collections": b"CRT spans, nested search, sort and per-thread sequences OK\n",
     "type_names": b"scoped CRT type name cache cleanup OK\n",
     "descriptor": b"guest security descriptor fields OK\n",
+    "snapshots": b"Toolhelp frozen processes, threads, heaps and modules OK\n",
+    "bool_width": b"Win64 BOOL stack argument width OK\n",
     "thread_handles": b"Thread handles, names and virtual processor preferences OK\n",
     "thread_times": b"thread CPU times and guest priorities OK\n",
     "desktop_services": b"GLU projection, serial team and offline devices OK\n",
@@ -231,6 +233,9 @@ def run(runner, image, scratch, signing_wrapper=None):
                 generated = 2 * (6 + 2000 + 1 + 3) + 4 * 102 + 5 * 3000
                 assert s["guest_jit_instructions"] == generated, s
                 assert 2000 <= s["guest_jit_blocks"] <= s["translations"], s
+            if image.stem == "snapshots":
+                assert s["workers"] == s["dll_attaches"] == s["dll_detaches"] == 1, s
+                assert not s["exceptions"], s
             if image.stem == "release_thread":
                 assert s["workers"] == 2 and s["dll_attaches"] == s["dll_detaches"] == 1, s
                 if engine == "jit":

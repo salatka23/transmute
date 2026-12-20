@@ -4,6 +4,7 @@
 
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -29,6 +30,7 @@ public:
     bool valid_call_target(Va address) const;
     void register_image(Va base, std::size_t size);
     void unregister_image(Va base);
+    std::vector<Va> heap_handles() const;
 
     // Data views have separate allocation identities. The initializer may
     // fill Memory only and runs before VirtualProtect can see the new view.

@@ -36,6 +36,9 @@ public:
     ProcessApi& operator=(const ProcessApi&) = delete;
 
     static std::uint32_t current_id();
+    static std::uint32_t parent_id();
+    struct ChildInfo { std::uint32_t id; std::u16string path; bool primary_active; };
+    std::vector<ChildInfo> active_children() const;
     std::uint32_t allocate_thread_id();
     void bind_parameters(Va parameters);
     WaitSource wait_source(Va handle, std::function<void()> wake);

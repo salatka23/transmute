@@ -23,6 +23,7 @@
 #include "win64/runtime/multimedia.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
+#include "win64/runtime/toolhelp.hpp"
 #include "win64/runtime/once.hpp"
 #include "win64/runtime/clipboard.hpp"
 #include "win64/runtime/com.hpp"
@@ -123,6 +124,9 @@ private:
                         &file_api_.completion_ports()};
     Automation automation_{vm_};
     Platform platform_{vm_};
+    Toolhelp toolhelp_;
+    std::vector<GuestModule> module_list();
+    std::optional<Va> toolhelp_api(std::string_view name, Call& call);
     Gui gui_{&resources_};
     Gl gl_{gui_,vm_};
     DirectWrite dwrite_{memory_,vm_};

@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -20,6 +21,8 @@ public:
     using RunThread = std::function<unsigned(unsigned id, Va entry, std::span<const Va> arguments)>;
     explicit ThreadApi(RunThread run, VirtualMemory* vm = nullptr);
     unsigned virtual_processor(unsigned current);
+    struct ThreadInfo { unsigned id; int priority; };
+    std::vector<ThreadInfo> live_threads() const;
     ~ThreadApi();
     ThreadApi(const ThreadApi&) = delete;
     ThreadApi& operator=(const ThreadApi&) = delete;

@@ -266,7 +266,8 @@ bool Runtime::supports(std::string_view name) {
         shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
-        ThreadApi::supports(name) || ProcessApi::supports(name) || VirtualMemory::supports(name) ||
+        Toolhelp::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) ||
+        VirtualMemory::supports(name) ||
         FileApi::supports(name) || Registry::supports(name);
 }
 
@@ -384,6 +385,7 @@ void Runtime::dispatch(GuestThread& t) {
         Call proxy(memory_,args);
         auto& request=nt ? proxy : call;
         auto closed=platform_.dispatch("CloseHandle",request,t.cpu.gs_base);
+        if (!closed) closed=toolhelp_.dispatch("CloseHandle",request);
         if (!closed) closed=process_.dispatch("CloseHandle",request);
         if (!closed) closed=threads_.dispatch("CloseHandle",request);
         if (!closed) closed=file_api_.dispatch("CloseHandle",request);
@@ -468,6 +470,9 @@ void Runtime::dispatch(GuestThread& t) {
                     (service.library=="oleaut32.dll" && name.starts_with("AUTO."))))
         result = automation_.dispatch(name,call);
     if (!result && Text::supports(name)) result = Text::dispatch(name,call);
+    if (!result && (Toolhelp::supports(name) || name=="DuplicateHandle" ||
+                    name=="SetHandleInformation" || name=="GetHandleInformation"))
+        result = toolhelp_api(name,call);
     if (!result && Platform::supports(name)) result = platform_.dispatch(name,call,t.cpu.gs_base);
     if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,call);
     if (!result && ThreadApi::supports(name)) {

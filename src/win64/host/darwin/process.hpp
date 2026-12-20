@@ -26,6 +26,7 @@ namespace darwin {
 std::optional<std::u16string> inherited_environment();
 int inherited_image_descriptor();
 std::uint32_t guest_process_id();
+std::uint32_t guest_parent_id();
 
 // IDs are private to one launch tree. The first spawn shares an
 // unlinked descriptor whose file position is the next free identifier.
