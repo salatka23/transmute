@@ -9,6 +9,7 @@ struct SehModule {
     Va base{};
     std::uint32_t size{};
     PeDirectory exceptions{};
+    Va dynamic_table{}; // guest VA of an externally registered RUNTIME_FUNCTION array
 };
 
 struct SehException {

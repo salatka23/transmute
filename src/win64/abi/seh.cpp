@@ -53,10 +53,18 @@ struct Function {
 static_assert(sizeof(Function) == 12);
 
 Function function_at(const Memory& memory, const SehModule& module, Va address) {
-    if ((address & 3) || address < module.base) fail("invalid function entry");
-    image_address(module, address - module.base, sizeof(Function));
+    if (address & 3) fail("invalid function entry");
+    const auto offset = address - module.dynamic_table;
+    if (module.dynamic_table && offset < module.exceptions.size) {
+        if (offset % sizeof(Function) || module.exceptions.size - offset < sizeof(Function))
+            fail("misaligned dynamic function entry");
+    } else {
+        // Embedded chained records remain relative to ImageBase.
+        if (address < module.base) fail("invalid function entry");
+        image_address(module, address - module.base, sizeof(Function));
+    }
     const auto f = memory.read<Function>(address);
-    if (f.start >= f.end || f.end > module.size || !f.unwind || (f.unwind & 2))
+    if (f.start >= f.end || f.end > module.size || (!f.unwind && !module.dynamic_table) || (f.unwind & 2))
         fail("invalid function entry");
     return f;
 }
@@ -140,7 +148,9 @@ Va lookup_runtime_function(const Memory& memory, const SehModule& module, Va pc)
     const auto [rva, size] = module.exceptions;
     if (!size || pc < module.base || pc - module.base >= module.size) return 0;
     if ((rva & 3) || size % sizeof(Function)) fail("invalid runtime function table");
-    const auto table = image_address(module, rva, size);
+    const auto table = module.dynamic_table ? module.dynamic_table : image_address(module, rva, size);
+    if ((table & 3) || table >= address_limit || size > address_limit - table)
+        fail("invalid runtime function table address");
     const auto relative = pc - module.base;
     std::size_t lo = 0, hi = size / sizeof(Function);
     while (lo < hi) {

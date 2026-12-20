@@ -154,7 +154,7 @@ bool Runtime::supports(std::string_view name) {
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
     };
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
-        Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
+        FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
         Graphics::supports(name) || shell_supports(name) || Environment::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||

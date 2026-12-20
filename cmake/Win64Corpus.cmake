@@ -127,3 +127,11 @@ foreach(engine interp jit)
             version --engine "${engine}" --exe "${WIN64_NODE}")
     set_tests_properties("win64_node_version_${engine}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
 endforeach()
+
+win64_fixture(fx_function_tables SOURCE "${corpus_local}/function_tables.c" ENTRY main
+    FLAGS -funwind-tables HEADERS "${corpus_local}/compat.h" "${corpus_local}/exceptions.h"
+    LIBS "${guest_dir}/fx_kernel32.lib" "${guest_dir}/fx_msvcrt.lib")
+add_test(NAME win64_corpus_function_tables
+    COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/verify.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/fx_function_tables.exe" "${corpus_local}/function_tables.txt" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_corpus_function_tables PROPERTIES TIMEOUT 20)

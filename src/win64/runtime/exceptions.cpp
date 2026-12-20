@@ -6,12 +6,16 @@
 namespace transmute::win64 {
 
 std::optional<SehModule> Runtime::module_for(Va pc) {
-    std::lock_guard lock(modules_mutex_);
-    auto after = modules_.upper_bound(pc);
-    if (after == modules_.begin()) return std::nullopt;
-    const auto& module = std::prev(after)->second;
-    if (!module.image || pc - module.base >= module.image->size()) return std::nullopt;
-    return SehModule{module.base,module.image->size(),module.image->exception_directory()};
+    {
+        std::lock_guard lock(modules_mutex_);
+        const auto after = modules_.upper_bound(pc);
+        if (after != modules_.begin()) {
+            const auto& module = std::prev(after)->second;
+            if (module.image && pc - module.base < module.image->size())
+                return SehModule{module.base,module.image->size(),module.image->exception_directory()};
+        }
+    }
+    return function_tables_.lookup(pc);
 }
 
 bool Runtime::raise(GuestThread& t, const SehException& record) {
@@ -119,6 +123,7 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
 }
 
 std::optional<Va> Runtime::exception_api(std::string_view name, Call& c, GuestThread& t) {
+    if (FunctionTables::supports(name)) return function_tables_.dispatch(name,c);
     if (name == "AddVectoredExceptionHandler" || name == "RtlAddVectoredExceptionHandler") {
         std::lock_guard lock(exception_mutex_);
         if (!c.arg(1)) return 0;

@@ -5,6 +5,7 @@
 #include "win64/graphics/graphics.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
+#include "win64/runtime/function_tables.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/runtime/registry.hpp"
@@ -78,6 +79,7 @@ private:
     VirtualMemory vm_{memory_};
     Files files_;
     FileApi file_api_{files_};
+    FunctionTables function_tables_;
     Streams streams_{files_,vm_};
     SystemServices system_services_{files_,vm_};
     LibraryPaths library_paths_{files_};

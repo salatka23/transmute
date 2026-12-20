@@ -341,6 +341,33 @@ void explicit_unwind() {
           s.cpu.rip == base + 0x1290 && s.cpu.gpr[Rax] == 0x76543210, "explicit unwind result");
 }
 
+void external_tables() {
+    Setup s;
+    auto& m = s.memory;
+    // The dynamic .pdata array straddles two pages below the code allocation.
+    // The UNWIND_INFO can itself live at RVA zero in generated code.
+    const auto table = scratch + page_size - 4;
+    s.module.dynamic_table = table;
+    s.module.exceptions = {0, 12};
+    m.write(table, std::array<Word,3>{0x1000,0x1100,0});
+    s.bytes(0, {1,4,1,0,4,0x42,0,0});
+    m.write(sp + 40,caller);
+    check(lookup_runtime_function(m,s.module,s.cpu.rip) == table, "external pdata lookup");
+    const auto frame = virtual_unwind(m,s.module,s.cpu);
+    check(frame.function_entry == table && frame.caller.rip == caller &&
+          frame.caller.gpr[Rsp] == sp + 48, "external dynamic unwind");
+    const auto lookup = [&] { lookup_runtime_function(m,s.module,s.cpu.rip); };
+    reject([&] { virtual_unwind(m,s.module,s.cpu,table + 4); }, "misaligned dynamic");
+    m.protect(scratch + page_size,page_size,None);
+    reject(lookup, "read fault");
+    m.protect(scratch + page_size,page_size,Read | Write);
+    m.write(table + 4, Word{0x1000});
+    reject(lookup, "invalid function entry");
+    s.module.dynamic_table = (Va{1} << 47) - 4;
+    reject(lookup, "function table address");
+    check(s.cpu.rip == base + 0x1020 && s.cpu.gpr[Rsp] == sp, "bad dynamic table changed CPU");
+}
+
 void malformed() {
     Setup s;
     const auto unwind = [&] { virtual_unwind(s.memory, s.module, s.cpu); };
@@ -372,6 +399,7 @@ int main() try {
     generic_handler();
     reentrant_filter();
     explicit_unwind();
+    external_tables();
     malformed();
     std::cout << "AMD64 unwind and SEH tests passed in "
               << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
