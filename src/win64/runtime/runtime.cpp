@@ -49,6 +49,7 @@ Runtime::Runtime(Launch options)
     if (options_.show_window) gui_.show_window(true);
     gui_.bind_files(files_);
     gui_.script(std::move(options_.events));
+    com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
     graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
@@ -441,7 +442,8 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
     if (!result && service.library=="d3d11.dll") result = graphics_.dispatch(name,call);
-    if (!result && Com::supports(name)) {
+    if (!result && (Com::supports(name) ||
+                    (service.library=="ole32.dll" && name.starts_with("COM.")))) {
         result = com_.dispatch(name,call,t.cpu.gs_base,[&](std::string_view op, std::span<const Va> args) -> Va {
             Call nested(memory_,args);
             return library_api(op,nested,t).value_or(0);

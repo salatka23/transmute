@@ -30,7 +30,7 @@ static const Id absent_id=ID(0x630b3214), rejected_id=ID(0x630b3215);
 static const Id service_id=ID(0x630b3221), unknown_id=ID(0x630b3222);
 static const Id iunknown={0,0,0,{0xc0,0,0,0,0,0,0,0x46}};
 static const Id ifactory={1,0,0,{0xc0,0,0,0,0,0,0,0x46}};
-static int same_id(IdRef a,IdRef b) {
+static inline int same_id(IdRef a,IdRef b) {
     for (D i=0;i<16;++i) if (((const B*)a)[i]!=((const B*)b)[i]) return 0;
     return 1;
 }

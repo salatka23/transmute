@@ -13,3 +13,7 @@ EXPORTS
     VirtualFree
     CreateEventW
     SetEvent
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    HeapSize

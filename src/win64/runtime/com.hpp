@@ -23,8 +23,11 @@ class VirtualMemory;
 class Com {
 public:
     using Modules = std::function<Va(std::string_view,std::span<const Va>)>;
+    using RegisterService = std::function<Va(std::string_view)>;
     Com(VirtualMemory& vm, Gui& gui, Registry* registry = nullptr)
         : vm_(vm), gui_(gui), registry_(registry) {}
+    ~Com();
+    void bind(const RegisterService& service);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va thread, const Modules& modules = {});
     void thread_exit(Va thread, Call* cleanup = nullptr);
@@ -53,9 +56,19 @@ private:
     Va activate(std::string_view name, Call& call, const Modules& modules, Va thread, std::optional<unsigned> apartment);
     Va registration(std::string_view name, Call& call, Va thread);
     void collect(Call& call, const Modules& modules, unsigned delay_ms);
+    Va allocator(std::string_view name, Call& call);
+    Va heap(Memory& memory, std::string_view operation, Va value = 0, Va size = 0);
+    Va resize_task(Memory& memory, Va address, Va size);
+    Va task_string(Memory& memory, Va output, std::u16string_view value);
     VirtualMemory& vm_;
     Gui& gui_;
     Registry* registry_;
+    std::mutex native_mutex_;
+    Va task_heap_{};
+    std::size_t task_live_{};
+    std::array<Va,9> allocator_slots_{};
+    Va allocator_{};
+    unsigned allocator_refs_{};
     std::mutex mutex_;
     std::map<Va,Apartment> apartments_;
     std::map<Va,Server> servers_; // one loader reference per in-process module

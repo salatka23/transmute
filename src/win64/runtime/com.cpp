@@ -91,7 +91,7 @@ bool Com::supports(std::string_view name) {
         "CoRegisterClassObject","CoRevokeClassObject","CoSuspendClassObjects","CoResumeClassObjects",
         "CoAddRefServerProcess","CoReleaseServerProcess",
         "CLSIDFromProgID","CLSIDFromProgIDEx","ProgIDFromCLSID",
-        "StringFromGUID2","StringFromCLSID","StringFromIID","CoTaskMemAlloc",
+        "StringFromGUID2","StringFromCLSID","StringFromIID","CoGetMalloc","CoTaskMemAlloc",
         "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","ReleaseStgMedium"
     };
     return std::find(std::begin(entries),std::end(entries),name) != std::end(entries);
@@ -190,6 +190,12 @@ Va Com::registration(std::string_view name, Call& c, Va thread) {
 }
 
 std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const Modules& modules) {
+    if (name.starts_with("COM.Malloc.") || name=="CoGetMalloc" || name=="CoTaskMemAlloc" ||
+        name=="CoTaskMemRealloc" || name=="CoTaskMemFree") {
+        try { return allocator(name,c); }
+        catch (const MemoryFault&) { return bad_pointer; }
+        catch (const std::bad_alloc&) { return name=="CoGetMalloc" ? no_memory : 0u; }
+    }
     if (!supports(name)) return std::nullopt;
     if (name=="CoRegisterClassObject" || name=="CoRevokeClassObject" || name=="CoSuspendClassObjects" ||
         name=="CoResumeClassObjects" || name=="CoAddRefServerProcess" || name=="CoReleaseServerProcess") {
@@ -197,12 +203,6 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         catch (const std::bad_alloc&) { return no_memory; }
     }
     auto& m = c.memory;
-    if (name == "CoTaskMemAlloc") return vm_.allocate(c.arg(0));
-    if (name == "CoTaskMemRealloc") return vm_.resize(c.arg(0),c.arg(1));
-    if (name == "CoTaskMemFree") {
-        if (c.arg(0)) vm_.release(c.arg(0));
-        return 0;
-    }
     if (name == "CoCreateGuid") {
         if (!c.arg(0)) return invalid;
         Guid result{};
@@ -235,14 +235,7 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         if (!registry_) return class_not_registered;
         const auto text=registry_->class_string(class_key(id)+u"\\ProgID",u"",true);
         if (!text || text->empty()) return class_not_registered;
-        const auto bytes=(text->size()+1)*sizeof(char16_t);
-        const auto storage=vm_.allocate(bytes);
-        if (!storage) return no_memory;
-        try {
-            m.write(storage,text->c_str(),bytes);
-            m.write(c.arg(1),storage);
-        } catch (...) { vm_.release(storage); throw; }
-        return ok;
+        return task_string(m,c.arg(1),*text);
     } catch (const MemoryFault&) { return bad_pointer; }
       catch (const FileError&) { return 0x80040150u; }
     if (name.starts_with("StringFrom")) {
@@ -253,11 +246,7 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
             return text.size();
         }
         if (!c.arg(1)) return bad_pointer;
-        const Va storage = vm_.allocate(sizeof(text));
-        if (!storage) return no_memory;
-        m.write(storage,text);
-        m.write(c.arg(1),storage);
-        return ok;
+        return task_string(m,c.arg(1),text.data());
     }
     if (name == "ReleaseStgMedium") {
         const auto medium = c.arg(0);
