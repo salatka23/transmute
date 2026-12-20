@@ -59,6 +59,21 @@ int main() try {
     memory.write<char16_t>(in,u'π');
     require(run(text,"WideCharToMultiByte",{1252,0,in,1,out,5,0,scratch})==1 &&
             memory.read<char>(out)=='?' && memory.read<unsigned>(scratch)==1,"lossy CP1252");
+    memory.write(scratch,std::array<std::uint8_t,24>{});
+    memory.write<unsigned>(scratch+20,0xdeadbeef);
+    require(run(text,"GetCPInfo",{65001,scratch}) && memory.read<unsigned>(scratch)==4 &&
+            memory.read<std::uint16_t>(scratch+4)=='?' && !memory.read<Va>(scratch+6) &&
+            !memory.read<unsigned>(scratch+14) && memory.read<unsigned>(scratch+20)==0xdeadbeef,
+            "UTF-8 CPINFO layout and bounds");
+    require(run(text,"GetCPInfoExW",{0,0,scratch}) && memory.read<unsigned>(scratch+20)==65001 &&
+            memory.read<char16_t>(scratch+18)==0xfffd &&
+            Call(memory,{}).wide(scratch+24)==u"Unicode (UTF-8)","wide CPINFOEX layout");
+    require(run(text,"GetCPInfoExA",{1252,0,scratch}) && memory.read<unsigned>(scratch)==1 &&
+            memory.read<unsigned>(scratch+20)==1252 &&
+            Call(memory,{}).narrow(scratch+24)=="Western European (Windows)","ANSI CPINFOEX layout");
+    require(!run(text,"GetCPInfo",{99999,scratch}) && error==87 &&
+            !run(text,"GetCPInfoExW",{65001,1,scratch}) && error==87 &&
+            !run(text,"GetCPInfo",{65001,0}) && error==87,"invalid code page arguments");
     constexpr char16_t classes[] = u"Ae9X β?!\t\n語ハあ🚀";
     memory.write(in,classes,sizeof(classes));
     auto kind = [&](unsigned i) { return memory.read<std::uint16_t>(out+2*i); };

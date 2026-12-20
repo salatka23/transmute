@@ -5,6 +5,8 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <string>
 
 namespace transmute::win64 {
@@ -87,6 +89,36 @@ std::optional<std::u16string> legacy_decode(std::string_view text, CFStringEncod
     CFStringGetCharacters(string,CFRangeMake(0,length),reinterpret_cast<UniChar*>(out.data()));
     CFRelease(string);
     return out;
+}
+
+Va code_page_info(Call& c, std::string_view name) {
+    const bool extended = name != "GetCPInfo";
+    const auto dst = c.arg(extended ? 2 : 1);
+    auto cp = static_cast<unsigned>(c.arg(0));
+    if (cp == 0 || cp == 1 || cp == 3) cp = 65001;
+    if (!dst || (extended && static_cast<unsigned>(c.arg(1))) ||
+        encoding(cp) == kCFStringEncodingInvalidId) {
+        c.error(87);
+        return 0;
+    }
+    // CPINFO is 20 bytes with two padding bytes after LeadByte. CPINFOEX
+    // uses those at offset 18 for UnicodeDefaultChar and appends the name.
+    std::array<std::uint8_t,544> info{};
+    info[0] = cp == 65001 ? 4 : 1;
+    info[4] = '?';
+    std::size_t size = 20;
+    if (extended) {
+        const char16_t replacement = cp == 65001 ? u'\ufffd' : u'?';
+        std::memcpy(info.data()+18,&replacement,2);
+        std::memcpy(info.data()+20,&cp,4);
+        std::string_view label = cp == 65001 ? "Unicode (UTF-8)" :
+            cp == 1252 ? "Western European (Windows)" : cp == 437 ? "OEM United States" : "US-ASCII";
+        const bool wide = name.ends_with('W');
+        size = wide ? 544 : 284;
+        for (std::size_t i=0; i<label.size(); ++i) info[24+(wide ? 2 : 1)*i] = label[i];
+    }
+    c.memory.write(dst,info.data(),size);
+    return 1;
 }
 
 Va classify(Call& c, std::string_view name) {
@@ -189,6 +221,7 @@ char16_t change_case(char16_t ch, bool upper) {
 
 bool Text::supports(std::string_view name) {
     constexpr std::string_view api[]{
+        "GetCPInfo","GetCPInfoExW","GetCPInfoExA",
         "GetStringTypeW","GetStringTypeA","GetStringTypeExW","GetStringTypeExA",
         "MultiByteToWideChar","WideCharToMultiByte","CharUpperW","CharLowerW","CharUpperBuffW",
         "CharLowerBuffW","CharPrevExA","CharPrevA","CharNextA","IsValidCodePage","IsDBCSLeadByte",
@@ -199,6 +232,7 @@ bool Text::supports(std::string_view name) {
 }
 
 std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
+    if (name.starts_with("GetCPInfo")) return code_page_info(c,name);
     if (name.starts_with("GetStringType")) return classify(c,name);
     if (name == "MultiByteToWideChar" || name == "WideCharToMultiByte") return convert(c,name.front() == 'W');
     if (name.starts_with("lstr")) {
