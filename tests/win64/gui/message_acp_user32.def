@@ -1,0 +1,18 @@
+LIBRARY USER32.dll
+EXPORTS
+    SendMessageA
+    SendMessageTimeoutA
+    PostMessageA
+    GetMessageA
+    PeekMessageA
+    DispatchMessageA
+    SetWindowTextA
+    GetWindowTextLengthA
+    FindWindowA
+    FindWindowExA
+    RegisterWindowMessageA
+    GetWindowLongPtrA
+    SetWindowLongPtrA
+    GetWindowLongA
+    SetWindowLongA
+    CallWindowProcA

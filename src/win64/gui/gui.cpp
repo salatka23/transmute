@@ -2,6 +2,7 @@
 #include "win64/gui/offscreen.hpp"
 #include "win64/gui/presentation.hpp"
 #include "win64/gui/edit.hpp"
+#include "win64/gui/message_acp.hpp"
 #include "win64/gui/desktop.hpp"
 #include "win64/gui/status.hpp"
 #include "win64/gui/font.hpp"
@@ -78,6 +79,12 @@ struct Message {
     int x{}, y{};
     Word reserved{};
 };
+// Keep the source encoding outside the public MSG. An ANSI caller must
+// be able to peek an individual posted byte before the next byte exists.
+struct Posted : Message {
+    bool ansi{};
+    Posted(Message m,bool narrow=false) : Message(m),ansi(narrow) {}
+};
 // CWPSTRUCT and CWPRETSTRUCT use 64-bit WPARAM, LPARAM and LRESULT.
 // Guest hooks observe copies. Their edits cannot replace the sent message.
 struct Sent {
@@ -145,7 +152,7 @@ Va copy_text(Call& c, Va target, int count, std::u16string_view text) {
 
 Va narrow_text(Call& c, Va target, int count, std::u16string_view text) {
     if (!target || count<=0) return 0;
-    auto bytes=utf8(text);
+    auto bytes=acp::encode(text);
     if (bytes.size()>=std::size_t(count)) {
         auto n=std::size_t(count-1);
         while (n && (bytes[n]&0xc0)==0x80) --n;
@@ -183,8 +190,12 @@ struct Window {
     Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{}, system_menu{};
     Word atom{}, style{}, extended{};
     std::u16string title, name;
+    acp::Stream characters;
     std::map<std::pair<Word, std::u16string>, Va> properties;
     std::vector<Subclass> subclasses;
+    // GWLP_WNDPROC returns a token which a later CallWindowProc or
+    // SetWindowLongPtr can restore through either the A or W API.
+    std::map<Va,bool> procedure_ansi;
     std::set<Word> allowed_messages;
     Rect deferred_paint{};
     std::vector<std::uint8_t> extra;
@@ -317,7 +328,8 @@ struct Gui::Impl {
     Word message_time{};
     std::mutex queue_mutex;
     std::condition_variable queue_changed;
-    std::deque<Message> queue;
+    std::deque<Posted> queue;
+    std::deque<Message> pending_bytes;
     std::deque<GuiCommand> commands;
     std::optional<Message> staged;
     // Creation runs synchronous guest code, including nested message pumps.
@@ -718,11 +730,14 @@ struct Gui::Impl {
         show(c, win, command != 0);
     }
 
-    Va find_window(Call& c, bool extended) {
+    Va find_window(Call& c, bool extended,bool ansi) {
         auto parent = extended ? c.arg(0) : 0, after = extended ? c.arg(1) : 0;
         auto klass = c.arg(extended ? 2 : 0), title = c.arg(extended ? 3 : 1);
-        auto name = klass > 0xffff ? folded(c.wide(klass, 257)) : std::u16string{};
-        auto caption = title ? folded(c.wide(title)) : std::u16string{};
+        auto read=[&](Va address,unsigned limit) {
+            return folded(ansi ? acp::decode(c.narrow(address,limit*4)) : c.wide(address,limit));
+        };
+        auto name = klass > 0xffff ? read(klass,257) : std::u16string{};
+        auto caption = title ? read(title,32768) : std::u16string{};
         auto eligible = !after;
         for (auto id : order) {
             auto win = window(id);
@@ -903,44 +918,24 @@ struct Gui::Impl {
         if (name == "GetDlgItem") return item->hwnd;
         if (name == "CheckDlgButton") { send(c,item,0xf1,Word(c.arg(2))); return 1; }
         if (name == "IsDlgButtonChecked") return send(c,item,0xf0);
-        const bool ansi = name == "SendDlgItemMessageA";
-        const auto id = Word(c.arg(2));
-        if (name == "SendDlgItemMessageW" || (ansi && id!=set_text && id!=get_text && id!=text_length))
-            return send(c,item,id,c.arg(3),c.arg(4));
-        if (name == "GetDlgItemTextW") return send(c, item, get_text, Word(c.arg(3)), c.arg(2));
-        if (name == "SetDlgItemTextW") return send(c, item, set_text, 0, c.arg(2));
-        if (name == "SetDlgItemTextA" || name == "SetDlgItemInt" || (ansi && id==set_text)) {
-            std::u16string text;
-            if (name == "SetDlgItemInt")
-                text = utf16(c.arg(3) ? std::to_string(int(c.arg(2))) : std::to_string(Word(c.arg(2))));
-            else if (auto address=c.arg(ansi ? 4 : 2)) text = utf16(c.narrow(address));
-            auto bytes = 2 * (text.size() + 1);
-            Scratch buffer(c.memory, bytes);
-            c.memory.write(buffer.address, text.c_str(), bytes);
-            return send(c, item, set_text, 0, buffer.address);
+        if (name.starts_with("SendDlgItemMessage"))
+            return send(c,item,Word(c.arg(2)),c.arg(3),c.arg(4),name.ends_with('A'));
+        if (name.starts_with("GetDlgItemText"))
+            return send(c,item,get_text,Word(c.arg(3)),c.arg(2),name.ends_with('A'));
+        if (name.starts_with("SetDlgItemText"))
+            return send(c,item,set_text,0,c.arg(2),name.ends_with('A'));
+        if (name=="SetDlgItemInt") {
+            auto text=utf16(c.arg(3) ? std::to_string(int(c.arg(2))) : std::to_string(Word(c.arg(2))));
+            auto bytes=2*(text.size()+1);
+            Scratch buffer(c.memory,bytes);
+            c.memory.write(buffer.address,text.c_str(),bytes);
+            return send(c,item,set_text,0,buffer.address);
         }
-        bool number = name == "GetDlgItemInt";
-        const bool length=ansi && id==text_length;
-        const auto out=c.arg(ansi ? 4 : 2);
-        int size = number ? 256 : length ? 65536 : std::min(int(c.arg(3)), 65536);
-        if (size <= 0 || (!number && !length && !out)) return 0;
-        Scratch buffer(c.memory, size * 2);
-        send(c, item, get_text, size, buffer.address);
-        auto text = c.wide(buffer.address, size);
-        if (number) {
-            auto value = dialogs::integer(text, c.arg(3) != 0);
-            if (c.arg(2)) c.memory.write(c.arg(2), Word(value.has_value()));
-            return value.value_or(0);
-        }
-        auto bytes = utf8(text);
-        if (length) return bytes.size();
-        if (int(bytes.size()) >= size) {
-            auto end = std::size_t(size - 1);
-            while (end && (bytes[end] & 0xc0) == 0x80) --end;
-            bytes.resize(end);
-        }
-        c.memory.write(out, bytes.c_str(), bytes.size() + 1);
-        return bytes.size();
+        Scratch buffer(c.memory,512);
+        send(c,item,get_text,256,buffer.address);
+        auto value=dialogs::integer(c.wide(buffer.address,256),c.arg(3)!=0);
+        if (c.arg(2)) c.memory.write(c.arg(2),Word(value.has_value()));
+        return value.value_or(0);
     }
 
     // Rebuild tab order from live controls. Button checks may move WS_TABSTOP
@@ -2081,7 +2076,75 @@ struct Gui::Impl {
         return 1;
     }
 
-    Va forward(Call& c, const Hwnd& win, Word id, Va first, Va second, Va before) {
+    // Cross an A/W boundary only when the receiving procedure has a
+    // different encoding. Untranslated sends retain their exact pointers,
+    // buffer lengths and return values, including application messages.
+    template<class Invoke>
+    Va bridge(Call& c,const Hwnd& win,Word id,Va first,Va second,bool from_ansi,Invoke invoke) {
+        if (acp::character(id)) {
+            Va result{};
+            if (from_ansi) {
+                auto text=win->characters.incoming[acp::slot(id)].take(std::uint8_t(first));
+                for (auto unit : text) {
+                    result=invoke(id,unit,second);
+                    if (win->destroying) break;
+                }
+            } else {
+                auto bytes=win->characters.emit(id,char16_t(first));
+                for (unsigned char ch : bytes) {
+                    result=invoke(id,ch,second);
+                    if (win->destroying) break;
+                }
+            }
+            return result;
+        }
+        if (second && (id==set_text || id==0xc2 || id==0x1a || id==0x1b)) {
+            if (from_ansi) {
+                auto text=acp::decode(c.narrow(second,1<<18));
+                Scratch copy(c.memory,(text.size()+1)*2);
+                c.memory.write(copy.address,text.c_str(),(text.size()+1)*2);
+                return invoke(id,first,copy.address);
+            }
+            auto bytes=acp::encode(c.wide(second,1<<18));
+            Scratch copy(c.memory,bytes.size()+1);
+            c.memory.write(copy.address,bytes.c_str(),bytes.size()+1);
+            return invoke(id,first,copy.address);
+        }
+        if (id!=text_length && id!=get_text) return invoke(id,first,second);
+        const bool length=id==text_length;
+        if (!length && (!second || !first)) return 0;
+        // A byte count cannot be inferred from a UTF-16 length. Ask the
+        // actual receiving procedure for its text, including custom controls.
+        auto reported=length ? invoke(id,first,second) : 0;
+        if (length && (!reported || win->destroying)) return reported;
+        if (length && reported>=0x20000)
+            return from_ansi && reported<=0x7fffffffu ? std::min<Va>(reported*3,0x7fffffffu) : reported;
+        const auto room=length ? reported+1 : std::min<Va>(first,0x20000)*(from_ansi ? 1 : 4);
+        Scratch copy(c.memory,room*(from_ansi ? 2 : 1));
+        auto n=std::min(invoke(get_text,room,copy.address),room-1);
+        if (length && !n) return reported;
+        if (from_ansi) {
+            std::u16string result(n,0);
+            if (n) c.memory.read(copy.address,result.data(),n*2);
+            if (auto end=result.find(u'\0');end!=result.npos) result.resize(end);
+            if (length) return acp::encode(result).size();
+            return narrow_text(c,second,int(first),result);
+        }
+        std::string result(n,0);
+        if (n) c.memory.read(copy.address,result.data(),n);
+        if (auto end=result.find('\0');end!=result.npos) result.resize(end);
+        auto value=acp::decode(result);
+        if (length) return value.size();
+        if (first<=value.size() && first>=2 && acp::high(value[first-2]) && acp::low(value[first-1]))
+            --first;
+        return copy_text(c,second,int(first),value);
+    }
+
+    Va forward(Call& c, const Hwnd& win, Word id, Va first, Va second, Va before,bool ansi=false) {
+        if (ansi && !win->subclasses.empty())
+            return bridge(c,win,id,first,second,true,[&](Word message,Va w,Va l) {
+                return forward(c,win,message,w,l,before);
+            });
         // Use installation order as a continuation. A callback can remove
         // itself, replace data, or invoke SendMessage recursively. Never
         // retain an iterator across a transition into guest code.
@@ -2098,30 +2161,14 @@ struct Gui::Impl {
                 std::array<Va, 6>{win->hwnd, id, first, second, handler.key, handler.data});
         }
         active = {};
-        if (win->proc == control_proc && win->builtin())
-            return system_control(c, win, id, first, second);
-        auto invoke=[&](Va w,Va l) {
-            return c.callback(win->proc,std::array<Va,4>{win->hwnd,id,w,l});
+        const bool system=win->proc==control_proc && win->builtin();
+        auto encoding=win->procedure_ansi.find(win->proc);
+        const bool native_ansi=!system && encoding!=win->procedure_ansi.end() && encoding->second;
+        auto invoke=[&](Word message,Va w,Va l) {
+            if (system) return system_control(c,win,message,w,l);
+            return c.callback(win->proc,std::array<Va,4>{win->hwnd,message,w,l});
         };
-        // The GUI message queue carries UTF-16. Marshal text only at the
-        // final ANSI procedure boundary, after any Unicode subclasses.
-        if (win->registration && !win->registration->unicode && second) {
-            if (id==set_text) {
-                auto bytes=utf8(c.wide(second));
-                Scratch text(c.memory,bytes.size()+1);
-                c.memory.write(text.address,bytes.c_str(),bytes.size()+1);
-                return invoke(first,text.address);
-            }
-            if (id==get_text && first) {
-                auto capacity=std::min<Va>(first,65536)*4;
-                Scratch text(c.memory,capacity);
-                auto count=std::min(invoke(capacity,text.address),capacity-1);
-                std::string bytes(count,0);
-                if (count) c.memory.read(text.address,bytes.data(),count);
-                return copy_text(c,second,int(first),utf16(bytes));
-            }
-        }
-        return invoke(first,second);
+        return ansi==native_ansi ? invoke(id,first,second) : bridge(c,win,id,first,second,ansi,invoke);
     }
 
     Va next_hook(Call& c, HookFrame frame, Word code, Va current, Va record) {
@@ -2158,16 +2205,16 @@ struct Gui::Impl {
         return id;
     }
 
-    Va deliver(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+    Va deliver(Call& c, const Hwnd& win, Word id, Va first, Va second,bool ansi=false) {
         ++stats.messages;
         if (id == paint && std::exchange(win->frame_dirty, false)) {
             send(c, win, 0x85, 1);
             if (win->destroying) return 0;
         }
-        return forward(c, win, id, first, second, std::numeric_limits<Va>::max());
+        return forward(c, win, id, first, second, std::numeric_limits<Va>::max(),ansi);
     }
 
-    Va send(Call& c, const Hwnd& win, Word id, Va first = 0, Va second = 0) {
+    Va send(Call& c, const Hwnd& win, Word id, Va first = 0, Va second = 0,bool ansi=false) {
         const Sent sent{second, first, id, 0, win->hwnd};
         auto observe = [&](Hooks& hooks, const auto& record) {
             Scratch page(c.memory);
@@ -2178,7 +2225,7 @@ struct Gui::Impl {
             observe(before_send, sent);
             if (!window(win->hwnd)) return 0; // Hook destroyed the receiver.
         }
-        const auto result = deliver(c, win, id, first, second);
+        const auto result = deliver(c, win, id, first, second,ansi);
         if (!after_send.empty()) observe(after_send, Returned{result, sent});
         return result;
     }
@@ -2219,6 +2266,7 @@ struct Gui::Impl {
         std::erase_if(dcs, [&](const auto& e) { return e.second.window == win; });
         std::lock_guard lock(queue_mutex);
         windows.erase(win->hwnd);
+        std::erase_if(pending_bytes,[&](const Message& event){return event.hwnd==win->hwnd;});
         win->registration.reset();
         std::erase(order, win->hwnd);
     }
@@ -2269,6 +2317,7 @@ struct Gui::Impl {
         win->registration = bound.entry;
         win->hwnd = handle();
         win->proc = bound.data.proc;
+        win->procedure_ansi.emplace(win->proc,!bound.entry->unicode);
         win->atom = bound.entry->atom;
         win->name = bound.entry->name;
         win->extra.resize(bound.data.window_extra);
@@ -2380,11 +2429,12 @@ struct Gui::Impl {
         return 1;
     }
 
-    Va post(Call& c, Va hwnd, Word id, Va w, Va l) {
+    Va post(Call& c, Va hwnd, Word id, Va w, Va l,bool ansi=false) {
         std::lock_guard lock(queue_mutex);
         if (hwnd && !windows.contains(hwnd)) return fail(c, 1400);
+        if (acp::sync_only(id)) return fail(c,1159); // ERROR_MESSAGE_SYNC_ONLY
         if (queue.size() >= 10000) return fail(c, 1816);
-        queue.push_back({hwnd, id, 0, w, l, now_ms()});
+        queue.emplace_back(Message{hwnd,id,0,w,l,now_ms()},ansi && acp::character(id));
         if (have_app) offscreen::signal();
         else queue_changed.notify_one();
         return 1;
@@ -2431,7 +2481,27 @@ struct Gui::Impl {
         return true;
     }
 
-    bool scripted_message(Call& c, bool remove) {
+    // An ANSI pump sees one byte per WM_CHAR. A no-remove peek must
+    // neither consume the UTF-16 source nor enqueue its continuation bytes.
+    bool copy_event(Call& c,Message m,bool ansi,bool remove,Va following) {
+        if (!ansi || !acp::character(m.id)) {
+            c.memory.write(c.arg(0),m);
+            return false;
+        }
+        std::u16string text(1,char16_t(m.w));
+        bool pair=acp::high(text[0]) && acp::low(char16_t(following));
+        if (pair) text.push_back(char16_t(following));
+        auto bytes=acp::encode(text);
+        m.w=std::uint8_t(bytes.front());
+        c.memory.write(c.arg(0),m);
+        if (remove) for (std::size_t n=1;n<bytes.size();++n) {
+            m.w=std::uint8_t(bytes[n]);
+            pending_bytes.push_back(m);
+        }
+        return pair;
+    }
+
+    bool scripted_message(Call& c, bool remove,bool ansi) {
         if (constructing || commands.empty()) return false;
         // Assertions are observations, not input. Never enqueue the guest
         // pointer to a temporary LVITEM or alter a staged PM_NOREMOVE event.
@@ -2469,12 +2539,17 @@ struct Gui::Impl {
                              item.message == 0x100 || item.message == 0x102 ? 1 : 0;
             staged = Message{hwnd, item.message, 0, item.wparam, flags, now_ms()};
         }
-        c.memory.write(c.arg(0), *staged);
+        Va following{};
+        if (commands.size()>1 && commands[1].target==item.target &&
+            commands[1].class_name==item.class_name && commands[1].message==item.message)
+            following=commands[1].wparam;
+        auto pair=copy_event(c,*staged,ansi,remove,following);
         message_time = staged->time;
         if (remove) {
             keyboard.consume(staged->id, staged->w);
             staged.reset();
             commands.pop_front();
+            if (pair) commands.pop_front();
         }
         return true;
     }
@@ -2615,7 +2690,7 @@ struct Gui::Impl {
         for (const auto& event : inputs) route(c, event);
     }
 
-    Va next(Call& c, bool peek) {
+    Va next(Call& c, bool peek,bool ansi=false) {
         auto hwnd = c.arg(1);
         Word first = Word(c.arg(2)), last = Word(c.arg(3));
         if (hwnd && hwnd != Va(-1) && !window(hwnd)) return fail(c, 1400, peek ? 0 : Va(-1));
@@ -2632,20 +2707,55 @@ struct Gui::Impl {
             if (have_app) receive(c, false);
             {
                 std::lock_guard lock(queue_mutex);
+                bool remove=!peek || (c.arg(4)&1);
+                if (ansi) {
+                    auto byte=std::find_if(pending_bytes.begin(),pending_bytes.end(),match);
+                    if (byte!=pending_bytes.end()) {
+                        c.memory.write(c.arg(0),*byte);
+                        message_time=byte->time;
+                        last_position={byte->x,byte->y};
+                        if (remove) pending_bytes.erase(byte);
+                        return 1;
+                    }
+                }
                 auto found = std::find_if(queue.begin(), queue.end(), match);
                 if (found != queue.end()) {
-                    auto event = *found;
-                    c.memory.write(c.arg(0), event);
+                    Message event=*found;
+                    auto next=std::next(found);
+                    auto adjacent=[&] {
+                        return next!=queue.end() && next->id==event.id && next->hwnd==event.hwnd;
+                    };
+                    if (found->ansi && !ansi) {
+                        acp::Decoder decoder;
+                        auto units=decoder.take(std::uint8_t(event.w));
+                        while (decoder.remaining && adjacent() && next->ansi &&
+                               decoder.continuation(std::uint8_t(next->w))) {
+                            decoder.append(units,std::uint8_t(next->w));
+                            ++next;
+                        }
+                        event.w=units.empty() ? 0xfffd : units[0];
+                        c.memory.write(c.arg(0),event);
+                        if (remove && units.size()==2) {
+                            // Return the trailing UTF-16 unit on the next
+                            // retrieval, at the same queue position.
+                            auto trail=event;
+                            trail.w=units[1];
+                            *--next=Posted(trail);
+                        }
+                    } else {
+                        Va following=adjacent() && !next->ansi ? next->w : 0;
+                        if (copy_event(c,event,ansi && !found->ansi,remove,following)) ++next;
+                    }
                     message_time = event.time;
                     last_position = {event.x, event.y};
-                    if (!peek || (c.arg(4) & 1)) {
+                    if (remove) {
                         keyboard.consume(event.id, event.w);
                         if (event.id >= 0x200 && event.id <= 0x20e) {
                             keyboard.keys[1] = event.w & 1 ? 128 : 0;
                             keyboard.keys[2] = event.w & 2 ? 128 : 0;
                             keyboard.keys[4] = event.w & 16 ? 128 : 0;
                         }
-                        queue.erase(found);
+                        queue.erase(found,next);
                     }
                     return peek || event.id != quit;
                 }
@@ -2703,7 +2813,7 @@ struct Gui::Impl {
             // Deliver at most one scalar guest message at an idle, unfiltered
             // pump. A filtered query must never materialize or consume input.
             if (!hwnd && !first && !last && (!peek || !(Word(c.arg(4)) >> 16)) &&
-                scripted_message(c, !peek || (c.arg(4) & 1))) return 1;
+                scripted_message(c,!peek || (c.arg(4)&1),ansi)) return 1;
             if (peek) return 0;
             if (have_app) {
                 const auto wait = deadline == Clock::time_point::max() ? ~0u :
@@ -3078,9 +3188,9 @@ struct Gui::Impl {
         }
         case erase_background: return fill(first,win->area,class_table.background(win->registration));
         case set_text:
-            win->title = !second ? std::u16string{} : ansi ? utf16(c.narrow(second)) : c.wide(second);
+            win->title = !second ? std::u16string{} : ansi ? acp::decode(c.narrow(second)) : c.wide(second);
             return 1;
-        case text_length: return ansi ? utf8(win->title).size() : win->title.size();
+        case text_length: return ansi ? acp::encode(win->title).size() : win->title.size();
         case get_text:
             if (ansi) return narrow_text(c,second,int(first),win->title);
             return copy_text(c, second, int(first), win->title);
@@ -3091,7 +3201,7 @@ struct Gui::Impl {
     Va window_data(std::string_view name, Call& c, const Hwnd& win) {
         const auto index = int(c.arg(1));
         bool write = name.starts_with("Set");
-        auto bytes = name.ends_with("PtrW") ? sizeof(Va) : sizeof(Word);
+        auto bytes = name.ends_with("PtrW") || name.ends_with("PtrA") ? sizeof(Va) : sizeof(Word);
         Va old{}, value = write ? c.arg(2) : 0;
         if (bytes == sizeof(Word)) value = Word(value);
         auto field = [&](auto& target) {
@@ -3110,6 +3220,7 @@ struct Gui::Impl {
         case -6: field(win->instance); break;
         case -4:
             if (write && !value) return fail(c, 87);
+            if (write) win->procedure_ansi.try_emplace(value,name.ends_with('A'));
             field(win->proc);
             break;
         default:
@@ -3121,7 +3232,8 @@ struct Gui::Impl {
     }
 
     Va invoke(std::string_view name, Call& c) {
-        if (name == "PostMessageW") return post(c, c.arg(0), Word(c.arg(1)), c.arg(2), c.arg(3));
+        if (name=="PostMessageW" || name=="PostMessageA")
+            return post(c,c.arg(0),Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
         if (window_classes::Registry::supports(name)) {
             window_classes::Ref entry;
             if (name.find("ClassLong")!=name.npos || name.ends_with("ClassWord") || name=="IsWindowUnicode") {
@@ -3219,8 +3331,10 @@ struct Gui::Impl {
             common_controls |= classes;
             return 1;
         }
-        if (name == "RegisterWindowMessageW") {
-            auto key = folded(c.wide(c.arg(0), 256));
+        if (name == "RegisterWindowMessageW" || name == "RegisterWindowMessageA") {
+            if (!c.arg(0)) return fail(c,87);
+            auto key = folded(name.ends_with('A') ? acp::decode(c.narrow(c.arg(0),1024)) : c.wide(c.arg(0),256));
+            if (key.size()>255) return fail(c,87);
             if (key.empty()) return fail(c, 87);
             if (auto it = registered.find(key); it != registered.end()) return it->second;
             if (registered.size() == 0x4000) return fail(c, 8);
@@ -3228,7 +3342,8 @@ struct Gui::Impl {
             registered.emplace(std::move(key), value);
             return value;
         }
-        if (name == "FindWindowW" || name == "FindWindowExW") return find_window(c, name == "FindWindowExW");
+        if (name.starts_with("FindWindow"))
+            return find_window(c,name.starts_with("FindWindowEx"),name.ends_with('A'));
         if (name == "EnumDisplayMonitors") return enumerate_monitors(c);
         if (name == "MapWindowPoints") return map_points(c, c.arg(0), c.arg(1), c.arg(2), Word(c.arg(3)), true);
         if (name == "CreateWindowExW" || name == "CreateWindowExA") return create_window(c,name.ends_with('W'));
@@ -3240,7 +3355,8 @@ struct Gui::Impl {
             dialogs::Units units;
             return Word(units.width) | (Word(units.height) << 16);
         }
-        if (name == "GetMessageW" || name == "PeekMessageW") return next(c, name == "PeekMessageW");
+        if (name=="GetMessageW" || name=="PeekMessageW" || name=="GetMessageA" || name=="PeekMessageA")
+            return next(c,name.starts_with("Peek"),name.ends_with('A'));
         if (name == "GetMessageTime") return message_time;
         if (name == "GetKeyboardState" || name == "GetKeyState") return keyboard.query(name, c);
         if (name == "SetKeyboardState") {
@@ -3259,23 +3375,33 @@ struct Gui::Impl {
             name == "SetCaretPos" || name == "GetCaretPos") return caret.message(name, c);
         if (name == "PostQuitMessage") return post(c, 0, quit, Word(c.arg(0)), 0);
         if (name == "TranslateMessage") return translate(c);
-        if (name == "DispatchMessageW") {
+        if (name=="DispatchMessageW" || name=="DispatchMessageA") {
             auto m = c.memory.read<Message>(c.arg(0));
             if (m.id == 0x113 && m.l) {
                 c.callback(m.l, std::array<Va, 4>{m.hwnd, m.id, m.w, m.time});
                 return 0;
             }
             auto win = window(m.hwnd);
-            return win ? deliver(c, win, m.id, m.w, m.l) : 0;
+            return win ? deliver(c,win,m.id,m.w,m.l,name.ends_with('A')) : 0;
         }
         if (name == "CallWindowProcW" || name == "CallWindowProcA") {
             ++stats.messages;
-            if (c.arg(0) == control_proc) {
-                auto win = window(c.arg(1));
-                if (!win || !win->builtin()) return fail(c, 1400);
-                return system_control(c, win, Word(c.arg(2)), c.arg(3), c.arg(4));
+            auto win=window(c.arg(1));
+            const auto proc=c.arg(0);
+            if (proc==control_proc && (!win || !win->builtin())) return fail(c,1400);
+            const bool ansi=name.ends_with('A');
+            bool native_ansi=ansi;
+            if (win) {
+                auto known=win->procedure_ansi.find(proc);
+                if (known!=win->procedure_ansi.end()) native_ansi=known->second;
             }
-            return c.callback(c.arg(0), std::array<Va, 4>{c.arg(1), Word(c.arg(2)), c.arg(3), c.arg(4)});
+            auto invoke=[&](Word message,Va w,Va l) {
+                if (proc==control_proc) return system_control(c,win,message,w,l);
+                return c.callback(proc,std::array<Va,4>{c.arg(1),message,w,l});
+            };
+            if (ansi!=native_ansi)
+                return bridge(c,win,Word(c.arg(2)),c.arg(3),c.arg(4),ansi,invoke);
+            return invoke(Word(c.arg(2)),c.arg(3),c.arg(4));
         }
         if (name == "EnumFontFamiliesExW") {
             if (!dcs.contains(c.arg(0))) return fail(c, 6);
@@ -3411,11 +3537,7 @@ struct Gui::Impl {
             if (flags & 2) win->theme.alpha = Word(c.arg(2)) & 255;
             return 1;
         }
-        if (name == "GetClassNameA" || name == "GetWindowTextA") {
-            const auto& text = name == "GetClassNameA" ? win->name :
-                               win->edit ? win->edit->state.text : win->title;
-            return narrow_text(c,c.arg(1),int(c.arg(2)),text);
-        }
+        if (name=="GetClassNameA") return narrow_text(c,c.arg(1),int(c.arg(2)),win->name);
         if (name == "CreateCaret") {
             if (c.arg(1) > 1 && !bitmaps.surface(c.arg(1))) return fail(c, 6);
             caret = {win->hwnd, c.arg(1), std::max(1, int(c.arg(2))), std::max(1, int(c.arg(3)))};
@@ -3490,14 +3612,15 @@ struct Gui::Impl {
         if (name == "DefWindowProcW" || name == "DefWindowProcA")
             return default_proc(c, win, Word(c.arg(1)), c.arg(2), c.arg(3),name.ends_with('A'));
         if (name == "DestroyWindow") { remove(c, win); return 1; }
-        if (name == "SendMessageW") return send(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
+        if (name == "SendMessageW" || name == "SendMessageA")
+            return send(c,win,Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
         if (name == "ChangeWindowMessageFilterEx") return change_filter(c, win);
-        if (name == "SendMessageTimeoutW") {
+        if (name == "SendMessageTimeoutW" || name == "SendMessageTimeoutA") {
             // The sole guest GUI thread owns every HWND. Same-queue
             // messages invoke the procedure directly regardless of timeout.
             auto flags = Word(c.arg(4));
             if (flags & ~0x2bu) return fail(c, 87);
-            auto result = send(c, win, Word(c.arg(1)), c.arg(2), c.arg(3));
+            auto result=send(c,win,Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
             if ((flags & 0x20) && win->destroying) return fail(c, 1400);
             if (c.arg(6)) c.memory.write(c.arg(6), result);
             return 1;
@@ -3523,9 +3646,12 @@ struct Gui::Impl {
             return next_control(win,c.arg(1),c.arg(2)!=0,name == "GetNextDlgGroupItem");
         }
         if (name == "IsDialogMessageW" || name == "IsDialogMessageA") return dialog_key(c, win);
-        if (name == "SetWindowTextW") return send(c, win, set_text, 0, c.arg(1));
-        if (name == "GetWindowTextW") return send(c, win, get_text, Word(c.arg(2)), c.arg(1));
-        if (name == "GetWindowTextLengthW") return send(c, win, text_length);
+        if (name == "SetWindowTextW" || name=="SetWindowTextA")
+            return send(c,win,set_text,0,c.arg(1),name.ends_with('A'));
+        if (name == "GetWindowTextW" || name=="GetWindowTextA")
+            return send(c,win,get_text,Word(c.arg(2)),c.arg(1),name.ends_with('A'));
+        if (name == "GetWindowTextLengthW" || name=="GetWindowTextLengthA")
+            return send(c,win,text_length,0,0,name.ends_with('A'));
         if (name.starts_with("GetWindowLong") || name.starts_with("SetWindowLong"))
             return window_data(name, c, win);
         if (name == "SetWindowPos")
@@ -3611,6 +3737,10 @@ bool Gui::supports(std::string_view name) {
         "DeferWindowPos", "EndDeferWindowPos", "GetWindowDC", "GetClassNameA", "GetWindowTextA",
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
         "GetWindowTextW", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
+        "RegisterWindowMessageA", "FindWindowA", "FindWindowExA",
+        "GetWindowLongPtrA", "SetWindowLongPtrA", "GetWindowLongA", "SetWindowLongA",
+        "SetWindowTextA", "GetWindowTextLengthA", "SendMessageA", "SendMessageTimeoutA",
+        "PostMessageA", "GetMessageA", "PeekMessageA", "DispatchMessageA",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
