@@ -13,6 +13,7 @@
 #include "win64/gui/text.hpp"
 #include "win64/gui/dialogs.hpp"
 #include "win64/gui/message_box.hpp"
+#include "win64/gui/regions.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -32,7 +33,10 @@ namespace {
 using Word = std::uint32_t;
 using offscreen::Color;
 using offscreen::Rect;
-using Region = std::vector<Rect>;
+using regions::Region;
+using regions::bounds;
+using regions::intersection;
+using regions::subtract;
 
 enum : Word {
     create = 1, destroy = 2, move = 3, size = 5, gain_focus = 7, kill_focus = 8,
@@ -119,39 +123,6 @@ bool valid_size(int x, int y, int width, int height) {
            x <= std::numeric_limits<int>::max() - width && y <= std::numeric_limits<int>::max() - height;
 }
 
-Rect intersection(Rect a, Rect b) {
-    return {std::max(a.left, b.left), std::max(a.top, b.top),
-            std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
-}
-
-Rect bounds(const Region& region) {
-    if (region.empty()) return {};
-    auto area = region.front();
-    for (auto r : region) {
-        area.left = std::min(area.left, r.left);
-        area.top = std::min(area.top, r.top);
-        area.right = std::max(area.right, r.right);
-        area.bottom = std::max(area.bottom, r.bottom);
-    }
-    return area;
-}
-
-// Keep disjoint invalidations separate. The bounding rectangle returned in
-// PAINTSTRUCT can contain gaps where the paint DC must not draw.
-void subtract(Region& region, Rect remove) {
-    Region next;
-    auto add = [&](Rect part) { if (!part.empty()) next.push_back(part); };
-    for (auto r : region) {
-        auto cut = intersection(r, remove);
-        if (cut.empty()) { add(r); continue; }
-        add({r.left, r.top, r.right, cut.top});
-        add({r.left, cut.bottom, r.right, r.bottom});
-        add({r.left, cut.top, cut.left, cut.bottom});
-        add({cut.right, cut.top, r.right, cut.bottom});
-    }
-    region = std::move(next);
-}
-
 std::u16string folded(std::u16string text) {
     for (auto& ch : text) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
     return text;
@@ -222,7 +193,7 @@ struct Window {
     std::optional<controls::Toolbar> toolbar;
     bool builtin() const { return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips; }
     Region dirty;
-    bool erase{}, destroying{};
+    bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
 
     void invalidate(Rect rect, bool clear) {
         rect = intersection(area, rect);
@@ -243,6 +214,9 @@ static_assert(sizeof(Pen) == 16);
 
 struct DcState {
     Region clip;
+    Region system{};
+    std::optional<Region> application{};
+
     Color ink{}, background{0xffffff};
     int mode{2}, stretch{1}, rop2{13};
     Word align{};
@@ -258,7 +232,14 @@ struct Dc : DcState {
     std::vector<DcState> saved;
 
     Dc(Hwnd win, Region area, bool paint)
-        : DcState{std::move(area)}, window(std::move(win)), painting(paint) {}
+        : DcState{std::move(area)}, window(std::move(win)), painting(paint) { system = clip; }
+
+    unsigned select(std::optional<Region> selection) {
+        auto result = selection ? regions::combine(system, *selection, 1) : system;
+        application = std::move(selection);
+        clip = std::move(result);
+        return regions::kind(clip);
+    }
 
     bool contains(int x, int y) const {
         return std::any_of(clip.begin(), clip.end(), [&](Rect r) { return r.contains(x, y); });
@@ -283,6 +264,7 @@ struct Gui::Impl {
     Word common_controls{};
     Hwnd desktop_dc;
     std::map<Va, Dc> dcs;
+    std::map<Va, Region> shapes;
     std::map<Va, Color> brushes;
     std::map<Va, Pen> pens;
     std::map<Va, gdi::Font> fonts;
@@ -414,12 +396,15 @@ struct Gui::Impl {
         }
         if (name == "SelectObject") {
             auto id = c.arg(1);
+            if (auto shape = shapes.find(id); shape != shapes.end()) return dc.select(shape->second);
             if (fonts.contains(id)) return std::exchange(dc.font, id);
             if (pens.contains(id)) return std::exchange(dc.pen, id);
             if (brushes.contains(id)) return std::exchange(dc.brush, id);
             if (auto* bitmap = bitmaps.surface(id)) {
                 if (!dc.initial_bitmap || selected(id, &dc)) return fail(c, 87);
-                dc.clip = Region{bitmap->area()};
+                auto area = regions::rectangle(bitmap->area());
+                dc.clip = dc.application ? regions::combine(area, *dc.application, 1) : area;
+                dc.system = std::move(area);
                 return std::exchange(dc.bitmap, id);
             }
             return fail(c, 6);
@@ -817,7 +802,10 @@ struct Gui::Impl {
             win->dirty.clear();
             if (!(p.flags & 8)) win->invalidate(win->area, true);
             for (auto& [id, dc] : dcs)
-                if (dc.window == win && !dc.painting) dc.clip = Region{win->area};
+                if (dc.window == win && !dc.painting) {
+                    dc.system = regions::rectangle(win->area);
+                    dc.select(dc.application);
+                }
         }
         if (p.flags & 0xc0) show(c, win, p.flags & 0x40);
         if (!win->destroying) {
@@ -1453,6 +1441,10 @@ struct Gui::Impl {
 
     Va deliver(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         ++stats.messages;
+        if (id == paint && std::exchange(win->frame_dirty, false)) {
+            send(c, win, 0x85, 1);
+            if (win->destroying) return 0;
+        }
         return forward(c, win, id, first, second, std::numeric_limits<Va>::max());
     }
 
@@ -1712,7 +1704,8 @@ struct Gui::Impl {
             // pending until BeginPaint or ValidateRect consumes the region.
             for (const auto& [id, win] : windows) {
                 Message event{id, paint, 0, 0, 0, now_ms()};
-                if (shown(win) && !win->dirty.empty() && match(event)) {
+                if (shown(win) && (!win->dirty.empty() || win->internal_paint || win->frame_dirty) && match(event)) {
+                    if (!peek || (c.arg(4) & 1)) win->internal_paint = false;
                     c.memory.write(c.arg(0), event);
                     message_time = event.time;
                     return 1;
@@ -1782,6 +1775,180 @@ struct Gui::Impl {
                 desktop::screen.right, desktop::screen.bottom, nullptr, 0, 0, true);
         }
         return desktop_dc;
+    }
+
+    Va region_operation(std::string_view name, Call& c) {
+        auto rect = [&](unsigned i) {
+            return Rect{int(c.arg(i)), int(c.arg(i+1)), int(c.arg(i+2)), int(c.arg(i+3))};
+        };
+        auto box = [&](const Region& shape) {
+            if (!c.arg(1)) return 0u;
+            c.memory.write(c.arg(1), bounds(shape));
+            return regions::kind(shape);
+        };
+        auto touches = [&](const Region& shape) {
+            if (!c.arg(1)) return false;
+            const auto test = c.memory.read<Rect>(c.arg(1));
+            return std::ranges::any_of(shape, [&](Rect r) { return !intersection(r, test).empty(); });
+        };
+        if (name.starts_with("CreateRectRgn")) {
+            auto r = name == "CreateRectRgn" ? rect(0) : c.memory.read<Rect>(c.arg(0));
+            if (!regions::valid(r)) return fail(c, 87);
+            if (r.left > r.right) std::swap(r.left, r.right);
+            if (r.top > r.bottom) std::swap(r.top, r.bottom);
+            auto id = handle();
+            shapes.emplace(id, regions::rectangle(r));
+            return id;
+        }
+        if (name == "CombineRgn" || name == "OffsetRgn" || name == "GetRgnBox" ||
+            name == "RectInRegion" || name == "PtInRegion") {
+            auto dest = shapes.find(c.arg(0));
+            if (dest == shapes.end()) return fail(c, 6);
+            auto& shape = dest->second;
+            if (name == "GetRgnBox") return box(shape);
+            if (name == "PtInRegion")
+                return std::ranges::any_of(shape, [&](Rect r) { return r.contains(int(c.arg(1)), int(c.arg(2))); });
+            if (name == "RectInRegion") return touches(shape);
+            if (name == "OffsetRgn") {
+                auto moved = shape;
+                for (auto& r : moved) {
+                    r = shifted(r, int(c.arg(1)), int(c.arg(2)));
+                    if (!regions::valid(r)) return fail(c, 87);
+                }
+                shape = std::move(moved);
+            } else {
+                auto mode = Word(c.arg(3));
+                if (!mode || mode > 5) return fail(c, 87);
+                auto a = shapes.find(c.arg(1)), b = mode == 5 ? a : shapes.find(c.arg(2));
+                if (a == shapes.end() || b == shapes.end()) return fail(c, 6);
+                shape = regions::combine(a->second, b->second, mode);
+            }
+            return regions::kind(shape);
+        }
+        auto it = dcs.find(c.arg(0));
+        if (it == dcs.end()) return fail(c, 6, name == "GetClipRgn" ? Va(-1) : 0);
+        auto& dc = it->second;
+        if (name == "GetClipBox") return box(dc.clip);
+        if (name == "RectVisible") return touches(dc.clip);
+        if (name == "PtVisible") return dc.contains(int(c.arg(1)), int(c.arg(2)));
+        if (name == "GetClipRgn") {
+            auto shape = shapes.find(c.arg(1));
+            if (shape == shapes.end()) return fail(c, 6, Va(-1));
+            if (!dc.application) return 0;
+            shape->second = *dc.application;
+            return 1;
+        }
+        if (name == "SelectClipRgn" || name == "ExtSelectClipRgn") {
+            auto mode = name == "ExtSelectClipRgn" ? Word(c.arg(2)) : 5;
+            if (!mode || mode > 5) return fail(c, 87);
+            if (!c.arg(1) && mode == 5) return dc.select({});
+            auto source = shapes.find(c.arg(1));
+            if (source == shapes.end()) return fail(c, 6);
+            if (mode == 5) return dc.select(source->second);
+            return dc.select(regions::combine(dc.application ? *dc.application : dc.system,
+                                              source->second, mode));
+        }
+        auto r = rect(1);
+        if (!regions::valid(r)) return fail(c, 87);
+        auto part = regions::rectangle(r);
+        if (!dc.application && name == "IntersectClipRect") return dc.select(std::move(part));
+        return dc.select(regions::combine(dc.application ? *dc.application : dc.system, part,
+                                          name == "IntersectClipRect" ? 1 : 4));
+    }
+
+    Va extended_dc(Call& c, const Hwnd& win) {
+        auto flags = Word(c.arg(2));
+        if ((flags & 0xc0) == 0xc0) return fail(c, 87);
+        auto area = regions::rectangle(win->area);
+        if (flags & 8) { // DCX_CLIPCHILDREN
+            for (const auto& [id, child] : windows) {
+                if (container(child) == win->hwnd && (child->style & visible))
+                    area = regions::combine(area, regions::rectangle(child->screen), 4);
+            }
+        }
+        if (flags & 0xc0) {
+            auto at = shapes.find(c.arg(1));
+            if (at == shapes.end()) return fail(c, 6);
+            area = regions::combine(area, at->second, flags & 0x80 ? 1 : 4);
+        }
+        const auto id = handle();
+        dcs.emplace(id, Dc{win, std::move(area), false});
+        if (flags & 0xc0) shapes.erase(c.arg(1)); // GetDCEx takes ownership.
+        return id;
+    }
+
+    void erase_now(Call& c, const Hwnd& win) {
+        if (win->dirty.empty() || !std::exchange(win->erase, false)) return;
+        auto id = handle();
+        dcs.emplace(id, Dc{win, win->dirty, false});
+        if (!send(c, win, erase_background, id)) win->erase = true;
+        dcs.erase(id);
+    }
+
+    void update(Call& c, const Hwnd& win, bool immediate) {
+        if (std::exchange(win->frame_dirty, false)) send(c, win, 0x85, 1); // WM_NCPAINT
+        if (win->destroying) return;
+        if (immediate) {
+            if (std::exchange(win->internal_paint, false) || !win->dirty.empty()) send(c, win, paint);
+        } else erase_now(c, win);
+    }
+
+    void redraw(Call& c, const Hwnd& win, const Region& requested, Word flags, unsigned depth = 0) {
+        if (depth >= 256) throw regions::Limit{};
+        auto area = regions::combine(requested, regions::rectangle(win->area), 1);
+        if ((flags & 1) && !area.empty()) {
+            win->dirty = regions::combine(win->dirty, area, 2);
+            win->erase |= flags & 4;
+            win->frame_dirty |= flags & 0x400;
+        }
+        if (flags & 8) {
+            win->dirty = regions::combine(win->dirty, area, 4);
+            if (win->dirty.empty()) win->erase = false;
+        }
+        if (flags & 2) win->internal_paint = true;
+        if (flags & 0x10) win->internal_paint = false;
+        if (flags & 0x20) win->erase = false;
+        if (flags & 0x800) win->frame_dirty = false;
+        if (flags & 0x300) update(c, win, flags & 0x100);
+        if (win->destroying || (flags & 0x40) || (!(flags & 0x80) && (win->style & 0x02000000))) return;
+        std::vector<Hwnd> children;
+        for (const auto& [id, child] : windows)
+            if (container(child) == win->hwnd && (child->style & visible)) children.push_back(child);
+        for (const auto& child : children) {
+            if (child->destroying || child->parent != win->hwnd) continue;
+            auto portion = regions::combine(area, regions::rectangle(child->screen), 1);
+            if (portion.empty()) continue;
+            for (auto& r : portion)
+                r = shifted(r, int(0u - Word(child->screen.left)), int(0u - Word(child->screen.top)));
+            redraw(c, child, portion, flags, depth + 1);
+        }
+    }
+
+    Va damage(std::string_view name, Call& c, const Hwnd& win) {
+        if (name == "GetUpdateRgn" || name == "GetUpdateRect") {
+            if (Word(c.arg(2))) erase_now(c, win);
+            if (win->destroying) return fail(c, 1400);
+            if (name == "GetUpdateRect") {
+                if (c.arg(1)) c.memory.write(c.arg(1), bounds(win->dirty));
+                return !win->dirty.empty();
+            }
+            auto at = shapes.find(c.arg(1));
+            if (at == shapes.end()) return fail(c, 6);
+            at->second = win->dirty;
+            return regions::kind(at->second);
+        }
+        auto full = name == "RedrawWindow";
+        auto shape = c.arg(full ? 2 : 1);
+        auto flags = full ? Word(c.arg(3)) : name == "ValidateRgn" ? 8u : c.arg(2) ? 5u : 1u;
+        if ((flags & ~0xfffu) || ((flags & 9) == 9)) return fail(c, 87);
+        Region area;
+        if (shape) {
+            auto at = shapes.find(shape);
+            if (at == shapes.end()) return fail(c, 6);
+            area = at->second;
+        } else area = regions::rectangle(full && c.arg(1) ? c.memory.read<Rect>(c.arg(1)) : win->area);
+        redraw(c, win, area, flags);
+        return 1;
     }
 
     Va acquire(Call& c, const Hwnd& win, bool painting) {
@@ -1935,6 +2102,11 @@ struct Gui::Impl {
             return result;
         };
         if (auto result = bitmaps.dispatch(name, c, lookup)) return *result;
+        if (name.starts_with("CreateRectRgn") || name == "CombineRgn" || name == "OffsetRgn" ||
+            name == "GetRgnBox" || name == "PtInRegion" || name == "RectInRegion" ||
+            name == "GetClipRgn" || name == "SelectClipRgn" || name == "ExtSelectClipRgn" ||
+            name == "GetClipBox" || name == "PtVisible" || name == "RectVisible" ||
+            name == "IntersectClipRect" || name == "ExcludeClipRect") return region_operation(name, c);
         if (name == "CreateCompatibleDC") {
             if (c.arg(0) && !dcs.contains(c.arg(0))) return fail(c, 6);
             const auto id = handle();
@@ -2069,7 +2241,7 @@ struct Gui::Impl {
             auto id = c.arg(0);
             if (id >= gdi::stock) return brushes.contains(id) || pens.contains(id) || fonts.contains(id);
             if (selected(id)) return 0;
-            return brushes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
+            return shapes.erase(id) || brushes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
         }
         if (name == "FillRect" || name == "GetPixel" || name == "SetPixel" ||
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
@@ -2077,6 +2249,7 @@ struct Gui::Impl {
             name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
         if (name == "GetDeviceCaps") return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1))) : 0;
         if (name == "GetDC" && !c.arg(0)) return acquire(c, desktop(), false);
+        if (name == "GetDCEx" && !c.arg(0)) return extended_dc(c, desktop());
         if (name == "ReleaseDC" && !c.arg(0)) return desktop_dc && release(c, desktop_dc, false);
         if (name == "EnumChildWindows" || name == "EnumThreadWindows")
             return enumerate(c, name == "EnumThreadWindows");
@@ -2275,9 +2448,12 @@ struct Gui::Impl {
             return acquire(c, win, name == "BeginPaint");
         if (name == "ReleaseDC" || name == "EndPaint") return release(c, win, name == "EndPaint");
         if (name == "UpdateWindow") {
-            if (!win->dirty.empty()) send(c, win, paint);
+            update(c, win, true);
             return 1;
         }
+        if (name == "GetDCEx") return extended_dc(c, win);
+        if (name == "RedrawWindow" || name == "InvalidateRgn" || name == "ValidateRgn" ||
+            name == "GetUpdateRect" || name == "GetUpdateRgn") return damage(name, c, win);
         if (name == "InvalidateRect" || name == "ValidateRect") {
             const auto rect = c.arg(1) ? c.memory.read<Rect>(c.arg(1)) : win->area;
             if (name == "InvalidateRect") win->invalidate(rect, Word(c.arg(2)) != 0);
@@ -2330,6 +2506,10 @@ bool Gui::supports(std::string_view name) {
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
+        "GetDCEx", "RedrawWindow", "InvalidateRgn", "ValidateRgn", "GetUpdateRect", "GetUpdateRgn",
+        "CreateRectRgn", "CreateRectRgnIndirect", "CombineRgn", "GetRgnBox", "OffsetRgn",
+        "PtInRegion", "RectInRegion", "GetClipRgn", "SelectClipRgn", "ExtSelectClipRgn",
+        "GetClipBox", "PtVisible", "RectVisible", "IntersectClipRect", "ExcludeClipRect",
         "EnumFontFamiliesExW", "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
         "SetTextAlign", "GetTextAlign", "MoveToEx", "GetCurrentPositionEx", "SetROP2", "GetROP2",
         "CreateCompatibleDC", "DeleteDC", "SetStretchBltMode",
@@ -2345,7 +2525,8 @@ bool Gui::supports(std::string_view name) {
 
 std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
-    return impl_->invoke(name, c);
+    try { return impl_->invoke(name, c); }
+    catch (const regions::Limit&) { return fail(c, 8); }
 }
 
 GuiStats Gui::statistics() const { return impl_->stats; }

@@ -44,3 +44,17 @@ EXPORTS
     ExtTextOutW
     ExtTextOutA
     EnumFontFamiliesExW
+    CreateRectRgn
+    CreateRectRgnIndirect
+    CombineRgn
+    OffsetRgn
+    GetRgnBox
+    PtInRegion
+    RectInRegion
+    SelectClipRgn
+    GetClipRgn
+    GetClipBox
+    RectVisible
+    PtVisible
+    IntersectClipRect
+    ExcludeClipRect

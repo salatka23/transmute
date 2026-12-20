@@ -171,3 +171,10 @@ EXPORTS
     MessageBoxA
     MessageBoxExW
     MessageBoxIndirectW
+    GetDCEx
+    RedrawWindow
+    GetUpdateRect
+    GetUpdateRgn
+    ValidateRect
+    InvalidateRgn
+    ValidateRgn
