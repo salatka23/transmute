@@ -34,6 +34,7 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& c, const Lookup& dc);
     Va create_default();
+    Va toolbar_images(unsigned resource);
     shell_images::Handles shell_icon(shell_images::Glyph glyph, unsigned flags);
     bool destroy(Va id, bool release_default = false);
     offscreen::Surface* surface(Va id);

@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/offscreen.hpp"
+#include "win64/runtime/files.hpp"
 
 #include <algorithm>
 #include <array>
@@ -66,21 +67,31 @@ struct StatusBar {
             if (first >= parts.size()) return 0;
             c.memory.write(second, rect(unsigned(first), area));
             return 1;
+        case 0x401: case 0x402: case 0x403:
         case 0x40b: case 0x40c: case 0x40d: {
+            const bool wide = id>=0x40b;
             unsigned index = first & 0xff;
             if (index >= parts.size() && index != 255) return 0;
             auto& part = index == 255 ? simple_part : parts[index];
-            if (id == 0x40b) { // SB_SETTEXTW
+            if (id == 0x401 || id == 0x40b) { // SB_SETTEXTA/W
                 part.type = first & 0xff00;
                 part.data = second;
-                part.text = (second && !(part.type & 0x1000)) ? c.wide(second) : std::u16string{};
+                part.text.clear();
+                if (second && !(part.type & 0x1000))
+                    part.text = wide ? c.wide(second,65536) : utf16(c.narrow(second,65536));
                 return 1;
             }
-            if (id == 0x40d) { // SB_GETTEXTW
-                if (part.type & 0x1000) return part.data;
-                if (second) c.memory.write(second, part.text.c_str(), (part.text.size() + 1) * 2);
+            const bool get = id == 0x402 || id == 0x40d;
+            if (get && (part.type & 0x1000)) return part.data;
+            if (wide) {
+                if (get && second)
+                    c.memory.write(second,part.text.c_str(),(part.text.size()+1)*2);
+                return (part.type << 16) | part.text.size();
             }
-            return (part.type << 16) | part.text.size();
+            auto text = utf8(part.text);
+            if (text.size()>65535) text.resize(65535);
+            if (get && second) c.memory.write(second,text.c_str(),text.size()+1);
+            return (part.type << 16) | text.size();
         }
         case 0x40e: return simple;
         default: return std::nullopt;

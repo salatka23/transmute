@@ -1105,6 +1105,31 @@ shell_images::Handles Bitmaps::shell_icon(shell_images::Glyph glyph, unsigned fl
     return result;
 }
 
+Va Bitmaps::toolbar_images(unsigned resource) {
+    // HINST_COMMCTRL image slots are public. Use the same original shapes
+    // as shell image lists, with a private lifetime for each toolbar.
+    using namespace shell_images;
+    constexpr Glyph standard[]{shortcut,document,text,shortcut,shortcut,recycle,document,
+                               open_folder,drive,image,settings,information,application,text,printer};
+    constexpr Glyph views[]{image,application,text,document,text,drive,settings,application,
+                            open_folder,network,error,folder};
+    constexpr Glyph history[]{shortcut,shortcut,folder,open_folder,network};
+    std::span<const Glyph> slots;
+    switch (resource) {
+    case 0: case 1: slots=standard; break;
+    case 4: case 5: slots=views; break;
+    case 8: case 9: slots=history; break;
+    default: return 0;
+    }
+    const int side=(resource&1) ? 24 : 16;
+    ImageList list{side,side,0x21,{},{}};
+    for (auto glyph : slots) list.images.push_back(glyph_image(glyph,side));
+    std::lock_guard lock(impl_->image_mutex);
+    auto id=impl_->handle();
+    impl_->lists.emplace(id,std::move(list));
+    return id;
+}
+
 Va Bitmaps::create_default() {
     auto id = impl_->create({40, 1, 1, 1, 1});
     impl_->object(id).stock = true;

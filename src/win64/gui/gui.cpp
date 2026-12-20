@@ -9,6 +9,7 @@
 #include "win64/gui/bitmaps.hpp"
 #include "win64/gui/controls.hpp"
 #include "win64/gui/list_view.hpp"
+#include "win64/gui/rebar.hpp"
 #include "win64/gui/buttons.hpp"
 #include "win64/gui/classes.hpp"
 #include "win64/gui/tooltips.hpp"
@@ -201,8 +202,9 @@ struct Window {
     std::optional<controls::Toolbar> toolbar;
     std::unique_ptr<lists::View> list;
     std::shared_ptr<lists::Header> header;
+    std::unique_ptr<controls::Rebar> rebar;
     bool builtin() const {
-        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || header;
+        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || header || rebar;
     }
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
@@ -1349,6 +1351,143 @@ struct Gui::Impl {
         }
     }
 
+    Va toolbar_image(Call& c, std::string_view name, std::initializer_list<Va> arguments) {
+        Call operation(c.memory,{arguments.begin(),arguments.size()});
+        auto result = bitmaps.dispatch(name,operation,{}).value();
+        if (operation.error()) c.error(operation.error());
+        return result;
+    }
+
+    Va create_toolbar(Call& c) {
+        using Button = controls::Toolbar::Button;
+        auto parent = window(c.arg(0));
+        if (!parent || parent->destroying) return fail(c,1400);
+        const int images = int(c.arg(3)), count = int(c.arg(7));
+        const int width = int(c.arg(8)), height = int(c.arg(9));
+        const int dx = int(c.arg(10)), dy = int(c.arg(11));
+        if (Word(c.arg(12)) != sizeof(Button) || images < 0 || images > 65535 ||
+            count < 0 || count > 65535 || (count && !c.arg(6)) ||
+            !valid_size(0,0,width,height) || !valid_size(0,0,dx,dy)) return fail(c,87);
+        std::vector<Button> buttons(count);
+        if (count) c.memory.read(c.arg(6),buttons.data(),count*sizeof(Button));
+        offscreen::Size picture{dx ? dx : 16,dy ? dy : 16};
+        Va list = 0;
+        if (c.arg(4)==Va(-1)) {
+            list=bitmaps.toolbar_images(Word(c.arg(5)));
+            if (!list) return fail(c,1814);
+            picture=*bitmaps.item_size(list,0);
+        } else if (images) {
+            auto instance = c.arg(4), source = c.arg(5);
+            // LoadBitmap creates a private copy. A direct HBITMAP is borrowed
+            // and stays owned by the caller after splitting the strip.
+            auto bitmap = instance ? toolbar_image(c,"LoadBitmapW",{instance,source}) : source;
+            if (!bitmap) return 0;
+            auto canvas = bitmaps.surface(bitmap);
+            bool valid = canvas && canvas->area().right == images*picture.width &&
+                         canvas->area().bottom == picture.height;
+            if (valid) {
+                list = toolbar_image(c,"ImageList_Create",{Va(picture.width),Va(picture.height),32,Va(images),1});
+                if (list && toolbar_image(c,"ImageList_Add",{list,bitmap,0}) == Va(-1)) {
+                    toolbar_image(c,"ImageList_Destroy",{list});
+                    list = 0;
+                }
+            }
+            if (instance) bitmaps.destroy(bitmap);
+            if (!valid) return fail(c,87);
+            if (!list) return 0;
+        }
+        const offscreen::Size size{width ? width : std::min(picture.width+8,8192),
+                                    height ? height : std::min(picture.height+6,8192)};
+        common_controls |= 4;
+        auto hwnd = create_window(c,CreateInfo{0,parent->instance,Word(c.arg(2)),parent->hwnd,
+            size.height,parent->area.right,0,0,Word(c.arg(1))|child_style,0,0,0x91,0});
+        auto win = window(hwnd);
+        if (!win) {
+            if (list) toolbar_image(c,"ImageList_Destroy",{list});
+            return 0;
+        }
+        auto& bar = *win->toolbar;
+        bar.owned_list = bar.list = list;
+        bar.size = size;
+        bar.image_size = picture;
+        bar.buttons = std::move(buttons);
+        win->invalidate(win->area,true);
+        return hwnd;
+    }
+
+    void reflow(Call& c,const Hwnd& win) {
+        auto& bar = *win->rebar;
+        if (bar.laying_out || win->destroying) return;
+        bar.laying_out = true;
+        struct Reset { bool& value; ~Reset(){ value=false; } } reset{bar.laying_out};
+        struct ChildSize { lists::Notification hdr; Word index, id; Rect child, band; };
+        static_assert(sizeof(ChildSize)==64);
+        Scratch page(c.memory);
+        // A child resize callback can insert or delete another band. Restart
+        // from the latest layout without retaining a reference to any band.
+        for (int pass=0; pass<32 && bar.changed && !win->destroying; ++pass) {
+            auto old = bar.height;
+            auto placements = bar.layout(*win->surface,win->area.right,bitmaps);
+            win->invalidate(win->area,true);
+            for (auto item : placements) {
+                if (bar.changed || win->destroying) break;
+                auto child = window(item.child);
+                if (!child || child->destroying) continue;
+                if (child->parent != win->hwnd) {
+                    std::array<Va,2> args{child->hwnd,win->hwnd};
+                    Call request(c.memory,args);
+                    reparent(request,child);
+                    if (child->parent != win->hwnd) continue;
+                }
+                show(c,child,item.show);
+                if (!item.show || child->destroying || win->destroying || bar.changed) continue;
+                auto area = item.content;
+                if (auto parent=window(bar.target); parent && !parent->destroying) {
+                    c.memory.write(page.address,ChildSize{{win->hwnd,win->menu,-839,0},
+                                   item.index,item.id,area,item.bounds});
+                    send(c,parent,0x4e,win->menu,page.address);
+                    area = c.memory.read<ChildSize>(page.address).child;
+                }
+                if (child->destroying || child->parent!=win->hwnd || win->destroying || bar.changed ||
+                    area==child->screen || area.empty()) continue;
+                auto dx=std::int64_t(area.right)-area.left,dy=std::int64_t(area.bottom)-area.top;
+                if (dx<=8192 && dy<=8192)
+                    position(c,child,{child->hwnd,0,area.left,area.top,int(dx),int(dy),0x14});
+            }
+            if (old!=bar.height && !win->destroying) {
+                if (auto parent=window(bar.target); parent && !parent->destroying) {
+                    c.memory.write(page.address,lists::Notification{win->hwnd,win->menu,-831,0});
+                    send(c,parent,0x4e,win->menu,page.address);
+                }
+            }
+        }
+    }
+
+    std::optional<Va> rebar_control(Call& c,const Hwnd& win,Word id,Va first,Va second) {
+        auto& bar=*win->rebar;
+        if (id==0x4e || id==command || id==0x2e || id==0x2f) {
+            auto parent=window(bar.target);
+            if (parent && !parent->destroying && parent!=win) return send(c,parent,id,first,second);
+            return 0;
+        }
+        if (id==paint) {
+            bar.draw(*win->surface,win->area,bitmaps);
+            win->dirty.clear();
+            win->erase=false;
+            ++stats.paints;
+            return 0;
+        }
+        if (id==size) bar.changed=true;
+        auto result=bar.message(c,id,first,second,[&](Va hwnd) {
+            auto child=window(hwnd);
+            if (!child || child->destroying || !(child->style&child_style)) return false;
+            for (auto w=win; w; w=window(w->parent)) if (w==child) return false;
+            return true;
+        });
+        if (bar.changed) reflow(c,win);
+        return result;
+    }
+
     std::optional<Va> list_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         auto style = fonts.contains(win->control_font) ? gdi::style(fonts.at(win->control_font)) :
                      offscreen::Style{};
@@ -1451,6 +1590,9 @@ struct Gui::Impl {
                 return *result;
             }
         }
+        if (win->rebar) {
+            if (auto result = rebar_control(c,win,id,first,second)) return *result;
+        }
         if (win->list || win->header) {
             if (auto result = list_control(c,win,id,first,second)) return *result;
         }
@@ -1480,7 +1622,8 @@ struct Gui::Impl {
             }
             auto result = win->status->message(c, id, first, second, win->area);
             if (result) {
-                if (id == 0x404 || id == 0x409 || id == 0x40b) win->invalidate(win->area, true);
+                if (id == 0x401 || id == 0x404 || id == 0x409 || id == 0x40b)
+                    win->invalidate(win->area, true);
                 return *result;
             }
         }
@@ -1776,6 +1919,8 @@ struct Gui::Impl {
         for (const auto& child : children) remove(c, child);
         send(c, win, nc_destroy);
         if (win->list) win->list->dispose(c,bitmaps);
+        if (win->toolbar && win->toolbar->owned_list)
+            toolbar_image(c,"ImageList_Destroy",{win->toolbar->owned_list});
         if (win->header) win->header->hwnd = 0;
         timers.remove(win->hwnd);
         input.remove(win->hwnd);
@@ -1848,7 +1993,8 @@ struct Gui::Impl {
         win->parent = info.parent;
         win->title=std::move(title);
         if (bound.entry->system && bound.entry->atom == 0x8002) win->dialog.emplace();
-        if (bound.entry->system && bound.entry->atom == 0x90) win->status.emplace();
+        if (bound.entry->system && bound.entry->atom == 0x90)
+            win->status.emplace().parts[0].text = win->title;
         if (bound.entry->system && bound.entry->atom == 0x91) win->toolbar.emplace().style = info.style;
         if (bound.entry->system && bound.entry->atom == 0x92) win->tabs.emplace();
         if (bound.entry->system && bound.entry->atom == 0x93) win->tips.emplace();
@@ -1858,6 +2004,10 @@ struct Gui::Impl {
             win->header = parent && parent->list && !parent->list->header->hwnd ?
                 parent->list->header : std::make_shared<lists::Header>();
             win->header->hwnd = win->hwnd;
+        }
+        if (bound.entry->system && bound.entry->atom == 0x96) {
+            win->rebar = std::make_unique<controls::Rebar>();
+            win->rebar->target = info.parent;
         }
         if (bound.entry->system && bound.entry->atom == 0x81) {
             auto& edit = win->edit.emplace();
@@ -2702,6 +2852,16 @@ struct Gui::Impl {
             dcs.erase(it);
             return 1;
         }
+        if (name == "CreateToolbarEx") return create_toolbar(c);
+        if (name == "CreateStatusWindowW" || name == "CreateStatusWindowA") {
+            auto parent = window(c.arg(2));
+            if (!parent || parent->destroying) return fail(c,1400);
+            common_controls |= 4;
+            int height = std::min(22,parent->area.bottom);
+            return create_window(c,CreateInfo{0,parent->instance,Word(c.arg(3)),parent->hwnd,
+                height,parent->area.right,parent->area.bottom-height,0,Word(c.arg(0)),0,c.arg(1),0x90,0},
+                name.ends_with('W'));
+        }
         if (name == "InitCommonControls") { common_controls |= 0xff; return 0; }
         if (name == "InitCommonControlsEx") {
             if (!c.arg(0) || c.memory.read<Word>(c.arg(0)) != 8) return fail(c, 87);
@@ -3064,6 +3224,7 @@ shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) 
 bool Gui::supports(std::string_view name) {
     constexpr std::string_view entries[]{
         "GetMenu", "SetMenu", "DrawMenuBar", "TranslateAcceleratorW",
+        "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx",
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",
         "SetWindowPos", "MoveWindow", "ClientToScreen", "ScreenToClient", "MapWindowPoints", "IsChild",
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",

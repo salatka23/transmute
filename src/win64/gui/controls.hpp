@@ -183,7 +183,7 @@ struct Toolbar {
     };
     static_assert(sizeof(Button) == 32);
     std::vector<Button> buttons;
-    Va list{}, hot{}, disabled{}, tips{};
+    Va list{}, hot{}, disabled{}, tips{}, owned_list{};
     Word style{}, extended{};
     Size size{24, 22}, image_size{16, 16}, padding{7, 6};
     int hot_item{-1};

@@ -538,6 +538,13 @@ foreach(program menus bitmaps icons dialogs)
     win64_integration(m5_${program} ${program})
 endforeach()
 
+win64_import_library(rebar_comctl32 "${gui_tests}")
+win64_fixture(rebar SOURCE "${gui_tests}/rebar.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+        "${guest_dir}/rebar_comctl32.lib" "${guest_dir}/bitmaps.res"
+    HEADERS "${api_header}")
+win64_integration(m5_rebar rebar)
+
 win64_import_library(bcrypt "${runtime_tests}")
 win64_fixture(bcrypt SOURCE "${runtime_tests}/bcrypt.c" LIBS "${kernel_lib}" "${guest_dir}/bcrypt.lib"
     HEADERS "${api_header}" FLAGS -fno-unroll-loops)

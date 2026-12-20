@@ -1,0 +1,8 @@
+LIBRARY COMCTL32.dll
+EXPORTS
+    InitCommonControlsEx
+    CreateToolbarEx
+    ImageList_GetImageCount
+    ImageList_GetIconSize
+    CreateStatusWindowW
+    CreateStatusWindowA

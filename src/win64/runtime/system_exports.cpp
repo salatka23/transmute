@@ -36,7 +36,8 @@ Name gui_module(Name name) {
         "GdiAlphaBlend","BitBlt","StretchBlt","PatBlt","StretchDIBits","GdiFlush"
     };
     constexpr Name controls[]{
-        "InitCommonControls","InitCommonControlsEx","TaskDialog","TaskDialogIndirect",
+        "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
+        "CreateStatusWindowW","CreateStatusWindowA",
         "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc",
         "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent"
     };
