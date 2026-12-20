@@ -100,34 +100,37 @@ void Runtime::destroy_fls(GuestThread& t) {
     }
 }
 
+void Runtime::release_worker(Worker& worker) {
+    auto& [t,id,teb,allocation,size]=worker;
+    stl_sync_.discard(id);
+    com_.thread_exit(teb);
+    platform_.thread_exit(teb);
+    signals_.thread_exit(teb);
+    crt_time_.thread_exit(teb);
+    crt_locale_.thread_exit(teb);
+    streams_.thread_exit(teb);
+    std::lock_guard modules_lock(modules_mutex_);
+    std::lock_guard lock(tls_mutex_);
+    std::erase(tebs_,teb);
+    for (auto& [base,module] : modules_) {
+        if (auto slot=module.tls_storage.extract(teb)) vm_.release(slot.mapped());
+    }
+    memory_.unmap(teb,0x20000);
+    memory_.unmap(allocation,size);
+    add(worker_counters_,t.engine.counters());
+    ++stats_.workers;
+    stats_.worker_services += t.service_count;
+    stats_.worker_callbacks += t.callbacks;
+}
+
 unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
-    GuestThread t(memory_,options_.mode,options_.limit);
+    auto owner=std::make_unique<Worker>(memory_,options_,id);
+    auto& t=owner->thread;
     t.stop = &stopping_;
     setup_thread(t,id);
-    const auto teb = t.cpu.gs_base;
-    const auto allocation = memory_.read<Va>(teb+0x10)-page_size;
-    const auto size = memory_.read<Va>(teb+8)-allocation;
-    auto cleanup = [&] {
-        stl_sync_.discard(id);
-        com_.thread_exit(teb);
-        platform_.thread_exit(teb);
-        signals_.thread_exit(teb);
-        crt_time_.thread_exit(teb);
-        crt_locale_.thread_exit(teb);
-        streams_.thread_exit(teb);
-        std::lock_guard modules_lock(modules_mutex_);
-        std::lock_guard lock(tls_mutex_);
-        std::erase(tebs_,teb);
-        for (auto& [base,module] : modules_) {
-            if (auto slot=module.tls_storage.extract(teb)) vm_.release(slot.mapped());
-        }
-        memory_.unmap(teb,0x20000);
-        memory_.unmap(allocation,size);
-        add(worker_counters_,t.engine.counters());
-        ++stats_.workers;
-        stats_.worker_services += t.service_count;
-        stats_.worker_callbacks += t.callbacks;
-    };
+    const auto teb = owner->teb = t.cpu.gs_base;
+    owner->allocation = memory_.read<Va>(teb+0x10)-page_size;
+    owner->size = memory_.read<Va>(teb+8)-owner->allocation;
     unsigned result;
     try {
         {
@@ -140,18 +143,21 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         threads_.deliver_apcs(t);
         auto rc = t.call(entry,arguments,false);
         result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
-        t.exited = false;
-        destroy_fls(t);
-        stl_sync_.thread_exit(threads_,id);
-        std::lock_guard lock(modules_mutex_);
-        const auto order = order_;
-        for (auto it=order.rbegin(); it!=order.rend(); ++it)
-            if (auto found=modules_.find(*it); found!=modules_.end()) notify(t,found->second,3);
+        if (!stopping_) {
+            t.exited = false;
+            destroy_fls(t);
+            stl_sync_.thread_exit(threads_,id);
+            std::lock_guard lock(modules_mutex_);
+            const auto order = order_;
+            for (auto it=order.rbegin(); it!=order.rend(); ++it)
+                if (auto found=modules_.find(*it); found!=modules_.end()) notify(t,found->second,3);
+        }
     } catch (...) {
-        cleanup();
+        release_worker(*owner);
         throw;
     }
-    cleanup();
+    if (exit_owner_.load()==&t) exiting_worker_=std::move(owner);
+    else release_worker(*owner);
     return result;
 }
 

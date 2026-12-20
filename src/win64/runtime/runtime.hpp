@@ -33,7 +33,9 @@
 #include "win64/runtime/library_paths.hpp"
 
 #include <array>
+#include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -156,6 +158,21 @@ private:
     std::vector<Va> tebs_;
     std::array<std::optional<Va>,1088> tls_{}, fls_{};
     std::atomic<bool> stopping_{};
+    // Keep an exiting worker's guest stack and TEB alive through process
+    // detach. The main host thread takes ownership only after joining it.
+    struct Worker {
+        GuestThread thread;
+        unsigned id;
+        Va teb{}, allocation{}, size{};
+        Worker(Memory& memory,const Launch& launch,unsigned id)
+            : thread(memory,launch.mode,launch.limit), id(id) {}
+    };
+    std::unique_ptr<Worker> exiting_worker_;
+    std::atomic<GuestThread*> exit_owner_{};
+    bool forced_exit_{};
+    void request_stop();
+    void exit_process(GuestThread& thread, unsigned code, bool force);
+    void release_worker(Worker& worker);
     Counters worker_counters_;
     // Destroy the worker pool before the resources accessible by its callbacks.
     ThreadApi threads_{[this](unsigned id, Va entry, std::span<const Va> arguments) {

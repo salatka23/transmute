@@ -121,14 +121,29 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
     t.service = [this](GuestThread& thread) { dispatch(thread); };
 }
 
+void Runtime::request_stop() {
+    stopping_ = true;
+    once_.request_stop();
+    process_.request_stop();
+    file_api_.request_stop();
+    threads_.request_stop();
+}
+
+void Runtime::exit_process(GuestThread& t, unsigned code, bool force) {
+    t.exited=true;
+    GuestThread* expected=nullptr;
+    if (!exit_owner_.compare_exchange_strong(expected,&t)) return;
+    t.exit_code=code;
+    forced_exit_=force;
+    // Wake a main thread blocked in a native service as well as running
+    // guest code. The calling worker must never try to join itself.
+    request_stop();
+}
+
 std::uint32_t Runtime::run() try {
     auto stop_workers = [&] {
         main_.stop = nullptr;
-        stopping_ = true;
-        once_.request_stop();
-        process_.request_stop();
-        file_api_.request_stop();
-        threads_.request_stop();
+        request_stop();
         threads_.join_all();
     };
     Va value;
@@ -153,16 +168,21 @@ std::uint32_t Runtime::run() try {
         throw;
     }
     stop_workers();
-    const auto code = main_.exited ? main_.exit_code : static_cast<std::uint32_t>(value);
-    const auto saved = main_.cpu;
-    main_.exited = false;
-    destroy_fls(main_);
-    const auto order = order_;
-    for (auto it = order.rbegin(); it != order.rend(); ++it) {
-        if (auto found = modules_.find(*it); found != modules_.end() && found->second.initialized)
-            notify(main_,found->second,0,true);
+    auto& caller = exiting_worker_ ? exiting_worker_->thread : main_;
+    const auto code = caller.exited ? caller.exit_code : static_cast<std::uint32_t>(value);
+    if (!forced_exit_) {
+        const auto saved = caller.cpu;
+        caller.exited = false;
+        caller.stop = nullptr;
+        destroy_fls(caller);
+        const auto order = order_;
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            if (auto found = modules_.find(*it); found != modules_.end() && found->second.initialized)
+                notify(caller,found->second,0,true);
+        }
+        caller.cpu = saved;
     }
-    main_.cpu = saved;
+    if (exiting_worker_) release_worker(*exiting_worker_);
     if (options_.wait_children) stats_.children = process_.finish_children();
     if (cache_) cache_->save();
     if (gui_.pending_script()) throw std::runtime_error(std::to_string(gui_.pending_script()) +
@@ -206,10 +226,14 @@ bool Runtime::supports(std::string_view name) {
 }
 
 std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThread& t) {
-    if (name == "ExitProcess" || name == "exit" || name == "_exit") {
+    if (name == "TerminateProcess" && c.arg(0)==~Va{0}) {
+        exit_process(t,static_cast<unsigned>(c.arg(1)),true);
+        return 0;
+    }
+    if (name == "ExitProcess" || name == "exit" || name == "_exit" || name == "_Exit") {
+        const auto code=static_cast<unsigned>(c.arg(0));
         if (name == "exit") crt_exit(t);
-        t.exited = true;
-        t.exit_code = static_cast<std::uint32_t>(c.arg(0));
+        if (!t.exited) exit_process(t,code,false);
         return 0;
     }
     if (name == "SetLastError") {

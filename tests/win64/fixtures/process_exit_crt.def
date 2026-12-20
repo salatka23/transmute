@@ -1,0 +1,6 @@
+LIBRARY ucrtbase.dll
+EXPORTS
+    atexit
+    exit
+    _exit
+    _Exit

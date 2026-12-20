@@ -157,6 +157,15 @@ win64_fixture(dll_exit DLL ENTRY DllMain LIBS "${crt_lib}" HEADERS "${api_header
 win64_fixture(exit_table LIBS "${kernel_lib}" HEADERS "${api_header}")
 add_dependencies(win64_fixture_exit_table win64_fixture_dll_exit)
 win64_integration(m2_exit_table exit_table)
+win64_import_library(process_exit_crt)
+win64_import_library(process_exit_kernel)
+win64_fixture(exit_observer DLL ENTRY DllMain LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_fixture(process_exit LIBS "${kernel_lib}" "${guest_dir}/process_exit_crt.lib"
+    "${guest_dir}/process_exit_kernel.lib" "${guest_dir}/exit_observer.lib" HEADERS "${api_header}")
+add_test(NAME win64_m3_process_exit COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/win64/runtime/process_exit.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/process_exit.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m3_process_exit PROPERTIES TIMEOUT 45)
 win64_fixture(crt_cmdline LIBS "${kernel_lib}" "${crt_lib}" HEADERS "${api_header}")
 win64_integration(m2_crt_cmdline crt_cmdline)
 win64_fixture(crt_versions LIBS "${kernel_lib}" HEADERS "${api_header}")

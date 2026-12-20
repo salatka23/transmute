@@ -101,7 +101,7 @@ bool Runtime::system_export(Name library, Name name) {
     };
     constexpr Name startup[]{
         "__set_app_type","__setusermatherr","_initterm","_initterm_e","__getmainargs","__wgetmainargs",
-        "__dllonexit","_onexit","atexit","_cexit","_c_exit","_isatty","_get_osfhandle","exit","_exit","_endthreadex",
+        "__dllonexit","_onexit","atexit","_cexit","_c_exit","_isatty","_get_osfhandle","exit","_exit","_Exit","_endthreadex",
         "printf","puts","getenv","_wgetenv","_fileno"
     };
     if (contains(strings,name) || name == "__C_specific_handler") return crt || nt;
