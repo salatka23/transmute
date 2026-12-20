@@ -409,6 +409,36 @@ struct Registry::Impl {
 Registry::Registry(Files& files, Expand expand) : impl_(std::make_unique<Impl>(files,std::move(expand))) {}
 Registry::~Registry() = default;
 
+std::optional<std::u16string> Registry::class_string(
+    std::u16string_view key, std::u16string_view value, bool user) const {
+    const auto path = fold_case(key), name = fold_case(value);
+    std::optional<std::u16string> result;
+    bool expand = false;
+    impl_->files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
+        const Store store(bytes);
+        constexpr std::u16string_view sources[]{
+            u"hkcu\\software\\classes\\", u"hkcr\\", u"hklm\\software\\classes\\"
+        };
+        for (unsigned i = user ? 0 : 1; i < std::size(sources); ++i) {
+            const auto cls = store.keys.find(std::u16string(sources[i]) + path);
+            if (cls == store.keys.end()) continue;
+            const auto it = cls->second.values.find(name);
+            if (it == cls->second.values.end()) continue;
+            const auto& [type,data] = it->second;
+            if ((type!=1 && type!=2) || data.empty() || (data.size() & 1) || data.size()>65536)
+                break;
+            std::u16string text(data.size()/2,0);
+            std::memcpy(text.data(),data.data(),data.size());
+            result = text.substr(0,text.find(u'\0'));
+            expand = type == 2;
+            break;
+        }
+        return false;
+    });
+    if (expand && impl_->expand) return impl_->expand(*result);
+    return result;
+}
+
 bool Registry::supports(std::string_view name) { return !operation(name).empty(); }
 
 std::optional<Va> Registry::dispatch(std::string_view name, Call& call) {

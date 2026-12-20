@@ -22,6 +22,10 @@ public:
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
+    // Shell class strings are read only from the prefix. Prefer the
+    // per-user overlay unless a caller requested machine-wide classes.
+    std::optional<std::u16string> class_string(std::u16string_view key,
+        std::u16string_view value, bool user) const;
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 

@@ -30,6 +30,7 @@ EXPECTED = {
     "fonts": b"GUI font metrics and selection OK\n",
     "dialogs": b"GUI resource dialogs OK\n",
     "menus": b"GUI menus, commands and resources OK\n",
+    "associations": b"private shell associations OK\n",
     "shell": b"shell paths, argv and module addresses OK\n",
     "desktop": b"GUI virtual desktop, position and controls OK\n",
     "window": b"GUI callbacks, paint and pixels OK\n",

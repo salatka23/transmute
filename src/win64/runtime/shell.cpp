@@ -120,6 +120,7 @@ String known_folder(unsigned n) {
 
 bool Runtime::shell_supports(std::string_view name) {
     constexpr std::string_view api[]{
+        "AssocQueryStringW","AssocQueryStringA",
         "ColorRGBToHLS","ColorHLSToRGB","ColorAdjustLuma",
         "PathRemoveFileSpecW","PathCombineW","PathAppendW","PathIsRelativeW","PathCanonicalizeW",
         "PathFindExtensionW","PathFindFileNameW","PathRemoveExtensionW","PathGetDriveNumberW",
@@ -136,6 +137,67 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         memory_.write(dst,text.c_str(),2*(text.size()+1));
     };
     const auto p=c.arg(0);
+    if (name=="AssocQueryStringW" || name=="AssocQueryStringA") {
+        constexpr unsigned no_association=0x80070483u, short_buffer=0x80004003u;
+        const auto flags=static_cast<unsigned>(p), kind=static_cast<unsigned>(c.arg(1));
+        const auto output=c.arg(4), length=c.arg(5);
+        if (!c.arg(2) || !length || !kind || kind>23) return invalid_arg;
+        const bool wide=name.back()=='W', user=!(flags&0x8010);
+        const auto input=[&](Va address) { return wide ? c.wide(address) : utf16(c.narrow(address)); };
+        try {
+            auto key=input(c.arg(2));
+            if (key.empty()) return invalid_arg;
+            if (flags&0x4000) key.resize(std::min(key.size(),key.find(u':')));
+            if (flags&0x2000) key.erase(0,extension(key));
+            if (flags&2) key=u"Applications\\"+key.substr(file_name(key));
+            auto get=[&](View path, View value=u"") {
+                return registry_.class_string(path,value,user).value_or(String{});
+            };
+            auto progid=key;
+            if (key.starts_with(u'.') && !(flags&0x800)) {
+                progid=get(key);
+                if (progid.empty() && (flags&4)) progid=u"*";
+                if (progid.empty() && (flags&8)) progid=u"Folder";
+            }
+            String text;
+            if (kind==14) text=get(key,u"Content Type");
+            else if (progid.empty()) return no_association;
+            else if (kind==20) text=progid;
+            else if (kind==3) text=get(progid);
+            else if (kind==15) text=get(progid+u"\\DefaultIcon");
+            else if (kind==1 || kind==2) {
+                auto verb=c.arg(3) ? input(c.arg(3)) : get(progid+u"\\shell");
+                if (verb.empty()) verb=u"open";
+                text=get(progid+u"\\shell\\"+verb+u"\\command");
+                if (!text.empty() && (kind==2 || (flags&0x40))) {
+                    auto argv=split_command_line(text);
+                    if (argv.empty() || argv[0].empty()) return no_association;
+                    if (flags&0x40) {
+                        try { if (files_.info(argv[0]).attributes&0x10) return no_association; }
+                        catch (const FileError&) { return no_association; }
+                    }
+                    if (kind==2) text=std::move(argv.front());
+                }
+            } else return 0x80004001u; // unsupported association property
+            if (text.empty()) return no_association;
+            auto emit=[&](const auto& data) -> Va {
+                const auto capacity=output ? memory_.read<unsigned>(length) : 0;
+                const auto required=static_cast<unsigned>(data.size()+1);
+                memory_.write<unsigned>(length,required);
+                if (!output) return 1; // S_FALSE, size query
+                if (capacity<required) {
+                    if (capacity && !(flags&0x20)) {
+                        const auto part=data.substr(0,capacity-1);
+                        memory_.write(output,part.c_str(),capacity*sizeof(*part.c_str()));
+                    }
+                    return short_buffer;
+                }
+                memory_.write(output,data.c_str(),required*sizeof(*data.c_str()));
+                return 0;
+            };
+            return wide ? emit(text) : emit(utf8(text));
+        } catch (const FileError& e) { return 0x80070000u|e.code; }
+    }
     if (name=="ColorRGBToHLS") {
         auto color=from_rgb(p);
         memory_.write<std::uint16_t>(c.arg(1),color.h);
