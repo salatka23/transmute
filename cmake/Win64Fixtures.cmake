@@ -257,6 +257,15 @@ win64_fixture(crt_env LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_crt_env crt_env)
 win64_fixture(desktop_services LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_desktop_services desktop_services)
+set(ucrt_format_tests "${PROJECT_SOURCE_DIR}/tests/win64/ucrt_format")
+win64_import_library(ucrt_format_kernel32 "${ucrt_format_tests}")
+win64_import_library(ucrt_format_ucrtbase "${ucrt_format_tests}")
+win64_fixture(ucrt_format SOURCE "${ucrt_format_tests}/ucrt_format.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/ucrt_format_kernel32.lib" "${guest_dir}/ucrt_format_ucrtbase.lib")
+add_test(NAME win64_ucrt_format COMMAND "${Python3_EXECUTABLE}" -B "${ucrt_format_tests}/verify.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/ucrt_format.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_ucrt_format PROPERTIES TIMEOUT 60)
+
 win64_fixture(thread_times LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_thread_times thread_times)
 win64_fixture(thread_handles LIBS "${kernel_lib}" HEADERS "${api_header}")

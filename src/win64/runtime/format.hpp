@@ -18,6 +18,15 @@ std::string format_guest(Call& call, Va format, unsigned first, bool indirect = 
 bool supports_buffer_format(std::string_view name);
 std::optional<Va> format_buffer(Call&, std::string_view name);
 
+// UCRT stream calls count wide code units even when the stream encodes
+// them as multibyte text. Stream::write still owns buffering and CR/LF.
+struct StreamOutput {
+    std::string bytes;
+    Va count;
+};
+bool supports_common_stream_format(std::string_view name);
+StreamOutput format_common_stream(Call&, std::string_view name, bool text_mode);
+
 // USER32 wsprintf and wvsprintf use the same integer conversion rules but
 // count destination code units. Indirect arguments are a guest Win64 va_list.
 Va format_user(Call& call, bool wide, bool indirect);

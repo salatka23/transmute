@@ -8,12 +8,38 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
 
 namespace transmute::win64 {
 namespace {
 
 constexpr int max_width = 4096;
 constexpr std::size_t max_output = 1u << 20;
+
+// The common UCRT entry points receive one 64-bit option word, then
+// their normal arguments, a guest locale and a pointer to the va_list.
+constexpr Va legacy_termination = 1, standard_snprintf = 2, legacy_wide = 4;
+constexpr Va three_digit_exponent = 16, standard_rounding = 32;
+
+Va common_options(Call& c, unsigned locale, bool counted) {
+    const auto flags = c.arg(0);
+    constexpr Va termination = legacy_termination | standard_snprintf;
+    constexpr Va supported = legacy_wide | three_digit_exponent | standard_rounding;
+    // Explicit locale objects and pre-UCRT compatibility formatting
+    // (bit 3, including historical non-finite spellings) are unsupported.
+    if (c.arg(locale) || (flags & ~(supported | (counted ? termination : 0))) ||
+        (flags & termination) == termination)
+        throw FileError(87, "unsupported UCRT printf options or locale");
+    return flags;
+}
+
+struct RenderOptions {
+    bool user{}, indirect{}, positional{};
+    std::optional<Va> common{};
+};
+
 int bounded(std::int64_t n) {
     if (n > max_width || n < -max_width) throw std::length_error("excessive guest printf width");
     return static_cast<int>(n);
@@ -72,11 +98,66 @@ std::u16string read_wide(Call& c, Va value, bool wide, int precision) {
     return result;
 }
 
-std::string decimal(double number, char type, int precision, bool alternate) {
+// Before the standard-rounding option, UCRT rounded exact halves away
+// from zero. Detect the ties which a nearest-even conversion rounded down
+// in magnitude, without perturbing the input by an ulp (which can change
+// many digits at high precision).
+bool legacy_increment(double number, char type, int precision) {
+    if (!number) return false;
+    const auto bits = std::bit_cast<Va>(number);
+    const int exponent = static_cast<int>((bits >> 52) & 2047);
+    const int power = (exponent ? exponent : 1) - 1023;
+    auto digits = (bits & ((Va{1} << 52)-1)) | (Va(exponent != 0) << 52);
+    const auto zeros = std::countr_zero(digits);
+    digits >>= zeros;
+    // abs(number) == digits * 2^shift, with digits odd. A tie must
+    // leave exactly one fractional bit after scaling. The low two bits
+    // distinguish an even lower neighbor from an odd one.
+    const int shift = power - 52 + zeros;
+    if ((digits & 3) != 1) return false;
+    if (type == 'a' || type == 'A') return shift + 4*precision - power == -1;
+    int places = precision;
+    if (type != 'f' && type != 'F') {
+        char probe[40];
+        if (std::snprintf(probe, sizeof(probe), "%.17e", number) < 0)
+            throw FileError(87, "invalid guest exponent");
+        const auto e = std::strchr(probe, 'e');
+        if (!e) throw FileError(87, "missing guest exponent");
+        if (type == 'g' || type == 'G') places = std::max(precision, 1)-1;
+        places -= std::atoi(e+1);
+    }
+    if (shift + places != -1) return false;
+    // Powers of five preserve the low two bits. For rounding to tens,
+    // hundreds, etc., division by that power must also be exact.
+    for (; places < 0; ++places) {
+        if (digits % 5) return false;
+        digits /= 5;
+    }
+    return true;
+}
+
+std::string decimal(double number, char type, int precision, bool alternate, std::optional<Va> common) {
+    if (common && !std::isfinite(number)) {
+        const auto bits = std::bit_cast<Va>(number);
+        std::string text = std::isinf(number) ? "inf" :
+            bits == 0xfff8000000000000ull ? "nan(ind)" :
+            (bits & (Va{1} << 51)) ? "nan" : "nan(snan)";
+        if (type >= 'A' && type <= 'Z')
+            for (auto& ch : text) if (ch >= 'a' && ch <= 'z') ch -= 'a'-'A';
+        if (bits >> 63) text.insert(0, 1, '-');
+        return text;
+    }
+    const bool hex = type == 'a' || type == 'A';
+    const bool general = type == 'g' || type == 'G';
+    if (common && hex && precision < 0) precision = 13;
+    const int p = precision < 0 ? 6 : precision;
+    const bool increment = common && !(*common & standard_rounding) && legacy_increment(number, type, p);
+    // Retain trailing zeroes until the final significant digit is updated.
+    const bool restore_point = increment && general && !alternate;
+    alternate |= restore_point;
     // Every format supplied to the host is a literal. The guest controls
     // neither native va_list argument types nor destination addresses.
     char buffer[max_width + 352];
-    const int p = precision < 0 ? 6 : precision;
     int n = 0;
     switch (type) {
     case 'f': n = std::snprintf(buffer, sizeof(buffer), alternate ? "%#.*f" : "%.*f", p, number); break;
@@ -90,7 +171,22 @@ std::string decimal(double number, char type, int precision, bool alternate) {
     default: throw std::runtime_error("unsupported guest printf format");
     }
     if (n < 0 || static_cast<unsigned>(n) >= sizeof(buffer)) throw std::runtime_error("guest decimal overflow");
-    return std::string(buffer, n);
+    std::string field(buffer, n);
+    if (increment) {
+        const auto end = field.find_first_of(hex ? "pP" : "eE");
+        auto last = (end == field.npos ? field.size() : end)-1;
+        if (field.at(last) == '.') {
+            if (restore_point) field.erase(last, 1);
+            --last;
+        }
+        // A downward tie always ends in an even digit, so no carry.
+        ++field.at(last);
+    }
+    if (common && (*common & three_digit_exponent) && !hex) {
+        const auto e = field.find_first_of("eE");
+        if (e != field.npos && field.size()-e == 4) field.insert(e+2, 1, '0');
+    }
+    return field;
 }
 
 // On Win64 each variadic parameter occupies one eight-byte slot. Direct
@@ -150,11 +246,13 @@ public:
 
 template<class Char>
 std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, unsigned arg,
-                               bool user, bool indirect, bool positional = false) {
+                               RenderOptions options) {
     constexpr bool wide = sizeof(Char) == 2;
     constexpr std::size_t user_limit = 1024 / sizeof(Char) - 1;
+    const bool user = options.user;
+    const bool windows_wide = wide && (!options.common || (*options.common & legacy_wide));
     const auto limit = user ? user_limit : max_output;
-    Arguments arguments(c, arg, indirect, positional);
+    Arguments arguments(c, arg, options.indirect, options.positional);
     std::basic_string<Char> result;
     for (std::size_t i = 0; i < text.size(); ++i) {
         if (result.size() >= limit) throw std::length_error("excessive guest printf output");
@@ -217,7 +315,9 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
             continue;
         }
         const bool string = type == 's' || type == 'S';
-        const bool source_wide = long_type || (bits >= 32 && (wide == (type == 's' || type == 'c')));
+        // ISO wide formatting takes narrow %s/%c by default. Windows'
+        // legacy profile reverses the defaults for %s/%S and %c/%C.
+        const bool source_wide = long_type || (bits >= 32 && (windows_wide == (type == 's' || type == 'c')));
         Kind kind;
         if (static_cast<unsigned>(text[i]) > 127) throw FileError(87, "invalid printf conversion");
         if (string) kind = source_wide ? Kind::wide : Kind::narrow;
@@ -269,7 +369,7 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
             if (alternate && radix == 8 && (field.empty() || field.front() != '0')) prefix = "0";
         } else {
             const auto number = std::bit_cast<double>(value);
-            field = decimal(number, type, precision, alternate);
+            field = decimal(number, type, precision, alternate, options.common);
             signed_type = true;
             if (field.starts_with('-')) { prefix = "-"; field.erase(0, 1); }
             if (!std::isfinite(number)) zero = false;
@@ -295,13 +395,13 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
 
 template<class Char>
 Va put_user(Call& c, const std::basic_string<Char>& format, bool indirect) {
-    const auto result = render(c, format, 2, true, indirect);
+    const auto result = render(c, format, 2, {.user=true, .indirect=indirect});
     // Check and store the complete destination in one Memory operation.
     c.memory.write(c.arg(0), result.c_str(), (result.size()+1) * sizeof(Char));
     return result.size();
 }
 
-enum class Policy { full, count, c99, legacy, secure, limit, positional };
+enum class Policy { full, count, c99, legacy, secure, limit, positional, bounded };
 struct Entry {
     std::string_view name;
     Policy policy;
@@ -320,6 +420,14 @@ constexpr Entry buffers[]{
     {"_snwprintf_s", Policy::limit, false, true}, {"_vsnwprintf_s", Policy::limit, true, true},
     {"_sprintf_p", Policy::positional}, {"_vsprintf_p", Policy::positional, true},
     {"_swprintf_p", Policy::positional, false, true}, {"_vswprintf_p", Policy::positional, true, true},
+    {"__stdio_common_vsprintf", Policy::bounded, true},
+    {"__stdio_common_vswprintf", Policy::bounded, true, true},
+    {"__stdio_common_vsprintf_s", Policy::secure, true},
+    {"__stdio_common_vswprintf_s", Policy::secure, true, true},
+    {"__stdio_common_vsnprintf_s", Policy::limit, true},
+    {"__stdio_common_vsnwprintf_s", Policy::limit, true, true},
+    {"__stdio_common_vsprintf_p", Policy::positional, true},
+    {"__stdio_common_vswprintf_p", Policy::positional, true, true},
 };
 const Entry* buffer_entry(std::string_view name) {
     if (name.size() < 7 || name.find("printf") == name.npos) return nullptr;
@@ -329,27 +437,43 @@ const Entry* buffer_entry(std::string_view name) {
 
 template<class Char>
 Va put_buffer(Call& c, const Entry& entry) {
-    const auto policy = entry.policy;
+    auto policy = entry.policy;
+    const bool common = entry.name.starts_with("__stdio_common_");
+    const unsigned first = common ? 1 : 0;
     const bool count = policy == Policy::count;
+    const unsigned index = first + (count ? 0 : policy == Policy::full ? 1 : policy == Policy::limit ? 3 : 2);
+    const auto dst = count ? 0 : c.arg(first);
+    const auto capacity = count ? 0 : policy == Policy::full ? UINT64_MAX : c.arg(first+1);
+    const auto maximum = policy == Policy::limit ? c.arg(first+2) : UINT64_MAX;
+    RenderOptions options{.indirect=entry.indirect, .positional=policy == Policy::positional};
+    if (common) {
+        const auto flags = common_options(c, index+1, policy == Policy::bounded);
+        options.common = flags;
+        if (flags & legacy_termination) policy = Policy::legacy;
+        if (flags & standard_snprintf) policy = Policy::c99;
+    }
     const bool secure = policy == Policy::secure || policy == Policy::limit || policy == Policy::positional;
-    const unsigned index = count ? 0 : policy == Policy::full ? 1 : policy == Policy::limit ? 3 : 2;
-    const auto dst = count ? 0 : c.arg(0);
-    const auto capacity = count ? 0 : policy == Policy::full ? UINT64_MAX : c.arg(1);
-    const auto maximum = policy == Policy::limit ? c.arg(2) : UINT64_MAX;
+    const bool query = common && policy == Policy::positional && !dst && !capacity;
     if (!dst && !capacity && !maximum) return 0;
-    if ((!dst && capacity) || (secure && !capacity)) throw FileError(87, "invalid CRT output buffer");
+    if ((!dst && capacity) || (secure && !capacity && !query)) throw FileError(87, "invalid CRT output buffer");
     const auto address = c.arg(index);
     if (!address) {
-        if (secure) c.memory.write<Char>(dst, 0);
+        if (secure && dst) c.memory.write<Char>(dst, 0);
         throw FileError(87, "null CRT format");
     }
-    if (!maximum) { c.memory.write<Char>(dst, 0); return 0; }
-    std::basic_string<Char> format;
-    if constexpr (sizeof(Char) == 1) format = c.narrow(address);
-    else format = c.wide(address);
-    auto text = render(c, format, index+1, false, entry.indirect, policy == Policy::positional);
+    if (!maximum) { c.memory.write<Char>(dst, 0); return common ? ~Va{} : 0; }
+    std::basic_string<Char> text;
+    try {
+        const unsigned args = index + (common ? 2 : 1);
+        if constexpr (sizeof(Char) == 1) text = render(c, c.narrow(address), args, options);
+        else text = render(c, c.wide(address), args, options);
+    } catch (const std::exception&) {
+        if (common && secure && dst) c.memory.write<Char>(dst, 0);
+        throw;
+    }
     const Va length = text.size();
     if (!capacity && (!dst || policy == Policy::c99)) return length;
+    if (!capacity && policy == Policy::bounded) return ~Va{};
     if (policy == Policy::legacy && length >= capacity) {
         // A legacy exact fit does not include a terminator. Only losing
         // actual content is reported as truncation.
@@ -366,7 +490,7 @@ Va put_buffer(Call& c, const Entry& entry) {
     // Include the terminator in the same checked write. A fault on the
     // following guest page cannot silently leave a partially updated result.
     c.memory.write(dst, text.c_str(), (copied+1) * sizeof(Char));
-    return secure && copied != length ? ~Va{} : length;
+    return (secure || policy == Policy::bounded) && copied != length ? ~Va{} : length;
 }
 
 template<class F> auto checked_format(F format) {
@@ -389,7 +513,31 @@ std::optional<Va> format_buffer(Call& c, std::string_view name) {
 }
 
 std::string format_guest(Call& c, Va address, unsigned first, bool indirect) {
-    return checked_format([&] { return render(c, c.narrow(address), first, false, indirect); });
+    return checked_format([&] { return render(c, c.narrow(address), first, {.indirect=indirect}); });
+}
+
+bool supports_common_stream_format(std::string_view name) {
+    return name == "__stdio_common_vfprintf" || name == "__stdio_common_vfprintf_s" ||
+           name == "__stdio_common_vfprintf_p" || name == "__stdio_common_vfwprintf" ||
+           name == "__stdio_common_vfwprintf_s" || name == "__stdio_common_vfwprintf_p";
+}
+
+StreamOutput format_common_stream(Call& c, std::string_view name, bool text_mode) {
+    return checked_format([&]() -> StreamOutput {
+        const RenderOptions options{.indirect=true, .positional=name.ends_with("_p"),
+                                    .common=common_options(c, 3, false)};
+        const auto address = c.arg(2);
+        if (!address) throw FileError(87, "null CRT stream format");
+        if (name.starts_with("__stdio_common_vfwprintf")) {
+            const auto words = render(c, c.wide(address), 4, options);
+            if (text_mode) return {utf8(words), words.size()};
+            // Binary streams store the original Windows UTF-16 code units.
+            return {std::string(reinterpret_cast<const char*>(words.data()), words.size()*2), words.size()};
+        }
+        auto bytes = render(c, c.narrow(address), 4, options);
+        const auto count = bytes.size();
+        return {std::move(bytes), count};
+    });
 }
 
 Va format_user(Call& c, bool wide, bool indirect) {
@@ -409,8 +557,8 @@ std::u16string format_insert(Call& c, std::u16string_view spec, Va value, bool w
         throw FileError(87, "unsupported message insertion");
     Call argument(c.memory, std::span(&value, 1));
     const auto text = u"%" + std::u16string(spec);
-    if (wide) return render(argument, text, 0, false, false);
-    return utf16(render(argument, utf8(text), 0, false, false));
+    if (wide) return render(argument, text, 0, {});
+    return utf16(render(argument, utf8(text), 0, {}));
 }
 
 } // namespace transmute::win64

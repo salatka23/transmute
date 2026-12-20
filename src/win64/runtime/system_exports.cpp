@@ -65,6 +65,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
+    if (name.starts_with("__stdio_common_")) return library=="ucrtbase.dll" && Streams::supports(name);
     if (crt && (name=="srand" || name=="rand")) return true;
     if (library=="msvcrt.dll") {
         constexpr Name rtti[]{"??1type_info@@UEAA@XZ","?name@type_info@@QEBAPEBDXZ",

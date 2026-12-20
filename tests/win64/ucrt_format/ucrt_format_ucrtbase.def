@@ -1,0 +1,25 @@
+LIBRARY ucrtbase.dll
+EXPORTS
+    __stdio_common_vsprintf
+    __stdio_common_vsprintf_s
+    __stdio_common_vsnprintf_s
+    __stdio_common_vsprintf_p
+    __stdio_common_vswprintf
+    __stdio_common_vswprintf_s
+    __stdio_common_vsnwprintf_s
+    __stdio_common_vswprintf_p
+    __stdio_common_vfprintf
+    __stdio_common_vfprintf_s
+    __stdio_common_vfprintf_p
+    __stdio_common_vfwprintf
+    __stdio_common_vfwprintf_s
+    __stdio_common_vfwprintf_p
+    __acrt_iob_func
+    _errno
+    fopen
+    fclose
+    ferror
+    clearerr
+    setvbuf
+    fflush
+    ftell

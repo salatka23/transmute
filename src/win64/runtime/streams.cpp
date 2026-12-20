@@ -129,7 +129,7 @@ bool stdout_print(std::string_view name) {
     return name == "printf" || name == "vprintf" || name == "puts";
 }
 bool stream_print(std::string_view name) {
-    return name == "fprintf" || name == "vfprintf" || stdout_print(name);
+    return name == "fprintf" || name == "vfprintf" || stdout_print(name) || supports_common_stream_format(name);
 }
 
 std::optional<Va> strings(std::string_view name, Call& c) {
@@ -878,6 +878,11 @@ struct Streams::Impl {
             if (!stream.file) throw FileError(87,"unsupported non-disk scan");
             return stream.scan(c);
         }
+        if (supports_common_stream_format(name)) {
+            const auto result = format_common_stream(c,name,stream.text);
+            stream.write(result.bytes);
+            return result.count;
+        }
         if (stream_print(name)) {
             const auto index = stdout_print(name) ? 0u : 1u;
             const auto text = name == "puts" ? c.narrow(c.arg(0),1u<<24)+"\n" :
@@ -983,12 +988,17 @@ struct Streams::Impl {
             return std::nullopt; // Standard descriptors use the CRT's _iob array.
         }
         int fd{};
+        // __stdio_common_v[f/fw]printf takes (options, FILE*, format,
+        // locale, va_list). Its leading '_' does not designate a raw fd.
+        const bool common = supports_common_stream_format(name);
         if (stdout_print(name)) fd = 1;
-        else if (name.front() == '_' && name != "_fseeki64" && name != "_ftelli64") fd = static_cast<int>(c.arg(0));
+        else if (!common && name.front() == '_' && name != "_fseeki64" && name != "_ftelli64")
+            fd = static_cast<int>(c.arg(0));
         else {
             const unsigned index = name == "fread" || name == "fwrite" ? 3 : name == "fgets" ? 2 :
-                name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc" ? 1 : 0;
+                common || name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc" ? 1 : 0;
             const auto pointer = c.arg(index);
+            if (common && !pointer) throw FileError(87,"null CRT output stream");
             if (name == "fflush" && !pointer) { flush_all(lock); return 0; }
             const auto found = handles.find(pointer);
             if (found != handles.end()) fd = found->second;
@@ -1077,7 +1087,8 @@ bool Streams::supports(std::string_view name) {
         "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
         "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "fscanf", "rename", "remove"};
-    return std::find(std::begin(names), std::end(names), name) != std::end(names) || supports_buffer_format(name);
+    return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
+           supports_buffer_format(name) || supports_common_stream_format(name);
 }
 
 std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
