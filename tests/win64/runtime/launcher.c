@@ -37,6 +37,14 @@ u32 entry(void) {
     if (!SetHandleInformation(si.out, 1, 0) ||
         CreateProcessW(0, command, 0, 0, 1, 0, 0, 0, &si, &pi) || GetLastError() != 6 ||
         !SetHandleInformation(si.out, 1, 1)) return 33;
+    handle guest_error = GetStdHandle((u32)-12);
+    handle child_error = si.err;
+    si.err = guest_error;
+    if (!SetHandleInformation(guest_error, 1, 0) ||
+        CreateProcessW(0, command, 0, 0, 1, 0, 0, 0, &si, &pi) || GetLastError() != 6 ||
+        !SetHandleInformation(guest_error, 3, 3) || CloseHandle(guest_error) || GetLastError() != 6 ||
+        !SetHandleInformation(guest_error, 2, 0)) return 35;
+    si.err = child_error;
     // Peeking must leave the entire stream in the kernel for the new reader.
     u32 code = 0, done = 0, word = 0, available = 0;
     if (!WriteFile(input, "ping", 4, &done, 0) || done != 4 ||
@@ -51,5 +59,7 @@ u32 entry(void) {
     if (!GetExitCodeProcess(pi.process, &code) || code != 0xbadc0ffeu) return 28;
     if (!check_pipe(output, "child-out\n") || !check_pipe(error, "child-err\n")) return 29;
     if (!CloseHandle(pi.thread) || !CloseHandle(pi.process)) return 30;
+    if (!CloseHandle(guest_error) || WriteFile(guest_error, "bad", 3, &done, 0) || GetLastError() != 6)
+        return 36;
     return PRINT("pipes: ping / child-out / child-err, exit=badc0ffe\n") ? 0 : 31;
 }

@@ -73,6 +73,23 @@ void parsing() {
           "no shell expansion");
 }
 
+void standard(Process& p) {
+    auto& m = p.memory;
+    for (Va handle : {0x100u, 0x101u, 0x102u}) {
+        check(p("GetHandleInformation", {handle, count}) && m.read<unsigned>(count) == 1, "standard inherit flag");
+        check(p("SetHandleInformation", {handle, 1, 0}) && p("GetHandleInformation", {handle, count}) &&
+              !m.read<unsigned>(count), "clear standard inherit flag");
+        check(!p("SetHandleInformation", {handle, 4, 4}) && p.last == 87, "invalid standard mask");
+        check(p("SetHandleInformation", {handle, 2, 2}) && !p("CloseHandle", {handle}) && p.last == 6,
+              "protected standard token");
+        check(p("SetHandleInformation", {handle, 2, 0}) && p("CloseHandle", {handle}) &&
+              !p("GetHandleInformation", {handle, count}) && p.last == 6, "close guest standard token");
+        check(!p("GetFileType", {handle}) && p.last == 6, "closed standard token");
+        check(!p(handle == 0x100 ? "ReadFile" : "WriteFile", {handle,data,1,count,0}) && p.last == 6,
+              "closed standard stream I/O");
+    }
+}
+
 void pipes(Process& p) {
     auto& m = p.memory;
     check(!p("CreatePipe", {outputs, 0x13fff, attributes, 0}) && p.last == 998, "invalid handle buffer");
@@ -161,6 +178,7 @@ int main(int argc, char** argv) try {
     parsing();
     pipes(p);
     failures(p, prefix);
+    standard(p);
     std::printf("process_pipe_tests_us=%.1f\n", std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - start).count());
     return 0;

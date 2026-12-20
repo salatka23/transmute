@@ -154,6 +154,8 @@ struct ProcessApi::Impl {
     std::map<Va, Object> handles;
     Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stdin();
+    // Guest handle state must never close or modify the runner's file descriptors.
+    std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
 
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env)
         : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit), environment(env) {}
@@ -229,12 +231,15 @@ struct ProcessApi::Impl {
         const bool redirected = m.read<Dword>(startup + 60) & 0x100;
         for (unsigned index = 0; index < streams.size(); ++index) {
             if (!redirected) {
-                if (index != 0 || input) streams[index].standard = static_cast<int>(index);
+                if ((standard[index].value_or(0) & inherit) && (index != 0 || input))
+                    streams[index].standard = static_cast<int>(index);
                 continue;
             }
             const auto token = m.read<Va>(startup + 80 + 8 * index);
             if (!token || token == UINT64_MAX) continue; // a null standard handle becomes /dev/null
             if (token >= 0x100 && token <= 0x102) {
+                if (!arg(4) || !(standard[token - 0x100].value_or(0) & inherit))
+                    throw FileError(6, "standard stream is not inheritable");
                 if ((token == 0x100) != (index == 0)) throw FileError(6, "invalid standard stream direction");
                 if (index != 0 || input) streams[index].standard = static_cast<int>(token - 0x100);
                 continue;
@@ -278,11 +283,40 @@ struct ProcessApi::Impl {
             call.memory.write(handle, startup);
             return 0;
         }
-        if (name == "GetFileType" && handle >= 0x100 && handle <= 0x102)
-            return Pipe::standard_type(static_cast<unsigned>(handle - 0x100));
-        if ((name == "ReadFile" || name == "PeekNamedPipe") && handle == 0x100 && input) {
-            lock.unlock();
-            return transfer(name, call, input);
+        auto information = [&](Dword& flags) -> std::optional<Va> {
+            if (name == "GetHandleInformation") {
+                call.memory.write(call.arg(1), flags);
+                return 1;
+            }
+            if (name == "SetHandleInformation") {
+                const auto mask = Dword(call.arg(1));
+                if (mask & ~(inherit | protect_from_close)) throw FileError(87, "invalid handle flags");
+                flags = (flags & ~mask) | (Dword(call.arg(2)) & mask);
+                return 1;
+            }
+            if (name == "CloseHandle" && (flags & protect_from_close)) throw FileError(6, "protected handle");
+            return std::nullopt;
+        };
+        if (handle >= 0x100 && handle <= 0x102) {
+            auto& flags = standard[handle - 0x100];
+            if (!flags) throw FileError(6, "closed standard handle");
+            if (auto result = information(*flags)) return result;
+            if (name == "CloseHandle") { flags.reset(); return 1; }
+            if (name == "GetFileType") return Pipe::standard_type(static_cast<unsigned>(handle - 0x100));
+            if (name == "WriteFile" && handle != 0x100) return std::nullopt; // Runtime owns stdout/stderr
+            if (name == "ReadFile" || name == "PeekNamedPipe") {
+                if (handle != 0x100) throw FileError(5, "reading a standard output");
+                if (!input) {
+                    // The launcher has no interactive console. Represent stdin as an empty stream.
+                    if (name == "PeekNamedPipe") throw FileError(6, "no input pipe");
+                    if (!call.arg(3)) throw FileError(87, "missing stream byte count");
+                    call.memory.write(call.arg(3), 0u);
+                    return 1;
+                }
+                lock.unlock();
+                return transfer(name, call, input);
+            }
+            throw FileError(name == "WriteFile" ? 5 : 6, "invalid standard handle operation");
         }
         if (name == "GetExitCodeProcess" && handle == UINT64_MAX) {
             call.memory.write(call.arg(1), still_active);
@@ -290,18 +324,8 @@ struct ProcessApi::Impl {
         }
         if (handle < first_handle || handle >= handle_limit) return std::nullopt;
         auto& object = get(handle);
-        if (name == "GetHandleInformation") {
-            call.memory.write(call.arg(1), object.flags);
-            return 1;
-        }
-        if (name == "SetHandleInformation") {
-            const auto mask = Dword(call.arg(1));
-            if (mask & ~(inherit | protect_from_close)) throw FileError(87, "invalid handle flags");
-            object.flags = (object.flags & ~mask) | (Dword(call.arg(2)) & mask);
-            return 1;
-        }
+        if (auto result = information(object.flags)) return result;
         if (name == "CloseHandle") {
-            if (object.flags & protect_from_close) throw FileError(6, "protected handle");
             handles.erase(handle);
             return 1;
         }

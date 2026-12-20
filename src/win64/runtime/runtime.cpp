@@ -187,6 +187,7 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
         return ~Va{0};
     }
     if (name == "WriteFile" && (c.arg(0) == 0x101 || c.arg(0) == 0x102)) {
+        if (auto result = process_.dispatch(name,c)) return result;
         auto* file = c.arg(0) == 0x101 ? stdout : stderr;
         const auto size = static_cast<unsigned>(c.arg(2));
         if (c.arg(3)) memory_.write<unsigned>(c.arg(3),0);

@@ -118,3 +118,12 @@ foreach(name messages native os_version)
             "${guest_dir}/fx_${name}.exe" "${corpus_local}/${name}.txt" "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties("win64_corpus_${name}" PROPERTIES TIMEOUT 20)
 endforeach()
+
+set(WIN64_NODE "${PROJECT_SOURCE_DIR}/artifacts/win64/node/node.exe" CACHE FILEPATH
+    "Optional Windows x64 Node v24.24.0 executable from scripts/win64/fetch-node.sh")
+foreach(engine interp jit)
+    add_test(NAME "win64_node_version_${engine}"
+        COMMAND "${Python3_EXECUTABLE}" "${corpus_local}/node.py" "$<TARGET_FILE:transmute-win64>"
+            version --engine "${engine}" --exe "${WIN64_NODE}")
+    set_tests_properties("win64_node_version_${engine}" PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200)
+endforeach()
