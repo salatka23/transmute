@@ -4,6 +4,7 @@
 #include "win64/gui/edit.hpp"
 #include "win64/gui/message_acp.hpp"
 #include "win64/gui/desktop.hpp"
+#include "win64/gui/display.hpp"
 #include "win64/gui/status.hpp"
 #include "win64/gui/font.hpp"
 #include "win64/gui/menus.hpp"
@@ -196,6 +197,7 @@ struct Window {
 
     window_classes::Ref registration;
     Va hwnd{}, proc{}, instance{}, menu{}, parent{}, user{}, system_menu{};
+    Va dpi_context{};
     Word atom{}, style{}, extended{};
     std::u16string title, name;
     acp::Stream characters;
@@ -260,6 +262,7 @@ struct DcState {
 
 struct Dc : DcState {
     Hwnd window;
+    std::optional<Region> desktop_constraint;
     Va initial_bitmap{};
     bool painting{}, suppressed{}, bypass{};
     std::vector<DcState> saved;
@@ -298,6 +301,9 @@ struct Gui::Impl {
     std::map<Va, std::vector<WindowPos>> deferred;
     std::map<std::u16string, Word> registered;
     std::atomic<Word> common_controls{};
+    desktop::Display display_state;
+    desktop::Awareness awareness;
+    Va display_revision{};
     Hwnd desktop_dc;
     std::map<Va, Dc> dcs;
     std::map<Va, Region> shapes;
@@ -357,6 +363,8 @@ struct Gui::Impl {
     std::u16string mirror_title;
     std::vector<std::byte> mirror_frame;
     Point pointer{}, last_position{};
+    std::optional<Rect> pointer_limit;
+    bool cursor_shown{true};
     Word mouse_buttons{};
 
     explicit Impl(ResourceApi* api)
@@ -432,6 +440,9 @@ struct Gui::Impl {
             if (!index) return 0;
             auto at = index < 0 ? int(dc.saved.size()) + index : index - 1;
             if (at < 0 || std::size_t(at) >= dc.saved.size()) return 0;
+            // A saved application clip survives a display mode change. The
+            // visible desktop extent belongs to the device, not the save level.
+            if (desktop_dc && dc.window == desktop_dc) dc.saved[at].system = dc.system;
             static_cast<DcState&>(dc) = std::move(dc.saved[at]);
             dc.saved.resize(at);
             dc.select(dc.application);
@@ -581,6 +592,7 @@ struct Gui::Impl {
 
     Va enumerate(Call& c, bool thread) {
         auto parent = c.arg(0);
+        if (!thread && parent == desktop::window) parent = 0;
         if (!c.arg(1)) return fail(c, 87);
         if (!thread && parent && !window(parent)) return fail(c, 1400);
         std::vector<Va> ids;
@@ -608,13 +620,21 @@ struct Gui::Impl {
         auto parent = child ? c.arg(0) : 0;
         auto flags = child ? Word(c.arg(2)) : 3;
         int x = int(point), y = int(point >> 32);
-        if (child) {
+        if (child && parent == desktop::window) {
+            if (!screen_bounds().contains(x, y)) return 0;
+            parent = 0;
+        } else if (child) {
             auto w = window(parent);
             if (!w || !w->area.contains(x, y)) return 0;
             auto origin = screen_rect(w);
             x = int(Word(x) + Word(origin.left));
             y = int(Word(y) + Word(origin.top));
         }
+        auto result = hit_test(x, y, parent, flags, child);
+        return !result && child ? desktop::window : result;
+    }
+
+    Va hit_test(int x, int y, Va parent = 0, Word flags = 3, bool child = false) {
         for (;;) {
             Va match{};
             for (auto id : order) {
@@ -732,6 +752,7 @@ struct Gui::Impl {
 
     Va find_window(Call& c, bool extended,bool ansi) {
         auto parent = extended ? c.arg(0) : 0, after = extended ? c.arg(1) : 0;
+        if (parent == desktop::window) parent = 0;
         auto klass = c.arg(extended ? 2 : 0), title = c.arg(extended ? 3 : 1);
         auto read=[&](Va address,unsigned limit) {
             return folded(ansi ? acp::decode(c.narrow(address,limit*4)) : c.wide(address,limit));
@@ -751,7 +772,8 @@ struct Gui::Impl {
     }
 
     Va enumerate_monitors(Call& c) {
-        auto area = desktop::screen;
+        if (!c.arg(2)) return fail(c, 87);
+        auto area = screen_bounds();
         if (c.arg(0)) {
             auto dc = dcs.find(c.arg(0));
             if (dc == dcs.end()) return fail(c, 6);
@@ -765,9 +787,11 @@ struct Gui::Impl {
     }
 
     Va map_points(Call& c, Va from, Va to, Va address, Word count, bool packed) {
+        if (from == desktop::window) from = 0;
+        if (to == desktop::window) to = 0;
         auto src = window(from), dst = window(to);
         if ((from && !src) || (to && !dst)) return fail(c, 1400);
-        if (count > 65536) return fail(c, 87);
+        if (count > 65536 || (count && !address)) return fail(c, 87);
         auto a = src ? screen_rect(src) : Rect{};
         auto b = dst ? screen_rect(dst) : Rect{};
         auto dx = Word(a.left) - Word(b.left), dy = Word(a.top) - Word(b.top);
@@ -2416,6 +2440,7 @@ struct Gui::Impl {
     }
 
     Va deliver(Call& c, const Hwnd& win, Word id, Va first, Va second,bool ansi=false) {
+        desktop::Awareness::Scope dpi_scope(awareness, win->dpi_context);
         ++stats.messages;
         if (id == paint && std::exchange(win->frame_dirty, false)) {
             send(c, win, 0x85, 1);
@@ -2518,12 +2543,15 @@ struct Gui::Impl {
         convert(info.klass,bound.entry->name,class_copy);
         convert(info.title,title,title_copy);
         const bool child = info.style & child_style;
+        if (!child && info.parent == desktop::window) info.parent = 0;
         auto parent = window(info.parent);
         if ((info.parent || child) && (!parent || parent->destroying)) return fail(c, 1400);
         if (!valid_size(info.x, info.y, info.width, info.height)) return fail(c, 87);
         if (!child && info.menu && !menus.contains(info.menu)) return fail(c, 1401);
         if (!child && !info.menu && bound.data.menu) info.menu = menus.load(c, info.instance, bound.data.menu);
         auto win = std::make_shared<Window>(c.process_id(),c.thread_id());
+        if (!awareness.process) awareness.process = Va(-1);
+        win->dpi_context = awareness.current();
         win->registration = bound.entry;
         win->hwnd = handle();
         win->proc = bound.data.proc;
@@ -2632,8 +2660,7 @@ struct Gui::Impl {
             return 1;
         }
         if (!(request.flags & 3) || (request.flags & ~0x13u)) return fail(c, 87);
-        // Only the guest pointer is observed. Its initial location is (0,0).
-        if (!shown(win) || !screen_rect(win).contains(0, 0) || (request.flags & 0x10)) {
+        if (!shown(win) || !screen_rect(win).contains(pointer.x, pointer.y) || (request.flags & 0x10)) {
             if (request.flags & 2) post(c, request.hwnd, request.flags & 0x10 ? 0x2a2 : 0x2a3, 0, 0);
             tracking = {};
             return 1;
@@ -2649,7 +2676,7 @@ struct Gui::Impl {
         if (hwnd && !windows.contains(hwnd)) return fail(c, 1400);
         if (acp::sync_only(id)) return fail(c,1159); // ERROR_MESSAGE_SYNC_ONLY
         if (queue.size() >= 10000) return fail(c, 1816);
-        queue.emplace_back(Message{hwnd,id,0,w,l,now_ms()},ansi && acp::character(id));
+        queue.emplace_back(Message{hwnd,id,0,w,l,now_ms(),pointer.x,pointer.y},ansi && acp::character(id));
         if (have_app) offscreen::signal();
         else queue_changed.notify_one();
         return 1;
@@ -2830,19 +2857,86 @@ struct Gui::Impl {
 
     static Word packed(Point pt) { return (Word(pt.x) & 0xffff) | (Word(pt.y) << 16); }
 
+    // These are already on the guest GUI thread. There is no host event
+    // to send or worker to wake. Coalesce only adjacent moves to one HWND.
+    void enqueue(Va hwnd, Word id, Va w, Va l) {
+        std::lock_guard lock(queue_mutex);
+        if (!windows.contains(hwnd)) return;
+        Message event{hwnd, id, 0, w, l, now_ms(), pointer.x, pointer.y};
+        if (id == 0x200 && !queue.empty() && queue.back().hwnd == hwnd && queue.back().id == id)
+            queue.back() = event;
+        else if (queue.size() < 10000) queue.push_back(event);
+    }
+
+    Point local_pointer(Rect bounds) const {
+        return {int(Word(pointer.x) - Word(bounds.left)), int(Word(pointer.y) - Word(bounds.top))};
+    }
+
+    Rect pointer_bounds() { return pointer_limit ? *pointer_limit : screen_bounds(); }
+
+    bool update_pointer(Point desired) {
+        const auto limit = pointer_bounds();
+        desired.x = std::clamp(desired.x, limit.left, limit.right - 1);
+        desired.y = std::clamp(desired.y, limit.top, limit.bottom - 1);
+        if (desired.x == pointer.x && desired.y == pointer.y) return false;
+        {
+            std::lock_guard lock(queue_mutex); // A worker's PostMessage snapshots the pointer.
+            pointer = desired;
+        }
+        if (auto win = window(tracking.hwnd)) {
+            if (!shown(win) || !screen_rect(win).contains(pointer.x, pointer.y)) {
+                if (tracking.flags & 2) enqueue(win->hwnd, 0x2a3, 0, 0); // WM_MOUSELEAVE
+                tracking = {};
+            } else if (tracking.flags & 1) {
+                hover_due = events::Timers::Clock::now() + events::Timers::Millis(tracking.hover);
+            }
+        }
+        return true;
+    }
+
+    void move_pointer(Point desired) {
+        if (!update_pointer(desired)) return;
+        auto win = window(capture ? capture : hit_test(pointer.x, pointer.y));
+        if (!win || win->destroying) return;
+        const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
+        enqueue(win->hwnd, 0x200, mouse_buttons | modifiers, packed(local_pointer(screen_rect(win))));
+    }
+
+    Va cursor_request(std::string_view name, Call& c) {
+        try {
+            if (name == "SetCursorPos" || name == "SetPhysicalCursorPos") {
+                move_pointer({int(c.arg(0)), int(c.arg(1))});
+                return 1;
+            }
+            auto address = c.arg(0);
+            if (name == "ClipCursor") {
+                if (!address) pointer_limit.reset();
+                else {
+                    auto limit = intersection(c.memory.read<Rect>(address), screen_bounds());
+                    if (limit.empty()) return fail(c, 87);
+                    pointer_limit = limit;
+                    move_pointer(pointer);
+                }
+                return 1;
+            }
+            if (!address) return fail(c, 87);
+            if (name == "GetClipCursor") c.memory.write(address, pointer_bounds());
+            else if (name == "GetCursorInfo") {
+                struct CursorInfo { Word size, flags; Va handle; Point position; };
+                static_assert(sizeof(CursorInfo) == 24);
+                if (c.memory.read<Word>(address) != sizeof(CursorInfo)) return fail(c, 87);
+                auto cursor = bitmaps.dispatch("GetCursor", c, {}).value();
+                c.memory.write(address, CursorInfo{sizeof(CursorInfo), Word(cursor && cursor_shown), cursor, pointer});
+            } else c.memory.write(address, pointer);
+            return 1;
+        } catch (const MemoryFault&) { return fail(c, 998); }
+    }
+
     void route(Call& c, const presentation::Input& input) {
         using presentation::Kind;
         if (composition.empty() || input.window != composition.front().hwnd) return;
         auto top = window(input.window);
         if (!top || top->destroying || !shown(top) || !enabled(top)) return;
-        auto enqueue = [&](Va hwnd, Word id, Va w, Va l) {
-            std::lock_guard lock(queue_mutex);
-            if (!windows.contains(hwnd) || queue.size() >= 10000) return;
-            Message event{hwnd, id, 0, w, l, now_ms(), pointer.x, pointer.y};
-            if (id == 0x200 && !queue.empty() && queue.back().hwnd == hwnd && queue.back().id == id)
-                queue.back() = event;
-            else queue.push_back(event);
-        };
         if (input.kind == Kind::Close) return enqueue(top->hwnd, close, 0, 0);
         if (input.kind == Kind::KeyDown || input.kind == Kind::KeyUp || input.kind == Kind::Character) {
             auto win = window(focus);
@@ -2858,12 +2952,13 @@ struct Gui::Impl {
             if (up) bits |= 1u << 31;
             return enqueue(win->hwnd, (system ? 0x104 : 0x100) + unsigned(up), input.code, bits);
         }
-        pointer = {int(Word(top->screen.left)+Word(input.x)), int(Word(top->screen.top)+Word(input.y))};
+        update_pointer({int(Word(top->screen.left)+Word(input.x)), int(Word(top->screen.top)+Word(input.y))});
         auto win = window(capture);
         if (!win || root(win) != top->hwnd) {
             win.reset();
+            const auto pt = local_pointer(top->screen);
             for (auto it = composition.rbegin(); it != composition.rend(); ++it) {
-                if (!it->clip.contains(input.x, input.y)) continue;
+                if (!it->clip.contains(pt.x, pt.y)) continue;
                 auto candidate = window(it->hwnd);
                 if (candidate && enabled(candidate) && shown(candidate)) { win = candidate; break; }
             }
@@ -2889,9 +2984,7 @@ struct Gui::Impl {
                 ++id;
             }
         }
-        const auto bounds = screen_rect(win);
-        const Point local{int(Word(pointer.x)-Word(bounds.left)), int(Word(pointer.y)-Word(bounds.top))};
-        enqueue(win->hwnd, id, mouse_buttons | modifiers, packed(local));
+        enqueue(win->hwnd, id, mouse_buttons | modifiers, packed(local_pointer(screen_rect(win))));
     }
 
     void receive(Call& c, bool wait, unsigned timeout = ~0u) {
@@ -3002,9 +3095,7 @@ struct Gui::Impl {
             if ((tracking.flags & 1) && match({tracking.hwnd, 0x2a1})) {
                 if (hover_due <= now) {
                     if (auto win = window(tracking.hwnd)) {
-                        auto r = screen_rect(win);
-                        auto xy = ((-Word(r.top)) << 16) | ((-Word(r.left)) & 0xffff);
-                        post(c, tracking.hwnd, 0x2a1, 0, xy); // WM_MOUSEHOVER
+                        enqueue(tracking.hwnd, 0x2a1, mouse_buttons, packed(local_pointer(screen_rect(win))));
                     }
                     tracking.flags &= ~1u;
                     if (!(tracking.flags & 2)) tracking = {};
@@ -3042,12 +3133,131 @@ struct Gui::Impl {
         }
     }
 
+    // The single-user prefix stores only the requested width and height.
+    // Files serializes updates with other runners and atomically replaces
+    // the record. Never use a host display identifier, path or preference.
+    Word display_preference(std::optional<Rect> change = {}) {
+        Rect value = files ? desktop::screen : display_state.saved;
+        if (files) {
+            try {
+                using Dimensions = std::array<Word, 2>;
+                files->update_state("display-v1", sizeof(Dimensions), [&](std::vector<std::byte>& bytes) {
+                    if (!bytes.empty()) {
+                        if (bytes.size() != sizeof(Dimensions)) throw FileError(1009, "invalid display record");
+                        Dimensions dims;
+                        std::memcpy(dims.data(), bytes.data(), bytes.size());
+                        value = {0, 0, int(dims[0]), int(dims[1])};
+                        if (!desktop::Display::valid(value)) throw FileError(1009, "invalid display dimensions");
+                    }
+                    if (!change) return false;
+                    const Dimensions dims{Word(change->right), Word(change->bottom)};
+                    bytes.resize(sizeof(dims));
+                    std::memcpy(bytes.data(), dims.data(), sizeof(dims));
+                    return true;
+                });
+            } catch (const FileError& e) { return e.code; }
+        }
+        display_state.saved = change.value_or(value);
+        return 0;
+    }
+
+    Rect screen_bounds() {
+        if (!display_state.initialized) {
+            display_state.initialized = true;
+            if (!display_preference()) display_state.active = display_state.saved;
+        }
+        return display_state.active;
+    }
+
+    Va change_display(Call& c, Rect target, Word flags) {
+        using Display = desktop::Display;
+        if (flags & Display::test) return 0;
+        const bool resized = target != display_state.active && !(flags & Display::no_reset);
+        // Prepare the new bitmap and clips before committing the preference.
+        // No running application can observe a partially switched desktop.
+        struct Clip { Dc* dc; Region system, visible; };
+        std::vector<Clip> clips;
+        std::unique_ptr<offscreen::Surface> bitmap;
+        if (resized && desktop_dc) {
+            try {
+                bitmap = std::make_unique<offscreen::Surface>(target.right, target.bottom, nullptr, 0, 0, true);
+                for (auto& [id, dc] : dcs) {
+                    if (dc.window != desktop_dc) continue;
+                    Region system{target};
+                    if (dc.desktop_constraint) system = regions::combine(system, *dc.desktop_constraint, 1);
+                    auto visible = dc.application ? regions::combine(system, *dc.application, 1) : system;
+                    clips.push_back({&dc, std::move(system), std::move(visible)});
+                }
+            } catch (const regions::Limit&) { return fail(c, 8, Display::failed); }
+            catch (const std::bad_alloc&) { return fail(c, 8, Display::failed); }
+            catch (const std::runtime_error&) { return fail(c, 8, Display::failed); }
+        }
+        if (flags & Display::update) {
+            if (auto error = display_preference(target)) return fail(c, error, Display::not_updated);
+        }
+        if (!resized && !(flags & Display::reset)) return 0;
+        if (bitmap) {
+            desktop_dc->surface = std::move(bitmap);
+            desktop_dc->area = target;
+            for (auto& clip : clips) {
+                clip.dc->system = std::move(clip.system);
+                clip.dc->clip = std::move(clip.visible);
+            }
+        }
+        display_state.active = target;
+        if (resized) {
+            pointer_limit.reset();
+            move_pointer(pointer);
+        }
+        // WM_DISPLAYCHANGE is synchronous for top-level HWNDs and posted
+        // to children. A callback can destroy windows or switch modes again.
+        const auto revision = ++display_revision;
+        const auto recipients = order;
+        const auto dimensions = packed({target.right, target.bottom});
+        for (auto id : recipients) {
+            if (revision != display_revision) break;
+            auto win = window(id);
+            if (!win || win->destroying) continue;
+            if (win->style & child_style) enqueue(id, 0x7e, desktop::depth, dimensions);
+            else send(c, win, 0x7e, desktop::depth, dimensions);
+        }
+        return 0;
+    }
+
+    Va display_request(std::string_view name, Call& c) {
+        using Display = desktop::Display;
+        const bool wide = name.ends_with('W');
+        const bool change = name.starts_with("Change");
+        const bool extended = name.starts_with("ChangeDisplaySettingsEx");
+        if (!name.starts_with("EnumDisplayDevices")) screen_bounds();
+        Rect target;
+        Word options{};
+        try {
+            if (!change) {
+                if (name.starts_with("EnumDisplaySettings") && Word(c.arg(1)) == Word(-2))
+                    if (auto error = display_preference()) return fail(c, error);
+                if (wide ? display_state.enumerate<char16_t>(name, c) : display_state.enumerate<char>(name, c))
+                    return 1;
+                return fail(c, 87);
+            }
+            options = Word(c.arg(extended ? 3 : 1));
+            const auto result = wide ? display_state.requested<char16_t>(c, extended, options, target)
+                                     : display_state.requested<char>(c, extended, options, target);
+            if (result) return result;
+            if (!c.arg(extended ? 1 : 0)) {
+                if (auto error = display_preference()) return fail(c, error, Display::failed);
+                target = display_state.saved;
+            }
+        } catch (const MemoryFault&) { return fail(c, 998, change ? Display::bad_parameter : 0); }
+        return change_display(c, target, options);
+    }
+
     Hwnd desktop() {
         if (!desktop_dc) {
             desktop_dc = std::make_shared<Window>();
-            desktop_dc->area = desktop::screen;
+            desktop_dc->area = screen_bounds();
             desktop_dc->surface = std::make_unique<offscreen::Surface>(
-                desktop::screen.right, desktop::screen.bottom, nullptr, 0, 0, true);
+                desktop_dc->area.right, desktop_dc->area.bottom, nullptr, 0, 0, true);
         }
         return desktop_dc;
     }
@@ -3198,7 +3408,10 @@ struct Gui::Impl {
     Va extended_dc(Call& c, const Hwnd& win) {
         auto flags = Word(c.arg(2));
         if ((flags & 0xc0) == 0xc0) return fail(c, 87);
-        auto area = regions::rectangle(win->area);
+        // Retain the full constraint for a desktop DC even when starting
+        // in a smaller mode. Intersect it again on a later mode switch.
+        const bool constrained = win == desktop_dc && (flags & 0xc8);
+        auto area = regions::rectangle(constrained ? desktop::screen : win->area);
         if (flags & 8) { // DCX_CLIPCHILDREN
             for (const auto& [id, child] : windows) {
                 if (container(child) == win->hwnd && (child->style & visible))
@@ -3211,7 +3424,9 @@ struct Gui::Impl {
             area = regions::combine(area, at->second, flags & 0x80 ? 1 : 4);
         }
         const auto id = handle();
-        auto& dc = dcs.emplace(id, Dc{win, std::move(area), false}).first->second;
+        auto visible_area = constrained ? regions::combine(area, regions::rectangle(win->area), 1) : std::move(area);
+        auto& dc = dcs.emplace(id, Dc{win, std::move(visible_area), false}).first->second;
+        if (constrained) dc.desktop_constraint = std::move(area);
         dc.bypass = flags & 0x400; // DCX_LOCKWINDOWUPDATE
         refresh_lock(dc);
         if (flags & 0xc0) shapes.erase(c.arg(1)); // GetDCEx takes ownership.
@@ -3462,6 +3677,8 @@ struct Gui::Impl {
     }
 
     Va invoke(std::string_view name, Call& c) {
+        if (name == "GetDesktopWindow") return desktop::window;
+        if (name == "IsWindowUnicode" && c.arg(0) == desktop::window) return 1;
         if (name=="GetWindowThreadProcessId") {
             // A worker can query the immutable identifiers during teardown.
             // Copy only scalars while holding the same lock as insertion and
@@ -3501,11 +3718,15 @@ struct Gui::Impl {
             static thread_local Word worker_error{};
             if (name=="CommDlgExtendedError") return worker_error;
             if (picker_call) worker_error=picker::init;
-            return fail(c,1444);
+            return fail(c,1444,name.starts_with("ChangeDisplaySettings") ? desktop::Display::failed : 0);
         }
         if (name=="CommDlgExtendedError") return dialog_error;
         if (picker_call) return file_dialog(name,c);
-        if (name == "GetCursorPos" && endpoint && c.arg(0)) { c.memory.write(c.arg(0), pointer); return 1; }
+        if (desktop::Display::supports(name)) return display_request(name, c);
+        if (desktop::Awareness::supports(name)) return awareness.dispatch(name, c);
+        if (name == "SetCursorPos" || name == "GetCursorPos" || name == "SetPhysicalCursorPos" ||
+            name == "GetPhysicalCursorPos" || name == "ClipCursor" || name == "GetClipCursor" ||
+            name == "GetCursorInfo") return cursor_request(name, c);
         if (name == "GetMessagePos") return packed(last_position);
         if (name == "GetAsyncKeyState") return keyboard.query(name, c) & 0x8000;
         if (name == "ImmGetContext") {
@@ -3519,13 +3740,16 @@ struct Gui::Impl {
         }
         if (name == "SetWindowsHookExW" || name == "CallNextHookEx" ||
             name == "UnhookWindowsHookEx") return hooks(name, c);
-        if (auto result = desktop::dispatch(name, c)) return *result;
+        if (desktop::supports(name)) {
+            try { return desktop::dispatch(name, c, screen_bounds()).value(); }
+            catch (const MemoryFault&) { return fail(c, 998); }
+        }
         if (auto result = theme::classic(name, c)) return *result;
         if (auto result = menus.dispatch(name, c)) return *result;
         const bool drag = name.starts_with("ImageList_") && name.find("Drag") != name.npos;
         auto lookup = [this, drag](Va id) {
             if (!drag) return target(id);
-            auto win = id ? window(id) : desktop();
+            auto win = id && id != desktop::window ? window(id) : desktop();
             gdi::Target result;
             if (win) result.surface = win->surface.get();
             return result;
@@ -3539,7 +3763,10 @@ struct Gui::Impl {
                 if (dc->second.drawing.mapping.rectangle(area)) attempted(dc->second, area);
             }
         }
-        if (auto result = bitmaps.dispatch(name, c, lookup)) return *result;
+        if (auto result = bitmaps.dispatch(name, c, lookup)) {
+            if (name == "ShowCursor") cursor_shown = int(*result) >= 0;
+            return *result;
+        }
         if (name.starts_with("CreateRectRgn") || name == "CombineRgn" || name == "OffsetRgn" ||
             name == "GetRgnBox" || name == "PtInRegion" || name == "RectInRegion" ||
             name == "GetClipRgn" || name == "SelectClipRgn" || name == "ExtSelectClipRgn" ||
@@ -3713,10 +3940,15 @@ struct Gui::Impl {
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
             name.starts_with("GetTextExtent") || name.starts_with("DrawText") ||
             name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
-        if (name == "GetDeviceCaps") return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1))) : 0;
-        if (name == "GetDC" && !c.arg(0)) return acquire(c, desktop(), false);
-        if (name == "GetDCEx" && !c.arg(0)) return extended_dc(c, desktop());
-        if (name == "ReleaseDC" && !c.arg(0)) return desktop_dc && release(c, desktop_dc, false);
+        if (name == "GetDeviceCaps")
+            return dcs.contains(c.arg(0)) ? desktop::device_caps(int(c.arg(1)), screen_bounds()) : 0;
+        if (name == "GetDC" || name == "GetWindowDC" || name == "GetDCEx" || name == "ReleaseDC") {
+            if (!c.arg(0) || c.arg(0) == desktop::window) {
+                if (name == "ReleaseDC") return desktop_dc && release(c, desktop_dc, false);
+                if (name == "GetDCEx") return extended_dc(c, desktop());
+                return acquire(c, desktop(), false);
+            }
+        }
         if (name == "EnumChildWindows" || name == "EnumThreadWindows")
             return enumerate(c, name == "EnumThreadWindows");
         if (name == "WindowFromPoint" || name == "ChildWindowFromPointEx")
@@ -3729,6 +3961,25 @@ struct Gui::Impl {
         if (name == "ReleaseCapture") { set_capture(c, 0); return 1; }
         if (name == "SetFocus") return set_focus(c, c.arg(0));
         if (name == "GetFocus") return focus;
+        // The desktop token identifies the guest coordinate space. Keep it
+        // out of the application's HWND map, focus order and presentation.
+        if (c.arg(0) == desktop::window) {
+            if (name == "IsWindow" || name == "IsWindowVisible" || name == "IsWindowEnabled") return 1;
+            if (name == "GetParent") return 0;
+            if (name == "GetDpiForWindow") return desktop::dpi;
+            if (name == "GetWindowDpiAwarenessContext") return Va(-2);
+            if (name == "MonitorFromWindow") return desktop::monitor;
+            if (name == "GetClassNameA") return narrow_text(c, c.arg(1), int(c.arg(2)), u"#32769");
+            if (name == "GetClassNameW") return copy_text(c, c.arg(1), int(c.arg(2)), u"#32769");
+            if (name == "GetClientRect" || name == "GetWindowRect") {
+                if (!c.arg(1)) return fail(c, 87);
+                try { c.memory.write(c.arg(1), screen_bounds()); }
+                catch (const MemoryFault&) { return fail(c, 998); }
+                return 1;
+            }
+            if (name == "ClientToScreen" || name == "ScreenToClient")
+                return map_points(c, 0, 0, c.arg(1), 1, false);
+        }
         auto win = window(c.arg(0));
         if (name == "IsWindow") return bool(win);
         if (name == "LockWindowUpdate") return lock_updates(c, c.arg(0));
@@ -3850,8 +4101,9 @@ struct Gui::Impl {
             return 0;
         }
         if (name == "GetDpiForWindow") return desktop::dpi;
+        if (name == "GetWindowDpiAwarenessContext") return win->dpi_context;
         if (name == "MonitorFromWindow")
-            return !intersection(screen_rect(win), desktop::screen).empty() || Word(c.arg(1)) ? desktop::monitor : 0;
+            return !intersection(screen_rect(win), screen_bounds()).empty() || Word(c.arg(1)) ? desktop::monitor : 0;
         if (name == "ClientToScreen") return map_points(c, win->hwnd, 0, c.arg(1), 1, false);
         if (name == "ScreenToClient") return map_points(c, 0, win->hwnd, c.arg(1), 1, false);
         if (name=="DefDlgProcA" || name=="DefDlgProcW") {
@@ -3959,6 +4211,8 @@ bool Gui::supports(std::string_view name) {
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",
         "SetWindowPos", "MoveWindow", "ClientToScreen", "ScreenToClient", "MapWindowPoints", "IsChild",
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
+        "GetWindowDpiAwarenessContext", "GetDesktopWindow", "SetCursorPos", "ClipCursor", "GetClipCursor",
+        "GetCursorInfo", "GetPhysicalCursorPos", "SetPhysicalCursorPos",
         "CreateWindowExW", "CreateWindowExA", "DefWindowProcA", "CallWindowProcA",
         "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
         "GetListBoxInfo",
@@ -4013,6 +4267,7 @@ bool Gui::supports(std::string_view name) {
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
     return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name) ||
+           desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);
 }

@@ -135,6 +135,7 @@ private:
     int state_directory() const;
     int section_descriptor(const File& file, bool writable, std::uint64_t& size) const;
     friend class Registry;
+    friend class Gui; // Per-prefix virtual display preferences.
     // Darwin directory activity is only a wakeup. Registry notifications
     // are selected by reading the latest committed prefix state.
     class StateWatch {

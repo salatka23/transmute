@@ -1,4 +1,5 @@
 #include "win64/gui/desktop.hpp"
+#include "win64/gui/display.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,39 +14,46 @@ struct Point { int x, y; };
 
 constexpr std::string_view names[]{
     "DwmGetColorizationColor", "DwmIsCompositionEnabled", "IsThemeActive", "IsAppThemed",
-    "GetSystemMetrics", "GetDpiForSystem", "GetDoubleClickTime", "GetCaretBlinkTime",
+    "GetSystemMetrics", "GetSystemMetricsForDpi", "GetDpiForSystem", "GetDoubleClickTime", "GetCaretBlinkTime",
     "GetSysColor", "GetSysColorBrush", "SystemParametersInfoW", "SystemParametersInfoA",
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
     "SetRect", "SetRectEmpty", "IsRectEmpty", "CopyRect", "EqualRect", "PtInRect",
     "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "AdjustWindowRectEx",
-    "AdjustWindowRect"
+    "AdjustWindowRect", "AdjustWindowRectExForDpi"
 };
 
-unsigned metric(int i) {
+unsigned scale(unsigned pixels, unsigned resolution) {
+    return (pixels * resolution + dpi / 2) / dpi;
+}
+
+unsigned metric(int i, Rect bounds = screen, unsigned resolution = dpi) {
+    const auto area = work_area(bounds);
+    auto scaled = [=](unsigned pixels) { return scale(pixels, resolution); };
     switch (i) {
-    case 0: case 78: return screen.right;
-    case 1: case 79: return screen.bottom;
-    case 2: case 3: case 9: case 10: case 20: case 21: return 17;
-    case 4: return 23;
-    case 5: case 6: case 19: case 75: case 80: case 81: return 1;
-    case 7: case 8: return 3;
-    case 11: case 12: case 13: case 14: return 32;
-    case 15: return 19;
-    case 16: return work.right;
-    case 17: return work.bottom - metric(4);
-    case 28: case 34: return 112;
-    case 29: case 35: return 39;
-    case 30: case 31: return 23;
-    case 32: case 33: case 36: case 37: case 68: case 69: case 92: return 4;
-    case 38: case 39: return 75;
+    case 0: case 78: return bounds.right;
+    case 1: case 79: return bounds.bottom;
+    case 2: case 3: case 9: case 10: case 20: case 21: return scaled(17);
+    case 4: return scaled(23);
+    case 5: case 6: return std::max(1u, scaled(1));
+    case 19: case 75: case 80: case 81: return 1;
+    case 7: case 8: return scaled(3);
+    case 11: case 12: case 13: case 14: return scaled(32);
+    case 15: return scaled(19);
+    case 16: return area.right;
+    case 17: return area.bottom - std::min(unsigned(area.bottom), scaled(23));
+    case 28: case 34: return scaled(112);
+    case 29: case 35: return scaled(39);
+    case 30: case 31: return scaled(23);
+    case 32: case 33: case 36: case 37: case 68: case 69: case 92: return scaled(4);
+    case 38: case 39: return scaled(75);
     case 43: return 3;
-    case 45: case 46: return 2;
-    case 49: case 50: return 16;
-    case 51: case 52: case 53: return 17;
-    case 54: case 55: return 19;
-    case 59: case 61: return work.right + 16;
-    case 60: case 62: return work.bottom + 16;
-    case 71: case 72: return 15;
+    case 45: case 46: return scaled(2);
+    case 49: case 50: return scaled(16);
+    case 51: case 52: case 53: return scaled(17);
+    case 54: case 55: return scaled(19);
+    case 59: case 61: return area.right + scaled(16);
+    case 60: case 62: return area.bottom + scaled(16);
+    case 71: case 72: return scaled(15);
     default: return 0;
     }
 }
@@ -71,13 +79,13 @@ struct Metrics {
 static_assert(sizeof(Metrics<char16_t>) == 504 && sizeof(Metrics<char>) == 344);
 
 template<class Char>
-bool parameters(Call& c) {
+bool parameters(Call& c, Rect bounds) {
     auto action = Word(c.arg(0)), size = Word(c.arg(1));
     auto dest = c.arg(2);
     auto& m = c.memory;
     if (!dest) return false;
     switch (action) {
-    case 0x30: m.write(dest, work); return true; // SPI_GETWORKAREA
+    case 0x30: m.write(dest, work_area(bounds)); return true; // SPI_GETWORKAREA
     case 0x29: { // SPI_GETNONCLIENTMETRICS, including the pre-Vista size
         Metrics<Char> data;
         if ((size != sizeof(data) && size != sizeof(data) - 4) || m.read<Word>(dest) != size) return false;
@@ -108,18 +116,19 @@ bool parameters(Call& c) {
 }
 
 template<class Char>
-bool monitor_info(Call& c) {
+bool monitor_info(Call& c, Rect bounds) {
     struct Info {
         Word size;
-        Rect bounds{screen}, area{work};
+        Rect bounds, area;
         Word flags{1};
-        Char name[32]{'\\','\\','.','\\','D','I','S','P','L','A','Y','1'};
+        Char name[32]{};
     };
     static_assert(sizeof(Info) == 40 + sizeof(Char) * 32);
     if (c.arg(0) != monitor || !c.arg(1)) return false;
     auto size = c.memory.read<Word>(c.arg(1));
     if (size != 40 && size != sizeof(Info)) return false;
-    auto info = Info{size};
+    auto info = Info{size, bounds, work_area(bounds)};
+    label(info.name, adapter);
     c.memory.write(c.arg(1), &info, size);
     return true;
 }
@@ -160,15 +169,18 @@ Va rectangle(std::string_view name, Call& c) {
     }
     if (name.starts_with("AdjustWindowRect")) {
         auto style = Word(c.arg(1));
-        auto ex = name.ends_with("Ex") ? Word(c.arg(3)) : 0u;
+        auto ex = name.starts_with("AdjustWindowRectEx") ? Word(c.arg(3)) : 0u;
+        const auto resolution = name.ends_with("ForDpi") ? Word(c.arg(4)) : dpi;
+        if (!resolution || resolution > 65535) { c.error(87); return 0; }
         int inset = (style & 0x40000) ? 8 : (style & 0x400000) ? 3 : (style & 0x800000) ? 1 : 0;
         if (ex & 0x200) inset += 2;
+        inset = int(scale(inset, resolution));
         r.left = sub(r.left, inset);
         r.top = sub(r.top, inset);
         r.right = add(r.right, inset);
         r.bottom = add(r.bottom, inset);
-        if ((style & 0xc00000) == 0xc00000) r.top = sub(r.top, metric(4));
-        if (Word(c.arg(2))) r.top = sub(r.top, metric(15));
+        if ((style & 0xc00000) == 0xc00000) r.top = sub(r.top, metric(4, screen, resolution));
+        if (Word(c.arg(2))) r.top = sub(r.top, metric(15, screen, resolution));
     } else {
         const int x = int(c.arg(1)), y = int(c.arg(2));
         auto change = name == "InflateRect" ? sub : add;
@@ -191,19 +203,19 @@ unsigned color(unsigned index) {
     return index < color_count ? colors[index] : 0;
 }
 
-unsigned device_caps(int index) {
+unsigned device_caps(int index, Rect bounds) {
     switch (index) {
     case 0: return 0x400;
     case 2: return 1; // DT_RASDISPLAY
     case 4: return 508; // physical millimetres at 96 dpi
     case 6: return 286;
-    case 8: case 118: return screen.right;
-    case 10: case 117: return screen.bottom;
-    case 12: return 32;
+    case 8: case 118: return bounds.right;
+    case 10: case 117: return bounds.bottom;
+    case 12: return depth;
     case 14: return 1;
     case 16: case 18: case 24: return Word(-1);
     case 88: case 90: return dpi;
-    case 116: return 60;
+    case 116: return frequency;
     default: return 0;
     }
 }
@@ -212,7 +224,7 @@ bool supports(std::string_view name) {
     return std::ranges::find(names, name) != std::end(names);
 }
 
-std::optional<Va> dispatch(std::string_view name, Call& c) {
+std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
     if (!supports(name)) return std::nullopt;
     if (name == "DwmGetColorizationColor") {
         if (!c.arg(0) || !c.arg(1)) return 0x80070057u;
@@ -228,7 +240,12 @@ std::optional<Va> dispatch(std::string_view name, Call& c) {
         return 0;
     }
     if (name == "IsThemeActive" || name == "IsAppThemed") return 0;
-    if (name == "GetSystemMetrics") return metric(int(c.arg(0)));
+    if (name == "GetSystemMetrics") return metric(int(c.arg(0)), bounds);
+    if (name == "GetSystemMetricsForDpi") {
+        const auto resolution = Word(c.arg(1));
+        if (!resolution || resolution > 65535) { c.error(87); return 0; }
+        return metric(int(c.arg(0)), bounds, resolution);
+    }
     if (name == "GetDpiForSystem") return dpi;
     if (name == "GetDoubleClickTime") return 500;
     if (name == "GetCaretBlinkTime") return 530;
@@ -236,20 +253,20 @@ std::optional<Va> dispatch(std::string_view name, Call& c) {
     if (name == "GetSysColorBrush") return Word(c.arg(0)) < color_count ? brush_base + c.arg(0) : 0;
     if (name == "MonitorFromPoint") {
         auto point = c.arg(0);
-        return screen.contains(int(point), int(point >> 32)) || Word(c.arg(1)) ? monitor : 0;
+        return bounds.contains(int(point), int(point >> 32)) || Word(c.arg(1)) ? monitor : 0;
     }
     if (name == "MonitorFromRect") {
         auto r = c.memory.read<Rect>(c.arg(0));
-        bool inside = !r.empty() && r.left < screen.right && r.top < screen.bottom && r.right > 0 && r.bottom > 0;
+        bool inside = !r.empty() && r.left < bounds.right && r.top < bounds.bottom && r.right > 0 && r.bottom > 0;
         return inside || Word(c.arg(1)) ? monitor : 0;
     }
     if (name.starts_with("GetMonitorInfo")) {
-        if (name.ends_with('W') ? monitor_info<char16_t>(c) : monitor_info<char>(c)) return 1;
+        if (name.ends_with('W') ? monitor_info<char16_t>(c, bounds) : monitor_info<char>(c, bounds)) return 1;
         c.error(c.arg(0) == monitor ? 87 : 1461);
         return 0;
     }
     if (name.starts_with("SystemParametersInfo")) {
-        if (name.ends_with('W') ? parameters<char16_t>(c) : parameters<char>(c)) return 1;
+        if (name.ends_with('W') ? parameters<char16_t>(c, bounds) : parameters<char>(c, bounds)) return 1;
         c.error(87);
         return 0;
     }
