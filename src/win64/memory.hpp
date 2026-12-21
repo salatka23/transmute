@@ -19,6 +19,16 @@ using Va = std::uint64_t;
 inline constexpr Va page_size = 4096;
 enum Access : unsigned { None = 0, Read = 1, Write = 2, Execute = 4, Guard = 8 };
 
+// Guest VA [0, flat_span) may be backed at host address base + VA. One
+// table byte per 4 KiB guest page grants direct access without the VM
+// lock. A clear bit always selects the checked path.
+inline constexpr Va flat_span = Va{1} << 46;
+inline constexpr std::uint8_t fast_read = 1, fast_write = 2, fast_exec = 4;
+struct FlatView {
+    std::byte* base{};                // null when this Memory has no flat space
+    const std::uint8_t* table{};      // flat_span / page_size bytes
+};
+
 // Allocation provenance survives protection changes, decommit and splits.
 // It does not grant any access rights.
 enum class MappingOrigin { Internal, GuestAllocation, MappedView };
@@ -185,6 +195,12 @@ public:
         std::byte* ptr{};
     };
     CallSlot try_call_slot(Va address, Va code, Va generation);
+
+    // Direct access for translated code. Without a flat space the table is
+    // all zero, so every access takes the checked path.
+    FlatView flat() const;
+    // A view whose table is all zero: every access takes the checked path.
+    static FlatView checked();
 
 private:
     struct Impl;

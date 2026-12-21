@@ -143,9 +143,10 @@ void spans(Harness& h, Form f) {
         std::memcpy(c.ymm_hi[10],singles.data()+4,16);
         h.memory.write(end-32,Vector{});
         h.memory.protect(end,page_size,Read|Write|Guard);
-        const auto address = h.memory.generation(end-1);
         h.run(c);
-        check((h.memory.rights(end)&Guard) && (address != h.memory.generation(end-1)) == bool(f.flags&Store),
+        // Direct data stores do not retag non-code pages. A load must leave
+        // the zeroed bytes intact; the exact store bytes are checked below.
+        check((h.memory.rights(end)&Guard) && ((f.flags&Store) || h.memory.read<Vector>(end-32) == Vector{}),
               "incorrect memory direction or overfetch");
         if (f.flags & Store) {
             Vector expected{};

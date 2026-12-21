@@ -1,11 +1,14 @@
 #include "win64/memory.hpp"
 
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +23,77 @@ namespace {
 
 constexpr Va end_of_user_space = Va{1} << 47;
 constexpr Va page_mask = page_size - 1;
+constexpr Va host_page = 16384;
+constexpr Va host_mask = host_page - 1;
+
+// Guest VA [0, flat_span) lives at a constant host offset. Translated code
+// and lock-free C++ paths consult one table byte per 4 KiB guest page before
+// touching the bytes directly. A table byte is only a fast-path hint: zero
+// always selects the exact checked path, which still enforces every right,
+// guard and fault.
+//
+// Darwin charges reservation and teardown linearly in the reserved span
+// (about 60 ms to map and 90 ms to unmap 2^46 bytes on an M1), so the window
+// is claimed in 64 GiB chunks only where the guest maps memory. A chunk is
+// taken with VM_FLAGS_FIXED, never overwriting a host mapping. If a chunk is
+// unavailable, guest memory there simply stays on the checked path.
+struct FlatSpace {
+    static constexpr Va window = Va{1} << 45; // host address of guest VA 0
+    static constexpr Va chunk = Va{1} << 36;
+    std::byte* base{};
+    std::uint8_t* table{};
+    std::atomic<bool> owned{false};
+    std::bitset<flat_span / chunk> claimed, refused;
+
+    static FlatSpace* claim() {
+        static FlatSpace space;
+        static const bool ready = [] {
+            if (const char* v = std::getenv("TRANSMUTE_FLAT_MEMORY"); v && v[0] == '0') return false;
+            if (static_cast<Va>(getpagesize()) != host_page) return false;
+            void* t = mmap(nullptr, flat_span / page_size, PROT_READ | PROT_WRITE,
+                           MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+            if (t == MAP_FAILED) return false;
+            space.base = reinterpret_cast<std::byte*>(window);
+            space.table = static_cast<std::uint8_t*>(t);
+            return true;
+        }();
+        if (!ready || space.owned.exchange(true)) return nullptr;
+        return &space;
+    }
+
+    // Claim every chunk under guest [lo, hi). Called with the owner's VM
+    // lock held, so the bitsets need no further synchronization.
+    bool reserve(Va lo, Va hi) {
+        for (Va c = lo / chunk; c <= (hi - 1) / chunk; ++c) {
+            if (claimed[c]) continue;
+            if (refused[c]) return false;
+            auto address = static_cast<mach_vm_address_t>(window + c * chunk);
+            if (mach_vm_map(mach_task_self(), &address, chunk, 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0, FALSE,
+                            VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_NONE) != KERN_SUCCESS) {
+                refused[c] = true;
+                return false;
+            }
+            claimed[c] = true;
+        }
+        return true;
+    }
+    void release() { owned.store(false); }
+
+    // Replace host pages with fresh demand-zero memory. Concurrent stale
+    // accesses from a racing guest thread observe zeros instead of SIGBUS.
+    void fresh(Va lo, Va hi) {
+        if (lo >= hi) return;
+        if (mmap(base + lo, hi - lo, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
+            throw std::system_error(errno, std::generic_category(), "flat guest release");
+    }
+    void commit(Va lo, Va hi) {
+        if (mprotect(base + lo, hi - lo, PROT_READ | PROT_WRITE))
+            throw std::system_error(errno, std::generic_category(), "flat guest commit");
+    }
+    void set(Va address, std::uint8_t value) {
+        std::atomic_ref(table[address / page_size]).store(value, std::memory_order_relaxed);
+    }
+};
 
 void require_range(Va base, std::size_t size, unsigned rights = None) {
     if (!size || ((base | size) & page_mask) || base >= end_of_user_space ||
@@ -51,13 +125,21 @@ struct Backing {
     std::byte* bytes;
     std::shared_ptr<MemoryView> view;
     Va revision{}, revision_epoch{};
+    bool flat{}, host_readonly{};
 
     Backing(Va base, std::size_t size, Page initial, MappingOrigin origin,
-            std::shared_ptr<MemoryView> external = {})
+            std::shared_ptr<MemoryView> external = {}, std::byte* placed = nullptr)
         : base(base), size(size), initial(initial), origin(origin),
           pages(static_cast<Page*>(std::calloc(size / page_size, sizeof(Page))), &std::free),
           view(std::move(external)) {
         if (!pages) throw std::bad_alloc();
+        if (placed) {
+            // The owner commits and later releases these flat host pages.
+            bytes = placed;
+            flat = true;
+            if (view) revision = view->revision();
+            return;
+        }
         if (view) {
             bytes = view->bytes().data();
             revision = view->revision();
@@ -68,7 +150,24 @@ struct Backing {
         if (p == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "guest mmap");
         bytes = static_cast<std::byte*>(p);
     }
-    ~Backing() { if (!view) munmap(bytes, size); }
+    ~Backing() { if (!view && !flat) munmap(bytes, size); }
+
+    unsigned rights_at(Va address) const {
+        const auto& meta = pages.get()[(address - base) / page_size];
+        return meta.generation ? meta.rights : initial.rights;
+    }
+    // Translated code and lock-free paths may access a flat page directly
+    // only when no side effect beyond the bytes themselves is required.
+    std::uint8_t fast_bits(unsigned rights) const {
+        if (!flat || (rights & Guard)) return 0;
+        std::uint8_t bits = (rights & Read) ? fast_read : 0;
+        if (rights & Execute) bits |= fast_exec;
+        // A shared view can alias executable pages in this or another
+        // process. Its writes must publish the view revision, so only
+        // private memory accepts direct stores.
+        if ((rights & Write) && !(rights & Execute) && !host_readonly && !view) bits |= fast_write;
+        return bits;
+    }
 
     // The guest COW unit is exactly 4 KiB, even if the native backing uses
     // 16 KiB pages. Read through the original mapping until the first write.
@@ -135,6 +234,78 @@ struct Memory::Impl {
     std::map<Va, Segment> segments;
     std::uint64_t epoch{1};
     std::atomic<Va> code_revision{1};
+    FlatSpace* flat{FlatSpace::claim()};
+    // Translated code may index any table entry. Engines without the flat
+    // space read this shared all-zero table and always take the checked path.
+    static const std::uint8_t* zero_table() {
+        static const auto* table = [] {
+            void* t = mmap(nullptr, flat_span / page_size, PROT_READ, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+            if (t == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "guest access table");
+            return static_cast<const std::uint8_t*>(t);
+        }();
+        return table;
+    }
+
+    Impl() = default;
+    ~Impl() {
+        if (!flat) return;
+        try {
+            for (auto& [base, segment] : segments)
+                if (segment.storage->flat) {
+                    for (Va a = base; a < segment.end; a += page_size) flat->set(a, 0);
+                    flat->fresh(base & ~host_mask, (segment.end + host_mask) & ~host_mask);
+                }
+        } catch (...) {
+        }
+        segments.clear();
+        flat->release();
+    }
+
+    bool flat_range(Va base, std::size_t size) const {
+        return flat && size && base < flat_span && size <= flat_span - base &&
+               flat->reserve(base & ~host_mask, (base + size + host_mask) & ~host_mask);
+    }
+
+    // Refresh table bytes from authoritative page rights.
+    void publish(Backing& store, Va lo, Va hi) {
+        if (!store.flat) return;
+        for (Va a = lo; a < hi; a += page_size) flat->set(a, store.fast_bits(store.rights_at(a)));
+    }
+
+    // The segments for [lo, hi) are already gone. Zero and release their
+    // flat bytes, keeping 4 KiB neighbors that share an edge host page.
+    void release(Va lo, Va hi) {
+        for (Va a = lo; a < hi; a += page_size) flat->set(a, 0);
+        const Va first = lo & ~host_mask, last = (hi + host_mask) & ~host_mask;
+        Va inner_lo = first, inner_hi = last;
+        if (flat_neighbor(first, lo, hi)) {
+            std::memset(flat->base + lo, 0, std::min(hi, first + host_page) - lo);
+            inner_lo = first + host_page;
+        }
+        if (inner_lo < last && flat_neighbor(last - host_page, lo, hi)) {
+            const Va from = std::max(lo, last - host_page);
+            std::memset(flat->base + from, 0, hi - from);
+            inner_hi = last - host_page;
+        }
+        if (inner_lo < inner_hi) flat->fresh(inner_lo, inner_hi);
+    }
+
+    const Segment* flat_neighbor(Va page, Va lo, Va hi) const {
+        auto it = segments.upper_bound(page + host_page - 1);
+        while (it != segments.begin()) {
+            --it;
+            if (it->second.end <= page) break;
+            if ((it->first >= hi || it->second.end <= lo) && it->second.storage->flat) return &it->second;
+        }
+        return nullptr;
+    }
+
+    // A direct pointer when one table lookup proves the whole access.
+    std::byte* fast(Va address, std::size_t size, std::uint8_t need) const {
+        if (!flat || address >= flat_span || !size || size > page_size - (address & page_mask)) return nullptr;
+        const auto bits = std::atomic_ref(flat->table[address / page_size]).load(std::memory_order_relaxed);
+        return (bits & need) == need ? flat->base + address : nullptr;
+    }
 
     // Writers already hold mutex. Publish changes after the bytes and tag.
     void modified(Page& page) {
@@ -210,6 +381,7 @@ struct Memory::Impl {
             if (access && (page.rights & Guard)) {
                 page.rights &= ~Guard;
                 modified(page);
+                if (store->flat) flat->set(address, store->fast_bits(page.rights));
                 throw MemoryFault(address, access, true);
             }
             if ((page.rights & access) != access) throw MemoryFault(address, access);
@@ -297,7 +469,22 @@ void Memory::map(Va base, std::size_t size, unsigned rights, MappingOrigin origi
     if ((next != segments.end() && next->first < base + size) ||
         (next != segments.begin() && std::prev(next)->second.end > base))
         throw std::runtime_error("overlapping guest memory mappings");
-    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights}, origin);
+    std::byte* placed = nullptr;
+    if (impl_->flat_range(base, size)) {
+        const Va first = base & ~host_mask, last = (base + size + host_mask) & ~host_mask;
+        // A remapped view owns its host pages outright. Keep a private
+        // neighbor that would share one of them on the checked path.
+        const auto* head = impl_->flat_neighbor(first, base, base + size);
+        const auto* tail = impl_->flat_neighbor(last - host_page, base, base + size);
+        if (!(head && head->storage->view) && !(tail && tail->storage->view)) {
+            impl_->flat->commit(first, last);
+            placed = impl_->flat->base + base;
+        }
+    }
+    auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights}, origin,
+                                             std::shared_ptr<MemoryView>{}, placed);
+    if (placed)
+        std::memset(impl_->flat->table + base / page_size, backing->fast_bits(rights), size / page_size);
     segments.emplace_hint(next, base, Segment{base + size, std::move(backing)});
 }
 
@@ -311,8 +498,29 @@ void Memory::map_view(Va base, unsigned rights, std::shared_ptr<MemoryView> view
     if ((next != segments.end() && next->first < base + size) ||
         (next != segments.begin() && std::prev(next)->second.end > base))
         throw MemoryFault(base, None);
+    // Alias a shared view's native pages into the flat space when it owns
+    // whole host pages. Copy-on-write views keep their 4 KiB private copies.
+    std::byte* placed = nullptr;
+    bool readonly = false;
+    const Va rounded = (size + host_mask) & ~host_mask;
+    const auto source = reinterpret_cast<std::uintptr_t>(view->bytes().data());
+    if (impl_->flat_range(base, rounded) && !view->copy_on_write() && !(base & host_mask) && !(source & host_mask) &&
+        (next == segments.end() || next->first >= base + rounded)) {
+        auto target = reinterpret_cast<mach_vm_address_t>(impl_->flat->base + base);
+        vm_prot_t current{}, maximum{};
+        if (mach_vm_remap(mach_task_self(), &target, rounded, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                          mach_task_self(), source, FALSE, &current, &maximum, VM_INHERIT_NONE) == KERN_SUCCESS) {
+            placed = impl_->flat->base + base;
+            readonly = !(current & VM_PROT_WRITE);
+        } else {
+            impl_->flat->fresh(base, base + rounded);
+        }
+    }
     auto backing = std::make_shared<Backing>(base, size, Page{++impl_->epoch, rights},
-                                             MappingOrigin::MappedView, std::move(view));
+                                             MappingOrigin::MappedView, std::move(view), placed);
+    backing->host_readonly = readonly;
+    if (placed)
+        std::memset(impl_->flat->table + base / page_size, backing->fast_bits(rights), size / page_size);
     segments.emplace_hint(next, base, Segment{base + size, std::move(backing)});
 }
 
@@ -333,6 +541,10 @@ void Memory::unmap(Va base, std::size_t size) {
         pos = last->second.end;
         if (pos >= end) break;
     }
+    std::vector<std::pair<Va,Va>> released;
+    for (auto it = first; it != segments.end() && it->first < end; ++it)
+        if (it->second.storage->flat)
+            released.emplace_back(std::max(base, it->first), std::min(end, it->second.end));
     if (last->second.end > end) segments.emplace(end, last->second);
     if (first->first < base) {
         first->second.end = base;
@@ -340,6 +552,7 @@ void Memory::unmap(Va base, std::size_t size) {
     }
     impl_->translations.fill({});
     segments.erase(first, segments.lower_bound(end));
+    for (auto [lo, hi] : released) impl_->release(lo, hi);
     impl_->code_revision.store(++impl_->epoch,std::memory_order_release);
 }
 
@@ -350,8 +563,9 @@ unsigned Memory::protect(Va base, std::size_t size, unsigned rights) {
         if (store.view && (rights & ~(store.initial.rights | Guard))) throw MemoryFault(base, None);
     });
     const auto previous = impl_->find(base)->page(base).rights;
-    impl_->visit(base, size, None, [&](Page& page, std::byte*, std::size_t) {
+    impl_->visit(base, size, None, [&](Page& page, std::byte* data, std::size_t, Backing& store) {
         page = {++impl_->epoch, rights};
+        if (store.flat) impl_->flat->set(static_cast<Va>(data - impl_->flat->base), store.fast_bits(rights));
     });
     impl_->code_revision.store(impl_->epoch,std::memory_order_release);
     return previous;
@@ -374,11 +588,10 @@ void Memory::discard(Va base, std::size_t size, DiscardMode mode) {
     // Only whole host pages inside this locked private mapping can be replaced
     // by anonymous demand-zero pages. Clear both unaligned guest-page edges
     // in place, preserving their 4 KiB neighbors in the same Darwin page.
-    static const std::size_t host_page = static_cast<std::size_t>(getpagesize());
-    const auto offset = base - store.base;
-    const auto head = std::min<std::size_t>(size, (host_page - offset % host_page) % host_page);
+    auto* bytes = store.bytes + (base - store.base);
+    const auto misalignment = reinterpret_cast<std::uintptr_t>(bytes) & host_mask;
+    const auto head = std::min<std::size_t>(size, (host_page - misalignment) & host_mask);
     const auto middle = (size - head) / host_page * host_page;
-    auto* bytes = store.bytes + offset;
     if (middle && mmap(bytes + head, middle, PROT_READ | PROT_WRITE,
                        MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED)
         throw std::system_error(errno, std::generic_category(), "guest discard");
@@ -390,6 +603,7 @@ void Memory::discard(Va base, std::size_t size, DiscardMode mode) {
         if (mode == DiscardMode::Decommit) state.rights = None;
         state.generation = ++impl_->epoch;
     }
+    impl_->publish(store, base, base + size);
     impl_->code_revision.store(impl_->epoch,std::memory_order_release);
 }
 
@@ -430,6 +644,10 @@ Memory::Batch::Batch(Memory& memory)
     : memory_(memory), lock_(memory.impl_->mutex,std::defer_lock) {}
 
 void Memory::Batch::read(Va address, void* dst, std::size_t size, bool update) {
+    if (auto* p = memory_.impl_->fast(address, size, update ? fast_read|fast_write : fast_read)) {
+        std::memcpy(dst, p, size);
+        return;
+    }
     if (!lock_) lock_.lock();
     auto& vm = *memory_.impl_;
     if (vm.scalar<false>(address,dst,nullptr,size,update ? Read|Write : Read)) return;
@@ -438,12 +656,20 @@ void Memory::Batch::read(Va address, void* dst, std::size_t size, bool update) {
 }
 
 void Memory::Batch::write(Va address, const void* src, std::size_t size) {
+    if (auto* p = memory_.impl_->fast(address, size, fast_write)) {
+        std::memcpy(p, src, size);
+        return;
+    }
     if (!lock_) lock_.lock();
     auto& vm = *memory_.impl_;
     if (!vm.scalar<true>(address,nullptr,src,size,Write)) vm.store(address,src,size);
 }
 
 std::byte* Memory::Batch::read_page(Va address, void* dst, std::size_t size, bool update) {
+    if (auto* p = memory_.impl_->fast(address, size, update ? fast_read|fast_write : fast_read)) {
+        std::memcpy(dst, p, size);
+        return update ? nullptr : p - (address & page_mask);
+    }
     if (!lock_) lock_.lock();
     auto& vm = *memory_.impl_;
     std::byte* page{};
@@ -454,6 +680,10 @@ std::byte* Memory::Batch::read_page(Va address, void* dst, std::size_t size, boo
 }
 
 std::byte* Memory::Batch::write_page(Va address, const void* src, std::size_t size) {
+    if (auto* p = memory_.impl_->fast(address, size, fast_write)) {
+        std::memcpy(p, src, size);
+        return p - (address & page_mask);
+    }
     if (!lock_) lock_.lock();
     auto& vm = *memory_.impl_;
     std::byte* page{};
@@ -463,12 +693,20 @@ std::byte* Memory::Batch::write_page(Va address, const void* src, std::size_t si
 }
 
 void Memory::read(Va address, void* dst, std::size_t size) const {
+    if (auto* p = impl_->fast(address, size, fast_read)) {
+        std::memcpy(dst, p, size);
+        return;
+    }
     std::lock_guard lock(impl_->mutex);
     if (!impl_->scalar<false>(address,dst,nullptr,size,Read))
         impl_->load(address, dst, size, Read);
 }
 
 void Memory::read_for_update(Va address, void* dst, std::size_t size) const {
+    if (auto* p = impl_->fast(address, size, fast_read|fast_write)) {
+        std::memcpy(dst, p, size);
+        return;
+    }
     std::lock_guard lock(impl_->mutex);
     if (impl_->scalar<false>(address,dst,nullptr,size,Read|Write)) return;
     // Guard consumption and the first inaccessible byte must describe
@@ -478,17 +716,26 @@ void Memory::read_for_update(Va address, void* dst, std::size_t size) const {
 }
 
 void Memory::fetch(Va address, void* dst, std::size_t size) const {
+    if (auto* p = impl_->fast(address, size, fast_exec)) {
+        std::memcpy(dst, p, size);
+        return;
+    }
     std::lock_guard lock(impl_->mutex);
     impl_->load(address, dst, size, Execute);
 }
 
 void Memory::write(Va address, const void* src, std::size_t size) {
+    if (auto* p = impl_->fast(address, size, fast_write)) {
+        std::memcpy(p, src, size);
+        return;
+    }
     std::lock_guard lock(impl_->mutex);
     if (!impl_->scalar<true>(address,nullptr,src,size,Write))
         impl_->store(address, src, size);
 }
 
 void Memory::check_write(Va address, std::size_t size) const {
+    if (impl_->fast(address, size, fast_write)) return;
     std::lock_guard lock(impl_->mutex);
     impl_->validate(address,size,Write);
 }
@@ -555,6 +802,37 @@ std::uint64_t Memory::atomic_update(Va address, std::size_t bytes,
         const std::function<std::uint64_t(std::uint64_t)>& transform) {
     if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)
         throw std::invalid_argument("invalid atomic width");
+    // Direct stores never take the VM lock, so a LOCKed update on a direct
+    // page must be a host atomic over the same bytes. Split operands up to
+    // 16 bytes use one wider compare-and-swap.
+    const auto window = (address & 7) + bytes <= 8 ? 8u : (address & 15) + bytes <= 16 ? 16u : 0u;
+    if (window) {
+        const auto aligned = address & ~Va{window - 1};
+        if (auto* p = impl_->fast(aligned, window, fast_read|fast_write)) {
+            const unsigned shift = static_cast<unsigned>(address - aligned) * 8;
+            const auto field = bytes == 8 ? ~std::uint64_t{} : (std::uint64_t{1} << (bytes * 8)) - 1;
+            if (window == 8) {
+                auto* word = reinterpret_cast<std::uint64_t*>(p);
+                auto seen = __atomic_load_n(word, __ATOMIC_RELAXED);
+                for (;;) {
+                    const auto old = (seen >> shift) & field;
+                    const auto next = (seen & ~(field << shift)) | ((transform(old) & field) << shift);
+                    if (__atomic_compare_exchange_n(word, &seen, next, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                        return old;
+                }
+            }
+            using Wide = unsigned __int128;
+            auto* word = reinterpret_cast<Wide*>(p);
+            const Wide mask = Wide{field} << shift;
+            Wide seen = __atomic_load_n(word, __ATOMIC_RELAXED);
+            for (;;) {
+                const auto old = static_cast<std::uint64_t>(seen >> shift) & field;
+                const Wide next = (seen & ~mask) | (Wide{transform(old) & field} << shift);
+                if (__atomic_compare_exchange_n(word, &seen, next, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                    return old;
+            }
+        }
+    }
     std::lock_guard lock(impl_->mutex);
     auto held = impl_->transaction(address, bytes, Write);
     std::uint64_t old{};
@@ -566,6 +844,26 @@ std::uint64_t Memory::atomic_update(Va address, std::size_t bytes,
 
 Memory::Pair Memory::compare_exchange_pair(Va address, unsigned bytes, Pair expected, Pair replacement) {
     if (bytes != 8 && bytes != 16) throw std::invalid_argument("invalid compare-exchange width");
+    if (bytes == 8) expected[1] = 0;
+    using Wide = unsigned __int128;
+    if (bytes == 8 && !(address & 7)) {
+        if (auto* p = impl_->fast(address, 8, fast_read|fast_write)) {
+            auto seen = expected[0];
+            __atomic_compare_exchange_n(reinterpret_cast<std::uint64_t*>(p), &seen, replacement[0], false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            return {seen, 0};
+        }
+    } else if (!(address & 15)) {
+        if (auto* p = impl_->fast(address, 16, fast_read|fast_write)) {
+            auto* word = reinterpret_cast<Wide*>(p);
+            if (bytes == 16) {
+                Wide seen = (Wide{expected[1]} << 64) | expected[0];
+                const Wide value = (Wide{replacement[1]} << 64) | replacement[0];
+                __atomic_compare_exchange_n(word, &seen, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                return {static_cast<Va>(seen), static_cast<Va>(seen >> 64)};
+            }
+        }
+    }
     std::lock_guard lock(impl_->mutex);
     auto held = impl_->transaction(address,bytes,Write);
     Pair observed{};
@@ -584,6 +882,13 @@ void Memory::flush_line(Va address) {
 }
 
 const std::atomic<Va>& Memory::code_revision() const noexcept { return impl_->code_revision; }
+
+FlatView Memory::checked() { return {nullptr, Impl::zero_table()}; }
+
+FlatView Memory::flat() const {
+    if (!impl_->flat) return checked();
+    return {impl_->flat->base, impl_->flat->table};
+}
 
 CodePage Memory::code_page(Va address) const {
     std::lock_guard lock(impl_->mutex);

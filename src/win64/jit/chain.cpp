@@ -325,13 +325,61 @@ ChainRunner emit_chain_runner(JitArena& arena) {
     return std::bit_cast<ChainRunner>(arena.publish(c.words));
 }
 
+// Out-of-line checked access for an inline flat-memory site. Entry:
+// x1 = guest address, x2 = store value, x20 = Frame*. Returns a load in x0.
+// Preserves x1..x15 and NZCV, so inline sites keep cached guest registers
+// and live flags across the rare checked path. Clobbers x0, x16, x17, x30.
+const void* emit_flat_slow(JitArena& arena, unsigned kind) {
+    a64::Code c;
+    constexpr unsigned frame = 20;
+    const bool store = kind >= 8;
+    const unsigned bytes = 1u << (kind & 3);
+    const bool update = kind >= 4 && kind < 8;
+    c.emit(0xa9b77bfd);           // stp x29, x30, [sp, #-144]!
+    c.emit(0x910003fd);           // mov x29, sp
+    c.stp(1, 2, 31, 16);
+    c.stp(3, 4, 31, 32);
+    c.stp(5, 6, 31, 48);
+    c.stp(7, 8, 31, 64);
+    c.stp(9, 10, 31, 80);
+    c.stp(11, 12, 31, 96);
+    c.stp(13, 14, 31, 112);
+    c.emit(0xd53b4209);           // mrs x9, nzcv
+    c.stp(15, 9, 31, 128);
+    c.mov(0, frame);
+    if (store) {
+        c.imm(3, bytes);
+        c.load(16, frame, offsetof(Frame, store));
+    } else {
+        c.imm(2, bytes | (update ? load_for_update : 0));
+        c.load(16, frame, offsetof(Frame, load));
+    }
+    c.call(16);
+    c.ldp(15, 9, 31, 128);
+    c.emit(0xd51b4209);           // msr nzcv, x9
+    c.ldp(13, 14, 31, 112);
+    c.ldp(11, 12, 31, 96);
+    c.ldp(9, 10, 31, 80);
+    c.ldp(7, 8, 31, 64);
+    c.ldp(5, 6, 31, 48);
+    c.ldp(3, 4, 31, 32);
+    c.ldp(1, 2, 31, 16);
+    c.emit(0xa8c97bfd);           // ldp x29, x30, [sp], #144
+    c.ret();
+    return arena.publish(c.words);
+}
+
 } // namespace
 
 const ArenaStubs& chain_stubs() {
     // All engines can share these immutable, context-relative stubs.
     // Allocate on first native use, inside the one process MAP_JIT region.
     static JitArena arena(64 * 1024);
-    static const ArenaStubs stubs{emit_chain_runner(arena),emit_fast_load(arena),emit_fast_store(arena)};
+    static const ArenaStubs stubs = [] {
+        ArenaStubs s{emit_chain_runner(arena),emit_fast_load(arena),emit_fast_store(arena)};
+        for (unsigned kind = 0; kind < 12; ++kind) s.flat_slow[kind] = emit_flat_slow(arena, kind);
+        return s;
+    }();
     return stubs;
 }
 

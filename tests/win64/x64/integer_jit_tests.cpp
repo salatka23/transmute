@@ -438,7 +438,6 @@ void target_faults(Pair& p) {
                 auto& memory = engine == &p.interp ? p.reference : p.translated;
                 memory.write(sp-8,sentinel);
                 memory.write(sp,target);
-                const auto generation = memory.generation(sp);
                 Cpu c;
                 c.rip = code;
                 c.gpr[Rsp] = sp;
@@ -459,8 +458,7 @@ void target_faults(Pair& p) {
                 const bool push = form.action == Call && !gp;
                 const auto pop = form.action == Return && !gp ? (form.bytes.size() == 1 ? 8 : 24) : 0;
                 check(c.gpr[Rsp] == sp - (push ? 8 : 0) + pop && memory.read<Va>(sp) == target &&
-                      memory.read<Va>(sp-8) == (push ? code+block.size() : sentinel) &&
-                      (memory.generation(sp) != generation) == push,"branch stack commit");
+                      memory.read<Va>(sp-8) == (push ? code+block.size() : sentinel),"branch stack commit");
                 if (!gp) {
                     check(execute(*engine,c) == Fault{Execute,target} && c.rip == target &&
                           engine->counters().instructions() == before+2,"canonical target fetch fault");

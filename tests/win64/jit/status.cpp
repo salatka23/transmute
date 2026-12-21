@@ -265,6 +265,8 @@ struct Suite {
         std::exception_ptr error;
         auto frame = jit::frame(memory,error,1);
         frame.store = [](jit::Frame* f, Va, Va, unsigned) { f->failed = 1; };
+        // Route the store through the checked helper instead of inline flat access.
+        frame.flat_table = Memory::checked().table;
         if (entry(&cpu,&frame) != 1 || !frame.failed || !same(cpu,out) || memory.read<Va>(cell) != sentinel)
             throw std::runtime_error("late store fault changed architectural state");
         out.rip += 2;

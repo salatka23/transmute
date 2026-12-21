@@ -2,6 +2,7 @@
 
 #include "win64/x64/x64.hpp"
 
+#include <array>
 #include <exception>
 #include <span>
 #include <vector>
@@ -52,6 +53,11 @@ struct Frame {
     std::byte* call_slot{};
     decltype(&probe_stack) check_stack{probe_stack};
     Memory::Batch* batch{};
+    // Inline flat-memory sites. A null base never matters: its table is all
+    // zero, so every site takes the checked path through flat_slow.
+    std::byte* flat_base{};
+    const std::uint8_t* flat_table{};
+    std::array<const void*, 12> flat_slow{};
 
     // Only the two operand operations below can retain a lock. All
     // other helpers must go through ordinary() to allow VM reentry.

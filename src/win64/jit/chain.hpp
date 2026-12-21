@@ -2,6 +2,8 @@
 
 #include "win64/jit/block.hpp"
 
+#include <array>
+
 namespace transmute::win64::jit {
 
 // Private ABI between the native dispatcher and position-independent
@@ -84,6 +86,8 @@ struct ArenaStubs {
     ChainRunner chain_runner{};
     FastLoadFn fast_load{};
     FastStoreFn fast_store{};
+    // [0..3] loads of 1/2/4/8 bytes, [4..7] the same for RMW, [8..11] stores.
+    std::array<const void*, 12> flat_slow{};
 };
 
 const ArenaStubs& chain_stubs();

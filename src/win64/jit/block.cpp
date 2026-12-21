@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <utility>
 
 namespace transmute::win64::jit {
@@ -215,8 +216,8 @@ class Emitter : public IntegerCode {
 
     struct SavedDirty {
         int count{};
-        std::array<U, 2> host{};
-        std::array<U, 2> guest{};
+        std::array<U, 7> host{};
+        std::array<U, 7> guest{};
         bool operator==(const SavedDirty& o) const {
             if (count != o.count) return false;
             for (int i = 0; i < count; ++i)
@@ -233,6 +234,29 @@ class Emitter : public IntegerCode {
     };
 
     std::vector<FaultSite> fault_sites;
+
+    // An inline flat access branches to a cold stub that calls the shared
+    // checked trampoline, then rejoins at back or exits at a fault site.
+    struct SlowSite {
+        std::array<std::size_t, 3> b14{};
+        unsigned n14{};
+        std::array<std::size_t, 2> b19{};
+        unsigned n19{};
+        std::size_t back{};
+        std::size_t island{};
+        unsigned kind{};
+        U reg{};
+        Va rip{};
+        std::size_t retired{};
+        SavedDirty dirty{};
+    };
+    std::vector<SlowSite> slow_sites;
+    bool islands{};
+    static inline const bool ordered_memory = [] {
+        const char* v = std::getenv("TRANSMUTE_TSO");
+        return v && v[0] == '1';
+    }();
+
     std::size_t retired{};
     Va current_rip{};
     bool is_leaf{};
@@ -391,9 +415,14 @@ class Emitter : public IntegerCode {
         }
     }
 
-    SavedDirty capture_saved_dirty() const {
+    // Dirty cache slots a fault exit must write back. After a C helper call
+    // only callee-saved x26/x27 still hold guest values: x4..x7 are either
+    // spilled already or clobbered (cold trap paths store them before the
+    // call). The flat slow trampoline preserves x1..x15, so an inline flat
+    // site keeps every slot live and passes `every`.
+    SavedDirty capture_saved_dirty(bool every = false) const {
         SavedDirty d{};
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < (every ? slot_count : 2u); ++i) {
             if (slots[i].guest >= 0 && slots[i].dirty) {
                 d.host[d.count] = slots[i].host;
                 d.guest[d.count] = static_cast<U>(slots[i].guest);
@@ -440,21 +469,101 @@ class Emitter : public IntegerCode {
     }
 
     // x1 contains the address. Scalar values are zero extended on load.
+    // One table byte per 4 KiB page proves a direct flat access. Every
+    // other case, including faults, guards, code pages and page-crossing
+    // operands, takes the exact checked helper out of line. The fast path
+    // touches only x16 and x17 and never changes NZCV.
+    void flat_access(U reg, U bytes, bool store, bool update) {
+        static constexpr U t0 = 16, t1 = 17;
+        if (reg == t0 || reg == t1) throw std::logic_error("flat access register");
+        const unsigned size = static_cast<unsigned>(std::countr_zero(bytes));
+        if (bytes > 8 || (1u << size) != bytes) throw std::logic_error("flat access width");
+        SlowSite site{};
+        site.kind = store ? 8 + size : (update ? 4 : 0) + size;
+        site.reg = reg;
+        site.rip = current_rip;
+        site.retired = retired;
+        site.dirty = capture_saved_dirty(true);
+        auto to_slow = [&](U opcode) {
+            site.b14[site.n14++] = mark();
+            emit(opcode);
+        };
+        extract(t0, 1, 34, 12);                                 // ubfx x16, x1, #12, #34
+        load(t1, frame, offsetof(Frame, flat_table));
+        emit(0x38606800u | (t0 << 16) | (t1 << 5) | t0);        // ldrb w16, [x17, x16]
+        to_slow(0x36000000u | ((store || update ? 1u : 0u) << 19) | t0); // tbz w16, #read/write
+        if (update) to_slow(0x36000000u | t0);                  // tbz w16, #0 (read)
+        lsr(t1, 1, 46);
+        site.b19[site.n19++] = mark();
+        emit(0xb5000000u | t1);                                 // cbnz x17, slow
+        if (bytes > 1 && ordered_memory) {
+            // LDAPR/STLR need natural alignment, which also rules out a
+            // page crossing. Misaligned operands take the checked path.
+            and_mask(t1, 1, size);
+            site.b19[site.n19++] = mark();
+            emit(0xb5000000u | t1);                             // cbnz x17, slow
+        } else if (bytes > 1) {
+            and_mask(t1, 1, 12);
+            add_imm(t1, t1, bytes - 1);
+            to_slow(0x37000000u | (12u << 19) | t1);            // tbnz x17, #12, slow
+        }
+        load(t1, frame, offsetof(Frame, flat_base));
+        // x86 loads are acquires and stores are releases. LDAPR/STLR keep
+        // that order between guest threads without the VM lock.
+        static constexpr U ldapr[4]{0x38bfc000u, 0x78bfc000u, 0xb8bfc000u, 0xf8bfc000u};
+        static constexpr U stlr[4]{0x089ffc00u, 0x489ffc00u, 0x889ffc00u, 0xc89ffc00u};
+        static constexpr U ldr_x[4]{0x38606800u, 0x78606800u, 0xb8606800u, 0xf8606800u};
+        static constexpr U str_x[4]{0x38206800u, 0x78206800u, 0xb8206800u, 0xf8206800u};
+        if (ordered_memory) {
+            add(t1, t1, 1);
+            emit((store ? stlr : ldapr)[size] | (t1 << 5) | reg);
+        } else {
+            emit((store ? str_x : ldr_x)[size] | (1u << 16) | (t1 << 5) | reg);
+        }
+        if (islands) {
+            // Long blocks: keep the 14-bit test branches local.
+            const auto skip = mark();
+            emit(0x14000000);
+            site.island = mark();
+            emit(0x14000000);                                   // b slow stub (patched)
+            fix26(skip, mark());
+            for (unsigned i = 0; i < site.n14; ++i) fix14(site.b14[i], site.island);
+            for (unsigned i = 0; i < site.n19; ++i) fix19(site.b19[i], site.island);
+            site.n14 = site.n19 = 0;
+        }
+        site.back = mark();
+        slow_sites.push_back(site);
+        calls_helper = true;
+    }
+
+    void emit_slow_sites() {
+        for (const auto& site : slow_sites) {
+            const auto at = mark();
+            for (unsigned i = 0; i < site.n14; ++i) {
+                const auto delta = static_cast<std::int64_t>(at) - static_cast<std::int64_t>(site.b14[i]);
+                if (delta >= (1 << 13)) throw LongBlock{};
+                fix14(site.b14[i], at);
+            }
+            for (unsigned i = 0; i < site.n19; ++i) fix19(site.b19[i], at);
+            if (site.island) fix26(site.island, at);
+            if (site.kind >= 8) mov(2, site.reg);
+            load(16, frame, offsetof(Frame, flat_slow) + 8 * site.kind);
+            call(16);
+            load(9, frame, offsetof(Frame, failed));
+            fault_sites.push_back({mark(), site.rip, site.retired, site.dirty});
+            emit(0xb5000009);                                   // cbnz x9, fault stub
+            if (site.kind < 8) mov(site.reg, 0);
+            const auto back = mark();
+            emit(0x14000000);
+            fix26(back, site.back);
+        }
+    }
+
     void read_memory(U dest, U bytes, bool update = false) {
-        before_mem_call();
-        mov(0, frame);
-        imm(2, bytes | (update ? load_for_update : 0));
-        helper(offsetof(Frame, load));
-        check();
-        mov(dest, 0);
+        flat_access(dest, bytes, false, update);
     }
     void write_memory(U value, U bytes) {
-        mov(2, value);
-        before_mem_call();
-        mov(0, frame);
-        imm(3, bytes);
-        helper(offsetof(Frame, store));
-        check();
+        flat_access(value, bytes, true, false);
     }
     void get(const Decoded& d, const Operand& o, U dest, bool update = false) {
         switch (o.kind) {
@@ -609,6 +718,7 @@ class Emitter : public IntegerCode {
             write_memory(rhs,bytes);
         }
         offset(aux,aux,-static_cast<std::int64_t>(d.src.imm));
+        before_mem_call(); // the C helper clobbers x4..x7
         mov(0,frame);
         mov(1,aux);
         helper(offsetof(Frame,check_stack));
@@ -1154,6 +1264,7 @@ class Emitter : public IntegerCode {
         const auto& operand = d.dst.kind == Kind::Mem ? d.dst : d.src;
         if (operand.kind == Kind::Mem) address(d,operand,2);
         else mov(2,zr);
+        before_mem_call(); // the C helper clobbers x4..x7
         mov(0,frame);
         mov(1,cpu);
         imm(3,d.aux.imm);
@@ -1217,7 +1328,7 @@ class Emitter : public IntegerCode {
                     address(d,d.dst,1);
                     store(1,frame,offsetof(Frame,vector_scratch));
                 }
-                nzcv = Nzcv::None;
+                before_mem_call(); // fp_status is a C call that clobbers x4..x7
                 emit_neon_fp(*this, d, cpu, frame);
                 check();
             } else {
@@ -1541,7 +1652,19 @@ class Emitter : public IntegerCode {
     }
 
 public:
-    std::vector<U> compile(std::span<const Decoded> block, bool linked, bool allow_leaf = true) {
+    struct LongBlock {};
+    std::vector<U> compile(std::span<const Decoded> block, bool linked, bool allow_leaf = true,
+                           bool use_islands = false) {
+        if (use_islands) return compile_body(block, linked, allow_leaf, true);
+        try {
+            return compile_body(block, linked, allow_leaf, false);
+        } catch (const LongBlock&) {
+            // A cold stub is out of TBZ range. Re-emit with local islands.
+            return Emitter{}.compile_body(block, linked, allow_leaf, true);
+        }
+    }
+    std::vector<U> compile_body(std::span<const Decoded> block, bool linked, bool allow_leaf, bool use_islands) {
+        islands = use_islands;
         needs_rflags = block_needs_rflags(block);
         const auto modes = plan_flags(block);
         is_leaf = allow_leaf;
@@ -1602,7 +1725,7 @@ public:
         }
         // A new lowering may introduce a call that the prepass did not
         // predict. Re-emit with x25 reserved for LR before publishing it.
-        if (is_leaf && calls_helper) return Emitter{}.compile(block,linked,false);
+        if (is_leaf && calls_helper) return Emitter{}.compile(block,linked,false,islands);
         flush_all_gprs(false);
         if (!branch(block.back().op)) {
             imm(9, block.back().next);
@@ -1611,6 +1734,8 @@ public:
         imm(0, retired);
         if (!is_leaf) mov(30, saved_lr);
         ret();
+
+        emit_slow_sites();
 
         // Cold fault stubs (after RET — never fetched unless a memory access faults).
         struct EmittedStub {

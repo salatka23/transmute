@@ -1,4 +1,5 @@
 #include "win64/jit/block.hpp"
+#include "win64/jit/chain.hpp"
 
 #include <bit>
 
@@ -103,7 +104,12 @@ void Frame::reset_fast_io() noexcept {
 }
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget) {
-    return {&memory, &error, load, store, flags, condition, 0, budget};
+    Frame f{&memory, &error, load, store, flags, condition, 0, budget};
+    const auto flat = memory.flat();
+    f.flat_base = flat.base;
+    f.flat_table = flat.table;
+    f.flat_slow = chain_stubs().flat_slow;
+    return f;
 }
 
 } // namespace transmute::win64::jit

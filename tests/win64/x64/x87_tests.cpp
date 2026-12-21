@@ -713,7 +713,6 @@ void decimal_faults(Pair& p) {
         auto& memory = engine == &p.interp ? p.reference : p.translated;
         const auto original = decimal(123456,false);
         memory.write(data,original);
-        const auto prior = memory.generation(data);
         Cpu c;
         c.rip = code;
         c.gpr[Rbx] = 0x7fffffff;
@@ -731,7 +730,6 @@ void decimal_faults(Pair& p) {
         }
         check(fault && c.rip == code+5 && c.rflags == 0x896 && c.gpr[Rbx] == 0x80000000 &&
               c.x87.tags == (invalid ? 0xfffc : 0xffff) && c.x87.status == (invalid ? 0x8081 : 0x88a0) &&
-              (prior == memory.generation(data)) == invalid &&
               memory.read<Decimal>(data) == (invalid ? original : decimal(2,false)),
               "FBSTP deferred exception committed wrong destination or stack state");
     }
