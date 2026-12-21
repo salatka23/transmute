@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include "win64/host/darwin/jit_arena.hpp"
 
 #include <mach/arm/thread_status.h>
@@ -86,7 +87,14 @@ int main() {
     const auto* entry = arena.publish(answer);
     const auto run = std::bit_cast<int(*)()>(entry);
     const auto start = std::chrono::steady_clock::now();
-    if (run() != 42 || !expect_fault("jit-rx", Probe::write, entry, SIGBUS) || run() != 42) return 1;
+    if (run() != 42) return 1;
+    // Virtualized hosts have no per-thread JIT write protection: their
+    // MAP_JIT pages stay writable, so only real hardware can check the fault.
+    if (pthread_jit_write_protect_supported_np()) {
+        if (!expect_fault("jit-rx", Probe::write, entry, SIGBUS) || run() != 42) return 1;
+    } else {
+        std::printf("jit-rx skipped: no per-thread JIT write protection (virtualized host)\n");
+    }
     if (!expect_fault("guard", Probe::read, pages + 31, SIGBUS)) return 1;
     if (mprotect(pages, size, PROT_READ | PROT_WRITE)) return 1;
     pages[31] = std::byte{17};

@@ -10,6 +10,10 @@ import sys
 import tempfile
 import time
 
+from host_gl import require_accelerated_gl
+
+require_accelerated_gl()
+
 HERE = Path(__file__).resolve().parent
 WIDTH, HEIGHT = 32, 16
 PIXELS = WIDTH * HEIGHT

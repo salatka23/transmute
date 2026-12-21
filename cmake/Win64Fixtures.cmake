@@ -1121,28 +1121,28 @@ win64_fixture(gl SOURCE "${graphics_tests}/gl.c" SUBSYSTEM windows
     HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 add_test(NAME win64_m6_gl COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl.exe" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(win64_m6_gl PROPERTIES TIMEOUT 65)
+set_tests_properties(win64_m6_gl PROPERTIES TIMEOUT 65 SKIP_RETURN_CODE 77)
 win64_import_library(gl_arrays "${graphics_tests}")
 win64_fixture(gl_arrays SOURCE "${graphics_tests}/gl_arrays.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gl_opengl32.lib" "${guest_dir}/gl_gdi32.lib" "${guest_dir}/gl_arrays.lib"
     HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 add_test(NAME win64_m6_gl_arrays COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl_arrays.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl_arrays.exe" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(win64_m6_gl_arrays PROPERTIES TIMEOUT 65)
+set_tests_properties(win64_m6_gl_arrays PROPERTIES TIMEOUT 65 SKIP_RETURN_CODE 77)
 win64_import_library(gl_texture "${graphics_tests}")
 win64_fixture(gl_texture SOURCE "${graphics_tests}/gl_texture.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gl_opengl32.lib" "${guest_dir}/gl_gdi32.lib" "${guest_dir}/gl_arrays.lib" "${guest_dir}/gl_texture.lib"
     HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 add_test(NAME win64_m6_gl_texture COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl_texture.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl_texture.exe" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(win64_m6_gl_texture PROPERTIES TIMEOUT 65)
+set_tests_properties(win64_m6_gl_texture PROPERTIES TIMEOUT 65 SKIP_RETURN_CODE 77)
 win64_import_library(gl_lighting "${graphics_tests}")
 win64_fixture(gl_lighting SOURCE "${graphics_tests}/gl_lighting.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gl_opengl32.lib" "${guest_dir}/gl_gdi32.lib" "${guest_dir}/gl_arrays.lib" "${guest_dir}/gl_lighting.lib"
     HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
 add_test(NAME win64_m6_gl_lighting COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl_lighting.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl_lighting.exe" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(win64_m6_gl_lighting PROPERTIES TIMEOUT 65)
+set_tests_properties(win64_m6_gl_lighting PROPERTIES TIMEOUT 65 SKIP_RETURN_CODE 77)
 foreach(program d3d11 triangle swapchain texture composite dynamic depth instanced mipmaps lighting indirect queries dxgi flip formats postprocess compute_gpu storage flow blocks cubes mrt vertex_fetch slots indexed_constants workgroups atomic_gpu aliases depth_sample sample_defaults pcf depth_copy typed_gpu texture_atomic)
     set(graphics_imports "")
     if(program MATCHES "^(dxgi|flip|formats|postprocess|compute_gpu|storage|flow|slots|indexed_constants|workgroups|atomic_gpu|aliases|depth_sample|sample_defaults|pcf|depth_copy|typed_gpu|texture_atomic)$")

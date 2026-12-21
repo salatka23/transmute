@@ -7,6 +7,10 @@ import sys
 import tempfile
 import time
 
+from host_gl import require_accelerated_gl
+
+require_accelerated_gl()
+
 runner, fixture, scratch = map(Path, sys.argv[1:])
 with tempfile.TemporaryDirectory(dir=scratch) as root:
     home = str(Path(root).resolve())

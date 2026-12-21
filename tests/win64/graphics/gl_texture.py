@@ -8,6 +8,10 @@ import sys
 import tempfile
 import time
 
+from host_gl import require_accelerated_gl
+
+require_accelerated_gl()
+
 WIDTH, HEIGHT = 32, 16
 HERE = Path(__file__).resolve().parent
 

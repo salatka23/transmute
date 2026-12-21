@@ -9,6 +9,10 @@ import sys
 import tempfile
 import time
 
+from host_gl import require_accelerated_gl
+
+require_accelerated_gl()
+
 WIDTH, HEIGHT = 32, 24
 FRAME = WIDTH * HEIGHT * 4
 BLACK = (0, 0, 0, 255)

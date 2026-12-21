@@ -38,8 +38,12 @@ int main() try {
     const A attributes[]{kCGLPFAOpenGLProfile, A(kCGLOGLPVersion_Legacy), kCGLPFAAccelerated,
                          kCGLPFAColorSize, A(24), kCGLPFAAlphaSize, A(8), A(0)};
     GLint count{};
-    checked(CGLChoosePixelFormat(attributes, &context.format, &count));
-    require(context.format && count, "no accelerated CGL compatibility format");
+    if (CGLChoosePixelFormat(attributes, &context.format, &count) != kCGLNoError ||
+        !context.format || !count) {
+        // Virtualized macOS (hosted CI runners) has no accelerated legacy renderer.
+        std::printf("skipped: the host has no accelerated legacy OpenGL renderer\n");
+        return 77;
+    }
     checked(CGLCreateContext(context.format, nullptr, &context.current));
     checked(CGLSetCurrentContext(context.current));
     const auto* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
