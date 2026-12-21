@@ -65,6 +65,7 @@ Runtime::Runtime(Launch options)
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
     automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
+    gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
     graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                   std::span<const std::byte> data) {
@@ -277,7 +278,7 @@ bool Runtime::supports(std::string_view name) {
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
         FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
-        Direct2D::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
+        Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
         shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) || Urls::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
@@ -505,6 +506,7 @@ void Runtime::dispatch(GuestThread& t) {
         result = Urls::dispatch(name,call);
     if (!result && service.library=="winmm.dll") result = multimedia_.dispatch(name,call);
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
+    if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
     if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll"))
         result = graphics_.dispatch(name,call);

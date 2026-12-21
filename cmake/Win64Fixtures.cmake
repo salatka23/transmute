@@ -1200,11 +1200,11 @@ endif()
 
 # Broad Win32 GUI surface: owned behavioural fixtures, each run in both
 # engines by surface.py with an optional offscreen event script.
-foreach(library surface_user32 surface_gdi32)
+foreach(library surface_user32 surface_gdi32 gdiplus)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
 set(surface_libs "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
-    "${guest_dir}/surface_user32.lib" "${guest_dir}/surface_gdi32.lib")
+    "${guest_dir}/surface_user32.lib" "${guest_dir}/surface_gdi32.lib" "${guest_dir}/gdiplus.lib")
 function(win64_surface name expected)
     win64_fixture(${name} SOURCE "${gui_tests}/${name}.c" SUBSYSTEM windows
         LIBS ${surface_libs} HEADERS "${api_header}")
@@ -1215,3 +1215,4 @@ function(win64_surface name expected)
 endfunction()
 win64_surface(popup "GUI popup menus OK" "class=#32768 command 201" "class=#32768 close"
     "class=#32768 command 301" "class=#32768 command 402")
+win64_surface(gdiplus "GDI+ flat API OK")
