@@ -1232,12 +1232,14 @@ bool Streams::supports(std::string_view name) {
         "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
         "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf", "printf", "puts", "vprintf", "vfprintf",
         "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
-        "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fputwc", "fputws", "fread",
+        "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "rename", "remove"};
     return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
            supports_buffer_format(name) || supports_common_stream_format(name) || scan_entry(name);
 }
 
+// fputwc and fputws belong to crt_extra.cpp, which converts by the CRT
+// locale and pairs surrogates across calls.
 std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
     if (!supports(name)) return std::nullopt;
     try {

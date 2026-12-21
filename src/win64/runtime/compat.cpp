@@ -31,9 +31,9 @@ constexpr Name crt_names[]{
     "_strlwr_s","_strupr_s","_wcslwr_s","_wcsupr_s","__timezone","__daylight","__dstbias","__tzname",
     "_dclass","_fdclass","_ldclass","_dsign","_fdsign","_ldsign",
     "_controlfp","_control87","_controlfp_s","__control87_2",
-    "__pctype_func","__pwctype_func","___lc_locale_name_func","_callnewh",
-    "_invalid_parameter_noinfo","_invalid_parameter_noinfo_noreturn","__strncnt",
-    "_get_stream_buffer_pointers"
+    // __pctype_func, ___lc_locale_name_func, _callnewh, __strncnt,
+    // _get_stream_buffer_pointers and _invalid_parameter_noinfo* are in crt_extra.cpp.
+    "__pwctype_func"
 };
 constexpr Name kernel_names[]{
     "DisableThreadLibraryCalls","WerGetFlags","WerSetFlags","WerRegisterMemoryBlock",
@@ -464,7 +464,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         }
         return apply(static_cast<unsigned>(c.arg(0)),static_cast<unsigned>(c.arg(1)) & allowed);
     }
-    if (name == "__pctype_func" || name == "__pwctype_func") {
+    if (name == "__pwctype_func") {
         // C locale classification of the 7-bit range. _pctype is indexed
         // from -1 (EOF) to 255; _pwctype from 0 to 255. Bytes above 127 have
         // no class in the "C" locale. Both tables are read-only data.
@@ -481,47 +481,6 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
             table = data + 2;
         }
         return table;
-    }
-    if (name == "___lc_locale_name_func") {
-        // LC_ALL..LC_TIME names. Null entries denote the "C" locale.
-        std::lock_guard lock(crt_mutex_);
-        auto& names = slot("lc_locale_names");
-        if (!names) names = vm_.allocate(6*sizeof(Va),true);
-        return names;
-    }
-    if (name == "_get_stream_buffer_pointers") {
-        // The public FILE begins with its buffer pointer, base and count.
-        // This CRT never buffers inside FILE: the count stays zero, so
-        // callers that write through these pointers always fall back to
-        // the ordinary stream functions.
-        const auto file = c.arg(0);
-        if (!file) return 22;
-        if (c.arg(1)) memory_.write<Va>(c.arg(1),file + 8);
-        if (c.arg(2)) memory_.write<Va>(c.arg(2),file);
-        if (c.arg(3)) memory_.write<Va>(c.arg(3),file + 16);
-        return 0;
-    }
-    if (name == "_callnewh") return 0; // no new handler can be installed
-    if (name == "__strncnt") {
-        const auto p = c.arg(0);
-        Va n = 0;
-        while (n < c.arg(1) && memory_.read<char>(p+n)) ++n;
-        return n;
-    }
-    if (name == "_invalid_parameter_noinfo" || name == "_invalid_parameter_noinfo_noreturn") {
-        // A thread-local handler takes precedence over the process one.
-        Va handler;
-        {
-            std::lock_guard lock(crt_mutex_);
-            handler = slot("invalid_parameter." + std::to_string(t.cpu.gs_base));
-            if (!handler) handler = slot("invalid_parameter");
-        }
-        if (handler) {
-            c.callback(handler,std::array<Va,5>{0,0,0,0,0});
-            if (name == "_invalid_parameter_noinfo") return 0;
-        }
-        exit_process(t,0xc0000417u,true); // STATUS_INVALID_CRUNTIME_PARAMETER
-        return 0;
     }
     if (name == "GetConsoleWindow") return 0; // no host console window is exposed
     if (name == "SetHandleCount") return c.arg(0); // obsolete; reports the request
