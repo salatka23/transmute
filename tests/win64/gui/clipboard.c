@@ -85,7 +85,19 @@ int entry(void) {
     if (!read || GlobalSize(copy) < sizeof(text)) return 13;
     for (unsigned i = 0; i < sizeof(text)/sizeof(u16); ++i) if (read[i] != text[i]) return 14;
     GlobalUnlock(copy);
+    // Closing the clipboard added the other text formats.
+    static const char narrow[] = "Local only \xce\xa9\r\n";
+    if (CountClipboardFormats() != 4 || EnumClipboardFormats(13) != 16 || EnumClipboardFormats(16) != 1 ||
+        EnumClipboardFormats(1) != 7 || EnumClipboardFormats(7)) return 17;
+    handle ansi = GetClipboardData(1);
+    const char* converted = GlobalLock(ansi);
+    if (!converted || GlobalSize(ansi) != sizeof(narrow) || GetClipboardData(1) != ansi) return 18;
+    for (unsigned i = 0; i < sizeof(narrow); ++i) if (converted[i] != narrow[i]) return 19;
+    GlobalUnlock(ansi);
+    const u32* language = GlobalLock(GetClipboardData(16));
+    if (!language || *language != 0x409 || GetClipboardData(2)) return 20;
+    GlobalUnlock(GetClipboardData(16));
     if (GlobalFree(copy) != copy || !EmptyClipboard() || IsClipboardFormatAvailable(13) ||
-        GlobalLock(block) || !CloseClipboard() || !DestroyWindow(window)) return 15;
+        IsClipboardFormatAvailable(1) || GlobalLock(block) || !CloseClipboard() || !DestroyWindow(window)) return 15;
     return PRINT("Guest clipboard, ownership and notifications OK\n") ? 0 : 16;
 }

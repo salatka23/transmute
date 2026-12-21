@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <exception>
 
 namespace transmute::win64 {
@@ -13,6 +14,10 @@ namespace {
 constexpr unsigned cant_open=0x800401d0,cant_set=0x800401d2,bad_data=0x800401d3;
 constexpr unsigned unavailable=0x80040064,wrong_thread=0x8001010e,no_memory=0x8007000e;
 constexpr Va data_limit=64u<<20;
+
+// The system converts between CF_TEXT, CF_OEMTEXT and CF_UNICODETEXT, and
+// adds CF_LOCALE to any of them. The process code page is UTF-8.
+constexpr unsigned cf_text=1,cf_oem=7,cf_unicode=13,cf_locale=16;
 
 struct Global {
     VirtualMemory& vm;
@@ -108,6 +113,8 @@ unsigned Clipboard::publish(Call& c,Va thread,Va expected,std::shared_ptr<Offer>
     if (offer_ && offer_->thread!=thread) return wrong_thread;
     auto old=retire();
     contents_.swap(pending);
+    converted_.clear();
+    add_converted();
     offer_=std::move(offer);
     if (offer_) offer_->published=true;
     owner_=0;
@@ -125,6 +132,7 @@ unsigned Clipboard::render(Call& c,Va thread,unsigned id,std::unique_lock<std::m
     auto entry=find();
     if (entry==contents_.end()) return unavailable;
     if (entry->second) return 0;
+    if (converted_.contains(id)) return convert(c,thread,id,lock);
     const auto offer=offer_;
     if (!offer || offer->thread!=thread) return wrong_thread;
     if (!offer->busy.insert(id).second) return bad_data;
@@ -157,6 +165,65 @@ unsigned Clipboard::render(Call& c,Va thread,unsigned id,std::unique_lock<std::m
     return 0;
 }
 
+// Closing the clipboard adds the formats the system can make from the ones
+// that were set. The data itself is made when it is first asked for.
+void Clipboard::add_converted() {
+    auto has=[&](unsigned id) { return std::ranges::find(contents_,id,&std::pair<unsigned,Va>::first)!=contents_.end(); };
+    unsigned source{};
+    for (const auto id : {cf_unicode,cf_text,cf_oem}) if (!source && has(id)) source=id;
+    if (!source) return;
+    for (const auto id : {cf_locale,cf_text,cf_oem,cf_unicode}) if (!has(id)) {
+        contents_.emplace_back(id,0);
+        converted_.emplace(id,source);
+    }
+}
+
+void Clipboard::drop_converted() {
+    std::erase_if(contents_,[&](const auto& entry) {
+        if (!converted_.contains(entry.first)) return false;
+        if (entry.second) vm_.release_global(entry.second);
+        return true;
+    });
+    converted_.clear();
+}
+
+// Makes the data of a converted format. Reading it is not a change to the
+// clipboard.
+unsigned Clipboard::convert(Call& c,Va thread,unsigned id,std::unique_lock<std::mutex>& lock) {
+    const auto from=converted_.at(id);
+    const auto generation=generation_;
+    auto find=[&](unsigned format) { return std::ranges::find(contents_,format,&std::pair<unsigned,Va>::first); };
+    Bytes result;
+    if (id==cf_locale) result={0x09,0x04,0,0};
+    else {
+        if (const auto status=render(c,thread,from,lock)) return status;
+        if (generation!=generation_ || find(id)==contents_.end()) return bad_data;
+        if (find(id)->second) return 0;
+        Bytes bytes;
+        if (!load_global(c.memory,find(from)->second,bytes)) return bad_data;
+        std::string narrow(bytes.begin(),bytes.end());
+        if (from==cf_unicode) {
+            std::u16string wide(bytes.size()/2,u'\0');
+            std::memcpy(wide.data(),bytes.data(),wide.size()*2);
+            narrow=utf8(wide);
+        }
+        if (narrow.empty() || narrow.back()) narrow+='\0';
+        if (id==cf_unicode) {
+            const auto wide=utf16(narrow);
+            const auto* data=reinterpret_cast<const std::uint8_t*>(wide.data());
+            result.assign(data,data+wide.size()*2);
+        } else result.assign(narrow.begin(),narrow.end());
+    }
+    const auto handle=store_global(c.memory,result);
+    if (!handle) return no_memory;
+    if (!vm_.take_global(handle)) {
+        Global{vm_,c.memory}.call("GlobalFree",handle);
+        return cant_set;
+    }
+    find(id)->second=handle;
+    return 0;
+}
+
 unsigned Clipboard::read(Call& c,Va thread,Va generation,unsigned id,Bytes& bytes) {
     std::unique_lock lock(mutex_);
     if (generation!=generation_) return unavailable;
@@ -176,6 +243,7 @@ unsigned Clipboard::flush(Call& c,Va thread) {
     if (!offer->busy.empty()) return bad_data;
     const auto formats=contents_;
     for (const auto& entry : formats) {
+        if (converted_.contains(entry.first)) continue;
         if (const auto hr=render(c,thread,entry.first,lock)) return hr;
         if (offer_!=offer) return bad_data;
     }
@@ -189,7 +257,12 @@ void Clipboard::detach(Call* cleanup,Va thread) {
     std::unique_lock lock(mutex_);
     if (!offer_ || offer_->thread!=thread) return;
     auto old=retire();
-    if (std::erase_if(contents_,[](const auto& entry) { return !entry.second; })) {
+    const bool lost=std::erase_if(contents_,[&](const auto& entry) {
+        return !entry.second && !converted_.contains(entry.first);
+    });
+    if (lost) {
+        drop_converted();
+        add_converted();
         ++generation_;
         ++serial_;
         if (cleanup) notify(cleanup->memory);
@@ -287,6 +360,7 @@ std::optional<Va> Clipboard::dispatch(std::string_view name, Call& c, Va thread)
         window_ = thread_ = 0;
         if (dirty_) {
             dirty_ = false;
+            add_converted();
             notify(c.memory);
         }
         return 1;
@@ -296,6 +370,7 @@ std::optional<Va> Clipboard::dispatch(std::string_view name, Call& c, Va thread)
         auto old=retire();
         for (auto item : contents_) if (item.second) vm_.release_global(item.second);
         contents_.clear();
+        converted_.clear();
         owner_ = window_;
         dirty_ = true;
         ++serial_;
@@ -307,22 +382,23 @@ std::optional<Va> Clipboard::dispatch(std::string_view name, Call& c, Va thread)
     const auto id = static_cast<unsigned>(c.arg(0));
     auto it = lookup(id);
     if (name == "GetClipboardData") {
-        if (it==contents_.end()) return 0;
+        if (it==contents_.end()) return fail(1168);
         if (!it->second && render(c,thread,id,lock)) return 0;
         it=lookup(id);
         return thread_==thread && it!=contents_.end() ? it->second : 0;
     }
     if (name == "EnumClipboardFormats") {
-        if (!id) it = contents_.begin();
-        else if (it == contents_.end()) return fail(87);
-        else ++it;
         c.error(0);
+        if (!id) it = contents_.begin();
+        else if (it != contents_.end()) ++it;
         return it == contents_.end() ? 0 : it->first;
     }
     // Only immediately rendered, movable global memory formats are supported.
     const auto handle = c.arg(1);
     if (!window_ || owner_ != window_) return fail(1418);
     if (!id || id > 0xffff || !handle || !vm_.take_global(handle)) return fail(87);
+    drop_converted();
+    it = lookup(id);
     if (it != contents_.end()) {
         vm_.release_global(it->second);
         it->second = handle;
