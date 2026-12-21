@@ -213,7 +213,20 @@ ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on
   - `timeout`
 
   The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
-- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, the failure count rises, or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 178 units, about 40 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
+- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 178 units, about 40 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
+
+Current baseline, after merging the GUI, CRT, network, graphics and Direct3D work and binding combase to the ole32 COM services (all 338 programs, three workers):
+
+- **119 programs do not load** (was 158). The largest remaining gaps are d3d9 16, msvfw32 7, mfplat 6, msdmo 6, dxva2 5, mf 5, d3dcompiler_47 4, ddraw 4 and odbccp32 4.
+- **The other 219 programs have 589 units:**
+
+  | clean | skipped | failed | missing service | crash | timeout |
+  |---:|---:|---:|---:|---:|---:|
+  | 51 | 134 | 54 | 246 | 102 | 2 |
+
+  Programs that now load add units at every stage, so crashes and missing services rose with them.
+- **Checks.** 1,063,754 executed and 250,734 failed.
+- **Top missing services:** `combase!WindowsCreateString` 35 (WinRT strings, reached now that combase loads), `FindActCtxSectionStringA` 11, `GetExitCodeProcess` 6.
 
 First baseline, at the commit that added it. All 338 programs ran in 4.6 minutes with two workers:
 

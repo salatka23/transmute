@@ -3,15 +3,18 @@
  "engine": "jit",
  "timeout": 90,
  "quick": [
+  "advapi32_test:cred",
   "advapi32_test:crypt_lmhash",
   "advapi32_test:crypt_md4",
-  "advapi32_test:crypt_md5",
   "apphelp_test:apphelp",
   "browseui_test:progressdlg",
   "cmd.exe_test:batch",
+  "comctl32_test:animate",
   "comctl32_test:mru",
-  "comctl32_test:status",
-  "comctl32_test:subclass",
+  "comctl32_test:rebar",
+  "comdlg32_test:finddlg",
+  "comdlg32_test:fontdlg",
+  "comdlg32_test:printdlg",
   "concrt140_test:concrt140",
   "conhost.exe_test:tty",
   "cryptext_test:cryptext",
@@ -32,7 +35,11 @@
   "dpnet_test:address",
   "dpnet_test:server",
   "dpvoice_test:voice",
+  "dsound_test:capture",
+  "dsound_test:ds3d",
+  "dsound_test:ds3d8",
   "dswave_test:dswave",
+  "dwmapi_test:dwmapi",
   "dxcore_test:dxcore",
   "dxdiagn_test:container",
   "dxdiagn_test:provider",
@@ -45,6 +52,9 @@
   "gameux_test:gameexplorer",
   "gameux_test:gamestatistics",
   "gdi32_test:generated",
+  "gdi32_test:mapping",
+  "gdi32_test:palette",
+  "hid_test:device",
   "hnetcfg_test:policy",
   "ieframe_test:ie",
   "ieframe_test:intshcut",
@@ -66,7 +76,7 @@
   "mapi32_test:util",
   "mmcndmgr_test:mmcndmgr",
   "mmdevapi_test:capture",
-  "mmdevapi_test:dependency",
+  "mmdevapi_test:mmdevenum",
   "mmdevapi_test:spatialaudio",
   "mpr_test:mpr",
   "mscoree_test:debugging",
@@ -108,8 +118,8 @@
   "netcfgx_test:netcfgx",
   "netprofm_test:list",
   "ntdll_test:generated",
+  "ntdll_test:large_int",
   "ntdll_test:pipe",
-  "ntdll_test:reg",
   "ole32_test:dragdrop",
   "ole32_test:errorinfo",
   "oleacc_test:main",
@@ -118,16 +128,16 @@
   "oledb32_test:convert",
   "opcservices_test:opcservices",
   "pstorec_test:pstorec",
-  "qedit_test:mediadet",
   "qedit_test:nullrenderer",
   "qedit_test:samplegrabber",
+  "qedit_test:timeline",
   "qmgr_test:enum_files",
   "qmgr_test:enum_jobs",
-  "qmgr_test:file",
+  "qmgr_test:qmgr",
   "rasapi32_test:rasapi",
   "reg.exe_test:add",
   "reg.exe_test:copy",
-  "reg.exe_test:export",
+  "reg.exe_test:delete",
   "regedit.exe_test:regedit",
   "riched32_test:editor",
   "rpcrt4_test:generated",
@@ -147,6 +157,7 @@
   "sti_test:sti",
   "twain_32_test:dsm",
   "ucrtbase_test:environ",
+  "ucrtbase_test:printf",
   "ucrtbase_test:scanf",
   "uianimation_test:uianimation",
   "urlmon_test:generated",
@@ -154,13 +165,16 @@
   "urlmon_test:protocol",
   "user32_test:generated",
   "user32_test:resource",
+  "user32_test:wsprintf",
   "vbscript_test:createobj",
   "vbscript_test:run",
   "vbscript_test:vbscript",
+  "vccorlib140_test:vccorlib",
   "vcomp110_test:vcomp110",
   "vcomp_test:vcomp",
   "virtdisk_test:virtdisk",
   "wiaservc_test:wia",
+  "windows.media.devices_test:devices",
   "wininet_test:ftp",
   "wininet_test:generated",
   "wininet_test:http",
@@ -193,13 +207,11 @@
   "atl80_test": "AMD64 PE: unresolved import atl80.dll!AtlAxWinInit",
   "atl_test": "AMD64 PE: unresolved import atl.dll!AtlAxWinInit",
   "atlthunk_test": "AMD64 PE: unresolved import atlthunk.dll!AtlThunk_AllocateData",
-  "bcp47langs_test": "AMD64 PE: unresolved import combase.dll!WindowsDeleteString",
+  "bcp47langs_test": "AMD64 PE: unresolved import bcp47langs.dll!GetFontFallbackLanguageList",
   "bluetoothapis_test": "AMD64 PE: unresolved import bluetoothapis.dll!BluetoothEnableDiscovery",
-  "combase_test": "AMD64 PE: unresolved import combase.dll!CoGetApartmentType",
   "compstui_test": "AMD64 PE: unresolved import compstui.dll!CommonPropertySheetUIW",
-  "coremessaging_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
+  "coremessaging_test": "AMD64 PE: unresolved import coremessaging.dll!CreateDispatcherQueueController",
   "cryptnet_test": "AMD64 PE: unresolved import cryptnet.dll!CryptGetObjectUrl",
-  "cryptowinrt_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
   "cryptxml_test": "AMD64 PE: unresolved import cryptxml.dll!CryptXmlClose",
   "d2d1_test": "AMD64 PE: unresolved import d3d10_1.dll!D3D10CreateDevice1",
   "d3d10_1_test": "AMD64 PE: unresolved import d3d10_1.dll!D3D10CompileEffectFromMemory",
@@ -231,8 +243,6 @@
   "d3dx9_36_test": "AMD64 PE: unresolved import d3dx9_36.dll!D3DXAssembleShader",
   "d3dx9_42_test": "AMD64 PE: unresolved import d3dx9_42.dll!D3DXAssembleShader",
   "d3dx9_43_test": "AMD64 PE: unresolved import d3dx9_43.dll!D3DXAssembleShader",
-  "dataexchange_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "dbgeng_test": "AMD64 PE: unresolved import dbgeng.dll!DebugCreate",
   "ddraw_test": "AMD64 PE: unresolved import ddraw.dll!DirectDrawCreate",
   "devenum_test": "AMD64 PE: unresolved import msdmo.dll!DMOEnum",
   "dhcpcsvc_test": "AMD64 PE: unresolved import dhcpcsvc.dll!DhcpRequestParams",
@@ -241,15 +251,10 @@
   "dxva2_test": "AMD64 PE: unresolved import dxva2.dll!DXVA2CreateDirect3DDeviceManager9",
   "evr_test": "AMD64 PE: unresolved import dxva2.dll!DXVA2CreateDirect3DDeviceManager9",
   "faultrep_test": "AMD64 PE: unresolved import faultrep.dll!AddERExcludedApplicationA",
-  "gdiplus_test": "AMD64 PE: unresolved import gdiplus.dll!GdipAddPathArc",
-  "geolocation_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "graphicscapture_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
   "hlink_test": "AMD64 PE: unresolved import hlink.dll!HlinkClone",
   "httpapi_test": "AMD64 PE: unresolved import httpapi.dll!HttpAddUrl",
-  "hvsimanagementapi_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
   "iccvid_test": "AMD64 PE: unresolved import msvfw32.dll!ICClose",
   "icmui_test": "AMD64 PE: unresolved import icmui.dll!SetupColorMatchingW",
-  "iertutil_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
   "imagehlp_test": "AMD64 PE: unresolved import imagehlp.dll!BindImageEx",
   "inetcomm_test": "AMD64 PE: unresolved import inetcomm.dll!MimeOleCreateMessage",
   "inetmib1_test": "AMD64 PE: unresolved import snmpapi.dll!SnmpUtilOidCmp",
@@ -289,7 +294,7 @@
   "qcap_test": "AMD64 PE: unresolved import msvfw32.dll!ICInstall",
   "quartz_test": "AMD64 PE: unresolved import d3d9.dll!Direct3DCreate9",
   "qwave_test": "AMD64 PE: unresolved import qwave.dll!QOSCloseHandle",
-  "rometadata_test": "AMD64 PE: unresolved import combase.dll!RoInitialize",
+  "rometadata_test": "AMD64 PE: unresolved import rometadata.dll!MetaDataGetDispenser",
   "rtworkq_test": "AMD64 PE: unresolved import rtworkq.dll!RtwqAllocateWorkQueue",
   "shlwapi_test": "AMD64 PE: unresolved import mlang.dll!LcidToRfc1766A",
   "slc_test": "AMD64 PE: unresolved import slc.dll!SLGetWindowsInformationDWORD",
@@ -298,40 +303,10 @@
   "t2embed_test": "AMD64 PE: unresolved import t2embed.dll!TTGetEmbeddingType",
   "tapi32_test": "AMD64 PE: unresolved import tapi32.dll!lineInitialize",
   "tdh_test": "AMD64 PE: unresolved import tdh.dll!TdhEnumerateProviders",
-  "threadpoolwinrt_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "twinapi.appcore_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "vccorlib140_test": "AMD64 PE: unresolved import combase.dll!CoRegisterInitializeSpy",
-  "vulkan-1_test": "AMD64 PE: unresolved import vulkan-1.dll!vkAcquireNextImage2KHR",
   "webservices_test": "AMD64 PE: unresolved import webservices.dll!WsAcceptChannel",
   "wer_test": "AMD64 PE: unresolved import wer.dll!WerAddExcludedApplication",
   "wevtapi_test": "AMD64 PE: unresolved import wevtapi.dll!EvtClose",
   "win32u_test": "AMD64 PE: unresolved import d3d9.dll!Direct3DCreate9Ex",
-  "windows.applicationmodel_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.devices.bluetooth_test": "AMD64 PE: unresolved import combase.dll!RoActivateInstance",
-  "windows.devices.enumeration_test": "AMD64 PE: unresolved import combase.dll!CoTaskMemFree",
-  "windows.devices.usb_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.gaming.input_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.gaming.ui.gamebar_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.globalization_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.media.devices_test": "AMD64 PE: unresolved import combase.dll!CoCreateInstance",
-  "windows.media.mediacontrol_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.media.playback.backgroundmediaplayer_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.media.playback.mediaplayer_test": "AMD64 PE: unresolved import combase.dll!RoActivateInstance",
-  "windows.media.speech_test": "AMD64 PE: unresolved import combase.dll!RoActivateInstance",
-  "windows.media_test": "AMD64 PE: unresolved import combase.dll!RoActivateInstance",
-  "windows.networking.connectivity_test": "AMD64 PE: unresolved import combase.dll!CoCreateInstance",
-  "windows.networking.hostname_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.perception.stub_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.security.authentication.onlineid_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.security.credentials.ui.userconsentverifier_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.storage.applicationdata_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.storage_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.system.profile.systemid_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.system.profile.systemmanufacturers_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.ui.core.textinput_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.ui.xaml_test": "AMD64 PE: unresolved import combase.dll!RoGetActivationFactory",
-  "windows.ui_test": "AMD64 PE: unresolved import combase.dll!RoActivateInstance",
-  "windows.web_test": "AMD64 PE: unresolved import combase.dll!RoActivateInstance",
   "windowscodecs_test": "AMD64 PE: unresolved import windowscodecs.dll!IWICBitmapFrameEncode_WriteSource_Proxy",
   "windowscodecsext_test": "AMD64 PE: unresolved import windowscodecsext.dll!WICCreateColorTransform_Proxy",
   "wing32_test": "AMD64 PE: unresolved import wing32.dll!WinGCreateBitmap",
@@ -467,16 +442,27 @@
    "failures": 0,
    "service": "kernel32.dll!GetExitCodeProcess"
   },
+  "combase_test:roapi": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "combase_test:string": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
   "comcat_test:comcat": {
    "state": "crash",
    "executed": 0,
    "failures": 0
   },
   "comctl32_test:animate": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!MsgWaitForMultipleObjects"
+   "state": "failed",
+   "executed": 16,
+   "failures": 6
   },
   "comctl32_test:button": {
    "state": "unimplemented",
@@ -488,7 +474,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "user32.dll!GetComboBoxInfo"
+   "service": "kernel32.dll!FindActCtxSectionStringA"
   },
   "comctl32_test:datetime": {
    "state": "unimplemented",
@@ -561,7 +547,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "user32.dll!MsgWaitForMultipleObjects"
+   "service": "kernel32.dll!FindActCtxSectionStringA"
   },
   "comctl32_test:propsheet": {
    "state": "crash",
@@ -569,10 +555,9 @@
    "failures": 0
   },
   "comctl32_test:rebar": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!EnumFontFamiliesA"
+   "state": "failed",
+   "executed": 21,
+   "failures": 16
   },
   "comctl32_test:static": {
    "state": "unimplemented",
@@ -587,8 +572,8 @@
   },
   "comctl32_test:subclass": {
    "state": "failed",
-   "executed": 67,
-   "failures": 41
+   "executed": 296,
+   "failures": 100
   },
   "comctl32_test:syslink": {
    "state": "unimplemented",
@@ -617,7 +602,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "user32.dll!MsgWaitForMultipleObjects"
+   "service": "kernel32.dll!FindActCtxSectionStringA"
   },
   "comctl32_test:trackbar": {
    "state": "unimplemented",
@@ -626,10 +611,9 @@
    "service": "user32.dll!SetWinEventHook"
   },
   "comctl32_test:treeview": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!ScrollWindowEx"
+   "failures": 0
   },
   "comctl32_test:updown": {
    "state": "unimplemented",
@@ -638,22 +622,19 @@
    "service": "user32.dll!SetWinEventHook"
   },
   "comdlg32_test:filedlg": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "comdlg32.dll!PrintDlgA"
+   "failures": 0
   },
   "comdlg32_test:finddlg": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "comdlg32.dll!FindTextA"
+   "state": "failed",
+   "executed": 43,
+   "failures": 20
   },
   "comdlg32_test:fontdlg": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "comdlg32.dll!ChooseFontA"
+   "state": "failed",
+   "executed": 8,
+   "failures": 5
   },
   "comdlg32_test:itemdlg": {
    "state": "crash",
@@ -661,10 +642,9 @@
    "failures": 0
   },
   "comdlg32_test:printdlg": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "comdlg32.dll!PageSetupDlgA"
+   "state": "failed",
+   "executed": 22,
+   "failures": 13
   },
   "comsvcs_test:comsvcs": {
    "state": "unimplemented",
@@ -788,6 +768,12 @@
    "executed": 0,
    "failures": 0
   },
+  "cryptowinrt_test:crypto": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
   "cryptui_test:cryptui": {
    "state": "clean",
    "executed": 0,
@@ -797,6 +783,18 @@
    "state": "skipped",
    "executed": 0,
    "failures": 0
+  },
+  "dataexchange_test:dataexchange": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "dbgeng_test:dbgeng": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "dbgeng.dll!DebugCreate"
   },
   "dbghelp_test:dbghelp": {
    "state": "unimplemented",
@@ -936,34 +934,29 @@
    "failures": 0
   },
   "dsound_test:capture": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dsound.dll!DirectSoundCaptureCreate"
+   "state": "failed",
+   "executed": 6,
+   "failures": 4
   },
   "dsound_test:ds3d": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dsound.dll!DirectSoundEnumerateA"
+   "state": "clean",
+   "executed": 1,
+   "failures": 0
   },
   "dsound_test:ds3d8": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dsound.dll!DirectSoundEnumerateA"
+   "state": "clean",
+   "executed": 1,
+   "failures": 0
   },
   "dsound_test:dsound": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!MsgWaitForMultipleObjects"
+   "failures": 0
   },
   "dsound_test:dsound8": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!MsgWaitForMultipleObjects"
+   "failures": 0
   },
   "dsound_test:duplex": {
    "state": "crash",
@@ -987,10 +980,9 @@
    "failures": 0
   },
   "dwmapi_test:dwmapi": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dwmapi.dll!DwmGetWindowAttribute"
+   "state": "failed",
+   "executed": 6,
+   "failures": 1
   },
   "dwrite_test:analyzer": {
    "state": "crash",
@@ -1091,16 +1083,15 @@
    "failures": 0
   },
   "gdi32_test:bitmap": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!CreateDIBitmap"
+   "failures": 0
   },
   "gdi32_test:brush": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "gdi32.dll!CreateHatchBrush"
+   "service": "gdi32.dll!FixBrushOrgEx"
   },
   "gdi32_test:clipping": {
    "state": "unimplemented",
@@ -1112,19 +1103,19 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "gdi32.dll!CreateDCA"
+   "service": "gdi32.dll!GetMiterLimit"
   },
   "gdi32_test:dib": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "gdi32.dll!CreatePalette"
+   "service": "gdi32.dll!SetBoundsRect"
   },
   "gdi32_test:font": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "gdi32.dll!EnumFontFamiliesA"
+   "service": "gdi32.dll!GetGlyphIndicesW"
   },
   "gdi32_test:gdiobj": {
    "state": "crash",
@@ -1143,22 +1134,20 @@
    "service": "gdi32.dll!GetICMProfileA"
   },
   "gdi32_test:mapping": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!ModifyWorldTransform"
+   "state": "failed",
+   "executed": 124,
+   "failures": 27
   },
   "gdi32_test:metafile": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "gdi32.dll!GetCharWidthA"
+   "service": "gdi32.dll!BeginPath"
   },
   "gdi32_test:palette": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!CreatePalette"
+   "state": "failed",
+   "executed": 1618,
+   "failures": 535
   },
   "gdi32_test:path": {
    "state": "unimplemented",
@@ -1167,10 +1156,86 @@
    "service": "gdi32.dll!BeginPath"
   },
   "gdi32_test:pen": {
+   "state": "failed",
+   "executed": 522,
+   "failures": 112
+  },
+  "gdiplus_test:brush": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "gdi32.dll!CreatePenIndirect"
+   "service": "gdiplus.dll!GdipCreateLineBrushFromRectWithAngle"
+  },
+  "gdiplus_test:customlinecap": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipCreateCustomLineCap"
+  },
+  "gdiplus_test:font": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipNewInstalledFontCollection"
+  },
+  "gdiplus_test:graphics": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipTransformPoints"
+  },
+  "gdiplus_test:graphicspath": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipGetPathData"
+  },
+  "gdiplus_test:image": {
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
+  },
+  "gdiplus_test:matrix": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipIsMatrixEqual"
+  },
+  "gdiplus_test:metafile": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipRecordMetafile"
+  },
+  "gdiplus_test:pathiterator": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipCreatePathIter"
+  },
+  "gdiplus_test:pen": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipGetPenDashArray"
+  },
+  "gdiplus_test:region": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipGetRegionDataSize"
+  },
+  "gdiplus_test:stringformat": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdiplus.dll!GdipGetStringFormatDigitSubstitution"
+  },
+  "geolocation_test:geolocator": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
   },
   "glu32_test:glu": {
    "state": "unimplemented",
@@ -1178,16 +1243,27 @@
    "failures": 0,
    "service": "glu32.dll!gluScaleImage"
   },
-  "hid_test:device": {
+  "graphicscapture_test:graphicscapture": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "setupapi.dll!SetupDiGetClassDevsW"
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "hid_test:device": {
+   "state": "clean",
+   "executed": 0,
+   "failures": 0
   },
   "hnetcfg_test:policy": {
    "state": "skipped",
    "executed": 0,
    "failures": 0
+  },
+  "hvsimanagementapi_test:isolation": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
   },
   "ieframe_test:ie": {
    "state": "failed",
@@ -1203,6 +1279,12 @@
    "state": "crash",
    "executed": 0,
    "failures": 0
+  },
+  "iertutil_test:iertutil": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
   },
   "imm32_test:imm32": {
    "state": "unimplemented",
@@ -1707,10 +1789,9 @@
    "failures": 0
   },
   "msvcr120_test:msvcr120": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "msvcr120.dll!_dpcomp"
+   "failures": 0
   },
   "msvcrt_test:cpp": {
    "state": "crash",
@@ -1729,16 +1810,15 @@
    "service": "msvcrt.dll!_makepath"
   },
   "msvcrt_test:environ": {
-   "state": "unimplemented",
-   "executed": 2,
-   "failures": 0,
-   "service": "msvcrt.dll!system"
+   "state": "failed",
+   "executed": 102,
+   "failures": 25
   },
   "msvcrt_test:file": {
    "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "msvcrt.dll!_spawnvp"
+   "executed": 7,
+   "failures": 6,
+   "service": "advapi32.dll!RegOpenCurrentUser"
   },
   "msvcrt_test:heap": {
    "state": "failed",
@@ -1755,7 +1835,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "msvcrt.dll!_tempnam"
+   "service": "msvcrt.dll!_beginthread"
   },
   "msvcrt_test:printf": {
    "state": "unimplemented",
@@ -1777,7 +1857,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "msvcrt.dll!_swab"
+   "service": "msvcrt.dll!_getmbcp"
   },
   "msvcrt_test:time": {
    "state": "unimplemented",
@@ -2061,8 +2141,8 @@
   },
   "ole32_test:dragdrop": {
    "state": "failed",
-   "executed": 370,
-   "failures": 286
+   "executed": 574,
+   "failures": 418
   },
   "ole32_test:errorinfo": {
    "state": "clean",
@@ -2235,7 +2315,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "user32.dll!WaitForInputIdle"
+   "service": "psapi.dll!GetPerformanceInfo"
   },
   "pstorec_test:pstorec": {
    "state": "skipped",
@@ -2425,10 +2505,9 @@
    "failures": 0
   },
   "sapi_test:tts": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!MsgWaitForMultipleObjects"
+   "failures": 0
   },
   "sc.exe_test:sc": {
    "state": "clean",
@@ -2533,7 +2612,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "user32.dll!SetWindowsHookExA"
+   "service": "setupapi.dll!InstallHinfSectionW"
   },
   "setupapi_test:misc": {
    "state": "unimplemented",
@@ -2628,10 +2707,9 @@
    "failures": 0
   },
   "shell32_test:shellole": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!GetWindowInfo"
+   "failures": 0
   },
   "shell32_test:shellpath": {
    "state": "unimplemented",
@@ -2700,6 +2778,12 @@
    "executed": 0,
    "failures": 0
   },
+  "threadpoolwinrt_test:threadpool": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
   "timeout.exe_test:timeout": {
    "state": "unimplemented",
    "executed": 0,
@@ -2711,6 +2795,12 @@
    "executed": 1,
    "failures": 0
   },
+  "twinapi.appcore_test:twinapi": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
   "ucrtbase_test:cpp": {
    "state": "crash",
    "executed": 0,
@@ -2718,14 +2808,14 @@
   },
   "ucrtbase_test:environ": {
    "state": "failed",
-   "executed": 82,
-   "failures": 23
+   "executed": 93,
+   "failures": 27
   },
   "ucrtbase_test:file": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ucrtbase.dll!freopen"
+   "service": "ucrtbase.dll!_mktemp_s"
   },
   "ucrtbase_test:misc": {
    "state": "unimplemented",
@@ -2734,10 +2824,9 @@
    "service": "ucrtbase.dll!_ltoa_s"
   },
   "ucrtbase_test:printf": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "ucrtbase.dll!fgetws"
+   "state": "failed",
+   "executed": 1938,
+   "failures": 726
   },
   "ucrtbase_test:scanf": {
    "state": "failed",
@@ -2814,44 +2903,41 @@
   },
   "user32_test:clipboard": {
    "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!MsgWaitForMultipleObjectsEx"
+   "executed": 8,
+   "failures": 4,
+   "service": "user32.dll!InSendMessageEx"
   },
   "user32_test:combo": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!GetComboBoxInfo"
-  },
-  "user32_test:cursoricon": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!CopyImage"
-  },
-  "user32_test:dce": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!WindowFromDC"
-  },
-  "user32_test:dde": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!DdeInitializeA"
-  },
-  "user32_test:dialog": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!SetWindowsHookExA"
-  },
-  "user32_test:edit": {
    "state": "crash",
    "executed": 0,
    "failures": 0
+  },
+  "user32_test:cursoricon": {
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
+  },
+  "user32_test:dce": {
+   "state": "failed",
+   "executed": 204,
+   "failures": 68
+  },
+  "user32_test:dde": {
+   "state": "unimplemented",
+   "executed": 16,
+   "failures": 0,
+   "service": "user32.dll!DdeAccessData"
+  },
+  "user32_test:dialog": {
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
+  },
+  "user32_test:edit": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdi32.dll!GdiGetCharDimensions"
   },
   "user32_test:generated": {
    "state": "clean",
@@ -2862,7 +2948,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "user32.dll!OpenInputDesktop"
+   "service": "user32.dll!SetDoubleClickTime"
   },
   "user32_test:listbox": {
    "state": "unimplemented",
@@ -2874,13 +2960,13 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "user32.dll!InsertMenuItemA"
+   "service": "user32.dll!LoadMenuIndirectA"
   },
   "user32_test:monitor": {
    "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!CreateDCA"
+   "executed": 40,
+   "failures": 24,
+   "service": "user32.dll!SetUserObjectInformationW"
   },
   "user32_test:msg": {
    "state": "unimplemented",
@@ -2894,28 +2980,24 @@
    "failures": 42
   },
   "user32_test:scroll": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!EnableScrollBar"
+   "failures": 0
   },
   "user32_test:static": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!MsgWaitForMultipleObjects"
+   "state": "failed",
+   "executed": 362,
+   "failures": 45
   },
   "user32_test:sysparams": {
-   "state": "unimplemented",
+   "state": "timeout",
    "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!TranslateCharsetInfo"
+   "failures": 0
   },
   "user32_test:text": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!GetTabbedTextExtentA"
+   "state": "failed",
+   "executed": 860,
+   "failures": 85
   },
   "user32_test:uitools": {
    "state": "unimplemented",
@@ -2924,22 +3006,20 @@
    "service": "user32.dll!SubtractRect"
   },
   "user32_test:win": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!SetWindowsHookExA"
+   "failures": 0
   },
   "user32_test:winstation": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "user32.dll!GetProcessWindowStation"
+   "service": "user32.dll!EnumDesktopsA"
   },
   "user32_test:wsprintf": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!CharLowerA"
+   "state": "failed",
+   "executed": 58,
+   "failures": 3
   },
   "userenv_test:userenv": {
    "state": "unimplemented",
@@ -2957,7 +3037,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "uxtheme.dll!IsThemePartDefined"
+   "service": "uxtheme.dll!GetWindowTheme"
   },
   "vbscript_test:caller": {
    "state": "crash",
@@ -2975,6 +3055,11 @@
    "failures": 0
   },
   "vbscript_test:vbscript": {
+   "state": "skipped",
+   "executed": 0,
+   "failures": 0
+  },
+  "vccorlib140_test:vccorlib": {
    "state": "skipped",
    "executed": 0,
    "failures": 0
@@ -3005,6 +3090,12 @@
    "executed": 0,
    "failures": 0
   },
+  "vulkan-1_test:vulkan": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "vulkan-1.dll!vkCreateWin32SurfaceKHR"
+  },
   "wbemdisp_test:wbemdisp": {
    "state": "crash",
    "executed": 0,
@@ -3025,6 +3116,161 @@
    "state": "skipped",
    "executed": 0,
    "failures": 0
+  },
+  "windows.applicationmodel_test:model": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.devices.bluetooth_test:bluetooth": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.devices.enumeration_test:devices": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.devices.usb_test:usb": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.gaming.input_test:input": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.gaming.ui.gamebar_test:gamebar": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.globalization_test:globalization": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.media.devices_test:devices": {
+   "state": "skipped",
+   "executed": 0,
+   "failures": 0
+  },
+  "windows.media.mediacontrol_test:mediacontrol": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.media.playback.backgroundmediaplayer_test:playback": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.media.playback.mediaplayer_test:mediaplayer": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.media.speech_test:speech": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.media_test:media": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.networking.connectivity_test:connectivity": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.networking.hostname_test:hostname": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.perception.stub_test:perception": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.security.authentication.onlineid_test:onlineid": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.security.credentials.ui.userconsentverifier_test:verifier": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.storage.applicationdata_test:data": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.storage_test:storage": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.system.profile.systemid_test:systemid": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.system.profile.systemmanufacturers_test:smbios": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.ui.core.textinput_test:textinput": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.ui.xaml_test:xaml": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.ui_test:uisettings": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
+  },
+  "windows.web_test:web": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "combase.dll!WindowsCreateString"
   },
   "winhttp_test:notification": {
    "state": "unimplemented",
@@ -3260,9 +3506,9 @@
    "failures": 19
   },
   "xinput1_3_test:xinput": {
-   "state": "skipped",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 91,
+   "failures": 11
   }
  }
 }
