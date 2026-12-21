@@ -215,7 +215,9 @@ ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on
   The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
 - **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 237 units, about 85 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
 
-Current baseline, with all of the above merged (Win32 core, built-in Direct3D 9, the real-app blockers, and the Vulkan window-system exports): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 110 failed, 152 stopped at a missing service, 114 crashed and 2 timed out; 4,368,947 checks executed and 498,977 failed. Wine's vulkan unit now runs 1,208 checks instead of stopping at `vkCreateWin32SurfaceKHR`, and `d3d9_test` runs all four units to the end.
+Current baseline, after `feat/richedit-gdi` (RichEdit, GDI paths and text queries, DirectWrite interop): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 114 failed, 145 stopped at a missing service, 117 crashed and 2 timed out; 4,448,554 checks executed and 503,147 failed. gdi32 `path`, `dc`, `brush` and `font` and gdiplus `font` now run instead of stopping at a missing service; riched32 `editor` fails 224 of 828 checks (was 520 of 806). `gdi32:dib` and `gdi32:metafile` now crash in the test program after the services they used to stop at, and `msftedit:richole` crashes on the missing IRichEditOle.
+
+Previous baseline, with all of the above merged (Win32 core, built-in Direct3D 9, the real-app blockers, and the Vulkan window-system exports): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 110 failed, 152 stopped at a missing service, 114 crashed and 2 timed out; 4,368,947 checks executed and 498,977 failed. Wine's vulkan unit now runs 1,208 checks instead of stopping at `vkCreateWin32SurfaceKHR`, and `d3d9_test` runs all four units to the end.
 
 Baseline after the Win32 core work on `feat/win32-core` alone: WinRT strings, activation-context lookups, NT counted strings and SIDs, WinEvent hooks, shlwapi text, URL and path services, `SHGetDesktopFolder`, bind contexts and the running object table, RPC UUIDs, UTF-7, and the runner-fault fixes below. All 338 programs, two workers:
 
@@ -686,10 +688,38 @@ Games, from `artifacts/win64/games/run/P/Apps` cloned into a scratch prefix:
 - **Godot 4.3 GL:** exit 0, 2 presents.
 - **Godot's console wrapper:** exit 255. `SetInformationJobObject(JobObjectAssociateCompletionPortInformation)` fails with 50. It needs job completion ports that post `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`.
 - **Chocolate Doom:** libgomp and `_ismbblead` load. It reaches the game loop, but SDL's renderer reports a 0×0 texture limit (Direct3D 9). The close event opens its quit prompt.
-- **GZDoom:** "Could not load riched20.dll". There is no RichEdit control.
+- **GZDoom:** "Could not load riched20.dll". There is no RichEdit control. (Fixed on `feat/richedit-gdi`, below.)
 - **DDNet:**
   - The default private network refuses its 0.0.0.0 UDP bind (`loopback.cpp`), so DDNet reports that it could not open the network client.
   - With `--network host` it creates a Vulkan context and stops at `vkGetPhysicalDeviceSurfaceSupportKHR` (graphics worker).
+
+### RichEdit, GDI paths and DirectWrite interop (`feat/richedit-gdi`)
+
+GUI-side gaps that real programs reached, each with an owned fixture run in both engines by `surface.py` (`win64_gui_richedit`, `win64_gui_gdipaths`, `win64_gui_dwinterop`):
+
+| Area | Change |
+|---|---|
+| RichEdit | `riched20.dll` (RichEdit20W/A), `msftedit.dll` (RICHEDIT50W) and `riched32.dll` (RichEdit 1.0) are system DLLs; loading one registers its classes (`Gui::library_loaded`). `gui/richedit*.{hpp,cpp}` keep UTF-16 text with per-character CHARFORMAT2 and per-paragraph PARAFORMAT2 runs, multi-level undo/redo, find, word breaks and URL detection, and paint onto the window surface. Messages: the EM_* text, selection, line, scroll, limit, option and format messages, EM_STREAMIN/OUT for plain text and RTF (reader and writer written from the RTF 1.9.1 specification), EM_GET/SETTEXTEX, EM_SETEVENTMASK with EN_CHANGE, EN_UPDATE, EN_SELCHANGE, EN_MAXTEXT, EN_MSGFILTER, EN_REQUESTRESIZE and EN_LINK. RichEdit 1.0 keeps CR LF; 2.0 and later store CR and report CR LF. richedit.h packs its structures to 4 bytes, so `EDITSTREAM.pfnCallback` is at offset 12 |
+| GDI paths | `gui/gdi_paths.hpp`: BeginPath, EndPath, AbortPath, CloseFigure, StrokePath, FillPath, StrokeAndFillPath, PathToRegion, GetPath, FlattenPath, WidenPath, SelectClipPath, PolyDraw, AngleArc and the miter limit. Drawing calls inside a bracket record figures in logical coordinates; output reuses the existing pens, brushes, regions and clipping |
+| gdi32 text and misc | `gui/gdi_text_info.hpp`: GetTextCharsetInfo, GetTextCharset, GetFontLanguageInfo, GetFontUnicodeRanges, GetKerningPairs, GetGlyphIndices, GetTextExtent(Ex)PointI, CreateFontIndirectEx and related state. `gui/gdi_extras.hpp`: LineDDA, SetPixelV, ResetDC, FixBrushOrgEx, CreateScalableFontResource (fails: no font resources are installed). GetCharABCWidthsA/GetCharWidthA reject ranges above 0xff (ANSI is UTF-8) |
+| DirectWrite | `gui/dwrite_interop.{hpp,mm}`: GetGdiInterop, GetSystemFontCollection and rendering parameters; IDWriteGdiInterop (CreateFontFromLOGFONT, ConvertFontToLOGFONT, ConvertFontFaceToLOGFONT, CreateFontFaceFromHdc, CreateBitmapRenderTarget), IDWriteFont, IDWriteFontFace, IDWriteFontFamily/List, IDWriteFontCollection over the host families, IDWriteLocalizedStrings, and IDWriteBitmapRenderTarget, whose DrawGlyphRun blends host glyph coverage into its DIB section. Faces resolve like GDI's. Font files and tables stay on the host: GetFiles reports none and TryGetFontTable reports every table missing |
+| MPC-HC's path | shell32 `SHGetMalloc`; WH_CBT hooks receive HCBT_CREATEWND (MFC attaches `CFrameWnd` there; other CBT codes are not delivered); uxtheme `GetThemeSys*`, buffered paint and theme queries answer as classic mode |
+| GZDoom's path | kernel32 `GetConsoleProcessList` reports no console (error 6) |
+
+Programs, before → after this branch:
+
+- **GZDoom (`gzdoom-gl`):** "Could not load riched20.dll" → its RichEdit startup console works, it initializes OpenGL 4.1 (Metal), loads Freedoom and draws the title screen (over 1,000 GL frames in 60 s). The corpus run's scripted close then exits it with code 0.
+- **Graphviz `dot -Tsvg`:** exit 3 (`GetGdiInterop` E_NOTIMPL) → exit 0 with a correct SVG layout; Pango measures text through the interop (a 28-character label widens its node to rx 125). Pango warns that cairo cannot create a scaled font, because no font file is exposed; SVG output does not need one.
+- **MPC-HC:** `gdi32!GetTextCharsetInfo` → past `SHGetMalloc`, the CBT hook and uxtheme; it creates over 100 windows and reaches its message loop, then idles in `MsgWaitForMultipleObjectsEx` behind a modal MFC dialog that stays hidden, so the scripted close never finds a visible enabled main window (USER32 message core, not this branch). The corpus run times out.
+
+Wine units for the DLLs involved (baseline before → after): riched32 `editor` failed 520/806 → 224/828; riched20 `editor`, `richole`, `txtsrv` crash → crash (see the gaps below); msftedit `richole` failed 2/2 → crash; gdi32 `path` missing BeginPath → 825/1,975 failed; `dc` missing GetMiterLimit → 1,144/1,645; `brush` missing FixBrushOrgEx → 566/699; `font` missing GetGlyphIndicesW → 1,775/74,658; `metafile` missing BeginPath → crash in the test; `dib` missing SetBoundsRect → crash in the test; `mapping`, `palette`, `pen` unchanged; `clipping` still stops at SetMetaRgn and `icm` at GetICMProfileA; gdiplus `font` missing GetTextCharset → 152/610; dwrite `analyzer`, `font`, `layout` crash at start, as before.
+
+Known gaps:
+
+- **ITextServices, ITextDocument and IRichEditOle.** `CreateTextServices` returns E_NOTIMPL and EM_GETOLEINTERFACE returns no interface, so Wine's `riched20:richole`, `riched20:txtsrv` and `msftedit:richole` crash in the test program. Embedded objects, tables, bullets/numbering layout, and IME composition are not modelled; the clipboard messages do nothing.
+- **Superclassing a built-in control.** `GetClassInfo("RichEdit20A")` (or any built-in class) returns the USER32 sentinel procedure 0x5ffff. A superclass window that calls it directly faults, which ends `riched20:editor` after its scrollbar tests. Fixing this belongs to the USER32 core (a callable procedure per built-in class).
+- DirectWrite: no glyph outlines (`GetGlyphRunOutline`), custom collections, font files or loaders, text analyzer, or IDWriteFactory1+ interfaces; render-target transforms other than uniform scale draw unrotated glyphs.
+- GDI paths: WidenPath approximates joins and caps with a square per segment; Wine's `gdi32:path` runs 1,975 checks with 825 failures, mostly exact point lists.
 
 ## Vulkan and Direct3D (`feat/d3d`)
 

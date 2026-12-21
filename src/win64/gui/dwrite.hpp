@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -25,6 +26,8 @@ public:
     DirectWrite& operator=(const DirectWrite&) = delete;
 
     void bind(RegisterService service);
+    // gdi32 access for IDWriteGdiInterop and bitmap render targets.
+    void bind_gdi(std::function<Va(std::string_view, std::span<const Va>)> gdi);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
     Va live_objects() const;

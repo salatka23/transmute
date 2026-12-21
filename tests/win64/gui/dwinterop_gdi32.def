@@ -1,0 +1,9 @@
+LIBRARY GDI32.dll
+EXPORTS
+    CreateCompatibleDC
+    DeleteDC
+    SelectObject
+    DeleteObject
+    GetPixel
+    PatBlt
+    CreateFontIndirectW

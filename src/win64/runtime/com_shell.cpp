@@ -33,7 +33,7 @@ constexpr std::string_view exports[]{
     "SHGetIDListFromObject","SHParseDisplayName","SHGetNameFromIDList","SHGetPathFromIDListEx",
     "SHGetPathFromIDListW","SHGetPathFromIDListA","ILCreateFromPathW","ILCreateFromPathA",
     "ILGetSize","ILClone","ILFindLastID","ILCombine","ILRemoveLastID","ILIsEqual","ILIsParent","ILFree",
-    "SHGetDesktopFolder"
+    "SHGetDesktopFolder","SHGetMalloc"
 };
 
 String input(Call& c,Va address,bool narrow=false) {
@@ -702,6 +702,13 @@ std::optional<Va> Com::shell(std::string_view name,Call& c) {
     if (name=="SHCreateShellItemArrayFromIDLists" || name=="SHCreateShellItemArrayFromShellItem")
         return dialog_call(name,c);
     if (name.starts_with("Drag") && shell_supports(name)) return drop_files(name,c);
+    if (name=="SHGetMalloc") {
+        // The shell allocator is the task allocator (CoGetMalloc(MEMCTX_TASK)).
+        const std::array<Va,2> args{1,c.arg(0)};
+        Call task(c.memory,args);
+        try { return allocator("CoGetMalloc",task); }
+        catch (const MemoryFault&) { return bad_pointer; }
+    }
     if (name=="SHCreateStdEnumFmtEtc") return clipboard_call(name,c,0);
     if (!name.starts_with(prefix) && !shell_supports(name)) return std::nullopt;
     const auto simple=name.starts_with("IL") || name.starts_with("SHGetPathFromIDList") ||

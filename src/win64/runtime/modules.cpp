@@ -65,6 +65,7 @@ bool system_library(std::string_view name) {
         "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
         "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll",
+        "riched20.dll", "msftedit.dll", "riched32.dll",
         // The Vulkan loader, thunked to the host's MoltenVK.
         "vulkan-1.dll"
     };
@@ -270,6 +271,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         modules_.emplace(base,std::move(mod));
         names_.emplace(name,base);
         native_resources(base,name);
+        gui_.library_loaded(name);
         link(modules_.at(base));
         return base;
     }

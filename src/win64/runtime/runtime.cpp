@@ -83,6 +83,10 @@ Runtime::Runtime(Launch options)
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
+    dwrite_.bind_gdi([this](std::string_view name, std::span<const Va> args) {
+        Call call(memory_, args);
+        return gui_.dispatch(name, call).value_or(0);
+    });
     graphics_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                   std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);

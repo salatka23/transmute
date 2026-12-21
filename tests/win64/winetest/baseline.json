@@ -1,7 +1,7 @@
 {
  "wine": "wine=11.0 bison=3.8.2 llvm=clang version 21.1.8 (https://github.com/llvm/llvm-project 2078da43e25a4623cab2d0d60decddf709aaea28)",
  "engine": "jit",
- "timeout": 90,
+ "timeout": 90.0,
  "quick": [
   "advapi32_test:cred",
   "advapi32_test:crypt_lmhash",
@@ -11,8 +11,8 @@
   "cmd.exe_test:batch",
   "cmd.exe_test:directory",
   "combase_test:string",
-  "comctl32_test:button",
   "comctl32_test:datetime",
+  "comctl32_test:listbox",
   "comctl32_test:mru",
   "comdlg32_test:finddlg",
   "comdlg32_test:fontdlg",
@@ -62,12 +62,12 @@
   "fusion_test:asmname",
   "gameux_test:gameexplorer",
   "gameux_test:gamestatistics",
+  "gdi32_test:brush",
   "gdi32_test:generated",
   "gdi32_test:mapping",
-  "gdi32_test:pen",
   "gdiplus_test:matrix",
-  "gdiplus_test:metafile",
   "gdiplus_test:pathiterator",
+  "gdiplus_test:pen",
   "geolocation_test:geolocator",
   "graphicscapture_test:graphicscapture",
   "hid_test:device",
@@ -101,10 +101,9 @@
   "mscoree_test:metahost",
   "mscoree_test:mscoree",
   "msctf_test:inputprocessor",
-  "msftedit_test:richole",
   "mshtml_test:events",
-  "mshtml_test:htmldoc",
   "mshtml_test:htmllocation",
+  "mshtml_test:style",
   "mspatcha_test:apply_patch",
   "msscript.ocx_test:msscript",
   "msvcirt_test:msvcirt",
@@ -120,12 +119,12 @@
   "msvcp90_test:misc",
   "msvcp90_test:string",
   "msvcrt_test:data",
-  "msvcrt_test:environ",
+  "msvcrt_test:heap",
   "msvcrt_test:signal",
   "msvcrtd_test:debug",
-  "msxml3_test:domdoc",
   "msxml3_test:saxreader",
   "msxml3_test:xmldoc",
+  "msxml3_test:xmlparser",
   "msxml4_test:domdoc",
   "msxml4_test:schema",
   "msxml6_test:domdoc",
@@ -136,8 +135,8 @@
   "netcfgx_test:netcfgx",
   "netprofm_test:list",
   "ntdll_test:generated",
-  "ntdll_test:large_int",
   "ntdll_test:pipe",
+  "ntdll_test:rtlbitmap",
   "ole32_test:dragdrop",
   "ole32_test:errorinfo",
   "oleacc_test:main",
@@ -146,16 +145,16 @@
   "oledb32_test:convert",
   "opcservices_test:opcservices",
   "pstorec_test:pstorec",
-  "qedit_test:mediadet",
   "qedit_test:nullrenderer",
   "qedit_test:samplegrabber",
+  "qedit_test:timeline",
   "qmgr_test:enum_files",
   "qmgr_test:enum_jobs",
-  "qmgr_test:file",
+  "qmgr_test:qmgr",
   "rasapi32_test:rasapi",
-  "reg.exe_test:add",
   "reg.exe_test:copy",
-  "reg.exe_test:delete",
+  "reg.exe_test:export",
+  "reg.exe_test:query",
   "regedit.exe_test:regedit",
   "riched32_test:editor",
   "rpcrt4_test:generated",
@@ -172,9 +171,9 @@
   "shell32_test:ebrowser",
   "shell32_test:generated",
   "shell32_test:string",
-  "shlwapi_test:assoc",
   "shlwapi_test:clist",
   "shlwapi_test:generated",
+  "shlwapi_test:shreg",
   "spoolss_test:spoolss",
   "sti_test:sti",
   "tasklist.exe_test:tasklist",
@@ -188,10 +187,10 @@
   "uianimation_test:uianimation",
   "urlmon_test:generated",
   "urlmon_test:misc",
-  "urlmon_test:protocol",
+  "urlmon_test:sec_mgr",
   "user32_test:generated",
+  "user32_test:resource",
   "user32_test:uitools",
-  "user32_test:wsprintf",
   "vbscript_test:createobj",
   "vbscript_test:run",
   "vbscript_test:vbscript",
@@ -229,7 +228,7 @@
   "windows.web_test:web",
   "wininet_test:ftp",
   "wininet_test:generated",
-  "wininet_test:http",
+  "wininet_test:internet",
   "winmm_test:capture",
   "winmm_test:generated",
   "winmm_test:mixer",
@@ -1134,10 +1133,9 @@
    "failures": 0
   },
   "gdi32_test:brush": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!FixBrushOrgEx"
+   "state": "failed",
+   "executed": 699,
+   "failures": 566
   },
   "gdi32_test:clipping": {
    "state": "unimplemented",
@@ -1146,22 +1144,19 @@
    "service": "gdi32.dll!SetMetaRgn"
   },
   "gdi32_test:dc": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!GetMiterLimit"
+   "state": "failed",
+   "executed": 1645,
+   "failures": 1144
   },
   "gdi32_test:dib": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!SetBoundsRect"
+   "failures": 0
   },
   "gdi32_test:font": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!GetGlyphIndicesW"
+   "state": "failed",
+   "executed": 74658,
+   "failures": 1775
   },
   "gdi32_test:gdiobj": {
    "state": "crash",
@@ -1185,10 +1180,9 @@
    "failures": 27
   },
   "gdi32_test:metafile": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!BeginPath"
+   "failures": 0
   },
   "gdi32_test:palette": {
    "state": "failed",
@@ -1196,10 +1190,9 @@
    "failures": 535
   },
   "gdi32_test:path": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!BeginPath"
+   "state": "failed",
+   "executed": 1975,
+   "failures": 825
   },
   "gdi32_test:pen": {
    "state": "failed",
@@ -1217,10 +1210,9 @@
    "failures": 0
   },
   "gdiplus_test:font": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "gdi32.dll!GetTextCharset"
+   "state": "failed",
+   "executed": 610,
+   "failures": 152
   },
   "gdiplus_test:graphics": {
    "state": "unimplemented",
@@ -1379,7 +1371,7 @@
   "kernel32_test:change": {
    "state": "failed",
    "executed": 327,
-   "failures": 29
+   "failures": 35
   },
   "kernel32_test:codepage": {
    "state": "failed",
@@ -1670,9 +1662,9 @@
    "failures": 0
   },
   "msftedit_test:richole": {
-   "state": "failed",
-   "executed": 2,
-   "failures": 2
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
   },
   "mshtml_test:activex": {
    "state": "skipped",
@@ -2461,8 +2453,8 @@
   },
   "riched32_test:editor": {
    "state": "failed",
-   "executed": 806,
-   "failures": 520
+   "executed": 828,
+   "failures": 224
   },
   "rpcrt4_test:cstub": {
    "state": "unimplemented",
@@ -3108,7 +3100,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "uxtheme.dll!GetWindowTheme"
+   "service": "uxtheme.dll!EnableTheming"
   },
   "vbscript_test:caller": {
    "state": "crash",

@@ -48,7 +48,7 @@ constexpr Name kernel_names[]{
     "PathCchRemoveBackslashEx","PathCchAddBackslash","PathCchAddBackslashEx","PathCchFindExtension",
     "PathCchAppend","PathCchAppendEx","PathCchRemoveExtension","PathAllocCombine","PathAllocCanonicalize",
     "PathCchAddExtension","PathCchRenameExtension","PathCchStripPrefix","PathIsUNCEx",
-    "GetConsoleWindow","HeapSetInformation","SetHandleCount","Beep","SetThreadExecutionState",
+    "GetConsoleWindow","GetConsoleProcessList","HeapSetInformation","SetHandleCount","Beep","SetThreadExecutionState",
     "GlobalAddAtomA","GlobalAddAtomW","AddAtomA","AddAtomW","GlobalFindAtomA","GlobalFindAtomW",
     "FindAtomA","FindAtomW","GlobalGetAtomNameA","GlobalGetAtomNameW","GetAtomNameA","GetAtomNameW",
     "GlobalDeleteAtom","DeleteAtom","GetCommState","SetCommState","GetCommTimeouts","SetCommTimeouts",
@@ -494,6 +494,8 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         return table;
     }
     if (name == "GetConsoleWindow") return 0; // no host console window is exposed
+    // No guest console object exists, so no process is attached to one.
+    if (name == "GetConsoleProcessList") { c.error(6); return 0; }
     if (name == "SetHandleCount") return c.arg(0); // obsolete; reports the request
     // There is no audio output device. The calls complete without sound.
     if (name == "Beep" || name == "MessageBeep") return 1;

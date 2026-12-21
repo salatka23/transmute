@@ -1,6 +1,7 @@
 #include "win64/gui/dwrite.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/dwrite_interop.hpp"
 #include "win64/runtime/vm.hpp"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -540,8 +541,9 @@ struct DirectWrite::Impl {
     std::map<Va, Object> objects;
     std::array<Va, 3> tables{};
     Va shared{};
+    dwrite::Interop interop;
 
-    Impl(Memory& m, VirtualMemory& v) : memory(m), vm(v) {}
+    Impl(Memory& m, VirtualMemory& v) : memory(m), vm(v), interop(m, v) {}
     ~Impl() {
         for (const auto& [address, object] : objects) vm.release(address);
         for (auto table : tables) if (table) vm.release(table);
@@ -669,6 +671,9 @@ struct DirectWrite::Impl {
             return 0;
         }
         if (obj.kind == Factory) {
+            if (slot == 3) return interop.system_collection(c);
+            if (slot >= 10 && slot <= 12) return interop.rendering_params(c, slot);
+            if (slot == 17) return interop.gdi_interop(c);
             if (slot == 15) return make_format(c);
             if (slot == 18) return make_layout(c);
             return unsupported;
@@ -683,7 +688,13 @@ DirectWrite::~DirectWrite() = default;
 
 void DirectWrite::bind(RegisterService service) {
     std::lock_guard lock(impl_->mutex);
+    impl_->interop.bind(service);
     impl_->service = std::move(service);
+}
+
+void DirectWrite::bind_gdi(std::function<Va(std::string_view, std::span<const Va>)> gdi) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->interop.bind_gdi(std::move(gdi));
 }
 
 bool DirectWrite::supports(Name name) { return name == "DWriteCreateFactory"; }
@@ -693,6 +704,7 @@ std::optional<Va> DirectWrite::dispatch(Name name, Call& c) {
     std::lock_guard lock(impl_->mutex);
     @autoreleasepool {
         try {
+            if (dwrite::Interop::owns(name)) return impl_->interop.method(name, c);
             return supports(name) ? impl_->factory(c) : impl_->method(name, c);
         } catch (const Failure& error) { return error.code; }
         catch (const MemoryFault&) { return bad_pointer; }
@@ -702,7 +714,7 @@ std::optional<Va> DirectWrite::dispatch(Name name, Call& c) {
 
 Va DirectWrite::live_objects() const {
     std::lock_guard lock(impl_->mutex);
-    return impl_->objects.size();
+    return impl_->objects.size() + impl_->interop.live_objects();
 }
 
 std::optional<DirectWrite::Mask> DirectWrite::rasterize(Va layout, float scale) const {

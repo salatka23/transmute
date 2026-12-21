@@ -1,0 +1,24 @@
+LIBRARY GDI32.dll
+EXPORTS
+    BeginPath
+    EndPath
+    AbortPath
+    CloseFigure
+    StrokePath
+    FillPath
+    StrokeAndFillPath
+    PathToRegion
+    GetPath
+    FlattenPath
+    WidenPath
+    SelectClipPath
+    PolyDraw
+    PtInRegion
+    SelectClipRgn
+    ExtCreatePen
+    GetTextCharsetInfo
+    GetTextCharset
+    GetFontUnicodeRanges
+    GetGlyphIndicesW
+    GetFontLanguageInfo
+    Ellipse

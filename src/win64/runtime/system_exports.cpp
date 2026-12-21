@@ -7,6 +7,10 @@
 #include "win64/runtime/http_client.hpp"
 #include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
+#include "win64/gui/gdi_paths.hpp"
+#include "win64/gui/gdi_extras.hpp"
+#include "win64/gui/gdi_text_info.hpp"
+#include "win64/gui/richedit.hpp"
 #include "win64/gui/spooler.hpp"
 #include "win64/gui/accessibility.hpp"
 #include "win64/runtime/desktop_services.hpp"
@@ -101,7 +105,9 @@ Name gui_module(Name name) {
     if (contains(dialogs,name)) return "comdlg32.dll";
     if (spooler::supports(name)) return "winspool.drv";
     if (accessibility::supports(name)) return "oleacc.dll";
-    if (contains(gdi,name)) return "gdi32.dll";
+    if (contains(gdi,name) || gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) ||
+        gdi::extras::supports(name))
+        return "gdi32.dll";
     if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";
     if (name.starts_with("Imm")) return "imm32.dll";
     if (name.starts_with("Dwm")) return "dwmapi.dll";
@@ -215,6 +221,8 @@ bool Runtime::system_export(Name library, Name name) {
         name == "htons" || name == "htonl" ||
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
     if (Urls::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
+    if (richedit::supports(name))
+        return library == "riched20.dll" || (library == "msftedit.dll" && name.find("TextServices") != name.npos);
     if (Gui::supports(name)) return library == gui_module(name);
     if (name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx") return library == "user32.dll";
     if (Clipboard::supports(name) || name.starts_with("LoadString") || name.starts_with("Char") ||
