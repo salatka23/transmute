@@ -33,8 +33,8 @@ bool Platform::supports(std::string_view name) {
         "QueryDosDeviceA","QueryDosDeviceW",
         "GetThreadErrorMode","SetThreadErrorMode","OutputDebugStringA","OutputDebugStringW",
         "GetErrorMode","SetErrorMode","GetUserProfileDirectoryW","GetUserProfileDirectoryA",
-        "GetAdaptersAddresses","timeGetTime","LsaOpenPolicy","GetUserNameW","GetUserNameA",
-        "WinVerifyTrust","IsNetworkAlive","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
+        "timeGetTime","LsaOpenPolicy","GetUserNameW","GetUserNameA",
+        "WinVerifyTrust","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
         "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GlobalMemoryStatus","GetSystemTimeAsFileTime",
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
@@ -240,13 +240,6 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         while (!error_mode_.compare_exchange_weak(previous,
             (static_cast<unsigned>(c.arg(0)) & 0x8007u) | (previous & 4u))) {}
         return previous;
-    }
-    if (name == "GetAdaptersAddresses") {
-        const auto family = static_cast<unsigned>(c.arg(0));
-        if ((family != 0 && family != 2 && family != 23) || c.arg(2) || !c.arg(4)) return 87;
-        // The isolated guest has no network adapters.
-        m.write<unsigned>(c.arg(4),0);
-        return 232; // ERROR_NO_DATA
     }
     if (name == "GetUserProfileDirectoryW" || name == "GetUserProfileDirectoryA") {
         std::lock_guard lock(mutex_);
@@ -481,9 +474,8 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     // No Authenticode trust provider is registered. Never report success
     // for an unchecked file or display a host trust dialog.
     if (name == "WinVerifyTrust") return 0x800b0001u; // TRUST_E_PROVIDER_UNKNOWN
-    if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") {
-        // This guest currently has no network interface.
-        if (name == "IsNetworkAlive" && c.arg(0)) m.write<unsigned>(c.arg(0),0);
+    if (name == "IsDestinationReachableW") {
+        // No QoC probe of remote destinations is made.
         return fail(0);
     }
     if (name == "MulDiv") {

@@ -2,6 +2,7 @@
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/resolver.hpp"
 #include "win64/runtime/cert_store.hpp"
+#include "win64/runtime/interfaces.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/desktop_services.hpp"
@@ -346,9 +347,10 @@ struct SystemServices::Impl {
     RandomProviders random;
     EventProviders events;
     CertStores certificates;
+    Interfaces interfaces;
 
     Impl(Files& files, VirtualMemory& vm, Memory& memory, Network network)
-        : files(files), vm(vm), winsock(memory,vm,network), certificates(vm) {}
+        : files(files), vm(vm), winsock(memory,vm,network), certificates(vm), interfaces(vm,network) {}
 };
 
 SystemServices::SystemServices(Files& files, VirtualMemory& vm, Memory& memory, Network network)
@@ -433,7 +435,7 @@ bool SystemServices::supports(Name name) {
            name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
            RandomProviders::supports(name) || EventProviders::supports(name) || Winsock::supports(name) ||
-           CertStores::supports(name);
+           CertStores::supports(name) || Interfaces::supports(name);
 }
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
@@ -451,6 +453,8 @@ std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va 
         catch (const MemoryFault&) { return access_fault; }
     }
     if (library == "crypt32.dll" && CertStores::supports(name)) return impl_->certificates.dispatch(name, c);
+    if ((library == "iphlpapi.dll" || library == "sensapi.dll") && Interfaces::supports(name))
+        return impl_->interfaces.dispatch(name, c);
     if ((library == "ws2_32.dll" || library == "mswsock.dll") && Winsock::supports(name))
         return impl_->winsock.dispatch(name, c);
     return std::nullopt;

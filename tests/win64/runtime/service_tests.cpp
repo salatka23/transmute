@@ -1,5 +1,6 @@
 #include "win64/abi/call.hpp"
 #include "win64/runtime/automation.hpp"
+#include "win64/runtime/interfaces.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/text.hpp"
 #include "win64/runtime/vm.hpp"
@@ -187,7 +188,6 @@ int main() try {
             run(platform,"InterlockedFlushSList",{out})==scratch &&
             !run(platform,"InterlockedPopEntrySList",{out}),"SList order");
     require(run(platform,"WinVerifyTrust",{0,in,out})==0x800b0001u, "unknown provider must fail closed");
-    require(!run(platform,"IsNetworkAlive",{out}) && !memory.read<unsigned>(out),"isolated network");
     require(run(platform,"MulDiv",{18,96,96})==18 && run(platform,"MulDiv",{3,5,2})==8 &&
             run(platform,"MulDiv",{3,5,0xfffffffeu})==0xfffffff8u &&
             run(platform,"MulDiv",{0x7fffffffu,2,1})==UINT32_MAX && run(platform,"MulDiv",{1,2,0})==UINT32_MAX,
@@ -235,10 +235,53 @@ int main() try {
     auto before = run(platform,"GetTickCount64",{});
     const auto tick = run(platform,"timeGetTime",{});
     require(static_cast<unsigned>(tick-before) <= run(platform,"GetTickCount64",{})-before,"32-bit millisecond clock");
-    memory.write<unsigned>(scratch,0);
-    require(run(platform,"GetAdaptersAddresses",{0,0,0,0,scratch})==232 &&
-            run(platform,"GetAdaptersAddresses",{2,0,0,0,0})==87 &&
-            run(platform,"GetAdaptersAddresses",{999,0,0,0,scratch})==87,"offline IP adapter enumeration");
+    {
+        // Private network: one software loopback interface with 127.0.0.1/8.
+        Interfaces interfaces(vm,Network::Private);
+        constexpr Va block=0x20000;
+        memory.map(block,0x2000,Read|Write);
+        require(!run(interfaces,"IsNetworkAlive",{out}) && !memory.read<unsigned>(out),"isolated network");
+        memory.write<unsigned>(scratch,0);
+        require(run(interfaces,"GetAdaptersAddresses",{0,0,0,0,scratch})==111 &&
+                memory.read<unsigned>(scratch)>448 && memory.read<unsigned>(scratch)<0x2000 &&
+                run(interfaces,"GetAdaptersAddresses",{2,0,0,0,0})==87 &&
+                run(interfaces,"GetAdaptersAddresses",{999,0,0,0,scratch})==87,"adapter buffer probe");
+        require(run(interfaces,"GetAdaptersAddresses",{0,0,0,block,scratch})==0 &&
+                memory.read<unsigned>(block)==448 && memory.read<unsigned>(block+4)==1 &&
+                !memory.read<Va>(block+8) && memory.read<unsigned>(block+100)==24 &&
+                memory.read<unsigned>(block+104)==1 && memory.read<Va>(block+224)==0x18000000000000ull,
+                "loopback adapter");
+        const auto unicast=memory.read<Va>(block+24);
+        const auto address=memory.read<Va>(unicast+16);
+        require(unicast && !memory.read<Va>(unicast+8) && memory.read<unsigned>(unicast+24)==16 &&
+                memory.read<std::uint16_t>(address)==2 && memory.read<unsigned>(address+4)==0x0100007fu &&
+                memory.read<std::uint8_t>(unicast+56)==8,"loopback unicast address");
+        require(run(interfaces,"GetAdaptersAddresses",{23,0,0,block,scratch})==232,"no private IPv6 adapter");
+        memory.write<unsigned>(scratch,0x1000);
+        require(run(interfaces,"GetAdaptersInfo",{block,scratch})==232,"IPv4 adapter list omits loopback");
+        require(run(interfaces,"ConvertInterfaceIndexToLuid",{1,out})==0 &&
+                memory.read<Va>(out)==0x18000000000000ull &&
+                run(interfaces,"ConvertInterfaceIndexToLuid",{7,out})==2,"index to LUID");
+        memory.write<Va>(out,0x18000000000000ull);
+        require(run(interfaces,"ConvertInterfaceLuidToNameW",{out,block,10})==8 &&
+                run(interfaces,"ConvertInterfaceLuidToNameW",{out,block,257})==0 &&
+                memory.read<char16_t>(block)=='l' && memory.read<char16_t>(block+20)==0,"LUID to name");
+        memory.write(block,"loopback_0",11);
+        require(run(interfaces,"if_nametoindex",{block})==1 && run(interfaces,"if_indextoname",{1,block+64})==block+64 &&
+                !run(interfaces,"if_indextoname",{9,block+64}),"interface names");
+        require(run(interfaces,"GetIfTable2",{out})==0,"interface table");
+        const auto table=memory.read<Va>(out);
+        require(memory.read<unsigned>(table)==1 && memory.read<unsigned>(table+8+8)==1 &&
+                memory.read<unsigned>(table+8+1128)==24,"MIB_IF_ROW2 layout");
+        run(interfaces,"FreeMibTable",{table});
+        // SOCKADDR_INET destinations: loopback routes, everything else is unreachable.
+        memory.write(block,std::array<std::uint8_t,28>{2,0,0,0,127,0,0,9});
+        require(run(interfaces,"GetBestRoute2",{0,0,0,block,0,block+64,block+192})==0 &&
+                memory.read<unsigned>(block+64+8)==1 && memory.read<unsigned>(block+192+4)==0x0900007fu &&
+                memory.read<std::uint8_t>(block+64+40)==8,"loopback route");
+        memory.write(block,std::array<std::uint8_t,28>{2,0,0,0,192,0,2,1});
+        require(run(interfaces,"GetBestRoute2",{0,0,0,block,0,block+64,block+192})==1231,"no private route");
+    }
     constexpr char16_t profile[] = u"C:\\Users\\Transmute";
     require(!run(platform,"GetUserProfileDirectoryW",{token,0,scratch}) && error==122 &&
             memory.read<unsigned>(scratch)==std::size(profile),"query profile capacity");
