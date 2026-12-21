@@ -64,8 +64,12 @@ int stride(int width, int depth, int alignment = 32) {
 
 void check(const Header& info, bool palette = false) {
     const auto d = info.depth;
-    if (info.size != 40 || !valid(info.width, magnitude(info.height)) || info.planes != 1 ||
-        info.compression || !(d == 24 || d == 32 || (palette && (d == 1 || d == 4 || d == 8))))
+    // BITMAPV4HEADER and BITMAPV5HEADER extend the 40-byte header. 32-bit
+    // BI_BITFIELDS is read as the usual BGRA layout.
+    const bool sized = info.size == 40 || info.size == 108 || info.size == 124;
+    const bool packed = !info.compression || (info.compression == 3 && d == 32);
+    if (!sized || !valid(info.width, magnitude(info.height)) || info.planes != 1 ||
+        !packed || !(d == 24 || d == 32 || (palette && (d == 1 || d == 4 || d == 8))))
         throw Invalid{};
 }
 
@@ -527,6 +531,8 @@ struct Bitmaps::Impl {
         auto h = c.memory.read<Header>(c.arg(1));
         check(h, true);
         auto table = color_table(c.memory, c.arg(1), h);
+        h.size = 40;
+        h.compression = 0;
         auto id = create(h, nullptr, &c.memory);
         auto& section = object(id);
         if (!table.empty()) {
