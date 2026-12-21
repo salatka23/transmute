@@ -211,6 +211,7 @@ bool Runtime::system_export(Name library, Name name) {
         "__dllonexit","_onexit","atexit","_cexit","_c_exit","_isatty","_get_osfhandle","exit","_exit","_Exit","_endthreadex",
         "printf","puts","getenv","_wgetenv","_fileno"
     };
+    if (name == "__C_specific_handler" && library == "kernel32.dll") return true; // forwarded to ntdll
     if (contains(strings,name) || name == "__C_specific_handler") return crt || nt;
     if (contains(startup,name)) return crt;
     // The remaining classifications can use prefixes only after checking
