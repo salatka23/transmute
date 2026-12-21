@@ -27,6 +27,7 @@
 #include "win64/gui/message_box.hpp"
 #include "win64/gui/file_dialog.hpp"
 #include "win64/gui/regions.hpp"
+#include "win64/gui/spooler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -262,6 +263,7 @@ struct DcState {
     Va bitmap{};
     Va font{gdi::stock + 13}, pen{gdi::stock + 7}, brush{gdi::stock};
     gdi::Point brush_origin{};
+    Va palette{gdi::stock + 15}; // DEFAULT_PALETTE
 };
 
 struct Dc : DcState {
@@ -318,6 +320,10 @@ struct Gui::Impl {
     // Hatched and pattern brushes keep their LOGBRUSH style and data.
     struct Patterned { gdi::Pattern tile; Word style{}; Va data{}; };
     std::map<Va, Patterned> patterns;
+    // Logical palettes hold PALETTEENTRY values (red, green, blue, flags
+    // bytes). The display is true colour: realizing changes no pixels.
+    std::map<Va, std::vector<Word>> palettes;
+    std::set<Va> display_dcs;  // CreateDC/CreateIC screen DCs, freed by DeleteDC
     std::map<Va, Pen> pens;
     std::map<Va, gdi::Font> fonts;
     struct Chain {
@@ -399,6 +405,7 @@ struct Gui::Impl {
         pens.emplace(gdi::stock + 7, Pen{0, 1, 0, 0});
         pens.emplace(gdi::stock + 8, Pen{5, 1, 0, 0});
         brushes.emplace(gdi::stock + 18, 0xffffff);
+        palettes.emplace(gdi::stock + 15, std::vector<Word>(std::begin(static_colors), std::end(static_colors)));
         pens.emplace(gdi::stock + 19, Pen{0, 1, 0, 0});
     }
 
@@ -498,7 +505,7 @@ struct Gui::Impl {
 
     bool selected(Va object, const Dc* except = nullptr) const {
         auto using_object = [=](const DcState& state) {
-            return state.font == object || state.pen == object || state.brush == object ||
+            return state.font == object || state.pen == object || state.brush == object || state.palette == object ||
                    state.bitmap == object;
         };
         for (const auto& [id, dc] : dcs)
@@ -3631,6 +3638,146 @@ struct Gui::Impl {
         return desktop_dc;
     }
 
+    // The 20 static colours of the default and system palettes.
+    static constexpr Word static_colors[]{
+        0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xc0c0c0, 0xc0dcc0, 0xf0caa6,
+        0xf0fbff, 0xa4a0a0, 0x808080, 0x0000ff, 0x00ff00, 0x00ffff, 0xff0000, 0xff00ff, 0xffff00, 0xffffff,
+    };
+
+    static std::vector<Word> halftone() {
+        std::vector<Word> entries(std::begin(static_colors), std::begin(static_colors) + 10);
+        for (Word b = 0; b < 6; ++b) for (Word g = 0; g < 6; ++g) for (Word r = 0; r < 6; ++r)
+            entries.push_back(r * 51 | (g * 51) << 8 | (b * 51) << 16);
+        for (Word i = 1; i <= 20; ++i) { const Word v = i * 255 / 21; entries.push_back(v | v << 8 | v << 16); }
+        entries.insert(entries.end(), std::begin(static_colors) + 10, std::end(static_colors));
+        return entries;
+    }
+
+    // Palette objects and the palette, document and escape operations of
+    // a true-colour display DC. There are no printer DCs.
+    bool palette_request(std::string_view name, Call& c, Va& result) {
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        if (name == "CreatePalette") {
+            if (!c.arg(0)) return failed(87);
+            const auto version = c.memory.read<std::uint16_t>(c.arg(0));
+            const auto count = c.memory.read<std::uint16_t>(c.arg(0) + 2);
+            if (version != 0x300 || !count) return failed(87);
+            std::vector<Word> entries(count);
+            c.memory.read(c.arg(0) + 4, entries.data(), entries.size() * 4);
+            const auto id = handle();
+            palettes.emplace(id, std::move(entries));
+            return done(id);
+        }
+        if (name == "CreateHalftonePalette") {
+            if (c.arg(0) && !dcs.contains(c.arg(0))) return failed(6);
+            const auto id = handle();
+            palettes.emplace(id, halftone());
+            return done(id);
+        }
+        if (name == "GetPaletteEntries" || name == "SetPaletteEntries" || name == "AnimatePalette" ||
+            name == "ResizePalette" || name == "GetNearestPaletteIndex") {
+            auto it = palettes.find(c.arg(0));
+            if (it == palettes.end()) return failed(6, name == "GetNearestPaletteIndex" ? 0xffffffff : 0);
+            auto& entries = it->second;
+            if (name == "ResizePalette") {
+                const Word size = Word(c.arg(1));
+                if (!size || size > 1024 || c.arg(0) >= gdi::stock) return failed(87);
+                entries.resize(size);
+                return done(1);
+            }
+            if (name == "GetNearestPaletteIndex") {
+                const Word color = Word(c.arg(1)) & 0xffffff;
+                Word best = 0;
+                std::int64_t distance = INT64_MAX;
+                for (Word i = 0; i < entries.size(); ++i) {
+                    std::int64_t d = 0;
+                    for (unsigned shift : {0, 8, 16}) {
+                        const int delta = int((entries[i] >> shift) & 255) - int((color >> shift) & 255);
+                        d += delta * delta;
+                    }
+                    if (d < distance) { distance = d; best = i; }
+                }
+                return done(best);
+            }
+            const Word start = Word(c.arg(1)), count = Word(c.arg(2));
+            if (name == "GetPaletteEntries" && !c.arg(3)) return done(entries.size());
+            if (!c.arg(3) || start >= entries.size()) return done(0);
+            const Word n = std::min<Word>(count, Word(entries.size()) - start);
+            if (name == "GetPaletteEntries") {
+                c.memory.write(c.arg(3), entries.data() + start, n * 4);
+                return done(n);
+            }
+            if (c.arg(0) >= gdi::stock) return failed(87); // stock palettes are read-only
+            std::vector<Word> incoming(n);
+            c.memory.read(c.arg(3), incoming.data(), n * 4);
+            for (Word i = 0; i < n; ++i) {
+                // AnimatePalette replaces only PC_RESERVED entries.
+                if (name == "AnimatePalette" && !((entries[start + i] >> 24) & 1)) continue;
+                entries[start + i] = incoming[i];
+            }
+            return done(name == "AnimatePalette" ? 1 : n);
+        }
+        constexpr std::string_view per_dc[]{
+            "SelectPalette", "RealizePalette", "GetSystemPaletteEntries", "GetSystemPaletteUse",
+            "SetSystemPaletteUse", "UpdateColors", "StartDocW", "StartDocA", "EndDoc", "StartPage", "EndPage",
+            "AbortDoc", "SetAbortProc", "Escape", "ExtEscape"};
+        if (std::ranges::find(per_dc, name) == std::end(per_dc)) return false;
+        auto it = dcs.find(c.arg(0));
+        const bool document = name.starts_with("StartDoc") || name.starts_with("End") || name == "StartPage" ||
+                              name == "AbortDoc" || name == "SetAbortProc";
+        if (it == dcs.end()) return failed(6, document ? Va(-1) : name == "GetSystemPaletteUse" ? 0 : 0);
+        auto& dc = it->second;
+        if (name == "SelectPalette") {
+            if (!palettes.contains(c.arg(1))) return failed(6);
+            return done(std::exchange(dc.palette, c.arg(1)));
+        }
+        // No system palette entries change on a true-colour device.
+        if (name == "RealizePalette") return done(0);
+        if (name == "UpdateColors") return done(1);
+        if (name == "GetSystemPaletteUse") return done(1); // SYSPAL_STATIC
+        if (name == "SetSystemPaletteUse") return failed(87, 0); // SYSPAL_ERROR: no palette device
+        if (name == "GetSystemPaletteEntries") {
+            std::vector<Word> system(256);
+            std::copy_n(std::begin(static_colors), 10, system.begin());
+            std::copy_n(std::begin(static_colors) + 10, 10, system.end() - 10);
+            if (!c.arg(3)) return done(system.size());
+            const Word start = Word(c.arg(1)), count = Word(c.arg(2));
+            if (start >= system.size()) return done(0);
+            const Word n = std::min<Word>(count, Word(system.size()) - start);
+            c.memory.write(c.arg(3), system.data() + start, n * 4);
+            return done(n);
+        }
+        if (name == "Escape" || name == "ExtEscape") {
+            // QUERYESCSUPPORT reports every escape as unsupported; other
+            // escapes are not implemented by the display driver.
+            return done(0);
+        }
+        // Documents and pages exist only on printer DCs.
+        return failed(6, Va(-1)); // SP_ERROR
+    }
+
+    Va print_dialog(std::string_view name, Call& c) {
+        // There are no printers, so no device can be chosen or defaulted.
+        const bool extended = name.starts_with("PrintDlgEx");
+        const Word size = c.arg(0) ? c.memory.read<Word>(c.arg(0)) : 0;
+        const Word expected = extended ? 136 : name.starts_with("PrintDlg") ? 120 : 128;
+        if (!c.arg(0)) {
+            dialog_error = 0xffff; // CDERR_DIALOGFAILURE
+            return extended ? 0x80070057 : 0; // E_INVALIDARG
+        }
+        if (size != expected) {
+            dialog_error = 1; // CDERR_STRUCTSIZE
+            return extended ? 0x80070057 : 0;
+        }
+        if (extended) {
+            const Va owner = c.memory.read<Va>(c.arg(0) + 8);
+            if (!window(owner)) { dialog_error = 0; return 0x80070006; } // E_HANDLE
+        }
+        dialog_error = 0x1008; // PDERR_NODEFAULTPRN
+        return extended ? 0x80004005 : 0; // E_FAIL
+    }
+
     Va region_operation(std::string_view name, Call& c) {
         auto rect = [&](unsigned i) {
             return Rect{int(c.arg(i)), int(c.arg(i+1)), int(c.arg(i+2)), int(c.arg(i+3))};
@@ -4224,6 +4371,7 @@ struct Gui::Impl {
             switch (Word(c.arg(1))) {
             case 1: return dc.pen;
             case 2: return dc.brush;
+            case 5: return dc.palette; // OBJ_PAL
             case 6: return dc.font;
             case 7: return dc.bitmap ? dc.bitmap : dc.initial_bitmap;
             default: return fail(c, 87);
@@ -4481,6 +4629,7 @@ struct Gui::Impl {
         }
         if (name=="PostMessageW" || name=="PostMessageA")
             return post(c,c.arg(0),Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
+        if (auto spooled = spooler::dispatch(name, c)) return *spooled;
         if (offscreen::main_thread() && !gui_thread) gui_thread = c.thread_id();
         if (name=="PostThreadMessageW" || name=="PostThreadMessageA") {
             // Thread messages have no window. Only the GUI thread has a queue.
@@ -4511,6 +4660,7 @@ struct Gui::Impl {
         }
         if (name=="CommDlgExtendedError") return dialog_error;
         if (picker_call) return file_dialog(name,c);
+        if (name.starts_with("PrintDlg") || name.starts_with("PageSetupDlg")) return print_dialog(name, c);
         if (desktop::Display::supports(name)) return display_request(name, c);
         if (desktop::Awareness::supports(name)) return awareness.dispatch(name, c);
         if (name == "SetCursorPos" || name == "GetCursorPos" || name == "SetPhysicalCursorPos" ||
@@ -4581,6 +4731,26 @@ struct Gui::Impl {
             dc.initial_bitmap = dc.bitmap = bitmaps.create_default();
             dcs.emplace(id, std::move(dc));
             return id;
+        }
+        if (name == "CreateDCW" || name == "CreateDCA" || name == "CreateICW" || name == "CreateICA") {
+            // Only the display exists; every printer device name is unknown.
+            const bool wide = name.ends_with('W');
+            auto text = [&](unsigned i) -> std::u16string {
+                if (!c.arg(i)) return {};
+                auto value = wide ? c.wide(c.arg(i), 260) : utf16(c.narrow(c.arg(i), 260));
+                for (auto& ch : value) if (ch >= u'a' && ch <= u'z') ch -= 32;
+                return value;
+            };
+            const auto driver = text(0), device = text(1);
+            const bool display = driver == u"DISPLAY" || (driver.empty() && device == u"\\\\.\\DISPLAY1");
+            if (!display) return fail(c, driver.empty() && device.empty() ? 87 : 1801); // ERROR_INVALID_PRINTER_NAME
+            const auto id = acquire(c, desktop(), false);
+            display_dcs.insert(id);
+            return id;
+        }
+        if (name == "DeleteDC" && display_dcs.erase(c.arg(0))) {
+            dcs.erase(c.arg(0));
+            return 1;
         }
         if (name == "DeleteDC") {
             auto it = dcs.find(c.arg(0));
@@ -4700,7 +4870,7 @@ struct Gui::Impl {
         }
         if (name == "GetStockObject") {
             auto id = gdi::stock + Word(c.arg(0));
-            return fonts.contains(id) || pens.contains(id) || brushes.contains(id) ? id : 0;
+            return fonts.contains(id) || pens.contains(id) || brushes.contains(id) || palettes.contains(id) ? id : 0;
         }
         if (gdi::DrawingState::supports(name) || name == "SetTextAlign" || name == "GetTextAlign" ||
             name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
@@ -4748,12 +4918,14 @@ struct Gui::Impl {
             if (name == "SetBrushOrgEx") origin = {int(c.arg(1)), int(c.arg(2))};
             return 1;
         }
-        if (name == "UnrealizeObject") return brushes.contains(c.arg(0)) ? 1 : fail(c, 6);
+        if (name == "UnrealizeObject") return brushes.contains(c.arg(0)) || palettes.contains(c.arg(0)) ? 1 : fail(c, 6);
+        if (Va result; palette_request(name, c, result)) return result;
         if (name == "GetObjectType") {
             const auto id = c.arg(0);
             if (auto dc = dcs.find(id); dc != dcs.end()) return dc->second.initial_bitmap ? 10 : 3; // OBJ_MEMDC, OBJ_DC
             if (pens.contains(id)) return 1;
             if (brushes.contains(id)) return 2;
+            if (palettes.contains(id)) return 5;
             if (fonts.contains(id)) return 6;
             if (bitmaps.surface(id)) return 7;
             if (shapes.contains(id)) return 8;
@@ -4779,6 +4951,8 @@ struct Gui::Impl {
             if (auto font = fonts.find(id); font != fonts.end())
                 return name.ends_with('W') ? object(font->second) : object(gdi::ansi(font->second));
             if (auto pen = pens.find(id); pen != pens.end()) return object(pen->second);
+            if (auto palette = palettes.find(id); palette != palettes.end())
+                return object(std::uint16_t(palette->second.size())); // the entry count
             if (bitmaps.surface(id)) return bitmaps.get_object(c);
             if (auto brush = brushes.find(id); brush != brushes.end()) {
                 struct Brush { Word style, color; Va hatch; };
@@ -4792,8 +4966,9 @@ struct Gui::Impl {
         }
         if (name == "DeleteObject") {
             auto id = c.arg(0);
-            if (id >= gdi::stock) return brushes.contains(id) || pens.contains(id) || fonts.contains(id);
+            if (id >= gdi::stock) return brushes.contains(id) || pens.contains(id) || fonts.contains(id) || palettes.contains(id);
             if (selected(id)) return 0;
+            if (palettes.erase(id)) return 1;
             if (brushes.erase(id)) { patterns.erase(id); return 1; }
             return shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
         }
@@ -5201,6 +5376,11 @@ bool Gui::supports(std::string_view name) {
         "PostMessageA", "GetMessageA", "PeekMessageA", "DispatchMessageA",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW", "WaitMessage",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
+        "CreateDCW", "CreateDCA", "CreateICW", "CreateICA", "CreatePalette", "CreateHalftonePalette",
+        "GetPaletteEntries", "SetPaletteEntries", "AnimatePalette", "ResizePalette", "GetNearestPaletteIndex",
+        "SelectPalette", "RealizePalette", "GetSystemPaletteEntries", "GetSystemPaletteUse", "SetSystemPaletteUse",
+        "UpdateColors", "StartDocW", "StartDocA", "EndDoc", "StartPage", "EndPage", "AbortDoc", "SetAbortProc",
+        "Escape", "ExtEscape", "PrintDlgW", "PrintDlgA", "PrintDlgExW", "PrintDlgExA", "PageSetupDlgW", "PageSetupDlgA",
         "PostThreadMessageW", "PostThreadMessageA", "GetQueueStatus", "GetInputState", "ReplyMessage",
         "AttachThreadInput", "keybd_event", "mouse_event", "SendInput",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
@@ -5224,7 +5404,7 @@ bool Gui::supports(std::string_view name) {
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
-    return std::ranges::find(entries, name) != std::end(entries) || desktop::supports(name) ||
+    return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || desktop::supports(name) ||
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);

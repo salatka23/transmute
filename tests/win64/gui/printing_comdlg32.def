@@ -1,0 +1,6 @@
+LIBRARY COMDLG32.dll
+EXPORTS
+    PrintDlgW
+    PrintDlgExW
+    PageSetupDlgW
+    CommDlgExtendedError

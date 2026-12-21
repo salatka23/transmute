@@ -23,3 +23,25 @@ EXPORTS
     PaintRgn
     FrameRgn
     InvertRgn
+    CreateDCW
+    CreateICW
+    CreatePalette
+    CreateHalftonePalette
+    GetPaletteEntries
+    SetPaletteEntries
+    AnimatePalette
+    ResizePalette
+    GetNearestPaletteIndex
+    SelectPalette
+    RealizePalette
+    GetSystemPaletteEntries
+    GetSystemPaletteUse
+    SetSystemPaletteUse
+    UpdateColors
+    StartDocW
+    EndDoc
+    StartPage
+    EndPage
+    AbortDoc
+    Escape
+    GetCurrentObject

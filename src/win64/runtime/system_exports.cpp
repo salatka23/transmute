@@ -2,6 +2,7 @@
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
+#include "win64/gui/spooler.hpp"
 #include "win64/runtime/desktop_services.hpp"
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
@@ -49,7 +50,12 @@ Name gui_module(Name name) {
         "SetBrushOrgEx","GetBrushOrgEx","UnrealizeObject","GetObjectType",
         "CreateEllipticRgn","CreateEllipticRgnIndirect","CreateRoundRectRgn","CreatePolygonRgn",
         "CreatePolyPolygonRgn","SetRectRgn","EqualRgn","GetRegionData","ExtCreateRegion","FillRgn",
-        "PaintRgn","FrameRgn","InvertRgn"
+        "PaintRgn","FrameRgn","InvertRgn",
+        "CreateDCW","CreateDCA","CreateICW","CreateICA","CreatePalette","CreateHalftonePalette",
+        "GetPaletteEntries","SetPaletteEntries","AnimatePalette","ResizePalette","GetNearestPaletteIndex",
+        "SelectPalette","RealizePalette","GetSystemPaletteEntries","GetSystemPaletteUse","SetSystemPaletteUse",
+        "UpdateColors","StartDocW","StartDocA","EndDoc","StartPage","EndPage","AbortDoc","SetAbortProc",
+        "Escape","ExtEscape"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
@@ -58,9 +64,11 @@ Name gui_module(Name name) {
         "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent"
     };
     constexpr Name dialogs[]{
-        "GetOpenFileNameA","GetOpenFileNameW","GetSaveFileNameA","GetSaveFileNameW","CommDlgExtendedError"
+        "GetOpenFileNameA","GetOpenFileNameW","GetSaveFileNameA","GetSaveFileNameW","CommDlgExtendedError",
+        "PrintDlgW","PrintDlgA","PrintDlgExW","PrintDlgExA","PageSetupDlgW","PageSetupDlgA"
     };
     if (contains(dialogs,name)) return "comdlg32.dll";
+    if (spooler::supports(name)) return "winspool.drv";
     if (contains(gdi,name)) return "gdi32.dll";
     if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";
     if (name.starts_with("Imm")) return "imm32.dll";
