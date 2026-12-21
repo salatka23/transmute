@@ -1287,7 +1287,7 @@ foreach(program menus bitmaps icons dialogs)
         DEPENDS "${gui_tests}/${program}.py" VERBATIM)
     win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
         LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
-            "${guest_dir}/comctl32.lib" "${guest_dir}/${program}.res"
+            "${guest_dir}/comctl32.lib" "${guest_dir}/icons_shell32.lib" "${guest_dir}/${program}.res"
         HEADERS "${api_header}")
     win64_integration(m5_${program} ${program})
 endforeach()

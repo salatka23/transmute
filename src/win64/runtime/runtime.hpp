@@ -301,7 +301,8 @@ private:
     static bool fiber_export(std::string_view library, std::string_view name);
     std::optional<Va> fiber_api(std::string_view name, Call& call, GuestThread& thread);
     bool is_fiber(Va teb);
-    std::optional<Va> shell_exec_api(std::string_view name, Call& call);
+    std::optional<Va> shell_exec_api(std::string_view name, Call& call, GuestThread& thread);
+    Va extract_icons(std::string_view name, Call& call, GuestThread& thread, bool wide);
     Va file_operation(Call& call, bool wide);
     std::optional<Va> compat_api(std::string_view name, Call& call, GuestThread& thread);
     Va atom_api(std::string_view name, Call& call);
