@@ -253,6 +253,7 @@ struct ProcessApi::Impl {
     std::vector<ChildPtr> supervised;
     NamedPipes named;
     std::shared_ptr<Console> console;
+    bool console_subsystem{};
     Cancellation stop;
     std::mutex mutex;
     std::map<Va, Object> handles;
@@ -352,6 +353,7 @@ struct ProcessApi::Impl {
     std::optional<Va> open_console(Call& call, bool wide) {
         const auto device = Console::device(call,wide);
         if (device == Console::Device::none) return std::nullopt;
+        if (!console && console_subsystem) console = std::make_shared<Console>();
         if (!console) throw FileError(6,"guest has no console");
         if (Dword(call.arg(4)) != 3) throw FileError(87,"console requires OPEN_EXISTING");
         Object item{};
@@ -857,6 +859,10 @@ std::vector<ProcessApi::ChildInfo> ProcessApi::active_children() const {
 
 std::uint32_t ProcessApi::allocate_thread_id() { return impl_->identifiers.thread(); }
 void ProcessApi::bind_parameters(Va parameters) { impl_->parameters = parameters; }
+void ProcessApi::set_console_subsystem(bool console) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->console_subsystem = console;
+}
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));
 }

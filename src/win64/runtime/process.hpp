@@ -44,6 +44,10 @@ public:
     std::optional<std::u16string> inspect_process(Va token, unsigned required_access) const;
     std::uint32_t allocate_thread_id();
     void bind_parameters(Va parameters);
+    // A console-subsystem image starts with a console. The session is
+    // created on first use of CONIN$ or CONOUT$; the standard handles are
+    // whatever the host supplied.
+    void set_console_subsystem(bool console);
     WaitSource wait_source(Va handle, std::function<void()> wake);
     void bind_events(std::function<std::function<void()>(Va)> events);
     void request_stop();

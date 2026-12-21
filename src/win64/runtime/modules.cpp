@@ -23,7 +23,15 @@ std::string key(std::string_view name) {
     auto result = lower(name.substr(name.find_last_of("/\\") + 1));
     if (result.find('.') == std::string::npos) result += ".dll";
     if (result.starts_with("api-ms-win-crt-")) return "ucrtbase.dll";
+    // The COM API sets resolve to combase on Windows; ole32 exports the
+    // same functions here.
+    if (result.starts_with("api-ms-win-core-com-")) return "ole32.dll";
     if (result.starts_with("api-ms-win-core-") || result.starts_with("ext-ms-win-kernel")) return "kernel32.dll";
+    // API sets whose functions Windows exports from advapi32.
+    for (std::string_view set : {"api-ms-win-eventing-", "api-ms-win-security-", "api-ms-win-service-",
+                                 "api-ms-win-downlevel-advapi32-"})
+        if (result.starts_with(set)) return "advapi32.dll";
+    if (result.starts_with("api-ms-win-downlevel-kernel32-")) return "kernel32.dll";
     return result;
 }
 
@@ -252,6 +260,9 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         image_base_ = base;
         version_.set_image(image_name_,memory_,base,mod.image->resource_directory());
         memory_.write(peb+0x10,base);
+        // IMAGE_OPTIONAL_HEADER64.Subsystem: 3 is IMAGE_SUBSYSTEM_WINDOWS_CUI.
+        const auto header = base + memory_.read<std::uint32_t>(base + 0x3c);
+        process_.set_console_subsystem(memory_.read<std::uint16_t>(header + 24 + 68) == 3);
     }
     auto& current = modules_.emplace(base,std::move(mod)).first->second;
     names_.emplace(name,base); // make exports visible during circular binding

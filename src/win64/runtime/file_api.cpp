@@ -51,6 +51,7 @@ constexpr std::string_view plain[]{
     "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
     "FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToDosDateTime", "DosDateTimeToFileTime",
     "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime", "GetTimeZoneInformation",
+    "GetDynamicTimeZoneInformation", "GetTimeZoneInformationForYear",
     "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime", "GetSystemTime", "GetLocalTime"
 };
 
@@ -185,11 +186,29 @@ Va convert_time(std::string_view op, Request r) {
         m.write(r.arg(0),system_time(now+116444736000000000ull));
         return 0;
     }
-    if (op == "GetTimeZoneInformation") {
-        m.write(r.arg(0),std::array<std::uint8_t,172>{});
-        m.write(r.arg(0)+4,u"UTC",8);
-        m.write(r.arg(0)+88,u"UTC",8);
+    // TIME_ZONE_INFORMATION is 172 bytes; DYNAMIC_TIME_ZONE_INFORMATION
+    // appends TimeZoneKeyName[128] and DynamicDaylightTimeDisabled (432).
+    auto utc_zone = [&](Va zone, bool dynamic) {
+        if (!zone) throw FileError(87,"missing time zone buffer");
+        std::array<std::uint8_t,432> image{};
+        std::memcpy(image.data()+4,u"UTC",8);
+        std::memcpy(image.data()+88,u"UTC",8);
+        if (dynamic) std::memcpy(image.data()+172,u"UTC",8);
+        m.write(zone,image.data(),dynamic ? 432 : 172);
+    };
+    if (op == "GetTimeZoneInformation" || op == "GetDynamicTimeZoneInformation") {
+        utc_zone(r.arg(0),op == "GetDynamicTimeZoneInformation");
         return 0; // TIME_ZONE_ID_UNKNOWN, no clock transitions
+    }
+    if (op == "GetTimeZoneInformationForYear") {
+        // (year, DYNAMIC_TIME_ZONE_INFORMATION* or null for current, TZI*)
+        if (const auto requested = r.arg(1)) {
+            std::array<char16_t,128> key{};
+            m.read(requested+172,key.data(),sizeof(key));
+            if (std::u16string_view(key.data()) != u"UTC") throw FileError(2,"unknown time zone");
+        }
+        utc_zone(r.arg(2),false);
+        return 1;
     }
     if (op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime") {
         std::int64_t minutes=0;
@@ -304,7 +323,8 @@ Dword file_access(Dword access) {
 Dword inherit_flag(Request r, unsigned index) {
     const auto attr = r.arg(index);
     if (!attr) return 0;
-    if (r.call.memory.read<Dword>(attr) < 24) throw FileError(87,"short security attributes");
+    // Windows does not validate nLength; .NET passes a zeroed structure
+    // when the handle is not inheritable.
     return r.call.memory.read<Dword>(attr + 16) != 0;
 }
 

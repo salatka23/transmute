@@ -480,6 +480,53 @@ Va map_string(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
     return bytes.size();
 }
 
+// FindNLSString[Ex](locale, flags, source, count, value, count, found, ...):
+// a linguistic search returning the match index and its source length.
+Va find_string(Call& c, CFLocaleRef locale, Dword flags) {
+    constexpr Dword nocase=1, accents=2, symbols=4, linguistic_case=0x10, diacritics=0x20,
+        kana=0x10000, width=0x20000, casing=0x08000000;
+    constexpr Dword starts=0x00100000, ends=0x00200000, from_start=0x00400000, from_end=0x00800000;
+    const auto direction = flags & (starts|ends|from_start|from_end);
+    if ((flags & ~(nocase|accents|symbols|linguistic_case|diacritics|kana|width|casing|direction)) ||
+        (direction && std::popcount(direction) != 1))
+        throw FileError(bad_flags,"unsupported search flags");
+    // Ignored characters are removed; `origin` maps back to source units.
+    std::vector<std::size_t> origin;
+    auto read = [&](unsigned at, bool source) {
+        auto text = read_text(c,at,true);
+        Text kept;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            const auto ch = text[i];
+            if (ch == 0x640 || ((flags & symbols) && symbol(ch))) continue;
+            kept += ch;
+            if (source) origin.push_back(i);
+        }
+        if (source) origin.push_back(text.size());
+        auto value = local_string(kept);
+        if (flags & kana) transform(value.get(),kCFStringTransformHiraganaKatakana);
+        return value;
+    };
+    auto source = read(2,true), value = read(4,false);
+    CFStringCompareFlags options = kCFCompareNonliteral;
+    if (flags & (nocase|linguistic_case)) options |= kCFCompareCaseInsensitive;
+    if (flags & (accents|diacritics)) options |= kCFCompareDiacriticInsensitive;
+    if (flags & width) options |= kCFCompareWidthInsensitive;
+    if (direction == starts || direction == ends) options |= kCFCompareAnchored;
+    if (direction == ends || direction == from_end) options |= kCFCompareBackwards;
+    const auto length = CFStringGetLength(source.get());
+    CFRange found{};
+    c.error(0);
+    if (!CFStringGetLength(value.get())) {
+        found = CFRangeMake(options & kCFCompareBackwards ? length : 0,0);
+    } else if (!CFStringFindWithOptionsAndLocale(source.get(),value.get(),CFRangeMake(0,length),options,locale,&found)) {
+        return UINT32_MAX;
+    }
+    const auto first = origin[found.location];
+    const auto last = found.length ? origin[found.location + found.length - 1] + 1 : first;
+    if (c.arg(6)) c.memory.write<std::int32_t>(c.arg(6),static_cast<std::int32_t>(last - first));
+    return first;
+}
+
 Va compare_strings(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
     constexpr Dword nocase=1, accents=2, symbols=4, numbers=8, linguistic_case=0x10,
         diacritics=0x20, kana=0x10000, width=0x20000, casing=0x08000000;
@@ -501,6 +548,89 @@ Va compare_strings(Call& c, bool wide, CFLocaleRef locale, Dword flags) {
     auto range = CFRangeMake(0,CFStringGetLength(a.get()));
     auto order = CFStringCompareWithOptionsAndLocale(a.get(),b.get(),range,options,locale);
     return order < 0 ? 1 : order > 0 ? 3 : 2;
+}
+
+// CALTYPE values of the Gregorian calendar (CAL_GREGORIAN, 1), the only
+// calendar of this locale profile. Names and patterns are the locale's own.
+// https://learn.microsoft.com/windows/win32/intl/calendar-type-information
+std::optional<Field> calendar_field(Dword id, Dword type) {
+    if (type >= 0x07 && type <= 0x0d) return locale_field(id, 0x2a + type - 0x07);
+    if (type >= 0x0e && type <= 0x14) return locale_field(id, 0x31 + type - 0x0e);
+    if (type >= 0x15 && type <= 0x20) return locale_field(id, 0x38 + type - 0x15);
+    if (type >= 0x22 && type <= 0x2d) return locale_field(id, 0x44 + type - 0x22);
+    if (type >= 0x31 && type <= 0x37) return locale_field(id, 0x60 + type - 0x31);
+    switch (type) {
+    case 0x01: return Field{u"1", 1};                 // CAL_ICALINTVALUE
+    case 0x02: return Field{u"Gregorian Calendar"};   // CAL_SCALNAME
+    case 0x03: return Field{u"0", 0};                 // CAL_IYEAROFFSETRANGE
+    case 0x04: case 0x3b: return Field{u"A.D."};      // CAL_SERASTRING, CAL_SENGLISHERANAME
+    case 0x39: case 0x3c: return Field{u"AD"};        // abbreviated era names
+    case 0x05: return locale_field(id, 0x1f);         // CAL_SSHORTDATE
+    case 0x06: return locale_field(id, 0x20);         // CAL_SLONGDATE
+    case 0x21: case 0x2e: return Field{u""};          // thirteenth month
+    case 0x2f: return locale_field(id, 0x1006);       // CAL_SYEARMONTH
+    case 0x30: return Field{u"2049", 2049};           // CAL_ITWODIGITYEARMAX
+    case 0x38: case 0x3a: return Field{u"MMMM d"};    // CAL_SMONTHDAY, CAL_SRELATIVELONGDATE
+    default: return std::nullopt;
+    }
+}
+
+constexpr Dword all_calendars = 0xffffffffu, gregorian = 1;
+constexpr Dword cal_return_number = 0x20000000u, cal_flags = 0x80000000u | 0x40000000u | 0x10000000u;
+
+// GetCalendarInfoEx(name, calendar, reserved, type, data, count, value) and
+// GetCalendarInfo{W,A}(lcid, calendar, type, data, count, value).
+Va calendar_info(Call& c, bool extended, bool wide) {
+    const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
+    const unsigned at = extended ? 3 : 2;
+    if (static_cast<Dword>(c.arg(1)) != gregorian || (extended && c.arg(2))) throw FileError(invalid, "unsupported calendar");
+    const auto type = static_cast<Dword>(c.arg(at));
+    const auto field = calendar_field(id, type & ~(cal_return_number | cal_flags));
+    if (!field) throw FileError(bad_flags, "unsupported calendar field");
+    const auto output = c.arg(at + 1), value = c.arg(at + 3);
+    const auto capacity = static_cast<int>(c.arg(at + 2));
+    if (!(type & cal_return_number)) return output_string(c, output, capacity, wide, field->text);
+    if (!field->number) throw FileError(bad_flags, "nonnumeric calendar field");
+    if (!value) throw FileError(invalid, "missing calendar value");
+    c.memory.write(value, *field->number);
+    return wide ? 2 : 4;
+}
+
+// EnumCalendarInfoExEx(proc, name, calendar, reserved, type, lParam).
+Va enumerate_calendar(Call& c) {
+    const auto id = locale_name(c, c.arg(1));
+    const auto calendar = static_cast<Dword>(c.arg(2));
+    if ((calendar != gregorian && calendar != all_calendars) || c.arg(3)) throw FileError(invalid, "unsupported calendar");
+    const auto type = static_cast<Dword>(c.arg(4));
+    const auto field = calendar_field(id, type & ~cal_flags);
+    if (!field || (type & cal_return_number)) throw FileError(bad_flags, "unsupported calendar field");
+    Enumeration items(c, true);
+    items.emit(field->text, gregorian, 0, c.arg(5));
+    return 1;
+}
+
+// Get{User,System,Thread}PreferredUILanguages(flags, count, buffer, size):
+// the only UI language is en-US. The list is a double-null-terminated
+// multi-string of names (MUI_LANGUAGE_NAME) or hexadecimal ids
+// (MUI_LANGUAGE_ID).
+Va preferred_languages(Call& c, bool thread) {
+    constexpr Dword by_id = 4, by_name = 8, thread_flags = 0x10 | 0x20 | 0x40 | 0x80 | 0x100;
+    const auto flags = static_cast<Dword>(c.arg(0));
+    if ((flags & by_id) && (flags & by_name)) throw FileError(invalid, "conflicting language flags");
+    if (flags & ~(by_id | by_name | (thread ? thread_flags : 0))) throw FileError(bad_flags, "invalid language flags");
+    if (!c.arg(1) || !c.arg(3)) throw FileError(invalid, "missing language output");
+    const View list = flags & by_id ? View(u"0409\0", 6) : View(u"en-US\0", 7);
+    const auto capacity = c.memory.read<Dword>(c.arg(3));
+    if (c.arg(2) && capacity < list.size()) {
+        c.memory.write(c.arg(3), static_cast<Dword>(list.size()));
+        throw FileError(insufficient, "language buffer too small");
+    }
+    if (c.arg(2))
+        for (std::size_t i = 0; i < list.size(); ++i)
+            c.memory.write(c.arg(2) + i * 2, static_cast<std::uint16_t>(list[i]));
+    c.memory.write(c.arg(1), Dword{1});
+    c.memory.write(c.arg(3), static_cast<Dword>(list.size()));
+    return 1;
 }
 
 Va locale_info(Call& c, Dword id, bool wide) {
@@ -531,7 +661,10 @@ bool Locale::supports(std::string_view name) {
         "IsValidLocaleName", "GetUserDefaultLCID", "GetSystemDefaultLCID", "GetThreadLocale",
         "GetUserDefaultLangID", "GetSystemDefaultLangID", "GetThreadUILanguage",
         "GetUserDefaultUILanguage", "GetSystemDefaultUILanguage", "GetUserDefaultLocaleName",
-        "GetSystemDefaultLocaleName", "LocaleNameToLCID", "LCIDToLocaleName"};
+        "GetSystemDefaultLocaleName", "LocaleNameToLCID", "LCIDToLocaleName",
+        "GetUserPreferredUILanguages", "GetSystemPreferredUILanguages", "GetThreadPreferredUILanguages",
+        "GetCalendarInfoEx", "GetCalendarInfoW", "GetCalendarInfoA", "EnumCalendarInfoExEx",
+        "FindNLSString", "FindNLSStringEx", "ResolveLocaleName"};
     return std::ranges::find(names, name) != std::end(names);
 }
 
@@ -547,6 +680,14 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
             return format_value(c, name.starts_with("GetCurrency"), extended, wide);
         if (name.starts_with("GetDateFormat") || name.starts_with("GetTimeFormat"))
             return format(c, name.starts_with("GetDate"), extended, wide);
+        if (name.starts_with("FindNLSString")) {
+            // The version, reserved and sort-handle arguments of the Ex form
+            // carry no information here: a sort handle only caches lookups.
+            const auto id = extended ? locale_name(c,c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
+            LocalLocale locale(CFLocaleCreate(nullptr,id == invariant ? CFSTR("en_US_POSIX") : CFSTR("en_US")),CFRelease);
+            if (!locale) throw FileError(8,"cannot allocate guest locale");
+            return find_string(c,locale.get(),static_cast<Dword>(c.arg(1)));
+        }
         if (name.starts_with("LCMapString") || name.starts_with("CompareString")) {
             if (extended && (c.arg(6) || c.arg(7) || c.arg(8))) throw FileError(invalid,"unsupported sort data");
             const auto id = extended ? locale_name(c,c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
@@ -575,6 +716,15 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
             }
             return output_string(c, c.arg(1), static_cast<int>(c.arg(2)), true,
                                  name_for(locale_id(static_cast<Dword>(c.arg(0))), flags));
+        }
+        if (name.starts_with("GetCalendarInfo")) return calendar_info(c, extended, wide);
+        if (name == "EnumCalendarInfoExEx") return enumerate_calendar(c);
+        if (name.ends_with("PreferredUILanguages")) return preferred_languages(c, name.starts_with("GetThread"));
+        if (name == "ResolveLocaleName") {
+            // (name, output, capacity): the closest supported specific
+            // locale. A null name resolves the user default.
+            const auto id = locale_name(c, c.arg(0));
+            return output_string(c, c.arg(1), static_cast<int>(c.arg(2)), true, name_for(id == neutral ? en_us : id, 0));
         }
         if (name.ends_with("DefaultLocaleName"))
             return output_string(c, c.arg(0), static_cast<int>(c.arg(1)), true, u"en-US");

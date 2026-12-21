@@ -33,7 +33,7 @@ bool Platform::supports(std::string_view name) {
         "QueryDosDeviceA","QueryDosDeviceW",
         "GetThreadErrorMode","SetThreadErrorMode","OutputDebugStringA","OutputDebugStringW",
         "GetErrorMode","SetErrorMode","GetUserProfileDirectoryW","GetUserProfileDirectoryA",
-        "GetAdaptersAddresses","timeGetTime","LsaOpenPolicy","GetUserNameW","GetUserNameA",
+        "GetAdaptersAddresses","timeGetTime","LsaOpenPolicy","GetUserNameW","GetUserNameA","GetUserNameExW","GetUserNameExA",
         "WinVerifyTrust","IsNetworkAlive","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
         "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GetSystemTimeAsFileTime",
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
@@ -167,6 +167,30 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         // Return NTSTATUS directly, without changing Win32 last error.
         if (!c.arg(1) || !c.arg(3)) return 0xc000000du;
         return 0xc0000022u;
+    }
+    if (name == "GetUserNameExW" || name == "GetUserNameExA") {
+        // EXTENDED_NAME_FORMAT on a standalone workstation: only the SAM
+        // name (NameSamCompatible, 2) and display name (NameDisplay, 3)
+        // exist; directory formats have no mapping (ERROR_NONE_MAPPED).
+        // The size is in characters: the length on success, the required
+        // capacity with ERROR_MORE_DATA.
+        const auto format = static_cast<unsigned>(c.arg(0));
+        if (!c.arg(2) || !format || format > 14 || format == 4 || format == 5 || format == 11) return fail(87);
+        if (format != 2 && format != 3) return fail(1332);
+        const std::string_view value = format == 2 ? "TRANSMUTE\\Transmute" : "Transmute";
+        const auto size = static_cast<unsigned>(value.size());
+        if (!c.arg(1) || m.read<unsigned>(c.arg(2)) <= size) {
+            m.write<unsigned>(c.arg(2),size + 1);
+            return fail(234);
+        }
+        if (name.ends_with('W')) {
+            const std::u16string wide(value.begin(),value.end());
+            m.write(c.arg(1),wide.c_str(),(wide.size() + 1) * 2);
+        } else {
+            m.write(c.arg(1),std::string(value).c_str(),size + 1);
+        }
+        m.write<unsigned>(c.arg(2),size);
+        return 1;
     }
     if (name == "GetUserNameW" || name == "GetUserNameA") {
         constexpr char user[] = "Transmute";

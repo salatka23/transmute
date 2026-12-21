@@ -143,6 +143,8 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("lstrlen")) return kernel;
     if (Streams::supports(name) || name.starts_with('_') || name == "malloc" || name == "calloc" ||
         name == "realloc" || name == "free") return crt;
+    if (name == "GetUserNameExW" || name == "GetUserNameExA")
+        return library == "secur32.dll" || library == "sspicli.dll";
     if (name == "RtlGenRandom" || name == "SystemFunction036" || name.starts_with("Crypt") ||
         name.starts_with("Event") || Registry::supports(name) || name == "OpenProcessToken" ||
         name == "LsaOpenPolicy" || name.starts_with("GetUserName") ||
