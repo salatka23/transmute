@@ -938,6 +938,7 @@ struct FileApi::Impl {
             return 0;
         }
         if (op == "GetSystemTime" || op == "GetLocalTime" || op == "GetTimeZoneInformation" ||
+            op == "GetDynamicTimeZoneInformation" ||
             op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime" ||
             op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
             op == "LocalFileTimeToFileTime" || op == "CompareFileTime") return convert_time(op, r);

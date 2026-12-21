@@ -1,0 +1,16 @@
+LIBRARY wininet.dll
+EXPORTS
+    InternetOpenW
+    InternetConnectW
+    HttpOpenRequestW
+    HttpAddRequestHeadersW
+    HttpSendRequestW
+    HttpSendRequestExW
+    HttpEndRequestW
+    InternetWriteFile
+    HttpQueryInfoW
+    InternetReadFile
+    InternetQueryDataAvailable
+    InternetOpenUrlW
+    InternetSetOptionW
+    InternetCloseHandle

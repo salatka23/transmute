@@ -250,8 +250,18 @@ int run(int argc, char** argv) {
         else if (arg == "--env") options.environment.emplace_back(next());
         else if (arg == "--cwd") options.cwd = next();
         else if (arg == "--command-line") options.command_line = next();
+        else if (arg == "--network") {
+            const auto mode = next();
+            if (mode == "host") options.network = Network::Host;
+            else if (mode == "private") options.network = Network::Private;
+            else throw std::runtime_error("--network expects private or host");
+        }
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] image.exe [args...]\n"
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] [--network private|host] image.exe [args...]\n"
+                         "  --network private  (default) Winsock stays inside this process: loopback only,\n"
+                         "                     numeric/localhost names, one loopback adapter, no HTTP\n"
+                         "  --network host     guest sockets, DNS, adapters and WinINet/WinHTTP use the\n"
+                         "                     macOS network stack\n"
                          "transmute-win64 --inspect-imports image.exe|library.dll\n"
                          "transmute-win64 --prefix DIR --prefix-reboot\n";
             return 0;

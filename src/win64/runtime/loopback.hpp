@@ -2,6 +2,7 @@
 
 #include "win64/memory.hpp"
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -20,6 +21,9 @@ public:
     Loopback& operator=(const Loopback&) = delete;
 
     static bool supports(std::string_view name);
+    bool owns(Va handle);
+    // WSAEventSelect signals guest events without resetting them first.
+    void bind_events(std::function<std::function<void()>(Va)> signal, std::function<void(Va)> reset);
     // The caller has checked WSAStartup. Release the startup lock before
     // calls that can wait (accept, select, and all send/receive variants).
     std::optional<Va> dispatch(std::string_view name, Call& call);

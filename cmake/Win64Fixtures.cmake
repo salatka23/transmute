@@ -1225,3 +1225,26 @@ if(WIN64_NATIVE_APPS)
         set_tests_properties(win64_${app}_pairs_check PROPERTIES RUN_SERIAL TRUE TIMEOUT 250)
     endforeach()
 endif()
+
+# Winsock, resolver, IP Helper and HTTP in both network modes. Host-mode
+# phases use loopback servers on 127.0.0.1 and ::1 only.
+set(network_tests "${PROJECT_SOURCE_DIR}/tests/win64/network")
+foreach(lib network_ws2_32 network_kernel32 network_iphlpapi)
+    win64_import_library(${lib} "${network_tests}")
+endforeach()
+win64_fixture(network SOURCE "${network_tests}/network.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/network_kernel32.lib" "${guest_dir}/network_ws2_32.lib" "${guest_dir}/network_iphlpapi.lib")
+add_test(NAME win64_network_sockets COMMAND "${Python3_EXECUTABLE}" -B "${network_tests}/network.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/network.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_network_sockets PROPERTIES TIMEOUT 180)
+foreach(lib http_wininet http_winhttp)
+    win64_import_library(${lib} "${network_tests}")
+endforeach()
+win64_fixture(http SOURCE "${network_tests}/http.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/network_kernel32.lib" "${guest_dir}/http_wininet.lib" "${guest_dir}/http_winhttp.lib")
+add_test(NAME win64_network_http COMMAND "${Python3_EXECUTABLE}" -B "${network_tests}/http_verify.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/http.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_network_http PROPERTIES TIMEOUT 240)
+add_test(NAME win64_network_apps COMMAND "${Python3_EXECUTABLE}" -B "${network_tests}/apps.py"
+    "$<TARGET_FILE:transmute-win64>" --node "${WIN64_NODE}")
+set_tests_properties(win64_network_apps PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)

@@ -35,7 +35,9 @@ public:
     using ExternalWait = std::function<WaitSource(Va, std::function<void()>)>;
     void bind_waits(ExternalWait source);
     void bind_ids(unsigned primary, std::function<unsigned()> allocate);
-    std::function<void()> io_event(Va handle);
+    // Signal an event object from any host thread. Overlapped I/O resets
+    // the event when it starts; WSAEventSelect does not.
+    std::function<void()> io_event(Va handle, bool reset = true);
     // Capture the issuing thread while submitting overlapped I/O.
     std::function<void(unsigned,unsigned)> io_apc(Va callback, Va overlap);
     static bool supports(std::string_view name);

@@ -1,5 +1,9 @@
 #include "win64/runtime/system_services.hpp"
 #include "win64/runtime/loopback.hpp"
+#include "win64/runtime/resolver.hpp"
+#include "win64/runtime/cert_store.hpp"
+#include "win64/runtime/interfaces.hpp"
+#include "win64/runtime/http_client.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/desktop_services.hpp"
@@ -277,13 +281,29 @@ static_assert(sizeof(SocketData) == 408 && offsetof(SocketData, description) == 
 
 struct Winsock {
     std::mutex mutex;
+    Network network;
     Loopback loopback;
+    std::unique_ptr<HostSockets> host;
+    Resolver resolver;
     unsigned references{};
+
+    Winsock(Memory& memory, VirtualMemory& vm, Network mode) : network(mode), resolver(vm,mode) {
+        if (mode == Network::Host) host = std::make_unique<HostSockets>(memory);
+    }
 
     static bool supports(Name name) {
         constexpr Name names[]{"WSAStartup","WSACleanup","WSAGetLastError","WSASetLastError",
             "htons","ntohs","htonl","ntohl"};
-        return Loopback::supports(name) || std::ranges::find(names,name) != std::end(names);
+        return Loopback::supports(name) || HostSockets::supports(name) || Resolver::supports(name) ||
+               std::ranges::find(names,name) != std::end(names);
+    }
+
+    // Calls that can wait for a peer. They run without the startup lock so
+    // another thread can send, close or clean up meanwhile.
+    static bool waits(Name name) {
+        constexpr Name names[]{"accept","WSAAccept","recv","send","select","recvfrom","sendto","WSARecv",
+            "WSASend","WSARecvFrom","WSASendTo","WSAPoll","connect","WSAConnect","WSAGetOverlappedResult"};
+        return std::ranges::find(names,name) != std::end(names);
     }
 
     Va dispatch(Name name, Call& c) {
@@ -291,6 +311,7 @@ struct Winsock {
         if (name == "WSASetLastError") { c.error(static_cast<unsigned>(c.arg(0))); return 0; }
         if (name == "htons" || name == "ntohs") return __builtin_bswap16(static_cast<Word>(c.arg(0)));
         if (name == "htonl" || name == "ntohl") return __builtin_bswap32(static_cast<Dword>(c.arg(0)));
+        if (Resolver::supports(name) && !Resolver::needs_startup(name)) return resolver.dispatch(name,c).value();
         std::unique_lock lock(mutex);
         if (name == "WSAStartup") {
             const unsigned major = c.arg(0) & 255, minor = (c.arg(0) >> 8) & 255;
@@ -304,25 +325,49 @@ struct Winsock {
                 data.udp = 65507;
             } else data.version = major > 2 || minor >= 2 ? data.highest : Word(2 | (minor << 8));
             constexpr char description[] = "Transmute Windows Sockets 2.2";
-            constexpr char status[] = "Private loopback only";
+            const char* status = host ? "Host network" : "Private loopback only";
             std::memcpy(data.description, description, sizeof(description));
-            std::memcpy(data.status, status, sizeof(status));
+            std::memcpy(data.status, status, std::strlen(status) + 1);
             try { c.memory.write(c.arg(1), data); }
             catch (const MemoryFault&) { return wsa_fault; }
             ++references;
             return 0;
         }
-        if (!references) { c.error(wsa_uninitialized); return socket_error; }
+        if (!references) {
+            c.error(wsa_uninitialized);
+            if (name == "__WSAFDIsSet" || name == "GetAcceptExSockaddrs") return 0;
+            if (name == "AcceptEx" || name == "ConnectEx" || name == "DisconnectEx" ||
+                name == "WSAGetOverlappedResult") return 0;
+            if (name == "getaddrinfo" || name == "GetAddrInfoW" || name == "getnameinfo" ||
+                name == "GetNameInfoW") return wsa_uninitialized;
+            if (name.starts_with("get")) return 0; // NULL database entries
+            return socket_error;
+        }
+        if (Resolver::supports(name)) {
+            if (Resolver::slow(name)) lock.unlock();
+            return resolver.dispatch(name,c).value();
+        }
         if (name == "WSACleanup") {
-            if (!--references) loopback.reset();
+            if (!--references) {
+                if (host) host->reset();
+                else loopback.reset();
+            }
             return 0;
+        }
+        if (host) {
+            if (name != "socket" && name != "WSASocketA" && name != "WSASocketW") lock.unlock();
+            return host->dispatch(name,c).value();
         }
         // Keep creation atomic with final cleanup. Release the startup lock
         // before any wait so a peer can send, close, or cancel the operation.
-        if (name=="accept" || name=="recv" || name=="send" || name=="select" ||
-            name=="recvfrom" || name=="sendto" || name=="WSARecv" || name=="WSASend" ||
-            name=="WSARecvFrom" || name=="WSASendTo") lock.unlock();
-        return loopback.dispatch(name,c).value();
+        if (waits(name)) lock.unlock();
+        if (auto result = loopback.dispatch(name,c)) return *result;
+        // A host-only extension has no private implementation.
+        c.error(10045); // WSAEOPNOTSUPP
+        if (name == "__WSAFDIsSet" || name == "GetAcceptExSockaddrs") return 0;
+        if (name == "AcceptEx" || name == "ConnectEx" || name == "DisconnectEx" ||
+            name == "WSAGetOverlappedResult") return 0;
+        return socket_error;
     }
 };
 
@@ -335,13 +380,46 @@ struct SystemServices::Impl {
     DesktopServices desktop;
     RandomProviders random;
     EventProviders events;
+    CertStores certificates;
+    Interfaces interfaces;
+    HttpSessions http;
 
-    Impl(Files& files, VirtualMemory& vm) : files(files), vm(vm) {}
+    Impl(Files& files, VirtualMemory& vm, Memory& memory, Network network)
+        : files(files), vm(vm), winsock(memory,vm,network), certificates(vm), interfaces(vm,network),
+          http(network) {}
 };
 
-SystemServices::SystemServices(Files& files, VirtualMemory& vm) : impl_(std::make_unique<Impl>(files, vm)) {}
+SystemServices::SystemServices(Files& files, VirtualMemory& vm, Memory& memory, Network network)
+    : impl_(std::make_unique<Impl>(files, vm, memory, network)) {}
 SystemServices::~SystemServices() = default;
-void SystemServices::request_stop() { impl_->winsock.loopback.request_stop(); }
+void SystemServices::request_stop() {
+    impl_->winsock.loopback.request_stop();
+    if (impl_->winsock.host) impl_->winsock.host->request_stop();
+}
+Network SystemServices::network() const { return impl_->winsock.network; }
+void SystemServices::bind_network(HostSockets::Hooks hooks) {
+    impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event);
+    if (impl_->winsock.host) impl_->winsock.host->bind(std::move(hooks));
+}
+bool SystemServices::owns_socket(Va handle) {
+    if (impl_->winsock.host) return impl_->winsock.host->owns(handle);
+    return impl_->winsock.loopback.owns(handle);
+}
+std::optional<Va> SystemServices::socket_handle(Name name, Call& c) {
+    if (impl_->winsock.host) return impl_->winsock.host->dispatch(name,c);
+    // A private socket is a kernel handle without overlapped I/O.
+    auto& loopback = impl_->winsock.loopback;
+    if (name == "SetHandleInformation" || name == "GetHandleInformation") {
+        if (name == "GetHandleInformation" && c.arg(1)) c.memory.write<Dword>(c.arg(1),0);
+        return 1;
+    }
+    if (name == "CloseHandle") {
+        const auto result = loopback.dispatch("closesocket",c);
+        return result && *result == 0;
+    }
+    c.error(87); // ERROR_INVALID_PARAMETER
+    return 0;
+}
 
 std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
     if (library == "ws2_32.dll") {
@@ -392,7 +470,8 @@ bool SystemServices::supports(Name name) {
            name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
            name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
-           RandomProviders::supports(name) || EventProviders::supports(name) || Winsock::supports(name);
+           RandomProviders::supports(name) || EventProviders::supports(name) || Winsock::supports(name) ||
+           CertStores::supports(name) || Interfaces::supports(name) || HttpSessions::supports(name);
 }
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
@@ -409,7 +488,13 @@ std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va 
         try { return query_information(c, teb, name == "NtQueryInformationProcess"); }
         catch (const MemoryFault&) { return access_fault; }
     }
-    if (library == "ws2_32.dll" && Winsock::supports(name)) return impl_->winsock.dispatch(name, c);
+    if (library == "crypt32.dll" && CertStores::supports(name)) return impl_->certificates.dispatch(name, c);
+    if ((library == "wininet.dll" || library == "winhttp.dll") && HttpSessions::supports(name))
+        return impl_->http.dispatch(name, c);
+    if ((library == "iphlpapi.dll" || library == "sensapi.dll") && Interfaces::supports(name))
+        return impl_->interfaces.dispatch(name, c);
+    if ((library == "ws2_32.dll" || library == "mswsock.dll") && Winsock::supports(name))
+        return impl_->winsock.dispatch(name, c);
     return std::nullopt;
 }
 

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include "win64/runtime/host_sockets.hpp"
+#include "win64/runtime/network.hpp"
 
 #include <optional>
 #include <string_view>
@@ -12,12 +14,20 @@ class Files;
 class VirtualMemory;
 
 // Process-local system services with explicit module and thread identity.
-// No guest handle is a native machine resource or a Darwin descriptor.
+// In the default private network mode no guest handle is a native machine
+// resource or a Darwin descriptor. `--network host` maps sockets to Darwin.
 class SystemServices {
 public:
-    SystemServices(Files& files, VirtualMemory& vm);
+    SystemServices(Files& files, VirtualMemory& vm, Memory& memory, Network network = Network::Private);
     ~SystemServices();
     void request_stop();
+    Network network() const;
+    // Host mode: event, APC, completion port and service-thunk hooks.
+    void bind_network(HostSockets::Hooks hooks);
+    // Kernel32 handle services (CloseHandle, CreateIoCompletionPort, ...)
+    // addressed to a guest socket.
+    bool owns_socket(Va handle);
+    std::optional<Va> socket_handle(std::string_view name, Call& call);
     SystemServices(const SystemServices&) = delete;
     SystemServices& operator=(const SystemServices&) = delete;
 

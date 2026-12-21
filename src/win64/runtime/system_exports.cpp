@@ -1,5 +1,9 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/loopback.hpp"
+#include "win64/runtime/resolver.hpp"
+#include "win64/runtime/cert_store.hpp"
+#include "win64/runtime/interfaces.hpp"
+#include "win64/runtime/http_client.hpp"
 #include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/runtime/desktop_services.hpp"
@@ -141,7 +145,14 @@ bool Runtime::system_export(Name library, Name name) {
     // The remaining classifications can use prefixes only after checking
     // the complete spelling against the implemented APIs.
     if (!supports(name)) return false;
-    if (name.starts_with("WSA") || Loopback::supports(name) || name == "htons" || name == "htonl" ||
+    if (CertStores::supports(name)) return library == "crypt32.dll";
+    if (name == "IsNetworkAlive") return library == "sensapi.dll";
+    if (Interfaces::supports(name)) return library == "iphlpapi.dll";
+    if (HttpSessions::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
+    if (name == "AcceptEx" || name == "GetAcceptExSockaddrs" || name == "ConnectEx" || name == "DisconnectEx")
+        return library == "mswsock.dll";
+    if (name.starts_with("WSA") || Loopback::supports(name) || HostSockets::supports(name) || Resolver::supports(name) ||
+        name == "htons" || name == "htonl" ||
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
     if (Urls::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
     if (Gui::supports(name)) return library == gui_module(name);
@@ -177,7 +188,6 @@ bool Runtime::system_export(Name library, Name name) {
             ? kernel : library=="psapi.dll";
     if (name=="ProcessPrng") return library=="bcryptprimitives.dll";
     if (name.starts_with("BCrypt")) return library == "bcrypt.dll";
-    if (name == "GetAdaptersAddresses") return library == "iphlpapi.dll";
     if (name.starts_with("GetUserProfileDirectory")) return library == "userenv.dll";
     if (name == "WinVerifyTrust") return library == "wintrust.dll";
     if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";

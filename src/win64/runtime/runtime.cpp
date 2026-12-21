@@ -52,6 +52,17 @@ Runtime::Runtime(Launch options)
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     file_api_.bind_events([this](Va handle) { return threads_.io_event(handle); },
         [this](Va callback,Va overlap) { return threads_.io_apc(callback,overlap); });
+    system_services_.bind_network({
+        [this](Va handle) { return threads_.io_event(handle,false); },
+        [this](Va handle) {
+            const std::array<Va,1> args{handle};
+            Call proxy(memory_,args);
+            threads_.dispatch("ResetEvent",proxy);
+        },
+        [this](Va callback, Va overlap) { return threads_.io_apc(callback,overlap); },
+        &file_api_.completion_ports(),
+        [this](std::string_view name) { return register_service("mswsock.dll",name); }});
+    process_.inherit_network(options_.network == Network::Host);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
         return process_.wait_source(handle,std::move(wake));
@@ -445,6 +456,12 @@ void Runtime::dispatch(GuestThread& t) {
         return;
     }
     Call call(t);
+    // Kernel handle services addressed to a host socket.
+    if (HostSockets::handle_service(name) && system_services_.owns_socket(call.arg(0))) {
+        const auto result = system_services_.socket_handle(name,call);
+        if (!t.exited) t.complete(result.value_or(0));
+        return;
+    }
     if (name=="NtClose" || name=="ZwClose" || name=="CloseHandle") {
         const auto token=call.arg(0);
         const bool nt=name!="CloseHandle";

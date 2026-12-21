@@ -1176,7 +1176,7 @@ void ThreadApi::bind_waits(ExternalWait source) {
     };
 }
 
-std::function<void()> ThreadApi::io_event(Va handle) {
+std::function<void()> ThreadApi::io_event(Va handle, bool reset) {
     Lock lock(impl_->mutex);
     if (impl_->stopping) return {};
     try {
@@ -1189,7 +1189,7 @@ std::function<void()> ThreadApi::io_event(Va handle) {
                 monitor->signal(event);
             }
         };
-        event->count = 0;
+        if (reset) event->count = 0;
         return signal;
     } catch (Failure) { return {}; }
 }

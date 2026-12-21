@@ -249,7 +249,7 @@ struct ProcessApi::Impl {
     Mode mode;
     Va limit;
     Environment* environment;
-    bool wait_children{};
+    bool wait_children{}, host_network{};
     std::vector<ChildPtr> supervised;
     NamedPipes named;
     std::shared_ptr<Console> console;
@@ -600,6 +600,10 @@ struct ProcessApi::Impl {
             mode == Mode::Jit ? "jit" : "interp", "--limit", std::to_string(limit),
             "--command-line", utf8(command), "--cwd", utf8(cwd)};
         if (wait_children) arguments.push_back("--wait-children");
+        if (host_network) {
+            arguments.push_back("--network");
+            arguments.push_back("host");
+        }
         const auto [id,channel] = identifiers.process(files);
         auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel,suspended);
         if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
@@ -863,6 +867,7 @@ void ProcessApi::set_console_subsystem(bool console) {
     std::lock_guard lock(impl_->mutex);
     impl_->console_subsystem = console;
 }
+void ProcessApi::inherit_network(bool host) { impl_->host_network = host; }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));
 }
