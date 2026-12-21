@@ -359,22 +359,37 @@ struct Timers {
     using Clock = std::chrono::steady_clock;
     using Millis = std::chrono::milliseconds;
     using Key = std::pair<Va, Va>;
+    // A timer belongs to one thread: the owner of its window, or the
+    // thread that set a thread timer (null window). Only that thread's
+    // message retrieval generates its WM_TIMER.
     struct Timer {
         Clock::time_point due;
         Millis interval;
         Va callback;
+        Word thread{};
     };
     std::map<Key, Timer> pending;
     Va next{1};
 
-    Va set(Va hwnd, Va id, Word interval, Va callback) {
-        if (!hwnd && !pending.contains({0, id})) {
-            while (pending.contains({0, next})) ++next;
-            id = next++;
+    Va set(Va hwnd, Va id, Word interval, Va callback, Word thread = 0) {
+        // A thread timer id is replaced only by the thread that owns it.
+        if (!hwnd) {
+            auto existing = pending.find({0, id});
+            if (existing == pending.end() || existing->second.thread != thread) {
+                while (pending.contains({0, next})) ++next;
+                id = next++;
+            }
         }
         auto delay = Millis(std::clamp(interval, 10u, 0x7fffffffu));
-        pending[{hwnd, id}] = {Clock::now() + delay, delay, callback};
+        pending[{hwnd, id}] = {Clock::now() + delay, delay, callback, thread};
         return id ? id : 1;
+    }
+
+    bool kill(Va hwnd, Va id, Word thread) {
+        auto it = pending.find({hwnd, id});
+        if (it == pending.end() || (!hwnd && it->second.thread != thread)) return false;
+        pending.erase(it);
+        return true;
     }
 
     void remove(Va hwnd) {

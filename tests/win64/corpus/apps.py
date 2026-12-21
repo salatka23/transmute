@@ -99,22 +99,37 @@ INPUTS = {
     "cmake-e": {"Temp/in.md": MARKDOWN},
     "dot": {"Temp/g.dot": "digraph G { a -> b; b -> c; a -> c; }\n"},
     "ahk": {"Temp/hello.ahk": 'FileAppend "AutoHotkey " A_AhkVersion " says " (6*7) "`n", "*"\nExitApp 7\n'},
+    # Portable KeePassXC keeps settings beside the executable. Reset them so
+    # every run starts at the first-run "check for updates?" question.
+    "keepassxc": {"Apps/census_keepassxc_KeePassXC-2.7.9-Win64/config/keepassxc.ini": "[General]\nConfigVersion=2\n"},
+}
+
+# Scripted input per GUI case; each line is consumed in order (see
+# --events). The default closes the main window.
+EVENTS = {
+    # First-run question box (owned, modal), then the main window.
+    "keepassxc": "main close\nmain close\n",
+    # Qt shows the warnings logged during startup in a box after the main
+    # window appears. Transmute still triggers two (IDWriteFactory::
+    # GetGdiInterop and the NetworkListManager class are missing); when
+    # they are fixed this becomes a single close.
+    "sqlitebrowser": "main close\nmain close\n",
 }
 
 
 def run(runner, prefix, name, trace):
     src, exe, args, limit, gui = CASES[name]
+    dest = prepare(prefix, name)
+    if dest is None:
+        return {"name": name, "code": "absent"}
     for path, text in INPUTS.get(name, {}).items():
         target = Path(prefix) / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
-    dest = prepare(prefix, name)
-    if dest is None:
-        return {"name": name, "code": "absent"}
     guest_dir = "C:\\Apps\\" + dest.name
     with tempfile.TemporaryDirectory() as scratch:
         events = Path(scratch) / "events"
-        events.write_text("main close\n")
+        events.write_text(EVENTS.get(name, "main close\n"))
         cmd = [runner, "--engine", "jit", "--stats", "--prefix", prefix, "--cwd", guest_dir]
         if gui:
             cmd += ["--events", str(events)]

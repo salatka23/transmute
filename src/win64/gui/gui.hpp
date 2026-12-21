@@ -56,6 +56,17 @@ public:
     Va wait_for_input(Call& c, unsigned count, unsigned mask, unsigned flags, unsigned timeout,
                       const std::function<Va(unsigned)>& poll);
 
+    // USER threading. Every guest thread gets a message queue on first use;
+    // a window belongs to the thread that created it. `count` reports the
+    // live guest threads, so a lone thread waiting for input that nothing
+    // can produce fails instead of hanging. thread_exit runs in the ending
+    // thread (its windows are destroyed as by DestroyWindow); after the
+    // thread is gone, thread_released drops its queue, timers and any
+    // window left, and releases threads still sending to it.
+    void bind_threads(std::function<std::size_t()> count);
+    void thread_exit(Call& call);
+    void thread_released(unsigned thread);
+
     // File dialogs share the guest process's drive and current directory.
     void bind_files(Files& files);
 

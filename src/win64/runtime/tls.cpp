@@ -116,6 +116,10 @@ void Runtime::leave_thread(GuestThread& t, unsigned id, unsigned code) {
     com_.thread_exit(t.cpu.gs_base,&cleanup);
     automation_.thread_exit(t.cpu.gs_base,&cleanup);
     if (stopping_) return;
+    // Windows owned by the thread are destroyed while it can still run
+    // their procedures.
+    gui_.thread_exit(cleanup);
+    if (stopping_) return;
     stl_sync_.thread_exit(threads_,id);
     std::lock_guard lock(modules_mutex_);
     if (stopping_) return;
@@ -136,6 +140,7 @@ void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
     try { own_stack = memory_.read<Va>(teb+0x1478) == allocation; }
     catch (const MemoryFault&) {}
     stl_sync_.discard(id);
+    gui_.thread_released(id);
     com_.thread_exit(teb);
     automation_.thread_exit(teb);
     platform_.thread_exit(teb);

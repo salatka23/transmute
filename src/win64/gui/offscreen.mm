@@ -238,6 +238,14 @@ unsigned receive(bool wait, unsigned timeout_ms) {
     }
 }
 
+// AppKit objects belong to the host main thread. A guest window owned by
+// another guest thread is backed by CoreGraphics alone: it never has a
+// panel or view, so its owner can draw, resize and destroy it in place.
+// A view-backed surface touched from another thread (a cross-thread
+// SetParent or the last reference dropped elsewhere) leaves AppKit alone
+// and, when it dies, hands its objects to the main queue asynchronously.
+// Nothing here ever waits for the main thread, which may itself be a guest
+// thread blocked in SendMessage.
 struct Surface::Impl {
     NSPanel* panel{};
     NSImageView* view{};
@@ -247,6 +255,20 @@ struct Surface::Impl {
 
     ~Impl() {
         if (context) CGContextRelease(context);
+        if (!view && !panel) return;
+        if (!main_thread()) {
+            NSImageView* detached = view;
+            NSPanel* owner = panel;
+            view = nil;
+            panel = nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    [detached removeFromSuperview];
+                    (void)owner;
+                }
+            });
+            return;
+        }
         @autoreleasepool {
             [view removeFromSuperview];
             view = nil;
@@ -258,8 +280,7 @@ struct Surface::Impl {
 Surface::Surface(int width, int height, Surface* parent, int x, int y, bool bitmap_only)
         : impl_(std::make_unique<Impl>()) {
     @autoreleasepool {
-        if (!main_thread()) throw std::runtime_error("AppKit needs the main thread");
-        if (bitmap_only) {
+        if (bitmap_only || !main_thread() || (parent && !parent->impl_->view)) {
             reframe(0, 0, width, height);
             return;
         }
@@ -281,8 +302,20 @@ Surface::Surface(int width, int height, Surface* parent, int x, int y, bool bitm
     }
 }
 
+bool Surface::appkit() const { return impl_->view != nil; }
+
 void Surface::reparent(Surface* parent, int x, int y) {
     @autoreleasepool {
+        if (!impl_->view || !main_thread() || (parent && !parent->impl_->view)) {
+            // CoreGraphics only: the pixels keep their size; there is no
+            // view hierarchy to move. A view-backed surface keeps its
+            // (always hidden) AppKit placement until the main thread next
+            // reparents it.
+            const auto size = area();
+            if (!impl_->view) impl_->child = parent != nullptr;
+            reframe(x, y, size.right, size.bottom);
+            return;
+        }
         check_hidden(impl_->panel);
         const auto size = area();
         if (impl_->child) [impl_->view removeFromSuperview];
@@ -304,14 +337,16 @@ void Surface::reparent(Surface* parent, int x, int y) {
 
 void Surface::reframe(int x, int y, int width, int height) {
     @autoreleasepool {
-        if (impl_->child) {
+        if (!impl_->view || !main_thread()) {
+            // Only the backing bitmap changes off the main thread.
+        } else if (impl_->child) {
             auto parent = impl_->view.superview;
             const auto top = parent.isFlipped ? y : parent.bounds.size.height - double(y) - height;
             impl_->view.frame = NSMakeRect(x, top, width, height);
         } else if (impl_->panel) {
             [impl_->panel setContentSize:NSMakeSize(width, height)];
         }
-        if (impl_->panel) check_hidden(impl_->panel);
+        if (impl_->panel && main_thread()) check_hidden(impl_->panel);
         auto old = impl_->context;
         if (old && CGBitmapContextGetWidth(old) == std::size_t(width) &&
             CGBitmapContextGetHeight(old) == std::size_t(height)) return;
@@ -483,7 +518,7 @@ void Surface::text(std::span<const Rect> clip, int x, int y, std::u16string_view
 
 void Surface::present() {
     ++impl_->revision;
-    if (!impl_->view) return;
+    if (!impl_->view || !main_thread()) return;
     @autoreleasepool {
         auto snapshot = CGBitmapContextCreateImage(impl_->context);
         if (!snapshot) throw std::runtime_error("CoreGraphics snapshot failed");

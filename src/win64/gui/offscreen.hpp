@@ -47,6 +47,9 @@ public:
     Surface& operator=(const Surface&) = delete;
 
     void reframe(int x, int y, int width, int height);
+    // True when an (always hidden) AppKit view mirrors the bitmap. Surfaces
+    // created off the host main thread are CoreGraphics only.
+    bool appkit() const;
     void reparent(Surface* parent, int x, int y);
     Rect area() const;
     Color pixel(int x, int y) const;
