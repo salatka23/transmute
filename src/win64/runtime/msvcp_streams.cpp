@@ -14,6 +14,7 @@
 // built by cxx_support.cpp; their slots are services handled here.
 #include "win64/runtime/runtime.hpp"
 #include "win64/abi/cxx_eh.hpp"
+#include "win64/runtime/text.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +23,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cwctype>
 #include <limits>
 #include <unordered_map>
 
@@ -46,28 +46,33 @@ enum class K : unsigned {
     // basic_streambuf<char> members
     SbCtor, SbCopy, SbDtor, SbSputn, SbSputc, SbPninc, SbSetg, SbPptr, SbGptr, SbGbump, SbEpptr, SbEgptr,
     SbEback, SbSetp2, SbSetp3, SbPbase, SbPbump, SbGetloc, SbPnavail, SbInit0, SbInit6, SbGninc, SbGndec,
-    SbGnavail, SbSnextc, SbSgetc, SbSbumpc, WSbSputn, WSbSputc,
+    SbGnavail, SbSnextc, SbSgetc, SbSbumpc, SbSgetn, SbSungetc, SbSputbackc, SbSwap, SbPubsync,
+    SbPubimbue, SbInAvail,
     // basic_ios / ios_base
     IosSetstate, IosDtor, IosCtor, IosRdbuf, IosTie, IosFill, IosWiden, IosImbue, IosClear, IosSetRdbuf,
-    IosInit, IosSetFill, IosSdtor, WIosFill,
+    IosInit, IosSetFill, IosSdtor, IosSetTie, IosNarrow, IosCopyfmt, IosSwap,
     BaseWidth, BaseSetWidth, BaseGood, BaseFlags, BaseBool, BaseNot, BaseFail, BaseEof, BaseBad, BaseSetf2,
     BaseSetf1, BaseUnsetf, BaseRdstate, BasePrecision, BaseGetloc, BaseClear, BaseInit, BaseAddstd, BaseDtor,
-    BaseCtor, BaseSdtor,
+    BaseCtor, BaseSdtor, BaseSetFlags, BaseSetPrecision, BaseExceptions, BaseSetExceptions, BaseSetstate,
+    BaseCopyfmt, BaseIword, BasePword, BaseXalloc, BaseRegister, BaseImbue, BaseSwap,
     // basic_ostream
     OsFlush, OsOsfx, OsDtor, OsCtor, OsPut, OsWrite, OsTellp, OsSeekp, OsManip, OsIosManip, OsInt, OsUInt,
     OsLong, OsULong, OsLLong, OsULLong, OsShort, OsUShort, OsBool, OsDouble, OsFloat, OsPtr, OsVdtor,
+    OsBuf, OsSeekp2, OsVbase, OsSwap, OsOpfx,
     // basic_istream / basic_iostream
     IsDtor, IsCtor, IsIpfx, IsRead, IsPeek, IsGet, IsGcount, IsTellg, IsSeekg2, IsSeekgPos, IsGetline,
-    IsIosManip, IsDouble, IsUInt, IsULLong, IsLong, IsInt, IsVdtor, IosmDtor, IosmCtor, IosmVdtor,
+    IsIosManip, IsDouble, IsFloat, IsUInt, IsULLong, IsLong, IsInt, IsVdtor, IosmDtor, IosmCtor, IosmVdtor,
+    IsLLong, IsShort, IsUShort, IsULong, IsBool, IsPtr, IsBuf, IsGetChar, IsGetN, IsGetNDelim, IsGetlineDelim,
+    IsIgnore, IsPutback, IsUnget, IsReadsome, IsSync, IsVbase, IsSwap, IosmVbase, IosmSwap,
     // locale
-    LocId, LocInit, LocGlobal, LocClassic, LocimpNewCopy, LocimpNewBool, LocimpAddfac, LocimpMakeloc,
+    LocId, LocInit, LocGlobal, LocClassic, LocSetGlobal, LocimpNewCopy, LocimpNewBool, LocimpAddfac, LocimpMakeloc,
     LocimpSdtor, FacetIncref, FacetDecref, FacetDtor, FacetCtor, FacetSdtor, LockitCtor, LockitDtor,
     InitLocksCtor, InitLocksDtor, InfoGetcvt, InfoWMonths, InfoWDays, InfoDtor, InfoCtor, InfoCtorCat,
-    InfoGetcoll, InfoTrue, InfoFalse, InfoName, YarnAssign, YarnCstr,
+    InfoGetcoll, InfoTrue, InfoFalse, InfoName, InfoLconv, YarnAssign, WYarnAssign, YarnCstr,
     // ctype<char>
     CtypeGetcat, CtypeTolowerFn, CtypeTolowerRangeFn, CtypeWidenRangeFn, CtypeWidenFn, CtypeTolower,
     CtypeTolowerRange, CtypeToupper, CtypeToupperRange, CtypeWiden, CtypeWidenRange, CtypeNarrow,
-    CtypeNarrowRange,
+    CtypeNarrowRange, CtypeToupperFn, CtypeToupperRangeFn, CtypeNarrowFn, CtypeNarrowRangeFn,
     // ctype<wchar_t>
     WctypeTolowerFn, WctypeTolowerRangeFn, WctypeIsFn, WctypeGetcat, WctypeIsRange, WctypeIs, WctypeScanIs,
     WctypeScanNot, WctypeTolower, WctypeTolowerRange, WctypeToupper, WctypeToupperRange, WctypeWiden,
@@ -77,13 +82,18 @@ enum class K : unsigned {
     U16CvtCtor, U32CvtDtor, U32CvtCtor, CvtNoconvTrue, CvtNoconvFalse, CvtOne, CvtZero, CvtNoconv,
     CvtUnshiftNoconv, CvtUnshiftOk, CvtCharLength, CvtWideMax, CvtWideEncoding, CvtWideIn, CvtWideOut,
     CvtWideLength, CvtUtfMax, CvtU16In, CvtU16Out, CvtU16Length, CvtU32In, CvtU32Out, CvtU32Length,
+    // time_put<char>
+    TimePutGetcat, TimePut, TimeDoPut,
     // miscellaneous
-    Fiopen, WFiopen, Setw, Setprecision, Resetiosflags, ManipWidth, ManipPrecision, ManipResetflags,
+    Fiopen, WFiopen, Setw, Setprecision, Resetiosflags, Setiosflags, Setbase, ManipWidth, ManipPrecision, ManipResetflags,
+    ManipSetflags, ManipBase, RandomDevice, Exp, FExp, NewHandler,
     CcThreadId, CcSchedule, CcRelease, CcChoreCallback, CcLog, CcContextCtor, CcCapture, CcReset,
     CcCallInContext, CcUnobserved, CcUnhandled, Mbrtowc, Strcoll, Strxfrm, Wcscoll, Wcsxfrm,
 };
 
-struct Entry { Name name; K key; };
+// `wide` selects the wchar_t instantiation of a stream member.
+struct Entry { Name name; K key; bool wide = false; };
+struct Service { K key; bool wide; };
 
 #define SB "?$basic_streambuf@DU?$char_traits@D@std@@@std@@"
 #define WSB "?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@"
@@ -92,6 +102,8 @@ struct Entry { Name name; K key; };
 #define OS "?$basic_ostream@DU?$char_traits@D@std@@@std@@"
 #define WOS "?$basic_ostream@_WU?$char_traits@_W@std@@@std@@"
 #define IS "?$basic_istream@DU?$char_traits@D@std@@@std@@"
+#define WIS "?$basic_istream@_WU?$char_traits@_W@std@@@std@@"
+#define IOSM "?$basic_iostream@DU?$char_traits@D@std@@@std@@"
 #define FPOS "?AV?$fpos@U_Mbstatet@@@2@"
 // The same templates as argument types, before their namespace back-reference.
 #define SBA "?$basic_streambuf@DU?$char_traits@D@std@@@"
@@ -99,6 +111,8 @@ struct Entry { Name name; K key; };
 #define OSA "?$basic_ostream@DU?$char_traits@D@std@@@"
 #define WOSA "?$basic_ostream@_WU?$char_traits@_W@std@@@"
 #define ISA "?$basic_istream@DU?$char_traits@D@std@@@"
+#define IOSA "?$basic_ios@DU?$char_traits@D@std@@@"
+#define IOSMA "?$basic_iostream@DU?$char_traits@D@std@@@"
 
 constexpr Entry exports[]{
     {"?xsputn@" SB "MEAA_JPEBD_J@Z",K::SbXsputn},
@@ -142,8 +156,62 @@ constexpr Entry exports[]{
     {"?snextc@" SB "QEAAHXZ",K::SbSnextc},
     {"?sgetc@" SB "QEAAHXZ",K::SbSgetc},
     {"?sbumpc@" SB "QEAAHXZ",K::SbSbumpc},
-    {"?sputn@" WSB "QEAA_JPEB_W_J@Z",K::WSbSputn},
-    {"?sputc@" WSB "QEAAG_W@Z",K::WSbSputc},
+    {"?sgetn@" SB "QEAA_JPEAD_J@Z",K::SbSgetn},
+    {"?sungetc@" SB "QEAAHXZ",K::SbSungetc},
+    {"?sputbackc@" SB "QEAAHD@Z",K::SbSputbackc},
+    {"?swap@" SB "IEAAXAEAV12@@Z",K::SbSwap},
+    {"?pubsync@" SB "QEAAHXZ",K::SbPubsync},
+    {"?pubimbue@" SB "QEAA?AVlocale@2@AEBV32@@Z",K::SbPubimbue},
+    {"?in_avail@" SB "QEAA_JXZ",K::SbInAvail},
+
+    {"?xsputn@" WSB "MEAA_JPEB_W_J@Z",K::SbXsputn,true},
+    {"?xsgetn@" WSB "MEAA_JPEA_W_J@Z",K::SbXsgetn,true},
+    {"?showmanyc@" WSB "MEAA_JXZ",K::SbShowmanyc,true},
+    {"?uflow@" WSB "MEAAGXZ",K::SbUflow,true},
+    {"?sync@" WSB "MEAAHXZ",K::SbSync,true},
+    {"?imbue@" WSB "MEAAXAEBVlocale@2@@Z",K::SbImbue,true},
+    {"?_Unlock@" WSB "UEAAXXZ",K::SbUnlock,true},
+    {"?_Lock@" WSB "UEAAXXZ",K::SbLock,true},
+    {"?setbuf@" WSB "MEAAPEAV12@PEA_W_J@Z",K::SbSetbuf,true},
+    {"?underflow@" WSB "MEAAGXZ",K::SbUnderflow,true},
+    {"?pbackfail@" WSB "MEAAGG@Z",K::SbPbackfail,true},
+    {"?seekpos@" WSB "MEAA" FPOS "V32@H@Z",K::SbSeekpos,true},
+    {"?seekoff@" WSB "MEAA" FPOS "_JHH@Z",K::SbSeekoff,true},
+    {"?overflow@" WSB "MEAAGG@Z",K::SbOverflow,true},
+    {"??1" WSB "UEAA@XZ",K::SbDtor,true},
+    {"??0" WSB "IEAA@XZ",K::SbCtor,true},
+    {"??0" WSB "IEAA@AEBV01@@Z",K::SbCopy,true},
+    {"?sputn@" WSB "QEAA_JPEB_W_J@Z",K::SbSputn,true},
+    {"?sputc@" WSB "QEAAG_W@Z",K::SbSputc,true},
+    {"?_Pninc@" WSB "IEAAPEA_WXZ",K::SbPninc,true},
+    {"?setg@" WSB "IEAAXPEA_W00@Z",K::SbSetg,true},
+    {"?pptr@" WSB "IEBAPEA_WXZ",K::SbPptr,true},
+    {"?gptr@" WSB "IEBAPEA_WXZ",K::SbGptr,true},
+    {"?gbump@" WSB "IEAAXH@Z",K::SbGbump,true},
+    {"?epptr@" WSB "IEBAPEA_WXZ",K::SbEpptr,true},
+    {"?egptr@" WSB "IEBAPEA_WXZ",K::SbEgptr,true},
+    {"?eback@" WSB "IEBAPEA_WXZ",K::SbEback,true},
+    {"?setp@" WSB "IEAAXPEA_W0@Z",K::SbSetp2,true},
+    {"?setp@" WSB "IEAAXPEA_W00@Z",K::SbSetp3,true},
+    {"?pbase@" WSB "IEBAPEA_WXZ",K::SbPbase,true},
+    {"?pbump@" WSB "IEAAXH@Z",K::SbPbump,true},
+    {"?getloc@" WSB "QEBA?AVlocale@2@XZ",K::SbGetloc,true},
+    {"?_Pnavail@" WSB "IEBA_JXZ",K::SbPnavail,true},
+    {"?_Init@" WSB "IEAAXXZ",K::SbInit0,true},
+    {"?_Init@" WSB "IEAAXPEAPEA_W0PEAH001@Z",K::SbInit6,true},
+    {"?_Gninc@" WSB "IEAAPEA_WXZ",K::SbGninc,true},
+    {"?_Gndec@" WSB "IEAAPEA_WXZ",K::SbGndec,true},
+    {"?_Gnavail@" WSB "IEBA_JXZ",K::SbGnavail,true},
+    {"?snextc@" WSB "QEAAGXZ",K::SbSnextc,true},
+    {"?sgetc@" WSB "QEAAGXZ",K::SbSgetc,true},
+    {"?sbumpc@" WSB "QEAAGXZ",K::SbSbumpc,true},
+    {"?sgetn@" WSB "QEAA_JPEA_W_J@Z",K::SbSgetn,true},
+    {"?sungetc@" WSB "QEAAGXZ",K::SbSungetc,true},
+    {"?sputbackc@" WSB "QEAAG_W@Z",K::SbSputbackc,true},
+    {"?swap@" WSB "IEAAXAEAV12@@Z",K::SbSwap,true},
+    {"?pubsync@" WSB "QEAAHXZ",K::SbPubsync,true},
+    {"?pubimbue@" WSB "QEAA?AVlocale@2@AEBV32@@Z",K::SbPubimbue,true},
+    {"?in_avail@" WSB "QEAA_JXZ",K::SbInAvail,true},
 
     {"?setstate@" IOS "QEAAXH_N@Z",K::IosSetstate},
     {"??1" IOS "UEAA@XZ",K::IosDtor},
@@ -157,10 +225,27 @@ constexpr Entry exports[]{
     {"?rdbuf@" IOS "QEAAPEAV" SBA "2@PEAV32@@Z",K::IosSetRdbuf},
     {"?init@" IOS "IEAAXPEAV" SBA "2@_N@Z",K::IosInit},
     {"?fill@" IOS "QEAADD@Z",K::IosSetFill},
-    {"?tie@" WIOS "QEBAPEAV" WOSA "2@XZ",K::IosTie},
-    {"?setstate@" WIOS "QEAAXH_N@Z",K::IosSetstate},
-    {"?rdbuf@" WIOS "QEBAPEAV" WSBA "2@XZ",K::IosRdbuf},
-    {"?fill@" WIOS "QEBA_WXZ",K::WIosFill},
+    {"?tie@" IOS "QEAAPEAV" OSA "2@PEAV32@@Z",K::IosSetTie},
+    {"?narrow@" IOS "QEBADDD@Z",K::IosNarrow},
+    {"?copyfmt@" IOS "QEAAAEAV12@AEBV12@@Z",K::IosCopyfmt},
+    {"?swap@" IOS "IEAAXAEAV12@@Z",K::IosSwap},
+
+    {"?setstate@" WIOS "QEAAXH_N@Z",K::IosSetstate,true},
+    {"??1" WIOS "UEAA@XZ",K::IosDtor,true},
+    {"??0" WIOS "IEAA@XZ",K::IosCtor,true},
+    {"?rdbuf@" WIOS "QEBAPEAV" WSBA "2@XZ",K::IosRdbuf,true},
+    {"?tie@" WIOS "QEBAPEAV" WOSA "2@XZ",K::IosTie,true},
+    {"?fill@" WIOS "QEBA_WXZ",K::IosFill,true},
+    {"?widen@" WIOS "QEBA_WD@Z",K::IosWiden,true},
+    {"?imbue@" WIOS "QEAA?AVlocale@2@AEBV32@@Z",K::IosImbue,true},
+    {"?clear@" WIOS "QEAAXH_N@Z",K::IosClear,true},
+    {"?rdbuf@" WIOS "QEAAPEAV" WSBA "2@PEAV32@@Z",K::IosSetRdbuf,true},
+    {"?init@" WIOS "IEAAXPEAV" WSBA "2@_N@Z",K::IosInit,true},
+    {"?fill@" WIOS "QEAA_W_W@Z",K::IosSetFill,true},
+    {"?tie@" WIOS "QEAAPEAV" WOSA "2@PEAV32@@Z",K::IosSetTie,true},
+    {"?narrow@" WIOS "QEBAD_WD@Z",K::IosNarrow,true},
+    {"?copyfmt@" WIOS "QEAAAEAV12@AEBV12@@Z",K::IosCopyfmt,true},
+    {"?swap@" WIOS "IEAAXAEAV12@@Z",K::IosSwap,true},
 
     {"?width@ios_base@std@@QEBA_JXZ",K::BaseWidth},
     {"?width@ios_base@std@@QEAA_J_J@Z",K::BaseSetWidth},
@@ -182,11 +267,21 @@ constexpr Entry exports[]{
     {"?_Addstd@ios_base@std@@SAXPEAV12@@Z",K::BaseAddstd},
     {"??1ios_base@std@@UEAA@XZ",K::BaseDtor},
     {"??0ios_base@std@@IEAA@XZ",K::BaseCtor},
+    {"?flags@ios_base@std@@QEAAHH@Z",K::BaseSetFlags},
+    {"?precision@ios_base@std@@QEAA_J_J@Z",K::BaseSetPrecision},
+    {"?exceptions@ios_base@std@@QEBAHXZ",K::BaseExceptions},
+    {"?exceptions@ios_base@std@@QEAAXH@Z",K::BaseSetExceptions},
+    {"?setstate@ios_base@std@@QEAAXH_N@Z",K::BaseSetstate},
+    {"?copyfmt@ios_base@std@@QEAAAEAV12@AEBV12@@Z",K::BaseCopyfmt},
+    {"?iword@ios_base@std@@QEAAAEAJH@Z",K::BaseIword},
+    {"?pword@ios_base@std@@QEAAAEAPEAXH@Z",K::BasePword},
+    {"?xalloc@ios_base@std@@SAHXZ",K::BaseXalloc},
+    {"?register_callback@ios_base@std@@QEAAXP6AXW4event@12@AEAV12@H@ZH@Z",K::BaseRegister},
+    {"?imbue@ios_base@std@@QEAA?AVlocale@2@AEBV32@@Z",K::BaseImbue},
+    {"?swap@ios_base@std@@QEAAXAEAV12@@Z",K::BaseSwap},
 
     {"?flush@" OS "QEAAAEAV12@XZ",K::OsFlush},
     {"?_Osfx@" OS "QEAAXXZ",K::OsOsfx},
-    {"?flush@" WOS "QEAAAEAV12@XZ",K::OsFlush},
-    {"?_Osfx@" WOS "QEAAXXZ",K::OsOsfx},
     {"??1" OS "UEAA@XZ",K::OsDtor},
     {"??0" OS "QEAA@PEAV" SBA "1@_N@Z",K::OsCtor},
     {"?put@" OS "QEAAAEAV12@D@Z",K::OsPut},
@@ -206,7 +301,43 @@ constexpr Entry exports[]{
     {"??6" OS "QEAAAEAV01@_N@Z",K::OsBool},
     {"??6" OS "QEAAAEAV01@N@Z",K::OsDouble},
     {"??6" OS "QEAAAEAV01@M@Z",K::OsFloat},
+    {"??6" OS "QEAAAEAV01@O@Z",K::OsDouble}, // long double is binary64
     {"??6" OS "QEAAAEAV01@PEBX@Z",K::OsPtr},
+    {"??6" OS "QEAAAEAV01@PEAV" SBA "1@@Z",K::OsBuf},
+    {"??6" OS "QEAAAEAV01@P6AAEAV" IOSA "1@AEAV21@@Z@Z",K::OsIosManip},
+    {"?seekp@" OS "QEAAAEAV12@_JH@Z",K::OsSeekp2},
+    {"??_D" OS "QEAAXXZ",K::OsVbase},
+    {"?swap@" OS "IEAAXAEAV12@@Z",K::OsSwap},
+    {"?opfx@" OS "QEAA_NXZ",K::OsOpfx},
+    {"?osfx@" OS "QEAAXXZ",K::OsOsfx},
+
+    {"?flush@" WOS "QEAAAEAV12@XZ",K::OsFlush,true},
+    {"?_Osfx@" WOS "QEAAXXZ",K::OsOsfx,true},
+    {"??1" WOS "UEAA@XZ",K::OsDtor,true},
+    {"??0" WOS "QEAA@PEAV" WSBA "1@_N@Z",K::OsCtor,true},
+    {"?put@" WOS "QEAAAEAV12@_W@Z",K::OsPut,true},
+    {"?write@" WOS "QEAAAEAV12@PEB_W_J@Z",K::OsWrite,true},
+    {"?tellp@" WOS "QEAA" FPOS "XZ",K::OsTellp,true},
+    {"?seekp@" WOS "QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",K::OsSeekp,true},
+    {"??6" WOS "QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z",K::OsManip,true},
+    {"??6" WOS "QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z",K::OsIosManip,true},
+    {"??6" WOS "QEAAAEAV01@H@Z",K::OsInt,true},
+    {"??6" WOS "QEAAAEAV01@I@Z",K::OsUInt,true},
+    {"??6" WOS "QEAAAEAV01@J@Z",K::OsLong,true},
+    {"??6" WOS "QEAAAEAV01@K@Z",K::OsULong,true},
+    {"??6" WOS "QEAAAEAV01@_J@Z",K::OsLLong,true},
+    {"??6" WOS "QEAAAEAV01@_K@Z",K::OsULLong,true},
+    {"??6" WOS "QEAAAEAV01@F@Z",K::OsShort,true},
+    {"??6" WOS "QEAAAEAV01@G@Z",K::OsUShort,true},
+    {"??6" WOS "QEAAAEAV01@_N@Z",K::OsBool,true},
+    {"??6" WOS "QEAAAEAV01@N@Z",K::OsDouble,true},
+    {"??6" WOS "QEAAAEAV01@O@Z",K::OsDouble,true},
+    {"??6" WOS "QEAAAEAV01@M@Z",K::OsFloat,true},
+    {"??6" WOS "QEAAAEAV01@PEBX@Z",K::OsPtr,true},
+    {"??6" WOS "QEAAAEAV01@PEAV" WSBA "1@@Z",K::OsBuf,true},
+    {"?seekp@" WOS "QEAAAEAV12@_JH@Z",K::OsSeekp2,true},
+    {"??_D" WOS "QEAAXXZ",K::OsVbase,true},
+    {"?swap@" WOS "IEAAXAEAV12@@Z",K::OsSwap,true},
 
     {"??1" IS "UEAA@XZ",K::IsDtor},
     {"??0" IS "QEAA@PEAV" SBA "1@_N@Z",K::IsCtor},
@@ -221,17 +352,81 @@ constexpr Entry exports[]{
     {"?getline@" IS "QEAAAEAV12@PEAD_J@Z",K::IsGetline},
     {"??5" IS "QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z",K::IsIosManip},
     {"??5" IS "QEAAAEAV01@AEAN@Z",K::IsDouble},
+    {"??5" IS "QEAAAEAV01@AEAM@Z",K::IsFloat},
     {"??5" IS "QEAAAEAV01@AEAI@Z",K::IsUInt},
     {"??5" IS "QEAAAEAV01@AEA_K@Z",K::IsULLong},
     {"??5" IS "QEAAAEAV01@AEAJ@Z",K::IsLong},
     {"??5" IS "QEAAAEAV01@AEAH@Z",K::IsInt},
-    {"??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",K::IosmDtor},
-    {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV" SBA "1@@Z",K::IosmCtor},
+    {"??5" IS "QEAAAEAV01@AEA_J@Z",K::IsLLong},
+    {"??5" IS "QEAAAEAV01@AEAF@Z",K::IsShort},
+    {"??5" IS "QEAAAEAV01@AEAG@Z",K::IsUShort},
+    {"??5" IS "QEAAAEAV01@AEAK@Z",K::IsULong},
+    {"??5" IS "QEAAAEAV01@AEA_N@Z",K::IsBool},
+    {"??5" IS "QEAAAEAV01@AEAO@Z",K::IsDouble},
+    {"??5" IS "QEAAAEAV01@AEAPEAX@Z",K::IsPtr},
+    {"??5" IS "QEAAAEAV01@PEAV" SBA "1@@Z",K::IsBuf},
+    {"??5" IS "QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z",K::OsManip},
+    {"?get@" IS "QEAAAEAV12@AEAD@Z",K::IsGetChar},
+    {"?get@" IS "QEAAAEAV12@PEAD_J@Z",K::IsGetN},
+    {"?get@" IS "QEAAAEAV12@PEAD_JD@Z",K::IsGetNDelim},
+    {"?getline@" IS "QEAAAEAV12@PEAD_JD@Z",K::IsGetlineDelim},
+    {"?ignore@" IS "QEAAAEAV12@_JH@Z",K::IsIgnore},
+    {"?putback@" IS "QEAAAEAV12@D@Z",K::IsPutback},
+    {"?unget@" IS "QEAAAEAV12@XZ",K::IsUnget},
+    {"?readsome@" IS "QEAA_JPEAD_J@Z",K::IsReadsome},
+    {"?sync@" IS "QEAAHXZ",K::IsSync},
+    {"??_D" IS "QEAAXXZ",K::IsVbase},
+    {"?swap@" IS "IEAAXAEAV12@@Z",K::IsSwap},
+
+    {"??1" WIS "UEAA@XZ",K::IsDtor,true},
+    {"??0" WIS "QEAA@PEAV" WSBA "1@_N@Z",K::IsCtor,true},
+    {"?_Ipfx@" WIS "QEAA_N_N@Z",K::IsIpfx,true},
+    {"?read@" WIS "QEAAAEAV12@PEA_W_J@Z",K::IsRead,true},
+    {"?peek@" WIS "QEAAGXZ",K::IsPeek,true},
+    {"?get@" WIS "QEAAGXZ",K::IsGet,true},
+    {"?gcount@" WIS "QEBA_JXZ",K::IsGcount,true},
+    {"?tellg@" WIS "QEAA" FPOS "XZ",K::IsTellg,true},
+    {"?seekg@" WIS "QEAAAEAV12@_JH@Z",K::IsSeekg2,true},
+    {"?seekg@" WIS "QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",K::IsSeekgPos,true},
+    {"?getline@" WIS "QEAAAEAV12@PEA_W_J@Z",K::IsGetline,true},
+    {"??5" WIS "QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z",K::IsIosManip,true},
+    {"??5" WIS "QEAAAEAV01@AEAN@Z",K::IsDouble,true},
+    {"??5" WIS "QEAAAEAV01@AEAM@Z",K::IsFloat,true},
+    {"??5" WIS "QEAAAEAV01@AEAI@Z",K::IsUInt,true},
+    {"??5" WIS "QEAAAEAV01@AEA_K@Z",K::IsULLong,true},
+    {"??5" WIS "QEAAAEAV01@AEAJ@Z",K::IsLong,true},
+    {"??5" WIS "QEAAAEAV01@AEAH@Z",K::IsInt,true},
+    {"??5" WIS "QEAAAEAV01@AEA_J@Z",K::IsLLong,true},
+    {"??5" WIS "QEAAAEAV01@AEAF@Z",K::IsShort,true},
+    {"??5" WIS "QEAAAEAV01@AEAG@Z",K::IsUShort,true},
+    {"??5" WIS "QEAAAEAV01@AEAK@Z",K::IsULong,true},
+    {"??5" WIS "QEAAAEAV01@AEA_N@Z",K::IsBool,true},
+    {"??5" WIS "QEAAAEAV01@AEAO@Z",K::IsDouble,true},
+    {"??5" WIS "QEAAAEAV01@AEAPEAX@Z",K::IsPtr,true},
+    {"??5" WIS "QEAAAEAV01@PEAV" WSBA "1@@Z",K::IsBuf,true},
+    {"??5" WIS "QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z",K::OsManip,true},
+    {"?get@" WIS "QEAAAEAV12@AEA_W@Z",K::IsGetChar,true},
+    {"?get@" WIS "QEAAAEAV12@PEA_W_J@Z",K::IsGetN,true},
+    {"?get@" WIS "QEAAAEAV12@PEA_W_J_W@Z",K::IsGetNDelim,true},
+    {"?getline@" WIS "QEAAAEAV12@PEA_W_J_W@Z",K::IsGetlineDelim,true},
+    {"?ignore@" WIS "QEAAAEAV12@_JG@Z",K::IsIgnore,true},
+    {"?putback@" WIS "QEAAAEAV12@_W@Z",K::IsPutback,true},
+    {"?unget@" WIS "QEAAAEAV12@XZ",K::IsUnget,true},
+    {"?readsome@" WIS "QEAA_JPEA_W_J@Z",K::IsReadsome,true},
+    {"?sync@" WIS "QEAAHXZ",K::IsSync,true},
+    {"??_D" WIS "QEAAXXZ",K::IsVbase,true},
+    {"?swap@" WIS "IEAAXAEAV12@@Z",K::IsSwap,true},
+
+    {"??_D" IOSM "QEAAXXZ",K::IosmVbase},
+    {"?swap@" IOSM "IEAAXAEAV12@@Z",K::IosmSwap},
+    {"??1" IOSM "UEAA@XZ",K::IosmDtor},
+    {"??0" IOSM "QEAA@PEAV" SBA "1@@Z",K::IosmCtor},
 
     {"??Bid@locale@std@@QEAA_KXZ",K::LocId},
     {"?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z",K::LocInit},
     {"?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",K::LocGlobal},
     {"?classic@locale@std@@SAAEBV12@XZ",K::LocClassic},
+    {"?global@locale@std@@SA?AV12@AEBV12@@Z",K::LocSetGlobal},
     {"?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z",K::LocimpNewCopy},
     {"?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z",K::LocimpNewBool},
     {"?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z",K::LocimpAddfac},
@@ -254,11 +449,17 @@ constexpr Entry exports[]{
     {"?_Gettrue@_Locinfo@std@@QEBAPEBDXZ",K::InfoTrue},
     {"?_Getfalse@_Locinfo@std@@QEBAPEBDXZ",K::InfoFalse},
     {"?_Getname@_Locinfo@std@@QEBAPEBDXZ",K::InfoName},
+    {"?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ",K::InfoLconv},
     {"??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z",K::YarnAssign},
+    {"??4?$_Yarn@_W@std@@QEAAAEAV01@PEB_W@Z",K::WYarnAssign},
     {"?c_str@?$_Yarn@D@std@@QEBAPEBDXZ",K::YarnCstr},
 
     {"?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",K::CtypeGetcat},
     {"?tolower@?$ctype@D@std@@QEBADD@Z",K::CtypeTolowerFn},
+    {"?toupper@?$ctype@D@std@@QEBADD@Z",K::CtypeToupperFn},
+    {"?toupper@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z",K::CtypeToupperRangeFn},
+    {"?narrow@?$ctype@D@std@@QEBADDD@Z",K::CtypeNarrowFn},
+    {"?narrow@?$ctype@D@std@@QEBAPEBDPEBD0DPEAD@Z",K::CtypeNarrowRangeFn},
     {"?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z",K::CtypeTolowerRangeFn},
     {"?widen@?$ctype@D@std@@QEBAPEBDPEBD0PEAD@Z",K::CtypeWidenRangeFn},
     {"?widen@?$ctype@D@std@@QEBADD@Z",K::CtypeWidenFn},
@@ -283,11 +484,23 @@ constexpr Entry exports[]{
     {"??0?$codecvt@_UDU_Mbstatet@@@std@@QEAA@_K@Z",K::U32CvtCtor},
     {"??0?$codecvt@_SDU_Mbstatet@@@std@@QEAA@_K@Z",K::U16CvtCtor},
 
+    {"?_Getcat@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@"
+     "SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",K::TimePutGetcat},
+    {"?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@"
+     "QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@PEBD3@Z",K::TimePut},
+
     {"?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",K::Fiopen},
     {"?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",K::WFiopen},
     {"?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z",K::Setw},
     {"?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z",K::Setprecision},
     {"?resetiosflags@std@@YA?AU?$_Smanip@H@1@H@Z",K::Resetiosflags},
+    {"?setiosflags@std@@YA?AU?$_Smanip@H@1@H@Z",K::Setiosflags},
+    {"?setbase@std@@YA?AU?$_Smanip@H@1@H@Z",K::Setbase},
+    {"?_Random_device@std@@YAIXZ",K::RandomDevice},
+    {"?get_new_handler@std@@YAP6AXXZXZ",K::NewHandler},
+    {"_Exp",K::Exp},
+    {"_LExp",K::Exp},
+    {"_FExp",K::FExp},
 
     {"?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ",K::CcThreadId},
     {"?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z",K::CcSchedule},
@@ -327,6 +540,23 @@ constexpr Entry slots[]{
     {"msvcp.file.xsgetn",K::FileXsgetn},{"msvcp.file.xsputn",K::FileXsputn},
     {"msvcp.file.seekoff",K::FileSeekoff},{"msvcp.file.seekpos",K::FileSeekpos},{"msvcp.file.sync",K::FileSync},
     {"msvcp.ios_base.sdtor",K::BaseSdtor},{"msvcp.ios.sdtor",K::IosSdtor},
+    {"msvcp.wsb.sdtor",K::SbSdtor,true},
+    {"msvcp.wsb.lock",K::SbLock,true},
+    {"msvcp.wsb.unlock",K::SbUnlock,true},
+    {"msvcp.wsb.overflow",K::SbOverflow,true},
+    {"msvcp.wsb.pbackfail",K::SbPbackfail,true},
+    {"msvcp.wsb.showmanyc",K::SbShowmanyc,true},
+    {"msvcp.wsb.underflow",K::SbUnderflow,true},
+    {"msvcp.wsb.uflow",K::SbUflow,true},
+    {"msvcp.wsb.xsgetn",K::SbXsgetn,true},
+    {"msvcp.wsb.xsputn",K::SbXsputn,true},
+    {"msvcp.wsb.seekoff",K::SbSeekoff,true},
+    {"msvcp.wsb.seekpos",K::SbSeekpos,true},
+    {"msvcp.wsb.setbuf",K::SbSetbuf,true},
+    {"msvcp.wsb.sync",K::SbSync,true},
+    {"msvcp.wsb.imbue",K::SbImbue,true},
+    {"msvcp.wios.sdtor",K::IosSdtor,true},{"msvcp.wistream.vdtor",K::IsVdtor,true},
+    {"msvcp.wostream.vdtor",K::OsVdtor,true},{"msvcp.time_put.do_put",K::TimeDoPut},
     {"msvcp.istream.vdtor",K::IsVdtor},{"msvcp.ostream.vdtor",K::OsVdtor},{"msvcp.iostream.vdtor",K::IosmVdtor},
     {"msvcp.facet.sdtor",K::FacetSdtor},{"msvcp.facet.incref",K::FacetIncref},
     {"msvcp.facet.decref",K::FacetDecref},{"msvcp.locimp.sdtor",K::LocimpSdtor},
@@ -350,17 +580,19 @@ constexpr Entry slots[]{
     {"msvcp.cvt.u16_length",K::CvtU16Length},{"msvcp.cvt.u32_in",K::CvtU32In},
     {"msvcp.cvt.u32_out",K::CvtU32Out},{"msvcp.cvt.u32_length",K::CvtU32Length},
     {"msvcp.manip.width",K::ManipWidth},{"msvcp.manip.precision",K::ManipPrecision},
-    {"msvcp.manip.resetflags",K::ManipResetflags},{"msvcp.chore.callback",K::CcChoreCallback},
+    {"msvcp.manip.resetflags",K::ManipResetflags},{"msvcp.manip.setflags",K::ManipSetflags},
+    {"msvcp.manip.base",K::ManipBase},{"msvcp.chore.callback",K::CcChoreCallback},
 };
 
 // Data exports and their offsets in the static block.
 struct DataEntry { Name name; Va offset; };
 constexpr Va block_size = 0x1000;
 constexpr Va table_offset = 0, vb_ostream = 0x200, vb_istream = 0x208, vb_iostream_is = 0x210,
-             vb_iostream_os = 0x218, classic_offset = 0x240, raise_offset = 0x2a0, cout_offset = 0x300,
+             vb_iostream_os = 0x218, classic_offset = 0x240, raise_offset = 0x2a0, id_count = 0x2a8, cout_offset = 0x300,
              cin_offset = 0x380, cerr_offset = 0x400, clog_offset = 0x480, filebuf_offset = 0x500;
 constexpr Va id_ctype = 0x260, id_codecvt = 0x268, id_wcodecvt = 0x270, id_collate = 0x278,
-             id_numpunct = 0x280, id_wctype = 0x288, id_wcollate = 0x290;
+             id_numpunct = 0x280, id_wctype = 0x288, id_wcollate = 0x290, id_timeput = 0x298,
+             xalloc_index = 0x2ac;
 constexpr DataEntry data_exports[]{
     {"?id@?$ctype@D@std@@2V0locale@2@A",id_ctype},
     {"?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",id_codecvt},
@@ -369,11 +601,28 @@ constexpr DataEntry data_exports[]{
     {"?id@?$numpunct@D@std@@2V0locale@2@A",id_numpunct},
     {"?id@?$ctype@_W@std@@2V0locale@2@A",id_wctype},
     {"?id@?$collate@_W@std@@2V0locale@2@A",id_wcollate},
+    {"?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A",id_timeput},
+    {"?_Index@ios_base@std@@0HA",xalloc_index},
     {"?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA",raise_offset},
+    {"?_Id_cnt@id@locale@std@@0HA",id_count},
     {"?cout@std@@3V" OSA "1@A",cout_offset},
     {"?cin@std@@3V" ISA "1@A",cin_offset},
     {"?cerr@std@@3V" OSA "1@A",cerr_offset},
     {"?clog@std@@3V" OSA "1@A",clog_offset},
+};
+// Exported vtables: the export is the address of the first slot.
+struct VtableEntry { Name name, type; };
+constexpr VtableEntry vtable_exports[]{
+    {"??_7" SB "6B@","std::basic_streambuf<char>"},{"??_7" WSB "6B@","std::basic_streambuf<wchar_t>"},
+    {"??_7" IOS "6B@","std::basic_ios<char>"},{"??_7" WIOS "6B@","std::basic_ios<wchar_t>"},
+    {"??_7" OS "6B@","std::basic_ostream<char>"},{"??_7" WOS "6B@","std::basic_ostream<wchar_t>"},
+    {"??_7" IS "6B@","std::basic_istream<char>"},{"??_7" WIS "6B@","std::basic_istream<wchar_t>"},
+    {"??_7" IOSM "6B@","std::basic_iostream<char>"},{"??_7ios_base@std@@6B@","std::ios_base"},
+};
+// Virtual-base tables of the streams.
+constexpr DataEntry vbtable_exports[]{
+    {"??_8" OS "7B@",vb_ostream},{"??_8" WOS "7B@",vb_ostream},
+    {"??_8" IS "7B@",vb_istream},{"??_8" WIS "7B@",vb_istream},
 };
 
 #undef SB
@@ -384,25 +633,29 @@ constexpr DataEntry data_exports[]{
 #undef WOS
 #undef IS
 #undef FPOS
+#undef WIS
+#undef IOSM
+#undef IOSA
+#undef IOSMA
 #undef SBA
 #undef WSBA
 #undef OSA
 #undef WOSA
 #undef ISA
 
-const std::unordered_map<Name,K>& export_keys() {
+const std::unordered_map<Name,Service>& export_keys() {
     static const auto table = [] {
-        std::unordered_map<Name,K> keys;
-        for (const auto& e : exports) keys.emplace(e.name,e.key);
+        std::unordered_map<Name,Service> keys;
+        for (const auto& e : exports) keys.emplace(e.name,Service{e.key,e.wide});
         return keys;
     }();
     return table;
 }
 
-const std::unordered_map<Name,K>& slot_keys() {
+const std::unordered_map<Name,Service>& slot_keys() {
     static const auto table = [] {
-        std::unordered_map<Name,K> keys;
-        for (const auto& e : slots) keys.emplace(e.name,e.key);
+        std::unordered_map<Name,Service> keys;
+        for (const auto& e : slots) keys.emplace(e.name,Service{e.key,e.wide});
         return keys;
     }();
     return table;
@@ -419,12 +672,13 @@ unsigned arity(K key) {
     case K::CvtUnshiftFn: case K::CvtUnshiftNoconv: case K::CvtUnshiftOk: case K::CvtCharLength:
     case K::CvtWideLength: case K::CvtU16Length: case K::CvtU32Length: case K::CtypeNarrowRange:
     case K::WctypeNarrowRange: case K::SbSeekoff: case K::FileSeekoff: case K::Mbrtowc: case K::Strcoll:
-    case K::Strxfrm: case K::Wcscoll: case K::Wcsxfrm: return 5;
+    case K::Strxfrm: case K::Wcscoll: case K::Wcsxfrm: case K::CtypeNarrowRangeFn: return 5;
+    case K::TimePut: case K::TimeDoPut: return 8;
     default: return 4;
     }
 }
 
-std::optional<K> key_of(Name name) {
+std::optional<Service> key_of(Name name) {
     const auto& table = name.starts_with("msvcp.") ? slot_keys() : export_keys();
     const auto found = table.find(name);
     if (found == table.end()) return std::nullopt;
@@ -466,19 +720,11 @@ std::uint16_t classic_mask(unsigned ch) {
     return mask;
 }
 
+// wchar_t classification uses the runtime's Unicode tables, whose C1 bits
+// are the ctype_base masks.
 std::uint16_t wide_mask(unsigned ch) {
     if (ch < 128) return classic_mask(ch);
-    const auto w = static_cast<std::wint_t>(ch);
-    std::uint16_t mask = 0;
-    if (std::iswupper(w)) mask |= m_upper | m_alpha;
-    if (std::iswlower(w)) mask |= m_lower | m_alpha;
-    if (std::iswalpha(w)) mask |= m_alpha;
-    if (std::iswdigit(w)) mask |= m_digit;
-    if (std::iswspace(w)) mask |= m_space;
-    if (std::iswpunct(w)) mask |= m_punct;
-    if (std::iswcntrl(w)) mask |= m_cntrl;
-    if (std::iswblank(w)) mask |= m_blank;
-    return mask;
+    return static_cast<std::uint16_t>(Text::character_flags(static_cast<char16_t>(ch)) & 0x1ff);
 }
 
 unsigned ascii_lower(unsigned ch) { return ch >= 'A' && ch <= 'Z' ? ch + 32 : ch; }
@@ -606,14 +852,14 @@ struct MsvcpOps {
         if (inserted) r.extra_.msvcp_slots.emplace(address,std::string(name));
         return found->second;
     }
-    std::optional<K> own(Va target) {
+    std::optional<Service> own(Va target) {
         std::lock_guard lock(r.extra_.mutex);
         const auto found = r.extra_.msvcp_slots.find(target);
         if (found == r.extra_.msvcp_slots.end()) return std::nullopt;
         return key_of(found->second);
     }
     Va call_function(Va target, std::span<const Va> args) {
-        if (const auto key = own(target)) return invoke(*key,args);
+        if (const auto service = own(target)) return invoke(service->key,args,service->wide);
         if (!c) throw std::logic_error("MSVCP callback outside guest execution");
         return c->callback(target,args);
     }
@@ -762,10 +1008,14 @@ struct MsvcpOps {
     }
     Va facet_id(Va id) {
         if (const auto value = rd<Va>(id)) return value;
-        std::lock_guard lock(r.extra_.mutex);
+        // locale::id's conversion is inline in every module, so the counter
+        // is shared with guest code under the locale lock.
+        const auto counter = block()+id_count;
+        Lockit guard(*this,0);
         auto value = rd<Va>(id);
         if (!value) {
-            value = ++r.extra_.facet_ids;
+            value = rd<U32>(counter)+1;
+            wr<U32>(counter,static_cast<U32>(value));
             wr<Va>(id,value);
         }
         return value;
@@ -959,6 +1209,30 @@ struct MsvcpOps {
     I32 element(Va at, unsigned size) {
         return size == 1 ? rd<std::uint8_t>(at) : rd<std::uint16_t>(at);
     }
+    // char_traits::eof() as the runtime returns it: -1, or WEOF for wchar_t.
+    static I32 end_of(unsigned size) { return size == 1 ? eof : 0xffff; }
+    void put_element(Va at, unsigned value, unsigned size) {
+        if (size == 1) wr<std::uint8_t>(at,static_cast<std::uint8_t>(value));
+        else wr<std::uint16_t>(at,static_cast<std::uint16_t>(value));
+    }
+    // Steps back over the character before gptr; with `expected`, only when
+    // it matches. The buffer's pbackfail decides everything else.
+    I32 sputbackc(Va sb, const I32* expected, unsigned size) {
+        const auto next = gptr(sb);
+        if (next && rd<Va>(cell(sb,c_gfirst)) < next) {
+            const auto ch = element(next-size,size);
+            if (!expected || *expected == ch) {
+                gbump(sb,-1,size);
+                return ch;
+            }
+        }
+        const auto meta = static_cast<U32>(expected ? *expected : end_of(size));
+        return int_result(vcall(sb,4,{size == 1 ? Va{meta} : Va{meta & 0xffff}}),size);
+    }
+    I64 in_avail(Va sb) {
+        const auto count = gnavail(sb);
+        return count > 0 ? count : static_cast<I64>(vcall(sb,5));
+    }
     I32 sgetc(Va sb, unsigned size = 1) {
         if (gnavail(sb) > 0) return element(gptr(sb),size);
         return int_result(vcall(sb,6),size);
@@ -976,7 +1250,7 @@ struct MsvcpOps {
             gbump(sb,1,size);
             return element(gptr(sb),size);
         }
-        const I32 end = size == 1 ? eof : 0xffff;
+        const I32 end = end_of(size);
         if (sbumpc(sb,size) == end) return end;
         return sgetc(sb,size);
     }
@@ -1009,23 +1283,29 @@ struct MsvcpOps {
         setp(sb,0,0,0);
         setg(sb,0,0,0);
     }
-    void setg(Va sb, Va first, Va next, Va last) {
+    void setg(Va sb, Va first, Va next, Va last, unsigned size = 1) {
         wr<Va>(cell(sb,c_gfirst),first);
         wr<Va>(cell(sb,c_gnext),next);
-        wr<I32>(cell(sb,c_gcount),static_cast<I32>(last - next));
+        wr<I32>(cell(sb,c_gcount),static_cast<I32>(static_cast<I64>(last - next) / I32(size)));
     }
-    void setp(Va sb, Va first, Va next, Va last) {
+    void setp(Va sb, Va first, Va next, Va last, unsigned size = 1) {
         wr<Va>(cell(sb,c_pfirst),first);
         wr<Va>(cell(sb,c_pnext),next);
-        wr<I32>(cell(sb,c_pcount),static_cast<I32>(last - next));
+        wr<I32>(cell(sb,c_pcount),static_cast<I32>(static_cast<I64>(last - next) / I32(size)));
     }
-    void sb_ctor(Va sb) {
-        wr<Va>(sb,vtable("std::basic_streambuf<char>"));
+    static Name sb_type(unsigned size) {
+        return size == 1 ? "std::basic_streambuf<char>" : "std::basic_streambuf<wchar_t>";
+    }
+    static Name ios_type(unsigned size) { return size == 1 ? "std::basic_ios<char>" : "std::basic_ios<wchar_t>"; }
+    static Name os_type(unsigned size) { return size == 1 ? "std::basic_ostream<char>" : "std::basic_ostream<wchar_t>"; }
+    static Name is_type(unsigned size) { return size == 1 ? "std::basic_istream<char>" : "std::basic_istream<wchar_t>"; }
+    void sb_ctor(Va sb, unsigned size = 1) {
+        wr<Va>(sb,vtable(sb_type(size)));
         wr<Va>(sb+f_plocale,new_locale());
         sb_init(sb);
     }
-    void sb_dtor(Va sb) {
-        wr<Va>(sb,vtable("std::basic_streambuf<char>"));
+    void sb_dtor(Va sb, unsigned size = 1) {
+        wr<Va>(sb,vtable(sb_type(size)));
         delete_locale(rd<Va>(sb+f_plocale));
         wr<Va>(sb+f_plocale,0);
     }
@@ -1033,6 +1313,16 @@ struct MsvcpOps {
     // Writes host text through a stream buffer: straight into its put area
     // when it has room, otherwise through xsputn from a guest buffer (the
     // thread's scratch cells unless a nested call already uses them).
+    // Formatted text is ASCII apart from the fill, which `pad` marks, so a
+    // wide stream can widen it here.
+    static constexpr char fill_mark = '\x01';
+    bool put_wide_text(Va sb, const std::string& text, std::uint16_t fill) {
+        for (const char ch : text) {
+            const unsigned unit = ch == fill_mark ? fill : static_cast<unsigned char>(ch);
+            if (sputc(sb,unit,2) == end_of(2)) return false;
+        }
+        return true;
+    }
     bool put_text(Va sb, const std::string& text) {
         if (text.empty()) return true;
         if (pnavail(sb) >= static_cast<I64>(text.size())) {
@@ -1100,16 +1390,17 @@ struct MsvcpOps {
         // Failures here are swallowed, as the sentry destructor must not throw.
         if (sb && pubsync(sb) == -1) wr<I32>(ios+f_state,state(ios) | badbit);
     }
-    bool ipfx(Va is, bool noskip) {
+    bool ipfx(Va is, bool noskip, unsigned size) {
         const auto ios = ios_of(is);
         if (good(ios)) {
             if (const auto tie = rd<Va>(ios+f_tie)) flush(tie);
             if (!noskip && (flags(ios) & fl_skipws)) {
                 const auto sb = rd<Va>(ios+f_sb);
                 I32 st = goodbit;
-                for (I32 ch = sgetc(sb); ; ch = snextc(sb)) {
-                    if (ch == eof) { st |= eofbit; break; }
-                    if (!(classic_mask(static_cast<unsigned>(ch)) & m_space)) break;
+                for (I32 ch = sgetc(sb,size); ; ch = snextc(sb,size)) {
+                    if (ch == end_of(size)) { st |= eofbit; break; }
+                    const auto unit = static_cast<unsigned>(ch);
+                    if (!((size == 1 ? classic_mask(unit) : wide_mask(unit)) & m_space)) break;
                 }
                 setstate(ios,st);
             }
@@ -1122,17 +1413,18 @@ struct MsvcpOps {
         MsvcpOps& o; Va ios;
         BufferLock lock;
         bool ok;
-        InputSentry(MsvcpOps& ops, Va is, bool noskip)
-            : o(ops), ios(ops.ios_of(is)), lock(ops,ops.rd<Va>(ios+f_sb)) { ok = o.ipfx(is,noskip); }
+        InputSentry(MsvcpOps& ops, Va is, bool noskip, unsigned size)
+            : o(ops), ios(ops.ios_of(is)), lock(ops,ops.rd<Va>(ios+f_sb)) { ok = o.ipfx(is,noskip,size); }
     };
 
     // ---------------------------------------------------- formatting
+    bool wide_text{};
     std::string pad(Va ios, std::string text, bool numeric) {
         const auto width = rd<I64>(ios+f_width);
         wr<I64>(ios+f_width,0);
         if (width <= 0 || static_cast<std::size_t>(width) <= text.size()) return text;
         const auto count = static_cast<std::size_t>(width) - text.size();
-        const char fill = rd<char>(ios+f_fill);
+        const char fill = wide_text ? fill_mark : rd<char>(ios+f_fill);
         const auto adjust = flags(ios) & fl_adjust;
         if (adjust == fl_left) return text + std::string(count,fill);
         if (adjust == fl_internal && numeric) {
@@ -1199,12 +1491,18 @@ struct MsvcpOps {
         if ((f & fl_showpos) && !text.empty() && text[0] != '-') text.insert(0,"+");
         return pad(ios,std::move(text),true);
     }
-    template<class Make> Va insert(Va os, Make make) {
+    template<class Make> Va insert(Va os, unsigned size, Make make) {
         const auto ios = ios_of(os);
         I32 st = goodbit;
         {
             OutputSentry sentry(*this,os);
-            if (sentry.ok && !put_text(rd<Va>(ios+f_sb),make(ios))) st |= badbit;
+            if (sentry.ok) {
+                const auto fill = rd<std::uint16_t>(ios+f_fill);
+                const auto sb = rd<Va>(ios+f_sb);
+                wide_text = size == 2;
+                const std::string text = make(ios);
+                if (!(size == 2 ? put_wide_text(sb,text,fill) : put_text(sb,text))) st |= badbit;
+            }
         }
         setstate(ios,st);
         return os;
@@ -1213,12 +1511,11 @@ struct MsvcpOps {
     // ---------------------------------------------------- parsing
     // Stage 2 of num_get for integers: optional sign, base prefix and digits.
     struct Field { bool negative{}, valid{}, overflow{}; U64 magnitude{}; };
-    Field scan_integer(Va ios, Va sb, I32& st) {
-        const auto f = flags(ios) & fl_base;
+    Field scan_integer(I32 f, Va sb, unsigned size, I32& st) {
         unsigned base = f == fl_oct ? 8 : f == fl_hex ? 16 : f == 0 ? 0 : 10;
         Field field;
-        I32 ch = sgetc(sb);
-        auto next = [&] { ch = snextc(sb); };
+        I32 ch = sgetc(sb,size);
+        auto next = [&] { ch = snextc(sb,size); };
         if (ch == '+' || ch == '-') { field.negative = ch == '-'; next(); }
         if ((base == 0 || base == 16) && ch == '0') {
             field.valid = true;
@@ -1239,7 +1536,7 @@ struct MsvcpOps {
             else field.magnitude = field.magnitude * base + value;
             next();
         }
-        if (ch == eof) st |= eofbit;
+        if (ch == end_of(size)) st |= eofbit;
         if (!field.valid) st |= failbit;
         return field;
     }
@@ -1259,30 +1556,62 @@ struct MsvcpOps {
         if (field.overflow || field.magnitude > max) { st |= failbit; return max; }
         return (field.negative ? U64{0} - field.magnitude : field.magnitude) & max;
     }
-    template<class T> Va extract_integer(Va is, Va out, bool is_signed) {
+    template<class T> Va extract_integer(Va is, Va out, bool is_signed, unsigned size, I32 base = -1) {
         const auto ios = ios_of(is);
         I32 st = goodbit;
         {
-            InputSentry sentry(*this,is,false);
+            InputSentry sentry(*this,is,false,size);
             if (sentry.ok) {
-                const auto field = scan_integer(ios,rd<Va>(ios+f_sb),st);
+                const auto field = scan_integer(base < 0 ? flags(ios) & fl_base : base,rd<Va>(ios+f_sb),size,st);
                 wr<T>(out,static_cast<T>(integer_value(field,is_signed,8*sizeof(T),st)));
             }
         }
         setstate(ios,st);
         return is;
     }
-    Va extract_double(Va is, Va out) {
+    // A bool is 0 or 1, or with boolalpha the longest match of "true" or "false".
+    Va extract_bool(Va is, Va out, unsigned size) {
         const auto ios = ios_of(is);
         I32 st = goodbit;
         {
-            InputSentry sentry(*this,is,false);
+            InputSentry sentry(*this,is,false,size);
+            if (sentry.ok) {
+                const auto sb = rd<Va>(ios+f_sb);
+                bool value = false;
+                if (flags(ios) & fl_boolalpha) {
+                    I32 ch = sgetc(sb,size);
+                    const Name word = ch == 't' ? "true" : "false";
+                    std::size_t matched = 0;
+                    while (matched < word.size() && ch == word[matched]) {
+                        ch = ++matched < word.size() ? snextc(sb,size) : (sbumpc(sb,size),0);
+                    }
+                    if (matched == word.size()) value = word == "true";
+                    else {
+                        st |= failbit;
+                        if (ch == end_of(size)) st |= eofbit;
+                    }
+                } else {
+                    const auto field = scan_integer(flags(ios) & fl_base,sb,size,st);
+                    value = field.valid && (field.magnitude != 0 || field.overflow);
+                    if (field.valid && (field.negative || field.overflow || field.magnitude > 1)) st |= failbit;
+                }
+                wr<std::uint8_t>(out,value);
+            }
+        }
+        setstate(ios,st);
+        return is;
+    }
+    Va extract_real(Va is, Va out, bool single, unsigned size) {
+        const auto ios = ios_of(is);
+        I32 st = goodbit;
+        {
+            InputSentry sentry(*this,is,false,size);
             if (sentry.ok) {
                 const auto sb = rd<Va>(ios+f_sb);
                 std::string text;
                 bool digits_seen = false, valid = true;
-                I32 ch = sgetc(sb);
-                auto take = [&] { text.push_back(static_cast<char>(ch)); ch = snextc(sb); };
+                I32 ch = sgetc(sb,size);
+                auto take = [&] { text.push_back(static_cast<char>(ch)); ch = snextc(sb,size); };
                 if (ch == '+' || ch == '-') take();
                 while (ch >= '0' && ch <= '9') { digits_seen = true; take(); }
                 if (ch == '.') {
@@ -1296,18 +1625,21 @@ struct MsvcpOps {
                     while (ch >= '0' && ch <= '9') { exponent = true; take(); }
                     valid = exponent;
                 }
-                if (ch == eof) st |= eofbit;
+                if (ch == end_of(size)) st |= eofbit;
                 double value = 0;
                 if (!digits_seen || !valid) st |= failbit;
                 else {
                     errno = 0;
-                    value = std::strtod(text.c_str(),nullptr);
+                    value = single ? std::strtof(text.c_str(),nullptr) : std::strtod(text.c_str(),nullptr);
                     if (errno == ERANGE && std::isinf(value)) {
                         st |= failbit;
-                        value = std::copysign(std::numeric_limits<double>::max(),value);
+                        const auto limit = single ? double(std::numeric_limits<float>::max())
+                                                  : std::numeric_limits<double>::max();
+                        value = std::copysign(limit,value);
                     }
                 }
-                wr<double>(out,value);
+                if (single) wr<float>(out,static_cast<float>(value));
+                else wr<double>(out,value);
             }
         }
         setstate(ios,st);
@@ -1315,26 +1647,26 @@ struct MsvcpOps {
     }
 
     // ---------------------------------------------------- streams
-    void ios_ctor(Va ios) { wr<Va>(ios,vtable("std::basic_ios<char>")); }
-    Va ostream_ctor(Va os, Va sb, bool standard, bool most_derived) {
+    void ios_ctor(Va ios, unsigned size = 1) { wr<Va>(ios,vtable(ios_type(size))); }
+    Va ostream_ctor(Va os, Va sb, bool standard, bool most_derived, unsigned size = 1) {
         if (most_derived) {
             wr<Va>(os,block()+vb_ostream);
-            ios_ctor(os+16);
+            ios_ctor(os+16,size);
         }
         const auto ios = ios_of(os);
-        wr<Va>(ios,vtable("std::basic_ostream<char>"));
+        wr<Va>(ios,vtable(os_type(size)));
         wr<I32>(ios-4,static_cast<I32>(ios - os) - 16);
         ios_init(ios,sb,standard);
         return os;
     }
-    Va istream_ctor(Va is, Va sb, bool standard, bool most_derived) {
+    Va istream_ctor(Va is, Va sb, bool standard, bool most_derived, unsigned size = 1) {
         if (most_derived) {
             wr<Va>(is,block()+vb_istream);
-            ios_ctor(is+24);
+            ios_ctor(is+24,size);
         }
         wr<I64>(is+8,0);
         const auto ios = ios_of(is);
-        wr<Va>(ios,vtable("std::basic_istream<char>"));
+        wr<Va>(ios,vtable(is_type(size)));
         wr<I32>(ios-4,static_cast<I32>(ios - is) - 24);
         ios_init(ios,sb,standard);
         return is;
@@ -1352,13 +1684,118 @@ struct MsvcpOps {
         wr<I32>(ios-4,static_cast<I32>(ios - s) - 32);
         return s;
     }
-    Va stream_vdtor(Va ios, I64 offset, Name type, Va flags_value) {
+    Va stream_vdtor(Va ios, I64 offset, Va flags_value, unsigned size) {
         const auto object = complete_object(ios,offset);
-        (void)type;
-        wr<Va>(ios,vtable("std::basic_ios<char>"));
+        wr<Va>(ios,vtable(ios_type(size)));
         base_dtor(ios);
         if (flags_value & 1) release(object);
         return object;
+    }
+    // The "vbase destructor": the stream, then its virtual base.
+    void vbase_dtor(Va stream, unsigned size) {
+        const auto ios = ios_of(stream);
+        wr<Va>(ios,vtable(ios_type(size)));
+        base_dtor(ios);
+    }
+    template<class T> void swap_field(Va a, Va b) {
+        const auto x = rd<T>(a), y = rd<T>(b);
+        wr<T>(a,y);
+        wr<T>(b,x);
+    }
+    void base_swap(Va a, Va b) {
+        if (a == b) return;
+        for (const Va field : {f_state,f_except,f_flags}) swap_field<U32>(a+field,b+field);
+        for (const Va field : {f_prec,f_width,f_arr,f_calls,f_ploc}) swap_field<Va>(a+field,b+field);
+    }
+    void ios_swap(Va a, Va b) {
+        if (a == b) return;
+        base_swap(a,b);
+        swap_field<Va>(a+f_tie,b+f_tie);
+        swap_field<std::uint16_t>(a+f_fill,b+f_fill);
+    }
+    // iword/pword storage: {next, int index, long value, void* pointer}.
+    Va array_cell(Va ios, I32 index) {
+        for (auto entry = rd<Va>(ios+f_arr); entry; entry = rd<Va>(entry))
+            if (rd<I32>(entry+8) == index) return entry;
+        const auto entry = allocate(24);
+        wr<Va>(entry,rd<Va>(ios+f_arr));
+        wr<I32>(entry+8,index);
+        wr<I32>(entry+12,0);
+        wr<Va>(entry+16,0);
+        wr<Va>(ios+f_arr,entry);
+        return entry;
+    }
+    void free_list(Va ios, Va field) {
+        for (auto entry = rd<Va>(ios+field); entry; ) {
+            const auto next = rd<Va>(entry);
+            release(entry);
+            entry = next;
+        }
+        wr<Va>(ios+field,0);
+    }
+    // Copies a list of 24-byte nodes in order.
+    void copy_list(Va to, Va from, Va field) {
+        Va link = to+field;
+        for (auto entry = rd<Va>(from+field); entry; entry = rd<Va>(entry)) {
+            const auto copy = allocate(24);
+            copy_guest(copy,entry,24);
+            wr<Va>(copy,0);
+            wr<Va>(link,copy);
+            link = copy;
+        }
+    }
+    void base_copyfmt(Va to, Va from) {
+        if (to == from) return;
+        callfns(to,0); // erase_event
+        free_list(to,f_arr);
+        free_list(to,f_calls);
+        const auto ploc = rd<Va>(to+f_ploc), fresh = rd<Va>(rd<Va>(from+f_ploc)+8), old = rd<Va>(ploc+8);
+        incref(fresh);
+        wr<Va>(ploc+8,fresh);
+        release_locimp(old);
+        wr<I32>(to+f_flags,flags(from));
+        wr<Va>(to+f_prec,rd<Va>(from+f_prec));
+        wr<Va>(to+f_width,rd<Va>(from+f_width));
+        copy_list(to,from,f_arr);
+        copy_list(to,from,f_calls);
+        callfns(to,2); // copyfmt_event
+        set_exceptions(to,rd<I32>(from+f_except));
+    }
+    void set_exceptions(Va ios, I32 mask) {
+        wr<I32>(ios+f_except,mask & statmask);
+        base_clear(ios,state(ios),false);
+    }
+    // Copies characters between two buffers until the source ends or the
+    // destination refuses one.
+    bool pump(Va from, Va to, unsigned size) {
+        bool copied = false;
+        for (I32 ch = sgetc(from,size); ch != end_of(size); ch = snextc(from,size)) {
+            if (sputc(to,static_cast<unsigned>(ch),size) == end_of(size)) break;
+            copied = true;
+        }
+        return copied;
+    }
+    // y * e^x * 2^shift without overflow in the intermediate exponential.
+    // The result is the classification of the new value.
+    static I32 scaled_exp(double& x, double y, I32 shift) {
+        if (std::isnan(x) || std::isnan(y)) { x = std::numeric_limits<double>::quiet_NaN(); return 2; }
+        if (y == 0 || x == -std::numeric_limits<double>::infinity()) { x = std::copysign(0.0,y); return 0; }
+        if (std::isinf(x)) { x = std::copysign(x,y); return 1; }
+        constexpr double ln2_high = 0x1.62e42fefa39efp-1, ln2_low = 0x1.abc9e3b39803fp-56;
+        const double count = std::rint(std::clamp(x,-1e6,1e6)/ln2_high);
+        const double reduced = std::abs(x) >= 1e6 ? 0.0 : std::fma(-count,ln2_low,std::fma(-count,ln2_high,x));
+        x = std::scalbn(std::exp(reduced)*y,static_cast<int>(count)+shift);
+        switch (std::fpclassify(x)) {
+        case FP_ZERO: return 0;
+        case FP_SUBNORMAL: return -2;
+        case FP_INFINITE: return 1;
+        case FP_NAN: return 2;
+        default: return -1;
+        }
+    }
+    void iterator_put(Va iterator, unsigned ch) {
+        const auto sb = rd<Va>(iterator+8);
+        if (!sb || sputc(sb,ch) == eof) wr<std::uint8_t>(iterator,1);
     }
     Va standard_object(Va offset) {
         const auto base = block();
@@ -1495,31 +1932,33 @@ struct MsvcpOps {
     }
 
     // ---------------------------------------------------- dispatcher
-    Va invoke(K key, std::span<const Va> a);
+    Va invoke(K key, std::span<const Va> a, bool wide);
 };
 
-Va MsvcpOps::invoke(K key, std::span<const Va> args) {
+Va MsvcpOps::invoke(K key, std::span<const Va> args, bool wide) {
     auto A = [&](unsigned i) -> Va { return i < args.size() ? args[i] : 0; };
     auto I = [&](unsigned i) { return static_cast<I32>(A(i)); };
     auto B = [&](unsigned i) { return static_cast<std::uint8_t>(A(i)) != 0; };
     const Va self = A(0);
+    const unsigned n = wide ? 2 : 1; // character size of a stream member
+    const I32 end = end_of(n);
     switch (key) {
     // ------------------------------------------------ streambuf defaults
     case K::SbSdtor:
-        sb_dtor(self);
+        sb_dtor(self,n);
         if (A(1) & 1) release(self);
         return self;
     case K::SbLock: case K::SbUnlock: case K::SbImbue: case K::CcLog: case K::InitLocksCtor:
     case K::InitLocksDtor: case K::CcUnhandled:
         return self;
     case K::SbOverflow: case K::SbPbackfail: case K::SbUnderflow:
-        return static_cast<Va>(static_cast<U32>(eof));
+        return static_cast<Va>(static_cast<U32>(end));
     case K::SbShowmanyc: case K::SbSync:
         return 0;
     case K::SbUflow: {
-        if (static_cast<I32>(vcall(self,6)) == eof || gnavail(self) <= 0) return static_cast<U32>(eof);
-        const auto ch = element(gptr(self),1);
-        gbump(self,1);
+        if (int_result(vcall(self,6),n) == end || gnavail(self) <= 0) return static_cast<U32>(end);
+        const auto ch = element(gptr(self),n);
+        gbump(self,1,n);
         return static_cast<Va>(ch);
     }
     case K::SbXsgetn: {
@@ -1529,13 +1968,14 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         while (count > 0) {
             if (const auto available = gnavail(self); available > 0) {
                 const auto size = std::min(available,count);
-                copy_guest(to,gptr(self),static_cast<Va>(size));
-                to += size; copied += size; count -= size;
-                gbump(self,size);
+                copy_guest(to,gptr(self),static_cast<Va>(size)*n);
+                to += static_cast<Va>(size)*n; copied += size; count -= size;
+                gbump(self,size,n);
             } else {
-                const auto meta = static_cast<I32>(vcall(self,7));
-                if (meta == eof) break;
-                wr<std::uint8_t>(to++,static_cast<std::uint8_t>(meta));
+                const auto meta = int_result(vcall(self,7),n);
+                if (meta == end) break;
+                put_element(to,static_cast<unsigned>(meta),n);
+                to += n;
                 ++copied; --count;
             }
         }
@@ -1548,11 +1988,11 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         while (count > 0) {
             if (const auto available = pnavail(self); available > 0) {
                 const auto size = std::min(available,count);
-                copy_guest(pptr(self),from,static_cast<Va>(size));
-                from += size; copied += size; count -= size;
-                pbump(self,size);
-            } else if (static_cast<I32>(vcall(self,3,{rd<std::uint8_t>(from)})) == eof) break;
-            else { ++from; ++copied; --count; }
+                copy_guest(pptr(self),from,static_cast<Va>(size)*n);
+                from += static_cast<Va>(size)*n; copied += size; count -= size;
+                pbump(self,size,n);
+            } else if (int_result(vcall(self,3,{static_cast<Va>(element(from,n))}),n) == end) break;
+            else { from += n; ++copied; --count; }
         }
         return static_cast<Va>(copied);
     }
@@ -1602,59 +2042,97 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
 
     // ------------------------------------------------ streambuf members
     case K::SbCtor:
-        sb_ctor(self);
+        sb_ctor(self,n);
         return self;
     case K::SbCopy: {
         const auto right = A(1);
-        wr<Va>(self,vtable("std::basic_streambuf<char>"));
+        wr<Va>(self,vtable(sb_type(n)));
         const auto locale = allocate(16);
         copy_locale(locale,rd<Va>(rd<Va>(right+f_plocale)+8));
         wr<Va>(self+f_plocale,locale);
         sb_init(self);
         const auto pcount = rd<I32>(cell(right,c_pcount)), gcount = rd<I32>(cell(right,c_gcount));
-        setp(self,rd<Va>(cell(right,c_pfirst)),pptr(right),pptr(right)+pcount);
-        setg(self,rd<Va>(cell(right,c_gfirst)),gptr(right),gptr(right)+gcount);
+        setp(self,rd<Va>(cell(right,c_pfirst)),pptr(right),pptr(right)+I64(pcount)*n,n);
+        setg(self,rd<Va>(cell(right,c_gfirst)),gptr(right),gptr(right)+I64(gcount)*n,n);
         return self;
     }
     case K::SbDtor:
-        sb_dtor(self);
+        sb_dtor(self,n);
         return 0;
-    case K::SbSputn: case K::WSbSputn:
+    case K::SbSputn:
         return vcall(self,9,{A(1),A(2)});
     case K::SbSputc:
-        return static_cast<U32>(sputc(self,static_cast<unsigned>(A(1))));
-    case K::WSbSputc:
-        return static_cast<U32>(sputc(self,static_cast<unsigned>(A(1)),2));
+        return static_cast<U32>(sputc(self,static_cast<unsigned>(A(1)),n));
+    case K::SbSgetn:
+        return vcall(self,8,{A(1),A(2)});
+    case K::SbSungetc:
+        return static_cast<U32>(sputbackc(self,nullptr,n));
+    case K::SbSputbackc: {
+        const I32 ch = n == 1 ? I(1) & 0xff : I(1) & 0xffff;
+        return static_cast<U32>(sputbackc(self,&ch,n));
+    }
+    case K::SbPubsync:
+        return static_cast<U32>(pubsync(self));
+    case K::SbInAvail:
+        return static_cast<Va>(in_avail(self));
+    case K::SbPubimbue: {
+        // The old locale's reference moves to the returned object.
+        vcall(self,14,{A(2)});
+        const auto plocale = rd<Va>(self+f_plocale), fresh = rd<Va>(A(2)+8);
+        wr<Va>(A(1),0);
+        wr<Va>(A(1)+8,rd<Va>(plocale+8));
+        incref(fresh);
+        wr<Va>(plocale+8,fresh);
+        return A(1);
+    }
+    case K::SbSwap: {
+        const auto right = A(1);
+        if (right == self) return 0;
+        struct Area { Va first, next; I32 count; };
+        auto area = [&](Va sb, Va first, Va next, Va count) {
+            return Area{rd<Va>(cell(sb,first)),rd<Va>(cell(sb,next)),rd<I32>(cell(sb,count))};
+        };
+        const auto get = area(self,c_gfirst,c_gnext,c_gcount), put = area(self,c_pfirst,c_pnext,c_pcount);
+        const auto other_get = area(right,c_gfirst,c_gnext,c_gcount), other_put = area(right,c_pfirst,c_pnext,c_pcount);
+        auto store = [&](Va sb, const Area& g, const Area& p) {
+            setg(sb,g.first,g.next,g.next + I64(g.count)*n,n);
+            setp(sb,p.first,p.next,p.next + I64(p.count)*n,n);
+        };
+        store(self,other_get,other_put);
+        store(right,get,put);
+        swap_field<Va>(self+f_plocale,right+f_plocale);
+        return 0;
+    }
     case K::SbPninc: {
         const auto at = pptr(self);
-        pbump(self,1);
+        pbump(self,1,n);
         return at;
     }
     case K::SbGninc: {
         const auto at = gptr(self);
-        gbump(self,1);
+        gbump(self,1,n);
         return at;
     }
     case K::SbGndec:
-        gbump(self,-1);
+        gbump(self,-1,n);
         return gptr(self);
     case K::SbSetg:
-        setg(self,A(1),A(2),A(3));
+        setg(self,A(1),A(2),A(3),n);
         return 0;
     case K::SbSetp2:
-        setp(self,A(1),A(1),A(2));
+        setp(self,A(1),A(1),A(2),n);
         return 0;
     case K::SbSetp3:
-        setp(self,A(1),A(2),A(3));
+        setp(self,A(1),A(2),A(3),n);
         return 0;
     case K::SbPptr: return pptr(self);
     case K::SbGptr: return gptr(self);
     case K::SbEback: return rd<Va>(cell(self,c_gfirst));
     case K::SbPbase: return rd<Va>(cell(self,c_pfirst));
-    case K::SbEgptr: return gptr(self) + rd<I32>(cell(self,c_gcount));
-    case K::SbEpptr: return pptr(self) + rd<I32>(cell(self,c_pcount));
-    case K::SbGbump: gbump(self,I(1)); return 0;
-    case K::SbPbump: pbump(self,I(1)); return 0;
+    case K::SbEgptr: return gptr(self) + I64(rd<I32>(cell(self,c_gcount)))*n;
+    case K::SbEpptr: return pptr(self) + I64(rd<I32>(cell(self,c_pcount)))*n;
+    case K::SbGbump: gbump(self,I(1),n); return 0;
+    case K::SbPbump: pbump(self,I(1),n); return 0;
     case K::SbGnavail: return static_cast<Va>(gnavail(self));
     case K::SbPnavail: return static_cast<Va>(pnavail(self));
     case K::SbGetloc:
@@ -1671,9 +2149,9 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         wr<Va>(self+c_pnext,A(5));
         wr<Va>(self+c_pcount,A(6));
         return 0;
-    case K::SbSgetc: return static_cast<U32>(sgetc(self));
-    case K::SbSbumpc: return static_cast<U32>(sbumpc(self));
-    case K::SbSnextc: return static_cast<U32>(snextc(self));
+    case K::SbSgetc: return static_cast<U32>(sgetc(self,n));
+    case K::SbSbumpc: return static_cast<U32>(sbumpc(self,n));
+    case K::SbSnextc: return static_cast<U32>(snextc(self,n));
 
     // ------------------------------------------------ basic_ios / ios_base
     case K::IosSetstate:
@@ -1686,10 +2164,10 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         base_clear(self,I(1),B(2));
         return 0;
     case K::IosCtor:
-        ios_ctor(self);
+        ios_ctor(self,n);
         return self;
     case K::IosDtor:
-        wr<Va>(self,vtable("std::basic_ios<char>"));
+        wr<Va>(self,vtable(ios_type(n)));
         base_dtor(self);
         return 0;
     case K::IosSdtor: case K::BaseSdtor:
@@ -1698,13 +2176,26 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         return self;
     case K::IosRdbuf: return rd<Va>(self+f_sb);
     case K::IosTie: return rd<Va>(self+f_tie);
-    case K::IosFill: return rd<std::uint8_t>(self+f_fill);
-    case K::WIosFill: return rd<std::uint16_t>(self+f_fill);
+    case K::IosFill: return static_cast<U32>(element(self+f_fill,n));
     case K::IosSetFill: {
-        const auto old = rd<std::uint8_t>(self+f_fill);
-        wr<std::uint8_t>(self+f_fill,static_cast<std::uint8_t>(A(1)));
+        const auto old = element(self+f_fill,n);
+        put_element(self+f_fill,static_cast<unsigned>(A(1)),n);
+        return static_cast<U32>(old);
+    }
+    case K::IosSetTie: {
+        const auto old = rd<Va>(self+f_tie);
+        wr<Va>(self+f_tie,A(1));
         return old;
     }
+    case K::IosNarrow: return !wide || (A(1) & 0xffff) < 256 ? A(1) & 0xff : A(2) & 0xff;
+    case K::IosCopyfmt:
+        if (const auto right = A(1); right != self) {
+            wr<Va>(self+f_tie,rd<Va>(right+f_tie));
+            wr<std::uint16_t>(self+f_fill,rd<std::uint16_t>(right+f_fill));
+            base_copyfmt(self,right);
+        }
+        return self;
+    case K::IosSwap: ios_swap(self,A(1)); return 0;
     case K::IosWiden: return A(1) & 0xff;
     case K::IosSetRdbuf: {
         const auto old = rd<Va>(self+f_sb);
@@ -1715,7 +2206,7 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
     case K::IosInit:
         ios_init(self,A(1),B(2));
         return 0;
-    case K::IosImbue: case K::BaseGetloc: {
+    case K::IosImbue: case K::BaseImbue: case K::BaseGetloc: {
         const auto out = A(1);
         const auto ploc = rd<Va>(self+f_ploc);
         if (key == K::BaseGetloc) {
@@ -1729,6 +2220,7 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         incref(fresh);
         wr<Va>(ploc+8,fresh);
         callfns(self,1);
+        if (key == K::BaseImbue) return out;
         if (const auto sb = rd<Va>(self+f_sb)) {
             vcall(sb,14,{A(2)});
             const auto plocale = rd<Va>(sb+f_plocale);
@@ -1746,6 +2238,38 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         return old;
     }
     case K::BasePrecision: return rd<Va>(self+f_prec);
+    case K::BaseSetPrecision: {
+        const auto old = rd<Va>(self+f_prec);
+        wr<Va>(self+f_prec,A(1));
+        return old;
+    }
+    case K::BaseSetFlags: {
+        const auto old = flags(self);
+        wr<I32>(self+f_flags,I(1) & 0xffff);
+        return static_cast<U32>(old);
+    }
+    case K::BaseExceptions: return rd<U32>(self+f_except);
+    case K::BaseSetExceptions: set_exceptions(self,I(1)); return 0;
+    case K::BaseSetstate: base_clear(self,state(self) | I(1),B(2)); return 0;
+    case K::BaseCopyfmt: base_copyfmt(self,A(1)); return self;
+    case K::BaseSwap: base_swap(self,A(1)); return 0;
+    case K::BaseIword: return array_cell(self,I(1)) + 12;
+    case K::BasePword: return array_cell(self,I(1)) + 16;
+    case K::BaseXalloc: {
+        Lockit guard(*this,2);
+        const auto counter = block() + xalloc_index;
+        const auto index = rd<U32>(counter);
+        wr<U32>(counter,index+1);
+        return index;
+    }
+    case K::BaseRegister: {
+        const auto entry = allocate(24);
+        wr<Va>(entry,rd<Va>(self+f_calls));
+        wr<Va>(entry+8,static_cast<U32>(A(2)));
+        wr<Va>(entry+16,A(1));
+        wr<Va>(self+f_calls,entry);
+        return 0;
+    }
     case K::BaseGood: return good(self);
     case K::BaseBool: return !failed(self);
     case K::BaseNot: case K::BaseFail: return failed(self);
@@ -1788,19 +2312,19 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         osfx(self);
         return 0;
     case K::OsDtor:
-        wr<Va>(self,vtable("std::basic_ostream<char>"));
+        wr<Va>(self,vtable(os_type(n)));
         return 0;
     case K::OsCtor:
-        return ostream_ctor(self,A(1),B(2),I(3) != 0);
+        return ostream_ctor(self,A(1),B(2),I(3) != 0,n);
     case K::OsVdtor:
-        return stream_vdtor(self,16,"std::basic_ostream<char>",A(1));
+        return stream_vdtor(self,16,A(1),n);
     case K::OsPut: {
         const auto ios = ios_of(self);
         I32 st = goodbit;
         {
             OutputSentry sentry(*this,self);
             if (!sentry.ok) st |= badbit;
-            else if (sputc(rd<Va>(ios+f_sb),static_cast<unsigned>(A(1))) == eof) st |= badbit;
+            else if (sputc(rd<Va>(ios+f_sb),static_cast<unsigned>(A(1)),n) == end) st |= badbit;
         }
         setstate(ios,st);
         return self;
@@ -1823,14 +2347,15 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         else vcall(rd<Va>(ios+f_sb),10,{A(1),0,1,2});
         return A(1);
     }
-    case K::OsSeekp: {
+    case K::OsSeekp: case K::OsSeekp2: {
         const auto ios = ios_of(self);
         bool fail = false;
         {
             OutputSentry sentry(*this,self);
             if (!failed(ios)) {
                 const auto result = allocate(24);
-                vcall(rd<Va>(ios+f_sb),11,{result,A(1),2});
+                if (key == K::OsSeekp) vcall(rd<Va>(ios+f_sb),11,{result,A(1),2});
+                else vcall(rd<Va>(ios+f_sb),10,{result,A(1),static_cast<Va>(I(2)),2});
                 fail = fpos_offset(result) == -1;
                 release(result);
             }
@@ -1838,6 +2363,35 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         if (fail) setstate(ios,failbit);
         return self;
     }
+    case K::OsOpfx: {
+        const auto ios = ios_of(self);
+        const auto tie = rd<Va>(ios+f_tie);
+        if (good(ios) && tie && tie != self) flush(tie);
+        return good(ios);
+    }
+    case K::OsBuf: {
+        const auto ios = ios_of(self);
+        I32 st = goodbit;
+        {
+            OutputSentry sentry(*this,self);
+            if (!A(1)) st |= badbit;
+            else if (sentry.ok && !pump(A(1),rd<Va>(ios+f_sb),n)) st |= failbit;
+        }
+        wr<Va>(ios+f_width,0);
+        setstate(ios,st);
+        return self;
+    }
+    case K::OsVbase: case K::IsVbase: case K::IosmVbase:
+        vbase_dtor(self,n);
+        return 0;
+    case K::OsSwap:
+        ios_swap(ios_of(self),ios_of(A(1)));
+        return 0;
+    case K::IsSwap: case K::IosmSwap:
+        if (self == A(1)) return 0;
+        ios_swap(ios_of(self),ios_of(A(1)));
+        swap_field<Va>(self+8,A(1)+8);
+        return 0;
     case K::OsManip: {
         const std::array<Va,1> call_args{self};
         return call_function(A(1),call_args);
@@ -1847,29 +2401,29 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         call_function(A(1),call_args);
         return self;
     }
-    case K::OsInt: return insert(self,[&](Va ios) { return format_integer(ios,A(1),true,32); });
-    case K::OsLong: return insert(self,[&](Va ios) { return format_integer(ios,A(1),true,32); });
-    case K::OsUInt: return insert(self,[&](Va ios) { return format_integer(ios,A(1),false,32); });
-    case K::OsULong: return insert(self,[&](Va ios) { return format_integer(ios,A(1),false,32); });
-    case K::OsLLong: return insert(self,[&](Va ios) { return format_integer(ios,A(1),true,64); });
-    case K::OsULLong: return insert(self,[&](Va ios) { return format_integer(ios,A(1),false,64); });
-    case K::OsShort: return insert(self,[&](Va ios) { return format_integer(ios,A(1),true,16); });
-    case K::OsUShort: return insert(self,[&](Va ios) { return format_integer(ios,A(1),false,16); });
+    case K::OsInt: return insert(self,n,[&](Va ios) { return format_integer(ios,A(1),true,32); });
+    case K::OsLong: return insert(self,n,[&](Va ios) { return format_integer(ios,A(1),true,32); });
+    case K::OsUInt: return insert(self,n,[&](Va ios) { return format_integer(ios,A(1),false,32); });
+    case K::OsULong: return insert(self,n,[&](Va ios) { return format_integer(ios,A(1),false,32); });
+    case K::OsLLong: return insert(self,n,[&](Va ios) { return format_integer(ios,A(1),true,64); });
+    case K::OsULLong: return insert(self,n,[&](Va ios) { return format_integer(ios,A(1),false,64); });
+    case K::OsShort: return insert(self,n,[&](Va ios) { return format_integer(ios,A(1),true,16); });
+    case K::OsUShort: return insert(self,n,[&](Va ios) { return format_integer(ios,A(1),false,16); });
     case K::OsBool:
-        return insert(self,[&](Va ios) {
+        return insert(self,n,[&](Va ios) {
             if (!(flags(ios) & fl_boolalpha)) return format_integer(ios,B(1),true,32);
             return pad(ios,B(1) ? "true" : "false",false);
         });
     case K::OsDouble: {
         const double value = c ? c->fp<double>(1) : 0.0;
-        return insert(self,[&](Va ios) { return format_double(ios,value); });
+        return insert(self,n,[&](Va ios) { return format_double(ios,value); });
     }
     case K::OsFloat: {
         const double value = c ? static_cast<double>(c->fp<float>(1)) : 0.0;
-        return insert(self,[&](Va ios) { return format_double(ios,value); });
+        return insert(self,n,[&](Va ios) { return format_double(ios,value); });
     }
     case K::OsPtr:
-        return insert(self,[&](Va ios) {
+        return insert(self,n,[&](Va ios) {
             char text[24];
             std::snprintf(text,sizeof(text),"%016llX",static_cast<unsigned long long>(A(1)));
             return pad(ios,text,true);
@@ -1877,48 +2431,49 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
 
     // ------------------------------------------------ basic_istream
     case K::IsDtor:
-        wr<Va>(self,vtable("std::basic_istream<char>"));
+        wr<Va>(self,vtable(is_type(n)));
         return 0;
     case K::IsCtor:
-        return istream_ctor(self,A(1),B(2),I(3) != 0);
+        return istream_ctor(self,A(1),B(2),I(3) != 0,n);
     case K::IsVdtor:
-        return stream_vdtor(self,24,"std::basic_istream<char>",A(1));
+        return stream_vdtor(self,24,A(1),n);
     case K::IosmDtor:
         wr<Va>(self,vtable("std::basic_iostream<char>"));
         return 0;
     case K::IosmCtor:
         return iostream_ctor(self,A(1),I(2) != 0);
     case K::IosmVdtor:
-        return stream_vdtor(self,32,"std::basic_iostream<char>",A(1));
-    case K::IsIpfx: return ipfx(self,B(1));
+        return stream_vdtor(self,32,A(1),n);
+    case K::IsIpfx: return ipfx(self,B(1),n);
     case K::IsGcount: return rd<Va>(self+8);
-    case K::IsGet: case K::IsPeek: {
+    case K::IsGet: case K::IsPeek: case K::IsGetChar: {
         const auto ios = ios_of(self);
         wr<I64>(self+8,0);
-        I32 st = goodbit, meta = eof;
+        I32 st = goodbit, meta = end;
         {
-            InputSentry sentry(*this,self,true);
+            InputSentry sentry(*this,self,true,n);
             if (sentry.ok) {
                 const auto sb = rd<Va>(ios+f_sb);
                 if (key == K::IsPeek) {
-                    meta = sgetc(sb);
-                    if (meta == eof) st |= eofbit;
+                    meta = sgetc(sb,n);
+                    if (meta == end) st |= eofbit;
                 } else {
-                    meta = sbumpc(sb);
-                    if (meta == eof) st |= eofbit | failbit;
+                    meta = sbumpc(sb,n);
+                    if (meta == end) st |= eofbit | failbit;
                     else wr<I64>(self+8,1);
                 }
             }
         }
+        if (key == K::IsGetChar && meta != end) put_element(A(1),static_cast<unsigned>(meta),n);
         setstate(ios,st);
-        return static_cast<U32>(meta);
+        return key == K::IsGetChar ? self : static_cast<U32>(meta);
     }
     case K::IsRead: {
         const auto ios = ios_of(self);
         wr<I64>(self+8,0);
         I32 st = goodbit;
         {
-            InputSentry sentry(*this,self,true);
+            InputSentry sentry(*this,self,true,n);
             const auto count = static_cast<I64>(A(2));
             if (sentry.ok && count > 0) {
                 const auto got = sgetn(rd<Va>(ios+f_sb),A(1),count);
@@ -1929,7 +2484,10 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         setstate(ios,st);
         return self;
     }
-    case K::IsGetline: {
+    case K::IsGetline: case K::IsGetlineDelim: case K::IsGetN: case K::IsGetNDelim: {
+        // getline extracts and drops the delimiter; get leaves it.
+        const bool line = key == K::IsGetline || key == K::IsGetlineDelim;
+        const I32 delimiter = key == K::IsGetline || key == K::IsGetN ? '\n' : I(3) & (wide ? 0xffff : 0xff);
         const auto ios = ios_of(self);
         Va out = A(1);
         const auto count = static_cast<I64>(A(2));
@@ -1937,30 +2495,117 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         I32 st = goodbit;
         I64 extracted = 0;
         {
-            InputSentry sentry(*this,self,true);
+            InputSentry sentry(*this,self,true,n);
             if (sentry.ok && count > 0) {
                 const auto sb = rd<Va>(ios+f_sb);
                 I64 stored = 0;
-                for (I32 meta = sgetc(sb); ; ) {
-                    if (meta == eof) { st |= eofbit; break; }
-                    if (meta == '\n') { ++extracted; sbumpc(sb); break; }
+                for (I32 meta = sgetc(sb,n); ; ) {
+                    if (!line && stored >= count - 1) break;
+                    if (meta == end) { st |= eofbit; break; }
+                    if (meta == delimiter) {
+                        if (line) { ++extracted; sbumpc(sb,n); }
+                        break;
+                    }
                     if (stored >= count - 1) { st |= failbit; break; }
-                    wr<std::uint8_t>(out++,static_cast<std::uint8_t>(meta));
+                    put_element(out,static_cast<unsigned>(meta),n);
+                    out += n;
                     ++stored;
                     ++extracted;
-                    meta = snextc(sb);
+                    meta = snextc(sb,n);
                 }
             }
-            if (count > 0) wr<std::uint8_t>(out,0);
+            if (count > 0) put_element(out,0,n);
         }
         wr<I64>(self+8,extracted);
         if (!extracted) st |= failbit;
         setstate(ios,st);
         return self;
     }
+    case K::IsIgnore: {
+        const auto ios = ios_of(self);
+        auto count = static_cast<I64>(A(1));
+        const I32 delimiter = wide ? I(2) & 0xffff : I(2);
+        wr<I64>(self+8,0);
+        I32 st = goodbit;
+        {
+            InputSentry sentry(*this,self,true,n);
+            if (sentry.ok && count > 0) {
+                const auto sb = rd<Va>(ios+f_sb);
+                I64 extracted = 0;
+                // The maximum count means "no limit".
+                const bool unlimited = count == std::numeric_limits<I64>::max();
+                while (unlimited || count-- > 0) {
+                    const auto meta = sbumpc(sb,n);
+                    if (meta == end) { st |= eofbit; break; }
+                    ++extracted;
+                    if (meta == delimiter) break;
+                }
+                wr<I64>(self+8,extracted);
+            }
+        }
+        setstate(ios,st);
+        return self;
+    }
+    case K::IsPutback: case K::IsUnget: {
+        const auto ios = ios_of(self);
+        wr<I64>(self+8,0);
+        clear(ios,state(ios) & ~eofbit);
+        I32 st = goodbit;
+        {
+            InputSentry sentry(*this,self,true,n);
+            if (sentry.ok) {
+                const I32 ch = I(1) & (wide ? 0xffff : 0xff);
+                if (sputbackc(rd<Va>(ios+f_sb),key == K::IsPutback ? &ch : nullptr,n) == end) st |= badbit;
+            }
+        }
+        setstate(ios,st);
+        return self;
+    }
+    case K::IsReadsome: {
+        const auto ios = ios_of(self);
+        wr<I64>(self+8,0);
+        I32 st = goodbit;
+        I64 got = 0;
+        {
+            InputSentry sentry(*this,self,true,n);
+            if (!sentry.ok) st |= failbit;
+            else {
+                const auto sb = rd<Va>(ios+f_sb);
+                const auto available = in_avail(sb);
+                if (available < 0) st |= eofbit;
+                else if (available > 0 && static_cast<I64>(A(2)) > 0)
+                    got = sgetn(sb,A(1),std::min(available,static_cast<I64>(A(2))));
+                wr<I64>(self+8,got);
+            }
+        }
+        setstate(ios,st);
+        return static_cast<Va>(got);
+    }
+    case K::IsSync: {
+        const auto ios = ios_of(self);
+        const auto sb = rd<Va>(ios+f_sb);
+        if (!sb) return static_cast<U32>(eof);
+        bool fail = false;
+        {
+            InputSentry sentry(*this,self,true,n);
+            fail = sentry.ok && pubsync(sb) == -1;
+        }
+        if (fail) setstate(ios,badbit);
+        return fail ? static_cast<U32>(eof) : 0;
+    }
+    case K::IsBuf: {
+        const auto ios = ios_of(self);
+        I32 st = goodbit;
+        {
+            InputSentry sentry(*this,self,false,n);
+            if (sentry.ok && !(A(1) && pump(rd<Va>(ios+f_sb),A(1),n))) st |= failbit;
+        }
+        setstate(ios,st);
+        return self;
+    }
     case K::IsTellg: {
         const auto ios = ios_of(self);
-        InputSentry sentry(*this,self,true);
+        InputSentry sentry(*this,self,true,n);
         if (failed(ios)) write_fpos(A(1),-1);
         else vcall(rd<Va>(ios+f_sb),10,{A(1),0,1,1});
         return A(1);
@@ -1970,7 +2615,7 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         clear(ios,state(ios) & ~eofbit);
         I32 st = goodbit;
         {
-            InputSentry sentry(*this,self,true);
+            InputSentry sentry(*this,self,true,n);
             if (!failed(ios)) {
                 const auto result = allocate(24);
                 if (key == K::IsSeekg2) vcall(rd<Va>(ios+f_sb),10,{result,A(1),static_cast<Va>(I(2)),1});
@@ -1982,11 +2627,18 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         setstate(ios,st);
         return self;
     }
-    case K::IsInt: return extract_integer<I32>(self,A(1),true);
-    case K::IsLong: return extract_integer<I32>(self,A(1),true);
-    case K::IsUInt: return extract_integer<U32>(self,A(1),false);
-    case K::IsULLong: return extract_integer<U64>(self,A(1),false);
-    case K::IsDouble: return extract_double(self,A(1));
+    case K::IsInt: return extract_integer<I32>(self,A(1),true,n);
+    case K::IsLong: return extract_integer<I32>(self,A(1),true,n);
+    case K::IsUInt: return extract_integer<U32>(self,A(1),false,n);
+    case K::IsULLong: return extract_integer<U64>(self,A(1),false,n);
+    case K::IsDouble: return extract_real(self,A(1),false,n);
+    case K::IsFloat: return extract_real(self,A(1),true,n);
+    case K::IsLLong: return extract_integer<I64>(self,A(1),true,n);
+    case K::IsShort: return extract_integer<std::int16_t>(self,A(1),true,n);
+    case K::IsUShort: return extract_integer<std::uint16_t>(self,A(1),false,n);
+    case K::IsULong: return extract_integer<U32>(self,A(1),false,n);
+    case K::IsPtr: return extract_integer<U64>(self,A(1),false,n,fl_hex);
+    case K::IsBool: return extract_bool(self,A(1),n);
 
     // ------------------------------------------------ locale
     case K::LocId: return facet_id(self);
@@ -1995,6 +2647,31 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
     case K::LocClassic:
         global_locale(false);
         return block() + classic_offset;
+    case K::LocSetGlobal: {
+        // static locale global(const locale&): the result, returned through
+        // the hidden first argument, takes over the previous global
+        // reference. A named locale also becomes the C library's locale.
+        const auto out = A(0), next = rd<Va>(A(1)+8);
+        const auto previous = global_locale(true);
+        if (next != previous) {
+            incref(next);
+            {
+                std::lock_guard lock(r.extra_.mutex);
+                r.extra_.global_locimp = next;
+            }
+            release_locimp(previous);
+            if (const auto name = yarn(next+l_name); name != "*") {
+                const auto text = duplicate(name);
+                const std::array<Va,2> setlocale{0,text};
+                Call proxy(m,setlocale);
+                r.crt_locale_.dispatch("setlocale",proxy,r.streams_,teb);
+                release(text);
+            }
+        }
+        wr<Va>(out,0);
+        wr<Va>(out+8,previous);
+        return out;
+    }
     case K::LocimpNewBool: return new_locimp(B(0),"*");
     case K::LocimpNewCopy: {
         const auto right = A(0);
@@ -2024,6 +2701,8 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
             add_facet(p,make_wctype(0),facet_id(base+id_wctype));
             add_facet(p,make_wcodecvt(0),facet_id(base+id_wcodecvt));
         }
+        if (category & 0x10)
+            add_facet(p,make_facet("std::time_put<char>",32,0),facet_id(block()+id_timeput));
         wr<I32>(p+l_catmask,rd<I32>(p+l_catmask) | category);
         set_yarn(p+l_name,yarn(info+0x58));
         return p;
@@ -2097,6 +2776,24 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         const auto text = rd<Va>(y);
         return text ? text : y + 8;
     }
+    case K::InfoLconv: {
+        std::vector<Va> none;
+        Call proxy(m,none);
+        return r.crt_locale_.dispatch("localeconv",proxy,r.streams_,teb).value_or(0);
+    }
+    case K::WYarnAssign:
+        if (rd<Va>(self) != A(1)) {
+            release(rd<Va>(self));
+            wr<Va>(self,0);
+            if (A(1)) {
+                Va length = 0;
+                while (rd<std::uint16_t>(A(1)+2*length)) ++length;
+                const auto copy = allocate(2*(length+1));
+                copy_guest(copy,A(1),2*(length+1));
+                wr<Va>(self,copy);
+            }
+        }
+        return self;
     case K::InfoTrue: return r.cxx_symbol("text:true");
     case K::InfoFalse: return r.cxx_symbol("text:false");
     case K::InfoName: case K::YarnCstr: {
@@ -2122,6 +2819,49 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         return 2; // _X_CTYPE
     case K::CtypeTolowerFn: return vcall(self,4,{A(1)});
     case K::CtypeTolowerRangeFn: return vcall(self,3,{A(1),A(2)});
+    case K::CtypeToupperFn: return vcall(self,6,{A(1)});
+    case K::CtypeToupperRangeFn: return vcall(self,5,{A(1),A(2)});
+    case K::CtypeNarrowFn: return vcall(self,10,{A(1),A(2)});
+    case K::CtypeNarrowRangeFn: return vcall(self,9,{A(1),A(2),A(3),A(4)});
+    case K::TimePutGetcat:
+        if (A(0) && !rd<Va>(A(0))) wr<Va>(A(0),make_facet("std::time_put<char>",32,0));
+        return 5; // _X_TIME
+    case K::TimePut: {
+        // (this, result, iterator, ios_base&, fill, tm*, format, format end);
+        // the iterator argument is the caller's temporary.
+        const Va out = A(1), iterator = A(2);
+        for (Va at = A(6); at < A(7); ++at) {
+            auto ch = rd<std::uint8_t>(at);
+            if (ch != '%') { iterator_put(iterator,ch); continue; }
+            if (++at == A(7)) { iterator_put(iterator,'%'); break; }
+            ch = rd<std::uint8_t>(at);
+            std::uint8_t modifier = 0;
+            if (ch == 'E' || ch == 'O' || ch == 'Q' || ch == '#') {
+                if (at+1 == A(7)) { iterator_put(iterator,'%'); iterator_put(iterator,ch); break; }
+                modifier = ch;
+                ch = rd<std::uint8_t>(++at);
+            }
+            vcall(self,3,{out,iterator,A(3),A(4) & 0xff,A(5),ch,modifier});
+            copy_guest(iterator,out,16);
+        }
+        copy_guest(out,iterator,16);
+        return out;
+    }
+    case K::TimeDoPut: {
+        const Va out = A(1), iterator = A(2);
+        std::string format = "%";
+        if (A(7) & 0xff) format.push_back(static_cast<char>(A(7)));
+        format.push_back(static_cast<char>(A(6)));
+        const auto text = duplicate(format), buffer = allocate(256);
+        const std::array<Va,4> call_args{buffer,256,text,A(5)};
+        Call proxy(m,call_args);
+        const auto length = r.crt_time_.dispatch("strftime",proxy,r.streams_,teb).value_or(0);
+        for (Va i = 0; i < length; ++i) iterator_put(iterator,rd<std::uint8_t>(buffer+i));
+        release(buffer);
+        release(text);
+        copy_guest(out,iterator,16);
+        return out;
+    }
     case K::CtypeWidenFn: return vcall(self,8,{A(1)});
     case K::CtypeWidenRangeFn: return vcall(self,7,{A(1),A(2),A(3)});
     case K::WctypeTolowerFn: return vcall(self,8,{A(1)});
@@ -2162,12 +2902,12 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         }
         return std::min(p,A(3));
     }
-    case K::WctypeTolower: return ascii_lower(A(1) & 0xffff);
-    case K::WctypeToupper: return ascii_upper(A(1) & 0xffff);
+    case K::WctypeTolower: return Text::change_case(static_cast<char16_t>(A(1)),false);
+    case K::WctypeToupper: return Text::change_case(static_cast<char16_t>(A(1)),true);
     case K::WctypeTolowerRange: case K::WctypeToupperRange: {
         for (Va p = A(1); p < A(2); p += 2) {
-            const unsigned ch = rd<std::uint16_t>(p);
-            wr<std::uint16_t>(p,static_cast<std::uint16_t>(key == K::WctypeTolowerRange ? ascii_lower(ch) : ascii_upper(ch)));
+            wr<std::uint16_t>(p,static_cast<std::uint16_t>(
+                Text::change_case(rd<char16_t>(p),key == K::WctypeToupperRange)));
         }
         return A(2);
     }
@@ -2291,6 +3031,37 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
         wr<Va>(A(0),own_service("msvcp.manip.resetflags"));
         wr<Va>(A(0)+8,static_cast<U32>(A(1)));
         return A(0);
+    case K::Setiosflags: case K::Setbase:
+        wr<Va>(A(0),own_service(key == K::Setbase ? "msvcp.manip.base" : "msvcp.manip.setflags"));
+        wr<Va>(A(0)+8,static_cast<U32>(A(1)));
+        return A(0);
+    case K::ManipSetflags: wr<I32>(self+f_flags,flags(self) | I(1)); return 0;
+    case K::ManipBase: {
+        const I32 base = I(1) == 8 ? fl_oct : I(1) == 10 ? fl_dec : I(1) == 16 ? fl_hex : 0;
+        wr<I32>(self+f_flags,(flags(self) & ~fl_base) | base);
+        return 0;
+    }
+    case K::RandomDevice: return arc4random();
+    case K::NewHandler: return 0; // msvcp140 has no setter that programs link dynamically
+    case K::Exp: {
+        auto x = rd<double>(A(0));
+        const auto code = scaled_exp(x,c->fp<double>(1),static_cast<std::int16_t>(A(2)));
+        wr<double>(A(0),x);
+        return static_cast<U32>(code);
+    }
+    case K::FExp: {
+        double x = rd<float>(A(0));
+        scaled_exp(x,static_cast<double>(c->fp<float>(1)),static_cast<std::int16_t>(A(2)));
+        const auto value = static_cast<float>(x);
+        wr<float>(A(0),value);
+        switch (std::fpclassify(value)) {
+        case FP_ZERO: return 0;
+        case FP_SUBNORMAL: return static_cast<U32>(-2);
+        case FP_INFINITE: return 1;
+        case FP_NAN: return 2;
+        default: return static_cast<U32>(-1);
+        }
+    }
     case K::ManipWidth: wr<Va>(self+f_width,A(1)); return 0;
     case K::ManipPrecision: wr<Va>(self+f_prec,A(1)); return 0;
     case K::ManipResetflags: wr<I32>(self+f_flags,flags(self) & ~I(1)); return 0;
@@ -2417,25 +3188,31 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
 bool Runtime::msvcp_export(Name name) { return export_keys().contains(name); }
 
 bool Runtime::msvcp_data_export(Name name) {
-    return std::ranges::any_of(data_exports,[&](const DataEntry& e) { return e.name == name; });
+    return std::ranges::find(data_exports,name,&DataEntry::name) != std::end(data_exports) ||
+           std::ranges::find(vbtable_exports,name,&DataEntry::name) != std::end(vbtable_exports) ||
+           std::ranges::find(vtable_exports,name,&VtableEntry::name) != std::end(vtable_exports);
 }
 
 Va Runtime::msvcp_data(Name name) {
+    MsvcpOps ops{*this,memory_,nullptr,nullptr,0};
+    if (const auto table = std::ranges::find(vtable_exports,name,&VtableEntry::name); table != std::end(vtable_exports))
+        return ops.vtable(table->type);
+    if (const auto table = std::ranges::find(vbtable_exports,name,&DataEntry::name); table != std::end(vbtable_exports))
+        return ops.block() + table->offset;
     const auto found = std::ranges::find(data_exports,name,&DataEntry::name);
     if (found == std::end(data_exports)) return 0;
-    MsvcpOps ops{*this,memory_,nullptr,nullptr,0};
     if (found->offset >= cout_offset && found->offset < filebuf_offset) return ops.standard_object(found->offset);
     return ops.block() + found->offset;
 }
 
 bool Runtime::msvcp_api(Name name, Call& c, GuestThread& t) {
-    const auto key = key_of(name);
-    if (!key) return false;
+    const auto service = key_of(name);
+    if (!service) return false;
     MsvcpOps ops{*this,memory_,&c,&t,t.cpu.gs_base};
     std::array<Va,8> args{};
-    for (unsigned i = 0, n = arity(*key); i < n; ++i) args[i] = c.arg(i);
+    for (unsigned i = 0, n = arity(service->key); i < n; ++i) args[i] = c.arg(i);
     try {
-        const auto value = ops.invoke(*key,args);
+        const auto value = ops.invoke(service->key,args,service->wide);
         if (!t.exited) t.complete(value);
     } catch (const Raise& raise) {
         if (raise.io)
