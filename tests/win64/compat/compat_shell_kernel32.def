@@ -1,0 +1,14 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetStdHandle
+WriteFile
+ExitProcess
+SetLastError
+GetLastError
+GetCommandLineW
+WaitForSingleObject
+GetExitCodeProcess
+CloseHandle
+CreateDirectoryW
+CreateFileW
+GetFileAttributesW

@@ -248,6 +248,10 @@ private:
     // Rewrites an ANSI (CP_UTF8) entry point with string or resource-name
     // arguments into its UTF-16 counterpart. Returns the argument storage.
     ScratchMapping narrow_alias(GuestThread& thread, Service& service);
+    ScratchMapping scratch(Va bytes);
+    static bool shell_exec_export(std::string_view library, std::string_view name);
+    std::optional<Va> shell_exec_api(std::string_view name, Call& call);
+    Va file_operation(Call& call, bool wide);
     std::optional<Va> compat_api(std::string_view name, Call& call, GuestThread& thread);
     Va atom_api(std::string_view name, Call& call);
     static bool profile_export(std::string_view library, std::string_view name);

@@ -282,6 +282,29 @@ Va Runtime::atom_api(std::string_view name, Call& c) {
     return 0;
 }
 
+Runtime::ScratchMapping Runtime::scratch(Va bytes) {
+    // A private window above the GUI callback scratch range. Threads search
+    // it under one lock so two calls never claim the same pages.
+    ScratchMapping storage;
+    const Va length = (std::max<Va>(bytes, 1) + page_size - 1) & ~(page_size - 1);
+    static std::mutex lock;
+    std::lock_guard guard(lock);
+    constexpr Va base = 0x61000000000, limit = base + (64ull << 20);
+    Va address = base;
+    while (address + length <= limit) {
+        const auto part = memory_.region(address);
+        if (!part.allocation_base && part.end - address >= length) {
+            memory_.map(address, length, Read | Write);
+            storage.memory = &memory_;
+            storage.address = address;
+            storage.length = length;
+            return storage;
+        }
+        address = part.end;
+    }
+    throw std::runtime_error("service argument scratch exhausted");
+}
+
 Runtime::ScratchMapping Runtime::narrow_alias(GuestThread& t, Service& service) {
     ScratchMapping storage;
     const NarrowAlias* alias{};
@@ -308,28 +331,8 @@ Runtime::ScratchMapping Runtime::narrow_alias(GuestThread& t, Service& service) 
     if (converted.empty()) return storage;
     Va bytes = 0;
     for (const auto& [index, text] : converted) bytes += (text.size() + 1) * 2;
-    const Va length = (bytes + page_size - 1) & ~(page_size - 1);
-    {
-        // A private window above the GUI callback scratch range. Threads
-        // search it under one lock so two calls never claim the same pages.
-        static std::mutex lock;
-        std::lock_guard guard(lock);
-        constexpr Va base = 0x61000000000, limit = base + (64ull << 20);
-        Va address = base;
-        while (address + length <= limit) {
-            const auto part = memory_.region(address);
-            if (!part.allocation_base && part.end - address >= length) {
-                memory_.map(address, length, Read | Write);
-                storage.memory = &memory_;
-                storage.address = address;
-                storage.length = length;
-                break;
-            }
-            address = part.end;
-        }
-        if (!storage.memory) throw std::runtime_error("ANSI argument scratch exhausted");
-    }
-    Va at = storage.address;
+    auto filled = scratch(bytes);
+    Va at = filled.address;
     for (const auto& [index, text] : converted) {
         memory_.write(at, text.c_str(), (text.size() + 1) * 2);
         // Volatile registers and the callee-owned parameter area.
@@ -337,7 +340,7 @@ Runtime::ScratchMapping Runtime::narrow_alias(GuestThread& t, Service& service) 
         else memory_.write<Va>(t.cpu.gpr[Rsp] + 8ull * (index + 1), at);
         at += (text.size() + 1) * 2;
     }
-    return storage;
+    return filled;
 }
 
 std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThread& t) {

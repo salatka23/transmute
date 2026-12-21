@@ -1064,6 +1064,14 @@ win64_import_library(compat_advapi32 "${compat_tests}")
 win64_fixture(compat_kernel SOURCE "${compat_tests}/compat_kernel.c"
     LIBS "${guest_dir}/compat_kernel32.lib" "${guest_dir}/compat_advapi32.lib" HEADERS "${api_header}")
 win64_integration(compat_kernel compat_kernel)
+win64_import_library(compat_shell32 "${compat_tests}")
+win64_import_library(compat_shell_kernel32 "${compat_tests}")
+win64_fixture(compat_shell SOURCE "${compat_tests}/compat_shell.c"
+    LIBS "${guest_dir}/compat_shell_kernel32.lib" "${guest_dir}/compat_shell32.lib" HEADERS "${api_header}")
+add_test(NAME win64_compat_shell COMMAND "${Python3_EXECUTABLE}"
+    "${compat_tests}/run_in_prefix.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/compat_shell.exe" shell.exe "shell execution and file operations OK")
+set_tests_properties(win64_compat_shell PROPERTIES TIMEOUT 90)
 
 win64_fixture(environment SOURCE "${runtime_tests}/environment.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}"
