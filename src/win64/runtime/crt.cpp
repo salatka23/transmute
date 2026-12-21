@@ -183,7 +183,13 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
             key[0]=address;
         }
         threads_.dispatch(name=="_lock" ? "EnterCriticalSection" : "LeaveCriticalSection",request);
-        if (request.error()) throw std::runtime_error("invalid CRT lock operation");
+        // Once the process is exiting only the exiting thread runs guest
+        // code (DLL detach, atexit), and thread services report
+        // ERROR_OPERATION_ABORTED. The numbered locks are uncontended then.
+        if (request.error() == 995) return 0;
+        if (request.error())
+            throw std::runtime_error("invalid CRT lock operation " + std::string(name) + "(" + std::to_string(index) +
+                                     "): error " + std::to_string(request.error()));
         return 0;
     }
     if (name=="_initialize_onexit_table" || name=="_register_onexit_function" || name=="_execute_onexit_table") {
