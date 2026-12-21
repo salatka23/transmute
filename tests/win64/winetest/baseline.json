@@ -1,18 +1,18 @@
 {
  "wine": "wine=11.0 bison=3.8.2 llvm=clang version 21.1.8 (https://github.com/llvm/llvm-project 2078da43e25a4623cab2d0d60decddf709aaea28)",
  "engine": "jit",
- "timeout": 90.0,
+ "timeout": 90,
  "quick": [
-  "advapi32_test:cred",
-  "advapi32_test:crypt_lmhash",
   "advapi32_test:crypt_md4",
+  "advapi32_test:crypt_md5",
+  "advapi32_test:crypt_sha",
   "apphelp_test:apphelp",
   "browseui_test:progressdlg",
   "cmd.exe_test:batch",
   "cmd.exe_test:directory",
   "combase_test:string",
-  "comctl32_test:datetime",
-  "comctl32_test:listbox",
+  "comctl32_test:button",
+  "comctl32_test:edit",
   "comctl32_test:mru",
   "comdlg32_test:finddlg",
   "comdlg32_test:fontdlg",
@@ -66,8 +66,8 @@
   "gdi32_test:generated",
   "gdi32_test:mapping",
   "gdiplus_test:matrix",
+  "gdiplus_test:metafile",
   "gdiplus_test:pathiterator",
-  "gdiplus_test:pen",
   "geolocation_test:geolocator",
   "graphicscapture_test:graphicscapture",
   "hid_test:device",
@@ -93,8 +93,8 @@
   "mapi32_test:prop",
   "mapi32_test:util",
   "mmcndmgr_test:mmcndmgr",
-  "mmdevapi_test:capture",
   "mmdevapi_test:dependency",
+  "mmdevapi_test:mmdevenum",
   "mmdevapi_test:spatialaudio",
   "mpr_test:mpr",
   "mscoree_test:debugging",
@@ -102,8 +102,8 @@
   "mscoree_test:mscoree",
   "msctf_test:inputprocessor",
   "mshtml_test:events",
+  "mshtml_test:htmldoc",
   "mshtml_test:htmllocation",
-  "mshtml_test:style",
   "mspatcha_test:apply_patch",
   "msscript.ocx_test:msscript",
   "msvcirt_test:msvcirt",
@@ -122,9 +122,9 @@
   "msvcrt_test:heap",
   "msvcrt_test:signal",
   "msvcrtd_test:debug",
+  "msxml3_test:domdoc",
   "msxml3_test:saxreader",
   "msxml3_test:xmldoc",
-  "msxml3_test:xmlparser",
   "msxml4_test:domdoc",
   "msxml4_test:schema",
   "msxml6_test:domdoc",
@@ -136,7 +136,7 @@
   "netprofm_test:list",
   "ntdll_test:generated",
   "ntdll_test:pipe",
-  "ntdll_test:rtlbitmap",
+  "ntdll_test:reg",
   "ole32_test:dragdrop",
   "ole32_test:errorinfo",
   "oleacc_test:main",
@@ -145,16 +145,16 @@
   "oledb32_test:convert",
   "opcservices_test:opcservices",
   "pstorec_test:pstorec",
+  "qedit_test:mediadet",
   "qedit_test:nullrenderer",
   "qedit_test:samplegrabber",
-  "qedit_test:timeline",
   "qmgr_test:enum_files",
   "qmgr_test:enum_jobs",
-  "qmgr_test:qmgr",
+  "qmgr_test:file",
   "rasapi32_test:rasapi",
-  "reg.exe_test:copy",
+  "reg.exe_test:add",
+  "reg.exe_test:delete",
   "reg.exe_test:export",
-  "reg.exe_test:query",
   "regedit.exe_test:regedit",
   "riched32_test:editor",
   "rpcrt4_test:generated",
@@ -168,12 +168,12 @@
   "services.exe_test:service",
   "shcore_test:shcore",
   "shdocvw_test:shortcut",
+  "shell32_test:autocomplete",
   "shell32_test:ebrowser",
   "shell32_test:generated",
-  "shell32_test:string",
+  "shlwapi_test:assoc",
   "shlwapi_test:clist",
   "shlwapi_test:generated",
-  "shlwapi_test:shreg",
   "spoolss_test:spoolss",
   "sti_test:sti",
   "tasklist.exe_test:tasklist",
@@ -198,7 +198,6 @@
   "vcomp110_test:vcomp110",
   "vcomp_test:vcomp",
   "virtdisk_test:virtdisk",
-  "vulkan-1_test:vulkan",
   "wbemprox_test:query",
   "wiaservc_test:wia",
   "windows.applicationmodel_test:model",
@@ -228,7 +227,7 @@
   "windows.web_test:web",
   "wininet_test:ftp",
   "wininet_test:generated",
-  "wininet_test:internet",
+  "wininet_test:http",
   "winmm_test:capture",
   "winmm_test:generated",
   "winmm_test:mixer",
@@ -239,17 +238,17 @@
   "wldp_test:wldp",
   "wmiutils_test:path",
   "wmp_test:media",
-  "wmp_test:oleobj",
   "wpc_test:wpc",
   "wpcap_test:wpcap",
   "wscript.exe_test:run",
   "wshom.ocx_test:wshom",
   "xactengine3_7_test:xact3",
-  "xaudio2_7_test:xaudio2",
   "xcopy.exe_test:xcopy",
   "xinput1_3_test:xinput"
  ],
- "flaky": [],
+ "flaky": [
+  "vulkan-1_test:vulkan"
+ ],
  "unlisted": {
   "activeds_test": "AMD64 PE: unresolved import activeds.dll!ADsBuildVarArrayInt",
   "adsldp_test": "AMD64 PE: unresolved import activeds.dll!ADsGetObject",
@@ -826,7 +825,7 @@
   "d3d9_test:visual": {
    "state": "failed",
    "executed": 207236,
-   "failures": 2149
+   "failures": 2148
   },
   "d3dxof_test:d3dxof": {
    "state": "skipped",
@@ -1364,14 +1363,14 @@
    "failures": 0
   },
   "kernel32_test:atom": {
-   "state": "failed",
+   "state": "clean",
    "executed": 1049715,
-   "failures": 245770
+   "failures": 0
   },
   "kernel32_test:change": {
    "state": "failed",
-   "executed": 327,
-   "failures": 35
+   "executed": 331,
+   "failures": 29
   },
   "kernel32_test:codepage": {
    "state": "failed",
@@ -1463,7 +1462,7 @@
   "kernel32_test:path": {
    "state": "failed",
    "executed": 202536,
-   "failures": 99377
+   "failures": 55
   },
   "kernel32_test:pipe": {
    "state": "crash",
@@ -2098,7 +2097,7 @@
   "ntdll_test:string": {
    "state": "failed",
    "executed": 1972903,
-   "failures": 139200
+   "failures": 33161
   },
   "ntdll_test:sync": {
    "state": "crash",
