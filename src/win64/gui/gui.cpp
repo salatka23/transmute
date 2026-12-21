@@ -981,9 +981,9 @@ struct Gui::Impl {
         order.insert(order.begin(), win->hwnd);
         auto old = std::exchange(active_window, top);
         if (old != top) {
-            if (auto prior = window(old)) send(c, prior, 6, 0, top);
+            if (auto prior = window(old)) input_send(c, prior, 6, 0, top);
             if (auto current = window(top); current && active_window == top)
-                send(c, current, 6, 1, old);
+                input_send(c, current, 6, 1, old);
         }
         return 1;
     }
@@ -2504,12 +2504,28 @@ struct Gui::Impl {
         return default_proc(c, win, id, first, second);
     }
 
+    // Focus, capture and activation changes notify a window of another
+    // input queue without waiting for it: that thread may be blocked on
+    // the caller, and Windows never makes them wait across queues.
+    Va input_send(Call& c, const Hwnd& win, Word id, Va w = 0, Va l = 0) {
+        if (shares_input(c, win)) return send(c, win, id, w, l);
+        transfer(c, win, id, w, l, false, Transfer::notify, 0, 0, nullptr);
+        return 0;
+    }
+
+    // GetFocus, GetCapture and GetActiveWindow report a window only to
+    // the threads of its input queue.
+    Va visible_input(Call& c, Va hwnd) {
+        auto win = window(hwnd);
+        return win && shares_input(c, win) ? hwnd : 0;
+    }
+
     Va set_capture(Call& c, Va hwnd) {
         auto next = window(hwnd);
         if (hwnd && (!next || next->destroying)) return fail(c, 1400);
         auto old = std::exchange(capture, hwnd);
         if (old != hwnd)
-            if (auto prior = window(old)) send(c, prior, 0x215, 0, hwnd); // WM_CAPTURECHANGED
+            if (auto prior = window(old)) input_send(c, prior, 0x215, 0, hwnd); // WM_CAPTURECHANGED
         return old;
     }
 
@@ -2519,7 +2535,7 @@ struct Gui::Impl {
         if (next && (next->style & 0x08000000)) return fail(c, 87);
         const auto old = std::exchange(focus, hwnd);
         if (old == hwnd) return old;
-        if (auto prior = window(old)) send(c, prior, kill_focus, hwnd);
+        if (auto prior = window(old)) input_send(c, prior, kill_focus, hwnd);
         // WM_KILLFOCUS may synchronously destroy or redirect focus.
         if (next && !next->destroying && focus == hwnd) send(c, next, gain_focus, old);
         return old;
@@ -7860,18 +7876,19 @@ struct Gui::Impl {
             c.memory.write(page.address, request);
             return send(c, client, 0x220, 0, page.address);
         }
-        if (name == "GetActiveWindow" || name == "GetForegroundWindow") return active_window;
+        if (name == "GetForegroundWindow") return active_window;
+        if (name == "GetActiveWindow") return visible_input(c, active_window);
         if (name.ends_with("DeferWindowPos")) return defer(name, c);
         if (name == "TrackMouseEvent" || name == "_TrackMouseEvent") return track(c);
         if (name == "SetCapture") return set_capture(c, c.arg(0));
-        if (name == "GetCapture") return capture;
+        if (name == "GetCapture") return visible_input(c, capture);
         if (name == "ReleaseCapture") { set_capture(c, 0); return 1; }
         if (name == "SetFocus") {
             // Focus moves only within the caller's (attached) input queue.
             if (auto target = window(c.arg(0)); target && !shares_input(c, target)) return 0;
             return set_focus(c, c.arg(0));
         }
-        if (name == "GetFocus") return focus;
+        if (name == "GetFocus") return visible_input(c, focus);
         // The desktop token identifies the guest coordinate space. Keep it
         // out of the application's HWND map, focus order and presentation.
         if (c.arg(0) == desktop::window) {
