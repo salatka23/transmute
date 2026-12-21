@@ -1330,6 +1330,8 @@ struct Gui::Impl {
             auto at = p.after == 1 ? order.end() : order.begin();
             if (p.after > 1 && p.after < Va(-2)) at = std::next(std::ranges::find(order, p.after));
             order.insert(at, win->hwnd);
+            if (p.after == Va(-1)) win->extended |= 8; // WS_EX_TOPMOST
+            else if (p.after == Va(-2)) win->extended &= ~8u;
         }
         const Rect outer{p.x, p.y, p.x + p.width, p.y + p.height};
         const auto old = win->screen;

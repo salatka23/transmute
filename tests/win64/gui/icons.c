@@ -26,8 +26,11 @@ IMPORT handle SetCursor(handle);
 IMPORT handle GetCursor(void);
 IMPORT int GetCursorPos(point*);
 IMPORT int ShowCursor(int);
+IMPORT u32 GetModuleFileNameW(handle,u16*,u32);
+IMPORT handle ExtractIconW(handle,const u16*,u32);
+IMPORT u32 ExtractIconExW(const u16*,int,handle*,handle*,u32);
 
-enum { RED=0x0000ff, GREEN=0x00ff00, BLUE=0xff0000, WHITE=0xffffff, WHITENESS=0xff0062 };
+enum { RED=0x0000ff, GREEN=0x00ff00, BLUE=0xff0000, WHITE=0xffffff, WHITENESS=0xff0062, GROUPS=7 };
 #define ID(n) ((const u16*)(u64)(n))
 
 int entry(void) {
@@ -83,6 +86,16 @@ int entry(void) {
     if (LoadIconWithScaleDown(self,ID(106),4,4,&png) || !png ||
         !PatBlt(b,0,0,4,2,WHITENESS) || !DrawIconEx(b,0,0,png,2,2,0,0,3) ||
         GetPixel(b,0,1) != 0x7fff7f || !DestroyIcon(png)) return 17;
+    // The shell reads the same groups from the file, by position or -identifier.
+    u16 path[260];
+    handle large[2] = {0}, little[2] = {0};
+    if (!GetModuleFileNameW(0,path,260) || (u64)ExtractIconW(self,path,-1u) != GROUPS ||
+        ExtractIconExW(path,-1,0,0,0) != GROUPS || ExtractIconExW(path,0,large,little,1) != 1 ||
+        !DestroyIcon(large[0]) || !DestroyIcon(little[0]) || ExtractIconW(self,path,GROUPS) ||
+        ExtractIconW(self,path,-101u) || !(large[0] = ExtractIconW(self,path,-102u))) return 18;
+    if (!PatBlt(b,0,0,4,2,WHITENESS) || !DrawIconEx(b,0,0,large[0],2,2,0,0,3) ||
+        GetPixel(b,0,1) != 0x7fff7f || !DestroyIcon(large[0]) ||
+        ExtractIconExW(W("C:\\absent.dll"),0,large,0,1) != -1u) return 19;
     if (SelectObject(b,old) != target || !DeleteObject(target) || !DeleteDC(b) || !ReleaseDC(0,screen))
         return 11;
     return PRINT("GUI icons and guest cursors OK\n") ? 0 : 12;

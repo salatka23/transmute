@@ -213,9 +213,15 @@ ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on
   - `timeout`
 
   The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
-- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 237 units, about 85 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
+- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 218 units, about 85 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
 
-Current baseline: 222 programs load (116 do not) with 605 units: 91 clean, 137 skipped, 113 failed, 145 stopped at a missing service, 117 crashed and 2 timed out; 4,448,558 checks executed and 52,009 failed. Three units used to produce 97% of all failures: atom names that do not fit (`kernel32:atom`, now clean), `GetTempPath` ignoring TMP (`kernel32:path`, 55 left) and NTDLL character classes (`ntdll:string`). 33,023 of what remains is one `toupper` loop in `ntdll:string`. It expects `?` for a lone high byte, because the ANSI code page here is UTF-8. NTDLL's `toupper` leaves such bytes alone on purpose, since replacing them would corrupt UTF-8 text.
+Current baseline, with `feat/ddraw-d3d8` merged as well: 227 programs load (111 do not) with 621 units: 101 clean, 136 skipped, 145 failed, 110 stopped at a missing service, 125 crashed and 4 timed out; 4,766,877 checks executed and 57,542 failed. The only unit below the previous baseline is `kernel32:process` (712 failures instead of 709, three fewer checks run); that was not investigated. `d3d9_test:visual` no longer crashes: managed, system-memory and scratch textures keep their mip levels in one block, so `test_mipmap_upload` can write them all through level 0's pointer. Dynamic default-pool textures still have one block per level. `kernel32:change` and `vulkan-1:vulkan` are listed as flaky.
+
+GUI handles are never reused, so a program dies with "Win32 GUI handle limit reached" after about 300,000 of them (WinMerge does).
+
+Previous baseline, with `feat/gui-threads`, `feat/com-typelib` and `feat/kernel-jobs` merged: 224 programs load (114 do not) with 608 units: 97 clean, 138 skipped, 135 failed, 110 stopped at a missing service, 123 crashed and 5 timed out; 4,499,491 checks executed and 58,235 failed. No unit is worse than its best result on main or on the merged branches, except `msftedit:richole` (it now reaches the missing IRichEditOle). `kernel32:change` varies between 29 and 34 failures and is listed as flaky.
+
+Previous baseline: 222 programs load (116 do not) with 605 units: 91 clean, 137 skipped, 113 failed, 145 stopped at a missing service, 117 crashed and 2 timed out; 4,448,558 checks executed and 52,009 failed. Three units used to produce 97% of all failures: atom names that do not fit (`kernel32:atom`, now clean), `GetTempPath` ignoring TMP (`kernel32:path`, 55 left) and NTDLL character classes (`ntdll:string`). 33,023 of what remains is one `toupper` loop in `ntdll:string`. It expects `?` for a lone high byte, because the ANSI code page here is UTF-8. NTDLL's `toupper` leaves such bytes alone on purpose, since replacing them would corrupt UTF-8 text.
 
 Known app issue: the first Audacity launch in an empty prefix does not reach a closable main window within 300 s. Later launches in the same prefix exit 0 in about 15 s.
 
@@ -1105,20 +1111,19 @@ Fixtures, all passing on both engines:
 | `win64_m6_sdl_d3d9` | unmodified SDL 2.30.10 (`scripts/win64/fetch-sdl2.sh`, SHA-256 `eacb331e9ef8615f4d7039a55a83d192fb4983086b317592115bac16489b13f0`) with `SDL_RENDER_DRIVER=direct3d`: clear, fill, alpha-blended fill, scaled texture copy, `SDL_RenderReadPixels`; skipped (77) when SDL2 is not fetched |
 | `win64_d3d_probe` | the built-in D3D9 route clears and presents green |
 
-Wine `d3d9_test` (`scripts/win64/winetest.py build-d3d/transmute-win64 d3d9 -j2 --timeout 120`, JIT, `8e0ab8f1`): all four units run to completion, 385,453 checks, 3,516 failed, no crashes or timeouts.
+Wine `d3d9_test` (`scripts/win64/winetest.py build-d3d/transmute-win64 d3d9 -j1`, JIT, `79748d9a`): all four units run to completion, 385,909 checks, 2,236 failed, no crashes or timeouts.
 
 | Unit | Checks | Failed |
 |---|---:|---:|
-| d3d9ex | 2,876 | 275 |
+| d3d9ex | 2,640 | 236 |
 | stateblock | 14,738 | 16 |
-| device | 160,603 | 1,076 |
-| visual | 207,236 | 2,149 |
+| device | 160,330 | 644 |
+| visual | 208,201 | 1,340 |
 
 Missing or known wrong:
 
-- `ddraw.dll` (Wine's `ddraw_test` stops at `ddraw.dll!DirectDrawCreate`), `d3d8.dll`, `d3dx9_*.dll`.
-- YUY2/UYVY and compressed volume textures sample as black; no V8U8/L6V5U5 bump mapping (`D3DTOP_BUMPENVMAP*`), point sprites and point size, table fog and some fog/vertex-shader combinations, N-patches, software vertex processing differences, multisampled render targets render single-sampled.
-- Managed-pool lock pointers are not laid out contiguously across levels and faces as Windows does.
+- `d3dx9_*.dll`. (`ddraw.dll` and `d3d8.dll` are described below.)
+- YUY2/UYVY and compressed volume textures sample as black; point sprites and point size, table fog and some fog/vertex-shader combinations, N-patches, software vertex processing differences, multisampled render targets render single-sampled.
 - Some `d3d9ex` resource creation pool/usage combinations return the wrong result.
 - Only windowed presentation to a hidden window has been tested; full-screen devices and display mode changes are not.
 
@@ -1166,6 +1171,73 @@ Missing:
 - `CLSID_ShellLink`, so `.lnk` files cannot be created or read. Control Panel and the other virtual folders have ID lists but cannot be bound.
 - `VarTokenizeFormatString`. `vartest` and `vartype` need `SetLocaleInfoW` and a non-ASCII `lstrcmpA` from kernel32.
 - Docfile byte-range locks: the full sharing rules are enforced inside one process only.
+
+## DirectDraw, Direct3D 7 and Direct3D 8 (`feat/ddraw-d3d8`)
+
+`ddraw.dll`, `ddrawex.dll` and `d3d8.dll` are built in, written from the public documentation and behavioural tests. Both Direct3D versions are vtables over the Direct3D 9 device core (`d3d9::Runtime::invoke`), so they share its fixed-function pipeline, shader translator, resources and presentation.
+
+| File in `src/win64/graphics` | Contents |
+|---|---|
+| `ddraw.cpp`, `ddraw_impl.hpp` | `IDirectDraw` 1, 2, 4 and 7, surfaces 1–4 and 7, palettes, clippers, gamma control, cooperative levels, display modes, flips and presentation |
+| `ddraw_pixels.cpp` | software blits: format conversion, stretching, colour keys, raster operations, DXT and depth |
+| `d3d7.cpp` | `IDirect3D7`, `IDirect3DDevice7`, `IDirect3DVertexBuffer7` |
+| `d3d8.cpp` | `IDirect3D8` and its device, resources, swap chains, state blocks and shader handles |
+| `vertex_processing.cpp` | CPU transform, lighting and clipping for `ProcessVertices` |
+
+DirectDraw surfaces live in guest memory, so `Lock` pointers are stable. A surface that Direct3D 7 draws to has a Metal copy, and it is read back when the CPU next needs it. Showing a primary surface costs one CPU copy per frame.
+
+Differences from Windows:
+
+- 64-bit Windows does not expose Direct3D interfaces from `ddraw.dll`; ours answers `QueryInterface` for `IDirect3D7` and for textures. Wine's tests expect `E_NOINTERFACE` there.
+- Immediate mode versions 1–3 (`IDirect3D`, `IDirect3D2`, `IDirect3D3`, execute buffers) are missing. So are overlays and `DDCAPS_BLTFOURCC`.
+- `ProcessVertices` in the Direct3D 8 and 9 core is missing, and `AddDirtyRect` uploads the whole level.
+
+| Test | Checks |
+|---|---|
+| `win64_m6_d3d8` | Direct3D 8 drawing, read back and compared by pixel |
+| `win64_m6_ddraw` | DirectDraw blits, colour keys, palettes and flips, compared by pixel |
+| `win64_m6_d3d7` | Direct3D 7 drawing into DirectDraw surfaces, 12,288 pixels |
+
+All three run on both engines. `win64_m6_d3d8` and `win64_m6_d3d7` also write a whole mip chain through the pointer from locking level 0 and check every level, and so does `win64_m6_d3d9_pipeline`. Textures with guest lock memory (managed, system memory and scratch, including cubes and volumes) keep their levels in one block. Wine's `d3d9_test:visual` relies on that. With the earlier block per level it overran the heap and sometimes crashed.
+
+Real programs (`tests/win64/corpus/apps.py`), measured on an uncommitted merge with `feat/app-compat` at `4aa0a897`, because each needs something that is only there. That merge did not yet have `cb79c846` (mip chains) and `79748d9a` (projected coordinates):
+
+| Case | Needs from `feat/app-compat` | Result |
+|---|---|---|
+| `gzdoom-ddraw`, `gzdoom-ddraw-full` | `riched20.dll` for the startup log | GZDoom 2.1.1 plays Freedoom E1M1 through `IDirectDraw2`, windowed (958 presents) and in a fullscreen 8-bit mode with flips (1,097). A frame of each was inspected. An instruction limit ends both runs, hence exit code 125 |
+| `vlc-ddraw` | windows on worker threads | VLC 3.0.21 `--vout directdraw` plays 8 s of video, 159 presents, exit 0 |
+
+- **VLC with window decorations** (its default) resizes its window without end and drops frames. `AdjustWindowRect` adds borders, but `GetClientRect` returns the whole window because the GUI has no non-client area.
+- **VirtualDub 1.10.4 x64** needs `msvfw32.dll`, `msacm32.dll` and more of `avifil32.dll` before it starts.
+- **SDL 1.2.15 x64** with `SDL_VIDEODRIVER=directx` needs `dinput.dll` with keyboard and mouse devices.
+- **Direct3D 8:** a web search found no x64 program that uses it, so only Wine's tests and our fixture cover it.
+
+Wine units, failed/executed checks, JIT, one worker (`scripts/win64/winetest.py build-d3d/transmute-win64 -j 1 ddraw ddrawex d3d8 d3d9 amstream d3drm quartz`):
+
+| Unit | Before | After |
+|---|---:|---:|
+| ddraw d3d | did not load | 0/252 |
+| ddraw ddraw1 | did not load | 102/6,350 |
+| ddraw ddraw2 | did not load | 111/6,664 |
+| ddraw ddraw4 | did not load | 111/6,908 |
+| ddraw ddraw7 | did not load | 173/34,741 |
+| ddraw ddrawmodes | did not load | 0/496 |
+| ddraw dsurface | did not load | 1/1,209 |
+| ddraw refcount | did not load | 0/69 |
+| ddraw visual | did not load | 1/255 |
+| ddrawex ddrawex | skipped | 1/12 |
+| ddrawex surface | skipped | 3/160 |
+| d3d8 device | did not load | 95/56,870 |
+| d3d8 stateblock | did not load | 0/9,283 |
+| d3d8 visual | did not load | 22/143,658 |
+| d3d9 d3d9ex | 275/2,876 | 236/2,640 |
+| d3d9 device | 1,076/160,603 | 644/160,330 |
+| d3d9 stateblock | 16/14,738 | 16/14,738 |
+| d3d9 visual | 2,149/207,236 | 1,340/208,201 |
+
+- `d3d9ex` executes 236 fewer checks because 33 resources with a pool or usage that Windows rejects are now rejected, so the test skips its checks on them.
+- `amstream_test` now loads, but crashes at once because there is no `amstream.dll` to create its objects. `quartz_test` still needs `msdmo.dll` and `msvfw32.dll`, and `d3drm_test` needs `d3drm.dll`.
+- Most remaining `ddraw` and `d3d8` failures are focus, activation and window-message checks, the `E_NOINTERFACE` expectations above, and unsynchronised maps.
 
 ## Current blockers and next steps
 

@@ -113,9 +113,16 @@ id<MTLTexture> copy_source(const Image& dst, const Image& src) {
     return view;
 }
 
+bool depth_plane(const Image& image) {
+    return image->format == Format::Depth32 || image->format == Format::Depth32Stencil8;
+}
 bool depth_transfer(const Image& dst, const Image& src) {
-    return (dst->format == Format::Depth32 && storage_family(src->format) == Format::R32F) ||
-           (src->format == Format::Depth32 && storage_family(dst->format) == Format::R32F);
+    return (depth_plane(dst) && storage_family(src->format) == Format::R32F) ||
+           (depth_plane(src) && storage_family(dst->format) == Format::R32F);
+}
+// A combined texture transfers its depth plane and keeps its stencil.
+MTLBlitOption depth_option(const Image& image) {
+    return image->format == Format::Depth32Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
 }
 
 // D3D11 permits whole-subresource copies across the R32_TYPELESS
@@ -133,10 +140,10 @@ void copy_depth(id<MTLBlitCommandEncoder> blit, const Image& dst, ImageOrigin to
         [blit copyFromTexture:src->object sourceSlice:from.layer sourceLevel:from.level
                  sourceOrigin:MTLOriginMake(from.x,from.y+y,0) sourceSize:size
                      toBuffer:scratch destinationOffset:0 destinationBytesPerRow:row
-              destinationBytesPerImage:row*size.height];
+              destinationBytesPerImage:row*size.height options:depth_option(src)];
         [blit copyFromBuffer:scratch sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row*size.height
                   sourceSize:size toTexture:dst->object destinationSlice:to.layer destinationLevel:to.level
-            destinationOrigin:MTLOriginMake(to.x,to.y+y,0)];
+            destinationOrigin:MTLOriginMake(to.x,to.y+y,0) options:depth_option(dst)];
     }
 }
 

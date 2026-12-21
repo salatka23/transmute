@@ -251,9 +251,14 @@ class Registry {
     Va remove(Call& c, bool wide) {
         Key key(c,c.arg(0),wide);
         auto instance=c.arg(1);
-        auto at=std::ranges::find_if(entries_,[&](const Ref& entry) {
-            return !entry->system && entry->data.instance==instance && entry->matches(key);
-        });
+        auto registered=[&](Va owner) {
+            return std::ranges::find_if(entries_,[&](const Ref& entry) {
+                return !entry->system && entry->data.instance==owner && entry->matches(key);
+            });
+        };
+        auto at=registered(instance);
+        // A class registered with a NULL instance belongs to the process image.
+        if (at==entries_.end() && instance) at=registered(0);
         if (at==entries_.end()) throw Invalid{1411};
         if (at->use_count()>1) throw Invalid{1412};
         (*at)->release(c.memory);
