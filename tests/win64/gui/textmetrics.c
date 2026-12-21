@@ -121,16 +121,9 @@ int entry(void) {
     if (family_offset < 232 || family_offset >= otm_size || *(u16*)(otm + family_offset) != 'A') return 19;
     if (GetOutlineTextMetricsA(dc, sizeof(otm), otm) == 0 || otm[*(u64*)(otm + 200)] != 'A') return 20;
 
-    // Font tables are big-endian sfnt data.
-    u8 head[54];
+    // Host font tables never cross into the guest.
     const u32 head_tag = 'h' | 'e' << 8 | 'a' << 16 | 'd' << 24;
-    u32 head_size = GetFontData(dc, head_tag, 0, 0, 0);
-    if (head_size < 54 || GetFontData(dc, head_tag, 0, head, sizeof(head)) != sizeof(head)) return 21;
-    if (head[12] != 0x5f || head[13] != 0x0f || head[14] != 0x3c || head[15] != 0xf5) return 22;
-    u8 file[12];
-    u32 whole = GetFontData(dc, 0, 0, 0, 0);
-    if (whole == 0xffffffff || whole <= head_size || GetFontData(dc, 0, 0, file, 12) != 12 || (file[4] << 8 | file[5]) < 4) return 23;
-    if (GetFontData(dc, 'z' | 'z' << 8 | 'z' << 16 | 'z' << 24, 0, 0, 0) != 0xffffffff) return 24;
+    if (GetFontData(dc, head_tag, 0, 0, 0) != 0xffffffff || GetFontData(dc, 0, 0, 0, 0) != 0xffffffff) return 21;
 
     // Placement: advances add up to the returned width.
     static const u16 word[] = {'W', 'a', 'v', 'e'};

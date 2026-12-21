@@ -3944,8 +3944,8 @@ struct Gui::Impl {
         return out;
     }
 
-    // Character widths, ABC spacing, glyph outlines, outline metrics, font
-    // tables and placement for the font selected into a DC.
+    // Character widths, ABC spacing, glyph outlines, outline metrics and
+    // placement for the font selected into a DC.
     bool glyph_request(std::string_view name, Call& c, Va& result) {
         constexpr std::string_view entries[]{
             "GetCharWidthW", "GetCharWidthA", "GetCharWidth32W", "GetCharWidth32A", "GetCharWidthFloatW",
@@ -4021,20 +4021,9 @@ struct Gui::Impl {
             c.memory.write(c.arg(2), data.data(), std::min<std::size_t>(capacity, data.size()));
             return done(std::min<std::size_t>(capacity, data.size()));
         }
-        if (name == "GetFontData") {
-            // The tag is the table name as little-endian bytes ("cmap").
-            const Word raw = Word(c.arg(1));
-            const Word tag = raw == 0x66637474 ? 0 : __builtin_bswap32(raw); // 'ttcf': the whole file
-            auto table = offscreen::font_table(style, tag);
-            if (!table) return failed(1168, gdi_error); // ERROR_NOT_FOUND
-            const Word offset = Word(c.arg(2)), size = Word(c.arg(4));
-            if (offset > table->size()) return failed(87, gdi_error);
-            const std::size_t available = table->size() - offset;
-            if (!c.arg(3) || !size) return done(available);
-            const auto n = std::min<std::size_t>(available, size);
-            c.memory.write(c.arg(3), table->data() + offset, n);
-            return done(n);
-        }
+        // Host font tables and files are never copied into the guest, so
+        // no face is available as raw TrueType data.
+        if (name == "GetFontData") return failed(50, gdi_error);
         if (name == "GetCharacterPlacementW") {
             const Word count = Word(c.arg(2));
             const int max_extent = int(c.arg(3));

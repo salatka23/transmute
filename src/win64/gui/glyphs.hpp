@@ -12,7 +12,9 @@
 namespace transmute::win64::offscreen {
 
 // Glyph-level access to the CoreText face that GDI selects for a style,
-// for character widths, outline text metrics, font tables and outlines.
+// for character widths, outline text metrics and outlines. Host font
+// tables and files never cross into the guest; only derived metrics,
+// rasters and outlines do, as when text is drawn.
 // Lengths are in pixels; glyph boxes and outlines use y-up coordinates
 // relative to the glyph origin on the baseline.
 
@@ -37,10 +39,6 @@ struct FontFacts {
     std::u16string family, style, full;
 };
 FontFacts font_facts(Style style);
-
-// One sfnt table by its big-endian tag, or the whole font as an sfnt
-// file when the tag is zero. Empty when the face has no such table.
-std::optional<std::vector<std::uint8_t>> font_table(Style style, std::uint32_t tag);
 
 struct PathElement {
     int kind{};               // 0 move, 1 line, 2 quadratic, 3 cubic, 4 close

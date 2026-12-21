@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <map>
 
 namespace transmute::win64::offscreen {
 namespace {
@@ -121,58 +120,6 @@ FontFacts font_facts(Style style) {
         const auto head = bytes(CTFontCopyTable(font, kCTFontTableHead, kCTFontTableOptionNoOptions));
         f.lowest_ppem = head.size() >= 48 ? u16(head, 46) : 0;
         return f;
-    }
-}
-
-std::optional<std::vector<std::uint8_t>> font_table(Style style, std::uint32_t tag) {
-    @autoreleasepool {
-        Font face(style);
-        if (tag) {
-            auto data = CTFontCopyTable(face.font, tag, kCTFontTableOptionNoOptions);
-            if (!data) return std::nullopt;
-            return bytes(data);
-        }
-        // Rebuild an sfnt file: header, sorted table directory, then each
-        // table padded to four bytes.
-        auto list = CTFontCopyAvailableTables(face.font, kCTFontTableOptionNoOptions);
-        if (!list) return std::nullopt;
-        std::map<std::uint32_t, std::vector<std::uint8_t>> tables;
-        for (CFIndex i = 0; i < CFArrayGetCount(list); ++i) {
-            const auto t = std::uint32_t(reinterpret_cast<std::uintptr_t>(CFArrayGetValueAtIndex(list, i)));
-            if (auto data = CTFontCopyTable(face.font, t, kCTFontTableOptionNoOptions)) tables.emplace(t, bytes(data));
-        }
-        CFRelease(list);
-        if (tables.empty()) return std::nullopt;
-        std::vector<std::uint8_t> out;
-        auto put16 = [&](unsigned v) { out.push_back(std::uint8_t(v >> 8)); out.push_back(std::uint8_t(v)); };
-        auto put32 = [&](std::uint32_t v) { put16(v >> 16); put16(v & 0xffff); };
-        const unsigned count = unsigned(tables.size());
-        unsigned power = 1, log = 0;
-        while (power * 2 <= count) { power *= 2; ++log; }
-        put32(tables.contains('glyf') ? 0x00010000u : 'OTTO');
-        put16(count);
-        put16(power * 16);
-        put16(log);
-        put16(count * 16 - power * 16);
-        std::size_t offset = 12 + 16 * count;
-        for (auto& [t, data] : tables) {
-            std::uint32_t sum = 0;
-            for (std::size_t i = 0; i < data.size(); i += 4) {
-                std::uint32_t word = 0;
-                for (std::size_t j = 0; j < 4; ++j) word = word << 8 | (i + j < data.size() ? data[i + j] : 0);
-                sum += word;
-            }
-            put32(t);
-            put32(sum);
-            put32(std::uint32_t(offset));
-            put32(std::uint32_t(data.size()));
-            offset += (data.size() + 3) & ~std::size_t(3);
-        }
-        for (auto& [t, data] : tables) {
-            out.insert(out.end(), data.begin(), data.end());
-            out.resize((out.size() + 3) & ~std::size_t(3), 0);
-        }
-        return out;
     }
 }
 
