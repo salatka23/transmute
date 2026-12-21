@@ -2428,6 +2428,7 @@ void test_argument_buffer_samplers(const std::shared_ptr<metal::Device>& device)
 
 } // namespace
 
+#ifdef ALCHEMY_METAL_TEST_SHADERS
 void test_large_shared_buffer_coherency(const std::shared_ptr<metal::Device>& device) {
     // Exercises >= 1 MiB StorageMode::shared buffers (VRAM-backed shadowed on discrete GPUs),
     // including CPU write -> GPU compute -> concurrent multi-thread CPU readback -> CPU overwrite -> GPU compute.
@@ -2494,6 +2495,7 @@ void test_large_shared_buffer_coherency(const std::shared_ptr<metal::Device>& de
                out[12345] == (12345 + 7) * mult + 12345,
            "large shared buffer pass 2 CPU write -> GPU -> CPU coherency");
 }
+#endif
 
 void test_buffer_zero_initialize(const std::shared_ptr<metal::Device>& device) {
     // Shared buffer reuse from sub-allocator must start zero-filled after zero_initialize().

@@ -376,7 +376,7 @@ void AppKit::install() {
              {"_NSCalibratedBlackColorSpace", "NSCalibratedBlackColorSpace"},
              {"_NSDeviceCMYKColorSpace", "NSDeviceCMYKColorSpace"},
              {"_NSDeviceBlackColorSpace", "NSDeviceBlackColorSpace"},
-             {"_NSNamedColorSpace", "NSNamedColorSpace"},
+             // _NSNamedColorSpace: install_panels (panels.cpp).
              {"_NSCustomColorSpace", "NSCustomColorSpace"},
              // NSDeviceDescriptionKey: the keys of -[NSScreen deviceDescription] (resources.cpp).
              {"_NSDeviceResolution", "NSDeviceResolution"}, {"_NSDeviceColorSpaceName", "NSDeviceColorSpaceName"},

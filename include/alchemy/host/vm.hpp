@@ -40,4 +40,17 @@ struct Region {
 [[nodiscard]] Status lock(std::uintptr_t address, std::size_t size);
 [[nodiscard]] Status unlock(std::uintptr_t address, std::size_t size);
 
+// VirtualProtect / mprotect: sets the protection of committed pages
+// [address, address + size).
+[[nodiscard]] Status protect(std::uintptr_t address, std::size_t size, Protection protection);
+
+// Access faults of this process. A handler sees each access violation before
+// the process's other handlers; it returns true when it made the access valid
+// (the faulting instruction runs again) and false to pass the fault on. It runs
+// on the faulting thread inside the fault, so it may lock and call protect but
+// must not fault on the same pages. Handlers stay installed for the life of the
+// process; adding one twice installs it once.
+using AccessFaultHandler = bool (*)(std::uintptr_t address, bool write);
+[[nodiscard]] Status add_access_fault_handler(AccessFaultHandler handler);
+
 } // namespace alchemy::host::vm

@@ -59,4 +59,17 @@ Status unlock(std::uintptr_t address, std::size_t size) {
     return linux_backend::last_error();
 }
 
+Status protect(std::uintptr_t address, std::size_t size, Protection protection) {
+    int native = PROT_NONE;
+    if (has(protection, Protection::read)) native |= PROT_READ;
+    if (has(protection, Protection::write)) native |= PROT_WRITE;
+    if (has(protection, Protection::execute)) native |= PROT_EXEC;
+    if (mprotect(reinterpret_cast<void*>(address), size, native) == 0) return {};
+    return linux_backend::last_error();
+}
+
+// Nothing on Linux needs fault handlers yet; a SIGSEGV handler would have to
+// chain with the one fx installs.
+Status add_access_fault_handler(AccessFaultHandler) { return Error::unsupported; }
+
 } // namespace alchemy::host::vm

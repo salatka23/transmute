@@ -8,5 +8,7 @@ PageInfo page_info() noexcept { return {4096, 65536}; }
 Result<Region> query(std::uintptr_t) { return Error::unsupported; }
 Status lock(std::uintptr_t, std::size_t) { return Error::unsupported; }
 Status unlock(std::uintptr_t, std::size_t) { return Error::unsupported; }
+Status protect(std::uintptr_t, std::size_t, Protection) { return Error::unsupported; }
+Status add_access_fault_handler(AccessFaultHandler) { return Error::unsupported; }
 
 } // namespace alchemy::host::vm

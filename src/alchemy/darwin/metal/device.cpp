@@ -3,7 +3,9 @@
 #include "alchemy/darwin/metal/bindless.hpp"
 #include "alchemy/host/gpu.hpp"
 #include "alchemy/host/process.hpp"
+#include "alchemy/host/sections.hpp"
 #include "alchemy/host/system.hpp"
+#include "alchemy/host/vm.hpp"
 #include "alchemy/path.hpp"
 
 #include "alchemy/gui/install.hpp"
@@ -21,12 +23,6 @@
 #include <sstream>
 #include <thread>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-#endif
 
 // Metal on Vulkan device creation, memory, submission and recycling. See
 // device.hpp.
@@ -983,7 +979,7 @@ struct ShadowBuffer {
     Device* device{};
     VkBuffer vram_buffer{};
     VkDeviceSize length{};
-    void* mapping_handle{};   // Win32 HANDLE from CreateFileMappingW
+    host::Handle section{};   // the anonymous section both views map
     std::uint8_t* host_ptr{}; // Guest-visible view (toggled NOACCESS/READONLY/READWRITE)
     std::uint8_t* rw_ptr{};   // Internal always-READWRITE alias of the exact same physical pages
     std::size_t host_size{};
@@ -996,20 +992,13 @@ namespace {
 
 std::mutex g_shadow_registry_mutex;
 std::vector<std::shared_ptr<ShadowBuffer>> g_shadow_registry;
-void* g_shadow_veh_handle = nullptr;
+bool g_shadow_fault_handler = false;
 
 constexpr VkDeviceSize kShadowStagingMax = 32ULL << 20;
 
 bool device_profile_enabled() {
     static const bool enabled = [] {
-        char* buffer = nullptr;
-        std::size_t length = 0;
-        bool value = false;
-        if (_dupenv_s(&buffer, &length, "ALCHEMY_METAL_PROFILE") == 0 && buffer) {
-            value = buffer[0] && std::strcmp(buffer, "0") != 0;
-            std::free(buffer);
-        }
-        return value;
+        return environment_set("ALCHEMY_METAL_PROFILE");
     }();
     return enabled;
 }
@@ -1063,14 +1052,17 @@ std::uint64_t profile_now_ns() {
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+constexpr auto shadow_no_access = host::vm::Protection::none;
+constexpr auto shadow_read_only = host::vm::Protection::read;
+constexpr auto shadow_read_write = host::vm::Protection::read | host::vm::Protection::write;
+
+host::Status set_shadow_protection(const ShadowBuffer& shadow, host::vm::Protection protection) {
+    return host::vm::protect(reinterpret_cast<std::uintptr_t>(shadow.host_ptr), shadow.host_size, protection);
+}
+
 } // namespace
 
-long __stdcall shadow_buffer_veh(void* exception_pointers) {
-    auto* info = static_cast<EXCEPTION_POINTERS*>(exception_pointers);
-    if (!info || !info->ExceptionRecord || info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
-        return EXCEPTION_CONTINUE_SEARCH;
-    const auto fault_addr = static_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
-    const bool is_write = info->ExceptionRecord->ExceptionInformation[0] == 1;
+bool shadow_buffer_fault(std::uintptr_t fault_addr, bool is_write) {
     std::shared_ptr<ShadowBuffer> entry;
     {
         std::lock_guard lock(g_shadow_registry_mutex);
@@ -1082,11 +1074,10 @@ long __stdcall shadow_buffer_veh(void* exception_pointers) {
             }
         }
     }
-    if (!entry) return EXCEPTION_CONTINUE_SEARCH;
+    if (!entry) return false;
     Device* dev = entry->device;
     std::lock_guard lock(dev->shadow_mutex_);
-    if (entry->destroyed) return EXCEPTION_CONTINUE_SEARCH;
-    DWORD old_protect = 0;
+    if (entry->destroyed) return false;
     const bool prof = device_profile_enabled();
     if (prof) {
         auto& st = device_profile_stats();
@@ -1108,21 +1099,21 @@ long __stdcall shadow_buffer_veh(void* exception_pointers) {
             st.shadow_download_ns.fetch_add(profile_now_ns() - dl0, std::memory_order_relaxed);
         }
         if (is_write) {
-            VirtualProtect(entry->host_ptr, entry->host_size, PAGE_READWRITE, &old_protect);
+            (void)set_shadow_protection(*entry, shadow_read_write);
             entry->state = ShadowState::host_dirty;
         } else {
-            VirtualProtect(entry->host_ptr, entry->host_size, PAGE_READONLY, &old_protect);
+            (void)set_shadow_protection(*entry, shadow_read_only);
             entry->state = ShadowState::synced_clean;
         }
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return true;
     }
     if (entry->state == ShadowState::synced_clean && is_write) {
-        VirtualProtect(entry->host_ptr, entry->host_size, PAGE_READWRITE, &old_protect);
+        (void)set_shadow_protection(*entry, shadow_read_write);
         entry->state = ShadowState::host_dirty;
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return true;
     }
     // Another thread already upgraded the page protection while we waited.
-    return EXCEPTION_CONTINUE_EXECUTION;
+    return true;
 }
 #endif
 
@@ -1193,31 +1184,38 @@ std::shared_ptr<ShadowBuffer> Device::create_shadow_buffer(VkBuffer vram_buffer,
                                                            std::uint8_t*& host_out) {
 #ifdef _WIN32
     const auto host_size = static_cast<std::size_t>((length + 4095ULL) & ~4095ULL);
-    const DWORD size_hi = static_cast<DWORD>((static_cast<std::uint64_t>(host_size) >> 32) & 0xffffffffULL);
-    const DWORD size_lo = static_cast<DWORD>(static_cast<std::uint64_t>(host_size) & 0xffffffffULL);
-    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, size_hi, size_lo, nullptr);
-    if (!mapping) throw VulkanError("Alchemy Metal: CreateFileMappingW failed for shadowed shared buffer");
-    auto* ptr = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, host_size));
-    auto* rw = static_cast<std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, host_size));
-    if (!ptr || !rw) {
-        if (ptr) UnmapViewOfFile(ptr);
-        if (rw) UnmapViewOfFile(rw);
-        CloseHandle(mapping);
-        throw VulkanError("Alchemy Metal: MapViewOfFile failed for shadowed shared buffer");
+    const auto section = host::sections::create_section(host_size);
+    if (!section) throw VulkanError("Alchemy Metal: cannot create the section for a shadowed shared buffer");
+    const auto view = host::sections::map(*section, 0, host_size, true);
+    const auto alias = host::sections::map(*section, 0, host_size, true);
+    if (!view || !alias) {
+        if (view) (void)host::sections::unmap(*view);
+        if (alias) (void)host::sections::unmap(*alias);
+        host::close(*section);
+        throw VulkanError("Alchemy Metal: cannot map a shadowed shared buffer");
     }
+    auto* ptr = reinterpret_cast<std::uint8_t*>(*view);
+    auto* rw = reinterpret_cast<std::uint8_t*>(*alias);
     auto entry = std::make_shared<ShadowBuffer>();
     entry->device = this;
     entry->vram_buffer = vram_buffer;
     entry->length = length;
-    entry->mapping_handle = mapping;
+    entry->section = *section;
     entry->host_ptr = ptr;
     entry->rw_ptr = rw;
     entry->host_size = host_size;
     entry->state = ShadowState::host_dirty;
     {
         std::lock_guard lock(g_shadow_registry_mutex);
-        if (!g_shadow_veh_handle)
-            g_shadow_veh_handle = AddVectoredExceptionHandler(1, reinterpret_cast<PVECTORED_EXCEPTION_HANDLER>(shadow_buffer_veh));
+        if (!g_shadow_fault_handler) {
+            if (!host::vm::add_access_fault_handler(shadow_buffer_fault)) {
+                (void)host::sections::unmap(*view);
+                (void)host::sections::unmap(*alias);
+                host::close(*section);
+                throw VulkanError("Alchemy Metal: cannot install the shadowed shared buffer fault handler");
+            }
+            g_shadow_fault_handler = true;
+        }
         g_shadow_registry.push_back(entry);
     }
     {
@@ -1245,16 +1243,16 @@ void Device::destroy_shadow_buffer(const std::shared_ptr<ShadowBuffer>& shadow) 
         std::erase(shadow_buffers_, shadow);
     }
     if (shadow->host_ptr) {
-        UnmapViewOfFile(shadow->host_ptr);
+        (void)host::sections::unmap(reinterpret_cast<std::uintptr_t>(shadow->host_ptr));
         shadow->host_ptr = nullptr;
     }
     if (shadow->rw_ptr) {
-        UnmapViewOfFile(shadow->rw_ptr);
+        (void)host::sections::unmap(reinterpret_cast<std::uintptr_t>(shadow->rw_ptr));
         shadow->rw_ptr = nullptr;
     }
-    if (shadow->mapping_handle) {
-        CloseHandle(static_cast<HANDLE>(shadow->mapping_handle));
-        shadow->mapping_handle = nullptr;
+    if (shadow->section) {
+        host::close(shadow->section);
+        shadow->section = {};
     }
 #else
     (void)shadow;
@@ -1264,12 +1262,11 @@ void Device::destroy_shadow_buffer(const std::shared_ptr<ShadowBuffer>& shadow) 
 void Device::sync_shadows_for_submit() {
 #ifdef _WIN32
     if (shadow_buffers_.empty()) return;
-    DWORD old_protect = 0;
     const bool prof = device_profile_enabled();
     for (const auto& s : shadow_buffers_) {
         if (s->state == ShadowState::host_dirty) {
             const auto vp0 = prof ? profile_now_ns() : 0;
-            VirtualProtect(s->host_ptr, s->host_size, PAGE_READONLY, &old_protect);
+            (void)set_shadow_protection(*s, shadow_read_only);
             if (prof) {
                 auto& st = device_profile_stats();
                 st.shadow_vprotect_calls.fetch_add(1, std::memory_order_relaxed);
@@ -1289,7 +1286,7 @@ void Device::sync_shadows_for_submit() {
     for (const auto& s : shadow_buffers_) {
         if (s->state == ShadowState::synced_clean) {
             const auto vp0 = prof ? profile_now_ns() : 0;
-            VirtualProtect(s->host_ptr, s->host_size, PAGE_NOACCESS, &old_protect);
+            (void)set_shadow_protection(*s, shadow_no_access);
             if (prof) {
                 auto& st = device_profile_stats();
                 st.shadow_vprotect_calls.fetch_add(1, std::memory_order_relaxed);

@@ -308,7 +308,7 @@ private:
     void copy_host_to_vram(VkBuffer vram, const std::uint8_t* src, VkDeviceSize length);
     void copy_vram_to_host(VkBuffer vram, std::uint8_t* dst, VkDeviceSize length);
     void sync_shadows_for_submit();
-    friend long __stdcall shadow_buffer_veh(void* exception_pointers);
+    friend bool shadow_buffer_fault(std::uintptr_t address, bool write);
     struct Block {
         VkDeviceMemory memory{};
         VkDeviceSize size{};
