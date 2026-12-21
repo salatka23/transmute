@@ -232,5 +232,16 @@ int entry(void) {
     static u8 file_info[696];
     if (!get("shell32", "SHGetFileInfoW")(W(""), 0, file_info, 696, 0x4000 | 0x1)) return 46;
 
+    // Discord's game SDK registers its URL handler in a KTM transaction.
+    handle tx = (handle)get("ktmw32", "CreateTransaction")(0, 0, 0, 0, (u64)0, (u64)0, (u64)0);
+    handle key = 0;
+    u32 disposition = 0;
+    if (!tx || tx == (handle)-1 ||
+        get("advapi32", "RegCreateKeyTransactedW")((u64)0x80000001u, W("Software\\TransmuteKtm"), 0, 0,
+                                                   (u64)0, (u64)0xf003f, (u64)0, &key, &disposition, tx, (u64)0) ||
+        !key || disposition != 1 || get("advapi32", "RegCloseKey")(key)) return 47;
+    if (!get("ktmw32", "CommitTransaction")(tx) || get("kernel32", "WaitForSingleObject")(tx, 0) != 0 ||
+        get("advapi32", "RegDeleteKeyTransactedW")((u64)0x80000001u, W("Software\\TransmuteKtm"), 0, 0, tx, (u64)0) ||
+        get("ktmw32", "RollbackTransaction")(tx) || GetLastError() != 50 || !CloseHandle(tx)) return 48;
     return PRINT("application startup services OK\n") ? 0 : 60;
 }

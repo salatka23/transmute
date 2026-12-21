@@ -18,6 +18,11 @@
 //  - kernel32: CancelSynchronousIo finds nothing to cancel; host file and
 //    pipe calls complete without a cancellable wait. CreateSymbolicLink
 //    fails as for an unelevated user without Developer Mode.
+//  - ktmw32: the Kernel Transaction Manager is deprecated and not
+//    modelled. A transaction is a manual-reset event that commit signals;
+//    transacted registry calls apply at once, as their plain forms, so a
+//    commit always succeeds and a rollback reports ERROR_NOT_SUPPORTED
+//    (Discord's game SDK registers its URL handler this way).
 //  - ole32: CoLockObjectExternal holds a strong reference, since in-process
 //    objects have no stub manager. CoRegisterMessageFilter keeps the filter of a single-threaded
 //    apartment. No cross-apartment calls are ever pending here, so the
@@ -59,6 +64,11 @@ constexpr Entry app_entries[]{
     {"kernel32.dll","CancelSynchronousIo"},{"kernelbase.dll","CancelSynchronousIo"},
     {"kernel32.dll","CreateSymbolicLinkW"},{"kernel32.dll","CreateSymbolicLinkA"},
     {"kernelbase.dll","CreateSymbolicLinkW"},
+    {"ktmw32.dll","CreateTransaction"},{"ktmw32.dll","CommitTransaction"},
+    {"ktmw32.dll","RollbackTransaction"},
+    {"advapi32.dll","RegCreateKeyTransactedW"},{"advapi32.dll","RegCreateKeyTransactedA"},
+    {"advapi32.dll","RegOpenKeyTransactedW"},{"advapi32.dll","RegOpenKeyTransactedA"},
+    {"advapi32.dll","RegDeleteKeyTransactedW"},{"advapi32.dll","RegDeleteKeyTransactedA"},
 };
 
 constexpr unsigned rpc_ok = 0, rpc_invalid_string_uuid = 1705, rpc_out_of_memory = 14;
@@ -111,7 +121,7 @@ bool Runtime::app_export(std::string_view library, std::string_view name) {
     return std::ranges::any_of(app_entries,[&](const Entry& e) { return e.library == library && e.name == name; });
 }
 
-std::optional<Va> Runtime::app_api(std::string_view library, std::string_view name, Call& c, GuestThread&) {
+std::optional<Va> Runtime::app_api(std::string_view library, std::string_view name, Call& c, GuestThread& t) {
     if (!app_export(library,name)) return std::nullopt;
     auto& m = c.memory;
     auto read_uuid = [&](Va p) { Uuid u{}; if (p) m.read(p,u.data(),u.size()); return u; };
@@ -120,6 +130,28 @@ std::optional<Va> Runtime::app_api(std::string_view library, std::string_view na
         Call proxy(memory_,args);
         return vm_.dispatch("LocalAlloc",proxy).value_or(0);
     };
+    auto forward = [&](auto&& dispatch, std::string op, std::initializer_list<Va> values) -> Va {
+        std::vector<Va> args(values);
+        Call proxy(memory_,args);
+        const Va result = dispatch(op,proxy);
+        if (proxy.error()) c.error(proxy.error());
+        return result;
+    };
+    auto sync = [&](std::string op, Call& proxy) { return threads_.dispatch(op,proxy).value_or(0); };
+    auto reg = [&](std::string op, Call& proxy) {
+        op.push_back(name.back());
+        return registry_.dispatch(op,proxy,t.cpu.gs_base).value_or(1);
+    };
+    if (name == "CreateTransaction") // (attributes, uow, options, isolation, flags, timeout, description)
+        return forward(sync,"CreateEventW",{c.arg(0),1,0,0});
+    if (name == "CommitTransaction") return forward(sync,"SetEvent",{c.arg(0)});
+    if (name == "RollbackTransaction") { c.error(50); return 0; }
+    if (name.starts_with("RegCreateKeyTransacted"))
+        return forward(reg,"RegCreateKeyEx",{c.arg(0),c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),c.arg(6),c.arg(7),c.arg(8)});
+    if (name.starts_with("RegOpenKeyTransacted"))
+        return forward(reg,"RegOpenKeyEx",{c.arg(0),c.arg(1),c.arg(2),c.arg(3),c.arg(4)});
+    if (name.starts_with("RegDeleteKeyTransacted"))
+        return forward(reg,"RegDeleteKeyEx",{c.arg(0),c.arg(1),c.arg(2),c.arg(3)});
     if (name == "UuidCreate" || name == "UuidCreateSequential") {
         if (!c.arg(0)) return 1783; // RPC_X_NULL_REF_POINTER
         Uuid u;
