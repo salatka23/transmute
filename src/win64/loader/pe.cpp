@@ -87,6 +87,7 @@ private:
     // Repeated references to a single long name must not amplify a tiny file
     // into an unbounded allocation.
     std::size_t name_budget_ = 32u << 20;
+    bool il_only_ = false;
 
     const pe::PeSection& section(Va rva, Va size, string_view what) const {
         auto after = std::upper_bound(h_.sections.begin(), h_.sections.end(), rva,
@@ -129,21 +130,81 @@ private:
     void exceptions();
 };
 
+// A 64-bit Windows loader runs an IL-only, AnyCPU PE32 assembly as a 64-bit
+// process (ECMA-335 II.25.3.3.1: COMIMAGE_FLAGS_ILONLY without
+// 32BITREQUIRED). Its x86 bootstrap stub, imports and relocations are never
+// executed. Widen the optional header into the PE32+ layout so the rest of
+// the reader sees one format; only headers, sections and directories are
+// consumed from the result.
+static std::optional<std::vector<std::uint8_t>> pe32_il_headers(Bytes file) {
+    if (file.size() < 0x40) return std::nullopt;
+    const Va nt = number<Rva>(file, 0x3c);
+    if (!contains(file.size(), nt, 24)) return std::nullopt;
+    const Va opt = nt + 24;
+    const auto opt_size = number<Ordinal>(file, nt + 20);
+    const auto sections = number<Ordinal>(file, nt + 6);
+    if (opt_size < 96 || !contains(file.size(), opt, opt_size + sections * 40ull) ||
+        number<Ordinal>(file, opt) != 0x10b)
+        return std::nullopt;
+    const auto count = number<Rva>(file, opt + 92);
+    if (count < 15 || count > 16 || 96 + count * 8ull != opt_size) return std::nullopt;
+    const auto cli_rva = number<Rva>(file, opt + 96 + 14 * 8);
+    const auto cli_size = number<Rva>(file, opt + 100 + 14 * 8);
+    if (cli_size < 72) return std::nullopt;
+    std::optional<Va> cli;
+    for (unsigned i = 0; i < sections; ++i) {
+        const auto at = opt + opt_size + i * 40ull;
+        const auto rva = number<Rva>(file, at + 12), raw = number<Rva>(file, at + 16);
+        const auto offset = number<Rva>(file, at + 20);
+        if (cli_rva >= rva && contains(raw, cli_rva - rva, 72)) cli = offset + (cli_rva - rva);
+    }
+    if (!cli || !contains(file.size(), *cli, 72)) return std::nullopt;
+    const auto flags = number<Rva>(file, *cli + 16);
+    if (!(flags & 1) || (flags & 2)) return std::nullopt; // ILONLY, not 32BITREQUIRED
+    std::vector<std::uint8_t> out(file.begin(), file.begin() + opt);
+    out.resize(opt + 112 + count * 8, 0);
+    auto put = [&](Va at, auto value) { std::memcpy(out.data() + at, &value, sizeof(value)); };
+    put(nt + 4, std::uint16_t{pe::kMachineAmd64});
+    put(nt + 20, static_cast<std::uint16_t>(112 + count * 8));
+    std::memcpy(out.data() + opt, file.data() + opt, 24);
+    put(opt, std::uint16_t{0x20b});
+    put(opt + 24, Va{number<Rva>(file, opt + 28)});
+    std::memcpy(out.data() + opt + 32, file.data() + opt + 32, 40);
+    for (unsigned i = 0; i < 4; ++i) put(opt + 72 + i * 8, Va{number<Rva>(file, opt + 72 + i * 4)});
+    put(opt + 104, number<Rva>(file, opt + 88));
+    put(opt + 108, count);
+    std::memcpy(out.data() + opt + 112, file.data() + opt + 96, count * 8);
+    out.insert(out.end(), file.begin() + opt + opt_size, file.begin() + opt + opt_size + sections * 40);
+    return out;
+}
+
 void PeReader::headers() {
     const auto machine = pe::pe_machine(file_);
-    if (machine == 0x14c) fail("32-bit x86 executable requires WoW64");
-    if (machine && machine != pe::kMachineAmd64) fail("expected AMD64 machine");
+    std::optional<std::vector<std::uint8_t>> widened;
+    if (machine == 0x14c && !(widened = pe32_il_headers(file_)))
+        fail("32-bit x86 executable requires WoW64");
+    if (machine && machine != 0x14c && machine != pe::kMachineAmd64) fail("expected AMD64 machine");
+    const Bytes header_bytes = widened ? Bytes(*widened) : file_;
     std::string error;
-    if (!pe::parse_pe_headers(file_, h_, error) || !pe::validate_image_layout(h_, file_.size(), error))
+    if (!pe::parse_pe_headers(header_bytes, h_, error) ||
+        !pe::validate_image_layout(h_, file_.size(), error))
         fail(error);
     if (h_.machine != pe::kMachineAmd64 || !(h_.file_characteristics & 2) || h_.sections.empty())
         fail("expected AMD64 executable image");
+    if (widened) {
+        il_only_ = true;
+        h_.entry_rva = 0; // the x86 stub; enter through _CorExeMain instead
+        h_.dirs[pe::dir_import] = h_.dirs[pe::dir_basereloc] = h_.dirs[12] = {};
+        h_.dirs[pe::dir_tls] = h_.dirs[pe::dir_exception] = h_.dirs[13] = {};
+        if (!h_.dir(14).size) fail("PE32 image without a CLI header");
+    }
 
     // The shared header reader tolerates excess directories for inspection.
     // Executing the file requires the declared arrays to fit exactly.
     const Va opt = h_.nt_offset + 24ull;
     const auto opt_size = number<Ordinal>(file_, opt - 4);
-    if (number<Rva>(file_, opt + 108) != h_.directory_count) fail("invalid directory count");
+    if (number<Rva>(file_, opt + (il_only_ ? 92 : 108)) != h_.directory_count)
+        fail("invalid directory count");
     if (!contains(h_.size_of_headers, opt + opt_size, h_.sections.size() * 40))
         fail("section table exceeds headers");
     if (h_.size_of_image > max_image || h_.size_of_image % h_.section_alignment ||
@@ -387,7 +448,8 @@ void PeReader::tls() {
     constexpr Va max_tls = 16u << 20;
     if (end < begin || end - begin > max_tls || tls.zero_fill > max_tls - (end - begin))
         fail("invalid TLS allocation size");
-    if (begin || end) {
+    // Free Pascal emits an empty template whose bounds both name ImageBase.
+    if (end > begin) {
         tls.template_size = static_cast<Rva>(end - begin);
         tls.template_rva = rva(begin, tls.template_size, "TLS template");
     }

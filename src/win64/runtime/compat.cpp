@@ -15,7 +15,7 @@ namespace {
 using Name = std::string_view;
 
 constexpr Name crt_names[]{
-    "__p__fmode","__p__commode","_set_fmode","_get_fmode","_set_new_mode","_query_new_mode",
+    "_lock_locales","_unlock_locales","__p__fmode","__p__commode","_set_fmode","_get_fmode","_set_new_mode","_query_new_mode",
     "_set_invalid_parameter_handler","_get_invalid_parameter_handler",
     "_set_thread_local_invalid_parameter_handler","_get_thread_local_invalid_parameter_handler",
     "_register_thread_local_exe_atexit_callback","__p__environ","__p__wenviron",
@@ -42,7 +42,7 @@ constexpr Name kernel_names[]{
     "PathCchIsRoot","PathCchRemoveFileSpec","PathCchStripToRoot","PathCchRemoveBackslash",
     "PathCchRemoveBackslashEx","PathCchAddBackslash","PathCchAddBackslashEx","PathCchFindExtension",
     "PathCchAppend","PathCchAppendEx","PathCchRemoveExtension","PathAllocCombine","PathAllocCanonicalize",
-    "GetConsoleWindow"
+    "GetConsoleWindow","HeapSetInformation"
 };
 
 constexpr Name socket_names[]{"WSAGetOverlappedResult","WSAEnumProtocolsW","WSAEnumProtocolsA",
@@ -246,6 +246,13 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         return apply(static_cast<unsigned>(c.arg(0)),static_cast<unsigned>(c.arg(1)) & allowed);
     }
     if (name == "GetConsoleWindow") return 0; // no host console window is exposed
+    if (name == "HeapSetInformation") {
+        // Compatibility (0), termination on corruption (1) and resource
+        // optimization (3) are advisory for this allocator.
+        const auto kind = static_cast<std::uint32_t>(c.arg(1));
+        if (kind != 0 && kind != 1 && kind != 3) { c.error(87); return 0; }
+        return 1;
+    }
     if (name == "__timezone" || name == "__daylight" || name == "__dstbias" || name == "__tzname")
         return crt_data(name.substr(1));
     if (name == "gethostname" || name == "GetHostNameW") {
@@ -359,6 +366,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     if (name == "putwchar") return stdio("fputwc",{c.arg(0) & 0xffff,stream(1)});
     if (name == "getchar") return stdio("fgetc",{stream(0)});
     if (name == "_lock_file" || name == "_unlock_file") return 0;
+    if (name == "_lock_locales" || name == "_unlock_locales") return 0; // locale state is immutable here
     if (name == "perror" || name == "_wperror") {
         const auto error = memory_.read<unsigned>(stdio("_errno",{}));
         const auto message = stdio("strerror",{error});

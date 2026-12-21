@@ -4060,6 +4060,10 @@ struct Gui::Impl {
         if (name == "EnableWindow") return enable(c, win);
         if (name == "IsWindowEnabled") return enabled(win);
         if (name == "SetForegroundWindow" || name == "BringWindowToTop") return activate(c, win);
+        if (name == "SetActiveWindow") {
+            const auto old = active_window; // the previously active top-level window
+            return activate(c, win) ? old : 0;
+        }
         if (name == "GetWindowPlacement" || name == "SetWindowPlacement")
             return placement(c, win, name == "SetWindowPlacement");
         if (name == "IsIconic") return bool(win->style & minimized);
@@ -4301,7 +4305,7 @@ bool Gui::supports(std::string_view name) {
         "SetTimer", "KillTimer", "CreateCaret", "DestroyCaret", "SetCaretPos", "GetCaretPos",
         "ShowCaret", "HideCaret",
         "GetWindow", "GetAncestor", "GetActiveWindow", "GetForegroundWindow", "GetLastActivePopup",
-        "SetForegroundWindow", "BringWindowToTop", "EnableWindow", "IsWindowEnabled", "SetParent",
+        "SetForegroundWindow", "BringWindowToTop", "SetActiveWindow", "EnableWindow", "IsWindowEnabled", "SetParent",
         "EnumChildWindows", "EnumThreadWindows", "WindowFromPoint", "ChildWindowFromPointEx",
         "IsIconic", "IsZoomed", "GetWindowPlacement", "SetWindowPlacement", "BeginDeferWindowPos",
         "DeferWindowPos", "EndDeferWindowPos", "GetWindowDC", "GetClassNameA", "GetWindowTextA",
