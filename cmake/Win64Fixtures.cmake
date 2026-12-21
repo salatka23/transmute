@@ -871,6 +871,16 @@ add_test(NAME win64_m6_com_shell_item
         "${guest_dir}/com_shell_item.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_shell_item PROPERTIES TIMEOUT 65)
 
+win64_import_library(shell_folder "${com_tests}")
+win64_fixture(com_shell_folder SOURCE "${com_tests}/shell_folder.c"
+    LIBS "${guest_dir}/shell_folder.lib" "${guest_dir}/shell_item.lib" "${guest_dir}/activation.lib"
+        "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/shell_item.h")
+add_test(NAME win64_m6_com_shell_folder
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/shell_folder.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_shell_folder.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_shell_folder PROPERTIES TIMEOUT 65)
+
 win64_fixture(com_shell_dialog SOURCE "${com_tests}/shell_dialog.c"
     LIBS "${guest_dir}/shell_item.lib" "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib"
         "${guest_dir}/malloc.lib"

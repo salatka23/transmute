@@ -4,6 +4,7 @@
 #include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
+#include "win64/runtime/shell/folders.hpp"
 
 #include <pthread.h>
 
@@ -44,6 +45,15 @@ Runtime::Runtime(Launch options)
                                    "Users/Transmute/Documents","Users/Transmute/Desktop","Users/Public",
                                    "ProgramData","Program Files","Temp","Windows/System32"})
             std::filesystem::create_directories(options_.prefix / folder,error);
+        // The shell's legacy CSIDL folders exist in every profile, so
+        // SHGetSpecialFolderPath succeeds without CSIDL_FLAG_CREATE.
+        for (const auto& location : shell_folders::locations) {
+            if (location.csidl>0xff || !location.path) continue;
+            auto path=location.resolve(shell_folders::current_user);
+            if (!path.starts_with(u"C:\\")) continue;
+            std::ranges::replace(path,u'\\',u'/');
+            std::filesystem::create_directories(options_.prefix / utf8(path.substr(3)),error);
+        }
     }
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();

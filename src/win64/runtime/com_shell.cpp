@@ -34,6 +34,7 @@ constexpr std::string_view exports[]{
     "SHGetIDListFromObject","SHParseDisplayName","SHGetNameFromIDList","SHGetPathFromIDListEx",
     "SHGetPathFromIDListW","SHGetPathFromIDListA","ILCreateFromPathW","ILCreateFromPathA",
     "ILGetSize","ILClone","ILFindLastID","ILCombine","ILRemoveLastID","ILIsEqual","ILIsParent","ILFree",
+    "ILCloneFirst","ILGetNext","ILFindChild","ILAppendID","ILCreateFromPath","ILSaveToStream",
     "SHGetDesktopFolder","SHBindToParent",
     "SHChangeNotifyRegister","SHChangeNotifyDeregister"
 };
@@ -100,6 +101,7 @@ constexpr Guid enum_id_list{0xf2,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 struct Folder {
     VirtualMemory& vm;
     String path;
+    bool computer{}; // the Computer namespace folder, whose children are drives
     Va self{};
     Word refs{1};
     Folder(VirtualMemory& vm,String path) : vm(vm),path(std::move(path)) {}
@@ -117,9 +119,11 @@ struct Enumerator {
 };
 
 // Number of items in the encoding of a "C:\..." path.
+// Items in the absolute list of a path: Computer, the drive, then one per
+// component.
 std::size_t depth(View path) {
-    if (path.size()<=3) return 1;
-    return 2+std::count(path.begin()+3,path.end(),u'\\');
+    if (path.size()<=3) return 2;
+    return 3+std::count(path.begin()+3,path.end(),u'\\');
 }
 
 // The list without its first n items.
@@ -262,9 +266,36 @@ struct Com::Shell {
         return 0;
     }
 
-    Word publish_folder(Memory& m,String path,Va out) {
-        return place(m,folders,std::make_shared<Folder>(owner.vm_,std::move(path)),folder_slots,out);
+    Word publish_folder(Memory& m,String path,Va out,bool computer=false) {
+        auto folder=std::make_shared<Folder>(owner.vm_,std::move(path));
+        folder->computer=computer;
+        return place(m,folders,folder,folder_slots,out);
     }
+
+    // File system items answer any request that names one of their
+    // attributes with the requested ones plus the cheap set (copy, link,
+    // storage, property sheet, drop target, storage and file system
+    // ancestry, folder and file system). Move and delete go together.
+    static Word answer(Word actual,Word mask) {
+        constexpr Word cheap=0x7080014du, known=0x00450000u;
+        if (!(mask&(actual|known))) return 0;
+        Word result=(cheap|mask)&actual;
+        if (mask&0x22) result|=actual&0x22;
+        return result;
+    }
+
+    static bool computer_item(const shell_pidl::List& list) {
+        return list.count==1 && list.bytes.size()==sizeof(shell_pidl::computer)+2 &&
+            std::equal(std::begin(shell_pidl::computer),std::end(shell_pidl::computer),list.bytes.begin());
+    }
+
+    static String computer_name(Word flags) {
+        // SHGDN_FORPARSING names a namespace folder by its CLSID.
+        return (flags&0x8000) ? String(u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") : String(u"This PC");
+    }
+    // Rename, delete, property sheet, drop target, file system ancestor, folder
+    // and subfolders.
+    static constexpr Word computer_attributes=0xb0000170u;
 
     // The path a child ID names inside a folder.
     std::optional<String> child(const Folder& folder,const shell_pidl::List& list) {
@@ -275,7 +306,7 @@ struct Com::Shell {
             shell_pidl::Header item;
             if (end-offset<sizeof(item)) return {};
             std::memcpy(&item,list.bytes.data()+offset,sizeof(item));
-            if (item.size<=sizeof(item) || item.size>end-offset || item.tag!=0x5354 || item.version!=2 ||
+            if (item.size<=sizeof(item) || item.size>end-offset || !shell_pidl::ours(item.tag) || item.version!=2 ||
                 item.kind!=2 || item.size%2) return {};
             String name((item.size-sizeof(item))/2,u'\0');
             std::memcpy(name.data(),list.bytes.data()+offset+sizeof(item),item.size-sizeof(item));
@@ -290,6 +321,7 @@ struct Com::Shell {
     // The ID of a path relative to a folder.
     Bytes relative(const Folder& folder,View path) {
         const auto bytes=shell_pidl::encode(path);
+        if (folder.computer) return drop_items(bytes,1);
         return folder.path.empty() ? bytes : drop_items(bytes,depth(folder.path));
     }
 
@@ -328,17 +360,41 @@ struct Com::Shell {
             m.write<Va>(c.arg(5),0);
             if (!c.arg(3)) return invalid;
             const auto text=input(c,c.arg(3));
-            if (text.empty()) return invalid;
+            if (text.empty()) {
+                // An empty display name is the folder itself.
+                if (!folder->path.empty()) return invalid;
+                if (c.arg(4)) m.write<Word>(c.arg(4),0);
+                return output(m,Bytes(2),c.arg(5));
+            }
             const bool rooted=text.size()>1 && text[1]==u':';
-            if (folder->path.empty() && !rooted) return invalid;
-            String full=rooted ? text : folder->path+(folder->path.ends_with(u'\\') ? u"" : u"\\")+text;
-            full=existing(files.absolute(full));
+            if (folder->path.empty() && !folder->computer && text.starts_with(u"::")) {
+                // The desktop parses "::{CLSID}" for its namespace children.
+                if (fold_case(text)!=u"::{20d04fe0-3aea-1069-a2d8-08002b30309d}") return 0x80070002u;
+                Bytes computer(std::begin(shell_pidl::computer),std::end(shell_pidl::computer));
+                computer.resize(computer.size()+2);
+                if (c.arg(4)) m.write<Word>(c.arg(4),Word(text.size()));
+                if (c.arg(6)) m.write<Word>(c.arg(6),m.read<Word>(c.arg(6)) ? computer_attributes|4 : 0);
+                return output(m,computer,c.arg(5));
+            }
+            // A drive name needs its root separator: "C:name" and "C:/" are
+            // not desktop display names. Other names are relative to the
+            // desktop directory.
+            if (rooted && (text.size()<3 || text[2]!=u'\\')) return invalid;
+            if (folder->computer && !rooted) return invalid;
+            const auto base_path=folder->path.empty() ? shell_folders::legacy(0) : folder->path;
+            String full=rooted ? text : base_path+(base_path.ends_with(u'\\') ? u"" : u"\\")+text;
+            try { full=existing(files.absolute(full)); }
+            catch (const FileError& e) {
+                if (e.code==3) throw FileError(2,"shell name not found");
+                throw;
+            }
             if (!folder->path.empty()) {
                 const auto base=fold_case(folder->path.ends_with(u'\\') ? folder->path : folder->path+u"\\");
                 if (!fold_case(full).starts_with(base)) return invalid;
             }
             if (c.arg(4)) m.write<Word>(c.arg(4),Word(text.size()));
-            if (c.arg(6)) m.write<Word>(c.arg(6),attributes(full)&m.read<Word>(c.arg(6)));
+            if (c.arg(6)) m.write<Word>(c.arg(6),full.size()<=3 ? attributes(full)&m.read<Word>(c.arg(6)) :
+                answer(attributes(full),m.read<Word>(c.arg(6))));
             return output(m,relative(*folder,full),c.arg(5));
         }
         case 4: { // EnumObjects(hwnd, flags, enumerator*)
@@ -346,8 +402,14 @@ struct Com::Shell {
             m.write<Va>(c.arg(3),0);
             const auto flags=Word(c.arg(2));
             auto list_of=std::make_shared<Enumerator>(owner.vm_);
-            if (folder->path.empty()) {
-                if (flags&0x20) list_of->children.push_back(shell_pidl::encode(u"C:\\"));
+            if (folder->computer) {
+                if (flags&0x20) list_of->children.push_back(relative(*folder,u"C:\\"));
+            } else if (folder->path.empty()) {
+                if (flags&0x20) {
+                    Bytes computer(std::begin(shell_pidl::computer),std::end(shell_pidl::computer));
+                    computer.resize(computer.size()+2);
+                    list_of->children.push_back(std::move(computer));
+                }
             } else {
                 const auto base=folder->path.ends_with(u'\\') ? folder->path : folder->path+u"\\";
                 for (const auto& entry : files.find(base+u"*")) {
@@ -366,23 +428,57 @@ struct Com::Shell {
             if (!c.arg(4)) return invalid;
             m.write<Va>(c.arg(4),0);
             const auto iid=m.read<Guid>(c.arg(3));
-            const auto path=child(*folder,list(c.arg(1)));
-            if (!path || path->empty()) return invalid;
+            const auto ids=list(c.arg(1));
+            if (!ids.count) return invalid;
             if (iid!=unknown && iid!=shell_folder && iid!=shell_folder2) return no_interface;
+            if (folder->path.empty() && !folder->computer && computer_item(ids))
+                return publish_folder(m,String(),c.arg(4),true);
+            const auto path=child(*folder,ids);
+            if (!path || path->empty()) return invalid;
             const auto full=existing(*path);
-            if (!(files.info(full).attributes&16)) return invalid;
+            // Only folders bind as shell folders; a file is not found.
+            if (!(files.info(full).attributes&16)) return 0x80070002u;
             return publish_folder(m,full,c.arg(4));
         }
-        case 6: case 10: case 12: { // BindToStorage, GetUIObjectOf, SetNameOf
-            const auto out=c.arg(slot==6 ? 4 : slot==10 ? 6 : 5);
+        case 12: { // SetNameOf(hwnd, id, name, flags, new id*)
+            if (c.arg(5)) m.write<Va>(c.arg(5),0);
+            if (!c.arg(3)) return invalid;
+            const auto ids=list(c.arg(2));
+            if (ids.count!=1 && !folder->path.empty()) return invalid;
+            const auto path=child(*folder,ids);
+            if (!path || path->size()<=3) return invalid;
+            const auto text=input(c,c.arg(3));
+            // A name with a path in it is refused as a cancelled operation.
+            if (text.find_first_of(u"\\/:")!=text.npos) return 0x800704c7u;
+            if (text.empty() || text.find_first_of(u"*?\"<>|")!=text.npos) return invalid;
+            const auto parent=path->substr(0,path->find_last_of(u'\\'));
+            const auto target=(parent.size()==2 ? parent+u"\\" : parent+u"\\")+text;
+            files.move(existing(*path),target);
+            if (c.arg(5)) return output(m,relative(*folder,existing(target)),c.arg(5));
+            return 0;
+        }
+        case 6: case 10: { // BindToStorage, GetUIObjectOf
+            const auto out=c.arg(slot==6 ? 4 : 6);
             if (out) m.write<Va>(out,0);
             return not_implemented;
         }
         case 7: { // CompareIDs(column, id, id)
-            const auto a=child(*folder,list(c.arg(2))),b=child(*folder,list(c.arg(3)));
+            auto resolve=[&](Va id) -> std::optional<String> {
+                const auto ids=list(id);
+                // Computer sorts ahead of every path on the desktop.
+                if (folder->path.empty() && !folder->computer && computer_item(ids)) return String();
+                return child(*folder,ids);
+            };
+            const auto a=resolve(c.arg(2)),b=resolve(c.arg(3));
             if (!a || !b) return invalid;
+            // Folders sort before files, then by name.
+            auto folder_of=[&](const String& path) {
+                if (path.empty()) return true;
+                try { return (files.info(path).attributes&16)!=0; } catch (const FileError&) { return false; }
+            };
+            const bool fa=folder_of(*a),fb=folder_of(*b);
             const auto left=fold_case(*a),right=fold_case(*b);
-            const int order=(left>right)-(left<right);
+            const int order=fa!=fb ? (fa ? -1 : 1) : (left>right)-(left<right);
             return Word(std::uint16_t(order));
         }
         case 8: // CreateViewObject(hwnd, iid, object*)
@@ -391,20 +487,52 @@ struct Com::Shell {
         case 9: { // GetAttributesOf(count, ids, in/out*)
             if (!c.arg(3)) return invalid;
             const auto mask=m.read<Word>(c.arg(3));
-            Word combined=~0u;
             const auto count=Word(c.arg(1));
-            if (!count) combined=attributes(folder->path.empty() ? String(u"C:\\") : folder->path);
+            const bool desktop=folder->path.empty() && !folder->computer;
+            // The desktop answers for itself with no IDs or one empty ID, and
+            // reports only the requested attributes. SFGAO_FILESYSTEM,
+            // STORAGE, STORAGEANCESTOR, FILESYSANCESTOR, FOLDER, HASSUBFOLDER
+            // and HASPROPSHEET.
+            if (desktop && (!count || (count==1 && !list(m.read<Va>(c.arg(2))).count))) {
+                m.write<Word>(c.arg(3),mask&0xf0800048u);
+                return 0;
+            }
+            if (folder->computer && !count) {
+                m.write<Word>(c.arg(3),mask&computer_attributes);
+                return 0;
+            }
+            Word combined=~0u;
+            bool drive=false; // drives report only the requested attributes
+            if (!count) combined=attributes(folder->path);
             for (Word i=0;i<count;++i) {
-                const auto path=child(*folder,list(m.read<Va>(c.arg(2)+8*i)));
+                const auto ids=list(m.read<Va>(c.arg(2)+8*i));
+                if (!ids.count) return invalid;
+                if (desktop && computer_item(ids)) {
+                    combined&=computer_attributes|4; // and SFGAO_CANLINK
+                    continue;
+                }
+                const auto path=child(*folder,ids);
                 if (!path) return invalid;
+                drive=drive || path->size()<=3;
                 combined&=attributes(*path);
             }
-            m.write<Word>(c.arg(3),mask&combined);
+            if (drive) {
+                m.write<Word>(c.arg(3),mask&combined);
+                return 0;
+            }
+            // Several items share only copy, link, property sheet, drop
+            // target and file system, plus move, rename and delete together.
+            if (count>1) combined&=0x40000145u|((mask&0x32) ? 0x32u : 0u);
+            m.write<Word>(c.arg(3),count>1 ? combined : answer(combined,mask));
             return 0;
         }
         case 11: { // GetDisplayNameOf(id, flags, STRRET*)
             if (!c.arg(3)) return invalid;
             const auto ids=list(c.arg(1));
+            if ((!ids.count && folder->computer) || (folder->path.empty() && !folder->computer && computer_item(ids))) {
+                m.write<Word>(c.arg(3),0); // STRRET_WSTR
+                return Word(owner.task_string(m,c.arg(3)+8,computer_name(Word(c.arg(2)))));
+            }
             const auto path=ids.count ? child(*folder,ids) : std::optional<String>(folder->path);
             if (!path) return invalid;
             m.write<Word>(c.arg(3),0); // STRRET_WSTR
@@ -445,7 +573,9 @@ struct Com::Shell {
                 ++fetched;
             }
             if (c.arg(3)) m.write<Word>(c.arg(3),fetched);
-            return fetched==wanted ? 0u : 1u;
+            // File system enumerators report S_OK for a partial batch and
+            // S_FALSE only once nothing is left.
+            return fetched ? 0u : 1u;
         }
         case 4: { // Skip(count)
             const auto skip=std::min<std::size_t>(Word(c.arg(1)),list_of->children.size()-list_of->next);
@@ -468,7 +598,35 @@ struct Com::Shell {
         auto& m=c.memory;
         const auto address=c.arg(0);
         if (api=="ILFree") return owner.allocator("CoTaskMemFree",c);
-        if (api=="ILCreateFromPathW" || api=="ILCreateFromPathA") {
+        if (api=="ILGetNext") {
+            // The item after the first, or null at the end of the list.
+            if (!address) return 0;
+            const auto size=m.read<std::uint16_t>(address);
+            if (!size) return 0;
+            return m.read<std::uint16_t>(address+size) ? address+size : 0;
+        }
+        if (api=="ILAppendID") {
+            // https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-ilappendid
+            // Returns a new list and frees the original one.
+            const auto item=c.arg(1);
+            if (!item) return 0;
+            const auto size=m.read<std::uint16_t>(item);
+            if (size<2) return 0;
+            std::vector<std::uint8_t> id(size);
+            m.read(item,id.data(),size);
+            std::vector<std::uint8_t> bytes{0,0};
+            if (address) bytes=shell_pidl::read(m,address).bytes;
+            if (c.arg(2)) bytes.insert(bytes.end()-2,id.begin(),id.end());
+            else bytes.insert(bytes.begin(),id.begin(),id.end());
+            const auto result=output(m,bytes);
+            if (result && address) {
+                const std::array<Va,1> args{address};
+                Call nested(m,args);
+                owner.allocator("CoTaskMemFree",nested);
+            }
+            return result;
+        }
+        if (api=="ILCreateFromPathW" || api=="ILCreateFromPathA" || api=="ILCreateFromPath") {
             if (!address) return 0;
             const auto path=existing(input(c,address,api.back()=='A'));
             return output(m,shell_pidl::encode(path));
@@ -480,6 +638,27 @@ struct Com::Shell {
         if (!address) return 0;
         auto left=shell_pidl::read(m,address);
         if (api=="ILClone") return output(m,left.bytes);
+        if (api=="ILCloneFirst") {
+            const auto size=m.read<std::uint16_t>(address);
+            std::vector<std::uint8_t> first(std::size_t(size)+2);
+            if (size) m.read(address,first.data(),size);
+            return output(m,first);
+        }
+        if (api=="ILSaveToStream") {
+            // A 16-bit byte count, then the list with its terminator.
+            const auto stream=address;
+            const auto list=shell_pidl::read(m,c.arg(1));
+            const auto table=m.read<Va>(stream);
+            const auto write=m.read<Va>(table+4*8);
+            const auto buffer=owner.vm_.allocate(list.bytes.size()+2);
+            if (!buffer) return no_memory;
+            m.write<std::uint16_t>(buffer,std::uint16_t(list.bytes.size()));
+            m.write(buffer+2,list.bytes.data(),list.bytes.size());
+            const std::array<Va,4> args{stream,buffer,list.bytes.size()+2,0};
+            const auto hr=c.callback(write,args);
+            owner.vm_.release(buffer);
+            return hr;
+        }
         if (api=="ILGetSize") return left.bytes.size();
         if (api=="ILFindLastID") return address+left.last;
         if (api=="ILRemoveLastID") {
@@ -499,6 +678,11 @@ struct Com::Shell {
             if (left.bytes==right.bytes) return 1;
             const auto a=shell_pidl::path(left),b=shell_pidl::path(right);
             return a && b && fold_case(*a)==fold_case(*b);
+        }
+        if (api=="ILFindChild") {
+            if (!left.count) return c.arg(1);
+            if (left.count>=right.count || !std::equal(left.bytes.begin(),left.bytes.end()-2,right.bytes.begin())) return 0;
+            return c.arg(1)+left.bytes.size()-2;
         }
         if (api=="ILIsParent") {
             if (left.count>=right.count || (Word(c.arg(2)) && right.count!=left.count+1)) return 0;
@@ -613,13 +797,15 @@ struct Com::Shell {
             if (iid!=unknown && iid!=shell_folder && iid!=shell_folder2) return no_interface;
             const auto ids=shell_pidl::read(m,c.arg(0));
             String parent;
+            bool computer=false; // the parent of a drive
             if (ids.count>1) {
                 const auto path=shell_pidl::path(ids);
                 if (!path) return invalid;
                 const auto end=path->find_last_of(u'\\');
-                parent=end<=2 ? path->substr(0,3) : path->substr(0,end);
+                computer=path->size()<=3;
+                if (!computer) parent=end<=2 ? path->substr(0,3) : path->substr(0,end);
             }
-            if (const auto status=publish_folder(m,std::move(parent),c.arg(2))) return status;
+            if (const auto status=publish_folder(m,std::move(parent),c.arg(2),computer)) return status;
             if (c.arg(3)) m.write<Va>(c.arg(3),c.arg(0)+ids.last);
             return 0;
         }
@@ -666,7 +852,18 @@ struct Com::Shell {
         if (api=="SHParseDisplayName") {
             if (!c.arg(2)) return bad_pointer;
             m.write<Va>(c.arg(2),0);
-            if (c.arg(1)) return not_implemented;
+            // The bind context only carries parsing hints.
+            const auto text=input(c,c.arg(0));
+            if (text.empty()) {
+                if (c.arg(4)) m.write<Word>(c.arg(4),0);
+                return output(m,Bytes(2),c.arg(2));
+            }
+            if (fold_case(text)==u"::{20d04fe0-3aea-1069-a2d8-08002b30309d}") {
+                Bytes computer(std::begin(shell_pidl::computer),std::end(shell_pidl::computer));
+                computer.resize(computer.size()+2);
+                if (c.arg(4)) m.write<Word>(c.arg(4),computer_attributes&Word(c.arg(3)));
+                return output(m,computer,c.arg(2));
+            }
             const auto path=existing(input(c,c.arg(0)));
             if (c.arg(4)) m.write(c.arg(4),attributes(path)&Word(c.arg(3)));
             return output(m,shell_pidl::encode(path),c.arg(2));

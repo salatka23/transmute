@@ -33,6 +33,6 @@ for mode in ("interp", "jit"):
                 assert stats["interpreted"] and not stats["jit_instructions"], stats
             # A new prefix receives the standard Windows folders. Registry
             # storage itself must stay inside the private state directory.
-            layout = {"Users", "ProgramData", "Program Files", "Temp", "Windows"}
+            layout = {"Users", "ProgramData", "Program Files", "Program Files (x86)", "Temp", "Windows"}
             assert {p.name for p in target.iterdir()} - layout == {".transmute"}
             print(f"{mode} {target.name} phase={phase} wall_ms={1000 * elapsed:.2f}", run.stdout.decode().strip())

@@ -47,19 +47,54 @@ unsigned to_rgb(Hls c) {
 
 // The application owns this opaque ITEMIDLIST. Serialize a single typed
 // item followed by a zero-length terminator, with no host pointers.
+bool virtual_folder(unsigned id) {
+    // Internet, Control Panel, Printers, Recycle Bin, Computer and Network
+    return id==0x01 || id==0x03 || id==0x04 || id==0x0a || id==0x11 || id==0x12;
+}
+
 struct FolderId {
-    std::uint16_t size{8}, tag{0x5354}, version{1}, id{}, terminator{};
+    std::uint16_t size{8}, tag{shell_pidl::tag(shell_pidl::folder_type)}, version{1}, id{}, terminator{};
 };
 static_assert(sizeof(FolderId)==10);
 
-bool virtual_folder(unsigned id) {
-    return id==0x11 || id==0x12; // Computer or Network
+// Namespace folders are a 20-byte GUID item: cb, a class byte, a sort byte
+// and the folder's public CLSID (Microsoft Learn, "Shell namespace CLSIDs").
+#pragma pack(push,1)
+struct GuidItem {
+    std::uint16_t size{20};
+    std::uint8_t type{shell_pidl::guid_type}, order{0x50};
+    shell_folders::Guid clsid{};
+    std::uint16_t terminator{};
+};
+#pragma pack(pop)
+static_assert(sizeof(GuidItem)==22);
+
+struct NamespaceFolder { unsigned csidl; std::uint8_t type; shell_folders::Location id; };
+constexpr NamespaceFolder namespace_folders[]{
+    {0x01,shell_pidl::guid_type,{"871C5380-42A0-1069-A2EA-08002B30309D",0x01,nullptr}}, // Internet
+    {0x03,0x2e,{"21EC2020-3AEA-1069-A2DD-08002B30309D",0x03,nullptr}}, // Control Panel
+    {0x04,0x2e,{"2227A280-3AEA-1069-A2DE-08002B30309D",0x04,nullptr}}, // Printers
+    {0x0a,shell_pidl::guid_type,{"645FF040-5081-101B-9F08-00AA002F954E",0x0a,nullptr}}, // Recycle Bin
+    {0x11,shell_pidl::guid_type,{"20D04FE0-3AEA-1069-A2D8-08002B30309D",0x11,nullptr}}, // Computer
+    {0x12,shell_pidl::guid_type,{"F02C1A0D-BE21-4350-88B0-7367FC96EF3C",0x12,nullptr}}, // Network
+};
+
+const NamespaceFolder* namespace_folder(unsigned csidl) {
+    for (const auto& entry : namespace_folders) if (entry.csidl==csidl) return &entry;
+    return nullptr;
 }
 
 std::optional<unsigned> folder_id(Memory& memory, Va list) {
+    if (list && memory.read<std::uint16_t>(list)==20) {
+        const auto item=memory.read<GuidItem>(list);
+        if (item.terminator) return std::nullopt;
+        for (const auto& entry : namespace_folders)
+            if (entry.type==item.type && entry.id.key==item.clsid) return entry.csidl;
+        return std::nullopt;
+    }
     if (!list || memory.read<std::uint16_t>(list)!=8) return std::nullopt;
     auto item=memory.read<FolderId>(list);
-    if (item.size!=8 || item.tag!=0x5354 || item.version!=1 || item.terminator ||
+    if (item.size!=8 || !shell_pidl::ours(item.tag) || item.version!=1 || item.terminator ||
         item.id>255 || (!virtual_folder(item.id) && shell_folders::legacy(item.id).empty())) return std::nullopt;
     return item.id;
 }
@@ -126,6 +161,18 @@ unsigned publish_item(Memory& memory,Com& com,Va output,const void* bytes,Va siz
         com.dispatch("CoTaskMemFree",release,0);
         throw;
     }
+}
+
+unsigned publish_folder(Memory& memory,Com& com,Va output,unsigned csidl) {
+    if (const auto* entry=namespace_folder(csidl)) {
+        GuidItem item;
+        item.type=entry->type;
+        item.clsid=entry->id.key;
+        return publish_item(memory,com,output,&item,sizeof(item));
+    }
+    FolderId item;
+    item.id=static_cast<std::uint16_t>(csidl);
+    return publish_item(memory,com,output,&item,sizeof(item));
 }
 
 unsigned known_folder_path(Call& c,Files& files,Platform& platform,VirtualMemory& vm,Com& com) {
@@ -335,7 +382,8 @@ bool Runtime::shell_supports(std::string_view name) {
         "SHGetSpecialFolderLocation","SHGetFolderLocation","SHGetKnownFolderIDList","SHGetSpecialFolderPathW","SHGetSpecialFolderPathA",
         "SHGetFolderPathW","SHGetFolderPathA","SHGetKnownFolderPath","CommandLineToArgvW","GetWindowsDirectoryW",
         "GetSystemWindowsDirectoryW","GetSystemDirectoryW","GetLongPathNameW","GetShortPathNameW",
-        "GetWindowsDirectoryA","GetSystemWindowsDirectoryA","GetSystemDirectoryA","GetLongPathNameA","GetShortPathNameA"
+        "GetWindowsDirectoryA","GetSystemWindowsDirectoryA","GetSystemDirectoryA","GetLongPathNameA","GetShortPathNameA",
+        "DoEnvironmentSubstW","DoEnvironmentSubstA","DllGetVersion"
     };
     return std::ranges::find(api,name)!=std::end(api) || Com::shell_supports(name) || shell_strings::supports(name);
 }
@@ -353,6 +401,34 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         memory_.write(dst,text.c_str(),2*(text.size()+1));
     };
     const auto p=c.arg(0);
+    // https://learn.microsoft.com/windows/win32/api/shlwapi/nc-shlwapi-dllgetversionproc
+    if (name=="DllGetVersion") {
+        if (!p) return 0x80004003u;
+        const auto size=memory_.read<unsigned>(p);
+        if (size!=20 && size!=32) return 0x80070057u;
+        const std::array<unsigned,4> version{6,0,19041,2}; // major, minor, build, DLLVER_PLATFORM_NT
+        memory_.write(p+4,version);
+        if (size==32) {
+            memory_.write<unsigned>(p+20,0);
+            memory_.write<std::uint64_t>(p+24,(6ull<<48)|(19041ull<<16));
+        }
+        return 0;
+    }
+    // https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-doenvironmentsubstw
+    // The buffer is expanded in place only when the result fits.
+    if (name=="DoEnvironmentSubstW" || name=="DoEnvironmentSubstA") {
+        const bool narrow=name.back()=='A';
+        const auto capacity=unsigned(c.arg(1));
+        if (!p) return 0;
+        const auto source=narrow ? utf16(c.narrow(p,capacity ? capacity : 1)) : c.wide(p,capacity ? capacity : 1);
+        const auto expanded=env_.expand_strings(source);
+        if (expanded.size()+(narrow ? 2 : 1)>capacity) return capacity;
+        if (narrow) {
+            const auto bytes=utf8(expanded);
+            memory_.write(p,bytes.c_str(),bytes.size()+1);
+        } else write(p,expanded);
+        return (std::uint64_t(1)<<16)|std::uint64_t(expanded.size()+1);
+    }
     if (name=="SHGetFileInfoW" || name=="SHGetFileInfoA" || name=="SHGetStockIconInfo") {
         const bool stock=name=="SHGetStockIconInfo";
         try {
@@ -473,11 +549,13 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         if (!output || !c.arg(0)) return invalid_arg;
         memory_.write<Va>(output,0);
         const auto folder=shell_folders::lookup(memory_.read<shell_folders::Guid>(c.arg(0)));
-        if (!folder) return invalid_arg;
-        if (folder->csidl<=0xff && (virtual_folder(folder->csidl) || !folder->path)) {
-            const FolderId item{.id=static_cast<std::uint16_t>(folder->csidl)};
-            return publish_item(memory_,com_,output,&item,sizeof(item));
+        if (!folder) return 0x80070002u;
+        if (folder->csidl==0 && !(static_cast<unsigned>(c.arg(1))&0x1000)) { // without KF_FLAG_NO_ALIAS
+            const std::uint16_t root{};
+            return publish_item(memory_,com_,output,&root,sizeof(root));
         }
+        if (folder->csidl<=0xff && (virtual_folder(folder->csidl) || !folder->path))
+            return publish_folder(memory_,com_,output,folder->csidl);
         if (!folder->path) return 0x80004005u;
         String profile;
         if (auto result=user_profile(c,platform_,vm_,c.arg(2),profile)) return result;
@@ -496,15 +574,22 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         if (!output) return invalid_arg;
         memory_.write<Va>(output,0);
         if (location && c.arg(3)) return invalid_arg;
+        if (location && c.arg(2)) {
+            String profile;
+            if (auto result=user_profile(c,platform_,vm_,c.arg(2),profile)) return result;
+        }
         const auto flags=static_cast<unsigned>(c.arg(1));
         if (location && !virtual_folder(flags&0xff) && shell_folders::legacy(flags&0xff).empty())
             return invalid_arg;
         const auto id=static_cast<std::uint16_t>(flags&0xff);
+        if (id==0) {
+            const std::uint16_t root{};
+            return publish_item(memory_,com_,output,&root,sizeof(root));
+        }
         if (!virtual_folder(id)) {
             if (auto result=ensure_folder(files_,shell_folders::legacy(id),flags)) return result;
         }
-        const FolderId item{.id=id};
-        return publish_item(memory_,com_,output,&item,sizeof(item));
+        return publish_folder(memory_,com_,output,id);
     }
     if (name.starts_with("SHGetSpecialFolderPath") || name.starts_with("SHGetFolderPath")) {
         const bool hresult=name.starts_with("SHGetFolderPath");
