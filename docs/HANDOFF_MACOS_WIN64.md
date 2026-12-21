@@ -266,6 +266,8 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `b6b71903`, `bb7fa5d3`, `35e75f5f`, `3fd7ddaa`, `5bdcd7f2` | Reentrant OLE drop targets, thread-local error objects, shell streams, WIC filename I/O and cancellable multi-item shell operations. 89 guest callbacks in the file-operation case |
 | `7edf9b72`, `edd6742c`, `f781a369`, `6538746d`, `ad8b82e3` | CIL reflection, task continuation, checked arithmetic, file streams, enums, ArrayList and the original LZMA CLI. 50 checks passed at the last checkpoint |
 | `4c2aa0bd`, `e0d60bd` | ARM64 linked dispatch, register caching and deferred flags. 65,536 condition and fault cases, 2,048 generated programs and a full 376-test clean build. The follow-up passed 18 checks, including failed CMPXCHG8B and CMPXCHG16B operations with RAX or RDX as the address base |
+| `d4bd8f9a` | `SuspendThread`, `GetThreadContext` and `SetThreadContext` for guest threads. Nested counts up to 127, rendezvous at instruction boundaries or thread-API waits, editable `CREATE_SUSPENDED` entry contexts. 388 of 389 tests passed, 1 optional case skipped |
+| `27bf81a1`, `417bba68` | Flat guest memory with inline JIT accesses, automatic TSO order for multi-threaded guests and longer lock-free chains. 393 tests ran, 392 passed and 1 optional case skipped |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. `class=SysListView32 expect-row 0 Ω.txt` checks guest row zero. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
@@ -409,11 +411,43 @@ Every launch includes startup and teardown. Windows and Darwin use the correspon
 
 On a larger 16,515,072-byte warm search with 7,543 matches, bounded blocks and the memory lock change reduced the median from 826.94 ms to 564.70 ms in 17 comparisons. Chaining alone produced a noisy 1.036× paired median. Lock-related frames fell from 424 of 1,331 samples to 26 of 1,587 on the 90,832,896-byte search. An experimental last-page inline load passed the checked-memory cases but increased generated code and did not give a reliable gain across all three applications. On the Node workload the median emitted bytes rose from 44.94 MB to 70.87 MB. It remains out of production.
 
+### Flat guest memory at `27bf81a1` and `417bba68`
+
+Guest VA [0, 2^46) is backed at a constant host offset. The space is claimed in 64 GiB chunks only where the guest maps memory. A table holds one byte per 4 KiB guest page with read, write and execute bits.
+- **JIT access path:** the JIT emits about 11 inline instructions for a scalar access: a table check, a page-cross check and a register-offset `ldr`/`str`. A miss calls shared trampolines that preserve x1–x15 and NZCV, so cached guest registers stay live across memory operations.
+- **C++ fast paths:** C++ reads, writes, fetches, batches, LOCK updates and pair compare-exchange skip the VM lock on direct pages.
+- **Checked path:** a clear table byte selects the exact checked path. That path keeps every right, guard, fault, shared view and copy-on-write page.
+- **Reservation cost:** Darwin charges a 2^46 reservation linearly, about 60 ms to map and 90 ms to unmap on this M1. An earlier variant spent 0.15 s of system time per process for that reason.
+- **Chain limits:** with flat memory a dispatch now runs up to 16,384 instructions or 1,024 hops, up from 256 and 32. Any VM lock taken by a checked access is released between hops.
+
+Inline accesses are plain loads and stores. Those are correct for one guest thread but not under x86 TSO.
+- **When ordered mode starts:** `CreateThread`, `_beginthreadex`, thread-pool services and worker start call `Memory::order_accesses()` before a second guest thread can run. The switch is permanent and bumps the code revision.
+- **What changes:** translations from then on use LDAPR/STLR, and misaligned operands go to the checked path. Direct C++ copies keep single-copy atomicity for aligned 1, 2, 4 and 8-byte operands and add acquire/release order.
+- **What is bypassed:** loop fast paths and persistent words embed plain loads, so ordered mode skips them. Node therefore restores about 12.8k blocks from disk instead of 67k.
+- **Regression test:** `win64_m2_tso_order` passes messages with plain stores. With ordering forced off by the measurement-only `TRANSMUTE_TSO=0`, 5 of 5 JIT runs observed stale data. The automatic mode failed 0 of 5.
+- **Other switches:** `TRANSMUTE_TSO=1` starts in ordered mode, and `TRANSMUTE_FLAT_MEMORY=0` disables the flat space.
+- **Test results:** the full suite passes in default, flat-disabled and merged builds. In forced-TSO mode, only tests that assert loop, call-region and persistent-cache fast paths fail, and every program output still matches.
+
+The baseline is the staged release build of `799dcf04`, which has the same runtime as `d4bd8f9a` apart from thread control. Runs alternated baseline and candidate. Each sample is a complete process launch on a warm prefix and a warm translation cache. The values are medians.
+
+| Workload | Pairs | Baseline ms | Flat ms | Speedup | Fallback |
+|---|---:|---:|---:|---:|---:|
+| ripgrep 16,515,072 B, 7,543 matches | 7 | 301.6 | 163.2 | 1.85× | 0 |
+| ripgrep 99,090,432 B, 45,258 matches | 7 | 1587.3 | 685.4 | 2.32× | 0 |
+| ripgrep launch benchmark, 65,536 lines (before longer chains) | 9 | 119.0 | 93.6 | 1.27× | 0 |
+| SQLite warm (single-threaded, plain mode) | 7 | 88.5 | 62.7 | 1.41× | 0 |
+| SQLite cold | 7 | 110.0 | 83.5 | 1.32× | 0 |
+| Node warm (worker threads, ordered mode) | 7 | 1061.8 | 672.5 | 1.58× | 0 |
+| Node cold | 7 | 1150.7 | 719.5 | 1.60× | 0 |
+| Node interpreter | 7 | 18182.7 | 4119.9 | 4.41× | 0 |
+
+On the 16.5 MB search, native ARM64 ripgrep takes 18.3 ms, so translated ripgrep now runs at about 11% of native speed. The previous figure was about 6%. Before the flat change, a profile put about half of the samples in the C++ memory path. Lowering vector memory operands inline is the next obvious step, because they still go through `vector_io`. Another option is to persist ordered translations under their own key.
+
 ## Current blockers and next steps
 
 1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.
 2. Broaden graphics, COM and managed library support. Current CLI support is a subset of IL and BCL with unsigned sibling assemblies. The runtime has no managed finalization or resurrection. The C# collector tests are separate from native x64 JIT tests. File dialogs remain scripted without hooks or custom templates.
-3. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
+3. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
 
