@@ -492,7 +492,7 @@ void PeReader::exceptions() {
         return;
     }
     const auto table = bytes(dir.rva, dir.size, "exception directory");
-    Rva prior_end = 0;
+    Rva prior_start = 0, prior_end = 0;
     for (std::size_t i = 0; i < table.size(); i += 12) {
         const auto start = number<Rva>(table, i);
         const auto end = number<Rva>(table, i + 4);
@@ -506,6 +506,9 @@ void PeReader::exceptions() {
         // further on (VLC's libvlccore.dll). They never match a PC, so the
         // lookup's binary search passes over them wherever they sit.
         if (start == end && start >= prior_end) continue;
+        // lld lists a function again when identical functions were folded
+        // (blender.exe). Either entry describes the same code.
+        if (i && start == prior_start && end == prior_end) continue;
         if (start >= end || start < prior_end ||
             !(section_rights(section(start, end - start, "exception function")) & Execute))
             fail("invalid exception function range");
@@ -513,6 +516,7 @@ void PeReader::exceptions() {
         // Windows does not validate unwind data at load time. A few linker
         // outputs contain unaligned entries; they only matter if unwound.
         bytes(unwind & ~1u, unwind & 1 ? 12 : 4, "unwind info");
+        prior_start = start;
         prior_end = end;
     }
     image_.exception_directory_ = {dir.rva, dir.size};
