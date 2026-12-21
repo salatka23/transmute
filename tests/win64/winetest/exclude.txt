@@ -1,0 +1,6 @@
+# Wine test units that scripts/win64/winetest.py never runs, one `program:unit`
+# per line (for example `kernel32_test:debugger`), each with the reason.
+#
+# No unit needs excluding to keep windows off the desktop: transmute-win64
+# creates guest windows offscreen unless --show-window is given, WinMM output
+# is offline, and the default private network never leaves the process.
