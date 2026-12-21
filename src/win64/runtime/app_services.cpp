@@ -11,8 +11,6 @@
 //    and GHC programs probe pipe names to detect MSYS terminals.
 //  - netapi32: a standalone workstation in WORKGROUP without local
 //    account details (Go's os/user falls back to the account name).
-//  - crypt32: CryptQueryObject finds no signed content (Notepad++'s
-//    plugin signature check), since no Authenticode store is modelled.
 //  - advapi32: IsTextUnicode's statistical tests over a byte buffer.
 //  - shell32: SHAppBarMessage reports no taskbar or app bars.
 //  - kernel32: CancelSynchronousIo finds nothing to cancel; host file and
@@ -55,7 +53,6 @@ constexpr Entry app_entries[]{
     {"ntdll.dll","NtQueryObject"},
     {"netapi32.dll","NetGetJoinInformation"},{"netapi32.dll","NetUserGetInfo"},
     {"netapi32.dll","NetApiBufferAllocate"},{"netapi32.dll","NetApiBufferFree"},
-    {"crypt32.dll","CryptQueryObject"},
     {"advapi32.dll","IsTextUnicode"},
     {"shell32.dll","SHAppBarMessage"},
     {"kernel32.dll","CancelSynchronousIo"},{"kernelbase.dll","CancelSynchronousIo"},
@@ -288,10 +285,6 @@ std::optional<Va> Runtime::app_api(std::string_view library, std::string_view na
             Call proxy(memory_,args);
             vm_.dispatch("LocalFree",proxy);
         }
-        return 0;
-    }
-    if (name == "CryptQueryObject") {
-        c.error(0x80092009u); // CRYPT_E_NO_MATCH
         return 0;
     }
     if (name == "SHAppBarMessage") return 0;
