@@ -91,6 +91,8 @@ bool Com::supports(std::string_view name) {
         "CoFreeUnusedLibraries","CoFreeUnusedLibrariesEx","CLSIDFromString","IIDFromString",
         "CoRegisterClassObject","CoRevokeClassObject","CoSuspendClassObjects","CoResumeClassObjects",
         "CoAddRefServerProcess","CoReleaseServerProcess",
+        "CoCreateFreeThreadedMarshaler","CoGetMarshalSizeMax","CoMarshalInterface","CoUnmarshalInterface","CoReleaseMarshalData",
+        "CoMarshalInterThreadInterfaceInStream","CoGetInterfaceAndReleaseStream",
         "CLSIDFromProgID","CLSIDFromProgIDEx","ProgIDFromCLSID",
         "StringFromGUID2","StringFromCLSID","StringFromIID","CoGetMalloc","CoTaskMemAlloc",
         "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","DoDragDrop","ReleaseStgMedium",
@@ -102,15 +104,18 @@ bool Com::supports(std::string_view name) {
 
 void Com::thread_exit(Va thread, Call* cleanup) {
     std::vector<Va> pending;
+    std::uint64_t apartment{};
     {
         std::lock_guard lock(mutex_);
         auto it=apartments_.find(thread);
         if (it==apartments_.end()) return;
         const auto type=it->second.type;
+        apartment=it->second.identity;
         apartments_.erase(it);
         if (thread==sta_) sta_=0;
         if (type==1 && std::ranges::any_of(apartments_,[](const auto& a) { return a.second.type==1; }))
             return; // the other MTA members still share this apartment
+        if (type==1) mta_=0;
         std::erase_if(registrations_,[&](const auto& item) {
             auto& record=*item.second;
             if (!record.same_apartment(thread,type)) return false;
@@ -119,6 +124,7 @@ void Com::thread_exit(Va thread, Call* cleanup) {
             return true;
         });
     }
+    detach_marshal(cleanup,apartment);
     detach_clipboard(cleanup,thread);
     detach_drag(cleanup,thread);
     if (cleanup) for (const auto object : pending) invoke(*cleanup,object,2);
@@ -201,6 +207,11 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         name=="OleIsCurrentClipboard" || name=="OleFlushClipboard" || name=="OleDuplicateData")
         return clipboard_call(name,c,thread);
     if (name.starts_with("COM.Factory.")) return builtin_call(name,c);
+    if (name.starts_with("COM.GIT.") || name.starts_with("COM.FTM.") || name=="CoCreateFreeThreadedMarshaler" ||
+        name=="CoGetMarshalSizeMax" || name=="CoMarshalInterface" ||
+        name=="CoUnmarshalInterface" || name=="CoReleaseMarshalData" ||
+        name=="CoMarshalInterThreadInterfaceInStream" || name=="CoGetInterfaceAndReleaseStream")
+        return marshal_call(name,c,thread);
     if (name.starts_with("COM.WIC.")) return wic_call(name,c);
     if (name.starts_with("COM.Shell.")) return shell(name,c);
     if (name.starts_with("COM.Picker.")) return dialog_call(name,c);
@@ -295,6 +306,10 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         if (!apt.depth) {
             if (sta && !sta_) sta_ = thread;
             apt.type = sta ? (thread == sta_ ? 3 : 0) : 1;
+            // A TEB can leave COM and later enter a fresh STA. MTA
+            // members, by contrast, share one lifetime until the last exit.
+            if (!sta && !mta_) mta_=++next_apartment_;
+            apt.identity=sta ? ++next_apartment_ : mta_;
         }
         if (name == "OleInitialize") ++apt.ole;
         return apt.depth++ ? already : ok;

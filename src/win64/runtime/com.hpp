@@ -45,6 +45,7 @@ private:
     struct Apartment {
         unsigned type{}, depth{}, ole{};
         bool dragging{};
+        std::uint64_t identity{};
     };
     struct Server {
         Va can_unload{};
@@ -79,6 +80,11 @@ private:
     struct BuiltinClasses;
     std::shared_ptr<BuiltinClasses> builtins_;
     void bind_classes(const RegisterService& service);
+    struct Marshaling;
+    std::shared_ptr<Marshaling> marshaling_;
+    void bind_marshal(const RegisterService& service);
+    Va marshal_call(std::string_view name,Call& call,Va thread);
+    void detach_marshal(Call* cleanup,std::uint64_t apartment);
     void add_class(const std::array<std::uint8_t,16>& clsid, Constructor creator);
     Va builtin_entry(const std::array<std::uint8_t,16>& clsid) const;
     Va builtin_call(std::string_view name, Call& call);
@@ -131,6 +137,7 @@ private:
     unsigned allocator_refs_{};
     std::mutex mutex_;
     std::map<Va,Apartment> apartments_;
+    std::uint64_t next_apartment_{},mta_{};
     std::map<Va,Server> servers_; // one loader reference per in-process module
     std::map<unsigned,std::shared_ptr<Registration>> registrations_;
     unsigned next_cookie_{1}, server_references_{};

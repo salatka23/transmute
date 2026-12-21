@@ -98,6 +98,21 @@ Decode validate(Bytes data,unsigned& width,unsigned& height,std::vector<Byte>& i
 bool straight(CGImageRef image,Image& output) {
     const auto space=CGImageGetColorSpace(image);
     const auto bits=CGImageGetBitsPerPixel(image);
+    if (space && CGColorSpaceGetModel(space)==kCGColorSpaceModelMonochrome && bits==8 &&
+        CGImageGetBitsPerComponent(image)==8) {
+        const auto pitch=CGImageGetBytesPerRow(image);
+        const auto provider=CGImageGetDataProvider(image);
+        if (!provider || pitch<output.width || pitch>pixel_limit/output.height) return false;
+        Owned bytes{CGDataProviderCopyData(provider)};
+        if (!bytes.value || std::size_t(CFDataGetLength(bytes.value))<pitch*output.height) return false;
+        const auto source=CFDataGetBytePtr(bytes.value);
+        for (unsigned y=0;y<output.height;++y) for (unsigned x=0;x<output.width;++x) {
+            const auto dest=output.bgra.data()+4*(y*output.width+x);
+            dest[0]=dest[1]=dest[2]=source[y*pitch+x];
+            dest[3]=255;
+        }
+        return true;
+    }
     if (!space || CGColorSpaceGetModel(space)!=kCGColorSpaceModelRGB || CGImageGetBitsPerComponent(image)!=8 ||
         (bits!=32 && bits!=24)) return false;
     const auto alpha=CGImageGetAlphaInfo(image);
@@ -126,19 +141,14 @@ bool straight(CGImageRef image,Image& output) {
     }
     return true;
 }
-} // namespace
 
-Decode decode_png(Bytes encoded,Image& output) {
-    Image image;
-    std::vector<Byte> pixels;
-    const auto status=validate(encoded,image.width,image.height,pixels);
-    if (status!=Decode::Success) return status;
+Decode render(Bytes pixels,CFStringRef identifier,Image& image) {
     Owned data{CFDataCreateWithBytesNoCopy(kCFAllocatorDefault,pixels.data(),pixels.size(),kCFAllocatorNull)};
     if (!data.value) return Decode::Malformed;
     Owned source{CGImageSourceCreateWithData(data.value,nullptr)};
     if (!source.value || CGImageSourceGetStatus(source.value)!=kCGImageStatusComplete ||
         CGImageSourceGetCount(source.value)!=1 || !CGImageSourceGetType(source.value) ||
-        !CFEqual(CGImageSourceGetType(source.value),CFSTR("public.png"))) return Decode::Malformed;
+        !CFEqual(CGImageSourceGetType(source.value),identifier)) return Decode::Malformed;
     Owned bitmap{CGImageSourceCreateImageAtIndex(source.value,0,nullptr)};
     if (!bitmap.value || CGImageGetWidth(bitmap.value)!=image.width ||
         CGImageGetHeight(bitmap.value)!=image.height) return Decode::Malformed;
@@ -159,14 +169,13 @@ Decode decode_png(Bytes encoded,Image& output) {
                 image.bgra[i+c]=Byte(std::min(255u,(image.bgra[i+c]*255+a/2)/a));
         }
     }
-    output=std::move(image);
     return Decode::Success;
 }
 
 // https://developer.apple.com/documentation/imageio/cgimagedestinationcreatewithdataconsumer(_:_:_:_:)
 // A bounded consumer receives the entire image before a single guest Write.
 // Never let allocation exceptions propagate through the native C callback.
-Encode encode_png(const Image& image,double dpi_x,double dpi_y,std::vector<Byte>& output) {
+Encode encode(const Image& image,double dpi_x,double dpi_y,bool jpeg,bool gray,std::vector<Byte>& output) {
     const auto width=image.width,height=image.height;
     if (!width || !height || !std::isfinite(dpi_x) || !std::isfinite(dpi_y) || dpi_x<=0 || dpi_y<=0)
         return Encode::Invalid;
@@ -190,20 +199,34 @@ Encode encode_png(const Image& image,double dpi_x,double dpi_y,std::vector<Byte>
             return count;
         },nullptr
     };
+    std::vector<Byte> monochrome;
+    if (gray) {
+        monochrome.resize(width*height);
+        for (unsigned i=0;i<width*height;++i) {
+            const auto p=image.bgra.data()+4*i;
+            monochrome[i]=Byte((299*p[2]+587*p[1]+114*p[0]+500)/1000);
+        }
+    }
+    const auto& bytes=gray ? monochrome : image.bgra;
     Owned consumer{CGDataConsumerCreate(&sink,&callbacks)};
-    Owned space{CGColorSpaceCreateWithName(kCGColorSpaceSRGB)};
-    Owned source{CGDataProviderCreateWithData(nullptr,image.bgra.data(),image.bgra.size(),nullptr)};
+    Owned space{gray ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateWithName(kCGColorSpaceSRGB)};
+    Owned source{CGDataProviderCreateWithData(nullptr,bytes.data(),bytes.size(),nullptr)};
     if (!consumer.value || !space.value || !source.value) return Encode::Failure;
-    const auto flags=CGBitmapInfo(kCGBitmapByteOrder32Little)|CGBitmapInfo(kCGImageAlphaFirst);
-    Owned bitmap{CGImageCreate(width,height,8,32,width*4,space.value,flags,source.value,nullptr,false,
+    const auto flags=gray ? CGBitmapInfo(kCGImageAlphaNone) :
+        CGBitmapInfo(kCGBitmapByteOrder32Little)|CGBitmapInfo(jpeg ? kCGImageAlphaNoneSkipFirst : kCGImageAlphaFirst);
+    Owned bitmap{CGImageCreate(width,height,8,gray ? 8 : 32,gray ? width : width*4,space.value,flags,source.value,nullptr,false,
                                kCGRenderingIntentDefault)};
-    Owned destination{CGImageDestinationCreateWithDataConsumer(consumer.value,CFSTR("public.png"),1,nullptr)};
+    const auto identifier=jpeg ? CFSTR("public.jpeg") : CFSTR("public.png");
+    Owned destination{CGImageDestinationCreateWithDataConsumer(consumer.value,identifier,1,nullptr)};
     Owned x{CFNumberCreate(nullptr,kCFNumberDoubleType,&dpi_x)};
     Owned y{CFNumberCreate(nullptr,kCFNumberDoubleType,&dpi_y)};
     if (!bitmap.value || !destination.value || !x.value || !y.value) return Encode::Failure;
-    const void* keys[]{kCGImagePropertyDPIWidth,kCGImagePropertyDPIHeight};
-    const void* values[]{x.value,y.value};
-    Owned options{CFDictionaryCreate(nullptr,keys,values,2,&kCFTypeDictionaryKeyCallBacks,
+    constexpr double quality=0.9;
+    Owned compression{jpeg ? CFNumberCreate(nullptr,kCFNumberDoubleType,&quality) : nullptr};
+    if (jpeg && !compression.value) return Encode::Failure;
+    const void* keys[]{kCGImagePropertyDPIWidth,kCGImagePropertyDPIHeight,kCGImageDestinationLossyCompressionQuality};
+    const void* values[]{x.value,y.value,compression.value};
+    Owned options{CFDictionaryCreate(nullptr,keys,values,jpeg ? 3 : 2,&kCFTypeDictionaryKeyCallBacks,
                                      &kCFTypeDictionaryValueCallBacks)};
     if (!options.value) return Encode::Failure;
     CGImageDestinationAddImage(destination.value,bitmap.value,options.value);
@@ -211,6 +234,61 @@ Encode encode_png(const Image& image,double dpi_x,double dpi_y,std::vector<Byte>
     if (sink.status!=Encode::Success) return sink.status;
     if (!ok || sink.bytes.empty()) return Encode::Failure;
     output=std::move(sink.bytes);
+    return Encode::Success;
+}
+} // namespace
+
+Decode decode_png(Bytes encoded,Image& output) {
+    Image image;
+    std::vector<Byte> pixels;
+    auto status=validate(encoded,image.width,image.height,pixels);
+    if (status!=Decode::Success) return status;
+    status=render(pixels,CFSTR("public.png"),image);
+    if (status==Decode::Success) output=std::move(image);
+    return status;
+}
+
+Decode decode_jpeg(Bytes encoded,Surface& output) {
+    Jpeg jpeg;
+    auto status=validate_jpeg(encoded,jpeg);
+    if (status!=Decode::Success) return status;
+    Image image{jpeg.width,jpeg.height,{}};
+    status=render(jpeg.bytes,CFSTR("public.jpeg"),image);
+    if (status!=Decode::Success) return status;
+    Surface surface;
+    surface.layout=jpeg.components==1 ? Layout::Gray8 : Layout::Bgr24;
+    surface.width=jpeg.width;
+    surface.height=jpeg.height;
+    surface.dpi_x=jpeg.dpi_x;
+    surface.dpi_y=jpeg.dpi_y;
+    surface.bytes.resize(jpeg.width*jpeg.height*jpeg.components);
+    for (unsigned i=0;i<jpeg.width*jpeg.height;++i)
+        std::copy_n(image.bgra.data()+4*i,jpeg.components,surface.bytes.data()+jpeg.components*i);
+    output=std::move(surface);
+    return Decode::Success;
+}
+
+Encode encode_png(const Image& image,double dpi_x,double dpi_y,std::vector<Byte>& output) {
+    return encode(image,dpi_x,dpi_y,false,false,output);
+}
+
+Encode encode_jpeg(const Image& image,double dpi_x,double dpi_y,bool gray,std::vector<Byte>& output) {
+    if (dpi_x>65535 || dpi_y>65535) return Encode::Invalid;
+    std::vector<Byte> bytes;
+    const auto status=encode(image,dpi_x,dpi_y,true,gray,bytes);
+    if (status!=Encode::Success) return status;
+    // Keep platform metadata and profiles out of the guest stream. Check
+    // the encoded entropy and attach only the requested JFIF pixel density.
+    Jpeg jpeg;
+    if (validate_jpeg(bytes,jpeg)!=Decode::Success || jpeg.width!=image.width ||
+        jpeg.height!=image.height || jpeg.components!=(gray ? 1u : 3u)) return Encode::Failure;
+    const auto x=std::max(1l,std::lround(dpi_x)),y=std::max(1l,std::lround(dpi_y));
+    jpeg.bytes[13]=1;
+    jpeg.bytes[14]=Byte(x>>8);
+    jpeg.bytes[15]=Byte(x);
+    jpeg.bytes[16]=Byte(y>>8);
+    jpeg.bytes[17]=Byte(y);
+    output=std::move(jpeg.bytes);
     return Encode::Success;
 }
 

@@ -900,6 +900,46 @@ add_test(NAME win64_m6_com_operation_array
         "${guest_dir}/com_operation_array.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_com_operation_array PROPERTIES TIMEOUT 90)
 
+win64_fixture(com_global_table SOURCE "${com_tests}/global_table.c"
+    LIBS "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/activation.h")
+add_test(NAME win64_m6_com_global_table
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/global_table.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_global_table.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_global_table PROPERTIES TIMEOUT 90)
+
+win64_fixture(com_marshal SOURCE "${com_tests}/marshal.c"
+    LIBS "${guest_dir}/stream.lib" "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/stream.h" "${com_tests}/activation.h")
+add_test(NAME win64_m6_com_marshal
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/marshal.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_marshal.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_marshal PROPERTIES TIMEOUT 90)
+
+win64_fixture(com_free_threaded SOURCE "${com_tests}/free_threaded.c"
+    LIBS "${guest_dir}/stream.lib" "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib"
+    HEADERS "${com_tests}/stream.h" "${com_tests}/activation.h")
+add_test(NAME win64_m6_com_free_threaded
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/free_threaded.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_free_threaded.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_free_threaded PROPERTIES TIMEOUT 90)
+
+win64_fixture(com_wic_bmp SOURCE "${com_tests}/wic_bmp.c"
+    LIBS "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib" "${guest_dir}/stream.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/stream.h" "${com_tests}/wic.h")
+add_test(NAME win64_m6_com_wic_bmp
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/wic_bmp.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_wic_bmp.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_wic_bmp PROPERTIES TIMEOUT 90)
+
+win64_fixture(com_wic_jpeg SOURCE "${com_tests}/wic_jpeg.c"
+    LIBS "${guest_dir}/activation.lib" "${guest_dir}/activation_kernel.lib" "${guest_dir}/stream.lib"
+    HEADERS "${com_tests}/activation.h" "${com_tests}/stream.h" "${com_tests}/wic.h")
+add_test(NAME win64_m6_com_wic_jpeg
+    COMMAND "${Python3_EXECUTABLE}" -B "${com_tests}/wic_jpeg.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/com_wic_jpeg.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_com_wic_jpeg PROPERTIES TIMEOUT 90)
+
 win64_import_library(ole32 "${runtime_tests}")
 win64_fixture(com SOURCE "${runtime_tests}/com.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/ole32.lib"

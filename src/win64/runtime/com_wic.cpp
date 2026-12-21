@@ -29,6 +29,8 @@ constexpr Guid imaging_class=id(0xcacaf262,0x9370,0x4615,0xa13b9f5539da4c0a);
 constexpr Guid imaging_factory=id(0xec5ec8a9,0xc395,0x4314,0x9c7754d7a935ff70);
 constexpr Guid source_id=wic_id(0x120);
 constexpr Guid png=id(0x1b7cfaf4,0x713f,0x473c,0xbbcd6137425faeaf);
+constexpr Guid bmp=id(0x0af1d87e,0xfcfe,0x4188,0xbdeba7906471cbe3);
+constexpr Guid jpeg=id(0x19e4a5aa,0x5662,0x4fc5,0xa0c01758028e1057);
 constexpr Guid microsoft=id(0xf0e749ca,0xedef,0x4589,0xa73aee0e626a2a2b);
 
 enum class Kind { Factory, Decoder, Frame, Bitmap, Converter, Lock, Encoder, EncodeFrame };
@@ -52,12 +54,17 @@ struct Format {
     Guid id;
     Word bytes;
     bool rgb,premultiplied;
+    bool reserved{};
 };
 constexpr Format formats[]{
     {pixel_id(15),4,false,false}, {pixel_id(16),4,false,true},
     {id(0xf5c7ad2d,0x6a8d,0x43dd,0xa7a8a29935261ae9),4,true,false},
-    {pixel_id(12),3,false,false}, {pixel_id(13),3,true,false}
+    {pixel_id(12),3,false,false}, {pixel_id(13),3,true,false},
+    {pixel_id(14),4,false,false,true}, {pixel_id(8),1,false,false}
 };
+constexpr auto& bgr24=formats[3];
+constexpr auto& bgr32=formats[5];
+constexpr auto& gray8=formats[6];
 const Format* format(const Guid& value) {
     for (const auto& entry : formats) if (entry.id==value) return &entry;
     return nullptr;
@@ -65,15 +72,18 @@ const Format* format(const Guid& value) {
 
 void convert(const Format& input,const Format& output,const Byte* from,Byte* to,Word width) {
     for (Word x=0;x<width;++x,from+=input.bytes,to+=output.bytes) {
-        const unsigned alpha=input.bytes==4 ? from[3] : 255;
+        const unsigned alpha=input.bytes==4 && !input.reserved ? from[3] : 255;
+        unsigned luma{};
         for (unsigned channel=0;channel<3;++channel) {
-            unsigned sample=from[input.rgb==output.rgb ? channel : 2-channel];
+            unsigned sample=input.bytes==1 ? from[0] : from[input.rgb==output.rgb ? channel : 2-channel];
             if (input.premultiplied && !output.premultiplied)
                 sample=alpha ? std::min(255u,(sample*255+alpha/2)/alpha) : 0;
             if (!input.premultiplied && output.premultiplied) sample=(sample*alpha+127)/255;
-            to[channel]=Byte(sample);
+            if (output.bytes==1) luma+=sample*(channel==0 ? 114u : channel==1 ? 587u : 299u);
+            else to[channel]=Byte(sample);
         }
-        if (output.bytes==4) to[3]=Byte(alpha);
+        if (output.bytes==1) to[0]=Byte((luma+500)/1000);
+        if (output.bytes==4) to[3]=output.reserved ? 0 : Byte(alpha);
     }
 }
 
@@ -84,6 +94,7 @@ struct Bitmap {
     // Filename-based decoders keep a read share while an image is in use,
     // including when a frame outlives the original decoder interface.
     std::shared_ptr<File> backing;
+    Guid container=png;
     Word width,height,stride;
     Va address;
     double dpi_x{96},dpi_y{96};
@@ -137,13 +148,14 @@ bool resolution(double x,double y) {
 // released in either order, even while that stream is inside Write or AddRef.
 struct Encoding {
     VirtualMemory& vm;
+    Guid container;
     Va stream{};
     Word owners{1},rows{};
     bool created{},initialized{},frame_done{},finished{},busy{};
     const Format* input{};
     imaging::Image image;
     double dpi_x{},dpi_y{};
-    explicit Encoding(VirtualMemory& vm) : vm(vm) {}
+    Encoding(VirtualMemory& vm,const Guid& container) : vm(vm),container(container) {}
 
     void cleanup(Call& c,std::unique_lock<std::mutex>& lock) {
         if (busy || owners || !stream) return;
@@ -188,7 +200,11 @@ struct Encoding {
 
     Word commit(Call& c) {
         std::vector<Byte> encoded;
-        switch (imaging::encode_png(image,dpi_x ? dpi_x : 96,dpi_y ? dpi_y : 96,encoded)) {
+        const auto x=dpi_x ? dpi_x : 96,y=dpi_y ? dpi_y : 96;
+        const auto status=container==bmp ? imaging::encode_bmp(image,x,y,input==&bgr32,encoded)
+                         : container==jpeg ? imaging::encode_jpeg(image,x,y,input==&gray8,encoded)
+                                         : imaging::encode_png(image,x,y,encoded);
+        switch (status) {
         case imaging::Encode::Invalid: return invalid;
         case imaging::Encode::TooLarge: return too_large;
         case imaging::Encode::Failure: return bad_image;
@@ -200,7 +216,7 @@ struct Encoding {
         const auto write=c.memory.read<Va>(c.memory.read<Va>(stream)+32);
         if (!write) return invalid;
         // A short write is terminal. Retrying could silently append an
-        // extra PNG signature after the already accepted byte prefix.
+        // extra image header after the already accepted byte prefix.
         finished=true;
         for (Va offset=0;offset<encoded.size();) {
             const auto count=std::min<Va>(chunk,encoded.size()-offset);
@@ -399,17 +415,38 @@ struct Com::Wic {
     }
 
     Word decode_bytes(Memory& m,std::span<const Byte> data,std::shared_ptr<Bitmap>& bitmap) {
-        imaging::Image decoded;
-        switch (imaging::decode_png(data,decoded)) {
+        imaging::Surface decoded;
+        auto container=bmp;
+        auto status=imaging::decode_bmp(data,decoded);
+        if (status==imaging::Decode::Unknown) {
+            container=jpeg;
+            status=imaging::decode_jpeg(data,decoded);
+        }
+        if (status==imaging::Decode::Unknown) {
+            imaging::Image raster;
+            container=png;
+            status=imaging::decode_png(data,raster);
+            decoded.layout=imaging::Layout::Bgra32;
+            decoded.width=raster.width;
+            decoded.height=raster.height;
+            decoded.bytes=std::move(raster.bgra);
+        }
+        switch (status) {
         case imaging::Decode::Unknown: return no_component;
         case imaging::Decode::Malformed: return bad_image;
         case imaging::Decode::TooLarge: return too_large;
         case imaging::Decode::Unsupported: return unsupported;
         case imaging::Decode::Success: break;
         }
-        bitmap=std::make_shared<Bitmap>(vm,formats[0],decoded.width,decoded.height,decoded.width*4);
+        const auto& layout=decoded.layout==imaging::Layout::Bgr24 ? bgr24 :
+                           decoded.layout==imaging::Layout::Gray8 ? gray8 :
+                           decoded.layout==imaging::Layout::Bgr32 ? bgr32 : formats[0];
+        bitmap=std::make_shared<Bitmap>(vm,layout,decoded.width,decoded.height,decoded.width*layout.bytes);
         if (!bitmap->address) return no_memory;
-        m.write(bitmap->address,decoded.bgra.data(),decoded.bgra.size());
+        bitmap->container=container;
+        bitmap->dpi_x=decoded.dpi_x;
+        bitmap->dpi_y=decoded.dpi_y;
+        m.write(bitmap->address,decoded.bytes.data(),decoded.bytes.size());
         return 0;
     }
 
@@ -435,9 +472,11 @@ struct Com::Wic {
             if (!out) return invalid;
             m.write<Va>(out,0);
             if (!c.arg(1)) return invalid;
-            if (m.read<Guid>(c.arg(1))!=png || (vendor && m.read<Guid>(vendor)!=microsoft)) return no_component;
+            const auto container=m.read<Guid>(c.arg(1));
+            if ((container!=png && container!=bmp && container!=jpeg) ||
+                (vendor && m.read<Guid>(vendor)!=microsoft)) return no_component;
             auto object=std::make_shared<Object>(vm,Kind::Encoder);
-            object->encoding=std::make_shared<Encoding>(vm);
+            object->encoding=std::make_shared<Encoding>(vm,container);
             return publish(m,object,out);
         }
         if (slot==14) {
@@ -485,7 +524,7 @@ struct Com::Wic {
 
     Word decoder(Call& c,const Object& object,unsigned slot) {
         auto& m=c.memory;
-        if (slot==5) { m.write(c.arg(1),png); return 0; }
+        if (slot==5) { m.write(c.arg(1),object.pixels->container); return 0; }
         if (slot==7) return no_palette;
         if (slot==11) return 0x88982f44; // WINCODEC_ERR_CODECNOTHUMBNAIL
         if (slot==12) { m.write<Word>(c.arg(1),1); return 0; }
@@ -504,7 +543,7 @@ struct Com::Wic {
         auto& state=*object.encoding;
         if (state.busy) return wrong_state;
         if (object.kind==Kind::Encoder) {
-            if (slot==4) { m.write(c.arg(1),png); return 0; }
+            if (slot==4) { m.write(c.arg(1),state.container); return 0; }
             if (state.finished) return wrong_state;
             if (slot==3) return state.initialize(c,lock);
             if (slot==10) {
@@ -564,7 +603,10 @@ struct Com::Wic {
             if (!c.arg(1)) return invalid;
             const auto requested=format(m.read<Guid>(c.arg(1)));
             // Return the chosen format to the caller for conversion before WritePixels.
-            const auto chosen=requested && !requested->premultiplied ? requested : &formats[0];
+            const auto chosen=state.container==bmp ? (requested==&bgr32 ? &bgr32 : &bgr24) :
+                              state.container==jpeg ? (requested==&gray8 ? &gray8 : &bgr24) :
+                              requested && !requested->premultiplied && !requested->reserved &&
+                              requested->bytes>=3 ? requested : &formats[0];
             m.write(c.arg(1),chosen->id);
             state.input=chosen;
             return 0;
