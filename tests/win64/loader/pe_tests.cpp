@@ -211,6 +211,25 @@ void valid_image() {
     }
 }
 
+void gnu_exception_table() {
+    // GNU ld leaves zero-length entries for empty functions, also after
+    // padding that follows the previous function (VLC 3.0.21). They never
+    // match a PC; overlapping or inverted ranges are still rejected.
+    auto file = make_dll();
+    put(file, dirs + 3 * 8 + 4, 48u);
+    const unsigned entries[][2] = {{0x1000, 0x1004}, {0x1008, 0x1008}, {0x1008, 0x1008}, {0x1008, 0x1010}};
+    for (unsigned i = 0; i < 4; ++i) {
+        put(file, rdata + 0x200 + 12 * i, entries[i][0]);
+        put(file, rdata + 0x204 + 12 * i, entries[i][1]);
+        put(file, rdata + 0x208 + 12 * i, 0x2240u);
+    }
+    file[rdata + 0x240] = 1;
+    check(PeImage::parse(file).exception_directory().size == 48, "zero-length pdata entries");
+    put(file, rdata + 0x218, 0x1002u);
+    put(file, rdata + 0x21c, 0x1006u);
+    reject([&] { PeImage::parse(file); }, "exception");
+}
+
 void managed_image() {
     // ECMA-335 II.25.3.3 allows IL-only AMD64 images to omit the native stub.
     auto file = make_dll();
@@ -280,7 +299,7 @@ void invalid_images() {
     invalid(rdata + 0x144, 0x4000u, "export");
     invalid(rdata + 0x168, std::uint16_t{4}, "ordinal");
     invalid(rdata + 0x178, std::uint8_t{'x'}, "forwarder");
-    invalid(rdata + 0x204, 0x1000u, "exception");
+    invalid(rdata + 0x204, 0x0ff0u, "exception");
     invalid(rdata + 0x208, 0x4000u, "unwind");
     invalid(rdata + 0x300, 0u, "delay");
     invalid(rdata + 0x408, preferred + 0x3040, "TLS");
@@ -400,6 +419,7 @@ int main(int argc, char** argv) try {
     const auto start = std::chrono::steady_clock::now();
     if (argc == 1) {
         valid_image();
+        gnu_exception_table();
         managed_image();
         invalid_images();
         datafile_layout();
