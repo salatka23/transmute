@@ -61,7 +61,7 @@ bool system_library(std::string_view name) {
         "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
         "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
-        "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll"
+        "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native) ||
         Devices::system_library(name);
@@ -337,6 +337,11 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
             name = std::move(mapped);
         }
     }
+    // COMBASE implements the COM library that OLE32 re-exports; programs
+    // linked against combase reach the same ole32 services.
+    if (library == "combase.dll" && !name.empty() && !system_export(library,name) &&
+        system_export("ole32.dll",name))
+        library = "ole32.dll";
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
     if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
     if (name.empty() && library == "comctl32.dll") {
@@ -405,7 +410,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     if (auto existing = mod.symbols.find(name); existing != mod.symbols.end()) return existing->second;
     // The guest can only reach a named native service through a registered
     // slot. Unimplemented static imports fail at first use with the full name.
-    const Va address = register_service(mod.name,name,!available);
+    const Va address = register_service(entry.library,name,!available);
     mod.symbols.emplace(name,address);
     return address;
 }

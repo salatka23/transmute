@@ -340,9 +340,16 @@ def compare(results, baseline_path):
             regressions.append(f"{key}: was clean, now {now['state']} {now.get('reason', '')}".rstrip())
         elif before["state"] in ("clean", "skipped", "failed") and now["state"] in ("crash", "timeout", "unimplemented"):
             regressions.append(f"{key}: was {before['state']}, now {now['state']} {now.get('reason', '')}".rstrip())
-        elif now.get("failures", 0) > before.get("failures", 0) and now["state"] in ("clean", "failed") \
-                and before["state"] in ("clean", "failed"):
-            regressions.append(f"{key}: failures {before['failures']} -> {now['failures']}")
+        elif now["state"] in ("clean", "failed") and before["state"] in ("clean", "failed"):
+            # A unit that gets further runs more checks and can report more
+            # failures while passing more: compare passed checks, and count
+            # added failures only when no checks were added to explain them.
+            passed_before = before.get("executed", 0) - before.get("failures", 0)
+            passed_now = now.get("executed", 0) - now.get("failures", 0)
+            added = now.get("failures", 0) - before.get("failures", 0)
+            if passed_now < passed_before or added > now.get("executed", 0) - before.get("executed", 0):
+                regressions.append(f"{key}: passed {passed_before} -> {passed_now}, "
+                                   f"failures {before['failures']} -> {now['failures']}")
     for test, reason in results.get("unlisted", {}).items():
         lost = [k for k, b in baseline["units"].items()
                 if k.split(":")[0] == test and b["state"] in ("clean", "failed") and k not in flaky]
