@@ -55,9 +55,10 @@ struct Function {
 static_assert(sizeof(Function) == 12);
 
 Function function_at(const Memory& memory, const SehModule& module, Va address) {
-    if (address & 3) fail("invalid function entry");
     const auto offset = address - module.dynamic_table;
-    if (module.dynamic_table && offset < module.exceptions.size) {
+    const bool dynamic = module.dynamic_table && offset < module.exceptions.size;
+    if ((address & 3) && !dynamic) fail("invalid function entry");
+    if (dynamic) {
         if (offset % sizeof(Function) || module.exceptions.size - offset < sizeof(Function))
             fail("misaligned dynamic function entry");
     } else {
@@ -258,9 +259,11 @@ SehException read_exception_record(const Memory& memory, Va address) {
 Va lookup_runtime_function(const Memory& memory, const SehModule& module, Va pc) {
     const auto [rva, size] = module.exceptions;
     if (!size || pc < module.base || pc - module.base >= module.size) return 0;
-    if ((rva & 3) || size % sizeof(Function)) fail("invalid runtime function table");
+    if ((!module.dynamic_table && (rva & 3)) || size % sizeof(Function)) fail("invalid runtime function table");
+    // An image's exception directory is DWORD aligned. A table registered
+    // with RtlAddFunctionTable need not be (Windows accepts any address).
     const auto table = module.dynamic_table ? module.dynamic_table : image_address(module, rva, size);
-    if ((table & 3) || table >= address_limit || size > address_limit - table)
+    if ((!module.dynamic_table && (table & 3)) || table >= address_limit || size > address_limit - table)
         fail("invalid runtime function table address");
     const auto relative = pc - module.base;
     std::size_t lo = 0, hi = size / sizeof(Function);

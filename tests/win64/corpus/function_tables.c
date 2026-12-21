@@ -72,8 +72,17 @@ int main(void) {
     table[0] = (Function){0x100,0x116,0x300};
     table[1] = (Function){0x200,0x20c,0x300};
     uintptr_t base = 0;
-    if (lookup(code+0x100,&base,NULL) || remove(table) || add((Function*)1,1,code) ||
-        add(table,0,code) || !add(table,1,code) || add(table,1,code)) return 23;
+    if (lookup(code+0x100,&base,NULL) || remove(table)) return 23;
+    // RtlAddFunctionTable only records the table, as Windows does: an
+    // unaligned table, an empty one and a repeated one are all accepted, and
+    // each registration takes one RtlDeleteFunctionTable.
+    static BYTE raw[sizeof(Function) + 3];
+    Function* odd = (Function*)(raw + 3);
+    for (unsigned i = 0; i < sizeof(Function); ++i) raw[3+i] = ((const BYTE*)table)[i];
+    if (!add(odd,1,code) || lookup(code+0x100,&base,NULL) != odd || base != code ||
+        !remove(odd) || remove(odd) || lookup(code+0x100,&base,NULL)) return 36;
+    if (!add(table,0,code) || lookup(code+0x100,&base,NULL) || !remove(table) || remove(table)) return 37;
+    if (!add(table,1,code) || !add(table,1,code)) return 38;
     if (lookup(code+0x100,&base,NULL) != table || base != code ||
         lookup(code+0x115,&base,NULL) != table || lookup(code+0x116,&base,NULL)) return 24;
     static __declspec(align(16)) BYTE context[0x4d0];
@@ -85,7 +94,8 @@ int main(void) {
     if (unwind(1,code,code+0x110,table,context,&data,&frame,NULL) != code+0x200 ||
         data != code+0x30c || frame != (uintptr_t)stack || *(uintptr_t*)(context+0xf8) != stack[5] ||
         *(uintptr_t*)(context+0x98) != (uintptr_t)(stack+6)) return 25;
-    if (!remove(table) || remove(table) || lookup(code+0x100,&base,NULL)) return 26;
+    if (!remove(table) || lookup(code+0x100,&base,NULL) != table ||
+        !remove(table) || remove(table) || lookup(code+0x100,&base,NULL)) return 26;
     HANDLE token = NULL;
     if (!dynamic(&token,table,2,1,code,code+4096) ||
         !dynamic(&token,table,1,2,code,code+0x110) ||
