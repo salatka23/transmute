@@ -90,6 +90,10 @@ public:
     // and supply input without ordering a native panel.
     void show_window(bool enabled, std::shared_ptr<presentation::Endpoint> endpoint = {});
 
+    // A system DLL that registers window classes (riched20, msftedit,
+    // riched32) was loaded.
+    void library_loaded(std::string_view library);
+
     void script(std::vector<GuiCommand> commands);
     std::size_t pending_script() const;
 

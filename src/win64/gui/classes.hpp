@@ -151,7 +151,10 @@ class Registry {
             {0x94,u"SysListView32",1}, {0x95,u"SysHeader32",1},
             {0x96,u"ReBarWindow32",0x400}, {0x97,u"ComboBoxEx32",0x200},
             {0x98,u"SysTreeView32",2}, {0x99,u"msctls_progress32",0x20},
-            {0x9a,u"MDIClient"}, {0x9b,u"msctls_updown32",0x10}
+            {0x9a,u"MDIClient"}, {0x9b,u"msctls_updown32",0x10},
+            // RichEdit classes appear once riched20/msftedit/riched32 load.
+            {0x9c,u"RichEdit20W",0x10000}, {0x9d,u"RichEdit20A",0x10000},
+            {0x9e,u"RICHEDIT50W",0x20000}, {0x9f,u"RichEdit",0x40000}
         };
         for (const auto& item : table) {
             if (item.controls && !(controls&item.controls)) continue;

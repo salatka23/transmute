@@ -9,6 +9,7 @@
 #include "win64/gui/theme.hpp"
 #include "win64/gui/gdi_paths.hpp"
 #include "win64/gui/gdi_text_info.hpp"
+#include "win64/gui/richedit.hpp"
 #include "win64/gui/spooler.hpp"
 #include "win64/gui/accessibility.hpp"
 #include "win64/runtime/desktop_services.hpp"
@@ -218,6 +219,8 @@ bool Runtime::system_export(Name library, Name name) {
         name == "htons" || name == "htonl" ||
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
     if (Urls::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
+    if (richedit::supports(name))
+        return library == "riched20.dll" || (library == "msftedit.dll" && name.find("TextServices") != name.npos);
     if (Gui::supports(name)) return library == gui_module(name);
     if (name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx") return library == "user32.dll";
     if (Clipboard::supports(name) || name.starts_with("LoadString") || name.starts_with("Char") ||
