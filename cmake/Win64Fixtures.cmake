@@ -1206,7 +1206,7 @@ endforeach()
 
 # The built-in d3d9.dll renders through the same Metal queue as D3D11.
 win64_import_library(d3d9 "${graphics_tests}")
-foreach(program d3d9)
+foreach(program d3d9 d3d9_pipeline)
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
         LIBS "${kernel_lib}" "${guest_dir}/d3d9.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
         HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)

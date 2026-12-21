@@ -1153,8 +1153,17 @@ std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
     out << ") {\n    O o = {};\n    float4 diffuse = in.c0, specular = in.c1, current = in.c0, temp = 0;\n";
     out << "    float4 tc[8] = {in.t0, in.t1, in.t2, in.t3, in.t4, in.t5, in.t6, in.t7};\n";
     for (unsigned s = 0; s < active; ++s) {
-        const auto& st = f.stages[s];
+        auto st = f.stages[s];
         const auto n = std::to_string(s);
+        if (!st.texture) {
+            // Without a texture, selecting it selects the other argument.
+            auto unselect = [](std::uint8_t& op, const std::uint8_t* args) {
+                if (op == 2 && (args[1] & 15) == 2) op = 3;
+                else if (op == 3 && (args[2] & 15) == 2) op = 2;
+            };
+            unselect(st.color_op, st.color_args);
+            unselect(st.alpha_op, st.alpha_args);
+        }
         out << "    {\n        float4 tex = float4(1);\n";
         if (uses_texture(st) && st.texture) {
             std::string coord = "tc[" + n + "]";
