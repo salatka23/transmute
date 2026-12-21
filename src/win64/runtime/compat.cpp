@@ -47,6 +47,7 @@ constexpr Name kernel_names[]{
     "PathCchIsRoot","PathCchRemoveFileSpec","PathCchStripToRoot","PathCchRemoveBackslash",
     "PathCchRemoveBackslashEx","PathCchAddBackslash","PathCchAddBackslashEx","PathCchFindExtension",
     "PathCchAppend","PathCchAppendEx","PathCchRemoveExtension","PathAllocCombine","PathAllocCanonicalize",
+    "PathCchAddExtension","PathCchRenameExtension","PathCchStripPrefix","PathIsUNCEx",
     "GetConsoleWindow","HeapSetInformation","SetHandleCount","Beep","SetThreadExecutionState",
     "GlobalAddAtomA","GlobalAddAtomW","AddAtomA","AddAtomW","GlobalFindAtomA","GlobalFindAtomW",
     "FindAtomA","FindAtomW","GlobalGetAtomNameA","GlobalGetAtomNameW","GetAtomNameA","GetAtomNameW",
@@ -852,128 +853,177 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         }
         return secure ? 0 : p;
     }
+    if (name == "PathIsUNCEx") {
+        // (path, server*) for \\server and \\?\UNC\server forms.
+        if (!c.arg(0)) return 0;
+        const auto p = c.wide(c.arg(0));
+        std::size_t server = 0;
+        if (p.starts_with(u"\\\\?\\UNC\\")) server = 8;
+        else if (p.starts_with(u"\\\\") && !p.starts_with(u"\\\\?\\") && !p.starts_with(u"\\\\.\\")) server = 2;
+        if (!server) return 0;
+        if (c.arg(1)) memory_.write<Va>(c.arg(1),c.arg(0) + 2*server);
+        return 1;
+    }
     if (name.starts_with("PathCch") || name.starts_with("PathAlloc")) {
-        constexpr Va ok = 0, invalid = 0x80070057, small = 0x8007007a, outofmemory = 0x8007000e;
-        auto read = [&](Va p) { return p ? c.wide(p) : std::u16string{}; };
-        auto store = [&](Va out, Va capacity, const std::u16string& value) -> Va {
-            if (!out) return invalid;
-            if (value.size() + 1 > capacity) {
-                if (capacity) memory_.write<char16_t>(out,0);
-                return small;
-            }
-            memory_.write(out,value.c_str(),2*(value.size()+1));
-            return ok;
-        };
-        auto allocate = [&](Va out, const std::u16string& value) -> Va {
-            if (!out) return invalid;
-            memory_.write<Va>(out,0);
-            const std::array<Va,2> args{0x40,2*(value.size()+1)}; // LMEM_ZEROINIT
-            Call proxy(memory_,args);
-            const auto data = vm_.dispatch("LocalAlloc",proxy).value_or(0);
-            if (!data) return outofmemory;
-            memory_.write(data,value.c_str(),2*(value.size()+1));
-            memory_.write<Va>(out,data);
-            return ok;
-        };
-        auto combine = [&](std::u16string a, std::u16string b) {
-            std::replace(b.begin(),b.end(),u'/',u'\\');
-            bool rooted;
-            path_root(b,rooted);
-            if (b.empty()) return path_canonical(a.empty() ? u"\\" : a);
-            if (a.empty() || rooted) {
-                // A leading single backslash keeps the drive of the first path.
-                if (!a.empty() && b.front() == u'\\' && !b.starts_with(u"\\\\")) {
-                    bool valid;
-                    const auto root = path_root(a,valid);
-                    if (valid && root >= 2 && a[1] == u':') return path_canonical(a.substr(0,2) + b);
+        // Paths longer than PATHCCH_MAX_CCH (32768) are out of range.
+        try {
+            constexpr Va ok = 0, invalid = 0x80070057, small = 0x8007007a, outofmemory = 0x8007000e;
+            auto read = [&](Va p) { return p ? c.wide(p) : std::u16string{}; };
+            auto store = [&](Va out, Va capacity, const std::u16string& value) -> Va {
+                if (!out) return invalid;
+                if (value.size() + 1 > capacity) {
+                    if (capacity) memory_.write<char16_t>(out,0);
+                    return small;
                 }
-                return path_canonical(b);
+                memory_.write(out,value.c_str(),2*(value.size()+1));
+                return ok;
+            };
+            auto allocate = [&](Va out, const std::u16string& value) -> Va {
+                if (!out) return invalid;
+                memory_.write<Va>(out,0);
+                const std::array<Va,2> args{0x40,2*(value.size()+1)}; // LMEM_ZEROINIT
+                Call proxy(memory_,args);
+                const auto data = vm_.dispatch("LocalAlloc",proxy).value_or(0);
+                if (!data) return outofmemory;
+                memory_.write(data,value.c_str(),2*(value.size()+1));
+                memory_.write<Va>(out,data);
+                return ok;
+            };
+            auto combine = [&](std::u16string a, std::u16string b) {
+                std::replace(b.begin(),b.end(),u'/',u'\\');
+                bool rooted;
+                path_root(b,rooted);
+                if (b.empty()) return path_canonical(a.empty() ? u"\\" : a);
+                if (a.empty() || rooted) {
+                    // A leading single backslash keeps the drive of the first path.
+                    if (!a.empty() && b.front() == u'\\' && !b.starts_with(u"\\\\")) {
+                        bool valid;
+                        const auto root = path_root(a,valid);
+                        if (valid && root >= 2 && a[1] == u':') return path_canonical(a.substr(0,2) + b);
+                    }
+                    return path_canonical(b);
+                }
+                if (a.back() != u'\\' && a.back() != u'/') a += u'\\';
+                return path_canonical(a + b);
+            };
+            if (name == "PathCchSkipRoot") {
+                if (!c.arg(0) || !c.arg(1)) return invalid;
+                const auto p = c.wide(c.arg(0));
+                bool valid;
+                const auto root = path_root(p,valid);
+                if (!valid) return invalid;
+                memory_.write<Va>(c.arg(1),c.arg(0) + 2*root);
+                return ok;
             }
-            if (a.back() != u'\\' && a.back() != u'/') a += u'\\';
-            return path_canonical(a + b);
-        };
-        if (name == "PathCchSkipRoot") {
-            if (!c.arg(0) || !c.arg(1)) return invalid;
-            const auto p = c.wide(c.arg(0));
-            bool valid;
-            const auto root = path_root(p,valid);
-            if (!valid) return invalid;
-            memory_.write<Va>(c.arg(1),c.arg(0) + 2*root);
-            return ok;
-        }
-        if (name == "PathCchIsRoot") {
-            if (!c.arg(0)) return 0;
-            const auto p = c.wide(c.arg(0));
-            bool valid;
-            const auto root = path_root(p,valid);
-            return valid && root == p.size() && !(root == 2 && p[1] == u':') ? 1 : 0;
-        }
-        if (name == "PathCchCombineEx" || name == "PathCchCombine")
-            return store(c.arg(0),c.arg(1),combine(read(c.arg(2)),read(c.arg(3))));
-        if (name == "PathAllocCombine") return allocate(c.arg(3),combine(read(c.arg(0)),read(c.arg(1))));
-        if (name == "PathCchAppend" || name == "PathCchAppendEx") {
+            if (name == "PathCchIsRoot") {
+                if (!c.arg(0)) return 0;
+                const auto p = c.wide(c.arg(0));
+                bool valid;
+                const auto root = path_root(p,valid);
+                return valid && root == p.size() && !(root == 2 && p[1] == u':') ? 1 : 0;
+            }
+            if (name == "PathCchCombineEx" || name == "PathCchCombine")
+                return store(c.arg(0),c.arg(1),combine(read(c.arg(2)),read(c.arg(3))));
+            if (name == "PathAllocCombine") return allocate(c.arg(3),combine(read(c.arg(0)),read(c.arg(1))));
+            if (name == "PathCchAppend" || name == "PathCchAppendEx") {
+                if (!c.arg(0)) return invalid;
+                auto b = read(c.arg(2));
+                while (!b.empty() && (b.front() == u'\\' || b.front() == u'/') && !b.starts_with(u"\\\\")) b.erase(0,1);
+                return store(c.arg(0),c.arg(1),combine(c.wide(c.arg(0)),b));
+            }
+            if (name == "PathCchCanonicalizeEx" || name == "PathCchCanonicalize")
+                return store(c.arg(0),c.arg(1),path_canonical(read(c.arg(2))));
+            if (name == "PathAllocCanonicalize") return allocate(c.arg(2),path_canonical(read(c.arg(0))));
             if (!c.arg(0)) return invalid;
-            auto b = read(c.arg(2));
-            while (!b.empty() && (b.front() == u'\\' || b.front() == u'/') && !b.starts_with(u"\\\\")) b.erase(0,1);
-            return store(c.arg(0),c.arg(1),combine(c.wide(c.arg(0)),b));
-        }
-        if (name == "PathCchCanonicalizeEx" || name == "PathCchCanonicalize")
-            return store(c.arg(0),c.arg(1),path_canonical(read(c.arg(2))));
-        if (name == "PathAllocCanonicalize") return allocate(c.arg(2),path_canonical(read(c.arg(0))));
-        if (!c.arg(0)) return invalid;
-        auto p = c.wide(c.arg(0));
-        const auto capacity = c.arg(1);
-        bool valid;
-        const auto root = path_root(p,valid);
-        if (name == "PathCchFindExtension") {
-            const auto dot = p.find_last_of(u".\\ ");
-            const auto at = dot != p.npos && p[dot] == u'.' && dot >= root ? dot : p.size();
-            if (c.arg(2)) memory_.write<Va>(c.arg(2),c.arg(0) + 2*at);
-            return ok;
-        }
-        if (name == "PathCchRemoveExtension") {
-            const auto dot = p.find_last_of(u".\\ ");
-            if (dot == p.npos || p[dot] != u'.' || dot < root) return 1; // S_FALSE
-            memory_.write<char16_t>(c.arg(0) + 2*dot,0);
-            return ok;
-        }
-        if (name == "PathCchStripToRoot") {
-            if (!valid) return invalid;
-            if (root == p.size()) return 1;
-            memory_.write<char16_t>(c.arg(0) + 2*root,0);
-            return ok;
-        }
-        if (name == "PathCchRemoveFileSpec") {
-            auto slash = p.find_last_of(u'\\');
-            if (slash == p.npos || slash + 1 <= root) {
-                if (p.size() <= root) return 1;
+            auto p = c.wide(c.arg(0));
+            const auto capacity = c.arg(1);
+            bool valid;
+            const auto root = path_root(p,valid);
+            if (name == "PathCchStripPrefix") {
+                // \\?\UNC\server\share becomes \\server\share and
+                // \\?\C:\dir becomes C:\dir. Other forms keep the prefix.
+                if (!capacity || capacity > 32768) return invalid;
+                std::u16string stripped;
+                if (p.starts_with(u"\\\\?\\UNC\\")) stripped = u"\\\\" + p.substr(8);
+                else if (p.starts_with(u"\\\\?\\") && p.size() >= 6 && p[5] == u':' &&
+                         ((p[4] | 32) >= u'a' && (p[4] | 32) <= u'z')) stripped = p.substr(4);
+                else return 1;
+                if (stripped.size() + 1 > capacity) return small;
+                memory_.write(c.arg(0),stripped.c_str(),2*(stripped.size()+1));
+                return ok;
+            }
+            if (name == "PathCchAddExtension" || name == "PathCchRenameExtension") {
+                // (path, capacity, extension). The extension may omit its dot
+                // but must not contain spaces, separators or wildcards.
+                if (!capacity || capacity > 32768 || !c.arg(2)) return invalid;
+                auto extension = c.wide(c.arg(2));
+                if (!extension.empty() && extension.front() == u'.') extension.erase(0,1);
+                if (extension.find_first_of(u". \\/*?<>|\"") != extension.npos) return invalid;
+                const auto dot = p.find_last_of(u".\\ ");
+                const bool has = dot != p.npos && p[dot] == u'.' && dot >= root;
+                auto result = p;
+                if (name == "PathCchAddExtension") {
+                    if (has) return 1;
+                    if (extension.empty()) return ok;
+                } else if (has) result.erase(dot);
+                if (!extension.empty()) result += u"." + extension;
+                if (result.size() + 1 > capacity) return small;
+                memory_.write(c.arg(0),result.c_str(),2*(result.size()+1));
+                return ok;
+            }
+            if (name == "PathCchFindExtension") {
+                const auto dot = p.find_last_of(u".\\ ");
+                const auto at = dot != p.npos && p[dot] == u'.' && dot >= root ? dot : p.size();
+                if (c.arg(2)) memory_.write<Va>(c.arg(2),c.arg(0) + 2*at);
+                return ok;
+            }
+            if (name == "PathCchRemoveExtension") {
+                const auto dot = p.find_last_of(u".\\ ");
+                if (dot == p.npos || p[dot] != u'.' || dot < root) return 1; // S_FALSE
+                memory_.write<char16_t>(c.arg(0) + 2*dot,0);
+                return ok;
+            }
+            if (name == "PathCchStripToRoot") {
+                if (!valid) return invalid;
+                if (root == p.size()) return 1;
                 memory_.write<char16_t>(c.arg(0) + 2*root,0);
                 return ok;
             }
-            memory_.write<char16_t>(c.arg(0) + 2*slash,0);
-            return ok;
-        }
-        if (name.starts_with("PathCchRemoveBackslash")) {
-            const bool ex = name.ends_with("Ex");
-            auto end = p.size();
-            if (end && p.back() == u'\\' && end > root) {
-                memory_.write<char16_t>(c.arg(0) + 2*(end-1),0);
-                --end;
+            if (name == "PathCchRemoveFileSpec") {
+                auto slash = p.find_last_of(u'\\');
+                if (slash == p.npos || slash + 1 <= root) {
+                    if (p.size() <= root) return 1;
+                    memory_.write<char16_t>(c.arg(0) + 2*root,0);
+                    return ok;
+                }
+                memory_.write<char16_t>(c.arg(0) + 2*slash,0);
+                return ok;
             }
-            if (ex) {
-                if (c.arg(2)) memory_.write<Va>(c.arg(2),c.arg(0) + 2*end);
-                if (c.arg(3)) memory_.write<Va>(c.arg(3),capacity > end ? capacity - end : 0);
+            if (name.starts_with("PathCchRemoveBackslash")) {
+                const bool ex = name.ends_with("Ex");
+                auto end = p.size();
+                if (end && p.back() == u'\\' && end > root) {
+                    memory_.write<char16_t>(c.arg(0) + 2*(end-1),0);
+                    --end;
+                }
+                if (ex) {
+                    if (c.arg(2)) memory_.write<Va>(c.arg(2),c.arg(0) + 2*end);
+                    if (c.arg(3)) memory_.write<Va>(c.arg(3),capacity > end ? capacity - end : 0);
+                }
+                return end == p.size() ? 1 : ok;
             }
-            return end == p.size() ? 1 : ok;
+            if (name.starts_with("PathCchAddBackslash")) {
+                if (!p.empty() && p.back() == u'\\') return 1;
+                if (p.size() + 2 > capacity) return small;
+                memory_.write<char16_t>(c.arg(0) + 2*p.size(),u'\\');
+                memory_.write<char16_t>(c.arg(0) + 2*p.size() + 2,0);
+                return ok;
+            }
+            return invalid;
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) == "unterminated guest string") return Va{0x800700ce};
+            throw;
         }
-        if (name.starts_with("PathCchAddBackslash")) {
-            if (!p.empty() && p.back() == u'\\') return 1;
-            if (p.size() + 2 > capacity) return small;
-            memory_.write<char16_t>(c.arg(0) + 2*p.size(),u'\\');
-            memory_.write<char16_t>(c.arg(0) + 2*p.size() + 2,0);
-            return ok;
-        }
-        return invalid;
     }
     if (name == "DisableThreadLibraryCalls") return 1;
     if (name == "WerGetFlags") {

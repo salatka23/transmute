@@ -89,8 +89,9 @@ struct Array {
     }
 
     bool valid(Memory& m) const {
+        // SafeArrayDestroyData leaves a descriptor without data.
         if (m.read<Header>(descriptor)!=header ||
-            vm.allocation_size(header.data)!=bytes ||
+            (header.data ? vm.allocation_size(header.data)!=bytes : bytes!=0) ||
             vm.allocation_size(descriptor-16)!=16+sizeof(Header)+sizeof(Bound)*bounds.size())
             return false;
         for (std::size_t n=0;n<bounds.size();++n)
@@ -231,6 +232,39 @@ struct Automation::Arrays {
         return 0;
     }
 
+    // SafeArrayDestroyData frees the elements and keeps the descriptor;
+    // SafeArrayAllocData gives such a descriptor zeroed data again.
+    Word data_lifetime(Call& c,Va address,bool allocate) {
+        if (!address) return invalid;
+        std::unique_lock lock(mutex);
+        const auto it=objects.find(address);
+        if (it==objects.end() || !it->second->valid(c.memory)) return invalid;
+        const auto array=it->second;
+        if (array->busy || array->header.locks) return locked;
+        auto& h=array->header;
+        if (allocate) {
+            if (h.data) return 0;
+            const auto size=product(array->bounds,h.width);
+            if (!size) return invalid;
+            const auto data=vm.allocate(*size,true);
+            if (!data) return no_memory;
+            c.memory.write<Va>(array->descriptor+offsetof(Header,data),data);
+            h.data=data;
+            array->bytes=*size;
+            return 0;
+        }
+        if (!h.data) return 0;
+        if (features(array->type)) {
+            Borrow pin(lock,*array,c.memory);
+            if (const auto hr=clear_range(c,*array,0,array->bytes)) return hr;
+        }
+        c.memory.write<Va>(array->descriptor+offsetof(Header,data),0);
+        vm.release(h.data);
+        h.data=0;
+        array->bytes=0;
+        return 0;
+    }
+
     Word copy(Call& c,Va source,Va& out) {
         auto& m=c.memory;
         out=0;
@@ -274,6 +308,8 @@ struct Automation::Arrays {
         auto& m=c.memory;
         const auto address=c.arg(0);
         if (name=="SafeArrayDestroy") return destroy(c,address);
+        if (name=="SafeArrayDestroyData" || name=="SafeArrayAllocData")
+            return data_lifetime(c,address,name=="SafeArrayAllocData");
         if (name=="SafeArrayCopy") {
             const auto out=c.arg(1);
             if (!out) return invalid;

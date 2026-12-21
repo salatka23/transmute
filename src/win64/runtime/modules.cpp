@@ -57,7 +57,7 @@ bool system_library(std::string_view name) {
         "glu32.dll", "opengl32.dll", "shfolder.dll", "vcomp120.dll", "mscoree.dll",
         // Present on every supported Windows release. Imports bind to
         // services or to traps that report the exact name at first use.
-        "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll",
+        "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll", "mlang.dll",
         "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
         "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
@@ -328,6 +328,24 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     return base;
 }
 
+// The C runtime functions that NTDLL exports on x64.
+bool Runtime::ntdll_crt_export(std::string_view name) {
+    static constexpr std::string_view names[]{
+        "_atoi64","_i64toa","_i64tow","_itoa","_itow","_ltoa","_ltow","_memccpy","_memicmp","_snprintf",
+        "_snprintf_s","_snwprintf","_snwprintf_s","_splitpath","_strcmpi","_stricmp","_strlwr","_strnicmp",
+        "_strupr","_ui64toa","_ui64tow","_ultoa","_ultow","_vsnprintf","_vsnwprintf","_wcsicmp","_wcslwr",
+        "_wcsnicmp","_wcsupr","_wtoi","_wtoi64","_wtol","abs","atan","atoi","atol","bsearch","ceil","cos",
+        "fabs","floor","isalnum","isalpha","iscntrl","isdigit","isgraph","islower","isprint","ispunct",
+        "isspace","isupper","iswalpha","iswctype","iswdigit","iswlower","iswspace","iswxdigit","isxdigit",
+        "labs","log","mbstowcs","memchr","memcmp","memcpy","memmove","memset","pow","qsort","sin","sprintf",
+        "sqrt","sscanf","strcat","strchr","strcmp","strcpy","strcspn","strlen","strncat","strncmp","strncpy",
+        "strpbrk","strrchr","strspn","strstr","strtol","strtoul","swprintf","tan","tolower","toupper",
+        "towlower","towupper","vsprintf","wcscat","wcschr","wcscmp","wcscpy","wcscspn","wcslen","wcsncat",
+        "wcsncmp","wcsncpy","wcspbrk","wcsrchr","wcsspn","wcsstr","wcstol","wcstombs","wcstoul"
+    };
+    return std::ranges::find(names,name) != std::end(names);
+}
+
 Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::string_view symbol,
                                                 unsigned ordinal) {
     auto library = key(dll);
@@ -349,8 +367,30 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     if (library == "combase.dll" && !name.empty() && !system_export(library,name) &&
         system_export("ole32.dll",name))
         library = "ole32.dll";
+    // NTDLL exports a subset of the C runtime for native code. Bind those
+    // names to the CRT implementation the runtime already provides.
+    if (library == "ntdll.dll" && !name.empty() && !system_export(library,name) &&
+        ntdll_crt_export(name) && system_export("msvcrt.dll",name))
+        library = "msvcrt.dll";
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
     if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
+    if (name.empty() && library == "shlwapi.dll" && (ordinal == 1 || ordinal == 2))
+        name = ordinal == 1 ? "ParseURLA" : "ParseURLW";
+    // SHELL32 exports the item-ID list helpers by ordinal.
+    if (name.empty() && library == "shell32.dll") {
+        switch (ordinal) {
+        case 16: name = "ILFindLastID"; break;
+        case 17: name = "ILRemoveLastID"; break;
+        case 18: name = "ILClone"; break;
+        case 21: name = "ILIsEqual"; break;
+        case 23: name = "ILIsParent"; break;
+        case 25: name = "ILCombine"; break;
+        case 152: name = "ILGetSize"; break;
+        case 155: name = "ILFree"; break;
+        case 189: name = "ILCreateFromPathA"; break;
+        case 190: name = "ILCreateFromPathW"; break;
+        }
+    }
     if (name.empty() && library == "comctl32.dll") {
         switch (ordinal) {
         case 17: name = "InitCommonControls"; break;

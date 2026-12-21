@@ -1,0 +1,11 @@
+LIBRARY shlwapi.dll
+EXPORTS
+StrChrW
+StrStrIW
+StrToIntExW
+UrlUnescapeW
+UrlGetPartW
+UrlCombineW
+PathUndecorateW
+StrFormatByteSizeW
+wnsprintfW

@@ -114,7 +114,8 @@ Name gui_module(Name name) {
 
 bool Runtime::system_export(Name library, Name name) {
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
-        fiber_export(library,name) || security_export(library,name) ||
+        fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
+        nt_string_export(library,name) || kernel_core_export(library,name) || shlwapi_text_export(library,name) ||
         kernel_extra_export(library,name) || system_extra_export(library,name) ||
         fallback_services::exported(library,name)) return true;
     if (crt_extra_export(library,name)) return true;
@@ -244,7 +245,9 @@ bool Runtime::system_export(Name library, Name name) {
     if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";
     if (name == "timeGetTime" || Multimedia::supports(name)) return library == "winmm.dll";
     if (VersionApi::supports(name)) return library == "version.dll";
-    if (name.starts_with("Path") || name.starts_with("Color") || name.starts_with("Assoc"))
+    // KernelBase also exports the shlwapi path functions.
+    if (name.starts_with("Path")) return library == "shlwapi.dll" || library == "kernelbase.dll";
+    if (name.starts_with("Color") || name.starts_with("Assoc"))
         return library == "shlwapi.dll";
     if (name.starts_with("SHGet") || name == "CommandLineToArgvW") return library == "shell32.dll";
     if (Com::shell_supports(name)) return library == "shell32.dll";

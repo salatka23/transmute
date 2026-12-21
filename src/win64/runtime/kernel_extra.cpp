@@ -12,6 +12,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <array>
 #include <map>
@@ -41,7 +42,9 @@ constexpr Name extra_names[]{
     "GetProcessIoCounters","GetProcessWorkingSetSize","GetProcessWorkingSetSizeEx",
     "SetProcessWorkingSetSize","SetProcessWorkingSetSizeEx","GlobalFlags",
     "CreateActCtxW","CreateActCtxA","ActivateActCtx","DeactivateActCtx","ReleaseActCtx","AddRefActCtx",
-    "GetCurrentActCtx","ZombifyActCtx","IsBadStringPtrW","IsBadStringPtrA","IsBadReadPtr",
+    "GetCurrentActCtx","ZombifyActCtx","FindActCtxSectionStringW","FindActCtxSectionStringA",
+    "FindActCtxSectionGuid","QueryActCtxW","IsBadStringPtrW","IsBadStringPtrA","IsBadReadPtr",
+    "IsBadWritePtr","IsBadHugeReadPtr","IsBadHugeWritePtr","IsBadCodePtr",
 };
 
 constexpr char16_t volume_name[] = u"\\\\?\\Volume{5452414e-534d-5554-4500-000000000001}\\";
@@ -202,11 +205,18 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
         // IsBadStringPtr(string, max units) and IsBadReadPtr(address, bytes)
         // report whether the range can be read; a string ends at its terminator.
         if (name.starts_with("IsBad")) {
-            const auto address = c.arg(0), count = c.arg(1);
+            const auto address = c.arg(0), count = name == "IsBadCodePtr" ? 1 : c.arg(1);
             if (!count) return 0;
             if (!address) return 1;
             try {
-                if (name == "IsBadReadPtr") {
+                if (name == "IsBadWritePtr" || name == "IsBadHugeWritePtr") {
+                    // Probe each page once without changing the guest bytes.
+                    for (Va at = address; at - address < count;) {
+                        const Va page_end = (at | 4095) + 1;
+                        m.check_write(at,std::min<Va>(page_end-at,count-(at-address)));
+                        at = page_end;
+                    }
+                } else if (name == "IsBadReadPtr" || name == "IsBadHugeReadPtr" || name == "IsBadCodePtr") {
                     std::array<std::uint8_t,4096> buffer;
                     for (Va done = 0; done < count;) {
                         const auto n = std::min<Va>(buffer.size(),count-done);
@@ -553,6 +563,57 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             if (!depth || depth > stack.size()) throw Fail{0x1b76}; // ERROR_SXS_INVALID_DEACTIVATION
             stack.resize(depth-1);
             return 1;
+        }
+        if (name.starts_with("FindActCtxSection")) {
+            // (flags, extension GUID, section, key, ACTCTX_SECTION_KEYED_DATA*).
+            // Contexts carry no assembly manifests, so no section has keys:
+            // the DLL redirection, window class and COM sections of every
+            // context, including the process default, are empty.
+            const auto flags = static_cast<std::uint32_t>(c.arg(0));
+            const auto data = c.arg(4);
+            if (flags & ~0x1u || c.arg(1) || !c.arg(3) || !data) throw Fail{87};
+            if (m.read<std::uint32_t>(data) < 64) throw Fail{87}; // cbSize through ulAssemblyRosterIndex
+            throw Fail{14007}; // ERROR_SXS_KEY_NOT_FOUND
+        }
+        if (name == "QueryActCtxW") {
+            // (flags, context, instance, info class, buffer, size, written).
+            const auto flags = static_cast<std::uint32_t>(c.arg(0));
+            const auto info = static_cast<std::uint32_t>(c.arg(3));
+            const auto buffer = c.arg(4), size = c.arg(5), written = c.arg(6);
+            constexpr std::uint32_t active = 0x4, by_module = 0x8, by_address = 0x10, no_addref = 0x80000000;
+            if (flags & ~(active|by_module|by_address|no_addref) ||
+                std::popcount(flags & (active|by_module|by_address)) > 1) throw Fail{87};
+            if (!buffer && size) throw Fail{87};
+            Va context = c.arg(1);
+            if (flags & active) {
+                std::lock_guard lock(extra_mutex);
+                const auto& stack = activation_stacks[t.cpu.gs_base];
+                context = stack.empty() ? 0 : stack.back();
+            } else if (flags & (by_module|by_address)) context = 0;
+            else if (context) {
+                std::lock_guard lock(extra_mutex);
+                if (!contexts.contains(context)) throw Fail{6};
+            }
+            if (info == 1) { // ActivationContextBasicInformation: hActCtx, dwFlags
+                if (written) m.write<Va>(written,16);
+                if (size < 16) throw Fail{122};
+                m.write<Va>(buffer,context);
+                m.write<Va>(buffer+8,0);
+                if (context && !(flags & no_addref)) {
+                    std::lock_guard lock(extra_mutex);
+                    if (auto it = contexts.find(context); it != contexts.end()) ++it->second.references;
+                }
+                return 1;
+            }
+            if (info == 2) { // ActivationContextDetailedInformation without paths or assemblies
+                if (written) m.write<Va>(written,64);
+                if (size < 64) throw Fail{122};
+                std::array<std::uint8_t,64> zero{};
+                m.write(buffer,zero.data(),zero.size());
+                m.write<std::uint32_t>(buffer+4,1); // ulFormatVersion
+                return 1;
+            }
+            throw Fail{87};
         }
         if (name == "GetCurrentActCtx") {
             if (!c.arg(0)) throw Fail{87};

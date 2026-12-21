@@ -71,6 +71,19 @@ Function function_at(const Memory& memory, const SehModule& module, Va address) 
     return f;
 }
 
+// A RUNTIME_FUNCTION a caller passes to RtlVirtualUnwind may live anywhere
+// in guest memory, for example on the stack; its RVAs stay image-relative.
+Function supplied_function(const Memory& memory, const SehModule& module, Va address) {
+    // An entry inside the registered table must still be one of its records.
+    if (module.dynamic_table && address - module.dynamic_table < module.exceptions.size)
+        return function_at(memory, module, address);
+    if (address & 3) fail("invalid function entry");
+    const auto f = memory.read<Function>(address);
+    if (f.start >= f.end || f.end > module.size || (!f.unwind && !module.dynamic_table) || (f.unwind & 2))
+        fail("invalid function entry");
+    return f;
+}
+
 // The Windows unwinder restores whichever general register an unwind code
 // or epilog names. Hand-written stubs (for example a managed runtime's
 // prestubs) push and save argument registers in their prologs.
@@ -339,13 +352,13 @@ std::vector<Operation> operations(const Memory& memory, Va at, unsigned version,
     memory.read(at, data.data(), slots * 2);
     std::vector<Operation> result;
     result.reserve(slots);
-    unsigned last = size;
+    // Codes normally run from the end of the prolog backwards, but the
+    // unwinder applies them in record order without requiring that.
+    (void)size;
     for (unsigned i = 0; i < slots;) {
         const auto slot = data[i++];
         const unsigned code = (slot >> 8) & 15, info = slot >> 12, end = slot & 255;
         if (version == 2 && code == 6 && result.empty()) continue; // epilog hints
-        if (end > last) fail("unordered unwind opcodes");
-        last = end;
         unsigned extra = 0;
         switch (code) {
         case 0:
@@ -388,6 +401,7 @@ SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu
     SehFrame frame;
     frame.caller = cpu;
     frame.establisher = cpu.gpr[Rsp];
+    const bool supplied = function_entry != 0;
     if (!function_entry) function_entry = lookup_runtime_function(memory, module, cpu.rip);
     frame.function_entry = function_entry;
     if (!function_entry) {
@@ -400,7 +414,8 @@ SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu
     bool first = true;
     bool in_prolog = false;
     for (unsigned depth = 0; depth < max_chain; ++depth) {
-        const auto f = function_at(memory, module, function_entry);
+        const auto f = supplied && !depth ? supplied_function(memory, module, function_entry)
+                                          : function_at(memory, module, function_entry);
         if (f.unwind & 1) {
             function_entry = image_address(module, f.unwind & ~1u, sizeof(Function));
             continue;

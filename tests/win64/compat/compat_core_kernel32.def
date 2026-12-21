@@ -1,0 +1,27 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetStdHandle
+WriteFile
+ExitProcess
+SetLastError
+GetLastError
+GetExitCodeProcess
+FindActCtxSectionStringW
+FindActCtxSectionStringA
+QueryActCtxW
+_lcreat
+_lopen
+_lwrite
+_lread
+_llseek
+_lclose
+OpenFile
+GetSystemPowerStatus
+QueryIdleProcessorCycleTime
+Wow64DisableWow64FsRedirection
+GetCurrentProcess
+IsBadWritePtr
+IsBadReadPtr
+MultiByteToWideChar
+WideCharToMultiByte
+lstrcmpA

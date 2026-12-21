@@ -104,7 +104,8 @@ Va format(Call& c, VirtualMemory& vm, bool wide) {
         ((flags & from_string) && (source != from_string || !c.arg(1))))
         throw FileError(87, "invalid message flags or pointer");
     Text input;
-    if (source == from_string) input = wide ? c.wide(c.arg(1)) : utf16(c.narrow(c.arg(1)));
+    // A source string may be as long as the largest message.
+    if (source == from_string) input = wide ? c.wide(c.arg(1),max_message_bytes) : utf16(c.narrow(c.arg(1),max_message_bytes));
     else if (source & system_table) {
         input = description(id);
         if (!(flags & 255)) input += u"\r\n";

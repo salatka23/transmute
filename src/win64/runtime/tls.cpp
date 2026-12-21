@@ -129,6 +129,12 @@ void Runtime::leave_thread(GuestThread& t, unsigned id, unsigned code) {
 }
 
 void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
+    // A thread that ends on another fiber's stack (TEB DeallocationStack)
+    // leaves its own stack to the converted fiber that still runs on it,
+    // which another thread may switch to later.
+    bool own_stack = true;
+    try { own_stack = memory_.read<Va>(teb+0x1478) == allocation; }
+    catch (const MemoryFault&) {}
     stl_sync_.discard(id);
     com_.thread_exit(teb);
     automation_.thread_exit(teb);
@@ -150,7 +156,7 @@ void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
         if (auto slot=module.tls_storage.extract(teb)) vm_.release(slot.mapped());
     }
     memory_.unmap(teb,0x20000);
-    memory_.unmap(allocation,size);
+    if (own_stack) memory_.unmap(allocation,size);
 }
 
 void Runtime::release_worker(Worker& worker) {

@@ -291,7 +291,7 @@ bool Runtime::supports(std::string_view name) {
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
         "GetProcAddress","FreeLibrary","FreeLibraryAndExitThread","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
         "RtlAddVectoredExceptionHandler","RtlRemoveVectoredExceptionHandler",
-        "RaiseException","RtlRaiseException","DebugBreak","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
+        "RaiseException","RtlRaiseException","DebugBreak","RtlLookupFunctionEntry","RtlLookupFunctionTable","RtlVirtualUnwind","RtlCaptureContext",
         "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
         "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
@@ -582,6 +582,10 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && compat_export(service.library,name)) result = compat_api(name,call,t);
     if (!result && profile_export(service.library,name)) result = profile_api(name,call);
     if (!result && security_export(service.library,name)) result = security_api(name,call);
+    if (!result && winrt_export(service.library,name)) result = winrt_api(name,call,t);
+    if (!result && nt_string_export(service.library,name)) result = nt_string_api(name,call);
+    if (!result && kernel_core_export(service.library,name)) result = kernel_core_api(name,call,t);
+    if (!result && shlwapi_text_export(service.library,name)) result = shlwapi_text_api(name,call);
     if (!result && kernel_extra_export(service.library,name)) result = kernel_extra_api(name,call,t);
     if (!result) result = system_extra_api(service.library,name,call,t);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);
@@ -662,6 +666,18 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = crt_extra_api(name,call,t,service.library);
     if (!result && cxx_support_api(name,call,t,service.library)) return; // completes or raises itself
     if (!result) result = fallback_services::dispatch(service.library,name,call);
+    // Every handle table declined the handle: report it as invalid.
+    if (!result && (service.library == "kernel32.dll" || service.library == "kernelbase.dll")) {
+        static constexpr std::string_view handle_services[]{
+            "ReadFile","WriteFile","DuplicateHandle","GetHandleInformation","SetHandleInformation",
+            "GetFileType","FlushFileBuffers","SetEndOfFile","GetFileInformationByHandle","GetFileSize",
+            "GetFileSizeEx","SetFilePointer","SetFilePointerEx","LockFile","LockFileEx","UnlockFile",
+            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx","GetOverlappedResult"};
+        if (std::ranges::find(handle_services,name) != std::end(handle_services)) {
+            call.error(6);
+            result = name == "GetFileSize" || name == "SetFilePointer" ? 0xffffffff : 0;
+        }
+    }
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
     if (co_wait) {
         const auto value = static_cast<unsigned>(*result);
