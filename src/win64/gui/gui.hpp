@@ -19,6 +19,7 @@ class Files;
 class ResourceApi;
 namespace gdi { struct Target; class Bitmaps; }
 namespace presentation { class Endpoint; }
+namespace richedit { struct Hooks; }
 
 // Scalar, process-local messages for the offscreen guest queue. Class names
 // are matched at delivery so a script can span creation of new controls.
@@ -73,6 +74,10 @@ public:
 
     // File dialogs share the guest process's drive and current directory.
     void bind_files(Files& files);
+
+    // Services outside USER32 and GDI32 that RichEdit's COM objects use. The
+    // font, key state and drawing hooks are filled in here.
+    void bind_richedit(richedit::Hooks hooks);
 
     // Shell pickers share the standard dialog's explicit offscreen events.
     struct FolderHooks {

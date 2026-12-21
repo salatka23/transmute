@@ -1508,6 +1508,7 @@ win64_surface(uxframe "GUI theme, DWM, oleacc and frames OK")
 win64_surface(dde "GUI DDE OK")
 win64_surface(metafile "GUI metafiles OK")
 win64_surface(richedit "GUI RichEdit OK")
+win64_surface(richedit_com "GUI RichEdit COM OK")
 win64_surface(gdipaths "GUI paths and text info OK")
 win64_fixture(dwinterop SOURCE "${gui_tests}/dwinterop.c" SUBSYSTEM windows
     LIBS ${surface_libs} "${guest_dir}/dwinterop_gdi32.lib" "${guest_dir}/dwrite.lib" HEADERS "${api_header}")

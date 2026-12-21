@@ -39,7 +39,7 @@
 #include "win64/gui/gdi_paths.hpp"
 #include "win64/gui/gdi_extras.hpp"
 #include "win64/gui/gdi_text_info.hpp"
-#include "win64/gui/richedit.hpp"
+#include "win64/gui/richedit_com.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -389,6 +389,7 @@ struct Gui::Impl {
     std::map<Va, Va> property_pages; // HPROPSHEETPAGE (the guest copy) -> mapped bytes
     handles::Map<gdi::Font> fonts{table};
     gdi::paths::Paths paths;
+    richedit::Services rich_services;
     struct Chain {
         Va hwnd, before;
     };
@@ -2624,8 +2625,8 @@ struct Gui::Impl {
     }
 
     // RichEdit controls keep their own model; USER32 supplies the window
-    // services through a Host for the duration of one message.
-    Va rich_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+    // services through a Host for the duration of one message or COM call.
+    void rich_visit(Call& c, const Hwnd& win, const richedit::Control::Visitor& visit) {
         std::vector<std::unique_ptr<Scratch>> pages;
         auto parent = window(win->parent);
         richedit::Host host{c, win->hwnd, win->menu, win->style, *win->surface, win->area, focus == win->hwnd, {}, {}, {}, {}, {}, {}, {}};
@@ -2633,10 +2634,7 @@ struct Gui::Impl {
             return parent->destroying ? 0 : send(c, parent, message, w, l);
         };
         host.scratch = [&](Va bytes) { return pages.emplace_back(std::make_unique<Scratch>(c.memory, bytes))->address; };
-        host.font = [this](Va handle) -> const gdi::Font* {
-            auto found = fonts.find(handle);
-            return found == fonts.end() ? nullptr : &found->second;
-        };
+        host.font = [this](Va handle) { return rich_font(handle); };
         host.focus = [&] { if (focus != win->hwnd) set_focus(c, win->hwnd); };
         host.capture = [&](bool on) { set_capture(c, on ? win->hwnd : 0); };
         host.pressed = [this](int vk) { return (keyboard.keys[vk & 0xff] & 128) != 0; };
@@ -2648,17 +2646,50 @@ struct Gui::Impl {
             scroll.position = position;
             scroll.normalize();
         };
-        if (id == paint) {
+        host.services = &rich_services;
+        host.parent_hwnd = win->parent;
+        host.client_edge = win->extended & 0x200;
+        visit(host);
+        if (!win->destroying && win->rich->dirty()) win->invalidate(win->area, false);
+    }
+
+    const gdi::Font* rich_font(Va handle) const {
+        auto found = fonts.find(handle);
+        return found == fonts.end() ? nullptr : &found->second;
+    }
+
+    Va rich_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+        std::optional<Va> result;
+        rich_visit(c, win, [&](richedit::Host& host) {
+            if (id != paint) { result = win->rich->message(host, id, first, second); return; }
             win->rich->paint(host);
             win->dirty.clear();
             win->erase = false;
             ++stats.paints;
-            return 0;
-        }
-        const auto result = win->rich->message(host, id, first, second);
-        if (!win->destroying && win->rich->dirty()) win->invalidate(win->area, false);
-        if (result) return *result;
-        return default_proc(c, win, id, first, second);
+            result = 0;
+        });
+        return result ? *result : default_proc(c, win, id, first, second);
+    }
+
+    // The control's COM objects outlive messages and find the window again.
+    void bind_rich(const Hwnd& win) {
+        win->rich->bind([this, hwnd = win->hwnd](Call& c, const richedit::Control::Visitor& visit) {
+            auto target = window(hwnd);
+            if (target && !target->destroying && target->rich) rich_visit(c, target, visit);
+        });
+    }
+
+    void bind_richedit(richedit::Hooks hooks) {
+        hooks.font = [this](Va handle) { return rich_font(handle); };
+        hooks.pressed = [this](int vk) { return (keyboard.keys[vk & 0xff] & 128) != 0; };
+        hooks.draw = [this](Va dc, const auto& visit) {
+            const auto device = target(dc);
+            Point origin{};
+            if (!device.surface || !device.mapping.device(origin)) return false;
+            visit(*device.surface, device.clip, origin.x, origin.y);
+            return true;
+        };
+        rich_services.bind(std::move(hooks));
     }
 
     Va edit_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
@@ -3200,7 +3231,10 @@ struct Gui::Impl {
     void attach_control(Call& c, const Hwnd& win, Word atom, Va param, int width) {
         auto parent = window(win->parent);
         win->control = atom;
-        if (richedit::atom(atom)) win->rich = std::make_unique<richedit::Control>(atom, win->style, win->title);
+        if (richedit::atom(atom)) {
+            win->rich = std::make_unique<richedit::Control>(atom, win->style, win->title);
+            bind_rich(win);
+        }
         switch (atom) {
         case 0x8002: if (!win->dialog) win->dialog.emplace(); break;
         case 0x90: win->status.emplace().parts[0].text = win->title; break;
@@ -5096,6 +5130,7 @@ struct Gui::Impl {
     // Their nested GDI calls get arrays staged in guest scratch memory.
     bool extension_request(std::string_view name, Call& c, Va& result) {
         if (richedit::supports(name)) { result = richedit::dispatch(name, c).value_or(0); return true; }
+        if (richedit::Services::supports(name)) { result = rich_services.dispatch(name, c); return true; }
         if (name == "DeleteDC") paths.forget(c.arg(0));
         if (gdi::extras::supports(name)) {
             result = gdi::extras::dispatch(name, c, [&](std::string_view other) { return invoke(other, c); },
@@ -7562,6 +7597,11 @@ struct Gui::Impl {
             if (!Word(c.arg(0)) || !target) return fail(c, 1444);
             return post_to(c,*target,0,Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
         }
+        if (name=="IsWindowUnicode") {
+            // RichEdit20A and RichEdit 1.0 are ANSI window classes.
+            std::lock_guard lock(queue_mutex);
+            if (auto win=window(c.arg(0)); win && win->rich && (win->atom==0x9d || win->atom==0x9f)) return 0;
+        }
         if (window_classes::Registry::supports(name)) {
             window_classes::Ref entry;
             if (name.find("ClassLong")!=name.npos || name.ends_with("ClassWord") || name=="IsWindowUnicode") {
@@ -8611,7 +8651,7 @@ bool Gui::supports(std::string_view name) {
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name) ||
-           gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) ||
+           gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) || richedit::Services::supports(name) ||
            gdi::extras::supports(name);
 }
 
@@ -8722,6 +8762,11 @@ void Gui::show_window(bool enabled, std::shared_ptr<presentation::Endpoint> endp
     if (impl_->have_app) throw std::logic_error("display opt-in must precede guest window creation");
     if (enabled && !endpoint) endpoint = presentation::native_panel();
     impl_->endpoint = enabled ? std::move(endpoint) : nullptr;
+}
+
+void Gui::bind_richedit(richedit::Hooks hooks) {
+    Impl::Guard guard(impl_->user);
+    impl_->bind_richedit(std::move(hooks));
 }
 
 void Gui::library_loaded(std::string_view library) {

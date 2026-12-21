@@ -323,6 +323,11 @@ private:
     std::optional<Va> app_api(std::string_view library, std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> system_extra_api(std::string_view library, std::string_view name, Call& call, GuestThread& thread);
     Va smartcard_data(std::string_view name);
+    // Interface identifiers that riched20 and msftedit export as data.
+    static bool is_richedit_data(std::string_view library, std::string_view name);
+    Va richedit_data(std::string_view name);
+    // A Win32 service that another service needs on the same guest thread.
+    Va nested_service(Call& c, std::string_view name, std::span<const Va> args);
     void native_resources(Va base, std::string_view name);
     std::optional<Va> kernel_extra_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> security_api(std::string_view name, Call& call);

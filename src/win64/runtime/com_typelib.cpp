@@ -216,7 +216,30 @@ struct Automation::TypeLibs {
 
     // ---- object publication ------------------------------------------------
 
+    // Guest vtables are created on first use, when guest memory is ready.
+    void publish(Memory& m) {
+        std::lock_guard lock(mutex);
+        if (tables[0]) return;
+        auto make=[&](const auto& slots) {
+            const auto address=vm.allocate(8*slots.size(),true);
+            if (!address) throw std::bad_alloc();
+            m.write(address,slots.data(),8*slots.size());
+            return address;
+        };
+        tables={make(lib_slots),make(clib_slots),make(lcomp_slots),
+                make(info_slots),make(cinfo_slots),make(icomp_slots)};
+    }
     Va table(int kind) const { return tables[std::size_t(kind)]; }
+
+    // Libraries of the runtime's own objects; each keeps one reference.
+    std::map<const Library*,std::shared_ptr<LibObj>> builtin;
+    Va builtin_info(Memory& m,const std::shared_ptr<Library>& model,std::size_t index) {
+        std::lock_guard lock(mutex);
+        publish(m);
+        auto& lib=builtin[model.get()];
+        if (!lib) lib=make_lib(m,model,false);
+        return view(m,lib,index,false)->self;
+    }
 
     std::shared_ptr<LibObj> make_lib(Memory& m,std::shared_ptr<Library> model,bool writable) {
         auto lib=std::make_shared<LibObj>(*this);
@@ -2440,24 +2463,17 @@ bool Automation::typelib_supports(std::string_view name) {
     return std::ranges::find(api,name)!=std::end(api);
 }
 
+Va Automation::type_info(Memory& memory,const std::shared_ptr<typelib::Library>& library,std::size_t index) {
+    return typelibs_ ? typelibs_->builtin_info(memory,library,index) : 0;
+}
+
 Va Automation::typelib_api(std::string_view name,Call& c,Va teb) {
     if (!typelibs_) return not_implemented;
     auto& t=*typelibs_;
-    {
-        // Guest vtables are created on first use, when guest memory is ready.
-        std::lock_guard lock(t.mutex);
-        if (!t.tables[0]) {
-            auto make=[&](const auto& slots) {
-                const auto address=vm_.allocate(8*slots.size(),true);
-                if (!address) throw std::bad_alloc();
-                c.memory.write(address,slots.data(),8*slots.size());
-                return address;
-            };
-            t.tables={make(t.lib_slots),make(t.clib_slots),make(t.lcomp_slots),
-                      make(t.info_slots),make(t.cinfo_slots),make(t.icomp_slots)};
-        }
+    try {
+        t.publish(c.memory);
+        return t.call(name,c,teb);
     }
-    try { return t.call(name,c,teb); }
     catch (const MemoryFault&) { return bad_pointer; }
     catch (const std::bad_alloc&) { return no_memory; }
     catch (const FormatError&) { return cant_load; }

@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/gui/richedit_com.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
 #include "win64/runtime/fallback_services.hpp"
@@ -95,6 +96,11 @@ Runtime::Runtime(Launch options)
     });
     gui_.bind_threads([this] { return threads_.live_threads().size(); });
     gui_.script(std::move(options_.events));
+    richedit::Hooks rich;
+    rich.service = [this](std::string_view name) { return register_service("riched20.dll",name); };
+    rich.system = [this](Call& c, std::string_view name, std::span<const Va> args) { return nested_service(c,name,args); };
+    rich.type_info = [this](Call& c, unsigned type) { return automation_.type_info(c.memory,richedit::tom_library(),type); };
+    gui_.bind_richedit(std::move(rich));
     com_.bind_clipboard(clipboard_);
     com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
@@ -119,6 +125,21 @@ Runtime::Runtime(Launch options)
                                 std::span<const std::byte> data) {
         return gui_.present_window(window,width,height,bgra,data);
     });
+}
+
+Va Runtime::nested_service(Call& c, std::string_view name, std::span<const Va> args) {
+    Call nested(c,args);
+    std::optional<Va> result;
+    if (Com::supports(name)) result = com_.dispatch(name,nested,c.teb());
+    if (!result && ResourceApi::supports(name)) result = resources_.dispatch(name,nested);
+    if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,nested,c.teb());
+    if (!result && Gui::supports(name)) result = gui_.dispatch(name,nested);
+    if (!result && Automation::supports(name)) result = automation_.dispatch(name,nested,c.teb());
+    if (!result && ProcessApi::supports(name)) result = process_.dispatch(name,nested);
+    if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,nested);
+    if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,nested);
+    if (!result) throw std::runtime_error("unimplemented nested service " + std::string(name));
+    return *result;
 }
 
 void Runtime::environment() {

@@ -200,11 +200,11 @@ int entry(void) {
     f = format(edit);
     if ((f.effects & CFE_BOLD) || f.color != 0x008000) return 25;
 
-    // Plain Unicode text in.
+    // Plain Unicode text in. The result counts bytes.
     in = "p\0l\0a\0i\0n\0";
     in_length = 10;
     in_offset = 0;
-    if (SendMessageW(edit, EM_STREAMIN, SF_TEXT | SF_UNICODE, (u64)&source) != 5) return 26;
+    if (SendMessageW(edit, EM_STREAMIN, SF_TEXT | SF_UNICODE, (u64)&source) != 10) return 26;
     SendMessageW(edit, GETTEXT, 128, (u64)text);
     if (!same(text, W("plain"))) return 27;
 

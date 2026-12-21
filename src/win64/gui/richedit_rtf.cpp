@@ -24,7 +24,7 @@ bool detect(std::string_view bytes) {
 
 namespace {
 
-enum class Destination { Text, FontTable, FontName, ColorTable, Skip, FieldInstruction };
+enum class Destination { Text, FontTable, FontName, ColorTable, Skip, FieldInstruction, Numbering, Before, After };
 
 struct Font {
     std::u16string name;
@@ -67,8 +67,11 @@ public:
                 flush_bytes();
                 end_group();
                 if (stack_.empty()) break;
+                const auto ended = state_.destination;
                 state_ = stack_.back();
                 stack_.pop_back();
+                if (ended == Destination::Numbering && state_.destination != Destination::Numbering) numbered();
+                if (stack_.empty()) break;    // what follows the document is not text
                 continue;
             }
             if (ch == '\\') {
@@ -86,6 +89,7 @@ public:
         for (std::size_t i = paragraph_start_; i < out_.text.size(); ++i) out_.paras[i] = state_.para;
         out_.last = state_.para;
         out_.last_set = para_seen_;
+        out_.last_char = state_.chars;
         return std::move(out_);
     }
 
@@ -109,6 +113,19 @@ private:
     int skipping_{};                          // characters to skip after \uN
     bool para_seen_{};
     int code_page_{1252};
+    // The {\*\pn ...} group of the paragraph numbering properties.
+    ParaFormat list_;
+    std::string before_, after_;
+
+    void numbered() {
+        auto& p = state_.para;
+        p.numbering = list_.numbering;
+        p.numbering_start = list_.numbering_start;
+        p.numbering_tab = list_.numbering_tab;
+        p.numbering_style = list_.numbering < 2 ? 0 : before_ == "(" && after_ == ")" ? 0x100 :
+                            after_ == ")" ? 0 : after_ == "." ? 0x200 : 0x300;
+        para_seen_ = true;
+    }
 
     void emit(char16_t ch) {
         if (state_.destination == Destination::FontName) {
@@ -131,7 +148,11 @@ private:
             }
             return;
         }
-        if (state_.destination == Destination::Skip || state_.destination == Destination::FieldInstruction) return;
+        if (state_.destination == Destination::Before) before_.push_back(char(b));
+        if (state_.destination == Destination::After) after_.push_back(char(b));
+        if (state_.destination != Destination::Text && state_.destination != Destination::FontName &&
+            state_.destination != Destination::FontTable) return;
+        if (!b) b = ' ';
         bytes_.push_back(char(b));
     }
 
@@ -241,8 +262,8 @@ private:
         }
         // Text-producing words.
         static const std::map<std::string, char16_t> symbols{
-            {"tab", u'\t'}, {"line", 0x0b}, {"emdash", 0x2014}, {"endash", 0x2013}, {"emspace", 0x2003},
-            {"enspace", 0x2002}, {"qmspace", 0x2005}, {"bullet", 0x2022}, {"lquote", 0x2018},
+            {"tab", u'\t'}, {"line", 0x0b}, {"emdash", 0x2014}, {"endash", 0x2013}, {"emspace", u' '},
+            {"enspace", u' '}, {"qmspace", 0x2005}, {"bullet", 0x2022}, {"lquote", 0x2018},
             {"rquote", 0x2019}, {"ldblquote", 0x201c}, {"rdblquote", 0x201d}, {"zwj", 0x200d},
             {"zwnj", 0x200c}, {"ltrmark", 0x200e}, {"rtlmark", 0x200f}, {"cell", u'\t'}};
         if (auto it = symbols.find(word); it != symbols.end()) {
@@ -254,6 +275,25 @@ private:
         if (word == "par" || word == "row" || word == "sect" || word == "page") { paragraph_mark(); return; }
         flush_bytes();
         // Destinations.
+        if (word == "pn" && state_.destination == Destination::Skip) {
+            state_.destination = Destination::Numbering;
+            list_ = {};
+            before_.clear();
+            after_.clear();
+            return;
+        }
+        if (state_.destination == Destination::Numbering) {
+            static const std::map<std::string, std::uint16_t> kinds{
+                {"pnlvlblt", 1}, {"pnlvlbody", 2}, {"pnlvlcont", 0}, {"pndec", 2}, {"pnlcltr", 3}, {"pnucltr", 4},
+                {"pnlcrm", 5}, {"pnucrm", 6}};
+            if (auto it = kinds.find(word); it != kinds.end()) list_.numbering = it->second;
+            else if (word == "pnstart") list_.numbering_start = std::uint16_t(value);
+            else if (word == "pnindent") list_.numbering_tab = std::uint16_t(value);
+            else if (word == "pntxtb") state_.destination = Destination::Before;
+            else if (word == "pntxta") state_.destination = Destination::After;
+            return;
+        }
+        if (word == "pntext") { state_.destination = Destination::Skip; return; }
         if (word == "fonttbl") { state_.destination = Destination::FontTable; return; }
         if (word == "colortbl") { state_.destination = Destination::ColorTable; colors_.clear(); return; }
         if (word == "fldinst") { state_.destination = Destination::FieldInstruction; return; }
@@ -360,9 +400,11 @@ private:
         if (word == "qr") { p.alignment = 2; return; }
         if (word == "qc") { p.alignment = 3; return; }
         if (word == "qj") { p.alignment = 4; return; }
-        if (word == "li") { p.start = int(value); return; }
+        // \li is the indent of the lines after the first, whose own indent
+        // is \li plus \fi.
+        if (word == "li") { p.start = int(value) - p.offset; return; }
         if (word == "ri") { p.right = int(value); return; }
-        if (word == "fi") { p.offset = -int(value); return; }
+        if (word == "fi") { p.start += p.offset + int(value); p.offset = -int(value); return; }
         if (word == "sb") { p.before = int(value); return; }
         if (word == "sa") { p.after = int(value); return; }
         if (word == "sl") { p.line = int(value); p.rule = value ? 4 : 0; return; }
@@ -383,7 +425,7 @@ Parsed read(std::string_view bytes, const CharFormat& base, const ParaFormat& pa
     return reader.run();
 }
 
-std::string write(const Document& document, std::size_t start, std::size_t end, const CharFormat& default_format) {
+std::string write(const Document& document, std::size_t start, std::size_t end, const CharFormat& default_format, bool final) {
     end = std::min(end, document.text.size());
     start = std::min(start, end);
     // Collect fonts and colours in first-use order.
@@ -402,6 +444,12 @@ std::string write(const Document& document, std::size_t start, std::size_t end, 
     font_index(default_format);
     for (std::size_t i = start; i < end; ++i) {
         const auto& f = document.char_table[document.chars[i]];
+        font_index(f);
+        if (!(f.effects & cfe_autocolor)) color_index(f.color);
+        if (!(f.effects & cfe_autobackcolor)) color_index(f.back);
+    }
+    if (final) {
+        const auto& f = document.char_table[document.end_char];
         font_index(f);
         if (!(f.effects & cfe_autocolor)) color_index(f.color);
         if (!(f.effects & cfe_autobackcolor)) color_index(f.back);
@@ -437,12 +485,26 @@ std::string write(const Document& document, std::size_t start, std::size_t end, 
         if (p.alignment == 2) out += "\\qr";
         else if (p.alignment == 3) out += "\\qc";
         else if (p.alignment == 4) out += "\\qj";
-        if (p.start) out += "\\li" + number(p.start);
+        if (p.start + p.offset) out += "\\li" + number(p.start + p.offset);
         if (p.right) out += "\\ri" + number(p.right);
         if (p.offset) out += "\\fi" + number(-p.offset);
         if (p.before) out += "\\sb" + number(p.before);
         if (p.after) out += "\\sa" + number(p.after);
         for (auto t : p.tabs) out += "\\tx" + number(t);
+        if (p.effects & 1) out += "\\rtlpar";
+        if (p.numbering) {
+            static constexpr const char* kinds[]{"", "\\pnlvlblt", "\\pnlvlbody\\pndec", "\\pnlvlbody\\pnlcltr",
+                                                 "\\pnlvlbody\\pnucltr", "\\pnlvlbody\\pnlcrm", "\\pnlvlbody\\pnucrm"};
+            out += std::string("{\\*\\pn") + kinds[std::min<std::size_t>(p.numbering, 6)] + "\\pnindent" + number(p.numbering_tab);
+            if (p.numbering > 1) {
+                out += "\\pnstart" + number(p.numbering_start);
+                const auto kind = p.numbering_style & 0xf00;
+                if (kind == 0x100) out += "{\\pntxtb(}";
+                if (kind == 0 || kind == 0x100) out += "{\\pntxta)}";
+                if (kind == 0x200) out += "{\\pntxta.}";
+            } else out += "{\\pntxtb\\'b7}";
+            out += "}";
+        }
     };
     auto character = [&](const CharFormat& f) {
         std::string run;
@@ -482,14 +544,25 @@ std::string write(const Document& document, std::size_t start, std::size_t end, 
         }
         character(document.char_table[document.chars[i]]);
         const auto c = document.text[i];
-        if (c == u'\r') {
+        if (const auto mark = document.mark_length(i)) {
             out += "\\par\r\n";
-            if (document.crlf && i + 1 < end && document.text[i + 1] == u'\n') ++i;
+            i += mark - 1;
             continue;
         }
+        if (c == u'\r') continue;
         if (c == u'\t') { out += "\\tab "; continue; }
         if (c == 0x0b) { out += "\\line "; continue; }
         out += ascii(std::u16string_view(&c, 1));
+    }
+    if (final) {
+        const auto& p = document.para_table[document.end_para];
+        if (!para || !(*para == p)) {
+            paragraph(p);
+            para = p;
+            current.reset();
+        }
+        character(document.char_table[document.end_char]);
+        out += "\\par\r\n";
     }
     if (!para) {
         // An empty range still describes the paragraph and default font.
