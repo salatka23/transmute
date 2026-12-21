@@ -1,0 +1,10 @@
+LIBRARY advapi32.dll
+EXPORTS
+OpenSCManagerW
+OpenServiceW
+CreateServiceW
+CloseServiceHandle
+StartServiceCtrlDispatcherW
+RegisterEventSourceW
+ReportEventW
+DeregisterEventSource

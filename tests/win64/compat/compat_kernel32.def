@@ -1,0 +1,27 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetStdHandle
+WriteFile
+ExitProcess
+SetLastError
+GetLastError
+GetPrivateProfileStringW
+GetPrivateProfileStringA
+GetPrivateProfileIntW
+GetPrivateProfileSectionW
+GetPrivateProfileSectionNamesW
+WritePrivateProfileStringW
+WritePrivateProfileStringA
+WritePrivateProfileSectionW
+GlobalAddAtomW
+GlobalFindAtomW
+GlobalGetAtomNameW
+GlobalDeleteAtom
+AddAtomA
+GetAtomNameA
+SetHandleCount
+HeapSetInformation
+GetProcessHeap
+GlobalMemoryStatus
+SetThreadExecutionState
+GetCommState

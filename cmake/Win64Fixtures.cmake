@@ -1058,6 +1058,13 @@ foreach(mode interp jit)
     set_tests_properties(win64_m6_7zip_setup_${mode} PROPERTIES TIMEOUT 260 SKIP_RETURN_CODE 77)
 endforeach()
 
+set(compat_tests "${PROJECT_SOURCE_DIR}/tests/win64/compat")
+win64_import_library(compat_kernel32 "${compat_tests}")
+win64_import_library(compat_advapi32 "${compat_tests}")
+win64_fixture(compat_kernel SOURCE "${compat_tests}/compat_kernel.c"
+    LIBS "${guest_dir}/compat_kernel32.lib" "${guest_dir}/compat_advapi32.lib" HEADERS "${api_header}")
+win64_integration(compat_kernel compat_kernel)
+
 win64_fixture(environment SOURCE "${runtime_tests}/environment.c"
     LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
