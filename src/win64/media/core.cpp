@@ -1,0 +1,370 @@
+#include "win64/media/core.hpp"
+#include "win64/media/media.hpp"
+
+#include "win64/runtime/com.hpp"
+#include "win64/runtime/text.hpp"
+
+#include <algorithm>
+#include <chrono>
+
+namespace transmute::win64::media {
+namespace {
+
+thread_local Context* active{};
+thread_local std::vector<Va> dropped; // references to release before the service returns
+
+Va query_interface(Object& self, Context& x) {
+    const auto id = x.arg(1), out = x.arg(2);
+    if (!out) return e_pointer;
+    if (!id) return e_invalid_arg;
+    if (self.outer) return x.invoke(self.outer, 0, id, out);
+    return self.query(x, x.memory.read<Guid>(id), out);
+}
+Va add_ref(Object& self, Context& x) {
+    return self.outer ? x.invoke(self.outer, 1) : self.add_ref();
+}
+Va release(Object& self, Context& x) {
+    return self.outer ? x.invoke(self.outer, 2) : x.core.release(x, self);
+}
+Va inner_query(Object& self, Context& x) {
+    if (!x.arg(2)) return e_pointer;
+    const auto id = x.id(1);
+    if (id != iid_unknown) return self.query(x, id, x.arg(2));
+    self.add_ref();
+    x.memory.write(x.arg(2), x.arg(0));
+    return s_ok;
+}
+Va inner_add_ref(Object& self, Context&) { return self.add_ref(); }
+Va inner_release(Object& self, Context& x) { return x.core.release(x, self); }
+
+constexpr Method unknown_methods[] = {
+    {"QueryInterface", query_interface}, {"AddRef", add_ref}, {"Release", release}
+};
+constexpr Method inner_methods[] = {
+    {"QueryInterface", inner_query}, {"AddRef", inner_add_ref}, {"Release", inner_release}
+};
+// The IUnknown an aggregate gives its outer object.
+const Interface inner_unknown{"InnerUnknown", iid_unknown, nullptr, {}};
+
+struct Locked {
+    std::mutex& mutex;
+    explicit Locked(std::mutex& m) : mutex(m) { mutex.lock(); }
+    ~Locked() { mutex.unlock(); }
+};
+struct Unlocked {
+    std::mutex& mutex;
+    Context* saved;
+    explicit Unlocked(std::mutex& m) : mutex(m), saved(std::exchange(active, nullptr)) { mutex.unlock(); }
+    ~Unlocked() { mutex.lock(); active = saved; }
+};
+
+} // namespace
+
+Context* current() noexcept { return active; }
+
+// ---- References --------------------------------------------------------
+
+Ptr Ptr::add(Context& x, Va borrowed) {
+    if (borrowed) x.add_ref(borrowed);
+    return take(borrowed);
+}
+
+void Ptr::reset() noexcept {
+    if (const auto p = std::exchange(p_, 0); p && active) dropped.push_back(p);
+}
+
+// ---- Objects -----------------------------------------------------------
+
+Va Object::pointer(const Interface& type) const {
+    for (std::size_t i = 1; i < faces_.size(); ++i)
+        for (const auto* t = faces_[i]; t; t = t->base)
+            if (t == &type) return block_ + 8 * i;
+    return 0;
+}
+
+Dword Object::query(Context& x, const Guid& id, Va out) {
+    if (!out) return e_pointer;
+    x.memory.write(out, Va{});
+    for (std::size_t i = 1; i < faces_.size(); ++i) {
+        if (!offers(*faces_[i])) continue;
+        bool match = id == iid_unknown && i == 1;
+        for (const auto* t = faces_[i]; t && !match; t = t->base) match = t->id == id;
+        if (!match) continue;
+        const auto pointer = block_ + 8 * i;
+        if (outer && !counts_inner()) x.invoke(outer, 1);
+        else ++references_;
+        x.memory.write(out, pointer);
+        return s_ok;
+    }
+    return Dword(query_other(x, id, out));
+}
+
+void Core::attach(const std::shared_ptr<Object>& object) {
+    auto& o = *object;
+    o.faces_ = o.interfaces();
+    o.faces_.insert(o.faces_.begin(), &inner_unknown);
+    o.block_ = vm.allocate(8 * o.faces_.size(), true);
+    if (!o.block_) throw std::bad_alloc();
+    for (std::size_t i = 0; i < o.faces_.size(); ++i) {
+        memory.write(o.block_ + 8 * i, vtable(*o.faces_[i]));
+        objects_[o.block_ + 8 * i] = {object, unsigned(i)};
+    }
+}
+
+Object* Core::find(Va pointer, unsigned* face) const {
+    const auto it = objects_.find(pointer);
+    if (it == objects_.end()) return nullptr;
+    if (face) *face = it->second.second;
+    return it->second.first.get();
+}
+
+std::shared_ptr<Object> Core::share(Va pointer) const {
+    const auto it = objects_.find(pointer);
+    return it == objects_.end() ? nullptr : it->second.first;
+}
+
+Dword Core::release(Context& x, Object& object) {
+    if (!object.references_) return 0;
+    if (--object.references_) return object.references_;
+    const auto keep = object.shared_from_this();
+    // Calls made while closing may take and drop references of their own.
+    object.references_ = 0x40000000;
+    object.closing(x);
+    object.references_ = 0;
+    for (std::size_t i = 0; i < object.faces_.size(); ++i) objects_.erase(object.block_ + 8 * i);
+    vm.release(object.block_);
+    return 0;
+}
+
+Va Core::vtable(const Interface& type) {
+    auto& table = vtables_[&type];
+    if (table) return table;
+    std::vector<std::pair<std::string, Method>> entries;
+    const auto collect = [&](auto&& self, const Interface& t) -> void {
+        if (t.base) self(self, *t.base);
+        for (const auto& m : t.methods) entries.emplace_back("MEDIA:" + std::string(t.name) + '.' + std::string(m.name), m);
+    };
+    for (const auto& m : &type == &inner_unknown ? inner_methods : unknown_methods)
+        entries.emplace_back((&type == &inner_unknown ? "MEDIA:InnerUnknown." : "MEDIA:IUnknown.") + std::string(m.name), m);
+    collect(collect, type);
+    const auto address = vm.allocate(8 * entries.size(), true);
+    if (!address) throw std::bad_alloc();
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        methods_.insert(entries[i]);
+        memory.write(address + 8 * i, service("media", entries[i].first));
+    }
+    return table = address;
+}
+
+const Method* Core::method(Name name) const {
+    const auto it = methods_.find(std::string(name));
+    return it == methods_.end() ? nullptr : &it->second;
+}
+
+Va Core::service(Name library, Name name) {
+    auto& address = services_[std::string(library) + '!' + std::string(name)];
+    if (!address) address = register_service(library, name);
+    return address;
+}
+
+// ---- Context -----------------------------------------------------------
+
+Va Context::guest(Va target, std::span<const Va> args) {
+    Unlocked unlocked(core.mutex);
+    return call.callback(target, args);
+}
+
+std::u16string Context::text(Va address, bool wide) const {
+    return wide ? call.wide(address) : Text::decode_bytes(ansi_page, call.narrow(address));
+}
+
+Dword Context::query(Va object, const Guid& id, Ptr& out) {
+    out.reset();
+    Scratch cell(*this, 24);
+    memory.write(cell + 8, id);
+    const auto hr = Dword(invoke(object, 0, cell + 8, cell));
+    if (!failed(hr)) out = Ptr::take(memory.read<Va>(cell));
+    return hr;
+}
+
+void Context::add_ref(Va object) {
+    if (auto* ours = core.find(object); ours && !ours->outer) ours->add_ref();
+    else invoke(object, 1);
+}
+
+void Context::release(Va object) {
+    if (auto* ours = core.find(object); ours && !ours->outer) core.release(*this, *ours);
+    else invoke(object, 2);
+}
+
+Va Context::give(Va out, const std::shared_ptr<Object>& object, const Interface& type) {
+    memory.write(out, object->pointer(type));
+    return s_ok;
+}
+
+Dword Context::give(Va out, const std::shared_ptr<Object>& object, const Guid& id) {
+    const auto hr = object->query(*this, id, out);
+    core.release(*this, *object);
+    return hr;
+}
+
+Va Context::spawn(std::function<void(Context&)> body) {
+    const auto token = core.next_token++;
+    core.jobs[token] = std::move(body);
+    const auto thread = kernel("CreateThread", 0, 0, core.service("media", "MEDIA:Thread"), token, 0, 0);
+    if (!thread) core.jobs.erase(token);
+    return thread;
+}
+
+Va Context::task_alloc(std::size_t size) {
+    const auto p = system("ole32.dll", "CoTaskMemAlloc", size);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void Context::task_free(Va address) { system("ole32.dll", "CoTaskMemFree", address); }
+Va Context::task_string(std::u16string_view text) {
+    const auto p = task_alloc(2 * text.size() + 2);
+    memory.write(p, text.data(), 2 * text.size());
+    memory.write<char16_t>(p + 2 * text.size(), 0);
+    return p;
+}
+
+Scratch::Scratch(VirtualMemory& vm, std::size_t size) : vm_(&vm), address_(vm.allocate(size, true)) {
+    if (!address_) throw std::bad_alloc();
+}
+Scratch::Scratch(Context& x, std::size_t size) : Scratch(x.core.vm, size) {}
+
+std::u16string widen(Name text) { return {text.begin(), text.end()}; }
+
+Dword now_ms() {
+    using namespace std::chrono;
+    return Dword(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+void put_text(Memory& m, Va out, std::size_t limit, std::u16string_view text, bool wide) {
+    if (!out || !limit) return;
+    if (wide) {
+        text = text.substr(0, limit - 1);
+        m.write(out, text.data(), 2 * text.size());
+        m.write<char16_t>(out + 2 * text.size(), 0);
+    } else {
+        const auto bytes = Text::encode_bytes(ansi_page, text).substr(0, limit - 1);
+        m.write(out, bytes.data(), bytes.size());
+        m.write<char>(out + bytes.size(), 0);
+    }
+}
+
+namespace {
+
+std::span<const std::span<const Export>> export_tables() {
+    static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports()};
+    return tables;
+}
+std::span<const std::span<const Class>> class_tables() {
+    static const std::array tables{avifile_classes()};
+    return tables;
+}
+
+const Export* find_export(Name library, Name name) {
+    static const auto index = [] {
+        std::unordered_map<std::string, const Export*> map;
+        for (const auto table : export_tables())
+            for (const auto& e : table) map.emplace(std::string(e.library) + '!' + std::string(e.name), &e);
+        return map;
+    }();
+    const auto it = index.find(std::string(library) + '!' + std::string(name));
+    return it == index.end() ? nullptr : it->second;
+}
+
+} // namespace
+} // namespace transmute::win64::media
+
+namespace transmute::win64 {
+using namespace media;
+
+struct Media::Impl : Core {
+    using Core::Core;
+
+    // Runs `body` as a service: under the lock, then with the references it dropped released.
+    template<class F> Va serve(Call& call, F body) {
+        Locked locked(mutex);
+        Context x(*this, call);
+        struct Scope {
+            Context* saved;
+            std::vector<Va> pending;
+            explicit Scope(Context& c) : saved(std::exchange(active, &c)), pending(std::exchange(dropped, {})) {}
+            ~Scope() { active = saved; dropped = std::move(pending); }
+        } scope(x);
+        const Va result = body(x);
+        while (!dropped.empty()) {
+            const auto p = dropped.back();
+            dropped.pop_back();
+            x.release(p);
+        }
+        return result;
+    }
+};
+
+Media::Media(Memory& memory, VirtualMemory& vm) : impl_(std::make_unique<Impl>(memory, vm)) {}
+Media::~Media() = default;
+
+void Media::bind(std::function<Va(Name, Name)> register_service) { impl_->register_service = std::move(register_service); }
+
+bool Media::system_library(Name library) {
+    constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll"};
+    return std::ranges::find(names, library) != std::end(names);
+}
+
+bool Media::exported(Name library, Name name) { return find_export(library, name); }
+
+Name Media::ordinal(Name library, unsigned number) {
+    for (const auto table : export_tables())
+        for (const auto& e : table)
+            if (e.ordinal == number && e.library == library) return e.name;
+    return {};
+}
+
+void Media::add_classes(Com& com) {
+    for (const auto table : class_tables())
+        for (const auto& c : table)
+            com.add_aggregate_class(c.id, [this, &c](Call& call, const Guid& iid, Va outer, Va out) {
+                return unsigned(impl_->serve(call, [&](Context& x) -> Va {
+                    const auto object = c.create(x);
+                    if (!object) return e_out_of_memory;
+                    object->outer = outer;
+                    if (!object->outer) return x.give(out, object, iid);
+                    if (iid == iid_unknown) { // the inner IUnknown takes the first reference
+                        x.memory.write(out, object->block());
+                        return s_ok;
+                    }
+                    x.core.release(x, *object);
+                    return class_no_aggregation;
+                }));
+            });
+}
+
+std::optional<Va> Media::dispatch(Name library, Name name, Call& call) {
+    if (name.starts_with("MEDIA:")) {
+        return impl_->serve(call, [&](Context& x) -> Va {
+            if (name == "MEDIA:Thread") {
+                const auto it = x.core.jobs.find(x.arg(0));
+                if (it == x.core.jobs.end()) return 0;
+                const auto body = std::move(it->second);
+                x.core.jobs.erase(it);
+                body(x);
+                return 0;
+            }
+            const auto* method = x.core.method(name);
+            const auto self = x.core.share(x.arg(0));
+            // A late Release of a dead object is a common program error.
+            if (!self) return name.ends_with(".Release") ? Va{0xffffffff} : name.ends_with(".AddRef") ? Va{} : Va{e_pointer};
+            if (!method || !method->call) return e_not_impl;
+            return method->call(*self, x);
+        });
+    }
+    const auto* e = find_export(library, name);
+    if (!e) return std::nullopt;
+    return impl_->serve(call, [&](Context& x) { return e->call(x); });
+}
+
+} // namespace transmute::win64

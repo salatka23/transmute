@@ -113,6 +113,8 @@ Runtime::Runtime(Launch options)
     graphics_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     for (const auto& id : Graphics::classes())
         com_.add_class(id,[this,id](Call&, const Graphics::ClassId& iid, Va out) { return graphics_.create(id,iid,out); });
+    media_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
+    media_.add_classes(com_);
     vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
     vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                 std::span<const std::byte> data) {
@@ -533,6 +535,14 @@ void Runtime::dispatch(GuestThread& t) {
             static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
             static_cast<unsigned long long>(*result));
         if (!t.exited) t.complete(*result);
+        return;
+    }
+    if (service.media) {
+        const auto result = media_.dispatch(service.library,name,call);
+        if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+            static_cast<unsigned long long>(result.value_or(0)));
+        if (!t.exited) t.complete(result.value_or(0));
         return;
     }
     // Kernel handle services addressed to a host socket.

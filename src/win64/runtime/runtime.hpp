@@ -9,6 +9,7 @@
 #include "win64/graphics/gl.hpp"
 #include "win64/graphics/devices.hpp"
 #include "win64/graphics/vulkan.hpp"
+#include "win64/media/media.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/function_tables.hpp"
@@ -128,6 +129,7 @@ private:
     struct Service {
         std::string library, name;
         bool unavailable{};
+        bool media{}; // served by Media, see media/
     };
 
     Launch options_;
@@ -169,6 +171,7 @@ private:
     Digests digests_;
     Graphics graphics_{memory_,vm_};
     Vulkan vulkan_{memory_,vm_};
+    Media media_{memory_,vm_};
     std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;
     ProcessStats stats_;

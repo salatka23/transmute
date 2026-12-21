@@ -72,6 +72,7 @@ def add_survey_cases():
         "python313": ("survey/python313", "python.exe", ["-c", py], 60, False),
         "notepad4": ("survey/notepad4", "Notepad4.exe", [], 40, True),
         "mpchc": ("survey/mpchc", "mpc-hc64.exe", [], 60, True),
+        "virtualdub": ("survey/virtualdub", "Veedub64.exe", [], 60, True),
         "sqlitebrowser": ("survey/sqlitebrowser", "DB Browser for SQLite.exe", [], 90, True),
         "ditto": ("survey/ditto/Ditto", "Ditto.exe", [], 40, True),
         "sqlite3": ("census/sqlite", "sqlite3.exe", ["-version"], 30, False),

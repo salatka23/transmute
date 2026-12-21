@@ -94,4 +94,7 @@ fetch flameshot "$gh/flameshot-org/flameshot/releases/download/v15.0.0/flameshot
     c07506aafb5a4af6a31177b9e4d001f6d14abbb112dd43a21ff7e636f9958a95 zip
 fetch qview "$gh/jurplel/qView/releases/download/7.1/qView-7.1-win64.zip" \
     dce9dc09be15c003d5bf4a73971b7e66790c66692db163813b9f266341bcaa25 zip
+# Multimedia programs (feat/media-dlls).
+fetch virtualdub https://downloads.sourceforge.net/project/virtualdub/virtualdub-win/1.10.4.35491/VirtualDub-1.10.4-AMD64.zip \
+    9bf4df3de27b204c5dd4feaf7f72cd4d7e025d72bb46f39daf0587da4a824e5b zip
 echo "survey programs ready in $dir"

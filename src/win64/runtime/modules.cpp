@@ -58,7 +58,7 @@ bool system_library(std::string_view name) {
         "winmm.dll", "bcrypt.dll", "bcryptprimitives.dll", "ws2_32.dll", "dbghelp.dll", "crypt32.dll",
         "wintrust.dll", "sensapi.dll", "wininet.dll", "winhttp.dll", "imm32.dll", "msimg32.dll",
         "uxtheme.dll", "dwmapi.dll", "dwrite.dll", "d2d1.dll", "gdiplus.dll", "d3d11.dll", "dxgi.dll", "d3d9.dll", "d3d8.dll", "ddraw.dll", "ddrawex.dll", "psapi.dll",
-        "iphlpapi.dll", "userenv.dll", "secur32.dll", "avicap32.dll", "avifil32.dll",
+        "iphlpapi.dll", "userenv.dll", "secur32.dll", "avicap32.dll",
         "glu32.dll", "opengl32.dll", "shfolder.dll", "vcomp120.dll", "mscoree.dll",
         // Present on every supported Windows release. Imports bind to
         // services or to traps that report the exact name at first use.
@@ -74,7 +74,7 @@ bool system_library(std::string_view name) {
         "vulkan-1.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native) ||
-        Devices::system_library(name);
+        Devices::system_library(name) || Media::system_library(name);
 }
 
 // Local clean-room services handle these public automation entry points.
@@ -426,6 +426,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         name = helpers[ordinal - 410];
     }
     if (name.empty()) name = SystemServices::ordinal(library,ordinal);
+    if (name.empty()) name = Media::ordinal(library,ordinal);
     if (name.empty()) name = "#" + std::to_string(ordinal);
     ImportBinding::Kind kind;
     if (!system_library(library)) kind = ImportBinding::External;
@@ -485,7 +486,8 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
     if (services_.size() >= (return_pc-service_base)/16)
         throw std::runtime_error("Win64 service table exhausted");
     const Va address = service_base + 16 * services_.size();
-    services_.emplace(address,Service{std::string(library),std::string(name),unavailable});
+    services_.emplace(address,Service{std::string(library),std::string(name),unavailable,
+        library=="media" || (!unavailable && Media::exported(library,name))});
     return address;
 }
 

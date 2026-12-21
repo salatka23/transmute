@@ -137,6 +137,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (crt_extra_export(library,name)) return true;
     if (cxx_support_export(library,name)) return true;
     if (auto owner=Gl::owner(name); !owner.empty()) return Gl::exported(library,name);
+    if (Media::exported(library,name)) return true;
     if (Devices::owns(library)) return Devices::exported(library,name);
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";

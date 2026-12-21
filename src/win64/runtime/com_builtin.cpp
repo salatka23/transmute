@@ -20,7 +20,8 @@ constexpr std::string_view prefix="COM.Factory.";
 // or host pointers are visible to the caller.
 struct Com::BuiltinClasses {
     struct Entry {
-        Constructor create;
+        AggregateConstructor create;
+        bool aggregates{};
         unsigned locks{};
     };
     struct Factory {
@@ -82,12 +83,12 @@ struct Com::BuiltinClasses {
             const auto out=c.arg(3);
             if (!out) return bad_pointer;
             m.write<Va>(out,0);
-            if (c.arg(1)) return no_aggregation;
+            if (c.arg(1) && !object->entry.aggregates) return no_aggregation;
             const auto iid=m.read<Guid>(c.arg(2));
             // Constructors may call a guest interface or start another
             // activation. Keep the factory alive without holding its lock.
             lock.unlock();
-            return object->entry.create(c,iid,out);
+            return object->entry.create(c,iid,c.arg(1),out);
         }
         if (name=="4") {
             auto& count=object->entry.locks;
@@ -109,7 +110,12 @@ void Com::bind_classes(const RegisterService& service) {
 
 void Com::add_class(const Guid& clsid,Constructor creator) {
     // All registrations are complete before the first guest instruction.
-    builtins_->classes.emplace(clsid,BuiltinClasses::Entry{std::move(creator)});
+    builtins_->classes.emplace(clsid,BuiltinClasses::Entry{
+        [creator=std::move(creator)](Call& c,const Guid& iid,Va,Va out) { return creator(c,iid,out); }});
+}
+
+void Com::add_aggregate_class(const Guid& clsid,AggregateConstructor creator) {
+    builtins_->classes.emplace(clsid,BuiltinClasses::Entry{std::move(creator),true});
 }
 
 Va Com::builtin_entry(const Guid& clsid) const {

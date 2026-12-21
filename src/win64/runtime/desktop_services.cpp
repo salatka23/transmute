@@ -69,8 +69,6 @@ Va project(Call& c,bool inverse) {
 
 std::string_view DesktopServices::owner(std::string_view name) {
     if (name=="gluProject" || name=="gluUnProject") return "glu32.dll";
-    if (name=="AVIFileInit" || name=="AVIFileExit" || name=="AVIFileOpenA" || name=="AVIFileOpenW")
-        return "avifil32.dll";
     if (name=="capGetDriverDescriptionA" || name=="capGetDriverDescriptionW") return "avicap32.dll";
     if (name=="omp_get_num_threads" || name=="omp_get_max_threads" || name=="omp_get_num_procs" ||
         name=="omp_get_thread_num" || name=="omp_get_wtime" || name=="omp_in_parallel") return "vcomp120.dll";
@@ -82,17 +80,6 @@ std::optional<Va> DesktopServices::dispatch(std::string_view name,Call& c) {
     if (library.empty()) return std::nullopt;
     if (library=="glu32.dll") return project(c,name=="gluUnProject");
     if (library=="avicap32.dll") return 0;
-    if (library=="avifil32.dll") {
-        if (name=="AVIFileInit") { ++avi_users_; return 0; }
-        if (name=="AVIFileExit") {
-            auto n=avi_users_.load();
-            while (n && !avi_users_.compare_exchange_weak(n,n-1)) {}
-            return 0;
-        }
-        if (!c.arg(0)) return 0x80070057u;
-        c.memory.write<Va>(c.arg(0),0);
-        return avi_users_.load() ? 0x80044065u : 0x800401f0u; // AVIERR_UNSUPPORTED or uninitialized.
-    }
     // Only serial OpenMP regions are currently supported. The number of
     // virtual processors and the size of the active team are distinct.
     if (name=="omp_get_num_threads" || name=="omp_get_max_threads") return 1;

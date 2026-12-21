@@ -140,6 +140,11 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/thread_pool.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
     "-framework Network" "-framework Security" "-framework CoreFoundation")
+# Video for Windows, the audio compression manager and the other media DLLs.
+target_sources(win64_runtime PRIVATE
+    src/win64/media/core.cpp src/win64/media/dib.cpp src/win64/media/video_codecs.cpp src/win64/media/audio_codecs.cpp
+    src/win64/media/vfw.cpp src/win64/media/drawdib.cpp src/win64/media/acm.cpp src/win64/media/guest_file.cpp src/win64/media/avi.cpp src/win64/media/avifile.cpp)
+target_link_libraries(win64_runtime PRIVATE "-framework AudioToolbox")
 # GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)
