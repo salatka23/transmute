@@ -480,6 +480,10 @@ void PeReader::exceptions() {
         const auto start = number<Rva>(table, i);
         const auto end = number<Rva>(table, i + 4);
         const auto unwind = number<Rva>(table, i + 8);
+        // GNU ld keeps the slots of garbage-collected functions as empty
+        // [0,0) entries at the front of the sorted table. They never match
+        // a PC, so the lookup's binary search passes over them.
+        if (!start && !end && !prior_end) continue;
         if (start >= end || start < prior_end ||
             !(section_rights(section(start, end - start, "exception function")) & Execute))
             fail("invalid exception function range");
