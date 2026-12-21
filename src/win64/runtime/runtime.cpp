@@ -584,6 +584,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && security_export(service.library,name)) result = security_api(name,call);
     if (!result && kernel_extra_export(service.library,name)) result = kernel_extra_api(name,call,t);
     if (!result) result = system_extra_api(service.library,name,call,t);
+    if (!result) result = app_api(service.library,name,call,t);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Devices::owns(service.library)) result = devices_.dispatch(service.library,name,call);

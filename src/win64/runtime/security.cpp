@@ -44,6 +44,9 @@ constexpr Name security_names[]{
     "ConvertStringSecurityDescriptorToSecurityDescriptorA",
     "ConvertSecurityDescriptorToStringSecurityDescriptorW",
     "ConvertSecurityDescriptorToStringSecurityDescriptorA","OpenProcessToken",
+    "BuildTrusteeWithSidW","BuildTrusteeWithSidA","BuildTrusteeWithNameW","BuildTrusteeWithNameA",
+    "GetTrusteeFormW","GetTrusteeFormA","GetTrusteeTypeW","GetTrusteeTypeA",
+    "GetTrusteeNameW","GetTrusteeNameA",
 };
 
 // Functions that return a Win32 error code instead of BOOL + last error.
@@ -589,6 +592,23 @@ std::optional<Va> Runtime::security_api(std::string_view name, Call& c) {
         return 0;
     };
 
+    // TRUSTEE: {pMultipleTrustee, MultipleTrusteeOperation, TrusteeForm,
+    // TrusteeType, ptstrName}; the SID or name is referenced, not copied.
+    if (name.starts_with("BuildTrusteeWith")) {
+        if (!c.arg(0)) return 0;
+        m.write<Va>(c.arg(0),0);
+        m.write<std::uint32_t>(c.arg(0)+8,0);  // NO_MULTIPLE_TRUSTEE
+        m.write<std::uint32_t>(c.arg(0)+12,name.starts_with("BuildTrusteeWithSid") ? 0 : 1); // TRUSTEE_IS_SID/NAME
+        m.write<std::uint32_t>(c.arg(0)+16,0); // TRUSTEE_IS_UNKNOWN
+        m.write<Va>(c.arg(0)+24,c.arg(1));
+        return 0;
+    }
+    if (name.starts_with("GetTrustee")) {
+        if (!c.arg(0)) return 0;
+        if (name.starts_with("GetTrusteeForm")) return m.read<std::uint32_t>(c.arg(0)+12);
+        if (name.starts_with("GetTrusteeType")) return m.read<std::uint32_t>(c.arg(0)+16);
+        return m.read<Va>(c.arg(0)+24);
+    }
     try {
         if (name == "OpenProcessToken") {
             // Every guest process runs as the same account, so a token for

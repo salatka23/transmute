@@ -3012,8 +3012,101 @@ GdiPlus::~GdiPlus() = default;
 
 void GdiPlus::bind(RegisterService service) { impl_->service = std::move(service); }
 
+// The rest of the documented flat API. Each function returns the GDI+
+// status NotImplemented, so programs that resolve the whole table at
+// startup (wxWidgets loads about 600 entry points) can run, and a call
+// reports the failure instead of trapping.
+constexpr std::string_view not_implemented[]{
+    "GdipAddPathClosedCurve", "GdipAddPathClosedCurve2", "GdipAddPathClosedCurve2I",
+    "GdipAddPathClosedCurveI", "GdipAddPathCurve", "GdipAddPathCurve2", "GdipAddPathCurve2I",
+    "GdipAddPathCurve3", "GdipAddPathCurve3I", "GdipAddPathCurveI", "GdipAddPathString",
+    "GdipAddPathStringI", "GdipBeginContainer", "GdipBeginContainer2", "GdipBeginContainerI",
+    "GdipClearPathMarkers", "GdipCloneCustomLineCap", "GdipComment", "GdipCreateAdjustableArrowCap",
+    "GdipCreateBitmapFromDirectDrawSurface", "GdipCreateBitmapFromResource", "GdipCreateCachedBitmap",
+    "GdipCreateCustomLineCap", "GdipCreateFromHWNDICM", "GdipCreateLineBrushFromRectWithAngle",
+    "GdipCreateLineBrushFromRectWithAngleI", "GdipCreateMetafileFromEmf", "GdipCreateMetafileFromFile",
+    "GdipCreateMetafileFromStream", "GdipCreateMetafileFromWmf", "GdipCreateMetafileFromWmfFile",
+    "GdipCreatePathGradient", "GdipCreatePathGradientFromPath", "GdipCreatePathGradientI",
+    "GdipCreatePathIter", "GdipCreateRegionRgnData", "GdipCreateStreamOnFile", "GdipCreateTexture",
+    "GdipCreateTexture2", "GdipCreateTexture2I", "GdipCreateTextureIA", "GdipCreateTextureIAI",
+    "GdipDeleteCachedBitmap", "GdipDeleteCustomLineCap", "GdipDeletePathIter",
+    "GdipDeletePrivateFontCollection", "GdipDrawBeziers", "GdipDrawBeziersI", "GdipDrawCachedBitmap",
+    "GdipDrawClosedCurve", "GdipDrawClosedCurve2", "GdipDrawClosedCurve2I", "GdipDrawClosedCurveI",
+    "GdipDrawCurve", "GdipDrawCurve2", "GdipDrawCurve2I", "GdipDrawCurve3", "GdipDrawCurve3I",
+    "GdipDrawCurveI", "GdipDrawDriverString", "GdipDrawImagePoints", "GdipDrawImagePointsI",
+    "GdipDrawImagePointsRect", "GdipDrawImagePointsRectI", "GdipEndContainer",
+    "GdipEnumerateMetafileDestPoint", "GdipEnumerateMetafileDestPointI", "GdipEnumerateMetafileDestPoints",
+    "GdipEnumerateMetafileDestPointsI", "GdipEnumerateMetafileDestRect", "GdipEnumerateMetafileDestRectI",
+    "GdipEnumerateMetafileSrcRectDestPoint", "GdipEnumerateMetafileSrcRectDestPointI",
+    "GdipEnumerateMetafileSrcRectDestPoints", "GdipEnumerateMetafileSrcRectDestPointsI",
+    "GdipEnumerateMetafileSrcRectDestRect", "GdipEnumerateMetafileSrcRectDestRectI", "GdipFillClosedCurve",
+    "GdipFillClosedCurve2", "GdipFillClosedCurve2I", "GdipFillClosedCurveI",
+    "GdipGetAdjustableArrowCapFillState", "GdipGetAdjustableArrowCapHeight",
+    "GdipGetAdjustableArrowCapMiddleInset", "GdipGetAdjustableArrowCapWidth", "GdipGetAllPropertyItems",
+    "GdipGetCustomLineCapBaseCap", "GdipGetCustomLineCapBaseInset", "GdipGetCustomLineCapStrokeCaps",
+    "GdipGetCustomLineCapStrokeJoin", "GdipGetCustomLineCapType", "GdipGetCustomLineCapWidthScale",
+    "GdipGetEncoderParameterList", "GdipGetFontCollectionFamilyCount", "GdipGetFontCollectionFamilyList",
+    "GdipGetHemfFromMetafile", "GdipGetImageAttributesAdjustedPalette", "GdipGetLineBlend",
+    "GdipGetLineBlendCount", "GdipGetLineGammaCorrection", "GdipGetLinePresetBlend",
+    "GdipGetLinePresetBlendCount", "GdipGetLineRect", "GdipGetLineRectI", "GdipGetLineTransform",
+    "GdipGetLineWrapMode", "GdipGetMetafileDownLevelRasterizationLimit", "GdipGetMetafileHeaderFromEmf",
+    "GdipGetMetafileHeaderFromFile", "GdipGetMetafileHeaderFromMetafile", "GdipGetMetafileHeaderFromStream",
+    "GdipGetNearestColor", "GdipGetPathData", "GdipGetPathGradientBlend", "GdipGetPathGradientBlendCount",
+    "GdipGetPathGradientCenterColor", "GdipGetPathGradientCenterPoint", "GdipGetPathGradientCenterPointI",
+    "GdipGetPathGradientFocusScales", "GdipGetPathGradientGammaCorrection", "GdipGetPathGradientPath",
+    "GdipGetPathGradientPointCount", "GdipGetPathGradientPresetBlend", "GdipGetPathGradientPresetBlendCount",
+    "GdipGetPathGradientRect", "GdipGetPathGradientRectI", "GdipGetPathGradientSurroundColorCount",
+    "GdipGetPathGradientSurroundColorsWithCount", "GdipGetPathGradientTransform",
+    "GdipGetPathGradientWrapMode", "GdipGetPathLastPoint", "GdipGetPenCompoundArray",
+    "GdipGetPenCompoundCount", "GdipGetPenCustomEndCap", "GdipGetPenCustomStartCap", "GdipGetPenDashArray",
+    "GdipGetPenDashCap197819", "GdipGetPenDashCount", "GdipGetPenDashOffset", "GdipGetPenEndCap",
+    "GdipGetPenFillType", "GdipGetPenLineJoin", "GdipGetPenMiterLimit", "GdipGetPenMode",
+    "GdipGetPenStartCap", "GdipGetPenTransform", "GdipGetRegionData", "GdipGetRegionDataSize",
+    "GdipGetRegionScans", "GdipGetRegionScansCount", "GdipGetRegionScansI", "GdipGetRenderingOrigin",
+    "GdipGetStringFormatDigitSubstitution", "GdipGetStringFormatTabStopCount", "GdipGetStringFormatTabStops",
+    "GdipGetTextContrast", "GdipGetTextureImage", "GdipGetTextureTransform", "GdipGetTextureWrapMode",
+    "GdipImageForceValidation", "GdipIsEqualRegion", "GdipIsMatrixEqual", "GdipIsOutlineVisiblePathPoint",
+    "GdipIsOutlineVisiblePathPointI", "GdipIsVisibleClipEmpty", "GdipIsVisiblePoint", "GdipIsVisiblePointI",
+    "GdipIsVisibleRect", "GdipIsVisibleRectI", "GdipIsVisibleRegionRect", "GdipIsVisibleRegionRectI",
+    "GdipMeasureDriverString", "GdipMultiplyLineTransform", "GdipMultiplyPathGradientTransform",
+    "GdipMultiplyPenTransform", "GdipMultiplyTextureTransform", "GdipNewInstalledFontCollection",
+    "GdipNewPrivateFontCollection", "GdipPathIterCopyData", "GdipPathIterEnumerate", "GdipPathIterGetCount",
+    "GdipPathIterGetSubpathCount", "GdipPathIterHasCurve", "GdipPathIterIsValid", "GdipPathIterNextMarker",
+    "GdipPathIterNextMarkerPath", "GdipPathIterNextPathType", "GdipPathIterNextSubpath",
+    "GdipPathIterNextSubpathPath", "GdipPathIterRewind", "GdipPlayMetafileRecord", "GdipPrivateAddFontFile",
+    "GdipPrivateAddMemoryFont", "GdipRecordMetafile", "GdipRecordMetafileFileName",
+    "GdipRecordMetafileFileNameI", "GdipRecordMetafileI", "GdipRecordMetafileStream",
+    "GdipRecordMetafileStreamI", "GdipResetImageAttributes", "GdipResetLineTransform",
+    "GdipResetPageTransform", "GdipResetPathGradientTransform", "GdipResetPenTransform",
+    "GdipResetTextureTransform", "GdipReversePath", "GdipRotateLineTransform",
+    "GdipRotatePathGradientTransform", "GdipRotatePenTransform", "GdipRotateTextureTransform", "GdipSaveAdd",
+    "GdipSaveAddImage", "GdipScaleLineTransform", "GdipScalePathGradientTransform", "GdipScalePenTransform",
+    "GdipScaleTextureTransform", "GdipSetAdjustableArrowCapFillState", "GdipSetAdjustableArrowCapHeight",
+    "GdipSetAdjustableArrowCapMiddleInset", "GdipSetAdjustableArrowCapWidth", "GdipSetClipHrgn",
+    "GdipSetCustomLineCapBaseCap", "GdipSetCustomLineCapBaseInset", "GdipSetCustomLineCapStrokeCaps",
+    "GdipSetCustomLineCapStrokeJoin", "GdipSetCustomLineCapWidthScale",
+    "GdipSetImageAttributesCachedBackground", "GdipSetImageAttributesGamma", "GdipSetImageAttributesNoOp",
+    "GdipSetImageAttributesOutputChannel", "GdipSetImageAttributesOutputChannelColorProfile",
+    "GdipSetImageAttributesRemapTable", "GdipSetImageAttributesThreshold",
+    "GdipSetImageAttributesToIdentity", "GdipSetLineBlend", "GdipSetLineGammaCorrection",
+    "GdipSetLineLinearBlend", "GdipSetLinePresetBlend", "GdipSetLineSigmaBlend", "GdipSetLineTransform",
+    "GdipSetLineWrapMode", "GdipSetMetafileDownLevelRasterizationLimit", "GdipSetPathGradientBlend",
+    "GdipSetPathGradientCenterColor", "GdipSetPathGradientCenterPoint", "GdipSetPathGradientCenterPointI",
+    "GdipSetPathGradientFocusScales", "GdipSetPathGradientGammaCorrection", "GdipSetPathGradientLinearBlend",
+    "GdipSetPathGradientPath", "GdipSetPathGradientPresetBlend", "GdipSetPathGradientSigmaBlend",
+    "GdipSetPathGradientSurroundColorsWithCount", "GdipSetPathGradientTransform",
+    "GdipSetPathGradientWrapMode", "GdipSetPathMarker", "GdipSetPenCompoundArray", "GdipSetPenCustomEndCap",
+    "GdipSetPenCustomStartCap", "GdipSetPenDashCap197819", "GdipSetPenDashOffset", "GdipSetPenMode",
+    "GdipSetPenTransform", "GdipSetPenUnit", "GdipSetStringFormatDigitSubstitution",
+    "GdipSetStringFormatTabStops", "GdipSetTextureTransform", "GdipSetTextureWrapMode", "GdipTestControl",
+    "GdipTransformPoints", "GdipTransformPointsI", "GdipTransformRegion", "GdipTranslateLineTransform",
+    "GdipTranslatePathGradientTransform", "GdipTranslatePenTransform", "GdipTranslateTextureTransform",
+    "GdipVectorTransformMatrixPointsI", "GdipWarpPath", "GdipWidenPath",
+};
+
 bool GdiPlus::supports(std::string_view name) {
-    return std::ranges::find(names, name) != std::end(names);
+    return std::ranges::find(names, name) != std::end(names) ||
+           std::ranges::find(not_implemented, name) != std::end(not_implemented);
 }
 
 Va GdiPlus::live_objects() const {
@@ -3023,6 +3116,7 @@ Va GdiPlus::live_objects() const {
 
 std::optional<Va> GdiPlus::dispatch(std::string_view name, Call& c) {
     if (!supports(name)) return std::nullopt;
+    if (std::ranges::find(not_implemented, name) != std::end(not_implemented)) return NotImplemented;
     try {
         return impl_->invoke(name, c);
     } catch (const Failure& f) {

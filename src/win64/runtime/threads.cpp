@@ -195,6 +195,10 @@ struct ThreadApi::Impl {
         return id;
     }
     bool stopping{};
+    // Every worker has been joined after a process exit. The exiting thread
+    // still runs DLL detach code, which may use uncontended locks, events
+    // and handles; nothing else can wake a blocked wait any more.
+    bool drained{};
     bool contexts{}; // workers publish guest contexts through attach() and begin()
     std::exception_ptr failure;
     Va next_timer_id{1};
@@ -387,8 +391,12 @@ struct ThreadApi::Impl {
         return 1;
     }
 
+    bool exiting_thread() const {
+        return drained && !active.contains(std::this_thread::get_id());
+    }
+
     void check_stop() const {
-        if (!stopping) return;
+        if (!stopping || exiting_thread()) return;
         if (active.contains(std::this_thread::get_id())) throw Stop{};
         if (failure) std::rethrow_exception(failure);
         throw Failure{995}; // ERROR_OPERATION_ABORTED
@@ -400,6 +408,12 @@ struct ThreadApi::Impl {
             const auto it = active.find(std::this_thread::get_id());
             return it != active.end() && it->second->terminate.has_value();
         };
+        if (exiting_thread()) {
+            // A timed wait can only time out; an infinite one would hang.
+            if (ready()) return true;
+            if (milliseconds != infinite) return false;
+            throw Failure{995};
+        }
         const auto done = [&] { return stopping || terminating() || ready(); };
         if (!done()) {
             if (!milliseconds) return false;
@@ -477,6 +491,7 @@ struct ThreadApi::Impl {
     }
 
     void launch(const Handle& task) {
+        if (drained) throw Failure{995};
         check_stop();
         try {
             workers.emplace_back([this, task] { execute(task); });
@@ -1318,6 +1333,7 @@ void ThreadApi::join_all() {
             std::lock_guard lock(impl_->mutex);
             if (impl_->workers.empty()) {
                 if (auto error = std::exchange(impl_->failure, {})) std::rethrow_exception(error);
+                if (impl_->stopping) impl_->drained = true;
                 return;
             }
             worker = std::move(impl_->workers.front());

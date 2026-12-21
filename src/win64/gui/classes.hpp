@@ -151,7 +151,7 @@ class Registry {
             {0x94,u"SysListView32",1}, {0x95,u"SysHeader32",1},
             {0x96,u"ReBarWindow32",0x400}, {0x97,u"ComboBoxEx32",0x200},
             {0x98,u"SysTreeView32",2}, {0x99,u"msctls_progress32",0x20},
-            {0x9a,u"MDIClient"}
+            {0x9a,u"MDIClient"}, {0x9b,u"msctls_updown32",0x10}
         };
         for (const auto& item : table) {
             if (item.controls && !(controls&item.controls)) continue;

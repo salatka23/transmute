@@ -1097,6 +1097,9 @@ win64_import_library(compat_extra_kernel32 "${compat_tests}")
 win64_fixture(compat_extra SOURCE "${compat_tests}/compat_extra.c"
     LIBS "${guest_dir}/compat_extra_kernel32.lib" HEADERS "${api_header}")
 win64_integration(compat_extra compat_extra)
+win64_fixture(compat_apps SOURCE "${compat_tests}/compat_apps.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(compat_apps compat_apps)
 foreach(module kernel32 gdi32 user32 setupapi advapi32)
     win64_import_library(compat_display_${module} "${compat_tests}")
     list(APPEND compat_display_libs "${guest_dir}/compat_display_${module}.lib")

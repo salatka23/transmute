@@ -1,0 +1,224 @@
+// Entry points that unmodified desktop programs reach during startup and
+// that no other service owns, following the Microsoft Learn reference:
+//  - rpcrt4: UUID generation and the string form of [RFC 9562] UUIDs.
+//    Strings are allocated with the RPC allocator and freed by
+//    RpcStringFree.
+//  - dbghelp: MiniDumpWriteDump cannot capture a guest process, so crash
+//    reporters (Breakpad, Crashpad) see the documented failure.
+//  - wtsapi32: session notifications register, but the offscreen session
+//    never changes state.
+//  - ole32: CoLockObjectExternal holds a strong reference, since in-process
+//    objects have no stub manager. CoRegisterMessageFilter keeps the filter of a single-threaded
+//    apartment. No cross-apartment calls are ever pending here, so the
+//    filter is never consulted.
+#include "win64/runtime/runtime.hpp"
+#include "win64/runtime/vm.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <mutex>
+#include <random>
+#include <utility>
+
+namespace transmute::win64 {
+namespace {
+
+using Name = std::string_view;
+struct Entry { Name library, name; };
+
+constexpr Entry app_entries[]{
+    {"rpcrt4.dll","UuidCreate"},{"rpcrt4.dll","UuidCreateSequential"},{"rpcrt4.dll","UuidCreateNil"},
+    {"rpcrt4.dll","UuidToStringA"},{"rpcrt4.dll","UuidToStringW"},
+    {"rpcrt4.dll","UuidFromStringA"},{"rpcrt4.dll","UuidFromStringW"},
+    {"rpcrt4.dll","RpcStringFreeA"},{"rpcrt4.dll","RpcStringFreeW"},
+    {"rpcrt4.dll","UuidIsNil"},{"rpcrt4.dll","UuidEqual"},{"rpcrt4.dll","UuidCompare"},
+    {"rpcrt4.dll","UuidHash"},
+    {"dbghelp.dll","MiniDumpWriteDump"},
+    {"ole32.dll","CoRegisterMessageFilter"},{"ole32.dll","CoLockObjectExternal"},
+    {"wtsapi32.dll","WTSRegisterSessionNotification"},{"wtsapi32.dll","WTSUnRegisterSessionNotification"},
+    {"wtsapi32.dll","WTSRegisterSessionNotificationEx"},{"wtsapi32.dll","WTSUnRegisterSessionNotificationEx"},
+};
+
+constexpr unsigned rpc_ok = 0, rpc_invalid_string_uuid = 1705, rpc_out_of_memory = 14;
+
+std::mutex app_mutex;
+std::mt19937_64& generator() {
+    static std::mt19937_64 engine{std::random_device{}()};
+    return engine;
+}
+
+using Uuid = std::array<std::uint8_t,16>;
+
+// GUID layout: Data1 (LE u32), Data2 (LE u16), Data3 (LE u16), Data4[8].
+std::string uuid_text(const Uuid& u) {
+    auto u32 = [&](int at) { return std::uint32_t(u[at]) | std::uint32_t(u[at+1])<<8 |
+                                    std::uint32_t(u[at+2])<<16 | std::uint32_t(u[at+3])<<24; };
+    auto u16 = [&](int at) { return unsigned(u[at]) | unsigned(u[at+1])<<8; };
+    char text[40];
+    std::snprintf(text,sizeof text,"%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                  u32(0),u16(4),u16(6),u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
+    return text;
+}
+
+bool parse_uuid(const std::string& s, Uuid& out) {
+    if (s.size() != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
+    auto hex = [&](std::size_t at, int digits, std::uint64_t& value) {
+        value = 0;
+        for (int i = 0; i < digits; ++i) {
+            const char ch = s[at+i];
+            int v = ch >= '0' && ch <= '9' ? ch-'0' : ch >= 'a' && ch <= 'f' ? ch-'a'+10 :
+                    ch >= 'A' && ch <= 'F' ? ch-'A'+10 : -1;
+            if (v < 0) return false;
+            value = value << 4 | unsigned(v);
+        }
+        return true;
+    };
+    std::uint64_t a, b, c, d, e;
+    if (!hex(0,8,a) || !hex(9,4,b) || !hex(14,4,c) || !hex(19,4,d) || !hex(24,12,e)) return false;
+    for (int i = 0; i < 4; ++i) out[i] = std::uint8_t(a >> (8*i));
+    for (int i = 0; i < 2; ++i) out[4+i] = std::uint8_t(b >> (8*i));
+    for (int i = 0; i < 2; ++i) out[6+i] = std::uint8_t(c >> (8*i));
+    out[8] = std::uint8_t(d >> 8); out[9] = std::uint8_t(d);
+    for (int i = 0; i < 6; ++i) out[10+i] = std::uint8_t(e >> (8*(5-i)));
+    return true;
+}
+
+} // namespace
+
+bool Runtime::app_export(std::string_view library, std::string_view name) {
+    return std::ranges::any_of(app_entries,[&](const Entry& e) { return e.library == library && e.name == name; });
+}
+
+std::optional<Va> Runtime::app_api(std::string_view library, std::string_view name, Call& c, GuestThread&) {
+    if (!app_export(library,name)) return std::nullopt;
+    auto& m = c.memory;
+    auto read_uuid = [&](Va p) { Uuid u{}; if (p) m.read(p,u.data(),u.size()); return u; };
+    auto local = [&](std::size_t size) -> Va {
+        const std::array<Va,2> args{0x40,std::max<Va>(size,1)}; // LMEM_ZEROINIT
+        Call proxy(memory_,args);
+        return vm_.dispatch("LocalAlloc",proxy).value_or(0);
+    };
+    if (name == "UuidCreate" || name == "UuidCreateSequential") {
+        if (!c.arg(0)) return 1783; // RPC_X_NULL_REF_POINTER
+        Uuid u;
+        {
+            std::lock_guard lock(app_mutex);
+            for (int i = 0; i < 16; i += 8) {
+                const auto r = generator()();
+                std::memcpy(u.data()+i,&r,8);
+            }
+        }
+        u[7] = std::uint8_t((u[7] & 0x0f) | 0x40); // version 4 (Data3 high nibble)
+        u[8] = std::uint8_t((u[8] & 0x3f) | 0x80); // RFC variant
+        m.write(c.arg(0),u.data(),u.size());
+        return rpc_ok;
+    }
+    if (name == "UuidCreateNil") {
+        if (c.arg(0)) m.write(c.arg(0),Uuid{}.data(),16);
+        return rpc_ok;
+    }
+    if (name.starts_with("UuidToString")) {
+        if (!c.arg(1)) return 1783;
+        const auto text = uuid_text(read_uuid(c.arg(0)));
+        const bool wide = name.back() == 'W';
+        const auto block = local((text.size()+1) * (wide ? 2 : 1));
+        if (!block) return rpc_out_of_memory;
+        if (wide) {
+            std::u16string w(text.begin(),text.end());
+            m.write(block,w.c_str(),2*(w.size()+1));
+        } else m.write(block,text.c_str(),text.size()+1);
+        m.write<Va>(c.arg(1),block);
+        return rpc_ok;
+    }
+    if (name.starts_with("UuidFromString")) {
+        Uuid u{};
+        if (c.arg(0)) {
+            std::string text;
+            if (name.back() == 'W') { for (auto ch : c.wide(c.arg(0),64)) text.push_back(ch < 128 ? char(ch) : '?'); }
+            else text = c.narrow(c.arg(0),64);
+            if (!parse_uuid(text,u)) return rpc_invalid_string_uuid;
+        }
+        if (c.arg(1)) m.write(c.arg(1),u.data(),u.size());
+        return rpc_ok;
+    }
+    if (name.starts_with("RpcStringFree")) {
+        if (c.arg(0)) {
+            if (const auto block = m.read<Va>(c.arg(0))) {
+                const std::array<Va,1> args{block};
+                Call proxy(memory_,args);
+                vm_.dispatch("LocalFree",proxy);
+            }
+            m.write<Va>(c.arg(0),0);
+        }
+        return rpc_ok;
+    }
+    if (name == "UuidIsNil") {
+        if (c.arg(1)) m.write<unsigned>(c.arg(1),rpc_ok);
+        return read_uuid(c.arg(0)) == Uuid{};
+    }
+    if (name == "UuidEqual" || name == "UuidCompare") {
+        if (c.arg(2)) m.write<unsigned>(c.arg(2),rpc_ok);
+        const auto a = read_uuid(c.arg(0)), b = read_uuid(c.arg(1));
+        if (name == "UuidEqual") return a == b;
+        // Compared field by field as the integers they hold.
+        auto key = [](const Uuid& u) {
+            std::array<std::uint64_t,4> k{
+                std::uint64_t(u[0]) | std::uint64_t(u[1])<<8 | std::uint64_t(u[2])<<16 | std::uint64_t(u[3])<<24,
+                std::uint64_t(u[4]) | std::uint64_t(u[5])<<8, std::uint64_t(u[6]) | std::uint64_t(u[7])<<8, 0};
+            for (int i = 8; i < 16; ++i) k[3] = k[3] << 8 | u[i];
+            return k;
+        };
+        const auto ka = key(a), kb = key(b);
+        return ka < kb ? Va(0xffffffff) : ka == kb ? 0 : 1;
+    }
+    if (name == "UuidHash") {
+        if (c.arg(1)) m.write<unsigned>(c.arg(1),rpc_ok);
+        const auto u = read_uuid(c.arg(0));
+        unsigned hash = 0;
+        for (auto b : u) hash = hash * 31 + b;
+        return hash & 0xffff;
+    }
+    if (name.starts_with("WTSRegisterSessionNotification") ||
+        name.starts_with("WTSUnRegisterSessionNotification")) {
+        // The offscreen session never locks, switches or logs off, so a
+        // registered window simply receives no WM_WTSSESSION_CHANGE.
+        const auto window = c.arg(name.ends_with("Ex") ? 1 : 0);
+        if (!window) { c.error(1400); return 0; } // ERROR_INVALID_WINDOW_HANDLE
+        return 1;
+    }
+    if (name == "MiniDumpWriteDump") {
+        c.error(0x8007000du); // HRESULT_FROM_WIN32(ERROR_INVALID_DATA): no dump is written
+        return 0;
+    }
+    if (name == "CoLockObjectExternal") {
+        // In-process objects have no stub manager; an external lock is an
+        // ordinary strong reference held for the caller.
+        const auto object = c.arg(0);
+        if (!object) return 0x80070057u; // E_INVALIDARG
+        const std::array<Va,1> self{object};
+        c.callback(m.read<Va>(m.read<Va>(object) + (c.arg(1) & 0xffffffff ? 8 : 16)),self);
+        return 0;
+    }
+    if (name == "CoRegisterMessageFilter") {
+        static Va filter = 0;
+        Va previous;
+        {
+            std::lock_guard lock(app_mutex);
+            previous = std::exchange(filter,c.arg(0));
+        }
+        auto invoke = [&](Va object, unsigned slot) {
+            const std::array<Va,1> self{object};
+            c.callback(m.read<Va>(m.read<Va>(object) + 8 * slot),self);
+        };
+        // COM reference rules: the runtime holds the new filter, and the
+        // previous one's reference passes to the caller (or is released).
+        if (c.arg(0)) invoke(c.arg(0),1); // AddRef
+        if (c.arg(1)) m.write<Va>(c.arg(1),previous);
+        else if (previous) invoke(previous,2); // Release
+        return 0; // S_OK
+    }
+    return std::nullopt;
+}
+
+} // namespace transmute::win64
