@@ -106,7 +106,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_dispatch.cpp src/win64/runtime/com_typeinfo.cpp src/win64/runtime/com_error.cpp
     src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/multimedia.cpp
     src/win64/runtime/network.cpp src/win64/runtime/host_sockets.cpp src/win64/runtime/resolver.cpp src/win64/runtime/cert_store.cpp
-    src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp
+    src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp src/win64/runtime/sspi.cpp
     src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/host/darwin/tls.cpp
     src/win64/runtime/message.cpp src/win64/runtime/random.cpp src/win64/runtime/urls.cpp
     src/win64/runtime/platform.cpp src/win64/runtime/locale.cpp src/win64/host/darwin/metrics.cpp

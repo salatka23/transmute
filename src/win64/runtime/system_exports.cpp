@@ -3,6 +3,7 @@
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/resolver.hpp"
 #include "win64/runtime/cert_store.hpp"
+#include "win64/runtime/sspi.hpp"
 #include "win64/runtime/interfaces.hpp"
 #include "win64/runtime/http_client.hpp"
 #include "win64/runtime/urls.hpp"
@@ -223,7 +224,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("lstrlen")) return kernel;
     if (Streams::supports(name) || name.starts_with('_') || name == "malloc" || name == "calloc" ||
         name == "realloc" || name == "free") return crt;
-    if (name == "GetUserNameExW" || name == "GetUserNameExA")
+    if (name == "GetUserNameExW" || name == "GetUserNameExA" || SecurityPackages::supports(name))
         return library == "secur32.dll" || library == "sspicli.dll";
     if (name == "RtlGenRandom" || name == "SystemFunction036" || name.starts_with("Crypt") ||
         name.starts_with("Event") || Registry::supports(name) || name == "OpenProcessToken" ||
