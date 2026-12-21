@@ -1,5 +1,6 @@
 #include "win64/media/core.hpp"
 #include "win64/media/media.hpp"
+#include "win64/media/wave.hpp"
 
 #include "win64/runtime/com.hpp"
 #include "win64/runtime/text.hpp"
@@ -257,7 +258,8 @@ void put_text(Memory& m, Va out, std::size_t limit, std::u16string_view text, bo
 namespace {
 
 std::span<const std::span<const Export>> export_tables() {
-    static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports()};
+    static const std::array tables{vfw_exports(), drawdib_exports(), acm_exports(), avifile_exports(), wave_exports(), winmm_exports(),
+                                   mmio_exports(), mci_exports(), mciwnd_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
@@ -305,10 +307,18 @@ struct Media::Impl : Core {
     }
 };
 
-Media::Media(Memory& memory, VirtualMemory& vm) : impl_(std::make_unique<Impl>(memory, vm)) {}
+Media::Media(Memory& memory, VirtualMemory& vm, bool instant_audio) : impl_(std::make_unique<Impl>(memory, vm)) {
+    impl_->instant_audio = instant_audio;
+}
 Media::~Media() = default;
 
 void Media::bind(std::function<Va(Name, Name)> register_service) { impl_->register_service = std::move(register_service); }
+
+AudioStats Media::audio_statistics() const {
+    std::lock_guard lock(impl_->mutex);
+    const auto& output = impl_->state<AudioOutput>();
+    return {output.frames, output.checksum};
+}
 
 bool Media::system_library(Name library) {
     constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll"};

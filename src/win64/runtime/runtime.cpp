@@ -82,6 +82,7 @@ Runtime::Runtime(Launch options)
             gui_.dispatch("PostMessageW",proxy);
         }});
     process_.inherit_network(options_.network == Network::Host);
+    process_.inherit_audio(options_.instant_audio);
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
@@ -340,7 +341,7 @@ bool Runtime::supports(std::string_view name) {
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
         name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx" ||
         Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
-        shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) || Urls::supports(name) ||
+        shell_supports(name) || Environment::supports(name) || Urls::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
         Automation::supports(name) || Text::supports(name) || Platform::supports(name) ||
         psapi_supports(name) || Toolhelp::supports(name) || ThreadApi::supports(name) || ProcessApi::supports(name) ||
@@ -674,7 +675,6 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Digests::supports(name)) result = digests_.dispatch(name,call);
     if (!result && (service.library=="wininet.dll" || service.library=="winhttp.dll"))
         result = Urls::dispatch(name,call);
-    if (!result && service.library=="winmm.dll") result = multimedia_.dispatch(name,call);
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);

@@ -109,7 +109,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_dispatch.cpp src/win64/runtime/com_variant.cpp
     src/win64/runtime/com_typelib.cpp
     src/win64/runtime/typelib_format.cpp src/win64/runtime/com_typeinfo.cpp src/win64/runtime/com_error.cpp
-    src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp src/win64/runtime/multimedia.cpp
+    src/win64/runtime/system_services.cpp src/win64/runtime/loopback.cpp
     src/win64/runtime/network.cpp src/win64/runtime/host_sockets.cpp src/win64/runtime/resolver.cpp src/win64/runtime/cert_store.cpp
     src/win64/runtime/crypt32_codec.cpp src/win64/runtime/der.cpp src/win64/runtime/sspi.cpp
     src/win64/runtime/interfaces.cpp src/win64/runtime/http_client.cpp src/win64/host/darwin/tls.cpp
@@ -143,7 +143,8 @@ target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
 # Video for Windows, the audio compression manager and the other media DLLs.
 target_sources(win64_runtime PRIVATE
     src/win64/media/core.cpp src/win64/media/dib.cpp src/win64/media/video_codecs.cpp src/win64/media/audio_codecs.cpp
-    src/win64/media/vfw.cpp src/win64/media/drawdib.cpp src/win64/media/acm.cpp src/win64/media/guest_file.cpp src/win64/media/avi.cpp src/win64/media/avifile.cpp)
+    src/win64/media/vfw.cpp src/win64/media/drawdib.cpp src/win64/media/acm.cpp src/win64/media/guest_file.cpp src/win64/media/avi.cpp src/win64/media/avifile.cpp
+    src/win64/media/wave.cpp src/win64/media/winmm.cpp src/win64/media/mmio.cpp src/win64/media/player.cpp src/win64/media/mci.cpp src/win64/media/mciwnd.cpp)
 target_link_libraries(win64_runtime PRIVATE "-framework AudioToolbox")
 # GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp)

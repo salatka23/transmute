@@ -24,7 +24,6 @@
 #include "win64/runtime/digest.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/system_services.hpp"
-#include "win64/runtime/multimedia.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
 #include "win64/runtime/toolhelp.hpp"
@@ -70,6 +69,8 @@ struct Launch {
     // Private keeps Winsock inside this process; Host uses macOS sockets,
     // the system resolver and real interfaces (`--network host`).
     Network network = Network::Private;
+    // Sound output finishes at once instead of lasting as long as it would.
+    bool instant_audio{};
     // Set when this launch creates the prefix directory. A new prefix gets
     // the standard Windows folders; an existing prefix is never changed.
     bool new_prefix{};
@@ -97,7 +98,7 @@ public:
     std::uint32_t run();
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
-    MultimediaStats audio_statistics() const { return multimedia_.stats(); }
+    AudioStats audio_statistics() const { return media_.audio_statistics(); }
     GraphicsStats graphics_statistics() const {
         auto result = graphics_.statistics();
         result.presents += gl_.presents();
@@ -144,7 +145,6 @@ private:
     crt::Signals signals_{vm_};
     StlSync stl_sync_{memory_,vm_};
     SystemServices system_services_{files_,vm_,memory_,options_.network};
-    Multimedia multimedia_;
     LibraryPaths library_paths_{files_};
     VersionApi version_{files_};
     ResourceApi resources_;
@@ -171,7 +171,7 @@ private:
     Digests digests_;
     Graphics graphics_{memory_,vm_};
     Vulkan vulkan_{memory_,vm_};
-    Media media_{memory_,vm_};
+    Media media_{memory_,vm_,options_.instant_audio};
     std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;
     ProcessStats stats_;

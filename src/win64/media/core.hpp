@@ -172,6 +172,7 @@ public:
     VirtualMemory& vm;
     std::mutex mutex;
     std::function<Va(Name, Name)> register_service;
+    bool instant_audio{}; // buffers are done as soon as they are written
 
     Va service(Name library, Name name);
     Va vtable(const Interface& type);
@@ -291,6 +292,11 @@ std::span<const Export> vfw_exports();
 std::span<const Export> drawdib_exports();
 std::span<const Export> acm_exports();
 std::span<const Export> avifile_exports();
+std::span<const Export> wave_exports();
+std::span<const Export> winmm_exports();
+std::span<const Export> mmio_exports();
+std::span<const Export> mci_exports();
+std::span<const Export> mciwnd_exports();
 std::span<const Class> avifile_classes();
 
 } // namespace transmute::win64::media

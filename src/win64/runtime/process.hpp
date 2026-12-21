@@ -37,6 +37,8 @@ public:
 
     // Children of a `--network host` process use the host network too.
     void inherit_network(bool host);
+    // Likewise for `--audio instant`.
+    void inherit_audio(bool instant);
     void inherit_d3d(std::vector<std::string> routes);
     static std::uint32_t current_id();
     static std::uint32_t parent_id();

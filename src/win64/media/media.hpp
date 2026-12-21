@@ -13,14 +13,19 @@ class Call;
 class Com;
 class VirtualMemory;
 
+struct AudioStats {
+    Va frames{};   // completed stereo frames across all streams
+    Va checksum{}; // FNV-1a of signed 16-bit little-endian L/R pairs, zero until first frame
+};
+
 // The built-in multimedia DLLs: Video for Windows (msvfw32, avifil32), the
-// Audio Compression Manager (msacm32), the parts of winmm that are not wave
-// output, DirectInput, DirectSound, Media Foundation and DirectShow. All of
+// Audio Compression Manager (msacm32), winmm, DirectInput, DirectSound, Media Foundation and DirectShow. All of
 // it runs offscreen and offline: no host audio, camera or input device is
 // ever opened. See media/core.hpp for the object model the parts share.
 class Media {
 public:
-    Media(Memory& memory, VirtualMemory& vm);
+    // Sound takes as long as on a real device unless `instant_audio`.
+    Media(Memory& memory, VirtualMemory& vm, bool instant_audio);
     ~Media();
     Media(const Media&) = delete;
     Media& operator=(const Media&) = delete;
@@ -36,6 +41,9 @@ public:
     void add_classes(Com& com);
     // Exports by name, and COM methods as "MEDIA:<interface>.<method>".
     std::optional<Va> dispatch(std::string_view library, std::string_view name, Call& call);
+
+    // What was played so far, by every API.
+    AudioStats audio_statistics() const;
 
 private:
     struct Impl;

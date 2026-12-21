@@ -16,11 +16,11 @@ from typing import NamedTuple
 ERRORS = (
     2, 11, 11, 9, 11,                       # caps and error text
     97, 97, 97, 97, 97, 97, 97,             # timer arguments and unmatched ends
-    2, 10, 8, 11, 11, 11, 11, 11, 11,       # device, flags, callbacks and pointers
-    *([32] * 13),                            # unsupported and malformed formats
-    *([11] * 9),                             # ID, position and header parameters
+    2, 10, 11, 11, 11, 11, 11, 11, 11,      # device, flags, callbacks and pointers
+    *([32] * 15),                            # unsupported and malformed formats
+    11, 1, *([11] * 6),                     # ID, position and header parameters
     34, 34, 4, 34, 34,                      # unprepared, forged and wrong owner
-    11, 11, 11, 8, 11,                      # size, pointer, alignment, loops and flags
+    11, 11, 11, 11, 11,                     # size, pointer, no data and flags
     33, 33, 33,                             # resubmit, unprepare and close while queued
     5, 2, 5, 5, 5, 5, 5, 5, 34,             # retired device and registration
 )
@@ -33,8 +33,9 @@ class Case(NamedTuple):
     wire: bytes
     frames: int = 0
     checksum: int = 0
-    callbacks: int = 0
+    callbacks: int | None = 0  # None: depends on timing
     workers: int = 0
+    audio: str = "instant"
 
 
 def checksum(data):
@@ -48,7 +49,7 @@ def capabilities():
     def caps(encoding, size):
         label = "Transmute Offline PCM".encode(encoding)
         return (struct.pack("<HHI", 0, 1, 0x100) + label.ljust(size, b"\0") +
-                struct.pack("<IHHI", 0xfffff, 2, 0, 0x20))
+                struct.pack("<IHHI", 0xfffff, 2, 0, 0x2c))
 
     ansi = caps("ascii", 32)
     return (ansi + b"\xe7" + caps("utf-16le", 64) + b"\x8c" + ansi[:11] + b"\xa5" +
@@ -57,8 +58,21 @@ def capabilities():
 
 
 def positions(frames, alignment, rate):
-    answers = ((2, frames), (4, frames * alignment), (1, frames * 1000 // rate), (2, frames))
+    # Samples and bytes are kept; any other unit is answered in bytes.
+    size = (4, frames * alignment)
+    answers = ((2, frames), size, size, size)
     return b"".join(struct.pack("<III", kind, value, MARKER) for kind, value in answers)
+
+
+def mulaw(code):
+    # ITU-T G.711: sign, three bits of exponent, four of mantissa, inverted.
+    code ^= 0xff
+    value = ((((code & 15) << 3) + 132) << (code >> 4 & 7)) - 132
+    return -value if code & 128 else value
+
+
+def scaled(samples, left, right):
+    return struct.pack(f"<{len(samples)}h", *(int(s * (right if i % 2 else left) / 65535) for i, s in enumerate(samples)))
 
 
 def pcm(samples, bits, channels):
@@ -119,6 +133,12 @@ def reference():
     data += pcm([(11 + 37*i) % 256 for i in range(257)], 8, 1)
     wire = positions(257, 1, 8000) + positions(2, 4, 8000)
     cases.append(Case("refills", wire, 259, checksum(data), 259))
+    data = pcm([0x1234, 0x7fff, -0x8000, -1], 16, 1) + pcm([mulaw(c) for c in (0, 0x80, 0xff, 0x7f, 0x55, 0xaa)], 16, 1)
+    cases.append(Case("formats", positions(4, 3, 8000) + positions(6, 1, 8000), 10, checksum(data)))
+    cases.append(Case("loops", positions(9, 1, 8000), 9, checksum(pcm([0x81, 0x82, 0x7f] * 3, 8, 1))))
+    pair = samples[16][:4]
+    cases.append(Case("volume", b"", 4, checksum(scaled(pair, 0x4000, 0x8000) + scaled(pair, 0xffff, 0))))
+    cases.append(Case("paced", positions(2800, 1, 8000), 2800, checksum(pcm([128] * 2800, 8, 1)), None, workers=1, audio="paced"))
     return cases
 
 
@@ -144,7 +164,7 @@ def run_engine(runner, fixture, scratch, engine, cases):
     for phase, case in enumerate(cases):
         label = f"WinMM {engine} {case.name}"
         with tempfile.TemporaryDirectory(dir=scratch) as root:
-            result = subprocess.run([runner, "--engine", engine, "--prefix", root, "--stats",
+            result = subprocess.run([runner, "--engine", engine, "--prefix", root, "--stats", "--audio", case.audio,
                                      "--arg", str(TAG), "--arg", str(phase), fixture],
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
         try:
@@ -166,7 +186,7 @@ def run_engine(runner, fixture, scratch, engine, cases):
                              f"{case.wire[index:index+16].hex()}")
         for key, expected in (("audio_frames", case.frames), ("audio_checksum", case.checksum),
                               ("callbacks", case.callbacks), ("workers", case.workers)):
-            if stats.get(key) != expected:
+            if expected is not None and stats.get(key) != expected:
                 raise SystemExit(f"{label} {key}={stats.get(key)!r}, expected {expected}")
         services += stats["services"]
         instructions += stats["jit_instructions"] + stats["interpreted"]
