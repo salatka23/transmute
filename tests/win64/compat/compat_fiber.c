@@ -14,6 +14,13 @@ IMPORT handle CreateThread(void*,u64,u32 (*)(void*),void*,u32,u32*);
 IMPORT u32 WaitForSingleObject(handle,u32);
 IMPORT int GetExitCodeThread(handle,u32*);
 IMPORT int CloseHandle(handle);
+IMPORT int TerminateThread(handle,u32);
+IMPORT handle CreateEventW(void*,int,int,const u16*);
+IMPORT void Sleep(u32);
+
+static volatile u64 spins;
+static u32 spinner(void* p) { (void)p; for (;;) ++spins; }
+static u32 sleeper(void* event) { WaitForSingleObject(event, 0xffffffffu); return 5; }
 
 static void* primary;
 static void* worker;
@@ -79,6 +86,17 @@ int entry(void) {
     if (!thread || WaitForSingleObject(thread, 30000) || !GetExitCodeThread(thread, &code) || code == 1 || code == 2)
         ExitProcess(10);
     CloseHandle(thread);
+    // TerminateThread reaches a thread running guest code and one blocked
+    // in a kernel wait; each reports the requested exit code.
+    handle spin = CreateThread(0, 0, spinner, 0, 0, 0);
+    while (spins < 1000) Sleep(1);
+    if (!TerminateThread(spin, 77) || WaitForSingleObject(spin, 30000) ||
+        !GetExitCodeThread(spin, &code) || code != 77) ExitProcess(11);
+    handle event = CreateEventW(0, 1, 0, 0);
+    handle blocked = CreateThread(0, 0, sleeper, event, 0, 0);
+    Sleep(20);
+    if (!TerminateThread(blocked, 78) || WaitForSingleObject(blocked, 30000) ||
+        !GetExitCodeThread(blocked, &code) || code != 78) ExitProcess(12);
     PRINT("fibers switch, preserve state and exit OK\n");
     return 0;
 }

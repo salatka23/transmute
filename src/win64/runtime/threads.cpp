@@ -39,6 +39,7 @@ constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{
 
 using Failure = ThreadFailure;
 struct Stop {};
+using Terminated = ThreadTerminated;
 
 enum class Kind { Thread, Event, Mutex, Semaphore, Timer, External };
 
@@ -75,6 +76,7 @@ struct Object {
     GuestThread* guest{};
     std::optional<Cpu> start;  // context of a thread that has not yet entered its procedure
     std::optional<Cpu> staged; // SetThreadContext image applied when the thread resumes
+    std::optional<Word> terminate; // pending TerminateThread exit code
     Va entry{}, affinity{0xff};
     std::vector<Va> arguments;
     struct Apc {
@@ -394,7 +396,11 @@ struct ThreadApi::Impl {
 
     template<class Predicate>
     bool wait(Lock& lock, Word milliseconds, Predicate ready) {
-        const auto done = [&] { return stopping || ready(); };
+        const auto terminating = [&] {
+            const auto it = active.find(std::this_thread::get_id());
+            return it != active.end() && it->second->terminate.has_value();
+        };
+        const auto done = [&] { return stopping || terminating() || ready(); };
         if (!done()) {
             if (!milliseconds) return false;
             // Inside the monitor the guest CPU cannot change, so a suspender
@@ -412,6 +418,7 @@ struct ThreadApi::Impl {
             else if (!changed.wait_for(lock, std::chrono::milliseconds(milliseconds), done)) return false;
         }
         check_stop();
+        if (terminating()) throw Terminated{*active.at(std::this_thread::get_id())->terminate};
         return true;
     }
 
@@ -454,6 +461,8 @@ struct ThreadApi::Impl {
             code = run(task->id, task->entry, task->arguments);
         } catch (Stop&) {
             // Process teardown interrupts workers blocked in a service.
+        } catch (const Terminated& terminated) {
+            code = terminated.code;
         } catch (...) {
             error = std::current_exception();
             code = 0xc0000001;
@@ -560,7 +569,8 @@ struct ThreadApi::Impl {
     }
 
     static void refresh(Object& task) {
-        task.attention.store(task.suspend_count != 0 || task.staged.has_value(), std::memory_order_release);
+        task.attention.store(task.suspend_count != 0 || task.staged.has_value() || task.terminate.has_value(),
+                             std::memory_order_release);
     }
 
     // Only context state is replaced. Thread identity (TEB base, virtual
@@ -578,12 +588,13 @@ struct ThreadApi::Impl {
     // thread observes `parked` under the monitor and cannot see it retire
     // anything until the matching ResumeThread.
     void hold(Lock& lock, Object& task) {
-        if (task.suspend_count) {
+        if (task.suspend_count && !task.terminate) {
             task.parked = true;
             changed.notify_all();
-            changed.wait(lock, [&] { return stopping || !task.suspend_count; });
+            changed.wait(lock, [&] { return stopping || !task.suspend_count || task.terminate; });
             task.parked = false;
         }
+        if (task.terminate && active.contains(std::this_thread::get_id())) throw Terminated{*task.terminate};
         if (stopping && active.contains(std::this_thread::get_id())) throw Stop{};
     }
 
@@ -972,6 +983,19 @@ struct ThreadApi::Impl {
             return 1;
         }
         if (name == "CreateThread" || name == "_beginthreadex") return create_thread(call);
+        if (name == "TerminateThread") {
+            const auto task = get(call.arg(0), Kind::Thread, 1); // THREAD_TERMINATE
+            if (task->completed) return 1;
+            // The primary thread owns process startup state; only workers
+            // can be terminated asynchronously here.
+            if (task == main) throw Failure{5};
+            const auto code = Word(call.arg(1));
+            if (task == self()) throw Terminated{code};
+            task->terminate = code;
+            refresh(*task);
+            changed.notify_all();
+            return 1;
+        }
         if (name == "SuspendThread" || name == "ResumeThread") {
             const auto task = get(call.arg(0), Kind::Thread, 2); // THREAD_SUSPEND_RESUME
             const auto previous = task->suspend_count;
@@ -1302,7 +1326,7 @@ void ThreadApi::join_all() {
 bool ThreadApi::supports(string_view name) {
     static constexpr string_view names[] = {
         "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
-        "CreateThread", "_beginthreadex", "ResumeThread", "SuspendThread",
+        "CreateThread", "_beginthreadex", "ResumeThread", "SuspendThread", "TerminateThread",
         "GetThreadContext", "SetThreadContext", "GetThreadId", "GetExitCodeThread",
         "OpenThread", "GetProcessIdOfThread", "GetThreadDescription", "SetThreadDescription",
         "GetThreadGroupAffinity", "SetThreadGroupAffinity", "GetThreadIdealProcessorEx",

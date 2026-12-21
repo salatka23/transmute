@@ -16,3 +16,6 @@ CreateThread
 WaitForSingleObject
 GetExitCodeThread
 CloseHandle
+TerminateThread
+CreateEventW
+Sleep

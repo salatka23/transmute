@@ -15,6 +15,10 @@ class Call;
 class VirtualMemory;
 struct GuestThread;
 
+// TerminateThread: unwinds the target's host frames at its next attention
+// point without running guest cleanup or DLL_THREAD_DETACH.
+struct ThreadTerminated { unsigned code; };
+
 // Process-local synchronization namespace. Each live guest worker has a
 // native thread; its TEB, TLS and guest entry/exit run entirely in RunThread.
 class ThreadApi {

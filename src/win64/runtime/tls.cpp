@@ -198,6 +198,16 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         auto rc = t.enter(start);
         result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
         if (!stopping_) leave_thread(t,id,result);
+    } catch (const ThreadTerminated& terminated) {
+        // No FLS callbacks or DLL_THREAD_DETACH, but the last thread to
+        // go still ends the process.
+        result = terminated.code;
+        t.exited = false;
+        if (!stopping_) {
+            stl_sync_.thread_exit(threads_,id);
+            std::lock_guard lock(modules_mutex_);
+            if (!stopping_ && threads_.begin_exit()) exit_process(t,result,true);
+        }
     } catch (...) {
         // A failed worker may have a main thread blocked in a native pipe,
         // lock or completion port, outside the instruction dispatch loop.
