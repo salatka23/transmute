@@ -37,7 +37,7 @@ target_compile_options(win64_vm PRIVATE -Wall -Wextra -Wpedantic)
 add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.cpp
     src/win64/runtime/directory_changes.cpp src/win64/host/darwin/directory_changes.cpp
     src/win64/host/darwin/sections.cpp src/win64/host/darwin/byte_locks.cpp
-    src/win64/runtime/file_api.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
+    src/win64/runtime/file_api.cpp src/win64/runtime/object_names.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
     src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp)
 target_link_libraries(win64_files PUBLIC win64_engine PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
@@ -123,7 +123,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_marshal.cpp src/win64/runtime/com_operations.cpp
     src/win64/runtime/com_native.cpp src/win64/runtime/com_stream.cpp src/win64/runtime/com_storage.cpp src/win64/runtime/com_propvariant.cpp src/win64/runtime/com_persist.cpp
     src/win64/runtime/process.cpp src/win64/runtime/jobs.cpp src/win64/runtime/nt_thread.cpp src/win64/runtime/toolhelp.cpp src/win64/runtime/psapi.cpp
-    src/win64/host/darwin/process.cpp src/win64/runtime/named_pipes.cpp
+    src/win64/host/darwin/process.cpp src/win64/host/darwin/pipe_directory.cpp src/win64/runtime/named_pipes.cpp
     src/win64/runtime/nt_io.cpp
     src/win64/runtime/console.cpp
     src/win64/runtime/library_paths.cpp src/win64/runtime/assembly.cpp
@@ -134,10 +134,16 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/crt_signals.cpp src/win64/runtime/crt_time.cpp
     src/win64/runtime/crt_numbers.cpp src/win64/runtime/crt_ctype.cpp src/win64/runtime/crt_locale.cpp
     src/win64/runtime/exceptions.cpp src/win64/runtime/function_tables.cpp
+    src/win64/runtime/nt_objects.cpp
+    src/win64/runtime/nt_rtl.cpp
     src/win64/runtime/tls.cpp src/win64/runtime/threads.cpp src/win64/runtime/once.cpp
-    src/win64/runtime/thread_pool.cpp)
+    src/win64/runtime/thread_pool.cpp
+    src/win64/runtime/service_table.cpp src/win64/runtime/msvcp_memory.cpp src/win64/runtime/kernel_apps.cpp
+    src/win64/runtime/dnsapi.cpp src/win64/runtime/accounts.cpp
+    src/win64/runtime/desktop_apps.cpp src/win64/runtime/winrt_classes.cpp
+    src/win64/runtime/pool_apps.cpp src/win64/runtime/icu.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
-    "-framework Network" "-framework Security" "-framework CoreFoundation")
+    "-framework Network" "-framework Security" "-framework CoreFoundation" resolv icucore)
 # GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.
 target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)

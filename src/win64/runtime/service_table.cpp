@@ -1,0 +1,56 @@
+#include "win64/runtime/service_table.hpp"
+
+#include <stdexcept>
+#include <unordered_map>
+
+namespace transmute::win64 {
+namespace {
+
+struct Key {
+    std::string_view library, name;
+    bool operator==(const Key&) const = default;
+};
+struct KeyHash {
+    std::size_t operator()(const Key& k) const {
+        const std::hash<std::string_view> hash;
+        return hash(k.name) * 31 + hash(k.library);
+    }
+};
+
+} // namespace
+
+const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view name) {
+    static const auto table = [] {
+        std::unordered_map<Key,const Entry*,KeyHash> result;
+        for (const auto list : {pmr(),kernel(),dns(),accounts(),desktop(),winrt(),pool(),icu(),nt_objects(),nt_rtl()})
+            for (const auto& entry : list)
+                if (!result.emplace(Key{entry.library,entry.name},&entry).second)
+                    throw std::logic_error("duplicate service " + std::string(entry.library) + "!" +
+                                           std::string(entry.name));
+        return result;
+    }();
+    if (library == "kernelbase.dll") library = "kernel32.dll";
+    if (const auto found = table.find({library,name}); found != table.end()) return found->second;
+    if (library == "ntdll.dll" && name.starts_with("Zw")) {
+        std::string alias(name);
+        alias.replace(0,2,"Nt");
+        if (const auto found = table.find({library,alias}); found != table.end()) return found->second;
+    }
+    return nullptr;
+}
+
+bool CoreOps::dispatch(Runtime& r, std::string_view library, std::string_view name, Call& c, GuestThread& t) {
+    const auto* entry = find(library,name);
+    if (!entry) return false;
+    Context x{r,c,t,library,entry->name,c.memory};
+    const auto result = entry->handler(x);
+    if (x.completed) return true;
+    if (r.options_.trace)
+        std::fprintf(stderr,"[%llx]   -> %.*s = %llx (error %u)\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20),int(name.size()),name.data(),
+            static_cast<unsigned long long>(result),c.error());
+    if (!t.exited) t.complete(result);
+    return true;
+}
+
+} // namespace transmute::win64

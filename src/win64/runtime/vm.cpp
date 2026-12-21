@@ -775,6 +775,36 @@ std::vector<Va> VirtualMemory::heap_handles() const {
     return result;
 }
 
+std::optional<std::vector<VirtualMemory::HeapItem>> VirtualMemory::heap_items(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto found = impl_->heaps.find(handle);
+    if (found == impl_->heaps.end()) return std::nullopt;
+    const auto& heap = found->second;
+    std::vector<HeapItem> items;
+    unsigned region = 0;
+    for (const auto& [base,size] : heap.chunks) {
+        const Va header = base == handle ? 64 : 0;
+        items.push_back({HeapItem::Region,base,header,0,region,base+header,base+size});
+        auto block = heap.blocks.lower_bound(base);
+        auto free = heap.free.lower_bound(base);
+        for (;;) {
+            const bool busy = block != heap.blocks.end() && block->second.chunk == base;
+            const bool open = free != heap.free.end() && free->second.chunk == base;
+            if (!busy && !open) break;
+            if (busy && (!open || block->first < free->first)) {
+                items.push_back({HeapItem::Busy,block->first,block->second.size,
+                                 block->second.capacity-block->second.size,region});
+                ++block;
+            } else {
+                items.push_back({HeapItem::Free,free->first,free->second.size,0,region});
+                ++free;
+            }
+        }
+        ++region;
+    }
+    return items;
+}
+
 Va VirtualMemory::allocate(std::size_t bytes, bool zero) {
     std::lock_guard lock(impl_->mutex);
     return impl_->heaps.at(process_heap).allocate(impl_->memory, bytes, zero);

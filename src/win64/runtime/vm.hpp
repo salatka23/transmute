@@ -31,6 +31,15 @@ public:
     void register_image(Va base, std::size_t size);
     void unregister_image(Va base);
     std::vector<Va> heap_handles() const;
+    // A heap's regions in address order, each followed by its blocks in
+    // address order. Nothing for an invalid handle.
+    struct HeapItem {
+        enum Kind { Region, Busy, Free } kind;
+        Va address, size, overhead;
+        unsigned region;
+        Va first{}, last{}; // Region: its first block and its end
+    };
+    std::optional<std::vector<HeapItem>> heap_items(Va handle) const;
 
     // Data views have separate allocation identities. The initializer may
     // fill Memory only and runs before VirtualProtect can see the new view.

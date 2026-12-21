@@ -1,4 +1,4 @@
-#include "win64/runtime/runtime.hpp"
+#include "win64/runtime/service_table.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -208,6 +208,7 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
         // the return token is stored only now. An edited stack keeps its own.
         if (start.gpr[Rsp]==initial.gpr[Rsp]) memory_.write(start.gpr[Rsp],return_pc);
         auto rc = t.enter(start);
+        if (!t.exited && !stopping_ && !arguments.empty()) CoreOps::callback_returned(*this,t,arguments[0]);
         result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
         if (!stopping_) leave_thread(t,id,result);
     } catch (const ThreadTerminated& terminated) {

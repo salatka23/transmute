@@ -58,9 +58,9 @@ enum class K : unsigned {
     OsLong, OsULong, OsLLong, OsULLong, OsShort, OsUShort, OsBool, OsDouble, OsFloat, OsPtr, OsVdtor,
     // basic_istream / basic_iostream
     IsDtor, IsCtor, IsIpfx, IsRead, IsPeek, IsGet, IsGcount, IsTellg, IsSeekg2, IsSeekgPos, IsGetline,
-    IsIosManip, IsDouble, IsUInt, IsULLong, IsLong, IsInt, IsVdtor, IosmDtor, IosmCtor, IosmVdtor,
+    IsIosManip, IsDouble, IsFloat, IsUInt, IsULLong, IsLong, IsInt, IsVdtor, IosmDtor, IosmCtor, IosmVdtor,
     // locale
-    LocId, LocInit, LocGlobal, LocClassic, LocimpNewCopy, LocimpNewBool, LocimpAddfac, LocimpMakeloc,
+    LocId, LocInit, LocGlobal, LocClassic, LocSetGlobal, LocimpNewCopy, LocimpNewBool, LocimpAddfac, LocimpMakeloc,
     LocimpSdtor, FacetIncref, FacetDecref, FacetDtor, FacetCtor, FacetSdtor, LockitCtor, LockitDtor,
     InitLocksCtor, InitLocksDtor, InfoGetcvt, InfoWMonths, InfoWDays, InfoDtor, InfoCtor, InfoCtorCat,
     InfoGetcoll, InfoTrue, InfoFalse, InfoName, YarnAssign, YarnCstr,
@@ -221,6 +221,7 @@ constexpr Entry exports[]{
     {"?getline@" IS "QEAAAEAV12@PEAD_J@Z",K::IsGetline},
     {"??5" IS "QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z",K::IsIosManip},
     {"??5" IS "QEAAAEAV01@AEAN@Z",K::IsDouble},
+    {"??5" IS "QEAAAEAV01@AEAM@Z",K::IsFloat},
     {"??5" IS "QEAAAEAV01@AEAI@Z",K::IsUInt},
     {"??5" IS "QEAAAEAV01@AEA_K@Z",K::IsULLong},
     {"??5" IS "QEAAAEAV01@AEAJ@Z",K::IsLong},
@@ -232,6 +233,7 @@ constexpr Entry exports[]{
     {"?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z",K::LocInit},
     {"?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",K::LocGlobal},
     {"?classic@locale@std@@SAAEBV12@XZ",K::LocClassic},
+    {"?global@locale@std@@SA?AV12@AEBV12@@Z",K::LocSetGlobal},
     {"?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z",K::LocimpNewCopy},
     {"?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z",K::LocimpNewBool},
     {"?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z",K::LocimpAddfac},
@@ -357,7 +359,7 @@ constexpr Entry slots[]{
 struct DataEntry { Name name; Va offset; };
 constexpr Va block_size = 0x1000;
 constexpr Va table_offset = 0, vb_ostream = 0x200, vb_istream = 0x208, vb_iostream_is = 0x210,
-             vb_iostream_os = 0x218, classic_offset = 0x240, raise_offset = 0x2a0, cout_offset = 0x300,
+             vb_iostream_os = 0x218, classic_offset = 0x240, raise_offset = 0x2a0, id_count = 0x2a8, cout_offset = 0x300,
              cin_offset = 0x380, cerr_offset = 0x400, clog_offset = 0x480, filebuf_offset = 0x500;
 constexpr Va id_ctype = 0x260, id_codecvt = 0x268, id_wcodecvt = 0x270, id_collate = 0x278,
              id_numpunct = 0x280, id_wctype = 0x288, id_wcollate = 0x290;
@@ -370,6 +372,7 @@ constexpr DataEntry data_exports[]{
     {"?id@?$ctype@_W@std@@2V0locale@2@A",id_wctype},
     {"?id@?$collate@_W@std@@2V0locale@2@A",id_wcollate},
     {"?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA",raise_offset},
+    {"?_Id_cnt@id@locale@std@@0HA",id_count},
     {"?cout@std@@3V" OSA "1@A",cout_offset},
     {"?cin@std@@3V" ISA "1@A",cin_offset},
     {"?cerr@std@@3V" OSA "1@A",cerr_offset},
@@ -762,10 +765,14 @@ struct MsvcpOps {
     }
     Va facet_id(Va id) {
         if (const auto value = rd<Va>(id)) return value;
-        std::lock_guard lock(r.extra_.mutex);
+        // locale::id's conversion is inline in every module, so the counter
+        // is shared with guest code under the locale lock.
+        const auto counter = block()+id_count;
+        Lockit guard(*this,0);
         auto value = rd<Va>(id);
         if (!value) {
-            value = ++r.extra_.facet_ids;
+            value = rd<U32>(counter)+1;
+            wr<U32>(counter,static_cast<U32>(value));
             wr<Va>(id,value);
         }
         return value;
@@ -1272,7 +1279,7 @@ struct MsvcpOps {
         setstate(ios,st);
         return is;
     }
-    Va extract_double(Va is, Va out) {
+    Va extract_real(Va is, Va out, bool single) {
         const auto ios = ios_of(is);
         I32 st = goodbit;
         {
@@ -1301,13 +1308,16 @@ struct MsvcpOps {
                 if (!digits_seen || !valid) st |= failbit;
                 else {
                     errno = 0;
-                    value = std::strtod(text.c_str(),nullptr);
+                    value = single ? std::strtof(text.c_str(),nullptr) : std::strtod(text.c_str(),nullptr);
                     if (errno == ERANGE && std::isinf(value)) {
                         st |= failbit;
-                        value = std::copysign(std::numeric_limits<double>::max(),value);
+                        const auto limit = single ? double(std::numeric_limits<float>::max())
+                                                  : std::numeric_limits<double>::max();
+                        value = std::copysign(limit,value);
                     }
                 }
-                wr<double>(out,value);
+                if (single) wr<float>(out,static_cast<float>(value));
+                else wr<double>(out,value);
             }
         }
         setstate(ios,st);
@@ -1986,7 +1996,8 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
     case K::IsLong: return extract_integer<I32>(self,A(1),true);
     case K::IsUInt: return extract_integer<U32>(self,A(1),false);
     case K::IsULLong: return extract_integer<U64>(self,A(1),false);
-    case K::IsDouble: return extract_double(self,A(1));
+    case K::IsDouble: return extract_real(self,A(1),false);
+    case K::IsFloat: return extract_real(self,A(1),true);
 
     // ------------------------------------------------ locale
     case K::LocId: return facet_id(self);
@@ -1995,6 +2006,31 @@ Va MsvcpOps::invoke(K key, std::span<const Va> args) {
     case K::LocClassic:
         global_locale(false);
         return block() + classic_offset;
+    case K::LocSetGlobal: {
+        // static locale global(const locale&): the result, returned through
+        // the hidden first argument, takes over the previous global
+        // reference. A named locale also becomes the C library's locale.
+        const auto out = A(0), next = rd<Va>(A(1)+8);
+        const auto previous = global_locale(true);
+        if (next != previous) {
+            incref(next);
+            {
+                std::lock_guard lock(r.extra_.mutex);
+                r.extra_.global_locimp = next;
+            }
+            release_locimp(previous);
+            if (const auto name = yarn(next+l_name); name != "*") {
+                const auto text = duplicate(name);
+                const std::array<Va,2> setlocale{0,text};
+                Call proxy(m,setlocale);
+                r.crt_locale_.dispatch("setlocale",proxy,r.streams_,teb);
+                release(text);
+            }
+        }
+        wr<Va>(out,0);
+        wr<Va>(out+8,previous);
+        return out;
+    }
     case K::LocimpNewBool: return new_locimp(B(0),"*");
     case K::LocimpNewCopy: {
         const auto right = A(0);

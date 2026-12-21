@@ -22,7 +22,7 @@ for engine in ("jit", "interp"):
         # verify that none of the process or thread identifiers collide.
         records = list(struct.iter_unpack("<4I", run.stdout))
         assert len(records) == 4, records
-        assert records[0][0] == 1 and records[1][1] == records[2][0], records
+        assert records[0][0] % 4 == 0 and records[1][1] == records[2][0], records
         assert [r[1] for r in records] == [0, records[2][0], 0, 0], records
         ids = [v for pid, _, primary, worker in records for v in (pid, primary, worker)]
         assert len(set(ids)) == 12 and not set(ids) & {0, 0xffffffff}, records

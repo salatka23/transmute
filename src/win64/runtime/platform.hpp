@@ -28,6 +28,10 @@ public:
     // the user consented to elevation: its guest token is elevated and in
     // BUILTIN\Administrators. No host privilege changes.
     void set_elevated(bool elevated) { elevated_ = elevated; }
+    bool token_handle(Va handle) {
+        std::lock_guard lock(mutex_);
+        return tokens_.contains(handle);
+    }
 private:
     std::atomic<bool> elevated_{};
     VirtualMemory& vm_;

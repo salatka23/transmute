@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/service_table.hpp"
 #include "win64/runtime/shell_strings.hpp"
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/resolver.hpp"
@@ -127,6 +128,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (library == "kernel32.dll" && name.starts_with("W") &&
         (name == "WaitOnAddress" || name == "WakeByAddressAll" || name == "WakeByAddressSingle"))
         return false;
+    if (CoreOps::find(library,name)) return true;
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
         fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
         nt_string_export(library,name) || kernel_core_export(library,name) || shlwapi_text_export(library,name) ||
@@ -242,7 +244,7 @@ bool Runtime::system_export(Name library, Name name) {
         name == "GetTokenInformation" || name.starts_with("LookupPrivilegeValue") ||
         name == "AdjustTokenPrivileges" || name.find("Sid") != name.npos || name == "CheckTokenMembership" ||
         name.starts_with("DuplicateToken") || name == "OpenThreadToken" || name == "ImpersonateSelf" ||
-        name == "RevertToSelf" || name == "MapGenericMask" || name == "AccessCheck" ||
+        name == "RevertToSelf" || name == "MapGenericMask" ||
         name.find("SecurityDescriptor") != name.npos ||
         name.starts_with("GetFileSecurity") || name.starts_with("SetFileSecurity"))
         return library == "advapi32.dll";
