@@ -68,6 +68,11 @@ def add_survey_cases():
         "sqlitebrowser": ("survey/sqlitebrowser", "DB Browser for SQLite.exe", [], 90, True),
         "ditto": ("survey/ditto/Ditto", "Ditto.exe", [], 40, True),
         "sqlite3": ("census/sqlite", "sqlite3.exe", ["-version"], 30, False),
+        # Qt GUIs whose event loops run on more than one thread.
+        "vlc-qt": ("census/vlc/vlc-3.0.21", "vlc.exe", ["--no-qt-privacy-ask", "--no-video"], 90, True),
+        "qview": ("survey/qview/qView", "qView.exe", [], 90, True),
+        "flameshot": ("survey/flameshot/flameshot-15.0.0-win64", "bin/flameshot.exe", ["config"], 90, True),
+        "copyq": ("survey/copyq/copyq-17.0.0", "copyq.exe", ["--start-server", "show"], 90, True),
     }
     for name, case in extra.items():
         CASES.setdefault(name, case)

@@ -79,4 +79,12 @@ fetch sqlitebrowser "$gh/sqlitebrowser/sqlitebrowser/releases/download/v3.13.1/D
     22375e275ec42d96de1d3b8e9ea4ed86d2a3505c4d0ffcbd1af67aa4003e5e4d zip
 fetch ditto "$gh/sabrogden/Ditto/releases/download/3.24.246.0/DittoPortable_64bit_3_24_246_0.zip" \
     d3e1e90d6cf8fa8fc067d718d150422f34feac40081137643b2987cd6da0f004 zip
+# Qt 6 GUI programs (feat/gui-threads): each Qt event loop on a worker
+# thread owns a message-only window, so these exercise USER32 threading.
+fetch copyq "$gh/hluk/CopyQ/releases/download/v17.0.0/copyq-17.0.0.zip" \
+    1601e47339d4eda19b6f4890a00cbbe7fd00a7e5d5c3b613b9b2c8d3eeb04d19 zip
+fetch flameshot "$gh/flameshot-org/flameshot/releases/download/v15.0.0/flameshot-15.0.0-win64.zip" \
+    c07506aafb5a4af6a31177b9e4d001f6d14abbb112dd43a21ff7e636f9958a95 zip
+fetch qview "$gh/jurplel/qView/releases/download/7.1/qView-7.1-win64.zip" \
+    dce9dc09be15c003d5bf4a73971b7e66790c66692db163813b9f266341bcaa25 zip
 echo "survey programs ready in $dir"
