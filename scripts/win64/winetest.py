@@ -328,9 +328,17 @@ def report(results, out=sys.stdout, top=30):
         print(file=out)
 
 
+# Units whose outcome depends on the host's GPU drivers rather than on the
+# runtime: without MoltenVK, Wine's vulkan test skips after two checks (the
+# GitHub macOS runner has no Vulkan driver). They are reported, not compared.
+HOST_DEPENDENT_PROGRAMS = ("vulkan-1_test",)
+
+
 def compare(results, baseline_path):
     baseline = json.loads(baseline_path.read_text())
     flaky = set(baseline.get("flaky", []))
+    flaky |= {k for k in list(results["units"]) + list(baseline["units"])
+              if k.split(":")[0] in HOST_DEPENDENT_PROGRAMS}
     regressions = []
     for key, now in results["units"].items():
         before = baseline["units"].get(key)
