@@ -143,7 +143,7 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
             Call proxy(memory_,args);
             return registry_.dispatch(base,proxy,t.cpu.gs_base).value_or(1);
         };
-        constexpr Va any_type = 0xffff, set_value = 2, query_value = 1;
+        constexpr Va any_type = 0xffff, set_value = 2;
         auto with_key = [&](Va root, Va subkey, Va access, bool create, auto&& use) -> Va {
             const bool empty = !subkey || (wide ? !m.read<char16_t>(subkey) : !m.read<char>(subkey));
             if (empty) return use(root);
