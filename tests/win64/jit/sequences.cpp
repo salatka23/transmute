@@ -116,6 +116,40 @@ void dead_compare() {
             !engine.counters().fallback,"CMP followed by OR AX,AX");
 }
 
+void pair_address_alias() {
+    // When comparison fails, the memory pair replaces RDX:RAX. Either
+    // register may also be the base used to fetch that memory.
+    for (bool wide : {false,true}) for (auto base : {Rax,Rdx}) {
+        const std::uint8_t body[]{
+            0xf0, std::uint8_t(wide ? 0x48 : 0x40), 0x0f,0xc7, std::uint8_t(8+base),
+            0x48,0x89,0xc6, // mov rsi,rax
+            0x48,0x89,0xd7, // mov rdi,rdx
+            0xeb,0};
+        Memory vm;
+        vm.map(code,page_size,Read|Write);
+        vm.map(data,page_size,Read|Write);
+        vm.write(code,body,sizeof(body));
+        vm.protect(code,page_size,Read|Execute);
+        constexpr std::array<Va,2> pair{0x5566778811223344ull,0x123456789abcdef0ull};
+        vm.write(data,pair);
+        for (auto mode : {Mode::Interpreter, Mode::Jit}) {
+            Engine engine(vm,mode);
+            Cpu c;
+            c.rip=code;
+            c.gpr[base]=data;
+            c.rflags=0x243;
+            for (int step=0; step<4 && c.rip<code+sizeof(body); ++step) engine.step(c,4);
+            require(c.rip==code+sizeof(body) && c.gpr[Rax]==(wide ? pair[0] : 0x11223344) &&
+                    c.gpr[Rdx]==(wide ? pair[1] : 0x55667788) && c.gpr[Rsi]==c.gpr[Rax] &&
+                    c.gpr[Rdi]==c.gpr[Rdx] && c.rflags==0x203 && vm.read<std::array<Va,2>>(data)==pair,
+                    "CMPXCHG pair reused stale address base");
+            if (mode==Mode::Jit)
+                require(engine.counters().jit_instructions==4 && !engine.counters().fallback,
+                        "CMPXCHG pair did not execute in JIT");
+        }
+    }
+}
+
 void string_index_alias() {
     // PCMPISTRI writes ECX, which is also the memory index. The subsequent
     // MOV must observe that implicit result even when RCX is register-cached.
@@ -222,6 +256,7 @@ void exercise(Va seed, unsigned cases) {
 int main(int argc,char** argv) try {
     const auto start=std::chrono::steady_clock::now();
     dead_compare();
+    pair_address_alias();
     string_index_alias();
     exercise(argc>1 ? std::strtoull(argv[1],nullptr,0) : 0x51a7b17e,
              argc>2 ? std::strtoul(argv[2],nullptr,0) : 2048);

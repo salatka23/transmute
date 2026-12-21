@@ -683,6 +683,9 @@ class Emitter : public IntegerCode {
         flush_all_gprs(true);
         const bool wide = d.dst.width == 128;
         address(d,d.dst,1);
+        // A failed compare overwrites the implicit RDX:RAX pair. Drop any
+        // cached copy introduced when computing the memory address.
+        flush_all_gprs(true);
         mov(0,frame);
         imm(2,d.dst.width/8);
         load(lhs,cpu,reg(Rax));
