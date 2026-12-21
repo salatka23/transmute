@@ -113,7 +113,10 @@ inline std::vector<offscreen::Color> png(Memory& m, Va data, Va size, Entry entr
 // The header's doubled height includes both planes. An alpha-bearing BGRA
 // image takes precedence over its legacy mask. COLORREF's high byte is free
 // for partial opacity; 0xffffffff is reserved for transparent pixels.
-inline std::vector<offscreen::Color> decode(Memory& m, Va data, Va size, Entry entry) {
+// CreateIconFromResource also accepts a 32-bit image whose AND mask is
+// omitted (alpha_only): its alpha channel alone defines transparency.
+inline std::vector<offscreen::Color> decode(Memory& m, Va data, Va size, Entry entry,
+                                            bool alpha_only = false) {
     const auto w = entry.width, h = entry.height;
     if (size < 40 || entry.bytes != size || w < 1 || h < 1 || w > 256 || h > 256) return {};
     if (m.read<unsigned>(data) == 0x474e5089) return png(m, data, size, entry);
@@ -130,9 +133,10 @@ inline std::vector<offscreen::Color> decode(Memory& m, Va data, Va size, Entry e
     const auto color_start = 40 + palette * 4;
     const auto mask_start = color_start + pitch * h;
     const auto end = mask_start + mask_pitch * h;
-    if (end > size) return {};
+    const bool masked = end <= size;
+    if (!masked && !(alpha_only && depth == 32 && mask_start <= size)) return {};
     std::vector<std::uint8_t> bytes(end);
-    m.read(data, bytes.data(), bytes.size());
+    m.read(data, bytes.data(), masked ? end : mask_start);
     bool alpha{};
     if (depth == 32)
         for (auto i = color_start + 3; i < mask_start; i += 4) alpha |= bytes[i] != 0;

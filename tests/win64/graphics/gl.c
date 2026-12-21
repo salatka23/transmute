@@ -145,7 +145,7 @@ int entry(void) {
     int index=ChoosePixelFormat(dc,&requested);
     if (index!=1 || DescribePixelFormat(dc,1,40,&p)!=1 || p.size!=40 || p.version!=1 ||
         (p.flags&0x25)!=0x25 || p.bits!=32 || p.depth!=24 || p.stencil!=8 || p.type) return 3;
-    if (SetPixelFormat(dc,2,&p) || !SetPixelFormat(dc,index,&p) || SetPixelFormat(dc,index,&p) ||
+    if (SetPixelFormat(dc,2,&p) || !SetPixelFormat(dc,index,&p) || !SetPixelFormat(dc,index,&p) ||
         GetPixelFormat(dc)!=1 || SwapBuffers(dc)) return 4;
     handle previous=dc;
     if (!ReleaseDC(window,dc) || GetPixelFormat(previous)) return 5;

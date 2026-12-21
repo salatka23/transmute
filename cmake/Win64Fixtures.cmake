@@ -1101,6 +1101,11 @@ win64_fixture(gl_core SOURCE "${graphics_tests}/gl_core.c" SUBSYSTEM windows
 add_test(NAME win64_m6_gl_core COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/gl_core.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/gl_core.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_gl_core PROPERTIES TIMEOUT 65)
+win64_fixture(devices SOURCE "${graphics_tests}/devices.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+add_test(NAME win64_m6_devices COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/devices.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/devices.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_devices PROPERTIES TIMEOUT 65)
 win64_import_library(gl_arrays "${graphics_tests}")
 win64_fixture(gl_arrays SOURCE "${graphics_tests}/gl_arrays.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gl_opengl32.lib" "${guest_dir}/gl_gdi32.lib" "${guest_dir}/gl_arrays.lib"

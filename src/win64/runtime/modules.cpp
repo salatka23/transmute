@@ -24,6 +24,8 @@ std::string key(std::string_view name) {
     if (result.find('.') == std::string::npos) result += ".dll";
     if (result.starts_with("api-ms-win-crt-")) return "ucrtbase.dll";
     if (result.starts_with("api-ms-win-core-") || result.starts_with("ext-ms-win-kernel")) return "kernel32.dll";
+    // WSOCK32 forwards its Winsock 1.1 names and ordinals to WS2_32.
+    if (result == "wsock32.dll") return "ws2_32.dll";
     return result;
 }
 
@@ -44,7 +46,8 @@ bool system_library(std::string_view name) {
         "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
         "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll"
     };
-    return std::find(std::begin(native),std::end(native),name) != std::end(native);
+    return std::find(std::begin(native),std::end(native),name) != std::end(native) ||
+        Devices::system_library(name);
 }
 
 // Local clean-room services handle these public automation entry points.

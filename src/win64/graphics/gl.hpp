@@ -28,6 +28,7 @@ public:
     static bool exported(std::string_view library, std::string_view name);
     void bind(std::function<Va(std::string_view)> register_service);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb);
+    Va presents() const; // successful SwapBuffers on OpenGL windows
 
 private:
     struct Impl;

@@ -13,6 +13,7 @@
 #include <OpenGL/glext.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -355,6 +356,7 @@ Va call_lists(Context& ctx, Call& c) {
 } // namespace
 
 struct Gl::Impl {
+    std::atomic<Va> swaps{}; // frames presented to guest windows
     Gui& gui;
     VirtualMemory& vm;
     std::mutex mutex;
@@ -424,7 +426,10 @@ struct Gl::Impl {
             }
             return 1;
         }
-        if (Word(c.arg(1))!=1 || !formatted.insert(window).second) return fail(c,invalid_format);
+        // A window's pixel format is set once. Repeating the same format is
+        // accepted (Godot does this); there is no other format to change to.
+        if (Word(c.arg(1))!=1) return fail(c,invalid_format);
+        formatted.insert(window);
         return 1;
     }
 
@@ -497,7 +502,11 @@ struct Gl::Impl {
             return fail(c,invalid_handle);
         if (ctx->begun) return fail(c,busy);
         Bound scope(ctx->native);
-        if (ctx->core) return swap_core(c,*ctx);
+        if (ctx->core) {
+            const auto result=swap_core(c,*ctx);
+            if (result) ++swaps;
+            return result;
+        }
         auto width=ctx->frame.width,height=ctx->frame.height;
         std::vector<std::byte> data(ctx->frame.pixels()*4);
         glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,data.data());
@@ -506,7 +515,9 @@ struct Gl::Impl {
             auto* row=data.data()+y*stride;
             std::swap_ranges(row,row+stride,data.data()+(height-1-y)*stride);
         }
-        return gui.present_window(ctx->window,width,height,false,data);
+        const bool shown=gui.present_window(ctx->window,width,height,false,data);
+        if (shown) ++swaps;
+        return shown;
     }
 
     // Present the private default framebuffer, then follow the window size.
@@ -514,12 +525,26 @@ struct Gl::Impl {
         auto& state=*ctx.core;
         auto data=glcore::read_default(state);
         unsigned width=state.width, height=state.height;
+        unsigned w{}, h{};
+        const bool sized=gui.present_window(ctx.window,w,h,false,{}) && w && h && Va(w)*h <= (64u<<20);
+        if (sized && (w!=width || h!=height)) {
+            // The window changed size while this frame was drawn. The client
+            // area shows the buffer's lower-left corner (the GL origin), so a
+            // frame drawn for the new size by a WM_SIZE-driven viewport fits.
+            std::vector<std::byte> fitted(std::size_t(w)*h*4);
+            const unsigned cols=std::min(w,width), rows=std::min(h,height);
+            for (unsigned y=0;y<rows;++y)
+                std::copy_n(data.data()+(std::size_t(height-rows+y)*width)*4,std::size_t(cols)*4,
+                            fitted.data()+(std::size_t(h-rows+y)*w)*4);
+            data=std::move(fitted);
+            width=w;
+            height=h;
+        }
         const auto id=bound_id(ctx);
         const auto frame=++presents[id];
         capture(id,frame,width,height,data);
         if (!gui.present_window(ctx.window,width,height,false,data)) return fail(c,invalid_handle);
-        unsigned w{}, h{};
-        if (gui.present_window(ctx.window,w,h,false,{}) && Va(w)*h <= (64u<<20)) glcore::resize(state,w,h);
+        if (sized && (w!=state.width || h!=state.height)) glcore::resize(state,w,h);
         pace(id);
         return 1;
     }
@@ -900,6 +925,7 @@ struct Gl::Impl {
 
 Gl::Gl(Gui& gui,VirtualMemory& vm) : impl_(std::make_unique<Impl>(gui,vm)) {}
 Gl::~Gl() = default;
+Va Gl::presents() const { return impl_->swaps.load(std::memory_order_relaxed); }
 
 namespace {
 // Name -> library for every routed WGL/GDI/OpenGL service. Built once; a

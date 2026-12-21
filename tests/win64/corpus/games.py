@@ -59,18 +59,16 @@ def run(runner, prefix, name, trace):
         cmd += [str(Path(prefix) / "Apps" / exe), *args]
         start = time.time()
         try:
+            limit = int(os.environ.get("GAMES_LIMIT", limit))
             proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
             code, out, err = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
             code, out, err = "timeout", e.stdout or b"", e.stderr or b""
         elapsed = time.time() - start
     text = err.decode("utf-8", "replace")
-    first = ""
-    for line in text.splitlines():
-        if "unimplemented" in line or "fault" in line.lower() or "error" in line.lower():
-            if not line.startswith("{"):
-                first = line.strip()[:200]
-                break
+    # The runner reports the stopping reason on the last line before stats.
+    lines = [l for l in text.splitlines() if l.strip() and not l.startswith('{"host"')]
+    first = next((l for l in lines if "transmute-win64:" in l), lines[-1] if lines else "").strip()[:240]
     apis = [api for api, pattern in API_MARKERS if pattern.search(text)]
     stats = {}
     for line in text.splitlines():

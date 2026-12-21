@@ -1,6 +1,7 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
+#include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
 
@@ -71,6 +72,7 @@ Runtime::Runtime(Launch options)
         return gui_.present_window(window,width,height,bgra,data);
     });
     gl_.bind([this](std::string_view name) { return register_service("opengl32.dll",name); });
+    devices_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     graphics_.bind([this](std::string_view name) { return register_service("d3d11.dll",name); });
 }
 
@@ -487,6 +489,7 @@ void Runtime::dispatch(GuestThread& t) {
         result = stl_sync_.dispatch(name,call,threads_,memory_.read<unsigned>(t.cpu.gs_base+0x48));
     if (!result && compat_export(service.library,name)) result = compat_api(name,call,t);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && Devices::owns(service.library)) result = devices_.dispatch(service.library,name,call);
     if (!result && SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
     if (!result) result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
@@ -534,6 +537,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Registry::supports(name)) result = registry_.dispatch(name,call,t.cpu.gs_base);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
+    if (!result) result = fallback_services::dispatch(service.library,name,call);
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
     if (nt_wait && static_cast<unsigned>(*result) == 0xffffffffu) {
         const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);

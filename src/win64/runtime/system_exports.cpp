@@ -3,6 +3,7 @@
 #include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/runtime/desktop_services.hpp"
+#include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
 #include "win64/runtime/crt_numbers.hpp"
@@ -69,8 +70,9 @@ Name gui_module(Name name) {
 } // namespace
 
 bool Runtime::system_export(Name library, Name name) {
-    if (compat_export(library,name)) return true;
+    if (compat_export(library,name) || fallback_services::exported(library,name)) return true;
     if (auto owner=Gl::owner(name); !owner.empty()) return Gl::exported(library,name);
+    if (Devices::owns(library)) return Devices::exported(library,name);
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
