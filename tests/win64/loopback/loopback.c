@@ -129,8 +129,16 @@ static u32 malformed(void) {
     RECORD(connect(s,&a,16));
     a.family = 2;
     a.ip = 0;
-    RECORD(bind(s,&a,16));              // no wildcard binds
-    RECORD(connect(s,&a,16));
+    {   // A wildcard bind takes the namespace's single interface and port space.
+        Socket w = SOCKET(), clash = SOCKET();
+        Address seen, at = local(server_port);
+        int length = 16;
+        CHECK(w != BAD && clash != BAD && !bind(w,&a,16) && !getsockname(w,&seen,&length) &&
+              length == 16 && seen.ip == 0 && seen.port == a.port);
+        FAILED(bind(clash,&at,16),10048);
+        CHECK(!closesocket(w) && !closesocket(clash));
+    }
+    RECORD(connect(s,&a,16));           // no wildcard destination
     a.ip = htonl(0xc0000201u);          // TEST-NET-1, rejected by the guest
     RECORD(bind(s,&a,16));
     RECORD(connect(s,&a,16));

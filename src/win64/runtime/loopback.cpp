@@ -52,10 +52,13 @@ Word input_port(Call& c, unsigned index, AddressUse use) {
     if (!c.arg(index) || Int(c.arg(index+1)) < Int(sizeof(Address))) throw Failure{fault};
     const auto a = c.memory.read<Address>(c.arg(index));
     const bool binding = use == AddressUse::Bind;
-    // A zero address can clear a UDP default peer. It never binds a
-    // wildcard endpoint or routes a packet outside the private namespace.
+    // A zero address can clear a UDP default peer. A zero bind address
+    // (INADDR_ANY) is the wildcard: the namespace has a single interface,
+    // 127.0.0.1, so the endpoint takes the same port space and receives only
+    // traffic sent inside this runtime. No packet is routed outside it.
     if (use == AddressUse::DatagramPeer && !a.address && (a.family == ipv4 || !a.family)) return 0;
     if (a.family != ipv4) throw Failure{binding ? fault : no_family};
+    if (binding && !a.address) return __builtin_bswap16(a.port);
     if (a.address != loopback) throw Failure{binding || !a.address ? unavailable : unreachable};
     if (!binding && !a.port) throw Failure{unavailable};
     return __builtin_bswap16(a.port);
@@ -225,6 +228,7 @@ struct Socket {
     explicit Socket(bool message) { if (message) datagrams.emplace(); }
 
     Word port{};
+    bool wildcard{}; // bound to INADDR_ANY; getsockname reports 0.0.0.0 until connected
     bool nonblocking{}, accepted{}, reuse{}, keepalive{}, nodelay{}, broadcast{}, connect_pending{};
     Dword receive_timeout{}, send_timeout{}, linger{};
     Selection selection;
@@ -942,6 +946,7 @@ struct Loopback::Impl {
             const bool message = s.datagrams.has_value();
             if (port && owner(port,message)) throw Failure{in_use};
             s.port = port ? port : choose_port(message);
+            s.wildcard = !c.memory.read<Dword>(c.arg(1) + 4);
             return 0;
         }
         if (name == "listen") {
@@ -973,7 +978,8 @@ struct Loopback::Impl {
                 else if (s.connection) port = s.accepted ? s.connection->client_port : s.connection->server_port;
                 else throw Failure{not_connected};
                 if (!port) throw Failure{not_connected};
-            } else if (s.datagrams && s.datagrams->implicit && !s.datagrams->peer) ip = 0;
+            } else if (s.datagrams ? !s.datagrams->peer && (s.datagrams->implicit || s.wildcard)
+                                   : s.wildcard && !s.connection) ip = 0;
             if (!port) throw Failure{invalid};
             output_address(c,c.arg(1),c.arg(2),port,ip);
             return 0;

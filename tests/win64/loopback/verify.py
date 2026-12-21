@@ -14,7 +14,7 @@ ERRORS = (
     10047, 10044, 10041, 10043, 10022, 10022, 10022,    # creators
     10022, 10022, 10022, 10057, 10057, 10057, 10057,    # unbound / unconnected
     10038, 10014, 10014, 10014, 10014, 10014, 10047,    # bad handle, pointers, size, family
-    10049, 10049, 10049, 10051, 10049, 10051, 10049,    # wildcard, other IPs, port zero
+    10049, 10049, 10051, 10049, 10051, 10049,           # wildcard destination, other IPs, port zero
     10061, 10022, 10048, 10061,                         # no listener and duplicate bind
     10014, 10014, 10014, 10014, 10014, 10022, 10042, 10014,  # outputs and options
     10022, 10022, 10014, 10022, 10022, 10022, 10038,    # descriptor sets and timeout
