@@ -284,6 +284,10 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         process_.set_console_subsystem(memory_.read<std::uint16_t>(header + 24 + 68) == 3);
     }
     auto& current = modules_.emplace(base,std::move(mod)).first->second;
+    if (current.image) {
+        std::lock_guard addresses(addresses_mutex_);
+        images_.insert_or_assign(base,SehModule{base,current.image->size(),current.image->exception_directory()});
+    }
     names_.emplace(name,base); // make exports visible during circular binding
     ldr_link(current);
     try {
@@ -481,7 +485,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
 }
 
 Va Runtime::register_service(std::string_view library, std::string_view name, bool unavailable) {
-    std::lock_guard lock(modules_mutex_);
+    std::lock_guard lock(addresses_mutex_);
     if (services_.size() >= (return_pc-service_base)/16)
         throw std::runtime_error("Win64 service table exhausted");
     const Va address = service_base + 16 * services_.size();
@@ -578,6 +582,10 @@ void Runtime::discard_module(Va base) {
     std::erase(order_,base);
     resources_.unload(base);
     vm_.unregister_image(base);
+    {
+        std::lock_guard addresses(addresses_mutex_);
+        images_.erase(base);
+    }
     memory_.unmap(base,m.image->size());
     const auto [first,last] = names_.equal_range(m.name);
     for (auto it=first; it!=last; ++it) {

@@ -437,7 +437,7 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
 void Runtime::dispatch(GuestThread& t) {
     Service service;
     {
-        std::lock_guard lock(modules_mutex_);
+        std::shared_lock lock(addresses_mutex_);
         auto found = services_.find(t.cpu.rip);
         if (found == services_.end()) throw MemoryFault(t.cpu.rip,Execute);
         service = found->second;

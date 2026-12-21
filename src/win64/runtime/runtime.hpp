@@ -44,6 +44,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -184,7 +185,14 @@ private:
     InitOnce once_{vm_};
     std::map<Va,Module> modules_;
     std::multimap<std::string,Va,std::less<>> names_;
+    // The loader lock above stays held while a DLL entry point or TLS callback
+    // runs, and that code may wait for a lock whose owner is inside another
+    // service or raises an exception. Finding the service at an address, or
+    // the image around one, therefore takes only this lock. No guest code
+    // runs under it. Services are never removed.
+    std::shared_mutex addresses_mutex_;
     std::map<Va,Service> services_;
+    std::map<Va,SehModule> images_;
     std::vector<Va> order_;
     Va image_base_{}, next_base_ = 0x500000000, native_base_ = 0x700000000000;
     std::array<bool,512> static_tls_{};

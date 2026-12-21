@@ -68,6 +68,7 @@ EXPECTED = {
     "desktop": b"GUI virtual desktop, position and controls OK\n",
     "window": b"GUI callbacks, paint and pixels OK\n",
     "edit": b"GUI Unicode edit, save and reopen OK\n",
+    "attach_lock": b"thread attach waits, the owner continues\n",
     "threads_tls": b"worker=566 TLS=100 slots FLS=2 TEB isolated\n",
     "jit_smc": (Path(__file__).parents[1] / "fx/corpus/expected/jit_smc.txt").read_text(encoding="utf-8").replace("\n", "\r\n").encode(),
     "seh_callback": b"SEH across two native callbacks OK\n",

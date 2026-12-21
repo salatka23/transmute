@@ -482,6 +482,9 @@ win64_integration(m3_file_io file_io)
 win64_fixture(threads_tls LIBS "${kernel_lib}" HEADERS "${api_header}"
     FLAGS -fno-unroll-loops LINK_FLAGS /include:_tls_used)
 win64_integration(m3_threads_tls threads_tls)
+win64_import_library(attach_lock_kernel32 "${PROJECT_SOURCE_DIR}/tests/win64/fixtures")
+win64_fixture(attach_lock LIBS "${kernel_lib}" "${guest_dir}/attach_lock_kernel32.lib" HEADERS "${api_header}" LINK_FLAGS /include:_tls_used)
+win64_integration(m3_attach_lock attach_lock)
 add_test(NAME win64_m3_hardened_smc COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/win64/integration.py" "$<TARGET_FILE:transmute-win64>"
     "${guest_dir}/jit_smc.exe" "${CMAKE_CURRENT_BINARY_DIR}"
