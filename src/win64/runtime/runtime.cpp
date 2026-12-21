@@ -582,6 +582,8 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && compat_export(service.library,name)) result = compat_api(name,call,t);
     if (!result && profile_export(service.library,name)) result = profile_api(name,call);
     if (!result && security_export(service.library,name)) result = security_api(name,call);
+    if (!result && winrt_export(service.library,name)) result = winrt_api(name,call,t);
+    if (!result && nt_string_export(service.library,name)) result = nt_string_api(name,call);
     if (!result && kernel_extra_export(service.library,name)) result = kernel_extra_api(name,call,t);
     if (!result) result = system_extra_api(service.library,name,call,t);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);

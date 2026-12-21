@@ -782,6 +782,10 @@ struct ProcessApi::Impl {
             call.memory.write(call.arg(1), still_active);
             return 1;
         }
+        // No other table owns process handles: anything else, including a
+        // null handle from a failed CreateProcess, is invalid.
+        if (name == "GetExitCodeProcess" && (handle < first_handle || handle >= handle_limit))
+            throw FileError(6, "not a process handle");
         if (handle < first_handle || handle >= handle_limit) return std::nullopt;
         auto& object = get(handle);
         if (auto result = information(object.flags)) return result;

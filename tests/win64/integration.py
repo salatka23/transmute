@@ -13,6 +13,7 @@ EXPECTED = {
     "compat_fiber": b"fibers switch, preserve state and exit OK\n",
     "compat_security": b"security identifiers, ACLs and descriptors OK\n",
     "compat_extra": b"search paths, volumes, contexts and process memory OK\n",
+    "compat_core": b"WinRT strings, activation contexts and NT strings OK\n",
     "extended": b"",
     "unwind": b"",
     "target_context": b"",

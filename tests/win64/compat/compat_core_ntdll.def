@@ -1,0 +1,23 @@
+LIBRARY ntdll.dll
+EXPORTS
+RtlInitUnicodeString
+RtlInitAnsiString
+RtlCreateUnicodeString
+RtlFreeUnicodeString
+RtlFreeAnsiString
+RtlEqualUnicodeString
+RtlCompareUnicodeString
+RtlAppendUnicodeToString
+RtlUnicodeStringToAnsiString
+RtlAnsiStringToUnicodeString
+RtlUnicodeStringToInteger
+RtlIntegerToUnicodeString
+RtlStringFromGUID
+RtlGUIDFromString
+RtlHashUnicodeString
+RtlDuplicateUnicodeString
+towlower
+toupper
+_itoa
+_ui64tow
+wcstoul

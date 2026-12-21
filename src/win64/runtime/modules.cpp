@@ -328,6 +328,24 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     return base;
 }
 
+// The C runtime functions that NTDLL exports on x64.
+bool Runtime::ntdll_crt_export(std::string_view name) {
+    static constexpr std::string_view names[]{
+        "_atoi64","_i64toa","_i64tow","_itoa","_itow","_ltoa","_ltow","_memccpy","_memicmp","_snprintf",
+        "_snprintf_s","_snwprintf","_snwprintf_s","_splitpath","_strcmpi","_stricmp","_strlwr","_strnicmp",
+        "_strupr","_ui64toa","_ui64tow","_ultoa","_ultow","_vsnprintf","_vsnwprintf","_wcsicmp","_wcslwr",
+        "_wcsnicmp","_wcsupr","_wtoi","_wtoi64","_wtol","abs","atan","atoi","atol","bsearch","ceil","cos",
+        "fabs","floor","isalnum","isalpha","iscntrl","isdigit","isgraph","islower","isprint","ispunct",
+        "isspace","isupper","iswalpha","iswctype","iswdigit","iswlower","iswspace","iswxdigit","isxdigit",
+        "labs","log","mbstowcs","memchr","memcmp","memcpy","memmove","memset","pow","qsort","sin","sprintf",
+        "sqrt","sscanf","strcat","strchr","strcmp","strcpy","strcspn","strlen","strncat","strncmp","strncpy",
+        "strpbrk","strrchr","strspn","strstr","strtol","strtoul","swprintf","tan","tolower","toupper",
+        "towlower","towupper","vsprintf","wcscat","wcschr","wcscmp","wcscpy","wcscspn","wcslen","wcsncat",
+        "wcsncmp","wcsncpy","wcspbrk","wcsrchr","wcsspn","wcsstr","wcstol","wcstombs","wcstoul"
+    };
+    return std::ranges::find(names,name) != std::end(names);
+}
+
 Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::string_view symbol,
                                                 unsigned ordinal) {
     auto library = key(dll);
@@ -349,6 +367,11 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     if (library == "combase.dll" && !name.empty() && !system_export(library,name) &&
         system_export("ole32.dll",name))
         library = "ole32.dll";
+    // NTDLL exports a subset of the C runtime for native code. Bind those
+    // names to the CRT implementation the runtime already provides.
+    if (library == "ntdll.dll" && !name.empty() && !system_export(library,name) &&
+        ntdll_crt_export(name) && system_export("msvcrt.dll",name))
+        library = "msvcrt.dll";
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
     if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
     if (name.empty() && library == "comctl32.dll") {

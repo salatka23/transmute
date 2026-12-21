@@ -314,6 +314,11 @@ private:
     std::optional<Va> kernel_extra_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> security_api(std::string_view name, Call& call);
     static bool compat_system_export(std::string_view library, std::string_view name);
+    static bool winrt_export(std::string_view library, std::string_view name);
+    static bool nt_string_export(std::string_view library, std::string_view name);
+    static bool ntdll_crt_export(std::string_view name);
+    std::optional<Va> nt_string_api(std::string_view name, Call& call);
+    std::optional<Va> winrt_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> compat_system_api(std::string_view name, Call& call, GuestThread& thread);
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);

@@ -114,7 +114,8 @@ Name gui_module(Name name) {
 
 bool Runtime::system_export(Name library, Name name) {
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
-        fiber_export(library,name) || security_export(library,name) ||
+        fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
+        nt_string_export(library,name) ||
         kernel_extra_export(library,name) || system_extra_export(library,name) ||
         fallback_services::exported(library,name)) return true;
     if (crt_extra_export(library,name)) return true;
