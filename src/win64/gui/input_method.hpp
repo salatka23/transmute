@@ -68,7 +68,8 @@ public:
             "ImmGetCompositionWindow","ImmSetCompositionWindow","ImmGetCandidateWindow","ImmSetCandidateWindow",
             "ImmGetCompositionFontW","ImmSetCompositionFontW","ImmNotifyIME",
             "ImmGetCompositionFontA","ImmSetCompositionFontA","ImmAssociateContext","ImmAssociateContextEx",
-            "ImmGetDefaultIMEWnd","ImmGetOpenStatus","ImmGetVirtualKey","ImmEscapeW","ImmEscapeA"
+            "ImmGetDefaultIMEWnd","ImmGetOpenStatus","ImmGetVirtualKey","ImmEscapeW","ImmEscapeA",
+            "ImmDisableIME"
         };
         return std::ranges::find(names,name)!=std::end(names);
     }
@@ -117,6 +118,9 @@ public:
         // no UI window and answers no driver escapes.
         if (name=="ImmGetDefaultIMEWnd" || name=="ImmGetVirtualKey" || name.starts_with("ImmEscape")) return 0;
         if (name=="ImmGetOpenStatus") return 0;
+        // ImmDisableIME(thread): with no IME engine there is nothing to
+        // disable for any thread, 0 (current) or -1 (process).
+        if (name=="ImmDisableIME") return 1;
         if (name=="ImmSetCompositionFontA" || name=="ImmGetCompositionFontA") {
             if (!context_ || c.arg(0)!=context_ || !c.arg(1)) return 0;
             // LOGFONTA shares the first 28 bytes; the face is 32 ANSI characters.

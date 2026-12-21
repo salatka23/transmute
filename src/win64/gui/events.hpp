@@ -380,6 +380,8 @@ struct Timers {
                 id = next++;
             }
         }
+        // Timers are USER objects: a process holds at most 10000.
+        if (pending.size() >= 10000 && !pending.contains({hwnd, id})) return 0;
         auto delay = Millis(std::clamp(interval, 10u, 0x7fffffffu));
         pending[{hwnd, id}] = {Clock::now() + delay, delay, callback, thread};
         return id ? id : 1;

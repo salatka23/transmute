@@ -107,9 +107,22 @@ inline bool sync_only(unsigned id) {
     case 0x4a: case 0x4e: case 0x7c: case 0x7d: case 0x81: case 0x83:
     case 0xc2: case 0xc4: case 0xd0: case 0xdc: case 0xdd:
     case 0x214: case 0x216: case 0x220: case 0x229: case 0x2e0:
+    // Edit, combo box and list box messages that take a buffer, string
+    // or rectangle.
+    case 0xb0: case 0xb2: case 0xb3: case 0xb4: case 0xcb:
+    case 0x143: case 0x145: case 0x148: case 0x14a: case 0x14c: case 0x14d:
+    case 0x152: case 0x158: case 0x164:
+    case 0x180: case 0x181: case 0x189: case 0x18c: case 0x18d: case 0x18f:
+    case 0x191: case 0x192: case 0x196: case 0x198: case 0x1a2:
         return true;
     default: return false;
     }
+}
+
+// The same for one message: WM_DEVICECHANGE events with the 0x8000 bit
+// carry a DEV_BROADCAST pointer.
+inline bool sync_only(unsigned id, std::uint64_t w) {
+    return sync_only(id) || (id == 0x219 && (w & 0x8000));
 }
 
 } // namespace transmute::win64::acp

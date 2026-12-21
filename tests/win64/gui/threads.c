@@ -42,7 +42,7 @@ IMPORT u32 GetQueueStatus(u32);
 IMPORT void Sleep(u32);
 IMPORT u64 GetTickCount64(void);
 
-enum { WM_DESTROY = 2, WM_QUIT = 0x12, WM_TIMER = 0x113, WM_USER = 0x400, PM_REMOVE = 1,
+enum { WM_DESTROY = 2, WM_NCDESTROY = 0x82, WM_QUIT = 0x12, WM_TIMER = 0x113, WM_USER = 0x400, PM_REMOVE = 1,
        QS_SENDMESSAGE = 0x40, QS_ALLINPUT = 0x4ff, SMTO_NORMAL = 0, SMTO_BLOCK = 1,
        ISMEX_SEND = 1, ISMEX_NOTIFY = 2, ISMEX_CALLBACK = 4, ISMEX_REPLIED = 8 };
 enum { PLAIN = WM_USER + 1, BOUNCE, REPLY_EARLY, BUSY, NOTIFY, CALLBACK, START_TIMERS,
@@ -75,6 +75,7 @@ static u64 __stdcall proc(handle w, u32 id, u64 wp, u64 lp) {
     case REPLY_EARLY:
         if (!ReplyMessage(77)) bad |= 8;
         replied_flags = InSendMessageEx(0);
+        if (!InSendMessage()) bad |= 8; // still a message from another thread
         SetEvent(replied);
         return 1234;
     case BUSY:
@@ -82,7 +83,9 @@ static u64 __stdcall proc(handle w, u32 id, u64 wp, u64 lp) {
         if (!SetEvent(busy) || WaitForSingleObject(release, 10000)) bad |= 16;
         return 0;
     case NOTIFY:
-        notify_flags = me == worker_tid ? InSendMessageEx(0) : 0xdead;
+        notify_flags = me == worker_tid && InSendMessage() ? InSendMessageEx(0) : 0xdead;
+        // A notification can be answered too, though nobody waits.
+        if (!ReplyMessage(0) || InSendMessageEx(0) != (ISMEX_NOTIFY | ISMEX_REPLIED)) bad |= 256;
         SetEvent(notified);
         return 5;
     case CALLBACK:
@@ -90,7 +93,7 @@ static u64 __stdcall proc(handle w, u32 id, u64 wp, u64 lp) {
         return 99;
     case START_TIMERS:
         thread_timer = (u32)SetTimer(0, 0, 10, 0);
-        return SetTimer(w, 1, 10, 0) == 1 && thread_timer;
+        return thread_timer != 0;
     case WM_TIMER:
         if (me != worker_tid || wp != 1) bad |= 32;
         if (++timer_ticks == 2) {
@@ -99,6 +102,10 @@ static u64 __stdcall proc(handle w, u32 id, u64 wp, u64 lp) {
         }
         return 0;
     case WM_DESTROY:
+        // Not sent when the owning thread exits; WM_NCDESTROY still is.
+        if (w == worker_window) bad |= 512;
+        return 0;
+    case WM_NCDESTROY:
         if (w == worker_window) destroyed_in = me;
         return 0;
     }
@@ -211,11 +218,12 @@ static int run(void) {
     if (!SendMessageCallbackW(worker_window, CALLBACK, 0, 0, answered, 0x1234) || !pump_until(called) ||
         callback_result != 99 || callback_flags != ISMEX_CALLBACK) return 19;
 
-    // Timers fire in the thread that owns the window or set them.
-    if (SetTimer(worker_window, 2, 10, 0) || KillTimer(worker_window, 1)) return 20;
+    // A window timer fires in the window's thread, whichever thread set
+    // it; a thread timer fires in the thread that set it.
+    if (SetTimer(worker_window, 1, 10, 0) != 1) return 20;
     if (SendMessageW(worker_window, START_TIMERS, 0, 0) != 1 || WaitForSingleObject(timed, 5000)) return 21;
     for (int spin = 0; thread_timer && spin < 500; ++spin) Sleep(10);
-    if (thread_timer || timer_ticks != 2) return 22;
+    if (thread_timer || timer_ticks != 2 || KillTimer(worker_window, 1)) return 22;
     if (PeekMessageW(&m, 0, WM_TIMER, WM_TIMER, PM_REMOVE)) return 23;
 
     // Message-only windows: found only under HWND_MESSAGE, reachable from
@@ -226,7 +234,8 @@ static int run(void) {
     handle mine = CreateWindowExW(0, class_name, W("mine"), 0, 0, 0, 0, 0, HWND_MESSAGE, 0, app, 0);
     if (!mine || SendMessageW(mine, PLAIN, 3, 0) != 6 || !DestroyWindow(mine)) return 26;
 
-    // A thread that exits destroys its windows, in that thread.
+    // A thread that exits destroys its windows, in that thread, with
+    // WM_NCDESTROY alone.
     if (!PostThreadMessageW(worker_tid, WM_QUIT, 7, 0) || WaitForSingleObject(thread, 5000)) return 27;
     u32 status = 0;
     if (!GetExitCodeThread(thread, &status) || status != 7 || !CloseHandle(thread)) return 28;

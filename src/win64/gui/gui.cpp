@@ -2922,8 +2922,9 @@ struct Gui::Impl {
             if (c.arg(6)) c.memory.write(c.arg(6), result);
             return 1;
         }
-        // Pointer messages cannot wait in another thread's queue.
-        if (remote && acp::sync_only(id)) return fail(c, 1159); // ERROR_MESSAGE_SYNC_ONLY
+        // System messages with pointer parameters cannot be sent
+        // asynchronously, even to a window of the calling thread.
+        if (acp::sync_only(id, c.arg(2))) return fail(c, 1159); // ERROR_MESSAGE_SYNC_ONLY
         if (name.starts_with("SendNotifyMessage")) {
             if (remote) return transfer(c, win, id, c.arg(2), c.arg(3), ansi, Transfer::notify, 0, 0, nullptr);
             send_local(c, win, id, c.arg(2), c.arg(3), ansi);
@@ -2944,6 +2945,8 @@ struct Gui::Impl {
         const bool ansi = name.ends_with('A');
         const Word id = Word(c.arg(1));
         if (name.starts_with("SendMessageTimeout") && (Word(c.arg(4)) & ~0x2bu)) return fail(c, 87);
+        if ((name.starts_with("SendNotifyMessage") || name.starts_with("SendMessageCallback")) &&
+            acp::sync_only(id, c.arg(2))) return fail(c, 1159); // ERROR_MESSAGE_SYNC_ONLY
         for (const auto& target : broadcast_targets()) {
             if (!window(target->hwnd)) continue;
             const bool remote = target->thread_id != c.thread_id() && c.has_thread();
@@ -2952,12 +2955,10 @@ struct Gui::Impl {
                                      Word(c.arg(5)), Word(c.arg(4)), nullptr);
                 else send_local(c, target, id, c.arg(2), c.arg(3), ansi);
             } else if (name.starts_with("SendNotifyMessage") && remote) {
-                if (!acp::sync_only(id))
-                    transfer(c, target, id, c.arg(2), c.arg(3), ansi, Transfer::notify, 0, 0, nullptr);
+                transfer(c, target, id, c.arg(2), c.arg(3), ansi, Transfer::notify, 0, 0, nullptr);
             } else if (name.starts_with("SendMessageCallback") && remote) {
-                if (!acp::sync_only(id))
-                    transfer(c, target, id, c.arg(2), c.arg(3), ansi, Transfer::callback, 0, 0, nullptr,
-                             c.arg(4), c.arg(5));
+                transfer(c, target, id, c.arg(2), c.arg(3), ansi, Transfer::callback, 0, 0, nullptr,
+                         c.arg(4), c.arg(5));
             } else {
                 const auto result = send(c, target, id, c.arg(2), c.arg(3), ansi);
                 if (name.starts_with("SendMessageCallback") && c.arg(4))
@@ -2980,7 +2981,14 @@ struct Gui::Impl {
                 owned.push_back(w);
         for (const auto& w : owned) {
             if (!window(w->hwnd)) continue;
-            if (c) remove(*c, w);
+            // A visible child of another thread's window leaves a hole for
+            // its parent to repaint.
+            if (auto parent = window(w->parent); parent && (w->style & child_style) &&
+                parent->thread_id != thread && shown(w)) {
+                parent->invalidate(w->screen, true);
+                if (auto* q = existing_queue(parent->thread_id)) wake(*q);
+            }
+            if (c) remove(*c, w, true);
             else forget(w);
         }
         if (c) return; // the queue goes when the thread's resources are released
@@ -3026,12 +3034,21 @@ struct Gui::Impl {
         std::erase(order, win->hwnd);
     }
 
+    // `nonclient_only`: a window that never finished creation, or one
+    // whose thread is exiting, gets WM_NCDESTROY alone; focus and capture
+    // simply end without notifications.
     void remove(Call& c, const Hwnd& win, bool nonclient_only = false) {
         if (win->destroying) return;
         win->destroying = true;
         if (update_lock == win->hwnd) lock_updates(c, 0);
-        if (focus == win->hwnd) set_focus(c, 0);
-        if (capture == win->hwnd) set_capture(c, 0);
+        if (focus == win->hwnd) {
+            if (nonclient_only) focus = 0;
+            else set_focus(c, 0);
+        }
+        if (capture == win->hwnd) {
+            if (nonclient_only) capture = 0;
+            else set_capture(c, 0);
+        }
         if (!nonclient_only) send(c, win, destroy);
         if (auto client = window(win->parent); client && client->mdi && client->mdi->active == win->hwnd) {
             client->mdi->active = 0;
@@ -3045,7 +3062,7 @@ struct Gui::Impl {
         std::vector<Hwnd> children;
         for (const auto& [id, child] : windows)
             if (child->parent == win->hwnd) children.push_back(child);
-        for (const auto& child : children) remove(c, child);
+        for (const auto& child : children) remove(c, child, nonclient_only);
         send(c, win, nc_destroy);
         if (win->combo && win->combo->inner==win->hwnd) win->combo->inner=0;
         if (win->edit) {
@@ -3383,7 +3400,7 @@ struct Gui::Impl {
 
     // ---- Posted messages ------------------------------------------------
     Va post_to(Call& c, ThreadQueue& q, Va hwnd, Word id, Va w, Va l, bool ansi) {
-        if (acp::sync_only(id)) return fail(c,1159); // ERROR_MESSAGE_SYNC_ONLY
+        if (acp::sync_only(id, w)) return fail(c,1159); // ERROR_MESSAGE_SYNC_ONLY
         if (q.posted.size() >= 10000) return fail(c, 1816);
         q.posted.emplace_back(Message{hwnd,id,0,w,l,now_ms(),pointer.x,pointer.y},ansi && acp::character(id));
         q.fresh |= queue_class(id);
@@ -3403,7 +3420,7 @@ struct Gui::Impl {
     // A null window posts a thread message to the calling thread.
     Va post(Call& c, Va hwnd, Word id, Va w, Va l,bool ansi=false) {
         if (hwnd == 0xffff) { // HWND_BROADCAST
-            if (acp::sync_only(id)) return fail(c,1159);
+            if (acp::sync_only(id, w)) return fail(c,1159);
             for (const auto& target : broadcast_targets())
                 post_to(c, queue_of(target->thread_id), target->hwnd, id, w, l, ansi);
             return 1;
@@ -3526,6 +3543,15 @@ struct Gui::Impl {
         if (timer.thread) return timer.thread;
         auto win = window(key.first);
         return win ? win->thread_id : 0;
+    }
+
+    // A window of the calling thread, or of a thread whose input it is
+    // attached to (AttachThreadInput), in either direction.
+    bool shares_input(Call& c, const Hwnd& win) {
+        if (!c.has_thread() || win->thread_id == c.thread_id()) return true;
+        const auto* mine = existing_queue(c.thread_id());
+        const auto* theirs = existing_queue(win->thread_id);
+        return (mine && mine->attached == win->thread_id) || (theirs && theirs->attached == c.thread_id());
     }
 
     bool owned_by(Va hwnd, Word thread) {
@@ -3696,10 +3722,11 @@ struct Gui::Impl {
         if (name == "GetInputState") return ((posted_classes(q) | level_classes(q.id)) & 0x5) != 0;
         if (name == "ReplyMessage") {
             // Answer the message another thread sent, which this thread is
-            // processing now; the sender continues with this result.
+            // processing now; the sender continues with this result. A
+            // notification has no waiting sender but is answered alike.
             if (q.receiving.empty()) return 0;
             const auto t = q.receiving.back();
-            if (t->replied || t->kind == Transfer::notify) return 0;
+            if (t->replied) return 0;
             complete(t, c.arg(0));
             return 1;
         }
@@ -3711,7 +3738,8 @@ struct Gui::Impl {
                 state = t.kind == Transfer::send ? 1 : t.kind == Transfer::notify ? 2 : 4;
                 if (t.replied) state |= 8;
             }
-            return name == "InSendMessage" ? (state & 9) == 1 : state;
+            // InSendMessage: any message another thread sent, answered or not.
+            return name == "InSendMessage" ? state != 0 : state;
         }
         if (name == "AttachThreadInput") {
             // Every thread shares one offscreen input state (focus, capture,
@@ -4150,7 +4178,10 @@ struct Gui::Impl {
                 auto& timer = candidate->second;
                 Message event{candidate->first.first, 0x113, 0, candidate->first.second,
                               timer.callback, now_ms()};
-                timer.due = now + timer.interval;
+                // Keep the period from the due time; a late timer fires
+                // once, not once per missed period.
+                timer.due += timer.interval;
+                if (timer.due <= now) timer.due = now + timer.interval;
                 if (peek && !(flags & 1)) {
                     q.posted.push_back(event);
                     q.fresh |= 0x10; // QS_TIMER
@@ -7508,8 +7539,11 @@ struct Gui::Impl {
             dialogs::Units units;
             return Word(units.width) | (Word(units.height) << 16);
         }
-        if (name=="GetMessageW" || name=="PeekMessageW" || name=="GetMessageA" || name=="PeekMessageA")
+        if (name=="GetMessageW" || name=="PeekMessageW" || name=="GetMessageA" || name=="PeekMessageA") {
+            // The MSG buffer is probed before anything is retrieved.
+            if (!c.arg(0)) return fail(c, 998, name.starts_with("Peek") ? Va(0) : Va(-1)); // ERROR_NOACCESS
             return next(c,name.starts_with("Peek"),name.ends_with('A'));
+        }
         if (name=="WaitMessage") {
             Scratch observed(c.memory);
             const auto result = next(c, true, false, true, observed.address, 0, 0, 0, 0);
@@ -7526,18 +7560,19 @@ struct Gui::Impl {
             name.starts_with("ToAscii") || name.starts_with("ToUnicode") || name.starts_with("VkKeyScan") ||
             name.starts_with("GetKeyNameText") || name.starts_with("LoadKeyboardLayout") ||
             name == "ActivateKeyboardLayout") return keyboard.layout(name, c);
-        if (name == "SetTimer") {
-            // A window timer fires in the window's thread; SetTimer on a
-            // window of another thread fails as on Windows.
+        // SetCoalescableTimer(hwnd, id, elapse, proc, tolerance): the
+        // tolerance only allows a later expiry, so it is a SetTimer here.
+        if (name == "SetTimer" || name == "SetCoalescableTimer") {
+            // A window timer belongs to, and fires in, the window's thread,
+            // whichever thread sets or kills it.
             auto win = window(c.arg(0));
             if (c.arg(0) && !win) return fail(c, 1400);
-            if (win && win->thread_id != c.thread_id() && c.has_thread()) return fail(c, 1400);
-            return timers.set(c.arg(0), c.arg(1), Word(c.arg(2)), c.arg(3), win ? win->thread_id : c.thread_id());
+            const auto id = timers.set(c.arg(0), c.arg(1), Word(c.arg(2)), c.arg(3), win ? win->thread_id : c.thread_id());
+            return id ? id : fail(c, 1158); // ERROR_NO_MORE_USER_HANDLES
         }
         if (name == "KillTimer") {
             auto win = window(c.arg(0));
-            if (win && win->thread_id != c.thread_id() && c.has_thread()) return fail(c, 1400);
-            return timers.kill(c.arg(0), c.arg(1), c.thread_id());
+            return timers.kill(c.arg(0), c.arg(1), win ? win->thread_id : c.thread_id());
         }
         if (name == "DestroyCaret" || name == "ShowCaret" || name == "HideCaret" ||
             name == "SetCaretPos" || name == "GetCaretPos") return caret.message(name, c);
@@ -7831,7 +7866,11 @@ struct Gui::Impl {
         if (name == "SetCapture") return set_capture(c, c.arg(0));
         if (name == "GetCapture") return capture;
         if (name == "ReleaseCapture") { set_capture(c, 0); return 1; }
-        if (name == "SetFocus") return set_focus(c, c.arg(0));
+        if (name == "SetFocus") {
+            // Focus moves only within the caller's (attached) input queue.
+            if (auto target = window(c.arg(0)); target && !shares_input(c, target)) return 0;
+            return set_focus(c, c.arg(0));
+        }
         if (name == "GetFocus") return focus;
         // The desktop token identifies the guest coordinate space. Keep it
         // out of the application's HWND map, focus order and presentation.
@@ -7930,6 +7969,7 @@ struct Gui::Impl {
         if (name == "IsWindowEnabled") return enabled(win);
         if (name == "SetForegroundWindow" || name == "BringWindowToTop") return activate(c, win);
         if (name == "SetActiveWindow") {
+            if (!shares_input(c, win)) return 0;
             const auto old = active_window; // the previously active top-level window
             return activate(c, win) ? old : 0;
         }
@@ -7961,6 +8001,25 @@ struct Gui::Impl {
         }
         if (name.starts_with("SetScroll") || name.starts_with("GetScroll")) {
             auto bar = Word(c.arg(1));
+            // SB_CTL: the window is a scroll bar control, reached through
+            // its SBM_* messages. One that ignores them reports an empty bar.
+            if (bar == 2) {
+                if (name == "GetScrollPos") return send(c, win, 0xe1, 0, 0);
+                if (name == "SetScrollPos") return send(c, win, 0xe0, c.arg(2), c.arg(3));
+                if (name == "GetScrollRange") {
+                    if (!c.arg(2) || !c.arg(3)) return fail(c, 87);
+                    c.memory.write(c.arg(2), 0);
+                    c.memory.write(c.arg(3), 0);
+                    send(c, win, 0xe3, c.arg(2), c.arg(3));
+                    return 1;
+                }
+                if (name == "SetScrollRange") {
+                    send(c, win, c.arg(4) ? 0xe6 : 0xe2, c.arg(2), c.arg(3));
+                    return 1;
+                }
+                if (name == "GetScrollInfo") return send(c, win, 0xea, 0, c.arg(2));
+                if (name == "SetScrollInfo") return send(c, win, 0xe9, c.arg(3), c.arg(2));
+            }
             if (bar >= win->scroll.size()) return fail(c, 87);
             return win->scroll[bar].message(name, c);
         }
@@ -8220,7 +8279,7 @@ bool Gui::supports(std::string_view name) {
         "GetKeyboardLayout", "GetKeyboardLayoutList", "GetKeyboardLayoutNameW", "MapVirtualKeyW",
         "MapVirtualKeyA", "MapVirtualKeyExW", "MapVirtualKeyExA", "ToAscii", "ToAsciiEx",
         "ToUnicode", "ToUnicodeEx",
-        "SetTimer", "KillTimer", "CreateCaret", "DestroyCaret", "SetCaretPos", "GetCaretPos",
+        "SetTimer", "SetCoalescableTimer", "KillTimer", "CreateCaret", "DestroyCaret", "SetCaretPos", "GetCaretPos",
         "ShowCaret", "HideCaret",
         "GetWindow", "GetAncestor", "GetActiveWindow", "GetForegroundWindow", "GetLastActivePopup",
         "SetForegroundWindow", "BringWindowToTop", "SetActiveWindow", "EnableWindow", "IsWindowEnabled", "SetParent",
