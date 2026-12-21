@@ -894,10 +894,67 @@ Va Vulkan::Impl::create_instance(Ctx& x, std::size_t index) {
     return Va(std::uint32_t(r));
 }
 
+// ---- diagnostic feature pretence ------------------------------------------
+// TRANSMUTE_VULKAN_PRETEND=geometryShader,... advertises the named
+// VkPhysicalDeviceFeatures members although the driver lacks them, and
+// strips them again before vkCreateDevice. It exists only to measure what a
+// guest Vulkan client (DXVK, vkd3d-proton) requires beyond the driver:
+// using a pretended feature still fails or misrenders.
+constexpr std::string_view core_features[55]{
+    "robustBufferAccess", "fullDrawIndexUint32", "imageCubeArray", "independentBlend", "geometryShader",
+    "tessellationShader", "sampleRateShading", "dualSrcBlend", "logicOp", "multiDrawIndirect",
+    "drawIndirectFirstInstance", "depthClamp", "depthBiasClamp", "fillModeNonSolid", "depthBounds", "wideLines",
+    "largePoints", "alphaToOne", "multiViewport", "samplerAnisotropy", "textureCompressionETC2",
+    "textureCompressionASTC_LDR", "textureCompressionBC", "occlusionQueryPrecise", "pipelineStatisticsQuery",
+    "vertexPipelineStoresAndAtomics", "fragmentStoresAndAtomics", "shaderTessellationAndGeometryPointSize",
+    "shaderImageGatherExtended", "shaderStorageImageExtendedFormats", "shaderStorageImageMultisample",
+    "shaderStorageImageReadWithoutFormat", "shaderStorageImageWriteWithoutFormat",
+    "shaderUniformBufferArrayDynamicIndexing", "shaderSampledImageArrayDynamicIndexing",
+    "shaderStorageBufferArrayDynamicIndexing", "shaderStorageImageArrayDynamicIndexing", "shaderClipDistance",
+    "shaderCullDistance", "shaderFloat64", "shaderInt64", "shaderInt16", "shaderResourceResidency",
+    "shaderResourceMinLod", "sparseBinding", "sparseResidencyBuffer", "sparseResidencyImage2D",
+    "sparseResidencyImage3D", "sparseResidency2Samples", "sparseResidency4Samples", "sparseResidency8Samples",
+    "sparseResidency16Samples", "sparseResidencyAliased", "variableMultisampleRate", "inheritedQueries"};
+
+static const std::vector<unsigned>& pretended_features() {
+    static const std::vector<unsigned> list = [] {
+        std::vector<unsigned> result;
+        const char* value = std::getenv("TRANSMUTE_VULKAN_PRETEND");
+        std::string_view text = value ? value : "";
+        while (!text.empty()) {
+            const auto comma = text.find(',');
+            const auto name = text.substr(0, comma);
+            for (unsigned i = 0; i < std::size(core_features); ++i)
+                if (core_features[i] == name) result.push_back(i);
+            text = comma == text.npos ? std::string_view{} : text.substr(comma + 1);
+        }
+        if (!result.empty())
+            std::fprintf(stderr, "transmute-win64: vulkan-1.dll: pretending %zu unsupported core features "
+                                 "(TRANSMUTE_VULKAN_PRETEND, diagnostics only)\n", result.size());
+        return result;
+    }();
+    return list;
+}
+
+static void pretend_features(Memory& memory, Va features) {
+    for (const auto i : pretended_features()) memory.write<std::uint32_t>(features + 4 * i, 1);
+}
+
+static void strip_features(std::byte* features) {
+    if (!features) return;
+    for (const auto i : pretended_features()) wr<std::uint32_t>(features + 4 * i, 0);
+}
+
 Va Vulkan::Impl::create_device(Ctx& x, std::size_t index) {
     const Va g = x.arg(1);
     auto* s = x.copy_structs(g, std::uint16_t(Ctx::lookup(3u)), 1, false); // VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
     if (!s) throw MemoryFault(g, Read);
+    if (!pretended_features().empty()) {
+        // pEnabledFeatures at 64, or a VkPhysicalDeviceFeatures2 in the chain.
+        strip_features(rd<std::byte*>(s + 64));
+        for (auto* next = rd<std::byte*>(s + 8); next; next = rd<std::byte*>(next + 8))
+            if (rd<std::uint32_t>(next) == 1000059000u) strip_features(next + 16);
+    }
     // VkDeviceCreateInfo: enabledExtensionCount at 48, names at 56.
     const auto count = rd<std::uint32_t>(s + 48);
     auto* names = rd<const char**>(s + 56);
@@ -1421,6 +1478,12 @@ Va Vulkan::Impl::dispatch(std::size_t index, Ctx& x) {
     if (!fn) throw std::runtime_error(std::string("vulkan-1.dll: host driver lacks ") + std::string(name));
     x.fn = fn;
     if (name == "vkCreateDevice") return create_device(x, index);
+    if (name == "vkGetPhysicalDeviceFeatures" || name.starts_with("vkGetPhysicalDeviceFeatures2")) {
+        const auto result = command_table[index].thunk(x);
+        if (!pretended_features().empty() && x.arg(1))
+            pretend_features(x.c.memory, x.arg(1) + (name == "vkGetPhysicalDeviceFeatures" ? 0 : 16));
+        return result;
+    }
     if (name == "vkAllocateMemory") return allocate_memory(x, index);
     if (name == "vkFreeMemory") return free_memory(x, index);
     if (name == "vkMapMemory") return map_memory(x, x.handle(0), x.arg(1), x.arg(2), x.arg(5));
