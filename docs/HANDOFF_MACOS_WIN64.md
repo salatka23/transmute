@@ -213,20 +213,24 @@ ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on
   - `timeout`
 
   The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
-- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 178 units, about 40 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
+- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 237 units, about 85 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
 
-Current baseline, after merging the GUI, CRT, network, graphics and Direct3D work and binding combase to the ole32 COM services (all 338 programs, three workers):
+Current baseline, after the Win32 core work on `feat/win32-core`: WinRT strings, activation-context lookups, NT counted strings and SIDs, WinEvent hooks, shlwapi text, URL and path services, `SHGetDesktopFolder`, bind contexts and the running object table, RPC UUIDs, UTF-7, and the runner-fault fixes below. All 338 programs, two workers:
 
-- **119 programs do not load** (was 158). The largest remaining gaps are d3d9 16, msvfw32 7, mfplat 6, msdmo 6, dxva2 5, mf 5, d3dcompiler_47 4, ddraw 4 and odbccp32 4.
-- **The other 219 programs have 589 units:**
+- **117 programs do not load** (was 119; mlang and shlwapi now load). The largest remaining gaps are d3d9 16, msvfw32 7, mfplat 6, msdmo 6, dxva2 5, mf 5, d3dcompiler_47 4, ddraw 4, odbccp32 4, d3d10 3 and d3d10_1 3.
+- **The other 221 programs have 601 units** (the previous baseline is in brackets):
 
   | clean | skipped | failed | missing service | crash | timeout |
   |---:|---:|---:|---:|---:|---:|
-  | 51 | 134 | 54 | 246 | 102 | 2 |
+  | 87 (51) | 137 (134) | 94 (54) | 170 (246) | 111 (102) | 2 (2) |
 
-  Programs that now load add units at every stage, so crashes and missing services rose with them.
-- **Checks.** 1,063,754 executed and 250,734 failed.
-- **Top missing services:** `combase!WindowsCreateString` 35 (WinRT strings, reached now that combase loads), `FindActCtxSectionStringA` 11, `GetExitCodeProcess` 6.
+  Units that used to stop at a missing service now run further, so failures and crashes rose with them. No clean unit regressed.
+- **Checks.** 3,979,977 executed and 494,270 failed (was 1,063,754 and 250,734). Units that now run to completion account for the new checks: `ntdll:unwind` (334,422 checks, 90 failed; it used to stop with "unwind data outside image"), `kernel32:path` (202,536 checks, 99,377 failed), `kernel32:codepage` (263,345 failures down to 238) and `kernel32:format_msg`.
+- **Runner errors fixed.** `unterminated guest string` in kernel32 `codepage` and `format_msg` and kernelbase `path`; the guest fault in kernel32 `fiber` (a thread ending on a fiber freed the fiber's stack); and `debugger`, which now reaches `WaitForDebugEvent`. kernel32 `loader` and `thread` still crash. kernelbase `path` crashes in the test after an activation-context call fails.
+- **Top missing services:** `LoadTypeLib` 3, `QuerySecurityPackageInfoA` 3, then 2 each for `CertAddEncodedCertificateToStore`, `CryptEncodeObjectEx`, `BeginPath`, `ImmDisableIME`, `WaitForDebugEvent`, `NtQueryObject`, `CreateILockBytesOnHGlobal`, `StgCreateDocfile`, `RpcStringBindingComposeA`, `SetupOpenInfFileA` and `WinHttpSetStatusCallback`.
+- **Known disagreement.** In `ntdll:unwind`, `RtlAddFunctionTable` succeeds on Windows for unaligned, empty and repeated tables, and `RtlAddGrowableFunctionTable` accepts tables that `function_tables.cpp` rejects. The owned fixture `tests/win64/corpus/function_tables.c` asserts the stricter behaviour, so the two must be reconciled together.
+
+Previous baseline, after merging the GUI, CRT, network, graphics and Direct3D work and binding combase to the ole32 COM services: 119 programs did not load; 219 programs had 589 units (51 clean, 134 skipped, 54 failed, 246 missing service, 102 crash, 2 timeout); 1,063,754 checks executed and 250,734 failed.
 
 First baseline, at the commit that added it. All 338 programs ran in 4.6 minutes with two workers:
 
