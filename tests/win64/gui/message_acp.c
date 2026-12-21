@@ -136,8 +136,11 @@ int entry(void) {
     handle edit=CreateWindowExW(0,W("Edit"),W("field"),0x40000000,0,0,200,30,wide,(handle)7,self,0);
     if (!edit || FindWindowExA(wide,0,"Edit","field")!=edit) return 6;
     if (SetWindowLongPtrA(wide,-21,TAG) || GetWindowLongPtrW(wide,-21)!=TAG ||
-        GetWindowLongPtrA(wide,-21)!=TAG || GetWindowLongA(wide,-16) || SetWindowLongA(wide,-16,1) ||
-        GetWindowLongA(wide,-16)!=1) return 7;
+        GetWindowLongPtrA(wide,-21)!=TAG) return 7;
+    // Style 0 makes an overlapped window: it gets WS_CAPTION and WS_CLIPSIBLINGS,
+    // and the second cannot be removed.
+    if (GetWindowLongA(wide,-16)!=0x04c00000 || SetWindowLongA(wide,-16,1)!=0x04c00000 ||
+        GetWindowLongA(wide,-16)!=0x04000001) return 7;
     nest=1;
     if (!A(12,0,TITLE) || failed || observed!=2) return 8;
     nest=0;

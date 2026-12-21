@@ -710,6 +710,12 @@ win64_fixture(superclass SOURCE "${gui_tests}/superclass.c" SUBSYSTEM windows
 add_test(NAME win64_gui_superclass COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/superclass.exe" "${CMAKE_CURRENT_BINARY_DIR}" "superclass OK")
 set_tests_properties(win64_gui_superclass PROPERTIES TIMEOUT 90)
+win64_import_library(nonclient_user32 "${gui_tests}")
+win64_fixture(nonclient SOURCE "${gui_tests}/nonclient.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/nonclient_user32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_nonclient COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/nonclient.exe" "${CMAKE_CURRENT_BINARY_DIR}" "non-client area OK")
+set_tests_properties(win64_gui_nonclient PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

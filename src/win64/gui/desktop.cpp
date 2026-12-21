@@ -198,15 +198,8 @@ Va rectangle(std::string_view name, Call& c) {
         auto ex = name.starts_with("AdjustWindowRectEx") ? Word(c.arg(3)) : 0u;
         const auto resolution = name.ends_with("ForDpi") ? Word(c.arg(4)) : dpi;
         if (!resolution || resolution > 65535) { c.error(87); return 0; }
-        int inset = (style & 0x40000) ? 8 : (style & 0x400000) ? 3 : (style & 0x800000) ? 1 : 0;
-        if (ex & 0x200) inset += 2;
-        inset = int(scale(inset, resolution));
-        r.left = sub(r.left, inset);
-        r.top = sub(r.top, inset);
-        r.right = add(r.right, inset);
-        r.bottom = add(r.bottom, inset);
-        if ((style & 0xc00000) == 0xc00000) r.top = sub(r.top, metric(4, screen, resolution));
-        if (Word(c.arg(2))) r.top = sub(r.top, metric(15, screen, resolution));
+        const auto edge = frame(style, ex, Word(c.arg(2)) != 0, resolution);
+        r = {sub(r.left, edge.left), sub(r.top, edge.top), add(r.right, edge.right), add(r.bottom, edge.bottom)};
     } else {
         const int x = int(c.arg(1)), y = int(c.arg(2));
         auto change = name == "InflateRect" ? sub : add;
@@ -217,6 +210,21 @@ Va rectangle(std::string_view name, Call& c) {
 }
 
 } // namespace
+
+Rect frame(unsigned style, unsigned extended, bool menu, unsigned resolution) {
+    // A sizing border includes the padded border. WS_CAPTION and WS_DLGFRAME
+    // give a fixed frame, WS_BORDER alone a thin line.
+    int inset = (style & 0x40000) ? 8 : (style & 0x400000) || (extended & 1) ? 3 : (style & 0x800000) ? 1 : 0;
+    if (extended & 0x200) inset += 2;              // WS_EX_CLIENTEDGE
+    if ((extended & 0x20001) == 0x20000) inset += 1; // WS_EX_STATICEDGE
+    inset = int(scale(inset, resolution));
+    Rect edge{inset, inset, inset, inset};
+    if ((style & 0xc00000) == 0xc00000) edge.top += int(metric(4, screen, resolution));
+    if (menu) edge.top += int(metric(15, screen, resolution));
+    return edge;
+}
+
+unsigned system_metric(int index, Rect bounds) { return metric(index, bounds); }
 
 std::array<std::atomic<unsigned>, color_count> overrides{};  // value + 1, 0 = default
 std::atomic<unsigned> caret_blink{530};

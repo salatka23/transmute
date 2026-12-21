@@ -89,7 +89,7 @@ static int verify(u32 pass) {
 }
 
 int entry(void) {
-    hwnd=CreateWindowExW(0,W("STATIC"),W("Composition"),0,0,0,32,24,0,0,GetModuleHandleW(0),0);
+    hwnd=CreateWindowExW(0,W("STATIC"),W("Composition"),0x80000000,0,0,32,24,0,0,GetModuleHandleW(0),0);
     if (!hwnd || !(dc=GetDC(hwnd))) return 1;
     desc.window=hwnd;
     if (D3D11CreateDeviceAndSwapChain(0,1,0,0x20,0,0,7,&desc,&chain,&device,0,&context)) return 2;

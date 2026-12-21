@@ -96,7 +96,7 @@ def prepare(runner, prefix, name):
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
         # APFS clone: cheap, and the guest may write next to its executable.
-        if subprocess.run(["cp", "-cR", str(source), str(dest)]).returncode != 0:
+        if subprocess.run(["cp", "-cR", str(source.resolve()), str(dest)]).returncode != 0:
             shutil.copytree(source, dest, symlinks=True)
     return dest
 
