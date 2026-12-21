@@ -36,6 +36,7 @@
 #include "win64/gui/metafiles.hpp"
 #include "win64/gui/glyphs.hpp"
 #include "win64/gui/gdi_paths.hpp"
+#include "win64/gui/gdi_extras.hpp"
 #include "win64/gui/gdi_text_info.hpp"
 #include "win64/gui/richedit.hpp"
 
@@ -4213,10 +4214,12 @@ struct Gui::Impl {
                 output = c.arg(4);
             } else {
                 const Word first = Word(c.arg(1)), last = Word(c.arg(2));
-                if (last < first || last - first >= 65536 || !c.arg(3)) return failed(87);
-                // ANSI code units are UTF-8 bytes: lone high bytes have no
-                // character and measure as the default character.
                 const bool ansi = name.ends_with('A');
+                if (last < first || last - first >= 65536 || !c.arg(3)) return failed(87);
+                // ANSI code units are UTF-8 bytes, so no ANSI character
+                // value exceeds 0xff. Lone high bytes have no character and
+                // measure as the default character.
+                if (ansi && last > 0xff) return failed(87);
                 for (Word ch = first; ch <= last; ++ch) codes.push_back(ansi && ch >= 0x80 ? U'?' : char32_t(ch));
                 output = c.arg(3);
             }
@@ -4427,6 +4430,11 @@ struct Gui::Impl {
     bool extension_request(std::string_view name, Call& c, Va& result) {
         if (richedit::supports(name)) { result = richedit::dispatch(name, c).value_or(0); return true; }
         if (name == "DeleteDC") paths.forget(c.arg(0));
+        if (gdi::extras::supports(name)) {
+            result = gdi::extras::dispatch(name, c, [&](std::string_view other) { return invoke(other, c); },
+                                           [this](Va dc) { return dcs.contains(dc); });
+            return true;
+        }
         auto call = [this](std::string_view op, Call& c, std::vector<Va> args, std::vector<gdi::paths::Buffer> data) {
             Va total = 0;
             for (const auto& b : data) total += (b.bytes.size() + 15) & ~Va{15};
@@ -7881,7 +7889,8 @@ bool Gui::supports(std::string_view name) {
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name) ||
-           gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name);
+           gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) ||
+           gdi::extras::supports(name);
 }
 
 std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {
