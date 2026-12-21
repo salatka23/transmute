@@ -21,6 +21,19 @@ bool reserved(std::u16string_view name) {
 
 } // namespace
 
+bool Files::null_device(std::u16string_view path) {
+    if (path.starts_with(u"\\\\.\\") || path.starts_with(u"\\\\?\\")) path.remove_prefix(4);
+    const auto slash = path.find_last_of(u"\\/");
+    if (slash != path.npos) path.remove_prefix(slash + 1);
+    else if (path.size() > 1 && path[1] == u':') path.remove_prefix(2);
+    while (!path.empty() && (path.back() == u':' || path.back() == u' ')) path.remove_suffix(1);
+    auto stem = path.substr(0, path.find(u'.'));
+    while (!stem.empty() && stem.back() == u' ') stem.remove_suffix(1);
+    if (stem.size() != 3) return false;
+    auto upper = [](char16_t ch) { return ch >= 'a' && ch <= 'z' ? char16_t(ch - 32) : ch; };
+    return upper(stem[0]) == u'N' && upper(stem[1]) == u'U' && upper(stem[2]) == u'L';
+}
+
 FileError::FileError(unsigned code, const char* operation)
     : std::runtime_error(std::string(operation) + " (Win32 error " + std::to_string(code) + ")"), code(code) {}
 

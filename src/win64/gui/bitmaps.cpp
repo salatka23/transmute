@@ -62,10 +62,20 @@ int stride(int width, int depth, int alignment = 32) {
     return (width * depth + alignment - 1) / alignment * (alignment / 8);
 }
 
-void check(const Header& info, bool palette = false) {
+// With the header's guest address, BITMAPV4HEADER and BITMAPV5HEADER are
+// accepted too, as is a 32 bpp BI_BITFIELDS layout whose masks are the
+// BI_RGB ones (SDL builds cursors that way). The masks follow the first
+// 40 bytes in every header version.
+void check(const Header& info, bool palette = false, Memory* memory = nullptr, Va at = 0) {
     const auto d = info.depth;
-    if (info.size != 40 || !valid(info.width, magnitude(info.height)) || info.planes != 1 ||
-        info.compression || !(d == 24 || d == 32 || (palette && (d == 1 || d == 4 || d == 8))))
+    const bool extended = memory && (info.size == 108 || info.size == 124);
+    bool bitfields = false;
+    if (memory && info.compression == 3 && d == 32) {
+        const auto masks = memory->read<std::array<Word,3>>(at + 40);
+        bitfields = masks == std::array<Word,3>{0xff0000, 0xff00, 0xff};
+    }
+    if ((info.size != 40 && !extended) || !valid(info.width, magnitude(info.height)) || info.planes != 1 ||
+        (info.compression && !bitfields) || !(d == 24 || d == 32 || (palette && (d == 1 || d == 4 || d == 8))))
         throw Invalid{};
 }
 
@@ -152,7 +162,7 @@ void decode_indexed(std::span<Color> row, const Byte* p, int depth, const std::v
 // Any uncompressed 1, 4, 8, 24 or 32 bpp DIB, colour table included.
 Image read_dib(Memory& memory, Va info_at, Va bits) {
     const auto h = memory.read<Header>(info_at);
-    check(h, true);
+    check(h, true, &memory, info_at);
     if (h.depth > 8) return read_image(memory, bits, h.width, h.height, h.depth);
     const auto table = color_table(memory, info_at, h);
     Image image(h.width, magnitude(h.height));
@@ -525,8 +535,10 @@ struct Bitmaps::Impl {
         if (!c.arg(1) || c.arg(2) || c.arg(4) || Word(c.arg(5))) throw Invalid{};
         if (c.arg(0)) target(dc, c.arg(0));
         auto h = c.memory.read<Header>(c.arg(1));
-        check(h, true);
+        check(h, true, &c.memory, c.arg(1));
         auto table = color_table(c.memory, c.arg(1), h);
+        h.size = 40;     // the section keeps the equivalent BITMAPINFOHEADER
+        h.compression = 0;
         auto id = create(h, nullptr, &c.memory);
         auto& section = object(id);
         if (!table.empty()) {
@@ -689,7 +701,7 @@ struct Bitmaps::Impl {
         if (name == "StretchDIBits") {
             if (Word(c.arg(11)) || !c.arg(10)) throw Invalid{};
             const auto info = c.memory.read<Header>(c.arg(10));
-            check(info, true);
+            check(info, true, &c.memory, c.arg(10));
             const auto sw = int(c.arg(7)), sh = int(c.arg(8));
             auto src = rectangle(int(c.arg(5)), int(c.arg(6)), sw, sh);
             if (sw < 0 || sh < 0 || src.left < 0 || src.top < 0 ||
@@ -716,7 +728,7 @@ struct Bitmaps::Impl {
             c.memory.write(c.arg(5), output);
             return 1;
         }
-        check(info, !get);
+        check(info, !get, &c.memory, c.arg(5));
         const auto table = color_table(c.memory, c.arg(5), info);
         const Word start = Word(c.arg(2));
         if (!c.arg(4) || start >= Word(area.bottom) || info.width != area.right ||
@@ -1264,7 +1276,7 @@ struct Bitmaps::Impl {
             if (!c.arg(9) || !c.arg(10) || Word(c.arg(11))) throw Invalid{};
             auto dst = target(dc, c.arg(0));
             auto header = c.memory.read<Header>(c.arg(10));
-            check(header, true);
+            check(header, true, &c.memory, c.arg(10));
             const int width = int(c.arg(3)), height = int(c.arg(4)), sx = int(c.arg(5)), sy = int(c.arg(6));
             const int first = int(Word(c.arg(7)));
             const int total = magnitude(header.height);

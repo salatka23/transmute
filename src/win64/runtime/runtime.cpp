@@ -130,6 +130,9 @@ void Runtime::environment() {
     unicode(parameters+0x60,process_strings+0x30000,image_name_);
     const auto ansi = utf8(command);
     memory_.write(command_a_,ansi.c_str(),ansi.size()+1);
+    // _pgmptr's narrow image path; the wide one is the PEB's ImagePathName.
+    const auto image_ansi = utf8(image_name_);
+    memory_.write(process_strings+0x20000,image_ansi.c_str(),image_ansi.size()+1);
     for (unsigned i=0; i<3; ++i) memory_.write<Va>(parameters+0x20+8*i,0x100+i);
     process_.bind_parameters(parameters);
 }

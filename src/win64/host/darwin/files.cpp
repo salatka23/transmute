@@ -636,6 +636,18 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     if (share > 7 || disposition < create_new || disposition > truncate_existing)
         throw FileError(87, "invalid open arguments");
     if (flags & delete_on_close) access|=0x10000; // DELETE
+    if (path == null_device_path && !native) {
+        // Reads see end of file and writes are discarded, as with \Device\Null.
+        AccessMode mode(access);
+        const int open_flags = mode.write || mode.append ? (mode.read ? O_RDWR : O_WRONLY) : O_RDONLY;
+        Descriptor fd(::open("/dev/null", open_flags | O_CLOEXEC));
+        if (fd.get() < 0) fail("open null device");
+        auto object = std::make_unique<File::Impl>(std::move(fd), u"NUL", mode, true, 7);
+        object->share->deletion = std::make_shared<Deletion>();
+        if (!impl_->lock_domain) impl_->lock_domain = ByteLocks::domain(impl_->drive.get());
+        object->locks = std::make_unique<ByteLocks>(impl_->lock_domain, object->share->ino);
+        return std::shared_ptr<File>(new File(std::move(object)));
+    }
     auto where = native && native->root ? impl_->relative(*native->root,path) :
         impl_->locate(path, flags & backup_semantics);
     const auto& leaf = where.leaf;
@@ -1262,6 +1274,7 @@ std::u16string Files::Impl::path_of(int fd) const {
 }
 
 std::u16string Files::absolute(std::u16string_view path) const {
+    if (null_device(path)) return std::u16string(null_device_path);
     std::lock_guard lock(impl_->mutex);
     return full_name(resolve(path, impl_->cwd));
 }

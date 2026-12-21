@@ -7,6 +7,17 @@
 //    reporters (Breakpad, Crashpad) see the documented failure.
 //  - wtsapi32: session notifications register, but the offscreen session
 //    never changes state.
+//  - ntdll: NtQueryObject answers the basic and (empty) name classes; git
+//    and GHC programs probe pipe names to detect MSYS terminals.
+//  - netapi32: a standalone workstation in WORKGROUP without local
+//    account details (Go's os/user falls back to the account name).
+//  - crypt32: CryptQueryObject finds no signed content (Notepad++'s
+//    plugin signature check), since no Authenticode store is modelled.
+//  - advapi32: IsTextUnicode's statistical tests over a byte buffer.
+//  - shell32: SHAppBarMessage reports no taskbar or app bars.
+//  - kernel32: CancelSynchronousIo finds nothing to cancel; host file and
+//    pipe calls complete without a cancellable wait. CreateSymbolicLink
+//    fails as for an unelevated user without Developer Mode.
 //  - ole32: CoLockObjectExternal holds a strong reference, since in-process
 //    objects have no stub manager. CoRegisterMessageFilter keeps the filter of a single-threaded
 //    apartment. No cross-apartment calls are ever pending here, so the
@@ -20,6 +31,7 @@
 #include <mutex>
 #include <random>
 #include <utility>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -38,6 +50,15 @@ constexpr Entry app_entries[]{
     {"ole32.dll","CoRegisterMessageFilter"},{"ole32.dll","CoLockObjectExternal"},
     {"wtsapi32.dll","WTSRegisterSessionNotification"},{"wtsapi32.dll","WTSUnRegisterSessionNotification"},
     {"wtsapi32.dll","WTSRegisterSessionNotificationEx"},{"wtsapi32.dll","WTSUnRegisterSessionNotificationEx"},
+    {"ntdll.dll","NtQueryObject"},
+    {"netapi32.dll","NetGetJoinInformation"},{"netapi32.dll","NetUserGetInfo"},
+    {"netapi32.dll","NetApiBufferAllocate"},{"netapi32.dll","NetApiBufferFree"},
+    {"crypt32.dll","CryptQueryObject"},
+    {"advapi32.dll","IsTextUnicode"},
+    {"shell32.dll","SHAppBarMessage"},
+    {"kernel32.dll","CancelSynchronousIo"},{"kernelbase.dll","CancelSynchronousIo"},
+    {"kernel32.dll","CreateSymbolicLinkW"},{"kernel32.dll","CreateSymbolicLinkA"},
+    {"kernelbase.dll","CreateSymbolicLinkW"},
 };
 
 constexpr unsigned rpc_ok = 0, rpc_invalid_string_uuid = 1705, rpc_out_of_memory = 14;
@@ -186,6 +207,107 @@ std::optional<Va> Runtime::app_api(std::string_view library, std::string_view na
         const auto window = c.arg(name.ends_with("Ex") ? 1 : 0);
         if (!window) { c.error(1400); return 0; } // ERROR_INVALID_WINDOW_HANDLE
         return 1;
+    }
+    if (name == "NtQueryObject") {
+        // (handle, class, buffer, length, return length)
+        constexpr Va length_mismatch = 0xc0000004u, invalid_class = 0xc0000003u;
+        const unsigned kind = unsigned(c.arg(1));
+        const Va buffer = c.arg(2), length = Va(std::uint32_t(c.arg(3)));
+        const auto returned = c.arg(4);
+        Va needed;
+        if (kind == 0) needed = 56;      // OBJECT_BASIC_INFORMATION
+        else if (kind == 1) needed = 18; // UNICODE_STRING and an empty name
+        else return invalid_class;
+        if (returned) m.write<std::uint32_t>(returned,std::uint32_t(needed));
+        if (length < needed) return length_mismatch;
+        std::array<std::uint8_t,56> zero{};
+        m.write(buffer,zero.data(),needed);
+        if (kind == 0) {
+            m.write<std::uint32_t>(buffer+8,1);  // HandleCount
+            m.write<std::uint32_t>(buffer+12,1); // PointerCount
+        } else {
+            m.write<std::uint16_t>(buffer+2,2);  // MaximumLength
+            m.write<Va>(buffer+8,buffer+16);     // Buffer -> L""
+        }
+        return 0;
+    }
+    if (name == "NetGetJoinInformation") {
+        // (server, LPWSTR* name, NETSETUP_JOIN_STATUS* status)
+        if (c.arg(0)) return 53; // ERROR_BAD_NETPATH: no remote servers
+        if (!c.arg(1) || !c.arg(2)) return 87;
+        const std::u16string group = u"WORKGROUP";
+        const auto text = local((group.size()+1)*2);
+        if (!text) return 8;
+        m.write(text,group.c_str(),(group.size()+1)*2);
+        m.write<Va>(c.arg(1),text);
+        m.write<std::uint32_t>(c.arg(2),2); // NetSetupWorkgroupName
+        return 0;
+    }
+    if (name == "NetUserGetInfo") {
+        if (c.arg(3)) m.write<Va>(c.arg(3),0);
+        return 2221; // NERR_UserNotFound: no local account database
+    }
+    if (name == "NetApiBufferAllocate") {
+        if (!c.arg(1)) return 87;
+        const auto block = local(std::uint32_t(c.arg(0)));
+        m.write<Va>(c.arg(1),block);
+        return block ? 0 : 8;
+    }
+    if (name == "NetApiBufferFree") {
+        if (c.arg(0)) {
+            const std::array<Va,1> args{c.arg(0)};
+            Call proxy(memory_,args);
+            vm_.dispatch("LocalFree",proxy);
+        }
+        return 0;
+    }
+    if (name == "CryptQueryObject") {
+        c.error(0x80092009u); // CRYPT_E_NO_MATCH
+        return 0;
+    }
+    if (name == "SHAppBarMessage") return 0;
+    if (name.starts_with("CreateSymbolicLink")) {
+        c.error(1314); // ERROR_PRIVILEGE_NOT_HELD
+        return 0;
+    }
+    if (name == "CancelSynchronousIo") {
+        c.error(1168); // ERROR_NOT_FOUND: no synchronous I/O is pending
+        return 0;
+    }
+    if (name == "IsTextUnicode") {
+        // (buffer, byte length, in/out test flags)
+        constexpr unsigned ascii16 = 1, statistics = 2, controls = 4, signature = 8, reverse_ascii16 = 0x10,
+                           reverse_statistics = 0x20, reverse_controls = 0x40, reverse_signature = 0x80,
+                           illegal = 0x100, odd = 0x200, nulls = 0x1000;
+        const auto buffer = c.arg(0), size = Va(std::uint32_t(c.arg(1)));
+        const auto flags = c.arg(2);
+        const unsigned tests = flags ? m.read<unsigned>(flags) : 0xffffu;
+        std::vector<std::uint8_t> bytes(std::min<Va>(size,1u<<20));
+        if (!bytes.empty()) m.read(buffer,bytes.data(),bytes.size());
+        unsigned result = 0;
+        if (bytes.size() & 1) result |= odd;
+        const auto words = bytes.size() / 2;
+        std::size_t low_zero = 0, high_zero = 0;
+        for (std::size_t i = 0; i < words; ++i) {
+            const auto lo = bytes[2*i], hi = bytes[2*i+1];
+            const unsigned w = lo | unsigned(hi) << 8;
+            if (!i && w == 0xfeff) result |= signature;
+            if (!i && w == 0xfffe) result |= reverse_signature;
+            if (w == 0xffff || (i && w == 0xfffe) || w == 0x0a00 || w == 0x0d00) result |= illegal;
+            if (w == 0x000d || w == 0x000a || w == 0x0009 || w == 0x0020) result |= controls;
+            if (w == 0x0d00 || w == 0x0a00 || w == 0x0900 || w == 0x2000) result |= reverse_controls;
+            if (!w) result |= nulls;
+            if (!hi) ++high_zero;
+            if (!lo) ++low_zero;
+        }
+        if (words && high_zero == words && low_zero == 0) result |= ascii16;
+        if (words && low_zero == words && high_zero == 0) result |= reverse_ascii16;
+        if (words && high_zero * 2 > words && low_zero * 4 < words) result |= statistics;
+        if (words && low_zero * 2 > words && high_zero * 4 < words) result |= reverse_statistics;
+        result &= tests;
+        if (flags) m.write<unsigned>(flags,result);
+        if (result & (illegal | odd | reverse_signature | nulls)) return 0;
+        return (result & (ascii16 | statistics | controls | signature)) != 0;
     }
     if (name == "MiniDumpWriteDump") {
         c.error(0x8007000du); // HRESULT_FROM_WIN32(ERROR_INVALID_DATA): no dump is written

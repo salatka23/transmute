@@ -285,8 +285,13 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
         int precision = -1;
         if (text.at(i) == '.') { ++i; precision = count(true); }
         unsigned bits = 32; // LLP64: long stays 32 bits
-        bool long_type = false;
-        if (text.at(i) == 'w') {
+        bool long_type = false, tchar = false;
+        if (!user && text.at(i) == 'T') {
+            // UCRT's %Ts/%Tc: the string or character width of the
+            // function itself (MFC's "%Ts%Ts.dll" in wide code).
+            ++i;
+            tchar = true;
+        } else if (text.at(i) == 'w') {
             ++i;
             long_type = true;
         } else if (text.at(i) == 'l') {
@@ -317,7 +322,8 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
         const bool string = type == 's' || type == 'S';
         // ISO wide formatting takes narrow %s/%c by default. Windows'
         // legacy profile reverses the defaults for %s/%S and %c/%C.
-        const bool source_wide = long_type || (bits >= 32 && (windows_wide == (type == 's' || type == 'c')));
+        const bool source_wide = tchar ? wide :
+            long_type || (bits >= 32 && (windows_wide == (type == 's' || type == 'c')));
         Kind kind;
         if (static_cast<unsigned>(text[i]) > 127) throw FileError(87, "invalid printf conversion");
         if (string) kind = source_wide ? Kind::wide : Kind::narrow;
@@ -409,6 +415,7 @@ struct Entry {
 };
 constexpr Entry buffers[]{
     {"sprintf", Policy::full}, {"vsprintf", Policy::full, true},
+    {"swprintf", Policy::full, false, true}, {"vswprintf", Policy::full, true, true},
     {"_scprintf", Policy::count}, {"_vscprintf", Policy::count, true},
     {"_scwprintf", Policy::count, false, true}, {"_vscwprintf", Policy::count, true, true},
     {"snprintf", Policy::c99}, {"vsnprintf", Policy::c99, true},

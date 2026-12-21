@@ -17,7 +17,7 @@ namespace {
 using Name = std::string_view;
 
 constexpr Name crt_names[]{
-    "_lock_locales","_unlock_locales","__p__fmode","__p__commode","_set_fmode","_get_fmode","_set_new_mode","_query_new_mode",
+    "_lock_locales","_unlock_locales","__p__fmode","__p__commode","__p__acmdln","__p__wcmdln","_set_fmode","_get_fmode","_set_new_mode","_query_new_mode",
     "_set_invalid_parameter_handler","_get_invalid_parameter_handler",
     "_set_thread_local_invalid_parameter_handler","_get_thread_local_invalid_parameter_handler",
     "_register_thread_local_exe_atexit_callback","__p__environ","__p__wenviron",
@@ -609,6 +609,9 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     }
     if (name == "__p__fmode") return crt_data("_fmode");
     if (name == "__p__commode") return crt_data("_commode");
+    // GHC-built programs (pandoc) read the command line through these.
+    if (name == "__p__acmdln") return crt_data("_acmdln");
+    if (name == "__p__wcmdln") return crt_data("_wcmdln");
     if (name == "_set_fmode") {
         const auto mode = static_cast<unsigned>(c.arg(0));
         if (mode != 0 && mode != 0x4000 && mode != 0x8000) return 22;

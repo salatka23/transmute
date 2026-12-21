@@ -7287,6 +7287,9 @@ struct Gui::Impl {
         auto win = window(c.arg(0));
         if (name == "IsWindow") return bool(win);
         if (name == "LockWindowUpdate") return lock_updates(c, c.arg(0));
+        // The offscreen desktop has no visible minimize/restore animation;
+        // the caller's window state change happens on its own.
+        if (name == "DrawAnimatedRects") return 1;
         if (theme::supports(name) && name != "SetLayeredWindowAttributes") {
             if (!win) return theme::invalid_handle;
             if (name == "SetWindowTheme") {
@@ -7698,7 +7701,7 @@ bool Gui::supports(std::string_view name) {
         "PostThreadMessageW", "PostThreadMessageA", "GetQueueStatus", "GetInputState", "ReplyMessage",
         "AttachThreadInput", "keybd_event", "mouse_event", "SendInput",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
-        "SendMessageTimeoutW", "ChangeWindowMessageFilterEx", "LockWindowUpdate",
+        "SendMessageTimeoutW", "ChangeWindowMessageFilterEx", "LockWindowUpdate", "DrawAnimatedRects",
         "GetDCEx", "RedrawWindow", "InvalidateRgn", "ValidateRgn", "GetUpdateRect", "GetUpdateRgn",
         "CreateRectRgn", "CreateRectRgnIndirect", "CombineRgn", "GetRgnBox", "OffsetRgn",
         "CreateEllipticRgn", "CreateEllipticRgnIndirect", "CreateRoundRectRgn", "CreatePolygonRgn",

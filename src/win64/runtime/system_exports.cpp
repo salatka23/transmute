@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/shell_strings.hpp"
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/resolver.hpp"
 #include "win64/runtime/cert_store.hpp"
@@ -137,6 +138,9 @@ bool Runtime::system_export(Name library, Name name) {
     if (name == "__chkstk") return kernel || library == "ntdll.dll";
     if (name.starts_with("__stdio_common_")) return library=="ucrtbase.dll" && Streams::supports(name);
     if (crt && (name=="srand" || name=="rand")) return true;
+    // msvcrt's swprintf is the legacy form without a count; ucrtbase has
+    // only the __stdio_common entry point behind its inline swprintf.
+    if (name=="swprintf" || name=="vswprintf") return library=="msvcrt.dll";
     if (library=="msvcrt.dll") {
         constexpr Name rtti[]{"??1type_info@@UEAA@XZ","?name@type_info@@QEBAPEBDXZ",
             "?raw_name@type_info@@QEBAPEBDXZ","?before@type_info@@QEBAHAEBV1@@Z",
@@ -249,6 +253,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";
     if (name == "timeGetTime" || Multimedia::supports(name)) return library == "winmm.dll";
     if (VersionApi::supports(name)) return library == "version.dll";
+    if (shell_strings::supports(name)) return library == "shlwapi.dll";
     if (name.starts_with("Path") || name.starts_with("Color") || name.starts_with("Assoc"))
         return library == "shlwapi.dll";
     if (name.starts_with("SHGet") || name == "CommandLineToArgvW") return library == "shell32.dll";

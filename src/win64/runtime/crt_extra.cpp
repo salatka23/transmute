@@ -26,7 +26,8 @@ constexpr Va crt_eof = 0xffffffffu; // (int)-1 as a Win64 return value
 constexpr Va intptr_failure = ~Va{}; // (intptr_t)-1 from _spawn*/_cwait
 
 constexpr Name conversions[]{"mbrtowc","wcrtomb","mbrlen","btowc","wctob","mbsinit","__strncnt",
-                             "_mbschr","_mbsspn","_mbsnbicmp_l","_mbsnbicmp"};
+                             "_mbschr","_mbsspn","_mbsnbicmp_l","_mbsnbicmp","_ismbblead","_ismbbtrail",
+                             "_ismbblead_l","_ismbbtrail_l"};
 constexpr Name wide_streams[]{"fgetwc","fputwc","fputws","ungetwc","getwc","putwc","fgetws","_putws",
                               "fwprintf","getwchar","_fgetwchar","_fputwchar"};
 constexpr Name console[]{"_getch","_getche","_getwch","_getwche","_kbhit","_putch","_putwch","_ungetch",
@@ -36,7 +37,9 @@ constexpr Name strings[]{"strtok","wcsncat","_wcsrev","_strrev","strcoll","wcsco
                          "_wcstol_l","_wcstoul_l","_strtol_l","_strtoul_l","_strtod_l","_swab","_ultoa",
                          "_ultow","_itow_s","_ltow_s","_ultow_s","div","ldiv","strtoimax","strtoumax",
                          "wcstoimax","wcstoumax","_byteswap_ulong","_byteswap_ushort","_byteswap_uint64",
-                         "_lfind","_lsearch","_stricoll","_wcsicoll","_strcoll_l","_wcscoll_l"};
+                         "_lfind","_lsearch","_stricoll","_wcsicoll","_strcoll_l","_wcscoll_l",
+                         "abs","labs","llabs","_abs64","_strcmpi","wcstok","_splitpath","_wsplitpath",
+                         "_splitpath_s","_wsplitpath_s","_makepath_s","_wmakepath_s"};
 constexpr Name environment_names[]{"getenv_s","_wgetenv_s","_get_narrow_winmain_command_line",
                              "_get_wide_winmain_command_line","_dupenv_s","_wdupenv_s"};
 constexpr Name file_names[]{"_getdrive","_getdcwd","_wgetdcwd","_findfirst64","_findnext64","_wfindfirst64",
@@ -143,6 +146,35 @@ std::string time_names(bool months) {
 
 std::u16string widen_ascii(std::string_view text) { return {text.begin(),text.end()}; }
 
+// _splitpath: an optional "X:" drive, the directory through the last
+// separator, then the file name and its extension from the last dot.
+template<class Text>
+std::array<Text,4> split_path(const Text& path) {
+    std::array<Text,4> parts;
+    std::size_t at = 0;
+    if (path.size() >= 2 && path[1] == ':') { parts[0] = path.substr(0,2); at = 2; }
+    const auto slash = path.find_last_of(Text{'\\','/'});
+    const auto name = slash == Text::npos || slash < at ? at : slash + 1;
+    parts[1] = path.substr(at,name-at);
+    auto dot = path.rfind('.');
+    if (dot == Text::npos || dot < name) dot = path.size();
+    parts[2] = path.substr(name,dot-name);
+    parts[3] = path.substr(dot);
+    return parts;
+}
+
+template<class Text>
+Text make_path(const Text& drive, const Text& dir, const Text& file, const Text& ext) {
+    Text out;
+    if (!drive.empty()) { out += drive[0]; out += ':'; }
+    out += dir;
+    if (!dir.empty() && dir.back() != '\\' && dir.back() != '/') out += '\\';
+    out += file;
+    if (!ext.empty() && ext[0] != '.') out += '.';
+    out += ext;
+    return out;
+}
+
 } // namespace
 
 bool Runtime::crt_extra_export(Name library, Name name) {
@@ -238,6 +270,9 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             while (n < c.arg(1) && m.read<char>(c.arg(0)+n)) ++n;
             return n;
         }
+        // The ANSI code page is UTF-8, which the CRT's MBCS tables treat
+        // as single-byte: no byte is a DBCS lead or trail byte.
+        if (name.starts_with("_ismbblead") || name.starts_with("_ismbbtrail")) return 0;
         if (name == "_mbschr") {
             const auto ch = static_cast<unsigned>(c.arg(1));
             if (ch > 0xff) return 0;
@@ -647,7 +682,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             if (auto v = crt::strings(target,c,vm_)) return v;
             return crt::numbers(target,c,streams_,teb);
         };
-        if (name == "_stricmp_l") return forward("_stricmp");
+        if (name == "_stricmp_l" || name == "_strcmpi") return forward("_stricmp");
         if (name == "_strnicmp_l") return forward("_strnicmp");
         if (name == "_wcsicmp_l") return forward("_wcsicmp");
         if (name == "_wcsnicmp_l") return forward("_wcsnicmp");
@@ -706,6 +741,72 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             const auto a = static_cast<std::int32_t>(c.arg(0)), b = static_cast<std::int32_t>(c.arg(1));
             if (!b || (a == INT32_MIN && b == -1)) throw std::runtime_error("integer division fault in div");
             return Va(static_cast<std::uint32_t>(a/b)) | (Va(static_cast<std::uint32_t>(a%b)) << 32);
+        }
+        if (name == "abs" || name == "labs")
+            return Va(static_cast<std::uint32_t>(std::abs(static_cast<std::int32_t>(c.arg(0)))));
+        if (name == "llabs" || name == "_abs64") {
+            const auto v = static_cast<std::int64_t>(c.arg(0));
+            return v < 0 ? Va(0) - Va(v) : Va(v);
+        }
+        if (name == "wcstok") {
+            // ucrtbase passes a context pointer; msvcrt keeps it per thread.
+            const auto context = library == "ucrtbase.dll" && c.arg(2) ? c.arg(2)
+                                                                       : crt_extra_cells(teb)+cells::wcstok;
+            Va s = c.arg(0) ? c.arg(0) : m.read<Va>(context);
+            if (!s) return 0;
+            const auto delimiters = c.wide(c.arg(1));
+            auto delimiter = [&](char16_t ch) { return delimiters.find(ch) != delimiters.npos; };
+            char16_t ch;
+            while ((ch = m.read<char16_t>(s)) && delimiter(ch)) s += 2;
+            if (!ch) { m.write<Va>(context,0); return 0; }
+            Va end = s;
+            while ((ch = m.read<char16_t>(end)) && !delimiter(ch)) end += 2;
+            if (ch) { m.write<char16_t>(end,0); m.write<Va>(context,end+2); }
+            else m.write<Va>(context,end);
+            return s;
+        }
+        if (name.find("splitpath") != Name::npos || name.find("makepath") != Name::npos) {
+            const bool wide = name.starts_with("_w");
+            const bool secure = name.ends_with("_s");
+            auto split = [&]<class Text>(const Text& path) -> Va {
+                const auto parts = split_path(path);
+                // _splitpath_s(path, drive, n, dir, n, fname, n, ext, n)
+                Va out[4], size[4];
+                for (unsigned i = 0; i < 4; ++i) {
+                    out[i] = c.arg(secure ? 1+2*i : 1+i);
+                    size[i] = secure ? c.arg(2+2*i) : ~Va{};
+                    if (secure && bool(out[i]) != bool(size[i])) { set_errno(e_inval); return e_inval; }
+                }
+                bool fits = true;
+                for (unsigned i = 0; i < 4; ++i) if (out[i] && parts[i].size() >= size[i]) fits = false;
+                for (unsigned i = 0; i < 4; ++i) {
+                    if (!out[i]) continue;
+                    const Text text = fits ? parts[i] : Text{};
+                    m.write(out[i],text.c_str(),(text.size()+1)*sizeof(text[0]));
+                }
+                if (!fits) { set_errno(e_range); return e_range; }
+                return 0;
+            };
+            auto make = [&]<class Text>(auto read) -> Va {
+                // _makepath_s(path, size, drive, dir, fname, ext)
+                const auto dst = c.arg(0), size = c.arg(1);
+                if (!dst || !size) { set_errno(e_inval); return e_inval; }
+                const auto text = make_path<Text>(read(c.arg(2)),read(c.arg(3)),read(c.arg(4)),read(c.arg(5)));
+                if (text.size() >= size) {
+                    m.write(dst,typename Text::value_type{});
+                    set_errno(e_range);
+                    return e_range;
+                }
+                m.write(dst,text.c_str(),(text.size()+1)*sizeof(text[0]));
+                return 0;
+            };
+            if (name.find("makepath") != Name::npos) {
+                if (wide) return make.template operator()<std::u16string>(
+                    [&](Va a) { return a ? c.wide(a) : std::u16string{}; });
+                return make.template operator()<std::string>([&](Va a) { return a ? c.narrow(a) : std::string{}; });
+            }
+            if (!c.arg(0)) { set_errno(e_inval); return e_inval; }
+            return wide ? split(c.wide(c.arg(0))) : split(c.narrow(c.arg(0)));
         }
         if (name == "_byteswap_ushort") return __builtin_bswap16(static_cast<std::uint16_t>(c.arg(0)));
         if (name == "_byteswap_ulong") return __builtin_bswap32(static_cast<std::uint32_t>(c.arg(0)));

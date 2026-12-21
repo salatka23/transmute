@@ -19,6 +19,10 @@ constexpr Va granule = 65536;
 constexpr Va heap_start = VirtualMemory::process_heap;
 constexpr Va vm_start = 0x30000000000;
 constexpr Va vm_end = 0x40000000000;
+// Reservations that cannot fit the 1 TiB window above (GHC's runtime
+// reserves 1 TiB + 1 MiB for its heap up front) come from this range,
+// which nothing else maps. Windows offers 128 TiB of user address space.
+constexpr Va large_start = 0x100000000000, large_end = 0x300000000000;
 constexpr Word commit = 0x1000, reserve = 0x2000, decommit = 0x4000, release_all = 0x8000;
 constexpr Word free_region = 0x10000, private_region = 0x20000, image_region = 0x1000000;
 constexpr Word top_down = 0x100000, guard = 0x100, reset = 0x80000;
@@ -414,6 +418,7 @@ struct VirtualMemory::Impl {
                 begin = free_address(memory, vm_hint, vm_end, size);
                 if (!begin && vm_hint != vm_start) begin = free_address(memory, vm_start, vm_end, size);
             }
+            if (!begin) begin = free_address(memory, large_start, large_end, size, bool(type & top_down));
             if (!begin) throw Failure{no_memory};
         }
         const bool committed = type & commit;
