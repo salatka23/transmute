@@ -56,6 +56,7 @@ target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
     src/win64/graphics/d3d9.cpp src/win64/graphics/d3d9_shader.cpp src/win64/graphics/d3d8.cpp
     src/win64/graphics/ddraw.cpp src/win64/graphics/ddraw_pixels.cpp
+    src/win64/graphics/vertex_processing.cpp
     src/win64/graphics/metal.mm src/win64/graphics/gl.cpp src/win64/graphics/gl_core.cpp
     src/win64/graphics/devices.cpp
     src/win64/graphics/vulkan.cpp src/win64/graphics/vulkan_layer.mm)

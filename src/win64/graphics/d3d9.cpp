@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/graphics/d3d9_shader.hpp"
+#include "win64/graphics/vertex_processing.hpp"
 #include "win64/gui/display.hpp"
 #include "win64/runtime/vm.hpp"
 
@@ -43,7 +44,7 @@ enum : Dword {
     Unknown = 0, R8G8B8 = 20, A8R8G8B8 = 21, X8R8G8B8 = 22, R5G6B5 = 23, X1R5G5B5 = 24, A1R5G5B5 = 25,
     A4R4G4B4 = 26, R3G3B2 = 27, A8 = 28, X4R4G4B4 = 30, A2B10G10R10 = 31, A8B8G8R8 = 32, X8B8G8R8 = 33,
     G16R16 = 34, A2R10G10B10 = 35, A16B16G16R16 = 36, L8 = 50, A8L8 = 51, A4L4 = 52, V8U8 = 60,
-    Q8W8V8U8 = 63, V16U16 = 64, D16Lockable = 70, D32 = 71, D15S1 = 73, D24S8 = 75, D24X8 = 77,
+    L6V5U5 = 61, X8L8V8U8 = 62, Q8W8V8U8 = 63, V16U16 = 64, D16Lockable = 70, D32 = 71, D15S1 = 73, D24S8 = 75, D24X8 = 77,
     D24X4S4 = 79, D16 = 80, L16 = 81, D32FLockable = 82, D24FS8 = 83, VertexData = 100, Index16 = 101,
     Index32 = 102, R16F = 111, G16R16F = 112, A16B16G16R16F = 113, R32F = 114, G32R32F = 115, A32B32G32R32F = 116
 };
@@ -51,7 +52,7 @@ constexpr Dword DXT1 = fourcc('D','X','T','1'), DXT2 = fourcc('D','X','T','2'), 
 constexpr Dword DXT4 = fourcc('D','X','T','4'), DXT5 = fourcc('D','X','T','5');
 constexpr Dword YUY2 = fourcc('Y','U','Y','2'), UYVY = fourcc('U','Y','V','Y');
 
-enum class Convert : std::uint8_t { None, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4, R8G8B8, A8, A4L4, R3G3B2 };
+enum class Convert : std::uint8_t { None, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, X4R4G4B4, R8G8B8, A8, A4L4, R3G3B2, X8L8V8U8, L6V5U5 };
 enum FormatFlag : std::uint8_t {
     RenderTarget = 1, DepthFormat = 2, StencilFormat = 4, Block = 8, Display = 16, LockableDepth = 32,
     Packed = 64 // 4:2:2 video, two pixels in four bytes; kept in guest memory and sampled as black
@@ -89,6 +90,8 @@ constexpr FormatInfo formats[] = {
     {A4L4, metal::Format::Rg8, Convert::A4L4, 1, rrrg, 0},
     {L16, metal::Format::R16, Convert::None, 2, rrr1, 0},
     {V8U8, metal::Format::Rg8Snorm, Convert::None, 2, rg11, 0},
+    {L6V5U5, metal::Format::Rgba16F, Convert::L6V5U5, 2, rgba, 0},
+    {X8L8V8U8, metal::Format::Rgba16F, Convert::X8L8V8U8, 4, rgba, 0},
     {Q8W8V8U8, metal::Format::Rgba8Snorm, Convert::None, 4, rgba, 0},
     {V16U16, metal::Format::Rg16Snorm, Convert::None, 4, rg11, 0},
     {DXT1, metal::Format::Bc1, Convert::None, 8, rgba, Block},
@@ -156,6 +159,20 @@ void to_storage(const FormatInfo& f, const std::byte* src, std::byte* dst, Dword
     }
     auto* out = reinterpret_cast<std::uint8_t*>(dst);
     const auto* in = reinterpret_cast<const std::uint8_t*>(src);
+    if (f.convert == Convert::X8L8V8U8 || f.convert == Convert::L6V5U5) {
+        // Two signed channels and an unsigned luminance, as half floats.
+        auto part = [](int v, int max) { return _Float16(float(std::max(v, -max)) / float(max)); };
+        auto small = [](unsigned v) { return int(v & 15) - int(v & 16); };
+        for (Dword x = 0; x < width; ++x) {
+            const auto* p = in + std::size_t(x) * f.bytes;
+            const unsigned v = p[0] | unsigned(p[1]) << 8;
+            const auto pixel = f.bytes == 4
+                ? std::array{part(std::int8_t(p[0]), 127), part(std::int8_t(p[1]), 127), part(p[2], 255), _Float16(1)}
+                : std::array{part(small(v), 15), part(small(v >> 5), 15), part(int(v >> 10), 63), _Float16(1)};
+            std::memcpy(out + std::size_t(x) * 8, pixel.data(), 8);
+        }
+        return;
+    }
     for (Dword x = 0; x < width; ++x) {
         std::uint8_t b{}, g{}, r{}, a{255};
         unsigned v{};
@@ -191,6 +208,17 @@ void from_storage(const FormatInfo& f, const std::byte* src, std::byte* dst, Dwo
     }
     const auto* in = reinterpret_cast<const std::uint8_t*>(src);
     auto* out = reinterpret_cast<std::uint8_t*>(dst);
+    if (f.convert == Convert::X8L8V8U8 || f.convert == Convert::L6V5U5) {
+        for (Dword x = 0; x < width; ++x) {
+            std::array<_Float16,4> pixel;
+            std::memcpy(pixel.data(), in + std::size_t(x) * 8, 8);
+            auto part = [&](unsigned i, int max) { return unsigned(std::lround(float(pixel[i]) * float(max))); };
+            const unsigned v = f.bytes == 4 ? (part(0, 127) & 255) | (part(1, 127) & 255) << 8 | part(2, 255) << 16
+                                            : (part(0, 15) & 31) | (part(1, 15) & 31) << 5 | part(2, 63) << 10;
+            std::memcpy(out + std::size_t(x) * f.bytes, &v, f.bytes);
+        }
+        return;
+    }
     for (Dword x = 0; x < width; ++x) {
         if (f.convert == Convert::A4L4) {
             out[x] = std::uint8_t(reduce_bits(in[2 * x], 4) | reduce_bits(in[2 * x + 1], 4) << 4);
@@ -382,57 +410,6 @@ struct AdapterIdentifier {
     Dword pad;
 };
 static_assert(sizeof(AdapterIdentifier) == 1104 && offsetof(AdapterIdentifier, identifier) == 1080);
-
-using Matrix = std::array<float,16>;
-constexpr Matrix identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-
-Matrix multiply(const Matrix& a, const Matrix& b) {
-    Matrix r{};
-    for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j) {
-            float s = 0;
-            for (int k = 0; k < 4; ++k) s += a[i * 4 + k] * b[k * 4 + j];
-            r[i * 4 + j] = s;
-        }
-    return r;
-}
-
-Matrix transpose(const Matrix& m) {
-    Matrix r{};
-    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) r[i * 4 + j] = m[j * 4 + i];
-    return r;
-}
-
-Matrix inverse(const Matrix& m) {
-    // Gauss-Jordan elimination with partial pivoting.
-    std::array<double,32> a{};
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) a[i * 8 + j] = m[i * 4 + j];
-        a[i * 8 + 4 + i] = 1;
-    }
-    for (int c = 0; c < 4; ++c) {
-        int pivot = c;
-        for (int r = c + 1; r < 4; ++r) if (std::fabs(a[r * 8 + c]) > std::fabs(a[pivot * 8 + c])) pivot = r;
-        if (std::fabs(a[pivot * 8 + c]) < 1e-30) return identity;
-        if (pivot != c) for (int j = 0; j < 8; ++j) std::swap(a[c * 8 + j], a[pivot * 8 + j]);
-        const double d = a[c * 8 + c];
-        for (int j = 0; j < 8; ++j) a[c * 8 + j] /= d;
-        for (int r = 0; r < 4; ++r) {
-            if (r == c) continue;
-            const double f = a[r * 8 + c];
-            for (int j = 0; j < 8; ++j) a[r * 8 + j] -= f * a[c * 8 + j];
-        }
-    }
-    Matrix r{};
-    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) r[i * 4 + j] = float(a[i * 8 + 4 + j]);
-    return r;
-}
-
-std::array<float,4> transform_row(const std::array<float,4>& v, const Matrix& m) {
-    std::array<float,4> r{};
-    for (int j = 0; j < 4; ++j) r[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] + v[3] * m[12 + j];
-    return r;
-}
 
 std::array<float,4> unpack_color(Dword c) {
     return {float((c >> 16) & 255) / 255.f, float((c >> 8) & 255) / 255.f, float(c & 255) / 255.f, float(c >> 24) / 255.f};
@@ -1535,6 +1512,26 @@ struct Runtime::Impl {
         o.image = queue().texture(o.width, o.height, f->storage, target, levels, layers);
     }
 
+    // Depth values of one subresource. Stencil stays as it is.
+    std::vector<float> read_depth(Object& s) {
+        const auto loc = locate(s);
+        const auto plain = queue().texture(s.width, s.height, metal::Format::R32F, false);
+        std::vector<float> values(std::size_t(s.width) * s.height);
+        host.stats.metal_ns += queue().copy_region(plain, {}, loc.owner->image, {loc.level, loc.layer, 0, 0}, s.width, s.height);
+        ++host.stats.metal_commands;
+        queue().read(plain, std::as_writable_bytes(std::span(values)), std::size_t(s.width) * 4);
+        host.stats.readback_bytes += values.size() * 4;
+        return values;
+    }
+
+    void write_depth(Object& s, std::span<const float> values) {
+        const auto loc = locate(s);
+        const auto plain = queue().texture(s.width, s.height, metal::Format::R32F, false);
+        queue().upload(plain, std::as_bytes(values), std::size_t(s.width) * 4);
+        host.stats.metal_ns += queue().copy_region(loc.owner->image, {loc.level, loc.layer, 0, 0}, plain, {}, s.width, s.height);
+        ++host.stats.metal_commands;
+    }
+
     // Writes or reads one 2D subresource between guest D3D layout and storage.
     void upload_level(Object& o, const metal::Image& image, Dword level, Dword layer, Va source, Dword pitch) {
         const auto* f = format_info(o.format);
@@ -1595,7 +1592,14 @@ struct Runtime::Impl {
         std::vector<std::byte> bytes(std::size_t(pitch) * rows);
         auto loc = locate(s);
         if (loc.owner->memory) memory.read(system_address(*loc.owner, loc.level, loc.layer), bytes.data(), bytes.size());
-        else if (!(f->flags & DepthFormat)) {
+        else if (f->flags & LockableDepth) {
+            const auto values = read_depth(s);
+            if (f->bytes == 4) std::memcpy(bytes.data(), values.data(), bytes.size());
+            else for (std::size_t i = 0; i < values.size(); ++i) {
+                const auto v = std::uint16_t(std::lround(std::clamp(values[i], 0.f, 1.f) * 65535));
+                std::memcpy(bytes.data() + i * 2, &v, 2);
+            }
+        } else if (!(f->flags & DepthFormat)) {
             const auto in_pitch = storage_pitch(*f, s.width);
             std::vector<std::byte> in(std::size_t(in_pitch) * rows);
             queue().read(loc.owner->image, in, in_pitch, loc.level, loc.layer);
@@ -1615,7 +1619,18 @@ struct Runtime::Impl {
             memory.write(system_address(*loc.owner, loc.level, loc.layer), bytes.data(), std::size_t(pitch) * rows);
             mark_dirty(*loc.owner, loc.level, {0, 0, std::int32_t(s.width), std::int32_t(s.height)});
         }
-        if ((f->flags & DepthFormat) || !loc.owner->image) return;
+        if (!loc.owner->image) return;
+        if (f->flags & LockableDepth) {
+            std::vector<float> values(std::size_t(s.width) * s.height);
+            if (f->bytes == 4) std::memcpy(values.data(), bytes.data(), values.size() * 4);
+            else for (std::size_t i = 0; i < values.size(); ++i) {
+                std::uint16_t v;
+                std::memcpy(&v, bytes.data() + i * 2, 2);
+                values[i] = float(v) / 65535;
+            }
+            return write_depth(s, values);
+        }
+        if (f->flags & DepthFormat) return;
         const auto out_pitch = storage_pitch(*f, s.width);
         std::vector<std::byte> out(std::size_t(out_pitch) * rows);
         for (Dword y = 0; y < rows; ++y)
@@ -3279,7 +3294,23 @@ struct Runtime::Impl {
         const auto* sf = format_info(src->format);
         const auto* df = format_info(dst->format);
         if ((sf->flags & DepthFormat) || (df->flags & DepthFormat)) {
-            return (src->format == dst->format && !source_rect && !target_rect) ? ok : invalid_call;
+            if (src->format != dst->format || source_rect || target_rect) return invalid_call;
+            if (src == dst) return ok;
+            const auto from = locate(*src), to = locate(*dst);
+            if (src->width == dst->width && src->height == dst->height) {
+                host.stats.metal_ns += queue().copy_region(to.owner->image, {to.level, to.layer, 0, 0}, from.owner->image,
+                                                           {from.level, from.layer, 0, 0}, src->width, src->height);
+                ++host.stats.metal_commands;
+                return ok;
+            }
+            const auto values = read_depth(*src);
+            std::vector<float> scaled;
+            scaled.reserve(std::size_t(dst->width) * dst->height);
+            for (std::size_t y = 0; y < dst->height; ++y)
+                for (std::size_t x = 0; x < dst->width; ++x)
+                    scaled.push_back(values[y * src->height / dst->height * src->width + x * src->width / dst->width]);
+            write_depth(*dst, scaled);
+            return ok;
         }
         if ((sf->flags & Block) || (df->flags & Block)) return invalid_call;
         Rect from{0, 0, std::int32_t(src->width), std::int32_t(src->height)};
@@ -4026,7 +4057,9 @@ struct Runtime::Impl {
             raster.width = Dword(std::clamp<std::int32_t>(r.right, x, std::int32_t(rt.width)) - x);
             raster.height = Dword(std::clamp<std::int32_t>(r.bottom, y, std::int32_t(rt.height)) - y);
         }
-        const metal::Viewport viewport{float(vp.x), float(vp.y), float(vp.width), float(vp.height), vp.min_z, vp.max_z};
+        // An empty or reversed depth range still separates depths a little.
+        const metal::Viewport viewport{float(vp.x), float(vp.y), float(vp.width), float(vp.height), vp.min_z,
+                                       vp.max_z > vp.min_z ? vp.max_z : vp.min_z + 0.001f};
 
         // Uniform buffers.
         auto bytes_of = [](const auto& value) {
@@ -4205,6 +4238,16 @@ std::optional<ObjectInfo> Runtime::describe(Va object) const {
     if (!o) return std::nullopt;
     return ObjectInfo{o->kind, o->device, o->container, o->format, o->usage, o->pool, o->width, o->height,
                       o->depth, o->levels, o->size, o->fvf, o->multisample};
+}
+
+std::vector<float> Runtime::read_depth(Va surface) {
+    auto* s = impl_->find(surface, Surface);
+    return s && is_depth(s->format) ? impl_->read_depth(*s) : std::vector<float>{};
+}
+
+void Runtime::write_depth(Va surface, std::span<const float> values) {
+    auto* s = impl_->find(surface, Surface);
+    if (s && is_depth(s->format) && values.size() == std::size_t(s->width) * s->height) impl_->write_depth(*s, values);
 }
 
 Va Runtime::scratch() {

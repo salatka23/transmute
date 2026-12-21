@@ -99,6 +99,9 @@ public:
     Va create_direct3d(Api api);
     Va invoke(std::string_view method, Args args);
     std::optional<ObjectInfo> describe(Va object) const;
+    // All depth values of a depth surface, row by row.
+    std::vector<float> read_depth(Va surface);
+    void write_depth(Va surface, std::span<const float> values);
     // Guest memory for structures handed to `invoke`, reused by every call.
     Va scratch();
     static constexpr std::size_t scratch_size = 4096;

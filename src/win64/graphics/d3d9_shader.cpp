@@ -1173,8 +1173,9 @@ std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
         out << ", " << texture_type(f.stages[s].texture) << " s" << s << " [[texture(" << s << ")]], sampler z" << s
             << " [[sampler(" << s << ")]]";
     }
-    out << ") {\n" << sprite_coordinates(link) << "    O o = {};\n    float4 diffuse = in.c0, specular = in.c1, current = in.c0, temp = 0;\n";
+    out << ") {\n" << sprite_coordinates(link) << "    O o = {};\n    float4 diffuse = in.c0, specular = in.c1, current = in.c0, temp = 0;\n    float bump_luminance = 1;\n";
     out << "    float4 tc[8] = {in.t0, in.t1, in.t2, in.t3, in.t4, in.t5, in.t6, in.t7};\n";
+    bool dimmed = false;               // the stage before scales this one's texture
     for (unsigned s = 0; s < active; ++s) {
         auto st = f.stages[s];
         const auto n = std::to_string(s);
@@ -1190,7 +1191,9 @@ std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
         out << "    {\n        float4 tex = float4(1);\n";
         if (uses_texture(st) && st.texture) {
             out << "        tex = " << sample_texture(st.texture, n, divide("tc[" + n + "]", st.projected)) << ";\n";
+            if (dimmed) out << "        tex.rgb *= bump_luminance;\n";
         }
+        dimmed = false;
         auto arg = [&](std::uint8_t a, bool alpha) {
             std::string v;
             switch (a & 0xf) {
@@ -1240,6 +1243,10 @@ std::string fixed_pixel_msl(const FixedPixel& f, const PixelLink& link) {
             if (s + 1 < 8) {
                 const auto next = std::to_string(s + 1);
                 out << "        tc[" << next << "].xy += M.bump[" << n << "].xy * tex.x + M.bump[" << n << "].zw * tex.y;\n";
+            }
+            if (st.color_op == 23) {
+                out << "        bump_luminance = saturate(tex.z * M.luminance[" << n << "].x + M.luminance[" << n << "].y);\n";
+                dimmed = true;
             }
             out << "    }\n";
             continue;
