@@ -122,6 +122,61 @@ void read_context(const Memory& memory, Va address, Cpu& cpu) {
     }
 }
 
+namespace {
+// Intel SDM Vol. 1, 3.4.3: CF PF AF ZF SF TF DF OF, plus AC and ID. User mode
+// always runs with IF set and IOPL zero.
+constexpr Word user_flags = 0x240dd5, forced_flags = 0x202;
+
+template<class T>
+T load(std::span<const Byte, context_size> image, std::size_t at) {
+    T value;
+    std::memcpy(&value, image.data() + at, sizeof(T));
+    return value;
+}
+}
+
+void capture_context(const Cpu& cpu, unsigned flags, std::span<Byte, context_size> image) {
+    using enum SegmentRegister;
+    const auto put = [&](std::size_t at, const auto& value) { std::memcpy(image.data() + at, &value, sizeof(value)); };
+    if (flags & context_flag::control) {
+        put(0x38, guest_selector(Cs));
+        put(0x42, guest_selector(Ss));
+        put(0x44, static_cast<Word>((cpu.rflags & user_flags) | forced_flags));
+        put(0x98, cpu.gpr[Rsp]);
+        put(0xf8, cpu.rip);
+    }
+    if (flags & context_flag::integer) {
+        for (unsigned i = 0; i < 16; ++i)
+            if (i != Rsp) put(0x78 + i * 8, cpu.gpr[i]);
+    }
+    if (flags & context_flag::segments) {
+        put(0x3a, std::array{guest_selector(Ds), guest_selector(Es), guest_selector(Fs), guest_selector(Gs)});
+    }
+    if (flags & context_flag::floating_point) {
+        put(0x34, cpu.mxcsr);
+        put(0x100, x87::legacy_registers(cpu));
+    }
+    if (flags & context_flag::debug_registers) std::memset(image.data() + 0x48, 0, 0x78 - 0x48);
+}
+
+void install_context(Cpu& cpu, unsigned flags, std::span<const Byte, context_size> image) {
+    if (flags & context_flag::control) {
+        cpu.rip = load<Va>(image, 0xf8);
+        cpu.gpr[Rsp] = load<Va>(image, 0x98);
+        cpu.rflags = (load<Word>(image, 0x44) & user_flags) | forced_flags;
+    }
+    if (flags & context_flag::integer) {
+        for (unsigned i = 0; i < 16; ++i)
+            if (i != Rsp) cpu.gpr[i] = load<Va>(image, 0x78 + i * 8);
+    }
+    if (flags & context_flag::floating_point) {
+        cpu.mxcsr = load<Word>(image, 0x34) & 0xffff;
+        x87::LegacyRegisters registers;
+        std::memcpy(registers.data(), image.data() + 0x100, registers.size());
+        x87::restore_legacy_registers(cpu, registers);
+    }
+}
+
 void write_exception_record(Memory& memory, Va address, const SehException& exception) {
     if (exception.arguments.size() > 15) fail("too many exception parameters");
     Record<exception_record_size> record;

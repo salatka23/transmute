@@ -1,5 +1,6 @@
 #pragma once
 
+#include "win64/cpu.hpp"
 #include "win64/memory.hpp"
 #include "win64/runtime/wait_source.hpp"
 
@@ -36,6 +37,13 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 
+    // SuspendThread, GetThreadContext and SetThreadContext. A guest thread
+    // attaches before its first instruction. begin() parks a thread created
+    // suspended, then returns its (possibly edited) entry context.
+    void attach(GuestThread& thread);
+    void detach(GuestThread& thread);
+    Cpu begin(const Cpu& entry);
+
     // QueueUserAPC may target a suspended thread before its first entry.
     void deliver_apcs(GuestThread& thread);
     bool queue_io_apc(Va callback, Va first, Va second, Va third);
@@ -52,6 +60,7 @@ public:
     void join_all();
 
 private:
+    void attend(GuestThread& thread);
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };

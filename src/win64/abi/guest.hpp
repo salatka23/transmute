@@ -55,6 +55,11 @@ struct GuestThread {
     std::function<void(GuestThread&)> service;
     std::function<bool(GuestThread&, unsigned, Va, std::span<const Va>)> exception;
     std::atomic<bool>* stop{};
+    // Raised by thread control while another thread asks this one to suspend
+    // or has edited its context. The hook runs only at an instruction boundary
+    // or after a service completes, never inside emitted code.
+    const std::atomic<bool>* attention{};
+    std::function<void(GuestThread&)> attend;
     unsigned exception_depth{};
     const Cpu* exception_origin{};
     const cxx::ActiveCatch* active_catch{};
@@ -80,6 +85,12 @@ struct GuestThread {
     void run_until_return();
     Va call(Va address, std::span<const Va> arguments, bool nested = true, const Cpu* unwind_caller = nullptr);
     Va call_fp(Va address, std::span<const Va> arguments, const CallbackFp& layout);
+
+    // Entry state of a thread procedure (at most four register arguments)
+    // without touching guest memory, and its execution from an arbitrary
+    // context. The caller stores the return token at [RSP] before entering.
+    Cpu entry_context(Va address, std::span<const Va> arguments) const;
+    Va enter(const Cpu& context);
 
 private:
     Va invoke(Va address, std::span<const Va> arguments, bool nested, const Cpu* unwind_caller,
