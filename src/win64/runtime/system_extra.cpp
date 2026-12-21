@@ -7,6 +7,10 @@
 //  - urlmon: no URL moniker transport exists until host networking does.
 //  - uiautomationcore: no UI Automation client is listening.
 //  - oledlg: no OLE servers are registered; busy prompts are cancelled.
+//  - Display drivers: there is no WDDM kernel-mode driver, so D3DKMT*
+//    thunks report STATUS_NOT_SUPPORTED, display configuration queries
+//    report ERROR_NOT_SUPPORTED and SetupAPI enumerates no display device
+//    interfaces. Direct3D runtimes (e.g. DXVK) treat these as optional.
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/vm.hpp"
 #include "win64/gui/message_acp.hpp"
@@ -91,7 +95,19 @@ constexpr Entry extra_entries[]{
     {"oledlg.dll","OleUIChangeIconA"},{"oledlg.dll","OleUIConvertW"},{"oledlg.dll","OleUIConvertA"},
     {"oledlg.dll","OleUIObjectPropertiesW"},{"oledlg.dll","OleUIObjectPropertiesA"},
     {"oledlg.dll","OleUIChangeSourceW"},{"oledlg.dll","OleUIChangeSourceA"},
+    {"user32.dll","GetDisplayConfigBufferSizes"},{"user32.dll","QueryDisplayConfig"},
+    {"user32.dll","DisplayConfigGetDeviceInfo"},{"user32.dll","DisplayConfigSetDeviceInfo"},
+    {"setupapi.dll","SetupDiGetClassDevsW"},{"setupapi.dll","SetupDiGetClassDevsA"},
+    {"setupapi.dll","SetupDiEnumDeviceInterfaces"},{"setupapi.dll","SetupDiEnumDeviceInfo"},
+    {"setupapi.dll","SetupDiGetDeviceInterfaceDetailW"},{"setupapi.dll","SetupDiGetDeviceInterfaceDetailA"},
+    {"setupapi.dll","SetupDiOpenDevRegKey"},{"setupapi.dll","SetupDiDestroyDeviceInfoList"},
+    {"kernel32.dll","ProcessIdToSessionId"},{"advapi32.dll","AllocateLocallyUniqueId"},
 };
+
+// Every kernel-mode thunk of the display driver interface lives in gdi32.
+bool kernel_thunk(std::string_view library, std::string_view name) {
+    return library == "gdi32.dll" && name.starts_with("D3DKMT") && name.size() > 6;
+}
 
 constexpr unsigned no_network = 1222, not_connected = 2250, no_more_items = 259;
 constexpr unsigned scard_no_service = 0x8010001du, scard_invalid_handle = 0x80100003u;
@@ -101,11 +117,15 @@ constexpr unsigned oleui_cancel = 2;
 std::mutex extra_mutex;
 std::set<Va> network_enums;
 Va next_enum = 0x7e5c0000;
+std::set<Va> device_sets;
+Va next_device_set = 0x7e5d0000;
+std::uint64_t next_luid = 0x10000;
 
 } // namespace
 
 bool Runtime::system_extra_export(std::string_view library, std::string_view name) {
-    return std::ranges::any_of(extra_entries,[&](const Entry& e) { return e.library == library && e.name == name; });
+    return kernel_thunk(library,name) ||
+           std::ranges::any_of(extra_entries,[&](const Entry& e) { return e.library == library && e.name == name; });
 }
 
 Va Runtime::smartcard_data(std::string_view name) {
@@ -387,6 +407,41 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
     if (library == "oledlg.dll") {
         if (!c.arg(0)) return 116; // OLEUI_ERR_STRUCTURENULL
         return oleui_cancel;
+    }
+    if (kernel_thunk(library,name)) return 0xc00000bbu; // STATUS_NOT_SUPPORTED
+    if (library == "user32.dll") return 50;                // ERROR_NOT_SUPPORTED: no WDDM driver
+    if (library == "setupapi.dll") {
+        std::lock_guard lock(extra_mutex);
+        if (name.starts_with("SetupDiGetClassDevs")) {
+            // An empty device information set: no device class has members.
+            device_sets.insert(next_device_set);
+            const auto set = next_device_set;
+            next_device_set += 0x10;
+            return set;
+        }
+        if (name == "SetupDiDestroyDeviceInfoList") return device_sets.erase(c.arg(0)) ? 1 : (c.error(6), 0);
+        if (!device_sets.contains(c.arg(0))) {
+            c.error(6);
+            return name == "SetupDiOpenDevRegKey" ? ~Va{} : 0;
+        }
+        if (name.starts_with("SetupDiEnumDevice")) {
+            c.error(no_more_items);
+            return 0;
+        }
+        c.error(87); // no element of an empty set can be named
+        return name == "SetupDiOpenDevRegKey" ? ~Va{} : 0;
+    }
+    if (name == "ProcessIdToSessionId") {
+        // Every guest process runs in the interactive session.
+        if (!c.arg(1)) return fail(998), 0;
+        m.write<std::uint32_t>(c.arg(1),1);
+        return 1;
+    }
+    if (name == "AllocateLocallyUniqueId") {
+        if (!c.arg(0)) return fail(998), 0;
+        std::lock_guard lock(extra_mutex);
+        m.write<std::uint64_t>(c.arg(0),next_luid++);
+        return 1;
     }
     (void)hresult_fail;
     return std::nullopt;

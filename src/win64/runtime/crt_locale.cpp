@@ -26,9 +26,13 @@ constexpr std::array<std::string_view,count> categories{
 constexpr std::string_view english = "English_United States.65001";
 constexpr unsigned local_mode = 1, shared_mode = 2;
 
+// crt_extra.cpp owns mbrtowc, mbrlen, wcrtomb, the collation functions and
+// wctob/btowc; this file converts whole strings.
+bool restartable(std::string_view name) { return name=="mbsrtowcs"; }
+
 bool conversion(std::string_view name) {
     return name=="mbstowcs" || name=="wcstombs" || name=="mbstowcs_s" || name=="wcstombs_s" ||
-           name=="mbtowc" || name=="mblen" || name=="wctomb" || name=="wctomb_s";
+           name=="mbtowc" || name=="mblen" || name=="wctomb" || name=="wctomb_s" || restartable(name);
 }
 
 struct ConversionError { unsigned code; };
@@ -121,8 +125,34 @@ Va convert_string(Call& c, bool secure, bool unicode) {
     return shortened ? 80 : 0; // STRUNCATE is a successful partial conversion.
 }
 
+// mbsrtowcs keeps no shift state: every supported encoding is stateless.
+Va convert_restartable(Call& c, bool unicode) {
+    auto& m = c.memory;
+    const Va out = c.arg(0), source = c.arg(1), limit = c.arg(2);
+    Va read = source ? m.read<Va>(source) : 0;
+    if (!read) throw ConversionError{22};
+    Va written = 0;
+    while (!out || written < limit) {
+        const auto value = from_bytes(m,read,4,unicode);
+        if (value.words.size() != 1) throw ConversionError{42};
+        if (!value.words.front()) {
+            if (out) {
+                m.write(out+2*written,char16_t{});
+                m.write(source,Va{});
+            }
+            return written;
+        }
+        if (out) m.write(out+2*written,value.words.front());
+        read += value.bytes.size();
+        ++written;
+    }
+    m.write(source,read);
+    return written;
+}
+
 Va convert(std::string_view name, Call& c, bool unicode) {
     auto& m = c.memory;
+    if (restartable(name)) return convert_restartable(c,unicode);
     const bool secure = name.ends_with("_s");
     if (name.starts_with("mbstowcs")) return convert_string<char16_t>(c,secure,unicode);
     if (name.starts_with("wcstombs")) return convert_string<char>(c,secure,unicode);

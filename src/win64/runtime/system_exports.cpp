@@ -123,6 +123,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (Devices::owns(library)) return Devices::exported(library,name);
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";
+    if (library=="vulkan-1.dll") return Vulkan::exports(name);
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
@@ -139,6 +140,7 @@ bool Runtime::system_export(Name library, Name name) {
     }
     if (crt && (name=="_setjmp" || name=="_setjmpex" || name=="longjmp" || name=="_resetstkoflw"))
         return true;
+    if (library=="ucrtbase.dll" && name=="__intrinsic_setjmp") return true;
     if (crt && transmute::win64::crt::Signals::supports(name)) return true;
     if (library == "ucrtbase.dll") {
         if (transmute::win64::crt::checked_string_export(name)) return true;

@@ -37,6 +37,7 @@ public:
 
     // Children of a `--network host` process use the host network too.
     void inherit_network(bool host);
+    void inherit_d3d(std::vector<std::string> routes);
     static std::uint32_t current_id();
     static std::uint32_t parent_id();
     struct ChildInfo { std::uint32_t id; std::u16string path; bool primary_active; };

@@ -5,6 +5,8 @@
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
 
+#include <pthread.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -64,6 +66,7 @@ Runtime::Runtime(Launch options)
         &file_api_.completion_ports(),
         [this](std::string_view name) { return register_service("mswsock.dll",name); }});
     process_.inherit_network(options_.network == Network::Host);
+    process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
         return process_.wait_source(handle,std::move(wake));
@@ -86,6 +89,11 @@ Runtime::Runtime(Launch options)
     gl_.bind([this](std::string_view name) { return register_service("opengl32.dll",name); });
     devices_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     graphics_.bind([this](std::string_view name) { return register_service("d3d11.dll",name); });
+    vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
+    vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
+                                std::span<const std::byte> data) {
+        return gui_.present_window(window,width,height,bgra,data);
+    });
 }
 
 void Runtime::environment() {
@@ -465,7 +473,19 @@ void Runtime::dispatch(GuestThread& t) {
         if (!t.exited) t.complete(result);
         return;
     }
+    // Vulkan frames presented by worker threads reach their windows the
+    // next time the GUI thread enters the runtime, e.g. in its message loop.
+    if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
     Call call(t);
+    if (service.library == "vulkan-1.dll") {
+        const auto result = vulkan_.dispatch(name,call);
+        if (!result) throw std::runtime_error("unimplemented Win64 service vulkan-1.dll!" + name);
+        if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx\n",
+            static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+            static_cast<unsigned long long>(*result));
+        if (!t.exited) t.complete(*result);
+        return;
+    }
     // Kernel handle services addressed to a host socket.
     if (HostSockets::handle_service(name) && system_services_.owns_socket(call.arg(0))) {
         const auto result = system_services_.socket_handle(name,call);

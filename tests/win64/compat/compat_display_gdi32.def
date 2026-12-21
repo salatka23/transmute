@@ -1,0 +1,4 @@
+LIBRARY gdi32.dll
+EXPORTS
+    D3DKMTOpenAdapterFromLuid
+    D3DKMTCloseAdapter

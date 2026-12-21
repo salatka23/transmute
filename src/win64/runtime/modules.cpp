@@ -61,7 +61,9 @@ bool system_library(std::string_view name) {
         "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
         "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
-        "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll"
+        "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll",
+        // The Vulkan loader, thunked to the host's MoltenVK.
+        "vulkan-1.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native) ||
         Devices::system_library(name);
@@ -225,7 +227,8 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     Module mod;
     mod.name = name;
     mod.pinned = pinned;
-    if (!main && system_library(name)) {
+    const auto replaced = main ? options_.d3d_libraries.end() : options_.d3d_libraries.find(name);
+    if (!main && system_library(name) && replaced == options_.d3d_libraries.end()) {
         if (managed_reference) return 0;
         mod.path = u"C:\\Windows\\System32\\" + utf16(name);
         mod.base = native_base_;
@@ -242,6 +245,10 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     if (main) {
         mod.path = image_name_;
         mod.image.emplace(PeImage::load(child_image_source(options_.image)));
+    } else if (replaced != options_.d3d_libraries.end()) {
+        if (managed_reference) return 0;
+        mod.path = u"C:\\Windows\\System32\\" + utf16(name);
+        mod.image.emplace(PeImage::load(replaced->second));
     } else {
         auto library = library_paths_.load(requested,search_flags);
         if (!library) return 0;

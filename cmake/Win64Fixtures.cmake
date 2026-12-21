@@ -439,6 +439,8 @@ add_test(NAME win64_m3_cxx_runtime COMMAND "${Python3_EXECUTABLE}" -B "${abi_tes
 set_tests_properties(win64_m3_cxx_runtime PROPERTIES TIMEOUT 35)
 win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_unwind unwind)
+win64_fixture(target_context SOURCE "${guest_source}/target_context.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
+win64_integration(m3_target_context target_context)
 win64_import_library(jump_crt)
 win64_import_library(jump_vcr)
 win64_fixture(jump SOURCE "${guest_source}/jump.S" FLAGS -Qunused-arguments
@@ -1095,6 +1097,13 @@ win64_import_library(compat_extra_kernel32 "${compat_tests}")
 win64_fixture(compat_extra SOURCE "${compat_tests}/compat_extra.c"
     LIBS "${guest_dir}/compat_extra_kernel32.lib" HEADERS "${api_header}")
 win64_integration(compat_extra compat_extra)
+foreach(module kernel32 gdi32 user32 setupapi advapi32)
+    win64_import_library(compat_display_${module} "${compat_tests}")
+    list(APPEND compat_display_libs "${guest_dir}/compat_display_${module}.lib")
+endforeach()
+win64_fixture(compat_display SOURCE "${compat_tests}/compat_display.c"
+    LIBS ${compat_display_libs} HEADERS "${api_header}")
+win64_integration(compat_display compat_display)
 win64_import_library(compat_shell32 "${compat_tests}")
 win64_import_library(compat_shell_kernel32 "${compat_tests}")
 win64_fixture(compat_shell SOURCE "${compat_tests}/compat_shell.c"
@@ -1193,6 +1202,42 @@ foreach(program d3d11 triangle swapchain texture composite dynamic depth instanc
         "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/${program}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
+endforeach()
+
+# `--d3d dxvk=DIR` loads Direct3D DLLs from DIR; an owned stand-in checks it.
+win64_fixture(d3d_stand_in DLL NOENTRY SOURCE "${graphics_tests}/d3d_stand_in.c" HEADERS "${api_header}")
+win64_fixture(d3d_route SOURCE "${graphics_tests}/d3d_route.c"
+    LIBS "${kernel_lib}" "${guest_dir}/d3d11.lib" HEADERS "${api_header}")
+add_test(NAME win64_d3d_route COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/d3d_route.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/d3d_route.exe" "${guest_dir}/d3d_stand_in.dll"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_d3d_route PROPERTIES TIMEOUT 120)
+# Reports what the opt-in Direct3D 9 and 12 runtimes do on this host.
+win64_fixture(d3d_probe SOURCE "${graphics_tests}/d3d_probe.c"
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+add_test(NAME win64_d3d_probe COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/d3d_probe.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/d3d_probe.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "${TRANSMUTE_MOLTENVK}" "${PROJECT_SOURCE_DIR}/artifacts/win64/dxvk/1.10.3"
+    "${PROJECT_SOURCE_DIR}/artifacts/win64/vkd3d-proton/3.2")
+set_tests_properties(win64_d3d_probe PROPERTIES TIMEOUT 200)
+
+# Vulkan guests run over vulkan-1.dll, which forwards to a fetched MoltenVK
+# (scripts/win64/fetch-moltenvk.sh). Without the download the tests are skipped.
+win64_import_library(vulkan-1 "${graphics_tests}")
+add_custom_command(OUTPUT "${guest_dir}/vulkan_shaders.h"
+    COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/spirv.py" "${guest_dir}/vulkan_shaders.h"
+    DEPENDS "${graphics_tests}/spirv.py" VERBATIM)
+foreach(program vulkan vulkan_swapchain)
+    win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
+        LIBS "${kernel_lib}" "${guest_dir}/vulkan-1.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+        HEADERS "${api_header}" "${graphics_tests}/vulkan.h" "${guest_dir}/vulkan_shaders.h"
+        FLAGS "-I${guest_dir}" -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+    if(EXISTS "${TRANSMUTE_MOLTENVK}")
+        add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}"
+            "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
+            "${guest_dir}/${program}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
+    endif()
 endforeach()
 
 add_test(NAME win64_persistent_cache COMMAND "${Python3_EXECUTABLE}"

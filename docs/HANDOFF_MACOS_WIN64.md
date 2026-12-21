@@ -603,6 +603,187 @@ Where the programs now stop (first failure only):
 - Double Commander passes its security, pipe and version checks. It then stops in Free Pascal's SEH local unwind: `RtlUnwindEx` with a null exception record ends in a jump to address 0. No fixture covers FPC exceptions yet.
 - KeePass and nuget are signed .NET Framework programs that the small IL engine refuses. PowerShell 7 is CoreCLR (separate branch).
 
+## Vulkan and Direct3D (`feat/d3d`)
+
+The built-in Direct3D 11/DXGI on Metal (`graphics.cpp`, `metal.mm`, `dxbc.cpp`) remains the default and is the only route that passes the D3D11 fixtures. Vulkan is a built-in `vulkan-1.dll` over MoltenVK. DXVK and vkd3d-proton are strictly opt-in: unmodified third-party DLLs, downloaded by pinned scripts into ignored directories and never committed.
+
+### vulkan-1.dll over MoltenVK
+
+`scripts/win64/fetch-moltenvk.sh` fetches the following into `artifacts/tools/moltenvk`. The runner dlopens the dylib from there, or from `TRANSMUTE_MOLTENVK`.
+
+| Download | SHA-256 |
+|---|---|
+| MoltenVK 1.4.2 release (Apache-2.0) | `f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e` |
+| `libMoltenVK.dylib` | `aef00b13bcc808adf15b85bef9ae67393d92be7ed5dfe41cad16fa809e4a4c5f` |
+| `vk.xml` 1.4.357 | `264d0d7350e37d70c82407fb430d085040fc01a9a961d43dec8c2d6ed1dfd183` |
+
+`tools/vulkan/gen_vulkan.py` generates `src/win64/graphics/vulkan_table.inc` (674 structs, 423 commands) from that registry. How the DLL bridges guest and host:
+
+- **Struct layouts.** Every struct's LLP64 (Win64) layout is computed and compared with the arm64 layout; they agree. Input and output `pNext` chains are translated link by link. The fixture's own declarations were also checked against MoltenVK's `vulkan_core.h`/`vulkan_win32.h` for `x86_64-windows`.
+- **Proc addresses.** `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr` return guest-callable stubs.
+- **Callbacks.** `VkAllocationCallbacks` and debug-utils/debug-report messengers call back into guest code, on both engines.
+- **Mapped memory.** `vkMapMemory` aliases the host mapping into guest address space, so the pointer is guest-addressable in both memory modes (flat and `TRANSMUTE_FLAT_MEMORY=0`).
+- **Surfaces.** `VK_KHR_win32_surface` creates a `VK_EXT_metal_surface` on a hidden standalone `CAMetalLayer`.
+- **Present.** At `vkQueuePresentKHR` the runtime submits a copy of each swapchain image into a host buffer. The copy waits on the guest's semaphores and signals the semaphore the real present then waits on. The pixels go to the off-screen window bitmap.
+- **Worker-thread presents.** These are queued and delivered on the main thread at its next service call.
+- **Log level.** `MVK_CONFIG_LOG_LEVEL` defaults to 0, so MoltenVK writes nothing to stderr.
+
+```sh
+scripts/win64/fetch-moltenvk.sh
+build-d3d/transmute-win64 --engine jit --stats build-d3d/fixtures/vulkan.exe
+# Vulkan triangle verified 528 covered pixels across 3072 pixels
+#   "vulkan":{"calls":161,"instances":1,"devices":1,"mapped_bytes":32768,"callbacks":6,...}, fallback 0
+build-d3d/transmute-win64 --engine jit --stats build-d3d/fixtures/vulkan_swapchain.exe
+# Vulkan swapchain presented 4 frames to a hidden window
+#   "vulkan":{"calls":147,...,"presents":4,"window_frames":4,...}, fallback 0
+ctest --test-dir build-d3d -R 'win64_(m6_vulkan|m6_vulkan_swapchain|d3d_route|d3d_probe)$' --output-on-failure
+```
+
+`vulkan.exe` is freestanding and carries its own minimal Vulkan declarations (`tests/win64/graphics/vulkan.h`) and SPIR-V (`spirv.py`). It renders a 64×48 triangle offscreen and checks every pixel. It also exercises:
+
+- a guest allocator;
+- a debug messenger, both on the instance and chained at creation;
+- driver properties and Vulkan 1.3 features;
+- mapped buffers and a host barrier.
+
+`vulkan_swapchain.exe` presents:
+
+- red and green frames from the main thread;
+- a blue frame from a worker thread;
+- a white frame after a resize, recreated through `oldSwapchain`.
+
+It reads every frame back with `GetPixel`. Both fixtures run on both engines.
+
+**What MoltenVK 1.4.2 exposes on this M1:**
+
+- Versions: instance and device API 1.4.357, conformance 1.4.4.0.
+- Extensions: 18 instance and 130 device extensions.
+- Memory: one 16 GiB heap.
+- Queues: four families, each graphics, compute and transfer.
+- Limits: 8 bound descriptor sets, 16 samplers and 31 uniform/storage buffers per stage, 4096-byte push constants.
+
+Core features it lacks:
+
+| Version | Missing features |
+|---|---|
+| 1.0 | `geometryShader`, `logicOp`, `depthBounds`, `wideLines`, `pipelineStatisticsQuery`, `shaderStorageImageMultisample`, `shaderCullDistance`, `shaderFloat64`, `shaderResourceResidency`, all `sparse*`, `variableMultisampleRate` |
+| 1.1 | `multiviewGeometryShader`, `multiviewTessellationShader`, `protectedMemory` |
+| 1.2 | `drawIndirectCount`, `samplerFilterMinmax`, `shaderBufferInt64Atomics`, `shaderSharedInt64Atomics`, `bufferDeviceAddressCaptureReplay`/`MultiDevice`, `vulkanMemoryModelAvailabilityVisibilityChains` |
+| 1.3 | none |
+
+Extensions and extension features it lacks:
+
+- No extension: `VK_EXT_transform_feedback`, `VK_EXT_depth_clip_enable`, `VK_EXT_custom_border_color`, `VK_EXT_conservative_rasterization`, `VK_EXT_mutable_descriptor_type`.
+- Extension present but feature off: `VK_EXT_robustness2` reports `robustBufferAccess2=0` and `nullDescriptor=0`. A native probe without Transmute returns the same values.
+
+### Opt-in DXVK and vkd3d-proton
+
+```sh
+scripts/win64/fetch-dxvk.sh [3.2.1|2.7.1|2.3.1|2.0|1.10.3]   # artifacts/win64/dxvk/<version>, `current` -> 3.2.1
+scripts/win64/fetch-vkd3d-proton.sh                          # artifacts/win64/vkd3d-proton/3.2 (needs zstd)
+transmute-win64 --d3d dxvk[=DIR] ...        # d3d9, d3d10core, d3d11, dxgi (+ d3d8, d3d10, d3d10_1 if present) from DIR
+transmute-win64 --d3d vkd3d[=DIR] ...       # d3d12, d3d12core from DIR plus DXVK's dxgi.dll
+transmute-win64 --d3d dxvk=DIR --d3d vkd3d  # vkd3d-proton with a specific DXVK's dxgi.dll
+transmute-win64 --d3d builtin ...           # reset; also the default
+```
+
+How the routes behave:
+
+- `TRANSMUTE_DXVK` and `TRANSMUTE_VKD3D_PROTON` (environment, or CMake cache) replace the default directories.
+- A named DLL that is missing stops the launch with a message naming the fetch script.
+- Replaced modules keep the guest path `C:\Windows\System32\<name>`.
+- Child processes inherit the routes.
+- `win64_d3d_route` checks all of this with an owned stand-in DLL on both engines.
+
+Pinned archives:
+
+| Archive | SHA-256 |
+|---|---|
+| DXVK 3.2.1 | `18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c` |
+| DXVK 2.7.1 | `d85ce7c79f57ecd765aaa1b9e7007cb875e6fde9f6d331df799bce73d513ce87` |
+| DXVK 2.3.1 | `c51416d873ced17a6a52d1fb288f887148e9ab7841f25233b6aae24853956d2c` |
+| DXVK 2.0 | `3852f8b4a0c23fd723c9ce06ba8c36d8f84d891755a5d00bec1cd7f609a62477` |
+| DXVK 1.10.3 | `8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6` |
+| vkd3d-proton 3.2 | `48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b` |
+
+The DXVK 3.2.1, DXVK 2.7.1 and vkd3d-proton 3.2 pins equal GitHub's asset digests.
+
+DXVK's MinGW DLLs needed new runtime pieces, each with a fixture:
+
+- the `RtlUnwindEx` target context that libgcc's personality edits (`m3_target_context`);
+- the restartable `mbrtowc`/`wcrtomb` family, collation, `wctob`/`btowc` (`crt_locale`);
+- `D3DKMT*`, `QueryDisplayConfig` and empty SetupAPI device sets (`compat_display`);
+- numbered CRT locks during process exit.
+
+**`TRANSMUTE_VULKAN_PRETEND`** is diagnostics only, for measurement, never for use:
+
+- `TRANSMUTE_VULKAN_PRETEND=geometryShader,shaderCullDistance` reports the named `VkPhysicalDeviceFeatures` members as supported.
+- It strips them again from `vkCreateDevice`.
+- This reveals the next requirement of a client. A pretended feature still does not work.
+
+**Results on MoltenVK 1.4.2:**
+
+| Route | Result | First blocker (log) |
+|---|---|---|
+| DXVK 3.2.1, 2.7.1 (D3D9/11, DXGI) | no adapter | `Skipping: Device does not support required feature 'geometryShader'` |
+| … pretending `geometryShader` | no adapter | 3.2.1: `shaderCullDistance`, then `depthClipEnable (extension: VK_EXT_depth_clip_enable)`. 2.7.1: `robustBufferAccess2 (VK_EXT_robustness2)` |
+| DXVK 2.3.1, 2.0 | adapter, no device | `Maximum supported feature level: 0`, `DxvkAdapter: Failed to create device` (pretending does not help) |
+| DXVK 1.10.3 | adapter, no device | `vkCreateDevice` rejects the requested `geometryShader`/`shaderCullDistance` |
+| DXVK 1.10.3 pretending both | **D3D9 works; D3D11 only at feature level 9_3** | D3D9 clears and presents green to the hidden window. D3D11 refuses 10_0 and above. MoltenVK lacks `VK_EXT_transform_feedback` and `VK_EXT_depth_clip_enable`, which DXVK's feature-level check is understood to need; inferred, not traced |
+| vkd3d-proton 3.2 with DXVK 3.2.1 dxgi | `D3D12CreateDevice` = `E_FAIL` | `d3d12_get_adapter: Failed to create DXGI factory` (DXVK's adapter filter) |
+| vkd3d-proton 3.2 with DXVK 1.10.3/2.3.1 dxgi | `E_INVALIDARG` | `vkd3d_init_device_caps: Lacking support for transform feedback`. It also warns that `VK_EXT_dynamic_rendering_unused_attachments` is required |
+
+No unmodified DXVK release starts a device on MoltenVK 1.4.2. The newest that works at all is 1.10.3, and only with the two core features stripped. DXVK 3.x itself says that it needs "a Vulkan 1.3 capable setup". The features it lacks on MoltenVK:
+
+- `geometryShader` and `shaderCullDistance` (core);
+- `VK_EXT_depth_clip_enable`;
+- `robustBufferAccess2`/`nullDescriptor`;
+- for D3D11 10_0+ in 1.10.3, apparently `VK_EXT_transform_feedback`.
+
+vkd3d-proton needs `VK_EXT_transform_feedback` before anything else, then DXVK's dxgi for adapters. Neither can be emulated by pretending.
+
+`win64_d3d_probe` runs `tests/win64/graphics/d3d_probe.c` on both engines. It records:
+
+- the built-in route (D3D11 at feature level 11_0, no D3D9 or D3D12);
+- the DXVK 1.10.3 results above;
+- the vkd3d-proton blocker.
+
+The last two run only when DXVK 1.10.3, vkd3d-proton and MoltenVK are fetched. The test fails if a recorded blocker goes away, so that this section gets updated.
+
+**Built-in versus `--d3d dxvk` on the 34 D3D11/DXGI fixtures** (JIT, exit status, `2cd924fe`):
+
+| Route | Result |
+|---|---|
+| Built-in | all 34 pass |
+| DXVK 3.2.1 | all fail for want of an adapter: exit 1 (2 for `composite`, 11 for `d3d11`/`triangle`), or an unhandled C++ exception for `swapchain` |
+| DXVK 1.10.3 pretending | only `sample_defaults` passes |
+
+Notes on the DXVK 1.10.3 run:
+
+- `sample_defaults` passes at feature level 9_3, with real DXBC shaders, through DXVK, SPIR-V and MoltenVK: 615 Vulkan calls.
+- The others fail their own checks at 9_3.
+- `slots` ends in an unhandled DXVK exception.
+
+Alternating paired runs of `sample_defaults`, 9 pairs, fallback and interpreted counts 0:
+
+| Route | Median | Range |
+|---|---|---|
+| Built-in | 73 ms | 62–95 ms |
+| DXVK 1.10.3 | 288 ms | 244–332 ms |
+
+The only thing DXVK runs that the built-in path cannot is **Direct3D 9**: there is no built-in `d3d9.dll`.
+
+**Real programs** are blocked before graphics on this branch:
+
+| Program | Stops at |
+|---|---|
+| Godot 4.3 `--rendering-driver vulkan` | GNU ld empty `.pdata` entries (fixed on `feat/graphics`, `dec3099f`) |
+| Chocolate Doom 3.1.1 (SDL2 tries D3D9 first) | the same, plus `libgomp-1.dll`'s zero-length entry, then `ucrtbase!__p__acmdln` |
+| GZDoom 4.14.2 Vulkan | `DINPUT8.dll!DirectInput8Create` |
+| DDNet 19.1 | `ktmw32.dll!CreateTransaction` |
+
+None reached a Vulkan call, so a real-program DXVK, vkd3d-proton or Vulkan comparison remains open after merging the compatibility branches.
+
 ## Current blockers and next steps
 
 1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.

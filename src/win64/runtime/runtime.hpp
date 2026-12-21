@@ -8,6 +8,7 @@
 #include "win64/graphics/graphics.hpp"
 #include "win64/graphics/gl.hpp"
 #include "win64/graphics/devices.hpp"
+#include "win64/graphics/vulkan.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/function_tables.hpp"
@@ -60,6 +61,11 @@ struct Launch {
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
     bool trace{}, cache{}, wait_children{}, show_window{};
+    // Opt-in third-party Direct3D (`--d3d dxvk`, `--d3d vkd3d`): these
+    // System32 names load from the given host PE files instead of the
+    // built-in modules. The specs are passed on to child processes.
+    std::map<std::string, std::filesystem::path> d3d_libraries;
+    std::vector<std::string> d3d_routes;
     // Private keeps Winsock inside this process; Host uses macOS sockets,
     // the system resolver and real interfaces (`--network host`).
     Network network = Network::Private;
@@ -96,6 +102,7 @@ public:
         result.presents += gl_.presents();
         return result;
     }
+    VulkanStats vulkan_statistics() const { return vulkan_.statistics(); }
     Va live_d2d_objects() const { return d2d_.live_objects(); }
     Va live_gdiplus_objects() const { return gdiplus_.live_objects(); }
     Va live_dwrite_objects() const { return dwrite_.live_objects(); }
@@ -160,6 +167,7 @@ private:
     Com com_{vm_,gui_,&registry_,&files_};
     Digests digests_;
     Graphics graphics_{memory_,vm_};
+    Vulkan vulkan_{memory_,vm_};
     std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;
     ProcessStats stats_;
