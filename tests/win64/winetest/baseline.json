@@ -27,7 +27,6 @@
   "cryptui_test:cryptui",
   "d3d8_test:device",
   "d3d8_test:stateblock",
-  "d3d8_test:visual",
   "d3d9_test:d3d9ex",
   "d3d9_test:device",
   "d3d9_test:stateblock",
