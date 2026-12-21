@@ -1,0 +1,6 @@
+LIBRARY COMDLG32.dll
+EXPORTS
+    ChooseColorW
+    ChooseFontW
+    FindTextW
+    ReplaceTextW

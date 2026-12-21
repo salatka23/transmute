@@ -242,6 +242,9 @@ struct Window {
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
     bool hidden_by_owner{};      // ShowOwnedPopups(owner, FALSE) hid it
+    // FindText/ReplaceText: the guest FINDREPLACE record and its owner.
+    struct Find { Va record{}, owner{}; bool replace{}, ansi{}; };
+    std::optional<Find> find;
     std::optional<Word> touch;   // RegisterTouchWindow flags
     Word affinity{};             // SetWindowDisplayAffinity
 
@@ -1551,6 +1554,7 @@ struct Gui::Impl {
     }
 
     Va dialog_proc(Call& c,const Hwnd& win,Word id,Va first,Va second,bool ansi=false) {
+        if (win->find && (id == 0x111 || id == 0x10)) return find_command(c, win, id == 0x10 ? 2 : Word(first & 0xffff));
         if (win->task) {
             auto value = win->task->message(c, win->hwnd, *win->dialog, id, first, second);
             if (value) return *value;
@@ -4555,6 +4559,292 @@ struct Gui::Impl {
         return failed(6, Va(-1)); // SP_ERROR
     }
 
+    // ChooseColor: the field holds "#RRGGBB" or "R,G,B". CHOOSECOLOR is 72
+    // bytes: owner at 8, rgbResult at 24, custom colours at 32, flags at 40.
+    Va choose_color(Call& c) {
+        Constructing building(constructing);
+        const Va record = c.arg(0);
+        if (!record) { dialog_error = 0xffff; return 0; }
+        if (c.memory.read<Word>(record) != 72) { dialog_error = 1; return 0; } // CDERR_STRUCTSIZE
+        const Va owner = c.memory.read<Va>(record + 8);
+        const Word flags = c.memory.read<Word>(record + 40);
+        Word color = flags & 1 ? c.memory.read<Word>(record + 24) & 0xffffff : 0; // CC_RGBINIT
+        auto hex = [](Word value) {
+            constexpr char16_t digits[] = u"0123456789ABCDEF";
+            std::u16string out = u"#";
+            for (int shift : {0, 8, 16}) {
+                const Word byte = (value >> shift) & 255;
+                out += digits[byte >> 4];
+                out += digits[byte & 15];
+            }
+            return out;
+        };
+        auto parse = [](std::u16string_view text) -> std::optional<Word> {
+            while (!text.empty() && text.front() == u' ') text.remove_prefix(1);
+            while (!text.empty() && text.back() == u' ') text.remove_suffix(1);
+            if (text.size() == 7 && text[0] == u'#') {
+                Word rgb = 0;
+                for (std::size_t i = 1; i < 7; ++i) {
+                    const char16_t ch = text[i];
+                    const int digit = ch >= u'0' && ch <= u'9' ? ch - u'0' : ch >= u'a' && ch <= u'f' ? ch - u'a' + 10 :
+                                      ch >= u'A' && ch <= u'F' ? ch - u'A' + 10 : -1;
+                    if (digit < 0) return std::nullopt;
+                    rgb = rgb << 4 | Word(digit);
+                }
+                return (rgb >> 16) | (rgb & 0xff00) | ((rgb & 255) << 16); // RRGGBB to COLORREF
+            }
+            Word parts[3]{};
+            int index = 0, digits = 0;
+            for (char16_t ch : text) {
+                if (ch >= u'0' && ch <= u'9') {
+                    parts[index] = parts[index] * 10 + Word(ch - u'0');
+                    if (++digits > 3 || parts[index] > 255) return std::nullopt;
+                } else if ((ch == u',' || ch == u' ') && digits) {
+                    if (++index > 2) return std::nullopt;
+                    digits = 0;
+                } else if (ch != u' ') return std::nullopt;
+            }
+            if (index != 2 || !digits) return std::nullopt;
+            return parts[0] | parts[1] << 8 | parts[2] << 16;
+        };
+        auto field = hex(color);
+        for (;;) {
+            dialogs::Task task;
+            task.parent = owner;
+            task.title = u"Color";
+            task.buttons = {{1, u"OK"}, {2, u"Cancel"}};
+            const auto selected = scripted_choice(c, std::move(task), &field);
+            if (!selected) { dialog_error = 0xffff; return 0; } // CDERR_DIALOGFAILURE
+            if (selected == 2) { dialog_error = 0; return 0; }
+            if (auto value = parse(field)) {
+                c.memory.write<Word>(record + 24, *value);
+                dialog_error = 0;
+                return 1;
+            }
+            // An unreadable colour keeps the dialog open.
+        }
+    }
+
+    // ChooseFont: the field holds "Face, points[, bold][ italic]". The
+    // face must be an installed family. CHOOSEFONT is 104 bytes.
+    Va choose_font(Call& c, bool ansi) {
+        Constructing building(constructing);
+        const Va record = c.arg(0);
+        if (!record) { dialog_error = 0xffff; return 0; }
+        if (c.memory.read<Word>(record) != 104) { dialog_error = 1; return 0; }
+        const Va owner = c.memory.read<Va>(record + 8), logical = c.memory.read<Va>(record + 24);
+        const Word flags = c.memory.read<Word>(record + 36);
+        if (!logical) { dialog_error = 2; return 0; } // CDERR_INITIALIZATION
+        gdi::Font font{};
+        if (flags & 0x40) { // CF_INITTOLOGFONTSTRUCT
+            if (ansi) {
+                auto narrow = c.memory.read<gdi::AnsiFont>(logical);
+                font.attr = narrow.attr;
+                gdi::set_family<char16_t>(font, utf16(gdi::family(narrow)));
+            } else {
+                font = c.memory.read<gdi::Font>(logical);
+                font.family[31] = 0;
+            }
+        } else gdi::set_family<char16_t>(font, u"Segoe UI");
+        auto points = font.attr.height ? (std::abs(font.attr.height) * 72 + 48) / 96 : 9;
+        std::u16string field(gdi::family(font));
+        field += u", " + utf16(std::to_string(points));
+        if (font.attr.weight >= 600) field += u", bold";
+        if (font.attr.italic) field += font.attr.weight >= 600 ? u" italic" : u", italic";
+        const int low = flags & 0x2000 ? c.memory.read<int>(record + 92) : 1;   // CF_LIMITSIZE
+        const int high = flags & 0x2000 ? c.memory.read<int>(record + 96) : 1638;
+        for (;;) {
+            dialogs::Task task;
+            task.parent = owner;
+            task.title = u"Font";
+            task.buttons = {{1, u"OK"}, {2, u"Cancel"}};
+            const auto selected = scripted_choice(c, std::move(task), &field);
+            if (!selected) { dialog_error = 0xffff; return 0; }
+            if (selected == 2) { dialog_error = 0; return 0; }
+            std::vector<std::u16string> parts;
+            std::u16string part;
+            for (char16_t ch : field + u",") {
+                if (ch != u',') { part += ch; continue; }
+                while (!part.empty() && part.front() == u' ') part.erase(part.begin());
+                while (!part.empty() && part.back() == u' ') part.pop_back();
+                parts.push_back(std::move(part));
+                part.clear();
+            }
+            if (parts.size() < 2 || parts[0].empty() || parts[0].size() > 31) continue;
+            int size = 0;
+            bool valid = !parts[1].empty() && parts[1].size() < 5;
+            for (char16_t ch : parts[1]) {
+                if (ch < u'0' || ch > u'9') valid = false;
+                else size = size * 10 + (ch - u'0');
+            }
+            bool bold = false, italic = false;
+            for (std::size_t i = 2; i < parts.size(); ++i) {
+                auto word = fold_case(parts[i]);
+                for (std::size_t start = 0; start <= word.size();) {
+                    auto end = word.find(u' ', start);
+                    if (end == word.npos) end = word.size();
+                    auto token = word.substr(start, end - start);
+                    if (token == u"bold") bold = true;
+                    else if (token == u"italic") italic = true;
+                    else if (!token.empty()) valid = false;
+                    start = end + 1;
+                }
+            }
+            bool installed = false;
+            offscreen::font_families(parts[0], 1, [&](const offscreen::Family&) { installed = true; return false; });
+            if (!valid || !installed || size < low || size > high) continue; // the dialog stays open
+            font.attr.height = -((size * 96 + 36) / 72);
+            font.attr.width = 0;
+            font.attr.weight = bold ? 700 : 400;
+            font.attr.italic = italic;
+            font.attr.charset = 1;
+            gdi::set_family<char16_t>(font, parts[0]);
+            if (ansi) c.memory.write(logical, gdi::ansi(font));
+            else c.memory.write(logical, font);
+            c.memory.write<int>(record + 32, size * 10);
+            // nFontType: SCREEN_FONTTYPE with BOLD/ITALIC/REGULAR_FONTTYPE.
+            const std::uint16_t type = 0x2000 | (bold ? 0x100 : 0x400) | (italic ? 0x200 : 0);
+            c.memory.write<std::uint16_t>(record + 88, type);
+            if ((flags & 0x80) && c.memory.read<Va>(record + 80)) { // CF_USESTYLE
+                const std::u16string style = bold && italic ? u"Bold Italic" : bold ? u"Bold" : italic ? u"Italic" : u"Regular";
+                const Va out = c.memory.read<Va>(record + 80);
+                if (ansi) { auto bytes = acp::encode(style); c.memory.write(out, bytes.c_str(), bytes.size() + 1); }
+                else c.memory.write(out, style.c_str(), (style.size() + 1) * 2);
+            }
+            dialog_error = 0;
+            return 1;
+        }
+    }
+
+    // FindText and ReplaceText create a modeless dialog. Each command
+    // copies the controls into FINDREPLACE (80 bytes) and sends the
+    // registered "commdlg_FindReplace" message to the owner.
+    Va find_dialog(Call& c, bool replace, bool ansi) {
+        const Va record = c.arg(0);
+        if (!record) { dialog_error = 0xffff; return 0; }
+        if (c.memory.read<Word>(record) != 80) { dialog_error = 1; return 0; }
+        const Va owner = c.memory.read<Va>(record + 8);
+        const Word flags = c.memory.read<Word>(record + 24);
+        const Va find_text = c.memory.read<Va>(record + 32), replace_text = c.memory.read<Va>(record + 40);
+        const auto find_length = c.memory.read<std::uint16_t>(record + 48), replace_length = c.memory.read<std::uint16_t>(record + 50);
+        auto owner_window = window(owner);
+        if (!owner_window) { dialog_error = 0xffff; return fail(c, 1400); }
+        if (!find_text || !find_length || (replace && (!replace_text || !replace_length))) {
+            dialog_error = 0x4001; // FRERR_BUFFERLENGTHZERO
+            return 0;
+        }
+        auto read = [&](Va address, unsigned length) {
+            if (ansi) {
+                std::string bytes;
+                for (unsigned i = 0; i < length; ++i) {
+                    const char ch = c.memory.read<char>(address + i);
+                    if (!ch) break;
+                    bytes += ch;
+                }
+                return acp::decode(bytes);
+            }
+            std::u16string text;
+            for (unsigned i = 0; i < length; ++i) {
+                const char16_t ch = c.memory.read<char16_t>(address + 2 * i);
+                if (!ch) break;
+                text += ch;
+            }
+            return text;
+        };
+        auto make = [&](Va klass, Va parent, Va id, Word style, int x, int y, int w, int h, const std::u16string& text) {
+            const auto bytes = (text.size() + 1) * 2;
+            Scratch title(c.memory, bytes);
+            c.memory.write(title.address, text.c_str(), bytes);
+            return window(create_window(c, CreateInfo{0, 0, id, parent, h, w, y, x, style, 0, title.address, klass, 0}));
+        };
+        auto win = make(0x8002, owner, 0, 0x80c80000, 120, 120, 360, replace ? 160 : 130, replace ? u"Replace" : u"Find");
+        if (!win) { dialog_error = 0xffff; return 0; }
+        win->find = Window::Find{record, owner, replace, ansi};
+        const Word child = child_style | visible;
+        make(0x82, win->hwnd, 0xffff, child, 8, 10, 80, 16, u"Fi&nd what:");
+        make(0x81, win->hwnd, 0x480, child | 0x10080 | 0x800000, 90, 8, 160, 20, read(find_text, find_length));
+        int y = 34;
+        if (replace) {
+            make(0x82, win->hwnd, 0xffff, child, 8, y + 2, 80, 16, u"Re&place with:");
+            make(0x81, win->hwnd, 0x481, child | 0x10080 | 0x800000, 90, y, 160, 20, read(replace_text, replace_length));
+            y += 26;
+        }
+        auto option = [&](Word id, Word hide, Word disable, Word state, Word style, const std::u16string& label) {
+            if (flags & hide) return;
+            auto box = make(0x80, win->hwnd, id, child | style | (flags & disable ? disabled : 0), 8, y, 200, 18, label);
+            if (box) box->button.check = (flags & state) ? 1 : 0;
+            y += 22;
+        };
+        option(0x410, 0x10000, 0x1000, 2, 3, u"Match &whole word only"); // chx1: FR_WHOLEWORD
+        option(0x411, 0x8000, 0x800, 4, 3, u"Match &case");              // chx2: FR_MATCHCASE
+        if (!replace) {
+            option(0x420, 0x4000, 0x400, 0x80000000u, 9, u"&Up");         // rad1
+            if (auto up = control(win, 0x420)) up->button.check = !(flags & 1);
+            option(0x421, 0x4000, 0x400, 1, 9, u"&Down");                // rad2: FR_DOWN
+        }
+        int by = 8;
+        auto button = [&](Word id, Word style, const std::u16string& label) {
+            make(0x80, win->hwnd, id, child | style, 262, by, 88, 24, label);
+            by += 28;
+        };
+        button(1, 1, u"&Find Next");
+        if (replace) {
+            button(0x400, 0, u"&Replace");
+            button(0x401, 0, u"Replace &All");
+        }
+        button(2, 0, u"Cancel");
+        if (!win->destroying) show(c, win, true);
+        if (auto edit = control(win, 0x480); edit && !edit->destroying) set_focus(c, edit->hwnd);
+        dialog_error = 0;
+        return win->hwnd;
+    }
+
+    Va find_command(Call& c, const Hwnd& win, Word id) {
+        if (id != 1 && id != 2 && id != 0x400 && id != 0x401) return 0;
+        const auto state = *win->find;
+        auto owner = window(state.owner);
+        Word flags = c.memory.read<Word>(state.record + 24) & ~0x7fu;
+        auto checked = [&](Word control_id) {
+            auto item = control(win, control_id);
+            return item && item->button.check == 1;
+        };
+        if (checked(0x410)) flags |= 2;                         // FR_WHOLEWORD
+        if (checked(0x411)) flags |= 4;                         // FR_MATCHCASE
+        if (state.replace || !control(win, 0x420) || checked(0x421)) flags |= 1; // FR_DOWN
+        auto store = [&](Word control_id, Va address, unsigned capacity) {
+            auto item = control(win, control_id);
+            if (!item || !item->edit || !address || !capacity) return;
+            const auto& text = item->edit->state.text;
+            if (state.ansi) {
+                auto bytes = acp::encode(text);
+                bytes.resize(std::min<std::size_t>(bytes.size(), capacity - 1));
+                c.memory.write(address, bytes.c_str(), bytes.size() + 1);
+            } else {
+                const auto n = std::min<std::size_t>(text.size(), capacity - 1);
+                std::u16string copy = text.substr(0, n);
+                c.memory.write(address, copy.c_str(), (n + 1) * 2);
+            }
+        };
+        store(0x480, c.memory.read<Va>(state.record + 32), c.memory.read<std::uint16_t>(state.record + 48));
+        if (state.replace)
+            store(0x481, c.memory.read<Va>(state.record + 40), c.memory.read<std::uint16_t>(state.record + 50));
+        flags |= id == 1 ? 8u : id == 0x400 ? 0x10u : id == 0x401 ? 0x20u : 0x40u; // FINDNEXT/REPLACE/REPLACEALL/DIALOGTERM
+        c.memory.write<Word>(state.record + 24, flags);
+        auto key = folded(std::u16string(u"commdlg_FindReplace"));
+        Word message;
+        if (auto it = registered.find(key); it != registered.end()) message = it->second;
+        else {
+            message = Word(registered.size() + 0xc000);
+            registered.emplace(key, message);
+        }
+        if (id == 2) {
+            win->find.reset();
+            if (!win->destroying) remove(c, win);
+        }
+        if (owner && !owner->destroying) send(c, owner, message, 0, state.record, state.ansi);
+        return 1;
+    }
+
     Va print_dialog(std::string_view name, Call& c) {
         // There are no printers, so no device can be chosen or defaulted.
         const bool extended = name.starts_with("PrintDlgEx");
@@ -5461,6 +5751,10 @@ struct Gui::Impl {
         if (name=="CommDlgExtendedError") return dialog_error;
         if (picker_call) return file_dialog(name,c);
         if (name.starts_with("PrintDlg") || name.starts_with("PageSetupDlg")) return print_dialog(name, c);
+        if (name.starts_with("ChooseColor")) return choose_color(c);
+        if (name.starts_with("ChooseFont")) return choose_font(c, name.ends_with('A'));
+        if (name.starts_with("FindText") || name.starts_with("ReplaceText"))
+            return find_dialog(c, name.starts_with("ReplaceText"), name.ends_with('A'));
         if (desktop::Display::supports(name)) return display_request(name, c);
         if (desktop::Awareness::supports(name)) return awareness.dispatch(name, c);
         if (name == "SetCursorPos" || name == "GetCursorPos" || name == "SetPhysicalCursorPos" ||
@@ -6214,6 +6508,8 @@ bool Gui::supports(std::string_view name) {
         "AddFontMemResourceEx", "RemoveFontMemResourceEx", "DrawTextA", "DrawTextExA", "TabbedTextOutW",
         "TabbedTextOutA", "GetTabbedTextExtentW", "GetTabbedTextExtentA", "GrayStringW", "GrayStringA",
         "DrawStateW", "DrawStateA", "DrawIcon", "InvertRect",
+        "ChooseColorW", "ChooseColorA", "ChooseFontW", "ChooseFontA", "FindTextW", "FindTextA",
+        "ReplaceTextW", "ReplaceTextA",
         "PostThreadMessageW", "PostThreadMessageA", "GetQueueStatus", "GetInputState", "ReplyMessage",
         "AttachThreadInput", "keybd_event", "mouse_event", "SendInput",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",

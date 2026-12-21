@@ -74,7 +74,9 @@ Name gui_module(Name name) {
     };
     constexpr Name dialogs[]{
         "GetOpenFileNameA","GetOpenFileNameW","GetSaveFileNameA","GetSaveFileNameW","CommDlgExtendedError",
-        "PrintDlgW","PrintDlgA","PrintDlgExW","PrintDlgExA","PageSetupDlgW","PageSetupDlgA"
+        "PrintDlgW","PrintDlgA","PrintDlgExW","PrintDlgExA","PageSetupDlgW","PageSetupDlgA",
+        "ChooseColorW","ChooseColorA","ChooseFontW","ChooseFontA","FindTextW","FindTextA",
+        "ReplaceTextW","ReplaceTextA"
     };
     if (contains(dialogs,name)) return "comdlg32.dll";
     if (spooler::supports(name)) return "winspool.drv";
