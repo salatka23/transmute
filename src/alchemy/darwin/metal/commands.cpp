@@ -242,6 +242,106 @@ bool trace_passes() {
     return enabled;
 }
 
+bool profile_dispatches_enabled() {
+    static const bool enabled = [] {
+#ifdef _MSC_VER
+        char* buffer = nullptr;
+        std::size_t length = 0;
+        bool value = false;
+        if (_dupenv_s(&buffer, &length, "ALCHEMY_METAL_PROFILE") == 0 && buffer) {
+            value = buffer[0] && std::strcmp(buffer, "0") != 0;
+            std::free(buffer);
+        }
+        return value;
+#else
+        const char* value = std::getenv("ALCHEMY_METAL_PROFILE");
+        return value && value[0] && std::strcmp(value, "0") != 0;
+#endif
+    }();
+    return enabled;
+}
+
+struct KernelProfileTotals {
+    struct Entry {
+        std::uint64_t calls{};
+        std::uint64_t threads{};
+        std::uint64_t wg_sum{};
+        double gpu_ms{};
+    };
+    struct CbSpan {
+        std::uint64_t submit_ns{};
+        std::uint64_t complete_ns{};
+        double gpu_ms{};
+    };
+    std::mutex mutex;
+    std::map<std::string, Entry> entries;
+    std::vector<CbSpan> cb_spans;
+    std::map<std::uint32_t, std::uint64_t> tlas_masks;
+    std::uint64_t command_buffers{};
+    ~KernelProfileTotals() {
+        if (entries.empty()) return;
+        std::vector<std::pair<std::string, Entry>> rows(entries.begin(), entries.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.gpu_ms > b.second.gpu_ms; });
+        double sum_ms = 0;
+        std::uint64_t total_calls = 0;
+        for (const auto& [_, e] : rows) { sum_ms += e.gpu_ms; total_calls += e.calls; }
+        std::fprintf(stderr, "\n=== ALCHEMY_METAL_PROFILE (%llu CBs, %llu dispatches, sum=%.2f ms) ===\n",
+                     static_cast<unsigned long long>(command_buffers), static_cast<unsigned long long>(total_calls), sum_ms);
+        std::fprintf(stderr, "%-52s %7s %10s %6s %10s %5s\n", "Kernel", "Calls", "GPU ms", "Pct", "AvgThr", "WG");
+        for (const auto& [name, e] : rows) {
+            const double pct = sum_ms > 0 ? (100.0 * e.gpu_ms / sum_ms) : 0.0;
+            std::fprintf(stderr, "%-52s %7llu %10.2f %5.1f%% %10llu %5llu\n",
+                         name.c_str(), static_cast<unsigned long long>(e.calls), e.gpu_ms, pct,
+                         static_cast<unsigned long long>(e.calls ? e.threads / e.calls : 0),
+                         static_cast<unsigned long long>(e.calls ? e.wg_sum / e.calls : 0));
+        }
+        if (!cb_spans.empty()) {
+            std::sort(cb_spans.begin(), cb_spans.end(),
+                      [](const CbSpan& a, const CbSpan& b) { return a.submit_ns < b.submit_ns; });
+            const std::uint64_t first_sub = cb_spans.front().submit_ns;
+            std::uint64_t max_end = cb_spans.front().complete_ns;
+            double inflight_sum_ms = 0.0, cpu_gap_ms = 0.0, union_active_ms = 0.0;
+            std::uint64_t cur_start = first_sub, cur_end = max_end;
+            std::uint64_t pipelined = 0;
+            for (std::size_t i = 0; i < cb_spans.size(); ++i) {
+                const auto& c = cb_spans[i];
+                if (c.complete_ns > c.submit_ns) inflight_sum_ms += static_cast<double>(c.complete_ns - c.submit_ns) * 1e-6;
+                if (i > 0) {
+                    if (c.submit_ns < cur_end) {
+                        ++pipelined;
+                        if (c.complete_ns > cur_end) cur_end = c.complete_ns;
+                    } else {
+                        union_active_ms += static_cast<double>(cur_end - cur_start) * 1e-6;
+                        cpu_gap_ms += static_cast<double>(c.submit_ns - cur_end) * 1e-6;
+                        cur_start = c.submit_ns;
+                        cur_end = c.complete_ns;
+                    }
+                }
+                if (c.complete_ns > max_end) max_end = c.complete_ns;
+            }
+            union_active_ms += static_cast<double>(cur_end - cur_start) * 1e-6;
+            const double wall_span_ms = static_cast<double>(max_end - first_sub) * 1e-6;
+            std::fprintf(stderr,
+                         "=== CB TIMELINE (%zu compute CBs): wall_span=%.2f ms, union_inflight=%.2f ms, "
+                         "sum_inflight=%.2f ms, inter_cb_cpu_gap=%.2f ms, pipelined=%llu ===\n",
+                         cb_spans.size(), wall_span_ms, union_active_ms, inflight_sum_ms, cpu_gap_ms,
+                         static_cast<unsigned long long>(pipelined));
+        }
+        if (!tlas_masks.empty()) {
+            std::fprintf(stderr, "=== TLAS INSTANCE MASKS (%zu distinct): ", tlas_masks.size());
+            for (const auto& [m, cnt] : tlas_masks)
+                std::fprintf(stderr, "0x%x(%llu) ", m, static_cast<unsigned long long>(cnt));
+            std::fprintf(stderr, "===\n");
+        }
+        std::fflush(stderr);
+    }
+};
+
+KernelProfileTotals& kernel_profile_totals() {
+    static KernelProfileTotals totals;
+    return totals;
+}
+
 std::string pipeline_name(const RenderPipeline& pipeline) {
     if (!pipeline.descriptor.label.empty()) return pipeline.descriptor.label;
     return pipeline.descriptor.vertex ? pipeline.descriptor.vertex->name() : std::string("render pipeline");
@@ -427,6 +527,7 @@ CommandBuffer::~CommandBuffer() {
             for (auto& chunk : chunks_) pool.release({chunk.buffer, chunk.memory, chunk.address, chunk.size});
             if (queries_) device->vk.vkDestroyQueryPool(device->device, queries_, nullptr);
             if (timing_) device->vk.vkDestroyQueryPool(device->device, timing_, nullptr);
+            if (profile_pool_) device->vk.vkDestroyQueryPool(device->device, profile_pool_, nullptr);
         } catch (const std::exception&) {
         }
     }
@@ -495,8 +596,63 @@ void CommandBuffer::resolve_times() {
             result.gpu_start = result.gpu_end - duration / 1e9;
         }
     }
+    if (profile_pool_ && !profile_dispatches_.empty()) {
+        const auto count = static_cast<std::uint32_t>(profile_dispatches_.size() * 2);
+        std::vector<std::uint64_t> ticks(count, 0);
+        const auto read = device->vk.vkGetQueryPoolResults(device->device, profile_pool_, 0, count,
+                                                           ticks.size() * sizeof(std::uint64_t), ticks.data(),
+                                                           sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+        device->vk.vkDestroyQueryPool(device->device, profile_pool_, nullptr);
+        profile_pool_ = VK_NULL_HANDLE;
+        const auto bits = device->timestamp_valid_bits;
+        const std::uint64_t mask = bits >= 64 || bits == 0 ? ~std::uint64_t{0} : (std::uint64_t{1} << bits) - 1;
+        const double period = device->profile().timestamp_period;
+        if (read == VK_SUCCESS && period > 0) {
+            auto& totals = kernel_profile_totals();
+            std::lock_guard plock(totals.mutex);
+            ++totals.command_buffers;
+            double cb_gpu_ms = 0.0;
+            for (const auto& d : profile_dispatches_) {
+                const auto dt_ns = static_cast<double>((ticks[d.query_start + 1] - ticks[d.query_start]) & mask) * period;
+                auto& e = totals.entries[d.name];
+                ++e.calls;
+                e.threads += d.threads;
+                e.wg_sum += d.wg;
+                e.gpu_ms += dt_ns * 1e-6;
+                cb_gpu_ms += dt_ns * 1e-6;
+            }
+            if (submit_ns_ && complete_ns_ >= submit_ns_) totals.cb_spans.push_back({submit_ns_, complete_ns_, cb_gpu_ms});
+        }
+        profile_dispatches_.clear();
+    } else if (profile_pool_) {
+        device->vk.vkDestroyQueryPool(device->device, profile_pool_, nullptr);
+        profile_pool_ = VK_NULL_HANDLE;
+    }
     std::lock_guard lock(status_mutex_);
     times_ = result;
+}
+
+std::uint32_t CommandBuffer::profile_begin(const std::string& name, std::uint64_t threads, std::uint32_t wg) {
+    if (!profile_dispatches_enabled() || !device->profile().timestamps) return UINT32_MAX;
+    constexpr std::uint32_t kMaxDispatchesPerCb = 256;
+    if (!profile_pool_) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = kMaxDispatchesPerCb * 2;
+        check(device->vk.vkCreateQueryPool(device->device, &info, nullptr, &profile_pool_), "vkCreateQueryPool");
+        profile_capacity_ = kMaxDispatchesPerCb;
+        device->vk.vkCmdResetQueryPool(current_, profile_pool_, 0, profile_capacity_ * 2);
+    }
+    if (profile_dispatches_.size() >= profile_capacity_) return UINT32_MAX;
+    const auto q = static_cast<std::uint32_t>(profile_dispatches_.size() * 2);
+    profile_dispatches_.push_back({name, threads, wg, q});
+    device->vk.vkCmdWriteTimestamp2(current_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, profile_pool_, q);
+    return q;
+}
+
+void CommandBuffer::profile_end(std::uint32_t slot) {
+    if (slot == UINT32_MAX) return;
+    device->vk.vkCmdWriteTimestamp2(current_, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, profile_pool_, slot + 1);
 }
 
 void CommandBuffer::close_recording() {
@@ -923,6 +1079,7 @@ void CommandBuffer::begin_render(const RenderPass& pass) {
     write_samples(pass.samples.start, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
     end_samples_ = pass.samples.end;
     pass_ = pass;
+    used_resources_.clear();
     raster_variant_ = 0;
     for (const auto& color : pass.colors) { prepare_texture(color.texture); prepare_texture(color.resolve_texture); }
     prepare_texture(pass.depth.texture);
@@ -1177,6 +1334,7 @@ void CommandBuffer::begin_compute(bool concurrent, EncoderSamples samples) {
     compute_pipeline_.reset();
     foreign_compute_.reset();
     compute_stage_ = StageState{};
+    used_resources_.clear();
     threadgroup_memory_.clear();
     bound_pipeline_ = VK_NULL_HANDLE;
     bound_layout_ = VK_NULL_HANDLE;
@@ -1210,7 +1368,39 @@ void CommandBuffer::end_encoding() {
         end_samples_.clear();
     }
     if (encoder_ == EncoderKind::compute) compute_pipeline_.reset();
+    used_resources_.clear();
     encoder_ = EncoderKind::none;
+}
+
+void CommandBuffer::use_resource(std::shared_ptr<Buffer> buffer, std::uint64_t usage, std::uint64_t stages) {
+    if (!buffer) return;
+    if (device->has_foreign_pipelines.load(std::memory_order_relaxed)) {
+        retain(buffer);
+        used_resources_.push_back({std::move(buffer), {}, {}, usage, stages});
+    } else {
+        retain(std::move(buffer));
+    }
+}
+
+void CommandBuffer::use_resource(std::shared_ptr<Texture> texture, std::uint64_t usage, std::uint64_t stages) {
+    if (!texture) return;
+    if (device->has_foreign_pipelines.load(std::memory_order_relaxed)) {
+        retain(texture);
+        used_resources_.push_back({{}, std::move(texture), {}, usage, stages});
+    } else {
+        retain(std::move(texture));
+    }
+}
+
+void CommandBuffer::use_heap(std::shared_ptr<Heap> heap, std::uint64_t stages) {
+    if (!heap) return;
+    if (heap->placement) retain(heap->placement);
+    if (device->has_foreign_pipelines.load(std::memory_order_relaxed)) {
+        retain(heap);
+        used_resources_.push_back({{}, {}, std::move(heap), 3, stages});
+    } else {
+        retain(std::move(heap));
+    }
 }
 
 void CommandBuffer::push_debug_group(const std::string& name) {
@@ -1832,6 +2022,11 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
             }
             const auto up = upload(sizeof(VkAccelerationStructureInstanceKHR) * desc.instance_count, 16);
             auto* out = reinterpret_cast<VkAccelerationStructureInstanceKHR*>(up.pointer);
+            std::vector<std::uint32_t> full_masks(desc.instance_count, 0);
+            std::array<std::uint32_t, 8> unique_masks{};
+            std::uint32_t unique_count = 0;
+            bool unique_overflow = false;
+            bool any_extended_mask = false;
             for (std::uint32_t i = 0; i < desc.instance_count; ++i) {
                 const auto* s = src_bytes + stride * i;
                 VkAccelerationStructureInstanceKHR vk_inst{};
@@ -1862,7 +2057,20 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
                     }
                 }
                 vk_inst.instanceCustomIndex = user_id & 0xffffffU;
-                vk_inst.mask = mask & 0xffU;
+                full_masks[i] = mask;
+                if (mask > 0xffU) any_extended_mask = true;
+                if (mask && !unique_overflow) {
+                    std::uint32_t found = unique_count;
+                    for (std::uint32_t u = 0; u < unique_count; ++u) {
+                        if (unique_masks[u] == mask) { found = u; break; }
+                    }
+                    if (found == unique_count) {
+                        if (unique_count < 8) unique_masks[unique_count++] = mask;
+                        else unique_overflow = true;
+                    }
+                }
+                // Provisional mask (replaced with 1<<bit below when packed into 8 hardware bits).
+                vk_inst.mask = (mask | (mask >> 8) | (mask >> 16) | (mask >> 24)) & 0xffU;
                 vk_inst.instanceShaderBindingTableRecordOffset = sbt_off & 0xffffffU;
                 std::uint32_t flags = 0;
                 if (opts & 1) flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
@@ -1871,6 +2079,28 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
                 if (opts & 8) flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
                 vk_inst.flags = flags;
                 out[i] = vk_inst;
+            }
+            if (!any_extended_mask) {
+                dst->set_instance_masks({}, false);
+            } else if (!unique_overflow) {
+                // <= 8 distinct 32-bit visibility masks: assign each distinct mask its own
+                // hardware bit (1 << j). The shader expands the 32-bit ray mask against this
+                // 8-entry table once per ray, keeping 100% hardware opaque traversal.
+                for (std::uint32_t i = 0; i < desc.instance_count; ++i) {
+                    const auto m = full_masks[i];
+                    if (!m) { out[i].mask = 0; continue; }
+                    for (std::uint32_t u = 0; u < unique_count; ++u) {
+                        if (unique_masks[u] == m) { out[i].mask = 1U << u; break; }
+                    }
+                }
+                dst->set_instance_masks(unique_masks, /*packed=*/true);
+            } else {
+                dst->set_instance_masks(full_masks, /*packed=*/false);
+            }
+            if (profile_dispatches_enabled()) {
+                auto& totals = kernel_profile_totals();
+                std::lock_guard plock(totals.mutex);
+                for (const auto m : full_masks) ++totals.tlas_masks[m];
             }
             inst_addr = up.address;
         }
@@ -1884,10 +2114,53 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
         r.primitiveCount = desc.instance_count;
         ranges.push_back(r);
     } else {
+        // Snapshot host-visible BLAS input buffers into device-local storage via an in-CB
+        // copy so concurrent guest reuse cannot race with the GPU build and the build always
+        // reads from VRAM (zero extra submits or CPU waits).
+        const auto snapshot_input = [&](const std::shared_ptr<Buffer>& buf, std::uint64_t off, std::uint64_t max_bytes,
+                                        VkDeviceAddress& out_addr, std::uint64_t& out_avail) {
+            out_addr = buf ? buf->address + off : 0;
+            out_avail = (buf && buf->length > off) ? (buf->length - off) : 0;
+            if (!buf) return;
+            if (!buf->contents() || !out_avail) { retain(buf); return; }
+            const auto sz = max_bytes ? std::min<std::uint64_t>(out_avail, max_bytes) : out_avail;
+            if (!sz || sz > (64ULL << 20)) { retain(buf); return; }
+            auto copy = Buffer::create(device, sz, {StorageMode::private_, 0});
+            copy->write(0, std::span(buf->contents() + off, static_cast<std::size_t>(sz)));
+            out_addr = copy->address;
+            out_avail = sz;
+            retain(std::move(copy));
+        };
         for (const auto& t : desc.triangles) {
-            if (t.vertex_buffer) retain(t.vertex_buffer);
-            if (t.index_buffer) retain(t.index_buffer);
-            if (t.transform_buffer) retain(t.transform_buffer);
+            VkDeviceAddress vaddr{}, iaddr{}, taddr{};
+            std::uint64_t vavail{}, iavail{};
+            snapshot_input(t.vertex_buffer, t.vertex_offset, 0, vaddr, vavail);
+            const std::uint64_t ib_bytes = t.triangle_count ? std::uint64_t{t.triangle_count} * 3 * (t.index_type == 0 ? 2 : 4) : 0;
+            snapshot_input(t.index_buffer, t.index_offset, ib_bytes, iaddr, iavail);
+            if (t.transform_buffer && t.transform_buffer->length >= t.transform_offset + 48) {
+                std::array<std::uint8_t, 48> raw{};
+                if (const auto* p = t.transform_buffer->contents()) {
+                    std::memcpy(raw.data(), p + t.transform_offset, 48);
+                } else {
+                    t.transform_buffer->read(t.transform_offset, raw);
+                }
+                VkTransformMatrixKHR vk_tfm{};
+                if (t.transform_layout == 1) {
+                    // MTLMatrixLayoutRowMajor: already 3x4 row-major.
+                    std::memcpy(&vk_tfm, raw.data(), 48);
+                } else {
+                    // MTLMatrixLayoutColumnMajor (default): 4 columns of 3 floats -> 3x4 row-major.
+                    float cols[12]{};
+                    std::memcpy(cols, raw.data(), 48);
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 4; ++c)
+                            vk_tfm.matrix[r][c] = cols[c * 3 + r];
+                }
+                auto tfm_copy = Buffer::create(device, 48, {StorageMode::private_, 0});
+                tfm_copy->write(0, std::span(reinterpret_cast<const std::uint8_t*>(&vk_tfm), 48));
+                taddr = tfm_copy->address;
+                retain(std::move(tfm_copy));
+            }
             VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
             g.flags = t.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
@@ -1896,28 +2169,31 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
             tri.vertexFormat = t.vertex_format == 29 ? VK_FORMAT_R32G32_SFLOAT
                              : (t.vertex_format == 25 || t.vertex_format == 26 || t.vertex_format == 27) ? VK_FORMAT_R16G16B16A16_SFLOAT
                              : VK_FORMAT_R32G32B32_SFLOAT;
-            tri.vertexData.deviceAddress = t.vertex_buffer ? t.vertex_buffer->address + t.vertex_offset : 0;
+            tri.vertexData.deviceAddress = vaddr;
             tri.vertexStride = t.vertex_stride ? t.vertex_stride : 12;
-            const std::uint64_t avail = t.vertex_buffer && t.vertex_buffer->length > t.vertex_offset
-                ? (t.vertex_buffer->length - t.vertex_offset) / tri.vertexStride : 0;
+            const std::uint64_t avail = vavail / tri.vertexStride;
             tri.maxVertex = avail > 0 ? static_cast<std::uint32_t>(avail - 1) : 0;
             tri.indexType = t.index_buffer ? (t.index_type == 0 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32)
                                            : VK_INDEX_TYPE_NONE_KHR;
-            tri.indexData.deviceAddress = t.index_buffer ? t.index_buffer->address + t.index_offset : 0;
-            tri.transformData.deviceAddress = t.transform_buffer ? t.transform_buffer->address + t.transform_offset : 0;
+            tri.indexData.deviceAddress = iaddr;
+            tri.transformData.deviceAddress = taddr;
             geoms.push_back(g);
             VkAccelerationStructureBuildRangeInfoKHR r{};
             r.primitiveCount = t.triangle_count;
             ranges.push_back(r);
         }
         for (const auto& b : desc.bounding_boxes) {
-            if (b.bounding_box_buffer) retain(b.bounding_box_buffer);
+            VkDeviceAddress baddr{};
+            std::uint64_t bavail{};
+            const std::uint64_t bstride = b.bounding_box_stride ? b.bounding_box_stride : 24;
+            snapshot_input(b.bounding_box_buffer, b.bounding_box_offset,
+                           b.bounding_box_count ? bstride * b.bounding_box_count : 0, baddr, bavail);
             VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             g.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
             g.flags = b.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
             g.geometry.aabbs = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR};
-            g.geometry.aabbs.data.deviceAddress = b.bounding_box_buffer ? b.bounding_box_buffer->address + b.bounding_box_offset : 0;
-            g.geometry.aabbs.stride = b.bounding_box_stride ? b.bounding_box_stride : 24;
+            g.geometry.aabbs.data.deviceAddress = baddr;
+            g.geometry.aabbs.stride = bstride;
             geoms.push_back(g);
             VkAccelerationStructureBuildRangeInfoKHR r{};
             r.primitiveCount = b.bounding_box_count;
@@ -1926,6 +2202,12 @@ void CommandBuffer::build_acceleration_structure(const std::shared_ptr<Accelerat
     }
     build.geometryCount = static_cast<std::uint32_t>(geoms.size());
     build.pGeometries = geoms.data();
+    // Ensure prior host/transfer/compute writes to vertex/index/instance buffers are visible to AS build.
+    barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT |
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = ranges.data();
     device->vk.vkCmdBuildAccelerationStructuresKHR(current_, 1, &build, &range_ptr);
     barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
@@ -1947,6 +2229,7 @@ void CommandBuffer::copy_acceleration_structure(const std::shared_ptr<Accelerati
         throw std::runtime_error("Metal acceleration structures are not supported on " + device->profile().name);
     if (!src || !dst || !src->handle) throw std::runtime_error("Metal acceleration structure copy with unbuilt source or nil destination");
     dst->ensure_created(src->kind == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+    dst->copy_instance_masks_from(*src);
     retain(src);
     retain(dst);
     VkCopyAccelerationStructureInfoKHR info{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
@@ -2418,6 +2701,7 @@ void CommandBuffer::execute_gpu_commands(const IndirectCommandBuffer& commands, 
             retain(preprocess);
         }
         VkGeneratedCommandsInfoEXT gen{VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT};
+        gen.pNext = &pipe_info;
         gen.shaderStages = stages;
         gen.indirectCommandsLayout = icl;
         gen.indirectAddress = gpu->address + std::uint64_t{first} * stride;
@@ -2845,7 +3129,11 @@ void CommandBuffer::dispatch_threadgroups(const std::array<std::uint32_t, 3>& gr
         return;
     }
     flush_compute(threads, {groups[0] * threads[0], groups[1] * threads[1], groups[2] * threads[2]}, false);
+    const auto pslot = profile_begin(compute_pipeline_->function->name(),
+                                     std::uint64_t(groups[0]) * groups[1] * groups[2] * threads[0] * threads[1] * threads[2],
+                                     threads[0] * threads[1] * threads[2]);
     device->vk.vkCmdDispatch(current_, groups[0], groups[1], groups[2]);
+    profile_end(pslot);
 }
 
 void CommandBuffer::dispatch_threads(const std::array<std::uint32_t, 3>& grid, const std::array<std::uint32_t, 3>& threads) {
@@ -2872,7 +3160,11 @@ void CommandBuffer::dispatch_threads(const std::array<std::uint32_t, 3>& grid, c
                       << ", which does not read the kernel grid push constants; threads beyond the grid run\n";
     }
     flush_compute(threads, grid, !uniform);
+    const auto pslot = profile_begin(compute_pipeline_->function->name(),
+                                     std::uint64_t(grid[0]) * grid[1] * grid[2],
+                                     threads[0] * threads[1] * threads[2]);
     device->vk.vkCmdDispatch(current_, groups[0], groups[1], groups[2]);
+    profile_end(pslot);
 }
 
 void CommandBuffer::dispatch_indirect(const std::shared_ptr<Buffer>& indirect, std::uint64_t offset,
@@ -2894,7 +3186,10 @@ void CommandBuffer::dispatch_indirect(const std::shared_ptr<Buffer>& indirect, s
     flush_compute(threads, {0, 0, 0}, false);
     retain(indirect);
     // MTLDispatchThreadgroupsIndirectArguments == VkDispatchIndirectCommand.
+    const auto pslot = profile_begin(compute_pipeline_->function->name() + " (indirect)", 0,
+                                     threads[0] * threads[1] * threads[2]);
     device->vk.vkCmdDispatchIndirect(current_, indirect->buffer, offset);
+    profile_end(pslot);
 }
 
 // ---- blit -----------------------------------------------------------------------------------
@@ -3153,8 +3448,20 @@ void CommandBuffer::encode_signal(const std::shared_ptr<Event>& event, std::uint
     if (encoder_ != EncoderKind::none) throw std::runtime_error("Metal encodeSignalEvent: while an encoder is active");
     if (!event) throw std::runtime_error("Metal encodeSignalEvent: with a nil event");
     // g3: what waits for the signal sees IOSurface-backed textures' pages.
-    if (!surface_writes_.empty()) flush_surface_tails(recording());
-    else recording();
+    const auto command = recording();
+    if (!surface_writes_.empty()) flush_surface_tails(command);
+    // Metal shared events guarantee that GPU writes prior to encodeSignalEvent:
+    // are visible to the CPU as soon as signaledValue reaches `value`.
+    VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    host.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    host.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    host.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+    host.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT |
+                         VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers = &host;
+    device->vk.vkCmdPipelineBarrier2(command, &dependency);
     close_recording();
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = event->semaphore;

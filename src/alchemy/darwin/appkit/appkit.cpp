@@ -373,6 +373,11 @@ void AppKit::install() {
              {"_NSBackingPropertyOldScaleFactorKey", "NSBackingPropertyOldScaleFactorKey"},
              {"_NSImageNameApplicationIcon", "NSApplicationIcon"},
              {"_NSCalibratedRGBColorSpace", "NSCalibratedRGBColorSpace"},
+             {"_NSCalibratedBlackColorSpace", "NSCalibratedBlackColorSpace"},
+             {"_NSDeviceCMYKColorSpace", "NSDeviceCMYKColorSpace"},
+             {"_NSDeviceBlackColorSpace", "NSDeviceBlackColorSpace"},
+             {"_NSNamedColorSpace", "NSNamedColorSpace"},
+             {"_NSCustomColorSpace", "NSCustomColorSpace"},
              // NSDeviceDescriptionKey: the keys of -[NSScreen deviceDescription] (resources.cpp).
              {"_NSDeviceResolution", "NSDeviceResolution"}, {"_NSDeviceColorSpaceName", "NSDeviceColorSpaceName"},
              {"_NSDeviceBitsPerSample", "NSDeviceBitsPerSample"}, {"_NSDeviceIsScreen", "NSDeviceIsScreen"},

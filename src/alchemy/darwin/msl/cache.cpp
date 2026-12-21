@@ -19,7 +19,7 @@ namespace alchemy::msl::detail {
 namespace {
 
 constexpr std::uint32_t format_magic = 0x4c534d41;   // "AMSL"
-constexpr std::uint32_t format_version = 7;   // 2: BufferBinding::arguments; 3: Reflection::patch; 4: sampler compare bindings; 5: RT + mesh; 6: nested argbufs; 7: indirect_command_buffer
+constexpr std::uint32_t format_version = 8;   // 2: BufferBinding::arguments; 3: Reflection::patch; 4: sampler compare bindings; 5: RT + mesh; 6: nested argbufs; 7: indirect_command_buffer; 8: intersection stage & IFT
 
 // One description of every field, used by both directions.
 struct Writer {

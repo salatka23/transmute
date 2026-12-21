@@ -69,7 +69,31 @@ struct LoweringError : std::runtime_error {
 };
 [[noreturn]] void fail(const std::string& message) { throw LoweringError(message); }
 
-enum class Space { none, physical, stack, workgroup, constdata, constant, payload };
+enum class Space { none, physical, stack, workgroup, constdata, constant, payload, generic };
+
+constexpr std::uint64_t kGenericTagShift = 60;
+
+constexpr bool is_64bit_space(Space space) {
+    return space == Space::physical || space == Space::generic;
+}
+
+constexpr std::uint32_t generic_tag(Space space) {
+    switch (space) {
+    case Space::physical: return 0;
+    case Space::stack: return 1;
+    case Space::workgroup: return 2;
+    case Space::constdata: return 3;
+    case Space::payload: return 4;
+    default: return 0;
+    }
+}
+
+constexpr Space space_for_address_space(std::uint32_t as) {
+    if (as == 1 || as == 2) return Space::physical;
+    if (as == 3) return Space::workgroup;
+    if (as == 4) return Space::generic;
+    return Space::stack;
+}
 
 struct Ptr {
     Space space{Space::none};
@@ -90,23 +114,34 @@ constexpr std::uint32_t sem_acq_rel = 0x8, sem_uniform = 0x40, sem_workgroup = 0
 class Lowerer {
 public:
     Lowerer(ir::Module& module, const EntryPoint& entry, const std::vector<FunctionConstantDecl>& constants,
-            const CompileOptions& options)
-        : irm_(module), entry_(entry), constants_(constants), options_(options) {}
+            const CompileOptions& options, StructuredCache* structured_cache)
+        : irm_(module), entry_(entry), constants_(constants), options_(options), structured_cache_(structured_cache) {}
 
     LowerResult run() {
         LowerResult result;
         try {
-            fn_ = irm_.function(entry_.wrapper);
-            if (!fn_ || fn_->declaration) fail("entry wrapper " + entry_.wrapper + " missing from the IR");
-            for (auto* block : fn_->blocks)
-                for (auto* v : block->instructions)
-                    if (v->op == Opcode::call && v->callee && !v->callee->declaration)
-                        fail("call to '" + v->callee->name + "' was not inlined (recursion or a non-inlinable function)");
-            cfg_ = structurize(irm_, *fn_);
-            infer_spaces();
+            auto* entry_fn = irm_.function(entry_.wrapper);
+            if (!entry_fn || entry_fn->declaration) fail("entry wrapper " + entry_.wrapper + " missing from the IR");
+            std::vector<ir::Function*> helpers;
+            std::set<ir::Function*> visiting, visited;
+            collect_helpers(entry_fn, helpers, visiting, visited);
+            if (!helpers.empty()) stack_storage_class_ = spv::storage::Private;
+            for (auto* h : helpers) {
+                fn_ = h;
+                plan_memory();
+                prescan();
+            }
+            fn_ = entry_fn;
             plan_memory();
             prescan();
-            emit_function();
+            for (auto* h : helpers) emit_helper(h);
+            fn_ = entry_fn;
+            is_entry_ = true;
+            current_ret_space_ = Space::none;
+            cfg_ = get_structured(entry_fn);
+            spaces_.clear();
+            infer_spaces();
+            emit_entry_function();
             finish_entry();
             reflection_.stage = entry_.stage;
             build_reflection();
@@ -140,14 +175,55 @@ private:
     const EntryPoint& entry_;
     const std::vector<FunctionConstantDecl>& constants_;
     const CompileOptions& options_;
+    StructuredCache* structured_cache_{};
     ir::Function* fn_{};
+    bool is_entry_{true};
+    Space current_ret_space_{Space::none};
+    std::uint32_t stack_storage_class_{spv::storage::Function};
+    struct HelperInfo {
+        std::uint32_t id{};
+        std::uint32_t ret_type{};
+        Space ret_space{Space::none};
+        std::vector<Space> param_spaces;
+    };
+    std::unordered_map<ir::Function*, HelperInfo> helper_info_;
     Value* at_{};   // the instruction being lowered (internal error reports)
     StructuredCfg cfg_;
     spv::Module m_;
     Reflection reflection_;
     bool uses_physical_{};
+    bool uses_workgroup_barrier_{};
     std::vector<std::uint32_t> interface_;
     std::uint32_t function_id_{};
+
+    void collect_helpers(ir::Function* f, std::vector<ir::Function*>& out,
+                         std::set<ir::Function*>& visiting, std::set<ir::Function*>& visited) {
+        visiting.insert(f);
+        for (auto* block : f->blocks) {
+            for (auto* v : block->instructions) {
+                if (v->op != Opcode::call || !v->callee || v->callee->declaration) continue;
+                auto* callee = v->callee;
+                if (visiting.count(callee))
+                    fail("call to '" + callee->name + "' is recursive (recursion is unsupported in SPIR-V)");
+                if (visited.count(callee)) continue;
+                collect_helpers(callee, out, visiting, visited);
+                out.push_back(callee);
+            }
+        }
+        visiting.erase(f);
+        visited.insert(f);
+    }
+
+    StructuredCfg get_structured(ir::Function* f) {
+        if (structured_cache_) {
+            if (const auto found = structured_cache_->find(f); found != structured_cache_->end())
+                return found->second;
+            auto cfg = structurize(irm_, *f);
+            structured_cache_->emplace(f, cfg);
+            return cfg;
+        }
+        return structurize(irm_, *f);
+    }
 
     // ---- types ----------------------------------------------------------------------------
     std::uint32_t t_void() { return m_.type_void(); }
@@ -180,6 +256,7 @@ private:
             if (t->bits == 1) return t_bool();
             if (t->bits <= 32) return t_u32();
             if (t->bits == 64) return t_u64();
+            if (t->bits == 128) return t_vec(t_u64(), 2);
             fail("integer type " + ir::to_string(t) + " is unsupported");
         case ir::Type::Kind::half: case ir::Type::Kind::float_: return t_f32();
         case ir::Type::Kind::double_: fail("64-bit floating point (double) is unsupported");
@@ -187,6 +264,8 @@ private:
         case ir::Type::Kind::vector: {
             if (t->count > 4) fail("vector type " + ir::to_string(t) + " is wider than 4 components");
             if (t->element->is_pointer()) fail("vectors of pointers are unsupported");
+            if (t->element->is_int() && t->element->bits > 64)
+                fail("vector of " + std::to_string(t->element->bits) + "-bit integers is unsupported");
             return t_vec(reg(t->element), static_cast<std::uint32_t>(t->count));
         }
         case ir::Type::Kind::array:
@@ -200,7 +279,7 @@ private:
         default: fail("unsupported type " + ir::to_string(t));
         }
     }
-    std::uint32_t rep_type(Space space) { return space == Space::physical ? t_u64() : t_u32(); }
+    std::uint32_t rep_type(Space space) { return is_64bit_space(space) ? t_u64() : t_u32(); }
 
     // Splat a 32-bit constant to the shape of `t` (scalar or vector of u32).
     std::uint32_t splat_u32(const ir::Type* t, std::uint32_t value) {
@@ -238,8 +317,10 @@ private:
     // ---- values ------------------------------------------------------------------------------
     std::unordered_map<Value*, Lowered> values_;
     std::unordered_map<ir::BasicBlock*, std::uint32_t> labels_;
+    std::unordered_map<ir::BasicBlock*, std::uint32_t> exit_labels_;
     std::unordered_map<Value*, std::uint32_t> demoted_vars_;
     ir::BasicBlock* current_{};
+    std::uint32_t current_spv_label_{};
 
     std::uint32_t label(ir::BasicBlock* block) {
         auto& id = labels_[block];
@@ -267,6 +348,7 @@ private:
             if (bits == 1) return m_.constant_bool(c->int_value != 0);
             if (bits <= 32) return c_u32(static_cast<std::uint32_t>(c->int_value));
             if (bits == 64) return c_u64(c->int_value);
+            if (bits == 128) return m_.constant_composite(t_vec(t_u64(), 2), {c_u64(c->int_value), c_u64(c->int_value_hi)});
             fail("integer constant of " + std::to_string(bits) + " bits");
         }
         case Value::Kind::constant_fp: {
@@ -277,7 +359,7 @@ private:
         case Value::Kind::constant_null: {
             if (t->is_int() && t->bits == 1) return m_.constant_bool(false);
             if (t->is_int() && t->bits <= 32) return c_u32(0);
-            if (t->is_int()) return c_u64(0);
+            if (t->is_int() && t->bits == 64) return c_u64(0);
             if (t->is_float()) return m_.constant_f32(0);
             return m_.constant_null(reg(t));
         }
@@ -311,15 +393,21 @@ private:
     std::uint32_t id_of(Value* v) {
         if (v->is_constant() && !v->type->is_pointer()) return constant(v, v->type);
         if (v->type->is_pointer()) return materialise(ptr_of(v));
-        if (wide_.count(v))
+        if (wide_.count(v)) {
+            if (v->type->is_int() && v->type->bits == 128 && !cfg_.demoted.count(demotion_key(v))) {
+                const auto lo = load_wide_part(v, irm_.integer(64), 0);
+                const auto hi = load_wide_part(v, irm_.integer(64), 8);
+                return value_op(sop::CompositeConstruct, t_vec(t_u64(), 2), {lo, hi});
+            }
             fail(std::to_string(v->type->bits) + "-bit integer values are unsupported (only loads split by shifts "
                  "and truncations)");
+        }
         return lowered(v).id;
     }
     const Lowered& lowered(Value* v) {
         auto* key = demotion_key(v);
         if (cfg_.demoted.count(key) && v->parent != current_) {
-            const auto cache_key = std::pair(key, current_);
+            const auto cache_key = std::pair(key, current_spv_label_);
             auto found = demoted_cache_.find(cache_key);
             if (found == demoted_cache_.end()) {
                 // The definition (or a tail-duplicated copy of it) may be
@@ -351,7 +439,7 @@ private:
         if (!var) var = m_.variable(m_.type_pointer(spv::storage::Function, type), spv::storage::Function);
         return var;
     }
-    std::map<std::pair<Value*, ir::BasicBlock*>, Lowered> demoted_cache_;
+    std::map<std::pair<Value*, std::uint32_t>, Lowered> demoted_cache_;
 
     void bind(Value* v, std::uint32_t id) {
         Lowered l;
@@ -390,6 +478,14 @@ private:
 
     // ---- pointer spaces ---------------------------------------------------------------------
     std::unordered_map<Value*, Space> spaces_;
+    std::uint32_t generic_sources_{0};
+    std::unordered_map<std::uint32_t, std::uint64_t> fc_stack_offsets_;
+
+    static constexpr std::uint32_t space_bit(Space s) { return 1U << static_cast<std::uint32_t>(s); }
+    void record_generic_source(Space s) {
+        if (s == Space::constant) s = Space::stack;
+        if (s != Space::none && s != Space::generic) generic_sources_ |= space_bit(s);
+    }
 
     Space space_of_operand(Value* v) {
         if (v->kind == Value::Kind::global) {
@@ -402,13 +498,23 @@ private:
         const auto found = spaces_.find(v);
         return found == spaces_.end() ? Space::none : found->second;
     }
-    static Space join(Space a, Space b, bool& conflict) {
+    static Space join(Space a, Space b) {
         if (a == Space::none) return b;
         if (b == Space::none || a == b) return a;
-        conflict = true;
-        return a;
+        return Space::generic;
     }
     void infer_spaces() {
+        generic_sources_ = 0;
+        for (auto* arg : fn_->arguments) {
+            if (arg->type && arg->type->is_pointer()) {
+                const auto s = space_for_address_space(arg->type->address_space);
+                spaces_[arg] = s;
+                if (s == Space::generic)
+                    generic_sources_ |= space_bit(Space::physical) | space_bit(Space::stack) |
+                                        space_bit(Space::workgroup) | space_bit(Space::constdata) |
+                                        space_bit(Space::payload);
+            }
+        }
         bool changed = true;
         while (changed) {
             changed = false;
@@ -416,27 +522,31 @@ private:
                 for (auto* v : block->instructions) {
                     if (!v->type || !v->type->is_pointer()) continue;
                     Space space = Space::none;
-                    bool conflict = false;
                     switch (v->op) {
                     case Opcode::alloca: space = Space::stack; break;
                     case Opcode::getelementptr: case Opcode::addrspacecast: case Opcode::bitcast: case Opcode::freeze:
                         space = space_of_operand(v->operands[0]);
                         break;
                     case Opcode::phi:
-                        for (auto* o : v->operands) space = join(space, space_of_operand(o), conflict);
+                        for (auto* o : v->operands) space = join(space, space_of_operand(o));
                         break;
                     case Opcode::select:
-                        space = join(space_of_operand(v->operands[1]), space_of_operand(v->operands[2]), conflict);
+                        space = join(space_of_operand(v->operands[1]), space_of_operand(v->operands[2]));
                         break;
                     case Opcode::load: {
                         const auto as = v->type->address_space;
                         space = as == 1 || as == 2 ? Space::physical : as == 3 ? Space::workgroup : as == 0 ? Space::stack
-                            : Space::none;
-                        if (as == 4) fail("a generic pointer loaded from memory is unsupported");
+                            : as == 4 ? Space::generic : Space::none;
                         break;
                     }
-                    case Opcode::inttoptr: space = Space::physical; break;
+                    case Opcode::inttoptr:
+                        space = v->type->address_space == 4 ? Space::generic : Space::physical;
+                        break;
                     case Opcode::call: {
+                        if (v->callee && !v->callee->declaration) {
+                            space = helper_info_.at(v->callee).ret_space;
+                            break;
+                        }
                         const auto name = v->callee ? ir::demangled_identifier(v->callee->name) : std::string{};
                         if (name == "__msl_buffer") space = Space::physical;
                         else if (name == "__msl_threadgroup_storage" || name == "__msl_threadgroup_param") space = Space::workgroup;
@@ -446,8 +556,6 @@ private:
                     }
                     default: fail("unsupported pointer-producing instruction");
                     }
-                    if (conflict) fail("a pointer that may point into different address spaces (generic pointer "
-                                       "joining device, thread or threadgroup memory) is unsupported");
                     auto& slot = spaces_[v];
                     if (slot != space) {
                         slot = space;
@@ -456,6 +564,29 @@ private:
                 }
             }
         }
+        // Narrow generic pointer dispatch to only the concrete spaces that
+        // actually convert into Space::generic in this function.
+        for (auto* block : fn_->blocks) {
+            for (auto* v : block->instructions) {
+                if (v->op == Opcode::phi && v->type && v->type->is_pointer() && spaces_[v] == Space::generic) {
+                    for (auto* o : v->operands) record_generic_source(space_of_operand(o));
+                } else if (v->op == Opcode::select && v->type && v->type->is_pointer() && spaces_[v] == Space::generic) {
+                    record_generic_source(space_of_operand(v->operands[1]));
+                    record_generic_source(space_of_operand(v->operands[2]));
+                } else if (v->op == Opcode::store && v->operands[0]->type && v->operands[0]->type->is_pointer() &&
+                           v->operands[0]->type->address_space == 4) {
+                    record_generic_source(space_of_operand(v->operands[0]));
+                } else if (v->op == Opcode::inttoptr && v->type && v->type->address_space == 4) {
+                    record_generic_source(Space::physical);
+                } else if (v->op == Opcode::call && v->callee && !v->callee->declaration &&
+                           v->type && v->type->is_pointer() && spaces_[v] == Space::generic) {
+                    generic_sources_ |= space_bit(Space::physical) | space_bit(Space::stack) |
+                                        space_bit(Space::workgroup) | space_bit(Space::constdata) |
+                                        space_bit(Space::payload);
+                }
+            }
+        }
+        if (generic_sources_ == 0) generic_sources_ = space_bit(Space::physical);
     }
 
     // ---- memory planning ------------------------------------------------------------------
@@ -504,6 +635,24 @@ private:
                 if (v->op == Opcode::call && v->callee && ir::demangled_identifier(v->callee->name) == "__msl_payload_ptr") {
                     const auto size = const_int(v->operands[0]);
                     payload_bytes_ = std::max(payload_bytes_, round_up(size, 4));
+                }
+                if (v->op == Opcode::phi || v->op == Opcode::select ||
+                    (v->op == Opcode::store && v->operands[0]->type && v->operands[0]->type->is_pointer())) {
+                    for (auto* op : v->operands) {
+                        const Value* root = op;
+                        while (root && !root->operands.empty() &&
+                               (root->kind == Value::Kind::constant_expr ||
+                                (root->kind == Value::Kind::instruction &&
+                                 (root->op == Opcode::addrspacecast || root->op == Opcode::bitcast ||
+                                  root->op == Opcode::getelementptr))))
+                            root = root->operands[0];
+                        std::uint32_t fc_idx = 0;
+                        if (root && fc_global(root, fc_idx) && !fc_stack_offsets_.count(fc_idx)) {
+                            stack_size_ = round_up(stack_size_, 16);
+                            fc_stack_offsets_[fc_idx] = stack_size_;
+                            stack_size_ += 16;
+                        }
+                    }
                 }
                 for (auto* operand : v->operands) collect_constdata(operand);
             }
@@ -633,7 +782,8 @@ private:
             if (!stack_var_) {
                 const auto words = static_cast<std::uint32_t>(stack_size_ / 4 + 1);
                 const auto array = m_.type_array(t_u32(), c_u32(words));
-                stack_var_ = m_.variable(m_.type_pointer(spv::storage::Function, array), spv::storage::Function);
+                stack_var_ = m_.variable(m_.type_pointer(stack_storage_class_, array), stack_storage_class_);
+                if (stack_storage_class_ == spv::storage::Private) interface_.push_back(stack_var_);
             }
             return stack_var_;
         }
@@ -700,7 +850,7 @@ private:
     }
     std::uint32_t storage_class(Space space) {
         switch (space) {
-        case Space::stack: return spv::storage::Function;
+        case Space::stack: return stack_storage_class_;
         case Space::workgroup: return spv::storage::Workgroup;
         case Space::payload: return spv::storage::TaskPayloadWorkgroupEXT;
         default: return spv::storage::Private;
@@ -708,13 +858,46 @@ private:
     }
 
     std::uint32_t materialise(Ptr p) {
-        if (p.space == Space::physical) {
+        if (is_64bit_space(p.space)) {
+            if (!p.id) return c_u64(static_cast<std::uint64_t>(p.offset));
             if (!p.offset) return p.id;
             return value_op(sop::IAdd, t_u64(), {p.id, c_u64(static_cast<std::uint64_t>(p.offset))});
         }
         if (!p.id) return c_u32(static_cast<std::uint32_t>(p.offset));
         if (!p.offset) return p.id;
         return value_op(sop::IAdd, t_u32(), {p.id, c_u32(static_cast<std::uint32_t>(p.offset))});
+    }
+
+    const ir::Type* fc_ir_type(std::uint32_t index) {
+        const auto* decl = constant_decl(index);
+        if (!decl) return irm_.integer(32);
+        const ir::Type* elem = nullptr;
+        switch (decl->type.scalar) {
+        case Scalar::boolean: elem = irm_.integer(8); break;
+        case Scalar::int8: case Scalar::uint8: elem = irm_.integer(8); break;
+        case Scalar::int16: case Scalar::uint16: elem = irm_.integer(16); break;
+        case Scalar::half: elem = irm_.primitive(ir::Type::Kind::half); break;
+        case Scalar::float32: elem = irm_.primitive(ir::Type::Kind::float_); break;
+        case Scalar::int64: case Scalar::uint64: elem = irm_.integer(64); break;
+        default: elem = irm_.integer(32); break;
+        }
+        if (decl->type.kind == Type::Kind::vector && decl->type.components > 1)
+            return irm_.vector(elem, decl->type.components);
+        return elem;
+    }
+
+    std::uint32_t to_generic(Ptr p) {
+        if (p.space == Space::none) return c_u64(0);
+        if (p.space == Space::constant) {
+            const auto slot = static_cast<std::int64_t>(fc_stack_offsets_.at(p.id));
+            const auto* t = fc_ir_type(p.id);
+            const auto val = function_constant(p.id, t, 0);
+            store({Space::stack, 0, slot}, t, val, 16, false);
+            return to_generic({Space::stack, 0, slot + p.offset});
+        }
+        if (is_64bit_space(p.space)) return materialise(p);
+        const auto wide = value_op(sop::UConvert, t_u64(), {materialise(p)});
+        return value_op(sop::BitwiseOr, t_u64(), {wide, c_u64(static_cast<std::uint64_t>(generic_tag(p.space)) << kGenericTagShift)});
     }
 
     Ptr ptr_of(Value* v) {
@@ -727,12 +910,14 @@ private:
         case Value::Kind::constant_null: case Value::Kind::constant_undef: case Value::Kind::constant_poison: {
             const auto as = v->type->address_space;
             if (as == 1 || as == 2) return {Space::physical, c_u64(0), 0};
+            if (as == 4) return {Space::generic, c_u64(0), 0};
             return {as == 3 ? Space::workgroup : Space::stack, 0, 0};
         }
         case Value::Kind::constant_expr: {
             if (v->op == Opcode::addrspacecast || v->op == Opcode::bitcast) return ptr_of(v->operands[0]);
             if (v->op == Opcode::getelementptr) return gep(v);
-            if (v->op == Opcode::inttoptr) return {Space::physical, id_of(v->operands[0]), 0};
+            if (v->op == Opcode::inttoptr)
+                return {v->type->address_space == 4 ? Space::generic : Space::physical, id_of(v->operands[0]), 0};
             fail("unsupported pointer constant expression");
         }
         default: {
@@ -749,7 +934,7 @@ private:
         // Function constants: constant offsets only (a vector constant's
         // components); p.id is the constant's index.
         const bool function_constant = p.space == Space::constant;
-        const bool physical = p.space == Space::physical;
+        const bool physical = is_64bit_space(p.space);
         const ir::Type* current = v->aux_type;
         for (std::size_t i = 1; i < v->operands.size(); ++i) {
             auto* index = v->operands[i];
@@ -781,7 +966,7 @@ private:
             if (physical) {
                 if (bits < 64) idx = value_op(sop::SConvert, t_u64(), {sign_extend(idx, index->type)});
                 scaled = stride == 1 ? idx : value_op(sop::IMul, t_u64(), {idx, c_u64(stride)});
-                p.id = value_op(sop::IAdd, t_u64(), {p.id, scaled});
+                p.id = p.id ? value_op(sop::IAdd, t_u64(), {p.id, scaled}) : scaled;
             } else {
                 if (bits == 64) idx = value_op(sop::UConvert, t_u32(), {idx});
                 else idx = sign_extend(idx, index->type);
@@ -1087,24 +1272,140 @@ private:
     }
 
     // ---- typed load/store dispatch ---------------------------------------------------------
+    std::vector<Space> generic_candidates(bool for_store) const {
+        std::vector<Space> out;
+        if (stack_size_ > 0 && (generic_sources_ & space_bit(Space::stack))) out.push_back(Space::stack);
+        if (!for_store && !constdata_.empty() && (generic_sources_ & space_bit(Space::constdata))) out.push_back(Space::constdata);
+        if ((threadgroup_static_ > 0 || !entry_.threadgroups.empty()) && (generic_sources_ & space_bit(Space::workgroup)))
+            out.push_back(Space::workgroup);
+        if (payload_bytes_ > 0 && (generic_sources_ & space_bit(Space::payload))) out.push_back(Space::payload);
+        return out;
+    }
     std::uint32_t load(Ptr p, const ir::Type* t, std::uint64_t align, bool is_volatile, Ptr* pointer_result = nullptr,
                        Space loaded_space = Space::none) {
+        if (p.space == Space::generic) {
+            const auto raw = materialise(p);
+            const auto candidates = generic_candidates(false);
+            const bool has_phys = (generic_sources_ & space_bit(Space::physical)) != 0;
+            if (!has_phys && candidates.size() == 1) {
+                const auto offset32 = value_op(sop::UConvert, t_u32(), {raw});
+                return load({candidates[0], offset32, 0}, t, align, is_volatile, pointer_result, loaded_space);
+            }
+            if (candidates.empty())
+                return load({Space::physical, raw, 0}, t, align, is_volatile, pointer_result, loaded_space);
+            const auto tag = value_op(sop::UConvert, t_u32(),
+                                      {value_op(sop::ShiftRightLogical, t_u64(), {raw, c_u64(kGenericTagShift)})});
+            const auto offset32 = value_op(sop::UConvert, t_u32(), {raw});
+            const auto merge_lbl = m_.id();
+            const auto default_lbl = m_.id();
+            std::vector<std::uint32_t> case_lbls;
+            case_lbls.reserve(candidates.size());
+            for (std::size_t i = 0; i < candidates.size(); ++i) case_lbls.push_back(m_.id());
+            if (candidates.size() == 1) {
+                const auto is_cand = value_op(sop::IEqual, t_bool(), {tag, c_u32(generic_tag(candidates[0]))});
+                m_.emit(sop::SelectionMerge, {merge_lbl, 0});
+                m_.emit(sop::BranchConditional, {is_cand, case_lbls[0], default_lbl});
+            } else {
+                std::vector<std::uint32_t> sw = {tag, default_lbl};
+                for (std::size_t i = 0; i < candidates.size(); ++i) {
+                    sw.push_back(generic_tag(candidates[i]));
+                    sw.push_back(case_lbls[i]);
+                }
+                m_.emit(sop::SelectionMerge, {merge_lbl, 0});
+                m_.emit(sop::Switch, sw);
+            }
+
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> incoming;
+            auto emit_arm = [&](std::uint32_t lbl, Ptr arm_ptr) {
+                m_.emit(sop::Label, {lbl});
+                current_spv_label_ = lbl;
+                Ptr arm_res;
+                const auto val = load(arm_ptr, t, align, is_volatile, pointer_result ? &arm_res : nullptr, loaded_space);
+                incoming.push_back({pointer_result ? arm_res.id : val, current_spv_label_});
+                m_.emit(sop::Branch, {merge_lbl});
+            };
+            emit_arm(default_lbl, {Space::physical, raw, 0});
+            for (std::size_t i = 0; i < candidates.size(); ++i)
+                emit_arm(case_lbls[i], {candidates[i], offset32, 0});
+
+            m_.emit(sop::Label, {merge_lbl});
+            current_spv_label_ = merge_lbl;
+            const auto phi_type = pointer_result ? rep_type(loaded_space) : reg(t);
+            const auto phi_id = m_.id();
+            std::vector<std::uint32_t> phi_words = {phi_type, phi_id};
+            for (const auto& [val, arm_lbl] : incoming) {
+                phi_words.push_back(val);
+                phi_words.push_back(arm_lbl);
+            }
+            m_.emit(sop::Phi, phi_words);
+            if (pointer_result) *pointer_result = {loaded_space, phi_id, 0};
+            return phi_id;
+        }
         if (p.space == Space::physical) {
             const auto id = load_physical(materialise(p), t, align, is_volatile);
             if (pointer_result) {
                 auto rep = id;
-                if (loaded_space != Space::physical) rep = value_op(sop::UConvert, t_u32(), {id});
+                if (!is_64bit_space(loaded_space)) rep = value_op(sop::UConvert, t_u32(), {id});
                 *pointer_result = {loaded_space, rep, 0};
             }
             return id;
         }
         const auto id = load_words(p, t, 0, align);
-        if (pointer_result) *pointer_result = {loaded_space, loaded_space == Space::physical
-            ? value_op(sop::Bitcast, t_u64(), {value_op(sop::CompositeConstruct, t_vec(t_u32(), 2),
-                {id, load_bytes(p.space, address(p, 4, align), 4)})}) : id, 0};
+        if (pointer_result) {
+            auto rep = id;
+            if (!is_64bit_space(loaded_space)) rep = value_op(sop::UConvert, t_u32(), {id});
+            *pointer_result = {loaded_space, rep, 0};
+        }
         return id;
     }
     void store(Ptr p, const ir::Type* t, std::uint32_t value, std::uint64_t align, bool is_volatile) {
+        if (p.space == Space::generic) {
+            const auto raw = materialise(p);
+            const auto candidates = generic_candidates(true);
+            const bool has_phys = (generic_sources_ & space_bit(Space::physical)) != 0;
+            if (!has_phys && candidates.size() == 1) {
+                const auto offset32 = value_op(sop::UConvert, t_u32(), {raw});
+                store({candidates[0], offset32, 0}, t, value, align, is_volatile);
+                return;
+            }
+            if (candidates.empty()) {
+                store({Space::physical, raw, 0}, t, value, align, is_volatile);
+                return;
+            }
+            const auto tag = value_op(sop::UConvert, t_u32(),
+                                      {value_op(sop::ShiftRightLogical, t_u64(), {raw, c_u64(kGenericTagShift)})});
+            const auto offset32 = value_op(sop::UConvert, t_u32(), {raw});
+            const auto merge_lbl = m_.id();
+            const auto default_lbl = m_.id();
+            std::vector<std::uint32_t> case_lbls;
+            case_lbls.reserve(candidates.size());
+            for (std::size_t i = 0; i < candidates.size(); ++i) case_lbls.push_back(m_.id());
+            if (candidates.size() == 1) {
+                const auto is_cand = value_op(sop::IEqual, t_bool(), {tag, c_u32(generic_tag(candidates[0]))});
+                m_.emit(sop::SelectionMerge, {merge_lbl, 0});
+                m_.emit(sop::BranchConditional, {is_cand, case_lbls[0], default_lbl});
+            } else {
+                std::vector<std::uint32_t> sw = {tag, default_lbl};
+                for (std::size_t i = 0; i < candidates.size(); ++i) {
+                    sw.push_back(generic_tag(candidates[i]));
+                    sw.push_back(case_lbls[i]);
+                }
+                m_.emit(sop::SelectionMerge, {merge_lbl, 0});
+                m_.emit(sop::Switch, sw);
+            }
+            auto emit_arm = [&](std::uint32_t lbl, Ptr arm_ptr) {
+                m_.emit(sop::Label, {lbl});
+                current_spv_label_ = lbl;
+                store(arm_ptr, t, value, align, is_volatile);
+                m_.emit(sop::Branch, {merge_lbl});
+            };
+            emit_arm(default_lbl, {Space::physical, raw, 0});
+            for (std::size_t i = 0; i < candidates.size(); ++i)
+                emit_arm(case_lbls[i], {candidates[i], offset32, 0});
+            m_.emit(sop::Label, {merge_lbl});
+            current_spv_label_ = merge_lbl;
+            return;
+        }
         if (p.space == Space::physical) {
             store_physical(materialise(p), t, value, align, is_volatile);
             return;
@@ -1112,9 +1413,9 @@ private:
         store_words(p, t, value, 0, align);
     }
     void store_pointer(Ptr p, Ptr value, std::uint64_t align, bool is_volatile) {
-        // Pointers are 8 bytes in memory: physical addresses as is, offsets zero-extended.
+        // Pointers are 8 bytes in memory: physical/generic addresses as is, offsets zero-extended.
         auto rep = materialise(value);
-        if (value.space != Space::physical) rep = value_op(sop::UConvert, t_u64(), {rep});
+        if (!is_64bit_space(value.space)) rep = value_op(sop::UConvert, t_u64(), {rep});
         store(p, irm_.integer(64), rep, align, is_volatile);
     }
 
@@ -1384,6 +1685,10 @@ private:
                 }
                 if (name == "__msl_tex_atomic") {
                     if (auto handle = maybe_const(unwrap_handle(v->operands[0]))) atomic_textures_.insert(static_cast<std::uint32_t>(*handle >> 16));
+                }
+                if (name == "__msl_barrier" && !v->operands.empty()) {
+                    if (auto scope = maybe_const(v->operands[0]); scope && *scope == scope_workgroup)
+                        uses_workgroup_barrier_ = true;
                 }
             }
         }
@@ -2241,15 +2546,84 @@ private:
     void lower_binary(Value* v) {
         const auto* t = v->type;
         if (wide_integer(t)) {
-            // Only a whole-byte right shift of a deferred wide load (moves it).
+            // Fast path: whole-byte right shift of a deferred wide load moves the pointer.
             const auto shift = maybe_const(v->operands[1]);
-            if (v->op != Opcode::lshr || !shift || *shift % 8)
+            if (wide_.count(v->operands[0]) && v->op == Opcode::lshr && shift && *shift % 8 == 0) {
+                auto wide = wide_of(v->operands[0]);
+                wide.ptr.offset += static_cast<std::int64_t>(*shift / 8);
+                wide.align = offset_alignment(wide.align, static_cast<std::int64_t>(*shift / 8));
+                wide_[v] = wide;
+                return;
+            }
+            if (t->bits != 128)
                 fail(std::to_string(t->bits) + "-bit integer arithmetic is unsupported");
-            auto wide = wide_of(v->operands[0]);
-            wide.ptr.offset += static_cast<std::int64_t>(*shift / 8);
-            wide.align = offset_alignment(wide.align, static_cast<std::int64_t>(*shift / 8));
-            wide_[v] = wide;
-            return;
+            const auto t128 = t_vec(t_u64(), 2);
+            const auto a = id_of(v->operands[0]), b = id_of(v->operands[1]);
+            if (v->op == Opcode::and_) return bind(v, value_op(sop::BitwiseAnd, t128, {a, b}));
+            if (v->op == Opcode::or_) return bind(v, value_op(sop::BitwiseOr, t128, {a, b}));
+            if (v->op == Opcode::xor_) return bind(v, value_op(sop::BitwiseXor, t128, {a, b}));
+            const auto a_lo = value_op(sop::CompositeExtract, t_u64(), {a, 0});
+            const auto a_hi = value_op(sop::CompositeExtract, t_u64(), {a, 1});
+            const auto b_lo = value_op(sop::CompositeExtract, t_u64(), {b, 0});
+            const auto b_hi = value_op(sop::CompositeExtract, t_u64(), {b, 1});
+            std::uint32_t r_lo = 0, r_hi = 0;
+            switch (v->op) {
+            case Opcode::add: {
+                r_lo = value_op(sop::IAdd, t_u64(), {a_lo, b_lo});
+                const auto carry = value_op(sop::Select, t_u64(), {value_op(sop::ULessThan, t_bool(), {r_lo, a_lo}), c_u64(1), c_u64(0)});
+                r_hi = value_op(sop::IAdd, t_u64(), {value_op(sop::IAdd, t_u64(), {a_hi, b_hi}), carry});
+                break;
+            }
+            case Opcode::sub: {
+                r_lo = value_op(sop::ISub, t_u64(), {a_lo, b_lo});
+                const auto borrow = value_op(sop::Select, t_u64(), {value_op(sop::ULessThan, t_bool(), {a_lo, b_lo}), c_u64(1), c_u64(0)});
+                r_hi = value_op(sop::ISub, t_u64(), {value_op(sop::ISub, t_u64(), {a_hi, b_hi}), borrow});
+                break;
+            }
+            case Opcode::shl: {
+                const auto s = value_op(sop::BitwiseAnd, t_u64(), {b_lo, c_u64(127)});
+                const auto lt64 = value_op(sop::ULessThan, t_bool(), {s, c_u64(64)});
+                const auto eq0 = value_op(sop::IEqual, t_bool(), {s, c_u64(0)});
+                const auto s_lo = value_op(sop::ShiftLeftLogical, t_u64(), {a_lo, s});
+                const auto inv = value_op(sop::ISub, t_u64(), {c_u64(64), s});
+                const auto carry = value_op(sop::Select, t_u64(), {eq0, c_u64(0), value_op(sop::ShiftRightLogical, t_u64(), {a_lo, inv})});
+                const auto s_hi = value_op(sop::BitwiseOr, t_u64(), {value_op(sop::ShiftLeftLogical, t_u64(), {a_hi, s}), carry});
+                const auto hi_ge = value_op(sop::ShiftLeftLogical, t_u64(), {a_lo, value_op(sop::ISub, t_u64(), {s, c_u64(64)})});
+                r_lo = value_op(sop::Select, t_u64(), {lt64, s_lo, c_u64(0)});
+                r_hi = value_op(sop::Select, t_u64(), {lt64, s_hi, hi_ge});
+                break;
+            }
+            case Opcode::lshr: {
+                const auto s = value_op(sop::BitwiseAnd, t_u64(), {b_lo, c_u64(127)});
+                const auto lt64 = value_op(sop::ULessThan, t_bool(), {s, c_u64(64)});
+                const auto eq0 = value_op(sop::IEqual, t_bool(), {s, c_u64(0)});
+                const auto s_hi = value_op(sop::ShiftRightLogical, t_u64(), {a_hi, s});
+                const auto inv = value_op(sop::ISub, t_u64(), {c_u64(64), s});
+                const auto carry = value_op(sop::Select, t_u64(), {eq0, c_u64(0), value_op(sop::ShiftLeftLogical, t_u64(), {a_hi, inv})});
+                const auto s_lo = value_op(sop::BitwiseOr, t_u64(), {value_op(sop::ShiftRightLogical, t_u64(), {a_lo, s}), carry});
+                const auto lo_ge = value_op(sop::ShiftRightLogical, t_u64(), {a_hi, value_op(sop::ISub, t_u64(), {s, c_u64(64)})});
+                r_lo = value_op(sop::Select, t_u64(), {lt64, s_lo, lo_ge});
+                r_hi = value_op(sop::Select, t_u64(), {lt64, s_hi, c_u64(0)});
+                break;
+            }
+            case Opcode::ashr: {
+                const auto s = value_op(sop::BitwiseAnd, t_u64(), {b_lo, c_u64(127)});
+                const auto lt64 = value_op(sop::ULessThan, t_bool(), {s, c_u64(64)});
+                const auto eq0 = value_op(sop::IEqual, t_bool(), {s, c_u64(0)});
+                const auto s_hi = value_op(sop::ShiftRightArithmetic, t_u64(), {a_hi, s});
+                const auto inv = value_op(sop::ISub, t_u64(), {c_u64(64), s});
+                const auto carry = value_op(sop::Select, t_u64(), {eq0, c_u64(0), value_op(sop::ShiftLeftLogical, t_u64(), {a_hi, inv})});
+                const auto s_lo = value_op(sop::BitwiseOr, t_u64(), {value_op(sop::ShiftRightLogical, t_u64(), {a_lo, s}), carry});
+                const auto lo_ge = value_op(sop::ShiftRightArithmetic, t_u64(), {a_hi, value_op(sop::ISub, t_u64(), {s, c_u64(64)})});
+                const auto sign_hi = value_op(sop::ShiftRightArithmetic, t_u64(), {a_hi, c_u64(63)});
+                r_lo = value_op(sop::Select, t_u64(), {lt64, s_lo, lo_ge});
+                r_hi = value_op(sop::Select, t_u64(), {lt64, s_hi, sign_hi});
+                break;
+            }
+            default:
+                fail(std::to_string(t->bits) + "-bit integer arithmetic is unsupported");
+            }
+            return bind(v, value_op(sop::CompositeConstruct, t128, {r_lo, r_hi}));
         }
         const auto type = reg(t);
         auto a = id_of(v->operands[0]), b = id_of(v->operands[1]);
@@ -2284,10 +2658,42 @@ private:
         auto* rhs = v->operands[1];
         const auto* t = lhs->type;
         const auto result_type = reg(v->type);
+        if (wide_integer(t)) {
+            if (t->bits != 128) fail(std::to_string(t->bits) + "-bit integer comparison is unsupported");
+            const auto a = id_of(lhs), b = id_of(rhs);
+            const auto a_lo = value_op(sop::CompositeExtract, t_u64(), {a, 0});
+            const auto a_hi = value_op(sop::CompositeExtract, t_u64(), {a, 1});
+            const auto b_lo = value_op(sop::CompositeExtract, t_u64(), {b, 0});
+            const auto b_hi = value_op(sop::CompositeExtract, t_u64(), {b, 1});
+            const auto hi_eq = value_op(sop::IEqual, t_bool(), {a_hi, b_hi});
+            std::uint32_t r = 0;
+            switch (v->predicate) {
+            case ir::Predicate::eq: r = value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::IEqual, t_bool(), {a_lo, b_lo})}); break;
+            case ir::Predicate::ne: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::INotEqual, t_bool(), {a_hi, b_hi}), value_op(sop::INotEqual, t_bool(), {a_lo, b_lo})}); break;
+            case ir::Predicate::ult: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::ULessThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::ULessThan, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::ule: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::ULessThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::ULessThanEqual, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::ugt: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::UGreaterThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::UGreaterThan, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::uge: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::UGreaterThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::UGreaterThanEqual, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::slt: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::SLessThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::ULessThan, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::sle: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::SLessThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::ULessThanEqual, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::sgt: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::SGreaterThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::UGreaterThan, t_bool(), {a_lo, b_lo})})}); break;
+            case ir::Predicate::sge: r = value_op(sop::LogicalOr, t_bool(), {value_op(sop::SGreaterThan, t_bool(), {a_hi, b_hi}), value_op(sop::LogicalAnd, t_bool(), {hi_eq, value_op(sop::UGreaterThanEqual, t_bool(), {a_lo, b_lo})})}); break;
+            default: fail("bad icmp predicate");
+            }
+            return bind(v, r);
+        }
         std::uint32_t a, b;
         if (t->is_pointer()) {
-            a = id_of(lhs);
-            b = id_of(rhs);
+            const auto pl = ptr_of(lhs), pr = ptr_of(rhs);
+            if (pl.space == Space::generic || pr.space == Space::generic ||
+                (pl.space != Space::none && pr.space != Space::none && pl.space != pr.space)) {
+                a = to_generic(pl);
+                b = to_generic(pr);
+            } else {
+                const Space s = pl.space != Space::none ? pl.space : pr.space;
+                a = materialise_ptr_for(lhs, s);
+                b = materialise_ptr_for(rhs, s);
+            }
         } else {
             a = id_of(lhs);
             b = id_of(rhs);
@@ -2369,13 +2775,13 @@ private:
             auto id = id_of(source);
             if (scalar_bits(from) < 64) id = value_op(sop::UConvert, t_u64(), {id});
             const auto space = spaces_.count(v) ? spaces_.at(v) : Space::physical;
-            if (space != Space::physical) fail("inttoptr to a thread or threadgroup pointer");
-            return bind_ptr(v, {Space::physical, id, 0});
+            if (!is_64bit_space(space)) fail("inttoptr to a thread or threadgroup pointer");
+            return bind_ptr(v, {space, id, 0});
         }
         if (v->op == Opcode::ptrtoint) {
             const auto p = ptr_of(source);
             auto id = materialise(p);
-            const auto from_bits = p.space == Space::physical ? 64U : 32U;
+            const auto from_bits = is_64bit_space(p.space) ? 64U : 32U;
             const auto to_bits = scalar_bits(to);
             if (to_bits == 64 && from_bits == 32) id = value_op(sop::UConvert, t_u64(), {id});
             else if (to_bits <= 32 && from_bits == 64) id = normalise(value_op(sop::UConvert, t_u32(), {id}), to);
@@ -2383,16 +2789,73 @@ private:
             return bind(v, id);
         }
         if (wide_integer(from)) {
-            // trunc / bitcast of a deferred wide load: load the low bytes as `to`.
-            if (v->op != Opcode::trunc && v->op != Opcode::bitcast)
-                fail(std::to_string(from->bits) + "-bit integer conversion is unsupported");
-            if (to->is_int() && to->bits == 1) {
-                const auto byte = load_wide_part(source, irm_.integer(8), 0);
-                return bind(v, value_op(sop::INotEqual, t_bool(), {value_op(sop::BitwiseAnd, t_u32(), {byte, c_u32(1)}), c_u32(0)}));
+            if (wide_.count(source)) {
+                // trunc / bitcast of a deferred wide load: load the low bytes as `to`.
+                if (v->op != Opcode::trunc && v->op != Opcode::bitcast)
+                    fail(std::to_string(from->bits) + "-bit integer conversion is unsupported");
+                if (to->is_int() && to->bits == 1) {
+                    const auto byte = load_wide_part(source, irm_.integer(8), 0);
+                    return bind(v, value_op(sop::INotEqual, t_bool(), {value_op(sop::BitwiseAnd, t_u32(), {byte, c_u32(1)}), c_u32(0)}));
+                }
+                return bind(v, load_wide_part(source, to, 0));
             }
-            return bind(v, load_wide_part(source, to, 0));
+            if (from->bits != 128) fail(std::to_string(from->bits) + "-bit integer conversion is unsupported");
+            const auto src = id_of(source);
+            if (v->op == Opcode::trunc) {
+                const auto lo = value_op(sop::CompositeExtract, t_u64(), {src, 0});
+                const auto to_bits = scalar_bits(to);
+                if (to_bits == 1)
+                    return bind(v, value_op(sop::INotEqual, t_bool(), {value_op(sop::BitwiseAnd, t_u64(), {lo, c_u64(1)}), c_u64(0)}));
+                if (to_bits == 64) return bind(v, lo);
+                return bind(v, normalise(value_op(sop::UConvert, t_u32(), {lo}), to));
+            }
+            if (v->op == Opcode::bitcast) {
+                if (to->is_vector() && to->count == 2 && scalar_bits(to) == 64) return bind(v, src);
+                if (to->is_vector() && to->count == 4 && scalar_bits(to) == 32) {
+                    const auto lo = value_op(sop::CompositeExtract, t_u64(), {src, 0});
+                    const auto hi = value_op(sop::CompositeExtract, t_u64(), {src, 1});
+                    const auto w0 = value_op(sop::UConvert, t_u32(), {lo});
+                    const auto w1 = value_op(sop::UConvert, t_u32(), {value_op(sop::ShiftRightLogical, t_u64(), {lo, c_u64(32)})});
+                    const auto w2 = value_op(sop::UConvert, t_u32(), {hi});
+                    const auto w3 = value_op(sop::UConvert, t_u32(), {value_op(sop::ShiftRightLogical, t_u64(), {hi, c_u64(32)})});
+                    const auto u4 = value_op(sop::CompositeConstruct, t_vec(t_u32(), 4), {w0, w1, w2, w3});
+                    return bind(v, to->element->is_float() ? value_op(sop::Bitcast, reg(to), {u4}) : u4);
+                }
+            }
+            fail(std::to_string(from->bits) + "-bit integer conversion is unsupported");
         }
-        if (wide_integer(to)) fail(std::to_string(to->bits) + "-bit integer values are unsupported");
+        if (wide_integer(to)) {
+            if (to->bits != 128) fail(std::to_string(to->bits) + "-bit integer values are unsupported");
+            const auto t128 = t_vec(t_u64(), 2);
+            const auto src = id_of(source);
+            const auto from_bits = scalar_bits(from);
+            if (v->op == Opcode::zext) {
+                std::uint32_t lo = src;
+                if (from_bits == 1) lo = value_op(sop::Select, t_u64(), {src, c_u64(1), c_u64(0)});
+                else if (from_bits < 64) lo = value_op(sop::UConvert, t_u64(), {src});
+                return bind(v, value_op(sop::CompositeConstruct, t128, {lo, c_u64(0)}));
+            }
+            if (v->op == Opcode::sext) {
+                std::uint32_t lo = src;
+                if (from_bits == 1) lo = value_op(sop::Select, t_u64(), {src, c_u64(~0ULL), c_u64(0)});
+                else if (from_bits < 64) lo = value_op(sop::SConvert, t_u64(), {sign_extend(src, from)});
+                const auto hi = value_op(sop::Select, t_u64(), {value_op(sop::SLessThan, t_bool(), {lo, c_u64(0)}), c_u64(~0ULL), c_u64(0)});
+                return bind(v, value_op(sop::CompositeConstruct, t128, {lo, hi}));
+            }
+            if (v->op == Opcode::bitcast) {
+                if (from->is_vector() && from->count == 2 && from_bits == 64) return bind(v, src);
+                if (from->is_vector() && from->count == 4 && from_bits == 32) {
+                    const auto u4 = from->element->is_float() ? value_op(sop::Bitcast, t_vec(t_u32(), 4), {src}) : src;
+                    auto lane64 = [&](std::uint32_t idx) {
+                        return value_op(sop::UConvert, t_u64(), {value_op(sop::CompositeExtract, t_u32(), {u4, idx})});
+                    };
+                    const auto lo = value_op(sop::BitwiseOr, t_u64(), {lane64(0), value_op(sop::ShiftLeftLogical, t_u64(), {lane64(1), c_u64(32)})});
+                    const auto hi = value_op(sop::BitwiseOr, t_u64(), {lane64(2), value_op(sop::ShiftLeftLogical, t_u64(), {lane64(3), c_u64(32)})});
+                    return bind(v, value_op(sop::CompositeConstruct, t128, {lo, hi}));
+                }
+            }
+            fail(std::to_string(to->bits) + "-bit integer values are unsupported");
+        }
         const auto id = id_of(source);
         const auto type = reg(to);
         const auto from_bits = scalar_bits(from), to_bits = scalar_bits(to);
@@ -2525,8 +2988,22 @@ private:
         auto* value = v->operands[0];
         const auto p = ptr_of(v->operands[1]);
         if (p.space == Space::constant) fail("store to a function constant");
-        if (value->type->is_pointer()) return store_pointer(p, ptr_of(value), v->alignment, v->is_volatile);
+        if (value->type->is_pointer()) {
+            Ptr src = ptr_of(value);
+            if (value->type->address_space == 4) src = {Space::generic, to_generic(src), 0};
+            return store_pointer(p, src, v->alignment, v->is_volatile);
+        }
         if (wide_integer(value->type)) {
+            if (!wide_.count(value) && value->type->bits == 128) {
+                const auto src = id_of(value);
+                const auto lo = value_op(sop::CompositeExtract, t_u64(), {src, 0});
+                const auto hi = value_op(sop::CompositeExtract, t_u64(), {src, 1});
+                store(p, irm_.integer(64), lo, offset_alignment(v->alignment, 0), v->is_volatile);
+                Ptr q = p;
+                q.offset += 8;
+                store(q, irm_.integer(64), hi, offset_alignment(v->alignment, 8), v->is_volatile);
+                return;
+            }
             // A copy: move the bytes in 32-bit words (or one 64-bit word).
             const auto bits = value->type->bits;
             if (bits % 32) fail(std::to_string(bits) + "-bit integer store");
@@ -2634,12 +3111,22 @@ private:
         bind(v, value_op(sop::CompositeConstruct, reg(v->type), {old, success}));
     }
 
+    std::uint32_t materialise_ptr_for(Value* operand, Space target_space) {
+        if (operand->is_undef()) return m_.undef(rep_type(target_space));
+        if (operand->kind == Value::Kind::constant_null)
+            return is_64bit_space(target_space) ? c_u64(0) : c_u32(0);
+        const auto p = ptr_of(operand);
+        if (p.space == Space::none) return is_64bit_space(target_space) ? c_u64(0) : c_u32(0);
+        if (target_space == Space::generic) return to_generic(p);
+        return materialise(p);
+    }
     void lower_select(Value* v) {
         if (v->type->is_pointer()) {
-            const auto a = ptr_of(v->operands[1]), b = ptr_of(v->operands[2]);
             const auto space = spaces_.at(v);
             const auto type = rep_type(space);
-            const auto id = value_op(sop::Select, type, {id_of(v->operands[0]), materialise(a), materialise(b)});
+            const auto id = value_op(sop::Select, type,
+                                     {id_of(v->operands[0]), materialise_ptr_for(v->operands[1], space),
+                                      materialise_ptr_for(v->operands[2], space)});
             return bind_ptr(v, {space, id, 0});
         }
         bind(v, value_op(sop::Select, reg(v->type), {id_of(v->operands[0]), id_of(v->operands[1]), id_of(v->operands[2])}));
@@ -2715,7 +3202,36 @@ private:
     // ---- calls ----------------------------------------------------------------------------------
     std::uint32_t group_scope() { return c_u32(scope_subgroup); }
 
+    // Vulkan 1.3 requires 32-bit integer Base for OpBitCount (VUID-RuntimeSpirv-None-10824).
+    std::uint32_t bit_count(std::uint32_t value, const ir::Type* t) {
+        const auto bits = scalar_bits(t);
+        const auto type = reg(t);
+        if (bits == 64) {
+            const auto lanes = t->lanes();
+            const auto u32_ty = lanes == 1 ? t_u32() : t_vec(t_u32(), lanes);
+            const auto lo = value_op(sop::UConvert, u32_ty, {value});
+            const auto hi = value_op(sop::UConvert, u32_ty, {value_op(sop::ShiftRightLogical, type, {value, splat(type, c_u64(32), lanes)})});
+            const auto sum = value_op(sop::IAdd, u32_ty, {value_op(sop::BitCount, u32_ty, {lo}), value_op(sop::BitCount, u32_ty, {hi})});
+            return value_op(sop::UConvert, type, {sum});
+        }
+        return value_op(sop::BitCount, type, {value});
+    }
+    void lower_helper_call(Value* v) {
+        const auto& info = helper_info_.at(v->callee);
+        std::vector<std::uint32_t> args = {info.id};
+        for (std::size_t i = 0; i < v->operands.size(); ++i) {
+            auto* op = v->operands[i];
+            if (op->type->is_pointer()) args.push_back(materialise_ptr_for(op, info.param_spaces[i]));
+            else args.push_back(id_of(op));
+        }
+        const auto call_id = value_op(sop::FunctionCall, info.ret_type, args);
+        if (v->type->kind == ir::Type::Kind::void_) return;
+        if (v->type->is_pointer()) return bind_ptr(v, {info.ret_space, call_id, 0});
+        bind(v, call_id);
+    }
+
     void lower_call(Value* v) {
+        if (v->callee && !v->callee->declaration) return lower_helper_call(v);
         const auto& full = v->callee->name;
         const auto name = ir::demangled_identifier(full);
         const auto& ops = v->operands;
@@ -2741,7 +3257,8 @@ private:
             for (std::size_t i = 1; i < ops.size(); ++i) args.push_back(id_of(ops[i]));
             const auto bits = scalar_bits(v->type);
             switch (op) {
-            case sop::FRem: case sop::Dot: case sop::BitCount: return bind(v, value_op(op, type, args));
+            case sop::FRem: case sop::Dot: return bind(v, value_op(op, type, args));
+            case sop::BitCount: return bind(v, bit_count(args[0], v->type));
             case sop::BitReverse: {
                 auto r = value_op(op, type, args);
                 if (bits < 32) r = value_op(sop::ShiftRightLogical, type, {r, splat_u32(v->type, 32 - bits)});
@@ -2856,7 +3373,10 @@ private:
             return bind(v, raster_sample_count_id_);
         }
         if (name == "__msl_kernel_outside_grid") {
-            const auto outside = kernel_outside_grid();
+            // Vulkan/SPIR-V requires every invocation in a workgroup to reach
+            // OpControlBarrier(Workgroup) in uniform control flow; returning
+            // out-of-grid threads early deadlocks partial tail workgroups.
+            const auto outside = uses_workgroup_barrier_ ? m_.constant_bool(false) : kernel_outside_grid();
             if (v->type->is_int() && v->type->bits == 1) return bind(v, outside);
             return bind(v, value_op(sop::Select, reg(v->type), {outside, c_u32(1), c_u32(0)}));
         }
@@ -3012,10 +3532,11 @@ private:
         const auto candidate = c_u32(0);   // RayQueryCandidateIntersectionKHR
         const auto committed = c_u32(1);   // RayQueryCommittedIntersectionKHR
         if (name == "__msl_rq_init") {
-            const auto as_val = loaded_handle(ops[1])
+            const auto as_const = maybe_const(ops[1]);
+            const auto as_val = !as_const
                 ? bindless_accel(ops[1])
                 : value_op(sop::Load, m_.type_acceleration_structure(),
-                           {accel_var(static_cast<std::uint32_t>(const_int(ops[1])))});
+                           {accel_var(static_cast<std::uint32_t>(*as_const))});
             m_.emit(sop::RayQueryInitializeKHR, {rq, as_val, id_of(ops[2]), id_of(ops[3]), id_of(ops[4]),
                                                  id_of(ops[5]), id_of(ops[6]), id_of(ops[7])});
             return;
@@ -3068,6 +3589,8 @@ private:
             return bind(v, value_op(sop::RayQueryGetIntersectionInstanceIdKHR, t_u32(), {rq, candidate}));
         if (name == "__msl_rq_candidate_inst_custom_id")
             return bind(v, value_op(sop::RayQueryGetIntersectionInstanceCustomIndexKHR, t_u32(), {rq, candidate}));
+        if (name == "__msl_rq_candidate_sbt_offset")
+            return bind(v, value_op(sop::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR, t_u32(), {rq, candidate}));
         if (name == "__msl_rq_candidate_front_face") {
             const auto b = value_op(sop::RayQueryGetIntersectionFrontFaceKHR, t_bool(), {rq, candidate});
             if (v->type->is_int() && v->type->bits == 1) return bind(v, b);
@@ -3268,7 +3791,7 @@ private:
         if (family == "umax") return glsl2(UMax);
         if (family == "umin") return glsl2(UMin);
         if (family == "abs") return bind(v, normalise(ext(type, SAbs, {sign_extend(id_of(ops[0]), t)}), t));
-        if (family == "ctpop") return bind(v, value_op(sop::BitCount, type, {id_of(ops[0])}));
+        if (family == "ctpop") return bind(v, bit_count(id_of(ops[0]), t));
         if (family == "bitreverse") {
             auto r = value_op(sop::BitReverse, type, {id_of(ops[0])});
             const auto bits = scalar_bits(t);
@@ -3421,21 +3944,98 @@ private:
     bool block_terminated_{};
     struct PhiPatch {
         std::size_t position;     // word index of the value operand in code
+        Value* phi;
+        std::size_t index;
         Value* operand;
         ir::BasicBlock* pred;
     };
     std::vector<PhiPatch> phi_patches_;
 
-    void emit_function() {
+    void clear_per_function_state() {
+        values_.clear();
+        wide_.clear();
+        wide_bitcasts_.clear();
+        demoted_vars_.clear();
+        demoted_cache_.clear();
+        labels_.clear();
+        exit_labels_.clear();
+        phi_patches_.clear();
+        patch_values_.clear();
+        rq_vars_.clear();
+        current_ = nullptr;
+        current_spv_label_ = 0;
+        at_ = nullptr;
+    }
+
+    void emit_helper(ir::Function* h) {
+        clear_per_function_state();
+        fn_ = h;
+        is_entry_ = false;
+        cfg_ = get_structured(h);
+        spaces_.clear();
+        HelperInfo info;
+        info.id = m_.id();
+        if (h->return_type->kind == ir::Type::Kind::void_) {
+            info.ret_type = t_void();
+            info.ret_space = Space::none;
+        } else if (h->return_type->is_pointer()) {
+            info.ret_space = space_for_address_space(h->return_type->address_space);
+            info.ret_type = rep_type(info.ret_space);
+        } else {
+            info.ret_type = reg(h->return_type);
+            info.ret_space = Space::none;
+        }
+        current_ret_space_ = info.ret_space;
+        std::vector<std::uint32_t> param_types;
+        param_types.reserve(h->arguments.size());
+        info.param_spaces.resize(h->arguments.size(), Space::none);
+        for (std::size_t i = 0; i < h->arguments.size(); ++i) {
+            auto* arg = h->arguments[i];
+            if (arg->type->is_pointer()) {
+                info.param_spaces[i] = space_for_address_space(arg->type->address_space);
+                param_types.push_back(rep_type(info.param_spaces[i]));
+            } else {
+                param_types.push_back(reg(arg->type));
+            }
+        }
+        infer_spaces();
+        // Respect Clang's non-inlined helper boundary (SPIR-V FunctionControl::DontInline = 2).
+        m_.emit(sop::Function, {info.ret_type, info.id, 2, m_.type_function(info.ret_type, param_types)});
+        for (std::size_t i = 0; i < h->arguments.size(); ++i) {
+            auto* arg = h->arguments[i];
+            const auto pid = m_.id();
+            m_.emit(sop::FunctionParameter, {param_types[i], pid});
+            Lowered l;
+            if (arg->type->is_pointer()) {
+                l.is_ptr = true;
+                l.ptr = {info.param_spaces[i], pid, 0};
+            } else {
+                l.id = pid;
+            }
+            values_[arg] = l;
+        }
+        emit_function_body();
+        helper_info_[h] = std::move(info);
+        clear_per_function_state();
+    }
+
+    void emit_entry_function() {
+        clear_per_function_state();
         function_id_ = m_.id();
         m_.emit(sop::Function, {t_void(), function_id_, 0, m_.type_function(t_void())});
+        emit_function_body();
+    }
+
+    void emit_function_body() {
         std::size_t variables_at = 0;
         for (auto* block : cfg_.order) label(block);
         bool first = true;
         for (auto* block : cfg_.order) {
             current_ = block;
             block_terminated_ = false;
-            m_.emit(sop::Label, {label(block)});
+            const auto entry_lbl = label(block);
+            current_spv_label_ = entry_lbl;
+            m_.emit(sop::Label, {entry_lbl});
             if (first) {
                 variables_at = m_.code().size();
                 first = false;
@@ -3454,18 +4054,22 @@ private:
                 lower_instruction(at_);
             }
             if (!block_terminated_) emit_terminator(block);
+            else exit_labels_[block] = current_spv_label_;
         }
         m_.emit(sop::FunctionEnd, {});
-        // Patch phi value operands.
+        // Patch phi value operands and split-block predecessor labels.
         for (const auto& patch : phi_patches_) {
-            const auto found = patch_values_.find({patch.operand, patch.pred});
+            const auto found = patch_values_.find({patch.phi, patch.index});
             if (found == patch_values_.end()) fail("phi operand %" + patch.operand->name + " has no value on its edge");
             m_.code()[patch.position] = found->second;
+            if (const auto lbl = exit_labels_.find(patch.pred); lbl != exit_labels_.end())
+                m_.code()[patch.position + 1] = lbl->second;
         }
         auto& vars = m_.function_variables();
         m_.code().insert(m_.code().begin() + static_cast<std::ptrdiff_t>(variables_at), vars.begin(), vars.end());
+        vars.clear();
     }
-    std::map<std::pair<Value*, ir::BasicBlock*>, std::uint32_t> patch_values_;
+    std::map<std::pair<Value*, std::size_t>, std::uint32_t> patch_values_;
 
     void emit_phi(Value* v) {
         std::uint32_t type;
@@ -3486,7 +4090,7 @@ private:
         }
         const auto base = m_.code().size() + 1;   // after the instruction word
         m_.emit(sop::Phi, words);
-        for (const auto& [offset, k] : positions) phi_patches_.push_back({base + offset, v->operands[k], v->targets[k]});
+        for (const auto& [offset, k] : positions) phi_patches_.push_back({base + offset, v, k, v->operands[k], v->targets[k]});
         if (v->type->is_pointer()) {
             Lowered l;
             l.is_ptr = true;
@@ -3510,12 +4114,11 @@ private:
                     auto* operand = phi->operands[k];
                     std::uint32_t id;
                     if (phi->type->is_pointer()) {
-                        if (operand->is_undef()) id = m_.undef(rep_type(spaces_.at(phi)));
-                        else id = materialise(ptr_of(operand));
+                        id = materialise_ptr_for(operand, spaces_.at(phi));
                     } else {
                         id = id_of(operand);
                     }
-                    patch_values_[{operand, block}] = id;
+                    patch_values_[{phi, k}] = id;
                 }
             }
         }
@@ -3524,6 +4127,7 @@ private:
     void emit_terminator(ir::BasicBlock* block) {
         auto* t = block->instructions.back();
         prepare_phi_operands(block);
+        exit_labels_[block] = current_spv_label_;
         const auto merge = cfg_.merges.find(block);
         switch (t->op) {
         case Opcode::br:
@@ -3542,7 +4146,37 @@ private:
                 m_.emit(sop::BranchConditional, {condition, label(t->targets[0]), label(t->targets[1])});
             }
             return;
+        case Opcode::switch_: {
+            const auto selector = id_of(t->operands[0]);
+            const auto bits = scalar_bits(t->operands[0]->type);
+            if (merge != cfg_.merges.end()) {
+                if (merge->second.kind == Merge::Kind::loop)
+                    m_.emit(sop::LoopMerge, {label(merge->second.merge), label(merge->second.continue_target), 0});
+                else
+                    m_.emit(sop::SelectionMerge, {label(merge->second.merge), 0});
+            }
+            std::vector<std::uint32_t> sw = {selector, label(t->targets[0])};
+            const std::uint64_t mask = bits < 64 ? ((std::uint64_t{1} << bits) - 1) : ~std::uint64_t{0};
+            for (std::size_t c = 1; c < t->operands.size(); ++c) {
+                const auto val = const_int(t->operands[c]) & mask;
+                sw.push_back(static_cast<std::uint32_t>(val));
+                if (bits == 64) sw.push_back(static_cast<std::uint32_t>(val >> 32));
+                sw.push_back(label(t->targets[c]));
+            }
+            m_.emit(sop::Switch, sw);
+            return;
+        }
         case Opcode::ret:
+            if (!is_entry_) {
+                if (t->operands.empty()) {
+                    m_.emit(sop::Return, {});
+                } else if (t->operands[0]->type->is_pointer()) {
+                    m_.emit(sop::ReturnValue, {materialise_ptr_for(t->operands[0], current_ret_space_)});
+                } else {
+                    m_.emit(sop::ReturnValue, {id_of(t->operands[0])});
+                }
+                return;
+            }
             if (entry_.stage == Stage::object) {
                 const auto gvar = object_grid_var();
                 m_.emit(sop::ControlBarrier, {c_u32(scope_workgroup), c_u32(scope_workgroup), c_u32(sem_acq_rel | sem_workgroup)});
@@ -3882,8 +4516,8 @@ private:
 } // namespace
 
 LowerResult lower(ir::Module& module, const EntryPoint& entry, const std::vector<FunctionConstantDecl>& constants,
-                  const CompileOptions& options) {
-    return Lowerer(module, entry, constants, options).run();
+                  const CompileOptions& options, StructuredCache* structured_cache) {
+    return Lowerer(module, entry, constants, options, structured_cache).run();
 }
 
 } // namespace alchemy::msl::detail

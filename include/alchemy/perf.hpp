@@ -116,6 +116,7 @@ struct State {
     std::atomic<std::uint32_t> main_thread{0};
     // Synthetic call slots (index = (pc - base) / stride).
     std::atomic<std::uint64_t> slot_calls[slot_count]{};
+    std::atomic<std::uint64_t> slot_ticks[slot_count]{};        // inclusive, all threads
     std::atomic<std::uint64_t> slot_calls_main[slot_count]{};
     std::atomic<std::uint64_t> slot_ticks_main[slot_count]{};   // inclusive, main thread
     std::atomic<std::uint64_t> slot_base{0}, slot_stride{0};
@@ -180,18 +181,21 @@ inline SlotFrame slot_enter(std::uint32_t index) noexcept {
     if (frame.main) {
         g_state.slot_calls_main[index].fetch_add(1, std::memory_order_relaxed);
         g_state.counters[host_calls_main].fetch_add(1, std::memory_order_relaxed);
-        if (timing()) {
-            frame.top = t_slot_depth++ == 0;
-            frame.start = ticks();
-        }
+    }
+    if (timing()) {
+        frame.top = t_slot_depth++ == 0;
+        frame.start = ticks();
     }
     return frame;
 }
 inline void slot_leave(const SlotFrame& frame) noexcept {
     if (!frame.start) return;
     const auto elapsed = ticks() - frame.start;
-    g_state.slot_ticks_main[frame.index].fetch_add(elapsed, std::memory_order_relaxed);
-    if (frame.top) g_state.counters[host_ticks_main_top].fetch_add(elapsed, std::memory_order_relaxed);
+    g_state.slot_ticks[frame.index].fetch_add(elapsed, std::memory_order_relaxed);
+    if (frame.main) {
+        g_state.slot_ticks_main[frame.index].fetch_add(elapsed, std::memory_order_relaxed);
+        if (frame.top) g_state.counters[host_ticks_main_top].fetch_add(elapsed, std::memory_order_relaxed);
+    }
     --t_slot_depth;
 }
 

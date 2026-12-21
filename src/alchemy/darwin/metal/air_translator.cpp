@@ -44,8 +44,14 @@ struct Api {
     void (*device_destroy)(DeviceHandle*);
     LibraryHandle* (*library_parse)(const std::uint8_t*, std::size_t);
     char* (*library_json)(const LibraryHandle*);
+    char* (*library_metadata_json)(const LibraryHandle*);
     void (*library_destroy)(LibraryHandle*);
+    DynamicLibraryHandle* (*dynamic_library_create)(const LibraryHandle*);
+    char* (*dynamic_library_install_name)(const DynamicLibraryHandle*);
+    void (*dynamic_library_destroy)(DynamicLibraryHandle*);
     PipelineHandle* (*pipeline_compile)(const DeviceHandle*, const LibraryHandle*, const char* descriptor_json);
+    PipelineHandle* (*pipeline_compile_with_dynamic_libraries)(const DeviceHandle*, const LibraryHandle*, const char* descriptor_json,
+                                                             const DynamicLibraryHandle* const* preloaded, std::size_t preloaded_count);
     char* (*pipeline_json)(const PipelineHandle*);
     const std::uint32_t* (*pipeline_spirv)(const PipelineHandle*, std::uint32_t stage, std::size_t* words);
     const std::uint8_t* (*pipeline_constant_blob)(const PipelineHandle*, std::uint32_t stage, std::size_t* size);
@@ -110,6 +116,17 @@ const Loaded& loaded() {
         resolve(a.plan_dispatch, "m2v_plan_dispatch");
         resolve(a.plan_draw, "m2v_plan_draw");
         resolve(a.plan_destroy, "m2v_plan_destroy");
+        // Optional ABI 1 additive extensions (dynamic libraries).
+        const auto resolve_optional = [&out](auto& slot, const char* name) {
+            if (!out.error.empty()) return;
+            if (const auto entry = host::gpu::air_translator_symbol(name))
+                slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(*entry);
+        };
+        resolve_optional(a.library_metadata_json, "m2v_library_metadata_json");
+        resolve_optional(a.dynamic_library_create, "m2v_dynamic_library_create");
+        resolve_optional(a.dynamic_library_install_name, "m2v_dynamic_library_install_name");
+        resolve_optional(a.dynamic_library_destroy, "m2v_dynamic_library_destroy");
+        resolve_optional(a.pipeline_compile_with_dynamic_libraries, "m2v_pipeline_compile_with_dynamic_libraries");
         return out;
     }();
     return result;
@@ -804,7 +821,7 @@ std::optional<std::vector<std::uint8_t>> normalize_legacy_metallib(std::span<con
 
 } // namespace
 
-Library::Library(std::span<const std::uint8_t> bytes) {
+Library::Library(std::span<const std::uint8_t> bytes) : bytes_(bytes.begin(), bytes.end()) {
     const auto& a = api();
     handle_ = a.library_parse(bytes.data(), bytes.size());
     if (!handle_) {
@@ -814,6 +831,13 @@ Library::Library(std::span<const std::uint8_t> bytes) {
     if (!handle_) fail(a, "m2v_library_parse");
     try {
         functions_ = take(a, a.library_json(handle_), "m2v_library_json");
+        if (a.library_metadata_json) {
+            const auto meta = take(a, a.library_metadata_json(handle_), "m2v_library_metadata_json");
+            if (const auto* ty = meta["type"].as_string()) dynamic_ = (*ty == "Dynamic");
+            if (const auto* name = meta["install_name"].as_string()) install_name_ = *name;
+            for (const auto& dep : meta["dependencies"].items())
+                if (const auto* s = dep.as_string()) dependencies_.push_back(*s);
+        }
     } catch (...) {
         a.library_destroy(handle_);
         throw;
@@ -832,12 +856,50 @@ const json::Value* Library::function(std::string_view name) const {
     return nullptr;
 }
 
+// ---- dynamic library -----------------------------------------------------------------
+
+DynamicLibrary::DynamicLibrary(std::shared_ptr<const Library> library) : library_(std::move(library)) {
+    const auto& a = api();
+    if (!a.dynamic_library_create || !a.dynamic_library_destroy)
+        throw TranslatorError("unavailable", "the loaded AIR translator does not export dynamic library APIs");
+    handle_ = a.dynamic_library_create(library_->handle());
+    if (!handle_) fail(a, "m2v_dynamic_library_create");
+    try {
+        if (a.dynamic_library_install_name) {
+            const auto name = take(a, a.dynamic_library_install_name(handle_), "m2v_dynamic_library_install_name");
+            if (const auto* s = name.as_string()) install_name_ = *s;
+        } else {
+            install_name_ = library_->install_name();
+        }
+    } catch (...) {
+        a.dynamic_library_destroy(handle_);
+        throw;
+    }
+}
+
+DynamicLibrary::~DynamicLibrary() {
+    if (handle_ && loaded().api.dynamic_library_destroy) loaded().api.dynamic_library_destroy(handle_);
+}
+
 // ---- pipeline ------------------------------------------------------------------------
 
-Pipeline::Pipeline(const TranslatorDevice& device, const Library& library, const json::Value& descriptor) {
+Pipeline::Pipeline(const TranslatorDevice& device, const Library& library, const json::Value& descriptor,
+                   std::span<const std::shared_ptr<const DynamicLibrary>> preloaded) {
     const auto& a = api();
-    handle_ = a.pipeline_compile(device.handle(), library.handle(), descriptor.dump().c_str());
-    if (!handle_) fail(a, "m2v_pipeline_compile");
+    if (!preloaded.empty()) {
+        if (!a.pipeline_compile_with_dynamic_libraries)
+            throw TranslatorError("unavailable", "the loaded AIR translator does not support preloaded dynamic libraries");
+        std::vector<const DynamicLibraryHandle*> handles;
+        handles.reserve(preloaded.size());
+        for (const auto& lib : preloaded)
+            if (lib && lib->handle()) handles.push_back(lib->handle());
+        handle_ = a.pipeline_compile_with_dynamic_libraries(device.handle(), library.handle(), descriptor.dump().c_str(),
+                                                            handles.data(), handles.size());
+        if (!handle_) fail(a, "m2v_pipeline_compile_with_dynamic_libraries");
+    } else {
+        handle_ = a.pipeline_compile(device.handle(), library.handle(), descriptor.dump().c_str());
+        if (!handle_) fail(a, "m2v_pipeline_compile");
+    }
     try {
         info_ = take(a, a.pipeline_json(handle_), "m2v_pipeline_json");
     } catch (...) {

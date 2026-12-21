@@ -709,7 +709,7 @@ bool platform_version_at_least(const transmute::CpuState& s, std::size_t base) {
     const auto major = static_cast<std::uint32_t>(s.x[base + 1]) & 0xffffU;
     const auto minor = static_cast<std::uint32_t>(s.x[base + 2]) & 0xffU;
     const auto patch = static_cast<std::uint32_t>(s.x[base + 3]) & 0xffU;
-    return (major << 16 | minor << 8 | patch) <= macos_packed_version;
+    return (major << 16 | minor << 8 | patch) <= effective_macos_packed_version();
 }
 } // namespace
 

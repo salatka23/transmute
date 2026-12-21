@@ -328,6 +328,246 @@ void test_fixtures() {
     }
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::cout << ", " << ms << " ms parallel (" << files.size() << " threads)\n";
+
+    // Regression tests for 128-bit integer lowering, 64-bit popcount (Vulkan 1.3
+    // requires 32-bit OpBitCount), null/physical/function pointer OpPhi/OpSelect,
+    // and loop-entry funneling without an in-region post-dominator.
+    {
+        const char* source = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void i128_and_popcount64(device ulong* in_masks [[buffer(0)]],
+                                device uint* out_counts [[buffer(1)]],
+                                uint tid [[thread_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    ulong m = in_masks[tid];
+    // 64-bit popcount lowers to two 32-bit OpBitCount instructions for Vulkan 1.3.
+    uint c = uint(popcount(m));
+    // Exercise 128-bit integer arithmetic/shifts/comparisons in LLVM IR.
+    using u128 = unsigned _BitInt(128);
+    u128 wide = ((u128(m) << 64) | u128(m ^ 0x5555555555555555ULL));
+    u128 shifted = (wide >> (lane & 63u)) ^ (u128(1) << (lane & 63u));
+    ulong lo = ulong(shifted);
+    ulong hi = ulong(shifted >> 64);
+    out_counts[tid] = c + uint(popcount(lo)) + uint(popcount(hi)) + (shifted > wide ? 1u : 0u);
+}
+
+kernel void pointer_phi_null_mix(device uint* a [[buffer(0)]],
+                                 device uint* b [[buffer(1)]],
+                                 device uint* out [[buffer(2)]],
+                                 uint tid [[thread_position_in_grid]]) {
+    uint local_a = tid + 1u;
+    uint local_b = tid + 2u;
+    device uint* dp = nullptr;
+    thread uint* tp = nullptr;
+    if ((tid & 1u) == 0u) {
+        dp = a + tid;
+        tp = &local_a;
+    } else if ((tid & 2u) != 0u) {
+        dp = b + tid;
+        tp = &local_b;
+    }
+    uint v = 0u;
+    if (dp != nullptr) v += *dp;
+    if (tp != nullptr) v += *tp;
+    out[tid] = v;
+}
+
+kernel void loop_funnel_no_rejoin(device uint* data [[buffer(0)]],
+                                  device uint* out [[buffer(1)]],
+                                  uint tid [[thread_position_in_grid]]) {
+    uint acc = 0u;
+    uint n = data[tid];
+    for (uint i = 0u; i < n; ++i) {
+        uint x = data[tid + i];
+        if (x == 0u) {
+            if ((i & 1u) != 0u) break;
+            acc += 3u;
+            continue;
+        }
+        uint j = 0u;
+        while (j < (x & 7u)) {
+            acc += data[tid + j];
+            if (acc > 1000u) return;
+            ++j;
+        }
+    }
+    out[tid] = acc;
+}
+)";
+        msl::CompileOptions opts;
+        opts.label = "codegen_regressions";
+        const auto reg = msl::compile(source, opts);
+        require(reg.success(), "codegen_regressions: " + msl::format_diagnostics(reg.diagnostics));
+        for (const auto* name : {"i128_and_popcount64", "pointer_phi_null_mix", "loop_funnel_no_rejoin"}) {
+            const auto& fn = function(reg, name);
+            validate_spirv(fn.spirv, std::string("codegen_regressions.") + name);
+        }
+    }
+
+    // Regression tests for native OpSwitch structurization (including inside loops
+    // with break/exit and loop-header switches), non-inlined __attribute__((noinline))
+    // helper calls (DontInline + Private stack sharing + recursion rejection),
+    // tagged Space::generic pointers (struct-stored generic pointers and
+    // [[function_constant]] pointers joined with device pointers), and
+    // workgroup-barrier grid-guard suppression.
+    {
+        const char* source = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+constant float fc_weight [[function_constant(0)]];
+
+__attribute__((noinline))
+static float noinline_helper(device const float* buf, thread float* acc, uint n) {
+    float sum = *acc;
+    for (uint i = 0u; i < n; ++i) {
+        sum += buf[i] * 0.5f;
+    }
+    *acc = sum;
+    return sum + 1.0f;
+}
+
+kernel void opswitch_in_loop(device const uint* ops [[buffer(0)]],
+                             device float* out [[buffer(1)]],
+                             uint tid [[thread_position_in_grid]]) {
+    float acc = 0.0f;
+    for (uint i = 0u; i < 64u; ++i) {
+        uint op = ops[tid * 64u + i];
+        switch (op) {
+            case 0u: acc += 1.0f; break;
+            case 1u: acc *= 2.0f; break;
+            case 2u: acc -= 0.5f; break;
+            case 3u: acc = sqrt(abs(acc)); break;
+            case 4u: acc = acc * acc + 1.0f; break;
+            case 5u: acc += float(i); break;
+            case 6u: acc = -acc; break;
+            case 7u: acc += 7.0f; break;
+            case 8u: acc *= 0.25f; break;
+            case 9u: goto done;
+            default: acc += 0.125f; break;
+        }
+        acc += 0.01f;
+    }
+done:
+    out[tid] = acc;
+}
+
+kernel void opswitch_loop_header(device const uint* states [[buffer(0)]],
+                                 device uint* out [[buffer(1)]],
+                                 uint tid [[thread_position_in_grid]]) {
+    uint s = states[tid];
+    uint acc = 0u;
+    for (;;) {
+        switch (s) {
+            case 0u: acc += 1u; s = 1u; continue;
+            case 1u: acc += 2u; s = 2u; continue;
+            case 2u: acc += 4u; s = 3u; continue;
+            case 3u: acc += 8u; s = 4u; continue;
+            case 4u: acc += 16u; s = 5u; continue;
+            case 5u: acc += 32u; s = 6u; continue;
+            case 6u: acc += 64u; s = 7u; continue;
+            case 7u: acc += 128u; s = 8u; continue;
+            case 8u: acc += 256u; s = 9u; continue;
+            default: out[tid] = acc; return;
+        }
+    }
+}
+
+kernel void noinline_call_and_stack(device const float* in [[buffer(0)]],
+                                    device float* out [[buffer(1)]],
+                                    uint tid [[thread_position_in_grid]]) {
+    float acc = float(tid);
+    float r = noinline_helper(in + tid * 4u, &acc, 4u);
+    out[tid] = r + acc;
+}
+
+struct GenericPtrHolder {
+    const float* ptr;
+};
+
+kernel void generic_pointer_tagged(device const float* dev_in [[buffer(0)]],
+                                   device float* out [[buffer(1)]],
+                                   uint tid [[thread_position_in_grid]]) {
+    float local_vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    GenericPtrHolder holder;
+    if ((tid & 1u) == 0u) {
+        holder.ptr = dev_in + tid;
+    } else {
+        holder.ptr = &local_vals[tid & 3u];
+    }
+    const float* fc_or_dev = ((tid & 2u) != 0u) ? &fc_weight : (dev_in + tid);
+    out[tid] = *holder.ptr + *fc_or_dev;
+}
+
+kernel void barrier_skips_grid_guard(device uint* out [[buffer(0)]],
+                                     threadgroup uint* tg [[threadgroup(0)]],
+                                     uint gid [[thread_position_in_grid]],
+                                     uint lid [[thread_position_in_threadgroup]]) {
+    tg[lid] = gid;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) out[gid] = tg[0];
+}
+)";
+        msl::CompileOptions opts;
+        opts.label = "structurize_and_lowering";
+        const auto res = msl::compile(source, opts);
+        require(res.success(), "structurize_and_lowering: " + msl::format_diagnostics(res.diagnostics));
+
+        const auto& sw_loop = function(res, "opswitch_in_loop");
+        validate_spirv(sw_loop.spirv, "structurize_and_lowering.opswitch_in_loop");
+        require(spirv_has_opcode(sw_loop.spirv, 251), "opswitch_in_loop emits native OpSwitch");
+
+        const auto& sw_hdr = function(res, "opswitch_loop_header");
+        validate_spirv(sw_hdr.spirv, "structurize_and_lowering.opswitch_loop_header");
+        require(spirv_has_opcode(sw_hdr.spirv, 251), "opswitch_loop_header emits native OpSwitch");
+
+        const auto& noinl = function(res, "noinline_call_and_stack");
+        validate_spirv(noinl.spirv, "structurize_and_lowering.noinline_call_and_stack");
+        require(spirv_has_opcode(noinl.spirv, 57), "noinline_call_and_stack emits OpFunctionCall");
+        bool has_dont_inline = false;
+        for (std::size_t i = 5; i < noinl.spirv.size();) {
+            const auto count = noinl.spirv[i] >> 16;
+            if (!count) break;
+            if ((noinl.spirv[i] & 0xffff) == 54 && count >= 5 && (noinl.spirv[i + 3] & 2u) != 0u)
+                has_dont_inline = true;
+            i += count;
+        }
+        require(has_dont_inline, "non-inlined helper emits OpFunction DontInline");
+
+        const auto& gen = function(res, "generic_pointer_tagged");
+        validate_spirv(gen.spirv, "structurize_and_lowering.generic_pointer_tagged");
+
+        const auto& bar = function(res, "barrier_skips_grid_guard");
+        validate_spirv(bar.spirv, "structurize_and_lowering.barrier_skips_grid_guard");
+        require(spirv_has_opcode(bar.spirv, 224), "barrier_skips_grid_guard emits OpControlBarrier");
+        bool has_push_constant = false;
+        for (std::size_t i = 5; i < bar.spirv.size();) {
+            const auto count = bar.spirv[i] >> 16;
+            if (!count) break;
+            if ((bar.spirv[i] & 0xffff) == 59 && count >= 4 && bar.spirv[i + 3] == 9u)
+                has_push_constant = true;
+            i += count;
+        }
+        require(!has_push_constant, "workgroup-barrier kernel suppresses push-constant grid guard");
+
+        // Recursive non-inlined helpers must fail cleanly with a diagnostic.
+        const auto rec = msl::compile(R"(
+#include <metal_stdlib>
+using namespace metal;
+__attribute__((noinline))
+static uint rec_fn(device uint* buf, uint n) {
+    if (n <= 1u) return buf[0];
+    return rec_fn(buf, n - 1u) + rec_fn(buf, n - 2u);
+}
+kernel void rec_entry(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+    out[tid] = rec_fn(out, tid + 2u);
+}
+)", {});
+        require(!rec.success() && msl::format_diagnostics(rec.diagnostics).find("recursive") != std::string::npos,
+                "recursive non-inlined helper is diagnosed cleanly: " + msl::format_diagnostics(rec.diagnostics));
+    }
 }
 
 // ---- corpus -----------------------------------------------------------------------------
@@ -1336,6 +1576,8 @@ fragment float4 dual_f(texture2d<float> c [[texture(0)]], depth2d<float> d [[tex
                 "ray_query acceleration_structure reflection");
         require(spirv_has_opcode(k.spirv, 4472) && spirv_has_opcode(k.spirv, 4473) && spirv_has_opcode(k.spirv, 4477),
                 "ray_query SPIR-V emits OpTypeRayQueryKHR, OpRayQueryInitializeKHR, OpRayQueryProceedKHR");
+        require(spirv_has_opcode(k.spirv, 6031) && !spirv_has_opcode(k.spirv, 6032),
+                "ray_query pure getters keep used ObjectToWorldKHR (6031) and DCE unused WorldToObjectKHR (6032)");
         // Nested argument buffer (pointer + inline) + bindless acceleration_structure + intersection_query.
         const auto rt_adv = msl::compile(
             "#include <metal_stdlib>\n"
@@ -1379,6 +1621,68 @@ fragment float4 dual_f(texture2d<float> c [[texture(0)]], depth2d<float> d [[tex
                 "nested argbuf and bindless acceleration_structure reflection");
         require(spirv_has_opcode(ka.spirv, 4475) && spirv_has_opcode(ka.spirv, 4476),
                 "intersection_query emits OpRayQueryGenerateIntersectionKHR and OpRayQueryConfirmIntersectionKHR");
+    }
+    {
+        // MetalRT: ray_data payloads, [[intersection(...)]] functions, bit-fields,
+        // intersection_function_table in argument buffer, and intersect(..., mask, ift, payload).
+        const auto rt_ift = msl::compile(
+            "#include <metal_stdlib>\n"
+            "#include <metal_raytracing>\n"
+            "using namespace metal;\n"
+            "using namespace metal::raytracing;\n"
+            "struct Params { float bias; };\n"
+            "struct TriPayload { uint skip_prim; uint flags : 3; };\n"
+            "struct BoxPayload { float hit_scale; };\n"
+            "struct PrimRes { bool accept [[accept_intersection]]; bool cont [[continue_search]]; };\n"
+            "struct BoxRes { bool accept [[accept_intersection]]; bool cont [[continue_search]]; float dist [[distance]]; };\n"
+            "[[intersection(triangle, triangle_data, instancing, extended_limits)]]\n"
+            "PrimRes isect_tri(constant Params& p [[buffer(1)]],\n"
+            "                  ray_data TriPayload& payload [[payload]],\n"
+            "                  uint inst [[instance_id]], uint uid [[user_instance_id]], uint prim [[primitive_id]]) {\n"
+            "    PrimRes r;\n"
+            "    r.accept = (prim + uid != payload.skip_prim) && (p.bias >= 0.0f) && (inst != 0xffffffffu);\n"
+            "    r.cont = true;\n"
+            "    return r;\n"
+            "}\n"
+            "[[intersection(bounding_box, triangle_data, instancing, extended_limits)]]\n"
+            "BoxRes isect_box(ray_data BoxPayload& payload [[payload]], float tmin [[min_distance]], float tmax [[max_distance]]) {\n"
+            "    BoxRes r;\n"
+            "    r.accept = tmin < tmax;\n"
+            "    r.cont = false;\n"
+            "    r.dist = (tmin + tmax) * 0.5f * payload.hit_scale;\n"
+            "    return r;\n"
+            "}\n"
+            "struct SceneArgs {\n"
+            "    device float* out [[id(0)]];\n"
+            "    instance_acceleration_structure tlas [[id(1)]];\n"
+            "    intersection_function_table<triangle_data, instancing, extended_limits> ift [[id(2)]];\n"
+            "};\n"
+            "kernel void trace_ift(constant SceneArgs& s [[buffer(0)]]) {\n"
+            "    ray r(float3(0.0f), float3(0.0f, 0.0f, 1.0f), 0.01f, 100.0f);\n"
+            "    intersector<triangle_data, instancing, extended_limits> isect;\n"
+            "    isect.force_opacity(forced_opacity::non_opaque);\n"
+            "    isect.set_geometry_cull_mode(geometry_cull_mode::bounding_box | geometry_cull_mode::curve);\n"
+            "    TriPayload tp{3u, 1u};\n"
+            "    auto h1 = isect.intersect(r, s.tlas, 0x100u, s.ift, tp);\n"
+            "    BoxPayload bp{1.0f};\n"
+            "    auto h2 = isect.intersect(r, s.tlas, s.ift, bp);\n"
+            "    s.out[0] = (h1.type == intersection_type::triangle ? h1.distance : 0.0f) + h2.distance;\n"
+            "}\n",
+            msl::CompileOptions{});
+        require(rt_ift.success(), "MetalRT intersection functions + IFT: " + msl::format_diagnostics(rt_ift.diagnostics));
+        const auto& tri_fn = function(rt_ift, "isect_tri");
+        const auto& box_fn = function(rt_ift, "isect_box");
+        const auto& k_ift = function(rt_ift, "trace_ift");
+        require(tri_fn.stage == Stage::intersection && tri_fn.spirv.empty(), "isect_tri reflects as Stage::intersection");
+        require(box_fn.stage == Stage::intersection && box_fn.spirv.empty(), "isect_box reflects as Stage::intersection");
+        validate_spirv(k_ift.spirv, "rt_ift.trace_ift");
+        const auto& sb = buffer(k_ift.reflection, 0);
+        using Resource = msl::BufferBinding::Argument::Resource;
+        require(k_ift.reflection.bindless && sb.arguments.size() == 3 &&
+                    sb.arguments[2].resource == Resource::intersection_function_table && sb.arguments[2].offset == 16,
+                "intersection_function_table argument buffer reflection");
+        require(spirv_has_opcode(k_ift.spirv, 6021),
+                "trace_ift emits OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR");
     }
     {
         // Metal 3 object + mesh shaders (SPV_EXT_mesh_shader).
@@ -1635,7 +1939,15 @@ void test_dump(const fs::path& directory) {
 int compile_command(int argc, char** argv) {
     const fs::path file = argv[2];
     // A dumped library compiles with its .options (macros, language) when present.
-    const auto options = dumped_options(file);
+    auto options = dumped_options(file);
+    if (argc > 4) {
+        std::string list = argv[4];
+        for (std::size_t at = 0; at < list.size();) {
+            const auto end = std::min(list.find(',', at), list.size());
+            if (end > at) options.entries.push_back(list.substr(at, end - at));
+            at = end + 1;
+        }
+    }
     const auto start = std::chrono::steady_clock::now();
     const auto result = msl::compile(read_file(file), options);
     const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();

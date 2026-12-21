@@ -180,6 +180,48 @@ void install_pac(const std::shared_ptr<Urls>& urls) {
         });
         s.x[0] = source;
     });
+
+    // CFRunLoopSourceRef CFNetworkExecuteProxyAutoConfigurationScript(CFStringRef proxyAutoConfigurationScript,
+    //     CFURLRef targetURL, CFProxyAutoConfigurationResultCallback cb, CFStreamClientContext *clientContext)
+    b->function(lib, "_CFNetworkExecuteProxyAutoConfigurationScript", [urls, b, request_class, perform](CpuState& s, GuestMemory& m) {
+        const auto script_text = b->maybe_text(s.x[0]);
+        const auto target = urls->parts(s.x[1]);
+        if (!script_text || !target || !s.x[2]) { s.x[0] = 0; return; }
+        auto state = std::make_shared<PacState>();
+        state->https = target->scheme == "https";
+        state->callback = s.x[2];
+        if (const auto context = s.x[3]) {
+            if (m.read64(context) != 0) security::fail("unsupported CFStreamClientContext version");
+            state->info = m.read64(context + 8);
+            const auto retain_info = m.read64(context + 16);
+            state->release_info = m.read64(context + 24);
+            if (state->info && retain_info) state->info = b->call_address(retain_info, std::array{state->info});
+        }
+        const auto request = b->objc.allocate(request_class);
+        static_cast<void>(b->objc.host_state<PacState>(request, [&] { return state; }));
+        const auto context = b->process.allocate_guest(80);
+        const std::array<Address, 10> fields{0, request, b->symbol(core, "_CFRetain"), b->symbol(core, "_CFRelease"), 0, 0, 0, 0, 0, perform};
+        for (std::size_t index = 0; index < fields.size(); ++index) m.write64(context + index * 8, fields[index]);
+        Address source{};
+        try { source = b->call(core, "_CFRunLoopSourceCreate", {0, 0, context}); }
+        catch (...) { b->process.release_guest(context); b->release(request); throw; }
+        b->process.release_guest(context);
+        b->release(request);
+        state->source = source;
+        const auto held = b->retain(source);
+        const auto worker = b->call(security::libsystem_library, "_dispatch_get_global_queue", {0, 0});
+        b->dispatch_async(worker, [b, state, held] {
+            {
+                std::lock_guard lock(state->mutex);
+                // No host JS PAC evaluator for raw script strings: report DIRECT (kCFProxyTypeNone).
+                state->proxies = std::vector<Proxy>{};
+                state->done = true;
+            }
+            static_cast<void>(b->call(core, "_CFRunLoopSourceSignal", {held}));
+            b->release(held);
+        });
+        s.x[0] = source;
+    });
 }
 
 } // namespace alchemy::gui::network

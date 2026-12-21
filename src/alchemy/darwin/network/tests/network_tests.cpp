@@ -713,6 +713,26 @@ void test_proxy_auto_configuration(Fixture& f) {
         static_cast<void>(f.core("_CFRunLoopRemoveSource", {loop, source, mode}));
         static_cast<void>(f.core("_CFRelease", {source}));
     };
+    // CFNetworkExecuteProxyAutoConfigurationScript (in-memory script string).
+    {
+        require(f.call(lib, "_CFNetworkExecuteProxyAutoConfigurationScript", {0, f.url("https://example.com/"), callback, 0}) == 0,
+                "CFNetworkExecuteProxyAutoConfigurationScript rejects NULL script");
+        result = {};
+        const auto script_src = f.call(lib, "_CFNetworkExecuteProxyAutoConfigurationScript",
+                                       {f.string("function FindProxyForURL(url, host) { return \"DIRECT\"; }"),
+                                        f.url("https://example.com/"), callback, 0});
+        require(script_src != 0, "CFNetworkExecuteProxyAutoConfigurationScript returns a run loop source");
+        static_cast<void>(f.core("_CFRunLoopAddSource", {loop, script_src, mode}));
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!result.done) {
+            require(std::chrono::steady_clock::now() < until, "timed out waiting for PAC script callback");
+            static_cast<void>(f.call_d0(core, "_CFRunLoopRunInMode", {mode, 1}, 0.1));
+        }
+        static_cast<void>(f.core("_CFRunLoopRemoveSource", {loop, script_src, mode}));
+        static_cast<void>(f.core("_CFRelease", {script_src}));
+        require(result.error == 0 && result.entries == std::vector<std::string>{"kCFProxyTypeNone"},
+                "CFNetworkExecuteProxyAutoConfigurationScript reports DIRECT");
+    }
     run(server.url(), "https://www.example.com/x");
     const std::vector<std::string> expected{"kCFProxyTypeHTTPS proxy.example:3128", "kCFProxyTypeHTTPS backup.example:8080"};
     if (result.error != 0 && result.entries.empty()) {

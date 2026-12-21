@@ -80,8 +80,9 @@ struct Value {
     const Type* type{};
     std::string name;
 
-    // constant_int (zero-extended bits), constant_fp (as double).
+    // constant_int (zero-extended bits; int_value_hi holds bits 64..127 for i128), constant_fp (as double).
     std::uint64_t int_value{};
+    std::uint64_t int_value_hi{};
     double fp_value{};
     // constant_aggregate elements / constant_expr and instruction operands.
     std::vector<Value*> operands;
@@ -150,7 +151,7 @@ public:
     const Type* pointer(std::uint32_t address_space);
     const Type* vector(const Type* element, std::uint64_t count);
     const Type* array(const Type* element, std::uint64_t count);
-    Value* constant_int(const Type* type, std::uint64_t value);
+    Value* constant_int(const Type* type, std::uint64_t value, std::uint64_t hi = 0);
     Value* constant_fp(const Type* type, double value);
     Value* special(Value::Kind kind, const Type* type);
 

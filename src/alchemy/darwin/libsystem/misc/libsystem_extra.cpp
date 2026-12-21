@@ -1306,8 +1306,9 @@ void install_identity(const std::shared_ptr<State>& state) {
         const auto count = static_cast<std::uint32_t>(s.x[0]);
         if (count > 64) return std::uint64_t{0};
         if (count) validate(m, s.x[1], count * 8ULL, false);
+        const auto packed = effective_macos_packed_version();
         for (std::uint32_t index = 0; index < count; ++index)
-            if (m.read32(s.x[1] + index * 8ULL) == 1) return static_cast<std::uint64_t>(m.read32(s.x[1] + index * 8ULL + 4) <= macos_packed_version);
+            if (m.read32(s.x[1] + index * 8ULL) == 1) return static_cast<std::uint64_t>(m.read32(s.x[1] + index * 8ULL + 4) <= packed);
         return std::uint64_t{0};
     });
     // libmacho section lookup (getsectiondata(3)) over a loaded 64-bit image:

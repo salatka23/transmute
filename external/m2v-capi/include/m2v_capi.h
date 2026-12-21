@@ -28,6 +28,7 @@ extern "C" {
 
 typedef struct M2vDevice M2vDevice;
 typedef struct M2vLibrary M2vLibrary;
+typedef struct M2vDynamicLibrary M2vDynamicLibrary;
 typedef struct M2vPipeline M2vPipeline;
 typedef struct M2vPlan M2vPlan;
 /* PFN_vkGetInstanceProcAddr, without requiring vulkan.h. */
@@ -56,7 +57,15 @@ void m2v_device_destroy(M2vDevice* device);
 M2vLibrary* m2v_library_parse(const uint8_t* bytes, size_t size);
 /* [{"name", "stage", "constants": [{"name", "index", "type" (MTLDataType), "required"}]}] */
 char* m2v_library_json(const M2vLibrary* library);
+/* {"type": "Executable"|"Dynamic", "install_name": string|null, "dependencies": [string]} */
+char* m2v_library_metadata_json(const M2vLibrary* library);
 void m2v_library_destroy(M2vLibrary* library);
+
+/* Dynamic library (MTLDynamicLibrary) created from a dynamic MTLLibrary. */
+M2vDynamicLibrary* m2v_dynamic_library_create(const M2vLibrary* library);
+/* Serialized JSON string of the dynamic library's install name. */
+char* m2v_dynamic_library_install_name(const M2vDynamicLibrary* library);
+void m2v_dynamic_library_destroy(M2vDynamicLibrary* library);
 
 /* Compiles a pipeline.
  *   compute: {"kind": "compute", "function", "constants", "stage_input",
@@ -72,6 +81,11 @@ void m2v_library_destroy(M2vLibrary* library);
  * "stage_input" and "vertex_descriptor" are serialized metal2vulkan descriptors; "variant" is a
  * plan's "variant", to compile the variant it asks for. */
 M2vPipeline* m2v_pipeline_compile(const M2vDevice* device, const M2vLibrary* library, const char* descriptor_json);
+/* Compiles a pipeline with preloaded dynamic libraries (MTLDynamicLibrary). */
+M2vPipeline* m2v_pipeline_compile_with_dynamic_libraries(const M2vDevice* device, const M2vLibrary* library,
+                                                         const char* descriptor_json,
+                                                         const M2vDynamicLibrary* const* preloaded,
+                                                         size_t preloaded_count);
 /* {"kind", "key", "stages": [{"stage", "entry_point", "words", "specialization",
  *  "required_subgroup_size", "stage_flags", "constant_blob"}], "layout", "interface",
  *  "dependencies", "variant_bits", for a compute pipeline "metal_info" (maxTotalThreadsPerThreadgroup,

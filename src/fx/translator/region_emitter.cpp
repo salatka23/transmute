@@ -1673,8 +1673,8 @@ Label RegionEmitter::taken_label(std::int32_t taken, FlagsState state) {
         return label_of(taken);
     }
     if (t.leader) edge_cache(taken, true);
-    if (needs_edge_materialize(taken)) return add_stub(Stub::K::edge, state, 0, 0, taken);
     if (t.inherit_flags) inherited_[taken] = state;
+    if (needs_edge_materialize(taken)) return add_stub(Stub::K::edge, state, 0, 0, taken);
     return label_of(taken);
 }
 

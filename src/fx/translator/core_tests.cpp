@@ -1008,3 +1008,36 @@ FX_TEST(core_tiered_execution_matches_oracle) {
     FX_CHECK(tier_ups > 0);
     r.machine.options = saved;
 }
+
+// Conditional branch with live host flags entering a hoisted-pin loop whose
+// entry edge flushes dirty cached registers: inherited host flags must reach
+// the taken target instead of reading stale ctx->nzcv.
+FX_TEST(core_flags_inherited_across_pin_flush_branch) {
+    auto& r = runner();
+    using namespace a64;
+    for (unsigned k = 0; k < 16; ++k) {
+        auto ctx = r.context(98500 + k);
+        ctx.x[1] = (k % 4 == 0) ? 10 : (k % 4 == 1 ? 5 : 20);
+        ctx.x[2] = 10;
+        ctx.x[3] = 3 + (k % 4);   // inner loop count
+        ctx.x[19] = 100 + k;
+        // Dirty unpinned registers before a branch with live CMP flags into a
+        // hot loop that hoists pinned registers, where the loop header consumes
+        // the incoming flags via CSEL/CSET.
+        const std::vector<std::uint32_t> prog = {
+            add_imm(true, false, false, 4, 4, 7),            // 0 add x4, x4, #7 (dirty unpinned)
+            add_imm(true, false, false, 5, 5, 11),           // 1 add x5, x5, #11 (dirty unpinned)
+            add_imm(true, false, false, 6, 6, 13),           // 2 add x6, x6, #13 (dirty unpinned)
+            add_shift(true, true, true, 0, 2, 0, 1, 31),     // 3 cmp x1, x2 (live host flags)
+            bcond(1, 2),                                     // 4 b.ne loop_hdr (6) - inherits flags across flush
+            add_imm(true, false, false, 19, 19, 1),          // 5 fallthrough: x19 += 1 (flags stay live)
+            csel(true, false, 4, 11, 0, 5, 7),               // 6 loop_hdr: csel x7, x5, x4, lt (consumes inherited flags)
+            add_shift(true, false, false, 0, 7, 0, 19, 19),  // 7 add x19, x19, x7 (pinned in loop)
+            add_imm(true, false, false, 19, 19, 3),          // 8 add x19, x19, #3
+            add_shift(true, false, false, 0, 6, 0, 19, 19),  // 9 add x19, x19, x6
+            add_imm(true, true, true, 3, 3, 1),              // 10 subs x3, x3, #1 (sets flags for back-edge)
+            bcond(1, -5),                                    // 11 b.ne loop_hdr (6)
+        };
+        r.run(prog, ctx, "flags_across_pin_flush " + std::to_string(k));
+    }
+}

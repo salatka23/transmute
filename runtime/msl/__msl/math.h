@@ -309,6 +309,23 @@ inline uint pack_float_to_unorm10a2(float4 x) {
 inline uint pack_half_to_unorm10a2(half4 x) { return pack_float_to_unorm10a2(float4(x)); }
 
 // ---- matrix functions ------------------------------------------------------------------
+// Cubic Catmull-Rom spline evaluation (MSL 3.1 / curve intersection).
+template<typename T>
+inline T catmull_rom(float u, T p0, T p1, T p2, T p3) {
+    const float u2 = u * u;
+    const float u3 = u2 * u;
+    return 0.5f * ((2.0f * p1) + (-p0 + p2) * u +
+                   (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * u2 +
+                   (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * u3);
+}
+template<typename T>
+inline T catmull_rom_derivative(float u, T p0, T p1, T p2, T p3) {
+    const float u2 = u * u;
+    return 0.5f * ((-p0 + p2) +
+                   (4.0f * p0 - 10.0f * p1 + 8.0f * p2 - 2.0f * p3) * u +
+                   (-3.0f * p0 + 9.0f * p1 - 9.0f * p2 + 3.0f * p3) * u2);
+}
+
 template<typename T, int C, int R> inline matrix<T, R, C> transpose(matrix<T, C, R> m) {
     matrix<T, R, C> r;
     for (int c = 0; c < C; ++c)

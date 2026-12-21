@@ -16,8 +16,10 @@
 #include "alchemy/msl/compiler.hpp"
 #include "llvm_ir.hpp"
 #include "rewriter.hpp"
+#include "structurize.hpp"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace alchemy::msl::detail {
@@ -28,8 +30,11 @@ struct LowerResult {
     std::vector<Diagnostic> diagnostics;   // errors name the unsupported construct
 };
 
+using StructuredCache = std::unordered_map<ir::Function*, StructuredCfg>;
+
 [[nodiscard]] LowerResult lower(ir::Module& module, const EntryPoint& entry,
-    const std::vector<FunctionConstantDecl>& constants, const CompileOptions& options);
+    const std::vector<FunctionConstantDecl>& constants, const CompileOptions& options,
+    StructuredCache* structured_cache = nullptr);
 
 // Builds a Reflection::types entry from an MSL type spelling.
 std::uint32_t add_reflection_type(Reflection& reflection, const TypeSpelling& spelling);

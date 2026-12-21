@@ -1,6 +1,8 @@
 #include "structurize.hpp"
+#include "prelude.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -8,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 // Structurizer (owner: A6). See structurize.hpp.
 namespace alchemy::msl::detail {
@@ -27,12 +30,31 @@ public:
     Structurizer(ir::Module& module, Function& function) : m_(module), f_(function) {}
 
     StructuredCfg run() {
-        lower_switches();
+        const bool timing = !detail::environment("ALCHEMY_MSL_TIMING").empty();
+        auto t0 = std::chrono::steady_clock::now();
+        auto mark = [&](const char* stage) {
+            if (!timing) return;
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (ms >= 50.0) std::fprintf(stderr, "alchemy-msl structurize[%s]: %s=%.1fms (blocks=%zu)\n", f_.name.c_str(), stage, ms, f_.blocks.size());
+            t0 = t1;
+        };
+        normalise_switches();
         normalise_branches();
         remove_unreachable();
+        mark("prep");
         canonicalise_loops();
-        duplicate_shared_tails();
+        split_switch_loop_headers();
+        mark("loops");
+        const auto dup_rounds = duplicate_shared_tails();
+        if (timing) {
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (ms >= 50.0) std::fprintf(stderr, "alchemy-msl structurize[%s]: dup=%.1fms (blocks=%zu, rounds=%d)\n", f_.name.c_str(), ms, f_.blocks.size(), dup_rounds);
+            t0 = t1;
+        }
         structure_selections();
+        mark("sel");
         analyse();
         StructuredCfg result;
         result.order = rpo_;
@@ -47,6 +69,7 @@ public:
         }
         result.merges = merges_;
         result.demoted = find_demotions();
+        mark("demote");
         result.clone_of = clone_of_;
         return result;
     }
@@ -55,13 +78,25 @@ private:
     ir::Module& m_;
     Function& f_;
     std::map<BasicBlock*, Merge> merges_;
+    std::unordered_set<BasicBlock*> claimed_blocks_;
+    std::unordered_map<BasicBlock*, std::vector<BasicBlock*>> merge_to_headers_;
     std::vector<BasicBlock*> rpo_;
-    std::unordered_map<BasicBlock*, int> index_;     // RPO index
-    std::vector<int> idom_;                           // by RPO index
+    std::unordered_map<BasicBlock*, int> index_;     // RPO index (plus incremental join blocks)
+    std::vector<int> idom_;                           // by index_
+    std::vector<int> dom_in_, dom_out_;               // Euler tour for O(1) dominates()
+    std::size_t base_dom_n_{};                        // indices >= base_dom_n_ are incremental leaf joins
+    void record_merge(BasicBlock* header, Merge m) {
+        if (m.merge) {
+            claimed_blocks_.insert(m.merge);
+            merge_to_headers_[m.merge].push_back(header);
+        }
+        if (m.continue_target) claimed_blocks_.insert(m.continue_target);
+        merges_[header] = m;
+    }
     std::uint32_t counter_{};
     std::uint64_t generation_{};                      // bumped on every CFG edit
     // ALCHEMY_MSL_STRUCTURIZE_TRACE: one stderr line per tail duplication / funnel.
-    const bool trace_ = std::getenv("ALCHEMY_MSL_STRUCTURIZE_TRACE") != nullptr;
+    const bool trace_ = !detail::environment("ALCHEMY_MSL_STRUCTURIZE_TRACE").empty();
     void cfg_changed() {
         f_.compute_cfg();
         ++generation_;
@@ -116,7 +151,8 @@ private:
 
     // Routes the edges preds -> target through a new block; phi entries of
     // target from those preds merge into phis of the new block.
-    BasicBlock* redirect(const std::vector<BasicBlock*>& preds, BasicBlock* target, const std::string& hint) {
+    BasicBlock* redirect(const std::vector<BasicBlock*>& preds, BasicBlock* target, const std::string& hint,
+                         bool recompute_cfg = true) {
         auto* block = new_block(hint);
         for (auto* pred : preds) replace_target(pred, target, block);
         std::vector<Value*> new_phis;
@@ -148,99 +184,197 @@ private:
         }
         block->instructions = new_phis;
         add_branch(block, target);
-        cfg_changed();
+        if (recompute_cfg) {
+            cfg_changed();
+        } else {
+            std::unordered_set<BasicBlock*> pred_set(preds.begin(), preds.end());
+            block->predecessors.clear();
+            for (auto* pred : preds) {
+                for (auto*& s : pred->successors) if (s == target) s = block;
+                if (std::find(block->predecessors.begin(), block->predecessors.end(), pred) == block->predecessors.end())
+                    block->predecessors.push_back(pred);
+            }
+            block->successors = {target};
+            target->predecessors.erase(
+                std::remove_if(target->predecessors.begin(), target->predecessors.end(),
+                               [&](BasicBlock* p) { return pred_set.count(p) != 0; }),
+                target->predecessors.end());
+            target->predecessors.push_back(block);
+        }
         return block;
     }
 
     // ---- preparation ------------------------------------------------------------------------
-    void lower_switches() {
+    static bool is_selection_term(const Value* t) {
+        return (t->op == Opcode::br && t->targets.size() == 2) || t->op == Opcode::switch_;
+    }
+
+    static void dedup_switch_phis(BasicBlock* block, const std::set<BasicBlock*>& targets) {
+        for (auto* target : targets) {
+            for (auto* v : target->instructions) {
+                if (!is_phi(v)) break;
+                bool seen = false;
+                for (std::size_t i = 0; i < v->targets.size();) {
+                    if (v->targets[i] != block) { ++i; continue; }
+                    if (seen) {
+                        v->operands.erase(v->operands.begin() + static_cast<std::ptrdiff_t>(i));
+                        v->targets.erase(v->targets.begin() + static_cast<std::ptrdiff_t>(i));
+                        continue;
+                    }
+                    seen = true;
+                    ++i;
+                }
+            }
+        }
+    }
+
+    // Lower a single switch block into a linear conditional-branch chain.
+    void lower_one_switch(BasicBlock* block) {
+        auto* sw = terminator(block);
+        if (sw->op != Opcode::switch_) return;
+        block->instructions.pop_back();
+        auto* value = sw->operands[0];
+        auto* fallback = sw->targets[0];
+        auto* current = block;
+        const auto cases = sw->operands.size() - 1;
+        if (cases == 0) {
+            add_branch(block, fallback);
+            cfg_changed();
+            return;
+        }
+        std::map<Value*, Value*> incoming;   // phi -> value from block
+        std::set<BasicBlock*> targets(sw->targets.begin(), sw->targets.end());
+        for (auto* target : targets) {
+            for (auto* v : target->instructions) {
+                if (!is_phi(v)) break;
+                for (std::size_t i = 0; i < v->targets.size();) {
+                    if (v->targets[i] != block) { ++i; continue; }
+                    incoming.emplace(v, v->operands[i]);
+                    v->operands.erase(v->operands.begin() + static_cast<std::ptrdiff_t>(i));
+                    v->targets.erase(v->targets.begin() + static_cast<std::ptrdiff_t>(i));
+                }
+            }
+        }
+        std::vector<std::pair<BasicBlock*, std::vector<Value*>>> groups;
+        for (std::size_t c = 0; c < cases; ++c) {
+            auto* target = sw->targets[c + 1];
+            if (target == fallback) continue;
+            auto found = std::find_if(groups.begin(), groups.end(), [&](auto& g) { return g.first == target; });
+            if (found == groups.end()) groups.push_back({target, {sw->operands[c + 1]}});
+            else found->second.push_back(sw->operands[c + 1]);
+        }
+        if (!groups.empty() && fallback->instructions.size() == 1 &&
+            fallback->instructions.front()->op == Opcode::unreachable) {
+            fallback = groups.back().first;
+            groups.pop_back();
+        }
+        std::set<BasicBlock*> chain = {block};
+        if (groups.empty()) add_branch(block, fallback);
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            auto* target = groups[g].first;
+            Value* compare = nullptr;
+            for (auto* constant : groups[g].second) {
+                auto* equal = add_compare(current, value, constant);
+                if (!compare) {
+                    compare = equal;
+                    continue;
+                }
+                auto* either = new_instruction(current, Opcode::or_, m_.integer(1));
+                either->operands = {compare, equal};
+                current->instructions.push_back(either);
+                compare = either;
+            }
+            BasicBlock* next = g + 1 < groups.size() ? new_block("switch") : fallback;
+            add_conditional(current, compare, target, next);
+            current = next;
+            if (g + 1 < groups.size()) chain.insert(next);
+        }
+        cfg_changed();
+        for (auto* target : targets) {
+            for (auto* v : target->instructions) {
+                if (!is_phi(v)) break;
+                const auto found = incoming.find(v);
+                if (found == incoming.end()) throw std::logic_error("switch target phi without an entry for the switch");
+                std::set<BasicBlock*> added;
+                for (auto* pred : target->predecessors) {
+                    if (!chain.count(pred) || !added.insert(pred).second) continue;
+                    v->operands.push_back(found->second);
+                    v->targets.push_back(pred);
+                }
+            }
+        }
+    }
+
+    // Keep native SPIR-V OpSwitch whenever possible (huge multi-way switches
+    // stay depth-1 instead of becoming deep nested if-else chains).
+    void normalise_switches() {
         const auto blocks = f_.blocks;
         for (auto* block : blocks) {
             auto* sw = terminator(block);
             if (sw->op != Opcode::switch_) continue;
-            block->instructions.pop_back();
-            auto* value = sw->operands[0];
-            auto* fallback = sw->targets[0];
-            auto* current = block;
-            const auto cases = sw->operands.size() - 1;
-            if (cases == 0) {
-                add_branch(block, fallback);
+            const auto* sel_ty = sw->operands[0]->type;
+            if (!sel_ty || !sel_ty->is_int() || sel_ty->bits == 1 || sel_ty->bits > 64) {
+                lower_one_switch(block);
                 continue;
             }
-            // Every target's phis take one value from `block` (LLVM repeats
-            // the entry once per case edge, all with the same value). Take
-            // those entries out; they come back once per chain block that
-            // branches to the target.
-            std::map<Value*, Value*> incoming;   // phi -> value from block
-            std::set<BasicBlock*> targets(sw->targets.begin(), sw->targets.end());
-            for (auto* target : targets) {
-                for (auto* v : target->instructions) {
-                    if (!is_phi(v)) break;
-                    for (std::size_t i = 0; i < v->targets.size();) {
-                        if (v->targets[i] != block) { ++i; continue; }
-                        incoming.emplace(v, v->operands[i]);
-                        v->operands.erase(v->operands.begin() + static_cast<std::ptrdiff_t>(i));
-                        v->targets.erase(v->targets.begin() + static_cast<std::ptrdiff_t>(i));
-                    }
-                }
+            std::set<BasicBlock*> all_targets(sw->targets.begin(), sw->targets.end());
+            dedup_switch_phis(block, all_targets);
+            // Strip cases whose target already equals the default target.
+            auto* fallback = sw->targets[0];
+            std::vector<Value*> new_ops = {sw->operands[0]};
+            std::vector<BasicBlock*> new_targets = {fallback};
+            for (std::size_t c = 1; c < sw->operands.size(); ++c) {
+                if (sw->targets[c] == fallback) continue;
+                new_ops.push_back(sw->operands[c]);
+                new_targets.push_back(sw->targets[c]);
             }
-            // One chain block per distinct case target, testing all of its
-            // values at once (cases sharing a target would otherwise enter it
-            // from several chain blocks, which a loop after it cannot take);
-            // cases that go to the default target need no test.
-            std::vector<std::pair<BasicBlock*, std::vector<Value*>>> groups;
-            for (std::size_t c = 0; c < cases; ++c) {
-                auto* target = sw->targets[c + 1];
-                if (target == fallback) continue;
-                auto found = std::find_if(groups.begin(), groups.end(), [&](auto& g) { return g.first == target; });
-                if (found == groups.end()) groups.push_back({target, {sw->operands[c + 1]}});
-                else found->second.push_back(sw->operands[c + 1]);
-            }
-            // An unreachable default (an exhaustive switch): the last case
-            // needs no test. Otherwise its edge into a dead end would keep the
-            // chain's selections from merging where the cases join.
-            if (!groups.empty() && fallback->instructions.size() == 1 &&
+            // Exhaustive switch with an unreachable default: promote one case target to default.
+            if (new_targets.size() > 1 && fallback->instructions.size() == 1 &&
                 fallback->instructions.front()->op == Opcode::unreachable) {
-                fallback = groups.back().first;
-                groups.pop_back();
-            }
-            std::set<BasicBlock*> chain = {block};
-            if (groups.empty()) add_branch(block, fallback);
-            for (std::size_t g = 0; g < groups.size(); ++g) {
-                auto* target = groups[g].first;
-                Value* compare = nullptr;
-                for (auto* constant : groups[g].second) {
-                    auto* equal = add_compare(current, value, constant);
-                    if (!compare) {
-                        compare = equal;
-                        continue;
-                    }
-                    auto* either = new_instruction(current, Opcode::or_, m_.integer(1));
-                    either->operands = {compare, equal};
-                    current->instructions.push_back(either);
-                    compare = either;
+                auto* promoted = new_targets.back();
+                std::vector<Value*> ops2 = {sw->operands[0]};
+                std::vector<BasicBlock*> tgts2 = {promoted};
+                for (std::size_t c = 1; c < new_ops.size(); ++c) {
+                    if (new_targets[c] == promoted) continue;
+                    ops2.push_back(new_ops[c]);
+                    tgts2.push_back(new_targets[c]);
                 }
-                BasicBlock* next = g + 1 < groups.size() ? new_block("switch") : fallback;
-                add_conditional(current, compare, target, next);
-                current = next;
-                if (g + 1 < groups.size()) chain.insert(next);
+                new_ops = std::move(ops2);
+                new_targets = std::move(tgts2);
             }
-            cfg_changed();
-            for (auto* target : targets) {
-                for (auto* v : target->instructions) {
-                    if (!is_phi(v)) break;
-                    const auto found = incoming.find(v);
-                    if (found == incoming.end()) throw std::logic_error("switch target phi without an entry for the switch");
-                    std::set<BasicBlock*> added;
-                    for (auto* pred : target->predecessors) {
-                        if (!chain.count(pred) || !added.insert(pred).second) continue;
-                        v->operands.push_back(found->second);
-                        v->targets.push_back(pred);
-                    }
-                }
+            sw->operands = std::move(new_ops);
+            sw->targets = std::move(new_targets);
+            // Degenerate 0-case or 1-case switches lower to plain br.
+            if (sw->targets.size() <= 2) {
+                lower_one_switch(block);
             }
         }
         cfg_changed();
+    }
+
+    // SPIR-V OpLoopMerge may only precede OpBranch or OpBranchConditional, never OpSwitch.
+    // Split any loop header ending in a switch into [phis + br body] -> [non-phis + switch].
+    void split_switch_loop_headers() {
+        bool any = false;
+        for (auto& [header, merge] : merges_) {
+            if (merge.kind != Merge::Kind::loop) continue;
+            if (terminator(header)->op != Opcode::switch_) continue;
+            auto* body = new_block("loopsw");
+            std::size_t first_non_phi = 0;
+            while (first_non_phi < header->instructions.size() && is_phi(header->instructions[first_non_phi]))
+                ++first_non_phi;
+            for (std::size_t i = first_non_phi; i < header->instructions.size(); ++i) {
+                auto* v = header->instructions[i];
+                v->parent = body;
+                body->instructions.push_back(v);
+            }
+            header->instructions.resize(first_non_phi);
+            const std::set<BasicBlock*> succs(header->successors.begin(), header->successors.end());
+            for (auto* s : succs) rename_incoming(s, header, body);
+            add_branch(header, body);
+            any = true;
+        }
+        if (any) cfg_changed();
     }
 
     void normalise_branches() {
@@ -302,8 +436,10 @@ private:
         cfg_changed();
         rpo_.clear();
         index_.clear();
-        std::set<BasicBlock*> visited;
+        std::unordered_set<BasicBlock*> visited;
+        visited.reserve(f_.blocks.size());
         std::vector<BasicBlock*> post;
+        post.reserve(f_.blocks.size());
         std::vector<std::pair<BasicBlock*, std::size_t>> stack = {{f_.blocks.front(), 0}};
         visited.insert(f_.blocks.front());
         while (!stack.empty()) {
@@ -337,6 +473,29 @@ private:
                 }
             }
         }
+        // Euler tour over the dominator tree for O(1) dominates().
+        const std::size_t n = rpo_.size();
+        base_dom_n_ = n;
+        std::vector<std::vector<int>> children(n);
+        for (std::size_t i = 1; i < n; ++i)
+            if (idom_[i] >= 0) children[static_cast<std::size_t>(idom_[i])].push_back(static_cast<int>(i));
+        dom_in_.assign(n, 0);
+        dom_out_.assign(n, 0);
+        int timer = 0;
+        std::vector<std::pair<int, std::size_t>> dfs = {{0, 0}};
+        dom_in_[0] = ++timer;
+        while (!dfs.empty()) {
+            auto& [u, idx] = dfs.back();
+            const auto& ch = children[static_cast<std::size_t>(u)];
+            if (idx < ch.size()) {
+                const int v = ch[idx++];
+                dom_in_[static_cast<std::size_t>(v)] = ++timer;
+                dfs.push_back({v, 0});
+            } else {
+                dom_out_[static_cast<std::size_t>(u)] = timer;
+                dfs.pop_back();
+            }
+        }
     }
     int intersect(int a, int b) const {
         while (a != b) {
@@ -346,14 +505,17 @@ private:
         return a;
     }
     bool dominates(BasicBlock* a, BasicBlock* b) const {
+        if (a == b) return true;
         const auto ia = index_.find(a), ib = index_.find(b);
         if (ia == index_.end() || ib == index_.end()) return false;
-        int x = ib->second;
-        while (true) {
-            if (x == ia->second) return true;
-            if (x == 0) return false;
-            x = idom_[x];
+        auto u = static_cast<std::size_t>(ia->second), v = static_cast<std::size_t>(ib->second);
+        if (u >= base_dom_n_) return false;
+        while (v >= base_dom_n_) {
+            const int p = idom_[v];
+            if (p < 0) return false;
+            v = static_cast<std::size_t>(p);
         }
+        return dom_in_[u] <= dom_in_[v] && dom_out_[v] <= dom_out_[u];
     }
 
     struct Loop {
@@ -401,48 +563,69 @@ private:
         return loops;
     }
 
+    void register_leaf(BasicBlock* block, BasicBlock* dom_parent) {
+        const auto it = index_.find(dom_parent);
+        const int parent_idx = it != index_.end() ? it->second : 0;
+        const int idx = static_cast<int>(idom_.size());
+        index_[block] = idx;
+        idom_.push_back(parent_idx);
+    }
+
     // ---- loops ----------------------------------------------------------------------------
     void canonicalise_loops() {
-        std::set<BasicBlock*> done;
-        while (true) {
-            analyse();
-            auto loops = find_loops();
-            // Equal-sized loops can share an exit and a preheader. Their
-            // processing order determines the order of incoming phi edges.
-            std::sort(loops.begin(), loops.end(), [&](const Loop& a, const Loop& b) {
-                if (a.body.size() != b.body.size()) return a.body.size() < b.body.size();
-                return index_.at(a.header) < index_.at(b.header);
-            });
-            const Loop* pick = nullptr;
-            for (const auto& loop : loops) if (!done.count(loop.header)) { pick = &loop; break; }
-            if (!pick) return;
-            done.insert(pick->header);
-            canonicalise(*pick);
-        }
+        analyse();
+        auto loops = find_loops();
+        if (loops.empty()) return;
+        // Equal-sized loops can share an exit and a preheader. Their
+        // processing order determines the order of incoming phi edges.
+        std::sort(loops.begin(), loops.end(), [&](const Loop& a, const Loop& b) {
+            if (a.body.size() != b.body.size()) return a.body.size() < b.body.size();
+            return index_.at(a.header) < index_.at(b.header);
+        });
+        for (const auto& loop : loops) canonicalise(loop);
+        cfg_changed();
     }
 
     void canonicalise(const Loop& loop) {
         auto* header = loop.header;
         // 1. Single continue block holding the only back edge.
         std::vector<BasicBlock*> latches;
-        for (auto* p : header->predecessors) if (loop.body.count(p)) latches.push_back(p);
-        auto* continue_block = redirect(latches, header, "continue");
+        for (auto* p : header->predecessors) if (dominates(header, p)) latches.push_back(p);
+        auto* continue_block = redirect(latches, header, "continue", /*recompute_cfg=*/false);
+        register_leaf(continue_block, header);
         // 2. Header holds only phis and an unconditional branch to the body.
         auto* body_entry = new_block("body");
+        register_leaf(body_entry, header);
         auto first = std::find_if(header->instructions.begin(), header->instructions.end(), [](Value* v) { return !is_phi(v); });
         body_entry->instructions.assign(first, header->instructions.end());
         header->instructions.erase(first, header->instructions.end());
         for (auto* v : body_entry->instructions) v->parent = body_entry;
-        for (auto* s : header->successors) rename_incoming(s, header, body_entry);
+        const auto old_succs = header->successors;
+        for (auto* s : old_succs) {
+            rename_incoming(s, header, body_entry);
+            for (auto*& p : s->predecessors) if (p == header) p = body_entry;
+        }
         add_branch(header, body_entry);
-        cfg_changed();
+        header->successors = {body_entry};
+        body_entry->predecessors = {header};
+        body_entry->successors = old_succs;
         // 3. Exits through one merge block.
-        analyse();
-        std::set<BasicBlock*> body = loop.body;
-        body.insert(continue_block);
+        std::unordered_set<BasicBlock*> body;
+        body.insert(header);
         body.insert(body_entry);
-        // Blocks created inside the body by inner loops are dominated by the header.
-        for (auto* b : rpo_) if (dominates(header, b) && reaches(b, continue_block, header)) body.insert(b);
+        body.insert(continue_block);
+        // Reverse BFS from continue_block stopping at header captures the exact
+        // natural loop body, including blocks created inside by inner loops.
+        {
+            std::vector<BasicBlock*> rev_work = {continue_block};
+            while (!rev_work.empty()) {
+                auto* b = rev_work.back();
+                rev_work.pop_back();
+                if (b == header) continue;
+                for (auto* p : b->predecessors)
+                    if (dominates(header, p) && body.insert(p).second) rev_work.push_back(p);
+            }
+        }
         std::vector<std::pair<BasicBlock*, BasicBlock*>> exits;
         for (auto* b : body)
             for (auto* s : b->successors)
@@ -456,6 +639,7 @@ private:
             merge = new_block("unreachable");
             auto* u = new_instruction(merge, Opcode::unreachable, m_.primitive(ir::Type::Kind::void_));
             merge->instructions.push_back(u);
+            register_leaf(merge, header);
         } else if (targets.size() == 1 && std::all_of(targets[0]->predecessors.begin(), targets[0]->predecessors.end(),
                                                        [&](BasicBlock* p) { return body.count(p) != 0; }) &&
                    !claimed(targets[0])) {
@@ -463,12 +647,12 @@ private:
         } else if (targets.size() == 1) {
             std::vector<BasicBlock*> sources;
             for (auto& [from, to] : exits) sources.push_back(from);
-            merge = redirect(sources, targets[0], "merge");
+            merge = redirect(sources, targets[0], "merge", /*recompute_cfg=*/false);
+            register_leaf(merge, header);
         } else {
-            merge = funnel(exits, targets, "merge");
+            merge = funnel(exits, targets, "merge", /*recompute_cfg=*/false, header);
         }
-        merges_[header] = {Merge::Kind::loop, merge, continue_block};
-        cfg_changed();
+        record_merge(header, {Merge::Kind::loop, merge, continue_block});
     }
 
     // Routes the edges `exits` (from -> to, every `to` in `targets`) through
@@ -476,23 +660,30 @@ private:
     // and a dispatch chain from it to the original targets (whose phis take
     // their values through it). Returns the new block.
     BasicBlock* funnel(const std::vector<std::pair<BasicBlock*, BasicBlock*>>& exits,
-                       const std::vector<BasicBlock*>& targets, const std::string& hint) {
+                       const std::vector<BasicBlock*>& targets, const std::string& hint,
+                       bool recompute_cfg = true, BasicBlock* dom_parent = nullptr) {
         BasicBlock* merge = nullptr;
         {
             merge = new_block(hint);
+            if (!recompute_cfg && dom_parent) register_leaf(merge, dom_parent);
             auto* selector = new_instruction(merge, Opcode::phi, m_.integer(32));
             merge->instructions.push_back(selector);
             std::map<BasicBlock*, std::vector<std::pair<BasicBlock*, BasicBlock*>>> edges_by_target;   // target -> (edge block, from)
             for (auto& [from, to] : exits) {
-                auto* edge = redirect({from}, to, "exit");
+                auto* edge = redirect({from}, to, "exit", /*recompute_cfg=*/false);
+                if (!recompute_cfg && dom_parent) register_leaf(edge, dom_parent);
                 // edge -> merge instead of edge -> to.
                 const auto position = std::find(targets.begin(), targets.end(), to) - targets.begin();
                 terminator(edge)->targets[0] = merge;
+                edge->successors = {merge};
+                to->predecessors.erase(
+                    std::remove(to->predecessors.begin(), to->predecessors.end(), edge),
+                    to->predecessors.end());
+                merge->predecessors.push_back(edge);
                 selector->operands.push_back(m_.constant_int(m_.integer(32), static_cast<std::uint64_t>(position)));
                 selector->targets.push_back(edge);
                 edges_by_target[to].push_back({edge, from});
             }
-            cfg_changed();
             // Phis of each target: their entries from edge blocks become merge
             // phis, fed through the dispatch block that reaches the target.
             std::vector<BasicBlock*> dispatch(targets.size(), nullptr);
@@ -501,11 +692,17 @@ private:
                 dispatch[t] = current;
                 if (t + 1 == targets.size()) {
                     add_branch(current, targets[t]);
+                    current->successors = {targets[t]};
+                    targets[t]->predecessors.push_back(current);
                     break;
                 }
                 auto* compare = add_compare(current, selector, m_.constant_int(m_.integer(32), t));
                 auto* rest = new_block("dispatch");
+                if (!recompute_cfg && dom_parent) register_leaf(rest, dom_parent);
                 add_conditional(current, compare, targets[t], rest);
+                current->successors = {targets[t], rest};
+                targets[t]->predecessors.push_back(current);
+                rest->predecessors = {current};
                 current = rest;
             }
             for (std::size_t t = 0; t < targets.size(); ++t) {
@@ -534,7 +731,7 @@ private:
                     v->targets.push_back(dispatch[t]);
                 }
             }
-            cfg_changed();
+            if (recompute_cfg) cfg_changed();
         }
         return merge;
     }
@@ -551,22 +748,16 @@ private:
     bool funnel_loop_entry(BasicBlock* header) {
         // Funnels can feed further duplication; a bounded number keeps a CFG
         // this does not structure from looping.
-        if (++funnels_ > 64) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
+        if (++funnels_ > 256) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
         analyse();
         const auto found_loop = merges_.find(header);
         BasicBlock* continue_target = found_loop != merges_.end() ? found_loop->second.continue_target : nullptr;
-        const auto bodies = loop_bodies();
-        std::set<BasicBlock*> region;
+        const auto [block_loop, parent_loop] = compute_block_loops();
         BasicBlock* outer = nullptr;
-        std::size_t size = ~std::size_t{0};
-        for (auto& [h, body] : bodies)
-            if (h != header && body.count(header) && body.size() < size) { outer = h; size = body.size(); }
-        if (outer) {
-            region = bodies.at(outer);
-            region.erase(outer);
-            region.erase(merges_.at(outer).continue_target);
-        } else {
-            region.insert(rpo_.begin(), rpo_.end());
+        if (const auto pit = parent_loop.find(header); pit != parent_loop.end()) {
+            outer = pit->second;
+        } else if (const auto bit = block_loop.find(header); bit != block_loop.end() && bit->second != header) {
+            outer = bit->second;
         }
         // The selection that contains every entry: the nearest common
         // dominator of the entries that heads a two-way branch in the region.
@@ -579,52 +770,61 @@ private:
         BasicBlock* selection = rpo_[static_cast<std::size_t>(common)];
         while (true) {
             auto* t = terminator(selection);
-            if (region.count(selection) && t->op == Opcode::br && t->targets.size() == 2 && !merges_.count(selection)) break;
-            if (common == 0 || !region.count(selection))
+            if (in_region(selection, outer) && is_selection_term(t) && !merges_.count(selection)) break;
+            if (common == 0 || !in_region(selection, outer))
                 { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
             common = idom_[static_cast<std::size_t>(common)];
             selection = rpo_[static_cast<std::size_t>(common)];
         }
         // Its merge: the paths that do not enter the loop meet the loop's
-        // paths there.
-        BasicBlock* rejoin = selection_merge(selection, region);
-        if (!rejoin || rejoin == header) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
+        // paths there (or nullptr when the other side exits `region`, e.g.
+        // breaks/continues out of an enclosing loop).
+        BasicBlock* rejoin = selection_merge(selection, outer);
+        if (rejoin == header) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
         // The loop's side: blocks reached from the header before the rejoin.
-        std::set<BasicBlock*> loop_side;
+        std::unordered_set<BasicBlock*> loop_side;
         {
             std::vector<BasicBlock*> work = {header};
             while (!work.empty()) {
                 auto* b = work.back();
                 work.pop_back();
-                if (b == rejoin || !region.count(b) || !loop_side.insert(b).second) continue;
+                if (b == rejoin || !in_region(b, outer) || !loop_side.insert(b).second) continue;
                 for (auto* s : b->successors) work.push_back(s);
             }
         }
         // The selection's other side: blocks reached from it before the loop
-        // and the rejoin; their edges into the rejoin are funnelled too.
-        std::set<BasicBlock*> other_side;
+        // and the rejoin; their edges into the rejoin (or out of `region` /
+        // into function-exit blocks when rejoin is absent or an exit) are
+        // funnelled too.
+        const bool funnel_exits = !rejoin || rejoin->successors.empty();
+        std::unordered_set<BasicBlock*> other_side;
         {
             std::vector<BasicBlock*> work = {selection};
             while (!work.empty()) {
                 auto* b = work.back();
                 work.pop_back();
-                if (b == rejoin || b == header || !region.count(b) || loop_side.count(b) || !other_side.insert(b).second)
+                if (b == rejoin || b == header || !in_region(b, outer) || (funnel_exits && b->successors.empty()) ||
+                    loop_side.count(b) || !other_side.insert(b).second)
                     continue;
                 for (auto* s : b->successors) work.push_back(s);
             }
         }
         // Every edge from the other side into the loop's side (the loop
         // header, and blocks after the loop that the other side also
-        // reaches) or into the rejoin goes through the funnel.
+        // reaches) or into the rejoin (or leaving `region` / returning when
+        // rejoin is absent or an exit) goes through the funnel.
         std::vector<std::pair<BasicBlock*, BasicBlock*>> edges;
         for (auto* p : entries)
             if (!other_side.count(p)) edges.push_back({p, header});
         for (auto* u : other_side) {
             for (auto* s : u->successors) {
-                if (s != rejoin && !loop_side.count(s)) continue;
+                const bool leaving = (rejoin && s == rejoin) ||
+                                     (funnel_exits && (!in_region(s, outer) || s->successors.empty()));
+                if (!leaving && !loop_side.count(s)) continue;
                 edges.push_back({u, s});
             }
         }
+        if (edges.size() <= 1) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
         std::sort(edges.begin(), edges.end(), [&](auto& a, auto& b) {
             return std::pair(index_[a.first], index_[a.second]) < std::pair(index_[b.first], index_[b.second]); });
         // The target order determines the selector constants and the order
@@ -632,97 +832,82 @@ private:
         std::vector<BasicBlock*> targets = {header};
         for (auto& [from, to] : edges)
             if (std::find(targets.begin(), targets.end(), to) == targets.end()) targets.push_back(to);
+        if (targets.size() < 2) { if (trace_) std::fprintf(stderr, "alchemy-msl structurize: no funnel for %s (line %d)\n", header->name.c_str(), __LINE__); return false; }
         funnel(edges, targets, "funnel");
         return true;
     }
 
-    // True when `from` reaches `to` without passing `stop`.
-    bool reaches(BasicBlock* from, BasicBlock* to, BasicBlock* stop) const {
-        std::set<BasicBlock*> seen;
-        std::vector<BasicBlock*> work = {from};
-        while (!work.empty()) {
-            auto* b = work.back();
-            work.pop_back();
-            if (b == to) return true;
-            if (b == stop || !seen.insert(b).second) continue;
-            for (auto* s : b->successors) work.push_back(s);
-        }
-        return false;
-    }
-
     bool claimed(BasicBlock* block) const {
-        for (auto& [header, merge] : merges_)
-            if (merge.merge == block || merge.continue_target == block) return true;
-        return false;
+        return claimed_blocks_.count(block) != 0;
     }
 
     // ---- selections -------------------------------------------------------------------------
-    // The loop (header) whose body most tightly contains `block`.
-    BasicBlock* innermost_loop(BasicBlock* block, const std::map<BasicBlock*, std::set<BasicBlock*>>& bodies) const {
-        BasicBlock* best = nullptr;
-        std::size_t size = ~std::size_t{0};
-        for (auto& [header, body] : bodies) {
-            if (body.count(block) && body.size() < size) {
-                best = header;
-                size = body.size();
-            }
-        }
-        return best;
+    // O(1) region membership: `owner == nullptr` is the full reachable function;
+    // otherwise the body of loop `owner` excluding `owner` and its continue block.
+    bool in_region(BasicBlock* b, BasicBlock* owner) const {
+        if (!owner) return index_.count(b) != 0;
+        const auto it = merges_.find(owner);
+        if (it == merges_.end()) return false;
+        const auto& lm = it->second;
+        return b != owner && b != lm.continue_target &&
+               dominates(owner, b) && !dominates(lm.merge, b);
     }
 
-    std::map<BasicBlock*, std::set<BasicBlock*>> loop_bodies() {
-        std::map<BasicBlock*, std::set<BasicBlock*>> bodies;
-        std::vector<std::uint8_t> inside;
-        for (auto& [header, merge] : merges_) {
-            if (merge.kind != Merge::Kind::loop) continue;
-            auto& body = bodies[header];
-            if (dominates(merge.merge, header)) continue;
-            // Each immediate dominator precedes its children in reverse
-            // postorder. Propagate membership from the header and stop at
-            // the merge instead of climbing to the root for every block.
-            inside.resize(rpo_.size());
-            for (std::size_t i = 0; i < rpo_.size(); ++i) {
-                auto* b = rpo_[i];
-                inside[i] = b == header || (i != 0 && b != merge.merge && inside[idom_[i]]);
-                if (inside[i]) body.insert(b);
+    // O(N) single-pass innermost loop mapping + loop-nesting parent map.
+    std::pair<std::unordered_map<BasicBlock*, BasicBlock*>, std::unordered_map<BasicBlock*, BasicBlock*>>
+    compute_block_loops() const {
+        std::unordered_map<BasicBlock*, BasicBlock*> block_loop;
+        std::unordered_map<BasicBlock*, BasicBlock*> parent_loop;
+        block_loop.reserve(rpo_.size());
+        std::vector<BasicBlock*> arr(rpo_.size(), nullptr);
+        for (std::size_t i = 0; i < rpo_.size(); ++i) {
+            auto* b = rpo_[i];
+            BasicBlock* cur = i == 0 ? nullptr : arr[static_cast<std::size_t>(idom_[i])];
+            while (cur) {
+                const auto& lm = merges_.at(cur);
+                if (b == lm.merge || dominates(lm.merge, b)) cur = parent_loop[cur];
+                else break;
             }
+            const auto it = merges_.find(b);
+            if (it != merges_.end() && it->second.kind == Merge::Kind::loop &&
+                !dominates(it->second.merge, b)) {
+                parent_loop[b] = cur;
+                cur = b;
+            }
+            arr[i] = cur;
+            if (cur) block_loop[b] = cur;
         }
-        return bodies;
+        return {std::move(block_loop), std::move(parent_loop)};
     }
 
-    // Post-dominator sets of a region (exits are virtual), computed once per
-    // (region, CFG generation): the tail duplication and selection passes ask
+    // Post-dominator tree of a region (exits are virtual), computed once per
+    // (owner, CFG generation): the tail duplication and selection passes ask
     // for the immediate post-dominator of every header of a region.
     struct PostDominators {
         std::uint64_t generation{~std::uint64_t{0}};
-        std::set<BasicBlock*> region;
+        BasicBlock* owner{nullptr};
         std::vector<BasicBlock*> nodes;
         std::unordered_map<BasicBlock*, int> id;
-        std::size_t words{};
-        std::vector<std::vector<std::uint64_t>> pdom;   // bit k: nodes[k] (bit n: the virtual exit)
-        std::vector<int> count;                         // set bits per node
+        std::vector<int> ipdom;   // index into nodes, or -1 (virtual exit / none)
     };
     std::vector<PostDominators> pdom_cache_;
 
-    const PostDominators& post_dominators(const std::set<BasicBlock*>& region) {
+    const PostDominators& post_dominators(BasicBlock* owner) {
         for (auto& cached : pdom_cache_)
-            if (cached.generation == generation_ && cached.region == region) return cached;
-        if (pdom_cache_.size() >= 8) pdom_cache_.erase(pdom_cache_.begin());
+            if (cached.generation == generation_ && cached.owner == owner) return cached;
+        if (pdom_cache_.size() >= 16) pdom_cache_.erase(pdom_cache_.begin());
         PostDominators p;
         p.generation = generation_;
-        p.region = region;
-        // Successors before predecessors (descending RPO index) for a fast
-        // backward fixed point; blocks without an index last.
-        p.nodes.assign(region.begin(), region.end());
-        std::sort(p.nodes.begin(), p.nodes.end(), [&](BasicBlock* a, BasicBlock* b) {
-            const auto ia = index_.find(a), ib = index_.find(b);
-            const int x = ia == index_.end() ? -1 : ia->second, y = ib == index_.end() ? -1 : ib->second;
-            return x != y ? x > y : a < b;
-        });
+        p.owner = owner;
+        if (!owner) {
+            p.nodes.assign(rpo_.rbegin(), rpo_.rend());
+        } else {
+            for (auto it = rpo_.rbegin(); it != rpo_.rend(); ++it)
+                if (in_region(*it, owner)) p.nodes.push_back(*it);
+        }
         const int n = static_cast<int>(p.nodes.size());
+        p.id.reserve(static_cast<std::size_t>(n));
         for (int i = 0; i < n; ++i) p.id[p.nodes[static_cast<std::size_t>(i)]] = i;
-        p.words = static_cast<std::size_t>(n + 1 + 63) / 64;
-        p.pdom.assign(static_cast<std::size_t>(n), std::vector<std::uint64_t>(p.words, ~std::uint64_t{0}));
         // Early returns do not decide merges: a conditional edge into a block
         // that ends the function (`if (c) return;`, discard) is left out when
         // the block has another way on, so the selection merges where the
@@ -731,7 +916,7 @@ private:
         // duplicated per early return (the return block itself is duplicated
         // instead, which is cheap).
         std::vector<std::vector<int>> successors(static_cast<std::size_t>(n));
-        std::vector<bool> exits(static_cast<std::size_t>(n), false);
+        std::vector<std::vector<int>> rev_succ(static_cast<std::size_t>(n + 1));
         for (int i = 0; i < n; ++i) {
             auto* b = p.nodes[static_cast<std::size_t>(i)];
             std::vector<BasicBlock*> list;
@@ -741,61 +926,84 @@ private:
             for (auto* s : list) {
                 const auto found = p.id.find(s);
                 if (found == p.id.end()) leaves = true;
-                else successors[static_cast<std::size_t>(i)].push_back(found->second);
+                else {
+                    successors[static_cast<std::size_t>(i)].push_back(found->second);
+                    rev_succ[static_cast<std::size_t>(found->second)].push_back(i);
+                }
             }
-            exits[static_cast<std::size_t>(i)] = leaves;
+            if (leaves) {
+                successors[static_cast<std::size_t>(i)].push_back(n);
+                rev_succ[static_cast<std::size_t>(n)].push_back(i);
+            }
         }
-        std::vector<std::uint64_t> next(p.words);
+        // Iterative reverse-CFG RPO from virtual exit node `n`, then O(N)
+        // Cooper-Harvey-Kennedy immediate post-dominators.
+        std::vector<int> postorder;
+        postorder.reserve(static_cast<std::size_t>(n + 1));
+        std::vector<bool> seen(static_cast<std::size_t>(n + 1), false);
+        std::vector<std::pair<int, std::size_t>> stack;
+        seen[static_cast<std::size_t>(n)] = true;
+        stack.push_back({n, 0});
+        while (!stack.empty()) {
+            auto& [u, idx] = stack.back();
+            const auto& edges = rev_succ[static_cast<std::size_t>(u)];
+            if (idx < edges.size()) {
+                const int v = edges[idx++];
+                if (!seen[static_cast<std::size_t>(v)]) {
+                    seen[static_cast<std::size_t>(v)] = true;
+                    stack.push_back({v, 0});
+                }
+            } else {
+                postorder.push_back(u);
+                stack.pop_back();
+            }
+        }
+        std::reverse(postorder.begin(), postorder.end());
+        const int m = static_cast<int>(postorder.size());
+        std::vector<int> rev_idx(static_cast<std::size_t>(n + 1), -1);
+        for (int r = 0; r < m; ++r) rev_idx[static_cast<std::size_t>(postorder[static_cast<std::size_t>(r)])] = r;
+        std::vector<int> ripdom(static_cast<std::size_t>(m), -1);
+        ripdom[0] = 0;
+        auto r_intersect = [&](int a, int b) {
+            while (a != b) {
+                while (a > b) a = ripdom[static_cast<std::size_t>(a)];
+                while (b > a) b = ripdom[static_cast<std::size_t>(b)];
+            }
+            return a;
+        };
         bool changed = true;
         while (changed) {
             changed = false;
-            for (int i = 0; i < n; ++i) {
-                std::fill(next.begin(), next.end(), ~std::uint64_t{0});
-                bool any = false;
-                if (exits[static_cast<std::size_t>(i)]) {
-                    std::fill(next.begin(), next.end(), 0);
-                    next[static_cast<std::size_t>(n) / 64] |= std::uint64_t{1} << (n % 64);
-                    any = true;
+            for (int r = 1; r < m; ++r) {
+                const int u = postorder[static_cast<std::size_t>(r)];
+                int next = -1;
+                for (const int s : successors[static_cast<std::size_t>(u)]) {
+                    const int sr = rev_idx[static_cast<std::size_t>(s)];
+                    if (sr < 0 || ripdom[static_cast<std::size_t>(sr)] < 0) continue;
+                    next = next < 0 ? sr : r_intersect(sr, next);
                 }
-                for (const int s : successors[static_cast<std::size_t>(i)]) {
-                    const auto& ps = p.pdom[static_cast<std::size_t>(s)];
-                    for (std::size_t w = 0; w < p.words; ++w) next[w] &= ps[w];
-                    any = true;
-                }
-                if (!any) std::fill(next.begin(), next.end(), 0);
-                next[static_cast<std::size_t>(i) / 64] |= std::uint64_t{1} << (i % 64);
-                if (next != p.pdom[static_cast<std::size_t>(i)]) {
-                    p.pdom[static_cast<std::size_t>(i)] = next;
+                if (next != ripdom[static_cast<std::size_t>(r)]) {
+                    ripdom[static_cast<std::size_t>(r)] = next;
                     changed = true;
                 }
             }
         }
-        p.count.resize(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) {
-            int bits = 0;
-            for (int k = 0; k < n; ++k)
-                bits += static_cast<int>((p.pdom[static_cast<std::size_t>(i)][static_cast<std::size_t>(k) / 64] >> (k % 64)) & 1);
-            p.count[static_cast<std::size_t>(i)] = bits;
+        p.ipdom.assign(static_cast<std::size_t>(n), -1);
+        for (int r = 1; r < m; ++r) {
+            const int u = postorder[static_cast<std::size_t>(r)];
+            const int d = ripdom[static_cast<std::size_t>(r)];
+            if (d > 0) p.ipdom[static_cast<std::size_t>(u)] = postorder[static_cast<std::size_t>(d)];
         }
         pdom_cache_.push_back(std::move(p));
         return pdom_cache_.back();
     }
 
-    // Immediate post-dominator of `block` in `region` (exits are virtual):
-    // the strict post-dominator post-dominated by all the others, i.e. the
-    // one with the most post-dominators (they form a chain).
-    BasicBlock* region_ipdom(BasicBlock* block, const std::set<BasicBlock*>& region) {
-        const auto& p = post_dominators(region);
+    // Immediate post-dominator of `block` in `owner`'s region (exits are virtual).
+    BasicBlock* region_ipdom(BasicBlock* block, BasicBlock* owner) {
+        const auto& p = post_dominators(owner);
         const auto found = p.id.find(block);
         if (found == p.id.end()) return nullptr;
-        const int me = found->second;
-        const auto& mine = p.pdom[static_cast<std::size_t>(me)];
-        const int n = static_cast<int>(p.nodes.size());
-        int best = -1;
-        for (int k = 0; k < n; ++k) {
-            if (k == me || !((mine[static_cast<std::size_t>(k) / 64] >> (k % 64)) & 1)) continue;
-            if (best < 0 || p.count[static_cast<std::size_t>(k)] > p.count[static_cast<std::size_t>(best)]) best = k;
-        }
+        const int best = p.ipdom[static_cast<std::size_t>(found->second)];
         return best < 0 ? nullptr : p.nodes[static_cast<std::size_t>(best)];
     }
 
@@ -808,24 +1016,121 @@ private:
     // block, instead of duplicating everything after it per early exit.
     // True when `merge` is the merge of a construct that contains `block`.
     bool encloses_with_merge(BasicBlock* merge, BasicBlock* block) {
-        for (auto& [header, m] : merges_)
-            if (m.merge == merge && header != block && dominates(header, block) && !dominates(merge, block))
+        const auto found = merge_to_headers_.find(merge);
+        if (found == merge_to_headers_.end()) return false;
+        for (auto* header : found->second)
+            if (header != block && dominates(header, block) && !dominates(merge, block))
                 return true;
         return false;
     }
 
-    BasicBlock* selection_merge(BasicBlock* block, const std::set<BasicBlock*>& region) {
-        auto* merge = region_ipdom(block, region);
+    BasicBlock* switch_loop_merge(BasicBlock* block, BasicBlock* loop_owner) const {
+        if (!loop_owner) return nullptr;
+        const auto lm = merges_.find(loop_owner);
+        if (lm == merges_.end() || !lm->second.continue_target) return nullptr;
+        auto* cont = lm->second.continue_target;
+        // Restrict to the subgraph of `loop_owner`'s region dominated by `block`,
+        // and treat only edges into `cont` as exits (ignoring `break`/`return`).
+        std::vector<BasicBlock*> nodes;
+        for (auto* b : rpo_)
+            if (in_region(b, loop_owner) && dominates(block, b)) nodes.push_back(b);
+        const int n = static_cast<int>(nodes.size());
+        if (n <= 1) return nullptr;
+        std::unordered_map<BasicBlock*, int> id;
+        id.reserve(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) id[nodes[static_cast<std::size_t>(i)]] = i;
+        const auto blk_it = id.find(block);
+        if (blk_it == id.end()) return nullptr;
+        std::vector<std::vector<int>> succs(static_cast<std::size_t>(n));
+        std::vector<std::vector<int>> rev_succ(static_cast<std::size_t>(n + 1));
+        for (int i = 0; i < n; ++i) {
+            auto* b = nodes[static_cast<std::size_t>(i)];
+            for (auto* s : b->successors) {
+                if (s == cont) {
+                    succs[static_cast<std::size_t>(i)].push_back(n);
+                    rev_succ[static_cast<std::size_t>(n)].push_back(i);
+                } else {
+                    const auto found = id.find(s);
+                    if (found != id.end()) {
+                        succs[static_cast<std::size_t>(i)].push_back(found->second);
+                        rev_succ[static_cast<std::size_t>(found->second)].push_back(i);
+                    }
+                }
+            }
+        }
+        std::vector<int> postorder;
+        postorder.reserve(static_cast<std::size_t>(n + 1));
+        std::vector<bool> seen(static_cast<std::size_t>(n + 1), false);
+        std::vector<std::pair<int, std::size_t>> stack;
+        seen[static_cast<std::size_t>(n)] = true;
+        stack.push_back({n, 0});
+        while (!stack.empty()) {
+            auto& [u, idx] = stack.back();
+            const auto& edges = rev_succ[static_cast<std::size_t>(u)];
+            if (idx < edges.size()) {
+                const int v = edges[idx++];
+                if (!seen[static_cast<std::size_t>(v)]) {
+                    seen[static_cast<std::size_t>(v)] = true;
+                    stack.push_back({v, 0});
+                }
+            } else {
+                postorder.push_back(u);
+                stack.pop_back();
+            }
+        }
+        std::reverse(postorder.begin(), postorder.end());
+        const int m = static_cast<int>(postorder.size());
+        std::vector<int> rev_idx(static_cast<std::size_t>(n + 1), -1);
+        for (int r = 0; r < m; ++r) rev_idx[static_cast<std::size_t>(postorder[static_cast<std::size_t>(r)])] = r;
+        const int br = rev_idx[static_cast<std::size_t>(blk_it->second)];
+        if (br <= 0) return nullptr;
+        std::vector<int> ripdom(static_cast<std::size_t>(m), -1);
+        ripdom[0] = 0;
+        auto r_intersect = [&](int a, int b) {
+            while (a != b) {
+                while (a > b) a = ripdom[static_cast<std::size_t>(a)];
+                while (b > a) b = ripdom[static_cast<std::size_t>(b)];
+            }
+            return a;
+        };
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int r = 1; r < m; ++r) {
+                const int u = postorder[static_cast<std::size_t>(r)];
+                int next = -1;
+                for (const int s : succs[static_cast<std::size_t>(u)]) {
+                    const int sr = rev_idx[static_cast<std::size_t>(s)];
+                    if (sr < 0 || ripdom[static_cast<std::size_t>(sr)] < 0) continue;
+                    next = next < 0 ? sr : r_intersect(sr, next);
+                }
+                if (next != ripdom[static_cast<std::size_t>(r)]) {
+                    ripdom[static_cast<std::size_t>(r)] = next;
+                    changed = true;
+                }
+            }
+        }
+        const int d = ripdom[static_cast<std::size_t>(br)];
+        if (d <= 0) return nullptr;
+        auto* candidate = nodes[static_cast<std::size_t>(postorder[static_cast<std::size_t>(d)])];
+        return candidate == block ? nullptr : candidate;
+    }
+
+    BasicBlock* selection_merge(BasicBlock* block, BasicBlock* owner) {
+        auto* merge = region_ipdom(block, owner);
+        if (!merge && owner && terminator(block)->op == Opcode::switch_) {
+            merge = switch_loop_merge(block, owner);
+        }
         // Inside a loop, a missing merge comes from breaks, which the loop handles.
-        const bool function_level = !rpo_.empty() && region.count(rpo_.front()) != 0;
+        const bool function_level = owner == nullptr;
         if (!function_level || (merge && !merge->successors.empty())) return merge;
         BasicBlock* best = nullptr;
-        std::set<BasicBlock*> seen;
+        std::unordered_set<BasicBlock*> seen;
         std::vector<BasicBlock*> work(block->successors.begin(), block->successors.end());
         while (!work.empty()) {
             auto* b = work.back();
             work.pop_back();
-            if (b == merge || !region.count(b) || !seen.insert(b).second) continue;
+            if (b == merge || !in_region(b, owner) || !seen.insert(b).second) continue;
             // An enclosing construct's merge bounds this one (keeps nesting).
             if (!dominates(block, b) || encloses_with_merge(b, block)) {
                 if (!b->successors.empty() && index_.count(b) &&
@@ -841,50 +1146,66 @@ private:
     void structure_selections() {
         analyse();
         const auto order = rpo_;
-        auto bodies = loop_bodies();
-        auto analysed = generation_;
+        const auto [block_loop, _] = compute_block_loops();
+        // Incremental join blocks inserted in front of an original merge `target`
+        // by an enclosing selection `outer`: target -> [{outer, join}].
+        std::unordered_map<BasicBlock*, std::vector<std::pair<BasicBlock*, BasicBlock*>>> redirects;
+        bool any_join = false;
         for (auto* block : order) {
             if (merges_.count(block)) continue;
             auto* t = terminator(block);
-            if (t->op != Opcode::br || t->targets.size() != 2) continue;
-            // Recording a selection changes neither the CFG nor the loop
-            // bodies. Keep the region post-dominators until a join or
-            // unreachable merge actually changes the graph.
-            if (analysed != generation_) {
-                analyse();
-                bodies = loop_bodies();
-                analysed = generation_;
-            }
-            auto* loop = innermost_loop(block, bodies);
+            if (!is_selection_term(t)) continue;
+            const auto bl_it = block_loop.find(block);
+            auto* loop = bl_it != block_loop.end() ? bl_it->second : nullptr;
             auto special = [&](BasicBlock* target) {
                 if (!loop) return false;
                 const auto& merge = merges_.at(loop);
                 return target == merge.merge || target == merge.continue_target;
             };
-            if (special(t->targets[0]) || special(t->targets[1])) continue;
-            std::set<BasicBlock*> region;
-            if (loop) {
-                region = bodies.at(loop);
-                region.erase(loop);
-                region.erase(merges_.at(loop).continue_target);
-            } else {
-                region.insert(rpo_.begin(), rpo_.end());
+            if (t->op == Opcode::br && (special(t->targets[0]) || special(t->targets[1]))) continue;
+            auto* merge = selection_merge(block, loop);
+            // If an enclosing selection already inserted a join block in front
+            // of `merge`, follow it inward so inner selections nest before it.
+            while (merge) {
+                const auto rit = redirects.find(merge);
+                if (rit == redirects.end()) break;
+                BasicBlock* next = nullptr;
+                for (const auto& [outer, join] : rit->second) {
+                    if (outer != block && dominates(outer, block) && !dominates(merge, block)) {
+                        next = join;
+                        break;
+                    }
+                }
+                if (!next) break;
+                merge = next;
             }
-            auto* merge = selection_merge(block, region);
             if (!merge) {
                 merge = new_block("unreachable");
                 merge->instructions.push_back(new_instruction(merge, Opcode::unreachable, m_.primitive(ir::Type::Kind::void_)));
-                cfg_changed();
             } else if (claimed(merge) || !dominates(block, merge) || merges_.count(merge)) {
+                auto* orig_merge = merge;
                 std::vector<BasicBlock*> preds;
                 // Not a back edge into the merge (a loop header right after
                 // the selection: its continue block keeps branching to it).
-                for (auto* p : merge->predecessors)
-                    if (dominates(block, p) && !dominates(merge, p)) preds.push_back(p);
-                merge = redirect(preds, merge, "join");
+                for (auto* p : orig_merge->predecessors)
+                    if (dominates(block, p) && !dominates(orig_merge, p)) preds.push_back(p);
+                merge = redirect(preds, orig_merge, "join", /*recompute_cfg=*/false);
+                int join_idom = index_.at(block);
+                if (!preds.empty()) {
+                    join_idom = index_.at(preds[0]);
+                    for (std::size_t i = 1; i < preds.size(); ++i)
+                        join_idom = intersect(join_idom, index_.at(preds[i]));
+                }
+                const int join_idx = static_cast<int>(idom_.size());
+                index_[merge] = join_idx;
+                idom_.push_back(join_idom);
+                rpo_.push_back(merge);
+                redirects[orig_merge].push_back({block, merge});
+                any_join = true;
             }
-            merges_[block] = {Merge::Kind::selection, merge, nullptr};
+            record_merge(block, {Merge::Kind::selection, merge, nullptr});
         }
+        if (any_join) cfg_changed();
     }
 
     // ---- tail duplication ----------------------------------------------------------------
@@ -894,28 +1215,6 @@ private:
         return found == clone_of_.end() ? v : found->second;
     }
 
-    // The selection region of `block` (its innermost loop body, or the whole
-    // function); false when the block heads no selection.
-    bool selection_region(BasicBlock* block, const std::map<BasicBlock*, std::set<BasicBlock*>>& bodies,
-                          std::set<BasicBlock*>& region) {
-        if (merges_.count(block)) return false;
-        auto* t = terminator(block);
-        if (t->op != Opcode::br || t->targets.size() != 2) return false;
-        auto* loop = innermost_loop(block, bodies);
-        if (loop) {
-            const auto& merge = merges_.at(loop);
-            for (auto* target : t->targets)
-                if (target == merge.merge || target == merge.continue_target) return false;
-            region = bodies.at(loop);
-            region.erase(loop);
-            region.erase(merge.continue_target);
-        } else {
-            region.clear();
-            region.insert(rpo_.begin(), rpo_.end());
-        }
-        return true;
-    }
-
     // A selection's construct is every block reachable from its header
     // before its merge; structured control flow needs the header to
     // dominate all of them. A block entered from outside as well is copied
@@ -923,34 +1222,133 @@ private:
     // Headers before the one that changed last stay as they were (a copy is
     // made for edges inside a construct, so it stays inside every enclosing
     // construct): each round resumes there, and a final full pass checks.
-    void duplicate_shared_tails() {
+    int duplicate_shared_tails() {
         BasicBlock* resume = nullptr;
         for (int round = 0; round < 8192; ++round) {
             analyse();
-            const auto bodies = loop_bodies();
+            const auto [block_loop, _] = compute_block_loops();
             bool changed = false;
+            BasicBlock* first_changed = nullptr;
+            std::unordered_set<BasicBlock*> dirty;
             bool skipping = resume != nullptr && index_.count(resume);
             for (auto* block : rpo_) {
                 if (skipping && block != resume) continue;
                 skipping = false;
-                std::set<BasicBlock*> region;
-                if (!selection_region(block, bodies, region)) continue;
-                auto* merge = selection_merge(block, region);
+                if (dirty.count(block) || merges_.count(block)) continue;
+                auto* t = terminator(block);
+                if (!is_selection_term(t)) continue;
+                const auto bl_it = block_loop.find(block);
+                auto* loop_owner = bl_it != block_loop.end() ? bl_it->second : nullptr;
+                if (loop_owner) {
+                    const auto& lm = merges_.at(loop_owner);
+                    if (t->op == Opcode::br) {
+                        bool special = false;
+                        for (auto* target : t->targets)
+                            if (target == lm.merge || target == lm.continue_target) special = true;
+                        if (special) continue;
+                    }
+                }
+                auto* merge = selection_merge(block, loop_owner);
+                if (merge && dirty.count(merge)) continue;
+                // For a native OpSwitch, SPIR-V requires case constructs before
+                // `merge` to be disjoint. If two distinct switch targets reach
+                // the same non-loop block before `merge`, duplicate that shared
+                // block off the second case so the flat OpSwitch stays intact;
+                // only fall back to lowering the switch if a loop header or
+                // direct switch target overlaps.
+                if (t->op == Opcode::switch_) {
+                    // SPIR-V OpSwitch targets (including default) must either
+                    // equal `merge` or be dominated by the switch header (cannot
+                    // directly target an enclosing loop's merge/continue block).
+                    BasicBlock* exit_target = nullptr;
+                    for (auto* target : t->targets) {
+                        if (target != merge && !in_region(target, loop_owner)) {
+                            exit_target = target;
+                            break;
+                        }
+                    }
+                    if (exit_target) {
+                        if (!dirty.empty()) continue;
+                        redirect({block}, exit_target, "swexit");
+                        changed = true;
+                        first_changed = block;
+                        break;
+                    }
+                    std::unordered_map<BasicBlock*, BasicBlock*> owner_case;
+                    const std::unordered_set<BasicBlock*> sw_targets(block->successors.begin(), block->successors.end());
+                    BasicBlock* overlap_block = nullptr;
+                    std::vector<BasicBlock*> overlap_preds;
+                    for (auto* target : block->successors) {
+                        if (target == merge || !in_region(target, loop_owner)) continue;
+                        std::unordered_set<BasicBlock*> seen_case;
+                        std::vector<BasicBlock*> w = {target};
+                        while (!w.empty()) {
+                            auto* b = w.back();
+                            w.pop_back();
+                            if (b == merge || !in_region(b, loop_owner) || !seen_case.insert(b).second) continue;
+                            auto [it, ins] = owner_case.emplace(b, target);
+                            if (!ins && it->second != target) {
+                                overlap_block = b;
+                                break;
+                            }
+                            for (auto* s : b->successors) w.push_back(s);
+                        }
+                        if (overlap_block) {
+                            for (auto* p : overlap_block->predecessors)
+                                if (p != overlap_block && seen_case.count(p)) overlap_preds.push_back(p);
+                            break;
+                        }
+                    }
+                    if (overlap_block) {
+                        if (!dirty.empty()) continue;
+                        if (trace_) {
+                            std::fprintf(stderr, "alchemy-msl structurize: switch %s (%zu succs, merge=%s) overlap %s (loop=%d sw_tgt=%d opreds=%zu/%zu)\n",
+                                         block->name.c_str(), block->successors.size(), merge ? merge->name.c_str() : "null",
+                                         overlap_block->name.c_str(), (int)merges_.count(overlap_block), (int)sw_targets.count(overlap_block),
+                                         overlap_preds.size(), overlap_block->predecessors.size());
+                        }
+                        std::size_t overlap_tail = 0;
+                        if (block->successors.size() > 8 && !merges_.count(overlap_block) &&
+                            !sw_targets.count(overlap_block) && !overlap_preds.empty() &&
+                            overlap_preds.size() < overlap_block->predecessors.size()) {
+                            std::unordered_set<BasicBlock*> seen_tail;
+                            std::vector<BasicBlock*> tw = {overlap_block};
+                            while (!tw.empty() && overlap_tail <= 4) {
+                                auto* tb = tw.back();
+                                tw.pop_back();
+                                if (tb == merge || !in_region(tb, loop_owner) || !seen_tail.insert(tb).second) continue;
+                                ++overlap_tail;
+                                for (auto* s : tb->successors) tw.push_back(s);
+                            }
+                        }
+                        if (overlap_tail > 0 && overlap_tail <= 4) {
+                            duplicate(overlap_block, overlap_preds);
+                        } else {
+                            lower_one_switch(block);
+                        }
+                        changed = true;
+                        first_changed = block;
+                        break;
+                    }
+                }
                 // The construct: blocks reachable from the header before the
                 // merge. A block in it entered from outside (not dominated by
                 // the header, or with a predecessor outside the construct,
                 // such as a return block the merge's side reaches too) is
                 // shared.
-                std::set<BasicBlock*> visited;
+                std::unordered_set<BasicBlock*> visited;
                 std::vector<BasicBlock*> stack(block->successors.begin(), block->successors.end());
                 std::vector<BasicBlock*> construct;
+                bool touched_dirty = false;
                 while (!stack.empty()) {
                     auto* b = stack.back();
                     stack.pop_back();
-                    if (b == merge || !region.count(b) || !visited.insert(b).second) continue;
+                    if (b == merge || !in_region(b, loop_owner) || !visited.insert(b).second) continue;
+                    if (dirty.count(b)) { touched_dirty = true; break; }
                     construct.push_back(b);
                     for (auto* s : b->successors) stack.push_back(s);
                 }
+                if (touched_dirty) continue;
                 BasicBlock* shared = nullptr;
                 for (auto* b : construct) {
                     bool outside = !dominates(block, b);
@@ -958,6 +1356,9 @@ private:
                     if (outside && (!shared || index_.at(b) < index_.at(shared))) shared = b;
                 }
                 if (!shared) continue;
+                for (auto* p : shared->predecessors) if (dirty.count(p)) { touched_dirty = true; break; }
+                for (auto* s : shared->successors) if (dirty.count(s)) { touched_dirty = true; break; }
+                if (touched_dirty) continue;
                 std::vector<BasicBlock*> preds;
                 for (auto* p : shared->predecessors)
                     if (p == block || (visited.count(p) && p != shared)) preds.push_back(p);
@@ -968,7 +1369,7 @@ private:
                 // code): those are funnelled instead.
                 std::size_t tail = 0;
                 {
-                    std::set<BasicBlock*> seen;
+                    std::unordered_set<BasicBlock*> seen;
                     std::vector<BasicBlock*> work = {shared};
                     while (!work.empty() && tail <= 6) {
                         auto* b = work.back();
@@ -979,23 +1380,39 @@ private:
                     }
                 }
                 const bool loop = found != merges_.end() && found->second.kind == Merge::Kind::loop;
-                if (!(loop || tail > 6) || !funnel_loop_entry(shared)) {
-                    if (loop) throw std::runtime_error("unstructured entry into a loop (" + shared->name + ")");
-                    duplicate(shared, preds);
+                if (loop || tail > 6) {
+                    if (!dirty.empty()) continue;
+                    if (!funnel_loop_entry(shared)) {
+                        if (loop) throw std::runtime_error("unstructured entry into a loop (" + shared->name + ")");
+                        duplicate(shared, preds);
+                    }
+                    changed = true;
+                    first_changed = block;
+                    break;
                 }
+                auto* copy = duplicate(shared, preds, /*recompute_cfg=*/false);
+                dirty.insert(block);
+                if (merge) dirty.insert(merge);
+                dirty.insert(shared);
+                dirty.insert(copy);
+                for (auto* b : construct) dirty.insert(b);
+                for (auto* p : shared->predecessors) dirty.insert(p);
+                for (auto* p : preds) dirty.insert(p);
+                for (auto* s : shared->successors) dirty.insert(s);
+                if (!first_changed) first_changed = block;
                 changed = true;
-                resume = block;
-                break;
             }
-            if (!changed) {
-                if (!resume) return;
+            if (changed) {
+                resume = first_changed;
+            } else {
+                if (!resume) return round;
                 resume = nullptr;   // the final full pass
             }
         }
         throw std::runtime_error("control flow needs too much tail duplication to be structured");
     }
 
-    void duplicate(BasicBlock* block, const std::vector<BasicBlock*>& preds) {
+    BasicBlock* duplicate(BasicBlock* block, const std::vector<BasicBlock*>& preds, bool recompute_cfg = true) {
         if (merges_.count(block)) throw std::runtime_error("unstructured entry into a loop (" + block->name + ")");
         auto* copy = new_block("tail");
         std::unordered_map<Value*, Value*> map;
@@ -1051,7 +1468,24 @@ private:
                 }
             }
         }
-        cfg_changed();
+        if (recompute_cfg) {
+            cfg_changed();
+        } else {
+            std::unordered_set<BasicBlock*> pred_set(preds.begin(), preds.end());
+            copy->predecessors.clear();
+            for (auto* pred : preds) {
+                for (auto*& s : pred->successors) if (s == block) s = copy;
+                if (std::find(copy->predecessors.begin(), copy->predecessors.end(), pred) == copy->predecessors.end())
+                    copy->predecessors.push_back(pred);
+            }
+            copy->successors = block->successors;
+            block->predecessors.erase(
+                std::remove_if(block->predecessors.begin(), block->predecessors.end(),
+                               [&](BasicBlock* p) { return pred_set.count(p) != 0; }),
+                block->predecessors.end());
+            for (auto* s : copy->successors) s->predecessors.push_back(copy);
+        }
+        return copy;
     }
 
     // ---- dominance repair ----------------------------------------------------------------

@@ -169,12 +169,13 @@ const Type* Module::array(const Type* element, std::uint64_t count) {
     type.count = count;
     return intern(std::move(type));
 }
-Value* Module::constant_int(const Type* type, std::uint64_t value) {
+Value* Module::constant_int(const Type* type, std::uint64_t value, std::uint64_t hi) {
     auto* v = make<Value>();
     v->kind = Value::Kind::constant_int;
     v->type = type;
     const auto bits = type->scalar()->bits;
     v->int_value = bits >= 64 ? value : value & ((1ULL << bits) - 1);
+    v->int_value_hi = bits > 64 ? (bits >= 128 ? hi : hi & ((1ULL << (bits - 64)) - 1)) : 0;
     return v;
 }
 Value* Module::constant_fp(const Type* type, double value) {
@@ -631,6 +632,30 @@ private:
             take();
             const auto text = t.text;
             if (type && type->scalar()->is_float()) return m_.constant_fp(type, std::strtod(text.c_str(), nullptr));
+            if (type && type->scalar()->is_int() && type->scalar()->bits > 64) {
+                const bool neg = !text.empty() && text[0] == '-';
+                std::size_t idx = (neg || (!text.empty() && text[0] == '+')) ? 1 : 0;
+                std::uint64_t lo = 0, hi = 0;
+                for (; idx < text.size(); ++idx) {
+                    const auto ch = text[idx];
+                    if (ch < '0' || ch > '9') fail("invalid wide integer literal '" + text + "'");
+                    const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+                    // Multiply (hi:lo) by 10 and add digit using 32-bit limbs.
+                    const std::uint64_t a0 = lo & 0xffffffffULL, a1 = lo >> 32;
+                    const std::uint64_t a2 = hi & 0xffffffffULL, a3 = hi >> 32;
+                    const std::uint64_t r0 = a0 * 10 + digit;
+                    const std::uint64_t r1 = a1 * 10 + (r0 >> 32);
+                    const std::uint64_t r2 = a2 * 10 + (r1 >> 32);
+                    const std::uint64_t r3 = a3 * 10 + (r2 >> 32);
+                    lo = (r0 & 0xffffffffULL) | ((r1 & 0xffffffffULL) << 32);
+                    hi = (r2 & 0xffffffffULL) | ((r3 & 0xffffffffULL) << 32);
+                }
+                if (neg) {
+                    lo = ~lo + 1;
+                    hi = ~hi + (lo == 0 ? 1ULL : 0ULL);
+                }
+                return m_.constant_int(type, lo, hi);
+            }
             const std::uint64_t bits = !text.empty() && text[0] == '-' ? static_cast<std::uint64_t>(std::stoll(text))
                                                                          : std::stoull(text);
             return m_.constant_int(type, bits);

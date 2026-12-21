@@ -2370,6 +2370,72 @@ void test_system_version_file(Fixture& f) {
             "version file mutation was not refused with EROFS");
 }
 
+void test_macos_version_override(Fixture& f) {
+    struct EnvRestore {
+        std::string saved;
+        bool had{false};
+        EnvRestore() {
+#ifdef _MSC_VER
+            char* buf = nullptr;
+            std::size_t len = 0;
+            if (_dupenv_s(&buf, &len, "ALCHEMY_MACOS_VERSION") == 0 && buf) {
+                saved = buf;
+                had = true;
+                std::free(buf);
+            }
+#else
+            if (const char* v = std::getenv("ALCHEMY_MACOS_VERSION")) {
+                saved = v;
+                had = true;
+            }
+#endif
+        }
+        static void set(const char* value) {
+#ifdef _MSC_VER
+            _putenv_s("ALCHEMY_MACOS_VERSION", value ? value : "");
+#else
+            if (value && *value) setenv("ALCHEMY_MACOS_VERSION", value, 1);
+            else unsetenv("ALCHEMY_MACOS_VERSION");
+#endif
+            alchemy::invalidate_macos_version_cache();
+        }
+        ~EnvRestore() { set(had ? saved.c_str() : nullptr); }
+    } restore;
+
+    EnvRestore::set(nullptr);
+    require(alchemy::effective_macos_version() == std::make_tuple(14LL, 0LL, 0LL) &&
+                alchemy::effective_macos_packed_version() == 0x000e0000U &&
+                alchemy::effective_macos_product_version() == "14.0",
+            "default ALCHEMY_MACOS_VERSION is 14.0.0");
+
+    EnvRestore::set("14.2.1");
+    require(alchemy::effective_macos_version() == std::make_tuple(14LL, 2LL, 1LL) &&
+                alchemy::effective_macos_packed_version() == 0x000e0201U &&
+                alchemy::effective_macos_product_version() == "14.2.1",
+            "ALCHEMY_MACOS_VERSION parses major.minor.patch");
+    require(f.sys("___isPlatformVersionAtLeast", {1, 14, 2, 1}) == 1 &&
+                f.sys("___isPlatformVersionAtLeast", {1, 14, 3, 0}) == 0,
+            "___isPlatformVersionAtLeast honors ALCHEMY_MACOS_VERSION");
+    const auto avail_buf = f.process.allocate_guest(16);
+    f.engine.write32(avail_buf, 1);
+    f.engine.write32(avail_buf + 4, 0x000e0201U);
+    require(f.sys("__availability_version_check", {1, avail_buf}) == 1,
+            "__availability_version_check honors cached 14.2.1");
+    f.engine.write32(avail_buf + 4, 0x000e0300U);
+    require(f.sys("__availability_version_check", {1, avail_buf}) == 0,
+            "__availability_version_check rejects 14.3.0 under 14.2.1");
+    const auto out = f.process.allocate_guest(32), len = f.process.allocate_guest(8);
+    f.engine.write64(len, 32);
+    require(f.sys("_sysctlbyname", {f.text("kern.osproductversion"), out, len, 0, 0}) == 0 &&
+                f.read(out) == "14.2.1",
+            "sysctl kern.osproductversion honors ALCHEMY_MACOS_VERSION");
+
+    EnvRestore::set("not-a-version");
+    require(alchemy::effective_macos_version() == std::make_tuple(14LL, 0LL, 0LL) &&
+                alchemy::effective_macos_product_version() == "14.0",
+            "invalid ALCHEMY_MACOS_VERSION falls back to 14.0.0");
+}
+
 // /System/Library/Fonts: a read-only view of the host's system fonts (fw-ui's
 // design; fontconfig apps look there). Skipped on a host without Arial.
 void test_fonts_view(Fixture& f) {
@@ -2585,6 +2651,7 @@ int main() {
         stage("b39"); test_b39(f);
         stage("temporary name hooks"); test_temporary_name_hooks(f);
         stage("system version file"); test_system_version_file(f);
+        stage("macos version override"); test_macos_version_override(f);
         stage("fonts view"); test_fonts_view(f);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

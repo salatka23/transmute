@@ -29,6 +29,11 @@ void install_appkit_shell(ProcessContext& context, ObjcRuntime& objc, CoreFounda
     for (const auto library : {appkit, cocoa}) {
         kit.string_symbol(library, "_NSDeviceRGBColorSpace", "NSDeviceRGBColorSpace");
         kit.string_symbol(library, "_NSDeviceWhiteColorSpace", "NSDeviceWhiteColorSpace");
+        kit.string_symbol(library, "_NSDeviceCMYKColorSpace", "NSDeviceCMYKColorSpace");
+        kit.string_symbol(library, "_NSDeviceBlackColorSpace", "NSDeviceBlackColorSpace");
+        kit.string_symbol(library, "_NSCalibratedBlackColorSpace", "NSCalibratedBlackColorSpace");
+        kit.string_symbol(library, "_NSNamedColorSpace", "NSNamedColorSpace");
+        kit.string_symbol(library, "_NSCustomColorSpace", "NSCustomColorSpace");
     }
 
     // No display (the display queries are CoreGraphics' shell): the cursor

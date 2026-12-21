@@ -64,6 +64,20 @@ struct HeapState final : Held { std::shared_ptr<Heap> heap; Address device{}; };
 struct LibraryState final : Held {
     std::shared_ptr<ShaderLibrary> library;
     std::shared_ptr<const air::Library> foreign;
+    std::int64_t library_type{};   // 0: MTLLibraryTypeExecutable, 1: MTLLibraryTypeDynamic
+    std::string install_name;
+    Address install_name_object{};
+    std::string msl_source;
+    msl::CompileOptions msl_options;
+    bool allow_undefined_symbols{};
+    Address device{};
+};
+struct DynamicLibraryState final : Held {
+    std::shared_ptr<const air::DynamicLibrary> foreign;
+    std::string install_name;
+    Address install_name_object{};
+    std::string msl_source;
+    msl::CompileOptions msl_options;
     Address device{};
 };
 // A function of a precompiled library: its name and stage, and the values of
@@ -78,6 +92,15 @@ struct ForeignFunction {
 struct FunctionState final : Held {
     std::shared_ptr<ShaderFunction> function;
     std::shared_ptr<const ForeignFunction> foreign;
+    // Deferred MSL compilation when allowReferencingUndefinedSymbols is enabled
+    // and dynamic library definitions are supplied via preloadedLibraries at
+    // pipeline creation time.
+    std::string deferred_name;
+    msl::Stage deferred_stage{msl::Stage::kernel};
+    std::string deferred_source;
+    msl::CompileOptions deferred_options;
+    std::optional<ConstantValues> deferred_constants;
+    std::string deferred_error;
     Address device{}, name{};
     bool specialized{};
 };
@@ -90,6 +113,10 @@ struct RenderPipelineObject final : Held {
 struct AccelerationStructureState final : Held {
     std::shared_ptr<AccelerationStructure> as;
     Address device{};
+    std::shared_ptr<Heap> heap;
+    Address heap_object{};
+    std::uint64_t heap_offset{};
+    ~AccelerationStructureState() override { if (heap && as) heap->release(as->size); }
 };
 struct ComputePipelineObject final : Held {
     std::shared_ptr<ComputePipeline> pipeline;
@@ -134,6 +161,9 @@ struct EventState final : Held {
 struct ListenerState final : Held { Address queue{}; };
 struct ArgumentEncoderState final : Held {
     Address device{}, buffer{};
+    std::shared_ptr<Buffer> bound_buffer;
+    std::uint8_t* mapped{};
+    std::uint64_t mapped_length{};
     std::uint64_t offset{}, length{}, alignment{8};
     // An array of `count` elements answers indices index .. index + count - 1,
     // element e at offset + e * stride.
@@ -144,7 +174,14 @@ struct ArgumentEncoderState final : Held {
         std::uint64_t stride{8};
         std::shared_ptr<ArgumentEncoderState> nested;
     };
+    struct FlatSlot {
+        std::uint64_t offset{};
+        std::uint64_t size{};
+        bool valid{};
+    };
     std::map<std::uint32_t, Slot> slots;
+    std::vector<FlatSlot> flat_slots;
+    bool flat_built{};
 };
 struct FunctionHandleState final : Held {
     Address device{};
@@ -152,16 +189,32 @@ struct FunctionHandleState final : Held {
     std::string name;
     Address name_object{};
 };
+struct IftGpuTable {
+    std::uint32_t func_ids[16]{};
+    std::uint64_t buffers[16]{};
+    std::uint64_t tlas_masks_table{};
+};
+
+std::uint32_t ift_name_hash(std::string_view s) {
+    std::uint32_t h = 2166136261u;
+    for (const unsigned char c : s) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
 struct FunctionTableState final : Held {
     Address device{};
     std::uint64_t count{};
     bool intersection{};
+    std::shared_ptr<Buffer> gpu_table;
     std::map<std::uint64_t, Address> functions;
     std::map<std::uint64_t, std::pair<Address, std::uint64_t>> buffers;
 };
 struct ScopeState final : Held { Address device{}, queue{}; };
 struct CaptureState final : Held { Address default_scope{}; };
-struct ArchiveState final : Held { Address device{}; };
+struct ArchiveState final : Held { Address device{}; bool has_data{}; };
 struct LogStateState final : Held { Address device{}; std::int64_t level{}, buffer_size{}; };
 struct SampleBufferState final : Held { Address device{}; std::shared_ptr<CounterSampleBuffer> samples; };
 struct ErrorState final : Held { std::string domain, message; std::int64_t code{}; };
@@ -177,7 +230,7 @@ struct IndirectCommandState final : Held { std::shared_ptr<IndirectCommandBuffer
 
 // Class addresses.
 struct Classes {
-    Address device{}, buffer{}, texture{}, sampler{}, depth_stencil{}, heap{}, library{}, function{}, render_pipeline{},
+    Address device{}, buffer{}, texture{}, sampler{}, depth_stencil{}, heap{}, library{}, dynamic_library{}, function{}, render_pipeline{},
         compute_pipeline{}, queue{}, command_buffer{}, render_encoder{}, compute_encoder{}, blit_encoder{},
         acceleration_structure{}, acceleration_encoder{},
         argument_encoder{}, fence{}, event{}, shared_event{}, listener{}, capture_manager{}, capture_scope{}, archive{},
@@ -304,6 +357,7 @@ Address device_from(const Held& held) {
     if (const auto* value = dynamic_cast<const DepthStencilObject*>(&held)) return value->device;
     if (const auto* value = dynamic_cast<const HeapState*>(&held)) return value->device;
     if (const auto* value = dynamic_cast<const LibraryState*>(&held)) return value->device;
+    if (const auto* value = dynamic_cast<const DynamicLibraryState*>(&held)) return value->device;
     if (const auto* value = dynamic_cast<const FunctionState*>(&held)) return value->device;
     if (const auto* value = dynamic_cast<const RenderPipelineObject*>(&held)) return value->device;
     if (const auto* value = dynamic_cast<const ComputePipelineObject*>(&held)) return value->device;
@@ -603,12 +657,28 @@ void install_bindings(Address cls, std::string_view prefix, Stage stage, bool at
     }), false, "v@:@Q");
     // Visible/intersection function tables are accepted for setup bookkeeping
     // (supportsFunctionPointers remains NO; no indirect callable dispatch).
-    for (const auto* suffix : {"setVisibleFunctionTable:atBufferIndex:", "setIntersectionFunctionTable:atBufferIndex:"})
-        r.method(cls, name(suffix), on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
-                 false, "v@:@Q");
-    for (const auto* suffix : {"setVisibleFunctionTables:withBufferRange:", "setIntersectionFunctionTables:withBufferRange:"})
-        r.method(cls, name(suffix), on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
-                 false, "v@:^@{_NSRange=QQ}");
+    r.method(cls, name("setVisibleFunctionTable:atBufferIndex:"),
+             on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
+             false, "v@:@Q");
+    r.method(cls, name("setIntersectionFunctionTable:atBufferIndex:"),
+             on<EncoderState>(what, [stage](EncoderState& e, CpuState& s, GuestMemory&) {
+                 ensure_active(e);
+                 if (const auto t = optional_state<FunctionTableState>(s.x[2]); t && t->gpu_table)
+                     e.commands->set_buffer(stage, static_cast<std::uint32_t>(s.x[3]), t->gpu_table, 0);
+             }),
+             false, "v@:@Q");
+    r.method(cls, name("setVisibleFunctionTables:withBufferRange:"),
+             on<EncoderState>(what, [](EncoderState& e, CpuState&, GuestMemory&) { ensure_active(e); }),
+             false, "v@:^@{_NSRange=QQ}");
+    r.method(cls, name("setIntersectionFunctionTables:withBufferRange:"),
+             on<EncoderState>(what, [stage](EncoderState& e, CpuState& s, GuestMemory& m) {
+                 ensure_active(e);
+                 for (std::uint64_t i = 0; i < s.x[4]; ++i) {
+                     if (const auto t = optional_state<FunctionTableState>(m.read64(s.x[2] + 8 * i)); t && t->gpu_table)
+                         e.commands->set_buffer(stage, static_cast<std::uint32_t>(s.x[3] + i), t->gpu_table, 0);
+                 }
+             }),
+             false, "v@:^@{_NSRange=QQ}");
 }
 
 void install_encoder_common(Address cls) {
@@ -641,66 +711,67 @@ void install_encoder_common(Address cls) {
     // Vulkan residency call, but keeping resources and heaps alive on the
     // command buffer until GPU completion prevents use-after-free when the
     // guest releases a bindless resource or placement heap before commit.
-    const auto retain_resource = [](EncoderState& e, Address object) {
+    const auto retain_resource = [](EncoderState& e, Address object, std::uint64_t usage, std::uint64_t stages) {
         if (!object) return;
-        if (const auto b = optional_state<BufferState>(object)) {
-            e.commands->retain(b->buffer);
+        const auto held = runtime().objc.find_host_state<Held>(object);
+        if (!held) return;
+        if (const auto* b = dynamic_cast<const BufferState*>(held.get())) {
+            e.commands->use_resource(b->buffer, usage, stages);
             if (b->heap) e.commands->retain(b->heap);
-        } else if (const auto t = optional_state<TextureState>(object)) {
-            e.commands->retain(t->texture);
+        } else if (const auto* t = dynamic_cast<const TextureState*>(held.get())) {
+            e.commands->use_resource(t->texture, usage, stages);
             if (t->heap) e.commands->retain(t->heap);
-        } else if (const auto a = optional_state<AccelerationStructureState>(object)) {
+        } else if (const auto* a = dynamic_cast<const AccelerationStructureState*>(held.get())) {
             e.commands->retain(a->as);
-        } else if (const auto icb = optional_state<IndirectBufferState>(object)) {
+        } else if (const auto* icb = dynamic_cast<const IndirectBufferState*>(held.get())) {
             e.commands->retain(icb->commands);
             if (icb->commands) {
                 std::lock_guard lock(icb->commands->mutex);
-                if (icb->commands->gpu_buffer) e.commands->retain(icb->commands->gpu_buffer);
+                if (icb->commands->gpu_buffer) e.commands->use_resource(icb->commands->gpu_buffer, usage, stages);
             }
         }
     };
-    const auto retain_heap = [](EncoderState& e, Address object) {
+    const auto retain_heap = [](EncoderState& e, Address object, std::uint64_t stages) {
         if (!object) return;
         if (const auto h = optional_state<HeapState>(object)) {
-            e.commands->retain(h->heap);
-            if (h->heap && h->heap->placement) e.commands->retain(h->heap->placement);
+            e.commands->use_heap(h->heap, stages);
         }
     };
     r.method(cls, "useResource:usage:", on<EncoderState>(what, [retain_resource](EncoderState& e, CpuState& s, GuestMemory&) {
         ensure_active(e);
-        retain_resource(e, s.x[2]);
+        retain_resource(e, s.x[2], s.x[3], 0);
     }), false, "v@:@Q");
     r.method(cls, "useResource:usage:stages:", on<EncoderState>(what, [retain_resource](EncoderState& e, CpuState& s, GuestMemory&) {
         ensure_active(e);
-        retain_resource(e, s.x[2]);
+        retain_resource(e, s.x[2], s.x[3], s.x[4]);
     }), false, "v@:@QQ");
     r.method(cls, "useResources:count:usage:", on<EncoderState>(what, [retain_resource](EncoderState& e, CpuState& s, GuestMemory& m) {
         ensure_active(e);
         if (!s.x[2]) return;
-        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_resource(e, m.read64(s.x[2] + 8 * i));
+        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_resource(e, m.read64(s.x[2] + 8 * i), s.x[4], 0);
     }), false, "v@:^@QQ");
     r.method(cls, "useResources:count:usage:stages:", on<EncoderState>(what, [retain_resource](EncoderState& e, CpuState& s, GuestMemory& m) {
         ensure_active(e);
         if (!s.x[2]) return;
-        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_resource(e, m.read64(s.x[2] + 8 * i));
+        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_resource(e, m.read64(s.x[2] + 8 * i), s.x[4], s.x[5]);
     }), false, "v@:^@QQQ");
     r.method(cls, "useHeap:", on<EncoderState>(what, [retain_heap](EncoderState& e, CpuState& s, GuestMemory&) {
         ensure_active(e);
-        retain_heap(e, s.x[2]);
+        retain_heap(e, s.x[2], 0);
     }), false, "v@:@");
     r.method(cls, "useHeap:stages:", on<EncoderState>(what, [retain_heap](EncoderState& e, CpuState& s, GuestMemory&) {
         ensure_active(e);
-        retain_heap(e, s.x[2]);
+        retain_heap(e, s.x[2], s.x[3]);
     }), false, "v@:@Q");
     r.method(cls, "useHeaps:count:", on<EncoderState>(what, [retain_heap](EncoderState& e, CpuState& s, GuestMemory& m) {
         ensure_active(e);
         if (!s.x[2]) return;
-        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_heap(e, m.read64(s.x[2] + 8 * i));
+        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_heap(e, m.read64(s.x[2] + 8 * i), 0);
     }), false, "v@:^@Q");
     r.method(cls, "useHeaps:count:stages:", on<EncoderState>(what, [retain_heap](EncoderState& e, CpuState& s, GuestMemory& m) {
         ensure_active(e);
         if (!s.x[2]) return;
-        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_heap(e, m.read64(s.x[2] + 8 * i));
+        for (std::uint64_t i = 0; i < s.x[3]; ++i) retain_heap(e, m.read64(s.x[2] + 8 * i), s.x[4]);
     }), false, "v@:^@QQ");
     // Fences order work between encoders of one queue: every encoder already
     // begins with a full memory barrier on the single Vulkan queue.
@@ -1204,6 +1275,7 @@ AccelerationStructureBuildDesc extract_accel_descriptor(Address descriptor) {
             tri.triangle_count = static_cast<std::uint32_t>(descriptor_u64(geom, "triangleCount"));
             tri.transform_buffer = buffer_of(descriptor_object(geom, "transformationMatrixBuffer"));
             tri.transform_offset = descriptor_u64(geom, "transformationMatrixBufferOffset");
+            tri.transform_layout = static_cast<std::uint32_t>(descriptor_u64(geom, "transformationMatrixLayout"));
             tri.opaque = descriptor_bool(geom, "opaque");
             out.triangles.push_back(std::move(tri));
         }
@@ -1232,8 +1304,12 @@ void install_acceleration_structure() {
     r.method(as_cls, "cpuCacheMode", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "Q@:");
     r.method(as_cls, "hazardTrackingMode", [](CpuState& s, GuestMemory&) { s.x[0] = 2; }, false, "Q@:");
     r.method(as_cls, "resourceOptions", [](CpuState& s, GuestMemory&) { s.x[0] = 0x20; }, false, "Q@:");
-    r.method(as_cls, "heap", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "@@:");
-    r.method(as_cls, "heapOffset", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "Q@:");
+    r.method(as_cls, "heap", on<AccelerationStructureState>(as_what, [](AccelerationStructureState& a, CpuState& s, GuestMemory&) {
+        s.x[0] = a.heap_object;
+    }), false, "@@:");
+    r.method(as_cls, "heapOffset", on<AccelerationStructureState>(as_what, [](AccelerationStructureState& a, CpuState& s, GuestMemory&) {
+        s.x[0] = a.heap_offset;
+    }), false, "Q@:");
     r.method(as_cls, "isAliasable", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "B@:");
     r.method(as_cls, "makeAliasable", [](CpuState&, GuestMemory&) {}, false, "v@:");
 
@@ -1971,13 +2047,32 @@ Address new_function(LibraryState& library, Address device, std::string_view nam
         return runtime().create(classes.function, std::move(value));
     }
     std::shared_ptr<const msl::Function> found;
+    std::string compile_error;
     try {
         found = library.library->find(name);   // a lazy library compiles it now
     } catch (const std::exception& failure) {
-        error = failure.what();
+        compile_error = failure.what();
+    }
+    if (!found && library.allow_undefined_symbols && !library.msl_source.empty()) {
+        const auto outline_it = std::find_if(library.library->functions.begin(), library.library->functions.end(),
+                                             [&](const auto& f) { return f->name == name; });
+        if (outline_it != library.library->functions.end()) {
+            auto value = std::make_shared<FunctionState>();
+            value->deferred_name = std::string(name);
+            value->deferred_stage = (*outline_it)->stage;
+            value->deferred_source = library.msl_source;
+            value->deferred_options = library.msl_options;
+            if (values) value->deferred_constants = *values;
+            value->deferred_error = compile_error.empty() ? "unresolved external symbol" : compile_error;
+            value->device = device;
+            value->specialized = values != nullptr;
+            return runtime().create(classes.function, std::move(value));
+        }
+    }
+    if (!found) {
+        error = !compile_error.empty() ? compile_error : ("Function " + std::string(name) + " was not found in the library");
         return 0;
     }
-    if (!found) { error = "Function " + std::string(name) + " was not found in the library"; return 0; }
     auto function = std::make_shared<ShaderFunction>(library.library->device, found);
     if (values) {
         if (auto failure = function->specialize(*values)) { error = *failure; return 0; }
@@ -1989,12 +2084,69 @@ Address new_function(LibraryState& library, Address device, std::string_view nam
     return runtime().create(classes.function, std::move(value));
 }
 
-std::shared_ptr<ShaderFunction> pipeline_function(Address object, std::string_view role) {
+// Collects preloaded MTLDynamicLibrary states from an NSArray<id<MTLDynamicLibrary>>*.
+struct PreloadedLibraries {
+    std::vector<std::shared_ptr<const air::DynamicLibrary>> foreign;
+    std::vector<std::string> msl_sources;
+};
+
+PreloadedLibraries extract_preloaded_libraries(Address array) {
+    PreloadedLibraries out;
+    if (!array) return out;
+    auto& r = runtime();
+    const auto count = r.objc.send(array, "count").x0;
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const auto item = r.objc.send(array, "objectAtIndex:", {i}).x0;
+        const auto dyn = optional_state<DynamicLibraryState>(item);
+        if (!dyn) continue;
+        if (dyn->foreign) out.foreign.push_back(dyn->foreign);
+        if (!dyn->msl_source.empty()) out.msl_sources.push_back(dyn->msl_source);
+    }
+    return out;
+}
+
+std::string combine_msl_with_dynamic_libraries(const std::vector<std::string>& dyn_sources, const std::string& main_source) {
+    if (dyn_sources.empty()) return main_source;
+    std::string combined;
+    for (const auto& src : dyn_sources) {
+        combined += src;
+        if (!combined.empty() && combined.back() != '\n') combined += '\n';
+    }
+    combined += main_source;
+    return combined;
+}
+
+std::shared_ptr<ShaderFunction> pipeline_function(Address object, std::string_view role,
+                                                  const std::vector<std::string>* preloaded_msl = nullptr) {
     if (!object) return nullptr;
     const auto value = state<FunctionState>(object, "MTLFunction");
     if (value->foreign)
         throw std::runtime_error(std::string(role) + " " + value->foreign->name +
                                  " is from a precompiled library; its pipeline's other functions must be too");
+    if (!value->function && !value->deferred_name.empty()) {
+        if (!preloaded_msl || preloaded_msl->empty())
+            throw std::runtime_error(value->deferred_error.empty()
+                                         ? (std::string(role) + " " + value->deferred_name + " has unresolved external symbols")
+                                         : value->deferred_error);
+        const auto dev = device_of_object(value->device);
+        auto opts = value->deferred_options;
+        opts.entries = {value->deferred_name};
+        const auto combined = combine_msl_with_dynamic_libraries(*preloaded_msl, value->deferred_source);
+        auto result = msl::compile(combined, opts);
+        if (!result.success()) throw std::runtime_error(msl::format_diagnostics(result.diagnostics));
+        if (result.functions.size() != 1)
+            throw std::runtime_error("the MSL compiler returned no function " + value->deferred_name);
+        auto fn = std::make_shared<ShaderFunction>(dev, std::make_shared<const msl::Function>(std::move(result.functions.front())));
+        if (value->deferred_constants) {
+            if (auto failure = fn->specialize(*value->deferred_constants)) throw std::runtime_error(*failure);
+        } else {
+            for (const auto& constant : fn->reflection().function_constants)
+                if (constant.required)
+                    throw std::runtime_error(std::string(role) + " " + fn->name() + " uses function constant " +
+                                             constant.name + " but was created without MTLFunctionConstantValues");
+        }
+        return fn;
+    }
     if (!value->specialized)
         for (const auto& constant : value->function->reflection().function_constants)
             if (constant.required)
@@ -2020,8 +2172,77 @@ void install_library_and_function() {
         for (const auto name : names) r.release(name);
         s.x[0] = r.autorelease(array);
     }));
-    r.method(classes.library, "type", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "q@:");   // executable
-    r.method(classes.library, "installName", [](CpuState& s, GuestMemory&) { s.x[0] = 0; });
+    r.method(classes.library, "type", on<LibraryState>(library_what, [](LibraryState& l, CpuState& s, GuestMemory&) {
+        s.x[0] = static_cast<std::uint64_t>(l.library_type);
+    }), false, "q@:");
+    r.method(classes.library, "installName", on<LibraryState>(library_what, [&r](LibraryState& l, CpuState& s, GuestMemory&) {
+        if (l.install_name.empty()) { s.x[0] = 0; return; }
+        Address created = 0;
+        {
+            std::lock_guard lock(l.mutex);
+            if (!l.install_name_object) {
+                created = r.cf.string(l.install_name);
+                l.install_name_object = created;
+            }
+            s.x[0] = l.install_name_object;
+        }
+        if (created) l.keep(created);
+    }), false, "@@:");
+
+    // MTLDynamicLibrary.
+    install_label(classes.dynamic_library);
+    install_device_getter(classes.dynamic_library);
+    const auto dyn_what = "MTLDynamicLibrary";
+    r.method(classes.dynamic_library, "installName", on<DynamicLibraryState>(dyn_what, [&r](DynamicLibraryState& d, CpuState& s, GuestMemory&) {
+        if (d.install_name.empty()) { s.x[0] = 0; return; }
+        Address created = 0;
+        {
+            std::lock_guard lock(d.mutex);
+            if (!d.install_name_object) {
+                created = r.cf.string(d.install_name);
+                d.install_name_object = created;
+            }
+            s.x[0] = d.install_name_object;
+        }
+        if (created) d.keep(created);
+    }), false, "@@:");
+    r.method(classes.dynamic_library, "serializeToURL:error:", on<DynamicLibraryState>(dyn_what, [&r](DynamicLibraryState& d, CpuState& s, GuestMemory& m) {
+        const auto path = archive_path(s.x[2]);
+        const auto error_out = s.x[3];
+        if (path.empty()) {
+            r.set_error(m, error_out, "MTLDynamicLibraryDomain", 1, "serializeToURL: invalid destination URL");
+            s.x[0] = 0;
+            return;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            r.set_error(m, error_out, "MTLDynamicLibraryDomain", 1, "serializeToURL: cannot open " + path.string());
+            s.x[0] = 0;
+            return;
+        }
+        if (d.foreign) {
+            const auto& raw = d.foreign->library()->raw_bytes();
+            out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        } else {
+            // Serialized MSL dynamic library: magic "ALDYLIB1" + uint32 installName len + installName + uint32 src len + src.
+            out.write("ALDYLIB1", 8);
+            const auto write_str = [&](const std::string& str) {
+                const auto len = static_cast<std::uint32_t>(str.size());
+                out.write(reinterpret_cast<const char*>(&len), 4);
+                out.write(str.data(), static_cast<std::streamsize>(str.size()));
+            };
+            write_str(d.install_name);
+            write_str(d.msl_source);
+        }
+        if (!out) {
+            r.set_error(m, error_out, "MTLDynamicLibraryDomain", 1, "serializeToURL: write failed for " + path.string());
+            s.x[0] = 0;
+            return;
+        }
+        s.x[0] = 1;
+    }), false, "B@:@^@");
     r.method(classes.library, "newFunctionWithName:", on<LibraryState>(library_what, [&r](LibraryState& l, CpuState& s, GuestMemory&) {
         std::string error;
         const auto fname = r.utf8(s.x[2]);
@@ -2115,6 +2336,90 @@ void install_library_and_function() {
             s.x[0] = new_function(l, l.device, r.utf8(descriptor_object(descriptor, "name")), constants ? &values : nullptr, error);
             if (!s.x[0]) r.set_error(m, error_out, "MTLLibraryErrorDomain", 5, error);
         }), false, "@@:@^@");
+    const auto async_function_desc = [&r](LibraryState& l, CpuState& s, GuestMemory&) {
+        const auto descriptor = s.x[2];
+        const auto block = s.x[3];
+        if (!block) return;
+        const auto name = descriptor ? r.utf8(descriptor_object(descriptor, "name")) : std::string{};
+        const auto constants = descriptor ? descriptor_object(descriptor, "constantValues") : 0;
+        const auto values = constant_values(constants);
+        const bool has_constants = constants != 0;
+        const auto copied = r.copy_block(block);
+        const auto device_obj = r.retain(l.device);
+        const auto shader_lib = l.library;
+        const auto foreign_lib = l.foreign;
+        struct AsyncResult {
+            std::shared_ptr<ShaderFunction> function;
+            std::shared_ptr<const ForeignFunction> foreign;
+            std::string error;
+        };
+        auto result = std::make_shared<AsyncResult>();
+        auto host_work = [result, name, values, has_constants, shader_lib, foreign_lib] {
+            if (foreign_lib) {
+                LibraryState temp;
+                temp.foreign = foreign_lib;
+                result->foreign = foreign_function(temp, name, has_constants ? &values : nullptr, result->error);
+                return;
+            }
+            std::shared_ptr<const msl::Function> found;
+            try {
+                found = shader_lib->find(name);
+            } catch (const std::exception& failure) {
+                result->error = failure.what();
+                return;
+            }
+            if (!found) {
+                result->error = "Function " + name + " was not found in the library";
+                return;
+            }
+            auto fn = std::make_shared<ShaderFunction>(shader_lib->device, found);
+            if (has_constants) {
+                if (auto failure = fn->specialize(values)) {
+                    result->error = *failure;
+                    return;
+                }
+            }
+            result->function = std::move(fn);
+        };
+        auto deliver = [&r, result, copied, device_obj, has_constants] {
+            Address function{};
+            if (result->foreign) {
+                auto value = std::make_shared<FunctionState>();
+                value->foreign = result->foreign;
+                value->device = device_obj;
+                value->specialized = has_constants;
+                function = r.create(classes.function, std::move(value));
+            } else if (result->function) {
+                auto value = std::make_shared<FunctionState>();
+                value->function = result->function;
+                value->device = device_obj;
+                value->specialized = has_constants;
+                function = r.create(classes.function, std::move(value));
+            }
+            const auto failure = function ? 0 : r.error("MTLLibraryErrorDomain", 5, result->error);
+            r.invoke_block(copied, {function, failure}, true);
+            r.release(function);
+            r.release(device_obj);
+        };
+        if (!run_async_compile(host_work, deliver)) {
+            host_work();
+            deliver();
+        }
+    };
+    r.method(classes.library, "newFunctionWithDescriptor:completionHandler:",
+             on<LibraryState>(library_what, async_function_desc), false, "v@:@@?");
+    r.method(classes.library, "newIntersectionFunctionWithDescriptor:error:", on<LibraryState>(library_what,
+        [&r](LibraryState& l, CpuState& s, GuestMemory& m) {
+            std::string error;
+            const auto descriptor = s.x[2];
+            const auto error_out = s.x[3];
+            const auto constants = descriptor_object(descriptor, "constantValues");
+            const auto values = constant_values(constants);
+            s.x[0] = new_function(l, l.device, r.utf8(descriptor_object(descriptor, "name")), constants ? &values : nullptr, error);
+            if (!s.x[0]) r.set_error(m, error_out, "MTLLibraryErrorDomain", 5, error);
+        }), false, "@@:@^@");
+    r.method(classes.library, "newIntersectionFunctionWithDescriptor:completionHandler:",
+             on<LibraryState>(library_what, async_function_desc), false, "v@:@@?");
 
     const auto cls = classes.function;
     install_label(cls);
@@ -2122,7 +2427,7 @@ void install_library_and_function() {
     const auto what = "MTLFunction";
     r.method(cls, "name", on<FunctionState>(what, [&r](FunctionState& f, CpuState& s, GuestMemory&) {
         std::lock_guard lock(f.mutex);
-        if (!f.name) f.name = r.cf.string(f.foreign ? f.foreign->name : f.function->name());
+        if (!f.name) f.name = r.cf.string(f.foreign ? f.foreign->name : f.function ? f.function->name() : f.deferred_name);
         s.x[0] = f.name;
     }));
     r.method(cls, "dealloc", [&r, cls](CpuState& s, GuestMemory&) {
@@ -2139,10 +2444,12 @@ void install_library_and_function() {
                    : f.foreign->stage == "Mesh" ? 7 : f.foreign->stage == "Object" ? 8 : 3;
             return;
         }
-        switch (f.function->stage()) {
+        const auto st = f.function ? f.function->stage() : f.deferred_stage;
+        switch (st) {
         case msl::Stage::vertex: s.x[0] = 1; break;
         case msl::Stage::fragment: s.x[0] = 2; break;
         case msl::Stage::kernel: s.x[0] = 3; break;
+        case msl::Stage::intersection: s.x[0] = 6; break;
         case msl::Stage::mesh: s.x[0] = 7; break;
         case msl::Stage::object: s.x[0] = 8; break;
         }
@@ -2150,14 +2457,14 @@ void install_library_and_function() {
     r.method(cls, "options", [](CpuState& s, GuestMemory&) { s.x[0] = 0; }, false, "Q@:");
     r.method(cls, "patchType", on<FunctionState>(what, [](FunctionState& f, CpuState& s, GuestMemory&) {
         // MTLPatchTypeNone = 0, MTLPatchTypeTriangle = 1, MTLPatchTypeQuad = 2.
-        if (!f.foreign && f.function->reflection().patch) {
+        if (!f.foreign && f.function && f.function->reflection().patch) {
             s.x[0] = f.function->reflection().patch->kind == msl::Patch::Kind::quad ? 2 : 1;
             return;
         }
         s.x[0] = 0;
     }), false, "Q@:");
     r.method(cls, "patchControlPointCount", on<FunctionState>(what, [](FunctionState& f, CpuState& s, GuestMemory&) {
-        if (!f.foreign && f.function->reflection().patch && f.function->reflection().patch->control_points) {
+        if (!f.foreign && f.function && f.function->reflection().patch && f.function->reflection().patch->control_points) {
             s.x[0] = f.function->reflection().patch->control_points;
             return;
         }
@@ -2283,8 +2590,9 @@ void install_library_and_function() {
                 const auto kind = argument.pointer                                        ? data_type_pointer
                                   : argument.resource == Resource::texture                ? data_type_texture
                                   : argument.resource == Resource::sampler                ? data_type_sampler
-                                  : argument.resource == Resource::acceleration_structure    ? data_type_instance_acceleration_structure
-                                  : argument.resource == Resource::indirect_command_buffer   ? data_type_indirect_command_buffer
+                                  : argument.resource == Resource::acceleration_structure       ? data_type_instance_acceleration_structure
+                                  : argument.resource == Resource::indirect_command_buffer      ? data_type_indirect_command_buffer
+                                  : argument.resource == Resource::intersection_function_table  ? data_type_intersection_function_table
                                   : !argument.nested.empty()                              ? 1U
                                                                                           : static_cast<std::uint32_t>(data_type(reflection, argument.type));
                 std::shared_ptr<ArgumentEncoderState> nested;
@@ -2319,17 +2627,18 @@ const ForeignFunction& foreign_pipeline_function(const std::shared_ptr<const For
     return *function;
 }
 
-std::shared_ptr<air::ForeignPipeline> foreign_pipeline_with_device(std::shared_ptr<Device> owner,
-                                                                   const std::shared_ptr<const air::Library>& library,
-                                                                   const json::Value& descriptor) {
+std::shared_ptr<air::ForeignPipeline> foreign_pipeline_with_device(
+    std::shared_ptr<Device> owner, const std::shared_ptr<const air::Library>& library, const json::Value& descriptor,
+    const std::vector<std::shared_ptr<const air::DynamicLibrary>>& preloaded = {}) {
     const auto& translator = air::TranslatorDevice::of(*owner);
-    auto compiled = std::make_shared<const air::Pipeline>(translator, *library, descriptor);
-    return std::make_shared<air::ForeignPipeline>(std::move(owner), std::move(compiled), library, descriptor);
+    auto compiled = std::make_shared<const air::Pipeline>(translator, *library, descriptor, preloaded);
+    return std::make_shared<air::ForeignPipeline>(std::move(owner), std::move(compiled), library, descriptor, preloaded);
 }
 
-std::shared_ptr<air::ForeignPipeline> foreign_pipeline(Address device, const std::shared_ptr<const air::Library>& library,
-                                                       const json::Value& descriptor) {
-    return foreign_pipeline_with_device(device_of_object(device), library, descriptor);
+std::shared_ptr<air::ForeignPipeline> foreign_pipeline(
+    Address device, const std::shared_ptr<const air::Library>& library, const json::Value& descriptor,
+    const std::vector<std::shared_ptr<const air::DynamicLibrary>>& preloaded = {}) {
+    return foreign_pipeline_with_device(device_of_object(device), library, descriptor, preloaded);
 }
 
 // Extracts the JSON descriptor for a precompiled-library render pipeline on the calling guest thread.
@@ -2420,7 +2729,13 @@ std::pair<std::shared_ptr<const air::Library>, json::Value> extract_foreign_rend
 // the translator (descriptor form: m2v_pipeline_compile).
 std::shared_ptr<air::ForeignPipeline> foreign_render_pipeline(Address device, Address descriptor) {
     auto [library, d] = extract_foreign_render_pipeline(descriptor);
-    return foreign_pipeline(device, library, d);
+    auto preloaded = extract_preloaded_libraries(descriptor ? descriptor_object(descriptor, "vertexPreloadedLibraries") : 0);
+    if (const auto frag_pre = descriptor ? descriptor_object(descriptor, "fragmentPreloadedLibraries") : 0) {
+        auto f = extract_preloaded_libraries(frag_pre);
+        preloaded.foreign.insert(preloaded.foreign.end(), f.foreign.begin(), f.foreign.end());
+    }
+    if (const auto d_obj = device_of_object(device)) d_obj->has_foreign_pipelines.store(true, std::memory_order_relaxed);
+    return foreign_pipeline(device, library, d, preloaded.foreign);
 }
 
 std::pair<std::shared_ptr<const air::Library>, json::Value> extract_foreign_compute_pipeline(Address function_object,
@@ -2437,17 +2752,21 @@ std::pair<std::shared_ptr<const air::Library>, json::Value> extract_foreign_comp
     return {function->library, std::move(d)};
 }
 
-std::shared_ptr<air::ForeignPipeline> foreign_compute_pipeline(Address device, Address function_object, std::uint32_t max_threads,
-                                                               bool multiple_of_width = false) {
+std::shared_ptr<air::ForeignPipeline> foreign_compute_pipeline(
+    Address device, Address function_object, std::uint32_t max_threads, bool multiple_of_width = false,
+    const std::vector<std::shared_ptr<const air::DynamicLibrary>>& preloaded = {}) {
     auto [library, d] = extract_foreign_compute_pipeline(function_object, max_threads, multiple_of_width);
-    return foreign_pipeline(device, library, d);
+    if (const auto d_obj = device_of_object(device)) d_obj->has_foreign_pipelines.store(true, std::memory_order_relaxed);
+    return foreign_pipeline(device, library, d, preloaded);
 }
 
 RenderPipelineDescriptor extract_render_pipeline_descriptor(Address descriptor) {
     if (!descriptor) throw std::runtime_error("nil render pipeline descriptor");
     RenderPipelineDescriptor d;
-    d.vertex = pipeline_function(descriptor_object(descriptor, "vertexFunction"), "vertexFunction");
-    d.fragment = pipeline_function(descriptor_object(descriptor, "fragmentFunction"), "fragmentFunction");
+    const auto vpre = extract_preloaded_libraries(descriptor_object(descriptor, "vertexPreloadedLibraries"));
+    const auto fpre = extract_preloaded_libraries(descriptor_object(descriptor, "fragmentPreloadedLibraries"));
+    d.vertex = pipeline_function(descriptor_object(descriptor, "vertexFunction"), "vertexFunction", &vpre.msl_sources);
+    d.fragment = pipeline_function(descriptor_object(descriptor, "fragmentFunction"), "fragmentFunction", &fpre.msl_sources);
     if (const auto colors = descriptor_child(descriptor, "colorAttachments"))
         for (std::uint32_t index = 0; index < 8; ++index) {
             const auto element = descriptor_element(colors, index);
@@ -2660,8 +2979,9 @@ Address compute_reflection(const ComputePipeline& pipeline) {
 }
 
 std::shared_ptr<ComputePipeline> compute_pipeline(Address device, Address function, std::uint32_t max_threads,
-                                                  bool support_indirect_command_buffers = false) {
-    return ComputePipeline::create(device_of_object(device), pipeline_function(function, "computeFunction"),
+                                                  bool support_indirect_command_buffers = false,
+                                                  const std::vector<std::string>* preloaded_msl = nullptr) {
+    return ComputePipeline::create(device_of_object(device), pipeline_function(function, "computeFunction", preloaded_msl),
                                    max_threads, support_indirect_command_buffers);
 }
 
@@ -2713,6 +3033,14 @@ void install_pipeline_states() {
         t->device = device;
         t->intersection = intersection;
         t->count = descriptor_u64(desc, "functionCount");
+        if (intersection) {
+            const auto dev = device_of_object(device);
+            t->gpu_table = Buffer::create(dev, sizeof(IftGpuTable), {StorageMode::shared, 1});
+            if (auto* ptr = reinterpret_cast<IftGpuTable*>(t->gpu_table->contents())) {
+                std::memset(ptr, 0, sizeof(IftGpuTable));
+                ptr->tlas_masks_table = AccelerationStructure::tlas_mask_table_address(*dev);
+            }
+        }
         return r.create(intersection ? classes.intersection_function_table : classes.visible_function_table, std::move(t));
     };
     r.method(classes.render_pipeline, "functionHandleWithFunction:stage:", on<RenderPipelineObject>("MTLRenderPipelineState",
@@ -2819,29 +3147,59 @@ void install_argument_encoder() {
     const auto what = "MTLArgumentEncoder";
     r.method(cls, "encodedLength", on<ArgumentEncoderState>(what, [](ArgumentEncoderState& a, CpuState& s, GuestMemory&) { s.x[0] = a.length; }), false, "Q@:");
     r.method(cls, "alignment", on<ArgumentEncoderState>(what, [](ArgumentEncoderState& a, CpuState& s, GuestMemory&) { s.x[0] = a.alignment; }), false, "Q@:");
-    r.method(cls, "setArgumentBuffer:offset:", on<ArgumentEncoderState>(what, [](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
-        a.buffer = s.x[2];
-        a.offset = s.x[3];
+    const auto bind_argument_buffer = [](ArgumentEncoderState& a, Address buf_obj, std::uint64_t off) {
+        a.buffer = buf_obj;
+        a.offset = off;
+        a.bound_buffer = buf_obj ? buffer_of(buf_obj) : nullptr;
+        a.mapped = a.bound_buffer ? a.bound_buffer->contents() : nullptr;
+        a.mapped_length = a.bound_buffer ? a.bound_buffer->length : 0;
+    };
+    r.method(cls, "setArgumentBuffer:offset:", on<ArgumentEncoderState>(what, [bind_argument_buffer](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
+        bind_argument_buffer(a, s.x[2], s.x[3]);
     }), false, "v@:@Q");
-    r.method(cls, "setArgumentBuffer:startOffset:arrayElement:", on<ArgumentEncoderState>(what, [](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
-        a.buffer = s.x[2];
-        a.offset = s.x[3] + s.x[4] * a.length;
+    r.method(cls, "setArgumentBuffer:startOffset:arrayElement:", on<ArgumentEncoderState>(what, [bind_argument_buffer](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
+        bind_argument_buffer(a, s.x[2], s.x[3] + s.x[4] * a.length);
     }), false, "v@:@QQ");
     const auto slot = [](ArgumentEncoderState& a, std::uint64_t index) -> std::uint8_t* {
-        // The slot at `index`, or the element of the array slot that covers it.
-        auto found = a.slots.upper_bound(static_cast<std::uint32_t>(index));
-        if (found == a.slots.begin() || index >= (--found)->first + std::max(1U, found->second.count))
-            throw std::runtime_error("Alchemy Metal: argument encoder has no index " + std::to_string(index));
-        const auto offset = found->second.offset + (index - found->first) * found->second.stride;
-        const auto buffer = buffer_of(a.buffer);
-        if (!buffer || !buffer->contents()) throw std::runtime_error("Alchemy Metal: argument buffer must be CPU-visible");
-        if (a.offset + offset + std::max<std::uint64_t>(1, found->second.stride) > buffer->length)
+        if (!a.flat_built) {
+            a.flat_built = true;
+            std::uint32_t max_idx = 0;
+            for (const auto& [k, v] : a.slots) {
+                const auto end = k + std::max(1U, v.count);
+                if (end <= 2048 && end > max_idx) max_idx = end;
+            }
+            if (max_idx) {
+                a.flat_slots.assign(max_idx, {});
+                for (const auto& [k, v] : a.slots) {
+                    const auto cnt = std::max(1U, v.count);
+                    const auto sz = std::max<std::uint64_t>(1, v.stride);
+                    for (std::uint32_t i = 0; i < cnt && k + i < max_idx; ++i)
+                        a.flat_slots[k + i] = {v.offset + static_cast<std::uint64_t>(i) * v.stride, sz, true};
+                }
+            }
+        }
+        std::uint64_t offset = 0, elem_size = 1;
+        if (index < a.flat_slots.size() && a.flat_slots[index].valid) {
+            offset = a.flat_slots[index].offset;
+            elem_size = a.flat_slots[index].size;
+        } else {
+            auto found = a.slots.upper_bound(static_cast<std::uint32_t>(index));
+            if (found == a.slots.begin() || index >= (--found)->first + std::max(1U, found->second.count))
+                throw std::runtime_error("Alchemy Metal: argument encoder has no index " + std::to_string(index));
+            offset = found->second.offset + (index - found->first) * found->second.stride;
+            elem_size = std::max<std::uint64_t>(1, found->second.stride);
+        }
+        if (!a.mapped) throw std::runtime_error("Alchemy Metal: argument buffer must be CPU-visible");
+        if (a.offset + offset + elem_size > a.mapped_length)
             throw std::runtime_error("Alchemy Metal: argument buffer too small");
-        return buffer->contents() + a.offset + offset;
+        return a.mapped + a.offset + offset;
     };
     r.method(cls, "setBuffer:offset:atIndex:", on<ArgumentEncoderState>(what, [slot](ArgumentEncoderState& a, CpuState& s, GuestMemory&) {
-        const auto buffer = buffer_of(s.x[2]);
-        const std::uint64_t address = buffer ? buffer->address + s.x[3] : 0;
+        std::uint64_t address = 0;
+        if (s.x[2]) {
+            const auto buffer = buffer_of(s.x[2]);
+            if (buffer) address = buffer->address + s.x[3];
+        }
         std::memcpy(slot(a, s.x[4]), &address, 8);
     }), false, "v@:@QQ");
     r.method(cls, "setBuffers:offsets:withRange:", on<ArgumentEncoderState>(what, [slot](ArgumentEncoderState& a, CpuState& s, GuestMemory& m) {
@@ -2898,6 +3256,7 @@ void install_argument_encoder() {
         if (object) {
             const auto as = accel_of(object);
             id = as->bindless_slot();
+            if (!id) id = as->device_address;
             if (!id)
                 throw std::runtime_error("Alchemy Metal: this acceleration structure cannot be in an argument buffer "
                                          "(device lacks descriptorBindingAccelerationStructureUpdateAfterBind, set is full, "
@@ -3059,6 +3418,55 @@ void install_small_objects() {
         texture->heap_object = keep_retained(*texture, s.x[0]);
         s.x[0] = object;
     }), false, "@@:@");
+    r.method(classes.heap, "newAccelerationStructureWithSize:offset:", on<HeapState>(heap_what, [&r](HeapState& h, CpuState& s, GuestMemory&) {
+        const auto dev = device_of_object(h.device);
+        if (!h.heap->placement || !dev->acceleration_structure) { s.x[0] = 0; return; }
+        const auto self = s.x[0];
+        auto value = std::make_shared<AccelerationStructureState>();
+        value->as = AccelerationStructure::create_placed(h.heap->placement, s.x[3], s.x[2]);
+        value->device = h.device;
+        value->heap_object = keep_retained(*value, self);
+        value->heap_offset = s.x[3];
+        s.x[0] = r.create(classes.acceleration_structure, std::move(value));
+    }), false, "@@:QQ");
+    r.method(classes.heap, "newAccelerationStructureWithDescriptor:offset:", on<HeapState>(heap_what, [&r](HeapState& h, CpuState& s, GuestMemory&) {
+        const auto dev = device_of_object(h.device);
+        if (!h.heap->placement || !dev->acceleration_structure || !s.x[2]) { s.x[0] = 0; return; }
+        const auto sizes = query_acceleration_structure_sizes(*dev, extract_accel_descriptor(s.x[2]));
+        const auto self = s.x[0];
+        auto value = std::make_shared<AccelerationStructureState>();
+        value->as = AccelerationStructure::create_placed(h.heap->placement, s.x[3], sizes.acceleration_structure_size);
+        value->device = h.device;
+        value->heap_object = keep_retained(*value, self);
+        value->heap_offset = s.x[3];
+        s.x[0] = r.create(classes.acceleration_structure, std::move(value));
+    }), false, "@@:@Q");
+    r.method(classes.heap, "newAccelerationStructureWithSize:", on<HeapState>(heap_what, [&r](HeapState& h, CpuState& s, GuestMemory&) {
+        const auto dev = device_of_object(h.device);
+        const auto aligned = (std::max<std::uint64_t>(s.x[2], 256) + 255) & ~std::uint64_t{255};
+        if (h.heap->placement || !dev->acceleration_structure || !h.heap->reserve(aligned)) { s.x[0] = 0; return; }
+        const auto self = s.x[0];
+        auto value = std::make_shared<AccelerationStructureState>();
+        value->as = AccelerationStructure::create(dev, aligned);
+        value->device = h.device;
+        value->heap = h.heap;
+        value->heap_object = keep_retained(*value, self);
+        s.x[0] = r.create(classes.acceleration_structure, std::move(value));
+    }), false, "@@:Q");
+    r.method(classes.heap, "newAccelerationStructureWithDescriptor:", on<HeapState>(heap_what, [&r](HeapState& h, CpuState& s, GuestMemory&) {
+        const auto dev = device_of_object(h.device);
+        if (h.heap->placement || !dev->acceleration_structure || !s.x[2]) { s.x[0] = 0; return; }
+        const auto sizes = query_acceleration_structure_sizes(*dev, extract_accel_descriptor(s.x[2]));
+        const auto aligned = (std::max<std::uint64_t>(sizes.acceleration_structure_size, 256) + 255) & ~std::uint64_t{255};
+        if (!h.heap->reserve(aligned)) { s.x[0] = 0; return; }
+        const auto self = s.x[0];
+        auto value = std::make_shared<AccelerationStructureState>();
+        value->as = AccelerationStructure::create(dev, aligned);
+        value->device = h.device;
+        value->heap = h.heap;
+        value->heap_object = keep_retained(*value, self);
+        s.x[0] = r.create(classes.acceleration_structure, std::move(value));
+    }), false, "@@:@");
 
     // Shared events.
     const auto event_what = "MTLSharedEvent";
@@ -3163,6 +3571,7 @@ void install_small_objects() {
             r.process.release_guest(scratch);
             if (pipeline) {
                 r.release(pipeline);
+                a.has_data = true;
                 s.x[0] = 1;
                 return;
             }
@@ -3275,11 +3684,13 @@ void install_device() {
     answer("isDepth24Stencil8PixelFormatSupported", [](const DeviceProfile& p) -> std::uint64_t { return p.depth24_stencil8; }, "B@:");
     answer("supportsRaytracing", [](const DeviceProfile& p) -> std::uint64_t { return p.raytracing; }, "B@:");
     answer("supportsRaytracingFromRender", [](const DeviceProfile& p) -> std::uint64_t { return p.raytracing; }, "B@:");
-    // Not translated: no function pointers, dynamic libraries,
+    answer("supportsDynamicLibraries", [](const DeviceProfile&) -> std::uint64_t { return 1; }, "B@:");
+    answer("supportsRenderDynamicLibraries", [](const DeviceProfile&) -> std::uint64_t { return 1; }, "B@:");
+    // Not translated: no function pointers,
     // raster order groups, programmable sample positions or pull-model interpolation.
     for (const auto selector : {"supportsFunctionPointers", "supportsFunctionPointersFromRender",
-                                "supportsPrimitiveMotionBlur", "supportsDynamicLibraries",
-                                "supportsRenderDynamicLibraries", "areRasterOrderGroupsSupported",
+                                "supportsPrimitiveMotionBlur",
+                                "areRasterOrderGroupsSupported",
                                 "areProgrammableSamplePositionsSupported", "supportsPullModelInterpolation"})
         answer(selector, [](const DeviceProfile&) -> std::uint64_t { return 0; }, "B@:");
     // The timestamp counter set when Vulkan has graphics+compute timestamps,
@@ -3358,6 +3769,21 @@ void install_device() {
         s.x[0] = (requirements.size + requirements.alignment - 1) / requirements.alignment * requirements.alignment;
         s.x[1] = requirements.alignment;
     }, false, "{MTLSizeAndAlign=QQ}@:@");
+    r.method(cls, "heapAccelerationStructureSizeAndAlignWithSize:", [](CpuState& s, GuestMemory&) {
+        const auto aligned = (std::max<std::uint64_t>(s.x[2], 256) + 255) & ~std::uint64_t{255};
+        const auto requirements = placed_buffer_requirements(*device_of_object(s.x[0]), aligned);
+        s.x[0] = (requirements.size + requirements.alignment - 1) / requirements.alignment * requirements.alignment;
+        s.x[1] = requirements.alignment;
+    }, false, "{MTLSizeAndAlign=QQ}@:Q");
+    r.method(cls, "heapAccelerationStructureSizeAndAlignWithDescriptor:", [](CpuState& s, GuestMemory&) {
+        const auto dev = device_of_object(s.x[0]);
+        if (!dev->acceleration_structure || !s.x[2]) { s.x[0] = 0; s.x[1] = 256; return; }
+        const auto sizes = query_acceleration_structure_sizes(*dev, extract_accel_descriptor(s.x[2]));
+        const auto aligned = (std::max<std::uint64_t>(sizes.acceleration_structure_size, 256) + 255) & ~std::uint64_t{255};
+        const auto requirements = placed_buffer_requirements(*dev, aligned);
+        s.x[0] = (requirements.size + requirements.alignment - 1) / requirements.alignment * requirements.alignment;
+        s.x[1] = requirements.alignment;
+    }, false, "{MTLSizeAndAlign=QQ}@:@");
     // Ray tracing acceleration structures (VK_KHR_acceleration_structure).
     // MTLAccelerationStructureSizes (24 bytes) returns through x8.
     r.method(cls, "accelerationStructureSizesWithDescriptor:", [](CpuState& s, GuestMemory& m) {
@@ -3428,7 +3854,9 @@ void install_device() {
         s.x[0] = r.create(classes.log_state, std::move(value));
     }, false, "@@:@^@");
     r.method(cls, "newBufferWithLength:options:", [](CpuState& s, GuestMemory&) {
-        s.x[0] = new_buffer(s.x[0], ResourceOptions::decode(s.x[3]), s.x[2]);
+        const auto object = new_buffer(s.x[0], ResourceOptions::decode(s.x[3]), s.x[2]);
+        state<BufferState>(object, "MTLBuffer")->buffer->zero_initialize();
+        s.x[0] = object;
     }, false, "@@:QQ");
     r.method(cls, "newBufferWithBytes:length:options:", [](CpuState& s, GuestMemory& m) {
         const auto bytes = guest_bytes(m, s.x[2], s.x[3]);
@@ -3533,6 +3961,7 @@ void install_device() {
     // starts empty, as one made for another device does. A missing or
     // unreadable file fails with MTLBinaryArchiveErrorInvalidFile (1).
     r.method(cls, "newBinaryArchiveWithDescriptor:error:", [&r](CpuState& s, GuestMemory& m) {
+        bool loaded_valid{};
         if (const auto url = s.x[2] ? descriptor_object(s.x[2], "url") : 0) {
             const auto path = archive_path(url);
             std::ifstream file(path, std::ios::binary);
@@ -3542,12 +3971,15 @@ void install_device() {
                 return;
             }
             const std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-            if (bytes.size() >= archive_magic.size() && std::equal(archive_magic.begin(), archive_magic.end(), bytes.begin()))
+            if (bytes.size() >= archive_magic.size() && std::equal(archive_magic.begin(), archive_magic.end(), bytes.begin())) {
                 device_of_object(s.x[0])->merge_pipeline_cache(std::span(
                     reinterpret_cast<const std::uint8_t*>(bytes.data()) + archive_magic.size(), bytes.size() - archive_magic.size()));
+                loaded_valid = true;
+            }
         }
         auto value = std::make_shared<ArchiveState>();
         value->device = s.x[0];
+        value->has_data = loaded_valid;
         s.x[0] = r.create(classes.archive, std::move(value));
     }, false, "@@:@^@");
     // MTLCounterErrorDomain: MTLCounterErrorInvalid (2) for a counter set
@@ -3582,7 +4014,10 @@ void install_device() {
         if (air::available(&why)) {
             try {
                 auto value = std::make_shared<LibraryState>();
-                value->foreign = std::make_shared<const air::Library>(bytes);
+                auto parsed = std::make_shared<const air::Library>(bytes);
+                value->library_type = parsed->is_dynamic() ? 1 : 0;
+                value->install_name = parsed->install_name();
+                value->foreign = std::move(parsed);
                 value->device = device;
                 return r.create(classes.library, std::move(value));
             } catch (const air::TranslatorError& failure) {
@@ -3643,17 +4078,105 @@ void install_device() {
     r.method(cls, "newDefaultLibraryWithBundle:error:", [default_library](CpuState& s, GuestMemory& m) {
         s.x[0] = default_library(s.x[0], s.x[2], m, s.x[3]);
     }, false, "@@:@^@");
-    // A precompiled library handed over in memory (a dispatch_data_t; ANGLE's
-    // built-in shaders): with ALCHEMY_MSL_DUMP set its bytes go to the dump
-    // directory once (msl::dump_library_data; input for evaluating
-    // translators, never for git). It then fails like the file forms below.
-    // Loading an already compiled dynamic library uses a different NSError
-    // domain from compiling an MTLLibraryTypeDynamic source library.
-    for (const auto* selector : {"newDynamicLibrary:error:", "newDynamicLibraryWithURL:error:"})
-        r.method(cls, selector, [&r](CpuState& s, GuestMemory& m) {
-            r.set_error(m, s.x[3], "MTLDynamicLibraryDomain", 5, "Metal dynamic libraries require supportsDynamicLibraries");
+    // Dynamic libraries (MTLDynamicLibrary): created from an MTLLibrary of type
+    // MTLLibraryTypeDynamic or loaded from a serialized dynamic library URL.
+    r.method(cls, "newDynamicLibrary:error:", [&r](CpuState& s, GuestMemory& m) {
+        const auto device = s.x[0], lib_obj = s.x[2], error_out = s.x[3];
+        const auto lib = optional_state<LibraryState>(lib_obj);
+        if (!lib) {
+            r.set_error(m, error_out, "MTLDynamicLibraryDomain", 2, "Expected a valid MTLLibrary");
             s.x[0] = 0;
-        }, false, "@@:@^@");
+            return;
+        }
+        if (lib->library_type != 1) {
+            r.set_error(m, error_out, "MTLDynamicLibraryDomain", 2, "Expected a library with type MTLLibraryTypeDynamic");
+            s.x[0] = 0;
+            return;
+        }
+        if (lib->install_name.empty()) {
+            r.set_error(m, error_out, "MTLDynamicLibraryDomain", 3, "Dynamic library has no installName");
+            s.x[0] = 0;
+            return;
+        }
+        auto value = std::make_shared<DynamicLibraryState>();
+        value->device = device;
+        value->install_name = lib->install_name;
+        if (lib->foreign) {
+            try {
+                value->foreign = std::make_shared<const air::DynamicLibrary>(lib->foreign);
+                if (!value->foreign->install_name().empty()) value->install_name = value->foreign->install_name();
+            } catch (const air::TranslatorError& failure) {
+                r.set_error(m, error_out, "MTLDynamicLibraryDomain", 2, failure.what());
+                s.x[0] = 0;
+                return;
+            }
+        } else {
+            value->msl_source = lib->msl_source;
+            value->msl_options = lib->msl_options;
+        }
+        s.x[0] = r.create(classes.dynamic_library, std::move(value));
+    }, false, "@@:@^@");
+    r.method(cls, "newDynamicLibraryWithURL:error:", [&r](CpuState& s, GuestMemory& m) {
+        const auto device = s.x[0], url = s.x[2], error_out = s.x[3];
+        const auto path = archive_path(url);
+        std::ifstream file(path, std::ios::binary);
+        if (path.empty() || !file) {
+            r.set_error(m, error_out, "MTLDynamicLibraryDomain", 1, "No dynamic library at " + path.string());
+            s.x[0] = 0;
+            return;
+        }
+        const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        if (bytes.size() >= 16 && std::memcmp(bytes.data(), "ALDYLIB1", 8) == 0) {
+            std::size_t off = 8;
+            auto read_str = [&](std::string& out) -> bool {
+                if (off + 4 > bytes.size()) return false;
+                std::uint32_t len = 0;
+                std::memcpy(&len, bytes.data() + off, 4);
+                off += 4;
+                if (len > bytes.size() - off) return false;
+                out.assign(reinterpret_cast<const char*>(bytes.data() + off), len);
+                off += len;
+                return true;
+            };
+            std::string inst_name, msl_src;
+            if (!read_str(inst_name) || !read_str(msl_src) || inst_name.empty()) {
+                r.set_error(m, error_out, "MTLDynamicLibraryDomain", 1, "Invalid serialized dynamic library file");
+                s.x[0] = 0;
+                return;
+            }
+            auto value = std::make_shared<DynamicLibraryState>();
+            value->device = device;
+            value->install_name = std::move(inst_name);
+            value->msl_source = std::move(msl_src);
+            s.x[0] = r.create(classes.dynamic_library, std::move(value));
+            return;
+        }
+        if (bytes.size() >= 4 && std::memcmp(bytes.data(), "MTLB", 4) == 0) {
+            std::string why;
+            if (!air::available(&why)) {
+                r.set_error(m, error_out, "MTLDynamicLibraryDomain", 5,
+                            "precompiled dynamic libraries require the AIR translator" + (why.empty() ? std::string() : " (" + why + ")"));
+                s.x[0] = 0;
+                return;
+            }
+            try {
+                auto parsed = std::make_shared<const air::Library>(bytes);
+                auto dyn = std::make_shared<const air::DynamicLibrary>(parsed);
+                auto value = std::make_shared<DynamicLibraryState>();
+                value->device = device;
+                value->install_name = dyn->install_name();
+                value->foreign = std::move(dyn);
+                s.x[0] = r.create(classes.dynamic_library, std::move(value));
+                return;
+            } catch (const air::TranslatorError& failure) {
+                r.set_error(m, error_out, "MTLDynamicLibraryDomain", 2, failure.what());
+                s.x[0] = 0;
+                return;
+            }
+        }
+        r.set_error(m, error_out, "MTLDynamicLibraryDomain", 1, "Unrecognized dynamic library file format");
+        s.x[0] = 0;
+    }, false, "@@:@^@");
     r.method(cls, "newLibraryWithData:error:", [&r, metallib](CpuState& s, GuestMemory& m) {
         const auto data = s.x[2], error_out = s.x[3];
         std::vector<std::uint8_t> bytes;
@@ -3696,24 +4219,39 @@ void install_device() {
             settings = compile_options(options);
         }
         settings.subgroup_size = device_of_object(device)->profile().thread_execution_width;
-        // MTLLibraryTypeDynamic (1): dynamic libraries are not supported
-        // (supportsDynamicLibraries is NO), MTLLibraryErrorUnsupported (1).
-        if (options && descriptor_u64(options, "libraryType") == 1) {
-            error = "dynamic Metal libraries (MTLLibraryTypeDynamic) are not supported: supportsDynamicLibraries is NO";
-            code = 1;
+        const bool is_dynamic = options && descriptor_u64(options, "libraryType") == 1;
+        const std::string install_name = options ? r.utf8(descriptor_object(options, "installName")) : std::string{};
+        const bool allow_undef = options && descriptor_bool(options, "allowReferencingUndefinedSymbols");
+        if (is_dynamic && install_name.empty()) {
+            error = "MTLCompileOptions.installName must be non-nil for MTLLibraryTypeDynamic";
+            code = 3;
             return 0;
         }
+        const auto linked_libs = extract_preloaded_libraries(options ? descriptor_object(options, "libraries") : 0);
+        const std::string effective_source = combine_msl_with_dynamic_libraries(linked_libs.msl_sources, text);
         msl::CompileResult result;
         bool lazy = false;
         try {
-            result = msl::compile_library(text, settings, lazy);
+            if (allow_undef && linked_libs.msl_sources.empty()) {
+                result = msl::outline(effective_source, settings);
+                lazy = true;
+            } else {
+                result = msl::compile_library(effective_source, settings, lazy);
+            }
         } catch (const std::exception& failure) {
             error = std::string("Alchemy MSL compiler: ") + failure.what();
             return 0;
         }
         if (!result.success()) { error = msl::format_diagnostics(result.diagnostics); return 0; }
         auto value = std::make_shared<LibraryState>();
-        value->library = lazy ? std::make_shared<ShaderLibrary>(device_of_object(device), std::move(text), settings,
+        value->library_type = is_dynamic ? 1 : 0;
+        value->install_name = install_name;
+        value->allow_undefined_symbols = allow_undef;
+        if (is_dynamic || allow_undef) {
+            value->msl_source = effective_source;
+            value->msl_options = settings;
+        }
+        value->library = lazy ? std::make_shared<ShaderLibrary>(device_of_object(device), effective_source, settings,
                                                                 std::move(result.functions))
                               : std::make_shared<ShaderLibrary>(device_of_object(device), std::move(result.functions));
         value->device = device;
@@ -3739,6 +4277,9 @@ void install_device() {
             std::string text;
             msl::CompileOptions settings;
             bool is_dynamic{};
+            bool allow_undef{};
+            bool has_linked_libs{};
+            std::string install_name;
             std::shared_ptr<ShaderLibrary> library;
             std::string error;
             std::int64_t code{3};
@@ -3747,22 +4288,32 @@ void install_device() {
         st->dev = dev;
         {
             perf::Scope source_timed(perf::mtl_source_ticks);
-            st->text = r.utf8(s.x[2]);
+            const auto raw = r.utf8(s.x[2]);
             st->settings = compile_options(s.x[3]);
+            const auto linked_libs = extract_preloaded_libraries(s.x[3] ? descriptor_object(s.x[3], "libraries") : 0);
+            st->has_linked_libs = !linked_libs.msl_sources.empty();
+            st->text = combine_msl_with_dynamic_libraries(linked_libs.msl_sources, raw);
         }
         st->settings.subgroup_size = dev->profile().thread_execution_width;
         st->is_dynamic = s.x[3] && descriptor_u64(s.x[3], "libraryType") == 1;
+        st->allow_undef = s.x[3] && descriptor_bool(s.x[3], "allowReferencingUndefinedSymbols");
+        st->install_name = s.x[3] ? r.utf8(descriptor_object(s.x[3], "installName")) : std::string{};
         auto host_work = [st] {
             perf::Scope timed(perf::mtl_library_ticks, perf::mtl_libraries);
-            if (st->is_dynamic) {
-                st->error = "dynamic Metal libraries (MTLLibraryTypeDynamic) are not supported: supportsDynamicLibraries is NO";
-                st->code = 1;
+            if (st->is_dynamic && st->install_name.empty()) {
+                st->error = "MTLCompileOptions.installName must be non-nil for MTLLibraryTypeDynamic";
+                st->code = 3;
                 return;
             }
             msl::CompileResult compiled;
             bool lazy = false;
             try {
-                compiled = msl::compile_library(st->text, st->settings, lazy);
+                if (st->allow_undef && !st->has_linked_libs) {
+                    compiled = msl::outline(st->text, st->settings);
+                    lazy = true;
+                } else {
+                    compiled = msl::compile_library(st->text, st->settings, lazy);
+                }
             } catch (const std::exception& failure) {
                 st->error = std::string("Alchemy MSL compiler: ") + failure.what();
                 return;
@@ -3771,7 +4322,7 @@ void install_device() {
                 st->error = msl::format_diagnostics(compiled.diagnostics);
                 return;
             }
-            st->library = lazy ? std::make_shared<ShaderLibrary>(st->dev, std::move(st->text), st->settings, std::move(compiled.functions))
+            st->library = lazy ? std::make_shared<ShaderLibrary>(st->dev, st->text, st->settings, std::move(compiled.functions))
                                : std::make_shared<ShaderLibrary>(st->dev, std::move(compiled.functions));
         };
         auto deliver = [&r, st, copied, device_obj] {
@@ -3779,6 +4330,13 @@ void install_device() {
             if (st->library) {
                 auto value = std::make_shared<LibraryState>();
                 value->library = st->library;
+                value->library_type = st->is_dynamic ? 1 : 0;
+                value->install_name = st->install_name;
+                value->allow_undefined_symbols = st->allow_undef;
+                if (st->is_dynamic || st->allow_undef) {
+                    value->msl_source = st->text;
+                    value->msl_options = st->settings;
+                }
                 value->device = device_obj;
                 library = r.create(classes.library, std::move(value));
             }
@@ -3831,6 +4389,7 @@ void install_device() {
             bool is_foreign{};
             std::shared_ptr<const air::Library> foreign_lib;
             json::Value foreign_desc;
+            std::vector<std::shared_ptr<const air::DynamicLibrary>> foreign_preloaded;
             RenderPipelineDescriptor native_desc;
             std::shared_ptr<RenderPipeline> pipeline;
             std::shared_ptr<air::ForeignPipeline> foreign;
@@ -3845,6 +4404,10 @@ void install_device() {
                 auto [lib, json_desc] = extract_foreign_render_pipeline(descriptor);
                 st->foreign_lib = std::move(lib);
                 st->foreign_desc = std::move(json_desc);
+                auto pre = extract_preloaded_libraries(descriptor_object(descriptor, "vertexPreloadedLibraries"));
+                auto fpre = extract_preloaded_libraries(descriptor_object(descriptor, "fragmentPreloadedLibraries"));
+                st->foreign_preloaded = std::move(pre.foreign);
+                st->foreign_preloaded.insert(st->foreign_preloaded.end(), fpre.foreign.begin(), fpre.foreign.end());
             } else {
                 st->native_desc = extract_render_pipeline_descriptor(descriptor);
             }
@@ -3858,7 +4421,7 @@ void install_device() {
         auto host_work = [st] {
             if (st->failed) return;
             try {
-                if (st->is_foreign) st->foreign = foreign_pipeline_with_device(st->dev, st->foreign_lib, st->foreign_desc);
+                if (st->is_foreign) st->foreign = foreign_pipeline_with_device(st->dev, st->foreign_lib, st->foreign_desc, st->foreign_preloaded);
                 else st->pipeline = RenderPipeline::create(st->dev, st->native_desc);
             } catch (const std::exception& error) {
                 st->failed = true;
@@ -3901,17 +4464,18 @@ void install_device() {
     }, false, "v@:@@?");
     const auto compute = [&r](CpuState& s, GuestMemory& m, Address function, std::uint32_t max_threads, Address reflection_out,
                               Address error_out, const std::string& label, bool multiple_of_width = false,
-                              bool support_icb = false) {
+                              bool support_icb = false, Address preloaded_array = 0) {
         try {
+            const auto preloaded = extract_preloaded_libraries(preloaded_array);
             if (foreign_of(function)) {
                 auto value = std::make_shared<ComputePipelineObject>();
-                value->foreign = foreign_compute_pipeline(s.x[0], function, max_threads, multiple_of_width);
+                value->foreign = foreign_compute_pipeline(s.x[0], function, max_threads, multiple_of_width, preloaded.foreign);
                 value->device = s.x[0];
                 if (reflection_out) m.write64(reflection_out, foreign_compute_reflection(*value->foreign));
                 s.x[0] = r.create(classes.compute_pipeline, std::move(value));
                 return;
             }
-            auto pipeline = compute_pipeline(s.x[0], function, max_threads, support_icb);
+            auto pipeline = compute_pipeline(s.x[0], function, max_threads, support_icb, &preloaded.msl_sources);
             pipeline->label = label;
             if (reflection_out) m.write64(reflection_out, compute_reflection(*pipeline));
             s.x[0] = new_compute_object(s.x[0], std::move(pipeline));
@@ -3925,7 +4489,7 @@ void install_device() {
     };
     const auto async_compute = [&r](Address device_in, Address fn_obj, std::uint32_t max_threads, std::string label,
                                     std::uint64_t options, Address block, bool with_reflection, bool multiple_of_width = false,
-                                    bool support_icb = false) {
+                                    bool support_icb = false, Address preloaded_array = 0) {
         if (!block) return;
         const auto device_obj = r.retain(device_in);
         const auto dev = device_of_object(device_obj);
@@ -3935,6 +4499,7 @@ void install_device() {
             bool is_foreign{};
             std::shared_ptr<const air::Library> foreign_lib;
             json::Value foreign_desc;
+            std::vector<std::shared_ptr<const air::DynamicLibrary>> foreign_preloaded;
             std::shared_ptr<ShaderFunction> fn;
             std::uint32_t max_threads{};
             bool support_icb{};
@@ -3950,13 +4515,15 @@ void install_device() {
         st->support_icb = support_icb;
         st->label = std::move(label);
         try {
+            const auto preloaded = extract_preloaded_libraries(preloaded_array);
             if (foreign_of(fn_obj)) {
                 st->is_foreign = true;
                 auto [lib, json_desc] = extract_foreign_compute_pipeline(fn_obj, max_threads, multiple_of_width);
                 st->foreign_lib = std::move(lib);
                 st->foreign_desc = std::move(json_desc);
+                st->foreign_preloaded = preloaded.foreign;
             } else {
-                st->fn = pipeline_function(fn_obj, "computeFunction");
+                st->fn = pipeline_function(fn_obj, "computeFunction", &preloaded.msl_sources);
             }
         } catch (const VulkanError&) {
             r.release(device_obj);
@@ -3969,7 +4536,7 @@ void install_device() {
             if (st->failed) return;
             try {
                 if (st->is_foreign) {
-                    st->foreign = foreign_pipeline_with_device(st->dev, st->foreign_lib, st->foreign_desc);
+                    st->foreign = foreign_pipeline_with_device(st->dev, st->foreign_lib, st->foreign_desc, st->foreign_preloaded);
                 } else {
                     st->pipeline = ComputePipeline::create(st->dev, st->fn, st->max_threads, st->support_icb);
                     st->pipeline->label = st->label;
@@ -4013,11 +4580,30 @@ void install_device() {
     }, false, "@@:@Q^@^@");
     r.method(cls, "newComputePipelineStateWithDescriptor:options:reflection:error:", [&r, compute](CpuState& s, GuestMemory& m) {
         const auto descriptor = s.x[2];
+        const auto options = s.x[3];
+        // MTLPipelineOptionFailOnBinaryArchiveMiss = 1 << 2 (4).
+        if ((options & 4ULL) != 0) {
+            bool hit = false;
+            if (const auto archives = descriptor ? descriptor_object(descriptor, "binaryArchives") : 0) {
+                const auto count = r.objc.send(archives, "count").x0;
+                for (std::uint64_t i = 0; i < count; ++i) {
+                    const auto item = r.objc.send(archives, "objectAtIndex:", {i}).x0;
+                    if (const auto st = optional_state<ArchiveState>(item); st && st->has_data) { hit = true; break; }
+                }
+            }
+            if (!hit) {
+                r.set_error(m, s.x[5], "MTLLibraryErrorDomain", 4, "pipeline was not found in the supplied binary archives");
+                if (s.x[4]) m.write64(s.x[4], 0);
+                s.x[0] = 0;
+                return;
+            }
+        }
         compute(s, m, descriptor_object(descriptor, "computeFunction"),
                 static_cast<std::uint32_t>(descriptor_u64(descriptor, "maxTotalThreadsPerThreadgroup")), s.x[4], s.x[5],
                 r.utf8(descriptor_object(descriptor, "label")),
                 descriptor && descriptor_bool(descriptor, "threadGroupSizeIsMultipleOfThreadExecutionWidth"),
-                descriptor && descriptor_bool(descriptor, "supportIndirectCommandBuffers"));
+                descriptor && descriptor_bool(descriptor, "supportIndirectCommandBuffers"),
+                descriptor ? descriptor_object(descriptor, "preloadedLibraries") : 0);
     }, false, "@@:@Q^@^@");
     r.method(cls, "newComputePipelineStateWithDescriptor:options:completionHandler:", [&r, async_compute](CpuState& s, GuestMemory&) {
         const auto descriptor = s.x[2];
@@ -4026,7 +4612,8 @@ void install_device() {
         const auto label = descriptor ? r.utf8(descriptor_object(descriptor, "label")) : std::string{};
         const bool multiple = descriptor && descriptor_bool(descriptor, "threadGroupSizeIsMultipleOfThreadExecutionWidth");
         const bool support_icb = descriptor && descriptor_bool(descriptor, "supportIndirectCommandBuffers");
-        async_compute(s.x[0], fn_obj, max_threads, label, s.x[3], s.x[4], true, multiple, support_icb);
+        const auto preloaded = descriptor ? descriptor_object(descriptor, "preloadedLibraries") : 0;
+        async_compute(s.x[0], fn_obj, max_threads, label, s.x[3], s.x[4], true, multiple, support_icb, preloaded);
     }, false, "v@:@Q@?");
     r.method(cls, "newComputePipelineStateWithFunction:completionHandler:", [async_compute](CpuState& s, GuestMemory&) {
         async_compute(s.x[0], s.x[2], 0, {}, 0, s.x[3], false);
@@ -4107,6 +4694,13 @@ void install_device() {
 } // namespace
 
 Address Runtime::error(std::string_view domain, std::int64_t code, std::string_view message) {
+    static const bool trace_errors = host::process::environment("ALCHEMY_TRACE_METAL_ERRORS").value_or("") == "1";
+    if (trace_errors) {
+        std::fprintf(stderr, "[alchemy metal] error %.*s (%lld): %.*s\n",
+                     static_cast<int>(domain.size()), domain.data(), static_cast<long long>(code),
+                     static_cast<int>(message.size()), message.data());
+        std::fflush(stderr);
+    }
     auto value = std::make_shared<ErrorState>();
     value->domain = domain;
     value->code = code;
@@ -4524,6 +5118,7 @@ void install_objects(Runtime& r) {
     classes.depth_stencil = make("AlchemyMTLDepthStencilState", {"MTLDepthStencilState"});
     classes.heap = make("AlchemyMTLHeap", {"MTLHeap", "MTLAllocation"});
     classes.library = make("AlchemyMTLLibrary", {"MTLLibrary"});
+    classes.dynamic_library = make("AlchemyMTLDynamicLibrary", {"MTLDynamicLibrary"});
     classes.function = r.define_class("AlchemyMTLFunction", "NSObject", false);
     r.objc.add_native_protocol(classes.function, "MTLFunction");
     classes.render_pipeline = make("AlchemyMTLRenderPipelineState", {"MTLRenderPipelineState"});
@@ -4571,37 +5166,61 @@ void install_objects(Runtime& r) {
                 if (!h.name_object) h.name_object = r.cf.string(h.name);
                 s.x[0] = h.name_object;
             }), false, "@@:");
+        const auto set_ift_func = [](FunctionTableState& t, std::uint64_t idx, Address fn_handle) {
+            if (idx >= t.count) throw std::out_of_range("Metal function table index out of range");
+            t.functions[idx] = fn_handle;
+            if (t.gpu_table && idx < 16) {
+                std::uint32_t id = 0;
+                if (const auto h = optional_state<FunctionHandleState>(fn_handle); h && !h->name.empty())
+                    id = ift_name_hash(h->name);
+                if (auto* tbl = reinterpret_cast<IftGpuTable*>(t.gpu_table->contents())) tbl->func_ids[idx] = id;
+            }
+        };
+        const auto set_ift_buf = [](FunctionTableState& t, std::uint64_t idx, Address buf_obj, std::uint64_t off) {
+            t.buffers[idx] = {buf_obj, off};
+            if (t.gpu_table && idx < 16) {
+                const auto buf = buffer_of(buf_obj);
+                const std::uint64_t addr = buf ? (buf->address + off) : 0ULL;
+                if (auto* tbl = reinterpret_cast<IftGpuTable*>(t.gpu_table->contents())) tbl->buffers[idx] = addr;
+            }
+        };
         for (const auto tcls : {classes.visible_function_table, classes.intersection_function_table}) {
             install_label(tcls);
             install_device_getter(tcls);
             install_purgeable_state(tcls);
-            r.method(tcls, "gpuResourceID", [](CpuState& s, GuestMemory&) { s.x[0] = s.x[0]; }, false, "Q@:");
-            r.method(tcls, "setFunction:atIndex:", on<FunctionTableState>("MTLFunctionTable",
+            r.method(tcls, "gpuResourceID", on<FunctionTableState>("MTLFunctionTable",
                 [](FunctionTableState& t, CpuState& s, GuestMemory&) {
-                    if (s.x[3] >= t.count) throw std::out_of_range("Metal function table index out of range");
-                    t.functions[s.x[3]] = s.x[2];
+                    s.x[0] = t.gpu_table ? t.gpu_table->address : s.x[0];
+                }), false, "Q@:");
+            r.method(tcls, "setFunction:atIndex:", on<FunctionTableState>("MTLFunctionTable",
+                [set_ift_func](FunctionTableState& t, CpuState& s, GuestMemory&) {
+                    set_ift_func(t, s.x[3], s.x[2]);
                 }), false, "v@:@Q");
             r.method(tcls, "setFunctions:withRange:", on<FunctionTableState>("MTLFunctionTable",
-                [](FunctionTableState& t, CpuState& s, GuestMemory& m) {
-                    for (std::uint64_t i = 0; i < s.x[4]; ++i) {
-                        if (s.x[3] + i >= t.count) throw std::out_of_range("Metal function table index out of range");
-                        t.functions[s.x[3] + i] = m.read64(s.x[2] + 8 * i);
-                    }
+                [set_ift_func](FunctionTableState& t, CpuState& s, GuestMemory& m) {
+                    for (std::uint64_t i = 0; i < s.x[4]; ++i) set_ift_func(t, s.x[3] + i, m.read64(s.x[2] + 8 * i));
                 }), false, "v@:^@{_NSRange=QQ}");
         }
         r.method(classes.intersection_function_table, "setBuffer:offset:atIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
-            [](FunctionTableState& t, CpuState& s, GuestMemory&) { t.buffers[s.x[4]] = {s.x[2], s.x[3]}; }), false, "v@:@QQ");
+            [set_ift_buf](FunctionTableState& t, CpuState& s, GuestMemory&) { set_ift_buf(t, s.x[4], s.x[2], s.x[3]); }), false, "v@:@QQ");
         r.method(classes.intersection_function_table, "setBuffers:offsets:withRange:", on<FunctionTableState>("MTLIntersectionFunctionTable",
-            [](FunctionTableState& t, CpuState& s, GuestMemory& m) {
+            [set_ift_buf](FunctionTableState& t, CpuState& s, GuestMemory& m) {
                 for (std::uint64_t i = 0; i < s.x[5]; ++i)
-                    t.buffers[s.x[4] + i] = {m.read64(s.x[2] + 8 * i), m.read64(s.x[3] + 8 * i)};
+                    set_ift_buf(t, s.x[4] + i, m.read64(s.x[2] + 8 * i), m.read64(s.x[3] + 8 * i));
             }), false, "v@:^@^Q{_NSRange=QQ}");
         r.method(classes.intersection_function_table, "setVisibleFunctionTable:atBufferIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
             [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:@Q");
         r.method(classes.intersection_function_table, "setOpaqueTriangleIntersectionFunctionWithSignature:atIndex:", on<FunctionTableState>("MTLIntersectionFunctionTable",
-            [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:QQ");
+            [](FunctionTableState& t, CpuState& s, GuestMemory&) {
+                if (t.gpu_table && s.x[3] < 16)
+                    if (auto* tbl = reinterpret_cast<IftGpuTable*>(t.gpu_table->contents())) tbl->func_ids[s.x[3]] = 0;
+            }), false, "v@:QQ");
         r.method(classes.intersection_function_table, "setOpaqueTriangleIntersectionFunctionWithSignature:withRange:", on<FunctionTableState>("MTLIntersectionFunctionTable",
-            [](FunctionTableState&, CpuState&, GuestMemory&) {}), false, "v@:Q{_NSRange=QQ}");
+            [](FunctionTableState& t, CpuState& s, GuestMemory&) {
+                if (t.gpu_table)
+                    if (auto* tbl = reinterpret_cast<IftGpuTable*>(t.gpu_table->contents()))
+                        for (std::uint64_t i = 0; i < s.x[4] && s.x[3] + i < 16; ++i) tbl->func_ids[s.x[3] + i] = 0;
+            }), false, "v@:Q{_NSRange=QQ}");
     }
     install_counters(r);
     r.method(classes.log_state, "addLogHandler:", [](CpuState& s, GuestMemory&) {
