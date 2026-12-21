@@ -76,7 +76,7 @@ std::u16string utf16(std::string_view text) {
     return result;
 }
 
-Files::Path Files::resolve(std::u16string_view input, const Path& cwd, bool pattern) {
+Files::Path Files::resolve(std::u16string_view input, const Path& cwd, bool pattern, bool wildcards) {
     if (input.empty() || input.find(u'\0') != input.npos) throw FileError(123, "invalid path");
     if (input.size() > 32767) throw FileError(206, "path too long");
     std::u16string buffer(input);
@@ -109,7 +109,7 @@ Files::Path Files::resolve(std::u16string_view input, const Path& cwd, bool patt
         if (part.size() > 255) throw FileError(206, "file name too long");
         for (auto ch : part) {
             if (ch < 32 || std::u16string_view(u"<>:\"|").find(ch) != part.npos ||
-                ((ch == u'*' || ch == u'?') && (!pattern || !path.empty())))
+                ((ch == u'*' || ch == u'?') && !wildcards && (!pattern || !path.empty())))
                 throw FileError(123, "invalid file name");
         }
         if (result.empty() && part.front() == u'.' && fold_case(part) == u".transmute")

@@ -20,7 +20,8 @@ public:
     ~Streams();
     Streams(const Streams&) = delete;
     Streams& operator=(const Streams&) = delete;
-    void bind(FileApi& file_api, ProcessApi& process, std::function<Va()> iob);
+    void bind(FileApi& file_api, ProcessApi& process, std::function<Va()> iob,
+              std::function<Va()> fmode = {});
     Va descriptor_table(Memory& memory);
     Va error_table(Memory& memory, bool count);
     void thread_exit(Va teb);

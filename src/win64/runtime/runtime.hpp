@@ -33,6 +33,7 @@
 #include "win64/runtime/crt_signals.hpp"
 #include "win64/runtime/stl_sync.hpp"
 #include "win64/runtime/library_paths.hpp"
+#include "win64/runtime/shared_data.hpp"
 
 #include <array>
 #include <atomic>
@@ -47,13 +48,18 @@ namespace transmute::win64 {
 
 struct Launch {
     Mode mode = Mode::Jit;
-    Va limit = 100'000'000;
+    // Guest instruction budget. Real programs run unbounded by default;
+    // tests and benchmarks pass --limit to stop a runaway guest early.
+    Va limit = ~Va{0};
     std::filesystem::path image, prefix;
     std::vector<Va> entry_args;
     std::vector<GuiCommand> events;
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
     bool trace{}, cache{}, wait_children{}, show_window{};
+    // Set when this launch creates the prefix directory. A new prefix gets
+    // the standard Windows folders; an existing prefix is never changed.
+    bool new_prefix{};
 };
 
 struct ProcessStats {
@@ -121,6 +127,7 @@ private:
     VersionApi version_{files_};
     ResourceApi resources_;
     Environment env_{memory_,vm_};
+    std::unique_ptr<SharedUserData> shared_data_;
     Registry registry_{files_,[this](std::u16string_view text) { return env_.expand_strings(text); }};
     ProcessApi process_{files_,options_.prefix,options_.mode,options_.limit,&env_,options_.wait_children,
                         &file_api_.completion_ports()};
@@ -227,6 +234,8 @@ private:
     std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);
     static bool system_export(std::string_view library, std::string_view name);
+    static bool compat_export(std::string_view library, std::string_view name);
+    std::optional<Va> compat_api(std::string_view name, Call& call, GuestThread& thread);
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);

@@ -124,6 +124,8 @@ public:
     void make_directory(std::u16string_view path);
     void set_attributes(std::u16string_view path, std::uint32_t attributes);
     std::u16string absolute(std::u16string_view path) const;
+    // GetFullPathName is lexical: wildcards are kept and nothing is opened.
+    std::u16string full_path(std::u16string_view path) const;
     std::u16string final_name(const File& file) const;
     std::u16string current_directory() const;
     void set_current_directory(std::u16string_view path);
@@ -160,7 +162,8 @@ private:
                       const std::function<bool(std::vector<std::byte>&)>& edit);
     std::vector<FileInfo> enumerate_directory(int dir, bool root, std::u16string_view glob) const;
     using Path = std::vector<std::u16string>;
-    static Path resolve(std::u16string_view path, const Path& cwd, bool pattern = false);
+    static Path resolve(std::u16string_view path, const Path& cwd, bool pattern = false,
+                        bool wildcards = false);
     static std::u16string full_name(const Path& path);
     static bool matches(std::u16string_view pattern, std::u16string_view name);
 

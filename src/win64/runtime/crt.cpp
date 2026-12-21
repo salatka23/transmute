@@ -259,8 +259,8 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
         const bool wide=name=="_configure_wide_argv";
         auto argv=crt_data(wide ? "__wargv" : "__argv");
         if (memory_.read<Va>(argv)) return 0;
-        if (mode==2 && c.wide(command_w_).find_first_of(u"*?")!=std::u16string::npos) return 22;
-        const std::array<Va,3> outputs{crt_data("__argc"),argv,crt_data(wide ? "_wenviron" : "_environ")};
+        const std::array<Va,4> outputs{crt_data("__argc"),argv,crt_data(wide ? "_wenviron" : "_environ"),
+                                       mode==2 ? Va{1} : Va{0}};
         Call prepare(memory_,outputs);
         return crt_api(wide ? "__wgetmainargs" : "__getmainargs",prepare,t,owner).value() ? 12 : 0;
     }
@@ -280,6 +280,26 @@ std::optional<Va> Runtime::crt_api(std::string_view name, Call& c, GuestThread& 
     if (name == "__getmainargs" || name == "__wgetmainargs") {
         const bool wide = name == "__wgetmainargs";
         auto args = split_command_line(c.wide(command_w_));
+        // _dowildcard / _crt_argv_expanded_arguments: an argument with * or ?
+        // that matches directory entries is replaced by the sorted matches.
+        // Patterns that match nothing, or are not valid names, stay literal.
+        if (c.arg(3) & 1) {
+            std::vector<std::u16string> expanded;
+            for (std::size_t i=0; i<args.size(); ++i) {
+                const auto& arg = args[i];
+                if (!i || arg.find_first_of(u"*?") == arg.npos) { expanded.push_back(arg); continue; }
+                const auto slash = arg.find_last_of(u"\\/:");
+                const auto prefix = slash == arg.npos ? std::u16string{} : arg.substr(0,slash+1);
+                std::vector<std::u16string> matches;
+                try {
+                    for (const auto& entry : files_.find(arg))
+                        if (entry.name != u"." && entry.name != u"..") matches.push_back(prefix + entry.name);
+                } catch (const std::exception&) {}
+                if (matches.empty()) expanded.push_back(arg);
+                else expanded.insert(expanded.end(),matches.begin(),matches.end());
+            }
+            args = std::move(expanded);
+        }
         const auto array = vm_.allocate(8*(args.size()+1),true);
         const auto env = env_.crt_array(wide);
         if (!array || !env) return ~Va{};

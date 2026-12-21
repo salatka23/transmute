@@ -496,6 +496,14 @@ foreach(mode interp jit)
     set_tests_properties(win64_m4_ripgrep_${mode} PROPERTIES TIMEOUT 250 SKIP_RETURN_CODE 77)
 endforeach()
 
+# Unmodified third-party programs from scripts/win64/fetch-survey.sh.
+foreach(mode interp jit)
+    add_test(NAME win64_survey_${mode} COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/win64/corpus/survey.py" "$<TARGET_FILE:transmute-win64>"
+        --engine "${mode}" --ripgrep "${WIN64_RIPGREP}")
+    set_tests_properties(win64_survey_${mode} PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+endforeach()
+
 set(WIN64_NATIVE_RG "" CACHE FILEPATH "Optional ARM64 ripgrep 16.0.0 for paired application checks")
 if(WIN64_NATIVE_RG)
     add_test(NAME win64_ripgrep_pairs_check COMMAND "${Python3_EXECUTABLE}" -B

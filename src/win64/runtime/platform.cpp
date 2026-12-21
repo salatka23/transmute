@@ -39,7 +39,8 @@ bool Platform::supports(std::string_view name) {
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
         "GetProcessTimes","SetConsoleCtrlHandler","GetACP","GetOEMCP",
-        "OpenProcessToken","LookupPrivilegeValueW",
+        "OpenProcessToken","LookupPrivilegeValueW","DuplicateToken","DuplicateTokenEx","OpenThreadToken",
+        "ImpersonateSelf","RevertToSelf","MapGenericMask","AccessCheck",
         "InitializeSecurityDescriptor","GetSecurityDescriptorControl",
         "SetSecurityDescriptorDacl","GetSecurityDescriptorDacl",
         "AllocateAndInitializeSid","FreeSid","GetSidSubAuthority","GetSidSubAuthorityCount",
@@ -361,6 +362,69 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         tokens_.emplace(next_token_++,static_cast<unsigned>(c.arg(1)));
         return 1;
     }
+    if (name == "DuplicateToken" || name == "DuplicateTokenEx") {
+        const bool extended = name == "DuplicateTokenEx";
+        const auto output = c.arg(extended ? 5 : 2);
+        std::lock_guard lock(mutex_);
+        const auto it = tokens_.find(c.arg(0));
+        if (it == tokens_.end()) return fail(6);
+        if (!(it->second & 2)) return fail(5); // TOKEN_DUPLICATE
+        if (!output) return fail(87);
+        if (next_token_ == 0x70000) return fail(4);
+        // DuplicateToken grants TOKEN_IMPERSONATE | TOKEN_QUERY.
+        auto access = extended ? static_cast<unsigned>(c.arg(1)) : 0xcu;
+        if (extended && (!access || (access & 0x02000000))) access = it->second;
+        m.write(output,next_token_);
+        tokens_.emplace(next_token_++,access);
+        return 1;
+    }
+    if (name == "ImpersonateSelf") {
+        std::lock_guard lock(mutex_);
+        impersonating_.insert(c.thread_id());
+        return 1;
+    }
+    if (name == "RevertToSelf") {
+        std::lock_guard lock(mutex_);
+        impersonating_.erase(c.thread_id());
+        return 1;
+    }
+    if (name == "OpenThreadToken") {
+        if (c.arg(0) != ~Va{1}) return fail(6); // GetCurrentThread() pseudo handle only
+        std::lock_guard lock(mutex_);
+        if (!impersonating_.contains(c.thread_id())) return fail(1008); // ERROR_NO_TOKEN
+        if (!c.arg(3)) return fail(998);
+        if (next_token_ == 0x70000) return fail(4);
+        m.write(c.arg(3),next_token_);
+        tokens_.emplace(next_token_++,static_cast<unsigned>(c.arg(1)));
+        return 1;
+    }
+    if (name == "MapGenericMask") {
+        if (!c.arg(0) || !c.arg(1)) return 0;
+        auto mask = m.read<unsigned>(c.arg(0));
+        for (unsigned bit = 0; bit < 4; ++bit)
+            if (mask & (0x80000000u >> bit)) mask |= m.read<unsigned>(c.arg(1) + 4*bit);
+        m.write<unsigned>(c.arg(0),mask & 0x0fffffffu);
+        return 0;
+    }
+    if (name == "AccessCheck") {
+        // The guest user owns every prefix object, and no other principal
+        // exists. Grant the mapped request; file attributes still apply.
+        std::lock_guard lock(mutex_);
+        if (!c.arg(0)) return fail(1338); // ERROR_INVALID_SECURITY_DESCR
+        if (!tokens_.contains(c.arg(1))) return fail(6);
+        auto desired = static_cast<unsigned>(c.arg(2));
+        if (desired & 0xf0000000u) return fail(1360); // ERROR_GENERIC_NOT_MAPPED
+        if (!c.arg(6) || !c.arg(7)) return fail(998);
+        if (c.arg(5)) {
+            const auto length = m.read<unsigned>(c.arg(5));
+            if (c.arg(4) && length >= 8) m.write<std::uint64_t>(c.arg(4),0); // empty PRIVILEGE_SET
+            else if (length < 8) { m.write<unsigned>(c.arg(5),8); return fail(122); }
+        }
+        if (desired & 0x02000000u) desired = (desired & ~0x02000000u) | 0x001f01ffu; // MAXIMUM_ALLOWED
+        m.write<unsigned>(c.arg(6),desired);
+        m.write<unsigned>(c.arg(7),1);
+        return 1;
+    }
     if (name == "CloseHandle" && c.arg(0) >= 0x60000 && c.arg(0) < 0x70000) {
         std::lock_guard lock(mutex_);
         return tokens_.erase(c.arg(0)) ? 1 : fail(6);
@@ -413,31 +477,7 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         c.error(!c.arg(1) && m.read<unsigned>(c.arg(2)) ? 1300 : 0); // ERROR_NOT_ALL_ASSIGNED
         return 1;
     }
-    if (name == "IsProcessorFeaturePresent") {
-        // Match the exact guest CPUID profile, independent of Darwin's ISA.
-        static_assert(feature_leaves[1].selector == 1);
-        constexpr auto ecx = feature_leaves[1].values[2], edx = feature_leaves[1].values[3];
-        switch (static_cast<unsigned>(c.arg(0))) {
-        case 2: return (edx >> 8) & 1;   // CMPXCHG8B
-        case 3: return (edx >> 23) & 1;  // MMX
-        case 6: return (edx >> 25) & 1;  // SSE
-        case 8: return (edx >> 4) & 1;   // RDTSC
-        case 10: return (edx >> 26) & 1; // SSE2
-        case 11: return (edx >> 25) & 1; // MXCSR DAZ is implemented
-        case 12: return 1;               // emulated NX protections
-        case 13: return ecx & 1;         // SSE3
-        case 14: return (ecx >> 13) & 1; // CMPXCHG16B
-        case 17: return (ecx >> 27) & 1; // OSXSAVE
-        case 36: return (ecx >> 9) & 1;  // SSSE3
-        case 37: return (ecx >> 19) & 1; // SSE4.1
-        case 38: return (ecx >> 20) & 1; // SSE4.2
-        case 39: return ((ecx >> 26) & 7) == 7; // XSAVE + OSXSAVE + AVX
-        case 40: // AVX2
-            static_assert(feature_leaves[2].selector == 7 && feature_leaves[2].subleaf == 0);
-            return ((ecx >> 26) & 7) == 7 && (feature_leaves[2].values[1] & (1u << 5));
-        default: return 0;
-        }
-    }
+    if (name == "IsProcessorFeaturePresent") return processor_feature(static_cast<unsigned>(c.arg(0)));
     // No Authenticode trust provider is registered. Never report success
     // for an unchecked file or display a host trust dialog.
     if (name == "WinVerifyTrust") return 0x800b0001u; // TRUST_E_PROVIDER_UNKNOWN

@@ -541,7 +541,14 @@ struct ProcessApi::Impl {
         if (command.empty()) command = u"\"" + application + u"\"";
         if (command.size() >= 32767) throw FileError(206, "child command too long");
         const bool suspended = Dword(arg(5)) & 4;
-        if (Dword(arg(5)) & ~(0x08000000u | 0x400u | 4u))
+        // Accepted without effect: console and process-group placement,
+        // job breakaway, default error mode, priority classes, inherited
+        // affinity and STARTUPINFOEX attribute lists (which only narrow the
+        // inherited handles; children receive standard streams only).
+        // Debugging and protected or packaged creation remain unsupported.
+        constexpr Dword accepted = 0x08000000u | 0x400u | 4u | 0x8u | 0x10u | 0x200u | 0x80000u |
+            0x04000000u | 0x01000000u | 0x10000u | 0x20u | 0x40u | 0x80u | 0x4000u | 0x8000u;
+        if (Dword(arg(5)) & ~accepted)
             throw FileError(50, "unsupported child creation flags");
         auto process_flags = inheritance(m, arg(2)), thread_flags = inheritance(m, arg(3));
         const auto startup = arg(8), info = arg(9);

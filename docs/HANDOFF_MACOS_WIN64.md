@@ -141,6 +141,39 @@ The separate Node file application runs from a Unicode path, writes 39 UTF-8 byt
 
 [SQLite 3.55.0 Windows x64](https://www.sqlite.org/download.html) at `23d2232e` writes and reopens a Unicode-named database. The test checks rollback on a duplicate key and reads committed data from a second process while a third writer encounters a lock. Native SQLite independently checks integrity and every row, appends one record, and the Windows shell sees all 1,026 records. The incremental JIT run retired 27,783,527 instructions across the workload with zero fallback. Timings and instruction totals vary with the two-process rendezvous.
 
+## Compatibility survey of unmodified programs
+
+The workloads above were each developed against their own test. To measure compatibility with programs that had never been run, `scripts/win64/fetch-survey.sh` pins 13 official Windows x64 releases by SHA-256: jq 1.7.1, fd 10.2.0, bat 0.24.0, BusyBox-w64 FRP-6354, fzf 0.56.3, yq 4.44.6, curl 8.24.0, embeddable CPython 3.12.8, TinyCC 0.9.27, uv 0.5.11, zstd 1.5.6, hyperfine 1.19.0 and delta 0.18.2. They cover MSVC, MinGW (msvcrt and UCRT), Rust, Go and TinyCC output. `tests/win64/corpus/survey.py` (CTest `win64_survey_jit` and `win64_survey_interp`, skipped when the programs are absent) installs them under `C:\Apps` in a new prefix and checks 27 cases against host-computed answers. Examples: jq filters on piped input, fd and `rg --files` directory walks, BusyBox `md5sum` of a 2 MiB binary file, `sh` arithmetic, `sort` and `ls`, fzf and yq (Go), curl reading a `file://` URL, Python hashing, regex, sqlite3, zlib, file I/O and `subprocess`, TinyCC compiling a C file whose output then runs, zstd level 19 compression verified by native zstd, and delta rendering a unified diff.
+
+```sh
+./scripts/win64/fetch-survey.sh
+python3 -B tests/win64/corpus/survey.py build-darwin/transmute-win64 --engine jit
+```
+
+At `0427d611` none of the 19 initial cases passed. Each program stopped at the first missing piece: the loader rejected Go relocation blocks, a short TinyCC TLS directory and three misaligned unwind entries in uv; imports from `normaliz.dll` and `pdh.dll` failed to bind; ordinary startup functions (`_set_fmode`, `__p__commode`, `_putenv`, `clock`, `rand_s`, `_fullpath`) were absent. The survey branch passes all 27 cases in both engines with zero fallback. The changes that mattered most:
+
+| Area | Change |
+|---|---|
+| PE loader | Accept 2-byte aligned relocation blocks, TLS directories whose size field is short, and unaligned unwind entries, as Windows does |
+| Imports | 18 more system DLLs (`normaliz`, `pdh`, `wldap32`, `netapi32`, `rpcrt4`, `powrprof`, …) bind to services or to named traps |
+| Standard input | A top-level runner forwards redirected host stdin (pipe, socket or regular file) through a local socket pair. Terminals and devices remain an empty stream, so unattended runs never block |
+| CRT | Text and binary defaults follow `_fmode`, which BusyBox sets directly. Before this, `md5sum` stopped at the first 0x1A byte |
+| CRT | `__getmainargs`/`_configure_*_argv` expand wildcard arguments that match files and keep others literal. Before this, jq received no arguments when its filter contained `*` |
+| Files | `GetFullPathNameW` is lexical and keeps `*` and `?`. Rust's `read_dir` calls it with `dir\*`, so fd and `rg --files` found nothing |
+| Process | `KUSER_SHARED_DATA` is mapped read-only at `0x7FFE0000`, with interrupt, system and tick times advanced every millisecond by a host thread. Go's `nanotime` reads it directly |
+| Process | `NtWaitForSingleObject`, `RtlGetCurrentPeb`, WSA event aliases, `InitSecurityInterface{A,W}` tables, `PathCch*`, token duplication and `AccessCheck`, and about 60 CRT and kernel32 entry points in `src/win64/runtime/compat.cpp` |
+| Process | `CreateProcess` accepts `EXTENDED_STARTUPINFO_PRESENT`, console placement, process-group and priority flags without effect. Python's `subprocess` uses them |
+| Prefix | A prefix that does not exist yet is created with `Users\Transmute\{AppData\Roaming,AppData\Local,Documents,Desktop}`, `ProgramData`, `Program Files`, `Temp` and `Windows\System32`. An existing prefix is never changed |
+| Limits | The default instruction budget is unlimited. Tests and benchmarks still pass `--limit` |
+
+`--trace` now also prints every failed `GetProcAddress` lookup as `GetProcAddress miss dll!name`. Go and other runtimes probe optional functions this way and crash later on a null pointer.
+
+Known gaps found by the survey:
+
+- **Programs launched from outside the prefix.** They see a synthetic `C:\name.exe` image path. TinyCC finds its headers only when installed inside the prefix, which is why the survey copies programs to `C:\Apps`.
+- **Images without high-entropy ASLR.** On Windows these get stacks below 4 GiB. TinyCC 0.9.27 clears only the low 32 bits of the saved frame in its `jmp_buf`, so its error path `longjmp`s with an invalid frame. The survey avoids that path; a low-address layout for such images remains open.
+- **Network and console.** TCP and UDP are still loopback-only, so curl and uv can do no network work. `GetConsoleWindow` returns null.
+
 ## Reproducible checkpoints
 
 ```sh
@@ -268,6 +301,7 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `4c2aa0bd`, `e0d60bd` | ARM64 linked dispatch, register caching and deferred flags. 65,536 condition and fault cases, 2,048 generated programs and a full 376-test clean build. The follow-up passed 18 checks, including failed CMPXCHG8B and CMPXCHG16B operations with RAX or RDX as the address base |
 | `d4bd8f9a` | `SuspendThread`, `GetThreadContext` and `SetThreadContext` for guest threads. Nested counts up to 127, rendezvous at instruction boundaries or thread-API waits, editable `CREATE_SUSPENDED` entry contexts. 388 of 389 tests passed, 1 optional case skipped |
 | `27bf81a1`, `417bba68` | Flat guest memory with inline JIT accesses, automatic TSO order for multi-threaded guests and longer lock-free chains. 393 tests ran, 392 passed and 1 optional case skipped |
+| `feat/app-compat` | Compatibility survey of 13 unmodified third-party programs, 27 cases passing in both engines (none passed before). Loader leniency, stdin forwarding, `_fmode`, wildcard arguments, lexical `GetFullPathNameW`, `KUSER_SHARED_DATA`, Go and Python process services. 395 tests ran, 394 passed and 1 optional case skipped. Paired ripgrep 16.8 MB median 173.5 → 173.3 ms (21 pairs) and `--version` launch 16.0 → 16.2 ms (31 pairs), both within noise |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. `class=SysListView32 expect-row 0 Ω.txt` checks guest row zero. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
@@ -447,7 +481,8 @@ On the 16.5 MB search, native ARM64 ripgrep takes 18.3 ms, so translated ripgrep
 
 1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.
 2. Broaden graphics, COM and managed library support. Current CLI support is a subset of IL and BCL with unsigned sibling assemblies. The runtime has no managed finalization or resurrection. The C# collector tests are separate from native x64 JIT tests. File dialogs remain scripted without hooks or custom templates.
-3. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
+3. Broaden compatibility beyond the survey in `tests/win64/corpus/survey.py`. Add programs to `scripts/win64/fetch-survey.sh` and fix the first failure of each; `--trace` reports failed `GetProcAddress` lookups. Open items: a low-address layout for images without high-entropy ASLR, launching programs from outside the prefix with their real directory, network access, and interactive console input.
+4. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
 

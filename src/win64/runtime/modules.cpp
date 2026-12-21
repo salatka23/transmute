@@ -37,7 +37,12 @@ bool system_library(std::string_view name) {
         "wintrust.dll", "sensapi.dll", "wininet.dll", "winhttp.dll", "imm32.dll", "msimg32.dll",
         "uxtheme.dll", "dwmapi.dll", "dwrite.dll", "d2d1.dll", "d3d11.dll", "dxgi.dll", "psapi.dll",
         "iphlpapi.dll", "userenv.dll", "secur32.dll", "avicap32.dll", "avifil32.dll",
-        "glu32.dll", "opengl32.dll", "shfolder.dll", "vcomp120.dll", "mscoree.dll"
+        "glu32.dll", "opengl32.dll", "shfolder.dll", "vcomp120.dll", "mscoree.dll",
+        // Present on every supported Windows release. Imports bind to
+        // services or to traps that report the exact name at first use.
+        "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll",
+        "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
+        "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native);
 }
@@ -553,7 +558,16 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         try {
             const auto value = address <= 65535 ? resolve(t,c.arg(0),{},address,false)
                                                 : resolve(t,c.arg(0),c.narrow(address),0,false);
-            if (!value) c.error(127);
+            if (!value) {
+                c.error(127);
+                if (options_.trace) {
+                    std::lock_guard names(modules_mutex_);
+                    const auto found = modules_.find(c.arg(0));
+                    std::fprintf(stderr,"GetProcAddress miss %s!%s\n",
+                        found == modules_.end() ? "?" : found->second.name.c_str(),
+                        address <= 65535 ? ("#" + std::to_string(address)).c_str() : c.narrow(address).c_str());
+                }
+            }
             return value;
         } catch (const LoadError& e) {
             collect_modules(t);

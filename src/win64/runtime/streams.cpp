@@ -505,6 +505,12 @@ struct Streams::Impl {
     FileApi* file_api{};
     ProcessIO bridge{vm};
     std::function<Va()> iob;
+    // Address of the CRT _fmode global. Opens without an explicit text or
+    // binary request use its value, which programs may assign directly.
+    std::function<Va()> fmode;
+    bool binary_default(Memory& memory) const {
+        return fmode && memory.read<unsigned>(fmode()) == 0x8000;
+    }
     Va table{};
     // The guest descriptor mirror is advisory. No handle or pointer is
     // ever read back from it by native I/O services.
@@ -671,6 +677,7 @@ struct Streams::Impl {
         if (high_level) {
             const auto mode = utf8(file_argument(c,first+1,wide,true));
             file_mode(result,mode);
+            if (mode.find_first_of("bt") == mode.npos && binary_default(c.memory)) result.text = false;
             if (result.append) disposition = 4;
             if (mode.front() == 'w') disposition = mode.find('x') == mode.npos ? 2 : 1;
         } else {
@@ -689,7 +696,7 @@ struct Streams::Impl {
             result.writable = flags & 3;
             result.no_inherit = flags & 0x80;
             result.append = flags & 8;
-            result.text = !(flags & 0x8000);
+            result.text = flags & 0x4000 || (!(flags & 0x8000) && !binary_default(c.memory));
             disposition = create ? flags & 0x400 ? 1 : truncate ? 2 : 4 : truncate ? 5 : 3;
         }
         const auto sharing = shared ? static_cast<unsigned>(c.arg(first+2)) : secure ? 0x80u : 0x40u;
@@ -1140,10 +1147,12 @@ struct Streams::Impl {
 Streams::Streams(Files& files, VirtualMemory& vm) : impl_(std::make_unique<Impl>(files, vm)) {}
 Streams::~Streams() = default;
 
-void Streams::bind(FileApi& file_api, ProcessApi& process, std::function<Va()> iob) {
+void Streams::bind(FileApi& file_api, ProcessApi& process, std::function<Va()> iob,
+                   std::function<Va()> fmode) {
     impl_->file_api = &file_api;
     impl_->bridge.api = &process;
     impl_->iob = std::move(iob);
+    impl_->fmode = std::move(fmode);
     for (unsigned i=0; i<3; ++i) {
         auto& stream = impl_->descriptors[i];
         stream.token = 0x100 + i;

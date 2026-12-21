@@ -1266,6 +1266,14 @@ std::u16string Files::absolute(std::u16string_view path) const {
     return full_name(resolve(path, impl_->cwd));
 }
 
+std::u16string Files::full_path(std::u16string_view path) const {
+    std::lock_guard lock(impl_->mutex);
+    auto name = full_name(resolve(path, impl_->cwd, false, true));
+    // A trailing separator names the same directory and is preserved.
+    if (!path.empty() && (path.back() == u'\\' || path.back() == u'/') && name.size() > 3) name.push_back(u'\\');
+    return name;
+}
+
 std::u16string Files::current_directory() const {
     std::lock_guard lock(impl_->mutex);
     return full_name(impl_->cwd);

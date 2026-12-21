@@ -31,5 +31,8 @@ for mode in ("interp", "jit"):
                 assert stats["host"] == "arm64" and stats["jit_instructions"] and not stats["fallback"], stats
             else:
                 assert stats["interpreted"] and not stats["jit_instructions"], stats
-            assert {p.name for p in target.iterdir()} == {".transmute"}
+            # A new prefix receives the standard Windows folders. Registry
+            # storage itself must stay inside the private state directory.
+            layout = {"Users", "ProgramData", "Program Files", "Temp", "Windows"}
+            assert {p.name for p in target.iterdir()} - layout == {".transmute"}
             print(f"{mode} {target.name} phase={phase} wall_ms={1000 * elapsed:.2f}", run.stdout.decode().strip())

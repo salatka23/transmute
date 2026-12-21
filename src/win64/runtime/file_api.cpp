@@ -643,7 +643,7 @@ struct FileApi::Impl {
             files.set_current_directory(r.path(0));
             return 1;
         }
-        if (op == "GetFullPathName") return r.string(files.absolute(r.path(0)), r.dword(1), r.arg(2), r.arg(3));
+        if (op == "GetFullPathName") return r.string(files.full_path(r.path(0)), r.dword(1), r.arg(2), r.arg(3));
         if (op == "GetTempPath") {
             constexpr auto temp = u"C:\\Temp\\";
             try { files.make_directory(temp); }

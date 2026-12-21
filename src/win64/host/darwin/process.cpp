@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <thread>
 #include <cerrno>
 #include <climits>
 #include <chrono>
@@ -346,6 +347,38 @@ unsigned Pipe::standard_type(unsigned index) {
 }
 
 Pipe::Ptr Pipe::inherited_stream(unsigned index) {
+    if (!runner_child() && index == 0) {
+        // A top-level runner forwards redirected host input (a pipe, socket
+        // or regular file). Terminals and devices remain an empty stream, so
+        // an unattended launch never waits for interactive input.
+        struct stat status{};
+        if (fstat(0,&status) ||
+            !(S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) || S_ISREG(status.st_mode))) return {};
+        const int source = fcntl(0,F_DUPFD_CLOEXEC,3);
+        if (source < 0) return {};
+        auto ends = create();
+        const int sink = fcntl(ends[1]->fd_,F_DUPFD_CLOEXEC,3);
+        ends[1].reset();
+        if (sink < 0) { close(source); return {}; }
+        std::thread([source,sink] {
+            char buffer[65536];
+            for (;;) {
+                ssize_t n;
+                do { n = ::read(source,buffer,sizeof buffer); } while (n < 0 && errno == EINTR);
+                if (n <= 0) break;
+                for (ssize_t done = 0; done < n;) {
+                    ssize_t sent;
+                    do { sent = send(sink,buffer+done,static_cast<std::size_t>(n-done),0); }
+                    while (sent < 0 && errno == EINTR);
+                    if (sent <= 0) { done = -1; break; }
+                    done += sent;
+                }
+            }
+            close(source);
+            close(sink);
+        }).detach();
+        return std::move(ends[0]);
+    }
     if (!runner_child() || index >= 3) return {};
     struct stat status{};
     if (fstat(static_cast<int>(index),&status) || !S_ISSOCK(status.st_mode)) return {};

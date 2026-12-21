@@ -273,6 +273,7 @@ int run(int argc, char** argv) {
         return result.failed ? 1 : 0;
     }
     if (options.image.empty()) throw std::runtime_error("expected a Windows AMD64 executable");
+    if (std::error_code error; !std::filesystem::exists(options.prefix,error) && !error) options.new_prefix = true;
     Runtime runtime(std::move(options));
     try {
         auto code = runtime.run();

@@ -5,6 +5,7 @@
 #include "win64/runtime/urls.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <sstream>
 
@@ -33,11 +34,20 @@ Runtime::Runtime(Launch options)
     : options_(std::move(options)), files_(options_.prefix),
       main_(memory_,options_.mode,options_.limit) {
     options_.image = std::filesystem::absolute(options_.image);
+    // A Windows installation always has these folders. Programs query the
+    // profile and temporary directories before writing configuration.
+    if (std::error_code error; options_.new_prefix && std::filesystem::is_directory(options_.prefix,error)) {
+        for (const char* folder : {"Users/Transmute/AppData/Roaming","Users/Transmute/AppData/Local",
+                                   "Users/Transmute/Documents","Users/Transmute/Desktop","Users/Public",
+                                   "ProgramData","Program Files","Temp","Windows/System32"})
+            std::filesystem::create_directories(options_.prefix / folder,error);
+    }
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
     // Inherited launch information is available after environment setup.
     threads_.bind_ids(ProcessApi::current_id()+1,[this] { return process_.allocate_thread_id(); });
-    streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); });
+    streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); },
+                  [this] { return crt_data("_fmode"); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     file_api_.bind_events([this](Va handle) { return threads_.io_event(handle); },
@@ -65,6 +75,7 @@ Runtime::Runtime(Launch options)
 }
 
 void Runtime::environment() {
+    shared_data_ = std::make_unique<SharedUserData>(memory_);
     memory_.map(peb,0x40000,Read|Write);
     memory_.write(peb+0x20,parameters);
     env_.initialize(parameters,options_.environment);
@@ -366,6 +377,37 @@ void Runtime::dispatch(GuestThread& t) {
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     if (service.unavailable)
         throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    // Winsock event objects are kernel events with the same wait results.
+    if (name == "WSACreateEvent") {
+        t.cpu.gpr[Rcx] = 0; t.cpu.gpr[Rdx] = 1; t.cpu.gpr[R8] = 0; t.cpu.gpr[R9] = 0;
+        service.name = "CreateEventW";
+    } else if (name == "WSACloseEvent") service.name = "CloseHandle";
+    else if (name == "WSASetEvent") service.name = "SetEvent";
+    else if (name == "WSAResetEvent") service.name = "ResetEvent";
+    else if (name == "WSAWaitForMultipleEvents") service.name = "WaitForMultipleObjectsEx";
+    // NtWaitForSingleObject(handle, alertable, timeout) shares the Win32 wait
+    // implementation. Volatile argument registers carry the translated call.
+    const bool nt_wait = name == "NtWaitForSingleObject";
+    if (nt_wait) {
+        const auto timeout = t.argument(2);
+        Va milliseconds = 0xffffffff;
+        if (timeout) {
+            const auto value = memory_.read<std::int64_t>(timeout);
+            std::int64_t ticks = value;
+            if (value > 0) {
+                const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count() * 10 + 116444736000000000ll;
+                ticks = now - value; // absolute FILETIME becomes a (negative) delay
+                if (ticks > 0) ticks = 0;
+            }
+            const auto delay = -ticks;
+            milliseconds = delay <= 0 ? 0 : std::min<std::int64_t>((delay + 9999) / 10000, 0xfffffffe);
+        }
+        const auto alertable = t.argument(1) & 0xff;
+        t.cpu.gpr[Rdx] = milliseconds;
+        t.cpu.gpr[R8] = alertable;
+        service.name = "WaitForSingleObjectEx";
+    }
     if (service.library=="mscoree.dll" && name=="_CorDllMain") {
         // A pure IL DLL without a managed startup token needs no user
         // entry callback. Its initializers run on first managed access.
@@ -442,6 +484,7 @@ void Runtime::dispatch(GuestThread& t) {
     std::optional<Va> result;
     if (service.library == "msvcp140.dll" && StlSync::supports(name))
         result = stl_sync_.dispatch(name,call,threads_,memory_.read<unsigned>(t.cpu.gs_base+0x48));
+    if (!result && compat_export(service.library,name)) result = compat_api(name,call,t);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
     if (!result && SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
     if (!result) result = system_api(name,call,t);
@@ -491,6 +534,10 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    if (nt_wait && static_cast<unsigned>(*result) == 0xffffffffu) {
+        const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);
+        result = error == 6 ? 0xc0000008u : 0xc0000001u;
+    }
     if (!t.exited) t.complete(*result);
 }
 

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex>
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,6 +32,7 @@ private:
     std::mutex mutex_;
     std::map<Va,unsigned> thread_modes_;
     std::map<Va,unsigned> tokens_;
+    std::set<unsigned> impersonating_; // thread ids after ImpersonateSelf
     Va next_token_ = 0x60000;
     std::vector<Va> console_handlers_;
     bool ignore_ctrl_c_{};

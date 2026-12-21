@@ -64,6 +64,7 @@ Name gui_module(Name name) {
 } // namespace
 
 bool Runtime::system_export(Name library, Name name) {
+    if (compat_export(library,name)) return true;
     if (auto owner=Gl::owner(name); !owner.empty()) return library==owner;
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";
@@ -147,6 +148,8 @@ bool Runtime::system_export(Name library, Name name) {
         name == "LsaOpenPolicy" || name.starts_with("GetUserName") ||
         name == "GetTokenInformation" || name.starts_with("LookupPrivilegeValue") ||
         name == "AdjustTokenPrivileges" || name.find("Sid") != name.npos || name == "CheckTokenMembership" ||
+        name.starts_with("DuplicateToken") || name == "OpenThreadToken" || name == "ImpersonateSelf" ||
+        name == "RevertToSelf" || name == "MapGenericMask" || name == "AccessCheck" ||
         name.find("SecurityDescriptor") != name.npos ||
         name.starts_with("GetFileSecurity") || name.starts_with("SetFileSecurity"))
         return library == "advapi32.dll";

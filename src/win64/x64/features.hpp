@@ -37,4 +37,31 @@ inline constexpr std::array feature_leaves{
     FeatureLeaf{0x80000001, {0, 0, (1 << 5) | 1, (1 << 27) | (1 << 29)}}, // ABM, LAHF/SAHF, RDTSCP, long mode
 };
 
+// IsProcessorFeaturePresent and KUSER_SHARED_DATA.ProcessorFeatures report
+// the guest CPUID profile above, independent of the host ISA.
+constexpr bool processor_feature(unsigned feature) {
+    static_assert(feature_leaves[1].selector == 1);
+    constexpr auto ecx = feature_leaves[1].values[2], edx = feature_leaves[1].values[3];
+    switch (feature) {
+    case 2: return (edx >> 8) & 1;   // CMPXCHG8B
+    case 3: return (edx >> 23) & 1;  // MMX
+    case 6: return (edx >> 25) & 1;  // SSE
+    case 8: return (edx >> 4) & 1;   // RDTSC
+    case 10: return (edx >> 26) & 1; // SSE2
+    case 11: return (edx >> 25) & 1; // MXCSR DAZ is implemented
+    case 12: return true;            // emulated NX protections
+    case 13: return ecx & 1;         // SSE3
+    case 14: return (ecx >> 13) & 1; // CMPXCHG16B
+    case 17: return (ecx >> 27) & 1; // OSXSAVE
+    case 36: return (ecx >> 9) & 1;  // SSSE3
+    case 37: return (ecx >> 19) & 1; // SSE4.1
+    case 38: return (ecx >> 20) & 1; // SSE4.2
+    case 39: return ((ecx >> 26) & 7) == 7; // XSAVE + OSXSAVE + AVX
+    case 40: // AVX2
+        static_assert(feature_leaves[2].selector == 7 && feature_leaves[2].subleaf == 0);
+        return ((ecx >> 26) & 7) == 7 && (feature_leaves[2].values[1] & (1u << 5));
+    default: return false;
+    }
+}
+
 } // namespace transmute::win64

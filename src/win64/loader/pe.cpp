@@ -239,7 +239,9 @@ void PeReader::relocations() {
         if (table.size() < 8) fail("truncated relocation block");
         const auto page = number<Rva>(table);
         const auto size = number<Rva>(table, 4);
-        if (page % page_size || size < 8 || size % 4 || size > table.size())
+        // Windows walks (SizeOfBlock - 8) / 2 entries. Some linkers (Go)
+        // emit blocks whose size is only a multiple of two.
+        if (page % page_size || size < 8 || size % 2 || size > table.size())
             fail("invalid relocation block");
         for (Va at = 8; at < size; at += 2) {
             const auto item = number<Ordinal>(table, at);
@@ -363,8 +365,9 @@ void PeReader::exports() {
 void PeReader::tls() {
     const auto dir = h_.dir(pe::dir_tls);
     if (!dir.size) return;
-    if (dir.size < 40) fail("truncated TLS directory");
-    const auto d = bytes(dir.rva, 40, "TLS directory");
+    // The Windows loader reads IMAGE_TLS_DIRECTORY64 without trusting the
+    // directory size field; some linkers (TinyCC) record a smaller size.
+    const auto d = bytes(dir.rva, 40, "truncated TLS directory");
     const auto begin = number<Va>(d);
     const auto end = number<Va>(d, 8);
     const auto index = number<Va>(d, 16);
@@ -419,7 +422,8 @@ void PeReader::exceptions() {
             !(section_rights(section(start, end - start, "exception function")) & Execute))
             fail("invalid exception function range");
         // Bit zero indicates an indirect RUNTIME_FUNCTION, not UNWIND_INFO.
-        if (unwind & 2) fail("unaligned unwind info");
+        // Windows does not validate unwind data at load time. A few linker
+        // outputs contain unaligned entries; they only matter if unwound.
         bytes(unwind & ~1u, unwind & 1 ? 12 : 4, "unwind info");
         prior_end = end;
     }
