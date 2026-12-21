@@ -23,6 +23,9 @@ public:
     Gl& operator=(const Gl&) = delete;
 
     static std::string_view owner(std::string_view name);
+    // True when the named library exports the routed name on Windows.
+    // wglGetProcAddress resolves the rest.
+    static bool exported(std::string_view library, std::string_view name);
     void bind(std::function<Va(std::string_view)> register_service);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb);
 
