@@ -3,6 +3,7 @@
 #include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/gui/spooler.hpp"
+#include "win64/gui/accessibility.hpp"
 #include "win64/runtime/desktop_services.hpp"
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
@@ -66,7 +67,10 @@ Name gui_module(Name name) {
         "RemoveFontResourceExW","RemoveFontResourceExA","RemoveFontResourceW","RemoveFontResourceA",
         "AddFontMemResourceEx","RemoveFontMemResourceEx",
         "GetBitmapBits","SetBitmapBits","CreateBitmapIndirect","GetDIBColorTable","SetDIBColorTable",
-        "CreateDIBitmap","MaskBlt","GdiGradientFill","GdiTransparentBlt"
+        "CreateDIBitmap","MaskBlt","GdiGradientFill","GdiTransparentBlt",
+        "Arc","ArcTo","Chord","Pie","PolyBezier","PolyBezierTo","PolyPolygon","PolyPolyline",
+        "SetArcDirection","GetArcDirection","CreatePenIndirect","ExtCreatePen","GetDeviceGammaRamp",
+        "SetDeviceGammaRamp","ExtFloodFill","FloodFill","SetDIBitsToDevice"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
@@ -82,6 +86,7 @@ Name gui_module(Name name) {
     };
     if (contains(dialogs,name)) return "comdlg32.dll";
     if (spooler::supports(name)) return "winspool.drv";
+    if (accessibility::supports(name)) return "oleacc.dll";
     if (contains(gdi,name)) return "gdi32.dll";
     if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";
     if (name.starts_with("Imm")) return "imm32.dll";

@@ -1,0 +1,11 @@
+LIBRARY UxTheme.dll
+EXPORTS
+    GetThemeSysFont
+    GetThemeSysColor
+    GetCurrentThemeName
+    IsThemeBackgroundPartiallyTransparent
+    IsThemePartDefined
+    GetThemeInt
+    GetThemeMargins
+    DrawThemeText
+    SetWindowThemeAttribute

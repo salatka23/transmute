@@ -20,7 +20,7 @@ constexpr std::string_view names[]{
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
     "SetRect", "SetRectEmpty", "IsRectEmpty", "CopyRect", "EqualRect", "PtInRect",
     "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "AdjustWindowRectEx",
-    "AdjustWindowRect", "AdjustWindowRectExForDpi"
+    "AdjustWindowRect", "AdjustWindowRectExForDpi", "GetThemeSysFont", "GetThemeSysColor"
 };
 
 unsigned scale(unsigned pixels, unsigned resolution) {
@@ -252,6 +252,15 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
         return 0;
     }
     if (name == "IsThemeActive" || name == "IsAppThemed") return 0;
+    // With no theme handle these report the classic system values.
+    if (name == "GetThemeSysColor") return color(Word(c.arg(1)));
+    if (name == "GetThemeSysFont") {
+        if (c.arg(0)) return 0x80070006u; // no HTHEME is ever issued
+        const auto id = Word(c.arg(1));   // TMT_CAPTIONFONT 801 .. TMT_ICONTITLEFONT 806
+        if (id < 801 || id > 806 || !c.arg(2)) return 0x80070057u;
+        c.memory.write(c.arg(2), LogFont<char16_t>{});
+        return 0;
+    }
     if (name == "GetSystemMetrics") return metric(int(c.arg(0)), bounds);
     if (name == "GetSystemMetricsForDpi") {
         const auto resolution = Word(c.arg(1));

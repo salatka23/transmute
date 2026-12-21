@@ -55,6 +55,40 @@ public:
             return;
         }
 
+        if (name == "PolyPolygon" || name == "PolyPolyline") {
+            // (dc, points, counts, contours): each contour is separate for
+            // the pen and all of them share one fill under the fill mode.
+            const auto contours = std::uint32_t(c.arg(3));
+            if (!c.arg(1) || !c.arg(2) || !contours || contours > DrawingState::max_points) throw Invalid{};
+            std::vector<std::uint32_t> counts(contours);
+            c.memory.read(c.arg(2), counts.data(), sizeof(std::uint32_t) * contours);
+            std::uint64_t total = 0;
+            for (auto n : counts) {
+                if (n < 2) throw Invalid{};
+                total += n;
+            }
+            if (total > DrawingState::max_points) throw Invalid{};
+            std::vector<Point> all(total);
+            c.memory.read(c.arg(1), all.data(), sizeof(Point) * total);
+            for (auto& p : all) if (!dst.mapping.device(p)) throw Invalid{534};
+            const bool filled = name == "PolyPolygon";
+            if (!width_ && !(filled && fill_)) return;
+            if (!allocate(dst, extent_of(all))) return;
+            std::vector<std::span<const Point>> parts;
+            std::size_t at = 0;
+            for (auto n : counts) {
+                parts.emplace_back(all.data() + at, n);
+                at += n;
+            }
+            if (filled && fill_) polygon(parts, state.fill_mode == 2);
+            if (!width_) return;
+            for (auto part : parts) {
+                for (std::size_t i = 1; i < part.size(); ++i) line(part[i-1], part[i]);
+                if (filled) line(part.back(), part.front());
+            }
+            return;
+        }
+
         const bool closed = name == "Polygon";
         const bool from_current = name == "LineTo" || name == "PolylineTo";
         std::vector<Point> points;
@@ -73,15 +107,11 @@ public:
         if (from_current) end = points.back();
         for (auto& p : points) if (!dst.mapping.device(p)) throw Invalid{534};
         if (!width_ && !(closed && fill_)) return;
-        auto extent = footprint(points.front(), points.front());
-        for (auto p : points) {
-            extent.left = std::min(extent.left, p.x - width_ / 2);
-            extent.top = std::min(extent.top, p.y - width_ / 2);
-            extent.right = std::max(extent.right, p.x + width_ / 2 + 1);
-            extent.bottom = std::max(extent.bottom, p.y + width_ / 2 + 1);
+        if (!allocate(dst, extent_of(points))) return;
+        if (closed && fill_ && points.size() > 2) {
+            const std::span<const Point> whole(points);
+            polygon(std::span(&whole, 1), state.fill_mode == 2);
         }
-        if (!allocate(dst, extent)) return;
-        if (closed && fill_ && points.size() > 2) polygon(points, state.fill_mode == 2);
         if (!width_) return;
         for (std::size_t i = 1; i < points.size(); ++i) line(points[i-1], points[i]);
         if (closed) line(points.back(), points.front());
@@ -209,14 +239,28 @@ private:
         }
     }
 
-    void polygon(std::span<const Point> points, bool winding) {
+    Rect extent_of(std::span<const Point> points) const {
+        auto extent = footprint(points.front(), points.front());
+        for (auto p : points) {
+            extent.left = std::min(extent.left, p.x - width_ / 2);
+            extent.top = std::min(extent.top, p.y - width_ / 2);
+            extent.right = std::max(extent.right, p.x + width_ / 2 + 1);
+            extent.bottom = std::max(extent.bottom, p.y + width_ / 2 + 1);
+        }
+        return extent;
+    }
+
+    void polygon(std::span<const std::span<const Point>> contours, bool winding) {
         // Count directed edge crossings on integer scan lines. A shared
         // vertex belongs to the lower edge only. The first covered x is
         // ceil(intersection), computed exactly with signed integer products.
-        charge(points.size() * (area_.bottom - area_.top));
+        std::size_t vertices = 0;
+        for (auto points : contours) vertices += points.size();
+        charge(vertices * (area_.bottom - area_.top));
         std::vector<std::pair<int,int>> crossings;
         for (int y = area_.top; y < area_.bottom; ++y) {
             crossings.clear();
+            for (auto points : contours) {
             Point previous = points.back();
             for (auto vertex : points) {
                 auto a = previous, b = vertex;
@@ -227,6 +271,7 @@ private:
                 const auto n = std::int64_t(b.x-a.x) * (y-a.y);
                 const int d = b.y-a.y;
                 crossings.emplace_back(a.x + int((n > 0 ? n+d-1 : n)/d), direction);
+            }
             }
             charge(crossings.size() * std::bit_width(crossings.size()));
             std::ranges::sort(crossings);

@@ -1117,7 +1117,8 @@ struct Bitmaps::Impl {
             "CreateIconFromResourceEx", "CreateIconFromResource", "CreateCursor", "CreateIcon", "CopyImage",
             "ImageList_Copy", "ImageList_DrawEx", "ImageList_DrawIndirect", "ImageList_Replace",
             "ImageList_SetBkColor", "ImageList_GetBkColor", "ImageList_SetImageCount", "ImageList_SetDragCursorImage",
-            "CreateDIBitmap", "GradientFill", "GdiGradientFill", "MaskBlt", "TransparentBlt", "GdiTransparentBlt"};
+            "CreateDIBitmap", "GradientFill", "GdiGradientFill", "MaskBlt", "TransparentBlt", "GdiTransparentBlt",
+            "ExtFloodFill", "FloodFill", "SetDIBitsToDevice"};
         return std::ranges::find(names, name) != std::end(names);
     }
 
@@ -1171,6 +1172,90 @@ struct Bitmaps::Impl {
     }
 
     Va extras(std::string_view name, Call& c, const Lookup& dc) {
+        if (name == "ExtFloodFill" || name == "FloodFill") {
+            // (dc, x, y, colour[, FLOODFILLBORDER 0 / FLOODFILLSURFACE 1])
+            const Word type = name == "FloodFill" ? 0 : Word(c.arg(4));
+            if (type > 1) throw Invalid{};
+            auto dst = target(dc, c.arg(0));
+            const auto start = device(dst, int(c.arg(1)), int(c.arg(2)));
+            const Color key = Color(c.arg(3)) & 0xffffff;
+            const auto bounds = dst.surface->area();
+            auto visible = [&](int x, int y) {
+                if (!bounds.contains(x, y)) return false;
+                return std::ranges::any_of(dst.clip, [&](Rect r) { return r.contains(x, y); });
+            };
+            if (!visible(start.x, start.y)) return 0;
+            Rect box{bounds.right, bounds.bottom, bounds.left, bounds.top};
+            for (auto r : dst.clip) {
+                const auto part = cut(r, bounds);
+                if (part.empty()) continue;
+                box = {std::min(box.left, part.left), std::min(box.top, part.top),
+                       std::max(box.right, part.right), std::max(box.bottom, part.bottom)};
+            }
+            sync(dst.bitmap, box, false);
+            const int w = box.right - box.left, h = box.bottom - box.top;
+            std::vector<Color> pixels(std::size_t(w) * std::size_t(h));
+            dst.surface->read(box, pixels);
+            auto at = [&](int x, int y) -> Color& { return pixels[std::size_t(y - box.top) * std::size_t(w) + std::size_t(x - box.left)]; };
+            auto inside = [&](Color color) { return type == 0 ? (color & 0xffffff) != key : (color & 0xffffff) == key; };
+            if (!inside(at(start.x, start.y))) return 0;
+            std::vector<bool> seen(pixels.size());
+            std::vector<Point> pending{start}, filled;
+            seen[std::size_t(start.y - box.top) * std::size_t(w) + std::size_t(start.x - box.left)] = true;
+            while (!pending.empty()) {
+                const auto p = pending.back();
+                pending.pop_back();
+                filled.push_back(p);
+                const Point next[]{{p.x + 1, p.y}, {p.x - 1, p.y}, {p.x, p.y + 1}, {p.x, p.y - 1}};
+                for (auto q : next) {
+                    if (q.x < box.left || q.y < box.top || q.x >= box.right || q.y >= box.bottom) continue;
+                    const auto index = std::size_t(q.y - box.top) * std::size_t(w) + std::size_t(q.x - box.left);
+                    if (seen[index] || !visible(q.x, q.y) || !inside(pixels[index])) continue;
+                    seen[index] = true;
+                    pending.push_back(q);
+                }
+            }
+            if (dst.hollow) return 1;
+            for (auto p : filled)
+                if (const auto brush = dst.brush_at(p.x, p.y)) at(p.x, p.y) = *brush & 0xffffff;
+            dst.surface->write(box, pixels);
+            sync(dst.bitmap, box, true);
+            return 1;
+        }
+        if (name == "SetDIBitsToDevice") {
+            // (dc, x, y, w, h, source x, source y, first scan, scans, bits, info, usage).
+            // The bits hold only the given scans; source y counts from the
+            // DIB's lower-left corner when it is bottom-up.
+            if (!c.arg(9) || !c.arg(10) || Word(c.arg(11))) throw Invalid{};
+            auto dst = target(dc, c.arg(0));
+            auto header = c.memory.read<Header>(c.arg(10));
+            check(header, true);
+            const int width = int(c.arg(3)), height = int(c.arg(4)), sx = int(c.arg(5)), sy = int(c.arg(6));
+            const int first = int(Word(c.arg(7)));
+            const int total = magnitude(header.height);
+            const int scans = std::min(int(Word(c.arg(8))), total - std::min(first, total));
+            if (!valid(width, height) || scans <= 0) return 0;
+            const bool bottom_up = header.height > 0;
+            const auto table = color_table(c.memory, c.arg(10), header);
+            const int pitch = stride(header.width, header.depth);
+            std::vector<Byte> row(std::size_t(pitch), 0);
+            std::vector<Color> colors(std::size_t(header.width), 0);
+            Image image(width, height);
+            std::ranges::fill(image.colors, transparent);
+            for (int k = 0; k < scans; ++k) {
+                const int scan = first + k; // counted from the bottom (bottom-up) or the top
+                const int offset = scan - sy;
+                if (offset < 0 || offset >= height) continue;
+                const int y = bottom_up ? height - 1 - offset : offset;
+                c.memory.read(c.arg(9) + Va(k) * Va(pitch), row.data(), row.size());
+                if (header.depth <= 8) decode_indexed(colors, row.data(), header.depth, table);
+                else decode(colors, row.data(), header.depth);
+                for (int x = 0; x < width; ++x)
+                    if (sx + x >= 0 && sx + x < header.width) image.at(x, y) = colors[std::size_t(sx + x)] & 0xffffff;
+            }
+            draw(dst, int(c.arg(1)), int(c.arg(2)), width, height, &image);
+            return Va(scans);
+        }
         if (name == "CreateDIBitmap") {
             // (dc, header, CBM_INIT 4, bits, info, usage)
             if (!c.arg(1)) throw Invalid{};

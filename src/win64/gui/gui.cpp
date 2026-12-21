@@ -30,6 +30,7 @@
 #include "win64/gui/spooler.hpp"
 #include "win64/gui/characters.hpp"
 #include "win64/gui/stations.hpp"
+#include "win64/gui/accessibility.hpp"
 #include "win64/gui/glyphs.hpp"
 
 #include <algorithm>
@@ -337,6 +338,9 @@ struct Gui::Impl {
     std::map<Va, std::vector<Word>> palettes;
     std::set<Va> display_dcs;  // CreateDC/CreateIC screen DCs, freed by DeleteDC
     std::map<Va, Pen> pens;
+    // ExtCreatePen's full description, for GetObject's EXTLOGPEN.
+    struct ExtPen { Word style, width, brush_style, color; Va hatch; std::vector<Word> dashes; };
+    std::map<Va, ExtPen> ext_pens;
     std::map<Va, gdi::Font> fonts;
     struct Chain {
         Va hwnd, before;
@@ -1730,6 +1734,20 @@ struct Gui::Impl {
             return 0;
         }
         if (id==size && win==outer) layout_combo(c,outer);
+        if (id==0x164) { // CB_GETCOMBOBOXINFO
+            if (!second || c.memory.read<Word>(second)!=64) return Va(0);
+            const int right=win->area.right, bottom=std::min(win->area.bottom,model.field_height);
+            const bool simple=(model.style&3)==1;
+            const Rect item{2,1,std::max(2,right-(simple ? 2 : 21)),std::max(1,bottom-1)};
+            const Rect button=simple ? Rect{} : Rect{std::max(0,right-19),1,std::max(0,right-1),std::max(1,bottom-1)};
+            c.memory.write(second+4,item);
+            c.memory.write(second+20,button);
+            c.memory.write<Word>(second+36,simple ? 0x8000 : (model.dropped ? 8 : 0)); // INVISIBLE, PRESSED
+            c.memory.write<Va>(second+40,win->hwnd);
+            c.memory.write<Va>(second+48,model.editable() ? model.edit : win->hwnd);
+            c.memory.write<Va>(second+56,0); // the drop-down list is drawn by the combo itself
+            return Va(1);
+        }
         if (id==paint) {
             model.draw(*win->surface,win->area,bitmaps);
             win->dirty.clear();
@@ -4603,6 +4621,174 @@ struct Gui::Impl {
     }
 
     // DefFrameProc, DefMDIChildProc and TranslateMDISysAccel.
+    // Combo box geometry, menu bar geometry, window animation, layered
+    // window updates and cursor files.
+    bool frame_request(std::string_view name, Call& c, Va& result) {
+        constexpr std::string_view names[]{"GetComboBoxInfo", "GetMenuBarInfo", "GetMenuItemRect", "AnimateWindow",
+            "UpdateLayeredWindow", "UpdateLayeredWindowIndirect", "LoadCursorFromFileW", "LoadCursorFromFileA"};
+        if (std::ranges::find(names, name) == std::end(names)) return false;
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        // Guest-supplied file paths are never loaded.
+        if (name.starts_with("LoadCursorFromFile")) return failed(c.arg(0) ? 50 : 87);
+        auto win = window(c.arg(0));
+        if (!win) return failed(1400);
+        if (name == "GetComboBoxInfo") {
+            if (!c.arg(1) || c.memory.read<Word>(c.arg(1)) != 64) return failed(87);
+            return done(send(c, win, 0x164, 0, c.arg(1)) ? 1 : fail(c, 87)); // CB_GETCOMBOBOXINFO
+        }
+        if (name == "GetMenuBarInfo" || name == "GetMenuItemRect") {
+            // Menu bars are not drawn on the offscreen frame, so the bar and
+            // each item have empty rectangles at the window origin.
+            const auto origin = screen_rect(win);
+            const Rect empty{origin.left, origin.top, origin.left, origin.top};
+            if (name == "GetMenuItemRect") {
+                const Va menu = c.arg(1) ? c.arg(1) : win->menu;
+                if (!menus.contains(menu) || !c.arg(3) || (menu != win->menu && menu != win->system_menu)) return failed(87);
+                if (std::int64_t(Word(c.arg(2))) >= std::int64_t(std::int32_t(Word(nested("GetMenuItemCount", c, {menu}))))) return failed(87);
+                c.memory.write(c.arg(3), empty);
+                return done(1);
+            }
+            struct Bar { Word size; Rect bar; Word pad; Va menu, window; Word focus, tail; };
+            static_assert(sizeof(Bar) == 48);
+            const auto object = std::int32_t(Word(c.arg(1)));
+            const auto item = std::int32_t(Word(c.arg(2)));
+            if (!c.arg(3) || c.memory.read<Word>(c.arg(3)) != sizeof(Bar)) return failed(87);
+            Va menu{};
+            if (object == -3) menu = win->style & child_style ? 0 : win->menu;       // OBJID_MENU
+            else if (object == -1) menu = win->system_menu;                         // OBJID_SYSMENU
+            else return failed(1401); // OBJID_CLIENT names a popup menu window; none is open
+            if (!menus.contains(menu)) return failed(1401);
+            if (item < 0 || item > std::int32_t(Word(nested("GetMenuItemCount", c, {menu})))) return failed(87);
+            c.memory.write(c.arg(3), Bar{sizeof(Bar), empty, 0, menu, 0, 0, 0});
+            return done(1);
+        }
+        if (name == "AnimateWindow") {
+            // (hwnd, milliseconds, flags): the final state is shown at once.
+            const Word flags = Word(c.arg(2));
+            constexpr Word hide = 0x10000, activate_flag = 0x20000, center = 0x10, blend = 0x80000;
+            if ((flags & blend) && (flags & center)) return failed(87);
+            const bool visible = shown(win);
+            if (bool(flags & hide) != visible) return failed(87); // already in the requested state
+            if (flags & hide) {
+                display(c, win, 0);
+                return done(1);
+            }
+            display(c, win, (flags & activate_flag) ? 5 : 8);
+            if ((flags & activate_flag) && window(win->hwnd)) activate(c, win);
+            return done(1);
+        }
+        // UpdateLayeredWindow(hwnd, dst dc, dst point, size, src dc, src point, key, blend, flags)
+        Va args[9];
+        if (name == "UpdateLayeredWindowIndirect") {
+            const auto info = c.arg(1);
+            if (!info || c.memory.read<Word>(info) != 80) return failed(87);
+            constexpr unsigned offsets[]{8, 16, 24, 32, 40, 48, 56, 64};
+            args[0] = c.arg(0);
+            for (int i = 0; i < 8; ++i) args[i + 1] = c.memory.read<Va>(info + offsets[i]);
+            args[6] = Word(args[6]);
+            args[8] = Word(args[8]);
+        } else {
+            for (int i = 0; i < 9; ++i) args[i] = c.arg(i);
+        }
+        const Word flags = Word(args[8]);
+        if (!(win->extended & 0x80000) || (flags & ~7u) || (win->theme.layer_flags && !(flags & 4))) return failed(87);
+        auto bounds = screen_rect(win);
+        int x = bounds.left, y = bounds.top, width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+        if (args[2]) { x = c.memory.read<int>(args[2]); y = c.memory.read<int>(args[2] + 4); }
+        if (args[3]) { width = c.memory.read<int>(args[3]); height = c.memory.read<int>(args[3] + 4); }
+        if (width <= 0 || height <= 0) return failed(87);
+        if (args[2] || args[3]) {
+            position(c, win, WindowPos{win->hwnd, 0, x, y, width, height, 0x14}); // NOZORDER | NOACTIVATE
+            if (!window(win->hwnd)) return failed(1400);
+        }
+        if (flags & 1) win->theme.color_key = Word(args[6]);
+        if (args[7] && (flags & 2)) win->theme.alpha = (c.memory.read<Word>(args[7]) >> 16) & 255;
+        if (args[4]) {
+            // The window shows the source bitmap; there is no desktop
+            // behind an offscreen frame to blend with.
+            Point source{};
+            if (args[5]) source = c.memory.read<Point>(args[5]);
+            const auto dc = acquire(c, win, false);
+            const auto copied = nested("BitBlt", c, {dc, 0, 0, Va(Word(width)), Va(Word(height)), args[4],
+                                                     Va(Word(source.x)), Va(Word(source.y)), 0xcc0020});
+            if (auto it = dcs.find(dc); it != dcs.end()) {
+                win->surface->present();
+                ++stats.paints;
+                dcs.erase(it);
+            }
+            if (!copied) return failed(87);
+        }
+        return done(1);
+    }
+
+    // Elliptic arcs and Bezier curves, flattened to the polyline and
+    // polygon rasterizer so they share its pen, brush, clip and ROP2.
+    bool curve_request(std::string_view name, Call& c, Va& result) {
+        constexpr std::string_view names[]{"Arc", "ArcTo", "Chord", "Pie", "PolyBezier", "PolyBezierTo"};
+        if (std::ranges::find(names, name) == std::end(names)) return false;
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        auto found = dcs.find(c.arg(0));
+        if (found == dcs.end()) return failed(6);
+        const auto& state = found->second.drawing;
+        std::vector<gdi::Point> points;
+        std::string_view shape = "Polyline";
+        if (name.starts_with("PolyBezier")) {
+            const bool to = name.ends_with("To");
+            const Word count = Word(c.arg(2));
+            if (!c.arg(1) || !count || count % 3 != (to ? 0u : 1u) || count > gdi::DrawingState::max_points) return failed(87);
+            std::vector<gdi::Point> input(count);
+            c.memory.read(c.arg(1), input.data(), sizeof(gdi::Point) * count);
+            gdi::Point last = to ? state.current : input.front();
+            if (!to) points.push_back(last);
+            for (std::size_t i = to ? 0 : 1; i + 2 < input.size(); i += 3) {
+                const gdi::Point p1 = input[i], p2 = input[i + 1], p3 = input[i + 2];
+                const double length = std::hypot(p1.x - last.x, p1.y - last.y) + std::hypot(p2.x - p1.x, p2.y - p1.y) +
+                                      std::hypot(p3.x - p2.x, p3.y - p2.y);
+                const int steps = std::clamp(int(length / 4), 2, 256);
+                for (int k = 1; k <= steps; ++k) {
+                    const double t = double(k) / steps, u = 1 - t;
+                    const double x = u*u*u*last.x + 3*u*u*t*p1.x + 3*u*t*t*p2.x + t*t*t*p3.x;
+                    const double y = u*u*u*last.y + 3*u*u*t*p1.y + 3*u*t*t*p2.y + t*t*t*p3.y;
+                    points.push_back({int(std::lround(x)), int(std::lround(y))});
+                }
+                last = p3;
+            }
+            if (to) shape = "PolylineTo";
+        } else {
+            // (dc, left, top, right, bottom, start x, start y, end x, end y)
+            const double left = int(c.arg(1)), top = int(c.arg(2)), right = int(c.arg(3)), bottom = int(c.arg(4));
+            const double rx = (std::abs(right - left) - 1) / 2., ry = (std::abs(bottom - top) - 1) / 2.;
+            if (rx < 0 || ry < 0) return done(1);
+            const double cx = std::min(left, right) + rx, cy = std::min(top, bottom) + ry;
+            auto angle = [&](int x, int y) {
+                return std::atan2(-(y - cy) / std::max(ry, .5), (x - cx) / std::max(rx, .5));
+            };
+            const double from = angle(int(c.arg(5)), int(c.arg(6)));
+            double to = angle(int(c.arg(7)), int(c.arg(8)));
+            const double turn = 2 * std::acos(-1.);
+            if (state.arc_direction == 1) { if (to <= from) to += turn; } // counterclockwise on screen
+            else if (to >= from) to -= turn;
+            const int steps = std::clamp(int(std::abs(to - from) * std::max(rx, ry) / 2), 4, 2048);
+            for (int k = 0; k <= steps; ++k) {
+                const double t = from + (to - from) * k / steps;
+                points.push_back({int(std::lround(cx + rx * std::cos(t))), int(std::lround(cy - ry * std::sin(t)))});
+            }
+            if (name == "Pie") points.push_back({int(std::lround(cx)), int(std::lround(cy))});
+            if (name == "Pie" || name == "Chord") shape = "Polygon";
+            if (name == "ArcTo") shape = "PolylineTo";
+        }
+        if (points.empty()) return done(1);
+        Scratch page(c.memory, points.size() * sizeof(gdi::Point));
+        c.memory.write(page.address, points.data(), points.size() * sizeof(gdi::Point));
+        std::vector<Va> args{c.arg(0), page.address, Va(points.size())};
+        Call inner(c.memory, args);
+        const auto drawn = drawing_state(shape, inner);
+        if (inner.error()) c.error(inner.error());
+        return done(drawn);
+    }
+
     bool mdi_request(std::string_view name, Call& c, Va& result) {
         if (name != "TranslateMDISysAccel" && !name.starts_with("DefFrameProc") && !name.starts_with("DefMDIChildProc"))
             return false;
@@ -6103,12 +6289,40 @@ struct Gui::Impl {
             if (!window(c.arg(0))) return fail(c,1400);
             return input.acquire(c.arg(0),[&] { return handle(); });
         }
+        if (name == "ImmAssociateContext" || name == "ImmAssociateContextEx") {
+            auto win = window(c.arg(0));
+            if (!win) return name.ends_with("Ex") ? 0 : fail(c,1400);
+            auto allocate = [&] { return handle(); };
+            if (!name.ends_with("Ex")) return input.associate(win->hwnd, c.arg(1), allocate);
+            const Word flags = Word(c.arg(2));
+            std::vector<Va> targets{win->hwnd};
+            if (flags & 1) // IACE_CHILDREN
+                for (std::size_t i = 0; i < targets.size(); ++i)
+                    for (const auto& [id, other] : windows)
+                        if (other->parent == targets[i] && (other->style & child_style)) targets.push_back(id);
+            bool ok = true;
+            for (auto id : targets) ok = input.associate_ex(id, c.arg(1), flags, allocate) && ok;
+            return ok;
+        }
+        if (accessibility::supports(name)) {
+            const accessibility::Host host{
+                [&](const std::function<Va(Va)>& work) {
+                    Scratch slot(c.memory, 8);
+                    return work(slot.address);
+                },
+                [&](Va hwnd, Va id) -> std::optional<Va> {
+                    auto win = window(hwnd);
+                    if (!win) return std::nullopt;
+                    return send(c, win, 0x3d, 0, id); // WM_GETOBJECT
+                }};
+            return accessibility::dispatch(name, c, host).value();
+        }
         if (name.starts_with("Imm")) {
             return input.dispatch(name,c,focus,[&](Va hwnd, Word id, Word flags) {
                 if (auto win=window(hwnd)) send(c,win,id,0,flags);
             });
         }
-        if (name == "SetWindowsHookExW" || name == "CallNextHookEx" ||
+        if (name == "SetWindowsHookExW" || name == "SetWindowsHookExA" || name == "CallNextHookEx" ||
             name == "UnhookWindowsHookEx") return hooks(name, c);
         if (desktop::supports(name)) {
             try { return desktop::dispatch(name, c, screen_bounds()).value(); }
@@ -6306,6 +6520,7 @@ struct Gui::Impl {
             auto id = gdi::stock + Word(c.arg(0));
             return fonts.contains(id) || pens.contains(id) || brushes.contains(id) || palettes.contains(id) ? id : 0;
         }
+        if (Va result; curve_request(name, c, result)) return result;
         if (gdi::DrawingState::supports(name) || name == "SetTextAlign" || name == "GetTextAlign" ||
             name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
             name == "GetTextMetricsW" || name == "GetTextMetricsA") return drawing_state(name, c);
@@ -6358,6 +6573,7 @@ struct Gui::Impl {
         if (name == "GetObjectType") {
             const auto id = c.arg(0);
             if (auto dc = dcs.find(id); dc != dcs.end()) return dc->second.initial_bitmap ? 10 : 3; // OBJ_MEMDC, OBJ_DC
+            if (ext_pens.contains(id)) return 11; // OBJ_EXTPEN
             if (pens.contains(id)) return 1;
             if (brushes.contains(id)) return 2;
             if (palettes.contains(id)) return 5;
@@ -6365,6 +6581,49 @@ struct Gui::Impl {
             if (bitmaps.surface(id)) return 7;
             if (shapes.contains(id)) return 8;
             return fail(c, 6);
+        }
+        if (name == "CreatePenIndirect") {
+            // LOGPEN { style, POINT width, colour }
+            if (!c.arg(0)) return fail(c, 87);
+            return nested("CreatePen", c, {Va(c.memory.read<Word>(c.arg(0))), Va(c.memory.read<Word>(c.arg(0) + 4)),
+                                          Va(c.memory.read<Word>(c.arg(0) + 12))});
+        }
+        if (name == "ExtCreatePen") {
+            // (style, width, LOGBRUSH, dash count, dashes)
+            const Word style = Word(c.arg(0)), width = Word(c.arg(1)), count = Word(c.arg(3));
+            const Word type = style & 0xf0000, kind = style & 0xf;
+            if ((type != 0 && type != 0x10000) || !c.arg(2) || kind > 8 || int(width) < 0) return fail(c, 87);
+            const Word brush_style = c.memory.read<Word>(c.arg(2)), color = c.memory.read<Word>(c.arg(2) + 4) & 0xffffff;
+            const Va hatch = c.memory.read<Va>(c.arg(2) + 8);
+            const bool cosmetic = type == 0;
+            if (cosmetic && (width != 1 || (brush_style != 0 && brush_style != 1))) return fail(c, 87);
+            if (kind == 8 && !cosmetic) return fail(c, 87); // PS_ALTERNATE is cosmetic only
+            if (kind == 7 ? (!count || count > 16 || !c.arg(4)) : count != 0) return fail(c, 87);
+            if (brush_style > 9) return fail(c, 87);
+            std::vector<Word> dashes(count);
+            for (Word i = 0; i < count; ++i) dashes[i] = c.memory.read<Word>(c.arg(4) + 4 * i);
+            // The rasterizer knows the stock dash patterns: user styles draw
+            // dashed, alternate pixels dotted, and a null brush draws nothing.
+            const Word drawn = brush_style == 1 ? 5 : kind == 7 ? 1 : kind == 8 ? 2 : kind;
+            auto id = handle();
+            pens.emplace(id, Pen{drawn, int(width), 0, color});
+            ext_pens.emplace(id, ExtPen{style, width, brush_style, color, hatch, std::move(dashes)});
+            return id;
+        }
+        if (name == "GetDeviceGammaRamp" || name == "SetDeviceGammaRamp") {
+            // The virtual display applies the identity ramp and accepts only it.
+            if (!dcs.contains(c.arg(0)) && !display_dcs.contains(c.arg(0))) return fail(c, 6);
+            if (!c.arg(1)) return fail(c, 87);
+            std::array<std::uint16_t, 768> ramp{};
+            if (name == "GetDeviceGammaRamp") {
+                for (int i = 0; i < 768; ++i) ramp[std::size_t(i)] = std::uint16_t((i % 256) * 257);
+                c.memory.write(c.arg(1), ramp.data(), sizeof(ramp));
+                return 1;
+            }
+            c.memory.read(c.arg(1), ramp.data(), sizeof(ramp));
+            for (int i = 0; i < 768; ++i)
+                if (std::abs(int(ramp[std::size_t(i)]) - (i % 256) * 257) > 256) return fail(c, 50);
+            return 1;
         }
         if (name == "CreatePen") {
             auto style = Word(c.arg(0)), width = Word(c.arg(1));
@@ -6385,6 +6644,22 @@ struct Gui::Impl {
             auto id = c.arg(0);
             if (auto font = fonts.find(id); font != fonts.end())
                 return name.ends_with('W') ? object(font->second) : object(gdi::ansi(font->second));
+            if (auto ext = ext_pens.find(id); ext != ext_pens.end()) {
+                // EXTLOGPEN: style, width, brush style, colour, hatch, count, entries
+                const auto& p = ext->second;
+                const Word size = Word(std::max<std::size_t>(32, 28 + 4 * p.dashes.size()));
+                if (!c.arg(2)) return size;
+                if (Word(c.arg(1)) < size) return 0;
+                std::vector<std::uint8_t> bytes(size, 0);
+                const Word head[]{p.style, p.width, p.brush_style, p.color};
+                std::memcpy(bytes.data(), head, sizeof(head));
+                std::memcpy(bytes.data() + 16, &p.hatch, 8);
+                const Word count = Word(p.dashes.size());
+                std::memcpy(bytes.data() + 24, &count, 4);
+                if (count) std::memcpy(bytes.data() + 28, p.dashes.data(), 4 * count);
+                c.memory.write(c.arg(2), bytes.data(), bytes.size());
+                return size;
+            }
             if (auto pen = pens.find(id); pen != pens.end()) return object(pen->second);
             if (auto palette = palettes.find(id); palette != palettes.end())
                 return object(std::uint16_t(palette->second.size())); // the entry count
@@ -6405,6 +6680,7 @@ struct Gui::Impl {
             if (selected(id)) return 0;
             if (palettes.erase(id)) return 1;
             if (brushes.erase(id)) { patterns.erase(id); return 1; }
+            ext_pens.erase(id);
             return shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
         }
         if (dc_attribute(name)) return dc_attributes(name, c);
@@ -6451,6 +6727,7 @@ struct Gui::Impl {
         if (name == "RealChildWindowFromPoint") return from_point(c, true, 1u);
         if (Va result; window_request(name, c, result)) return result;
         if (Va result; mdi_request(name, c, result)) return result;
+        if (Va result; frame_request(name, c, result)) return result;
         if (name == "ScrollWindow" || name == "ScrollWindowEx" || name == "ScrollDC" || name == "EnableScrollBar")
             return scroll_request(name, c);
         if (name == "CreateMDIWindowW" || name == "CreateMDIWindowA") {
@@ -6514,6 +6791,33 @@ struct Gui::Impl {
             if (name == "DwmSetWindowAttribute") {
                 if (!c.arg(2) || !Word(c.arg(3))) return theme::invalid_arg;
                 return theme::composition_disabled;
+            }
+            if (name == "DwmEnableBlurBehindWindow" || name == "DwmExtendFrameIntoClientArea") {
+                if (!c.arg(1)) return theme::invalid_arg;
+                return theme::composition_disabled;
+            }
+            if (name == "DwmGetWindowAttribute") {
+                // (hwnd, attribute, buffer, bytes)
+                const Word attribute = Word(c.arg(1)), bytes = Word(c.arg(3));
+                if (!c.arg(2)) return theme::invalid_arg;
+                if (attribute == 9) { // DWMWA_EXTENDED_FRAME_BOUNDS: the window has no shadow
+                    if (bytes != 16) return theme::invalid_arg;
+                    c.memory.write(c.arg(2), screen_rect(win));
+                    return 0;
+                }
+                if (attribute == 1 || attribute == 14) { // NCRENDERING_ENABLED, CLOAKED
+                    if (bytes != 4) return theme::invalid_arg;
+                    c.memory.write<Word>(c.arg(2), 0);
+                    return 0;
+                }
+                return theme::invalid_arg;
+            }
+            if (name == "SetWindowThemeAttribute") {
+                // WTA_NONCLIENT with WTA_OPTIONS { flags, mask }
+                if (Word(c.arg(1)) != 1 || !c.arg(2) || Word(c.arg(3)) != 8) return theme::invalid_arg;
+                const Word flags = c.memory.read<Word>(c.arg(2)), mask = c.memory.read<Word>(c.arg(2) + 4);
+                win->theme.nonclient = (win->theme.nonclient & ~mask) | (flags & mask);
+                return 0;
             }
             if (name == "EnableThemeDialogTexture") {
                 win->theme.texture = Word(c.arg(1));
@@ -6818,7 +7122,11 @@ bool Gui::supports(std::string_view name) {
         "TrackMouseEvent", "_TrackMouseEvent",
         "SetPropW", "GetPropW", "RemovePropW", "SetCapture", "GetCapture", "ReleaseCapture",
         "SetWindowSubclass", "GetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
-        "SetWindowsHookExW", "CallNextHookEx", "UnhookWindowsHookEx",
+        "SetWindowsHookExW", "SetWindowsHookExA", "CallNextHookEx", "UnhookWindowsHookEx",
+        "Arc", "ArcTo", "Chord", "Pie", "PolyBezier", "PolyBezierTo", "CreatePenIndirect", "ExtCreatePen",
+        "GetDeviceGammaRamp", "SetDeviceGammaRamp",
+        "GetComboBoxInfo", "GetMenuBarInfo", "GetMenuItemRect", "AnimateWindow", "UpdateLayeredWindow",
+        "UpdateLayeredWindowIndirect", "LoadCursorFromFileW", "LoadCursorFromFileA",
         "SetScrollInfo", "GetScrollInfo", "SetScrollRange", "GetScrollRange", "GetScrollPos",
         "SetScrollPos", "ShowScrollBar", "GetMessageTime", "GetMessagePos", "GetKeyboardState", "GetKeyState", "GetAsyncKeyState",
         "GetKeyboardLayout", "GetKeyboardLayoutList", "GetKeyboardLayoutNameW", "MapVirtualKeyW",
@@ -6895,7 +7203,7 @@ bool Gui::supports(std::string_view name) {
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
-    return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || characters::supports(name) || stations::supports(name) || desktop::supports(name) ||
+    return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || characters::supports(name) || stations::supports(name) || accessibility::supports(name) || desktop::supports(name) ||
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);
