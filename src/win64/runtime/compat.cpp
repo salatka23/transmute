@@ -244,26 +244,36 @@ Va Runtime::atom_api(std::string_view name, Call& c) {
         const auto buffer = c.arg(1);
         const int size = static_cast<int>(c.arg(2));
         std::u16string text;
-        if (atom && atom < 0xc000) text = u"#" + utf16(std::to_string(atom));
+        if (!atom) { c.error(87); return 0; }
+        if (atom < 0xc000) text = u"#" + utf16(std::to_string(atom));
         else if (auto found = table.atoms.find(atom); found != table.atoms.end()) text = found->second.name;
         else { c.error(6); return 0; }
         if (!buffer || size <= 0) { c.error(87); return 0; }
-        if (wide) {
-            const auto n = std::min<std::size_t>(text.size(), std::size_t(size) - 1);
-            text.resize(n);
-            memory_.write(buffer, text.c_str(), (n + 1) * 2);
+        // A name that does not fit is handled three ways: GlobalGetAtomNameW
+        // fills the buffer without a terminator, GlobalGetAtomNameA truncates
+        // and fails, and the local functions truncate and succeed unless only
+        // the terminator fits.
+        const bool global = name.starts_with("Global");
+        if (wide && global) {
+            const auto n = std::min<std::size_t>(text.size(), size);
+            memory_.write(buffer, text.c_str(), std::min<std::size_t>(n + 1, size) * 2);
             return n;
         }
-        auto bytes = acp::encode(text);
-        const auto n = std::min<std::size_t>(bytes.size(), std::size_t(size) - 1);
-        bytes.resize(n);
-        memory_.write(buffer, bytes.c_str(), n + 1);
-        return n;
+        auto finish = [&](auto characters) -> Va {
+            const bool truncated = characters.size() >= std::size_t(size);
+            if (truncated) characters.resize(std::size_t(size) - 1);
+            memory_.write(buffer, characters.c_str(), (characters.size() + 1) * sizeof(characters[0]));
+            if (truncated && global) { c.error(234); return 0; }
+            if (characters.empty()) c.error(122);
+            return characters.size();
+        };
+        return wide ? finish(std::move(text)) : finish(acp::encode(text));
     }
     // Add and Find take MAKEINTATOM or a string.
     const auto source = c.arg(0);
     if (source <= 0xffff) {
-        if (!source || source >= 0xc000) { c.error(87); return 0; }
+        // Atom 0 yields 0 without touching the last error.
+        if (source >= 0xc000) { c.error(87); return 0; }
         return source;
     }
     auto text = read_name(source);

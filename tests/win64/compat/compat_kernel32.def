@@ -19,6 +19,8 @@ GlobalGetAtomNameW
 GlobalDeleteAtom
 AddAtomA
 GetAtomNameA
+GetAtomNameW
+GlobalGetAtomNameA
 SetHandleCount
 HeapSetInformation
 GetProcessHeap

@@ -16,6 +16,8 @@ IMPORT u32 GlobalGetAtomNameW(u16,u16*,int);
 IMPORT u16 GlobalDeleteAtom(u16);
 IMPORT u16 AddAtomA(const char*);
 IMPORT u32 GetAtomNameA(u16,char*,int);
+IMPORT u32 GetAtomNameW(u16,u16*,int);
+IMPORT u32 GlobalGetAtomNameA(u16,char*,int);
 IMPORT u32 SetHandleCount(u32);
 IMPORT int HeapSetInformation(handle,int,void*,u64);
 IMPORT handle GetProcessHeap(void);
@@ -102,6 +104,20 @@ static int atoms(void) {
     if (GlobalDeleteAtom(a) || GlobalFindAtomW(W("Transmute.Atom")) || GetLastError() != 2) return 24;
     const u16 b = AddAtomA("Narrow");
     if (b < 0xc000 || GetAtomNameA(b, narrow, 32) != 6 || !narrow_same(narrow, "Narrow")) return 25;
+    // A short buffer: the global W form fills it without a terminator, the
+    // global A form truncates and fails, the local forms truncate.
+    for (u32 i = 0; i < 32; ++i) name[i] = '.', narrow[i] = '.';
+    SetLastError(77);
+    if (GlobalGetAtomNameW(b, name, 6) != 6 || GetLastError() != 77 || name[5] != 'w' || name[6] != '.') return 26;
+    if (GlobalGetAtomNameA(b, narrow, 6) || GetLastError() != 234 || !narrow_same(narrow, "Narro") || narrow[6] != '.') return 27;
+    SetLastError(77);
+    if (GetAtomNameW(b, name, 6) != 5 || !same(name, W("Narro")) || GetAtomNameA(b, narrow, 4) != 3 ||
+        !narrow_same(narrow, "Nar") || GetLastError() != 77) return 28;
+    if (GetAtomNameA(123, narrow, 1) || GetLastError() != 122) return 29;
+    // Atom 0 has no name, and adding it leaves the last error alone.
+    if (GetAtomNameA(0, narrow, 32) || GetLastError() != 87) return 15;
+    SetLastError(77);
+    if (GlobalAddAtomW(0) || GetLastError() != 77) return 16;
     return 0;
 }
 
