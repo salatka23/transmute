@@ -83,7 +83,7 @@ std::u16string Com::class_key(const Guid& id) {
 }
 
 bool Com::supports(std::string_view name) {
-    if (shlwapi_supports(name)) return true;
+    if (shlwapi_supports(name) || storage_supports(name)) return true;
     constexpr std::string_view entries[]{
         "OleInitialize","OleUninitialize","CoInitialize","CoInitializeEx","CoUninitialize",
         "OleSetClipboard","OleGetClipboard","OleIsCurrentClipboard","OleFlushClipboard","OleDuplicateData",
@@ -228,6 +228,7 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         return binding_call(name,c);
     if (name.starts_with("COM.WIC.")) return wic_call(name,c);
     if (name.starts_with("COM.Shell.")) return shell(name,c);
+    if (name.starts_with("COM.Stg.") || storage_supports(name)) return storage_call(name,c);
     if (name.starts_with("COM.Picker.")) return dialog_call(name,c);
     if (name.starts_with("COM.Operation.")) return operation_call(name,c);
     if (name=="ReadClassStm" || name=="WriteClassStm" || name=="OleLoadFromStream" || name=="OleSaveToStream")

@@ -1,13 +1,17 @@
 #pragma once
 
 #include "win64/memory.hpp"
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace transmute::win64 {
 class Call;
+class Files;
+class Registry;
 class VirtualMemory;
 
 class Automation {
@@ -19,11 +23,30 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb=0);
     void thread_exit(Va teb,Call* cleanup=nullptr);
+    // Type libraries read files and the registry once the runtime has them.
+    // host_image maps the guest name of an image outside the prefix to its file.
+    using HostImage = std::function<std::optional<std::filesystem::path>(std::u16string_view)>;
+    void bind_system(Files* files,Registry* registry,HostImage host_image={});
+    // CoTaskMemAlloc and CoTaskMemFree for PROPVARIANT payloads.
+    using TaskMemory = std::function<Va(std::string_view,Memory&,std::span<const Va>)>;
+    void bind_task_memory(TaskMemory task) { task_memory_=std::move(task); }
 private:
+    TaskMemory task_memory_;
+    unsigned prop_clear(Call& call, Va value);
+    unsigned prop_copy(Call& call, Va destination, Va source);
+    Va prop_api(std::string_view name, Call& call);
     VirtualMemory& vm_;
     struct Arrays;
     struct TypeInfos;
     struct Errors;
+    struct TypeLibs;
+    Files* files_{};
+    Registry* registry_{};
+    HostImage host_image_;
+    std::shared_ptr<TypeLibs> typelibs_;
+    void bind_typelibs(const RegisterService& service);
+    static bool typelib_supports(std::string_view name);
+    Va typelib_api(std::string_view name,Call& call,Va teb);
     std::shared_ptr<Errors> errors_;
     void bind_errors(const RegisterService& service);
     Va error_api(std::string_view name,Call& call,Va teb);
@@ -50,6 +73,12 @@ private:
     static unsigned dereference(Memory& memory, Value& value);
     unsigned convert(Call& call, Value input, std::uint16_t target, std::uint16_t flags,
                      unsigned locale, Value& result);
+    unsigned convert_extended(Call& call, Value input, std::uint16_t target, std::uint16_t flags,
+                              unsigned locale, Value& result);
+    static bool variant_supports(std::string_view name);
+    Va variant_api(std::string_view name, Call& call);
+    static bool variant_math_supports(std::string_view name);
+    Va variant_math(std::string_view name, Call& call);
     Va dispatch_api(std::string_view name, Call& call);
     Va type_api(std::string_view name, Call& call,Va teb);
     unsigned copy_array(Call& call, Va source, Va& result);

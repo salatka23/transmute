@@ -92,8 +92,9 @@ D entry(void) {
     CHECK(!SafeArrayGetElement(copy,last,&index) && index==101);
     CHECK(!SafeArrayDestroy(copy));
 
-    // Empty vectors still carry type and bounds. A forged descriptor or
-    // externally modified data pointer cannot redirect array operations.
+    // Empty vectors still carry type and bounds. As on Windows, the guest
+    // descriptor is the array: a zeroed one is rejected, and operations
+    // follow a data pointer the caller replaced.
     bytes=SafeArrayCreateVector(17,9,0);
     CHECK(bytes && !SafeArrayGetUBound(bytes,1,&index) && index==8 && !SafeArrayDestroy(bytes));
     Array fake={0};
@@ -104,7 +105,7 @@ D entry(void) {
     bytes->data=&answer;
     index=0;
     B zero=0;
-    CHECK(FAILED(SafeArrayPutElement(bytes,&index,&zero)) && answer==0xc7);
+    CHECK(!SafeArrayPutElement(bytes,&index,&zero) && answer==0);
     bytes->data=original;
     CHECK(!SafeArrayDestroy(bytes));
     return 0;

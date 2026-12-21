@@ -221,6 +221,8 @@ Known app issue: the first Audacity launch in an empty prefix does not reach a c
 
 Baseline after `feat/richedit-gdi` (RichEdit, GDI paths and text queries, DirectWrite interop): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 114 failed, 145 stopped at a missing service, 117 crashed and 2 timed out; 4,448,554 checks executed and 503,147 failed. gdi32 `path`, `dc`, `brush` and `font` and gdiplus `font` now run instead of stopping at a missing service; riched32 `editor` fails 224 of 828 checks (was 520 of 806). `gdi32:dib` and `gdi32:metafile` now crash in the test program after the services they used to stop at, and `msftedit:richole` crashes on the missing IRichEditOle.
 
+Baseline on `feat/com-typelib` alone: 222 programs load (116 do not) with 605 units: 91 clean, 137 skipped, 114 failed, 142 stopped at a missing service, 119 crashed and 2 timed out; 4,401,707 checks executed and 500,478 failed. Ten units moved past a missing service, and five of those now crash later in the test. `vulkan-1_test:vulkan` is listed as `flaky` with its usual result (1,208 checks, 42 failed): it dies with host signal 11 in about one run in eight, 4 of 30 both here and on `feat/app-compat` without this work. The stack is `MVKSwapchain::beginPresentation` in MoltenVK, called from a Metal completion queue. The full run itself hit that crash, so the entry was corrected by hand.
+
 Previous baseline, with all of the above merged (Win32 core, built-in Direct3D 9, the real-app blockers, and the Vulkan window-system exports): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 110 failed, 152 stopped at a missing service, 114 crashed and 2 timed out; 4,368,947 checks executed and 498,977 failed. Wine's vulkan unit now runs 1,208 checks instead of stopping at `vkCreateWin32SurfaceKHR`, and `d3d9_test` runs all four units to the end.
 
 Baseline after the Win32 core work on `feat/win32-core` alone: WinRT strings, activation-context lookups, NT counted strings and SIDs, WinEvent hooks, shlwapi text, URL and path services, `SHGetDesktopFolder`, bind contexts and the running object table, RPC UUIDs, UTF-7, and the runner-fault fixes below. All 338 programs, two workers:
@@ -685,7 +687,7 @@ Results at the head of the branch. "Before" is the first blocker on `main` at `d
 | DB Browser for SQLite | new | Qt's worker-thread event dispatcher creates a window, which failed with 1444 because the GUI was single-threaded; see [Win32 GUI threads](#win32-gui-threads-featgui-threads) |
 | Ditto | new | `QueryActCtxW` (activation context worker) |
 
-After merging with the Win32 core and Direct3D 9 work, the programs that waited on those moved on: WinMerge still stops at `oleaut32!LoadTypeLib`; Double Commander (6 windows, 3 paints) now stops at `shell32!SHGetFolderLocation`; Ditto at `oleaut32` ordinal 184; MPC-HC gets past `Direct3DCreate9Ex` and stops at `gdi32!GetTextCharsetInfo`. git, ninja, gh, Hugo, Python 3.13, CMake, pandoc and Notepad4 still exit 0.
+After merging with the Win32 core and Direct3D 9 work, the programs that waited on those moved on: WinMerge still stops at `oleaut32!LoadTypeLib`; Double Commander (6 windows, 3 paints) now stops at `shell32!SHGetFolderLocation`; Ditto at `oleaut32` ordinal 184; MPC-HC gets past `Direct3DCreate9Ex` and stops at `gdi32!GetTextCharsetInfo`. git, ninja, gh, Hugo, Python 3.13, CMake, pandoc and Notepad4 still exit 0. The first three have since moved on; see [OLE Automation, structured storage and the shell namespace](#ole-automation-structured-storage-and-the-shell-namespace-featcom-typelib).
 
 Games, from `artifacts/win64/games/run/P/Apps` cloned into a scratch prefix:
 
@@ -1052,6 +1054,51 @@ Missing or known wrong:
 - Managed-pool lock pointers are not laid out contiguously across levels and faces as Windows does.
 - Some `d3d9ex` resource creation pool/usage combinations return the wrong result.
 - Only windowed presentation to a hidden window has been tested; full-screen devices and display mode changes are not.
+
+## OLE Automation, structured storage and the shell namespace (`feat/com-typelib`)
+
+Everything here comes from public specifications (Microsoft Learn, [MS-OAUT], [MS-CFB], [MS-OLEPS]) and observed test behaviour. The type libraries used by our tests are written by the runtime's own `CreateTypeLib2`.
+
+| Area | Files in `src/win64/runtime` | What works |
+|---|---|---|
+| Type libraries | `com_typelib.cpp`, `typelib_format.cpp`, `typelib.hpp` | Loading, registering and looking up MSFT libraries; `ITypeLib2`, `ITypeInfo2`, `ITypeComp`; `CreateTypeLib2` and the `ICreateType*` writers; `ITypeInfo::Invoke`, `DispCallFunc`, `CreateStdDispatch`, `CreateDispTypeInfo` |
+| VARIANT, SAFEARRAY | `com_variant.cpp`, `com_array.cpp`, `automation_ordinals.hpp` | Arithmetic, formatting, array descriptors and the oleaut32 ordinals |
+| Structured storage | `com_storage.cpp` | Compound files on a path, an `HGLOBAL` or a guest `ILockBytes`; version 3 is written, 3 and 4 are read; direct, transacted, simple and SWMR modes; property sets |
+| PROPVARIANT | `com_propvariant.cpp` | `PropVariantClear`, `PropVariantCopy`, `FreePropVariantArray` |
+| Shell namespace | `com_shell.cpp`, `shell.cpp`, `shell/pidl.hpp` | Desktop, Computer and file system folders; the `IL*` exports; `SHBindToParent`; known and special folder ID lists; `DllGetVersion`; `DoEnvironmentSubst` |
+
+Absolute item lists now start with a 20-byte Computer item, then the drive, then one item per path component. `depth()` in `com_shell.cpp` must count that first item. A new prefix also receives every CSIDL folder, including `Program Files (x86)`.
+
+The CTest entries are `win64_m6_com_typelib`, `win64_m6_com_storage` and `win64_m6_com_shell_folder`. `olefile` with strict checks also accepted the compound file that the storage fixture writes.
+
+Applications, before this branch and now:
+
+| Program | Before | Now |
+|---|---|---|
+| WinMerge | `oleaut32!LoadTypeLib` | Loads its type library, then reads through a null `CWnd` at `0x14007d42f`. MFC attaches the window in a `WH_CBT` hook, and USER32 accepts that hook without calling it |
+| Ditto | `oleaut32` ordinal 184 | No missing service or exception; idle in `GetMessageW` until the 40 s limit, because the scripted close does not end it |
+| Double Commander | `shell32!SHGetFolderLocation` | 23 windows, 3 paints, then exits 217 after `CreateWindowExW` fails with error 1400 for a combo box |
+
+Wine units that changed (all of them stopped at a missing service before):
+
+| Unit | Now |
+|---|---|
+| `shell32:shellpath` | clean, 403 checks |
+| `ole32:propvariant` | 1,577 checks, 1 failed |
+| `ole32:stg_prop` | 248 checks, 2 failed |
+| `ole32:storage32` | 18,954 checks, 1,474 failed; about 1,465 probe the byte-range locks Windows takes on a docfile |
+| `oleaut32:safearray` | 11,559 checks, 23 failed |
+| `oleaut32:typelib`, `tmarshal`, `dispatch`, `vartype`; `shell32:shlfolder` | run further, then crash |
+| `oleaut32:vartest`, `varformat`; `ole32:ole2`, `defaulthandler` | stop at a later missing service |
+
+Missing:
+
+- SLTG (old format) type libraries are rejected, and there is no type-library marshalling (`tmarshal`).
+- `stdole` lacks `IFont`, which stops `oleaut32:typelib`.
+- File, item and composite monikers, `OleCreate`, `OleCreateDefaultHandler`, and the `*_UserSize` marshalling helpers.
+- `CLSID_ShellLink`, so `.lnk` files cannot be created or read. Control Panel and the other virtual folders have ID lists but cannot be bound.
+- `VarTokenizeFormatString`. `vartest` and `vartype` need `SetLocaleInfoW` and a non-ASCII `lstrcmpA` from kernel32.
+- Docfile byte-range locks: the full sharing rules are enforced inside one process only.
 
 ## Current blockers and next steps
 

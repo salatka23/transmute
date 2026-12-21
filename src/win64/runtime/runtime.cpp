@@ -4,6 +4,7 @@
 #include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
+#include "win64/runtime/shell/folders.hpp"
 
 #include <pthread.h>
 
@@ -44,6 +45,15 @@ Runtime::Runtime(Launch options)
                                    "Users/Transmute/Documents","Users/Transmute/Desktop","Users/Public",
                                    "ProgramData","Program Files","Temp","Windows/System32"})
             std::filesystem::create_directories(options_.prefix / folder,error);
+        // The shell's legacy CSIDL folders exist in every profile, so
+        // SHGetSpecialFolderPath succeeds without CSIDL_FLAG_CREATE.
+        for (const auto& location : shell_folders::locations) {
+            if (location.csidl>0xff || !location.path) continue;
+            auto path=location.resolve(shell_folders::current_user);
+            if (!path.starts_with(u"C:\\")) continue;
+            std::ranges::replace(path,u'\\',u'/');
+            std::filesystem::create_directories(options_.prefix / utf8(path.substr(3)),error);
+        }
     }
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
@@ -81,6 +91,7 @@ Runtime::Runtime(Launch options)
     com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
     automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
+
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
@@ -119,6 +130,16 @@ void Runtime::environment() {
     image_name_ = inside ? files_.absolute(u"C:\\" + utf16(relative.generic_string()))
                          : u"C:\\" + utf16(options_.image.filename().string());
     library_paths_.initialize(image_name_,options_.image);
+    automation_.bind_system(&files_,&registry_,
+        [this,host=std::filesystem::absolute(options_.image)](std::u16string_view name)
+            -> std::optional<std::filesystem::path> {
+        if (fold_case(name)==fold_case(image_name_)) return host;
+        return {};
+    });
+    automation_.bind_task_memory([this](std::string_view op,Memory& memory,std::span<const Va> args) -> Va {
+        Call nested(memory,args);
+        return com_.dispatch(op,nested,0).value_or(0);
+    });
     std::u16string command = quote(image_name_);
     if (!options_.command_line.empty()) command = utf16(options_.command_line);
     else for (const auto& value : options_.arguments) command += u" " + quote(utf16(value));

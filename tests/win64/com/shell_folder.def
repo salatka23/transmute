@@ -1,0 +1,10 @@
+LIBRARY shell32.dll
+EXPORTS
+    SHGetDesktopFolder
+    SHBindToParent
+    SHGetFolderLocation
+    DoEnvironmentSubstW
+    ILCloneFirst
+    ILGetNext
+    ILFindChild
+    ILAppendID

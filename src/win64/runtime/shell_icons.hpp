@@ -116,8 +116,9 @@ inline Item identify(Files& files, Registry& registry, Text path, Word attribute
     result.display_name=actual.empty() ? path.substr(path.find_last_of(u"\\:")+1) : actual;
     const bool directory=root || (attributes&0x10);
     // SFGAO_FILESYSTEM with the common copy/move/link/rename/delete and
-    // property-sheet capabilities. A drive cannot itself be moved or deleted.
-    result.attributes=root ? 0x40000044 : 0x40000077;
+    // property-sheet capabilities, and a drop target. A drive cannot itself
+    // be moved or deleted.
+    result.attributes=root ? 0x40000144 : 0x40000177;
     if (attributes&1) result.attributes|=0x40000; // READONLY
     if (attributes&2) result.attributes|=0x80000; // HIDDEN
     if (attributes&4) result.attributes|=0x1000;  // SYSTEM
@@ -126,7 +127,7 @@ inline Item identify(Files& files, Registry& registry, Text path, Word attribute
     if (directory) {
         // HASSUBFOLDER is advisory. Avoid walking an entire directory or
         // asking the host to enumerate anything outside the guest drive.
-        result.attributes|=0xb0800100; // FOLDER | FILESYSANCESTOR | STORAGEANCESTOR | DROPTARGET
+        result.attributes|=0xb0800108; // FOLDER | FILESYSANCESTOR | STORAGEANCESTOR | STORAGE
         if (root) {
             result.display_name=u"Local Disk ("+path.substr(0,2)+u")";
             result.description=u"Local Disk";

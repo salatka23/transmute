@@ -26,14 +26,18 @@ bool Automation::supports(std::string_view name) {
         "SysAllocString","SysAllocStringLen","SysAllocStringByteLen","SysFreeString",
         "SysReAllocString","SysReAllocStringLen",
         "SysStringLen","SysStringByteLen","VariantInit","VariantCopy","VariantCopyInd","VariantClear","PropVariantClear",
+        "PropVariantCopy","FreePropVariantArray",
         "VariantChangeType","VariantChangeTypeEx","DispGetParam","DispGetIDsOfNames","DispInvoke",
         "CreateDispTypeInfo","CreateStdDispatch","CreateErrorInfo","SetErrorInfo","GetErrorInfo",
         "SafeArrayCreate","SafeArrayCreateVector","SafeArrayDestroy","SafeArrayGetDim",
         "SafeArrayGetElemsize","SafeArrayGetLBound","SafeArrayGetUBound","SafeArrayGetVartype",
         "SafeArrayAccessData","SafeArrayUnaccessData","SafeArrayLock","SafeArrayUnlock",
-        "SafeArrayGetElement","SafeArrayPutElement","SafeArrayPtrOfIndex","SafeArrayCopy","SafeArrayRedim","SafeArrayDestroyData","SafeArrayAllocData"
+        "SafeArrayGetElement","SafeArrayPutElement","SafeArrayPtrOfIndex","SafeArrayCopy","SafeArrayRedim","SafeArrayDestroyData","SafeArrayAllocData",
+        "SafeArrayAllocDescriptor","SafeArrayAllocDescriptorEx","SafeArrayDestroyDescriptor","SafeArrayCreateEx",
+        "SafeArrayCreateVectorEx","SafeArrayCopyData","SafeArraySetIID","SafeArrayGetIID","SafeArraySetRecordInfo",
+        "SafeArrayGetRecordInfo","SafeArrayAddRef","SafeArrayReleaseData","SafeArrayReleaseDescriptor"
     };
-    return std::ranges::find(api,name)!=std::end(api);
+    return std::ranges::find(api,name)!=std::end(api) || variant_supports(name) || typelib_supports(name);
 }
 
 unsigned Automation::width(std::uint16_t type) {
@@ -171,11 +175,13 @@ unsigned Automation::dereference(Memory& m,Value& value) {
 std::optional<Va> Automation::dispatch(std::string_view name,Call& c,Va teb) try {
     if (name=="CreateErrorInfo" || name=="SetErrorInfo" || name=="GetErrorInfo" || name.starts_with("AUTO.Error."))
         return error_api(name,c,teb);
+    if (name.starts_with("AUTO.TL.") || typelib_supports(name)) return typelib_api(name,c,teb);
     if (name=="CreateDispTypeInfo" || name=="CreateStdDispatch" || name.starts_with("AUTO."))
         return type_api(name,c,teb);
     if (name=="VariantChangeType" || name=="VariantChangeTypeEx" || name=="DispGetParam" ||
         name=="DispGetIDsOfNames" || name=="DispInvoke") return dispatch_api(name,c);
     if (name.starts_with("SafeArray") && supports(name)) return array_api(name,c);
+    if (variant_supports(name)) return variant_api(name,c);
     const auto p=c.arg(0);
     auto& m=c.memory;
     if (name=="SysAllocString" || name=="SysAllocStringLen" || name=="SysAllocStringByteLen") {
@@ -199,8 +205,8 @@ std::optional<Va> Automation::dispatch(std::string_view name,Call& c,Va teb) try
     if (name=="SysStringLen" || name=="SysStringByteLen")
         return p ? m.read<unsigned>(p-4)/(name=="SysStringLen" ? 2 : 1) : 0;
     if (name=="VariantInit") { m.write<std::uint16_t>(p,0); return 0; }
-    if (name=="VariantClear" || name=="PropVariantClear")
-        return p ? clear(c,p,variant,name=="PropVariantClear") : invalid;
+    if (name=="PropVariantClear" || name=="PropVariantCopy" || name=="FreePropVariantArray") return prop_api(name,c);
+    if (name=="VariantClear") return p ? clear(c,p,variant) : invalid;
     if (name!="VariantCopy" && name!="VariantCopyInd") return std::nullopt;
     const auto source=c.arg(1);
     if (!p || !source) return invalid;

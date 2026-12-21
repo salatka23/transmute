@@ -268,10 +268,14 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("Path")) return library == "shlwapi.dll" || library == "kernelbase.dll";
     if (name.starts_with("Color") || name.starts_with("Assoc"))
         return library == "shlwapi.dll";
-    if (name.starts_with("SHGet") || name == "CommandLineToArgvW") return library == "shell32.dll";
+    if (name.starts_with("SHGet") || name == "CommandLineToArgvW" || name.starts_with("DoEnvironmentSubst") ||
+        name == "DllGetVersion")
+        return library == "shell32.dll";
     if (Com::shell_supports(name)) return library == "shell32.dll";
     if (Com::shlwapi_supports(name)) return library == "shlwapi.dll";
-    if (Com::supports(name) || name == "PropVariantClear") return library == "ole32.dll";
+    if (Com::supports(name) || name == "PropVariantClear" || name == "PropVariantCopy" ||
+        name == "FreePropVariantArray")
+        return library == "ole32.dll";
     if (Automation::supports(name)) return library == "oleaut32.dll";
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";
