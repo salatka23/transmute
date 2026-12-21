@@ -956,12 +956,10 @@ private:
             if (m.rm.kind != Kind::Mem || m.group > 2) fail();
             return set(Op::Nop);
         }
-        case 0x18: case 0x1f: modrm(w); return set(Op::Nop);
-        case 0x1e: {
-            const auto mod = byte();
-            if (d_.rep == 0xf3 && (mod == 0xfa || mod == 0xfb)) return set(Op::Nop);
-            fail();
-        }
+        // 0F 1E is hint-NOP space. ENDBR64/32 and, with CET shadow stacks
+        // disabled, RDSSPD/RDSSPQ and the other CET forms leave all state
+        // unchanged, so software probing for shadow stacks reads zero.
+        case 0x18: case 0x1e: case 0x1f: modrm(w); return set(Op::Nop);
         case 0x31: return set(Op::Rdtsc);
         case 0x38: case 0x3a: {
             d_.simd_map = b == 0x38 ? 2 : 3;
