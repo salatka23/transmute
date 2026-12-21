@@ -55,8 +55,12 @@ struct Frame {
 
     // Only the two operand operations below can retain a lock. All
     // other helpers must go through ordinary() to allow VM reentry.
+    void reset_fast_io() noexcept;
     Memory& ordinary() {
-        if (batch) batch->release();
+        if (batch) {
+            batch->release();
+            reset_fast_io();
+        }
         return *address_space;
     }
     void read(Va address,void* data,std::size_t bytes,bool update=false) {
@@ -71,9 +75,24 @@ struct Frame {
 };
 
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget);
+
+// Deferred status-flag state held in x28 across chained blocks. Kept separate
+// from Frame and Cpu so serialized blocks embed no host pointers or extra state.
+struct ChainState {
+    Va flag_tag{};    // 0 = cpu.rflags current; nonzero = (Op<<8)|bits
+    Va flag_lhs{};
+    Va flag_rhs{};
+    Va flag_result{};
+};
+
+// The chain marker is metadata and never copied into executable memory.
+// A self-contained loop or standalone entry starts with an ARM64 prologue.
+inline constexpr std::uint32_t chain_meta_magic = 0x54e00000u;
+inline constexpr std::uint32_t chain_meta_needs_rflags = 1u;
+
 bool supported(const Decoded& d);
 bool ends_block(const Decoded& d);
 bool ends_block(const Decoded& d, bool private_rx);
-std::vector<std::uint32_t> lower(std::span<const Decoded> block);
+std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked=false);
 
 } // namespace transmute::win64::jit

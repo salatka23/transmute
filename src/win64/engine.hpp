@@ -21,6 +21,7 @@ struct Counters {
     std::uint64_t indexed_blocks{}, indexed_misses{};
     std::uint64_t fp_loops{}, fp_misses{};
     std::uint64_t call_regions{}, call_misses{};
+    std::uint64_t native_links{}; // guest block transitions without C++ dispatch
     std::uint64_t instructions() const { return interpreted + jit_instructions; }
 };
 

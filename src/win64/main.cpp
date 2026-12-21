@@ -96,6 +96,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
     const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
     std::cerr << "{\"host\":\"arm64\",\"exit_code\":" << (code ? std::to_string(*code) : "null")
+              << ",\"native_links\":" << c.native_links
               << ",\"jit_blocks\":" << c.jit_blocks << ",\"jit_instructions\":" << c.jit_instructions
               << ",\"guest_jit_blocks\":" << c.guest_jit_blocks
               << ",\"guest_jit_instructions\":" << c.guest_jit_instructions

@@ -3,6 +3,7 @@
 #include "win64/host/darwin/jit_arena.hpp"
 #include "win64/jit/block.hpp"
 #include "win64/jit/cache.hpp"
+#include "win64/jit/chain.hpp"
 #include "win64/jit/loop.hpp"
 
 #include <algorithm>
@@ -19,12 +20,14 @@ namespace transmute::win64 {
 class Engine::Translator {
     struct Block {
         jit::Entry entry{};
+        const void* chain_entry{};
         Va generation{}, last_generation{}, revision{};
         Va last{};
         unsigned length{}, fast_offset{}, call_cost{};
         jit::LoopRead read{};
         bool budget_prefix{}, guest_allocation{}, shared{};
         std::uint8_t slab{};
+        bool needs_rflags{true};
     };
 
     Memory& memory;
@@ -44,10 +47,33 @@ class Engine::Translator {
     // References into the node-based cache survive rehash. Each exact PC
     // has just one possible slot and erasure always clears it first.
     struct Link { Va pc{}; Block* target{}; };
-    std::array<Link,512> links{};
+    std::array<Link, jit::fast_table_size> links{};
+    std::array<jit::FastLink, jit::fast_table_size> fast_links{};
+    std::array<jit::TlbEntry, jit::read_tlb_size> read_tlb{};
+    std::array<jit::TlbEntry, jit::write_tlb_size> write_tlb{};
+    Va tlb_gen{1};
     std::exception_ptr failure;
     jit::Frame frame{jit::frame(memory,failure,0)};
     jit::CodeCache* persistent{};
+
+    // Private operand pointers expire before the next batch or reentry.
+    // The guest uses 35 VPN bits. Clear both tables before reusing a tag.
+    Va next_tlb_tag_hi() {
+        if (++tlb_gen >= (Va{1} << 28)) {
+            tlb_gen = 1;
+            read_tlb.fill({});
+            write_tlb.fill({});
+        }
+        return tlb_gen << 36;
+    }
+
+    void update_fast_link(Va pc, const Block& b) {
+        if (!b.chain_entry || !b.revision || b.shared || b.last || b.fast_offset ||
+            b.budget_prefix || b.guest_allocation)
+            return;
+        fast_links[jit::link_index(pc)] = {pc, b.chain_entry, b.revision, b.length,
+                                      b.needs_rflags ? 1u : 0u};
+    }
 
     bool valid(const Block& b, Va pc) const {
         return b.generation && b.generation == memory.generation(pc) &&
@@ -82,6 +108,7 @@ class Engine::Translator {
         current_slab=(current_slab+1)%slabs.size();
         auto& old=slabs[current_slab];
         links.fill({});
+        fast_links.fill({});
         for (auto pc : old.sites) {
             auto it=cache.find(pc);
             if (it!=cache.end() && it->second.slab==current_slab) cache.erase(it);
@@ -94,7 +121,14 @@ class Engine::Translator {
         if (slabs.empty() || slabs[current_slab].code->used()+16+words.size_bytes()>slab_bytes)
             next_slab();
         block.slab=static_cast<std::uint8_t>(current_slab);
-        block.entry = std::bit_cast<jit::Entry>(slabs[current_slab].code->publish(words));
+        auto& arena = *slabs[current_slab].code;
+        if (words.size()>1 && (words.front() & ~jit::chain_meta_needs_rflags)==jit::chain_meta_magic) {
+            block.needs_rflags = (words.front() & jit::chain_meta_needs_rflags) != 0;
+            words = words.subspan(1);
+            block.chain_entry = arena.publish(words);
+        } else {
+            block.entry = std::bit_cast<jit::Entry>(arena.publish(words));
+        }
         counters.code_bytes += words.size_bytes();
         return block;
     }
@@ -157,13 +191,16 @@ class Engine::Translator {
         if (!block.length) return Block{};
         const auto instructions = std::span(decoded.data(),block.length);
         block.budget_prefix = block.length == remaining && !jit::ends_block(instructions.back(),private_rx);
-        auto words = jit::lower(instructions);
         // Keep a checked general path in the same arena allocation. It
         // handles unaligned ranges, guards and inaccessible pages exactly at
         // the responsible instruction. Neither entry embeds a host pointer.
         auto fast = jit::lower_indexed_loop(instructions,block.read);
         if (fast.empty() && !block.last)
             fast = jit::lower_call_loop(memory,instructions,block.call_cost);
+        // Special loop exits fall back to a normal AAPCS64 entry. Give
+        // ordinary internal blocks just the compact native chain body.
+        const bool linked = fast.empty() && !block.guest_allocation && !block.last;
+        auto words = jit::lower(instructions,linked);
         if (!fast.empty()) {
             if (!valid(block,pc)) return std::nullopt;
             while (words.size() % 4) words.push_back(0xd503201f);
@@ -188,7 +225,8 @@ public:
 
     bool run(Cpu& cpu, Va remaining, Va service_limit) {
         const auto pc = cpu.rip;
-        auto& link = links[(pc ^ (pc >> 9)) % links.size()];
+        const auto slot=jit::link_index(pc);
+        auto& link=links[slot];
         auto* target = link.pc == pc ? link.target : nullptr;
         if (!target) {
             if (const auto found = cache.find(pc); found != cache.end()) {
@@ -199,11 +237,13 @@ public:
         if (target) {
             if (!current(*target,pc)) {
                 link = {};
+                if (fast_links[slot].pc==pc) fast_links[slot]={};
                 cache.erase(pc);
                 ++counters.invalidations;
             } else if (target->length <= remaining &&
                        (!target->budget_prefix || target->length == remaining)) {
                 ++counters.cache_hits;
+                update_fast_link(pc,*target);
                 return dispatch(cpu,remaining,*target,service_limit);
             }
         }
@@ -215,7 +255,7 @@ public:
             // publication, before the entry can be cached or executed.
             for (unsigned attempt=0;;++attempt) {
                 auto result = translate(cpu.rip,attempt < 8 ? remaining : 1);
-                if (result && !result->entry) return false;
+                if (result && !result->entry && !result->chain_entry) return false;
                 if (result && current(*result,cpu.rip)) {
                     block=*result;
                     break;
@@ -234,31 +274,97 @@ public:
             const auto cached = block.budget_prefix ? cache.try_emplace(pc,block)
                                                     : cache.insert_or_assign(pc,block);
             link = {pc,&cached.first->second};
+            update_fast_link(pc,cached.first->second);
         }
         return dispatch(cpu,remaining,block,service_limit);
     }
 
 private:
-    bool dispatch(Cpu& cpu,Va remaining,const Block& first,Va service_limit) {
-        // No cache insertion or arena retirement is possible here. Stop
-        // before any callback, service, trap flag, generation change, or
-        // block that would require decoding a shorter budget prefix.
+    void run_native_chain(Cpu& cpu, jit::ChainContext& ctx) {
+        const auto& stubs=jit::chain_stubs();
+        ctx.total_insns = 0;
+        ctx.total_blocks = 0;
+        ctx.state.flag_tag = 0;
+        if (frame.failed) frame.failed = 0;
+        const auto budget_before = ctx.remaining;
+        frame.load = stubs.fast_load;
+        frame.store = stubs.fast_store;
+        stubs.chain_runner(&cpu, &frame, &ctx);
+        const bool lock_was_released = frame.load != stubs.fast_load;
+        frame.reset_fast_io();
+        if (lock_was_released) ctx.tlb_tag_hi = next_tlb_tag_hi();
+        counters.jit_blocks += ctx.total_blocks;
+        counters.jit_instructions += ctx.total_insns;
+        if (ctx.total_blocks > 1) {
+            counters.cache_hits += ctx.total_blocks - 1;
+            counters.native_links += ctx.total_blocks - 1;
+        }
+        if (failure) {
+            frame.failed = 0;
+            std::rethrow_exception(std::exchange(failure, {}));
+        }
+        if (!ctx.total_insns || ctx.total_insns > budget_before)
+            throw std::logic_error("invalid JIT progress");
+    }
+
+    bool dispatch(Cpu& cpu, Va remaining, const Block& first, Va service_limit) {
         Memory::Batch access(memory);
-        frame.batch=&access;
+        frame.batch = &access;
         struct Reset {
             jit::Frame& frame;
-            ~Reset() { frame.batch=nullptr; }
+            ~Reset() {
+                frame.reset_fast_io();
+                frame.batch = nullptr;
+            }
         } reset{frame};
-        auto used = execute(cpu,remaining,first);
-        const auto limit = std::min<Va>(remaining,256);
-        for (unsigned hop=1;hop<32 && used<limit && cpu.rip<service_limit && !(cpu.rflags&0x100);++hop) {
-            const auto pc=cpu.rip;
-            const auto& link=links[(pc ^ (pc >> 9)) % links.size()];
-            const auto* next=link.target;
-            if (link.pc!=pc || !next || !next->revision || next->fast_offset || next->budget_prefix ||
-                next->length>limit-used || next->revision!=revision.load(std::memory_order_acquire)) break;
+
+        // Bound time under the VM lock so concurrent guests can make
+        // progress even through a chain of permanently hot branches.
+        const auto limit = std::min<Va>(remaining, 256);
+        jit::ChainContext ctx;
+        ctx.table = fast_links.data();
+        ctx.rev = &revision;
+        ctx.service_limit = service_limit;
+        ctx.read_tlb = read_tlb.data();
+        ctx.write_tlb = write_tlb.data();
+        ctx.tlb_tag_hi = next_tlb_tag_hi();
+        ctx.slow_load = jit::slow_load_fill;
+        ctx.slow_store = jit::slow_store_fill;
+
+        if (first.chain_entry) {
+            ctx.remaining = service_limit ? limit : remaining;
+            ctx.hops = service_limit ? 32 : 1;
+            ctx.first_entry = first.chain_entry;
+            ctx.first_flags = first.needs_rflags ? 1u : 0u;
+            run_native_chain(cpu, ctx);
+        } else {
+            const auto used = execute(cpu, remaining, first);
+            if (!service_limit || used >= limit || cpu.rip >= service_limit || (cpu.rflags & 0x100))
+                return true;
+            ctx.remaining = limit - used;
+            ctx.hops = 31;
+        }
+
+        while (ctx.hops > 0 && ctx.remaining > 0 && cpu.rip < service_limit && !(cpu.rflags & 0x100)) {
+            const auto pc = cpu.rip;
+            const auto slot = jit::link_index(pc);
+            Block* next = links[slot].pc == pc ? links[slot].target : nullptr;
+            if (!next) {
+                const auto found = cache.find(pc);
+                if (found == cache.end()) break;
+                next = &found->second;
+                links[slot] = {pc, next};
+            }
+            if (!next->chain_entry || next->shared || next->last || next->fast_offset ||
+                next->budget_prefix || next->guest_allocation || next->length > ctx.remaining)
+                break;
+            const auto now = revision.load(std::memory_order_acquire);
+            if (!next->revision || next->revision != now) break;
+            update_fast_link(pc, *next);
             ++counters.cache_hits;
-            used += execute(cpu,limit-used,*next);
+            ctx.first_entry = next->chain_entry;
+            ctx.first_flags = next->needs_rflags ? 1u : 0u;
+            run_native_chain(cpu, ctx);
         }
         return true;
     }

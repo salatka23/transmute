@@ -67,10 +67,11 @@ def pair_group(root, data, expected, iteration, runner, native, exe, env):
                         stats["exceptions"] or stats["cache_rejected"] or stats["workers"] or
                         bool(stats["interpreted"]) != (role == "interp") or
                         bool(stats["jit_instructions"]) != (role != "interp") or
+                        bool(stats["native_links"]) != (role != "interp") or
                         bool(stats["persistent_hits"]) != (role == "warm") or
                         (role == "cold" and not stats["persistent_stores"])):
                     raise RuntimeError((role, stats))
-                keys = ("jit_instructions", "interpreted", "fallback", "jit_blocks", "translations",
+                keys = ("jit_instructions", "interpreted", "fallback", "jit_blocks", "native_links", "translations",
                         "persistent_hits", "persistent_stores", "services", "code_bytes")
                 sample.update({k: stats[k] for k in keys})
             samples[role] = sample

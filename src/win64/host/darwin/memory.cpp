@@ -131,7 +131,7 @@ MemoryFault::MemoryFault(Va address, unsigned access, bool guard)
     : std::runtime_error(describe(address, access, guard)), address(address), access(access), guard(guard) {}
 
 struct Memory::Impl {
-    std::mutex mutex;
+    host::VmMutex mutex;
     std::map<Va, Segment> segments;
     std::uint64_t epoch{1};
     std::atomic<Va> code_revision{1};
@@ -146,7 +146,7 @@ struct Memory::Impl {
     // removed. Access is serialized by mutex. Never cache permissions,
     // aliases, page generations or guards here.
     struct Translation { Va page{}; Backing* backing{}; };
-    std::array<Translation,256> translations{};
+    std::array<Translation,1024> translations{};
 
     Backing* find(Va address) {
         const auto page = address / page_size;
@@ -160,17 +160,24 @@ struct Memory::Impl {
         return slot.backing;
     }
 
-    // Keep common private loads and stores inside one mapped guest page.
-    // Split operands, faults, guard consumption and view fences all use
-    // the full transfer path. Constant widths allow unaligned LDR/STR.
+    // A view always checks its fence and any private COW copy. Only a
+    // private mapping can supply a direct page for this held Batch. Split
+    // operands, guard consumption and faults use the full transfer path.
     template<bool writing>
-    bool scalar(Va address, void* dst, const void* src, std::size_t size, unsigned access) {
+    bool scalar(Va address, void* dst, const void* src, std::size_t size, unsigned access,
+                std::byte** cacheable_page = nullptr) {
         if (size > 16 || size > page_size - (address & page_mask)) return false;
         auto* storage = find(address);
-        if (!storage || storage->view) return false;
+        if (!storage) return false;
         auto& page = storage->page(address);
         if ((page.rights & (access|Guard)) != access) return false;
-        auto* bytes = storage->bytes + (address - storage->base);
+        if (storage->view) {
+            if constexpr (writing) return false;
+            storage->read_view(storage->bytes+(address-storage->base),dst,size,false);
+            return true;
+        }
+        auto* page_base = storage->bytes + ((address & ~page_mask) - storage->base);
+        auto* bytes = page_base + (address & page_mask);
         if constexpr (writing) dst = bytes;
         else src = bytes;
         switch (size) {
@@ -181,7 +188,12 @@ struct Memory::Impl {
         case 16: std::memcpy(dst,src,16); break;
         default: return false;
         }
-        if constexpr (writing) modified(page);
+        if constexpr (writing) {
+            modified(page);
+            if (cacheable_page && !(page.rights & Execute)) *cacheable_page = page_base;
+        } else {
+            if (cacheable_page && access == Read) *cacheable_page = page_base;
+        }
         return true;
     }
 
@@ -429,6 +441,25 @@ void Memory::Batch::write(Va address, const void* src, std::size_t size) {
     if (!lock_) lock_.lock();
     auto& vm = *memory_.impl_;
     if (!vm.scalar<true>(address,nullptr,src,size,Write)) vm.store(address,src,size);
+}
+
+std::byte* Memory::Batch::read_page(Va address, void* dst, std::size_t size, bool update) {
+    if (!lock_) lock_.lock();
+    auto& vm = *memory_.impl_;
+    std::byte* page{};
+    if (vm.scalar<false>(address,dst,nullptr,size,update ? Read|Write : Read,&page)) return page;
+    if (update) vm.validate(address,size,Write);
+    vm.load(address,dst,size,Read);
+    return nullptr;
+}
+
+std::byte* Memory::Batch::write_page(Va address, const void* src, std::size_t size) {
+    if (!lock_) lock_.lock();
+    auto& vm = *memory_.impl_;
+    std::byte* page{};
+    if (vm.scalar<true>(address,nullptr,src,size,Write,&page)) return page;
+    vm.store(address,src,size);
+    return nullptr;
 }
 
 void Memory::read(Va address, void* dst, std::size_t size) const {

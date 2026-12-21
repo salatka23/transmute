@@ -53,5 +53,6 @@ def summary(samples, mode):
                 windows_peak_bytes=max(r["windows"]["rss_bytes"] for r in rows),
                 restored_median=med(r["windows"]["persistent_hits"] for r in rows),
                 jit_total=sum(r["windows"]["jit_instructions"] for r in rows),
+                native_links_total=sum(r["windows"]["native_links"] for r in rows),
                 interpreter_total=sum(r["windows"]["interpreted"] for r in rows),
                 fallback_total=sum(r["windows"]["fallback"] for r in rows))

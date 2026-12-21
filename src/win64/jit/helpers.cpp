@@ -97,6 +97,11 @@ Va flags(Va old, unsigned tag, Va a, Va b, Va result) {
 
 } // namespace
 
+void Frame::reset_fast_io() noexcept {
+    load = transmute::win64::jit::load;
+    store = transmute::win64::jit::store;
+}
+
 Frame frame(Memory& memory, std::exception_ptr& error, Va budget) {
     return {&memory, &error, load, store, flags, condition, 0, budget};
 }

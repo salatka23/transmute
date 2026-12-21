@@ -1,5 +1,7 @@
 #pragma once
 
+#include "win64/host/darwin/vm_mutex.hpp"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -152,19 +154,25 @@ public:
     // calling any other Memory API, invoking services or raising guest faults.
     class Batch {
         Memory& memory_;
-        std::unique_lock<std::mutex> lock_;
+        std::unique_lock<host::VmMutex> lock_;
     public:
         explicit Batch(Memory& memory);
         void release() { if (lock_) lock_.unlock(); }
         void read(Va address, void* dst, std::size_t size, bool update);
         void write(Va address, const void* src, std::size_t size);
+        // Perform the access and, if the target is a single-page private
+        // mapping whose permissions permit caching for the duration of this
+        // held Batch lock, return the host pointer to the 4 KiB page base.
+        // Shared views, guards, split operands and executable writes return null.
+        std::byte* read_page(Va address, void* dst, std::size_t size, bool update);
+        std::byte* write_page(Va address, const void* src, std::size_t size);
     };
 
     // Non-faulting probe for a statically bounded read-only JIT region.
     // The guard keeps mapping, protection and bytes stable. Hold it only
     // across a bounded run of pure operations that cannot reenter Memory.
     struct ReadWindow {
-        std::unique_lock<std::mutex> guard;
+        std::unique_lock<host::VmMutex> guard;
         std::span<const std::byte> bytes;
     };
     ReadWindow try_read_window(Va base, std::size_t size) const;
@@ -173,7 +181,7 @@ public:
     // Executable, guarded, inaccessible and split pages stay on the
     // ordinary path where faults and code invalidation are precise.
     struct CallSlot {
-        std::unique_lock<std::mutex> guard;
+        std::unique_lock<host::VmMutex> guard;
         std::byte* ptr{};
     };
     CallSlot try_call_slot(Va address, Va code, Va generation);

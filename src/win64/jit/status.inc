@@ -5,7 +5,7 @@
         const bool logic = op == Op::Test || op == Op::And || op == Op::Or || op == Op::Xor;
         const bool plus = op == Op::Add || op == Op::Inc;
         const bool partial = op == Op::Inc || op == Op::Dec;
-        if (!logic && !plus && op != Op::Sub && op != Op::Cmp && op != Op::Dec) return false;
+        if (!logic && !plus && op != Op::Sub && op != Op::Cmp && op != Op::Dec && op != Op::Neg) return false;
         if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return false;
 
         load(9,cpu,flags_at);

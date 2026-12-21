@@ -32,6 +32,7 @@ void add(Counters& total, const Counters& c) {
     total.fp_misses += c.fp_misses;
     total.call_regions += c.call_regions;
     total.call_misses += c.call_misses;
+    total.native_links += c.native_links;
 }
 
 } // namespace

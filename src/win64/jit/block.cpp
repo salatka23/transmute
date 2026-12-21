@@ -57,6 +57,54 @@ bool defines_status(Op op) {
     }
 }
 
+bool inline_status_op(Op op) {
+    return defines_status(op) || op == Op::Inc || op == Op::Dec;
+}
+
+enum class Nzcv : std::uint8_t { None, Sub, Add, Logic, IncDec };
+
+Nzcv nzcv_for(Op op) {
+    switch (op) {
+    case Op::Sub: case Op::Cmp: case Op::Neg: return Nzcv::Sub;
+    case Op::Add: return Nzcv::Add;
+    case Op::Test: case Op::And: case Op::Or: case Op::Xor: return Nzcv::Logic;
+    case Op::Inc: case Op::Dec: return Nzcv::IncDec;
+    default: return Nzcv::None;
+    }
+}
+
+// Map an x64 condition code (0..15) directly onto an A64 condition code when
+// NZCV still reflects the preceding producer. Returns -1 if cpu.rflags is needed.
+int map_nzcv_cc(Nzcv kind, unsigned cc) {
+    if (kind == Nzcv::None || cc == 10 || cc == 11) return -1; // P / NP not in NZCV
+    if (kind == Nzcv::Sub) {
+        // SUBS: N=SF, Z=ZF, V=OF, C=!CF (borrow is C==0).
+        static constexpr std::array<int, 16> kSub{
+            6, 7, 3, 2, 0, 1, 9, 8, 4, 5, -1, -1, 11, 10, 13, 12
+        };
+        return kSub[cc];
+    }
+    if (kind == Nzcv::Add) {
+        // ADDS: N=SF, Z=ZF, V=OF, C=CF. BE (CF||ZF) and A (!CF&&!ZF) have no single A64 cc.
+        static constexpr std::array<int, 16> kAdd{
+            6, 7, 2, 3, 0, 1, -1, -1, 4, 5, -1, -1, 11, 10, 13, 12
+        };
+        return kAdd[cc];
+    }
+    if (kind == Nzcv::Logic) {
+        // ANDS/CMN(0,val): N=SF, Z=ZF, C=0 (CF=0), V=0 (OF=0).
+        static constexpr std::array<int, 16> kLogic{
+            6, 7, 2, 3, 0, 1, 0, 1, 4, 5, -1, -1, 4, 5, 13, 12
+        };
+        return kLogic[cc];
+    }
+    // IncDec: preserves CF; only non-CF, non-PF conditions map directly.
+    static constexpr std::array<int, 16> kIncDec{
+        6, 7, -1, -1, 0, 1, -1, -1, 4, 5, -1, -1, 11, 10, 13, 12
+    };
+    return kIncDec[cc];
+}
+
 // Stop at any observable flags use or potential fault. Partial flag writes
 // (INC/DEC, shifts, IMUL) cannot by themselves kill the preceding status.
 bool need_flags(std::span<const Decoded> tail) {
@@ -74,27 +122,298 @@ bool need_flags(std::span<const Decoded> tail) {
     return true;
 }
 
-// Guest register indices never identify host registers. x19 is Cpu*, x20
-// is Frame*, x21..24 retain operands across checked memory/helper calls.
+bool preserves_nzcv_and_no_call(const Decoded& d) {
+    if (may_fault(d) || d.lock) return false;
+    switch (d.op) {
+    case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx:
+    case Op::Cbw: case Op::Cwd: case Op::Lea: case Op::Not:
+    case Op::Bswap: case Op::Jmp:
+        return true;
+    default: return false;
+    }
+}
+
+bool reads_no_flags_pure(Op op) {
+    switch (op) {
+    case Op::Nop: case Op::Mov: case Op::Movzx: case Op::Movsx:
+    case Op::Cbw: case Op::Cwd: case Op::Xlat: case Op::Lea:
+    case Op::Not: case Op::Movbe: case Op::Bswap: case Op::Crc32:
+    case Op::Rorx: case Op::Shlx: case Op::Shrx: case Op::Sarx:
+    case Op::Mulx: case Op::Pdep: case Op::Pext:
+    case Op::Push: case Op::Pop: case Op::Enter: case Op::Leave:
+    case Op::Call: case Op::Ret: case Op::Jmp: case Op::Jcxz:
+    case Op::Xchg: case Op::Fence: case Op::Clflush:
+    case Op::Rdtsc: case Op::Rdtscp: case Op::Rdpid: case Op::Cpuid:
+        return true;
+    default: return false;
+    }
+}
+
+bool dead_partial_writer(Op op) {
+    switch (op) {
+    case Op::Inc: case Op::Dec: case Op::Shl: case Op::Shr: case Op::Sar:
+    case Op::Rol: case Op::Ror: case Op::Imul:
+        return true;
+    default: return false;
+    }
+}
+
+// Conservative check: returns true if the block may observe incoming RFLAGS
+// status bits before overwriting all six status bits.
+bool block_needs_rflags(std::span<const Decoded> block) {
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        const auto& d = block[i];
+        if (reads_no_flags_pure(d.op)) continue;
+        if (defines_status(d.op)) return false;
+        if (dead_partial_writer(d.op) && !d.lock && d.dst.kind != Kind::None &&
+            !need_flags(block.subspan(i + 1)))
+            continue;
+        return true;
+    }
+    return false;
+}
+
+enum class FlagsMode : std::uint8_t { Dead, NzcvOnly, Defer, Materialize };
+
+bool can_call_helper(const Decoded& d, FlagsMode fmode) {
+    if (may_fault(d) || d.lock) return true;
+    if (d.op == Op::Simd || d.op == Op::X87 || d.op == Op::Rdtsc || d.op == Op::Rdtscp ||
+        d.op == Op::Clflush || d.op == Op::CmpxchgPair || d.op == Op::Movs ||
+        d.op == Op::Lods || d.op == Op::Stos || d.op == Op::Cmps || d.op == Op::Scas)
+        return true;
+    if (fmode == FlagsMode::Materialize && !inline_status_op(d.op)) {
+        switch (d.op) {
+        case Op::Adc: case Op::Sbb: case Op::Imul:
+        case Op::Shl: case Op::Shr: case Op::Sar:
+        case Op::Rol: case Op::Ror: case Op::Shld: case Op::Shrd:
+            return true;
+        default: break;
+        }
+    }
+    return false;
+}
+
+// Guest register indices never identify host registers.
+// Chain ABI:
+//   x19 = Cpu*, x20 = Frame*, x21..24 = lhs/rhs/result/aux,
+//   x25 = saved x30 (non-leaf) or extra GPR cache slot (leaf),
+//   x26..27 = callee-saved GPR cache slots (survive load/store BLRs),
+//   x28 = ChainState* (deferred status flags),
+//   x4..7 = transient caller-saved GPR cache slots between BLR calls.
 // Apple's reserved x18 and the caller's platform TLS remain untouched.
 class Emitter : public IntegerCode {
-    std::vector<std::size_t> failures;
+    static constexpr U chain_state = 28;
+    static constexpr U saved_lr = 25;
+
+    struct Slot {
+        U host{};
+        bool callee_saved{};
+        int guest{-1};
+        bool dirty{};
+        std::uint32_t tick{};
+    };
+
+    struct SavedDirty {
+        int count{};
+        std::array<U, 2> host{};
+        std::array<U, 2> guest{};
+        bool operator==(const SavedDirty& o) const {
+            if (count != o.count) return false;
+            for (int i = 0; i < count; ++i)
+                if (host[i] != o.host[i] || guest[i] != o.guest[i]) return false;
+            return true;
+        }
+    };
+
+    struct FaultSite {
+        std::size_t branch_at{};
+        Va rip{};
+        std::size_t retired{};
+        SavedDirty dirty{};
+    };
+
+    std::vector<FaultSite> fault_sites;
     std::size_t retired{};
+    Va current_rip{};
+    bool is_leaf{};
+    bool needs_rflags{};
+    Nzcv nzcv{Nzcv::None};
+
+    std::array<Slot, 7> slots{};
+    unsigned slot_count{};
+    std::array<int, 2> pinned_guest{-1, -1};
+    std::array<unsigned, 16> ref_count{};
+    std::uint32_t lru_clock{};
+
+    bool has_deferred_final{};
+    Op deferred_op{};
+    U deferred_bits{};
+
+    void init_reg_cache(std::span<const Decoded> block) {
+        std::array<unsigned, 16> cross_mem{};
+        bool saw_mem = false;
+        auto touch = [&](unsigned g, bool across_mem) {
+            if (g < 16) {
+                ++ref_count[g];
+                if (across_mem) ++cross_mem[g];
+            }
+        };
+        auto scan_op = [&](const Operand& o, bool across_mem) {
+            if (o.kind == Kind::Reg) touch(o.reg, across_mem);
+            else if (o.kind == Kind::Mem) {
+                if (o.mem.base != no_reg) touch(o.mem.base, across_mem);
+                if (o.mem.index != no_reg) touch(o.mem.index, across_mem);
+            }
+        };
+        for (const auto& d : block) {
+            const bool mem_op = may_fault(d);
+            scan_op(d.dst, saw_mem || mem_op);
+            scan_op(d.src, saw_mem || mem_op);
+            scan_op(d.aux, saw_mem || mem_op);
+            if (d.op == Op::Push || d.op == Op::Pop || d.op == Op::Call || d.op == Op::Ret ||
+                d.op == Op::Pushf || d.op == Op::Popf || d.op == Op::Enter || d.op == Op::Leave)
+                touch(Rsp, true);
+            if (d.op == Op::Leave || d.op == Op::Enter) touch(Rbp, true);
+            if (mem_op) saw_mem = true;
+        }
+        // Pick the two hottest guest GPRs for callee-saved x26, x27.
+        std::array<unsigned, 16> order{};
+        for (unsigned i = 0; i < 16; ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+            const unsigned sa = ref_count[a] + cross_mem[a] * 2;
+            const unsigned sb = ref_count[b] + cross_mem[b] * 2;
+            return sa != sb ? sa > sb : a < b;
+        });
+        for (unsigned k = 0; k < 2; ++k) {
+            if (ref_count[order[k]] >= 2) pinned_guest[k] = static_cast<int>(order[k]);
+        }
+        slots[0] = {26, true, -1, false, 0};
+        slots[1] = {27, true, -1, false, 0};
+        slot_count = 2;
+        if (is_leaf) slots[slot_count++] = {25, true, -1, false, 0};
+        for (U r : {4u, 5u, 6u, 7u}) slots[slot_count++] = {r, false, -1, false, 0};
+    }
+
+    int find_slot(U g) const {
+        for (unsigned i = 0; i < slot_count; ++i)
+            if (slots[i].guest == static_cast<int>(g)) return static_cast<int>(i);
+        return -1;
+    }
+
+    int alloc_slot(U g, bool load_if_missing) {
+        if (int i = find_slot(g); i >= 0) {
+            slots[i].tick = ++lru_clock;
+            return i;
+        }
+        int chosen = -1;
+        for (int k = 0; k < 2; ++k) {
+            if (pinned_guest[k] == static_cast<int>(g)) { chosen = k; break; }
+        }
+        if (chosen < 0) {
+            std::uint32_t oldest = UINT32_MAX;
+            for (unsigned i = 2; i < slot_count; ++i) {
+                if (slots[i].guest < 0) { chosen = static_cast<int>(i); break; }
+                if (slots[i].tick < oldest) { oldest = slots[i].tick; chosen = static_cast<int>(i); }
+            }
+        }
+        auto& s = slots[chosen];
+        if (s.guest >= 0 && s.dirty) {
+            store(s.host, cpu, reg(static_cast<U>(s.guest)));
+            s.dirty = false;
+        }
+        if (load_if_missing) load(s.host, cpu, reg(g));
+        s.guest = static_cast<int>(g);
+        s.dirty = false;
+        s.tick = ++lru_clock;
+        return chosen;
+    }
+
+    U read_gpr_reg(U g, U fallback) {
+        if (int i = find_slot(g); i >= 0) {
+            slots[i].tick = ++lru_clock;
+            return slots[i].host;
+        }
+        if (ref_count[g] >= 2) {
+            int i = alloc_slot(g, true);
+            return slots[i].host;
+        }
+        load(fallback, cpu, reg(g));
+        return fallback;
+    }
+
+    void read_gpr(U g, U dest) {
+        const U r = read_gpr_reg(g, dest);
+        if (r != dest) mov(dest, r);
+    }
+
+    void write_gpr(U g, U width, bool high, U val) {
+        int i = find_slot(g);
+        if (i < 0 && ref_count[g] >= 2) i = alloc_slot(g, width < 32);
+        if (i >= 0) {
+            auto& s = slots[i];
+            s.tick = ++lru_clock;
+            if (width == 64) mov(s.host, val);
+            else if (width == 32) mov(s.host, val, false);
+            else insert(s.host, val, width, high ? 8 : 0);
+            s.dirty = true;
+            return;
+        }
+        if (width < 32) {
+            load(9, cpu, reg(g));
+            insert(9, val, width, high ? 8 : 0);
+            store(9, cpu, reg(g));
+        } else {
+            if (width == 32) mov(9, val, false);
+            store(width == 32 ? 9 : val, cpu, reg(g));
+        }
+    }
+
+    void before_mem_call() {
+        for (unsigned i = 2; i < slot_count; ++i) {
+            if (slots[i].guest >= 0) {
+                if (slots[i].dirty) store(slots[i].host, cpu, reg(static_cast<U>(slots[i].guest)));
+                slots[i].guest = -1;
+                slots[i].dirty = false;
+            }
+        }
+        nzcv = Nzcv::None;
+    }
+
+    void flush_all_gprs(bool invalidate) {
+        for (unsigned i = 0; i < slot_count; ++i) {
+            if (slots[i].guest >= 0) {
+                if (slots[i].dirty) {
+                    store(slots[i].host, cpu, reg(static_cast<U>(slots[i].guest)));
+                    slots[i].dirty = false;
+                }
+                if (invalidate) slots[i].guest = -1;
+            }
+        }
+    }
+
+    SavedDirty capture_saved_dirty() const {
+        SavedDirty d{};
+        for (unsigned i = 0; i < 2; ++i) {
+            if (slots[i].guest >= 0 && slots[i].dirty) {
+                d.host[d.count] = slots[i].host;
+                d.guest[d.count] = static_cast<U>(slots[i].guest);
+                ++d.count;
+            }
+        }
+        return d;
+    }
 
     void helper(U offset) {
+        nzcv = Nzcv::None;
         load(16, frame, offset);
         call(16);
     }
 
     void check() {
         load(9, frame, offsetof(Frame, failed));
-        // A fault returns the number of preceding completed instructions.
-        // Fall through on success, branch to the common epilogue otherwise.
-        emit(0xb4000069); // cbz x9, +12
         if (retired > 65535) throw std::logic_error("oversized A64 block");
-        emit(0xd2800000 | (static_cast<U>(retired) << 5)); // movz x0, #retired
-        failures.push_back(mark());
-        emit(0x14000000);
+        fault_sites.push_back({mark(), current_rip, retired, capture_saved_dirty()});
+        emit(0xb5000009); // cbnz x9, cold_fault_stub
     }
 
     void address(const Decoded& d, const Operand& o, U dest, U vsib_index = zr) {
@@ -102,13 +421,14 @@ class Emitter : public IntegerCode {
         if (a.base == no_reg) {
             imm(dest, (a.rip_relative ? d.next : 0) + a.disp);
         } else {
-            load(dest, cpu, reg(a.base));
-            if (a.disp) offset(dest, dest, a.disp);
+            const U b = read_gpr_reg(a.base, dest);
+            if (a.disp) offset(dest, b, a.disp);
+            else if (b != dest) mov(dest, b);
         }
         if (a.index != no_reg) {
-            load(10, cpu, reg(a.index));
-            if (d.op == Op::Xlat) extract(10,10,8);
-            add(dest, dest, 10, std::countr_zero(a.scale));
+            U idx = read_gpr_reg(a.index, 10);
+            if (d.op == Op::Xlat) { extract(10, idx, 8); idx = 10; }
+            add(dest, dest, idx, std::countr_zero(a.scale));
         } else if (vsib_index != zr) {
             add(dest, dest, vsib_index, std::countr_zero(a.scale));
         }
@@ -121,6 +441,7 @@ class Emitter : public IntegerCode {
 
     // x1 contains the address. Scalar values are zero extended on load.
     void read_memory(U dest, U bytes, bool update = false) {
+        before_mem_call();
         mov(0, frame);
         imm(2, bytes | (update ? load_for_update : 0));
         helper(offsetof(Frame, load));
@@ -128,8 +449,9 @@ class Emitter : public IntegerCode {
         mov(dest, 0);
     }
     void write_memory(U value, U bytes) {
-        mov(0, frame);
         mov(2, value);
+        before_mem_call();
+        mov(0, frame);
         imm(3, bytes);
         helper(offsetof(Frame, store));
         check();
@@ -137,10 +459,11 @@ class Emitter : public IntegerCode {
     void get(const Decoded& d, const Operand& o, U dest, bool update = false) {
         switch (o.kind) {
         case Kind::Imm: imm(dest, o.imm); break;
-        case Kind::Reg:
-            load(dest, cpu, reg(o.reg));
-            extract(dest, dest, o.width, o.high ? 8 : 0);
+        case Kind::Reg: {
+            const U r = read_gpr_reg(o.reg, dest);
+            extract(dest, r, o.width, o.high ? 8 : 0);
             break;
+        }
         case Kind::Mem:
             address(d, o, 1);
             read_memory(dest, o.width / 8, update);
@@ -156,18 +479,14 @@ class Emitter : public IntegerCode {
             return;
         }
         if (o.kind != Kind::Reg) throw std::logic_error("unsupported JIT destination");
-        if (o.width < 32) {
-            load(9, cpu, reg(o.reg));
-            insert(9, value, o.width, o.high ? 8 : 0);
-            store(9, cpu, reg(o.reg));
-        } else {
-            if (o.width == 32) mov(9, value, false);
-            store(o.width == 32 ? 9 : value, cpu, reg(o.reg));
-        }
+        write_gpr(o.reg, o.width, o.high, value);
     }
-    // Test the one predicate selected by the opcode. Leave guest RFLAGS
-    // intact and return the A64 condition for the immediately following use.
+
+    // Test the one predicate selected by the opcode. Use live A64 NZCV when
+    // available; otherwise test guest RFLAGS directly without modifying it.
     U test_condition(U cc) {
+        if (const int direct = map_nzcv_cc(nzcv, cc); direct >= 0)
+            return static_cast<U>(direct);
         // O, B, E, BE, S, P, L, LE. Odd condition codes invert the test.
         constexpr std::array<U,8> bit{11,0,6,0,7,2,7,6};
         const auto group = (cc >> 1) & 7;
@@ -182,12 +501,16 @@ class Emitter : public IntegerCode {
         const U src = group >= 6 ? 10 : 9;
         const U rotation = (64 - bit[group]) & 63;
         emit(0xf240001f | (rotation << 16) | (src << 5)); // TST Xsrc,#(1 << bit)
+        nzcv = Nzcv::None;
         return (cc & 1) ^ 1; // NE for the positive predicate, EQ for its inverse
     }
     void select(U rd, U yes, U no, U cond) {
         emit(0x9a800000 | (no << 16) | (cond << 12) | (yes << 5) | rd); // CSEL
     }
     void raise(U code) {
+        flush_all_gprs(true);
+        imm(9, current_rip);
+        store(9, cpu, rip_at);
         mov(0,frame);
         mov(1,cpu);
         imm(2,code);
@@ -199,9 +522,20 @@ class Emitter : public IntegerCode {
         // a stack change. The valid path never enters the trap helper.
         extract(9,value,48,0,true);
         rr(0x6b000000,zr,9,value); // CMP x9,value
+        nzcv = Nzcv::None;
         const auto valid = mark();
         emit(0x54000000); // B.EQ
-        raise(0xc0000005);
+        // Cold trap path: flush dirty GPRs without mutating hot-path cache state!
+        for (unsigned i = 0; i < slot_count; ++i)
+            if (slots[i].guest >= 0 && slots[i].dirty)
+                store(slots[i].host, cpu, reg(static_cast<U>(slots[i].guest)));
+        imm(9, current_rip);
+        store(9, cpu, rip_at);
+        mov(0,frame);
+        mov(1,cpu);
+        imm(2,0xc0000005);
+        helper(offsetof(Frame,trap));
+        check();
         fix19(valid,mark());
     }
     void conditional_branch(const Decoded& d) {
@@ -209,35 +543,47 @@ class Emitter : public IntegerCode {
         if (d.op == Op::Jcc) {
             taken = test_condition(d.cc);
         } else {
+            flush_all_gprs(true);
             count_test(d);
+            nzcv = Nzcv::None;
             taken = d.op == Op::Jcxz ? 0 : 1; // EQ / NE
         }
         if (!canonical_address(d.dst.imm)) {
             const auto skip = mark();
             emit(0x54000000 | (taken ^ 1)); // B.!taken
-            raise(0xc0000005);
+            for (unsigned i = 0; i < slot_count; ++i)
+                if (slots[i].guest >= 0 && slots[i].dirty)
+                    store(slots[i].host, cpu, reg(static_cast<U>(slots[i].guest)));
+            imm(9, current_rip);
+            store(9, cpu, rip_at);
+            mov(0,frame);
+            mov(1,cpu);
+            imm(2,0xc0000005);
+            helper(offsetof(Frame,trap));
+            check();
             fix19(skip,mark());
             imm(result,d.next);
         } else {
-            imm(lhs,d.dst.imm);
+            const auto delta = static_cast<std::int64_t>(d.dst.imm - d.next);
             imm(rhs,d.next);
+            if (delta >= -4095 && delta <= 4095) offset(lhs,rhs,delta);
+            else imm(lhs,d.dst.imm);
             select(result,lhs,rhs,taken);
         }
         if (d.op == Op::Loop) store(9,cpu,reg(Rcx));
         store(result,cpu,rip_at);
     }
     void push(U value, U bytes) {
-        load(aux, cpu, reg(Rsp));
+        read_gpr(Rsp, aux);
         offset(aux, aux, -static_cast<std::int64_t>(bytes));
         mov(1, aux);
         write_memory(value, bytes);
-        store(aux, cpu, reg(Rsp));
+        write_gpr(Rsp, 64, false, aux);
     }
     void enter(const Decoded& d) {
+        flush_all_gprs(true);
         const auto bytes = d.dst.width / 8;
         const auto nesting = static_cast<unsigned>(d.aux.imm);
-        // Keep the frame pointer (rhs), source (lhs) and moving stack top
-        // (aux) live across checked accesses. Do not commit GPRs on a fault.
         load(lhs,cpu,reg(Rbp));
         load(aux,cpu,reg(Rsp));
         offset(aux,aux,-bytes);
@@ -269,18 +615,24 @@ class Emitter : public IntegerCode {
         check();
         put(d,rhs);
         store(aux,cpu,reg(Rsp));
+        flush_all_gprs(true);
     }
     void pop(U dest, U bytes, U extra, U base = Rsp, bool returning = false) {
-        load(aux, cpu, reg(base));
+        read_gpr(base, aux);
         mov(1, aux);
         read_memory(dest, bytes);
         if (returning) check_target(dest);
         offset(aux, aux, bytes + extra);
-        store(aux, cpu, reg(Rsp));
+        write_gpr(Rsp, 64, false, aux);
     }
 #include "win64/jit/status.inc"
     void update_flags(Op op, U bits, U left, U right, U value) {
-        if (inline_status(op,bits,left,right,value)) return;
+        if (inline_status(op,bits,left,right,value)) {
+            nzcv = nzcv_for(op);
+            if (defines_status(op)) store(zr, chain_state, 0);
+            return;
+        }
+        before_mem_call();
         load(0,cpu,flags_at);
         imm(1,(static_cast<U>(op) << 8) | bits);
         mov(2,left);
@@ -288,9 +640,30 @@ class Emitter : public IntegerCode {
         mov(4,value);
         helper(offsetof(Frame,flags));
         store(0,cpu,flags_at);
+        if (defines_status(op)) store(zr, chain_state, 0);
+    }
+    void emit_nzcv_only(Op op, U bits, U left, U right, U value) {
+        const bool logic = op == Op::Test || op == Op::And || op == Op::Or || op == Op::Xor;
+        const bool plus = op == Op::Add || op == Op::Inc;
+        const U shift = bits < 32 ? 32 - bits : 0;
+        if (logic) {
+            rr(0x2b000000 | (shift << 10), zr, zr, value, bits == 64); // CMN ZR, value, LSL #shift
+        } else {
+            if (shift) rr(0x2a000000 | (shift << 10), 11, zr, left, false);
+            const U flags = plus ? 0x2b000000 : 0x6b000000;
+            rr(flags | (shift << 10), zr, shift ? 11 : left, right, bits == 64);
+        }
+        nzcv = nzcv_for(op);
+    }
+    void defer_status(Op op, U bits, U left, U right, U value, bool already_nzcv) {
+        if (!already_nzcv) emit_nzcv_only(op, bits, left, right, value);
+        else nzcv = nzcv_for(op);
+        imm(9, (static_cast<U>(op) << 8) | bits);
+        stp(9, left, chain_state, 0);
+        stp(right, value, chain_state, 16);
     }
     void atomic_access(const Decoded& d) {
-        // x1 contains the resolved guest VA. rhs is the update operand.
+        flush_all_gprs(true);
         mov(0,frame);
         imm(2,(static_cast<U>(d.op) << 8) | d.dst.width);
         mov(3,rhs);
@@ -307,6 +680,7 @@ class Emitter : public IntegerCode {
         mov(lhs,0);
     }
     void exchange_pair(const Decoded& d) {
+        flush_all_gprs(true);
         const bool wide = d.dst.width == 128;
         address(d,d.dst,1);
         mov(0,frame);
@@ -324,8 +698,6 @@ class Emitter : public IntegerCode {
         mov(3,lhs);
         mov(4,rhs);
         imm(7,d.rip);
-        // Only the checked compare/exchange crosses the native boundary.
-        // AAPCS64 returns the old pair in x0:x1, low word first.
         static_assert(sizeof(Memory::Pair) == 16);
         helper(offsetof(Frame,compare_exchange));
         check();
@@ -350,6 +722,7 @@ class Emitter : public IntegerCode {
         fix19(success,mark());
     }
     void exchange(const Decoded& d) {
+        flush_all_gprs(true);
         const auto bits = d.dst.width;
         const bool memory = d.dst.kind == Kind::Mem;
         const bool atomic = d.lock || (memory && d.op == Op::Xchg);
@@ -363,7 +736,6 @@ class Emitter : public IntegerCode {
             extract(aux,aux,bits);
             rr(0x4b000000,result,aux,lhs);
             if (memory && !atomic) {
-                // Even a failed CMPXCHG must issue a write to memory.
                 emit(0xf10002ff); // CMP x23,#0
                 emit(0x9a800000 | (lhs << 16) | (rhs << 5) | 11); // CSEL x11,rhs,lhs,EQ
                 put(d,11);
@@ -377,23 +749,25 @@ class Emitter : public IntegerCode {
                 emit(0x14000000);
                 fix19(success,mark());
                 put(d,rhs);
+                flush_all_gprs(true);
                 words[done] |= static_cast<U>(mark() - done);
             }
             update_flags(Op::Cmp,bits,aux,lhs,result);
+            flush_all_gprs(true);
             return;
         }
         auto source = d;
         source.dst = d.src;
         if (d.op == Op::Xadd) add(result,lhs,rhs);
         else mov(result,rhs);
-        // Commit a potentially faulting memory destination before modifying
-        // the register. For XADD r,r the destination wins on aliasing.
         if (memory && !atomic) put(d,result);
         put(source,lhs);
         if (!memory) put(d,result);
         if (d.op == Op::Xadd) update_flags(Op::Add,bits,lhs,rhs,result);
+        flush_all_gprs(true);
     }
     void bit_operation(const Decoded& d) {
+        flush_all_gprs(true);
         const auto bits = d.dst.width;
         const U shift = std::countr_zero(bits);
         const bool memory = d.dst.kind == Kind::Mem;
@@ -403,8 +777,6 @@ class Emitter : public IntegerCode {
             m.mem.segment = SegmentRegister::Ds;
             address(d,m,aux);
             if (d.src.kind == Kind::Reg) {
-                // A register can index a signed bit string, while an imm8
-                // only selects a bit within the addressed word.
                 extract(9,rhs,bits-shift,shift,true);
                 add(aux,aux,9,shift-3,!m.mem.addr32);
             }
@@ -432,17 +804,133 @@ class Emitter : public IntegerCode {
             } else put(d,result);
         }
         rr(0x6a000000,zr,lhs,rhs); // TST old,mask
+        nzcv = Nzcv::None;
         emit(0x9a9f07e9); // CSET x9,NE
         load(10,cpu,flags_at);
         insert(10,9,1,0);
         store(10,cpu,flags_at);
+        flush_all_gprs(true);
     }
 
-    void alu(const Decoded& d, bool live) {
+    void alu(const Decoded& d, FlagsMode fmode) {
         const bool three = d.aux.kind != Kind::None;
         const auto bits = d.dst.width;
         const bool wide = bits == 64;
         const bool update = d.op != Op::Test && d.op != Op::Cmp;
+
+        // XOR reg,reg needs no input and can skip a GPR load.
+        if (!d.lock && !three && d.op == Op::Xor && d.dst.kind == Kind::Reg &&
+            d.src.kind == Kind::Reg && d.dst.reg == d.src.reg && bits >= 32) {
+            write_gpr(d.dst.reg, bits, false, zr);
+            if (fmode == FlagsMode::Dead) return;
+            emit(0xea1f03ff); // ANDS xzr, xzr, xzr -> N=0, Z=1, C=0, V=0
+            nzcv = Nzcv::Logic;
+            if (fmode == FlagsMode::NzcvOnly) return;
+            if (fmode == FlagsMode::Defer) {
+                imm(9, (static_cast<U>(Op::Xor) << 8) | bits);
+                stp(9, zr, chain_state, 0);
+                stp(zr, zr, chain_state, 16);
+                return;
+            }
+            load(9, cpu, flags_at);
+            imm(10, 0x8d5);
+            rr(0x0a200000, 9, 9, 10); // BIC status
+            imm(10, 0x44); // ZF | PF
+            rr(0x2a000000, 9, 9, 10);
+            store(9, cpu, flags_at);
+            store(zr, chain_state, 0);
+            return;
+        }
+
+        // Self-test idiom: TEST reg, reg reads the register once.
+        if (!d.lock && !three && d.op == Op::Test && d.dst.kind == Kind::Reg &&
+            d.src.kind == Kind::Reg && d.dst.reg == d.src.reg &&
+            d.dst.width == d.src.width && d.dst.high == d.src.high) {
+            if (fmode == FlagsMode::Dead) return;
+            const U r = read_gpr_reg(d.dst.reg, result);
+            if (bits < 32) extract(result, r, bits, d.dst.high ? 8 : 0);
+            else if (bits == 32) mov(result, r, false);
+            else mov(result, r);
+            if (fmode == FlagsMode::NzcvOnly) {
+                emit_nzcv_only(Op::Test, bits, result, result, result);
+            } else if (fmode == FlagsMode::Defer) {
+                defer_status(Op::Test, bits, result, result, result, false);
+            } else {
+                update_flags(Op::Test, bits, result, result, result);
+            }
+            return;
+        }
+
+        // Fast immediate Add/Sub/Cmp/Inc/Dec on 32/64-bit registers when imm12 fits.
+        if (!d.lock && !three && bits >= 32 && d.dst.kind == Kind::Reg &&
+            (d.op == Op::Add || d.op == Op::Sub || d.op == Op::Cmp || d.op == Op::Inc || d.op == Op::Dec) &&
+            (d.src.kind == Kind::None || (d.src.kind == Kind::Imm && d.src.imm < 4096))) {
+            // CMP with dead flags has no destination. Unflagged SUB
+            // immediate to register 31 would write SP instead of ZR.
+            if (!update && fmode == FlagsMode::Dead) return;
+            const U imm12 = d.src.kind == Kind::None ? 1u : static_cast<U>(d.src.imm);
+            const bool plus = d.op == Op::Add || d.op == Op::Inc;
+            const U src_r = read_gpr_reg(d.dst.reg, lhs);
+            if (fmode == FlagsMode::Dead || fmode == FlagsMode::NzcvOnly) {
+                const bool setf = fmode == FlagsMode::NzcvOnly;
+                const U out_r = update ? result : zr;
+                if (plus) add_imm(out_r, src_r, imm12, wide, setf);
+                else sub_imm(out_r, src_r, imm12, wide, setf);
+                if (setf) nzcv = nzcv_for(d.op);
+                if (update) write_gpr(d.dst.reg, bits, false, result);
+                return;
+            }
+            if (fmode == FlagsMode::Defer) {
+                if (bits == 32) mov(lhs, src_r, false); else mov(lhs, src_r);
+                imm(rhs, imm12);
+                if (plus) add_imm(result, lhs, imm12, wide, true);
+                else sub_imm(result, lhs, imm12, wide, true);
+                if (update) write_gpr(d.dst.reg, bits, false, result);
+                defer_status(d.op, bits, lhs, rhs, result, true);
+                return;
+            }
+        }
+
+        // Fast immediate shifts (Shl/Shr/Sar) with constant count.
+        if (!d.lock && !three && (d.op == Op::Shl || d.op == Op::Shr || d.op == Op::Sar) &&
+            d.src.kind == Kind::Imm) {
+            const U count = static_cast<U>(d.src.imm) & (wide ? 63u : 31u);
+            get(d, d.dst, lhs, update);
+            if (count == 0) {
+                mov(result, lhs, wide);
+                if (update) put(d, result);
+                return; // zero count preserves all flags
+            }
+            if (count < bits) {
+                if (d.op == Op::Shl) lsl(result, lhs, count, wide);
+                else if (d.op == Op::Shr) lsr(result, lhs, count, wide);
+                else {
+                    if (bits < 32) { extract(9, lhs, bits, 0, true); asr(result, 9, count, false); }
+                    else asr(result, lhs, count, wide);
+                }
+                if (update) put(d, result);
+                if (fmode != FlagsMode::Dead) {
+                    imm(rhs, d.src.imm);
+                    update_flags(d.op, bits, lhs, rhs, result);
+                }
+                return;
+            }
+            // Fall through for count >= bits (e.g., 8/16-bit shifts with count >= width)
+            imm(rhs, d.src.imm);
+            switch (d.op) {
+            case Op::Shl: rr(0x1ac02000, result, lhs, rhs, wide); break;
+            case Op::Shr: rr(0x1ac02400, result, lhs, rhs, wide); break;
+            case Op::Sar:
+                extract(9, lhs, bits, 0, true);
+                rr(0x1ac02800, result, 9, rhs, wide);
+                break;
+            default: break;
+            }
+            if (update) put(d, result);
+            if (fmode != FlagsMode::Dead) update_flags(d.op, bits, lhs, rhs, result);
+            return;
+        }
+
         if (!d.lock) get(d, three ? d.src : d.dst, lhs, !three && update);
         if (d.src.kind == Kind::None) imm(rhs, 1);
         else get(d, three ? d.aux : d.src, rhs);
@@ -450,9 +938,19 @@ class Emitter : public IntegerCode {
             address(d,d.dst,1);
             atomic_access(d);
         }
+        bool nzcv_set = false;
+        const bool want_nzcv = !d.lock && bits >= 32 &&
+            (fmode == FlagsMode::NzcvOnly || fmode == FlagsMode::Defer) &&
+            d.dst.kind != Kind::Mem;
         switch (d.op) {
-        case Op::Add: case Op::Inc: add(result, lhs, rhs, 0, wide); break;
-        case Op::Sub: case Op::Cmp: case Op::Dec: rr(0x4b000000, result, lhs, rhs, wide); break;
+        case Op::Add: case Op::Inc:
+            rr(want_nzcv ? 0x2b000000 : 0x0b000000, result, lhs, rhs, wide);
+            nzcv_set = want_nzcv;
+            break;
+        case Op::Sub: case Op::Cmp: case Op::Dec:
+            rr(want_nzcv ? 0x6b000000 : 0x4b000000, result, lhs, rhs, wide);
+            nzcv_set = want_nzcv;
+            break;
         case Op::Adc: case Op::Sbb:
             load(9, cpu, flags_at);
             extract(9, 9, 1);
@@ -467,9 +965,13 @@ class Emitter : public IntegerCode {
         case Op::Neg:
             mov(rhs, lhs);
             mov(lhs, zr);
-            rr(0x4b000000, result, lhs, rhs, wide);
+            rr(want_nzcv ? 0x6b000000 : 0x4b000000, result, lhs, rhs, wide);
+            nzcv_set = want_nzcv;
             break;
-        case Op::And: case Op::Test: rr(0x0a000000, result, lhs, rhs, wide); break;
+        case Op::And: case Op::Test:
+            rr(want_nzcv ? 0x6a000000 : 0x0a000000, result, lhs, rhs, wide);
+            nzcv_set = want_nzcv;
+            break;
         case Op::Or: rr(0x2a000000, result, lhs, rhs, wide); break;
         case Op::Xor: rr(0x4a000000, result, lhs, rhs, wide); break;
         case Op::Not: rr(0x2a200000, result, zr, lhs, wide); break;
@@ -484,18 +986,27 @@ class Emitter : public IntegerCode {
         default: throw std::logic_error("unsupported JIT opcode");
         }
         if (!d.lock && update) put(d, result);
-        if (live && d.op != Op::Not) update_flags(d.op,bits,lhs,rhs,result);
+        if (d.op == Op::Not || fmode == FlagsMode::Dead) return;
+        if (fmode == FlagsMode::NzcvOnly) {
+            if (nzcv_set) nzcv = nzcv_for(d.op);
+            else emit_nzcv_only(d.op, bits, lhs, rhs, result);
+        } else if (fmode == FlagsMode::Defer) {
+            defer_status(d.op, bits, lhs, rhs, result, nzcv_set);
+        } else {
+            update_flags(d.op, bits, lhs, rhs, result);
+        }
     }
 
-    // One restartable REP iteration is one engine step. Keep the faulting
-    // RIP until every memory access succeeds, then update the indices,
-    // count and continuation address in guest architectural state.
+    // One restartable REP iteration is one engine step.
     void string_operation(const Decoded& d) {
+        flush_all_gprs(true);
         const bool compare = d.op == Op::Cmps || d.op == Op::Scas;
         const bool source = d.op == Op::Movs || d.op == Op::Lods || d.op == Op::Cmps;
         const auto width = d.dst.width;
         std::size_t zero_count{};
         if (d.rep) {
+            imm(9, d.rip);
+            store(9, cpu, rip_at);
             load(aux,cpu,reg(Rcx));
             if (d.addr32) mov(aux,aux,false);
             zero_count = mark();
@@ -510,14 +1021,13 @@ class Emitter : public IntegerCode {
             transfer.op = Op::Cmp;
             transfer.src = d.dst;
             transfer.dst = source ? d.src : accumulator;
-            alu(transfer,!d.rep);
+            alu(transfer, !d.rep ? FlagsMode::Materialize : FlagsMode::Dead);
         } else {
             get(d, source ? d.src : accumulator, result);
             if (d.op == Op::Lods) transfer.dst = accumulator;
             put(transfer,result);
         }
-        // Increment by bytes - 2*bytes*DF. Address-size override affects
-        // both the index and count registers independently of element size.
+        flush_all_gprs(true);
         const U bytes = width / 8;
         load(9,cpu,flags_at);
         extract(9,9,1,10);
@@ -532,14 +1042,11 @@ class Emitter : public IntegerCode {
         if (d.op != Op::Lods) advance(Rdi);
         std::size_t repeat{}, exhausted{};
         if (d.rep) {
-            // cmp and memory helpers preserve x24, the saved original count.
             offset(aux,aux,-1);
             store(aux,cpu,reg(Rcx));
             if (compare) {
                 exhausted = mark();
                 emit(0xb4000000 | aux); // CBZ count,commit_flags
-                // Preserve pre-REP flags across restartable iterations. The
-                // subtraction is zero exactly when the operands are equal.
                 repeat = mark();
                 emit((d.rep == 0xf3 ? 0xb4000000 : 0xb5000000) | result); // REPE / REPNE
                 fix19(exhausted,mark());
@@ -556,15 +1063,13 @@ class Emitter : public IntegerCode {
     }
 
     void gather(const Decoded& d) {
+        flush_all_gprs(true);
         const U width = d.src.width/8, index = d.aux.width/8;
         const U lanes = d.vector_bits/(8*std::max(width,index));
         const U used = lanes*width;
         const auto lane = [](U reg, U offset) -> U {
             return (offset < 16 ? offsetof(Cpu,xmm) : offsetof(Cpu,ymm_hi)) + 16*reg + (offset & 15);
         };
-
-        // Normalize all mask sign bits in NEON before any load may fault.
-        // LDR D also clears bits 127:64 for two-dword gathers with qword indices.
         for (U offset = 0; offset < used; offset += 16) {
             const U at = lane(d.vvvv,offset);
             if (used == 8) mem(0xfd400000,0,cpu,at,8);
@@ -576,16 +1081,13 @@ class Emitter : public IntegerCode {
             store(zr,cpu,lane(d.vvvv,16));
             store(zr,cpu,lane(d.vvvv,24));
         }
-
-        // A checked read is the only helper. Write back each completed
-        // destination and clear its mask before advancing to the next lane.
         const U write = width == 8 ? 0xf9000000 : 0xb9000000;
         for (U i = 0; i < lanes; ++i) {
             const U mask = lane(d.vvvv,i*width);
-            mem(0xb9400000,9,cpu,mask,4); // LDR W9, normalized mask
+            mem(0xb9400000,9,cpu,mask,4);
             const auto skip = mark();
-            emit(0x34000009); // CBZ W9,skip
-            mem(index == 8 ? 0xf9400000 : 0xb9800000,10,cpu,lane(d.aux.reg,i*index),index); // LDR or LDRSW
+            emit(0x34000009);
+            mem(index == 8 ? 0xf9400000 : 0xb9800000,10,cpu,lane(d.aux.reg,i*index),index);
             address(d,d.src,1,10);
             read_memory(result,width);
             mem(write,result,cpu,lane(d.dst.reg,i*width),width);
@@ -597,6 +1099,7 @@ class Emitter : public IntegerCode {
 
     void vector_memory_access(const Decoded& d, const Operand& o) {
         address(d, o, 1);
+        before_mem_call();
         mov(0, frame);
         imm(2, vector_access(d, o));
         emit_vector_mask(*this,d,cpu);
@@ -605,6 +1108,9 @@ class Emitter : public IntegerCode {
         check();
     }
     void floating_stack(const Decoded& d) {
+        flush_all_gprs(true);
+        imm(9, current_rip);
+        store(9, cpu, rip_at);
         constexpr U base = offsetof(Cpu,x87), status = base + offsetof(X87State,status);
         using enum x87::Action;
         const auto action = static_cast<x87::Action>(d.variant);
@@ -613,7 +1119,7 @@ class Emitter : public IntegerCode {
         case ReadXcr:
             load(9,cpu,reg(Rcx));
             valid_xcr = mark();
-            emit(0x34000009); // CBZ w9,inline XCR0. Other selectors use the helper.
+            emit(0x34000009);
             break;
         case Init:
             static_assert(offsetof(X87State,control) == 0 && offsetof(X87State,status) == 2 &&
@@ -623,13 +1129,13 @@ class Emitter : public IntegerCode {
             store(zr,cpu,base + offsetof(X87State,ip));
             store(zr,cpu,base + offsetof(X87State,dp));
             static_assert(offsetof(X87State,ip_selector) == 24 && offsetof(X87State,dp_selector) == 26);
-            mem(0xb9000000,zr,cpu,base + offsetof(X87State,ip_selector),4); // STR wzr
+            mem(0xb9000000,zr,cpu,base + offsetof(X87State,ip_selector),4);
             return;
         case Clear:
-            mem(0x79400000,9,cpu,status,2); // LDRH
+            mem(0x79400000,9,cpu,status,2);
             imm(10,0x7f00);
             rr(0x0a000000,9,9,10);
-            mem(0x79000000,9,cpu,status,2); // STRH
+            mem(0x79000000,9,cpu,status,2);
             return;
         case StatusAx:
             mem(0x79400000,9,cpu,status,2);
@@ -642,21 +1148,20 @@ class Emitter : public IntegerCode {
             return;
         default: break;
         }
-        // ARM has no binary80 data type. Select a specialized helper at
-        // translation time and pass the already computed guest address.
         const auto& operand = d.dst.kind == Kind::Mem ? d.dst : d.src;
         if (operand.kind == Kind::Mem) address(d,operand,2);
         else mov(2,zr);
         mov(0,frame);
         mov(1,cpu);
         imm(3,d.aux.imm);
+        nzcv = Nzcv::None;
         load(16,frame,offsetof(Frame,x87));
         load(16,16,8 * d.variant);
         call(16);
         check();
         if (action == ReadXcr) {
             const auto done = mark();
-            emit(0x14000000); // keep XGETBV(1)'s dynamic XINUSE result
+            emit(0x14000000);
             fix19(valid_xcr,mark());
             imm(9,x87::xcr0);
             store(9,cpu,reg(Rax));
@@ -666,15 +1171,13 @@ class Emitter : public IntegerCode {
     }
 
     void mmx_wait() {
-        // Check for pending unmasked x87 exceptions before an operand
-        // access. Only the exceptional path needs the #MF dispatcher.
         constexpr U base = offsetof(Cpu,x87);
         mem(0x79400000,9,cpu,base + offsetof(X87State,status),2);
         mem(0x79400000,10,cpu,base + offsetof(X87State,control),2);
-        rr(0x0a200000,9,9,10); // BIC x9,x9,x10
+        rr(0x0a200000,9,9,10);
         extract(9,9,6);
         const auto clear = mark();
-        emit(0xb4000009); // CBZ x9,clear
+        emit(0xb4000009);
         Decoded wait{};
         wait.variant = unsigned(x87::Action::Wait);
         floating_stack(wait);
@@ -688,40 +1191,67 @@ class Emitter : public IntegerCode {
             mem(0x79000000,9,cpu,base + offsetof(X87State,tags),2);
         } else {
             mem(0x79400000,9,cpu,base + offsetof(X87State,status),2);
-            insert(9,zr,3,11); // TOP = 0
+            insert(9,zr,3,11);
             mem(0x79000000,9,cpu,base + offsetof(X87State,status),2);
             mem(0x79000000,zr,cpu,base + offsetof(X87State,tags),2);
         }
     }
 
-    void instruction(const Decoded& d, bool live) {
-        if (may_fault(d)) {
-            imm(9, d.rip);
-            store(9, cpu, rip_at);
-        }
+    void instruction(const Decoded& d, FlagsMode fmode) {
+        current_rip = d.rip;
         switch (d.op) {
         case Op::Nop: break;
         case Op::X87: floating_stack(d); break;
         case Op::Simd:
+            flush_all_gprs(true);
             if (vector_gather(d)) { gather(d); break; }
             if (d.enters_mmx()) mmx_wait();
             if (d.src.kind == Kind::Mem) vector_memory_access(d, d.src);
             if (neon_fp(d)) {
-                // VCVTPS2PH is the FP operation with a memory destination.
-                // Its status helper commits the store and MXCSR together.
+                imm(9, d.rip);
+                store(9, cpu, rip_at);
                 if (d.dst.kind == Kind::Mem) {
                     address(d,d.dst,1);
                     store(1,frame,offsetof(Frame,vector_scratch));
                 }
+                nzcv = Nzcv::None;
                 emit_neon_fp(*this, d, cpu, frame);
                 check();
             } else {
+                nzcv = Nzcv::None;
                 emit_neon(*this, d, cpu, frame);
                 if (d.dst.kind == Kind::Mem) vector_memory_access(d, d.dst);
             }
+            // Effective address generation can refill pinned slots after
+            // the initial flush. SIMD may write the same GPR directly to
+            // Cpu, including the implicit ECX result of PCMP[E/I]STRI.
+            flush_all_gprs(true);
             if (d.enters_mmx()) mmx_commit(d);
             break;
-        case Op::Mov: case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Xlat:
+        case Op::Mov:
+            if (d.dst.kind == Kind::Reg && d.src.kind == Kind::Reg) {
+                const U src_r = read_gpr_reg(d.src.reg, result);
+                if (d.src.width < 32) {
+                    extract(result, src_r, d.src.width, d.src.high ? 8 : 0);
+                    write_gpr(d.dst.reg, d.dst.width, d.dst.high, result);
+                } else {
+                    write_gpr(d.dst.reg, d.dst.width, false, src_r);
+                }
+                break;
+            }
+            if (d.dst.kind == Kind::Reg && d.src.kind == Kind::Imm) {
+                if (!d.src.imm) {
+                    write_gpr(d.dst.reg, d.dst.width, d.dst.high, zr);
+                } else {
+                    imm(result, d.src.imm);
+                    write_gpr(d.dst.reg, d.dst.width, d.dst.high, result);
+                }
+                break;
+            }
+            get(d, d.src, result);
+            put(d, result);
+            break;
+        case Op::Movzx: case Op::Movsx: case Op::Cbw: case Op::Xlat:
             get(d, d.src, result);
             if (d.op == Op::Movsx || d.op == Op::Cbw)
                 extract(result, result, d.src.width, 0, true);
@@ -730,23 +1260,24 @@ class Emitter : public IntegerCode {
         case Op::Rcl: case Op::Rcr:
             get(d,d.dst,lhs,true);
             get(d,d.src,rhs);
+            nzcv = Nzcv::None;
             rotate_carry(d);
             put(d,result);
-            if (live) store(aux,cpu,flags_at);
+            if (fmode != FlagsMode::Dead) store(aux,cpu,flags_at);
             break;
         case Op::Shld: case Op::Shrd:
             get(d,d.dst,lhs,true);
             get(d,d.aux,rhs);
             get(d,d.src,aux);
+            nzcv = Nzcv::None;
             double_shift(d);
             put(d,result);
-            if (live) {
+            if (fmode != FlagsMode::Dead) {
                 const bool left = d.op == Op::Shld;
                 update_flags(left ? Op::Shl : Op::Shr,d.dst.width,lhs,rhs,result);
                 if (d.dst.width == 16) {
-                    // For counts 17..31 select the outgoing bit from
-                    // the concatenated pair, as in the reference CPU.
                     emit(0xf10046df); // CMP x22,#17
+                    nzcv = Nzcv::None;
                     const auto done = mark();
                     emit(0x54000003); // B.LO
                     if (left) {
@@ -766,16 +1297,23 @@ class Emitter : public IntegerCode {
         case Op::CmpxchgPair: exchange_pair(d); break;
         case Op::Lar: case Op::Lsl: case Op::Verr: case Op::Verw:
             get(d,d.src,rhs);
+            flush_all_gprs(true);
+            nzcv = Nzcv::None;
             descriptor_query(d);
             break;
-        case Op::Cpuid: cpuid(); break;
+        case Op::Cpuid:
+            flush_all_gprs(true);
+            nzcv = Nzcv::None;
+            cpuid();
+            break;
         case Op::Rdpid:
             mem(0xb9400000,result,cpu,offsetof(Cpu,tsc_aux),4);
             put(d,result);
             break;
         case Op::Rdtsc: case Op::Rdtscp:
+            flush_all_gprs(true);
             if (d.op == Op::Rdtscp) {
-                emit(0xd503399f); // DSB ISHLD, complete preceding loads before sampling
+                emit(0xd503399f); // DSB ISHLD
                 mem(0xb9400000,result,cpu,offsetof(Cpu,tsc_aux),4);
                 store(result,cpu,reg(Rcx));
             }
@@ -787,6 +1325,7 @@ class Emitter : public IntegerCode {
             break;
         case Op::Clflush:
             address(d,d.src,1);
+            before_mem_call();
             mov(0,frame);
             helper(offsetof(Frame,flush));
             check();
@@ -802,14 +1341,14 @@ class Emitter : public IntegerCode {
             get(d,d.src,rhs);
             if (d.op == Op::Adcx || d.op == Op::Adox) get(d,d.dst,lhs);
             else if (d.aux.kind != Kind::None && d.op != Op::Mulx) get(d,d.aux,lhs);
+            if (d.op == Op::Mulx) flush_all_gprs(true);
+            nzcv = Nzcv::None;
             bit_manipulation(d);
             put(d,result);
             break;
         case Op::Crc32: {
             get(d,d.dst,lhs);
             get(d,d.src,rhs);
-            // CRC32CB/CH/CW/CX implement the reflected Castagnoli update
-            // and zero-extend the W result without modifying guest flags.
             const U size = std::countr_zero(d.src.width) - 3;
             rr(0x1ac05000 | (size << 10),result,lhs,rhs,d.src.width == 64);
             put(d,result);
@@ -818,29 +1357,39 @@ class Emitter : public IntegerCode {
         case Op::Movbe: case Op::Bswap:
             get(d,d.op == Op::Movbe ? d.src : d.dst,rhs);
             emit(d.dst.width == 64 ? 0xdac00ed7 : d.dst.width == 32 ?
-                 0x5ac00ad7 : 0x5ac006d7); // REV x23,x22 or w23,w22 or REV16 w23,w22
+                 0x5ac00ad7 : 0x5ac006d7);
             put(d,result);
             break;
         case Op::Bsr: case Op::Bsf: case Op::Lzcnt: case Op::Tzcnt: case Op::Popcnt:
             get(d,d.src,rhs);
+            flush_all_gprs(true);
+            nzcv = Nzcv::None;
             scan(d);
             break;
         case Op::Imul: case Op::Mul:
-            if (d.dst.kind != Kind::None) alu(d,live);
+            if (d.dst.kind != Kind::None) alu(d, fmode);
             else {
                 get(d,d.src,rhs);
+                flush_all_gprs(true);
+                nzcv = Nzcv::None;
                 wide_product(d);
             }
             break;
         case Op::Div: case Op::Idiv:
+            imm(9, d.rip);
+            store(9, cpu, rip_at);
             get(d,d.src,rhs);
+            flush_all_gprs(true);
+            nzcv = Nzcv::None;
             division(d);
             check();
             break;
         case Op::Clc: case Op::Stc: case Op::Cmc: case Op::Lahf: case Op::Sahf:
+            if (d.op == Op::Lahf || d.op == Op::Sahf) flush_all_gprs(true);
+            nzcv = Nzcv::None;
             status_transfer(d);
             break;
-        case Op::Fence: emit(0xd5033bbf); break; // DMB ISH
+        case Op::Fence: emit(0xd5033bbf); break;
         case Op::Int3: case Op::Ud2: case Op::Privileged: case Op::FastFail:
             raise(d.op == Op::Int3 ? 0x80000003 : d.op == Op::Ud2 ? 0xc000001d :
                   d.op == Op::Privileged ? 0xc0000096 : 0xc0000409);
@@ -903,7 +1452,9 @@ class Emitter : public IntegerCode {
             break;
         case Op::Popf:
             pop(result,d.dst.width / 8,0);
+            nzcv = Nzcv::None;
             status_transfer(d);
+            store(zr, chain_state, 0);
             break;
         case Op::Enter: enter(d); break;
         case Op::Leave:
@@ -912,50 +1463,183 @@ class Emitter : public IntegerCode {
             break;
         case Op::Pop:
             if (d.dst.kind == Kind::Mem) {
-                // A stack-relative destination uses the incremented RSP.
-                // Keep both the load and store restartable on faults.
                 const auto bytes = d.dst.width / 8;
-                load(aux,cpu,reg(Rsp));
+                read_gpr(Rsp, aux);
                 mov(1,aux);
                 read_memory(result,bytes);
                 auto target = d;
                 if (target.dst.mem.base == Rsp) target.dst.mem.disp += bytes;
                 put(target,result);
                 offset(aux,aux,bytes);
-                store(aux,cpu,reg(Rsp));
+                write_gpr(Rsp, 64, false, aux);
             } else {
                 pop(result,d.dst.width / 8,0);
                 put(d,result);
             }
             break;
-        default: alu(d, live); break;
+        default: alu(d, fmode); break;
         }
     }
 
+    std::vector<FlagsMode> plan_flags(std::span<const Decoded> block) {
+        std::vector<FlagsMode> modes(block.size(), FlagsMode::Materialize);
+        for (std::size_t i = 0; i < block.size(); ++i) {
+            const auto& d = block[i];
+            if (!need_flags(block.subspan(i + 1))) {
+                modes[i] = FlagsMode::Dead;
+                continue;
+            }
+            // Check if a flag producer is consumed ONLY via direct NZCV
+            // (Setcc/Cmov) and then killed by a full flag writer before any fault/exit.
+            const Nzcv kind = nzcv_for(d.op);
+            if (kind != Nzcv::None && !d.lock &&
+                (d.dst.width == 8 || d.dst.width == 16 || d.dst.width == 32 || d.dst.width == 64)) {
+                bool nzcv_ok = true;
+                bool killed = false;
+                for (std::size_t j = i + 1; j < block.size(); ++j) {
+                    const auto& u = block[j];
+                    if (preserves_nzcv_and_no_call(u)) continue;
+                    if (!may_fault(u) && !u.lock && (u.op == Op::Setcc || u.op == Op::Cmov) &&
+                        map_nzcv_cc(kind, u.cc) >= 0)
+                        continue;
+                    if (!may_fault(u) && defines_status(u.op)) { killed = true; break; }
+                    nzcv_ok = false;
+                    break;
+                }
+                if (nzcv_ok && killed) {
+                    modes[i] = FlagsMode::NzcvOnly;
+                    continue;
+                }
+            }
+            // Check if this is the final full status writer and can be deferred
+            // to ChainState ([x28]) across the block exit.
+            if (defines_status(d.op) && !d.lock &&
+                (d.dst.width == 8 || d.dst.width == 16 || d.dst.width == 32 || d.dst.width == 64)) {
+                bool defer_ok = true;
+                for (std::size_t j = i + 1; j < block.size(); ++j) {
+                    const auto& u = block[j];
+                    if (preserves_nzcv_and_no_call(u)) continue;
+                    if (!may_fault(u) && !u.lock &&
+                        (u.op == Op::Jcc || u.op == Op::Setcc || u.op == Op::Cmov) &&
+                        map_nzcv_cc(kind, u.cc) >= 0)
+                        continue;
+                    defer_ok = false;
+                    break;
+                }
+                if (defer_ok) {
+                    modes[i] = FlagsMode::Defer;
+                    has_deferred_final = true;
+                    deferred_op = d.op;
+                    deferred_bits = d.dst.width;
+                }
+            }
+        }
+        return modes;
+    }
+
 public:
-    std::vector<U> compile(std::span<const Decoded> block) {
-        emit(0xa9bc7bfd); // stp x29,x30,[sp,#-64]!
-        emit(0x910003fd); // mov x29,sp
-        emit(0xa90153f3); // stp x19,x20,[sp,#16]
-        emit(0xa9025bf5); // stp x21,x22,[sp,#32]
-        emit(0xa90363f7); // stp x23,x24,[sp,#48]
-        mov(cpu, 0);
-        mov(frame, 1);
-        for (const auto& d : block) {
-            instruction(d, need_flags(block.subspan(retired + 1)));
+    std::vector<U> compile(std::span<const Decoded> block, bool linked, bool allow_leaf = true) {
+        needs_rflags = block_needs_rflags(block);
+        const auto modes = plan_flags(block);
+        is_leaf = allow_leaf;
+        for (std::size_t i = 0; i < block.size(); ++i) {
+            if (can_call_helper(block[i], modes[i])) { is_leaf = false; break; }
+        }
+        init_reg_cache(block);
+
+        if (linked) {
+            // The marker is part of the serialized block. The dispatcher
+            // consumes it before publishing the aligned ARM64 entry.
+            emit(chain_meta_magic | (needs_rflags ? chain_meta_needs_rflags : 0u));
+        } else {
+            // Standalone calls need an AAPCS64 frame, including a private
+            // ChainState for a final deferred status computation.
+            emit(0xa9b77bfdu);    // 0: stp x29,x30,[sp,#-144]!
+            emit(0x910003fd);            // 1: mov x29,sp
+            stp(19, 20, 31, 16);         // 2
+            stp(21, 22, 31, 32);         // 3
+            stp(23, 24, 31, 48);         // 4
+            stp(25, 26, 31, 64);         // 5
+            stp(27, 28, 31, 80);         // 6
+            add_imm(chain_state, 31, 96);// 7: add x28, sp, #96
+            store(zr, chain_state, 0);   // 8: local ChainState.flag_tag = 0
+            mov(cpu, 0);                 // 9
+            mov(frame, 1);               // 10
+            adr(30, 8);                  // 11: adr x30, wrapper_epilogue (at word 13)
+            const auto to_body = mark(); // 12: b chain_body (patched below)
+            emit(0x14000000);
+
+            // Word 13: wrapper_epilogue
+            if (has_deferred_final) {
+                load(9, chain_state, 0);
+                const auto skip_mat = mark();
+                emit(0xb4000009); // cbz x9, skip_mat
+                mov(aux, 0);      // save retired count in x24
+                load(lhs, chain_state, 8);
+                ldp(rhs, result, chain_state, 16);
+                inline_status(deferred_op, deferred_bits, lhs, rhs, result);
+                mov(0, aux);
+                fix19(skip_mat, mark());
+            }
+            ldp(27, 28, 31, 80);
+            ldp(25, 26, 31, 64);
+            ldp(23, 24, 31, 48);
+            ldp(21, 22, 31, 32);
+            ldp(19, 20, 31, 16);
+            emit(0xa8c97bfd);            // ldp x29,x30,[sp],#144
+            ret();
+            fix26(to_body, mark());
+        }
+        // Entry with x19=Cpu*, x20=Frame*, x28=ChainState*, x30=return PC.
+        if (!is_leaf) mov(saved_lr, 30);
+
+        for (std::size_t i = 0; i < block.size(); ++i) {
+            instruction(block[i], modes[i]);
             ++retired;
         }
+        // A new lowering may introduce a call that the prepass did not
+        // predict. Re-emit with x25 reserved for LR before publishing it.
+        if (is_leaf && calls_helper) return Emitter{}.compile(block,linked,false);
+        flush_all_gprs(false);
         if (!branch(block.back().op)) {
             imm(9, block.back().next);
             store(9, cpu, rip_at);
         }
         imm(0, retired);
-        for (auto at : failures) words[at] |= static_cast<U>(mark() - at);
-        emit(0xa94363f7); // ldp x23,x24,[sp,#48]
-        emit(0xa9425bf5); // ldp x21,x22,[sp,#32]
-        emit(0xa94153f3); // ldp x19,x20,[sp,#16]
-        emit(0xa8c47bfd); // ldp x29,x30,[sp],#64
+        if (!is_leaf) mov(30, saved_lr);
         ret();
+
+        // Cold fault stubs (after RET — never fetched unless a memory access faults).
+        struct EmittedStub {
+            Va rip;
+            std::size_t retired;
+            SavedDirty dirty;
+            std::size_t target;
+        };
+        std::vector<EmittedStub> emitted;
+        for (const auto& site : fault_sites) {
+            std::size_t target = 0;
+            bool found = false;
+            for (const auto& prev : emitted) {
+                if (prev.rip == site.rip && prev.retired == site.retired && prev.dirty == site.dirty) {
+                    target = prev.target;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                target = mark();
+                for (int k = 0; k < site.dirty.count; ++k)
+                    store(site.dirty.host[k], cpu, reg(site.dirty.guest[k]));
+                imm(9, site.rip);
+                store(9, cpu, rip_at);
+                imm(0, site.retired);
+                if (!is_leaf) mov(30, saved_lr);
+                ret();
+                emitted.push_back({site.rip, site.retired, site.dirty, target});
+            }
+            fix19(site.branch_at, target);
+        }
         return std::move(words);
     }
 };
@@ -968,7 +1652,6 @@ const X87Entry* x87_entries() noexcept {
 }
 
 bool supported(const Decoded& d) {
-    // The decoder validates LOCK and restricts it to memory RMW operations.
     if (d.lock && d.dst.kind != Kind::Mem) return false;
     if (d.op == Op::Simd) return vector_gather(d) || neon_supported(d) || neon_fp(d);
     if (d.op == Op::X87) return d.variant < x87::count;
@@ -1006,20 +1689,17 @@ bool supported(const Decoded& d) {
 bool ends_block(const Decoded& d) { return ends_block(d,false); }
 
 bool ends_block(const Decoded& d, bool private_rx) {
-    // POPF can arm single stepping for the very next instruction.
     if (branch(d.op) || d.op == Op::Clflush || d.op == Op::Popf) return true;
-    // A data store cannot modify a private, nonwritable code page.
-    // Always redispatch for writable code and potentially aliased views.
     if (private_rx) return false;
     return d.op == Op::Push || d.op == Op::Pushf ||
         d.op == Op::Enter ||
         (d.dst.kind == Kind::Mem && d.op != Op::Cmp && d.op != Op::Test);
 }
 
-std::vector<std::uint32_t> lower(std::span<const Decoded> block) {
+std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked) {
     if (block.empty()) throw std::logic_error("empty translation");
     if (auto loop = lower_loop(block); !loop.empty()) return loop;
-    return Emitter{}.compile(block);
+    return Emitter{}.compile(block,linked);
 }
 
 } // namespace transmute::win64::jit

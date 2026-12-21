@@ -68,11 +68,12 @@ def guest_stats(program, mode, stderr):
     if (stats["host"] != "arm64" or stats["exit_code"] or stats["fallback"] or
             stats["exceptions"] or stats["cache_rejected"] or not stats["services"] or
             bool(stats["interpreted"]) == jit or bool(stats["jit_instructions"]) != jit or
+            bool(stats["native_links"]) != jit or (jit and stats["native_links"] >= stats["jit_blocks"]) or
             bool(stats["persistent_hits"]) != (mode == "warm") or
             (mode == "cold" and not stats["persistent_stores"]) or
             (program == "node" and jit and not stats["guest_jit_instructions"])):
         raise RuntimeError((mode, {k: v for k, v in stats.items() if k != "cpu"}))
-    keys = ("jit_instructions", "interpreted", "fallback", "jit_blocks", "translations",
+    keys = ("jit_instructions", "interpreted", "fallback", "jit_blocks", "native_links", "translations",
             "guest_jit_instructions", "persistent_hits", "persistent_stores", "services",
             "workers", "code_bytes", "invalidations", "translation_retries")
     return {k: stats[k] for k in keys}
