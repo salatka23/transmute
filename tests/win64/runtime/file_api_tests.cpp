@@ -656,9 +656,15 @@ void hostile_locks(const fs::path& scratch) {
 void hostile_views(const fs::path& scratch) {
     {
         Process p(scratch / "section-domain");
+        p.string(path2,u"Local\\missing\\nested");
+        check(!p("CreateFileMappingW",{invalid,0,4,0,4096,path2}) && p.last == 3,
+              "section in a directory that does not exist");
+        // Local and Global are links in the object namespace, so they nest.
         p.string(path2,u"Local\\Global\\nested");
-        check(!p("CreateFileMappingW",{invalid,0,4,0,4096,path2}) && p.last == 123,
-              "nested section namespace escaped Local");
+        const auto nested = p("CreateFileMappingW",{invalid,0,4,0,4096,path2});
+        p.string(path2,u"Global\\nested");
+        const auto direct = p("OpenFileMappingW",{4,0,path2});
+        check(nested && direct && p("CloseHandle",{nested}) && p("CloseHandle",{direct}), "links in section names");
         p.string(path2,u"Global\\same");
         const auto global = p("CreateFileMappingW",{invalid,0,4,0,4096,path2});
         p.string(path2,u"Local\\same");

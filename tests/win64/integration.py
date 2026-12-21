@@ -115,7 +115,8 @@ def run(runner, image, scratch, signing_wrapper=None):
     expected = EXPECTED[image.stem]
     for engine in ("interp", "jit"):
         with tempfile.TemporaryDirectory(prefix="prefix-", dir=scratch) as root:
-            cmd = [runner, "--engine", engine, "--stats", "--prefix", root, image]
+            cmd = [runner, "--engine", engine, "--stats", "--prefix", root,
+                   "--process-id", "4", image] # both engines must see the same process
             if signing_wrapper:
                 cmd = ["sh", signing_wrapper, runner, scratch, *cmd[1:]]
             env = os.environ.copy()

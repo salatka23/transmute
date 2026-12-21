@@ -29,6 +29,8 @@ public:
     std::optional<std::u16string> class_string(std::u16string_view key,
         std::u16string_view value, bool user) const;
     static bool owns_handle(Va token);
+    // The NT name of an open key, below \REGISTRY. Throws FileError.
+    std::u16string key_path(Va handle) const;
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb = 0);
     void bind_events(Events events);

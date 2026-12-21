@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/host/darwin/process.hpp"
 
 #include <charconv>
 #include <fstream>
@@ -272,6 +273,7 @@ void add_d3d_route(Launch& options, std::string_view spec) {
 int run(int argc, char** argv) {
     Launch options;
     bool show_stats = false, explicit_prefix = false, reboot = false, inspect = false;
+    std::uint32_t process_id{};
     options.prefix = std::filesystem::absolute(argv[0]).parent_path() / "win64-prefix";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -304,6 +306,11 @@ int run(int argc, char** argv) {
             options.prefix = next();
             explicit_prefix = true;
         }
+        else if (arg == "--process-id") {
+            process_id = static_cast<std::uint32_t>(number(next()));
+            if (!process_id || process_id & 3 || process_id > 0xfffc)
+                throw std::runtime_error("--process-id expects a multiple of 4 up to 65532");
+        }
         else if (arg == "--prefix-reboot") reboot = true;
         else if (arg == "--env") options.environment.emplace_back(next());
         else if (arg == "--cwd") options.cwd = next();
@@ -316,7 +323,7 @@ int run(int argc, char** argv) {
         }
         else if (arg == "--d3d") add_d3d_route(options, next());
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] [--network private|host] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] [--process-id N] [--network private|host] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
                          "  --network private  (default) Winsock stays inside this process: loopback only,\n"
                          "                     numeric/localhost names, one loopback adapter, no HTTP\n"
                          "  --network host     guest sockets, DNS, adapters and WinINet/WinHTTP use the\n"
@@ -348,6 +355,7 @@ int run(int argc, char** argv) {
     }
     if (options.image.empty()) throw std::runtime_error("expected a Windows AMD64 executable");
     if (std::error_code error; !std::filesystem::exists(options.prefix,error) && !error) options.new_prefix = true;
+    darwin::begin_launch_tree(process_id);
     Runtime runtime(std::move(options));
     try {
         auto code = runtime.run();

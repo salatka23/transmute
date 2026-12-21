@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/service_table.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
 #include "win64/runtime/fallback_services.hpp"
@@ -61,6 +62,10 @@ Runtime::Runtime(Launch options)
     threads_.bind_ids(ProcessApi::current_id()+1,[this] { return process_.allocate_thread_id(); });
     streams_.bind(file_api_,process_,[this] { return crt_data("_iob"); },
                   [this] { return crt_data("_fmode"); });
+    file_api_.bind_names(threads_.object_names());
+    file_api_.completion_ports().bind_alerts([this] { return threads_.apc_pending(); });
+    process_.bind_names(threads_.object_names());
+    process_.bind_files([this](Va token, bool input) { return file_api_.inherited_stream(token,input); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     file_api_.bind_environment([this](std::u16string_view name) { return env_.get(name); });
@@ -216,6 +221,12 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
         return raise(thread,SehException{code,0,address,{info.begin(),info.end()}});
     };
     t.service = [this](GuestThread& thread) { dispatch(thread); };
+}
+
+Va Runtime::thread_block(unsigned id) {
+    std::lock_guard lock(tls_mutex_);
+    for (const auto teb : tebs_) if (memory_.read<Va>(teb+0x48) == id) return teb;
+    return 0;
 }
 
 void Runtime::request_stop() {
@@ -621,6 +632,7 @@ void Runtime::dispatch(GuestThread& t) {
         }
         return;
     }
+    if (CoreOps::dispatch(*this,service.library,name,call,t)) return;
     std::optional<Va> result;
     if (service.library == "msvcp140.dll") {
         if (StlSync::supports(name))
@@ -719,7 +731,17 @@ void Runtime::dispatch(GuestThread& t) {
     }
     if (!result && Registry::supports(name)) result = registry_.dispatch(name,call,t.cpu.gs_base);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
-    if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
+    if (!result && FileApi::supports(name)) {
+        result = file_api_.dispatch(name,call);
+        // An alerted completion wait runs the queued APCs before it returns.
+        const bool alerted = name == "GetQueuedCompletionStatusEx" ? !*result && call.error() == 192 :
+                             name == "NtRemoveIoCompletionEx" && *result == 0xc0;
+        if (alerted) {
+            const auto error = call.error();
+            threads_.test_alert(call);
+            call.error(error);
+        }
+    }
     // Rarely used CRT services come last: the hot handlers above never scan their tables.
     if (!result) result = crt_extra_api(name,call,t,service.library);
     if (!result && cxx_support_api(name,call,t,service.library)) return; // completes or raises itself

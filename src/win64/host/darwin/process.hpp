@@ -26,6 +26,10 @@ namespace darwin {
 std::optional<std::u16string> inherited_environment();
 int inherited_image_descriptor();
 std::uint32_t guest_process_id();
+// Give a runner that was not started by a guest its process ID. Without this
+// call the ID is 1.
+// `id` 0: choose a new one.
+void begin_launch_tree(std::uint32_t id = 0);
 std::uint32_t guest_parent_id();
 
 // IDs are private to one launch tree. The first spawn shares an
@@ -41,7 +45,7 @@ public:
 private:
     std::mutex mutex_;
     int fd_{-1};
-    std::uint32_t next_{3}; // Root PID 1 and primary TID 2.
+    std::uint32_t next_{};
     std::uint32_t reserve(unsigned count);
 };
 
@@ -71,6 +75,7 @@ public:
 
 private:
     friend class Child;
+    friend class PipeDirectory;
     Pipe(int fd, bool readable, bool duplex = false)
         : fd_(fd), readable_(readable), writable_(duplex || !readable) {}
     int fd_;
@@ -82,6 +87,7 @@ private:
 struct Redirect {
     Pipe::Ptr pipe;
     int standard = -1; // select an existing stdio stream, or -1 for /dev/null
+    std::shared_ptr<File> file; // shares its position with the child
 };
 
 class Child {

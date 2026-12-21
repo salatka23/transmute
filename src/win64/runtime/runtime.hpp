@@ -112,6 +112,9 @@ public:
 
 private:
     friend struct MsvcpOps;
+    friend struct CoreOps; // service_table.hpp
+    std::map<std::string,std::shared_ptr<void>,std::less<>> core_state_; // private to each service file
+    std::mutex core_mutex_;
     struct Module {
         std::string name;
         std::u16string path;
@@ -240,6 +243,7 @@ private:
     std::optional<Va> tls_api(std::string_view name, Call& call, GuestThread& thread);
     void environment();
     void setup_thread(GuestThread& thread, unsigned id);
+    Va thread_block(unsigned id); // the TEB of a live thread
     void setup_tls(Va teb, Module& module);
     void activate(GuestThread& thread, Module& module);
     void discard_module(Va base);

@@ -154,6 +154,7 @@ private:
     std::mutex mutex_;
     std::map<Va,Apartment> apartments_;
     std::uint64_t next_apartment_{},mta_{};
+    unsigned mta_usage_{}; // CoIncrementMTAUsage cookies that keep the MTA alive
     std::map<Va,Server> servers_; // one loader reference per in-process module
     std::map<unsigned,std::shared_ptr<Registration>> registrations_;
     unsigned next_cookie_{1}, server_references_{};

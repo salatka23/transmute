@@ -41,7 +41,8 @@ using Failure = ThreadFailure;
 struct Stop {};
 using Terminated = ThreadTerminated;
 
-enum class Kind { Thread, Event, Mutex, Semaphore, Timer, External };
+// Opaque objects are never signaled and carry another service's data.
+enum class Kind { Thread, Event, Mutex, Semaphore, Timer, External, Opaque };
 
 struct Object {
     explicit Object(Kind kind) : kind(kind) {
@@ -49,6 +50,11 @@ struct Object {
     }
     Kind kind;
     std::function<bool()> external;
+    ObjectType type{};
+    std::shared_ptr<void> payload;
+    std::u16string path; // in the object namespace
+    Word pulses{}, pulse_tokens{}, waiting{}; // PulseEvent and the threads it can release
+    bool alerted{};
     Word count{}, maximum{};
     bool manual{}, abandoned{};
     Identity owner;
@@ -92,6 +98,7 @@ struct Object {
         if (kind == Kind::External) return external();
         if (kind == Kind::Mutex) return !count || owner == self;
         if (kind == Kind::Thread) return completed;
+        if (kind == Kind::Opaque) return false;
         return count != 0;
     }
 
@@ -110,6 +117,7 @@ struct Object {
             break;
         case Kind::Thread:
         case Kind::External:
+        case Kind::Opaque:
             break;
         }
         return false;
@@ -129,7 +137,10 @@ Word security_flags(Call& call) {
     const auto address = call.arg(0);
     if (!address) return 0;
     if (call.memory.read<Word>(address) < 24) throw Failure{invalid_parameter};
-    if (call.memory.read<Va>(address+8)) throw Failure{50};
+    // Every guest object belongs to the one guest account, so a descriptor
+    // only has to be well formed; it grants nothing further.
+    if (const auto descriptor = call.memory.read<Va>(address+8);
+        descriptor && call.memory.read<std::uint8_t>(descriptor) != 1) throw Failure{1338};
     return call.memory.read<Word>(address+16) ? inherit : 0;
 }
 
@@ -177,7 +188,7 @@ struct ThreadApi::Impl {
     std::mutex mutex;
     std::condition_variable changed;
     std::map<Va, Entry> handles;
-    std::map<std::u16string, std::weak_ptr<Object>> names;
+    ObjectNames names;
     std::list<std::thread> workers;
     std::map<Identity, Handle> active;
     // Register before launch so ExitThread observes a just-created or
@@ -696,6 +707,56 @@ struct ThreadApi::Impl {
         return result;
     }
 
+    static ObjectType type_of(Kind kind) {
+        switch (kind) {
+        case Kind::Thread: return ObjectType::Thread;
+        case Kind::Event: return ObjectType::Event;
+        case Kind::Mutex: return ObjectType::Mutant;
+        case Kind::Semaphore: return ObjectType::Semaphore;
+        case Kind::Timer: return ObjectType::Timer;
+        default: return ObjectType::None;
+        }
+    }
+
+    // The rendezvous partners of a keyed event.
+    struct Partner { bool release{}, met{}; };
+    std::map<std::pair<const void*,Va>, std::list<Partner*>> partners;
+
+    bool meet(Lock& lock, const void* event, Va key, bool release, Word milliseconds) {
+        const auto place = std::pair{event,key};
+        auto& queue = partners[place];
+        for (auto it = queue.begin(); it != queue.end(); ++it)
+            if ((*it)->release != release) {
+                (*it)->met = true;
+                queue.erase(it);
+                if (queue.empty()) partners.erase(place);
+                changed.notify_all();
+                return true;
+            }
+        Partner self{release};
+        queue.push_back(&self);
+        const auto leave = [&] {
+            if (self.met) return;
+            auto& list = partners[place];
+            list.remove(&self);
+            if (list.empty()) partners.erase(place);
+        };
+        try { wait(lock, milliseconds, [&] { return self.met; }); }
+        catch (...) { leave(); throw; }
+        leave();
+        return self.met;
+    }
+
+    // Release the threads that wait now, one for an automatic event, and
+    // leave the event nonsignaled.
+    void pulse(const Handle& object) {
+        object->count = 0;
+        if (!object->waiting) return;
+        ++object->pulses;
+        object->pulse_tokens = object->manual ? UINT32_MAX : std::min(object->waiting,object->pulse_tokens+1);
+        changed.notify_all();
+    }
+
     Va named(string_view name, Call& call) {
         const bool open = name.starts_with("Open");
         const bool extended = name.ends_with("ExW") || name.ends_with("ExA");
@@ -709,19 +770,20 @@ struct ThreadApi::Impl {
         const auto flags = open ? Word(call.arg(1) != 0) : security_flags(call);
         const auto rights = open ? Word(call.arg(0)) : extended ? Word(call.arg(kind == Kind::Semaphore ? 5 : 3))
                                                                 : UINT32_MAX;
+        std::u16string path;
         if (!key.empty()) {
-            const auto existing = names.find(key);
-            if (existing != names.end()) {
-                if (const auto object = existing->second.lock()) {
-                    if (object->kind != kind) throw Failure{invalid_handle};
-                    if (!open) call.error(183); // ERROR_ALREADY_EXISTS
-                    return insert(object,rights,flags);
-                }
-                names.erase(existing);
+            const auto existing = names.find_win32(key);
+            if (existing.status) throw Failure{ObjectNames::win32_error(existing.status)};
+            if (existing.type != ObjectType::None) {
+                if (existing.type != type_of(kind)) throw Failure{invalid_handle};
+                if (!open) call.error(183); // ERROR_ALREADY_EXISTS
+                return insert(std::static_pointer_cast<Object>(existing.object),rights,flags);
             }
+            path = existing.path;
         }
         if (open) throw Failure{2};
         const auto object = std::make_shared<Object>(kind);
+        object->type = type_of(kind);
         if (kind==Kind::Timer) {
             object->timer=std::make_unique<Object::Timer>();
             object->timer->id=next_timer_id++;
@@ -737,8 +799,9 @@ struct ThreadApi::Impl {
             if (!object->maximum || object->maximum > 0x7fffffffu || object->count > object->maximum)
                 throw Failure{invalid_parameter};
         }
-        if (!key.empty()) {
-            names.emplace(key, object);
+        if (!path.empty()) {
+            names.insert(path, object->type, object);
+            object->path = std::move(path);
             call.error(0);
         }
         return insert(object,rights,flags);
@@ -763,6 +826,7 @@ struct ThreadApi::Impl {
         case Kind::Thread:
         case Kind::Timer:
         case Kind::External:
+        case Kind::Opaque:
             throw Failure{invalid_handle};
         }
         changed.notify_all();
@@ -784,7 +848,20 @@ struct ThreadApi::Impl {
                     Call* alertable = nullptr) {
         const auto task = alertable ? self() : Handle{};
         const auto key = std::this_thread::get_id();
-        auto ready = [&](const Handle& obj) { return obj->ready(key); };
+        // A pulse during this wait counts even though the event is reset.
+        std::array<Word, 64> pulses;
+        for (std::size_t i = 0; i < objects.size(); ++i) {
+            pulses[i] = objects[i]->pulses;
+            ++objects[i]->waiting;
+        }
+        struct Leave {
+            std::span<const Handle> objects;
+            ~Leave() { for (const auto& object : objects) --object->waiting; }
+        } leave{objects};
+        const auto pulsed = [&](const Handle& obj) {
+            return obj->pulses != pulses[std::size_t(&obj-objects.data())] && obj->pulse_tokens;
+        };
+        auto ready = [&](const Handle& obj) { return obj->ready(key) || pulsed(obj); };
         const auto available = [&] {
             if (task && !task->apcs.empty()) return true;
             return all ? std::all_of(objects.begin(), objects.end(), ready)
@@ -798,6 +875,11 @@ struct ThreadApi::Impl {
         Word result = 0;
         for (Word i = 0; i < objects.size(); ++i) {
             if (!all && !ready(objects[i])) continue;
+            if (!objects[i]->ready(key)) { // released by a pulse
+                if (!objects[i]->manual) --objects[i]->pulse_tokens;
+                if (!all) return i;
+                continue;
+            }
             const auto abandoned = objects[i]->acquire(key);
             if (!all) return (abandoned ? wait_abandoned : 0) + i;
             if (abandoned && !result) result = wait_abandoned + i;
@@ -1100,9 +1182,10 @@ struct ThreadApi::Impl {
         if (name=="SetWaitableTimer" || name=="SetWaitableTimerEx" || name=="CancelWaitableTimer")
             return set_timer(name,call);
         if (name.starts_with("Create") || name.starts_with("Open")) return named(name, call);
-        if (name == "SetEvent" || name == "ResetEvent") {
+        if (name == "SetEvent" || name == "ResetEvent" || name == "PulseEvent") {
             const auto obj = get(call.arg(0), Kind::Event, 2);
-            if (name == "SetEvent") signal(obj);
+            if (name == "PulseEvent") pulse(obj);
+            else if (name == "SetEvent") signal(obj);
             else obj->count = 0;
             return 1;
         }
@@ -1161,6 +1244,121 @@ unsigned ThreadApi::virtual_processor(unsigned current) {
     if (task->ideal < 8 && (task->affinity & (Va{1} << task->ideal))) return task->ideal;
     if (current < 8 && (task->affinity & (Va{1} << current))) return current;
     return std::countr_zero(task->affinity);
+}
+
+ObjectNames& ThreadApi::object_names() { return impl_->names; }
+
+Va ThreadApi::create_object(const ObjectRequest& request) {
+    Lock lock(impl_->mutex);
+    impl_->check_stop();
+    const auto kind = request.type == ObjectType::Event ? Kind::Event : request.type == ObjectType::Mutant ? Kind::Mutex :
+                      request.type == ObjectType::Semaphore ? Kind::Semaphore : Kind::Timer;
+    const auto object = std::make_shared<Object>(kind);
+    object->type = request.type;
+    object->manual = request.manual;
+    object->maximum = request.maximum;
+    if (kind == Kind::Timer) {
+        object->timer = std::make_unique<Object::Timer>();
+        object->timer->id = impl_->next_timer_id++;
+    } else if (kind == Kind::Mutex) {
+        if (request.count) object->acquire(std::this_thread::get_id());
+    } else object->count = request.count;
+    if (!request.path.empty()) {
+        if (!impl_->names.insert(request.path,request.type,object)) throw Failure{183};
+        object->path = request.path;
+    }
+    return impl_->insert(object,request.access,request.flags);
+}
+
+Va ThreadApi::open_object(ObjectType, std::shared_ptr<void> object, unsigned access, unsigned flags) {
+    Lock lock(impl_->mutex);
+    impl_->check_stop();
+    return impl_->insert(std::static_pointer_cast<Object>(object),access,flags);
+}
+
+Va ThreadApi::insert_payload(const ObjectRequest& request, std::shared_ptr<void> payload) {
+    Lock lock(impl_->mutex);
+    impl_->check_stop();
+    const auto object = std::make_shared<Object>(Kind::Opaque);
+    object->type = request.type;
+    object->payload = std::move(payload);
+    object->path = request.path;
+    if (!request.path.empty() && !impl_->names.insert(request.path,request.type,object,request.target)) throw Failure{183};
+    return impl_->insert(object,request.access,request.flags);
+}
+
+std::optional<ThreadApi::ObjectInfo> ThreadApi::object_info(Va handle) {
+    Lock lock(impl_->mutex);
+    Entry entry;
+    if (handle == current_thread) entry.object = impl_->self();
+    else if (const auto it = impl_->handles.find(handle); it != impl_->handles.end()) entry = it->second;
+    else return std::nullopt;
+    const auto& object = *entry.object;
+    ObjectInfo info{object.kind == Kind::Thread ? ObjectType::Thread : object.type,object.path,entry.object,object.payload,
+                    entry.access,entry.flags,0,object.manual,object.abandoned,false,int(object.count),object.maximum,object.id};
+    for (const auto& [token,other] : impl_->handles) info.handles += other.object == entry.object;
+    if (object.timer && object.timer->due != time::Deadline::max())
+        info.remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            object.timer->due-time::Deadline::clock::now()).count()/100;
+    if (object.kind == Kind::Mutex) {
+        info.count = 1-int(object.count);
+        info.owned = object.count && object.owner == std::this_thread::get_id();
+        const auto it = impl_->active.find(object.owner);
+        if (object.count) info.thread = it == impl_->active.end() ? impl_->main->id : it->second->id;
+    }
+    return info;
+}
+
+bool ThreadApi::keyed_event(const std::shared_ptr<void>& event, Va key, bool release, unsigned milliseconds) {
+    Lock lock(impl_->mutex);
+    impl_->check_stop();
+    return impl_->meet(lock,event.get(),key,release,milliseconds);
+}
+
+bool ThreadApi::alert(unsigned thread) {
+    Lock lock(impl_->mutex);
+    const auto it = impl_->live.find(thread);
+    if (it == impl_->live.end()) return false;
+    it->second->alerted = true;
+    impl_->changed.notify_all();
+    return true;
+}
+
+bool ThreadApi::wait_alert(unsigned milliseconds) {
+    Lock lock(impl_->mutex);
+    impl_->check_stop();
+    const auto task = impl_->self();
+    return impl_->wait(lock,milliseconds,[&] { return task->alerted; }) && std::exchange(task->alerted,false);
+}
+
+bool ThreadApi::queue_apc(Va thread, Va callback, std::span<const Va> arguments) {
+    Lock lock(impl_->mutex);
+    const auto task = impl_->get(thread,Kind::Thread,0x10);
+    if (task->completed) return false;
+    if (task->apcs.size()+task->reserved_apcs >= 16384) throw Failure{8};
+    Object::Apc apc{callback,{},unsigned(std::min<std::size_t>(arguments.size(),3))};
+    std::copy_n(arguments.begin(),apc.count,apc.arguments.begin());
+    task->apcs.push_back(apc);
+    impl_->changed.notify_all();
+    return true;
+}
+
+bool ThreadApi::apc_pending() const {
+    Lock lock(impl_->mutex);
+    return !impl_->self()->apcs.empty();
+}
+
+bool ThreadApi::test_alert(Call& call) {
+    Lock lock(impl_->mutex);
+    const auto task = impl_->self();
+    if (task->apcs.empty()) return false;
+    impl_->deliver(lock,call,task);
+    return true;
+}
+
+unsigned ThreadApi::thread_id() {
+    Lock lock(impl_->mutex);
+    return impl_->self()->id;
 }
 
 ThreadApi::~ThreadApi() {
@@ -1356,7 +1554,7 @@ bool ThreadApi::supports(string_view name) {
         "CreateWaitableTimerA", "CreateWaitableTimerW", "CreateWaitableTimerExA", "CreateWaitableTimerExW",
         "OpenWaitableTimerA", "OpenWaitableTimerW", "SetWaitableTimer", "SetWaitableTimerEx", "CancelWaitableTimer",
         "CreateEventA", "CreateEventW", "CreateEventExA", "CreateEventExW", "OpenEventA", "OpenEventW",
-        "SetEvent", "ResetEvent", "CreateSemaphoreA", "CreateSemaphoreW", "OpenSemaphoreA",
+        "SetEvent", "ResetEvent", "PulseEvent", "CreateSemaphoreA", "CreateSemaphoreW", "OpenSemaphoreA",
         "OpenSemaphoreW", "CreateSemaphoreExA", "CreateSemaphoreExW", "ReleaseSemaphore",
         "CreateMutexA", "CreateMutexW", "CreateMutexExA", "CreateMutexExW", "OpenMutexA", "OpenMutexW",
         "ReleaseMutex", "WaitForSingleObject", "WaitForSingleObjectEx", "WaitForMultipleObjects",
@@ -1385,7 +1583,10 @@ std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
         impl_->check_stop();
         if (ThreadPool::supports(name)) {
             ThreadPool::Ready source;
-            if (impl_->external_wait && (name == "RegisterWaitForSingleObject" || name == "SetThreadpoolWait") &&
+            const bool wait = name == "RegisterWaitForSingleObject" || name.starts_with("SetThreadpoolWait");
+            // The pseudo handle of this process is never signaled.
+            if (wait && call.arg(1) == ~Va{}) source = [] { return false; };
+            else if (impl_->external_wait && wait &&
                 call.arg(1) && !owns(call.arg(1))) source = impl_->wait_handle(lock,call.arg(1))->external;
             return impl_->pool.dispatch(lock,name,call,std::move(source));
         }

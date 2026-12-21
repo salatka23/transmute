@@ -324,7 +324,19 @@ void invalid_images() {
     Memory memory;
     auto fixed = valid;
     put(fixed, dirs + 5 * 8, Va{0});
+    {
+        // No relocation directory, but not marked as stripped: the image has
+        // no fixups, so it may move and its bytes stay as they are.
+        const auto movable = PeImage::parse(fixed);
+        check(movable.relocatable(), "image without fixups is movable");
+        movable.map(memory, preferred + 0x10000);
+        check(memory.read<Va>(preferred + 0x13000) == preferred + 0x1000, "fixup applied without a table");
+        memory.unmap(preferred + 0x10000, movable.size());
+    }
+    // IMAGE_FILE_RELOCS_STRIPPED: only the preferred base is acceptable.
+    put(fixed, coff + 18, static_cast<std::uint16_t>(fixed[coff + 18] | fixed[coff + 19] << 8 | 1));
     const auto image = PeImage::parse(fixed);
+    check(!image.relocatable(), "stripped image is fixed");
     reject([&] { image.map(memory, preferred + 1); }, "base");
     reject([&] { image.map(memory, preferred + 0x10000); }, "relocat");
     check(!memory.mapped(preferred + 0x10000), "failed map leaked memory");
