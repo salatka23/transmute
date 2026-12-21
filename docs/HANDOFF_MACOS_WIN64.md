@@ -215,7 +215,9 @@ ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on
   The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
 - **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 237 units, about 85 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
 
-Current baseline, with all of the above merged (Win32 core, built-in Direct3D 9, the real-app blockers, and the Vulkan window-system exports): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 110 failed, 152 stopped at a missing service, 114 crashed and 2 timed out; 4,368,947 checks executed and 498,977 failed. Wine's vulkan unit now runs 1,208 checks instead of stopping at `vkCreateWin32SurfaceKHR`, and `d3d9_test` runs all four units to the end.
+Current baseline, after `feat/kernel-jobs` (jobs, debugging, loader and thread services, crypt32, secur32 and Winsock; see [that section](#kernel-crypt32-sspi-and-winsock-featkernel-jobs)): 222 programs load (116 do not) with 605 units: 95 clean, 137 skipped, 128 failed, 127 stopped at a missing service, 114 crashed and 4 timed out; 4,386,841 checks executed and 503,670 failed. Under two loaded workers `vulkan-1_test:vulkan` sometimes dies with a host SIGSEGV and `d3d9_test:visual` sometimes crashes at its start. Both pass when re-run alone, so vulkan is listed as flaky and the visual entry records the stable run.
+
+Previous baseline, with all of the above merged (Win32 core, built-in Direct3D 9, the real-app blockers, and the Vulkan window-system exports): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 110 failed, 152 stopped at a missing service, 114 crashed and 2 timed out; 4,368,947 checks executed and 498,977 failed. Wine's vulkan unit now runs 1,208 checks instead of stopping at `vkCreateWin32SurfaceKHR`, and `d3d9_test` runs all four units to the end.
 
 Baseline after the Win32 core work on `feat/win32-core` alone: WinRT strings, activation-context lookups, NT counted strings and SIDs, WinEvent hooks, shlwapi text, URL and path services, `SHGetDesktopFolder`, bind contexts and the running object table, RPC UUIDs, UTF-7, and the runner-fault fixes below. All 338 programs, two workers:
 
@@ -230,7 +232,7 @@ Baseline after the Win32 core work on `feat/win32-core` alone: WinRT strings, ac
 - **Checks.** 3,979,977 executed and 494,270 failed (was 1,063,754 and 250,734). Units that now run to completion account for the new checks: `ntdll:unwind` (334,422 checks, 90 failed; it used to stop with "unwind data outside image"), `kernel32:path` (202,536 checks, 99,377 failed), `kernel32:codepage` (263,345 failures down to 238) and `kernel32:format_msg`.
 - **Runner errors fixed.** `unterminated guest string` in kernel32 `codepage` and `format_msg` and kernelbase `path`; the guest fault in kernel32 `fiber` (a thread ending on a fiber freed the fiber's stack); and `debugger`, which now reaches `WaitForDebugEvent`. kernel32 `loader` and `thread` still crash. kernelbase `path` crashes in the test after an activation-context call fails.
 - **Top missing services:** `LoadTypeLib` 3, `QuerySecurityPackageInfoA` 3, then 2 each for `CertAddEncodedCertificateToStore`, `CryptEncodeObjectEx`, `BeginPath`, `ImmDisableIME`, `WaitForDebugEvent`, `NtQueryObject`, `CreateILockBytesOnHGlobal`, `StgCreateDocfile`, `RpcStringBindingComposeA`, `SetupOpenInfFileA` and `WinHttpSetStatusCallback`.
-- **Known disagreement.** In `ntdll:unwind`, `RtlAddFunctionTable` succeeds on Windows for unaligned, empty and repeated tables, and `RtlAddGrowableFunctionTable` accepts tables that `function_tables.cpp` rejects. The owned fixture `tests/win64/corpus/function_tables.c` asserts the stricter behaviour, so the two must be reconciled together.
+- **Resolved disagreement.** In `ntdll:unwind`, `RtlAddFunctionTable` succeeds on Windows for unaligned, empty and repeated tables. `function_tables.cpp` and its fixture now agree with Windows (`feat/kernel-jobs`). `RtlAddGrowableFunctionTable` keeps its sorted-entry rule.
 
 Previous baseline, after merging the GUI, CRT, network, graphics and Direct3D work and binding combase to the ole32 COM services: 119 programs did not load; 219 programs had 589 units (51 clean, 134 skipped, 54 failed, 246 missing service, 102 crash, 2 timeout); 1,063,754 checks executed and 250,734 failed.
 
@@ -269,12 +271,16 @@ Two runtime gaps blocked the harness itself and are fixed here: `kernel32/ntdll!
 
 | | Private (default) | Host |
 |---|---|---|
-| Sockets | TCP and UDP over IPv4 inside one runtime (`loopback.cpp`). Blocking and non-blocking, `select`, `WSAPoll`, `WSAEventSelect`/`WSAEnumNetworkEvents` with kernel events, socket options and `WSAIoctl` | Darwin sockets (`host_sockets.cpp`). TCP and UDP over IPv4 and IPv6, everything in the private column, plus overlapped `WSASend`/`WSARecv`, IOCP and completion modes, APCs, `AcceptEx`, `ConnectEx`, `DisconnectEx` and `GetAcceptExSockaddrs` through `SIO_GET_EXTENSION_FUNCTION_POINTER`. `errno` values map to WSA errors |
+| Sockets | TCP and UDP over IPv4 inside one runtime (`loopback.cpp`). Blocking and non-blocking, `select`, `WSAPoll`, `WSAEventSelect`/`WSAEnumNetworkEvents` with kernel events, `WSAAsyncSelect` window messages, socket options and `WSAIoctl`. Wildcard (`INADDR_ANY`) binds share the loopback port space (see below). `WSARecvMsg`, `WSASendMsg` and `WSAPoll` are also reachable through `SIO_GET_EXTENSION_FUNCTION_POINTER` | Darwin sockets (`host_sockets.cpp`). TCP and UDP over IPv4 and IPv6, everything in the private column, plus overlapped `WSASend`/`WSARecv`, IOCP and completion modes, APCs, `AcceptEx`, `ConnectEx`, `DisconnectEx`, `GetAcceptExSockaddrs`, `WSARecvMsg`, `WSASendMsg` and `WSAPoll` through `SIO_GET_EXTENSION_FUNCTION_POINTER`. `errno` values map to WSA errors |
 | Names (`resolver.cpp`) | Numeric hosts, `localhost` and the guest host name `TRANSMUTE`. Anything else returns `WSAHOST_NOT_FOUND` | The macOS resolver. `getaddrinfo`/`GetAddrInfoW`, `getnameinfo`, `gethost*`, `getserv*`, `getproto*` and `inet_*` results live in guest heap memory |
 | IP Helper (`interfaces.cpp`) | One loopback interface, 127.0.0.1/8, LUID `0x18000000000000`, index 1 | `getifaddrs` interfaces with MACs, MTUs and counters. Gateways come from the PF_ROUTE default routes and DNS servers from `/etc/resolv.conf`. `GetBestRoute2` asks the host stack which source address a UDP socket would use |
 | WinINet and WinHTTP (`http_client.cpp`) | Requests fail with `ERROR_INTERNET_NAME_NOT_RESOLVED` (12007), or `ERROR_INTERNET_CANNOT_CONNECT` (12029) for loopback hosts | Synchronous HTTP/1.1 with redirects, chunked bodies, uploads, header queries and timeouts. HTTPS uses Network.framework, and `SecTrust` checks the server against the macOS trust store. Certificate errors map to `ERROR_INTERNET_INVALID_CA`/`SEC_CERT_*` or `ERROR_WINHTTP_SECURE_FAILURE`, and security flags relax them |
 
-crypt32 system stores open empty (`cert_store.cpp`). Python therefore starts, but OpenSSL programs that load Windows roots cannot verify servers. `SSL_CERT_FILE` with a PEM bundle is the workaround.
+crypt32 system stores (`ROOT`, `CA`, `MY`, …) open empty (`cert_store.cpp`). Python therefore starts, but OpenSSL programs that load Windows roots cannot verify servers. `SSL_CERT_FILE` with a PEM bundle is the workaround.
+
+`WSAConnectByNameA/W` resolves through the active resolver and connects to the first address that accepts. `WSALookupServiceBegin/Next/End` validate their arguments and enumerate nothing. `WSARecvMsg` runs as `WSARecvFrom` and always returns an empty control buffer, so `IP_PKTINFO` is not reported. `getaddrinfo` accepts `[v6]` and `[v6]:port` literals.
+
+**Private wildcard binds.** The private namespace has exactly one interface, 127.0.0.1. A bind to 0.0.0.0 succeeds and the socket listens or receives on that port of the loopback port space, so the only traffic it can see comes from guest sockets in the same runtime. No host socket is opened, so isolation is unchanged. `getsockname` reports 0.0.0.0 until the socket is connected, as Windows does for a wildcard bind. Specific addresses other than 127.0.0.1 still fail with `WSAEADDRNOTAVAIL`, and IPv6 sockets fail with `WSAEAFNOSUPPORT`, so dual-stack programs such as DDNet fall back to IPv4.
 
 Tests:
 
@@ -286,11 +292,11 @@ Servers bind 127.0.0.1 or ::1 only. Run these tests outside any sandbox that blo
 
 Gaps:
 
-- Private sockets have no overlapped I/O or IOCP. libuv (node) and other completion-based runtimes need host mode.
+- Private sockets have no overlapped I/O or IOCP. libuv (node) and other completion-based runtimes need host mode. Blocking Winsock calls are not alertable: a queued APC does not run while `accept` or `recv` waits (Wine's `ws2_32:sock` times out in `test_accept` for this reason).
 - No AFD (`\Device\Afd` `IOCTL_AFD_POLL`), which tokio/mio uses. uv also stops earlier: its interpreter query fails with "Access denied".
-- No `WSAAsyncSelect` (ordinal 101), `WSADuplicateSocket`, raw sockets, multicast group options, or the `Notify*Change` callbacks.
+- No `WSADuplicateSocket`, raw sockets, multicast group options, `IP_PKTINFO` control data, or the `Notify*Change` callbacks.
 - WinINet/WinHTTP: no asynchronous sessions, proxies, authentication schemes, cookies, cache or FTP.
-- No SSPI/Schannel, and crypt32 has no certificates.
+- No Schannel (TLS through SSPI) or Kerberos; secur32 offers Negotiate and NTLM only (see below). crypt32 has no trusted roots and does not fetch AIA issuers or revocation data.
 
 ## Reproducible checkpoints
 
@@ -668,7 +674,7 @@ Results at the head of the branch. "Before" is the first blocker on `main` at `d
 | Neovim (`--headless +qa`, `--version`, `-l` with pcall and JSON) | `strtoimax` | exit 0 |
 | Everything | stays in the tray | same (expected) |
 | PuTTY, SumatraPDF | exit 0 | exit 0 (35 and 29 windows) |
-| rufus | load failure (`.pdata`) | its UPX stub needs about 47 missing imports (setupapi `CM_*`, volume mount points, `CryptMsg*`, `SetWinEventHook`); exit 0x50000 |
+| rufus | load failure (`.pdata`) | its UPX stub needs about 47 missing imports (setupapi `CM_*`, volume mount points, `CryptMsg*`, `SetWinEventHook`); exit 0x50000. On `feat/kernel-jobs` every import binds, the elevation and signature checks pass, and the main dialog fails only because `Riched20` is missing (see below) |
 | pandoc (`--version`, Markdown to HTML) | new | exit 0 |
 | MinGit (`--version`, `init`, `status`) | new | exit 0 |
 | ninja, CMake, gh, Hugo, Python 3.13, sqlite3 | new | exit 0 |
@@ -684,12 +690,73 @@ After merging with the Win32 core and Direct3D 9 work, the programs that waited 
 Games, from `artifacts/win64/games/run/P/Apps` cloned into a scratch prefix:
 
 - **Godot 4.3 GL:** exit 0, 2 presents.
-- **Godot's console wrapper:** exit 255. `SetInformationJobObject(JobObjectAssociateCompletionPortInformation)` fails with 50. It needs job completion ports that post `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`.
+- **Godot's console wrapper:** was exit 255 because `SetInformationJobObject(JobObjectAssociateCompletionPortInformation)` failed with 50. On `feat/kernel-jobs` it runs its child and exits 0 (`--headless --version` prints `4.3.stable.official.77dcf97d8`).
 - **Chocolate Doom:** libgomp and `_ismbblead` load. It reaches the game loop, but SDL's renderer reports a 0×0 texture limit (Direct3D 9). The close event opens its quit prompt.
 - **GZDoom:** "Could not load riched20.dll". There is no RichEdit control.
 - **DDNet:**
-  - The default private network refuses its 0.0.0.0 UDP bind (`loopback.cpp`), so DDNet reports that it could not open the network client.
+  - The default private network refused its 0.0.0.0 UDP bind (`loopback.cpp`), so DDNet reported that it could not open the network client. Since `feat/kernel-jobs` the bind succeeds: DDNet opens its IPv4 client sockets, creates a Vulkan 1.1 context and enters its main loop; master-server lookups fail as they should offline.
   - With `--network host` it creates a Vulkan context and stops at `vkGetPhysicalDeviceSurfaceSupportKHR` (graphics worker).
+
+## Kernel, crypt32, SSPI and Winsock (`feat/kernel-jobs`)
+
+This branch covers process control, the security libraries and Winsock. Its owned fixtures are `win64_compat_process` (jobs, completion messages and debug events) and `win64_compat_crypto` (certificates, DPAPI, an NTLM handshake with signing and sealing, and `WSAAsyncSelect`/`WSARecvMsg`). Both run on both engines.
+
+| Area | Change |
+|---|---|
+| Jobs (`jobs.cpp`) | Limits, accounting, the process ID list, UI restrictions, end-of-job time, CPU rate and completion filters, each stored and queried with its documented length. A completion port association posts `JOB_OBJECT_MSG_NEW_PROCESS`, `EXIT_PROCESS`, `ABNORMAL_EXIT_PROCESS` and `ACTIVE_PROCESS_ZERO`. `KILL_ON_JOB_CLOSE`, breakaway and `PROC_THREAD_ATTRIBUTE_JOB_LIST` are honoured. Jobs are process-local: children report to them through `Child::on_exit`, but named jobs are not shared between runtimes |
+| Debugging | `CreateProcess(DEBUG_PROCESS)`, `DebugActiveProcess(Stop)`, `WaitForDebugEvent`, `ContinueDebugEvent`, `DebugBreakProcess` and `DebugSetProcessKillOnExit` for child runners. The debugger sees `CREATE_PROCESS`, a breakpoint and `EXIT_PROCESS`. A debuggee is held at its start gate until the breakpoint is continued. There are no thread, DLL or exception events from inside a child, and `ReadProcessMemory` on a child is not supported |
+| Loader, threads | `DONT_RESOLVE_DLL_REFERENCES`, PE images with unaligned `SizeOfImage` or headers, and `PEB->Ldr` with all three module lists. `Ldr*` services, `NtQueryInformationThread`/`NtSetInformationThread`. `kernel32:thread` runs to completion |
+| Function tables | `RtlAddFunctionTable` only records a table, as Windows does: unaligned, empty, unsorted, overlapping and repeated registrations succeed, and lookups take the first registered table that covers the PC |
+| Elevation | A main image whose manifest asks for `requireAdministrator` or `highestAvailable` runs as if consent was given. The token reports `TokenElevationTypeFull` and lists `BUILTIN\Administrators`; otherwise it is the limited default. Nothing on the host changes. `RegLoadKey` still fails with 1314 |
+| kernel32, setupapi, shell | Volume enumeration (A), `DefineDosDevice`, mount points, `GetOverlappedResultEx`, `EnumUILanguages`, `SetThreadUILanguage`, `NtRemoveIoCompletion`/`NtSetIoCompletion`. setupapi device classes enumerate empty, and the `CM_*` tree has only its root. `SHChangeNotifyRegister` and `SHCreateDirectoryEx`. Resource data may lie outside the resource directory (UPX) |
+| CSP (`random.cpp`, `digest.cpp`) | `CryptContextAddRef`, `CryptGetProvParam`, `CryptGetUserKey`, RSA public `CryptImportKey`, `CryptVerifySignature` (Security.framework). Private-key generation, export and signing fail with documented NTE codes |
+
+### crypt32
+
+`der.cpp` reads and writes X.690 DER. `crypt32_codec.cpp` maps the RFC 5280, RFC 5652 and RFC 6960 structures to the guest's `CRYPT_*`/`CERT_*` layouts, and `cert_store.cpp` (`CertStores`) is the object layer. `crypt::Layout` builds a guest structure and the out-of-line data its pointers refer to in one allocation, which is how `CryptDecodeObjectEx` returns its results.
+
+- **Encode/decode types:** names and RDN values (`CertStrToName` and `CertNameToStr` both ways), certificates, bare TBSCertificates, CRLs and TBSCertLists, extensions, key usage, basic constraints, alternative names, public keys, RSA keys, integers and bit strings, octets, times, sequences of any, content info, PKCS#7 signed data, signer info (decode), and the OCSP request and response structures.
+- **Stores:** memory, collection, system (empty), message, PKCS#7, serialized and file stores. They hold certificate, CRL and CTL contexts with all add dispositions, properties and the common find types. `CertSaveStore` writes the serialized ("CERT") or PKCS#7 form.
+- **Chains and messages:** chains end at an untrusted root and policy checks report that. `CryptMsg*` decodes data and signed messages and verifies signers, including the messageDigest attribute and the RSA signature. `CryptQueryObject` reads Authenticode signatures embedded in PE files (`WIN_CERTIFICATE`).
+- **DPAPI:** `CryptProtectData` produces `"TMDP"`, a 16-byte salt, a 16-byte IV, the UTF-16 description, AES-256-CBC ciphertext and an HMAC-SHA256 tag. Keys are HMAC-SHA256 of a 32-byte random secret over a purpose label, the salt and the optional entropy. The secret lives in the prefix at `C:\ProgramData\Microsoft\Protect\transmute.key` and is created on first use. Blobs therefore open in any run of the same prefix and nowhere else. `CRYPTPROTECT_LOCAL_MACHINE` uses the same key, because there is one account.
+
+### secur32 and the local account
+
+`sspi.cpp` (`SecurityPackages`) provides Negotiate and NTLM (MS-NLMP) for secur32 and sspicli. The only account is `TRANSMUTE\Transmute` with an empty password. It is the default for credentials without an identity, and the only one `AcceptSecurityContext` admits. A client may present other credentials, and they work against a real server, but the in-process server denies them with `SEC_E_LOGON_DENIED`. NTLMv2 responses, extended session security and key exchange are always negotiated. Signing and sealing keys, RC4 states and sequence numbers are kept per direction. `READONLY_WITH_CHECKSUM` buffers are signed but not sealed. Without SIGN or SEAL the signature is the dummy (version 1, zeros).
+
+`LsaGetLogonSessionData` reports the account's interactive session, whose LUID `TokenStatistics` returns. `LsaCallAuthenticationPackage` answers Negotiate's caller-name query with `STATUS_NO_SUCH_LOGON_SESSION` and Kerberos ticket-cache queries with an empty cache.
+
+### Results
+
+| Program | Before (`c0f79b1b`) | Now |
+|---|---|---|
+| Godot console wrapper (`--headless --version`) | exit 255 (job completion port) | exit 0 |
+| DDNet (private network) | "could not open the network client" | IPv4 client open, Vulkan context, main loop |
+| rufus | UPX stub's missing imports (exit 0x50000) | imports bind, elevation and signature checks pass, 11 windows; its main dialog fails with 1407 because `LoadLibrary("Riched20")` fails |
+
+Wine units for the DLLs this branch owns. The state columns give clean/failed/missing service/crash/timeout. The "before" numbers come from `c0f79b1b`:
+
+| DLL | units | before | after | checks / failures before | checks / failures after |
+|---|---:|---|---|---:|---:|
+| kernel32 | 33 | 3/11/11/7/0 | 3/15/7/6/1 | 1,651,920 / 346,843 | 1,655,991 / 347,825 |
+| ntdll | 26 | 5/4/4/11/0 | 5/4/4/11/0 | 2,309,357 / 139,810 | 2,309,357 / 139,804 |
+| advapi32 | 12 | 0/0/7/0/0 | 0/1/6/0/0 | 0 / 0 | 58 / 40 |
+| crypt32 | 15 | 0/1/14/0/0 | 2/11/0/2/0 | 16 / 11 | 11,931 / 2,688 |
+| secur32 | 5 | 0/1/4/0/0 | 3/2/0/0/0 | 3 / 1 | 460 / 59 |
+| ws2_32 | 3 | 0/0/1/2/0 | 0/1/0/1/1 | 0 / 0 | 1,324 / 871 |
+
+- **secur32:** `negotiate`, `main` and `ntlm` are clean. `secur32` fails only its Kerberos check, and `schannel` fails without a TLS package.
+- **crypt32:** `main` and `protectdata` are clean and eleven more run with failures. `chain` crashes because it needs an AIA issuer fetch, and `store` because it needs PFX import. Before, both stopped at missing services.
+- **ws2_32:** `sock` reaches `test_accept` and times out there (alertable waits). `afd` runs 1,324 checks, and `protocol` stops where it needs DNS.
+- **kernel32:** `thread`, `toolhelp`, `process` and `volume` now run. `debugger` runs 36 checks and then times out. `module` gets past its missing services and then crashes in the test.
+- **advapi32:** `crypt` runs.
+
+### Remaining
+
+- rufus needs RichEdit (`riched20.dll`), which belongs to the RichEdit/GDI branch. It should then list no removable drives, since setupapi and the volume APIs report none.
+- crypt32: `PFXImportCertStore` (PKCS#12) crashes `crypt32:store`. `crypt32:chain` needs AIA issuer fetching. Encoding of CTLs, policy mappings, name constraints, CRL distribution points, authority information access, and CMS signer info is still missing, so `crypt32:encode` has ~950 failures.
+- secur32: no Schannel or Kerberos package.
+- Winsock: blocking calls are not alertable; the private network has no overlapped I/O, `IP_PKTINFO` or AFD (`ws2_32:afd` runs 1,324 checks); `ws2_32:protocol` needs real DNS.
 
 ## Vulkan and Direct3D (`feat/d3d`)
 
