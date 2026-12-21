@@ -12,6 +12,8 @@ class Call;
 // Win64 varargs are guest integer register / stack slots, including the
 // integer-register copies of variadic floating-point arguments.
 std::string format_guest(Call& call, Va format, unsigned first, bool indirect = false);
+// The same for a UTF-16 format with legacy MSVCRT wide specifiers (%s is wide).
+std::u16string format_guest_wide(Call& call, Va format, unsigned first, bool indirect = false);
 
 // CRT string formatting. Legacy counted, C99, secure and positional entry
 // points differ in the result and in whether a truncated string ends in NUL.

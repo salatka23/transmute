@@ -138,6 +138,7 @@ void Runtime::release_thread(unsigned id, Va teb, Va allocation, Va size) {
     crt_time_.thread_exit(teb);
     crt_locale_.thread_exit(teb);
     streams_.thread_exit(teb);
+    crt_extra_thread_exit(teb);
     {
         std::lock_guard lock(crt_mutex_);
         crt_random_.erase(teb);

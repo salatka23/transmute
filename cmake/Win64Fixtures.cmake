@@ -1197,3 +1197,14 @@ if(WIN64_NATIVE_APPS)
         set_tests_properties(win64_${app}_pairs_check PROPERTIES RUN_SERIAL TRUE TIMEOUT 250)
     endforeach()
 endif()
+
+# Additional UCRT/MSVCRT services found by the import census.
+set(crt_extra_tests "${PROJECT_SOURCE_DIR}/tests/win64/crt_extra")
+foreach(lib ucrtbase msvcrt kernel32)
+    win64_import_library(crt_extra_${lib} "${crt_extra_tests}")
+endforeach()
+win64_fixture(crt_extra SOURCE "${crt_extra_tests}/crt_extra.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/crt_extra_kernel32.lib" "${guest_dir}/crt_extra_ucrtbase.lib" "${guest_dir}/crt_extra_msvcrt.lib")
+add_test(NAME win64_crt_extra COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/crt_extra.exe" "${CMAKE_CURRENT_BINARY_DIR}" "CRT extras OK\\r\\n")
+set_tests_properties(win64_crt_extra PROPERTIES TIMEOUT 240)

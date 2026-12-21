@@ -334,6 +334,13 @@ bool Locale::english_time(Va teb) const {
     return current[time] == Profile::en_us;
 }
 
+bool Locale::unicode_ctype(Va teb) const {
+    std::lock_guard lock(impl_->mutex);
+    auto it = impl_->threads.find(teb);
+    const auto& current = it != impl_->threads.end() && it->second.local ? *it->second.local : impl_->shared;
+    return current[ctype] == Profile::en_us;
+}
+
 void Locale::thread_exit(Va teb) {
     std::lock_guard lock(impl_->mutex);
     if (auto state = impl_->threads.extract(teb); !state.empty() && state.mapped().buffer)

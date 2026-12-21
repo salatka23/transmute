@@ -1,0 +1,7 @@
+LIBRARY msvcrt.dll
+EXPORTS
+    strtok_s
+    wcscat_s
+    fwprintf
+    __iob_func
+    __mb_cur_max DATA

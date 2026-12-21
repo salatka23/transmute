@@ -674,6 +674,7 @@ struct Streams::Impl {
         Stream result{};
         result.process = &bridge;
         unsigned disposition = 3, attributes = 0;
+        bool temporary = false;
         if (high_level) {
             const auto mode = utf8(file_argument(c,first+1,wide,true));
             file_mode(result,mode);
@@ -684,7 +685,7 @@ struct Streams::Impl {
             const auto flags = static_cast<unsigned>(c.arg(first+1));
             const bool create = flags & 0x100, truncate = flags & 0x200;
             if ((flags & 3) == 3 || (flags & 0xc000) == 0xc000 || ((flags & 3) == 0 && truncate) ||
-                (flags & ~(0x8000u|0x4000u|0x700u|0x80u|0x30u|0x08u|3u)))
+                (flags & ~(0x8000u|0x4000u|0x1000u|0x700u|0x80u|0x40u|0x30u|0x08u|3u)))
                 throw FileError(87,"invalid CRT open flags");
             if (create || secure) {
                 const auto permissions = static_cast<unsigned>(c.arg(first+2+shared));
@@ -696,6 +697,7 @@ struct Streams::Impl {
             result.writable = flags & 3;
             result.no_inherit = flags & 0x80;
             result.append = flags & 8;
+            temporary = flags & 0x40; // _O_TEMPORARY: delete when the last descriptor closes
             result.text = flags & 0x4000 || (!(flags & 0x8000) && !binary_default(c.memory));
             disposition = create ? flags & 0x400 ? 1 : truncate ? 2 : 4 : truncate ? 5 : 3;
         }
@@ -706,7 +708,9 @@ struct Streams::Impl {
         unsigned access = result.readable ? read_access : 0;
         if (result.writable)
             access |= result.append && disposition != 2 && disposition != 5 ? append_access : write_access;
+        if (temporary) access |= 0x10000;
         result.file = files.open(path,access,share,disposition,attributes);
+        if (temporary) files.set_disposition(*result.file,9);
         auto& stream = descriptors.emplace(fd,std::move(result)).first->second;
         try {
             if (file_api) stream.token = file_api->add_file(stream.file,path,access);
@@ -1166,6 +1170,20 @@ void Streams::bind(FileApi& file_api, ProcessApi& process, std::function<Va()> i
 void Streams::flush_all() {
     std::unique_lock lock(impl_->mutex);
     impl_->flush_all(lock);
+}
+
+std::optional<bool> Streams::text_mode(Va file) {
+    std::lock_guard lock(impl_->mutex);
+    int fd;
+    if (const auto found = impl_->handles.find(file); found != impl_->handles.end()) fd = found->second;
+    else {
+        const auto offset = impl_->iob ? file-impl_->iob() : failed;
+        if (offset > 96 || offset%48) return std::nullopt;
+        fd = static_cast<int>(offset/48);
+    }
+    const auto entry = impl_->descriptors.find(fd);
+    if (entry == impl_->descriptors.end()) return std::nullopt;
+    return entry->second.text;
 }
 
 Va Streams::error_table(Memory& memory, bool count) {

@@ -534,6 +534,8 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && Registry::supports(name)) result = registry_.dispatch(name,call,t.cpu.gs_base);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
+    // Rarely used CRT services come last: the hot handlers above never scan their tables.
+    if (!result) result = crt_extra_api(name,call,t,service.library);
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
     if (nt_wait && static_cast<unsigned>(*result) == 0xffffffffu) {
         const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);

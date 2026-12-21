@@ -23,6 +23,8 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Streams& streams, Va teb);
     bool english_time(Va teb) const;
+    // True when the calling thread's LC_CTYPE converts UTF-8 (code page 65001).
+    bool unicode_ctype(Va teb) const;
     void thread_exit(Va teb);
 
 private:

@@ -1,0 +1,64 @@
+#pragma once
+
+#include "win64/memory.hpp"
+#include "win64/runtime/files.hpp"
+
+#include <array>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace transmute::win64 {
+
+// Process state of the additional UCRT, MSVCRT, VCRUNTIME and MSVCP
+// services. Every guest pointer here refers to memory the runtime
+// allocated itself; nothing is read back from a guest-owned structure.
+struct CrtExtraState {
+    std::mutex mutex;
+
+    // Wide stream state per FILE*: a UTF-16 code unit pushed back by
+    // ungetwc, the second half of a decoded supplementary character and a
+    // high surrogate waiting for its partner on output.
+    struct WideFile {
+        int pushed{-1};
+        char16_t low{}, high{};
+    };
+    std::map<Va,WideFile> wide;
+
+    // Console input pushed back by _ungetch/_ungetwch, and a cached
+    // CONIN$ handle (0 = not yet opened, ~0 = no console).
+    int console_pushed{-1};
+    Va console_input{};
+
+    struct Search {
+        std::vector<FileInfo> entries;
+        std::size_t next{};
+    };
+    std::map<Va,Search> searches;
+    Va next_search{0x5ea0};
+
+    std::map<Va,Va> pipes; // _popen FILE* -> child process handle
+    unsigned umask{};
+    unsigned max_stdio{512};
+    Va new_handler{};
+    unsigned temp_counter{};
+
+    // Per-thread guest cells: strtok context, internal mbstate_t values,
+    // the current exception record/context pointers and their storage.
+    std::map<Va,Va> thread_cells;
+
+    // Opaque _locale_t objects created by _create_locale.
+    std::map<Va,bool> locales;
+};
+
+// Offsets inside a thread's cell block.
+namespace cells {
+inline constexpr Va strtok = 0, mbrtowc = 8, mbrlen = 16, wcrtomb = 24, processing_throw = 32,
+                    exception = 48, context = 56, record = 64, context_data = 256, size = 4096;
+}
+
+} // namespace transmute::win64

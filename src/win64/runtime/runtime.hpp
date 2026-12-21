@@ -34,6 +34,7 @@
 #include "win64/runtime/stl_sync.hpp"
 #include "win64/runtime/library_paths.hpp"
 #include "win64/runtime/shared_data.hpp"
+#include "win64/runtime/crt_extra.hpp"
 
 #include <array>
 #include <atomic>
@@ -230,6 +231,12 @@ private:
     static bool is_crt_data(std::string_view name);
     Va crt_data(std::string_view name);
     std::optional<Va> crt_api(std::string_view name, Call& call, GuestThread& thread, std::string_view owner);
+    // Additional UCRT/MSVCRT services (crt_extra.cpp).
+    CrtExtraState extra_;
+    static bool crt_extra_export(std::string_view library, std::string_view name);
+    std::optional<Va> crt_extra_api(std::string_view name, Call& call, GuestThread& thread, std::string_view library);
+    Va crt_extra_cells(Va teb);
+    void crt_extra_thread_exit(Va teb);
     static bool shell_supports(std::string_view name);
     std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);
