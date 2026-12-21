@@ -1,0 +1,7 @@
+LIBRARY ucrtbase.dll
+EXPORTS
+    malloc
+    free
+    fputs
+    fgets
+    fclose

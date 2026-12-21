@@ -94,6 +94,7 @@ public:
     const ProcessStats& statistics() const { return stats_; }
 
 private:
+    friend struct MsvcpOps;
     struct Module {
         std::string name;
         std::u16string path;
@@ -243,6 +244,14 @@ private:
     std::optional<SehModule> cxx_image_module(Va pc);
     Va cxx_symbol(std::string_view key);
     void cxx_note_throw(GuestThread& thread);
+    // Throw a synthetic exception from the calling service's return address.
+    bool cxx_throw(GuestThread& thread, Call& call, std::string_view type, Va what,
+                   std::initializer_list<std::pair<unsigned,Va>> members);
+    // MSVCP140 iostreams, locales, facets and concurrency helpers (msvcp_streams.cpp).
+    static bool msvcp_export(std::string_view name);
+    static bool msvcp_data_export(std::string_view name);
+    Va msvcp_data(std::string_view name);
+    bool msvcp_api(std::string_view name, Call& call, GuestThread& thread);
     static bool shell_supports(std::string_view name);
     std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);

@@ -30,35 +30,103 @@ constexpr Word image_bytes = 0x10000;
 constexpr Name owner = "vcruntime140.dll";
 
 // Exception classes keep the MSVC layout {vftable, const char* what, bool
-// owned}; derived members follow at offset 24.
+// owned}; derived members follow at offset 24. Other classes give their
+// vtable slots as a space-separated list of services. Stream classes keep
+// their vfptr in the virtual base basic_ios, so their locators carry the
+// static offset of that base and the vtordisp displacement.
 struct ClassSpec {
     Name key, decorated, base;
     Word size;
-    bool category;
+    Name slots;
+    bool throwable;
+    Word col_offset, col_cd;
 };
+constexpr Name exception_slots = "cxx.exception.sdtor cxx.exception.what";
+constexpr Name category_slots = "cxx.category.sdtor cxx.category.name cxx.category.message "
+    "cxx.category.default_error_condition cxx.category.equivalent_code cxx.category.equivalent_condition";
+constexpr Name iostream_category_slots = "cxx.category.sdtor cxx.category.iostream_name "
+    "cxx.category.iostream_message cxx.category.default_error_condition cxx.category.equivalent_code "
+    "cxx.category.equivalent_condition";
+constexpr Name streambuf_slots = "msvcp.sb.sdtor msvcp.sb.lock msvcp.sb.unlock msvcp.sb.overflow "
+    "msvcp.sb.pbackfail msvcp.sb.showmanyc msvcp.sb.underflow msvcp.sb.uflow msvcp.sb.xsgetn "
+    "msvcp.sb.xsputn msvcp.sb.seekoff msvcp.sb.seekpos msvcp.sb.setbuf msvcp.sb.sync msvcp.sb.imbue";
+constexpr Name filebuf_slots = "msvcp.sb.sdtor msvcp.sb.lock msvcp.sb.unlock msvcp.file.overflow "
+    "msvcp.file.pbackfail msvcp.sb.showmanyc msvcp.file.underflow msvcp.file.uflow msvcp.file.xsgetn "
+    "msvcp.file.xsputn msvcp.file.seekoff msvcp.file.seekpos msvcp.sb.setbuf msvcp.file.sync msvcp.sb.imbue";
+constexpr Name facet_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref";
+constexpr Name ctype_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref "
+    "msvcp.ctype.tolower_range msvcp.ctype.tolower msvcp.ctype.toupper_range msvcp.ctype.toupper "
+    "msvcp.ctype.widen_range msvcp.ctype.widen msvcp.ctype.narrow_range msvcp.ctype.narrow";
+constexpr Name wctype_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref "
+    "msvcp.wctype.is_range msvcp.wctype.is msvcp.wctype.scan_is msvcp.wctype.scan_not "
+    "msvcp.wctype.tolower_range msvcp.wctype.tolower msvcp.wctype.toupper_range msvcp.wctype.toupper "
+    "msvcp.wctype.widen_range msvcp.wctype.widen msvcp.wctype.narrow_range msvcp.wctype.narrow";
+constexpr Name cvt_char_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref "
+    "msvcp.cvt.noconv_true msvcp.cvt.one msvcp.cvt.one msvcp.cvt.noconv msvcp.cvt.noconv "
+    "msvcp.cvt.unshift_noconv msvcp.cvt.char_length";
+constexpr Name cvt_wide_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref "
+    "msvcp.cvt.noconv_false msvcp.cvt.wide_max msvcp.cvt.wide_encoding msvcp.cvt.wide_in "
+    "msvcp.cvt.wide_out msvcp.cvt.unshift_ok msvcp.cvt.wide_length";
+constexpr Name cvt_u16_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref "
+    "msvcp.cvt.noconv_false msvcp.cvt.utf_max msvcp.cvt.zero msvcp.cvt.u16_in msvcp.cvt.u16_out "
+    "msvcp.cvt.unshift_ok msvcp.cvt.u16_length";
+constexpr Name cvt_u32_slots = "msvcp.facet.sdtor msvcp.facet.incref msvcp.facet.decref "
+    "msvcp.cvt.noconv_false msvcp.cvt.utf_max msvcp.cvt.zero msvcp.cvt.u32_in msvcp.cvt.u32_out "
+    "msvcp.cvt.unshift_ok msvcp.cvt.u32_length";
 constexpr ClassSpec class_specs[]{
-    {"std::exception", ".?AVexception@std@@", "", 24, false},
-    {"std::bad_alloc", ".?AVbad_alloc@std@@", "std::exception", 24, false},
-    {"std::logic_error", ".?AVlogic_error@std@@", "std::exception", 24, false},
-    {"std::length_error", ".?AVlength_error@std@@", "std::logic_error", 24, false},
-    {"std::out_of_range", ".?AVout_of_range@std@@", "std::logic_error", 24, false},
-    {"std::invalid_argument", ".?AVinvalid_argument@std@@", "std::logic_error", 24, false},
-    {"std::runtime_error", ".?AVruntime_error@std@@", "std::exception", 24, false},
-    {"std::overflow_error", ".?AVoverflow_error@std@@", "std::runtime_error", 24, false},
-    {"std::regex_error", ".?AVregex_error@std@@", "std::runtime_error", 32, false},
-    {"std::_System_error", ".?AV_System_error@std@@", "std::runtime_error", 40, false},
-    {"std::system_error", ".?AVsystem_error@std@@", "std::_System_error", 40, false},
-    {"std::bad_function_call", ".?AVbad_function_call@std@@", "std::exception", 24, false},
-    {"std::bad_cast", ".?AVbad_cast@std@@", "std::exception", 24, false},
-    {"std::bad_typeid", ".?AVbad_typeid@std@@", "std::exception", 24, false},
-    {"std::__non_rtti_object", ".?AV__non_rtti_object@std@@", "std::bad_typeid", 24, false},
+    {"std::exception", ".?AVexception@std@@", "", 24, exception_slots, true, 0, 0},
+    {"std::bad_alloc", ".?AVbad_alloc@std@@", "std::exception", 24, exception_slots, true, 0, 0},
+    {"std::logic_error", ".?AVlogic_error@std@@", "std::exception", 24, exception_slots, true, 0, 0},
+    {"std::length_error", ".?AVlength_error@std@@", "std::logic_error", 24, exception_slots, true, 0, 0},
+    {"std::out_of_range", ".?AVout_of_range@std@@", "std::logic_error", 24, exception_slots, true, 0, 0},
+    {"std::invalid_argument", ".?AVinvalid_argument@std@@", "std::logic_error", 24, exception_slots, true, 0, 0},
+    {"std::runtime_error", ".?AVruntime_error@std@@", "std::exception", 24, exception_slots, true, 0, 0},
+    {"std::overflow_error", ".?AVoverflow_error@std@@", "std::runtime_error", 24, exception_slots, true, 0, 0},
+    {"std::regex_error", ".?AVregex_error@std@@", "std::runtime_error", 32, exception_slots, true, 0, 0},
+    {"std::_System_error", ".?AV_System_error@std@@", "std::runtime_error", 40, exception_slots, true, 0, 0},
+    {"std::system_error", ".?AVsystem_error@std@@", "std::_System_error", 40, exception_slots, true, 0, 0},
+    {"std::ios_base::failure", ".?AVfailure@ios_base@std@@", "std::system_error", 40, exception_slots, true, 0, 0},
+    {"std::bad_function_call", ".?AVbad_function_call@std@@", "std::exception", 24, exception_slots, true, 0, 0},
+    {"std::bad_cast", ".?AVbad_cast@std@@", "std::exception", 24, exception_slots, true, 0, 0},
+    {"std::bad_typeid", ".?AVbad_typeid@std@@", "std::exception", 24, exception_slots, true, 0, 0},
+    {"std::__non_rtti_object", ".?AV__non_rtti_object@std@@", "std::bad_typeid", 24, exception_slots, true, 0, 0},
     // MSVCRT's classes live in the global namespace.
-    {"exception", ".?AVexception@@", "", 24, false},
-    {"bad_cast", ".?AVbad_cast@@", "exception", 24, false},
-    {"bad_typeid", ".?AVbad_typeid@@", "exception", 24, false},
-    {"__non_rtti_object", ".?AV__non_rtti_object@@", "bad_typeid", 24, false},
-    {"std::error_category", ".?AVerror_category@std@@", "", 16, true},
-    {"std::_Generic_error_category", ".?AV_Generic_error_category@std@@", "std::error_category", 16, true},
+    {"exception", ".?AVexception@@", "", 24, exception_slots, true, 0, 0},
+    {"bad_cast", ".?AVbad_cast@@", "exception", 24, exception_slots, true, 0, 0},
+    {"bad_typeid", ".?AVbad_typeid@@", "exception", 24, exception_slots, true, 0, 0},
+    {"__non_rtti_object", ".?AV__non_rtti_object@@", "bad_typeid", 24, exception_slots, true, 0, 0},
+    {"std::error_category", ".?AVerror_category@std@@", "", 16, category_slots, false, 0, 0},
+    {"std::_Generic_error_category", ".?AV_Generic_error_category@std@@", "std::error_category", 16,
+     category_slots, false, 0, 0},
+    {"std::_Iostream_error_category2", ".?AV_Iostream_error_category2@std@@", "std::error_category", 16,
+     iostream_category_slots, false, 0, 0},
+    // MSVCP140 iostreams and locales (msvcp_streams.cpp).
+    {"std::basic_streambuf<char>", ".?AV?$basic_streambuf@DU?$char_traits@D@std@@@std@@", "", 0x68,
+     streambuf_slots, false, 0, 0},
+    {"std::basic_filebuf<char>", ".?AV?$basic_filebuf@DU?$char_traits@D@std@@@std@@",
+     "std::basic_streambuf<char>", 0x70, filebuf_slots, false, 0, 0},
+    {"std::ios_base", ".?AVios_base@std@@", "", 0x48, "msvcp.ios_base.sdtor", false, 0, 0},
+    {"std::basic_ios<char>", ".?AV?$basic_ios@DU?$char_traits@D@std@@@std@@", "std::ios_base", 0x60,
+     "msvcp.ios.sdtor", false, 0, 0},
+    {"std::basic_istream<char>", ".?AV?$basic_istream@DU?$char_traits@D@std@@@std@@", "", 0x78,
+     "msvcp.istream.vdtor", false, 24, 4},
+    {"std::basic_ostream<char>", ".?AV?$basic_ostream@DU?$char_traits@D@std@@@std@@", "", 0x70,
+     "msvcp.ostream.vdtor", false, 16, 4},
+    {"std::basic_iostream<char>", ".?AV?$basic_iostream@DU?$char_traits@D@std@@@std@@", "", 0x80,
+     "msvcp.iostream.vdtor", false, 32, 4},
+    {"std::locale::facet", ".?AVfacet@locale@std@@", "", 16, facet_slots, false, 0, 0},
+    {"std::locale::_Locimp", ".?AV_Locimp@locale@std@@", "std::locale::facet", 56,
+     "msvcp.locimp.sdtor msvcp.facet.incref msvcp.facet.decref", false, 0, 0},
+    {"std::ctype<char>", ".?AV?$ctype@D@std@@", "std::locale::facet", 48, ctype_slots, false, 0, 0},
+    {"std::ctype<wchar_t>", ".?AV?$ctype@_W@std@@", "std::locale::facet", 88, wctype_slots, false, 0, 0},
+    {"std::codecvt<char,char>", ".?AV?$codecvt@DDU_Mbstatet@@@std@@", "std::locale::facet", 16,
+     cvt_char_slots, false, 0, 0},
+    {"std::codecvt<wchar_t,char>", ".?AV?$codecvt@_WDU_Mbstatet@@@std@@", "std::locale::facet", 0x3c,
+     cvt_wide_slots, false, 0, 0},
+    {"std::codecvt<char16_t,char>", ".?AV?$codecvt@_SDU_Mbstatet@@@std@@", "std::locale::facet", 24,
+     cvt_u16_slots, false, 0, 0},
+    {"std::codecvt<char32_t,char>", ".?AV?$codecvt@_UDU_Mbstatet@@@std@@", "std::locale::facet", 24,
+     cvt_u32_slots, false, 0, 0},
 };
 
 // Messages for generic error conditions (the errno values of the Microsoft
@@ -175,6 +243,15 @@ std::optional<SehModule> Runtime::cxx_image_module(Va pc) {
 }
 
 Va Runtime::cxx_symbol(Name key) {
+    // Building the image registers services under modules_mutex_; take it
+    // first so the lock order matches module loading, which resolves data
+    // imports through this function.
+    std::unique_lock<std::recursive_mutex> modules;
+    {
+        std::lock_guard lock(extra_.mutex);
+        if (!extra_.cxx_image) modules = std::unique_lock(modules_mutex_,std::defer_lock);
+    }
+    if (modules.mutex()) modules.lock();
     std::lock_guard lock(extra_.mutex);
     if (!extra_.cxx_image) {
         const Va base = vm_.allocate(image_bytes,true);
@@ -194,14 +271,26 @@ Va Runtime::cxx_symbol(Name key) {
             m.write(base+rva,s.data(),s.size());
             return base+rva;
         };
-        auto vtable = [&](Va locator, std::initializer_list<Name> slots) {
-            const auto rva = alloc(static_cast<Word>(8*(slots.size()+1)),8);
+        auto vtable = [&](Va locator, Name slots) {
+            std::vector<Name> names;
+            for (std::size_t at = 0; at < slots.size(); ) {
+                auto end = slots.find(' ',at);
+                if (end == Name::npos) end = slots.size();
+                if (end > at) names.push_back(slots.substr(at,end-at));
+                at = end+1;
+            }
+            const auto rva = alloc(static_cast<Word>(8*(names.size()+1)),8);
             m.write<Va>(base+rva,locator);
             unsigned i = 0;
-            for (auto slot : slots) m.write<Va>(base+rva+8*++i,register_service(owner,slot));
+            for (auto slot : names) {
+                const bool msvcp = slot.starts_with("msvcp.");
+                const auto address = register_service(msvcp ? "msvcp140.dll" : owner,slot);
+                m.write<Va>(base+rva+8*++i,address);
+                if (msvcp) extra_.msvcp_slots.emplace(address,std::string(slot));
+            }
             return base+rva+8;
         };
-        const Va type_info_vtable = vtable(0,{"cxx.type_info.sdtor"});
+        const Va type_info_vtable = vtable(0,"cxx.type_info.sdtor");
         struct Built { Word td, chd, ct; std::vector<Word> chain; Word size; };
         std::map<Name,Built> built;
         for (const auto& spec : class_specs) {
@@ -227,13 +316,9 @@ Va Runtime::cxx_symbol(Name key) {
             }
             m.write(base+b.chd,std::array<Word,4>{0,0,static_cast<Word>(lineage.size()),bca});
             const auto col = alloc(24,4);
-            m.write(base+col,std::array<Word,6>{1,0,0,b.td,b.chd,col});
-            symbols[std::string("vtable:")+std::string(spec.key)] = spec.category
-                ? vtable(base+col,{"cxx.category.sdtor","cxx.category.name","cxx.category.message",
-                                   "cxx.category.default_error_condition","cxx.category.equivalent_code",
-                                   "cxx.category.equivalent_condition"})
-                : vtable(base+col,{"cxx.exception.sdtor","cxx.exception.what"});
-            if (!spec.category) {
+            m.write(base+col,std::array<Word,6>{1,spec.col_offset,spec.col_cd,b.td,b.chd,col});
+            symbols[std::string("vtable:")+std::string(spec.key)] = vtable(base+col,spec.slots);
+            if (spec.throwable) {
                 b.ct = alloc(28,4);
                 const std::array<Word,7> ct{0,b.td,0,~Word{},0,spec.size,0};
                 m.write(base+b.ct,ct.data(),sizeof(ct));
@@ -251,6 +336,21 @@ Va Runtime::cxx_symbol(Name key) {
         m.write<Va>(base+generic,symbols.at("vtable:std::_Generic_error_category"));
         m.write<Va>(base+generic+8,3); // MSVC's address tag of the generic category
         symbols["object:generic_category"] = base+generic;
+        const auto iostream = alloc(16,8);
+        m.write<Va>(base+iostream,symbols.at("vtable:std::_Iostream_error_category2"));
+        m.write<Va>(base+iostream+8,5); // ... and of the iostream category
+        symbols["object:iostream_category"] = base+iostream;
+        symbols["text:iostream"] = text("iostream");
+        symbols["text:iostream_error"] = text("iostream stream error");
+        // ios_base::failure composes its message with the error code's.
+        symbols["text:badbit"] = text("ios_base::badbit set: iostream stream error");
+        symbols["text:failbit"] = text("ios_base::failbit set: iostream stream error");
+        symbols["text:eofbit"] = text("ios_base::eofbit set: iostream stream error");
+        symbols["text:bad_locale"] = text("bad locale name");
+        symbols["text:true"] = text("true");
+        symbols["text:false"] = text("false");
+        symbols["text:C"] = text("C");
+        symbols["text:empty"] = text("");
         symbols["text:unknown"] = text("Unknown exception");
         symbols["text:generic"] = text("generic");
         symbols["text:unknown_error"] = text("unknown error");
@@ -275,6 +375,32 @@ void Runtime::cxx_note_throw(GuestThread& t) {
     memory_.write<Signed>(t.uncaught_cell,memory_.read<Signed>(t.uncaught_cell)+1);
 }
 
+bool Runtime::cxx_throw(GuestThread& t, Call& c, Name type, Va what,
+                        std::initializer_list<std::pair<unsigned,Va>> members) {
+    auto& m = memory_;
+    const Va teb = t.cpu.gs_base;
+    const auto info = cxx_symbol(std::string("throw:")+std::string(type));
+    const auto vptr = cxx_symbol(std::string("vtable:")+std::string(type));
+    const auto cells_base = crt_extra_cells(teb);
+    unsigned slot;
+    {
+        std::lock_guard lock(extra_.mutex);
+        slot = extra_.cxx_object_cursor[teb]++ % cells::object_count;
+    }
+    const auto object = cells_base + cells::objects + cells::object_size*slot;
+    const std::array<std::uint8_t,cells::object_size> zero{};
+    m.write(object,zero.data(),zero.size());
+    m.write<Va>(object,vptr);
+    m.write<Va>(object+8,what);
+    for (const auto& [offset,value] : members) m.write<Va>(object+offset,value);
+    SehException record{cxx_code,1,0,{cxx_magic,object,info,extra_.cxx_image}};
+    cxx_note_throw(t);
+    t.complete(0); // the caller's return address is the throw site
+    record.address = t.cpu.rip;
+    if (!raise(t,record)) signals_.dispatch("terminate",c,t,streams_);
+    return true;
+}
+
 bool Runtime::cxx_support_api(Name name, Call& c, GuestThread& t, Name library) {
     const bool synthetic = name.starts_with("cxx.");
     if (!synthetic && !cxx_support_export(library,name)) return false;
@@ -291,28 +417,8 @@ bool Runtime::cxx_support_api(Name name, Call& c, GuestThread& t, Name library) 
                (m.rights(address+size-1) & Read);
     };
     auto guest_string = [&](Va address) { return c.narrow(address,65536); };
-    // Raise a synthetic exception object from this service's caller.
     auto raise_object = [&](Name type, Va what, std::initializer_list<std::pair<unsigned,Va>> members) {
-        const auto info = cxx_symbol(std::string("throw:")+std::string(type));
-        const auto vptr = cxx_symbol(std::string("vtable:")+std::string(type));
-        const auto cells_base = crt_extra_cells(teb);
-        unsigned slot;
-        {
-            std::lock_guard lock(extra_.mutex);
-            slot = extra_.cxx_object_cursor[teb]++ % cells::object_count;
-        }
-        const auto object = cells_base + cells::objects + cells::object_size*slot;
-        const std::array<std::uint8_t,cells::object_size> zero{};
-        m.write(object,zero.data(),zero.size());
-        m.write<Va>(object,vptr);
-        m.write<Va>(object+8,what);
-        for (const auto& [offset,value] : members) m.write<Va>(object+offset,value);
-        SehException record{cxx_code,1,0,{cxx_magic,object,info,extra_.cxx_image}};
-        cxx_note_throw(t);
-        t.complete(0); // the caller's return address is the throw site
-        record.address = t.cpu.rip;
-        if (!raise(t,record)) signals_.dispatch("terminate",c,t,streams_);
-        return true;
+        return cxx_throw(t,c,type,what,members);
     };
     auto rtti_failure = [&](Name std_type, Name crt_type, Name message) {
         return raise_object(library == "msvcrt.dll" ? crt_type : std_type,cxx_symbol(message),{});
@@ -335,11 +441,13 @@ bool Runtime::cxx_support_api(Name name, Call& c, GuestThread& t, Name library) 
             return finish(what ? what : cxx_symbol("text:unknown"));
         }
         if (name == "cxx.category.name") return finish(cxx_symbol("text:generic"));
-        if (name == "cxx.category.message") {
+        if (name == "cxx.category.iostream_name") return finish(cxx_symbol("text:iostream"));
+        if (name == "cxx.category.message" || name == "cxx.category.iostream_message") {
             // MSVC std::string: 16-byte small buffer or heap pointer, size, capacity.
             const auto out = c.arg(1);
             const auto code = static_cast<int>(c.arg(2));
-            auto symbol = extra_.cxx_symbols.find("errno:"+std::to_string(code));
+            auto symbol = extra_.cxx_symbols.find(name == "cxx.category.message" ? "errno:"+std::to_string(code)
+                                                  : code == 1 ? std::string("text:iostream_error") : std::string());
             const auto source = symbol != extra_.cxx_symbols.end() ? symbol->second : cxx_symbol("text:unknown_error");
             const auto message = guest_string(source);
             const std::array<std::uint8_t,32> zero{};
@@ -377,7 +485,7 @@ bool Runtime::cxx_support_api(Name name, Call& c, GuestThread& t, Name library) 
             return finish(same_category(m.read<Va>(condition+8)) &&
                           m.read<std::int32_t>(condition) == static_cast<std::int32_t>(c.arg(1)));
         }
-        throw std::logic_error("unknown synthetic C++ service");
+        return false;
     }
 
     // ------------------------------------------------ uncaught exceptions

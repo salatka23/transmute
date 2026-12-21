@@ -60,6 +60,26 @@ struct CrtExtraState {
     std::uint32_t cxx_image_size{};
     std::map<std::string,Va,std::less<>> cxx_symbols;
     std::map<Va,unsigned> cxx_object_cursor; // per TEB
+
+    // MSVCP140 (msvcp_streams.cpp): _Lockit owners per lock kind, the
+    // classic/global locale implementations, the facet id counter, the
+    // standard stream registry of ios_base::_Addstd, the static data block
+    // (ctype table, vbtables, locale::id objects, standard streams) and the
+    // services that implement synthetic vtable slots.
+    struct LockOwner {
+        Va owner{};
+        unsigned depth{};
+    };
+    std::array<LockOwner,8> locks{};
+    std::condition_variable lock_wait;
+    Va classic_locimp{}, global_locimp{};
+    Va facet_ids{};
+    std::array<Va,8> standard_streams{};
+    std::array<int,8> standard_opens{};
+    std::once_flag msvcp_block_once, msvcp_streams_once;
+    Va msvcp_block{};
+    std::map<Va,std::string> msvcp_slots;                     // service address -> name
+    std::map<std::string,Va,std::less<>> msvcp_services;       // name -> service address
 };
 
 // Offsets inside a thread's cell block.

@@ -119,7 +119,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (library == "msvcp140.dll") {
         constexpr Name threads[]{"_Thrd_id","_Thrd_hardware_concurrency","_Thrd_yield",
                                  "_Query_perf_frequency","_Query_perf_counter"};
-        return contains(threads,name) || StlSync::supports(name);
+        return contains(threads,name) || StlSync::supports(name) || msvcp_export(name);
     }
     if (library == "msvcp140_2.dll") return name=="__std_smf_hypot3" || name=="__std_smf_hypot3f";
     if (crt && (transmute::win64::crt::math_export(name) || transmute::win64::crt::string_export(name) ||

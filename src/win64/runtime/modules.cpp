@@ -321,6 +321,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     if (!system_library(library)) kind = ImportBinding::External;
     else if ((library == "msvcrt.dll" || library == "msvcr120.dll") && is_crt_data(name))
         kind = ImportBinding::Data;
+    else if (library == "msvcp140.dll" && msvcp_data_export(name)) kind = ImportBinding::Data;
     else kind = system_export(library,name) ? ImportBinding::Service : ImportBinding::Missing;
     return {std::move(library),std::move(name),kind};
 }
@@ -351,7 +352,7 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     }
     const auto entry = classify_import(mod.name,symbol,ordinal);
     const auto& name = entry.target;
-    if (entry.kind == ImportBinding::Data) return crt_data(name);
+    if (entry.kind == ImportBinding::Data) return entry.library == "msvcp140.dll" ? msvcp_data(name) : crt_data(name);
     // A cached static import can be an unsupported-service trap. Never
     // publish that slot as an export to a dynamic caller.
     const bool available = entry.kind == ImportBinding::Service;

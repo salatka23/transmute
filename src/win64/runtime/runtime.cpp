@@ -484,8 +484,11 @@ void Runtime::dispatch(GuestThread& t) {
         return;
     }
     std::optional<Va> result;
-    if (service.library == "msvcp140.dll" && StlSync::supports(name))
-        result = stl_sync_.dispatch(name,call,threads_,memory_.read<unsigned>(t.cpu.gs_base+0x48));
+    if (service.library == "msvcp140.dll") {
+        if (StlSync::supports(name))
+            result = stl_sync_.dispatch(name,call,threads_,memory_.read<unsigned>(t.cpu.gs_base+0x48));
+        else if (msvcp_api(name,call,t)) return; // completes or raises itself
+    }
     if (!result && compat_export(service.library,name)) result = compat_api(name,call,t);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
     if (!result && SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);

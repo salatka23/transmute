@@ -1230,3 +1230,13 @@ win64_fixture(cxx_fh4 SOURCE "${cxx_support_tests}/fh4.S" FLAGS -Qunused-argumen
 add_test(NAME win64_cxx_fh4 COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_fh4.exe" "${CMAKE_CURRENT_BINARY_DIR}" "FH4 OK\\n")
 set_tests_properties(win64_cxx_fh4 PROPERTIES TIMEOUT 120)
+set(msvcp_streams_tests "${PROJECT_SOURCE_DIR}/tests/win64/msvcp_streams")
+foreach(lib vcr crt msvcp)
+    win64_import_library(msvcp_streams_${lib} "${msvcp_streams_tests}")
+endforeach()
+win64_fixture(msvcp_streams SOURCE "${msvcp_streams_tests}/msvcp_streams.cpp" HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/msvcp_streams_vcr.lib" "${guest_dir}/msvcp_streams_crt.lib" "${guest_dir}/msvcp_streams_msvcp.lib"
+    FLAGS -std=c++20 -funwind-tables -fexceptions -fcxx-exceptions)
+add_test(NAME win64_msvcp_streams COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/msvcp_streams.exe" "${CMAKE_CURRENT_BINARY_DIR}" "msvcp 140 OK\\r\\n")
+set_tests_properties(win64_msvcp_streams PROPERTIES TIMEOUT 120)
