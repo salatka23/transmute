@@ -332,7 +332,7 @@ bool Runtime::shell_supports(std::string_view name) {
         "PathFindNextComponentW","PathFindNextComponentA","PathSkipRootW","PathSkipRootA",
         "PathAddBackslashW","PathAddBackslashA","PathRemoveBackslashW","PathRemoveBackslashA",
         "PathStripToRootW","PathStripToRootA",
-        "SHGetSpecialFolderLocation","SHGetSpecialFolderPathW","SHGetSpecialFolderPathA",
+        "SHGetSpecialFolderLocation","SHGetFolderLocation","SHGetKnownFolderIDList","SHGetSpecialFolderPathW","SHGetSpecialFolderPathA",
         "SHGetFolderPathW","SHGetFolderPathA","SHGetKnownFolderPath","CommandLineToArgvW","GetWindowsDirectoryW",
         "GetSystemWindowsDirectoryW","GetSystemDirectoryW","GetLongPathNameW","GetShortPathNameW",
         "GetWindowsDirectoryA","GetSystemWindowsDirectoryA","GetSystemDirectoryA","GetLongPathNameA","GetShortPathNameA"
@@ -467,11 +467,38 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         catch (const MemoryFault&) { return 0x80004003u; }
         catch (const std::bad_alloc&) { return 0x8007000eu; }
     }
-    if (name=="SHGetSpecialFolderLocation") {
-        const auto output=c.arg(2);
+    // https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderidlist
+    if (name=="SHGetKnownFolderIDList") {
+        const auto output=c.arg(3);
+        if (!output || !c.arg(0)) return invalid_arg;
+        memory_.write<Va>(output,0);
+        const auto folder=shell_folders::lookup(memory_.read<shell_folders::Guid>(c.arg(0)));
+        if (!folder) return invalid_arg;
+        if (folder->csidl<=0xff && (virtual_folder(folder->csidl) || !folder->path)) {
+            const FolderId item{.id=static_cast<std::uint16_t>(folder->csidl)};
+            return publish_item(memory_,com_,output,&item,sizeof(item));
+        }
+        if (!folder->path) return 0x80004005u;
+        String profile;
+        if (auto result=user_profile(c,platform_,vm_,c.arg(2),profile)) return result;
+        const auto path=folder->resolve(profile);
+        if (auto result=ensure_folder(files_,path,static_cast<unsigned>(c.arg(1)))) return result;
+        try {
+            const auto bytes=shell_pidl::encode(path);
+            return publish_item(memory_,com_,output,bytes.data(),bytes.size());
+        } catch (const FileError& e) { return 0x80070000u|e.code; }
+    }
+    // SHGetFolderLocation(hwnd, csidl, token, reserved, pidl*) shares the
+    // CSIDL item with SHGetSpecialFolderLocation(hwnd, csidl, pidl*).
+    if (name=="SHGetSpecialFolderLocation" || name=="SHGetFolderLocation") {
+        const bool location=name=="SHGetFolderLocation";
+        const auto output=c.arg(location ? 4 : 2);
         if (!output) return invalid_arg;
         memory_.write<Va>(output,0);
+        if (location && c.arg(3)) return invalid_arg;
         const auto flags=static_cast<unsigned>(c.arg(1));
+        if (location && !virtual_folder(flags&0xff) && shell_folders::legacy(flags&0xff).empty())
+            return invalid_arg;
         const auto id=static_cast<std::uint16_t>(flags&0xff);
         if (!virtual_folder(id)) {
             if (auto result=ensure_folder(files_,shell_folders::legacy(id),flags)) return result;

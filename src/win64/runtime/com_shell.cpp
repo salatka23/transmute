@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cstring>
 #include <exception>
+#include <set>
 #include <utility>
 
 namespace transmute::win64 {
@@ -33,7 +34,8 @@ constexpr std::string_view exports[]{
     "SHGetIDListFromObject","SHParseDisplayName","SHGetNameFromIDList","SHGetPathFromIDListEx",
     "SHGetPathFromIDListW","SHGetPathFromIDListA","ILCreateFromPathW","ILCreateFromPathA",
     "ILGetSize","ILClone","ILFindLastID","ILCombine","ILRemoveLastID","ILIsEqual","ILIsParent","ILFree",
-    "SHGetDesktopFolder"
+    "SHGetDesktopFolder","SHBindToParent",
+    "SHChangeNotifyRegister","SHChangeNotifyDeregister"
 };
 
 String input(Call& c,Va address,bool narrow=false) {
@@ -143,6 +145,8 @@ struct Com::Shell {
     std::map<Va,std::shared_ptr<Item>> items;
     std::map<Va,std::shared_ptr<Folder>> folders;
     std::map<Va,std::shared_ptr<Enumerator>> enumerators;
+    std::set<Word> notifications;
+    Word next_notification{1};
     explicit Shell(Com& com) : owner(com),files(*com.files_) {}
 
     String existing(View path) const {
@@ -598,6 +602,38 @@ struct Com::Shell {
             m.write<Va>(c.arg(0),0);
             return publish_folder(m,String(),c.arg(0));
         }
+        // https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shbindtoparent
+        // The last item of an absolute ID is relative to the folder above it.
+        if (api=="SHBindToParent") {
+            if (!c.arg(2)) return invalid;
+            m.write<Va>(c.arg(2),0);
+            if (c.arg(3)) m.write<Va>(c.arg(3),0);
+            if (!c.arg(0) || !c.arg(1)) return invalid;
+            const auto iid=m.read<Guid>(c.arg(1));
+            if (iid!=unknown && iid!=shell_folder && iid!=shell_folder2) return no_interface;
+            const auto ids=shell_pidl::read(m,c.arg(0));
+            String parent;
+            if (ids.count>1) {
+                const auto path=shell_pidl::path(ids);
+                if (!path) return invalid;
+                const auto end=path->find_last_of(u'\\');
+                parent=end<=2 ? path->substr(0,3) : path->substr(0,end);
+            }
+            if (const auto status=publish_folder(m,std::move(parent),c.arg(2))) return status;
+            if (c.arg(3)) m.write<Va>(c.arg(3),c.arg(0)+ids.last);
+            return 0;
+        }
+        // https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shchangenotifyregister
+        // The guest shell never originates change events, so a registration
+        // only needs a distinct identifier until it is removed.
+        if (api=="SHChangeNotifyRegister") {
+            const auto entries=Word(c.arg(4));
+            if (!c.arg(0) || !entries || !c.arg(5)) return 0;
+            const auto id=next_notification++;
+            notifications.insert(id);
+            return id;
+        }
+        if (api=="SHChangeNotifyDeregister") return notifications.erase(Word(c.arg(0)))!=0;
         if (api.starts_with("IL")) return list(api,c);
         if (api.starts_with("SHGetPathFromIDList")) {
             if (!c.arg(0) || !c.arg(1)) return 0;
@@ -705,7 +741,7 @@ std::optional<Va> Com::shell(std::string_view name,Call& c) {
     if (name=="SHCreateStdEnumFmtEtc") return clipboard_call(name,c,0);
     if (!name.starts_with(prefix) && !shell_supports(name)) return std::nullopt;
     const auto simple=name.starts_with("IL") || name.starts_with("SHGetPathFromIDList") ||
-                      name.starts_with("SHBrowseForFolder");
+                      name.starts_with("SHBrowseForFolder") || name.starts_with("SHChangeNotify");
     if (!shell_) return simple ? 0u : not_implemented;
     try { return shell_->call(name,c); }
     catch (const MemoryFault&) { return simple ? 0u : bad_pointer; }
