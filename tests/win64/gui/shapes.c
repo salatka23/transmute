@@ -113,8 +113,9 @@ int entry(void) {
     xform turn = {0, 1, -1, 0, 0, 0};
     handle turned = ExtCreateRegion(&turn, size, data);
     if (!turned || !box_is(turned, -4, 0, 0, 10) || !PtInRegion(turned, -1, 9)) return 15;
-    header->type = 2;
-    if (ExtCreateRegion(0, size, data) || GetLastError() != 87) return 16;
+    if (ExtCreateRegion(0, size, 0) || GetLastError() != 87) return 16;
+    header->size = 0;
+    if (ExtCreateRegion(0, size, data)) return 16;
 
     // Painting regions on a memory DC.
     bitmap_header bh = {40, 32, -32, 1, 32, 0, 0, 0, 0, 0, 0};

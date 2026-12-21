@@ -36,6 +36,7 @@
 #include "win64/gui/dde.hpp"
 #include "win64/gui/metafiles.hpp"
 #include "win64/gui/glyphs.hpp"
+#include "win64/gui/dib.hpp"
 #include "win64/gui/gdi_paths.hpp"
 #include "win64/gui/gdi_extras.hpp"
 #include "win64/gui/gdi_text_info.hpp"
@@ -50,6 +51,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <set>
 #include <stdexcept>
@@ -298,10 +300,11 @@ using gdi::Pen;
 struct DcState {
     Region clip;
     Region system{};
-    std::optional<Region> application{};
+    std::optional<Region> application{}, meta{};
 
     Color ink{}, background{0xffffff};
     int stretch{1};
+    int colour_management{1}; // ICM_OFF
     Word align{};
     gdi::DrawingState drawing{};
     Va bitmap{};
@@ -325,6 +328,7 @@ struct Dc : DcState {
 
     unsigned select(std::optional<Region> selection) {
         auto result = suppressed ? Region{} : selection ? regions::combine(system, *selection, 1) : system;
+        if (meta) result = regions::combine(result, *meta, 1);
         application = std::move(selection);
         clip = std::move(result);
         return regions::kind(clip);
@@ -371,7 +375,7 @@ struct Gui::Impl {
     std::set<Va> display_dcs;  // CreateDC/CreateIC screen DCs, freed by DeleteDC
     handles::Map<Pen> pens{table};
     // ExtCreatePen's full description, for GetObject's EXTLOGPEN.
-    struct ExtPen { Word style, width, brush_style, color; Va hatch; std::vector<Word> dashes; };
+    struct ExtPen { Word style, width, brush_style, color; Va hatch; std::vector<Word> dashes; std::optional<gdi::Pattern> tile; };
     std::map<Va, ExtPen> ext_pens;
     // Metafile DCs record into a raster; closing one yields EMF or WMF bytes.
     struct Recording {
@@ -388,7 +392,6 @@ struct Gui::Impl {
     std::vector<EnumMapping> enum_mappings;
     std::map<Va, Va> property_pages; // HPROPSHEETPAGE (the guest copy) -> mapped bytes
     handles::Map<gdi::Font> fonts{table};
-    gdi::paths::Paths paths;
     richedit::Services rich_services;
     struct Chain {
         Va hwnd, before;
@@ -635,6 +638,22 @@ struct Gui::Impl {
         pens.emplace(gdi::stock + 19, Pen{0, 1, 0, 0});
     }
 
+    // A COLORREF as RGB: palette and DIB colour-table indices are looked up
+    // for the device context they are used on.
+    Color resolve(const DcState& dc, Color color) {
+        if (!(color >> 24)) return color;
+        if ((color & 0xffff0000) == 0x10ff0000) { // DIBINDEX
+            const auto table = bitmaps.color_table(dc.bitmap);
+            return table.empty() ? 0 : table[(color & 0xffff) < table.size() ? color & 0xffff : 0];
+        }
+        if (color >> 24 & 1) { // PALETTEINDEX
+            const auto& entries = palettes.at(dc.palette);
+            const auto index = color & 0xffff;
+            return (index < entries.size() ? entries[index] : entries.empty() ? 0 : entries[0]) & 0xffffff;
+        }
+        return color & 0xffffff; // PALETTERGB
+    }
+
     offscreen::Surface& surface(const Dc& dc) {
         return dc.bitmap ? *bitmaps.surface(dc.bitmap) : *dc.window->surface;
     }
@@ -643,12 +662,16 @@ struct Gui::Impl {
         auto it = dcs.find(handle);
         if (it == dcs.end()) return {};
         auto& dc = it->second;
-        const auto color = dc.brush == gdi::stock + 18 ? dc.drawing.brush_color : brushes.at(dc.brush);
-        gdi::Target result{&surface(dc), dc.clip, dc.bitmap, color, dc.ink, dc.background,
-                           dc.drawing.mapping, dc.brush == gdi::stock + 5};
+        const auto color = resolve(dc, dc.brush == gdi::stock + 18 ? dc.drawing.brush_color : brushes.at(dc.brush));
+        auto& canvas = surface(dc);
+        if (dc.drawing.mapping.mirrored()) dc.drawing.mapping.width = canvas.area().right;
+        gdi::Target result{&canvas, dc.clip, dc.bitmap, color, resolve(dc, dc.ink), resolve(dc, dc.background),
+                           dc.drawing.mapping, palettes.at(dc.palette), dc.stretch, dc.brush == gdi::stock + 5};
         if (auto p = patterns.find(dc.brush); p != patterns.end()) result.pattern = &p->second.tile;
         result.origin = dc.brush_origin;
         result.transparent = dc.drawing.mode == 1;
+        result.raw_ink = dc.ink;
+        result.raw_background = dc.background;
         return result;
     }
 
@@ -664,67 +687,41 @@ struct Gui::Impl {
         }
     }
 
-    static gdi::Pattern hatch(int style, Color color) {
-        gdi::Pattern p{8, 8, std::vector<Color>(64), true};
+    static gdi::Pattern hatch(int style) {
+        gdi::Pattern p{8, 8, std::vector<Color>(64), gdi::Pattern::hatch};
         for (int y = 0; y < 8; ++y)
             for (int x = 0; x < 8; ++x) {
-                const bool across = y == 0, down = x == 0, fall = x == y, rise = x + y == 7;
-                const bool on = style == 0 ? across : style == 1 ? down : style == 2 ? fall :
-                                style == 3 ? rise : style == 4 ? across || down : fall || rise;
-                p.pixels[y * 8 + x] = on ? color : gdi::Pattern::background;
+                const bool across = y == 3, down = x == 4, fall = x == y, rise = x + y == 7;
+                p.pixels[std::size_t(y * 8 + x)] = style == 0 ? across : style == 1 ? down : style == 2 ? fall :
+                                                   style == 3 ? rise : style == 4 ? across || down : fall || rise;
             }
         return p;
     }
 
-    // A packed DIB (header, colour table, bits) as used by DIB pattern
-    // brushes. Colours come from the DIB itself.
-    static std::optional<gdi::Pattern> packed_dib(Memory& memory, Va address) {
-        struct Header { Word size; int width, height; std::uint16_t planes, depth; Word compression, length; int xres, yres; Word used, important; };
-        const auto h = memory.read<Header>(address);
-        const int height = h.height < 0 ? -h.height : h.height;
-        const int depth = h.depth;
-        if (h.size < 40 || h.width <= 0 || !height || std::int64_t(h.width) * height > (1 << 22)) return std::nullopt;
-        if (depth != 1 && depth != 4 && depth != 8 && depth != 16 && depth != 24 && depth != 32) return std::nullopt;
-        if (h.compression != 0 && !(h.compression == 3 && (depth == 16 || depth == 32))) return std::nullopt;
-        Word masks[3]{depth == 16 ? 0x7c00u : 0xff0000u, depth == 16 ? 0x3e0u : 0xff00u, depth == 16 ? 0x1fu : 0xffu};
-        Va at = address + h.size;
-        if (h.compression == 3) {
-            memory.read(h.size == 40 ? at : address + 40, masks, sizeof(masks));
-            if (h.size == 40) at += 12;
-        }
-        std::vector<Color> table;
-        if (depth <= 8) {
-            table.resize(h.used && h.used < (1u << depth) ? h.used : 1u << depth);
-            memory.read(at, table.data(), table.size() * 4);
-            for (auto& v : table) v = ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff); // RGBQUAD to COLORREF
-            at += table.size() * 4;
-        }
-        auto channel = [](Word v, Word mask) -> Word {
-            if (!mask) return 0;
-            const int shift = std::countr_zero(mask);
-            const Word top = mask >> shift;
-            return ((v & mask) >> shift) * 255 / top;
-        };
-        gdi::Pattern p{h.width, height, std::vector<Color>(std::size_t(h.width) * height), false};
-        const int stride = (h.width * depth + 31) / 32 * 4;
-        std::vector<std::uint8_t> row(stride);
-        for (int i = 0; i < height; ++i) {
-            memory.read(at + Va(i) * stride, row.data(), row.size());
-            const int y = h.height < 0 ? i : height - 1 - i;
-            for (int x = 0; x < h.width; ++x) {
-                Color v{};
-                if (depth <= 8) {
-                    const int bit = x * depth;
-                    const Word index = (row[bit / 8] >> (8 - depth - bit % 8)) & ((1u << depth) - 1);
-                    v = index < table.size() ? table[index] : 0;
-                } else if (depth == 24) v = Color(row[x*3+2]) | Color(row[x*3+1]) << 8 | Color(row[x*3]) << 16;
-                else {
-                    Word raw = 0;
-                    std::memcpy(&raw, &row[x * (depth / 8)], depth / 8);
-                    v = channel(raw, masks[0]) | channel(raw, masks[1]) << 8 | channel(raw, masks[2]) << 16;
-                }
-                p.pixels[std::size_t(y) * h.width + x] = v;
-            }
+    // Pens and pattern brushes share these tiles: hatches, bitmaps and
+    // packed DIBs, whose palette indices are looked up when drawn.
+    std::optional<gdi::Pattern> brush_tile(Memory& memory, Word style, Color color, Va data) {
+        if (style == 2) return data <= 5 ? std::optional(hatch(int(data))) : std::nullopt;
+        if (style == 3) return bitmaps.pattern(data);
+        if (!data || color > 2) return std::nullopt;
+        std::vector<Color> indices(256);
+        std::iota(indices.begin(), indices.end(), 0u);
+        const auto h = gdi::dib::read_header(memory, data);
+        auto layout = gdi::dib::parse(memory, data, {.usage = color, .palette = indices, .indices = true});
+        if (!layout || std::int64_t(layout->width) * layout->height > (1 << 22)) return std::nullopt;
+        gdi::Pattern p{layout->width, layout->height, {}, color == 1 && layout->depth <= 8 ? gdi::Pattern::palette : gdi::Pattern::colours};
+        if (color == 2 && layout->depth == 1) p.kind = gdi::Pattern::monochrome;
+        p.pixels.resize(std::size_t(p.width) * std::size_t(p.height));
+        // The bits follow the colour table without alignment.
+        const Va bits = gdi::dib::table_address(h, data) + (layout->depth > 8 ? 0 : color == 2 ? 0 :
+            Va(gdi::dib::table_entries(h)) * (color == 1 ? 2 : h.size == 12 ? 3 : 4));
+        std::vector<std::uint8_t> row(std::size_t(layout->stride()));
+        for (int y = 0; y < p.height; ++y) {
+            const int at = layout->top_down ? y : p.height - 1 - y;
+            memory.read(bits + Va(at) * row.size(), row.data(), row.size());
+            const std::span<Color> out{&p.pixels[std::size_t(y) * std::size_t(p.width)], std::size_t(p.width)};
+            gdi::dib::decode(*layout, row.data(), out);
+            if (p.kind == gdi::Pattern::monochrome) for (auto& v : out) v = v != 0;
         }
         return p;
     }
@@ -740,14 +737,79 @@ struct Gui::Impl {
         return false;
     }
 
+    gdi::Stroke stroke(const DcState& dc) {
+        gdi::Stroke out{pens.at(dc.pen)};
+        if (dc.pen == gdi::stock + 19) out.pen.color = dc.drawing.pen_color;
+        out.pen.color = resolve(dc, out.pen.color);
+        if (auto ext = ext_pens.find(dc.pen); ext != ext_pens.end()) {
+            const auto& p = ext->second;
+            out.geometric = p.style & 0x10000;
+            out.cap = p.style & 0xf00;
+            out.join = p.style & 0xf000;
+            out.dashes = p.dashes;
+            if (p.tile) out.pattern = &*p.tile;
+        }
+        return out;
+    }
+
+    Va get_object(std::string_view name, Call& c) {
+        auto object = [&](const auto& data) -> Va {
+            if (!c.arg(2)) return sizeof(data);
+            if (int(c.arg(1)) < int(sizeof(data))) return 0;
+            c.memory.write(c.arg(2), data);
+            return sizeof(data);
+        };
+        auto id = c.arg(0);
+        if (!id) return 0; // no error
+        if (auto font = fonts.find(id); font != fonts.end())
+            return name.ends_with('W') ? object(font->second) : object(gdi::ansi(font->second));
+        if (auto ext = ext_pens.find(id); ext != ext_pens.end()) {
+            // EXTLOGPEN: style, width, brush style, colour, hatch, count, entries
+            const auto& p = ext->second;
+            const Word size = Word(28 + 4 * p.dashes.size());
+            if (!c.arg(2)) return size;
+            if (Word(c.arg(1)) < size) return 0;
+            std::vector<std::uint8_t> bytes(size, 0);
+            const Word head[]{p.style, p.width, p.brush_style, p.color};
+            std::memcpy(bytes.data(), head, sizeof(head));
+            std::memcpy(bytes.data() + 16, &p.hatch, 8);
+            const Word count = Word(p.dashes.size());
+            std::memcpy(bytes.data() + 24, &count, 4);
+            if (count) std::memcpy(bytes.data() + 28, p.dashes.data(), 4 * count);
+            c.memory.write(c.arg(2), bytes.data(), bytes.size());
+            return size;
+        }
+        if (auto pen = pens.find(id); pen != pens.end()) {
+            // The null pen also answers as an EXTLOGPEN of that exact size.
+            if (pen->second.style == 5 && c.arg(2) && int(c.arg(1)) == 32) return object(std::array<Word, 8>{5});
+            return object(pen->second);
+        }
+        if (auto palette = palettes.find(id); palette != palettes.end())
+            return object(std::uint16_t(palette->second.size())); // the entry count
+        if (bitmaps.contains(id)) return bitmaps.get_object(c);
+        if (auto brush = brushes.find(id); brush != brushes.end()) {
+            struct Brush { Word style, color; Va hatch; };
+            if (auto p = patterns.find(id); p != patterns.end()) {
+                const Word color = p->second.style == 2 ? brush->second : 0;
+                return object(Brush{p->second.style, color, p->second.data});
+            }
+            return object(Brush{id == gdi::stock + 5 ? 1u : 0u, brush->second, 0});
+        }
+        return fail(c, 6);
+    }
+
     Va drawing_state(std::string_view name, Call& c) {
         auto found = dcs.find(c.arg(0));
         if (found == dcs.end()) return fail(c, 6, name.ends_with("Color") ? invalid_color : 0);
         auto& dc = found->second;
         if (gdi::DrawingState::shape(name)) {
-            auto pen = pens.at(dc.pen);
-            if (dc.pen == gdi::stock + 19) pen.color = dc.drawing.pen_color;
-            auto area = bitmaps.shape(name, c, target(found->first), dc.drawing, pen);
+            if (dc.drawing.path && dc.drawing.path->open) {
+                target(found->first); // the mapping knows the device width
+                try { gdi::figures::record(name, c, dc.drawing, *dc.drawing.path); }
+                catch (const gdi::figures::Invalid& e) { return fail(c, e.error); }
+                return 1;
+            }
+            auto area = bitmaps.shape(name, c, target(found->first), dc.drawing, stroke(dc));
             if (!area) return 0;
             attempted(dc, *area);
             return 1;
@@ -779,15 +841,19 @@ struct Gui::Impl {
         }
         if (name == "SelectObject") {
             auto id = c.arg(1);
-            if (auto shape = shapes.find(id); shape != shapes.end()) return dc.select(shape->second);
+            if (auto shape = shapes.find(id); shape != shapes.end()) return dc.select(mirrored(found->first, shape->second));
             if (fonts.contains(id)) return std::exchange(dc.font, id);
             if (pens.contains(id)) return std::exchange(dc.pen, id);
             if (brushes.contains(id)) return std::exchange(dc.brush, id);
+            if (!id) return 0; // no error
             if (auto* bitmap = bitmaps.surface(id)) {
-                if (!dc.initial_bitmap || selected(id, &dc)) return fail(c, 87);
-                auto area = regions::rectangle(bitmap->area());
-                dc.clip = dc.application ? regions::combine(area, *dc.application, 1) : area;
-                dc.system = std::move(area);
+                // The display is a 32-bit device: other device-dependent
+                // depths than its own and monochrome cannot be selected.
+                const int depth = bitmaps.depth(id);
+                if (!dc.initial_bitmap || (id != bitmaps.create_default() && selected(id, &dc)) ||
+                    (!bitmaps.section(id) && depth != 1 && depth != 32)) return 0;
+                dc.system = regions::rectangle(bitmap->area());
+                dc.select(dc.application);
                 return std::exchange(dc.bitmap, id);
             }
             return fail(c, 6);
@@ -2690,6 +2756,9 @@ struct Gui::Impl {
             return true;
         };
         rich_services.bind(std::move(hooks));
+        bitmaps.bind([this](Call& c, std::string_view name, std::initializer_list<Va> args) {
+            return rich_services.system(c, name, args);
+        });
     }
 
     Va edit_message(Call& c, const Hwnd& win, Word id, Va first, Va second) {
@@ -4466,6 +4535,7 @@ struct Gui::Impl {
                     Region system{target};
                     if (dc.desktop_constraint) system = regions::combine(system, *dc.desktop_constraint, 1);
                     auto visible = dc.application ? regions::combine(system, *dc.application, 1) : system;
+                    if (dc.meta) visible = regions::combine(visible, *dc.meta, 1);
                     clips.push_back({&dc, std::move(system), std::move(visible)});
                 }
             } catch (const regions::Limit&) { return fail(c, 8, Display::failed); }
@@ -4879,8 +4949,7 @@ struct Gui::Impl {
             "GetCharWidthW", "GetCharWidthA", "GetCharWidth32W", "GetCharWidth32A", "GetCharWidthFloatW",
             "GetCharWidthFloatA", "GetCharABCWidthsW", "GetCharABCWidthsA", "GetCharABCWidthsFloatW",
             "GetCharABCWidthsFloatA", "GetCharABCWidthsI", "GetCharWidthI", "GetGlyphOutlineW", "GetGlyphOutlineA",
-            "GetOutlineTextMetricsW", "GetOutlineTextMetricsA", "GetFontData", "GetCharacterPlacementW",
-            "GetWorldTransform", "SetWorldTransform", "ModifyWorldTransform"};
+            "GetOutlineTextMetricsW", "GetOutlineTextMetricsA", "GetFontData", "GetCharacterPlacementW"};
         if (std::ranges::find(entries, name) == std::end(entries)) return false;
         constexpr Va gdi_error = 0xffffffff;
         auto done = [&](Va value) { result = value; return true; };
@@ -4889,15 +4958,6 @@ struct Gui::Impl {
         const bool error_value = name.starts_with("GetGlyphOutline") || name == "GetFontData";
         if (it == dcs.end()) return failed(6, error_value ? gdi_error : 0);
         auto& dc = it->second;
-        if (name == "GetWorldTransform") {
-            // GM_COMPATIBLE DCs always use the identity transform.
-            if (!c.arg(1)) return failed(87);
-            const float identity[6]{1, 0, 0, 1, 0, 0};
-            c.memory.write(c.arg(1), identity);
-            return done(1);
-        }
-        if (name == "SetWorldTransform") return failed(87); // requires GM_ADVANCED, which is unavailable
-        if (name == "ModifyWorldTransform") return Word(c.arg(2)) == 1 ? done(1) : failed(87); // MWT_IDENTITY
         const auto& font = fonts.at(dc.font);
         const auto style = gdi::style(font);
         auto boxes = [&](std::vector<char32_t> codes, bool indices) { return offscreen::glyph_boxes(style, codes, indices); };
@@ -5131,41 +5191,36 @@ struct Gui::Impl {
     bool extension_request(std::string_view name, Call& c, Va& result) {
         if (richedit::supports(name)) { result = richedit::dispatch(name, c).value_or(0); return true; }
         if (richedit::Services::supports(name)) { result = rich_services.dispatch(name, c); return true; }
-        if (name == "DeleteDC") paths.forget(c.arg(0));
         if (gdi::extras::supports(name)) {
             result = gdi::extras::dispatch(name, c, [&](std::string_view other) { return invoke(other, c); },
                                            [this](Va dc) { return dcs.contains(dc); });
             return true;
         }
-        auto call = [this](std::string_view op, Call& c, std::vector<Va> args, std::vector<gdi::paths::Buffer> data) {
-            Va total = 0;
-            for (const auto& b : data) total += (b.bytes.size() + 15) & ~Va{15};
-            std::optional<Staging> staging;
-            if (total) staging.emplace(c.memory, total);
-            Va at = staging ? staging->address : 0;
-            for (const auto& b : data) {
-                if (!b.bytes.empty()) c.memory.write(at, b.bytes.data(), b.bytes.size());
-                args.at(b.index) = at;
-                at += (b.bytes.size() + 15) & ~Va{15};
-            }
-            Call inner(c.memory, args);
-            const auto value = invoke(op, inner);
-            if (inner.error()) c.error(inner.error());
-            return value;
-        };
-        if (paths.intercepts(name, c)) {
+        if (gdi::paths::supports(name)) {
             gdi::paths::Host host{
                 [this](Va dc) -> gdi::DrawingState* {
                     auto it = dcs.find(dc);
+                    if (it != dcs.end()) target(dc); // the mapping knows the device width
                     return it == dcs.end() ? nullptr : &it->second.drawing;
                 },
-                call,
-                [this](Va dc) {
-                    auto it = dcs.find(dc);
-                    auto pen = it == dcs.end() ? pens.end() : pens.find(it->second.pen);
-                    return pen == pens.end() ? 1 : pen->second.width;
+                [this](std::string_view op, Call& c, const gdi::Path& path) -> Va {
+                    auto& dc = dcs.at(c.arg(0));
+                    const auto area = bitmaps.shape(op, c, target(c.arg(0)), dc.drawing, stroke(dc), &path);
+                    if (area) attempted(dc, *area);
+                    return area.has_value();
+                },
+                [this](Va dc) { return stroke(dcs.at(dc)); },
+                [this](Region shape) {
+                    const auto id = gdi_handle();
+                    shapes.emplace(id, std::move(shape));
+                    return id;
+                },
+                [this](Call&, Va dc, Region shape, unsigned mode) -> Va {
+                    auto& state = dcs.at(dc);
+                    return state.select(mode == 5 ? std::move(shape)
+                        : regions::combine(state.application ? *state.application : state.system, shape, mode));
                 }};
-            result = paths.dispatch(name, c, host);
+            result = gdi::paths::dispatch(name, c, host);
             return true;
         }
         if (gdi::text_info::supports(name)) {
@@ -5176,7 +5231,12 @@ struct Gui::Impl {
                     auto font = fonts.find(it->second.font);
                     return font == fonts.end() ? nullptr : &font->second;
                 },
-                [call](std::string_view op, Call& c, std::vector<Va> args) { return call(op, c, std::move(args), {}); }};
+                [this](std::string_view op, Call& c, std::vector<Va> args) {
+                    Call inner(c.memory, args);
+                    const auto value = invoke(op, inner);
+                    if (inner.error()) c.error(inner.error());
+                    return value;
+                }};
             result = gdi::text_info::dispatch(name, c, host);
             return true;
         }
@@ -5670,73 +5730,6 @@ struct Gui::Impl {
             if (!copied) return failed(87);
         }
         return done(1);
-    }
-
-    // Elliptic arcs and Bezier curves, flattened to the polyline and
-    // polygon rasterizer so they share its pen, brush, clip and ROP2.
-    bool curve_request(std::string_view name, Call& c, Va& result) {
-        constexpr std::string_view names[]{"Arc", "ArcTo", "Chord", "Pie", "PolyBezier", "PolyBezierTo"};
-        if (std::ranges::find(names, name) == std::end(names)) return false;
-        auto done = [&](Va value) { result = value; return true; };
-        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
-        auto found = dcs.find(c.arg(0));
-        if (found == dcs.end()) return failed(6);
-        const auto& state = found->second.drawing;
-        std::vector<gdi::Point> points;
-        std::string_view shape = "Polyline";
-        if (name.starts_with("PolyBezier")) {
-            const bool to = name.ends_with("To");
-            const Word count = Word(c.arg(2));
-            if (!c.arg(1) || !count || count % 3 != (to ? 0u : 1u) || count > gdi::DrawingState::max_points) return failed(87);
-            std::vector<gdi::Point> input(count);
-            c.memory.read(c.arg(1), input.data(), sizeof(gdi::Point) * count);
-            gdi::Point last = to ? state.current : input.front();
-            if (!to) points.push_back(last);
-            for (std::size_t i = to ? 0 : 1; i + 2 < input.size(); i += 3) {
-                const gdi::Point p1 = input[i], p2 = input[i + 1], p3 = input[i + 2];
-                const double length = std::hypot(p1.x - last.x, p1.y - last.y) + std::hypot(p2.x - p1.x, p2.y - p1.y) +
-                                      std::hypot(p3.x - p2.x, p3.y - p2.y);
-                const int steps = std::clamp(int(length / 4), 2, 256);
-                for (int k = 1; k <= steps; ++k) {
-                    const double t = double(k) / steps, u = 1 - t;
-                    const double x = u*u*u*last.x + 3*u*u*t*p1.x + 3*u*t*t*p2.x + t*t*t*p3.x;
-                    const double y = u*u*u*last.y + 3*u*u*t*p1.y + 3*u*t*t*p2.y + t*t*t*p3.y;
-                    points.push_back({int(std::lround(x)), int(std::lround(y))});
-                }
-                last = p3;
-            }
-            if (to) shape = "PolylineTo";
-        } else {
-            // (dc, left, top, right, bottom, start x, start y, end x, end y)
-            const double left = int(c.arg(1)), top = int(c.arg(2)), right = int(c.arg(3)), bottom = int(c.arg(4));
-            const double rx = (std::abs(right - left) - 1) / 2., ry = (std::abs(bottom - top) - 1) / 2.;
-            if (rx < 0 || ry < 0) return done(1);
-            const double cx = std::min(left, right) + rx, cy = std::min(top, bottom) + ry;
-            auto angle = [&](int x, int y) {
-                return std::atan2(-(y - cy) / std::max(ry, .5), (x - cx) / std::max(rx, .5));
-            };
-            const double from = angle(int(c.arg(5)), int(c.arg(6)));
-            double to = angle(int(c.arg(7)), int(c.arg(8)));
-            const double turn = 2 * std::acos(-1.);
-            if (state.arc_direction == 1) { if (to <= from) to += turn; } // counterclockwise on screen
-            else if (to >= from) to -= turn;
-            const int steps = std::clamp(int(std::abs(to - from) * std::max(rx, ry) / 2), 4, 2048);
-            for (int k = 0; k <= steps; ++k) {
-                const double t = from + (to - from) * k / steps;
-                points.push_back({int(std::lround(cx + rx * std::cos(t))), int(std::lround(cy - ry * std::sin(t)))});
-            }
-            if (name == "Pie") points.push_back({int(std::lround(cx)), int(std::lround(cy))});
-            if (name == "Pie" || name == "Chord") shape = "Polygon";
-            if (name == "ArcTo") shape = "PolylineTo";
-        }
-        if (points.empty()) return done(1);
-        Scratch page(c.memory, points.size() * sizeof(gdi::Point));
-        c.memory.write(page.address, points.data(), points.size() * sizeof(gdi::Point));
-        std::vector<Va> args{c.arg(0), page.address, Va(points.size())};
-        Call inner(c.memory, args);
-        const auto drawn = drawing_state(shape, inner);
-        if (inner.error()) c.error(inner.error());
-        return done(drawn);
     }
 
     static bool metafile_name(std::string_view name) {
@@ -6733,6 +6726,38 @@ struct Gui::Impl {
         return extended ? 0x80004005 : 0; // E_FAIL
     }
 
+    // Region objects of a program count from the right edge of a device
+    // with LAYOUT_RTL. The conversion is its own inverse.
+    Region mirrored(Va dc, Region shape) {
+        const auto& mapping = dcs.at(dc).drawing.mapping;
+        if (!mapping.mirrored()) return shape;
+        target(dc); // the mapping knows the device width
+        for (auto& r : shape) r = {mapping.width - r.right, r.top, mapping.width - r.left, r.bottom};
+        return regions::combine(shape, {}, 2);
+    }
+
+    // A region in logical coordinates, on the device.
+    static std::optional<Region> placed(const Region& shape, const gdi::Mapping& mapping) {
+        Region out;
+        if (mapping.upright()) {
+            for (auto r : shape) {
+                if (!mapping.rectangle(r)) return std::nullopt;
+                if (r.left > r.right) std::swap(r.left, r.right);
+                if (r.top > r.bottom) std::swap(r.top, r.bottom);
+                if (!r.empty()) out.push_back(r);
+            }
+            return mapping.plain() ? out : regions::combine(out, {}, 2);
+        }
+        std::vector<std::pair<double, double>> points;
+        std::vector<int> counts;
+        const auto m = mapping.matrix();
+        for (auto r : shape) {
+            points.insert(points.end(), {m(r.left, r.top), m(r.right, r.top), m(r.right, r.bottom), m(r.left, r.bottom)});
+            counts.push_back(4);
+        }
+        return counts.empty() ? out : regions::polygon(points, counts, true);
+    }
+
     Va region_operation(std::string_view name, Call& c) {
         auto rect = [&](unsigned i) {
             return Rect{int(c.arg(i)), int(c.arg(i+1)), int(c.arg(i+2)), int(c.arg(i+3))};
@@ -6740,7 +6765,10 @@ struct Gui::Impl {
         auto box = [&](const Region& shape, const gdi::Mapping* mapping = nullptr) {
             if (!c.arg(1)) return 0u;
             auto r = bounds(shape);
-            if (mapping && !shape.empty() && !mapping->rectangle(r, true)) return 0u;
+            if (mapping && !shape.empty()) {
+                if (!mapping->rectangle(r, true)) return 0u;
+                if (mapping->mirrored() && r.left > r.right) std::swap(r.left, r.right);
+            }
             c.memory.write(c.arg(1), r);
             return regions::kind(shape);
         };
@@ -6748,6 +6776,8 @@ struct Gui::Impl {
             if (!c.arg(1)) return false;
             auto test = c.memory.read<Rect>(c.arg(1));
             if (mapping && !mapping->rectangle(test)) return false;
+            if (test.left > test.right) std::swap(test.left, test.right);
+            if (test.top > test.bottom) std::swap(test.top, test.bottom);
             return std::ranges::any_of(shape, [&](Rect r) { return !intersection(r, test).empty(); });
         };
         if (name.starts_with("CreateRectRgn")) {
@@ -6792,9 +6822,14 @@ struct Gui::Impl {
             c.memory.read(c.arg(0), raw.data(), raw.size() * sizeof(Point));
             std::vector<std::pair<double, double>> points;
             points.reserve(raw.size());
-            for (auto p : raw) points.emplace_back(p.x, p.y);
+            // A vertex beyond the coordinates of a region leaves it empty.
+            bool within = true;
+            for (auto p : raw) {
+                within &= gdi::Mapping::valid(p);
+                points.emplace_back(p.x, p.y);
+            }
             auto id = gdi_handle();
-            shapes.emplace(id, regions::polygon(points, counts, mode == 2));
+            shapes.emplace(id, within ? regions::polygon(points, counts, mode == 2) : Region{});
             return id;
         }
         if (name == "SetRectRgn") {
@@ -6825,13 +6860,14 @@ struct Gui::Impl {
             if (Word(c.arg(1)) < needed) return fail(c, 234); // ERROR_MORE_DATA
             c.memory.write(c.arg(2), RegionHeader{32, 1, Word(shape.size()), Word(shape.size() * sizeof(Rect)), bounds(shape)});
             if (!shape.empty()) c.memory.write(c.arg(2) + sizeof(RegionHeader), shape.data(), shape.size() * sizeof(Rect));
-            return Word(c.arg(1));
+            return needed;
         }
         if (name == "ExtCreateRegion") {
             if (!c.arg(2)) return fail(c, 87);
             const auto header = c.memory.read<RegionHeader>(c.arg(2));
-            if (header.size != sizeof(RegionHeader) || header.type != 1 || header.count > (1u << 20) ||
-                Word(c.arg(1)) < sizeof(RegionHeader) + std::uint64_t(header.count) * sizeof(Rect)) return fail(c, 87);
+            if (Word(c.arg(1)) < sizeof(RegionHeader)) return fail(c, 87);
+            if (header.size != sizeof(RegionHeader) || header.count > (1u << 20) ||
+                Word(c.arg(1)) < sizeof(RegionHeader) + std::uint64_t(header.count) * sizeof(Rect)) return 0; // no error
             Region input(header.count);
             if (header.count) c.memory.read(c.arg(2) + sizeof(RegionHeader), input.data(), input.size() * sizeof(Rect));
             std::erase_if(input, [](Rect r) { return r.empty(); });
@@ -6897,19 +6933,18 @@ struct Gui::Impl {
             return fail(c, 6, name == "GetClipRgn" || name == "PtVisible" || name == "GetRandomRgn" ? Va(-1) : 0);
         auto& dc = it->second;
         const auto& mapping = dc.drawing.mapping;
+        if (mapping.mirrored()) target(it->first); // the mapping knows the device width
         if (name == "FillRgn" || name == "PaintRgn" || name == "FrameRgn" || name == "InvertRgn") {
             auto source = shapes.find(c.arg(1));
             if (source == shapes.end()) return fail(c, 6);
-            Region area;
-            for (auto r : source->second) {
-                if (!mapping.rectangle(r)) return fail(c, 87);
-                area.push_back(r);
-            }
+            auto on_device = placed(source->second, mapping);
+            if (!on_device) return fail(c, 87);
+            auto area = std::move(*on_device);
             if (name == "FrameRgn") {
                 // The frame is the region minus the region shrunk by the
                 // brush width and height on every side.
-                const int w = int(c.arg(3)), h = int(c.arg(4));
-                if (w < 0 || h < 0) return fail(c, 87);
+                if (int(c.arg(3)) < 0 || int(c.arg(4)) < 0) return fail(c, 87);
+                const int w = int(std::lround(int(c.arg(3)) * mapping.scale_x())), h = int(std::lround(int(c.arg(4)) * mapping.scale_y()));
                 auto inner = area;
                 for (auto [dx, dy] : {std::pair{w, 0}, {-w, 0}, {0, h}, {0, -h}}) {
                     Region moved;
@@ -6949,10 +6984,19 @@ struct Gui::Impl {
             return mapping.device(p) && dc.contains(p.x, p.y);
         }
         if (name == "GetRandomRgn") {
-            // Only SYSRGN (4) is defined. For a window DC it is reported in
-            // screen coordinates; a memory DC keeps its own coordinates.
+            // 1: the clip region, 2: the meta region, 3: both, in device
+            // coordinates. 4, SYSRGN: for a window DC in screen
+            // coordinates; a memory DC keeps its own coordinates.
+            const auto kind = Word(c.arg(2));
             auto shape = shapes.find(c.arg(1));
-            if (shape == shapes.end() || Word(c.arg(2)) != 4) return fail(c, 87, Va(-1));
+            if (kind >= 1 && kind <= 3) {
+                const auto& one = kind == 2 ? dc.meta : dc.application ? dc.application : kind == 3 ? dc.meta : dc.application;
+                if (!one) return 0;
+                if (shape == shapes.end()) return Va(-1);
+                shape->second = kind == 3 && dc.meta && dc.application ? regions::combine(*dc.application, *dc.meta, 1) : *one;
+                return 1;
+            }
+            if (shape == shapes.end() || kind != 4) return fail(c, 87, Va(-1));
             auto result = dc.system;
             if (dc.window && !dc.initial_bitmap && windows.contains(dc.window->hwnd)) {
                 const auto origin = screen_rect(dc.window);
@@ -6961,20 +7005,35 @@ struct Gui::Impl {
             shape->second = std::move(result);
             return shape->second.empty() ? 0 : 1;
         }
+        if (name == "SetMetaRgn") {
+            // The clip region joins the meta region and is removed.
+            if (dc.application) dc.meta = dc.meta ? regions::combine(*dc.meta, *dc.application, 1) : *dc.application;
+            return dc.select({});
+        }
+        if (name == "GetMetaRgn") {
+            auto shape = shapes.find(c.arg(1));
+            if (shape == shapes.end() || !dc.meta) return 0;
+            shape->second = mirrored(it->first, *dc.meta);
+            return 1;
+        }
         if (name == "OffsetClipRgn") {
             if (!dc.application) return regions::kind(dc.clip);
             auto moved = *dc.application;
+            // A distance in logical units, without the origins.
+            const auto m = mapping.matrix();
+            const double x = int(c.arg(1)), y = int(c.arg(2));
+            const int dx = int(std::lround(m.m11 * x + m.m21 * y)), dy = int(std::lround(m.m12 * x + m.m22 * y));
             for (auto& r : moved) {
-                r = shifted(r, int(c.arg(1)), int(c.arg(2)));
+                r = shifted(r, dx, dy);
                 if (!regions::valid(r)) return fail(c, 87);
             }
             return dc.select(std::move(moved));
         }
         if (name == "GetClipRgn") {
+            if (!dc.application) return 0;
             auto shape = shapes.find(c.arg(1));
             if (shape == shapes.end()) return fail(c, 6, Va(-1));
-            if (!dc.application) return 0;
-            shape->second = *dc.application;
+            shape->second = mirrored(it->first, *dc.application);
             return 1;
         }
         if (name == "SelectClipRgn" || name == "ExtSelectClipRgn") {
@@ -6983,13 +7042,13 @@ struct Gui::Impl {
             if (!c.arg(1) && mode == 5) return dc.select({});
             auto source = shapes.find(c.arg(1));
             if (source == shapes.end()) return fail(c, 6);
-            if (mode == 5) return dc.select(source->second);
-            return dc.select(regions::combine(dc.application ? *dc.application : dc.system,
-                                              source->second, mode));
+            auto shape = mirrored(it->first, source->second);
+            if (mode == 5) return dc.select(std::move(shape));
+            return dc.select(regions::combine(dc.application ? *dc.application : dc.system, shape, mode));
         }
-        auto r = rect(1);
-        if (!mapping.rectangle(r)) return fail(c, 87);
-        auto part = regions::rectangle(r);
+        auto on_device = placed({rect(1)}, mapping);
+        if (!on_device) return fail(c, 87);
+        auto part = std::move(*on_device);
         if (!dc.application && name == "IntersectClipRect") return dc.select(std::move(part));
         return dc.select(regions::combine(dc.application ? *dc.application : dc.system, part,
                                           name == "IntersectClipRect" ? 1 : 4));
@@ -7190,10 +7249,12 @@ struct Gui::Impl {
             value = desktop::color(unsigned(brush - desktop::brush_base));
         else if (auto color = brushes.find(brush); color != brushes.end()) value = color->second;
         else return false;
+        value = resolve(it->second, value);
         attempted(it->second, area);
         if (auto p = patterns.find(brush); p != patterns.end()) {
             auto paint = target(id);
             paint.pattern = &p->second.tile;
+            paint.brush = value;
             for (auto r : it->second.clip) {
                 auto part = intersection(r, area);
                 if (part.empty()) continue;
@@ -7271,30 +7332,31 @@ struct Gui::Impl {
         return 1;
     }
 
-    // Device-context attributes that have no drawing side effect. Only the
-    // MM_TEXT mapping is implemented: its extents are fixed at (1,1) and the
-    // documented Set/Scale calls leave them unchanged. Other mapping modes
-    // and right-to-left layout fail instead of silently drawing unscaled.
+    // Device-context attributes that have no drawing side effect.
     static bool dc_attribute(std::string_view name) {
         constexpr std::string_view entries[]{
-            "GetTextColor", "GetBkColor", "GetBkMode", "GetStretchBltMode", "SetMapMode", "GetMapMode",
-            "SetWindowExtEx", "GetWindowExtEx", "SetViewportExtEx", "GetViewportExtEx",
-            "ScaleWindowExtEx", "ScaleViewportExtEx", "GetCurrentObject", "GetTextFaceW", "GetTextFaceA",
-            "GetLayout", "SetLayout", "GetGraphicsMode", "SetGraphicsMode", "GetTextCharacterExtra",
-            "SetTextCharacterExtra", "GetDCOrgEx", "GetNearestColor"};
-        return std::ranges::find(entries, name) != std::end(entries);
+            "GetTextColor", "GetBkColor", "GetBkMode", "GetStretchBltMode", "GetCurrentObject", "GetTextFaceW",
+            "GetTextFaceA", "GetTextCharacterExtra", "SetTextCharacterExtra", "GetDCOrgEx", "GetNearestColor"};
+        return gdi::Mapping::supports(name) || std::ranges::find(entries, name) != std::end(entries);
     }
 
     Va dc_attributes(std::string_view name, Call& c) {
         auto found = dcs.find(c.arg(0));
-        if (found == dcs.end())
-            return fail(c, 6, name == "GetTextColor" || name == "GetBkColor" || name == "SetLayout"
-                                  ? invalid_color : 0);
+        if (found == dcs.end()) {
+            if (name == "GetCurrentObject" && !c.arg(0)) return 0; // no error
+            return fail(c, 6, name == "GetTextColor" || name == "GetBkColor" || name == "SetLayout" ||
+                              name == "GetLayout" || name == "GetNearestColor" ? invalid_color : 0);
+        }
         auto& dc = found->second;
+        if (gdi::Mapping::supports(name)) {
+            const auto bounds = screen_bounds();
+            auto caps = [&](int index) { return int(desktop::device_caps(index, bounds)); };
+            if (dc.drawing.mapping.mirrored()) target(found->first);
+            return dc.drawing.mapping.change(name, c, {caps(4), caps(6), caps(8), caps(10)});
+        }
         if (name == "GetTextColor") return dc.ink;
         if (name == "GetBkColor") return dc.background;
-        // Every surface is 32-bit true color: the nearest color is exact.
-        if (name == "GetNearestColor") return c.arg(1) & 0xffffff;
+        if (name == "GetNearestColor") return bitmaps.representable(dc.bitmap, resolve(dc, Color(c.arg(1))));
         if (name == "GetDCOrgEx") {
             // The device origin in screen coordinates, matching GetRandomRgn.
             if (!c.arg(1)) return fail(c, 87);
@@ -7308,23 +7370,11 @@ struct Gui::Impl {
         }
         if (name == "GetBkMode") return dc.drawing.mode;
         if (name == "GetStretchBltMode") return dc.stretch;
-        if (name == "GetMapMode" || name == "GetGraphicsMode") return 1; // MM_TEXT, GM_COMPATIBLE
-        if (name == "SetMapMode" || name == "SetGraphicsMode")
-            return Word(c.arg(1)) == 1 ? 1 : fail(c, 87);
-        if (name == "GetLayout") return 0;
-        if (name == "SetLayout") return Word(c.arg(1)) == 0 ? 0 : fail(c, 87, invalid_color);
         if (name == "GetTextCharacterExtra") return 0;
         if (name == "SetTextCharacterExtra") return int(c.arg(1)) == 0 ? 0 : fail(c, 87, 0x80000000u);
-        if (name.ends_with("ExtEx")) {
-            const bool get = name.starts_with("Get");
-            const auto output = c.arg(get ? 1 : name.starts_with("Scale") ? 5 : 3);
-            if (get && !output) return fail(c, 87);
-            if (output) c.memory.write(output, gdi::Point{1, 1});
-            return 1;
-        }
         if (name == "GetCurrentObject") {
             switch (Word(c.arg(1))) {
-            case 1: return dc.pen;
+            case 1: case 11: return dc.pen; // OBJ_PEN, OBJ_EXTPEN
             case 2: return dc.brush;
             case 5: return dc.palette; // OBJ_PAL
             case 6: return dc.font;
@@ -7388,6 +7438,16 @@ struct Gui::Impl {
             auto r = c.memory.read<Rect>(c.arg(1));
             if (!dc.drawing.mapping.rectangle(r)) return fail(c,87);
             const auto brush = c.arg(2);
+            if (!dc.drawing.mapping.upright() && name == "FillRect" && brushes.contains(brush)) {
+                const auto box = c.memory.read<Rect>(c.arg(1));
+                const auto before = std::exchange(dc.brush, brush);
+                const auto drawn = nested("PatBlt", c, {it->first, Va(Word(box.left)), Va(Word(box.top)),
+                    Va(Word(box.right - box.left)), Va(Word(box.bottom - box.top)), 0xf00021});
+                dc.brush = before;
+                return drawn;
+            }
+            if (r.left > r.right) std::swap(r.left, r.right);
+            if (r.top > r.bottom) std::swap(r.top, r.bottom);
             if (name == "FillRect") return fill(it->first,r,brush);
             if (r.empty()) return 0;
             // Partition before clipping. Clipping the input first would
@@ -7409,13 +7469,13 @@ struct Gui::Impl {
             if (!dc.contains(x, y)) return invalid_color;
             const Rect pixel{x, y, x + 1, y + 1};
             if (name == "SetPixel") {
-                surface.fill(pixel, Color(c.arg(3)));
+                surface.fill(pixel, resolve(dc, Color(c.arg(3))));
                 bitmaps.publish(dc.bitmap, pixel);
             } else bitmaps.prepare(dc.bitmap, pixel);
             return surface.pixel(x, y);
         }
-        if (name == "SetTextColor") return std::exchange(dc.ink, Color(c.arg(1)) & 0xffffff);
-        if (name == "SetBkColor") return std::exchange(dc.background, Color(c.arg(1)) & 0xffffff);
+        if (name == "SetTextColor") return std::exchange(dc.ink, Color(c.arg(1)));
+        if (name == "SetBkColor") return std::exchange(dc.background, Color(c.arg(1)));
         if (name == "SetBkMode") {
             auto mode = int(c.arg(1));
             return mode == 1 || mode == 2 ? std::exchange(dc.drawing.mode, mode) : 0;
@@ -7705,7 +7765,7 @@ struct Gui::Impl {
             name == "ExtCreateRegion" || name == "FillRgn" || name == "PaintRgn" || name == "FrameRgn" || name == "InvertRgn" ||
             name == "GetRgnBox" || name == "PtInRegion" || name == "RectInRegion" ||
             name == "GetClipRgn" || name == "SelectClipRgn" || name == "ExtSelectClipRgn" ||
-            name == "GetRandomRgn" || name == "OffsetClipRgn" ||
+            name == "GetRandomRgn" || name == "OffsetClipRgn" || name == "SetMetaRgn" || name == "GetMetaRgn" ||
             name == "GetClipBox" || name == "PtVisible" || name == "RectVisible" ||
             name == "IntersectClipRect" || name == "ExcludeClipRect") {
             try { return region_operation(name, c); }
@@ -7738,6 +7798,18 @@ struct Gui::Impl {
             display_dcs.insert(id);
             return id;
         }
+        if (name == "SetICMMode") {
+            // The mode is remembered only: colours are always sRGB.
+            auto dc = dcs.find(c.arg(0));
+            if (dc == dcs.end()) return fail(c, 6);
+            const auto mode = int(c.arg(1));
+            if (mode < 1 || mode > 4) return fail(c, 87);
+            if (mode == 3) return Va(dc->second.colour_management); // ICM_QUERY
+            dc->second.colour_management = mode == 4 ? 1 : mode;    // ICM_DONE_OUTSIDEDC
+            return 1;
+        }
+        // No profile is installed that could be reported.
+        if (name.starts_with("EnumICMProfiles")) return Va(-1);
         if (name == "GetICMProfileW" || name == "GetICMProfileA") {
             // (dc, size, filename): no color profile is installed for the
             // offscreen display, so there is no file to name.
@@ -7758,7 +7830,6 @@ struct Gui::Impl {
         if (name == "DeleteDC") {
             auto it = dcs.find(c.arg(0));
             if (it == dcs.end() || !it->second.initial_bitmap) return fail(c, 6);
-            bitmaps.destroy(it->second.initial_bitmap, true);
             dcs.erase(it);
             return 1;
         }
@@ -7906,44 +7977,49 @@ struct Gui::Impl {
         }
         if (name == "GetStockObject") {
             auto id = gdi::stock + Word(c.arg(0));
+            if (Word(c.arg(0)) == 20) return bitmaps.create_default(); // the unnamed one every memory DC starts with
             return fonts.contains(id) || pens.contains(id) || brushes.contains(id) || palettes.contains(id) ? id : 0;
         }
-        if (Va result; curve_request(name, c, result)) return result;
         if (Va result; metafile_request(name, c, result)) return result;
         if (gdi::DrawingState::supports(name) || name == "SetTextAlign" || name == "GetTextAlign" ||
             name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
             name == "GetTextMetricsW" || name == "GetTextMetricsA") return drawing_state(name, c);
         if (name == "CreateSolidBrush") {
             auto brush = gdi_handle();
-            brushes.emplace(brush, Word(c.arg(0)) & 0xffffff);
+            brushes.emplace(brush, Word(c.arg(0)));
             return brush;
         }
         if (name == "CreateHatchBrush" || name == "CreatePatternBrush" || name == "CreateDIBPatternBrushPt" ||
-            name == "CreateBrushIndirect") {
-            // LOGBRUSH styles: BS_SOLID 0, BS_NULL 1, BS_HATCHED 2, BS_PATTERN 3, BS_DIBPATTERNPT 6.
-            Word style = 0, color = 0;
-            Va data = 0;
-            if (name == "CreateHatchBrush") { style = 2; data = c.arg(0); color = Word(c.arg(1)) & 0xffffff; }
-            else if (name == "CreatePatternBrush") { style = 3; data = c.arg(0); }
-            else if (name == "CreateDIBPatternBrushPt") { style = 6; data = c.arg(0); color = Word(c.arg(1)); }
-            else {
-                if (!c.arg(0)) return fail(c, 87);
-                struct LogBrush { Word style, color; Va hatch; };
-                const auto lb = c.memory.read<LogBrush>(c.arg(0));
-                style = lb.style; color = lb.color & 0xffffff; data = lb.hatch;
-                if (style == 6) color = lb.color & 0xffff; // DIB_RGB_COLORS or DIB_PAL_COLORS
-                if (style == 0) { auto brush = gdi_handle(); brushes.emplace(brush, color); return brush; }
-                if (style == 1) return gdi::stock + 5; // NULL_BRUSH
+            name == "CreateDIBPatternBrush" || name == "CreateBrushIndirect") {
+            // BS_SOLID 0, BS_NULL 1, BS_HATCHED 2, BS_PATTERN 3, BS_DIBPATTERN 5 (a global
+            // handle), BS_DIBPATTERNPT 6, BS_PATTERN8X8 7
+            struct LogBrush { Word style, color; Va hatch; } lb{};
+            if (name == "CreateHatchBrush") lb = {2, Word(c.arg(1)), Word(c.arg(0))};
+            else if (name == "CreatePatternBrush") lb = {3, 0, c.arg(0)};
+            else if (name == "CreateDIBPatternBrushPt") lb = {6, Word(c.arg(1)), c.arg(0)};
+            else if (name == "CreateDIBPatternBrush") lb = {5, Word(c.arg(1)), c.arg(0)};
+            else if (!c.arg(0)) return fail(c, 87);
+            else lb = c.memory.read<LogBrush>(c.arg(0));
+            if (lb.style == 2 && lb.hatch > 5) {
+                if (lb.hatch >= 12) return 0; // no error
+                lb.style = 0;  // HS_SOLIDCLR and the other device hatches are solid
             }
+            if (lb.style == 1) return gdi::stock + 5; // NULL_BRUSH
+            if (lb.style == 7) lb.style = 3;
             std::optional<gdi::Pattern> tile;
-            if (style == 2) { if (data <= 5) tile = hatch(int(data), color); }
-            else if (style == 3) tile = bitmaps.pattern(data);
-            else if (style == 6 && data && color == 0) tile = packed_dib(c.memory, data); // DIB_PAL_COLORS needs a palette
-            if (!tile) return fail(c, 87);
-            auto brush = gdi_handle();
-            const Color sample = style == 2 ? color : tile->pixels[0] & 0xffffff;
-            brushes.emplace(brush, sample);
-            patterns.emplace(brush, Patterned{std::move(*tile), style, data});
+            if (lb.style == 5) {
+                const auto address = lb.hatch ? rich_services.system(c, "GlobalLock", {lb.hatch}) : 0;
+                if (address) {
+                    tile = brush_tile(c.memory, 6, lb.color & 0xffff, address);
+                    rich_services.system(c, "GlobalUnlock", {lb.hatch});
+                }
+                lb.hatch = address;
+            } else if (lb.style == 2 || lb.style == 3 || lb.style == 6)
+                tile = brush_tile(c.memory, lb.style, lb.style == 6 ? lb.color & 0xffff : lb.color, lb.hatch);
+            if (lb.style && !tile) return fail(c, 87);
+            const auto brush = gdi_handle();
+            brushes.emplace(brush, lb.style == 0 || lb.style == 2 ? lb.color : tile->pixels[0]);
+            if (tile) patterns.emplace(brush, Patterned{std::move(*tile), lb.style == 6 ? 5 : lb.style, lb.hatch});
             return brush;
         }
         if (name == "SetBrushOrgEx" || name == "GetBrushOrgEx") {
@@ -7956,11 +8032,12 @@ struct Gui::Impl {
             if (name == "SetBrushOrgEx") origin = {int(c.arg(1)), int(c.arg(2))};
             return 1;
         }
-        if (name == "UnrealizeObject") return brushes.contains(c.arg(0)) || palettes.contains(c.arg(0)) ? 1 : fail(c, 6);
+        if (name == "UnrealizeObject") return !c.arg(0) ? 0 : brushes.contains(c.arg(0)) || palettes.contains(c.arg(0)) ? 1 : fail(c, 6);
         if (Va result; palette_request(name, c, result)) return result;
         if (Va result; glyph_request(name, c, result)) return result;
         if (name == "GetObjectType") {
             const auto id = c.arg(0);
+            if (!id) return fail(c, 6);
             if (auto rec = recordings.find(id); rec != recordings.end()) return rec->second.enhanced ? 12 : 4; // metafile DCs
             if (auto dc = dcs.find(id); dc != dcs.end()) return dc->second.initial_bitmap ? 10 : 3; // OBJ_MEMDC, OBJ_DC
             if (ext_pens.contains(id)) return 11; // OBJ_EXTPEN
@@ -7969,36 +8046,58 @@ struct Gui::Impl {
             if (brushes.contains(id)) return 2;
             if (palettes.contains(id)) return 5;
             if (fonts.contains(id)) return 6;
-            if (bitmaps.surface(id)) return 7;
+            if (bitmaps.contains(id)) return 7;
             if (shapes.contains(id)) return 8;
             return fail(c, 6);
         }
-        if (name == "CreatePenIndirect") {
+        if (name == "CreatePenIndirect" || name == "CreatePen") {
             // LOGPEN { style, POINT width, colour }
-            if (!c.arg(0)) return fail(c, 87);
-            return nested("CreatePen", c, {Va(c.memory.read<Word>(c.arg(0))), Va(c.memory.read<Word>(c.arg(0) + 4)),
-                                          Va(c.memory.read<Word>(c.arg(0) + 12))});
+            const bool indirect = name == "CreatePenIndirect";
+            if (indirect && !c.arg(0)) return fail(c, 87);
+            auto pen = indirect ? c.memory.read<Pen>(c.arg(0)) : Pen{Word(c.arg(0)), int(c.arg(1)), 0, Word(c.arg(2))};
+            if (pen.style == 5) return gdi::stock + 8; // NULL_PEN
+            if (pen.style > 6) pen.style = 0;
+            pen.width = pen.width == std::numeric_limits<int>::min() ? 0 : std::abs(pen.width);
+            pen.reserved = 0;
+            const auto id = gdi_handle();
+            pens.emplace(id, pen);
+            return id;
         }
         if (name == "ExtCreatePen") {
             // (style, width, LOGBRUSH, dash count, dashes)
-            const Word style = Word(c.arg(0)), width = Word(c.arg(1)), count = Word(c.arg(3));
-            const Word type = style & 0xf0000, kind = style & 0xf;
-            if ((type != 0 && type != 0x10000) || !c.arg(2) || kind > 8 || int(width) < 0) return fail(c, 87);
-            const Word brush_style = c.memory.read<Word>(c.arg(2)), color = c.memory.read<Word>(c.arg(2) + 4) & 0xffffff;
-            const Va hatch = c.memory.read<Va>(c.arg(2) + 8);
+            const Word style = Word(c.arg(0)), count = Word(c.arg(3));
+            const Word type = style & 0xf0000, kind = style & 0xf, cap = style & 0xf00, join = style & 0xf000;
+            const int width = int(c.arg(1)) == std::numeric_limits<int>::min() ? 0 : std::abs(int(c.arg(1)));
             const bool cosmetic = type == 0;
-            if (cosmetic && (width != 1 || (brush_style != 0 && brush_style != 1))) return fail(c, 87);
-            if (kind == 8 && !cosmetic) return fail(c, 87); // PS_ALTERNATE is cosmetic only
-            if (kind == 7 ? (!count || count > 16 || !c.arg(4)) : count != 0) return fail(c, 87);
-            if (brush_style > 9) return fail(c, 87);
+            if (int(count) < 0) return 0; // no error
+            if ((type != 0 && type != 0x10000) || !c.arg(2) || kind > 8 || cap > 0x200 || join > 0x2000 ||
+                (kind == 7 ? !count || count > 16 || !c.arg(4) : count != 0)) return fail(c, 87);
+            if (kind == 5) return gdi::stock + 8; // NULL_PEN
+            auto brush_style = c.memory.read<Word>(c.arg(2));
+            auto color = c.memory.read<Word>(c.arg(2) + 4);
+            const Va hatch = c.memory.read<Va>(c.arg(2) + 8);
+            // PS_INSIDEFRAME is geometric only and PS_ALTERNATE cosmetic only.
+            if (cosmetic ? int(c.arg(1)) != 1 || brush_style || kind == 6 : kind == 8) return fail(c, 87);
+            if (brush_style == 1) return gdi::stock + 8;
             std::vector<Word> dashes(count);
-            for (Word i = 0; i < count; ++i) dashes[i] = c.memory.read<Word>(c.arg(4) + 4 * i);
-            // The rasterizer knows the stock dash patterns: user styles draw
-            // dashed, alternate pixels dotted, and a null brush draws nothing.
-            const Word drawn = brush_style == 1 ? 5 : kind == 7 ? 1 : kind == 8 ? 2 : kind;
-            auto id = gdi_handle();
-            pens.emplace(id, Pen{drawn, int(width), 0, color});
-            ext_pens.emplace(id, ExtPen{style, width, brush_style, color, hatch, std::move(dashes)});
+            if (count) c.memory.read(c.arg(4), dashes.data(), count * 4);
+            if (count && (std::ranges::any_of(dashes, [](Word n) { return int(n) < 0; }) ||
+                          std::ranges::all_of(dashes, [](Word n) { return !n; }))) return fail(c, 87);
+            std::optional<gdi::Pattern> tile;
+            if (brush_style == 2 || brush_style == 3) tile = brush_tile(c.memory, brush_style, color, hatch);
+            else if (brush_style == 6) tile = brush_tile(c.memory, 6, color & 0xffff, hatch);
+            else if (brush_style == 5) {
+                if (const auto address = hatch ? rich_services.system(c, "GlobalLock", {hatch}) : 0) {
+                    tile = brush_tile(c.memory, 6, color & 0xffff, address);
+                    rich_services.system(c, "GlobalUnlock", {hatch});
+                }
+                brush_style = 6;
+            }
+            if (brush_style && !tile) return fail(c, 87);
+            if (brush_style > 2) color = 0;
+            const auto id = gdi_handle();
+            pens.emplace(id, Pen{kind, width, 0, color});
+            ext_pens.emplace(id, ExtPen{style, Word(width), brush_style, color, hatch, std::move(dashes), std::move(tile)});
             return id;
         }
         if (name == "GetDeviceGammaRamp" || name == "SetDeviceGammaRamp") {
@@ -8016,63 +8115,19 @@ struct Gui::Impl {
                 if (std::abs(int(ramp[std::size_t(i)]) - (i % 256) * 257) > 256) return fail(c, 50);
             return 1;
         }
-        if (name == "CreatePen") {
-            auto style = Word(c.arg(0)), width = Word(c.arg(1));
-            if (style > 6 || int(width) < 0) return fail(c, 87);
-            // Dashed cosmetic styles are solid above one logical unit.
-            if (width > 1 && style >= 1 && style <= 4) style = 0;
-            auto id = gdi_handle();
-            pens.emplace(id, Pen{style, int(width), 0, Word(c.arg(2)) & 0xffffff});
-            return id;
-        }
         if (name == "GetObjectW" || name == "GetObjectA") {
-            auto object = [&](const auto& data) -> Va {
-                if (!c.arg(2)) return sizeof(data);
-                if (int(c.arg(1)) < int(sizeof(data))) return 0;
-                c.memory.write(c.arg(2), data);
-                return sizeof(data);
-            };
-            auto id = c.arg(0);
-            if (auto font = fonts.find(id); font != fonts.end())
-                return name.ends_with('W') ? object(font->second) : object(gdi::ansi(font->second));
-            if (auto ext = ext_pens.find(id); ext != ext_pens.end()) {
-                // EXTLOGPEN: style, width, brush style, colour, hatch, count, entries
-                const auto& p = ext->second;
-                const Word size = Word(std::max<std::size_t>(32, 28 + 4 * p.dashes.size()));
-                if (!c.arg(2)) return size;
-                if (Word(c.arg(1)) < size) return 0;
-                std::vector<std::uint8_t> bytes(size, 0);
-                const Word head[]{p.style, p.width, p.brush_style, p.color};
-                std::memcpy(bytes.data(), head, sizeof(head));
-                std::memcpy(bytes.data() + 16, &p.hatch, 8);
-                const Word count = Word(p.dashes.size());
-                std::memcpy(bytes.data() + 24, &count, 4);
-                if (count) std::memcpy(bytes.data() + 28, p.dashes.data(), 4 * count);
-                c.memory.write(c.arg(2), bytes.data(), bytes.size());
-                return size;
-            }
-            if (auto pen = pens.find(id); pen != pens.end()) return object(pen->second);
-            if (auto palette = palettes.find(id); palette != palettes.end())
-                return object(std::uint16_t(palette->second.size())); // the entry count
-            if (bitmaps.surface(id)) return bitmaps.get_object(c);
-            if (auto brush = brushes.find(id); brush != brushes.end()) {
-                struct Brush { Word style, color; Va hatch; };
-                if (auto p = patterns.find(id); p != patterns.end()) {
-                    const Word color = p->second.style == 2 ? brush->second : p->second.style == 6 ? 0 : 0;
-                    return object(Brush{p->second.style, color, p->second.data});
-                }
-                return object(Brush{id == gdi::stock + 5 ? 1u : 0u, brush->second, 0});
-            }
-            return fail(c, 6);
+            try { return get_object(name, c); }
+            catch (const MemoryFault&) { return fail(c, 998); }
         }
         if (name == "DeleteObject") {
             auto id = c.arg(0);
+            if (!id) return 0; // no error
             if (gdi::is_stock(id)) return brushes.contains(id) || pens.contains(id) || fonts.contains(id) || palettes.contains(id);
             if (selected(id)) return 0;
             if (palettes.erase(id)) return 1;
             if (brushes.erase(id)) { patterns.erase(id); return 1; }
             ext_pens.erase(id);
-            return shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
+            return shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id, &c);
         }
         if (dc_attribute(name)) return dc_attributes(name, c);
         if (name == "DrawEdge" || name == "DrawFrameControl") {
@@ -8588,7 +8643,7 @@ bool Gui::supports(std::string_view name) {
         "PostMessageA", "GetMessageA", "PeekMessageA", "DispatchMessageA",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW", "WaitMessage",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
-        "CreateDCW", "CreateDCA", "CreateICW", "CreateICA", "GetICMProfileW", "GetICMProfileA",
+        "CreateDCW", "CreateDCA", "CreateICW", "CreateICA", "GetICMProfileW", "GetICMProfileA", "SetICMMode", "EnumICMProfilesW", "EnumICMProfilesA",
         "CreatePalette", "CreateHalftonePalette",
         "GetPaletteEntries", "SetPaletteEntries", "AnimatePalette", "ResizePalette", "GetNearestPaletteIndex",
         "SelectPalette", "RealizePalette", "GetSystemPaletteEntries", "GetSystemPaletteUse", "SetSystemPaletteUse",
@@ -8611,7 +8666,7 @@ bool Gui::supports(std::string_view name) {
         "GetCharWidthFloatA", "GetCharABCWidthsW", "GetCharABCWidthsA", "GetCharABCWidthsFloatW",
         "GetCharABCWidthsFloatA", "GetCharABCWidthsI", "GetCharWidthI", "GetGlyphOutlineW", "GetGlyphOutlineA",
         "GetOutlineTextMetricsW", "GetOutlineTextMetricsA", "GetFontData", "GetCharacterPlacementW",
-        "GetWorldTransform", "SetWorldTransform", "ModifyWorldTransform",
+        "PlgBlt", "GetTransform", "SetVirtualResolution",
         "EnumFontFamiliesW", "EnumFontFamiliesA", "EnumFontFamiliesExA", "TranslateCharsetInfo",
         "AddFontResourceExW", "AddFontResourceExA", "AddFontResourceW", "AddFontResourceA",
         "RemoveFontResourceExW", "RemoveFontResourceExA", "RemoveFontResourceW", "RemoveFontResourceA",
@@ -8642,7 +8697,7 @@ bool Gui::supports(std::string_view name) {
         "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",
         "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32A", "GetTextExtentExPointW",
         "GetTextExtentExPointA", "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "FrameRect", "GetPixel", "SetPixel", "SetTextColor",
-        "CreateHatchBrush", "CreatePatternBrush", "CreateDIBPatternBrushPt", "CreateBrushIndirect",
+        "CreateHatchBrush", "CreatePatternBrush", "CreateDIBPatternBrushPt", "CreateDIBPatternBrush", "CreateBrushIndirect", "SetMetaRgn", "GetMetaRgn",
         "SetBrushOrgEx", "GetBrushOrgEx", "UnrealizeObject", "GetObjectType", "DrawFocusRect",
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
@@ -8651,7 +8706,7 @@ bool Gui::supports(std::string_view name) {
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name) ||
-           gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) || richedit::Services::supports(name) ||
+           gdi::paths::supports(name) || gdi::text_info::supports(name) || richedit::supports(name) || richedit::Services::supports(name) ||
            gdi::extras::supports(name);
 }
 

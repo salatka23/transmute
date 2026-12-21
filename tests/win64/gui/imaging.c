@@ -96,7 +96,8 @@ int entry(void) {
     SetPixel(dc, 0, 1, 0x0000f0); // nearest is red, entry 1
     if (indices[4] != 1) return 4;
     u32 table[4];
-    if (GetDIBColorTable(dc, 0, 4, table) != 4 || table[1] != 0xff0000 || GetDIBColorTable(dc, 4, 1, table)) return 5;
+    if (GetDIBColorTable(dc, 0, 4, table) != 4 || table[1] != 0xff0000 || GetDIBColorTable(dc, 4, 1, table) != 1 ||
+        table[0] || GetDIBColorTable(dc, 256, 1, table)) return 5; // the table is always complete
     const u32 yellow = 0xffff00; // RGBQUAD: red and green
     if (SetDIBColorTable(dc, 3, 1, &yellow) != 1 || GetPixel(dc, 2, 0) != 0x00ffff) return 6;
     bitmap object;

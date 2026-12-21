@@ -145,7 +145,7 @@ int entry(void) {
     if (AddFontResourceExW(file_name, 0x10, 0)) return 29;
     float xform[6] = {0};
     if (!GetWorldTransform(dc, xform) || xform[0] != 1 || xform[3] != 1 || SetWorldTransform(dc, xform) ||
-        !ModifyWorldTransform(dc, 0, 1)) return 30;
+        ModifyWorldTransform(dc, 0, 1)) return 30; // both need GM_ADVANCED
 
     // USER32 text helpers draw through the DC.
     rect all = {0, 0, 200, 100};

@@ -58,12 +58,12 @@ Name gui_module(Name name) {
         "ScaleViewportExtEx","GetCurrentObject","GetTextFaceW","GetTextFaceA","GetLayout","SetLayout",
         "GetGraphicsMode","SetGraphicsMode","GetTextCharacterExtra","SetTextCharacterExtra",
         "GetRandomRgn","OffsetClipRgn","GetDCOrgEx","GetNearestColor",
-        "CreateHatchBrush","CreatePatternBrush","CreateDIBPatternBrushPt","CreateBrushIndirect",
+        "CreateHatchBrush","CreatePatternBrush","CreateDIBPatternBrushPt","CreateDIBPatternBrush","CreateBrushIndirect","SetMetaRgn","GetMetaRgn",
         "SetBrushOrgEx","GetBrushOrgEx","UnrealizeObject","GetObjectType",
         "CreateEllipticRgn","CreateEllipticRgnIndirect","CreateRoundRectRgn","CreatePolygonRgn",
         "CreatePolyPolygonRgn","SetRectRgn","EqualRgn","GetRegionData","ExtCreateRegion","FillRgn",
         "PaintRgn","FrameRgn","InvertRgn",
-        "CreateDCW","CreateDCA","CreateICW","CreateICA","GetICMProfileW","GetICMProfileA",
+        "CreateDCW","CreateDCA","CreateICW","CreateICA","GetICMProfileW","GetICMProfileA","SetICMMode","EnumICMProfilesW","EnumICMProfilesA",
         "CreatePalette","CreateHalftonePalette",
         "GetPaletteEntries","SetPaletteEntries","AnimatePalette","ResizePalette","GetNearestPaletteIndex",
         "SelectPalette","RealizePalette","GetSystemPaletteEntries","GetSystemPaletteUse","SetSystemPaletteUse",
@@ -73,14 +73,14 @@ Name gui_module(Name name) {
         "GetCharWidthFloatA","GetCharABCWidthsW","GetCharABCWidthsA","GetCharABCWidthsFloatW",
         "GetCharABCWidthsFloatA","GetCharABCWidthsI","GetCharWidthI","GetGlyphOutlineW","GetGlyphOutlineA",
         "GetOutlineTextMetricsW","GetOutlineTextMetricsA","GetFontData","GetCharacterPlacementW",
-        "GetWorldTransform","SetWorldTransform","ModifyWorldTransform",
+        "GetWorldTransform","SetWorldTransform","ModifyWorldTransform","PlgBlt","GetTransform","SetVirtualResolution","CreateDiscardableBitmap",
         "EnumFontFamiliesW","EnumFontFamiliesA","EnumFontFamiliesExA","TranslateCharsetInfo",
         "AddFontResourceExW","AddFontResourceExA","AddFontResourceW","AddFontResourceA",
         "RemoveFontResourceExW","RemoveFontResourceExA","RemoveFontResourceW","RemoveFontResourceA",
         "AddFontMemResourceEx","RemoveFontMemResourceEx",
         "GetBitmapBits","SetBitmapBits","CreateBitmapIndirect","GetDIBColorTable","SetDIBColorTable",
         "CreateDIBitmap","MaskBlt","GdiGradientFill","GdiTransparentBlt",
-        "Arc","ArcTo","Chord","Pie","PolyBezier","PolyBezierTo","PolyPolygon","PolyPolyline",
+        "Arc","ArcTo","Chord","Pie","PolyBezier","PolyBezierTo","PolyPolygon","PolyPolyline","PolyDraw","AngleArc","SetMiterLimit","GetMiterLimit",
         "SetArcDirection","GetArcDirection","CreatePenIndirect","ExtCreatePen","GetDeviceGammaRamp",
         "SetDeviceGammaRamp","ExtFloodFill","FloodFill","SetDIBitsToDevice",
         "CreateEnhMetaFileW","CreateEnhMetaFileA","CloseEnhMetaFile","DeleteEnhMetaFile",
@@ -107,7 +107,7 @@ Name gui_module(Name name) {
     if (contains(dialogs,name)) return "comdlg32.dll";
     if (spooler::supports(name)) return "winspool.drv";
     if (accessibility::supports(name)) return "oleacc.dll";
-    if (contains(gdi,name) || gdi::paths::Paths::supports(name) || gdi::text_info::supports(name) ||
+    if (contains(gdi,name) || gdi::paths::supports(name) || gdi::text_info::supports(name) ||
         gdi::extras::supports(name))
         return "gdi32.dll";
     if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";

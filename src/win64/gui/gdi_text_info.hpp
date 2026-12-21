@@ -29,7 +29,7 @@ inline bool supports(std::string_view name) {
         "GetTextCharsetInfo", "GetTextCharset", "GetFontLanguageInfo", "GetFontUnicodeRanges",
         "GetKerningPairsW", "GetKerningPairsA", "GetKerningPairs", "GetGlyphIndicesW", "GetGlyphIndicesA",
         "GetTextExtentPointI", "GetTextExtentExPointI", "SetTextJustification", "GetRasterizerCaps",
-        "SetMapperFlags", "GetAspectRatioFilterEx", "GdiSetBatchLimit", "GdiGetBatchLimit", "SetICMMode",
+        "SetMapperFlags", "GetAspectRatioFilterEx", "GdiSetBatchLimit", "GdiGetBatchLimit",
         "GetBoundsRect", "SetBoundsRect", "CreateFontIndirectExW", "CreateFontIndirectExA",
         "GetCharacterPlacementA"};
     return std::ranges::find(names, name) != std::end(names);
@@ -112,11 +112,6 @@ inline Va dispatch(std::string_view name, Call& c, Host& host) {
         if (name == "GetFontLanguageInfo") return 0; // no special placement, glyphs, kerning or DBCS
         if (name == "SetTextJustification") return 1;
         if (name == "SetMapperFlags") return 0;
-        if (name == "SetICMMode") {
-            const auto mode = std::uint32_t(c.arg(1));
-            if (mode < 1 || mode > 4) return 0;
-            return 1; // ICM_QUERY reports ICM_OFF; the other modes are accepted
-        }
         if (name == "GetAspectRatioFilterEx") {
             if (!c.arg(1)) return fail(87);
             const std::int32_t size[2]{0, 0};
