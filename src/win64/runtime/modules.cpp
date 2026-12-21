@@ -61,7 +61,9 @@ bool system_library(std::string_view name) {
         "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
         "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
-        "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll"
+        "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll",
+        // The Vulkan loader, thunked to the host's MoltenVK.
+        "vulkan-1.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native);
 }

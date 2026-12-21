@@ -70,6 +70,9 @@ public:
     virtual Va revision() const noexcept = 0;
     virtual void changed() noexcept = 0;
     virtual void flush(std::size_t offset, std::size_t length) = 0;
+    // A view that never aliases guest code and needs no revision may take
+    // direct stores in the flat space (host GPU memory mapped by Vulkan).
+    virtual bool direct_writes() const noexcept { return false; }
 };
 
 struct MemoryFault : std::runtime_error {

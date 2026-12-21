@@ -1165,6 +1165,25 @@ foreach(program d3d11 triangle swapchain texture composite dynamic depth instanc
     set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
 endforeach()
 
+# Vulkan guests run over vulkan-1.dll, which forwards to a fetched MoltenVK
+# (scripts/win64/fetch-moltenvk.sh). Without the download the tests are skipped.
+win64_import_library(vulkan-1 "${graphics_tests}")
+add_custom_command(OUTPUT "${guest_dir}/vulkan_shaders.h"
+    COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/spirv.py" "${guest_dir}/vulkan_shaders.h"
+    DEPENDS "${graphics_tests}/spirv.py" VERBATIM)
+foreach(program vulkan)
+    win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
+        LIBS "${kernel_lib}" "${guest_dir}/vulkan-1.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+        HEADERS "${api_header}" "${graphics_tests}/vulkan.h" "${guest_dir}/vulkan_shaders.h"
+        FLAGS "-I${guest_dir}" -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+    if(EXISTS "${TRANSMUTE_MOLTENVK}")
+        add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}"
+            "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
+            "${guest_dir}/${program}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
+    endif()
+endforeach()
+
 add_test(NAME win64_persistent_cache COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/win64/jit/persistent.py" "$<TARGET_FILE:transmute-win64>"
     "${guest_dir}/compute.exe" "${guest_dir}/jit_smc.exe" "${CMAKE_CURRENT_BINARY_DIR}")

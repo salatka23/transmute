@@ -52,10 +52,17 @@ target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
     "-framework AppKit" "-framework CoreGraphics" "-framework CoreText" "-framework ImageIO" "-framework Foundation")
 
 add_library(win64_graphics src/win64/graphics/graphics.cpp src/win64/graphics/dxbc.cpp
-    src/win64/graphics/metal.mm src/win64/graphics/gl.cpp)
+    src/win64/graphics/metal.mm src/win64/graphics/gl.cpp
+    src/win64/graphics/vulkan.cpp src/win64/graphics/vulkan_layer.mm)
 set_target_properties(win64_graphics PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_graphics PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
-target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE win64_gui "-framework OpenGL" "-framework Metal" "-framework Foundation")
+target_link_libraries(win64_graphics PUBLIC win64_engine win64_vm PRIVATE win64_gui "-framework OpenGL" "-framework Metal"
+    "-framework QuartzCore" "-framework Foundation")
+# vulkan-1.dll loads MoltenVK at run time (scripts/win64/fetch-moltenvk.sh).
+set(TRANSMUTE_MOLTENVK "${PROJECT_SOURCE_DIR}/artifacts/tools/moltenvk/current/libMoltenVK.dylib"
+    CACHE FILEPATH "Default host Vulkan driver for the guest vulkan-1.dll")
+set_source_files_properties(src/win64/graphics/vulkan.cpp PROPERTIES
+    COMPILE_DEFINITIONS "TRANSMUTE_MOLTENVK_DEFAULT=\"${TRANSMUTE_MOLTENVK}\"")
 
 # Generate Unicode property pages from the build host's public Unicode
 # database. The native runner never embeds Python or loads Windows data.

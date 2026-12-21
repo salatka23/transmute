@@ -6,6 +6,7 @@
 #include "win64/gui/d2d.hpp"
 #include "win64/graphics/graphics.hpp"
 #include "win64/graphics/gl.hpp"
+#include "win64/graphics/vulkan.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/function_tables.hpp"
@@ -89,6 +90,7 @@ public:
     const GuestThread& main_thread() const { return main_; }
     MultimediaStats audio_statistics() const { return multimedia_.stats(); }
     GraphicsStats graphics_statistics() const { return graphics_.statistics(); }
+    VulkanStats vulkan_statistics() const { return vulkan_.statistics(); }
     Va live_d2d_objects() const { return d2d_.live_objects(); }
     Va live_dwrite_objects() const { return dwrite_.live_objects(); }
     GuiStats gui_statistics() const { return gui_.statistics(); }
@@ -149,6 +151,7 @@ private:
     Com com_{vm_,gui_,&registry_,&files_};
     Digests digests_;
     Graphics graphics_{memory_,vm_};
+    Vulkan vulkan_{memory_,vm_};
     std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;
     ProcessStats stats_;

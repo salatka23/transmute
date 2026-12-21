@@ -92,6 +92,7 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
     const auto& process = runtime.statistics();
     const auto gui = runtime.gui_statistics();
     const auto gpu = runtime.graphics_statistics();
+    const auto vk = runtime.vulkan_statistics();
     const auto audio = runtime.audio_statistics();
     const auto c = runtime.counters();
     const auto& cpu = thread.cpu;
@@ -138,6 +139,10 @@ void stats(const Runtime& runtime, std::optional<std::uint32_t> code) {
               << ",\"metal_draws\":" << gpu.metal_draws << ",\"metal_indirect_draws\":" << gpu.metal_indirect_draws
               << ",\"metal_dispatches\":" << gpu.metal_dispatches
               << ",\"translated_shaders\":" << gpu.translated_shaders
+              << ",\"vulkan\":{\"calls\":" << vk.calls << ",\"instances\":" << vk.instances
+              << ",\"devices\":" << vk.devices << ",\"presents\":" << vk.presents
+              << ",\"window_frames\":" << vk.window_frames << ",\"mapped_bytes\":" << vk.mapped_bytes
+              << ",\"callbacks\":" << vk.callbacks << ",\"dropped_callbacks\":" << vk.dropped_callbacks << '}' 
               << ",\"readback_bytes\":" << gpu.readback_bytes << ",\"live_objects\":" << gpu.live_objects
               << ",\"live_d2d_objects\":" << runtime.live_d2d_objects()
               << ",\"live_dwrite_objects\":" << runtime.live_dwrite_objects()

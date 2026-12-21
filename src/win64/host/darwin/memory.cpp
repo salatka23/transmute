@@ -165,7 +165,8 @@ struct Backing {
         // A shared view can alias executable pages in this or another
         // process. Its writes must publish the view revision, so only
         // private memory accepts direct stores.
-        if ((rights & Write) && !(rights & Execute) && !host_readonly && !view) bits |= fast_write;
+        if ((rights & Write) && !(rights & Execute) && !host_readonly && (!view || view->direct_writes()))
+            bits |= fast_write;
         return bits;
     }
 
