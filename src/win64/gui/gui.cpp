@@ -1058,6 +1058,18 @@ struct Gui::Impl {
         else if (command == 3) win->style = (win->style & ~minimized) | maximized;
         else if (command == 1 || command == 4 || command == 9) win->style &= ~(minimized | maximized);
         show(c, win, command != 0);
+        if (command == 1 || command == 2 || command == 3 || command == 5 || command == 9 || command == 10)
+            show_activates(c, win);
+    }
+
+    // Showing a top-level window with an activating command (and creating
+    // one with WS_VISIBLE) makes it the active and foreground window, as
+    // documented for ShowWindow. WS_EX_NOACTIVATE windows never activate.
+    void show_activates(Call& c, const Hwnd& win) {
+        if (!window(win->hwnd) || win->destroying || (win->style & child_style) || win->message_only ||
+            (win->extended & 0x08000000) || !enabled(win) || active_window == win->hwnd)
+            return;
+        activate(c, win);
     }
 
     Va find_window(Call& c, bool extended,bool ansi) {
@@ -3257,6 +3269,7 @@ struct Gui::Impl {
         if (!win->destroying && (win->style & visible)) {
             win->invalidate(win->area, true);
             send(c, win, wm_show_window, 1);
+            show_activates(c, win);
         }
         if (!win->destroying && (win->extended & 0x40) && parent && parent->mdi) // WS_EX_MDICHILD
             mdi_activate(c, parent, win->hwnd);
