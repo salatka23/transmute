@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/graphics/metal.hpp"
 #include "win64/graphics/raster.hpp"
+#include "win64/graphics/d3d8.hpp"
 #include "win64/graphics/d3d9.hpp"
 #include "win64/graphics/dxbc.hpp"
 #include "win64/graphics/dxgi.hpp"
@@ -529,6 +530,7 @@ struct Graphics::Impl {
     GraphicsStats stats;
     Va allocated_bytes{};
     std::unique_ptr<d3d9::Runtime> d3d9;
+    std::unique_ptr<d3d8::Runtime> d3d8;
 
     Impl(Memory& memory, VirtualMemory& vm) : memory(memory), vm(vm) {}
 
@@ -546,6 +548,11 @@ struct Graphics::Impl {
                 },
                 stats});
         return *d3d9;
+    }
+
+    d3d8::Runtime& direct3d8() {
+        if (!d3d8) d3d8 = std::make_unique<d3d8::Runtime>(memory, vm, direct3d9());
+        return *d3d8;
     }
 
     Va allocate(std::size_t n) {
@@ -2575,15 +2582,21 @@ void Graphics::bind_present(Present present) {
 bool Graphics::supports(Name name) {
     return name == "D3D11CreateDevice" || name == "D3D11CreateDeviceAndSwapChain" ||
            name == "CreateDXGIFactory" || name == "CreateDXGIFactory1" || name == "CreateDXGIFactory2" ||
-           d3d9::Runtime::exports(name);
+           d3d9::Runtime::exports(name) || d3d8::Runtime::exports(name);
 }
 
-bool Graphics::direct3d9(Name name) { return d3d9::Runtime::exports(name); }
+Name Graphics::owner(Name name) {
+    if (d3d8::Runtime::exports(name)) return "d3d8.dll";
+    if (d3d9::Runtime::exports(name)) return "d3d9.dll";
+    return name.starts_with("CreateDXGIFactory") ? "dxgi.dll" : "d3d11.dll";
+}
 
 std::optional<Va> Graphics::dispatch(Name name, Call& call) {
-    if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D9.")) return std::nullopt;
+    if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D9.") && !name.starts_with("D3D8."))
+        return std::nullopt;
     std::lock_guard lock(impl_->mutex);
     if (name.starts_with("D3D9.") || d3d9::Runtime::exports(name)) return impl_->direct3d9().dispatch(name, call);
+    if (name.starts_with("D3D8.") || d3d8::Runtime::exports(name)) return impl_->direct3d8().dispatch(name, call);
     try {
         if (name.starts_with("CreateDXGIFactory")) return impl_->create_factory(name,call);
         if (supports(name)) return impl_->factory(call, name == "D3D11CreateDeviceAndSwapChain");

@@ -72,11 +72,14 @@ struct VertexLink {
     std::array<std::uint8_t,4> textures{}; // vertex texture types for vs_3_0
 };
 
+// A bound depth texture, beside the D3DSAMPLER_TEXTURE_TYPE codes.
+constexpr std::uint8_t ShadowMap = 5;
+
 struct PixelLink {
     std::vector<Extra> extras;               // SM3 vertex outputs beyond the canonical set
     unsigned alpha_func{8};                  // D3DCMP_*, 8 = always
     unsigned fog{};                          // 0 none, 1 vertex factor, 2 exp, 3 exp2, 4 linear (table)
-    bool flat{}, fog_enabled{};
+    bool flat{}, fog_enabled{}, point_sprite{};
     std::array<std::uint8_t,16> textures{};  // bound texture types for ps_1_x
     unsigned targets{1};
     std::array<std::uint8_t,16> projected{}; // ps_1_x TEXTURETRANSFORMFLAGS projection count
@@ -89,7 +92,7 @@ std::string pixel_msl(const Program& program, const PixelLink& link);
 // without altering control flow travel in uniforms instead.
 struct FixedVertex {
     bool rhw{}, normal{}, diffuse{}, specular{}, lighting{}, normalize{}, local_viewer{}, color_vertex{};
-    bool point_size{}, points{}, range_fog{};
+    bool point_size{}, points{}, range_fog{}, highlights{};
     unsigned blend_weights{}, texcoords{};       // number of blend weights; texcoord set bitmask
     std::array<std::uint8_t,8> texcoord_size{};  // components per incoming set
     std::array<Dword,8> texcoord_index{};        // D3DTSS_TEXCOORDINDEX per stage
