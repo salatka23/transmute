@@ -29,6 +29,8 @@ public:
     struct Selection { Va menu; unsigned position; bool enabled; unsigned style; };
     std::optional<Selection> select(Va menu, unsigned id) const;
     unsigned style(Va menu) const;
+    // Every command of a menu and its submenus, for diagnostics.
+    std::vector<std::pair<unsigned,std::u16string>> commands(Va menu) const;
 
 private:
     struct Impl;

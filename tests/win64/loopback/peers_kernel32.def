@@ -1,0 +1,10 @@
+LIBRARY kernel32.dll
+EXPORTS
+    ExitProcess
+    WaitForSingleObject
+    GetCommandLineW
+    GetModuleFileNameW
+    CreateProcessW
+    GetExitCodeProcess
+    GetStdHandle
+    WriteFile

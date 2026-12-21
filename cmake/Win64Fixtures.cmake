@@ -194,6 +194,14 @@ win64_fixture(loopback SOURCE "${loopback_tests}/loopback.c" HEADERS "${api_head
 add_test(NAME win64_m4_loopback COMMAND "${Python3_EXECUTABLE}" -B "${loopback_tests}/verify.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/loopback.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m4_loopback PROPERTIES TIMEOUT 60)
+# Two processes: the private network spans a process tree.
+win64_import_library(peers_kernel32 "${loopback_tests}")
+win64_fixture(peers SOURCE "${loopback_tests}/peers.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/peers_kernel32.lib" "${guest_dir}/loopback_ws2_32.lib")
+add_test(NAME win64_m4_loopback_peers COMMAND "${Python3_EXECUTABLE}" -B
+    "${PROJECT_SOURCE_DIR}/tests/win64/compat/run_in_prefix.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/peers.exe" peers.exe "loopback TCP across two processes OK")
+set_tests_properties(win64_m4_loopback_peers PROPERTIES TIMEOUT 120)
 win64_import_library(datagrams "${loopback_tests}")
 win64_fixture(datagrams SOURCE "${loopback_tests}/datagrams.c" HEADERS "${api_header}"
     LIBS "${guest_dir}/loopback_kernel32.lib" "${guest_dir}/datagrams.lib")
@@ -685,6 +693,14 @@ win64_fixture(handles SOURCE "${gui_tests}/handles.c" SUBSYSTEM windows
 add_test(NAME win64_gui_handles COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/handles.exe" "${CMAKE_CURRENT_BINARY_DIR}" "GUI handles OK")
 set_tests_properties(win64_gui_handles PROPERTIES TIMEOUT 90)
+win64_import_library(tray_shell32 "${gui_tests}")
+win64_import_library(tray_user32 "${gui_tests}")
+win64_fixture(tray SOURCE "${gui_tests}/tray.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/tray_user32.lib"
+        "${guest_dir}/tray_shell32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_tray COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/tray.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/tray.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_gui_tray PROPERTIES TIMEOUT 90)
 win64_import_library(superclass_user32 "${gui_tests}")
 win64_fixture(superclass SOURCE "${gui_tests}/superclass.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/superclass_user32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
