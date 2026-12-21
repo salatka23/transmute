@@ -3,6 +3,7 @@
 #include "win64/abi/call.hpp"
 #include "win64/graphics/metal.hpp"
 #include "win64/graphics/raster.hpp"
+#include "win64/graphics/d3d9.hpp"
 #include "win64/graphics/dxbc.hpp"
 #include "win64/graphics/dxgi.hpp"
 #include "win64/runtime/vm.hpp"
@@ -527,8 +528,25 @@ struct Graphics::Impl {
     std::map<Va, Object> objects;
     GraphicsStats stats;
     Va allocated_bytes{};
+    std::unique_ptr<d3d9::Runtime> d3d9;
 
     Impl(Memory& memory, VirtualMemory& vm) : memory(memory), vm(vm) {}
+
+    d3d9::Runtime& direct3d9() {
+        if (!d3d9)
+            d3d9 = std::make_unique<d3d9::Runtime>(d3d9::Host{
+                memory, vm,
+                [this]() -> metal::Queue& {
+                    if (!queue) queue = std::make_unique<metal::Queue>();
+                    return *queue;
+                },
+                [this](std::string_view name) { return register_service(name); },
+                [this](Va window, unsigned& width, unsigned& height, bool bgra, std::span<const std::byte> data) {
+                    return present && present(window, width, height, bgra, data);
+                },
+                stats});
+        return *d3d9;
+    }
 
     Va allocate(std::size_t n) {
         const auto p = vm.allocate(n, true);
@@ -2556,12 +2574,16 @@ void Graphics::bind_present(Present present) {
 
 bool Graphics::supports(Name name) {
     return name == "D3D11CreateDevice" || name == "D3D11CreateDeviceAndSwapChain" ||
-           name == "CreateDXGIFactory" || name == "CreateDXGIFactory1" || name == "CreateDXGIFactory2";
+           name == "CreateDXGIFactory" || name == "CreateDXGIFactory1" || name == "CreateDXGIFactory2" ||
+           d3d9::Runtime::exports(name);
 }
 
+bool Graphics::direct3d9(Name name) { return d3d9::Runtime::exports(name); }
+
 std::optional<Va> Graphics::dispatch(Name name, Call& call) {
-    if (!supports(name) && !name.starts_with("D3D11.")) return std::nullopt;
+    if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D9.")) return std::nullopt;
     std::lock_guard lock(impl_->mutex);
+    if (name.starts_with("D3D9.") || d3d9::Runtime::exports(name)) return impl_->direct3d9().dispatch(name, call);
     try {
         if (name.starts_with("CreateDXGIFactory")) return impl_->create_factory(name,call);
         if (supports(name)) return impl_->factory(call, name == "D3D11CreateDeviceAndSwapChain");
@@ -2578,7 +2600,7 @@ std::optional<Va> Graphics::dispatch(Name name, Call& call) {
 GraphicsStats Graphics::statistics() const {
     std::lock_guard lock(impl_->mutex);
     auto result = impl_->stats;
-    result.live_objects = impl_->objects.size();
+    result.live_objects = impl_->objects.size() + (impl_->d3d9 ? impl_->d3d9->live() : 0);
     return result;
 }
 

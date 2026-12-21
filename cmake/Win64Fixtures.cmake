@@ -1204,6 +1204,18 @@ foreach(program d3d11 triangle swapchain texture composite dynamic depth instanc
     set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
 endforeach()
 
+# The built-in d3d9.dll renders through the same Metal queue as D3D11.
+win64_import_library(d3d9 "${graphics_tests}")
+foreach(program d3d9)
+    win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
+        LIBS "${kernel_lib}" "${guest_dir}/d3d9.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+        HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+    add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}" -B
+        "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
+        "${guest_dir}/${program}.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
+endforeach()
+
 # `--d3d dxvk=DIR` loads Direct3D DLLs from DIR; an owned stand-in checks it.
 win64_fixture(d3d_stand_in DLL NOENTRY SOURCE "${graphics_tests}/d3d_stand_in.c" HEADERS "${api_header}")
 win64_fixture(d3d_route SOURCE "${graphics_tests}/d3d_route.c"

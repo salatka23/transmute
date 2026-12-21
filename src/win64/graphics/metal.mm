@@ -37,6 +37,7 @@ public:
 struct Queue::Impl {
     id<MTLDevice> device;
     id<MTLCommandQueue> commands;
+    id<MTLLibrary> clears;
 };
 
 namespace {
@@ -96,6 +97,7 @@ bool supports_views(Format format) {
     switch (storage_family(format)) {
     case Format::Rgba8: case Format::Bgra8: case Format::R32F:
     case Format::R16: case Format::Rg16: case Format::Rgba16: return true;
+    case Format::R8: case Format::Rg8: return true;
     default: return compressed(format);
     }
 }
@@ -189,6 +191,11 @@ MTLPixelFormat pixel_format(Format format) {
     case Format::R32I: return MTLPixelFormatR32Sint;
     case Format::Rgba8U: return MTLPixelFormatRGBA8Uint;
     case Format::Rgba8I: return MTLPixelFormatRGBA8Sint;
+    case Format::Bgr10A2: return MTLPixelFormatBGR10A2Unorm;
+    case Format::Rg8Snorm: return MTLPixelFormatRG8Snorm;
+    case Format::Rgba8Snorm: return MTLPixelFormatRGBA8Snorm;
+    case Format::Rg16Snorm: return MTLPixelFormatRG16Snorm;
+    case Format::Depth32Stencil8: return MTLPixelFormatDepth32Float_Stencil8;
     case Format::Rg32F: return MTLPixelFormatRG32Float;
     case Format::Rgba32F: return MTLPixelFormatRGBA32Float;
     case Format::Depth32: return MTLPixelFormatDepth32Float;
@@ -222,6 +229,11 @@ MTLVertexFormat attribute_format(VertexFormat type) {
     case VertexFormat::SNorm16x2: return MTLVertexFormatShort2Normalized;
     case VertexFormat::UNorm16x4: return MTLVertexFormatUShort4Normalized;
     case VertexFormat::SNorm16x4: return MTLVertexFormatShort4Normalized;
+    case VertexFormat::Color: return MTLVertexFormatUChar4Normalized_BGRA;
+    case VertexFormat::UInt8x4: return MTLVertexFormatUChar4;
+    case VertexFormat::Int16x2: return MTLVertexFormatShort2;
+    case VertexFormat::Int16x4: return MTLVertexFormatShort4;
+    case VertexFormat::SNorm10x3: return MTLVertexFormatInt1010102Normalized;
     }
     throw std::invalid_argument("invalid Metal vertex format");
 }
@@ -269,6 +281,31 @@ MTLBlendOperation operation(Combine op) {
     case Combine::Maximum: return MTLBlendOperationMax;
     }
     throw std::invalid_argument("invalid Metal blend operation");
+}
+
+MTLStencilOperation stencil_operation(StencilOp op) {
+    switch (op) {
+    case StencilOp::Keep: return MTLStencilOperationKeep;
+    case StencilOp::Zero: return MTLStencilOperationZero;
+    case StencilOp::Replace: return MTLStencilOperationReplace;
+    case StencilOp::IncrementClamp: return MTLStencilOperationIncrementClamp;
+    case StencilOp::DecrementClamp: return MTLStencilOperationDecrementClamp;
+    case StencilOp::Invert: return MTLStencilOperationInvert;
+    case StencilOp::IncrementWrap: return MTLStencilOperationIncrementWrap;
+    case StencilOp::DecrementWrap: return MTLStencilOperationDecrementWrap;
+    }
+    throw std::invalid_argument("invalid Metal stencil operation");
+}
+
+MTLPrimitiveType primitive_type(Primitive primitive) {
+    switch (primitive) {
+    case Primitive::Points: return MTLPrimitiveTypePoint;
+    case Primitive::Lines: return MTLPrimitiveTypeLine;
+    case Primitive::LineStrip: return MTLPrimitiveTypeLineStrip;
+    case Primitive::Triangles: return MTLPrimitiveTypeTriangle;
+    case Primitive::TriangleStrip: return MTLPrimitiveTypeTriangleStrip;
+    }
+    throw std::invalid_argument("invalid Metal primitive");
 }
 
 void apply(MTLRenderPipelineColorAttachmentDescriptor* target, const Blend& b) {
@@ -360,7 +397,7 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
         desc.arrayLength = layers;
         // Only color textures support CPU transfer. Depth data stays on
         // the GPU across command boundaries, including separate clears.
-        if (format == Format::Depth32) {
+        if (format == Format::Depth32 || format == Format::Depth32Stencil8) {
             desc.storageMode = MTLStorageModePrivate;
             desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         } else {
@@ -440,7 +477,8 @@ std::uint64_t Queue::clear(const Image& image, const std::array<float, 4>& rgba)
 }
 
 std::uint64_t Queue::clear_depth(const Image& image, float value) {
-    if (!image || image->object.pixelFormat != MTLPixelFormatDepth32Float || !(value >= 0 && value <= 1))
+    const bool stencil = image && image->object.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    if (!image || (image->object.pixelFormat != MTLPixelFormatDepth32Float && !stencil) || !(value >= 0 && value <= 1))
         throw std::invalid_argument("invalid Metal depth clear");
     @autoreleasepool {
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -448,11 +486,182 @@ std::uint64_t Queue::clear_depth(const Image& image, float value) {
         pass.depthAttachment.loadAction = MTLLoadActionClear;
         pass.depthAttachment.storeAction = MTLStoreActionStore;
         pass.depthAttachment.clearDepth = value;
+        if (stencil) {
+            pass.stencilAttachment.texture = image->object;
+            pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+            pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        }
         auto commands = [impl_->commands commandBuffer];
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal depth encoder unavailable");
         [encoder endEncoding];
         return complete(commands);
+    }
+}
+
+std::uint64_t Queue::clear_rect(const Image& color, const Image& depth, unsigned x, unsigned y,
+                                unsigned width, unsigned height, const std::array<float,4>& rgba,
+                                bool clear_color, std::optional<float> depth_value,
+                                std::optional<std::uint8_t> stencil_value) {
+    const auto target = color ? color : depth;
+    if (!target || !width || !height || x >= target->object.width || y >= target->object.height ||
+        (color && !color->render_target) ||
+        (depth_value && !(*depth_value >= 0 && *depth_value <= 1)))
+        throw std::invalid_argument("invalid Metal rectangle clear");
+    width = std::min<unsigned>(width, target->object.width - x);
+    height = std::min<unsigned>(height, target->object.height - y);
+    const bool stencil = depth && depth->object.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    @autoreleasepool {
+        NSError* error = nil;
+        if (!impl_->clears) {
+            static constexpr const char* source = R"(#include <metal_stdlib>
+using namespace metal;
+struct ClearOut { float4 position [[position]]; };
+vertex ClearOut tm_clear_vertex(uint id [[vertex_id]], constant float4& value [[buffer(0)]]) {
+    const float2 uv = float2((id << 1) & 2, id & 2);
+    return ClearOut{float4(uv * 2 - 1, value.x, 1)};
+}
+fragment float4 tm_clear_pixel(constant float4& color [[buffer(0)]]) { return color; }
+)";
+            impl_->clears = [impl_->device newLibraryWithSource:@(source) options:nil error:&error];
+            if (!impl_->clears) throw std::runtime_error("Metal clear library unavailable");
+        }
+        auto* desc = [[MTLRenderPipelineDescriptor alloc] init];
+        desc.vertexFunction = [impl_->clears newFunctionWithName:@"tm_clear_vertex"];
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (color) {
+            desc.fragmentFunction = [impl_->clears newFunctionWithName:@"tm_clear_pixel"];
+            desc.colorAttachments[0].pixelFormat = color->object.pixelFormat;
+            desc.colorAttachments[0].writeMask = clear_color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+            pass.colorAttachments[0].texture = color->object;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        }
+        id<MTLDepthStencilState> state = nil;
+        if (depth) {
+            desc.depthAttachmentPixelFormat = depth->object.pixelFormat;
+            pass.depthAttachment.texture = depth->object;
+            pass.depthAttachment.loadAction = MTLLoadActionLoad;
+            pass.depthAttachment.storeAction = MTLStoreActionStore;
+            if (stencil) {
+                desc.stencilAttachmentPixelFormat = depth->object.pixelFormat;
+                pass.stencilAttachment.texture = depth->object;
+                pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+                pass.stencilAttachment.storeAction = MTLStoreActionStore;
+            }
+            auto* ds = [[MTLDepthStencilDescriptor alloc] init];
+            ds.depthCompareFunction = MTLCompareFunctionAlways;
+            ds.depthWriteEnabled = bool(depth_value);
+            if (stencil && stencil_value) {
+                auto* face = [[MTLStencilDescriptor alloc] init];
+                face.stencilCompareFunction = MTLCompareFunctionAlways;
+                face.depthStencilPassOperation = MTLStencilOperationReplace;
+                face.writeMask = 0xff;
+                ds.frontFaceStencil = face;
+                ds.backFaceStencil = face;
+            }
+            state = [impl_->device newDepthStencilStateWithDescriptor:ds];
+        }
+        auto pipeline = [impl_->device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (!pipeline) throw std::runtime_error("Metal clear pipeline unavailable");
+        auto commands = [impl_->commands commandBuffer];
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) throw std::runtime_error("Metal clear encoder unavailable");
+        [encoder setRenderPipelineState:pipeline];
+        if (state) [encoder setDepthStencilState:state];
+        if (stencil && stencil_value) [encoder setStencilReferenceValue:*stencil_value];
+        const std::array<float,4> z{depth_value.value_or(0.f),0,0,0};
+        [encoder setVertexBytes:z.data() length:sizeof(z) atIndex:0];
+        if (color) [encoder setFragmentBytes:rgba.data() length:sizeof(rgba) atIndex:0];
+        [encoder setViewport:MTLViewport{0, 0, double(target->object.width), double(target->object.height), 0, 1}];
+        [encoder setScissorRect:MTLScissorRect{x, y, width, height}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder endEncoding];
+        return complete(commands);
+    }
+}
+
+Image Queue::swizzle(const Image& image, std::array<std::uint8_t,4> sources) {
+    if (!image) throw std::invalid_argument("invalid Metal swizzle view");
+    auto channel = [](std::uint8_t source) {
+        switch (source) {
+        case 0: return MTLTextureSwizzleRed;
+        case 1: return MTLTextureSwizzleGreen;
+        case 2: return MTLTextureSwizzleBlue;
+        case 3: return MTLTextureSwizzleAlpha;
+        case 4: return MTLTextureSwizzleZero;
+        default: return MTLTextureSwizzleOne;
+        }
+    };
+    @autoreleasepool {
+        auto result = std::make_shared<Texture>();
+        const auto texture = image->object;
+        const bool cube = texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray;
+        result->object = [texture newTextureViewWithPixelFormat:texture.pixelFormat textureType:texture.textureType
+            levels:NSMakeRange(0,texture.mipmapLevelCount)
+            slices:NSMakeRange(0,texture.arrayLength*(cube ? 6 : 1))
+            swizzle:MTLTextureSwizzleChannelsMake(channel(sources[0]),channel(sources[1]),
+                                                  channel(sources[2]),channel(sources[3]))];
+        if (!result->object) throw std::runtime_error("Metal swizzle view unavailable");
+        result->format = image->format;
+        result->render_target = false;
+        return result;
+    }
+}
+
+Image Queue::volume(unsigned width, unsigned height, unsigned depth, Format format, unsigned levels) {
+    if (!width || !height || !depth || width > 2048 || height > 2048 || depth > 2048 || !levels ||
+        levels > unsigned(std::bit_width(std::max({width,height,depth}))) || compressed(format) ||
+        format == Format::Depth32 || format == Format::Depth32Stencil8)
+        throw std::invalid_argument("invalid Metal volume texture");
+    @autoreleasepool {
+        auto* desc = [[MTLTextureDescriptor alloc] init];
+        desc.textureType = MTLTextureType3D;
+        desc.pixelFormat = pixel_format(format);
+        desc.width = width;
+        desc.height = height;
+        desc.depth = depth;
+        desc.mipmapLevelCount = levels;
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        if (supports_views(format)) desc.usage |= MTLTextureUsagePixelFormatView;
+        auto image = std::make_shared<Texture>();
+        image->object = [impl_->device newTextureWithDescriptor:desc];
+        if (!image->object) throw std::bad_alloc();
+        image->format = format;
+        return image;
+    }
+}
+
+namespace {
+MTLRegion volume_region(const Image& image, unsigned level, std::size_t length, std::size_t row_pitch,
+                        std::size_t slice_pitch) {
+    if (!image || image->object.textureType != MTLTextureType3D || level >= image->object.mipmapLevelCount)
+        throw std::invalid_argument("invalid Metal volume level");
+    const auto w = std::max<NSUInteger>(1,image->object.width >> level);
+    const auto h = std::max<NSUInteger>(1,image->object.height >> level);
+    const auto d = std::max<NSUInteger>(1,image->object.depth >> level);
+    if (row_pitch < w*element_bytes(image->format) || slice_pitch < row_pitch*h || length < slice_pitch*d)
+        throw std::invalid_argument("invalid Metal volume buffer");
+    return MTLRegionMake3D(0,0,0,w,h,d);
+}
+} // namespace
+
+void Queue::upload_volume(const Image& image, unsigned level, std::span<const std::byte> source,
+                          std::size_t row_pitch, std::size_t slice_pitch) {
+    const auto rect = volume_region(image,level,source.size(),row_pitch,slice_pitch);
+    @autoreleasepool {
+        [image->object replaceRegion:rect mipmapLevel:level slice:0 withBytes:source.data()
+                         bytesPerRow:row_pitch bytesPerImage:slice_pitch];
+    }
+}
+
+void Queue::read_volume(const Image& image, unsigned level, std::span<std::byte> destination,
+                        std::size_t row_pitch, std::size_t slice_pitch) {
+    const auto rect = volume_region(image,level,destination.size(),row_pitch,slice_pitch);
+    @autoreleasepool {
+        [image->object getBytes:destination.data() bytesPerRow:row_pitch bytesPerImage:slice_pitch
+                     fromRegion:rect mipmapLevel:level slice:0];
     }
 }
 
@@ -769,7 +978,7 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         std::array<std::uint64_t,32> offsets{};
         unsigned next_slot = 9;
         for (auto attr : attributes) {
-            if (attr.index >= 8 || attr.slot >= resources.streams.size())
+            if (attr.index >= 31 || attr.slot >= resources.streams.size())
                 throw std::invalid_argument("invalid Metal vertex attribute");
             const auto& stream = resources.streams[attr.slot];
             const auto stride = stream.stride, width = vertex_width(attr.format);
@@ -832,14 +1041,33 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             apply(desc.colorAttachments[i],blend);
         }
         id<MTLDepthStencilState> depth_state = nil;
+        bool has_stencil = false;
         if (const auto& depth = resources.depth) {
-            if (depth->object.pixelFormat != MTLPixelFormatDepth32Float ||
-                depth->object.width != image->object.width || depth->object.height != image->object.height)
+            has_stencil = depth->object.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+            if ((depth->object.pixelFormat != MTLPixelFormatDepth32Float && !has_stencil) ||
+                depth->object.width < image->object.width || depth->object.height < image->object.height)
                 throw std::invalid_argument("invalid Metal depth attachment");
             desc.depthAttachmentPixelFormat = depth->object.pixelFormat;
+            if (has_stencil) desc.stencilAttachmentPixelFormat = depth->object.pixelFormat;
             auto* state = [[MTLDepthStencilDescriptor alloc] init];
-            state.depthCompareFunction = comparison(resources.comparison);
-            state.depthWriteEnabled = !empty && resources.depth_write;
+            state.depthCompareFunction = resources.depth_test ? comparison(resources.comparison)
+                                                              : MTLCompareFunctionAlways;
+            state.depthWriteEnabled = !empty && resources.depth_test && resources.depth_write;
+            const auto& stencil = resources.stencil;
+            if (has_stencil && stencil.enabled) {
+                auto face = [&](const StencilFace& f) {
+                    auto* d = [[MTLStencilDescriptor alloc] init];
+                    d.stencilCompareFunction = comparison(f.compare);
+                    d.stencilFailureOperation = stencil_operation(f.fail);
+                    d.depthFailureOperation = stencil_operation(f.depth_fail);
+                    d.depthStencilPassOperation = stencil_operation(f.pass);
+                    d.readMask = stencil.read_mask;
+                    d.writeMask = empty ? 0 : stencil.write_mask;
+                    return d;
+                };
+                state.frontFaceStencil = face(stencil.front);
+                state.backFaceStencil = face(stencil.back);
+            }
             depth_state = [impl_->device newDepthStencilStateWithDescriptor:state];
             if (!depth_state) throw std::runtime_error("Metal depth state unavailable");
         }
@@ -870,6 +1098,11 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
             pass.depthAttachment.texture = resources.depth->object;
             pass.depthAttachment.loadAction = MTLLoadActionLoad;
             pass.depthAttachment.storeAction = MTLStoreActionStore;
+            if (has_stencil) {
+                pass.stencilAttachment.texture = resources.depth->object;
+                pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+                pass.stencilAttachment.storeAction = MTLStoreActionStore;
+            }
         }
         auto commands = [impl_->commands commandBuffer];
         auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
@@ -884,6 +1117,11 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
         [encoder setViewport:MTLViewport{viewport.left, viewport.top, viewport.width, viewport.height,
                                          viewport.near_z, viewport.far_z}];
         if (depth_state) [encoder setDepthStencilState:depth_state];
+        if (has_stencil) [encoder setStencilReferenceValue:resources.stencil.reference];
+        if (raster.wireframe) [encoder setTriangleFillMode:MTLTriangleFillModeLines];
+        if (raster.depth_bias || raster.slope_bias)
+            [encoder setDepthBias:raster.depth_bias slopeScale:raster.slope_bias clamp:0];
+        const auto primitive = primitive_type(resources.primitive);
         [encoder setFrontFacingWinding:raster.counter_clockwise ? MTLWindingCounterClockwise : MTLWindingClockwise];
         [encoder setCullMode:raster.cull == Cull::None ? MTLCullModeNone :
                              raster.cull == Cull::Front ? MTLCullModeFront : MTLCullModeBack];
@@ -912,24 +1150,28 @@ std::uint64_t Queue::draw(const Image& image, const Shader& vertex, const Shader
                 [encoder setFragmentTexture:tex->object atIndex:i];
             if (const auto& sampler = resources.pixel.samplers[i])
                 [encoder setFragmentSamplerState:sampler->object atIndex:i];
+            if (const auto& tex = resources.high_textures[i])
+                [encoder setFragmentTexture:tex->object atIndex:i+8];
+            if (const auto& sampler = resources.high_samplers[i])
+                [encoder setFragmentSamplerState:sampler->object atIndex:i+8];
         }
         if (const auto& indices = resources.indices) {
             const auto type = resources.index_size == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
             if (arguments) {
                 // startIndex is already in the argument record.
-                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:type indexBuffer:indices->object
+                [encoder drawIndexedPrimitives:primitive indexType:type indexBuffer:indices->object
                              indexBufferOffset:resources.index_offset indirectBuffer:arguments
                           indirectBufferOffset:arguments_offset];
             } else {
-                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:type
+                [encoder drawIndexedPrimitives:primitive indexCount:count indexType:type
                                   indexBuffer:indices->object indexBufferOffset:index_offset
                                 instanceCount:resources.instance_count baseVertex:resources.base_vertex baseInstance:0];
             }
         } else if (arguments) {
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:arguments
+            [encoder drawPrimitives:primitive indirectBuffer:arguments
                indirectBufferOffset:arguments_offset];
         } else {
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count
+            [encoder drawPrimitives:primitive vertexStart:first vertexCount:count
                        instanceCount:resources.instance_count];
         }
         [encoder endEncoding];

@@ -607,7 +607,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && service.library=="d2d1.dll") result = d2d_.dispatch(name,call);
     if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
-    if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll"))
+    if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll" || service.library=="d3d9.dll"))
         result = graphics_.dispatch(name,call);
     if (!result && (Com::supports(name) ||
                     (service.library=="ole32.dll" && name.starts_with("COM.")))) {
