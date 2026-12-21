@@ -3,6 +3,7 @@
 // observable result; none of them reaches host state outside the prefix.
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/files.hpp"
+#include "win64/gui/message_acp.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -42,12 +43,46 @@ constexpr Name kernel_names[]{
     "PathCchIsRoot","PathCchRemoveFileSpec","PathCchStripToRoot","PathCchRemoveBackslash",
     "PathCchRemoveBackslashEx","PathCchAddBackslash","PathCchAddBackslashEx","PathCchFindExtension",
     "PathCchAppend","PathCchAppendEx","PathCchRemoveExtension","PathAllocCombine","PathAllocCanonicalize",
-    "GetConsoleWindow","HeapSetInformation"
+    "GetConsoleWindow","HeapSetInformation","SetHandleCount","Beep","SetThreadExecutionState",
+    "GlobalAddAtomA","GlobalAddAtomW","AddAtomA","AddAtomW","GlobalFindAtomA","GlobalFindAtomW",
+    "FindAtomA","FindAtomW","GlobalGetAtomNameA","GlobalGetAtomNameW","GetAtomNameA","GetAtomNameW",
+    "GlobalDeleteAtom","DeleteAtom","GetCommState","SetCommState","GetCommTimeouts","SetCommTimeouts",
+    "SetCommBreak","ClearCommBreak","SetupComm","PurgeComm","EscapeCommFunction","ClearCommError",
+    "GetCommModemStatus","SetCommMask","GetCommMask","WaitCommEvent"
 };
 
 constexpr Name socket_names[]{"WSAGetOverlappedResult","WSAEnumProtocolsW","WSAEnumProtocolsA",
                                "gethostname","GetHostNameW","WSACreateEvent","WSACloseEvent",
                                "WSASetEvent","WSAResetEvent","WSAWaitForMultipleEvents"};
+// ANSI entry points that differ from their UTF-16 forms only in string or
+// MAKEINTRESOURCE arguments (bit i of `strings` marks argument i). The
+// process code page is UTF-8. Values up to 0xffff are integer resources.
+struct NarrowAlias {
+    Name narrow, wide, library;
+    unsigned strings;
+};
+constexpr NarrowAlias narrow_aliases[]{
+    {"LoadCursorA","LoadCursorW","user32.dll",0b10},
+    {"LoadIconA","LoadIconW","user32.dll",0b10},
+    {"LoadImageA","LoadImageW","user32.dll",0b10},
+    {"LoadBitmapA","LoadBitmapW","user32.dll",0b10},
+    {"SetPropA","SetPropW","user32.dll",0b10},
+    {"GetPropA","GetPropW","user32.dll",0b10},
+    {"RemovePropA","RemovePropW","user32.dll",0b10},
+    {"InsertMenuA","InsertMenuW","user32.dll",0b10000},
+};
+// The service control manager of a standard (non-elevated) user with no
+// installed services, and an event log whose records are discarded.
+constexpr Name service_names[]{
+    "OpenSCManagerW","OpenSCManagerA","OpenServiceW","OpenServiceA","CloseServiceHandle",
+    "CreateServiceW","CreateServiceA","DeleteService","StartServiceW","StartServiceA","ControlService",
+    "QueryServiceStatus","QueryServiceStatusEx","QueryServiceConfigW","QueryServiceConfigA",
+    "ChangeServiceConfigW","ChangeServiceConfig2W","StartServiceCtrlDispatcherW","StartServiceCtrlDispatcherA",
+    "RegisterServiceCtrlHandlerW","RegisterServiceCtrlHandlerA","RegisterServiceCtrlHandlerExW",
+    "RegisterServiceCtrlHandlerExA","SetServiceStatus","EnumServicesStatusW","EnumServicesStatusExW",
+    "RegisterEventSourceW","RegisterEventSourceA","DeregisterEventSource","ReportEventW","ReportEventA"};
+constexpr Name shell_names[]{"Shell_NotifyIconW","Shell_NotifyIconA","SHChangeNotify","SHAddToRecentDocs"};
+constexpr Name user_names[]{"MessageBeep","FlashWindow","FlashWindowEx","RegisterHotKey","UnregisterHotKey"};
 constexpr Name sspi_names[]{"InitSecurityInterfaceA","InitSecurityInterfaceW"};
 constexpr Name nt_names[]{"RtlGetCurrentPeb","RtlGetNtVersionNumbers","NtWaitForSingleObject"};
 
@@ -124,15 +159,189 @@ bool Runtime::compat_export(std::string_view library, std::string_view name) {
             return library == "ucrtbase.dll" || library == "msvcrt.dll";
         return crt;
     }
+    for (const auto& alias : narrow_aliases)
+        if (alias.narrow == name) return alias.library == library;
     if (listed(kernel_names,name)) return library == "kernel32.dll" || library == "kernelbase.dll";
     if (listed(socket_names,name)) return library == "ws2_32.dll";
+    if (listed(user_names,name)) return library == "user32.dll";
+    if (listed(shell_names,name)) return library == "shell32.dll";
+    if (listed(service_names,name)) return library == "advapi32.dll" || library == "sechost.dll";
     if (listed(nt_names,name)) return library == "ntdll.dll";
     if (listed(sspi_names,name)) return library == "secur32.dll" || library == "sspicli.dll";
     return false;
 }
 
+namespace {
+// Local and global atom tables share one process table: there is no other
+// process to share a global atom with. String atoms are 0xC000-0xFFFF and
+// compare case-insensitively (ASCII); integer atoms are 1-0xBFFF.
+struct AtomTable {
+    std::mutex lock;
+    struct Entry { std::u16string name; unsigned references; };
+    std::map<std::uint16_t, Entry> atoms;
+};
+AtomTable& atom_table() {
+    static AtomTable table;
+    return table;
+}
+std::u16string fold_ascii(std::u16string text) {
+    for (auto& ch : text) if (ch >= u'A' && ch <= u'Z') ch += 32;
+    return text;
+}
+} // namespace
+
+Va Runtime::atom_api(std::string_view name, Call& c) {
+    const bool wide = name.ends_with('W');
+    auto read_name = [&](Va address) {
+        std::u16string text;
+        if (wide) {
+            for (;; ) {
+                const auto ch = memory_.read<char16_t>(address + text.size() * 2);
+                if (!ch) break;
+                if (text.size() >= 255) { c.error(87); return std::optional<std::u16string>{}; }
+                text.push_back(ch);
+            }
+            return std::optional{text};
+        }
+        std::string bytes;
+        for (;; ) {
+            const auto ch = memory_.read<char>(address + bytes.size());
+            if (!ch) break;
+            if (bytes.size() >= 255) { c.error(87); return std::optional<std::u16string>{}; }
+            bytes.push_back(ch);
+        }
+        return std::optional{acp::decode(bytes)};
+    };
+    auto integer = [](const std::u16string& text) -> std::optional<std::uint16_t> {
+        if (text.size() < 2 || text[0] != u'#') return std::nullopt;
+        unsigned value = 0;
+        for (std::size_t i = 1; i < text.size(); ++i) {
+            if (text[i] < u'0' || text[i] > u'9') return std::nullopt;
+            value = value * 10 + (text[i] - u'0');
+            if (value > 0xffff) return std::nullopt;
+        }
+        return value ? std::optional<std::uint16_t>(value) : std::nullopt;
+    };
+    auto& table = atom_table();
+    std::lock_guard guard(table.lock);
+    if (name.ends_with("DeleteAtom")) {
+        const auto atom = static_cast<std::uint16_t>(c.arg(0));
+        if (atom < 0xc000) return 0;
+        auto found = table.atoms.find(atom);
+        if (found == table.atoms.end()) { c.error(6); return atom; }
+        if (!--found->second.references) table.atoms.erase(found);
+        return 0;
+    }
+    if (name.find("GetAtomName") != name.npos) {
+        const auto atom = static_cast<std::uint16_t>(c.arg(0));
+        const auto buffer = c.arg(1);
+        const int size = static_cast<int>(c.arg(2));
+        std::u16string text;
+        if (atom && atom < 0xc000) text = u"#" + utf16(std::to_string(atom));
+        else if (auto found = table.atoms.find(atom); found != table.atoms.end()) text = found->second.name;
+        else { c.error(6); return 0; }
+        if (!buffer || size <= 0) { c.error(87); return 0; }
+        if (wide) {
+            const auto n = std::min<std::size_t>(text.size(), std::size_t(size) - 1);
+            text.resize(n);
+            memory_.write(buffer, text.c_str(), (n + 1) * 2);
+            return n;
+        }
+        auto bytes = acp::encode(text);
+        const auto n = std::min<std::size_t>(bytes.size(), std::size_t(size) - 1);
+        bytes.resize(n);
+        memory_.write(buffer, bytes.c_str(), n + 1);
+        return n;
+    }
+    // Add and Find take MAKEINTATOM or a string.
+    const auto source = c.arg(0);
+    if (source <= 0xffff) {
+        if (!source || source >= 0xc000) { c.error(87); return 0; }
+        return source;
+    }
+    auto text = read_name(source);
+    if (!text) return 0;
+    if (auto number = integer(*text)) {
+        if (*number >= 0xc000) { c.error(87); return 0; }
+        return *number;
+    }
+    if (text->empty()) { c.error(123); return 0; }
+    const auto key = fold_ascii(*text);
+    for (auto& [atom, entry] : table.atoms)
+        if (fold_ascii(entry.name) == key) {
+            if (name.find("Add") != name.npos) ++entry.references;
+            return atom;
+        }
+    if (name.find("Find") != name.npos) { c.error(2); return 0; }
+    for (unsigned atom = 0xc000; atom <= 0xffff; ++atom)
+        if (!table.atoms.contains(atom)) {
+            table.atoms.emplace(atom, AtomTable::Entry{*text, 1});
+            return atom;
+        }
+    c.error(8);
+    return 0;
+}
+
+Runtime::ScratchMapping Runtime::narrow_alias(GuestThread& t, Service& service) {
+    ScratchMapping storage;
+    const NarrowAlias* alias{};
+    for (const auto& item : narrow_aliases)
+        if (item.narrow == service.name && item.library == service.library) alias = &item;
+    if (!alias) return storage;
+    auto strings = alias->strings;
+    // MF_BITMAP and MF_OWNERDRAW items carry a handle or application value.
+    if (alias->narrow == "InsertMenuA" && (t.argument(2) & 0x104)) strings = 0;
+    std::vector<std::pair<unsigned, std::u16string>> converted;
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto value = t.argument(i);
+        if (!(strings >> i & 1) || value <= 0xffff) continue;
+        std::string text;
+        for (;;) {
+            const auto ch = memory_.read<char>(value + text.size());
+            if (!ch) break;
+            if (text.size() >= 32767) throw std::runtime_error("unterminated guest string");
+            text.push_back(ch);
+        }
+        converted.emplace_back(i, acp::decode(text));
+    }
+    service.name = std::string(alias->wide);
+    if (converted.empty()) return storage;
+    Va bytes = 0;
+    for (const auto& [index, text] : converted) bytes += (text.size() + 1) * 2;
+    const Va length = (bytes + page_size - 1) & ~(page_size - 1);
+    {
+        // A private window above the GUI callback scratch range. Threads
+        // search it under one lock so two calls never claim the same pages.
+        static std::mutex lock;
+        std::lock_guard guard(lock);
+        constexpr Va base = 0x61000000000, limit = base + (64ull << 20);
+        Va address = base;
+        while (address + length <= limit) {
+            const auto part = memory_.region(address);
+            if (!part.allocation_base && part.end - address >= length) {
+                memory_.map(address, length, Read | Write);
+                storage.memory = &memory_;
+                storage.address = address;
+                storage.length = length;
+                break;
+            }
+            address = part.end;
+        }
+        if (!storage.memory) throw std::runtime_error("ANSI argument scratch exhausted");
+    }
+    Va at = storage.address;
+    for (const auto& [index, text] : converted) {
+        memory_.write(at, text.c_str(), (text.size() + 1) * 2);
+        // Volatile registers and the callee-owned parameter area.
+        if (index < 4) t.cpu.gpr[std::array{Rcx, Rdx, R8, R9}[index]] = at;
+        else memory_.write<Va>(t.cpu.gpr[Rsp] + 8ull * (index + 1), at);
+        at += (text.size() + 1) * 2;
+    }
+    return storage;
+}
+
 std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThread& t) {
-    if (!listed(crt_names,name) && !listed(kernel_names,name) && !listed(socket_names,name) &&
+    if (!listed(crt_names,name) && !listed(kernel_names,name) && !listed(socket_names,name) && !listed(user_names,name) && !listed(shell_names,name) && !listed(service_names,name) &&
         !listed(nt_names,name) && !listed(sspi_names,name)) return std::nullopt;
     if (name == "RtlGetCurrentPeb") return peb;
     if (name == "RtlGetNtVersionNumbers") {
@@ -246,6 +455,106 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         return apply(static_cast<unsigned>(c.arg(0)),static_cast<unsigned>(c.arg(1)) & allowed);
     }
     if (name == "GetConsoleWindow") return 0; // no host console window is exposed
+    if (name == "SetHandleCount") return c.arg(0); // obsolete; reports the request
+    // There is no audio output device. The calls complete without sound.
+    if (name == "Beep" || name == "MessageBeep") return 1;
+    // No window is ever highlighted on the host; report "was not active".
+    if (name == "FlashWindow" || name == "FlashWindowEx") return 0;
+    if (name == "SetThreadExecutionState") {
+        // Idle-timer hints do not reach the host power manager. Keep the
+        // documented continuous state and return the previous flags.
+        auto& state = crt_data_["compat.execution_state"];
+        const auto flags = static_cast<std::uint32_t>(c.arg(0));
+        if (flags & ~0x80000047u) return 0;
+        const auto previous = state ? state : 0x80000000u;
+        if (flags & 0x80000000u) state = flags;
+        return previous;
+    }
+    if (name.find("Comm") != name.npos && name != "GetConsoleWindow") {
+        // Every guest handle is a file, pipe, socket or console. None is a
+        // serial device, so communications control is an invalid function.
+        c.error(1);
+        return 0;
+    }
+    if (name.find("Atom") != name.npos) return atom_api(name, c);
+    if (name == "RegisterHotKey" || name == "UnregisterHotKey") {
+        // Hot keys are recorded per (hWnd, id). Host keyboard input never
+        // reaches the offscreen desktop, so WM_HOTKEY is not generated.
+        const auto key = "compat.hotkey." + std::to_string(c.arg(0)) + "." +
+                         std::to_string(static_cast<std::int32_t>(c.arg(1)));
+        if (name == "UnregisterHotKey") {
+            if (crt_data_.erase(key)) return 1;
+            c.error(1419); // ERROR_HOTKEY_NOT_REGISTERED
+            return 0;
+        }
+        if (crt_data_.contains(key)) { c.error(1409); return 0; } // ERROR_HOTKEY_ALREADY_REGISTERED
+        crt_data_[key] = c.arg(2) | c.arg(3) << 16;
+        return 1;
+    }
+    // No shell process observes change notifications or a recent list.
+    if (name == "SHChangeNotify" || name == "SHAddToRecentDocs") return 0;
+    if (name.starts_with("Shell_NotifyIcon")) {
+        // The offscreen notification area keeps icons by (hWnd, uID) like
+        // the hidden windows that own them. NOTIFYICONDATA has the HWND at
+        // offset 8 and the identifier at 16 in both encodings.
+        const auto message = static_cast<std::uint32_t>(c.arg(0));
+        const auto data = c.arg(1);
+        if (!data || message > 4) { c.error(87); return 0; }
+        const auto key = "compat.tray." + std::to_string(memory_.read<Va>(data + 8)) + "." +
+                         std::to_string(memory_.read<std::uint32_t>(data + 16));
+        const bool present = crt_data_.contains(key);
+        if (message == 0) { // NIM_ADD
+            if (present) return 0;
+            crt_data_[key] = 1;
+            return 1;
+        }
+        if (message == 2) return crt_data_.erase(key) ? 1 : 0; // NIM_DELETE
+        return present ? 1 : 0; // NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION
+    }
+    if (listed(service_names,name)) {
+        auto& next = crt_data_["compat.service_handle"];
+        auto valid = [&](Va handle) { return crt_data_.contains("compat.service." + std::to_string(handle)); };
+        auto issue = [&] {
+            if (!next) next = 0x7fe00000;
+            next += 16;
+            crt_data_["compat.service." + std::to_string(next)] = 1;
+            return next;
+        };
+        if (name.starts_with("OpenSCManager") || name.starts_with("RegisterEventSource")) {
+            // Remote machines are unreachable; the local database exists.
+            if (c.arg(0)) {
+                const bool w = name.ends_with('W');
+                const auto first = w ? memory_.read<char16_t>(c.arg(0)) : memory_.read<char>(c.arg(0));
+                if (first) { c.error(1722); return 0; } // RPC_S_SERVER_UNAVAILABLE
+            }
+            return issue();
+        }
+        if (name == "CloseServiceHandle" || name == "DeregisterEventSource") {
+            if (!crt_data_.erase("compat.service." + std::to_string(c.arg(0)))) { c.error(6); return 0; }
+            return 1;
+        }
+        if (name.starts_with("ReportEvent")) {
+            if (!valid(c.arg(0))) { c.error(6); return 0; }
+            return 1;
+        }
+        if (name.starts_with("StartServiceCtrlDispatcher")) { c.error(1063); return 0; }
+        if (name.starts_with("RegisterServiceCtrlHandler")) { c.error(1063); return 0; }
+        if (name == "SetServiceStatus") { c.error(6); return 0; }
+        if (!valid(c.arg(0))) { c.error(6); return 0; }
+        if (name.starts_with("OpenService")) { c.error(1060); return 0; } // does not exist
+        if (name.starts_with("CreateService")) { c.error(5); return 0; } // not elevated
+        if (name.starts_with("EnumServicesStatus")) {
+            // An empty database: zero bytes needed and zero entries.
+            const bool ex = name.ends_with("ExW");
+            const auto needed = c.arg(ex ? 5 : 4), returned = c.arg(ex ? 6 : 5);
+            if (needed) memory_.write<std::uint32_t>(needed, 0);
+            if (returned) memory_.write<std::uint32_t>(returned, 0);
+            return 1;
+        }
+        // Every other call names a service handle, which can never be open.
+        c.error(6);
+        return 0;
+    }
     if (name == "HeapSetInformation") {
         // Compatibility (0), termination on corruption (1) and resource
         // optimization (3) are advisory for this allocator.

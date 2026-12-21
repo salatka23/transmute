@@ -377,6 +377,7 @@ void Runtime::dispatch(GuestThread& t) {
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     if (service.unavailable)
         throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    const auto narrow_arguments = narrow_alias(t, service);
     // Winsock event objects are kernel events with the same wait results.
     if (name == "WSACreateEvent") {
         t.cpu.gpr[Rcx] = 0; t.cpu.gpr[Rdx] = 1; t.cpu.gpr[R8] = 0; t.cpu.gpr[R9] = 0;

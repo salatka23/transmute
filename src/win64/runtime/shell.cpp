@@ -224,7 +224,60 @@ Va path_api(std::string_view op,Call& c,Files& files) {
             if (op=="PathIsNetworkPath") return path.starts_with(u"\\\\");
             if (op=="PathGetDriveNumber")
                 return shell_paths::drive(path) ? (path[0]|32)-u'a' : 0xffffffffu;
+            if (op=="PathIsUNC")
+                return path.starts_with(u"\\\\") && (!path.starts_with(u"\\\\?\\") ||
+                                                       path.starts_with(u"\\\\?\\UNC\\"));
+            if (op=="PathIsRoot") {
+                // "\", "X:\", "\\server" and "\\server\share" (one optional
+                // trailing separator is not part of the definition).
+                if (path==u"\\") return 1;
+                if (path.size()==3 && shell_paths::drive(path) && path[2]==u'\\') return 1;
+                if (!path.starts_with(u"\\\\") || path.size()==2) return 0;
+                return std::count(path.begin()+2,path.end(),u'\\')<=1 && path.back()!=u'\\';
+            }
             if (!p) return fail(87);
+            // Pointer-returning helpers: offsets are in characters of the
+            // caller's encoding.
+            auto pointer=[&](std::size_t at) -> Va {
+                if constexpr (wide) return p+at*sizeof(Char);
+                else return p+utf8(View(path).substr(0,at)).size();
+            };
+            if (op=="PathFindNextComponent") {
+                if (path.empty()) return 0;
+                const auto at=path.find(u'\\');
+                return pointer(at==path.npos ? path.size() : at+1);
+            }
+            if (op=="PathSkipRoot") {
+                const auto root=shell_paths::root_length(path);
+                if (!root) return 0;
+                return pointer(root<path.size() && path[root]==u'\\' ? root+1 : root);
+            }
+            if (op=="PathAddBackslash") {
+                if (!path.empty() && path.back()!=u'\\') {
+                    if (encode(path).size()+1>=max_path) return 0;
+                    path.push_back(u'\\');
+                    write(p,encode(path));
+                }
+                return pointer(path.size());
+            }
+            if (op=="PathRemoveBackslash") {
+                if (path.empty()) return p;
+                const bool root=path.size()<=shell_paths::root_length(path) ||
+                    (path.size()==3 && shell_paths::drive(path));
+                if (path.back()==u'\\' && !root) {
+                    path.pop_back();
+                    write(p,encode(path));
+                    return pointer(path.size());
+                }
+                return pointer(path.back()==u'\\' ? path.size()-1 : path.size());
+            }
+            if (op=="PathStripToRoot") {
+                const auto root=shell_paths::root_length(path);
+                if (!root) return 0;
+                path.resize(root);
+                write(p,encode(path));
+                return 1;
+            }
             if (op=="PathFileExists" || op=="PathIsDirectory") {
                 const auto info=files.info(path);
                 return op=="PathFileExists" ? 1u : info.attributes&0x10u;
@@ -271,7 +324,10 @@ bool Runtime::shell_supports(std::string_view name) {
         "PathIsNetworkPathW","PathIsNetworkPathA","PathFileExistsW","PathFileExistsA",
         "PathIsDirectoryW","PathIsDirectoryA","PathMatchSpecW","PathMatchSpecA",
         "PathMatchSpecExW","PathMatchSpecExA","PathCompactPathExW","PathCompactPathExA",
-        "PathCreateFromUrlW","PathCreateFromUrlA",
+        "PathCreateFromUrlW","PathCreateFromUrlA","PathIsRootW","PathIsRootA","PathIsUNCW","PathIsUNCA",
+        "PathFindNextComponentW","PathFindNextComponentA","PathSkipRootW","PathSkipRootA",
+        "PathAddBackslashW","PathAddBackslashA","PathRemoveBackslashW","PathRemoveBackslashA",
+        "PathStripToRootW","PathStripToRootA",
         "SHGetSpecialFolderLocation","SHGetSpecialFolderPathW","SHGetSpecialFolderPathA",
         "SHGetFolderPathW","SHGetFolderPathA","SHGetKnownFolderPath","CommandLineToArgvW","GetWindowsDirectoryW",
         "GetSystemWindowsDirectoryW","GetSystemDirectoryW","GetLongPathNameW","GetShortPathNameW",

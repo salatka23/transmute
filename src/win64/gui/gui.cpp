@@ -590,10 +590,13 @@ struct Gui::Impl {
         return which == 1 ? previous : 0;
     }
 
-    Va enumerate(Call& c, bool thread) {
-        auto parent = c.arg(0);
+    Va enumerate(Call& c, bool thread) { return enumerate(c, thread, c.arg(0), c.arg(1), c.arg(2)); }
+
+    // EnumWindows visits the top-level windows, as EnumChildWindows does
+    // for the desktop.
+    Va enumerate(Call& c, bool thread, Va parent, Va proc, Va data) {
         if (!thread && parent == desktop::window) parent = 0;
-        if (!c.arg(1)) return fail(c, 87);
+        if (!proc) return fail(c, 87);
         if (!thread && parent && !window(parent)) return fail(c, 1400);
         std::vector<Va> ids;
         // A guest visitor may create and destroy windows. Snapshot once,
@@ -611,7 +614,7 @@ struct Gui::Impl {
         }
         if (thread && ids.empty()) return 0;
         for (auto id : ids)
-            if (window(id) && !Word(c.callback(c.arg(1), std::array<Va, 2>{id, c.arg(2)}))) return 0;
+            if (window(id) && !Word(c.callback(proc, std::array<Va, 2>{id, data}))) return 0;
         return 1;
     }
 
@@ -1337,7 +1340,6 @@ struct Gui::Impl {
         } catch (const dialogs::Invalid& e) { return fail(c, e.code, failure); }
         catch (const MemoryFault&) { return fail(c, 13, failure); }
         auto& frame = parsed.frame;
-        if (frame.klass != 0x8002) return fail(c, 1407, failure);
         auto units = parsed.units;
         auto info = [&](const dialogs::Control& item, Va parent, Va menu, Word style) {
             return CreateInfo{item.data, module, menu, parent, units.y(item.height), units.x(item.width),
@@ -1348,6 +1350,15 @@ struct Gui::Impl {
         if (!win) {
             if (menu) menus.destroy(menu);
             return failure;
+        }
+        if (!win->dialog) {
+            // A private dialog class (CLASS in the template) must reserve
+            // DLGWINDOWEXTRA bytes; its procedure normally forwards to DefDlgProc.
+            if (win->extra.size() < 30) {
+                remove(c, win);
+                return fail(c, 1407, failure);
+            }
+            win->dialog.emplace();
         }
         auto& state = *win->dialog;
         state.modal = modal;
@@ -2349,22 +2360,30 @@ struct Gui::Impl {
             return result;
         }
         bool labels=win->list_box && win->list_box->strings();
-        if (labels && (id==0x189 || id==0x18a)) { // LB_GETTEXT and LB_GETTEXTLEN
-            auto n=invoke(0x18a,first,0);
-            if (n>0x20000 || (id==0x189 && !second)) return Va(-1);
+        // A combo box stores strings unless it is owner-drawn without
+        // CBS_HASSTRINGS. Its item text messages mirror the list box ones.
+        const bool combo_labels=win->combo && win->combo->outer==win->hwnd &&
+            (!(win->combo->style&0x30) || (win->combo->style&0x200));
+        const bool list_text=labels && (id==0x189 || id==0x18a); // LB_GETTEXT, LB_GETTEXTLEN
+        const bool combo_text=combo_labels && (id==0x148 || id==0x149); // CB_GETLBTEXT(LEN)
+        if (list_text || combo_text) {
+            const Word get=list_text ? 0x189 : 0x148, measure=list_text ? 0x18a : 0x149;
+            auto n=invoke(measure,first,0);
+            if (n>0x20000 || (id==get && !second)) return Va(-1);
             Scratch temp(c.memory,(n+1)*(from_ansi ? 2 : 1));
-            auto copied=invoke(0x189,first,temp.address);
+            auto copied=invoke(get,first,temp.address);
             if (copied>n) return Va(-1);
             if (from_ansi) {
                 auto bytes=acp::encode(c.wide(temp.address,n+1));
-                if (id==0x189) c.memory.write(second,bytes.c_str(),bytes.size()+1);
+                if (id==get) c.memory.write(second,bytes.c_str(),bytes.size()+1);
                 return bytes.size();
             }
             auto text=acp::decode(c.narrow(temp.address,n+1));
-            if (id==0x189) c.memory.write(second,text.c_str(),(text.size()+1)*2);
+            if (id==get) c.memory.write(second,text.c_str(),(text.size()+1)*2);
             return text.size();
         }
-        bool label_input=labels && (id==0x180 || id==0x181 || id==0x18c || id==0x18f || id==0x1a2);
+        bool label_input=(labels && (id==0x180 || id==0x181 || id==0x18c || id==0x18f || id==0x1a2)) ||
+            (combo_labels && (id==0x143 || id==0x14a || id==0x14c || id==0x14d || id==0x158));
         if (second && (id==set_text || id==0xc2 || id==0x1a || id==0x1b || label_input)) {
             if (from_ansi) {
                 auto text=acp::decode(c.narrow(second,1<<18));
@@ -2760,9 +2779,9 @@ struct Gui::Impl {
 
     // An ANSI pump sees one byte per WM_CHAR. A no-remove peek must
     // neither consume the UTF-16 source nor enqueue its continuation bytes.
-    bool copy_event(Call& c,Message m,bool ansi,bool remove,Va following) {
+    bool copy_event(Call& c,Va output,Message m,bool ansi,bool remove,Va following) {
         if (!ansi || !acp::character(m.id)) {
-            c.memory.write(c.arg(0),m);
+            c.memory.write(output,m);
             return false;
         }
         std::u16string text(1,char16_t(m.w));
@@ -2770,7 +2789,7 @@ struct Gui::Impl {
         if (pair) text.push_back(char16_t(following));
         auto bytes=acp::encode(text);
         m.w=std::uint8_t(bytes.front());
-        c.memory.write(c.arg(0),m);
+        c.memory.write(output,m);
         if (remove) for (std::size_t n=1;n<bytes.size();++n) {
             m.w=std::uint8_t(bytes[n]);
             pending_bytes.push_back(m);
@@ -2778,7 +2797,7 @@ struct Gui::Impl {
         return pair;
     }
 
-    bool scripted_message(Call& c, bool remove,bool ansi) {
+    bool scripted_message(Call& c, Va output, bool remove,bool ansi) {
         if (constructing || commands.empty()) return false;
         // Assertions are observations, not input. Never enqueue the guest
         // pointer to a temporary LVITEM or alter a staged PM_NOREMOVE event.
@@ -2820,7 +2839,7 @@ struct Gui::Impl {
         if (commands.size()>1 && commands[1].target==item.target &&
             commands[1].class_name==item.class_name && commands[1].message==item.message)
             following=commands[1].wparam;
-        auto pair=copy_event(c,*staged,ansi,remove,following);
+        auto pair=copy_event(c,output,*staged,ansi,remove,following);
         message_time = staged->time;
         if (remove) {
             keyboard.consume(staged->id, staged->w);
@@ -3034,8 +3053,14 @@ struct Gui::Impl {
     }
 
     Va next(Call& c, bool peek,bool ansi=false) {
-        auto hwnd = c.arg(1);
-        Word first = Word(c.arg(2)), last = Word(c.arg(3));
+        return next(c, peek, ansi, false, c.arg(0), c.arg(1), Word(c.arg(2)), Word(c.arg(3)),
+                    peek ? c.arg(4) : 0);
+    }
+
+    // WaitMessage blocks like GetMessage but leaves the message queued
+    // (PM_NOREMOVE), writing the observation into private scratch.
+    Va next(Call& c, bool peek, bool ansi, bool wait, Va output, Va hwnd, Word first, Word last,
+            Va flags) {
         if (hwnd && hwnd != Va(-1) && !window(hwnd)) return fail(c, 1400, peek ? 0 : Va(-1));
         auto match = [&](const Message& event) {
             if (event.id == quit) return true;
@@ -3050,11 +3075,11 @@ struct Gui::Impl {
             if (have_app) receive(c, false);
             {
                 std::lock_guard lock(queue_mutex);
-                bool remove=!peek || (c.arg(4)&1);
+                bool remove=!peek || (flags&1);
                 if (ansi) {
                     auto byte=std::find_if(pending_bytes.begin(),pending_bytes.end(),match);
                     if (byte!=pending_bytes.end()) {
-                        c.memory.write(c.arg(0),*byte);
+                        c.memory.write(output,*byte);
                         message_time=byte->time;
                         last_position={byte->x,byte->y};
                         if (remove) pending_bytes.erase(byte);
@@ -3077,7 +3102,7 @@ struct Gui::Impl {
                             ++next;
                         }
                         event.w=units.empty() ? 0xfffd : units[0];
-                        c.memory.write(c.arg(0),event);
+                        c.memory.write(output,event);
                         if (remove && units.size()==2) {
                             // Return the trailing UTF-16 unit on the next
                             // retrieval, at the same queue position.
@@ -3087,7 +3112,7 @@ struct Gui::Impl {
                         }
                     } else {
                         Va following=adjacent() && !next->ansi ? next->w : 0;
-                        if (copy_event(c,event,ansi && !found->ansi,remove,following)) ++next;
+                        if (copy_event(c,output,event,ansi && !found->ansi,remove,following)) ++next;
                     }
                     message_time = event.time;
                     last_position = {event.x, event.y};
@@ -3108,8 +3133,8 @@ struct Gui::Impl {
             for (const auto& [id, win] : windows) {
                 Message event{id, paint, 0, 0, 0, now_ms()};
                 if (shown(win) && !locked(win) && (!win->dirty.empty() || win->internal_paint || win->frame_dirty) && match(event)) {
-                    if (!peek || (c.arg(4) & 1)) win->internal_paint = false;
-                    c.memory.write(c.arg(0), event);
+                    if (!peek || (flags & 1)) win->internal_paint = false;
+                    c.memory.write(output, event);
                     message_time = event.time;
                     return 1;
                 }
@@ -3143,19 +3168,19 @@ struct Gui::Impl {
                 Message event{candidate->first.first, 0x113, 0, candidate->first.second,
                               timer.callback, now_ms()};
                 timer.due = now + timer.interval;
-                if (peek && !(c.arg(4) & 1)) {
+                if (peek && !(flags & 1)) {
                     std::lock_guard lock(queue_mutex);
                     queue.push_back(event);
                 }
-                c.memory.write(c.arg(0), event);
+                c.memory.write(output, event);
                 message_time = event.time;
                 return 1;
             }
             // Deliver at most one scalar guest message at an idle, unfiltered
             // pump. A filtered query must never materialize or consume input.
-            if (!hwnd && !first && !last && (!peek || !(Word(c.arg(4)) >> 16)) &&
-                scripted_message(c,!peek || (c.arg(4)&1),ansi)) return 1;
-            if (peek) return 0;
+            if (!hwnd && !first && !last && (!peek || !(Word(flags) >> 16)) &&
+                scripted_message(c,output,!peek || (flags&1),ansi)) return 1;
+            if (peek && !wait) return 0;
             if (have_app) {
                 const auto wait = deadline == Clock::time_point::max() ? ~0u :
                     unsigned(std::chrono::ceil<events::Timers::Millis>(deadline - now).count());
@@ -3349,7 +3374,8 @@ struct Gui::Impl {
             return regions::kind(shape);
         }
         auto it = dcs.find(c.arg(0));
-        if (it == dcs.end()) return fail(c, 6, name == "GetClipRgn" || name == "PtVisible" ? Va(-1) : 0);
+        if (it == dcs.end())
+            return fail(c, 6, name == "GetClipRgn" || name == "PtVisible" || name == "GetRandomRgn" ? Va(-1) : 0);
         auto& dc = it->second;
         const auto& mapping = dc.drawing.mapping;
         if (name == "GetClipBox") return box(dc.clip, &mapping);
@@ -3357,6 +3383,28 @@ struct Gui::Impl {
         if (name == "PtVisible") {
             Point p{int(c.arg(1)), int(c.arg(2))};
             return mapping.device(p) && dc.contains(p.x, p.y);
+        }
+        if (name == "GetRandomRgn") {
+            // Only SYSRGN (4) is defined. For a window DC it is reported in
+            // screen coordinates; a memory DC keeps its own coordinates.
+            auto shape = shapes.find(c.arg(1));
+            if (shape == shapes.end() || Word(c.arg(2)) != 4) return fail(c, 87, Va(-1));
+            auto result = dc.system;
+            if (dc.window && !dc.initial_bitmap && windows.contains(dc.window->hwnd)) {
+                const auto origin = screen_rect(dc.window);
+                for (auto& r : result) r = shifted(r, origin.left, origin.top);
+            }
+            shape->second = std::move(result);
+            return shape->second.empty() ? 0 : 1;
+        }
+        if (name == "OffsetClipRgn") {
+            if (!dc.application) return regions::kind(dc.clip);
+            auto moved = *dc.application;
+            for (auto& r : moved) {
+                r = shifted(r, int(c.arg(1)), int(c.arg(2)));
+                if (!regions::valid(r)) return fail(c, 87);
+            }
+            return dc.select(std::move(moved));
         }
         if (name == "GetClipRgn") {
             auto shape = shapes.find(c.arg(1));
@@ -3587,6 +3635,147 @@ struct Gui::Impl {
         return true;
     }
 
+    // DrawEdge with the classic 3-D palette: each of the outer and inner
+    // borders is a one-pixel frame whose top/left and bottom/right halves
+    // take a light or dark system color. Diagonal edges are not drawn.
+    bool edge(Va dc, Rect& r, Word kind, Word flags) {
+        constexpr Word light = 22, highlight = 20, shadow = 16, dark = 21, face = 15;
+        auto border = [&](Word top_left, Word bottom_right) {
+            if (r.empty()) return;
+            const Va a = desktop::brush_base + top_left, b = desktop::brush_base + bottom_right;
+            if (flags & 2) fill(dc, {r.left, r.top, r.right, r.top + 1}, a);
+            if (flags & 1) fill(dc, {r.left, r.top, r.left + 1, r.bottom}, a);
+            if (flags & 8) fill(dc, {r.left, r.bottom - 1, r.right, r.bottom}, b);
+            if (flags & 4) fill(dc, {r.right - 1, r.top, r.right, r.bottom}, b);
+            if (flags & 2) ++r.top;
+            if (flags & 1) ++r.left;
+            if (flags & 8) --r.bottom;
+            if (flags & 4) --r.right;
+        };
+        const bool mono = flags & 0x8000, flat = flags & 0x4000;
+        if (kind & 3) {
+            if (mono) border(6, 6);
+            else if (flat) border(shadow, shadow);
+            else if (kind & 1) border(flags & 0x1000 ? highlight : light, dark);
+            else border(flags & 0x1000 ? dark : shadow, highlight);
+        }
+        if (kind & 12) {
+            if (mono) border(5, 5);
+            else if (flat) border(face, face);
+            else if (kind & 4) border(flags & 0x1000 ? light : highlight, shadow);
+            else border(flags & 0x1000 ? shadow : dark, light);
+        }
+        if ((flags & 0x800) && !r.empty()) fill(dc, r, desktop::brush_base + (mono || flat ? 5 : face));
+        return true;
+    }
+
+    Va frame_control(Call& c, Va dc, Rect r) {
+        const Word type = Word(c.arg(2)), state = Word(c.arg(3));
+        constexpr Word checked = 0x400, pushed = 0x200, inactive = 0x100, flat_state = 0x4000, mono = 0x8000;
+        const Word look = (state & flat_state ? 0x4000 : 0) | (state & mono ? 0x8000 : 0);
+        if (type < 1 || type > 4) return fail(c, 87);
+        if (type == 4 && (state & 0x1f) <= 0x0f && (state & 0x1f) != 0x10 && !(state & 0x10)) {
+            // DFCS_BUTTONCHECK, RADIO, 3STATE: a square well, then the mark.
+            const int size = std::min(r.right - r.left, r.bottom - r.top);
+            Rect box{r.left, r.top + (r.bottom - r.top - size) / 2, r.left + size,
+                     r.top + (r.bottom - r.top - size) / 2 + size};
+            edge(dc, box, 10, 0x80f | look);
+            if (state & checked) {
+                const Va ink = desktop::brush_base + (state & inactive ? 16 : 8);
+                const int inset = std::max(1, (box.right - box.left) / 4);
+                Rect mark{box.left + inset, box.top + inset, box.right - inset, box.bottom - inset};
+                if (!mark.empty()) fill(dc, mark, ink);
+            }
+            return 1;
+        }
+        // Push buttons, caption, menu and scroll glyph backgrounds share a
+        // raised (or pushed) face. Glyph artwork is not drawn.
+        Rect face = r;
+        edge(dc, face, state & (pushed | checked) ? 10 : 5, 0x80f | look);
+        return 1;
+    }
+
+    // Device-context attributes that have no drawing side effect. Only the
+    // MM_TEXT mapping is implemented: its extents are fixed at (1,1) and the
+    // documented Set/Scale calls leave them unchanged. Other mapping modes
+    // and right-to-left layout fail instead of silently drawing unscaled.
+    static bool dc_attribute(std::string_view name) {
+        constexpr std::string_view entries[]{
+            "GetTextColor", "GetBkColor", "GetBkMode", "GetStretchBltMode", "SetMapMode", "GetMapMode",
+            "SetWindowExtEx", "GetWindowExtEx", "SetViewportExtEx", "GetViewportExtEx",
+            "ScaleWindowExtEx", "ScaleViewportExtEx", "GetCurrentObject", "GetTextFaceW", "GetTextFaceA",
+            "GetLayout", "SetLayout", "GetGraphicsMode", "SetGraphicsMode", "GetTextCharacterExtra",
+            "SetTextCharacterExtra", "GetDCOrgEx", "GetNearestColor"};
+        return std::ranges::find(entries, name) != std::end(entries);
+    }
+
+    Va dc_attributes(std::string_view name, Call& c) {
+        auto found = dcs.find(c.arg(0));
+        if (found == dcs.end())
+            return fail(c, 6, name == "GetTextColor" || name == "GetBkColor" || name == "SetLayout"
+                                  ? invalid_color : 0);
+        auto& dc = found->second;
+        if (name == "GetTextColor") return dc.ink;
+        if (name == "GetBkColor") return dc.background;
+        // Every surface is 32-bit true color: the nearest color is exact.
+        if (name == "GetNearestColor") return c.arg(1) & 0xffffff;
+        if (name == "GetDCOrgEx") {
+            // The device origin in screen coordinates, matching GetRandomRgn.
+            if (!c.arg(1)) return fail(c, 87);
+            gdi::Point origin{};
+            if (dc.window && !dc.initial_bitmap && windows.contains(dc.window->hwnd)) {
+                const auto r = screen_rect(dc.window);
+                origin = {r.left, r.top};
+            }
+            c.memory.write(c.arg(1), origin);
+            return 1;
+        }
+        if (name == "GetBkMode") return dc.drawing.mode;
+        if (name == "GetStretchBltMode") return dc.stretch;
+        if (name == "GetMapMode" || name == "GetGraphicsMode") return 1; // MM_TEXT, GM_COMPATIBLE
+        if (name == "SetMapMode" || name == "SetGraphicsMode")
+            return Word(c.arg(1)) == 1 ? 1 : fail(c, 87);
+        if (name == "GetLayout") return 0;
+        if (name == "SetLayout") return Word(c.arg(1)) == 0 ? 0 : fail(c, 87, invalid_color);
+        if (name == "GetTextCharacterExtra") return 0;
+        if (name == "SetTextCharacterExtra") return int(c.arg(1)) == 0 ? 0 : fail(c, 87, 0x80000000u);
+        if (name.ends_with("ExtEx")) {
+            const bool get = name.starts_with("Get");
+            const auto output = c.arg(get ? 1 : name.starts_with("Scale") ? 5 : 3);
+            if (get && !output) return fail(c, 87);
+            if (output) c.memory.write(output, gdi::Point{1, 1});
+            return 1;
+        }
+        if (name == "GetCurrentObject") {
+            switch (Word(c.arg(1))) {
+            case 1: return dc.pen;
+            case 2: return dc.brush;
+            case 6: return dc.font;
+            case 7: return dc.bitmap ? dc.bitmap : dc.initial_bitmap;
+            default: return fail(c, 87);
+            }
+        }
+        // GetTextFace(dc, count, buffer) copies the selected face name.
+        const auto family = gdi::family(fonts.at(dc.font));
+        const int count = int(c.arg(1));
+        const auto buffer = c.arg(2);
+        if (name == "GetTextFaceW") {
+            if (!buffer) return family.size() + 1;
+            if (count <= 0) return fail(c, 87);
+            const auto n = std::min<std::size_t>(family.size(), std::size_t(count) - 1);
+            std::u16string text(family.substr(0, n));
+            c.memory.write(buffer, text.c_str(), (n + 1) * 2);
+            return n + 1;
+        }
+        auto narrow = acp::encode(std::u16string(family));
+        if (!buffer) return narrow.size() + 1;
+        if (count <= 0) return fail(c, 87);
+        const auto n = std::min<std::size_t>(narrow.size(), std::size_t(count) - 1);
+        narrow.resize(n);
+        c.memory.write(buffer, narrow.c_str(), n + 1);
+        return n + 1;
+    }
+
     Va draw(std::string_view name, Call& c) {
         auto it = dcs.find(c.arg(0));
         if (it == dcs.end()) {
@@ -3805,6 +3994,7 @@ struct Gui::Impl {
         if (name.starts_with("CreateRectRgn") || name == "CombineRgn" || name == "OffsetRgn" ||
             name == "GetRgnBox" || name == "PtInRegion" || name == "RectInRegion" ||
             name == "GetClipRgn" || name == "SelectClipRgn" || name == "ExtSelectClipRgn" ||
+            name == "GetRandomRgn" || name == "OffsetClipRgn" ||
             name == "GetClipBox" || name == "PtVisible" || name == "RectVisible" ||
             name == "IntersectClipRect" || name == "ExcludeClipRect") {
             try { return region_operation(name, c); }
@@ -3869,6 +4059,11 @@ struct Gui::Impl {
         }
         if (name=="GetMessageW" || name=="PeekMessageW" || name=="GetMessageA" || name=="PeekMessageA")
             return next(c,name.starts_with("Peek"),name.ends_with('A'));
+        if (name=="WaitMessage") {
+            Scratch observed(c.memory);
+            const auto result = next(c, true, false, true, observed.address, 0, 0, 0, 0);
+            return result == Va(-1) ? 0 : 1;
+        }
         if (name == "GetMessageTime") return message_time;
         if (name == "GetKeyboardState" || name == "GetKeyState") return keyboard.query(name, c);
         if (name == "SetKeyboardState") {
@@ -3971,6 +4166,26 @@ struct Gui::Impl {
             if (selected(id)) return 0;
             return shapes.erase(id) || brushes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
         }
+        if (dc_attribute(name)) return dc_attributes(name, c);
+        if (name == "DrawEdge" || name == "DrawFrameControl") {
+            if (!dcs.contains(c.arg(0))) return fail(c, 6);
+            if (!c.arg(1)) return fail(c, 87);
+            auto r = c.memory.read<Rect>(c.arg(1));
+            auto& mapping = dcs.at(c.arg(0)).drawing.mapping;
+            auto device = r;
+            if (!mapping.rectangle(device)) return fail(c, 87);
+            if (name == "DrawFrameControl") return frame_control(c, c.arg(0), device);
+            const Word kind = Word(c.arg(2)), flags = Word(c.arg(3));
+            if (flags & 0x10) return fail(c, 87); // BF_DIAGONAL
+            const auto before = device;
+            edge(c.arg(0), device, kind, flags);
+            if (flags & 0x2000) { // BF_ADJUST reports the interior in logical units
+                const Rect interior{r.left + device.left - before.left, r.top + device.top - before.top,
+                                    r.right + device.right - before.right, r.bottom + device.bottom - before.bottom};
+                c.memory.write(c.arg(1), interior);
+            }
+            return 1;
+        }
         if (name == "FillRect" || name == "FrameRect" || name == "GetPixel" || name == "SetPixel" ||
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
             name.starts_with("GetTextExtent") || name.starts_with("DrawText") ||
@@ -3986,6 +4201,7 @@ struct Gui::Impl {
         }
         if (name == "EnumChildWindows" || name == "EnumThreadWindows")
             return enumerate(c, name == "EnumThreadWindows");
+        if (name == "EnumWindows") return enumerate(c, false, 0, c.arg(0), c.arg(1));
         if (name == "WindowFromPoint" || name == "ChildWindowFromPointEx")
             return from_point(c, name == "ChildWindowFromPointEx");
         if (name == "GetActiveWindow" || name == "GetForegroundWindow") return active_window;
@@ -4207,6 +4423,10 @@ struct Gui::Impl {
             display(c, win, Word(c.arg(1)));
             return was;
         }
+        if (name == "OpenIcon") { // restore (SW_RESTORE), which also activates
+            display(c, win, 9);
+            return 1;
+        }
         if (name == "GetClientRect" || name == "GetWindowRect") {
             c.memory.write(c.arg(1), name == "GetClientRect" ? win->area : screen_rect(win));
             return 1;
@@ -4270,6 +4490,7 @@ shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) 
 }
 
 bool Gui::supports(std::string_view name) {
+    if (Impl::dc_attribute(name) || name == "DrawEdge" || name == "DrawFrameControl") return true;
     constexpr std::string_view entries[]{
         "GetMenu", "SetMenu", "GetSystemMenu", "DrawMenuBar",
         "TranslateAcceleratorW", "TranslateAcceleratorA", "SetKeyboardState",
@@ -4280,7 +4501,7 @@ bool Gui::supports(std::string_view name) {
         "GetWindowDpiAwarenessContext", "GetDesktopWindow", "SetCursorPos", "ClipCursor", "GetClipCursor",
         "GetCursorInfo", "GetPhysicalCursorPos", "SetPhysicalCursorPos",
         "CreateWindowExW", "CreateWindowExA", "DefWindowProcA", "CallWindowProcA",
-        "DestroyWindow", "ShowWindow", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
+        "DestroyWindow", "ShowWindow", "OpenIcon", "IsWindow", "IsWindowVisible", "GetParent", "GetClassNameW",
         "GetListBoxInfo",
         "GetOpenFileNameW", "GetOpenFileNameA", "GetSaveFileNameW", "GetSaveFileNameA", "CommDlgExtendedError",
         "TaskDialogIndirect", "TaskDialog", "MessageBoxW", "MessageBoxA", "MessageBoxExW",
@@ -4306,7 +4527,7 @@ bool Gui::supports(std::string_view name) {
         "ShowCaret", "HideCaret",
         "GetWindow", "GetAncestor", "GetActiveWindow", "GetForegroundWindow", "GetLastActivePopup",
         "SetForegroundWindow", "BringWindowToTop", "SetActiveWindow", "EnableWindow", "IsWindowEnabled", "SetParent",
-        "EnumChildWindows", "EnumThreadWindows", "WindowFromPoint", "ChildWindowFromPointEx",
+        "EnumChildWindows", "EnumThreadWindows", "EnumWindows", "WindowFromPoint", "ChildWindowFromPointEx",
         "IsIconic", "IsZoomed", "GetWindowPlacement", "SetWindowPlacement", "BeginDeferWindowPos",
         "DeferWindowPos", "EndDeferWindowPos", "GetWindowDC", "GetClassNameA", "GetWindowTextA",
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
@@ -4315,13 +4536,14 @@ bool Gui::supports(std::string_view name) {
         "GetWindowLongPtrA", "SetWindowLongPtrA", "GetWindowLongA", "SetWindowLongA",
         "SetWindowTextA", "GetWindowTextLengthA", "SendMessageA", "SendMessageTimeoutA",
         "PostMessageA", "GetMessageA", "PeekMessageA", "DispatchMessageA",
-        "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW",
+        "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW", "WaitMessage",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
         "SendMessageTimeoutW", "ChangeWindowMessageFilterEx", "LockWindowUpdate",
         "GetDCEx", "RedrawWindow", "InvalidateRgn", "ValidateRgn", "GetUpdateRect", "GetUpdateRgn",
         "CreateRectRgn", "CreateRectRgnIndirect", "CombineRgn", "GetRgnBox", "OffsetRgn",
         "PtInRegion", "RectInRegion", "GetClipRgn", "SelectClipRgn", "ExtSelectClipRgn",
+        "GetRandomRgn", "OffsetClipRgn",
         "GetClipBox", "PtVisible", "RectVisible", "IntersectClipRect", "ExcludeClipRect",
         "EnumFontFamiliesExW", "CreateFontW", "CreateFontA", "CreateFontIndirectW", "CreateFontIndirectA", "GetStockObject",
         "SetTextAlign", "GetTextAlign",

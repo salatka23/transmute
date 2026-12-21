@@ -39,7 +39,12 @@ Name gui_module(Name name) {
         "OffsetWindowOrgEx","GetWindowOrgEx","SetViewportOrgEx","OffsetViewportOrgEx","GetViewportOrgEx",
         "DPtoLP","LPtoDP","SetPolyFillMode","GetPolyFillMode","SetDCPenColor","GetDCPenColor",
         "SetDCBrushColor","GetDCBrushColor",
-        "GdiAlphaBlend","BitBlt","StretchBlt","PatBlt","StretchDIBits","GdiFlush"
+        "GdiAlphaBlend","BitBlt","StretchBlt","PatBlt","StretchDIBits","GdiFlush",
+        "GetTextColor","GetBkColor","GetBkMode","GetStretchBltMode","SetMapMode","GetMapMode",
+        "SetWindowExtEx","GetWindowExtEx","SetViewportExtEx","GetViewportExtEx","ScaleWindowExtEx",
+        "ScaleViewportExtEx","GetCurrentObject","GetTextFaceW","GetTextFaceA","GetLayout","SetLayout",
+        "GetGraphicsMode","SetGraphicsMode","GetTextCharacterExtra","SetTextCharacterExtra",
+        "GetRandomRgn","OffsetClipRgn","GetDCOrgEx","GetNearestColor"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",

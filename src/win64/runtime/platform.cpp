@@ -35,7 +35,7 @@ bool Platform::supports(std::string_view name) {
         "GetErrorMode","SetErrorMode","GetUserProfileDirectoryW","GetUserProfileDirectoryA",
         "GetAdaptersAddresses","timeGetTime","LsaOpenPolicy","GetUserNameW","GetUserNameA",
         "WinVerifyTrust","IsNetworkAlive","IsDestinationReachableW","MulDiv","GetProductInfo","GetVersion","GetVersionExW","GetVersionExA","RtlGetVersion","IsProcessorFeaturePresent",
-        "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GetSystemTimeAsFileTime",
+        "GetSystemInfo","GetNativeSystemInfo","GlobalMemoryStatusEx","GlobalMemoryStatus","GetSystemTimeAsFileTime",
         "GetSystemTimePreciseAsFileTime","QueryPerformanceCounter","QueryPerformanceFrequency",
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
         "GetProcessTimes","SetConsoleCtrlHandler","GetACP","GetOEMCP",
@@ -531,6 +531,17 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     if (name == "GetTickCount" || name == "GetTickCount64" || name == "timeGetTime") {
         const auto ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
         return name == "GetTickCount64" ? Va(ms) : static_cast<unsigned>(ms);
+    }
+    if (name == "GlobalMemoryStatus") {
+        // MEMORYSTATUS: two DWORDs and six SIZE_T counters. There is no
+        // failure return; the call fills dwLength itself.
+        const auto p = c.arg(0);
+        const auto metrics = host::metrics();
+        const Va total = metrics.total, free = std::min(metrics.total,metrics.available);
+        const Va load = total ? 100 - 100 * free / total : 0;
+        constexpr Va user = address_max - 65535;
+        m.write(p,std::array<Va,7>{56 | (load<<32),total,free,total,free,user,user});
+        return 0;
     }
     if (name == "GlobalMemoryStatusEx") {
         const auto p = c.arg(0);

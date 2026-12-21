@@ -235,7 +235,21 @@ private:
     static bool supports(std::string_view name);
     static bool system_export(std::string_view library, std::string_view name);
     static bool compat_export(std::string_view library, std::string_view name);
+    // Guest pages holding converted arguments for the duration of one call.
+    struct ScratchMapping {
+        Memory* memory{};
+        Va address{}, length{};
+        ScratchMapping() = default;
+        ScratchMapping(ScratchMapping&& other) noexcept
+            : memory(std::exchange(other.memory, nullptr)), address(other.address), length(other.length) {}
+        ScratchMapping& operator=(ScratchMapping&&) = delete;
+        ~ScratchMapping() { if (memory) memory->unmap(address, length); }
+    };
+    // Rewrites an ANSI (CP_UTF8) entry point with string or resource-name
+    // arguments into its UTF-16 counterpart. Returns the argument storage.
+    ScratchMapping narrow_alias(GuestThread& thread, Service& service);
     std::optional<Va> compat_api(std::string_view name, Call& call, GuestThread& thread);
+    Va atom_api(std::string_view name, Call& call);
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);
