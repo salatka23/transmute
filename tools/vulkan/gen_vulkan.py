@@ -681,6 +681,16 @@ class Generator:
             if c.get("export") and "vulkan" in c.get("export").split(","):
                 name = c.get("name") or c.find("proto").find("name").text
                 exported.add(name)
+        # The Windows loader also exports the window-system integration
+        # commands, so programs can import vkCreateWin32SurfaceKHR and the
+        # swapchain functions statically.
+        loader_extensions = {"VK_KHR_surface", "VK_KHR_swapchain", "VK_KHR_display",
+                             "VK_KHR_display_swapchain", "VK_KHR_win32_surface"}
+        for ext in self.reg.root.find("extensions").findall("extension"):
+            if ext.get("name") in loader_extensions:
+                for req in ext.findall("require"):
+                    for cmd in req.findall("command"):
+                        exported.add(cmd.get("name"))
         thunks = []
         skipped = []
         for cname in sorted(commands):
