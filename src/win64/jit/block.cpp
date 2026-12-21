@@ -252,10 +252,16 @@ class Emitter : public IntegerCode {
     };
     std::vector<SlowSite> slow_sites;
     bool islands{};
-    static inline const bool ordered_memory = [] {
-        const char* v = std::getenv("TRANSMUTE_TSO");
-        return v && v[0] == '1';
-    }();
+    // LDAPR/STLR keep x86 TSO between guest threads (see Memory::ordered).
+    bool ordered_memory{};
+    Emitter fresh() const { return with_order(ordered_memory); }
+public:
+    static Emitter with_order(bool ordered) {
+        Emitter e;
+        e.ordered_memory = ordered;
+        return e;
+    }
+private:
 
     std::size_t retired{};
     Va current_rip{};
@@ -1660,7 +1666,7 @@ public:
             return compile_body(block, linked, allow_leaf, false);
         } catch (const LongBlock&) {
             // A cold stub is out of TBZ range. Re-emit with local islands.
-            return Emitter{}.compile_body(block, linked, allow_leaf, true);
+            return fresh().compile_body(block, linked, allow_leaf, true);
         }
     }
     std::vector<U> compile_body(std::span<const Decoded> block, bool linked, bool allow_leaf, bool use_islands) {
@@ -1725,7 +1731,7 @@ public:
         }
         // A new lowering may introduce a call that the prepass did not
         // predict. Re-emit with x25 reserved for LR before publishing it.
-        if (is_leaf && calls_helper) return Emitter{}.compile(block,linked,false,islands);
+        if (is_leaf && calls_helper) return fresh().compile(block,linked,false,islands);
         flush_all_gprs(false);
         if (!branch(block.back().op)) {
             imm(9, block.back().next);
@@ -1824,10 +1830,12 @@ bool ends_block(const Decoded& d, bool private_rx) {
         (d.dst.kind == Kind::Mem && d.op != Op::Cmp && d.op != Op::Test);
 }
 
-std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked) {
+std::vector<std::uint32_t> lower(std::span<const Decoded> block, bool linked, bool ordered) {
     if (block.empty()) throw std::logic_error("empty translation");
-    if (auto loop = lower_loop(block); !loop.empty()) return loop;
-    return Emitter{}.compile(block,linked);
+    // Fast FP loops read guest memory directly with plain loads.
+    if (!ordered)
+        if (auto loop = lower_loop(block); !loop.empty()) return loop;
+    return Emitter::with_order(ordered).compile(block,linked);
 }
 
 } // namespace transmute::win64::jit

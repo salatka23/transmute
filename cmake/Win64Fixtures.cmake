@@ -323,6 +323,8 @@ set_tests_properties(win64_ucrt_format PROPERTIES TIMEOUT 60)
 
 win64_fixture(thread_times LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_thread_times thread_times)
+win64_fixture(tso_order LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(m2_tso_order tso_order)
 win64_fixture(thread_handles LIBS "${kernel_lib}" HEADERS "${api_header}")
 win64_integration(m2_thread_handles thread_handles)
 win64_fixture(bool_width LIBS "${kernel_lib}" HEADERS "${api_header}")

@@ -234,6 +234,10 @@ struct Memory::Impl {
     std::map<Va, Segment> segments;
     std::uint64_t epoch{1};
     std::atomic<Va> code_revision{1};
+    std::atomic<bool> ordered{[] {
+        const char* v = std::getenv("TRANSMUTE_TSO");
+        return v && v[0] == '1';
+    }()};
     FlatSpace* flat{FlatSpace::claim()};
     // Translated code may index any table entry. Engines without the flat
     // space read this shared all-zero table and always take the checked path.
@@ -301,6 +305,38 @@ struct Memory::Impl {
     }
 
     // A direct pointer when one table lookup proves the whole access.
+    // Direct copies keep x86 single-copy atomicity for naturally aligned
+    // 1, 2, 4 and 8 byte operands. In ordered mode a load is an acquire and
+    // a store a release, matching the TSO order of the inline JIT paths.
+    void direct_load(void* dst, const std::byte* p, std::size_t size) const {
+        const bool order = ordered.load(std::memory_order_relaxed);
+        const auto a = reinterpret_cast<std::uintptr_t>(p);
+        const int mo = order ? __ATOMIC_ACQUIRE : __ATOMIC_RELAXED;
+        switch (size) {
+        case 1: { auto v = __atomic_load_n(reinterpret_cast<const std::uint8_t*>(p), mo); std::memcpy(dst, &v, 1); return; }
+        case 2: if (!(a & 1)) { auto v = __atomic_load_n(reinterpret_cast<const std::uint16_t*>(p), mo); std::memcpy(dst, &v, 2); return; } break;
+        case 4: if (!(a & 3)) { auto v = __atomic_load_n(reinterpret_cast<const std::uint32_t*>(p), mo); std::memcpy(dst, &v, 4); return; } break;
+        case 8: if (!(a & 7)) { auto v = __atomic_load_n(reinterpret_cast<const std::uint64_t*>(p), mo); std::memcpy(dst, &v, 8); return; } break;
+        default: break;
+        }
+        std::memcpy(dst, p, size);
+        if (order) std::atomic_thread_fence(std::memory_order_acquire);
+    }
+    void direct_store(std::byte* p, const void* src, std::size_t size) const {
+        const bool order = ordered.load(std::memory_order_relaxed);
+        const auto a = reinterpret_cast<std::uintptr_t>(p);
+        const int mo = order ? __ATOMIC_RELEASE : __ATOMIC_RELAXED;
+        switch (size) {
+        case 1: { std::uint8_t v; std::memcpy(&v, src, 1); __atomic_store_n(reinterpret_cast<std::uint8_t*>(p), v, mo); return; }
+        case 2: if (!(a & 1)) { std::uint16_t v; std::memcpy(&v, src, 2); __atomic_store_n(reinterpret_cast<std::uint16_t*>(p), v, mo); return; } break;
+        case 4: if (!(a & 3)) { std::uint32_t v; std::memcpy(&v, src, 4); __atomic_store_n(reinterpret_cast<std::uint32_t*>(p), v, mo); return; } break;
+        case 8: if (!(a & 7)) { std::uint64_t v; std::memcpy(&v, src, 8); __atomic_store_n(reinterpret_cast<std::uint64_t*>(p), v, mo); return; } break;
+        default: break;
+        }
+        if (order) std::atomic_thread_fence(std::memory_order_release);
+        std::memcpy(p, src, size);
+    }
+
     std::byte* fast(Va address, std::size_t size, std::uint8_t need) const {
         if (!flat || address >= flat_span || !size || size > page_size - (address & page_mask)) return nullptr;
         const auto bits = std::atomic_ref(flat->table[address / page_size]).load(std::memory_order_relaxed);
@@ -645,7 +681,7 @@ Memory::Batch::Batch(Memory& memory)
 
 void Memory::Batch::read(Va address, void* dst, std::size_t size, bool update) {
     if (auto* p = memory_.impl_->fast(address, size, update ? fast_read|fast_write : fast_read)) {
-        std::memcpy(dst, p, size);
+        memory_.impl_->direct_load(dst, p, size);
         return;
     }
     if (!lock_) lock_.lock();
@@ -657,7 +693,7 @@ void Memory::Batch::read(Va address, void* dst, std::size_t size, bool update) {
 
 void Memory::Batch::write(Va address, const void* src, std::size_t size) {
     if (auto* p = memory_.impl_->fast(address, size, fast_write)) {
-        std::memcpy(p, src, size);
+        memory_.impl_->direct_store(p, src, size);
         return;
     }
     if (!lock_) lock_.lock();
@@ -667,7 +703,7 @@ void Memory::Batch::write(Va address, const void* src, std::size_t size) {
 
 std::byte* Memory::Batch::read_page(Va address, void* dst, std::size_t size, bool update) {
     if (auto* p = memory_.impl_->fast(address, size, update ? fast_read|fast_write : fast_read)) {
-        std::memcpy(dst, p, size);
+        memory_.impl_->direct_load(dst, p, size);
         return update ? nullptr : p - (address & page_mask);
     }
     if (!lock_) lock_.lock();
@@ -681,7 +717,7 @@ std::byte* Memory::Batch::read_page(Va address, void* dst, std::size_t size, boo
 
 std::byte* Memory::Batch::write_page(Va address, const void* src, std::size_t size) {
     if (auto* p = memory_.impl_->fast(address, size, fast_write)) {
-        std::memcpy(p, src, size);
+        memory_.impl_->direct_store(p, src, size);
         return p - (address & page_mask);
     }
     if (!lock_) lock_.lock();
@@ -694,7 +730,7 @@ std::byte* Memory::Batch::write_page(Va address, const void* src, std::size_t si
 
 void Memory::read(Va address, void* dst, std::size_t size) const {
     if (auto* p = impl_->fast(address, size, fast_read)) {
-        std::memcpy(dst, p, size);
+        impl_->direct_load(dst, p, size);
         return;
     }
     std::lock_guard lock(impl_->mutex);
@@ -704,7 +740,7 @@ void Memory::read(Va address, void* dst, std::size_t size) const {
 
 void Memory::read_for_update(Va address, void* dst, std::size_t size) const {
     if (auto* p = impl_->fast(address, size, fast_read|fast_write)) {
-        std::memcpy(dst, p, size);
+        impl_->direct_load(dst, p, size);
         return;
     }
     std::lock_guard lock(impl_->mutex);
@@ -726,7 +762,7 @@ void Memory::fetch(Va address, void* dst, std::size_t size) const {
 
 void Memory::write(Va address, const void* src, std::size_t size) {
     if (auto* p = impl_->fast(address, size, fast_write)) {
-        std::memcpy(p, src, size);
+        impl_->direct_store(p, src, size);
         return;
     }
     std::lock_guard lock(impl_->mutex);
@@ -882,6 +918,22 @@ void Memory::flush_line(Va address) {
 }
 
 const std::atomic<Va>& Memory::code_revision() const noexcept { return impl_->code_revision; }
+
+void Memory::order_accesses() {
+    if (impl_->ordered.load(std::memory_order_acquire)) return;
+    // Measurement only: TRANSMUTE_TSO=0 keeps plain direct accesses even
+    // with several guest threads, which is not x86 compatible.
+    static const bool never = [] {
+        const char* v = std::getenv("TRANSMUTE_TSO");
+        return v && v[0] == '0';
+    }();
+    if (never) return;
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->ordered.exchange(true, std::memory_order_acq_rel)) return;
+    impl_->code_revision.store(++impl_->epoch, std::memory_order_release);
+}
+
+bool Memory::ordered() const noexcept { return impl_->ordered.load(std::memory_order_acquire); }
 
 FlatView Memory::checked() { return {nullptr, Impl::zero_table()}; }
 

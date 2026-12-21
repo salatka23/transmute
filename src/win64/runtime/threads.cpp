@@ -539,6 +539,9 @@ struct ThreadApi::Impl {
         const auto result = insert(task,UINT32_MAX,security_flags(call));
         try {
             if (const auto output = call.arg(5)) call.memory.write(output, task->id);
+            // The creator returns through this service into retranslated
+            // TSO code before the new thread can run a guest instruction.
+            call.memory.order_accesses();
             live.emplace(task->id,task);
             if (!task->suspended) launch(task);
         } catch (...) {

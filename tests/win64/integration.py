@@ -84,6 +84,7 @@ EXPECTED = {
     "bool_width": b"Win64 BOOL stack argument width OK\n",
     "thread_handles": b"Thread handles, names and virtual processor preferences OK\n",
     "thread_times": b"thread CPU times and guest priorities OK\n",
+    "tso_order": b"TSO message passing between guest threads OK\n",
     "desktop_services": b"GLU projection, serial team and offline devices OK\n",
     "crt_env": b"guest FILE and environment OK\r\nbinary LF\n",
     "crt_float": b"CRT decimal parsing, rounding and scalar math OK\n",

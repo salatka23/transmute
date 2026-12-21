@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -16,6 +17,20 @@
 #include <vector>
 
 namespace transmute::win64 {
+
+namespace {
+// Chain bounds with flat memory. Paired ripgrep, SQLite and Node runs
+// improved monotonically from 256/32 up to 16384/1024 on an M1. The
+// environment overrides exist only for measurement.
+const Va chain_flat_limit = [] {
+    const char* v = std::getenv("TRANSMUTE_CHAIN_LIMIT");
+    return v ? static_cast<Va>(std::strtoull(v, nullptr, 0)) : Va{16384};
+}();
+const unsigned chain_flat_hops = [] {
+    const char* v = std::getenv("TRANSMUTE_CHAIN_HOPS");
+    return v ? static_cast<unsigned>(std::strtoul(v, nullptr, 0)) : 1024u;
+}();
+} // namespace
 
 class Engine::Translator {
     struct Block {
@@ -26,6 +41,7 @@ class Engine::Translator {
         unsigned length{}, fast_offset{}, call_cost{};
         jit::LoopRead read{};
         bool budget_prefix{}, guest_allocation{}, shared{};
+        bool ordered{}; // emitted for Memory::ordered() direct accesses
         std::uint8_t slab{};
         bool needs_rflags{true};
     };
@@ -84,6 +100,9 @@ class Engine::Translator {
         // Snapshot before checking the page. A writer racing validation
         // either changes the observed generation or invalidates this stamp
         // for the next entry. A shared alias can change in another process.
+        // The switch to ordered memory bumps the revision. Translations with
+        // plain loads and stores are never reused after it.
+        if (b.ordered != memory.ordered()) return false;
         if (b.shared || b.last) return valid(b,pc);
         const auto now=revision.load(std::memory_order_acquire);
         if (b.revision==now) return true;
@@ -140,6 +159,7 @@ class Engine::Translator {
         // may straddle two pages, so both generations become dependencies.
         std::array<Decoded, 64> decoded;
         Block block;
+        block.ordered = memory.ordered();
         const auto page = memory.code_page(pc);
         block.generation = page.generation;
         block.guest_allocation = page.origin != MappingOrigin::Internal;
@@ -148,7 +168,8 @@ class Engine::Translator {
         if (limit - pc < 15) block.last_generation = memory.generation(limit);
         std::array<std::uint8_t,64*15> source;
         const bool private_rx = !block.shared && (memory.rights(pc) & (Execute|Write|Guard)) == Execute;
-        const bool cacheable = persistent && !block.guest_allocation && private_rx;
+        // Persistent words are emitted in plain mode only.
+        const bool cacheable = persistent && !block.ordered && !block.guest_allocation && private_rx;
         if (cacheable) {
             const auto* hit=persistent->lookup(pc);
             // Never fetch beyond the current executable page or skip a
@@ -194,13 +215,15 @@ class Engine::Translator {
         // Keep a checked general path in the same arena allocation. It
         // handles unaligned ranges, guards and inaccessible pages exactly at
         // the responsible instruction. Neither entry embeds a host pointer.
-        auto fast = jit::lower_indexed_loop(instructions,block.read);
-        if (fast.empty() && !block.last)
+        // Loop fast paths read guest memory with plain host loads.
+        std::vector<std::uint32_t> fast;
+        if (!block.ordered) fast = jit::lower_indexed_loop(instructions,block.read);
+        if (fast.empty() && !block.last && !block.ordered)
             fast = jit::lower_call_loop(memory,instructions,block.call_cost);
         // Special loop exits fall back to a normal AAPCS64 entry. Give
         // ordinary internal blocks just the compact native chain body.
         const bool linked = fast.empty() && !block.guest_allocation && !block.last;
-        auto words = jit::lower(instructions,linked);
+        auto words = jit::lower(instructions,linked,block.ordered);
         if (!fast.empty()) {
             if (!valid(block,pc)) return std::nullopt;
             while (words.size() % 4) words.push_back(0xd503201f);
@@ -319,8 +342,11 @@ private:
         } reset{frame};
 
         // Bound time under the VM lock so concurrent guests can make
-        // progress even through a chain of permanently hot branches.
-        const auto limit = std::min<Va>(remaining, 256);
+        // progress even through a chain of permanently hot branches. With
+        // flat memory the chain normally runs without the lock, and any
+        // checked access that took it releases it before the next hop.
+        const bool flat = memory.flat().base != nullptr;
+        const auto limit = std::min<Va>(remaining, flat ? chain_flat_limit : 256);
         jit::ChainContext ctx;
         ctx.table = fast_links.data();
         ctx.rev = &revision;
@@ -333,7 +359,7 @@ private:
 
         if (first.chain_entry) {
             ctx.remaining = service_limit ? limit : remaining;
-            ctx.hops = service_limit ? 32 : 1;
+            ctx.hops = service_limit ? (flat ? chain_flat_hops : 32) : 1;
             ctx.first_entry = first.chain_entry;
             ctx.first_flags = first.needs_rflags ? 1u : 0u;
             run_native_chain(cpu, ctx);
@@ -342,10 +368,14 @@ private:
             if (!service_limit || used >= limit || cpu.rip >= service_limit || (cpu.rflags & 0x100))
                 return true;
             ctx.remaining = limit - used;
-            ctx.hops = 31;
+            ctx.hops = flat ? chain_flat_hops - 1 : 31;
         }
 
         while (ctx.hops > 0 && ctx.remaining > 0 && cpu.rip < service_limit && !(cpu.rflags & 0x100)) {
+            if (flat && access.held()) {
+                access.release();
+                ctx.tlb_tag_hi = next_tlb_tag_hi();
+            }
             const auto pc = cpu.rip;
             const auto slot = jit::link_index(pc);
             Block* next = links[slot].pc == pc ? links[slot].target : nullptr;

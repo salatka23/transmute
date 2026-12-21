@@ -156,6 +156,14 @@ public:
     // Private executable mappings publish changes here. This fast rejection
     // filter cannot cover shared aliases. Revalidate those on every entry.
     const std::atomic<Va>& code_revision() const noexcept;
+
+    // x86 TSO for direct accesses. A single guest thread may use plain host
+    // loads and stores. Before a second guest thread can run, the runtime
+    // switches the memory, permanently, to ordered direct accesses and bumps
+    // the code revision so translators re-emit. TRANSMUTE_TSO=1 starts in
+    // ordered mode.
+    void order_accesses();
+    bool ordered() const noexcept;
     std::uint64_t generation(Va address) const { return code_page(address).generation; }
     void flush(Va address, std::size_t size);
 
@@ -168,6 +176,7 @@ public:
     public:
         explicit Batch(Memory& memory);
         void release() { if (lock_) lock_.unlock(); }
+        bool held() const { return lock_.owns_lock(); }
         void read(Va address, void* dst, std::size_t size, bool update);
         void write(Va address, const void* src, std::size_t size);
         // Perform the access and, if the target is a single-page private

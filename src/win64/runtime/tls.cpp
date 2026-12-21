@@ -163,6 +163,9 @@ void Runtime::release_worker(Worker& worker) {
 }
 
 unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
+    // Creation sites already switched to TSO order. This only covers a
+    // future path that starts a guest worker without doing so.
+    memory_.order_accesses();
     auto owner=std::make_unique<Worker>(memory_,options_,id);
     auto& t=owner->thread;
     t.stop = &stopping_;

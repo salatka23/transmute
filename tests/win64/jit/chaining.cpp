@@ -60,7 +60,10 @@ void exercise() {
         jit.step(c,limit,boundary);
         const auto count=jit.counters().jit_instructions-before;
         // A successor that does not fit remains for a later prefix decode.
-        const auto want=limit<3 ? limit : std::min<Va>(limit/3,32)*3;
+        // Without flat memory a dispatch follows at most 32 hops under the
+        // VM lock. With it, the bound is 1024 hops (see engine.cpp).
+        const Va hops=m.flat().base ? 1024 : 32;
+        const auto want=limit<3 ? limit : std::min<Va>(limit/3,hops)*3;
         check(count==want,"wrong chain extent or budget");
         for (Va i=0;i<count;++i) interp.step(expected,1);
         check(c.rip==expected.rip && c.rflags==expected.rflags &&

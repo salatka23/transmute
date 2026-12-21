@@ -321,6 +321,9 @@ bool ThreadPool::supports(string_view name) {
 }
 
 Va ThreadPool::dispatch(Lock& lock, string_view name, Call& call, Ready source) {
+    // Pool callbacks run guest code on other host threads. Switch direct
+    // memory accesses to TSO order before any of them can start.
+    call.memory.order_accesses();
     return impl_->dispatch(lock,name,call,std::move(source));
 }
 
