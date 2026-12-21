@@ -665,7 +665,7 @@ bool Locale::supports(std::string_view name) {
         "GetUserPreferredUILanguages", "GetSystemPreferredUILanguages", "GetThreadPreferredUILanguages",
         "GetCalendarInfoEx", "GetCalendarInfoW", "GetCalendarInfoA", "EnumCalendarInfoExEx",
         "FindNLSString", "FindNLSStringEx", "ResolveLocaleName", "GetUserGeoID",
-        "GetGeoInfoW", "GetGeoInfoA"};
+        "GetGeoInfoW", "GetGeoInfoA", "EnumUILanguagesW", "EnumUILanguagesA", "SetThreadUILanguage"};
     return std::ranges::find(names, name) != std::end(names);
 }
 
@@ -721,6 +721,23 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
         if (name.starts_with("GetCalendarInfo")) return calendar_info(c, extended, wide);
         if (name == "EnumCalendarInfoExEx") return enumerate_calendar(c);
         if (name.ends_with("PreferredUILanguages")) return preferred_languages(c, name.starts_with("GetThread"));
+        if (name.starts_with("EnumUILanguages")) {
+            // (callback, flags, lParam): the one installed UI language, as
+            // an ID ("0409") by default or a name with MUI_LANGUAGE_NAME.
+            constexpr Dword by_id = 4, by_name = 8, licensed = 0x10;
+            const auto flags = static_cast<Dword>(c.arg(1));
+            if ((flags & ~(by_id | by_name | licensed)) || (flags & by_id && flags & by_name))
+                throw FileError(bad_flags, "invalid UI language flags");
+            Enumeration items(c, wide);
+            items.emit(flags & by_name ? View{u"en-US"} : View{u"0409"}, c.arg(2));
+            return 1;
+        }
+        if (name == "SetThreadUILanguage") {
+            // Only en-US resources exist; the request is acknowledged and
+            // GetThreadUILanguage keeps reporting the installed language.
+            const auto id = static_cast<std::uint16_t>(c.arg(0));
+            return id ? id : en_us;
+        }
         if (name == "ResolveLocaleName") {
             // (name, output, capacity): the closest supported specific
             // locale. A null name resolves the user default.

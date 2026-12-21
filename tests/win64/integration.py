@@ -12,6 +12,7 @@ EXPECTED = {
     "compat_kernel": b"profiles, atoms, services and process state OK\n",
     "compat_fiber": b"fibers switch, preserve state and exit OK\n",
     "compat_security": b"security identifiers, ACLs and descriptors OK\n",
+    "compat_crypto": b"certificates, DPAPI, NTLM sealing and socket notifications OK\n",
     "compat_extra": b"search paths, volumes, contexts and process memory OK\n",
     "compat_core": b"WinRT strings, activation contexts, NT strings and legacy files OK\n",
     "compat_apps": b"application startup services OK\n",

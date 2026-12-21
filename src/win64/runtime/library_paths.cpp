@@ -103,6 +103,10 @@ struct LibraryPaths::Impl {
     }
 
     std::optional<Source> find(std::u16string name, unsigned flags, unsigned mode) const {
+        // DONT_RESOLVE_DLL_REFERENCES, LOAD_IGNORE_CODE_AUTHZ_LEVEL,
+        // LOAD_LIBRARY_REQUIRE_SIGNED_TARGET and LOAD_LIBRARY_SAFE_CURRENT_DIRS
+        // do not change where the file is found.
+        flags &= ~(0x1u | 0x10u | 0x80u | 0x2000u);
         if (flags == altered_search) flags = 0;
         if (name.empty() || (flags & ~(allowed_default | dll_load_dir))) return std::nullopt;
         if ((flags & dll_load_dir) && !local_absolute(name)) return std::nullopt;

@@ -75,7 +75,12 @@ Runtime::Runtime(Launch options)
         },
         [this](Va callback, Va overlap) { return threads_.io_apc(callback,overlap); },
         &file_api_.completion_ports(),
-        [this](std::string_view name) { return register_service("mswsock.dll",name); }});
+        [this](std::string_view name) { return register_service("mswsock.dll",name); },
+        [this](Va window, std::uint32_t message, Va wparam, Va lparam) {
+            const std::array<Va,4> args{window,message,wparam,lparam};
+            Call proxy(memory_,args);
+            gui_.dispatch("PostMessageW",proxy);
+        }});
     process_.inherit_network(options_.network == Network::Host);
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
@@ -396,7 +401,11 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
         // An impossible request must not weaken the existing protection.
         if (guard+page_size>t.cpu.gpr[Rsp] || guard+page_size>=stack.top ||
             (!reset && stack.exhausted)) {
-            if (!reset) c.error(87);
+            // The current guarantee is reported even when the request fails.
+            if (!reset) {
+                memory_.write(output,prior);
+                c.error(87);
+            }
             return 0;
         }
         memory_.protect(guard,page_size,Read|Write|Guard);
@@ -446,6 +455,12 @@ void Runtime::dispatch(GuestThread& t) {
     else if (name == "WSASetEvent") service.name = "SetEvent";
     else if (name == "WSAResetEvent") service.name = "ResetEvent";
     else if (name == "WSAWaitForMultipleEvents") service.name = "WaitForMultipleObjectsEx";
+    else if (name == "GetOverlappedResultEx") {
+        // (handle, overlapped, bytes, milliseconds, alertable). Any nonzero
+        // timeout waits for completion; zero polls like bWait = FALSE.
+        t.cpu.gpr[R9] = t.cpu.gpr[R9] != 0;
+        service.name = "GetOverlappedResult";
+    }
     // NtWaitForSingleObject(handle, alertable, timeout) shares the Win32 wait
     // implementation. Volatile argument registers carry the translated call.
     const bool nt_wait = name == "NtWaitForSingleObject";
@@ -617,11 +632,18 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && kernel_core_export(service.library,name)) result = kernel_core_api(name,call,t);
     if (!result && shlwapi_text_export(service.library,name)) result = shlwapi_text_api(name,call);
     if (!result && kernel_extra_export(service.library,name)) result = kernel_extra_api(name,call,t);
+    if (!result && loader_export(service.library,name)) result = loader_api(name,call,t);
+    if (!result && nt_thread_export(service.library,name)) result = nt_thread_api(name,call,t);
     if (!result) result = system_extra_api(service.library,name,call,t);
     if (!result) result = app_api(service.library,name,call,t);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Devices::owns(service.library)) result = devices_.dispatch(service.library,name,call);
+    if (!result && name == "NtQueryInformationProcess" && call.arg(0) != ~Va{0}) {
+        // A child or another handle to this process (served below as -1).
+        result = process_.query_process(call);
+        if (!result) t.cpu.gpr[Rcx] = ~Va{0};
+    }
     if (!result && SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
     if (!result) result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
@@ -703,7 +725,10 @@ void Runtime::dispatch(GuestThread& t) {
             "ReadFile","WriteFile","DuplicateHandle","GetHandleInformation","SetHandleInformation",
             "GetFileType","FlushFileBuffers","SetEndOfFile","GetFileInformationByHandle","GetFileSize",
             "GetFileSizeEx","SetFilePointer","SetFilePointerEx","LockFile","LockFileEx","UnlockFile",
-            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx","GetOverlappedResult"};
+            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx","GetOverlappedResult",
+            "ConnectNamedPipe","DisconnectNamedPipe","PeekNamedPipe","TransactNamedPipe","GetNamedPipeInfo",
+            "SetNamedPipeHandleState","GetNamedPipeHandleStateA","GetNamedPipeHandleStateW",
+            "GetNamedPipeClientProcessId","GetNamedPipeServerProcessId"};
         if (std::ranges::find(handle_services,name) != std::end(handle_services)) {
             call.error(6);
             result = name == "GetFileSize" || name == "SetFilePointer" ? 0xffffffff : 0;

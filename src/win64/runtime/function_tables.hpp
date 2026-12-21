@@ -4,6 +4,7 @@
 #include <map>
 #include <mutex>
 #include <string_view>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -13,11 +14,13 @@ class Call;
 // A lookup returns a snapshot, so no registration lock spans guest callbacks.
 class FunctionTables {
     struct Table {
-        Va token, base, end, entries;
+        Va token, first, base, end, entries;
         std::uint32_t count, capacity, last;
     };
     mutable std::mutex mutex_;
-    std::map<Va,Table> ranges_;
+    // Registration order. Like the Windows dynamic table list, fixed tables
+    // may repeat or overlap; a lookup takes the first table covering the PC.
+    std::vector<Table> tables_;
     Va next_{0xc0000};
 public:
     // RtlInstallFunctionTableCallback: the guest callback supplies the

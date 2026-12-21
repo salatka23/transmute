@@ -46,6 +46,9 @@ public:
     // canonical guest path retained at launch, even after its image is moved.
     std::optional<std::u16string> inspect_process(Va token, unsigned required_access) const;
     std::uint32_t allocate_thread_id();
+    // NtQueryInformationProcess on a handle from this table. Returns the
+    // NTSTATUS for a child; nullopt when the handle names this process.
+    std::optional<Va> query_process(Call& call);
     void bind_parameters(Va parameters);
     // A console-subsystem image starts with a console. The session is
     // created on first use of CONIN$ or CONOUT$; the standard handles are

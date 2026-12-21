@@ -3,30 +3,31 @@
  "engine": "jit",
  "timeout": 90,
  "quick": [
+  "advapi32_test:cred",
+  "advapi32_test:crypt",
   "advapi32_test:crypt_md4",
-  "advapi32_test:crypt_md5",
-  "advapi32_test:crypt_sha",
   "apphelp_test:apphelp",
   "browseui_test:progressdlg",
   "cmd.exe_test:batch",
   "cmd.exe_test:directory",
   "combase_test:string",
   "comctl32_test:button",
-  "comctl32_test:edit",
   "comctl32_test:mru",
+  "comctl32_test:static",
   "comdlg32_test:finddlg",
   "comdlg32_test:fontdlg",
   "comdlg32_test:printdlg",
   "concrt140_test:concrt140",
   "conhost.exe_test:tty",
-  "crypt32_test:object",
+  "crypt32_test:crl",
+  "crypt32_test:main",
+  "crypt32_test:protectdata",
   "cryptext_test:cryptext",
   "cryptowinrt_test:crypto",
   "cryptui_test:cryptui",
   "d3d9_test:d3d9ex",
   "d3d9_test:device",
   "d3d9_test:stateblock",
-  "d3dxof_test:d3dxof",
   "dataexchange_test:dataexchange",
   "ddrawex_test:ddrawex",
   "ddrawex_test:surface",
@@ -62,12 +63,12 @@
   "fusion_test:asmname",
   "gameux_test:gameexplorer",
   "gameux_test:gamestatistics",
-  "gdi32_test:brush",
   "gdi32_test:generated",
   "gdi32_test:mapping",
+  "gdi32_test:pen",
   "gdiplus_test:matrix",
-  "gdiplus_test:metafile",
   "gdiplus_test:pathiterator",
+  "gdiplus_test:stringformat",
   "geolocation_test:geolocator",
   "graphicscapture_test:graphicscapture",
   "hid_test:device",
@@ -93,17 +94,15 @@
   "mapi32_test:prop",
   "mapi32_test:util",
   "mmcndmgr_test:mmcndmgr",
+  "mmdevapi_test:capture",
   "mmdevapi_test:dependency",
-  "mmdevapi_test:mmdevenum",
   "mmdevapi_test:spatialaudio",
   "mpr_test:mpr",
-  "mscoree_test:debugging",
   "mscoree_test:metahost",
-  "mscoree_test:mscoree",
-  "msctf_test:inputprocessor",
+  "msftedit_test:richole",
   "mshtml_test:events",
   "mshtml_test:htmldoc",
-  "mshtml_test:htmllocation",
+  "mshtml_test:style",
   "mspatcha_test:apply_patch",
   "msscript.ocx_test:msscript",
   "msvcirt_test:msvcirt",
@@ -139,7 +138,6 @@
   "ntdll_test:reg",
   "ole32_test:dragdrop",
   "ole32_test:errorinfo",
-  "oleacc_test:main",
   "oleaut32_test:olefont",
   "oleaut32_test:olepicture",
   "oledb32_test:convert",
@@ -153,8 +151,8 @@
   "qmgr_test:file",
   "rasapi32_test:rasapi",
   "reg.exe_test:add",
+  "reg.exe_test:copy",
   "reg.exe_test:delete",
-  "reg.exe_test:export",
   "regedit.exe_test:regedit",
   "riched32_test:editor",
   "rpcrt4_test:generated",
@@ -164,18 +162,16 @@
   "scrrun_test:dictionary",
   "scrrun_test:filesystem",
   "secur32_test:main",
-  "serialui_test:confdlg",
+  "secur32_test:negotiate",
+  "secur32_test:ntlm",
   "services.exe_test:service",
-  "shcore_test:shcore",
   "shdocvw_test:shortcut",
-  "shell32_test:autocomplete",
   "shell32_test:ebrowser",
   "shell32_test:generated",
+  "shell32_test:string",
   "shlwapi_test:assoc",
   "shlwapi_test:clist",
   "shlwapi_test:generated",
-  "spoolss_test:spoolss",
-  "sti_test:sti",
   "tasklist.exe_test:tasklist",
   "threadpoolwinrt_test:threadpool",
   "timeout.exe_test:timeout",
@@ -186,20 +182,9 @@
   "ucrtbase_test:scanf",
   "uianimation_test:uianimation",
   "urlmon_test:generated",
-  "urlmon_test:misc",
-  "urlmon_test:sec_mgr",
+  "user32_test:dce",
   "user32_test:generated",
-  "user32_test:resource",
-  "user32_test:uitools",
-  "vbscript_test:createobj",
-  "vbscript_test:run",
-  "vbscript_test:vbscript",
-  "vccorlib140_test:vccorlib",
-  "vcomp110_test:vcomp110",
-  "vcomp_test:vcomp",
-  "virtdisk_test:virtdisk",
-  "wbemprox_test:query",
-  "wiaservc_test:wia",
+  "user32_test:wsprintf",
   "windows.applicationmodel_test:model",
   "windows.devices.bluetooth_test:bluetooth",
   "windows.devices.enumeration_test:devices",
@@ -207,7 +192,6 @@
   "windows.gaming.input_test:input",
   "windows.gaming.ui.gamebar_test:gamebar",
   "windows.globalization_test:globalization",
-  "windows.media.devices_test:devices",
   "windows.media.mediacontrol_test:mediacontrol",
   "windows.media.playback.backgroundmediaplayer_test:playback",
   "windows.media.playback.mediaplayer_test:mediaplayer",
@@ -225,23 +209,14 @@
   "windows.ui.xaml_test:xaml",
   "windows.ui_test:uisettings",
   "windows.web_test:web",
-  "wininet_test:ftp",
   "wininet_test:generated",
-  "wininet_test:http",
   "winmm_test:capture",
   "winmm_test:generated",
   "winmm_test:mixer",
   "winscard_test:winscard",
-  "wintab32_test:context",
-  "wintrust_test:crypt",
-  "wintrust_test:register",
-  "wldp_test:wldp",
-  "wmiutils_test:path",
-  "wmp_test:media",
-  "wpc_test:wpc",
-  "wpcap_test:wpcap",
+  "wintrust_test:asn",
+  "ws2_32_test:afd",
   "wscript.exe_test:run",
-  "wshom.ocx_test:wshom",
   "xactengine3_7_test:xact3",
   "xcopy.exe_test:xcopy",
   "xinput1_3_test:xinput"
@@ -374,10 +349,9 @@
    "failures": 0
   },
   "advapi32_test:crypt": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "advapi32.dll!CryptImportKey"
+   "state": "failed",
+   "executed": 58,
+   "failures": 40
   },
   "advapi32_test:crypt_lmhash": {
    "state": "skipped",
@@ -704,93 +678,79 @@
    "service": "credui.dll!CredUIConfirmCredentialsW"
   },
   "crypt32_test:base64": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CryptBinaryToStringA"
+   "state": "failed",
+   "executed": 3738,
+   "failures": 597
   },
   "crypt32_test:cert": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CertAddEncodedCertificateToStore"
+   "state": "failed",
+   "executed": 563,
+   "failures": 135
   },
   "crypt32_test:chain": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CertCreateCertificateChainEngine"
+   "failures": 0
   },
   "crypt32_test:crl": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CertCreateCRLContext"
+   "state": "failed",
+   "executed": 140,
+   "failures": 20
   },
   "crypt32_test:ctl": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CertCreateCTLContext"
+   "state": "failed",
+   "executed": 36,
+   "failures": 9
   },
   "crypt32_test:encode": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CryptEncodeObjectEx"
+   "state": "failed",
+   "executed": 4534,
+   "failures": 959
   },
   "crypt32_test:main": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CertFindAttribute"
+   "state": "clean",
+   "executed": 87,
+   "failures": 0
   },
   "crypt32_test:message": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CryptGetMessageSignerCount"
+   "state": "failed",
+   "executed": 134,
+   "failures": 81
   },
   "crypt32_test:msg": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CryptMsgOpenToEncode"
+   "state": "failed",
+   "executed": 930,
+   "failures": 594
   },
   "crypt32_test:object": {
    "state": "failed",
    "executed": 16,
-   "failures": 11
+   "failures": 7
   },
   "crypt32_test:oid": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CertOIDToAlgId"
+   "state": "failed",
+   "executed": 156,
+   "failures": 49
   },
   "crypt32_test:protectdata": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CryptProtectData"
+   "state": "clean",
+   "executed": 42,
+   "failures": 0
   },
   "crypt32_test:sip": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CryptSIPRemoveProvider"
+   "state": "failed",
+   "executed": 47,
+   "failures": 17
   },
   "crypt32_test:store": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CertAddEncodedCertificateToStore"
+   "failures": 0
   },
   "crypt32_test:str": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "crypt32.dll!CryptEncodeObjectEx"
+   "state": "failed",
+   "executed": 1508,
+   "failures": 220
   },
   "cryptext_test:cryptext": {
    "state": "skipped",
@@ -825,7 +785,7 @@
   "d3d9_test:visual": {
    "state": "failed",
    "executed": 207236,
-   "failures": 2148
+   "failures": 2149
   },
   "d3dxof_test:d3dxof": {
    "state": "skipped",
@@ -1019,7 +979,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "advapi32.dll!CryptGetUserKey"
+   "service": "advapi32.dll!CryptDuplicateKey"
   },
   "dswave_test:dswave": {
    "state": "skipped",
@@ -1132,9 +1092,10 @@
    "failures": 0
   },
   "gdi32_test:brush": {
-   "state": "failed",
-   "executed": 699,
-   "failures": 566
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdi32.dll!FixBrushOrgEx"
   },
   "gdi32_test:clipping": {
    "state": "unimplemented",
@@ -1143,19 +1104,22 @@
    "service": "gdi32.dll!SetMetaRgn"
   },
   "gdi32_test:dc": {
-   "state": "failed",
-   "executed": 1645,
-   "failures": 1144
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdi32.dll!GetMiterLimit"
   },
   "gdi32_test:dib": {
-   "state": "crash",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "gdi32.dll!SetBoundsRect"
   },
   "gdi32_test:font": {
-   "state": "failed",
-   "executed": 74658,
-   "failures": 1775
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdi32.dll!GetGlyphIndicesW"
   },
   "gdi32_test:gdiobj": {
    "state": "crash",
@@ -1179,9 +1143,10 @@
    "failures": 27
   },
   "gdi32_test:metafile": {
-   "state": "crash",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "gdi32.dll!BeginPath"
   },
   "gdi32_test:palette": {
    "state": "failed",
@@ -1189,9 +1154,10 @@
    "failures": 535
   },
   "gdi32_test:path": {
-   "state": "failed",
-   "executed": 1975,
-   "failures": 825
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdi32.dll!BeginPath"
   },
   "gdi32_test:pen": {
    "state": "failed",
@@ -1209,9 +1175,10 @@
    "failures": 0
   },
   "gdiplus_test:font": {
-   "state": "failed",
-   "executed": 610,
-   "failures": 152
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "gdi32.dll!GetTextCharset"
   },
   "gdiplus_test:graphics": {
    "state": "unimplemented",
@@ -1363,13 +1330,13 @@
    "failures": 0
   },
   "kernel32_test:atom": {
-   "state": "clean",
+   "state": "failed",
    "executed": 1049715,
-   "failures": 0
+   "failures": 245770
   },
   "kernel32_test:change": {
    "state": "failed",
-   "executed": 331,
+   "executed": 327,
    "failures": 29
   },
   "kernel32_test:codepage": {
@@ -1390,10 +1357,9 @@
    "service": "kernel32.dll!SetConsoleScreenBufferSize"
   },
   "kernel32_test:debugger": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!WaitForDebugEvent"
+   "state": "timeout",
+   "executed": 36,
+   "failures": 8
   },
   "kernel32_test:directory": {
    "state": "failed",
@@ -1413,7 +1379,7 @@
   "kernel32_test:fiber": {
    "state": "failed",
    "executed": 178,
-   "failures": 31
+   "failures": 29
   },
   "kernel32_test:file": {
    "state": "crash",
@@ -1454,15 +1420,14 @@
    "service": "kernel32.dll!GetMailslotInfo"
   },
   "kernel32_test:module": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ntdll.dll!LdrFindEntryForAddress"
+   "failures": 0
   },
   "kernel32_test:path": {
    "state": "failed",
    "executed": 202536,
-   "failures": 55
+   "failures": 99377
   },
   "kernel32_test:pipe": {
    "state": "crash",
@@ -1475,10 +1440,9 @@
    "failures": 0
   },
   "kernel32_test:process": {
-   "state": "unimplemented",
-   "executed": 56,
-   "failures": 0,
-   "service": "kernel32.dll!WaitForDebugEvent"
+   "state": "failed",
+   "executed": 2812,
+   "failures": 713
   },
   "kernel32_test:profile": {
    "state": "unimplemented",
@@ -1498,9 +1462,9 @@
    "failures": 0
   },
   "kernel32_test:thread": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 883,
+   "failures": 178
   },
   "kernel32_test:time": {
    "state": "failed",
@@ -1513,9 +1477,9 @@
    "failures": 0
   },
   "kernel32_test:toolhelp": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 81,
+   "failures": 17
   },
   "kernel32_test:version": {
    "state": "failed",
@@ -1528,10 +1492,9 @@
    "failures": 0
   },
   "kernel32_test:volume": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!DefineDosDeviceA"
+   "state": "failed",
+   "executed": 319,
+   "failures": 74
   },
   "kernelbase_test:file": {
    "state": "skipped",
@@ -1661,9 +1624,9 @@
    "failures": 0
   },
   "msftedit_test:richole": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 2,
+   "failures": 2
   },
   "mshtml_test:activex": {
    "state": "skipped",
@@ -2097,7 +2060,7 @@
   "ntdll_test:string": {
    "state": "failed",
    "executed": 1972903,
-   "failures": 33161
+   "failures": 139200
   },
   "ntdll_test:sync": {
    "state": "crash",
@@ -2123,7 +2086,7 @@
   "ntdll_test:unwind": {
    "state": "failed",
    "executed": 334422,
-   "failures": 90
+   "failures": 84
   },
   "ntdll_test:virtual": {
    "state": "unimplemented",
@@ -2452,8 +2415,8 @@
   },
   "riched32_test:editor": {
    "state": "failed",
-   "executed": 828,
-   "failures": 224
+   "executed": 806,
+   "failures": 520
   },
   "rpcrt4_test:cstub": {
    "state": "unimplemented",
@@ -2491,10 +2454,9 @@
    "service": "rpcrt4.dll!RpcServerUseProtseqEpA"
   },
   "rsaenh_test:rsaenh": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "advapi32.dll!CryptGenKey"
+   "failures": 0
   },
   "sapi_test:automation": {
    "state": "crash",
@@ -2569,33 +2531,29 @@
    "failures": 0
   },
   "secur32_test:main": {
-   "state": "failed",
-   "executed": 3,
-   "failures": 1
+   "state": "clean",
+   "executed": 16,
+   "failures": 0
   },
   "secur32_test:negotiate": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "secur32.dll!QuerySecurityPackageInfoA"
+   "state": "clean",
+   "executed": 55,
+   "failures": 0
   },
   "secur32_test:ntlm": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "secur32.dll!QuerySecurityPackageInfoA"
+   "state": "clean",
+   "executed": 266,
+   "failures": 0
   },
   "secur32_test:schannel": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "secur32.dll!QueryCredentialsAttributesA"
+   "state": "failed",
+   "executed": 74,
+   "failures": 58
   },
   "secur32_test:secur32": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "secur32.dll!QuerySecurityPackageInfoA"
+   "state": "failed",
+   "executed": 49,
+   "failures": 1
   },
   "serialui_test:confdlg": {
    "state": "skipped",
@@ -3099,7 +3057,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "uxtheme.dll!EnableTheming"
+   "service": "uxtheme.dll!GetWindowTheme"
   },
   "vbscript_test:caller": {
    "state": "crash",
@@ -3424,9 +3382,9 @@
    "failures": 0
   },
   "wintrust_test:asn": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 65,
+   "failures": 65
   },
   "wintrust_test:crypt": {
    "state": "skipped",
@@ -3487,18 +3445,17 @@
    "failures": 0
   },
   "ws2_32_test:afd": {
+   "state": "failed",
+   "executed": 1324,
+   "failures": 871
+  },
+  "ws2_32_test:protocol": {
    "state": "crash",
    "executed": 0,
    "failures": 0
   },
-  "ws2_32_test:protocol": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "ws2_32.dll!WSALookupServiceBeginW"
-  },
   "ws2_32_test:sock": {
-   "state": "crash",
+   "state": "timeout",
    "executed": 0,
    "failures": 0
   },

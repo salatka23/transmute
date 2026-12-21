@@ -1,0 +1,15 @@
+LIBRARY crypt32.dll
+EXPORTS
+CryptStringToBinaryA
+CertCreateCertificateContext
+CertFreeCertificateContext
+CertGetNameStringW
+CertOpenStore
+CertCloseStore
+CertAddCertificateContextToStore
+CertFindCertificateInStore
+CryptVerifyCertificateSignature
+CertStrToNameW
+CertNameToStrW
+CryptProtectData
+CryptUnprotectData

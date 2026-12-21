@@ -48,6 +48,7 @@ constexpr std::string_view plain[]{
     "GetFileInformationByHandleEx", "SetFileInformationByHandle", "GetVolumeInformationByHandleW",
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
     "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile", "FlushViewOfFile",
+    "NtUnmapViewOfSection", "NtUnmapViewOfSectionEx", "ZwUnmapViewOfSection", "NtQuerySection",
     "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
     "FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToDosDateTime", "DosDateTimeToFileTime",
     "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime", "GetTimeZoneInformation",
@@ -1106,6 +1107,33 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
             return 1;
         }
         std::unique_lock lock(impl_->mutex);
+        if (op.ends_with("UnmapViewOfSection") || op == "NtUnmapViewOfSectionEx") {
+            // Views of this process only; another process's address space
+            // is not visible here (STATUS_NOT_MAPPED_VIEW).
+            if (call.arg(0) != UINT64_MAX) return 0xc0000019u;
+            const std::array<Va,1> args{call.arg(1)};
+            Call unmap(call.memory,args);
+            try { impl_->invoke("UnmapViewOfFile", Request{unmap, false}); }
+            catch (const FileError&) { return 0xc0000019u; }
+            return 0;
+        }
+        if (op == "NtQuerySection") {
+            // (handle, class, buffer, length, returned). SectionBasicInformation:
+            // base address, attributes (SEC_FILE or SEC_COMMIT) and size.
+            // Image sections are not created here (SEC_IMAGE mappings fail).
+            const auto it = impl_->handles.find(call.arg(0));
+            if (it == impl_->handles.end() || !std::holds_alternative<SectionHandle>(it->second)) return 0xc0000008u;
+            const auto& section = *std::get<SectionHandle>(it->second).section;
+            if (Dword(call.arg(1)) == 1) return 0xc0000049u; // STATUS_SECTION_NOT_IMAGE
+            if (Dword(call.arg(1)) != 0) return 0xc0000003u;
+            if (Dword(call.arg(3)) < 24) return 0xc0000004u;
+            const std::array<Va,3> basic{0, Va{0x08000000u}, section.size()};
+            try {
+                call.memory.write(call.arg(2),basic);
+                if (call.arg(4)) call.memory.write<Va>(call.arg(4),24);
+            } catch (const MemoryFault&) { return 0xc0000005u; }
+            return 0;
+        }
         if (op=="ReadDirectoryChangesW") {
             auto& object=impl_->get<OpenFile>(call.arg(0));
             auto wait=impl_->changes.read(object.file,object.state->completion,object.access,call);

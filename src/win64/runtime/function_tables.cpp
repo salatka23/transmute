@@ -51,34 +51,35 @@ Va FunctionTables::dispatch(std::string_view name, Call& c) {
             if ((next != callbacks_.end() && next->first < end) ||
                 (next != callbacks_.begin() && std::prev(next)->second.base + std::prev(next)->second.length > base))
                 return 0;
-            auto table = ranges_.lower_bound(base);
-            if ((table != ranges_.end() && table->first < end) ||
-                (table != ranges_.begin() && std::prev(table)->second.end > base)) return 0;
             if (std::ranges::any_of(callbacks_,[&](const auto& pair) { return pair.second.identifier == identifier; }))
                 return 0;
             callbacks_.emplace_hint(next,base,Callback{identifier,base,length,callback,c.arg(4)});
             return 1;
         }
         if (name == "RtlDeleteFunctionTable") {
-            if ((c.arg(0) & 3) == 3) {
-                return std::erase_if(callbacks_,[&](const auto& pair) {
+            // A callback identifier has both low bits set, but so may an
+            // unaligned table: both registrations are searched.
+            if ((c.arg(0) & 3) == 3 && std::erase_if(callbacks_,[&](const auto& pair) {
                     return pair.second.identifier == c.arg(0);
-                }) != 0;
-            }
-            return std::erase_if(ranges_,[&](const auto& pair) {
-                return !pair.second.token && pair.second.entries == c.arg(0);
-            }) != 0;
+                })) return 1;
+            // One registration per call: a table added twice needs two deletes.
+            const auto it = std::ranges::find_if(tables_,[&](const Table& table) {
+                return !table.token && table.entries == c.arg(0);
+            });
+            if (it == tables_.end()) return 0;
+            tables_.erase(it);
+            return 1;
         }
         if (name == "RtlGrowFunctionTable" || name == "RtlDeleteGrowableFunctionTable") {
             if (!c.arg(0)) return 0;
-            const auto it = std::find_if(ranges_.begin(),ranges_.end(),[&](const auto& pair) {
-                return pair.second.token == c.arg(0);
+            const auto it = std::ranges::find_if(tables_,[&](const Table& table) {
+                return table.token == c.arg(0);
             });
-            if (it == ranges_.end()) return 0;
+            if (it == tables_.end()) return 0;
             if (name == "RtlDeleteGrowableFunctionTable") {
-                ranges_.erase(it);
+                tables_.erase(it);
             } else {
-                auto& table = it->second;
+                auto& table = *it;
                 const auto n = Dword(c.arg(1));
                 auto last = table.last;
                 if (table.count < n && n <= table.capacity &&
@@ -92,36 +93,39 @@ Va FunctionTables::dispatch(std::string_view name, Call& c) {
 
         const auto address = c.arg(growable ? 1 : 0);
         const auto count = Dword(c.arg(growable ? 2 : 1));
-        const auto capacity = growable ? Dword(c.arg(3)) : count;
-        const auto base = c.arg(growable ? 4 : 2);
-        auto end = growable ? c.arg(5) : address_limit;
-        const auto bad = growable ? bad_argument : 0;
+        if (!growable) {
+            // RtlAddFunctionTable only records the table. Windows accepts
+            // unaligned, empty, unsorted and repeated registrations; the range
+            // spans the lowest BeginAddress to the highest EndAddress.
+            if (count > UINT32_MAX / sizeof(Function) || address >= address_limit ||
+                count * sizeof(Function) > address_limit - address) return 0;
+            const auto base = c.arg(2);
+            Dword low = UINT32_MAX, high = 0;
+            for (Dword i = 0; i < count; ++i) {
+                const auto fn = c.memory.read<Function>(address + i * sizeof(Function));
+                low = std::min(low,fn.begin);
+                high = std::max(high,fn.end);
+            }
+            const Va first = count ? base + low : base, end = count ? base + high : base;
+            tables_.push_back(Table{0,first,base,end,address,count,count,high});
+            return 1;
+        }
+        const auto capacity = Dword(c.arg(3));
+        const auto base = c.arg(4);
+        const auto end = c.arg(5);
+        // A growable table is searched as it grows, so its entries stay sorted
+        // and inside [base, end).
         if (!capacity || count > capacity || capacity > UINT32_MAX / sizeof(Function) ||
             !address || (address & 3) || address >= address_limit ||
             capacity * sizeof(Function) > address_limit - address ||
-            base >= end || end > address_limit || (growable && !c.arg(0))) return bad;
-
+            base >= end || end > address_limit || !c.arg(0)) return bad_argument;
         Dword last{};
-        if (!validate(c.memory,address,end-base,0,count,last)) return bad;
-        Va first = base;
-        if (!growable) {
-            first += c.memory.read<Dword>(address);
-            end = base + last;
-        }
-        // Reject ambiguous ranges and duplicate registrations. Fixed tables
-        // sharing an image base can still cover disjoint groups of functions.
-        auto next = ranges_.lower_bound(first);
-        if ((next != ranges_.end() && next->first < end) ||
-            (next != ranges_.begin() && std::prev(next)->second.end > first) ||
-            std::ranges::any_of(ranges_,[&](const auto& pair) { return pair.second.entries == address; }))
-            return bad;
-        const auto token = growable ? next_++ : 0;
-        auto it = ranges_.emplace_hint(next,first,Table{token,base,end,address,count,capacity,last});
-        if (growable) {
-            try { c.memory.write(c.arg(0),token); }
-            catch (...) { ranges_.erase(it); throw; }
-        }
-        return !growable;
+        if (!validate(c.memory,address,end-base,0,count,last)) return bad_argument;
+        const auto token = next_++;
+        tables_.push_back(Table{token,base,base,end,address,count,capacity,last});
+        try { c.memory.write(c.arg(0),token); }
+        catch (...) { tables_.pop_back(); throw; }
+        return 0;
     } catch (const MemoryFault&) {
         return growable ? access_fault : 0;
     } catch (const std::bad_alloc&) {
@@ -140,10 +144,11 @@ std::optional<FunctionTables::Callback> FunctionTables::callback_for(Va pc) cons
 
 std::optional<SehModule> FunctionTables::lookup(Va pc) const {
     std::lock_guard lock(mutex_);
-    auto next = ranges_.upper_bound(pc);
-    if (next == ranges_.begin()) return std::nullopt;
-    const auto& table = std::prev(next)->second;
-    if (pc >= table.end || !table.count) return std::nullopt;
+    const auto it = std::ranges::find_if(tables_,[&](const Table& table) {
+        return table.count && pc >= table.first && pc < table.end;
+    });
+    if (it == tables_.end()) return std::nullopt;
+    const auto& table = *it;
     // The registered range constrains ControlPc. A handler or UNWIND_INFO
     // can reside outside that range at another valid 32-bit RVA.
     const auto size = Dword(std::min<Va>(address_limit-table.base,UINT32_MAX));

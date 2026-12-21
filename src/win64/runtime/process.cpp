@@ -6,11 +6,14 @@
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/named_pipes.hpp"
+#include "win64/runtime/jobs.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
 #include <map>
 #include <mutex>
 
@@ -65,28 +68,53 @@ constexpr Dword inherit = 1, protect_from_close = 2;
 constexpr Dword still_active = 259, wait_timeout = 258;
 constexpr std::string_view names[]{
     "GetStdHandle","SetStdHandle","OpenProcess","IsWow64Process","IsWow64Process2","ResumeThread",
-    "CreateJobObjectA","CreateJobObjectW","SetInformationJobObject","QueryInformationJobObject",
+    "CreateJobObjectA","CreateJobObjectW","OpenJobObjectA","OpenJobObjectW",
+    "SetInformationJobObject","QueryInformationJobObject",
     "AssignProcessToJobObject","IsProcessInJob","TerminateJobObject","TerminateProcess",
     "DuplicateHandle", "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
     "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId", "GetProcessIdOfThread",
     "GetStartupInfoW", "GetStartupInfoA", "WaitForSingleObject", "WaitForSingleObjectEx",
     "CloseHandle", "ReadFile", "WriteFile", "GetFileType",
     "GetNamedPipeInfo", "SetNamedPipeHandleState", "GetNamedPipeHandleStateW", "GetNamedPipeHandleStateA",
-    "NtQueryInformationFile", "NtQueryVolumeInformationFile"
+    "NtQueryInformationFile", "NtQueryVolumeInformationFile",
+    "WaitForDebugEvent", "WaitForDebugEventEx", "ContinueDebugEvent", "DebugActiveProcess",
+    "DebugActiveProcessStop", "DebugSetProcessKillOnExit", "DebugBreakProcess", "CheckRemoteDebuggerPresent"
 };
 
-struct Job {
-    Dword limits{};
-    std::vector<ChildPtr> children;
+// Process-level debugging. Each debuggee is a direct child in its own
+// runner, so the events are those this runner observes: process creation,
+// the initial breakpoint, DebugBreakProcess and process exit. The child is
+// held at its start gate until the debugger continues the breakpoint.
+// Memory, thread context, module and exception events of the child are not
+// visible across runners.
+struct DebugEvent {
+    std::uint32_t code{}, pid{}, tid{};
+    std::array<std::byte,160> info{};
+    darwin::Child* release{};          // start gate to open on continue
+    std::vector<Va> handles;           // closed on continue (EXIT_PROCESS)
+};
 
-    bool contains(const ChildPtr& child) const {
-        return std::ranges::find(children,child) != children.end();
+struct DebugState {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<DebugEvent> queue;
+    std::vector<DebugEvent> delivered;  // awaiting ContinueDebugEvent
+    struct Debuggee { std::shared_ptr<darwin::Child> child; Va process{}, thread{}; };
+    std::map<std::uint32_t, Debuggee> debuggees;
+    bool kill_on_exit{true};
+
+    void push(DebugEvent event) {
+        queue.push_back(std::move(event));
+        changed.notify_all();
     }
-    void terminate(Dword code) const {
-        for (const auto& child : children) child->terminate(code);
-    }
-    ~Job() {
-        if (limits & 0x2000) terminate(0xc0000001u);
+    void exited(std::uint32_t pid, std::uint32_t code) {
+        std::lock_guard lock(mutex);
+        const auto it = debuggees.find(pid);
+        if (it == debuggees.end()) return;
+        DebugEvent event{5, pid, pid + 1};       // EXIT_PROCESS_DEBUG_EVENT
+        std::memcpy(event.info.data(), &code, 4);
+        event.handles = {it->second.process, it->second.thread};
+        push(std::move(event));
     }
 };
 
@@ -97,7 +125,7 @@ struct Object {
     bool thread{};
     int stream{-1};
     Dword access{UINT32_MAX};
-    std::shared_ptr<Job> job{};
+    std::shared_ptr<JobHandle> job{};
     std::shared_ptr<Console> console{};
     Console::Device device{Console::Device::none};
 };
@@ -130,6 +158,21 @@ void check_image(File& file) {
     if (pe[4] != 0x64 || pe[5] != 0x86) throw FileError(216, "expected AMD64 executable");
     if (pe[24] != 0x0b || pe[25] != 0x02 || !(pe[22] & 2) || (pe[23] & 0x20))
         throw FileError(193, "expected PE32+ executable");
+}
+
+// ImageBase and the entry point of a checked AMD64 PE32+ image.
+std::pair<Va,Va> image_layout(File& file) {
+    std::array<unsigned char, 64> dos{};
+    file.read_at(dos.data(), dos.size(), 0);
+    Dword offset{};
+    std::memcpy(&offset, dos.data() + 60, sizeof(offset));
+    std::array<unsigned char, 48> optional{};
+    if (file.read_at(optional.data(), optional.size(), offset + 24) != optional.size()) return {};
+    Dword entry{};
+    Va base{};
+    std::memcpy(&entry, optional.data() + 16, 4);
+    std::memcpy(&base, optional.data() + 24, 8);
+    return {base, entry ? base + entry : 0};
 }
 
 Va stream_information(std::string_view name, Call& call, unsigned type, bool reader, Dword access,
@@ -263,6 +306,13 @@ struct ProcessApi::Impl {
     darwin::Identifiers identifiers;
     Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stream(0);
+    CompletionPorts* ports;
+    // Every live job, named jobs, and the jobs this process belongs to.
+    // Children launched here join this process's jobs unless they break away.
+    std::vector<std::weak_ptr<Job>> jobs;
+    std::map<std::u16string,std::weak_ptr<Job>> job_names;
+    std::vector<std::weak_ptr<Job>> own_jobs;
+    std::shared_ptr<DebugState> debug = std::make_shared<DebugState>();
     // Guest handle state must never close or modify the runner's file descriptors.
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
     std::array<Va,3> assigned{0x100,0x101,0x102};
@@ -271,7 +321,7 @@ struct ProcessApi::Impl {
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
         : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit),
-          environment(env), wait_children(wait_children), named(ports) {}
+          environment(env), wait_children(wait_children), named(ports), ports(ports) {}
 
     Va add(Object object) {
         if (handles.size() >= handle_limit - first_handle) throw FileError(4, "process handle table full");
@@ -426,80 +476,295 @@ struct ProcessApi::Impl {
         return 1;
     }
 
+    std::vector<std::shared_ptr<Job>> live_jobs() {
+        std::erase_if(jobs,[](const auto& weak) { return weak.expired(); });
+        std::vector<std::shared_ptr<Job>> result;
+        for (const auto& weak : jobs) if (auto job = weak.lock()) result.push_back(std::move(job));
+        return result;
+    }
+
     Va job_api(std::string_view name, Call& call) {
         const auto token = call.arg(0);
         auto& m = call.memory;
-        if (name.starts_with("CreateJobObject")) {
-            if (call.arg(1)) throw FileError(50,"named jobs unavailable");
+        auto job_name = [&](Va address) {
+            const bool wide = name.ends_with('W');
+            auto text = wide ? call.wide(address) : utf16(call.narrow(address));
+            if (text.starts_with(u"Global\\") || text.starts_with(u"Local\\")) text.erase(0,text.find(u'\\')+1);
+            return text;
+        };
+        if (name.starts_with("CreateJobObject") || name.starts_with("OpenJobObject")) {
+            const bool open = name.starts_with("OpenJobObject");
             Object object{};
+            if (open) {
+                object.access = Dword(call.arg(0)) & 0x1f001fu;
+                if (Dword(call.arg(0)) & 0x12000000u) object.access = UINT32_MAX;
+                object.flags = call.arg(1) ? inherit : 0;
+                if (!call.arg(2)) throw FileError(87,"missing job name");
+                const auto found = job_names.find(job_name(call.arg(2)));
+                std::shared_ptr<Job> job;
+                if (found == job_names.end() || !(job = found->second.lock())) throw FileError(2,"no such job");
+                object.job = std::make_shared<JobHandle>(std::move(job));
+                return add(std::move(object));
+            }
             // Some callers pass a zero-initialized SECURITY_ATTRIBUTES
             // instead of nullptr for the default, non-inheritable job.
             if (token && (m.read<Dword>(token) || m.read<Va>(token+8) || m.read<Dword>(token+16)))
                 object.flags = inheritance(m,token);
-            object.job = std::make_shared<Job>();
-            return add(std::move(object));
+            std::shared_ptr<Job> job;
+            std::u16string label;
+            if (call.arg(1)) {
+                label = job_name(call.arg(1));
+                if (label.find(u'\\') != label.npos) throw FileError(161,"invalid job name");
+                const auto found = job_names.find(label);
+                if (found != job_names.end()) job = found->second.lock();
+            }
+            const bool existed = job != nullptr;
+            if (!job) {
+                job = std::make_shared<Job>(ports);
+                jobs.push_back(job);
+                if (!label.empty()) job_names[label] = job;
+            }
+            object.job = std::make_shared<JobHandle>(std::move(job));
+            const auto handle = add(std::move(object));
+            call.error(existed ? 183 : 0); // ERROR_ALREADY_EXISTS
+            return handle;
         }
-        auto as_job = [&](Va handle, Dword access) -> Job& {
+        auto as_job = [&](Va handle, Dword access) -> std::shared_ptr<Job> {
             auto& target = get(handle);
             if (!target.job) throw FileError(6,"not a job");
             if ((target.access & access) != access) throw FileError(5,"insufficient job access");
-            return *target.job;
+            return target.job->job;
         };
-        auto as_process = [&](Va handle, Dword access) -> ChildPtr {
-            if (handle == UINT64_MAX) return {};
+        // The calling process is a null child with its own ID.
+        auto as_process = [&](Va handle, Dword access) -> std::pair<ChildPtr,Dword> {
+            if (handle == UINT64_MAX) return {{},current_id()};
             const auto& item = get(handle);
             if (item.thread || item.pipe || item.stream >= 0 || item.job || item.console)
                 throw FileError(6,"not a process");
             if ((item.access & access) != access) throw FileError(5,"insufficient process access");
-            return item.child;
+            return {item.child,item.child ? item.child->id() : current_id()};
         };
         if (name == "IsProcessInJob") {
-            const auto child = as_process(token,0x400);
+            const auto [child,id] = as_process(token,0x1000);
             const auto target = call.arg(1);
-            const bool match = target ? as_job(target,4).contains(child)
-                                      : std::ranges::any_of(handles,[&](const auto& entry) {
-                                            return entry.second.job && entry.second.job->contains(child);
-                                        });
+            bool match{};
+            if (target) match = as_job(target,4)->contains(id);
+            else for (const auto& job : live_jobs()) match = match || job->contains(id);
             m.write(call.arg(2),Dword(match));
             return 1;
         }
         if (name == "TerminateProcess") {
-            const auto child = as_process(token,1);
+            const auto [child,id] = as_process(token,1);
             if (!child || !child->terminate(Dword(call.arg(1)))) throw FileError(5,"process not active");
             return 1;
         }
         if (name == "TerminateJobObject") {
-            as_job(token,8).terminate(Dword(call.arg(1)));
+            as_job(token,8)->terminate(Dword(call.arg(1)));
             return 1;
         }
         if (name == "AssignProcessToJobObject") {
-            auto& job = as_job(token,1);
-            auto child = as_process(call.arg(1),0x101);
-            if (!child || child->exit_code() || job.contains(child)) throw FileError(5,"invalid job target");
-            job.children.push_back(std::move(child));
+            const auto job = as_job(token,1);
+            const auto [child,id] = as_process(call.arg(1),0x101);
+            if (child && child->exit_code()) throw FileError(5,"process has exited");
+            job->assign(child,id);
+            if (!child) own_jobs.push_back(job);
             return 1;
         }
         const bool query = name == "QueryInformationJobObject";
-        auto& job = as_job(token,query ? 4 : 2);
+        // A null job handle in a query names the caller's job.
+        std::shared_ptr<Job> job;
+        if (query && !token) {
+            for (const auto& weak : own_jobs) if (auto owned = weak.lock()) job = owned;
+            if (!job) throw FileError(6,"process is not in a job");
+        } else job = as_job(token,query ? 4 : 2);
         const auto kind = Dword(call.arg(1)), size = Dword(call.arg(3));
-        if (kind != 2 && kind != 9) throw FileError(50,"unsupported job information class");
-        const auto required = kind == 2 ? 64u : 144u;
-        if (size < required || (!query && size != required)) throw FileError(24,"job info length mismatch");
-        auto data = call.arg(2);
-        check_buffer(m,data,required,query ? Write : Read);
-        if (query) {
-            if (call.arg(4)) check_buffer(m,call.arg(4),4);
-            std::array<Dword,36> limits{};
-            limits[4] = job.limits;
-            m.write(data,limits.data(),required);
-            if (call.arg(4)) m.write(call.arg(4),required);
-        } else {
-            const auto flags = m.read<Dword>(data+16);
-            // Child runners exit on unhandled exceptions. Grandchildren
-            // use independent runners. Restrict breakaway to that behavior.
-            if (flags & ~0x3c00u) throw FileError(50,"unsupported job limit");
-            job.limits = flags;
+        if (query) return job->query(m,kind,call.arg(2),size,call.arg(4));
+        return job->set(m,kind,call.arg(2),size);
+    }
+
+    // CreateProcess: the jobs a new child joins. Throws when breakaway is
+    // requested from a job that does not allow it.
+    std::vector<std::shared_ptr<Job>> inherited_jobs(Dword creation, Va attributes, Memory& m) {
+        std::vector<std::shared_ptr<Job>> result;
+        const bool breakaway = creation & 0x01000000u; // CREATE_BREAKAWAY_FROM_JOB
+        for (const auto& weak : own_jobs) {
+            auto job = weak.lock();
+            if (!job) continue;
+            const auto flags = job->limit_flags();
+            if (flags & Job::silent_breakaway) continue;
+            if (breakaway) {
+                if (!(flags & Job::breakaway_ok)) throw FileError(5,"job does not allow breakaway");
+                continue;
+            }
+            result.push_back(std::move(job));
         }
+        // PROC_THREAD_ATTRIBUTE_JOB_LIST in a STARTUPINFOEX attribute list
+        // (layout from InitializeProcThreadAttributeList in compat.cpp).
+        if (attributes) {
+            const auto used = m.read<Dword>(attributes);
+            for (Dword i = 0; i < used && i < 64; ++i) {
+                const auto entry = attributes + 16 + 24 * Va{i};
+                if (m.read<Va>(entry) != 0x2000d) continue;
+                const auto list = m.read<Va>(entry+8), bytes = m.read<Va>(entry+16);
+                for (Va offset = 0; offset + 8 <= bytes; offset += 8)
+                    result.push_back(as_listed_job(m.read<Va>(list+offset)));
+            }
+        }
+        return result;
+    }
+
+    std::shared_ptr<Job> as_listed_job(Va handle) {
+        auto& target = get(handle);
+        if (!target.job) throw FileError(6,"not a job");
+        if ((target.access & 1) != 1) throw FileError(5,"insufficient job access");
+        return target.job->job;
+    }
+
+    // Starts debugging a direct child. `gate` holds its start until the
+    // debugger continues the initial breakpoint.
+    void debug_attach(const ChildPtr& child, Dword pid, Va base, Va entry, bool gate) {
+        auto& state = *debug;
+        std::lock_guard lock(state.mutex);
+        if (state.debuggees.contains(pid)) throw FileError(5,"process is already being debugged");
+        constexpr Dword all = 0x001fffff;
+        Object process{{}, child, 0};
+        process.access = all;
+        Object thread{{}, child, 0, true};
+        thread.access = all;
+        const auto process_handle = add(std::move(process));
+        const auto thread_handle = add(std::move(thread));
+        state.debuggees[pid] = {child, process_handle, thread_handle};
+        // CREATE_PROCESS_DEBUG_INFO: hFile, hProcess, hThread, lpBaseOfImage,
+        // debug info offset and size, TLS base, start address, image name, fUnicode.
+        DebugEvent created{3, pid, pid + 1};
+        std::array<Va,8> info{0, process_handle, thread_handle, base, 0, 0, entry, 0};
+        std::memcpy(created.info.data(), info.data(), sizeof(info));
+        const std::uint16_t unicode = 1;
+        std::memcpy(created.info.data() + 64, &unicode, 2);
+        state.push(std::move(created));
+        state.push(breakpoint(pid, gate ? child.get() : nullptr));
+        child->on_exit([weak = std::weak_ptr(debug), pid](Dword code) {
+            if (auto shared = weak.lock()) shared->exited(pid, code);
+        });
+    }
+
+    static DebugEvent breakpoint(Dword pid, darwin::Child* release) {
+        // EXCEPTION_DEBUG_INFO: a first-chance EXCEPTION_BREAKPOINT record.
+        DebugEvent event{1, pid, pid + 1};
+        const Dword code = 0x80000003u, first_chance = 1;
+        std::memcpy(event.info.data(), &code, 4);
+        std::memcpy(event.info.data() + 152, &first_chance, 4);
+        event.release = release;
+        return event;
+    }
+
+    Va debug_api(std::unique_lock<std::mutex>& lock, std::string_view name, Call& call) {
+        auto& state = *debug;
+        auto& m = call.memory;
+        if (name == "DebugSetProcessKillOnExit") {
+            std::lock_guard guard(state.mutex);
+            state.kill_on_exit = call.arg(0) != 0;
+            return 1;
+        }
+        if (name == "CheckRemoteDebuggerPresent") {
+            if (!call.arg(1)) throw FileError(87,"missing result");
+            Dword present{};
+            if (call.arg(0) != UINT64_MAX) {
+                const auto& item = get(call.arg(0));
+                if (!item.child || item.thread) throw FileError(6,"not a process");
+                std::lock_guard guard(state.mutex);
+                present = state.debuggees.contains(item.child->id());
+            }
+            m.write(call.arg(1),present);
+            return 1;
+        }
+        if (name == "DebugBreakProcess") {
+            const auto& item = get(call.arg(0));
+            if (!item.child || item.thread) throw FileError(6,"not a process");
+            const auto pid = item.child->id();
+            std::lock_guard guard(state.mutex);
+            // Without a debugger the injected breakpoint ends the process.
+            if (!state.debuggees.contains(pid)) item.child->terminate(0x80000003u);
+            else state.push(breakpoint(pid, nullptr));
+            return 1;
+        }
+        if (name == "DebugActiveProcess") {
+            const auto pid = Dword(call.arg(0));
+            if (pid == current_id()) throw FileError(5,"a process cannot debug itself");
+            const auto found = children.find(pid);
+            ChildPtr child;
+            if (found == children.end() || !(child = found->second.process.lock())) throw FileError(87,"unknown process");
+            if (child->exit_code()) throw FileError(5,"process has exited");
+            debug_attach(child, pid, 0, 0, false);
+            return 1;
+        }
+        if (name == "DebugActiveProcessStop") {
+            const auto pid = Dword(call.arg(0));
+            std::vector<Va> closing;
+            {
+                std::lock_guard guard(state.mutex);
+                const auto it = state.debuggees.find(pid);
+                if (it == state.debuggees.end()) throw FileError(87,"process is not being debugged");
+                closing = {it->second.process, it->second.thread};
+                auto drop = [&](DebugEvent& event) {
+                    if (event.pid != pid) return false;
+                    if (event.release) { try { event.release->resume_primary(); } catch (const FileError&) {} }
+                    return true;
+                };
+                std::erase_if(state.queue, drop);
+                std::erase_if(state.delivered, drop);
+                state.debuggees.erase(it);
+            }
+            for (auto handle : closing) handles.erase(handle);
+            return 1;
+        }
+        if (name == "ContinueDebugEvent") {
+            const auto pid = Dword(call.arg(0)), tid = Dword(call.arg(1)), status = Dword(call.arg(2));
+            if (status != 0x00010002u && status != 0x80010001u && status != 0x00010001u && status != 0x40010001u)
+                throw FileError(87,"invalid continue status");
+            DebugEvent event;
+            {
+                std::lock_guard guard(state.mutex);
+                const auto it = std::ranges::find_if(state.delivered, [&](const DebugEvent& e) {
+                    return e.pid == pid && e.tid == tid;
+                });
+                if (it == state.delivered.end()) throw FileError(87,"no pending debug event");
+                event = std::move(*it);
+                state.delivered.erase(it);
+                if (event.code == 5) state.debuggees.erase(pid);
+            }
+            if (event.release) { try { event.release->resume_primary(); } catch (const FileError&) {} }
+            for (auto handle : event.handles) handles.erase(handle);
+            return 1;
+        }
+        // WaitForDebugEvent(Ex): (DEBUG_EVENT*, milliseconds).
+        const auto output = call.arg(0);
+        const auto timeout = Dword(call.arg(1));
+        if (!output) throw FileError(998,"missing debug event");
+        m.check_write(output, 176);
+        lock.unlock();
+        DebugEvent event;
+        {
+            std::unique_lock guard(state.mutex);
+            if (state.queue.empty() && state.debuggees.empty()) throw FileError(6,"no debug object");
+            Cancellation::Wake interrupt(stop,[&state] {
+                std::lock_guard inner(state.mutex);
+                state.changed.notify_all();
+            });
+            auto ready = [&] { return !state.queue.empty() || stop.stop_requested(); };
+            if (timeout == UINT32_MAX) state.changed.wait(guard, ready);
+            else state.changed.wait_for(guard, std::chrono::milliseconds(timeout), ready);
+            if (state.queue.empty()) throw FileError(stop.stop_requested() ? 995 : 121, "no debug event");
+            event = state.queue.front();
+            state.queue.pop_front();
+            state.delivered.push_back(event);
+        }
+        std::array<std::byte,176> bytes{};
+        std::memcpy(bytes.data(), &event.code, 4);
+        std::memcpy(bytes.data() + 4, &event.pid, 4);
+        std::memcpy(bytes.data() + 8, &event.tid, 4);
+        std::memcpy(bytes.data() + 16, event.info.data(), event.info.size());
+        m.write(output, bytes.data(), bytes.size());
         return 1;
     }
 
@@ -544,24 +809,29 @@ struct ProcessApi::Impl {
         if (command.empty()) command = u"\"" + application + u"\"";
         if (command.size() >= 32767) throw FileError(206, "child command too long");
         const bool suspended = Dword(arg(5)) & 4;
+        const bool debugged = Dword(arg(5)) & 3; // DEBUG_PROCESS, DEBUG_ONLY_THIS_PROCESS
         // Accepted without effect: console and process-group placement,
         // job breakaway, default error mode, priority classes, inherited
         // affinity and STARTUPINFOEX attribute lists (which only narrow the
         // inherited handles; children receive standard streams only).
-        // Debugging and protected or packaged creation remain unsupported.
-        constexpr Dword accepted = 0x08000000u | 0x400u | 4u | 0x8u | 0x10u | 0x200u | 0x80000u |
+        // Protected or packaged creation remains unsupported.
+        constexpr Dword accepted = 3u | 0x08000000u | 0x400u | 4u | 0x8u | 0x10u | 0x200u | 0x80000u |
             0x04000000u | 0x01000000u | 0x10000u | 0x20u | 0x40u | 0x80u | 0x4000u | 0x8000u;
         if (Dword(arg(5)) & ~accepted)
             throw FileError(50, "unsupported child creation flags");
         auto process_flags = inheritance(m, arg(2)), thread_flags = inheritance(m, arg(3));
         const auto startup = arg(8), info = arg(9);
         check_buffer(m, info, 24);
-        if (!startup || m.read<Dword>(startup) < 104) throw FileError(87, "invalid STARTUPINFO");
+        // Windows reads the whole STARTUPINFO whatever cb says; only a null pointer fails.
+        if (!startup) throw FileError(87, "invalid STARTUPINFO");
         auto cwd = arg(7) ? files.absolute(text(7)) : files.current_directory();
         if (!(files.info(cwd).attributes & 0x10)) throw FileError(267, "invalid child working directory");
 
         auto image = files.open(application, 0x80000000u, 1, 3);
         check_image(*image);
+        const auto creation = Dword(arg(5));
+        const auto job_list = inherited_jobs(creation, (creation & 0x80000u) && m.read<Dword>(startup) >= 112
+                                                           ? m.read<Va>(startup + 104) : 0, m);
         const auto image_path = files.final_name(*image);
         std::array<darwin::Redirect, 3> streams{};
         const bool redirected = m.read<Dword>(startup + 60) & 0x100;
@@ -610,7 +880,8 @@ struct ProcessApi::Impl {
             arguments.push_back(route);
         }
         const auto [id,channel] = identifiers.process(files);
-        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel,suspended);
+        auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel,
+                                          suspended || debugged);
         if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
         Va process{}, thread{};
         try {
@@ -620,6 +891,12 @@ struct ProcessApi::Impl {
             thread = add({{}, child, thread_flags, true});
             std::array<Va, 3> out{process, thread, (Va{id+1} << 32) | id};
             m.write(info, out);
+            // A suspended child joins before it runs; the job sees it at once.
+            for (const auto& job : job_list) job->assign(child,id);
+            if (debugged) {
+                const auto [base,entry] = image_layout(*image);
+                debug_attach(child,id,base,entry,!suspended);
+            }
         } catch (...) {
             child->cancel_start();
             children.erase(id);
@@ -637,9 +914,10 @@ struct ProcessApi::Impl {
         if (Console::global(name)) return console_settings(lock,name,call);
         if (name == "GetStdHandle" || name == "SetStdHandle") return standard_api(call,name == "SetStdHandle");
         if (name == "OpenProcess") return open_process(call);
-        if (name.ends_with("JobObject") || name.starts_with("CreateJobObject") ||
+        if (name.ends_with("JobObject") || name.find("JobObject") != name.npos ||
             name == "IsProcessInJob" || name == "TerminateProcess") return job_api(name,call);
         if (name == "DuplicateHandle") return duplicate(call);
+        if (name.find("Debug") != name.npos) return debug_api(lock,name,call);
         if (name == "CreatePipe") return create_pipe(call);
         if (name == "CreateProcessW" || name == "CreateProcessA") return launch(call, name.ends_with('W'));
         const auto handle = call.arg(0);
@@ -812,6 +1090,8 @@ struct ProcessApi::Impl {
             return transfer(name,call,pipe,stop);
         }
         auto child = object.child;
+        // Job objects are waited on through wait_source.
+        if (object.job && name.starts_with("WaitForSingleObject")) return std::nullopt;
         if (object.pipe || object.job) throw FileError(6, "not a process");
         if (name.starts_with("WaitForSingleObject")) {
             // Alertable waits must observe the caller's APC queue as well.
@@ -871,6 +1151,74 @@ std::vector<ProcessApi::ChildInfo> ProcessApi::active_children() const {
 }
 
 std::uint32_t ProcessApi::allocate_thread_id() { return impl_->identifiers.thread(); }
+
+std::optional<Va> ProcessApi::query_process(Call& call) {
+    constexpr Va invalid_handle = 0xc0000008, access_denied = 0xc0000022, bad_class = 0xc0000003,
+                 bad_length = 0xc0000004, access_violation = 0xc0000005;
+    ChildPtr child;
+    std::u16string path;
+    Dword access{};
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto it = impl_->handles.find(call.arg(0));
+        if (it == impl_->handles.end()) return invalid_handle;
+        const auto& item = it->second;
+        if (item.thread || item.pipe || item.job || item.console || item.stream >= 0) return invalid_handle;
+        if (!item.child) return std::nullopt;
+        child = item.child;
+        access = item.access;
+        if (const auto entry = impl_->children.find(child->id()); entry != impl_->children.end()) path = entry->second.path;
+    }
+    if (!(access & 0x1400)) return access_denied;
+    const auto kind = Dword(call.arg(1));
+    const auto output = call.arg(2);
+    const auto capacity = Dword(call.arg(3));
+    std::vector<std::byte> data;
+    auto put = [&](std::size_t offset, auto value) {
+        if (data.size() < offset + sizeof(value)) data.resize(offset + sizeof(value));
+        std::memcpy(data.data() + offset, &value, sizeof(value));
+    };
+    switch (kind) {
+    case 0: // PROCESS_BASIC_INFORMATION. Every runner maps its PEB at the same address.
+        put(0, Va{child->exit_code().value_or(still_active)});
+        put(8, Va{0x7ff00000});
+        put(16, Va{0xff});
+        put(24, Va{8});
+        put(32, Va{child->id()});
+        put(40, Va{current_id()});
+        break;
+    case 4: data.resize(32); break; // ProcessTimes: not sampled across runners
+    case 7: { // ProcessDebugPort
+        std::lock_guard lock(impl_->debug->mutex);
+        put(0, impl_->debug->debuggees.contains(child->id()) ? ~Va{} : Va{});
+        break;
+    }
+    case 18: put(0, std::uint16_t{0x0200}); break; // PROCESS_PRIORITY_CLASS: NORMAL, background
+    case 26: put(0, Va{}); break;                    // ProcessWow64Information
+    case 37: // ProcessImageInformation: the image is gone once the runner exits
+        if (child->exit_code()) return Va{0xc000010a};
+        return bad_class;
+    case 27: case 43: { // ProcessImageFileName (NT path) / ProcessImageFileNameWin32
+        auto name = path;
+        if (kind == 27 && name.starts_with(u"C:\\")) name = u"\\Device\\HarddiskVolume1\\" + name.substr(3);
+        const auto bytes = Dword(name.size() * 2);
+        put(0, std::uint16_t(bytes));
+        put(2, std::uint16_t(bytes + 2));
+        put(8, output + 16);
+        data.resize(16 + bytes + 2);
+        std::memcpy(data.data() + 16, name.data(), bytes);
+        break;
+    }
+    default:
+        return bad_class;
+    }
+    try {
+        if (call.arg(4)) call.memory.write(call.arg(4), Dword(data.size()));
+        if (capacity < data.size()) return bad_length;
+        call.memory.write(output, data.data(), data.size());
+    } catch (const MemoryFault&) { return access_violation; }
+    return Va{0};
+}
 void ProcessApi::bind_parameters(Va parameters) { impl_->parameters = parameters; }
 void ProcessApi::set_console_subsystem(bool console) {
     std::lock_guard lock(impl_->mutex);
@@ -885,6 +1233,16 @@ void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
 void ProcessApi::request_stop() {
     impl_->stop.request_stop();
     impl_->named.request_stop();
+    // A debugger's exit ends its debuggees unless DebugSetProcessKillOnExit(FALSE).
+    auto& state = *impl_->debug;
+    std::vector<ChildPtr> victims;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.kill_on_exit)
+            for (const auto& [pid,debuggee] : state.debuggees) victims.push_back(debuggee.child);
+        state.debuggees.clear();
+    }
+    for (const auto& child : victims) child->terminate(0);
 }
 
 WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
@@ -894,7 +1252,11 @@ WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
     auto it = impl_->handles.find(handle);
     if (it == impl_->handles.end()) return {{},6};
     const auto& object = it->second;
-    if (object.job || object.pipe || object.stream >= 0) return {{},6};
+    if (object.job) {
+        if (!(object.access & 0x100000)) return {{},5};
+        return object.job->job->wait_source(std::move(wake));
+    }
+    if (object.pipe || object.stream >= 0) return {{},6};
     if (object.console) {
         if (object.device != Console::Device::input) return {{},6};
         if (!(object.access & 0x90100001u)) return {{},5};

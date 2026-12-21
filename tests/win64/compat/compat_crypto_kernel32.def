@@ -1,0 +1,8 @@
+LIBRARY kernel32.dll
+EXPORTS
+Sleep
+LocalFree
+GetLastError
+ExitProcess
+GetStdHandle
+WriteFile

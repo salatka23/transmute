@@ -1,0 +1,15 @@
+LIBRARY ws2_32.dll
+EXPORTS
+WSAStartup
+WSACleanup
+WSAGetLastError
+socket
+bind
+listen
+connect
+accept
+getsockname
+send
+closesocket
+WSAAsyncSelect
+WSAIoctl

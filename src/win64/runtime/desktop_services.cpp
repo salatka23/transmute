@@ -72,7 +72,6 @@ std::string_view DesktopServices::owner(std::string_view name) {
     if (name=="AVIFileInit" || name=="AVIFileExit" || name=="AVIFileOpenA" || name=="AVIFileOpenW")
         return "avifil32.dll";
     if (name=="capGetDriverDescriptionA" || name=="capGetDriverDescriptionW") return "avicap32.dll";
-    if (name=="AcquireCredentialsHandleA" || name=="AcquireCredentialsHandleW") return "secur32.dll";
     if (name=="omp_get_num_threads" || name=="omp_get_max_threads" || name=="omp_get_num_procs" ||
         name=="omp_get_thread_num" || name=="omp_get_wtime" || name=="omp_in_parallel") return "vcomp120.dll";
     return {};
@@ -82,7 +81,6 @@ std::optional<Va> DesktopServices::dispatch(std::string_view name,Call& c) {
     const auto library=owner(name);
     if (library.empty()) return std::nullopt;
     if (library=="glu32.dll") return project(c,name=="gluUnProject");
-    if (library=="secur32.dll") return 0x80090305u; // SEC_E_SECPKG_NOT_FOUND
     if (library=="avicap32.dll") return 0;
     if (library=="avifil32.dll") {
         if (name=="AVIFileInit") { ++avi_users_; return 0; }

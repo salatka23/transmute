@@ -36,6 +36,7 @@ constexpr Name crt_names[]{
     "__pwctype_func"
 };
 constexpr Name kernel_names[]{
+    "GetOverlappedResultEx", // renamed to GetOverlappedResult by Runtime::invoke
     "DisableThreadLibraryCalls","WerGetFlags","WerSetFlags","WerRegisterMemoryBlock",
     "WerRegisterRuntimeExceptionModule","WerUnregisterRuntimeExceptionModule",
     "SetProcessPriorityBoost","GetProcessPriorityBoost","SetPriorityClass","GetPriorityClass",
@@ -76,6 +77,13 @@ constexpr NarrowAlias narrow_aliases[]{
     {"RemovePropA","RemovePropW","user32.dll",0b10},
     {"InsertMenuA","InsertMenuW","user32.dll",0b10000},
     {"SetWindowsHookExA","SetWindowsHookExW","user32.dll",0},
+    {"DefineDosDeviceA","DefineDosDeviceW","kernel32.dll",0b110},
+    {"SetVolumeMountPointA","SetVolumeMountPointW","kernel32.dll",0b11},
+    {"DeleteVolumeMountPointA","DeleteVolumeMountPointW","kernel32.dll",0b1},
+    {"RegLoadKeyA","RegLoadKeyW","advapi32.dll",0b110},
+    {"RegUnLoadKeyA","RegUnLoadKeyW","advapi32.dll",0b10},
+    {"CM_Locate_DevNodeA","CM_Locate_DevNodeW","setupapi.dll",0b10},
+    {"SHCreateDirectoryExA","SHCreateDirectoryExW","shell32.dll",0b10},
 };
 // The service control manager of a standard (non-elevated) user with no
 // installed services, and an event log whose records are discarded.
@@ -87,7 +95,10 @@ constexpr Name service_names[]{
     "RegisterServiceCtrlHandlerW","RegisterServiceCtrlHandlerA","RegisterServiceCtrlHandlerExW",
     "RegisterServiceCtrlHandlerExA","SetServiceStatus","EnumServicesStatusW","EnumServicesStatusExW",
     "RegisterEventSourceW","RegisterEventSourceA","DeregisterEventSource","ReportEventW","ReportEventA"};
-constexpr Name shell_names[]{"Shell_NotifyIconW","Shell_NotifyIconA","SHChangeNotify","SHAddToRecentDocs"};
+constexpr Name shell_names[]{"Shell_NotifyIconW","Shell_NotifyIconA","SHChangeNotify","SHAddToRecentDocs",
+    "SHCreateDirectoryExW"};
+// Loading a registry hive needs SE_RESTORE_NAME, which a standard user lacks.
+constexpr Name hive_names[]{"RegLoadKeyW","RegUnLoadKeyW"};
 constexpr Name user_names[]{"MessageBeep","FlashWindow","FlashWindowEx","RegisterHotKey","UnregisterHotKey"};
 constexpr Name sspi_names[]{"InitSecurityInterfaceA","InitSecurityInterfaceW"};
 constexpr Name nt_names[]{"RtlGetCurrentPeb","RtlGetNtVersionNumbers","NtWaitForSingleObject"};
@@ -173,6 +184,7 @@ bool Runtime::compat_export(std::string_view library, std::string_view name) {
     if (listed(user_names,name)) return library == "user32.dll";
     if (listed(shell_names,name)) return library == "shell32.dll";
     if (listed(service_names,name)) return library == "advapi32.dll" || library == "sechost.dll";
+    if (listed(hive_names,name)) return library == "advapi32.dll";
     if (listed(nt_names,name)) return library == "ntdll.dll";
     if (listed(sspi_names,name)) return library == "secur32.dll" || library == "sspicli.dll";
     return false;
@@ -405,7 +417,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
             "FreeCredentialsHandle","","InitializeSecurityContext*","AcceptSecurityContext",
             "CompleteAuthToken","DeleteSecurityContext","ApplyControlToken","QueryContextAttributes*",
             "ImpersonateSecurityContext","RevertSecurityContext","MakeSignature","VerifySignature",
-            "FreeContextBuffer","QuerySecurityPackageInfo*","","","ExportSecurityContext",
+            "FreeContextBuffer","QuerySecurityPackageInfo*","EncryptMessage","DecryptMessage","ExportSecurityContext",
             "ImportSecurityContext*","AddCredentials*","","QuerySecurityContextToken","EncryptMessage",
             "DecryptMessage","SetContextAttributes*","SetCredentialsAttributes*","ChangeAccountPassword*",
             "QueryContextAttributesEx*","QueryCredentialsAttributesEx*"
@@ -534,6 +546,32 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     }
     // No shell process observes change notifications or a recent list.
     if (name == "SHChangeNotify" || name == "SHAddToRecentDocs") return 0;
+    if (listed(hive_names,name)) return 1314; // ERROR_PRIVILEGE_NOT_HELD
+    if (name == "SHCreateDirectoryExW") {
+        // (hwnd, path, security): every missing component, returning a
+        // Win32 code. Relative paths are rejected as ERROR_BAD_PATHNAME.
+        if (!c.arg(1)) return 161;
+        const auto path = c.wide(c.arg(1));
+        bool rooted = false;
+        const auto root = path_root(path, rooted);
+        if (!rooted || root < 2 || path.size() >= 248) return path.size() >= 248 ? 206 : 161;
+        try {
+            const auto info = files_.info(path);
+            return info.attributes & 0x10 ? 183 : 80; // ALREADY_EXISTS / FILE_EXISTS
+        } catch (const FileError&) {}
+        for (auto at = path.find(u'\\', root); ; at = path.find(u'\\', at + 1)) {
+            const auto part = path.substr(0, at == path.npos ? path.size() : at);
+            if (part.size() > root) {
+                try { files_.make_directory(part); }
+                catch (const FileError& error) {
+                    if (error.code != 183) return error.code;
+                    if (!(files_.info(part).attributes & 0x10)) return 3; // a file blocks the path
+                }
+            }
+            if (at == path.npos) break;
+        }
+        return 0;
+    }
     if (name.starts_with("Shell_NotifyIcon")) {
         // The offscreen notification area keeps icons by (hWnd, uID) like
         // the hidden windows that own them. NOTIFYICONDATA has the HWND at

@@ -3,6 +3,7 @@
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/resolver.hpp"
 #include "win64/runtime/cert_store.hpp"
+#include "win64/runtime/sspi.hpp"
 #include "win64/runtime/interfaces.hpp"
 #include "win64/runtime/http_client.hpp"
 #include "win64/runtime/urls.hpp"
@@ -130,6 +131,7 @@ bool Runtime::system_export(Name library, Name name) {
         fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
         nt_string_export(library,name) || kernel_core_export(library,name) || shlwapi_text_export(library,name) ||
         kernel_extra_export(library,name) || system_extra_export(library,name) || app_export(library,name) ||
+        loader_export(library,name) || nt_thread_export(library,name) ||
         fallback_services::exported(library,name)) return true;
     if (crt_extra_export(library,name)) return true;
     if (cxx_support_export(library,name)) return true;
@@ -218,6 +220,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (HttpSessions::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
     if (name == "AcceptEx" || name == "GetAcceptExSockaddrs" || name == "ConnectEx" || name == "DisconnectEx")
         return library == "mswsock.dll";
+    if (name == "WSARecvMsg") return false; // reached only through SIO_GET_EXTENSION_FUNCTION_POINTER
     if (name.starts_with("WSA") || Loopback::supports(name) || HostSockets::supports(name) || Resolver::supports(name) ||
         name == "htons" || name == "htonl" ||
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
@@ -231,7 +234,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("lstrlen")) return kernel;
     if (Streams::supports(name) || name.starts_with('_') || name == "malloc" || name == "calloc" ||
         name == "realloc" || name == "free") return crt;
-    if (name == "GetUserNameExW" || name == "GetUserNameExA")
+    if (name == "GetUserNameExW" || name == "GetUserNameExA" || SecurityPackages::supports(name))
         return library == "secur32.dll" || library == "sspicli.dll";
     if (name == "RtlGenRandom" || name == "SystemFunction036" || name.starts_with("Crypt") ||
         name.starts_with("Event") || Registry::supports(name) || name == "OpenProcessToken" ||

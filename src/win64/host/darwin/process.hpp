@@ -97,6 +97,9 @@ public:
     bool wait(std::uint32_t milliseconds, Cancellation& stop, bool primary = false);
     bool terminate(std::uint32_t exit_code);
     void notify_exit(std::function<void()> wake);
+    // Each observer runs once with the final exit code, on the reaper
+    // thread or immediately when the child has already been reaped.
+    void on_exit(std::function<void(std::uint32_t)> observer);
     std::optional<std::uint32_t> exit_code(bool primary = false);
     ChildReport join();
 
@@ -108,6 +111,7 @@ private:
     std::optional<std::uint32_t> code_, primary_code_, termination_;
     ChildReport report_;
     std::function<void()> wake_;
+    std::vector<std::function<void(std::uint32_t)>> observers_;
 };
 
 } // namespace darwin

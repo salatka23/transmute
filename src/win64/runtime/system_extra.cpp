@@ -105,7 +105,24 @@ constexpr Entry extra_entries[]{
     {"setupapi.dll","SetupDiEnumDeviceInterfaces"},{"setupapi.dll","SetupDiEnumDeviceInfo"},
     {"setupapi.dll","SetupDiGetDeviceInterfaceDetailW"},{"setupapi.dll","SetupDiGetDeviceInterfaceDetailA"},
     {"setupapi.dll","SetupDiOpenDevRegKey"},{"setupapi.dll","SetupDiDestroyDeviceInfoList"},
-    {"kernel32.dll","ProcessIdToSessionId"},{"advapi32.dll","AllocateLocallyUniqueId"},
+    {"setupapi.dll","SetupDiGetDeviceRegistryPropertyW"},{"setupapi.dll","SetupDiGetDeviceRegistryPropertyA"},
+    {"setupapi.dll","SetupDiGetDeviceInstanceIdW"},{"setupapi.dll","SetupDiGetDeviceInstanceIdA"},
+    {"setupapi.dll","SetupDiChangeState"},{"setupapi.dll","SetupDiSetClassInstallParamsW"},
+    {"setupapi.dll","SetupDiSetClassInstallParamsA"},
+    {"setupapi.dll","CM_Locate_DevNodeW"},{"setupapi.dll","CM_Get_Child"},{"setupapi.dll","CM_Get_Parent"},
+    {"setupapi.dll","CM_Get_Sibling"},{"setupapi.dll","CM_Get_Device_IDA"},{"setupapi.dll","CM_Get_Device_IDW"},
+    {"setupapi.dll","CM_Get_Device_ID_ListA"},{"setupapi.dll","CM_Get_Device_ID_ListW"},
+    {"setupapi.dll","CM_Get_Device_ID_List_SizeA"},{"setupapi.dll","CM_Get_Device_ID_List_SizeW"},
+    {"setupapi.dll","CM_Get_DevNode_Status"},{"setupapi.dll","CM_Get_DevNode_Registry_PropertyA"},
+    {"setupapi.dll","CM_Get_DevNode_Registry_PropertyW"},
+    {"cfgmgr32.dll","CM_Locate_DevNodeW"},{"cfgmgr32.dll","CM_Get_Child"},{"cfgmgr32.dll","CM_Get_Parent"},
+    {"cfgmgr32.dll","CM_Get_Sibling"},{"cfgmgr32.dll","CM_Get_Device_IDA"},{"cfgmgr32.dll","CM_Get_Device_IDW"},
+    {"cfgmgr32.dll","CM_Get_Device_ID_ListA"},{"cfgmgr32.dll","CM_Get_Device_ID_ListW"},
+    {"cfgmgr32.dll","CM_Get_Device_ID_List_SizeA"},{"cfgmgr32.dll","CM_Get_Device_ID_List_SizeW"},
+    {"cfgmgr32.dll","CM_Get_DevNode_Status"},{"cfgmgr32.dll","CM_Get_DevNode_Registry_PropertyA"},
+    {"cfgmgr32.dll","CM_Get_DevNode_Registry_PropertyW"},
+    {"kernel32.dll","ProcessIdToSessionId"},{"kernel32.dll","WTSGetActiveConsoleSessionId"},
+    {"advapi32.dll","AllocateLocallyUniqueId"},
     {"rpcrt4.dll","UuidCreate"},{"rpcrt4.dll","UuidCreateSequential"},{"rpcrt4.dll","UuidCreateNil"},
     {"rpcrt4.dll","UuidIsNil"},{"rpcrt4.dll","UuidEqual"},{"rpcrt4.dll","UuidCompare"},
     {"rpcrt4.dll","UuidToStringA"},{"rpcrt4.dll","UuidToStringW"},{"rpcrt4.dll","UuidFromStringA"},
@@ -418,6 +435,78 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
     }
     if (kernel_thunk(library,name)) return 0xc00000bbu; // STATUS_NOT_SUPPORTED
     if (library == "user32.dll") return 50;                // ERROR_NOT_SUPPORTED: no WDDM driver
+    if (name.starts_with("CM_")) {
+        using Dword = std::uint32_t;
+        // The device tree holds only its root, HTREE\ROOT\0 (devnode 1):
+        // no removable, USB or storage device is present. Results are
+        // CONFIGRET codes.
+        constexpr Va success = 0, bad_flag = 4, bad_devnode = 5, bad_pointer = 3, no_devnode = 0x0d,
+                     small = 0x1a, no_value = 0x25;
+        constexpr std::u16string_view root = u"HTREE\\ROOT\\0";
+        constexpr Va root_node = 1;
+        const bool narrow = name.ends_with('A');
+        auto put = [&](Va buffer, std::u16string_view text) {
+            if (narrow) { for (std::size_t i = 0; i < text.size(); ++i) m.write<char>(buffer + i, char(text[i])); }
+            else m.write(buffer, text.data(), text.size() * 2);
+        };
+        if (name == "CM_Locate_DevNodeW") {
+            if (!c.arg(0)) return bad_pointer;
+            if (Dword(c.arg(2)) & ~7u) return bad_flag;
+            const auto id = c.arg(1) ? c.wide(c.arg(1)) : std::u16string{};
+            m.write<Dword>(c.arg(0), 0);
+            auto folded = [](std::u16string text) {
+                for (auto& ch : text) if (ch >= u'a' && ch <= u'z') ch -= 32;
+                return text;
+            };
+            if (!id.empty() && folded(id) != folded(std::u16string(root))) return no_devnode;
+            m.write<Dword>(c.arg(0), Dword(root_node));
+            return success;
+        }
+        if (name == "CM_Get_Child" || name == "CM_Get_Parent" || name == "CM_Get_Sibling") {
+            if (!c.arg(0)) return bad_pointer;
+            m.write<Dword>(c.arg(0), 0);
+            return Dword(c.arg(1)) == root_node ? no_devnode : bad_devnode;
+        }
+        if (name.starts_with("CM_Get_Device_ID_List")) {
+            // A filter names an enumerator, service or class: none has a
+            // device. Without one the list is the root alone.
+            const bool sized = name.starts_with("CM_Get_Device_ID_List_Size");
+            const auto filter = c.arg(sized ? 1 : 0);
+            const auto flags = Dword(c.arg(sized ? 2 : 3));
+            const std::u16string list = filter && flags ? std::u16string(1, u'\0')
+                                                        : std::u16string(root) + std::u16string(2, u'\0');
+            if (sized) {
+                if (!c.arg(0)) return bad_pointer;
+                m.write<Dword>(c.arg(0), Dword(list.size()));
+                return success;
+            }
+            if (!c.arg(1)) return bad_pointer;
+            if (Dword(c.arg(2)) < list.size()) return small;
+            put(c.arg(1), list);
+            return success;
+        }
+        if (name.starts_with("CM_Get_Device_ID")) {
+            if (Dword(c.arg(0)) != root_node) return bad_devnode;
+            if (!c.arg(1)) return bad_pointer;
+            const auto capacity = Dword(c.arg(2));
+            if (capacity < root.size()) return small;
+            put(c.arg(1), root);
+            if (capacity > root.size()) put(c.arg(1) + root.size() * (narrow ? 1 : 2), std::u16string_view(u"\0", 1));
+            return success;
+        }
+        if (name == "CM_Get_DevNode_Status") {
+            if (!c.arg(0) || !c.arg(1)) return bad_pointer;
+            if (Dword(c.arg(2)) != root_node) return bad_devnode;
+            m.write<Dword>(c.arg(0), 0x0000000b); // DN_ROOT_ENUMERATED | DN_DRIVER_LOADED | DN_STARTED
+            m.write<Dword>(c.arg(1), 0);
+            return success;
+        }
+        if (name.starts_with("CM_Get_DevNode_Registry_Property")) {
+            if (Dword(c.arg(0)) != root_node) return bad_devnode;
+            if (!c.arg(4)) return bad_pointer;
+            return no_value;
+        }
+    }
     if (library == "setupapi.dll") {
         std::lock_guard lock(extra_mutex);
         if (name.starts_with("SetupDiGetClassDevs")) {
@@ -439,6 +528,7 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
         c.error(87); // no element of an empty set can be named
         return name == "SetupDiOpenDevRegKey" ? ~Va{} : 0;
     }
+    if (name == "WTSGetActiveConsoleSessionId") return 1; // the interactive session below
     if (name == "ProcessIdToSessionId") {
         // Every guest process runs in the interactive session.
         if (!c.arg(1)) return fail(998), 0;

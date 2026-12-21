@@ -24,7 +24,12 @@ public:
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb=0);
     void thread_exit(Va teb);
+    // A main image whose manifest requires administrator rights runs as if
+    // the user consented to elevation: its guest token is elevated and in
+    // BUILTIN\Administrators. No host privilege changes.
+    void set_elevated(bool elevated) { elevated_ = elevated; }
 private:
+    std::atomic<bool> elevated_{};
     VirtualMemory& vm_;
     Va created_, pointer_cookie_;
     std::atomic<Va> affinity_{0xff};

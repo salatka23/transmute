@@ -175,6 +175,7 @@ struct Socket {
     // WSAEventSelect
     Va event{};
     std::function<void()> signal;
+    std::function<void(Dword,unsigned)> post; // WSAAsyncSelect: one window message per event
     Dword mask{}, recorded{}, reported{};
     std::array<Int,10> codes{};
     // Overlapped requests by direction.
@@ -254,6 +255,9 @@ const Extension extensions[]{
     {guid(0xb5367df2,0xcbac,0x11cf,{0x95,0xca,0x00,0x80,0x5f,0x48,0xa1,0x92}),"GetAcceptExSockaddrs"},
     {guid(0x25a207b9,0xddf3,0x4660,{0x8e,0xe9,0x76,0xe5,0x8c,0x74,0x06,0x3e}),"ConnectEx"},
     {guid(0x7fda2e11,0x8630,0x436f,{0xa0,0x31,0xf5,0x36,0xa6,0xee,0xc1,0x57}),"DisconnectEx"},
+    {guid(0xf689d7c8,0x6f1f,0x436b,{0x8a,0x53,0xe5,0x4f,0xe3,0x51,0xc3,0x22}),"WSARecvMsg"},
+    {guid(0xa441e712,0x754f,0x43ca,{0x84,0xa7,0x0d,0xee,0x44,0xcf,0x60,0x6d}),"WSASendMsg"},
+    {guid(0x18c76f85,0xdc66,0x4964,{0x97,0x2e,0x23,0xc2,0x72,0x38,0x31,0x2b}),"WSAPoll"},
 };
 
 } // namespace
@@ -362,8 +366,9 @@ struct HostSockets::Impl {
 
     void record(Socket& s, Dword bit, unsigned code = 0) {
         if (!(s.mask & bit) || (s.reported & bit)) return;
-        s.recorded |= bit;
         s.reported |= bit;
+        if (s.post) { s.post(bit,code); return; } // a message, not a recorded event
+        s.recorded |= bit;
         s.codes[std::countr_zero(bit)] = Int(code);
         if (s.signal) s.signal();
     }
@@ -1376,12 +1381,41 @@ struct HostSockets::Impl {
         s.event = mask ? event : 0;
         s.mask = event ? mask : 0;
         s.signal = nullptr;
+        s.post = nullptr;
         if (s.mask) {
             if (!hooks.event) throw Failure{wsa_invalid};
             s.signal = hooks.event(event);
             if (!s.signal) throw Failure{wsa_invalid};
             s.nonblocking = true;
             // A connection that failed before registration still reports.
+            if ((s.mask & fd_connect) && s.pending_error && !s.connecting && !s.connected)
+                record(s,fd_connect,s.pending_error);
+        }
+        wake_watcher();
+        return 0;
+    }
+
+    // WSAAsyncSelect(socket, window, message, events): the event-select
+    // rules, with each event posted as (socket, WSAMAKESELECTREPLY).
+    Va async_select(Va token, Socket& s, Call& c) {
+        const auto window = c.arg(1);
+        const auto message = Dword(c.arg(2));
+        const auto mask = Dword(c.arg(3)) & fd_valid;
+        s.recorded = 0;
+        s.reported = 0;
+        s.codes = {};
+        s.stalled = false;
+        s.event = 0;
+        s.signal = nullptr;
+        s.post = nullptr;
+        s.mask = 0;
+        if (mask) {
+            if (!window || !hooks.post) throw Failure{wsa_invalid};
+            s.post = [post = hooks.post,window,message,token](Dword bit, unsigned code) {
+                post(window,message,token,Va(bit) | Va(code & 0xffff) << 16);
+            };
+            s.mask = mask;
+            s.nonblocking = true;
             if ((s.mask & fd_connect) && s.pending_error && !s.connecting && !s.connected)
                 record(s,fd_connect,s.pending_error);
         }
@@ -1719,12 +1753,10 @@ struct HostSockets::Impl {
             if (!input || input_size < 16) throw Failure{wsa_fault};
             std::array<std::uint8_t,16> id;
             memory.read(input,id.data(),16);
-            for (const auto& e : extensions) {
-                if (e.guid != id) continue;
-                const Va address = service_address(e.name);
-                return reply(&address,8);
-            }
-            throw Failure{wsa_invalid};
+            const auto service = extension(id.data());
+            if (!service) throw Failure{wsa_invalid};
+            const Va address = service_address(*service);
+            return reply(&address,8);
         }
         case 0x48000022: case 0x48000023: case 0x48000024: case 0x48000025: { // SIO_BASE_HANDLE and BSP variants
             const Va base = token;
@@ -1947,6 +1979,7 @@ struct HostSockets::Impl {
         if (name == "setsockopt") return set_option(*s,c);
         if (name == "WSAEventSelect") return event_select(*s,c);
         if (name == "WSAEnumNetworkEvents") return enumerate_events(*s,c);
+        if (name == "WSAAsyncSelect") return async_select(token,*s,c);
         if (name == "getsockname" || name == "getpeername") {
             sockaddr_storage address{};
             socklen_t size = sizeof address;
@@ -1968,6 +2001,12 @@ struct HostSockets::Impl {
 };
 
 HostSockets::HostSockets(Memory& memory) : impl_(std::make_unique<Impl>(memory)) {}
+
+std::optional<std::string_view> HostSockets::extension(const void* id) {
+    for (const auto& e : extensions)
+        if (!std::memcmp(e.guid.data(),id,16)) return e.name;
+    return std::nullopt;
+}
 HostSockets::~HostSockets() = default;
 
 void HostSockets::bind(Hooks hooks) {
@@ -1979,7 +2018,7 @@ bool HostSockets::supports(Name name) {
     constexpr Name names[]{"socket","WSASocketA","WSASocketW","bind","listen","connect","WSAConnect","accept",
         "WSAAccept","closesocket","send","recv","sendto","recvfrom","WSASend","WSARecv","WSASendTo",
         "WSARecvFrom","shutdown","getsockname","getpeername","ioctlsocket","select","__WSAFDIsSet",
-        "getsockopt","setsockopt","WSAPoll","WSAEventSelect","WSAEnumNetworkEvents","WSAIoctl",
+        "getsockopt","setsockopt","WSAPoll","WSAEventSelect","WSAEnumNetworkEvents","WSAIoctl","WSAAsyncSelect",
         "WSAGetOverlappedResult","WSADuplicateSocketW","WSADuplicateSocketA","AcceptEx","ConnectEx",
         "DisconnectEx","GetAcceptExSockaddrs"};
     return std::ranges::find(names,name) != std::end(names);

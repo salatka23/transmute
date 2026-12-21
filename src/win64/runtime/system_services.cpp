@@ -7,9 +7,11 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/runtime/desktop_services.hpp"
+#include "win64/runtime/sspi.hpp"
 #include "win64/host/darwin/metrics.hpp"
 #include "win64/runtime/message.hpp"
 #include "win64/runtime/random.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +20,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace transmute::win64 {
@@ -128,6 +131,7 @@ Va query_information(Call& c, Va teb, bool process) {
         case 0: // PROCESS_BASIC_INFORMATION
             return send(std::array<Va, 6>{0x103, peb, 0xff, 8, c.memory.read<Va>(teb + 0x40), 0});
         case 7: case 26: return send(Va{0}); // no debugger, no WoW64
+        case 18: return send(std::uint16_t{0x0200}); // PROCESS_PRIORITY_CLASS: NORMAL
         case 27: case 43: { // ProcessImageFileName / ProcessImageFileNameWin32
             const auto params = c.memory.read<Va>(peb + 0x20);
             const auto units = c.memory.read<Word>(params + 0x60) / 2;
@@ -159,6 +163,33 @@ Va query_information(Call& c, Va teb, bool process) {
         // NT kernel's private feature mask is distinct from CPUID bits.
         const std::array<Word,6> cpu{9,6,0,8,0,0};
         return send(cpu);
+    }
+    if (kind == 5) { // SYSTEM_PROCESS_INFORMATION: this runner is the only process it can see
+        const auto peb = c.memory.read<Va>(teb + 0x60);
+        const auto params = c.memory.read<Va>(peb + 0x20);
+        const auto units = c.memory.read<Word>(params + 0x60) / 2;
+        std::u16string name(units, 0);
+        c.memory.read(c.memory.read<Va>(params + 0x68), name.data(), units * 2);
+        if (const auto slash = name.find_last_of(u"\\/"); slash != name.npos) name.erase(0, slash + 1);
+        const auto bytes = Dword(name.size() * 2);
+        constexpr Dword entry = 0x100, thread = 0x50;
+        const Dword needed = entry + thread + bytes + 2;
+        if (size) c.memory.write(size, needed);
+        if (capacity < needed) return 0xc0000004u;
+        std::vector<std::byte> data(needed);
+        auto put = [&](std::size_t offset, auto value) { std::memcpy(data.data() + offset, &value, sizeof(value)); };
+        const auto pid = c.memory.read<Va>(teb + 0x40), tid = c.memory.read<Va>(teb + 0x48);
+        put(0x04, Dword{1});                              // NumberOfThreads
+        put(0x38, Word(bytes)); put(0x3a, Word(bytes + 2)); put(0x40, output + entry + thread);
+        put(0x48, Dword{8});                              // BasePriority
+        put(0x50, pid);                                   // UniqueProcessId
+        put(0x64, Dword{1});                              // SessionId
+        put(entry + 0x30, pid); put(entry + 0x38, tid);   // ClientId
+        put(entry + 0x40, Dword{8}); put(entry + 0x44, Dword{8});
+        put(entry + 0x48, Dword{2});                      // ThreadState: Running
+        std::memcpy(data.data() + entry + thread, name.data(), bytes);
+        c.memory.write(output, data.data(), data.size());
+        return 0;
     }
     return bad_class;
 }
@@ -287,13 +318,19 @@ struct Winsock {
     Resolver resolver;
     unsigned references{};
 
-    Winsock(Memory& memory, VirtualMemory& vm, Network mode) : network(mode), resolver(vm,mode) {
+    VirtualMemory& vm;
+    std::set<Va> lookups; // WSALookupServiceBegin handles; every query is empty
+    Va next_lookup{0x1f0001};
+
+    Winsock(Memory& memory, VirtualMemory& vm, Network mode) : network(mode), resolver(vm,mode), vm(vm) {
         if (mode == Network::Host) host = std::make_unique<HostSockets>(memory);
     }
 
     static bool supports(Name name) {
         constexpr Name names[]{"WSAStartup","WSACleanup","WSAGetLastError","WSASetLastError",
-            "htons","ntohs","htonl","ntohl"};
+            "htons","ntohs","htonl","ntohl","WSARecvMsg","WSASendMsg","WSAConnectByNameA","WSAConnectByNameW",
+            "WSALookupServiceBeginA","WSALookupServiceBeginW","WSALookupServiceNextA","WSALookupServiceNextW",
+            "WSALookupServiceEnd"};
         return Loopback::supports(name) || HostSockets::supports(name) || Resolver::supports(name) ||
                std::ranges::find(names,name) != std::end(names);
     }
@@ -306,7 +343,122 @@ struct Winsock {
         return std::ranges::find(names,name) != std::end(names);
     }
 
+    // WSARecvMsg and WSASendMsg carry a WSAMSG: name@0, namelen@8,
+    // buffers@16, count@24, control {len@32, buf@40}, flags@48. They run
+    // as WSARecvFrom and WSASendTo; no control data is produced.
+    Va message_call(Name name, Call& c) {
+        auto& m = c.memory;
+        const auto msg = c.arg(1);
+        if (!msg) { c.error(wsa_fault); return socket_error; }
+        const auto buffers = m.read<Va>(msg + 16), count = Va(m.read<std::uint32_t>(msg + 24));
+        const auto address = m.read<Va>(msg);
+        Va result;
+        unsigned error;
+        if (name == "WSARecvMsg") {
+            // (socket, msg, bytes*, overlapped, completion)
+            const std::array<Va,9> args{c.arg(0),buffers,count,c.arg(2),msg + 48,address,address ? msg + 8 : 0,
+                                        c.arg(3),c.arg(4)};
+            Call proxy(m,args);
+            result = dispatch("WSARecvFrom",proxy);
+            error = proxy.error();
+            m.write<std::uint32_t>(msg + 32,0); // no control data on any outcome
+        } else {
+            // (socket, msg, flags, bytes*, overlapped, completion)
+            const std::array<Va,9> args{c.arg(0),buffers,count,c.arg(3),c.arg(2),address,
+                                        Va(m.read<std::uint32_t>(msg + 8)),c.arg(4),c.arg(5)};
+            Call proxy(m,args);
+            result = dispatch("WSASendTo",proxy);
+            error = proxy.error();
+        }
+        c.error(error);
+        return result;
+    }
+
+    // WSAConnectByName(socket, node, service, local length*, local address,
+    // remote length*, remote address, timeout, reserved): resolve the name
+    // and connect to the first address that accepts. The local address is
+    // reported without its port, as Windows does.
+    Va connect_by_name(Name name, Call& c) {
+        auto& m = c.memory;
+        if (!c.arg(1) || !c.arg(2) || c.arg(8)) { c.error(10022); return 0; } // WSAEINVAL
+        const bool wide = name.back() == 'W';
+        const auto scratch = vm.allocate(4096, true);
+        if (!scratch) { c.error(10055); return 0; }
+        struct Release { VirtualMemory& vm; Va at; ~Release() { vm.release(at); } } release{vm, scratch};
+        // ADDRINFO hints: TCP over any family.
+        m.write<std::int32_t>(scratch + 8, 1);   // SOCK_STREAM
+        m.write<std::int32_t>(scratch + 12, 6);  // IPPROTO_TCP
+        const Va result = scratch + 64;
+        const std::array<Va,4> query{c.arg(1),c.arg(2),scratch,result};
+        Call resolve(m,query);
+        if (const auto code = Dword(dispatch(wide ? "GetAddrInfoW" : "getaddrinfo",resolve))) {
+            c.error(code);
+            return 0;
+        }
+        Dword error = 10060; // WSAETIMEDOUT when no address connects
+        bool connected = false;
+        for (Va entry = m.read<Va>(result); entry && !connected; entry = m.read<Va>(entry + 40)) {
+            const std::array<Va,3> args{c.arg(0),m.read<Va>(entry + 32),m.read<Va>(entry + 16)};
+            Call attempt(m,args);
+            connected = dispatch("connect",attempt) == 0;
+            if (!connected) error = attempt.error();
+            if (error == 10038) break; // WSAENOTSOCK
+        }
+        const std::array<Va,1> list{m.read<Va>(result)};
+        Call release_list(m,list);
+        dispatch(wide ? "FreeAddrInfoW" : "freeaddrinfo",release_list);
+        if (!connected) { c.error(error); return 0; }
+        auto report = [&](Name query, Va length, Va address, bool clear_port) {
+            if (!length) return true;
+            if (!address) {
+                // Only the required length is reported.
+                const std::array<Va,3> args{c.arg(0),scratch + 128,scratch + 256};
+                m.write<std::int32_t>(scratch + 256,128);
+                Call probe(m,args);
+                if (dispatch(query,probe)) return false;
+                m.write<Dword>(length,m.read<Dword>(scratch + 256));
+                return true;
+            }
+            const std::array<Va,3> args{c.arg(0),address,length};
+            Call fill(m,args);
+            if (dispatch(query,fill)) { c.error(fill.error()); return false; }
+            if (clear_port) m.write<std::uint16_t>(address + 2,0);
+            return true;
+        };
+        if (!report("getsockname",c.arg(3),c.arg(4),true) || !report("getpeername",c.arg(5),c.arg(6),false))
+            return 0;
+        c.error(0);
+        return 1;
+    }
+
+    // Name-space lookups: the query set must be present and sized; the
+    // service then has nothing to enumerate.
+    Va lookup_service(Name name, Call& c) {
+        auto& m = c.memory;
+        std::lock_guard lock(mutex);
+        if (name.starts_with("WSALookupServiceBegin")) {
+            // (WSAQUERYSET*, flags, HANDLE*)
+            if (!c.arg(0) || !c.arg(2)) { c.error(wsa_fault); return socket_error; }
+            if (m.read<Dword>(c.arg(0)) < 120) { c.error(10022); return socket_error; }
+            const auto handle = next_lookup++;
+            lookups.insert(handle);
+            m.write<Va>(c.arg(2),handle);
+            return 0;
+        }
+        if (name == "WSALookupServiceEnd") {
+            if (!lookups.erase(c.arg(0))) { c.error(6); return socket_error; }
+            return 0;
+        }
+        // WSALookupServiceNext(handle, flags, length*, results)
+        if (!lookups.contains(c.arg(0))) { c.error(6); return socket_error; }
+        c.error(10110); // WSA_E_NO_MORE
+        return socket_error;
+    }
+
     Va dispatch(Name name, Call& c) {
+        if (name == "WSARecvMsg" || name == "WSASendMsg") return message_call(name,c);
+        if (name.starts_with("WSAConnectByName")) return connect_by_name(name,c);
+        if (name.starts_with("WSALookupService")) return lookup_service(name,c);
         if (name == "WSAGetLastError") return c.error();
         if (name == "WSASetLastError") { c.error(static_cast<unsigned>(c.arg(0))); return 0; }
         if (name == "htons" || name == "ntohs") return __builtin_bswap16(static_cast<Word>(c.arg(0)));
@@ -381,11 +533,12 @@ struct SystemServices::Impl {
     RandomProviders random;
     EventProviders events;
     CertStores certificates;
+    SecurityPackages security;
     Interfaces interfaces;
     HttpSessions http;
 
     Impl(Files& files, VirtualMemory& vm, Memory& memory, Network network)
-        : files(files), vm(vm), winsock(memory,vm,network), certificates(vm), interfaces(vm,network),
+        : files(files), vm(vm), winsock(memory,vm,network), certificates(vm,files), security(vm), interfaces(vm,network),
           http(network) {}
 };
 
@@ -398,7 +551,7 @@ void SystemServices::request_stop() {
 }
 Network SystemServices::network() const { return impl_->winsock.network; }
 void SystemServices::bind_network(HostSockets::Hooks hooks) {
-    impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event);
+    impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event,hooks.post,hooks.service);
     if (impl_->winsock.host) impl_->winsock.host->bind(std::move(hooks));
 }
 bool SystemServices::owns_socket(Va handle) {
@@ -471,7 +624,7 @@ bool SystemServices::supports(Name name) {
            name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
            RandomProviders::supports(name) || EventProviders::supports(name) || Winsock::supports(name) ||
-           CertStores::supports(name) || Interfaces::supports(name) || HttpSessions::supports(name);
+           CertStores::supports(name) || SecurityPackages::supports(name) || Interfaces::supports(name) || HttpSessions::supports(name);
 }
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
@@ -489,6 +642,8 @@ std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va 
         catch (const MemoryFault&) { return access_fault; }
     }
     if (library == "crypt32.dll" && CertStores::supports(name)) return impl_->certificates.dispatch(name, c);
+    if ((library == "secur32.dll" || library == "sspicli.dll") && SecurityPackages::supports(name))
+        return impl_->security.dispatch(name, c);
     if ((library == "wininet.dll" || library == "winhttp.dll") && HttpSessions::supports(name))
         return impl_->http.dispatch(name, c);
     if ((library == "iphlpapi.dll" || library == "sensapi.dll") && Interfaces::supports(name))
