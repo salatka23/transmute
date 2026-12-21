@@ -11,6 +11,7 @@ the services it called) and the number of frames it presented.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,9 @@ CASES = {
     # name: (relative exe, arguments, seconds)
     "godot-headless": ("godot/Godot_v4.3-stable_win64_console.exe", ["--headless", "--version"], 60),
     "godot-gl": ("godot/Godot_v4.3-stable_win64.exe", ["--rendering-driver", "opengl3", "--project-manager"], 90),
+    # A 3D scene through the GL compatibility renderer: tests/win64/corpus/godot-glprobe.
+    "godot-gl-scene": ("godot/Godot_v4.3-stable_win64.exe", ["--rendering-driver", "opengl3", "--path",
+        "C:\\Apps\\godot\\glprobe", "--quit-after", "120"], 120),
     "godot-vulkan": ("godot/Godot_v4.3-stable_win64.exe", ["--rendering-driver", "vulkan", "--project-manager"], 90),
     "godot-d3d12": ("godot/Godot_v4.3-stable_win64.exe", ["--rendering-driver", "d3d12", "--project-manager"], 90),
     "gzdoom-gl": ("gzdoom/gzdoom.exe", ["-iwad", "freedoom1.wad", "+vid_preferbackend", "0", "-nosound"], 90),
@@ -47,24 +51,59 @@ API_MARKERS = [
 ]
 
 
+# Programs that end themselves get no scripted close.
+SELF_QUITTING = {"godot-gl-scene", "godot-headless", "blender-version", "blender-cycles"}
+
+
+def frame_summary(directory):
+    """Size and dominant colors of the last captured frame (PPM)."""
+    frames = sorted(Path(directory).glob("*.ppm"))
+    if not frames:
+        return None
+    data = frames[-1].read_bytes()
+    header, rest = data.split(b"\n", 1)
+    dims, rest = rest.split(b"\n", 1)
+    _, pixels = rest.split(b"\n", 1)
+    width, height = map(int, dims.split())
+    counts = {}
+    for i in range(0, len(pixels), 3):
+        key = pixels[i:i + 3]
+        counts[key] = counts.get(key, 0) + 1
+    total = width * height
+    top = sorted(counts.items(), key=lambda kv: -kv[1])[:3]
+    return {"file": frames[-1].name, "size": [width, height], "colors": len(counts),
+            "top": [["#" + k.hex(), round(v / total, 3)] for k, v in top]}
+
+
 def run(runner, prefix, name, trace):
     exe, args, limit = CASES[name]
+    if name == "godot-gl-scene":
+        probe = Path(prefix) / "Apps" / "godot" / "glprobe"
+        probe.mkdir(parents=True, exist_ok=True)
+        for item in (Path(__file__).parent / "godot-glprobe").iterdir():
+            shutil.copy(item, probe / item.name)
     with tempfile.TemporaryDirectory() as scratch:
         events = Path(scratch) / "events"
         events.write_text("main close\n")
+        capture = Path(scratch) / "frames"
+        capture.mkdir()
         cmd = [runner, "--engine", "jit", "--stats", "--prefix", prefix, "--cwd",
-               "C:\\Apps\\" + exe.split("/")[0], "--events", str(events)]
+               "C:\\Apps\\" + exe.split("/")[0]]
+        if name not in SELF_QUITTING:
+            cmd += ["--events", str(events)]
         if trace:
             cmd.append("--trace")
         cmd += [str(Path(prefix) / "Apps" / exe), *args]
         start = time.time()
         try:
             limit = int(os.environ.get("GAMES_LIMIT", limit))
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+            env = dict(os.environ, TRANSMUTE_CAPTURE_DIR=str(capture))
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit, env=env)
             code, out, err = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
             code, out, err = "timeout", e.stdout or b"", e.stderr or b""
         elapsed = time.time() - start
+        frame = frame_summary(capture)
     text = err.decode("utf-8", "replace")
     # The runner reports the stopping reason on the last line before stats.
     lines = [l for l in text.splitlines() if l.strip() and not l.startswith('{"host"')]
@@ -79,7 +118,7 @@ def run(runner, prefix, name, trace):
                 pass
     return {"name": name, "code": code, "seconds": round(elapsed, 1), "first": first, "apis": apis,
             "presents": stats.get("presents", stats.get("gpu_presents")),
-            "services": stats.get("services"), "windows": stats.get("windows"),
+            "services": stats.get("services"), "windows": stats.get("windows"), "frame": frame,
             "stdout": out.decode("utf-8", "replace")[-300:]}
 
 
