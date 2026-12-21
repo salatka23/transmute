@@ -4,6 +4,7 @@
 #include "win64/gui/gui.hpp"
 #include "win64/gui/dwrite.hpp"
 #include "win64/gui/d2d.hpp"
+#include "win64/gui/gdiplus.hpp"
 #include "win64/graphics/graphics.hpp"
 #include "win64/graphics/gl.hpp"
 #include "win64/graphics/devices.hpp"
@@ -96,6 +97,7 @@ public:
         return result;
     }
     Va live_d2d_objects() const { return d2d_.live_objects(); }
+    Va live_gdiplus_objects() const { return gdiplus_.live_objects(); }
     Va live_dwrite_objects() const { return dwrite_.live_objects(); }
     GuiStats gui_statistics() const { return gui_.statistics(); }
     std::size_t pending_events() const { return gui_.pending_script(); }
@@ -153,6 +155,7 @@ private:
     Devices devices_{vm_};
     DirectWrite dwrite_{memory_,vm_};
     Direct2D d2d_{memory_,vm_,gui_,dwrite_};
+    GdiPlus gdiplus_{memory_,vm_,gui_,files_};
     Clipboard clipboard_{vm_,gui_};
     Com com_{vm_,gui_,&registry_,&files_};
     Digests digests_;

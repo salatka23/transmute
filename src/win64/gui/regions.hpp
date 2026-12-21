@@ -3,7 +3,10 @@
 #include "win64/gui/offscreen.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace transmute::win64::regions {
@@ -128,6 +131,112 @@ inline Region combine(const Region& a, const Region& b, unsigned mode) {
         }
     }
     return result;
+}
+
+// Shapes are sampled at pixel centres: pixel (x, y) belongs to a shape
+// when (x + 0.5, y + 0.5) lies inside it. Rows are normalized into the
+// same coalesced band form that combine produces.
+// `rows` are one pixel high, ordered by row and then by left edge.
+inline Region normalized(const Region& rows) {
+    Region result, row;
+    std::size_t previous = 0;
+    for (std::size_t i = 0; i < rows.size();) {
+        const int top = rows[i].top;
+        row.clear();
+        for (; i < rows.size() && rows[i].top == top; ++i) {
+            if (!row.empty() && rows[i].left <= row.back().right) row.back().right = std::max(row.back().right, rows[i].right);
+            else row.push_back(rows[i]);
+        }
+        bool extend = !result.empty() && result.size() - previous == row.size() && result.back().bottom == top;
+        for (std::size_t j = 0; extend && j < row.size(); ++j)
+            extend = result[previous + j].left == row[j].left && result[previous + j].right == row[j].right;
+        if (extend) {
+            for (std::size_t j = previous; j < result.size(); ++j) result[j].bottom = top + 1;
+        } else {
+            if (result.size() + row.size() > 8192) throw Limit{};
+            previous = result.size();
+            result.insert(result.end(), row.begin(), row.end());
+        }
+    }
+    return result;
+}
+
+inline Region ellipse(Rect r) {
+    Region rows;
+    if (r.right - r.left < 1 || r.bottom - r.top < 1) return rows;
+    const double cx = (double(r.left) + r.right) / 2, cy = (double(r.top) + r.bottom) / 2;
+    const double rx = (double(r.right) - r.left) / 2, ry = (double(r.bottom) - r.top) / 2;
+    for (int y = r.top; y < r.bottom; ++y) {
+        const double dy = (y + .5 - cy) / ry;
+        if (dy * dy > 1) continue;
+        const double half = rx * std::sqrt(1 - dy * dy);
+        const int left = int(std::ceil(cx - half - .5)), right = int(std::floor(cx + half - .5)) + 1;
+        if (left < right) rows.push_back({left, y, right, y + 1});
+    }
+    return normalized(rows);
+}
+
+inline Region round_rect(Rect r, int corner_width, int corner_height) {
+    Region rows;
+    if (r.right - r.left < 1 || r.bottom - r.top < 1) return rows;
+    const double rx = std::min(std::abs(corner_width) / 2., (double(r.right) - r.left) / 2);
+    const double ry = std::min(std::abs(corner_height) / 2., (double(r.bottom) - r.top) / 2);
+    if (rx < 1 || ry < 1) return rectangle(r);
+    for (int y = r.top; y < r.bottom; ++y) {
+        const double yc = y + .5;
+        double inset = 0;
+        double dy = 0;
+        if (yc < r.top + ry) dy = (r.top + ry - yc) / ry;
+        else if (yc > r.bottom - ry) dy = (yc - (r.bottom - ry)) / ry;
+        if (dy > 1) continue;
+        if (dy > 0) inset = rx - rx * std::sqrt(1 - dy * dy);
+        const int left = int(std::ceil(r.left + inset - .5)), right = int(std::floor(r.right - inset - .5)) + 1;
+        if (left < right) rows.push_back({left, y, right, y + 1});
+    }
+    return normalized(rows);
+}
+
+// Polygons with ALTERNATE (even-odd) or WINDING fill. Each element of
+// `counts` is the number of vertices of one closed polygon.
+inline Region polygon(std::span<const std::pair<double, double>> points, std::span<const int> counts, bool winding) {
+    struct Edge { double x0, y0, x1, y1; int direction; };
+    std::vector<Edge> edges;
+    double top = 1e300, bottom = -1e300;
+    std::size_t start = 0;
+    for (int count : counts) {
+        if (count < 2 || start + count > points.size()) throw Limit{};
+        for (int i = 0; i < count; ++i) {
+            auto a = points[start + i], b = points[start + (i + 1) % count];
+            top = std::min(top, a.second);
+            bottom = std::max(bottom, a.second);
+            if (a.second == b.second) continue;
+            edges.push_back(a.second < b.second ? Edge{a.first, a.second, b.first, b.second, 1}
+                                                : Edge{b.first, b.second, a.first, a.second, -1});
+        }
+        start += count;
+    }
+    Region rows;
+    if (edges.empty()) return rows;
+    const int first = int(std::floor(top)), last = int(std::ceil(bottom));
+    if (std::int64_t(last) - first > (1 << 16)) throw Limit{};
+    std::vector<std::pair<double, int>> crossings;
+    for (int y = first; y < last; ++y) {
+        const double yc = y + .5;
+        crossings.clear();
+        for (const auto& e : edges)
+            if (e.y0 <= yc && yc < e.y1)
+                crossings.emplace_back(e.x0 + (yc - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0), e.direction);
+        std::ranges::sort(crossings);
+        int inside = 0;
+        for (std::size_t i = 0; i + 1 < crossings.size(); ++i) {
+            inside += winding ? crossings[i].second : 1;
+            if (winding ? inside == 0 : !(inside & 1)) continue;
+            const int left = int(std::ceil(crossings[i].first - .5)), right = int(std::ceil(crossings[i + 1].first - .5));
+            if (left < right) rows.push_back({left, y, right, y + 1});
+            if (rows.size() > (1u << 20)) throw Limit{};
+        }
+    }
+    return normalized(rows);
 }
 
 } // namespace transmute::win64::regions

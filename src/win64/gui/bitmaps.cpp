@@ -129,6 +129,43 @@ Image read_image(Memory& memory, Va bits, int width, int height, int depth,
     return image;
 }
 
+// A BITMAPINFO colour table (DIB_RGB_COLORS) as COLORREF values.
+std::vector<Color> color_table(Memory& memory, Va info_at, const Header& h) {
+    std::vector<Color> table;
+    if (h.depth > 8) return table;
+    const Word count = h.colors ? std::min<Word>(h.colors, 1u << h.depth) : 1u << h.depth;
+    for (Word i = 0; i < count; ++i) {
+        const auto quad = memory.read<Word>(info_at + h.size + 4 * i);
+        table.push_back(((quad >> 16) & 255) | (quad & 0xff00) | ((quad & 255) << 16));
+    }
+    return table;
+}
+
+void decode_indexed(std::span<Color> row, const Byte* p, int depth, const std::vector<Color>& table) {
+    const unsigned mask = (1u << depth) - 1;
+    for (unsigned x = 0; x < row.size(); ++x) {
+        const unsigned index = depth == 8 ? p[x] : (p[x * depth / 8] >> (8 - depth - (x * depth) % 8)) & mask;
+        row[x] = index < table.size() ? table[index] : 0;
+    }
+}
+
+// Any uncompressed 1, 4, 8, 24 or 32 bpp DIB, colour table included.
+Image read_dib(Memory& memory, Va info_at, Va bits) {
+    const auto h = memory.read<Header>(info_at);
+    check(h, true);
+    if (h.depth > 8) return read_image(memory, bits, h.width, h.height, h.depth);
+    const auto table = color_table(memory, info_at, h);
+    Image image(h.width, magnitude(h.height));
+    const auto pitch = stride(h.width, h.depth);
+    std::vector<Byte> row(std::size_t(pitch), 0);
+    for (int i = 0; i < image.height; ++i) {
+        memory.read(bits + Va(i) * Va(pitch), row.data(), row.size());
+        const auto y = h.height < 0 ? i : image.height - i - 1;
+        decode_indexed({&image.at(0, y), std::size_t(h.width)}, row.data(), h.depth, table);
+    }
+    return image;
+}
+
 struct Bitmap {
     Header info;
     Surface surface;
@@ -159,6 +196,57 @@ struct Bitmap {
     // The usual GDI surface is opaque. Preserve the fourth byte for
     // per-pixel alpha operations, in the guest DIB or a private DDB plane.
     std::vector<Byte> alpha;
+    // A 1, 4 or 8 bpp DIB section's colour table, as COLORREF values.
+    std::vector<Color> palette;
+    std::map<Color, Byte> nearest_cache;
+
+    Byte nearest(Color color) {
+        color &= 0xffffff;
+        if (auto it = nearest_cache.find(color); it != nearest_cache.end()) return it->second;
+        Byte best = 0;
+        long distance = std::numeric_limits<long>::max();
+        for (std::size_t i = 0; i < palette.size(); ++i) {
+            long d = 0;
+            for (int shift : {0, 8, 16}) {
+                const long delta = long((palette[i] >> shift) & 255) - long((color >> shift) & 255);
+                d += delta * delta;
+            }
+            if (d < distance) { distance = d; best = Byte(i); }
+        }
+        if (nearest_cache.size() > 4096) nearest_cache.clear();
+        nearest_cache.emplace(color, best);
+        return best;
+    }
+
+    // Paletted rows are converted whole: pixels below a byte share bytes.
+    void sync_paletted(Rect r, bool store) {
+        const int width = info.width, depth = info.depth, pitch = stride(width, depth);
+        const unsigned mask = (1u << depth) - 1;
+        std::vector<Color> colors(std::size_t(width), 0);
+        std::vector<Byte> row(std::size_t(pitch), 0);
+        for (int y = r.top; y < r.bottom; ++y) {
+            const auto at = bits + Va(info.height < 0 ? y : info.height - y - 1) * Va(pitch);
+            const Rect line{0, y, width, y + 1};
+            if (store) {
+                surface.read(line, colors);
+                std::ranges::fill(row, Byte{});
+                for (int x = 0; x < width; ++x) {
+                    const unsigned index = nearest(colors[std::size_t(x)]);
+                    if (depth == 8) row[std::size_t(x)] = Byte(index);
+                    else row[std::size_t(x * depth / 8)] |= Byte(index << (8 - depth - (x * depth) % 8));
+                }
+                memory->write(at, row.data(), row.size());
+            } else {
+                memory->read(at, row.data(), row.size());
+                for (int x = 0; x < width; ++x) {
+                    const unsigned index = depth == 8 ? row[std::size_t(x)]
+                        : (row[std::size_t(x * depth / 8)] >> (8 - depth - (x * depth) % 8)) & mask;
+                    colors[std::size_t(x)] = index < palette.size() ? palette[index] : 0;
+                }
+                surface.write(line, colors);
+            }
+        }
+    }
 
     Va address(int x, int y) const {
         const auto row = info.height < 0 ? y : info.height - y - 1;
@@ -200,6 +288,11 @@ struct Bitmap {
     }
 
     void sync(Rect requested, bool store) {
+        if (bits && !palette.empty()) {
+            const auto r = cut(requested, surface.area());
+            if (!r.empty()) sync_paletted(r, store);
+            return;
+        }
         if (!bits && (!store || alpha.empty())) return;
         auto r = cut(requested, surface.area());
         if (r.empty()) return;
@@ -233,6 +326,7 @@ struct ImageList {
     std::vector<Image> images;
     std::map<int, std::pair<Va, Va>> views;
     bool system{};
+    Color background{0xffffffff}; // CLR_NONE
 };
 
 // Original 16-unit silhouettes in guest COLORREF order. Both list sizes
@@ -431,9 +525,15 @@ struct Bitmaps::Impl {
         if (!c.arg(1) || c.arg(2) || c.arg(4) || Word(c.arg(5))) throw Invalid{};
         if (c.arg(0)) target(dc, c.arg(0));
         auto h = c.memory.read<Header>(c.arg(1));
-        check(h);
+        check(h, true);
+        auto table = color_table(c.memory, c.arg(1), h);
         auto id = create(h, nullptr, &c.memory);
-        c.memory.write(c.arg(3), object(id).bits);
+        auto& section = object(id);
+        if (!table.empty()) {
+            section.palette = std::move(table);
+            section.sync(section.surface.area(), false);
+        }
+        c.memory.write(c.arg(3), section.bits);
         return id;
     }
 
@@ -484,7 +584,9 @@ struct Bitmaps::Impl {
                         }
                         src = mixed;
                     }
-                    pixel = raster(rop, dst.brush, src, pixel);
+                    const auto brush = dst.brush_at(i, j);
+                    if (!brush) continue;
+                    pixel = raster(rop, *brush, src, pixel);
                 }
                 dst.surface->write(line, row);
             }
@@ -587,13 +689,13 @@ struct Bitmaps::Impl {
         if (name == "StretchDIBits") {
             if (Word(c.arg(11)) || !c.arg(10)) throw Invalid{};
             const auto info = c.memory.read<Header>(c.arg(10));
-            check(info);
+            check(info, true);
             const auto sw = int(c.arg(7)), sh = int(c.arg(8));
             auto src = rectangle(int(c.arg(5)), int(c.arg(6)), sw, sh);
             if (sw < 0 || sh < 0 || src.left < 0 || src.top < 0 ||
                 src.right > info.width || src.bottom > magnitude(info.height)) throw Invalid{};
             const int top = info.height < 0 ? src.top : info.height - src.bottom;
-            auto all = read_image(c.memory, c.arg(9), info.width, info.height, info.depth);
+            auto all = read_dib(c.memory, c.arg(10), c.arg(9));
             Image image(sw, sh);
             for (int row = 0; row < sh; ++row)
                 std::copy_n(&all.at(src.left, top + row), sw, &image.at(0, row));
@@ -614,7 +716,8 @@ struct Bitmaps::Impl {
             c.memory.write(c.arg(5), output);
             return 1;
         }
-        check(info);
+        check(info, !get);
+        const auto table = color_table(c.memory, c.arg(5), info);
         const Word start = Word(c.arg(2));
         if (!c.arg(4) || start >= Word(area.bottom) || info.width != area.right ||
             magnitude(info.height) != area.bottom) throw Invalid{};
@@ -632,7 +735,8 @@ struct Bitmaps::Impl {
                 c.memory.write(c.arg(4) + i * pitch, data.data(), data.size());
             } else {
                 c.memory.read(c.arg(4) + i * pitch, data.data(), data.size());
-                decode(colors, data.data(), info.depth, true);
+                if (info.depth <= 8) decode_indexed(colors, data.data(), info.depth, table);
+                else decode(colors, data.data(), info.depth, true);
                 bm.blend_row(line, colors, true);
             }
         }
@@ -1042,6 +1146,528 @@ struct Bitmaps::Impl {
         return 1;
     }
 
+    static bool extra(std::string_view name) {
+        constexpr std::string_view names[]{
+            "GetBitmapBits", "SetBitmapBits", "CreateBitmapIndirect", "GetDIBColorTable", "SetDIBColorTable",
+            "CreateIconFromResourceEx", "CreateIconFromResource", "CreateCursor", "CreateIcon", "CopyImage",
+            "ImageList_Copy", "ImageList_DrawEx", "ImageList_DrawIndirect", "ImageList_Replace",
+            "ImageList_SetBkColor", "ImageList_GetBkColor", "ImageList_SetImageCount", "ImageList_SetDragCursorImage",
+            "CreateDIBitmap", "GradientFill", "GdiGradientFill", "MaskBlt", "TransparentBlt", "GdiTransparentBlt",
+            "ExtFloodFill", "FloodFill", "SetDIBitsToDevice"};
+        return std::ranges::find(names, name) != std::end(names);
+    }
+
+    Va new_icon(Image image, std::optional<std::pair<Word, Word>> hotspot) {
+        auto id = handle();
+        icons.emplace(id, std::move(image));
+        if (hotspot) hotspots[id] = *hotspot;
+        return id;
+    }
+
+    // An image-list entry drawn at (x, y) with optional size, source
+    // offset, background and ILD_* style.
+    void draw_entry(Target dst, const ImageList& list, int index, int x, int y, int cx, int cy, int ox, int oy,
+                    Color background, Color foreground, Word style) {
+        Image image = list.images.at(std::size_t(index));
+        if (ox || oy) {
+            Image part(std::max(1, image.width - ox), std::max(1, image.height - oy));
+            for (int py = 0; py < part.height; ++py)
+                for (int px = 0; px < part.width; ++px)
+                    part.at(px, py) = px + ox < image.width && py + oy < image.height ? image.at(px + ox, py + oy) : transparent;
+            image = std::move(part);
+        }
+        if (style & 0x10) { // ILD_MASK: black where opaque, white where transparent
+            for (auto& color : image.colors) color = color == transparent ? white : 0;
+        } else if (style & 6) { // ILD_BLEND25 or ILD_BLEND50 with the foreground colour
+            const Color tint = foreground == 0xff000000 || foreground == 0xffffffff ? 0xd77800 : foreground;
+            const unsigned share = style & 4 ? 128 : 64;
+            for (auto& color : image.colors) {
+                if (color == transparent) continue;
+                Color mixed = 0;
+                for (int shift : {0, 8, 16}) {
+                    const unsigned a = (color >> shift) & 255, b = (tint >> shift) & 255;
+                    mixed |= ((a * (256 - share) + b * share) >> 8) << shift;
+                }
+                color = mixed;
+            }
+        }
+        const int width = cx ? cx : image.width, height = cy ? cy : image.height;
+        if (background == 0xff000000) background = list.background; // CLR_DEFAULT
+        if (!(style & 1) && background != 0xffffffff && (list.flags & 1)) // not ILD_TRANSPARENT
+            for (auto& color : image.colors) if (color == transparent) color = background & 0xffffff;
+        if (width != image.width || height != image.height) image = scale(image, width, height);
+        draw(dst, x, y, width, height, &image);
+    }
+
+    void discard(Va id) {
+        auto found = objects.find(id);
+        if (found == objects.end()) return;
+        if (found->second.bits) found->second.memory->unmap(found->second.bits, found->second.size);
+        objects.erase(found);
+    }
+
+    Va extras(std::string_view name, Call& c, const Lookup& dc) {
+        if (name == "ExtFloodFill" || name == "FloodFill") {
+            // (dc, x, y, colour[, FLOODFILLBORDER 0 / FLOODFILLSURFACE 1])
+            const Word type = name == "FloodFill" ? 0 : Word(c.arg(4));
+            if (type > 1) throw Invalid{};
+            auto dst = target(dc, c.arg(0));
+            const auto start = device(dst, int(c.arg(1)), int(c.arg(2)));
+            const Color key = Color(c.arg(3)) & 0xffffff;
+            const auto bounds = dst.surface->area();
+            auto visible = [&](int x, int y) {
+                if (!bounds.contains(x, y)) return false;
+                return std::ranges::any_of(dst.clip, [&](Rect r) { return r.contains(x, y); });
+            };
+            if (!visible(start.x, start.y)) return 0;
+            Rect box{bounds.right, bounds.bottom, bounds.left, bounds.top};
+            for (auto r : dst.clip) {
+                const auto part = cut(r, bounds);
+                if (part.empty()) continue;
+                box = {std::min(box.left, part.left), std::min(box.top, part.top),
+                       std::max(box.right, part.right), std::max(box.bottom, part.bottom)};
+            }
+            sync(dst.bitmap, box, false);
+            const int w = box.right - box.left, h = box.bottom - box.top;
+            std::vector<Color> pixels(std::size_t(w) * std::size_t(h));
+            dst.surface->read(box, pixels);
+            auto at = [&](int x, int y) -> Color& { return pixels[std::size_t(y - box.top) * std::size_t(w) + std::size_t(x - box.left)]; };
+            auto inside = [&](Color color) { return type == 0 ? (color & 0xffffff) != key : (color & 0xffffff) == key; };
+            if (!inside(at(start.x, start.y))) return 0;
+            std::vector<bool> seen(pixels.size());
+            std::vector<Point> pending{start}, filled;
+            seen[std::size_t(start.y - box.top) * std::size_t(w) + std::size_t(start.x - box.left)] = true;
+            while (!pending.empty()) {
+                const auto p = pending.back();
+                pending.pop_back();
+                filled.push_back(p);
+                const Point next[]{{p.x + 1, p.y}, {p.x - 1, p.y}, {p.x, p.y + 1}, {p.x, p.y - 1}};
+                for (auto q : next) {
+                    if (q.x < box.left || q.y < box.top || q.x >= box.right || q.y >= box.bottom) continue;
+                    const auto index = std::size_t(q.y - box.top) * std::size_t(w) + std::size_t(q.x - box.left);
+                    if (seen[index] || !visible(q.x, q.y) || !inside(pixels[index])) continue;
+                    seen[index] = true;
+                    pending.push_back(q);
+                }
+            }
+            if (dst.hollow) return 1;
+            for (auto p : filled)
+                if (const auto brush = dst.brush_at(p.x, p.y)) at(p.x, p.y) = *brush & 0xffffff;
+            dst.surface->write(box, pixels);
+            sync(dst.bitmap, box, true);
+            return 1;
+        }
+        if (name == "SetDIBitsToDevice") {
+            // (dc, x, y, w, h, source x, source y, first scan, scans, bits, info, usage).
+            // The bits hold only the given scans; source y counts from the
+            // DIB's lower-left corner when it is bottom-up.
+            if (!c.arg(9) || !c.arg(10) || Word(c.arg(11))) throw Invalid{};
+            auto dst = target(dc, c.arg(0));
+            auto header = c.memory.read<Header>(c.arg(10));
+            check(header, true);
+            const int width = int(c.arg(3)), height = int(c.arg(4)), sx = int(c.arg(5)), sy = int(c.arg(6));
+            const int first = int(Word(c.arg(7)));
+            const int total = magnitude(header.height);
+            const int scans = std::min(int(Word(c.arg(8))), total - std::min(first, total));
+            if (!valid(width, height) || scans <= 0) return 0;
+            const bool bottom_up = header.height > 0;
+            const auto table = color_table(c.memory, c.arg(10), header);
+            const int pitch = stride(header.width, header.depth);
+            std::vector<Byte> row(std::size_t(pitch), 0);
+            std::vector<Color> colors(std::size_t(header.width), 0);
+            Image image(width, height);
+            std::ranges::fill(image.colors, transparent);
+            for (int k = 0; k < scans; ++k) {
+                const int scan = first + k; // counted from the bottom (bottom-up) or the top
+                const int offset = scan - sy;
+                if (offset < 0 || offset >= height) continue;
+                const int y = bottom_up ? height - 1 - offset : offset;
+                c.memory.read(c.arg(9) + Va(k) * Va(pitch), row.data(), row.size());
+                if (header.depth <= 8) decode_indexed(colors, row.data(), header.depth, table);
+                else decode(colors, row.data(), header.depth);
+                for (int x = 0; x < width; ++x)
+                    if (sx + x >= 0 && sx + x < header.width) image.at(x, y) = colors[std::size_t(sx + x)] & 0xffffff;
+            }
+            draw(dst, int(c.arg(1)), int(c.arg(2)), width, height, &image);
+            return Va(scans);
+        }
+        if (name == "CreateDIBitmap") {
+            // (dc, header, CBM_INIT 4, bits, info, usage)
+            if (!c.arg(1)) throw Invalid{};
+            const auto h = c.memory.read<Header>(c.arg(1));
+            if (h.size < 40) throw Invalid{};
+            const Va make[]{c.arg(0), Va(Word(h.width)), Va(Word(magnitude(h.height)))};
+            Call create_call(c.memory, make);
+            Va id = c.arg(0) ? allocate("CreateCompatibleBitmap", create_call, dc)
+                             : create({40, h.width, magnitude(h.height), 1, 1}); // no DC: monochrome
+            if (Word(c.arg(2)) & 4) {
+                if (!c.arg(3) || !c.arg(4) || Word(c.arg(5))) { discard(id); throw Invalid{}; }
+                const auto image = read_dib(c.memory, c.arg(4), c.arg(3));
+                auto& bm = object(id);
+                if (image.width != bm.info.width || image.height != magnitude(bm.info.height)) {
+                    discard(id);
+                    throw Invalid{};
+                }
+                auto colors = image.colors;
+                if (bm.info.depth == 1)
+                    for (auto& color : colors) {
+                        unsigned sum = (color & 255) + ((color >> 8) & 255) + ((color >> 16) & 255);
+                        color = sum >= 384 ? white : 0;
+                    }
+                bm.surface.write(bm.surface.area(), colors);
+                bm.sync(bm.surface.area(), true);
+            }
+            return id;
+        }
+        if (name.ends_with("GradientFill")) {
+            // (dc, TRIVERTEX[], count, mesh, count, mode): RECT_H 0, RECT_V 1, TRIANGLE 2
+            const Word vertex_count = Word(c.arg(2)), mesh_count = Word(c.arg(4)), mode = Word(c.arg(5));
+            if (!c.arg(1) || !c.arg(3) || mode > 2 || vertex_count > 65536 || mesh_count > 65536) throw Invalid{};
+            struct Vertex { int x, y; std::uint16_t red, green, blue, alpha; };
+            static_assert(sizeof(Vertex) == 16);
+            std::vector<Vertex> vertices(vertex_count);
+            for (Word i = 0; i < vertex_count; ++i) vertices[i] = c.memory.read<Vertex>(c.arg(1) + 16 * i);
+            auto vertex = [&](Word index) -> const Vertex& {
+                if (index >= vertex_count) throw Invalid{};
+                return vertices[index];
+            };
+            auto channel = [](double value) { return Color(std::clamp(int(value / 256.0 + 0.5), 0, 255)); };
+            auto rgb = [&](double r, double g, double b) { return channel(r) | channel(g) << 8 | channel(b) << 16; };
+            auto dst = target(dc, c.arg(0));
+            for (Word m = 0; m < mesh_count; ++m) {
+                if (mode < 2) {
+                    const auto& a = vertex(c.memory.read<Word>(c.arg(3) + 8 * m));
+                    const auto& b = vertex(c.memory.read<Word>(c.arg(3) + 8 * m + 4));
+                    const int left = std::min(a.x, b.x), right = std::max(a.x, b.x);
+                    const int top = std::min(a.y, b.y), bottom = std::max(a.y, b.y);
+                    if (left == right || top == bottom || !valid(right - left, bottom - top)) continue;
+                    // Colours run from the upper-left vertex to the lower-right one.
+                    const auto& first = (mode == 0 ? a.x <= b.x : a.y <= b.y) ? a : b;
+                    const auto& last = &first == &a ? b : a;
+                    Image image(right - left, bottom - top);
+                    const int span = mode == 0 ? right - left : bottom - top;
+                    for (int y = 0; y < image.height; ++y)
+                        for (int x = 0; x < image.width; ++x) {
+                            const double t = span > 1 ? double(mode == 0 ? x : y) / double(span - 1) : 0;
+                            image.at(x, y) = rgb(first.red + (last.red - first.red) * t,
+                                                 first.green + (last.green - first.green) * t,
+                                                 first.blue + (last.blue - first.blue) * t);
+                        }
+                    draw(dst, left, top, image.width, image.height, &image);
+                    continue;
+                }
+                const auto& p = vertex(c.memory.read<Word>(c.arg(3) + 12 * m));
+                const auto& q = vertex(c.memory.read<Word>(c.arg(3) + 12 * m + 4));
+                const auto& r = vertex(c.memory.read<Word>(c.arg(3) + 12 * m + 8));
+                const int left = std::min({p.x, q.x, r.x}), right = std::max({p.x, q.x, r.x}) + 1;
+                const int top = std::min({p.y, q.y, r.y}), bottom = std::max({p.y, q.y, r.y}) + 1;
+                const double area = double(q.x - p.x) * (r.y - p.y) - double(r.x - p.x) * (q.y - p.y);
+                if (area == 0 || !valid(right - left, bottom - top)) continue;
+                Image image(right - left, bottom - top);
+                for (int y = 0; y < image.height; ++y)
+                    for (int x = 0; x < image.width; ++x) {
+                        const double px = left + x, py = top + y;
+                        const double u = ((q.x - px) * (r.y - py) - (r.x - px) * (q.y - py)) / area;
+                        const double v = ((r.x - px) * (p.y - py) - (p.x - px) * (r.y - py)) / area;
+                        const double w = 1 - u - v;
+                        if (u < -1e-9 || v < -1e-9 || w < -1e-9) { image.at(x, y) = transparent; continue; }
+                        image.at(x, y) = rgb(u * p.red + v * q.red + w * r.red, u * p.green + v * q.green + w * r.green,
+                                             u * p.blue + v * q.blue + w * r.blue);
+                    }
+                draw(dst, left, top, image.width, image.height, &image);
+            }
+            return 1;
+        }
+        if (name.ends_with("TransparentBlt")) {
+            // (dst, x, y, w, h, src, x, y, w, h, transparent colour)
+            auto dst = target(dc, c.arg(0));
+            auto src = target(dc, c.arg(5));
+            const int w = int(c.arg(3)), h = int(c.arg(4)), sw = int(c.arg(8)), sh = int(c.arg(9));
+            if (!valid(w, h) || !valid(sw, sh)) throw Invalid{};
+            const auto origin = device(src, int(c.arg(6)), int(c.arg(7)));
+            const auto area = rectangle(origin.x, origin.y, sw, sh);
+            const auto bounds = src.surface->area();
+            if (area.left < 0 || area.top < 0 || area.right > bounds.right || area.bottom > bounds.bottom) throw Invalid{};
+            auto image = snapshot(*src.surface, src.bitmap, area);
+            const Color key = Color(c.arg(10)) & 0xffffff;
+            for (auto& color : image.colors) if ((color & 0xffffff) == key) color = transparent; else color &= 0xffffff;
+            draw(dst, int(c.arg(1)), int(c.arg(2)), w, h, &image);
+            return 1;
+        }
+        if (name == "MaskBlt") {
+            // (dst, x, y, w, h, src, sx, sy, mask, mx, my, MAKEROP4(fore, back))
+            const Word rop = Word(c.arg(11));
+            const Va fore = rop & 0xffffff, back = Va((rop >> 24) & 0xff) << 16;
+            auto blit_with = [&](Va code) {
+                const Va args[]{c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4), c.arg(5), c.arg(6), c.arg(7), code};
+                Call inner(c.memory, args);
+                return blit("BitBlt", inner, dc);
+            };
+            if (!c.arg(8)) return blit_with(fore);
+            auto& mask_bitmap = object(c.arg(8));
+            if (mask_bitmap.info.depth != 1) throw Invalid{};
+            auto dst = target(dc, c.arg(0));
+            const int w = int(c.arg(3)), h = int(c.arg(4)), mx = int(c.arg(9)), my = int(c.arg(10));
+            if (!valid(w, h)) throw Invalid{};
+            const auto at = device(dst, int(c.arg(1)), int(c.arg(2)));
+            const auto region = rectangle(at.x, at.y, w, h);
+            const auto clipped = cut(region, dst.surface->area());
+            if (clipped.empty()) return 1;
+            auto original = snapshot(*dst.surface, dst.bitmap, clipped);
+            auto restore = [&](const Image& image) {
+                Image copy = image;
+                for (auto& color : copy.colors) color &= 0xffffff;
+                dst.surface->write(clipped, copy.colors);
+                sync(dst.bitmap, clipped, true);
+            };
+            blit_with(back);
+            auto background = snapshot(*dst.surface, dst.bitmap, clipped);
+            restore(original);
+            blit_with(fore);
+            auto foreground = snapshot(*dst.surface, dst.bitmap, clipped);
+            auto mask = snapshot(c.arg(8));
+            Image result(clipped.right - clipped.left, clipped.bottom - clipped.top);
+            for (int y = 0; y < result.height; ++y)
+                for (int x = 0; x < result.width; ++x) {
+                    const int px = mx + (clipped.left - region.left) + x, py = my + (clipped.top - region.top) + y;
+                    const bool on = px >= 0 && py >= 0 && px < mask.width && py < mask.height && mask.at(px, py) != 0;
+                    result.at(x, y) = (on ? foreground : background).at(x, y);
+                }
+            restore(result);
+            return 1;
+        }
+        if (name == "GetBitmapBits" || name == "SetBitmapBits") {
+            // Device rows are top-down and WORD aligned at the bitmap depth.
+            auto& bm = object(c.arg(0));
+            const int w = bm.info.width, h = magnitude(bm.info.height), depth = bm.info.depth;
+            const auto pitch = stride(w, depth, 16);
+            const auto total = std::size_t(pitch) * std::size_t(h);
+            const auto count = std::min<std::size_t>(Word(c.arg(1)), total);
+            if (!c.arg(2)) return name == "GetBitmapBits" ? total : 0;
+            std::vector<Byte> bytes(total, 0);
+            std::vector<Color> row(static_cast<std::size_t>(w), Color{});
+            if (name == "GetBitmapBits") {
+                for (int y = 0; y < h; ++y) {
+                    bm.blend_row({0, y, w, y + 1}, row, false);
+                    if (depth == 1) {
+                        for (int x = 0; x < w; ++x)
+                            if ((row[std::size_t(x)] & 0xffffff) == white) bytes[std::size_t(y) * pitch + std::size_t(x / 8)] |= Byte(0x80 >> (x % 8));
+                    } else encode(bytes.data() + std::size_t(y) * pitch, row, depth);
+                }
+                c.memory.write(c.arg(2), bytes.data(), count);
+                return count;
+            }
+            c.memory.read(c.arg(2), bytes.data(), count);
+            for (int y = 0; y < h && std::size_t(y + 1) * pitch <= count; ++y) {
+                decode(row, bytes.data() + std::size_t(y) * pitch, depth, true);
+                bm.blend_row({0, y, w, y + 1}, row, true);
+            }
+            return count;
+        }
+        if (name == "CreateBitmapIndirect") {
+            // BITMAP { type, width, height, widthBytes, planes, bitsPixel, bits }
+            if (!c.arg(0)) throw Invalid{};
+            const auto at = c.arg(0);
+            const Va args[]{Va(c.memory.read<Word>(at + 4)), Va(c.memory.read<Word>(at + 8)),
+                            Va(c.memory.read<std::uint16_t>(at + 16)), Va(c.memory.read<std::uint16_t>(at + 18)),
+                            c.memory.read<Va>(at + 24)};
+            Call inner(c.memory, args);
+            return allocate("CreateBitmap", inner, dc);
+        }
+        if (name == "GetDIBColorTable" || name == "SetDIBColorTable") {
+            auto dst = target(dc, c.arg(0));
+            if (!dst.bitmap) return 0;
+            auto& bm = object(dst.bitmap);
+            const Word start = Word(c.arg(1)), count = Word(c.arg(2));
+            if (bm.palette.empty() || !c.arg(3) || start >= bm.palette.size()) return 0;
+            const Word n = std::min<Word>(count, Word(bm.palette.size()) - start);
+            for (Word i = 0; i < n; ++i) {
+                if (name == "GetDIBColorTable") {
+                    const auto color = bm.palette[start + i];
+                    c.memory.write<Word>(c.arg(3) + 4 * i, ((color >> 16) & 255) | (color & 0xff00) | ((color & 255) << 16));
+                } else {
+                    const auto quad = c.memory.read<Word>(c.arg(3) + 4 * i);
+                    bm.palette[start + i] = ((quad >> 16) & 255) | (quad & 0xff00) | ((quad & 255) << 16);
+                }
+            }
+            if (name == "SetDIBColorTable") {
+                bm.nearest_cache.clear();
+                bm.sync(bm.surface.area(), false); // the same indices now show the new colours
+            }
+            return n;
+        }
+        if (name == "CreateIconFromResourceEx" || name == "CreateIconFromResource") {
+            // (bits, size, icon, version[, cx, cy, flags]); cursor images
+            // begin with the hotspot as two WORDs.
+            const bool extended = name.ends_with("Ex");
+            Va data = c.arg(0);
+            Word size = Word(c.arg(1));
+            const bool is_icon = c.arg(2) != 0;
+            if (!data || size < 8) throw Invalid{};
+            std::optional<std::pair<Word, Word>> hotspot;
+            if (!is_icon) {
+                hotspot = std::pair{Word(c.memory.read<std::uint16_t>(data)), Word(c.memory.read<std::uint16_t>(data + 2))};
+                data += 4;
+                size -= 4;
+            }
+            icon::Entry entry{};
+            entry.bytes = size;
+            if (c.memory.read<Word>(data) == 0x474e5089) { // PNG: IHDR width and height
+                auto be = [&](Va at) {
+                    Word v = 0;
+                    for (int i = 0; i < 4; ++i) v = v << 8 | c.memory.read<Byte>(at + Va(i));
+                    return v;
+                };
+                entry.width = int(be(data + 16));
+                entry.height = int(be(data + 20));
+                entry.depth = 32;
+            } else {
+                entry.width = c.memory.read<int>(data + 4);
+                entry.height = c.memory.read<int>(data + 8) / 2;
+                entry.depth = c.memory.read<std::uint16_t>(data + 14);
+            }
+            auto pixels = icon::decode(c.memory, data, size, entry, true); // a 32-bit image may omit its AND mask
+            if (pixels.empty()) throw Invalid{13};
+            Image image(entry.width, entry.height);
+            image.colors = std::move(pixels);
+            int w = extended ? int(c.arg(4)) : 0, h = extended ? int(c.arg(5)) : 0;
+            const Word flags = extended ? Word(c.arg(6)) : 0;
+            if (flags & 0x40) { if (!w) w = 32; if (!h) h = 32; } // LR_DEFAULTSIZE
+            if ((w && w != image.width) || (h && h != image.height))
+                image = scale(image, w ? w : image.width, h ? h : image.height);
+            return new_icon(std::move(image), hotspot);
+        }
+        if (name == "CreateCursor" || name == "CreateIcon") {
+            // CreateCursor(instance, hot x, hot y, w, h, AND, XOR) and
+            // CreateIcon(instance, w, h, planes, bpp, AND, XOR). Planes are
+            // WORD-aligned rows; AND 1 with XOR 0 is transparent.
+            const bool cursor = name == "CreateCursor";
+            const int w = int(c.arg(cursor ? 3 : 1)), h = int(c.arg(cursor ? 4 : 2));
+            const int depth = cursor ? 1 : int(c.arg(4));
+            if (!cursor && Word(c.arg(3)) != 1) throw Invalid{};
+            if (!valid(w, h) || !c.arg(5) || !c.arg(6)) throw Invalid{};
+            auto and_plane = read_image(c.memory, c.arg(5), w, -h, 1, 16);
+            auto xor_plane = read_image(c.memory, c.arg(6), w, -h, depth, 16);
+            Image image(w, h);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const bool clear = and_plane.at(x, y) == white;
+                    const Color color = xor_plane.at(x, y) & 0xffffff;
+                    // AND 1 with XOR 1 inverts the screen; it is drawn black.
+                    image.at(x, y) = clear ? (color ? 0 : transparent) : color;
+                }
+            return new_icon(std::move(image), cursor ? std::optional{std::pair{Word(c.arg(1)), Word(c.arg(2))}} : std::nullopt);
+        }
+        if (name == "CopyImage") {
+            // (handle, IMAGE_BITMAP 0 / ICON 1 / CURSOR 2, cx, cy, flags)
+            const Word type = Word(c.arg(1)), flags = Word(c.arg(4));
+            const int w = int(c.arg(2)), h = int(c.arg(3));
+            if (type == 0) {
+                auto& bm = object(c.arg(0));
+                auto image = snapshot(c.arg(0));
+                const int width = w ? w : image.width, height = h ? h : image.height;
+                if ((flags & 4) && width == image.width && height == image.height) return c.arg(0); // LR_COPYRETURNORG
+                if (width != image.width || height != image.height) image = scale(image, width, height);
+                Header info = bm.info;
+                info.width = width;
+                info.height = bm.info.height < 0 ? -height : height;
+                const bool section = (flags & 0x2000) || bm.bits; // LR_CREATEDIBSECTION
+                const bool keep_palette = section && !bm.palette.empty();
+                if (!keep_palette && info.depth != 1 && info.depth < 24) info.depth = 32;
+                auto palette = keep_palette ? bm.palette : std::vector<Color>{};
+                auto id = create(info, nullptr, section ? &c.memory : nullptr);
+                auto& copy = object(id);
+                copy.palette = std::move(palette);
+                copy.surface.write(copy.surface.area(), image.colors);
+                copy.sync(copy.surface.area(), true);
+                if ((flags & 8) && !selected(c.arg(0)) && !object(c.arg(0)).stock) { // LR_COPYDELETEORG
+                    auto& original = object(c.arg(0));
+                    if (original.bits) original.memory->unmap(original.bits, original.size);
+                    objects.erase(c.arg(0));
+                }
+                return id;
+            }
+            if (type != 1 && type != 2) throw Invalid{};
+            auto it = icons.find(c.arg(0));
+            if (it == icons.end()) throw Invalid{1402};
+            Image image = it->second;
+            int width = w, height = h;
+            if (flags & 0x40) { if (!width) width = 32; if (!height) height = 32; }
+            if ((width && width != image.width) || (height && height != image.height))
+                image = scale(image, width ? width : image.width, height ? height : image.height);
+            std::optional<std::pair<Word, Word>> hotspot;
+            if (auto spot = hotspots.find(c.arg(0)); spot != hotspots.end()) hotspot = spot->second;
+            const auto id = new_icon(std::move(image), hotspot);
+            if (flags & 8) { icons.erase(c.arg(0)); hotspots.erase(c.arg(0)); }
+            return id;
+        }
+        if (name == "ImageList_DrawIndirect") {
+            // IMAGELISTDRAWPARAMS: size, list, index, dc, x, y, cx, cy,
+            // xBitmap, yBitmap, rgbBk, rgbFg, fStyle, ...
+            const auto p = c.arg(0);
+            if (!p) throw Invalid{};
+            const Word size = c.memory.read<Word>(p);
+            if (size != 72 && size != 88) throw Invalid{};
+            auto it = lists.find(c.memory.read<Va>(p + 8));
+            if (it == lists.end()) throw Invalid{6};
+            const int index = c.memory.read<int>(p + 16);
+            if (index < 0 || index >= int(it->second.images.size())) throw Invalid{};
+            draw_entry(target(dc, c.memory.read<Va>(p + 24)), it->second, index, c.memory.read<int>(p + 32),
+                       c.memory.read<int>(p + 36), c.memory.read<int>(p + 40), c.memory.read<int>(p + 44),
+                       c.memory.read<int>(p + 48), c.memory.read<int>(p + 52), c.memory.read<Word>(p + 56),
+                       c.memory.read<Word>(p + 60), c.memory.read<Word>(p + 64));
+            return 1;
+        }
+        if (name == "ImageList_SetDragCursorImage")
+            return drag.list != 0 && lists.contains(c.arg(0)) ? 1 : 0; // merging needs a drag in progress
+        auto it = lists.find(c.arg(0));
+        if (it == lists.end()) throw Invalid{6};
+        auto& list = it->second;
+        if (name == "ImageList_GetBkColor") return list.background;
+        if (name == "ImageList_SetBkColor") return std::exchange(list.background, Color(c.arg(1)));
+        if (list.system && name != "ImageList_DrawEx") throw Invalid{5};
+        if (name == "ImageList_SetImageCount") {
+            const Word count = Word(c.arg(1));
+            room(list, count > list.images.size() ? Word(count - list.images.size()) : 0);
+            retire(list);
+            Image blank(list.width, list.height);
+            std::ranges::fill(blank.colors, (list.flags & 1) ? transparent : 0);
+            list.images.resize(count, blank);
+            return 1;
+        }
+        const int index = int(c.arg(1));
+        if (name == "ImageList_DrawEx") {
+            if (index < 0 || index >= int(list.images.size())) throw Invalid{};
+            draw_entry(target(dc, c.arg(2)), list, index, int(c.arg(3)), int(c.arg(4)), int(c.arg(5)), int(c.arg(6)),
+                       0, 0, Word(c.arg(7)), Word(c.arg(8)), Word(c.arg(9)));
+            return 1;
+        }
+        if (name == "ImageList_Replace") {
+            if (index < 0 || index >= int(list.images.size())) throw Invalid{};
+            auto image = snapshot(c.arg(2));
+            if (image.width < list.width || image.height < list.height) throw Invalid{};
+            std::optional<Image> mask;
+            if (c.arg(3) && (list.flags & 1)) mask = snapshot(c.arg(3));
+            Image item(list.width, list.height);
+            for (int y = 0; y < list.height; ++y)
+                for (int x = 0; x < list.width; ++x) {
+                    const bool clear = mask && x < mask->width && y < mask->height && mask->at(x, y) != 0;
+                    item.at(x, y) = clear ? transparent : image.at(x, y);
+                }
+            retire(list);
+            list.images[std::size_t(index)] = std::move(item);
+            return 1;
+        }
+        // ImageList_Copy(destination, index, source, index, ILCF_MOVE 0 / ILCF_SWAP 1)
+        if (c.arg(2) != c.arg(0)) throw Invalid{};
+        const int source = int(c.arg(3));
+        if (index < 0 || source < 0 || index >= int(list.images.size()) || source >= int(list.images.size())) throw Invalid{};
+        retire(list);
+        if (Word(c.arg(4)) & 1) std::swap(list.images[std::size_t(index)], list.images[std::size_t(source)]);
+        else list.images[std::size_t(index)] = list.images[std::size_t(source)];
+        return 1;
+    }
+
     Va images(std::string_view name, Call& c, const Lookup& dc) {
         if (name == "ImageList_Create") {
             int w = int(c.arg(0)), h = int(c.arg(1));
@@ -1244,8 +1870,15 @@ std::optional<Rect> Bitmaps::shape(std::string_view name, Call& c, Target dst,
                     if (bm) bm->blend_row(line, row, false);
                     else dst.surface->read(line, row);
                 }
-                for (std::size_t i = 0; i < row.size(); ++i)
-                    row[i] = raster(op, 0, colors[span[i]], row[i]);
+                for (std::size_t i = 0; i < row.size(); ++i) {
+                    auto color = colors[span[i]];
+                    if (span[i] == 1 && dst.pattern) {
+                        const auto brush = dst.brush_at(line.left + int(i), line.top);
+                        if (!brush) continue;
+                        color = *brush;
+                    }
+                    row[i] = raster(op, 0, color, row[i]);
+                }
                 if (bm && bm->bits) bm->blend_row(line, row, true);
                 else {
                     dst.surface->write(line, row);
@@ -1258,6 +1891,27 @@ std::optional<Rect> Bitmaps::shape(std::string_view name, Call& c, Target dst,
     } catch (const shapes::Invalid& e) { c.error(e.error); }
     catch (const MemoryFault&) { c.error(998); }
     return std::nullopt;
+}
+
+std::optional<Pattern> Bitmaps::pattern(Va id) {
+    auto it = impl_->objects.find(id);
+    if (it == impl_->objects.end()) return std::nullopt;
+    auto& bm = it->second;
+    const auto area = bm.surface.area();
+    if (area.empty()) return std::nullopt;
+    Pattern tile;
+    tile.width = area.right;
+    tile.height = area.bottom;
+    tile.pixels.resize(std::size_t(tile.width) * tile.height);
+    for (int y = 0; y < tile.height; ++y) {
+        std::span<Color> row{&tile.pixels[std::size_t(y) * tile.width], std::size_t(tile.width)};
+        bm.blend_row({0, y, tile.width, y + 1}, row, false);
+        for (auto& v : row) {
+            v &= 0xffffff;
+            if (bm.info.depth == 1) v = v ? Pattern::background : Pattern::foreground;
+        }
+    }
+    return tile;
 }
 
 void Bitmaps::blend_row(Va id, Rect line, std::span<Color> row, bool store) {
@@ -1298,15 +1952,16 @@ bool Bitmaps::supports(std::string_view name) {
         "ImageList_GetIconSize", "ImageList_SetIconSize", "ImageList_Draw", "ImageList_Remove",
         "ImageList_GetImageInfo", "ImageList_Destroy", "ImageList_GetIcon", "ImageList_ReplaceIcon", "DestroyIcon", "DrawIconEx"
     };
-    return std::ranges::find(names, name) != std::end(names);
+    return std::ranges::find(names, name) != std::end(names) || Impl::extra(name);
 }
 
 std::optional<Va> Bitmaps::dispatch(std::string_view name, Call& c, const Lookup& dc) {
     if (!supports(name)) return std::nullopt;
     std::unique_lock lock(impl_->image_mutex,std::defer_lock);
-    if (name.starts_with("ImageList_") || name.starts_with("Load") ||
+    if (name.starts_with("ImageList_") || name.starts_with("Load") || Impl::extra(name) ||
         name.find("Icon")!=name.npos || name.find("Cursor")!=name.npos) lock.lock();
     try {
+        if (Impl::extra(name)) return impl_->extras(name, c, dc);
         if (name.starts_with("ImageList_") && name.find("Drag") != name.npos)
             return impl_->dragging(name, c, dc);
         if (name == "GdiFlush") return 1; // Draws publish DIB changes synchronously.
@@ -1321,6 +1976,7 @@ std::optional<Va> Bitmaps::dispatch(std::string_view name, Call& c, const Lookup
         return impl_->images(name, c, dc);
     } catch (const Invalid& error) {
         c.error(error.error);
+        if (name == "ImageList_SetBkColor" || name == "ImageList_GetBkColor") return Va(0xffffffff); // CLR_NONE
         return name.starts_with("ImageList_Add") || name == "ImageList_ReplaceIcon" ? Va(-1) : 0;
     }
 }

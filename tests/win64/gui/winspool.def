@@ -1,0 +1,8 @@
+LIBRARY WINSPOOL.DRV
+EXPORTS
+    OpenPrinterW
+    ClosePrinter
+    EnumPrintersW
+    GetDefaultPrinterW
+    DocumentPropertiesW
+    GetPrinterW

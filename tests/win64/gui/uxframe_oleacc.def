@@ -1,0 +1,6 @@
+LIBRARY OLEACC.dll
+EXPORTS
+    LresultFromObject
+    ObjectFromLresult
+    AccessibleObjectFromWindow
+    CreateStdAccessibleObject

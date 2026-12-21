@@ -1303,3 +1303,48 @@ win64_fixture(msvcp_streams SOURCE "${msvcp_streams_tests}/msvcp_streams.cpp" HE
 add_test(NAME win64_msvcp_streams COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/msvcp_streams.exe" "${CMAKE_CURRENT_BINARY_DIR}" "msvcp 140 OK\\r\\n")
 set_tests_properties(win64_msvcp_streams PROPERTIES TIMEOUT 120)
+
+# Broad Win32 GUI surface: owned behavioural fixtures, each run in both
+# engines by surface.py with an optional offscreen event script.
+foreach(library surface_user32 surface_gdi32 gdiplus winspool printing_comdlg32 misc_user32 text_gdi32 text_user32 commdlg_comdlg32 mdi_user32
+        imaging_gdi32 imaging_msimg32 imaging_user32 imaging_comctl32 curves_gdi32
+        uxframe_user32 uxframe_uxtheme uxframe_dwmapi uxframe_oleacc uxframe_imm32 dde_user32
+        metafile_gdi32 uxframe_comctl32)
+    win64_import_library(${library} "${gui_tests}")
+endforeach()
+set(surface_libs "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+    "${guest_dir}/surface_user32.lib" "${guest_dir}/surface_gdi32.lib" "${guest_dir}/gdiplus.lib"
+    "${guest_dir}/winspool.lib" "${guest_dir}/printing_comdlg32.lib" "${guest_dir}/misc_user32.lib"
+    "${guest_dir}/text_gdi32.lib" "${guest_dir}/text_user32.lib"
+    "${guest_dir}/commdlg_comdlg32.lib" "${guest_dir}/mdi_user32.lib"
+    "${guest_dir}/imaging_gdi32.lib" "${guest_dir}/imaging_msimg32.lib" "${guest_dir}/imaging_user32.lib"
+    "${guest_dir}/imaging_comctl32.lib" "${guest_dir}/curves_gdi32.lib" "${guest_dir}/uxframe_user32.lib"
+    "${guest_dir}/uxframe_uxtheme.lib" "${guest_dir}/uxframe_dwmapi.lib" "${guest_dir}/uxframe_oleacc.lib"
+    "${guest_dir}/uxframe_imm32.lib" "${guest_dir}/dde_user32.lib"
+    "${guest_dir}/metafile_gdi32.lib" "${guest_dir}/uxframe_comctl32.lib")
+function(win64_surface name expected)
+    win64_fixture(${name} SOURCE "${gui_tests}/${name}.c" SUBSYSTEM windows
+        LIBS ${surface_libs} HEADERS "${api_header}")
+    add_test(NAME win64_gui_${name} COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}/${name}.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+        "${expected}" ${ARGN})
+    set_tests_properties(win64_gui_${name} PROPERTIES TIMEOUT 90)
+endfunction()
+win64_surface(popup "GUI popup menus OK" "class=#32768 command 201" "class=#32768 close"
+    "class=#32768 command 301" "class=#32768 command 402")
+win64_surface(gdiplus "GDI+ flat API OK")
+win64_surface(brushes "GUI pattern brushes OK")
+win64_surface(queue "GUI message queue waits OK")
+win64_surface(shapes "GUI region shapes OK")
+win64_surface(printing "GUI printing and palettes OK")
+win64_surface(usermisc "GUI user32 miscellany OK")
+win64_surface(textmetrics "GUI text metrics OK")
+win64_surface(commdlg "GUI common dialogs OK" "class=Edit text 10,20,30" "class=#32770 command 1"
+    "class=#32770 command 2" "class=Edit text Courier New, 12, bold" "class=#32770 command 1"
+    "class=#32770 command 1" "class=#32770 command 2")
+win64_surface(mdi "GUI MDI and scrolling OK")
+win64_surface(imaging "GUI imaging OK")
+win64_surface(curves "GUI curves OK")
+win64_surface(uxframe "GUI theme, DWM, oleacc and frames OK")
+win64_surface(dde "GUI DDE OK")
+win64_surface(metafile "GUI metafiles OK")

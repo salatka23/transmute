@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 
 namespace transmute::win64::desktop {
@@ -19,7 +20,7 @@ constexpr std::string_view names[]{
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
     "SetRect", "SetRectEmpty", "IsRectEmpty", "CopyRect", "EqualRect", "PtInRect",
     "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "AdjustWindowRectEx",
-    "AdjustWindowRect", "AdjustWindowRectExForDpi"
+    "AdjustWindowRect", "AdjustWindowRectExForDpi", "GetThemeSysFont", "GetThemeSysColor"
 };
 
 unsigned scale(unsigned pixels, unsigned resolution) {
@@ -192,7 +193,12 @@ Va rectangle(std::string_view name, Call& c) {
 
 } // namespace
 
+std::array<std::atomic<unsigned>, color_count> overrides{};  // value + 1, 0 = default
+std::atomic<unsigned> caret_blink{530};
+
 unsigned color(unsigned index) {
+    if (index < color_count)
+        if (auto value = overrides[index].load()) return value - 1;
     // COLORREF palette used by both GetSysColor and virtual system brushes.
     constexpr unsigned colors[color_count]{
         0xc8c8c8, 0x000000, 0xd1b499, 0xdbcdbf, 0xf0f0f0, 0xffffff, 0x646464, 0, 0, 0,
@@ -202,6 +208,12 @@ unsigned color(unsigned index) {
     };
     return index < color_count ? colors[index] : 0;
 }
+
+void set_color(unsigned index, unsigned value) {
+    if (index < color_count) overrides[index] = value + 1;
+}
+
+void set_caret_blink(unsigned milliseconds) { caret_blink = milliseconds; }
 
 unsigned device_caps(int index, Rect bounds) {
     switch (index) {
@@ -240,6 +252,15 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
         return 0;
     }
     if (name == "IsThemeActive" || name == "IsAppThemed") return 0;
+    // With no theme handle these report the classic system values.
+    if (name == "GetThemeSysColor") return color(Word(c.arg(1)));
+    if (name == "GetThemeSysFont") {
+        if (c.arg(0)) return 0x80070006u; // no HTHEME is ever issued
+        const auto id = Word(c.arg(1));   // TMT_CAPTIONFONT 801 .. TMT_ICONTITLEFONT 806
+        if (id < 801 || id > 806 || !c.arg(2)) return 0x80070057u;
+        c.memory.write(c.arg(2), LogFont<char16_t>{});
+        return 0;
+    }
     if (name == "GetSystemMetrics") return metric(int(c.arg(0)), bounds);
     if (name == "GetSystemMetricsForDpi") {
         const auto resolution = Word(c.arg(1));
@@ -248,7 +269,7 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
     }
     if (name == "GetDpiForSystem") return dpi;
     if (name == "GetDoubleClickTime") return 500;
-    if (name == "GetCaretBlinkTime") return 530;
+    if (name == "GetCaretBlinkTime") return caret_blink.load();
     if (name == "GetSysColor") return color(Word(c.arg(0)));
     if (name == "GetSysColorBrush") return Word(c.arg(0)) < color_count ? brush_base + c.arg(0) : 0;
     if (name == "MonitorFromPoint") {

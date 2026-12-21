@@ -1,0 +1,21 @@
+LIBRARY GDI32.dll
+EXPORTS
+    CreateCompatibleDC
+    DeleteDC
+    CreateDIBSection
+    SelectObject
+    DeleteObject
+    GetPixel
+    SetPixel
+    PatBlt
+    BitBlt
+    CreateBitmap
+    CreateBitmapIndirect
+    GetBitmapBits
+    SetBitmapBits
+    GetDIBColorTable
+    SetDIBColorTable
+    CreateDIBitmap
+    SetDIBits
+    MaskBlt
+    GetObjectW

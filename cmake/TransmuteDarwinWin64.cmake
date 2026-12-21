@@ -44,8 +44,10 @@ target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_language(OBJCXX)
 add_library(win64_gui src/win64/gui/gui.cpp src/win64/gui/desktop.cpp src/win64/gui/menus.cpp
-    src/win64/gui/bitmaps.cpp src/win64/gui/offscreen.mm src/win64/gui/dwrite.mm
-    src/win64/gui/d2d.cpp)
+    src/win64/gui/bitmaps.cpp src/win64/gui/offscreen.mm src/win64/gui/dwrite.mm src/win64/gui/glyphs.mm
+    src/win64/gui/d2d.cpp src/win64/gui/spooler.cpp
+    src/win64/gui/characters.cpp src/win64/gui/stations.cpp
+    src/win64/gui/accessibility.cpp src/win64/gui/dde.cpp src/win64/gui/metafiles.cpp)
 set_target_properties(win64_gui PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 target_compile_options(win64_gui PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_libraries(win64_gui PUBLIC win64_engine PRIVATE win64_files win64_vm
@@ -115,6 +117,8 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/thread_pool.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
     "-framework Network" "-framework Security" "-framework CoreFoundation")
+# GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.
+target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 add_executable(transmute-win64 src/win64/main.cpp)

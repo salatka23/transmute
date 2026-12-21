@@ -53,12 +53,13 @@ struct DrawingState {
     Point current{};
     Mapping mapping{};
     offscreen::Color pen_color{}, brush_color{0xffffff};
-    int fill_mode{1}, mode{2}, rop2{13};
+    int fill_mode{1}, mode{2}, rop2{13}, arc_direction{1}; // AD_COUNTERCLOCKWISE
     static constexpr unsigned max_points = 1u << 20;
 
     static bool shape(std::string_view name) {
         return name == "LineTo" || name == "Polyline" || name == "PolylineTo" ||
-               name == "Polygon" || name == "Rectangle" || name == "RoundRect" || name == "Ellipse";
+               name == "Polygon" || name == "Rectangle" || name == "RoundRect" || name == "Ellipse" ||
+               name == "PolyPolygon" || name == "PolyPolyline";
     }
 
     static bool supports(std::string_view name) {
@@ -67,7 +68,7 @@ struct DrawingState {
             "SetWindowOrgEx", "OffsetWindowOrgEx", "GetWindowOrgEx",
             "SetViewportOrgEx", "OffsetViewportOrgEx", "GetViewportOrgEx", "DPtoLP", "LPtoDP",
             "SetPolyFillMode", "GetPolyFillMode", "SetDCPenColor", "GetDCPenColor",
-            "SetDCBrushColor", "GetDCBrushColor"
+            "SetDCBrushColor", "GetDCBrushColor", "SetArcDirection", "GetArcDirection"
         };
         return shape(name) || std::ranges::find(entries, name) != std::end(entries);
     }
@@ -76,6 +77,12 @@ struct DrawingState {
         auto fail = [&](unsigned code) -> Va { c.error(code); return 0; };
         if (name == "GetROP2") return rop2;
         if (name == "GetPolyFillMode") return fill_mode;
+        if (name == "GetArcDirection") return arc_direction;
+        if (name == "SetArcDirection") {
+            const int value = int(c.arg(1));
+            if (value != 1 && value != 2) return fail(87);
+            return std::exchange(arc_direction, value);
+        }
         if (name == "SetROP2" || name == "SetPolyFillMode") {
             const int value = int(c.arg(1));
             const bool mix = name == "SetROP2";

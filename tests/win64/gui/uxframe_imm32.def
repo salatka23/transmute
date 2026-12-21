@@ -1,0 +1,10 @@
+LIBRARY IMM32.dll
+EXPORTS
+    ImmGetContext
+    ImmReleaseContext
+    ImmAssociateContext
+    ImmAssociateContextEx
+    ImmGetOpenStatus
+    ImmGetDefaultIMEWnd
+    ImmSetCompositionFontA
+    ImmGetCompositionFontW

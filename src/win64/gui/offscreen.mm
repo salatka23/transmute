@@ -1,4 +1,5 @@
 #include "win64/gui/offscreen.hpp"
+#include "win64/gui/glyphs.hpp"
 #include "win64/gui/presentation.hpp"
 
 #import <AppKit/AppKit.h>
@@ -105,6 +106,12 @@ struct Line {
 };
 
 } // namespace
+
+const void* copy_font(Style style) {
+    Face face(style);
+    CFRetain(face.font);
+    return face.font;
+}
 
 Metrics metrics(Style style) {
     @autoreleasepool {

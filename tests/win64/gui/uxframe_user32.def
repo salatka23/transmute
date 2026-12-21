@@ -1,0 +1,23 @@
+LIBRARY USER32.dll
+EXPORTS
+    RegisterClassW
+    CreateWindowExW
+    DefWindowProcW
+    DestroyWindow
+    GetWindowRect
+    IsWindowVisible
+    GetSysColor
+    GetComboBoxInfo
+    GetMenuBarInfo
+    GetMenuItemRect
+    CreateMenu
+    AppendMenuW
+    SetMenu
+    AnimateWindow
+    UpdateLayeredWindow
+    UpdateLayeredWindowIndirect
+    GetDC
+    ReleaseDC
+    SetWindowsHookExA
+    UnhookWindowsHookEx
+    LoadCursorFromFileW

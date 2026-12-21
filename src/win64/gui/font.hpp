@@ -117,10 +117,19 @@ struct NewMetric {
 };
 static_assert(sizeof(EnumFont) == 348 && sizeof(NewMetric) == 100);
 
-inline Va enumerate_fonts(Call& c, Va scratch) {
-    if (!c.arg(1) || !c.arg(2) || unsigned(c.arg(4))) { c.error(87); return 0; }
-    const auto query = c.memory.read<Font>(c.arg(1));
-    const auto callback = c.arg(2), context = c.arg(3);
+struct AnsiEnumFont {
+    AnsiFont logical;
+    char full[64]{}, style[32]{}, script[32]{};
+};
+struct AnsiNewMetric {
+    TextMetric<unsigned char> text;
+    unsigned flags{}, em{}, cell{}, average{}, unicode[4]{}, codepages[2]{};
+};
+static_assert(sizeof(AnsiEnumFont) == 188 && sizeof(AnsiNewMetric) == 96);
+
+// EnumFontFamiliesEx callbacks receive ENUMLOGFONTEX and NEWTEXTMETRICEX;
+// the ANSI forms carry the same values with narrow strings.
+inline Va enumerate_fonts(Call& c, Va scratch, const Font& query, Va callback, Va context, bool ansi = false) {
     unsigned result = 1;
     offscreen::font_families(family(query), query.attr.charset, [&](const offscreen::Family& face) {
         EnumFont font{};
@@ -159,13 +168,42 @@ inline Va enumerate_fonts(Call& c, Va scratch) {
         metrics.average = unsigned(tm.average) * face.units / m.em;
         std::copy_n(face.unicode, 4, metrics.unicode);
         metrics.codepages[0] = face.codepages;
-        const auto dest = scratch + sizeof(EnumFont);
-        c.memory.write(scratch, font);
-        c.memory.write(dest, metrics);
+        const auto dest = scratch + 512;
+        if (ansi) {
+            AnsiEnumFont narrow{};
+            narrow.logical = gdi::ansi(font.logical);
+            auto copy = [](auto& out, std::u16string_view text) {
+                auto bytes = utf8(text);
+                std::copy_n(bytes.begin(), std::min(bytes.size(), std::size(out) - 1), std::begin(out));
+            };
+            copy(narrow.full, face.full);
+            copy(narrow.style, face.style);
+            copy(narrow.script, face.script);
+            AnsiNewMetric narrow_metrics{};
+            auto& t = narrow_metrics.text;
+            t.height = tm.height; t.ascent = tm.ascent; t.descent = tm.descent; t.internal = tm.internal;
+            t.external = tm.external; t.average = tm.average; t.maximum = tm.maximum; t.weight = tm.weight;
+            t.first = 32; t.last = 255; t.fallback = '?'; t.space = ' ';
+            t.italic = tm.italic; t.pitch = tm.pitch; t.charset = tm.charset;
+            narrow_metrics.flags = metrics.flags; narrow_metrics.em = metrics.em; narrow_metrics.cell = metrics.cell;
+            narrow_metrics.average = metrics.average;
+            std::copy_n(metrics.unicode, 4, narrow_metrics.unicode);
+            narrow_metrics.codepages[0] = metrics.codepages[0];
+            c.memory.write(scratch, narrow);
+            c.memory.write(dest, narrow_metrics);
+        } else {
+            c.memory.write(scratch, font);
+            c.memory.write(dest, metrics);
+        }
         result = unsigned(c.callback(callback, std::array<Va, 4>{scratch, dest, 4, context}));
         return result != 0;
     });
     return result;
+}
+
+inline Va enumerate_fonts(Call& c, Va scratch) {
+    if (!c.arg(1) || !c.arg(2) || unsigned(c.arg(4))) { c.error(87); return 0; }
+    return enumerate_fonts(c, scratch, c.memory.read<Font>(c.arg(1)), c.arg(2), c.arg(3));
 }
 
 } // namespace transmute::win64::gdi

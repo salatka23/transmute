@@ -24,6 +24,7 @@ class InputMethod {
 
     Va context_{}, composing_{};
     std::map<Va,unsigned> references_;
+    std::map<Va,Va> associations_; // windows not on the default context: 0 disables input
     std::array<std::optional<Candidate>,4> candidates_;
     Position position_{};
     Font font_{};
@@ -65,23 +66,81 @@ public:
         constexpr std::string_view names[]{
             "ImmGetContext","ImmReleaseContext","ImmGetCompositionStringW","ImmSetCompositionStringW",
             "ImmGetCompositionWindow","ImmSetCompositionWindow","ImmGetCandidateWindow","ImmSetCandidateWindow",
-            "ImmGetCompositionFontW","ImmSetCompositionFontW","ImmNotifyIME"
+            "ImmGetCompositionFontW","ImmSetCompositionFontW","ImmNotifyIME",
+            "ImmGetCompositionFontA","ImmSetCompositionFontA","ImmAssociateContext","ImmAssociateContextEx",
+            "ImmGetDefaultIMEWnd","ImmGetOpenStatus","ImmGetVirtualKey","ImmEscapeW","ImmEscapeA"
         };
         return std::ranges::find(names,name)!=std::end(names);
     }
 
     Va acquire(Va window, auto allocate) {
+        if (auto it = associations_.find(window); it != associations_.end() && !it->second) return 0;
         if (!context_) context_ = allocate();
         ++references_[window];
         return context_;
     }
 
+    // ImmAssociateContext: the previous context, with 0 for none.
+    Va associate(Va window, Va context, auto allocate) {
+        if (!context_) context_ = allocate();
+        const auto it = associations_.find(window);
+        const Va previous = it == associations_.end() ? context_ : it->second;
+        if (context && context != context_) return previous; // only the default context exists
+        if (context) associations_.erase(window);
+        else associations_[window] = 0;
+        return previous;
+    }
+
+    // ImmAssociateContextEx for one window: IACE_DEFAULT restores the
+    // default context, IACE_IGNORENOCONTEXT leaves disabled windows alone.
+    bool associate_ex(Va window, Va context, Word flags, auto allocate) {
+        if (!context_) context_ = allocate();
+        if (flags & 0x10) { associations_.erase(window); return true; }
+        if (context && context != context_) return false;
+        if (flags & 0x20) {
+            auto it = associations_.find(window);
+            if (it != associations_.end() && !it->second) return true;
+        }
+        if (context) associations_.erase(window);
+        else associations_[window] = 0;
+        return true;
+    }
+
     void remove(Va window) {
+        associations_.erase(window);
         references_.erase(window);
         if (composing_ == window) reset();
     }
 
     Va dispatch(std::string_view name, Call& c, Va focus, auto send) {
+        // No IME engine runs: it is never open, never converts a key, has
+        // no UI window and answers no driver escapes.
+        if (name=="ImmGetDefaultIMEWnd" || name=="ImmGetVirtualKey" || name.starts_with("ImmEscape")) return 0;
+        if (name=="ImmGetOpenStatus") return 0;
+        if (name=="ImmSetCompositionFontA" || name=="ImmGetCompositionFontA") {
+            if (!context_ || c.arg(0)!=context_ || !c.arg(1)) return 0;
+            // LOGFONTA shares the first 28 bytes; the face is 32 ANSI characters.
+            if (name=="ImmGetCompositionFontA") {
+                std::array<std::uint8_t,60> narrow{};
+                std::copy_n(font_.begin(),28,narrow.begin());
+                for (int i=0;i<31;++i) {
+                    const auto ch=std::uint16_t(font_[28+2*i] | (font_[29+2*i]<<8));
+                    if (!ch) break;
+                    narrow[std::size_t(28+i)]=ch<0x80 ? std::uint8_t(ch) : '?';
+                }
+                c.memory.write(c.arg(1),narrow);
+                return 1;
+            }
+            const auto narrow=c.memory.read<std::array<std::uint8_t,60>>(c.arg(1));
+            Font wide{};
+            std::copy_n(narrow.begin(),28,wide.begin());
+            for (int i=0;i<31 && narrow[std::size_t(28+i)];++i) {
+                const auto ch=narrow[std::size_t(28+i)];
+                wide[std::size_t(28+2*i)]=ch<0x80 ? ch : '?';
+            }
+            font_=wide;
+            return 1;
+        }
         if (name=="ImmReleaseContext") {
             auto it=references_.find(c.arg(0));
             if (it==references_.end() || c.arg(1)!=context_) return 0;

@@ -6,6 +6,8 @@
 #include "win64/runtime/http_client.hpp"
 #include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
+#include "win64/gui/spooler.hpp"
+#include "win64/gui/accessibility.hpp"
 #include "win64/runtime/desktop_services.hpp"
 #include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/crt_math.hpp"
@@ -49,25 +51,62 @@ Name gui_module(Name name) {
         "SetWindowExtEx","GetWindowExtEx","SetViewportExtEx","GetViewportExtEx","ScaleWindowExtEx",
         "ScaleViewportExtEx","GetCurrentObject","GetTextFaceW","GetTextFaceA","GetLayout","SetLayout",
         "GetGraphicsMode","SetGraphicsMode","GetTextCharacterExtra","SetTextCharacterExtra",
-        "GetRandomRgn","OffsetClipRgn","GetDCOrgEx","GetNearestColor"
+        "GetRandomRgn","OffsetClipRgn","GetDCOrgEx","GetNearestColor",
+        "CreateHatchBrush","CreatePatternBrush","CreateDIBPatternBrushPt","CreateBrushIndirect",
+        "SetBrushOrgEx","GetBrushOrgEx","UnrealizeObject","GetObjectType",
+        "CreateEllipticRgn","CreateEllipticRgnIndirect","CreateRoundRectRgn","CreatePolygonRgn",
+        "CreatePolyPolygonRgn","SetRectRgn","EqualRgn","GetRegionData","ExtCreateRegion","FillRgn",
+        "PaintRgn","FrameRgn","InvertRgn",
+        "CreateDCW","CreateDCA","CreateICW","CreateICA","CreatePalette","CreateHalftonePalette",
+        "GetPaletteEntries","SetPaletteEntries","AnimatePalette","ResizePalette","GetNearestPaletteIndex",
+        "SelectPalette","RealizePalette","GetSystemPaletteEntries","GetSystemPaletteUse","SetSystemPaletteUse",
+        "UpdateColors","StartDocW","StartDocA","EndDoc","StartPage","EndPage","AbortDoc","SetAbortProc",
+        "Escape","ExtEscape",
+        "GetCharWidthW","GetCharWidthA","GetCharWidth32W","GetCharWidth32A","GetCharWidthFloatW",
+        "GetCharWidthFloatA","GetCharABCWidthsW","GetCharABCWidthsA","GetCharABCWidthsFloatW",
+        "GetCharABCWidthsFloatA","GetCharABCWidthsI","GetCharWidthI","GetGlyphOutlineW","GetGlyphOutlineA",
+        "GetOutlineTextMetricsW","GetOutlineTextMetricsA","GetFontData","GetCharacterPlacementW",
+        "GetWorldTransform","SetWorldTransform","ModifyWorldTransform",
+        "EnumFontFamiliesW","EnumFontFamiliesA","EnumFontFamiliesExA","TranslateCharsetInfo",
+        "AddFontResourceExW","AddFontResourceExA","AddFontResourceW","AddFontResourceA",
+        "RemoveFontResourceExW","RemoveFontResourceExA","RemoveFontResourceW","RemoveFontResourceA",
+        "AddFontMemResourceEx","RemoveFontMemResourceEx",
+        "GetBitmapBits","SetBitmapBits","CreateBitmapIndirect","GetDIBColorTable","SetDIBColorTable",
+        "CreateDIBitmap","MaskBlt","GdiGradientFill","GdiTransparentBlt",
+        "Arc","ArcTo","Chord","Pie","PolyBezier","PolyBezierTo","PolyPolygon","PolyPolyline",
+        "SetArcDirection","GetArcDirection","CreatePenIndirect","ExtCreatePen","GetDeviceGammaRamp",
+        "SetDeviceGammaRamp","ExtFloodFill","FloodFill","SetDIBitsToDevice",
+        "CreateEnhMetaFileW","CreateEnhMetaFileA","CloseEnhMetaFile","DeleteEnhMetaFile",
+        "GetEnhMetaFileHeader","GetEnhMetaFileBits","SetEnhMetaFileBits","GetEnhMetaFileDescriptionW",
+        "GetEnhMetaFileDescriptionA","GetEnhMetaFilePaletteEntries","CopyEnhMetaFileW","CopyEnhMetaFileA",
+        "GetEnhMetaFileW","GetEnhMetaFileA","PlayEnhMetaFile","EnumEnhMetaFile","PlayEnhMetaFileRecord",
+        "GetWinMetaFileBits","SetWinMetaFileBits","CreateMetaFileW","CreateMetaFileA","CloseMetaFile",
+        "DeleteMetaFile","GetMetaFileBitsEx","SetMetaFileBitsEx","CopyMetaFileW","CopyMetaFileA",
+        "PlayMetaFile","GetMetaFileW","GetMetaFileA"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
         "CreateStatusWindowW","CreateStatusWindowA",
         "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc",
-        "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent"
+        "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent",
+        "CreatePropertySheetPageW","CreatePropertySheetPageA","DestroyPropertySheetPage"
     };
     constexpr Name dialogs[]{
-        "GetOpenFileNameA","GetOpenFileNameW","GetSaveFileNameA","GetSaveFileNameW","CommDlgExtendedError"
+        "GetOpenFileNameA","GetOpenFileNameW","GetSaveFileNameA","GetSaveFileNameW","CommDlgExtendedError",
+        "PrintDlgW","PrintDlgA","PrintDlgExW","PrintDlgExA","PageSetupDlgW","PageSetupDlgA",
+        "ChooseColorW","ChooseColorA","ChooseFontW","ChooseFontA","FindTextW","FindTextA",
+        "ReplaceTextW","ReplaceTextA"
     };
     if (contains(dialogs,name)) return "comdlg32.dll";
+    if (spooler::supports(name)) return "winspool.drv";
+    if (accessibility::supports(name)) return "oleacc.dll";
     if (contains(gdi,name)) return "gdi32.dll";
     if (contains(controls,name) || name.starts_with("ImageList_")) return "comctl32.dll";
     if (name.starts_with("Imm")) return "imm32.dll";
     if (name.starts_with("Dwm")) return "dwmapi.dll";
     if ((theme::supports(name) && name != "SetLayeredWindowAttributes") ||
         name == "IsThemeActive" || name == "IsAppThemed") return "uxtheme.dll";
-    if (name == "AlphaBlend") return "msimg32.dll";
+    if (name == "AlphaBlend" || name == "GradientFill" || name == "TransparentBlt") return "msimg32.dll";
     return "user32.dll";
 }
 
@@ -162,6 +201,7 @@ bool Runtime::system_export(Name library, Name name) {
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
     if (Urls::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
     if (Gui::supports(name)) return library == gui_module(name);
+    if (name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx") return library == "user32.dll";
     if (Clipboard::supports(name) || name.starts_with("LoadString") || name.starts_with("Char") ||
         name.starts_with("wsprintf") || name.starts_with("wvsprintf")) return library == "user32.dll";
     if (name.starts_with("lstrlen")) return kernel;
@@ -208,6 +248,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (Automation::supports(name)) return library == "oleaut32.dll";
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";
+    if (GdiPlus::supports(name)) return library == "gdiplus.dll";
     if (Graphics::supports(name))
         return library == (name.starts_with("CreateDXGIFactory") ? "dxgi.dll" : "d3d11.dll");
     return kernel;

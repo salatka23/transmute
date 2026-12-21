@@ -1,0 +1,21 @@
+LIBRARY USER32.dll
+EXPORTS
+    DdeInitializeW
+    DdeUninitialize
+    DdeCreateStringHandleW
+    DdeFreeStringHandle
+    DdeQueryStringW
+    DdeCmpStringHandles
+    DdeCreateDataHandle
+    DdeGetData
+    DdeFreeDataHandle
+    DdeGetLastError
+    DdeNameService
+    DdeConnect
+    DdeDisconnect
+    DdeClientTransaction
+    DdePostAdvise
+    PackDDElParam
+    UnpackDDElParam
+    ReuseDDElParam
+    FreeDDElParam
