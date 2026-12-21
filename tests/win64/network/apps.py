@@ -16,6 +16,7 @@ root = Path(__file__).resolve().parents[3]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("runner", type=Path)
 parser.add_argument("--programs", type=Path, default=root / "artifacts/win64/survey")
+parser.add_argument("--node", type=Path, default=root / "artifacts/win64/node/node.exe")
 args = parser.parse_args()
 runner = args.runner.resolve(strict=True)
 programs = args.programs.absolute()
@@ -57,6 +58,27 @@ while len(data) < 4000:
 peer.sendall(data[::-1])
 print("guest loopback", len(data), client.recv(4) == b"gnip")
 print("hostname", socket.gethostname())
+'''
+
+
+NODE = r'''
+const http = require("http");
+const port = +process.argv[2];
+http.get(`http://127.0.0.1:${port}/chunked`, response => {
+  let size = 0;
+  response.on("data", chunk => size += chunk.length);
+  response.on("end", () => {
+    console.log("client", response.statusCode, size);
+    const server = http.createServer((q, s) => s.end("guest " + q.method + " " + q.url));
+    server.listen(0, "127.0.0.1", () => {
+      http.get(`http://127.0.0.1:${server.address().port}/x`, r => {
+        let body = "";
+        r.on("data", d => body += d);
+        r.on("end", () => { console.log("server", body); server.close(); });
+      });
+    });
+  });
+}).on("error", e => console.log("error", e.code));
 '''
 
 
@@ -128,6 +150,15 @@ def main():
             code, out = run(drive, "private", python, ["C:\\net.py", str(port), "private"], "python private")
             expected = b"isolated 10061\nunresolved 11001\nguest loopback 4000 True\nhostname TRANSMUTE\n"
             expect(code == 0 and out == expected, "python private", (code, out))
+
+            if args.node.is_file():
+                (drive / "Apps/node").mkdir()
+                shutil.copy2(args.node, drive / "Apps/node/node.exe")
+                (drive / "net.js").write_text(NODE)
+                code, out = run(drive, "host", drive / "Apps/node/node.exe", ["C:\\net.js", str(port)], "node host")
+                expect(code == 0 and out == b"client 200 5011\nserver guest GET /x\n", "node host", (code, out))
+            else:
+                print("node host: skipped, node.exe not present")
     finally:
         server.stdin.close()
         server.wait(timeout=10)

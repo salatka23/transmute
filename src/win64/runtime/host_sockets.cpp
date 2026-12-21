@@ -1871,7 +1871,8 @@ struct HostSockets::Impl {
             catch (const FileError& e) { throw Failure{e.code}; }
         }
         if (name == "SetFileCompletionNotificationModes") {
-            const auto flags = Dword(c.arg(1));
+            // Flags is a UCHAR; the rest of the register is not part of it.
+            const auto flags = Dword(c.arg(1) & 0xff);
             if (flags & ~3u) throw Failure{87};
             s->completion.modes |= flags;
             return 1;

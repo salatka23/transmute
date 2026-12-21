@@ -531,7 +531,8 @@ bool Locale::supports(std::string_view name) {
         "IsValidLocaleName", "GetUserDefaultLCID", "GetSystemDefaultLCID", "GetThreadLocale",
         "GetUserDefaultLangID", "GetSystemDefaultLangID", "GetThreadUILanguage",
         "GetUserDefaultUILanguage", "GetSystemDefaultUILanguage", "GetUserDefaultLocaleName",
-        "GetSystemDefaultLocaleName", "LocaleNameToLCID", "LCIDToLocaleName"};
+        "GetSystemDefaultLocaleName", "LocaleNameToLCID", "LCIDToLocaleName", "GetUserGeoID",
+        "GetGeoInfoW", "GetGeoInfoA"};
     return std::ranges::find(names, name) != std::end(names);
 }
 
@@ -575,6 +576,28 @@ std::optional<Va> Locale::dispatch(std::string_view name, Call& c) {
             }
             return output_string(c, c.arg(1), static_cast<int>(c.arg(2)), true,
                                  name_for(locale_id(static_cast<Dword>(c.arg(0))), flags));
+        }
+        if (name == "GetUserGeoID") {
+            // The en-US user's nation is the United States (GEOID 244).
+            // Other geographical classes are not configured.
+            return static_cast<Dword>(c.arg(0)) == 16 ? 244 : 0xffffffffu; // GEOID_NOT_AVAILABLE
+        }
+        if (name == "GetGeoInfoW" || name == "GetGeoInfoA") {
+            // Only the configured nation is known.
+            if (static_cast<Dword>(c.arg(0)) != 244) throw FileError(87, "unknown GEOID");
+            View value;
+            switch (static_cast<Dword>(c.arg(1))) {
+            case 1: value = u"244"; break;            // GEO_NATION
+            case 4: value = u"US"; break;             // GEO_ISO2
+            case 5: value = u"USA"; break;            // GEO_ISO3
+            case 6: value = u"en-US"; break;          // GEO_RFC1766
+            case 7: value = u"00000409"; break;       // GEO_LCID
+            case 8: value = u"United States"; break;  // GEO_FRIENDLYNAME
+            case 9: value = u"United States of America"; break; // GEO_OFFICIALNAME
+            case 12: value = u"840"; break;           // GEO_ISO_UN_NUMBER
+            default: throw FileError(1004, "unsupported GEOTYPE"); // ERROR_INVALID_FLAGS
+            }
+            return output_string(c, c.arg(2), static_cast<int>(c.arg(3)), wide, value);
         }
         if (name.ends_with("DefaultLocaleName"))
             return output_string(c, c.arg(0), static_cast<int>(c.arg(1)), true, u"en-US");

@@ -1218,5 +1218,5 @@ add_test(NAME win64_network_http COMMAND "${Python3_EXECUTABLE}" -B "${network_t
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/http.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_network_http PROPERTIES TIMEOUT 240)
 add_test(NAME win64_network_apps COMMAND "${Python3_EXECUTABLE}" -B "${network_tests}/apps.py"
-    "$<TARGET_FILE:transmute-win64>")
+    "$<TARGET_FILE:transmute-win64>" --node "${WIN64_NODE}")
 set_tests_properties(win64_network_apps PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)

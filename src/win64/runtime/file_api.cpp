@@ -50,7 +50,7 @@ constexpr std::string_view plain[]{
     "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile", "FlushViewOfFile",
     "SetFileApisToOEM", "SetFileApisToANSI", "AreFileApisANSI",
     "FileTimeToSystemTime", "SystemTimeToFileTime", "FileTimeToDosDateTime", "DosDateTimeToFileTime",
-    "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime", "GetTimeZoneInformation",
+    "FileTimeToLocalFileTime", "LocalFileTimeToFileTime", "CompareFileTime", "GetTimeZoneInformation", "GetDynamicTimeZoneInformation",
     "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime", "GetSystemTime", "GetLocalTime"
 };
 
@@ -190,6 +190,15 @@ Va convert_time(std::string_view op, Request r) {
         m.write(r.arg(0)+4,u"UTC",8);
         m.write(r.arg(0)+88,u"UTC",8);
         return 0; // TIME_ZONE_ID_UNKNOWN, no clock transitions
+    }
+    if (op == "GetDynamicTimeZoneInformation") {
+        // TIME_ZONE_INFORMATION, then TimeZoneKeyName[128] and the
+        // DynamicDaylightTimeDisabled flag.
+        m.write(r.arg(0),std::array<std::uint8_t,432>{});
+        m.write(r.arg(0)+4,u"UTC",8);
+        m.write(r.arg(0)+88,u"UTC",8);
+        m.write(r.arg(0)+172,u"UTC",8);
+        return 0;
     }
     if (op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime") {
         std::int64_t minutes=0;
@@ -918,6 +927,7 @@ struct FileApi::Impl {
             return 0;
         }
         if (op == "GetSystemTime" || op == "GetLocalTime" || op == "GetTimeZoneInformation" ||
+            op == "GetDynamicTimeZoneInformation" ||
             op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime" ||
             op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
             op == "LocalFileTimeToFileTime" || op == "CompareFileTime") return convert_time(op, r);
