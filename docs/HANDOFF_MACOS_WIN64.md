@@ -174,6 +174,60 @@ Known gaps found by the survey:
 - **Images without high-entropy ASLR.** On Windows these get stacks below 4 GiB. TinyCC 0.9.27 clears only the low 32 bits of the saved frame in its `jmp_buf`, so its error path `longjmp`s with an invalid frame. The survey avoids that path; a low-address layout for such images remains open.
 - **Console.** `GetConsoleWindow` returns null. Network access is covered under [Networking](#networking).
 
+## Wine conformance tests
+
+Wine's `dlls/*/tests` and `programs/*/tests` programs are written to pass on real Windows. Transmute runs them unmodified, as black boxes. Nothing from Wine is committed: its source, build tree and binaries stay in the ignored `artifacts/win64/winetest/`. Only `tests/win64/winetest/baseline.json`, our own measured numbers, is tracked.
+
+```sh
+./scripts/win64/fetch-winetest.sh                  # all 338 programs; or name DLLs: kernel32 ntdll cmd
+python3 -B scripts/win64/winetest.py build-wine/transmute-win64 -j2 --json results.json --logs logs
+python3 -B scripts/win64/winetest.py build-wine/transmute-win64 kernel32 ntdll:rtl   # DLLs or single units
+python3 -B scripts/win64/winetest.py --report results.json                         # tables again
+ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on regressions
+```
+
+- **Fetching.** `fetch-winetest.sh` downloads the Wine 11.0 source release from dl.winehq.org (SHA-256 `c07a6857…0701`) and GNU Bison 3.8.2 (SHA-256 `9bba0214…5bf2`). macOS ships Bison 2.3 and Wine needs 3.0 or newer. The script builds Wine's tools (winebuild, widl, wrc, makedep) natively with the Xcode compiler, then builds the test programs, their import libraries and Wine's PE startup code with the pinned LLVM 21.1.8 (`--with-mingw=clang`, target `x86_64-windows`, lld-link). Every host library is disabled, and Wine itself is never built. Build paths are mapped and `/Brepro` is passed, so a rebuild is byte-identical. A full build takes about 15 minutes with one job on the M1. The programs land in `artifacts/win64/winetest/bin`, with `SHA256SUMS` and `VERSION`. The prebuilt `winetest64-latest.exe` no longer exists (404), so building from the release is the pinned path.
+- **Running.** `winetest.py` lists each program's units (`--list`). It runs every unit in an APFS clone of a template prefix, with `HOME` redirected, under a timeout (default 90 s), and `-j N` runs units in parallel. Guest windows are offscreen, WinMM output is offline and the network is private, so nothing appears on the desktop or leaves the process. No unit had to be excluded; `tests/win64/winetest/exclude.txt` takes `program:unit` lines if one ever must be.
+- **Unit states.**
+  - `clean`: checks ran and none failed.
+  - `skipped`: every check skipped, usually because `GetProcAddress` found nothing.
+  - `failed`
+  - `unimplemented`: the first `unimplemented Win64 service` trap.
+  - `crash`: an unhandled exception, a runner error or no summary.
+  - `timeout`
+
+  The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
+- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, the failure count rises, or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 178 units, about 40 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
+
+First baseline, at the commit that added it. All 338 programs ran in 4.6 minutes with two workers:
+
+- **158 programs do not load.** They import DLLs Transmute does not provide: combase 40, d3d9 16, msvfw32 7, mfplat 6, msdmo 6, dxva2 5, mf 5, d3dcompiler_47 4, ddraw 4, odbccp32 4 and 94 others. Wine's import libraries bind forwarded exports to their final DLL, so COM programs import `combase.dll!CoCreateInstance` and similar rather than ole32. Windows exports both.
+- **The other 180 programs have 538 units:**
+
+  | clean | skipped | failed | missing service | crash | timeout |
+  |---:|---:|---:|---:|---:|---:|
+  | 48 | 133 | 37 | 230 | 89 | 1 |
+
+  Most clean units ran fewer than 25 checks.
+- **Checks.** 1,057,238 executed and 248,803 failed. `kernel32:atom` alone executed 1,049,715 of them; without it, 7,523 checks ran and 4,490 passed.
+- **Top missing services by units blocked:**
+  - `FindActCtxSectionStringA` 8
+  - `MsgWaitForMultipleObjects` 7
+  - `GetExitCodeProcess` 6
+  - `SetWinEventHook` 6
+  - `SHGetDesktopFolder` 5
+  - `RtlInitUnicodeString` 4
+  - `CreateBindCtx` 4
+  - `LoadTypeLib`, `QuerySecurityPackageInfoA` and `SetWindowsHookExA` 3 each
+- **Crashes.** 74 are guest access violations caught by the test's own filter: 48 inside test code, often after an earlier call failed, and 28 calls through a null pointer, typically a function that `GetProcAddress` did not find. The rest are runner errors:
+  - `unterminated guest string` (kernel32 `codepage`, `format_msg`; kernelbase `path`)
+  - guest faults (kernel32 `fiber`, `loader`, `thread`, `path`, `debugger`)
+  - `AMD64 SEH: unwind data outside image` (ntdll `unwind`)
+
+  `kernel32:toolhelp` times out.
+
+Two runtime gaps blocked the harness itself and are fixed here: `kernel32/ntdll!__chkstk`, which every frame larger than a page calls, and `IsBadStringPtrA/W`, through which Wine's `wine_dbgstr_*` formats every string it prints.
+
 ## Networking
 
 `--network private|host` selects the guest's network (`Launch::network`). Child processes inherit it.
@@ -538,6 +592,7 @@ Where the programs now stop (first failure only):
 2. Broaden graphics, COM and managed library support. Current CLI support is a subset of IL and BCL with unsigned sibling assemblies. The runtime has no managed finalization or resurrection. The C# collector tests are separate from native x64 JIT tests. File dialogs remain scripted without hooks or custom templates.
 3. Broaden compatibility beyond the survey in `tests/win64/corpus/survey.py`. Add programs to `scripts/win64/fetch-survey.sh` and fix the first failure of each; `--trace` reports failed `GetProcAddress` lookups. Open items: a low-address layout for images without high-entropy ASLR, launching programs from outside the prefix with their real directory, the networking gaps listed above, and interactive console input.
 4. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
+5. Raise the [Wine conformance](#wine-conformance-tests) numbers. The largest single unlock is `combase.dll`: binding its COM and WinRT exports to the existing ole32 services would let 40 programs load. Then come the DirectX and Media Foundation DLLs, and the services listed in that section. Re-run the suite and refresh the baseline after each runtime change.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
 
