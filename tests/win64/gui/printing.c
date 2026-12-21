@@ -47,6 +47,7 @@ IMPORT int PrintDlgW(void*);
 IMPORT u32 PrintDlgExW(void*);
 IMPORT int PageSetupDlgW(void*);
 IMPORT u32 CommDlgExtendedError(void);
+IMPORT int GetICMProfileW(handle, u32*, u16*);
 
 static const u16 display_name[] = {'D', 'I', 'S', 'P', 'L', 'A', 'Y', 0};
 static const u16 adapter_name[] = {'\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0};
@@ -61,6 +62,10 @@ int entry(void) {
     // Monitor enumerators pass MONITORINFOEX.szDevice as the driver.
     handle adapter = CreateDCW(adapter_name, 0, 0, 0);
     if (!adapter || GetDeviceCaps(adapter, 12) < 24 || !DeleteDC(adapter)) return 2;
+    // No color profile is installed for the display.
+    u32 profile_size = 0;
+    SetLastError(0);
+    if (GetICMProfileW(screen, &profile_size, 0) || GetLastError() != 2) return 2;
     SetLastError(0);
     if (CreateDCW(0, printer_name, 0, 0) || GetLastError() != 1801) return 3;
 

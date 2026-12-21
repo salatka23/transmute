@@ -7481,6 +7481,13 @@ struct Gui::Impl {
             display_dcs.insert(id);
             return id;
         }
+        if (name == "GetICMProfileW" || name == "GetICMProfileA") {
+            // (dc, size, filename): no color profile is installed for the
+            // offscreen display, so there is no file to name.
+            if (!dcs.contains(c.arg(0))) return fail(c, 6);
+            if (!c.arg(1)) return fail(c, 87);
+            return fail(c, 2); // ERROR_FILE_NOT_FOUND
+        }
         if (name == "DeleteDC" && display_dcs.erase(c.arg(0))) {
             dcs.erase(c.arg(0));
             return 1;
@@ -8311,7 +8318,8 @@ bool Gui::supports(std::string_view name) {
         "PostMessageA", "GetMessageA", "PeekMessageA", "DispatchMessageA",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW", "WaitMessage",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
-        "CreateDCW", "CreateDCA", "CreateICW", "CreateICA", "CreatePalette", "CreateHalftonePalette",
+        "CreateDCW", "CreateDCA", "CreateICW", "CreateICA", "GetICMProfileW", "GetICMProfileA",
+        "CreatePalette", "CreateHalftonePalette",
         "GetPaletteEntries", "SetPaletteEntries", "AnimatePalette", "ResizePalette", "GetNearestPaletteIndex",
         "SelectPalette", "RealizePalette", "GetSystemPaletteEntries", "GetSystemPaletteUse", "SetSystemPaletteUse",
         "UpdateColors", "StartDocW", "StartDocA", "EndDoc", "StartPage", "EndPage", "AbortDoc", "SetAbortProc",

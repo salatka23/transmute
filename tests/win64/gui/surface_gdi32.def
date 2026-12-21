@@ -45,3 +45,4 @@ EXPORTS
     AbortDoc
     Escape
     GetCurrentObject
+    GetICMProfileW
