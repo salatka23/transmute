@@ -1265,11 +1265,15 @@ foreach(program d3d11 triangle swapchain texture composite dynamic depth instanc
     set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
 endforeach()
 
-# The built-in d3d9.dll renders through the same Metal queue as D3D11.
+# The built-in d3d9.dll renders through the same Metal queue as D3D11, and
+# d3d8.dll through d3d9.dll's device core.
 win64_import_library(d3d9 "${graphics_tests}")
-foreach(program d3d9 d3d9_pipeline)
+win64_import_library(d3d8 "${graphics_tests}")
+win64_import_library(ddraw "${graphics_tests}")
+foreach(program d3d9 d3d9_pipeline d3d8 ddraw d3d7)
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
-        LIBS "${kernel_lib}" "${guest_dir}/d3d9.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+        LIBS "${kernel_lib}" "${guest_dir}/d3d9.lib" "${guest_dir}/d3d8.lib" "${guest_dir}/ddraw.lib"
+             "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
         HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
     add_test(NAME win64_m6_${program} COMMAND "${Python3_EXECUTABLE}" -B
         "${graphics_tests}/${program}.py" "$<TARGET_FILE:transmute-win64>"
@@ -1333,7 +1337,7 @@ foreach(program menus bitmaps icons dialogs)
         DEPENDS "${gui_tests}/${program}.py" VERBATIM)
     win64_fixture(${program} SOURCE "${gui_tests}/${program}.c" SUBSYSTEM windows
         LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
-            "${guest_dir}/comctl32.lib" "${guest_dir}/${program}.res"
+            "${guest_dir}/comctl32.lib" "${guest_dir}/icons_shell32.lib" "${guest_dir}/${program}.res"
         HEADERS "${api_header}")
     win64_integration(m5_${program} ${program})
 endforeach()

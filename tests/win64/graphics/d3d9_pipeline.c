@@ -5,7 +5,7 @@
 // block, cube and volume textures, shader-model 3 loops and branches, a
 // ps_1_1 program, scissoring, a mip level clamp, instancing, an occlusion
 // query, rendering into a texture, ColorFill with StretchRect, and
-// UpdateTexture. Programs are assembled here from the documented token
+// UpdateTexture. A second frame shows mip chains written through level 0. Programs are assembled here from the documented token
 // format and vtable slots follow the published interface order.
 IMPORT void* Direct3DCreate9(u32);
 IMPORT handle CreateWindowExW(u32, const u16*, const u16*, u32, int, int, int, int, handle, handle, handle, handle);
@@ -226,6 +226,83 @@ static void expect(u32 tile, u32 dx, u32 dy, u32 color) {
     PRINT(" expected ");
     put_hex(color);
     PRINT("\n");
+}
+
+// Fills every level of a mip chain through the address of its first one, as
+// some games do. Level n gets the grey 0x11 * (n + 1).
+static u32 grey(u32 level) { return 0xff000000 | 0x111111 * (level + 1); }
+static void fill_chain(u32* bits, u32 size, u32 levels, int volume) {
+    for (u32 l = 0; l < levels; ++l, size /= 2)
+        for (u32 i = size * size * (volume ? size : 1); i--;) *bits++ = grey(l);
+}
+
+enum { FLAT, CUBE, VOLUME };
+static u32 lock_chain(object* t, int kind, u32 face, u32 level, char** bits) {
+    locked_box lb;
+    locked_rect lr;
+    const u32 result = kind == CUBE ? F(t, 19, lock_face_fn)(t, face, level, &lr, 0, 0)
+                     : kind == FLAT ? F(t, 19, lock_level_fn)(t, level, &lr, 0, 0)
+                                    : F(t, 19, lock_box_fn)(t, level, &lb, 0, 0);
+    *bits = kind == VOLUME ? lb.bits : lr.bits;
+    return result;
+}
+static u32 unlock_chain(object* t, int kind, u32 face, u32 level) {
+    return kind == CUBE ? F(t, 20, u32_u32_fn)(t, face, level) : F(t, 20, u32_fn)(t, level);
+}
+
+// The levels of one face, `size` texels wide at the top, share one block.
+static u32 check_chain(object* t, int kind, u32 face, u32 size, u32 levels) {
+    char *first, *bits;
+    CHECK(lock_chain(t, kind, face, 0, &first));
+    fill_chain((u32*)first, size, levels, kind == VOLUME);
+    CHECK(unlock_chain(t, kind, face, 0));
+    for (u32 l = 0; l < levels; ++l, size /= 2) {
+        CHECK(lock_chain(t, kind, face, l, &bits));
+        CHECK(bits != first || *(u32*)bits != grey(l));
+        CHECK(unlock_chain(t, kind, face, l));
+        first += size * size * (kind == VOLUME ? size : 1) * 4;
+    }
+    return 0;
+}
+
+static u32 mip_chains(object* back) {
+    object *flat = 0, *cube = 0, *volume = 0, *staging = 0, *updated = 0, *copy = 0;
+    CHECK(F(device, CreateTexture, create_texture_fn)(device, 32, 32, 0, 0, 21, 1, &flat, 0));
+    CHECK(F(device, CreateCubeTexture, create_cube_fn)(device, 8, 0, 0, 21, 1, &cube, 0));
+    CHECK(F(device, CreateVolumeTexture, create_volume_fn)(device, 4, 4, 4, 0, 0, 21, 1, &volume, 0));
+    CHECK(F(device, CreateTexture, create_texture_fn)(device, 4, 4, 0, 0, 21, 2, &staging, 0));
+    CHECK(F(device, CreateTexture, create_texture_fn)(device, 4, 4, 0, 0, 21, 0, &updated, 0));
+    CHECK(check_chain(flat, FLAT, 0, 32, 6));
+    for (u32 face = 0; face < 6; ++face) CHECK(check_chain(cube, CUBE, face, 8, 4));
+    CHECK(check_chain(volume, VOLUME, 0, 4, 3));
+    CHECK(check_chain(staging, FLAT, 0, 4, 3));
+    CHECK(F(device, UpdateTexture, copy_fn)(device, staging, updated));
+
+    // One tile per level, 6 + 4 + 3 + 3.
+    object* const all[4] = {flat, cube, volume, updated};
+    static const u32 counts[4] = {6, 4, 3, 3};
+    CHECK(F(device, BeginScene, void_fn)(device));
+    CHECK(F(device, SetSamplerState, u32_u32_u32_fn)(device, 0, 7, 1)); // MIPFILTER POINT
+    for (u32 i = 0, tile = 0; i < 4; ++i) {
+        CHECK(F(device, SetTexture, set_slot_fn)(device, 0, all[i]));
+        for (u32 l = 0; l < counts[i]; ++l, ++tile) {
+            CHECK(F(device, SetSamplerState, u32_u32_u32_fn)(device, 0, 9, l)); // MAXMIPLEVEL
+            CHECK(i == 1 ? direction_tile(tile, 0.1f, 0.2f, -1) : i == 2 ? direction_tile(tile, 0.5f, 0.5f, 0.5f)
+                                                                        : textured_tile(tile));
+        }
+    }
+    CHECK(F(device, SetTexture, set_slot_fn)(device, 0, 0));
+    CHECK(F(device, EndScene, void_fn)(device));
+    locked_rect lr;
+    CHECK(F(device, CreateOffscreenPlainSurface, offscreen_fn)(device, 128, 128, 22, 2, &copy, 0));
+    CHECK(F(device, GetRenderTargetData, copy_fn)(device, back, copy));
+    CHECK(F(copy, 13, lock_rect_fn)(copy, &lr, 0, 0x10));
+    pixels = &lr;
+    for (u32 i = 0, tile = 0; i < 4; ++i)
+        for (u32 l = 0; l < counts[i]; ++l, ++tile) expect(tile, 16, 16, grey(l) & 0xffffff);
+    CHECK(F(copy, 14, void_fn)(copy));
+    CHECK(DROP(flat) || DROP(cube) || DROP(volume) || DROP(staging) || DROP(updated) || DROP(copy));
+    return 0;
 }
 
 u32 entry(void) {
@@ -489,6 +566,7 @@ u32 entry(void) {
     expect(14, 16, 16, 0x00ffff);
     expect(15, 16, 16, 0xffff00);
     CHECK(F(copy, 14, void_fn)(copy));
+    CHECK(mip_chains(back));
 
     CHECK(F(device, SetStreamSource, stream_fn)(device, 0, 0, 0, 0));
     CHECK(F(device, SetStreamSource, stream_fn)(device, 1, 0, 0, 0));
@@ -503,6 +581,6 @@ u32 entry(void) {
     CHECK(DROP(d3d));
     DestroyWindow(window);
     CHECK(failures);
-    PRINT("D3D9 pipeline verified 16 features\n");
+    PRINT("D3D9 pipeline verified 16 features and 16 mip levels\n");
     return 0;
 }
