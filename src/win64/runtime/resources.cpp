@@ -67,6 +67,7 @@ class Directory {
     const ResourceReader& read_;
     std::array<std::pair<Va, Va>, 3> parents_{};
     std::size_t name_budget_ = 8u << 20;
+    bool anywhere_{};
 
     void bounds(Va offset, Va size) const {
         if (offset > dir_.size || size > dir_.size - offset) malformed();
@@ -167,7 +168,12 @@ public:
     }
     Dword child(Dword offset, unsigned level, const Key& wanted) { return descend(offset, level, wanted); }
 
-    Directory(PeDirectory directory, const ResourceReader& read) : dir_(directory), read_(read) {
+    // In a mapped image a leaf's OffsetToData is an ordinary RVA, which
+    // Windows accepts anywhere in the image (packers such as UPX keep
+    // resource data in another section). The returned offset then wraps
+    // below the directory; image_offset() recovers the signed distance.
+    Directory(PeDirectory directory, const ResourceReader& read, bool anywhere = false)
+        : dir_(directory), read_(read), anywhere_(anywhere) {
         if (!dir_.rva || !dir_.size || Va{dir_.rva} + dir_.size > (Va{1} << 32)) malformed();
     }
 
@@ -177,7 +183,12 @@ public:
         offset = descend(offset, 2, language);
         auto leaf = bytes(offset, 16);
         const auto rva = field<Dword>(leaf, 0), length = field<Dword>(leaf, 4);
-        if (field<Dword>(leaf, 12) || rva < dir_.rva) malformed();
+        if (field<Dword>(leaf, 12)) malformed();
+        if (anywhere_ && (rva < dir_.rva || Va{rva} - dir_.rva >= dir_.size)) {
+            if (Va{rva} + length > (Va{1} << 32)) malformed();
+            return {offset, {rva - dir_.rva, length}};
+        }
+        if (rva < dir_.rva) malformed();
         const auto data = rva - dir_.rva;
         bounds(data, length);
         const auto end = Va{data} + length;
@@ -337,7 +348,8 @@ std::optional<Va> ResourceApi::dispatch(std::string_view name, Call& c) {
             auto it = image.info.find(c.arg(1));
             if (it == image.info.end()) throw Error{6};
             if (name == "SizeofResource") return it->second.size;
-            auto address = root + it->second.offset;
+            // Signed: data can precede the directory in a mapped image.
+            auto address = root + Va(std::int64_t(std::int32_t(it->second.offset)));
             image.loaded.insert(address);
             return address;
         }
@@ -350,12 +362,13 @@ std::optional<Va> ResourceApi::dispatch(std::string_view name, Call& c) {
             }
             return data;
         };
-        Directory directory(dir, reader);
+        Directory directory(dir, reader, !image.file);
         auto wide = name.ends_with('W');
         if (name.starts_with("LoadString")) {
             Dword id = Dword(c.arg(1));
             auto result = directory.find(rt_string, id / 16 + 1, 0);
-            return load_string(c, root, result.payload, id % 16, wide);
+            return load_string(c, root + Va(std::int64_t(std::int32_t(result.payload.offset))),
+                               {0, result.payload.size}, id % 16, wide);
         }
         auto ex = name.starts_with("FindResourceEx");
         auto type = key(c, c.arg(ex ? 1 : 2), wide);

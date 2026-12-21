@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/assembly.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -333,7 +334,10 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
             current.managed_only = true;
         }
         resources_.set_image(base,current.image->resource_directory(),main);
-        if (main) library_paths_.manifest(memory_,base,current.image->resource_directory());
+        if (main) {
+            library_paths_.manifest(memory_,base,current.image->resource_directory());
+            platform_.set_elevated(assembly::requests_elevation(memory_,base,current.image->resource_directory()));
+        }
         if (const auto& tls = current.image->tls()) {
             const auto free = std::find(static_tls_.begin(),static_tls_.end(),false);
             if (free == static_tls_.end()) throw LoadError(8,"too many static TLS slots");
@@ -828,6 +832,8 @@ constexpr std::string_view loader_names[]{
     "LdrLoadDll","LdrUnloadDll","LdrGetDllHandle","LdrGetProcedureAddress","LdrFindEntryForAddress",
     "LdrLockLoaderLock","LdrUnlockLoaderLock","LdrRegisterDllNotification","LdrUnregisterDllNotification",
     "RtlAcquirePebLock","RtlReleasePebLock","RtlDllShutdownInProgress","NtTerminateProcess","ZwTerminateProcess",
+    "NtOpenProcessToken","NtOpenProcessTokenEx","ZwOpenProcessToken","ZwOpenProcessTokenEx",
+    "NtAdjustPrivilegesToken","ZwAdjustPrivilegesToken","NtQueryInformationToken","ZwQueryInformationToken",
 };
 } // namespace
 
@@ -934,6 +940,35 @@ std::optional<Va> Runtime::loader_api(std::string_view name, Call& c, GuestThrea
         if (name == "LdrUnregisterDllNotification") return c.arg(0) ? 0 : invalid_parameter;
         if (name == "RtlAcquirePebLock" || name == "RtlReleasePebLock") return 0;
         if (name == "RtlDllShutdownInProgress") return 0;
+        if (name.find("ProcessToken") != name.npos || name.ends_with("PrivilegesToken") ||
+            name.ends_with("InformationToken")) {
+            // The NT token services over the Win32 token model, with the
+            // Win32 errors mapped to NTSTATUS.
+            std::string op;
+            std::vector<Va> args;
+            if (name.find("ProcessToken") != name.npos) {
+                op = "OpenProcessToken";
+                args = {c.arg(0), c.arg(1), c.arg(name.ends_with("Ex") ? 3 : 2)};
+            } else if (name.ends_with("PrivilegesToken")) {
+                op = "AdjustTokenPrivileges";
+                args = {c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4), c.arg(5)};
+            } else {
+                op = "GetTokenInformation";
+                args = {c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4)};
+            }
+            Call proxy(m,args);
+            const auto ok = platform_.dispatch(op,proxy,t.cpu.gs_base).value_or(0);
+            const auto error = proxy.error();
+            if (ok) return op == "AdjustTokenPrivileges" && error == 1300 ? 0x106u : 0u; // STATUS_NOT_ALL_ASSIGNED
+            switch (error) {
+            case 6: return 0xc0000008u;   // STATUS_INVALID_HANDLE
+            case 5: return 0xc0000022u;   // STATUS_ACCESS_DENIED
+            case 122: return 0xc0000023u; // STATUS_BUFFER_TOO_SMALL
+            case 87: return invalid_parameter;
+            case 998: return access_violation;
+            default: return 0xc0000001u;
+            }
+        }
         if (name == "NtTerminateProcess" || name == "ZwTerminateProcess") {
             const auto handle = c.arg(0);
             if (handle == UINT64_MAX) {

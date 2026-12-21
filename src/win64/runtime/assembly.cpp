@@ -140,6 +140,44 @@ void add_files(Redirects& files, xmlNode* root, const Identity& expected) {
 
 } // namespace
 
+bool requests_elevation(const Memory& memory, Va base, PeDirectory resources) {
+    if (!resources.size || base > std::numeric_limits<Va>::max() - resources.rva - resources.size) return false;
+    try {
+        auto read = [&](unsigned offset, unsigned length) {
+            Bytes data(length);
+            memory.read(base + resources.rva + offset, data.data(), data.size());
+            return data;
+        };
+        auto leaf = find_resource(resources, read, 24, 1); // RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID
+        if (!leaf || !leaf->size || leaf->size > max_document) return false;
+        auto app = parse(read(leaf->offset, leaf->size));
+        if (!app) return false;
+        // trustInfo is published in the asm.v2 and asm.v3 namespaces: match
+        // the element path by local name below the assembly root.
+        auto named = [](const xmlNode* node, const char* name) {
+            return node && node->type == XML_ELEMENT_NODE && xmlStrEqual(node->name, BAD_CAST name);
+        };
+        auto children = [&](const xmlNode* parent, const char* name, auto&& visit) {
+            for (auto node = parent ? parent->children : nullptr; node; node = node->next)
+                if (named(node, name)) visit(node);
+        };
+        bool elevated = false;
+        children(xmlDocGetRootElement(app.get()), "trustInfo", [&](const xmlNode* trust) {
+            children(trust, "security", [&](const xmlNode* security) {
+                children(security, "requestedPrivileges", [&](const xmlNode* privileges) {
+                    children(privileges, "requestedExecutionLevel", [&](const xmlNode* level) {
+                        const auto value = attribute(level, "level");
+                        elevated |= value == "requireAdministrator" || value == "highestAvailable";
+                    });
+                });
+            });
+        });
+        return elevated;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 Redirects discover(Files& application, const Memory& memory, Va base, PeDirectory resources) {
     if (!resources.size || base > std::numeric_limits<Va>::max() - resources.rva - resources.size) return {};
     try {

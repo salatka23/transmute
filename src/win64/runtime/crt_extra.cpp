@@ -29,7 +29,7 @@ constexpr Name conversions[]{"mbrtowc","wcrtomb","mbrlen","btowc","wctob","mbsin
                              "_mbschr","_mbsspn","_mbsnbicmp_l","_mbsnbicmp","_ismbblead","_ismbbtrail",
                              "_ismbblead_l","_ismbbtrail_l"};
 constexpr Name wide_streams[]{"fgetwc","fputwc","fputws","ungetwc","getwc","putwc","fgetws","_putws",
-                              "fwprintf","getwchar","_fgetwchar","_fputwchar"};
+                              "fwprintf","fwprintf_s","getwchar","_fgetwchar","_fputwchar"};
 constexpr Name console[]{"_getch","_getche","_getwch","_getwche","_kbhit","_putch","_putwch","_ungetch",
                          "_ungetwch","_getch_nolock","_putch_nolock"};
 constexpr Name strings[]{"strtok","wcsncat","_wcsrev","_strrev","strcoll","wcscoll","strxfrm","wcsxfrm",
@@ -509,7 +509,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             for (auto wc : text) if (!put(wc,file)) return weof;
             return 0;
         }
-        if (name == "fwprintf") {
+        if (name == "fwprintf" || name == "fwprintf_s") { // the _s form also rejects %n
             const auto file = c.arg(0);
             if (!file || !c.arg(1)) { set_errno(e_inval); return crt_eof; }
             std::u16string text;

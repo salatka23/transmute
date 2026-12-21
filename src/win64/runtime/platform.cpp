@@ -177,7 +177,8 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         // The size is in characters: the length on success, the required
         // capacity with ERROR_MORE_DATA.
         const auto format = static_cast<unsigned>(c.arg(0));
-        if (!c.arg(2) || !format || format > 14 || format == 4 || format == 5 || format == 11) return fail(87);
+        if (!c.arg(2) || format > 14 || format == 4 || format == 5 || format == 11) return fail(87);
+        if (!format) return fail(1317); // NameUnknown: ERROR_NO_SUCH_USER
         if (format != 2 && format != 3) return fail(1332);
         const std::string_view value = format == 2 ? "TRANSMUTE\\Transmute" : "Transmute";
         const auto size = static_cast<unsigned>(value.size());
@@ -361,10 +362,12 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         Va authority=0;
         for (unsigned i=0;i<6;++i) authority=authority*256+m.read<std::uint8_t>(sid+2+i);
         const auto first=count ? m.read<unsigned>(sid+8) : 0;
-        // Everyone, Authenticated Users, Interactive, and BUILTIN\\Users.
+        // Everyone, Authenticated Users, Interactive, and BUILTIN\\Users;
+        // BUILTIN\\Administrators too for an elevated process.
         const bool member=(count==1 && ((authority==1 && !first) ||
             (authority==5 && (first==11 || first==4)))) ||
-            (authority==5 && count==2 && first==32 && m.read<unsigned>(sid+12)==545);
+            (authority==5 && count==2 && first==32 && (m.read<unsigned>(sid+12)==545 ||
+                (elevated_ && m.read<unsigned>(sid+12)==544)));
         m.write<unsigned>(c.arg(2),member);
         return 1;
     }
@@ -505,11 +508,27 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
                 std::vector<std::vector<std::uint8_t>> groups{none,{1,1,0,0,0,0,0,1,0,0,0,0},
                     {1,2,0,0,0,0,0,5,32,0,0,0,0x21,2,0,0},{1,1,0,0,0,0,0,5,4,0,0,0},
                     {1,1,0,0,0,0,0,5,11,0,0,0}};
+                if (elevated_) groups.push_back({1,2,0,0,0,0,0,5,32,0,0,0,0x20,2,0,0}); // BUILTIN\\Administrators
                 const unsigned count = static_cast<unsigned>(groups.size());
                 return sids_result(8+16*count,groups,[&](auto& p) {
                     m.write<Va>(out,count);
                     for (unsigned i = 0; i < count; ++i) m.write(out+8+16*i,std::array<Va,2>{p[i],7});
                 });
+            }
+            if (cls == 10) { // TokenStatistics
+                m.write<unsigned>(c.arg(4),56);
+                if (capacity < 56 || !out) return fail(122);
+                std::array<std::uint8_t,56> stats{};
+                auto put = [&](unsigned at, std::uint32_t v) { std::memcpy(stats.data()+at,&v,4); };
+                put(0,static_cast<std::uint32_t>(c.arg(0))); // TokenId
+                put(8,sids::logon_id);                       // AuthenticationId
+                put(16,0xffffffffu); put(20,0x7fffffffu);    // ExpirationTime: never
+                put(24,1);                                   // TokenPrimary
+                put(32,4096); put(36,4096);                  // DynamicCharged/Available
+                put(40,elevated_ ? 6 : 5);                   // GroupCount, as TokenGroups
+                put(48,1);                                   // ModifiedId
+                m.write(out,stats.data(),stats.size());
+                return 1;
             }
             if (cls == 8 || cls == 12) { // TokenType (TokenPrimary), TokenSessionId
                 m.write<unsigned>(c.arg(4),4);
@@ -517,11 +536,12 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
                 m.write<unsigned>(out,1);
                 return 1;
             }
-            // TokenElevationTypeDefault and TokenElevation.
+            // TokenElevationType (18) and TokenElevation (20): Default and
+            // not elevated, or Full and elevated after manifest consent.
             if (c.arg(1) != 18 && c.arg(1) != 20) return fail(87);
             m.write<unsigned>(c.arg(4),4);
             if (c.arg(3) < 4) return fail(122);
-            m.write<unsigned>(c.arg(2),c.arg(1) == 18);
+            m.write<unsigned>(c.arg(2),c.arg(1) == 18 ? (elevated_ ? 2u : 1u) : unsigned(elevated_.load()));
             return 1;
         }
         if (!(it->second & 0x20) || (c.arg(4) && !(it->second & 8))) return fail(5);

@@ -423,6 +423,12 @@ void Runtime::dispatch(GuestThread& t) {
     else if (name == "WSASetEvent") service.name = "SetEvent";
     else if (name == "WSAResetEvent") service.name = "ResetEvent";
     else if (name == "WSAWaitForMultipleEvents") service.name = "WaitForMultipleObjectsEx";
+    else if (name == "GetOverlappedResultEx") {
+        // (handle, overlapped, bytes, milliseconds, alertable). Any nonzero
+        // timeout waits for completion; zero polls like bWait = FALSE.
+        t.cpu.gpr[R9] = t.cpu.gpr[R9] != 0;
+        service.name = "GetOverlappedResult";
+    }
     // NtWaitForSingleObject(handle, alertable, timeout) shares the Win32 wait
     // implementation. Volatile argument registers carry the translated call.
     const bool nt_wait = name == "NtWaitForSingleObject";

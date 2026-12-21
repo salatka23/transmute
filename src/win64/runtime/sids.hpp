@@ -22,4 +22,7 @@ inline constexpr std::array<std::uint8_t,28> account(std::uint32_t rid) {
 inline constexpr auto user = account(user_rid);
 inline constexpr auto none = account(none_rid);
 
+// The account's interactive logon session (TOKEN_STATISTICS.AuthenticationId).
+inline constexpr std::uint32_t logon_id = 0x1f3e1;
+
 } // namespace transmute::win64::sids

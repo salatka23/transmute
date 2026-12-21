@@ -37,7 +37,8 @@ constexpr Name extra_names[]{
     "GetSystemTimeAdjustment","SetSystemTimeAdjustment","SetSystemTime","SetLocalTime",
     "SetThreadLocale","GetThreadLocale","HeapCompact","HeapQueryInformation","HeapSummary",
     "FoldStringW","FoldStringA",
-    "FindFirstVolumeW","FindNextVolumeW","FindVolumeClose","GetVolumeNameForVolumeMountPointW",
+    "FindFirstVolumeW","FindNextVolumeW","FindFirstVolumeA","FindNextVolumeA","FindVolumeClose",
+    "GetVolumeNameForVolumeMountPointW","DefineDosDeviceW","SetVolumeMountPointW","DeleteVolumeMountPointW",
     "GetVolumePathNamesForVolumeNameW","SetVolumeLabelW","SetVolumeLabelA",
     "GetProcessIoCounters","GetProcessWorkingSetSize","GetProcessWorkingSetSizeEx",
     "SetProcessWorkingSetSize","SetProcessWorkingSetSizeEx","GlobalFlags",
@@ -470,19 +471,25 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             m.write(c.arg(3),bytes.data(),bytes.size());
             return bytes.size();
         }
-        if (name == "FindFirstVolumeW") {
+        if (name == "FindFirstVolumeW" || name == "FindFirstVolumeA") {
             if (static_cast<unsigned>(c.arg(1)) < std::size(volume_name)) throw Fail{206}; // FILENAME_EXCED_RANGE
-            m.write(c.arg(0),volume_name,sizeof(volume_name));
+            if (name.back() == 'W') m.write(c.arg(0),volume_name,sizeof(volume_name));
+            else {
+                // The volume GUID path is ASCII.
+                std::array<char,std::size(volume_name)> narrow{};
+                std::ranges::transform(volume_name,narrow.begin(),[](char16_t ch) { return char(ch); });
+                m.write(c.arg(0),narrow);
+            }
             std::lock_guard lock(extra_mutex);
             Va handle = volume_find_handle;
             while (open_volume_finds.contains(handle)) handle += 4;
             open_volume_finds.insert(handle);
             return handle;
         }
-        if (name == "FindNextVolumeW" || name == "FindVolumeClose") {
+        if (name.starts_with("FindNextVolume") || name == "FindVolumeClose") {
             std::lock_guard lock(extra_mutex);
             if (!open_volume_finds.contains(c.arg(0))) throw Fail{6};
-            if (name == "FindNextVolumeW") throw Fail{18}; // ERROR_NO_MORE_FILES
+            if (name != "FindVolumeClose") throw Fail{18}; // ERROR_NO_MORE_FILES
             open_volume_finds.erase(c.arg(0));
             return 1;
         }
@@ -503,6 +510,17 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
             return 1;
         }
         if (name.starts_with("SetVolumeLabel")) throw Fail{5};
+        // The guest sees one fixed volume. DOS device links and volume mount
+        // points belong to the host, so creating or removing one is denied
+        // as it is for a standard user without the required privilege.
+        if (name == "DefineDosDeviceW") {
+            if (!c.arg(1)) throw Fail{87};
+            throw Fail{5};
+        }
+        if (name == "SetVolumeMountPointW" || name == "DeleteVolumeMountPointW") {
+            if (!c.arg(0)) throw Fail{87};
+            throw Fail{5};
+        }
         if (name == "GetProcessIoCounters") {
             if (!self(c.arg(0))) throw Fail{5};
             m.write(c.arg(1),std::array<Va,6>{0,0,0,0,0,0});
