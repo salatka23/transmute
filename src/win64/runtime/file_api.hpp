@@ -59,6 +59,9 @@ public:
     WaitSource wait_source(Va handle, std::function<void()> wake);
     void request_stop(); // release any indefinite completion waits before joining guest workers
     static bool supports(std::string_view name);
+    // Disk services on a standard stream that the host redirected to a file.
+    static bool stream_service(std::string_view name);
+    Va stream(std::string_view name, Call& call, unsigned index);
     std::optional<Va> dispatch(std::string_view name, Call& call);
 
 private:

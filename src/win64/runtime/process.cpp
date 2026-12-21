@@ -1240,6 +1240,17 @@ void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
 
 void ProcessApi::bind_files(Streams streams) { impl_->file_streams = std::move(streams); }
 
+std::optional<unsigned> ProcessApi::standard_stream(Va handle) const {
+    std::lock_guard lock(impl_->mutex);
+    if (handle >= 0x100 && handle <= 0x102) {
+        if (!impl_->standard[handle - 0x100]) return std::nullopt;
+        return unsigned(handle - 0x100);
+    }
+    const auto it = impl_->handles.find(handle);
+    if (it == impl_->handles.end() || it->second.stream < 0) return std::nullopt;
+    return unsigned(it->second.stream);
+}
+
 void ProcessApi::bind_names(ObjectNames& names) { impl_->names = &names; }
 
 Va ProcessApi::insert_job(const std::shared_ptr<void>& job, const std::u16string& path, std::uint32_t access,

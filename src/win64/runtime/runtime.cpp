@@ -731,6 +731,8 @@ void Runtime::dispatch(GuestThread& t) {
     }
     if (!result && Registry::supports(name)) result = registry_.dispatch(name,call,t.cpu.gs_base);
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
+    if (!result && FileApi::stream_service(name))
+        if (const auto index = process_.standard_stream(call.arg(0))) result = file_api_.stream(name,call,*index);
     if (!result && FileApi::supports(name)) {
         result = file_api_.dispatch(name,call);
         // An alerted completion wait runs the queued APCs before it returns.

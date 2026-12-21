@@ -61,6 +61,8 @@ public:
     // Finds an inheritable disk or null-device handle for a child's stream.
     using Streams = std::function<std::shared_ptr<File>(Va token, bool input)>;
     void bind_files(Streams streams);
+    // The host stream (0 to 2) behind an open standard handle or a duplicate.
+    std::optional<unsigned> standard_stream(Va handle) const;
     // Job names share the namespace of the other kernel objects.
     void bind_names(ObjectNames& names);
     // The NT view of jobs (nt_objects.cpp): a handle to `job`, or to a new

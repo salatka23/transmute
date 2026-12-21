@@ -1247,6 +1247,20 @@ void Files::update_state(std::string_view name, std::size_t limit,
     }
 }
 
+std::shared_ptr<File> Files::standard_stream(unsigned index) {
+    struct stat st{};
+    if (index > 2 || fstat(int(index),&st)) throw FileError(6,"no standard stream");
+    if (!S_ISREG(st.st_mode)) throw FileError(S_ISCHR(st.st_mode) ? 1 : 6,"standard stream is not a file");
+    Descriptor fd(fcntl(int(index),F_DUPFD_CLOEXEC,3));
+    if (fd.get() < 0) fail("open standard stream");
+    std::lock_guard lock(impl_->mutex);
+    auto object = std::make_unique<File::Impl>(std::move(fd),u"",AccessMode(index ? 0x40000000u : 0x80000000u),true,7);
+    object->share->deletion = std::make_shared<Deletion>();
+    if (!impl_->lock_domain) impl_->lock_domain = ByteLocks::domain(impl_->drive.get());
+    object->locks = std::make_unique<ByteLocks>(impl_->lock_domain,object->share->ino);
+    return std::shared_ptr<File>(new File(std::move(object)));
+}
+
 std::u16string Files::final_name(const File& file) const {
     std::lock_guard lock(impl_->mutex);
     impl_->require_owned(file);

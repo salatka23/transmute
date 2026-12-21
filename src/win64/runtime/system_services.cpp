@@ -1,4 +1,5 @@
 #include "win64/runtime/system_services.hpp"
+#include "win64/runtime/cache_topology.hpp"
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/resolver.hpp"
 #include "win64/runtime/cert_store.hpp"
@@ -89,18 +90,24 @@ Va verify_version(Call& c, bool wide) {
 }
 
 Va processor_topology(Call& c) {
-    // One virtual package and NUMA node, eight independent CPU cores. The
-    // guest does not expose host cache geometry or an SMT relationship.
+    // One virtual package and NUMA node, eight independent CPU cores and
+    // their virtual caches. There is no SMT relationship.
     struct Relation {
         Va mask;
         Dword kind, reserved;
         std::array<Va,2> detail;
     };
     static_assert(sizeof(Relation) == 32);
-    std::array<Relation,10> entries{};
+    std::array<Relation,35> entries{};
     for (unsigned i = 0; i < 8; ++i) entries[i].mask = Va{1} << i;
     entries[8] = {0xff,1,0,{}};
     entries[9] = {0xff,3,0,{}};
+    std::size_t next = 10;
+    for (const auto& cache : cache_levels)
+        for (unsigned i = 0; i < (cache.shared ? 1 : 8); ++i) // CACHE_DESCRIPTOR
+            entries[next++] = {cache.shared ? Va{0xff} : Va{1} << i,2,0,
+                {Va{cache.level} | (Va{cache.associativity} << 8) | (Va{cache.line} << 16) | (Va{cache.size} << 32),
+                 cache.type}};
     if (!c.arg(1)) { c.error(87); return 0; }
     try {
         const auto capacity = c.memory.read<Dword>(c.arg(1));

@@ -113,6 +113,7 @@ public:
 private:
     friend struct MsvcpOps;
     friend struct CoreOps; // service_table.hpp
+    friend struct DebugHelp; // dbghelp.cpp
     std::map<std::string,std::shared_ptr<void>,std::less<>> core_state_; // private to each service file
     std::mutex core_mutex_;
     struct Module {

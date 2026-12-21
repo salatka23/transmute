@@ -35,6 +35,12 @@ template<class T> constexpr Operation<T(*)(T,T)> binary[]{
 };
 constexpr Name other[]{"_isnan","_finite","_fpclass","ldexp","scalbn","modf","frexp","ilogb",
                        "fma","_chgsign","remquo","lrint","llrint","lround","llround"};
+// Windows long double is binary64, so these share the double versions. The
+// headers define the remaining long double functions inline.
+constexpr Name long_double[]{"acoshl","asinhl","atanhl","cbrtl","copysignl","erfcl","erfl","exp2l","expm1l",
+                             "fdiml","fmal","fmaxl","fminl","ilogbl","lgammal","llrintl","llroundl","log1pl",
+                             "logbl","lrintl","lroundl","nearbyintl","nextafterl","remainderl","remquol","rintl",
+                             "roundl","scalbnl","tgammal","truncl"};
 constexpr Name conversions[]{"atof","_wtof","strtod","strtof","strtold","wcstod","wcstof","wcstold"};
 
 template<class F,std::size_t N>
@@ -208,7 +214,8 @@ Va calculate(Name name, Call& c) {
 
 bool math_export(Name name) {
     return scalar(name) || (name.ends_with('f') && scalar(name.substr(0,name.size()-1))) ||
-           std::ranges::find(conversions,name)!=std::end(conversions);
+           std::ranges::find(conversions,name)!=std::end(conversions) ||
+           std::ranges::find(long_double,name)!=std::end(long_double);
 }
 
 std::optional<Va> math(Name name,Call& c,GuestThread& t,Streams& streams) {
@@ -219,7 +226,7 @@ std::optional<Va> math(Name name,Call& c,GuestThread& t,Streams& streams) {
         return parse<double>(name,c,streams,t.cpu.gs_base);
     }
     const bool single=name.ends_with('f') && name!="modf";
-    if (single) name.remove_suffix(1);
+    if (single || std::ranges::find(long_double,name)!=std::end(long_double)) name.remove_suffix(1);
     if (!scalar(name) && name!="__std_smf_hypot3") return std::nullopt;
     FloatingEnvironment env(t.cpu.mxcsr);
     const auto result=single ? calculate<float>(name,c) : calculate<double>(name,c);
