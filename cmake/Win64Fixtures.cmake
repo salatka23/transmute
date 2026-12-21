@@ -441,6 +441,8 @@ win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAG
 win64_integration(m3_unwind unwind)
 win64_fixture(target_context SOURCE "${guest_source}/target_context.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_target_context target_context)
+win64_fixture(foreign_unwind SOURCE "${guest_source}/foreign_unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
+win64_integration(m3_foreign_unwind foreign_unwind)
 win64_import_library(jump_crt)
 win64_import_library(jump_vcr)
 win64_fixture(jump SOURCE "${guest_source}/jump.S" FLAGS -Qunused-arguments
@@ -1103,6 +1105,9 @@ foreach(module kernel32 kernelbase combase ntdll user32 rpcrt4 dwmapi shlwapi sh
 endforeach()
 win64_fixture(compat_core SOURCE "${compat_tests}/compat_core.c" LIBS ${compat_core_libs} HEADERS "${api_header}")
 win64_integration(compat_core compat_core)
+win64_fixture(compat_apps SOURCE "${compat_tests}/compat_apps.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
+win64_integration(compat_apps compat_apps)
 foreach(module kernel32 gdi32 user32 setupapi advapi32)
     win64_import_library(compat_display_${module} "${compat_tests}")
     list(APPEND compat_display_libs "${guest_dir}/compat_display_${module}.lib")

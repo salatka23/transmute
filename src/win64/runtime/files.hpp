@@ -124,6 +124,10 @@ public:
     void make_directory(std::u16string_view path);
     void set_attributes(std::u16string_view path, std::uint32_t attributes);
     std::u16string absolute(std::u16string_view path) const;
+    // NUL (also "C:\\dir\\nul.txt", "\\\\.\\NUL") names the null device;
+    // absolute() maps it to null_device_path, which open() accepts.
+    static bool null_device(std::u16string_view path);
+    static constexpr std::u16string_view null_device_path = u"\\\\.\\NUL";
     // GetFullPathName is lexical: wildcards are kept and nothing is opened.
     std::u16string full_path(std::u16string_view path) const;
     std::u16string final_name(const File& file) const;

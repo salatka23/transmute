@@ -130,6 +130,9 @@ void Runtime::environment() {
     unicode(parameters+0x60,process_strings+0x30000,image_name_);
     const auto ansi = utf8(command);
     memory_.write(command_a_,ansi.c_str(),ansi.size()+1);
+    // _pgmptr's narrow image path; the wide one is the PEB's ImagePathName.
+    const auto image_ansi = utf8(image_name_);
+    memory_.write(process_strings+0x20000,image_ansi.c_str(),image_ansi.size()+1);
     for (unsigned i=0; i<3; ++i) memory_.write<Va>(parameters+0x20+8*i,0x100+i);
     process_.bind_parameters(parameters);
 }
@@ -588,6 +591,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && shlwapi_text_export(service.library,name)) result = shlwapi_text_api(name,call);
     if (!result && kernel_extra_export(service.library,name)) result = kernel_extra_api(name,call,t);
     if (!result) result = system_extra_api(service.library,name,call,t);
+    if (!result) result = app_api(service.library,name,call,t);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Devices::owns(service.library)) result = devices_.dispatch(service.library,name,call);

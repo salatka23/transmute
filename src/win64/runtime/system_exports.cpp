@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/shell_strings.hpp"
 #include "win64/runtime/loopback.hpp"
 #include "win64/runtime/resolver.hpp"
 #include "win64/runtime/cert_store.hpp"
@@ -86,7 +87,7 @@ Name gui_module(Name name) {
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
-        "CreateStatusWindowW","CreateStatusWindowA",
+        "CreateStatusWindowW","CreateStatusWindowA","CreateUpDownControl",
         "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc",
         "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent",
         "CreatePropertySheetPageW","CreatePropertySheetPageA","DestroyPropertySheetPage"
@@ -113,10 +114,15 @@ Name gui_module(Name name) {
 } // namespace
 
 bool Runtime::system_export(Name library, Name name) {
+    // Only KernelBase (api-ms-win-core-synch-l1-2-0) exports the address
+    // waits. Programs probe kernel32 for them and must see them missing.
+    if (library == "kernel32.dll" && name.starts_with("W") &&
+        (name == "WaitOnAddress" || name == "WakeByAddressAll" || name == "WakeByAddressSingle"))
+        return false;
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
         fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
         nt_string_export(library,name) || kernel_core_export(library,name) || shlwapi_text_export(library,name) ||
-        kernel_extra_export(library,name) || system_extra_export(library,name) ||
+        kernel_extra_export(library,name) || system_extra_export(library,name) || app_export(library,name) ||
         fallback_services::exported(library,name)) return true;
     if (crt_extra_export(library,name)) return true;
     if (cxx_support_export(library,name)) return true;
@@ -133,6 +139,9 @@ bool Runtime::system_export(Name library, Name name) {
     if (name == "__chkstk") return kernel || library == "ntdll.dll";
     if (name.starts_with("__stdio_common_")) return library=="ucrtbase.dll" && Streams::supports(name);
     if (crt && (name=="srand" || name=="rand")) return true;
+    // msvcrt's swprintf is the legacy form without a count; ucrtbase has
+    // only the __stdio_common entry point behind its inline swprintf.
+    if (name=="swprintf" || name=="vswprintf") return library=="msvcrt.dll";
     if (library=="msvcrt.dll") {
         constexpr Name rtti[]{"??1type_info@@UEAA@XZ","?name@type_info@@QEBAPEBDXZ",
             "?raw_name@type_info@@QEBAPEBDXZ","?before@type_info@@QEBAHAEBV1@@Z",
@@ -245,6 +254,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (name == "IsNetworkAlive" || name == "IsDestinationReachableW") return library == "sensapi.dll";
     if (name == "timeGetTime" || Multimedia::supports(name)) return library == "winmm.dll";
     if (VersionApi::supports(name)) return library == "version.dll";
+    if (shell_strings::supports(name)) return library == "shlwapi.dll";
     // KernelBase also exports the shlwapi path functions.
     if (name.starts_with("Path")) return library == "shlwapi.dll" || library == "kernelbase.dll";
     if (name.starts_with("Color") || name.starts_with("Assoc"))

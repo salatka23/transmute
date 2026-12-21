@@ -53,4 +53,30 @@ fetch hyperfine "$gh/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine-v1.19
     3e488eea6d930f54a43b1b2c8c01226286c7c01b5ba7211d7beb9029918a616c zip
 fetch delta "$gh/dandavison/delta/releases/download/0.18.2/delta-0.18.2-x86_64-pc-windows-msvc.zip" \
     6ea59864091b4cfca89d9ee38388ff1a3ccdc8244b6e1cdd5201259de89b0b06 zip
+# Second batch (feat/app-blockers): Haskell, MinGW-w64/MSYS2, CMake-built
+# MSVC, Go, Win32/MFC and Qt GUI programs.
+fetch pandoc "$gh/jgm/pandoc/releases/download/3.6/pandoc-3.6-windows-x86_64.zip" \
+    06732b7b96d3b99f711ba1bf24f289fcb5bc9561192bdc1bd9514c17c8aa2c20 zip
+fetch mingit "$gh/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip" \
+    50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a zip
+fetch ninja "$gh/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip" \
+    f550fec705b6d6ff58f2db3c374c2277a37691678d6aba463adcbb129108467a zip
+fetch cmake "$gh/Kitware/CMake/releases/download/v3.31.2/cmake-3.31.2-windows-x86_64.zip" \
+    109c29a744d648863d3637b4963c90088045c8d92799c68c9b9d8713407776c8 zip
+fetch gh "$gh/cli/cli/releases/download/v2.63.2/gh_2.63.2_windows_amd64.zip" \
+    da7eaeb29cd9251cc477402681efc72ac2283ced94e63a69c1e3bc9aca99eb9b zip
+fetch hugo "$gh/gohugoio/hugo/releases/download/v0.140.2/hugo_0.140.2_windows-amd64.zip" \
+    14b13e4d7c8bce117a757b15133b4252dc5793542398d0566afebe4fb0b542aa zip
+fetch graphviz https://gitlab.com/api/v4/projects/4207231/packages/generic/graphviz-releases/12.2.1/windows_10_cmake_Release_Graphviz-12.2.1-win64.zip \
+    82c34e6a73b8158bee357d1c51aac08925edc8f4a9f517f591fb8df989405ad4 zip
+fetch python313 https://www.python.org/ftp/python/3.13.1/python-3.13.1-embed-amd64.zip \
+    7b7923ff0183a8b8fca90f6047184b419b108cb437f75fc1c002f9d2f8bcec16 zip
+fetch notepad4 "$gh/zufuliu/notepad4/releases/download/v26.10r6392/Notepad4_en_x64_v26.10r6392.zip" \
+    1be2dc06b18a517054541af74775e9623eef19f436a2fdb60cc1895bc6aa1067 zip
+fetch mpchc "$gh/clsid2/mpc-hc/releases/download/2.3.7/MPC-HC.2.3.7.x64.zip" \
+    c649068b0debc77a4c025dbb95f1646360e9a35a2649ebfc294858557ac8ea04 zip
+fetch sqlitebrowser "$gh/sqlitebrowser/sqlitebrowser/releases/download/v3.13.1/DB.Browser.for.SQLite-v3.13.1-win64.zip" \
+    22375e275ec42d96de1d3b8e9ea4ed86d2a3505c4d0ffcbd1af67aa4003e5e4d zip
+fetch ditto "$gh/sabrogden/Ditto/releases/download/3.24.246.0/DittoPortable_64bit_3_24_246_0.zip" \
+    d3e1e90d6cf8fa8fc067d718d150422f34feac40081137643b2987cd6da0f004 zip
 echo "survey programs ready in $dir"

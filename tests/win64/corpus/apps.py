@@ -1,0 +1,161 @@
+"""Run unmodified desktop programs offscreen and report how far each gets.
+
+Usage: python3 -B tests/win64/corpus/apps.py RUNNER PREFIX [NAME...]
+
+The programs come from the ignored artifacts/win64/{census,survey2,survey}
+directories (see scripts/win64/fetch-survey.sh). Each one is cloned into
+PREFIX/Apps/<dir> on first use, started with a time limit and, for GUI
+programs, a scripted close of the main window. One JSON line per program
+reports the exit status, the first unimplemented service, fault or
+GetProcAddress miss, and the window, paint and present counts.
+
+APPS_TRACE=1 adds --trace (needed for GetProcAddress misses); APPS_LIMIT
+overrides the per-program time limit.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+ART = ROOT / "artifacts" / "win64"
+
+# name: (source directory under artifacts/win64, exe relative to it, args, seconds, gui)
+CASES = {
+    "winmerge": ("survey2/winmerge/WinMerge", "WinMergeU.exe", [], 60, True),
+    "doublecmd": ("survey2/doublecmd/doublecmd", "doublecmd.exe", [], 60, True),
+    "everything": ("survey2/everything", "everything.exe", [], 40, True),
+    "putty": ("survey2/dl", "putty.exe", [], 40, True),
+    "sumatra": ("survey2/sumatra", "SumatraPDF-3.5.2-64.exe", [], 60, True),
+    "npp": ("survey2/npp", "notepad++.exe", [], 60, True),
+    "keepassxc": ("census/keepassxc/KeePassXC-2.7.9-Win64", "KeePassXC.exe", [], 90, True),
+    "keepassxc-cli": ("census/keepassxc/KeePassXC-2.7.9-Win64", "keepassxc-cli.exe", ["--version"], 60, False),
+    "audacity": ("census/audacity/audacity-win-3.7.1-64bit", "Audacity.exe", [], 90, True),
+    "ahk": ("census/ahk", "AutoHotkey64.exe", ["/ErrorStdOut", "C:\\Temp\\hello.ahk"], 40, False),
+    "vlc": ("census/vlc/vlc-3.0.21", "vlc.exe", ["-I", "dummy", "--no-video", "vlc://quit"], 60, False),
+    "vlc-version": ("census/vlc/vlc-3.0.21", "vlc.exe", ["--version"], 60, False),
+    "nvim": ("census/nvim/nvim-win64", "bin/nvim.exe", ["--headless", "--clean", "+qa"], 60, False),
+    "nvim-version": ("census/nvim/nvim-win64", "bin/nvim.exe", ["--version"], 60, False),
+    "rufus": ("census/rufus", "rufus.exe", [], 40, True),
+    "godot-console": ("census/godot", "Godot_v4.3-stable_win64_console.exe", ["--headless", "--version"], 60, False),
+}
+
+def add_survey_cases():
+    """The second batch in fetch-survey.sh (never run before this branch)."""
+    py = ("import sys,hashlib,json,sqlite3,zlib;"
+          "print(sys.version_info[:2],hashlib.sha256(b'x').hexdigest()[:8],"
+          "json.dumps({'a':[1,2]}),sqlite3.sqlite_version_info[0],len(zlib.compress(b'a'*999)))")
+    extra = {
+        # name: (dir, exe, args, seconds, gui)
+        "pandoc": ("survey/pandoc/pandoc-3.6", "pandoc.exe", ["--version"], 60, False),
+        "pandoc-md": ("survey/pandoc/pandoc-3.6", "pandoc.exe", ["-f", "markdown", "-t", "html", "C:\\Temp\\in.md"], 90, False),
+        "git": ("survey/mingit", "cmd/git.exe", ["--version"], 60, False),
+        "git-init": ("survey/mingit", "cmd/git.exe", ["init", "-q", "C:\\Temp\\repo"], 60, False),
+        "ninja": ("survey/ninja", "ninja.exe", ["--version"], 30, False),
+        "cmake": ("survey/cmake/cmake-3.31.2-windows-x86_64", "bin/cmake.exe", ["--version"], 60, False),
+        "cmake-e": ("survey/cmake/cmake-3.31.2-windows-x86_64", "bin/cmake.exe", ["-E", "sha256sum", "C:\\Temp\\in.md"], 60, False),
+        "gh": ("survey/gh", "bin/gh.exe", ["--version"], 60, False),
+        "hugo": ("survey/hugo", "hugo.exe", ["version"], 60, False),
+        "dot": ("survey/graphviz/Graphviz-12.2.1-win64", "bin/dot.exe", ["-Tsvg", "C:\\Temp\\g.dot"], 60, False),
+        "python313": ("survey/python313", "python.exe", ["-c", py], 60, False),
+        "notepad4": ("survey/notepad4", "Notepad4.exe", [], 40, True),
+        "mpchc": ("survey/mpchc", "mpc-hc64.exe", [], 60, True),
+        "sqlitebrowser": ("survey/sqlitebrowser", "DB Browser for SQLite.exe", [], 90, True),
+        "ditto": ("survey/ditto/Ditto", "Ditto.exe", [], 40, True),
+        "sqlite3": ("census/sqlite", "sqlite3.exe", ["-version"], 30, False),
+    }
+    for name, case in extra.items():
+        CASES.setdefault(name, case)
+
+add_survey_cases()
+
+UNIMPL = re.compile(r"(unsupported service|unimplemented|unresolved|failed service|fault|"
+                    r"GetProcAddress miss|cannot load|rejected|not found|transmute-win64:)", re.I)
+
+
+def prepare(prefix, name):
+    src, exe, *_ = CASES[name]
+    source = ART / src
+    if not (source / exe).exists():
+        return None
+    dest = Path(prefix) / "Apps" / src.replace("/", "_")
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # APFS clone: cheap, and the guest may write next to its executable.
+        if subprocess.run(["cp", "-cR", str(source), str(dest)]).returncode != 0:
+            shutil.copytree(source, dest, symlinks=True)
+    return dest
+
+
+# Input files some programs need, written into the prefix before they run.
+MARKDOWN = "# Title\n\nSome *emphasis* and a [link](http://example.com).\n\n- one\n- two\n"
+INPUTS = {
+    "pandoc-md": {"Temp/in.md": MARKDOWN},
+    "cmake-e": {"Temp/in.md": MARKDOWN},
+    "dot": {"Temp/g.dot": "digraph G { a -> b; b -> c; a -> c; }\n"},
+    "ahk": {"Temp/hello.ahk": 'FileAppend "AutoHotkey " A_AhkVersion " says " (6*7) "`n", "*"\nExitApp 7\n'},
+}
+
+
+def run(runner, prefix, name, trace):
+    src, exe, args, limit, gui = CASES[name]
+    for path, text in INPUTS.get(name, {}).items():
+        target = Path(prefix) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    dest = prepare(prefix, name)
+    if dest is None:
+        return {"name": name, "code": "absent"}
+    guest_dir = "C:\\Apps\\" + dest.name
+    with tempfile.TemporaryDirectory() as scratch:
+        events = Path(scratch) / "events"
+        events.write_text("main close\n")
+        cmd = [runner, "--engine", "jit", "--stats", "--prefix", prefix, "--cwd", guest_dir]
+        if gui:
+            cmd += ["--events", str(events)]
+        if trace:
+            cmd.append("--trace")
+        cmd += [str(dest / exe), *args]
+        start = time.time()
+        try:
+            limit = int(os.environ.get("APPS_LIMIT", limit))
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+            code, out, err = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as e:
+            code, out, err = "timeout", e.stdout or b"", e.stderr or b""
+        elapsed = time.time() - start
+    text = err.decode("utf-8", "replace")
+    log = Path(prefix) / "logs"
+    log.mkdir(exist_ok=True)
+    (log / f"{name}.err").write_text(text)
+    (log / f"{name}.out").write_bytes(out)
+    lines = [l for l in text.splitlines() if l.strip() and not l.startswith('{"host"')]
+    misses = [l.split("GetProcAddress miss ", 1)[1] for l in lines if "GetProcAddress miss" in l]
+    first = next((l for l in lines if "transmute-win64:" in l or "unsupported" in l.lower()), "")
+    stats = {}
+    for line in text.splitlines():
+        if line.startswith('{"host"'):
+            try:
+                stats = json.loads(line)
+            except ValueError:
+                pass
+    gui_stats = {k: stats.get(k) for k in ("windows", "paints", "presents", "exit_code") if k in stats}
+    return {"name": name, "code": code, "seconds": round(elapsed, 1), "first": first.strip()[:240],
+            **gui_stats, "misses": misses[:8], "stdout": out.decode("utf-8", "replace")[-200:]}
+
+
+def main():
+    runner, prefix = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+    names = sys.argv[3:] or list(CASES)
+    trace = os.environ.get("APPS_TRACE") == "1"
+    for name in names:
+        print(json.dumps(run(runner, prefix, name, trace)), flush=True)
+
+
+if __name__ == "__main__":
+    main()

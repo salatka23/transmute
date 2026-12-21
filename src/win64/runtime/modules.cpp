@@ -26,6 +26,9 @@ std::string key(std::string_view name) {
     // The COM API sets resolve to combase on Windows; ole32 exports the
     // same functions here.
     if (result.starts_with("api-ms-win-core-com-")) return "ole32.dll";
+    // The address-wait contract lives in KernelBase; kernel32 does not
+    // export WaitOnAddress, and VLC's thread setup depends on that.
+    if (result.starts_with("api-ms-win-core-synch-")) return "kernelbase.dll";
     if (result.starts_with("api-ms-win-core-") || result.starts_with("ext-ms-win-kernel")) return "kernel32.dll";
     // Other API set contracts resolve to their documented host DLLs.
     for (auto prefix : {"api-ms-win-security-","api-ms-win-eventing-","api-ms-win-service-","ext-ms-win-advapi32-"})
@@ -108,6 +111,9 @@ std::string automation_ordinal(unsigned ordinal) {
     case 148: return "SafeArrayPtrOfIndex";
     case 149: return "SysStringByteLen";
     case 150: return "SysAllocStringByteLen";
+    case 161: return "LoadTypeLib";
+    case 162: return "LoadRegTypeLib";
+    case 183: return "LoadTypeLibEx";
     case 200: return "GetErrorInfo";
     case 201: return "SetErrorInfo";
     case 202: return "CreateErrorInfo";
@@ -117,6 +123,32 @@ std::string automation_ordinal(unsigned ordinal) {
 }
 
 } // namespace
+
+// Core API sets live in KernelBase, which also hosts token and registry
+// functions that advapi32 exports here (OpenProcessToken from
+// api-ms-win-core-processthreads, for example). kernel32 itself keeps its
+// own, smaller export table.
+bool Runtime::kernelbase_advapi(std::string_view dll, std::string_view name) {
+    const auto library = key(dll);
+    const bool host = library == "kernelbase.dll" ||
+        (library == "kernel32.dll" && lower(dll).starts_with("api-ms-win-core-"));
+    return host && !name.empty() && !system_export(library,name) &&
+           system_export("advapi32.dll",name);
+}
+
+// ntdll, kernel32 and KernelBase are mapped into every Windows process,
+// so GetModuleHandle finds them (and the API sets they host) even when the
+// program never imported them.
+Va Runtime::resident(GuestThread& t, std::string_view requested) {
+    const auto name = key(requested);
+    if (name != "ntdll.dll" && name != "kernel32.dll" && name != "kernelbase.dll") return 0;
+    if (requested.find_first_of("/\\:") != requested.npos) return 0;
+    try {
+        return load(t,name,true,false);
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
 
 Va Runtime::lookup(std::string_view requested) {
     std::lock_guard lock(modules_mutex_);
@@ -310,7 +342,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         // Leave delay IAT slots pointing to the image's own thunks. Its
         // helper decides when to load a DLL and how to handle absence.
         current.image->bind(memory_,base,[&](std::string_view dll,std::string_view symbol,std::uint16_t ordinal) {
-            const auto target = load(t,dll,false,false,0,&current);
+            const auto target = load(t,kernelbase_advapi(dll,symbol) ? "advapi32.dll" : dll,false,false,0,&current);
             const auto result = resolve(t,target,symbol,ordinal,true);
             if (!result) {
                 const auto item = symbol.empty() ? "#" + std::to_string(ordinal) : std::string(symbol);
@@ -362,6 +394,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
             name = std::move(mapped);
         }
     }
+    if (kernelbase_advapi(dll,name)) library = "advapi32.dll";
     // COMBASE implements the COM library that OLE32 re-exports; programs
     // linked against combase reach the same ole32 services.
     if (library == "combase.dll" && !name.empty() && !system_export(library,name) &&
@@ -372,6 +405,13 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     if (library == "ntdll.dll" && !name.empty() && !system_export(library,name) &&
         ntdll_crt_export(name) && system_export("msvcrt.dll",name))
         library = "msvcrt.dll";
+    // SHELL32 also exports a few ANSI functions under their undecorated
+    // pre-Unicode names; Free Pascal's Windows units import those.
+    if (library == "shell32.dll") {
+        constexpr std::string_view ansi[]{"SHGetFileInfo","SHFileOperation","DragQueryFile",
+            "SHGetPathFromIDList","SHBrowseForFolder","ShellExecuteEx","Shell_NotifyIcon"};
+        if (std::ranges::find(ansi,name) != std::end(ansi)) name += 'A';
+    }
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
     if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
     if (name.empty() && library == "shlwapi.dll" && (ordinal == 1 || ordinal == 2))
@@ -393,6 +433,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     }
     if (name.empty() && library == "comctl32.dll") {
         switch (ordinal) {
+        case 16: name = "CreateUpDownControl"; break;
         case 17: name = "InitCommonControls"; break;
         case 344: name = "TaskDialog"; break;
         case 345: name = "TaskDialogIndirect"; break;
@@ -616,7 +657,9 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
             const auto mod = module_for(c.arg(1));
             base = mod && modules_.contains(mod->base) ? mod->base : 0;
         } else if (c.arg(1)) {
-            base = lookup(name.back() == 'A' ? c.narrow(c.arg(1)) : utf8(c.wide(c.arg(1))));
+            const auto requested = name.back() == 'A' ? c.narrow(c.arg(1)) : utf8(c.wide(c.arg(1)));
+            base = lookup(requested);
+            if (!base) base = resident(t,requested);
         }
         memory_.write(c.arg(2),base);
         if (!base) { c.error(126); return 0; }
@@ -655,6 +698,7 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
     }
     if (name == "GetModuleHandleA" || name == "GetModuleHandleW") {
         auto base = c.arg(0) ? lookup(path()) : image_base_;
+        if (!base && c.arg(0)) base = resident(t,path());
         if (!base) c.error(126);
         return base;
     }

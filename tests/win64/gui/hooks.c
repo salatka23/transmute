@@ -31,6 +31,7 @@ IMPORT u64 SendMessageTimeoutW(handle,u32,u64,u64,u32,u32,u64*);
 IMPORT int ChangeWindowMessageFilterEx(handle,u32,u32,u32*);
 IMPORT int PostMessageW(handle,u32,u64,u64);
 IMPORT int GetMessageW(message*,handle,u32,u32);
+IMPORT int PeekMessageW(message*,handle,u32,u32,u32);
 IMPORT u64 DispatchMessageW(const message*);
 IMPORT handle SetWindowsHookExW(int,hookproc,handle,u32);
 IMPORT u64 CallNextHookEx(handle,int,u64,u64);
@@ -72,6 +73,17 @@ static u64 later(int code,u64 current,u64 address) {
     m->w=0;
     m->id=0;
     return 99;
+}
+
+// WH_GETMESSAGE sees the retrieved MSG and may change it in place.
+static u32 retrieved, removed;
+static u64 getter(int code,u64 removing,u64 address) {
+    message* m=(message*)address;
+    if (code || m->hwnd!=target || m->id!=LAST) ++errors;
+    ++retrieved;
+    removed+=(u32)removing;
+    m->w+=100;
+    return CallNextHookEx(0,code,removing,address);
 }
 
 static u64 after(int code,u64 current,u64 address) {
@@ -127,6 +139,15 @@ int entry(void) {
     message event;
     if (!PostMessageW(target,LAST,2,4) || GetMessageW(&event,target,LAST,LAST)!=1 ||
         DispatchMessageW(&event)!=(mask ^ 6) || visits!=3 || errors) return 8;
+    // PM_NOREMOVE, then GetMessage: two observations, one removal.
+    handle getting=SetWindowsHookExW(3,getter,0,tid);
+    handle idle=SetWindowsHookExW(11,earlier,0,tid);
+    if (!getting || !idle || !PostMessageW(target,LAST,5,0) ||
+        !PeekMessageW(&event,target,LAST,LAST,0) || event.w!=105 ||
+        GetMessageW(&event,target,LAST,LAST)!=1 || event.w!=105 ||
+        retrieved!=2 || removed!=1 || errors ||
+        !UnhookWindowsHookEx(getting) || !UnhookWindowsHookEx(idle) ||
+        UnhookWindowsHookEx(getting) || GetLastError()!=1404) return 15;
     if (!UnhookWindowsHookEx(first) || !UnhookWindowsHookEx(last)) return 9;
     visits=0;
     if (SendMessageW(target,LAST,3,7)!=(mask ^ 4) || visits!=3 || !DestroyWindow(target)) return 10;

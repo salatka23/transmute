@@ -9,6 +9,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace transmute::win64 {
@@ -48,6 +49,66 @@ struct Header {
     Va next, reserved;
 };
 struct Position { Dword type, value, unused; };
+
+// Device classes the guest never has: MIDI ports, mixer lines, joysticks,
+// wave input and MCI devices, plus multimedia timer events. Enumeration finds none and every open, query or the MIDI
+// mapper reports a bad device ID, as on a machine without those drivers.
+constexpr Name absent_devices[]{
+    "midiInGetNumDevs","midiOutGetNumDevs","midiInGetDevCapsA","midiInGetDevCapsW",
+    "midiOutGetDevCapsA","midiOutGetDevCapsW","midiInOpen","midiOutOpen",
+    "mixerGetNumDevs","mixerGetDevCapsA","mixerGetDevCapsW","mixerOpen","mixerClose",
+    "mixerGetLineInfoA","mixerGetLineInfoW","mixerGetLineControlsA","mixerGetLineControlsW",
+    "mixerGetControlDetailsA","mixerGetControlDetailsW","mixerSetControlDetails","mixerGetID",
+    "joyGetNumDevs","joyGetDevCapsA","joyGetDevCapsW","joyGetPos","joyGetPosEx",
+    "mciSendStringA","mciSendStringW","mciSendCommandA","mciSendCommandW",
+    "mciGetErrorStringA","mciGetErrorStringW",
+    "waveInGetDevCapsA","waveInGetDevCapsW","waveInOpen","waveInMessage","waveOutMessage",
+    "timeSetEvent","timeKillEvent",
+};
+constexpr Dword joy_unplugged = 167, mci_cannot_load_driver = 266, no_driver = 6;
+
+std::optional<Dword> absent(Name name, Call& c) {
+    if (std::ranges::find(absent_devices,name) == std::end(absent_devices)) return std::nullopt;
+    if (name.ends_with("GetNumDevs")) return 0;
+    // Multimedia timer events would run guest callbacks on a separate
+    // timer thread; creation fails, which callers (Qt) answer with SetTimer.
+    if (name == "timeSetEvent") return 0;
+    if (name == "timeKillEvent") return timer_error;
+    if (name.starts_with("joyGetPos")) return joy_unplugged;
+    if (name.starts_with("joy")) return no_driver;
+    if (name.starts_with("mciGetErrorString")) {
+        // Reports no text for any code; the buffer gets an empty string.
+        if (!c.arg(1) || !c.arg(2)) return 0;
+        if (name.ends_with('W')) c.memory.write<char16_t>(c.arg(1),0);
+        else c.memory.write<char>(c.arg(1),0);
+        return 1;
+    }
+    if (name.starts_with("mciSendString")) {
+        // An empty return string accompanies the driver error.
+        if (c.arg(1) && c.arg(2)) {
+            if (name.ends_with('W')) c.memory.write<char16_t>(c.arg(1),0);
+            else c.memory.write<char>(c.arg(1),0);
+        }
+        return mci_cannot_load_driver;
+    }
+    if (name.starts_with("mciSendCommand")) return mci_cannot_load_driver;
+    if (name == "waveOutMessage") {
+        // DRVM_MAPPER_PREFERRED_GET and DRVM_MAPPER_CONSOLEVOICECOM_GET: the
+        // only output device, 0, is preferred and no flags are set.
+        const auto message = Dword(c.arg(1));
+        if (message != 0x2015 && message != 0x2017) return unsupported;
+        if (!c.arg(2) || !c.arg(3)) return invalid_param;
+        c.memory.write<Dword>(c.arg(2),0);
+        c.memory.write<Dword>(c.arg(3),0);
+        return 0;
+    }
+    if (name == "mixerOpen" || name == "midiInOpen" || name == "midiOutOpen" || name == "waveInOpen") {
+        if (c.arg(0)) c.memory.write<Va>(c.arg(0),0);
+        return bad_device;
+    }
+    if (name == "mixerClose" || name == "mixerGetID") return invalid_handle;
+    return bad_device;
+}
 template<class Char>
 struct Caps {
     Word manufacturer, product;
@@ -323,6 +384,7 @@ struct Multimedia::Impl {
     }
 
     Dword start(Name name, Call& c, Notice& notice, Va& drain) {
+        if (auto result = absent(name,c)) return *result;
         if (name == "waveOutGetNumDevs") return 1;
         if (name == "waveInGetNumDevs") return 0;
         if (name.starts_with("time")) return timer(name,c);
@@ -409,7 +471,8 @@ bool Multimedia::supports(Name name) {
         "waveOutGetPosition","waveOutPause","waveOutRestart","waveOutReset","waveOutClose",
         "waveOutGetErrorTextA","waveOutGetErrorTextW","timeGetDevCaps","timeBeginPeriod","timeEndPeriod"
     };
-    return std::ranges::find(exports,name) != std::end(exports);
+    return std::ranges::find(exports,name) != std::end(exports) ||
+           std::ranges::find(absent_devices,name) != std::end(absent_devices);
 }
 
 std::optional<Va> Multimedia::dispatch(Name name, Call& c) {

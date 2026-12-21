@@ -14,6 +14,7 @@
 #include "win64/gui/listbox.hpp"
 #include "win64/gui/tree.hpp"
 #include "win64/gui/progress.hpp"
+#include "win64/gui/updown.hpp"
 #include "win64/gui/rebar.hpp"
 #include "win64/gui/combo.hpp"
 #include "win64/gui/buttons.hpp"
@@ -255,11 +256,12 @@ struct Window {
     std::unique_ptr<controls::ListBox> list_box;
     std::unique_ptr<controls::Tree> tree;
     std::optional<controls::Progress> progress;
+    std::optional<controls::UpDown> updown;
     std::shared_ptr<lists::Header> header;
     std::unique_ptr<controls::Rebar> rebar;
     std::shared_ptr<controls::Combo> combo;
     bool builtin() const {
-        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || tree || progress || header || rebar || combo || mdi;
+        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || tree || progress || updown || header || rebar || combo || mdi;
     }
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
@@ -386,7 +388,11 @@ struct Gui::Impl {
     // Local to the guest window thread. Never register host event monitors
     // or forward hooks across guest processes or threads.
     using Hooks = std::map<Va, Va>;
-    Hooks before_send, after_send;
+    Hooks before_send, after_send, get_message;
+    // Thread hooks of kinds that no offscreen event triggers (keyboard,
+    // mouse, CBT, message filter, idle, debug, shell). They are kept so
+    // installation and removal behave as documented, but never called.
+    Hooks dormant;
     // SetWinEventHook registrations, keyed by HWINEVENTHOOK.
     struct WinEventHook { Word first, last, process, thread, flags, owner; Va proc; };
     std::map<Va, WinEventHook> win_events;
@@ -1304,6 +1310,11 @@ struct Gui::Impl {
             task = dialogs::message_box(c, name, resources, page.address);
         } catch (const dialogs::Invalid& e) { return fail(c, e.code); }
         catch (const MemoryFault&) { return fail(c, 998); }
+        // Offscreen runs never show the box; TRANSMUTE_LOG_DIALOGS reports
+        // its text on the host's stderr for diagnosis.
+        if (std::getenv("TRANSMUTE_LOG_DIALOGS"))
+            std::fprintf(stderr,"message box: %s: %s%s\n",utf8(task.title).c_str(),
+                         utf8(task.instruction).c_str(),utf8(task.content).c_str());
         return scripted_choice(c,std::move(task));
     }
 
@@ -2285,6 +2296,26 @@ struct Gui::Impl {
             if (std::exchange(bar.dirty,false)) win->invalidate(win->area,false);
             if (result) return *result;
         }
+        if (win->updown) {
+            auto& spin=*win->updown;
+            if (id==paint) {
+                win->dirty.clear();
+                win->erase=false;
+                spin.draw(*win->surface,win->area,win->style);
+                ++stats.paints;
+                return 0;
+            }
+            auto result=spin.message(c,id,first,second);
+            if (std::exchange(spin.text_changed,false) && (win->style&controls::UpDown::set_buddy_int)) {
+                if (auto buddy=window(spin.buddy); buddy && !buddy->destroying) {
+                    const auto text=spin.text(win->style);
+                    Scratch page(c.memory,2*(text.size()+1));
+                    c.memory.write(page.address,text.c_str(),2*(text.size()+1));
+                    send(c,buddy,0x0c,0,page.address); // WM_SETTEXT
+                }
+            }
+            if (result) return *result;
+        }
         if (win->list_box) {
             if (auto result=list_box_control(c,win,id,first,second)) return *result;
         }
@@ -2661,13 +2692,19 @@ struct Gui::Impl {
         if (name == "CallNextHookEx")
             return next_hook(c, observing, Word(c.arg(1)), c.arg(2), c.arg(3));
         if (name == "UnhookWindowsHookEx")
-            return before_send.erase(c.arg(0)) || after_send.erase(c.arg(0)) ? 1 : fail(c, 1404);
-        const auto type = Word(c.arg(0));
+            return before_send.erase(c.arg(0)) || after_send.erase(c.arg(0)) ||
+                   get_message.erase(c.arg(0)) || dormant.erase(c.arg(0)) ? 1 : fail(c, 1404);
+        const auto type = int(std::int32_t(c.arg(0)));
         if (!Word(c.arg(3))) return fail(c, 5); // No global hooks.
         if (Word(c.arg(3)) != c.thread_id()) return fail(c, 1444);
-        if (type != 4 && type != 12) return fail(c, 1426);
+        // WH_MSGFILTER, KEYBOARD, GETMESSAGE, CALLWNDPROC, CBT, MOUSE, DEBUG,
+        // SHELL, FOREGROUNDIDLE, CALLWNDPROCRET. Journal and low-level
+        // hooks are global only.
+        constexpr int thread_hooks[]{-1, 2, 3, 4, 5, 7, 9, 10, 11, 12};
+        if (std::find(std::begin(thread_hooks), std::end(thread_hooks), type) == std::end(thread_hooks))
+            return fail(c, 1426);
         if (!c.arg(1)) return fail(c, 1427);
-        auto& chain = type == 4 ? before_send : after_send;
+        auto& chain = type == 4 ? before_send : type == 12 ? after_send : type == 3 ? get_message : dormant;
         if (chain.size() >= 256) return fail(c, 8);
         const auto id = handle();
         chain.emplace(id, c.arg(1));
@@ -2817,6 +2854,7 @@ struct Gui::Impl {
         if (bound.entry->system && bound.entry->atom == 0x92) win->tabs.emplace();
         if (bound.entry->system && bound.entry->atom == 0x93) win->tips.emplace();
         if (bound.entry->system && bound.entry->atom==0x99) win->progress.emplace();
+        if (bound.entry->system && bound.entry->atom==0x9b) win->updown.emplace();
         if (bound.entry->system && bound.entry->atom==0x9a) {
             auto& mdi = win->mdi.emplace();
             if (info.param) { // CLIENTCREATESTRUCT { hWindowMenu, idFirstChild }
@@ -3457,8 +3495,15 @@ struct Gui::Impl {
     }
 
     Va next(Call& c, bool peek,bool ansi=false) {
-        return next(c, peek, ansi, false, c.arg(0), c.arg(1), Word(c.arg(2)), Word(c.arg(3)),
-                    peek ? c.arg(4) : 0);
+        const auto output = c.arg(0);
+        const auto flags = peek ? c.arg(4) : 0;
+        const auto result = next(c, peek, ansi, false, output, c.arg(1), Word(c.arg(2)), Word(c.arg(3)), flags);
+        // WH_GETMESSAGE sees each retrieved message (and may edit it) before
+        // GetMessage or PeekMessage returns: HC_ACTION, PM_REMOVE or not.
+        if (result && result != Va(-1) && !get_message.empty())
+            next_hook(c, {&get_message, std::numeric_limits<Va>::max()}, 0,
+                      !peek || (flags & 1) ? 1 : 0, output);
+        return result;
     }
 
     // WaitMessage blocks like GetMessage but leaves the message queued
@@ -6898,6 +6943,21 @@ struct Gui::Impl {
                 height,parent->area.right,parent->area.bottom-height,0,Word(c.arg(0)),0,c.arg(1),0x90,0},
                 name.ends_with('W'));
         }
+        if (name == "CreateUpDownControl") {
+            // CreateWindowEx of UPDOWN_CLASS, then UDM_SETBUDDY, UDM_SETRANGE
+            // and UDM_SETPOS with the remaining arguments.
+            auto parent = window(c.arg(5));
+            if (!parent || parent->destroying) return fail(c,1400);
+            common_controls |= 0x10;
+            const auto spin = create_window(c,CreateInfo{0,c.arg(7),Word(c.arg(6)),parent->hwnd,
+                int(c.arg(4)),int(c.arg(3)),int(c.arg(2)),int(c.arg(1)),Word(c.arg(0)),0,0,0x9b,0},true);
+            auto created = window(spin);
+            if (!created) return spin;
+            send(c,created,0x469,c.arg(8));
+            send(c,created,0x465,0,Word(std::uint16_t(c.arg(9)))|(Word(std::uint16_t(c.arg(10)))<<16));
+            send(c,created,0x467,0,Word(std::uint16_t(c.arg(11))));
+            return spin;
+        }
         if (name == "InitCommonControls") { common_controls |= 0xff; return 0; }
         if (name == "InitCommonControlsEx") {
             if (!c.arg(0) || c.memory.read<Word>(c.arg(0)) != 8) return fail(c, 87);
@@ -7268,6 +7328,9 @@ struct Gui::Impl {
         auto win = window(c.arg(0));
         if (name == "IsWindow") return bool(win);
         if (name == "LockWindowUpdate") return lock_updates(c, c.arg(0));
+        // The offscreen desktop has no visible minimize/restore animation;
+        // the caller's window state change happens on its own.
+        if (name == "DrawAnimatedRects") return 1;
         if (theme::supports(name) && name != "SetLayeredWindowAttributes") {
             if (!win) return theme::invalid_handle;
             if (name == "SetWindowTheme") {
@@ -7589,7 +7652,7 @@ bool Gui::supports(std::string_view name) {
         "GetMenu", "SetMenu", "GetSystemMenu", "DrawMenuBar", "TrackPopupMenu", "TrackPopupMenuEx", "EndMenu",
         "GetMenuCheckMarkDimensions",
         "TranslateAcceleratorW", "TranslateAcceleratorA", "SetKeyboardState",
-        "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx",
+        "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx", "CreateUpDownControl",
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",
         "SetWindowPos", "MoveWindow", "ClientToScreen", "ScreenToClient", "MapWindowPoints", "IsChild",
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
@@ -7681,7 +7744,7 @@ bool Gui::supports(std::string_view name) {
         "PostThreadMessageW", "PostThreadMessageA", "GetQueueStatus", "GetInputState", "ReplyMessage",
         "AttachThreadInput", "keybd_event", "mouse_event", "SendInput",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
-        "SendMessageTimeoutW", "ChangeWindowMessageFilterEx", "LockWindowUpdate",
+        "SendMessageTimeoutW", "ChangeWindowMessageFilterEx", "LockWindowUpdate", "DrawAnimatedRects",
         "GetDCEx", "RedrawWindow", "InvalidateRgn", "ValidateRgn", "GetUpdateRect", "GetUpdateRgn",
         "CreateRectRgn", "CreateRectRgnIndirect", "CombineRgn", "GetRgnBox", "OffsetRgn",
         "CreateEllipticRgn", "CreateEllipticRgnIndirect", "CreateRoundRectRgn", "CreatePolygonRgn",

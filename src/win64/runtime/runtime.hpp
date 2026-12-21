@@ -247,6 +247,7 @@ private:
                bool binding, unsigned depth = 0);
     bool unload(GuestThread& thread, Va base);
     Va lookup(std::string_view name);
+    Va resident(GuestThread& t, std::string_view name);
     std::optional<Va> library_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<SehModule> module_for(Va pc, GuestThread* thread = nullptr);
     bool raise(GuestThread& t, const SehException& record);
@@ -280,6 +281,7 @@ private:
     std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);
     static bool system_export(std::string_view library, std::string_view name);
+    static bool kernelbase_advapi(std::string_view dll, std::string_view name);
     static bool compat_export(std::string_view library, std::string_view name);
     // Guest pages holding converted arguments for the duration of one call.
     struct ScratchMapping {
@@ -308,6 +310,8 @@ private:
     static bool security_export(std::string_view library, std::string_view name);
     static bool kernel_extra_export(std::string_view library, std::string_view name);
     static bool system_extra_export(std::string_view library, std::string_view name);
+    static bool app_export(std::string_view library, std::string_view name);
+    std::optional<Va> app_api(std::string_view library, std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> system_extra_api(std::string_view library, std::string_view name, Call& call, GuestThread& thread);
     Va smartcard_data(std::string_view name);
     void native_resources(Va base, std::string_view name);

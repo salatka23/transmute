@@ -98,6 +98,7 @@ else()
 endif()
 add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/win64/runtime/modules.cpp
     src/win64/runtime/fallback_services.cpp
+    src/win64/runtime/app_services.cpp src/win64/runtime/shell_strings.cpp
     src/win64/runtime/managed.cpp
     src/win64/runtime/system_exports.cpp src/win64/runtime/desktop_services.cpp
     src/win64/runtime/version.cpp src/win64/runtime/resources.cpp

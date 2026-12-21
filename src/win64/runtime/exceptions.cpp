@@ -63,6 +63,9 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
     }
     auto invoke = [&](Va handler) {
         const auto result = static_cast<std::int32_t>(t.call(handler,std::array<Va,1>{pointers}));
+        // A handler that ends the process (FPC's Halt(217)) never returns
+        // a disposition; the thread just stops where it is.
+        if (t.exited) return true;
         if (result == -1 && !(record.flags & 1)) {
             read_context(memory_,scratch,t.cpu);
             return true;
@@ -120,6 +123,10 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
         },
         [this,&t](Va va, std::span<const Va> args) {
             const auto result = t.call(va,args);
+            // ExitProcess inside a language handler or __finally: stop the
+            // dispatch rather than read a disposition that was never
+            // returned. The run loop sees the exited thread and ends it.
+            if (t.exited) throw GuestTransfer(t.cpu);
             if (options_.trace) {
                 // Language handlers get (record, frame, context, dispatcher);
                 // DISPATCHER_CONTEXT.ControlPc is the frame's PC.
@@ -205,9 +212,19 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
     } else if (record.code==long_jump) {
         if (record.arguments.empty()) throw std::runtime_error("missing AMD64 jump buffer");
         const auto saved=memory_.read<JumpBuffer>(record.arguments[0]);
-        saved.validate(next,memory_);
-        saved.restore(next);
-        write_context(memory_,context,next);
+        // LuaJIT unwinds its C frames with a STATUS_LONGJUMP record whose
+        // parameter is a CONTEXT, not a jump buffer, so that C++ frames run
+        // their destructors; the virtually unwound registers are what it
+        // expects at the target. Only RtlRestoreContext insists.
+        bool usable=true;
+        if (!restoring) {
+            try { saved.validate(next,memory_); }
+            catch (const std::runtime_error&) { usable=false; }
+        } else saved.validate(next,memory_);
+        if (usable) {
+            saved.restore(next);
+            write_context(memory_,context,next);
+        }
     }
     if (!(memory_.rights(next.rip) & Execute) || (next.gpr[Rsp] & 7) ||
         next.gpr[Rsp] < memory_.read<Va>(t.cpu.gs_base+16) ||

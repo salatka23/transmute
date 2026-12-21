@@ -87,7 +87,7 @@ struct CrtExtraState {
 // rotate through 16 slots of 64 bytes; each nesting level of an active
 // catch owns a copy of its EXCEPTION_RECORD (0xa0) and CONTEXT (0x4d0).
 namespace cells {
-inline constexpr Va strtok = 0, mbrtowc = 8, mbrlen = 16, wcrtomb = 24, processing_throw = 32,
+inline constexpr Va strtok = 0, mbrtowc = 8, mbrlen = 16, wcrtomb = 24, processing_throw = 32, wcstok = 40,
                     exception = 48, context = 56, tmpnam = 2048, translator = 3072, objects = 4096, object_size = 64,
                     object_count = 16, current = 8192, current_stride = 0x570, size = 32768;
 }

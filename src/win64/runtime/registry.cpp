@@ -984,7 +984,9 @@ std::optional<std::u16string> Registry::class_string(
 }
 
 bool Registry::owns_handle(Va token) { return token>=first_handle && token<handle_limit; }
-bool Registry::supports(std::string_view name) { return !operation(name).empty(); }
+bool Registry::supports(std::string_view name) {
+    return !operation(name).empty() || name == "RegOpenCurrentUser";
+}
 
 void Registry::bind_events(Events events) {
     std::lock_guard lock(impl_->mutex);
@@ -1010,6 +1012,13 @@ Registry::WatchStats Registry::watch_stats() const {
 }
 
 std::optional<Va> Registry::dispatch(std::string_view name, Call& call, Va teb) {
+    if (name == "RegOpenCurrentUser") {
+        // The guest thread always runs as the one interactive user, so this
+        // opens HKEY_CURRENT_USER with the requested access.
+        const std::array<Va,5> args{0x80000001u,0,0,call.arg(0),call.arg(1)};
+        Call proxy(call.memory,args);
+        return dispatch("RegOpenKeyExW",proxy,teb);
+    }
     auto op = operation(name);
     if (op.empty()) return std::nullopt;
     Va output = 0;
