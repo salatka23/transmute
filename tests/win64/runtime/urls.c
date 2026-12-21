@@ -235,8 +235,10 @@ static u32 invalid_inputs(void) {
     CHECK(GetProcAddress(inet, "InternetCreateUrlW") && GetProcAddress(http, "WinHttpCrackUrl"));
     FAILS(GetProcAddress(inet, "WinHttpCrackUrl"), 127);
     FAILS(GetProcAddress(http, "InternetCreateUrlW"), 127);
-    FAILS(GetProcAddress(http, "WinHttpOpenRequest"), 127);
-    FAILS(GetProcAddress(inet, "InternetOpenUrlA"), 127);
+    // Session functions resolve only in their own library.
+    CHECK(GetProcAddress(http, "WinHttpOpenRequest") && GetProcAddress(inet, "InternetOpenUrlA"));
+    FAILS(GetProcAddress(inet, "WinHttpOpenRequest"), 127);
+    FAILS(GetProcAddress(http, "InternetOpenUrlA"), 127);
 
     Components c;
     reset(&c);

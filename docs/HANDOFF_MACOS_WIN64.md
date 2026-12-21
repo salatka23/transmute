@@ -172,7 +172,36 @@ Known gaps found by the survey:
 
 - **Programs launched from outside the prefix.** They see a synthetic `C:\name.exe` image path. TinyCC finds its headers only when installed inside the prefix, which is why the survey copies programs to `C:\Apps`.
 - **Images without high-entropy ASLR.** On Windows these get stacks below 4 GiB. TinyCC 0.9.27 clears only the low 32 bits of the saved frame in its `jmp_buf`, so its error path `longjmp`s with an invalid frame. The survey avoids that path; a low-address layout for such images remains open.
-- **Network and console.** TCP and UDP are still loopback-only, so curl and uv can do no network work. `GetConsoleWindow` returns null.
+- **Console.** `GetConsoleWindow` returns null. Network access is covered under [Networking](#networking).
+
+## Networking
+
+`--network private|host` selects the guest's network (`Launch::network`). Child processes inherit it.
+
+| | Private (default) | Host |
+|---|---|---|
+| Sockets | TCP and UDP over IPv4 inside one runtime (`loopback.cpp`). Blocking and non-blocking, `select`, `WSAPoll`, `WSAEventSelect`/`WSAEnumNetworkEvents` with kernel events, socket options and `WSAIoctl` | Darwin sockets (`host_sockets.cpp`). TCP and UDP over IPv4 and IPv6, everything in the private column, plus overlapped `WSASend`/`WSARecv`, IOCP and completion modes, APCs, `AcceptEx`, `ConnectEx`, `DisconnectEx` and `GetAcceptExSockaddrs` through `SIO_GET_EXTENSION_FUNCTION_POINTER`. `errno` values map to WSA errors |
+| Names (`resolver.cpp`) | Numeric hosts, `localhost` and the guest host name `TRANSMUTE`. Anything else returns `WSAHOST_NOT_FOUND` | The macOS resolver. `getaddrinfo`/`GetAddrInfoW`, `getnameinfo`, `gethost*`, `getserv*`, `getproto*` and `inet_*` results live in guest heap memory |
+| IP Helper (`interfaces.cpp`) | One loopback interface, 127.0.0.1/8, LUID `0x18000000000000`, index 1 | `getifaddrs` interfaces with MACs, MTUs and counters. Gateways come from the PF_ROUTE default routes and DNS servers from `/etc/resolv.conf`. `GetBestRoute2` asks the host stack which source address a UDP socket would use |
+| WinINet and WinHTTP (`http_client.cpp`) | Requests fail with `ERROR_INTERNET_NAME_NOT_RESOLVED` (12007), or `ERROR_INTERNET_CANNOT_CONNECT` (12029) for loopback hosts | Synchronous HTTP/1.1 with redirects, chunked bodies, uploads, header queries and timeouts. HTTPS uses Network.framework, and `SecTrust` checks the server against the macOS trust store. Certificate errors map to `ERROR_INTERNET_INVALID_CA`/`SEC_CERT_*` or `ERROR_WINHTTP_SECURE_FAILURE`, and security flags relax them |
+
+crypt32 system stores open empty (`cert_store.cpp`). Python therefore starts, but OpenSSL programs that load Windows roots cannot verify servers. `SSL_CERT_FILE` with a PEM bundle is the workaround.
+
+Tests:
+
+- `win64_network_sockets` runs `tests/win64/network/network.c` phases in both modes.
+- `win64_network_http` runs the WinINet/WinHTTP fixture against `http_server.py`, plain and with a throwaway self-signed certificate.
+- `win64_network_apps` runs unmodified curl, Python 3.12 and node against a loopback server. In host mode, node runs both an HTTP client and its own server.
+
+Servers bind 127.0.0.1 or ::1 only. Run these tests outside any sandbox that blocks loopback TCP between processes.
+
+Gaps:
+
+- Private sockets have no overlapped I/O or IOCP. libuv (node) and other completion-based runtimes need host mode.
+- No AFD (`\Device\Afd` `IOCTL_AFD_POLL`), which tokio/mio uses. uv also stops earlier: its interpreter query fails with "Access denied".
+- No `WSAAsyncSelect` (ordinal 101), `WSADuplicateSocket`, raw sockets, multicast group options, or the `Notify*Change` callbacks.
+- WinINet/WinHTTP: no asynchronous sessions, proxies, authentication schemes, cookies, cache or FTP.
+- No SSPI/Schannel, and crypt32 has no certificates.
 
 ## Reproducible checkpoints
 
@@ -481,9 +510,9 @@ On the 16.5 MB search, native ARM64 ripgrep takes 18.3 ms, so translated ripgrep
 
 1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.
 2. Broaden graphics, COM and managed library support. Current CLI support is a subset of IL and BCL with unsigned sibling assemblies. The runtime has no managed finalization or resurrection. The C# collector tests are separate from native x64 JIT tests. File dialogs remain scripted without hooks or custom templates.
-3. Broaden compatibility beyond the survey in `tests/win64/corpus/survey.py`. Add programs to `scripts/win64/fetch-survey.sh` and fix the first failure of each; `--trace` reports failed `GetProcAddress` lookups. Open items: a low-address layout for images without high-entropy ASLR, launching programs from outside the prefix with their real directory, network access, and interactive console input.
+3. Broaden compatibility beyond the survey in `tests/win64/corpus/survey.py`. Add programs to `scripts/win64/fetch-survey.sh` and fix the first failure of each; `--trace` reports failed `GetProcAddress` lookups. Open items: a low-address layout for images without high-entropy ASLR, launching programs from outside the prefix with their real directory, the networking gaps listed above, and interactive console input.
 4. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
 
 [Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
 
-TCP and UDP are private to the guest process. There is no host network access. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
+TCP and UDP are private to the guest process unless `--network host` is given. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
