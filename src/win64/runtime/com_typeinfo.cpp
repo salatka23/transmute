@@ -423,6 +423,7 @@ struct Automation::TypeInfos {
 
 void Automation::bind(const RegisterService& service) {
     bind_errors(service);
+    bind_typelibs(service);
     auto types=std::make_shared<TypeInfos>(*this);
     auto bind_table=[&](const char* prefix,auto& slots) {
         for (Word slot=0;slot<slots.size();++slot)

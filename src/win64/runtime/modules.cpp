@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/automation_ordinals.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -75,51 +76,7 @@ bool system_library(std::string_view name) {
 // Local clean-room services handle these public automation entry points.
 // An ordinal never identifies a host code address.
 std::string automation_ordinal(unsigned ordinal) {
-    switch (ordinal) {
-    case 2: return "SysAllocString";
-    case 3: return "SysReAllocString";
-    case 4: return "SysAllocStringLen";
-    case 5: return "SysReAllocStringLen";
-    case 6: return "SysFreeString";
-    case 7: return "SysStringLen";
-    case 8: return "VariantInit";
-    case 9: return "VariantClear";
-    case 10: return "VariantCopy";
-    case 11: return "VariantCopyInd";
-    case 12: return "VariantChangeType";
-    case 15: return "SafeArrayCreate";
-    case 16: return "SafeArrayDestroy";
-    case 17: return "SafeArrayGetDim";
-    case 18: return "SafeArrayGetElemsize";
-    case 19: return "SafeArrayGetUBound";
-    case 20: return "SafeArrayGetLBound";
-    case 21: return "SafeArrayLock";
-    case 22: return "SafeArrayUnlock";
-    case 23: return "SafeArrayAccessData";
-    case 24: return "SafeArrayUnaccessData";
-    case 25: return "SafeArrayGetElement";
-    case 26: return "SafeArrayPutElement";
-    case 27: return "SafeArrayCopy";
-    case 28: return "DispGetParam";
-    case 29: return "DispGetIDsOfNames";
-    case 30: return "DispInvoke";
-    case 31: return "CreateDispTypeInfo";
-    case 32: return "CreateStdDispatch";
-    case 40: return "SafeArrayRedim";
-    case 77: return "SafeArrayGetVartype";
-    case 147: return "VariantChangeTypeEx";
-    case 148: return "SafeArrayPtrOfIndex";
-    case 149: return "SysStringByteLen";
-    case 150: return "SysAllocStringByteLen";
-    case 161: return "LoadTypeLib";
-    case 162: return "LoadRegTypeLib";
-    case 183: return "LoadTypeLibEx";
-    case 200: return "GetErrorInfo";
-    case 201: return "SetErrorInfo";
-    case 202: return "CreateErrorInfo";
-    case 411: return "SafeArrayCreateVector";
-    default: return {};
-    }
+    return std::string(automation_ordinal_name(ordinal));
 }
 
 } // namespace

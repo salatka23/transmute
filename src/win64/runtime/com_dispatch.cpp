@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <vector>
 #include <sstream>
 #include <string>
 
@@ -185,8 +186,30 @@ unsigned Automation::convert(Call& c,Value input,Short target,Short flags,Word l
     result={};
     result.type=target;
     if (target<=1) return 0;
-    if ((input.type|target)&0x2000) return mismatch;
     auto& m=c.memory;
+    // A byte array and a BSTR convert as raw bytes.
+    if (input.type==0x2011 && target==8) {
+        if (!input.payload) return mismatch;
+        if (m.read<std::uint16_t>(input.payload)!=1) return mismatch;
+        const auto bytes=Va(m.read<Word>(input.payload+24))*m.read<Word>(input.payload+4);
+        result.payload=alloc_string(m,m.read<Va>(input.payload+16),bytes);
+        return result.payload ? 0u : no_memory;
+    }
+    if (input.type==8 && target==0x2011) {
+        const Word bytes=input.payload ? m.read<Word>(input.payload-4) : 0;
+        const std::array<Va,3> args{17,0,bytes};
+        Call nested(m,args);
+        const auto array=array_api("SafeArrayCreateVector",nested);
+        if (!array) return no_memory;
+        if (bytes) {
+            std::vector<std::uint8_t> data(bytes);
+            m.read(input.payload,data.data(),bytes);
+            m.write(m.read<Va>(array+16),data.data(),bytes);
+        }
+        result.payload=array;
+        return 0;
+    }
+    if ((input.type|target)&0x2000) return mismatch;
     if (input.type==9 || input.type==13) {
         if (!input.payload) return mismatch;
         Scratch scratch{vm_,vm_.allocate(64,true)};
@@ -217,6 +240,8 @@ unsigned Automation::convert(Call& c,Value input,Short target,Short flags,Word l
         return convert(c,temporary,target,flags|no_value,locale,result);
     }
 
+    if (input.type==6 || input.type==7 || input.type==14 || target==6 || target==7 || target==14)
+        return convert_extended(c,input,target,flags,locale,result);
     Number number;
     if (input.type==8) {
         if (const auto hr=parse(m,input.payload,target,number)) return hr;

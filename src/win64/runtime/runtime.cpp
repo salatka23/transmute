@@ -79,6 +79,7 @@ Runtime::Runtime(Launch options)
     com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });
     com_.bind([this](std::string_view name) { return register_service("ole32.dll",name); });
     automation_.bind([this](std::string_view name) { return register_service("oleaut32.dll",name); });
+
     d2d_.bind([this](std::string_view name) { return register_service("d2d1.dll",name); });
     gdiplus_.bind([this](std::string_view name) { return register_service("gdiplus.dll",name); });
     dwrite_.bind([this](std::string_view name) { return register_service("dwrite.dll",name); });
@@ -113,6 +114,12 @@ void Runtime::environment() {
     image_name_ = inside ? files_.absolute(u"C:\\" + utf16(relative.generic_string()))
                          : u"C:\\" + utf16(options_.image.filename().string());
     library_paths_.initialize(image_name_,options_.image);
+    automation_.bind_system(&files_,&registry_,
+        [this,host=std::filesystem::absolute(options_.image)](std::u16string_view name)
+            -> std::optional<std::filesystem::path> {
+        if (fold_case(name)==fold_case(image_name_)) return host;
+        return {};
+    });
     std::u16string command = quote(image_name_);
     if (!options_.command_line.empty()) command = utf16(options_.command_line);
     else for (const auto& value : options_.arguments) command += u" " + quote(utf16(value));
