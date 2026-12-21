@@ -12,5 +12,13 @@ EXPORTS
     mblen
     wctomb
     wctomb_s
+    mbrtowc
+    mbrlen
+    wcrtomb
+    mbsrtowcs
+    strcoll
+    wcscoll
+    strxfrm
+    wcsxfrm
     _errno
     puts

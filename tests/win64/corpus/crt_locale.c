@@ -24,6 +24,14 @@ API int mbtowc(W*,const char*,U);
 API int mblen(const char*,U);
 API int wctomb(char*,W);
 API int wctomb_s(int*,char*,U,W);
+API U mbrtowc(W*,const char*,U,U*);
+API U mbrlen(const char*,U,U*);
+API U wcrtomb(char*,W,U*);
+API U mbsrtowcs(W*,const char**,U,U*);
+API int strcoll(const char*,const char*);
+API int wcscoll(const W*,const W*);
+API U strxfrm(char*,const char*,U);
+API U wcsxfrm(W*,const W*,U);
 API int *_errno(void);
 API int puts(const char*);
 API H CreateThread(H,U,D(*)(H),H,D,D*);
@@ -128,6 +136,30 @@ static int conversions(void) {
     CHECK(setlocale(CTYPE,"C"));
     return 0;
 }
+// Restartable conversions (stateless encodings) and C/UTF-8 collation.
+static int restartable(void) {
+    W w[16];
+    char b[8];
+    U state=0;
+    static const char s[]="A\xc3\xa9\xe9\x9b\xaa";
+    CHECK(setlocale(CTYPE,".UTF-8"));
+    CHECK(mbrtowc(w,s,6,&state)==1 && w[0]=='A');
+    CHECK(mbrtowc(w,s+3,2,&state)==~0ull-1 && mbrlen(s+1,1,&state)==~0ull-1);
+    CHECK(mbrtowc(w,s+3,3,&state)==3 && w[0]==0x96ea && mbrlen(s+1,2,&state)==2);
+    CHECK(!mbrtowc(w,"",1,&state) && !w[0] && !mbrtowc(w,0,0,&state));
+    CHECK(mbrtowc(w,"\xc0\x80",2,&state)==~0ull && ERR==42);
+    CHECK(wcrtomb(b,0x96ea,&state)==3 && b[0]==s[3] && b[2]==s[5] && wcrtomb(0,'A',&state)==1);
+    CHECK(wcrtomb(b,0xd800,&state)==~0ull && ERR==42);
+    const char *p=s;
+    CHECK(mbsrtowcs(w,&p,16,&state)==3 && !p && weq(w,L"Aé雪"));
+    p=s;
+    CHECK(mbsrtowcs(w,&p,2,&state)==2 && p==s+3 && mbsrtowcs(0,&p,0,&state)==1 && p==s+3);
+    CHECK(setlocale(CTYPE,"C"));
+    CHECK(strcoll("abc","abd")<0 && strcoll("b","a")>0 && !strcoll("x","x") && wcscoll(L"a",L"b")<0);
+    CHECK(strxfrm(b,"key",4)==3 && eq(b,"key") && strxfrm(0,"long",0)==4);
+    CHECK(wcsxfrm(w,L"ab",3)==2 && weq(w,L"ab"));
+    return 0;
+}
 int main(void) {
     CHECK(eq(setlocale(ALL,0),"C") && weq(_wsetlocale(CTYPE,0),L"C"));
     CHECK(_configthreadlocale(0)==SHARED);
@@ -143,6 +175,7 @@ int main(void) {
     CHECK(!spawn((H)1) && eq(setlocale(ALL,0),"C"));
     int failure=conversions();
     if (failure) return failure;
+    if ((failure=restartable())) return failure;
     CHECK(_configthreadlocale(PRIVATE)==SHARED && !spawn(0) && eq(setlocale(ALL,0),"C"));
     CHECK(_configthreadlocale(SHARED)==PRIVATE && eq(setlocale(CTYPE,0),"C"));
     v=localeconv();

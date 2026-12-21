@@ -93,6 +93,7 @@ bool Runtime::system_export(Name library, Name name) {
     }
     if (crt && (name=="_setjmp" || name=="_setjmpex" || name=="longjmp" || name=="_resetstkoflw"))
         return true;
+    if (library=="ucrtbase.dll" && name=="__intrinsic_setjmp") return true;
     if (crt && transmute::win64::crt::Signals::supports(name)) return true;
     if (library == "ucrtbase.dll") {
         if (transmute::win64::crt::checked_string_export(name)) return true;

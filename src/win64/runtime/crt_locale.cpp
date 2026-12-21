@@ -26,9 +26,18 @@ constexpr std::array<std::string_view,count> categories{
 constexpr std::string_view english = "English_United States.65001";
 constexpr unsigned local_mode = 1, shared_mode = 2;
 
+bool restartable(std::string_view name) {
+    return name=="mbrtowc" || name=="mbrlen" || name=="mbsrtowcs" || name=="wcrtomb";
+}
+
 bool conversion(std::string_view name) {
     return name=="mbstowcs" || name=="wcstombs" || name=="mbstowcs_s" || name=="wcstombs_s" ||
-           name=="mbtowc" || name=="mblen" || name=="wctomb" || name=="wctomb_s";
+           name=="mbtowc" || name=="mblen" || name=="wctomb" || name=="wctomb_s" || restartable(name);
+}
+
+// Collation in the supported C and UTF-8 English profiles is code unit order.
+bool collation(std::string_view name) {
+    return name=="strcoll" || name=="wcscoll" || name=="strxfrm" || name=="wcsxfrm";
 }
 
 struct ConversionError { unsigned code; };
@@ -121,8 +130,88 @@ Va convert_string(Call& c, bool secure, bool unicode) {
     return shortened ? 80 : 0; // STRUNCATE is a successful partial conversion.
 }
 
+// The restartable forms keep no shift state: every supported encoding is
+// stateless, and a character split across calls is reported as incomplete.
+Va convert_restartable(std::string_view name, Call& c, bool unicode) {
+    auto& m = c.memory;
+    constexpr Va incomplete = ~Va{} - 1;
+    if (name == "wcrtomb") {
+        if (!c.arg(0)) return 1;
+        const auto unit = char16_t(c.arg(1));
+        if (unit>=0xd800 && unit<=0xdfff) throw ConversionError{42};
+        const auto bytes = encode({&unit,1},unicode);
+        m.write(c.arg(0),bytes.data(),bytes.size());
+        return bytes.size();
+    }
+    if (name == "mbsrtowcs") {
+        const Va out = c.arg(0), source = c.arg(1), limit = c.arg(2);
+        Va read = source ? m.read<Va>(source) : 0;
+        if (!read) throw ConversionError{22};
+        Va written = 0;
+        while (!out || written < limit) {
+            const auto value = from_bytes(m,read,4,unicode);
+            if (value.words.size() != 1) throw ConversionError{42};
+            if (!value.words.front()) {
+                if (out) {
+                    m.write(out+2*written,char16_t{});
+                    m.write(source,Va{});
+                }
+                return written;
+            }
+            if (out) m.write(out+2*written,value.words.front());
+            read += value.bytes.size();
+            ++written;
+        }
+        m.write(source,read);
+        return written;
+    }
+    const bool length = name == "mbrlen";
+    const Va out = length ? 0 : c.arg(0), src = c.arg(length ? 0 : 1), available = c.arg(length ? 1 : 2);
+    if (!src) return 0;
+    if (!available) return incomplete;
+    const auto lead = m.read<std::uint8_t>(src);
+    if (unicode && lead >= 0x80) {
+        if (lead < 0xc2 || lead >= 0xf5) throw ConversionError{42};
+        const Va size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+        if (available < size) {
+            for (Va i=1; i<available; ++i)
+                if ((m.read<std::uint8_t>(src+i) & 0xc0) != 0x80) throw ConversionError{42};
+            return incomplete;
+        }
+    }
+    const auto value = from_bytes(m,src,available,unicode);
+    if (value.words.size() != 1) throw ConversionError{42};
+    if (out) m.write(out,value.words.front());
+    return value.words.front() ? value.bytes.size() : 0;
+}
+
+Va collate_strings(std::string_view name, Call& c) {
+    auto& m = c.memory;
+    if (name == "strcoll" || name == "wcscoll") {
+        const bool wide = name == "wcscoll";
+        for (Va i=0;; ++i) {
+            const auto a = wide ? m.read<char16_t>(c.arg(0)+2*i) : m.read<std::uint8_t>(c.arg(0)+i);
+            const auto b = wide ? m.read<char16_t>(c.arg(1)+2*i) : m.read<std::uint8_t>(c.arg(1)+i);
+            if (a != b) return Va(std::int64_t(a < b ? -1 : 1));
+            if (!a) return 0;
+        }
+    }
+    // strxfrm/wcsxfrm: the transformed key is the string itself.
+    const bool wide = name == "wcsxfrm";
+    const Va unit = wide ? 2 : 1, out = c.arg(0), src = c.arg(1), capacity = c.arg(2);
+    Va size = 0;
+    while (wide ? m.read<char16_t>(src+unit*size) : m.read<std::uint8_t>(src+size)) ++size;
+    if (out && size < capacity) {
+        std::string bytes(std::size_t((size+1)*unit),'\0');
+        m.read(src,bytes.data(),bytes.size());
+        m.write(out,bytes.data(),bytes.size());
+    }
+    return size;
+}
+
 Va convert(std::string_view name, Call& c, bool unicode) {
     auto& m = c.memory;
+    if (restartable(name)) return convert_restartable(name,c,unicode);
     const bool secure = name.ends_with("_s");
     if (name.starts_with("mbstowcs")) return convert_string<char16_t>(c,secure,unicode);
     if (name.starts_with("wcstombs")) return convert_string<char>(c,secure,unicode);
@@ -276,6 +365,10 @@ struct Locale::Impl {
             return prior;
         }
         auto& current = state.local ? *state.local : shared;
+        if (collation(name)) {
+            lock.unlock();
+            return collate_strings(name,c);
+        }
         if (conversion(name)) {
             const bool unicode = current[ctype] == Profile::en_us;
             lock.unlock();
@@ -311,7 +404,7 @@ Locale::~Locale() = default;
 
 bool Locale::supports(std::string_view name) {
     return name == "setlocale" || name == "_wsetlocale" || name == "localeconv" ||
-           name == "_configthreadlocale" || conversion(name);
+           name == "_configthreadlocale" || conversion(name) || collation(name);
 }
 
 std::optional<Va> Locale::dispatch(std::string_view name, Call& c, Streams& streams, Va teb) {
