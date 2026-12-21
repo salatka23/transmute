@@ -56,7 +56,8 @@ bool Runtime::is_crt_data(std::string_view name) {
     if (crt::Time::is_data(name)) return true;
     constexpr std::string_view exports[]{
         "_iob","_fmode","_commode","__initenv","__winitenv","_environ","_wenviron",
-        "__argc","__argv","__wargv","_acmdln","_wcmdln","_HUGE","__pioinfo","_sys_nerr","_sys_errlist"
+        "__argc","__argv","__wargv","_acmdln","_wcmdln","_HUGE","__pioinfo","_sys_nerr","_sys_errlist",
+        "__mb_cur_max"
     };
     return std::ranges::find(exports,name) != std::end(exports);
 }
@@ -77,6 +78,7 @@ Va Runtime::crt_data(std::string_view name) {
         if (name == "_acmdln") memory_.write(data,command_a_);
         if (name == "_wcmdln") memory_.write(data,command_w_);
         if (name == "_HUGE") memory_.write(data,std::numeric_limits<double>::infinity());
+        if (name == "__mb_cur_max") memory_.write<unsigned>(data,1);
         if (name == "_iob") {
             for (unsigned i=0; i<3; ++i) {
                 memory_.write<unsigned>(data+48*i+24,i == 0 ? 1 : 2);

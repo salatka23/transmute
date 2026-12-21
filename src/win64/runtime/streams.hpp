@@ -26,6 +26,8 @@ public:
     Va error_table(Memory& memory, bool count);
     void thread_exit(Va teb);
     void flush_all();
+    // Text (true) or binary (false) translation of an open FILE*, if known.
+    std::optional<bool> text_mode(Va file);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va teb);
 private:

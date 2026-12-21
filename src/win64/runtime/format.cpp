@@ -516,6 +516,10 @@ std::string format_guest(Call& c, Va address, unsigned first, bool indirect) {
     return checked_format([&] { return render(c, c.narrow(address), first, {.indirect=indirect}); });
 }
 
+std::u16string format_guest_wide(Call& c, Va address, unsigned first, bool indirect) {
+    return checked_format([&] { return render(c, c.wide(address), first, {.indirect=indirect}); });
+}
+
 bool supports_common_stream_format(std::string_view name) {
     return name == "__stdio_common_vfprintf" || name == "__stdio_common_vfprintf_s" ||
            name == "__stdio_common_vfprintf_p" || name == "__stdio_common_vfwprintf" ||

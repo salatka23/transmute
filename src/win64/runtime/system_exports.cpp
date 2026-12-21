@@ -76,6 +76,8 @@ bool Runtime::system_export(Name library, Name name) {
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
         fiber_export(library,name) || security_export(library,name) ||
         kernel_extra_export(library,name) || system_extra_export(library,name)) return true;
+    if (crt_extra_export(library,name)) return true;
+    if (cxx_support_export(library,name)) return true;
     if (auto owner=Gl::owner(name); !owner.empty()) return library==owner;
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";
@@ -112,6 +114,7 @@ bool Runtime::system_export(Name library, Name name) {
                                   name=="__CxxFrameHandler")) return true;
     if ((library=="vcruntime140.dll" || library=="msvcr120.dll") &&
         (name=="__CxxFrameHandler3" || name=="_CxxThrowException")) return true;
+    if (library == "vcruntime140_1.dll") return name == "__CxxFrameHandler4";
     if (library == "vcruntime140.dll") {
         constexpr Name runtime[]{"__intrinsic_setjmp","_setjmp","_setjmpex","longjmp","memcpy","memmove","memset","memcmp","__C_specific_handler","wcsstr",
                                  "memchr","strchr","strrchr","strstr","wcschr","wcsrchr",
@@ -122,7 +125,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (library == "msvcp140.dll") {
         constexpr Name threads[]{"_Thrd_id","_Thrd_hardware_concurrency","_Thrd_yield",
                                  "_Query_perf_frequency","_Query_perf_counter"};
-        return contains(threads,name) || StlSync::supports(name);
+        return contains(threads,name) || StlSync::supports(name) || msvcp_export(name);
     }
     if (library == "msvcp140_2.dll") return name=="__std_smf_hypot3" || name=="__std_smf_hypot3f";
     if (crt && (transmute::win64::crt::math_export(name) || transmute::win64::crt::string_export(name) ||

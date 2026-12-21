@@ -19,6 +19,7 @@ std::optional<SehModule> Runtime::module_for(Va pc, GuestThread* thread) {
                 return SehModule{module.base,module.image->size(),module.image->exception_directory()};
         }
     }
+    if (auto synthetic = cxx_image_module(pc)) return synthetic;
     if (auto table = function_tables_.lookup(pc)) return table;
     // A callback registration answers with one RUNTIME_FUNCTION whose RVAs
     // are relative to the registered base. No lock is held across the call.

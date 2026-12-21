@@ -56,7 +56,9 @@ static void owners(void) {
     const u16* names[]={W("msvcrt"),W("msvcr120"),W("vcruntime140"),W("kernel32")};
     for (u32 i=0;i<4;++i) {
         handle other=LoadLibraryW(names[i]);
-        CHECK(other && !GetProcAddress(other,"strcpy_s") && !GetProcAddress(other,"wmemmove_s"));
+        // The system msvcrt.dll has carried the narrow and wide *_s string
+        // copies since Vista, but never the wmem*_s family.
+        CHECK(other && !GetProcAddress(other,"strcpy_s") == (i != 0) && !GetProcAddress(other,"wmemmove_s"));
         CHECK(FreeLibrary(other));
     }
     CHECK(FreeLibrary(api) && FreeLibrary(modern));

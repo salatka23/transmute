@@ -1,0 +1,8 @@
+LIBRARY msvcrt.dll
+EXPORTS
+    ??0exception@@QEAA@AEBQEBD@Z
+    ??0exception@@QEAA@AEBQEBDH@Z
+    ??0exception@@QEAA@AEBV0@@Z
+    ??1exception@@UEAA@XZ
+    ?what@exception@@UEBAPEBDXZ
+    ??3@YAXPEAX@Z

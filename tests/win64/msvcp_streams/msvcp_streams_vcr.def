@@ -1,0 +1,5 @@
+LIBRARY vcruntime140.dll
+EXPORTS
+    __CxxFrameHandler3
+    _CxxThrowException
+    __std_terminate

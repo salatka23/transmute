@@ -1248,3 +1248,46 @@ set_tests_properties(win64_network_http PROPERTIES TIMEOUT 240)
 add_test(NAME win64_network_apps COMMAND "${Python3_EXECUTABLE}" -B "${network_tests}/apps.py"
     "$<TARGET_FILE:transmute-win64>" --node "${WIN64_NODE}")
 set_tests_properties(win64_network_apps PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+
+# Additional UCRT/MSVCRT services found by the import census.
+set(crt_extra_tests "${PROJECT_SOURCE_DIR}/tests/win64/crt_extra")
+foreach(lib ucrtbase msvcrt kernel32)
+    win64_import_library(crt_extra_${lib} "${crt_extra_tests}")
+endforeach()
+win64_fixture(crt_extra SOURCE "${crt_extra_tests}/crt_extra.c" HEADERS "${api_header}"
+    LIBS "${guest_dir}/crt_extra_kernel32.lib" "${guest_dir}/crt_extra_ucrtbase.lib" "${guest_dir}/crt_extra_msvcrt.lib")
+add_test(NAME win64_crt_extra COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/crt_extra.exe" "${CMAKE_CURRENT_BINARY_DIR}" "CRT extras OK\\r\\n")
+set_tests_properties(win64_crt_extra PROPERTIES TIMEOUT 240)
+
+# C++ runtime support: RTTI casts, exception_ptr, uncaught counts, the SE
+# translator, MSVCRT's exception class and the MSVCP140 throwers.
+set(cxx_support_tests "${PROJECT_SOURCE_DIR}/tests/win64/cxx_support")
+foreach(lib vcr crt msvcrt msvcp)
+    win64_import_library(cxx_support_${lib} "${cxx_support_tests}")
+endforeach()
+win64_fixture(cxx_support SOURCE "${cxx_support_tests}/cxx_support.cpp" HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/cxx_support_vcr.lib" "${guest_dir}/cxx_support_crt.lib"
+         "${guest_dir}/cxx_support_msvcrt.lib" "${guest_dir}/cxx_support_msvcp.lib"
+    FLAGS -std=c++20 -funwind-tables -fexceptions -fcxx-exceptions)
+add_test(NAME win64_cxx_support COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_support.exe" "${CMAKE_CURRENT_BINARY_DIR}" "C++ support OK\\n")
+set_tests_properties(win64_cxx_support PROPERTIES TIMEOUT 120)
+foreach(lib vcr msvcp)
+    win64_import_library(fh4_${lib} "${cxx_support_tests}")
+endforeach()
+win64_fixture(cxx_fh4 SOURCE "${cxx_support_tests}/fh4.S" FLAGS -Qunused-arguments
+    LIBS "${kernel_lib}" "${guest_dir}/fh4_vcr.lib" "${guest_dir}/fh4_msvcp.lib")
+add_test(NAME win64_cxx_fh4 COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_fh4.exe" "${CMAKE_CURRENT_BINARY_DIR}" "FH4 OK\\n")
+set_tests_properties(win64_cxx_fh4 PROPERTIES TIMEOUT 120)
+set(msvcp_streams_tests "${PROJECT_SOURCE_DIR}/tests/win64/msvcp_streams")
+foreach(lib vcr crt msvcp)
+    win64_import_library(msvcp_streams_${lib} "${msvcp_streams_tests}")
+endforeach()
+win64_fixture(msvcp_streams SOURCE "${msvcp_streams_tests}/msvcp_streams.cpp" HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/msvcp_streams_vcr.lib" "${guest_dir}/msvcp_streams_crt.lib" "${guest_dir}/msvcp_streams_msvcp.lib"
+    FLAGS -std=c++20 -funwind-tables -fexceptions -fcxx-exceptions)
+add_test(NAME win64_msvcp_streams COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/msvcp_streams.exe" "${CMAKE_CURRENT_BINARY_DIR}" "msvcp 140 OK\\r\\n")
+set_tests_properties(win64_msvcp_streams PROPERTIES TIMEOUT 120)

@@ -101,10 +101,12 @@ struct Block { Signed low, high, last_catch; Word count, handlers; };
 struct Handler { Word flags, name; Signed slot; Word proc; Signed parent; };
 static_assert(sizeof(Type)==28 && sizeof(FrameInfo)==40 && sizeof(Handler)==20 && sizeof(Block)==20);
 
+struct Entry;
 struct Catch {
     Handler handler;
     Type type;
     Signed state;
+    const Entry* entry;
 };
 
 struct Thrown {
@@ -182,32 +184,179 @@ struct Thrown {
     }
 };
 
+// Both frame-handler formats are decoded into one description: an
+// IP-to-state map, per-state unwind actions and try blocks with handlers.
+struct Unwind {
+    enum Kind : Word { none, destroy, destroy_pointer, funclet };
+    Signed next;
+    Word kind, proc;
+    Signed offset; // frame offset of the object, or of a pointer to it
+};
+struct Entry {
+    Handler handler;
+    std::array<Word,2> continuations{}; // image RVAs chosen by the catch's return index
+    unsigned continuation_count{};
+};
+struct TryBlock {
+    Signed low, high, last_catch;
+    std::vector<Entry> handlers;
+};
+
+// FH4 metadata stores most integers in a variable-length encoding: the
+// count of trailing one bits in the first byte gives the length (0..3 ones
+// for 1..4 bytes holding 7, 14, 21 or 28 bits above the tag; four ones for a
+// plain 32-bit value in the next four bytes). Displacements are raw 32-bit
+// image-relative values.
+struct Reader {
+    const Image& image;
+    Word rva;
+    std::uint8_t byte() { return image.read<std::uint8_t>(rva++); }
+    Word raw() {
+        const auto value=image.read<Word>(rva);
+        rva+=4;
+        return value;
+    }
+    Word compressed() {
+        const auto first=image.read<std::uint8_t>(rva);
+        unsigned length=1;
+        while (length<5 && (first>>(length-1)&1)) ++length;
+        if (length==5) {
+            ++rva;
+            return raw();
+        }
+        Word value=0;
+        for (unsigned i=0;i<length;++i) value|=Word(image.read<std::uint8_t>(rva+i))<<(8*i);
+        rva+=length;
+        return value>>length;
+    }
+};
+
 struct Frame {
     Image image;
-    FrameInfo info;
     std::vector<State> states;
-    std::vector<Block> tries;
+    std::vector<TryBlock> tries;
+    std::vector<Unwind> unwind;
     Signed state;
 
-    Frame(Memory& memory,const SehCallbacks& hooks,Va pc,Va base,Va data)
+    Frame(Memory& memory,const SehCallbacks& hooks,Va pc,Va base,Va data,Word function,bool fh4)
         : image(memory,hooks,pc) {
         if (base!=image.module.base || data<base || data-base>=image.module.size) malformed("function data");
         const auto pointer=image.read<Word>(static_cast<Word>(data-base));
-        info=image.read<FrameInfo>(pointer);
-        if ((info.signature&0x1fffffff)!=(magic+2)) malformed("unsupported frame version");
-        if (info.states>max_entries) malformed("unwind state count");
-        states=image.array<State>(info.ip_map,info.ip_count);
+        if (fh4) decode4(pointer,function);
+        else decode3(pointer);
         Word previous{};
         for (const auto& entry : states) {
             if (entry.ip<previous || entry.ip>=image.module.size || entry.state< -1 ||
-                entry.state>=static_cast<Signed>(info.states)) malformed("IP to state map");
+                entry.state>=static_cast<Signed>(unwind.size())) malformed("IP to state map");
             previous=entry.ip;
         }
-        tries=image.array<Block>(info.tries,info.blocks);
+        for (const auto& u : unwind)
+            if (u.next< -1 || u.next>=static_cast<Signed>(unwind.size())) malformed("unwind transition");
         for (const auto& b : tries)
             if (b.low<0 || b.high<b.low || b.last_catch<b.high ||
-                b.last_catch>=static_cast<Signed>(info.states) || !b.count) malformed("try range");
+                b.last_catch>=static_cast<Signed>(unwind.size()) || b.handlers.empty()) malformed("try range");
         state=state_at(pc);
+    }
+
+    void decode3(Word pointer) {
+        const auto info=image.read<FrameInfo>(pointer);
+        if ((info.signature&0x1fffffff)!=(magic+2)) malformed("unsupported frame version");
+        if (info.states>max_entries) malformed("unwind state count");
+        states=image.array<State>(info.ip_map,info.ip_count);
+        for (const auto& a : image.array<Action>(info.actions,info.states))
+            unwind.push_back({a.next,a.proc ? Word(Unwind::funclet) : Word(Unwind::none),a.proc,0});
+        for (const auto& b : image.array<Block>(info.tries,info.blocks)) {
+            TryBlock block{b.low,b.high,b.last_catch,{}};
+            for (const auto& h : image.array<Handler>(b.handlers,b.count)) block.handlers.push_back({h});
+            tries.push_back(std::move(block));
+        }
+    }
+
+    void decode4(Word pointer,Word function) {
+        Reader info{image,pointer};
+        const auto header=info.byte();
+        const bool separated=header&2, bbt=header&4, has_unwind=header&8, has_tries=header&16;
+        if (bbt) info.compressed();
+        const auto unwind_map=has_unwind ? info.raw() : 0;
+        const auto try_map=has_tries ? info.raw() : 0;
+        auto ip_map=info.raw();
+        if (separated) {
+            // One IP-to-state map per code segment, keyed by its start RVA.
+            Reader segments{image,ip_map};
+            const auto count=segments.compressed();
+            if (count>max_entries) malformed("segment count");
+            ip_map=0;
+            for (Word i=0;i<count;++i) {
+                const auto start=segments.raw(), map=segments.raw();
+                if (start==function) ip_map=map;
+            }
+            if (!ip_map) malformed("separated code segment");
+        }
+        if (unwind_map) {
+            Reader map{image,unwind_map};
+            const auto count=map.compressed();
+            if (count>max_entries) malformed("unwind state count");
+            std::vector<Word> offsets, nexts;
+            for (Word i=0;i<count;++i) {
+                const auto at=map.rva-unwind_map;
+                const auto word=map.compressed();
+                Unwind entry{-1,word&3,0,0};
+                if (entry.kind!=Unwind::none) entry.proc=map.raw();
+                if (entry.kind==Unwind::destroy || entry.kind==Unwind::destroy_pointer)
+                    entry.offset=static_cast<Signed>(map.compressed());
+                offsets.push_back(at);
+                nexts.push_back(word>>2);
+                unwind.push_back(entry);
+            }
+            // Each entry names the next (outer) state by its byte distance
+            // back from itself; distances reaching the count end the chain.
+            for (Word i=0;i<count;++i) {
+                if (nexts[i]>offsets[i]) malformed("unwind transition");
+                const auto target=offsets[i]-nexts[i];
+                if (target<offsets.front()) continue;
+                const auto found=std::ranges::find(offsets,target);
+                if (found==offsets.end()) malformed("unwind transition");
+                unwind[i].next=static_cast<Signed>(found-offsets.begin());
+            }
+        }
+        {
+            Reader map{image,ip_map};
+            const auto count=map.compressed();
+            if (count>max_entries) malformed("IP to state count");
+            Word ip=function;
+            for (Word i=0;i<count;++i) {
+                ip+=map.compressed();
+                states.push_back({ip,static_cast<Signed>(map.compressed())-1});
+            }
+        }
+        if (try_map) {
+            Reader map{image,try_map};
+            const auto count=map.compressed();
+            if (count>max_entries) malformed("try block count");
+            for (Word i=0;i<count;++i) {
+                TryBlock block{};
+                block.low=static_cast<Signed>(map.compressed());
+                block.high=static_cast<Signed>(map.compressed());
+                block.last_catch=static_cast<Signed>(map.compressed());
+                Reader handlers{image,map.raw()};
+                const auto handler_count=handlers.compressed();
+                if (handler_count>max_entries) malformed("handler count");
+                for (Word j=0;j<handler_count;++j) {
+                    const auto bits=handlers.byte();
+                    Entry entry{};
+                    if (bits&1) entry.handler.flags=handlers.compressed();
+                    if (bits&2) entry.handler.name=handlers.raw();
+                    if (bits&4) entry.handler.slot=static_cast<Signed>(handlers.compressed());
+                    entry.handler.proc=handlers.raw();
+                    entry.continuation_count=(bits>>4)&3;
+                    if (entry.continuation_count>2) malformed("continuation count");
+                    for (unsigned k=0;k<entry.continuation_count;++k)
+                        entry.continuations[k]=bits&8 ? handlers.raw() : function+handlers.compressed();
+                    block.handlers.push_back(entry);
+                }
+                tries.push_back(std::move(block));
+            }
+        }
     }
 
     Signed state_at(Va pc) const {
@@ -223,8 +372,8 @@ struct Frame {
     std::optional<Catch> select(const Thrown& object) const {
         for (const auto& b : tries) {
             if (state<b.low || state>b.high) continue;
-            for (const auto& h : image.array<Handler>(b.handlers,b.count))
-                if (auto match=object.match(image,h)) return Catch{h,*match,b.high+1};
+            for (const auto& e : b.handlers)
+                if (auto match=object.match(image,e.handler)) return Catch{e.handler,*match,b.high+1,&e};
         }
         return {};
     }
@@ -232,8 +381,8 @@ struct Frame {
     Signed target_state(Va target) const {
         for (const auto& b : tries) {
             if (state<b.low || state>b.high) continue;
-            for (const auto& h : image.array<Handler>(b.handlers,b.count))
-                if (image.module.base+h.proc==target) return b.low-1;
+            for (const auto& e : b.handlers)
+                if (image.module.base+e.handler.proc==target) return b.low-1;
         }
         return state_at(target);
     }
@@ -242,13 +391,19 @@ struct Frame {
                  const SehException& in_flight) const {
         if (state<0) return;
         const auto stop=last ? target_state(target) : -1;
-        const auto actions=image.array<Action>(info.actions,info.states);
-        struct Cleanup { Va pc, object; };
+        struct Cleanup { Va pc, object; bool destroy; };
         std::vector<Cleanup> pending;
         for (auto i=state;i>stop;) {
-            const auto a=actions.at(i);
-            if (a.next< -1 || a.next>=i) malformed("unwind transition");
-            if (a.proc) pending.push_back({image.code(a.proc),0});
+            const auto& a=unwind.at(i);
+            if (a.next>=i) malformed("unwind transition");
+            switch (a.kind) {
+            case Unwind::funclet: pending.push_back({image.code(a.proc),0,false}); break;
+            case Unwind::destroy: pending.push_back({image.code(a.proc),frame+a.offset,true}); break;
+            case Unwind::destroy_pointer:
+                pending.push_back({image.code(a.proc),t.memory.read<Va>(frame+a.offset),true});
+                break;
+            default: break;
+            }
             // Several active catches can share the same parent frame.
             // Retire each exception at its own state transition, unless
             // that exact object is being rethrown outside this scope.
@@ -257,19 +412,30 @@ struct Frame {
                 const auto object=scope->record.arguments.at(1);
                 const bool rethrow=in_flight.code==exception_code && in_flight.arguments.size()==4 &&
                                    in_flight.arguments[1]==object;
-                if (!rethrow && std::ranges::none_of(pending,[&](const Cleanup& item){return item.object==object;}))
-                    pending.push_back({scope->destroy,object});
+                if (!rethrow && std::ranges::none_of(pending,[&](const Cleanup& item){
+                        return item.destroy && item.object==object && item.pc==scope->destroy; }))
+                    pending.push_back({scope->destroy,object,true});
             }
             i=a.next;
         }
         for (const auto& action : pending) {
-            if (action.object) t.call(action.pc,std::array<Va,1>{action.object});
+            if (action.destroy) t.call(action.pc,std::array<Va,1>{action.object});
             else t.call(action.pc,std::array<Va,2>{0,frame});
         }
     }
 };
 
 } // namespace
+
+CurrentException current_exception(const GuestThread& t) {
+    CurrentException result;
+    for (auto scope=t.active_catch;scope;scope=scope->previous) ++result.depth;
+    if (t.active_catch) {
+        result.record=&t.active_catch->record;
+        result.context=&t.active_catch->parent;
+    }
+    return result;
+}
 
 SehException make_exception(GuestThread& t,Call& c,const SehCallbacks& hooks) {
     const auto object=c.arg(0), metadata=c.arg(1);
@@ -281,13 +447,14 @@ SehException make_exception(GuestThread& t,Call& c,const SehCallbacks& hooks) {
     return {exception_code,1,0,{magic,object,metadata,source.module.base}};
 }
 
-Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
+Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks,bool fh4) {
     const auto record=read_exception_record(t.memory,c.arg(0));
     const auto stack=c.arg(1);
     const auto dispatch=t.memory.read<std::array<Va,10>>(c.arg(3));
     const auto target=dispatch[4];
-    const Frame frame(t.memory,hooks,dispatch[0],dispatch[1],dispatch[7]);
-    const auto function=frame.image.module.base+t.memory.read<Word>(dispatch[2]);
+    const auto function_rva=t.memory.read<Word>(dispatch[2]);
+    const Frame frame(t.memory,hooks,dispatch[0],dispatch[1],dispatch[7],function_rva,fh4);
+    const auto function=frame.image.module.base+function_rva;
     auto active=t.active_catch;
     while (active && active->proc!=function) active=active->previous;
     const auto parent=active ? active->frame : stack;
@@ -295,8 +462,20 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
         frame.cleanup(t,parent,record.flags&0x20,target,active,record);
         return 1; // ExceptionContinueSearch
     }
-    if (record.code!=exception_code || record.arguments.size()!=4 || record.arguments[0]!=magic)
+    if (record.code!=exception_code || record.arguments.size()!=4 || record.arguments[0]!=magic) {
+        // A structured exception reaching a frame with try blocks goes
+        // through the thread's _set_se_translator function first. If it
+        // throws, the C++ exception replaces this one from the fault site.
+        const auto& translator=t.se_translator;
+        if (record.code!=exception_code && translator.handler && translator.pointers && t.exception_depth &&
+            t.exception_depth<=12 && std::ranges::any_of(frame.tries,[&](const TryBlock& b) {
+                return frame.state>=b.low && frame.state<=b.high; })) {
+            const auto pointers=translator.pointers+16*(t.exception_depth-1);
+            t.memory.write(pointers,std::array<Va,2>{c.arg(0),c.arg(2)});
+            t.call(translator.handler,std::array<Va,2>{record.code,pointers});
+        }
         return 1;
+    }
     const Thrown exception(t.memory,hooks,record);
     const auto selected=frame.select(exception);
     if (!selected) return 1;
@@ -333,9 +512,17 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
             ~Reset() { thread.active_catch=previous; }
         } reset{t,t.active_catch};
         t.active_catch=&activation;
+        // The handler is now active: the exception is no longer uncaught.
+        if (t.uncaught_cell) {
+            const auto pending=t.memory.read<Signed>(t.uncaught_cell);
+            if (pending>0) t.memory.write<Signed>(t.uncaught_cell,pending-1);
+        }
         resume=t.call(proc,std::array<Va,2>{0,parent},true,&caller);
     }
     if (destroy) t.call(destroy,std::array<Va,1>{exception.object});
+    // An FH4 catch may return an index into its continuation addresses.
+    if (const auto* entry=selected->entry; entry && resume<entry->continuation_count)
+        resume=frame.image.module.base+entry->continuations[resume];
     if (resume<frame.image.module.base || resume-frame.image.module.base>=frame.image.module.size ||
         !(t.memory.rights(resume)&Execute)) malformed("catch continuation");
     if (active) {

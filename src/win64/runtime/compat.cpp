@@ -740,7 +740,11 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         return 0;
     }
     if (name == "putchar") return stdio("fputc",{c.arg(0) & 0xff,stream(1)});
-    if (name == "putwchar") return stdio("fputwc",{c.arg(0) & 0xffff,stream(1)});
+    if (name == "putwchar") {
+        const std::array<Va,2> args{c.arg(0) & 0xffff,stream(1)};
+        Call proxy(memory_,args);
+        return crt_extra_api("fputwc",proxy,t,"ucrtbase.dll").value_or(0xffff);
+    }
     if (name == "getchar") return stdio("fgetc",{stream(0)});
     if (name == "_lock_file" || name == "_unlock_file") return 0;
     if (name == "_lock_locales" || name == "_unlock_locales") return 0; // locale state is immutable here
