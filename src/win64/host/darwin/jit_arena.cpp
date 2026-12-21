@@ -24,8 +24,11 @@ class CodeMapping {
 
 public:
     CodeMapping() {
-        if (!pthread_jit_write_protect_supported_np())
-            throw std::runtime_error("ARM64 JIT requires per-thread write protection");
+        // Without per-thread write protection (macOS guests of the
+        // Virtualization framework, such as hosted CI runners) the kernel
+        // maps MAP_JIT memory writable and executable at once, and
+        // pthread_jit_write_protect_np does nothing. publish() works
+        // unchanged either way.
         void* mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                              MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
         if (mapping == MAP_FAILED)
