@@ -67,7 +67,7 @@ class Directory {
     const ResourceReader& read_;
     std::array<std::pair<Va, Va>, 3> parents_{};
     std::size_t name_budget_ = 8u << 20;
-    bool anywhere_{};
+    Va image_size_{}; // nonzero for a mapped image: leaves may point anywhere inside it
 
     void bounds(Va offset, Va size) const {
         if (offset > dir_.size || size > dir_.size - offset) malformed();
@@ -172,8 +172,8 @@ public:
     // Windows accepts anywhere in the image (packers such as UPX keep
     // resource data in another section). The returned offset then wraps
     // below the directory; image_offset() recovers the signed distance.
-    Directory(PeDirectory directory, const ResourceReader& read, bool anywhere = false)
-        : dir_(directory), read_(read), anywhere_(anywhere) {
+    Directory(PeDirectory directory, const ResourceReader& read, Va image_size = 0)
+        : dir_(directory), read_(read), image_size_(image_size) {
         if (!dir_.rva || !dir_.size || Va{dir_.rva} + dir_.size > (Va{1} << 32)) malformed();
     }
 
@@ -184,8 +184,8 @@ public:
         auto leaf = bytes(offset, 16);
         const auto rva = field<Dword>(leaf, 0), length = field<Dword>(leaf, 4);
         if (field<Dword>(leaf, 12)) malformed();
-        if (anywhere_ && (rva < dir_.rva || Va{rva} - dir_.rva >= dir_.size)) {
-            if (Va{rva} + length > (Va{1} << 32)) malformed();
+        if (image_size_ && (rva < dir_.rva || Va{rva} - dir_.rva >= dir_.size)) {
+            if (Va{rva} + length > image_size_) malformed();
             return {offset, {rva - dir_.rva, length}};
         }
         if (rva < dir_.rva) malformed();
@@ -362,7 +362,16 @@ std::optional<Va> ResourceApi::dispatch(std::string_view name, Call& c) {
             }
             return data;
         };
-        Directory directory(dir, reader, !image.file);
+        // A mapped image's SizeOfImage bounds resource data outside the
+        // directory (OptionalHeader.SizeOfImage at e_lfanew + 0x50).
+        Va image_size = 0;
+        if (!image.file) {
+            try {
+                const Va base = root - dir.rva;
+                image_size = c.memory.read<Dword>(base + c.memory.read<Dword>(base + 0x3c) + 0x50);
+            } catch (const MemoryFault&) {}
+        }
+        Directory directory(dir, reader, image_size);
         auto wide = name.ends_with('W');
         if (name.starts_with("LoadString")) {
             Dword id = Dword(c.arg(1));
