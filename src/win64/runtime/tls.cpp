@@ -171,7 +171,16 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
     owner->allocation = t.stack.bottom;
     owner->size = t.stack.top-t.stack.bottom;
     unsigned result;
+    threads_.attach(t);
+    struct Detach {
+        ThreadApi& threads;
+        GuestThread& thread;
+        ~Detach() { threads.detach(thread); }
+    } detach{threads_,t};
     try {
+        // A thread created suspended stops here, before loader notifications.
+        const auto initial = t.entry_context(entry,arguments);
+        const auto start = threads_.begin(initial);
         {
             std::lock_guard lock(modules_mutex_);
             const auto order = order_;
@@ -180,7 +189,10 @@ unsigned Runtime::worker(unsigned id, Va entry, std::span<const Va> arguments) {
                 if (auto found=modules_.find(module); found!=modules_.end()) notify(t,found->second,2);
         }
         threads_.deliver_apcs(t);
-        auto rc = t.call(entry,arguments,false);
+        // Notifications and APCs reuse the stack below the entry frame, so
+        // the return token is stored only now. An edited stack keeps its own.
+        if (start.gpr[Rsp]==initial.gpr[Rsp]) memory_.write(start.gpr[Rsp],return_pc);
+        auto rc = t.enter(start);
         result = t.exited ? t.exit_code : static_cast<unsigned>(rc);
         if (!stopping_) leave_thread(t,id,result);
     } catch (...) {

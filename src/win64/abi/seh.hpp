@@ -3,6 +3,8 @@
 #include "win64/cpu.hpp"
 #include "win64/loader/pe.hpp"
 
+#include <span>
+
 namespace transmute::win64 {
 
 struct SehModule {
@@ -43,6 +45,23 @@ inline constexpr std::size_t seh_scratch_size = 4096;
 
 void write_context(Memory& memory, Va address, const Cpu& cpu);
 void read_context(const Memory& memory, Va address, Cpu& cpu);
+
+// CONTEXT_AMD64 flag groups (public winnt.h values).
+namespace context_flag {
+inline constexpr unsigned amd64 = 0x100000, control = 1, integer = 2, segments = 4,
+                          floating_point = 8, debug_registers = 0x10, xstate = 0x40;
+inline constexpr unsigned groups = control | integer | segments | floating_point | debug_registers;
+// CET and the exception-state bits carry no register groups here.
+inline constexpr unsigned ignored = 0x80 | 0xf8000000u;
+}
+
+// Group-selective conversion between a thread's CPU and a CONTEXT image, used
+// by GetThreadContext/SetThreadContext. Fields outside the requested groups
+// are left untouched. Segment selectors are synthetic, debug registers read as
+// zero and are ignored on write, and EFLAGS keeps only user-writable bits
+// (IOPL stays zero, IF set).
+void capture_context(const Cpu& cpu, unsigned flags, std::span<std::uint8_t, context_size> image);
+void install_context(Cpu& cpu, unsigned flags, std::span<const std::uint8_t, context_size> image);
 void write_exception_record(Memory& memory, Va address, const SehException& record);
 SehException read_exception_record(const Memory& memory, Va address);
 

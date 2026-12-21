@@ -82,6 +82,7 @@ EXPECTED = {
     "psapi": b"PSAPI names, handles, module extents and truncation OK\n",
     "snapshots": b"Toolhelp frozen processes, threads, heaps and modules OK\n",
     "bool_width": b"Win64 BOOL stack argument width OK\n",
+    "thread_context": b"Win64 thread contexts OK\n",
     "thread_handles": b"Thread handles, names and virtual processor preferences OK\n",
     "thread_times": b"thread CPU times and guest priorities OK\n",
     "desktop_services": b"GLU projection, serial team and offline devices OK\n",
@@ -209,6 +210,8 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert s["exceptions"] == 3 and s["callbacks"] >= 21, s
             if image.stem == "unwind":
                 assert s["exceptions"] == 1 and s["callbacks"] == 6, s
+            if image.stem == "thread_context":
+                assert s["workers"] == 3 and not s["exceptions"], s
             if image.stem == "wait_timer":
                 assert s["workers"] == s["callbacks"] == 1 and not s["exceptions"], s
             if image.stem == "nt_io":

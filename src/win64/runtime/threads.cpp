@@ -4,6 +4,7 @@
 #include "win64/runtime/deadline.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/abi/seh.hpp"
 #include "win64/host/darwin/metrics.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <list>
 #include <map>
@@ -31,6 +33,7 @@ using std::string_view;
 constexpr Word wait_failed = 0xffffffff, infinite = 0xffffffff;
 constexpr Word wait_abandoned = 0x80, wait_timeout = 258, still_active = 259;
 constexpr Word invalid_handle = 6, invalid_parameter = 87, error_timeout = 1460;
+constexpr Word maximum_suspend_count = 127, signal_refrained = 156; // STATUS_SUSPEND_COUNT_EXCEEDED
 constexpr Word synchronize = 0x100000, inherit = 1, protect_from_close = 2;
 constexpr Va first_handle = 0x30000, end_handle = 0x40000, current_thread = ~Va{1};
 
@@ -61,7 +64,17 @@ struct Object {
     int priority{};
     Word ideal{64};
     std::u16string description;
-    bool suspended{}, completed{};
+    bool completed{};
+    // SuspendThread state, all guarded by the monitor except `attention`.
+    // The count includes the CREATE_SUSPENDED hold. A suspended thread stops
+    // in its own guest loop (parked) or is inside a monitor wait (blocked),
+    // so its CPU is stable in either state.
+    unsigned suspend_count{}, blocked{};
+    bool parked{};
+    std::atomic_bool attention{}; // polled by the guest loop between instructions
+    GuestThread* guest{};
+    std::optional<Cpu> start;  // context of a thread that has not yet entered its procedure
+    std::optional<Cpu> staged; // SetThreadContext image applied when the thread resumes
     Va entry{}, affinity{0xff};
     std::vector<Va> arguments;
     struct Apc {
@@ -180,6 +193,7 @@ struct ThreadApi::Impl {
         return id;
     }
     bool stopping{};
+    bool contexts{}; // workers publish guest contexts through attach() and begin()
     std::exception_ptr failure;
     Va next_timer_id{1};
     using Alarm = std::pair<time::Deadline,Va>;
@@ -383,6 +397,17 @@ struct ThreadApi::Impl {
         const auto done = [&] { return stopping || ready(); };
         if (!done()) {
             if (!milliseconds) return false;
+            // Inside the monitor the guest CPU cannot change, so a suspender
+            // may inspect it without waiting for this service to return.
+            struct Quiescent {
+                Impl& monitor;
+                Handle task;
+                Quiescent(Impl& monitor) : monitor(monitor), task(monitor.self()) {
+                    ++task->blocked;
+                    monitor.changed.notify_all();
+                }
+                ~Quiescent() { --task->blocked; }
+            } quiescent{*this};
             if (milliseconds == infinite) changed.wait(lock, done);
             else if (!changed.wait_for(lock, std::chrono::milliseconds(milliseconds), done)) return false;
         }
@@ -413,9 +438,17 @@ struct ThreadApi::Impl {
         std::exception_ptr error;
         try {
             {
-                std::lock_guard lock(mutex);
+                Lock lock(mutex);
                 active.emplace(key, task);
-                task->clock->start();
+                // Guest workers park in ThreadApi::begin() once their stack
+                // exists. A host-driven worker has nothing to park, so it
+                // simply does not start until the last ResumeThread.
+                // A guest worker starts its CPU clock in begin(), so a thread
+                // created suspended reports no time until it is resumed.
+                if (!contexts) {
+                    changed.wait(lock, [&] { return stopping || !task->suspend_count; });
+                    task->clock->start();
+                }
                 check_stop();
             }
             code = run(task->id, task->entry, task->arguments);
@@ -441,7 +474,6 @@ struct ThreadApi::Impl {
         } catch (const std::system_error&) {
             throw Failure{8};
         }
-        task->suspended = false;
     }
 
     Va open_thread(Call& call) {
@@ -527,6 +559,85 @@ struct ThreadApi::Impl {
         return 1;
     }
 
+    static void refresh(Object& task) {
+        task.attention.store(task.suspend_count != 0 || task.staged.has_value(), std::memory_order_release);
+    }
+
+    // Only context state is replaced. Thread identity (TEB base, virtual
+    // processor, upper vector halves) stays with the running thread.
+    static void install(Cpu& live, const Cpu& edited) {
+        std::ranges::copy(edited.gpr, live.gpr);
+        std::memcpy(live.xmm, edited.xmm, sizeof(live.xmm));
+        live.rip = edited.rip;
+        live.rflags = edited.rflags;
+        live.mxcsr = edited.mxcsr;
+        live.x87 = edited.x87;
+    }
+
+    // Executed by the guest thread itself between instructions. Another
+    // thread observes `parked` under the monitor and cannot see it retire
+    // anything until the matching ResumeThread.
+    void hold(Lock& lock, Object& task) {
+        if (task.suspend_count) {
+            task.parked = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return stopping || !task.suspend_count; });
+            task.parked = false;
+        }
+        if (stopping && active.contains(std::this_thread::get_id())) throw Stop{};
+    }
+
+    // Context of a quiescent thread. One blocked in a service reports the
+    // state in which that service returns to its caller.
+    Cpu snapshot(const Object& task) const {
+        if (task.staged) return *task.staged;
+        if (task.start) return *task.start;
+        Cpu cpu = task.guest->cpu;
+        if (!task.parked) {
+            cpu.rip = task.guest->memory.read<Va>(cpu.gpr[Rsp]);
+            cpu.gpr[Rsp] += 8;
+        }
+        return cpu;
+    }
+
+    Va thread_context(Lock& lock, string_view name, Call& call) {
+        namespace flag = context_flag;
+        const bool set = name.starts_with("Set");
+        const auto task = get(call.arg(0), Kind::Thread, set ? 0x10 : 0x08);
+        const auto address = call.arg(1);
+        if (!address || (address & 15)) throw Failure{998}; // ERROR_NOACCESS
+        std::array<std::uint8_t,context_size> image;
+        call.memory.read(address, image.data(), image.size());
+        unsigned flags;
+        std::memcpy(&flags, image.data() + 0x30, sizeof(flags));
+        if (!(flags & flag::amd64) || (flags & ~(flag::amd64 | flag::groups | flag::xstate | flag::ignored)))
+            throw Failure{invalid_parameter};
+        if (flags & flag::xstate) throw Failure{50}; // extended CONTEXT chunks are not modeled
+        if (task->completed) throw Failure{5};
+        if (task != self()) {
+            // A running thread has no consistent context. Rendezvous with a
+            // suspended one at its next instruction boundary or service wait.
+            if (!task->suspend_count) throw Failure{invalid_parameter};
+            wait(lock, infinite, [&] {
+                return task->completed || !task->suspend_count ||
+                       (task->guest && (task->parked || task->blocked));
+            });
+            if (task->completed) throw Failure{5};
+            if (!task->suspend_count) throw Failure{invalid_parameter};
+        }
+        if (!task->guest) throw Failure{50};
+        auto cpu = snapshot(*task);
+        if (!set) {
+            capture_context(cpu, flags, image);
+            call.memory.write(address, image.data(), image.size());
+            return 1;
+        }
+        install_context(cpu, flags, image);
+        task->staged = cpu;
+        refresh(*task);
+        return 1;
+    }
+
     Va create_thread(Call& call) {
         check_stop();
         const auto flags = static_cast<Word>(call.arg(4));
@@ -535,12 +646,15 @@ struct ThreadApi::Impl {
         task->id = new_id();
         task->entry = call.arg(2);
         task->arguments = {call.arg(3)};
-        task->suspended = flags & 4;
+        task->suspend_count = flags & 4 ? 1 : 0;
+        task->attention = task->suspend_count != 0;
         const auto result = insert(task,UINT32_MAX,security_flags(call));
         try {
             if (const auto output = call.arg(5)) call.memory.write(output, task->id);
             live.emplace(task->id,task);
-            if (!task->suspended) launch(task);
+            // A suspended thread still gets its stack, TEB and native worker
+            // now, then parks before the loader notifications and entry.
+            launch(task);
         } catch (...) {
             live.erase(task->id);
             handles.erase(result);
@@ -855,12 +969,24 @@ struct ThreadApi::Impl {
             return 1;
         }
         if (name == "CreateThread" || name == "_beginthreadex") return create_thread(call);
-        if (name == "ResumeThread") {
-            const auto object = get(call.arg(0), Kind::Thread, 2);
-            if (!object->suspended) return 0;
-            launch(object);
-            return 1;
+        if (name == "SuspendThread" || name == "ResumeThread") {
+            const auto task = get(call.arg(0), Kind::Thread, 2); // THREAD_SUSPEND_RESUME
+            const auto previous = task->suspend_count;
+            if (name == "ResumeThread") {
+                if (previous) {
+                    --task->suspend_count;
+                    refresh(*task);
+                    changed.notify_all();
+                }
+                return previous;
+            }
+            if (task->completed) throw Failure{5};
+            if (previous >= maximum_suspend_count) throw Failure{signal_refrained};
+            ++task->suspend_count;
+            refresh(*task);
+            return previous;
         }
+        if (name == "GetThreadContext" || name == "SetThreadContext") return thread_context(lock,name,call);
         if (name == "OpenThread") return open_thread(call);
         if (name == "GetThreadId") return get(call.arg(0), Kind::Thread, 0x840)->id;
         if (name == "GetProcessIdOfThread") {
@@ -1074,6 +1200,48 @@ bool ThreadApi::queue_io_apc(Va callback, Va first, Va second, Va third) {
     return true;
 }
 
+void ThreadApi::attach(GuestThread& thread) {
+    Lock lock(impl_->mutex);
+    const auto task = impl_->self();
+    impl_->contexts = true;
+    task->guest = &thread;
+    thread.attention = &task->attention;
+    thread.attend = [this](GuestThread& caller) { attend(caller); };
+}
+
+void ThreadApi::detach(GuestThread& thread) {
+    Lock lock(impl_->mutex);
+    if (const auto task = impl_->self(); task->guest == &thread) task->guest = nullptr;
+    thread.attention = nullptr;
+    thread.attend = nullptr;
+    impl_->changed.notify_all();
+}
+
+Cpu ThreadApi::begin(const Cpu& entry) {
+    Lock lock(impl_->mutex);
+    const auto task = impl_->self();
+    task->start = entry;
+    impl_->hold(lock, *task);
+    task->clock->start();
+    // Edits made while parked replace the entry state wholesale.
+    auto start = task->staged ? *task->staged : entry;
+    task->start.reset();
+    task->staged.reset();
+    impl_->refresh(*task);
+    return start;
+}
+
+void ThreadApi::attend(GuestThread& thread) {
+    Lock lock(impl_->mutex);
+    const auto task = impl_->self();
+    impl_->hold(lock, *task);
+    if (task->staged) {
+        impl_->install(thread.cpu, *task->staged);
+        task->staged.reset();
+    }
+    impl_->refresh(*task);
+}
+
 void ThreadApi::deliver_apcs(GuestThread& thread) {
     Call call(thread);
     Lock lock(impl_->mutex);
@@ -1131,7 +1299,8 @@ void ThreadApi::join_all() {
 bool ThreadApi::supports(string_view name) {
     static constexpr string_view names[] = {
         "DuplicateHandle", "GetHandleInformation", "SetHandleInformation",
-        "CreateThread", "_beginthreadex", "ResumeThread", "GetThreadId", "GetExitCodeThread",
+        "CreateThread", "_beginthreadex", "ResumeThread", "SuspendThread",
+        "GetThreadContext", "SetThreadContext", "GetThreadId", "GetExitCodeThread",
         "OpenThread", "GetProcessIdOfThread", "GetThreadDescription", "SetThreadDescription",
         "GetThreadGroupAffinity", "SetThreadGroupAffinity", "GetThreadIdealProcessorEx",
         "SetThreadIdealProcessor", "SetThreadIdealProcessorEx",
@@ -1181,7 +1350,7 @@ std::optional<Va> ThreadApi::dispatch(string_view name, Call& call) {
     }
     if (name == "GetThreadPriority") return 0x7fffffffu;
     if (name.starts_with("WaitFor") || name == "SignalObjectAndWait" || name == "ResumeThread" ||
-        name == "SetThreadIdealProcessor")
+        name == "SuspendThread" || name == "SetThreadIdealProcessor")
         return wait_failed;
     return 0;
 }

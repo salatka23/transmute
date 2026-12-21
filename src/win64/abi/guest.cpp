@@ -103,8 +103,37 @@ Va GuestThread::invoke(Va address, std::span<const Va> arguments, bool nested, c
     return value;
 }
 
+Cpu GuestThread::entry_context(Va address, std::span<const Va> arguments) const {
+    if (arguments.size() > argument_registers.size()) throw std::runtime_error("too many thread arguments");
+    Cpu context = cpu;
+    // Same frame as invoke(): four home slots, RSP+8 16-byte aligned at entry.
+    const auto sp = ((cpu.gpr[Rsp] - 8 * argument_registers.size()) & ~Va{15}) - 8;
+    for (std::size_t i = 0; i < arguments.size(); ++i) context.gpr[argument_registers[i]] = arguments[i];
+    context.gpr[Rsp] = sp;
+    context.rip = address;
+    return context;
+}
+
+Va GuestThread::enter(const Cpu& context) {
+    cpu = context;
+    const auto sp = context.gpr[Rsp];
+    for (;;) {
+        try {
+            run_until_return();
+            return cpu.gpr[Rax];
+        } catch (const GuestTransfer& resume) {
+            if (resume.context.gpr[Rsp] > sp) throw;
+            cpu = resume.context;
+        }
+    }
+}
+
 void GuestThread::run_until_return() {
-    while (!exited && cpu.rip != return_pc) {
+    for (;;) {
+        // A suspended thread stops here, before it retires another guest
+        // instruction. The hook may replace the whole CPU context.
+        if (attention && !exited && attention->load(std::memory_order_acquire) && attend) attend(*this);
+        if (exited || cpu.rip == return_pc) break;
         if (stop && stop->load(std::memory_order_relaxed)) {
             exited = true;
             break;

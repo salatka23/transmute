@@ -183,6 +183,7 @@ std::uint32_t Runtime::run() try {
         main_.stop = &stopping_;
         const auto primary = ProcessApi::current_id()+1;
         setup_thread(main_,primary);
+        threads_.attach(main_);
         load(main_,"ntdll.dll",true);
         const auto base = load(main_,options_.image.filename().string(),true,true);
         auto& exe = modules_.at(base);
