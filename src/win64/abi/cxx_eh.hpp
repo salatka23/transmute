@@ -8,4 +8,14 @@ namespace transmute::win64::cxx {
 SehException make_exception(GuestThread& t,Call& c,const SehCallbacks& hooks);
 Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks);
 
+// The exception handled by the innermost active catch on this thread, the
+// establisher context of the function that owns that catch, and the number
+// of enclosing active catches (1 for the outermost). Empty outside a catch.
+struct CurrentException {
+    const SehException* record{};
+    const Cpu* context{};
+    unsigned depth{};
+};
+CurrentException current_exception(const GuestThread& t);
+
 } // namespace transmute::win64::cxx

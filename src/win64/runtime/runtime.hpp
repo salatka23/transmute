@@ -237,6 +237,12 @@ private:
     std::optional<Va> crt_extra_api(std::string_view name, Call& call, GuestThread& thread, std::string_view library);
     Va crt_extra_cells(Va teb);
     void crt_extra_thread_exit(Va teb);
+    // C++ runtime support and the synthetic exception image (cxx_support.cpp).
+    static bool cxx_support_export(std::string_view library, std::string_view name);
+    bool cxx_support_api(std::string_view name, Call& call, GuestThread& thread, std::string_view library);
+    std::optional<SehModule> cxx_image_module(Va pc);
+    Va cxx_symbol(std::string_view key);
+    void cxx_note_throw(GuestThread& thread);
     static bool shell_supports(std::string_view name);
     std::optional<Va> shell_api(std::string_view name, Call& call);
     static bool supports(std::string_view name);

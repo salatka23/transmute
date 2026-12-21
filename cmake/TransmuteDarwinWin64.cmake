@@ -103,6 +103,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/format.cpp src/win64/runtime/streams.cpp src/win64/runtime/stl_sync.cpp
     src/win64/runtime/crt.cpp src/win64/runtime/compat.cpp src/win64/runtime/shared_data.cpp src/win64/runtime/crt_math.cpp src/win64/runtime/crt_strings.cpp
     src/win64/runtime/crt_extra.cpp
+    src/win64/runtime/cxx_support.cpp
     src/win64/runtime/crt_signals.cpp src/win64/runtime/crt_time.cpp
     src/win64/runtime/crt_numbers.cpp src/win64/runtime/crt_ctype.cpp src/win64/runtime/crt_locale.cpp
     src/win64/runtime/exceptions.cpp src/win64/runtime/function_tables.cpp

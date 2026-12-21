@@ -1208,3 +1208,17 @@ win64_fixture(crt_extra SOURCE "${crt_extra_tests}/crt_extra.c" HEADERS "${api_h
 add_test(NAME win64_crt_extra COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/crt_extra.exe" "${CMAKE_CURRENT_BINARY_DIR}" "CRT extras OK\\r\\n")
 set_tests_properties(win64_crt_extra PROPERTIES TIMEOUT 240)
+
+# C++ runtime support: RTTI casts, exception_ptr, uncaught counts, the SE
+# translator, MSVCRT's exception class and the MSVCP140 throwers.
+set(cxx_support_tests "${PROJECT_SOURCE_DIR}/tests/win64/cxx_support")
+foreach(lib vcr crt msvcrt msvcp)
+    win64_import_library(cxx_support_${lib} "${cxx_support_tests}")
+endforeach()
+win64_fixture(cxx_support SOURCE "${cxx_support_tests}/cxx_support.cpp" HEADERS "${api_header}"
+    LIBS "${kernel_lib}" "${guest_dir}/cxx_support_vcr.lib" "${guest_dir}/cxx_support_crt.lib"
+         "${guest_dir}/cxx_support_msvcrt.lib" "${guest_dir}/cxx_support_msvcp.lib"
+    FLAGS -std=c++20 -funwind-tables -fexceptions -fcxx-exceptions)
+add_test(NAME win64_cxx_support COMMAND "${Python3_EXECUTABLE}" -B "${crt_extra_tests}/crt_extra.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/cxx_support.exe" "${CMAKE_CURRENT_BINARY_DIR}" "C++ support OK\\n")
+set_tests_properties(win64_cxx_support PROPERTIES TIMEOUT 120)

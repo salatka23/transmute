@@ -1010,7 +1010,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
             const auto path = unique(temp_directory(),u"s");
             if (!path) { set_errno(e_exist); return 0; }
             Va buffer = c.arg(0);
-            if (!buffer) buffer = crt_extra_cells(teb)+2048;
+            if (!buffer) buffer = crt_extra_cells(teb)+cells::tmpnam;
             if (wide) m.write(buffer,path->c_str(),(path->size()+1)*2);
             else { const auto text = utf8(*path); m.write(buffer,text.c_str(),text.size()+1); }
             return buffer;

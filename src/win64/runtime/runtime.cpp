@@ -458,6 +458,7 @@ void Runtime::dispatch(GuestThread& t) {
                 return;
             }
             record=cxx::make_exception(t,call,seh_callbacks(t));
+            cxx_note_throw(t);
         }
         else if (name == "RtlRaiseException") record = read_exception_record(memory_,call.arg(0));
         else {
@@ -536,6 +537,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
     // Rarely used CRT services come last: the hot handlers above never scan their tables.
     if (!result) result = crt_extra_api(name,call,t,service.library);
+    if (!result && cxx_support_api(name,call,t,service.library)) return; // completes or raises itself
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
     if (nt_wait && static_cast<unsigned>(*result) == 0xffffffffu) {
         const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);

@@ -1,0 +1,24 @@
+LIBRARY msvcp140.dll
+EXPORTS
+    ?_Xlength_error@std@@YAXPEBD@Z
+    ?_Xout_of_range@std@@YAXPEBD@Z
+    ?_Xinvalid_argument@std@@YAXPEBD@Z
+    ?_Xoverflow_error@std@@YAXPEBD@Z
+    ?_Xruntime_error@std@@YAXPEBD@Z
+    ?_Xbad_alloc@std@@YAXXZ
+    ?_Xbad_function_call@std@@YAXXZ
+    ?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z
+    ?_Throw_Cpp_error@std@@YAXH@Z
+    ?_Syserror_map@std@@YAPEBDH@Z
+    ?_Winerror_map@std@@YAHH@Z
+    ?uncaught_exceptions@std@@YAHXZ
+    ?uncaught_exception@std@@YA_NXZ
+    ?__ExceptionPtrCreate@@YAXPEAX@Z
+    ?__ExceptionPtrDestroy@@YAXPEAX@Z
+    ?__ExceptionPtrCopy@@YAXPEAXPEBX@Z
+    ?__ExceptionPtrAssign@@YAXPEAXPEBX@Z
+    ?__ExceptionPtrCompare@@YA_NPEBX0@Z
+    ?__ExceptionPtrToBool@@YA_NPEBX@Z
+    ?__ExceptionPtrCurrentException@@YAXPEAX@Z
+    ?__ExceptionPtrRethrow@@YAXPEBX@Z
+    ?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z

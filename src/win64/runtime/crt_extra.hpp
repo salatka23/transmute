@@ -53,12 +53,23 @@ struct CrtExtraState {
 
     // Opaque _locale_t objects created by _create_locale.
     std::map<Va,bool> locales;
+
+    // Synthetic C++ image (cxx_support.cpp): type descriptors, throw
+    // information and vtables for exceptions raised by runtime services.
+    Va cxx_image{};
+    std::uint32_t cxx_image_size{};
+    std::map<std::string,Va,std::less<>> cxx_symbols;
+    std::map<Va,unsigned> cxx_object_cursor; // per TEB
 };
 
 // Offsets inside a thread's cell block.
+// tmpnam's static buffer lives at 2048. Synthetic C++ exception objects
+// rotate through 16 slots of 64 bytes; each nesting level of an active
+// catch owns a copy of its EXCEPTION_RECORD (0xa0) and CONTEXT (0x4d0).
 namespace cells {
 inline constexpr Va strtok = 0, mbrtowc = 8, mbrlen = 16, wcrtomb = 24, processing_throw = 32,
-                    exception = 48, context = 56, record = 64, context_data = 256, size = 4096;
+                    exception = 48, context = 56, tmpnam = 2048, translator = 3072, objects = 4096, object_size = 64,
+                    object_count = 16, current = 8192, current_stride = 0x570, size = 32768;
 }
 
 } // namespace transmute::win64

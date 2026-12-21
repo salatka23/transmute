@@ -71,6 +71,7 @@ Name gui_module(Name name) {
 bool Runtime::system_export(Name library, Name name) {
     if (compat_export(library,name)) return true;
     if (crt_extra_export(library,name)) return true;
+    if (cxx_support_export(library,name)) return true;
     if (auto owner=Gl::owner(name); !owner.empty()) return library==owner;
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";

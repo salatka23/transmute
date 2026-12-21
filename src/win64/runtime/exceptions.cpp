@@ -16,6 +16,7 @@ std::optional<SehModule> Runtime::module_for(Va pc) {
                 return SehModule{module.base,module.image->size(),module.image->exception_directory()};
         }
     }
+    if (auto synthetic = cxx_image_module(pc)) return synthetic;
     return function_tables_.lookup(pc);
 }
 

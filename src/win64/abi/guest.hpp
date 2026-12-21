@@ -63,6 +63,14 @@ struct GuestThread {
     unsigned exception_depth{};
     const Cpu* exception_origin{};
     const cxx::ActiveCatch* active_catch{};
+    // Guest int counting C++ exceptions thrown but not yet caught on this
+    // thread (vcruntime's __processing_throw), or 0 before the first throw.
+    Va uncaught_cell{};
+    // _set_se_translator: the guest translator and a per-thread area for
+    // the EXCEPTION_POINTERS passed to it (16 bytes per nesting level).
+    struct {
+        Va handler{}, pointers{};
+    } se_translator;
 
     // Nested Win64 callbacks have no guest return address for the intervening
     // native service. Retain the suspended invocation only while it is live.

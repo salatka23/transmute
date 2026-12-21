@@ -271,6 +271,16 @@ struct Frame {
 
 } // namespace
 
+CurrentException current_exception(const GuestThread& t) {
+    CurrentException result;
+    for (auto scope=t.active_catch;scope;scope=scope->previous) ++result.depth;
+    if (t.active_catch) {
+        result.record=&t.active_catch->record;
+        result.context=&t.active_catch->parent;
+    }
+    return result;
+}
+
 SehException make_exception(GuestThread& t,Call& c,const SehCallbacks& hooks) {
     const auto object=c.arg(0), metadata=c.arg(1);
     if (!object && !metadata) {
@@ -295,8 +305,20 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
         frame.cleanup(t,parent,record.flags&0x20,target,active,record);
         return 1; // ExceptionContinueSearch
     }
-    if (record.code!=exception_code || record.arguments.size()!=4 || record.arguments[0]!=magic)
+    if (record.code!=exception_code || record.arguments.size()!=4 || record.arguments[0]!=magic) {
+        // A structured exception reaching a frame with try blocks goes
+        // through the thread's _set_se_translator function first. If it
+        // throws, the C++ exception replaces this one from the fault site.
+        const auto& translator=t.se_translator;
+        if (record.code!=exception_code && translator.handler && translator.pointers && t.exception_depth &&
+            t.exception_depth<=12 && std::ranges::any_of(frame.tries,[&](const Block& b) {
+                return frame.state>=b.low && frame.state<=b.high; })) {
+            const auto pointers=translator.pointers+16*(t.exception_depth-1);
+            t.memory.write(pointers,std::array<Va,2>{c.arg(0),c.arg(2)});
+            t.call(translator.handler,std::array<Va,2>{record.code,pointers});
+        }
         return 1;
+    }
     const Thrown exception(t.memory,hooks,record);
     const auto selected=frame.select(exception);
     if (!selected) return 1;
@@ -333,6 +355,11 @@ Va frame_handler(GuestThread& t,Call& c,const SehCallbacks& hooks) {
             ~Reset() { thread.active_catch=previous; }
         } reset{t,t.active_catch};
         t.active_catch=&activation;
+        // The handler is now active: the exception is no longer uncaught.
+        if (t.uncaught_cell) {
+            const auto pending=t.memory.read<Signed>(t.uncaught_cell);
+            if (pending>0) t.memory.write<Signed>(t.uncaught_cell,pending-1);
+        }
         resume=t.call(proc,std::array<Va,2>{0,parent},true,&caller);
     }
     if (destroy) t.call(destroy,std::array<Va,1>{exception.object});
