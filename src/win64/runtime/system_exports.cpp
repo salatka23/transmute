@@ -119,6 +119,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (library == "kernel32.dll" && name.starts_with("W") &&
         (name == "WaitOnAddress" || name == "WakeByAddressAll" || name == "WakeByAddressSingle"))
         return false;
+    if (library == "ddrawex.dll") return name == "DllGetClassObject";
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
         fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
         nt_string_export(library,name) || kernel_core_export(library,name) || shlwapi_text_export(library,name) ||

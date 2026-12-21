@@ -88,7 +88,9 @@ Runtime::Runtime(Launch options)
     });
     gl_.bind([this](std::string_view name) { return register_service("opengl32.dll",name); });
     devices_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
-    graphics_.bind([this](std::string_view name) { return register_service("d3d11.dll",name); });
+    graphics_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
+    for (const auto& id : Graphics::classes())
+        com_.add_class(id,[this,id](Call&, const Graphics::ClassId& iid, Va out) { return graphics_.create(id,iid,out); });
     vulkan_.bind([this](std::string_view name) { return register_service("vulkan-1.dll",name); });
     vulkan_.bind_present([this](Va window, unsigned& width, unsigned& height, bool bgra,
                                 std::span<const std::byte> data) {
@@ -415,7 +417,9 @@ void Runtime::dispatch(GuestThread& t) {
     if (name == "WSACreateEvent") {
         t.cpu.gpr[Rcx] = 0; t.cpu.gpr[Rdx] = 1; t.cpu.gpr[R8] = 0; t.cpu.gpr[R9] = 0;
         service.name = "CreateEventW";
-    } else if (name == "WSACloseEvent") service.name = "CloseHandle";
+    } else if (service.library == "ddrawex.dll" && name == "DllGetClassObject")
+        service = {"ole32.dll","COM.Factory.Get"};
+    else if (name == "WSACloseEvent") service.name = "CloseHandle";
     else if (name == "WSASetEvent") service.name = "SetEvent";
     else if (name == "WSAResetEvent") service.name = "ResetEvent";
     else if (name == "WSAWaitForMultipleEvents") service.name = "WaitForMultipleObjectsEx";
@@ -616,7 +620,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && service.library=="gdiplus.dll") result = gdiplus_.dispatch(name,call);
     if (!result && service.library=="dwrite.dll") result = dwrite_.dispatch(name,call);
     if (!result && (service.library=="d3d11.dll" || service.library=="dxgi.dll" || service.library=="d3d9.dll" ||
-                    service.library=="d3d8.dll"))
+                    service.library=="d3d8.dll" || service.library=="ddraw.dll"))
         result = graphics_.dispatch(name,call);
     if (!result && (Com::supports(name) ||
                     (service.library=="ole32.dll" && name.starts_with("COM.")))) {

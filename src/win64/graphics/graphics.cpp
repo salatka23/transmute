@@ -5,6 +5,7 @@
 #include "win64/graphics/raster.hpp"
 #include "win64/graphics/d3d8.hpp"
 #include "win64/graphics/d3d9.hpp"
+#include "win64/graphics/ddraw.hpp"
 #include "win64/graphics/dxbc.hpp"
 #include "win64/graphics/dxgi.hpp"
 #include "win64/runtime/vm.hpp"
@@ -531,8 +532,15 @@ struct Graphics::Impl {
     Va allocated_bytes{};
     std::unique_ptr<d3d9::Runtime> d3d9;
     std::unique_ptr<d3d8::Runtime> d3d8;
+    std::unique_ptr<ddraw::Runtime> ddraw;
 
     Impl(Memory& memory, VirtualMemory& vm) : memory(memory), vm(vm) {}
+
+    Present presenter() {
+        return [this](Va window, unsigned& width, unsigned& height, bool bgra, std::span<const std::byte> data) {
+            return present && present(window, width, height, bgra, data);
+        };
+    }
 
     d3d9::Runtime& direct3d9() {
         if (!d3d9)
@@ -542,17 +550,20 @@ struct Graphics::Impl {
                     if (!queue) queue = std::make_unique<metal::Queue>();
                     return *queue;
                 },
-                [this](std::string_view name) { return register_service(name); },
-                [this](Va window, unsigned& width, unsigned& height, bool bgra, std::span<const std::byte> data) {
-                    return present && present(window, width, height, bgra, data);
-                },
-                stats});
+                [this](std::string_view name) { return register_service("d3d11.dll", name); }, presenter(), stats});
         return *d3d9;
     }
 
     d3d8::Runtime& direct3d8() {
         if (!d3d8) d3d8 = std::make_unique<d3d8::Runtime>(memory, vm, direct3d9());
         return *d3d8;
+    }
+
+    ddraw::Runtime& direct_draw() {
+        if (!ddraw)
+            ddraw = std::make_unique<ddraw::Runtime>(ddraw::Host{
+                memory, vm, [this]() -> d3d9::Runtime& { return direct3d9(); }, register_service, presenter(), stats, mutex});
+        return *ddraw;
     }
 
     Va allocate(std::size_t n) {
@@ -566,11 +577,11 @@ struct Graphics::Impl {
         if (!register_service) throw std::runtime_error("D3D11 service registry unavailable");
         const auto& spec = layout[kind];
         std::vector<Va> entries(spec.count);
-        auto add = [&](Slot slot) { entries[slot.index] = register_service("D3D11." + std::string(slot.name)); };
+        auto add = [&](Slot slot) { entries[slot.index] = register_service("d3d11.dll", "D3D11." + std::string(slot.name)); };
         for (auto slot : common) add(slot);
         for (auto slot : spec.slots) add(slot);
         for (unsigned i = 0; i < entries.size(); ++i) {
-            if (!entries[i]) entries[i] = register_service(std::string(spec.name) + ".slot" + std::to_string(i));
+            if (!entries[i]) entries[i] = register_service("d3d11.dll", std::string(spec.name) + ".slot" + std::to_string(i));
         }
         auto ptr = allocate(entries.size() * sizeof(Va));
         memory.write(ptr, entries.data(), entries.size() * sizeof(Va));
@@ -2582,20 +2593,23 @@ void Graphics::bind_present(Present present) {
 bool Graphics::supports(Name name) {
     return name == "D3D11CreateDevice" || name == "D3D11CreateDeviceAndSwapChain" ||
            name == "CreateDXGIFactory" || name == "CreateDXGIFactory1" || name == "CreateDXGIFactory2" ||
-           d3d9::Runtime::exports(name) || d3d8::Runtime::exports(name);
+           d3d9::Runtime::exports(name) || d3d8::Runtime::exports(name) || ddraw::Runtime::exports(name);
 }
 
 Name Graphics::owner(Name name) {
     if (d3d8::Runtime::exports(name)) return "d3d8.dll";
     if (d3d9::Runtime::exports(name)) return "d3d9.dll";
+    if (ddraw::Runtime::exports(name)) return "ddraw.dll";
     return name.starts_with("CreateDXGIFactory") ? "dxgi.dll" : "d3d11.dll";
 }
 
 std::optional<Va> Graphics::dispatch(Name name, Call& call) {
-    if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D9.") && !name.starts_with("D3D8."))
+    if (!supports(name) && !name.starts_with("D3D11.") && !name.starts_with("D3D9.") && !name.starts_with("D3D8.") &&
+        !name.starts_with("DDRAW."))
         return std::nullopt;
     std::lock_guard lock(impl_->mutex);
     if (name.starts_with("D3D9.") || d3d9::Runtime::exports(name)) return impl_->direct3d9().dispatch(name, call);
+    if (name.starts_with("DDRAW.") || ddraw::Runtime::exports(name)) return impl_->direct_draw().dispatch(name, call);
     if (name.starts_with("D3D8.") || d3d8::Runtime::exports(name)) return impl_->direct3d8().dispatch(name, call);
     try {
         if (name.starts_with("CreateDXGIFactory")) return impl_->create_factory(name,call);
@@ -2610,10 +2624,21 @@ std::optional<Va> Graphics::dispatch(Name name, Call& call) {
     }
 }
 
+std::vector<Graphics::ClassId> Graphics::classes() {
+    std::vector<ClassId> out;
+    for (const auto& id : ddraw::Runtime::classes()) out.push_back(std::bit_cast<ClassId>(id));
+    return out;
+}
+
+unsigned Graphics::create(const ClassId& id, const ClassId& iid, Va out) {
+    std::lock_guard lock(impl_->mutex);
+    return unsigned(impl_->direct_draw().create(std::bit_cast<d3d9::Guid>(id), std::bit_cast<d3d9::Guid>(iid), out));
+}
+
 GraphicsStats Graphics::statistics() const {
     std::lock_guard lock(impl_->mutex);
     auto result = impl_->stats;
-    result.live_objects = impl_->objects.size() + (impl_->d3d9 ? impl_->d3d9->live() : 0);
+    result.live_objects = impl_->objects.size() + (impl_->d3d9 ? impl_->d3d9->live() : 0) + (impl_->ddraw ? impl_->ddraw->live() : 0);
     return result;
 }
 

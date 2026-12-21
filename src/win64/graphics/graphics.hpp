@@ -2,12 +2,15 @@
 
 #include "win64/memory.hpp"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace transmute::win64 {
 
@@ -32,7 +35,7 @@ public:
     Graphics(const Graphics&) = delete;
     Graphics& operator=(const Graphics&) = delete;
 
-    using RegisterService = std::function<Va(std::string_view)>;
+    using RegisterService = std::function<Va(std::string_view library, std::string_view name)>;
     void bind(RegisterService register_service);
     // Empty data asks for the guest window's size. Nonempty data is a
     // complete, tightly packed frame with no pointers into guest memory.
@@ -42,6 +45,10 @@ public:
     // The DLL that exports a supported name.
     static std::string_view owner(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
+    // The COM classes of DirectDraw.
+    using ClassId = std::array<std::uint8_t,16>;
+    static std::vector<ClassId> classes();
+    unsigned create(const ClassId& id, const ClassId& iid, Va out);
     GraphicsStats statistics() const;
 
 private:
