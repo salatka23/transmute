@@ -477,6 +477,15 @@ void PeReader::exceptions() {
     const auto dir = h_.dir(pe::dir_exception);
     if (!dir.size) return;
     if (dir.rva % 4 || dir.size % 12) fail("invalid exception directory size or alignment");
+    // A packed image (UPX, rufus.exe) points the directory into zero-filled
+    // space its stub fills in before any code there runs. Windows reads
+    // .pdata only when unwinding, and the unwinder validates every entry
+    // it reads from guest memory, so record such a table unchecked.
+    const auto& home = section(dir.rva, dir.size, "exception directory");
+    if (!contains(home.raw_size, dir.rva - home.rva, dir.size)) {
+        image_.exception_directory_ = {dir.rva, dir.size};
+        return;
+    }
     const auto table = bytes(dir.rva, dir.size, "exception directory");
     Rva prior_end = 0;
     for (std::size_t i = 0; i < table.size(); i += 12) {

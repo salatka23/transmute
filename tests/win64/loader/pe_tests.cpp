@@ -228,6 +228,14 @@ void gnu_exception_table() {
     put(file, rdata + 0x218, 0x1002u);
     put(file, rdata + 0x21c, 0x1006u);
     reject([&] { PeImage::parse(file); }, "exception");
+    // A packer's stub fills a zero-filled table before unwinding needs it.
+    put(file, dirs + 3 * 8, 0x3400u);
+    put(file, dirs + 3 * 8 + 4, 24u);
+    const auto packed = PeImage::parse(file).exception_directory();
+    check(packed.rva == 0x3400 && packed.size == 24, "zero-filled pdata");
+    put(file, dirs + 3 * 8, 0x3600u);
+    put(file, dirs + 3 * 8 + 4, 0x200u);
+    reject([&] { PeImage::parse(file); }, "outside mapped section");
 }
 
 void managed_image() {
