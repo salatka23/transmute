@@ -33,9 +33,14 @@ void check_hidden(NSPanel* panel) {
 
 NSPanel* hidden_panel(int width, int height) {
     auto app = [NSApplication sharedApplication];
-    if (app.activationPolicy != NSApplicationActivationPolicyAccessory &&
-        ![app setActivationPolicy:NSApplicationActivationPolicyAccessory])
-        throw std::runtime_error("AppKit accessory activation policy unavailable");
+    // Under load the window server can refuse the first request; ask a few
+    // times before giving up. The window is never created without it.
+    bool accessory = app.activationPolicy == NSApplicationActivationPolicyAccessory;
+    for (int attempt = 0; !accessory && attempt < 10; ++attempt) {
+        if (attempt) [NSThread sleepForTimeInterval:0.02];
+        accessory = [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    }
+    if (!accessory) throw std::runtime_error("AppKit accessory activation policy unavailable");
     // Even a guest ShowWindow call only changes Win32 state. The panel
     // stays unordered, non-activating and outside the desktop bounds.
     auto panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(-32768, -32768, width, height)
