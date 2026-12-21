@@ -322,7 +322,9 @@ std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
         case 7: return "getsockopt";
         case 8: return "htonl";
         case 9: return "htons";
-        case 12: return "ioctlsocket";
+        case 10: return "ioctlsocket";
+        case 11: return "inet_addr";
+        case 12: return "inet_ntoa";
         case 13: return "listen";
         case 14: return "ntohl";
         case 15: return "ntohs";
@@ -331,8 +333,17 @@ std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
         case 18: return "select";
         case 19: return "send";
         case 20: return "sendto";
+        case 21: return "setsockopt";
         case 22: return "shutdown";
         case 23: return "socket";
+        case 51: return "gethostbyaddr";
+        case 52: return "gethostbyname";
+        case 53: return "getprotobyname";
+        case 54: return "getprotobynumber";
+        case 55: return "getservbyname";
+        case 56: return "getservbyport";
+        case 57: return "gethostname";
+        case 101: return "WSAAsyncSelect";
         case 111: return "WSAGetLastError";
         case 112: return "WSASetLastError";
         case 115: return "WSAStartup";
