@@ -118,7 +118,7 @@ void Job::terminate(Dword code) {
 }
 
 void Job::handles_closed() {
-    if (limit_flags() & kill_on_close) terminate(0);
+    if (limit_flags() & kill_on_close) terminate(0xc0000001);
 }
 
 WaitSource Job::wait_source(std::function<void()> wake) {

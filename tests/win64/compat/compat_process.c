@@ -1,8 +1,10 @@
 // Job objects and process control, checked against the Microsoft Learn
 // contracts for CreateJobObject, AssignProcessToJobObject,
 // Set/QueryInformationJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT and
-// TerminateJobObject. The program starts copies of itself as children
-// ("child exit N" exits with N, "child wait" blocks until killed).
+// TerminateJobObject, and the debugging API (WaitForDebugEvent,
+// ContinueDebugEvent, DebugActiveProcess). The program starts copies of
+// itself as children ("child exit N" exits with N, "child wait" blocks
+// until killed).
 // Every entry point is resolved dynamically, as programs do.
 #include "api.h"
 
@@ -175,6 +177,56 @@ static int jobs(void) {
     return 1;
 }
 
+// DEBUG_EVENT on x64: code, process ID, thread ID, then the union at 16.
+typedef struct { u32 code, pid, tid, pad; u64 info[20]; } debug_event;
+
+static int debugging(void) {
+    fn wait = get("WaitForDebugEvent"), resume = get("ContinueDebugEvent");
+    fn attach = get("DebugActiveProcess"), detach = get("DebugActiveProcessStop");
+    fn remote = get("CheckRemoteDebuggerPresent");
+    CHECK(wait && resume && attach && detach && remote && get("DebugSetProcessKillOnExit"));
+    debug_event ev;
+    SetLastError(0);
+    CHECK(!wait(&ev, 0) && GetLastError() == 6);           // no debuggee yet
+
+    // DEBUG_PROCESS: creation, the initial breakpoint, then the exit.
+    process_info pi;
+    CHECK(spawn("child exit 5", 1, &pi));
+    int present = 0;
+    CHECK(remote(pi.process, &present) && present == 1);
+    CHECK(remote(GetCurrentProcess(), &present) && present == 0);
+    CHECK(wait(&ev, 10000) && ev.code == 3 && ev.pid == pi.pid && ev.tid == pi.tid);
+    CHECK(ev.info[1] && ev.info[2] && ev.info[3]);          // hProcess, hThread, image base
+    SetLastError(0);
+    CHECK(!resume(ev.pid, ev.tid, 0x1234) && GetLastError() == 87);
+    CHECK(resume(ev.pid, ev.tid, 0x00010002));
+    CHECK(wait(&ev, 10000) && ev.code == 1 && (u32)ev.info[0] == 0x80000003u && (u32)ev.info[19] == 1);
+    // The child is held until the breakpoint is continued.
+    CHECK(WaitForSingleObject(pi.process, 200) == 258);
+    CHECK(resume(ev.pid, ev.tid, 0x00010002));
+    CHECK(wait(&ev, 10000) && ev.code == 5 && ev.pid == pi.pid && (u32)ev.info[0] == 5);
+    CHECK(resume(ev.pid, ev.tid, 0x00010002));
+    CHECK(exit_code(pi.process) == 5);
+    SetLastError(0);
+    CHECK(!resume(ev.pid, ev.tid, 0x00010002) && GetLastError() == 87);
+
+    // Attaching to a running child and detaching again.
+    SetLastError(0);
+    CHECK(!attach(get("GetCurrentProcessId")()) && GetLastError() == 5);
+    CHECK(spawn("child wait", 0, &pi));
+    CHECK(attach(pi.pid));
+    CHECK(wait(&ev, 10000) && ev.code == 3 && ev.pid == pi.pid);
+    CHECK(resume(ev.pid, ev.tid, 0x00010002));
+    CHECK(wait(&ev, 10000) && ev.code == 1);
+    CHECK(resume(ev.pid, ev.tid, 0x00010002));
+    CHECK(detach(pi.pid));
+    CHECK(remote(pi.process, &present) && present == 0);
+    SetLastError(0);
+    CHECK(!detach(pi.pid) && GetLastError() == 87);
+    CHECK(get("TerminateProcess")(pi.process, 9) && exit_code(pi.process) == 9);
+    return 1;
+}
+
 static int child(const u16* command) {
     // The arguments follow "child ".
     const u16* p = command;
@@ -199,12 +251,12 @@ int entry(void) {
     const u16* command = (const u16*)get("GetCommandLineW")();
     if (child(command) >= 0) ExitProcess(0);
     get("GetModuleFileNameW")(0, self, 300);
-    if (!jobs()) {
+    if (!jobs() || !debugging()) {
         char text[] = "job check failed at line 0000\n";
         for (int i = 0, n = (int)fail_line; i < 4; ++i, n /= 10) text[28 - i] = (char)('0' + n % 10);
         PRINT(text);
         ExitProcess(1);
     }
-    PRINT("jobs, completion messages and process control OK\n");
+    PRINT("jobs, completion messages, debug events and process control OK\n");
     ExitProcess(0);
 }

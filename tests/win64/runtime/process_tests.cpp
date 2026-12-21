@@ -343,10 +343,10 @@ void jobs(Process& p) {
     const auto job = p("CreateJobObjectW",{attributes,0});
     check(job && p("GetHandleInformation",{job,count}) && m.read<unsigned>(count) == 1, "anonymous inheritable job");
     check(p("IsProcessInJob",{UINT64_MAX,0,result}) && !m.read<unsigned>(result), "self outside guest jobs");
-    check(!p("AssignProcessToJobObject",{job,UINT64_MAX}) && p.last == 5, "cannot assign host to a guest job");
+    check(!p("AssignProcessToJobObject",{job,0x1234}) && p.last == 6, "assign rejects a non-process handle");
     check(!p("TerminateProcess",{UINT64_MAX,99}) && p.last == 5, "cannot terminate host through a guest process token");
-    m.write(limits+16,0x2001u);
-    check(!p("SetInformationJobObject",{job,9,limits,144}) && p.last == 50, "unsupported CPU time limit");
+    m.write(limits+16,0x8000u);
+    check(!p("SetInformationJobObject",{job,9,limits,144}) && p.last == 87, "unknown extended limit flag");
     m.write(limits+16,0x3800u);
     check(!p("SetInformationJobObject",{job,9,limits,143}) && p.last == 24 &&
           !p("SetInformationJobObject",{job,9,0x13ff0,144}) && p.last == 998 &&

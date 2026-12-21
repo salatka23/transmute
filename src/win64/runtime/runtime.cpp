@@ -601,6 +601,11 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
     if (!result && Devices::owns(service.library)) result = devices_.dispatch(service.library,name,call);
+    if (!result && name == "NtQueryInformationProcess" && call.arg(0) != ~Va{0}) {
+        // A child or another handle to this process (served below as -1).
+        result = process_.query_process(call);
+        if (!result) t.cpu.gpr[Rcx] = ~Va{0};
+    }
     if (!result && SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
     if (!result) result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
@@ -682,7 +687,10 @@ void Runtime::dispatch(GuestThread& t) {
             "ReadFile","WriteFile","DuplicateHandle","GetHandleInformation","SetHandleInformation",
             "GetFileType","FlushFileBuffers","SetEndOfFile","GetFileInformationByHandle","GetFileSize",
             "GetFileSizeEx","SetFilePointer","SetFilePointerEx","LockFile","LockFileEx","UnlockFile",
-            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx","GetOverlappedResult"};
+            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx","GetOverlappedResult",
+            "ConnectNamedPipe","DisconnectNamedPipe","PeekNamedPipe","TransactNamedPipe","GetNamedPipeInfo",
+            "SetNamedPipeHandleState","GetNamedPipeHandleStateA","GetNamedPipeHandleStateW",
+            "GetNamedPipeClientProcessId","GetNamedPipeServerProcessId"};
         if (std::ranges::find(handle_services,name) != std::end(handle_services)) {
             call.error(6);
             result = name == "GetFileSize" || name == "SetFilePointer" ? 0xffffffff : 0;

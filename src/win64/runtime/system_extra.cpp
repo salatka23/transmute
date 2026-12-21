@@ -105,7 +105,8 @@ constexpr Entry extra_entries[]{
     {"setupapi.dll","SetupDiEnumDeviceInterfaces"},{"setupapi.dll","SetupDiEnumDeviceInfo"},
     {"setupapi.dll","SetupDiGetDeviceInterfaceDetailW"},{"setupapi.dll","SetupDiGetDeviceInterfaceDetailA"},
     {"setupapi.dll","SetupDiOpenDevRegKey"},{"setupapi.dll","SetupDiDestroyDeviceInfoList"},
-    {"kernel32.dll","ProcessIdToSessionId"},{"advapi32.dll","AllocateLocallyUniqueId"},
+    {"kernel32.dll","ProcessIdToSessionId"},{"kernel32.dll","WTSGetActiveConsoleSessionId"},
+    {"advapi32.dll","AllocateLocallyUniqueId"},
     {"rpcrt4.dll","UuidCreate"},{"rpcrt4.dll","UuidCreateSequential"},{"rpcrt4.dll","UuidCreateNil"},
     {"rpcrt4.dll","UuidIsNil"},{"rpcrt4.dll","UuidEqual"},{"rpcrt4.dll","UuidCompare"},
     {"rpcrt4.dll","UuidToStringA"},{"rpcrt4.dll","UuidToStringW"},{"rpcrt4.dll","UuidFromStringA"},
@@ -439,6 +440,7 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
         c.error(87); // no element of an empty set can be named
         return name == "SetupDiOpenDevRegKey" ? ~Va{} : 0;
     }
+    if (name == "WTSGetActiveConsoleSessionId") return 1; // the interactive session below
     if (name == "ProcessIdToSessionId") {
         // Every guest process runs in the interactive session.
         if (!c.arg(1)) return fail(998), 0;

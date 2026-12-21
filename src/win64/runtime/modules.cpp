@@ -832,6 +832,7 @@ constexpr std::string_view loader_names[]{
 } // namespace
 
 bool Runtime::loader_export(std::string_view library, std::string_view name) {
+    if (name == "GetProcessVersion") return library == "kernel32.dll" || library == "kernelbase.dll";
     return library == "ntdll.dll" && std::ranges::find(loader_names,name) != std::end(loader_names);
 }
 
@@ -842,6 +843,31 @@ std::optional<Va> Runtime::loader_api(std::string_view name, Call& c, GuestThrea
     constexpr Va dll_not_found = 0xc0000135, procedure_not_found = 0xc000007a, ordinal_not_found = 0xc0000138,
                  invalid_parameter = 0xc000000d, no_more_entries = 0x8000001a, access_violation = 0xc0000005;
     auto& m = c.memory;
+    if (name == "GetProcessVersion") {
+        // The subsystem version from the image's optional header.
+        const auto pid = static_cast<std::uint32_t>(c.arg(0));
+        std::array<std::uint16_t,2> version{};
+        if (!pid || pid == ProcessApi::current_id()) {
+            const auto header = image_base_ + m.read<std::uint32_t>(image_base_ + 0x3c);
+            version = {m.read<std::uint16_t>(header + 24 + 50), m.read<std::uint16_t>(header + 24 + 48)};
+        } else {
+            std::optional<std::u16string> path;
+            for (const auto& child : process_.active_children()) if (child.id == pid) path = child.path;
+            if (!path) { c.error(87); return 0; }
+            try {
+                auto file = files_.open(*path, 0x80000000u, 1, 3);
+                std::array<unsigned char,4> offset{};
+                file->read_at(offset.data(), 4, 0x3c);
+                std::uint32_t at{};
+                std::memcpy(&at, offset.data(), 4);
+                std::array<unsigned char,4> fields{};
+                file->read_at(fields.data(), 4, at + 24 + 48);
+                version = {std::uint16_t(fields[2] | fields[3] << 8), std::uint16_t(fields[0] | fields[1] << 8)};
+            } catch (const FileError& e) { c.error(e.code); return 0; }
+        }
+        return Va{version[1]} << 16 | version[0];
+    }
+    if (std::ranges::find(loader_names,name) == std::end(loader_names)) return std::nullopt;
     auto counted = [&](Va string) {
         // UNICODE_STRING: byte length, capacity, buffer.
         const auto bytes = m.read<std::uint16_t>(string);

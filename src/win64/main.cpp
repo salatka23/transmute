@@ -359,8 +359,21 @@ int run(int argc, char** argv) {
         tree.append(runtime.statistics().children);
         report_child_exit(code,tree);
         return static_cast<int>(code & 255);
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
         if (show_stats) stats(runtime,std::nullopt);
+        // A parent runner sees what Windows reports for an unhandled
+        // exception: the exception code as the process exit code.
+        std::optional<std::uint32_t> code;
+        if (dynamic_cast<const MemoryFault*>(&error)) code = 0xc0000005u;
+        else if (std::string_view text = error.what(); text.starts_with("unhandled exception 0x"))
+            code = static_cast<std::uint32_t>(std::stoul(std::string(text.substr(20)),nullptr,16));
+        if (code) {
+            const auto counters = runtime.counters();
+            ChildReport tree{.count = 1, .nonzero = 1, .first_nonzero = *code,
+                             .jit_instructions = counters.jit_instructions, .interpreted = counters.interpreted,
+                             .fallback = counters.fallback, .exceptions = runtime.statistics().exceptions};
+            report_child_exit(*code,tree);
+        }
         std::cerr << "at guest RIP 0x" << std::hex << runtime.main_thread().cpu.rip << std::dec << " ";
         throw;
     }

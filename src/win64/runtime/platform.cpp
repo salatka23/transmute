@@ -50,7 +50,7 @@ bool Platform::supports(std::string_view name) {
         "LookupPrivilegeValueA","AdjustTokenPrivileges","GetTokenInformation","CloseHandle",
         "SystemFunction036","RtlGenRandom","InitializeSListHead","QueryDepthSList",
         "InterlockedPushEntrySList","InterlockedPopEntrySList","InterlockedFlushSList",
-        "EncodePointer","DecodePointer","IsDebuggerPresent","CheckRemoteDebuggerPresent"
+        "EncodePointer","DecodePointer","IsDebuggerPresent"
     };
     return std::ranges::find(api,name) != std::end(api) || Locale::supports(name);
 }
@@ -286,12 +286,6 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
     }
     if (name == "EncodePointer" || name == "DecodePointer") return c.arg(0) ^ pointer_cookie_;
     if (name == "IsDebuggerPresent") return 0;
-    if (name == "CheckRemoteDebuggerPresent") {
-        if (!c.arg(1)) return fail(87);
-        if (c.arg(0) != ~Va{}) return fail(6);
-        m.write<unsigned>(c.arg(1),0);
-        return 1;
-    }
     if (name == "InitializeSListHead" || name == "QueryDepthSList" ||
         name == "InterlockedPushEntrySList" || name == "InterlockedPopEntrySList" ||
         name == "InterlockedFlushSList") {

@@ -128,6 +128,7 @@ Va query_information(Call& c, Va teb, bool process) {
         case 0: // PROCESS_BASIC_INFORMATION
             return send(std::array<Va, 6>{0x103, peb, 0xff, 8, c.memory.read<Va>(teb + 0x40), 0});
         case 7: case 26: return send(Va{0}); // no debugger, no WoW64
+        case 18: return send(std::uint16_t{0x0200}); // PROCESS_PRIORITY_CLASS: NORMAL
         case 27: case 43: { // ProcessImageFileName / ProcessImageFileNameWin32
             const auto params = c.memory.read<Va>(peb + 0x20);
             const auto units = c.memory.read<Word>(params + 0x60) / 2;
@@ -159,6 +160,33 @@ Va query_information(Call& c, Va teb, bool process) {
         // NT kernel's private feature mask is distinct from CPUID bits.
         const std::array<Word,6> cpu{9,6,0,8,0,0};
         return send(cpu);
+    }
+    if (kind == 5) { // SYSTEM_PROCESS_INFORMATION: this runner is the only process it can see
+        const auto peb = c.memory.read<Va>(teb + 0x60);
+        const auto params = c.memory.read<Va>(peb + 0x20);
+        const auto units = c.memory.read<Word>(params + 0x60) / 2;
+        std::u16string name(units, 0);
+        c.memory.read(c.memory.read<Va>(params + 0x68), name.data(), units * 2);
+        if (const auto slash = name.find_last_of(u"\\/"); slash != name.npos) name.erase(0, slash + 1);
+        const auto bytes = Dword(name.size() * 2);
+        constexpr Dword entry = 0x100, thread = 0x50;
+        const Dword needed = entry + thread + bytes + 2;
+        if (size) c.memory.write(size, needed);
+        if (capacity < needed) return 0xc0000004u;
+        std::vector<std::byte> data(needed);
+        auto put = [&](std::size_t offset, auto value) { std::memcpy(data.data() + offset, &value, sizeof(value)); };
+        const auto pid = c.memory.read<Va>(teb + 0x40), tid = c.memory.read<Va>(teb + 0x48);
+        put(0x04, Dword{1});                              // NumberOfThreads
+        put(0x38, Word(bytes)); put(0x3a, Word(bytes + 2)); put(0x40, output + entry + thread);
+        put(0x48, Dword{8});                              // BasePriority
+        put(0x50, pid);                                   // UniqueProcessId
+        put(0x64, Dword{1});                              // SessionId
+        put(entry + 0x30, pid); put(entry + 0x38, tid);   // ClientId
+        put(entry + 0x40, Dword{8}); put(entry + 0x44, Dword{8});
+        put(entry + 0x48, Dword{2});                      // ThreadState: Running
+        std::memcpy(data.data() + entry + thread, name.data(), bytes);
+        c.memory.write(output, data.data(), data.size());
+        return 0;
     }
     return bad_class;
 }
