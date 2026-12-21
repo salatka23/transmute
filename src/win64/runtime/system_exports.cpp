@@ -44,7 +44,9 @@ Name gui_module(Name name) {
         "SetWindowExtEx","GetWindowExtEx","SetViewportExtEx","GetViewportExtEx","ScaleWindowExtEx",
         "ScaleViewportExtEx","GetCurrentObject","GetTextFaceW","GetTextFaceA","GetLayout","SetLayout",
         "GetGraphicsMode","SetGraphicsMode","GetTextCharacterExtra","SetTextCharacterExtra",
-        "GetRandomRgn","OffsetClipRgn","GetDCOrgEx","GetNearestColor"
+        "GetRandomRgn","OffsetClipRgn","GetDCOrgEx","GetNearestColor",
+        "CreateHatchBrush","CreatePatternBrush","CreateDIBPatternBrushPt","CreateBrushIndirect",
+        "SetBrushOrgEx","GetBrushOrgEx","UnrealizeObject","GetObjectType"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",

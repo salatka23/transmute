@@ -258,6 +258,7 @@ struct DcState {
     gdi::DrawingState drawing{};
     Va bitmap{};
     Va font{gdi::stock + 13}, pen{gdi::stock + 7}, brush{gdi::stock};
+    gdi::Point brush_origin{};
 };
 
 struct Dc : DcState {
@@ -308,6 +309,9 @@ struct Gui::Impl {
     std::map<Va, Dc> dcs;
     std::map<Va, Region> shapes;
     std::map<Va, Color> brushes;
+    // Hatched and pattern brushes keep their LOGBRUSH style and data.
+    struct Patterned { gdi::Pattern tile; Word style{}; Va data{}; };
+    std::map<Va, Patterned> patterns;
     std::map<Va, Pen> pens;
     std::map<Va, gdi::Font> fonts;
     struct Chain {
@@ -396,8 +400,89 @@ struct Gui::Impl {
         if (it == dcs.end()) return {};
         auto& dc = it->second;
         const auto color = dc.brush == gdi::stock + 18 ? dc.drawing.brush_color : brushes.at(dc.brush);
-        return {&surface(dc), dc.clip, dc.bitmap, color, dc.ink, dc.background,
-                dc.drawing.mapping, dc.brush == gdi::stock + 5};
+        gdi::Target result{&surface(dc), dc.clip, dc.bitmap, color, dc.ink, dc.background,
+                           dc.drawing.mapping, dc.brush == gdi::stock + 5};
+        if (auto p = patterns.find(dc.brush); p != patterns.end()) result.pattern = &p->second.tile;
+        result.origin = dc.brush_origin;
+        result.transparent = dc.drawing.mode == 1;
+        return result;
+    }
+
+    // Repeat a brush tile over a device rectangle of a surface.
+    static void tile(offscreen::Surface& surface, Rect part, const gdi::Target& brush) {
+        std::vector<Color> row(part.right - part.left);
+        for (int y = part.top; y < part.bottom; ++y) {
+            const Rect line{part.left, y, part.right, y + 1};
+            surface.read(line, row);
+            for (int x = part.left; x < part.right; ++x)
+                if (auto v = brush.brush_at(x, y)) row[x - part.left] = *v;
+            surface.write(line, row);
+        }
+    }
+
+    static gdi::Pattern hatch(int style, Color color) {
+        gdi::Pattern p{8, 8, std::vector<Color>(64), true};
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x) {
+                const bool across = y == 0, down = x == 0, fall = x == y, rise = x + y == 7;
+                const bool on = style == 0 ? across : style == 1 ? down : style == 2 ? fall :
+                                style == 3 ? rise : style == 4 ? across || down : fall || rise;
+                p.pixels[y * 8 + x] = on ? color : gdi::Pattern::background;
+            }
+        return p;
+    }
+
+    // A packed DIB (header, colour table, bits) as used by DIB pattern
+    // brushes. Colours come from the DIB itself.
+    static std::optional<gdi::Pattern> packed_dib(Memory& memory, Va address) {
+        struct Header { Word size; int width, height; std::uint16_t planes, depth; Word compression, length; int xres, yres; Word used, important; };
+        const auto h = memory.read<Header>(address);
+        const int height = h.height < 0 ? -h.height : h.height;
+        const int depth = h.depth;
+        if (h.size < 40 || h.width <= 0 || !height || std::int64_t(h.width) * height > (1 << 22)) return std::nullopt;
+        if (depth != 1 && depth != 4 && depth != 8 && depth != 16 && depth != 24 && depth != 32) return std::nullopt;
+        if (h.compression != 0 && !(h.compression == 3 && (depth == 16 || depth == 32))) return std::nullopt;
+        Word masks[3]{depth == 16 ? 0x7c00u : 0xff0000u, depth == 16 ? 0x3e0u : 0xff00u, depth == 16 ? 0x1fu : 0xffu};
+        Va at = address + h.size;
+        if (h.compression == 3) {
+            memory.read(h.size == 40 ? at : address + 40, masks, sizeof(masks));
+            if (h.size == 40) at += 12;
+        }
+        std::vector<Color> table;
+        if (depth <= 8) {
+            table.resize(h.used && h.used < (1u << depth) ? h.used : 1u << depth);
+            memory.read(at, table.data(), table.size() * 4);
+            for (auto& v : table) v = ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff); // RGBQUAD to COLORREF
+            at += table.size() * 4;
+        }
+        auto channel = [](Word v, Word mask) -> Word {
+            if (!mask) return 0;
+            const int shift = std::countr_zero(mask);
+            const Word top = mask >> shift;
+            return ((v & mask) >> shift) * 255 / top;
+        };
+        gdi::Pattern p{h.width, height, std::vector<Color>(std::size_t(h.width) * height), false};
+        const int stride = (h.width * depth + 31) / 32 * 4;
+        std::vector<std::uint8_t> row(stride);
+        for (int i = 0; i < height; ++i) {
+            memory.read(at + Va(i) * stride, row.data(), row.size());
+            const int y = h.height < 0 ? i : height - 1 - i;
+            for (int x = 0; x < h.width; ++x) {
+                Color v{};
+                if (depth <= 8) {
+                    const int bit = x * depth;
+                    const Word index = (row[bit / 8] >> (8 - depth - bit % 8)) & ((1u << depth) - 1);
+                    v = index < table.size() ? table[index] : 0;
+                } else if (depth == 24) v = Color(row[x*3+2]) | Color(row[x*3+1]) << 8 | Color(row[x*3]) << 16;
+                else {
+                    Word raw = 0;
+                    std::memcpy(&raw, &row[x * (depth / 8)], depth / 8);
+                    v = channel(raw, masks[0]) | channel(raw, masks[1]) << 8 | channel(raw, masks[2]) << 16;
+                }
+                p.pixels[std::size_t(y) * h.width + x] = v;
+            }
+        }
+        return p;
     }
 
     bool selected(Va object, const Dc* except = nullptr) const {
@@ -3627,6 +3712,18 @@ struct Gui::Impl {
         else if (auto color = brushes.find(brush); color != brushes.end()) value = color->second;
         else return false;
         attempted(it->second, area);
+        if (auto p = patterns.find(brush); p != patterns.end()) {
+            auto paint = target(id);
+            paint.pattern = &p->second.tile;
+            for (auto r : it->second.clip) {
+                auto part = intersection(r, area);
+                if (part.empty()) continue;
+                if (it->second.bitmap) bitmaps.prepare(it->second.bitmap, part);
+                tile(surface(it->second), part, paint);
+                bitmaps.publish(it->second.bitmap, part);
+            }
+            return true;
+        }
         for (auto r : it->second.clip) {
             auto part = intersection(r, area);
             surface(it->second).fill(part, value);
@@ -3785,6 +3882,27 @@ struct Gui::Impl {
         }
         auto& dc = it->second;
         auto& surface = this->surface(dc);
+        if (name == "DrawFocusRect") {
+            // An XOR dotted frame one pixel wide: drawing it twice restores
+            // the original pixels.
+            if (!c.arg(1)) return fail(c, 87);
+            auto r = c.memory.read<Rect>(c.arg(1));
+            if (!dc.drawing.mapping.rectangle(r)) return fail(c, 87);
+            if (r.empty()) return 1;
+            attempted(dc, r);
+            auto dot = [&](int x, int y) {
+                if (((x + y) & 1) || !std::ranges::any_of(dc.clip, [&](Rect c) { return c.contains(x, y); })) return;
+                const Rect pixel{x, y, x + 1, y + 1};
+                if (!intersection(pixel, surface.area()).empty()) {
+                    if (dc.bitmap) bitmaps.prepare(dc.bitmap, pixel);
+                    surface.fill(pixel, surface.pixel(x, y) ^ 0xffffff);
+                    bitmaps.publish(dc.bitmap, pixel);
+                }
+            };
+            for (int x = r.left; x < r.right; ++x) { dot(x, r.top); if (r.bottom - 1 > r.top) dot(x, r.bottom - 1); }
+            for (int y = r.top + 1; y < r.bottom - 1; ++y) { dot(r.left, y); if (r.right - 1 > r.left) dot(r.right - 1, y); }
+            return 1;
+        }
         if (name == "FillRect" || name == "FrameRect") {
             if (!c.arg(1)) return fail(c,87);
             auto r = c.memory.read<Rect>(c.arg(1));
@@ -3838,8 +3956,17 @@ struct Gui::Impl {
         case close: remove(c, win); return 0;
         case paint: {
             auto background=class_table.background(win->registration);
-            if (win->erase && brushes.contains(background))
-                for (auto r : win->dirty) win->surface->fill(r, brushes.at(background));
+            if (win->erase && brushes.contains(background)) {
+                auto p = patterns.find(background);
+                gdi::Target paint{};
+                paint.brush = brushes.at(background);
+                paint.background = 0xffffff;
+                if (p != patterns.end()) paint.pattern = &p->second.tile;
+                for (auto r : win->dirty) {
+                    if (paint.pattern) tile(*win->surface, r, paint);
+                    else win->surface->fill(r, paint.brush);
+                }
+            }
             win->dirty.clear();
             win->erase = false;
             win->surface->present();
@@ -4194,6 +4321,55 @@ struct Gui::Impl {
             brushes.emplace(brush, Word(c.arg(0)) & 0xffffff);
             return brush;
         }
+        if (name == "CreateHatchBrush" || name == "CreatePatternBrush" || name == "CreateDIBPatternBrushPt" ||
+            name == "CreateBrushIndirect") {
+            // LOGBRUSH styles: BS_SOLID 0, BS_NULL 1, BS_HATCHED 2, BS_PATTERN 3, BS_DIBPATTERNPT 6.
+            Word style = 0, color = 0;
+            Va data = 0;
+            if (name == "CreateHatchBrush") { style = 2; data = c.arg(0); color = Word(c.arg(1)) & 0xffffff; }
+            else if (name == "CreatePatternBrush") { style = 3; data = c.arg(0); }
+            else if (name == "CreateDIBPatternBrushPt") { style = 6; data = c.arg(0); color = Word(c.arg(1)); }
+            else {
+                if (!c.arg(0)) return fail(c, 87);
+                struct LogBrush { Word style, color; Va hatch; };
+                const auto lb = c.memory.read<LogBrush>(c.arg(0));
+                style = lb.style; color = lb.color & 0xffffff; data = lb.hatch;
+                if (style == 6) color = lb.color & 0xffff; // DIB_RGB_COLORS or DIB_PAL_COLORS
+                if (style == 0) { auto brush = handle(); brushes.emplace(brush, color); return brush; }
+                if (style == 1) return gdi::stock + 5; // NULL_BRUSH
+            }
+            std::optional<gdi::Pattern> tile;
+            if (style == 2) { if (data <= 5) tile = hatch(int(data), color); }
+            else if (style == 3) tile = bitmaps.pattern(data);
+            else if (style == 6 && data && color == 0) tile = packed_dib(c.memory, data); // DIB_PAL_COLORS needs a palette
+            if (!tile) return fail(c, 87);
+            auto brush = handle();
+            const Color sample = style == 2 ? color : tile->pixels[0] & 0xffffff;
+            brushes.emplace(brush, sample);
+            patterns.emplace(brush, Patterned{std::move(*tile), style, data});
+            return brush;
+        }
+        if (name == "SetBrushOrgEx" || name == "GetBrushOrgEx") {
+            auto it = dcs.find(c.arg(0));
+            if (it == dcs.end()) return fail(c, 6);
+            auto& origin = it->second.brush_origin;
+            const auto out = name == "SetBrushOrgEx" ? c.arg(3) : c.arg(1);
+            if (name == "GetBrushOrgEx" && !out) return fail(c, 87);
+            if (out) c.memory.write(out, origin);
+            if (name == "SetBrushOrgEx") origin = {int(c.arg(1)), int(c.arg(2))};
+            return 1;
+        }
+        if (name == "UnrealizeObject") return brushes.contains(c.arg(0)) ? 1 : fail(c, 6);
+        if (name == "GetObjectType") {
+            const auto id = c.arg(0);
+            if (auto dc = dcs.find(id); dc != dcs.end()) return dc->second.initial_bitmap ? 10 : 3; // OBJ_MEMDC, OBJ_DC
+            if (pens.contains(id)) return 1;
+            if (brushes.contains(id)) return 2;
+            if (fonts.contains(id)) return 6;
+            if (bitmaps.surface(id)) return 7;
+            if (shapes.contains(id)) return 8;
+            return fail(c, 6);
+        }
         if (name == "CreatePen") {
             auto style = Word(c.arg(0)), width = Word(c.arg(1));
             if (style > 6 || int(width) < 0) return fail(c, 87);
@@ -4217,6 +4393,10 @@ struct Gui::Impl {
             if (bitmaps.surface(id)) return bitmaps.get_object(c);
             if (auto brush = brushes.find(id); brush != brushes.end()) {
                 struct Brush { Word style, color; Va hatch; };
+                if (auto p = patterns.find(id); p != patterns.end()) {
+                    const Word color = p->second.style == 2 ? brush->second : p->second.style == 6 ? 0 : 0;
+                    return object(Brush{p->second.style, color, p->second.data});
+                }
                 return object(Brush{id == gdi::stock + 5 ? 1u : 0u, brush->second, 0});
             }
             return fail(c, 6);
@@ -4225,7 +4405,8 @@ struct Gui::Impl {
             auto id = c.arg(0);
             if (id >= gdi::stock) return brushes.contains(id) || pens.contains(id) || fonts.contains(id);
             if (selected(id)) return 0;
-            return shapes.erase(id) || brushes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
+            if (brushes.erase(id)) { patterns.erase(id); return 1; }
+            return shapes.erase(id) || pens.erase(id) || fonts.erase(id) || bitmaps.destroy(id);
         }
         if (dc_attribute(name)) return dc_attributes(name, c);
         if (name == "DrawEdge" || name == "DrawFrameControl") {
@@ -4247,7 +4428,7 @@ struct Gui::Impl {
             }
             return 1;
         }
-        if (name == "FillRect" || name == "FrameRect" || name == "GetPixel" || name == "SetPixel" ||
+        if (name == "FillRect" || name == "FrameRect" || name == "DrawFocusRect" || name == "GetPixel" || name == "SetPixel" ||
             name == "SetTextColor" || name == "SetBkMode" || name == "SetBkColor" ||
             name.starts_with("GetTextExtent") || name.starts_with("DrawText") ||
             name.starts_with("TextOut") || name.starts_with("ExtTextOut")) return draw(name, c);
@@ -4613,6 +4794,8 @@ bool Gui::supports(std::string_view name) {
         "SelectObject", "SaveDC", "RestoreDC", "GetTextMetricsA", "GetTextMetricsW",
         "GetTextExtentPointW", "GetTextExtentPointA", "GetTextExtentPoint32A", "GetTextExtentExPointW",
         "GetTextExtentExPointA", "CreatePen", "GetObjectW", "GetObjectA", "CreateSolidBrush", "DeleteObject", "FillRect", "FrameRect", "GetPixel", "SetPixel", "SetTextColor",
+        "CreateHatchBrush", "CreatePatternBrush", "CreateDIBPatternBrushPt", "CreateBrushIndirect",
+        "SetBrushOrgEx", "GetBrushOrgEx", "UnrealizeObject", "GetObjectType", "DrawFocusRect",
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };

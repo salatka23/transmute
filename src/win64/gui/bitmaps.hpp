@@ -9,11 +9,24 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace transmute::win64 {
 class ResourceApi;
 
 namespace gdi {
+
+// A brush tile repeated from the DC's brush origin in device pixels.
+// Marked pixels take the DC's colours when drawn: monochrome pattern
+// bitmaps use the text colour for 0 bits and the background colour for 1
+// bits, and hatch gaps use the background colour unless the background
+// mode is TRANSPARENT.
+struct Pattern {
+    static constexpr offscreen::Color background = 0x01000000, foreground = 0x02000000;
+    int width{}, height{};
+    std::vector<offscreen::Color> pixels;
+    bool hatched{};
+};
 
 // A view into an existing guest DC, valid only during the synchronous draw.
 // The process owns the backing bitmap and the DC owns its clipping region.
@@ -24,6 +37,25 @@ struct Target {
     offscreen::Color brush{}, ink{}, background{};
     Mapping mapping{};
     bool hollow{};
+    const Pattern* pattern{};
+    Point origin{};
+    bool transparent{};  // background mode TRANSPARENT
+
+    // The brush colour at a device pixel, or nothing where a hatch gap is
+    // transparent and the destination is left unchanged.
+    std::optional<offscreen::Color> brush_at(int x, int y) const {
+        if (!pattern || pattern->pixels.empty()) return brush;
+        int px = (x - origin.x) % pattern->width, py = (y - origin.y) % pattern->height;
+        if (px < 0) px += pattern->width;
+        if (py < 0) py += pattern->height;
+        const auto value = pattern->pixels[std::size_t(py) * pattern->width + px];
+        if (value & Pattern::background) {
+            if (pattern->hatched && transparent) return std::nullopt;
+            return background;
+        }
+        if (value & Pattern::foreground) return ink;
+        return value;
+    }
 };
 
 class Bitmaps {
@@ -52,6 +84,8 @@ public:
     // rectangle, and publish only touched pixels before returning to x64.
     void prepare(Va id, offscreen::Rect area);
     void publish(Va id, offscreen::Rect area);
+    // Snapshot a bitmap as a brush tile; monochrome bitmaps become marked.
+    std::optional<Pattern> pattern(Va id);
     // Transfer a single clipped row, retaining alpha for a 32-bit bitmap.
     void blend_row(Va id, offscreen::Rect line, std::span<offscreen::Color> row, bool store);
 

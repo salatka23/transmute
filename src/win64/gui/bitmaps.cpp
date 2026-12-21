@@ -484,7 +484,9 @@ struct Bitmaps::Impl {
                         }
                         src = mixed;
                     }
-                    pixel = raster(rop, dst.brush, src, pixel);
+                    const auto brush = dst.brush_at(i, j);
+                    if (!brush) continue;
+                    pixel = raster(rop, *brush, src, pixel);
                 }
                 dst.surface->write(line, row);
             }
@@ -1209,8 +1211,15 @@ std::optional<Rect> Bitmaps::shape(std::string_view name, Call& c, Target dst,
                     if (bm) bm->blend_row(line, row, false);
                     else dst.surface->read(line, row);
                 }
-                for (std::size_t i = 0; i < row.size(); ++i)
-                    row[i] = raster(op, 0, colors[span[i]], row[i]);
+                for (std::size_t i = 0; i < row.size(); ++i) {
+                    auto color = colors[span[i]];
+                    if (span[i] == 1 && dst.pattern) {
+                        const auto brush = dst.brush_at(line.left + int(i), line.top);
+                        if (!brush) continue;
+                        color = *brush;
+                    }
+                    row[i] = raster(op, 0, color, row[i]);
+                }
                 if (bm && bm->bits) bm->blend_row(line, row, true);
                 else {
                     dst.surface->write(line, row);
@@ -1223,6 +1232,27 @@ std::optional<Rect> Bitmaps::shape(std::string_view name, Call& c, Target dst,
     } catch (const shapes::Invalid& e) { c.error(e.error); }
     catch (const MemoryFault&) { c.error(998); }
     return std::nullopt;
+}
+
+std::optional<Pattern> Bitmaps::pattern(Va id) {
+    auto it = impl_->objects.find(id);
+    if (it == impl_->objects.end()) return std::nullopt;
+    auto& bm = it->second;
+    const auto area = bm.surface.area();
+    if (area.empty()) return std::nullopt;
+    Pattern tile;
+    tile.width = area.right;
+    tile.height = area.bottom;
+    tile.pixels.resize(std::size_t(tile.width) * tile.height);
+    for (int y = 0; y < tile.height; ++y) {
+        std::span<Color> row{&tile.pixels[std::size_t(y) * tile.width], std::size_t(tile.width)};
+        bm.blend_row({0, y, tile.width, y + 1}, row, false);
+        for (auto& v : row) {
+            v &= 0xffffff;
+            if (bm.info.depth == 1) v = v ? Pattern::background : Pattern::foreground;
+        }
+    }
+    return tile;
 }
 
 void Bitmaps::blend_row(Va id, Rect line, std::span<Color> row, bool store) {
