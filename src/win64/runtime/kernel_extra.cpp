@@ -41,7 +41,7 @@ constexpr Name extra_names[]{
     "GetProcessIoCounters","GetProcessWorkingSetSize","GetProcessWorkingSetSizeEx",
     "SetProcessWorkingSetSize","SetProcessWorkingSetSizeEx","GlobalFlags",
     "CreateActCtxW","CreateActCtxA","ActivateActCtx","DeactivateActCtx","ReleaseActCtx","AddRefActCtx",
-    "GetCurrentActCtx","ZombifyActCtx",
+    "GetCurrentActCtx","ZombifyActCtx","IsBadStringPtrW","IsBadStringPtrA","IsBadReadPtr",
 };
 
 constexpr char16_t volume_name[] = u"\\\\?\\Volume{5452414e-534d-5554-4500-000000000001}\\";
@@ -199,6 +199,30 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
     };
 
     try {
+        // IsBadStringPtr(string, max units) and IsBadReadPtr(address, bytes)
+        // report whether the range can be read; a string ends at its terminator.
+        if (name.starts_with("IsBad")) {
+            const auto address = c.arg(0), count = c.arg(1);
+            if (!count) return 0;
+            if (!address) return 1;
+            try {
+                if (name == "IsBadReadPtr") {
+                    std::array<std::uint8_t,4096> buffer;
+                    for (Va done = 0; done < count;) {
+                        const auto n = std::min<Va>(buffer.size(),count-done);
+                        m.read(address+done,buffer.data(),n);
+                        done += n;
+                    }
+                } else {
+                    const Va unit = wide ? 2 : 1;
+                    for (Va i = 0; i < count; ++i)
+                        if (!(wide ? m.read<std::uint16_t>(address+i*unit) : m.read<std::uint8_t>(address+i))) break;
+                }
+            } catch (const MemoryFault&) {
+                return 1;
+            }
+            return 0;
+        }
         if (name.starts_with("EnumResource")) {
             const bool types = name.starts_with("EnumResourceTypes");
             const bool languages = name.starts_with("EnumResourceLanguages");
