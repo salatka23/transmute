@@ -1602,9 +1602,13 @@ struct Runtime::Impl {
         Rect r{0, 0, std::int32_t(s.width), std::int32_t(s.height)};
         if (area) {
             r = memory.read<Rect>(area);
-            if (r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom ||
-                r.right > std::int32_t(s.width) || r.bottom > std::int32_t(s.height)) return invalid_call;
-            if ((f->flags & Block) && s.pool != 3 && ((r.left | r.top) & 3 ||
+            // Compressed and packed YUV locks outside the default pool are not validated.
+            const bool loose = (f->flags & (Block | Packed)) && s.pool != 0;
+            if (!loose && (r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom ||
+                r.right > std::int32_t(s.width) || r.bottom > std::int32_t(s.height))) return invalid_call;
+            if ((f->flags & Packed) && !loose && ((r.left & 1) || ((r.right & 1) && r.right != std::int32_t(s.width))))
+                return invalid_call;
+            if ((f->flags & Block) && !loose && ((r.left | r.top) & 3 ||
                 ((r.right & 3) && r.right != std::int32_t(s.width)) || ((r.bottom & 3) && r.bottom != std::int32_t(s.height))))
                 return invalid_call;
         }
@@ -1622,12 +1626,13 @@ struct Runtime::Impl {
                 memory.write(base, bytes.data(), bytes.size());
             }
         }
-        const Dword x = (f->flags & Block) ? Dword(r.left) / 4 * f->bytes : Dword(r.left) * f->bytes;
-        const Dword y = (f->flags & Block) ? Dword(r.top) / 4 : Dword(r.top);
+        const std::int64_t x = (f->flags & Block) ? std::int64_t(r.left / 4) * f->bytes
+                             : (f->flags & Packed) ? std::int64_t(r.left / 2) * 4 : std::int64_t(r.left) * f->bytes;
+        const std::int64_t y = (f->flags & Block) ? r.top / 4 : r.top;
         s.lock_count = 1;
         s.lock_flags = flags;
         s.lock_rect = r;
-        memory.write(out, LockedRect{std::int32_t(pitch), 0, base + std::size_t(y) * pitch + x});
+        memory.write(out, LockedRect{std::int32_t(pitch), 0, Va(std::int64_t(base) + y * pitch + x)});
         return ok;
     }
 
@@ -2637,16 +2642,18 @@ struct Runtime::Impl {
             return ok;
         }
         if (op == "SetClipPlane") {
-            const auto index = Dword(c.arg(1));
-            if (index >= 6 || !c.arg(2)) return invalid_call;
+            // Indices past the reported MaxUserClipPlanes (6) clamp to the last plane.
+            const auto index = std::min<Dword>(Dword(c.arg(1)), 5);
+            if (!c.arg(2)) return invalid_call;
             auto w = writable(d);
             w.state.clip_planes[index] = memory.read<std::array<float,4>>(c.arg(2));
             if (w.mask) w.mask->clip_planes.set(index);
             return ok;
         }
         if (op == "GetClipPlane") {
-            const auto index = Dword(c.arg(1));
-            if (index >= 6 || !c.arg(2)) return invalid_call;
+            // Indices past the reported MaxUserClipPlanes (6) clamp to the last plane.
+            const auto index = std::min<Dword>(Dword(c.arg(1)), 5);
+            if (!c.arg(2)) return invalid_call;
             memory.write(c.arg(2), d.state.clip_planes[index]);
             return ok;
         }
