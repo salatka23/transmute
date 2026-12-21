@@ -218,6 +218,7 @@ static inline float4 d3d_nrm(float4 s) {
     float d = dot(s.xyz, s.xyz);
     return d == 0 ? float4(0) : s * rsqrt(d);
 }
+static inline float4 d3d_project(float4 s) { return s.w == 0 ? float4(0) : s / s.w; }
 )";
 
 std::string number(float value) {
@@ -306,8 +307,9 @@ const char* sprite_coordinates(const PixelLink& link) {
     return link.point_sprite ? "    in.t0 = in.t1 = in.t2 = in.t3 = in.t4 = in.t5 = in.t6 = in.t7 = float4(sprite, 0, 1);\n" : "";
 }
 
-std::string divide(const std::string& coord, unsigned component) {
-    return component > 1 ? "(" + coord + " / " + coord + "[" + std::to_string(component - 1) + "])" : coord;
+// D3DTTFF_PROJECTED. The fixed vertex pipeline moves the divisor to w.
+std::string divide(const std::string& coord, bool projected) {
+    return projected ? "d3d_project(" + coord + ")" : coord;
 }
 
 // The common vertex epilogue: half-pixel alignment, fog depth, clipping, size.
@@ -490,7 +492,8 @@ private:
     int depth = 1;
     std::map<unsigned, std::size_t> labels;
     std::set<unsigned> int_defs, bool_defs;
-    std::array<std::uint8_t,16> sampler_types{}, projected{};
+    std::array<std::uint8_t,16> sampler_types{};
+    std::array<bool,16> projected{};
     bool writes_point_size = false;
     int call_depth = 0;
 
@@ -1113,9 +1116,10 @@ std::string fixed_vertex_msl(const FixedVertex& f, const VertexLink& link) {
         std::string value;
         unsigned size = 4;
         switch (generation) {
-        case 1: value = "float4(N, 1)"; break;
-        case 2: value = "float4(P, 1)"; break;
+        case 1: value = "float4(N, 1)"; size = 3; break;
+        case 2: value = "float4(P, 1)"; size = 3; break;
         case 3:
+            size = 3;
             value = std::string("float4(reflect(") + (f.local_viewer ? "normalize(P)" : "float3(0, 0, 1)") +
                     ", N), 1)";
             break;
@@ -1130,8 +1134,21 @@ std::string fixed_vertex_msl(const FixedVertex& f, const VertexLink& link) {
             } else value = "float4(0, 0, 0, 1)";
             break;
         }
-        const auto flags = f.texture_flags[s] & 0xff;
-        if (flags && !f.rhw) value = "(F.texture[" + std::to_string(s) + "] * " + expand(value, size) + ")";
+        if (!f.rhw) {
+            // Counts other than 2 to 4 leave the coordinates alone. Unused
+            // components are zero.
+            const bool projected = f.texture_flags[s] & 256;
+            if (const auto count = f.texture_flags[s] & ~256u; count >= 2 && count <= 4) {
+                value = "(F.texture[" + std::to_string(s) + "] * " + expand(value, size) + ")";
+                size = count;
+            }
+            if (size < 4) {
+                const std::string t = "t" + std::to_string(s);
+                out << "    float4 " << t << " = " << value << ";\n";
+                value = "float4(" + t + ".x, " + (size > 1 ? t + ".y" : "0") + ", " + (size > 2 ? t + ".z" : "0") + ", " +
+                        (projected ? t + "[" + std::to_string(size - 1) + "]" : "0") + ")";
+            }
+        }
         out << "    out.t" << s << " = " << value << ";\n";
     }
     // Vertex fog.

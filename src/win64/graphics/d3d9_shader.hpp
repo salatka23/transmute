@@ -82,7 +82,7 @@ struct PixelLink {
     bool flat{}, fog_enabled{}, point_sprite{};
     std::array<std::uint8_t,16> textures{};  // bound texture types for ps_1_x
     unsigned targets{1};
-    std::array<std::uint8_t,16> projected{}; // ps_1_x TEXTURETRANSFORMFLAGS projection count
+    std::array<bool,16> projected{}; // ps_1_x stages with D3DTTFF_PROJECTED
 };
 
 std::string vertex_msl(const Program& program, const VertexLink& link, std::vector<Extra>* extras);
@@ -104,7 +104,8 @@ struct FixedVertex {
 };
 
 struct FixedStage {
-    std::uint8_t color_op{}, color_args[3]{}, alpha_op{}, alpha_args[3]{}, result{}, texture{}, projected{};
+    std::uint8_t color_op{}, color_args[3]{}, alpha_op{}, alpha_args[3]{}, result{}, texture{};
+    bool projected{};
     bool operator==(const FixedStage&) const = default;
 };
 

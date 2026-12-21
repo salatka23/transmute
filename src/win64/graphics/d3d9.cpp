@@ -3902,10 +3902,7 @@ struct Runtime::Impl {
         plink.targets = targets;
         for (unsigned i = 0; i < 16; ++i) if (s.textures[i]) plink.textures[i] = std::uint8_t(texture_type(get(s.textures[i])));
         plink.point_sprite = vlink.points && rs[RsPointSpriteEnable];
-        for (unsigned t = 0; t < 8; ++t) {
-            const auto flags = s.stage[t][TssTextureTransformFlags];
-            if (flags & 256) plink.projected[t] = std::uint8_t((flags & 7) >= 2 && !vs ? flags & 7 : 4);
-        }
+        for (unsigned t = 0; t < 8; ++t) plink.projected[t] = s.stage[t][TssTextureTransformFlags] & 256;
         PixelMisc pmisc{};
         pmisc.tfactor = unpack_color(rs[RsTextureFactor]);
         pmisc.fog_color = unpack_color(rs[RsFogColor]);
@@ -3952,9 +3949,7 @@ struct Runtime::Impl {
                 st.alpha_args[2] = std::uint8_t(ss[TssAlphaArg2]);
                 st.result = std::uint8_t(ss[TssResultArg]);
                 st.texture = plink.textures[t];
-                const auto flags = ss[TssTextureTransformFlags];
-                st.projected = (flags & 256) ? std::uint8_t(std::max<Dword>(flags & 0xff, 1)) : 0;
-                if (fixed.rhw && (flags & 256)) st.projected = 4;
+                st.projected = plink.projected[t];
                 if (st.color_op <= 1) break;
                 sampled[t] = st.texture;
             }
