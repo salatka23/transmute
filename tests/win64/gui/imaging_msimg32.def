@@ -1,0 +1,4 @@
+LIBRARY msimg32.dll
+EXPORTS
+    GradientFill
+    TransparentBlt

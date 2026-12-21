@@ -1,0 +1,13 @@
+LIBRARY COMCTL32.dll
+EXPORTS
+    ImageList_Create
+    ImageList_Add
+    ImageList_Copy
+    ImageList_Replace
+    ImageList_DrawEx
+    ImageList_DrawIndirect
+    ImageList_SetBkColor
+    ImageList_GetBkColor
+    ImageList_SetImageCount
+    ImageList_GetImageCount
+    ImageList_Destroy

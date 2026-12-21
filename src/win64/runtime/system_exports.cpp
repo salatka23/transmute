@@ -64,7 +64,9 @@ Name gui_module(Name name) {
         "EnumFontFamiliesW","EnumFontFamiliesA","EnumFontFamiliesExA","TranslateCharsetInfo",
         "AddFontResourceExW","AddFontResourceExA","AddFontResourceW","AddFontResourceA",
         "RemoveFontResourceExW","RemoveFontResourceExA","RemoveFontResourceW","RemoveFontResourceA",
-        "AddFontMemResourceEx","RemoveFontMemResourceEx"
+        "AddFontMemResourceEx","RemoveFontMemResourceEx",
+        "GetBitmapBits","SetBitmapBits","CreateBitmapIndirect","GetDIBColorTable","SetDIBColorTable",
+        "CreateDIBitmap","MaskBlt","GdiGradientFill","GdiTransparentBlt"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
@@ -86,7 +88,7 @@ Name gui_module(Name name) {
     if (name.starts_with("Dwm")) return "dwmapi.dll";
     if ((theme::supports(name) && name != "SetLayeredWindowAttributes") ||
         name == "IsThemeActive" || name == "IsAppThemed") return "uxtheme.dll";
-    if (name == "AlphaBlend") return "msimg32.dll";
+    if (name == "AlphaBlend" || name == "GradientFill" || name == "TransparentBlt") return "msimg32.dll";
     return "user32.dll";
 }
 
