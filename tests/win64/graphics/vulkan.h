@@ -381,7 +381,7 @@ IMPORT i32 vkEnumerateInstanceExtensionProperties(const char*, u32*, VkExtension
 IMPORT i32 vkEnumerateInstanceLayerProperties(u32*, void*);
 IMPORT i32 vkCreateInstance(const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance*);
 
-static int vk_same(const char* a, const char* b) {
+static __attribute__((unused)) int vk_same(const char* a, const char* b) {
     while (*a && *a == *b) ++a, ++b;
     return *a == *b;
 }
@@ -402,7 +402,7 @@ static int vk_load_device(VkDevice device) {
     return ok;
 }
 
-static int vk_has_extension(const VkExtensionProperties* list, u32 count, const char* name) {
+static __attribute__((unused)) int vk_has_extension(const VkExtensionProperties* list, u32 count, const char* name) {
     for (u32 i = 0; i < count; ++i)
         if (vk_same(list[i].extensionName, name)) return 1;
     return 0;

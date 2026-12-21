@@ -49,6 +49,9 @@ public:
     using Present = std::function<bool(Va, unsigned&, unsigned&, bool, std::span<const std::byte>)>;
     void bind_present(Present present);
     std::optional<Va> dispatch(std::string_view name, Call& call);
+    // Frames a worker thread presented wait for the GUI thread.
+    bool frames_waiting() const;
+    void flush_frames();
     VulkanStats statistics() const;
 
     struct Impl;

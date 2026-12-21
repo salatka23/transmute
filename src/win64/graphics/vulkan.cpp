@@ -4,6 +4,7 @@
 #include "win64/runtime/vm.hpp"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <mach-o/dyld.h>
 
 #include <algorithm>
@@ -333,6 +334,8 @@ std::byte* Ctx::copy_structs(Va g, std::uint16_t type, std::size_t count, bool o
     return s;
 }
 
+namespace vulkan_detail { std::size_t index_of(std::string_view name); }
+
 struct Vulkan::Impl {
     Memory& memory;
     VirtualMemory& vm;
@@ -380,14 +383,41 @@ struct Vulkan::Impl {
         unsigned width{}, height{};
     };
     std::map<std::uint64_t, Surface> surfaces;
+    // Presented images are copied into a host-visible buffer and handed to
+    // the guest window, since no HWND shows a CAMetalLayer.
+    struct Readback {
+        std::uint32_t family{~0u};
+        std::uint64_t pool{}, buffer{}, memory{}, semaphore{}, fence{};
+        void* commands{};
+        const std::byte* pixels{};
+        void* queue{};
+    };
     struct Swapchain {
         std::uint64_t surface{};
         void* device{};
         unsigned width{}, height{};
         std::uint32_t format{};
-        bool readable{};
+        Va window{};
+        std::vector<std::uint64_t> images;
+        Readback readback;
     };
     std::map<std::uint64_t, Swapchain> swapchains;
+    struct QueueRecord {
+        void* device{};
+        std::uint32_t family{};
+    };
+    std::map<void*, QueueRecord> queues;
+    std::map<void*, void*> device_gpus; // logical device -> physical device
+
+    // Frames presented off the GUI thread wait for it here, newest only.
+    struct Frame {
+        unsigned width{}, height{};
+        bool bgra{};
+        std::vector<std::byte> data;
+    };
+    std::mutex frame_mutex;
+    std::map<Va, Frame> pending_frames;
+    std::atomic<bool> frames_waiting{};
 
     std::atomic<Va> calls{}, presents{}, window_frames{}, mapped_bytes{}, delivered{}, dropped{};
     std::atomic<Va> instance_count{}, device_count{};
@@ -479,7 +509,15 @@ struct Vulkan::Impl {
     Va destroy_surface(Ctx& x, std::size_t index);
     void refresh_surface(std::uint64_t surface);
     Va create_swapchain(Ctx& x, std::size_t index);
+    Va destroy_swapchain(Ctx& x, std::size_t index);
     Va present_queue(Ctx& x, std::size_t index);
+    template <class F> F host(std::string_view name) {
+        return reinterpret_cast<F>(host_function(index_of(name)));
+    }
+    bool prepare_readback(Swapchain& chain, void* queue, std::uint32_t family);
+    void release_readback(Swapchain& chain);
+    void deliver(Va window, unsigned width, unsigned height, bool bgra, std::span<const std::byte> data);
+    void flush_frames();
 };
 
 void Ctx::function(std::byte* field, const char* what) {
@@ -885,6 +923,8 @@ Va Vulkan::Impl::create_device(Ctx& x, std::size_t index) {
     if (r == vk_success) {
         x.c.memory.write<Va>(x.arg(3), Va(reinterpret_cast<std::uintptr_t>(device)));
         ++device_count;
+        std::lock_guard lock(mutex);
+        device_gpus[device] = x.handle(0);
     }
     return Va(std::uint32_t(r));
 }
@@ -1078,21 +1118,280 @@ Va Vulkan::Impl::create_swapchain(Ctx& x, std::size_t index) {
     x.finish();
     if (r == vk_success) {
         x.c.memory.write<std::uint64_t>(x.arg(3), swapchain);
+        Swapchain chain;
+        chain.surface = surface;
+        chain.device = x.handle(0);
+        chain.width = rd<std::uint32_t>(s + 44);
+        chain.height = rd<std::uint32_t>(s + 48);
+        chain.format = rd<std::uint32_t>(s + 36);
+        using Images = std::int32_t (*)(void*, std::uint64_t, std::uint32_t*, std::uint64_t*);
+        auto images = host<Images>("vkGetSwapchainImagesKHR");
+        std::uint32_t count = 0;
+        if (images(chain.device, swapchain, &count, nullptr) == vk_success && count) {
+            chain.images.resize(count);
+            if (images(chain.device, swapchain, &count, chain.images.data()) != vk_success) chain.images.clear();
+        }
         std::lock_guard lock(mutex);
-        swapchains[swapchain] = {surface, x.handle(0), rd<std::uint32_t>(s + 44), rd<std::uint32_t>(s + 48),
-                                 rd<std::uint32_t>(s + 36), true};
+        if (auto it = surfaces.find(surface); it != surfaces.end()) chain.window = it->second.window;
+        // A retired swapchain keeps presenting until the guest destroys it.
+        swapchains[swapchain] = std::move(chain);
     }
     return Va(std::uint32_t(r));
 }
 
-Va Vulkan::Impl::present_queue(Ctx& x, std::size_t index) {
-    const auto result = command_table[index].thunk(x);
-    const auto r = std::int32_t(result);
-    if (r == vk_success || r == 1000001003) { // VK_SUBOPTIMAL_KHR
-        // VkPresentInfoKHR.swapchainCount at 32.
-        presents += x.c.memory.read<std::uint32_t>(x.arg(1) + 32);
+Va Vulkan::Impl::destroy_swapchain(Ctx& x, std::size_t index) {
+    Swapchain chain;
+    {
+        std::lock_guard lock(mutex);
+        auto it = swapchains.find(x.arg(1));
+        if (it != swapchains.end()) {
+            chain = std::move(it->second);
+            swapchains.erase(it);
+        }
     }
-    return result;
+    release_readback(chain);
+    return command_table[index].thunk(x);
+}
+
+void Vulkan::Impl::release_readback(Swapchain& chain) {
+    auto& rb = chain.readback;
+    if (!chain.device || !rb.pool) return;
+    // The presentation engine may still wait on the readback semaphore.
+    if (rb.queue) host<std::int32_t (*)(void*)>("vkQueueWaitIdle")(rb.queue);
+    using Destroy = void (*)(void*, std::uint64_t, const void*);
+    host<Destroy>("vkDestroyCommandPool")(chain.device, rb.pool, nullptr);
+    host<Destroy>("vkDestroyBuffer")(chain.device, rb.buffer, nullptr);
+    host<Destroy>("vkFreeMemory")(chain.device, rb.memory, nullptr);
+    host<Destroy>("vkDestroySemaphore")(chain.device, rb.semaphore, nullptr);
+    host<Destroy>("vkDestroyFence")(chain.device, rb.fence, nullptr);
+    rb = {};
+}
+
+bool Vulkan::Impl::prepare_readback(Swapchain& chain, void* queue, std::uint32_t family) {
+    auto& rb = chain.readback;
+    if (rb.pool && rb.family == family) {
+        rb.queue = queue;
+        return true;
+    }
+    release_readback(chain);
+    void* gpu = nullptr;
+    {
+        std::lock_guard lock(mutex);
+        if (auto it = device_gpus.find(chain.device); it != device_gpus.end()) gpu = it->second;
+    }
+    if (!gpu) return false;
+    void* device = chain.device;
+    const std::uint64_t bytes = std::uint64_t(chain.width) * chain.height * 4;
+    struct Info { std::uint32_t stype, pad; const void* next; std::uint32_t flags, pad2; };
+    struct PoolInfo { std::uint32_t stype, pad; const void* next; std::uint32_t flags, family; };
+    struct CommandInfo { std::uint32_t stype, pad; const void* next; std::uint64_t pool; std::uint32_t level, count; };
+    struct BufferInfo {
+        std::uint32_t stype, pad; const void* next; std::uint32_t flags, pad2; std::uint64_t size;
+        std::uint32_t usage, sharing, families, pad3; const void* family_list;
+    };
+    struct Requirements { std::uint64_t size, alignment; std::uint32_t bits, pad; };
+    struct AllocateInfo { std::uint32_t stype, pad; const void* next; std::uint64_t size; std::uint32_t type, pad2; };
+    struct MemoryProperties {
+        std::uint32_t type_count; struct { std::uint32_t flags, heap; } types[32];
+        std::uint32_t heap_count; struct { std::uint64_t size; std::uint32_t flags, pad; } heaps[16];
+    };
+    static_assert(sizeof(BufferInfo) == 56 && sizeof(MemoryProperties) == 520);
+    using Create = std::int32_t (*)(void*, const void*, const void*, std::uint64_t*);
+    const PoolInfo pool_info{39, 0, nullptr, 2, family}; // RESET_COMMAND_BUFFER
+    if (host<Create>("vkCreateCommandPool")(device, &pool_info, nullptr, &rb.pool) != vk_success) return false;
+    rb.family = family;
+    rb.queue = queue;
+    const CommandInfo command_info{40, 0, nullptr, rb.pool, 0, 1};
+    using AllocateCommands = std::int32_t (*)(void*, const void*, void**);
+    const BufferInfo buffer_info{12, 0, nullptr, 0, 0, bytes, 2, 0, 0, 0, nullptr}; // TRANSFER_DST
+    const Info semaphore_info{9, 0, nullptr, 0, 0}, fence_info{8, 0, nullptr, 0, 0};
+    static_assert(sizeof(Info) == 24 && sizeof(PoolInfo) == 24 && sizeof(CommandInfo) == 32);
+    if (host<AllocateCommands>("vkAllocateCommandBuffers")(device, &command_info, &rb.commands) != vk_success ||
+        host<Create>("vkCreateBuffer")(device, &buffer_info, nullptr, &rb.buffer) != vk_success ||
+        host<Create>("vkCreateSemaphore")(device, &semaphore_info, nullptr, &rb.semaphore) != vk_success ||
+        host<Create>("vkCreateFence")(device, &fence_info, nullptr, &rb.fence) != vk_success) {
+        release_readback(chain);
+        return false;
+    }
+    Requirements need{};
+    host<void (*)(void*, std::uint64_t, Requirements*)>("vkGetBufferMemoryRequirements")(device, rb.buffer, &need);
+    MemoryProperties properties{};
+    host<void (*)(void*, MemoryProperties*)>("vkGetPhysicalDeviceMemoryProperties")(gpu, &properties);
+    std::uint32_t type = ~0u;
+    for (std::uint32_t i = 0; i < properties.type_count && type == ~0u; ++i)
+        if ((need.bits >> i & 1) && (properties.types[i].flags & 6) == 6) type = i; // HOST_VISIBLE|COHERENT
+    const AllocateInfo allocate{5, 0, nullptr, need.size, type, 0};
+    void* mapped = nullptr;
+    if (type == ~0u ||
+        host<Create>("vkAllocateMemory")(device, &allocate, nullptr, &rb.memory) != vk_success ||
+        host<std::int32_t (*)(void*, std::uint64_t, std::uint64_t, std::uint64_t)>("vkBindBufferMemory")(
+            device, rb.buffer, rb.memory, 0) != vk_success ||
+        host<std::int32_t (*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint32_t, void**)>(
+            "vkMapMemory")(device, rb.memory, 0, whole_size, 0, &mapped) != vk_success) {
+        release_readback(chain);
+        return false;
+    }
+    rb.pixels = static_cast<const std::byte*>(mapped);
+    return true;
+}
+
+Va Vulkan::Impl::present_queue(Ctx& x, std::size_t index) {
+    // VkPresentInfoKHR: waitSemaphoreCount 16, pWaitSemaphores 24,
+    // swapchainCount 32, pSwapchains 40, pImageIndices 48, pResults 56.
+    const Va g = x.arg(1);
+    auto* s = x.copy_structs(g, std::uint16_t(Ctx::lookup(1000001001u)), 1, false);
+    if (!s) throw MemoryFault(g, Read);
+    void* queue = x.handle(0);
+    const auto count = rd<std::uint32_t>(s + 32);
+    const auto* chains = rd<const std::uint64_t*>(s + 40);
+    const auto* indices = rd<const std::uint32_t*>(s + 48);
+
+    QueueRecord owner{};
+    {
+        std::lock_guard lock(mutex);
+        if (auto it = queues.find(queue); it != queues.end()) owner = it->second;
+    }
+    // Record one copy per window-backed swapchain, ordered after the
+    // guest's wait semaphores and before the presentation engine.
+    struct Copy { Swapchain* chain; std::uint64_t image; };
+    std::vector<Copy> copies;
+    if (owner.device && chains && indices) {
+        std::lock_guard lock(mutex);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto it = swapchains.find(chains[i]);
+            if (it == swapchains.end() || !it->second.window || indices[i] >= it->second.images.size()) continue;
+            const auto format = it->second.format;
+            if (format != 37 && format != 43 && format != 44 && format != 50) continue; // 8-bit RGBA/BGRA
+            copies.push_back({&it->second, it->second.images[indices[i]]});
+        }
+    }
+    std::vector<void*> buffers;
+    std::vector<std::uint64_t> fences;
+    std::uint64_t signal = 0;
+    for (auto& copy : copies) {
+        auto& chain = *copy.chain;
+        if (!prepare_readback(chain, queue, owner.family)) continue;
+        auto& rb = chain.readback;
+        struct Begin { std::uint32_t stype, pad; const void* next; std::uint32_t flags, pad2; const void* inherit; };
+        static_assert(sizeof(Begin) == 32);
+        struct Barrier {
+            std::uint32_t stype, pad; const void* next; std::uint32_t src, dst, old_layout, new_layout, src_family,
+                dst_family; std::uint64_t image; std::uint32_t aspect, mip, levels, layer, layers, pad2;
+        };
+        struct Region {
+            std::uint64_t offset; std::uint32_t row, height, aspect, mip, layer, layers; std::int32_t origin[3];
+            std::uint32_t extent[3];
+        };
+        static_assert(sizeof(Barrier) == 72 && sizeof(Region) == 56);
+        const Begin begin{42, 0, nullptr, 1, 0, nullptr};
+        constexpr std::uint32_t present_src = 1000001002, transfer_src = 6;
+        const Barrier to_copy{45, 0, nullptr, 0, 0x800, present_src, transfer_src, ~0u, ~0u, copy.image, 1, 0, 1, 0, 1, 0};
+        const Barrier back{45, 0, nullptr, 0x800, 0, transfer_src, present_src, ~0u, ~0u, copy.image, 1, 0, 1, 0, 1, 0};
+        const Region region{0, 0, 0, 1, 0, 0, 1, {0, 0, 0}, {chain.width, chain.height, 1}};
+        struct MemoryBarrier { std::uint32_t stype, pad; const void* next; std::uint32_t src, dst; };
+        const MemoryBarrier host_read{46, 0, nullptr, 0x1000, 0x2000};
+        using PipelineBarrier = void (*)(void*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                                         const void*, std::uint32_t, const void*, std::uint32_t, const void*);
+        auto barrier = host<PipelineBarrier>("vkCmdPipelineBarrier");
+        host<std::int32_t (*)(void*, std::uint32_t)>("vkResetCommandBuffer")(rb.commands, 0);
+        if (host<std::int32_t (*)(void*, const void*)>("vkBeginCommandBuffer")(rb.commands, &begin) != vk_success)
+            continue;
+        barrier(rb.commands, 0x1000, 0x1000, 0, 0, nullptr, 0, nullptr, 1, &to_copy);
+        host<void (*)(void*, std::uint64_t, std::uint32_t, std::uint64_t, std::uint32_t, const void*)>(
+            "vkCmdCopyImageToBuffer")(rb.commands, copy.image, transfer_src, rb.buffer, 1, &region);
+        barrier(rb.commands, 0x1000, 0x2000, 0, 0, nullptr, 0, nullptr, 1, &back);      // BOTTOM_OF_PIPE
+        barrier(rb.commands, 0x1000, 0x4000, 0, 1, &host_read, 0, nullptr, 0, nullptr); // HOST
+        if (host<std::int32_t (*)(void*)>("vkEndCommandBuffer")(rb.commands) != vk_success) continue;
+        buffers.push_back(rb.commands);
+        fences.push_back(rb.fence);
+        if (!signal) signal = rb.semaphore;
+    }
+    std::uint32_t submitted = 0;
+    if (!buffers.empty()) {
+        struct Submit {
+            std::uint32_t stype, pad; const void* next; std::uint32_t waits, pad2; const void* wait_list;
+            const void* stages; std::uint32_t buffers, pad3; const void* buffer_list; std::uint32_t signals, pad4;
+            const void* signal_list;
+        };
+        static_assert(sizeof(Submit) == 72);
+        const auto waits = rd<std::uint32_t>(s + 16);
+        std::vector<std::uint32_t> stages(waits, 0x1000); // TRANSFER
+        using QueueSubmit = std::int32_t (*)(void*, std::uint32_t, const void*, std::uint64_t);
+        auto submit = host<QueueSubmit>("vkQueueSubmit");
+        // One fence per submission: every buffer goes in its own batch, the
+        // first waits for the guest and the last signals the presenter.
+        for (std::size_t i = 0; i < buffers.size(); ++i) {
+            const bool first = i == 0, last = i + 1 == buffers.size();
+            const Submit info{4, 0, nullptr, first ? waits : 0, 0, first ? rd<const void*>(s + 24) : nullptr,
+                              first ? stages.data() : nullptr, 1, 0, &buffers[i], last ? 1u : 0u, 0,
+                              last ? &signal : nullptr};
+            if (submit(queue, 1, &info, fences[i]) == vk_success) ++submitted;
+            else break;
+        }
+        if (submitted == buffers.size()) {
+            wr<std::uint32_t>(s + 16, 1);
+            wr(s + 24, &signal);
+        } else if (submitted) {
+            // A partial chain cannot hand the guest's semaphores on; drain it.
+            host<std::int32_t (*)(void*)>("vkQueueWaitIdle")(queue);
+            wr<std::uint32_t>(s + 16, 0);
+        }
+    }
+    auto fn = reinterpret_cast<std::int32_t (*)(void*, const void*)>(host_function(index));
+    const auto r = fn(queue, s);
+    x.finish();
+    if (r == vk_success || r == 1000001003) presents += count; // VK_SUBOPTIMAL_KHR
+    if (submitted == buffers.size() && submitted) {
+        using Wait = std::int32_t (*)(void*, std::uint32_t, const std::uint64_t*, std::uint32_t, std::uint64_t);
+        void* device = copies.front().chain->device;
+        if (host<Wait>("vkWaitForFences")(device, std::uint32_t(fences.size()), fences.data(), 1,
+                                          5'000'000'000ull) == vk_success) {
+            host<std::int32_t (*)(void*, std::uint32_t, const std::uint64_t*)>("vkResetFences")(
+                device, std::uint32_t(fences.size()), fences.data());
+            for (auto& copy : copies) {
+                auto& chain = *copy.chain;
+                if (!chain.readback.pixels) continue;
+                const std::size_t bytes = std::size_t(chain.width) * chain.height * 4;
+                deliver(chain.window, chain.width, chain.height, chain.format == 44 || chain.format == 50,
+                        {chain.readback.pixels, bytes});
+            }
+        }
+    } else if (submitted) {
+        using Wait = std::int32_t (*)(void*, std::uint32_t, const std::uint64_t*, std::uint32_t, std::uint64_t);
+        void* device = copies.front().chain->device;
+        host<Wait>("vkWaitForFences")(device, submitted, fences.data(), 1, 5'000'000'000ull);
+        host<std::int32_t (*)(void*, std::uint32_t, const std::uint64_t*)>("vkResetFences")(device, submitted,
+                                                                                         fences.data());
+    }
+    return Va(std::uint32_t(r));
+}
+
+void Vulkan::Impl::deliver(Va window, unsigned width, unsigned height, bool bgra, std::span<const std::byte> data) {
+    if (!present) return;
+    if (pthread_main_np()) {
+        if (present(window, width, height, bgra, data)) ++window_frames;
+        return;
+    }
+    std::lock_guard lock(frame_mutex);
+    auto& frame = pending_frames[window];
+    frame.width = width;
+    frame.height = height;
+    frame.bgra = bgra;
+    frame.data.assign(data.begin(), data.end());
+    frames_waiting.store(true, std::memory_order_release);
+}
+
+void Vulkan::Impl::flush_frames() {
+    std::map<Va, Frame> frames;
+    {
+        std::lock_guard lock(frame_mutex);
+        frames.swap(pending_frames);
+        frames_waiting.store(false, std::memory_order_relaxed);
+    }
+    for (auto& [window, frame] : frames) {
+        unsigned width = frame.width, height = frame.height;
+        if (present && present(window, width, height, frame.bgra, frame.data)) ++window_frames;
+    }
 }
 
 Va Vulkan::Impl::dispatch(std::size_t index, Ctx& x) {
@@ -1144,10 +1443,17 @@ Va Vulkan::Impl::dispatch(std::size_t index, Ctx& x) {
     if (name == "vkGetPhysicalDeviceSurfaceCapabilities2KHR" && x.arg(1))
         refresh_surface(x.c.memory.read<std::uint64_t>(x.arg(1) + 16));
     if (name == "vkCreateSwapchainKHR") return create_swapchain(x, index);
-    if (name == "vkDestroySwapchainKHR") {
+    if (name == "vkDestroySwapchainKHR") return destroy_swapchain(x, index);
+    if (name == "vkGetDeviceQueue" || name == "vkGetDeviceQueue2") {
         const auto result = command_table[index].thunk(x);
-        std::lock_guard lock(mutex);
-        swapchains.erase(x.arg(1));
+        const bool second = name == "vkGetDeviceQueue2";
+        const Va out = x.arg(second ? 2 : 3);
+        // VkDeviceQueueInfo2.queueFamilyIndex at 20.
+        const auto family = second ? x.c.memory.read<std::uint32_t>(x.arg(1) + 20) : std::uint32_t(x.arg(1));
+        if (const auto queue = out ? x.c.memory.read<Va>(out) : 0) {
+            std::lock_guard lock(mutex);
+            queues[reinterpret_cast<void*>(queue)] = {x.handle(0), family};
+        }
         return result;
     }
     if (name == "vkQueuePresentKHR") return present_queue(x, index);
@@ -1200,6 +1506,10 @@ std::optional<Va> Vulkan::dispatch(std::string_view name, Call& call) {
     Ctx x(call, *impl_);
     return impl_->dispatch(std::size_t(index), x);
 }
+
+bool Vulkan::frames_waiting() const { return impl_->frames_waiting.load(std::memory_order_acquire); }
+
+void Vulkan::flush_frames() { impl_->flush_frames(); }
 
 VulkanStats Vulkan::statistics() const {
     VulkanStats s;

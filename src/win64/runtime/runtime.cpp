@@ -4,6 +4,8 @@
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
 
+#include <pthread.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -460,6 +462,9 @@ void Runtime::dispatch(GuestThread& t) {
         if (!t.exited) t.complete(result);
         return;
     }
+    // Vulkan frames presented by worker threads reach their windows the
+    // next time the GUI thread enters the runtime, e.g. in its message loop.
+    if (vulkan_.frames_waiting() && pthread_main_np()) vulkan_.flush_frames();
     Call call(t);
     if (service.library == "vulkan-1.dll") {
         const auto result = vulkan_.dispatch(name,call);

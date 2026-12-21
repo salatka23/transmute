@@ -1171,7 +1171,7 @@ win64_import_library(vulkan-1 "${graphics_tests}")
 add_custom_command(OUTPUT "${guest_dir}/vulkan_shaders.h"
     COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/spirv.py" "${guest_dir}/vulkan_shaders.h"
     DEPENDS "${graphics_tests}/spirv.py" VERBATIM)
-foreach(program vulkan)
+foreach(program vulkan vulkan_swapchain)
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
         LIBS "${kernel_lib}" "${guest_dir}/vulkan-1.lib" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
         HEADERS "${api_header}" "${graphics_tests}/vulkan.h" "${guest_dir}/vulkan_shaders.h"
