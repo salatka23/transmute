@@ -1095,6 +1095,12 @@ win64_import_library(compat_security_advapi32 "${compat_tests}")
 win64_fixture(compat_security SOURCE "${compat_tests}/compat_security.c"
     LIBS "${guest_dir}/compat_security_kernel32.lib" "${guest_dir}/compat_security_advapi32.lib" HEADERS "${api_header}")
 win64_integration(compat_security compat_security)
+foreach(module kernel32 crypt32 secur32 ws2_32 user32)
+    win64_import_library(compat_crypto_${module} "${compat_tests}")
+    list(APPEND compat_crypto_libs "${guest_dir}/compat_crypto_${module}.lib")
+endforeach()
+win64_fixture(compat_crypto SOURCE "${compat_tests}/compat_crypto.c" LIBS ${compat_crypto_libs} HEADERS "${api_header}")
+win64_integration(compat_crypto compat_crypto)
 win64_import_library(compat_extra_kernel32 "${compat_tests}")
 win64_fixture(compat_extra SOURCE "${compat_tests}/compat_extra.c"
     LIBS "${guest_dir}/compat_extra_kernel32.lib" HEADERS "${api_header}")

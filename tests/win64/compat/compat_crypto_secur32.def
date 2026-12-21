@@ -1,0 +1,12 @@
+LIBRARY secur32.dll
+EXPORTS
+AcquireCredentialsHandleW
+InitializeSecurityContextW
+AcceptSecurityContext
+QueryContextAttributesW
+MakeSignature
+VerifySignature
+EncryptMessage
+DecryptMessage
+DeleteSecurityContext
+FreeCredentialsHandle

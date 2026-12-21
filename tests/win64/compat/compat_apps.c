@@ -224,7 +224,10 @@ int entry(void) {
     SetLastError(0);
     if (get("kernel32", "CancelSynchronousIo")(GetCurrentThread()) || GetLastError() != 1168) return 42;
     if (get("kernel32", "CreateSymbolicLinkW")(W("a"), W("b"), 0) || GetLastError() != 1314) return 43;
-    if (get("crypt32", "CryptQueryObject")(1, W("x"), 0x3ffe, 14, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0) ||
+    // CERT_QUERY_OBJECT_BLOB holding one byte that is no certificate,
+    // message, CRL, CTL or signed file.
+    static struct { u32 size; const char* data; } unsigned_blob = {1, "x"};
+    if (get("crypt32", "CryptQueryObject")(2, &unsigned_blob, 0x3ffe, 14, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0) ||
         GetLastError() != 0x80092009u || get("shell32", "SHAppBarMessage")(5, buffer)) return 44;
     if (!get("user32", "DrawAnimatedRects")(0, 3, info, info)) return 45;
 
