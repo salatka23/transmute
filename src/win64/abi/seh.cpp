@@ -93,6 +93,8 @@ void return_to_caller(const Memory& memory, SehFrame& frame, Va extra = 0) {
 
 } // namespace
 
+constexpr std::size_t context_written = 0x300;
+
 void write_context(Memory& memory, Va address, const Cpu& cpu) {
     Record<context_size> record;
     record.put(0x30, Word{0x10000f}); // AMD64 control, integer, segments, floating point
@@ -104,7 +106,12 @@ void write_context(Memory& memory, Va address, const Cpu& cpu) {
     record.put(0x78, cpu.gpr);
     record.put(0xf8, cpu.rip);
     record.put(0x100, x87::legacy_registers(cpu));
-    memory.write(address, record.bytes);
+    // Write only what the flags describe: the header, integer and control
+    // state and the 512-byte FltSave area ending at 0x300. The legacy
+    // VectorRegister and debug tail is left alone, as RtlCaptureContext and
+    // RtlUnwindEx do. Free Pascal's TContext ends before that tail, so a full
+    // write overruns its caller's frame.
+    memory.write(address, record.bytes.data(), context_written);
 }
 
 void read_context(const Memory& memory, Va address, Cpu& cpu, bool all) {

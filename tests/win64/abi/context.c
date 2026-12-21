@@ -4,6 +4,8 @@
 
 IMPORT void RtlCaptureContext(void*);
 typedef struct { const u32* exception; u8* context; } Pointers;
+// Only the 0x300-byte prefix described by ContextFlags may be written:
+// callers such as Free Pascal pass shorter CONTEXT buffers.
 static u8 capture[0x4d0] __attribute__((aligned(16)));
 static volatile unsigned hits;
 static const u64 initial[] = {7,11,13,17};
@@ -61,6 +63,7 @@ static int resume(void* pointers) {
 unsigned entry(void) {
     void* token = AddVectoredExceptionHandler(1,resume);
     if (!token) return 1;
+    for (unsigned i = 0x300; i < sizeof capture; ++i) capture[i] = 0xa5;
     __asm__ volatile("fninit; fld1; fldz" : : : "st","st(1)");
     RtlCaptureContext(capture);
     u64 result[4];
@@ -72,6 +75,7 @@ unsigned entry(void) {
                      : "m"(initial) : "ymm3","st","st(1)","memory");
     if (!RemoveVectoredExceptionHandler(token)) return 2;
     if (!captured(capture)) return 3;
+    for (unsigned i = 0x300; i < sizeof capture; ++i) if (capture[i] != 0xa5) return 8;
     if (!selectors(capture)) return 7;
     if (hits != 1 || mode != 0x0f7f || first != 2 || second != 1 || (status & 0x3800)) return 4;
     if (result[0] != 19 || result[1] != 11 || result[2] != 13 || result[3] != 17) return 5;
