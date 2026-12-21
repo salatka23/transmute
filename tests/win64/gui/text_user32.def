@@ -1,0 +1,11 @@
+LIBRARY USER32.dll
+EXPORTS
+    TabbedTextOutW
+    GetTabbedTextExtentW
+    GrayStringW
+    DrawTextA
+    DrawStateW
+    DrawIcon
+    InvertRect
+    LoadIconW
+    FillRect

@@ -30,6 +30,7 @@
 #include "win64/gui/spooler.hpp"
 #include "win64/gui/characters.hpp"
 #include "win64/gui/stations.hpp"
+#include "win64/gui/glyphs.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3898,6 +3899,554 @@ struct Gui::Impl {
         return done(Word(last));
     }
 
+    // OUTLINETEXTMETRIC for TEXTMETRICW or TEXTMETRICA. String members
+    // are offsets from the start of the structure to the strings after it.
+    template<class Char>
+    std::vector<std::uint8_t> outline_metrics(const gdi::Font& font) {
+        const auto style = gdi::style(font);
+        const auto facts = offscreen::font_facts(style);
+        const auto tm = gdi::metric<Char>(font);
+        std::vector<std::uint8_t> out(232);
+        auto put = [&](std::size_t at, auto value) { std::memcpy(out.data() + at, &value, sizeof(value)); };
+        const std::size_t base = 4 + sizeof(tm);
+        std::memcpy(out.data() + 4, &tm, sizeof(tm));
+        std::copy(facts.panose.begin(), facts.panose.end(), out.begin() + base + 1);
+        auto round = [](double v) { return int(std::lround(v)); };
+        const double radians = facts.slant * 3.14159265358979323846 / 180;
+        std::int32_t fields[31]{
+            std::int32_t(facts.selection), std::int32_t(facts.embedding),
+            facts.slant ? 1000 : 1, facts.slant ? round(-1000 * std::tan(radians)) : 0, round(facts.slant * 10),
+            std::int32_t(facts.units), round(facts.ascent), -round(facts.descent), round(facts.leading),
+            round(facts.cap_height), round(facts.x_height),
+            round(facts.box_left), round(facts.box_top), round(facts.box_right), round(facts.box_bottom),
+            round(facts.ascent), -round(facts.descent), round(facts.leading), std::int32_t(facts.lowest_ppem),
+            round(facts.sub_x), round(facts.sub_y), round(facts.sub_dx), -round(facts.sub_dy),
+            round(facts.super_x), round(facts.super_y), round(facts.super_dx), round(facts.super_dy),
+            std::max(1, round(facts.strikeout_size)), round(facts.strikeout_position),
+            std::max(1, round(facts.underline_thickness)), round(facts.underline_position)};
+        std::memcpy(out.data() + base + 12, fields, sizeof(fields));
+        std::u16string family(gdi::family(font));
+        if (family.empty()) family = facts.family;
+        const auto full = facts.style.empty() || facts.style == u"Regular" ? family : family + u" " + facts.style;
+        const std::u16string strings[]{family, full, facts.style, full};
+        for (int i = 0; i < 4; ++i) {
+            put(200 + 8 * i, std::uint64_t(out.size()));
+            if constexpr (sizeof(Char) == 2) {
+                for (auto ch : strings[i]) { out.push_back(std::uint8_t(ch)); out.push_back(std::uint8_t(ch >> 8)); }
+                out.push_back(0);
+                out.push_back(0);
+            } else {
+                for (auto ch : acp::encode(strings[i])) out.push_back(std::uint8_t(ch));
+                out.push_back(0);
+            }
+        }
+        put(0, std::uint32_t(out.size()));
+        return out;
+    }
+
+    // Character widths, ABC spacing, glyph outlines, outline metrics, font
+    // tables and placement for the font selected into a DC.
+    bool glyph_request(std::string_view name, Call& c, Va& result) {
+        constexpr std::string_view entries[]{
+            "GetCharWidthW", "GetCharWidthA", "GetCharWidth32W", "GetCharWidth32A", "GetCharWidthFloatW",
+            "GetCharWidthFloatA", "GetCharABCWidthsW", "GetCharABCWidthsA", "GetCharABCWidthsFloatW",
+            "GetCharABCWidthsFloatA", "GetCharABCWidthsI", "GetCharWidthI", "GetGlyphOutlineW", "GetGlyphOutlineA",
+            "GetOutlineTextMetricsW", "GetOutlineTextMetricsA", "GetFontData", "GetCharacterPlacementW",
+            "GetWorldTransform", "SetWorldTransform", "ModifyWorldTransform"};
+        if (std::ranges::find(entries, name) == std::end(entries)) return false;
+        constexpr Va gdi_error = 0xffffffff;
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        auto it = dcs.find(c.arg(0));
+        const bool error_value = name.starts_with("GetGlyphOutline") || name == "GetFontData";
+        if (it == dcs.end()) return failed(6, error_value ? gdi_error : 0);
+        auto& dc = it->second;
+        if (name == "GetWorldTransform") {
+            // GM_COMPATIBLE DCs always use the identity transform.
+            if (!c.arg(1)) return failed(87);
+            const float identity[6]{1, 0, 0, 1, 0, 0};
+            c.memory.write(c.arg(1), identity);
+            return done(1);
+        }
+        if (name == "SetWorldTransform") return failed(87); // requires GM_ADVANCED, which is unavailable
+        if (name == "ModifyWorldTransform") return Word(c.arg(2)) == 1 ? done(1) : failed(87); // MWT_IDENTITY
+        const auto& font = fonts.at(dc.font);
+        const auto style = gdi::style(font);
+        auto boxes = [&](std::vector<char32_t> codes, bool indices) { return offscreen::glyph_boxes(style, codes, indices); };
+        auto round = [](double v) { return int(std::lround(v)); };
+        if (name.starts_with("GetCharWidth") || name.starts_with("GetCharABCWidths")) {
+            std::vector<char32_t> codes;
+            Va output;
+            const bool indices = name.ends_with('I');
+            if (indices) {
+                // (dc, first glyph, count, glyph array or NULL, output)
+                const Word first = Word(c.arg(1)), count = Word(c.arg(2));
+                if (count > 65536 || !c.arg(4)) return failed(87);
+                for (Word i = 0; i < count; ++i)
+                    codes.push_back(c.arg(3) ? c.memory.read<std::uint16_t>(c.arg(3) + 2 * i) : first + i);
+                output = c.arg(4);
+            } else {
+                const Word first = Word(c.arg(1)), last = Word(c.arg(2));
+                if (last < first || last - first >= 65536 || !c.arg(3)) return failed(87);
+                // ANSI code units are UTF-8 bytes: lone high bytes have no
+                // character and measure as the default character.
+                const bool ansi = name.ends_with('A');
+                for (Word ch = first; ch <= last; ++ch) codes.push_back(ansi && ch >= 0x80 ? U'?' : char32_t(ch));
+                output = c.arg(3);
+            }
+            const auto measured = boxes(codes, indices);
+            for (std::size_t i = 0; i < measured.size(); ++i) {
+                const auto& g = measured[i];
+                const bool empty = g.width <= 0 || g.height <= 0;
+                const double a = empty ? 0 : g.left, b = empty ? g.advance : g.width, cc = g.advance - a - b;
+                if (name.starts_with("GetCharWidthFloat")) c.memory.write(output + 4 * i, float(g.advance));
+                else if (name.starts_with("GetCharWidth")) c.memory.write(output + 4 * i, round(g.advance));
+                else if (name.starts_with("GetCharABCWidthsFloat")) {
+                    const float abc[3]{float(a), float(b), float(cc)};
+                    c.memory.write(output + 12 * i, abc);
+                } else {
+                    const int ia = int(std::floor(a)), ib = std::max(empty ? 0 : 1, int(std::ceil(a + b)) - ia);
+                    const std::int32_t abc[3]{ia, ib, round(g.advance) - ia - ib};
+                    c.memory.write(output + 12 * i, abc);
+                }
+            }
+            return done(1);
+        }
+        if (name.starts_with("GetOutlineTextMetrics")) {
+            auto data = name.ends_with('W') ? outline_metrics<char16_t>(font) : outline_metrics<unsigned char>(font);
+            if (!c.arg(2)) return done(data.size());
+            const Word capacity = Word(c.arg(1));
+            if (capacity < 232) return failed(87);
+            // A short buffer receives the structure and the strings that fit.
+            c.memory.write(c.arg(2), data.data(), std::min<std::size_t>(capacity, data.size()));
+            return done(std::min<std::size_t>(capacity, data.size()));
+        }
+        if (name == "GetFontData") {
+            // The tag is the table name as little-endian bytes ("cmap").
+            const Word raw = Word(c.arg(1));
+            const Word tag = raw == 0x66637474 ? 0 : __builtin_bswap32(raw); // 'ttcf': the whole file
+            auto table = offscreen::font_table(style, tag);
+            if (!table) return failed(1168, gdi_error); // ERROR_NOT_FOUND
+            const Word offset = Word(c.arg(2)), size = Word(c.arg(4));
+            if (offset > table->size()) return failed(87, gdi_error);
+            const std::size_t available = table->size() - offset;
+            if (!c.arg(3) || !size) return done(available);
+            const auto n = std::min<std::size_t>(available, size);
+            c.memory.write(c.arg(3), table->data() + offset, n);
+            return done(n);
+        }
+        if (name == "GetCharacterPlacementW") {
+            const Word count = Word(c.arg(2));
+            const int max_extent = int(c.arg(3));
+            const Va results = c.arg(4);
+            const Word flags = Word(c.arg(5));
+            if (count > 65536 || (count && !c.arg(1))) return failed(87);
+            std::u16string text(count, u'\0');
+            if (count) c.memory.read(c.arg(1), text.data(), count * 2);
+            std::vector<int> offsets(text.size());
+            auto extent = surface(dc).measure(text, style, offsets);
+            const auto metrics = gdi::metric<char16_t>(font);
+            std::size_t fit = text.size();
+            if (flags & 0x100000) // GCP_MAXEXTENT
+                fit = std::size_t(std::find_if(offsets.begin(), offsets.end(), [&](int x) { return x > max_extent; }) - offsets.begin());
+            const int width = fit ? offsets[fit - 1] : 0;
+            if (results) {
+                struct Results { Word size, pad; Va out, order, dx, caret, kind, glyphs; Word count; int fit; } r{};
+                c.memory.read(results, &r, sizeof(r));
+                const std::size_t n = std::min<std::size_t>(fit, r.count);
+                std::vector<char32_t> codes(text.begin(), text.begin() + std::ptrdiff_t(n));
+                const auto glyphs = boxes(codes, false);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const int start = i ? offsets[i - 1] : 0;
+                    if (r.out) c.memory.write<char16_t>(r.out + 2 * i, text[i]);
+                    if (r.order) c.memory.write<Word>(r.order + 4 * i, Word(i));
+                    if (r.dx) c.memory.write<int>(r.dx + 4 * i, offsets[i] - start);
+                    if (r.caret) c.memory.write<int>(r.caret + 4 * i, start);
+                    if (r.kind) c.memory.write<std::uint8_t>(r.kind + i, 1); // GCPCLASS_LATIN
+                    if (r.glyphs) c.memory.write<char16_t>(r.glyphs + 2 * i, char16_t(glyphs[i].glyph));
+                }
+                r.count = Word(n);
+                r.fit = int(fit);
+                c.memory.write(results + 56, r.count);
+                c.memory.write(results + 60, r.fit);
+            }
+            (void)extent;
+            return done(Word(width & 0xffff) | Word(metrics.height & 0xffff) << 16);
+        }
+        // GetGlyphOutline(dc, character, format, GLYPHMETRICS*, size, buffer, MAT2*)
+        const Word format = Word(c.arg(2)), kind = format & ~0x180u;
+        if (!c.arg(3) || !c.arg(6) || kind > 6) return failed(87, gdi_error);
+        std::int32_t fixed[4];
+        c.memory.read(c.arg(6), fixed, sizeof(fixed));
+        const std::array<double, 4> m{fixed[0] / 65536.0, fixed[1] / 65536.0, fixed[2] / 65536.0, fixed[3] / 65536.0};
+        char32_t code = char32_t(c.arg(1));
+        if (name.ends_with('A') && !(format & 0x80) && code >= 0x80) code = U'?';
+        const auto glyph = boxes({code}, format & 0x80).front();
+        auto map = [&](double x, double y) { return std::pair{m[0] * x + m[2] * y, m[1] * x + m[3] * y}; };
+        double min_x = 0, max_x = 0, min_y = 0, max_y = 0;
+        const bool empty = glyph.width <= 0 || glyph.height <= 0;
+        if (!empty) {
+            min_x = min_y = 1e300;
+            max_x = max_y = -1e300;
+            for (double x : {glyph.left, glyph.left + glyph.width})
+                for (double y : {glyph.bottom, glyph.bottom + glyph.height}) {
+                    auto [tx, ty] = map(x, y);
+                    min_x = std::min(min_x, tx); max_x = std::max(max_x, tx);
+                    min_y = std::min(min_y, ty); max_y = std::max(max_y, ty);
+                }
+        }
+        const int left = int(std::floor(min_x)), right = int(std::ceil(max_x));
+        const int bottom = int(std::floor(min_y)), top = int(std::ceil(max_y));
+        const int width = empty ? 0 : std::max(1, right - left), height = empty ? 0 : std::max(1, top - bottom);
+        auto [step_x, step_y] = map(glyph.advance, 0);
+        struct { Word box_x, box_y; int origin_x, origin_y; std::int16_t step_x, step_y; } metrics{
+            Word(std::max(1, width)), Word(std::max(1, height)), left, empty ? 0 : top,
+            std::int16_t(std::lround(step_x)), std::int16_t(std::lround(step_y))};
+        c.memory.write(c.arg(3), metrics);
+        if (kind == 0) return done(1); // GGO_METRICS
+        const Word capacity = Word(c.arg(4));
+        const Va buffer = c.arg(5);
+        std::vector<std::uint8_t> data;
+        if (kind == 1 || kind >= 4) {
+            // GGO_BITMAP: 1 bpp; GGO_GRAY2/4/8: 5, 17 or 65 levels. Rows are
+            // DWORD aligned, top row first.
+            if (!empty) {
+                const auto coverage = offscreen::glyph_coverage(style, glyph.glyph, left, top, width, height, m);
+                const std::size_t row = kind == 1 ? std::size_t((width + 31) / 32 * 4) : std::size_t((width + 3) & ~3);
+                data.assign(row * std::size_t(height), 0);
+                const unsigned levels = kind == 4 ? 4 : kind == 5 ? 16 : 64;
+                for (int y = 0; y < height; ++y)
+                    for (int x = 0; x < width; ++x) {
+                        const unsigned v = coverage[std::size_t(y) * std::size_t(width) + std::size_t(x)];
+                        if (kind == 1) { if (v >= 128) data[std::size_t(y) * row + std::size_t(x / 8)] |= std::uint8_t(0x80 >> (x % 8)); }
+                        else data[std::size_t(y) * row + std::size_t(x)] = std::uint8_t((v * levels + 127) / 255);
+                    }
+            }
+        } else {
+            // GGO_NATIVE (quadratic) or GGO_BEZIER (cubic) outlines:
+            // TTPOLYGONHEADER per contour followed by TTPOLYCURVE records.
+            const bool cubic = kind == 3;
+            auto put32 = [&](std::int32_t v) { for (int i = 0; i < 4; ++i) data.push_back(std::uint8_t(Word(v) >> (8 * i))); };
+            auto point = [&](double x, double y) {
+                auto [tx, ty] = map(x, y);
+                put32(std::int32_t(std::lround(tx * 65536)));
+                put32(std::int32_t(std::lround(ty * 65536)));
+            };
+            std::size_t header = SIZE_MAX, record = SIZE_MAX;
+            int record_type = 0;
+            double cx = 0, cy = 0;
+            auto finish_contour = [&] {
+                if (header == SIZE_MAX) return;
+                const Word length = Word(data.size() - header);
+                std::memcpy(data.data() + header, &length, 4);
+                header = SIZE_MAX;
+                record = SIZE_MAX;
+            };
+            auto begin_record = [&](int type, bool merge) {
+                if (merge && record != SIZE_MAX && record_type == type) return;
+                record = data.size();
+                record_type = type;
+                data.push_back(std::uint8_t(type)); data.push_back(0);
+                data.push_back(0); data.push_back(0);
+            };
+            auto add_points = [&](unsigned n) {
+                std::uint16_t total;
+                std::memcpy(&total, data.data() + record + 2, 2);
+                total = std::uint16_t(total + n);
+                std::memcpy(data.data() + record + 2, &total, 2);
+            };
+            for (const auto& e : offscreen::glyph_path(style, glyph.glyph)) {
+                if (e.kind == 0) {
+                    finish_contour();
+                    header = data.size();
+                    put32(0);
+                    put32(24); // TT_POLYGON_TYPE
+                    point(e.x[0], e.y[0]);
+                } else if (e.kind == 4) {
+                    finish_contour();
+                    continue;
+                } else if (header == SIZE_MAX) continue;
+                if (e.kind == 1) {
+                    begin_record(1, true); // TT_PRIM_LINE
+                    point(e.x[0], e.y[0]);
+                    add_points(1);
+                } else if (e.kind == 2 && !cubic) {
+                    begin_record(2, false); // TT_PRIM_QSPLINE: control, end
+                    point(e.x[0], e.y[0]);
+                    point(e.x[1], e.y[1]);
+                    add_points(2);
+                } else if (e.kind == 2) {
+                    begin_record(3, true); // exact quadratic-to-cubic elevation
+                    point(cx + 2.0 / 3 * (e.x[0] - cx), cy + 2.0 / 3 * (e.y[0] - cy));
+                    point(e.x[1] + 2.0 / 3 * (e.x[0] - e.x[1]), e.y[1] + 2.0 / 3 * (e.y[0] - e.y[1]));
+                    point(e.x[1], e.y[1]);
+                    add_points(3);
+                } else if (cubic) {
+                    begin_record(3, true); // TT_PRIM_CSPLINE
+                    for (int i = 0; i < 3; ++i) point(e.x[i], e.y[i]);
+                    add_points(3);
+                } else {
+                    // A cubic segment as the closest single quadratic.
+                    begin_record(2, false);
+                    point((3 * (e.x[0] + e.x[1]) - cx - e.x[2]) / 4, (3 * (e.y[0] + e.y[1]) - cy - e.y[2]) / 4);
+                    point(e.x[2], e.y[2]);
+                    add_points(2);
+                }
+                const int last = e.kind == 1 ? 0 : e.kind == 2 ? 1 : 2;
+                cx = e.x[last];
+                cy = e.y[last];
+                if (e.kind == 0) { cx = e.x[0]; cy = e.y[0]; }
+            }
+            finish_contour();
+        }
+        if (!buffer || !capacity) return done(data.size());
+        if (capacity < data.size()) return failed(122, gdi_error);
+        if (!data.empty()) c.memory.write(buffer, data.data(), data.size());
+        return done(data.empty() ? 1 : data.size());
+    }
+
+    // A thread-less nested call into this dispatcher; its error code, if
+    // any, becomes the caller's.
+    Va nested(std::string_view name, Call& c, std::initializer_list<Va> values) {
+        std::vector<Va> args(values);
+        Call inner(c.memory, args);
+        const auto result = invoke(name, inner);
+        if (inner.error()) c.error(inner.error());
+        return result;
+    }
+
+    // Font enumeration, charset tables, font resources and the USER32 text
+    // helpers built on the DC text primitives.
+    bool text_request(std::string_view name, Call& c, Va& result) {
+        constexpr std::string_view entries[]{
+            "EnumFontFamiliesW", "EnumFontFamiliesA", "EnumFontFamiliesExA", "TranslateCharsetInfo",
+            "AddFontResourceExW", "AddFontResourceExA", "AddFontResourceW", "AddFontResourceA",
+            "RemoveFontResourceExW", "RemoveFontResourceExA", "RemoveFontResourceW", "RemoveFontResourceA",
+            "AddFontMemResourceEx", "RemoveFontMemResourceEx", "DrawTextA", "DrawTextExA", "TabbedTextOutW",
+            "TabbedTextOutA", "GetTabbedTextExtentW", "GetTabbedTextExtentA", "GrayStringW", "GrayStringA",
+            "DrawStateW", "DrawStateA", "DrawIcon", "InvertRect"};
+        if (std::ranges::find(entries, name) == std::end(entries)) return false;
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        if (name == "TranslateCharsetInfo") {
+            // Charset, ANSI code page and fsCsb bit of each Windows charset.
+            struct Entry { Word charset, page, bit; };
+            constexpr Entry table[]{
+                {0, 1252, 0}, {238, 1250, 1}, {204, 1251, 2}, {161, 1253, 3}, {162, 1254, 4}, {177, 1255, 5},
+                {178, 1256, 6}, {186, 1257, 7}, {163, 1258, 8}, {222, 874, 16}, {128, 932, 17}, {134, 936, 18},
+                {129, 949, 19}, {136, 950, 20}, {130, 1361, 21}, {2, 42, 31}};
+            const Va source = c.arg(0), output = c.arg(1);
+            const Word flags = Word(c.arg(2));
+            if (!output) return failed(87);
+            const Entry* match = nullptr;
+            for (const auto& e : table) {
+                if (flags == 1 && e.charset == Word(source)) match = &e;              // TCI_SRCCHARSET
+                else if (flags == 2 && e.page == Word(source)) match = &e;           // TCI_SRCCODEPAGE
+                else if (flags == 3 && source) {                                       // TCI_SRCFONTSIG
+                    const Word csb = c.memory.read<Word>(source);
+                    if (csb & (1u << e.bit)) match = &e;
+                } else if (flags == 0x1000 && Word(source) == 0x409 && e.page == 1252) match = &e; // TCI_SRCLOCALE
+                if (match) break;
+            }
+            if (!match) return done(0);
+            struct { Word charset, page; Word usb[4], csb[2]; } info{match->charset, match->page, {}, {1u << match->bit, 0}};
+            c.memory.write(output, info);
+            return done(1);
+        }
+        // Fonts come only from the host system; guest font files and
+        // memory images are never loaded. Each documented failure is 0.
+        if (name.starts_with("AddFont") || name.starts_with("RemoveFont")) return done(0);
+        if (name == "EnumFontFamiliesW" || name == "EnumFontFamiliesA" || name == "EnumFontFamiliesExA") {
+            if (!dcs.contains(c.arg(0))) return failed(6);
+            if (!c.arg(2)) return failed(87);
+            const bool ansi = name.ends_with('A');
+            gdi::Font query{};
+            query.attr.charset = 1; // DEFAULT_CHARSET
+            std::fill(std::begin(query.family), std::end(query.family), u'\0');
+            if (name == "EnumFontFamiliesExA") {
+                if (!c.arg(1) || Word(c.arg(4))) return failed(87);
+                auto narrow = c.memory.read<gdi::AnsiFont>(c.arg(1));
+                query.attr = narrow.attr;
+                gdi::set_family<char16_t>(query, utf16(gdi::family(narrow)));
+            } else if (c.arg(1)) {
+                auto family = ansi ? utf16(c.narrow(c.arg(1), 64)) : c.wide(c.arg(1), 64);
+                gdi::set_family<char16_t>(query, family);
+            }
+            Scratch page(c.memory);
+            return done(gdi::enumerate_fonts(c, page.address, query, c.arg(2), c.arg(3), ansi));
+        }
+        if (name == "DrawTextA" || name == "DrawTextExA") {
+            // (dc, text, byte count or -1, rect, format[, params])
+            const int count = int(c.arg(2));
+            if (!c.arg(1) || count < -1) return failed(87);
+            std::string bytes;
+            if (count == -1) bytes = c.narrow(c.arg(1), 65536);
+            else {
+                bytes.resize(std::size_t(count));
+                if (count) c.memory.read(c.arg(1), bytes.data(), bytes.size());
+            }
+            const auto text = utf16(bytes);
+            Scratch page(c.memory, (text.size() + 1) * 2);
+            c.memory.write(page.address, text.c_str(), (text.size() + 1) * 2);
+            if (name == "DrawTextA")
+                return done(nested("DrawTextW", c, {c.arg(0), page.address, Va(text.size()), c.arg(3), c.arg(4)}));
+            return done(nested("DrawTextExW", c, {c.arg(0), page.address, Va(text.size()), c.arg(3), c.arg(4), c.arg(5)}));
+        }
+        if (name == "InvertRect") {
+            if (!c.arg(1)) return failed(87);
+            const auto id = handle();
+            shapes.emplace(id, regions::rectangle(c.memory.read<Rect>(c.arg(1))));
+            const auto value = nested("InvertRgn", c, {c.arg(0), id});
+            shapes.erase(id);
+            return done(value);
+        }
+        if (name == "DrawIcon")
+            return done(nested("DrawIconEx", c, {c.arg(0), c.arg(1), c.arg(2), c.arg(3), 0, 0, 0, 0, 0xb})); // DI_NORMAL|DI_DEFAULTSIZE
+        auto it = dcs.find(c.arg(0));
+        if (it == dcs.end()) return failed(6);
+        const auto style = gdi::style(fonts.at(it->second.font));
+        const int line_height = gdi::metric<char16_t>(fonts.at(it->second.font)).height;
+        auto read_text = [&](Va address, int count, bool ansi) {
+            if (!address) return std::u16string{};
+            if (ansi) {
+                if (count < 0) return utf16(c.narrow(address, 65536));
+                std::string bytes(std::size_t(count), '\0');
+                c.memory.read(address, bytes.data(), bytes.size());
+                return utf16(bytes);
+            }
+            if (count < 0) return c.wide(address, 65536);
+            std::u16string text(std::size_t(count), u'\0');
+            c.memory.read(address, text.data(), text.size() * 2);
+            return text;
+        };
+        auto width_of = [&](std::u16string_view text) { return text.empty() ? 0 : surface(it->second).measure(text, style).width; };
+        if (name.starts_with("TabbedTextOut") || name.starts_with("GetTabbedTextExtent")) {
+            const bool draw = name.starts_with("TabbedTextOut"), ansi = name.ends_with('A');
+            const unsigned base = draw ? 3 : 1;
+            const int count = int(c.arg(base + 1));
+            if (count < 0) return failed(87);
+            const auto text = read_text(c.arg(base), count, ansi);
+            const int stops = int(c.arg(base + 2));
+            const Va positions = c.arg(base + 3);
+            const int origin = draw ? int(c.arg(7)) : 0, x = draw ? int(c.arg(1)) : 0, y = draw ? int(c.arg(2)) : 0;
+            // No stops: every eight average characters; one: that interval.
+            std::vector<int> table;
+            int interval = 8 * gdi::metric<char16_t>(fonts.at(it->second.font)).average;
+            if (stops == 1 && positions) interval = std::abs(c.memory.read<int>(positions));
+            else if (stops > 1 && positions)
+                for (int i = 0; i < stops; ++i) table.push_back(std::abs(c.memory.read<int>(positions + 4 * Va(i))));
+            if (interval <= 0) interval = 1;
+            int pen = 0;
+            std::size_t start = 0;
+            for (std::size_t i = 0; i <= text.size(); ++i) {
+                if (i < text.size() && text[i] != u'\t') continue;
+                const auto piece = std::u16string_view(text).substr(start, i - start);
+                if (draw && !piece.empty()) {
+                    const std::u16string copy(piece);
+                    Scratch page(c.memory, (copy.size() + 1) * 2);
+                    c.memory.write(page.address, copy.c_str(), (copy.size() + 1) * 2);
+                    nested("TextOutW", c, {c.arg(0), Va(Word(x + pen)), Va(Word(y)), page.address, Va(copy.size())});
+                }
+                pen += width_of(piece);
+                if (i < text.size()) {
+                    // Stops are measured from the tab origin.
+                    const int at = x + pen - origin;
+                    int next = 0;
+                    if (!table.empty()) {
+                        auto stop = std::find_if(table.begin(), table.end(), [&](int t) { return t > at; });
+                        next = stop != table.end() ? *stop : at + width_of(u" ");
+                    } else next = (at / interval + 1) * interval;
+                    pen = next + origin - x;
+                }
+                start = i + 1;
+            }
+            return done(Word(pen & 0xffff) | Word(line_height & 0xffff) << 16);
+        }
+        if (name.starts_with("GrayString")) {
+            // (dc, brush, output function, data, count, x, y, width, height)
+            const bool ansi = name.ends_with('A');
+            Color gray = desktop::color(17); // COLOR_GRAYTEXT
+            if (auto brush = brushes.find(c.arg(1)); brush != brushes.end()) gray = brush->second;
+            const auto previous = nested("SetTextColor", c, {c.arg(0), gray});
+            Va value = 1;
+            if (c.arg(2)) {
+                int count = int(c.arg(4));
+                if (!count && c.arg(3)) count = int(read_text(c.arg(3), -1, ansi).size());
+                value = c.callback(c.arg(2), std::array<Va, 3>{c.arg(0), c.arg(3), Va(count)}) != 0;
+            } else {
+                const int count = int(c.arg(4));
+                const auto text = read_text(c.arg(3), count ? count : -1, ansi);
+                Scratch page(c.memory, (text.size() + 1) * 2);
+                c.memory.write(page.address, text.c_str(), (text.size() + 1) * 2);
+                value = nested("TextOutW", c, {c.arg(0), c.arg(5), c.arg(6), page.address, Va(text.size())}) != 0;
+            }
+            nested("SetTextColor", c, {c.arg(0), previous});
+            return done(value);
+        }
+        // DrawState(dc, brush, callback, lData, wData, x, y, cx, cy, flags)
+        const Word flags = Word(c.arg(9)), kind = flags & 15;
+        const int x = int(c.arg(5)), y = int(c.arg(6));
+        int cx = int(c.arg(7)), cy = int(c.arg(8));
+        const bool ansi = name.ends_with('A');
+        if (kind == 0) { // DST_COMPLEX
+            if (!c.arg(2)) return failed(87);
+            return done(c.callback(c.arg(2), std::array<Va, 5>{c.arg(0), c.arg(3), c.arg(4), Va(Word(cx)), Va(Word(cy))}) != 0);
+        }
+        if (kind == 1 || kind == 2) { // DST_TEXT, DST_PREFIXTEXT
+            const int count = int(c.arg(4));
+            const auto text = read_text(c.arg(3), count ? count : -1, ansi);
+            if (!cx || !cy) {
+                std::u16string shown;
+                for (std::size_t i = 0; i < text.size(); ++i) {
+                    if (kind == 2 && text[i] == u'&' && i + 1 < text.size()) ++i;
+                    shown += text[i];
+                }
+                if (!cx) cx = width_of(shown);
+                if (!cy) cy = line_height;
+            }
+            Scratch page(c.memory, (text.size() + 1) * 2 + 16);
+            const Va rect = page.address, string = page.address + 16;
+            c.memory.write(string, text.c_str(), (text.size() + 1) * 2);
+            Word format = (kind == 1 ? 0x800u : 0u) | 0x100u | 0x20u; // DT_NOPREFIX?, DT_NOCLIP, DT_SINGLELINE
+            if (flags & 0x200) format |= 0x100000; // DSS_HIDEPREFIX: DT_HIDEPREFIX
+            if (flags & 0x400) format |= 0x200000; // DSS_PREFIXONLY: DT_PREFIXONLY
+            if (flags & 0x8000) format |= 2;       // DSS_RIGHT: DT_RIGHT
+            const auto old_mode = nested("SetBkMode", c, {c.arg(0), 1});
+            auto paint = [&](int dx, Color ink) {
+                const auto old_ink = nested("SetTextColor", c, {c.arg(0), ink});
+                c.memory.write(rect, Rect{x + dx, y + dx, x + dx + cx, y + dx + cy});
+                nested("DrawTextW", c, {c.arg(0), string, Va(text.size()), rect, format});
+                nested("SetTextColor", c, {c.arg(0), old_ink});
+            };
+            if (flags & 0x20) { // DSS_DISABLED: embossed highlight and shadow
+                paint(1, desktop::color(20));
+                paint(0, desktop::color(16));
+            } else if (flags & 0x80) { // DSS_MONO: drawn in the brush colour
+                auto brush = brushes.find(c.arg(1));
+                paint(0, brush != brushes.end() ? brush->second : desktop::color(18));
+            } else paint(0, it->second.ink);
+            nested("SetBkMode", c, {c.arg(0), old_mode});
+            return done(1);
+        }
+        if (kind == 3) // DST_ICON
+            return done(nested("DrawIconEx", c, {c.arg(0), Va(Word(x)), Va(Word(y)), c.arg(3), Va(Word(cx)), Va(Word(cy)), 0, 0,
+                                                 Va(cx && cy ? 3 : 0xb)}));
+        if (kind == 4) { // DST_BITMAP: copied through a memory DC
+            auto* bitmap = bitmaps.surface(c.arg(3));
+            if (!bitmap) return failed(6);
+            const auto area = bitmap->area();
+            if (!cx) cx = area.right - area.left;
+            if (!cy) cy = area.bottom - area.top;
+            const auto memory = nested("CreateCompatibleDC", c, {c.arg(0)});
+            const auto old = nested("SelectObject", c, {memory, c.arg(3)});
+            const auto copied = nested("BitBlt", c, {c.arg(0), Va(Word(x)), Va(Word(y)), Va(Word(cx)), Va(Word(cy)), memory, 0, 0, 0xcc0020});
+            nested("SelectObject", c, {memory, old});
+            nested("DeleteDC", c, {memory});
+            return done(copied != 0);
+        }
+        return failed(87);
+    }
+
     // The 20 static colours of the default and system palettes.
     static constexpr Word static_colors[]{
         0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xc0c0c0, 0xc0dcc0, 0xf0caa6,
@@ -5126,6 +5675,7 @@ struct Gui::Impl {
             Scratch page(c.memory);
             return gdi::enumerate_fonts(c, page.address);
         }
+        if (Va result; text_request(name, c, result)) return result;
         if (name.starts_with("CreateFont")) {
             auto id = handle();
             auto font = gdi::create_font(c, name.starts_with("CreateFontIndirect"), name.ends_with('W'));
@@ -5184,6 +5734,7 @@ struct Gui::Impl {
         }
         if (name == "UnrealizeObject") return brushes.contains(c.arg(0)) || palettes.contains(c.arg(0)) ? 1 : fail(c, 6);
         if (Va result; palette_request(name, c, result)) return result;
+        if (Va result; glyph_request(name, c, result)) return result;
         if (name == "GetObjectType") {
             const auto id = c.arg(0);
             if (auto dc = dcs.find(id); dc != dcs.end()) return dc->second.initial_bitmap ? 10 : 3; // OBJ_MEMDC, OBJ_DC
@@ -5663,6 +6214,17 @@ bool Gui::supports(std::string_view name) {
         "EnumPropsExW", "EnumPropsExA", "VkKeyScanW", "VkKeyScanA", "VkKeyScanExW", "VkKeyScanExA",
         "GetKeyNameTextW", "GetKeyNameTextA", "GetKeyboardLayoutNameA", "LoadKeyboardLayoutW", "LoadKeyboardLayoutA",
         "ActivateKeyboardLayout",
+        "GetCharWidthW", "GetCharWidthA", "GetCharWidth32W", "GetCharWidth32A", "GetCharWidthFloatW",
+        "GetCharWidthFloatA", "GetCharABCWidthsW", "GetCharABCWidthsA", "GetCharABCWidthsFloatW",
+        "GetCharABCWidthsFloatA", "GetCharABCWidthsI", "GetCharWidthI", "GetGlyphOutlineW", "GetGlyphOutlineA",
+        "GetOutlineTextMetricsW", "GetOutlineTextMetricsA", "GetFontData", "GetCharacterPlacementW",
+        "GetWorldTransform", "SetWorldTransform", "ModifyWorldTransform",
+        "EnumFontFamiliesW", "EnumFontFamiliesA", "EnumFontFamiliesExA", "TranslateCharsetInfo",
+        "AddFontResourceExW", "AddFontResourceExA", "AddFontResourceW", "AddFontResourceA",
+        "RemoveFontResourceExW", "RemoveFontResourceExA", "RemoveFontResourceW", "RemoveFontResourceA",
+        "AddFontMemResourceEx", "RemoveFontMemResourceEx", "DrawTextA", "DrawTextExA", "TabbedTextOutW",
+        "TabbedTextOutA", "GetTabbedTextExtentW", "GetTabbedTextExtentA", "GrayStringW", "GrayStringA",
+        "DrawStateW", "DrawStateA", "DrawIcon", "InvertRect",
         "PostThreadMessageW", "PostThreadMessageA", "GetQueueStatus", "GetInputState", "ReplyMessage",
         "AttachThreadInput", "keybd_event", "mouse_event", "SendInput",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",

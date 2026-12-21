@@ -55,7 +55,16 @@ Name gui_module(Name name) {
         "GetPaletteEntries","SetPaletteEntries","AnimatePalette","ResizePalette","GetNearestPaletteIndex",
         "SelectPalette","RealizePalette","GetSystemPaletteEntries","GetSystemPaletteUse","SetSystemPaletteUse",
         "UpdateColors","StartDocW","StartDocA","EndDoc","StartPage","EndPage","AbortDoc","SetAbortProc",
-        "Escape","ExtEscape"
+        "Escape","ExtEscape",
+        "GetCharWidthW","GetCharWidthA","GetCharWidth32W","GetCharWidth32A","GetCharWidthFloatW",
+        "GetCharWidthFloatA","GetCharABCWidthsW","GetCharABCWidthsA","GetCharABCWidthsFloatW",
+        "GetCharABCWidthsFloatA","GetCharABCWidthsI","GetCharWidthI","GetGlyphOutlineW","GetGlyphOutlineA",
+        "GetOutlineTextMetricsW","GetOutlineTextMetricsA","GetFontData","GetCharacterPlacementW",
+        "GetWorldTransform","SetWorldTransform","ModifyWorldTransform",
+        "EnumFontFamiliesW","EnumFontFamiliesA","EnumFontFamiliesExA","TranslateCharsetInfo",
+        "AddFontResourceExW","AddFontResourceExA","AddFontResourceW","AddFontResourceA",
+        "RemoveFontResourceExW","RemoveFontResourceExA","RemoveFontResourceW","RemoveFontResourceA",
+        "AddFontMemResourceEx","RemoveFontMemResourceEx"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
