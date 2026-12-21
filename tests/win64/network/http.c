@@ -1,0 +1,306 @@
+// Owned Win64 PE for WinINet and WinHTTP against the loopback server in
+// http_server.py. Prints one line per check. No SDK or CRT.
+#include "api.h"
+
+typedef void* Net;
+typedef struct {
+    u32 size, padding;
+    void* next;
+    const u16* header;
+    u32 header_length, header_total;
+    void* buffer;
+    u32 buffer_length, buffer_total, offset_low, offset_high;
+} InternetBuffers;
+_Static_assert(sizeof(InternetBuffers) == 56 && __builtin_offsetof(InternetBuffers,buffer) == 32, "Win64 ABI");
+
+IMPORT Net InternetOpenW(const u16*,u32,const u16*,const u16*,u32);
+IMPORT Net InternetConnectW(Net,const u16*,u16,const u16*,const u16*,u32,u32,u64);
+IMPORT Net HttpOpenRequestW(Net,const u16*,const u16*,const u16*,const u16*,const u16**,u32,u64);
+IMPORT int HttpAddRequestHeadersW(Net,const u16*,u32,u32);
+IMPORT int HttpSendRequestW(Net,const u16*,u32,const void*,u32);
+IMPORT int HttpSendRequestExW(Net,InternetBuffers*,void*,u32,u64);
+IMPORT int HttpEndRequestW(Net,void*,u32,u64);
+IMPORT int InternetWriteFile(Net,const void*,u32,u32*);
+IMPORT int HttpQueryInfoW(Net,u32,void*,u32*,u32*);
+IMPORT int InternetReadFile(Net,void*,u32,u32*);
+IMPORT int InternetQueryDataAvailable(Net,u32*,u32,u64);
+IMPORT Net InternetOpenUrlW(Net,const u16*,const u16*,u32,u32,u64);
+IMPORT int InternetSetOptionW(Net,u32,const void*,u32);
+IMPORT int InternetCloseHandle(Net);
+IMPORT Net WinHttpOpen(const u16*,u32,const u16*,const u16*,u32);
+IMPORT Net WinHttpConnect(Net,const u16*,u16,u32);
+IMPORT Net WinHttpOpenRequest(Net,const u16*,const u16*,const u16*,const u16*,const u16**,u32);
+IMPORT int WinHttpAddRequestHeaders(Net,const u16*,u32,u32);
+IMPORT int WinHttpSendRequest(Net,const u16*,u32,const void*,u32,u32,u64);
+IMPORT int WinHttpWriteData(Net,const void*,u32,u32*);
+IMPORT int WinHttpReceiveResponse(Net,void*);
+IMPORT int WinHttpQueryHeaders(Net,u32,const u16*,void*,u32*,u32*);
+IMPORT int WinHttpQueryDataAvailable(Net,u32*);
+IMPORT int WinHttpReadData(Net,void*,u32,u32*);
+IMPORT int WinHttpSetOption(Net,u32,const void*,u32);
+IMPORT int WinHttpSetTimeouts(Net,int,int,int,int);
+IMPORT int WinHttpCloseHandle(Net);
+
+#define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+#define TRY(x) do { u32 code_ = (x); if (code_) return code_; } while (0)
+#define SAY(s) CHECK(print_text(s, sizeof(s) - 1))
+#define SECURE 0x00800000u
+#define NUMBER 0x20000000u
+
+static u8 body[400000];
+static u16 wide[4096];
+static u16 port;
+
+static int same(const u8* a, const char* b, u32 n) { for (u32 i = 0; i < n; ++i) if (a[i] != (u8)b[i]) return 0; return 1; }
+static int wequal(const u16* a, const char* b) {
+    while (*a && *a == (u8)*b) ++a, ++b;
+    return *a == (u8)*b;
+}
+static u32 checksum(const u8* p, u32 n) { u32 h = 2166136261u; for (u32 i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u; return h; }
+
+// "http://127.0.0.1:PORT/path" or https with a host name.
+static const u16* url(const char* scheme, const char* host, u16 p, const char* path) {
+    static u16 text[256];
+    u32 n = 0;
+    for (const char* s = scheme; *s; ++s) text[n++] = (u8)*s;
+    for (const char* s = "://"; *s; ++s) text[n++] = (u8)*s;
+    for (const char* s = host; *s; ++s) text[n++] = (u8)*s;
+    text[n++] = ':';
+    char digits[6]; int d = 0;
+    do { digits[d++] = (char)('0' + p % 10); p /= 10; } while (p);
+    while (d) text[n++] = (u8)digits[--d];
+    for (const char* s = path; *s; ++s) text[n++] = (u8)*s;
+    text[n] = 0;
+    return text;
+}
+
+static u32 inet_read(Net r, u32* total) {
+    *total = 0;
+    for (;;) {
+        u32 n = 0;
+        CHECK(InternetReadFile(r, body + *total, 7000, &n));
+        if (!n) return 0;
+        *total += n;
+        CHECK(*total + 7000 <= sizeof body);
+    }
+}
+
+static u32 http_read(Net r, u32* total) {
+    *total = 0;
+    for (;;) {
+        u32 available = 0, n = 0;
+        CHECK(WinHttpQueryDataAvailable(r, &available));
+        if (!available) return 0;
+        if (available > 5000) available = 5000;
+        CHECK(WinHttpReadData(r, body + *total, available, &n) && n == available);
+        *total += n;
+        CHECK(*total + 5000 <= sizeof body);
+    }
+}
+
+static u32 status(Net r) {
+    u32 code = 0, size = 4;
+    if (!HttpQueryInfoW(r, 19 | NUMBER, &code, &size, 0) || size != 4) return 0;
+    return code;
+}
+
+static u32 wininet(void) {
+    Net session = InternetOpenW(W("transmute-fixture"), 1, 0, 0, 0);
+    Net connection = InternetConnectW(session, W("127.0.0.1"), port, 0, 0, 3, 0, 0);
+    CHECK(session && connection);
+    Net r = HttpOpenRequestW(connection, W("GET"), W("/hello"), 0, 0, 0, 0, 0);
+    CHECK(r && HttpSendRequestW(r, 0, 0, 0, 0) && status(r) == 200);
+    u32 size = sizeof wide, index = 0, total;
+    CHECK(HttpQueryInfoW(r, 1, wide, &size, 0) && wequal(wide, "text/plain") && size == 20);
+    // Repeated headers by index, then ERROR_HTTP_HEADER_NOT_FOUND.
+    const char* expected[] = {"one", "two"};
+    for (u32 i = 0; i < 2; ++i) {
+        u16* name = wide;
+        const char* x = "X-Test";
+        while (*x) *name++ = (u8)*x++;
+        *name = 0;
+        size = sizeof wide;
+        CHECK(HttpQueryInfoW(r, 65535, wide, &size, &index) && wequal(wide, expected[i]) && index == i + 1);
+    }
+    size = sizeof wide;
+    wide[0] = 'X'; wide[1] = '-'; wide[2] = 'T'; wide[3] = 'e'; wide[4] = 's'; wide[5] = 't'; wide[6] = 0;
+    CHECK(!HttpQueryInfoW(r, 65535, wide, &size, &index) && GetLastError() == 12150);
+    u16 time[8];
+    size = sizeof time;
+    CHECK(HttpQueryInfoW(r, 11 | 0x40000000, time, &size, 0) && time[0] == 1994 && time[1] == 11 &&
+          time[3] == 15 && time[4] == 8 && time[2] == 2);
+    size = 2;
+    CHECK(!HttpQueryInfoW(r, 1, wide, &size, 0) && GetLastError() == 122 && size == 22);
+    TRY(inet_read(r, &total));
+    CHECK(total == 16 && same(body, "hello from host\n", 16));
+    CHECK(InternetCloseHandle(r));
+    SAY("wininet get 200 16\n");
+
+    const char* paths[] = {"/chunked", "/close", "/redirect", "/missing"};
+    const u32 codes[] = {200, 200, 200, 404}, sizes[] = {5011, 11, 16, 13};
+    for (u32 i = 0; i < 4; ++i) {
+        u16 path[32];
+        u32 n = 0;
+        for (const char* p = paths[i]; *p; ++p) path[n++] = (u8)*p;
+        path[n] = 0;
+        r = HttpOpenRequestW(connection, W("GET"), path, 0, 0, 0, 0, 0);
+        CHECK(r && HttpSendRequestW(r, 0, 0, 0, 0) && status(r) == codes[i]);
+        TRY(inet_read(r, &total));
+        CHECK(total == sizes[i] && InternetCloseHandle(r));
+    }
+    CHECK(same(body, "no such thing", 13));
+    SAY("wininet chunked close redirect missing\n");
+
+    // Streamed upload with HttpSendRequestEx and InternetWriteFile.
+    r = HttpOpenRequestW(connection, W("POST"), W("/echo"), 0, 0, 0, 0, 0);
+    InternetBuffers in = {sizeof in, 0, 0, 0, 0, 0, 0, 0, 3000, 0, 0};
+    CHECK(r && HttpSendRequestExW(r, &in, 0, 0, 0));
+    for (u32 i = 0; i < 3; ++i) {
+        static u8 part[1000];
+        for (u32 j = 0; j < sizeof part; ++j) part[j] = (u8)('a' + (i + j) % 26);
+        u32 written = 0;
+        CHECK(InternetWriteFile(r, part, sizeof part, &written) && written == sizeof part);
+    }
+    CHECK(HttpEndRequestW(r, 0, 0, 0) && status(r) == 200);
+    u32 available = 0;
+    CHECK(InternetQueryDataAvailable(r, &available, 0, 0) && available > 0);
+    TRY(inet_read(r, &total));
+    CHECK(total == 3000 && body[0] == 'a' && body[1000] == 'b' && body[2999] == (u8)('a' + (2 + 999) % 26));
+    CHECK(InternetCloseHandle(r));
+    SAY("wininet post 3000\n");
+
+    // InternetOpenUrl follows an absolute redirect and keeps added headers.
+    r = InternetOpenUrlW(session, url("http", "localhost", port, "/redirect-abs"), W("X-Extra: 1\r\n"), (u32)-1, 0, 0);
+    CHECK(r && status(r) == 200);
+    TRY(inet_read(r, &total));
+    CHECK(total > 20 && same(body, "Host: localhost:", 16));
+    int extra = 0;
+    for (u32 i = 0; i + 10 <= total; ++i) if (same(body + i, "X-Extra: 1", 10)) extra = 1;
+    CHECK(extra && InternetCloseHandle(r));
+    CHECK(!InternetOpenUrlW(session, url("http", "127.0.0.1", 1, "/"), 0, 0, 0, 0) && GetLastError() == 12029);
+    CHECK(!InternetOpenUrlW(session, W("gopher://127.0.0.1/"), 0, 0, 0, 0) && GetLastError() == 12006);
+    CHECK(InternetCloseHandle(connection) && InternetCloseHandle(session));
+    SAY("wininet openurl\n");
+    return 0;
+}
+
+static u32 winhttp(void) {
+    Net session = WinHttpOpen(W("transmute-fixture"), 1, 0, 0, 0);
+    CHECK(session && WinHttpSetTimeouts(session, 0, 5000, 5000, 5000));
+    Net connection = WinHttpConnect(session, W("127.0.0.1"), port, 0);
+    Net r = WinHttpOpenRequest(connection, W("PUT"), W("/echo"), 0, 0, 0, 0);
+    CHECK(connection && r && WinHttpAddRequestHeaders(r, W("X-Kind: stream\r\n"), (u32)-1, 0x20000000));
+    CHECK(WinHttpSendRequest(r, 0, 0, "head", 4, 4 + 3 * 5000, 0));
+    static u8 part[5000];
+    for (u32 i = 0; i < sizeof part; ++i) part[i] = (u8)(i * 13);
+    for (u32 i = 0; i < 3; ++i) {
+        u32 written = 0;
+        CHECK(WinHttpWriteData(r, part, sizeof part, &written) && written == sizeof part);
+    }
+    CHECK(WinHttpReceiveResponse(r, 0));
+    u32 size = 0;
+    CHECK(!WinHttpQueryHeaders(r, 22, 0, 0, &size, 0) && GetLastError() == 122 && size > 40);
+    CHECK(size <= sizeof wide && WinHttpQueryHeaders(r, 22, 0, wide, &size, 0));
+    for (u32 i = 0; i < 17; ++i) CHECK(wide[i] == (u8)"HTTP/1.1 200 OK\r\n"[i]);
+    u32 code = 0, index = 0;
+    size = 4;
+    CHECK(WinHttpQueryHeaders(r, 0xffff | NUMBER, W("X-Seen-Length"), &code, &size, &index) && code == 15004 && index == 1);
+    u32 total;
+    TRY(http_read(r, &total));
+    CHECK(total == 15004 && same(body, "head", 4) && body[4 + 5000 + 7] == (u8)(7 * 13));
+    CHECK(WinHttpCloseHandle(r));
+    SAY("winhttp put 15004\n");
+
+    r = WinHttpOpenRequest(connection, W("GET"), W("/big/300000"), 0, 0, 0, 0);
+    CHECK(r && WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && WinHttpReceiveResponse(r, 0));
+    TRY(http_read(r, &total));
+    for (u32 i = 0; i < total; ++i) CHECK(body[i] == (u8)(i * 7 + 3));
+    CHECK(total == 300000 && WinHttpCloseHandle(r));
+    r = WinHttpOpenRequest(connection, W("POST"), W("/see-other"), 0, 0, 0, 0);
+    CHECK(r && WinHttpSendRequest(r, W("Content-Type: text/plain\r\n"), (u32)-1, "abc", 3, 3, 0) &&
+          WinHttpReceiveResponse(r, 0));
+    TRY(http_read(r, &total));
+    // 303 turns the POST into a GET that drops the body headers.
+    int typed = 0;
+    for (u32 i = 0; i + 12 <= total; ++i) if (same(body + i, "Content-Type", 12)) typed = 1;
+    CHECK(total > 0 && !typed && WinHttpCloseHandle(r));
+    // Redirects can be turned off per request.
+    r = WinHttpOpenRequest(connection, W("GET"), W("/redirect"), 0, 0, 0, 0);
+    u32 disable = 2;
+    CHECK(r && WinHttpSetOption(r, 63, &disable, 4) && WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) &&
+          WinHttpReceiveResponse(r, 0));
+    size = 4;
+    CHECK(WinHttpQueryHeaders(r, 19 | NUMBER, 0, &code, &size, 0) && code == 302 && WinHttpCloseHandle(r));
+    CHECK(WinHttpCloseHandle(connection));
+    connection = WinHttpConnect(session, W("127.0.0.1"), 1, 0);
+    r = WinHttpOpenRequest(connection, W("GET"), W("/"), 0, 0, 0, 0);
+    CHECK(r && !WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && GetLastError() == 12029);
+    CHECK(WinHttpCloseHandle(r) && WinHttpCloseHandle(connection) && WinHttpCloseHandle(session));
+    SAY("winhttp big see-other no-redirect refused\n");
+    return 0;
+}
+
+// A self-signed loopback certificate: rejected by default, accepted when
+// the caller ignores the unknown authority.
+static u32 https(void) {
+    Net session = InternetOpenW(W("transmute-fixture"), 1, 0, 0, 0);
+    CHECK(!InternetOpenUrlW(session, url("https", "localhost", port, "/hello"), 0, 0, 0, 0) &&
+          GetLastError() == 12045);
+    Net connection = InternetConnectW(session, W("localhost"), port, 0, 0, 3, 0, 0);
+    Net r = HttpOpenRequestW(connection, W("GET"), W("/chunked"), 0, 0, 0, SECURE, 0);
+    u32 flags = 0x100 | 0x1000 | 0x2000, total;
+    CHECK(r && InternetSetOptionW(r, 31, &flags, 4) && HttpSendRequestW(r, 0, 0, 0, 0) && status(r) == 200);
+    TRY(inet_read(r, &total));
+    CHECK(total == 5011 && checksum(body, 6) == checksum((const u8*)"alpha-", 6));
+    CHECK(InternetCloseHandle(r) && InternetCloseHandle(connection) && InternetCloseHandle(session));
+    SAY("wininet https 12045 5011\n");
+
+    session = WinHttpOpen(W("transmute-fixture"), 1, 0, 0, 0);
+    connection = WinHttpConnect(session, W("localhost"), port, 0);
+    r = WinHttpOpenRequest(connection, W("GET"), W("/hello"), 0, 0, 0, SECURE);
+    CHECK(r && !WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && GetLastError() == 12175 && WinHttpCloseHandle(r));
+    r = WinHttpOpenRequest(connection, W("GET"), W("/hello"), 0, 0, 0, SECURE);
+    CHECK(r && WinHttpSetOption(r, 31, &flags, 4) && WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) &&
+          WinHttpReceiveResponse(r, 0));
+    TRY(http_read(r, &total));
+    CHECK(total == 16 && same(body, "hello from host\n", 16));
+    CHECK(WinHttpCloseHandle(r) && WinHttpCloseHandle(connection) && WinHttpCloseHandle(session));
+    SAY("winhttp https 12175 16\n");
+    return 0;
+}
+
+// Private mode: nothing leaves the guest.
+static u32 isolated(void) {
+    Net session = InternetOpenW(W("transmute-fixture"), 1, 0, 0, 0);
+    CHECK(session);
+    CHECK(!InternetOpenUrlW(session, url("http", "127.0.0.1", port, "/hello"), 0, 0, 0, 0) && GetLastError() == 12029);
+    CHECK(!InternetOpenUrlW(session, W("http://example.invalid/"), 0, 0, 0, 0) && GetLastError() == 12007);
+    Net connection = InternetConnectW(session, W("example.invalid"), 0, 0, 0, 3, 0, 0);
+    Net r = HttpOpenRequestW(connection, W("GET"), W("/"), 0, 0, 0, SECURE, 0);
+    CHECK(r && !HttpSendRequestW(r, 0, 0, 0, 0) && GetLastError() == 12007);
+    u32 size = 4, code;
+    CHECK(!HttpQueryInfoW(r, 19 | NUMBER, &code, &size, 0) && GetLastError() == 12019);
+    CHECK(InternetCloseHandle(r) && InternetCloseHandle(connection) && InternetCloseHandle(session));
+    session = WinHttpOpen(W("transmute-fixture"), 0, 0, 0, 0);
+    connection = WinHttpConnect(session, W("localhost"), port, 0);
+    r = WinHttpOpenRequest(connection, W("GET"), W("/"), 0, 0, 0, 0);
+    CHECK(r && !WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && GetLastError() == 12029);
+    CHECK(!WinHttpReceiveResponse(r, 0) && GetLastError() == 12019);
+    CHECK(WinHttpCloseHandle(r) && WinHttpCloseHandle(connection) && WinHttpCloseHandle(session));
+    SAY("private 12029 12007\n");
+    return 0;
+}
+
+u32 entry(u32 tag, u32 phase, u32 server) {
+    CHECK(tag == 0x48545450);
+    CHECK(server && server < 65536);
+    port = (u16)server;
+    switch (phase) {
+    case 0: TRY(wininet()); break;
+    case 1: TRY(winhttp()); break;
+    case 2: TRY(https()); break;
+    case 3: TRY(isolated()); break;
+    default: return __LINE__;
+    }
+    return 0;
+}

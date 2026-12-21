@@ -1,0 +1,9 @@
+LIBRARY iphlpapi.dll
+EXPORTS
+    GetAdaptersAddresses
+    ConvertInterfaceIndexToLuid
+    ConvertInterfaceLuidToNameW
+    if_nametoindex
+    GetBestRoute2
+    GetIfTable2
+    FreeMibTable
