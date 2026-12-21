@@ -1197,3 +1197,21 @@ if(WIN64_NATIVE_APPS)
         set_tests_properties(win64_${app}_pairs_check PROPERTIES RUN_SERIAL TRUE TIMEOUT 250)
     endforeach()
 endif()
+
+# Broad Win32 GUI surface: owned behavioural fixtures, each run in both
+# engines by surface.py with an optional offscreen event script.
+foreach(library surface_user32 surface_gdi32)
+    win64_import_library(${library} "${gui_tests}")
+endforeach()
+set(surface_libs "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
+    "${guest_dir}/surface_user32.lib" "${guest_dir}/surface_gdi32.lib")
+function(win64_surface name expected)
+    win64_fixture(${name} SOURCE "${gui_tests}/${name}.c" SUBSYSTEM windows
+        LIBS ${surface_libs} HEADERS "${api_header}")
+    add_test(NAME win64_gui_${name} COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+        "$<TARGET_FILE:transmute-win64>" "${guest_dir}/${name}.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+        "${expected}" ${ARGN})
+    set_tests_properties(win64_gui_${name} PROPERTIES TIMEOUT 90)
+endfunction()
+win64_surface(popup "GUI popup menus OK" "class=#32768 command 201" "class=#32768 close"
+    "class=#32768 command 301" "class=#32768 command 402")

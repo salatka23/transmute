@@ -1,0 +1,22 @@
+LIBRARY USER32.dll
+EXPORTS
+    TrackPopupMenu
+    TrackPopupMenuEx
+    EndMenu
+    SetMenuDefaultItem
+    GetMenuDefaultItem
+    SetMenuInfo
+    GetMenuInfo
+    GetMenuCheckMarkDimensions
+    AppendMenuA
+    GetMenuStringA
+    GetMenuItemInfoA
+    SetMenuItemInfoA
+    InsertMenuA
+    ModifyMenuA
+    GetMenuState
+    GetMenuStringW
+    CreatePopupMenu
+    DestroyMenu
+    AppendMenuW
+    EnableMenuItem

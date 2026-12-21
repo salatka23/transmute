@@ -3900,6 +3900,61 @@ struct Gui::Impl {
         return bytes == sizeof(Va) ? old : Word(old);
     }
 
+    // TrackPopupMenu(Ex) runs a modal menu loop without host input. Only an
+    // explicit script entry for the menu class "#32768" can choose a command
+    // ("command ID") or dismiss the menu ("close"); anything else dismisses
+    // it at once, exactly as a click outside the menu would.
+    bool menu_active{};
+    Va popup_menu(Call& c, bool extended) {
+        const auto menu = c.arg(0);
+        const auto flags = Word(c.arg(1));
+        const auto owner = extended ? c.arg(4) : c.arg(5);
+        if (!menus.contains(menu)) return fail(c, 1401);
+        auto win = window(owner);
+        if (!win || win->destroying) return fail(c, 1400);
+        if (extended && c.arg(5) && c.memory.read<Word>(c.arg(5)) != 20) return fail(c, 87);
+        if (menu_active && !(flags & 1)) return fail(c, 1446); // ERROR_POPUP_ALREADY_ACTIVE
+        const bool notify = !(flags & 0x80), return_command = flags & 0x100;
+        struct Active {
+            bool& flag, old;
+            explicit Active(bool& f) : flag(f), old(f) { flag = true; }
+            ~Active() { flag = old; }
+        } active_menu(menu_active);
+        if (notify) {
+            send(c, win, 0x211, 1);            // WM_ENTERMENULOOP (TrackPopupMenu)
+            if (!win->destroying) send(c, win, 0x116, menu);       // WM_INITMENU
+            if (!win->destroying) send(c, win, 0x117, menu, 0);    // WM_INITMENUPOPUP
+        }
+        std::optional<Menus::Selection> chosen;
+        Word id{};
+        if (!commands.empty() && !staged) {
+            const auto& head = commands.front();
+            if (head.target == GuiCommand::Target::Class && head.class_name == u"#32768") {
+                if (head.message == close) commands.pop_front();
+                else if (head.message == command) {
+                    chosen = menus.select(menu, Word(head.wparam));
+                    if (chosen && chosen->enabled) {
+                        id = Word(head.wparam);
+                        commands.pop_front();
+                    } else chosen.reset();
+                }
+            }
+        }
+        if (notify && !win->destroying) {
+            if (chosen) send(c, win, 0x11f, id | 0x80000000u, chosen->menu); // WM_MENUSELECT, MF_MOUSESELECT
+            if (!win->destroying) send(c, win, 0x11f, 0xffff0000u, 0);        // menu closed
+            if (!win->destroying) send(c, win, 0x125, menu);                  // WM_UNINITMENUPOPUP
+            if (!win->destroying) send(c, win, 0x212, 1);                     // WM_EXITMENULOOP
+        }
+        if (return_command) return chosen ? id : 0;
+        if (chosen && !win->destroying) {
+            if (menus.style(chosen->menu) & 0x08000000u) // MNS_NOTIFYBYPOS: WM_MENUCOMMAND
+                post(c, win->hwnd, 0x126, chosen->position, chosen->menu);
+            else post(c, win->hwnd, command, id, 0);
+        }
+        return 1;
+    }
+
     Va invoke(std::string_view name, Call& c) {
         if (name == "GetDesktopWindow") return desktop::window;
         if (name == "IsWindowUnicode" && c.arg(0) == desktop::window) return 1;
@@ -3969,6 +4024,12 @@ struct Gui::Impl {
             catch (const MemoryFault&) { return fail(c, 998); }
         }
         if (auto result = theme::classic(name, c)) return *result;
+        if (name == "TrackPopupMenu" || name == "TrackPopupMenuEx") return popup_menu(c, name.ends_with("Ex"));
+        if (name == "EndMenu") return 1; // no menu stays open between calls
+        if (name == "GetMenuCheckMarkDimensions") {
+            constexpr Word side = 15; // SM_CXMENUCHECK and SM_CYMENUCHECK at 96 DPI
+            return side | (side << 16);
+        }
         if (auto result = menus.dispatch(name, c)) return *result;
         const bool drag = name.starts_with("ImageList_") && name.find("Drag") != name.npos;
         auto lookup = [this, drag](Va id) {
@@ -4492,7 +4553,8 @@ shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) 
 bool Gui::supports(std::string_view name) {
     if (Impl::dc_attribute(name) || name == "DrawEdge" || name == "DrawFrameControl") return true;
     constexpr std::string_view entries[]{
-        "GetMenu", "SetMenu", "GetSystemMenu", "DrawMenuBar",
+        "GetMenu", "SetMenu", "GetSystemMenu", "DrawMenuBar", "TrackPopupMenu", "TrackPopupMenuEx", "EndMenu",
+        "GetMenuCheckMarkDimensions",
         "TranslateAcceleratorW", "TranslateAcceleratorA", "SetKeyboardState",
         "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx",
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",

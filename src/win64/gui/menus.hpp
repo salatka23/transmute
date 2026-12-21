@@ -24,6 +24,10 @@ public:
     struct Action { Va popup; unsigned position; bool enabled; };
     std::optional<Action> action(Va menu, unsigned id) const;
     Va system_menu(Call& c,unsigned style);
+    // A command item anywhere in the tree, for a scripted popup selection.
+    struct Selection { Va menu; unsigned position; bool enabled; unsigned style; };
+    std::optional<Selection> select(Va menu, unsigned id) const;
+    unsigned style(Va menu) const;
 
 private:
     struct Impl;
