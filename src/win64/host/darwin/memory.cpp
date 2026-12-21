@@ -1,5 +1,6 @@
 #include "win64/memory.hpp"
 
+#include <arm_neon.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <sys/mman.h>
@@ -25,6 +26,26 @@ constexpr Va end_of_user_space = Va{1} << 47;
 constexpr Va page_mask = page_size - 1;
 constexpr Va host_page = 16384;
 constexpr Va host_mask = host_page - 1;
+
+// Copy one guest operand. Direct readers do not take a lock, so a naturally
+// aligned operand has to move in one host access on both sides. x86 processors
+// with AVX extend that guarantee to aligned 16-byte vectors, and LSE2 gives it
+// to Q registers. A library memcpy may split either copy.
+inline void copy_operand(void* dst, const void* src, std::size_t n) noexcept {
+    switch (n) {
+    case 1: std::memcpy(dst, src, 1); return;
+    case 2: std::memcpy(dst, src, 2); return;
+    case 4: std::memcpy(dst, src, 4); return;
+    case 8: std::memcpy(dst, src, 8); return;
+    case 16: {
+        uint8x16_t value;
+        asm volatile("ldr %q0, [%1]" : "=w"(value) : "r"(src) : "memory");
+        asm volatile("str %q0, [%1]" : : "w"(value), "r"(dst) : "memory");
+        return;
+    }
+    default: std::memcpy(dst, src, n);
+    }
+}
 
 // Guest VA [0, flat_span) lives at a constant host offset. Translated code
 // and lock-free C++ paths consult one table byte per 4 KiB guest page before
@@ -184,19 +205,19 @@ struct Backing {
             }
         }
         if (locked) {
-            std::memcpy(dst, ptr, n);
+            copy_operand(dst, ptr, n);
             return;
         }
         auto& fence = view->fence();
         const auto before = fence.stamp();
         if (!(before & 1)) {
-            std::memcpy(dst, ptr, n);
+            copy_operand(dst, ptr, n);
             std::atomic_thread_fence(std::memory_order_acquire);
             if (before == fence.stamp()) return;
         }
         // A writer raced the snapshot. Repeat the copy under its lease.
         std::lock_guard lock(fence);
-        std::memcpy(dst, ptr, n);
+        copy_operand(dst, ptr, n);
     }
 
     void write_view(std::byte* ptr, const void* src, std::size_t n, bool locked) {
@@ -208,7 +229,7 @@ struct Backing {
             if (first) std::memcpy(it->second.data(), bytes + (offset & ~page_mask), page_size);
             ptr = it->second.data() + (offset & page_mask);
         }
-        std::memcpy(ptr, src, n);
+        copy_operand(ptr, src, n);
         view->changed();
     }
 
@@ -307,7 +328,7 @@ struct Memory::Impl {
 
     // A direct pointer when one table lookup proves the whole access.
     // Direct copies keep x86 single-copy atomicity for naturally aligned
-    // 1, 2, 4 and 8 byte operands. In ordered mode a load is an acquire and
+    // 1, 2, 4, 8 and 16 byte operands. In ordered mode a load is an acquire and
     // a store a release, matching the TSO order of the inline JIT paths.
     void direct_load(void* dst, const std::byte* p, std::size_t size) const {
         const bool order = ordered.load(std::memory_order_relaxed);
@@ -320,7 +341,7 @@ struct Memory::Impl {
         case 8: if (!(a & 7)) { auto v = __atomic_load_n(reinterpret_cast<const std::uint64_t*>(p), mo); std::memcpy(dst, &v, 8); return; } break;
         default: break;
         }
-        std::memcpy(dst, p, size);
+        copy_operand(dst, p, size);
         if (order) std::atomic_thread_fence(std::memory_order_acquire);
     }
     void direct_store(std::byte* p, const void* src, std::size_t size) const {
@@ -335,7 +356,7 @@ struct Memory::Impl {
         default: break;
         }
         if (order) std::atomic_thread_fence(std::memory_order_release);
-        std::memcpy(p, src, size);
+        copy_operand(p, src, size);
     }
 
     std::byte* fast(Va address, std::size_t size, std::uint8_t need) const {
@@ -393,7 +414,7 @@ struct Memory::Impl {
         case 1:  std::memcpy(dst,src,1); break;
         case 4:  std::memcpy(dst,src,4); break;
         case 2:  std::memcpy(dst,src,2); break;
-        case 16: std::memcpy(dst,src,16); break;
+        case 16: copy_operand(dst,src,16); break;
         default: return false;
         }
         if constexpr (writing) {
@@ -473,7 +494,7 @@ struct Memory::Impl {
         auto* out = static_cast<std::byte*>(dst);
         transfer(address, size, access, [&](Page&, std::byte* bytes, std::size_t n, Backing& store) {
             if (store.view) store.read_view(bytes, out, n, locked);
-            else std::memcpy(out, bytes, n);
+            else copy_operand(out, bytes, n);
             out += n;
         });
     }
@@ -487,7 +508,7 @@ struct Memory::Impl {
         auto* in = static_cast<const std::byte*>(src);
         transfer(address, size, Write, [&](Page& page, std::byte* bytes, std::size_t n, Backing& store) {
             if (store.view) store.write_view(bytes, in, n, locked);
-            else std::memcpy(bytes, in, n);
+            else copy_operand(bytes, in, n);
             in += n;
             modified(page);
         });
