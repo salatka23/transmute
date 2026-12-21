@@ -369,7 +369,11 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
         // An impossible request must not weaken the existing protection.
         if (guard+page_size>t.cpu.gpr[Rsp] || guard+page_size>=stack.top ||
             (!reset && stack.exhausted)) {
-            if (!reset) c.error(87);
+            // The current guarantee is reported even when the request fails.
+            if (!reset) {
+                memory_.write(output,prior);
+                c.error(87);
+            }
             return 0;
         }
         memory_.protect(guard,page_size,Read|Write|Guard);
@@ -590,6 +594,8 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && kernel_core_export(service.library,name)) result = kernel_core_api(name,call,t);
     if (!result && shlwapi_text_export(service.library,name)) result = shlwapi_text_api(name,call);
     if (!result && kernel_extra_export(service.library,name)) result = kernel_extra_api(name,call,t);
+    if (!result && loader_export(service.library,name)) result = loader_api(name,call,t);
+    if (!result && nt_thread_export(service.library,name)) result = nt_thread_api(name,call,t);
     if (!result) result = system_extra_api(service.library,name,call,t);
     if (!result) result = app_api(service.library,name,call,t);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);

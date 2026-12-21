@@ -123,6 +123,7 @@ bool Runtime::system_export(Name library, Name name) {
         fiber_export(library,name) || security_export(library,name) || winrt_export(library,name) ||
         nt_string_export(library,name) || kernel_core_export(library,name) || shlwapi_text_export(library,name) ||
         kernel_extra_export(library,name) || system_extra_export(library,name) || app_export(library,name) ||
+        loader_export(library,name) || nt_thread_export(library,name) ||
         fallback_services::exported(library,name)) return true;
     if (crt_extra_export(library,name)) return true;
     if (cxx_support_export(library,name)) return true;

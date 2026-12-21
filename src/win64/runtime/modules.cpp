@@ -203,6 +203,7 @@ void Runtime::activate(GuestThread& t, Module& m) {
         notify(t,m,1);
         m.initialized = true;
         order_.push_back(m.base);
+        ldr_initialized(m);
     } catch (...) {
         m.activating = false;
         throw;
@@ -269,6 +270,8 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         mod.pinned = mod.initialized = true;
         modules_.emplace(base,std::move(mod));
         names_.emplace(name,base);
+        ldr_link(modules_.at(base));
+        ldr_initialized(modules_.at(base));
         native_resources(base,name);
         link(modules_.at(base));
         return base;
@@ -320,6 +323,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
     }
     auto& current = modules_.emplace(base,std::move(mod)).first->second;
     names_.emplace(name,base); // make exports visible during circular binding
+    ldr_link(current);
     try {
         // AssemblyRef is a metadata lookup. Check the mapped image before
         // allocating TLS, resolving dependencies or invoking any guest code.
@@ -338,6 +342,14 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
             memory_.write(base + tls->index_rva,current.tls_index);
             std::lock_guard tls_lock(tls_mutex_);
             for (auto teb : tebs_) setup_tls(teb,current);
+        }
+        // DONT_RESOLVE_DLL_REFERENCES maps the image without binding its
+        // imports or calling its entry point, as a plain LoadLibraryEx caller
+        // asked. The module counts as loaded so FreeLibrary releases it.
+        if (!main && !importer && (search_flags & 1)) {
+            link(current);
+            current.initialized = true;
+            return base;
         }
         // Leave delay IAT slots pointing to the image's own thunks. Its
         // helper decides when to load a DLL and how to handle absence.
@@ -512,8 +524,85 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
     return address;
 }
 
+namespace {
+// Doubly linked LIST_ENTRY operations on guest memory.
+void list_init(Memory& m, Va head) {
+    m.write(head,head);
+    m.write(head+8,head);
+}
+void list_append(Memory& m, Va head, Va link) {
+    const auto last = m.read<Va>(head+8);
+    m.write(link,head);
+    m.write(link+8,last);
+    m.write(last,link);
+    m.write(head+8,link);
+}
+void list_remove(Memory& m, Va link) {
+    const auto next = m.read<Va>(link), prior = m.read<Va>(link+8);
+    if (!next || !prior) return;
+    m.write(prior,next);
+    m.write(next+8,prior);
+    m.write(link,link);
+    m.write(link+8,link);
+}
+} // namespace
+
+// PEB->Ldr lists the modules in load, memory and initialization order with
+// x64 LDR_DATA_TABLE_ENTRY records. Programs and crash reporters walk them
+// directly; the records are rebuilt here and never read back.
+void Runtime::ldr_link(Module& m) {
+    if (!memory_.read<Va>(peb+0x18)) {
+        memory_.write<std::uint32_t>(loader_data,0x58);
+        memory_.write<std::uint8_t>(loader_data+4,1);
+        for (Va head : {loader_data+0x10,loader_data+0x20,loader_data+0x30}) list_init(memory_,head);
+        memory_.write(peb+0x18,loader_data);
+    }
+    const auto& path = m.path.empty() ? utf16(m.name) : m.path;
+    const auto base_name = path.substr(path.find_last_of(u"\\/")+1);
+    constexpr Va record = 0x140;
+    const auto bytes = record + (path.size() + base_name.size() + 2) * 2;
+    const auto entry = vm_.allocate(bytes,true);
+    m.ldr_entry = entry;
+    for (Va link : {entry,entry+0x10,entry+0x20,entry+0x70,entry+0xa0}) list_init(memory_,link);
+    list_append(memory_,loader_data+0x10,entry);
+    list_append(memory_,loader_data+0x20,entry+0x10);
+    const auto size = m.image ? m.image->size() : 0x10000u;
+    memory_.write(entry+0x30,m.base);
+    memory_.write(entry+0x38,m.image && m.image->entry_rva() ? m.base + m.image->entry_rva() : Va{});
+    memory_.write<std::uint32_t>(entry+0x40,static_cast<std::uint32_t>(size));
+    auto string = [&](Va at, Va buffer, const std::u16string& text) {
+        memory_.write(buffer,text.data(),text.size()*2);
+        memory_.write<std::uint16_t>(at,static_cast<std::uint16_t>(text.size()*2));
+        memory_.write<std::uint16_t>(at+2,static_cast<std::uint16_t>(text.size()*2+2));
+        memory_.write(at+8,buffer);
+    };
+    string(entry+0x48,entry+record,path);
+    string(entry+0x58,entry+record+(path.size()+1)*2,base_name);
+    const bool dll = !m.image || m.image->is_dll();
+    memory_.write<std::uint32_t>(entry+0x68,dll ? 0x4u : 0u); // LDRP_IMAGE_DLL
+    memory_.write<std::uint16_t>(entry+0x6c,0xffff);
+    memory_.write<std::uint16_t>(entry+0x6e,m.tls_index < static_tls_.size() ? 0xffff : 0);
+    memory_.write(entry+0xf8,m.image ? m.image->preferred_base() : m.base);
+    memory_.write<std::uint32_t>(entry+0x114,1);
+}
+
+void Runtime::ldr_initialized(Module& m) {
+    if (!m.ldr_entry) return;
+    memory_.write<std::uint32_t>(m.ldr_entry+0x68,memory_.read<std::uint32_t>(m.ldr_entry+0x68) | 0x80000);
+    memory_.write<std::uint16_t>(m.ldr_entry+0x6e,m.tls_index < static_tls_.size() ? 0xffff : 0);
+    if (m.image && !m.image->is_dll()) return; // the EXE is not in initialization order
+    list_append(memory_,loader_data+0x30,m.ldr_entry+0x20);
+}
+
+void Runtime::ldr_unlink(Module& m) {
+    if (!m.ldr_entry) return;
+    for (Va link : {m.ldr_entry,m.ldr_entry+0x10,m.ldr_entry+0x20}) list_remove(memory_,link);
+    vm_.release(std::exchange(m.ldr_entry,Va{}));
+}
+
 void Runtime::discard_module(Va base) {
     auto& m = modules_.at(base);
+    ldr_unlink(m);
     if (m.tls_index < static_tls_.size()) {
         for (const auto& [teb,storage] : m.tls_storage) {
             memory_.write<Va>(teb + 0x3000 + 8ull * m.tls_index,0);
@@ -727,6 +816,115 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
             c.error(193);
         }
         return 0;
+    }
+    return std::nullopt;
+}
+
+} // namespace transmute::win64
+
+namespace transmute::win64 {
+namespace {
+constexpr std::string_view loader_names[]{
+    "LdrLoadDll","LdrUnloadDll","LdrGetDllHandle","LdrGetProcedureAddress","LdrFindEntryForAddress",
+    "LdrLockLoaderLock","LdrUnlockLoaderLock","LdrRegisterDllNotification","LdrUnregisterDllNotification",
+    "RtlAcquirePebLock","RtlReleasePebLock","RtlDllShutdownInProgress","NtTerminateProcess","ZwTerminateProcess",
+};
+} // namespace
+
+bool Runtime::loader_export(std::string_view library, std::string_view name) {
+    return library == "ntdll.dll" && std::ranges::find(loader_names,name) != std::end(loader_names);
+}
+
+// The native loader interface over the same module table as LoadLibrary.
+// Loader-lock and DLL-notification calls succeed; notifications are not
+// delivered, which Windows also permits for a callback registered late.
+std::optional<Va> Runtime::loader_api(std::string_view name, Call& c, GuestThread& t) {
+    constexpr Va dll_not_found = 0xc0000135, procedure_not_found = 0xc000007a, ordinal_not_found = 0xc0000138,
+                 invalid_parameter = 0xc000000d, no_more_entries = 0x8000001a, access_violation = 0xc0000005;
+    auto& m = c.memory;
+    auto counted = [&](Va string) {
+        // UNICODE_STRING: byte length, capacity, buffer.
+        const auto bytes = m.read<std::uint16_t>(string);
+        std::u16string text(bytes / 2, u'\0');
+        if (bytes) m.read(m.read<Va>(string + 8), text.data(), bytes & ~1u);
+        return text;
+    };
+    try {
+        if (name == "LdrLoadDll" || name == "LdrGetDllHandle") {
+            if (!c.arg(2) || !c.arg(3)) return invalid_parameter;
+            const auto file = utf8(counted(c.arg(2)));
+            Va base{};
+            if (name == "LdrLoadDll") {
+                try { base = load(t,file,false,false,0); }
+                catch (const LoadError&) { collect_modules(t); }
+                catch (const PeError&) { collect_modules(t); return Va{0xc000007b}; }
+            } else base = lookup(file);
+            if (!base) return dll_not_found;
+            m.write(c.arg(3),base);
+            return 0;
+        }
+        if (name == "LdrUnloadDll") return unload(t,c.arg(0)) ? 0 : dll_not_found;
+        if (name == "LdrGetProcedureAddress") {
+            std::string symbol;
+            if (c.arg(1)) {
+                const auto bytes = m.read<std::uint16_t>(c.arg(1));
+                symbol.resize(bytes);
+                if (bytes) m.read(m.read<Va>(c.arg(1) + 8), symbol.data(), bytes);
+            }
+            if (!c.arg(3) || (symbol.empty() && !c.arg(2))) return invalid_parameter;
+            const auto address = resolve(t,c.arg(0),symbol,symbol.empty() ? unsigned(c.arg(2)) : 0,false);
+            if (!address) {
+                std::lock_guard lock(modules_mutex_);
+                if (!modules_.contains(c.arg(0))) return dll_not_found;
+                return symbol.empty() ? ordinal_not_found : procedure_not_found;
+            }
+            m.write(c.arg(3),address);
+            return 0;
+        }
+        if (name == "LdrFindEntryForAddress") {
+            std::lock_guard lock(modules_mutex_);
+            for (const auto& [base,module] : modules_) {
+                const Va size = module.image ? module.image->size() : 0x10000;
+                if (c.arg(0) >= base && c.arg(0) - base < size && module.ldr_entry) {
+                    m.write(c.arg(1),module.ldr_entry);
+                    return 0;
+                }
+            }
+            return no_more_entries;
+        }
+        if (name == "LdrLockLoaderLock") {
+            // (flags, disposition, cookie). Disposition 1: acquired.
+            if (std::uint32_t(c.arg(0)) & ~3u) return invalid_parameter;
+            if (c.arg(1)) m.write<std::uint32_t>(c.arg(1),1);
+            if (c.arg(2)) m.write<Va>(c.arg(2),0x10000000ull | c.thread_id());
+            return 0;
+        }
+        if (name == "LdrUnlockLoaderLock") return std::uint32_t(c.arg(0)) & ~1u ? invalid_parameter : 0;
+        if (name == "LdrRegisterDllNotification") {
+            if (std::uint32_t(c.arg(0)) || !c.arg(1) || !c.arg(3)) return invalid_parameter;
+            m.write<Va>(c.arg(3),c.arg(1));
+            return 0;
+        }
+        if (name == "LdrUnregisterDllNotification") return c.arg(0) ? 0 : invalid_parameter;
+        if (name == "RtlAcquirePebLock" || name == "RtlReleasePebLock") return 0;
+        if (name == "RtlDllShutdownInProgress") return 0;
+        if (name == "NtTerminateProcess" || name == "ZwTerminateProcess") {
+            const auto handle = c.arg(0);
+            if (handle == UINT64_MAX) {
+                exit_process(t,std::uint32_t(c.arg(1)),true);
+                return 0;
+            }
+            // A null handle ends the other threads of this process; they
+            // finish with the process, so nothing is done early here.
+            if (!handle) return 0;
+            const std::array<Va,2> args{handle,c.arg(1)};
+            Call proxy(m,args);
+            if (process_.dispatch("TerminateProcess",proxy).value_or(0)) return 0;
+            const auto error = proxy.error();
+            return error == 6 ? 0xc0000008u : error == 5 ? 0xc0000022u : 0xc0000001u;
+        }
+    } catch (const MemoryFault&) {
+        return access_violation;
     }
     return std::nullopt;
 }

@@ -118,7 +118,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_jpeg.cpp src/win64/host/darwin/wic.mm
     src/win64/runtime/com_marshal.cpp src/win64/runtime/com_operations.cpp
     src/win64/runtime/com_native.cpp src/win64/runtime/com_stream.cpp src/win64/runtime/com_persist.cpp
-    src/win64/runtime/process.cpp src/win64/runtime/jobs.cpp src/win64/runtime/toolhelp.cpp src/win64/runtime/psapi.cpp
+    src/win64/runtime/process.cpp src/win64/runtime/jobs.cpp src/win64/runtime/nt_thread.cpp src/win64/runtime/toolhelp.cpp src/win64/runtime/psapi.cpp
     src/win64/host/darwin/process.cpp src/win64/runtime/named_pipes.cpp
     src/win64/runtime/nt_io.cpp
     src/win64/runtime/console.cpp

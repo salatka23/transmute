@@ -120,6 +120,7 @@ private:
         // Explicit LoadLibrary references are independent of IAT edges.
         unsigned references{}, tls_index{512};
         bool pinned{}, initialized{}, activating{}, detaching{}, managed_only{};
+        Va ldr_entry{}; // LDR_DATA_TABLE_ENTRY in guest memory
         std::vector<Va> dependencies;
         std::map<Va,Va> tls_storage; // TEB -> original allocation, before alignment
         std::map<std::string,Va,std::less<>> symbols;
@@ -188,6 +189,10 @@ private:
     static constexpr Va peb = 0x7ff00000;
     static constexpr Va parameters = peb + 0x1000;
     static constexpr Va process_strings = peb + 0x2000;
+    static constexpr Va loader_data = peb + 0xf00; // PEB_LDR_DATA, after the PEB
+    void ldr_link(Module& m);
+    void ldr_initialized(Module& m);
+    void ldr_unlink(Module& m);
     Va command_w_{}, command_a_{};
     std::u16string image_name_;
     std::mutex exception_mutex_;
@@ -309,6 +314,10 @@ private:
     std::optional<Va> profile_api(std::string_view name, Call& call);
     static bool security_export(std::string_view library, std::string_view name);
     static bool kernel_extra_export(std::string_view library, std::string_view name);
+    static bool loader_export(std::string_view library, std::string_view name);
+    static bool nt_thread_export(std::string_view library, std::string_view name);
+    std::optional<Va> nt_thread_api(std::string_view name, Call& call, GuestThread& thread);
+    std::optional<Va> loader_api(std::string_view name, Call& call, GuestThread& thread);
     static bool system_extra_export(std::string_view library, std::string_view name);
     static bool app_export(std::string_view library, std::string_view name);
     std::optional<Va> app_api(std::string_view library, std::string_view name, Call& call, GuestThread& thread);

@@ -45,7 +45,8 @@ T number(Bytes bytes, std::size_t offset = 0) {
 unsigned section_rights(const pe::PeSection& s) {
     const auto flags = s.characteristics;
     unsigned rights = None;
-    if (flags & 0x20000000) rights |= Execute;
+    // x64 page tables cannot express execute-only pages: code is readable.
+    if (flags & 0x20000000) rights |= Read | Execute;
     if (flags & 0x40000000) rights |= Read;
     if (flags & 0x80000000) rights |= Read | Write;
     return rights;
@@ -210,12 +211,16 @@ void PeReader::headers() {
         fail("invalid directory count");
     if (!contains(h_.size_of_headers, opt + opt_size, h_.sections.size() * 40))
         fail("section table exceeds headers");
-    if (h_.size_of_image > max_image || h_.size_of_image % h_.section_alignment ||
+    // Windows rounds SizeOfImage up to the section alignment and accepts
+    // headers that do not end on a file-alignment boundary.
+    if (h_.size_of_image > max_image || !h_.size_of_image ||
+        !std::has_single_bit(h_.section_alignment) ||
         !std::has_single_bit(h_.file_alignment) || h_.file_alignment > 65536 ||
-        h_.file_alignment > h_.section_alignment || h_.size_of_headers % h_.file_alignment ||
+        h_.file_alignment > h_.section_alignment ||
         (h_.section_alignment < page_size ? h_.file_alignment != h_.section_alignment
                                           : h_.file_alignment < 512))
         fail("invalid image or file alignment");
+    h_.size_of_image = (h_.size_of_image + h_.section_alignment - 1) & ~(h_.section_alignment - 1);
 
     image_.size_ = (h_.size_of_image + page_size - 1) & ~(page_size - 1);
     check_base(h_.image_base, image_.size_);
