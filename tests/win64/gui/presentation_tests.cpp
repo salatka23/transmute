@@ -80,7 +80,7 @@ struct App {
         static constexpr char16_t title[] = u"Owned \u03a9";
         memory.write(address+128,title,sizeof(title));
         const auto id = (*this)("CreateWindowExW",{0,atom,parent?0:address+128,
-            parent?0x50000000u:0x10000000u,Word(x),Word(y),Word(width),Word(height),parent,0,0,0});
+            parent?0x50000000u:0x90000000u,Word(x),Word(y),Word(width),Word(height),parent,0,0,0});
         check(id!=0,"create guest window");
         return id;
     }

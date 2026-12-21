@@ -66,7 +66,7 @@ def add_survey_cases():
         "gzdoom-ddraw": ("survey/gzdoom", "gzdoom.exe", [*doom, "+fullscreen", "0"], 120, False),
         "gzdoom-ddraw-full": ("survey/gzdoom", "gzdoom.exe", [*doom, "+fullscreen", "1"], 120, False),
         "vlc-ddraw": ("census/vlc/vlc-3.0.21", "vlc.exe", ["-I", "dummy", "--dummy-quiet", "--no-audio", "--vout",
-            "directdraw", "--no-video-deco", "--play-and-exit", "C:\\Temp\\bars.y4m", "vlc://quit"], 90, False),
+            "directdraw", "--play-and-exit", "C:\\Temp\\bars.y4m", "vlc://quit"], 90, False),
         "hugo": ("survey/hugo", "hugo.exe", ["version"], 60, False),
         "dot": ("survey/graphviz/Graphviz-12.2.1-win64", "bin/dot.exe", ["-Tsvg", "C:\\Temp\\g.dot"], 60, False),
         "python313": ("survey/python313", "python.exe", ["-c", py], 60, False),
