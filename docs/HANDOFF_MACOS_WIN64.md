@@ -215,7 +215,9 @@ ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on
   The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
 - **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 237 units, about 85 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
 
-Current baseline, after the Win32 core work on `feat/win32-core`: WinRT strings, activation-context lookups, NT counted strings and SIDs, WinEvent hooks, shlwapi text, URL and path services, `SHGetDesktopFolder`, bind contexts and the running object table, RPC UUIDs, UTF-7, and the runner-fault fixes below. All 338 programs, two workers:
+Current baseline, with all of the above merged (Win32 core, built-in Direct3D 9, the real-app blockers, and the Vulkan window-system exports): 222 programs load (116 do not) with 605 units: 90 clean, 137 skipped, 110 failed, 152 stopped at a missing service, 114 crashed and 2 timed out; 4,368,947 checks executed and 498,977 failed. Wine's vulkan unit now runs 1,208 checks instead of stopping at `vkCreateWin32SurfaceKHR`, and `d3d9_test` runs all four units to the end.
+
+Baseline after the Win32 core work on `feat/win32-core` alone: WinRT strings, activation-context lookups, NT counted strings and SIDs, WinEvent hooks, shlwapi text, URL and path services, `SHGetDesktopFolder`, bind contexts and the running object table, RPC UUIDs, UTF-7, and the runner-fault fixes below. All 338 programs, two workers:
 
 - **117 programs do not load** (was 119; mlang and shlwapi now load). The largest remaining gaps are d3d9 16, msvfw32 7, mfplat 6, msdmo 6, dxva2 5, mf 5, d3dcompiler_47 4, ddraw 4, odbccp32 4, d3d10 3 and d3d10_1 3.
 - **The other 221 programs have 601 units** (the previous baseline is in brackets):
@@ -676,6 +678,8 @@ Results at the head of the branch. "Before" is the first blocker on `main` at `d
 | MPC-HC | new | `Direct3DCreate9Ex` (graphics worker) |
 | DB Browser for SQLite | new | Qt's worker-thread event dispatcher creates a window, which fails with 1444 because the GUI is single-threaded |
 | Ditto | new | `QueryActCtxW` (activation context worker) |
+
+After merging with the Win32 core and Direct3D 9 work, the programs that waited on those moved on: WinMerge still stops at `oleaut32!LoadTypeLib`; Double Commander (6 windows, 3 paints) now stops at `shell32!SHGetFolderLocation`; Ditto at `oleaut32` ordinal 184; MPC-HC gets past `Direct3DCreate9Ex` and stops at `gdi32!GetTextCharsetInfo`. git, ninja, gh, Hugo, Python 3.13, CMake, pandoc and Notepad4 still exit 0.
 
 Games, from `artifacts/win64/games/run/P/Apps` cloned into a scratch prefix:
 
