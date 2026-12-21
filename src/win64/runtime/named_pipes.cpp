@@ -68,7 +68,11 @@ Word attributes(Call& c,unsigned index) {
     if (!address) return 0;
     check(c.memory,address,24,Read);
     if (c.memory.read<Word>(address) < 24) throw FileError(87,"pipe SECURITY_ATTRIBUTES");
-    if (c.memory.read<Va>(address+8)) throw FileError(50,"custom pipe ACL unsupported");
+    // Every guest object belongs to the one guest account, so a supplied
+    // descriptor only has to be well formed; it grants nothing further.
+    if (const auto descriptor = c.memory.read<Va>(address+8);
+        descriptor && c.memory.read<std::uint8_t>(descriptor) != 1)
+        throw FileError(1338,"invalid pipe security descriptor");
     return c.memory.read<Word>(address+16) ? 1 : 0;
 }
 

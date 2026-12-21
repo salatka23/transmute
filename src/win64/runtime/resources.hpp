@@ -5,6 +5,8 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
+#include <variant>
 
 namespace transmute::win64 {
 
@@ -30,6 +32,11 @@ public:
     bool free_datafile(VirtualMemory& vm, Va handle);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
+    // EnumResourceTypes/Names/Languages: the keys one level below the
+    // given type (and name). Returns a Win32 error code on failure.
+    using Listed = std::variant<std::uint32_t, std::u16string>;
+    unsigned list(Call& call, Va module, Va type, Va name, unsigned depth, bool wide,
+                  std::vector<Listed>& keys);
 
 private:
     struct Image {

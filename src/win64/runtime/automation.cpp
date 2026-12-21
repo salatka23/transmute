@@ -24,6 +24,7 @@ unsigned reference(Call& c,Va self,unsigned slot) {
 bool Automation::supports(std::string_view name) {
     constexpr std::string_view api[]{
         "SysAllocString","SysAllocStringLen","SysAllocStringByteLen","SysFreeString",
+        "SysReAllocString","SysReAllocStringLen",
         "SysStringLen","SysStringByteLen","VariantInit","VariantCopy","VariantCopyInd","VariantClear","PropVariantClear",
         "VariantChangeType","VariantChangeTypeEx","DispGetParam","DispGetIDsOfNames","DispInvoke",
         "CreateDispTypeInfo","CreateStdDispatch","CreateErrorInfo","SetErrorInfo","GetErrorInfo",
@@ -181,6 +182,18 @@ std::optional<Va> Automation::dispatch(std::string_view name,Call& c,Va teb) try
         if (name=="SysAllocString" && !p) return 0;
         const Va n=name=="SysAllocString" ? c.wide(p,1<<24).size() : static_cast<unsigned>(c.arg(1));
         return alloc_string(m,p,name=="SysAllocStringByteLen" ? n : 2*n);
+    }
+    if (name=="SysReAllocString" || name=="SysReAllocStringLen") {
+        // The source may lie inside the old string: copy before freeing.
+        if (!p) return 0;
+        const auto source=c.arg(1);
+        if (name=="SysReAllocString" && !source) return 0;
+        const Va n=name=="SysReAllocString" ? c.wide(source,1<<24).size() : static_cast<unsigned>(c.arg(2));
+        const auto fresh=alloc_string(m,source,2*n);
+        if (!fresh) return 0;
+        free_string(m,m.read<Va>(p));
+        m.write<Va>(p,fresh);
+        return 1;
     }
     if (name=="SysFreeString") { free_string(m,p); return 0; }
     if (name=="SysStringLen" || name=="SysStringByteLen")

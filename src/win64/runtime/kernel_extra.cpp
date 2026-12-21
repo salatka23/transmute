@@ -1,0 +1,553 @@
+// Smaller kernel32 services from the Microsoft Learn reference: resource
+// enumeration, SearchPath, same-process memory access, volume enumeration,
+// activation contexts, thread locales, string folding and heap queries.
+// Privileged operations (system time, volume labels) fail as they do for
+// a standard user; nothing here changes host state outside the prefix.
+#include "win64/runtime/runtime.hpp"
+#include "win64/runtime/files.hpp"
+#include "win64/runtime/locale.hpp"
+#include "win64/runtime/process.hpp"
+#include "win64/gui/message_acp.hpp"
+
+#include <CoreFoundation/CoreFoundation.h>
+
+#include <algorithm>
+#include <cstring>
+#include <array>
+#include <map>
+#include <mutex>
+#include <set>
+#include <vector>
+
+namespace transmute::win64 {
+namespace {
+
+using Name = std::string_view;
+using Text = std::u16string;
+
+struct Fail { unsigned code; };
+
+constexpr Name extra_names[]{
+    "EnumResourceTypesW","EnumResourceTypesA","EnumResourceTypesExW","EnumResourceTypesExA",
+    "EnumResourceNamesW","EnumResourceNamesA","EnumResourceNamesExW","EnumResourceNamesExA",
+    "EnumResourceLanguagesW","EnumResourceLanguagesA","EnumResourceLanguagesExW","EnumResourceLanguagesExA",
+    "SearchPathW","SearchPathA","SetSearchPathMode","NeedCurrentDirectoryForExePathW",
+    "NeedCurrentDirectoryForExePathA","ReadProcessMemory","WriteProcessMemory","VirtualLock",
+    "GetSystemTimeAdjustment","SetSystemTimeAdjustment","SetSystemTime","SetLocalTime",
+    "SetThreadLocale","GetThreadLocale","HeapCompact","HeapQueryInformation","HeapSummary",
+    "FoldStringW","FoldStringA",
+    "FindFirstVolumeW","FindNextVolumeW","FindVolumeClose","GetVolumeNameForVolumeMountPointW",
+    "GetVolumePathNamesForVolumeNameW","SetVolumeLabelW","SetVolumeLabelA",
+    "GetProcessIoCounters","GetProcessWorkingSetSize","GetProcessWorkingSetSizeEx",
+    "SetProcessWorkingSetSize","SetProcessWorkingSetSizeEx","GlobalFlags",
+    "CreateActCtxW","CreateActCtxA","ActivateActCtx","DeactivateActCtx","ReleaseActCtx","AddRefActCtx",
+    "GetCurrentActCtx","ZombifyActCtx",
+};
+
+constexpr char16_t volume_name[] = u"\\\\?\\Volume{5452414e-534d-5554-4500-000000000001}\\";
+constexpr Va volume_find_handle = 0x7e5a0001;
+
+Text lower(Text text) {
+    for (auto& c : text) if (c >= u'A' && c <= u'Z') c += 32;
+    return text;
+}
+
+std::mutex extra_mutex;
+std::map<Va,unsigned> thread_locales; // TEB -> LCID
+unsigned search_mode = 0;             // BASE_SEARCH_PATH_* flags
+std::set<Va> open_volume_finds;
+struct ActivationContext { unsigned references = 1; };
+std::map<Va,ActivationContext> contexts;
+Va next_context = 0x7e5b0000;
+std::map<Va,std::vector<Va>> activation_stacks; // TEB -> active contexts
+Va next_cookie = 1;
+
+// Digits of the Unicode Nd ranges whose zero is at a multiple of 16 plus
+// 0 or 6, which covers the scripts NLS folds with MAP_FOLDDIGITS.
+char16_t fold_digit(char16_t c) {
+    static constexpr char16_t zeros[]{0x0660,0x06f0,0x07c0,0x0966,0x09e6,0x0a66,0x0ae6,0x0b66,0x0be6,
+                                      0x0c66,0x0ce6,0x0d66,0x0e50,0x0ed0,0x0f20,0x1040,0x17e0,0x1810,
+                                      0xff10};
+    for (auto zero : zeros) if (c >= zero && c < zero+10) return u'0'+(c-zero);
+    if (c >= 0x2070 && c <= 0x2079 && c != 0x2071 && c != 0x2072 && c != 0x2073) return u'0'+(c-0x2070);
+    if (c == 0x00b9) return u'1';
+    if (c == 0x00b2) return u'2';
+    if (c == 0x00b3) return u'3';
+    if (c >= 0x2080 && c <= 0x2089) return u'0'+(c-0x2080);
+    return c;
+}
+
+Text normalize(const Text& text, CFStringNormalizationForm form) {
+    CFMutableStringRef s = CFStringCreateMutable(nullptr,0);
+    CFStringAppendCharacters(s,reinterpret_cast<const UniChar*>(text.data()),static_cast<CFIndex>(text.size()));
+    CFStringNormalize(s,form);
+    Text out(static_cast<std::size_t>(CFStringGetLength(s)),0);
+    CFStringGetCharacters(s,CFRangeMake(0,CFStringGetLength(s)),reinterpret_cast<UniChar*>(out.data()));
+    CFRelease(s);
+    return out;
+}
+
+// VS_VERSIONINFO node: wLength, wValueLength, wType, key, padding, value,
+// padding, children ([MS] "VS_VERSIONINFO structure" and its children).
+std::vector<std::uint8_t> version_block(std::u16string_view key, const std::vector<std::uint8_t>& value,
+                                        bool text, const std::vector<std::vector<std::uint8_t>>& children) {
+    std::vector<std::uint8_t> out(6);
+    auto align = [&] { while (out.size() % 4) out.push_back(0); };
+    for (auto ch : key) { out.push_back(static_cast<std::uint8_t>(ch)); out.push_back(static_cast<std::uint8_t>(ch >> 8)); }
+    out.push_back(0); out.push_back(0);
+    align();
+    out.insert(out.end(),value.begin(),value.end());
+    for (const auto& child : children) { align(); out.insert(out.end(),child.begin(),child.end()); }
+    const auto length = static_cast<std::uint16_t>(out.size());
+    const auto value_length = static_cast<std::uint16_t>(text ? value.size()/2 : value.size());
+    out[0] = static_cast<std::uint8_t>(length); out[1] = static_cast<std::uint8_t>(length >> 8);
+    out[2] = static_cast<std::uint8_t>(value_length); out[3] = static_cast<std::uint8_t>(value_length >> 8);
+    out[4] = text ? 1 : 0; out[5] = 0;
+    return out;
+}
+
+std::vector<std::uint8_t> wide_bytes(std::u16string_view text) {
+    std::vector<std::uint8_t> out;
+    for (auto ch : text) { out.push_back(static_cast<std::uint8_t>(ch)); out.push_back(static_cast<std::uint8_t>(ch >> 8)); }
+    out.push_back(0); out.push_back(0);
+    return out;
+}
+
+} // namespace
+
+// Built-in system modules have no image. Give each a resource section with
+// a version resource so FindResource/GetFileVersionInfo callers can check
+// the version of the implementation they talk to. The strings identify the
+// clean-room runtime; they do not reproduce any vendor's resource text.
+void Runtime::native_resources(Va base, std::string_view name) {
+    constexpr std::uint32_t rva = 0x1000, span = 0x3000;
+    const bool comctl = name == "comctl32.dll";
+    const std::uint32_t major = comctl ? 6 : 10, minor = comctl ? 10 : 0, build = 19041, patch = 1;
+    std::u16string version = utf16(std::to_string(major) + "." + std::to_string(minor) + "." +
+                                   std::to_string(build) + "." + std::to_string(patch));
+    std::vector<std::uint8_t> fixed;
+    auto put = [&](std::uint32_t v) { for (unsigned b = 0; b < 4; ++b) fixed.push_back(static_cast<std::uint8_t>(v >> (8*b))); };
+    for (auto v : {0xfeef04bdu,0x00010000u,(major << 16) | minor,(build << 16) | patch,(major << 16) | minor,
+                   (build << 16) | patch,0x3fu,0u,0x40004u,2u,0u,0u,0u}) put(v);
+    const auto file = utf16(std::string(name));
+    std::vector<std::vector<std::uint8_t>> strings;
+    for (auto [key, value] : std::initializer_list<std::pair<std::u16string_view,std::u16string>>{
+             {u"CompanyName",u"Transmute"},{u"FileDescription",file + u" (Transmute runtime)"},
+             {u"FileVersion",version},{u"InternalName",file},{u"OriginalFilename",file},
+             {u"ProductName",u"Transmute Win64 runtime"},{u"ProductVersion",version}})
+        strings.push_back(version_block(key,wide_bytes(value),true,{}));
+    const auto table = version_block(u"040904B0",{},true,strings);
+    const auto string_info = version_block(u"StringFileInfo",{},true,{table});
+    const auto translation = version_block(u"Translation",{0x09,0x04,0xb0,0x04},false,{});
+    const auto var_info = version_block(u"VarFileInfo",{},true,{translation});
+    const auto info = version_block(u"VS_VERSION_INFO",fixed,false,{string_info,var_info});
+    // Root (RT_VERSION) -> name 1 -> language 0x409 -> data entry -> data.
+    std::vector<std::uint8_t> tree(88,0);
+    auto put32 = [&](std::size_t at, std::uint32_t v) { std::memcpy(tree.data()+at,&v,4); };
+    auto directory = [&](std::size_t at, std::uint32_t id, std::uint32_t target) {
+        tree[at+14] = 1; // one ID entry
+        put32(at+16,id);
+        put32(at+20,target);
+    };
+    directory(0,16,0x80000000u | 24);
+    directory(24,1,0x80000000u | 48);
+    directory(48,0x409,72);
+    put32(72,rva+88);
+    put32(76,static_cast<std::uint32_t>(info.size()));
+    tree.insert(tree.end(),info.begin(),info.end());
+    if (tree.size() > span-rva) return;
+    memory_.map(base,span,Read | Write);
+    memory_.write(base+rva,tree.data(),tree.size());
+    memory_.protect(base,span,Read);
+    resources_.set_image(base,PeDirectory{rva,static_cast<std::uint32_t>(tree.size())});
+}
+
+bool Runtime::kernel_extra_export(std::string_view library, std::string_view name) {
+    return (library == "kernel32.dll" || library == "kernelbase.dll") &&
+           std::ranges::find(extra_names,name) != std::end(extra_names);
+}
+
+std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, GuestThread& t) {
+    if (std::ranges::find(extra_names,name) == std::end(extra_names)) return std::nullopt;
+    auto& m = c.memory;
+    const bool wide = !name.ends_with('A');
+    auto text = [&](Va address) -> Text {
+        if (!address) return {};
+        return wide ? c.wide(address) : acp::decode(c.narrow(address));
+    };
+    // Writes a terminated string if it fits; returns the length without the
+    // terminator, or the needed size including it, as SearchPath does.
+    auto store = [&](Va buffer, unsigned capacity, const Text& value) -> Va {
+        if (wide) {
+            if (capacity <= value.size() || !buffer) return value.size()+1;
+            m.write(buffer,value.c_str(),2*(value.size()+1));
+            return value.size();
+        }
+        const auto bytes = acp::encode(value);
+        if (capacity <= bytes.size() || !buffer) return bytes.size()+1;
+        m.write(buffer,bytes.c_str(),bytes.size()+1);
+        return bytes.size();
+    };
+    auto exists = [&](const Text& path) -> std::optional<FileInfo> {
+        try { return files_.info(path); } catch (const FileError&) { return std::nullopt; }
+    };
+    auto self = [&](Va handle) {
+        if (handle == ~Va{}) return true;
+        const std::array<Va,1> args{handle};
+        Call proxy(memory_,args);
+        return process_.dispatch("GetProcessId",proxy).value_or(0) == ProcessApi::current_id();
+    };
+
+    try {
+        if (name.starts_with("EnumResource")) {
+            const bool types = name.starts_with("EnumResourceTypes");
+            const bool languages = name.starts_with("EnumResourceLanguages");
+            const unsigned depth = types ? 0 : languages ? 2 : 1;
+            const auto module = c.arg(0);
+            const Va type = depth ? c.arg(1) : 0;
+            const Va resource = depth == 2 ? c.arg(2) : 0;
+            const auto proc = c.arg(depth+1);
+            const auto param = c.arg(depth+2);
+            if (!proc) throw Fail{998};
+            std::vector<ResourceApi::Listed> keys;
+            if (auto error = resources_.list(c,module,type,resource,depth,wide,keys)) throw Fail{error};
+            if (keys.empty()) throw Fail{1812};
+            // Named keys are passed as strings that live for the callback.
+            std::size_t bytes = 16;
+            for (const auto& key : keys)
+                if (auto s = std::get_if<Text>(&key)) bytes += 2*(s->size()+1)*(wide ? 1 : 2)+8;
+            auto strings = scratch(bytes);
+            Va at = strings.address;
+            std::vector<Va> values;
+            for (const auto& key : keys) {
+                if (auto id = std::get_if<std::uint32_t>(&key)) { values.push_back(*id); continue; }
+                const auto& s = std::get<Text>(key);
+                values.push_back(at);
+                if (wide) { m.write(at,s.c_str(),2*(s.size()+1)); at += 2*(s.size()+1); }
+                else { const auto b = acp::encode(s); m.write(at,b.c_str(),b.size()+1); at += b.size()+1; }
+                at = (at+7) & ~Va{7};
+            }
+            for (const auto value : values) {
+                std::vector<Va> args{module};
+                if (depth >= 1) args.push_back(type);
+                if (depth == 2) args.push_back(resource);
+                args.push_back(value);
+                args.push_back(param);
+                if (!static_cast<std::uint32_t>(c.callback(proc,args))) throw Fail{15106}; // USER_STOP
+            }
+            return 1;
+        }
+        if (name.starts_with("SearchPath")) {
+            const auto file = text(c.arg(1));
+            if (file.empty()) throw Fail{87};
+            auto extension = text(c.arg(2));
+            auto candidate = file;
+            const auto slash = file.find_last_of(u"\\/");
+            const auto last = slash == Text::npos ? file : file.substr(slash+1);
+            if (!extension.empty() && last.find(u'.') == Text::npos) candidate += extension;
+            std::vector<Text> dirs;
+            const bool qualified = file.find_first_of(u"\\/:") != Text::npos;
+            if (qualified) dirs.emplace_back();
+            else if (c.arg(0)) {
+                const auto path = text(c.arg(0));
+                for (std::size_t s = 0;;) {
+                    const auto semi = path.find(u';',s);
+                    auto dir = path.substr(s,semi == Text::npos ? Text::npos : semi-s);
+                    if (!dir.empty()) dirs.push_back(dir);
+                    if (semi == Text::npos) break;
+                    s = semi+1;
+                }
+            } else {
+                unsigned mode;
+                { std::lock_guard lock(extra_mutex); mode = search_mode; }
+                Text app;
+                {
+                    std::lock_guard lock(modules_mutex_);
+                    if (auto it = modules_.find(image_base_); it != modules_.end()) app = it->second.path;
+                }
+                if (auto s = app.find_last_of(u'\\'); s != Text::npos) app.resize(s);
+                const bool safe = mode & 1;
+                dirs.push_back(app);
+                if (!safe) dirs.push_back(files_.current_directory());
+                for (auto d : {u"C:\\Windows\\System32",u"C:\\Windows\\System",u"C:\\Windows"}) dirs.emplace_back(d);
+                if (safe) dirs.push_back(files_.current_directory());
+                if (auto path = env_.get(u"PATH")) {
+                    for (std::size_t s = 0;;) {
+                        const auto semi = path->find(u';',s);
+                        auto dir = path->substr(s,semi == Text::npos ? Text::npos : semi-s);
+                        if (!dir.empty()) dirs.push_back(dir);
+                        if (semi == Text::npos) break;
+                        s = semi+1;
+                    }
+                }
+            }
+            for (const auto& dir : dirs) {
+                Text full = dir.empty() ? candidate :
+                    dir + (dir.ends_with(u'\\') || dir.ends_with(u'/') ? u"" : u"\\") + candidate;
+                const auto info = exists(full);
+                if (!info || (info->attributes & 0x10)) continue;
+                full = files_.full_path(full);
+                const auto result = store(c.arg(4),static_cast<unsigned>(c.arg(3)),full);
+                if (c.arg(5) && result < static_cast<unsigned>(c.arg(3))) {
+                    const auto part = full.find_last_of(u'\\')+1;
+                    const auto offset = wide ? 2*part : acp::encode(full.substr(0,part)).size();
+                    m.write<Va>(c.arg(5),c.arg(4)+offset);
+                }
+                return result;
+            }
+            throw Fail{2};
+        }
+        if (name == "SetSearchPathMode") {
+            const auto flags = static_cast<unsigned>(c.arg(0));
+            // ENABLE (1) and DISABLE (0x10000) are exclusive; PERMANENT is 0x8000.
+            if ((flags & 1) && (flags & 0x10000)) throw Fail{87};
+            if (flags & ~0x18001u) throw Fail{87};
+            std::lock_guard lock(extra_mutex);
+            if (search_mode & 0x8000) throw Fail{5};
+            search_mode = (flags & 1) | (flags & 0x8000);
+            return 1;
+        }
+        if (name.starts_with("NeedCurrentDirectoryForExePath")) {
+            const auto exe = text(c.arg(0));
+            if (exe.find(u'\\') != Text::npos) return 1;
+            return !env_.get(u"NoDefaultCurrentDirectoryInExePath");
+        }
+        if (name == "ReadProcessMemory" || name == "WriteProcessMemory") {
+            if (!self(c.arg(0))) throw Fail{5};
+            const auto size = c.arg(3);
+            const bool write = name.starts_with("Write");
+            const auto from = write ? c.arg(2) : c.arg(1), to = write ? c.arg(1) : c.arg(2);
+            std::vector<std::uint8_t> buffer(4096);
+            Va done = 0;
+            try {
+                while (done < size) {
+                    const auto n = std::min<Va>(buffer.size(),size-done);
+                    m.read(from+done,buffer.data(),n);
+                    m.write(to+done,buffer.data(),n);
+                    done += n;
+                }
+            } catch (const MemoryFault&) {
+                if (c.arg(4)) m.write<Va>(c.arg(4),done);
+                throw Fail{299}; // ERROR_PARTIAL_COPY
+            }
+            if (c.arg(4)) m.write<Va>(c.arg(4),done);
+            return 1;
+        }
+        if (name == "VirtualLock") {
+            // Guest pages are never paged out by the runtime; locking only
+            // requires that the whole range is committed.
+            const auto begin = c.arg(0) & ~Va{0xfff};
+            const auto end = c.arg(0)+c.arg(1);
+            if (!c.arg(1)) throw Fail{87};
+            try { for (Va p = begin; p < end; p += 0x1000) (void)m.read<std::uint8_t>(p); }
+            catch (const MemoryFault&) { throw Fail{487}; }
+            return 1;
+        }
+        if (name == "GetSystemTimeAdjustment") {
+            // 15.625 ms ticks in 100 ns units; adjustment disabled.
+            if (!c.arg(0) || !c.arg(1) || !c.arg(2)) throw Fail{998};
+            m.write<std::uint32_t>(c.arg(0),156250);
+            m.write<std::uint32_t>(c.arg(1),156250);
+            m.write<std::uint32_t>(c.arg(2),1);
+            return 1;
+        }
+        if (name == "SetSystemTimeAdjustment" || name == "SetSystemTime" || name == "SetLocalTime")
+            throw Fail{1314}; // ERROR_PRIVILEGE_NOT_HELD for a standard user
+        if (name == "SetThreadLocale" || name == "GetThreadLocale") {
+            const auto teb = t.cpu.gs_base;
+            if (name == "GetThreadLocale") {
+                std::lock_guard lock(extra_mutex);
+                if (auto it = thread_locales.find(teb); it != thread_locales.end()) return it->second;
+                return std::nullopt;
+            }
+            const std::array<Va,2> args{c.arg(0),2}; // LCID_SUPPORTED
+            Call proxy(memory_,args);
+            if (!Locale::dispatch("IsValidLocale",proxy).value_or(0)) throw Fail{87};
+            std::lock_guard lock(extra_mutex);
+            thread_locales[teb] = static_cast<unsigned>(c.arg(0));
+            return 1;
+        }
+        auto valid_heap = [&](Va heap) {
+            const std::array<Va,3> args{heap,0,0};
+            Call proxy(memory_,args);
+            if (!heap || !vm_.dispatch("HeapValidate",proxy).value_or(0)) throw Fail{6};
+        };
+        if (name == "HeapCompact") {
+            valid_heap(c.arg(0));
+            return 0x10000; // largest free committed block after coalescing
+        }
+        if (name == "HeapQueryInformation") {
+            const auto cls = static_cast<unsigned>(c.arg(1));
+            if (cls != 0) throw Fail{87}; // only HeapCompatibilityInformation
+            valid_heap(c.arg(0));
+            if (c.arg(4)) m.write<Va>(c.arg(4),4);
+            if (c.arg(3) < 4) throw Fail{122};
+            m.write<std::uint32_t>(c.arg(2),2); // low-fragmentation heap
+            return 1;
+        }
+        if (name == "HeapSummary") {
+            valid_heap(c.arg(0));
+            if (!c.arg(2) || m.read<std::uint32_t>(c.arg(2)) < 40) throw Fail{87};
+            m.write(c.arg(2)+8,std::array<Va,4>{0,0,0,0});
+            return 1;
+        }
+        if (name.starts_with("FoldString")) {
+            const auto flags = static_cast<unsigned>(c.arg(0));
+            constexpr unsigned czone = 0x10, precomposed = 0x20, composite = 0x40, digits = 0x80,
+                               ligatures = 0x2000;
+            if (!flags || (flags & ~(czone|precomposed|composite|digits|ligatures)) ||
+                ((flags & precomposed) && (flags & (composite|ligatures))) ||
+                ((flags & composite) && (flags & ligatures))) throw Fail{1004}; // ERROR_INVALID_FLAGS
+            const auto length = static_cast<int>(c.arg(2));
+            Text source;
+            if (wide) source = length < 0 ? c.wide(c.arg(1)) + u'\0' : [&] {
+                Text s(static_cast<std::size_t>(length),0);
+                if (length) m.read(c.arg(1),s.data(),2*s.size());
+                return s;
+            }();
+            else {
+                std::string s = length < 0 ? c.narrow(c.arg(1)) + '\0' : std::string(static_cast<std::size_t>(length),0);
+                if (length > 0) m.read(c.arg(1),s.data(),s.size());
+                source = acp::decode(s);
+            }
+            if (!length || (length < -1)) throw Fail{87};
+            Text out;
+            for (auto ch : source) {
+                if (flags & digits) ch = fold_digit(ch);
+                if (flags & czone) {
+                    if (ch >= 0xff01 && ch <= 0xff5e) ch = static_cast<char16_t>(ch-0xff01+0x21);
+                    else if (ch == 0x3000) ch = u' ';
+                }
+                out += ch;
+            }
+            if (flags & precomposed) out = normalize(out,kCFStringNormalizationFormC);
+            if (flags & (composite|ligatures)) out = normalize(out,flags & ligatures ? kCFStringNormalizationFormKD :
+                                                                  kCFStringNormalizationFormD);
+            const auto capacity = static_cast<std::size_t>(static_cast<int>(c.arg(4)));
+            if (wide) {
+                if (!capacity) return out.size();
+                if (capacity < out.size()) throw Fail{122};
+                m.write(c.arg(3),out.data(),2*out.size());
+                return out.size();
+            }
+            const auto bytes = acp::encode(out);
+            if (!capacity) return bytes.size();
+            if (capacity < bytes.size()) throw Fail{122};
+            m.write(c.arg(3),bytes.data(),bytes.size());
+            return bytes.size();
+        }
+        if (name == "FindFirstVolumeW") {
+            if (static_cast<unsigned>(c.arg(1)) < std::size(volume_name)) throw Fail{206}; // FILENAME_EXCED_RANGE
+            m.write(c.arg(0),volume_name,sizeof(volume_name));
+            std::lock_guard lock(extra_mutex);
+            Va handle = volume_find_handle;
+            while (open_volume_finds.contains(handle)) handle += 4;
+            open_volume_finds.insert(handle);
+            return handle;
+        }
+        if (name == "FindNextVolumeW" || name == "FindVolumeClose") {
+            std::lock_guard lock(extra_mutex);
+            if (!open_volume_finds.contains(c.arg(0))) throw Fail{6};
+            if (name == "FindNextVolumeW") throw Fail{18}; // ERROR_NO_MORE_FILES
+            open_volume_finds.erase(c.arg(0));
+            return 1;
+        }
+        if (name == "GetVolumeNameForVolumeMountPointW") {
+            auto point = lower(text(c.arg(0)));
+            if (point != u"c:\\" && point != lower(volume_name)) throw Fail{point.ends_with(u'\\') ? 4390u : 87u};
+            if (static_cast<unsigned>(c.arg(2)) < std::size(volume_name)) throw Fail{206};
+            m.write(c.arg(1),volume_name,sizeof(volume_name));
+            return 1;
+        }
+        if (name == "GetVolumePathNamesForVolumeNameW") {
+            if (lower(text(c.arg(0))) != lower(volume_name)) throw Fail{lower(text(c.arg(0))).starts_with(u"\\\\?\\volume{") ? 2u : 123u};
+            constexpr char16_t paths[] = u"C:\\\0";
+            const unsigned needed = std::size(paths);
+            if (c.arg(3)) m.write<std::uint32_t>(c.arg(3),needed);
+            if (static_cast<unsigned>(c.arg(2)) < needed) throw Fail{234}; // ERROR_MORE_DATA
+            m.write(c.arg(1),paths,sizeof(paths));
+            return 1;
+        }
+        if (name.starts_with("SetVolumeLabel")) throw Fail{5};
+        if (name == "GetProcessIoCounters") {
+            if (!self(c.arg(0))) throw Fail{5};
+            m.write(c.arg(1),std::array<Va,6>{0,0,0,0,0,0});
+            return 1;
+        }
+        if (name.starts_with("GetProcessWorkingSetSize")) {
+            if (!self(c.arg(0))) throw Fail{5};
+            m.write<Va>(c.arg(1),204800);    // default minimum working set
+            m.write<Va>(c.arg(2),1413120);   // default maximum working set
+            if (name.ends_with("Ex")) m.write<std::uint32_t>(c.arg(3),0);
+            return 1;
+        }
+        if (name.starts_with("SetProcessWorkingSetSize")) {
+            if (!self(c.arg(0))) throw Fail{5};
+            const auto low = c.arg(1), high = c.arg(2);
+            if (low != ~Va{} && (low > high)) throw Fail{87};
+            return 1;
+        }
+        if (name == "GlobalFlags") return 0; // fixed, unlocked, not discarded
+        if (name.starts_with("CreateActCtx")) {
+            // ACTCTX: cbSize, dwFlags, lpSource. Only one assembly version of
+            // each system component exists here, so a context is a token.
+            const auto actctx = c.arg(0);
+            if (!actctx) throw Fail{87};
+            const auto size = m.read<std::uint32_t>(actctx);
+            if (size < 32) throw Fail{87};
+            const auto flags = m.read<std::uint32_t>(actctx+4);
+            const auto source = text(m.read<Va>(actctx+8));
+            if (!(flags & 0x80) && !(flags & 0x8)) { // not HMODULE_VALID, not RESOURCE_NAME_VALID
+                if (source.empty() || !exists(source)) throw Fail{source.empty() ? 87u : 2u};
+            }
+            std::lock_guard lock(extra_mutex);
+            const auto handle = next_context += 4;
+            contexts.emplace(handle,ActivationContext{});
+            return handle;
+        }
+        if (name == "AddRefActCtx" || name == "ReleaseActCtx" || name == "ZombifyActCtx") {
+            std::lock_guard lock(extra_mutex);
+            auto it = contexts.find(c.arg(0));
+            if (it == contexts.end()) return name == "ZombifyActCtx" ? (c.error(87),0) : 0;
+            if (name == "AddRefActCtx") ++it->second.references;
+            else if (name == "ReleaseActCtx" && !--it->second.references) contexts.erase(it);
+            return name == "ZombifyActCtx" ? 1 : 0;
+        }
+        if (name == "ActivateActCtx") {
+            if (!c.arg(1)) throw Fail{87};
+            std::lock_guard lock(extra_mutex);
+            if (c.arg(0) && !contexts.contains(c.arg(0))) throw Fail{6};
+            auto& stack = activation_stacks[t.cpu.gs_base];
+            stack.push_back(c.arg(0));
+            m.write<Va>(c.arg(1),(next_cookie++ << 16) | stack.size());
+            return 1;
+        }
+        if (name == "DeactivateActCtx") {
+            std::lock_guard lock(extra_mutex);
+            auto& stack = activation_stacks[t.cpu.gs_base];
+            const auto depth = c.arg(1) & 0xffff;
+            if (!depth || depth > stack.size()) throw Fail{0x1b76}; // ERROR_SXS_INVALID_DEACTIVATION
+            stack.resize(depth-1);
+            return 1;
+        }
+        if (name == "GetCurrentActCtx") {
+            if (!c.arg(0)) throw Fail{87};
+            std::lock_guard lock(extra_mutex);
+            const auto& stack = activation_stacks[t.cpu.gs_base];
+            const Va current = stack.empty() ? 0 : stack.back();
+            if (current) if (auto it = contexts.find(current); it != contexts.end()) ++it->second.references;
+            m.write<Va>(c.arg(0),current);
+            return 1;
+        }
+    } catch (Fail f) {
+        c.error(f.code);
+        if (name.starts_with("FindFirstVolume")) return ~Va{};
+        return 0;
+    } catch (const MemoryFault&) {
+        c.error(998);
+        return 0;
+    }
+    return std::nullopt;
+}
+
+} // namespace transmute::win64

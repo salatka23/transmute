@@ -1,0 +1,72 @@
+# Windows x64 programs on macOS (docs/HANDOFF_MACOS_WIN64.md).
+#
+# Builds transmute-win64 natively on a GitHub-hosted Apple-silicon runner and runs its CTest suite:
+# unit tests, the owned freestanding PE fixtures (built with the pinned LLVM 21.1.8 release from
+# scripts/win64/bootstrap-llvm.sh), the owned C# programs (pinned Mono compiler from
+# scripts/win64/bootstrap-mcs.sh) and the compatibility survey of unmodified third-party programs
+# (scripts/win64/fetch-survey.sh pins each official release by SHA-256).
+#
+# Downloaded tools and programs live only in the runner's ignored artifacts/ directory and its
+# cache; nothing third-party is committed or uploaded. Tests never show a window. Tests whose
+# inputs are absent exit 77 and are reported as skipped.
+name: macOS Win64
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-win64-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Apple silicon (Release)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache pinned tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            artifacts/tools/llvm
+            artifacts/tools/mcs
+          key: win64-tools-${{ hashFiles('scripts/win64/bootstrap-llvm.sh', 'scripts/win64/bootstrap-mcs.sh') }}
+
+      - name: Cache survey programs
+        uses: actions/cache@v4
+        with:
+          path: artifacts/win64/survey
+          key: win64-survey-${{ hashFiles('scripts/win64/fetch-survey.sh') }}
+
+      - name: Install tools
+        run: |
+          brew list ninja >/dev/null 2>&1 || brew install ninja
+          ./scripts/win64/bootstrap-llvm.sh
+          ./scripts/win64/bootstrap-mcs.sh
+
+      - name: Fetch survey programs (official releases, pinned SHA-256)
+        run: ./scripts/win64/fetch-survey.sh
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j "$(sysctl -n hw.ncpu)"
+
+      - name: Test
+        run: ctest --test-dir build -j "$(sysctl -n hw.ncpu)" --output-on-failure --timeout 900
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log
+          path: build/Testing/Temporary/LastTest.log
+          retention-days: 7

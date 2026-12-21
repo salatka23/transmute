@@ -85,7 +85,7 @@ static int option(Socket s, int which) {
 static u32 exports(void) {
     static const struct { u16 ordinal; const char* name; } entries[] = {
         {1,"accept"}, {2,"bind"}, {3,"closesocket"}, {4,"connect"}, {5,"getpeername"},
-        {6,"getsockname"}, {7,"getsockopt"}, {12,"ioctlsocket"}, {13,"listen"}, {16,"recv"},
+        {6,"getsockname"}, {7,"getsockopt"}, {10,"ioctlsocket"}, {13,"listen"}, {16,"recv"},
         {18,"select"}, {19,"send"}, {22,"shutdown"}, {23,"socket"}, {151,"__WSAFDIsSet"}
     };
     handle ws = GetModuleHandleW(W("WS2_32.dll")), kernel = GetModuleHandleW(W("kernel32.dll"));

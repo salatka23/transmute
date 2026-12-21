@@ -146,6 +146,27 @@ class Directory {
     }
 
 public:
+    // Entries of the table at offset, in directory order (names first).
+    std::vector<ResourceApi::Listed> entries(Dword offset) {
+        auto header = bytes(offset, 16);
+        const auto named = field<Word>(header, 12), ids = field<Word>(header, 14);
+        const unsigned count = unsigned(named) + ids;
+        auto rows = bytes(Va{offset} + 16, 8u * count);
+        std::vector<ResourceApi::Listed> keys;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto id = field<Dword>(rows, i * 8);
+            if (!(id & high)) { keys.emplace_back(id); continue; }
+            const auto at = id & ~high;
+            const auto length = field<Word>(bytes(at, 2), 0);
+            auto raw = bytes(Va{at} + 2, 2u * length);
+            std::u16string name(length, 0);
+            if (length) std::memcpy(name.data(), raw.data(), 2u * length);
+            keys.emplace_back(std::move(name));
+        }
+        return keys;
+    }
+    Dword child(Dword offset, unsigned level, const Key& wanted) { return descend(offset, level, wanted); }
+
     Directory(PeDirectory directory, const ResourceReader& read) : dir_(directory), read_(read) {
         if (!dir_.rva || !dir_.size || Va{dir_.rva} + dir_.size > (Va{1} << 32)) malformed();
     }
@@ -265,6 +286,32 @@ bool ResourceApi::supports(std::string_view name) {
         "LoadStringW", "LoadStringA"
     };
     return std::ranges::find(services, name) != std::end(services);
+}
+
+unsigned ResourceApi::list(Call& c, Va module, Va type, Va name, unsigned depth, bool wide,
+                           std::vector<Listed>& keys) {
+    std::lock_guard lock(mutex_);
+    try {
+        auto found = images_.find(module ? module : main_);
+        if (found == images_.end()) return 1812; // ERROR_RESOURCE_DATA_NOT_FOUND
+        const auto& image = found->second;
+        const auto root = image.root;
+        if (!image.directory.size || !image.directory.rva) return 1812;
+        ResourceReader reader = [&](unsigned offset, unsigned length) {
+            Bytes data(length);
+            try { c.memory.read(root + offset, data.data(), data.size()); }
+            catch (const MemoryFault&) { malformed(); }
+            return data;
+        };
+        Directory directory(image.directory, reader);
+        Dword offset = 0;
+        if (depth >= 1) offset = directory.child(offset, 0, key(c, type, wide));
+        if (depth >= 2) offset = directory.child(offset, 1, key(c, name, wide));
+        keys = directory.entries(offset);
+        return 0;
+    } catch (const Error& e) {
+        return e.code;
+    }
 }
 
 std::optional<Va> ResourceApi::dispatch(std::string_view name, Call& c) {

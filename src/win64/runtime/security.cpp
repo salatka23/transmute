@@ -43,7 +43,7 @@ constexpr Name security_names[]{
     "ConvertStringSecurityDescriptorToSecurityDescriptorW",
     "ConvertStringSecurityDescriptorToSecurityDescriptorA",
     "ConvertSecurityDescriptorToStringSecurityDescriptorW",
-    "ConvertSecurityDescriptorToStringSecurityDescriptorA",
+    "ConvertSecurityDescriptorToStringSecurityDescriptorA","OpenProcessToken",
 };
 
 // Functions that return a Win32 error code instead of BOOL + last error.
@@ -590,6 +590,19 @@ std::optional<Va> Runtime::security_api(std::string_view name, Call& c) {
     };
 
     try {
+        if (name == "OpenProcessToken") {
+            // Every guest process runs as the same account, so a token for
+            // any open process handle describes that account.
+            if (c.arg(0) == ~Va{}) return std::nullopt;
+            const std::array<Va,1> query{c.arg(0)};
+            Call id(memory_,query);
+            if (!process_.dispatch("GetProcessId",id).value_or(0)) throw Fail{6};
+            const std::array<Va,3> args{~Va{},c.arg(1),c.arg(2)};
+            Call proxy(memory_,args);
+            const auto result = platform_.dispatch("OpenProcessToken",proxy,0).value_or(0);
+            if (!result) c.error(proxy.error());
+            return result;
+        }
         if (name == "CopySid") {
             const auto sid = read_sid(m,c.arg(2));
             if (static_cast<std::uint32_t>(c.arg(0)) < sid.size()) throw Fail{122};

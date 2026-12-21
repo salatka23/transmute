@@ -260,6 +260,12 @@ private:
     static bool profile_export(std::string_view library, std::string_view name);
     std::optional<Va> profile_api(std::string_view name, Call& call);
     static bool security_export(std::string_view library, std::string_view name);
+    static bool kernel_extra_export(std::string_view library, std::string_view name);
+    static bool system_extra_export(std::string_view library, std::string_view name);
+    std::optional<Va> system_extra_api(std::string_view library, std::string_view name, Call& call, GuestThread& thread);
+    Va smartcard_data(std::string_view name);
+    void native_resources(Va base, std::string_view name);
+    std::optional<Va> kernel_extra_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> security_api(std::string_view name, Call& call);
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);

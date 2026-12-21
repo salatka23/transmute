@@ -24,6 +24,20 @@ std::string key(std::string_view name) {
     if (result.find('.') == std::string::npos) result += ".dll";
     if (result.starts_with("api-ms-win-crt-")) return "ucrtbase.dll";
     if (result.starts_with("api-ms-win-core-") || result.starts_with("ext-ms-win-kernel")) return "kernel32.dll";
+    // Other API set contracts resolve to their documented host DLLs.
+    for (auto prefix : {"api-ms-win-security-","api-ms-win-eventing-","api-ms-win-service-","ext-ms-win-advapi32-"})
+        if (result.starts_with(prefix)) return "advapi32.dll";
+    for (auto prefix : {"api-ms-win-ntuser-","api-ms-win-rtcore-ntuser-","ext-ms-win-ntuser-"})
+        if (result.starts_with(prefix)) return "user32.dll";
+    if (result.starts_with("ext-ms-win-gdi-")) return "gdi32.dll";
+    if (result.starts_with("api-ms-win-shcore-obsolete-")) return "shell32.dll";
+    if (result.starts_with("api-ms-win-shcore-") && !result.starts_with("api-ms-win-shcore-scaling-"))
+        return "shlwapi.dll";
+    if (result.starts_with("api-ms-win-downlevel-")) {
+        const auto start = std::string_view("api-ms-win-downlevel-").size();
+        const auto end = result.find("-l",start);
+        if (end != std::string::npos) return result.substr(start,end-start) + ".dll";
+    }
     return result;
 }
 
@@ -42,7 +56,9 @@ bool system_library(std::string_view name) {
         // services or to traps that report the exact name at first use.
         "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll",
         "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
-        "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll"
+        "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
+        "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
+        "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native);
 }
@@ -52,7 +68,9 @@ bool system_library(std::string_view name) {
 std::string automation_ordinal(unsigned ordinal) {
     switch (ordinal) {
     case 2: return "SysAllocString";
+    case 3: return "SysReAllocString";
     case 4: return "SysAllocStringLen";
+    case 5: return "SysReAllocStringLen";
     case 6: return "SysFreeString";
     case 7: return "SysStringLen";
     case 8: return "VariantInit";
@@ -212,6 +230,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         mod.pinned = mod.initialized = true;
         modules_.emplace(base,std::move(mod));
         names_.emplace(name,base);
+        native_resources(base,name);
         link(modules_.at(base));
         return base;
     }
@@ -297,6 +316,18 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
                                                 unsigned ordinal) {
     auto library = key(dll);
     auto name = std::string(symbol);
+    // WSOCK32 forwards its Berkeley and WSA entry points to WS2_32. The
+    // ordinals agree except that 10-12 are inet_addr, inet_ntoa, ioctlsocket.
+    if (library == "wsock32.dll") {
+        auto number = ordinal;
+        if (name.empty() && number >= 10 && number <= 12) number = number == 12 ? 10 : number+1;
+        std::string mapped = name.empty() && number <= 500 ?
+            std::string(SystemServices::ordinal("ws2_32.dll",number)) : name;
+        if (!mapped.empty() && system_export("ws2_32.dll",mapped)) {
+            library = "ws2_32.dll";
+            name = std::move(mapped);
+        }
+    }
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
     if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
     if (name.empty() && library == "comctl32.dll") {
@@ -320,6 +351,9 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     ImportBinding::Kind kind;
     if (!system_library(library)) kind = ImportBinding::External;
     else if ((library == "msvcrt.dll" || library == "msvcr120.dll") && is_crt_data(name))
+        kind = ImportBinding::Data;
+    else if (library == "winscard.dll" && (name == "g_rgSCardT0Pci" || name == "g_rgSCardT1Pci" ||
+                                           name == "g_rgSCardRawPci"))
         kind = ImportBinding::Data;
     else kind = system_export(library,name) ? ImportBinding::Service : ImportBinding::Missing;
     return {std::move(library),std::move(name),kind};
@@ -351,7 +385,8 @@ Va Runtime::resolve(GuestThread& t, Va base, std::string_view symbol, unsigned o
     }
     const auto entry = classify_import(mod.name,symbol,ordinal);
     const auto& name = entry.target;
-    if (entry.kind == ImportBinding::Data) return crt_data(name);
+    if (entry.kind == ImportBinding::Data)
+        return entry.library == "winscard.dll" ? smartcard_data(name) : crt_data(name);
     // A cached static import can be an unsupported-service trap. Never
     // publish that slot as an export to a dynamic caller.
     const bool available = entry.kind == ImportBinding::Service;

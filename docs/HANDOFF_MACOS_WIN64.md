@@ -477,6 +477,32 @@ The baseline is the staged release build of `799dcf04`, which has the same runti
 
 On the 16.5 MB search, native ARM64 ripgrep takes 18.3 ms, so translated ripgrep now runs at about 11% of native speed. The previous figure was about 6%. Before the flat change, a profile put about half of the samples in the C++ memory path. Lowering vector memory operands inline is the next obvious step, because they still go through `vector_io`. Another option is to persist ordered translations under their own key.
 
+## Desktop application survey (`feat/app-compat`)
+
+A second batch of unmodified GUI and .NET programs lives in the ignored `artifacts/win64/survey2` and `artifacts/win64/census` directories: PuTTY, Everything, SumatraPDF, WinMerge, Double Commander, KeePass, nuget, PowerShell 7, Notepad++, VLC, Audacity, KeePassXC, Neovim, AutoHotkey, Godot and others. Two scratch tools drive the work:
+
+- `scripts/win64/import-census.py` ranks the imports that bind to an unimplemented service ("missing") by the number of programs that use them. A missing import loads and traps only when called.
+- A related check lists system DLLs imported as "external" (unknown) but not shipped with the program. These fail at load time and block the whole program, so they come first.
+
+Changes on this branch, each with a guest fixture under `tests/win64/compat` (`compat_kernel`, `compat_shell`, `compat_fiber`, `compat_security`, `compat_extra`) run in both engines:
+
+| Area | Change |
+|---|---|
+| Loader | IL-only AnyCPU PE32 images widen to PE32+. Empty TLS templates are accepted. Built-in system modules carry a synthetic `VS_VERSIONINFO` resource (comctl32 reports 6.10, others 10.0.19041), because LCL checks uxtheme's version with `FindResource` |
+| Imports | `mpr`, `winscard`, `hid`, `urlmon`, `uiautomationcore`, `oledlg`, `msvcp140_1`, `dsound`, `usp10`, `sspicli` and `wsock32` are system DLLs. WSOCK32 imports route to WS2_32; ordinals 10–12 are permuted between the two DLLs. API sets `security`, `eventing`, `service`, `ntuser`, `gdi`, `shcore` and `downlevel-*` resolve to their host DLLs |
+| kernel32 | INI profiles, atoms, fibers, `TerminateThread`, `SearchPath`, `EnumResource*`, same-process `Read/WriteProcessMemory`, volume enumeration, activation contexts, `SetThreadLocale`, `FoldString` (via CFStringNormalize), heap queries; privileged calls fail with 1314 or 5 |
+| advapi32 | SIDs, ACLs, `SetEntriesInAcl`, descriptors, SDDL in both directions, `LookupAccountSid/Name`, `Get/SetNamedSecurityInfo`, token user and groups. All guest objects belong to one account, `TRANSMUTE\Transmute`. File descriptors persist per path for the process and never change host permissions. Named pipes accept a well-formed descriptor |
+| shell | `ShellExecute(Ex)` inside the guest only, `SHFileOperation`, Path helpers, shlwapi registry helpers (`SHGetValue`, `SHSetValue`, `SHDeleteKey`, `SHRegGetUSValue`, …), `StrCmpLogicalW`, `UrlIs` |
+| Other | mpr reports no network provider; winscard reports that the Smart Card service is not running; hid has no devices; UI Automation has no listening client; MD5/SHA-1 for CNG and CAPI hashes; `SysReAllocString(Len)` |
+
+Where the programs now stop (first failure only):
+
+- PuTTY reaches its configuration dialog and closes cleanly. Everything starts, paints and closes.
+- SumatraPDF and WinMerge need `gdiplus.dll` (the GUI worker's branch).
+- AutoHotkey needs `user32!GetQueueStatus`. KeePassXC needs `ucrtbase!getenv_s` (the CRT worker's branch).
+- Double Commander passes its security, pipe and version checks. It then stops in Free Pascal's SEH local unwind: `RtlUnwindEx` with a null exception record ends in a jump to address 0. No fixture covers FPC exceptions yet.
+- KeePass and nuget are signed .NET Framework programs that the small IL engine refuses. PowerShell 7 is CoreCLR (separate branch).
+
 ## Current blockers and next steps
 
 1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.

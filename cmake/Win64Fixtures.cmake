@@ -1073,6 +1073,10 @@ win64_import_library(compat_security_advapi32 "${compat_tests}")
 win64_fixture(compat_security SOURCE "${compat_tests}/compat_security.c"
     LIBS "${guest_dir}/compat_security_kernel32.lib" "${guest_dir}/compat_security_advapi32.lib" HEADERS "${api_header}")
 win64_integration(compat_security compat_security)
+win64_import_library(compat_extra_kernel32 "${compat_tests}")
+win64_fixture(compat_extra SOURCE "${compat_tests}/compat_extra.c"
+    LIBS "${guest_dir}/compat_extra_kernel32.lib" HEADERS "${api_header}")
+win64_integration(compat_extra compat_extra)
 win64_import_library(compat_shell32 "${compat_tests}")
 win64_import_library(compat_shell_kernel32 "${compat_tests}")
 win64_fixture(compat_shell SOURCE "${compat_tests}/compat_shell.c"
