@@ -216,6 +216,59 @@ int inspect_imports(const std::filesystem::path& path) {
     return 0;
 }
 
+// `--d3d dxvk[=DIR]` and `--d3d vkd3d[=DIR]` load the unmodified x64 DLLs of
+// DXVK (scripts/win64/fetch-dxvk.sh) or vkd3d-proton
+// (scripts/win64/fetch-vkd3d-proton.sh) in place of the built-in Direct3D
+// modules. vkd3d-proton presents through DXVK's dxgi.dll.
+std::filesystem::path d3d_directory(std::string_view spec, std::string_view route, const char* variable,
+                                    const char* fallback) {
+    if (spec.size() > route.size()) {
+        if (spec[route.size()] != '=' || spec.size() == route.size() + 1)
+            throw std::runtime_error("--d3d expects builtin, dxvk[=DIR] or vkd3d[=DIR]");
+        return std::filesystem::path(spec.substr(route.size() + 1));
+    }
+    if (const char* value = std::getenv(variable); value && *value) return value;
+    return fallback;
+}
+
+void add_d3d_route(Launch& options, std::string_view spec) {
+    if (spec == "builtin") {
+        options.d3d_libraries.clear();
+        options.d3d_routes.clear();
+        return;
+    }
+    const bool dxvk = spec.starts_with("dxvk"), vkd3d = spec.starts_with("vkd3d");
+    if (!dxvk && !vkd3d) throw std::runtime_error("--d3d expects builtin, dxvk[=DIR] or vkd3d[=DIR]");
+    const auto dir = dxvk ? d3d_directory(spec, "dxvk", "TRANSMUTE_DXVK", TRANSMUTE_DXVK_DEFAULT)
+                          : d3d_directory(spec, "vkd3d", "TRANSMUTE_VKD3D_PROTON", TRANSMUTE_VKD3D_DEFAULT);
+    const auto add = [&](const std::filesystem::path& from, std::string_view name, bool required) {
+        std::error_code error;
+        const auto path = std::filesystem::absolute(from / name, error);
+        if (!error && std::filesystem::is_regular_file(path, error)) {
+            options.d3d_libraries[std::string(name)] = path;
+            return true;
+        }
+        if (required)
+            throw std::runtime_error("--d3d: missing " + (from / name).string() + " (run scripts/win64/fetch-" +
+                                     (dxvk ? "dxvk" : "vkd3d-proton") + ".sh)");
+        return false;
+    };
+    if (dxvk) {
+        for (auto name : {"d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll"}) add(dir, name, true);
+        // d3d8 ships from DXVK 2.4; d3d10 and d3d10_1 until 1.10.
+        for (auto name : {"d3d8.dll", "d3d10.dll", "d3d10_1.dll"}) add(dir, name, false);
+    } else {
+        add(dir, "d3d12.dll", true);
+        add(dir, "d3d12core.dll", true);
+        if (!options.d3d_libraries.contains("dxgi.dll") &&
+            !add(d3d_directory("dxvk", "dxvk", "TRANSMUTE_DXVK", TRANSMUTE_DXVK_DEFAULT), "dxgi.dll", false))
+            std::cerr << "transmute-win64: --d3d vkd3d without DXVK's dxgi.dll: D3D12 swap chains will fail\n";
+    }
+    std::error_code error;
+    options.d3d_routes.push_back(std::string(dxvk ? "dxvk=" : "vkd3d=") +
+                                 std::filesystem::absolute(dir, error).string());
+}
+
 int run(int argc, char** argv) {
     Launch options;
     bool show_stats = false, explicit_prefix = false, reboot = false, inspect = false;
@@ -261,12 +314,18 @@ int run(int argc, char** argv) {
             else if (mode == "private") options.network = Network::Private;
             else throw std::runtime_error("--network expects private or host");
         }
+        else if (arg == "--d3d") add_d3d_route(options, next());
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] [--network private|host] image.exe [args...]\n"
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] [--network private|host] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
                          "  --network private  (default) Winsock stays inside this process: loopback only,\n"
                          "                     numeric/localhost names, one loopback adapter, no HTTP\n"
                          "  --network host     guest sockets, DNS, adapters and WinINet/WinHTTP use the\n"
                          "                     macOS network stack\n"
+                         "  --d3d builtin      (default) built-in Direct3D 11/DXGI on Metal\n"
+                         "  --d3d dxvk[=DIR]   load DXVK's d3d9/d3d10core/d3d11/dxgi(/d3d8) from DIR over\n"
+                         "                     vulkan-1.dll and MoltenVK (scripts/win64/fetch-dxvk.sh)\n"
+                         "  --d3d vkd3d[=DIR]  load vkd3d-proton's d3d12/d3d12core from DIR, with DXVK's\n"
+                         "                     dxgi.dll (scripts/win64/fetch-vkd3d-proton.sh)\n"
                          "transmute-win64 --inspect-imports image.exe|library.dll\n"
                          "transmute-win64 --prefix DIR --prefix-reboot\n";
             return 0;

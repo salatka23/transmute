@@ -63,6 +63,14 @@ set(TRANSMUTE_MOLTENVK "${PROJECT_SOURCE_DIR}/artifacts/tools/moltenvk/current/l
     CACHE FILEPATH "Default host Vulkan driver for the guest vulkan-1.dll")
 set_source_files_properties(src/win64/graphics/vulkan.cpp PROPERTIES
     COMPILE_DEFINITIONS "TRANSMUTE_MOLTENVK_DEFAULT=\"${TRANSMUTE_MOLTENVK}\"")
+# Opt-in third-party Direct3D for `--d3d dxvk` / `--d3d vkd3d`, fetched by
+# scripts/win64/fetch-dxvk.sh and scripts/win64/fetch-vkd3d-proton.sh.
+set(TRANSMUTE_DXVK "${PROJECT_SOURCE_DIR}/artifacts/win64/dxvk/current"
+    CACHE PATH "Default DXVK x64 DLL directory for --d3d dxvk")
+set(TRANSMUTE_VKD3D_PROTON "${PROJECT_SOURCE_DIR}/artifacts/win64/vkd3d-proton/current"
+    CACHE PATH "Default vkd3d-proton x64 DLL directory for --d3d vkd3d")
+set_source_files_properties(src/win64/main.cpp PROPERTIES COMPILE_DEFINITIONS
+    "TRANSMUTE_DXVK_DEFAULT=\"${TRANSMUTE_DXVK}\";TRANSMUTE_VKD3D_DEFAULT=\"${TRANSMUTE_VKD3D_PROTON}\"")
 
 # Generate Unicode property pages from the build host's public Unicode
 # database. The native runner never embeds Python or loads Windows data.

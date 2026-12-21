@@ -1174,6 +1174,15 @@ foreach(program d3d11 triangle swapchain texture composite dynamic depth instanc
     set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
 endforeach()
 
+# `--d3d dxvk=DIR` loads Direct3D DLLs from DIR; an owned stand-in checks it.
+win64_fixture(d3d_stand_in DLL NOENTRY SOURCE "${graphics_tests}/d3d_stand_in.c" HEADERS "${api_header}")
+win64_fixture(d3d_route SOURCE "${graphics_tests}/d3d_route.c"
+    LIBS "${kernel_lib}" "${guest_dir}/d3d11.lib" HEADERS "${api_header}")
+add_test(NAME win64_d3d_route COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/d3d_route.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/d3d_route.exe" "${guest_dir}/d3d_stand_in.dll"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_d3d_route PROPERTIES TIMEOUT 120)
+
 # Vulkan guests run over vulkan-1.dll, which forwards to a fetched MoltenVK
 # (scripts/win64/fetch-moltenvk.sh). Without the download the tests are skipped.
 win64_import_library(vulkan-1 "${graphics_tests}")

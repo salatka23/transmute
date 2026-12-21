@@ -58,6 +58,11 @@ struct Launch {
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
     bool trace{}, cache{}, wait_children{}, show_window{};
+    // Opt-in third-party Direct3D (`--d3d dxvk`, `--d3d vkd3d`): these
+    // System32 names load from the given host PE files instead of the
+    // built-in modules. The specs are passed on to child processes.
+    std::map<std::string, std::filesystem::path> d3d_libraries;
+    std::vector<std::string> d3d_routes;
     // Private keeps Winsock inside this process; Host uses macOS sockets,
     // the system resolver and real interfaces (`--network host`).
     Network network = Network::Private;

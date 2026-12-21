@@ -65,6 +65,7 @@ Runtime::Runtime(Launch options)
         &file_api_.completion_ports(),
         [this](std::string_view name) { return register_service("mswsock.dll",name); }});
     process_.inherit_network(options_.network == Network::Host);
+    process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
         return process_.wait_source(handle,std::move(wake));

@@ -250,6 +250,7 @@ struct ProcessApi::Impl {
     Va limit;
     Environment* environment;
     bool wait_children{}, host_network{};
+    std::vector<std::string> d3d_routes;
     std::vector<ChildPtr> supervised;
     NamedPipes named;
     std::shared_ptr<Console> console;
@@ -604,6 +605,10 @@ struct ProcessApi::Impl {
             arguments.push_back("--network");
             arguments.push_back("host");
         }
+        for (const auto& route : d3d_routes) {
+            arguments.push_back("--d3d");
+            arguments.push_back(route);
+        }
         const auto [id,channel] = identifiers.process(files);
         auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),id,channel,suspended);
         if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
@@ -868,6 +873,7 @@ void ProcessApi::set_console_subsystem(bool console) {
     impl_->console_subsystem = console;
 }
 void ProcessApi::inherit_network(bool host) { impl_->host_network = host; }
+void ProcessApi::inherit_d3d(std::vector<std::string> routes) { impl_->d3d_routes = std::move(routes); }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));
 }
