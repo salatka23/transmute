@@ -662,7 +662,7 @@ Results at the head of the branch. "Before" is the first blocker on `main` at `d
 | WinMerge | `SetThreadLocale` | `oleaut32!LoadTypeLib` (activation and COM worker) |
 | Double Commander | `WNetConnectionDialog1A` | 6 windows, 3 paints, then `SHGetDesktopFolder` (COM worker) |
 | KeePassXC, keepassxc-cli | `WNetGetUniversalNameW` | exit 0 |
-| Audacity 3.7.1 | WSOCK32 #4 | exit 0, 184 windows |
+| Audacity 3.7.1 | WSOCK32 #4 | exit 0, 184 windows (no longer true at `c0f79b1b`; see [Survey sweep](#survey-sweep)) |
 | AutoHotkey | WSOCK32 #111 | runs the script; exit code 7 is the script's own |
 | VLC 3.0.21 (`-I dummy`, `--version`) | `.pdata` rejected | exit 0 |
 | Neovim (`--headless +qa`, `--version`, `-l` with pcall and JSON) | `strtoimax` | exit 0 |
@@ -676,7 +676,7 @@ Results at the head of the branch. "Before" is the first blocker on `main` at `d
 | Notepad4 | new | exit 0, 6 windows, 4 paints |
 | Notepad++ | new | exit 0, 45 windows |
 | MPC-HC | new | `Direct3DCreate9Ex` (graphics worker) |
-| DB Browser for SQLite | new | Qt's worker-thread event dispatcher creates a window, which fails with 1444 because the GUI is single-threaded |
+| DB Browser for SQLite | new | Qt's worker-thread event dispatcher creates a window, which failed with 1444 because the GUI was single-threaded; see [Win32 GUI threads](#win32-gui-threads-featgui-threads) |
 | Ditto | new | `QueryActCtxW` (activation context worker) |
 
 After merging with the Win32 core and Direct3D 9 work, the programs that waited on those moved on: WinMerge still stops at `oleaut32!LoadTypeLib`; Double Commander (6 windows, 3 paints) now stops at `shell32!SHGetFolderLocation`; Ditto at `oleaut32` ordinal 184; MPC-HC gets past `Direct3DCreate9Ex` and stops at `gdi32!GetTextCharsetInfo`. git, ninja, gh, Hugo, Python 3.13, CMake, pandoc and Notepad4 still exit 0.
@@ -690,6 +690,114 @@ Games, from `artifacts/win64/games/run/P/Apps` cloned into a scratch prefix:
 - **DDNet:**
   - The default private network refuses its 0.0.0.0 UDP bind (`loopback.cpp`), so DDNet reports that it could not open the network client.
   - With `--network host` it creates a Vulkan context and stops at `vkGetPhysicalDeviceSurfaceSupportKHR` (graphics worker).
+
+## Win32 GUI threads (`feat/gui-threads`)
+
+USER32 now follows the Windows threading model, so a Qt application's worker threads can create windows (Qt's event dispatcher creates a message-only window in every thread that runs an event loop). Before this branch, any `CreateWindowEx` call off the first GUI thread failed with 1444.
+
+### Design
+
+- **One USER lock.** A recursive lock in `gui.cpp` (`UserLock`) serializes every window, queue and GDI structure, as the Windows USER lock does. `Call::callback` releases it through a thread-local `Callout` whenever guest code runs (window procedures, hooks, timer and send callbacks), and `Unlocked` releases it around every host wait. A guest thread never blocks while holding it. Code that already tolerated re-entrancy across a window procedure therefore also tolerates other threads changing state during that call.
+- **Queues.**
+  - Each guest thread gets a `ThreadQueue` the first time it uses USER or GDI. A queue holds posted messages, incoming sent messages, `SendMessageCallback` replies, the stack of messages being received, the `GetQueueStatus` flags, the message time, the `AttachThreadInput` partner and the thread hooks.
+  - A window belongs to the thread that created it. `GetWindowThreadProcessId` reports that thread. `DestroyWindow` from another thread fails with 5.
+  - `PostMessage`, `PostThreadMessage` and timers target the owner's queue. `SetTimer` on another thread's window creates a timer that fires in the window's thread.
+  - `WM_PAINT` is synthesized only for windows of the retrieving thread.
+- **Sent messages.**
+  - A message sent to a window of another thread becomes a `Transfer` (send, notify or callback) on the owner's `incoming` list. The owner delivers it only inside `GetMessage`, `PeekMessage`, `MsgWaitForMultipleObjects(Ex)`, `WaitMessage` or its own `SendMessage` calls. So nested and re-entrant cross-thread sends work, and a thread blocked in `SendMessage` still answers messages sent to it.
+  - `SendMessageTimeout` gives up after its timeout. A late reply is discarded. No receiver is ever reported hung, so `SMTO_NOTIMEOUTIFNOTHUNG` waits without a limit. `SMTO_BLOCK` stops the sender from answering other sends while it waits.
+  - `ReplyMessage` answers early. `InSendMessage(Ex)` reports `ISMEX_SEND`, `ISMEX_NOTIFY`, `ISMEX_CALLBACK` and `ISMEX_REPLIED`. A transfer whose receiver exits completes as failed.
+  - Same-thread sends still call the window procedure directly.
+  - Messages that carry pointers which cannot cross threads fail with 1159 when posted or notified (`acp::sync_only`), as on Windows.
+- **Input state.**
+  - Focus, capture and activation messages (`WM_SETFOCUS`, `WM_KILLFOCUS`, `WM_ACTIVATE`, `WM_CAPTURECHANGED`, …) go to another thread's windows as notifications. They never wait across queues, which avoids the deadlock of two threads each waiting for the other's reply.
+  - `GetFocus`, `GetCapture` and `GetActiveWindow` return 0 unless the window belongs to the calling thread or an attached one. `SetFocus` and `SetActiveWindow` fail for such windows.
+  - Showing a top-level window with an activating `SW_` command, or creating one with `WS_VISIBLE`, activates it unless it is `WS_EX_NOACTIVATE`.
+  - `AttachThreadInput` is basic: it only pairs two queues for these checks.
+- **Thread exit.** When a guest thread exits, its windows are destroyed in that thread. Following Windows, they get `WM_NCDESTROY` but not `WM_DESTROY`, and a visible child invalidates its parent in the parent's thread. Its timers, hooks and queue are freed, and pending transfers to it complete as failed.
+- **AppKit stays on the main thread.**
+  - Only the host main thread touches AppKit. When it waits for input it runs the offscreen event loop (`offscreen::receive`). Other threads wait on their queue's condition variable.
+  - Surfaces created off the main thread are CoreGraphics bitmaps only. AppKit objects that must be released from another thread are handed to the main queue with `dispatch_async`. Nothing ever waits synchronously on the main thread, so there is no lock-order inversion with AppKit.
+  - Windows stay offscreen and hidden as before.
+- **Event scripts.**
+  - A scripted action goes to the queue of the thread that owns its target.
+  - When `main` is disabled by a modal dialog, the target falls through to its newest enabled owned popup (KeePassXC's first-run "check for updates" box, for example).
+  - After a scripted `WM_CLOSE`, the next action waits up to 1 s for the target thread to block idle, so two closes are not delivered back to back before the first one's message box exists.
+
+### Fixture
+
+`win64_gui_threads` (`tests/win64/gui/threads.c`) runs in both engines. It covers:
+
+- a worker that creates windows, and their reported owner;
+- cross-thread `DestroyWindow` failing;
+- cross-thread, nested and re-entrant `SendMessage`;
+- `ReplyMessage` and `InSendMessage(Ex)`;
+- `SendMessageTimeout` timing out on a busy thread;
+- `SendNotifyMessage` and `SendMessageCallback`;
+- `PostThreadMessage`;
+- per-thread timers, including `SetTimer` on another thread's window;
+- message-only windows created and used from both threads;
+- a thread that exits while it owns windows (`WM_NCDESTROY` only, in the exiting thread).
+
+It passed 12 of 12 repeats, at about 0.7 s each.
+
+### Qt applications
+
+Measured with `tests/win64/corpus/apps.py` against a runner built from `c0f79b1b` ("before") and this branch ("now"). DB Browser and KeePassXC now close through `main close` twice, because their first close only dismisses a startup message box.
+
+| Program | Before | Now |
+|---|---|---|
+| DB Browser for SQLite 3.13.1 (Qt 5) | status 125: two script messages unconsumed, abort `0x40000015`, 0 windows | exit 0, 7 windows, 2 paints. Its Qt warnings box still reports `IDWriteGdiInterop` E_NOTIMPL and the `NetworkListManager` class not registered |
+| KeePassXC 2.7.9 (Qt 5) | exit 0, but only 1 window and 1 paint (stuck behind its modal first-run box) | exit 0, 5 windows, 3 paints; `keepassxc-cli` exit 0 |
+| VLC 3.0.21 with the Qt interface (`--no-qt-privacy-ask --no-video`) | exit 3, "no suitable interface module", 0 windows | exit 0, 5 windows, 1 paint |
+| qView 7.1 (Qt 6, new) | unresolved `d3d12.dll` | `msvcp140_1!_Aligned_get_default_resource` (`std::pmr`; MSVC runtime owner) |
+| Flameshot 15.0.0 (Qt 6, new) | unresolved `AUTHZ.dll` | 1 window, then the same `msvcp140_1` function |
+| CopyQ 17.0.0 (Qt 6, new) | unresolved `AUTHZ.dll` | loader: "fixed PE base collision for icuuc.dll" |
+
+`authz.dll`, `imagehlp.dll` and `d3d12.dll` are now known system libraries, so imports from them resolve export by export. `--d3d vkd3d` still replaces `d3d12`. Other imports that the Qt 6 programs miss include `SystemParametersInfoForDpi`, `dnsapi`, `CreateFile2`, `GetCurrentPackageFullName` and `HeapWalk`. `fetch-survey.sh` pins the three new programs by SHA-256.
+
+Smaller fixes made along the way:
+
+- WinHTTP reports a direct (no proxy) configuration.
+- `CreateDC` accepts the adapter name `\\.\DISPLAY1` as a driver, which Qt uses for monitor data.
+- `GetICMProfile` fails with 2 (no profile), which SDL2 calls once `CreateDC` works.
+- `ImmDisableIME` succeeds.
+- `SB_CTL` scroll bar functions send `SBM_*` messages.
+- `Get/PeekMessage` with a null `MSG` fail with 998.
+- `SetCoalescableTimer` behaves as `SetTimer`, and a process is limited to 10000 timers.
+
+### Survey sweep
+
+All 36 cases in `apps.py` ran on both builds. Besides the Qt programs above, no program's exit code or first blocker changed. SumatraPDF creates 30 windows instead of 29, and VLC with `-I dummy` creates 1 instead of 0.
+
+Two cautions for the next sweep:
+
+- Copy the programs into the prefix instead of symlinking them. The runner rejects an image behind a symlinked directory ("unsafe file type or link"), so AutoHotkey, Rufus, Godot's console wrapper and sqlite3 had to be rerun from real copies. They then behaved the same on both builds.
+- Audacity no longer exits 0. On both builds it times out in a modal loop after one scripted close, and exits 3 after 270 windows and 33 paints with two. The cause is not known, but it predates this branch.
+
+### Wine `user32` tests
+
+`scripts/win64/winetest.py build-gui/transmute-win64 user32`, 24 units, 90 s each:
+
+| Build | clean | with failures | missing service | crash | timeout | checks | failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `c0f79b1b` | 1 | 6 | 10 | 6 | 1 | 1718 | 272 |
+| this branch | 1 | 6 | 8 | 8 | 1 | 1998 | 304 |
+
+There are no regressions against `baseline.json`, which this branch does not change. Failures rise because units run further:
+
+- `msg` used to stop at `ImmDisableIME` with 0 checks. It now times out at 90 s with 272 checks and 32 failures. With `--timeout 300` it runs for 154 s and ends in the `TimerProc` crash below, with 340 checks and 40 failures. These are the harness's summary counts, which miss most of the unit because it crashes before its final summary: the raw log has 1960 "Test failed" lines. Compare raw logs when working on this unit.
+- `clipboard` gets past `InSendMessageEx` and crashes later. `dde` runs 24 checks instead of 16. `input` no longer hangs and stops at `SetDoubleClickTime`. `sysparams` crashes instead of timing out.
+
+### Left to do
+
+- **TimerProc exceptions.** An exception in a `TimerProc` during `DispatchMessage` should be swallowed (Windows' default timer exception suppression). It needs an SEH boundary in the runtime, and the Wine `msg` unit stops there (`msg.c:11881`).
+- **Per-queue active and focus windows.** The active window is still global, filtered per thread. Wine's `msg` unit fails "expected active … got 0" at lines 20108 and 20115, and "parent should NOT be unlinked" at 10995.
+- **Qt 6 programs.** They need `msvcp140_1` `std::pmr` support (qView, Flameshot) and a fix for CopyQ's `icuuc.dll` base collision (loader).
+- **Audacity.** It hangs or exits 3 depending on the script, on `c0f79b1b` too (see the survey sweep).
+- **DB Browser warnings.** Its warnings box would disappear with `IDWriteGdiInterop` (`gui/dwrite.mm`) and a `NetworkListManager` class.
+- **`win64_m6_com_shell_browse`.** It failed once under `ctest -j2` and passed 30 isolated runs. Watch it.
+- **Wine `cursoricon` unit.** It crashes the host in GDI `Bitmap::sync`. This also happens on `c0f79b1b`.
 
 ## Vulkan and Direct3D (`feat/d3d`)
 
