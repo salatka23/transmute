@@ -410,6 +410,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     }
     if (name.empty() && library == "comctl32.dll") {
         switch (ordinal) {
+        case 6: name = "CreateStatusWindowA"; break;
         case 16: name = "CreateUpDownControl"; break;
         case 17: name = "InitCommonControls"; break;
         case 344: name = "TaskDialog"; break;
