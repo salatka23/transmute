@@ -31,6 +31,7 @@
 #include "win64/gui/characters.hpp"
 #include "win64/gui/stations.hpp"
 #include "win64/gui/accessibility.hpp"
+#include "win64/gui/dde.hpp"
 #include "win64/gui/glyphs.hpp"
 
 #include <algorithm>
@@ -6243,6 +6244,7 @@ struct Gui::Impl {
         if (auto spooled = spooler::dispatch(name, c)) return *spooled;
         if (auto mapped = characters::dispatch(name, c)) return *mapped;
         if (auto station = stations::dispatch(name, c)) return *station;
+        if (auto exchanged = dde::dispatch(name, c)) return *exchanged;
         if (offscreen::main_thread() && !gui_thread) gui_thread = c.thread_id();
         if (name=="PostThreadMessageW" || name=="PostThreadMessageA") {
             // Thread messages have no window. Only the GUI thread has a queue.
@@ -7203,7 +7205,7 @@ bool Gui::supports(std::string_view name) {
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
-    return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || characters::supports(name) || stations::supports(name) || accessibility::supports(name) || desktop::supports(name) ||
+    return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || characters::supports(name) || stations::supports(name) || accessibility::supports(name) || dde::supports(name) || desktop::supports(name) ||
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);
