@@ -15,11 +15,11 @@ for mode in ("interp", "jit"):
             stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
         )
         elapsed = time.perf_counter() - start
-        assert run.returncode == 0 and run.stdout == b"D3D8 verified 3072 pixels\n", run
+        assert run.returncode == 0 and run.stdout == b"D3D8 verified 3072 pixels and 4 mip levels\n", run
         stats = json.loads(run.stderr)
         assert not stats["exit_code"] and stats["metal_ns"] > 0, stats
-        # Two fixed-function and three shader draws, one of them hidden.
-        assert stats["metal_draws"] == 5 and stats["presents"] == 1, stats
+        # Two fixed-function and three shader draws, one of them hidden, and four mip levels.
+        assert stats["metal_draws"] == 9 and stats["presents"] == 1, stats
         assert stats["live_objects"] == 0, stats
         if mode == "jit":
             assert stats["host"] == "arm64" and stats["jit_instructions"] and not stats["fallback"], stats

@@ -232,6 +232,43 @@ u32 entry(void) {
     CHECK(F(copy, 10, call0_fn)(copy));
     CHECK(D(Present, present_fn, 0, 0, 0, 0));
 
+    // Writing a whole mip chain through its first level fills every level.
+    object* chain = 0;
+    CHECK(D(CreateTexture, create_texture_fn, 8, 8, 0, 0, 21, 1, &chain));
+    CHECK(F(chain, 16, lock_level_fn)(chain, 0, &lr, 0, 0));
+    u32* texel = lr.bits;
+    for (u32 l = 0; l < 4; ++l)
+        for (u32 i = 64 >> 2 * l; i--;) *texel++ = 0xff000000 | 0x111111 * (l + 1);
+    CHECK(F(chain, 17, call1_fn)(chain, 0));
+    texel = lr.bits;
+    for (u32 l = 0; l < 4; texel += 64 >> 2 * l, ++l) {
+        CHECK(F(chain, 16, lock_level_fn)(chain, l, &lr, 0, 0x10));
+        CHECK(lr.bits != texel || *texel != (0xff000000 | 0x111111 * (l + 1)));
+        CHECK(F(chain, 17, call1_fn)(chain, l));
+    }
+    CHECK(D(SetTexture, set_texture_fn, 0, chain));
+    CHECK(D(SetRenderState, call2_fn, 7, 0));                // ZENABLE
+    CHECK(D(SetPixelShader, call1_fn, 0));
+    CHECK(D(SetVertexShader, call1_fn, 0x104));
+    CHECK(D(SetTextureStageState, call3_fn, 0, 1, 2));       // COLOROP SELECTARG1
+    CHECK(D(SetTextureStageState, call3_fn, 0, 2, 2));       // COLORARG1 TEXTURE
+    CHECK(D(SetTextureStageState, call3_fn, 0, 18, 1));      // MIPFILTER POINT
+    CHECK(F(device, BeginScene, call0_fn)(device));
+    for (u32 l = 0; l < 4; ++l) {
+        const float x0 = l * 16 - 0.5f, x1 = x0 + 16;
+        struct { float x, y, z, w, u, v; } tile[4] = {
+            {x0, -0.5f, 0.5f, 1, 0, 0}, {x1, -0.5f, 0.5f, 1, 1, 0}, {x1, 47.5f, 0.5f, 1, 1, 1}, {x0, 47.5f, 0.5f, 1, 0, 1},
+        };
+        CHECK(D(SetTextureStageState, call3_fn, 0, 20, l));  // MAXMIPLEVEL
+        CHECK(D(DrawPrimitiveUP, draw_up_fn, 6, 2, tile, sizeof tile[0]));
+    }
+    CHECK(F(device, EndScene, call0_fn)(device));
+    CHECK(D(CopyRects, copy_fn, back, halves, 2, copy, places));
+    CHECK(F(copy, 9, lock_rect_fn)(copy, &lr, 0, 0x10));
+    for (u32 l = 0; l < 4; ++l)
+        CHECK((((u32*)((char*)lr.bits + 24 * lr.pitch))[l * 16 + 8] & 0xffffff) != 0x111111 * (l + 1));
+    CHECK(F(copy, 10, call0_fn)(copy));
+
     // Unbind everything the device holds, then every reference must drop to zero.
     CHECK(D(SetTexture, set_texture_fn, 0, 0));
     CHECK(D(SetStreamSource, stream_fn, 0, 0, 0));
@@ -241,11 +278,11 @@ u32 entry(void) {
     CHECK(D(DeletePixelShader, call1_fn, ps));
     CHECK(!D(DeletePixelShader, call1_fn, ps));
     DROP(back); // counted by the device
-    CHECK(DROP(copy) || DROP(texture) || DROP(vb) || DROP(ib));
+    CHECK(DROP(copy) || DROP(chain) || DROP(texture) || DROP(vb) || DROP(ib));
     CHECK(DROP(device));
     CHECK(DROP(d3d));
     DestroyWindow(window);
     CHECK(matched != 64 * 48);
-    PRINT("D3D8 verified 3072 pixels\n");
+    PRINT("D3D8 verified 3072 pixels and 4 mip levels\n");
     return 0;
 }

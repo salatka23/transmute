@@ -522,14 +522,33 @@ Surface& Runtime::Impl::make_surface(DirectDraw& d, unsigned face, const Surface
         s.storage.memory = desc.memory;
         s.storage.user = true;
         if (!block_format(s.format)) s.pitch = desc.pitch;
-    } else {
-        s.storage.memory = host.vm.allocate(surface_bytes(s), true);
-        if (!s.storage.memory) {
-            surfaces.erase(s.block);
-            throw Failure{no_memory};
-        }
     }
     return s;
+}
+
+// The levels follow each other like those of the Direct3D 9 core, because
+// some programs write all of them through the address of the first.
+void Runtime::Impl::place(Va first) {
+    std::size_t total = 0;
+    const auto levels = [&](auto&& use) {
+        for (auto at = first; at; at = surface(at).next_level) if (auto& s = surface(at); !s.storage.user) use(s);
+    };
+    levels([&](Surface& s) { total += surface_bytes(s); });
+    if (!total) return;
+    auto at = host.vm.allocate(total, true);
+    if (!at) {
+        const auto root = surface(first).root;
+        if (auto& d = need(draws, surface(root).draw); d.primary == root) d.primary = 0;
+        for (const auto child : surface(root).children) surfaces.erase(child);
+        surfaces.erase(root);
+        throw Failure{no_memory};
+    }
+    const std::shared_ptr<void> block(nullptr, [this, at](void*) { host.vm.release(at); });
+    levels([&](Surface& s) {
+        s.storage.memory = at;
+        s.storage.block = block;
+        at += surface_bytes(s);
+    });
 }
 
 namespace {
@@ -666,7 +685,9 @@ Va Runtime::Impl::create_surface(Call& c, DirectDraw& d, unsigned face, Va desc,
             next.caps[0] &= ~Dword(Visible | Primary);
             if (!i) next.caps[0] |= BackBuffer;
             next.flags &= ~HasMemory;
-            surfaces.at(root_block).chain.push_back(child(next).block);
+            const auto back = child(next).block;
+            surfaces.at(root_block).chain.push_back(back);
+            place(back);
         }
     }
     const unsigned faces = in.caps[1] & CubeMap ? 6 : 1;
@@ -695,6 +716,7 @@ Va Runtime::Impl::create_surface(Call& c, DirectDraw& d, unsigned face, Va desc,
             surfaces.at(previous).next_level = s.block;
             previous = s.block;
         }
+        place(surfaces.at(root_block).faces.back());
     }
     auto& made = surfaces.at(root_block);
     if (face >= Draw4) {
@@ -725,7 +747,6 @@ void Runtime::Impl::destroy_surface(Call& c, Va block) {
         }
     for (auto& [id, data] : s->data) if (data.object) guest(c, memory.read<Va>(memory.read<Va>(data.object) + 16), {data.object});
     release_mirrors(s->storage);
-    if (!s->storage.user) host.vm.release(s->storage.memory);
     s->storage = {};
     s->dead = true;
     if (auto* d = find(draws, s->draw)) {
@@ -878,6 +899,9 @@ Va Runtime::Impl::unlock(Call& c, Surface& s, unsigned face) {
     }
     if (s.lock_read_only) return ok;
     touched(s);
+    // The program may have written the lower levels too.
+    for (auto at = s.next_level; at; at = surface(at).next_level)
+        if (auto& level = surface(at); !level.storage.target_newer) touched(level);
     if (s.caps[0] & Primary) show(c, s.block, r);
     return ok;
 }
@@ -1153,7 +1177,7 @@ Va Runtime::Impl::get_dc(Call& c, Surface& s, Va out) {
     }
     memory.write(bits, self.dc_before.data(), self.dc_before.size());
     if (self.shares_dc()) {
-        if (!self.storage.user) host.vm.release(self.storage.memory);
+        self.storage.block.reset();
         self.storage.memory = bits;
         self.storage.user = true;
         self.pitch = Dword(stride);
@@ -1509,7 +1533,7 @@ Va Runtime::Impl::surface_method(Name op, Call& c) {
         if (d.flags & HasWidth) { s.width = d.width; s.pitch = d.pitch; }
         if (d.flags & HasHeight) s.height = d.height;
         if (d.flags & HasFormat) s.format = d.format;
-        if (!s.storage.user) host.vm.release(s.storage.memory);
+        s.storage.block.reset();
         s.storage.memory = d.memory;
         s.storage.user = true;
         release_mirrors(s.storage);
@@ -1860,6 +1884,7 @@ Va Runtime::Impl::draw_method(Name op, Call& c) {
         desc.memory = source->storage.memory;
         auto& copy = make_surface(d, face, desc);
         copy.caps = source->caps;
+        copy.storage.block = source->storage.block;
         const auto slot = std::find(copy.references.begin(), copy.references.end(), 1u) - copy.references.begin();
         memory.write(b, copy.block + Va(slot) * 8);
         return ok;

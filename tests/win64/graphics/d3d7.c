@@ -48,6 +48,7 @@ typedef u32 (*set_window_fn)(object*, u32, handle);
 typedef u32 (*set_object_fn)(object*, object*);
 typedef u32 (*lock_fn)(object*, const rect*, surface_desc*, u32, handle);
 typedef u32 (*unlock_fn)(object*, void*);
+typedef u32 (*attached_fn)(object*, const u32*, object**);
 typedef u32 (*blt_fn)(object*, const rect*, object*, const rect*, u32, const blt_fx*);
 typedef u32 (*key_fn)(object*, u32, const u32*);
 typedef u32 (*enum_fn)(object*, u32 (*)(char*, char*, void*, void*), void*);
@@ -66,7 +67,7 @@ typedef u32 (*draw_buffer_fn)(object*, u32, object*, u32, u32, u32);
 
 enum {
     CreateClipper = 4, CreatePalette = 5, CreateSurface = 6, SetCooperativeLevel = 20,
-    AddAttachedSurface = 3, Blt = 5, Lock = 25, SetClipper = 28, SetColorKey = 29, SetPalette = 31, Unlock = 32,
+    AddAttachedSurface = 3, Blt = 5, GetAttachedSurface = 12, Lock = 25, SetClipper = 28, SetColorKey = 29, SetPalette = 31, Unlock = 32,
     EnumDevices = 3, CreateDevice = 4, CreateVertexBuffer = 5,
     BeginScene = 5, EndScene = 6, Clear = 10, SetTransform = 11, SetViewport = 13, SetMaterial = 16, SetLight = 18,
     SetRenderState = 20, DrawPrimitive = 25, DrawPrimitiveVB = 31, SetTexture = 35, SetTextureStageState = 37, LightEnable = 44,
@@ -140,6 +141,55 @@ static u32 quad(object* device, int left, int top, int right, int bottom, float 
         {x0, y0, z, 1, color, 0, 0}, {x1, y0, z, 1, color, 1, 0}, {x0, y1, z, 1, color, 0, 1}, {x1, y1, z, 1, color, 1, 1},
     };
     return S(device, DrawPrimitive, draw_fn, 5, 0x144, v, 4, 0);
+}
+
+// Writes a whole mip chain through its first level, then shows each level in
+// a strip below the scene.
+static int mip_chain(object* draw, object* device, object* target) {
+    object* chain = 0;
+    surface_desc d;
+    clear(&d, sizeof d);
+    d.size = sizeof d;
+    d.flags = 0x1007;                                         // CAPS | HEIGHT | WIDTH | PIXELFORMAT
+    d.width = d.height = 8;
+    d.format = (pixel_format){32, 0x40, 0, 32, 0xff0000, 0xff00, 0xff, 0};
+    d.caps = 0x401008;                                        // TEXTURE | MIPMAP | COMPLEX
+    d.caps2 = 0x10;                                           // TEXTUREMANAGE
+    CHECK(S(draw, CreateSurface, create_fn, &d, &chain, 0));
+    CHECK(S(chain, Lock, lock_fn, 0, &d, 1, 0));
+    u32 *texel = d.bits, *first = texel;
+    for (u32 l = 0; l < 4; ++l)
+        for (u32 i = 64 >> 2 * l; i--;) *texel++ = 0x111111 * (l + 1);
+    CHECK(S(chain, Unlock, unlock_fn, 0));
+    object* level = chain;
+    for (u32 l = 0; l < 4; first += 64 >> 2 * l, ++l) {
+        CHECK(S(level, Lock, lock_fn, 0, &d, 0x10, 0));
+        CHECK(d.bits != first || *first != 0x111111 * (l + 1));
+        CHECK(S(level, Unlock, unlock_fn, 0));
+        const u32 lower[4] = {0x401000, 0, 0, 0};
+        object* next = 0;
+        CHECK((S(level, GetAttachedSurface, attached_fn, lower, &next) != 0) != (l == 3));
+        if (level != chain) DROP(level);
+        level = next;
+    }
+    CHECK(S(device, SetTexture, texture_fn, 0, chain));
+    CHECK(S(device, SetTextureStageState, stage_fn, 0, 18, 2)); // MIPFILTER, point
+    CHECK(N(device, BeginScene));
+    for (u32 l = 0; l < 4; ++l) {
+        CHECK(S(device, SetTextureStageState, stage_fn, 0, 20, l)); // MAXMIPLEVEL
+        CHECK(quad(device, (int)l * 8 + 64, 52, (int)l * 8 + 72, 60, 0, 0xffffffff));
+    }
+    CHECK(N(device, EndScene));
+    CHECK(S(device, SetTexture, texture_fn, 0, 0));
+    clear(&d, sizeof d);
+    d.size = sizeof d;
+    CHECK(S(target, Lock, lock_fn, 0, &d, 0x10, 0));
+    for (u32 l = 0; l < 4; ++l) if (!near(((u32*)((char*)d.bits + 53 * d.pitch))[68 + 8 * l], 0x111111 * (l + 1), l, 0)) return 1;
+    CHECK(S(target, Unlock, unlock_fn, 0));
+    // Leave the scene as it was.
+    CHECK(quad(device, 64, 52, 96, 60, 0, 0xff000000 | Background));
+    CHECK(DROP(chain));
+    return 0;
 }
 
 static int render(void) {
@@ -275,6 +325,8 @@ static int render(void) {
     CHECK(((u16*)((char*)d.bits + 5 * d.pitch))[70] != 0x4000 || ((u16*)((char*)d.bits + 20 * d.pitch))[90] != 0x2000);
     CHECK(S(depth, Unlock, unlock_fn, 0));
 
+    CHECK(mip_chain(draw, device, target));
+
     rect place;
     GetWindowRect(window, &place);
     CHECK(S(primary, Blt, blt_fn, &place, target, 0, 0x1000000, 0));
@@ -295,7 +347,7 @@ static int render(void) {
 
 u32 entry(void) {
     CHECK(render());
-    CHECK(checked != 2 * Width * Height);
+    CHECK(checked != 2 * Width * Height + 4);
     PRINT("Direct3D 7 verified 12288 pixels\n");
     return 0;
 }

@@ -6,6 +6,7 @@
 
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -126,6 +127,7 @@ struct DirectDraw : Unknown {
 // Pixel storage, which Flip moves between the surfaces of a chain.
 struct Storage {
     Va memory{};
+    std::shared_ptr<void> block; // the allocation it is in, which the levels of a mipmap share
     bool user{}, gdi{};
     // Copies in the Direct3D 9 core: a render target or depth buffer, and in
     // the first level of a texture all its levels in one core texture.
@@ -301,6 +303,7 @@ struct Runtime::Impl {
     Va query_draw(DirectDraw& d, unsigned face, Va iid, Va out);
     Va create_surface(Call& c, DirectDraw& d, unsigned face, Va desc, Va out);
     Surface& make_surface(DirectDraw& d, unsigned face, const SurfaceDesc& desc);
+    void place(Va first);              // gives a surface and its lower levels their memory
     void destroy_surface(Call& c, Va block);
     Dword release_surface(Call& c, Surface& s, unsigned face);
     Va set_level(Call& c, DirectDraw& d, unsigned face, Va window, Dword flags);
