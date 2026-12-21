@@ -34,6 +34,9 @@ public:
     using Events = std::function<std::function<void()>(Va)>;
     using Apcs = std::function<std::function<void(unsigned,unsigned)>(Va,Va)>;
     void bind_events(Events events, Apcs apcs = {});
+    // Guest environment lookup for GetTempPath.
+    using Variables = std::function<std::optional<std::u16string>(std::u16string_view)>;
+    void bind_environment(Variables variables);
     static bool owns_wait(Va handle);
     WaitSource wait_source(Va handle, std::function<void()> wake);
     void request_stop(); // release any indefinite completion waits before joining guest workers

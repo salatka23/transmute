@@ -753,6 +753,26 @@ void time_and_paths(Process& p) {
     check(p("GetDiskFreeSpaceExW", {0, result, result+8, result+16}) &&
           m.read<Va>(result) <= m.read<Va>(result+8) && m.read<Va>(result+8) > 0, "disk totals");
     check(p("GetTempPathW", {260, result}) > 0 && Call(m, {}).wide(result).ends_with(u"\\"), "temp path");
+    // TMP comes first, and an empty value counts as unset. The wide form
+    // clears the unused part of the buffer, or all of one that is too short.
+    std::u16string tmp = u"C:\\Windows", other = u"C:\\Other\\";
+    p.api.bind_environment([&](std::u16string_view name) -> std::optional<std::u16string> {
+        if (name == u"TMP") return tmp;
+        if (name == u"TEMP") return other;
+        return std::nullopt;
+    });
+    for (auto name : {"GetTempPathW", "GetTempPath2W"}) {
+        for (unsigned i = 0; i < 24; ++i) m.write<char16_t>(result + 2*i, u'a');
+        check(p(name, {20, result}) == 11 && Call(m, {}).wide(result) == u"C:\\Windows\\" &&
+              m.read<char16_t>(result + 38) == 0 && m.read<char16_t>(result + 40) == u'a', "TMP and cleared tail");
+        for (unsigned i = 0; i < 24; ++i) m.write<char16_t>(result + 2*i, u'a');
+        check(p(name, {5, result}) == 12 && m.read<char16_t>(result) == 0 && m.read<char16_t>(result + 8) == 0 &&
+              m.read<char16_t>(result + 10) == u'a' && p(name, {0, 0}) == 12, "short temp path buffer");
+    }
+    m.write<char>(result, 'a');
+    check(p("GetTempPathA", {5, result}) == 12 && m.read<char>(result) == 'a', "short ANSI buffer untouched");
+    tmp.clear();
+    check(p("GetTempPathW", {260, result}) == 9 && Call(m, {}).wide(result) == other, "TEMP after an empty TMP");
     p.string(path, u"..");
     check(p("SetCurrentDirectoryW", {path}), "return to root");
     p.string(path, u"child");

@@ -32,7 +32,7 @@ constexpr std::string_view paired[]{
     "CreateFile", "GetFileAttributes", "GetFileAttributesEx", "SetFileAttributes", "CreateDirectory",
     "RemoveDirectory", "DeleteFile", "MoveFile", "MoveFileEx", "MoveFileWithProgress", "CopyFile", "CopyFileEx",
     "ReplaceFile", "CreateHardLink", "FindFirstFile", "FindFirstFileEx", "FindNextFile", "GetFullPathName",
-    "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetLogicalDriveStrings", "GetDriveType",
+    "SetCurrentDirectory", "GetCurrentDirectory", "GetTempPath", "GetTempPath2", "GetLogicalDriveStrings", "GetDriveType",
     "GetDiskFreeSpace", "GetDiskFreeSpaceEx", "CreateFileMapping", "OpenFileMapping",
     "GetFileSecurity", "SetFileSecurity", "GetFinalPathNameByHandle", "GetVolumePathName",
     "GetVolumeInformation", "GetCompressedFileSize", "GetTempFileName"
@@ -355,6 +355,7 @@ struct FileApi::Impl {
     CompletionPorts ports;
     DirectoryChanges changes{files,ports};
     std::atomic<bool> stopping{};
+    Variables variables;
     std::map<Va, Handle> handles;
     std::map<std::u16string, std::weak_ptr<FileSection>> named;
     std::map<Va, std::shared_ptr<MemoryView>> views;
@@ -607,6 +608,38 @@ struct FileApi::Impl {
         throw FileError(80, "temporary names exhausted");
     }
 
+    // The first of TMP, TEMP, USERPROFILE and the Windows directory, made
+    // absolute. Windows does not check that the directory exists.
+    // GetTempPath2 differs only for SYSTEM processes, which do not exist here.
+    Va temp_path(Request r) {
+        constexpr std::u16string_view standard = u"C:\\Temp\\";
+        std::u16string path;
+        if (!variables) path = standard;
+        for (auto name : {u"TMP", u"TEMP", u"USERPROFILE"})
+            if (path.empty() && variables) path = variables(name).value_or(std::u16string{});
+        path = files.full_path(path.empty() ? u"C:\\Windows" : path);
+        if (!path.ends_with(u'\\')) path += u'\\';
+        if (path == standard) {
+            // The default directory always exists on an installed system.
+            try { files.make_directory(standard); }
+            catch (const FileError& e) {
+                if (e.code != 183 || !(files.info(standard).attributes & 0x10)) throw;
+            }
+        }
+        const auto capacity = r.dword(0);
+        const auto length = r.string(path, capacity, r.arg(1));
+        if (r.wide && r.arg(1)) {
+            // The wide form clears what the path leaves of the buffer, or all
+            // of a buffer that is too short, up to the longest possible path.
+            const auto end = std::min<Va>(capacity, 32767), start = length < capacity ? length : 0;
+            if (start < end) {
+                const std::u16string zeros(end - start, u'\0');
+                r.call.memory.write(r.arg(1) + 2 * start, zeros.data(), 2 * zeros.size());
+            }
+        }
+        return length;
+    }
+
     Va disk(std::string_view op, Request r) {
         if (op == "GetTempFileName") return temporary_name(r);
         if (op.starts_with("GetVolumeInformation")) {
@@ -664,14 +697,7 @@ struct FileApi::Impl {
             return 1;
         }
         if (op == "GetFullPathName") return r.string(files.full_path(r.path(0)), r.dword(1), r.arg(2), r.arg(3));
-        if (op == "GetTempPath") {
-            constexpr auto temp = u"C:\\Temp\\";
-            try { files.make_directory(temp); }
-            catch (const FileError& e) {
-                if (e.code != 183 || !(files.info(temp).attributes & 0x10)) throw;
-            }
-            return r.string(temp, r.dword(0), r.arg(1));
-        }
+        if (op.starts_with("GetTempPath")) return temp_path(r);
         if (r.arg(0) && !(files.info(r.path(0)).attributes & 0x10)) throw FileError(267, "not a directory");
         if (op == "GetDriveType") return 3;
         const auto space = files.space();
@@ -930,7 +956,7 @@ struct FileApi::Impl {
             return section(op, r);
         if (op.ends_with("CurrentDirectory") || op.starts_with("GetLogicalDrive") ||
             op.starts_with("GetDiskFreeSpace") || op == "GetDriveType" || op == "GetFullPathName" ||
-            op == "GetTempPath" || op == "GetTempFileName" || op.starts_with("GetVolume") ||
+            op.starts_with("GetTempPath") || op == "GetTempFileName" || op.starts_with("GetVolume") ||
             op == "GetCompressedFileSize") return disk(op, r);
         if (op == "AreFileApisANSI") return ansi;
         if (op == "SetFileApisToOEM" || op == "SetFileApisToANSI") {
@@ -1040,6 +1066,7 @@ void FileApi::close_file(Va token, const File& expected, bool borrowed) {
 
 CompletionPorts& FileApi::completion_ports() { return impl_->ports; }
 void FileApi::bind_events(Events events, Apcs apcs) { impl_->changes.bind(std::move(events),std::move(apcs)); }
+void FileApi::bind_environment(Variables variables) { impl_->variables = std::move(variables); }
 bool FileApi::owns_wait(Va handle) {
     return DirectoryChanges::owns(handle) || (handle>=first_handle && handle<handle_limit);
 }

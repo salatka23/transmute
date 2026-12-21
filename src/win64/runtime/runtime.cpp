@@ -53,6 +53,7 @@ Runtime::Runtime(Launch options)
                   [this] { return crt_data("_fmode"); });
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
+    file_api_.bind_environment([this](std::u16string_view name) { return env_.get(name); });
     file_api_.bind_events([this](Va handle) { return threads_.io_event(handle); },
         [this](Va callback,Va overlap) { return threads_.io_apc(callback,overlap); });
     system_services_.bind_network({
