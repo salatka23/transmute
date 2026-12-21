@@ -244,6 +244,8 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         ++stats_.relocations;
     }
     const auto base = mod.base;
+    if (options_.trace) std::fprintf(stderr,"  map %s at 0x%llx size 0x%llx\n",name.c_str(),
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(mod.image->size()));
     mod.image->map(memory_,base);
     vm_.register_image(base,mod.image->size());
     if (main) {
@@ -467,16 +469,22 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
             return 0;
         }
         std::lock_guard lock(modules_mutex_);
+        auto report = [&](const char* reason) {
+            if (options_.trace && c.arg(0))
+                std::fprintf(stderr,"  %s %s failed: %s\n",std::string(name).c_str(),path().c_str(),reason);
+        };
         try {
             auto result = c.arg(0) ? load(t,path(),false,false,flags) : 0;
-            if (!result) c.error(126);
+            if (!result) { c.error(126); report("not found"); }
             return result;
         } catch (const LoadError& e) {
             collect_modules(t);
             c.error(e.code);
-        } catch (const PeError&) {
+            report(e.what());
+        } catch (const PeError& e) {
             collect_modules(t);
             c.error(193);
+            report(e.what());
         }
         return 0;
     }
@@ -496,8 +504,10 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         return 0;
     }
     if (name == "RtlPcToFileHeader") {
+        // Only loaded images have a file header; dynamic tables do not.
         const auto info = module_for(c.arg(0));
-        const auto base = info ? info->base : 0;
+        std::lock_guard lock(modules_mutex_);
+        const auto base = info && modules_.contains(info->base) ? info->base : 0;
         if (c.arg(1)) memory_.write(c.arg(1),base);
         return base;
     }
@@ -508,7 +518,7 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         Va base = image_base_;
         if (flags & 4) {
             const auto mod = module_for(c.arg(1));
-            base = mod ? mod->base : 0;
+            base = mod && modules_.contains(mod->base) ? mod->base : 0;
         } else if (c.arg(1)) {
             base = lookup(name.back() == 'A' ? c.narrow(c.arg(1)) : utf8(c.wide(c.arg(1))));
         }

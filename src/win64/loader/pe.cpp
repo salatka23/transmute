@@ -72,6 +72,9 @@ public:
     PeImage parse() {
         headers();
         relocations();
+        // An IL-only image has no native code whose addresses depend on the
+        // load base (its x86 stub is never run), so it maps anywhere.
+        if (il_only_) image_.relocatable_ = true;
         imports(false);
         imports(true);
         exports();

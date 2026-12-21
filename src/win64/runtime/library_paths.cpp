@@ -14,6 +14,9 @@ namespace {
 constexpr unsigned dll_load_dir = 0x100, app_dir = 0x200, user_dirs = 0x400, system32 = 0x800;
 constexpr unsigned default_dirs = 0x1000, search_dirs = app_dir | user_dirs | system32;
 constexpr unsigned allowed_default = default_dirs | search_dirs;
+// LOAD_WITH_ALTERED_SEARCH_PATH: an absolute path is loaded as named. It
+// cannot be combined with the LOAD_LIBRARY_SEARCH_* flags.
+constexpr unsigned altered_search = 8;
 
 bool local_absolute(std::u16string_view text) {
     return text.size() >= 2 && (text[0] == u'C' || text[0] == u'c') && text[1] == u':' &&
@@ -100,6 +103,7 @@ struct LibraryPaths::Impl {
     }
 
     std::optional<Source> find(std::u16string name, unsigned flags, unsigned mode) const {
+        if (flags == altered_search) flags = 0;
         if (name.empty() || (flags & ~(allowed_default | dll_load_dir))) return std::nullopt;
         if ((flags & dll_load_dir) && !local_absolute(name)) return std::nullopt;
         const auto separator = name.find_last_of(u"\\/:");
