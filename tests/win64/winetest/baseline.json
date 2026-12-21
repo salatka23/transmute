@@ -12,7 +12,7 @@
   "cmd.exe_test:directory",
   "combase_test:string",
   "comctl32_test:button",
-  "comctl32_test:datetime",
+  "comctl32_test:edit",
   "comctl32_test:mru",
   "comdlg32_test:finddlg",
   "comdlg32_test:fontdlg",
@@ -58,16 +58,16 @@
   "findstr.exe_test:findstr",
   "fsutil.exe_test:fsutil",
   "fusion_test:asmcache",
-  "fusion_test:asmenum",
   "fusion_test:asmname",
+  "fusion_test:fusion",
   "gameux_test:gameexplorer",
   "gameux_test:gamestatistics",
   "gdi32_test:generated",
   "gdi32_test:mapping",
-  "gdi32_test:pen",
+  "gdi32_test:palette",
+  "gdiplus_test:graphicspath",
   "gdiplus_test:matrix",
   "gdiplus_test:metafile",
-  "gdiplus_test:pathiterator",
   "geolocation_test:geolocator",
   "graphicscapture_test:graphicscapture",
   "hid_test:device",
@@ -140,9 +140,11 @@
   "ntdll_test:pipe",
   "ole32_test:dragdrop",
   "ole32_test:errorinfo",
+  "ole32_test:propvariant",
   "oleacc_test:main",
   "oleaut32_test:olefont",
   "oleaut32_test:olepicture",
+  "oleaut32_test:safearray",
   "oledb32_test:convert",
   "opcservices_test:opcservices",
   "pstorec_test:pstorec",
@@ -190,8 +192,8 @@
   "urlmon_test:misc",
   "urlmon_test:protocol",
   "user32_test:generated",
+  "user32_test:resource",
   "user32_test:uitools",
-  "user32_test:wsprintf",
   "vbscript_test:createobj",
   "vbscript_test:run",
   "vbscript_test:vbscript",
@@ -199,7 +201,6 @@
   "vcomp110_test:vcomp110",
   "vcomp_test:vcomp",
   "virtdisk_test:virtdisk",
-  "vulkan-1_test:vulkan",
   "wbemprox_test:query",
   "wiaservc_test:wia",
   "windows.applicationmodel_test:model",
@@ -250,7 +251,9 @@
   "xcopy.exe_test:xcopy",
   "xinput1_3_test:xinput"
  ],
- "flaky": [],
+ "flaky": [
+  "vulkan-1_test:vulkan"
+ ],
  "unlisted": {
   "activeds_test": "AMD64 PE: unresolved import activeds.dll!ADsBuildVarArrayInt",
   "adsldp_test": "AMD64 PE: unresolved import activeds.dll!ADsGetObject",
@@ -2164,7 +2167,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ole32.dll!CreateILockBytesOnHGlobal"
+   "service": "ole32.dll!OleCreateDefaultHandler"
   },
   "ole32_test:dragdrop": {
    "state": "failed",
@@ -2196,7 +2199,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ole32.dll!StgCreateDocfile"
+   "service": "ole32.dll!OleCreate"
   },
   "ole32_test:ole_server": {
    "state": "timeout",
@@ -2204,22 +2207,19 @@
    "failures": 0
   },
   "ole32_test:propvariant": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "ole32.dll!PropVariantCopy"
+   "state": "failed",
+   "executed": 1577,
+   "failures": 1
   },
   "ole32_test:stg_prop": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "ole32.dll!StgCreateDocfile"
+   "state": "failed",
+   "executed": 248,
+   "failures": 2
   },
   "ole32_test:storage32": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "ole32.dll!CreateILockBytesOnHGlobal"
+   "state": "failed",
+   "executed": 18954,
+   "failures": 1474
   },
   "ole32_test:usrmarshal": {
    "state": "unimplemented",
@@ -2233,10 +2233,9 @@
    "failures": 0
   },
   "oleaut32_test:dispatch": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "oleaut32.dll!LoadTypeLib"
+   "failures": 0
   },
   "oleaut32_test:olefont": {
    "state": "skipped",
@@ -2249,22 +2248,19 @@
    "failures": 0
   },
   "oleaut32_test:safearray": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "oleaut32.dll!SafeArrayAllocDescriptor"
+   "state": "failed",
+   "executed": 11559,
+   "failures": 23
   },
   "oleaut32_test:tmarshal": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "oleaut32.dll!LoadTypeLib"
+   "failures": 0
   },
   "oleaut32_test:typelib": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "oleaut32.dll!LoadTypeLib"
+   "failures": 0
   },
   "oleaut32_test:usrmarshal": {
    "state": "unimplemented",
@@ -2276,19 +2272,18 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "oleaut32.dll!VarFormatNumber"
+   "service": "oleaut32.dll!VarTokenizeFormatString"
   },
   "oleaut32_test:vartest": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "oleaut32.dll!VarBstrFromBool"
+   "service": "kernel32.dll!SetLocaleInfoW"
   },
   "oleaut32_test:vartype": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "oleaut32.dll!VarI1FromI2"
+   "failures": 0
   },
   "oledb32_test:convert": {
    "state": "skipped",
@@ -2735,15 +2730,14 @@
    "failures": 0
   },
   "shell32_test:shellpath": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "shell32.dll!SHGetFolderLocation"
+   "state": "clean",
+   "executed": 403,
+   "failures": 0
   },
   "shell32_test:shfldr_special": {
    "state": "failed",
-   "executed": 21,
-   "failures": 11
+   "executed": 40,
+   "failures": 12
   },
   "shell32_test:shlexec": {
    "state": "unimplemented",
@@ -2758,10 +2752,9 @@
    "service": "shell32.dll!SHGetImageList"
   },
   "shell32_test:shlfolder": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "shell32.dll!SHBindToParent"
+   "failures": 0
   },
   "shell32_test:shlview": {
    "state": "crash",
