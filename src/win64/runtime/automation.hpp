@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace transmute::win64 {
@@ -26,7 +27,14 @@ public:
     // host_image maps the guest name of an image outside the prefix to its file.
     using HostImage = std::function<std::optional<std::filesystem::path>(std::u16string_view)>;
     void bind_system(Files* files,Registry* registry,HostImage host_image={});
+    // CoTaskMemAlloc and CoTaskMemFree for PROPVARIANT payloads.
+    using TaskMemory = std::function<Va(std::string_view,Memory&,std::span<const Va>)>;
+    void bind_task_memory(TaskMemory task) { task_memory_=std::move(task); }
 private:
+    TaskMemory task_memory_;
+    unsigned prop_clear(Call& call, Va value);
+    unsigned prop_copy(Call& call, Va destination, Va source);
+    Va prop_api(std::string_view name, Call& call);
     VirtualMemory& vm_;
     struct Arrays;
     struct TypeInfos;

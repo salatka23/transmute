@@ -120,6 +120,10 @@ void Runtime::environment() {
         if (fold_case(name)==fold_case(image_name_)) return host;
         return {};
     });
+    automation_.bind_task_memory([this](std::string_view op,Memory& memory,std::span<const Va> args) -> Va {
+        Call nested(memory,args);
+        return com_.dispatch(op,nested,0).value_or(0);
+    });
     std::u16string command = quote(image_name_);
     if (!options_.command_line.empty()) command = utf16(options_.command_line);
     else for (const auto& value : options_.arguments) command += u" " + quote(utf16(value));

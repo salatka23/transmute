@@ -1,0 +1,16 @@
+LIBRARY ole32.dll
+EXPORTS
+    StgCreateDocfile
+    StgOpenStorage
+    StgIsStorageFile
+    StgIsStorageILockBytes
+    CreateILockBytesOnHGlobal
+    GetHGlobalFromILockBytes
+    StgCreateDocfileOnILockBytes
+    StgOpenStorageOnILockBytes
+    ReadClassStg
+    WriteClassStg
+    FmtIdToPropStgName
+    PropStgNameToFmtId
+    PropVariantClear
+    PropVariantCopy

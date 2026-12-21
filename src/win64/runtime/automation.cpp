@@ -26,6 +26,7 @@ bool Automation::supports(std::string_view name) {
         "SysAllocString","SysAllocStringLen","SysAllocStringByteLen","SysFreeString",
         "SysReAllocString","SysReAllocStringLen",
         "SysStringLen","SysStringByteLen","VariantInit","VariantCopy","VariantCopyInd","VariantClear","PropVariantClear",
+        "PropVariantCopy","FreePropVariantArray",
         "VariantChangeType","VariantChangeTypeEx","DispGetParam","DispGetIDsOfNames","DispInvoke",
         "CreateDispTypeInfo","CreateStdDispatch","CreateErrorInfo","SetErrorInfo","GetErrorInfo",
         "SafeArrayCreate","SafeArrayCreateVector","SafeArrayDestroy","SafeArrayGetDim",
@@ -204,8 +205,8 @@ std::optional<Va> Automation::dispatch(std::string_view name,Call& c,Va teb) try
     if (name=="SysStringLen" || name=="SysStringByteLen")
         return p ? m.read<unsigned>(p-4)/(name=="SysStringLen" ? 2 : 1) : 0;
     if (name=="VariantInit") { m.write<std::uint16_t>(p,0); return 0; }
-    if (name=="VariantClear" || name=="PropVariantClear")
-        return p ? clear(c,p,variant,name=="PropVariantClear") : invalid;
+    if (name=="PropVariantClear" || name=="PropVariantCopy" || name=="FreePropVariantArray") return prop_api(name,c);
+    if (name=="VariantClear") return p ? clear(c,p,variant) : invalid;
     if (name!="VariantCopy" && name!="VariantCopyInd") return std::nullopt;
     const auto source=c.arg(1);
     if (!p || !source) return invalid;

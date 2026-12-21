@@ -262,7 +262,9 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("SHGet") || name == "CommandLineToArgvW") return library == "shell32.dll";
     if (Com::shell_supports(name)) return library == "shell32.dll";
     if (Com::shlwapi_supports(name)) return library == "shlwapi.dll";
-    if (Com::supports(name) || name == "PropVariantClear") return library == "ole32.dll";
+    if (Com::supports(name) || name == "PropVariantClear" || name == "PropVariantCopy" ||
+        name == "FreePropVariantArray")
+        return library == "ole32.dll";
     if (Automation::supports(name)) return library == "oleaut32.dll";
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";

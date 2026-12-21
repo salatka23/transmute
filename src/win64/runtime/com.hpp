@@ -37,6 +37,7 @@ public:
     static bool supports(std::string_view name);
     static bool shell_supports(std::string_view name);
     static bool shlwapi_supports(std::string_view name);
+    static bool storage_supports(std::string_view name);
     std::optional<Va> shell(std::string_view name, Call& call);
     std::optional<Va> dispatch(std::string_view name, Call& call, Va thread, const Modules& modules = {});
     void thread_exit(Va thread, Call* cleanup = nullptr);
@@ -96,6 +97,10 @@ private:
     struct Shell;
     std::shared_ptr<Shell> shell_;
     void bind_shell(const RegisterService& service);
+    struct Storages;
+    std::shared_ptr<Storages> storages_;
+    void bind_storage(const RegisterService& service);
+    Va storage_call(std::string_view name, Call& call);
     struct Binding;
     std::shared_ptr<Binding> binding_;
     void bind_monikers(const RegisterService& service);
