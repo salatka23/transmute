@@ -2,6 +2,7 @@
 
 #include "win64/managed/metadata.hpp"
 
+#include <array>
 #include <bit>
 #include <memory>
 #include <unordered_map>
@@ -77,21 +78,38 @@ struct StreamState {
     FileCursor file;
 };
 
+struct TextStreamState {
+    Word buffer{}, position{}, pending{};
+    std::array<Byte,4> carry{};
+    bool open{true}, initial{true}, detect{}, leave_open{}, auto_flush{}, short_read{};
+};
+
 struct CursorState {
     Word index{}, version{};
     bool done{}, tail{}, active{};
 };
 
+struct TracePoint {
+    const Method* method;
+    Word id, offset;
+};
+struct ExceptionData {
+    std::string base; // first framework base for user-defined exceptions
+    std::vector<TracePoint> trace;
+};
+
 struct Item {
     enum Tag { Text, Sequence, Instance, Box, Exception, Delegate, MethodHandle, Weak, List, Builder, Dictionary,
                StringComparer, Encoding, Stream, BinaryReader, BinaryWriter, Query, Cursor,
+               StreamReader, StreamWriter, StringReader, StringWriter,
                RuntimeType, AssemblyInfo, ReflectedMethod, ReflectedField, Task, CompletionSource,
                TaskGroup, ErrorList } tag;
     EncodingInfo encoding;
-    std::string exception_type; // first framework base for user-defined exceptions
+    std::unique_ptr<ExceptionData> exception;
     std::unique_ptr<Function> function;
     std::unique_ptr<DictionaryData> dictionary;
     std::unique_ptr<StreamState> stream;
+    std::unique_ptr<TextStreamState> io;
     std::unique_ptr<CursorState> cursor;
     Value weak = Value::ref();
     Value inner = Value::ref();
@@ -99,7 +117,15 @@ struct Item {
     Word version{}, capacity{};
     Type content{}; // actual element or boxed type, including type arguments
     std::u16string text;
+    // Byte[] contains no object handles. Its storage is charged and reclaimed
+    // with the array, and never scanned as tagged GC roots. An interior
+    // managed address still identifies this owner and an element index.
+    std::unique_ptr<std::vector<Byte>> packed;
     std::vector<Value> elements;
+    std::size_t length() const { return packed ? packed->size() : elements.size(); }
+    Value get(std::size_t index) const {
+        return packed ? Value::i4(packed->at(index)) : elements.at(index);
+    }
     std::map<Token,Value> fields;
 };
 

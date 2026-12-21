@@ -91,8 +91,8 @@
             fault("System.InvalidOperationException","collection was modified");
         if (m.name == "MoveNext") {
             auto& index = fields.at(Index);
-            while (index.bits < source.elements.size()) {
-                const auto first = source.elements[index.bits++];
+            while (index.bits < source.length()) {
+                const auto first = source.get(index.bits++);
                 if (source.dictionary) {
                     const auto second = source.elements.at(index.bits++);
                     if (first == Value::ref()) continue; // removed slot
@@ -138,10 +138,10 @@
             const auto& source = object(args[1]);
             if (source.tag != Item::Sequence && source.tag != Item::List)
                 fail("unsupported collection source");
-            const auto count = source.elements.size(); // self-add takes a snapshot of the original length
+            const auto count = source.length(); // self-add takes a snapshot of the original length
             list_reserve(self,values.size()+count,name == ".ctor");
             for (std::size_t i = 0; i < count; ++i) {
-                const auto element = source.elements[i];
+                const auto element = source.get(i);
                 values.push_back(legacy ? reflection_box(element,source.content) : checked(element));
             }
             ++list.version;
@@ -205,8 +205,7 @@
         }
         if (name == "ToArray" && args.size() == 1) {
             const auto result = sequence(values.size(),list.content);
-            auto& array = object(result).elements;
-            for (std::size_t i = 0; i < values.size(); ++i) array[i] = copy(values[i]);
+            array_copy(list,0,object(result),0,values.size());
             return result;
         }
         if (name == "GetEnumerator" && args.size() == 1) return collection_enumerator(self,m.signature.result);

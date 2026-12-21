@@ -1,0 +1,42 @@
+[
+  {
+    "args": [
+      "8"
+    ],
+    "exit": 0,
+    "stdout": "8:65001\n",
+    "files": {
+      "notes.txt": "kind=8\nΩ!"
+    }
+  },
+  {
+    "args": [
+      "16"
+    ],
+    "exit": 0,
+    "stdout": "16:1200\n",
+    "files": {
+      "notes.txt": "kind=16\nΩ!"
+    }
+  },
+  {
+    "args": [
+      "17"
+    ],
+    "exit": 0,
+    "stdout": "17:1201\n",
+    "files": {
+      "notes.txt": "kind=17\nΩ!"
+    }
+  },
+  {
+    "args": [
+      "32"
+    ],
+    "exit": 0,
+    "stdout": "32:12000\n",
+    "files": {
+      "notes.txt": "kind=32\nΩ!"
+    }
+  }
+]

@@ -24,15 +24,14 @@
             return;
         }
         if (args.size() < 2 || args.size() > 6) fail("unsupported memory stream constructor");
-        const auto& array = require_array(args[1]);
-        if (array.content.kind != U1) fail("invalid stream buffer type");
+        const auto& array = byte_storage(args[1]);
         owner.inner = args[1];
         if (args.size() <= 3) {
-            state.length = state.capacity = static_cast<Word>(array.elements.size());
+            state.length = state.capacity = static_cast<Word>(array.size());
             if (args.size() == 3) state.writable = args[2].integer() != 0;
         } else {
             const auto start = nonnegative(args[2]), count = nonnegative(args[3]);
-            check_range(array.elements.size(),start,count);
+            check_range(array.size(),start,count);
             state.origin = static_cast<Word>(start);
             state.length = state.capacity = static_cast<Word>(count);
             if (args.size() >= 5) state.writable = args[4].integer() != 0;
@@ -51,8 +50,8 @@
         if (!state.expandable) fault("System.NotSupportedException","fixed stream capacity");
         if (!exact) size = std::max<Va>(size,std::max<Va>(256,2ull*state.capacity));
         const auto replacement = sequence(size,{U1});
-        const auto& old = require_array(item.inner).elements;
-        auto& fresh = require_array(replacement).elements;
+        const auto& old = byte_storage(item.inner);
+        auto& fresh = byte_storage(replacement);
         std::copy_n(old.begin()+state.origin,state.length,fresh.begin());
         item.inner = replacement;
         state.capacity = static_cast<Word>(size);
@@ -61,8 +60,8 @@
         auto& item = object(self,Item::Stream);
         const auto& state = *item.stream;
         const auto result = sequence(state.length,{U1});
-        const auto& source = require_array(item.inner).elements;
-        auto& dest = require_array(result).elements;
+        const auto& source = byte_storage(item.inner);
+        auto& dest = byte_storage(result);
         std::copy_n(source.begin()+state.origin,state.length,dest.begin());
         return result;
     }
@@ -72,18 +71,22 @@
         const Va end = state.position+bytes.size();
         if (end > INT32_MAX-state.origin) fault("System.IO.IOException","stream too long");
         stream_reserve(self,end);
-        auto& dest = require_array(object(self).inner).elements;
+        auto& dest = byte_storage(object(self).inner);
         if (state.position > state.length)
-            std::fill(dest.begin()+state.origin+state.length,dest.begin()+state.origin+state.position,Value::i4(0));
-        for (auto byte : bytes) dest[state.origin+state.position++] = Value::i4(byte);
+            std::fill(dest.begin()+state.origin+state.length,dest.begin()+state.origin+state.position,Byte{});
+        std::copy(bytes.begin(),bytes.end(),dest.begin()+state.origin+state.position);
+        state.position = static_cast<Word>(end);
         state.length = std::max(state.length,state.position);
     }
     std::vector<Byte> stream_read(Value self, Va count) {
         auto& state = stream_state(self);
         if (state.file) return file_stream_read(state,count);
-        const auto& source = require_array(object(self).inner).elements;
+        const auto& source = byte_storage(object(self).inner);
         std::vector<Byte> result(std::min<Va>(count,available(state)));
-        for (auto& byte : result) byte = static_cast<Byte>(source[state.origin+state.position++].integer());
+        if (!result.empty()) {
+            std::copy_n(source.begin()+state.origin+state.position,result.size(),result.begin());
+            state.position += static_cast<Word>(result.size());
+        }
         return result;
     }
     Value stream_api(const Method& m, std::span<const Value> args) {
@@ -132,7 +135,7 @@
                     return Value::i4(byte.empty() ? UINT32_MAX : byte[0]);
                 }
                 if (!available(state)) return Value::i4(UINT32_MAX);
-                return require_array(owner.inner).elements[state.origin+state.position++];
+                return Value::i4(byte_storage(owner.inner)[state.origin+state.position++]);
             }
         }
         if (args.size() == 2 && (name == "set_Position" || name == "SetLength" || name == "set_Capacity")) {
@@ -154,8 +157,8 @@
                 stream_state(self,true);
                 stream_reserve(self,size);
                 if (size > state.length) {
-                    auto& data = require_array(owner.inner).elements;
-                    std::fill(data.begin()+state.origin+state.length,data.begin()+state.origin+size,Value::i4(0));
+                    auto& data = byte_storage(owner.inner);
+                    std::fill(data.begin()+state.origin+state.length,data.begin()+state.origin+size,Byte{});
                 }
                 state.length = static_cast<Word>(size);
                 state.position = std::min(state.position,state.length);
@@ -178,18 +181,18 @@
             return {};
         }
         if ((name == "Write" || name == "Read") && args.size() == 4) {
-            auto& target = require_array(args[1]);
-            if (target.content.kind != U1) fail("expected byte array buffer");
+            auto& target = byte_storage(args[1]);
             const auto start = nonnegative(args[2]), count = nonnegative(args[3]);
-            check_range(target.elements.size(),start,count);
+            check_range(target.size(),start,count);
             if (name == "Write") {
-                std::vector<Byte> bytes(count);
-                for (std::size_t i = 0; i < count; ++i) bytes[i] = static_cast<Byte>(target.elements[start+i].integer());
-                stream_write(self,bytes);
+                // An exposed array may be both the source and backing store.
+                const auto bytes = Bytes(target).subspan(start,count);
+                if (owner.inner == args[1]) stream_write(self,std::vector<Byte>(bytes.begin(),bytes.end()));
+                else stream_write(self,bytes);
                 return {};
             }
             const auto bytes = stream_read(self,count);
-            for (std::size_t i = 0; i < bytes.size(); ++i) target.elements[start+i] = Value::i4(bytes[i]);
+            std::copy(bytes.begin(),bytes.end(),target.begin()+start);
             return Value::i4(bytes.size());
         }
         if ((name == "CopyTo" || name == "WriteTo") && (args.size() == 2 || args.size() == 3)) {

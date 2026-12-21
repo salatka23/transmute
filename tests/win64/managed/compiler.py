@@ -149,6 +149,10 @@ def run(runner, prefix, scratch, name):
                     if name == "Interop":
                         assert stats["managed_native_calls"] >= 8, stats
                         assert stats["jit_instructions"] + stats["interpreted"] > 100, stats
+                    if name == "Packed":
+                        assert 8_388_665 <= stats["managed_peak_bytes"] < 10_485_760, stats
+                    if name == "Comparison":
+                        assert stats["managed_native_calls"] >= 5, stats
                     if name == "Collection":
                         # Each hot iteration discards a large byte array.
                         # Live nested, interior and delegate roots must survive.

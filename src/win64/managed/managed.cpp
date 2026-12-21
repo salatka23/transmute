@@ -22,6 +22,7 @@ using namespace detail;
 struct Signal {
     Value object;
     std::string_view type, message;
+    bool preserve{};
 };
 [[noreturn]] void fault(std::string_view type, std::string_view message) {
     throw Signal{{},type,message};
@@ -259,14 +260,17 @@ class Machine {
         return ref;
     }
     Value sequence(Va length, Type element) {
-        if (length > heap_limit/sizeof(Value)) fault("System.OverflowException","invalid array length");
-        const auto bytes = length*sizeof(Value);
+        const bool packed = element.kind == U1;
+        const auto width = packed ? sizeof(Byte) : sizeof(Value);
+        if (length > heap_limit/width) fault("System.OverflowException","invalid array length");
+        const auto bytes = length*width + (packed ? sizeof(std::vector<Byte>) : 0);
         if (heap_.due(bytes)) heap_.collect();
         const auto ref = allocate(Item::Sequence);
         heap_.grow(ref,bytes);
         auto& item = object(ref);
         item.content = element;
-        item.elements.resize(length,initial(element));
+        if (packed) item.packed = std::make_unique<std::vector<Byte>>(length);
+        else item.elements.resize(length,initial(element));
         return ref;
     }
     Item& object(Value ref) {
@@ -279,10 +283,26 @@ class Machine {
         if (item.tag != tag) fail("object type mismatch");
         return item;
     }
-    Value& element(Value ref, Value index) {
-        auto& items = object(ref,Item::Sequence).elements;
-        if (static_cast<Va>(index.integer()) >= items.size()) fault("System.IndexOutOfRangeException","array index out of bounds");
-        return items[index.bits];
+    static std::size_t checked_index(const Item& array, Value index) {
+        const auto offset = static_cast<Va>(index.integer());
+        if (offset >= array.length()) fault("System.IndexOutOfRangeException","array index out of bounds");
+        return offset;
+    }
+    void array_assign(Item& array, std::size_t index, Value value) {
+        if (array.packed) array.packed->at(index) = static_cast<Byte>(value.integer());
+        else assign(array.elements.at(index),value);
+    }
+    // Dereferencing an address can yield a scalar from packed storage.
+    // Materialized slots are needed only for records and reference types.
+    Value load_ref(Value address) {
+        if (address.kind != Kind::Element) return dereference(address);
+        const auto& array = object(Value::ref(address.bits>>32),Item::Sequence);
+        return array.get(checked_index(array,Value::i4(address.bits)));
+    }
+    void store_ref(Value address, Value value) {
+        if (address.kind != Kind::Element) return assign(dereference(address),value);
+        auto& array = object(Value::ref(address.bits>>32),Item::Sequence);
+        array_assign(array,checked_index(array,Value::i4(address.bits)),value);
     }
     // Managed references identify a live owner and a slot. Frame IDs never
     // repeat during one execution, so a stale local cannot alias a later call.
@@ -299,7 +319,11 @@ class Machine {
             if (frame == frames_.end()) fail("expired managed frame address");
             return slot(address.kind == Kind::Argument ? frame->second.args : frame->second.locals,index);
         }
-        case Kind::Element: return element(Value::ref(owner),Value::i4(index));
+        case Kind::Element: {
+            auto& array = object(Value::ref(owner),Item::Sequence);
+            if (array.packed) fail("expected a materialized managed slot");
+            return slot(array.elements,index);
+        }
         case Kind::Static: return classes_.at(owner-1).fields.at(index);
         case Kind::Field: return object(Value::ref(owner),Item::Instance).fields.at(index);
         case Kind::Box: return object(Value::ref(owner),Item::Box).elements.at(0);
@@ -481,9 +505,9 @@ class Machine {
         if (expected.kind == Class) {
             expected = assemblies_.definition(expected);
             if (!expected.image) fail("missing class identity");
-            if (!item.exception_type.empty() && (expected.token >> 24) == 1) {
+            if (item.exception && (expected.token >> 24) == 1) {
                 const auto type = expected.image->type_name(expected.token);
-                for (std::string_view name = item.exception_type; !name.empty(); name = exception_base(name))
+                for (std::string_view name = item.exception->base; !name.empty(); name = exception_base(name))
                     if (name == type) return true;
                 return false;
             }
@@ -497,6 +521,7 @@ class Machine {
             if (item.tag == Item::RuntimeType || item.tag == Item::AssemblyInfo ||
                 item.tag == Item::ReflectedMethod || item.tag == Item::ReflectedField)
                 return reflection_receiver(item.tag,expected.image->type_name(expected.token));
+            if (item.io) return text_stream_matches(item.tag,expected.image->type_name(expected.token));
             if (item.tag == Item::BinaryReader || item.tag == Item::BinaryWriter) {
                 const auto type = expected.image->type_name(expected.token);
                 return type == "System.IDisposable" || type == (item.tag == Item::BinaryReader ?
@@ -540,10 +565,11 @@ class Machine {
         return item.tag == Item::Box && assemblies_.same(item.content,expected);
     }
     void store_reference(Value array, Value index, Value ref) {
-        auto& target = element(array,index);
-        const auto element_type = object(array).content;
-        if (!reference_type(element_type) || !matches(ref,element_type)) fault("System.ArrayTypeMismatchException","array type mismatch");
-        target = ref;
+        auto& target = object(array,Item::Sequence);
+        const auto offset = checked_index(target,index);
+        if (!reference_type(target.content) || !matches(ref,target.content))
+            fault("System.ArrayTypeMismatchException","array type mismatch");
+        target.elements[offset] = ref;
     }
     static bool integer_type(Byte kind) {
         return (kind >= I1 && kind <= U8) || kind == NativeInt || kind == NativeUInt;
@@ -650,6 +676,8 @@ class Machine {
             if (!value.bits) return {};
             auto& item = object(value);
             if (item.tag == Item::Text || item.tag == Item::Builder) return item.text;
+            if (item.tag == Item::StringWriter) return object(item.inner,Item::Builder).text;
+            if (item.exception) return diagnostic(value);
             if (item.tag == Item::Box) {
                 if (const auto* info = enumeration(item.content)) return enum_text(*info,item.elements.at(0),spec);
                 return format(item.elements.at(0),item.content.kind,spec);
@@ -760,7 +788,11 @@ class Machine {
         if (!size) fail("unsupported InitializeArray element type");
         if (!handle.bits || handle.bits > fields_.size()) fail("invalid field handle");
         const auto [image,token] = fields_.at(handle.bits-1);
-        const auto bytes = image->field_data(token,static_cast<Word>(item.elements.size()*size));
+        const auto bytes = image->field_data(token,static_cast<Word>(item.length()*size));
+        if (item.packed) {
+            std::copy(bytes.begin(),bytes.end(),item.packed->begin());
+            return;
+        }
         for (std::size_t i = 0; i < item.elements.size(); ++i) {
             Va raw{};
             for (unsigned j = 0; j < size; ++j) raw |= Va{bytes[i*size+j]} << (j*8);
@@ -949,12 +981,15 @@ class Machine {
 #include "collections.inc"
 #include "arrays.inc"
 #include "strings.inc"
+#include "diagnostics.inc"
 #include "dictionary.inc"
 #include "files.inc"
 #include "encoding.inc"
+#include "convert.inc"
 #include "paths.inc"
 #include "filestream.inc"
 #include "streams.inc"
+#include "textstreams.inc"
 #include "binary.inc"
 #include "linq.inc"
 #include "reflection.inc"
@@ -964,6 +999,8 @@ class Machine {
     Value external(const Method& m, std::span<const Value> args, Byte constraint, const Context& context,
                    unsigned depth) {
         if (m.type == "System.Enum") return enum_api(m,args);
+        if (m.type == "System.BitConverter") return bit_converter(m,args);
+        if (m.type == "System.Convert") return convert_api(m,args);
         if (task_type(m.type)) return async_api(m,args,context,depth);
         if (m.type == "System.Collections.ObjectModel.ReadOnlyCollection`1" && !args.empty()) {
             const auto& list = object(args[0],Item::ErrorList).elements;
@@ -980,6 +1017,8 @@ class Machine {
             m.type == "System.Collections.IEnumerator") return cursor_api(m,args,depth);
         if (encoding_class(m.type)) return encoding_api(m,args);
         if (m.type == "System.IO.File") return file_api(m,args);
+        if (m.type == "System.IO.TextReader" || m.type == "System.IO.TextWriter" ||
+            text_stream_class(m.type) != Item::Instance) return text_stream_api(m,args);
         if (m.type == "System.IO.Stream" || m.type == "System.IO.MemoryStream" || m.type == "System.IO.FileStream")
             return stream_api(m,args);
         if (m.type == "System.IO.BinaryReader" || m.type == "System.IO.BinaryWriter") return binary_api(m,args);
@@ -987,6 +1026,7 @@ class Machine {
             const auto tag = object(args[0]).tag;
             if (tag == Item::Cursor) return cursor_api(m,args,depth);
             if (tag == Item::Stream) return stream_api(m,args);
+            if (object(args[0]).io) return text_stream_api(m,args);
             if (tag == Item::BinaryReader || tag == Item::BinaryWriter) return binary_api(m,args);
         }
         if (m.type == "System.IO.Path" || m.type == "System.IO.Directory") return path_api(m,args);
@@ -1015,25 +1055,36 @@ class Machine {
             if (name == ".ctor" && args.size() <= 3) {
                 if (error.tag == Item::Instance &&
                     assemblies_.assignable(classes_.at(error.type-1).type(),{Class,0,m.owner,m.image})) {
-                    error.exception_type = type;
+                    install_exception(args[0],type);
                 } else if (error.tag != Item::Exception) fail("invalid exception constructor target");
                 if (args.size() >= 2 && args[1].bits) {
                     const auto& message = object(args[1],Item::Text).text;
                     heap_.grow(args[0],message.size()*sizeof(char16_t));
                     error.text = message;
+                } else {
+                    error.text = widen("Exception of type '" + exception_name(error) + "' was thrown.");
+                    heap_.grow(args[0],error.text.size()*sizeof(char16_t));
                 }
                 if (args.size() == 3) {
                     if (args[2].kind != Kind::Ref ||
-                        (args[2].bits && object(args[2]).exception_type.empty())) fail("invalid inner exception");
+                        (args[2].bits && !object(args[2]).exception)) fail("invalid inner exception");
                     error.inner = args[2];
                 }
                 return {};
             }
-            if (error.exception_type.empty()) fail("invalid exception receiver");
+            if (!error.exception) fail("invalid exception receiver");
             if (type == "System.AggregateException" && name == "get_InnerExceptions" &&
                 args.size() == 1 && error.fields.contains(0)) return error.fields.at(0);
             if (name == "get_Message" && args.size() == 1) return text(error.text);
             if (name == "get_InnerException" && args.size() == 1) return error.inner;
+            if (name == "GetBaseException" && args.size() == 1) return base_exception(args[0]);
+            if (name == "ToString" && args.size() == 1) return text(diagnostic(args[0]));
+            if (name == "get_StackTrace" && args.size() == 1) {
+                if (error.exception->trace.empty()) return Value::ref();
+                Text trace;
+                append_trace(trace,error);
+                return text(std::move(trace));
+            }
         }
         if (type == "System.Runtime.CompilerServices.RuntimeHelpers" && name == "InitializeArray" && args.size() == 2) {
             initialize_array(args[0],args[1]);
@@ -1054,7 +1105,7 @@ class Machine {
             if (name == "TryParse" && args.size() == 2 && m.signature.args[1].kind == ByRef &&
                 m.signature.args[1].element == kind) {
                 const auto parsed = parse_integer(kind,args[0]);
-                dereference(args[1]) = parsed.value_or(initial({kind}));
+                store_ref(args[1],parsed.value_or(initial({kind})));
                 return Value::i4(parsed.has_value());
             }
         }
@@ -1064,7 +1115,7 @@ class Machine {
             if (receiver == Class) fail("unsupported value type ToString");
             std::u16string_view spec;
             if (args.size() == 2 && args[1].bits) spec = object(args[1],Item::Text).text;
-            return text(format(dereference(args[0]),receiver,spec));
+            return text(format(load_ref(args[0]),receiver,spec));
         }
         if (type == "System.String") return string_api(m,args);
         if (type == "System.Object" && name == ".ctor" && args.size() == 1) return {};
@@ -1139,12 +1190,12 @@ class Machine {
     Value exception(std::string_view type, std::string_view message) {
         const auto ref = allocate(Item::Exception);
         auto& item = object(ref);
-        item.exception_type = type;
+        install_exception(ref,type);
         item.text = widen(message);
-        heap_.grow(ref,item.exception_type.size()+item.text.size()*sizeof(char16_t));
+        heap_.grow(ref,item.text.size()*sizeof(char16_t));
         return ref;
     }
-    Raised search(Value object, Token method, Word offset) {
+    Raised search(Value object, Token method, Word offset, bool preserve) {
         // ECMA-335 I.12.4.2. Search across the still-live callers before
         // running a single cleanup. A filter sees its original locals and
         // a separate evaluation stack. A throw escaping it means no match.
@@ -1152,6 +1203,8 @@ class Machine {
         Heap::Roots searching(heap_,[&] { heap_.trace(object); });
         for (auto it = frames_.rbegin(); it != frames_.rend() && it->first > search_floor_; ++it) {
             auto& frame = it->second;
+            capture_frame(object,it->first,frame,!preserve);
+            preserve = true;
             for (const auto& c : frame.method->clauses) {
                 if (!c.protects(frame.ip)) continue;
                 if (c.kind == Clause::Catch) {
@@ -1291,7 +1344,7 @@ class Machine {
                 }
                 if (op >= 0x46 && op <= 0x50) {
                     constexpr Byte kinds[]{I1,U1,I2,U2,I4,U4,I8,NativeInt,R4,R8,Object};
-                    const auto v = dereference(pop());
+                    const auto v = load_ref(pop());
                     push(op == 0x50 ? v : convert(v,kinds[op-0x46]));
                     continue;
                 }
@@ -1305,7 +1358,7 @@ class Machine {
                         auto kind = op == 0xdf ? Byte{NativeInt} : kinds[op-0x51];
                         if (address.kind == Kind::Element)
                             kind = store_kind(storage_kind(object(Value::ref(address.bits>>32)).content),kind);
-                        dereference(address) = op == 0x51 ? v : convert(v,kind);
+                        store_ref(address,op == 0x51 ? v : convert(v,kind));
                     }
                     continue;
                 }
@@ -1330,7 +1383,8 @@ class Machine {
                 }
                 if (op >= 0x90 && op <= 0x9a) {
                     const auto index = pop(), array = pop();
-                    auto value = element(array,index);
+                    const auto& source = object(array,Item::Sequence);
+                    auto value = source.get(checked_index(source,index));
                     constexpr Byte kinds[]{I1,U1,I2,U2,I4,U4,I8,NativeInt,R4,R8,Object};
                     if (op != 0x9a) value = convert(value,kinds[op-0x90]);
                     push(value);
@@ -1342,8 +1396,10 @@ class Machine {
                     constexpr Byte kinds[]{NativeInt,I1,I2,I4,I8,R4,R8,Object};
                     if (op == 0xa2) store_reference(array,index,value);
                     else {
-                        auto& target = element(array,index);
-                        target = convert(value,store_kind(storage_kind(object(array).content),kinds[op-0x9b]));
+                        auto& target = object(array,Item::Sequence);
+                        const auto offset = checked_index(target,index);
+                        const auto kind = store_kind(storage_kind(target.content),kinds[op-0x9b]);
+                        array_assign(target,offset,convert(value,kind));
                     }
                     continue;
                 }
@@ -1419,6 +1475,8 @@ class Machine {
                         else if (target.type == completion_source) self = allocate(Item::CompletionSource);
                         else if (target.type == "System.IO.MemoryStream" || target.type == "System.IO.FileStream")
                             self = allocate(Item::Stream);
+                        else if (const auto tag = text_stream_class(target.type); tag != Item::Instance)
+                            self = allocate(tag);
                         else if (target.type == "System.IO.BinaryReader") self = allocate(Item::BinaryReader);
                         else if (target.type == "System.IO.BinaryWriter") self = allocate(Item::BinaryWriter);
                         else if (!exception_base(target.type).empty()) self = exception(target.type,{});
@@ -1448,10 +1506,10 @@ class Machine {
                         if (constrained) {
                             if (!actual.front().address()) fail("constrained call requires a managed address");
                             if (constrained == ValueType && enumeration(constraint_type)) {
-                                actual.front() = reflection_box(dereference(actual.front()),constraint_type);
+                                actual.front() = reflection_box(load_ref(actual.front()),constraint_type);
                                 constrained = 0;
                             } else if (constrained == Class || constrained == String || constrained == Object) {
-                                actual.front() = dereference(actual.front());
+                                actual.front() = load_ref(actual.front());
                                 object(actual.front());
                             }
                         } else object(actual.front());
@@ -1474,7 +1532,7 @@ class Machine {
                     }
                     const auto value = call(*resolved,std::move(actual),depth+1,constrained,next);
                     constrained = 0;
-                    if (create) push(self.address() ? dereference(self) : self);
+                    if (create) push(self.address() ? load_ref(self) : self);
                     else if (target.signature.result.kind != Void) push(value);
                     break;
                 }
@@ -1527,12 +1585,12 @@ class Machine {
                 }
                 case 0x70: case 0x71: case 0x81: case 0xfe15: {
                     const auto type = resolve_type(*m.image,in.number(4),context);
-                    if (op == 0xfe15) assign(dereference(pop()),initial(type));
-                    else if (op == 0x71) push(copy(dereference(pop())));
+                    if (op == 0xfe15) store_ref(pop(),initial(type));
+                    else if (op == 0x71) push(copy(load_ref(pop())));
                     else {
-                        const auto value = op == 0x70 ? copy(dereference(pop())) : pop();
+                        const auto value = op == 0x70 ? copy(load_ref(pop())) : pop();
                         if (value.address()) fail("storing a managed address");
-                        assign(dereference(pop()),value);
+                        store_ref(pop(),value);
                     }
                     break;
                 }
@@ -1540,7 +1598,7 @@ class Machine {
                     const auto value = pop();
                     if (value.kind != Kind::Ref) fail("throw requires an object");
                     if (!value.bits) fault("System.NullReferenceException","throw null");
-                    if (object(value).exception_type.empty()) fail("throw requires a managed exception");
+                    if (!object(value).exception) fail("throw requires a managed exception");
                     throw Signal{value,{},{}};
                 }
                 case 0xfe1a: {
@@ -1548,7 +1606,7 @@ class Machine {
                     for (const auto& [clause,value] : caught)
                         if (clause->handles(ip) && (!active || active->handler < clause->handler)) active = clause;
                     if (!active) fail("rethrow outside catch");
-                    throw Signal{caught.at(active),{},{}};
+                    throw Signal{caught.at(active),{},{},true};
                 }
                 case 0xfe11: {
                     if (!filter || in.pos != filter->handler) fail("endfilter outside filter");
@@ -1577,7 +1635,7 @@ class Machine {
                     if (op == 0x7e && (token>>24) == 10) {
                         const auto name = m.image->string(m.image->cell(10,token&0xffffff,1));
                         const auto path_char = path_field(name);
-                        if (name == "Empty" || path_char) {
+                        if (name == "Empty" || name == "IsLittleEndian" || path_char) {
                             const auto [image,field] = assemblies_.field(*m.image,token);
                             if ((field>>24) == 10) {
                                 const auto owner = image->type_name(image->member_parent(field));
@@ -1586,6 +1644,12 @@ class Machine {
                                     if (signature.size() != 2 || signature[0] != 6 || signature[1] != String)
                                         fail("invalid String.Empty field");
                                     push(text({}));
+                                    break;
+                                }
+                                if (name == "IsLittleEndian" && owner == "System.BitConverter") {
+                                    if (signature.size() != 2 || signature[0] != 6 || signature[1] != Boolean)
+                                        fail("invalid BitConverter.IsLittleEndian field");
+                                    push(Value::i4(1));
                                     break;
                                 }
                                 if (path_char && owner == "System.IO.Path") {
@@ -1625,19 +1689,20 @@ class Machine {
                     push(sequence(static_cast<Va>(pop().integer()),type));
                     break;
                 }
-                case 0x8e: push({object(pop(),Item::Sequence).elements.size(),Kind::Native}); break;
+                case 0x8e: push({object(pop(),Item::Sequence).length(),Kind::Native}); break;
                 case 0x8f: case 0xa3: case 0xa4: {
                     const auto type = resolve_type(*m.image,in.number(4),context);
                     const auto value = op == 0xa4 ? pop() : Value{};
                     const auto index = pop(), array = pop();
-                    auto& target = element(array,index);
-                    if (!assemblies_.same(object(array).content,type)) fault("System.ArrayTypeMismatchException","array type mismatch");
-                    if (op == 0x8f) push(Value::address(Kind::Element,array.bits,static_cast<Word>(index.bits)));
-                    else if (op == 0xa3) push(copy(target));
+                    auto& target = object(array,Item::Sequence);
+                    const auto offset = checked_index(target,index);
+                    if (!assemblies_.same(target.content,type)) fault("System.ArrayTypeMismatchException","array type mismatch");
+                    if (op == 0x8f) push(Value::address(Kind::Element,array.bits,static_cast<Word>(offset)));
+                    else if (op == 0xa3) push(copy(target.get(offset)));
                     else {
                         if (value.address()) fail("storing a managed address");
                         if (reference_type(type)) store_reference(array,index,value);
-                        else assign(target,value);
+                        else array_assign(target,offset,value);
                     }
                     break;
                 }
@@ -1688,7 +1753,7 @@ class Machine {
             } catch (const Signal& signal) {
                 if (filter) throw;
                 const auto ref = signal.object.bits ? signal.object : exception(signal.type,signal.message);
-                propagate(search(ref,m.token,static_cast<Word>(ip)));
+                propagate(search(ref,m.token,static_cast<Word>(ip),signal.preserve));
             } catch (const Raised& event) {
                 if (filter) throw;
                 propagate(event);
@@ -1733,11 +1798,7 @@ public:
         }
         auto unhandled = [&](const Raised& event) {
             const auto& item = object(event.object);
-            auto name = item.exception_type;
-            if (item.tag == Item::Instance) {
-                const auto& type = classes_.at(item.type-1);
-                name = type.image->type_name(type.definition);
-            }
+            const auto name = exception_name(item);
             return std::runtime_error("managed method 0x" + hex(event.method) + " IL_" + hex(event.offset,4) +
                                       ": unhandled " + name + ": " + narrow(item.text));
         };

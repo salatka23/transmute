@@ -84,8 +84,8 @@
         if (source.tag == Item::List || source.tag == Item::Sequence) {
             if (source.tag == Item::List && source.version != state.version)
                 fault("System.InvalidOperationException","collection was modified");
-            if (state.index < source.elements.size()) {
-                current = copy(source.elements[state.index++]);
+            if (state.index < source.length()) {
+                current = copy(source.get(state.index++));
                 return true;
             }
         } else if (source.tag == Item::Text) {
@@ -254,8 +254,7 @@
         if (materialize) {
             if (name == "ToList") return list;
             const auto array = sequence(count,type);
-            const auto& values = object(list).elements;
-            std::copy(values.begin(),values.end(),object(array).elements.begin());
+            array_copy(object(list),0,object(array),0,count);
             return array;
         }
         if (indexed && name == "ElementAt") fault("System.ArgumentOutOfRangeException","sequence index too large");

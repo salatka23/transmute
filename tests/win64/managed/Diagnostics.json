@@ -1,0 +1,4 @@
+[
+  {"args":["preserve","bad byte"],"exit":0,"stdout":"preserve:outer:bad byte\n"},
+  {"args":["reset","Ω"],"exit":0,"stdout":"reset:outer:Ω\n"}
+]

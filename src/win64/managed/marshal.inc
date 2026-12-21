@@ -86,12 +86,12 @@
             const auto& array = require_array(arg);
             if (array.content.kind != type.element) fail("P/Invoke array element mismatch");
             Byte format{};
-            slot.count = native_count(param.descriptor,args,array.elements.size(),format);
+            slot.count = native_count(param.descriptor,args,array.length(),format);
             slot.width = native_width(type.element,format,unicode);
         } else if (type.kind == ByRef) {
             if (!arg.address()) fail("expected managed reference for P/Invoke");
             slot.width = native_width(type.element,native_format(param.descriptor),unicode);
-            const auto actual = dereference(arg);
+            const auto actual = load_ref(arg);
             if (actual.kind != initial_scalar({type.element}).kind) fail("invalid P/Invoke reference type");
         } else if (type.kind == String || type.kind == Class) {
             slot.width = native_text_width(param.descriptor,unicode);
@@ -122,11 +122,11 @@
                 for (std::size_t i = 0; i < input.size(); ++i) store_native(data,2,i,input[i]);
             }
         } else if (slot.kind == ByRef) {
-            store_native(data,slot.width,0,lane_bits(dereference(owner),slot.element));
+            store_native(data,slot.width,0,lane_bits(load_ref(owner),slot.element));
         } else {
-            const auto& values = require_array(owner).elements;
+            const auto& values = require_array(owner);
             for (std::size_t i = 0; i < slot.count; ++i)
-                store_native(data,slot.width,i,lane_bits(values[i],slot.element));
+                store_native(data,slot.width,i,lane_bits(values.get(i),slot.element));
         }
     }
     void marshal_output(const NativeSlot& slot, Bytes data) {
@@ -144,11 +144,11 @@
             if (updated.size() > target.capacity) fail("P/Invoke output exceeds StringBuilder capacity");
             target.text = std::move(updated);
         } else if (slot.kind == ByRef) {
-            assign(dereference(slot.owner),native_result(load_native(data,slot.width,0),slot.element,slot.width));
+            store_ref(slot.owner,native_result(load_native(data,slot.width,0),slot.element,slot.width));
         } else if (slot.kind == Vector) {
-            auto& values = require_array(slot.owner).elements;
+            auto& values = require_array(slot.owner);
             for (std::size_t i = 0; i < slot.count; ++i)
-                values[i] = native_result(load_native(data,slot.width,i),slot.element,slot.width);
+                array_assign(values,i,native_result(load_native(data,slot.width,i),slot.element,slot.width));
         } else fail("invalid P/Invoke output destination");
     }
     Value native(const Method& m, std::span<const Value> args) {

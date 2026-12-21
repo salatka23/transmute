@@ -85,8 +85,8 @@
         const auto output = destination.empty() ? sequence(data.size(),{kind}) : destination[0];
         auto& target = require_array(output);
         if (target.content.kind != kind) fail("invalid encoding destination");
-        if (start > target.elements.size()) fault("System.ArgumentOutOfRangeException","invalid destination offset");
-        auto count = std::min<std::size_t>(data.size(),target.elements.size()-start);
+        if (start > target.length()) fault("System.ArgumentOutOfRangeException","invalid destination offset");
+        auto count = std::min<std::size_t>(data.size(),target.length()-start);
         if (count < data.size()) {
             // The encoders commit a prefix before throwing on short
             // output, except the ASCII fast path which preflights it.
@@ -102,7 +102,8 @@
                 if (count && top >= 0xdc && top <= 0xdf) count -= 2;
             }
         }
-        for (std::size_t i = 0; i < count; ++i) target.elements[start+i] = Value::i4(data[i]);
+        if (target.packed) std::copy_n(data.begin(),count,target.packed->begin()+start);
+        else for (std::size_t i = 0; i < count; ++i) target.elements[start+i] = Value::i4(data[i]);
         if (count < data.size()) fault("System.ArgumentException","encoding destination too small");
         return destination.empty() ? output : Value::i4(data.size());
     }

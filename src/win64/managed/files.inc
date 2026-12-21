@@ -21,36 +21,34 @@
         default: fault("System.IO.IOException","file operation failed");
         }
     }
-    static Text file_decode(Bytes data, EncodingInfo info) {
+    static std::optional<std::pair<Codec,unsigned>> detect_preamble(Bytes data) {
         // Test the longest preambles first: UTF-32LE begins with the entire
         // UTF-16LE preamble. A BOM overrides the reader's default codec.
         if (data.size() >= 4) {
             if (data[0] == 255 && data[1] == 254 && !data[2] && !data[3])
-                return decode_text(data.subspan(4),Codec::Utf32LE);
+                return std::pair{Codec::Utf32LE,4u};
             if (!data[0] && !data[1] && data[2] == 254 && data[3] == 255)
-                return decode_text(data.subspan(4),Codec::Utf32BE);
+                return std::pair{Codec::Utf32BE,4u};
         }
         if (data.size() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191)
-            return decode_text(data.subspan(3),Codec::Utf8);
+            return std::pair{Codec::Utf8,3u};
         if (data.size() >= 2 && data[0] == 255 && data[1] == 254)
-            return decode_text(data.subspan(2),Codec::Utf16LE);
+            return std::pair{Codec::Utf16LE,2u};
         if (data.size() >= 2 && data[0] == 254 && data[1] == 255)
-            return decode_text(data.subspan(2),Codec::Utf16BE);
+            return std::pair{Codec::Utf16BE,2u};
+        return {};
+    }
+    static Text file_decode(Bytes data, EncodingInfo info) {
+        if (auto mark = detect_preamble(data)) return decode_text(data.subspan(mark->second),mark->first);
         return decode_text(data,info.codec,fallback(info));
     }
     Value byte_array(Bytes bytes) {
         const auto array = sequence(bytes.size(),{U1});
-        auto& target = object(array).elements;
-        for (std::size_t i = 0; i < bytes.size(); ++i) target[i] = Value::i4(bytes[i]);
+        std::copy(bytes.begin(),bytes.end(),byte_storage(array).begin());
         return array;
     }
     std::vector<Byte> byte_data(Value value) {
-        const auto& array = require_array(value);
-        if (array.content.kind != U1) fail("expected byte array");
-        std::vector<Byte> result;
-        result.reserve(array.elements.size());
-        for (auto v : array.elements) result.push_back(static_cast<Byte>(v.integer()));
-        return result;
+        return byte_storage(value);
     }
     Value file_lines(View input) {
         // Pass one counts the exact slots without creating temporary guest
@@ -78,6 +76,8 @@
         const auto& name = m.name;
         if (name == "Open" || name == "OpenRead" || name == "OpenWrite" || name == "Create")
             return file_factory(name,args);
+        if ((name == "OpenText" || name == "CreateText" || name == "AppendText") && args.size() == 1)
+            return text_file(name,args[0]);
         const bool exists = name == "Exists" && args.size() == 1;
         const auto path = string_view(args.front(),exists);
         if (path.empty() || path.find(char16_t{}) != View::npos) {

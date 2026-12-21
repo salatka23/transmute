@@ -90,7 +90,7 @@ target_compile_options(win64_interop_oracle PRIVATE -O2 -Wall -Werror)
 # Mono is a test-only cross compiler and independent managed oracle.
 set(WIN64_MCS_DIR "${PROJECT_SOURCE_DIR}/artifacts/tools/mcs" CACHE PATH
     "Optional C# test compiler (see scripts/win64/bootstrap-mcs.sh)")
-foreach(program Polynomial Primitives Statics Generics Classes Exceptions Faults Delegates LibraryClient Structs Collection Lists Arrays Strings Dictionaries Report Encodings Paths Streams Binary Linq Interop Reflection Async Tasks Ledger Checked FileStreams Enums ArrayLists Comparison)
+foreach(program Polynomial Primitives Statics Generics Classes Exceptions Faults Delegates LibraryClient Structs Collection Lists Arrays Strings Dictionaries Report Encodings Paths Streams Binary Linq Interop Reflection Async Tasks Ledger Checked FileStreams Enums ArrayLists Comparison Packed Diagnostics TextStreams BinaryText)
     add_test(NAME win64_csharp_${program}
         COMMAND "${Python3_EXECUTABLE}" -B "${managed_tests}/compiler.py"
             "$<TARGET_FILE:transmute-win64>" "${WIN64_MCS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" "${program}")
@@ -103,6 +103,13 @@ add_test(NAME win64_csharp_lzma
     COMMAND "${Python3_EXECUTABLE}" -B "${managed_tests}/lzma_cli.py"
         "$<TARGET_FILE:transmute-win64>" "${WIN64_MCS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" "${WIN64_LZMA_CS_DIR}")
 set_tests_properties(win64_csharp_lzma PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+set(WIN64_SHARPZIP_CS_DIR "${PROJECT_SOURCE_DIR}/artifacts/win64/sharpzip-cs" CACHE PATH
+    "Optional publisher SharpZipLib C# sources (scripts/win64/fetch-sharpzip-cs.sh)")
+add_test(NAME win64_csharp_sharpzip
+    COMMAND "${Python3_EXECUTABLE}" -B "${managed_tests}/sharpzip_cli.py"
+        "$<TARGET_FILE:transmute-win64>" "${WIN64_MCS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" "${WIN64_SHARPZIP_CS_DIR}")
+set_tests_properties(win64_csharp_sharpzip PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
 
 add_test(NAME win64_private_assembly
     COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/win64/runtime/assembly.py"

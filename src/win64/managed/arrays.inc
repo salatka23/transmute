@@ -27,9 +27,14 @@
         return convert({bits,Kind::Long},kind);
     }
     static Byte read_byte(const Item& array, Va offset, unsigned size) {
+        if (array.packed) return (*array.packed)[offset];
         return static_cast<Byte>(lane_bits(array.elements[offset/size],array.content.kind) >> (8*(offset%size)));
     }
     static void write_byte(Item& array, Va offset, unsigned size, Byte value) {
+        if (array.packed) {
+            (*array.packed)[offset] = value;
+            return;
+        }
         auto& lane = array.elements[offset/size];
         const auto shift = 8*(offset%size);
         const auto bits = lane_bits(lane,array.content.kind);
@@ -38,6 +43,14 @@
     Item& require_array(Value ref) {
         if (ref.kind == Kind::Ref && !ref.bits) fault("System.ArgumentNullException","null array");
         return object(ref,Item::Sequence);
+    }
+    std::vector<Byte>& byte_storage(Value ref) {
+        auto& array = require_array(ref);
+        if (!array.packed) fail("expected byte array");
+        return *array.packed;
+    }
+    static void copy_bytes(const Item& source, Va start, Item& target, Va dest, Va count) {
+        if (count) std::memmove(target.packed->data()+dest,source.packed->data()+start,count);
     }
     static Va nonnegative(Value index) {
         const auto number = index.integer();
@@ -52,7 +65,7 @@
         auto& source = require_array(args[0]);
         const auto width = primitive_size(source.content.kind);
         if (!width) fault("System.ArgumentException","Buffer requires primitive elements");
-        const auto length = source.elements.size()*width;
+        const auto length = source.length()*width;
         if (m.name == "ByteLength" && args.size() == 1) return Value::i4(length);
         if ((m.name == "GetByte" && args.size() == 2) || (m.name == "SetByte" && args.size() == 3)) {
             const auto offset = nonnegative(args[1]);
@@ -67,7 +80,11 @@
             if (!other) fault("System.ArgumentException","Buffer requires primitive elements");
             const auto a = nonnegative(args[1]), b = nonnegative(args[3]), n = nonnegative(args[4]);
             check_range(length,a,n);
-            check_range(target.elements.size()*other,b,n);
+            check_range(target.length()*other,b,n);
+            if (source.packed && target.packed) {
+                copy_bytes(source,a,target,b,n);
+                return {};
+            }
             const bool backwards = &source == &target && b > a;
             for (Va i = 0; i < n; ++i) {
                 const auto j = backwards ? n-1-i : i;
@@ -115,16 +132,17 @@
         fault("System.ArrayTypeMismatchException","incompatible array types");
     }
     void array_copy(const Item& source, Va start, Item& target, Va dest, Va count, bool constrained = false) {
-        check_range(source.elements.size(),start,count);
-        check_range(target.elements.size(),dest,count);
+        check_range(source.length(),start,count);
+        check_range(target.length(),dest,count);
         const bool same = assemblies_.same(source.content,target.content);
         if (constrained && !same && !(reference_type(source.content) && target.content.kind == Object))
             fault("System.ArrayTypeMismatchException","nontrivial constrained copy");
+        if (source.packed && target.packed) return copy_bytes(source,start,target,dest,count);
         const bool backwards = &source == &target && dest > start;
         for (Va i = 0; i < count; ++i) {
             const auto j = backwards ? count-1-i : i;
-            const auto value = source.elements[start+j];
-            assign(target.elements[dest+j],same ? copy(value) : array_cast(value,source.content,target.content));
+            const auto value = source.get(start+j);
+            array_assign(target,dest+j,same ? copy(value) : array_cast(value,source.content,target.content));
         }
     }
     static void sort_numbers(std::span<Value> values, Byte kind) {
@@ -153,16 +171,16 @@
             const auto type = assemblies_.definition(context.method[0]);
             if (slot.kind != Kind::Ref) fail("invalid Resize array");
             const auto* old = slot.bits ? &require_array(slot) : nullptr;
-            if (old && old->elements.size() == size) return {};
+            if (old && old->length() == size) return {};
             const auto replacement = sequence(size,type);
-            if (old) array_copy(*old,0,object(replacement),0,std::min<Va>(old->elements.size(),size));
+            if (old) array_copy(*old,0,object(replacement),0,std::min<Va>(old->length(),size));
             slot = replacement;
             return {};
         }
         if (args.empty()) fail("invalid Array operation");
         auto& source = require_array(args[0]);
         auto& values = source.elements;
-        const auto size = values.size();
+        const auto size = source.length();
         if (name == "Clone" && args.size() == 1) {
             const auto result = sequence(size,source.content);
             array_copy(source,0,object(result),0,size);
@@ -190,14 +208,19 @@
             const auto a = args.size() == 3 ? static_cast<Va>(args[1].integer()) : 0;
             const auto n = args.size() == 3 ? static_cast<Va>(args[2].integer()) : size;
             if (a > size || n > size-a) fault("System.IndexOutOfRangeException","invalid clear range");
-            for (Va i = a; i < a+n; ++i) assign(values[i],initial(source.content));
+            if (source.packed) std::fill_n(source.packed->begin()+a,n,Byte{});
+            else for (Va i = a; i < a+n; ++i) assign(values[i],initial(source.content));
             return {};
         }
         if ((name == "Reverse" || name == "Sort") && (args.size() == 1 || args.size() == 3)) {
             const auto a = args.size() == 3 ? nonnegative(args[1]) : 0;
             const auto n = args.size() == 3 ? nonnegative(args[2]) : size;
             check_range(size,a,n);
-            if (name == "Sort") sort_numbers(std::span(values).subspan(a,n),source.content.kind);
+            if (source.packed) {
+                auto range = std::span(*source.packed).subspan(a,n);
+                if (name == "Sort") std::sort(range.begin(),range.end());
+                else std::reverse(range.begin(),range.end());
+            } else if (name == "Sort") sort_numbers(std::span(values).subspan(a,n),source.content.kind);
             else for (Va i = 0; i < n/2; ++i) {
                 auto& left = values[a+i];
                 auto& right = values[a+n-1-i];
@@ -213,7 +236,7 @@
             const auto n = args.size() == 4 ? nonnegative(args[3]) : size-a;
             if (n > size-a) fault("System.ArgumentOutOfRangeException","invalid search length");
             for (Va i = a; i < a+n; ++i)
-                if (equal_values(values[i],args[1])) return Value::i4(i);
+                if (equal_values(source.get(i),args[1])) return Value::i4(i);
             return Value::i4(UINT32_MAX);
         }
         fail("unsupported managed Array member " + name);

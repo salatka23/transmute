@@ -1,0 +1,57 @@
+[
+  {
+    "args": [
+      "0",
+      "a"
+    ],
+    "exit": 0,
+    "stdout": "00-00-00-00-00-00-00-00-00-00-00-00-61\nAAAAAAAAAAAAAAAAYQ==\n",
+    "files": {
+      "wire.txt": "AAAAAAAAAAAAAAAAYQ=="
+    }
+  },
+  {
+    "args": [
+      "-7",
+      "Ω"
+    ],
+    "exit": 0,
+    "stdout": "F9-FF-FF-FF-00-00-00-00-00-00-EC-BF-CE-A9\n+f///wAAAAAAAOy/zqk=\n",
+    "files": {
+      "wire.txt": "+f///wAAAAAAAOy/zqk="
+    }
+  },
+  {
+    "args": [
+      "536870911",
+      "🐟 edge"
+    ],
+    "exit": 0,
+    "stdout": "FF-FF-FF-1F-00-00-00-FF-FF-FF-8F-41-F0-9F-90-9F-20-65-64-67-65\n////HwAAAP///49B8J+QnyBlZGdl\n",
+    "files": {
+      "wire.txt": "////HwAAAP///49B8J+QnyBlZGdl"
+    }
+  },
+  {
+    "args": [
+      "-2147483648",
+      "ABC"
+    ],
+    "exit": 0,
+    "stdout": "00-00-00-80-00-00-00-00-00-00-B0-C1-41-42-43\nAAAAgAAAAAAAALDBQUJD\n",
+    "files": {
+      "wire.txt": "AAAAgAAAAAAAALDBQUJD"
+    }
+  },
+  {
+    "args": [
+      "2147483647",
+      "é"
+    ],
+    "exit": 0,
+    "stdout": "FF-FF-FF-7F-00-00-C0-FF-FF-FF-AF-41-C3-A9\n////fwAAwP///69Bw6k=\n",
+    "files": {
+      "wire.txt": "////fwAAwP///69Bw6k="
+    }
+  }
+]

@@ -133,12 +133,12 @@
             return copy(slots[it->second+1]);
         }
         if (name == "TryGetValue" && args.size() == 3) {
-            assign(dereference(args[2]),found ? copy(slots[it->second+1]) : initial(dict.value));
+            store_ref(args[2],found ? copy(slots[it->second+1]) : initial(dict.value));
             return Value::i4(found);
         }
         if (name == "Remove" && (args.size() == 2 || args.size() == 3)) {
             if (args.size() == 3)
-                assign(dereference(args[2]),found ? copy(slots[it->second+1]) : initial(dict.value));
+                store_ref(args[2],found ? copy(slots[it->second+1]) : initial(dict.value));
             if (found) {
                 const auto index = it->second;
                 dict.buckets.erase(it);

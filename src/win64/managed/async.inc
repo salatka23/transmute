@@ -169,9 +169,9 @@
             Value result;
             if (group.content.kind != Void) {
                 result = sequence(group.elements.size(),group.content);
-                auto& values = object(result).elements;
-                for (std::size_t i = 0; i < values.size(); ++i)
-                    values[i] = copy(object(group.elements[i]).elements.at(0));
+                auto& values = object(result);
+                for (std::size_t i = 0; i < values.length(); ++i)
+                    array_assign(values,i,copy(object(group.elements[i]).elements.at(0)));
             }
             finish_task(output,result,Completed,depth+1);
         }
@@ -181,7 +181,7 @@
         if (outcome != Completed && result == Value::ref()) fault("System.ArgumentNullException","null task exception");
         if (task.type != Pending) return false;
         if (outcome != Completed) {
-            if (object(result).exception_type.empty()) fail("invalid task exception");
+            if (!object(result).exception) fail("invalid task exception");
             task.inner = result;
         } else {
             if (task.content.kind != Void) task.elements[0] = checked_element(task.content,result);
@@ -224,7 +224,7 @@
             resume_machine(saved,depth);
         }
         if (task.type == Faulted || task.type == Canceled)
-            throw Signal{aggregate ? task_exception(task) : task.inner,{},{}};
+            throw Signal{aggregate ? task_exception(task) : task.inner,{},{},!aggregate};
         return copy(task.elements.at(0));
     }
     void suspend_machine(Value output, Value awaiter, Value address, const Context& context) {
@@ -351,7 +351,9 @@
                 (args.size() == 2 || (args.size() == 1 && !failed && object(ref).content.kind == Void))) {
                 auto outcome = failed ? Faulted : Completed;
                 if (failed && args[1].bits && task_builder(type)) {
-                    const auto& error = object(args[1]).exception_type;
+                    const auto& cause = object(args[1]);
+                    if (!cause.exception) fail("invalid task exception");
+                    const auto& error = cause.exception->base;
                     if (error == "System.OperationCanceledException" ||
                         error == "System.Threading.Tasks.TaskCanceledException") outcome = Canceled;
                 }

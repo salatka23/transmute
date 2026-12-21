@@ -2,7 +2,7 @@
 
 Work on `feat/macos-win64-runtime` in `~/Developer/transmute` started at upstream `00745dbc881526e921e6771143c6ae0dfd6969ad`. All commits are local. The opt-in target has its own Darwin VM, PE loader, Win64 ABI, x64 interpreter, ARM64 translator and native services. No host x64 execution is required. This is a compatibility prototype for known test inputs. Use only trusted programs and disposable prefixes.
 
-**Latest clean Release gate** at `8853c9bd` passed 308, failed 0, skipped 0 in 458.12 s. This used the macOS 15.2 SDK on the same macOS 27 M1. It includes Windows ripgrep, Notepad++ editing, 7-Zip install, archive navigation and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. This gate includes the deployment, floating-point, console, signal, file dialog, embedded Python, compiled C#, COM activation, WinMM and D3D11 suites. Later commits have separate checks listed below. Run these commands from the repository root.
+**Latest clean Release gate** at `4c2aa0bd` passed 376, failed 0, skipped 0 in 439.63 s with the macOS 27 SDK. The earlier macOS 15.2 SDK build at `8853c9bd` passed all 308 tests in 458.12 s on this same M1 running macOS 27. It includes Windows ripgrep, Notepad++ editing, 7-Zip install, archive navigation and removal, SQLite WAL, Node JavaScript, WebAssembly, shared-memory workers, child process pipes and an offscreen OpenGL context test. Both guest engines were exercised. This gate includes the deployment, floating-point, console, signal, file dialog, embedded Python, compiled C#, COM activation, WinMM and D3D11 suites. Later commits have separate checks listed below. Run these commands from the repository root.
 
 ```sh
 cd ~/Developer/transmute
@@ -17,6 +17,7 @@ arch -arm64 /bin/zsh
 ./scripts/win64/fetch-node.sh
 ./scripts/win64/fetch-python353.sh
 ./scripts/win64/fetch-benchmarks.sh
+./scripts/win64/fetch-lzma-cs.sh
 cmake -S . -B build-darwin -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DTRANSMUTE_DARWIN_WIN64=ON -DWIN64_NATIVE_APPS="$PWD/artifacts/win64/bench" \
   -DWIN64_NATIVE_RG="$(command -v rg)"
@@ -64,10 +65,13 @@ r=build-darwin/transmute-win64
 # The preceding process deliberately returns 42
 python3 -B tests/win64/managed/compiler.py "$r" artifacts/tools/mcs build-darwin Classes
 python3 -B tests/win64/managed/compiler.py "$r" artifacts/tools/mcs build-darwin Interop
+python3 -B tests/win64/managed/lzma_cli.py "$r" artifacts/tools/mcs build-darwin artifacts/win64/lzma-cs/CS/7zip
 ctest --test-dir build-darwin -R 'win64_(m6_(managed|com|lighting|indirect|queries|multimedia|mipmaps|instanced)|managed|csharp|nls_formats|m4_loopback|shell_paths|ucrt)' --output-on-failure
 ```
 
 At `424b6cae` the first command printed `Transmute λ 91`, `127` and `720` on separate lines. Counters recorded 425 IL instructions, 38 managed calls, one native call, 34 x64 JIT instructions and zero fallback. The compiler tests compare unmodified PE32+ output at two optimization levels against Mono and checked answers on both engines. The initial five suites used 42 inputs and 168 guest launches. The exception and fault suites added 18 inputs and 72 launches. They check filters, rethrows, disposal, failed type initialization, nulls and overflow. At `bd7987c6` another 23 inputs test multicast delegates, separate assemblies, value types and garbage collection. Including both compiler modes and both x64 backends, those cases added 92 guest runs and 12 negative assembly-resolution checks. Run `python3 -B tests/win64/managed/compiler.py build-darwin/transmute-win64 artifacts/tools/mcs build-darwin LibraryClient` for managed EXE-to-DLL calls and `ctest --test-dir build-darwin -R 'managed_heap|csharp_Collection' -V` for collection. The native heap test retained two live objects out of 20,006 and peaked at 1,048,968 tracked bytes. Those counters exclude the rest of the process. The managed library surface is limited. There is no dependency on a Windows CLR.
+
+The publisher's [LZMA SDK 26.06](https://github.com/ip7z/7zip/releases/tag/26.06) is a separate optional test workload. The bootstrap checks the archive digest and extracts only C# source. Mono compiles the original CLI as PE32+ and supplies reference output. Transmute runs the resulting file through both x64 entry paths. Python independently decodes the archive and constructs input for the guest decoder. At `ad8b82e3` encoding 1,560 bytes executed 7,246,165 IL instructions and produced 468 bytes, SHA-256 `c890c6057b1204df83cefa2e491d06c21e5ae0a2dad50f45da41f5e14ab6a8c2`. Decoding took 489,114 IL instructions. Only two x64 instructions ran in the native entry stub. These counts measure the IL interpreter separately from Reverse-FX.
 
 ## Real x64 workloads
 
@@ -256,6 +260,12 @@ ctest --test-dir "$b" -V -R 'win64_m[3456]_'
 | `2fabfb24` | Run up to 32 short linked blocks under a bounded guest memory lock. Explicit tests cover 110 instruction budgets, precise RMW failure and retry, SMC, service slots, lock-prefixed updates and single step. 77 tests passed |
 | `e8314c7e` | D3D11 vertex texture fetch and WGL lighting, transforms, clipping, depth and stencil. 640 vertex-textured pixels and 10,752 bytes of CGL readback. 36 tests passed |
 | `3437a35d` | Report disk-loaded blocks separately from same-process reuse. Add matched [Node 24.24.0](https://nodejs.org/download/release/v24.24.0/SHASUMS256.txt) and [SQLite 3.55.0](https://www.sqlite.org/download.html) ARM64 benchmarks. 29 tests passed |
+| `6cca8b1e`, `adfa6ebe` | Inline live arithmetic flags on ARM64. 28,505 inputs included 193 expected faults. Recycle 2 MiB code slabs up to 16 MiB per engine. 96 simultaneous engines passed after an earlier failure at engine 65 |
+| `4768e846` | Checked CRT input conversions across 48 narrow and wide entry points. 167 records consumed 13,360 bytes, 50 tests passed |
+| `fd7a1738`, `b151f325`, `cc21b018` | Compact sparse shader bindings, handle dynamic constant buffers, synchronize D3D11 compute workgroups, and expose typed views of shared color and depth textures. Verified 512 atomic lanes and 384 sampled float4 values |
+| `b6b71903`, `bb7fa5d3`, `35e75f5f`, `3fd7ddaa`, `5bdcd7f2` | Reentrant OLE drop targets, thread-local error objects, shell streams, WIC filename I/O and cancellable multi-item shell operations. 89 guest callbacks in the file-operation case |
+| `7edf9b72`, `edd6742c`, `f781a369`, `6538746d`, `ad8b82e3` | CIL reflection, task continuation, checked arithmetic, file streams, enums, ArrayList and the original LZMA CLI. 50 checks passed at the last checkpoint |
+| `4c2aa0bd`, `e0d60bd` | ARM64 linked dispatch, register caching and deferred flags. 65,536 condition and fault cases, 2,048 generated programs and a full 376-test clean build. The follow-up passed 18 checks, including failed CMPXCHG8B and CMPXCHG16B operations with RAX or RDX as the address base |
 
 The optional `--events FILE` sends a UTF-8 script to guest windows only. Each line names `main`, `focus` or `class=Edit` and an operation such as `text A`, `keydown 0x41`, `keyup 0x41`, `char 0x3a9`, `command 0x501` or `close`. `class=SysListView32 expect-row 0 Ω.txt` checks guest row zero. A response such as `class=#32770 command 7` must match an offered dialog button. Leftover events fail the run. `win64_m5_scripted` verifies the saved UTF-16LE bytes `41 00 a9 03`. This uses no host keyboard events or Accessibility permission.
 
