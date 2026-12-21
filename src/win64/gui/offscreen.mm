@@ -33,14 +33,20 @@ void check_hidden(NSPanel* panel) {
 
 NSPanel* hidden_panel(int width, int height) {
     auto app = [NSApplication sharedApplication];
-    // Under load the window server can refuse the first request; ask a few
-    // times before giving up. The window is never created without it.
-    bool accessory = app.activationPolicy == NSApplicationActivationPolicyAccessory;
-    for (int attempt = 0; !accessory && attempt < 10; ++attempt) {
-        if (attempt) [NSThread sleepForTimeInterval:0.02];
-        accessory = [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    // On a busy machine macOS can refuse the request for a while. The first
+    // attempt normally succeeds; no window is ever created without the policy.
+    const auto start = CFAbsoluteTimeGetCurrent();
+    unsigned refused = 0;
+    while (app.activationPolicy != NSApplicationActivationPolicyAccessory &&
+           ![app setActivationPolicy:NSApplicationActivationPolicyAccessory]) {
+        ++refused;
+        const auto waited = CFAbsoluteTimeGetCurrent() - start;
+        if (waited > 5)
+            throw std::runtime_error("AppKit accessory activation policy unavailable: refused " +
+                std::to_string(refused) + " times in " + std::to_string(int(waited * 1000)) + " ms, policy " +
+                std::to_string(long(app.activationPolicy)));
+        [NSThread sleepForTimeInterval:0.02];
     }
-    if (!accessory) throw std::runtime_error("AppKit accessory activation policy unavailable");
     // Even a guest ShowWindow call only changes Win32 state. The panel
     // stays unordered, non-activating and outside the desktop bounds.
     auto panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(-32768, -32768, width, height)
