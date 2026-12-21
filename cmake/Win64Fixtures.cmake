@@ -439,6 +439,8 @@ add_test(NAME win64_m3_cxx_runtime COMMAND "${Python3_EXECUTABLE}" -B "${abi_tes
 set_tests_properties(win64_m3_cxx_runtime PROPERTIES TIMEOUT 35)
 win64_fixture(unwind SOURCE "${guest_source}/unwind.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
 win64_integration(m3_unwind unwind)
+win64_fixture(target_context SOURCE "${guest_source}/target_context.S" LIBS "${kernel_lib}" FLAGS -Qunused-arguments)
+win64_integration(m3_target_context target_context)
 win64_import_library(jump_crt)
 win64_import_library(jump_vcr)
 win64_fixture(jump SOURCE "${guest_source}/jump.S" FLAGS -Qunused-arguments

@@ -15,6 +15,7 @@ EXPECTED = {
     "compat_extra": b"search paths, volumes, contexts and process memory OK\n",
     "extended": b"",
     "unwind": b"",
+    "target_context": b"",
     "cxx_client": b"C++ exceptions across a DLL and native callback OK\n",
     "cxx_eh": b"MS x64 typed catches, base adjustment and unwind order OK\n",
     "filters": b"exception filters, thread modes and diagnostics OK\n",

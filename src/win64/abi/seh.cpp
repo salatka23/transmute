@@ -546,8 +546,9 @@ struct Dispatch {
         return hooks.invoke(pc, std::span(args.begin(), args.size()));
     }
 
-    Word language_handler(const Handler& h, Va target = 0, bool unwinding = false) const {
-        write_context(memory, walk_context, h.context);
+    Word language_handler(const Handler& h, Va target = 0, bool unwinding = false,
+                          const Cpu* frame_context = nullptr) const {
+        write_context(memory, walk_context, frame_context ? *frame_context : h.context);
         const auto& f = h.frame;
         const std::array<Va, 10> fields{h.context.rip, h.module.base, f.function_entry,
             f.establisher, target, walk_context, f.handler, f.handler_data, history, 0};
@@ -564,7 +565,13 @@ struct Dispatch {
 
     // Only the second pass performs cleanups. A rejected filter or a
     // continue-execution request must not execute a __finally funclet.
-    void cleanup(const std::vector<Handler>& pending, const Handler& current, Va target) const {
+    //
+    // At the target frame RtlUnwindEx hands the language handler the context
+    // it is about to install, already holding TargetIp and ReturnValue, and
+    // resumes in that context as the handler leaves it. GCC's SEH
+    // personality installs its landing pad and exception registers there.
+    void cleanup(const std::vector<Handler>& pending, const Handler& current, Va target,
+                 Cpu* resume_context = nullptr) const {
         for (const auto& h : pending) {
             const bool last = h.frame.establisher == current.frame.establisher;
             if (h.is_c) {
@@ -575,7 +582,9 @@ struct Dispatch {
                 }
             } else {
                 memory.write(record + 4, exception.flags | 2u | (last ? 0x20u : 0u));
-                const auto disposition = language_handler(h, target, true);
+                const bool install = last && resume_context;
+                const auto disposition = language_handler(h, target, true, install ? resume_context : nullptr);
+                if (install) read_context(memory, walk_context, *resume_context);
                 if (disposition != 1) {
                     char text[160];
                     std::snprintf(text, sizeof text, "unsupported termination disposition %u from handler 0x%llx at pc 0x%llx",
@@ -698,10 +707,11 @@ void unwind_seh(Cpu& cpu, Memory& memory, const SehException& exception,
             if (!language && !(memory.rights(target_ip) & Execute) && exception.code != 0x80000029u)
                 fail("invalid unwind destination");
             // Resume in the target frame's own context, as RtlUnwindEx does.
-            d.cleanup(pending, h, target_ip);
-            cpu = cursor;
-            cpu.gpr[Rax] = result;
-            cpu.rip = target_ip;
+            Cpu resume = cursor;
+            resume.gpr[Rax] = result;
+            resume.rip = target_ip;
+            d.cleanup(pending, h, target_ip, &resume);
+            cpu = resume;
             return;
         }
         if (frame.caller.gpr[Rsp] <= cursor.gpr[Rsp]) fail("nonprogressing unwind");
