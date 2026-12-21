@@ -1,0 +1,22 @@
+LIBRARY OPENGL32.dll
+EXPORTS
+    wglCreateContext
+    wglDeleteContext
+    wglGetProcAddress
+    wglMakeCurrent
+    glBindTexture
+    glClear
+    glClearColor
+    glDisable
+    glDrawArrays
+    glEnable
+    glFinish
+    glGenTextures
+    glGetError
+    glGetIntegerv
+    glGetString
+    glReadBuffer
+    glReadPixels
+    glTexImage2D
+    glTexParameteri
+    glViewport

@@ -6,6 +6,7 @@
 #include "win64/gui/d2d.hpp"
 #include "win64/graphics/graphics.hpp"
 #include "win64/graphics/gl.hpp"
+#include "win64/graphics/devices.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/function_tables.hpp"
@@ -89,7 +90,11 @@ public:
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
     MultimediaStats audio_statistics() const { return multimedia_.stats(); }
-    GraphicsStats graphics_statistics() const { return graphics_.statistics(); }
+    GraphicsStats graphics_statistics() const {
+        auto result = graphics_.statistics();
+        result.presents += gl_.presents();
+        return result;
+    }
     Va live_d2d_objects() const { return d2d_.live_objects(); }
     Va live_dwrite_objects() const { return dwrite_.live_objects(); }
     GuiStats gui_statistics() const { return gui_.statistics(); }
@@ -145,6 +150,7 @@ private:
     std::optional<Va> toolhelp_api(std::string_view name, Call& call);
     Gui gui_{&resources_};
     Gl gl_{gui_,vm_};
+    Devices devices_{vm_};
     DirectWrite dwrite_{memory_,vm_};
     Direct2D d2d_{memory_,vm_,gui_,dwrite_};
     Clipboard clipboard_{vm_,gui_};

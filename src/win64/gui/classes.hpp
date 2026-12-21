@@ -129,13 +129,17 @@ class Registry {
     Word next_atom_{0xc000};
 
     Ref find(const Key& key, Va instance, Word controls) {
-        Ref fallback;
+        Ref fallback, process;
         for (const auto& entry : entries_) {
             if (!entry->matches(key)) continue;
             if (entry->system) { if (!fallback) fallback=entry; }
             else if (entry->global) fallback=entry;
             else if (entry->data.instance==instance) return entry;
+            else if (!process) process=entry;
         }
+        // A NULL instance stands for the process image, so CreateWindowEx
+        // with hInstance NULL finds a class the executable registered.
+        if (!instance && process) return process;
         if (fallback) return fallback;
 
         struct Standard { Word atom; View name; Word controls{}; };

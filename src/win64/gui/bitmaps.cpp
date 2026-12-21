@@ -822,6 +822,41 @@ struct Bitmaps::Impl {
             c.memory.write(c.arg(0), Va{});
             return 1;
         }
+        if (name == "CreateIconFromResource") {
+            // presbits is one RT_ICON/RT_CURSOR image: a cursor starts with its
+            // hotspot WORDs, then a DIB (XOR plane over AND mask) or a PNG.
+            Va data = c.arg(0), size = Word(c.arg(1));
+            const bool is_icon = Word(c.arg(2)) != 0;
+            if (!data) throw Invalid{};
+            Word hx{}, hy{};
+            if (!is_icon) {
+                if (size < 4) throw Invalid{13};
+                hx = c.memory.read<std::uint16_t>(data);
+                hy = c.memory.read<std::uint16_t>(data + 2);
+                data += 4;
+                size -= 4;
+            }
+            if (size < 40) throw Invalid{13};
+            icon::Entry entry{};
+            entry.bytes = unsigned(size);
+            if (c.memory.read<unsigned>(data) == 0x474e5089) {
+                auto be = [&](Va at) { return __builtin_bswap32(c.memory.read<std::uint32_t>(at)); };
+                entry.width = int(be(data + 16));
+                entry.height = int(be(data + 20));
+            } else {
+                entry.width = c.memory.read<std::int32_t>(data + 4);
+                entry.height = c.memory.read<std::int32_t>(data + 8) / 2;
+                entry.depth = c.memory.read<std::uint16_t>(data + 14);
+            }
+            auto pixels = icon::decode(c.memory, data, size, entry, true);
+            if (pixels.empty()) throw Invalid{13};
+            Image image(entry.width, entry.height);
+            image.colors = std::move(pixels);
+            auto id = handle();
+            icons.emplace(id, std::move(image));
+            if (!is_icon) hotspots[id] = {hx, hy};
+            return id;
+        }
         if (name == "CreateIconIndirect") {
             if (!c.arg(0)) throw Invalid{};
             auto info = c.memory.read<Info>(c.arg(0));
@@ -1257,7 +1292,7 @@ bool Bitmaps::supports(std::string_view name) {
         "GdiAlphaBlend", "AlphaBlend", "BitBlt", "StretchBlt", "PatBlt", "StretchDIBits", "LoadBitmapW", "LoadImageW", "GdiFlush",
         "LoadIconWithScaleDown", "LoadIconMetric", "ImageList_BeginDrag", "ImageList_GetDragImage",
         "ImageList_DragEnter", "ImageList_DragLeave", "ImageList_DragMove", "ImageList_DragShowNolock",
-        "ImageList_EndDrag", "LoadIconW", "LoadCursorW", "GetIconInfo", "CreateIconIndirect", "SetCursor", "GetCursor",
+        "ImageList_EndDrag", "LoadIconW", "LoadCursorW", "GetIconInfo", "CreateIconIndirect", "CreateIconFromResource", "SetCursor", "GetCursor",
         "DestroyCursor", "ShowCursor", "GetCursorPos", "CopyIcon",
         "ImageList_Create", "ImageList_Add", "ImageList_AddMasked", "ImageList_GetImageCount",
         "ImageList_GetIconSize", "ImageList_SetIconSize", "ImageList_Draw", "ImageList_Remove",
@@ -1276,7 +1311,8 @@ std::optional<Va> Bitmaps::dispatch(std::string_view name, Call& c, const Lookup
             return impl_->dragging(name, c, dc);
         if (name == "GdiFlush") return 1; // Draws publish DIB changes synchronously.
         if (name.starts_with("Load")) return impl_->load(name, c);
-        if (name == "GetIconInfo" || name == "CopyIcon" || name == "CreateIconIndirect" || name == "DestroyIcon" ||
+        if (name == "GetIconInfo" || name == "CopyIcon" || name == "CreateIconIndirect" ||
+            name == "CreateIconFromResource" || name == "DestroyIcon" ||
             name.find("Cursor") != std::string_view::npos) return impl_->cursor(name, c);
         if (name.starts_with("Create")) return impl_->allocate(name, c, dc);
         if (name.ends_with("AlphaBlend")) return impl_->blend(c, dc);

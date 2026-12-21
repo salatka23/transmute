@@ -63,7 +63,8 @@ bool system_library(std::string_view name) {
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
         "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll"
     };
-    return std::find(std::begin(native),std::end(native),name) != std::end(native);
+    return std::find(std::begin(native),std::end(native),name) != std::end(native) ||
+        Devices::system_library(name);
 }
 
 // Local clean-room services handle these public automation entry points.

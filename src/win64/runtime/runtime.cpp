@@ -1,6 +1,7 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
+#include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/nt_io.hpp"
 #include "win64/runtime/urls.hpp"
 
@@ -82,6 +83,7 @@ Runtime::Runtime(Launch options)
         return gui_.present_window(window,width,height,bgra,data);
     });
     gl_.bind([this](std::string_view name) { return register_service("opengl32.dll",name); });
+    devices_.bind([this](std::string_view library, std::string_view name) { return register_service(library,name); });
     graphics_.bind([this](std::string_view name) { return register_service("d3d11.dll",name); });
 }
 
@@ -556,6 +558,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result) result = system_extra_api(service.library,name,call,t);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && Devices::owns(service.library)) result = devices_.dispatch(service.library,name,call);
     if (!result && SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);
     if (!result) result = system_api(name,call,t);
     if (!result) result = library_api(name,call,t);
@@ -606,6 +609,7 @@ void Runtime::dispatch(GuestThread& t) {
     // Rarely used CRT services come last: the hot handlers above never scan their tables.
     if (!result) result = crt_extra_api(name,call,t,service.library);
     if (!result && cxx_support_api(name,call,t,service.library)) return; // completes or raises itself
+    if (!result) result = fallback_services::dispatch(service.library,name,call);
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
     if (co_wait) {
         const auto value = static_cast<unsigned>(*result);

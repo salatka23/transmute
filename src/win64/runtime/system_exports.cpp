@@ -7,6 +7,7 @@
 #include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/runtime/desktop_services.hpp"
+#include "win64/runtime/fallback_services.hpp"
 #include "win64/runtime/crt_math.hpp"
 #include "win64/runtime/crt_strings.hpp"
 #include "win64/runtime/crt_numbers.hpp"
@@ -75,10 +76,12 @@ Name gui_module(Name name) {
 bool Runtime::system_export(Name library, Name name) {
     if (compat_export(library,name) || profile_export(library,name) || shell_exec_export(library,name) ||
         fiber_export(library,name) || security_export(library,name) ||
-        kernel_extra_export(library,name) || system_extra_export(library,name)) return true;
+        kernel_extra_export(library,name) || system_extra_export(library,name) ||
+        fallback_services::exported(library,name)) return true;
     if (crt_extra_export(library,name)) return true;
     if (cxx_support_export(library,name)) return true;
-    if (auto owner=Gl::owner(name); !owner.empty()) return library==owner;
+    if (auto owner=Gl::owner(name); !owner.empty()) return Gl::exported(library,name);
+    if (Devices::owns(library)) return Devices::exported(library,name);
     if (auto owner=DesktopServices::owner(name); !owner.empty()) return library==owner;
     if (library=="mscoree.dll") return name=="_CorExeMain" || name=="_CorDllMain";
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";

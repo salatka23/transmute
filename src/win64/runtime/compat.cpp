@@ -74,6 +74,7 @@ constexpr NarrowAlias narrow_aliases[]{
     {"GetPropA","GetPropW","user32.dll",0b10},
     {"RemovePropA","RemovePropW","user32.dll",0b10},
     {"InsertMenuA","InsertMenuW","user32.dll",0b10000},
+    {"SetWindowsHookExA","SetWindowsHookExW","user32.dll",0},
 };
 // The service control manager of a standard (non-elevated) user with no
 // installed services, and an event log whose records are discarded.

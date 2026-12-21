@@ -1,4 +1,5 @@
 #include "win64/graphics/gl.hpp"
+#include "win64/graphics/gl_core.hpp"
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/gui.hpp"
@@ -12,6 +13,12 @@
 #include <OpenGL/glext.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#include <unordered_map>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -35,8 +42,13 @@ constexpr Name wgl[] = {
     "wglCreateContext", "wglMakeCurrent", "wglDeleteContext", "wglShareLists", "wglGetCurrentContext",
     "wglGetCurrentDC", "wglGetProcAddress"
 };
-constexpr Name extensions[] = {"wglGetExtensionsStringARB", "wglGetExtensionsStringEXT"};
-constexpr Name extension_string = "WGL_ARB_extensions_string WGL_EXT_extensions_string";
+constexpr Name extensions[] = {
+    "wglGetExtensionsStringARB", "wglGetExtensionsStringEXT", "wglCreateContextAttribsARB",
+    "wglChoosePixelFormatARB", "wglGetPixelFormatAttribivARB", "wglGetPixelFormatAttribfvARB",
+    "wglSwapIntervalEXT", "wglGetSwapIntervalEXT"
+};
+constexpr Name extension_string = "WGL_ARB_extensions_string WGL_EXT_extensions_string "
+    "WGL_ARB_create_context WGL_ARB_create_context_profile WGL_ARB_pixel_format WGL_EXT_swap_control";
 constexpr Name core[] = {
     "glBegin", "glEnd", "glClearColor", "glClearDepth", "glClearStencil", "glClear", "glViewport",
     "glGetString", "glGetError", "glGetIntegerv", "glGetDoublev", "glGetFloatv", "glGetBooleanv",
@@ -88,10 +100,13 @@ void check(CGLError error) {
 
 // No OpenGL calls execute against whatever host context the caller used.
 // Per-guest-thread bindings persist independently of this native scope.
+// A guest context stays current on its host thread between calls when no
+// other host context was current, so consecutive calls switch nothing.
 struct Bound {
     CGLContextObj old{CGLGetCurrentContext()};
-    explicit Bound(CGLContextObj next) { check(CGLSetCurrentContext(next)); }
-    ~Bound() { CGLSetCurrentContext(old); }
+    bool changed{};
+    explicit Bound(CGLContextObj next) : changed(old != next) { if (changed) check(CGLSetCurrentContext(next)); }
+    ~Bound() { if (changed && old) CGLSetCurrentContext(old); }
 };
 
 struct Frame {
@@ -214,13 +229,16 @@ struct Context {
     std::array<SavedClientState,16> client_stack{};
     unsigned client_depth{};
     bool begun{}, compiling{}, used{};
+    // A WGL_ARB_create_context 3.0+ context runs on a CGL 4.1 core context.
+    std::unique_ptr<glcore::State> core;
 
-    explicit Context(TextureBudget& budget, Context* share = nullptr)
+    explicit Context(TextureBudget& budget, Context* share = nullptr, bool modern = false)
         : textures(share ? share->textures : std::make_shared<TextureGroup>(budget)),
-          default_texture(budget,0) {
+          default_texture(budget,0),
+          core(modern ? std::make_unique<glcore::State>(share ? share->core.get() : nullptr) : nullptr) {
         using A = CGLPixelFormatAttribute;
-        const A attr[]{kCGLPFAOpenGLProfile, A(kCGLOGLPVersion_Legacy), kCGLPFAAccelerated,
-                       kCGLPFAColorSize, A(24), kCGLPFAAlphaSize, A(8), A(0)};
+        const A attr[]{kCGLPFAOpenGLProfile, A(modern ? kCGLOGLPVersion_GL4_Core : kCGLOGLPVersion_Legacy),
+                       kCGLPFAAccelerated, kCGLPFAColorSize, A(24), kCGLPFAAlphaSize, A(8), A(0)};
         CGLPixelFormatObj fmt{};
         GLint count{};
         check(CGLChoosePixelFormat(attr,&fmt,&count));
@@ -238,7 +256,7 @@ struct Context {
         if (CGLSetCurrentContext(native)==kCGLNoError) {
             if (begun) glEnd();
             if (compiling) glEndList();
-            frame.release();
+            if (!core) frame.release();
             CGLSetCurrentContext(old == native ? nullptr : old);
         }
         CGLReleaseContext(native);
@@ -338,6 +356,7 @@ Va call_lists(Context& ctx, Call& c) {
 } // namespace
 
 struct Gl::Impl {
+    std::atomic<Va> swaps{}; // frames presented to guest windows
     Gui& gui;
     VirtualMemory& vm;
     std::mutex mutex;
@@ -345,13 +364,38 @@ struct Gl::Impl {
     std::map<Va,std::unique_ptr<Context>> contexts;
     std::map<Va,Va> bindings;
     std::set<Va> formatted;
-    std::map<Name,Va> procedures;
+    std::map<std::string,Va,std::less<>> procedures;
     std::map<std::string,Va> strings;
+    std::function<Va(Name)> register_service;
+    glcore::Host host{vm,[this](Call& c, Name text) { return guest_string(c,text); }};
+    std::map<Va,int> intervals;          // wglSwapIntervalEXT per context
+    std::map<Va,double> next_present;
+    std::map<Va,unsigned> presents;
     Va next = 0x780000;
 
     Impl(Gui& gui, VirtualMemory& vm) : gui(gui), vm(vm) {}
     ~Impl() {
+        while (!contexts.empty()) destroy(contexts.begin()->first);
         for (const auto& [text, address] : strings) vm.release(address);
+    }
+
+    void destroy(Va id) {
+        auto it = contexts.find(id);
+        if (it == contexts.end()) return;
+        if (auto& ctx = *it->second; ctx.core && ctx.native) {
+            Bound scope(ctx.native);
+            glcore::release(*ctx.core,host);
+        }
+        contexts.erase(it);
+        intervals.erase(id);
+        next_present.erase(id);
+    }
+
+    Va procedure(Name name) {
+        auto it = procedures.find(name);
+        if (it != procedures.end()) return it->second;
+        if (!register_service) return 0;
+        return procedures.emplace(std::string(name),register_service(name)).first->second;
     }
 
     Va guest_string(Call& c, Name text) {
@@ -382,7 +426,10 @@ struct Gl::Impl {
             }
             return 1;
         }
-        if (Word(c.arg(1))!=1 || !formatted.insert(window).second) return fail(c,invalid_format);
+        // A window's pixel format is set once. Repeating the same format is
+        // accepted (Godot does this); there is no other format to change to.
+        if (Word(c.arg(1))!=1) return fail(c,invalid_format);
+        formatted.insert(window);
         return 1;
     }
 
@@ -429,8 +476,14 @@ struct Gl::Impl {
         if (!formatted.contains(window)) return fail(c,invalid_format);
         Bound scope(ctx->native);
         if (ctx->begun || ctx->compiling) return fail(c,busy);
-        if (!resize(*ctx,window)) return fail(c,8);
-        if (!ctx->used) {
+        if (ctx->core) {
+            unsigned w{}, h{};
+            if (!gui.present_window(window,w,h,false,{})) return fail(c,8);
+            if (Va(w)*h > (64u<<20)) return fail(c,8);
+            if (!ctx->used) glcore::create_default(*ctx->core,w,h);
+            else glcore::resize(*ctx->core,w,h);
+        } else if (!resize(*ctx,window)) return fail(c,8);
+        if (!ctx->used && !ctx->core) {
             glGetIntegerv(GL_MAX_TEXTURE_SIZE,&ctx->max_texture_size);
             ctx->max_texture_size=std::min(ctx->max_texture_size,4096);
             glGetIntegerv(GL_MAX_LIGHTS,&ctx->max_lights);
@@ -449,6 +502,11 @@ struct Gl::Impl {
             return fail(c,invalid_handle);
         if (ctx->begun) return fail(c,busy);
         Bound scope(ctx->native);
+        if (ctx->core) {
+            const auto result=swap_core(c,*ctx);
+            if (result) ++swaps;
+            return result;
+        }
         auto width=ctx->frame.width,height=ctx->frame.height;
         std::vector<std::byte> data(ctx->frame.pixels()*4);
         glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,data.data());
@@ -457,12 +515,204 @@ struct Gl::Impl {
             auto* row=data.data()+y*stride;
             std::swap_ranges(row,row+stride,data.data()+(height-1-y)*stride);
         }
-        return gui.present_window(ctx->window,width,height,false,data);
+        const bool shown=gui.present_window(ctx->window,width,height,false,data);
+        if (shown) ++swaps;
+        return shown;
+    }
+
+    // Present the private default framebuffer, then follow the window size.
+    Va swap_core(Call& c, Context& ctx) {
+        auto& state=*ctx.core;
+        auto data=glcore::read_default(state);
+        unsigned width=state.width, height=state.height;
+        unsigned w{}, h{};
+        const bool sized=gui.present_window(ctx.window,w,h,false,{}) && w && h && Va(w)*h <= (64u<<20);
+        if (sized && (w!=width || h!=height)) {
+            // The window changed size while this frame was drawn. The client
+            // area shows the buffer's lower-left corner (the GL origin), so a
+            // frame drawn for the new size by a WM_SIZE-driven viewport fits.
+            std::vector<std::byte> fitted(std::size_t(w)*h*4);
+            const unsigned cols=std::min(w,width), rows=std::min(h,height);
+            for (unsigned y=0;y<rows;++y)
+                std::copy_n(data.data()+(std::size_t(height-rows+y)*width)*4,std::size_t(cols)*4,
+                            fitted.data()+(std::size_t(h-rows+y)*w)*4);
+            data=std::move(fitted);
+            width=w;
+            height=h;
+        }
+        const auto id=bound_id(ctx);
+        const auto frame=++presents[id];
+        capture(id,frame,width,height,data);
+        if (!gui.present_window(ctx.window,width,height,false,data)) return fail(c,invalid_handle);
+        if (sized && (w!=state.width || h!=state.height)) glcore::resize(state,w,h);
+        pace(id);
+        return 1;
+    }
+
+    Va bound_id(const Context& ctx) const {
+        for (const auto& [id,other] : contexts) if (other.get()==&ctx) return id;
+        return 0;
+    }
+
+    // wglSwapIntervalEXT(n): one presentation per n 60 Hz refresh periods.
+    void pace(Va id) {
+        auto it=intervals.find(id);
+        const int interval = it==intervals.end() ? 1 : it->second;
+        if (interval<=0) return;
+        using clock=std::chrono::steady_clock;
+        const double now=std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+        auto& next=next_present[id];
+        if (next>now) std::this_thread::sleep_for(std::chrono::duration<double>(next-now));
+        next=std::max(next,now)+interval/60.0;
+    }
+
+    // Diagnostics: TRANSMUTE_CAPTURE_DIR receives frames 1, 2, 4, 8, ... as PPM.
+    static void capture(Va id, unsigned frame, unsigned width, unsigned height, const std::vector<std::byte>& rgba) {
+        static const char* dir=std::getenv("TRANSMUTE_CAPTURE_DIR");
+        if (!dir || !*dir || (frame & (frame-1))) return;
+        char path[1024];
+        std::snprintf(path,sizeof path,"%s/gl-%llx-%06u.ppm",dir,static_cast<unsigned long long>(id),frame);
+        if (auto* f=std::fopen(path,"wb")) {
+            std::fprintf(f,"P6\n%u %u\n255\n",width,height);
+            for (std::size_t i=0;i<rgba.size();i+=4) std::fwrite(rgba.data()+i,1,3,f);
+            std::fclose(f);
+        }
+    }
+
+    // WGL_ARB_pixel_format: the single format is RGBA8, D24S8, double buffered.
+    static std::optional<int> format_attribute(int key) {
+        switch (key) {
+        case 0x2000: return 1;            // NUMBER_PIXEL_FORMATS
+        case 0x2001: return 1;            // DRAW_TO_WINDOW
+        case 0x2002: return 0;            // DRAW_TO_BITMAP
+        case 0x2003: return 0x2027;       // ACCELERATION: FULL
+        case 0x2004: case 0x2005: case 0x2006: case 0x2008: case 0x2009: case 0x200a:
+        case 0x200c: case 0x200d: case 0x200e: case 0x200f: return 0;
+        case 0x2007: return 0x2028;       // SWAP_METHOD: EXCHANGE
+        case 0x2010: return 1;            // SUPPORT_OPENGL
+        case 0x2011: return 1;            // DOUBLE_BUFFER
+        case 0x2012: return 0;            // STEREO
+        case 0x2013: return 0x202b;       // PIXEL_TYPE: RGBA
+        case 0x2014: return 32;           // COLOR_BITS
+        case 0x2015: case 0x2017: case 0x2019: case 0x201b: return 8;
+        case 0x2016: return 0;
+        case 0x2018: return 8;
+        case 0x201a: return 16;
+        case 0x201c: return 24;
+        case 0x201d: case 0x201e: case 0x201f: case 0x2020: case 0x2021: return 0; // ACCUM
+        case 0x2022: return 24;           // DEPTH_BITS
+        case 0x2023: return 8;            // STENCIL_BITS
+        case 0x2024: return 0;            // AUX_BUFFERS
+        case 0x2041: case 0x2042: return 0; // SAMPLE_BUFFERS, SAMPLES
+        case 0x20a9: return 0;            // FRAMEBUFFER_SRGB_CAPABLE
+        default: return std::nullopt;
+        }
+    }
+
+    static bool format_matches(int key, double value) {
+        const auto ours=format_attribute(key);
+        if (!ours) return true; // not a selection criterion for this format
+        switch (key) {
+        case 0x2014: case 0x2015: case 0x2017: case 0x2019: case 0x201b: case 0x201d: case 0x201e:
+        case 0x201f: case 0x2020: case 0x2021: case 0x2022: case 0x2023: case 0x2024: case 0x2041: case 0x2042:
+            return value <= *ours;   // minimum criteria
+        case 0x2007: return value==0x2028 || value==0x202a;
+        case 0x2000: case 0x2016: case 0x2018: case 0x201a: case 0x201c: return true;
+        default: return value==*ours; // exact criteria
+        }
+    }
+
+    Va pixel_format_arb(Name name, Call& c) {
+        if (!gui.window_for_dc(c.arg(0))) return fail(c,invalid_handle);
+        if (name=="wglChoosePixelFormatARB") {
+            bool match=true;
+            if (auto list=c.arg(1)) for (unsigned i=0;i<256;++i) {
+                const auto pair=c.memory.read<std::array<std::int32_t,2>>(list+8*i);
+                if (!pair[0]) break;
+                match = match && format_matches(pair[0],pair[1]);
+            }
+            if (auto list=c.arg(2)) for (unsigned i=0;i<256;++i) {
+                const auto pair=c.memory.read<std::array<float,2>>(list+8*i);
+                if (pair[0]==0) break;
+                match = match && format_matches(int(pair[0]),pair[1]);
+            }
+            const auto max=Word(c.arg(3));
+            if (!c.arg(5)) return fail(c,invalid_parameter);
+            const Word count = match && max ? 1 : 0;
+            if (count) c.memory.write<std::int32_t>(c.arg(4),1);
+            c.memory.write<Word>(c.arg(5),count);
+            return 1;
+        }
+        const auto format_id=int(Word(c.arg(1)));
+        const auto count=Word(c.arg(3));
+        if (count>256 || !c.arg(4) || !c.arg(5)) return fail(c,invalid_parameter);
+        const bool floating = name=="wglGetPixelFormatAttribfvARB";
+        for (Word i=0;i<count;++i) {
+            const auto key=c.memory.read<std::int32_t>(c.arg(4)+4*i);
+            if (key!=0x2000 && format_id!=1) return fail(c,invalid_format);
+            const auto value=format_attribute(key);
+            if (!value) return fail(c,invalid_parameter);
+            if (floating) c.memory.write<float>(c.arg(5)+4*i,float(*value));
+            else c.memory.write<std::int32_t>(c.arg(5)+4*i,*value);
+        }
+        return 1;
+    }
+
+    // WGL_ARB_create_context and WGL_ARB_create_context_profile.
+    Va create_context_attribs(Call& c) {
+        constexpr Word invalid_version=0x2095, invalid_profile=0x2096;
+        const auto window=gui.window_for_dc(c.arg(0));
+        if (!window) return fail(c,invalid_handle);
+        if (!formatted.contains(window)) return fail(c,invalid_format);
+        int major=1, minor=0, flags=0, profile=1; // WGL_CONTEXT_CORE_PROFILE_BIT_ARB
+        if (auto list=c.arg(2)) for (unsigned i=0;i<64;++i) {
+            const auto pair=c.memory.read<std::array<std::int32_t,2>>(list+8*i);
+            if (!pair[0]) break;
+            switch (pair[0]) {
+            case 0x2091: major=pair[1]; break;
+            case 0x2092: minor=pair[1]; break;
+            case 0x2093: if (pair[1]) return fail(c,invalid_parameter); break; // LAYER_PLANE
+            case 0x2094: flags=pair[1]; break;
+            case 0x9126: profile=pair[1]; break;
+            default: return fail(c,invalid_parameter);
+            }
+        }
+        if (major<1 || minor<0 || (major==1 && minor>5) || (major==2 && minor>1) || (major==3 && minor>3) ||
+            major>4 || (major==4 && minor>1)) return fail(c,invalid_version);
+        if (flags & ~3) return fail(c,invalid_parameter); // DEBUG and FORWARD_COMPATIBLE only
+        const bool modern=major>=3;
+        if (modern && (major>3 || minor>=2)) {
+            // Exactly one profile bit. macOS offers no 3.2+ compatibility profile.
+            if (profile!=1) return fail(c,invalid_profile);
+        } else if (profile & ~3) return fail(c,invalid_profile);
+        Context* share=nullptr;
+        if (c.arg(1)) {
+            share=get(c.arg(1));
+            if (!share) return fail(c,invalid_handle);
+            if (bool(share->core)!=modern) return fail(c,invalid_parameter);
+        }
+        if (contexts.size()>=64) return fail(c,8);
+        contexts.emplace(next,std::make_unique<Context>(texture_budget,share,modern));
+        return next++;
     }
 
     Va context_api(Name name, Call& c, Va thread) {
         const auto id=bound(thread);
         auto* ctx=get(id);
+        if (name=="wglCreateContextAttribsARB") return create_context_attribs(c);
+        if (name=="wglChoosePixelFormatARB" || name=="wglGetPixelFormatAttribivARB" ||
+            name=="wglGetPixelFormatAttribfvARB") return pixel_format_arb(name,c);
+        if (name=="wglSwapIntervalEXT") {
+            if (!ctx) return fail(c,2000);
+            const auto interval=std::int32_t(c.arg(0));
+            if (interval<0) return fail(c,13);
+            intervals[id]=interval;
+            return 1;
+        }
+        if (name=="wglGetSwapIntervalEXT") {
+            auto it=intervals.find(id);
+            return it==intervals.end() ? 1 : Va(Word(it->second));
+        }
         if (name=="wglGetCurrentContext") return id;
         if (name=="wglGetCurrentDC") return ctx ? ctx->dc : 0;
         if (name=="wglMakeCurrent") return make_current(c,thread);
@@ -480,7 +730,7 @@ struct Gl::Impl {
             if (!discard) return fail(c,invalid_handle);
             if (discard->owner && discard->owner!=thread) return fail(c,busy);
             if (discard==ctx) unbind(thread);
-            contexts.erase(c.arg(0));
+            destroy(c.arg(0));
             return 1;
         }
         if (name=="wglShareLists") {
@@ -490,15 +740,19 @@ struct Gl::Impl {
             // CGL share groups are chosen during creation. Recreate only a
             // pristine destination so this cannot discard live GL state.
             if (to->used || to->owner) return fail(c,busy);
-            contexts.at(c.arg(1))=std::make_unique<Context>(texture_budget,from);
+            if (bool(from->core)!=bool(to->core)) return fail(c,invalid_parameter);
+            contexts.at(c.arg(1))=std::make_unique<Context>(texture_budget,from,bool(to->core));
             return 1;
         }
         if (!ctx) return 0;
         if (name=="wglGetProcAddress") {
             if (!c.arg(0)) return 0;
             const auto proc=c.narrow(c.arg(0),256);
-            auto it=procedures.find(proc);
-            return it==procedures.end() ? 0 : it->second;
+            if (contains(extensions,proc)) return procedure(proc);
+            // A core context resolves every OpenGL 1.0-4.1 core command. The
+            // legacy context keeps its fixed-function front end.
+            if (ctx->core && glcore::known(proc)) return procedure(proc);
+            return 0;
         }
         if (name=="wglGetExtensionsStringARB" && !gui.window_for_dc(c.arg(0))) return fail(c,invalid_handle);
         return guest_string(c,extension_string);
@@ -671,16 +925,50 @@ struct Gl::Impl {
 
 Gl::Gl(Gui& gui,VirtualMemory& vm) : impl_(std::make_unique<Impl>(gui,vm)) {}
 Gl::~Gl() = default;
+Va Gl::presents() const { return impl_->swaps.load(std::memory_order_relaxed); }
+
+namespace {
+// Name -> library for every routed WGL/GDI/OpenGL service. Built once; a
+// service lookup is a single hash probe.
+struct Owners {
+    std::unordered_map<Name,Name> library;
+    std::unordered_map<Name,bool> exported; // real opengl32.dll/gdi32.dll exports
+    Owners() {
+        for (auto name : gdi_names) { library.emplace(name,"gdi32.dll"); exported.emplace(name,true); }
+        for (auto name : wgl) { library.emplace(name,"opengl32.dll"); exported.emplace(name,true); }
+        for (auto name : extensions) { library.emplace(name,"opengl32.dll"); exported.emplace(name,false); }
+        for (auto name : core) { library.emplace(name,"opengl32.dll"); exported.emplace(name,true); }
+        glcore::names([&](Name name) {
+            library.emplace(name,"opengl32.dll");
+            exported.emplace(name,glcore::exported(name));
+        });
+    }
+};
+const Owners& owners() {
+    static const Owners instance;
+    return instance;
+}
+} // namespace
 
 std::string_view Gl::owner(Name name) {
-    if (contains(gdi_names,name)) return "gdi32.dll";
-    if (contains(wgl,name) || contains(extensions,name) ||
-        (name.starts_with("gl") && (contains(core,name) || immediate(name)))) return "opengl32.dll";
+    if (!name.starts_with("gl") && !name.starts_with("wgl") && name!="SwapBuffers" &&
+        !name.ends_with("PixelFormat")) return {};
+    const auto& o=owners();
+    if (auto it=o.library.find(name); it!=o.library.end()) return it->second;
+    if (name.starts_with("gl") && immediate(name)) return "opengl32.dll";
     return {};
 }
 
+bool Gl::exported(Name library, Name name) {
+    const auto& o=owners();
+    auto it=o.exported.find(name);
+    if (it!=o.exported.end()) return it->second && o.library.at(name)==library;
+    return library=="opengl32.dll" && name.starts_with("gl") && immediate(name);
+}
+
 void Gl::bind(std::function<Va(Name)> register_service) {
-    for (auto name : extensions) impl_->procedures.emplace(name,register_service(name));
+    for (auto name : extensions) impl_->procedures.emplace(std::string(name),register_service(name));
+    impl_->register_service=std::move(register_service);
 }
 
 std::optional<Va> Gl::dispatch(Name name, Call& c, Va teb) {
@@ -690,14 +978,22 @@ std::optional<Va> Gl::dispatch(Name name, Call& c, Va teb) {
         if (name=="SwapBuffers" || name.starts_with("wgl")) return impl_->context_api(name,c,teb);
         if (contains(gdi_names,name)) return impl_->pixel_format(name,c);
         auto* ctx=impl_->get(impl_->bound(teb));
-        return ctx ? impl_->gl_api(name,c,*ctx) : 0;
+        if (!ctx) return 0;
+        if (ctx->core) {
+            Bound scope(ctx->native);
+            return glcore::call(name,c,*ctx->core,impl_->host);
+        }
+        if (!contains(core,name) && !immediate(name)) return ctx->reject(GL_INVALID_OPERATION);
+        return impl_->gl_api(name,c,*ctx);
     } catch (const MemoryFault&) {
         if (auto* ctx=impl_->get(impl_->bound(teb)); ctx && name.starts_with("gl"))
-            return ctx->reject(GL_INVALID_OPERATION);
+            return ctx->core ? (ctx->core->error ? 0 : (ctx->core->error=GL_INVALID_OPERATION, 0))
+                             : ctx->reject(GL_INVALID_OPERATION);
         return fail(c,998);
     } catch (const std::bad_alloc&) {
         if (auto* ctx=impl_->get(impl_->bound(teb)); ctx && name.starts_with("gl"))
-            return ctx->reject(GL_OUT_OF_MEMORY);
+            return ctx->core ? (ctx->core->error ? 0 : (ctx->core->error=GL_OUT_OF_MEMORY, 0))
+                             : ctx->reject(GL_OUT_OF_MEMORY);
         return fail(c,8);
     }
 }
