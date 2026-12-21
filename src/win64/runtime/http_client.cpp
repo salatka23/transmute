@@ -5,6 +5,7 @@
 #include "win64/runtime/resolver.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -1237,6 +1238,25 @@ struct HttpSessions::Impl {
             return 1;
         }
         if (name == "WinHttpCheckPlatform") return 1;
+        // Proxy discovery: the guest has no Internet Explorer settings, no
+        // configured default proxy and no auto-proxy script (Qt Network
+        // calls all three whenever it resolves them).
+        if (name == "WinHttpGetIEProxyConfigForCurrentUser") {
+            // WINHTTP_CURRENT_USER_IE_PROXY_CONFIG: fAutoDetect, then three
+            // string pointers the caller would release with GlobalFree.
+            if (!c.arg(0)) fail(invalid_parameter);
+            const std::array<Va,4> none{};
+            m.write(c.arg(0),none);
+            return 1;
+        }
+        if (name == "WinHttpGetDefaultProxyConfiguration") {
+            // WINHTTP_PROXY_INFO: WINHTTP_ACCESS_TYPE_NO_PROXY, no strings.
+            if (!c.arg(0)) fail(invalid_parameter);
+            const std::array<Va,3> direct{1,0,0};
+            m.write(c.arg(0),direct);
+            return 1;
+        }
+        if (name == "WinHttpGetProxyForUrl") fail(12180); // ERROR_WINHTTP_AUTODETECTION_FAILED
         if (name == "InternetGetLastResponseInfoW" || name == "InternetGetLastResponseInfoA") {
             // Only FTP and Gopher servers leave extended response text.
             if (!c.arg(0) || !c.arg(2)) fail(invalid_parameter);
@@ -1270,7 +1290,8 @@ bool HttpSessions::supports(std::string_view name) {
         "WinHttpOpen","WinHttpConnect","WinHttpOpenRequest","WinHttpAddRequestHeaders","WinHttpSendRequest",
         "WinHttpReceiveResponse","WinHttpWriteData","WinHttpQueryHeaders","WinHttpReadData",
         "WinHttpQueryDataAvailable","WinHttpCloseHandle","WinHttpSetOption","WinHttpQueryOption",
-        "WinHttpSetTimeouts","WinHttpCheckPlatform"
+        "WinHttpSetTimeouts","WinHttpCheckPlatform","WinHttpGetIEProxyConfigForCurrentUser",
+        "WinHttpGetDefaultProxyConfiguration","WinHttpGetProxyForUrl"
     };
     return std::ranges::find(api,name) != std::end(api);
 }
