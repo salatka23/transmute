@@ -104,17 +104,6 @@ struct Unlocked {
     ~Unlocked() { mutex.lock(); }
 };
 
-struct Scratch {
-    VirtualMemory& vm;
-    Va address;
-    Scratch(VirtualMemory& v, std::size_t size) : vm(v), address(v.allocate(size, true)) {
-        if (!address) throw std::bad_alloc();
-    }
-    ~Scratch() { vm.release(address); }
-    Scratch(const Scratch&) = delete;
-    operator Va() const { return address; }
-};
-
 std::chrono::steady_clock::duration refresh() { return std::chrono::nanoseconds(1'000'000'000 / 60); }
 
 // The vtables of an object with five interfaces, one extending the other.
@@ -130,6 +119,11 @@ std::array<Va,5> tables(Runtime::Impl& impl, const std::string& kind, std::span<
 
 Runtime::Impl::Impl(Host h) : host(std::move(h)), memory(host.memory) {}
 Runtime::Impl::~Impl() = default;
+
+Scratch::Scratch(VirtualMemory& v, std::size_t size) : vm(v), address(v.allocate(size, true)) {
+    if (!address) throw std::bad_alloc();
+}
+Scratch::~Scratch() { vm.release(address); }
 
 Va Runtime::Impl::guest(Call& c, Va target, std::initializer_list<Va> args) {
     const std::vector<Va> values(args);
@@ -160,15 +154,6 @@ Va Runtime::Impl::vtable(const std::string& kind, std::span<const Name> methods)
     return table;
 }
 
-template<class T> T& Runtime::Impl::create(std::map<Va, T>& objects, std::span<const Va> faces) {
-    const auto block = host.vm.allocate(8 * std::size(T{}.references), true);
-    if (!block) throw std::bad_alloc();
-    for (std::size_t i = 0; i < faces.size(); ++i) memory.write(block + i * 8, faces[i]);
-    auto& o = objects[block];
-    o.block = block;
-    return o;
-}
-
 // Programs release back buffers after the primary surface that owned them.
 // Keep the vtables of dead objects readable for a while.
 void Runtime::Impl::bury(Va block) {
@@ -178,6 +163,8 @@ void Runtime::Impl::bury(Va block) {
     graveyard.pop_front();
     draws.erase(old);
     factories.erase(old);
+    devices.erase(old);
+    buffers.erase(old);
     surfaces.erase(old);
     palettes.erase(old);
     clippers.erase(old);
@@ -185,7 +172,11 @@ void Runtime::Impl::bury(Va block) {
 }
 
 Va Runtime::Impl::create_draw(Va out, unsigned face, bool initialized) {
-    auto& d = create(draws, tables(*this, "Draw", draw_names, draw_counts));
+    const auto faces = tables(*this, "Draw", draw_names, draw_counts);
+    std::array<Va,6> all;
+    std::copy(faces.begin(), faces.end(), all.begin());
+    all[D3D7] = direct3d_vtable();
+    auto& d = create(draws, all);
     d.references[face] = 1;
     d.initialized = initialized;
     memory.write(out, d.block + face * 8);
@@ -199,8 +190,9 @@ Va Runtime::Impl::query_draw(DirectDraw& d, unsigned face, Va iid, Va out) {
     if (id == unknown_id) face = Draw1;
     else {
         const auto it = std::find(std::begin(draw_ids), std::end(draw_ids), id);
+        const bool newest = face == Draw7 || face == D3D7;
         face = unsigned(it - std::begin(draw_ids));
-        if (face == DrawFaces || (face == Draw3 && !d.ex) || face == D3D7) { memory.write(out, Va{}); return no_interface; }
+        if (face == DrawFaces || (face == Draw3 && !d.ex) || (face == D3D7 && !newest)) { memory.write(out, Va{}); return no_interface; }
     }
     d.add_ref(face);
     memory.write(out, d.block + face * 8);
@@ -208,7 +200,7 @@ Va Runtime::Impl::query_draw(DirectDraw& d, unsigned face, Va iid, Va out) {
 }
 
 Va Runtime::Impl::release_draw(Call& c, DirectDraw& d, unsigned face) {
-    auto& references = d.references[d.ex ? 0 : face];
+    auto& references = d.references[d.slot(face)];
     if (!references) return 0;
     if (--references || d.total()) return references;
     const auto block = d.block;
@@ -432,15 +424,21 @@ Va Runtime::Impl::enumerate_modes(Call& c, unsigned face) {
             if ((wanted.flags & HasFormat) && wanted.format.bits != bits) continue;
             if ((wanted.flags & HasRefresh) && wanted.mip_maps && wanted.mip_maps != 60) continue;
             memory.write(out, &d, size);
-            if (!Dword(guest(c, callback, {out, context}))) return ok;
+            if (Dword(guest(c, callback, {out, context})) != enumerate_more) return ok;
         }
     return ok;
 }
 
 // ---- Surfaces ----------------------------------------------------------
 
-void Runtime::Impl::sync_cpu(Surface&) {}
-void Runtime::Impl::touched(Surface& s) { s.storage.cpu_newer = true; }
+void Runtime::Impl::touched(Surface& s) {
+    s.storage.target_old = s.storage.texture_old = true;
+    s.storage.depth_fills.clear();
+}
+
+void Runtime::Impl::recolored(Surface& s) {
+    if (const auto texture = std::exchange(s.storage.texture, 0)) core("Release", texture);
+}
 
 const Colors* Runtime::Impl::colors(const Surface& s, Colors& out) {
     if (!(s.format.flags & indexed)) return nullptr;
@@ -475,7 +473,7 @@ void Runtime::Impl::write_desc(const Surface& s, SurfaceDesc& d, Dword size) con
     d.pitch = s.pitch;
     if (block_format(s.format)) {
         d.flags |= HasLinearSize;
-        d.pitch = Dword(surface_bytes(s));
+        d.pitch = s.storage.user ? ~0u : Dword(surface_bytes(s));
     } else d.flags |= HasPitch;
     if (!s.chain.empty() && s.root == s.block) {
         d.flags |= HasBackBuffers;
@@ -523,7 +521,7 @@ Surface& Runtime::Impl::make_surface(DirectDraw& d, unsigned face, const Surface
     if (desc.flags & HasMemory) {
         s.storage.memory = desc.memory;
         s.storage.user = true;
-        s.pitch = desc.pitch;
+        if (!block_format(s.format)) s.pitch = desc.pitch;
     } else {
         s.storage.memory = host.vm.allocate(surface_bytes(s), true);
         if (!s.storage.memory) {
@@ -568,9 +566,12 @@ Dword check_caps(const SurfaceDesc& d, const DirectDraw& draw, unsigned face) {
     if (d.flags & HasMemory) {
         if (!(caps & SystemMemory)) return invalid_caps;
         if (face < Draw4) return invalid_params;
-        if (!d.memory || (d.pitch & 3)) return invalid_params;
-        if (!(d.flags & HasPitch) && !block_format(d.format)) return invalid_params;
-        if ((d.flags & HasPitch) && d.pitch < row_bytes(d.format, d.width)) return invalid_params;
+        if (caps & Complex) return invalid_caps;
+        if (!d.memory) return invalid_params;
+        if (block_format(d.format)) {
+            if ((d.flags & HasPitch) || !(d.flags & HasLinearSize) || d.pitch < row_bytes(d.format, d.width) * rows(d.format, d.height))
+                return invalid_params;
+        } else if ((d.pitch & 3) || !(d.flags & HasPitch) || d.pitch < row_bytes(d.format, d.width)) return invalid_params;
     }
     return ok;
 }
@@ -618,6 +619,7 @@ Va Runtime::Impl::create_surface(Call& c, DirectDraw& d, unsigned face, Va desc,
             } else return invalid_params;
         } else if (!(in.flags & HasFormat) || !in.format.flags) in.format = rgb_format(depth);
         if (!supported_format(in.format)) return invalid_pixel_format;
+        if (block_format(in.format) && ((in.width | in.height) & 3)) return invalid_params;
         if ((in.caps[0] & TextureCaps) && (in.format.flags & FourCC) && !block_format(in.format)) return invalid_pixel_format;
     }
     if (const auto r = check_caps(in, draw, face); r != ok) return r;
@@ -722,7 +724,7 @@ void Runtime::Impl::destroy_surface(Call& c, Va block) {
             release_surface(c, *other, a.face);
         }
     for (auto& [id, data] : s->data) if (data.object) guest(c, memory.read<Va>(memory.read<Va>(data.object) + 16), {data.object});
-    if (s->storage.gpu) host.core().invoke("Release", d3d9::Args{s->storage.gpu});
+    release_mirrors(s->storage);
     if (!s->storage.user) host.vm.release(s->storage.memory);
     s->storage = {};
     s->dead = true;
@@ -896,11 +898,12 @@ std::vector<Rect> Runtime::Impl::clip_list(Call& c, Clipper& clipper) {
 
 Va Runtime::Impl::copy(Call& c, Surface& target, Rect to, Surface* source, Rect from, const std::vector<Rect>& clips,
                        const Transfer& options, std::optional<Dword> color) {
-    sync_cpu(target);
-    if (source) sync_cpu(*source);
     const bool encoded = target.format.flags & FourCC;
     // Only the rows involved are copied out of guest memory and back.
     const Rect whole{0, 0, int(target.width), int(target.height)};
+    if (color && clips.size() == 1 && intersect(to, clips[0]) == whole) target.storage.target_newer = false;
+    sync_cpu(target);
+    if (source) sync_cpu(*source);
     auto touch = encoded ? whole : intersect(to, whole);
     if (touch.empty()) return ok;
     auto load = [&](const Surface& s, Rect rows_of, std::vector<std::byte>& bytes, Colors& table) {
@@ -932,10 +935,34 @@ Va Runtime::Impl::copy(Call& c, Surface& target, Rect to, Surface* source, Rect 
     }
     if (changed.empty()) return ok;
     memory.write(target.storage.memory + (encoded ? 0 : std::size_t(target.pitch) * unsigned(touch.top)), target_bytes.data(), target_bytes.size());
-    touched(target);
+    if (color && (target.caps[0] & DepthBuffer)) {
+        // Every frame starts with one of these; the GPU repeats it.
+        auto& m = target.storage;
+        for (const auto& clip : clips) {
+            const auto part = intersect(intersect(to, clip), whole);
+            if (part.empty()) continue;
+            if (part == whole) {
+                m.depth_fills.clear();
+                m.target_old = false;
+            }
+            m.depth_fills.emplace_back(part, *color);
+        }
+        m.texture_old = true;
+    } else touched(target);
     if (target.caps[0] & Primary) show(c, target.block, changed);
     return ok;
 }
+
+namespace {
+
+// Surfaces of two DirectDraw objects can be combined only in system memory
+// and without converting pixels.
+bool other_owner(const Surface& a, const Surface& b) {
+    return a.draw && b.draw && a.draw != b.draw &&
+           !((a.caps[0] & b.caps[0] & SystemMemory) && same_layout(a.format, b.format));
+}
+
+} // namespace
 
 Va Runtime::Impl::blt(Call& c, Surface& s, unsigned face) {
     const auto to_at = c.arg(1), source_at = c.arg(2), from_at = c.arg(3), fx_at = c.arg(5);
@@ -950,31 +977,35 @@ Va Runtime::Impl::blt(Call& c, Surface& s, unsigned face) {
     auto* source = source_at ? find(surfaces, source_at) : nullptr;
     if (source_at && !source) return invalid_params;
     if (is_lost(c, s) || (source && is_lost(c, *source))) return surface_lost;
-    const Rect whole{0, 0, int(s.width), int(s.height)};
-    const auto to = to_at ? memory.read<Rect>(to_at) : whole;
-    if (to.empty()) return invalid_rect;
+    if (source && other_owner(s, *source)) return unsupported;
 
     Transfer options;
     std::optional<Dword> color;
     const bool depth_target = s.caps[0] & DepthBuffer;
     if (flags & (ColorFill | DepthFill)) {
+        if (source || (flags & Rop)) return invalid_params;
         if (block_format(s.format)) return flags & ColorFill ? unsupported : invalid_params;
-        if (bool(flags & DepthFill) != depth_target) return invalid_params;
+        if (depth_target ? flags & ColorFill : !(flags & ColorFill)) return invalid_params;
         color = fx.fill;
-        source = nullptr;
     } else if (flags & Rop) {
         constexpr Dword source_copy = 0xcc0020, blackness = 0x42, whiteness = 0xff0062;
         if (fx.rop == blackness || fx.rop == whiteness) {
+            if (s.format.flags & FourCC) return no_raster_op;
             color = fx.rop == whiteness ? ~0u : 0;
-            source = nullptr;
         } else if (fx.rop != source_copy) return no_raster_op;
     }
     if (!color && !source) return invalid_params;
+    const Rect whole{0, 0, int(s.width), int(s.height)};
+    const auto to = to_at ? memory.read<Rect>(to_at) : whole;
+    if (to.empty()) return invalid_rect;
     Rect from{};
     if (source) {
         from = from_at ? memory.read<Rect>(from_at) : Rect{0, 0, int(source->width), int(source->height)};
         if (from.empty() || from.left < 0 || from.top < 0 || from.right > int(source->width) || from.bottom > int(source->height))
             return invalid_rect;
+        if (color) source = nullptr;       // the raster operation ignores it
+    }
+    if (source) {
         const bool source_depth = source->caps[0] & DepthBuffer;
         if (source_depth != depth_target) return invalid_pixel_format;
         if (flags & KeySource) {
@@ -1010,6 +1041,7 @@ Va Runtime::Impl::blt_fast(Call& c, Surface& s) {
     if (!source) return invalid_params;
     if (s.clipper) return bltfast_cannot_clip;
     if (is_lost(c, s) || is_lost(c, *source)) return surface_lost;
+    if (other_owner(s, *source)) return unsupported;
     const auto from = from_at ? memory.read<Rect>(from_at) : Rect{0, 0, int(source->width), int(source->height)};
     if (from.empty() || from.left < 0 || from.top < 0 || from.right > int(source->width) || from.bottom > int(source->height))
         return invalid_rect;
@@ -1218,7 +1250,7 @@ Va Runtime::Impl::set_palette(Call& c, Surface& s, Va palette, unsigned face) {
             }
             release_palette(c, *q);
         }
-    touched(s);
+    recolored(s);
     if (p && (s.caps[0] & Primary)) show(c, block, {0, 0, int(s.width), int(s.height)});
     return ok;
 }
@@ -1356,7 +1388,7 @@ Va Runtime::Impl::surface_method(Name op, Call& c) {
             SurfaceDesc d;
             write_desc(*other, d, size);
             memory.write(desc, &d, size);
-            if (!Dword(guest(c, b, {address + face * 8, desc, a}))) break;
+            if (Dword(guest(c, b, {address + face * 8, desc, a})) != enumerate_more) break;
         }
         return ok;
     }
@@ -1435,13 +1467,13 @@ Va Runtime::Impl::surface_method(Name op, Call& c) {
         const auto kind = flags & ~1u;     // DDCKEY_COLORSPACE
         const int index = kind == 4 ? 0 : kind == 2 ? 1 : kind == 16 ? 2 : kind == 8 ? 3 : -1;
         if (index < 0) return invalid_params;
-        if (s.caps[1] & MipSubLevel) return not_on_sublevel;
         if (op == "GetColorKey") {
             if (!b) return invalid_params;
             if (!s.keys[unsigned(index)]) return no_color_key;
             memory.write(b, *s.keys[unsigned(index)]);
             return ok;
         }
+        if (s.caps[1] & MipSubLevel) return not_on_sublevel;
         if (!b) s.keys[unsigned(index)].reset();
         else {
             auto key = memory.read<KeyRange>(b);
@@ -1480,6 +1512,7 @@ Va Runtime::Impl::surface_method(Name op, Call& c) {
         if (!s.storage.user) host.vm.release(s.storage.memory);
         s.storage.memory = d.memory;
         s.storage.user = true;
+        release_mirrors(s.storage);
         touched(s);
         return ok;
     }
@@ -1501,7 +1534,7 @@ Va Runtime::Impl::surface_method(Name op, Call& c) {
     }
     if (op == "SetLOD" || op == "GetLOD") {
         if (!managed || s.implicit) return invalid_object;
-        if (op.front() == 'S') { s.lod = Dword(a); touched(s); return ok; }
+        if (op.front() == 'S') { s.lod = Dword(a); recolored(s); return ok; }
         if (!a) return invalid_params;
         memory.write(a, s.lod);
         return ok;
@@ -1574,7 +1607,7 @@ Va Runtime::Impl::palette_method(Name op, Call& c) {
         p.entries[start + i] = indices ? memory.read<std::uint8_t>(entries + i) : memory.read<Dword>(entries + i * 4);
     p.fix_ends();
     const auto block = p.block;
-    for (auto& [address, s] : surfaces) if (s.palette == block && !s.dead) touched(s);
+    for (auto& [address, s] : surfaces) if (s.palette == block && !s.dead) recolored(s);
     if (auto* s = p.primary ? find(surfaces, p.primary) : nullptr; s && !is_lost(c, *s))
         show(c, p.primary, {0, 0, int(s->width), int(s->height)});
     return ok;
@@ -1740,7 +1773,7 @@ Va Runtime::Impl::enumerate_surfaces(Call& c, DirectDraw& d, unsigned face) {
             write_desc(s, found, size);
             release_surface(c, s, surface_face);
             memory.write(out, &found, size);
-            if (!Dword(guest(c, callback, {0, out, context}))) return ok;
+            if (Dword(guest(c, callback, {0, out, context})) != enumerate_more) return ok;
         }
         return ok;
     }
@@ -1765,7 +1798,7 @@ Va Runtime::Impl::enumerate_surfaces(Call& c, DirectDraw& d, unsigned face) {
         SurfaceDesc desc;
         write_desc(*s, desc, size);
         memory.write(out, &desc, size);
-        if (!Dword(guest(c, callback, {address + surface_face * 8, out, context}))) break;
+        if (Dword(guest(c, callback, {address + surface_face * 8, out, context})) != enumerate_more) break;
     }
     return ok;
 }
@@ -2091,6 +2124,9 @@ Va Runtime::Impl::dispatch(Name name, Call& c) {
         if (kind == "Gamma") return gamma_method(op, c);
         if (kind == "Factory") return factory_method(op, c);
         if (kind == "Window") return window_procedure(c);
+        if (kind == "Direct3D") return direct3d_method(op, c);
+        if (kind == "Device") return device_method(op, c);
+        if (kind == "VertexBuffer") return buffer_method(op, c);
     } catch (const Failure& failure) {
         // The counts of objects that are gone are zero.
         return name.ends_with(".AddRef") || name.ends_with(".Release") ? 0 : failure.code;
@@ -2125,6 +2161,8 @@ std::size_t Runtime::live() const {
     count(impl_->surfaces);
     count(impl_->palettes);
     count(impl_->clippers);
+    count(impl_->devices);
+    count(impl_->buffers);
     return n;
 }
 

@@ -2,6 +2,7 @@
 
 #include "win64/graphics/ddraw.hpp"
 #include "win64/graphics/ddraw_pixels.hpp"
+#include "win64/runtime/vm.hpp"
 
 #include <deque>
 #include <map>
@@ -117,15 +118,22 @@ struct DirectDraw : Unknown {
     bool own_window{};
     Va primary{};
     bool mode_changed{};
-    Dword add_ref(unsigned face) { return ++references[ex ? 0 : face]; }
+    // IDirect3D7 shares the count of the IDirectDraw7 it belongs to.
+    unsigned slot(unsigned face) const { return ex ? 0 : face == D3D7 ? Draw7 : face; }
+    Dword add_ref(unsigned face) { return ++references[slot(face)]; }
 };
 
 // Pixel storage, which Flip moves between the surfaces of a chain.
 struct Storage {
     Va memory{};
     bool user{}, gdi{};
-    Va gpu{};                          // the core texture or surface for Direct3D
-    bool gpu_newer{}, cpu_newer{true};
+    // Copies in the Direct3D 9 core: a render target or depth buffer, and in
+    // the first level of a texture all its levels in one core texture.
+    Va target{}, texture{};
+    bool target_newer{}, target_old{}, texture_old{};
+    std::optional<KeyRange> texture_key; // whose texels are transparent there
+    bool texture_solid{};              // and all others opaque
+    std::vector<std::pair<Rect,Dword>> depth_fills; // to do in `target`, after the upload if it is old
 };
 
 struct Surface : Unknown {
@@ -165,6 +173,59 @@ struct Surface : Unknown {
 
 struct Failure { Dword code; };
 
+// What callbacks of the Enum* methods return to see more: DDENUMRET_OK.
+constexpr Dword enumerate_more = 1;
+
+// ---- Direct3D 7 --------------------------------------------------------
+
+// Everything a state block can hold, in the order it is sent to the core.
+enum class StateKind : unsigned { Render, Stage, Texture, Transform, Material, Viewport, Clip, Light, LightOn };
+struct StateKey {
+    StateKind kind;
+    Dword a{}, b{};
+    auto operator<=>(const StateKey&) const = default;
+};
+using StateValue = std::array<Dword,26>; // up to a D3DLIGHT7
+using StateMap = std::map<StateKey, StateValue>;
+
+struct Device : Unknown {
+    Va draw{};
+    Guid id{};
+    Va target{};
+    StateMap state;
+    std::optional<StateMap> record;
+    std::map<Dword, StateMap> blocks;
+    std::array<Dword,8> clip_status{};
+    bool in_scene{};
+};
+
+struct VertexBuffer : Unknown {
+    Va draw{};
+    Dword caps{}, fvf{}, count{}, stride{};
+    Va memory{};
+    bool optimized{};
+};
+
+// The one core device all IDirect3DDevice7 objects take turns on.
+struct Pipeline {
+    Va direct3d{}, device{};
+    Va current{};                      // whose state the core has
+    Va target{}, depth{};
+    StateValue viewport{};
+    std::array<Va,8> textures{};
+    Dword fvf{};
+    bool keyed{};                      // the alpha test rejects color keys
+};
+
+struct Scratch {
+    VirtualMemory& vm;
+    Va address;
+    Scratch(VirtualMemory& v, std::size_t size);
+    ~Scratch();
+    Scratch(const Scratch&) = delete;
+    operator Va() const { return address; }
+};
+
 struct Runtime::Impl {
     Host host;
     Memory& memory;
@@ -173,11 +234,15 @@ struct Runtime::Impl {
     std::map<Va, Palette> palettes;
     std::map<Va, Clipper> clippers;
     std::map<Va, Unknown> factories;
+    std::map<Va, Device> devices;
+    std::map<Va, VertexBuffer> buffers;
+    Pipeline pipeline;
+    Dword next_block{1};
     std::deque<Va> graveyard;
     std::map<std::string, Va> vtables, services;
     struct Hook { Va old; bool wide; };
     std::map<Va, Hook> hooks;          // windows of exclusive programs
-    Va screen_dc{};
+    Va screen_dc{}, device_texts{};
     Dword depth{32};                   // bits per pixel of the display mode
     Dword generation{};                // counts display mode changes
 
@@ -212,6 +277,7 @@ struct Runtime::Impl {
     std::size_t surface_bytes(const Surface& s) const { return s.pitch * rows(s.format, s.height); }
     void sync_cpu(Surface& s);         // brings the guest copy up to date
     void touched(Surface& s);          // the guest copy changed
+    void recolored(Surface& s);        // or only its palette
     const Colors* colors(const Surface& s, Colors& out);
     bool is_lost(Call& c, Surface& s);
     std::vector<Va> attached(const Surface& s) const;
@@ -263,7 +329,40 @@ struct Runtime::Impl {
     Dword release_palette(Call& c, Palette& p);
     Dword release_clipper(Clipper& p);
     std::vector<Rect> clip_list(Call& c, Clipper& clipper);
+
+    // Direct3D 7, in d3d7.cpp.
+    template<class... T> Va core(Name method, T... values) {
+        return host.core().invoke(method, d3d9::Args{Va(values)...});
+    }
+    Va direct3d_vtable();
+    Va direct3d_method(Name op, Call& c);
+    Va device_method(Name op, Call& c);
+    Va buffer_method(Name op, Call& c);
+    Va create_device(DirectDraw& d, Va id, Va target, Va out);
+    void release_device(Call& c, Device& d);
+    void release_mirrors(Storage& s);
+    Va target_mirror(Surface& s);
+    Va texture_mirror(Surface& s, const std::optional<KeyRange>& key, bool solid);
+    void set_state(Call& c, Device& d, const StateKey& key, const StateValue& value);
+    void forward(const StateKey& key, const StateValue& value);
+    void activate(Device& d);
+    bool prepare(Device& d);
+    void drew_depth(Device& d);
+    Va draw(Device& d, Dword type, Dword fvf, Va vertices, Dword count, Va indices, Dword index_count, bool indexed);
+    Va draw_strided(Device& d, Call& c, bool indexed);
+    Va clear(Device& d, Call& c);
+    Va load(Call& c);
+    Va process_vertices(Call& c, bool strided);
     Va private_data(Name op, Surface& s, Call& c);
 };
+
+template<class T> T& Runtime::Impl::create(std::map<Va, T>& objects, std::span<const Va> faces) {
+    const auto block = host.vm.allocate(8 * std::size(T{}.references), true);
+    if (!block) throw std::bad_alloc();
+    for (std::size_t i = 0; i < faces.size(); ++i) memory.write(block + i * 8, faces[i]);
+    auto& o = objects[block];
+    o.block = block;
+    return o;
+}
 
 } // namespace transmute::win64::ddraw

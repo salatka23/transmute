@@ -1220,7 +1220,7 @@ endforeach()
 win64_import_library(d3d9 "${graphics_tests}")
 win64_import_library(d3d8 "${graphics_tests}")
 win64_import_library(ddraw "${graphics_tests}")
-foreach(program d3d9 d3d9_pipeline d3d8 ddraw)
+foreach(program d3d9 d3d9_pipeline d3d8 ddraw d3d7)
     win64_fixture(${program} SOURCE "${graphics_tests}/${program}.c"
         LIBS "${kernel_lib}" "${guest_dir}/d3d9.lib" "${guest_dir}/d3d8.lib" "${guest_dir}/ddraw.lib"
              "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"

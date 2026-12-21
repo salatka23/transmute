@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -112,6 +113,103 @@ public:
     }
 };
 
+// The 4x4 texels of a DXT block as 0xaarrggbb.
+using Block = std::array<Dword,16>;
+
+Dword widen565(Dword c) {
+    return Channel(0xf800).widen(c) << 16 | Channel(0x7e0).widen(c) << 8 | Channel(0x1f).widen(c);
+}
+
+// The two stored colors and those between them. Only DXT1 has a mode with a
+// transparent entry, chosen by the order of the colors.
+std::array<Dword,4> block_colors(Dword first, Dword second, bool dxt1) {
+    const Dword a = widen565(first), b = widen565(second);
+    auto mix = [&](Dword wa, Dword wb) {
+        Dword out = 0xff000000;
+        for (const int shift : {0, 8, 16}) out |= ((a >> shift & 255) * wa + (b >> shift & 255) * wb) / (wa + wb) << shift;
+        return out;
+    };
+    if (dxt1 && first <= second) return {mix(1, 0), mix(0, 1), mix(1, 1), 0};
+    return {mix(1, 0), mix(0, 1), mix(2, 1), mix(1, 2)};
+}
+
+std::array<Dword,8> block_alphas(Dword a, Dword b) {
+    std::array<Dword,8> out{a, b};
+    const Dword steps = a > b ? 7 : 5;
+    for (Dword i = 1; i < steps; ++i) out[i + 1] = (a * (steps - i) + b * i) / steps;
+    if (steps == 5) out[7] = 255;
+    return out;
+}
+
+Block decode(const std::byte* data, Dword code) {
+    const bool dxt1 = code == fourcc("DXT1");
+    std::uint64_t alpha{}, color;
+    if (!dxt1) std::memcpy(&alpha, data, 8);
+    std::memcpy(&color, data + (dxt1 ? 0 : 8), 8);
+    const auto colors = block_colors(color & 0xffff, color >> 16 & 0xffff, dxt1);
+    const auto alphas = block_alphas(alpha & 255, alpha >> 8 & 255);
+    Block out;
+    for (unsigned i = 0; i < 16; ++i) {
+        out[i] = colors[color >> (32 + i * 2) & 3];
+        if (dxt1) continue;
+        const auto a = code <= fourcc("DXT3") ? Dword(alpha >> i * 4 & 15) * 17 : alphas[alpha >> (16 + i * 3) & 7];
+        out[i] = (out[i] & 0xffffff) | a << 24;
+    }
+    return out;
+}
+
+// Takes the two colors farthest apart as the ends, which keeps blocks of one
+// or two colors exact.
+void encode(const Block& block, std::byte* data, Dword code) {
+    const bool dxt1 = code == fourcc("DXT1");
+    auto distance = [](Dword a, Dword b) {
+        int sum = 0;
+        for (const int shift : {0, 8, 16}) {
+            const int d = int(a >> shift & 255) - int(b >> shift & 255);
+            sum += d * d;
+        }
+        return sum;
+    };
+    auto narrow = [](Dword c) { return (c >> 8 & 0xf800) | (c >> 5 & 0x7e0) | (c >> 3 & 0x1f); };
+    Dword first = narrow(block[0]), second = first;
+    int widest = -1;
+    bool holes = false;
+    for (unsigned i = 0; i < 16; ++i) {
+        holes |= dxt1 && block[i] >> 24 < 128;
+        for (unsigned j = 0; j < i; ++j)
+            if (const int d = distance(block[i], block[j]); d > widest) {
+                widest = d;
+                first = narrow(block[i]);
+                second = narrow(block[j]);
+            }
+    }
+    if (holes ? first > second : first < second) std::swap(first, second);
+    const auto colors = block_colors(first, second, dxt1);
+    std::uint64_t color = first | second << 16, alpha{};
+    const unsigned usable = dxt1 && first <= second ? 3 : 4;
+    for (unsigned i = 0; i < 16; ++i) {
+        std::uint64_t best = 0;
+        for (unsigned k = 1; k < usable; ++k) if (distance(block[i], colors[k]) < distance(block[i], colors[best])) best = k;
+        if (holes && block[i] >> 24 < 128) best = 3;
+        color |= best << (32 + i * 2);
+    }
+    if (!dxt1) {
+        Dword low = 255, high = 0;
+        for (const auto c : block) low = std::min(low, c >> 24), high = std::max(high, c >> 24);
+        const auto alphas = block_alphas(high, low);
+        if (code > fourcc("DXT3")) alpha = high | low << 8;
+        for (unsigned i = 0; i < 16; ++i) {
+            const int a = int(block[i] >> 24);
+            if (code <= fourcc("DXT3")) { alpha |= std::uint64_t(a >> 4) << i * 4; continue; }
+            std::uint64_t best = 0;
+            for (unsigned k = 1; k < 8; ++k) if (std::abs(a - int(alphas[k])) < std::abs(a - int(alphas[best]))) best = k;
+            alpha |= best << (16 + i * 3);
+        }
+        std::memcpy(data, &alpha, 8);
+    }
+    std::memcpy(data + (dxt1 ? 0 : 8), &color, 8);
+}
+
 class Writer {
     PixelFormat format_;
     Channel red_, green_, blue_, alpha_;
@@ -165,9 +263,37 @@ bool transfer(const Image& target, const Rect& to, const Image& source, const Re
     const auto area = intersect(intersect(to, clip), {0, 0, int(target.width), int(target.height)});
     const bool copy = same_layout(target.format, source.format), plain = !options.source_key && !options.target_key &&
                                                                          !options.mirror_x && !options.mirror_y;
-    if (block_format(source.format) || block_format(target.format) || (copy && (source.format.flags & FourCC))) {
+    const bool blocky = block_format(source.format) || block_format(target.format);
+    const bool whole_blocks = !((from.left | from.top | area.left | area.top) & 3);
+    const bool moves = copy && plain && to.width() == from.width() && to.height() == from.height();
+    if (blocky && !(moves && whole_blocks)) {
+        if (area.empty()) return true;
+        std::vector<std::byte> in, out;
+        auto decoded = [](const Image& i, std::vector<std::byte>& bytes) {
+            if (!block_format(i.format)) return i;
+            const std::size_t pitch = std::size_t((i.width + 3) & ~3u) * 4;
+            bytes.resize(pitch * ((i.height + 3) & ~3u));
+            for (unsigned y = 0; y < i.height; y += 4)
+                for (unsigned x = 0; x < i.width; x += 4) {
+                    const auto block = decode(i.bytes.data() + y / 4 * i.pitch + row_bytes(i.format, x), i.format.fourcc);
+                    for (unsigned r = 0; r < 4; ++r) std::memcpy(bytes.data() + (y + r) * pitch + x * 4, &block[r * 4], 16);
+                }
+            return Image{bytes, pitch, {32, Rgb | AlphaPixels, 0, 32, 0xff0000, 0xff00, 0xff, 0xff000000}, i.width, i.height, nullptr};
+        };
+        const auto pixels = decoded(target, out);
+        if (!transfer(pixels, to, decoded(source, in), from, clip, options)) return false;
+        if (!block_format(target.format)) return true;
+        for (unsigned y = unsigned(area.top) & ~3u; y < unsigned(area.bottom); y += 4)
+            for (unsigned x = unsigned(area.left) & ~3u; x < unsigned(area.right); x += 4) {
+                Block block;
+                for (unsigned r = 0; r < 4; ++r) std::memcpy(&block[r * 4], out.data() + (y + r) * pixels.pitch + x * 4, 16);
+                encode(block, target.bytes.data() + y / 4 * target.pitch + row_bytes(target.format, x), target.format.fourcc);
+            }
+        return true;
+    }
+    if (blocky || (copy && (source.format.flags & FourCC))) {
         // Encoded pixels only move as they are, in whole groups.
-        if (!copy || !plain || to.width() != from.width() || to.height() != from.height()) return false;
+        if (!moves) return false;
         if (area.empty()) return true;
         const auto x = unsigned(from.left + area.left - to.left), y = unsigned(from.top + area.top - to.top);
         const bool blocks = block_format(source.format), planar = !blocks && source.format.fourcc == yv12;
@@ -193,7 +319,7 @@ bool transfer(const Image& target, const Rect& to, const Image& source, const Re
     }
     const bool contiguous = copy && plain && to.width() == from.width() && !(bits & 7);
     // Alpha that only the target stores is opaque.
-    const Dword opaque = copy && (target.format.flags & AlphaPixels) && !(source.format.flags & AlphaPixels) ? target.format.alpha : 0;
+    const Dword opaque = copy && bits == 32 && (target.format.flags & AlphaPixels) && !(source.format.flags & AlphaPixels) ? target.format.alpha : 0;
     std::vector<Dword> table;
     if (!copy && (source.format.flags & indexed)) {
         table.resize(256);
