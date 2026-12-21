@@ -3,6 +3,7 @@
 #include "win64/runtime/resolver.hpp"
 #include "win64/runtime/cert_store.hpp"
 #include "win64/runtime/interfaces.hpp"
+#include "win64/runtime/http_client.hpp"
 #include "win64/runtime/urls.hpp"
 #include "win64/gui/theme.hpp"
 #include "win64/runtime/desktop_services.hpp"
@@ -145,6 +146,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (CertStores::supports(name)) return library == "crypt32.dll";
     if (name == "IsNetworkAlive") return library == "sensapi.dll";
     if (Interfaces::supports(name)) return library == "iphlpapi.dll";
+    if (HttpSessions::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
     if (name == "AcceptEx" || name == "GetAcceptExSockaddrs" || name == "ConnectEx" || name == "DisconnectEx")
         return library == "mswsock.dll";
     if (name.starts_with("WSA") || Loopback::supports(name) || HostSockets::supports(name) || Resolver::supports(name) ||
