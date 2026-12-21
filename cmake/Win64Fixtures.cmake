@@ -1115,6 +1115,12 @@ endforeach()
 win64_fixture(compat_display SOURCE "${compat_tests}/compat_display.c"
     LIBS ${compat_display_libs} HEADERS "${api_header}")
 win64_integration(compat_display compat_display)
+win64_fixture(compat_process SOURCE "${compat_tests}/compat_process.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}")
+add_test(NAME win64_compat_process COMMAND "${Python3_EXECUTABLE}"
+    "${compat_tests}/run_in_prefix.py" "$<TARGET_FILE:transmute-win64>"
+    "${guest_dir}/compat_process.exe" process.exe "jobs, completion messages and process control OK")
+set_tests_properties(win64_compat_process PROPERTIES TIMEOUT 120)
 win64_import_library(compat_shell32 "${compat_tests}")
 win64_import_library(compat_shell_kernel32 "${compat_tests}")
 win64_fixture(compat_shell SOURCE "${compat_tests}/compat_shell.c"

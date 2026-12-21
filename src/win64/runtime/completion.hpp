@@ -31,6 +31,9 @@ public:
     static bool owns(Va handle) { return handle >= first && handle < limit; }
     static bool service(std::string_view name);
     Va create(Call& call, Binding* file);
+    // A job object's association. Packets keep reaching the port after the
+    // guest closes its handle, until the port itself is closed.
+    Binding associate(Va port, Va key);
     Va dispatch(std::string_view name, Call& call);
     void complete(const Binding& file, Va request, std::uint32_t bytes,
                   std::uint32_t status = 0, bool deferred = false);

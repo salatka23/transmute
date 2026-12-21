@@ -6,6 +6,7 @@
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/environment.hpp"
 #include "win64/runtime/named_pipes.hpp"
+#include "win64/runtime/jobs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -65,7 +66,8 @@ constexpr Dword inherit = 1, protect_from_close = 2;
 constexpr Dword still_active = 259, wait_timeout = 258;
 constexpr std::string_view names[]{
     "GetStdHandle","SetStdHandle","OpenProcess","IsWow64Process","IsWow64Process2","ResumeThread",
-    "CreateJobObjectA","CreateJobObjectW","SetInformationJobObject","QueryInformationJobObject",
+    "CreateJobObjectA","CreateJobObjectW","OpenJobObjectA","OpenJobObjectW",
+    "SetInformationJobObject","QueryInformationJobObject",
     "AssignProcessToJobObject","IsProcessInJob","TerminateJobObject","TerminateProcess",
     "DuplicateHandle", "CreateProcessW", "CreateProcessA", "CreatePipe", "PeekNamedPipe", "GetHandleInformation",
     "SetHandleInformation", "GetExitCodeProcess", "GetExitCodeThread", "GetProcessId", "GetThreadId", "GetProcessIdOfThread",
@@ -75,21 +77,6 @@ constexpr std::string_view names[]{
     "NtQueryInformationFile", "NtQueryVolumeInformationFile"
 };
 
-struct Job {
-    Dword limits{};
-    std::vector<ChildPtr> children;
-
-    bool contains(const ChildPtr& child) const {
-        return std::ranges::find(children,child) != children.end();
-    }
-    void terminate(Dword code) const {
-        for (const auto& child : children) child->terminate(code);
-    }
-    ~Job() {
-        if (limits & 0x2000) terminate(0xc0000001u);
-    }
-};
-
 struct Object {
     Pipe::Ptr pipe;
     ChildPtr child;
@@ -97,7 +84,7 @@ struct Object {
     bool thread{};
     int stream{-1};
     Dword access{UINT32_MAX};
-    std::shared_ptr<Job> job{};
+    std::shared_ptr<JobHandle> job{};
     std::shared_ptr<Console> console{};
     Console::Device device{Console::Device::none};
 };
@@ -263,6 +250,12 @@ struct ProcessApi::Impl {
     darwin::Identifiers identifiers;
     Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stream(0);
+    CompletionPorts* ports;
+    // Every live job, named jobs, and the jobs this process belongs to.
+    // Children launched here join this process's jobs unless they break away.
+    std::vector<std::weak_ptr<Job>> jobs;
+    std::map<std::u16string,std::weak_ptr<Job>> job_names;
+    std::vector<std::weak_ptr<Job>> own_jobs;
     // Guest handle state must never close or modify the runner's file descriptors.
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
     std::array<Va,3> assigned{0x100,0x101,0x102};
@@ -271,7 +264,7 @@ struct ProcessApi::Impl {
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
         : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit),
-          environment(env), wait_children(wait_children), named(ports) {}
+          environment(env), wait_children(wait_children), named(ports), ports(ports) {}
 
     Va add(Object object) {
         if (handles.size() >= handle_limit - first_handle) throw FileError(4, "process handle table full");
@@ -426,81 +419,148 @@ struct ProcessApi::Impl {
         return 1;
     }
 
+    std::vector<std::shared_ptr<Job>> live_jobs() {
+        std::erase_if(jobs,[](const auto& weak) { return weak.expired(); });
+        std::vector<std::shared_ptr<Job>> result;
+        for (const auto& weak : jobs) if (auto job = weak.lock()) result.push_back(std::move(job));
+        return result;
+    }
+
     Va job_api(std::string_view name, Call& call) {
         const auto token = call.arg(0);
         auto& m = call.memory;
-        if (name.starts_with("CreateJobObject")) {
-            if (call.arg(1)) throw FileError(50,"named jobs unavailable");
+        auto job_name = [&](Va address) {
+            const bool wide = name.ends_with('W');
+            auto text = wide ? call.wide(address) : utf16(call.narrow(address));
+            if (text.starts_with(u"Global\\") || text.starts_with(u"Local\\")) text.erase(0,text.find(u'\\')+1);
+            return text;
+        };
+        if (name.starts_with("CreateJobObject") || name.starts_with("OpenJobObject")) {
+            const bool open = name.starts_with("OpenJobObject");
             Object object{};
+            if (open) {
+                object.access = Dword(call.arg(0)) & 0x1f001fu;
+                if (Dword(call.arg(0)) & 0x12000000u) object.access = UINT32_MAX;
+                object.flags = call.arg(1) ? inherit : 0;
+                if (!call.arg(2)) throw FileError(87,"missing job name");
+                const auto found = job_names.find(job_name(call.arg(2)));
+                std::shared_ptr<Job> job;
+                if (found == job_names.end() || !(job = found->second.lock())) throw FileError(2,"no such job");
+                object.job = std::make_shared<JobHandle>(std::move(job));
+                return add(std::move(object));
+            }
             // Some callers pass a zero-initialized SECURITY_ATTRIBUTES
             // instead of nullptr for the default, non-inheritable job.
             if (token && (m.read<Dword>(token) || m.read<Va>(token+8) || m.read<Dword>(token+16)))
                 object.flags = inheritance(m,token);
-            object.job = std::make_shared<Job>();
-            return add(std::move(object));
+            std::shared_ptr<Job> job;
+            std::u16string label;
+            if (call.arg(1)) {
+                label = job_name(call.arg(1));
+                if (label.find(u'\\') != label.npos) throw FileError(161,"invalid job name");
+                const auto found = job_names.find(label);
+                if (found != job_names.end()) job = found->second.lock();
+            }
+            const bool existed = job != nullptr;
+            if (!job) {
+                job = std::make_shared<Job>(ports);
+                jobs.push_back(job);
+                if (!label.empty()) job_names[label] = job;
+            }
+            object.job = std::make_shared<JobHandle>(std::move(job));
+            const auto handle = add(std::move(object));
+            call.error(existed ? 183 : 0); // ERROR_ALREADY_EXISTS
+            return handle;
         }
-        auto as_job = [&](Va handle, Dword access) -> Job& {
+        auto as_job = [&](Va handle, Dword access) -> std::shared_ptr<Job> {
             auto& target = get(handle);
             if (!target.job) throw FileError(6,"not a job");
             if ((target.access & access) != access) throw FileError(5,"insufficient job access");
-            return *target.job;
+            return target.job->job;
         };
-        auto as_process = [&](Va handle, Dword access) -> ChildPtr {
-            if (handle == UINT64_MAX) return {};
+        // The calling process is a null child with its own ID.
+        auto as_process = [&](Va handle, Dword access) -> std::pair<ChildPtr,Dword> {
+            if (handle == UINT64_MAX) return {{},current_id()};
             const auto& item = get(handle);
             if (item.thread || item.pipe || item.stream >= 0 || item.job || item.console)
                 throw FileError(6,"not a process");
             if ((item.access & access) != access) throw FileError(5,"insufficient process access");
-            return item.child;
+            return {item.child,item.child ? item.child->id() : current_id()};
         };
         if (name == "IsProcessInJob") {
-            const auto child = as_process(token,0x400);
+            const auto [child,id] = as_process(token,0x1000);
             const auto target = call.arg(1);
-            const bool match = target ? as_job(target,4).contains(child)
-                                      : std::ranges::any_of(handles,[&](const auto& entry) {
-                                            return entry.second.job && entry.second.job->contains(child);
-                                        });
+            bool match{};
+            if (target) match = as_job(target,4)->contains(id);
+            else for (const auto& job : live_jobs()) match = match || job->contains(id);
             m.write(call.arg(2),Dword(match));
             return 1;
         }
         if (name == "TerminateProcess") {
-            const auto child = as_process(token,1);
+            const auto [child,id] = as_process(token,1);
             if (!child || !child->terminate(Dword(call.arg(1)))) throw FileError(5,"process not active");
             return 1;
         }
         if (name == "TerminateJobObject") {
-            as_job(token,8).terminate(Dword(call.arg(1)));
+            as_job(token,8)->terminate(Dword(call.arg(1)));
             return 1;
         }
         if (name == "AssignProcessToJobObject") {
-            auto& job = as_job(token,1);
-            auto child = as_process(call.arg(1),0x101);
-            if (!child || child->exit_code() || job.contains(child)) throw FileError(5,"invalid job target");
-            job.children.push_back(std::move(child));
+            const auto job = as_job(token,1);
+            const auto [child,id] = as_process(call.arg(1),0x101);
+            if (child && child->exit_code()) throw FileError(5,"process has exited");
+            job->assign(child,id);
+            if (!child) own_jobs.push_back(job);
             return 1;
         }
         const bool query = name == "QueryInformationJobObject";
-        auto& job = as_job(token,query ? 4 : 2);
+        // A null job handle in a query names the caller's job.
+        std::shared_ptr<Job> job;
+        if (query && !token) {
+            for (const auto& weak : own_jobs) if (auto owned = weak.lock()) job = owned;
+            if (!job) throw FileError(6,"process is not in a job");
+        } else job = as_job(token,query ? 4 : 2);
         const auto kind = Dword(call.arg(1)), size = Dword(call.arg(3));
-        if (kind != 2 && kind != 9) throw FileError(50,"unsupported job information class");
-        const auto required = kind == 2 ? 64u : 144u;
-        if (size < required || (!query && size != required)) throw FileError(24,"job info length mismatch");
-        auto data = call.arg(2);
-        check_buffer(m,data,required,query ? Write : Read);
-        if (query) {
-            if (call.arg(4)) check_buffer(m,call.arg(4),4);
-            std::array<Dword,36> limits{};
-            limits[4] = job.limits;
-            m.write(data,limits.data(),required);
-            if (call.arg(4)) m.write(call.arg(4),required);
-        } else {
-            const auto flags = m.read<Dword>(data+16);
-            // Child runners exit on unhandled exceptions. Grandchildren
-            // use independent runners. Restrict breakaway to that behavior.
-            if (flags & ~0x3c00u) throw FileError(50,"unsupported job limit");
-            job.limits = flags;
+        if (query) return job->query(m,kind,call.arg(2),size,call.arg(4));
+        return job->set(m,kind,call.arg(2),size);
+    }
+
+    // CreateProcess: the jobs a new child joins. Throws when breakaway is
+    // requested from a job that does not allow it.
+    std::vector<std::shared_ptr<Job>> inherited_jobs(Dword creation, Va attributes, Memory& m) {
+        std::vector<std::shared_ptr<Job>> result;
+        const bool breakaway = creation & 0x01000000u; // CREATE_BREAKAWAY_FROM_JOB
+        for (const auto& weak : own_jobs) {
+            auto job = weak.lock();
+            if (!job) continue;
+            const auto flags = job->limit_flags();
+            if (flags & Job::silent_breakaway) continue;
+            if (breakaway) {
+                if (!(flags & Job::breakaway_ok)) throw FileError(5,"job does not allow breakaway");
+                continue;
+            }
+            result.push_back(std::move(job));
         }
-        return 1;
+        // PROC_THREAD_ATTRIBUTE_JOB_LIST in a STARTUPINFOEX attribute list
+        // (layout from InitializeProcThreadAttributeList in compat.cpp).
+        if (attributes) {
+            const auto used = m.read<Dword>(attributes);
+            for (Dword i = 0; i < used && i < 64; ++i) {
+                const auto entry = attributes + 16 + 24 * Va{i};
+                if (m.read<Va>(entry) != 0x2000d) continue;
+                const auto list = m.read<Va>(entry+8), bytes = m.read<Va>(entry+16);
+                for (Va offset = 0; offset + 8 <= bytes; offset += 8)
+                    result.push_back(as_listed_job(m.read<Va>(list+offset)));
+            }
+        }
+        return result;
+    }
+
+    std::shared_ptr<Job> as_listed_job(Va handle) {
+        auto& target = get(handle);
+        if (!target.job) throw FileError(6,"not a job");
+        if ((target.access & 1) != 1) throw FileError(5,"insufficient job access");
+        return target.job->job;
     }
 
     Va create_pipe(Call& call) {
@@ -562,6 +622,9 @@ struct ProcessApi::Impl {
 
         auto image = files.open(application, 0x80000000u, 1, 3);
         check_image(*image);
+        const auto creation = Dword(arg(5));
+        const auto job_list = inherited_jobs(creation, (creation & 0x80000u) && m.read<Dword>(startup) >= 112
+                                                           ? m.read<Va>(startup + 104) : 0, m);
         const auto image_path = files.final_name(*image);
         std::array<darwin::Redirect, 3> streams{};
         const bool redirected = m.read<Dword>(startup + 60) & 0x100;
@@ -620,6 +683,8 @@ struct ProcessApi::Impl {
             thread = add({{}, child, thread_flags, true});
             std::array<Va, 3> out{process, thread, (Va{id+1} << 32) | id};
             m.write(info, out);
+            // A suspended child joins before it runs; the job sees it at once.
+            for (const auto& job : job_list) job->assign(child,id);
         } catch (...) {
             child->cancel_start();
             children.erase(id);
@@ -637,7 +702,7 @@ struct ProcessApi::Impl {
         if (Console::global(name)) return console_settings(lock,name,call);
         if (name == "GetStdHandle" || name == "SetStdHandle") return standard_api(call,name == "SetStdHandle");
         if (name == "OpenProcess") return open_process(call);
-        if (name.ends_with("JobObject") || name.starts_with("CreateJobObject") ||
+        if (name.ends_with("JobObject") || name.find("JobObject") != name.npos ||
             name == "IsProcessInJob" || name == "TerminateProcess") return job_api(name,call);
         if (name == "DuplicateHandle") return duplicate(call);
         if (name == "CreatePipe") return create_pipe(call);
@@ -812,6 +877,8 @@ struct ProcessApi::Impl {
             return transfer(name,call,pipe,stop);
         }
         auto child = object.child;
+        // Job objects are waited on through wait_source.
+        if (object.job && name.starts_with("WaitForSingleObject")) return std::nullopt;
         if (object.pipe || object.job) throw FileError(6, "not a process");
         if (name.starts_with("WaitForSingleObject")) {
             // Alertable waits must observe the caller's APC queue as well.
@@ -894,7 +961,11 @@ WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
     auto it = impl_->handles.find(handle);
     if (it == impl_->handles.end()) return {{},6};
     const auto& object = it->second;
-    if (object.job || object.pipe || object.stream >= 0) return {{},6};
+    if (object.job) {
+        if (!(object.access & 0x100000)) return {{},5};
+        return object.job->job->wait_source(std::move(wake));
+    }
+    if (object.pipe || object.stream >= 0) return {{},6};
     if (object.console) {
         if (object.device != Console::Device::input) return {{},6};
         if (!(object.access & 0x90100001u)) return {{},5};

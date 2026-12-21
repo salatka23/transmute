@@ -63,6 +63,13 @@ Va CompletionPorts::create(Call& c, Binding* file) {
     return token;
 }
 
+CompletionPorts::Binding CompletionPorts::associate(Va token, Va key) {
+    std::lock_guard lock(mutex_);
+    const auto found = ports_.find(token);
+    if (found == ports_.end()) throw FileError(6, "invalid completion port");
+    return {true, 0, key, found->second};
+}
+
 void CompletionPorts::complete(const Binding& file, Va request, Dword bytes, Dword status, bool deferred) {
     if (!file.port || (!deferred && (file.modes & 1))) return;
     std::lock_guard lock(mutex_);

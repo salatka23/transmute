@@ -582,9 +582,11 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
         job->child->code_ = exit_code;
         if (!job->child->primary_code_) job->child->primary_code_ = exit_code;
         auto wake = std::move(job->child->wake_);
+        auto observers = std::move(job->child->observers_);
         lock.unlock();
         job->child->changed_.notify_all();
         if (wake) wake();
+        for (auto& observer : observers) observer(exit_code);
     });
     return child;
 }
@@ -615,6 +617,17 @@ void Child::notify_exit(std::function<void()> wake) {
     // One monitor serves all registered waits in the parent. A child
     // already reaped is immediately ready when the monitor first checks.
     if (!code_) wake_ = std::move(wake);
+}
+
+void Child::on_exit(std::function<void(std::uint32_t)> observer) {
+    std::unique_lock lock(mutex_);
+    if (!code_) {
+        observers_.push_back(std::move(observer));
+        return;
+    }
+    const auto code = *code_;
+    lock.unlock();
+    observer(code);
 }
 
 bool Child::terminate(std::uint32_t exit_code) {

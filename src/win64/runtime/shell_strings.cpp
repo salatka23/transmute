@@ -18,6 +18,7 @@ constexpr Name names[]{
     "PathQuoteSpacesW","PathQuoteSpacesA","PathIsPrefixW","PathIsPrefixA",
     "PathRelativePathToW","PathRelativePathToA","PathAddExtensionW","PathAddExtensionA",
     "PathRenameExtensionW","PathRenameExtensionA","PathRemoveArgsW","PathRemoveArgsA",
+    "PathGetArgsW","PathGetArgsA",
     "PathUnExpandEnvStringsW","PathUnExpandEnvStringsA",
 };
 
@@ -292,6 +293,17 @@ Va dispatch_text(Name op, Call& c) {
         if (text.size() >= max_path) return 0;
         write<Char>(c, p, text);
         return 1;
+    }
+    if (op == "PathGetArgs") {
+        // The text after the first unquoted space, or the terminating null.
+        if (!p) return 0;
+        const auto text = read<Char>(c, p);
+        bool quoted = false;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '"') quoted = !quoted;
+            else if (text[i] == ' ' && !quoted) return p + (i + 1) * sizeof(Char);
+        }
+        return p + text.size() * sizeof(Char);
     }
     if (op == "PathRemoveArgs") {
         if (!p) return 0;
