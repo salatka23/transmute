@@ -240,6 +240,8 @@ private:
     static bool system_export(std::string_view library, std::string_view name);
     static bool compat_export(std::string_view library, std::string_view name);
     std::optional<Va> compat_api(std::string_view name, Call& call, GuestThread& thread);
+    static bool compat_system_export(std::string_view library, std::string_view name);
+    std::optional<Va> compat_system_api(std::string_view name, Call& call, GuestThread& thread);
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);

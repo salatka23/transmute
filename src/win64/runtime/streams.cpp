@@ -878,7 +878,7 @@ struct Streams::Impl {
         const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" ||
                              name == "ungetc";
         const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
-                             stream_print(name);
+                             name == "fputwc" || name == "fputws" || stream_print(name);
         if ((reading && !stream.stream_read) || (writing && !stream.stream_write))
             throw FileError(6,"stream access mode");
         if (reading || writing) stream.started = true;
@@ -946,6 +946,16 @@ struct Streams::Impl {
             return ch;
         }
         if (name == "fputs") { stream.write(c.narrow(c.arg(0),1u<<24)); return 0; }
+        if (name == "fputwc" || name == "fputws") {
+            // Text streams receive UTF-8 and binary streams the UTF-16 code
+            // units, matching the wide printf family.
+            const bool single = name == "fputwc";
+            const auto units = single ? std::u16string(1,static_cast<char16_t>(c.arg(0)))
+                                      : c.wide(c.arg(0),1u<<24);
+            stream.write(stream.text ? utf8(units)
+                                     : std::string(reinterpret_cast<const char*>(units.data()),2*units.size()));
+            return single ? units[0] : 0;
+        }
         if (name == "fgets") {
             const auto cap = static_cast<int>(c.arg(1));
             if (cap <= 0) throw FileError(87,"invalid fgets count");
@@ -1102,7 +1112,8 @@ struct Streams::Impl {
             fd = static_cast<int>(c.arg(0));
         else {
             const unsigned index = name == "fread" || name == "fwrite" ? 3 : name == "fgets" ? 2 :
-                common || name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc" ? 1 : 0;
+                common || name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc" ||
+                name == "fputwc" || name == "fputws" ? 1 : 0;
             const auto pointer = c.arg(index);
             if ((common || scan) && !pointer) throw FileError(87,"null CRT stream");
             if (name == "fflush" && !pointer) { flush_all(lock); return 0; }
@@ -1124,7 +1135,7 @@ struct Streams::Impl {
         }
         const bool reading = name == "fread" || name == "fgetc" || name == "getc" || name == "fgets" || scan;
         const bool writing = name == "fwrite" || name == "fputc" || name == "putc" || name == "fputs" ||
-                             name == "fflush" || stream_print(name);
+                             name == "fputwc" || name == "fputws" || name == "fflush" || stream_print(name);
         try {
             if (reading || writing || name == "_read" || name == "_write") {
                 const auto cell = scan ? error_cell(teb) : 0;
@@ -1203,7 +1214,7 @@ bool Streams::supports(std::string_view name) {
         "_getcwd", "_wgetcwd", "_wrename", "_wremove", "_unlink", "_wunlink",
         "ferror", "clearerr", "getc", "putc", "ungetc", "setvbuf", "printf", "puts", "vprintf", "vfprintf",
         "qsort_s", "bsearch", "bsearch_s", "wcsrchr", "_errno", "_stat64", "_open", "_close", "_read", "_write", "_lseek",
-        "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fread",
+        "_fileno", "_filelength", "fopen", "fclose", "fflush", "fgetc", "fgets", "fputc", "fputs", "fputwc", "fputws", "fread",
         "fwrite", "fseek", "ftell", "feof", "rewind", "fprintf", "rename", "remove"};
     return std::find(std::begin(names), std::end(names), name) != std::end(names) ||
            supports_buffer_format(name) || supports_common_stream_format(name) || scan_entry(name);
@@ -1229,6 +1240,7 @@ std::optional<Va> Streams::dispatch(std::string_view name, Call& c, Va teb) {
         if (name == "_isatty" || name == "_getcwd" || name == "_wgetcwd" || name == "_fdopen" ||
             name == "_wfdopen" || name == "_wfopen" || name == "fopen" || name == "fread" ||
             name == "fwrite" || name == "fgets" || name == "_fsopen" || name == "_wfsopen") return 0;
+        if (name == "fputwc") return 0xffff; // WEOF
         return failed;
     }
 }

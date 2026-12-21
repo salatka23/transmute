@@ -409,6 +409,27 @@ void Runtime::dispatch(GuestThread& t) {
         t.cpu.gpr[R8] = alertable;
         service.name = "WaitForSingleObjectEx";
     }
+    // CoWaitForMultipleHandles(flags, timeout, count, handles, index) is the
+    // Win32 wait with an HRESULT and an index out-parameter. The stack slot
+    // of the fifth argument becomes WaitForMultipleObjectsEx's bAlertable.
+    Va co_wait_index = 0;
+    const bool co_wait = name == "CoWaitForMultipleHandles";
+    if (co_wait) {
+        constexpr Va wait_all = 1, alertable = 2;
+        const auto flags = t.argument(0), timeout = t.argument(1) & 0xffffffff;
+        const auto count = t.argument(2) & 0xffffffff, handles = t.argument(3);
+        co_wait_index = t.argument(4);
+        if (!handles || !count || count > 64 || !co_wait_index || (flags & ~Va{0xf})) {
+            t.complete(0x80070057u); // E_INVALIDARG
+            return;
+        }
+        t.cpu.gpr[Rcx] = count;
+        t.cpu.gpr[Rdx] = handles;
+        t.cpu.gpr[R8] = flags & wait_all ? 1 : 0;
+        t.cpu.gpr[R9] = timeout;
+        memory_.write<Va>(t.cpu.gpr[Rsp] + 0x28,flags & alertable ? 1 : 0);
+        service.name = "WaitForMultipleObjectsEx";
+    }
     if (service.library=="mscoree.dll" && name=="_CorDllMain") {
         // A pure IL DLL without a managed startup token needs no user
         // entry callback. Its initializers run on first managed access.
@@ -555,6 +576,17 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    if (co_wait) {
+        const auto value = static_cast<unsigned>(*result);
+        if (value == 0x102) result = 0x80010115u; // RPC_S_CALLPENDING
+        else if (value == 0xffffffffu) {
+            const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);
+            result = error ? 0x80070000u | (error & 0xffff) : 0x80004005u;
+        } else {
+            memory_.write<std::uint32_t>(co_wait_index,value);
+            result = 0;
+        }
+    }
     if (nt_wait && static_cast<unsigned>(*result) == 0xffffffffu) {
         const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);
         result = error == 6 ? 0xc0000008u : 0xc0000001u;
