@@ -2,6 +2,7 @@
 
 #include "win64/memory.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -23,7 +24,9 @@ public:
     static bool supports(std::string_view name);
     bool owns(Va handle);
     // WSAEventSelect signals guest events without resetting them first.
-    void bind_events(std::function<std::function<void()>(Va)> signal, std::function<void(Va)> reset);
+    void bind_events(std::function<std::function<void()>(Va)> signal, std::function<void(Va)> reset,
+                     std::function<void(Va,std::uint32_t,Va,Va)> post = {},
+                     std::function<Va(std::string_view)> service = {});
     // The caller has checked WSAStartup. Release the startup lock before
     // calls that can wait (accept, select, and all send/receive variants).
     std::optional<Va> dispatch(std::string_view name, Call& call);

@@ -1,4 +1,5 @@
 #include "win64/runtime/loopback.hpp"
+#include "win64/runtime/host_sockets.hpp"
 #include "win64/abi/call.hpp"
 
 #include <algorithm>
@@ -219,6 +220,7 @@ struct Datagrams {
 struct Selection {
     Va event{};
     std::function<void()> signal;
+    std::function<void(Dword,unsigned)> post; // WSAAsyncSelect: one window message per event
     Dword mask{}, recorded{}, reported{};
     std::array<Int,10> codes{};
 };
@@ -255,12 +257,15 @@ struct Loopback::Impl {
     bool stopping{};
     std::function<std::function<void()>(Va)> signal_event;
     std::function<void(Va)> reset_event;
+    std::function<void(Va,Dword,Va,Va)> post_message;
+    std::function<Va(std::string_view)> service;
 
     void record(Socket& s, Dword bit, unsigned code = 0) {
         auto& e = s.selection;
         if (!(e.mask & bit) || (e.reported & bit)) return;
-        e.recorded |= bit;
         e.reported |= bit;
+        if (e.post) { e.post(bit,code); return; } // a message, not a recorded event
+        e.recorded |= bit;
         e.codes[std::countr_zero(bit)] = Int(code);
         if (e.signal) e.signal();
     }
@@ -721,6 +726,24 @@ struct Loopback::Impl {
         return 0;
     }
 
+    // WSAAsyncSelect(socket, window, message, events): the event-select
+    // rules, with each event posted as (socket, WSAMAKESELECTREPLY).
+    Va async_select(Va token, Socket& s, Call& c) {
+        const auto window = c.arg(1);
+        const auto message = Dword(c.arg(2));
+        const auto mask = Dword(c.arg(3)) & 0x3ff;
+        s.selection = {};
+        if (mask) {
+            if (!window || !post_message) throw Failure{invalid};
+            s.selection.post = [post = post_message,window,message,token](Dword bit, unsigned code) {
+                post(window,message,token,Va(bit) | Va(code & 0xffff) << 16);
+            };
+            s.selection.mask = mask;
+            s.nonblocking = true;
+        }
+        return 0;
+    }
+
     Va enumerate_events(Socket& s, Call& c) {
         const auto event = c.arg(1), output = c.arg(2);
         if (!output) throw Failure{fault};
@@ -754,6 +777,15 @@ struct Loopback::Impl {
         case 0x4004667f: { // FIONREAD
             const Dword bytes = Dword(s.datagrams ? s.datagrams->bytes : s.connection ? s.incoming().bytes.size() : 0);
             return reply(&bytes,4);
+        }
+        case 0xc8000006: { // SIO_GET_EXTENSION_FUNCTION_POINTER
+            if (!input || input_size < 16) throw Failure{fault};
+            std::array<std::byte,16> id;
+            c.memory.read(input,id.data(),16);
+            const auto name = HostSockets::extension(id.data());
+            if (!name || !service) throw Failure{invalid};
+            const Va address = service(*name);
+            return reply(&address,8);
         }
         case 0x48000022: { // SIO_BASE_HANDLE
             const Va base = token;
@@ -965,6 +997,7 @@ struct Loopback::Impl {
         }
         if (name == "setsockopt") return set_option(s,c);
         if (name == "WSAEventSelect") return event_select(s,c);
+        if (name == "WSAAsyncSelect") return async_select(token,s,c);
         if (name == "WSAEnumNetworkEvents") return enumerate_events(s,c);
         if (name == "WSAIoctl") return wsa_ioctl(token,s,c);
         if (name == "shutdown") return shutdown(s,Dword(c.arg(1)));
@@ -995,7 +1028,8 @@ bool Loopback::supports(Name name) {
     constexpr Name names[]{"socket","WSASocketA","WSASocketW","bind","listen","connect","accept",
         "closesocket","send","recv","sendto","recvfrom","WSASend","WSARecv","WSASendTo","WSARecvFrom",
         "shutdown","getsockname","getpeername","ioctlsocket","select","__WSAFDIsSet","getsockopt",
-        "setsockopt","WSAPoll","WSAEventSelect","WSAEnumNetworkEvents","WSAIoctl","WSAConnect","WSAAccept"};
+        "setsockopt","WSAPoll","WSAEventSelect","WSAEnumNetworkEvents","WSAIoctl","WSAConnect","WSAAccept",
+        "WSAAsyncSelect"};
     return std::ranges::find(names,name) != std::end(names);
 }
 
@@ -1013,10 +1047,14 @@ bool Loopback::owns(Va handle) {
     return impl_->sockets.contains(handle);
 }
 
-void Loopback::bind_events(std::function<std::function<void()>(Va)> signal, std::function<void(Va)> reset) {
+void Loopback::bind_events(std::function<std::function<void()>(Va)> signal, std::function<void(Va)> reset,
+                           std::function<void(Va,std::uint32_t,Va,Va)> post,
+                           std::function<Va(std::string_view)> service) {
     std::lock_guard lock(impl_->mutex);
     impl_->signal_event = std::move(signal);
     impl_->reset_event = std::move(reset);
+    impl_->post_message = std::move(post);
+    impl_->service = std::move(service);
 }
 
 void Loopback::request_stop() {

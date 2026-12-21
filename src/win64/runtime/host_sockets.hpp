@@ -2,6 +2,7 @@
 
 #include "win64/memory.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -27,7 +28,11 @@ public:
         CompletionPorts* ports{};
         // Guest-callable address of an mswsock extension service.
         std::function<Va(std::string_view)> service;
+        // PostMessageW for WSAAsyncSelect notifications.
+        std::function<void(Va,std::uint32_t,Va,Va)> post;
     };
+    // The service behind a SIO_GET_EXTENSION_FUNCTION_POINTER GUID.
+    static std::optional<std::string_view> extension(const void* guid);
 
     explicit HostSockets(Memory& memory);
     ~HostSockets();

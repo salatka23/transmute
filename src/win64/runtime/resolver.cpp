@@ -138,6 +138,16 @@ bool is_local_name(Name name) {
 // An "address-only" numeric parse used by getaddrinfo (inet_pton forms,
 // plus a %scope suffix for IPv6).
 std::optional<Resolved> numeric_host(Name text) {
+    // getaddrinfo also takes an IPv6 literal in URL brackets, optionally
+    // followed by ":port" (the port does not change the address).
+    if (text.size() > 2 && text.front() == '[') {
+        const auto close = text.find(']');
+        if (close == text.npos) return std::nullopt;
+        const auto rest = text.substr(close + 1);
+        if (!rest.empty() && (rest.front() != ':' || !numeric_port(rest.substr(1)))) return std::nullopt;
+        text = text.substr(1,close - 1);
+        if (text.find(':') == text.npos) return std::nullopt;
+    }
     Resolved r;
     std::array<std::uint8_t,4> v4;
     if (parse_ipv4(text,v4)) {

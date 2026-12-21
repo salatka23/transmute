@@ -213,6 +213,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (HttpSessions::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
     if (name == "AcceptEx" || name == "GetAcceptExSockaddrs" || name == "ConnectEx" || name == "DisconnectEx")
         return library == "mswsock.dll";
+    if (name == "WSARecvMsg") return false; // reached only through SIO_GET_EXTENSION_FUNCTION_POINTER
     if (name.starts_with("WSA") || Loopback::supports(name) || HostSockets::supports(name) || Resolver::supports(name) ||
         name == "htons" || name == "htonl" ||
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";

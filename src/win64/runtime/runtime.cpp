@@ -64,7 +64,12 @@ Runtime::Runtime(Launch options)
         },
         [this](Va callback, Va overlap) { return threads_.io_apc(callback,overlap); },
         &file_api_.completion_ports(),
-        [this](std::string_view name) { return register_service("mswsock.dll",name); }});
+        [this](std::string_view name) { return register_service("mswsock.dll",name); },
+        [this](Va window, std::uint32_t message, Va wparam, Va lparam) {
+            const std::array<Va,4> args{window,message,wparam,lparam};
+            Call proxy(memory_,args);
+            gui_.dispatch("PostMessageW",proxy);
+        }});
     process_.inherit_network(options_.network == Network::Host);
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
