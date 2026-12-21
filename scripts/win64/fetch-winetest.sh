@@ -110,7 +110,7 @@ targets=$(grep -o '^[a-z0-9_./-]*/tests/x86_64-windows/[a-z0-9_.-]*_test\.exe:' 
           tr -d : | sort -u)
 if test $# -gt 0; then
     wanted=""
-    for name in "$@"; do
+    for name in $*; do  # also accepts one space-separated argument
         match=$(echo "$targets" | grep -F -e "/$name/tests/" -e "/${name}_test.exe" || true)
         test -n "$match" || { echo "no Wine tests for $name" >&2; exit 1; }
         wanted="$wanted $match"
