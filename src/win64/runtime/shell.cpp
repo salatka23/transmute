@@ -219,7 +219,10 @@ Va path_api(std::string_view op,Call& c,Files& files) {
             if (!p) return fail(87);
             path=shell_paths::canonical(input(c.arg(1)));
         } else {
-            if (p) path=input(p);
+            // Finding a component only scans the text, so it is not
+            // limited to MAX_PATH.
+            const bool scan=op=="PathFindFileName" || op=="PathFindExtension";
+            if (p) path=scan ? input(p,32768) : input(p);
             if (op=="PathIsRelative") return !shell_paths::drive(path) && !path.starts_with(u'\\');
             if (op=="PathIsNetworkPath") return path.starts_with(u"\\\\");
             if (op=="PathGetDriveNumber")
@@ -502,6 +505,7 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
     if (name.starts_with("Get")) {
         const bool expand=name.starts_with("GetLongPathName") || name.starts_with("GetShortPathName");
         const bool wide=name.ends_with('W');
+        if (expand && !p) { c.error(87); return 0; }
         auto text=expand ? (wide ? c.wide(p) : utf16(c.narrow(p))) :
             shell_folders::legacy(name.starts_with("GetSystemDirectory") ? 0x25 : 0x24);
         if (expand) {

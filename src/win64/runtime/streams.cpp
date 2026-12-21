@@ -172,8 +172,13 @@ bool stream_print(std::string_view name) {
 std::optional<Va> strings(std::string_view name, Call& c) {
     if (name=="qsort" || name=="qsort_s") { sort_guest(c,name.ends_with("_s")); return 0; }
     if (name=="bsearch" || name=="bsearch_s") return search_guest(c,name.ends_with("_s"));
-    if (name == "lstrlenA") return c.arg(0) ? c.narrow(c.arg(0), 1u<<24).size() : 0;
-    if (name == "lstrlenW") return c.arg(0) ? c.wide(c.arg(0), 1u<<23).size() : 0;
+    // lstrlen reports 0 for a string it cannot read.
+    if (name == "lstrlenA" || name == "lstrlenW") {
+        try {
+            if (!c.arg(0)) return 0;
+            return name == "lstrlenA" ? c.narrow(c.arg(0), 1u<<24).size() : c.wide(c.arg(0), 1u<<23).size();
+        } catch (const MemoryFault&) { return 0; }
+    }
     if (name == "wsprintfA" || name == "wsprintfW" || name == "wvsprintfA" || name == "wvsprintfW")
         return format_user(c, name.ends_with('W'), name[1] == 'v');
     if (auto result = format_buffer(c, name)) return result;

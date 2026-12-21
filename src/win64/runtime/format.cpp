@@ -47,7 +47,9 @@ int bounded(std::int64_t n) {
 
 std::string read_text(Call& c, Va value, bool wide, int precision) {
     if (!value) return std::string("(null)").substr(0, precision);
-    if (precision < 0) return wide ? utf8(c.wide(value)) : c.narrow(value);
+    // Inserted strings are as long as the formatted output allows.
+    constexpr std::size_t longest = std::size_t{1} << 20;
+    if (precision < 0) return wide ? utf8(c.wide(value,longest)) : c.narrow(value,longest);
     // Precision bounds the read, too. The guest need not supply a terminator.
     std::string text;
     if (!wide) {
@@ -72,7 +74,8 @@ std::string read_text(Call& c, Va value, bool wide, int precision) {
 
 std::u16string read_wide(Call& c, Va value, bool wide, int precision) {
     if (!value) return std::u16string(u"(null)").substr(0, precision);
-    if (precision < 0) return wide ? c.wide(value) : utf16(c.narrow(value));
+    constexpr std::size_t longest = std::size_t{1} << 20;
+    if (precision < 0) return wide ? c.wide(value,longest) : utf16(c.narrow(value,longest));
     std::u16string result;
     const auto limit = static_cast<std::size_t>(precision);
     while (result.size() < limit) {
@@ -553,6 +556,11 @@ Va format_user(Call& c, bool wide, bool indirect) {
     catch (const std::length_error&) { c.error(122); }
     catch (const std::out_of_range&) { c.error(87); }
     return 0;
+}
+
+std::u16string format_user_text(Call& c, Va format, unsigned first, bool wide, bool indirect) {
+    if (wide) return render(c, c.wide(format), first, {.user=true, .indirect=indirect});
+    return utf16(render(c, c.narrow(format), first, {.user=true, .indirect=indirect}));
 }
 
 std::u16string format_insert(Call& c, std::u16string_view spec, Va value, bool wide) {

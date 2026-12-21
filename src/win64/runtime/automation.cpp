@@ -31,7 +31,7 @@ bool Automation::supports(std::string_view name) {
         "SafeArrayCreate","SafeArrayCreateVector","SafeArrayDestroy","SafeArrayGetDim",
         "SafeArrayGetElemsize","SafeArrayGetLBound","SafeArrayGetUBound","SafeArrayGetVartype",
         "SafeArrayAccessData","SafeArrayUnaccessData","SafeArrayLock","SafeArrayUnlock",
-        "SafeArrayGetElement","SafeArrayPutElement","SafeArrayPtrOfIndex","SafeArrayCopy","SafeArrayRedim"
+        "SafeArrayGetElement","SafeArrayPutElement","SafeArrayPtrOfIndex","SafeArrayCopy","SafeArrayRedim","SafeArrayDestroyData","SafeArrayAllocData"
     };
     return std::ranges::find(api,name)!=std::end(api);
 }

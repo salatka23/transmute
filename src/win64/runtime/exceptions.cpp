@@ -266,9 +266,27 @@ std::optional<Va> Runtime::exception_api(std::string_view name, Call& c, GuestTh
         if (found && c.arg(1)) memory_.write(c.arg(1),module->base);
         return found;
     }
+    if (name == "RtlLookupFunctionTable") {
+        // (pc, image base*, table length*): the RUNTIME_FUNCTION array
+        // that covers pc and its size in bytes.
+        const auto module = module_for(c.arg(0),&t);
+        if (!module || !module->exceptions.size) {
+            // No table covers pc: the image base is cleared.
+            if (c.arg(1)) memory_.write<Va>(c.arg(1),0);
+            return 0;
+        }
+        const auto table = module->dynamic_table ? module->dynamic_table : module->base + module->exceptions.rva;
+        if (c.arg(1)) memory_.write<Va>(c.arg(1),module->base);
+        if (c.arg(2)) memory_.write<std::uint32_t>(c.arg(2),module->exceptions.size);
+        return table;
+    }
     if (name == "RtlVirtualUnwind") {
-        const auto module = module_for(c.arg(2),&t);
-        if (!module || module->base != c.arg(1)) return 0;
+        // RtlVirtualUnwind trusts its ImageBase and FunctionEntry arguments:
+        // generated code and its unwind data need not lie in a loaded image
+        // or inside the range a dynamic function table was registered for.
+        auto module = module_for(c.arg(2),&t);
+        if (!module || module->base != c.arg(1)) module = SehModule{c.arg(1),UINT32_MAX,{},0};
+        else if (module->dynamic_table) module->size = UINT32_MAX;
         // The record is updated in place; its ContextFlags are not consulted
         // or changed.
         Cpu context = t.cpu;
@@ -278,7 +296,8 @@ std::optional<Va> Runtime::exception_api(std::string_view name, Call& c, GuestTh
         const auto flags = memory_.read<std::uint32_t>(c.arg(4) + 0x30);
         write_context(memory_,c.arg(4),frame.caller);
         memory_.write<std::uint32_t>(c.arg(4) + 0x30,flags);
-        if (c.arg(5)) memory_.write(c.arg(5),frame.handler_data);
+        // HandlerData is written only for a frame with a language handler.
+        if (c.arg(5) && frame.handler) memory_.write(c.arg(5),frame.handler_data);
         if (c.arg(6)) memory_.write(c.arg(6),frame.establisher);
         // KNONVOLATILE_CONTEXT_POINTERS: only registers this frame restored
         // are updated; the caller's other entries are left as they were.
