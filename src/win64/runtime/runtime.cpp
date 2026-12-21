@@ -446,8 +446,8 @@ void Runtime::dispatch(GuestThread& t) {
     }
     if (name == "RtlUnwind" || name == "RtlUnwindEx" || name == "RtlRestoreContext" || name == "longjmp")
         transfer_context(name,call,t);
-    if (name=="__CxxFrameHandler3" || name=="__CxxFrameHandler") {
-        t.complete(cxx::frame_handler(t,call,seh_callbacks(t)));
+    if (name=="__CxxFrameHandler3" || name=="__CxxFrameHandler" || name=="__CxxFrameHandler4") {
+        t.complete(cxx::frame_handler(t,call,seh_callbacks(t),name=="__CxxFrameHandler4"));
         return;
     }
     if (name == "RaiseException" || name == "RtlRaiseException" || name=="_CxxThrowException") {

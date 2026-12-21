@@ -1,0 +1,4 @@
+LIBRARY msvcp140.dll
+EXPORTS
+    ?_Xlength_error@std@@YAXPEBD@Z
+    ?_Xout_of_range@std@@YAXPEBD@Z
