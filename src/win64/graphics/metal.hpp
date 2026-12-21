@@ -14,6 +14,7 @@ namespace transmute::win64::metal {
 enum class Format {
     R8, Rg8, Rgba8, Bgra8, Rgba8Srgb, Bgra8Srgb, Rgb10A2,
     R16, Rg16, Rgba16, R16F, Rg16F, Rgba16F, R32F, Rg32F, Rgba32F, Depth32,
+    R32U, R32I, Rgba8U, Rgba8I,
     Bc1, Bc1Srgb, Bc2, Bc2Srgb, Bc3, Bc3Srgb, Bc4, Bc4Signed,
     Bc5, Bc5Signed, Bc7, Bc7Srgb
 };
@@ -127,6 +128,7 @@ struct ComputeResources {
     std::array<unsigned,3> groups{}, threads{};
     TextureBindings input;
     std::array<Image,8> outputs{};
+    std::uint8_t texture_atomics{};
     std::array<Vertices,8> constants{};
     Vertices indirect;
     unsigned indirect_offset{};
@@ -171,7 +173,8 @@ public:
     void read_buffer(const Vertices& buffer, std::span<std::byte> bytes, unsigned offset = 0);
     void update_buffer(const Vertices& buffer, unsigned offset, std::span<const std::byte> bytes);
     Sampling sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w,
-                     bool mip_linear = false, float minimum = 0, float maximum = 16);
+                     bool mip_linear = false, float minimum = 0, float maximum = 16,
+                     Compare compare = Compare::Never);
     std::uint64_t draw(const Image& image, const Shader& vertex, const Shader& pixel,
                        std::span<const Attribute> attributes, const Viewport& viewport,
                        unsigned first, unsigned count, const DrawResources& resources,

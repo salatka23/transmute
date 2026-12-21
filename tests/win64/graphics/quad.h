@@ -104,3 +104,17 @@ static inline int mapped_constants_for_draw(object* device,object* context,u32 a
     SLOT(set,context,api)(context,slot,1,&value);
     return DROP(value)==1;
 }
+
+// NULL samplers and textures are valid (see sample_defaults.py). To
+// exercise actual invalid draws, leave a dynamic texture mapped or bind
+// a 2D array to a shader declaring an ordinary two-dimensional resource.
+static inline int invalid_sample_texture(object* device,object* context,u32 api,u32 slot,int mapped) {
+    const texture desc=mapped ? (texture){2,2,1,1,28,1,0,2,8,0x10000} :
+                                (texture){2,2,1,2,28,1,0,0,8};
+    object *image,*view;
+    mapping m;
+    if (TEXTURE(desc,0,image) || SRV(image,0,view) ||
+        (mapped && SLOT(map_fn,context,14)(context,image,0,4,0,&m))) return 0;
+    SLOT(set,context,api)(context,slot,1,&view);
+    return DROP(view)==1 && DROP(image)==1;
+}

@@ -12,7 +12,7 @@ errors = {
     1: b"index fetch outside Metal buffer",
     2: b"indexed vertex out of range",
     3: b"vertex fetch outside Metal buffer",
-    4: b"unbound pixel sampler s1",
+    4: b"mapped pixel texture t2",
 }
 for mode in ("interp", "jit"):
     with tempfile.TemporaryDirectory(dir=scratch) as root:

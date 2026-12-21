@@ -5,6 +5,7 @@
 #include <bit>
 #include <bitset>
 #include <cstring>
+#include <string_view>
 
 namespace transmute::win64::dxbc {
 namespace {
@@ -112,11 +113,12 @@ struct Lowering {
     Mask inputs, outputs, declared_in, declared_out;
     struct Srv {
         unsigned dimension{};
+        Component component{};
         BufferType buffer;
         bool declared() const { return dimension || buffer.stride; }
     };
     std::array<Srv,128> resources{};
-    std::bitset<16> samplers;
+    std::bitset<16> samplers, comparison_samplers;
     std::array<unsigned,14> constant_sizes{};
     std::bitset<14> dynamic_constants;
     unsigned used_textures{}, used_samplers{}, used_constants{};
@@ -146,6 +148,19 @@ struct Lowering {
     // vThreadID, vThreadGroupID, vThreadIDInGroup, flattened group index.
     std::array<unsigned,4> thread_mask{};
     std::array<unsigned,8> input_system{};
+
+    static Component component_type(Dword type) {
+        switch (type) {
+        case 0x1111: return Component::Unorm;
+        case 0x3333: return Component::Sint;
+        case 0x4444: return Component::Uint;
+        default: check(type == 0x5555); return Component::Float;
+        }
+    }
+
+    static std::string scalar(Component type) {
+        return type == Component::Uint ? "uint" : type == Component::Sint ? "int" : "float";
+    }
 
     void interface() {
         std::string in, out;
@@ -233,6 +248,18 @@ template<bool D> struct tm_view { using type = texture2d<float>; };
 template<> struct tm_view<true> { using type = depth2d<float>; };
 inline float4 tm_channels(float d) { return float4(d,0.0f,0.0f,1.0f); }
 inline float4 tm_channels(float4 rgba) { return rgba; }
+// Compare the reference independently at each texel, then filter the
+// pass/fail values. The scalar is replicated to every written lane.
+inline float4 tm_compare(depth2d<float> tex, sampler s, float2 uv, float ref) {
+    return float4(tex.sample_compare(s,uv,ref));
+}
+inline float4 tm_compare_lz(depth2d<float> tex, sampler s, float2 uv, float ref) {
+    return float4(tex.sample_compare(s,uv,ref,level(0.0f)));
+}
+// Only an unbound comparison SRV uses the ordinary texture specialization.
+// A NULL resource returns zero even if the sampler comparison is ALWAYS.
+inline float4 tm_compare(texture2d<float>, sampler, float2, float) { return float4(0.0f); }
+inline float4 tm_compare_lz(texture2d<float>, sampler, float2, float) { return float4(0.0f); }
 inline float4 tm_load(depth2d<float> tex, uint4 p, uint alpha) {
     if (p.w >= tex.get_num_mip_levels() || p.x >= tex.get_width(p.w) || p.y >= tex.get_height(p.w))
         return float4(0,0,0,float(alpha));
@@ -243,6 +270,12 @@ inline float4 tm_load(texture2d<float> tex, uint4 p, uint alpha) {
         return float4(0,0,0,float(alpha));
     return tex.read(p.xy,p.w);
 }
+template<typename T>
+inline float4 tm_load(texture2d<T,access::read> tex, uint4 p, uint alpha) {
+    if (p.w >= tex.get_num_mip_levels() || p.x >= tex.get_width(p.w) || p.y >= tex.get_height(p.w))
+        return as_type<float4>(uint4(0,0,0,alpha));
+    return as_type<float4>(tex.read(p.xy,p.w));
+}
 inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
     if (p.w >= tex.get_num_mip_levels() || p.x >= tex.get_width(p.w) ||
         p.y >= tex.get_height(p.w) || p.z >= tex.get_array_size())
@@ -252,6 +285,18 @@ inline float4 tm_load(texture2d_array<float> tex, uint4 p, uint alpha) {
 )";
 
         if (compute) program.msl += R"(
+// UAV views expose only their selected mip level. Missing components
+// use the same defaults as ld, including outside a partial threadgroup.
+template<typename T, access A>
+inline float4 tm_uav_read(texture2d<T,A> tex, uint4 p, uint alpha) {
+    if (p.x >= tex.get_width() || p.y >= tex.get_height())
+        return as_type<float4>(uint4(0,0,0,alpha));
+    return as_type<float4>(tex.read(p.xy));
+}
+template<typename T, access A, typename V>
+inline void tm_uav_write(texture2d<T,A> tex, uint4 p, V value) {
+    if (p.x < tex.get_width() && p.y < tex.get_height()) tex.write(value,p.xy);
+}
 // Each descriptor holds a first DWORD, a record count and a DWORD stride.
 // A raw view is one record as long as its visible range. Check addresses
 // before adding the view base, so wrapped guest offsets stay out of bounds.
@@ -317,15 +362,36 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
 )";
         if (!in.empty()) program.msl += "struct Inputs {\n" + in + "};\n";
         if (!compute) program.msl += "struct Outputs {\n" + out + "};\n";
-        program.msl += vertex ? "vertex Outputs tm_vertex(" :
-                       compute ? "kernel void tm_compute(" : "fragment Outputs tm_pixel(";
         stage_in = !in.empty();
-        if (stage_in) program.msl += "Inputs src [[stage_in]]";
     }
 
     void parameters() {
+        if (program.texture_atomics) program.msl += R"(
+// A UAV using any atomic op is linearized for the entire dispatch, so
+// ordinary reads and writes observe exactly the same data after a sync.
+// Check true texel bounds before converting coordinates into byte offsets.
+struct tm_atomic_plane {
+    device atomic_uint* words;
+    uint4 shape; // width, height, padded DWORD pitch, unused
+};
+inline uint tm_atomic(tm_atomic_plane view, uint2 p, uint op, uint a, uint b) {
+    if (any(p >= view.shape.xy)) return 0u;
+    return tm_atomic(view.words,uint4(0,view.shape.yz,0),uint2(p.y,p.x*4u),op,a,b);
+}
+inline float4 tm_uav_read(tm_atomic_plane view, uint4 p, uint alpha) {
+    uint v = 0u;
+    if (all(p.xy < view.shape.xy)) v = tm_word(view.words+p.y*view.shape.z+p.x);
+    return as_type<float4>(uint4(v,0,0,alpha));
+}
+template<typename V> inline void tm_uav_write(tm_atomic_plane view, uint4 p, V value) {
+    if (all(p.xy < view.shape.xy)) tm_assign(view.words+p.y*view.shape.z+p.x,as_type<uint>(value.x));
+}
+)";
+        program.msl += vertex ? "vertex Outputs tm_vertex(" :
+                       compute ? "kernel void tm_compute(" : "fragment Outputs tm_pixel(";
+        if (stage_in) program.msl += "Inputs src [[stage_in]]";
         bool comma = stage_in;
-        auto parameter = [&](const char* declaration) {
+        auto parameter = [&](std::string_view declaration) {
             if (comma) program.msl += ", ";
             program.msl += declaration;
             comma = true;
@@ -362,7 +428,9 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
             if ((program.textures | program.loads) & (1u << i)) {
                 if (comma) program.msl += ", ";
                 const auto bit = 1u << i;
-                if ((program.cube_textures | program.array_textures) & bit) {
+                if (program.srv_types[i] != Component::Float) {
+                    program.msl += "texture2d<" + scalar(program.srv_types[i]) + ", access::read>";
+                } else if ((program.cube_textures | program.array_textures) & bit) {
                     program.msl += program.cube_textures & bit ? "texturecube" : "texture2d";
                     if (program.array_textures & bit) program.msl += "_array";
                     program.msl += "<float>";
@@ -372,9 +440,13 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
                 program.msl += " t" + slot + " [[texture(" + slot + ")]]";
                 comma = true;
             }
-            if (program.stores & (1u << i)) {
+            if (program.texture_atomics & (1u << i)) {
+                parameter("device atomic_uint* plane" + slot + " [[buffer(" + std::to_string(i+17) + ")]]");
+            } else if ((program.stores | program.uav_loads) & (1u << i)) {
                 if (comma) program.msl += ", ";
-                program.msl += "texture2d<float, access::write> u" + slot +
+                const auto access = !(program.stores & (1u << i)) ? "read" :
+                                    (program.uav_loads & (1u << i)) ? "read_write" : "write";
+                program.msl += "texture2d<" + scalar(program.uav_types[i]) + ", access::" + access + "> u" + slot +
                                " [[texture(" + std::to_string(i+8) + ")]]";
                 comma = true;
             }
@@ -385,6 +457,12 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
             }
         }
         program.msl += compute ? ") {\n" : ") {\nOutputs dst = {};\n";
+        for (unsigned i = 0; i < 8; ++i) {
+            if (!(program.texture_atomics & (1u << i))) continue;
+            const auto slot = std::to_string(i);
+            program.msl += "tm_atomic_plane u" + slot + " = {plane" + slot +
+                           ",tm_bounds[" + std::to_string(i+8) + "]};\n";
+        }
         if (program.loads) program.msl += "const uint tm_implicit_alpha = tm_stage[2];\n";
         if (shared_words)
             program.msl += "threadgroup atomic_uint tm_group[" + std::to_string(shared_words) + "];\n";
@@ -419,6 +497,7 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
         if (buffer) {
             if (!program.buffer_inputs[slot].stride) program.buffer_inputs[slot] = desc.buffer;
         } else {
+            program.srv_types[slot] = desc.component;
             if (desc.dimension == 8 || desc.dimension == 10) program.array_textures |= 1u << slot;
             if (desc.dimension == 6 || desc.dimension == 10) program.cube_textures |= 1u << slot;
         }
@@ -461,10 +540,9 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
         }
         if (compute && opcode == 156) { // dcl_uav_typed texture2d
             const auto slot = operand(words,0x11e000);
-            const auto type = words.read();
-            check(controls == 3 && !declared_uavs[slot] && (type == 0x1111 || type == 0x5555));
+            check(controls == 3 && !declared_uavs[slot]);
             declared_uavs.set(slot);
-            if (type == 0x1111) program.unorm_stores |= 1u << slot;
+            program.uav_types[slot] = component_type(words.read());
             return;
         }
         if (compute && opcode == 95) { // dcl_input vThread*
@@ -501,15 +579,19 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
             return;
         }
         if (opcode == 88 || opcode == 90) {
-            if (opcode == 88) { // dcl_resource, float4
+            if (opcode == 88) { // dcl_resource
                 const auto index = operand(words,0x107000,resources.size());
-                check((controls == 3 || controls == 6 || controls == 8 || controls == 10) &&
-                      !resources[index].declared() && words.read() == 0x5555);
+                const auto type = component_type(words.read());
+                check(!resources[index].declared() && type != Component::Unorm &&
+                      (controls == 3 || (type == Component::Float &&
+                       (controls == 6 || controls == 8 || controls == 10))));
                 resources[index].dimension = controls;
-            } else { // dcl_sampler mode_default
+                resources[index].component = type;
+            } else { // dcl_sampler mode_default or mode_comparison
                 const auto index = operand(words,0x106000,samplers.size());
-                check(!controls && !samplers[index]);
+                check(controls <= 1 && !samplers[index]);
                 samplers.set(index);
+                comparison_samplers[index] = controls != 0;
             }
             return;
         }
@@ -647,14 +729,18 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
         return result;
     }
 
-    std::string sample(Words& words, bool explicit_lod) {
+    std::string sample(Words& words, Dword opcode) {
+        const bool compare = opcode == 70 || opcode == 71;
+        const bool explicit_lod = opcode == 71 || opcode == 72;
         check(explicit_lod || (!vertex && !compute)); // only fragments provide implicit gradients
         const auto coordinates = source(words);
         const auto shape = words.read();
-        check((shape & ~0xff0u) == 0x107006);
+        if (compare) check(shape == 0x10700a || shape == 0x107006); // red channel
+        else check((shape & ~0xff0u) == 0x107006);
         const auto texture = resource(words.read(),false);
+        check(program.srv_types[texture] == Component::Float);
         const auto guest = operand(words,0x106000,samplers.size());
-        check(samplers[guest]);
+        check(samplers[guest] && compare == comparison_samplers[guest]);
         const auto sampler = binding(program.sampler_slots,used_samplers,guest);
         program.textures |= 1u << texture;
         program.samplers |= 1u << sampler;
@@ -663,6 +749,13 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
         const bool cube = program.cube_textures & (1u << texture);
         const auto position = coordinates.read(cube ? (array ? 15 : 7) : (array ? 7 : 3));
         auto arguments = "s" + std::to_string(sampler) + ", (" + position + (cube ? ").xyz" : ").xy");
+        if (compare) {
+            check(!cube && !array); // currently D32_FLOAT 2D only
+            program.comparison_textures |= 1u << texture;
+            program.comparison_samplers |= 1u << sampler;
+            const std::string call = explicit_lod ? "tm_compare_lz(" : "tm_compare(";
+            return call + view + "," + arguments + "," + source(words,true).value + ")";
+        }
         if (array) {
             // Array indices are expressed in cubes for cube-array views.
             const auto axis = cube ? ").w" : ").z";
@@ -686,6 +779,17 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
         // the array slice only for a Texture2DArray.
         return "tm_load(t" + slot + ",as_type<uint4>(" + coords.read(array ? 15 : 11) +
                "),(tm_implicit_alpha>>" + slot + ")&1u)" + swizzle(shape);
+    }
+
+    std::string load_uav(Words& words) {
+        const auto address = source(words,false,false).read(3);
+        const auto shape = words.read(), index = words.read();
+        check((shape & ~0xff0u) == 0x11e006 && index < 8 && declared_uavs[index] &&
+              !program.buffer_outputs[index].stride && program.uav_types[index] != Component::Unorm);
+        program.uav_loads |= 1u << index;
+        const auto one = program.uav_types[index] == Component::Float ? "0x3f800000u" : "1u";
+        return "tm_uav_read(u" + std::to_string(index) + ",as_type<uint4>(" +
+            address + ")," + one + ")" + swizzle(shape);
     }
 
     const GroupRange& group_range(unsigned slot) const {
@@ -762,10 +866,18 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
             raw = range.raw;
             params = group_operand(range);
         } else {
-            check(kind == 0x11e000 && slot < 8);
+            check(kind == 0x11e000 && slot < 8 && declared_uavs[slot]);
             raw = program.buffer_outputs[slot].raw;
-            params = buffer_operand(!raw,true,slot);
-            atomic_uavs.set(slot);
+            if (program.buffer_outputs[slot].stride) {
+                params = buffer_operand(!raw,true,slot);
+                atomic_uavs.set(slot);
+            } else {
+                const auto type = program.uav_types[slot];
+                check(type == Component::Uint || type == Component::Sint);
+                program.texture_atomics |= 1u << slot;
+                buffer_access = true;
+                params = "u" + std::to_string(slot) + ",";
+            }
             buffer_store = true;
         }
         const auto address = "as_type<uint4>(" + source(words,false,false).read(raw ? 1 : 3) + ")";
@@ -842,6 +954,7 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
             const auto no = source(words).read(mask);
             return "select(" + no + "," + yes + ",as_type<uint4>(" + test + ") != 0u)";
         }
+        if (compute && opcode == 163) return load_uav(words);
         if (opcode == 165 || opcode == 167) return buffer_load(words,opcode == 167);
         if (opcode == 1 || opcode == 30 || opcode == 41 || opcode == 60 || opcode == 85 || opcode == 87) {
             // Integer add wraps modulo 2^32. Shift counts use the low five bits.
@@ -859,7 +972,7 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
                    source(words,false,false).read(mask) + "))";
         if (opcode == 45) return load(words);
         if (opcode == 54) return source(words).read(mask); // mov
-        if (opcode == 69 || opcode == 72) return sample(words, opcode == 72);
+        if (opcode >= 69 && opcode <= 72) return sample(words,opcode);
         const bool dot = opcode >= 15 && opcode <= 17;
         const auto lanes = dot ? (1u << (opcode - 13)) - 1 : mask;
         auto next = [&] { return "tm_ftz(" + source(words).read(lanes) + ")"; };
@@ -913,13 +1026,13 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
             const auto index = operand(words,0x11e0f2);
             check(!controls && declared_uavs[index] && !program.buffer_outputs[index].stride && program.threads[0]);
             const auto address = source(words,false,false).read(3);
-            const auto value = source(words).read(15);
+            const auto type = program.uav_types[index];
+            const bool integer = type == Component::Sint || type == Component::Uint;
+            auto value = source(words,false,!integer).read(15);
+            if (integer) value = "as_type<" + scalar(type) + "4>(" + value + ")";
             const auto uav = "u" + std::to_string(index);
             program.stores |= 1u << index;
-            // Direct3D discards out-of-range stores, e.g. at the edge
-            // of a texture covered by a partially active thread group.
-            body += "{ uint2 p = as_type<uint4>(" + address + ").xy; if (p.x < " + uav +
-                    ".get_width() && p.y < " + uav + ".get_height()) " + uav + ".write(" + value + ",p); }\n";
+            body += "tm_uav_write(" + uav + ",as_type<uint4>(" + address + ")," + value + ");\n";
             return;
         }
         if ((opcode >= 88 && opcode <= 90) || opcode == 95 || opcode == 96 || opcode == 98 ||
@@ -935,7 +1048,7 @@ template<typename P> inline uint tm_atomic(P base, uint4 bounds, uint2 address, 
         else check((dest & ~0xf0u) == 0x102002 && index < 8 && !(mask & ~output_mask[index]));
 
         if (comparison(opcode) || opcode == 1 || opcode == 27 || opcode == 28 || opcode == 30 || opcode == 41 ||
-            opcode == 45 || opcode == 60 || opcode == 85 || opcode == 87 || opcode >= 165) check(!controls);
+            opcode == 45 || opcode == 60 || opcode == 85 || opcode == 87 || opcode >= 163) check(!controls);
         auto expression = arithmetic(opcode, words, mask);
         if (controls & 4) expression = "tm_sat(" + expression + ")";
         std::string target;

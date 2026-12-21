@@ -85,33 +85,53 @@ constexpr Guid interfaces[KindCount] = {
     {0x28acf509,0x7f5c,0x48f6,{0x86,0x11,0xf3,0x16,0x01,0x0a,0x63,0x80}}
 };
 
-// Copies may cross a DXGI type family without changing any bytes.
-// Guest views must still be fully typed, even when storage is typeless.
-constexpr Dword color_family(Dword format) {
-    switch (format) {
-    case rgba8: case 29: return 27; // R8G8B8A8_TYPELESS
-    case bgra8: case 91: return 90; // B8G8R8A8_TYPELESS
-    default: return format;
-    }
+// Copying between formats in the same DXGI family preserves storage
+// bits. A typeless resource uses the first enumerated backing format,
+// then creates typed views only from the same supported family.
+struct TypeFamily { Dword parent, primary, alternate{}, third{}, fourth{}; };
+constexpr TypeFamily texture_families[] = {
+    {1,2}, {9,11,10}, {15,16}, {23,24}, {27,rgba8,29}, {33,35,34},
+    {r32_typeless,41,d32_float,42,43}, {48,49}, {53,56,54}, {60,61},
+    {70,71,72}, {73,74,75}, {76,77,78}, {79,80,81}, {82,83,84},
+    {90,bgra8,91}, {97,98,99}
+};
+constexpr Dword type_family(Dword format) {
+    if (format) for (const auto& family : texture_families)
+        if (format == family.primary || format == family.alternate ||
+            format == family.third || format == family.fourth) return family.parent;
+    return format;
 }
-constexpr bool color_typeless(Dword format) { return format == 27 || format == 90; }
+constexpr bool typeless(Dword format) {
+    for (const auto& family : texture_families)
+        if (format == family.parent) return true;
+    return false;
+}
+
+constexpr dxbc::Component read_type(Dword format) {
+    return format == 42 ? dxbc::Component::Uint :
+           format == 43 ? dxbc::Component::Sint : dxbc::Component::Float;
+}
 
 // Keep DXGI format numbers at the guest boundary. The Metal backend uses
 // the same storage geometry for creation, mips, transfers and staging maps.
 constexpr std::optional<metal::Format> texture_format(Dword format) {
     using F = metal::Format;
+    for (const auto& family : texture_families)
+        if (format == family.parent) format = family.primary;
     switch (format) {
     case 2: return F::Rgba32F;
     case 10: return F::Rgba16F;
     case 11: return F::Rgba16;
     case 16: return F::Rg32F;
     case 24: return F::Rgb10A2;
-    case 27: case rgba8: return F::Rgba8;
+    case rgba8: return F::Rgba8;
     case 29: return F::Rgba8Srgb;
     case 34: return F::Rg16F;
     case 35: return F::Rg16;
     case d32_float: return F::Depth32;
-    case r32_typeless: case 41: return F::R32F;
+    case 41: return F::R32F;
+    case 42: return F::R32U;
+    case 43: return F::R32I;
     case 49: return F::Rg8;
     case 54: return F::R16F;
     case 56: return F::R16;
@@ -126,7 +146,7 @@ constexpr std::optional<metal::Format> texture_format(Dword format) {
     case 81: return F::Bc4Signed;
     case 83: return F::Bc5;
     case 84: return F::Bc5Signed;
-    case 90: case bgra8: return F::Bgra8;
+    case bgra8: return F::Bgra8;
     case 91: return F::Bgra8Srgb;
     case 98: return F::Bc7;
     case 99: return F::Bc7Srgb;
@@ -296,18 +316,23 @@ Dword format_support(Dword format, Dword feature_level, const metal::Queue& queu
     if (format > 115 && !(format >= 130 && format <= 132) && format != 189 && format != 190)
         throw Failure{0x80004005}; // E_FAIL for an unknown format
     constexpr Dword cast_within_layout = 0x100000;
-    if (format == r32_typeless) return texture2d | cast_within_layout;
-    if (color_typeless(format)) return texture2d | cube | mip | cpu_lockable | cast_within_layout;
+    if (typeless(format)) {
+        const auto storage = texture_format(format);
+        if (!storage || (metal::compressed(*storage) && !queue.supports_bc())) return 0;
+        return texture2d | cube | mip | cpu_lockable | cast_within_layout;
+    }
     Dword flags = vertex_format(format) ? buffer | vertex_input : 0;
-    if (color_typeless(color_family(format))) flags |= cast_within_layout;
     if (format == 42 || format == 57) flags |= buffer | index_input;
     if (const auto encoding = texture_format(format); format != d32_float && encoding) {
         if (metal::compressed(*encoding)) {
             if (queue.supports_bc()) flags |= texture2d | cube | load | sample | mip | cpu_lockable;
+        } else if (read_type(format) != dxbc::Component::Float) {
+            flags |= texture2d | load | mip | cpu_lockable;
         } else flags |= texture2d | cube | load | sample | mip | autogen | target | blend | cpu_lockable;
     }
-    if (feature_level >= 0xb000 && (format == rgba8 || format == 41)) flags |= typed_uav;
+    if (feature_level >= 0xb000 && (format == rgba8 || (format >= 41 && format <= 43))) flags |= typed_uav;
     if (format == d32_float) flags |= texture2d | depth;
+    if (flags && typeless(type_family(format))) flags |= cast_within_layout;
     return flags;
 }
 
@@ -495,7 +520,8 @@ struct Graphics::Impl {
     RegisterService register_service;
     Present present;
     std::unique_ptr<metal::Queue> queue;
-    std::array<metal::Image,2> null_textures;
+    std::array<metal::Image,6> null_textures;
+    metal::Sampling null_sampler;
     metal::Vertices null_buffer;
     std::array<Va, KindCount> tables{};
     std::map<Va, Object> objects;
@@ -1125,10 +1151,7 @@ struct Graphics::Impl {
         // R32_TYPELESS is one DWORD wide for either interpretation.
         // Keep depth data in private Metal depth storage across passes.
         auto format = texture_format(desc.format);
-        if (desc.format == r32_typeless) {
-            if (!(desc.bind & depth_target)) return unsupported;
-            format = metal::Format::Depth32;
-        }
+        if (desc.format == r32_typeless && (desc.bind & depth_target)) format = metal::Format::Depth32;
         if (!format || desc.samples != 1 || desc.quality || (desc.misc & ~(generate_mips | texture_cube)))
             return unsupported;
         if (desc.misc & texture_cube) {
@@ -1140,12 +1163,16 @@ struct Graphics::Impl {
             if (((desc.width | desc.height) & 3) || (desc.misc & generate_mips) ||
                 (desc.bind & ~shader_resource)) return invalid;
         }
-        if ((desc.bind & unordered_access) &&
-            (!(format_support(desc.format,get(d).level,*queue) & typed_uav) || desc.layers != 1 || desc.usage))
-            return unsupported;
+        if (read_type(desc.format) != dxbc::Component::Float &&
+            ((desc.bind & render_target) || desc.misc)) return unsupported;
+        if (desc.bind & unordered_access) {
+            const auto view_format = desc.format == r32_typeless ? 41u : desc.format;
+            if (!(format_support(view_format,get(d).level,*queue) & typed_uav) ||
+                desc.layers != 1 || desc.usage) return unsupported;
+        }
         if ((desc.misc & generate_mips) &&
             (desc.usage || !(desc.bind & render_target) || !(desc.bind & shader_resource))) return invalid;
-        if (desc.format == d32_float || desc.format == r32_typeless) {
+        if (*format == metal::Format::Depth32) {
             const auto allowed = depth_target | (desc.format == r32_typeless ? shader_resource : 0u);
             if (!(desc.bind & depth_target) || (desc.bind & ~allowed) || desc.usage || desc.cpu || c.arg(2) ||
                 desc.mips != 1 || desc.layers != 1) return unsupported;
@@ -1183,13 +1210,15 @@ struct Graphics::Impl {
         const auto format = requested ? requested : desc.format;
         // Ordinary typed resources keep their fixed format. Swap chain
         // buffers are the exception and may be reinterpreted for output.
-        const bool flexible = color_typeless(desc.format) || resource.presentable;
+        const bool flexible = typeless(desc.format) || resource.presentable;
         if (desc.format == r32_typeless) {
-            if (kind != ShaderView || format != 41) return invalid;
-        } else if (color_typeless(format) || (format != desc.format &&
-                   (!flexible || color_family(format) != color_family(desc.format)))) return invalid;
+            if (format < 41 || format > 43 ||
+                (format != 41 && ((desc.bind & depth_target) || kind == View || range.array() || range.cube())))
+                return invalid;
+        } else if (typeless(format) || (format != desc.format &&
+                   (!flexible || type_family(format) != type_family(desc.format)))) return invalid;
         if (!out) return 1;
-        auto image = desc.format == r32_typeless ? resource.texture :
+        auto image = (desc.bind & depth_target) ? resource.texture :
             queue->view(resource.texture,range.first_level,range.levels,
                         range.first_layer,range.layers,range.array(),range.cube(),texture_format(format));
         auto id = create(kind,device,target);
@@ -1378,7 +1407,9 @@ struct Graphics::Impl {
         if (out) memory.write(out, Va{});
         if (!c.arg(1)) return invalid;
         const auto desc = memory.read<SamplerDesc>(c.arg(1));
-        if ((desc.filter & ~0x15u) || desc.bias != 0) return unsupported;
+        if ((desc.filter & ~0x95u) || desc.bias != 0) return unsupported;
+        const bool compare = desc.filter & 0x80;
+        if (compare && !desc.comparison) return invalid;
         if (desc.anisotropy > 16 || desc.comparison > 8 || !std::isfinite(desc.minimum) ||
             !std::isfinite(desc.maximum) || desc.minimum > desc.maximum) return invalid;
         auto address = [](Dword value) {
@@ -1400,7 +1431,8 @@ struct Graphics::Impl {
             }
         }
         auto sampler = queue->sampler(desc.filter & 0x10, desc.filter & 4, u, v, w,
-                                      desc.filter & 1, desc.minimum, desc.maximum);
+                                      desc.filter & 1, desc.minimum, desc.maximum,
+                                      compare ? raster::comparison(desc.comparison) : metal::Compare::Never);
         auto id = create(Sampler, device);
         auto& obj = get(id);
         obj.sampler = std::move(sampler);
@@ -1773,18 +1805,29 @@ struct Graphics::Impl {
         }
     }
 
-    const metal::Image& null_texture(bool array) {
-        // Unbound DXBC ld returns four zeroes for all addresses. Bind a
-        // small, zero-filled backing store to keep Metal validation enabled.
-        auto& image = null_textures[array];
+    const metal::Image& null_texture(bool array, bool cube, dxbc::Component type) {
+        // Use all four physical components for null views. Unlike an
+        // out-of-range R32 read, the alpha channel must also be zero.
+        const bool uint_view = type == dxbc::Component::Uint, sint_view = type == dxbc::Component::Sint;
+        auto& image = null_textures[uint_view ? 4 : sint_view ? 5 : (cube ? 2 : 0) + (array ? 1 : 0)];
         if (!image) {
-            const unsigned layers = array ? 2 : 1;
-            auto blank = queue->texture(1,1,metal::Format::Rgba8,false,1,layers);
+            const unsigned layers = cube ? 6 : array ? 2 : 1;
+            const auto encoding = uint_view ? metal::Format::Rgba8U :
+                                  sint_view ? metal::Format::Rgba8I : metal::Format::Rgba8;
+            auto blank = queue->texture(1,1,encoding,false,1,layers);
             const std::array<std::byte,4> zero{};
             for (unsigned i = 0; i < layers; ++i) queue->upload(blank,zero,4,0,i);
-            image = std::move(blank);
+            image = cube ? queue->view(blank,0,1,0,layers,array,true) : std::move(blank);
         }
         return image;
+    }
+
+    const metal::Sampling& default_sampler() {
+        // A NULL state remains NULL for GetSamplers. Metal still needs
+        // D3D11's default trilinear clamp state for actual sampling.
+        constexpr auto clamp = metal::Address::Clamp;
+        if (!null_sampler) null_sampler = queue->sampler(true,true,clamp,clamp,clamp,true);
+        return null_sampler;
     }
 
     const metal::Vertices& zero_buffer() {
@@ -1827,10 +1870,9 @@ struct Graphics::Impl {
                                     program.stage == dxbc::Stage::Compute ? "compute " : "pixel ";
                 return std::string(stage) + type + std::to_string(slot);
             };
-            if ((program.textures & bit) && !textures[texture])
-                throw std::runtime_error("D3D11 unbound " + label("texture t",texture));
-            if ((program.loads & bit) && !textures[texture]) {
-                resources.textures[i] = null_texture(program.array_textures & bit);
+            if (((program.textures | program.loads) & bit) && !textures[texture]) {
+                resources.textures[i] = null_texture(program.array_textures & bit,program.cube_textures & bit,
+                                                       program.srv_types[i]);
             } else if ((program.textures | program.loads) & bit) {
                 const auto& view = get(textures[texture],ShaderView,ctx.device);
                 const auto& resource = get(view.resource,KindCount,ctx.device);
@@ -1839,12 +1881,23 @@ struct Graphics::Impl {
                 if (bool(program.array_textures & bit) != view.range.array() ||
                     bool(program.cube_textures & bit) != view.range.cube())
                     throw std::runtime_error("D3D11 texture dimension mismatch");
+                if (read_type(view.desc.format) != program.srv_types[i])
+                    throw std::runtime_error("D3D11 incompatible " + label("texture t",texture));
                 resources.textures[i] = view.texture;
                 if (resource.desc.bind & depth_target) depths |= bit;
+                else if (program.comparison_textures & bit)
+                    throw std::runtime_error("D3D11 expected depth texture t" + std::to_string(texture));
             }
             if (program.samplers & bit) {
-                if (!samplers[sampler]) throw std::runtime_error("D3D11 unbound " + label("sampler s",sampler));
-                resources.samplers[i] = get(samplers[sampler],Sampler,ctx.device).sampler;
+                if (!samplers[sampler]) resources.samplers[i] = default_sampler();
+                else {
+                    const auto& state = get(samplers[sampler],Sampler,ctx.device);
+                    const bool compare = program.comparison_samplers & bit;
+                    if (compare != bool(state.sampler_desc.filter & 0x80))
+                        throw std::runtime_error(std::string("D3D11 expected ") +
+                            (compare ? "comparison" : "ordinary") + " sampler s" + std::to_string(sampler));
+                    resources.samplers[i] = state.sampler;
+                }
             }
         }
         // DXBC declares the dimensions, while the actual view decides
@@ -1902,6 +1955,7 @@ struct Graphics::Impl {
         auto& shader = get(state.compute,ComputeShader,ctx.device);
         const auto& program = shader.program;
         resources.threads = program.threads;
+        resources.texture_atomics = program.texture_atomics;
         bind_constants(ctx,program,state.compute_constants,resources.constants);
         auto fn = bind_textures(ctx,shader,state.compute_resources,state.compute_samplers,resources.input);
         for (unsigned i = 0; i < state.unordered.size(); ++i) {
@@ -1913,10 +1967,11 @@ struct Graphics::Impl {
             if (program.buffer_outputs[i].used) resources.storage[i+8] =
                 storage_binding(ctx.device,state.unordered[i],program.buffer_outputs[i],true,i);
             const auto bit = 1u << i;
-            if (!(program.stores & bit)) continue;
+            if (!((program.stores | program.uav_loads | program.texture_atomics) & bit)) continue;
             if (!state.unordered[i]) throw std::runtime_error("D3D11 unbound compute UAV u" + std::to_string(i));
             const auto& view = get(state.unordered[i],UnorderedView,ctx.device);
-            if (!view.texture || ((program.unorm_stores & bit) != 0) != (view.desc.format == rgba8))
+            const auto type = view.desc.format == rgba8 ? dxbc::Component::Unorm : read_type(view.desc.format);
+            if (!view.texture || type != program.uav_types[i])
                 throw std::runtime_error("D3D11 incompatible compute UAV u" + std::to_string(i));
             resources.outputs[i] = view.texture;
         }
@@ -2197,7 +2252,7 @@ struct Graphics::Impl {
         if (src.maps.contains(from) || dst.maps.contains(to))
             throw std::runtime_error("D3D11 mapped copy subresource");
         if (dst.read_only || (buffer ? dst.buffer_desc.usage : dst.desc.usage) == 1 ||
-            (!buffer && color_family(dst.desc.format) != color_family(src.desc.format)))
+            (!buffer && type_family(dst.desc.format) != type_family(src.desc.format)))
             throw std::runtime_error("D3D11 incompatible copy resources");
         auto dimensions = [&](const Object& obj, Dword index) -> std::pair<Dword,Dword> {
             if (buffer ? index != 0 : index >= obj.desc.mips*obj.desc.layers)
@@ -2222,7 +2277,7 @@ struct Graphics::Impl {
             if (!metal::aligned(format,box.left,box.right,sw) || !metal::aligned(format,box.top,box.bottom,sh) ||
                 !metal::aligned(format,x,x+width,dw) || !metal::aligned(format,y,y+height,dh))
                 throw std::runtime_error("D3D11 misaligned compressed texture copy");
-            if ((src.desc.bind & depth_target) && (c.arg(8) || x || y || dw != sw || dh != sh))
+            if (((src.desc.bind | dst.desc.bind) & depth_target) && (c.arg(8) || x || y || dw != sw || dh != sh))
                 throw std::runtime_error("D3D11 depth copy requires a whole subresource");
             stats.metal_ns += queue->copy_region(
                 dst.texture,{to % dst.desc.mips,to / dst.desc.mips,x,y},
@@ -2260,10 +2315,12 @@ struct Graphics::Impl {
             break;
         case 2: case 3: { // FORMAT_SUPPORT and FORMAT_SUPPORT2
             if (size != 8) return invalid;
-            const auto flags = format_support(memory.read<Dword>(out),level,*queue);
-            // FORMAT_SUPPORT2_UAV_TYPED_STORE only. Typed UAV loads and
-            // atomic read-modify-write instructions need distinct lowering.
-            memory.write(out+4,which == 2 ? flags : (flags & typed_uav) ? 0x80u : 0u);
+            const auto format = memory.read<Dword>(out);
+            const auto flags = format_support(format,level,*queue);
+            // Typed loads are limited to the D3D11.0 R32 family.
+            // Only 32-bit integer texture UAVs support atomic operations.
+            const auto access = format == rgba8 ? 0x80u : format == 41 ? 0xc0u : 0xffu;
+            memory.write(out+4,which == 2 ? flags : (flags & typed_uav) ? access : 0u);
             break;
         }
         default: return invalid;
@@ -2392,7 +2449,7 @@ struct Graphics::Impl {
             }
             if (src.desc.width != dst.desc.width || src.desc.height != dst.desc.height ||
                 src.desc.layers != dst.desc.layers || src.desc.mips != dst.desc.mips ||
-                dst.desc.usage == 1 || color_family(src.desc.format) != color_family(dst.desc.format)) return invalid;
+                dst.desc.usage == 1 || type_family(src.desc.format) != type_family(dst.desc.format)) return invalid;
             stats.metal_ns += queue->copy(dst.texture, src.texture);
             ++stats.metal_commands;
             return 0;

@@ -58,8 +58,10 @@ int entry(u32 test) {
     view_desc.first=1;
     if (!SRV(image,&view_desc,other) || other || !SRV(stage,0,other) || other) return 8;
     view_desc.first=0;
-    state.filter=0x80; // comparison sampling is outside this shader profile
+    state.filter=0x80;
+    state.comparison=9; // outside D3D11_COMPARISON_FUNC
     if (!SAMPLER(&state,other) || other) return 9;
+    state.comparison=1;
     if (SRV(image,&view_desc,view) || SRV(rt,0,other)) return 10;
     SLOT(describe,view,8)(view,&observed_view);
     if (observed_view.format!=28 || observed_view.dimension!=4 || observed_view.levels!=1) return 11;
@@ -98,12 +100,9 @@ int entry(u32 test) {
         if (other!=selected || type!=actual_type || skip!=actual_skip || !DROP(other)) return 18;
         SLOT(set_viewport,context,44)(context,1,&ports[pass]);
         // Deliberately invalid fetches must stop before any Metal command,
-        // including a clear. An unbound sampler is also outside this profile.
+        // including a clear. The fourth case uses a mapped dynamic texture.
         if (test>=1 && test<=4) {
-            if (test==4) {
-                object* empty=0;
-                SLOT(set,context,10)(context,1,1,&empty);
-            }
+            if (test==4 && !invalid_sample_texture(device,context,8,2,1)) return 25;
             SLOT(indexed,context,12)(context,test==1?7:6,1,test==2?-1:test==3?2:1);
             return 25;
         }

@@ -66,7 +66,7 @@ static const raw_view srv_raw={39,11,0,8,1},uav_raw={39,1,0,8,1};
 static const sampler repeat={0,1,3,3,0,1,1,{0},0,16},clamp={0,3,3,3,0,1,1,{0},0,16};
 static const viewport port={0,0,8,8,0,1};
 static object *device,*context,*vb,*ib,*vs,*ps,*cs,*inputs,*point,*edge,*c[6];
-static object *a,*b,*rt,*back,*rtv,*ta,*tb,*duplicate,*other,*none;
+static object *a,*b,*rt,*back,*rtv,*ta,*tb,*duplicate,*other;
 static object *p,*q,*r,*stage_buffer,*rp,*rq,*rr,*write;
 #define SET(api,n,o) SLOT(set,context,api)(context,n,1,&o)
 #define PS(o) SLOT(shader,device,15)(device,&palette.magic,palette.size,0,&o)
@@ -155,8 +155,7 @@ int entry(u32 test) {
     SLOT(target,context,33)(context,1,&rtv,0);
     SET(8,127,ta);
     if (test) {
-        if (test==1) SET(8,127,none);
-        if (test==2) SET(10,15,none);
+        if (test<=2 && !invalid_sample_texture(device,context,8,127,test==1)) return 11;
         if (test==3 && !mapped_constants_for_draw(device,context,16,13)) return 11;
         if (test==4) SET_U(8);
         if (test==5) SLOT(uav_set,context,68)(context,7,2,&write,0);

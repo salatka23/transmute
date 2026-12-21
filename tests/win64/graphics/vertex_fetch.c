@@ -131,8 +131,7 @@ int entry(u32 test) {
     if (test) {
         SLOT(bind,context,11)(context,sample_vs,0,0);
         SLOT(bind,context,9)(context,color_ps,0,0);
-        if (test==1) SET(25,2,&none);
-        if (test==2) SET(26,1,&none);
+        if (test<=2 && !invalid_sample_texture(device,context,25,2,test==1)) return 13;
         if (test==3) SET(25,128,&part);
         if (test==4) SET(26,16,&point);
         if (test==5) SET(7,14,&cb);

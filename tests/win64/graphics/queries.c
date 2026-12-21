@@ -79,10 +79,13 @@ static int capabilities(void) {
         (flags&0xe00440) || feature(device,2,pair,8) || pair[1]!=flags) return 0;
     if (feature(device,3,pair,8) || pair[1]!=0x80 ||
         format(device,87,&flags) || (flags&0xf220)!=0xf220 || (flags&2) ||
-        format(device,40,&flags) || flags!=0x10020 ||
+        format(device,40,&flags) || flags!=0x110020 ||
         format(device,57,&flags) || !(flags&4) || (flags&2) ||
-        format(device,71,&flags) || flags!=0x213a0 ||
-        format(device,70,&flags) || flags || !format(device,0,&flags) ||
+        // BC1 views are sampleable. Their typeless parent only exposes
+        // storage and casting. BC6H remains unsupported by this profile.
+        format(device,71,&flags) || flags!=0x1213a0 ||
+        format(device,70,&flags) || flags!=0x1210a0 ||
+        format(device,94,&flags) || flags || !format(device,0,&flags) ||
         !format(device,~0u,&flags) || !format(device,28,0)) return 0;
     if (quality(device,28,1,&n) || n!=1 || quality(device,28,4,&n) || n ||
         quality(device,40,1,&n) || n!=1 || !quality(device,28,0,&n)) return 0;

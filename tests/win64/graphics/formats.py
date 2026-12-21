@@ -16,7 +16,7 @@ for mode in ("jit", "interp"):
     with tempfile.TemporaryDirectory(dir=scratch) as root:
         home = str(Path(root).resolve())
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, TMPDIR=home)
-        for case in (0, *errors):
+        for case in (0, 3, *errors):
             start = time.perf_counter()
             run = subprocess.run(
                 [runner, "--engine", mode, "--stats", "--prefix", home, "--arg", str(case), fixture],
@@ -34,7 +34,8 @@ for mode in ("jit", "interp"):
                 assert run.returncode == 125 and not run.stdout and errors[case] in run.stderr, run
                 assert not any(stats[k] for k in ("metal_draws", "metal_commands", "readback_bytes")), stats
                 continue
-            assert run.returncode == 0 and run.stdout == b"D3D11 texture formats verified 16 encodings and 1245 texels\n", run
+            name = b"typeless textures" if case == 3 else b"texture formats"
+            assert run.returncode == 0 and run.stdout == b"D3D11 " + name + b" verified 16 encodings and 1245 texels\n", run
             assert stats["metal_draws"] == 35 and stats["metal_commands"] == 118, stats
             # Each 5x3 texture is copied back raw three times and decoded twice.
             # The final three draws check sRGB RGBA, sRGB BGRA, and RGBA16F.
@@ -43,5 +44,5 @@ for mode in ("jit", "interp"):
             assert stats["readback_bytes"] == expected and not stats["live_objects"], stats
             assert stats["metal_ns"] > 0 and not stats["exceptions"] and not stats["exit_code"], stats
             ops = stats["jit_instructions"] + stats["interpreted"]
-            print(f"{mode} draws=35 encodings=16 ops={ops} wall_ms={1000 * elapsed:.2f} "
+            print(f"{mode} typeless={case == 3} draws=35 encodings=16 ops={ops} wall_ms={1000 * elapsed:.2f} "
                   f"metal_ns={stats['metal_ns']} readback_bytes={stats['readback_bytes']}")

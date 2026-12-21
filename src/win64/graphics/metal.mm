@@ -53,6 +53,7 @@ std::uint32_t implicit_alpha(const std::array<Image,8>& textures, unsigned loads
         case Format::R16: case Format::Rg16:
         case Format::R16F: case Format::Rg16F:
         case Format::Bc4: case Format::Bc4Signed: case Format::Bc5: case Format::Bc5Signed:
+        case Format::R32U: case Format::R32I:
         case Format::R32F: case Format::Rg32F: case Format::Depth32: alpha |= 1u << i; break;
         default: break;
         }
@@ -73,21 +74,99 @@ std::optional<StageInfo> stage_info(const TextureBindings& input, const std::arr
     return info;
 }
 
-Format linear(Format format) {
-    if (format == Format::Rgba8Srgb) return Format::Rgba8;
-    if (format == Format::Bgra8Srgb) return Format::Bgra8;
-    return format;
+Format storage_family(Format format) {
+    switch (format) {
+    case Format::R32U: case Format::R32I: return Format::R32F;
+    case Format::Rgba8Srgb: return Format::Rgba8;
+    case Format::Bgra8Srgb: return Format::Bgra8;
+    case Format::R16F: return Format::R16;
+    case Format::Rg16F: return Format::Rg16;
+    case Format::Rgba16F: return Format::Rgba16;
+    case Format::Bc1Srgb: return Format::Bc1;
+    case Format::Bc2Srgb: return Format::Bc2;
+    case Format::Bc3Srgb: return Format::Bc3;
+    case Format::Bc4Signed: return Format::Bc4;
+    case Format::Bc5Signed: return Format::Bc5;
+    case Format::Bc7Srgb: return Format::Bc7;
+    default: return format;
+    }
+}
+
+bool supports_views(Format format) {
+    switch (storage_family(format)) {
+    case Format::Rgba8: case Format::Bgra8: case Format::R32F:
+    case Format::R16: case Format::Rg16: case Format::Rgba16: return true;
+    default: return compressed(format);
+    }
 }
 
 // Metal blits require matching formats. A view of the source using
 // the destination encoding performs a byte copy with no color transfer.
 id<MTLTexture> copy_source(const Image& dst, const Image& src) {
     if (src->format == dst->format) return src->object;
-    if (linear(src->format) != linear(dst->format))
+    if (storage_family(src->format) != storage_family(dst->format))
         throw std::invalid_argument("incompatible Metal texture encoding");
     auto view = [src->object newTextureViewWithPixelFormat:dst->object.pixelFormat];
     if (!view) throw std::runtime_error("Metal copy view unavailable");
     return view;
+}
+
+bool depth_transfer(const Image& dst, const Image& src) {
+    return (dst->format == Format::Depth32 && storage_family(src->format) == Format::R32F) ||
+           (src->format == Format::Depth32 && storage_family(dst->format) == Format::R32F);
+}
+
+// D3D11 permits whole-subresource copies across the R32_TYPELESS
+// family. Metal distinguishes color and depth planes. Use GPU-private
+// scratch in one blit encoder to preserve the raw bits in both directions.
+// A 64 KiB strip fits even the widest allowed 32-bit texture row.
+void copy_depth(id<MTLBlitCommandEncoder> blit, const Image& dst, ImageOrigin to,
+                const Image& src, ImageOrigin from, NSUInteger width, NSUInteger height) {
+    const NSUInteger row = (width*4 + 255) & ~NSUInteger{255};
+    const NSUInteger rows = std::min(height, NSUInteger{65536}/row);
+    auto scratch = [src->object.device newBufferWithLength:row*rows options:MTLResourceStorageModePrivate];
+    if (!scratch) throw std::bad_alloc();
+    for (NSUInteger y = 0; y < height; y += rows) {
+        const auto size = MTLSizeMake(width,std::min(rows,height-y),1);
+        [blit copyFromTexture:src->object sourceSlice:from.layer sourceLevel:from.level
+                 sourceOrigin:MTLOriginMake(from.x,from.y+y,0) sourceSize:size
+                     toBuffer:scratch destinationOffset:0 destinationBytesPerRow:row
+              destinationBytesPerImage:row*size.height];
+        [blit copyFromBuffer:scratch sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row*size.height
+                  sourceSize:size toTexture:dst->object destinationSlice:to.layer destinationLevel:to.level
+            destinationOrigin:MTLOriginMake(to.x,to.y+y,0)];
+    }
+}
+
+// M1 supports atomic operations on device pointers. Linearize only
+// the R32 mip views touched by atomics, retaining their true bounds.
+// Both blits and the compute pass execute in one ordered command buffer.
+struct AtomicPlane {
+    id<MTLBuffer> data;
+    NSUInteger pitch{};
+};
+using AtomicPlanes = std::array<AtomicPlane,8>;
+void transfer_planes(id<MTLCommandBuffer> commands, const ComputeResources& resources,
+                     const AtomicPlanes& planes, bool to_buffer) {
+    auto blit = [commands blitCommandEncoder];
+    if (!blit) throw std::runtime_error("Metal atomic texture blit unavailable");
+    for (unsigned i = 0; i < planes.size(); ++i) {
+        const auto& plane = planes[i];
+        if (!plane.data) continue;
+        const auto texture = resources.outputs[i]->object;
+        const auto size = MTLSizeMake(texture.width,texture.height,1);
+        const auto origin = MTLOriginMake(0,0,0);
+        if (to_buffer) {
+            [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                         toBuffer:plane.data destinationOffset:0 destinationBytesPerRow:plane.pitch
+                  destinationBytesPerImage:plane.data.length];
+        } else {
+            [blit copyFromBuffer:plane.data sourceOffset:0 sourceBytesPerRow:plane.pitch
+             sourceBytesPerImage:plane.data.length sourceSize:size toTexture:texture
+                destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+        }
+    }
+    [blit endEncoding];
 }
 
 MTLPixelFormat pixel_format(Format format) {
@@ -106,6 +185,10 @@ MTLPixelFormat pixel_format(Format format) {
     case Format::Rg16F: return MTLPixelFormatRG16Float;
     case Format::Rgba16F: return MTLPixelFormatRGBA16Float;
     case Format::R32F: return MTLPixelFormatR32Float;
+    case Format::R32U: return MTLPixelFormatR32Uint;
+    case Format::R32I: return MTLPixelFormatR32Sint;
+    case Format::Rgba8U: return MTLPixelFormatRGBA8Uint;
+    case Format::Rgba8I: return MTLPixelFormatRGBA8Sint;
     case Format::Rg32F: return MTLPixelFormatRG32Float;
     case Format::Rgba32F: return MTLPixelFormatRGBA32Float;
     case Format::Depth32: return MTLPixelFormatDepth32Float;
@@ -285,8 +368,7 @@ Image Queue::texture(unsigned width, unsigned height, Format format, bool render
             desc.usage = render_target ? MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead
                                        : MTLTextureUsageShaderRead;
             if (writable) desc.usage |= MTLTextureUsageShaderWrite;
-            if (linear(format) == Format::Rgba8 || linear(format) == Format::Bgra8)
-                desc.usage |= MTLTextureUsagePixelFormatView;
+            if (supports_views(format)) desc.usage |= MTLTextureUsagePixelFormatView;
         }
         auto image = std::make_shared<Texture>();
         image->object = [impl_->device newTextureWithDescriptor:desc];
@@ -306,7 +388,8 @@ Image Queue::view(const Image& image, unsigned first_level, unsigned levels,
         (cube && (first_layer%6 || layers%6 || image->object.width != image->object.height)))
         throw std::invalid_argument("invalid Metal texture view");
     const auto encoding = format.value_or(image->format);
-    if (linear(encoding) != linear(image->format)) throw std::invalid_argument("incompatible Metal texture view");
+    if (storage_family(encoding) != storage_family(image->format))
+        throw std::invalid_argument("incompatible Metal texture view");
     // Cube resources retain their 2D array storage so D3D subresource
     // transfers and planar views can address individual faces.
     auto type = cube ? (array ? MTLTextureTypeCubeArray : MTLTextureTypeCube)
@@ -383,7 +466,15 @@ std::uint64_t Queue::copy(const Image& dst, const Image& src) {
         auto commands = [impl_->commands commandBuffer];
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
-        [blit copyFromTexture:copy_source(dst,src) toTexture:dst->object];
+        if (depth_transfer(dst,src)) {
+            for (unsigned layer = 0; layer < src->object.arrayLength; ++layer) {
+                for (unsigned level = 0; level < src->object.mipmapLevelCount; ++level) {
+                    const ImageOrigin origin{level,layer,0,0};
+                    copy_depth(blit,dst,origin,src,origin,std::max<NSUInteger>(1,src->object.width >> level),
+                               std::max<NSUInteger>(1,src->object.height >> level));
+                }
+            }
+        } else [blit copyFromTexture:copy_source(dst,src) toTexture:dst->object];
         [blit endEncoding];
         return complete(commands);
     }
@@ -406,10 +497,13 @@ std::uint64_t Queue::copy_region(const Image& dst, ImageOrigin to, const Image& 
         auto commands = [impl_->commands commandBuffer];
         auto blit = [commands blitCommandEncoder];
         if (!blit) throw std::runtime_error("Metal blit encoder unavailable");
-        [blit copyFromTexture:copy_source(dst,src) sourceSlice:from.layer sourceLevel:from.level
-                 sourceOrigin:MTLOriginMake(from.x,from.y,0) sourceSize:MTLSizeMake(width,height,1)
-                    toTexture:dst->object destinationSlice:to.layer destinationLevel:to.level
-            destinationOrigin:MTLOriginMake(to.x,to.y,0)];
+        if (depth_transfer(dst,src)) copy_depth(blit,dst,to,src,from,width,height);
+        else {
+            [blit copyFromTexture:copy_source(dst,src) sourceSlice:from.layer sourceLevel:from.level
+                     sourceOrigin:MTLOriginMake(from.x,from.y,0) sourceSize:MTLSizeMake(width,height,1)
+                        toTexture:dst->object destinationSlice:to.layer destinationLevel:to.level
+                destinationOrigin:MTLOriginMake(to.x,to.y,0)];
+        }
         [blit endEncoding];
         return complete(commands);
     }
@@ -497,7 +591,7 @@ void Queue::update_buffer(const Vertices& buffer, unsigned offset, std::span<con
 }
 
 Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, Address w,
-                        bool mip_linear, float minimum, float maximum) {
+                        bool mip_linear, float minimum, float maximum, Compare compare) {
     auto mode = [](Address address) {
         switch (address) {
         case Address::Repeat: return MTLSamplerAddressModeRepeat;
@@ -509,6 +603,7 @@ Sampling Queue::sampler(bool min_linear, bool mag_linear, Address u, Address v, 
     @autoreleasepool {
         auto* desc = [[MTLSamplerDescriptor alloc] init];
         desc.normalizedCoordinates = YES;
+        desc.compareFunction = comparison(compare);
         desc.sAddressMode = mode(u);
         desc.tAddressMode = mode(v);
         desc.rAddressMode = mode(w);
@@ -553,7 +648,28 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
         has_storage = true;
     }
     @autoreleasepool {
+        AtomicPlanes planes{};
+        NSUInteger remaining = 512u << 20;
+        for (unsigned i = 0; i < planes.size(); ++i) {
+            if (!(resources.texture_atomics & (1u << i))) continue;
+            const auto& image = resources.outputs[i];
+            if (!image || (image->format != Format::R32I && image->format != Format::R32U) ||
+                image->object.textureType != MTLTextureType2D || image->object.mipmapLevelCount != 1 ||
+                resources.storage[i+8].buffer)
+                throw std::invalid_argument("invalid Metal atomic texture view");
+            auto& plane = planes[i];
+            const auto width = image->object.width, height = image->object.height;
+            plane.pitch = (4*width + 255) & ~NSUInteger{255};
+            const auto size = height*plane.pitch;
+            if (size > remaining || size > impl_->device.maxBufferLength) throw std::bad_alloc();
+            remaining -= size;
+            plane.data = [impl_->device newBufferWithLength:size options:MTLResourceStorageModePrivate];
+            if (!plane.data) throw std::bad_alloc();
+            bounds[i+8] = {unsigned(width),unsigned(height),unsigned(plane.pitch/4),0};
+            has_storage = true;
+        }
         auto commands = [impl_->commands commandBuffer];
+        if (resources.texture_atomics) transfer_planes(commands,resources,planes,true);
         auto encoder = [commands computeCommandEncoder];
         if (!encoder) throw std::runtime_error("Metal compute encoder unavailable");
         [encoder setComputePipelineState:shader->compute];
@@ -562,7 +678,8 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
         // SRV and UAV registers use separate Metal texture ranges.
         for (unsigned i = 0; i < resources.input.textures.size(); ++i) {
             if (const auto& texture = resources.input.textures[i]) [encoder setTexture:texture->object atIndex:i];
-            if (const auto& output = resources.outputs[i]) [encoder setTexture:output->object atIndex:i+8];
+            if (planes[i].data) [encoder setBuffer:planes[i].data offset:0 atIndex:17+i];
+            else if (const auto& output = resources.outputs[i]) [encoder setTexture:output->object atIndex:i+8];
             if (const auto& sampler = resources.input.samplers[i]) [encoder setSamplerState:sampler->object atIndex:i];
             if (const auto& buffer = resources.constants[i]) [encoder setBuffer:buffer->object offset:0 atIndex:i+1];
         }
@@ -579,6 +696,7 @@ std::uint64_t Queue::dispatch(const Shader& shader, const ComputeResources& reso
                                      threadsPerThreadgroup:threads];
         } else [encoder dispatchThreadgroups:MTLSizeMake(gx,gy,gz) threadsPerThreadgroup:threads];
         [encoder endEncoding];
+        if (resources.texture_atomics) transfer_planes(commands,resources,planes,false);
         return complete(commands);
     }
 }

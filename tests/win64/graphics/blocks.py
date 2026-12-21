@@ -20,7 +20,7 @@ for mode in ("jit", "interp"):
     with tempfile.TemporaryDirectory(dir=scratch) as root:
         home = str(Path(root).resolve())
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, TMPDIR=home)
-        for case in (0, 7, *errors):
+        for case in (0, 8, 7, *errors):
             start = time.perf_counter()
             run = subprocess.run(
                 [runner, "--engine", mode, "--stats", "--prefix", home, "--arg", str(case), fixture],
@@ -45,7 +45,8 @@ for mode in ("jit", "interp"):
                 assert stats["metal_draws"] == 4 and stats["metal_commands"] == 10, stats
                 assert stats["readback_bytes"] == 176 + 256 * 4, stats
                 continue
-            assert run.stdout == b"DXBC block compression verified 3072 pixels and 1760 source bytes\n", run
+            name = b"typeless blocks" if case == 8 else b"block compression"
+            assert run.stdout == b"DXBC " + name + b" verified 3072 pixels and 1760 source bytes\n", run
             assert stats["metal_draws"] == 48 and stats["metal_commands"] == 120, stats
             # 8x8, 4x4, 2x2 and 1x1 occupy 4+1+1+1 blocks. Also read
             # a second 8x8 image after copying a single block. Four
@@ -53,5 +54,5 @@ for mode in ("jit", "interp"):
             packed = (4 + 1 + 1 + 1 + 4) * (4 * 8 + 8 * 16)
             assert stats["readback_bytes"] == packed + 3072 * 4, stats
             ops = stats["jit_instructions"] + stats["interpreted"]
-            print(f"{mode} draws=48 ops={ops} wall_ms={1000 * elapsed:.2f} "
+            print(f"{mode} typeless={case == 8} draws=48 ops={ops} wall_ms={1000 * elapsed:.2f} "
                   f"metal_ns={stats['metal_ns']} readback_bytes={stats['readback_bytes']}")

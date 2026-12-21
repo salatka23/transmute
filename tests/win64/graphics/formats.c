@@ -38,6 +38,10 @@ static const encoding formats[]={
     {11,8,{0x80804040,0x8080bfbf},{WHITE,WHITE},0x80bf8040,WHITE},
     {24,4,{257u|(513u<<10)|(767u<<20)|(2u<<30)},{WHITE},0xaabf8040,WHITE}
 };
+// DXGI typeless parent for each of the independently encoded test
+// vectors. Binary16 and UNORM16 views share the same family per width.
+static const u32 storage[]={60,48,27,90,27,90,53,33,9,39,15,1,53,33,9,23};
+_Static_assert(sizeof(storage)/sizeof(*storage)==sizeof(formats)/sizeof(*formats),"parent count");
 static const sampler nearest={0,3,3,3,0,1,1,{0},0,16};
 static const viewport port={0,0,5,3,0,1};
 static const box patch={2,1,0,5,3,1};
@@ -104,9 +108,22 @@ static int exercise(const encoding* e,u32 test) {
     initial init={padded,pitch};
     raw(e,0,padded,pitch,1);
     if (SLOT(check_format,device,29)(device,e->id,&flags) || (flags&0x24220)!=0x24220) return 1;
-    if (TEXTURE(dyn,&init,image) || TEXTURE(staging_desc,0,staging) || SRV(image,0,view)) return 2;
+    srv typed={e->id,4,0,1};
+    if (test==3) {
+        dyn.format=plain.format=storage[e-formats];
+        if (SLOT(check_format,device,29)(device,dyn.format,&flags) ||
+            (flags&0x100020)!=0x100020 || (flags&0xc300)) return 1;
+    }
+    if (TEXTURE(dyn,&init,image) || TEXTURE(staging_desc,0,staging) ||
+        SRV(image,test==3 ? &typed : 0,view)) return 2;
     SLOT(describe,image,10)(image,&observed);
-    if (observed.format!=e->id || observed.cpu!=0x10000 || observed.usage!=2) return 3;
+    if (observed.format!=dyn.format || observed.cpu!=0x10000 || observed.usage!=2) return 3;
+    if (test==3) {
+        srv bad={dyn.format,4,0,1},actual;
+        if (!SRV(image,0,other) || other || !SRV(image,&bad,other) || other) return 3;
+        SLOT(describe,view,8)(view,&actual);
+        if (actual.format!=e->id || actual.dimension!=4 || actual.levels!=1) return 3;
+    }
     init.pitch=5*e->bytes-1;
     if (!TEXTURE(dyn,&init,other) || other || !MAP(image,1,m) || !MAP(image,5,m) ||
         !SLOT(map_fn,context,14)(context,image,0,4,0x100000,&m) ||
@@ -201,5 +218,6 @@ int entry(u32 test) {
     SLOT(reset,context,110)(context);
     if (DROP(vb) || DROP(ib) || DROP(inputs) || DROP(vs) || DROP(ps) || DROP(point) ||
         DROP(rtv) || DROP(result) || DROP(stage) || DROP(context) || DROP(device)) return 223;
+    if (test==3) return PRINT("D3D11 typeless textures verified 16 encodings and 1245 texels\n") ? 0 : 224;
     return PRINT("D3D11 texture formats verified 16 encodings and 1245 texels\n") ? 0 : 224;
 }

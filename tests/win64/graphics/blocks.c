@@ -8,6 +8,8 @@ typedef void (*update)(object*,object*,u32,const box*,const void*,u32,u32);
 typedef void (*copy_region)(object*,object*,u32,u32,u32,u32,object*,u32,const box*);
 typedef u32 (*check_format)(object*,u32,u32*);
 static const u32 formats[]={71,72,74,75,77,78,80,81,83,84,98,99};
+static const u32 parents[]={70,70,73,73,76,76,79,79,82,82,97,97};
+_Static_assert(sizeof(parents)==sizeof(formats),"BC typeless parents");
 static const u32 linear[]={0,13,55,134};
 static u8 source[4][70],patch[16];
 static int wide_bc3;
@@ -152,12 +154,17 @@ static int sample_image(object* image,u32 fmt,u32 level) {
     return !DROP(view);
 }
 
-static int exercise(u32 fmt,u32 test) {
+static int exercise(u32 fmt,u32 parent,u32 test) {
     u32 bytes=small(fmt)?8:16;
     object *image,*read;
     texture desc={8,8,4,1,fmt,1,0,0,8},staging={8,8,4,1,fmt,1,0,3,0,0x20000};
     u32 flags=0;
     if (SLOT(check_format,device,29)(device,fmt,&flags) || (flags&0x1320)!=0x1320 || (flags&0x200e000)) return 1;
+    if (test==8) {
+        desc.format=parent;
+        if (SLOT(check_format,device,29)(device,parent,&flags) ||
+            (flags&0x100020)!=0x100020 || (flags&0xc300)) return 1;
+    }
     desc.width=10;
     if (!TEXTURE(desc,0,other) || other) return 2;
     desc.width=8; desc.bind=0x28;
@@ -177,6 +184,10 @@ static int exercise(u32 fmt,u32 test) {
     if (!TEXTURE(desc,mip_data,other) || other) return 4;
     mip_data[3].pitch=bytes;
     if (TEXTURE(desc,mip_data,image) || TEXTURE(staging,0,read)) return 5;
+    if (test==8) {
+        srv bad={parent,4,0,4};
+        if (!SRV(image,0,other) || other || !SRV(image,&bad,other) || other) return 5;
+    }
     if (test==1) UPDATE(&bad_rect,bytes);
     if (test==2) UPDATE(&bottom_right,bytes-1);
     if (test==3) REGION(2,0,&bottom_right);
@@ -215,12 +226,13 @@ int entry(u32 test) {
     wide_bc3=test==7;
     for (u32 i=0;i<sizeof(formats)/sizeof(*formats);++i) {
         if (wide_bc3 && formats[i]!=77) continue;
-        int failure=exercise(formats[i],test);
+        int failure=exercise(formats[i],parents[i],test);
         if (failure) return 10+15*i+failure;
     }
     SLOT(reset,context,110)(context);
     if (DROP(vb) || DROP(ib) || DROP(inputs) || DROP(vs) || DROP(ps) || DROP(point) ||
         DROP(rtv) || DROP(rt) || DROP(back) || DROP(context) || DROP(device)) return 195;
     if (wide_bc3) return PRINT("BC3 wide ramp verified 256 samples and 176 source bytes\n") ? 0 : 196;
+    if (test==8) return PRINT("DXBC typeless blocks verified 3072 pixels and 1760 source bytes\n") ? 0 : 196;
     return PRINT("DXBC block compression verified 3072 pixels and 1760 source bytes\n") ? 0 : 196;
 }

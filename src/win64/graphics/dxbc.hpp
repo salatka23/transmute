@@ -11,6 +11,7 @@
 namespace transmute::win64::dxbc {
 
 enum class Stage { Vertex, Pixel, Compute };
+enum class Component : std::uint8_t { Float, Unorm, Uint, Sint };
 struct Semantic {
     std::string name;
     unsigned index{}, reg{}, system{}, mask{};
@@ -29,9 +30,11 @@ struct Program {
     // do not occupy a physical binding.
     std::array<std::uint8_t,8> resource_slots{}, sampler_slots{}, constant_slots{};
     std::uint8_t textures{}, samplers{}, array_textures{}, cube_textures{}, loads{};
+    std::uint8_t comparison_textures{}, comparison_samplers{};
     bool generated_ids{}, model5{};
-    // Shader Model 5 typed stores and declared local workgroup size.
-    std::uint8_t stores{}, unorm_stores{};
+    // Typed srv/uav registers carry the bit interpretation of each lane.
+    std::array<Component,8> srv_types{}, uav_types{};
+    std::uint8_t stores{}, uav_loads{}, texture_atomics{};
     std::array<unsigned,3> threads{};
     std::array<BufferType,8> buffer_inputs{}, buffer_outputs{};
     // Highest referenced float4 index plus one, separately for each stage.

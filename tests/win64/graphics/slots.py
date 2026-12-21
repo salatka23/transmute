@@ -9,8 +9,8 @@ import time
 
 runner, fixture, scratch = map(Path, sys.argv[1:])
 errors = {
-    1: b"D3D11 unbound pixel texture t127",
-    2: b"D3D11 unbound pixel sampler s15",
+    1: b"D3D11 mapped pixel texture t127",
+    2: b"D3D11 texture dimension mismatch",
     3: b"D3D11 mapped PS constant buffer b13",
     4: b"D3D11 shader input slot out of range",
     5: b"D3D11 shader input slot out of range",
