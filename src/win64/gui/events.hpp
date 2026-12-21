@@ -8,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace transmute::win64::events {
@@ -173,8 +174,143 @@ struct Keyboard {
         return 0;
     }
 
+    // VkKeyScan: the virtual key in the low byte, shift state above
+    // (1 Shift, 2 Ctrl, 4 Alt); 0xffff when no key produces the character.
+    static Va scan_character(char16_t ch) {
+        constexpr std::uint8_t states[]{0, 1, 2, 3};
+        for (auto state : states) {
+            State keys{};
+            if (state & 1) keys[0x10] = 128;
+            if (state & 2) keys[0x11] = 128;
+            for (Word key = 1; key < 0xff; ++key) {
+                if (key >= 0x60 && key <= 0x6f) continue; // the keypad duplicates main keys
+                if (character(key, keys) == ch) return key | Word(state) << 8;
+            }
+        }
+        return 0xffff;
+    }
+
+    // GetKeyNameText: the lParam scan code (bits 16-23), extended flag
+    // (bit 24) and "do not care" flag (bit 25) for left and right keys.
+    static std::u16string key_name(Word bits) {
+        const Word scan = (bits >> 16) & 0xff;
+        const bool extended_key = bits & (1u << 24), any_side = bits & (1u << 25);
+        if (extended_key) {
+            switch (scan) {
+            case 0x1c: return u"Num Enter";
+            case 0x1d: return any_side ? u"Ctrl" : u"Right Ctrl";
+            case 0x35: return u"Num /";
+            case 0x37: return u"Prnt Scrn";
+            case 0x38: return any_side ? u"Alt" : u"Right Alt";
+            case 0x45: return u"Num Lock";
+            case 0x47: return u"Home";
+            case 0x48: return u"Up";
+            case 0x49: return u"Page Up";
+            case 0x4b: return u"Left";
+            case 0x4d: return u"Right";
+            case 0x4f: return u"End";
+            case 0x50: return u"Down";
+            case 0x51: return u"Page Down";
+            case 0x52: return u"Insert";
+            case 0x53: return u"Delete";
+            case 0x5b: return u"Left Windows";
+            case 0x5c: return u"Right Windows";
+            case 0x5d: return u"Application";
+            default: return {};
+            }
+        }
+        switch (scan) {
+        case 0x01: return u"Esc";
+        case 0x0e: return u"Backspace";
+        case 0x0f: return u"Tab";
+        case 0x1c: return u"Enter";
+        case 0x1d: return u"Ctrl";
+        case 0x2a: return u"Shift";
+        case 0x36: return any_side ? u"Shift" : u"Right Shift";
+        case 0x37: return u"Num *";
+        case 0x38: return u"Alt";
+        case 0x39: return u"Space";
+        case 0x3a: return u"Caps Lock";
+        case 0x45: return u"Pause";
+        case 0x46: return u"Scroll Lock";
+        case 0x47: return u"Num 7";
+        case 0x48: return u"Num 8";
+        case 0x49: return u"Num 9";
+        case 0x4a: return u"Num -";
+        case 0x4b: return u"Num 4";
+        case 0x4c: return u"Num 5";
+        case 0x4d: return u"Num 6";
+        case 0x4e: return u"Num +";
+        case 0x4f: return u"Num 1";
+        case 0x50: return u"Num 2";
+        case 0x51: return u"Num 3";
+        case 0x52: return u"Num 0";
+        case 0x53: return u"Num Del";
+        default: break;
+        }
+        const Word key = scan < std::size(basic) ? basic[scan] : 0;
+        if (key >= 0x70 && key <= 0x7b) {
+            std::u16string name = u"F";
+            if (key - 0x70 + 1 >= 10) name += u'1';
+            name += char16_t(u'0' + (key - 0x70 + 1) % 10);
+            return name;
+        }
+        if (auto ch = character(key, {})) {
+            auto value = *ch;
+            if (value >= u'a' && value <= u'z') value -= 32;
+            return std::u16string(1, value);
+        }
+        return {};
+    }
+
     static Va layout(std::string_view name, Call& c) {
         if (name == "GetKeyboardLayout") return us;
+        if (name.starts_with("VkKeyScan")) {
+            const auto ch = name.ends_with('A') ? char16_t(c.arg(0) & 0xff) : char16_t(c.arg(0));
+            return name.ends_with('A') && ch >= 0x80 ? 0xffff : scan_character(ch);
+        }
+        if (name.starts_with("GetKeyNameText")) {
+            const auto text = key_name(Word(c.arg(0)));
+            const int size = int(c.arg(2));
+            if (size <= 0 || !c.arg(1)) return 0;
+            const auto length = std::min<std::size_t>(text.size(), std::size_t(size - 1));
+            if (name.ends_with('W')) {
+                c.memory.write(c.arg(1), text.data(), length * 2);
+                c.memory.write<char16_t>(c.arg(1) + length * 2, 0);
+            } else {
+                for (std::size_t i = 0; i < length; ++i) c.memory.write<char>(c.arg(1) + i, char(text[i]));
+                c.memory.write<char>(c.arg(1) + length, 0);
+            }
+            if (text.empty()) c.error(0);
+            return length;
+        }
+        if (name == "GetKeyboardLayoutNameA") {
+            if (!c.arg(0)) return 0;
+            c.memory.write(c.arg(0), "00000409", 9);
+            return 1;
+        }
+        if (name.starts_with("LoadKeyboardLayout")) {
+            // Only the US English layout (KLID 00000409) is installed.
+            std::u16string id;
+            if (name.ends_with('W')) id = c.wide(c.arg(0), 16);
+            else for (char ch : c.narrow(c.arg(0), 16)) id += char16_t(ch);
+            Word value = 0;
+            if (id.size() != 8) { c.error(87); return 0; }
+            for (auto ch : id) {
+                const int digit = ch >= u'0' && ch <= u'9' ? ch - u'0' : ch >= u'a' && ch <= u'f' ? ch - u'a' + 10 :
+                                  ch >= u'A' && ch <= u'F' ? ch - u'A' + 10 : -1;
+                if (digit < 0) { c.error(87); return 0; }
+                value = value << 4 | Word(digit);
+            }
+            if (value != 0x409) { c.error(2); return 0; }
+            return us;
+        }
+        if (name == "ActivateKeyboardLayout") {
+            // HKL_PREV (0), HKL_NEXT (1) and the US layout itself all select
+            // the single layout; the previous layout is returned.
+            if (c.arg(0) > 1 && c.arg(0) != us && Word(c.arg(0)) != 0x0409) { c.error(87); return 0; }
+            return us;
+        }
         if (name == "GetKeyboardLayoutList") {
             if (int(c.arg(0)) < 0 || (c.arg(0) && !c.arg(1))) return 0;
             if (c.arg(0)) c.memory.write(c.arg(1), us);

@@ -536,6 +536,7 @@ Menus::Menus(ResourceApi* api) : impl_(std::make_unique<Impl>(api)) {}
 Menus::~Menus() = default;
 
 bool Menus::contains(Va menu) const { return impl_->menus.contains(menu); }
+std::size_t Menus::count() const { return impl_->menus.size(); }
 
 bool Menus::destroy(Va menu) {
     if (!contains(menu)) return false;

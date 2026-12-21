@@ -24,6 +24,9 @@ inline constexpr offscreen::Rect work_area(offscreen::Rect bounds) {
 }
 
 unsigned color(unsigned index);
+// SetSysColors and SetCaretBlinkTime change the session-wide values.
+void set_color(unsigned index, unsigned value);
+void set_caret_blink(unsigned milliseconds);
 unsigned device_caps(int index, offscreen::Rect bounds = screen);
 bool supports(std::string_view name);
 std::optional<Va> dispatch(std::string_view name, Call& call, offscreen::Rect bounds = screen);

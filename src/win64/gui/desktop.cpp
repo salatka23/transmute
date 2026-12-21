@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 
 namespace transmute::win64::desktop {
@@ -192,7 +193,12 @@ Va rectangle(std::string_view name, Call& c) {
 
 } // namespace
 
+std::array<std::atomic<unsigned>, color_count> overrides{};  // value + 1, 0 = default
+std::atomic<unsigned> caret_blink{530};
+
 unsigned color(unsigned index) {
+    if (index < color_count)
+        if (auto value = overrides[index].load()) return value - 1;
     // COLORREF palette used by both GetSysColor and virtual system brushes.
     constexpr unsigned colors[color_count]{
         0xc8c8c8, 0x000000, 0xd1b499, 0xdbcdbf, 0xf0f0f0, 0xffffff, 0x646464, 0, 0, 0,
@@ -202,6 +208,12 @@ unsigned color(unsigned index) {
     };
     return index < color_count ? colors[index] : 0;
 }
+
+void set_color(unsigned index, unsigned value) {
+    if (index < color_count) overrides[index] = value + 1;
+}
+
+void set_caret_blink(unsigned milliseconds) { caret_blink = milliseconds; }
 
 unsigned device_caps(int index, Rect bounds) {
     switch (index) {
@@ -248,7 +260,7 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
     }
     if (name == "GetDpiForSystem") return dpi;
     if (name == "GetDoubleClickTime") return 500;
-    if (name == "GetCaretBlinkTime") return 530;
+    if (name == "GetCaretBlinkTime") return caret_blink.load();
     if (name == "GetSysColor") return color(Word(c.arg(0)));
     if (name == "GetSysColorBrush") return Word(c.arg(0)) < color_count ? brush_base + c.arg(0) : 0;
     if (name == "MonitorFromPoint") {

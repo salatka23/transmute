@@ -28,6 +28,8 @@
 #include "win64/gui/file_dialog.hpp"
 #include "win64/gui/regions.hpp"
 #include "win64/gui/spooler.hpp"
+#include "win64/gui/characters.hpp"
+#include "win64/gui/stations.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -238,6 +240,9 @@ struct Window {
     }
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
+    bool hidden_by_owner{};      // ShowOwnedPopups(owner, FALSE) hid it
+    std::optional<Word> touch;   // RegisterTouchWindow flags
+    Word affinity{};             // SetWindowDisplayAffinity
 
     void invalidate(Rect rect, bool clear) {
         rect = intersection(area, rect);
@@ -382,6 +387,9 @@ struct Gui::Impl {
     std::optional<Rect> pointer_limit;
     bool cursor_shown{true};
     Word mouse_buttons{};
+    Word last_input{now_ms()};   // GetLastInputInfo: the latest queued input
+    Word default_layout{};       // SetProcessDefaultLayout
+    std::set<Va> notifications;  // device and power-setting registrations
     // QS_* classes posted since the last GetQueueStatus, GetMessage or
     // PeekMessage (guarded by queue_mutex), and the level-triggered paint,
     // timer and script classes reported by the last GetQueueStatus.
@@ -721,10 +729,10 @@ struct Gui::Impl {
         return 1;
     }
 
-    Va from_point(Call& c, bool child) {
+    Va from_point(Call& c, bool child, std::optional<Word> fixed = {}) {
         const auto point = c.arg(child ? 1 : 0);
         auto parent = child ? c.arg(0) : 0;
-        auto flags = child ? Word(c.arg(2)) : 3;
+        auto flags = fixed ? *fixed : child ? Word(c.arg(2)) : 3;
         int x = int(point), y = int(point >> 32);
         if (child && parent == desktop::window) {
             if (!screen_bounds().contains(x, y)) return 0;
@@ -3028,6 +3036,7 @@ struct Gui::Impl {
 
     // SendInput, keybd_event and mouse_event inject into the GUI queue.
     void inject_key(Word vk, Word scan, Word flags) {
+        last_input = now_ms();
         auto win = window(focus);
         if (!win || win->destroying) win = window(active_window);
         if (!win || win->destroying) return;
@@ -3049,6 +3058,7 @@ struct Gui::Impl {
     }
 
     void inject_mouse(int dx, int dy, Word data, Word flags) {
+        last_input = now_ms();
         if (flags & 1) { // MOUSEEVENTF_MOVE
             Point target{pointer.x + dx, pointer.y + dy};
             if (flags & 0x8000) { // MOUSEEVENTF_ABSOLUTE: 0..65535 over the primary screen
@@ -3430,6 +3440,7 @@ struct Gui::Impl {
                         if (copy_event(c,output,event,ansi && !found->ansi,remove,following)) ++next;
                     }
                     message_time = event.time;
+                    last_input = now_ms();
                     last_position = {event.x, event.y};
                     if (remove) {
                         keyboard.consume(event.id, event.w);
@@ -3451,6 +3462,7 @@ struct Gui::Impl {
                     if (!peek || (flags & 1)) win->internal_paint = false;
                     c.memory.write(output, event);
                     message_time = event.time;
+                    last_input = now_ms();
                     return 1;
                 }
             }
@@ -3636,6 +3648,254 @@ struct Gui::Impl {
                 desktop_dc->area.right, desktop_dc->area.bottom, nullptr, 0, 0, true);
         }
         return desktop_dc;
+    }
+
+    Va gdi_object_count() const {
+        return Va(dcs.size() + brushes.size() + pens.size() + fonts.size() + shapes.size() + palettes.size() +
+                  patterns.size());
+    }
+
+    // Window queries, shell integration and input-state requests that
+    // need no further dispatch.
+    bool window_request(std::string_view name, Call& c, Va& result) {
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        if (name == "GetTopWindow") {
+            // The child at the top of the Z order, or the topmost
+            // top-level window for NULL or the desktop.
+            Va parent = c.arg(0) == desktop::window ? 0 : c.arg(0);
+            if (parent && !window(parent)) return failed(1400);
+            for (auto id : order) if (container(window(id)) == parent) return done(id);
+            return done(0);
+        }
+        if (name == "WindowFromDC") {
+            auto it = dcs.find(c.arg(0));
+            if (it == dcs.end() || !it->second.window) return done(0);
+            if (it->second.window == desktop_dc) return done(desktop::window);
+            return done(it->second.window->hwnd);
+        }
+        if (name == "GetShellWindow") return done(0); // no shell process runs on this desktop
+        if (name == "AllowSetForegroundWindow") return done(1); // the guest owns the foreground
+        if (name == "LockSetForegroundWindow") return done(1);
+        if (name == "GetMessageExtraInfo") return done(0); // scripted input carries no extra information
+        if (name == "SetMessageExtraInfo") return done(0);
+        if (name == "NotifyWinEvent") return done(0); // no accessibility clients listen
+        if (name == "BlockInput") return failed(5); // needs a high-integrity process
+        if (name == "ExitWindowsEx") return failed(Word(c.arg(0)) & 0xf ? 1314 : 5); // ERROR_PRIVILEGE_NOT_HELD
+        if (name == "WaitForInputIdle") return done(0); // WAIT_OBJECT_0
+        if (name == "GetProcessDefaultLayout") {
+            if (!c.arg(0)) return failed(87);
+            c.memory.write(c.arg(0), default_layout);
+            return done(1);
+        }
+        if (name == "SetProcessDefaultLayout") {
+            if (Word(c.arg(0)) & ~1u) return failed(87); // only LAYOUT_RTL
+            default_layout = Word(c.arg(0));
+            return done(1);
+        }
+        if (name == "GetLastInputInfo") {
+            if (!c.arg(0) || c.memory.read<Word>(c.arg(0)) != 8) return failed(87);
+            c.memory.write(c.arg(0) + 4, last_input);
+            return done(1);
+        }
+        if (name == "GetGuiResources") {
+            // GR_GDIOBJECTS 0, GR_USEROBJECTS 1, and their peaks 2 and 4.
+            const Word flags = Word(c.arg(1));
+            if (flags == 0 || flags == 2) return done(gdi_object_count());
+            if (flags == 1 || flags == 4) return done(windows.size() + menus.count());
+            return failed(87);
+        }
+        if (name == "SetCaretBlinkTime") {
+            if (!Word(c.arg(0))) return failed(87);
+            desktop::set_caret_blink(Word(c.arg(0)));
+            return done(1);
+        }
+        if (name == "SetSysColors") {
+            const int count = int(c.arg(0));
+            if (count < 0 || (count && (!c.arg(1) || !c.arg(2)))) return failed(87);
+            for (int i = 0; i < count; ++i) {
+                const Word index = c.memory.read<Word>(c.arg(1) + 4 * i);
+                if (index < desktop::color_count) desktop::set_color(index, c.memory.read<Word>(c.arg(2) + 4 * i) & 0xffffff);
+            }
+            // WM_SYSCOLORCHANGE reaches every top-level window, which repaints.
+            std::vector<Va> tops;
+            for (auto id : order) if (!container(window(id))) tops.push_back(id);
+            for (auto id : tops)
+                if (auto w = window(id)) {
+                    send(c, w, 0x15);
+                    if (auto again = window(id)) again->invalidate(again->area, true);
+                }
+            return done(1);
+        }
+        if (name == "GetGUIThreadInfo") {
+            // GUITHREADINFO: size, flags, six windows and the caret rectangle.
+            const Word thread = Word(c.arg(0));
+            if (!c.arg(1) || c.memory.read<Word>(c.arg(1)) != 72) return failed(87);
+            if (thread && thread != gui_thread.load() && thread != c.thread_id()) return failed(87);
+            struct { Word size, flags; Va active, focus, capture, menu, move, caret; Rect area; } info{};
+            info.size = 72;
+            info.active = active_window;
+            info.focus = focus;
+            info.capture = capture;
+            if (caret.owner && window(caret.owner)) {
+                info.caret = caret.owner;
+                info.area = {caret.x, caret.y, caret.x + caret.width, caret.y + caret.height};
+                if (!caret.hidden) info.flags |= 1; // GUI_CARETBLINKING
+            }
+            if (capture) info.flags |= 0; // no menu or move-size loop is running
+            c.memory.write(c.arg(1), info);
+            return done(1);
+        }
+        if (name == "RegisterDeviceNotificationW" || name == "RegisterDeviceNotificationA") {
+            // DEV_BROADCAST_HDR: size, device type. Interfaces (5) and
+            // handles (6) can be watched; no device arrives offscreen.
+            const Word flags = Word(c.arg(2));
+            if (!c.arg(0) || !c.arg(1) || (flags & ~5u)) return failed(87);
+            if (!(flags & 1) && !window(c.arg(0))) return failed(1400);
+            const Word type = c.memory.read<Word>(c.arg(1) + 4);
+            if (type != 5 && type != 6) return failed(13); // ERROR_INVALID_DATA
+            const auto id = handle();
+            notifications.insert(id);
+            return done(id);
+        }
+        if (name == "RegisterPowerSettingNotification") {
+            if (!c.arg(0) || !c.arg(1) || Word(c.arg(2)) > 1) return failed(87);
+            if (!Word(c.arg(2)) && !window(c.arg(0))) return failed(1400);
+            const auto id = handle();
+            notifications.insert(id);
+            return done(id);
+        }
+        if (name == "UnregisterDeviceNotification" || name == "UnregisterPowerSettingNotification")
+            return notifications.erase(c.arg(0)) ? done(1) : failed(6);
+        if (name == "GetTouchInputInfo" || name == "CloseTouchInputHandle") return failed(6); // no touch input exists
+        if (name == "WinHelpW" || name == "WinHelpA") {
+            // Windows Help (.hlp) is not installed. HELP_QUIT has nothing to close.
+            if (Word(c.arg(2)) == 2) return done(1);
+            return failed(2);
+        }
+        constexpr std::string_view per_window[]{
+            "GetWindowInfo", "RealGetWindowClassW", "RealGetWindowClassA", "ShowWindowAsync", "ShowOwnedPopups",
+            "IsHungAppWindow", "GetLayeredWindowAttributes", "RegisterTouchWindow", "UnregisterTouchWindow",
+            "IsTouchWindow", "SetWindowDisplayAffinity", "GetWindowDisplayAffinity", "DragDetect",
+            "EnumPropsW", "EnumPropsA", "EnumPropsExW", "EnumPropsExA"};
+        if (std::ranges::find(per_window, name) == std::end(per_window)) return false;
+        auto win = window(c.arg(0));
+        if (name == "IsHungAppWindow") return done(0);
+        if (!win) return failed(1400);
+        if (name == "GetWindowInfo") {
+            // WINDOWINFO; windows here have no non-client border.
+            if (!c.arg(1)) return failed(87);
+            struct { Word size; Rect window, client; Word style, extended, status, border_x, border_y;
+                     std::uint16_t type, version; } info{};
+            info.size = 60;
+            info.window = info.client = screen_rect(win);
+            info.style = win->style;
+            info.extended = win->extended;
+            info.status = root(win) == active_window ? 1 : 0; // WS_ACTIVECAPTION
+            info.type = std::uint16_t(win->atom);
+            info.version = 0x0400;
+            c.memory.write(c.arg(1), &info, 60);
+            return done(1);
+        }
+        if (name == "RealGetWindowClassW") return done(copy_text(c, c.arg(1), int(c.arg(2)), win->name));
+        if (name == "RealGetWindowClassA") return done(narrow_text(c, c.arg(1), int(c.arg(2)), win->name));
+        if (name == "ShowWindowAsync") {
+            display(c, win, Word(c.arg(1)));
+            return done(1);
+        }
+        if (name == "ShowOwnedPopups") {
+            std::vector<Va> owned;
+            for (auto id : order) {
+                auto w = window(id);
+                if (w->parent == win->hwnd && !(w->style & child_style)) owned.push_back(id);
+            }
+            for (auto id : owned) {
+                auto w = window(id);
+                if (!w) continue;
+                if (!c.arg(1) && (w->style & visible)) {
+                    w->hidden_by_owner = true;
+                    display(c, w, 0); // SW_HIDE
+                } else if (c.arg(1) && w->hidden_by_owner) {
+                    w->hidden_by_owner = false;
+                    display(c, w, 8); // SW_SHOWNA
+                }
+            }
+            return done(1);
+        }
+        if (name == "GetLayeredWindowAttributes") {
+            // Only after SetLayeredWindowAttributes on a layered window.
+            if (!(win->extended & 0x80000) || !win->theme.layer_flags) return failed(87);
+            if (c.arg(1)) c.memory.write(c.arg(1), win->theme.color_key);
+            if (c.arg(2)) c.memory.write<std::uint8_t>(c.arg(2), std::uint8_t(win->theme.alpha));
+            if (c.arg(3)) c.memory.write(c.arg(3), win->theme.layer_flags);
+            return done(1);
+        }
+        if (name == "RegisterTouchWindow") {
+            if (Word(c.arg(1)) & ~3u) return failed(87);
+            win->touch = Word(c.arg(1));
+            return done(1);
+        }
+        if (name == "UnregisterTouchWindow") {
+            win->touch.reset();
+            return done(1);
+        }
+        if (name == "IsTouchWindow") {
+            if (c.arg(1)) c.memory.write(c.arg(1), win->touch.value_or(0));
+            return done(win->touch.has_value());
+        }
+        if (name == "SetWindowDisplayAffinity") {
+            const Word affinity = Word(c.arg(1));
+            if ((affinity != 0 && affinity != 1 && affinity != 0x11) || (win->style & child_style)) return failed(87);
+            win->affinity = affinity;
+            return done(1);
+        }
+        if (name == "GetWindowDisplayAffinity") {
+            if (!c.arg(1)) return failed(87);
+            c.memory.write(c.arg(1), win->affinity);
+            return done(1);
+        }
+        if (name == "DragDetect") {
+            // A drag begins when queued input moves the pointer outside the
+            // SM_CXDRAG x SM_CYDRAG rectangle before the left button rises.
+            if (!(mouse_buttons & 1)) return done(0);
+            const auto start = c.arg(1);
+            const int x = int(start), y = int(start >> 32);
+            const auto origin = screen_rect(win);
+            for (const auto& m : queue) {
+                if (m.id == 0x202) return done(0);
+                if (m.id != 0x200) continue;
+                auto source = window(m.hwnd);
+                if (!source) continue;
+                const auto at = screen_rect(source);
+                const int px = std::int16_t(m.l & 0xffff) + at.left - origin.left;
+                const int py = std::int16_t((m.l >> 16) & 0xffff) + at.top - origin.top;
+                if (std::abs(px - x) > 4 || std::abs(py - y) > 4) return done(1);
+            }
+            return done(0);
+        }
+        // EnumProps(Ex): (hwnd, string, data[, lParam]) per property; the
+        // result is the last callback value, or -1 without properties.
+        const bool ex = name.starts_with("EnumPropsEx"), ansi = name.ends_with('A');
+        if (!c.arg(1)) return failed(87);
+        std::vector<std::pair<std::pair<Word, std::u16string>, Va>> entries(win->properties.begin(), win->properties.end());
+        if (entries.empty()) return done(Va(-1));
+        Va last = Va(-1);
+        Scratch scratch(c.memory);
+        for (auto& [key, data] : entries) {
+            Va label = key.first;
+            if (!key.first) {
+                label = scratch.address;
+                if (ansi) {
+                    std::string bytes;
+                    for (auto ch : key.second) bytes += char(ch < 0x80 ? ch : '?');
+                    c.memory.write(label, bytes.c_str(), bytes.size() + 1);
+                } else c.memory.write(label, key.second.c_str(), (key.second.size() + 1) * 2);
+            }
+            last = ex ? c.callback(c.arg(1), std::array<Va, 4>{win->hwnd, label, data, c.arg(2)})
+                      : c.callback(c.arg(1), std::array<Va, 3>{win->hwnd, label, data});
+            if (!Word(last) || !window(c.arg(0))) break;
+        }
+        return done(Word(last));
     }
 
     // The 20 static colours of the default and system palettes.
@@ -4630,6 +4890,8 @@ struct Gui::Impl {
         if (name=="PostMessageW" || name=="PostMessageA")
             return post(c,c.arg(0),Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
         if (auto spooled = spooler::dispatch(name, c)) return *spooled;
+        if (auto mapped = characters::dispatch(name, c)) return *mapped;
+        if (auto station = stations::dispatch(name, c)) return *station;
         if (offscreen::main_thread() && !gui_thread) gui_thread = c.thread_id();
         if (name=="PostThreadMessageW" || name=="PostThreadMessageA") {
             // Thread messages have no window. Only the GUI thread has a queue.
@@ -4816,7 +5078,9 @@ struct Gui::Impl {
             return 1;
         }
         if (name.starts_with("GetKeyboardLayout") || name.starts_with("MapVirtualKey") ||
-            name.starts_with("ToAscii") || name.starts_with("ToUnicode")) return keyboard.layout(name, c);
+            name.starts_with("ToAscii") || name.starts_with("ToUnicode") || name.starts_with("VkKeyScan") ||
+            name.starts_with("GetKeyNameText") || name.starts_with("LoadKeyboardLayout") ||
+            name == "ActivateKeyboardLayout") return keyboard.layout(name, c);
         if (name == "SetTimer") {
             if (c.arg(0) && !window(c.arg(0))) return fail(c, 1400);
             return timers.set(c.arg(0), c.arg(1), Word(c.arg(2)), c.arg(3));
@@ -5010,6 +5274,11 @@ struct Gui::Impl {
         if (name == "EnumWindows") return enumerate(c, false, 0, c.arg(0), c.arg(1));
         if (name == "WindowFromPoint" || name == "ChildWindowFromPointEx")
             return from_point(c, name == "ChildWindowFromPointEx");
+        // ChildWindowFromPoint considers hidden and disabled children;
+        // RealChildWindowFromPoint only visible ones.
+        if (name == "ChildWindowFromPoint") return from_point(c, true, 0u);
+        if (name == "RealChildWindowFromPoint") return from_point(c, true, 1u);
+        if (Va result; window_request(name, c, result)) return result;
         if (name == "GetActiveWindow" || name == "GetForegroundWindow") return active_window;
         if (name.ends_with("DeferWindowPos")) return defer(name, c);
         if (name == "TrackMouseEvent" || name == "_TrackMouseEvent") return track(c);
@@ -5381,6 +5650,19 @@ bool Gui::supports(std::string_view name) {
         "SelectPalette", "RealizePalette", "GetSystemPaletteEntries", "GetSystemPaletteUse", "SetSystemPaletteUse",
         "UpdateColors", "StartDocW", "StartDocA", "EndDoc", "StartPage", "EndPage", "AbortDoc", "SetAbortProc",
         "Escape", "ExtEscape", "PrintDlgW", "PrintDlgA", "PrintDlgExW", "PrintDlgExA", "PageSetupDlgW", "PageSetupDlgA",
+        "ChildWindowFromPoint", "RealChildWindowFromPoint", "GetTopWindow", "WindowFromDC", "GetShellWindow",
+        "AllowSetForegroundWindow", "LockSetForegroundWindow", "GetMessageExtraInfo", "SetMessageExtraInfo",
+        "NotifyWinEvent", "BlockInput", "ExitWindowsEx", "WaitForInputIdle", "GetProcessDefaultLayout",
+        "SetProcessDefaultLayout", "GetLastInputInfo", "GetGuiResources", "SetCaretBlinkTime", "SetSysColors",
+        "GetGUIThreadInfo", "RegisterDeviceNotificationW", "RegisterDeviceNotificationA",
+        "RegisterPowerSettingNotification", "UnregisterDeviceNotification", "UnregisterPowerSettingNotification",
+        "GetTouchInputInfo", "CloseTouchInputHandle", "WinHelpW", "WinHelpA", "GetWindowInfo",
+        "RealGetWindowClassW", "RealGetWindowClassA", "ShowWindowAsync", "ShowOwnedPopups", "IsHungAppWindow",
+        "GetLayeredWindowAttributes", "RegisterTouchWindow", "UnregisterTouchWindow", "IsTouchWindow",
+        "SetWindowDisplayAffinity", "GetWindowDisplayAffinity", "DragDetect", "EnumPropsW", "EnumPropsA",
+        "EnumPropsExW", "EnumPropsExA", "VkKeyScanW", "VkKeyScanA", "VkKeyScanExW", "VkKeyScanExA",
+        "GetKeyNameTextW", "GetKeyNameTextA", "GetKeyboardLayoutNameA", "LoadKeyboardLayoutW", "LoadKeyboardLayoutA",
+        "ActivateKeyboardLayout",
         "PostThreadMessageW", "PostThreadMessageA", "GetQueueStatus", "GetInputState", "ReplyMessage",
         "AttachThreadInput", "keybd_event", "mouse_event", "SendInput",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
@@ -5404,7 +5686,7 @@ bool Gui::supports(std::string_view name) {
         "SetBkMode", "SetBkColor", "GetTextExtentPoint32W", "TextOutW", "TextOutA",
         "ExtTextOutW", "ExtTextOutA", "DrawTextW", "DrawTextExW"
     };
-    return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || desktop::supports(name) ||
+    return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || characters::supports(name) || stations::supports(name) || desktop::supports(name) ||
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
            Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);
