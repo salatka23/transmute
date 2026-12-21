@@ -49,6 +49,7 @@ IMPORT int PageSetupDlgW(void*);
 IMPORT u32 CommDlgExtendedError(void);
 
 static const u16 display_name[] = {'D', 'I', 'S', 'P', 'L', 'A', 'Y', 0};
+static const u16 adapter_name[] = {'\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0};
 static const u16 printer_name[] = {'L', 'a', 's', 'e', 'r', 0};
 
 int entry(void) {
@@ -57,6 +58,9 @@ int entry(void) {
     if (!screen || GetObjectType(screen) != 3 || GetDeviceCaps(screen, 12) < 24) return 1; // BITSPIXEL
     handle info = CreateICW(display_name, 0, 0, 0);
     if (!info || !DeleteDC(info)) return 2;
+    // Monitor enumerators pass MONITORINFOEX.szDevice as the driver.
+    handle adapter = CreateDCW(adapter_name, 0, 0, 0);
+    if (!adapter || GetDeviceCaps(adapter, 12) < 24 || !DeleteDC(adapter)) return 2;
     SetLastError(0);
     if (CreateDCW(0, printer_name, 0, 0) || GetLastError() != 1801) return 3;
 

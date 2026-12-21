@@ -6910,7 +6910,10 @@ struct Gui::Impl {
                 return value;
             };
             const auto driver = text(0), device = text(1);
-            const bool display = driver == u"DISPLAY" || (driver.empty() && device == u"\\\\.\\DISPLAY1");
+            // The display adapter may also be named as the driver, as
+            // MONITORINFOEX.szDevice is passed by monitor enumerators.
+            const bool display = driver == u"DISPLAY" || (driver.empty() && device == u"\\\\.\\DISPLAY1") ||
+                                 (driver == u"\\\\.\\DISPLAY1" && (device.empty() || device == driver));
             if (!display) return fail(c, driver.empty() && device.empty() ? 87 : 1801); // ERROR_INVALID_PRINTER_NAME
             const auto id = acquire(c, desktop(), false);
             display_dcs.insert(id);
