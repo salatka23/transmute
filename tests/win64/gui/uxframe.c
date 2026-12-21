@@ -72,6 +72,13 @@ IMPORT int ImmGetOpenStatus(handle);
 IMPORT handle ImmGetDefaultIMEWnd(handle);
 IMPORT int ImmSetCompositionFontA(handle, const log_font_a*);
 IMPORT int ImmGetCompositionFontW(handle, log_font_w*);
+typedef struct {
+    u32 size, flags; handle instance; const u16 *template_name; handle icon; const u16 *title;
+    void *dialog_proc; u64 param; void *callback; u32 *ref_parent; const u16 *header, *subtitle; handle context, header_bitmap;
+    u64 extra; // application data copied with the page
+} sheet_page;
+IMPORT handle CreatePropertySheetPageW(const sheet_page*);
+IMPORT int DestroyPropertySheetPage(handle);
 IMPORT handle CreateCompatibleDC(handle);
 IMPORT int DeleteDC(handle);
 IMPORT handle CreateDIBSection(handle, const bitmap_header*, u32, void**, handle, u32);
@@ -105,6 +112,14 @@ static unknown object = {&vtbl, 1};
 static u64 __stdcall serving_proc(handle w, u32 m, u64 wp, u64 lp) {
     if (m == 0x3d && (int)lp == -4) return (u64)LresultFromObject(&iid_other, wp, &object); // WM_GETOBJECT, OBJID_CLIENT
     return DefWindowProcW(w, m, wp, lp);
+}
+static int page_adds, page_releases;
+static u64 page_extra;
+static u32 __stdcall page_callback(handle w, u32 message, sheet_page *page) {
+    (void)w;
+    if (message == 0) { ++page_adds; page_extra = page->extra; }
+    if (message == 1) ++page_releases;
+    return 1;
 }
 static int hooked;
 static u64 __stdcall hook(int code, u64 wp, u64 lp) { (void)code; (void)wp; (void)lp; ++hooked; return 0; }
@@ -226,6 +241,17 @@ int entry(void) {
     if (!ImmSetCompositionFontA(again, &narrow) || !ImmGetCompositionFontW(again, &wide_font) || wide_font.weight != 700 ||
         wide_font.face[0] != 'A' || wide_font.face[4] != 'l' || wide_font.face[5]) return 42;
     ImmReleaseContext(combo, again);
+
+    // Property sheet pages are copies that keep their application data.
+    u32 parent_refs = 0;
+    sheet_page sheet = {sizeof(sheet), 0x80 | 0x40, 0, file_item, 0, 0, 0, 7, page_callback, &parent_refs, 0, 0, 0, 0, 0x1234};
+    handle page = CreatePropertySheetPageW(&sheet);
+    if (!page || page == (handle)&sheet || page_adds != 1 || page_extra != 0x1234 || parent_refs != 1) return 45;
+    sheet.extra = 9;
+    if (((sheet_page*)page)->extra != 0x1234 || ((sheet_page*)page)->param != 7) return 46;
+    if (!DestroyPropertySheetPage(page) || page_releases != 1 || parent_refs != 0 || DestroyPropertySheetPage(page)) return 47;
+    sheet.size = 40;
+    if (CreatePropertySheetPageW(&sheet)) return 48;
 
     DeleteObject(picture);
     DeleteDC(source);

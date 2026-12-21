@@ -83,7 +83,8 @@ Name gui_module(Name name) {
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
         "CreateStatusWindowW","CreateStatusWindowA",
         "SetWindowSubclass","GetWindowSubclass","RemoveWindowSubclass","DefSubclassProc",
-        "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent"
+        "LoadIconMetric","LoadIconWithScaleDown","_TrackMouseEvent",
+        "CreatePropertySheetPageW","CreatePropertySheetPageA","DestroyPropertySheetPage"
     };
     constexpr Name dialogs[]{
         "GetOpenFileNameA","GetOpenFileNameW","GetSaveFileNameA","GetSaveFileNameW","CommDlgExtendedError",

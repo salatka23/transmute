@@ -375,6 +375,7 @@ struct Gui::Impl {
     std::map<Va, Metafile> metafile_objects;
     struct EnumMapping { double x{}, y{}, scale_x{1}, scale_y{1}; };
     std::vector<EnumMapping> enum_mappings;
+    std::map<Va, Va> property_pages; // HPROPSHEETPAGE (the guest copy) -> mapped bytes
     std::map<Va, gdi::Font> fonts;
     struct Chain {
         Va hwnd, before;
@@ -5167,6 +5168,56 @@ struct Gui::Impl {
         return done(store(true, metafiles::build_emf(picture)));
     }
 
+    // Property sheet pages: the PROPSHEETPAGE (with any application data
+    // after it) is copied to guest memory, which is what the page callback
+    // and the HPROPSHEETPAGE refer to.
+    bool page_request(std::string_view name, Call& c, Va& result) {
+        if (name != "CreatePropertySheetPageW" && name != "CreatePropertySheetPageA" && name != "DestroyPropertySheetPage")
+            return false;
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        constexpr Word use_ref_parent = 0x40, use_callback = 0x80;
+        if (name == "DestroyPropertySheetPage") {
+            auto it = property_pages.find(c.arg(0));
+            if (it == property_pages.end()) return failed(6);
+            const auto page = it->first;
+            const Word flags = c.memory.read<Word>(page + 4);
+            if (flags & use_callback)
+                if (const auto callback = c.memory.read<Va>(page + 56))
+                    c.callback(callback, std::array<Va, 3>{0, 1, page}); // PSPCB_RELEASE
+            if (flags & use_ref_parent)
+                if (const auto parent = c.memory.read<Va>(page + 64))
+                    c.memory.write<Word>(parent, c.memory.read<Word>(parent) - 1);
+            c.memory.unmap(page, it->second);
+            property_pages.erase(page);
+            return done(1);
+        }
+        if (!c.arg(0)) return failed(87);
+        const Word size = c.memory.read<Word>(c.arg(0));
+        if (size < 72 || size > 65536) return failed(87); // PROPSHEETPAGE_V1 is the smallest
+        const Va length = (Va(size) + page_size - 1) & ~(page_size - 1);
+        Va page = 0x62200000000;
+        while (page <= 0x62300000000 - length) {
+            const auto part = c.memory.region(page);
+            if (!part.allocation_base && part.end - page >= length) break;
+            page = part.end;
+        }
+        if (page > 0x62300000000 - length) return failed(8);
+        c.memory.map(page, length, Read | Write);
+        std::vector<std::uint8_t> copy(size);
+        c.memory.read(c.arg(0), copy.data(), size);
+        c.memory.write(page, copy.data(), size);
+        property_pages[page] = length;
+        const Word flags = c.memory.read<Word>(page + 4);
+        if (flags & use_ref_parent)
+            if (const auto parent = c.memory.read<Va>(page + 64))
+                c.memory.write<Word>(parent, c.memory.read<Word>(parent) + 1);
+        if ((flags & use_callback) && size > 72)
+            if (const auto callback = c.memory.read<Va>(page + 56))
+                c.callback(callback, std::array<Va, 3>{0, 0, page}); // PSPCB_ADDREF
+        return done(page);
+    }
+
     bool mdi_request(std::string_view name, Call& c, Va& result) {
         if (name != "TranslateMDISysAccel" && !name.starts_with("DefFrameProc") && !name.starts_with("DefMDIChildProc"))
             return false;
@@ -7116,6 +7167,7 @@ struct Gui::Impl {
         if (Va result; window_request(name, c, result)) return result;
         if (Va result; mdi_request(name, c, result)) return result;
         if (Va result; frame_request(name, c, result)) return result;
+        if (Va result; page_request(name, c, result)) return result;
         if (name == "ScrollWindow" || name == "ScrollWindowEx" || name == "ScrollDC" || name == "EnableScrollBar")
             return scroll_request(name, c);
         if (name == "CreateMDIWindowW" || name == "CreateMDIWindowA") {
@@ -7520,6 +7572,7 @@ bool Gui::supports(std::string_view name) {
         "DeleteMetaFile", "GetMetaFileBitsEx", "SetMetaFileBitsEx", "CopyMetaFileW", "CopyMetaFileA",
         "PlayMetaFile", "GetMetaFileW", "GetMetaFileA",
         "GetDeviceGammaRamp", "SetDeviceGammaRamp",
+        "CreatePropertySheetPageW", "CreatePropertySheetPageA", "DestroyPropertySheetPage",
         "GetComboBoxInfo", "GetMenuBarInfo", "GetMenuItemRect", "AnimateWindow", "UpdateLayeredWindow",
         "UpdateLayeredWindowIndirect", "LoadCursorFromFileW", "LoadCursorFromFileA",
         "SetScrollInfo", "GetScrollInfo", "SetScrollRange", "GetScrollRange", "GetScrollPos",
