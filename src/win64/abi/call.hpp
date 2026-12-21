@@ -7,6 +7,20 @@
 
 namespace transmute::win64 {
 
+// A native subsystem that serializes shared state (the USER lock) must not
+// hold it while guest code runs on this thread: another guest thread may
+// need it to answer the very request that guest code is waiting for. The
+// owner installs itself for the thread while it holds the state; every
+// guest callback releases it first and restores it afterwards.
+class Callout {
+public:
+    virtual unsigned leave() = 0;            // release; the result restores it
+    virtual void enter(unsigned token) = 0;  // reacquire on the same thread
+protected:
+    ~Callout() = default;
+};
+inline thread_local Callout* active_callout{};
+
 // Service-facing view of a Win64 call. The native implementation receives
 // ordinary C++ arguments through AAPCS64 and sees guest pointers only as VAs.
 class Call {
@@ -30,6 +44,8 @@ public:
     explicit Call(GuestThread& thread) : thread_(&thread), memory(thread.memory) {}
     Call(Memory& m, std::span<const Va> args) : arguments_(args), memory(m) {}
 
+    // A guest thread issued this call (not a native nested request).
+    bool has_thread() const { return thread_ != nullptr; }
     // Native tests without a guest thread use a single synthetic caller.
     unsigned process_id() const {
         return thread_ ? memory.read<unsigned>(thread_->cpu.gs_base + 0x40) : 1;
@@ -88,12 +104,38 @@ public:
     }
     Va callback(Va target, std::span<const Va> args) {
         if (!thread_) throw std::runtime_error("callback outside guest execution");
+        Outside outside;
         return thread_->call(target, args);
     }
     Va callback_fp(Va target, std::span<const Va> args, const CallbackFp& layout) {
         if (!thread_) throw std::runtime_error("callback outside guest execution");
+        Outside outside;
         return thread_->call_fp(target, args, layout);
     }
+    // Process teardown asks every guest thread to stop. A service that
+    // blocks for input must return once this is set.
+    bool stopping() const {
+        return thread_ && thread_->stop && thread_->stop->load(std::memory_order_relaxed);
+    }
+
+private:
+    struct Outside {
+        Callout* owner;
+        unsigned token{};
+        Outside() : owner(active_callout) {
+            if (owner) {
+                active_callout = nullptr;
+                token = owner->leave();
+            }
+        }
+        ~Outside() {
+            if (!owner) return;
+            owner->enter(token);
+            active_callout = owner;
+        }
+        Outside(const Outside&) = delete;
+        Outside& operator=(const Outside&) = delete;
+    };
 };
 
 } // namespace transmute::win64

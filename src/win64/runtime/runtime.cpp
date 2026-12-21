@@ -75,6 +75,7 @@ Runtime::Runtime(Launch options)
     stats_.events = options_.events.size();
     if (options_.show_window) gui_.show_window(true);
     gui_.bind_files(files_);
+    gui_.bind_threads([this] { return threads_.live_threads().size(); });
     gui_.script(std::move(options_.events));
     com_.bind_clipboard(clipboard_);
     com_.bind_drag([this](std::string_view name) { return register_service("user32.dll",name); });

@@ -66,6 +66,8 @@ bool system_library(std::string_view name) {
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
         "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll",
         "riched20.dll", "msftedit.dll", "riched32.dll",
+        // Qt 6 Core and Gui import these directly. --d3d vkd3d replaces d3d12.
+        "authz.dll", "imagehlp.dll", "d3d12.dll",
         // The Vulkan loader, thunked to the host's MoltenVK.
         "vulkan-1.dll"
     };

@@ -667,6 +667,16 @@ win64_import_library(window_owner_user32 "${gui_tests}")
 win64_fixture(window_owner SOURCE "${gui_tests}/window_owner.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/window_owner_kernel32.lib" "${guest_dir}/window_owner_user32.lib" HEADERS "${api_header}")
 win64_integration(m5_window_owner window_owner)
+# The USER32 threading model, in both engines.
+win64_import_library(threads_user32 "${gui_tests}")
+win64_import_library(threads_kernel32 "${gui_tests}")
+win64_fixture(threads SOURCE "${gui_tests}/threads.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/surface_user32.lib"
+         "${guest_dir}/window_owner_user32.lib" "${guest_dir}/threads_user32.lib"
+         "${guest_dir}/threads_kernel32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_threads COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/threads.exe" "${CMAKE_CURRENT_BINARY_DIR}" "GUI threads OK")
+set_tests_properties(win64_gui_threads PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

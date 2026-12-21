@@ -79,9 +79,12 @@ static int failure(u32 expected) {
 
 static u32 worker(void* unused) {
     (void)unused;
-    // A worker without a GUI queue cannot consume the main thread's script.
-    if (CommDlgExtendedError() || GetOpenFileNameW(&o) || GetLastError()!=1444 ||
-        CommDlgExtendedError()!=2) return 1;
+    // Any thread may open a dialog. CommDlgExtendedError is per thread: a
+    // new thread starts clear and sees only its own failure.
+    if (CommDlgExtendedError() || GetOpenFileNameW(&o) || CommDlgExtendedError()!=1) return 1;
+    o.size=sizeof(o)+1;
+    if (GetOpenFileNameW(&o) || CommDlgExtendedError()!=1) return 2;
+    o.size=151;
     return 0;
 }
 
