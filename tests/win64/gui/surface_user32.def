@@ -32,3 +32,6 @@ EXPORTS
     keybd_event
     mouse_event
     SendInput
+    SetWindowRgn
+    GetWindowRgn
+    GetWindowRgnBox

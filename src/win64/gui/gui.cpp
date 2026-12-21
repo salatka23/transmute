@@ -211,6 +211,8 @@ struct Window {
     Rect deferred_paint{};
     std::vector<std::uint8_t> extra;
     Rect area{}, screen{};
+    // SetWindowRgn: the system-owned window region in window coordinates.
+    std::optional<std::vector<offscreen::Rect>> shape;
     std::unique_ptr<offscreen::Surface> surface;
     std::optional<dialogs::State> dialog;
     std::optional<dialogs::Task> task;
@@ -270,7 +272,10 @@ struct Dc : DcState {
     std::vector<DcState> saved;
 
     Dc(Hwnd win, Region area, bool paint)
-        : DcState{std::move(area)}, window(std::move(win)), painting(paint) { system = clip; }
+        : DcState{std::move(area)}, window(std::move(win)), painting(paint) {
+        if (window && window->shape) clip = regions::combine(clip, *window->shape, 1);
+        system = clip;
+    }
 
     unsigned select(std::optional<Region> selection) {
         auto result = suppressed ? Region{} : selection ? regions::combine(system, *selection, 1) : system;
@@ -735,7 +740,9 @@ struct Gui::Impl {
                 auto w = window(id);
                 if (container(w) != parent || ((flags & 1) && !shown(w)) ||
                     ((flags & 2) && !enabled(w)) || ((flags & 4) && (w->extended & 0x20))) continue;
-                if (screen_rect(w).contains(x, y)) { match = id; break; }
+                const auto bounds = screen_rect(w);
+                if (bounds.contains(x, y) && (!w->shape || std::ranges::any_of(*w->shape, [&](Rect r) {
+                        return r.contains(x - bounds.left, y - bounds.top); }))) { match = id; break; }
             }
             if (!match) return parent;
             if (child) return match;
@@ -938,6 +945,7 @@ struct Gui::Impl {
             for (auto& [id, dc] : dcs)
                 if (dc.window == win && !dc.painting) {
                     dc.system = regions::rectangle(win->area);
+                    if (win->shape) dc.system = regions::combine(dc.system, *win->shape, 1);
                     dc.select(dc.application);
                 }
         }
@@ -3649,6 +3657,114 @@ struct Gui::Impl {
             shapes.emplace(id, regions::rectangle(r));
             return id;
         }
+        if (name == "CreateEllipticRgn" || name == "CreateEllipticRgnIndirect" || name == "CreateRoundRectRgn") {
+            if (name == "CreateEllipticRgnIndirect" && !c.arg(0)) return fail(c, 87);
+            auto r = name == "CreateEllipticRgnIndirect" ? c.memory.read<Rect>(c.arg(0)) : rect(0);
+            if (!regions::valid(r)) return fail(c, 87);
+            if (r.left > r.right) std::swap(r.left, r.right);
+            if (r.top > r.bottom) std::swap(r.top, r.bottom);
+            auto shape = name == "CreateRoundRectRgn" ? regions::round_rect(r, int(c.arg(4)), int(c.arg(5)))
+                                                      : regions::ellipse(r);
+            auto id = handle();
+            shapes.emplace(id, std::move(shape));
+            return id;
+        }
+        if (name == "CreatePolygonRgn" || name == "CreatePolyPolygonRgn") {
+            const bool many = name == "CreatePolyPolygonRgn";
+            const Word mode = Word(c.arg(many ? 3 : 2));
+            if (!c.arg(0) || (mode != 1 && mode != 2)) return fail(c, 87); // ALTERNATE, WINDING
+            std::vector<int> counts;
+            if (many) {
+                const Word polygons = Word(c.arg(2));
+                if (!c.arg(1) || !polygons || polygons > 65536) return fail(c, 87);
+                counts.resize(polygons);
+                c.memory.read(c.arg(1), counts.data(), counts.size() * sizeof(int));
+            } else counts.push_back(int(c.arg(1)));
+            std::int64_t total = 0;
+            for (int n : counts) {
+                if (n < 2) return fail(c, 87);
+                total += n;
+            }
+            if (total > (1 << 20)) return fail(c, 87);
+            std::vector<Point> raw(static_cast<std::size_t>(total));
+            c.memory.read(c.arg(0), raw.data(), raw.size() * sizeof(Point));
+            std::vector<std::pair<double, double>> points;
+            points.reserve(raw.size());
+            for (auto p : raw) points.emplace_back(p.x, p.y);
+            auto id = handle();
+            shapes.emplace(id, regions::polygon(points, counts, mode == 2));
+            return id;
+        }
+        if (name == "SetRectRgn") {
+            auto dest = shapes.find(c.arg(0));
+            if (dest == shapes.end()) return fail(c, 6);
+            auto r = rect(1);
+            if (!regions::valid(r)) return fail(c, 87);
+            if (r.left > r.right) std::swap(r.left, r.right);
+            if (r.top > r.bottom) std::swap(r.top, r.bottom);
+            dest->second = regions::rectangle(r);
+            return 1;
+        }
+        if (name == "EqualRgn") {
+            auto a = shapes.find(c.arg(0)), b = shapes.find(c.arg(1));
+            if (a == shapes.end() || b == shapes.end()) return fail(c, 6);
+            return regions::combine(a->second, b->second, 3).empty();
+        }
+        // RGNDATA: a 32-byte RGNDATAHEADER (dwSize, iType RDH_RECTANGLES,
+        // nCount, nRgnSize, rcBound) followed by the rectangles.
+        struct RegionHeader { Word size, type, count, bytes; Rect bound; };
+        static_assert(sizeof(RegionHeader) == 32);
+        if (name == "GetRegionData") {
+            auto it = shapes.find(c.arg(0));
+            if (it == shapes.end()) return fail(c, 6);
+            const auto& shape = it->second;
+            const Word needed = Word(sizeof(RegionHeader) + shape.size() * sizeof(Rect));
+            if (!c.arg(2)) return needed;
+            if (Word(c.arg(1)) < needed) return fail(c, 234); // ERROR_MORE_DATA
+            c.memory.write(c.arg(2), RegionHeader{32, 1, Word(shape.size()), Word(shape.size() * sizeof(Rect)), bounds(shape)});
+            if (!shape.empty()) c.memory.write(c.arg(2) + sizeof(RegionHeader), shape.data(), shape.size() * sizeof(Rect));
+            return Word(c.arg(1));
+        }
+        if (name == "ExtCreateRegion") {
+            if (!c.arg(2)) return fail(c, 87);
+            const auto header = c.memory.read<RegionHeader>(c.arg(2));
+            if (header.size != sizeof(RegionHeader) || header.type != 1 || header.count > (1u << 20) ||
+                Word(c.arg(1)) < sizeof(RegionHeader) + std::uint64_t(header.count) * sizeof(Rect)) return fail(c, 87);
+            Region input(header.count);
+            if (header.count) c.memory.read(c.arg(2) + sizeof(RegionHeader), input.data(), input.size() * sizeof(Rect));
+            std::erase_if(input, [](Rect r) { return r.empty(); });
+            for (auto r : input) if (!regions::valid(r)) return fail(c, 87);
+            struct Transform { float m11, m12, m21, m22, dx, dy; };
+            const auto m = c.arg(0) ? c.memory.read<Transform>(c.arg(0)) : Transform{1, 0, 0, 1, 0, 0};
+            for (float v : {m.m11, m.m12, m.m21, m.m22, m.dx, m.dy}) if (!std::isfinite(v)) return fail(c, 87);
+            Region shape;
+            if (m.m12 == 0 && m.m21 == 0) {
+                // Scaling and translation keep rectangles rectangular.
+                Region mapped;
+                for (auto r : input) {
+                    double l = r.left * double(m.m11) + m.dx, rr = r.right * double(m.m11) + m.dx;
+                    double t = r.top * double(m.m22) + m.dy, b = r.bottom * double(m.m22) + m.dy;
+                    if (l > rr) std::swap(l, rr);
+                    if (t > b) std::swap(t, b);
+                    const Rect q{int(std::lround(l)), int(std::lround(t)), int(std::lround(rr)), int(std::lround(b))};
+                    if (!regions::valid(q)) return fail(c, 87);
+                    if (!q.empty()) mapped.push_back(q);
+                }
+                for (auto r : mapped) shape = regions::combine(shape, regions::rectangle(r), 2);
+            } else {
+                std::vector<std::pair<double, double>> points;
+                std::vector<int> counts;
+                for (auto r : input) {
+                    for (auto [x, y] : {std::pair{r.left, r.top}, {r.right, r.top}, {r.right, r.bottom}, {r.left, r.bottom}})
+                        points.emplace_back(x * double(m.m11) + y * double(m.m21) + m.dx, x * double(m.m12) + y * double(m.m22) + m.dy);
+                    counts.push_back(4);
+                }
+                if (!counts.empty()) shape = regions::polygon(points, counts, true);
+            }
+            auto id = handle();
+            shapes.emplace(id, std::move(shape));
+            return id;
+        }
         if (name == "CombineRgn" || name == "OffsetRgn" || name == "GetRgnBox" ||
             name == "RectInRegion" || name == "PtInRegion") {
             auto dest = shapes.find(c.arg(0));
@@ -3679,6 +3795,51 @@ struct Gui::Impl {
             return fail(c, 6, name == "GetClipRgn" || name == "PtVisible" || name == "GetRandomRgn" ? Va(-1) : 0);
         auto& dc = it->second;
         const auto& mapping = dc.drawing.mapping;
+        if (name == "FillRgn" || name == "PaintRgn" || name == "FrameRgn" || name == "InvertRgn") {
+            auto source = shapes.find(c.arg(1));
+            if (source == shapes.end()) return fail(c, 6);
+            Region area;
+            for (auto r : source->second) {
+                if (!mapping.rectangle(r)) return fail(c, 87);
+                area.push_back(r);
+            }
+            if (name == "FrameRgn") {
+                // The frame is the region minus the region shrunk by the
+                // brush width and height on every side.
+                const int w = int(c.arg(3)), h = int(c.arg(4));
+                if (w < 0 || h < 0) return fail(c, 87);
+                auto inner = area;
+                for (auto [dx, dy] : {std::pair{w, 0}, {-w, 0}, {0, h}, {0, -h}}) {
+                    Region moved;
+                    for (auto r : area) moved.push_back(shifted(r, dx, dy));
+                    inner = regions::combine(inner, moved, 1);
+                }
+                area = regions::combine(area, inner, 4);
+            }
+            if (name == "InvertRgn") {
+                auto& target = surface(dc);
+                attempted(dc, bounds(area));
+                for (auto r : area)
+                    for (auto clip : dc.clip) {
+                        const auto part = intersection(intersection(r, clip), target.area());
+                        if (part.empty()) continue;
+                        if (dc.bitmap) bitmaps.prepare(dc.bitmap, part);
+                        std::vector<Color> row(part.right - part.left);
+                        for (int y = part.top; y < part.bottom; ++y) {
+                            const Rect line{part.left, y, part.right, y + 1};
+                            target.read(line, row);
+                            for (auto& v : row) v ^= 0xffffff;
+                            target.write(line, row);
+                        }
+                        bitmaps.publish(dc.bitmap, part);
+                    }
+                return 1;
+            }
+            const Va brush = name == "PaintRgn" ? dc.brush : c.arg(2);
+            for (auto r : area) if (!fill(it->first, r, brush)) return fail(c, 6);
+            if (area.empty() && !fill(it->first, Rect{}, brush)) return fail(c, 6);
+            return 1;
+        }
         if (name == "GetClipBox") return box(dc.clip, &mapping);
         if (name == "RectVisible") return touches(dc.clip, &mapping);
         if (name == "PtVisible") {
@@ -4402,6 +4563,9 @@ struct Gui::Impl {
             return *result;
         }
         if (name.starts_with("CreateRectRgn") || name == "CombineRgn" || name == "OffsetRgn" ||
+            name.starts_with("CreateEllipticRgn") || name == "CreateRoundRectRgn" || name == "CreatePolygonRgn" ||
+            name == "CreatePolyPolygonRgn" || name == "SetRectRgn" || name == "EqualRgn" || name == "GetRegionData" ||
+            name == "ExtCreateRegion" || name == "FillRgn" || name == "PaintRgn" || name == "FrameRgn" || name == "InvertRgn" ||
             name == "GetRgnBox" || name == "PtInRegion" || name == "RectInRegion" ||
             name == "GetClipRgn" || name == "SelectClipRgn" || name == "ExtSelectClipRgn" ||
             name == "GetRandomRgn" || name == "OffsetClipRgn" ||
@@ -4898,6 +5062,37 @@ struct Gui::Impl {
             c.memory.write(c.arg(1), name == "GetClientRect" ? win->area : screen_rect(win));
             return 1;
         }
+        if (name == "SetWindowRgn") {
+            // The system owns the region afterwards: the handle is consumed.
+            std::optional<Region> shape;
+            if (c.arg(1)) {
+                auto source = shapes.find(c.arg(1));
+                if (source == shapes.end()) return fail(c, 6);
+                shape = std::move(source->second);
+                shapes.erase(source);
+            }
+            win->shape = std::move(shape);
+            for (auto& [id, dc] : dcs)
+                if (dc.window == win && !dc.painting) {
+                    dc.system = regions::rectangle(win->area);
+                    if (win->shape) dc.system = regions::combine(dc.system, *win->shape, 1);
+                    dc.select(dc.application);
+                }
+            if (c.arg(2)) win->invalidate(win->area, true);
+            return 1;
+        }
+        if (name == "GetWindowRgn" || name == "GetWindowRgnBox") {
+            if (!win->shape) return 0; // ERROR: the window has no region
+            if (name == "GetWindowRgnBox") {
+                if (!c.arg(1)) return fail(c, 87);
+                c.memory.write(c.arg(1), bounds(*win->shape));
+                return regions::kind(*win->shape);
+            }
+            auto dest = shapes.find(c.arg(1));
+            if (dest == shapes.end()) return fail(c, 6);
+            dest->second = *win->shape;
+            return regions::kind(dest->second);
+        }
         if (name == "GetWindowDC" || name == "GetDC" || name == "BeginPaint")
             return acquire(c, win, name == "BeginPaint");
         if (name == "ReleaseDC" || name == "EndPaint") return release(c, win, name == "EndPaint");
@@ -5012,6 +5207,9 @@ bool Gui::supports(std::string_view name) {
         "SendMessageTimeoutW", "ChangeWindowMessageFilterEx", "LockWindowUpdate",
         "GetDCEx", "RedrawWindow", "InvalidateRgn", "ValidateRgn", "GetUpdateRect", "GetUpdateRgn",
         "CreateRectRgn", "CreateRectRgnIndirect", "CombineRgn", "GetRgnBox", "OffsetRgn",
+        "CreateEllipticRgn", "CreateEllipticRgnIndirect", "CreateRoundRectRgn", "CreatePolygonRgn",
+        "CreatePolyPolygonRgn", "SetRectRgn", "EqualRgn", "GetRegionData", "ExtCreateRegion", "FillRgn",
+        "PaintRgn", "FrameRgn", "InvertRgn", "SetWindowRgn", "GetWindowRgn", "GetWindowRgnBox",
         "PtInRegion", "RectInRegion", "GetClipRgn", "SelectClipRgn", "ExtSelectClipRgn",
         "GetRandomRgn", "OffsetClipRgn",
         "GetClipBox", "PtVisible", "RectVisible", "IntersectClipRect", "ExcludeClipRect",

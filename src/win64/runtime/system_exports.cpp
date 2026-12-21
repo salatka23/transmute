@@ -46,7 +46,10 @@ Name gui_module(Name name) {
         "GetGraphicsMode","SetGraphicsMode","GetTextCharacterExtra","SetTextCharacterExtra",
         "GetRandomRgn","OffsetClipRgn","GetDCOrgEx","GetNearestColor",
         "CreateHatchBrush","CreatePatternBrush","CreateDIBPatternBrushPt","CreateBrushIndirect",
-        "SetBrushOrgEx","GetBrushOrgEx","UnrealizeObject","GetObjectType"
+        "SetBrushOrgEx","GetBrushOrgEx","UnrealizeObject","GetObjectType",
+        "CreateEllipticRgn","CreateEllipticRgnIndirect","CreateRoundRectRgn","CreatePolygonRgn",
+        "CreatePolyPolygonRgn","SetRectRgn","EqualRgn","GetRegionData","ExtCreateRegion","FillRgn",
+        "PaintRgn","FrameRgn","InvertRgn"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",

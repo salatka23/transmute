@@ -10,3 +10,16 @@ EXPORTS
     GetBrushOrgEx
     UnrealizeObject
     GetObjectType
+    CreateEllipticRgn
+    CreateEllipticRgnIndirect
+    CreateRoundRectRgn
+    CreatePolygonRgn
+    CreatePolyPolygonRgn
+    SetRectRgn
+    EqualRgn
+    GetRegionData
+    ExtCreateRegion
+    FillRgn
+    PaintRgn
+    FrameRgn
+    InvertRgn
