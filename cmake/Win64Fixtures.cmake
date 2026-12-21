@@ -1200,14 +1200,14 @@ endif()
 
 # Broad Win32 GUI surface: owned behavioural fixtures, each run in both
 # engines by surface.py with an optional offscreen event script.
-foreach(library surface_user32 surface_gdi32 gdiplus winspool printing_comdlg32 misc_user32 text_gdi32 text_user32 commdlg_comdlg32)
+foreach(library surface_user32 surface_gdi32 gdiplus winspool printing_comdlg32 misc_user32 text_gdi32 text_user32 commdlg_comdlg32 mdi_user32)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
 set(surface_libs "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
     "${guest_dir}/surface_user32.lib" "${guest_dir}/surface_gdi32.lib" "${guest_dir}/gdiplus.lib"
     "${guest_dir}/winspool.lib" "${guest_dir}/printing_comdlg32.lib" "${guest_dir}/misc_user32.lib"
     "${guest_dir}/text_gdi32.lib" "${guest_dir}/text_user32.lib"
-    "${guest_dir}/commdlg_comdlg32.lib")
+    "${guest_dir}/commdlg_comdlg32.lib" "${guest_dir}/mdi_user32.lib")
 function(win64_surface name expected)
     win64_fixture(${name} SOURCE "${gui_tests}/${name}.c" SUBSYSTEM windows
         LIBS ${surface_libs} HEADERS "${api_header}")
@@ -1228,3 +1228,4 @@ win64_surface(textmetrics "GUI text metrics OK")
 win64_surface(commdlg "GUI common dialogs OK" "class=Edit text 10,20,30" "class=#32770 command 1"
     "class=#32770 command 2" "class=Edit text Courier New, 12, bold" "class=#32770 command 1"
     "class=#32770 command 1" "class=#32770 command 2")
+win64_surface(mdi "GUI MDI and scrolling OK")

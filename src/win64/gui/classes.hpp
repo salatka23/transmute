@@ -146,7 +146,8 @@ class Registry {
             {0x92,u"SysTabControl32",8}, {0x93,u"tooltips_class32"},
             {0x94,u"SysListView32",1}, {0x95,u"SysHeader32",1},
             {0x96,u"ReBarWindow32",0x400}, {0x97,u"ComboBoxEx32",0x200},
-            {0x98,u"SysTreeView32",2}, {0x99,u"msctls_progress32",0x20}
+            {0x98,u"SysTreeView32",2}, {0x99,u"msctls_progress32",0x20},
+            {0x9a,u"MDIClient"}
         };
         for (const auto& item : table) {
             if (item.controls && !(controls&item.controls)) continue;

@@ -237,7 +237,7 @@ struct Window {
     std::unique_ptr<controls::Rebar> rebar;
     std::shared_ptr<controls::Combo> combo;
     bool builtin() const {
-        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || tree || progress || header || rebar || combo;
+        return (atom >= 0x80 && atom <= 0x85) || dialog || status || tabs || toolbar || tips || list || tree || progress || header || rebar || combo || mdi;
     }
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
@@ -245,6 +245,9 @@ struct Window {
     // FindText/ReplaceText: the guest FINDREPLACE record and its owner.
     struct Find { Va record{}, owner{}; bool replace{}, ansi{}; };
     std::optional<Find> find;
+    // MDIClient: CLIENTCREATESTRUCT values and the active child.
+    struct Mdi { Va window_menu{}, frame_menu{}, active{}; Word first_child{}; };
+    std::optional<Mdi> mdi;
     std::optional<Word> touch;   // RegisterTouchWindow flags
     Word affinity{};             // SetWindowDisplayAffinity
 
@@ -2166,6 +2169,7 @@ struct Gui::Impl {
 
     Va system_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
         if (win->dialog) return dialog_proc(c, win, id, first, second);
+        if (win->mdi) return mdi_message(c, win, id, first, second);
         if (id == 0x30) {
             win->control_font = first;
             if (second) win->invalidate(win->area, true);
@@ -2648,6 +2652,15 @@ struct Gui::Impl {
         if (focus == win->hwnd) set_focus(c, 0);
         if (capture == win->hwnd) set_capture(c, 0);
         if (!nonclient_only) send(c, win, destroy);
+        if (auto client = window(win->parent); client && client->mdi && client->mdi->active == win->hwnd) {
+            client->mdi->active = 0;
+            for (auto id : order)
+                if (auto other = window(id); other && other != win && other->parent == client->hwnd &&
+                    (other->extended & 0x40) && !other->destroying) {
+                    mdi_activate(c, client, id);
+                    break;
+                }
+        }
         std::vector<Hwnd> children;
         for (const auto& [id, child] : windows)
             if (child->parent == win->hwnd) children.push_back(child);
@@ -2748,6 +2761,13 @@ struct Gui::Impl {
         if (bound.entry->system && bound.entry->atom == 0x92) win->tabs.emplace();
         if (bound.entry->system && bound.entry->atom == 0x93) win->tips.emplace();
         if (bound.entry->system && bound.entry->atom==0x99) win->progress.emplace();
+        if (bound.entry->system && bound.entry->atom==0x9a) {
+            auto& mdi = win->mdi.emplace();
+            if (info.param) { // CLIENTCREATESTRUCT { hWindowMenu, idFirstChild }
+                mdi.window_menu = c.memory.read<Va>(info.param);
+                mdi.first_child = c.memory.read<Word>(info.param + 8);
+            }
+        }
         if (bound.entry->system && bound.entry->atom==0x98)
             win->tree=std::make_unique<controls::Tree>(win->style);
         if (bound.entry->system && bound.entry->atom == 0x94)
@@ -2816,6 +2836,8 @@ struct Gui::Impl {
             win->invalidate(win->area, true);
             send(c, win, wm_show_window, 1);
         }
+        if (!win->destroying && (win->extended & 0x40) && parent && parent->mdi) // WS_EX_MDICHILD
+            mdi_activate(c, parent, win->hwnd);
         return win->destroying ? 0 : win->hwnd;
     }
 
@@ -4438,6 +4460,321 @@ struct Gui::Impl {
             return done(copied != 0);
         }
         return failed(87);
+    }
+
+    // MDI children of a client in Z order.
+    std::vector<Va> mdi_children(const Hwnd& client) {
+        std::vector<Va> ids;
+        for (auto id : order)
+            if (auto w = window(id); w && w->parent == client->hwnd && (w->extended & 0x40) && !w->destroying) ids.push_back(id);
+        return ids;
+    }
+
+    // WM_MDIACTIVATE reaches the deactivated child (wParam = it, lParam =
+    // the new one) and then the activated child, which takes the focus.
+    void mdi_activate(Call& c, const Hwnd& client, Va target) {
+        auto& mdi = *client->mdi;
+        auto next = window(target);
+        if (!next || next->parent != client->hwnd || mdi.active == target) return;
+        const auto previous = std::exchange(mdi.active, target);
+        std::erase(order, target);
+        order.insert(order.begin(), target);
+        if (auto old = window(previous); old && !old->destroying) {
+            send(c, old, 0x86, 0);                 // WM_NCACTIVATE
+            send(c, old, 0x222, previous, target);
+        }
+        if (auto now = window(target); now && !now->destroying) {
+            send(c, now, 0x86, 1);
+            send(c, now, 0x222, previous, target);
+            if (window(target) && root(now) == active_window) set_focus(c, target);
+        }
+    }
+
+    void mdi_maximize(Call& c, const Hwnd& client, const Hwnd& child, bool maximize) {
+        if (maximize) {
+            child->style |= maximized;
+            position(c, child, {child->hwnd, 0, client->area.left, client->area.top, client->area.right - client->area.left,
+                                client->area.bottom - client->area.top, 0x14}); // SWP_NOZORDER|SWP_NOACTIVATE
+        } else if (child->style & maximized) {
+            child->style &= ~maximized;
+            send(c, child, size, 0, Word(child->area.right) | (Word(child->area.bottom) << 16));
+        }
+    }
+
+    // The MDIClient window procedure.
+    Va mdi_message(Call& c, const Hwnd& client, Word id, Va first, Va second) {
+        auto& mdi = *client->mdi;
+        auto child = [&](Va hwnd) {
+            auto w = window(hwnd);
+            return w && w->parent == client->hwnd && (w->extended & 0x40) ? w : Hwnd{};
+        };
+        switch (id) {
+        case 0x220: { // WM_MDICREATE(0, MDICREATESTRUCT*)
+            if (!second) return 0;
+            struct Create { Va klass, title, owner; int x, y, cx, cy; Word style, pad; Va param; };
+            const auto request = c.memory.read<Create>(second);
+            const auto count = int(mdi_children(client).size());
+            auto pick = [&](int value, int fallback) { return Word(value) == 0x80000000u ? fallback : value; };
+            const int width = client->area.right * 3 / 4, height = client->area.bottom * 3 / 4;
+            CreateInfo info{second, request.owner, Va(mdi.first_child + Word(count)), client->hwnd,
+                            pick(request.cy, height), pick(request.cx, width), pick(request.y, 24 * (count % 8)),
+                            pick(request.x, 24 * (count % 8)),
+                            // MDI children are visible, clipped, captioned, sizable children.
+                            request.style | child_style | visible | 0x04cf0000u, 0, request.title, request.klass, 0x40};
+            const auto hwnd = create_window(c, info);
+            if (auto w = window(hwnd); w && (request.style & maximized)) mdi_maximize(c, client, w, true);
+            return hwnd;
+        }
+        case 0x221: // WM_MDIDESTROY
+            if (auto w = child(first)) remove(c, w);
+            return 0;
+        case 0x222: // WM_MDIACTIVATE
+            if (child(first)) mdi_activate(c, client, first);
+            return 0;
+        case 0x223: // WM_MDIRESTORE
+            if (auto w = child(first)) mdi_maximize(c, client, w, false);
+            return 0;
+        case 0x224: { // WM_MDINEXT(child or NULL, previous)
+            auto ids = mdi_children(client);
+            if (ids.size() < 2) return 0;
+            const Va from = first ? first : mdi.active;
+            auto at = std::ranges::find(ids, from);
+            if (at == ids.end()) return 0;
+            // Next moves the current child to the bottom; previous raises the last.
+            const Va target = second ? ids.back() : ids[(std::size_t(at - ids.begin()) + 1) % ids.size()];
+            if (!second) {
+                std::erase(order, from);
+                order.push_back(from);
+            }
+            mdi_activate(c, client, target);
+            return 0;
+        }
+        case 0x225: // WM_MDIMAXIMIZE
+            if (auto w = child(first)) mdi_maximize(c, client, w, true);
+            return 0;
+        case 0x226: case 0x227: { // WM_MDITILE, WM_MDICASCADE
+            auto ids = mdi_children(client);
+            const int n = int(ids.size());
+            for (int i = 0; i < n; ++i) {
+                auto w = window(ids[std::size_t(i)]);
+                if (!w || (w->style & minimized)) continue;
+                w->style &= ~maximized;
+                WindowPos p{w->hwnd, 0, 0, 0, 0, 0, 0x14};
+                if (id == 0x227) {
+                    p.x = p.y = 24 * i;
+                    p.width = client->area.right * 3 / 4;
+                    p.height = client->area.bottom * 3 / 4;
+                } else {
+                    const bool vertical = !(first & 1); // MDITILE_HORIZONTAL is 1
+                    const int span = (vertical ? client->area.right : client->area.bottom) / std::max(1, n);
+                    p.x = vertical ? span * i : 0;
+                    p.y = vertical ? 0 : span * i;
+                    p.width = vertical ? span : client->area.right;
+                    p.height = vertical ? client->area.bottom : span;
+                }
+                position(c, w, p);
+            }
+            return n != 0;
+        }
+        case 0x228: return 0; // WM_MDIICONARRANGE: no minimized children are laid out
+        case 0x229: { // WM_MDIGETACTIVE(0, BOOL* maximized)
+            auto w = window(mdi.active);
+            if (second) c.memory.write<Word>(second, w && (w->style & maximized) ? 1 : 0);
+            return mdi.active;
+        }
+        case 0x230: { // WM_MDISETMENU(frame menu, window menu)
+            const auto previous = mdi.frame_menu;
+            if (first) {
+                mdi.frame_menu = first;
+                if (auto frame = window(client->parent)) frame->menu = first;
+            }
+            if (second) mdi.window_menu = second;
+            return previous;
+        }
+        case 0x234: return mdi.frame_menu; // WM_MDIREFRESHMENU
+        case 0x05: // WM_SIZE: a maximized child follows the client area
+            if (auto w = window(mdi.active); w && (w->style & maximized)) mdi_maximize(c, client, w, true);
+            return 0;
+        case 0x07: // WM_SETFOCUS: the active child takes the focus
+            if (window(mdi.active)) set_focus(c, mdi.active);
+            return 0;
+        default: return default_proc(c, client, id, first, second);
+        }
+    }
+
+    // DefFrameProc, DefMDIChildProc and TranslateMDISysAccel.
+    bool mdi_request(std::string_view name, Call& c, Va& result) {
+        if (name != "TranslateMDISysAccel" && !name.starts_with("DefFrameProc") && !name.starts_with("DefMDIChildProc"))
+            return false;
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        if (name == "TranslateMDISysAccel") {
+            auto client = window(c.arg(0));
+            if (!client || !client->mdi || !c.arg(1)) return done(0);
+            const auto m = c.memory.read<Message>(c.arg(1));
+            if (m.id != 0x100 && m.id != 0x104) return done(0);
+            if (!(keyboard.keys[0x11] & 128) || (keyboard.keys[0x12] & 128)) return done(0);
+            auto active = window(client->mdi->active);
+            if (!active) return done(0);
+            const bool shift = keyboard.keys[0x10] & 128;
+            if (m.w == 0x73) { send(c, active, 0x112, 0xf060, 0); return done(1); } // Ctrl+F4: SC_CLOSE
+            if (m.w == 0x75 || m.w == 0x09) { // Ctrl+F6 or Ctrl+Tab
+                send(c, client, 0x224, active->hwnd, shift);
+                return done(1);
+            }
+            return done(0);
+        }
+        const bool frame = name.starts_with("DefFrameProc");
+        const bool ansi = name.ends_with('A');
+        auto win = window(c.arg(0));
+        if (!win) return failed(1400);
+        const unsigned base = frame ? 2 : 1;
+        const Word id = Word(c.arg(base));
+        const Va first = c.arg(base + 1), second = c.arg(base + 2);
+        if (frame) {
+            auto client = window(c.arg(1));
+            if (client && client->mdi) {
+                if (id == 0x05) { // WM_SIZE: the client fills the frame's client area
+                    position(c, client, {client->hwnd, 0, win->area.left, win->area.top, win->area.right - win->area.left,
+                                         win->area.bottom - win->area.top, 0x14});
+                    return done(0);
+                }
+                if (id == 0x07) { set_focus(c, client->hwnd); return done(0); } // WM_SETFOCUS
+                if (id == 0x111) { // WM_COMMAND: window-menu items activate children
+                    const Word command = Word(first & 0xffff);
+                    for (auto child_id : mdi_children(client))
+                        if (auto child = window(child_id); child && Word(child->menu) == command) {
+                            mdi_activate(c, client, child_id);
+                            return done(0);
+                        }
+                }
+            }
+            return done(default_proc(c, win, id, first, second, ansi));
+        }
+        auto client = window(win->parent);
+        if (client && client->mdi) {
+            switch (id) {
+            case 0x22: // WM_CHILDACTIVATE
+                mdi_activate(c, client, win->hwnd);
+                return done(0);
+            case 0x07: // WM_SETFOCUS
+                if (client->mdi->active != win->hwnd) mdi_activate(c, client, win->hwnd);
+                break;
+            case 0x10: // WM_CLOSE: the client destroys the child
+                send(c, client, 0x221, win->hwnd);
+                return done(0);
+            case 0x112: { // WM_SYSCOMMAND
+                const Word command = Word(first) & 0xfff0;
+                if (command == 0xf030) { mdi_maximize(c, client, win, true); return done(0); }  // SC_MAXIMIZE
+                if (command == 0xf120) { mdi_maximize(c, client, win, false); return done(0); } // SC_RESTORE
+                if (command == 0xf040) { send(c, client, 0x224, win->hwnd, 0); return done(0); } // SC_NEXTWINDOW
+                if (command == 0xf060) { send(c, win, 0x10); return done(0); }                    // SC_CLOSE
+                break;
+            }
+            default: break;
+            }
+        }
+        return done(default_proc(c, win, id, first, second, ansi));
+    }
+
+    // Moves client pixels by (dx, dy) inside `area`, changing only bits in
+    // `clip`. Returns the uncovered part of area & clip, which needs paint.
+    Region scroll_pixels(offscreen::Surface& surface, Rect area, Rect clip, int dx, int dy) {
+        const auto bounds = intersection(area, clip);
+        const auto destination = intersection(shifted(area, dx, dy), bounds);
+        if (!destination.empty()) {
+            const auto source = shifted(destination, -dx, -dy);
+            std::vector<Color> pixels(std::size_t(destination.right - destination.left) * std::size_t(destination.bottom - destination.top));
+            surface.read(source, pixels);
+            surface.write(destination, pixels);
+        }
+        Region uncovered = bounds.empty() ? Region{} : Region{bounds};
+        if (!destination.empty()) subtract(uncovered, destination);
+        return uncovered;
+    }
+
+    Va scroll_request(std::string_view name, Call& c) {
+        if (name == "ScrollDC") {
+            // (dc, dx, dy, scroll rect, clip rect, update region, update rect)
+            auto it = dcs.find(c.arg(0));
+            if (it == dcs.end()) return fail(c, 6);
+            auto& dc = it->second;
+            auto& target = surface(dc);
+            const Rect all = bounds(dc.clip);
+            const Rect area = c.arg(3) ? c.memory.read<Rect>(c.arg(3)) : all;
+            Rect clip = c.arg(4) ? intersection(c.memory.read<Rect>(c.arg(4)), all) : all;
+            if (dc.bitmap) bitmaps.prepare(dc.bitmap, clip);
+            auto uncovered = scroll_pixels(target, area, clip, int(c.arg(1)), int(c.arg(2)));
+            bitmaps.publish(dc.bitmap, clip);
+            if (c.arg(5)) {
+                auto shape = shapes.find(c.arg(5));
+                if (shape == shapes.end()) return fail(c, 6);
+                shape->second = uncovered;
+            }
+            if (c.arg(6)) c.memory.write(c.arg(6), bounds(uncovered));
+            return 1;
+        }
+        if (name == "EnableScrollBar") {
+            auto win = window(c.arg(0));
+            if (!win) return fail(c, 1400);
+            const Word bar = Word(c.arg(1)), arrows = Word(c.arg(2));
+            if (bar > 3 || arrows > 3) return fail(c, 87);
+            bool changed = false;
+            for (Word index : {0u, 1u}) {
+                if (bar == 2) { if (index) break; } // SB_CTL: the control's own bar
+                else if (bar != 3 && bar != index) continue;
+                auto& scroll = win->scroll[bar == 2 ? (win->style & 1 ? 1 : 0) : index];
+                changed |= scroll.arrows != arrows;
+                scroll.arrows = arrows;
+            }
+            return changed;
+        }
+        // ScrollWindow(hwnd, dx, dy, scroll, clip) and
+        // ScrollWindowEx(hwnd, dx, dy, scroll, clip, region, update, flags).
+        auto win = window(c.arg(0));
+        if (!win) return fail(c, 1400);
+        const bool extended = name == "ScrollWindowEx";
+        const int dx = int(c.arg(1)), dy = int(c.arg(2));
+        const Rect area = c.arg(3) ? c.memory.read<Rect>(c.arg(3)) : win->area;
+        const Rect clip = c.arg(4) ? intersection(c.memory.read<Rect>(c.arg(4)), win->area) : win->area;
+        // ScrollWindow invalidates and erases; without a scroll rectangle
+        // it also moves the children.
+        const Word flags = extended ? Word(c.arg(7)) : (c.arg(3) ? 6u : 7u);
+        if (caret.owner == win->hwnd && !caret.hidden) { caret.x += dx; caret.y += dy; }
+        auto uncovered = scroll_pixels(*win->surface, area, clip, dx, dy);
+        win->surface->present();
+        // The pending update region moves with the scrolled pixels.
+        Region moved;
+        for (auto r : win->dirty) {
+            auto inside = intersection(r, area);
+            if (inside.empty()) { moved.push_back(r); continue; }
+            auto shifted_part = intersection(shifted(inside, dx, dy), clip);
+            if (!shifted_part.empty()) moved.push_back(shifted_part);
+            Region rest{r};
+            subtract(rest, inside);
+            moved.insert(moved.end(), rest.begin(), rest.end());
+        }
+        win->dirty = std::move(moved);
+        if (flags & 1) { // SW_SCROLLCHILDREN
+            std::vector<Va> ids;
+            for (auto id : order)
+                if (auto w = window(id); w && w->parent == win->hwnd && (w->style & child_style) &&
+                    (!c.arg(3) || !intersection(w->screen, area).empty())) ids.push_back(id);
+            for (auto id : ids)
+                if (auto w = window(id))
+                    position(c, w, {w->hwnd, 0, w->screen.left + dx, w->screen.top + dy, 0, 0, 0x15}); // NOSIZE|NOZORDER|NOACTIVATE
+        }
+        if (flags & 2) for (auto r : uncovered) win->invalidate(r, flags & 4); // SW_INVALIDATE, SW_ERASE
+        if (extended) {
+            if (c.arg(5)) {
+                auto shape = shapes.find(c.arg(5));
+                if (shape == shapes.end()) return fail(c, 6);
+                shape->second = uncovered;
+            }
+            if (c.arg(6)) c.memory.write(c.arg(6), bounds(uncovered));
+            return uncovered.empty() ? 1 : uncovered.size() == 1 ? 2 : 3;
+        }
+        return 1;
     }
 
     // The 20 static colours of the default and system palettes.
@@ -6113,6 +6450,29 @@ struct Gui::Impl {
         if (name == "ChildWindowFromPoint") return from_point(c, true, 0u);
         if (name == "RealChildWindowFromPoint") return from_point(c, true, 1u);
         if (Va result; window_request(name, c, result)) return result;
+        if (Va result; mdi_request(name, c, result)) return result;
+        if (name == "ScrollWindow" || name == "ScrollWindowEx" || name == "ScrollDC" || name == "EnableScrollBar")
+            return scroll_request(name, c);
+        if (name == "CreateMDIWindowW" || name == "CreateMDIWindowA") {
+            // (class, title, style, x, y, width, height, client, instance, lParam)
+            auto client = window(c.arg(7));
+            if (!client || !client->mdi) return fail(c, 1400);
+            const bool narrow = name.ends_with('A');
+            auto text = [&](Va address) -> std::u16string {
+                if (address <= 0xffff) return {};
+                return narrow ? acp::decode(c.narrow(address, 256)) : c.wide(address, 256);
+            };
+            Scratch page(c.memory);
+            const auto klass_text = text(c.arg(0)), title_text = text(c.arg(1));
+            const Va klass = c.arg(0) <= 0xffff ? c.arg(0) : page.address + 64;
+            const Va title = page.address + 64 + 520;
+            if (c.arg(0) > 0xffff) c.memory.write(klass, klass_text.c_str(), (klass_text.size() + 1) * 2);
+            c.memory.write(title, title_text.c_str(), (title_text.size() + 1) * 2);
+            struct Create { Va klass, title, owner; int x, y, cx, cy; Word style, pad; Va param; } request{
+                klass, title, c.arg(8), int(c.arg(3)), int(c.arg(4)), int(c.arg(5)), int(c.arg(6)), Word(c.arg(2)), 0, c.arg(9)};
+            c.memory.write(page.address, request);
+            return send(c, client, 0x220, 0, page.address);
+        }
         if (name == "GetActiveWindow" || name == "GetForegroundWindow") return active_window;
         if (name.ends_with("DeferWindowPos")) return defer(name, c);
         if (name == "TrackMouseEvent" || name == "_TrackMouseEvent") return track(c);
@@ -6510,6 +6870,8 @@ bool Gui::supports(std::string_view name) {
         "DrawStateW", "DrawStateA", "DrawIcon", "InvertRect",
         "ChooseColorW", "ChooseColorA", "ChooseFontW", "ChooseFontA", "FindTextW", "FindTextA",
         "ReplaceTextW", "ReplaceTextA",
+        "DefFrameProcW", "DefFrameProcA", "DefMDIChildProcW", "DefMDIChildProcA", "TranslateMDISysAccel",
+        "CreateMDIWindowW", "CreateMDIWindowA", "ScrollWindow", "ScrollWindowEx", "ScrollDC", "EnableScrollBar",
         "PostThreadMessageW", "PostThreadMessageA", "GetQueueStatus", "GetInputState", "ReplyMessage",
         "AttachThreadInput", "keybd_event", "mouse_event", "SendInput",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
