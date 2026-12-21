@@ -222,6 +222,10 @@ template<typename Char> Va file_info(Call& c, Gui& gui, Files& files, Registry& 
         throw FileError(87,"invalid SHGetFileInfo request");
     if (!(flags&pidl)) path=input<Char>(c,c.arg(0));
     if (flags==executable) return executable_type(files,path);
+    // SHGetFileInfo("", 0, ..., SHGFI_SYSICONINDEX) is the usual way to get
+    // the system image list handle (Delphi and Lazarus programs); answer it
+    // as for the drive root.
+    if (path.empty() && (flags&list) && !(flags&(pidl|attrs|type|display))) path=u"C:\\";
     using Record=FileRecord<Char>;
     constexpr auto bytes=offsetof(Record,type)+sizeof(Record::type);
     if (!out || Word(c.arg(3))<bytes) throw FileError(87,"short SHFILEINFO");

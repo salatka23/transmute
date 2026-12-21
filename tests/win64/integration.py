@@ -17,6 +17,7 @@ EXPECTED = {
     "extended": b"",
     "unwind": b"",
     "target_context": b"",
+    "foreign_unwind": b"foreign unwind records and exit from a termination handler OK\n",
     "compat_display": b"no display driver: D3DKMT, display config and SetupAPI report absence\n",
     "cxx_client": b"C++ exceptions across a DLL and native callback OK\n",
     "cxx_eh": b"MS x64 typed catches, base adjustment and unwind order OK\n",

@@ -227,5 +227,10 @@ int entry(void) {
     if (get("crypt32", "CryptQueryObject")(1, W("x"), 0x3ffe, 14, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0, (u64)0) ||
         GetLastError() != 0x80092009u || get("shell32", "SHAppBarMessage")(5, buffer)) return 44;
     if (!get("user32", "DrawAnimatedRects")(0, 3, info, info)) return 45;
+
+    // Lazarus fetches the system image list with an empty path.
+    static u8 file_info[696];
+    if (!get("shell32", "SHGetFileInfoW")(W(""), 0, file_info, 696, 0x4000 | 0x1)) return 46;
+
     return PRINT("application startup services OK\n") ? 0 : 60;
 }
