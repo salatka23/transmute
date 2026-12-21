@@ -1097,7 +1097,7 @@ win64_import_library(compat_extra_kernel32 "${compat_tests}")
 win64_fixture(compat_extra SOURCE "${compat_tests}/compat_extra.c"
     LIBS "${guest_dir}/compat_extra_kernel32.lib" HEADERS "${api_header}")
 win64_integration(compat_extra compat_extra)
-foreach(module kernel32 combase ntdll)
+foreach(module kernel32 combase ntdll user32)
     win64_import_library(compat_core_${module} "${compat_tests}")
     list(APPEND compat_core_libs "${guest_dir}/compat_core_${module}.lib")
 endforeach()

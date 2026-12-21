@@ -1,6 +1,7 @@
 // Core Win32 services from the Microsoft Learn reference: Windows Runtime
 // strings and activation, activation-context sections, process exit codes,
-// NT counted strings and the C runtime subset that NTDLL exports.
+// NT counted strings and the C runtime subset that NTDLL exports, 16-bit
+// file functions, NT virtual memory and accessibility event hooks.
 #include "api.h"
 
 typedef void* hstring;
@@ -30,6 +31,25 @@ IMPORT int GetExitCodeProcess(handle,u32*);
 IMPORT int FindActCtxSectionStringW(u32,const void*,u32,const u16*,void*);
 IMPORT int FindActCtxSectionStringA(u32,const void*,u32,const char*,void*);
 IMPORT int QueryActCtxW(u32,handle,void*,u32,void*,u64,u64*);
+IMPORT int _lcreat(const char*,int);
+IMPORT int _lopen(const char*,int);
+IMPORT u32 _lwrite(int,const char*,u32);
+IMPORT u32 _lread(int,void*,u32);
+IMPORT long _llseek(int,long,int);
+IMPORT int _lclose(int);
+IMPORT int OpenFile(const char*,void*,u32);
+IMPORT int GetSystemPowerStatus(void*);
+IMPORT int QueryIdleProcessorCycleTime(u32*,u64*);
+IMPORT int Wow64DisableWow64FsRedirection(void**);
+IMPORT u32 NtAllocateVirtualMemory(handle,void**,u64,u64*,u32,u32);
+IMPORT u32 NtFreeVirtualMemory(handle,void**,u64*,u32);
+IMPORT u32 NtQueryVirtualMemory(handle,const void*,u32,void*,u64,u64*);
+IMPORT u32 NtQuerySystemTime(long long*);
+typedef void (*event_proc)(handle,u32,handle,long,long,u32,u32);
+IMPORT handle SetWinEventHook(u32,u32,handle,event_proc,u32,u32,u32);
+IMPORT int UnhookWinEvent(handle);
+IMPORT void NotifyWinEvent(u32,handle,long,long);
+IMPORT int IsWinEventHookInstalled(u32);
 
 typedef struct { u16 length, maximum; u32 pad; void* buffer; } counted;
 IMPORT void RtlInitUnicodeString(counted*,const u16*);
@@ -153,6 +173,55 @@ static int kernel(void) {
     return 0;
 }
 
+static int legacy(void) {
+    int file = _lcreat("C:\\legacy.txt", 0);
+    if (file == -1 || _lwrite(file, "abcdef", 6) != 6 || _llseek(file, 2, 0) != 2) return 70;
+    char text[8] = {0};
+    if (_lread(file, text, 8) != 4 || !same8(text, "cdef") || _lclose(file)) return 71;
+    if ((file = _lopen("C:\\legacy.txt", 0)) == -1 || _llseek(file, 0, 2) != 6 || _lclose(file)) return 72;
+    u8 info[136];
+    if (OpenFile("C:\\legacy.txt", info, 0x4000) != 1 || info[0] != 136) return 73;
+    if (OpenFile("C:\\missing.txt", info, 0x4000) != -1 || *(u16*)(info + 2) != 2) return 74;
+    u8 power[12];
+    if (!GetSystemPowerStatus(power) || power[0] != 1 || power[1] != 128) return 75;
+    u32 length = 0;
+    if (!QueryIdleProcessorCycleTime(&length, 0) || length != 64) return 76;
+    u64 cycles[8];
+    if (!QueryIdleProcessorCycleTime(&length, cycles)) return 77;
+    void* old = (void*)1;
+    if (Wow64DisableWow64FsRedirection(&old) || old || GetLastError() != 1) return 78;
+    return 0;
+}
+
+static int events_seen;
+static void on_event(handle hook, u32 event, handle window, long object, long child, u32 thread, u32 time) {
+    (void)hook; (void)window; (void)thread; (void)time;
+    if (event == 0x8005 && object == -4 && child == 7) ++events_seen;
+}
+
+static int nt_memory(void) {
+    void* base = 0;
+    u64 size = 5000;
+    if (NtAllocateVirtualMemory(GetCurrentProcess(), &base, 0, &size, 0x3000, 4) || !base || size != 8192) return 80;
+    *(volatile u32*)base = 0x12345678;
+    u64 info[6], written = 0;
+    if (NtQueryVirtualMemory(GetCurrentProcess(), base, 0, info, sizeof(info), &written) || written != 48 ||
+        info[0] != (u64)base || info[3] != 8192) return 81;
+    if (NtQueryVirtualMemory(GetCurrentProcess(), base, 0, info, 8, &written) != 0xc0000004) return 82;
+    size = 0;
+    if (NtFreeVirtualMemory(GetCurrentProcess(), &base, &size, 0x8000) || size != 8192) return 83;
+    long long now = 0;
+    if (NtQuerySystemTime(&now) || now < 130000000000000000ll) return 84;
+    handle hook = SetWinEventHook(0x8000, 0x80ff, 0, on_event, 0, 0, 0);
+    if (!hook || !IsWinEventHookInstalled(0x8005) || IsWinEventHookInstalled(0x10)) return 85;
+    NotifyWinEvent(0x8005, 0, -4, 7);
+    NotifyWinEvent(0x0010, 0, -4, 7);
+    if (events_seen != 1 || !UnhookWinEvent(hook) || UnhookWinEvent(hook)) return 86;
+    NotifyWinEvent(0x8005, 0, -4, 7);
+    if (events_seen != 1 || SetWinEventHook(2, 1, 0, on_event, 0, 0, 0)) return 87;
+    return 0;
+}
+
 static int nt(void) {
     counted a, b, c;
     RtlInitUnicodeString(&a, W("Hello"));
@@ -207,7 +276,9 @@ int entry(void) {
     int code = winrt();
     if (!code) code = kernel();
     if (!code) code = nt();
+    if (!code) code = legacy();
+    if (!code) code = nt_memory();
     if (code) ExitProcess(code);
-    PRINT("WinRT strings, activation contexts and NT strings OK\n");
+    PRINT("WinRT strings, activation contexts, NT strings and legacy files OK\n");
     return 0;
 }

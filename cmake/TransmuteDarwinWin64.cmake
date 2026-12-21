@@ -122,7 +122,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/console.cpp
     src/win64/runtime/library_paths.cpp src/win64/runtime/assembly.cpp
     src/win64/runtime/format.cpp src/win64/runtime/streams.cpp src/win64/runtime/stl_sync.cpp
-    src/win64/runtime/crt.cpp src/win64/runtime/compat.cpp src/win64/runtime/compat_system.cpp src/win64/runtime/winrt.cpp src/win64/runtime/nt_strings.cpp
+    src/win64/runtime/crt.cpp src/win64/runtime/compat.cpp src/win64/runtime/compat_system.cpp src/win64/runtime/winrt.cpp src/win64/runtime/nt_strings.cpp src/win64/runtime/kernel_core.cpp
     src/win64/runtime/profile.cpp src/win64/runtime/compat_shell.cpp src/win64/runtime/fibers.cpp src/win64/runtime/security.cpp src/win64/runtime/kernel_extra.cpp src/win64/runtime/system_extra.cpp src/win64/runtime/shared_data.cpp src/win64/runtime/crt_math.cpp src/win64/runtime/crt_strings.cpp
     src/win64/runtime/crt_extra.cpp src/win64/runtime/cxx_support.cpp src/win64/runtime/msvcp_streams.cpp
     src/win64/runtime/crt_signals.cpp src/win64/runtime/crt_time.cpp

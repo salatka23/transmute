@@ -21,3 +21,7 @@ toupper
 _itoa
 _ui64tow
 wcstoul
+NtAllocateVirtualMemory
+NtFreeVirtualMemory
+NtQueryVirtualMemory
+NtQuerySystemTime

@@ -387,6 +387,9 @@ struct Gui::Impl {
     // or forward hooks across guest processes or threads.
     using Hooks = std::map<Va, Va>;
     Hooks before_send, after_send;
+    // SetWinEventHook registrations, keyed by HWINEVENTHOOK.
+    struct WinEventHook { Word first, last, process, thread, flags, owner; Va proc; };
+    std::map<Va, WinEventHook> win_events;
     struct HookFrame {
         Hooks* hooks{};
         Va before{};
@@ -3759,7 +3762,45 @@ struct Gui::Impl {
         if (name == "LockSetForegroundWindow") return done(1);
         if (name == "GetMessageExtraInfo") return done(0); // scripted input carries no extra information
         if (name == "SetMessageExtraInfo") return done(0);
-        if (name == "NotifyWinEvent") return done(0); // no accessibility clients listen
+        if (name == "NotifyWinEvent") {
+            // Deliver to this process's matching hooks on the calling thread.
+            // WINEVENT_SKIPOWNTHREAD (1) and SKIPOWNPROCESS (2) filter them.
+            const auto event = Word(c.arg(0));
+            std::vector<std::pair<Va, Va>> targets;
+            for (const auto& [id, hook] : win_events) {
+                if (event < hook.first || event > hook.last) continue;
+                if (hook.thread && hook.thread != c.thread_id()) continue;
+                if (hook.process && hook.process != c.process_id()) continue;
+                if ((hook.flags & 2) || ((hook.flags & 1) && hook.owner == c.thread_id())) continue;
+                targets.emplace_back(id, hook.proc);
+            }
+            const auto time = Word(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            for (const auto& [id, proc] : targets) {
+                if (!win_events.contains(id)) continue; // an earlier callback unhooked it
+                c.callback(proc, std::array<Va, 7>{id, event, c.arg(1), Va(std::int64_t(std::int32_t(c.arg(2)))),
+                                                   Va(std::int64_t(std::int32_t(c.arg(3)))), c.thread_id(), time});
+            }
+            return done(0);
+        }
+        if (name == "SetWinEventHook") {
+            // (eventMin, eventMax, hmod, proc, process, thread, flags)
+            const auto first = Word(c.arg(0)), last = Word(c.arg(1)), flags = Word(c.arg(6));
+            if (!c.arg(3)) return failed(1427);               // ERROR_INVALID_FILTER_PROC
+            if (first > last) return failed(1426);            // ERROR_INVALID_HOOK_FILTER
+            if ((flags & 4) && !c.arg(2)) return failed(1428); // WINEVENT_INCONTEXT needs ERROR_HOOK_NEEDS_HMOD
+            const auto id = handle();
+            win_events.emplace(id, WinEventHook{first, last, Word(c.arg(4)), Word(c.arg(5)), flags,
+                                                c.thread_id(), c.arg(3)});
+            return done(id);
+        }
+        if (name == "UnhookWinEvent") return win_events.erase(c.arg(0)) ? done(1) : failed(6);
+        if (name == "IsWinEventHookInstalled") {
+            const auto event = Word(c.arg(0));
+            for (const auto& [id, hook] : win_events)
+                if (event >= hook.first && event <= hook.last) return done(1);
+            return done(0);
+        }
         if (name == "BlockInput") return failed(5); // needs a high-integrity process
         if (name == "ExitWindowsEx") return failed(Word(c.arg(0)) & 0xf ? 1314 : 5); // ERROR_PRIVILEGE_NOT_HELD
         if (name == "WaitForInputIdle") return done(0); // WAIT_OBJECT_0
@@ -7428,6 +7469,8 @@ struct Gui::Impl {
             return send(c,win,set_text,0,c.arg(1),name.ends_with('A'));
         if (name == "GetWindowTextW" || name=="GetWindowTextA")
             return send(c,win,get_text,Word(c.arg(2)),c.arg(1),name.ends_with('A'));
+        // The stored caption, without sending WM_GETTEXT to the window.
+        if (name == "InternalGetWindowText") return copy_text(c,c.arg(1),int(c.arg(2)),win->title);
         if (name == "GetWindowTextLengthW" || name=="GetWindowTextLengthA")
             return send(c,win,text_length,0,0,name.ends_with('A'));
         if (name.starts_with("GetWindowLong") || name.starts_with("SetWindowLong"))
@@ -7595,7 +7638,7 @@ bool Gui::supports(std::string_view name) {
         "IsIconic", "IsZoomed", "GetWindowPlacement", "SetWindowPlacement", "BeginDeferWindowPos",
         "DeferWindowPos", "EndDeferWindowPos", "GetWindowDC", "GetClassNameA", "GetWindowTextA",
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
-        "GetWindowTextW", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
+        "GetWindowTextW", "InternalGetWindowText", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
         "RegisterWindowMessageA", "FindWindowA", "FindWindowExA",
         "GetWindowLongPtrA", "SetWindowLongPtrA", "GetWindowLongA", "SetWindowLongA",
         "SetWindowTextA", "GetWindowTextLengthA", "SendMessageA", "SendMessageTimeoutA",
@@ -7609,7 +7652,7 @@ bool Gui::supports(std::string_view name) {
         "Escape", "ExtEscape", "PrintDlgW", "PrintDlgA", "PrintDlgExW", "PrintDlgExA", "PageSetupDlgW", "PageSetupDlgA",
         "ChildWindowFromPoint", "RealChildWindowFromPoint", "GetTopWindow", "WindowFromDC", "GetShellWindow",
         "AllowSetForegroundWindow", "LockSetForegroundWindow", "GetMessageExtraInfo", "SetMessageExtraInfo",
-        "NotifyWinEvent", "BlockInput", "ExitWindowsEx", "WaitForInputIdle", "GetProcessDefaultLayout",
+        "NotifyWinEvent", "SetWinEventHook", "UnhookWinEvent", "IsWinEventHookInstalled", "BlockInput", "ExitWindowsEx", "WaitForInputIdle", "GetProcessDefaultLayout",
         "SetProcessDefaultLayout", "GetLastInputInfo", "GetGuiResources", "SetCaretBlinkTime", "SetSysColors",
         "GetGUIThreadInfo", "RegisterDeviceNotificationW", "RegisterDeviceNotificationA",
         "RegisterPowerSettingNotification", "UnregisterDeviceNotification", "UnregisterPowerSettingNotification",
