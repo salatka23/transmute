@@ -1,0 +1,17 @@
+LIBRARY oleaut32.dll
+EXPORTS
+    CreateTypeLib2
+    LoadTypeLib
+    LoadTypeLibEx
+    LoadRegTypeLib
+    RegisterTypeLib
+    UnRegisterTypeLib
+    QueryPathOfRegTypeLib
+    DispCallFunc
+    SafeArrayAllocDescriptor
+    SafeArrayAllocData
+    VarAdd
+    VarCmp
+    VarFormatNumber
+    VarParseNumFromStr
+    VarNumFromParseNum
