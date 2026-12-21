@@ -30,6 +30,10 @@ bool restartable(std::string_view name) {
     return name=="mbrtowc" || name=="mbrlen" || name=="mbsrtowcs" || name=="wcrtomb";
 }
 
+// Single-byte conversions: EOF (-1) and WEOF (0xffff) mark characters that
+// are not exactly one byte in the current locale.
+bool single_byte(std::string_view name) { return name=="wctob" || name=="btowc"; }
+
 bool conversion(std::string_view name) {
     return name=="mbstowcs" || name=="wcstombs" || name=="mbstowcs_s" || name=="wcstombs_s" ||
            name=="mbtowc" || name=="mblen" || name=="wctomb" || name=="wctomb_s" || restartable(name);
@@ -369,6 +373,16 @@ struct Locale::Impl {
             lock.unlock();
             return collate_strings(name,c);
         }
+        if (single_byte(name)) {
+            const bool unicode = current[ctype] == Profile::en_us;
+            if (name == "btowc") {
+                const auto value = std::int32_t(c.arg(0));
+                if (value < 0 || value > 0xff || (unicode && value >= 0x80)) return 0xffff;
+                return Va(value);
+            }
+            const auto unit = std::uint32_t(c.arg(0)) & 0xffff;
+            return unit < (unicode ? 0x80u : 0x100u) ? Va(unit) : ~Va{};
+        }
         if (conversion(name)) {
             const bool unicode = current[ctype] == Profile::en_us;
             lock.unlock();
@@ -404,7 +418,7 @@ Locale::~Locale() = default;
 
 bool Locale::supports(std::string_view name) {
     return name == "setlocale" || name == "_wsetlocale" || name == "localeconv" ||
-           name == "_configthreadlocale" || conversion(name) || collation(name);
+           name == "_configthreadlocale" || conversion(name) || collation(name) || single_byte(name);
 }
 
 std::optional<Va> Locale::dispatch(std::string_view name, Call& c, Streams& streams, Va teb) {

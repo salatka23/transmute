@@ -32,6 +32,8 @@ API int strcoll(const char*,const char*);
 API int wcscoll(const W*,const W*);
 API U strxfrm(char*,const char*,U);
 API U wcsxfrm(W*,const W*,U);
+API int wctob(unsigned);
+API unsigned btowc(int);
 API int *_errno(void);
 API int puts(const char*);
 API H CreateThread(H,U,D(*)(H),H,D,D*);
@@ -154,7 +156,9 @@ static int restartable(void) {
     CHECK(mbsrtowcs(w,&p,16,&state)==3 && !p && weq(w,L"Aé雪"));
     p=s;
     CHECK(mbsrtowcs(w,&p,2,&state)==2 && p==s+3 && mbsrtowcs(0,&p,0,&state)==1 && p==s+3);
+    CHECK(wctob('A')=='A' && wctob(0xe9)==-1 && btowc('A')=='A' && btowc(0xe9)==0xffff);
     CHECK(setlocale(CTYPE,"C"));
+    CHECK(wctob(0xe9)==0xe9 && wctob(0x96ea)==-1 && btowc(0xe9)==0xe9 && btowc(-1)==0xffff);
     CHECK(strcoll("abc","abd")<0 && strcoll("b","a")>0 && !strcoll("x","x") && wcscoll(L"a",L"b")<0);
     CHECK(strxfrm(b,"key",4)==3 && eq(b,"key") && strxfrm(0,"long",0)==4);
     CHECK(wcsxfrm(w,L"ab",3)==2 && weq(w,L"ab"));

@@ -20,5 +20,7 @@ EXPORTS
     wcscoll
     strxfrm
     wcsxfrm
+    wctob
+    btowc
     _errno
     puts
