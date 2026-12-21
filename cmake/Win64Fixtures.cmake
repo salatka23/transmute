@@ -1216,6 +1216,14 @@ foreach(program d3d9 d3d9_pipeline)
     set_tests_properties(win64_m6_${program} PROPERTIES TIMEOUT 65)
 endforeach()
 
+# SDL 2's Direct3D 9 renderer from the fetched release DLL (fetch-sdl2.sh).
+win64_fixture(sdl_d3d9 SOURCE "${graphics_tests}/sdl_d3d9.c"
+    LIBS "${kernel_lib}" HEADERS "${api_header}" FLAGS -fno-unroll-loops -fno-vectorize -fno-slp-vectorize)
+add_test(NAME win64_m6_sdl_d3d9 COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/sdl_d3d9.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/sdl_d3d9.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "${PROJECT_SOURCE_DIR}/artifacts/win64/sdl2/SDL2.dll")
+set_tests_properties(win64_m6_sdl_d3d9 PROPERTIES TIMEOUT 130 SKIP_RETURN_CODE 77)
+
 # `--d3d dxvk=DIR` loads Direct3D DLLs from DIR; an owned stand-in checks it.
 win64_fixture(d3d_stand_in DLL NOENTRY SOURCE "${graphics_tests}/d3d_stand_in.c" HEADERS "${api_header}")
 win64_fixture(d3d_route SOURCE "${graphics_tests}/d3d_route.c"
