@@ -49,6 +49,13 @@ public:
     std::optional<Va> dispatch(std::string_view name, Call& call);
     GuiStats statistics() const;
 
+    // MsgWaitForMultipleObjects(Ex) for the calling thread. `poll` waits on
+    // the kernel handles for at most the given milliseconds and returns the
+    // Win32 wait result; it is empty without handles. A result of `count`
+    // (WAIT_OBJECT_0 + count) means matching queue input is available.
+    Va wait_for_input(Call& c, unsigned count, unsigned mask, unsigned flags, unsigned timeout,
+                      const std::function<Va(unsigned)>& poll);
+
     // File dialogs share the guest process's drive and current directory.
     void bind_files(Files& files);
 

@@ -278,6 +278,7 @@ bool Runtime::supports(std::string_view name) {
     return std::find(std::begin(known),std::end(known),name) != std::end(known) ||
         FunctionTables::supports(name) || Com::supports(name) || Clipboard::supports(name) || InitOnce::supports(name) ||
         SystemServices::supports(name) || Streams::supports(name) || LibraryPaths::supports(name) || Digests::supports(name) ||
+        name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx" ||
         Direct2D::supports(name) || GdiPlus::supports(name) || DirectWrite::supports(name) || Graphics::supports(name) || !Gl::owner(name).empty() ||
         shell_supports(name) || Environment::supports(name) || Multimedia::supports(name) || Urls::supports(name) ||
         ResourceApi::supports(name) || VersionApi::supports(name) || Gui::supports(name) ||
@@ -518,6 +519,29 @@ void Runtime::dispatch(GuestThread& t) {
         });
     }
     if (!result && Clipboard::supports(name)) result = clipboard_.dispatch(name,call,t.cpu.gs_base);
+    if (!result && (name=="MsgWaitForMultipleObjects" || name=="MsgWaitForMultipleObjectsEx")) {
+        // Kernel handles are polled through the ordinary wait on this guest
+        // thread, so mutex ownership and the last error stay per thread.
+        const bool ex = name.ends_with("Ex");
+        const Va count = t.argument(0), handles = t.argument(1);
+        const unsigned flags = ex ? unsigned(t.argument(4)) : (t.argument(2) ? 1u : 0u); // MWMO_WAITALL
+        const unsigned timeout = unsigned(ex ? t.argument(2) : t.argument(3));
+        const unsigned mask = unsigned(ex ? t.argument(3) : t.argument(4));
+        const std::array<Va,4> saved{t.cpu.gpr[Rcx],t.cpu.gpr[Rdx],t.cpu.gpr[R8],t.cpu.gpr[R9]};
+        auto poll = [&](unsigned milliseconds) -> Va {
+            t.cpu.gpr[Rcx] = count;
+            t.cpu.gpr[Rdx] = handles;
+            t.cpu.gpr[R8] = flags & 1;
+            t.cpu.gpr[R9] = milliseconds;
+            Call wait(t);
+            const auto status = threads_.dispatch("WaitForMultipleObjects",wait).value_or(0xffffffff);
+            t.cpu.gpr[Rcx] = saved[0]; t.cpu.gpr[Rdx] = saved[1]; t.cpu.gpr[R8] = saved[2]; t.cpu.gpr[R9] = saved[3];
+            return status;
+        };
+        if (count > 63 || (count && !handles)) { call.error(87); result = 0xffffffff; }
+        else result = gui_.wait_for_input(call, unsigned(count), mask, flags, timeout,
+                                          count ? std::function<Va(unsigned)>(poll) : std::function<Va(unsigned)>());
+    }
     if (!result && Gui::supports(name)) result = gui_.dispatch(name,call);
     if (!result && (Automation::supports(name) ||
                     (service.library=="oleaut32.dll" && name.starts_with("AUTO."))))

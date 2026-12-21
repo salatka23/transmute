@@ -1217,3 +1217,4 @@ win64_surface(popup "GUI popup menus OK" "class=#32768 command 201" "class=#3276
     "class=#32768 command 301" "class=#32768 command 402")
 win64_surface(gdiplus "GDI+ flat API OK")
 win64_surface(brushes "GUI pattern brushes OK")
+win64_surface(queue "GUI message queue waits OK")

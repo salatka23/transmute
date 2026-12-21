@@ -145,6 +145,7 @@ bool Runtime::system_export(Name library, Name name) {
         name == "ntohs" || name == "ntohl") return library == "ws2_32.dll";
     if (Urls::supports(name)) return library == (name.starts_with("WinHttp") ? "winhttp.dll" : "wininet.dll");
     if (Gui::supports(name)) return library == gui_module(name);
+    if (name == "MsgWaitForMultipleObjects" || name == "MsgWaitForMultipleObjectsEx") return library == "user32.dll";
     if (Clipboard::supports(name) || name.starts_with("LoadString") || name.starts_with("Char") ||
         name.starts_with("wsprintf") || name.starts_with("wvsprintf")) return library == "user32.dll";
     if (name.starts_with("lstrlen")) return kernel;

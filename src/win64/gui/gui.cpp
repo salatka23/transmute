@@ -37,6 +37,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -370,6 +371,11 @@ struct Gui::Impl {
     std::optional<Rect> pointer_limit;
     bool cursor_shown{true};
     Word mouse_buttons{};
+    // QS_* classes posted since the last GetQueueStatus, GetMessage or
+    // PeekMessage (guarded by queue_mutex), and the level-triggered paint,
+    // timer and script classes reported by the last GetQueueStatus.
+    Word fresh{}, reported_levels{};
+    std::atomic<Word> gui_thread{};
 
     explicit Impl(ResourceApi* api)
         : resources(api), menus(api), bitmaps(api, [this] { return handle(); },
@@ -991,6 +997,9 @@ struct Gui::Impl {
     Va translate(Call& c, const Message& m) {
         if (m.id == 0x101 || m.id == 0x105) return 1;
         if (m.id != 0x100 && m.id != 0x104) return 0;
+        // SendInput with KEYEVENTF_UNICODE carries the character in the
+        // high word of lParam and the VK_PACKET virtual key.
+        if (m.w == 0xe7) return post(c, m.hwnd, m.id + 2, (m.l >> 16) & 0xffff, m.l & 0xffff);
         // Use the same guest-only layout and modifier state as ToUnicode.
         if (auto ch = keyboard.character(Word(m.w), keyboard.keys))
             post(c, m.hwnd, m.id + 2, *ch, m.l);
@@ -2816,6 +2825,7 @@ struct Gui::Impl {
         if (acp::sync_only(id)) return fail(c,1159); // ERROR_MESSAGE_SYNC_ONLY
         if (queue.size() >= 10000) return fail(c, 1816);
         queue.emplace_back(Message{hwnd,id,0,w,l,now_ms(),pointer.x,pointer.y},ansi && acp::character(id));
+        fresh |= queue_class(id);
         if (have_app) offscreen::signal();
         else queue_changed.notify_one();
         return 1;
@@ -2882,6 +2892,224 @@ struct Gui::Impl {
         return pair;
     }
 
+    bool script_eligible(const GuiCommand& item, const Hwnd& win) {
+        return win && !win->destroying && shown(win) && enabled(win) &&
+               (item.class_name.empty() || folded(win->name) == item.class_name);
+    }
+
+    // The window a script action would be delivered to now, if any.
+    Va script_target(const GuiCommand& item) {
+        if (item.target == GuiCommand::Target::Focus)
+            return script_eligible(item, window(focus)) ? focus : 0;
+        if (item.target == GuiCommand::Target::Class) {
+            for (auto id : order) if (script_eligible(item, window(id))) return id;
+            return 0;
+        }
+        // Guest handles increase monotonically. Prefer the oldest
+        // visible unowned top-level window over any transient popup.
+        for (const auto& [id, win] : windows)
+            if (!win->parent && !(win->style & child_style) && script_eligible(item, win)) return id;
+        return 0;
+    }
+
+    // GetQueueStatus classes of a queued message.
+    static Word queue_class(Word id) {
+        if (id >= 0x100 && id <= 0x109) return 0x1;    // QS_KEY
+        if (id == 0x200) return 0x2;                   // QS_MOUSEMOVE
+        if (id >= 0x201 && id <= 0x20e) return 0x4;    // QS_MOUSEBUTTON
+        if (id == 0x113) return 0x10;                  // QS_TIMER
+        if (id == 0x312) return 0x80;                  // QS_HOTKEY
+        return 0x108;                                  // QS_POSTMESSAGE | QS_ALLPOSTMESSAGE
+    }
+
+    // Classes of messages already in the posted queue.
+    Word posted_classes() {
+        std::lock_guard lock(queue_mutex);
+        Word bits = pending_bytes.empty() ? 0 : 0x1u;
+        for (const auto& m : queue) bits |= queue_class(m.id);
+        return bits;
+    }
+
+    // Paint, due timers and deliverable script actions are generated on
+    // demand by GetMessage, so they are reported while they are pending.
+    Word level_classes() {
+        Word bits = 0;
+        for (const auto& [id, win] : windows)
+            if (shown(win) && !locked(win) && (!win->dirty.empty() || win->internal_paint || win->frame_dirty)) {
+                bits |= 0x20; // QS_PAINT
+                break;
+            }
+        const auto now = events::Timers::Clock::now();
+        for (const auto& [key, timer] : timers.pending)
+            if (timer.due <= now) { bits |= 0x10; break; }
+        if (!constructing && !commands.empty()) {
+            const auto& item = commands.front();
+            if (item.expected_row || staged || script_target(item)) {
+                const bool key = item.message >= 0x100 && item.message <= 0x109;
+                bits |= key ? 0x1u : 0x108u;
+            }
+        }
+        return bits;
+    }
+
+    // MsgWaitForMultipleObjects(Ex). `poll` waits for the kernel handles
+    // for a number of milliseconds and returns the Win32 wait result.
+    Va wait_for_input(Call& c, Word count, Word mask, Word flags, Word timeout,
+                      const std::function<Va(Word)>& poll) {
+        constexpr Va failed = 0xffffffff, timed_out = 258;
+        if ((mask & ~0x1cffu) || (flags & ~7u)) return fail(c, 87, failed);
+        using Clock = events::Timers::Clock;
+        if (!offscreen::main_thread()) {
+            // Only the GUI thread has a message queue in this process.
+            if (poll) return poll(timeout);
+            if (timeout == ~0u) for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+            return timed_out;
+        }
+        const bool all = flags & 1, available = flags & 4;
+        const auto start = Clock::now();
+        const auto deadline = timeout == ~0u ? Clock::time_point::max() : start + std::chrono::milliseconds(timeout);
+        auto step = std::chrono::milliseconds(1);
+        for (;;) {
+            if (poll && !all) {
+                const auto result = poll(0);
+                if (result != timed_out) return result;
+            }
+            if (have_app) receive(c, false);
+            Word input = level_classes();
+            {
+                std::lock_guard lock(queue_mutex);
+                input |= fresh;
+            }
+            if (available) input |= posted_classes();
+            if (input & mask) {
+                // MWMO_WAITALL needs every handle signalled at the same time.
+                if (!all || !poll) return count;
+                const auto result = poll(0);
+                if (result < count) return count;
+                if (result != timed_out) return result;
+            }
+            const auto now = Clock::now();
+            if (now >= deadline) return timed_out;
+            auto wake = deadline;
+            for (const auto& [key, timer] : timers.pending) wake = std::min(wake, timer.due);
+            if (tracking.flags & 1) wake = std::min(wake, hover_due);
+            if (poll) {
+                wake = std::min(wake, now + step);
+                step = std::min(step * 2, std::chrono::milliseconds(16));
+            } else if (wake == Clock::time_point::max() && !have_app && commands.empty()) {
+                // Nothing in this process can produce input: no handles,
+                // timers or script remain (GetMessage fails the same way).
+                return fail(c, 1444, failed);
+            } else if (!commands.empty()) wake = std::min(wake, now + std::chrono::milliseconds(16));
+            if (have_app) {
+                receive(c, true, unsigned(std::chrono::ceil<std::chrono::milliseconds>(wake - now).count()));
+            } else {
+                std::unique_lock lock(queue_mutex);
+                queue_changed.wait_until(lock, wake, [&] { return (fresh & mask) != 0; });
+            }
+        }
+    }
+
+    // SendInput, keybd_event and mouse_event inject into the GUI queue.
+    void inject_key(Word vk, Word scan, Word flags) {
+        auto win = window(focus);
+        if (!win || win->destroying) win = window(active_window);
+        if (!win || win->destroying) return;
+        const bool up = flags & 2;                     // KEYEVENTF_KEYUP
+        if (flags & 4) {                               // KEYEVENTF_UNICODE
+            const Word bits = 1 | (scan << 16) | (up ? 0xc0000000u : 0);
+            return enqueue(win->hwnd, 0x100 + unsigned(up), 0xe7, bits); // VK_PACKET
+        }
+        if (flags & 8) vk = events::Keyboard::map(scan, 1); // KEYEVENTF_SCANCODE: MAPVK_VSC_TO_VK
+        else if (!scan) scan = events::Keyboard::map(vk, 0); // MAPVK_VK_TO_VSC
+        vk &= 0xff;
+        if (!vk) return;
+        const bool system = vk == 0x12 || vk == 0xa4 || vk == 0xa5 || (keyboard.keys[0x12] & 128);
+        Word bits = 1 | ((scan & 255) << 16) | ((flags & 1) ? 1u << 24 : 0); // KEYEVENTF_EXTENDEDKEY
+        if (system && !(keyboard.keys[0x11] & 128)) bits |= 1u << 29;
+        if (up || (keyboard.keys[vk] & 128)) bits |= 1u << 30;
+        if (up) bits |= 1u << 31;
+        enqueue(win->hwnd, ((bits & (1u << 29)) ? 0x104 : 0x100) + unsigned(up), vk, bits);
+    }
+
+    void inject_mouse(int dx, int dy, Word data, Word flags) {
+        if (flags & 1) { // MOUSEEVENTF_MOVE
+            Point target{pointer.x + dx, pointer.y + dy};
+            if (flags & 0x8000) { // MOUSEEVENTF_ABSOLUTE: 0..65535 over the primary screen
+                const auto screen = screen_bounds();
+                target = {int(std::int64_t(dx) * (screen.right - screen.left) / 65536) + screen.left,
+                          int(std::int64_t(dy) * (screen.bottom - screen.top) / 65536) + screen.top};
+            }
+            move_pointer(target);
+        }
+        auto win = window(capture ? capture : hit_test(pointer.x, pointer.y));
+        if (!win || win->destroying) return;
+        const Word modifiers = (keyboard.keys[0x10] & 128 ? 4u : 0u) | (keyboard.keys[0x11] & 128 ? 8u : 0u);
+        struct Button { Word down, up, mask, message; };
+        constexpr Button buttons[]{{2, 4, 1, 0x201}, {8, 0x10, 2, 0x204}, {0x20, 0x40, 16, 0x207}};
+        for (const auto& b : buttons) {
+            if (flags & b.down) {
+                mouse_buttons |= b.mask;
+                enqueue(win->hwnd, b.message, mouse_buttons | modifiers, packed(local_pointer(screen_rect(win))));
+            }
+            if (flags & b.up) {
+                mouse_buttons &= ~b.mask;
+                enqueue(win->hwnd, b.message + 1, mouse_buttons | modifiers, packed(local_pointer(screen_rect(win))));
+            }
+        }
+        if (flags & 0x800) enqueue(win->hwnd, 0x20a, mouse_buttons | modifiers | (data << 16), packed(pointer));
+        if (flags & 0x1000) enqueue(win->hwnd, 0x20e, mouse_buttons | modifiers | (data << 16), packed(pointer));
+    }
+
+    Va queue_request(std::string_view name, Call& c) {
+        if (name == "GetQueueStatus") {
+            const Word wanted = Word(c.arg(0));
+            if (wanted & ~0x1cffu) return fail(c, 87);
+            const Word level = level_classes();
+            Word now = posted_classes() | level, added;
+            {
+                std::lock_guard lock(queue_mutex);
+                added = fresh | (level & ~reported_levels);
+                fresh = 0;
+            }
+            reported_levels = level;
+            return ((now & wanted) << 16) | (added & wanted);
+        }
+        if (name == "GetInputState") return ((posted_classes() | level_classes()) & 0x5) != 0;
+        // Only one thread has a queue, so no message was sent cross-thread
+        // and no two queues can be attached.
+        if (name == "ReplyMessage") return 0;
+        if (name == "AttachThreadInput") return fail(c, 87);
+        if (name == "keybd_event") {
+            inject_key(Word(c.arg(0)) & 0xff, Word(c.arg(1)) & 0xff, Word(c.arg(2)));
+            return 0;
+        }
+        if (name == "mouse_event") {
+            inject_mouse(int(c.arg(1)), int(c.arg(2)), Word(c.arg(3)), Word(c.arg(0)));
+            return 0;
+        }
+        // SendInput(count, INPUT*, cbSize): INPUT is a type tag and a union.
+        const Word count = Word(c.arg(0));
+        if (Word(c.arg(2)) != 40 || (count && !c.arg(1))) return fail(c, 87);
+        Word sent = 0;
+        for (Word i = 0; i < count; ++i) {
+            const Va at = c.arg(1) + Va(i) * 40;
+            const Word type = c.memory.read<Word>(at);
+            if (type == 0) {
+                struct Mouse { int dx, dy; Word data, flags, time, pad; Va extra; };
+                const auto m = c.memory.read<Mouse>(at + 8);
+                inject_mouse(m.dx, m.dy, m.data, m.flags);
+            } else if (type == 1) {
+                struct Key { std::uint16_t vk, scan; Word flags, time, pad; Va extra; };
+                const auto k = c.memory.read<Key>(at + 8);
+                inject_key(k.vk, k.scan, k.flags);
+            } else if (type != 2) return sent ? sent : fail(c, 87); // INPUT_HARDWARE has no effect
+            ++sent;
+        }
+        return sent;
+    }
+
     bool scripted_message(Call& c, Va output, bool remove,bool ansi) {
         if (constructing || commands.empty()) return false;
         // Assertions are observations, not input. Never enqueue the guest
@@ -2892,29 +3120,11 @@ struct Gui::Impl {
         }
         if (commands.empty()) return false;
         const auto& item = commands.front();
-        auto eligible = [&](const Hwnd& win) {
-            return win && !win->destroying && shown(win) && enabled(win) &&
-                   (item.class_name.empty() || folded(win->name) == item.class_name);
-        };
         // A PM_NOREMOVE observation retains the same target and time unless
         // the application destroys or hides the target before removal.
-        if (staged && !eligible(window(staged->hwnd))) staged.reset();
+        if (staged && !script_eligible(item, window(staged->hwnd))) staged.reset();
         if (!staged) {
-            Va hwnd{};
-            if (item.target == GuiCommand::Target::Focus) {
-                if (eligible(window(focus))) hwnd = focus;
-            } else if (item.target == GuiCommand::Target::Class) {
-                for (auto id : order) if (eligible(window(id))) { hwnd = id; break; }
-            } else {
-                // Guest handles increase monotonically. Prefer the oldest
-                // visible unowned top-level window over any transient popup.
-                for (const auto& [id, win] : windows) {
-                    if (!win->parent && !(win->style & child_style) && eligible(win)) {
-                        hwnd = id;
-                        break;
-                    }
-                }
-            }
+            const Va hwnd = script_target(item);
             if (!hwnd) return false;
             const Va flags = item.message == 0x101 ? 0xc0000001u :
                              item.message == 0x100 || item.message == 0x102 ? 1 : 0;
@@ -3005,6 +3215,7 @@ struct Gui::Impl {
         if (id == 0x200 && !queue.empty() && queue.back().hwnd == hwnd && queue.back().id == id)
             queue.back() = event;
         else if (queue.size() < 10000) queue.push_back(event);
+        fresh |= queue_class(id);
     }
 
     Point local_pointer(Rect bounds) const {
@@ -3156,6 +3367,10 @@ struct Gui::Impl {
                 if (win->hwnd == hwnd) return true;
             return false;
         };
+        {
+            std::lock_guard lock(queue_mutex);
+            fresh = 0;
+        }
         for (;;) {
             if (have_app) receive(c, false);
             {
@@ -3256,6 +3471,7 @@ struct Gui::Impl {
                 if (peek && !(flags & 1)) {
                     std::lock_guard lock(queue_mutex);
                     queue.push_back(event);
+                    fresh |= 0x10; // QS_TIMER
                 }
                 c.memory.write(output, event);
                 message_time = event.time;
@@ -4104,6 +4320,12 @@ struct Gui::Impl {
         }
         if (name=="PostMessageW" || name=="PostMessageA")
             return post(c,c.arg(0),Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
+        if (offscreen::main_thread() && !gui_thread) gui_thread = c.thread_id();
+        if (name=="PostThreadMessageW" || name=="PostThreadMessageA") {
+            // Thread messages have no window. Only the GUI thread has a queue.
+            if (!Word(c.arg(0)) || Word(c.arg(0)) != gui_thread) return fail(c, 1444);
+            return post(c,0,Word(c.arg(1)),c.arg(2),c.arg(3),name.ends_with('A'));
+        }
         if (window_classes::Registry::supports(name)) {
             window_classes::Ref entry;
             if (name.find("ClassLong")!=name.npos || name.ends_with("ClassWord") || name=="IsWindowUnicode") {
@@ -4270,6 +4492,9 @@ struct Gui::Impl {
             name == "SetCaretPos" || name == "GetCaretPos") return caret.message(name, c);
         if (name == "PostQuitMessage") return post(c, 0, quit, Word(c.arg(0)), 0);
         if (name == "TranslateMessage") return translate(c,c.memory.read<Message>(c.arg(0)));
+        if (name == "GetQueueStatus" || name == "GetInputState" || name == "ReplyMessage" ||
+            name == "AttachThreadInput" || name == "keybd_event" || name == "mouse_event" || name == "SendInput")
+            return queue_request(name, c);
         if (name=="DispatchMessageW" || name=="DispatchMessageA") {
             auto m = c.memory.read<Message>(c.arg(0));
             if (m.id == 0x113 && m.l) {
@@ -4781,6 +5006,8 @@ bool Gui::supports(std::string_view name) {
         "PostMessageA", "GetMessageA", "PeekMessageA", "DispatchMessageA",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW", "WaitMessage",
         "DispatchMessageW", "TranslateMessage", "DefWindowProcW", "CallWindowProcW",
+        "PostThreadMessageW", "PostThreadMessageA", "GetQueueStatus", "GetInputState", "ReplyMessage",
+        "AttachThreadInput", "keybd_event", "mouse_event", "SendInput",
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint", "UpdateWindow", "InvalidateRect", "ValidateRect",
         "SendMessageTimeoutW", "ChangeWindowMessageFilterEx", "LockWindowUpdate",
         "GetDCEx", "RedrawWindow", "InvalidateRgn", "ValidateRgn", "GetUpdateRect", "GetUpdateRgn",
@@ -4812,6 +5039,12 @@ std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {
 }
 
 GuiStats Gui::statistics() const { return impl_->stats; }
+
+Va Gui::wait_for_input(Call& c, unsigned count, unsigned mask, unsigned flags, unsigned timeout,
+                       const std::function<Va(unsigned)>& poll) {
+    try { return impl_->wait_for_input(c, count, mask, flags, timeout, poll); }
+    catch (const regions::Limit&) { return fail(c, 8, 0xffffffff); }
+}
 
 bool Gui::with_dc(Va handle, const std::function<void(const gdi::Target&,gdi::Bitmaps&)>& visit) {
     if (!offscreen::main_thread()) return false;

@@ -21,3 +21,14 @@ EXPORTS
     AppendMenuW
     EnableMenuItem
     DrawFocusRect
+    SetCursorPos
+    MsgWaitForMultipleObjects
+    MsgWaitForMultipleObjectsEx
+    PostThreadMessageW
+    GetQueueStatus
+    GetInputState
+    ReplyMessage
+    AttachThreadInput
+    keybd_event
+    mouse_event
+    SendInput
