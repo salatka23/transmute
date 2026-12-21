@@ -1182,6 +1182,14 @@ add_test(NAME win64_d3d_route COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tes
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/d3d_route.exe" "${guest_dir}/d3d_stand_in.dll"
     "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_d3d_route PROPERTIES TIMEOUT 120)
+# Reports what the opt-in Direct3D 9 and 12 runtimes do on this host.
+win64_fixture(d3d_probe SOURCE "${graphics_tests}/d3d_probe.c"
+    LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" HEADERS "${api_header}")
+add_test(NAME win64_d3d_probe COMMAND "${Python3_EXECUTABLE}" -B "${graphics_tests}/d3d_probe.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/d3d_probe.exe" "${CMAKE_CURRENT_BINARY_DIR}"
+    "${TRANSMUTE_MOLTENVK}" "${PROJECT_SOURCE_DIR}/artifacts/win64/dxvk/1.10.3"
+    "${PROJECT_SOURCE_DIR}/artifacts/win64/vkd3d-proton/3.2")
+set_tests_properties(win64_d3d_probe PROPERTIES TIMEOUT 200)
 
 # Vulkan guests run over vulkan-1.dll, which forwards to a fetched MoltenVK
 # (scripts/win64/fetch-moltenvk.sh). Without the download the tests are skipped.
