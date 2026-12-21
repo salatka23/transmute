@@ -55,7 +55,7 @@ jobs:
         run: ./scripts/win64/fetch-survey.sh
 
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON
 
       - name: Build
         run: cmake --build build -j "$(sysctl -n hw.ncpu)"
