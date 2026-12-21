@@ -35,6 +35,8 @@
 #include "win64/gui/dde.hpp"
 #include "win64/gui/metafiles.hpp"
 #include "win64/gui/glyphs.hpp"
+#include "win64/gui/gdi_paths.hpp"
+#include "win64/gui/gdi_text_info.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -379,6 +381,7 @@ struct Gui::Impl {
     std::vector<EnumMapping> enum_mappings;
     std::map<Va, Va> property_pages; // HPROPSHEETPAGE (the guest copy) -> mapped bytes
     std::map<Va, gdi::Font> fonts;
+    gdi::paths::Paths paths;
     struct Chain {
         Va hwnd, before;
     };
@@ -393,6 +396,8 @@ struct Gui::Impl {
     // mouse, CBT, message filter, idle, debug, shell). They are kept so
     // installation and removal behave as documented, but never called.
     Hooks dormant;
+    // WH_CBT: only HCBT_CREATEWND is delivered (MFC attaches its CWnd there).
+    Hooks cbt;
     // SetWinEventHook registrations, keyed by HWINEVENTHOOK.
     struct WinEventHook { Word first, last, process, thread, flags, owner; Va proc; };
     std::map<Va, WinEventHook> win_events;
@@ -2693,7 +2698,7 @@ struct Gui::Impl {
             return next_hook(c, observing, Word(c.arg(1)), c.arg(2), c.arg(3));
         if (name == "UnhookWindowsHookEx")
             return before_send.erase(c.arg(0)) || after_send.erase(c.arg(0)) ||
-                   get_message.erase(c.arg(0)) || dormant.erase(c.arg(0)) ? 1 : fail(c, 1404);
+                   get_message.erase(c.arg(0)) || dormant.erase(c.arg(0)) || cbt.erase(c.arg(0)) ? 1 : fail(c, 1404);
         const auto type = int(std::int32_t(c.arg(0)));
         if (!Word(c.arg(3))) return fail(c, 5); // No global hooks.
         if (Word(c.arg(3)) != c.thread_id()) return fail(c, 1444);
@@ -2704,7 +2709,8 @@ struct Gui::Impl {
         if (std::find(std::begin(thread_hooks), std::end(thread_hooks), type) == std::end(thread_hooks))
             return fail(c, 1426);
         if (!c.arg(1)) return fail(c, 1427);
-        auto& chain = type == 4 ? before_send : type == 12 ? after_send : type == 3 ? get_message : dormant;
+        auto& chain = type == 4 ? before_send : type == 12 ? after_send : type == 3 ? get_message :
+                      type == 5 ? cbt : dormant;
         if (chain.size() >= 256) return fail(c, 8);
         const auto id = handle();
         chain.emplace(id, c.arg(1));
@@ -2911,6 +2917,18 @@ struct Gui::Impl {
             have_app = true;
         }
         ++stats.windows;
+        if (!cbt.empty()) {
+            // HCBT_CREATEWND with CBT_CREATEWND { CREATESTRUCT*, hwndInsertAfter }.
+            // A nonzero result prevents the window from being created.
+            Scratch record(c.memory, 16);
+            c.memory.write(record.address, page.address);
+            c.memory.write(record.address + 8, Va{0});
+            if (next_hook(c, {&cbt, std::numeric_limits<Va>::max()}, 3, win->hwnd, record.address)) {
+                remove(c, win, true);
+                return 0;
+            }
+            if (win->destroying) return 0;
+        }
         if (!send(c, win, nc_create, 0, page.address)) {
             remove(c, win, true);
             return 0;
@@ -4361,6 +4379,56 @@ struct Gui::Impl {
 
     // A thread-less nested call into this dispatcher; its error code, if
     // any, becomes the caller's.
+    // Paths and font queries live in gdi_paths.hpp and gdi_text_info.hpp.
+    // Their nested GDI calls get arrays staged in guest scratch memory.
+    bool extension_request(std::string_view name, Call& c, Va& result) {
+        if (name == "DeleteDC") paths.forget(c.arg(0));
+        auto call = [this](std::string_view op, Call& c, std::vector<Va> args, std::vector<gdi::paths::Buffer> data) {
+            Va total = 0;
+            for (const auto& b : data) total += (b.bytes.size() + 15) & ~Va{15};
+            std::optional<Staging> staging;
+            if (total) staging.emplace(c.memory, total);
+            Va at = staging ? staging->address : 0;
+            for (const auto& b : data) {
+                if (!b.bytes.empty()) c.memory.write(at, b.bytes.data(), b.bytes.size());
+                args.at(b.index) = at;
+                at += (b.bytes.size() + 15) & ~Va{15};
+            }
+            Call inner(c.memory, args);
+            const auto value = invoke(op, inner);
+            if (inner.error()) c.error(inner.error());
+            return value;
+        };
+        if (paths.intercepts(name, c)) {
+            gdi::paths::Host host{
+                [this](Va dc) -> gdi::DrawingState* {
+                    auto it = dcs.find(dc);
+                    return it == dcs.end() ? nullptr : &it->second.drawing;
+                },
+                call,
+                [this](Va dc) {
+                    auto it = dcs.find(dc);
+                    auto pen = it == dcs.end() ? pens.end() : pens.find(it->second.pen);
+                    return pen == pens.end() ? 1 : pen->second.width;
+                }};
+            result = paths.dispatch(name, c, host);
+            return true;
+        }
+        if (gdi::text_info::supports(name)) {
+            gdi::text_info::Host host{
+                [this](Va dc) -> const gdi::Font* {
+                    auto it = dcs.find(dc);
+                    if (it == dcs.end()) return nullptr;
+                    auto font = fonts.find(it->second.font);
+                    return font == fonts.end() ? nullptr : &font->second;
+                },
+                [call](std::string_view op, Call& c, std::vector<Va> args) { return call(op, c, std::move(args), {}); }};
+            result = gdi::text_info::dispatch(name, c, host);
+            return true;
+        }
+        return false;
+    }
+
     Va nested(std::string_view name, Call& c, std::initializer_list<Va> values) {
         std::vector<Va> args(values);
         Call inner(c.memory, args);
@@ -7048,6 +7116,7 @@ struct Gui::Impl {
                 return bridge(c,win,Word(c.arg(2)),c.arg(3),c.arg(4),ansi,invoke);
             return invoke(Word(c.arg(2)),c.arg(3),c.arg(4));
         }
+        if (Va result; extension_request(name, c, result)) return result;
         if (name == "EnumFontFamiliesExW") {
             if (!dcs.contains(c.arg(0))) return fail(c, 6);
             Scratch page(c.memory);
@@ -7767,7 +7836,8 @@ bool Gui::supports(std::string_view name) {
     return std::ranges::find(entries, name) != std::end(entries) || spooler::supports(name) || characters::supports(name) || stations::supports(name) || accessibility::supports(name) || dde::supports(name) || desktop::supports(name) ||
            desktop::Display::supports(name) || desktop::Awareness::supports(name) ||
            window_classes::Registry::supports(name) || gdi::DrawingState::supports(name) ||
-           Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name);
+           Menus::supports(name) || gdi::Bitmaps::supports(name) || theme::supports(name) || InputMethod::supports(name) ||
+           gdi::paths::Paths::supports(name) || gdi::text_info::supports(name);
 }
 
 std::optional<Va> Gui::dispatch(std::string_view name, Call& c) {

@@ -30,13 +30,33 @@ inline bool supports(std::string_view name) {
         "IsThemeBackgroundPartiallyTransparent", "GetCurrentThemeName", "GetThemeSysFont", "GetThemeBool",
         "GetThemeEnumValue", "GetThemeSysColor", "GetThemeBackgroundExtent", "GetThemeBackgroundRegion",
         "GetThemePropertyOrigin", "IsThemePartDefined", "SetWindowThemeAttribute",
+        "GetThemeSysSize", "GetThemeSysBool", "GetThemeSysColorBrush", "GetThemeSysInt", "GetThemeSysString",
+        "DrawThemeEdge", "DrawThemeIcon", "GetThemeRect", "GetThemePosition", "GetThemeString",
+        "GetThemeFilename", "GetThemeMetric", "HitTestThemeBackground", "GetThemeTextExtent",
+        "GetThemeTextMetrics", "GetThemeAppProperties", "SetThemeAppProperties", "GetWindowTheme",
+        "IsThemeDialogTextureEnabled", "OpenThemeDataEx", "OpenThemeDataForDpi", "BufferedPaintInit",
+        "BufferedPaintUnInit", "BeginBufferedPaint", "EndBufferedPaint", "GetBufferedPaintBits",
+        "GetBufferedPaintDC", "GetBufferedPaintTargetDC", "GetBufferedPaintTargetRect", "BufferedPaintClear",
+        "BufferedPaintSetAlpha",
         "DwmGetWindowAttribute", "DwmDefWindowProc", "DwmEnableBlurBehindWindow", "DwmExtendFrameIntoClientArea"
     };
     return std::ranges::find(entries, name) != std::end(entries);
 }
 
 inline std::optional<Va> classic(std::string_view name, Call& c) {
-    if (name == "OpenThemeData" || name == "BufferedPaintRenderAnimation") return 0;
+    if (name == "OpenThemeData" || name == "OpenThemeDataEx" || name == "OpenThemeDataForDpi" ||
+        name == "BufferedPaintRenderAnimation" || name == "GetWindowTheme" ||
+        name == "IsThemeDialogTextureEnabled" || name == "GetThemeAppProperties" ||
+        name == "SetThemeAppProperties") return 0;
+    // Buffered painting is unavailable; callers paint the target directly.
+    if (name == "BufferedPaintInit" || name == "BufferedPaintUnInit") return 0;
+    if (name == "BeginBufferedPaint") {
+        if (c.arg(4)) c.memory.write(c.arg(4), Va{});
+        return 0;
+    }
+    if (name == "GetBufferedPaintDC" || name == "GetBufferedPaintTargetDC") return 0;
+    if (name == "EndBufferedPaint" || name == "GetBufferedPaintBits" || name == "GetBufferedPaintTargetRect" ||
+        name == "BufferedPaintClear" || name == "BufferedPaintSetAlpha") return invalid_handle;
     if (name == "BeginBufferedAnimation") {
         if (c.arg(6)) c.memory.write(c.arg(6), Va{});
         if (c.arg(7)) c.memory.write(c.arg(7), Va{});
@@ -58,6 +78,7 @@ inline std::optional<Va> classic(std::string_view name, Call& c) {
     // No HTHEME or HANIMATIONBUFFER can have been issued on this display.
     if (name == "EndBufferedAnimation" || name == "CloseThemeData" ||
         name == "DrawThemeBackground" || name == "DrawThemeTextEx" || name == "DrawThemeText" ||
+        name == "DrawThemeEdge" || name == "DrawThemeIcon" || name == "HitTestThemeBackground" ||
         name.starts_with("GetTheme")) return invalid_handle;
     return {};
 }

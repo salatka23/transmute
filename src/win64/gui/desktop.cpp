@@ -21,7 +21,8 @@ constexpr std::string_view names[]{
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
     "SetRect", "SetRectEmpty", "IsRectEmpty", "CopyRect", "EqualRect", "PtInRect",
     "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "SubtractRect", "AdjustWindowRectEx",
-    "AdjustWindowRect", "AdjustWindowRectExForDpi", "GetThemeSysFont", "GetThemeSysColor"
+    "AdjustWindowRect", "AdjustWindowRectExForDpi", "GetThemeSysFont", "GetThemeSysColor",
+    "GetThemeSysSize", "GetThemeSysBool", "GetThemeSysColorBrush", "GetThemeSysInt"
 };
 
 unsigned scale(unsigned pixels, unsigned resolution) {
@@ -281,6 +282,16 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
     if (name == "IsThemeActive" || name == "IsAppThemed") return 0;
     // With no theme handle these report the classic system values.
     if (name == "GetThemeSysColor") return color(Word(c.arg(1)));
+    // Without a theme handle the system metric, flag or brush is reported.
+    if (name == "GetThemeSysSize") return metric(int(c.arg(1)), bounds);
+    if (name == "GetThemeSysBool") return 0; // TMT_FLATMENUS and the others are off
+    if (name == "GetThemeSysColorBrush") return Word(c.arg(1)) < color_count ? brush_base + c.arg(1) : 0;
+    if (name == "GetThemeSysInt") {
+        if (c.arg(0)) return 0x80070006u;
+        if (Word(c.arg(1)) != 1301 || !c.arg(2)) return 0x80070057u; // TMT_MINCOLORDEPTH
+        c.memory.write<int>(c.arg(2), 32);
+        return 0;
+    }
     if (name == "GetThemeSysFont") {
         if (c.arg(0)) return 0x80070006u; // no HTHEME is ever issued
         const auto id = Word(c.arg(1));   // TMT_CAPTIONFONT 801 .. TMT_ICONTITLEFONT 806

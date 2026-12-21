@@ -1403,7 +1403,7 @@ set_tests_properties(win64_msvcp_streams PROPERTIES TIMEOUT 120)
 foreach(library surface_user32 surface_gdi32 gdiplus winspool printing_comdlg32 misc_user32 text_gdi32 text_user32 commdlg_comdlg32 mdi_user32
         imaging_gdi32 imaging_msimg32 imaging_user32 imaging_comctl32 curves_gdi32
         uxframe_user32 uxframe_uxtheme uxframe_dwmapi uxframe_oleacc uxframe_imm32 dde_user32
-        metafile_gdi32 uxframe_comctl32)
+        metafile_gdi32 uxframe_comctl32 gdipaths_gdi32)
     win64_import_library(${library} "${gui_tests}")
 endforeach()
 set(surface_libs "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib"
@@ -1415,7 +1415,8 @@ set(surface_libs "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.l
     "${guest_dir}/imaging_comctl32.lib" "${guest_dir}/curves_gdi32.lib" "${guest_dir}/uxframe_user32.lib"
     "${guest_dir}/uxframe_uxtheme.lib" "${guest_dir}/uxframe_dwmapi.lib" "${guest_dir}/uxframe_oleacc.lib"
     "${guest_dir}/uxframe_imm32.lib" "${guest_dir}/dde_user32.lib"
-    "${guest_dir}/metafile_gdi32.lib" "${guest_dir}/uxframe_comctl32.lib")
+    "${guest_dir}/metafile_gdi32.lib" "${guest_dir}/uxframe_comctl32.lib"
+    "${guest_dir}/gdipaths_gdi32.lib")
 function(win64_surface name expected)
     win64_fixture(${name} SOURCE "${gui_tests}/${name}.c" SUBSYSTEM windows
         LIBS ${surface_libs} HEADERS "${api_header}")
@@ -1442,3 +1443,4 @@ win64_surface(curves "GUI curves OK")
 win64_surface(uxframe "GUI theme, DWM, oleacc and frames OK")
 win64_surface(dde "GUI DDE OK")
 win64_surface(metafile "GUI metafiles OK")
+win64_surface(gdipaths "GUI paths and text info OK")
