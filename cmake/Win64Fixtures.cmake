@@ -1064,6 +1064,10 @@ win64_import_library(compat_advapi32 "${compat_tests}")
 win64_fixture(compat_kernel SOURCE "${compat_tests}/compat_kernel.c"
     LIBS "${guest_dir}/compat_kernel32.lib" "${guest_dir}/compat_advapi32.lib" HEADERS "${api_header}")
 win64_integration(compat_kernel compat_kernel)
+win64_import_library(compat_fiber_kernel32 "${compat_tests}")
+win64_fixture(compat_fiber SOURCE "${compat_tests}/compat_fiber.c"
+    LIBS "${guest_dir}/compat_fiber_kernel32.lib" HEADERS "${api_header}")
+win64_integration(compat_fiber compat_fiber)
 win64_import_library(compat_shell32 "${compat_tests}")
 win64_import_library(compat_shell_kernel32 "${compat_tests}")
 win64_fixture(compat_shell SOURCE "${compat_tests}/compat_shell.c"

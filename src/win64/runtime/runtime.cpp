@@ -316,7 +316,7 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
         return 0;
     }
     if (name == "GetCurrentThreadId") return c.thread_id();
-    if (name=="IsThreadAFiber") return 0; // Every guest context is presently a thread.
+    if (name=="IsThreadAFiber") return is_fiber(t.cpu.gs_base) ? 1 : 0;
     if (name=="GetCurrentThreadStackLimits") {
         memory_.write(c.arg(0),t.stack.bottom);
         memory_.write(c.arg(1),t.stack.top);
@@ -485,6 +485,7 @@ void Runtime::dispatch(GuestThread& t) {
     std::optional<Va> result;
     if (service.library == "msvcp140.dll" && StlSync::supports(name))
         result = stl_sync_.dispatch(name,call,threads_,memory_.read<unsigned>(t.cpu.gs_base+0x48));
+    if (!result && fiber_export(service.library,name)) result = fiber_api(name,call,t);
     if (!result && compat_export(service.library,name)) result = compat_api(name,call,t);
     if (!result && profile_export(service.library,name)) result = profile_api(name,call);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);

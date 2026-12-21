@@ -10,6 +10,7 @@ import tempfile
 EXPECTED = {
     "once": b"InitOnce retry, async winner and waiting worker OK\n",
     "compat_kernel": b"profiles, atoms, services and process state OK\n",
+    "compat_fiber": b"fibers switch, preserve state and exit OK\n",
     "extended": b"",
     "unwind": b"",
     "cxx_client": b"C++ exceptions across a DLL and native callback OK\n",

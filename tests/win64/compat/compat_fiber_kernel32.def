@@ -1,0 +1,18 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetStdHandle
+WriteFile
+ExitProcess
+SetLastError
+GetLastError
+CreateFiber
+CreateFiberEx
+ConvertThreadToFiber
+ConvertFiberToThread
+SwitchToFiber
+DeleteFiber
+IsThreadAFiber
+CreateThread
+WaitForSingleObject
+GetExitCodeThread
+CloseHandle
