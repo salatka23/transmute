@@ -32,6 +32,7 @@
 #include "win64/gui/stations.hpp"
 #include "win64/gui/accessibility.hpp"
 #include "win64/gui/dde.hpp"
+#include "win64/gui/metafiles.hpp"
 #include "win64/gui/glyphs.hpp"
 
 #include <algorithm>
@@ -172,6 +173,25 @@ Va narrow_text(Call& c, Va target, int count, std::u16string_view text) {
     c.memory.write(target,bytes.c_str(),bytes.size()+1);
     return bytes.size();
 }
+
+// Large temporary guest buffers, such as whole metafiles handed to callbacks.
+struct Staging {
+    Memory& memory;
+    Va address = 0x62100000000, length;
+    explicit Staging(Memory& m, Va bytes)
+        : memory(m), length((std::max<Va>(bytes, 1) + page_size - 1) & ~(page_size - 1)) {
+        while (address <= 0x62200000000 - length) {
+            const auto part = memory.region(address);
+            if (!part.allocation_base && part.end - address >= length) {
+                memory.map(address, length, Read | Write);
+                return;
+            }
+            address = part.end;
+        }
+        throw std::runtime_error("metafile staging exhausted");
+    }
+    ~Staging() { memory.unmap(address, length); }
+};
 
 struct Scratch {
     Memory& memory;
@@ -342,6 +362,19 @@ struct Gui::Impl {
     // ExtCreatePen's full description, for GetObject's EXTLOGPEN.
     struct ExtPen { Word style, width, brush_style, color; Va hatch; std::vector<Word> dashes; };
     std::map<Va, ExtPen> ext_pens;
+    // Metafile DCs record into a raster; closing one yields EMF or WMF bytes.
+    struct Recording {
+        Va bitmap{}, old{}, bits{};
+        int width{}, height{}, left{}, top{};
+        bool enhanced{}, framed{};
+        metafiles::Box frame{};
+        std::u16string description;
+    };
+    std::map<Va, Recording> recordings;
+    struct Metafile { bool enhanced{}; metafiles::Bytes bytes; };
+    std::map<Va, Metafile> metafile_objects;
+    struct EnumMapping { double x{}, y{}, scale_x{1}, scale_y{1}; };
+    std::vector<EnumMapping> enum_mappings;
     std::map<Va, gdi::Font> fonts;
     struct Chain {
         Va hwnd, before;
@@ -4790,6 +4823,350 @@ struct Gui::Impl {
         return done(drawn);
     }
 
+    static bool metafile_name(std::string_view name) {
+        constexpr std::string_view names[]{
+            "CreateEnhMetaFileW", "CreateEnhMetaFileA", "CloseEnhMetaFile", "DeleteEnhMetaFile",
+            "GetEnhMetaFileHeader", "GetEnhMetaFileBits", "SetEnhMetaFileBits", "GetEnhMetaFileDescriptionW",
+            "GetEnhMetaFileDescriptionA", "GetEnhMetaFilePaletteEntries", "CopyEnhMetaFileW", "CopyEnhMetaFileA",
+            "GetEnhMetaFileW", "GetEnhMetaFileA", "PlayEnhMetaFile", "EnumEnhMetaFile", "PlayEnhMetaFileRecord",
+            "GetWinMetaFileBits", "SetWinMetaFileBits", "CreateMetaFileW", "CreateMetaFileA", "CloseMetaFile",
+            "DeleteMetaFile", "GetMetaFileBitsEx", "SetMetaFileBitsEx", "CopyMetaFileW", "CopyMetaFileA",
+            "PlayMetaFile", "GetMetaFileW", "GetMetaFileA"};
+        return std::ranges::find(names, name) != std::end(names);
+    }
+
+    // Draws metafile transfers through StretchDIBits with a coordinate map.
+    bool play_blits(Call& c, Va dc, const std::vector<metafiles::Blit>& blits, const EnumMapping& map) {
+        for (const auto& b : blits) {
+            Staging staging(c.memory, b.info.size() + b.bits.size());
+            c.memory.write(staging.address, b.info.data(), b.info.size());
+            c.memory.write(staging.address + b.info.size(), b.bits.data(), b.bits.size());
+            const auto x = std::lround(map.x + b.x * map.scale_x), y = std::lround(map.y + b.y * map.scale_y);
+            const auto right = std::lround(map.x + (b.x + b.width) * map.scale_x);
+            const auto bottom = std::lround(map.y + (b.y + b.height) * map.scale_y);
+            if (right == x || bottom == y) continue;
+            const auto drawn = nested("StretchDIBits", c, {dc, Va(Word(int(x))), Va(Word(int(y))), Va(Word(int(right - x))),
+                Va(Word(int(bottom - y))), Va(Word(b.source_x)), Va(Word(b.source_y)), Va(Word(b.source_width)),
+                Va(Word(b.source_height)), staging.address + b.info.size(), staging.address, Va(b.usage), Va(b.rop)});
+            if (!drawn) return false;
+        }
+        return true;
+    }
+
+    // The picture frame of an EMF mapped onto a destination rectangle.
+    static EnumMapping frame_mapping(const metafiles::EmfPlay& play, Rect target) {
+        const double left = play.frame.left / 100. * play.pixels_per_mm_x, top = play.frame.top / 100. * play.pixels_per_mm_y;
+        const double right = play.frame.right / 100. * play.pixels_per_mm_x, bottom = play.frame.bottom / 100. * play.pixels_per_mm_y;
+        EnumMapping map;
+        map.scale_x = right > left ? (target.right - target.left) / (right - left) : 1;
+        map.scale_y = bottom > top ? (target.bottom - target.top) / (bottom - top) : 1;
+        map.x = target.left - left * map.scale_x;
+        map.y = target.top - top * map.scale_y;
+        return map;
+    }
+
+    bool metafile_request(std::string_view name, Call& c, Va& result) {
+        if (!metafile_name(name)) return false;
+        auto done = [&](Va value) { result = value; return true; };
+        auto failed = [&](Word error, Va value = 0) { result = fail(c, error, value); return true; };
+        auto store = [&](bool enhanced, metafiles::Bytes bytes) {
+            const auto id = handle();
+            metafile_objects[id] = {enhanced, std::move(bytes)};
+            return id;
+        };
+        auto find = [&](Va id, bool enhanced) -> Metafile* {
+            auto it = metafile_objects.find(id);
+            return it == metafile_objects.end() || it->second.enhanced != enhanced ? nullptr : &it->second;
+        };
+        const auto screen = screen_bounds();
+        const int screen_width = screen.right - screen.left, screen_height = screen.bottom - screen.top;
+
+        if (name.starts_with("CreateEnhMetaFile") || name.starts_with("CreateMetaFile")) {
+            // (reference dc, file, frame, description) or (file). Disk metafiles
+            // would write guest-named files, which this runtime does not do.
+            const bool enhanced = name.starts_with("CreateEnh"), ansi = name.ends_with('A');
+            if (c.arg(enhanced ? 1 : 0)) return failed(50);
+            Recording rec;
+            rec.enhanced = enhanced;
+            rec.width = std::max(1, screen_width);
+            rec.height = std::max(1, screen_height);
+            if (enhanced && c.arg(2)) {
+                const auto frame = c.memory.read<Rect>(c.arg(2));
+                if (frame.right <= frame.left || frame.bottom <= frame.top) return failed(87);
+                rec.framed = true;
+                rec.frame = {frame.left, frame.top, frame.right, frame.bottom};
+                auto floor_px = [](int v) { return int(std::floor(v * 96.0 / 2540)); };
+                auto ceil_px = [](int v) { return int(std::ceil(v * 96.0 / 2540)); };
+                rec.left = floor_px(frame.left);
+                rec.top = floor_px(frame.top);
+                rec.width = std::max(1, ceil_px(frame.right) - rec.left);
+                rec.height = std::max(1, ceil_px(frame.bottom) - rec.top);
+                if (rec.width > 8192 || rec.height > 8192) return failed(8);
+            }
+            if (enhanced && c.arg(3)) {
+                // "application\0picture\0\0"
+                for (int zeros = 0, i = 0; i < 512 && zeros < 2; ++i) {
+                    const char16_t ch = ansi ? char16_t(c.memory.read<std::uint8_t>(c.arg(3) + Va(i)))
+                                             : c.memory.read<char16_t>(c.arg(3) + 2 * Va(i));
+                    zeros = ch ? 0 : zeros + 1;
+                    rec.description.push_back(ch);
+                }
+                if (rec.description.size() >= 2 && rec.description.back() == 0) rec.description.pop_back();
+                if (rec.description.size() >= 1 && rec.description.back() != 0) rec.description.push_back(0);
+            }
+            Scratch page(c.memory, 64);
+            const std::array<Word, 10> header{40, Word(rec.width), Word(-rec.height), 1 | (32u << 16), 0, 0, 0, 0, 0, 0};
+            c.memory.write(page.address, header.data(), sizeof(header));
+            const auto dc = nested("CreateCompatibleDC", c, {0});
+            if (!dc) return failed(8);
+            rec.bitmap = nested("CreateDIBSection", c, {0, page.address, 0, page.address + 48, 0, 0});
+            if (!rec.bitmap) { nested("DeleteDC", c, {dc}); return failed(8); }
+            rec.bits = c.memory.read<Va>(page.address + 48);
+            // Unpainted pixels hold a marker colour until the recording closes.
+            const std::vector<Word> blank(std::size_t(rec.width), 0x00fe01fd);
+            for (int y = 0; y < rec.height; ++y)
+                c.memory.write(rec.bits + Va(y) * Va(rec.width) * 4, blank.data(), blank.size() * 4);
+            bitmaps.prepare(rec.bitmap, {0, 0, rec.width, rec.height});
+            rec.old = nested("SelectObject", c, {dc, rec.bitmap});
+            if (rec.left || rec.top) nested("SetViewportOrgEx", c, {dc, Va(Word(-rec.left)), Va(Word(-rec.top)), 0});
+            recordings[dc] = std::move(rec);
+            return done(dc);
+        }
+        if (name == "CloseEnhMetaFile" || name == "CloseMetaFile") {
+            auto it = recordings.find(c.arg(0));
+            if (it == recordings.end() || it->second.enhanced != (name == "CloseEnhMetaFile")) return failed(6);
+            auto rec = std::move(it->second);
+            recordings.erase(it);
+            bitmaps.publish(rec.bitmap, {0, 0, rec.width, rec.height});
+            std::vector<Word> pixels(std::size_t(rec.width) * std::size_t(rec.height));
+            c.memory.read(rec.bits, pixels.data(), pixels.size() * 4);
+            nested("SelectObject", c, {c.arg(0), rec.old});
+            nested("DeleteObject", c, {rec.bitmap});
+            nested("DeleteDC", c, {c.arg(0)});
+            int left = rec.width, top = rec.height, right = -1, bottom = -1;
+            for (int y = 0; y < rec.height; ++y)
+                for (int x = 0; x < rec.width; ++x) {
+                    auto& p = pixels[std::size_t(y) * std::size_t(rec.width) + std::size_t(x)];
+                    if ((p & 0xffffff) == 0xfe01fd) { p = 0xffffff; continue; }
+                    p &= 0xffffff;
+                    left = std::min(left, x); top = std::min(top, y);
+                    right = std::max(right, x); bottom = std::max(bottom, y);
+                }
+            metafiles::Picture picture;
+            picture.device_width = std::max(1, screen_width);
+            picture.device_height = std::max(1, screen_height);
+            picture.description = rec.description;
+            const bool drawn = right >= left;
+            // A framed EMF keeps its whole frame raster; otherwise only the drawing.
+            const int cx = rec.framed ? 0 : (drawn ? left : 0), cy = rec.framed ? 0 : (drawn ? top : 0);
+            const int cw = rec.framed ? rec.width : (drawn ? right - left + 1 : 0);
+            const int ch = rec.framed ? rec.height : (drawn ? bottom - top + 1 : 0);
+            if (drawn) picture.bounds = {rec.left + left, rec.top + top, rec.left + right, rec.top + bottom};
+            if (cw && ch && (drawn || rec.framed)) {
+                metafiles::Blit blit;
+                blit.x = rec.left + cx;
+                blit.y = rec.top + cy;
+                blit.width = blit.source_width = cw;
+                blit.height = blit.source_height = ch;
+                const std::array<Word, 10> info{40, Word(cw), Word(ch), 1 | (32u << 16), 0, Word(cw * ch * 4), 0, 0, 0, 0};
+                blit.info.resize(40);
+                std::memcpy(blit.info.data(), info.data(), 40);
+                blit.bits.resize(std::size_t(cw) * std::size_t(ch) * 4);
+                for (int row = 0; row < ch; ++row) // bottom-up rows
+                    std::memcpy(blit.bits.data() + std::size_t(row) * std::size_t(cw) * 4,
+                                &pixels[std::size_t(cy + ch - 1 - row) * std::size_t(rec.width) + std::size_t(cx)],
+                                std::size_t(cw) * 4);
+                picture.blits.push_back(std::move(blit));
+            }
+            if (rec.framed) picture.frame = rec.frame;
+            else if (drawn) {
+                auto to_mm = [](int px) { return int(std::lround(px * 2540.0 / 96)); };
+                picture.frame = {to_mm(rec.left + left), to_mm(rec.top + top), to_mm(rec.left + right + 1),
+                                 to_mm(rec.top + bottom + 1)};
+            }
+            if (rec.enhanced) return done(store(true, metafiles::build_emf(picture)));
+            return done(store(false, metafiles::build_wmf(picture.blits, 0, 0, drawn ? right + 1 : 0, drawn ? bottom + 1 : 0)));
+        }
+        if (name == "DeleteEnhMetaFile" || name == "DeleteMetaFile") {
+            if (!find(c.arg(0), name == "DeleteEnhMetaFile")) return failed(6);
+            metafile_objects.erase(c.arg(0));
+            return done(1);
+        }
+        if (name.starts_with("GetEnhMetaFile") && name.size() <= 16) return failed(50); // GetEnhMetaFileW/A: guest files
+        if (name.starts_with("GetMetaFile") && name.size() <= 13) return failed(50);
+        if (name.starts_with("CopyEnhMetaFile") || name.starts_with("CopyMetaFile")) {
+            const bool enhanced = name.starts_with("CopyEnh");
+            auto* source = find(c.arg(0), enhanced);
+            if (!source) return failed(6);
+            if (c.arg(1)) return failed(50);
+            return done(store(enhanced, source->bytes));
+        }
+        if (name == "GetEnhMetaFileBits" || name == "GetMetaFileBitsEx") {
+            auto* meta = find(c.arg(0), name == "GetEnhMetaFileBits");
+            if (!meta) return failed(6);
+            if (!c.arg(2)) return done(meta->bytes.size());
+            if (Word(c.arg(1)) < meta->bytes.size()) return failed(122);
+            c.memory.write(c.arg(2), meta->bytes.data(), meta->bytes.size());
+            return done(meta->bytes.size());
+        }
+        if (name == "SetEnhMetaFileBits" || name == "SetMetaFileBitsEx") {
+            const Word size = Word(c.arg(0));
+            if (!c.arg(1) || !size || size > (256u << 20)) return failed(87);
+            metafiles::Bytes bytes(size);
+            c.memory.read(c.arg(1), bytes.data(), size);
+            const bool enhanced = name == "SetEnhMetaFileBits";
+            if (enhanced ? !metafiles::valid_emf(bytes) : !metafiles::valid_wmf(bytes)) return failed(13);
+            return done(store(enhanced, std::move(bytes)));
+        }
+        if (name == "GetEnhMetaFileHeader") {
+            auto* meta = find(c.arg(0), true);
+            if (!meta) return failed(6);
+            Word size = 0;
+            std::memcpy(&size, meta->bytes.data() + 4, 4);
+            const Word header = std::min<Word>(size, 108);
+            if (!c.arg(2)) return done(header);
+            const Word n = std::min<Word>(header, Word(c.arg(1)));
+            c.memory.write(c.arg(2), meta->bytes.data(), n);
+            return done(n);
+        }
+        if (name.starts_with("GetEnhMetaFileDescription")) {
+            auto* meta = find(c.arg(0), true);
+            if (!meta) return failed(6, Va(Word(-1)));
+            Word count = 0, offset = 0;
+            std::memcpy(&count, meta->bytes.data() + 60, 4);
+            std::memcpy(&offset, meta->bytes.data() + 64, 4);
+            if (!count || !offset || std::size_t(offset) + 2 * count > meta->bytes.size()) return done(0);
+            if (!c.arg(2)) return done(count);
+            const Word n = std::min<Word>(count, Word(c.arg(1)));
+            for (Word i = 0; i < n; ++i) {
+                char16_t ch;
+                std::memcpy(&ch, meta->bytes.data() + offset + 2 * i, 2);
+                if (name.ends_with('W')) c.memory.write<char16_t>(c.arg(2) + 2 * i, ch);
+                else c.memory.write<char>(c.arg(2) + i, ch < 0x80 ? char(ch) : '?');
+            }
+            return done(n);
+        }
+        if (name == "GetEnhMetaFilePaletteEntries") {
+            auto* meta = find(c.arg(0), true);
+            if (!meta) return failed(6, Va(Word(-1)));
+            return done(0); // recorded pictures carry no palette
+        }
+        if (name == "PlayEnhMetaFile" || name == "EnumEnhMetaFile") {
+            const bool enumerate = name == "EnumEnhMetaFile";
+            auto* meta = find(c.arg(1), true);
+            if (!meta) return failed(6);
+            const Va rect_ptr = enumerate ? c.arg(4) : c.arg(2);
+            if (!enumerate && !rect_ptr) return failed(87);
+            if (enumerate && !c.arg(2)) return failed(87);
+            auto bytes = meta->bytes; // the callback may delete the metafile
+            Rect target{};
+            metafiles::EmfPlay frame_only;
+            std::memcpy(&frame_only.frame, bytes.data() + 24, 16);
+            Word dx = 0, dy = 0, mx = 0, my = 0;
+            std::memcpy(&dx, bytes.data() + 72, 4); std::memcpy(&dy, bytes.data() + 76, 4);
+            std::memcpy(&mx, bytes.data() + 80, 4); std::memcpy(&my, bytes.data() + 84, 4);
+            if (dx && dy && mx && my) { frame_only.pixels_per_mm_x = double(dx) / mx; frame_only.pixels_per_mm_y = double(dy) / my; }
+            EnumMapping map;
+            if (rect_ptr) {
+                target = c.memory.read<Rect>(rect_ptr);
+                map = frame_mapping(frame_only, target);
+            }
+            if (!enumerate) {
+                auto play = metafiles::emf_blits(bytes);
+                if (!play) return failed(13);
+                return done(play_blits(c, c.arg(0), play->blits, map));
+            }
+            // EnumEnhMetaFile(dc, metafile, proc, data, rect)
+            std::uint16_t handles = 1;
+            std::memcpy(&handles, bytes.data() + 56, 2);
+            handles = std::max<std::uint16_t>(handles, 1);
+            Staging staging(c.memory, bytes.size() + 8 * handles);
+            c.memory.write(staging.address, bytes.data(), bytes.size());
+            const Va table = staging.address + ((bytes.size() + 7) & ~std::size_t(7));
+            c.memory.write<Va>(table, c.arg(1));
+            enum_mappings.push_back(map);
+            Va outcome = 1;
+            for (std::size_t at = 0; at < bytes.size();) {
+                Word size = 0;
+                std::memcpy(&size, bytes.data() + at + 4, 4);
+                if (!c.callback(c.arg(2), std::array<Va, 5>{c.arg(0), table, staging.address + at, handles, c.arg(3)})) {
+                    outcome = 0;
+                    break;
+                }
+                at += size;
+            }
+            enum_mappings.pop_back();
+            return done(outcome);
+        }
+        if (name == "PlayEnhMetaFileRecord") {
+            // (dc, handle table, record, handles): within EnumEnhMetaFile its frame map applies.
+            if (!c.arg(2)) return failed(87);
+            const auto size = c.memory.read<Word>(c.arg(2) + 4);
+            if (size < 8 || size > (256u << 20)) return failed(13);
+            metafiles::Bytes record(size);
+            c.memory.read(c.arg(2), record.data(), size);
+            std::optional<metafiles::Blit> blit;
+            if (!metafiles::emf_record(record, blit)) return failed(50);
+            if (!blit) return done(1);
+            const auto map = enum_mappings.empty() ? EnumMapping{} : enum_mappings.back();
+            return done(play_blits(c, c.arg(0), {*blit}, map));
+        }
+        if (name == "PlayMetaFile") {
+            auto* meta = find(c.arg(1), false);
+            if (!meta) return failed(6);
+            auto play = metafiles::wmf_blits(meta->bytes);
+            if (!play) return failed(13);
+            EnumMapping map;
+            map.x = -play->origin_x;
+            map.y = -play->origin_y;
+            return done(play_blits(c, c.arg(0), play->blits, map));
+        }
+        if (name == "GetWinMetaFileBits") {
+            // (emf, bytes, buffer, map mode, reference dc)
+            auto* meta = find(c.arg(0), true);
+            if (!meta) return failed(6);
+            auto play = metafiles::emf_blits(meta->bytes);
+            if (!play) return failed(50);
+            int left = 0, top = 0, right = 0, bottom = 0;
+            std::memcpy(&left, meta->bytes.data() + 8, 4); std::memcpy(&top, meta->bytes.data() + 12, 4);
+            std::memcpy(&right, meta->bytes.data() + 16, 4); std::memcpy(&bottom, meta->bytes.data() + 20, 4);
+            const auto bytes = metafiles::build_wmf(play->blits, left, top, std::max(0, right - left + 1), std::max(0, bottom - top + 1));
+            if (!c.arg(2)) return done(bytes.size());
+            if (Word(c.arg(1)) < bytes.size()) return failed(122);
+            c.memory.write(c.arg(2), bytes.data(), bytes.size());
+            return done(bytes.size());
+        }
+        // SetWinMetaFileBits(bytes, buffer, reference dc, METAFILEPICT)
+        const Word size = Word(c.arg(0));
+        if (!c.arg(1) || !size || size > (256u << 20)) return failed(87);
+        metafiles::Bytes wmf(size);
+        c.memory.read(c.arg(1), wmf.data(), size);
+        auto play = metafiles::wmf_blits(wmf);
+        if (!play) return failed(13);
+        metafiles::Picture picture;
+        picture.device_width = std::max(1, screen_width);
+        picture.device_height = std::max(1, screen_height);
+        int left = INT32_MAX, top = INT32_MAX, right = INT32_MIN, bottom = INT32_MIN;
+        for (auto& b : play->blits) {
+            b.x -= play->origin_x;
+            b.y -= play->origin_y;
+            left = std::min(left, b.x); top = std::min(top, b.y);
+            right = std::max(right, b.x + b.width - 1); bottom = std::max(bottom, b.y + b.height - 1);
+        }
+        if (!play->blits.empty()) picture.bounds = {left, top, right, bottom};
+        auto to_mm = [](int px) { return int(std::lround(px * 2540.0 / 96)); };
+        if (c.arg(3)) {
+            // METAFILEPICT { mode, x extent, y extent, HMETAFILE } in .01 mm for the scalable modes
+            const auto mode = c.memory.read<std::int32_t>(c.arg(3));
+            const auto ex = c.memory.read<std::int32_t>(c.arg(3) + 4), ey = c.memory.read<std::int32_t>(c.arg(3) + 8);
+            if ((mode == 7 || mode == 8) && ex > 0 && ey > 0) picture.frame = {0, 0, ex, ey};
+        }
+        if (!picture.frame.right && !play->blits.empty())
+            picture.frame = {to_mm(left), to_mm(top), to_mm(right + 1), to_mm(bottom + 1)};
+        picture.blits = std::move(play->blits);
+        return done(store(true, metafiles::build_emf(picture)));
+    }
+
     bool mdi_request(std::string_view name, Call& c, Va& result) {
         if (name != "TranslateMDISysAccel" && !name.starts_with("DefFrameProc") && !name.starts_with("DefMDIChildProc"))
             return false;
@@ -6399,6 +6776,12 @@ struct Gui::Impl {
             dcs.erase(c.arg(0));
             return 1;
         }
+        if (name == "DeleteDC" && recordings.contains(c.arg(0))) {
+            // A metafile DC deleted without closing: the recording is discarded.
+            auto rec = recordings.extract(c.arg(0));
+            nested("SelectObject", c, {c.arg(0), rec.mapped().old});
+            nested("DeleteObject", c, {rec.mapped().bitmap});
+        }
         if (name == "DeleteDC") {
             auto it = dcs.find(c.arg(0));
             if (it == dcs.end() || !it->second.initial_bitmap) return fail(c, 6);
@@ -6523,6 +6906,7 @@ struct Gui::Impl {
             return fonts.contains(id) || pens.contains(id) || brushes.contains(id) || palettes.contains(id) ? id : 0;
         }
         if (Va result; curve_request(name, c, result)) return result;
+        if (Va result; metafile_request(name, c, result)) return result;
         if (gdi::DrawingState::supports(name) || name == "SetTextAlign" || name == "GetTextAlign" ||
             name == "SetStretchBltMode" || name == "SelectObject" || name == "SaveDC" || name == "RestoreDC" ||
             name == "GetTextMetricsW" || name == "GetTextMetricsA") return drawing_state(name, c);
@@ -6574,8 +6958,10 @@ struct Gui::Impl {
         if (Va result; glyph_request(name, c, result)) return result;
         if (name == "GetObjectType") {
             const auto id = c.arg(0);
+            if (auto rec = recordings.find(id); rec != recordings.end()) return rec->second.enhanced ? 12 : 4; // metafile DCs
             if (auto dc = dcs.find(id); dc != dcs.end()) return dc->second.initial_bitmap ? 10 : 3; // OBJ_MEMDC, OBJ_DC
             if (ext_pens.contains(id)) return 11; // OBJ_EXTPEN
+            if (auto meta = metafile_objects.find(id); meta != metafile_objects.end()) return meta->second.enhanced ? 13 : 9;
             if (pens.contains(id)) return 1;
             if (brushes.contains(id)) return 2;
             if (palettes.contains(id)) return 5;
@@ -7126,6 +7512,13 @@ bool Gui::supports(std::string_view name) {
         "SetWindowSubclass", "GetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
         "SetWindowsHookExW", "SetWindowsHookExA", "CallNextHookEx", "UnhookWindowsHookEx",
         "Arc", "ArcTo", "Chord", "Pie", "PolyBezier", "PolyBezierTo", "CreatePenIndirect", "ExtCreatePen",
+        "CreateEnhMetaFileW", "CreateEnhMetaFileA", "CloseEnhMetaFile", "DeleteEnhMetaFile",
+        "GetEnhMetaFileHeader", "GetEnhMetaFileBits", "SetEnhMetaFileBits", "GetEnhMetaFileDescriptionW",
+        "GetEnhMetaFileDescriptionA", "GetEnhMetaFilePaletteEntries", "CopyEnhMetaFileW", "CopyEnhMetaFileA",
+        "GetEnhMetaFileW", "GetEnhMetaFileA", "PlayEnhMetaFile", "EnumEnhMetaFile", "PlayEnhMetaFileRecord",
+        "GetWinMetaFileBits", "SetWinMetaFileBits", "CreateMetaFileW", "CreateMetaFileA", "CloseMetaFile",
+        "DeleteMetaFile", "GetMetaFileBitsEx", "SetMetaFileBitsEx", "CopyMetaFileW", "CopyMetaFileA",
+        "PlayMetaFile", "GetMetaFileW", "GetMetaFileA",
         "GetDeviceGammaRamp", "SetDeviceGammaRamp",
         "GetComboBoxInfo", "GetMenuBarInfo", "GetMenuItemRect", "AnimateWindow", "UpdateLayeredWindow",
         "UpdateLayeredWindowIndirect", "LoadCursorFromFileW", "LoadCursorFromFileA",

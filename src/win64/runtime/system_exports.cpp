@@ -70,7 +70,14 @@ Name gui_module(Name name) {
         "CreateDIBitmap","MaskBlt","GdiGradientFill","GdiTransparentBlt",
         "Arc","ArcTo","Chord","Pie","PolyBezier","PolyBezierTo","PolyPolygon","PolyPolyline",
         "SetArcDirection","GetArcDirection","CreatePenIndirect","ExtCreatePen","GetDeviceGammaRamp",
-        "SetDeviceGammaRamp","ExtFloodFill","FloodFill","SetDIBitsToDevice"
+        "SetDeviceGammaRamp","ExtFloodFill","FloodFill","SetDIBitsToDevice",
+        "CreateEnhMetaFileW","CreateEnhMetaFileA","CloseEnhMetaFile","DeleteEnhMetaFile",
+        "GetEnhMetaFileHeader","GetEnhMetaFileBits","SetEnhMetaFileBits","GetEnhMetaFileDescriptionW",
+        "GetEnhMetaFileDescriptionA","GetEnhMetaFilePaletteEntries","CopyEnhMetaFileW","CopyEnhMetaFileA",
+        "GetEnhMetaFileW","GetEnhMetaFileA","PlayEnhMetaFile","EnumEnhMetaFile","PlayEnhMetaFileRecord",
+        "GetWinMetaFileBits","SetWinMetaFileBits","CreateMetaFileW","CreateMetaFileA","CloseMetaFile",
+        "DeleteMetaFile","GetMetaFileBitsEx","SetMetaFileBitsEx","CopyMetaFileW","CopyMetaFileA",
+        "PlayMetaFile","GetMetaFileW","GetMetaFileA"
     };
     constexpr Name controls[]{
         "InitCommonControls","InitCommonControlsEx","CreateToolbarEx","TaskDialog","TaskDialogIndirect",
