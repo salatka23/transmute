@@ -2,11 +2,14 @@
 #include "win64/abi/jump.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 
 namespace transmute::win64 {
 
-std::optional<SehModule> Runtime::module_for(Va pc) {
+std::optional<SehModule> Runtime::module_for(Va pc, GuestThread* thread) {
+    // System-library stubs are leaf functions without unwind data.
+    if (pc >= service_base && pc < return_pc) return SehModule{};
     {
         std::lock_guard lock(modules_mutex_);
         const auto after = modules_.upper_bound(pc);
@@ -16,7 +19,15 @@ std::optional<SehModule> Runtime::module_for(Va pc) {
                 return SehModule{module.base,module.image->size(),module.image->exception_directory()};
         }
     }
-    return function_tables_.lookup(pc);
+    if (auto table = function_tables_.lookup(pc)) return table;
+    // A callback registration answers with one RUNTIME_FUNCTION whose RVAs
+    // are relative to the registered base. No lock is held across the call.
+    const auto callback = function_tables_.callback_for(pc);
+    if (!callback || !thread) return std::nullopt;
+    const auto entry = thread->call(callback->function,std::array<Va,2>{pc,callback->context});
+    if (!entry || (entry & 3)) return std::nullopt;
+    const auto size = static_cast<std::uint32_t>(std::min<Va>((Va{1} << 47) - callback->base,UINT32_MAX));
+    return SehModule{callback->base,size,{0,12},entry};
 }
 
 bool Runtime::raise(GuestThread& t, const SehException& record) {
@@ -30,6 +41,12 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
             thread.exception_origin = origin;
         }
     } restore{t,std::exchange(t.exception_origin,&origin)};
+    if (options_.trace) std::fprintf(stderr,"  raise %08x at 0x%llx teb 0x%llx depth %u rsp 0x%llx\n",record.code,
+        static_cast<unsigned long long>(record.address),static_cast<unsigned long long>(t.cpu.gs_base),
+        t.exception_depth,static_cast<unsigned long long>(t.cpu.gpr[Rsp]));
+    if (options_.trace && record.code == 0xc0000005u && record.arguments.size() >= 2)
+        std::fprintf(stderr,"    access %llu to 0x%llx\n",static_cast<unsigned long long>(record.arguments[0]),
+                     static_cast<unsigned long long>(record.arguments[1]));
     const auto scratch = t.cpu.gs_base + 0x4000 + page_size * t.exception_depth++;
     const auto pointers = scratch + 0x570;
     auto prepare = [&] {
@@ -55,7 +72,23 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
         prepare();
         for (const auto& [_,handler] : handlers) if (invoke(handler)) return true;
     }
-    if (dispatch_seh(t.cpu,memory_,record,seh_callbacks(t),scratch,page_size)) {
+    auto annotate = [&](const std::runtime_error& error) {
+        // Name the faulting guest thread; several may be dispatching.
+        char suffix[64];
+        std::snprintf(suffix,sizeof suffix," [teb 0x%llx code 0x%x]",
+                      static_cast<unsigned long long>(t.cpu.gs_base),record.code);
+        return std::runtime_error(error.what() + std::string(suffix));
+    };
+    bool handled;
+    try {
+        handled = dispatch_seh(t.cpu,memory_,record,seh_callbacks(t),scratch,page_size);
+    } catch (const GuestTransfer&) {
+        throw;
+    } catch (const std::runtime_error& error) {
+        if (!std::string_view(error.what()).starts_with("AMD64 SEH")) throw;
+        throw annotate(error);
+    }
+    if (handled) {
         if (t.bridge && t.cpu.gpr[Rsp]>t.bridge->sp) throw GuestTransfer(t.cpu);
         return true;
     }
@@ -67,6 +100,8 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
         last = top_filter_;
     }
     if (last) {
+        if (options_.trace) std::fprintf(stderr,"  unhandled: top-level filter 0x%llx\n",
+                                         static_cast<unsigned long long>(last));
         prepare();
         return invoke(last);
     }
@@ -75,14 +110,26 @@ bool Runtime::raise(GuestThread& t, const SehException& record) {
 
 SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
     return {
-        [this](Va pc) { return module_for(pc); },
+        [this,&t](Va pc) { return module_for(pc,&t); },
         [this](Va va) {
             std::lock_guard lock(modules_mutex_);
             auto service = services_.find(va);
             return service != services_.end() && !service->second.unavailable &&
                    service->second.name == "__C_specific_handler";
         },
-        [&t](Va va, std::span<const Va> args) { return t.call(va,args); },
+        [this,&t](Va va, std::span<const Va> args) {
+            const auto result = t.call(va,args);
+            if (options_.trace) {
+                // Language handlers get (record, frame, context, dispatcher);
+                // DISPATCHER_CONTEXT.ControlPc is the frame's PC.
+                const auto pc = args.size() == 4 ? memory_.read<Va>(args[3]) : 0;
+                std::fprintf(stderr,"    handler 0x%llx frame 0x%llx pc 0x%llx -> 0x%llx\n",
+                             static_cast<unsigned long long>(va),
+                             static_cast<unsigned long long>(args.size() > 1 ? args[1] : 0),
+                             static_cast<unsigned long long>(pc),static_cast<unsigned long long>(result));
+            }
+            return result;
+        },
         [&t](Cpu& frame) { return t.unwind_bridge(frame); }
     };
 }
@@ -96,6 +143,9 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
         unsigned& depth;
         ~Restore() { --depth; }
     } restore{t.exception_depth};
+    if (options_.trace) std::fprintf(stderr,"  %s teb 0x%llx depth %u frame 0x%llx target 0x%llx\n",
+        std::string(name).c_str(),static_cast<unsigned long long>(t.cpu.gs_base),t.exception_depth,
+        static_cast<unsigned long long>(c.arg(0)),static_cast<unsigned long long>(c.arg(1)));
     const auto scratch = t.cpu.gs_base + 0x4000 + page_size * t.exception_depth++;
     Cpu next = t.cpu;
     next.rip = memory_.read<Va>(next.gpr[Rsp]);
@@ -123,14 +173,25 @@ SehCallbacks Runtime::seh_callbacks(GuestThread& t) {
     auto record = record_address ? read_exception_record(memory_,record_address)
                                  : SehException{0xc0000027u,0,next.rip,{}};
     if (restoring) {
-        read_context(memory_,context,next);
+        read_context(memory_,context,next,true);
+        install_xstate(memory_,context,next);
     } else {
         const auto frame = c.arg(0), target = c.arg(1), result = c.arg(3);
         if (t.exception_origin && (!frame || frame >= t.exception_origin->gpr[Rsp]))
             next = *t.exception_origin;
         const auto history = name == "RtlUnwindEx" ? c.arg(5) : 0;
         if (!frame) record.flags |= 4; // EXCEPTION_EXIT_UNWIND
-        unwind_seh(next,memory_,record,seh_callbacks(t),scratch,frame,target,result,record_address,history);
+        try {
+            unwind_seh(next,memory_,record,seh_callbacks(t),scratch,frame,target,result,record_address,history);
+        } catch (const GuestTransfer&) {
+            throw;
+        } catch (const std::runtime_error& error) {
+            if (!std::string_view(error.what()).starts_with("AMD64 SEH")) throw;
+            char suffix[64];
+            std::snprintf(suffix,sizeof suffix," [unwind teb 0x%llx code 0x%x]",
+                          static_cast<unsigned long long>(t.cpu.gs_base),record.code);
+            throw std::runtime_error(error.what() + std::string(suffix));
+        }
         write_context(memory_,context,next);
     }
     if (record.code == 0x80000029u) { // STATUS_UNWIND_CONSOLIDATE
@@ -198,26 +259,33 @@ std::optional<Va> Runtime::exception_api(std::string_view name, Call& c, GuestTh
         return 0;
     }
     if (name == "RtlLookupFunctionEntry") {
-        auto module = module_for(c.arg(0));
+        auto module = module_for(c.arg(0),&t);
         if (!module) return 0;
         auto found = lookup_runtime_function(memory_,*module,c.arg(0));
         if (found && c.arg(1)) memory_.write(c.arg(1),module->base);
         return found;
     }
     if (name == "RtlVirtualUnwind") {
-        const auto module = module_for(c.arg(2));
+        const auto module = module_for(c.arg(2),&t);
         if (!module || module->base != c.arg(1)) return 0;
+        // The record is updated in place; its ContextFlags are not consulted
+        // or changed.
         Cpu context = t.cpu;
-        read_context(memory_,c.arg(4),context);
+        read_context(memory_,c.arg(4),context,true);
         context.rip = c.arg(2);
         auto frame = virtual_unwind(memory_,*module,context,c.arg(3));
+        const auto flags = memory_.read<std::uint32_t>(c.arg(4) + 0x30);
         write_context(memory_,c.arg(4),frame.caller);
+        memory_.write<std::uint32_t>(c.arg(4) + 0x30,flags);
         if (c.arg(5)) memory_.write(c.arg(5),frame.handler_data);
         if (c.arg(6)) memory_.write(c.arg(6),frame.establisher);
-        if (c.arg(7)) {
-            memory_.write(c.arg(7),frame.saved_xmm);
-            memory_.write(c.arg(7)+128,frame.saved_gpr);
-        }
+        // KNONVOLATILE_CONTEXT_POINTERS: only registers this frame restored
+        // are updated; the caller's other entries are left as they were.
+        if (c.arg(7))
+            for (unsigned i = 0; i < 16; ++i) {
+                if (frame.saved_xmm[i]) memory_.write(c.arg(7) + i * 8,frame.saved_xmm[i]);
+                if (frame.saved_gpr[i]) memory_.write(c.arg(7) + 128 + i * 8,frame.saved_gpr[i]);
+            }
         return (c.arg(0) & frame.flags) ? frame.handler : 0;
     }
     return std::nullopt;

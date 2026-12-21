@@ -73,6 +73,10 @@ struct GuestThread {
     };
     const CallbackFrame* bridge{};
     bool unwind_bridge(Cpu& cursor) const;
+    // True when the guest has moved RSP above the innermost callback frame
+    // on the same stack without returning through it, for example a
+    // context restore performed entirely in guest code.
+    bool abandoned_bridge() const;
     Va service_count{}, callbacks{};
     bool exited{};
     std::uint32_t exit_code{};

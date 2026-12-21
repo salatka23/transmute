@@ -32,14 +32,39 @@ bool validate(Memory& memory, Va address, Va length, Dword first, Dword count, D
 bool FunctionTables::supports(std::string_view name) {
     return name == "RtlAddFunctionTable" || name == "RtlDeleteFunctionTable" ||
            name == "RtlAddGrowableFunctionTable" || name == "RtlDeleteGrowableFunctionTable" ||
-           name == "RtlGrowFunctionTable";
+           name == "RtlGrowFunctionTable" || name == "RtlInstallFunctionTableCallback";
 }
 
 Va FunctionTables::dispatch(std::string_view name, Call& c) {
     const bool growable = name == "RtlAddGrowableFunctionTable";
     try {
         std::lock_guard lock(mutex_);
+        if (name == "RtlInstallFunctionTableCallback") {
+            // The identifier's two low bits must be set; the range must not
+            // overlap another dynamic registration.
+            const Va identifier = c.arg(0), base = c.arg(1), length = Dword(c.arg(2));
+            const auto callback = c.arg(3);
+            if ((identifier & 3) != 3 || !callback || !length || base >= address_limit ||
+                length > address_limit - base) return 0;
+            const auto end = base + length;
+            auto next = callbacks_.lower_bound(base);
+            if ((next != callbacks_.end() && next->first < end) ||
+                (next != callbacks_.begin() && std::prev(next)->second.base + std::prev(next)->second.length > base))
+                return 0;
+            auto table = ranges_.lower_bound(base);
+            if ((table != ranges_.end() && table->first < end) ||
+                (table != ranges_.begin() && std::prev(table)->second.end > base)) return 0;
+            if (std::ranges::any_of(callbacks_,[&](const auto& pair) { return pair.second.identifier == identifier; }))
+                return 0;
+            callbacks_.emplace_hint(next,base,Callback{identifier,base,length,callback,c.arg(4)});
+            return 1;
+        }
         if (name == "RtlDeleteFunctionTable") {
+            if ((c.arg(0) & 3) == 3) {
+                return std::erase_if(callbacks_,[&](const auto& pair) {
+                    return pair.second.identifier == c.arg(0);
+                }) != 0;
+            }
             return std::erase_if(ranges_,[&](const auto& pair) {
                 return !pair.second.token && pair.second.entries == c.arg(0);
             }) != 0;
@@ -102,6 +127,15 @@ Va FunctionTables::dispatch(std::string_view name, Call& c) {
     } catch (const std::bad_alloc&) {
         return growable ? no_memory : 0;
     }
+}
+
+std::optional<FunctionTables::Callback> FunctionTables::callback_for(Va pc) const {
+    std::lock_guard lock(mutex_);
+    auto next = callbacks_.upper_bound(pc);
+    if (next == callbacks_.begin()) return std::nullopt;
+    const auto& entry = std::prev(next)->second;
+    if (pc - entry.base >= entry.length) return std::nullopt;
+    return entry;
 }
 
 std::optional<SehModule> FunctionTables::lookup(Va pc) const {

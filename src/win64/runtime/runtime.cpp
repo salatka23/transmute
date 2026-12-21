@@ -269,7 +269,7 @@ bool Runtime::supports(std::string_view name) {
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
         "GetProcAddress","FreeLibrary","FreeLibraryAndExitThread","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
         "RtlAddVectoredExceptionHandler","RtlRemoveVectoredExceptionHandler",
-        "RaiseException","RtlRaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
+        "RaiseException","RtlRaiseException","DebugBreak","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
         "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
         "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
@@ -372,7 +372,8 @@ void Runtime::dispatch(GuestThread& t) {
         service = found->second;
     }
     const auto& name = service.name;
-    if (options_.trace) std::fprintf(stderr, "%s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
+    if (options_.trace) std::fprintf(stderr, "[%llx] %s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
+        static_cast<unsigned long long>(t.cpu.gs_base >> 20),
         service.library.c_str(),name.c_str(),t.argument(0),t.argument(1),t.argument(2),t.argument(3),
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     if (service.unavailable)
@@ -449,9 +450,15 @@ void Runtime::dispatch(GuestThread& t) {
         t.complete(cxx::frame_handler(t,call,seh_callbacks(t)));
         return;
     }
-    if (name == "RaiseException" || name == "RtlRaiseException" || name=="_CxxThrowException") {
+    if (name == "RaiseException.return") {
+        t.complete(t.cpu.gpr[Rax]); // a plain RET
+        return;
+    }
+    if (name == "RaiseException" || name == "RtlRaiseException" || name=="_CxxThrowException" ||
+        name == "DebugBreak") {
         SehException record;
-        if (name=="_CxxThrowException") {
+        if (name == "DebugBreak") record.code = 0x80000003u; // EXCEPTION_BREAKPOINT
+        else if (name=="_CxxThrowException") {
             if (!call.arg(0) && !call.arg(1) && !t.active_catch) {
                 signals_.dispatch("terminate",call,t,streams_);
                 return;
@@ -468,7 +475,21 @@ void Runtime::dispatch(GuestThread& t) {
                 memory_.read(call.arg(3),record.arguments.data(),count * 8);
             }
         }
-        t.complete(0); // continuation is the caller's post-call PC and RSP
+        if (name == "RaiseException") {
+            // RaiseException raises from inside its own (KernelBase) body:
+            // ExceptionAddress and the context RIP are not in the caller.
+            // Runtimes rely on this to tell a software raise from a fault in
+            // their own code. Continuing returns through the stub below.
+            auto stub = raise_return_.load();
+            if (!stub) {
+                stub = register_service("kernelbase.dll","RaiseException.return");
+                raise_return_.store(stub);
+            }
+            t.cpu.rip = stub;
+            record.address = stub;
+        } else {
+            t.complete(0); // continuation is the caller's post-call PC and RSP
+        }
         if (!record.address) record.address = t.cpu.rip;
         if (!raise(t,record)) {
             if (name=="_CxxThrowException") {
@@ -538,6 +559,9 @@ void Runtime::dispatch(GuestThread& t) {
         const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);
         result = error == 6 ? 0xc0000008u : 0xc0000001u;
     }
+    if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx (error %u)\n",
+        static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+        static_cast<unsigned long long>(*result), memory_.read<unsigned>(t.cpu.gs_base + 0x68));
     if (!t.exited) t.complete(*result);
 }
 

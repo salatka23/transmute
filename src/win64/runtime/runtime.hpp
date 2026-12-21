@@ -150,6 +150,10 @@ private:
     GuestThread main_;
     ProcessStats stats_;
     std::recursive_mutex modules_mutex_;
+    // RaiseException's own return instruction. A raise reports this
+    // address, inside the system library, as its exception address and
+    // context RIP; resuming there returns to the caller.
+    std::atomic<Va> raise_return_{};
     InitOnce once_{vm_};
     std::map<Va,Module> modules_;
     std::multimap<std::string,Va,std::less<>> names_;
@@ -222,7 +226,7 @@ private:
     bool unload(GuestThread& thread, Va base);
     Va lookup(std::string_view name);
     std::optional<Va> library_api(std::string_view name, Call& call, GuestThread& thread);
-    std::optional<SehModule> module_for(Va pc);
+    std::optional<SehModule> module_for(Va pc, GuestThread* thread = nullptr);
     bool raise(GuestThread& t, const SehException& record);
     SehCallbacks seh_callbacks(GuestThread& t);
     [[noreturn]] void transfer_context(std::string_view name, Call& call, GuestThread& t);

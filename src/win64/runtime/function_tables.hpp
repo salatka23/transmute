@@ -20,9 +20,17 @@ class FunctionTables {
     std::map<Va,Table> ranges_;
     Va next_{0xc0000};
 public:
+    // RtlInstallFunctionTableCallback: the guest callback supplies the
+    // RUNTIME_FUNCTION for a control PC in [base, base+length) on demand.
+    struct Callback {
+        Va identifier, base, length, function, context;
+    };
     static bool supports(std::string_view name);
     Va dispatch(std::string_view name, Call& call);
     std::optional<SehModule> lookup(Va pc) const;
+    std::optional<Callback> callback_for(Va pc) const;
+private:
+    std::map<Va,Callback> callbacks_;
 };
 
 } // namespace transmute::win64

@@ -157,7 +157,8 @@ bool Runtime::system_export(Name library, Name name) {
     if (name.starts_with("Rtl")) {
         constexpr Name aliases[]{
             "RtlPcToFileHeader","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
-            "RtlUnwind","RtlUnwindEx","RtlRestoreContext","RtlAddFunctionTable","RtlDeleteFunctionTable"
+            "RtlUnwind","RtlUnwindEx","RtlRestoreContext","RtlAddFunctionTable","RtlDeleteFunctionTable",
+            "RtlInstallFunctionTableCallback"
         };
         return nt || (kernel && contains(aliases,name));
     }
