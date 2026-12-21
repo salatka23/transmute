@@ -616,6 +616,73 @@ Where the programs now stop (first failure only):
 - Double Commander passes its security, pipe and version checks. It then stops in Free Pascal's SEH local unwind: `RtlUnwindEx` with a null exception record ends in a jump to address 0. No fixture covers FPC exceptions yet.
 - KeePass and nuget are signed .NET Framework programs that the small IL engine refuses. PowerShell 7 is CoreCLR (separate branch).
 
+### Application blockers (`feat/app-blockers`)
+
+`tests/win64/corpus/apps.py RUNNER PREFIX [NAME...]` runs the survey programs from a scratch prefix. GUI programs run offscreen and the close event script shuts them. It prints one JSON line per program with the exit status, the first unimplemented service, fault or `GetProcAddress` miss, and the window, paint and present counts. `scripts/win64/fetch-survey.sh` gains twelve programs, each pinned by SHA-256:
+
+- pandoc 3.6
+- MinGit 2.47.1
+- ninja 1.12.1
+- CMake 3.31.2
+- gh 2.63.2
+- Hugo 0.140.2
+- Graphviz 12.2.1
+- embeddable Python 3.13.1
+- Notepad4
+- MPC-HC 2.3.7
+- DB Browser for SQLite 3.13.1
+- Ditto 3.24
+
+The fixtures for these changes are `compat_apps`, `m3_foreign_unwind` and the GNU/UPX cases in `pe_tests`.
+
+| Area | Change |
+|---|---|
+| Loader | `.pdata` accepts GNU ld's zero-length entries anywhere in the table (VLC's `libvlccore.dll`). An exception directory in zero-filled space (UPX0 in `rufus.exe`) is recorded unchecked, because the unwinder validates each entry when it reads it |
+| SEH | `RtlUnwindEx` applies a `STATUS_LONGJUMP` record's jump buffer only when it validates. LuaJIT passes a CONTEXT there, so nvim's `pcall` now works. When a language or termination handler calls `ExitProcess` during dispatch or unwind, the native frames are left at once (Free Pascal's `halt` inside an exception handler) |
+| Memory | Reservations larger than the 1 TiB window (GHC's 1 TiB + 1 MiB heap in pandoc) come from a second range at 0x1000'0000'0000 |
+| Files | `NUL`, `nul.txt` and `\\.\NUL` open the host `/dev/null` (MinGit) |
+| CRT | `__p__acmdln`/`__p__wcmdln`, `_pgmptr`/`_wpgmptr`, `wcstok`, `_(w)splitpath(_s)`, `_(w)makepath_s`, `abs`/`labs`/`llabs`, `_ismbblead`/`_ismbbtrail`, `_strcmpi`, msvcrt's legacy `swprintf`, and the `%Ts`/`%Tc` printf modifiers (MFC's satellite DLL lookup in Ditto) |
+| API sets, kernel32 | The address waits bind through `api-ms-win-core-synch` to KernelBase only, so VLC keeps its Vista path. KernelBase imports that only advapi32 implements fall back to it. `CancelSynchronousIo` and `CreateSymbolicLink` return their documented failures. DLL detach after `exit()` can still take locks |
+| shell, shlwapi | `StrChr`/`StrStrI`/`StrTrim`/`StrCatBuff`/`StrFormatByteSize`/`StrRetToBuf`, the remaining `Path*` helpers, and `UrlEscape`/`UrlUnescape` live in `shell_strings.cpp`. `SHGetFileInfo("", SHGFI_SYSICONINDEX)` returns the system image list (Lazarus). `SHAppBarMessage` reports no taskbar. Undecorated ANSI aliases are added |
+| Other services | `app_services.cpp` adds rpcrt4 UUIDs, `MiniDumpWriteDump` (fails), `CoLockObjectExternal`, `CoRegisterMessageFilter`, WTS notifications, `NtQueryObject` basic and name classes, the netapi32 workgroup, `CryptQueryObject` (no signed content), `IsTextUnicode`, and ktmw32 transactions (registry changes apply immediately) |
+| user32, gdi32, comctl32 | Thread hook types, the up-down control and `CreateUpDownControl`, and `DrawAnimatedRects`. DIB readers and `CreateDIBSection` accept BITMAPV4/V5 headers and 32 bpp `BI_BITFIELDS` equal to BI_RGB (SDL cursors) |
+
+Brief items that were already fixed on `main` when this branch started: `SetThreadLocale`, `WNetConnectionDialog1A`, `WNetGetUniversalNameW`, `strtoimax`, `DirectInput8Create`, and WSOCK32 ordinals 4 and 111.
+
+Results at the head of the branch. "Before" is the first blocker on `main` at `dfbd1272`.
+
+| Program | Before | Now |
+|---|---|---|
+| WinMerge | `SetThreadLocale` | `oleaut32!LoadTypeLib` (activation and COM worker) |
+| Double Commander | `WNetConnectionDialog1A` | 6 windows, 3 paints, then `SHGetDesktopFolder` (COM worker) |
+| KeePassXC, keepassxc-cli | `WNetGetUniversalNameW` | exit 0 |
+| Audacity 3.7.1 | WSOCK32 #4 | exit 0, 184 windows |
+| AutoHotkey | WSOCK32 #111 | runs the script; exit code 7 is the script's own |
+| VLC 3.0.21 (`-I dummy`, `--version`) | `.pdata` rejected | exit 0 |
+| Neovim (`--headless +qa`, `--version`, `-l` with pcall and JSON) | `strtoimax` | exit 0 |
+| Everything | stays in the tray | same (expected) |
+| PuTTY, SumatraPDF | exit 0 | exit 0 (35 and 29 windows) |
+| rufus | load failure (`.pdata`) | its UPX stub needs about 47 missing imports (setupapi `CM_*`, volume mount points, `CryptMsg*`, `SetWinEventHook`); exit 0x50000 |
+| pandoc (`--version`, Markdown to HTML) | new | exit 0 |
+| MinGit (`--version`, `init`, `status`) | new | exit 0 |
+| ninja, CMake, gh, Hugo, Python 3.13, sqlite3 | new | exit 0 |
+| Graphviz `dot` | new | exit 3: Pango's `IDWriteGdiInterop` is E_NOTIMPL (`gui/dwrite.mm`) |
+| Notepad4 | new | exit 0, 6 windows, 4 paints |
+| Notepad++ | new | exit 0, 45 windows |
+| MPC-HC | new | `Direct3DCreate9Ex` (graphics worker) |
+| DB Browser for SQLite | new | Qt's worker-thread event dispatcher creates a window, which fails with 1444 because the GUI is single-threaded |
+| Ditto | new | `QueryActCtxW` (activation context worker) |
+
+Games, from `artifacts/win64/games/run/P/Apps` cloned into a scratch prefix:
+
+- **Godot 4.3 GL:** exit 0, 2 presents.
+- **Godot's console wrapper:** exit 255. `SetInformationJobObject(JobObjectAssociateCompletionPortInformation)` fails with 50. It needs job completion ports that post `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`.
+- **Chocolate Doom:** libgomp and `_ismbblead` load. It reaches the game loop, but SDL's renderer reports a 0×0 texture limit (Direct3D 9). The close event opens its quit prompt.
+- **GZDoom:** "Could not load riched20.dll". There is no RichEdit control.
+- **DDNet:**
+  - The default private network refuses its 0.0.0.0 UDP bind (`loopback.cpp`), so DDNet reports that it could not open the network client.
+  - With `--network host` it creates a Vulkan context and stops at `vkGetPhysicalDeviceSurfaceSupportKHR` (graphics worker).
+
 ## Vulkan and Direct3D (`feat/d3d`)
 
 The built-in Direct3D 11/DXGI on Metal (`graphics.cpp`, `metal.mm`, `dxbc.cpp`) remains the default and is the only route that passes the D3D11 fixtures. Vulkan is a built-in `vulkan-1.dll` over MoltenVK. DXVK and vkd3d-proton are strictly opt-in: unmodified third-party DLLs, downloaded by pinned scripts into ignored directories and never committed.
