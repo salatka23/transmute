@@ -37,6 +37,16 @@ bool GuestThread::unwind_bridge(Cpu& cursor) const {
     return false;
 }
 
+bool GuestThread::abandoned_bridge() const {
+    if (!bridge || cpu.gpr[Rsp] <= bridge->sp + 8) return false;
+    // Compare only addresses on the current thread stack (TEB StackBase,
+    // DeallocationStack): a fiber switch moves RSP to an unrelated stack.
+    const auto base = memory.read<Va>(cpu.gs_base + 8);
+    auto low = memory.read<Va>(cpu.gs_base + 0x1478);
+    if (!low) low = memory.read<Va>(cpu.gs_base + 0x10);
+    return bridge->sp >= low && bridge->sp < base && cpu.gpr[Rsp] <= base;
+}
+
 Va GuestThread::call(Va address, std::span<const Va> arguments, bool nested, const Cpu* unwind_caller) {
     return invoke(address,arguments,nested,unwind_caller,nullptr);
 }
@@ -90,7 +100,8 @@ Va GuestThread::invoke(Va address, std::span<const Va> arguments, bool nested, c
         } catch (const GuestTransfer& resume) {
             // Guest stacks grow down. Pop nested ABI bridges until the
             // continuation belongs to this invocation.
-            if (resume.context.gpr[Rsp] > sp) throw;
+            // RSP sp+8 is this frame's own return to the host.
+            if (resume.context.gpr[Rsp] > sp + 8) throw;
             cpu = resume.context;
         }
     }
@@ -122,7 +133,7 @@ Va GuestThread::enter(const Cpu& context) {
             run_until_return();
             return cpu.gpr[Rax];
         } catch (const GuestTransfer& resume) {
-            if (resume.context.gpr[Rsp] > sp) throw;
+            if (resume.context.gpr[Rsp] > sp + 8) throw;
             cpu = resume.context;
         }
     }
@@ -133,7 +144,13 @@ void GuestThread::run_until_return() {
         // A suspended thread stops here, before it retires another guest
         // instruction. The hook may replace the whole CPU context.
         if (attention && !exited && attention->load(std::memory_order_acquire) && attend) attend(*this);
-        if (exited || cpu.rip == return_pc) break;
+        if (exited) break;
+        if (cpu.rip == return_pc) {
+            // A return that lands above this callback frame belongs to an
+            // outer invocation whose frames the guest already discarded.
+            if (abandoned_bridge()) throw GuestTransfer(cpu);
+            break;
+        }
         if (stop && stop->load(std::memory_order_relaxed)) {
             exited = true;
             break;
@@ -144,6 +161,7 @@ void GuestThread::run_until_return() {
         const bool slot = address >= service_base && address < return_pc && service;
         try {
             if (slot) {
+                if (abandoned_bridge()) throw GuestTransfer(cpu);
                 ++service_count;
                 service(*this);
             } else {

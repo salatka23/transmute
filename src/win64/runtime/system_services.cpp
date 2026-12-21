@@ -11,6 +11,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -175,7 +176,7 @@ struct EventProviders {
 
     static bool supports(Name name) {
         constexpr Name names[]{"EventRegister","EventUnregister","EventSetInformation","EventWrite",
-            "EventWriteTransfer","EventProviderEnabled","EventEnabled"};
+            "EventWriteTransfer","EventProviderEnabled","EventEnabled","EventActivityIdControl"};
         return std::ranges::find(names,name) != std::end(names);
     }
 
@@ -193,7 +194,39 @@ struct EventProviders {
         return true;
     }
 
-    Va dispatch(Name name, Call& c) try {
+    // EventActivityIdControl(code, ActivityId). The thread's activity ID
+    // lives in TEB.ActivityId (x64 offset 0x1710), as on Windows.
+    static Va activity(Call& c, Va teb) {
+        constexpr Dword get = 1, set = 2, create = 3, get_set = 4, create_set = 5;
+        const auto code = Dword(c.arg(0));
+        const auto pointer = c.arg(1), current = teb + 0x1710;
+        if (code < get || code > create_set || !pointer || !teb) return 87;
+        auto fresh = [] {
+            Guid id;
+            arc4random_buf(id.data(),id.size());
+            id[7] = (id[7] & 0x0f) | 0x40; // RFC 4122 version 4, little-endian Data3
+            id[8] = (id[8] & 0x3f) | 0x80;
+            return id;
+        };
+        const auto previous = c.memory.read<Guid>(current);
+        switch (code) {
+        case get: c.memory.write(pointer,previous); break;
+        case set: c.memory.write(current,c.memory.read<Guid>(pointer)); break;
+        case create: c.memory.write(pointer,fresh()); break;
+        case get_set:
+            c.memory.write(current,c.memory.read<Guid>(pointer));
+            c.memory.write(pointer,previous);
+            break;
+        case create_set:
+            c.memory.write(current,fresh());
+            c.memory.write(pointer,previous);
+            break;
+        }
+        return 0;
+    }
+
+    Va dispatch(Name name, Call& c, Va teb) try {
+        if (name == "EventActivityIdControl") return activity(c,teb);
         if (name == "EventProviderEnabled" || name == "EventEnabled") return 0;
         std::lock_guard lock(mutex);
         if (name == "EventRegister") {
@@ -364,7 +397,7 @@ bool SystemServices::supports(Name name) {
 
 std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va teb) {
     if (auto value=impl_->desktop.dispatch(name,c)) return value;
-    if (EventProviders::supports(name)) return impl_->events.dispatch(name, c);
+    if (EventProviders::supports(name)) return impl_->events.dispatch(name, c, teb);
     if (RandomProviders::supports(name)) return impl_->random.dispatch(name, c);
     if (name == "GetLogicalProcessorInformation") return processor_topology(c);
     if (name == "VerSetConditionMask") return set_version_mask(c);

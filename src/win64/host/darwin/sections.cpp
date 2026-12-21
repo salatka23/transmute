@@ -237,8 +237,11 @@ unsigned FileSection::protection() const { return impl_->protection; }
 
 FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va size, unsigned protection) {
     if (size > maximum) throw FileError(8, "section too large");
-    if (protection != 2 && protection != 4 && protection != 8)
-        throw FileError(50, "executable disk sections unavailable");
+    // PAGE_EXECUTE_READ and PAGE_EXECUTE_WRITECOPY views never write the
+    // file, like PAGE_READONLY and PAGE_WRITECOPY. A writable executable
+    // file section is not offered.
+    if (protection != 2 && protection != 4 && protection != 8 && protection != 0x20 && protection != 0x80)
+        throw FileError(50, "writable executable disk sections unavailable");
     auto section = Ptr(new FileSection);
     auto& p = *section->impl_;
     Fd directory(files.state_directory());

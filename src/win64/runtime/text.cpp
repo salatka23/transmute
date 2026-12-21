@@ -256,7 +256,7 @@ bool Text::supports(std::string_view name) {
         "MultiByteToWideChar","WideCharToMultiByte","CharUpperW","CharLowerW","CharUpperBuffW",
         "CharLowerBuffW","CharPrevExA","CharPrevA","CharNextA","IsValidCodePage","IsDBCSLeadByte",
         "IsDBCSLeadByteEx","lstrcpynA","lstrcpynW","lstrcpyA","lstrcpyW","lstrcatA","lstrcatW",
-        "lstrcmpA","lstrcmpW","lstrcmpiA","lstrcmpiW","CompareStringOrdinal"
+        "lstrcmpA","lstrcmpW","lstrcmpiA","lstrcmpiW","CompareStringOrdinal","FindStringOrdinal"
     };
     return std::ranges::find(api,name) != std::end(api);
 }
@@ -304,6 +304,32 @@ std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
             for (auto& ch : b) ch=change_case(ch,true);
         }
         return 2+(a>b)-(a<b);
+    }
+    if (name == "FindStringOrdinal") {
+        // (flags, source, cchSource, value, cchValue, bIgnoreCase). A count
+        // of -1 means null-terminated. Not found returns -1 with
+        // ERROR_SUCCESS; case-insensitive matching uses the ordinal
+        // uppercase mapping of CompareStringOrdinal.
+        constexpr std::uint32_t starts=0x00100000, ends=0x00200000, from_start=0x00400000, from_end=0x00800000;
+        const auto flags=static_cast<std::uint32_t>(c.arg(0));
+        const auto source_count=static_cast<int>(c.arg(2)), value_count=static_cast<int>(c.arg(4));
+        if ((flags!=starts && flags!=ends && flags!=from_start && flags!=from_end) || !c.arg(1) || !c.arg(3) ||
+            source_count < -1 || value_count < -1) { c.error(87); return UINT32_MAX; }
+        auto read=[&](Va at,int n) { return n < 0 ? c.wide(at) : input<char16_t>(c,at,n); };
+        auto source=read(c.arg(1),source_count), value=read(c.arg(3),value_count);
+        if (static_cast<unsigned>(c.arg(5))) {
+            for (auto& ch : source) ch=change_case(ch,true);
+            for (auto& ch : value) ch=change_case(ch,true);
+        }
+        c.error(0);
+        std::size_t at=std::u16string::npos;
+        if (value.size() <= source.size()) {
+            if (flags==starts) at=source.starts_with(value) ? 0 : at;
+            else if (flags==ends) at=source.ends_with(value) ? source.size()-value.size() : at;
+            else if (flags==from_start) at=source.find(value);
+            else at=source.rfind(value);
+        }
+        return at==std::u16string::npos ? Va{UINT32_MAX} : Va{at};
     }
     if (name == "CharUpperW" || name == "CharLowerW" || name == "CharUpperBuffW" || name == "CharLowerBuffW") {
         const auto p = c.arg(0);

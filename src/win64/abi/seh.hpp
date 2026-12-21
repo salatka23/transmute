@@ -44,7 +44,9 @@ inline constexpr std::size_t exception_record_size = 0x98;
 inline constexpr std::size_t seh_scratch_size = 4096;
 
 void write_context(Memory& memory, Va address, const Cpu& cpu);
-void read_context(const Memory& memory, Va address, Cpu& cpu);
+// RtlVirtualUnwind and RtlRestoreContext consume every register of the
+// record; `all` ignores ContextFlags as they do.
+void read_context(const Memory& memory, Va address, Cpu& cpu, bool all = false);
 
 // CONTEXT_AMD64 flag groups (public winnt.h values).
 namespace context_flag {
@@ -62,6 +64,16 @@ inline constexpr unsigned ignored = 0x80 | 0xf8000000u;
 // (IOPL stays zero, IF set).
 void capture_context(const Cpu& cpu, unsigned flags, std::span<std::uint8_t, context_size> image);
 void install_context(Cpu& cpu, unsigned flags, std::span<const std::uint8_t, context_size> image);
+// CONTEXT_XSTATE: a CONTEXT_EX descriptor follows the CONTEXT record and
+// names an XSAVE header plus feature areas. Only AVX (feature 2, the upper
+// YMM halves in the standard 256-byte layout) is enabled.
+inline constexpr std::uint64_t xstate_enabled = 7; // x87, SSE, AVX
+inline constexpr Va xstate_avx_offset = 64, xstate_size = 64 + 256;
+Va xstate_area(const Memory& memory, Va context); // 0 when absent or too small
+// Copy the AVX state selected by the area's mask. A capture records which
+// requested features it stored in the mask.
+void capture_xstate(Memory& memory, Va context, const Cpu& cpu);
+void install_xstate(const Memory& memory, Va context, Cpu& cpu);
 void write_exception_record(Memory& memory, Va address, const SehException& record);
 SehException read_exception_record(const Memory& memory, Va address);
 

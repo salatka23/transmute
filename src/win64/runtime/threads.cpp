@@ -574,10 +574,13 @@ struct ThreadApi::Impl {
     }
 
     // Only context state is replaced. Thread identity (TEB base, virtual
-    // processor, upper vector halves) stays with the running thread.
+    // processor) stays with the running thread. The staged image began as
+    // a snapshot of this stopped thread, so its upper vector halves are the
+    // live ones unless a CONTEXT_XSTATE edit replaced them.
     static void install(Cpu& live, const Cpu& edited) {
         std::ranges::copy(edited.gpr, live.gpr);
         std::memcpy(live.xmm, edited.xmm, sizeof(live.xmm));
+        std::memcpy(live.ymm_hi, edited.ymm_hi, sizeof(live.ymm_hi));
         live.rip = edited.rip;
         live.rflags = edited.rflags;
         live.mxcsr = edited.mxcsr;
@@ -623,7 +626,6 @@ struct ThreadApi::Impl {
         std::memcpy(&flags, image.data() + 0x30, sizeof(flags));
         if (!(flags & flag::amd64) || (flags & ~(flag::amd64 | flag::groups | flag::xstate | flag::ignored)))
             throw Failure{invalid_parameter};
-        if (flags & flag::xstate) throw Failure{50}; // extended CONTEXT chunks are not modeled
         if (task->completed) throw Failure{5};
         if (task != self()) {
             // A running thread has no consistent context. Rendezvous with a
@@ -641,9 +643,11 @@ struct ThreadApi::Impl {
         if (!set) {
             capture_context(cpu, flags, image);
             call.memory.write(address, image.data(), image.size());
+            if (flags & flag::xstate) capture_xstate(call.memory, address, cpu);
             return 1;
         }
         install_context(cpu, flags, image);
+        if (flags & flag::xstate) install_xstate(call.memory, address, cpu);
         task->staged = cpu;
         refresh(*task);
         return 1;

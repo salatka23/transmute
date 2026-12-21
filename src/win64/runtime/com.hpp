@@ -133,6 +133,10 @@ private:
     Va task_heap_{};
     std::size_t task_live_{};
     std::array<Va,9> allocator_slots_{};
+    // One object context per apartment, returned by CoGetContextToken and
+    // CoGetObjectContext. It answers IUnknown and lives for the process.
+    std::array<Va,3> context_slots_{};
+    std::map<std::uint64_t,Va> contexts_;
     Va allocator_{};
     unsigned allocator_refs_{};
     std::mutex mutex_;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 
 namespace transmute::win64 {
@@ -70,8 +71,11 @@ Function function_at(const Memory& memory, const SehModule& module, Va address) 
     return f;
 }
 
-bool nonvolatile(unsigned reg) {
-    return reg == Rbx || reg == Rbp || reg == Rsi || reg == Rdi || (reg >= R12 && reg <= R15);
+// The Windows unwinder restores whichever general register an unwind code
+// or epilog names. Hand-written stubs (for example a managed runtime's
+// prestubs) push and save argument registers in their prologs.
+bool restorable(unsigned reg) {
+    return reg != Rsp;
 }
 
 void pop(const Memory& memory, SehFrame& frame, unsigned reg) {
@@ -103,10 +107,15 @@ void write_context(Memory& memory, Va address, const Cpu& cpu) {
     memory.write(address, record.bytes);
 }
 
-void read_context(const Memory& memory, Va address, Cpu& cpu) {
+void read_context(const Memory& memory, Va address, Cpu& cpu, bool all) {
     const auto record = memory.read<Record<context_size>>(address);
-    const auto flags = record.get<Word>(0x30);
-    if (!(flags & 0x100000)) fail("expected AMD64 context");
+    const auto flags = all ? Word{0x10000f} : record.get<Word>(0x30);
+    if (!(flags & 0x100000)) {
+        char text[96];
+        std::snprintf(text, sizeof text, "expected AMD64 context at 0x%llx (flags 0x%x)",
+                      static_cast<unsigned long long>(address), static_cast<unsigned>(flags));
+        fail(text);
+    }
     if (flags & 1) {
         cpu.rip = record.get<Va>(0xf8);
         cpu.gpr[Rsp] = record.get<Va>(0x98);
@@ -175,6 +184,33 @@ void install_context(Cpu& cpu, unsigned flags, std::span<const Byte, context_siz
         std::memcpy(registers.data(), image.data() + 0x100, registers.size());
         x87::restore_legacy_registers(cpu, registers);
     }
+}
+
+Va xstate_area(const Memory& memory, Va context) {
+    if (!(memory.read<std::uint32_t>(context + 0x30) & context_flag::xstate)) return 0;
+    // CONTEXT_EX { CONTEXT_CHUNK All, Legacy, XState } at the end of CONTEXT.
+    const auto ex = context + context_size;
+    const auto offset = memory.read<std::int32_t>(ex + 16);
+    const auto length = memory.read<std::uint32_t>(ex + 20);
+    if (length < xstate_size || offset <= 0) return 0;
+    const auto area = ex + static_cast<Va>(offset);
+    return (area & 63) ? 0 : area;
+}
+
+void capture_xstate(Memory& memory, Va context, const Cpu& cpu) {
+    const auto area = xstate_area(memory, context);
+    if (!area) return;
+    const auto requested = memory.read<std::uint64_t>(area);
+    const auto stored = requested & 4;
+    if (stored) memory.write(area + xstate_avx_offset, cpu.ymm_hi);
+    memory.write<std::uint64_t>(area, stored);
+    memory.write<std::uint64_t>(area + 8, 0); // standard (non-compacted) form
+}
+
+void install_xstate(const Memory& memory, Va context, Cpu& cpu) {
+    const auto area = xstate_area(memory, context);
+    if (!area || !(memory.read<std::uint64_t>(area) & 4)) return;
+    memory.read(area + xstate_avx_offset, cpu.ymm_hi, sizeof(cpu.ymm_hi));
 }
 
 void write_exception_record(Memory& memory, Va address, const SehException& exception) {
@@ -258,7 +294,7 @@ bool unwind_epilog(const Memory& memory, const SehModule& module, const Function
         const auto opcode = i + prefix;
         if (opcode >= count || (b[opcode] & 0xf8) != 0x58) break;
         const auto reg = (b[opcode] & 7) + (prefix ? (b[i] & 1) * 8 : 0);
-        if (!nonvolatile(reg)) return false;
+        if (!restorable(reg)) return false;
         registers[pops++] = reg;
         i = opcode + 1;
     }
@@ -308,7 +344,7 @@ std::vector<Operation> operations(const Memory& memory, Va at, unsigned version,
         case 0:
         case 4:
         case 5:
-            if (!nonvolatile(info)) fail("invalid saved register");
+            if (!restorable(info)) fail("invalid saved register");
             extra = code == 0 ? 0 : code - 3;
             break;
         case 1:
@@ -320,8 +356,7 @@ std::vector<Operation> operations(const Memory& memory, Va at, unsigned version,
             break;
         case 8:
         case 9:
-            if (info < 6) fail("invalid saved XMM");
-            extra = code - 7;
+            extra = code - 7; // XMM0-15; stubs also save argument registers
             break;
         case 10:
             if (info > 1 || i != slots) fail("invalid machine frame");
@@ -369,7 +404,7 @@ SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu
         const unsigned prolog = header[1], slots = header[2];
         const unsigned fp = header[3] & 15, offset = (header[3] >> 4) * 16;
         if (version != 1 && version != 2) fail("unsupported unwind version");
-        if (flags > chained || (fp && !nonvolatile(fp)) || (!fp && offset))
+        if (flags > chained || fp == Rsp || (!fp && offset))
             fail("invalid unwind header");
         const auto trailer = image_address(module, Va{f.unwind} + 4 + ((slots + 1) & ~1u) * 2,
                                            flags == chained ? 12 : flags ? 4 : 0);
@@ -439,7 +474,8 @@ SehFrame virtual_unwind(const Memory& memory, const SehModule& module, const Cpu
         if (!in_prolog && flags) {
             frame.flags = flags;
             const auto handler_rva = memory.read<Word>(trailer);
-            if (!handler_rva) fail("missing language handler");
+            // An RVA of zero is valid: CoreCLR registers its JIT code heaps
+            // with the personality thunk itself as the table base.
             frame.handler = image_address(module, handler_rva, 1);
             frame.handler_data = trailer + 4;
         }
@@ -532,7 +568,14 @@ struct Dispatch {
                 }
             } else {
                 memory.write(record + 4, exception.flags | 2u | (last ? 0x20u : 0u));
-                if (language_handler(h, target, true) != 1) fail("unsupported termination disposition");
+                const auto disposition = language_handler(h, target, true);
+                if (disposition != 1) {
+                    char text[160];
+                    std::snprintf(text, sizeof text, "unsupported termination disposition %u from handler 0x%llx at pc 0x%llx",
+                                  static_cast<unsigned>(disposition), static_cast<unsigned long long>(h.frame.handler),
+                                  static_cast<unsigned long long>(h.context.rip));
+                    fail(text);
+                }
             }
         }
     }
@@ -556,7 +599,13 @@ struct Dispatch {
                     if (!h.is_c) {
                         const auto disposition = language_handler(h);
                         if (!disposition) return resume(cpu);
-                        if (disposition != 1) fail("unsupported exception disposition");
+                        if (disposition != 1) {
+                            char text[160];
+                            std::snprintf(text, sizeof text, "unsupported exception disposition %u from handler 0x%llx at pc 0x%llx",
+                                          static_cast<unsigned>(disposition), static_cast<unsigned long long>(h.frame.handler),
+                                          static_cast<unsigned long long>(h.context.rip));
+                            fail(text);
+                        }
                     } else {
                         for (const auto& scope : read_scopes(memory, view, frame.handler_data)) {
                             if (!scope.target || !scope.includes(cursor.rip - view.base)) continue;
@@ -569,7 +618,6 @@ struct Dispatch {
                             if (!(memory.rights(target) & Execute)) fail("invalid scope jump target");
                             cleanup(pending, h, target);
                             cpu = cursor;
-                            cpu.gpr[Rsp] = frame.establisher;
                             cpu.gpr[Rax] = exception.code;
                             cpu.rip = target;
                             return true;
@@ -608,8 +656,6 @@ void unwind_seh(Cpu& cpu, Memory& memory, const SehException& exception,
     if (target_frame && ((target_frame & 7) || target_frame < cpu.gpr[Rsp] ||
                          target_frame >= address_limit))
         fail("invalid target frame");
-    if (target_frame && !(memory.rights(target_ip) & Execute) && exception.code != 0x80000029u)
-        fail("invalid unwind destination");
     if (!record) {
         record = scratch + 0x4d0;
         write_exception_record(memory, record, exception);
@@ -638,9 +684,15 @@ void unwind_seh(Cpu& cpu, Memory& memory, const SehException& exception,
             pending.push_back(h);
         }
         if (frame.establisher == target_frame) {
+            // A language handler at the target frame may take control itself:
+            // a managed runtime passes a sentinel TargetIp it never resumes.
+            // Otherwise reject a bad destination before any cleanup runs.
+            const bool language = frame.handler && (frame.flags & termination_handler) && !h.is_c;
+            if (!language && !(memory.rights(target_ip) & Execute) && exception.code != 0x80000029u)
+                fail("invalid unwind destination");
+            // Resume in the target frame's own context, as RtlUnwindEx does.
             d.cleanup(pending, h, target_ip);
             cpu = cursor;
-            cpu.gpr[Rsp] = target_frame;
             cpu.gpr[Rax] = result;
             cpu.rip = target_ip;
             return;

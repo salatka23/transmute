@@ -87,7 +87,7 @@ bool Com::supports(std::string_view name) {
     constexpr std::string_view entries[]{
         "OleInitialize","OleUninitialize","CoInitialize","CoInitializeEx","CoUninitialize",
         "OleSetClipboard","OleGetClipboard","OleIsCurrentClipboard","OleFlushClipboard","OleDuplicateData",
-        "CoGetApartmentType","CoCreateInstance","CoCreateInstanceEx","CoGetClassObject","CoCreateGuid",
+        "CoGetApartmentType","CoGetContextToken","CoGetObjectContext","CoCreateInstance","CoCreateInstanceEx","CoGetClassObject","CoCreateGuid",
         "CoFreeUnusedLibraries","CoFreeUnusedLibrariesEx","CLSIDFromString","IIDFromString",
         "CoRegisterClassObject","CoRevokeClassObject","CoSuspendClassObjects","CoResumeClassObjects",
         "CoAddRefServerProcess","CoReleaseServerProcess",
@@ -207,6 +207,16 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         name=="OleIsCurrentClipboard" || name=="OleFlushClipboard" || name=="OleDuplicateData")
         return clipboard_call(name,c,thread);
     if (name.starts_with("COM.Factory.")) return builtin_call(name,c);
+    if (name.starts_with("COM.Context.")) {
+        // IUnknown of a per-apartment context object. References are not
+        // counted because the object is never destroyed.
+        if (name.back() != '0') return 1;
+        if (!c.arg(2)) return bad_pointer;
+        const auto iid = c.memory.read<Guid>(c.arg(1));
+        const bool known = iid == Guid{0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+        c.memory.write<Va>(c.arg(2),known ? c.arg(0) : 0);
+        return known ? ok : 0x80004002u; // E_NOINTERFACE
+    }
     if (name.starts_with("COM.GIT.") || name.starts_with("COM.FTM.") || name=="CoCreateFreeThreadedMarshaler" ||
         name=="CoGetMarshalSizeMax" || name=="CoMarshalInterface" ||
         name=="CoUnmarshalInterface" || name=="CoReleaseMarshalData" ||
@@ -330,6 +340,25 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
             detach_drag(&c,thread);
         }
         return 0;
+    }
+    if (name == "CoGetContextToken" || name == "CoGetObjectContext") {
+        const bool token = name == "CoGetContextToken";
+        const auto out = c.arg(token ? 0 : 1);
+        if (!out) return token ? bad_pointer : invalid;
+        if (!token) m.write<Va>(out,0);
+        if (it == apartments_.end()) return not_initialized;
+        auto& object = contexts_[it->second.identity];
+        if (!object) {
+            object = vm_.allocate(8 + 8*context_slots_.size());
+            if (!object) return no_memory;
+            m.write<Va>(object,object + 8);
+            m.write(object + 8,context_slots_);
+        }
+        if (token) { m.write<Va>(out,object); return ok; }
+        lock.unlock();
+        const std::array<Va,3> args{object,c.arg(0),out};
+        Call query(m,args);
+        return dispatch("COM.Context.0",query,thread).value_or(0x80004002u);
     }
     if (name == "CoGetApartmentType") {
         if (!c.arg(0) || !c.arg(1)) return invalid;

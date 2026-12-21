@@ -23,6 +23,9 @@ std::string key(std::string_view name) {
     auto result = lower(name.substr(name.find_last_of("/\\") + 1));
     if (result.find('.') == std::string::npos) result += ".dll";
     if (result.starts_with("api-ms-win-crt-")) return "ucrtbase.dll";
+    // The COM API sets resolve to combase on Windows; ole32 exports the
+    // same functions here.
+    if (result.starts_with("api-ms-win-core-com-")) return "ole32.dll";
     if (result.starts_with("api-ms-win-core-") || result.starts_with("ext-ms-win-kernel")) return "kernel32.dll";
     // Other API set contracts resolve to their documented host DLLs.
     for (auto prefix : {"api-ms-win-security-","api-ms-win-eventing-","api-ms-win-service-","ext-ms-win-advapi32-"})
@@ -263,12 +266,17 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         ++stats_.relocations;
     }
     const auto base = mod.base;
+    if (options_.trace) std::fprintf(stderr,"  map %s at 0x%llx size 0x%llx\n",name.c_str(),
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(mod.image->size()));
     mod.image->map(memory_,base);
     vm_.register_image(base,mod.image->size());
     if (main) {
         image_base_ = base;
         version_.set_image(image_name_,memory_,base,mod.image->resource_directory());
         memory_.write(peb+0x10,base);
+        // IMAGE_OPTIONAL_HEADER64.Subsystem: 3 is IMAGE_SUBSYSTEM_WINDOWS_CUI.
+        const auto header = base + memory_.read<std::uint32_t>(base + 0x3c);
+        process_.set_console_subsystem(memory_.read<std::uint16_t>(header + 24 + 68) == 3);
     }
     auto& current = modules_.emplace(base,std::move(mod)).first->second;
     names_.emplace(name,base); // make exports visible during circular binding
@@ -502,16 +510,22 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
             return 0;
         }
         std::lock_guard lock(modules_mutex_);
+        auto report = [&](const char* reason) {
+            if (options_.trace && c.arg(0))
+                std::fprintf(stderr,"  %s %s failed: %s\n",std::string(name).c_str(),path().c_str(),reason);
+        };
         try {
             auto result = c.arg(0) ? load(t,path(),false,false,flags) : 0;
-            if (!result) c.error(126);
+            if (!result) { c.error(126); report("not found"); }
             return result;
         } catch (const LoadError& e) {
             collect_modules(t);
             c.error(e.code);
-        } catch (const PeError&) {
+            report(e.what());
+        } catch (const PeError& e) {
             collect_modules(t);
             c.error(193);
+            report(e.what());
         }
         return 0;
     }
@@ -531,8 +545,10 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         return 0;
     }
     if (name == "RtlPcToFileHeader") {
+        // Only loaded images have a file header; dynamic tables do not.
         const auto info = module_for(c.arg(0));
-        const auto base = info ? info->base : 0;
+        std::lock_guard lock(modules_mutex_);
+        const auto base = info && modules_.contains(info->base) ? info->base : 0;
         if (c.arg(1)) memory_.write(c.arg(1),base);
         return base;
     }
@@ -543,7 +559,7 @@ std::optional<Va> Runtime::library_api(std::string_view name, Call& c, GuestThre
         Va base = image_base_;
         if (flags & 4) {
             const auto mod = module_for(c.arg(1));
-            base = mod ? mod->base : 0;
+            base = mod && modules_.contains(mod->base) ? mod->base : 0;
         } else if (c.arg(1)) {
             base = lookup(name.back() == 'A' ? c.narrow(c.arg(1)) : utf8(c.wide(c.arg(1))));
         }

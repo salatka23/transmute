@@ -269,7 +269,7 @@ bool Runtime::supports(std::string_view name) {
         "ImageNtHeader","RtlImageNtHeader","GetModuleFileNameW","GetModuleFileNameA","LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW",
         "GetProcAddress","FreeLibrary","FreeLibraryAndExitThread","AddVectoredExceptionHandler","RemoveVectoredExceptionHandler",
         "RtlAddVectoredExceptionHandler","RtlRemoveVectoredExceptionHandler",
-        "RaiseException","RtlRaiseException","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
+        "RaiseException","RtlRaiseException","DebugBreak","RtlLookupFunctionEntry","RtlVirtualUnwind","RtlCaptureContext",
         "RtlUnwind","RtlUnwindEx","RtlRestoreContext",
         "SetUnhandledExceptionFilter","UnhandledExceptionFilter","__C_specific_handler","TlsAlloc","TlsFree","TlsGetValue",
         "TlsSetValue","FlsAlloc","FlsFree","FlsGetValue","FlsSetValue","ExitThread"
@@ -372,7 +372,8 @@ void Runtime::dispatch(GuestThread& t) {
         service = found->second;
     }
     const auto& name = service.name;
-    if (options_.trace) std::fprintf(stderr, "%s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
+    if (options_.trace) std::fprintf(stderr, "[%llx] %s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
+        static_cast<unsigned long long>(t.cpu.gs_base >> 20),
         service.library.c_str(),name.c_str(),t.argument(0),t.argument(1),t.argument(2),t.argument(3),
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     if (service.unavailable)
@@ -408,6 +409,27 @@ void Runtime::dispatch(GuestThread& t) {
         t.cpu.gpr[Rdx] = milliseconds;
         t.cpu.gpr[R8] = alertable;
         service.name = "WaitForSingleObjectEx";
+    }
+    // CoWaitForMultipleHandles(flags, timeout, count, handles, index) is the
+    // Win32 wait with an HRESULT and an index out-parameter. The stack slot
+    // of the fifth argument becomes WaitForMultipleObjectsEx's bAlertable.
+    Va co_wait_index = 0;
+    const bool co_wait = name == "CoWaitForMultipleHandles";
+    if (co_wait) {
+        constexpr Va wait_all = 1, alertable = 2;
+        const auto flags = t.argument(0), timeout = t.argument(1) & 0xffffffff;
+        const auto count = t.argument(2) & 0xffffffff, handles = t.argument(3);
+        co_wait_index = t.argument(4);
+        if (!handles || !count || count > 64 || !co_wait_index || (flags & ~Va{0xf})) {
+            t.complete(0x80070057u); // E_INVALIDARG
+            return;
+        }
+        t.cpu.gpr[Rcx] = count;
+        t.cpu.gpr[Rdx] = handles;
+        t.cpu.gpr[R8] = flags & wait_all ? 1 : 0;
+        t.cpu.gpr[R9] = timeout;
+        memory_.write<Va>(t.cpu.gpr[Rsp] + 0x28,flags & alertable ? 1 : 0);
+        service.name = "WaitForMultipleObjectsEx";
     }
     if (service.library=="mscoree.dll" && name=="_CorDllMain") {
         // A pure IL DLL without a managed startup token needs no user
@@ -450,9 +472,15 @@ void Runtime::dispatch(GuestThread& t) {
         t.complete(cxx::frame_handler(t,call,seh_callbacks(t)));
         return;
     }
-    if (name == "RaiseException" || name == "RtlRaiseException" || name=="_CxxThrowException") {
+    if (name == "RaiseException.return") {
+        t.complete(t.cpu.gpr[Rax]); // a plain RET
+        return;
+    }
+    if (name == "RaiseException" || name == "RtlRaiseException" || name=="_CxxThrowException" ||
+        name == "DebugBreak") {
         SehException record;
-        if (name=="_CxxThrowException") {
+        if (name == "DebugBreak") record.code = 0x80000003u; // EXCEPTION_BREAKPOINT
+        else if (name=="_CxxThrowException") {
             if (!call.arg(0) && !call.arg(1) && !t.active_catch) {
                 signals_.dispatch("terminate",call,t,streams_);
                 return;
@@ -469,7 +497,21 @@ void Runtime::dispatch(GuestThread& t) {
                 memory_.read(call.arg(3),record.arguments.data(),count * 8);
             }
         }
-        t.complete(0); // continuation is the caller's post-call PC and RSP
+        if (name == "RaiseException") {
+            // RaiseException raises from inside its own (KernelBase) body:
+            // ExceptionAddress and the context RIP are not in the caller.
+            // Runtimes rely on this to tell a software raise from a fault in
+            // their own code. Continuing returns through the stub below.
+            auto stub = raise_return_.load();
+            if (!stub) {
+                stub = register_service("kernelbase.dll","RaiseException.return");
+                raise_return_.store(stub);
+            }
+            t.cpu.rip = stub;
+            record.address = stub;
+        } else {
+            t.complete(0); // continuation is the caller's post-call PC and RSP
+        }
         if (!record.address) record.address = t.cpu.rip;
         if (!raise(t,record)) {
             if (name=="_CxxThrowException") {
@@ -541,10 +583,24 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && VirtualMemory::supports(name)) result = vm_.dispatch(name,call);
     if (!result && FileApi::supports(name)) result = file_api_.dispatch(name,call);
     if (!result) throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    if (co_wait) {
+        const auto value = static_cast<unsigned>(*result);
+        if (value == 0x102) result = 0x80010115u; // RPC_S_CALLPENDING
+        else if (value == 0xffffffffu) {
+            const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);
+            result = error ? 0x80070000u | (error & 0xffff) : 0x80004005u;
+        } else {
+            memory_.write<std::uint32_t>(co_wait_index,value);
+            result = 0;
+        }
+    }
     if (nt_wait && static_cast<unsigned>(*result) == 0xffffffffu) {
         const auto error = memory_.read<unsigned>(t.cpu.gs_base + 0x68);
         result = error == 6 ? 0xc0000008u : 0xc0000001u;
     }
+    if (options_.trace) std::fprintf(stderr, "[%llx]   -> %s = %llx (error %u)\n",
+        static_cast<unsigned long long>(t.cpu.gs_base >> 20), name.c_str(),
+        static_cast<unsigned long long>(*result), memory_.read<unsigned>(t.cpu.gs_base + 0x68));
     if (!t.exited) t.complete(*result);
 }
 
