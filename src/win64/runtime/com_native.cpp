@@ -25,6 +25,7 @@ void Com::bind(const RegisterService& service) {
     bind_marshal(service);
     bind_wic(service);
     bind_shell(service);
+    bind_monikers(service);
     create_instance_=service("CoCreateInstance");
     for (unsigned i=0;i<context_slots_.size();++i)
         context_slots_[i]=service("COM.Context."+std::to_string(i));

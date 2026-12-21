@@ -32,6 +32,9 @@ constexpr Name nt_names[]{
     "NtProtectVirtualMemory","ZwProtectVirtualMemory","NtQueryVirtualMemory","ZwQueryVirtualMemory",
     "RtlQueueWorkItem","RtlWow64EnableFsRedirection","RtlWow64EnableFsRedirectionEx",
     "RtlRegisterWait","RtlDeregisterWait","RtlDeregisterWaitEx",
+    "RtlLengthRequiredSid","RtlLengthSid","RtlValidSid","RtlEqualSid","RtlEqualPrefixSid",
+    "RtlSubAuthorityCountSid","RtlSubAuthoritySid","RtlIdentifierAuthoritySid","RtlInitializeSid",
+    "RtlCopySid","RtlAllocateAndInitializeSid","RtlFreeSid","RtlImageDirectoryEntryToData",
 };
 
 constexpr Dword status_success = 0, status_invalid_handle = 0xc0000008, status_invalid_parameter = 0xc000000d,
@@ -338,6 +341,97 @@ std::optional<Va> Runtime::kernel_core_api(std::string_view name, Call& c, Guest
         if (!written) return status_from_error(c.error());
         if (c.arg(5)) m.write<Va>(c.arg(5),written);
         return status_success;
+    }
+    // A SID is revision 1, a sub-authority count, a six-byte big-endian
+    // identifier authority and that many 32-bit sub-authorities.
+    if (name.starts_with("Rtl") && name.ends_with("Sid")) {
+        const auto valid = [&](Va sid) {
+            return sid && m.read<std::uint8_t>(sid) == 1 && m.read<std::uint8_t>(sid+1) <= 15;
+        };
+        const auto length = [&](Va sid) -> Va { return 8 + 4*Va{m.read<std::uint8_t>(sid+1)}; };
+        if (name == "RtlLengthRequiredSid") return 8 + 4*Va{Dword(c.arg(0))};
+        if (name == "RtlLengthSid") return length(c.arg(0));
+        if (name == "RtlValidSid") return valid(c.arg(0));
+        if (name == "RtlSubAuthorityCountSid") return c.arg(0) + 1;
+        if (name == "RtlSubAuthoritySid") return c.arg(0) + 8 + 4*Va{Dword(c.arg(1))};
+        if (name == "RtlIdentifierAuthoritySid") return c.arg(0) + 2;
+        if (name == "RtlFreeSid") { if (c.arg(0)) vm_.release(c.arg(0)); return 0; }
+        if (name == "RtlEqualSid" || name == "RtlEqualPrefixSid") {
+            const auto a = c.arg(0), b = c.arg(1);
+            if (!valid(a) || !valid(b)) return 0;
+            const auto count = m.read<std::uint8_t>(a+1);
+            if (count != m.read<std::uint8_t>(b+1)) return 0;
+            // The prefix comparison ignores the last sub-authority.
+            const Va bytes = name == "RtlEqualSid" ? length(a) : count ? length(a) - 4 : 8;
+            std::vector<std::uint8_t> x(bytes), y(bytes);
+            m.read(a,x.data(),bytes);
+            m.read(b,y.data(),bytes);
+            return x == y;
+        }
+        if (name == "RtlInitializeSid") {
+            // (sid, authority*, count)
+            const auto count = std::uint8_t(c.arg(2));
+            if (count > 15) return status_invalid_parameter;
+            m.write<std::uint8_t>(c.arg(0),1);
+            m.write<std::uint8_t>(c.arg(0)+1,count);
+            m.write(c.arg(0)+2,m.read<std::array<std::uint8_t,6>>(c.arg(1)));
+            return status_success;
+        }
+        if (name == "RtlCopySid") {
+            // (destination length, destination, source)
+            const auto bytes = length(c.arg(2));
+            if (Dword(c.arg(0)) < bytes) return 0xc0000023; // STATUS_BUFFER_TOO_SMALL
+            std::vector<std::uint8_t> copy(bytes);
+            m.read(c.arg(2),copy.data(),bytes);
+            m.write(c.arg(1),copy.data(),bytes);
+            return status_success;
+        }
+        if (name == "RtlAllocateAndInitializeSid") {
+            // (authority*, count, eight sub-authorities, sid*)
+            const auto count = std::uint8_t(c.arg(1));
+            if (count > 8) return 0xc0000078; // STATUS_INVALID_SID
+            if (!c.arg(0) || !c.arg(10)) return status_access_violation;
+            const auto sid = vm_.allocate(8 + 4*count, true);
+            if (!sid) return status_no_memory;
+            m.write<std::uint8_t>(sid,1);
+            m.write<std::uint8_t>(sid+1,count);
+            m.write(sid+2,m.read<std::array<std::uint8_t,6>>(c.arg(0)));
+            for (unsigned i = 0; i < count; ++i) m.write<Dword>(sid+8+4*i,Dword(c.arg(2+i)));
+            m.write<Va>(c.arg(10),sid);
+            return status_success;
+        }
+    }
+    if (name == "RtlImageDirectoryEntryToData") {
+        // (base, mapped as image, directory index, size*). A file mapping
+        // (or a base with the low bit set) translates the RVA through the
+        // section table.
+        auto base = c.arg(0);
+        bool image = std::uint8_t(c.arg(1)) != 0;
+        if (base & 1) { base &= ~Va{1}; image = false; }
+        const auto index = std::uint16_t(c.arg(2));
+        if (!base || m.read<std::uint16_t>(base) != 0x5a4d) return 0;
+        const auto nt = base + m.read<Dword>(base + 0x3c);
+        if (m.read<Dword>(nt) != 0x4550) return 0;
+        const auto optional = nt + 24;
+        const auto magic = m.read<std::uint16_t>(optional);
+        const Va count_at = magic == 0x20b ? 108 : magic == 0x10b ? 92 : 0;
+        if (!count_at) return 0;
+        if (index >= m.read<Dword>(optional + count_at)) return 0;
+        const auto entry = optional + count_at + 4 + 8*Va{index};
+        const auto rva = m.read<Dword>(entry), size = m.read<Dword>(entry + 4);
+        if (!rva) return 0;
+        if (c.arg(3)) m.write<Dword>(c.arg(3),size);
+        if (image) return base + rva;
+        const auto sections = optional + m.read<std::uint16_t>(nt + 20);
+        const auto number = m.read<std::uint16_t>(nt + 6);
+        for (unsigned i = 0; i < number; ++i) {
+            const auto header = sections + 40*Va{i};
+            const auto address = m.read<Dword>(header + 12), raw_size = m.read<Dword>(header + 16);
+            const auto raw = m.read<Dword>(header + 20);
+            if (rva >= address && rva < address + std::max(raw_size,m.read<Dword>(header + 8)))
+                return base + (rva - address) + raw;
+        }
+        return 0;
     }
     if (name == "RtlQueueWorkItem") {
         // (function, context, flags) is QueueUserWorkItem with an NTSTATUS.

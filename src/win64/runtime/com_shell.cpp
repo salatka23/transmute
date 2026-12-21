@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstring>
 #include <exception>
 #include <utility>
 
@@ -31,7 +32,8 @@ constexpr std::string_view exports[]{
     "SHCreateShellItemArrayFromIDLists","SHCreateShellItemArrayFromShellItem",
     "SHGetIDListFromObject","SHParseDisplayName","SHGetNameFromIDList","SHGetPathFromIDListEx",
     "SHGetPathFromIDListW","SHGetPathFromIDListA","ILCreateFromPathW","ILCreateFromPathA",
-    "ILGetSize","ILClone","ILFindLastID","ILCombine","ILRemoveLastID","ILIsEqual","ILIsParent","ILFree"
+    "ILGetSize","ILClone","ILFindLastID","ILCombine","ILRemoveLastID","ILIsEqual","ILIsParent","ILFree",
+    "SHGetDesktopFolder"
 };
 
 String input(Call& c,Va address,bool narrow=false) {
@@ -86,6 +88,49 @@ struct Browse {
     Word reserved;
 };
 static_assert(sizeof(Browse)==64 && offsetof(Browse,callback)==40 && offsetof(Browse,image)==56);
+
+constexpr Guid shell_folder{0xe6,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+constexpr Guid shell_folder2{0x8c,0xf6,0xf2,0x93,0x1b,0x1d,0xd3,0x11,0xa3,0x0e,0x00,0xc0,0x4f,0x79,0xab,0xd1};
+constexpr Guid enum_id_list{0xf2,0x14,0x02,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+
+// An IShellFolder over a filesystem directory. The desktop folder has an
+// empty path; its child IDs are absolute lists starting at the drive.
+struct Folder {
+    VirtualMemory& vm;
+    String path;
+    Va self{};
+    Word refs{1};
+    Folder(VirtualMemory& vm,String path) : vm(vm),path(std::move(path)) {}
+    ~Folder() { if (self) vm.release(self); }
+};
+// IEnumIDList over child IDs captured when the enumeration began.
+struct Enumerator {
+    VirtualMemory& vm;
+    std::vector<Bytes> children;
+    std::size_t next{};
+    Va self{};
+    Word refs{1};
+    explicit Enumerator(VirtualMemory& vm) : vm(vm) {}
+    ~Enumerator() { if (self) vm.release(self); }
+};
+
+// Number of items in the encoding of a "C:\..." path.
+std::size_t depth(View path) {
+    if (path.size()<=3) return 1;
+    return 2+std::count(path.begin()+3,path.end(),u'\\');
+}
+
+// The list without its first n items.
+Bytes drop_items(const Bytes& bytes,std::size_t n) {
+    std::size_t offset=0;
+    for (std::size_t i=0;i<n && offset+2<=bytes.size();++i) {
+        std::uint16_t size;
+        std::memcpy(&size,bytes.data()+offset,2);
+        if (!size) break;
+        offset+=size;
+    }
+    return Bytes(bytes.begin()+std::ptrdiff_t(offset),bytes.end());
+}
 } // namespace
 
 struct Com::Shell {
@@ -93,7 +138,11 @@ struct Com::Shell {
     Files& files;
     std::mutex mutex;
     std::array<Va,8> slots{};
+    std::array<Va,20> folder_slots{};
+    std::array<Va,7> enum_slots{};
     std::map<Va,std::shared_ptr<Item>> items;
+    std::map<Va,std::shared_ptr<Folder>> folders;
+    std::map<Va,std::shared_ptr<Enumerator>> enumerators;
     explicit Shell(Com& com) : owner(com),files(*com.files_) {}
 
     String existing(View path) const {
@@ -193,6 +242,221 @@ struct Com::Shell {
             return left==right ? 0u : 1u;
         }
         default: return invalid;
+        }
+    }
+
+    template<class T,std::size_t N>
+    Word place(Memory& m,std::map<Va,std::shared_ptr<T>>& table,std::shared_ptr<T> object,
+               const std::array<Va,N>& vtable,Va out) {
+        const auto address=object->self=owner.vm_.allocate(8+sizeof(vtable));
+        if (!address) return no_memory;
+        m.write(address,address+8);
+        m.write(address+8,vtable);
+        if (!table.emplace(address,object).second) return no_memory;
+        try { m.write(out,address); }
+        catch (...) { table.erase(address); throw; }
+        return 0;
+    }
+
+    Word publish_folder(Memory& m,String path,Va out) {
+        return place(m,folders,std::make_shared<Folder>(owner.vm_,std::move(path)),folder_slots,out);
+    }
+
+    // The path a child ID names inside a folder.
+    std::optional<String> child(const Folder& folder,const shell_pidl::List& list) {
+        if (folder.path.empty()) return shell_pidl::path(list);
+        String result=folder.path;
+        const auto end=list.bytes.size()-2;
+        for (std::size_t offset=0;offset<end;) {
+            shell_pidl::Header item;
+            if (end-offset<sizeof(item)) return {};
+            std::memcpy(&item,list.bytes.data()+offset,sizeof(item));
+            if (item.size<=sizeof(item) || item.size>end-offset || item.tag!=0x5354 || item.version!=2 ||
+                item.kind!=2 || item.size%2) return {};
+            String name((item.size-sizeof(item))/2,u'\0');
+            std::memcpy(name.data(),list.bytes.data()+offset+sizeof(item),item.size-sizeof(item));
+            if (name.empty() || name==u"." || name==u".." || name.find_first_of(u"\\/:")!=name.npos) return {};
+            if (!result.ends_with(u'\\')) result+=u'\\';
+            result+=name;
+            offset+=item.size;
+        }
+        return result;
+    }
+
+    // The ID of a path relative to a folder.
+    Bytes relative(const Folder& folder,View path) {
+        const auto bytes=shell_pidl::encode(path);
+        return folder.path.empty() ? bytes : drop_items(bytes,depth(folder.path));
+    }
+
+    String folder_name(const Folder& folder,View path,Word flags) {
+        // SHGDN_INFOLDER 1, SHGDN_FORPARSING 0x8000.
+        if (path.empty()) return (flags&0x8000) && !(flags&1) ? shell_folders::legacy(0) : String(u"Desktop");
+        if ((flags&0x8000) && !(flags&1)) return String(path);
+        if (flags&0x8000) return path.size()<=3 ? String(path) : String(path.substr(path.find_last_of(u'\\')+1));
+        (void)folder;
+        return *display(path,0);
+    }
+
+    // https://learn.microsoft.com/windows/win32/api/shobjidl_core/nn-shobjidl_core-ishellfolder
+    Word folder_invoke(Call& c,unsigned slot) {
+        auto& m=c.memory;
+        const auto it=folders.find(c.arg(0));
+        if (it==folders.end()) return invalid;
+        const auto folder=it->second;
+        auto list=[&](Va id) { return shell_pidl::read(m,id); };
+        switch (slot) {
+        case 0: {
+            if (!c.arg(2)) return bad_pointer;
+            m.write<Va>(c.arg(2),0);
+            const auto iid=m.read<Guid>(c.arg(1));
+            if (iid!=unknown && iid!=shell_folder && iid!=shell_folder2) return no_interface;
+            m.write(c.arg(2),folder->self);
+            ++folder->refs;
+            return 0;
+        }
+        case 1: return ++folder->refs;
+        case 2:
+            if (!--folder->refs) folders.erase(it);
+            return folder->refs;
+        case 3: { // ParseDisplayName(hwnd, bind context, name, eaten*, id*, attributes*)
+            if (!c.arg(5)) return invalid;
+            m.write<Va>(c.arg(5),0);
+            if (!c.arg(3)) return invalid;
+            const auto text=input(c,c.arg(3));
+            if (text.empty()) return invalid;
+            const bool rooted=text.size()>1 && text[1]==u':';
+            if (folder->path.empty() && !rooted) return invalid;
+            String full=rooted ? text : folder->path+(folder->path.ends_with(u'\\') ? u"" : u"\\")+text;
+            full=existing(files.absolute(full));
+            if (!folder->path.empty()) {
+                const auto base=fold_case(folder->path.ends_with(u'\\') ? folder->path : folder->path+u"\\");
+                if (!fold_case(full).starts_with(base)) return invalid;
+            }
+            if (c.arg(4)) m.write<Word>(c.arg(4),Word(text.size()));
+            if (c.arg(6)) m.write<Word>(c.arg(6),attributes(full)&m.read<Word>(c.arg(6)));
+            return output(m,relative(*folder,full),c.arg(5));
+        }
+        case 4: { // EnumObjects(hwnd, flags, enumerator*)
+            if (!c.arg(3)) return invalid;
+            m.write<Va>(c.arg(3),0);
+            const auto flags=Word(c.arg(2));
+            auto list_of=std::make_shared<Enumerator>(owner.vm_);
+            if (folder->path.empty()) {
+                if (flags&0x20) list_of->children.push_back(shell_pidl::encode(u"C:\\"));
+            } else {
+                const auto base=folder->path.ends_with(u'\\') ? folder->path : folder->path+u"\\";
+                for (const auto& entry : files.find(base+u"*")) {
+                    if (entry.name==u"." || entry.name==u"..") continue;
+                    const bool directory=entry.attributes&16;
+                    if ((entry.attributes&2) && !(flags&0x80)) continue;
+                    if (directory ? !(flags&0x20) : !(flags&0x40)) continue;
+                    list_of->children.push_back(relative(*folder,base+entry.name));
+                }
+            }
+            const auto status=place(m,enumerators,list_of,enum_slots,c.arg(3));
+            if (status) return status;
+            return list_of->children.empty() ? 1u : 0u;
+        }
+        case 5: { // BindToObject(id, bind context, iid, object*)
+            if (!c.arg(4)) return invalid;
+            m.write<Va>(c.arg(4),0);
+            const auto iid=m.read<Guid>(c.arg(3));
+            const auto path=child(*folder,list(c.arg(1)));
+            if (!path || path->empty()) return invalid;
+            if (iid!=unknown && iid!=shell_folder && iid!=shell_folder2) return no_interface;
+            const auto full=existing(*path);
+            if (!(files.info(full).attributes&16)) return invalid;
+            return publish_folder(m,full,c.arg(4));
+        }
+        case 6: case 10: case 12: { // BindToStorage, GetUIObjectOf, SetNameOf
+            const auto out=c.arg(slot==6 ? 4 : slot==10 ? 6 : 5);
+            if (out) m.write<Va>(out,0);
+            return not_implemented;
+        }
+        case 7: { // CompareIDs(column, id, id)
+            const auto a=child(*folder,list(c.arg(2))),b=child(*folder,list(c.arg(3)));
+            if (!a || !b) return invalid;
+            const auto left=fold_case(*a),right=fold_case(*b);
+            const int order=(left>right)-(left<right);
+            return Word(std::uint16_t(order));
+        }
+        case 8: // CreateViewObject(hwnd, iid, object*)
+            if (c.arg(3)) m.write<Va>(c.arg(3),0);
+            return no_interface;
+        case 9: { // GetAttributesOf(count, ids, in/out*)
+            if (!c.arg(3)) return invalid;
+            const auto mask=m.read<Word>(c.arg(3));
+            Word combined=~0u;
+            const auto count=Word(c.arg(1));
+            if (!count) combined=attributes(folder->path.empty() ? String(u"C:\\") : folder->path);
+            for (Word i=0;i<count;++i) {
+                const auto path=child(*folder,list(m.read<Va>(c.arg(2)+8*i)));
+                if (!path) return invalid;
+                combined&=attributes(*path);
+            }
+            m.write<Word>(c.arg(3),mask&combined);
+            return 0;
+        }
+        case 11: { // GetDisplayNameOf(id, flags, STRRET*)
+            if (!c.arg(3)) return invalid;
+            const auto ids=list(c.arg(1));
+            const auto path=ids.count ? child(*folder,ids) : std::optional<String>(folder->path);
+            if (!path) return invalid;
+            m.write<Word>(c.arg(3),0); // STRRET_WSTR
+            return Word(owner.task_string(m,c.arg(3)+8,folder_name(*folder,*path,Word(c.arg(2)))));
+        }
+        default: return not_implemented; // IShellFolder2
+        }
+    }
+
+    // https://learn.microsoft.com/windows/win32/api/shobjidl_core/nn-shobjidl_core-ienumidlist
+    Word enum_invoke(Call& c,unsigned slot) {
+        auto& m=c.memory;
+        const auto it=enumerators.find(c.arg(0));
+        if (it==enumerators.end()) return invalid;
+        const auto list_of=it->second;
+        switch (slot) {
+        case 0: {
+            if (!c.arg(2)) return bad_pointer;
+            m.write<Va>(c.arg(2),0);
+            const auto iid=m.read<Guid>(c.arg(1));
+            if (iid!=unknown && iid!=enum_id_list) return no_interface;
+            m.write(c.arg(2),list_of->self);
+            ++list_of->refs;
+            return 0;
+        }
+        case 1: return ++list_of->refs;
+        case 2:
+            if (!--list_of->refs) enumerators.erase(it);
+            return list_of->refs;
+        case 3: { // Next(count, ids, fetched*)
+            const auto wanted=Word(c.arg(1));
+            if (!c.arg(2) || (wanted>1 && !c.arg(3))) return invalid;
+            Word fetched=0;
+            while (fetched<wanted && list_of->next<list_of->children.size()) {
+                const auto id=output(m,list_of->children[list_of->next]);
+                m.write<Va>(c.arg(2)+8*fetched,id);
+                ++list_of->next;
+                ++fetched;
+            }
+            if (c.arg(3)) m.write<Word>(c.arg(3),fetched);
+            return fetched==wanted ? 0u : 1u;
+        }
+        case 4: { // Skip(count)
+            const auto skip=std::min<std::size_t>(Word(c.arg(1)),list_of->children.size()-list_of->next);
+            list_of->next+=skip;
+            return skip==Word(c.arg(1)) ? 0u : 1u;
+        }
+        case 5: list_of->next=0; return 0;
+        case 6: { // Clone(enumerator*)
+            if (!c.arg(1)) return invalid;
+            auto copy=std::make_shared<Enumerator>(owner.vm_);
+            copy->children=list_of->children;
+            copy->next=list_of->next;
+            return place(m,enumerators,copy,enum_slots,c.arg(1));
+        }
+        default: return not_implemented;
         }
     }
 
@@ -320,10 +584,19 @@ struct Com::Shell {
         std::lock_guard lock(mutex);
         if (api.starts_with(prefix)) {
             api.remove_prefix(prefix.size());
+            const char kind=!api.empty() && (api[0]=='F' || api[0]=='E') ? api[0] : 0;
+            if (kind) api.remove_prefix(1);
             unsigned slot{};
             const auto parsed=std::from_chars(api.data(),api.data()+api.size(),slot);
             if (parsed.ec!=std::errc{} || parsed.ptr!=api.data()+api.size()) return invalid;
+            if (kind=='F') return folder_invoke(c,slot);
+            if (kind=='E') return enum_invoke(c,slot);
             return invoke(c,slot);
+        }
+        if (api=="SHGetDesktopFolder") {
+            if (!c.arg(0)) return invalid;
+            m.write<Va>(c.arg(0),0);
+            return publish_folder(m,String(),c.arg(0));
         }
         if (api.starts_with("IL")) return list(api,c);
         if (api.starts_with("SHGetPathFromIDList")) {
@@ -394,6 +667,10 @@ void Com::bind_shell(const RegisterService& service) {
     shell_=std::make_shared<Shell>(*this);
     for (unsigned i=0;i<shell_->slots.size();++i)
         shell_->slots[i]=service(std::string(prefix)+std::to_string(i));
+    for (unsigned i=0;i<shell_->folder_slots.size();++i)
+        shell_->folder_slots[i]=service(std::string(prefix)+"F"+std::to_string(i));
+    for (unsigned i=0;i<shell_->enum_slots.size();++i)
+        shell_->enum_slots[i]=service(std::string(prefix)+"E"+std::to_string(i));
     bind_dialogs(service);
     bind_operations(service);
 }

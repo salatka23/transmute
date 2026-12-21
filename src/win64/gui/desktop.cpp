@@ -14,12 +14,13 @@ using Word = std::uint32_t;
 struct Point { int x, y; };
 
 constexpr std::string_view names[]{
-    "DwmGetColorizationColor", "DwmIsCompositionEnabled", "IsThemeActive", "IsAppThemed",
+    "DwmGetColorizationColor", "DwmIsCompositionEnabled", "DwmFlush", "DwmGetCompositionTimingInfo",
+    "IsThemeActive", "IsAppThemed",
     "GetSystemMetrics", "GetSystemMetricsForDpi", "GetDpiForSystem", "GetDoubleClickTime", "GetCaretBlinkTime",
     "GetSysColor", "GetSysColorBrush", "SystemParametersInfoW", "SystemParametersInfoA",
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
     "SetRect", "SetRectEmpty", "IsRectEmpty", "CopyRect", "EqualRect", "PtInRect",
-    "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "AdjustWindowRectEx",
+    "OffsetRect", "InflateRect", "IntersectRect", "UnionRect", "SubtractRect", "AdjustWindowRectEx",
     "AdjustWindowRect", "AdjustWindowRectExForDpi", "GetThemeSysFont", "GetThemeSysColor"
 };
 
@@ -161,6 +162,29 @@ Va rectangle(std::string_view name, Call& c) {
         m.write(dest, a.empty() ? Rect{} : a);
         return !a.empty();
     }
+    // SubtractRect removes the second rectangle only where it spans the
+    // first completely along one axis; otherwise the first is unchanged.
+    if (name == "SubtractRect") {
+        if (!c.arg(1) || !c.arg(2)) return 0;
+        auto a = m.read<Rect>(c.arg(1));
+        const auto b = m.read<Rect>(c.arg(2));
+        if (a.empty()) { m.write(dest, Rect{}); return 0; }
+        const Rect i{std::max(a.left, b.left), std::max(a.top, b.top),
+                     std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
+        if (!i.empty()) {
+            if (i.left == a.left && i.right == a.right) {
+                if (i.top == a.top) a.top = i.bottom;
+                else if (i.bottom == a.bottom) a.bottom = i.top;
+            }
+            if (i.top == a.top && i.bottom == a.bottom) {
+                if (i.left == a.left) a.left = i.right;
+                else if (i.right == a.right) a.right = i.left;
+            }
+        }
+        if (a.empty()) { m.write(dest, Rect{}); return 0; }
+        m.write(dest, a);
+        return 1;
+    }
     auto r = m.read<Rect>(dest);
     if (name == "IsRectEmpty") return r.empty();
     if (name == "PtInRect") return r.contains(int(c.arg(1)), int(c.arg(1) >> 32));
@@ -251,6 +275,9 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
         c.memory.write<unsigned>(c.arg(0),0);
         return 0;
     }
+    // Desktop composition is reported as disabled, so these calls fail
+    // with DWM_E_COMPOSITIONDISABLED.
+    if (name == "DwmFlush" || name == "DwmGetCompositionTimingInfo") return 0x80263001u;
     if (name == "IsThemeActive" || name == "IsAppThemed") return 0;
     // With no theme handle these report the classic system values.
     if (name == "GetThemeSysColor") return color(Word(c.arg(1)));

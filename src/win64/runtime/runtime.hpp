@@ -317,6 +317,8 @@ private:
     static bool winrt_export(std::string_view library, std::string_view name);
     static bool nt_string_export(std::string_view library, std::string_view name);
     static bool ntdll_crt_export(std::string_view name);
+    static bool shlwapi_text_export(std::string_view library, std::string_view name);
+    std::optional<Va> shlwapi_text_api(std::string_view name, Call& c);
     static bool kernel_core_export(std::string_view library, std::string_view name);
     std::optional<Va> kernel_core_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<Va> nt_string_api(std::string_view name, Call& call);

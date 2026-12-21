@@ -13,9 +13,13 @@
 //    interfaces. Direct3D runtimes (e.g. DXVK) treat these as optional.
 #include "win64/runtime/runtime.hpp"
 #include "win64/runtime/vm.hpp"
+#include "win64/runtime/locale.hpp"
+#include "win64/runtime/text.hpp"
 #include "win64/gui/message_acp.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <random>
 #include <array>
 #include <map>
 #include <mutex>
@@ -102,6 +106,10 @@ constexpr Entry extra_entries[]{
     {"setupapi.dll","SetupDiGetDeviceInterfaceDetailW"},{"setupapi.dll","SetupDiGetDeviceInterfaceDetailA"},
     {"setupapi.dll","SetupDiOpenDevRegKey"},{"setupapi.dll","SetupDiDestroyDeviceInfoList"},
     {"kernel32.dll","ProcessIdToSessionId"},{"advapi32.dll","AllocateLocallyUniqueId"},
+    {"rpcrt4.dll","UuidCreate"},{"rpcrt4.dll","UuidCreateSequential"},{"rpcrt4.dll","UuidCreateNil"},
+    {"rpcrt4.dll","UuidIsNil"},{"rpcrt4.dll","UuidEqual"},{"rpcrt4.dll","UuidCompare"},
+    {"rpcrt4.dll","UuidToStringA"},{"rpcrt4.dll","UuidToStringW"},{"rpcrt4.dll","UuidFromStringA"},
+    {"rpcrt4.dll","UuidFromStringW"},{"rpcrt4.dll","RpcStringFreeA"},{"rpcrt4.dll","RpcStringFreeW"},
 };
 
 // Every kernel-mode thunk of the display driver interface lives in gdi32.
@@ -442,6 +450,118 @@ std::optional<Va> Runtime::system_extra_api(std::string_view library, std::strin
         std::lock_guard lock(extra_mutex);
         m.write<std::uint64_t>(c.arg(0),next_luid++);
         return 1;
+    }
+    if (library == "mlang.dll") {
+        // LcidToRfc1766(lcid, buffer, characters): the lower-case RFC 1766
+        // tag of a locale, from the locale name.
+        const auto out = c.arg(1);
+        const auto capacity = static_cast<int>(c.arg(2));
+        if (!out || capacity <= 0) return Va{0x80070057};
+        auto cell = scratch(170);
+        std::vector<Va> args{std::uint32_t(c.arg(0)),cell.address,85,0};
+        Call proxy(memory_,args);
+        if (!Locale::dispatch("LCIDToLocaleName",proxy).value_or(0)) return Va{0x80004005};
+        std::u16string tag = c.wide(cell.address,85);
+        for (auto& ch : tag) ch = Text::change_case(ch,false);
+        const auto count = std::min<std::size_t>(tag.size(),std::size_t(capacity) - 1);
+        for (std::size_t i = 0; i <= count; ++i) {
+            const char16_t ch = i < count ? tag[i] : 0;
+            if (wide) m.write<char16_t>(out + 2*i,ch);
+            else m.write<char>(out + i,static_cast<char>(ch));
+        }
+        return count < tag.size() ? Va{0x80004005} : Va{0};
+    }
+    if (library == "rpcrt4.dll") {
+        // UUIDs as described for the RPC runtime. Statuses are RPC_STATUS
+        // values; a null UUID pointer stands for the nil UUID.
+        using Uuid = std::array<std::uint8_t,16>;
+        constexpr unsigned rpc_ok = 0, invalid_string = 1705;
+        auto load = [&](Va at) { return at ? m.read<Uuid>(at) : Uuid{}; };
+        auto set_status = [&](Va at, unsigned code) { if (at) m.write<unsigned>(at,code); };
+        auto compare = [&](const Uuid& a, const Uuid& b) -> int {
+            auto field = [](const Uuid& u, unsigned at, unsigned bytes) {
+                std::uint32_t v = 0;
+                for (unsigned i = bytes; i--;) v = v << 8 | u[at+i];
+                return v;
+            };
+            constexpr std::array<std::pair<unsigned,unsigned>,3> fields{{{0,4},{4,2},{6,2}}};
+            for (auto [at,bytes] : fields)
+                if (field(a,at,bytes) != field(b,at,bytes)) return field(a,at,bytes) < field(b,at,bytes) ? -1 : 1;
+            for (unsigned i = 8; i < 16; ++i)
+                if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+            return 0;
+        };
+        if (name == "UuidCreate" || name == "UuidCreateSequential") {
+            if (!c.arg(0)) return 87; // RPC_S_INVALID_ARG
+            Uuid result{};
+            std::random_device random;
+            for (auto& byte : result) byte = static_cast<std::uint8_t>(random());
+            result[7] = (result[7] & 15) | 0x40;
+            result[8] = (result[8] & 63) | 0x80;
+            m.write(c.arg(0),result);
+            return rpc_ok;
+        }
+        if (name == "UuidCreateNil") { m.write(c.arg(0),Uuid{}); return rpc_ok; }
+        if (name == "UuidIsNil") { set_status(c.arg(1),rpc_ok); return load(c.arg(0)) == Uuid{}; }
+        if (name == "UuidEqual" || name == "UuidCompare") {
+            set_status(c.arg(2),rpc_ok);
+            const int order = compare(load(c.arg(0)),load(c.arg(1)));
+            return name == "UuidEqual" ? Va(order == 0) : Va(std::uint32_t(order));
+        }
+        if (name.starts_with("RpcStringFree")) {
+            if (!c.arg(0)) return 87;
+            if (const auto text = m.read<Va>(c.arg(0))) vm_.release(text);
+            m.write<Va>(c.arg(0),0);
+            return rpc_ok;
+        }
+        if (name.starts_with("UuidToString")) {
+            if (!c.arg(1)) return 87;
+            const auto u = load(c.arg(0));
+            char text[37];
+            std::snprintf(text,sizeof text,"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                          u[3],u[2],u[1],u[0],u[5],u[4],u[7],u[6],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
+            const Va unit = wide ? 2 : 1;
+            const auto out = vm_.allocate(37*unit,true);
+            if (!out) return 14; // RPC_S_OUT_OF_MEMORY
+            for (unsigned i = 0; i < 36; ++i) {
+                if (wide) m.write<char16_t>(out+2*i,char16_t(text[i]));
+                else m.write<char>(out+i,text[i]);
+            }
+            m.write<Va>(c.arg(1),out);
+            return rpc_ok;
+        }
+        if (name.starts_with("UuidFromString")) {
+            if (!c.arg(1)) return 87;
+            if (!c.arg(0)) { m.write(c.arg(1),Uuid{}); return rpc_ok; }
+            std::string text;
+            for (Va i = 0; i < 37; ++i) {
+                const unsigned ch = wide ? m.read<char16_t>(c.arg(0)+2*i) : m.read<std::uint8_t>(c.arg(0)+i);
+                if (!ch) break;
+                text.push_back(ch < 128 ? char(ch) : '?');
+            }
+            if (text.size() != 36) return invalid_string;
+            auto hex = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                return -1;
+            };
+            // Text order of the sixteen bytes, as positions in the GUID layout.
+            constexpr std::array<unsigned,16> order{3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
+            Uuid result{};
+            for (unsigned i = 0, b = 0; i < 36; ++i) {
+                if (i == 8 || i == 13 || i == 18 || i == 23) {
+                    if (text[i] != '-') return invalid_string;
+                    continue;
+                }
+                const int hi = hex(text[i]), lo = hex(text[i+1]);
+                if (hi < 0 || lo < 0) return invalid_string;
+                result[order[b++]] = std::uint8_t(hi*16 + lo);
+                ++i;
+            }
+            m.write(c.arg(1),result);
+            return rpc_ok;
+        }
     }
     (void)hresult_fail;
     return std::nullopt;

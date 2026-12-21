@@ -97,7 +97,9 @@ bool Com::supports(std::string_view name) {
         "StringFromGUID2","StringFromCLSID","StringFromIID","CoGetMalloc","CoTaskMemAlloc",
         "CoTaskMemRealloc","CoTaskMemFree","RegisterDragDrop","RevokeDragDrop","DoDragDrop","ReleaseStgMedium",
         "CreateStreamOnHGlobal","GetHGlobalFromStream",
-        "ReadClassStm","WriteClassStm","OleLoadFromStream","OleSaveToStream"
+        "ReadClassStm","WriteClassStm","OleLoadFromStream","OleSaveToStream",
+        "CoRegisterMessageFilter","CoInitializeSecurity","CoQueryProxyBlanket","CoSetProxyBlanket",
+        "CoRegisterInitializeSpy","CoRevokeInitializeSpy","CreateBindCtx","GetRunningObjectTable"
     };
     return std::find(std::begin(entries),std::end(entries),name) != std::end(entries);
 }
@@ -222,6 +224,8 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         name=="CoUnmarshalInterface" || name=="CoReleaseMarshalData" ||
         name=="CoMarshalInterThreadInterfaceInStream" || name=="CoGetInterfaceAndReleaseStream")
         return marshal_call(name,c,thread);
+    if (name.starts_with("COM.Bind.") || name=="CreateBindCtx" || name=="GetRunningObjectTable")
+        return binding_call(name,c);
     if (name.starts_with("COM.WIC.")) return wic_call(name,c);
     if (name.starts_with("COM.Shell.")) return shell(name,c);
     if (name.starts_with("COM.Picker.")) return dialog_call(name,c);
@@ -305,8 +309,108 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
         return 0;
     }
 
+    // Initialize spies see each CoInitialize and CoUninitialize on their
+    // thread: IInitializeSpy Pre/PostInitialize (slots 3, 4) and
+    // Pre/PostUninitialize (slots 5, 6).
+    static thread_local bool spying = false;
+    const bool initialize = name == "CoInitialize" || name == "CoInitializeEx" || name == "OleInitialize";
+    const bool uninitialize = name == "CoUninitialize" || name == "OleUninitialize";
+    if ((initialize || uninitialize) && !spying) {
+        std::vector<Va> spies;
+        unsigned refs = 0;
+        {
+            std::lock_guard guard(mutex_);
+            if (auto s = spies_.find(thread); s != spies_.end())
+                for (const auto& entry : s->second) spies.push_back(entry.second);
+            if (auto a = apartments_.find(thread); a != apartments_.end()) refs = a->second.depth;
+        }
+        if (!spies.empty()) {
+            const auto flags = name == "CoInitializeEx" ? Va(unsigned(c.arg(1))) : Va{2};
+            auto call = [&](Va spy, unsigned slot, std::vector<Va> args) {
+                const auto table = m.read<Va>(spy);
+                args.insert(args.begin(),spy);
+                return unsigned(c.callback(m.read<Va>(table + 8*slot),args));
+            };
+            for (auto s = spies.rbegin(); s != spies.rend(); ++s)
+                initialize ? call(*s,3,{flags,refs}) : call(*s,5,{refs});
+            spying = true;
+            std::optional<Va> result;
+            try { result = dispatch(name,c,thread,modules); } catch (...) { spying = false; throw; }
+            spying = false;
+            {
+                std::lock_guard guard(mutex_);
+                auto a = apartments_.find(thread);
+                refs = a == apartments_.end() ? 0 : a->second.depth;
+            }
+            for (const auto spy : spies) {
+                if (initialize) result = call(spy,4,{Va(unsigned(result.value_or(0))),flags,refs});
+                else call(spy,6,{refs});
+            }
+            return result;
+        }
+    }
+    if (name == "CoRegisterInitializeSpy" || name == "CoRevokeInitializeSpy") {
+        // The cookie is a ULARGE_INTEGER returned through a pointer.
+        if (name == "CoRegisterInitializeSpy") {
+            if (!c.arg(0) || !c.arg(1)) return invalid;
+            // The spy must answer IInitializeSpy {00000034-0000-0000-C000-000000000046}.
+            const auto iid = vm_.allocate(24,true);
+            if (!iid) return no_memory;
+            const Guid wanted{0x34,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+            m.write(iid,wanted);
+            const auto table = m.read<Va>(c.arg(0));
+            const auto status = unsigned(c.callback(m.read<Va>(table),std::array<Va,3>{c.arg(0),iid,iid+16}));
+            const auto spy = m.read<Va>(iid+16);
+            vm_.release(iid);
+            if (status) return status;
+            std::lock_guard guard(mutex_);
+            const auto cookie = (std::uint64_t(thread & 0xffffffff) << 32) | next_spy_++;
+            spies_[thread].push_back({cookie,spy});
+            m.write<std::uint64_t>(c.arg(1),cookie);
+            return ok;
+        }
+        Va spy = 0;
+        {
+            std::lock_guard guard(mutex_);
+            auto s = spies_.find(thread);
+            if (s == spies_.end()) return invalid;
+            auto found = std::ranges::find_if(s->second,[&](const auto& e) { return e.first == c.arg(0); });
+            if (found == s->second.end()) return invalid;
+            spy = found->second;
+            s->second.erase(found);
+        }
+        invoke(c,spy,2);
+        return ok;
+    }
+    if (name == "CoInitializeSecurity") {
+        // Process-wide security can be set once; later calls are too late.
+        std::lock_guard guard(mutex_);
+        if (security_initialized_) return 0x80010119u; // RPC_E_TOO_LATE
+        security_initialized_ = true;
+        return ok;
+    }
+    if (name == "CoQueryProxyBlanket" || name == "CoSetProxyBlanket") {
+        // Only proxies implement IClientSecurity, and every object here is
+        // in-process, so no interface pointer is a proxy.
+        if (!c.arg(0)) return invalid;
+        return 0x80004002u; // E_NOINTERFACE
+    }
+
     std::unique_lock lock(mutex_);
     const auto it = apartments_.find(thread);
+    if (name == "CoRegisterMessageFilter") {
+        // Only a single-threaded apartment has a message filter. The
+        // previous filter's reference passes to the caller.
+        if (it == apartments_.end()) return not_initialized;
+        if (it->second.type == 1) return 0x80004021u; // CO_E_NOT_SUPPORTED
+        const auto previous = it->second.message_filter;
+        it->second.message_filter = c.arg(0);
+        lock.unlock();
+        if (c.arg(0)) invoke(c,c.arg(0),1);
+        if (c.arg(1)) m.write<Va>(c.arg(1),previous);
+        else if (previous) invoke(c,previous,2);
+        return ok;
+    }
     if (name == "CoInitialize" || name == "CoInitializeEx" || name == "OleInitialize") {
         const auto flags = name == "CoInitializeEx" ? static_cast<unsigned>(c.arg(1)) : 2u;
         if (c.arg(0) || (flags & ~14u)) return invalid;

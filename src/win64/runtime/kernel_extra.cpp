@@ -44,6 +44,7 @@ constexpr Name extra_names[]{
     "CreateActCtxW","CreateActCtxA","ActivateActCtx","DeactivateActCtx","ReleaseActCtx","AddRefActCtx",
     "GetCurrentActCtx","ZombifyActCtx","FindActCtxSectionStringW","FindActCtxSectionStringA",
     "FindActCtxSectionGuid","QueryActCtxW","IsBadStringPtrW","IsBadStringPtrA","IsBadReadPtr",
+    "IsBadWritePtr","IsBadHugeReadPtr","IsBadHugeWritePtr","IsBadCodePtr",
 };
 
 constexpr char16_t volume_name[] = u"\\\\?\\Volume{5452414e-534d-5554-4500-000000000001}\\";
@@ -204,11 +205,18 @@ std::optional<Va> Runtime::kernel_extra_api(std::string_view name, Call& c, Gues
         // IsBadStringPtr(string, max units) and IsBadReadPtr(address, bytes)
         // report whether the range can be read; a string ends at its terminator.
         if (name.starts_with("IsBad")) {
-            const auto address = c.arg(0), count = c.arg(1);
+            const auto address = c.arg(0), count = name == "IsBadCodePtr" ? 1 : c.arg(1);
             if (!count) return 0;
             if (!address) return 1;
             try {
-                if (name == "IsBadReadPtr") {
+                if (name == "IsBadWritePtr" || name == "IsBadHugeWritePtr") {
+                    // Probe each page once without changing the guest bytes.
+                    for (Va at = address; at - address < count;) {
+                        const Va page_end = (at | 4095) + 1;
+                        m.check_write(at,std::min<Va>(page_end-at,count-(at-address)));
+                        at = page_end;
+                    }
+                } else if (name == "IsBadReadPtr" || name == "IsBadHugeReadPtr" || name == "IsBadCodePtr") {
                     std::array<std::uint8_t,4096> buffer;
                     for (Va done = 0; done < count;) {
                         const auto n = std::min<Va>(buffer.size(),count-done);

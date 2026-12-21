@@ -45,6 +45,7 @@ private:
     struct Apartment {
         unsigned type{}, depth{}, ole{};
         bool dragging{};
+        Va message_filter{};
         std::uint64_t identity{};
     };
     struct Server {
@@ -95,6 +96,10 @@ private:
     struct Shell;
     std::shared_ptr<Shell> shell_;
     void bind_shell(const RegisterService& service);
+    struct Binding;
+    std::shared_ptr<Binding> binding_;
+    void bind_monikers(const RegisterService& service);
+    std::optional<Va> binding_call(std::string_view name, Call& call);
     struct Operations;
     std::shared_ptr<Operations> operations_;
     void bind_operations(const RegisterService& service);
@@ -147,6 +152,10 @@ private:
     unsigned next_cookie_{1}, server_references_{};
     std::map<Va,std::shared_ptr<DropTarget>> drops_;
     Va sta_{};
+    // CoRegisterInitializeSpy registrations per thread, in order.
+    std::map<Va,std::vector<std::pair<std::uint64_t,Va>>> spies_;
+    std::uint64_t next_spy_{1};
+    bool security_initialized_{};
 };
 
 } // namespace transmute::win64

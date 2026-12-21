@@ -22,3 +22,9 @@ HSTRING_UserSize
 HSTRING_UserMarshal
 HSTRING_UserUnmarshal
 HSTRING_UserFree
+CoInitializeEx
+CoUninitialize
+CoInitializeSecurity
+CoRegisterMessageFilter
+CoSetProxyBlanket
+CoTaskMemFree

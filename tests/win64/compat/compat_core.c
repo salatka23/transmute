@@ -272,12 +272,217 @@ static int nt(void) {
     return 0;
 }
 
+IMPORT int IsBadWritePtr(void*,u64);
+IMPORT int IsBadReadPtr(const void*,u64);
+IMPORT long CoInitializeEx(void*,u32);
+IMPORT void CoUninitialize(void);
+IMPORT long CoInitializeSecurity(void*,long,void*,void*,u32,u32,void*,u32,void*);
+IMPORT long CoRegisterMessageFilter(void*,void**);
+IMPORT u32 RtlLengthRequiredSid(u32);
+IMPORT u32 RtlAllocateAndInitializeSid(const u8*,u8,u32,u32,u32,u32,u32,u32,u32,u32,void**);
+IMPORT u8 RtlEqualSid(const void*,const void*);
+IMPORT u8 RtlEqualPrefixSid(const void*,const void*);
+IMPORT u32* RtlSubAuthoritySid(void*,u32);
+IMPORT u8* RtlSubAuthorityCountSid(void*);
+IMPORT u32 RtlLengthSid(const void*);
+IMPORT u32 RtlCopySid(u32,void*,const void*);
+IMPORT void* RtlFreeSid(void*);
+typedef struct { int left, top, right, bottom; } rect;
+IMPORT int SubtractRect(rect*,const rect*,const rect*);
+IMPORT long UuidCreate(u8*);
+IMPORT long UuidToStringA(const u8*,char**);
+IMPORT long UuidFromStringW(const u16*,u8*);
+IMPORT int UuidCompare(const u8*,const u8*,long*);
+IMPORT int UuidIsNil(const u8*,long*);
+IMPORT long RpcStringFreeA(char**);
+IMPORT long DwmFlush(void);
+
+IMPORT int MultiByteToWideChar(u32,u32,const char*,int,u16*,int);
+IMPORT int WideCharToMultiByte(u32,u32,const u16*,int,char*,int,const char*,int*);
+IMPORT int lstrcmpA(const char*,const char*);
+IMPORT long PathCchAddExtension(u16*,u64,const u16*);
+IMPORT long PathCchRenameExtension(u16*,u64,const u16*);
+IMPORT long PathCchStripPrefix(u16*,u64);
+IMPORT int PathIsUNCEx(const u16*,const u16**);
+IMPORT long PathAllocCanonicalize(const u16*,u32,u16**);
+IMPORT void* LocalFree(void*);
+
+static int text(void) {
+    // UTF-7 keeps set D and whitespace direct and encodes the rest in base64.
+    static const u16 smile[] = {'A', 0x2672, '!', '+', 0};
+    char narrow[32];
+    u16 wide[32];
+    int n = WideCharToMultiByte(65000, 0, smile, -1, narrow, sizeof narrow, 0, 0);
+    if (n != 12 || !same8(narrow, "A+JnIAIQ-+-")) return 100;
+    n = MultiByteToWideChar(65000, 0, narrow, -1, wide, 32);
+    if (n != 5 || !same(wide, smile)) return 101;
+    if (WideCharToMultiByte(65000, 1, smile, -1, narrow, sizeof narrow, 0, 0) || GetLastError() != 1004) return 102;
+    if (lstrcmpA(0, "a") >= 0 || lstrcmpA("a", 0) <= 0 || lstrcmpA(0, 0)) return 103;
+
+    u16 path[64];
+    const u16* server = 0;
+    static const u16 base[] = {'C',':','\\','d','\\','f','i','l','e',0};
+    for (int i = 0; i < 10; ++i) path[i] = base[i];
+    if (PathCchAddExtension(path, 64, W(".txt")) || !same(path, W("C:\\d\\file.txt"))) return 104;
+    if (PathCchAddExtension(path, 64, W("log")) != 1) return 105;
+    if (PathCchRenameExtension(path, 64, W("log")) || !same(path, W("C:\\d\\file.log"))) return 106;
+    if (PathCchAddExtension(path, 64, W("a b")) != (long)0x80070057) return 107;
+    static const u16 unc[] = {'\\','\\','?','\\','U','N','C','\\','s','\\','x',0};
+    for (int i = 0; i < 12; ++i) path[i] = unc[i];
+    if (PathCchStripPrefix(path, 64) || !same(path, W("\\\\s\\x"))) return 108;
+    if (!PathIsUNCEx(path, &server) || server != path + 2) return 109;
+    if (PathCchStripPrefix(path, 64) != 1) return 110;
+
+    // An overlong path is out of range rather than unterminated.
+    static u16 longest[40000];
+    for (int i = 0; i < 39999; ++i) longest[i] = 'a';
+    u16* allocated = (u16*)1;
+    if (PathAllocCanonicalize(longest, 0, &allocated) != (long)0x800700ce) return 111;
+    if (PathAllocCanonicalize(W("C:\\a\\..\\b"), 0, &allocated) || !same(allocated, W("C:\\b"))) return 112;
+    LocalFree(allocated);
+    return 0;
+}
+
+IMPORT u16* StrChrW(const u16*,u16);
+IMPORT u16* StrStrIW(const u16*,const u16*);
+IMPORT int StrToIntExW(const u16*,u32,int*);
+IMPORT long UrlUnescapeW(u16*,u16*,u32*,u32);
+IMPORT long UrlGetPartW(const u16*,u16*,u32*,u32,u32);
+IMPORT long UrlCombineW(const u16*,const u16*,u16*,u32*,u32);
+IMPORT void PathUndecorateW(u16*);
+IMPORT u16* StrFormatByteSizeW(long long,u16*,u32);
+IMPORT int wnsprintfW(u16*,int,const u16*,...);
+IMPORT long SHGetDesktopFolder(void**);
+IMPORT void ILFree(void*);
+IMPORT void CoTaskMemFree(void*);
+
+typedef struct folder_vtbl {
+    long (*QueryInterface)(void*,const void*,void**);
+    u32 (*AddRef)(void*);
+    u32 (*Release)(void*);
+    long (*ParseDisplayName)(void*,void*,void*,const u16*,u32*,void**,u32*);
+    long (*EnumObjects)(void*,void*,u32,void**);
+    long (*BindToObject)(void*,const void*,void*,const void*,void**);
+    long (*BindToStorage)(void*,const void*,void*,const void*,void**);
+    long (*CompareIDs)(void*,u64,const void*,const void*);
+    long (*CreateViewObject)(void*,void*,const void*,void**);
+    long (*GetAttributesOf)(void*,u32,const void**,u32*);
+    long (*GetUIObjectOf)(void*,void*,u32,const void**,const void*,u32*,void**);
+    long (*GetDisplayNameOf)(void*,const void*,u32,void*);
+} folder_vtbl;
+typedef struct { folder_vtbl* vtbl; } folder;
+typedef struct { u32 type; u32 pad; u16* text; u8 rest[256]; } strret;
+
+static int shell(void) {
+    static const u16 text[] = {'a','B','c','b',0};
+    if (StrChrW(text, 'c') != text + 2 || StrChrW(text, 'z')) return 120;
+    if (StrStrIW(text, W("BC")) != text + 1 || StrStrIW(text, W(""))) return 121;
+    int value = 0;
+    if (!StrToIntExW(W(" 0x1F"), 1, &value) || value != 31) return 122;
+    if (StrToIntExW(W("z"), 0, &value) || value) return 123;
+
+    u16 buffer[128];
+    u32 size = 128;
+    if (UrlUnescapeW((u16*)W("a%20b%2"), buffer, &size, 0) || size != 5 || !same(buffer, W("a b%2"))) return 124;
+    size = 128;
+    if (UrlGetPartW(W("http://user@host:8080/p?q=1"), buffer, &size, 2, 0) || !same(buffer, W("host"))) return 125;
+    size = 128;
+    if (UrlGetPartW(W("http://user@host:8080/p?q=1"), buffer, &size, 5, 0) || !same(buffer, W("8080"))) return 126;
+    size = 2;
+    if (UrlGetPartW(W("http://host/"), buffer, &size, 2, 0) != (long)0x80004003 || size != 5) return 127;
+    size = 128;
+    if (UrlCombineW(W("http://h/a/b/c"), W("../d"), buffer, &size, 0) || !same(buffer, W("http://h/a/d"))) return 128;
+    static const u16 decorated[] = {'f','[','2',']','.','t','x','t',0};
+    for (int i = 0; i < 9; ++i) buffer[i] = decorated[i];
+    PathUndecorateW(buffer);
+    if (!same(buffer, W("f.txt"))) return 129;
+    if (!same(StrFormatByteSizeW(1340, buffer, 64), W("1.30 KB"))) return 130;
+    if (!same(StrFormatByteSizeW(532, buffer, 64), W("532 bytes"))) return 131;
+    if (wnsprintfW(buffer, 6, W("%d-%s"), 42, W("abcdef")) != -1 || !same(buffer, W("42-ab"))) return 132;
+
+    // The desktop folder parses absolute paths and names its children.
+    folder* desktop = 0;
+    if (SHGetDesktopFolder((void**)&desktop) || !desktop) return 133;
+    void* id = 0;
+    u32 eaten = 0, attributes = 0x20000000; // SFGAO_FOLDER
+    if (desktop->vtbl->ParseDisplayName(desktop, 0, 0, W("C:\\"), &eaten, &id, &attributes) || !id)
+        return 134;
+    if (eaten != 3 || attributes != 0x20000000) return 135;
+    strret name;
+    if (desktop->vtbl->GetDisplayNameOf(desktop, id, 0x8000, &name) || name.type || !name.text) return 136;
+    if (!same(name.text, W("C:\\"))) return 137;
+    CoTaskMemFree(name.text);
+    ILFree(id);
+    if (desktop->vtbl->ParseDisplayName(desktop, 0, 0, W("C:\\no such dir"), 0, &id, 0) != (long)0x80070002)
+        return 138;
+    if (desktop->vtbl->Release(desktop)) return 139;
+    return 0;
+}
+
+static int extras(void) {
+    static const char readonly_text[] = "constant";
+    u8 local[16];
+    if (IsBadWritePtr(local, sizeof local) || IsBadReadPtr(local, sizeof local)) return 70;
+    if (!IsBadWritePtr((void*)readonly_text, 1) || !IsBadWritePtr((void*)16, 1)) return 71;
+
+    // SIDs: S-1-5-32-544 and a prefix match against S-1-5-32-545.
+    static const u8 nt_authority[6] = {0,0,0,0,0,5};
+    void *admins = 0, *users = 0;
+    if (RtlLengthRequiredSid(2) != 16) return 72;
+    if (RtlAllocateAndInitializeSid(nt_authority, 2, 32, 544, 0,0,0,0,0,0, &admins)) return 73;
+    if (RtlAllocateAndInitializeSid(nt_authority, 2, 32, 545, 0,0,0,0,0,0, &users)) return 74;
+    if (RtlLengthSid(admins) != 16 || *RtlSubAuthorityCountSid(admins) != 2 || *RtlSubAuthoritySid(admins, 1) != 544)
+        return 75;
+    if (RtlEqualSid(admins, users) || !RtlEqualPrefixSid(admins, users)) return 76;
+    u8 copy[16];
+    if (RtlCopySid(8, copy, admins) != 0xc0000023u || RtlCopySid(sizeof copy, copy, admins)) return 77;
+    if (!RtlEqualSid(copy, admins)) return 78;
+    RtlFreeSid(admins);
+    RtlFreeSid(users);
+
+    // SubtractRect only trims along an axis the second rectangle spans.
+    rect out, a = {0,0,10,10}, b = {0,0,10,4}, c = {2,2,4,4}, all = {-1,-1,11,11};
+    if (!SubtractRect(&out, &a, &b) || out.top != 4 || out.bottom != 10 || out.left != 0) return 79;
+    if (!SubtractRect(&out, &a, &c) || out.top != 0 || out.right != 10) return 80;
+    if (SubtractRect(&out, &a, &all) || out.right != out.left) return 81;
+
+    // RPC UUIDs round-trip through their string form.
+    u8 id[16], parsed[16];
+    char* text = 0;
+    long status = 1;
+    if (UuidCreate(id) || (id[7] >> 4) != 4) return 82;
+    // Round-trip a fixed value so no random bytes reach the final state.
+    for (int i = 0; i < 16; ++i) id[i] = (u8)(i * 17 + 1);
+    if (UuidToStringA(id, &text) || !text || !same8(text, "34231201-5645-7867-899a-abbccddeef00")) return 83;
+    u16 wide_text[37];
+    for (int i = 0; i < 37; ++i) wide_text[i] = (u8)text[i];
+    if (UuidFromStringW(wide_text, parsed) || UuidCompare(id, parsed, &status) || status) return 84;
+    if (RpcStringFreeA(&text) || text) return 85;
+    if (UuidFromStringW(W("not-a-uuid"), parsed) != 1705) return 86;
+    if (!UuidIsNil(0, &status) || UuidIsNil(id, &status)) return 87;
+
+    // COM security is process-wide and set once. Message filters need a
+    // single-threaded apartment.
+    void* previous = (void*)1;
+    if (CoRegisterMessageFilter(0, &previous) != (long)0x800401f0) return 88;
+    if (CoInitializeEx(0, 2)) return 89;
+    if (CoRegisterMessageFilter(0, &previous) || previous) return 90;
+    if (CoInitializeSecurity(0,-1,0,0,0,3,0,0,0)) return 91;
+    if (CoInitializeSecurity(0,-1,0,0,0,3,0,0,0) != (long)0x80010119) return 92;
+    CoUninitialize();
+    if (DwmFlush() != (long)0x80263001) return 93;
+    return 0;
+}
+
 int entry(void) {
     int code = winrt();
     if (!code) code = kernel();
     if (!code) code = nt();
     if (!code) code = legacy();
     if (!code) code = nt_memory();
+    if (!code) code = extras();
+    if (!code) code = text();
+    if (!code) code = shell();
     if (code) ExitProcess(code);
     PRINT("WinRT strings, activation contexts, NT strings and legacy files OK\n");
     return 0;

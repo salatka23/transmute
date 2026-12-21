@@ -57,7 +57,7 @@ bool system_library(std::string_view name) {
         "glu32.dll", "opengl32.dll", "shfolder.dll", "vcomp120.dll", "mscoree.dll",
         // Present on every supported Windows release. Imports bind to
         // services or to traps that report the exact name at first use.
-        "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll",
+        "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll", "mlang.dll",
         "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
         "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
@@ -374,6 +374,23 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         library = "msvcrt.dll";
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
     if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
+    if (name.empty() && library == "shlwapi.dll" && (ordinal == 1 || ordinal == 2))
+        name = ordinal == 1 ? "ParseURLA" : "ParseURLW";
+    // SHELL32 exports the item-ID list helpers by ordinal.
+    if (name.empty() && library == "shell32.dll") {
+        switch (ordinal) {
+        case 16: name = "ILFindLastID"; break;
+        case 17: name = "ILRemoveLastID"; break;
+        case 18: name = "ILClone"; break;
+        case 21: name = "ILIsEqual"; break;
+        case 23: name = "ILIsParent"; break;
+        case 25: name = "ILCombine"; break;
+        case 152: name = "ILGetSize"; break;
+        case 155: name = "ILFree"; break;
+        case 189: name = "ILCreateFromPathA"; break;
+        case 190: name = "ILCreateFromPathW"; break;
+        }
+    }
     if (name.empty() && library == "comctl32.dll") {
         switch (ordinal) {
         case 17: name = "InitCommonControls"; break;

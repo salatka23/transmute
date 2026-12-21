@@ -1,0 +1,8 @@
+LIBRARY kernelbase.dll
+EXPORTS
+PathCchAddExtension
+PathCchRenameExtension
+PathCchStripPrefix
+PathIsUNCEx
+PathAllocCanonicalize
+LocalFree

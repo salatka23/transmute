@@ -1,0 +1,8 @@
+LIBRARY rpcrt4.dll
+EXPORTS
+UuidCreate
+UuidToStringA
+UuidFromStringW
+UuidCompare
+UuidIsNil
+RpcStringFreeA

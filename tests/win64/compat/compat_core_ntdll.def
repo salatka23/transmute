@@ -25,3 +25,12 @@ NtAllocateVirtualMemory
 NtFreeVirtualMemory
 NtQueryVirtualMemory
 NtQuerySystemTime
+RtlLengthRequiredSid
+RtlAllocateAndInitializeSid
+RtlEqualSid
+RtlEqualPrefixSid
+RtlSubAuthoritySid
+RtlSubAuthorityCountSid
+RtlLengthSid
+RtlCopySid
+RtlFreeSid

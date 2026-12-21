@@ -164,9 +164,92 @@ Va classify(Call& c, std::string_view name) {
     return 1;
 }
 
+// UTF-7 (RFC 2152). Only the RFC's set D and the space, tab, CR and LF
+// controls are written as themselves; everything else, including the
+// optional direct set O, is written as modified base64 between '+' and '-'.
+constexpr std::string_view base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+bool utf7_direct(char16_t ch) {
+    if ((ch >= u'A' && ch <= u'Z') || (ch >= u'a' && ch <= u'z') || (ch >= u'0' && ch <= u'9')) return true;
+    return ch != 0 && ch < 128 && std::u16string_view(u"'(),-./:? \t\r\n").find(ch) !=
+        std::u16string_view::npos;
+}
+
+int base64_value(unsigned char ch) {
+    const auto at = base64.find(static_cast<char>(ch));
+    return ch && at != base64.npos ? static_cast<int>(at) : -1;
+}
+
+std::string utf7_encode(std::u16string_view text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size();) {
+        const char16_t ch = text[i];
+        if (ch == u'+') { out += "+-"; ++i; continue; }
+        if (utf7_direct(ch) || ch == 0) { out += static_cast<char>(ch); ++i; continue; }
+        out += '+';
+        unsigned bits = 0, count = 0;
+        while (i < text.size() && !utf7_direct(text[i]) && text[i] != u'+' && text[i] != 0) {
+            bits = (bits << 16) | text[i++];
+            count += 16;
+            while (count >= 6) {
+                count -= 6;
+                out += base64[(bits >> count) & 63];
+            }
+            bits &= (1u << count) - 1;
+        }
+        if (count) out += base64[(bits << (6 - count)) & 63];
+        out += '-';
+    }
+    return out;
+}
+
+std::u16string utf7_decode(std::string_view bytes) {
+    std::u16string out;
+    for (std::size_t i = 0; i < bytes.size();) {
+        const auto ch = static_cast<unsigned char>(bytes[i]);
+        if (ch != '+') { out += static_cast<char16_t>(ch); ++i; continue; }
+        ++i;
+        if (i < bytes.size() && bytes[i] == '-') { out += u'+'; ++i; continue; }
+        unsigned bits = 0, count = 0;
+        while (i < bytes.size()) {
+            const int value = base64_value(static_cast<unsigned char>(bytes[i]));
+            if (value < 0) break;
+            ++i;
+            bits = (bits << 6) | static_cast<unsigned>(value);
+            count += 6;
+            if (count >= 16) {
+                count -= 16;
+                out += static_cast<char16_t>(bits >> count);
+                bits &= (1u << count) - 1;
+            }
+        }
+        // A '-' ends the encoded run and is absorbed.
+        if (i < bytes.size() && bytes[i] == '-') ++i;
+    }
+    return out;
+}
+
 Va convert(Call& c, bool wide_input) {
     auto fail = [&](unsigned code) -> Va { c.error(code); return 0; };
     const auto cp = static_cast<unsigned>(c.arg(0)), flags = static_cast<unsigned>(c.arg(1));
+    if (cp == 65000) {
+        const auto src = c.arg(2), dst = c.arg(4);
+        const auto n = static_cast<int>(c.arg(3)), capacity = static_cast<int>(c.arg(5));
+        if (!src || !n || n < -1 || n > int(max_length) || capacity < 0 || (capacity && !dst) || src == dst)
+            return fail(87);
+        if (flags) return fail(1004);
+        if (wide_input) {
+            if (c.arg(6) || c.arg(7)) return fail(87);
+            // A short buffer receives as much of the result as fits.
+            const auto text = utf7_encode(input<char16_t>(c,src,n));
+            if (capacity && text.size() > static_cast<unsigned>(capacity)) {
+                c.memory.write(dst,text.data(),static_cast<unsigned>(capacity));
+                return fail(122);
+            }
+            return output(c,dst,capacity,text);
+        }
+        return output(c,dst,capacity,utf7_decode(input<char>(c,src,n)));
+    }
     const auto enc = encoding(cp);
     const auto src = c.arg(2), dst = c.arg(4);
     const auto n = static_cast<int>(c.arg(3)), capacity = static_cast<int>(c.arg(5));
@@ -269,7 +352,11 @@ std::optional<Va> Text::dispatch(std::string_view name, Call& c) {
         const auto dst=c.arg(0), src=c.arg(1);
         const bool wide=name.ends_with('W');
         if (name.starts_with("lstrcmp")) {
-            auto read=[&](Va address) { return wide ? c.wide(address) : utf16(c.narrow(address)); };
+            // A null string sorts before every other string. The strings
+            // themselves are not limited to MAX_PATH-like lengths.
+            if (!dst || !src) return static_cast<unsigned>((dst!=0)-(src!=0));
+            constexpr std::size_t unlimited=std::size_t{1}<<28;
+            auto read=[&](Va address) { return wide ? c.wide(address,unlimited) : utf16(c.narrow(address,unlimited)); };
             auto a=read(dst), b=read(src);
             if (name.starts_with("lstrcmpi")) { a=fold_case(a); b=fold_case(b); }
             return static_cast<unsigned>((a>b)-(a<b));

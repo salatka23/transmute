@@ -20,3 +20,8 @@ GetSystemPowerStatus
 QueryIdleProcessorCycleTime
 Wow64DisableWow64FsRedirection
 GetCurrentProcess
+IsBadWritePtr
+IsBadReadPtr
+MultiByteToWideChar
+WideCharToMultiByte
+lstrcmpA

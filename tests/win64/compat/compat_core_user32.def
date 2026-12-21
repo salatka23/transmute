@@ -4,3 +4,4 @@ SetWinEventHook
 UnhookWinEvent
 NotifyWinEvent
 IsWinEventHookInstalled
+SubtractRect
