@@ -49,6 +49,7 @@ typedef const void* (*store_enum)(handle, const void*);
 typedef int (*store_close)(handle, u32);
 typedef int (*raw_register)(const raw_device*, u32, u32);
 typedef u32 (*raw_list)(void*, u32*, u32);
+typedef int (*font_add)(const u16*, u32, void*);
 
 void entry(void) {
     u8 state[16];
@@ -120,6 +121,14 @@ void entry(void) {
         u32 count = 7;
         CHECK(reg && list && reg(&mouse, 1, sizeof mouse) == 1 && !reg(&mouse, 1, 8));
         CHECK(list(0, &count, 24) == 0 && count == 0);
+    }
+
+    // Private font files cannot be loaded: no font is added.
+    {
+        font_add add = (font_add)GetProcAddress(gdi, "AddFontResourceExW");
+        SetLastError(0);
+        CHECK(add && add(W("C:\\Windows\\Fonts\\none.ttf"), 0x10, 0) == 0 && GetLastError() == 2);
+        CHECK(add(0, 0x10, 0) == 0 && GetLastError() == 87);
     }
 
     // CreateIconFromResource: a 32-bit icon with no AND mask, then a cursor
@@ -196,6 +205,6 @@ done:
         print_text(text, sizeof text - 1);
         ExitProcess(failure);
     }
-    PRINT("input, audio, MMCSS, certificate, raw input and icon resources verified 32 pixels\n");
+    PRINT("input, audio, MMCSS, certificate, raw input, font and icon resources verified 32 pixels\n");
     ExitProcess(0);
 }

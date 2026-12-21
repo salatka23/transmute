@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as root:
             stdin=subprocess.DEVNULL, capture_output=True, timeout=15, env=env,
         )
         assert run.returncode == 0 and run.stdout == (
-            b"input, audio, MMCSS, certificate, raw input and icon resources verified 32 pixels\n"), run
+            b"input, audio, MMCSS, certificate, raw input, font and icon resources verified 32 pixels\n"), run
         stats = json.loads(run.stderr)
         assert not stats["exit_code"] and not stats["fallback"] and not stats["exceptions"], stats
         assert (stats["jit_instructions"] > 0) == (mode == "jit"), stats

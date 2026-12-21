@@ -25,6 +25,7 @@ constexpr Export exports[] = {
     {"user32.dll","GetTouchInputInfo"}, {"user32.dll","CloseTouchInputHandle"},
     {"crypt32.dll","CertOpenSystemStoreA"}, {"crypt32.dll","CertOpenSystemStoreW"},
     {"crypt32.dll","CertEnumCertificatesInStore"}, {"crypt32.dll","CertCloseStore"},
+    {"gdi32.dll","AddFontResourceExW"}, {"gdi32.dll","RemoveFontResourceExW"},
     {"imm32.dll","ImmAssociateContext"}, {"imm32.dll","ImmAssociateContextEx"},
     {"kernel32.dll","PowerCreateRequest"}, {"kernel32.dll","PowerSetRequest"}, {"kernel32.dll","PowerClearRequest"},
 };
@@ -108,6 +109,13 @@ std::optional<Va> dispatch(Name library, Name name, Call& c) {
         std::lock_guard guard(s.lock);
         if (c.arg(0) && !s.open.erase(c.arg(0))) { c.error(error_invalid_handle); return 0; }
         return 1;
+    }
+    if (name=="AddFontResourceExW" || name=="RemoveFontResourceExW") {
+        // GDI here draws with its built-in faces and cannot load font
+        // files, so no font is added (AddFontResourceEx returns 0).
+        if (!c.arg(0) || (std::uint32_t(c.arg(1)) & ~0x30u)) { c.error(error_invalid_parameter); return 0; }
+        c.error(2); // ERROR_FILE_NOT_FOUND
+        return 0;
     }
     if (name=="ImmAssociateContext") {
         // No IME is installed offscreen: windows start with no input context,
