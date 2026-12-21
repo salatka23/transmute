@@ -215,20 +215,6 @@ void from_storage(const FormatInfo& f, const std::byte* src, std::byte* dst, Dwo
     }
 }
 
-struct Guid {
-    Dword first;
-    std::uint16_t second, third;
-    std::array<std::uint8_t,8> last;
-    bool operator==(const Guid&) const = default;
-    bool operator<(const Guid& o) const { return std::memcmp(this, &o, sizeof(Guid)) < 0; }
-};
-static_assert(sizeof(Guid) == 16);
-
-enum Kind : unsigned {
-    Direct3D, Device, SwapChain, Surface, Texture, CubeTexture, VolumeTexture, Volume, VertexBuffer,
-    IndexBuffer, DeclarationObject, VertexShader, PixelShader, StateBlock, Query, Validator, KindCount
-};
-
 constexpr Guid unknown_id{0, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
 constexpr Guid d3d9_id{0x81bdcbca, 0x64d4, 0x426d, {0xae, 0x8d, 0xad, 0x01, 0x47, 0xf4, 0x27, 0x5c}};
 constexpr Guid d3d9ex_id{0x02177241, 0x69fc, 0x400c, {0x8f, 0xf1, 0x93, 0xa4, 0x4d, 0xf6, 0x86, 0x1d}};
@@ -564,6 +550,7 @@ struct State {
     std::array<std::array<float,4>,224> ps_f{};
     std::array<std::array<std::int32_t,4>,16> vs_i{}, ps_i{};
     std::array<Dword,16> vs_b{}, ps_b{};
+    Dword base_vertex{}; // D3D8 binds it with the index buffer
 };
 
 struct Mask {
@@ -721,6 +708,7 @@ struct DeviceData {
     bool in_scene{};
     std::array<Dword,3> clip_status{};
     std::vector<Va> active_queries;
+    std::set<Va> owned; // D3D8 shaders, declarations and blocks: handles, not references
     bool software{};
     Dword frame_latency{3};
     std::array<std::uint16_t,768> gamma{};
@@ -734,6 +722,7 @@ struct BlockData {
 
 struct Object {
     Kind kind{};
+    Api api{};
     Dword references{1}, internal{};
     Va device{};
     Va container{};    // sub-objects forward their reference count here
@@ -921,7 +910,9 @@ struct Runtime::Impl {
     Host host;
     Memory& memory;
     std::map<Va, Object> objects;
-    std::array<Va, KindCount> tables{};
+    std::array<std::array<Va, KindCount>, std::size_t(Api::Count)> tables{};
+    std::array<Front, std::size_t(Api::Count)> fronts;
+    Va scratch{};
     std::unordered_map<std::string, metal::Shader> shaders;
     std::map<std::array<Dword,8>, metal::Sampling> samplers;
     std::map<int, metal::Image> null_textures;
@@ -941,14 +932,17 @@ struct Runtime::Impl {
         return p;
     }
 
-    Va vtable(Kind kind) {
-        if (tables[kind]) return tables[kind];
-        const auto names = methods(kind);
+    Va vtable(Kind kind, Api api) {
+        auto& table = tables[std::size_t(api)][kind];
+        if (table) return table;
+        const auto& front = fronts[std::size_t(api)];
+        const auto names = front.methods ? front.methods(kind) : methods(kind);
+        const std::string prefix(front.methods ? front.prefix : "D3D9.");
         std::vector<Va> entries;
-        for (auto name : names) entries.push_back(host.register_service("D3D9." + std::string(name)));
+        for (auto name : names) entries.push_back(host.register_service(prefix + std::string(name)));
         const auto p = allocate(entries.size() * sizeof(Va));
         memory.write(p, entries.data(), entries.size() * sizeof(Va));
-        return tables[kind] = p;
+        return table = p;
     }
 
     Object& get(Va p, Kind kind = KindCount) {
@@ -962,15 +956,24 @@ struct Runtime::Impl {
         return &it->second;
     }
 
-    Va create(Kind kind, Va device = 0, Va container = 0) {
-        const auto table = vtable(kind);
+    Va create(Kind kind, Va device = 0, Va container = 0, Api api = Api::D3D9) {
+        if (device) api = get(device).api;
+        const auto table = vtable(kind, api);
         const auto p = allocate(sizeof(Va));
         memory.write(p, table);
         auto& o = objects[p];
         o.kind = kind;
+        o.api = api;
         o.device = device;
         o.container = container;
-        if (device && !container) {
+        const bool handle = api == Api::D3D8 && (kind == DeclarationObject || kind == VertexShader ||
+                                                 kind == PixelShader || kind == StateBlock);
+        if (handle && device) {
+            // D3D8 names these by tokens that hold no reference on the device.
+            o.references = 0;
+            o.internal = 1;
+            get(device).data->owned.insert(p);
+        } else if (device && !container) {
             add_ref(device);
             o.counted = true;
         }
@@ -1063,6 +1066,7 @@ struct Runtime::Impl {
             d.depth = 0;
             for (auto& [fvf, decl] : d.fvf_declarations) drop(decl);
             d.fvf_declarations.clear();
+            for (auto handle : std::set<Va>(d.owned)) disown(d, handle);
             if (d.chain) destroy_tree(d.chain);
             if (d.auto_depth) destroy_tree(d.auto_depth);
             const auto direct3d = d.direct3d;
@@ -1080,6 +1084,10 @@ struct Runtime::Impl {
         if (counted && device && objects.count(device)) release(device);
     }
 
+    void disown(DeviceData& d, Va handle) {
+        if (d.owned.erase(handle)) drop(handle);
+    }
+
     // Destroys an object owned by a container, regardless of its count.
     void destroy_tree(Va p) {
         auto* o = find(p);
@@ -1095,7 +1103,8 @@ struct Runtime::Impl {
         if (!out) return invalid_call;
         auto& o = get(self);
         const auto id = memory.read<Guid>(iid);
-        if (!accepts(o.kind, o.ex, id)) {
+        const auto& front = fronts[std::size_t(o.api)];
+        if (!(front.accepts ? id == unknown_id || front.accepts(o.kind, id) : accepts(o.kind, o.ex, id))) {
             memory.write(out, Va{});
             return no_interface;
         }
@@ -1118,13 +1127,13 @@ struct Runtime::Impl {
     static bool display_format(Dword f) { return f == X8R8G8B8 || f == R5G6B5 || f == X1R5G5B5 || f == A2R10G10B10; }
     static Dword mode_count(Dword format) { return display_format(format) ? Dword(mode_sizes().size()) : 0; }
 
-    Va create_direct3d(bool ex) {
-        const auto p = create(Direct3D);
+    Va create_direct3d(bool ex, Api api = Api::D3D9) {
+        const auto p = create(Direct3D, 0, 0, api);
         get(p).ex = ex;
         return p;
     }
 
-    Va direct3d_method(Name op, Va self, Object& o, Call& c) {
+    Va direct3d_method(Name op, Va self, Object& o, Args& c) {
         const auto adapter = Dword(c.arg(1));
         if (op == "GetAdapterCount") return 1;
         if (op == "RegisterSoftwareDevice") return ok;
@@ -1327,7 +1336,7 @@ struct Runtime::Impl {
 
     // ---- Device creation ----------------------------------------------
 
-    Va create_device(Va self, Object& d3d, Call& c, bool ex) {
+    Va create_device(Va self, Object& d3d, Args& c, bool ex) {
         const auto out = ex ? c.arg(7) : c.arg(6);
         const auto type = Dword(c.arg(2));
         const auto focus = c.arg(3);
@@ -1345,7 +1354,7 @@ struct Runtime::Impl {
                          (unsigned long long)pp.window, pp.windowed, pp.auto_depth, pp.depth_format, pp.flags, pp.interval);
         // Windowed devices may have neither a focus nor a device window.
         if (!pp.window && !focus && !pp.windowed) return invalid_call;
-        const auto device = create(Device);
+        const auto device = create(Device, 0, 0, d3d.api);
         try {
             auto& o = get(device);
             o.ex = d3d.ex;
@@ -1679,7 +1688,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va create_texture(Va device, Call& c, Kind kind) {
+    Va create_texture(Va device, Args& c, Kind kind) {
         const bool cube = kind == CubeTexture, volume = kind == VolumeTexture;
         Dword width = Dword(c.arg(1)), height = cube ? width : Dword(c.arg(2));
         Dword depth = volume ? Dword(c.arg(3)) : 1;
@@ -1728,7 +1737,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va create_buffer(Va device, Call& c, Kind kind) {
+    Va create_buffer(Va device, Args& c, Kind kind) {
         const auto size = Dword(c.arg(1)), usage = Dword(c.arg(2)), format = Dword(c.arg(3)), pool = Dword(c.arg(4));
         const auto out = c.arg(5);
         if (!out) return invalid_call;
@@ -1753,7 +1762,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va buffer_method(Name op, Object& o, Call& c) {
+    Va buffer_method(Name op, Object& o, Args& c) {
         if (op == "Lock") {
             const auto offset = Dword(c.arg(1)), size = Dword(c.arg(2));
             const auto out = c.arg(3);
@@ -1789,7 +1798,7 @@ struct Runtime::Impl {
         o.dirty = false;
     }
 
-    Va resource_method(Name op, Object& o, Call& c) {
+    Va resource_method(Name op, Object& o, Args& c) {
         if (op == "GetDevice") {
             if (!c.arg(1)) return invalid_call;
             add_ref(o.device);
@@ -1877,11 +1886,13 @@ struct Runtime::Impl {
     Va container_of(Object& o, Va iid, Va out) {
         if (!out) return invalid_call;
         Va target = o.container ? o.container : o.device;
-        if (o.container && get(o.container).kind == Device) target = o.device;
+        // A D3D8 back buffer names the device rather than its swap chain.
+        if (o.container && (get(o.container).kind == Device ||
+                            (o.api == Api::D3D8 && get(o.container).kind == SwapChain))) target = o.device;
         return query_interface(target, iid, out);
     }
 
-    Va surface_method(Name op, Va self, Object& o, Call& c) {
+    Va surface_method(Name op, Va self, Object& o, Args& c) {
         if (op == "GetContainer") return container_of(o, c.arg(1), c.arg(2));
         if (op == "SurfaceDesc") {
             if (!c.arg(1)) return invalid_call;
@@ -1925,7 +1936,7 @@ struct Runtime::Impl {
         return get(t.children[face * t.levels + level]);
     }
 
-    Va texture_method(Name op, Va self, Object& o, Call& c) {
+    Va texture_method(Name op, Va self, Object& o, Args& c) {
         const bool cube = o.kind == CubeTexture, volume = o.kind == VolumeTexture;
         const Dword visible_levels = (o.usage & 0x400) ? 1 : o.levels;
         if (op == "SetLOD") {
@@ -2059,7 +2070,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va volume_method(Name op, Object& o, Call& c) {
+    Va volume_method(Name op, Object& o, Args& c) {
         if (op == "GetContainer") return container_of(o, c.arg(1), c.arg(2));
         if (op == "VolumeDesc") {
             if (!c.arg(1)) return invalid_call;
@@ -2120,7 +2131,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va chain_method(Name op, Va self, Object& o, Call& c) {
+    Va chain_method(Name op, Va self, Object& o, Args& c) {
         auto& ch = *o.chain;
         if (op == "ChainPresent") return present_chain(o, c.arg(3));
         if (op == "GetBackBuffer") {
@@ -2233,7 +2244,7 @@ struct Runtime::Impl {
         auto it = d.fvf_declarations.find(fvf);
         if (it != d.fvf_declarations.end()) return it->second;
         // The cache holds only an internal reference and none on the device.
-        const auto p = create(DeclarationObject);
+        const auto p = create(DeclarationObject, 0, 0, get(device).api);
         auto& o = get(p);
         o.device = device;
         o.references = 0;
@@ -2265,7 +2276,7 @@ struct Runtime::Impl {
         if (m.declaration && v.declaration) { assign(s.declaration, v.declaration); s.fvf = v.fvf; }
         if (m.vertex_shader) assign(s.vertex_shader, v.vertex_shader);
         if (m.pixel_shader) assign(s.pixel_shader, v.pixel_shader);
-        if (m.indices) assign(s.indices, v.indices);
+        if (m.indices) { assign(s.indices, v.indices); s.base_vertex = v.base_vertex; }
         for (unsigned i = 0; i < 16; ++i) {
             if (m.streams[i]) {
                 assign(s.streams[i].buffer, v.streams[i].buffer);
@@ -2306,7 +2317,7 @@ struct Runtime::Impl {
         if (m.declaration) { assign(v.declaration, s.declaration); v.fvf = s.fvf; }
         if (m.vertex_shader) assign(v.vertex_shader, s.vertex_shader);
         if (m.pixel_shader) assign(v.pixel_shader, s.pixel_shader);
-        if (m.indices) assign(v.indices, s.indices);
+        if (m.indices) { assign(v.indices, s.indices); v.base_vertex = s.base_vertex; }
         for (unsigned i = 0; i < 16; ++i) {
             if (m.streams[i]) {
                 assign(v.streams[i].buffer, s.streams[i].buffer);
@@ -2362,7 +2373,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va device_method(Name op, Va self, Object& o, Call& c) {
+    Va device_method(Name op, Va self, Object& o, Args& c) {
         auto& d = *o.data;
         // Hot paths first.
         if (op == "SetRenderState") {
@@ -2477,6 +2488,12 @@ struct Runtime::Impl {
             if (w.mask) w.mask->indices = true;
             return ok;
         }
+        if (op == "SetBaseVertex") {
+            writable(d).state.base_vertex = Dword(c.arg(1));
+            return ok;
+        }
+        if (op == "GetBaseVertex") return d.state.base_vertex;
+        if (op == "DeleteHandle") { disown(d, c.arg(1)); return ok; }
         if (op == "GetIndices") return out_object(c.arg(1), d.state.indices);
         if (op == "SetFVF") {
             const auto fvf = Dword(c.arg(1));
@@ -2723,6 +2740,7 @@ struct Runtime::Impl {
             op == "CreateDepthStencilSurfaceEx" || op == "CreateOffscreenPlainSurface" || op == "CreateOffscreenPlainSurfaceEx")
             return create_standalone(self, op, c);
         if (op == "UpdateSurface") return update_surface(c.arg(1), c.arg(2), c.arg(3), c.arg(4));
+        if (op == "CopyRects") return copy_rects(c.arg(1), c.arg(2), Dword(c.arg(3)), c.arg(4), c.arg(5));
         if (op == "UpdateTexture") return update_texture(c.arg(1), c.arg(2));
         if (op == "GetRenderTargetData") return render_target_data(c.arg(1), c.arg(2));
         if (op == "GetFrontBufferData") {
@@ -2911,7 +2929,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va create_standalone(Va device, Name op, Call& c) {
+    Va create_standalone(Va device, Name op, Args& c) {
         const auto width = Dword(c.arg(1)), height = Dword(c.arg(2)), format = Dword(c.arg(3));
         const bool plain = op.starts_with("CreateOffscreen");
         const bool depth = op.starts_with("CreateDepth");
@@ -2956,7 +2974,7 @@ struct Runtime::Impl {
         return ok;
     }
 
-    Va query_method(Name op, Va self, Object& o, Call& c) {
+    Va query_method(Name op, Va self, Object& o, Args& c) {
         auto& d = *get(o.device).data;
         auto size = [&]() -> Dword { return o.query_type == 10 || o.query_type == 12 ? 8 : 4; };
         if (op == "GetDevice") return resource_method(op, o, c);
@@ -3046,6 +3064,31 @@ struct Runtime::Impl {
         auto a = surface_bytes(*src, sp);
         auto b = surface_bytes(*dst, dp);
         copy_pixels(*f, a, sp, r, b, dp, at[0], at[1]);
+        store_surface(*dst, b);
+        return ok;
+    }
+
+    // IDirect3DDevice8::CopyRects: no pool limits, conversion or stretching.
+    Va copy_rects(Va source, Va rects, Dword count, Va target, Va points) {
+        auto* src = find(source, Surface);
+        auto* dst = find(target, Surface);
+        if (!src || !dst || src == dst || src->format != dst->format || is_depth(src->format)) return invalid_call;
+        if (src->lock_count || dst->lock_count) return invalid_call;
+        const auto* f = format_info(src->format);
+        std::vector<Rect> from;
+        for (Dword i = 0; rects && i < count; ++i) from.push_back(memory.read<Rect>(rects + i * sizeof(Rect)));
+        if (!rects) from.push_back({0, 0, std::int32_t(src->width), std::int32_t(src->height)});
+        Dword sp{}, dp{};
+        auto a = surface_bytes(*src, sp);
+        auto b = surface_bytes(*dst, dp);
+        for (std::size_t i = 0; i < from.size(); ++i) {
+            const auto& r = from[i];
+            std::array<std::int32_t,2> at = rects ? std::array<std::int32_t,2>{r.left, r.top} : std::array<std::int32_t,2>{0, 0};
+            if (points) at = memory.read<std::array<std::int32_t,2>>(points + i * 8);
+            if (!fits(r, *src) || !fits({at[0], at[1], at[0] + r.right - r.left, at[1] + r.bottom - r.top}, *dst))
+                return invalid_call;
+            copy_pixels(*f, a, sp, r, b, dp, at[0], at[1]);
+        }
         store_surface(*dst, b);
         return ok;
     }
@@ -3327,7 +3370,7 @@ struct Runtime::Impl {
         return shaders[msl] = shader;
     }
 
-    Va clear(DeviceData& d, Call& c) {
+    Va clear(DeviceData& d, Args& c) {
         const auto count = Dword(c.arg(1));
         const auto rects = c.arg(2);
         const auto flags = Dword(c.arg(3));
@@ -3402,7 +3445,7 @@ struct Runtime::Impl {
         return 99;
     }
 
-    Va draw(Va device, DeviceData& d, Name op, Call& c) {
+    Va draw(Va device, DeviceData& d, Name op, Args& c) {
         auto& s = d.state;
         const bool indexed = op == "DrawIndexedPrimitive" || op == "DrawIndexedPrimitiveUP";
         const bool up = op.ends_with("UP");
@@ -3852,7 +3895,7 @@ struct Runtime::Impl {
 
     // ---- Small interfaces ----------------------------------------------
 
-    Va declaration_method(Name op, Object& o, Call& c) {
+    Va declaration_method(Name op, Object& o, Args& c) {
         if (op == "GetDevice") return resource_method(op, o, c);
         if (op == "GetDeclaration") {
             const auto out = c.arg(1), count = c.arg(2);
@@ -3868,7 +3911,7 @@ struct Runtime::Impl {
         return invalid_call;
     }
 
-    Va shader_method(Name op, Object& o, Call& c) {
+    Va shader_method(Name op, Object& o, Args& c) {
         if (op == "GetDevice") return resource_method(op, o, c);
         if (op == "GetFunction") {
             const auto out = c.arg(1), size = c.arg(2);
@@ -3884,7 +3927,7 @@ struct Runtime::Impl {
         return invalid_call;
     }
 
-    Va block_method(Name op, Object& o, Call& c) {
+    Va block_method(Name op, Object& o, Args& c) {
         if (op == "GetDevice") return resource_method(op, o, c);
         auto& d = *get(o.device).data;
         if (d.recording) return invalid_call;
@@ -3897,7 +3940,7 @@ struct Runtime::Impl {
         return std::find(std::begin(resource_methods), std::end(resource_methods), op) != std::end(resource_methods);
     }
 
-    Va method(Name op, Call& c) {
+    Va method(Name op, Args& c) {
         const auto self = c.arg(0);
         auto* found = find(self);
         if (!found) {
@@ -3936,7 +3979,7 @@ struct Runtime::Impl {
         }
     }
 
-    Va export_call(Name name, Call& c) {
+    Va export_call(Name name, Args& c) {
         if (trace_enabled()) std::fprintf(stderr, "d3d9: export %s\n", std::string(name).c_str());
         if (name == "Direct3DCreate9") {
             const auto version = Dword(c.arg(0)) & 0x7fffffff;
@@ -3975,9 +4018,13 @@ bool Runtime::exports(std::string_view name) {
 }
 
 Va Runtime::dispatch(std::string_view name, Call& call) {
+    Args args(call);
+    return name.starts_with("D3D9.") ? invoke(name.substr(5), args) : invoke(name, args);
+}
+
+Va Runtime::invoke(std::string_view method, Args args) {
     try {
-        if (name.starts_with("D3D9.")) return impl_->method(name.substr(5), call);
-        return impl_->export_call(name, call);
+        return exports(method) ? impl_->export_call(method, args) : impl_->method(method, args);
     } catch (const Error& e) {
         return e.code;
     } catch (const MemoryFault&) {
@@ -3988,5 +4035,21 @@ Va Runtime::dispatch(std::string_view name, Call& call) {
 }
 
 std::size_t Runtime::live() const { return impl_->live(); }
+
+void Runtime::front(Api api, Front front) { impl_->fronts[std::size_t(api)] = std::move(front); }
+
+Va Runtime::create_direct3d(Api api) { return impl_->create_direct3d(false, api); }
+
+std::optional<ObjectInfo> Runtime::describe(Va object) const {
+    const auto* o = impl_->find(object);
+    if (!o) return std::nullopt;
+    return ObjectInfo{o->kind, o->device, o->container, o->format, o->usage, o->pool, o->width, o->height,
+                      o->depth, o->levels, o->size, o->fvf, o->multisample};
+}
+
+Va Runtime::scratch() {
+    if (!impl_->scratch) impl_->scratch = impl_->allocate(scratch_size);
+    return impl_->scratch;
+}
 
 } // namespace transmute::win64::d3d9
