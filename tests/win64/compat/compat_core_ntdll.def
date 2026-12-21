@@ -18,6 +18,11 @@ RtlHashUnicodeString
 RtlDuplicateUnicodeString
 towlower
 toupper
+towupper
+isalpha
+isprint
+iswalpha
+iswctype
 _itoa
 _ui64tow
 wcstoul

@@ -48,6 +48,8 @@ constexpr Name names[]{
     "RtlValidateUnicodeString","RtlStringFromGUID","RtlGUIDFromString","RtlIsTextUnicode",
     "_itoa","_ltoa","_ultoa","_i64toa","_ui64toa","_itow","_ltow","_ultow","_i64tow","_ui64tow",
     "toupper","tolower","towupper","towlower",
+    "isalnum","isalpha","iscntrl","isdigit","isgraph","islower","isprint","ispunct","isspace","isupper","isxdigit",
+    "iswalpha","iswctype","iswdigit","iswlower","iswspace","iswxdigit",
 };
 
 struct Counted {
@@ -57,6 +59,38 @@ struct Counted {
 
 char16_t upcase(char16_t c) { return Text::change_case(c,true); }
 char16_t downcase(char16_t c) { return Text::change_case(c,false); }
+
+// NTDLL classifies without a locale: the narrow functions know ASCII and the
+// wide ones Latin-1; anything above has no type. Bits are the C1_* flags.
+constexpr Dword c1_upper = 1, c1_lower = 2, c1_digit = 4, c1_space = 8, c1_punct = 0x10, c1_control = 0x20,
+                c1_blank = 0x40, c1_hex = 0x80, c1_alpha = 0x100;
+
+Dword character_type(Dword ch, bool wide) {
+    if (ch >= (wide ? 0x100u : 0x80u)) return 0;
+    if (ch == '\t') return c1_control | c1_space | (wide ? c1_blank : 0);
+    if (ch >= '\n' && ch <= '\r') return c1_control | c1_space;
+    if (ch < 0x20 || (ch >= 0x7f && ch < 0xa0)) return c1_control;
+    if (ch == ' ' || ch == 0xa0) return c1_blank | c1_space;
+    if (ch >= '0' && ch <= '9') return c1_digit | c1_hex;
+    if (ch == 0xb2 || ch == 0xb3 || ch == 0xb9) return c1_digit | c1_punct; // superscripts
+    const auto letter = ch & ~0x20u;
+    if (letter >= 'A' && letter <= 'Z')
+        return c1_alpha | (ch & 0x20 ? c1_lower : c1_upper) | (letter <= 'F' ? c1_hex : 0);
+    if (ch == 0xdf) return c1_alpha | c1_lower;
+    if (ch >= 0xc0 && letter != 0xd7) return c1_alpha | (ch & 0x20 ? c1_lower : c1_upper);
+    return c1_punct;
+}
+
+Dword type_mask(Name test) {
+    constexpr Dword letter = c1_upper | c1_lower, graph = letter | c1_digit | c1_punct;
+    constexpr std::pair<Name,Dword> masks[]{
+        {"alnum",letter | c1_digit}, {"alpha",letter}, {"cntrl",c1_control}, {"digit",c1_digit},
+        {"graph",graph}, {"lower",c1_lower}, {"print",graph | c1_blank}, {"punct",c1_punct},
+        {"space",c1_space}, {"upper",c1_upper}, {"xdigit",c1_hex},
+    };
+    for (auto [name,mask] : masks) if (name == test) return mask;
+    return 0;
+}
 
 int compare(std::u16string_view a, std::u16string_view b, bool fold) {
     const auto n = std::min(a.size(),b.size());
@@ -534,7 +568,7 @@ std::optional<Va> Runtime::nt_string_api(std::string_view name, Call& c) {
         return buffer;
     }
     // NTDLL's narrow case mapping is ASCII only and maps the low byte of its
-    // argument; the wide forms map within Latin-1.
+    // argument. towlower maps within Latin-1, towupper like RtlUpcaseUnicodeChar.
     if (name == "toupper" || name == "tolower") {
         const auto ch = static_cast<unsigned char>(c.arg(0));
         if (name == "toupper" && ch >= 'a' && ch <= 'z') return ch - 32;
@@ -543,10 +577,14 @@ std::optional<Va> Runtime::nt_string_api(std::string_view name, Call& c) {
     }
     if (name == "towupper" || name == "towlower") {
         const auto ch = static_cast<char16_t>(c.arg(0));
-        if (ch >= 0x100) return ch;
-        const auto mapped = Text::change_case(ch,name == "towupper");
+        if (name == "towupper") return upcase(ch);
+        const auto mapped = ch < 0x100 ? downcase(ch) : ch;
         return mapped < 0x100 ? mapped : ch;
     }
+    if (name == "iswctype") return character_type(char16_t(c.arg(0)),true) & Dword(std::uint16_t(c.arg(1)));
+    if (name == "iswalpha") return character_type(char16_t(c.arg(0)),true) & (c1_alpha | c1_upper | c1_lower);
+    if (name.starts_with("isw")) return character_type(char16_t(c.arg(0)),true) & type_mask(name.substr(3));
+    if (name.starts_with("is")) return character_type(Dword(c.arg(0)),false) & type_mask(name.substr(2));
     if (name == "RtlIsTextUnicode") {
         // (buffer, byte length, tests in/out): IS_TEXT_UNICODE_* heuristics.
         constexpr Dword ascii16 = 0x1, statistics = 0x2, controls = 0x4, signature = 0x8,

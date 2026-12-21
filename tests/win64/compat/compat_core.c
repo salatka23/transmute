@@ -70,6 +70,11 @@ IMPORT u32 RtlHashUnicodeString(const counted*,u8,u32,u32*);
 IMPORT u32 RtlDuplicateUnicodeString(u32,const counted*,counted*);
 IMPORT u16 towlower(u16);
 IMPORT int toupper(int);
+IMPORT int isalpha(int);
+IMPORT int isprint(int);
+IMPORT int iswalpha(u16);
+IMPORT int iswctype(u16,u16);
+IMPORT u16 towupper(u16);
 IMPORT char* _itoa(int,char*,int);
 IMPORT u16* _ui64tow(u64,u16*,int);
 IMPORT u32 wcstoul(const u16*,u16**,int);
@@ -264,6 +269,10 @@ static int nt(void) {
     RtlFreeUnicodeString(&copy);
     RtlFreeUnicodeString(&b);
     if (towlower(0xc0) != 0xe0 || towlower(0x100) != 0x100 || toupper(0x161) != 'A') return 57;
+    // NTDLL classifies ASCII and Latin-1 only, without the C1_ALPHA bit in the narrow form.
+    if (towupper(0xff) != 0x178 || isalpha('g') != 2 || isalpha(0xe9) || isprint('\t') ||
+        iswalpha(0xe9) != 0x102 || iswalpha(0x3b1) || iswctype(0xb2, 0xffff) != 0x14 ||
+        iswctype('\t', 0xffff) != 0x68 || iswctype('A', 0xffff) != 0x181) return 57;
     char digits[40];
     if (!same8(_itoa(-42, digits, 10), "-42") || !same8(_itoa(-1, digits, 16), "ffffffff")) return 58;
     u16 wide[24];
