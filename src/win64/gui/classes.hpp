@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,9 +19,62 @@ using Word = std::uint32_t;
 using Text = std::u16string;
 using View = std::u16string_view;
 
-// Opaque value accepted by CallWindowProc, never an address in AppKit.
-inline constexpr Va control_proc = 0x5ffff;
 inline constexpr Word global_class = 0x4000;
+
+struct Standard { Word atom; View name; Word controls{}; };
+inline constexpr Standard standard_classes[]{
+    {0x80,u"Button"}, {0x81,u"Edit"}, {0x82,u"Static"}, {0x83,u"ListBox"},
+    {0x84,u"ScrollBar"}, {0x85,u"ComboBox"}, {0x8002,u"#32770"},
+    {0x90,u"msctls_statusbar32",4}, {0x91,u"ToolbarWindow32",4},
+    {0x92,u"SysTabControl32",8}, {0x93,u"tooltips_class32"},
+    {0x94,u"SysListView32",1}, {0x95,u"SysHeader32",1},
+    {0x96,u"ReBarWindow32",0x400}, {0x97,u"ComboBoxEx32",0x200},
+    {0x98,u"SysTreeView32",2}, {0x99,u"msctls_progress32",0x20},
+    {0x9a,u"MDIClient"}, {0x9b,u"msctls_updown32",0x10},
+    // RichEdit classes appear once riched20/msftedit/riched32 load.
+    {0x9c,u"RichEdit20W",0x10000}, {0x9d,u"RichEdit20A",0x10000},
+    {0x9e,u"RICHEDIT50W",0x20000}, {0x9f,u"RichEdit",0x40000}
+};
+
+// The window procedures of the built-in classes. Each class has one per
+// encoding, and both are addresses that guest code can call directly, as a
+// superclass does with the lpfnWndProc GetClassInfo gave it. The runtime
+// binds them to service slots; a call arrives in Gui::dispatch by name.
+class Procedures {
+public:
+    struct Entry { Word atom; bool ansi; };
+    static constexpr std::string_view suffix = ".WindowProc"; // then W or A
+
+    Procedures() {
+        // Without a guest program (native tests) nothing can call them.
+        Va address = 0xffff0000;
+        bind([&](View, std::string_view) { return address += 16; });
+    }
+    void bind(const std::function<Va(View, std::string_view)>& allocate) {
+        entries_.clear();
+        for (const auto& item : standard_classes)
+            for (const bool ansi : {false, true})
+                entries_.emplace(allocate(item.name, ansi ? "A" : "W"), Entry{item.atom, ansi});
+    }
+    const Entry* find(Va address) const {
+        auto at = entries_.find(address);
+        return at == entries_.end() ? nullptr : &at->second;
+    }
+    Va address(Word atom, bool ansi) const {
+        for (const auto& [address, entry] : entries_)
+            if (entry.atom == atom && entry.ansi == ansi) return address;
+        throw std::logic_error("window class without a procedure");
+    }
+    // GetClassInfoA and GetWindowLongPtrA report the ANSI procedure of a
+    // built-in class. Any other address is returned unchanged.
+    Va encoded(Va procedure, bool ansi) const {
+        auto* entry = find(procedure);
+        return entry && entry->ansi != ansi ? address(entry->atom, ansi) : procedure;
+    }
+
+private:
+    std::map<Va, Entry> entries_;
+};
 
 // The only differences between Win64 WNDCLASS and WNDCLASSEX are the first
 // eight bytes (style + padding versus size + style) and the trailing icon.
@@ -142,21 +197,7 @@ class Registry {
         if (!instance && process) return process;
         if (fallback) return fallback;
 
-        struct Standard { Word atom; View name; Word controls{}; };
-        static constexpr Standard table[]{
-            {0x80,u"Button"}, {0x81,u"Edit"}, {0x82,u"Static"}, {0x83,u"ListBox"},
-            {0x84,u"ScrollBar"}, {0x85,u"ComboBox"}, {0x8002,u"#32770"},
-            {0x90,u"msctls_statusbar32",4}, {0x91,u"ToolbarWindow32",4},
-            {0x92,u"SysTabControl32",8}, {0x93,u"tooltips_class32"},
-            {0x94,u"SysListView32",1}, {0x95,u"SysHeader32",1},
-            {0x96,u"ReBarWindow32",0x400}, {0x97,u"ComboBoxEx32",0x200},
-            {0x98,u"SysTreeView32",2}, {0x99,u"msctls_progress32",0x20},
-            {0x9a,u"MDIClient"}, {0x9b,u"msctls_updown32",0x10},
-            // RichEdit classes appear once riched20/msftedit/riched32 load.
-            {0x9c,u"RichEdit20W",0x10000}, {0x9d,u"RichEdit20A",0x10000},
-            {0x9e,u"RICHEDIT50W",0x20000}, {0x9f,u"RichEdit",0x40000}
-        };
-        for (const auto& item : table) {
+        for (const auto& item : standard_classes) {
             if (item.controls && !(controls&item.controls)) continue;
             if (key.atom ? item.atom!=key.atom : fold_case(item.name)!=key.name) continue;
             auto entry=std::make_shared<Entry>();
@@ -164,7 +205,7 @@ class Registry {
             entry->name=item.name;
             entry->key=fold_case(item.name);
             entry->system=true;
-            entry->data.proc=control_proc;
+            entry->data.proc=procedures.address(item.atom,false);
             entry->data.style=global_class;
             if (item.atom==0x8002) entry->data.window_extra=32;
             entries_.push_back(entry);
@@ -226,6 +267,7 @@ class Registry {
         auto entry=find(Key(c,c.arg(1),wide),c.arg(0),controls);
         if (!entry) throw Invalid{1411};
         auto result=entry->record(c.memory,wide);
+        result.proc=procedures.encoded(result.proc,!wide);
         if (!extended) { result.bytes=result.style; result.style=0; }
         c.memory.write(output,&result,extended ? sizeof(Data) : offsetof(Data,small_icon));
         return 1;
@@ -261,6 +303,7 @@ class Registry {
         case -24:
             if (set && !value) throw Invalid{87};
             field(data.proc);
+            old=procedures.encoded(old,api.ends_with('A'));
             break;
         case -20: field(data.class_extra); break;
         case -18: field(data.window_extra); break;
@@ -278,6 +321,8 @@ class Registry {
     }
 
 public:
+    Procedures procedures;
+
     Va background(const Ref& entry) {
         std::lock_guard lock(mutex_);
         return entry ? entry->data.background : 0;

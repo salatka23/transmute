@@ -67,6 +67,10 @@ public:
     void thread_exit(Call& call);
     void thread_released(unsigned thread);
 
+    // Service slots for the window procedures of the built-in classes, so
+    // guest code can call the addresses GetClassInfo reports.
+    void bind_procedures(const std::function<Va(std::string_view library, std::string_view name)>& allocate);
+
     // File dialogs share the guest process's drive and current directory.
     void bind_files(Files& files);
 

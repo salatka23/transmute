@@ -1,6 +1,7 @@
 #pragma once
 
 #include "win64/abi/call.hpp"
+#include "win64/gui/handles.hpp"
 
 #include <optional>
 
@@ -12,14 +13,13 @@ class ResourceApi;
 // popup, or platform-wide keyboard handler is installed.
 class Menus {
 public:
-    explicit Menus(ResourceApi* resources);
+    Menus(ResourceApi* resources, handles::Table& handles);
     ~Menus();
 
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& c);
     Va load(Call& c, Va module, Va name);
     bool contains(Va menu) const;
-    std::size_t count() const;
     bool destroy(Va menu);
     std::optional<unsigned> command(Va handle, unsigned message, Va key, unsigned modifiers) const;
     struct Action { Va popup; unsigned position; bool enabled; };

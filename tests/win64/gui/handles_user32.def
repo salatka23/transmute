@@ -1,0 +1,22 @@
+LIBRARY USER32.dll
+EXPORTS
+    RegisterClassW
+    CreateWindowExW
+    DestroyWindow
+    IsWindow
+    DefWindowProcW
+    SendMessageW
+    InvalidateRect
+    UpdateWindow
+    BeginPaint
+    EndPaint
+    GetDC
+    ReleaseDC
+    SetWindowsHookExW
+    UnhookWindowsHookEx
+    CallNextHookEx
+    GetNextDlgTabItem
+    CreatePopupMenu
+    DestroyMenu
+    IsMenu
+    GetGuiResources

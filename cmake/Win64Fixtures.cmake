@@ -677,6 +677,20 @@ win64_fixture(threads SOURCE "${gui_tests}/threads.c" SUBSYSTEM windows
 add_test(NAME win64_gui_threads COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/threads.exe" "${CMAKE_CURRENT_BINARY_DIR}" "GUI threads OK")
 set_tests_properties(win64_gui_threads PROPERTIES TIMEOUT 90)
+# Handle reuse over a long run, and direct calls to built-in window procedures.
+win64_import_library(handles_user32 "${gui_tests}")
+win64_import_library(handles_gdi32 "${gui_tests}")
+win64_fixture(handles SOURCE "${gui_tests}/handles.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/handles_user32.lib" "${guest_dir}/handles_gdi32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_handles COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/handles.exe" "${CMAKE_CURRENT_BINARY_DIR}" "GUI handles OK")
+set_tests_properties(win64_gui_handles PROPERTIES TIMEOUT 90)
+win64_import_library(superclass_user32 "${gui_tests}")
+win64_fixture(superclass SOURCE "${gui_tests}/superclass.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/superclass_user32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_superclass COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/superclass.exe" "${CMAKE_CURRENT_BINARY_DIR}" "superclass OK")
+set_tests_properties(win64_gui_superclass PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")
