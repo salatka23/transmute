@@ -50,6 +50,8 @@ def add_survey_cases():
     py = ("import sys,hashlib,json,sqlite3,zlib;"
           "print(sys.version_info[:2],hashlib.sha256(b'x').hexdigest()[:8],"
           "json.dumps({'a':[1,2]}),sqlite3.sqlite_version_info[0],len(zlib.compress(b'a'*999)))")
+    doom = ["-iwad", "freedoom1.wad", "-nosound", "-width", "640", "-height", "480", "-warp", "1", "1",
+            "+vid_renderer", "0", "+vid_forceddraw", "1"]
     extra = {
         # name: (dir, exe, args, seconds, gui)
         "pandoc": ("survey/pandoc/pandoc-3.6", "pandoc.exe", ["--version"], 60, False),
@@ -60,6 +62,11 @@ def add_survey_cases():
         "cmake": ("survey/cmake/cmake-3.31.2-windows-x86_64", "bin/cmake.exe", ["--version"], 60, False),
         "cmake-e": ("survey/cmake/cmake-3.31.2-windows-x86_64", "bin/cmake.exe", ["-E", "sha256sum", "C:\\Temp\\in.md"], 60, False),
         "gh": ("survey/gh", "bin/gh.exe", ["--version"], 60, False),
+        # DirectDraw presentation: windowed, fullscreen with a palette and flips, and from a video thread.
+        "gzdoom-ddraw": ("survey/gzdoom", "gzdoom.exe", [*doom, "+fullscreen", "0"], 120, False),
+        "gzdoom-ddraw-full": ("survey/gzdoom", "gzdoom.exe", [*doom, "+fullscreen", "1"], 120, False),
+        "vlc-ddraw": ("census/vlc/vlc-3.0.21", "vlc.exe", ["-I", "dummy", "--dummy-quiet", "--no-audio", "--vout",
+            "directdraw", "--no-video-deco", "--play-and-exit", "C:\\Temp\\bars.y4m", "vlc://quit"], 90, False),
         "hugo": ("survey/hugo", "hugo.exe", ["version"], 60, False),
         "dot": ("survey/graphviz/Graphviz-12.2.1-win64", "bin/dot.exe", ["-Tsvg", "C:\\Temp\\g.dot"], 60, False),
         "python313": ("survey/python313", "python.exe", ["-c", py], 60, False),
@@ -94,12 +101,21 @@ def prepare(prefix, name):
 
 # Input files some programs need, written into the prefix before they run.
 MARKDOWN = "# Title\n\nSome *emphasis* and a [link](http://example.com).\n\n- one\n- two\n"
+# Eight seconds of two-tone 4:2:0 video whose samples are all ASCII.
+VIDEO = "YUV4MPEG2 W160 H120 F10:1 Ip A1:1 C420jpeg\n" + 80 * (
+    "FRAME\n" + "Q" * 9600 + "(" * 9600 + "Z" * 2400 + "n" * 2400 + "p" * 2400 + "P" * 2400)
 INPUTS = {
+    "vlc-ddraw": {"Temp/bars.y4m": VIDEO},
     "pandoc-md": {"Temp/in.md": MARKDOWN},
     "cmake-e": {"Temp/in.md": MARKDOWN},
     "dot": {"Temp/g.dot": "digraph G { a -> b; b -> c; a -> c; }\n"},
     "ahk": {"Temp/hello.ahk": 'FileAppend "AutoHotkey " A_AhkVersion " says " (6*7) "`n", "*"\nExitApp 7\n'},
 }
+
+
+# Games never end by themselves. An instruction limit stops them with exit
+# code 125 and still reports the statistics, unlike the time limit.
+RUNNER_ARGS = {name: ["--limit", "9000000000"] for name in ("gzdoom-ddraw", "gzdoom-ddraw-full")}
 
 
 def run(runner, prefix, name, trace):
@@ -120,6 +136,7 @@ def run(runner, prefix, name, trace):
             cmd += ["--events", str(events)]
         if trace:
             cmd.append("--trace")
+        cmd += RUNNER_ARGS.get(name, [])
         cmd += [str(dest / exe), *args]
         start = time.time()
         try:
