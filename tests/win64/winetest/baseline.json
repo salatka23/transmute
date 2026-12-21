@@ -23,11 +23,15 @@
   "cryptext_test:cryptext",
   "cryptowinrt_test:crypto",
   "cryptui_test:cryptui",
+  "d3d8_test:stateblock",
   "d3d9_test:d3d9ex",
   "d3d9_test:device",
   "d3d9_test:stateblock",
   "d3dxof_test:d3dxof",
   "dataexchange_test:dataexchange",
+  "ddraw_test:d3d",
+  "ddraw_test:dsurface",
+  "ddraw_test:refcount",
   "ddrawex_test:ddrawex",
   "ddrawex_test:surface",
   "directmanipulation_test:manipulation",
@@ -255,7 +259,6 @@
   "activeds_test": "AMD64 PE: unresolved import activeds.dll!ADsBuildVarArrayInt",
   "adsldp_test": "AMD64 PE: unresolved import activeds.dll!ADsGetObject",
   "advpack_test": "AMD64 PE: unresolved import advpack.dll!IsNTAdmin",
-  "amstream_test": "AMD64 PE: unresolved import ddraw.dll!DirectDrawCreate",
   "atl100_test": "AMD64 PE: unresolved import atl100.dll!AtlAdvise",
   "atl110_test": "AMD64 PE: unresolved import atl110.dll!AtlComModuleGetClassObject",
   "atl80_test": "AMD64 PE: unresolved import atl80.dll!AtlAxWinInit",
@@ -273,7 +276,6 @@
   "d3d10core_test": "AMD64 PE: unresolved import d3d10.dll!D3D10CreateDevice",
   "d3d11_test": "AMD64 PE: unresolved import d3dcompiler_47.dll!D3DCompile",
   "d3d12_test": "AMD64 PE: unresolved import d3d12.dll!D3D12CreateDevice",
-  "d3d8_test": "AMD64 PE: unresolved import d3d8.dll!Direct3DCreate8",
   "d3dcompiler_42_test": "AMD64 PE: unresolved import d3dcompiler_42.dll!D3DCompile",
   "d3dcompiler_43_test": "AMD64 PE: unresolved import d3dcompiler_43.dll!D3DCompile",
   "d3dcompiler_46_test": "AMD64 PE: unresolved import d3dcompiler_46.dll!D3DCompile",
@@ -296,7 +298,6 @@
   "d3dx9_36_test": "AMD64 PE: unresolved import d3dx9_36.dll!D3DXAssembleShader",
   "d3dx9_42_test": "AMD64 PE: unresolved import d3dx9_42.dll!D3DXAssembleShader",
   "d3dx9_43_test": "AMD64 PE: unresolved import d3dx9_43.dll!D3DXAssembleShader",
-  "ddraw_test": "AMD64 PE: unresolved import ddraw.dll!DirectDrawCreate",
   "devenum_test": "AMD64 PE: unresolved import msdmo.dll!DMOEnum",
   "dhcpcsvc_test": "AMD64 PE: unresolved import dhcpcsvc.dll!DhcpRequestParams",
   "dinput_test": "AMD64 PE: unresolved import dinput.dll!DirectInputCreateA",
@@ -344,7 +345,7 @@
   "prntvpt_test": "AMD64 PE: unresolved import prntvpt.dll!PTCloseProvider",
   "qasf_test": "AMD64 PE: unresolved import msdmo.dll!DMORegister",
   "qcap_test": "AMD64 PE: unresolved import msvfw32.dll!ICInstall",
-  "quartz_test": "AMD64 PE: unresolved import ddraw.dll!DirectDrawCreateEx",
+  "quartz_test": "AMD64 PE: unresolved import msdmo.dll!DMORegister",
   "qwave_test": "AMD64 PE: unresolved import qwave.dll!QOSCloseHandle",
   "rometadata_test": "AMD64 PE: unresolved import rometadata.dll!MetaDataGetDispenser",
   "rtworkq_test": "AMD64 PE: unresolved import rtworkq.dll!RtwqAllocateWorkQueue",
@@ -436,6 +437,11 @@
    "executed": 0,
    "failures": 0,
    "service": "advapi32.dll!GetServiceDisplayNameA"
+  },
+  "amstream_test:amstream": {
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
   },
   "apphelp_test:apphelp": {
    "state": "skipped",
@@ -809,15 +815,30 @@
    "executed": 0,
    "failures": 0
   },
+  "d3d8_test:device": {
+   "state": "failed",
+   "executed": 56870,
+   "failures": 95
+  },
+  "d3d8_test:stateblock": {
+   "state": "clean",
+   "executed": 9283,
+   "failures": 0
+  },
+  "d3d8_test:visual": {
+   "state": "failed",
+   "executed": 143658,
+   "failures": 22
+  },
   "d3d9_test:d3d9ex": {
    "state": "failed",
-   "executed": 2876,
-   "failures": 275
+   "executed": 2640,
+   "failures": 236
   },
   "d3d9_test:device": {
    "state": "failed",
-   "executed": 160603,
-   "failures": 1076
+   "executed": 160330,
+   "failures": 644
   },
   "d3d9_test:stateblock": {
    "state": "failed",
@@ -826,8 +847,8 @@
   },
   "d3d9_test:visual": {
    "state": "failed",
-   "executed": 207236,
-   "failures": 2149
+   "executed": 208201,
+   "failures": 1340
   },
   "d3dxof_test:d3dxof": {
    "state": "skipped",
@@ -863,15 +884,60 @@
    "failures": 0,
    "service": "dbghelp.dll!SymSrvGetFileIndexInfoW"
   },
-  "ddrawex_test:ddrawex": {
-   "state": "skipped",
-   "executed": 0,
+  "ddraw_test:d3d": {
+   "state": "clean",
+   "executed": 252,
    "failures": 0
   },
-  "ddrawex_test:surface": {
-   "state": "skipped",
-   "executed": 0,
+  "ddraw_test:ddraw1": {
+   "state": "failed",
+   "executed": 6350,
+   "failures": 102
+  },
+  "ddraw_test:ddraw2": {
+   "state": "failed",
+   "executed": 6664,
+   "failures": 111
+  },
+  "ddraw_test:ddraw4": {
+   "state": "failed",
+   "executed": 6908,
+   "failures": 111
+  },
+  "ddraw_test:ddraw7": {
+   "state": "failed",
+   "executed": 34741,
+   "failures": 173
+  },
+  "ddraw_test:ddrawmodes": {
+   "state": "clean",
+   "executed": 496,
    "failures": 0
+  },
+  "ddraw_test:dsurface": {
+   "state": "failed",
+   "executed": 1209,
+   "failures": 1
+  },
+  "ddraw_test:refcount": {
+   "state": "clean",
+   "executed": 69,
+   "failures": 0
+  },
+  "ddraw_test:visual": {
+   "state": "failed",
+   "executed": 255,
+   "failures": 1
+  },
+  "ddrawex_test:ddrawex": {
+   "state": "failed",
+   "executed": 12,
+   "failures": 1
+  },
+  "ddrawex_test:surface": {
+   "state": "failed",
+   "executed": 160,
+   "failures": 3
   },
   "directmanipulation_test:manipulation": {
    "state": "skipped",
