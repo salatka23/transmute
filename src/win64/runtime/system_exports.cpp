@@ -254,6 +254,7 @@ bool Runtime::system_export(Name library, Name name) {
     if (DirectWrite::supports(name)) return library == "dwrite.dll";
     if (Direct2D::supports(name)) return library == "d2d1.dll";
     if (GdiPlus::supports(name)) return library == "gdiplus.dll";
+    if (Graphics::direct3d9(name)) return library == "d3d9.dll";
     if (Graphics::supports(name))
         return library == (name.starts_with("CreateDXGIFactory") ? "dxgi.dll" : "d3d11.dll");
     return kernel;

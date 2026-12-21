@@ -1,6 +1,7 @@
 """Measures the opt-in Direct3D routes against the built-in one on both engines.
 
-The built-in route always runs. With MoltenVK and DXVK 1.10.3 fetched
+The built-in route always runs and must clear and present through its own
+Direct3D 9 and reach feature level 11_0 in Direct3D 11. With MoltenVK and DXVK 1.10.3 fetched
 (scripts/win64/fetch-moltenvk.sh, scripts/win64/fetch-dxvk.sh 1.10.3), DXVK's
 Direct3D 9 must clear and present to the hidden window once the two core
 features it enables but never uses on this path are pretended, and its
@@ -15,7 +16,8 @@ import sys
 import tempfile
 
 runner, fixture, scratch, moltenvk, dxvk, vkd3d = map(Path, sys.argv[1:])
-BUILTIN = (b"d3d9: unavailable\n"
+BUILTIN = (b"d3d9: adapters=0x00000001 create=0x00000000 clear=0x00000000 scene=0x00000000 "
+           b"present=0x00000000 pixel=0x0000ff00\n"
            b"d3d11: create=0x00000000 level=0x0000b000\n"
            b"d3d12: unavailable\n")
 PRETEND = "geometryShader,shaderCullDistance"
@@ -53,4 +55,4 @@ with tempfile.TemporaryDirectory(dir=scratch) as root:
             *_, d3d12 = run(engine, ["--d3d", f"dxvk={dxvk}", "--d3d", f"vkd3d={vkd3d}"], prefix, PRETEND)
             assert d3d12 == "d3d12: create=0x80070057", (engine, d3d12)
             measured.append(f"{engine}: vkd3d-proton still blocked")
-print("d3d probe: built-in d3d11 11_0 on both engines;", "; ".join(measured) or "DXVK not fetched")
+print("d3d probe: built-in d3d9 presented and d3d11 11_0 on both engines;", "; ".join(measured) or "DXVK not fetched")

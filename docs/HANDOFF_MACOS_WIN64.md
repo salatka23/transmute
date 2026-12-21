@@ -757,7 +757,7 @@ vkd3d-proton needs `VK_EXT_transform_feedback` before anything else, then DXVK's
 
 `win64_d3d_probe` runs `tests/win64/graphics/d3d_probe.c` on both engines. It records:
 
-- the built-in route (D3D11 at feature level 11_0, no D3D9 or D3D12);
+- the built-in route (D3D11 at feature level 11_0, D3D9 clearing and presenting green, no D3D12);
 - the DXVK 1.10.3 results above;
 - the vkd3d-proton blocker.
 
@@ -784,7 +784,7 @@ Alternating paired runs of `sample_defaults`, 9 pairs, fallback and interpreted 
 | Built-in | 73 ms | 62–95 ms |
 | DXVK 1.10.3 | 288 ms | 244–332 ms |
 
-The only thing DXVK runs that the built-in path cannot is **Direct3D 9**: there is no built-in `d3d9.dll`.
+Direct3D 9 now also has a built-in route; see [Direct3D 9 on Metal](#direct3d-9-on-metal-featd3d9).
 
 **Real programs** are blocked before graphics on this branch:
 
@@ -796,6 +796,45 @@ The only thing DXVK runs that the built-in path cannot is **Direct3D 9**: there 
 | DDNet 19.1 | `ktmw32.dll!CreateTransaction` |
 
 None reached a Vulkan call, so a real-program DXVK, vkd3d-proton or Vulkan comparison remains open after merging the compatibility branches.
+
+## Direct3D 9 on Metal (`feat/d3d9`)
+
+`d3d9.dll` is built in (`src/win64/graphics/d3d9.cpp`, `d3d9_shader.cpp`), written from the public D3D9 documentation and behavioural tests. It shares the Metal queue, presentation and statistics with the D3D11/DXGI path; `Graphics` creates it on first use and routes `D3D9.*` services and the `d3d9.dll` exports to it. `--d3d dxvk` still replaces it with DXVK's `d3d9.dll`.
+
+What works:
+
+- `Direct3DCreate9`/`Direct3DCreate9Ex`, one adapter with display modes, formats, caps, `CheckDeviceFormat`/`CheckDepthStencilMatch`, `Direct3DShaderValidatorCreate9` and the `D3DPERF_*` stubs.
+- Devices and `Ex` devices with windowed hidden-window presentation, additional swap chains, `Reset`/`ResetEx`, `Present`/`PresentEx`, `GetFrontBufferData`, gamma ramps, cursor and dialog-box stubs. Implicit swap chains, back buffers and auto depth surfaces follow the documented reference-count rules.
+- Vertex and index buffers (including `Lock` flags and `DrawPrimitiveUP`/`DrawIndexedPrimitiveUP`), FVF and vertex declarations, stream frequency instancing, all primitive types (fans are converted to indexed lists).
+- The fixed-function pipeline generated as MSL: transforms and RHW vertices, lighting with materials and up to eight lights, vertex fog, texture coordinate generation and transforms, eight texture stages with all `D3DTOP` operations, alpha test, user clip planes.
+- Shader model 1.1–3.0 vertex and pixel bytecode translated to MSL (`TRANSMUTE_D3D9_MSL=1` dumps it under `--trace`), including flow control, relative addressing, `def`/`defi`/`defb`, texture ops of ps 1.x.
+- 2D, cube and volume textures, surfaces, render targets, depth-stencil (D16/D24S8/D24X8/D32 and lockable D16/D32F), DXT1–5, YUY2/UYVY (system memory only), mip levels, `Lock`/`Unlock` with dirty regions, `UpdateSurface`, `UpdateTexture`, `StretchRect`, `ColorFill`, `GetRenderTargetData`, `GenerateMipSubLevels`, sampler and render states, scissor, blending, stencil, depth bias, colour write masks, sRGB, occlusion/event queries, state blocks (capture, apply, recording), private data.
+
+Fixtures, all passing on both engines:
+
+| Test | Checks |
+|---|---|
+| `win64_m6_d3d9` | 64x48: FFP RHW quad, managed texture fan, SM2 VS/PS with depth rejection and base vertex, texture modulate; `GetRenderTargetData` of all 3,072 pixels; 5 draws, 1 present, 0 live objects |
+| `win64_m6_d3d9_pipeline` | 128x128, 16 tiles: lighting, stencil, blending, alpha test, state blocks, cube and volume textures, SM3 loops and branches, ps 1.1, scissor, `MAXMIPLEVEL`, instancing, occlusion query (1,024 samples), render to texture, `ColorFill`+`StretchRect`, `UpdateTexture` |
+| `win64_m6_sdl_d3d9` | unmodified SDL 2.30.10 (`scripts/win64/fetch-sdl2.sh`, SHA-256 `eacb331e9ef8615f4d7039a55a83d192fb4983086b317592115bac16489b13f0`) with `SDL_RENDER_DRIVER=direct3d`: clear, fill, alpha-blended fill, scaled texture copy, `SDL_RenderReadPixels`; skipped (77) when SDL2 is not fetched |
+| `win64_d3d_probe` | the built-in D3D9 route clears and presents green |
+
+Wine `d3d9_test` (`scripts/win64/winetest.py build-d3d/transmute-win64 d3d9 -j2 --timeout 120`, JIT, `8e0ab8f1`): all four units run to completion, 385,453 checks, 3,516 failed, no crashes or timeouts.
+
+| Unit | Checks | Failed |
+|---|---:|---:|
+| d3d9ex | 2,876 | 275 |
+| stateblock | 14,738 | 16 |
+| device | 160,603 | 1,076 |
+| visual | 207,236 | 2,149 |
+
+Missing or known wrong:
+
+- `ddraw.dll` (Wine's `ddraw_test` stops at `ddraw.dll!DirectDrawCreate`), `d3d8.dll`, `d3dx9_*.dll`.
+- YUY2/UYVY and compressed volume textures sample as black; no V8U8/L6V5U5 bump mapping (`D3DTOP_BUMPENVMAP*`), point sprites and point size, table fog and some fog/vertex-shader combinations, N-patches, software vertex processing differences, multisampled render targets render single-sampled.
+- Managed-pool lock pointers are not laid out contiguously across levels and faces as Windows does.
+- Some `d3d9ex` resource creation pool/usage combinations return the wrong result.
+- Only windowed presentation to a hidden window has been tested; full-screen devices and display mode changes are not.
 
 ## Current blockers and next steps
 

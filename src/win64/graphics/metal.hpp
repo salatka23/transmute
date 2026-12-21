@@ -15,6 +15,8 @@ enum class Format {
     R8, Rg8, Rgba8, Bgra8, Rgba8Srgb, Bgra8Srgb, Rgb10A2,
     R16, Rg16, Rgba16, R16F, Rg16F, Rgba16F, R32F, Rg32F, Rgba32F, Depth32,
     R32U, R32I, Rgba8U, Rgba8I,
+    // Direct3D 9 additions. Depth32Stencil8 is a GPU-only depth/stencil plane.
+    Bgr10A2, Rg8Snorm, Rgba8Snorm, Rg16Snorm, Depth32Stencil8,
     Bc1, Bc1Srgb, Bc2, Bc2Srgb, Bc3, Bc3Srgb, Bc4, Bc4Signed,
     Bc5, Bc5Signed, Bc7, Bc7Srgb
 };
@@ -34,12 +36,13 @@ constexpr bool aligned(Format format, unsigned start, unsigned end, unsigned ext
 constexpr unsigned element_bytes(Format format) {
     switch (format) {
     case Format::R8: return 1;
-    case Format::Rg8: case Format::R16: case Format::R16F: return 2;
+    case Format::Rg8: case Format::R16: case Format::R16F: case Format::Rg8Snorm: return 2;
     case Format::Bc1: case Format::Bc1Srgb: case Format::Bc4: case Format::Bc4Signed:
     case Format::Rgba16: case Format::Rgba16F: case Format::Rg32F: return 8;
     case Format::Bc2: case Format::Bc2Srgb: case Format::Bc3: case Format::Bc3Srgb:
     case Format::Bc5: case Format::Bc5Signed: case Format::Bc7: case Format::Bc7Srgb:
     case Format::Rgba32F: return 16;
+    case Format::Depth32Stencil8: return 8;
     default: return 4;
     }
 }
@@ -50,6 +53,19 @@ struct Raster {
     Cull cull{Cull::Back};
     bool counter_clockwise{}, depth_clip{true}, scissor{};
     unsigned x{}, y{}, width{}, height{};
+    bool wireframe{};
+    float depth_bias{}, slope_bias{};
+};
+enum class Primitive { Points, Lines, LineStrip, Triangles, TriangleStrip };
+enum class StencilOp { Keep, Zero, Replace, IncrementClamp, DecrementClamp, Invert, IncrementWrap, DecrementWrap };
+struct StencilFace {
+    Compare compare{Compare::Always};
+    StencilOp fail{}, depth_fail{}, pass{};
+};
+struct Stencil {
+    bool enabled{};
+    StencilFace front, back;
+    std::uint8_t read_mask{0xff}, write_mask{0xff}, reference{};
 };
 class Texture;
 using Image = std::shared_ptr<Texture>;
@@ -75,13 +91,16 @@ struct Blend {
 };
 enum class VertexFormat {
     Float, Float2, Float3, Float4, Half2, Half4,
-    UNorm8x4, SNorm8x4, UNorm16x2, SNorm16x2, UNorm16x4, SNorm16x4
+    UNorm8x4, SNorm8x4, UNorm16x2, SNorm16x2, UNorm16x4, SNorm16x4,
+    // Direct3D 9: D3DCOLOR is BGRA in memory; integer forms reach the
+    // shader as integers and are converted there.
+    Color, UInt8x4, Int16x2, Int16x4, SNorm10x3
 };
 constexpr unsigned vertex_width(VertexFormat format) {
     switch (format) {
     case VertexFormat::Float4: return 16;
     case VertexFormat::Float3: return 12;
-    case VertexFormat::Float2: case VertexFormat::Half4:
+    case VertexFormat::Float2: case VertexFormat::Half4: case VertexFormat::Int16x4:
     case VertexFormat::UNorm16x4: case VertexFormat::SNorm16x4: return 8;
     default: return 4;
     }
@@ -117,6 +136,13 @@ struct DrawResources {
     Vertices indices, indirect;
     unsigned index_offset{}, index_size{}, indirect_offset{};
     std::int32_t base_vertex{};
+    Primitive primitive{Primitive::Triangles};
+    Stencil stencil;
+    // Direct3D 9 pixel samplers 8..15, bound at the same Metal indices.
+    std::array<Image,8> high_textures{};
+    std::array<Sampling,8> high_samplers{};
+    // False keeps an attached depth plane (for stencil) but skips the test.
+    bool depth_test{true};
 };
 struct StorageBinding {
     Vertices buffer;
@@ -156,6 +182,21 @@ public:
     std::uint64_t generate_mips(const Image& image);
     std::uint64_t clear(const Image& image, const std::array<float, 4>& rgba);
     std::uint64_t clear_depth(const Image& image, float value);
+    // Clears any of color, depth and stencil inside a rectangle, leaving
+    // the rest of each attachment intact. Either image may be empty.
+    std::uint64_t clear_rect(const Image& color, const Image& depth, unsigned x, unsigned y,
+                             unsigned width, unsigned height, const std::array<float,4>& rgba,
+                             bool clear_color, std::optional<float> depth_value,
+                             std::optional<std::uint8_t> stencil_value);
+    // A view whose components read the given sources: 0..3 = r,g,b,a,
+    // 4 = zero, 5 = one.
+    Image swizzle(const Image& image, std::array<std::uint8_t,4> sources);
+    // Shared-storage 3D texture and its whole-level transfers.
+    Image volume(unsigned width, unsigned height, unsigned depth, Format format, unsigned levels = 1);
+    void upload_volume(const Image& image, unsigned level, std::span<const std::byte> source,
+                       std::size_t row_pitch, std::size_t slice_pitch);
+    void read_volume(const Image& image, unsigned level, std::span<std::byte> destination,
+                     std::size_t row_pitch, std::size_t slice_pitch);
     std::uint64_t copy(const Image& dst, const Image& src);
     std::uint64_t copy_region(const Image& dst, ImageOrigin to, const Image& src, ImageOrigin from,
                               unsigned width, unsigned height);

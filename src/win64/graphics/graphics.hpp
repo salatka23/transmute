@@ -39,6 +39,8 @@ public:
     using Present = std::function<bool(Va, unsigned&, unsigned&, bool, std::span<const std::byte>)>;
     void bind_present(Present present);
     static bool supports(std::string_view name);
+    // Exports owned by d3d9.dll rather than d3d11.dll or dxgi.dll.
+    static bool direct3d9(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
     GraphicsStats statistics() const;
 

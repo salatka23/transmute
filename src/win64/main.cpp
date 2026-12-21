@@ -321,7 +321,7 @@ int run(int argc, char** argv) {
                          "                     numeric/localhost names, one loopback adapter, no HTTP\n"
                          "  --network host     guest sockets, DNS, adapters and WinINet/WinHTTP use the\n"
                          "                     macOS network stack\n"
-                         "  --d3d builtin      (default) built-in Direct3D 11/DXGI on Metal\n"
+                         "  --d3d builtin      (default) built-in Direct3D 9/11 and DXGI on Metal\n"
                          "  --d3d dxvk[=DIR]   load DXVK's d3d9/d3d10core/d3d11/dxgi(/d3d8) from DIR over\n"
                          "                     vulkan-1.dll and MoltenVK (scripts/win64/fetch-dxvk.sh)\n"
                          "  --d3d vkd3d[=DIR]  load vkd3d-proton's d3d12/d3d12core from DIR, with DXVK's\n"
