@@ -780,6 +780,8 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         c.error(10047); // WSAEAFNOSUPPORT
         return ~Va{} >> 32;
     }
+    if (name == "WSAGetOverlappedResult" && system_services_.owns_socket(c.arg(0)))
+        return system_services_.socket_handle(name,c).value_or(0);
     if (name == "WSAGetOverlappedResult") {
         if (c.arg(4)) memory_.write<unsigned>(c.arg(4),0);
         const std::array<Va,4> args{c.arg(0),c.arg(1),c.arg(2),c.arg(3)};

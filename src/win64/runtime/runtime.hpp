@@ -57,6 +57,9 @@ struct Launch {
     std::vector<std::string> arguments, environment;
     std::string command_line, cwd;
     bool trace{}, cache{}, wait_children{}, show_window{};
+    // Private keeps Winsock inside this process; Host uses macOS sockets,
+    // the system resolver and real interfaces (`--network host`).
+    Network network = Network::Private;
     // Set when this launch creates the prefix directory. A new prefix gets
     // the standard Windows folders; an existing prefix is never changed.
     bool new_prefix{};
@@ -121,7 +124,7 @@ private:
     crt::Time crt_time_{vm_,crt_locale_};
     crt::Signals signals_{vm_};
     StlSync stl_sync_{memory_,vm_};
-    SystemServices system_services_{files_,vm_};
+    SystemServices system_services_{files_,vm_,memory_,options_.network};
     Multimedia multimedia_;
     LibraryPaths library_paths_{files_};
     VersionApi version_{files_};

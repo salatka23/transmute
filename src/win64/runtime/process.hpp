@@ -35,6 +35,8 @@ public:
     ProcessApi(const ProcessApi&) = delete;
     ProcessApi& operator=(const ProcessApi&) = delete;
 
+    // Children of a `--network host` process use the host network too.
+    void inherit_network(bool host);
     static std::uint32_t current_id();
     static std::uint32_t parent_id();
     struct ChildInfo { std::uint32_t id; std::u16string path; bool primary_active; };

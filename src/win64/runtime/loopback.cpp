@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -209,11 +211,23 @@ struct Datagrams {
     }
 };
 
+// WSAEventSelect state: recorded events wait for WSAEnumNetworkEvents;
+// reported events stay quiet until the matching call re-enables them.
+struct Selection {
+    Va event{};
+    std::function<void()> signal;
+    Dword mask{}, recorded{}, reported{};
+    std::array<Int,10> codes{};
+};
+constexpr Dword fd_read = 1, fd_write = 2, fd_accept = 8, fd_connect = 16, fd_close = 32;
+
 struct Socket {
     explicit Socket(bool message) { if (message) datagrams.emplace(); }
 
     Word port{};
-    bool nonblocking{}, accepted{};
+    bool nonblocking{}, accepted{}, reuse{}, keepalive{}, nodelay{}, broadcast{}, connect_pending{};
+    Dword receive_timeout{}, send_timeout{}, linger{};
+    Selection selection;
     unsigned connection_error{};
     std::size_t backlog{};
     std::deque<std::shared_ptr<Connection>> pending;
@@ -235,6 +249,45 @@ struct Loopback::Impl {
     Va next{0xe0000}, generation{};
     Word ephemeral{49152};
     bool stopping{};
+    std::function<std::function<void()>(Va)> signal_event;
+    std::function<void(Va)> reset_event;
+
+    void record(Socket& s, Dword bit, unsigned code = 0) {
+        auto& e = s.selection;
+        if (!(e.mask & bit) || (e.reported & bit)) return;
+        e.recorded |= bit;
+        e.reported |= bit;
+        e.codes[std::countr_zero(bit)] = Int(code);
+        if (e.signal) e.signal();
+    }
+
+    // Post every network event whose condition now holds.
+    void update_events() {
+        for (auto& [_,s] : sockets) {
+            if (!s.selection.mask) continue;
+            if (s.connect_pending) {
+                s.connect_pending = false;
+                record(s,fd_connect,s.connection_error);
+            }
+            if (s.backlog) {
+                if (!s.pending.empty()) record(s,fd_accept);
+                continue;
+            }
+            if (s.datagrams) {
+                if (!s.datagrams->inbox.empty()) record(s,fd_read);
+                if (s.port && ready(s,1)) record(s,fd_write);
+                continue;
+            }
+            if (!s.connection) continue;
+            const auto& in = s.incoming();
+            if (!in.bytes.empty()) record(s,fd_read);
+            else if (s.connection->aborted) record(s,fd_close,connection_reset);
+            else if (in.eof) record(s,fd_close);
+            if (ready(s,1)) record(s,fd_write);
+        }
+    }
+
+    void reenable(Socket& s, Dword bits) { s.selection.reported &= ~bits; }
 
     Socket& get(Va token) {
         const auto it = sockets.find(token);
@@ -304,7 +357,11 @@ struct Loopback::Impl {
         auto* listener = owner(port,false);
         if (!listener || !listener->backlog || listener->pending.size() >= listener->backlog) {
             if (!s.nonblocking) throw Failure{refused};
+            // The attempt binds the socket implicitly, as on Windows, so
+            // getsockname succeeds while the failure is reported.
+            if (!s.port) s.port = choose_port(false);
             s.connection_error = refused;
+            s.connect_pending = true;
             changed.notify_all();
             throw Failure{would_block};
         }
@@ -317,6 +374,7 @@ struct Loopback::Impl {
         s.port = link->client_port;
         s.connection = link;
         s.connection_error = 0;
+        s.connect_pending = true;
         changed.notify_all();
         // Completion (including failure above) is observable immediately
         // via select and SO_ERROR, without scheduling a transport worker.
@@ -327,14 +385,21 @@ struct Loopback::Impl {
     // Only the namespace mutex is held here. No guest memory lock, pointer
     // into the VM or reference to a socket is needed across a wait. A close
     // invalidates the handle and final cleanup cancels the entire generation.
+    // A nonzero `timeout` (SO_RCVTIMEO/SO_SNDTIMEO, ms) fails with WSAETIMEDOUT.
     template<class Predicate>
-    Socket& await(Lock& lock, Va token, Predicate ready) {
+    Socket& await(Lock& lock, Va token, Predicate ready, Dword timeout = 0) {
         const auto start = generation;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
         for (;;) {
             auto& s = get(token);
             if (ready(s)) return s;
             if (s.nonblocking) throw Failure{would_block};
-            changed.wait(lock);
+            if (!timeout) changed.wait(lock);
+            else if (changed.wait_until(lock,deadline) == std::cv_status::timeout) {
+                auto& again = get(token);
+                if (ready(again)) return again;
+                throw Failure{10060}; // WSAETIMEDOUT
+            }
             if (stopping || start != generation) throw Failure{interrupted};
         }
     }
@@ -344,12 +409,24 @@ struct Loopback::Impl {
         if (get(token).datagrams) throw Failure{unsupported};
         if (!get(token).backlog) throw Failure{invalid};
         if (address) check_address(c,address,length);
+        reenable(get(token),fd_accept);
         auto& listener = await(lock,token,[](const Socket& s) { return !s.pending.empty(); });
         const auto child = allocate();
         auto& s = get(child);
-        s.port = listener.port;
+        auto& owner = get(token);
+        s.port = owner.port;
         s.accepted = true;
-        s.nonblocking = listener.nonblocking;
+        s.nonblocking = owner.nonblocking;
+        s.receive_timeout = owner.receive_timeout;
+        s.send_timeout = owner.send_timeout;
+        // An accepted socket inherits the listener's WSAEventSelect registration.
+        if (owner.selection.mask && signal_event) {
+            s.selection.event = owner.selection.event;
+            s.selection.mask = owner.selection.mask;
+            s.selection.signal = signal_event(owner.selection.event);
+        }
+        auto& listener_ref = owner;
+        (void)listener;
         s.connection = listener.pending.front();
         try {
             if (address) output_address(c,address,length,s.connection->client_port);
@@ -357,7 +434,7 @@ struct Loopback::Impl {
             sockets.erase(child);
             throw;
         }
-        listener.pending.pop_front();
+        listener_ref.pending.pop_front();
         --queued;
         return child;
     }
@@ -478,7 +555,7 @@ struct Loopback::Impl {
         if (limit && !transfer) transfer = std::make_unique<std::byte[]>(byte_limit);
         if (!writable(get(token)) && !get(token).nonblocking)
             buffers.gather(c.memory,transfer.get(),limit);
-        auto& out = await(lock,token,writable).outgoing().bytes;
+        auto& out = await(lock,token,writable,get(token).send_timeout).outgoing().bytes;
         const auto size = std::min(limit,byte_limit - out.size());
         if (!size) return buffers.complete(c.memory,0);
         // A short vectored write still validates later spans within the
@@ -507,7 +584,7 @@ struct Loopback::Impl {
             if (s.datagrams->receive_closed) throw Failure{shut_down};
             if (!index && s.datagrams->disconnected) throw Failure{not_connected};
             return !s.datagrams->inbox.empty();
-        }).datagrams;
+        },get(token).receive_timeout).datagrams;
         const auto& packet = d.inbox.front();
         const auto size = packet.bytes.size();
         const auto count = std::min(size,buffers.length);
@@ -545,7 +622,7 @@ struct Loopback::Impl {
             if (s.connection->aborted) throw Failure{connection_reset};
             if ((flags & wait_all) && s.nonblocking) throw Failure{unsupported};
             return s.incoming().eof || s.incoming().bytes.size() >= ((flags & wait_all) ? size : 1);
-        }).incoming().bytes;
+        },get(token).receive_timeout).incoming().bytes;
         const auto count = std::min(size,in.size());
         if (!count) return buffers.complete(c.memory,0);
         // A nonempty queue always has the transfer buffer allocated by send.
@@ -577,15 +654,182 @@ struct Loopback::Impl {
         }
     }
 
+    // Options with private-namespace meaning. Buffer sizes stay fixed (the
+    // namespace has a byte budget), so the values are accepted and ignored.
+    Va set_option(Socket& s, Call& c) {
+        const auto level = Dword(c.arg(1)), option = Dword(c.arg(2));
+        const auto value = c.arg(3);
+        const auto length = Int(c.arg(4));
+        auto integer = [&](int minimum = 4) -> Dword {
+            if (!value || length < minimum) throw Failure{fault};
+            Dword v = 0;
+            c.memory.read(value,&v,std::min<std::size_t>(std::size_t(length),4));
+            if (length < 4) v &= (1u << (8 * length)) - 1;
+            return v;
+        };
+        if (level == 0xffff) {
+            switch (option) {
+            case 0x0004: s.reuse = integer(1) != 0; return 0;        // SO_REUSEADDR
+            case 0xfffffffb: integer(1); return 0;                   // SO_EXCLUSIVEADDRUSE
+            case 0x0008: s.keepalive = integer(1) != 0; return 0;    // SO_KEEPALIVE
+            case 0x0020:                                             // SO_BROADCAST
+                if (!s.datagrams) throw Failure{no_option};
+                s.broadcast = integer(1) != 0;
+                return 0;
+            case 0x0080: {                                           // SO_LINGER
+                if (!value || length < 4) throw Failure{fault};
+                s.linger = c.memory.read<Dword>(value);
+                return 0;
+            }
+            case 0xffffff7f: integer(1); return 0;                   // SO_DONTLINGER
+            case 0x1001: case 0x1002: integer(); return 0;           // SO_SNDBUF, SO_RCVBUF
+            case 0x1005: s.send_timeout = integer(); return 0;       // SO_SNDTIMEO
+            case 0x1006: s.receive_timeout = integer(); return 0;    // SO_RCVTIMEO
+            case 0x700b: case 0x7010: return 0;                      // SO_UPDATE_*_CONTEXT
+            }
+            throw Failure{no_option};
+        }
+        if (level == tcp) {
+            if (s.datagrams) throw Failure{no_option};
+            if (option == 1) { s.nodelay = integer(1) != 0; return 0; } // TCP_NODELAY
+            if (option == 3 || option == 16 || option == 17) { integer(); return 0; } // keepalive timing
+            throw Failure{no_option};
+        }
+        if (level == 0) { // IPPROTO_IP
+            if (option == 3 || option == 4) { integer(); return 0; } // IP_TOS, IP_TTL
+            throw Failure{no_option};
+        }
+        throw Failure{invalid}; // no IPv6 or other levels in the private namespace
+    }
+
+    Va event_select(Socket& s, Call& c) {
+        const auto event = c.arg(1);
+        const auto mask = Dword(c.arg(2)) & 0x3ff;
+        s.selection = {};
+        if (event && mask) {
+            if (!signal_event) throw Failure{invalid};
+            s.selection.signal = signal_event(event);
+            if (!s.selection.signal) throw Failure{invalid};
+            s.selection.event = event;
+            s.selection.mask = mask;
+            s.nonblocking = true;
+        }
+        return 0;
+    }
+
+    Va enumerate_events(Socket& s, Call& c) {
+        const auto event = c.arg(1), output = c.arg(2);
+        if (!output) throw Failure{fault};
+        struct Record { Int events; std::array<Int,10> codes; };
+        static_assert(sizeof(Record) == 44);
+        c.memory.write(output,Record{Int(s.selection.recorded),s.selection.codes});
+        s.selection.recorded = 0;
+        s.selection.codes = {};
+        if (event && reset_event) reset_event(event);
+        return 0;
+    }
+
+    Va wsa_ioctl(Va token, Socket& s, Call& c) {
+        const auto code = Dword(c.arg(1));
+        const auto input = c.arg(2), output = c.arg(4), returned = c.arg(6);
+        const auto input_size = Dword(c.arg(3)), output_size = Dword(c.arg(5));
+        if (c.arg(7) || c.arg(8)) throw Failure{unsupported}; // no overlapped I/O here
+        auto reply = [&](const void* data, Dword size) -> Va {
+            if (size && (!output || output_size < size)) throw Failure{fault};
+            if (size) c.memory.write(output,data,size);
+            if (returned) c.memory.write<Dword>(returned,size);
+            return 0;
+        };
+        switch (code) {
+        case 0x8004667e: // FIONBIO
+            if (!input || input_size < 4) throw Failure{fault};
+            if (!c.memory.read<Dword>(input) && s.selection.mask) throw Failure{invalid};
+            s.nonblocking = c.memory.read<Dword>(input) != 0;
+            changed.notify_all();
+            return reply(nullptr,0);
+        case 0x4004667f: { // FIONREAD
+            const Dword bytes = Dword(s.datagrams ? s.datagrams->bytes : s.connection ? s.incoming().bytes.size() : 0);
+            return reply(&bytes,4);
+        }
+        case 0x48000022: { // SIO_BASE_HANDLE
+            const Va base = token;
+            return reply(&base,8);
+        }
+        case 0x98000004: case 0x9800000c: case 0x9800000f: case 0x98000010: // keepalive, UDP resets, fast path
+            return reply(nullptr,0);
+        default: throw Failure{unsupported};
+        }
+    }
+
+    // WSAPOLLFD: SOCKET, events, revents. Readiness comes from select's rules.
+    Va poll(Lock& lock, Call& c) {
+        const auto array = c.arg(0);
+        const auto count = Dword(c.arg(1));
+        const auto timeout = Int(c.arg(2));
+        struct Entry { Va fd; std::int16_t events, revents; std::uint32_t padding; };
+        static_assert(sizeof(Entry) == 16);
+        if (!array) throw Failure{fault};
+        if (!count || count > endpoint_limit) throw Failure{invalid};
+        std::vector<Entry> entries(count);
+        c.memory.read(array,entries.data(),count * sizeof(Entry));
+        c.memory.check_write(array,count * sizeof(Entry));
+        constexpr std::int16_t rdnorm = 0x100, rdband = 0x200, pri = 0x400, wrnorm = 0x10, wrband = 0x20,
+            err = 1, hup = 2, nval = 4;
+        for (const auto& e : entries)
+            if (e.events & ~(rdnorm | rdband | pri | wrnorm | wrband)) throw Failure{invalid};
+        const auto start = generation;
+        Va total{};
+        const auto check = [&] {
+            if (stopping || start != generation) throw Failure{interrupted};
+            total = 0;
+            for (auto& e : entries) {
+                e.revents = 0;
+                const auto it = sockets.find(e.fd);
+                if (it == sockets.end()) e.revents = nval;
+                else {
+                    auto& s = it->second;
+                    if (s.connection_error) e.revents |= err;
+                    if (ready(s,0)) e.revents |= std::int16_t(e.events & rdnorm);
+                    if (ready(s,1)) e.revents |= std::int16_t(e.events & wrnorm);
+                    if (s.connection && !s.backlog) {
+                        const auto& in = s.incoming();
+                        if (s.connection->aborted) e.revents |= hup;
+                        else if (in.eof && in.bytes.empty()) e.revents |= hup;
+                    }
+                }
+                if (e.revents) ++total;
+            }
+            return total != 0;
+        };
+        if (timeout < 0) changed.wait(lock,check);
+        else if (!timeout) check();
+        else changed.wait_for(lock,std::chrono::milliseconds(timeout),check);
+        c.memory.write(array,entries.data(),count * sizeof(Entry));
+        return total;
+    }
+
     Va option(Socket& s, Call& c) {
         const auto address = c.arg(3), length = c.arg(4);
         const auto option = Dword(c.arg(2));
-        if (Dword(c.arg(1)) != 0xffff) throw Failure{no_option}; // SOL_SOCKET
         Dword value;
+        const auto level = Dword(c.arg(1));
+        if (level == tcp && option == 1 && !s.datagrams) { // TCP_NODELAY
+            value = s.nodelay;
+            if (!address || !length || c.memory.read<Int>(length) < 1) throw Failure{fault};
+            c.memory.check_write(length,sizeof(Int));
+            c.memory.write(address,value);
+            c.memory.write<Int>(length,sizeof(Dword));
+            return 0;
+        }
+        if (level != 0xffff) throw Failure{no_option}; // SOL_SOCKET
         switch (option) {
         case 2: value = s.backlog != 0; break; // SO_ACCEPTCONN
         case 0x1001: case 0x1002: value = byte_limit; break; // SO_SNDBUF, SO_RCVBUF
         case 0x1007: value = s.connection_error; break; // SO_ERROR
+        case 0x0004: value = s.reuse; break; // SO_REUSEADDR
+        case 0x0008: value = s.keepalive; break; // SO_KEEPALIVE
+        case 0x1005: value = s.send_timeout; break; // SO_SNDTIMEO
+        case 0x1006: value = s.receive_timeout; break; // SO_RCVTIMEO
         case 0x1008: value = s.datagrams ? datagram : stream; break; // SO_TYPE
         case 0x2003: // SO_MAX_MSG_SIZE
             if (!s.datagrams) throw Failure{no_option};
@@ -659,13 +903,29 @@ struct Loopback::Impl {
     Va dispatch(Name name, Call& c) {
         Lock lock(mutex);
         if (stopping) throw Failure{interrupted};
+        // Every state change happens in a call. Post network events after it.
+        struct Events {
+            Impl& impl;
+            ~Events() { impl.update_events(); }
+        } events{*this};
         if (name == "socket" || name == "WSASocketA" || name == "WSASocketW") return create(name,c);
-        if (name == "accept") return accept(lock,c);
-        if (name == "send" || name == "sendto" || name == "WSASend" || name == "WSASendTo")
-            return send(lock,name,c);
-        if (name == "recv" || name == "recvfrom" || name == "WSARecv" || name == "WSARecvFrom")
+        if (name == "accept" || name == "WSAAccept") {
+            if (name == "WSAAccept" && c.arg(3)) throw Failure{unsupported}; // condition callback
+            return accept(lock,c);
+        }
+        if (name == "send" || name == "sendto" || name == "WSASend" || name == "WSASendTo") {
+            try { return send(lock,name,c); }
+            catch (Failure f) {
+                if (f.code == would_block && sockets.contains(c.arg(0))) reenable(get(c.arg(0)),fd_write);
+                throw;
+            }
+        }
+        if (name == "recv" || name == "recvfrom" || name == "WSARecv" || name == "WSARecvFrom") {
+            if (sockets.contains(c.arg(0))) reenable(get(c.arg(0)),fd_read);
             return receive(lock,name,c);
+        }
         if (name == "select") return select(lock,c);
+        if (name == "WSAPoll") return poll(lock,c);
         if (name == "__WSAFDIsSet") {
             DescriptorSet set;
             set.load(c.memory,c.arg(1),false);
@@ -694,7 +954,14 @@ struct Loopback::Impl {
             changed.notify_all();
             return 0;
         }
-        if (name == "connect") return connect(s,c);
+        if (name == "connect" || name == "WSAConnect") {
+            if (name == "WSAConnect" && (c.arg(3) || c.arg(4))) throw Failure{unsupported};
+            return connect(s,c);
+        }
+        if (name == "setsockopt") return set_option(s,c);
+        if (name == "WSAEventSelect") return event_select(s,c);
+        if (name == "WSAEnumNetworkEvents") return enumerate_events(s,c);
+        if (name == "WSAIoctl") return wsa_ioctl(token,s,c);
         if (name == "shutdown") return shutdown(s,Dword(c.arg(1)));
         if (name == "ioctlsocket") return ioctl(s,c);
         if (name == "getsockopt") return option(s,c);
@@ -721,7 +988,8 @@ Loopback::~Loopback() = default;
 bool Loopback::supports(Name name) {
     constexpr Name names[]{"socket","WSASocketA","WSASocketW","bind","listen","connect","accept",
         "closesocket","send","recv","sendto","recvfrom","WSASend","WSARecv","WSASendTo","WSARecvFrom",
-        "shutdown","getsockname","getpeername","ioctlsocket","select","__WSAFDIsSet","getsockopt"};
+        "shutdown","getsockname","getpeername","ioctlsocket","select","__WSAFDIsSet","getsockopt",
+        "setsockopt","WSAPoll","WSAEventSelect","WSAEnumNetworkEvents","WSAIoctl","WSAConnect","WSAAccept"};
     return std::ranges::find(names,name) != std::end(names);
 }
 
@@ -732,6 +1000,17 @@ std::optional<Va> Loopback::dispatch(Name name, Call& c) {
     catch (const MemoryFault&) { c.error(fault); }
     catch (const std::bad_alloc&) { c.error(no_buffers); }
     return name == "__WSAFDIsSet" ? 0 : UINT64_MAX;
+}
+
+bool Loopback::owns(Va handle) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->sockets.contains(handle);
+}
+
+void Loopback::bind_events(std::function<std::function<void()>(Va)> signal, std::function<void(Va)> reset) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->signal_event = std::move(signal);
+    impl_->reset_event = std::move(reset);
 }
 
 void Loopback::request_stop() {
