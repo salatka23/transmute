@@ -126,6 +126,9 @@ bool Runtime::system_export(Name library, Name name) {
     if (library=="shfolder.dll") return name=="SHGetFolderPathW" || name=="SHGetFolderPathA";
     const bool kernel = library == "kernel32.dll" || library == "kernelbase.dll";
     const bool crt = library == "msvcrt.dll" || library == "msvcr120.dll" || library == "ucrtbase.dll";
+    // x64 kernel32 forwards __chkstk to ntdll. Compilers that link against
+    // the system import libraries call it for frames larger than a page.
+    if (name == "__chkstk") return kernel || library == "ntdll.dll";
     if (name.starts_with("__stdio_common_")) return library=="ucrtbase.dll" && Streams::supports(name);
     if (crt && (name=="srand" || name=="rand")) return true;
     if (library=="msvcrt.dll") {

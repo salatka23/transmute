@@ -504,6 +504,24 @@ foreach(mode interp jit)
     set_tests_properties(win64_survey_${mode} PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
 endforeach()
 
+# Wine's conformance tests, built as black-box programs by scripts/win64/fetch-winetest.sh.
+# The default entry runs the baseline's quick subset; both fail only on regressions.
+set(WIN64_WINETEST_BIN "${PROJECT_SOURCE_DIR}/artifacts/win64/winetest/bin" CACHE PATH
+    "Wine test programs from scripts/win64/fetch-winetest.sh")
+set(winetest_command "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/scripts/win64/winetest.py"
+    "$<TARGET_FILE:transmute-win64>" --bin "${WIN64_WINETEST_BIN}"
+    --compare "${PROJECT_SOURCE_DIR}/tests/win64/winetest/baseline.json")
+add_test(NAME win64_winetest COMMAND ${winetest_command} --quick --timeout 60)
+set_tests_properties(win64_winetest PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS winetest)
+option(WIN64_WINETEST_FULL "Register the full Wine conformance run (label winetest-full, about five minutes with four workers)" OFF)
+set(WIN64_WINETEST_JOBS 4 CACHE STRING "Parallel units for win64_winetest_full")
+if(WIN64_WINETEST_FULL)
+    add_test(NAME win64_winetest_full COMMAND ${winetest_command} -j "${WIN64_WINETEST_JOBS}"
+        --json "${CMAKE_CURRENT_BINARY_DIR}/winetest-results.json")
+    set_tests_properties(win64_winetest_full PROPERTIES TIMEOUT 14400 SKIP_RETURN_CODE 77
+        LABELS winetest-full RUN_SERIAL TRUE)
+endif()
+
 set(WIN64_NATIVE_RG "" CACHE FILEPATH "Optional ARM64 ripgrep 16.0.0 for paired application checks")
 if(WIN64_NATIVE_RG)
     add_test(NAME win64_ripgrep_pairs_check COMMAND "${Python3_EXECUTABLE}" -B

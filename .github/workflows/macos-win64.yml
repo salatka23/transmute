@@ -4,7 +4,8 @@
 # unit tests, the owned freestanding PE fixtures (built with the pinned LLVM 21.1.8 release from
 # scripts/win64/bootstrap-llvm.sh), the owned C# programs (pinned Mono compiler from
 # scripts/win64/bootstrap-mcs.sh) and the compatibility survey of unmodified third-party programs
-# (scripts/win64/fetch-survey.sh pins each official release by SHA-256).
+# (scripts/win64/fetch-survey.sh pins each official release by SHA-256) and the quick subset of
+# Wine's conformance tests (scripts/win64/fetch-winetest.sh builds them from a pinned Wine release).
 #
 # Downloaded tools and programs live only in the runner's ignored artifacts/ directory and its
 # cache; nothing third-party is committed or uploaded. Tests never show a window. Tests whose
@@ -45,6 +46,12 @@ jobs:
           path: artifacts/win64/survey
           key: win64-survey-${{ hashFiles('scripts/win64/fetch-survey.sh') }}
 
+      - name: Cache Wine test programs
+        uses: actions/cache@v4
+        with:
+          path: artifacts/win64/winetest/bin
+          key: win64-winetest-${{ hashFiles('scripts/win64/fetch-winetest.sh', 'tests/win64/winetest/baseline.json') }}
+
       - name: Install tools
         run: |
           brew list ninja >/dev/null 2>&1 || brew install ninja
@@ -53,6 +60,12 @@ jobs:
 
       - name: Fetch survey programs (official releases, pinned SHA-256)
         run: ./scripts/win64/fetch-survey.sh
+
+      - name: Build Wine test programs (pinned Wine source release, quick subset only)
+        run: |
+          test -f artifacts/win64/winetest/bin/.complete ||
+            WINETEST_JOBS="$(sysctl -n hw.ncpu)" ./scripts/win64/fetch-winetest.sh \
+              $(python3 -B scripts/win64/winetest.py --quick-dlls tests/win64/winetest/baseline.json)
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSMUTE_DARWIN_WIN64=ON

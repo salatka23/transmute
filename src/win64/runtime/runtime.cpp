@@ -393,6 +393,12 @@ void Runtime::dispatch(GuestThread& t) {
         memory_.read<Va>(t.cpu.gpr[Rsp]));
     if (service.unavailable)
         throw std::runtime_error("unimplemented Win64 service " + service.library + "!" + name);
+    // __chkstk(RAX = frame size) must preserve every register. Guest stacks
+    // are committed eagerly, so there are no pages to probe.
+    if (name == "__chkstk") {
+        t.complete(t.cpu.gpr[Rax]);
+        return;
+    }
     const auto narrow_arguments = narrow_alias(t, service);
     // Winsock event objects are kernel events with the same wait results.
     if (name == "WSACreateEvent") {
