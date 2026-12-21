@@ -488,6 +488,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && fiber_export(service.library,name)) result = fiber_api(name,call,t);
     if (!result && compat_export(service.library,name)) result = compat_api(name,call,t);
     if (!result && profile_export(service.library,name)) result = profile_api(name,call);
+    if (!result && security_export(service.library,name)) result = security_api(name,call);
     if (!result && shell_exec_export(service.library,name)) result = shell_exec_api(name,call);
     if (!result && service.library == Gl::owner(name)) result = gl_.dispatch(name,call,t.cpu.gs_base);
     if (!result && SystemServices::supports(name)) result = system_services_.dispatch(service.library,name,call,t.cpu.gs_base);

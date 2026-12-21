@@ -259,6 +259,8 @@ private:
     Va atom_api(std::string_view name, Call& call);
     static bool profile_export(std::string_view library, std::string_view name);
     std::optional<Va> profile_api(std::string_view name, Call& call);
+    static bool security_export(std::string_view library, std::string_view name);
+    std::optional<Va> security_api(std::string_view name, Call& call);
     Va register_service(std::string_view library, std::string_view name, bool unavailable = false);
     void dispatch(GuestThread& thread);
     std::optional<Va> system_api(std::string_view name, Call& call, GuestThread& thread);

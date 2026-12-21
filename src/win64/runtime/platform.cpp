@@ -2,12 +2,14 @@
 #include "win64/runtime/locale.hpp"
 #include "win64/x64/features.hpp"
 #include "win64/runtime/vm.hpp"
+#include "win64/runtime/sids.hpp"
 #include "win64/abi/call.hpp"
 #include "win64/host/darwin/metrics.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
@@ -458,6 +460,49 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
                 m.write(p,std::array<Va,2>{p+16,0x20});
                 m.write(p+16,std::array<std::uint8_t,8>{1,1,0,0,0,0,0,16});
                 m.write<unsigned>(p+24,8192);
+                return 1;
+            }
+            const auto cls = static_cast<unsigned>(c.arg(1));
+            const auto out = c.arg(2);
+            const auto capacity = static_cast<unsigned>(c.arg(3));
+            // A fixed-size header followed by SIDs. Pointers refer into
+            // the caller's buffer, as on Windows.
+            auto sids_result = [&](unsigned header, std::vector<std::vector<std::uint8_t>> list,
+                                   auto&& fill) -> Va {
+                unsigned size = header;
+                for (const auto& sid : list) size += static_cast<unsigned>(sid.size());
+                m.write<unsigned>(c.arg(4),size);
+                if (capacity < size || !out) return fail(122);
+                Va at = out+header;
+                std::vector<Va> places;
+                for (const auto& sid : list) {
+                    m.write(at,sid.data(),sid.size());
+                    places.push_back(at);
+                    at += sid.size();
+                }
+                fill(places);
+                return 1;
+            };
+            const std::vector<std::uint8_t> user(sids::user.begin(),sids::user.end());
+            const std::vector<std::uint8_t> none(sids::none.begin(),sids::none.end());
+            if (cls == 1) // TokenUser: SID_AND_ATTRIBUTES
+                return sids_result(16,{user},[&](auto& p) { m.write(out,std::array<Va,2>{p[0],0}); });
+            if (cls == 4 || cls == 5) // TokenOwner, TokenPrimaryGroup
+                return sids_result(8,{cls == 4 ? user : none},[&](auto& p) { m.write<Va>(out,p[0]); });
+            if (cls == 2) { // TokenGroups: None, Everyone, Users, Interactive, Authenticated Users
+                std::vector<std::vector<std::uint8_t>> groups{none,{1,1,0,0,0,0,0,1,0,0,0,0},
+                    {1,2,0,0,0,0,0,5,32,0,0,0,0x21,2,0,0},{1,1,0,0,0,0,0,5,4,0,0,0},
+                    {1,1,0,0,0,0,0,5,11,0,0,0}};
+                const unsigned count = static_cast<unsigned>(groups.size());
+                return sids_result(8+16*count,groups,[&](auto& p) {
+                    m.write<Va>(out,count);
+                    for (unsigned i = 0; i < count; ++i) m.write(out+8+16*i,std::array<Va,2>{p[i],7});
+                });
+            }
+            if (cls == 8 || cls == 12) { // TokenType (TokenPrimary), TokenSessionId
+                m.write<unsigned>(c.arg(4),4);
+                if (capacity < 4) return fail(122);
+                m.write<unsigned>(out,1);
                 return 1;
             }
             // TokenElevationTypeDefault and TokenElevation.
