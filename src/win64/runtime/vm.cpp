@@ -632,7 +632,25 @@ struct VirtualMemory::Impl {
         return 1;
     }
 
+    std::function<void(Va)> stubs; // told of a page of services that becomes writable
+
+    // The addresses of services hold short stubs, in the system's range.
+    Va protect_stubs(Va address, Va length, Word protect, Va old) {
+        const auto rights = access(protect & ~targets_modifier);
+        if (!length || length > page_size*16) throw Failure{invalid_address};
+        const auto begin = down(address), stop = up(address+length);
+        for (auto page = begin; page < stop; page += page_size)
+            if (!memory.mapped(page)) throw Failure{invalid_address};
+        if (!old) throw Failure{no_access};
+        memory.write(old,protection(memory.rights(begin)));
+        if (rights & Write)
+            for (auto page = begin; page < stop; page += page_size) stubs(page);
+        memory.protect(begin,stop-begin,rights);
+        return 1;
+    }
+
     Va virtual_protect(Va address, Va length, Word protect, Va old) {
+        if (address >= service_base) return protect_stubs(address,length,protect,old);
         // The pages of an image are this process's own copy from the start.
         if (const auto plain = protect & ~(0x100u | targets_modifier);
             (plain == 8 || plain == 0x80) && images.contains(memory.region(down(address)).allocation_base))
@@ -669,9 +687,23 @@ struct VirtualMemory::Impl {
     }
 
     Va query(Va address, Va destination, Va length) {
-        if (length < sizeof(BasicInfo) || address >= service_base) throw Failure{invalid_parameter};
+        if (length < sizeof(BasicInfo) || address >= service_base+0x10000000) throw Failure{invalid_parameter};
         const auto start = down(address);
         const auto region = memory.region(start);
+        if (start >= service_base) {
+            BasicInfo info;
+            info.base = start;
+            info.state = region.allocation_base ? commit : free_region;
+            info.protection = region.allocation_base ? protection(region.rights) : 1;
+            if (region.allocation_base) {
+                info.allocation = service_base;
+                info.allocation_protection = 0x80; // PAGE_EXECUTE_WRITECOPY
+                info.type = image_region;
+            }
+            info.size = std::min(region.end,service_base+0x10000000)-start;
+            memory.write(destination,info);
+            return sizeof info;
+        }
         const auto held = reservation(start);
         const auto allocation = held != reservations.end() ? held->first : region.allocation_base;
         auto stop = std::min(region.end, service_base);
@@ -679,6 +711,7 @@ struct VirtualMemory::Impl {
         info.base = start;
         if (!allocation) {
             info.state = free_region;
+            info.protection = 1; // PAGE_NOACCESS
         } else {
             info.allocation = allocation;
             info.state = commit;
@@ -1179,6 +1212,8 @@ bool VirtualMemory::valid_call_target(Va address) const {
     const auto it = impl_->reservation(address);
     return it == impl_->reservations.end() || !it->second.target_blocked(address);
 }
+
+void VirtualMemory::bind_stubs(std::function<void(Va)> opened) { impl_->stubs = std::move(opened); }
 
 void VirtualMemory::register_image(Va base, std::size_t size) {
     std::lock_guard lock(impl_->mutex);

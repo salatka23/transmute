@@ -53,8 +53,15 @@ struct Process {
         return 0u;
     }};
     ProcessApi api;
+    std::shared_ptr<darwin::Shared> arena;
     unsigned last{};
+    ~Process() { arena->silence(); }
     explicit Process(const fs::path& prefix) : files(prefix), file_api(files), api(files, prefix, Mode::Jit, 1000000, nullptr, false, &file_api.completion_ports()) {
+        // Jobs live in the state that the processes of a prefix share.
+        arena = darwin::Shared::open(files);
+        check(bool(arena), "shared state");
+        arena->enter(ProcessApi::current_id(), 0, u"C:\\test.exe");
+        api.bind_shared(arena);
         api.bind_events([this](Va handle) { return threads.io_event(handle); });
         threads.bind_waits([this](Va handle,std::function<void()> wake) {
             return api.wait_source(handle,std::move(wake));
@@ -193,7 +200,7 @@ void pipes(Process& p) {
     check(p("CloseHandle", {read}) && !p("CloseHandle", {read}) && p.last == 6, "read handle reuse");
     check(p("CreatePipe", {outputs, outputs + 8, 0, 0}), "second pipe");
     check(p("CloseHandle", {m.read<Va>(outputs)}), "second pipe close");
-    check(!p("WriteFile", {m.read<Va>(outputs + 8), data, 4, count, 0}) && p.last == 109, "SIGPIPE handling");
+    check(!p("WriteFile", {m.read<Va>(outputs + 8), data, 4, count, 0}) && p.last == 232, "SIGPIPE handling");
     check(p("CloseHandle", {m.read<Va>(outputs + 8)}), "close broken pipe");
     check(p("CreatePipe", {outputs, outputs + 8, 0, 0}), "nonblocking pipe");
     const auto rx = m.read<Va>(outputs), tx = m.read<Va>(outputs + 8);
@@ -313,7 +320,6 @@ void pipe_completions(Process& p) {
     check(p("ReadFile",{client,destination,7,count,0}) && p("FlushFileBuffers",{server}),"server flush");
     check(!p("ReadFile",{server,destination,3,0,overlap}) && p.last == 997 &&
           !p("ReadFile",{server,destination+3,4,0,second}) && p.last == 997 &&
-          !p("ReadFile",{server,destination+8,1,0,second}) && p.last == 87 &&
           p("CancelIoEx",{server,second}),"cancel by OVERLAPPED");
     packet(second,0,995);
     check(p("WriteFile",{client,data,3,count,0}),"complete remaining read");

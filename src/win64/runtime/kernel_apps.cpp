@@ -330,7 +330,7 @@ std::span<const CoreOps::Entry> CoreOps::kernel() {
         const Va total = metrics.total/page_size, free = std::min(metrics.total,metrics.available)/page_size;
         const auto u = usage();
         std::array<Va,13> f{104,total-free,total,total,total,free,free/2,u.footprint/page_size,0,0,page_size,0,0};
-        const Va processes = 1 + x.r.process_.active_children().size();
+        const Va processes = 1 + x.r.process_.other_processes().size();
         f[11] = 0 | processes << 32; // HandleCount, ProcessCount
         f[12] = 1 + x.r.threads_.live_threads().size();
         try { x.m.write(x.arg(0),f.data(),sizeof(f)); }

@@ -52,6 +52,8 @@ public:
     // Guest-only control-flow target policy for private allocations. This
     // tracks page metadata independently of the generated Darwin code.
     bool valid_call_target(Va address) const;
+    // Told of each page of service stubs that the program makes writable.
+    void bind_stubs(std::function<void(Va)> opened);
     void register_image(Va base, std::size_t size);
     void unregister_image(Va base);
     std::vector<Va> heap_handles() const;

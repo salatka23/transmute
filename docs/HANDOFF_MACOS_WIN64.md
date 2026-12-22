@@ -1048,7 +1048,7 @@ New user32 services without per-window state belong in `gui/user_services.hpp`.
 
 - **Private TCP is shared by a process tree.** A listener is a Unix-domain socket in a directory that only this user can open. Audacity's plug-in host talks to the program this way. UDP and named pipes are still private to one process.
 - **Scripts** can use `tray click`, `tray menu` and `title="TEXT"`. Ditto and Everything are tray programs: closing their window hides it, on Windows too. Their corpus cases now choose Exit from the icon's menu.
-- `--prefix-init` creates the standard folders in a prefix. `TRANSMUTE_LOG_DIALOGS=1` reports windows, message boxes and popup menus on stderr. `apps.py` lists message boxes under `messages`: a program can show an error and still end with 0. `TRANSMUTE_CAPTURE_DIR=DIR` keeps the last picture of each visible window as `window-<hwnd>.ppm`. `TRANSMUTE_LOG_EXCEPTIONS=1` reports every guest exception with its image offset and the callers found on the stack. It showed that the rare exit 217 of Double Commander is most likely a race in the program: a queued background result, which looks like the free disk space of a panel, reaches `doublecmd.exe+0x91970` after a scripted close has already destroyed the panels. It happened once in 150 runs, on the first and slowest start.
+- `--prefix-init` creates the standard folders in a prefix. `TRANSMUTE_LOG_DIALOGS=1` reports windows, message boxes and popup menus on stderr. `apps.py` lists message boxes under `messages`: a program can show an error and still end with 0. `TRANSMUTE_CAPTURE_DIR=DIR` keeps the last picture of each visible window as `window-<hwnd>.ppm`. `TRANSMUTE_LOG_DEBUG=1` prints what the program and its children pass to `OutputDebugString`, which is where many programs explain a failed start. `TRANSMUTE_LOG_EXCEPTIONS=1` reports every guest exception with its image offset and the callers found on the stack. It showed that the rare exit 217 of Double Commander is most likely a race in the program: a queued background result, which looks like the free disk space of a panel, reaches `doublecmd.exe+0x91970` after a scripted close has already destroyed the panels. It happened once in 150 runs, on the first and slowest start.
 
 ### Left to do
 
@@ -1539,9 +1539,15 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 - **Images at a fixed base.** Only `IMAGE_FILE_RELOCS_STRIPPED` forbids moving an image. An image that has no relocation directory but lacks the flag simply has nothing to fix, and moves (ICU's data library in CopyQ).
 - **Loader lock.** `PEB.LoaderLock` points to a critical section whose owner is the thread that runs an entry point or a TLS callback. Crashpad reads it.
 - **Named pipes between processes.** `PipeDirectory` gives each serving process a socket `pipe-PROCESS-RANDOM` in the prefix. The name appears only once the socket listens. Others delete it only when that process has ended.
+- **What the two ends of a named pipe share** is a page of memory (`PipeMeter`) that follows the socket between processes: bytes sent and taken, and whether the server has disconnected. `FlushFileBuffers` needs it, because a Unix socket does not tell its writer how much the other end has yet to read. It also gives the quotas: a write is in the socket at once, but finishes only when no more than the pipe's size lies before its end. In nonblocking mode a write is all or nothing. Cancelling a pending write does not take back its data, as Windows would.
+- **After `DisconnectNamedPipe`** both ends get error 233 until the server listens again, and unread data is gone. Writing to a closed end gives 232, a pending write 109.
+- **Image sections.** `SEC_IMAGE` (`image_layout.*`) lays out a program file for any machine, at its preferred address if that is free. Each view is a private copy with the protection of its sections; nothing is loaded or run.
+- **Services have code.** A service is an address at `service_base`, and the runtime handles a jump to it. Programs also read, copy and overwrite the first bytes of system functions (MinHook, Detours, crash reporters). So each 16-byte slot holds a no-op and a jump to a second address of the same service, 128 MB higher. `VirtualQuery` reports an image there. A page of slots is run as real code only after `VirtualProtect` has made it writable (`Runtime::open_stubs`), so programs that hook nothing lose no speed. A copied prologue works because the second address is a service too.
+- **`DuplicateHandle` with `DUPLICATE_CLOSE_SOURCE`** closes the source even when the call fails. Within a process and with the same access it keeps the value.
 - **Waits.** `SleepEx`, the wait functions, completion ports, pipes and blocking Winsock calls all run queued APCs. Closing or `CancelSynchronousIo` ends a blocked pipe call.
 - **Locks.** A slim lock has no owner: any thread may release it. Its word holds 1 while it is owned and 16*n+1 for n readers, and the program may write it. An ending thread abandons every mutex it owns, also one whose handles are closed but which another thread waits for. The two low bits of a handle are ignored. Pseudo handles work in the single waits only.
-- **Children.** A child that was created suspended has a channel through which `GetThreadContext` and `SetThreadContext` reach its first thread. It receives the whole `STARTUPINFO` except `lpReserved2`. Of the handles only the standard streams are inherited.
+- **Children.** See "Objects shared by processes" below. A child receives the whole `STARTUPINFO`, with the C runtime's descriptors in `lpReserved2`.
+- **Standard handles of a child** (`ProcessApi::launch`). With `STARTF_USESTDHANDLES` it gets the three values as given, or 0 without inheritance. Otherwise a console program gets copies of the parent's, and a program with windows gets them only by inheritance, and never those of a console. `DETACHED_PROCESS` gives 0, `CREATE_NEW_CONSOLE` the host's streams.
 - **Memory.** `VirtualAlloc2`, `MapViewOfFile3` and `UnmapViewOfFile2` split, replace and coalesce placeholders. `HeapLock` keeps other threads out but does not wait for a heap call that is already running.
 - **x87.** The control word starts at `0x27f` (53 bits), as on Windows x64.
 - **Paths.** `..` above the root stays at the root. Byte locks reach 2^64-1.
@@ -1552,6 +1558,28 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 - **Messages.** `messages.inc` holds texts of our own for system errors. Do not copy Microsoft's.
 - **Crypto.** Session keys from a Diffie-Hellman agreement use a rule of our own. Key wrap blobs, TLS key derivation through CryptoAPI, CMS signing and PFX import are missing. ncrypt can be built on `key_pairs`.
 - **HTTP.** With `--network private` the clients reach servers that listen inside the guest (`Loopback::dial`) and nothing else. Cookies live as long as the process. Basic authentication works; Digest, NTLM, HTTP caches, proxies and WebSockets do not.
+
+### Objects shared by processes
+
+`host/darwin/shared.*` keeps an arena for each prefix: a file that every runner of the prefix maps, with a table of processes and one of kernel objects. The first process clears it. It holds no guest memory.
+
+- **One lock guards the arena**, for a few memory accesses at a time. When its holder dies, the next process takes it over. Never call guest code, wait or take another lock while you hold `Shared::Hold`.
+- **Waits.** A process that waits for shared state sleeps on its own monitor. Whoever changes the state rings the bell of each process in `waiters`; a thread there wakes the monitor.
+- **An object moves into the arena when it needs to**: at once if it has a name, else when a handle leaves the process (`promote`). It lives while some process has a share (`holders`), and also when a process ends without warning, because the others notice the death of its host process and clean up (`reap`).
+- **A handle travels as a `Transfer`** (`handle_transfer.hpp`): its kind, its rights, the data its table wrote and host descriptors. `export_handle` and `import_handle` of `ThreadApi`, `ProcessApi`, `FileApi` and `NamedPipes` are the two ends. `CreateProcess` sends all inheritable handles, or those of `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, over the launch pipe; they keep their values. `Transfer::shared` names the arena's object, which the sender must `lend` to the receiver before its own handle can close.
+- **Requests to another process** (`peer.hpp`, answered in `child_control.cpp`): `DuplicateHandle` in both directions, suspending threads, thread contexts, memory. A child answers on its link to the parent. Any other process opens a socket, its station, when somebody first asks for it.
+- **Jobs live in the arena** with their members, so a job, its limits and `KILL_ON_JOB_CLOSE` survive the process that made it. Children join the jobs of their parent. Messages wait in the job until the process with the completion port takes them. Record the exit code (`condemn`) before you kill a process, because another one may notice the end first.
+- **What does not travel:** completion ports, registry keys, tokens and sockets. A child misses such a handle.
+- **Limit for tests.** `TRANSMUTE_MAX_PROCESSES` bounds the runners alive in one process group; beyond it `CreateProcess` fails with error 1450 and a message on stderr. It is off by default. CTest, `winetest.py` and `apps.py` set 64.
+- **Fixtures of the corpus have no C runtime**, so `main` is the raw entry point and gets no `argc` and `argv`. Take the role of a child from `GetCommandLineA`, mark children through an environment variable, and end with an error when the role is unknown. A fixture that took its role from `argv` once started itself until the machine had no process left.
+
+### Programs that belong to Windows
+
+`system_tools.cpp` has a table of programs that others start by name. `install` writes a generated stub for each into a prefix with a system folder. The stub calls one service of the runtime, `TransmuteSystemTool`, with its index, and the tool itself is C++ that uses the same exports as a guest. To add a program, add a row and a function.
+
+- `reg.exe`: add, delete, query, copy, export and import. `regedit.exe`: import (`/s`, `/i`), export (`/e`) and `/d`, without a window. Both read REGEDIT4 and version 5.00 files (`registry_tools.cpp`).
+- Exports list values by name. Windows lists them in the order of creation, which our registry does not keep.
+- Still missing: `cmd.exe`, `msiexec.exe`, `regsvr32.exe`, `rundll32.exe`, `taskkill.exe` and others.
 
 ### Debugging
 
@@ -1585,10 +1613,17 @@ All programs of `apps.py` that are on this machine end with code 0, in a new pre
 | CopyQ | "fixed PE base collision for icuuc.dll" | server and clients exchange clipboard items, 2.8 s; 80 of 80 repeats |
 | Audacity | ended with 3 | opens its project window, 9.0 s |
 
+### Text and pipes: what the crash reporters needed
+
+Three errors were hidden because the programs still ended with 0.
+
+- **Short conversion buffers.** `MultiByteToWideChar` and `WideCharToMultiByte` fail with `ERROR_INSUFFICIENT_BUFFER` but still write the characters that fit. Every ATL and MFC `CStringW(const char*)` depends on it: it measures with the terminator, converts into a buffer without room for it and ignores the error. Before, such strings were empty. MPC-HC's CrashRpt told so with "Generate new GUID".
+- **Code pages.** `code_pages.cpp` builds tables for some 60 pages from CoreFoundation when they are first used; before, only 437, 1252, 20127 and UTF-8 existed. It has the lead bytes, the codes that several characters share, and similar characters unless `WC_NO_BEST_FIT_CHARS` is set. The ANSI and OEM page stays UTF-8.
+- **A pipe that passes to a child.** The parent may close its handle and open the pipe by name before the child runs. The parent then keeps the name until the child has the instance (`lent` in `named_pipes.cpp`; `pulses` of the arena's ticket counts instances on their way). A read or transaction that began before `DisconnectNamedPipe` still gets what the server wrote. `GetFileInformationByHandleEx` answers for named pipes. With this, Crashpad's handler registers its client.
+
 ### Left to do
 
-- **Inheritance of handles other than standard streams**, and events, mutexes, jobs and sections shared by name between processes. Audacity's Crashpad handler ends with an error because of this, without harm to Audacity.
-- `CreateRemoteThread` into a child, nested jobs, hard links, `SEC_IMAGE` sections of files.
+- `CreateRemoteThread` into a child, hard links.
 - INF parsing in setupapi (102 names), most of rpcrt4 (150 names), msi, propsys, performance counters.
 - The `WinHttp.WinHttpRequest` COM class.
 - ntdll: `NtCreateMailslotFile`, directory change notification, debug objects, atom tables, timer queues.

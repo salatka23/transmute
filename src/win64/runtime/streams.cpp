@@ -1,6 +1,7 @@
 #include "win64/runtime/streams.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/file_api.hpp"
+#include "win64/runtime/named_pipes.hpp"
 #include "win64/runtime/process.hpp"
 #include "win64/runtime/format.hpp"
 #include "win64/host/darwin/decimal.hpp"
@@ -58,7 +59,7 @@ constexpr unsigned crt_error(unsigned win32) {
     case 8: return 12;                 // ENOMEM
     case 17: return 18;                // EXDEV
     case 80: case 183: return 17;       // EEXIST
-    case 109: return 32;               // EPIPE
+    case 109: case 232: return 32;     // EPIPE
     case 122: return 34;               // ERANGE
     case 112: return 28;               // ENOSPC
     case 145: return 41;               // ENOTEMPTY
@@ -269,7 +270,7 @@ struct ProcessIO {
 
     Va duplicate(Va token) {
         auto output = buffer(duplicate_output);
-        call("DuplicateHandle",{failed,token,failed,output,0,0,2});
+        call("DuplicateHandle",{failed,token,failed,output,0,1,2});
         return memory->read<Va>(output);
     }
 };
@@ -592,6 +593,21 @@ struct Streams::Impl {
     static constexpr unsigned row_size = 80, per_page = 32;
     std::array<Va,64> pages{};
 
+    // The flag byte of a C runtime's descriptor.
+    enum : std::uint8_t { fd_open = 1, fd_pipe = 8, fd_private = 0x10, fd_append = 0x20, fd_device = 0x40, fd_text = 0x80 };
+    std::uint8_t descriptor_flags(Memory& memory, const Stream& stream) {
+        unsigned flags = fd_open | (stream.text ? fd_text : 0) | (stream.append ? fd_append : 0) |
+                         (stream.no_inherit ? fd_private : 0);
+        if (!stream.file && bridge.api) {
+            std::array<Va,1> args{stream.token};
+            Call query(memory,args);
+            const auto type = bridge.api->dispatch("GetFileType",query).value_or(0);
+            if (type == 2) flags |= fd_device;
+            if (type == 3) flags |= fd_pipe;
+        }
+        return static_cast<std::uint8_t>(flags);
+    }
+
     void update_descriptor(Memory& memory, unsigned fd) {
         if (!table || fd >= per_page*pages.size()) return;
         auto& page = pages[fd/per_page];
@@ -606,16 +622,8 @@ struct Streams::Impl {
         Va token = failed;
         unsigned flags{};
         if (item != descriptors.end()) {
-            const auto& stream = item->second;
-            token = stream.token;
-            flags = 1 | (stream.text ? 0x80 : 0) | (stream.append ? 0x20 : 0) | (stream.no_inherit ? 0x10 : 0);
-            if (!stream.file && bridge.api) {
-                std::array<Va,1> args{token};
-                Call query(memory,args);
-                auto type = bridge.api->dispatch("GetFileType",query).value_or(0);
-                if (type == 2) flags |= 0x40;
-                if (type == 3) flags |= 0x08;
-            }
+            token = item->second.token;
+            flags = descriptor_flags(memory,item->second);
         }
         memory.write(address,token);
         memory.write<std::uint8_t>(address+8,flags);
@@ -826,7 +834,7 @@ struct Streams::Impl {
         if (temporary) files.set_disposition(*result.file,9);
         auto& stream = descriptors.emplace(fd,std::move(result)).first->second;
         try {
-            if (file_api) stream.token = file_api->add_file(stream.file,path,access);
+            if (file_api) stream.token = file_api->add_file(stream.file,path,access,stream.no_inherit ? 0 : 1);
             update_descriptor(c.memory,fd);
             const auto value = high_level ? attach(c.memory,stream,fd) : static_cast<Va>(fd);
             if (!secure) return value;
@@ -840,19 +848,19 @@ struct Streams::Impl {
         }
     }
 
-    Va from_handle(Call& c) {
-        const auto fd = available();
-        const auto flags = static_cast<unsigned>(c.arg(1));
+    Va from_handle(Call& c) { return from_handle(c.memory,available(),c.arg(0),static_cast<unsigned>(c.arg(1))); }
+
+    Va from_handle(Memory& memory, int fd, Va token, unsigned flags) {
         Stream stream{};
         stream.process = &bridge;
-        stream.token = c.arg(0);
+        stream.token = token;
         if (!stream.token || stream.token == failed || !file_api) throw FileError(6,"invalid file handle");
         if ((flags & 0xc000) == 0xc000) throw FileError(87,"conflicting descriptor mode");
         stream.text = flags & 0x4000;
         stream.append = flags & 8;
         stream.no_inherit = flags & 0x80;
         if ((stream.token >= 0x100 && stream.token <= 0x102) ||
-            (stream.token >= 0x40000 && stream.token < 0x50000)) {
+            (stream.token >= 0x40000 && stream.token < 0x50000) || NamedPipes::owns(stream.token)) {
             bridge.call("GetFileType",{stream.token});
             stream.process = &bridge;
             stream.readable = stream.writable = true; // process handles enforce their own direction
@@ -863,7 +871,7 @@ struct Streams::Impl {
             stream.writable = rights & 6;
         }
         descriptors.emplace(fd,std::move(stream));
-        update_descriptor(c.memory,fd);
+        update_descriptor(memory,fd);
         return fd;
     }
 
@@ -1294,6 +1302,55 @@ void Streams::bind(FileApi& file_api, ProcessApi& process, std::function<Va()> i
         stream.readable = i == 0;
         stream.writable = i != 0;
         stream.text = true;
+    }
+}
+
+std::vector<std::uint8_t> Streams::inheritance(Memory& memory) {
+    std::lock_guard lock(impl_->mutex);
+    const auto passes = [](const auto& item) { return item.first > 2 && item.second.token && !item.second.no_inherit; };
+    std::uint32_t count = 0;
+    for (const auto& item : impl_->descriptors) if (passes(item)) count = static_cast<std::uint32_t>(item.first)+1;
+    if (!count) return {};
+    count = std::min(count,7000u); // 9 bytes each, and lpReserved2 has a 16-bit size
+    std::vector<std::uint8_t> data(4+9*std::size_t{count});
+    std::memcpy(data.data(),&count,4);
+    std::memset(data.data()+4+count,0xff,8*std::size_t{count});
+    for (const auto& item : impl_->descriptors) {
+        const auto fd = static_cast<std::uint32_t>(item.first);
+        if (!passes(item) || fd >= count) continue;
+        data[4+fd] = impl_->descriptor_flags(memory,item.second);
+        std::memcpy(data.data()+4+count+8*fd,&item.second.token,8);
+    }
+    return data;
+}
+
+void Streams::standard(Memory& memory, const std::array<Va,3>& handles) {
+    std::lock_guard lock(impl_->mutex);
+    for (int fd = 0; fd < 3; ++fd) {
+        const auto token = handles[static_cast<unsigned>(fd)];
+        if (token == 0x100u+unsigned(fd)) continue;
+        auto old = impl_->descriptors.extract(fd);
+        try { impl_->from_handle(memory,fd,token,0x4000); }
+        catch (const FileError&) { impl_->descriptors.insert(std::move(old)); }
+    }
+}
+
+void Streams::inherit(Memory& memory, std::span<const std::uint8_t> data) {
+    std::lock_guard lock(impl_->mutex);
+    std::uint32_t count = 0;
+    if (data.size() < 4) return;
+    std::memcpy(&count,data.data(),4);
+    if (count > (data.size()-4)/9) return; // not a C runtime's
+    for (std::uint32_t fd = 3; fd < std::min(count,2048u); ++fd) {
+        const auto flags = data[4+fd];
+        Va token{};
+        std::memcpy(&token,data.data()+4+count+8*std::size_t{fd},8);
+        if (!(flags & Impl::fd_open) || !token || token == failed) continue;
+        // A handle that did not come along leaves its descriptor closed.
+        try {
+            impl_->from_handle(memory,static_cast<int>(fd),token,(flags & Impl::fd_text ? 0x4000 : 0x8000) |
+                                                                (flags & Impl::fd_append ? 8 : 0));
+        } catch (const FileError&) {}
     }
 }
 

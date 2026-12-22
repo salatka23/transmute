@@ -1,6 +1,7 @@
 #include "win64/runtime/process.hpp"
 
 #include "win64/abi/call.hpp"
+#include "win64/runtime/handle_transfer.hpp"
 #include "win64/host/darwin/process.hpp"
 #include "win64/runtime/console.hpp"
 #include "win64/runtime/files.hpp"
@@ -16,8 +17,10 @@
 #include <cstring>
 #include <condition_variable>
 #include <deque>
+#include <fcntl.h>
 #include <map>
 #include <mutex>
+#include <sys/stat.h>
 
 namespace transmute::win64 {
 
@@ -127,10 +130,13 @@ struct Object {
     bool thread{};
     int stream{-1};
     Dword access{UINT32_MAX};
-    std::shared_ptr<JobHandle> job{};
+    std::shared_ptr<Job> job{};
     std::shared_ptr<Console> console{};
     Console::Device device{Console::Device::none};
     Console::ScreenPtr screen{}; // of an output handle
+    Dword tid{};                 // of a thread; 0: the first one of the child
+    bool process() const { return !thread && !pipe && !job && !console && stream < 0; }
+    Dword thread_id() const { return tid ? tid : child->id()+1; }
 };
 
 void check_buffer(Memory& memory, Va address, Va length, unsigned access = Write) {
@@ -147,7 +153,8 @@ Dword inheritance(Memory& memory, Va attributes) {
     return memory.read<Dword>(attributes + 16) ? inherit : 0;
 }
 
-void check_image(File& file) {
+// The subsystem of an AMD64 PE32+ program: 2 has windows, 3 a console.
+std::uint16_t check_image(File& file) {
     // Reject non-AMD64 launch requests before creating another process.
     // The child's normal PE loader validates the full image and dependencies.
     std::array<unsigned char, 64> dos{};
@@ -161,6 +168,9 @@ void check_image(File& file) {
     if (pe[4] != 0x64 || pe[5] != 0x86) throw FileError(216, "expected AMD64 executable");
     if (pe[24] != 0x0b || pe[25] != 0x02 || !(pe[22] & 2) || (pe[23] & 0x20))
         throw FileError(193, "expected PE32+ executable");
+    std::uint16_t subsystem{};
+    file.read_at(&subsystem,2,offset+24+68);
+    return subsystem;
 }
 
 // ImageBase and the entry point of a checked AMD64 PE32+ image.
@@ -195,7 +205,7 @@ Va stream_information(std::string_view name, Call& call, unsigned type, bool rea
             result[0] = type == 3 ? 0x11 : type == 1 ? 7 : 0x50;
             length = 8;
         } else if (kind == 8) { // FileAccessInformation
-            result[0] = reader ? 0x120089u : 0x120116u;
+            result[0] = reader ? 0x120189u : 0x120196u;
             if (!(access & (reader ? 0x90000000u : 0x50000000u))) result[0] &= access;
         } else if (kind == 16) { // FileModeInformation, synchronous non-alertable
             result[0] = 0x20;
@@ -244,7 +254,7 @@ Va write_standard(Call& call, unsigned stream) {
         if (n != part) break;
     }
     if (call.arg(3)) call.memory.write(call.arg(3),written);
-    if (written != size || std::fflush(file)) throw FileError(109,"standard output pipe closed");
+    if (written != size || std::fflush(file)) throw FileError(232,"standard output pipe closed");
     return 1;
 }
 
@@ -261,7 +271,7 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
         if (copied) m.write(buffer, chunk.data(), copied);
         if (arg(3)) m.write(arg(3), Dword(copied));
         if (arg(4)) m.write(arg(4), Dword(total));
-        if (arg(5)) m.write(arg(5), 0u);
+        if (arg(5)) m.write(arg(5), 0u-Dword(copied)); // no messages in a byte pipe
         return 1;
     }
     if (arg(4)) throw FileError(50, "overlapped anonymous pipes unsupported");
@@ -278,7 +288,9 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
         for (Dword done = 0; done < bytes;) {
             const auto part = std::min<std::size_t>(bytes - done, chunk.size());
             m.read(buffer + done, chunk.data(), part);
-            const auto sent = pipe->write(chunk.data(),part,stop);
+            std::size_t sent{};
+            try { sent = pipe->write(chunk.data(),part,stop); }
+            catch (const FileError& e) { throw FileError(e.code == 109 ? 232 : e.code,"the reader has gone"); }
             done += Dword(sent);
             m.write(arg(3), done);
             if (sent != part) break;
@@ -308,27 +320,148 @@ struct ProcessApi::Impl {
     std::map<Va, Object> handles;
     struct ChildEntry { std::weak_ptr<darwin::Child> process; std::u16string path; };
     std::map<Dword, ChildEntry> children;
+    std::map<Dword, std::weak_ptr<darwin::Child>> foreign; // processes that others have launched
+    Inheritance pass_on;
+    std::shared_ptr<darwin::Shared> arena;
     darwin::Identifiers identifiers;
     Va next{first_handle};
     Pipe::Ptr input = Pipe::inherited_stream(0);
     CompletionPorts* ports;
-    // Every live job, named jobs, and the jobs this process belongs to.
-    // Children launched here join this process's jobs unless they break away.
-    std::vector<std::weak_ptr<Job>> jobs;
+    std::shared_ptr<Jobs> jobs = std::make_shared<Jobs>(ports);
+    bool ended_by_job{}; // TerminateJobObject on a job of this process
     ObjectNames own_names;
     ObjectNames* names{&own_names}; // the process's, once bound
-    std::vector<std::weak_ptr<Job>> own_jobs;
     std::shared_ptr<DebugState> debug = std::make_shared<DebugState>();
     // Guest handle state must never close or modify the runner's file descriptors.
     std::array<std::optional<Dword>,3> standard{inherit,inherit,inherit};
     std::array<Va,3> assigned{0x100,0x101,0x102};
     Va parameters{};
     std::array<Va,2> narrow_startup{}; // title and desktop, for GetStartupInfoA
+    std::optional<std::array<Va,13>> narrow_information;
 
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
         : files(files), prefix(std::filesystem::absolute(prefix)), mode(mode), limit(limit),
           environment(env), wait_children(wait_children), named(ports,files), ports(ports) {}
+
+    Va add(Object object, Va exact) {
+        if (!exact) return add(std::move(object));
+        if (exact < first_handle || exact >= handle_limit || !handles.try_emplace(exact,std::move(object)).second)
+            throw FileError(6,"handle value in use");
+        return exact;
+    }
+
+    ChildPtr process_by_id(Dword id) {
+        if (const auto found = children.find(id); found != children.end())
+            if (auto child = found->second.process.lock()) return child;
+        if (!arena) return nullptr;
+        const auto place = arena->find_process(id);
+        if (!place) return nullptr;
+        std::erase_if(foreign,[](const auto& item) { return item.second.expired(); });
+        auto& known = foreign[id];
+        if (auto child = known.lock();
+            child && child->place().index == place.index && child->place().generation == place.generation) return child;
+        auto child = darwin::Child::attach(arena,place,id);
+        known = child;
+        return child;
+    }
+
+    std::u16string image_path(const ChildPtr& child) const {
+        if (const auto found = children.find(child->id()); found != children.end() && !child->foreign()) return found->second.path;
+        if (arena && child->place())
+            if (auto status = arena->status(child->place())) return std::move(status->path);
+        return {};
+    }
+
+    Transfer pass(const Object& object) {
+        Transfer out;
+        out.access = object.access;
+        out.flags = object.flags;
+        const auto kind = [&](Transfer::Kind value) { out.kind = value; };
+        if (object.pipe) {
+            kind(Transfer::Kind::pipe);
+            out.put(std::uint8_t(object.pipe->readable()));
+            out.put(std::uint8_t(object.pipe->writable()));
+            out.put(std::uint8_t(object.pipe->nowait()));
+            out.fds.add(object.pipe->copy_descriptor());
+        } else if (object.stream >= 0) {
+            kind(Transfer::Kind::stream);
+            out.put(std::int32_t(object.stream));
+            if (object.stream || input) {
+                const int fd = object.stream ? fcntl(object.stream,F_DUPFD_CLOEXEC,8) : input->copy_descriptor();
+                if (fd < 0) throw FileError(6,"closed host stream");
+                out.fds.add(fd);
+            }
+        } else if (object.console) {
+            kind(Transfer::Kind::console);
+            out.put(std::uint8_t(object.device == Console::Device::input));
+        } else if (object.job) {
+            kind(Transfer::Kind::job);
+            out.put(object.job->place().first);
+            out.put(object.job->place().second);
+            out.shared = object.job->place();
+        } else if (object.thread) {
+            kind(Transfer::Kind::thread);
+            out.put(object.child->id());
+            out.put(object.thread_id());
+        } else {
+            kind(Transfer::Kind::process);
+            out.put(object.child ? object.child->id() : current_id());
+        }
+        return out;
+    }
+
+    Va receive(Transfer& from, Dword access, Dword flags, Va exact) {
+        Transfer::Reader in(from);
+        Object object{};
+        object.access = access;
+        object.flags = flags;
+        const auto process = [&](Dword id) {
+            if (id == current_id()) return;
+            object.child = process_by_id(id);
+            if (!object.child) throw FileError(87,"process has ended");
+        };
+        switch (from.kind) {
+        case Transfer::Kind::pipe: {
+            const bool readable = in.next<std::uint8_t>(), writable = in.next<std::uint8_t>(), nowait = in.next<std::uint8_t>();
+            const int fd = from.fds.take(0);
+            if (fd < 0) throw FileError(6,"missing pipe");
+            object.pipe = Pipe::adopt(fd,readable,writable);
+            object.pipe->nowait(nowait);
+            break;
+        }
+        case Transfer::Kind::stream: {
+            const auto index = in.next<std::int32_t>();
+            if (index < 0 || index > 2) throw FileError(6,"not a stream");
+            struct stat info{};
+            if (from.fds.size() && !fstat(from.fds[0],&info) && S_ISSOCK(info.st_mode))
+                object.pipe = Pipe::adopt(from.fds.take(0),!index,index != 0);
+            else object.stream = index; // the terminal or null device of the whole launch tree
+            break;
+        }
+        case Transfer::Kind::console: {
+            if (!console) console = std::make_shared<Console>();
+            object.console = console;
+            object.device = in.next<std::uint8_t>() ? Console::Device::input : Console::Device::output;
+            if (object.device == Console::Device::output) object.screen = console->active_screen();
+            break;
+        }
+        case Transfer::Kind::job: {
+            const auto index = in.next<Dword>();
+            object.job = jobs->adopt(index,in.next<Dword>());
+            if (!object.job) throw FileError(6,"job has ended");
+            break;
+        }
+        case Transfer::Kind::process: process(in.next<Dword>()); break;
+        case Transfer::Kind::thread:
+            process(in.next<Dword>());
+            object.thread = true;
+            object.tid = in.next<Dword>();
+            break;
+        default: throw FileError(50,"handle of this kind stays in its process");
+        }
+        return add(std::move(object),exact);
+    }
 
     Va add(Object object) {
         if (handles.size() >= handle_limit - first_handle) throw FileError(4, "process handle table full");
@@ -462,11 +595,7 @@ struct ProcessApi::Impl {
     Va open_process(Call& call) {
         const auto id = Dword(call.arg(2));
         Object object{};
-        if (id != current_id()) {
-            const auto found = children.find(id);
-            if (found == children.end() || !(object.child = found->second.process.lock()))
-                throw FileError(87,"unknown guest process");
-        }
+        if (id != current_id() && !(object.child = process_by_id(id))) throw FileError(87,"unknown guest process");
         constexpr Dword all = 0x001fffff;
         const auto requested = Dword(call.arg(0));
         if (requested & ~(all | 0xf2000000u)) throw FileError(5,"unsupported process access");
@@ -520,20 +649,10 @@ struct ProcessApi::Impl {
         return 1;
     }
 
-    std::vector<std::shared_ptr<Job>> live_jobs() {
-        std::erase_if(jobs,[](const auto& weak) { return weak.expired(); });
-        std::vector<std::shared_ptr<Job>> result;
-        for (const auto& weak : jobs) if (auto job = weak.lock()) result.push_back(std::move(job));
-        return result;
-    }
-
-    // Every handle to a job shares one JobHandle.
-    std::shared_ptr<JobHandle> new_job(const std::u16string& path) {
-        auto job = std::make_shared<Job>(ports);
-        jobs.push_back(job);
-        auto handle = std::make_shared<JobHandle>(std::move(job));
-        if (!path.empty()) names->insert(path,ObjectType::Job,handle);
-        return handle;
+    std::shared_ptr<Job> new_job(const std::u16string& path) {
+        auto job = jobs->create(path);
+        if (!path.empty()) names->insert(path,ObjectType::Job,job);
+        return job;
     }
 
     Va job_api(std::string_view name, Call& call) {
@@ -556,7 +675,7 @@ struct ProcessApi::Impl {
                 if (!call.arg(2)) throw FileError(87,"missing job name");
                 const auto found = find_name(call.arg(2));
                 if (!found.object) throw FileError(2,"no such job");
-                object.job = std::static_pointer_cast<JobHandle>(found.object);
+                object.job = std::static_pointer_cast<Job>(found.object);
                 return add(std::move(object));
             }
             // Some callers pass a zero-initialized SECURITY_ATTRIBUTES
@@ -567,7 +686,7 @@ struct ProcessApi::Impl {
             if (call.arg(1)) {
                 const auto found = find_name(call.arg(1));
                 path = found.path;
-                object.job = std::static_pointer_cast<JobHandle>(found.object);
+                object.job = std::static_pointer_cast<Job>(found.object);
             }
             const bool existed = object.job != nullptr;
             if (!existed) object.job = new_job(path);
@@ -579,48 +698,47 @@ struct ProcessApi::Impl {
             auto& target = get(handle);
             if (!target.job) throw FileError(6,"not a job");
             if ((target.access & access) != access) throw FileError(5,"insufficient job access");
-            return target.job->job;
+            return target.job;
         };
-        // The calling process is a null child with its own ID.
-        auto as_process = [&](Va handle, Dword access) -> std::pair<ChildPtr,Dword> {
-            if (handle == UINT64_MAX) return {{},current_id()};
+        auto as_process = [&](Va handle, Dword access) -> ChildPtr { // null: this process
+            if (handle == UINT64_MAX) return {};
             const auto& item = get(handle);
-            if (item.thread || item.pipe || item.stream >= 0 || item.job || item.console)
-                throw FileError(6,"not a process");
+            if (!item.process()) throw FileError(6,"not a process");
             if ((item.access & access) != access) throw FileError(5,"insufficient process access");
-            return {item.child,item.child ? item.child->id() : current_id()};
+            return item.child;
+        };
+        const auto place = [&](const ChildPtr& child) {
+            if (child) return child->place();
+            return arena ? darwin::Shared::Ref{arena->self(),arena->process(arena->self()).generation} : darwin::Shared::Ref{};
         };
         if (name == "IsProcessInJob") {
-            const auto [child,id] = as_process(token,0x1000);
+            const auto process = place(as_process(token,0x1000));
             const auto target = call.arg(1);
-            bool match{};
-            if (target) match = as_job(target,4)->contains(id);
-            else for (const auto& job : live_jobs()) match = match || job->contains(id);
+            const bool match = target ? as_job(target,4)->contains(process) : jobs->in_job(process);
             m.write(call.arg(2),Dword(match));
             return 1;
         }
         if (name == "TerminateProcess") {
-            const auto [child,id] = as_process(token,1);
+            const auto child = as_process(token,1);
             if (!child || !child->terminate(Dword(call.arg(1)))) throw FileError(5,"process not active");
             return 1;
         }
         if (name == "TerminateJobObject") {
-            as_job(token,8)->terminate(Dword(call.arg(1)));
+            ended_by_job = as_job(token,8)->terminate(Dword(call.arg(1)));
             return 1;
         }
         if (name == "AssignProcessToJobObject") {
             const auto job = as_job(token,1);
-            const auto [child,id] = as_process(call.arg(1),0x101);
+            const auto child = as_process(call.arg(1),0x101);
             if (child && child->exit_code()) throw FileError(5,"process has exited");
-            job->assign(child,id);
-            if (!child) own_jobs.push_back(job);
+            job->assign(place(child));
             return 1;
         }
         const bool query = name == "QueryInformationJobObject";
         // A null job handle in a query names the caller's job.
         std::shared_ptr<Job> job;
         if (query && !token) {
-            for (const auto& weak : own_jobs) if (auto owned = weak.lock()) job = owned;
+            job = jobs->own();
             if (!job) throw FileError(6,"process is not in a job");
         } else job = as_job(token,query ? 4 : 2);
         const auto kind = Dword(call.arg(1)), size = Dword(call.arg(3));
@@ -628,42 +746,17 @@ struct ProcessApi::Impl {
         return job->set(m,kind,call.arg(2),size);
     }
 
-    // CreateProcess: the jobs a new child joins. Throws when breakaway is
-    // requested from a job that does not allow it.
-    std::vector<std::shared_ptr<Job>> inherited_jobs(Dword creation, Va attributes, Memory& m) {
-        std::vector<std::shared_ptr<Job>> result;
-        const bool breakaway = creation & 0x01000000u; // CREATE_BREAKAWAY_FROM_JOB
-        for (const auto& weak : own_jobs) {
-            auto job = weak.lock();
-            if (!job) continue;
-            const auto flags = job->limit_flags();
-            if (flags & Job::silent_breakaway) continue;
-            if (breakaway) {
-                if (!(flags & Job::breakaway_ok)) throw FileError(5,"job does not allow breakaway");
-                continue;
-            }
-            result.push_back(std::move(job));
-        }
-        // PROC_THREAD_ATTRIBUTE_JOB_LIST in a STARTUPINFOEX attribute list
-        // (layout from InitializeProcThreadAttributeList in compat.cpp).
-        if (attributes) {
-            const auto used = m.read<Dword>(attributes);
-            for (Dword i = 0; i < used && i < 64; ++i) {
-                const auto entry = attributes + 16 + 24 * Va{i};
-                if (m.read<Va>(entry) != 0x2000d) continue;
-                const auto list = m.read<Va>(entry+8), bytes = m.read<Va>(entry+16);
-                for (Va offset = 0; offset + 8 <= bytes; offset += 8)
-                    result.push_back(as_listed_job(m.read<Va>(list+offset)));
-            }
+    // PROC_THREAD_ATTRIBUTE_JOB_LIST: the jobs a new child joins besides this process's.
+    darwin::Shared::JobList listed_jobs(Call& call) {
+        darwin::Shared::JobList result;
+        const auto list = startup_attribute(call,0x2000d);
+        for (Va offset = 0; list && offset+8 <= list->second; offset += 8) {
+            const auto& target = get(call.memory.read<Va>(list->first+offset));
+            if (!target.job) throw FileError(6,"not a job");
+            if (!(target.access & 1)) throw FileError(5,"insufficient job access");
+            result.push_back(target.job->place());
         }
         return result;
-    }
-
-    std::shared_ptr<Job> as_listed_job(Va handle) {
-        auto& target = get(handle);
-        if (!target.job) throw FileError(6,"not a job");
-        if ((target.access & 1) != 1) throw FileError(5,"insufficient job access");
-        return target.job->job;
     }
 
     // Starts debugging a direct child. `gate` holds its start until the
@@ -737,9 +830,8 @@ struct ProcessApi::Impl {
         if (name == "DebugActiveProcess") {
             const auto pid = Dword(call.arg(0));
             if (pid == current_id()) throw FileError(5,"a process cannot debug itself");
-            const auto found = children.find(pid);
-            ChildPtr child;
-            if (found == children.end() || !(child = found->second.process.lock())) throw FileError(87,"unknown process");
+            const auto child = process_by_id(pid);
+            if (!child) throw FileError(87,"unknown process");
             if (child->exit_code()) throw FileError(5,"process has exited");
             debug_attach(child, pid, 0, 0, false);
             return 1;
@@ -823,6 +915,7 @@ struct ProcessApi::Impl {
             throw FileError(87, "overlapping pipe handle outputs");
         auto flags = inheritance(m, call.arg(2));
         auto pair = Pipe::create(Dword(call.arg(3)));
+        if (const auto size = Dword(call.arg(3))) pair[0]->asked = pair[1]->asked = size;
         auto a = add({pair[0], {}, flags});
         Va b{};
         try {
@@ -837,8 +930,7 @@ struct ProcessApi::Impl {
         return 1;
     }
 
-    // The part of a STARTUPINFO that its reader in the child can use. The CRT's
-    // private data (lpReserved2) names handles of this process and stays here.
+    // The part of a STARTUPINFO that its reader in the child can use.
     darwin::StartupFields startup_fields(Memory& m, Va startup, bool wide, const std::u16string& image) {
         darwin::StartupFields fields;
         const auto text = [&](Va address) {
@@ -849,6 +941,9 @@ struct ProcessApi::Impl {
         };
         m.read(startup+32,fields.values.data(),32);
         fields.values[8] = m.read<std::uint16_t>(startup+64);
+        const auto data = m.read<Va>(startup+72);
+        fields.runtime_data.resize(data ? m.read<std::uint16_t>(startup+66) : 0);
+        m.read(data,fields.runtime_data.data(),fields.runtime_data.size());
         const auto title = m.read<Va>(startup+24), desktop = m.read<Va>(startup+16);
         fields.title = title ? text(title) : image;
         // Without a name the child uses its parent's desktop.
@@ -862,7 +957,96 @@ struct ProcessApi::Impl {
         return text;
     }
 
-    Va launch(Call& call, bool wide) {
+    // The value of an attribute in a STARTUPINFOEX list.
+    static std::optional<std::pair<Va,Va>> startup_attribute(Call& call, Va wanted) {
+        auto& m = call.memory;
+        const auto startup = call.arg(8);
+        if (!(Dword(call.arg(5)) & 0x80000u) || !startup || m.read<Dword>(startup) < 112) return std::nullopt;
+        const auto list = m.read<Va>(startup+104);
+        if (!list) return std::nullopt;
+        const auto used = m.read<Dword>(list);
+        for (Dword i = 0; i < used && i < 64; ++i) {
+            const auto entry = list+16+24*Va{i};
+            if (m.read<Va>(entry) == wanted) return std::pair{m.read<Va>(entry+8),m.read<Va>(entry+16)};
+        }
+        return std::nullopt;
+    }
+
+    // Called without the lock: the handles belong to all the tables.
+    std::vector<darwin::Inherited> inherited(Call& call) {
+        const auto list = startup_attribute(call,0x20002); // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+        if (!call.arg(4)) {
+            if (list) throw FileError(87,"handle list without inheritance");
+            // A console program still gets copies of the standard handles.
+            if (!pass_on || !call.arg(8) || call.memory.read<Dword>(call.arg(8)+60) & 0x100) return {};
+            std::vector<Va> own;
+            for (unsigned i = 0; i < 3; ++i) {
+                const auto token = standard_token(call.memory,i);
+                if (token && token != UINT64_MAX && (token < 0x100 || token > 0x102)) own.push_back(token);
+            }
+            return own.empty() ? std::vector<darwin::Inherited>{} : pass_on(&own,true);
+        }
+        if (!pass_on) return {};
+        if (!list) return pass_on(nullptr,false);
+        std::vector<Va> only(list->second/8);
+        if (!only.empty()) call.memory.read(list->first,only.data(),8*only.size());
+        return pass_on(&only,false);
+    }
+
+    // The program that a command line names. Without quotes the name may hold
+    // spaces, so each longer part is tried in turn. A name without a folder is
+    // looked for beside this program, in the current and the system folders
+    // and along PATH.
+    std::shared_ptr<File> find_program(Memory& m, std::u16string_view command) {
+        std::vector<std::u16string> folders;
+        if (parameters)
+            if (const auto own = unicode_string(m,parameters+0x60); own.find(u'\\') != own.npos)
+                folders.push_back(own.substr(0,own.rfind(u'\\')));
+        folders.push_back(files.current_directory());
+        for (const auto* folder : {uR"(C:\Windows\System32)",uR"(C:\Windows\System)",uR"(C:\Windows)"}) folders.emplace_back(folder);
+        const auto path = environment ? environment->get(u"PATH").value_or(u"") : std::u16string{};
+        for (std::size_t at = 0; at < path.size();) {
+            auto end = std::min(path.find(u';',at),path.size());
+            auto folder = path.substr(at,end-at);
+            std::erase(folder,u'"');
+            if (!folder.empty()) folders.push_back(std::move(folder));
+            at = end+1;
+        }
+        std::optional<FileError> failure;
+        const auto attempt = [&](const std::u16string& name) -> std::shared_ptr<File> {
+            try {
+                if (!(files.info(name).attributes & 0x10)) return files.open(name,0x80000000u,1,3);
+                if (!failure) failure.emplace(5,"program name is a folder");
+            } catch (const FileError& e) {
+                // A command line that names no possible file names no file.
+                if (!failure) failure.emplace(e.code == 123 ? 2 : e.code,"no such program");
+                if (e.code != 2 && e.code != 3 && e.code != 123) throw;
+            }
+            return nullptr;
+        };
+        const auto look = [&](std::u16string name) -> std::shared_ptr<File> {
+            const auto last = name.find_last_of(u"\\/:");
+            if (name.find(u'.',last == name.npos ? 0 : last+1) == name.npos) name += u".exe";
+            if (last != name.npos) return attempt(name);
+            for (const auto& folder : folders)
+                if (auto file = attempt(folder+u"\\"+name)) return file;
+            return nullptr;
+        };
+        if (command.front() == u'"') {
+            const auto end = command.find(u'"',1);
+            if (auto file = look(std::u16string(command.substr(1,end == command.npos ? end : end-1)))) return file;
+        } else {
+            for (std::size_t end = 0; end != command.npos;) {
+                end = command.find_first_of(u" \t",end);
+                const auto name = command.substr(0,end);
+                if (end != command.npos) end = command.find_first_not_of(u" \t",end);
+                if (auto file = look(std::u16string(name))) return file;
+            }
+        }
+        throw failure.value_or(FileError(2,"no such program"));
+    }
+
+    Va launch(Call& call, bool wide, std::vector<darwin::Inherited> passed) {
         auto& m = call.memory;
         auto arg = [&](unsigned i) { return call.arg(i); };
         auto text = [&](unsigned i) {
@@ -872,21 +1056,14 @@ struct ProcessApi::Impl {
         auto application = text(0), command = text(1);
         if (arg(0) && application.empty()) throw FileError(3, "empty application name");
         const bool searched = application.empty();
-        if (searched) {
-            auto args = split_command_line(command);
-            if (args.empty() || args.front().find_first_not_of(u' ') == std::u16string::npos) throw FileError(87, "empty child command");
-            application = std::move(args.front());
-            auto last = application.substr(application.find_last_of(u"\\/") + 1);
-            if (last.find(u'.') == last.npos) application += u".exe";
-        }
+        if (searched && (command.empty() || command[0] == u' ' || command[0] == u'\t'))
+            throw FileError(87, "a command line starts with the program");
         if (command.empty()) command = u"\"" + application + u"\"";
         if (command.size() >= 32767) throw FileError(206, "child command too long");
         const bool suspended = Dword(arg(5)) & 4;
         const bool debugged = Dword(arg(5)) & 3; // DEBUG_PROCESS, DEBUG_ONLY_THIS_PROCESS
         // Accepted without effect: console and process-group placement,
-        // job breakaway, default error mode, priority classes, inherited
-        // affinity and STARTUPINFOEX attribute lists (which only narrow the
-        // inherited handles; children receive standard streams only).
+        // default error mode, priority classes and inherited affinity.
         // Protected or packaged creation remains unsupported.
         constexpr Dword accepted = 3u | 0x08000000u | 0x400u | 4u | 0x8u | 0x10u | 0x200u | 0x80000u |
             0x04000000u | 0x01000000u | 0x10000u | 0x20u | 0x40u | 0x80u | 0x4000u | 0x8000u;
@@ -904,26 +1081,60 @@ struct ProcessApi::Impl {
         if (!directory) throw FileError(267, "invalid child working directory");
 
         const auto image = [&] {
-            try { return files.open(application, 0x80000000u, 1, 3); }
-            catch (const FileError& e) {
-                // A command line that names no possible file names no file.
-                if (searched && e.code == 123) throw FileError(2, "invalid program name");
-                throw;
-            }
+            return searched ? find_program(m,command) : files.open(application, 0x80000000u, 1, 3);
         }();
-        check_image(*image);
+        const bool windows = check_image(*image) != 3;
         const auto creation = Dword(arg(5));
-        const auto job_list = inherited_jobs(creation, (creation & 0x80000u) && m.read<Dword>(startup) >= 112
-                                                           ? m.read<Va>(startup + 104) : 0, m);
+        const auto job_list = listed_jobs(call);
         const auto image_path = files.final_name(*image);
         std::array<darwin::Redirect, 3> streams{};
+        auto fields = startup_fields(m,startup,wide,image_path);
         const bool redirected = m.read<Dword>(startup + 60) & 0x100;
+        const bool inherits = arg(4);
+        if (!inherits && (redirected || windows)) passed.clear();
+        const bool has_console = console || console_subsystem;
         for (unsigned index = 0; index < streams.size(); ++index) {
+            auto& value = fields.standard[index];
             const auto token = redirected ? m.read<Va>(startup + 80 + 8 * index) : standard_token(m,index);
-            // Without STARTF_USESTDHANDLES a console program shares its
-            // parent's console streams even when it inherits no handles.
-            const bool console_stream = !redirected && token >= 0x100 && token <= 0x102;
-            streams[index] = redirect(token,index,arg(4) || console_stream);
+            const auto host = [&] {
+                value = 0x100+index;
+                streams[index] = redirect(value,index,true);
+            };
+            const bool own_stream = token >= 0x100 && token <= 0x102;
+            // A program that opens a console of its own uses that one.
+            if (!redirected && !windows && !(creation & 8) && (creation & 0x10 || (!has_console && !token))) {
+                host();
+                continue;
+            }
+            value = inherits ? token : 0;
+            if (index == 2) streams[index].standard = 2; // for messages of the runner
+            if (!token || token == UINT64_MAX) continue;
+            if ((creation & 8 && !redirected) || (windows && own_stream && Pipe::standard_type(unsigned(token-0x100)) == 2)) {
+                value = 0;
+                continue;
+            }
+            if (!inherits && (redirected || windows)) continue;
+            const auto object = handles.find(token);
+            if (object != handles.end() && object->second.console) {
+                if (windows) value = 0;
+                else host();
+                continue;
+            }
+            // An inherited file or pipe is the very same handle in the child,
+            // whose end shows once the child closes it. The host's stream
+            // would keep it open; there only messages of the runner go.
+            const auto same = std::ranges::find(passed,token,&darwin::Inherited::token);
+            using Kind = Transfer::Kind;
+            if (same != passed.end() && (same->handle.kind == Kind::pipe || same->handle.kind == Kind::file ||
+                                         same->handle.kind == Kind::named_pipe)) {
+                value = token;
+                continue;
+            }
+            // Any other value is copied as it is, whatever it stands for.
+            auto stream = redirect(token,index,inherits || own_stream);
+            if (!stream.pipe && !stream.file && stream.standard < 0) continue;
+            streams[index] = std::move(stream);
+            value = 0x100+index;
         }
         if (handles.size() > handle_limit - first_handle - 2) throw FileError(4, "process handle table full");
         auto block = arg(6) ? Environment::read_block(m, arg(6), Dword(arg(5)) & 0x400u)
@@ -948,10 +1159,32 @@ struct ProcessApi::Impl {
             arguments.push_back("--d3d");
             arguments.push_back(route);
         }
-        const auto [id,channel] = identifiers.process(files);
+        auto [id,channel] = identifiers.process(files);
+        // Another launch tree in this prefix may have the same IDs.
+        for (unsigned i = 0; arena && i < 64 && arena->find_process(id); ++i) id = identifiers.process(files).first;
+        darwin::Shared::Ref place;
+        if (arena) place = arena->reserve(id,current_id(),image_path,creation & 0x01000000u,job_list); // CREATE_BREAKAWAY_FROM_JOB
+        struct Reservation {
+            darwin::Shared* arena;
+            darwin::Shared::Ref place;
+            ~Reservation() { if (arena && place) arena->cancel(place); }
+        } reservation{arena.get(),place};
+        // The child holds its shared objects before this process can let go.
+        if (place) for (const auto& item : passed)
+            if (const auto& shared = item.handle.shared) arena->lend(shared->first,shared->second,place.index);
+        struct Running {
+            Jobs& jobs;
+            Dword id;
+            bool failed{true};
+            ~Running() { if (failed) jobs.finished(id); }
+        } running{*jobs,id};
+        jobs->started(id);
         auto child = darwin::Child::spawn(*image,std::move(arguments),streams,std::move(block),
-                                          startup_fields(m,startup,wide,image_path),id,channel,
-                                          suspended || debugged);
+                                          std::move(fields),id,channel,
+                                          suspended || debugged,arena,place,std::move(passed));
+        reservation.arena = nullptr;
+        running.failed = false;
+        child->on_exit([weak = std::weak_ptr(jobs),id](Dword) { if (const auto all = weak.lock()) all->finished(id); });
         if (!(children.size() & 31)) std::erase_if(children,[](const auto& entry) { return entry.second.process.expired(); });
         Va process{}, thread{};
         try {
@@ -961,8 +1194,6 @@ struct ProcessApi::Impl {
             thread = add({{}, child, thread_flags, true});
             std::array<Va, 3> out{process, thread, (Va{id+1} << 32) | id};
             m.write(info, out);
-            // A suspended child joins before it runs; the job sees it at once.
-            for (const auto& job : job_list) job->assign(child,id);
             if (debugged) {
                 const auto [base,entry] = image_layout(*image);
                 debug_attach(child,id,base,entry,!suspended);
@@ -979,6 +1210,8 @@ struct ProcessApi::Impl {
     }
 
     std::optional<Va> invoke(std::string_view name, Call& call) {
+        std::vector<darwin::Inherited> passed;
+        if (name.starts_with("CreateProcess")) passed = inherited(call);
         std::unique_lock lock(mutex);
         if (name == "CreateFileW" || name == "CreateFileA") return open_console(call,name.ends_with('W'));
         if (Console::global(name)) return console_settings(lock,name,call);
@@ -989,9 +1222,9 @@ struct ProcessApi::Impl {
         if (name == "DuplicateHandle") return duplicate(call);
         if (name.find("Debug") != name.npos) return debug_api(lock,name,call);
         if (name == "CreatePipe") return create_pipe(call);
-        if (name == "CreateProcessW" || name == "CreateProcessA") return launch(call, name.ends_with('W'));
+        if (name == "CreateProcessW" || name == "CreateProcessA") return launch(call, name.ends_with('W'), std::move(passed));
         const auto handle = call.arg(0);
-        if (name=="ResumeThread") {
+        if (name=="ResumeThread") { // of a child that has not started; others in child_control.cpp
             if (handle<first_handle || handle>=handle_limit) return std::nullopt;
             const auto& item=get(handle);
             if (!item.thread || !item.child) throw FileError(6,"not a primary thread");
@@ -1046,7 +1279,8 @@ struct ProcessApi::Impl {
                 if (!(access & 0x90000081u)) throw FileError(5,"missing pipe attributes");
                 if (index > 0) pipe = Pipe::inherited_stream(index);
                 const auto server = index >= 0 ? !index : pipe->readable();
-                const std::array<Dword,4> values{Dword(server),0,pipe ? pipe->capacity() : 0u,1};
+                const auto size = pipe ? pipe->asked : 4096u;
+                const std::array<Dword,4> values{Dword(server),size,size,1};
                 for (unsigned i=1; i<=values.size(); ++i)
                     if (call.arg(i)) call.memory.check_write(call.arg(i),sizeof(Dword));
                 for (unsigned i=1; i<=values.size(); ++i)
@@ -1082,8 +1316,18 @@ struct ProcessApi::Impl {
             startup[2] = text(parameters+0xc0,narrow_startup[1]);
             startup[3] = text(parameters+0xb0,narrow_startup[0]);
             m.read(parameters+0x88,&startup[4],32);
-            startup[8] = m.read<std::uint16_t>(parameters+0xa8);
-            m.read(parameters+0x20,&startup[10],24);
+            startup[8] = m.read<std::uint16_t>(parameters+0xa8) |
+                         Va{m.read<std::uint16_t>(parameters+0xe0)} << 16; // RuntimeData: cbReserved2, lpReserved2
+            startup[9] = m.read<Va>(parameters+0xe8);
+            // Without STARTF_USESTDHANDLES the wide form leaves the members
+            // alone, and the narrow one, which keeps its first answer, sets
+            // them to INVALID_HANDLE_VALUE.
+            if (startup[7]>>32 & 0x100) m.read(parameters+0x20,&startup[10],24);
+            else if (wide) {
+                m.write(handle,startup.data(),80);
+                return 0;
+            } else startup[10] = startup[11] = startup[12] = UINT64_MAX;
+            if (!wide) startup = narrow_information.value_or(startup), narrow_information = startup;
             m.write(handle,startup);
             return 0;
         }
@@ -1186,7 +1430,7 @@ struct ProcessApi::Impl {
         if (!(object.access & (object.thread ? 0x840 : 0x1400))) throw FileError(5,"missing query access");
         if (object.thread != (name == "GetExitCodeThread" || name == "GetThreadId" || name == "GetProcessIdOfThread"))
             throw FileError(6, "wrong process handle kind");
-        if (name == "GetThreadId") return child->id()+1;
+        if (name == "GetThreadId") return object.thread_id();
         if (name == "GetProcessId" || name == "GetProcessIdOfThread") return child ? child->id() : current_id();
         call.memory.write(call.arg(1), child ? child->exit_code(object.thread).value_or(still_active) : still_active);
         return 1;
@@ -1215,19 +1459,34 @@ std::optional<std::u16string> ProcessApi::inspect_process(Va token, unsigned req
     if (access&0x400) access|=0x1000; // QUERY_INFORMATION grants LIMITED_INFORMATION
     if ((access&required_access)!=required_access) throw FileError(5,"insufficient process access");
     if (!item.child) return std::nullopt;
-    return impl_->children.at(item.child->id()).path;
+    return impl_->image_path(item.child);
 }
 
-std::vector<ProcessApi::ChildInfo> ProcessApi::active_children() const {
+void ProcessApi::bind_shared(std::shared_ptr<darwin::Shared> arena) {
+    impl_->named.bind_shared(arena);
+    impl_->jobs->bind_shared(arena);
+    impl_->arena = std::move(arena);
+}
+
+bool ProcessApi::ended_by_job() const { return impl_->ended_by_job; }
+std::shared_ptr<void> ProcessApi::wrap_job(const darwin::Shared::Made& made) { return impl_->jobs->wrap(made); }
+
+std::vector<ProcessApi::ProcessInfo> ProcessApi::other_processes() const {
+    std::vector<ProcessInfo> result;
+    if (impl_->arena) {
+        for (auto& item : impl_->arena->list())
+            if (item.id != current_id()) result.push_back({item.id,item.parent,std::move(item.path),!item.primary});
+        return result;
+    }
     std::lock_guard lock(impl_->mutex);
-    std::vector<ChildInfo> result;
     for (const auto& [id,entry] : impl_->children) {
         auto child = entry.process.lock();
-        if (child && !child->exit_code()) result.push_back({id,entry.path,!child->exit_code(true)});
+        if (child && !child->exit_code()) result.push_back({id,current_id(),entry.path,!child->exit_code(true)});
     }
     return result;
 }
 
+std::optional<std::uint32_t> ProcessApi::pipe_io(Call& call, const NamedPipes::Io& io) { return impl_->named.native(call,io); }
 std::uint32_t ProcessApi::allocate_thread_id() { return impl_->identifiers.thread(); }
 bool ProcessApi::cancel_wait(unsigned thread) { return impl_->named.cancel_wait(thread); }
 
@@ -1246,7 +1505,7 @@ std::optional<Va> ProcessApi::query_process(Call& call) {
         if (!item.child) return std::nullopt;
         child = item.child;
         access = item.access;
-        if (const auto entry = impl_->children.find(child->id()); entry != impl_->children.end()) path = entry->second.path;
+        path = impl_->image_path(child);
     }
     if (!(access & 0x1400)) return access_denied;
     const auto kind = Dword(call.arg(1));
@@ -1264,7 +1523,7 @@ std::optional<Va> ProcessApi::query_process(Call& call) {
         put(16, Va{0xff});
         put(24, Va{8});
         put(32, Va{child->id()});
-        put(40, Va{current_id()});
+        put(40, Va{child->foreign() ? impl_->arena->status(child->place()).value_or(darwin::Shared::Status{}).parent : current_id()});
         break;
     case 4: data.resize(32); break; // ProcessTimes: not sampled across runners
     case 7: { // ProcessDebugPort
@@ -1298,6 +1557,8 @@ std::optional<Va> ProcessApi::query_process(Call& call) {
     } catch (const MemoryFault&) { return access_violation; }
     return Va{0};
 }
+const std::shared_ptr<darwin::Shared>& ProcessApi::arena() const { return impl_->arena; }
+
 void ProcessApi::bind_parameters(Va parameters, std::array<Va,2> narrow) {
     impl_->parameters = parameters;
     impl_->narrow_startup = narrow;
@@ -1337,8 +1598,57 @@ std::optional<ProcessApi::Remote> ProcessApi::remote(Va handle) const {
     if (it == impl_->handles.end()) return std::nullopt;
     const auto& object = it->second;
     if (object.pipe || object.job || object.console || object.stream >= 0) return std::nullopt;
-    return Remote{object.child,object.thread,object.access};
+    return Remote{object.child,object.thread,object.access,object.thread && object.child ? object.thread_id() : 0};
 }
+
+ChildPtr ProcessApi::process_by_id(std::uint32_t id) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->process_by_id(id);
+}
+std::u16string ProcessApi::image_path(const ChildPtr& process) const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->image_path(process);
+}
+Va ProcessApi::open_thread(const ChildPtr& process, std::uint32_t tid, std::uint32_t access, std::uint32_t flags) {
+    std::lock_guard lock(impl_->mutex);
+    Object object{};
+    object.child = process;
+    object.thread = true;
+    object.tid = tid;
+    object.access = access;
+    object.flags = flags;
+    return impl_->add(std::move(object));
+}
+
+std::optional<Transfer> ProcessApi::export_handle(Va handle) {
+    if (NamedPipes::owns(handle)) return impl_->named.export_handle(handle);
+    std::lock_guard lock(impl_->mutex);
+    if (handle >= 0x100 && handle <= 0x102) {
+        const auto& flags = impl_->standard[handle-0x100];
+        if (!flags) return std::nullopt;
+        Object object{};
+        object.stream = int(handle-0x100);
+        object.flags = *flags;
+        return impl_->pass(object);
+    }
+    const auto it = impl_->handles.find(handle);
+    return it == impl_->handles.end() ? std::nullopt : std::optional(impl_->pass(it->second));
+}
+
+Va ProcessApi::import_handle(Transfer& from, std::uint32_t access, std::uint32_t flags, Va exact) {
+    if (from.kind == Transfer::Kind::named_pipe) return impl_->named.import_handle(from,access,flags,exact);
+    std::lock_guard lock(impl_->mutex);
+    return impl_->receive(from,access,flags,exact);
+}
+
+std::vector<Va> ProcessApi::inheritable() const {
+    auto result = impl_->named.inheritable();
+    std::lock_guard lock(impl_->mutex);
+    for (const auto& [handle,object] : impl_->handles) if (object.flags & inherit) result.push_back(handle);
+    return result;
+}
+
+void ProcessApi::bind_inheritance(Inheritance inheritance) { impl_->pass_on = std::move(inheritance); }
 
 void ProcessApi::bind_names(ObjectNames& names) { impl_->names = &names; }
 
@@ -1348,7 +1658,7 @@ Va ProcessApi::insert_job(const std::shared_ptr<void>& job, const std::u16string
     Object object{};
     object.access = access;
     object.flags = flags;
-    object.job = job ? std::static_pointer_cast<JobHandle>(job) : impl_->new_job(path);
+    object.job = job ? std::static_pointer_cast<Job>(job) : impl_->new_job(path);
     return impl_->add(std::move(object));
 }
 
@@ -1380,6 +1690,7 @@ void ProcessApi::request_stop() {
 
 WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
     if (handle == UINT64_MAX) return {[] { return false; }}; // the current process
+    if (NamedPipes::owns(handle)) return impl_->named.wait_source(handle,std::move(wake));
     if (handle < first_handle || handle >= handle_limit) return {{},6};
     std::lock_guard lock(impl_->mutex);
     auto it = impl_->handles.find(handle);
@@ -1387,7 +1698,7 @@ WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
     const auto& object = it->second;
     if (object.job) {
         if (!(object.access & 0x100000)) return {{},5};
-        return object.job->job->wait_source(std::move(wake));
+        return object.job->wait_source();
     }
     if (object.pipe || object.stream >= 0) return {{},6};
     if (object.console) {
@@ -1404,6 +1715,7 @@ WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
 
 ChildReport ProcessApi::finish_children() {
     request_stop();
+    if (impl_->arena) impl_->arena->ending();
     // All guest threads and detach callbacks have finished. Drop the
     // parent's pipe endpoints before waiting, so readers can observe EOF.
     std::vector<ChildPtr> children;

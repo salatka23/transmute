@@ -99,7 +99,7 @@ static int jobs(void) {
     CHECK(query(job, process_ids, list, sizeof(list), &length) && length == 16);
     CHECK((u32)list[0] == 1 && (u32)(list[0] >> 32) == 1 && list[1] == pi.pid);
     SetLastError(0);
-    CHECK(!query(job, process_ids, list, 8, &length) && GetLastError() == 234);
+    CHECK(!query(job, process_ids, list, 8, &length) && GetLastError() == 24);
     u32 accounting[12];
     CHECK(query(job, basic_accounting, accounting, 48, &length) && length == 48);
     CHECK(accounting[9] == 1 && accounting[10] == 1 && accounting[11] == 0);

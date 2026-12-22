@@ -1219,6 +1219,10 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 m.write<std::uint32_t>(startup+60,0x100);
                 for (unsigned i = 0; i < 3; ++i) m.write<Va>(startup+80+8*i,(*handles)[i]);
             }
+            if (const auto passed = streams_.inheritance(m); !passed.empty()) {
+                m.write<std::uint16_t>(startup+66,static_cast<std::uint16_t>(passed.size()));
+                m.write<Va>(startup+72,temp(passed.data(),passed.size()));
+            }
             const auto app = application.empty() ? 0 : temp_wide(application), line = temp_wide(command);
             const Va flags = environment ? 0x400 : 0;
             if (!process("CreateProcessW",{app,line,0,0,1,flags,environment,0,startup,info})) return 0;

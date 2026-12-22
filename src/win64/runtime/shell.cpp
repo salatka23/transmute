@@ -101,6 +101,60 @@ std::optional<unsigned> folder_id(Memory& memory, Va list) {
 
 constexpr unsigned create_folder=0x8000, dont_verify=0x4000;
 
+// The values of the current user's "User Shell Folders" key, which say where
+// a folder has been moved. Folders without a value there cannot move.
+struct UserFolder { unsigned csidl; View value; };
+constexpr UserFolder user_folders[]{
+    {0x00,u"desktop"},{0x02,u"programs"},{0x05,u"personal"},{0x06,u"favorites"},{0x07,u"startup"},
+    {0x08,u"recent"},{0x09,u"sendto"},{0x0b,u"start menu"},{0x0d,u"my music"},{0x0e,u"my video"},
+    {0x13,u"nethood"},{0x15,u"templates"},{0x1a,u"appdata"},{0x1b,u"printhood"},{0x1c,u"local appdata"},
+    {0x20,u"cache"},{0x21,u"cookies"},{0x22,u"history"},{0x27,u"my pictures"},
+    {0x30,u"administrative tools"},{0x3b,u"cd burning"}};
+
+String moved_folder(const Registry& registry,Environment& environment,const shell_folders::Location& folder) {
+    if (!folder.path) return {};
+    String name;
+    for (const auto& item : user_folders) if (item.csidl==folder.csidl) name=item.value;
+    if (name.empty()) {
+        if (folder.csidl!=shell_folders::none) return {};
+        name=u"{"; // others go by their identifier
+        constexpr unsigned order[]{3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
+        for (unsigned i=0;i<16;++i) {
+            if (i==4 || i==6 || i==8 || i==10) name+=u'-';
+            for (const unsigned digit : {folder.key[order[i]]>>4,folder.key[order[i]]&15})
+                name+=static_cast<char16_t>(digit<10 ? u'0'+digit : u'a'+digit-10);
+        }
+        name+=u'}';
+    }
+    const auto values=registry.strings(uR"(hkcu\software\microsoft\windows\currentversion\explorer\user shell folders)");
+    const auto found=values.find(name);
+    if (found==values.end()) return {};
+    auto path=found->second;
+    // The profile is the user's, whatever this process's variable says.
+    constexpr View home=u"%userprofile%";
+    if (fold_case(path).starts_with(home)) path.replace(0,home.size(),shell_folders::current_user);
+    path=environment.expand_strings(path);
+    while (path.size()>3 && path.back()==u'\\') path.pop_back();
+    // Only an absolute path without a missing variable names a folder.
+    const bool drive=path.size()>=3 && path[1]==u':' && path[2]==u'\\';
+    if ((!drive && !path.starts_with(uR"(\\)")) || path.find(u'%')!=path.npos) return {};
+    return path;
+}
+
+// Where a folder is now; `standard` asks for its default place.
+String folder_path(const Registry& registry,Environment& environment,const shell_folders::Location& folder,View profile,bool standard) {
+    if (!standard && profile==shell_folders::current_user)
+        if (auto moved=moved_folder(registry,environment,folder); !moved.empty()) return moved;
+    return folder.resolve(profile);
+}
+
+const shell_folders::Location* legacy_folder(unsigned id) {
+    id&=0xff;
+    if (id==0x10) id=0; // the desktop directory
+    const auto entry=std::ranges::find(shell_folders::locations,id,&shell_folders::Location::csidl);
+    return entry==std::end(shell_folders::locations) ? nullptr : entry;
+}
+
 unsigned ensure_folder(Files& files,const String& path,unsigned flags) {
     if (path.empty()) return invalid_arg;
     try {
@@ -175,14 +229,14 @@ unsigned publish_folder(Memory& memory,Com& com,Va output,unsigned csidl) {
     return publish_item(memory,com,output,&item,sizeof(item));
 }
 
-unsigned known_folder_path(Call& c,Files& files,Platform& platform,VirtualMemory& vm,Com& com) {
+unsigned known_folder_path(Call& c,Files& files,const Registry& registry,Environment& environment,Platform& platform,VirtualMemory& vm,Com& com) {
     const auto output=c.arg(3);
     if (!output) return invalid_arg;
     c.memory.write<Va>(output,0);
     const auto flags=static_cast<unsigned>(c.arg(1));
     constexpr unsigned init=0x0800, default_path=0x0400, not_parent_relative=0x0200;
-    // The guest is unpackaged and has no redirected folders. DEFAULT_PATH
-    // still verifies the directory unless DONT_VERIFY is requested.
+    // DEFAULT_PATH still verifies the directory unless DONT_VERIFY is
+    // requested.
     if (!c.arg(0) || (flags&~0x000fff00u) ||
         ((flags&not_parent_relative) && !(flags&default_path)) ||
         ((flags&init) && !(flags&create_folder))) return invalid_arg;
@@ -191,7 +245,7 @@ unsigned known_folder_path(Call& c,Files& files,Platform& platform,VirtualMemory
     if (!folder->path) return 0x80004005u; // E_FAIL for a virtual folder
     String profile;
     if (auto result=user_profile(c,platform,vm,c.arg(2),profile)) return result;
-    const auto path=folder->resolve(profile);
+    const auto path=folder_path(registry,environment,*folder,profile,flags&default_path);
     if (auto result=ensure_folder(files,path,flags)) return result;
     const auto bytes=(path.size()+1)*sizeof(char16_t);
     return publish_item(c.memory,com,output,path.c_str(),bytes);
@@ -540,7 +594,7 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         return array;
     }
     if (name=="SHGetKnownFolderPath") {
-        try { return known_folder_path(c,files_,platform_,vm_,com_); }
+        try { return known_folder_path(c,files_,registry_,env_,platform_,vm_,com_); }
         catch (const MemoryFault&) { return 0x80004003u; }
         catch (const std::bad_alloc&) { return 0x8007000eu; }
     }
@@ -560,7 +614,7 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         if (!folder->path) return 0x80004005u;
         String profile;
         if (auto result=user_profile(c,platform_,vm_,c.arg(2),profile)) return result;
-        const auto path=folder->resolve(profile);
+        const auto path=folder_path(registry_,env_,*folder,profile,c.arg(1)&0x0400);
         if (auto result=ensure_folder(files_,path,static_cast<unsigned>(c.arg(1)))) return result;
         try {
             const auto bytes=shell_pidl::encode(path);
@@ -575,8 +629,8 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         if (!output) return invalid_arg;
         memory_.write<Va>(output,0);
         if (location && c.arg(3)) return invalid_arg;
+        String profile(shell_folders::current_user);
         if (location && c.arg(2)) {
-            String profile;
             if (auto result=user_profile(c,platform_,vm_,c.arg(2),profile)) return result;
         }
         const auto flags=static_cast<unsigned>(c.arg(1));
@@ -588,7 +642,17 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
             return publish_item(memory_,com_,output,&root,sizeof(root));
         }
         if (!virtual_folder(id)) {
-            if (auto result=ensure_folder(files_,shell_folders::legacy(id),flags)) return result;
+            const auto* folder=legacy_folder(id);
+            if (!folder) return invalid_arg;
+            const auto path=folder_path(registry_,env_,*folder,profile,false);
+            if (auto result=ensure_folder(files_,path,flags)) return result;
+            // The item of a CSIDL stands for the folder's default place.
+            if (path!=folder->resolve(shell_folders::current_user)) {
+                try {
+                    const auto bytes=shell_pidl::encode(path);
+                    return publish_item(memory_,com_,output,bytes.data(),bytes.size());
+                } catch (const FileError& e) { return 0x80070000u|e.code; }
+            }
         }
         return publish_folder(memory_,com_,output,id);
     }
@@ -607,7 +671,10 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
                 return result;
             }
         }
-        const auto path=profile.empty() ? shell_folders::legacy(id) : shell_folders::legacy(id,profile);
+        if (profile.empty()) profile=shell_folders::current_user;
+        const auto* folder=legacy_folder(id);
+        // SHGFP_TYPE_DEFAULT asks for the place before any move.
+        const auto path=folder ? folder_path(registry_,env_,*folder,profile,hresult && c.arg(3)==1) : String{};
         const auto error=ensure_folder(files_,path,id);
         if (error || path.size()>=max_path) {
             if (name.back()=='W') memory_.write<std::uint16_t>(dest,0);
@@ -616,7 +683,6 @@ std::optional<Va> Runtime::shell_api(std::string_view name, Call& c) {
         }
         if (name.back()=='W') write(dest,path);
         else {
-            // All current shell-folder paths are ASCII.
             auto bytes=utf8(path);
             memory_.write(dest,bytes.c_str(),bytes.size()+1);
         }

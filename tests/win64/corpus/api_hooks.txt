@@ -1,0 +1,8 @@
+code: state 1000, protection 20, type 1000000
+starts with 0f 1f 44 00 00
+before: 7
+writable 1, was 20
+hooked: 1008, calls 1
+by name: 1021, calls 2
+others: 1
+restored: 7, calls 2

@@ -53,6 +53,10 @@ struct GuestThread {
     } stack;
     Va instruction_limit;
     std::function<void(GuestThread&)> service;
+    // Whether a service's address holds code that the program has written
+    // there, to be run like any other. Asked only once `patched` is set.
+    std::function<bool(Va)> code_at;
+    const std::atomic<bool>* patched{};
     std::function<bool(GuestThread&, unsigned, Va, std::span<const Va>)> exception;
     std::atomic<bool>* stop{};
     // Raised by thread control while another thread asks this one to suspend

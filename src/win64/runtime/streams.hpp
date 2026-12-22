@@ -2,8 +2,10 @@
 
 #include "win64/memory.hpp"
 
+#include <array>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -27,6 +29,13 @@ public:
     Va error_table(Memory& memory, bool count);
     void thread_exit(Va teb);
     void flush_all();
+    // The descriptors a child process takes over, in the form that C runtimes
+    // use at lpReserved2: a count, a flag byte for each and then the handles.
+    // The standard ones follow the standard handles and are left out.
+    std::vector<std::uint8_t> inheritance(Memory& memory);
+    // What the standard descriptors of a child stand for.
+    void standard(Memory& memory, const std::array<Va,3>& handles);
+    void inherit(Memory& memory, std::span<const std::uint8_t> data);
     // Every open FILE*, or only those that tmpfile created.
     std::vector<Va> open_files(bool temporary);
     void mark_temporary(Va file);

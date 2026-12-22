@@ -77,8 +77,8 @@ static int lcid_w(u16* s) {
 }
 
 static int page(u32 cp) {
-    u32 bit = cp == 437 ? 1 : cp == 1252 ? 2 : cp == 20127 ? 4 : cp == 65001 ? 8 : 0;
-    CALLBACK_CHECK(bit && !(page_mask & bit) && IsValidCodePage(cp));
+    u32 bit = cp == 437 ? 1 : cp == 1252 ? 2 : cp == 20127 ? 4 : cp == 65001 ? 8 : 16;
+    CALLBACK_CHECK((bit == 16 || !(page_mask & bit)) && IsValidCodePage(cp));
     page_mask |= bit;
     if (++pages != stop_at) return 1;
     SetLastError(0x1234);
@@ -183,9 +183,9 @@ static int enumerations(void) {
     FAILS(EnumSystemCodePagesW(0, 1), 87);
     FAILS(EnumSystemCodePagesA((int (*)(char*))1, 1), 998);
     CHECK(!pages && !names);
-    CHECK(EnumSystemCodePagesA(page_a, 1) && pages == 4 && page_mask == 15);
+    CHECK(EnumSystemCodePagesA(page_a, 1) && pages > 40 && page_mask == 31);
     pages = page_mask = 0;
-    CHECK(EnumSystemCodePagesW(page_w, 2) && pages == 4 && page_mask == 15);
+    CHECK(EnumSystemCodePagesW(page_w, 2) && pages > 40 && page_mask == 31);
     pages = page_mask = 0;
     stop_at = 2;
     CHECK(EnumSystemCodePagesW(page_w, 1) && pages == 2 && GetLastError() == 0x1234);

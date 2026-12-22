@@ -1,0 +1,24 @@
+65001 to wide: 0 error 122: 61 62 63 64 65 66
+3 to wide: 0 error 122: 61 62 2a 2a 2a 2a
+65001 from wide: 0 error 122, unknown 0: e6 97 a5 2a 2a 2a
+932 from wide: 0 error 122, unknown 0: 93 fa 2a 2a 2a 2a
+1251 to wide: 4 error 0: 43f 440 21 0 2a 2a
+1251 from wide: 4 error 0, unknown 0: ef f0 21 0 2a 2a
+1253 from wide: 3 error 0, unknown 0: e1 e2 0 2a 2a 2a
+1252 from wide: 4 error 0, unknown 1: 23 23 21 0 2a 2a
+1251 from wide: 3 error 0, unknown 1: 61 88 3f 2a 2a 2a
+1251 from wide: 3 error 0, unknown 1: 3f 88 3f 2a 2a 2a
+866 to wide: 3 error 0: 43f 440 0 2a 2a 2a
+1252 to wide: 3 error 0: 90 20ac 0 2a 2a 2a
+1253 to wide: 0 error 1113: 2a 2a 2a 2a 2a 2a
+1253 to wide: 2 error 0: 3f 0 2a 2a 2a 2a
+932 to wide: 5 error 0: 65e5 672c 61 ff71 0 2a
+932 from wide: 5 error 0, unknown 0: 93 fa 96 7b 0 2a
+949 from wide: 5 error 0, unknown 0: a5 e1 a5 e2 0 2a
+936 to wide: 0 error 1113: 2a 2a 2a 2a 2a 2a
+936 to wide: 3 error 0: 770b 3f 0 2a 2a 2a
+950 to wide: 2 error 0: 7119 0 2a 2a 2a 2a
+54936 to wide: 2 error 0: 80 0 2a 2a 2a 2a
+932: 2 bytes, default 3f, leads 81-9f e0-fc 0
+leads: 1 0 0
+valid: 0=0 42=0 437=1 850=1 874=1 1250=1 1258=1 1200=0 10000=1 20866=1 28605=1 50220=1 65000=1 65001=1 12345=0

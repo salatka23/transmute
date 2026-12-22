@@ -285,7 +285,7 @@ std::span<const CoreOps::Entry> CoreOps::nt_objects() {
         const auto view = win32(x,"MapViewOfFileEx",{section,access,start >> 32,start & 0xffffffff,length,wanted});
         x.m.write<Va>(base,view);
         x.m.write<Va>(size,((length ? length : info->size-start)+4095) & ~Va{4095});
-        return 0;
+        return info->preferred && view != info->preferred ? 0x40000003 : 0; // STATUS_IMAGE_NOT_AT_BASE
     };
     static constexpr auto client_id = [](Context& x, Va address) -> std::array<Va,2> {
         return x.m.read<std::array<Va,2>>(address);
@@ -544,11 +544,16 @@ std::span<const CoreOps::Entry> CoreOps::nt_objects() {
                 request.protection = x.arg32(4) | x.arg32(5);
                 protection_access(x.arg32(4));
                 if (!(x.arg32(5) & 0x0d000000)) throw Status{nt::invalid_parameter};
-                if (x.arg32(5) & 0x01000000) throw Status{not_implemented}; // SEC_IMAGE
+                const bool image = x.arg32(5) & 0x01000000; // SEC_IMAGE
+                if (image && !x.arg(6)) throw Status{0xc0000020}; // STATUS_INVALID_FILE_FOR_SECTION
                 request.access = (access & 4 ? Read : 0) | (access & 2 ? Write : 0) | (access & 8 ? Execute : 0);
                 request.flags = flags;
                 bool existing{};
-                return x.r.file_api_.section_handle(request,existing);
+                try { return x.r.file_api_.section_handle(request,existing); }
+                catch (const FileError& e) {
+                    if (image && e.code == 8) throw Status{0xc0000040}; // STATUS_SECTION_TOO_BIG
+                    throw;
+                }
             });
         }); }},
         {T,"NtOpenSection",[](Context& x) { return native(x,[&] { return open(x,ObjectType::Section); }); }},
@@ -752,7 +757,7 @@ std::span<const CoreOps::Entry> CoreOps::nt_objects() {
             x.m.write<Va>(x.arg(4),0);
             if (x.arg32(3) > 1) throw Status{nt::invalid_parameter};
             std::vector<Dword> ids{ProcessApi::current_id()};
-            for (const auto& child : x.r.process_.active_children()) ids.push_back(child.id);
+            for (const auto& child : x.r.process_.other_processes()) ids.push_back(child.id);
             std::ranges::sort(ids);
             if (x.arg32(3)) std::ranges::reverse(ids);
             auto next = ids.begin();

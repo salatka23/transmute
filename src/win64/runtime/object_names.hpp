@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,10 @@ public:
     };
     // `root` is a directory's path, or empty for an absolute name. A final
     // symbolic link is followed unless `open_link` is set.
+    // Looks a full path up among the objects of other processes. The result
+    // has a type only when there is one, and its true path.
+    using Foreign = std::function<Found(const std::u16string& path, bool insensitive)>;
+    void bind_foreign(Foreign foreign);
     Found find(std::u16string_view root, std::u16string_view name, bool insensitive, bool open_link = false);
     // Win32 names: relative to the session's directory, case-sensitive.
     Found find_win32(std::u16string_view name) { return find(session_directory,name,false); }
@@ -67,6 +72,7 @@ private:
     };
     std::mutex mutex_;
     std::map<std::u16string,Entry> entries_; // by full path
+    Foreign foreign_;
 
     std::map<std::u16string,Entry>::iterator child(const std::u16string& directory, std::u16string_view name,
                                                    bool insensitive);
