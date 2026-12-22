@@ -346,7 +346,7 @@ Va no_joystick(Context& x) { return x.arg(0) != ~Va{0} && x.u32(0) >= 16 ? joy_p
 Va joyGetPos(Context& x) { return !x.arg(1) ? mm_bad_param : x.u32(0) >= 16 ? joy_parameters : joy_unplugged; }
 Va joyGetPosEx(Context& x) {
     if (!x.arg(1)) return mm_bad_param;
-    return x.u32(0) >= 16 || x.memory.read<Dword>(x.arg(1)) < 52 ? joy_parameters : joy_unplugged;
+    return x.u32(0) >= 16 ? joy_parameters : joy_unplugged; // the size only matters to a device
 }
 
 // ---- Leftovers ---------------------------------------------------------
