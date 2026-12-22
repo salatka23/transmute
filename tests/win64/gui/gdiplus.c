@@ -70,6 +70,20 @@ IMPORT int GdipGetImageEncodersSize(u32*, u32*);
 IMPORT int GdipGetImageEncoders(u32, u32, codec_info*);
 IMPORT int GdipSaveImageToFile(void*, const u16*, const guid*, const void*);
 IMPORT int GdipLoadImageFromFile(const u16*, void**);
+IMPORT int GdipCreateHatchBrush(int, u32, u32, void**);
+IMPORT int GdipCreateTexture(void*, int, void**);
+IMPORT int GdipSetPageUnit(void*, int);
+IMPORT int GdipSetPageScale(void*, float);
+IMPORT int GdipSetPenDashStyle(void*, int);
+IMPORT int GdipSetInterpolationMode(void*, int);
+IMPORT int GdipSetCompositingMode(void*, int);
+IMPORT int GdipDrawImageRectRectI(void*, void*, int, int, int, int, int, int, int, int, int, void*, void*, void*);
+IMPORT int GdipGetDC(void*, handle*);
+IMPORT int GdipReleaseDC(void*, handle);
+IMPORT int GdipSaveGraphics(void*, u32*);
+IMPORT int GdipRestoreGraphics(void*, u32);
+IMPORT int GdipTranslateWorldTransform(void*, float, float, int);
+IMPORT u32 SetPixel(handle, int, int, u32);
 IMPORT handle CreateCompatibleDC(handle);
 IMPORT handle CreateDIBSection(handle, const bitmap_header*, u32, void**, handle, u32);
 IMPORT handle SelectObject(handle, handle);
@@ -81,11 +95,57 @@ enum { ARGB32 = 0x26200a, RGB24 = 0x21808, UNIT_PIXEL = 2 };
 enum { BLUE = 0xff0000ffu, RED = 0xffff0000u, GREEN = 0xff00ff00u, BLACK = 0xff000000u };
 
 static u32 shared[4 * 4];
-static u8 encoders[4096];
+static u8 encoders[8192];
 static int near(float a, float b) { float d = a - b; return d < 0.01f && d > -0.01f; }
 static int same(const u16* a, const u16* b) {
     while (*a && *a == *b) { ++a; ++b; }
     return *a == *b;
+}
+
+static u32 at(void* bitmap, int x, int y) {
+    u32 color = 0x12345678;
+    return GdipBitmapGetPixel(bitmap, x, y, &color) ? 0x12345678 : color;
+}
+
+// Brushes, pens in page units, scaled pictures, and a DC lent by a bitmap.
+static int drawing(void) {
+    void *canvas = 0, *g = 0, *brush = 0, *pen = 0, *small = 0;
+    if (GdipCreateBitmapFromScan0(16, 16, 0, ARGB32, 0, &canvas) || GdipGetImageGraphicsContext(canvas, &g)) return 70;
+    // HatchStyleHorizontal has one line in eight rows.
+    if (GdipCreateHatchBrush(0, BLACK, RED, &brush) || GdipFillRectangleI(g, brush, 0, 0, 16, 16) || GdipDeleteBrush(brush)) return 71;
+    if (at(canvas, 3, 0) != BLACK || at(canvas, 3, 1) != RED || at(canvas, 9, 8) != BLACK || at(canvas, 9, 15) != RED) return 72;
+    // A pen in pixels keeps its width whatever the page's scale is.
+    u32 state = 0;
+    if (GdipGraphicsClear(g, BLUE) || GdipSaveGraphics(g, &state) || GdipSetPageUnit(g, UNIT_PIXEL) || GdipSetPageScale(g, 4)) return 73;
+    if (GdipCreatePen1(GREEN, 2, UNIT_PIXEL, &pen) || GdipDrawLineI(g, pen, 2, 0, 2, 4) || GdipDeletePen(pen)) return 74;
+    if (at(canvas, 6, 5) != BLUE || at(canvas, 7, 5) != GREEN || at(canvas, 8, 5) != GREEN || at(canvas, 9, 5) != BLUE) return 75;
+    if (GdipRestoreGraphics(g, state) || GdipTranslateWorldTransform(g, 1, 0, 0) || GdipRestoreGraphics(g, state)) return 76;
+    // Dashes of one pixel: three on, one off.
+    if (GdipGraphicsClear(g, BLUE) || GdipCreatePen1(GREEN, 1, 0, &pen) || GdipSetPenDashStyle(pen, 1)) return 77;
+    if (GdipTranslateWorldTransform(g, -1, 0, 0) || GdipDrawLineI(g, pen, 0, 2, 12, 2) || GdipDeletePen(pen)) return 78;
+    int on = 0;
+    for (int x = 0; x < 12; ++x) on += at(canvas, x, 2) == GREEN;
+    if (on < 7 || on > 9) return 79;
+    // A picture of 2 by 1 pixels drawn 8 by 4 without smoothing.
+    if (GdipCreateBitmapFromScan0(2, 1, 0, ARGB32, 0, &small) || GdipBitmapSetPixel(small, 0, 0, RED) ||
+        GdipBitmapSetPixel(small, 1, 0, 0x8000ff00u)) return 80;
+    if (GdipSetInterpolationMode(g, 5) || GdipGraphicsClear(g, BLUE) ||
+        GdipDrawImageRectRectI(g, small, 1, 0, 8, 4, 0, 0, 2, 1, UNIT_PIXEL, 0, 0, 0)) return 81;
+    if (at(canvas, 1, 1) != RED || at(canvas, 9, 1) != BLUE) return 82;
+    u32 half = at(canvas, 6, 1); // half green over blue
+    if (half >> 24 != 255 || (half >> 8 & 255) < 126 || (half >> 8 & 255) > 130 || (half & 255) < 125 || (half & 255) > 129) return 83;
+    // The same picture as a texture, copied with its alpha.
+    if (GdipCreateTexture(small, 0, &brush) || GdipSetCompositingMode(g, 1) || GdipFillRectangleI(g, brush, 1, 8, 8, 4) ||
+        GdipDeleteBrush(brush) || GdipDisposeImage(small)) return 84;
+    if (at(canvas, 1, 9) == at(canvas, 2, 9) || at(canvas, 1, 9) != at(canvas, 3, 9)) return 85;
+    // What GDI draws on a lent DC arrives with the release.
+    handle dc = 0;
+    if (GdipGraphicsClear(g, BLUE) || GdipGetDC(g, &dc) || !dc) return 86;
+    if (GdipGraphicsClear(g, RED) != 4) return 87; // ObjectBusy
+    SetPixel(dc, 3, 3, 0x0000ff);
+    if (GdipReleaseDC(g, dc) || at(canvas, 3, 3) != RED || at(canvas, 4, 3) != BLUE) return 88;
+    if (GdipDeleteGraphics(g) || GdipDisposeImage(canvas)) return 89;
+    return 0;
 }
 
 int entry(void) {
@@ -191,7 +251,7 @@ int entry(void) {
 
     // Encoders and a PNG round trip.
     u32 encoder_count = 0, size = 0;
-    if (GdipGetImageEncodersSize(&encoder_count, &size) || encoder_count != 3 || size > sizeof(encoders)) return 49;
+    if (GdipGetImageEncodersSize(&encoder_count, &size) || encoder_count != 5 || size > sizeof(encoders)) return 49;
     codec_info* codecs = (codec_info*)encoders;
     if (GdipGetImageEncoders(encoder_count, size, codecs)) return 50;
     const guid* png = 0;
@@ -205,7 +265,7 @@ int entry(void) {
     if (GdipGetImagePixelFormat(loaded, &format) || format != ARGB32) return 54;
     if (GdipBitmapGetPixel(loaded, 6, 6, &pixel) || pixel != RED) return 55;
     void* missing = (void*)1;
-    if (GdipLoadImageFromFile(W("C:\\missing.png"), &missing) != 10 || missing) return 56;
+    if (GdipLoadImageFromFile(W("C:\\missing.png"), &missing) != 3 || missing) return 56; // OutOfMemory
 
     // Drawing on a GDI memory DC writes through to its DIB section.
     bitmap_header header = {40, 8, -8, 1, 32, 0, 0, 0, 0, 0, 0};
@@ -224,6 +284,9 @@ int entry(void) {
 
     if (GdipDeletePen(pen) || GdipDeleteBrush(red) || GdipDeleteBrush(black)) return 61;
     if (GdipDeleteGraphics(graphics) || GdipDisposeImage(bitmap) || GdipDisposeImage(loaded)) return 62;
+    const int failed = drawing();
+    if (failed) return failed;
     GdiplusShutdown(token);
+    if (GdipCreateSolidFill(RED, &red) != 18) return 64; // GdiplusNotInitialized
     return PRINT("GDI+ flat API OK\n") ? 0 : 63;
 }

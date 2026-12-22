@@ -153,8 +153,13 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/pool_apps.cpp src/win64/runtime/icu.cpp)
 target_link_libraries(win64_runtime PRIVATE LibXml2::LibXml2
     "-framework Network" "-framework Security" "-framework CoreFoundation" resolv icucore)
-# GDI+ flat API: CoreGraphics rendering over the shared imaging codecs.
-target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp)
+# GDI+ flat API: the objects and their drawing, then the functions by topic.
+target_sources(win64_runtime PRIVATE src/win64/gui/gdiplus.cpp
+    src/win64/gui/gdiplus_path.cpp src/win64/gui/gdiplus_brush.cpp src/win64/gui/gdiplus_image.cpp
+    src/win64/gui/gdiplus_text.cpp src/win64/gui/gdiplus_draw.cpp
+    src/win64/gui/gdiplus_api_graphics.cpp src/win64/gui/gdiplus_api_paths.cpp
+    src/win64/gui/gdiplus_api_brushes.cpp src/win64/gui/gdiplus_api_images.cpp src/win64/gui/gdiplus_api_text.cpp)
+target_link_libraries(win64_runtime PRIVATE z)
 target_link_libraries(win64_runtime PUBLIC win64_engine win64_pe win64_managed win64_vm win64_files win64_seh win64_gui win64_graphics)
 target_compile_options(win64_runtime PRIVATE -Wall -Wextra -Wpedantic "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 add_executable(transmute-win64 src/win64/main.cpp)
