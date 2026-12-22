@@ -95,6 +95,7 @@ void Engine::pass(Context& x) {
         const auto before = s->taken;
         const auto part = take(*s);
         s->time = now;
+        s->recent = std::uint32_t(s->taken - before);
         if (s->played) told.emplace_back(s, std::uint32_t(s->taken - before));
         if (part.size() > mix.size()) mix.resize(part.size());
         auto& session = *s->session;
@@ -331,6 +332,7 @@ struct Client : Object {
         if (stream->running) return au_not_stopped;
         if (stream->flags & flag_event && !stream->event) return au_event_not_set;
         stream->running = stream->begun = true;
+        stream->recent = 0;
         stream->time = now_seconds();
         x.core.state<Engine>().wake(x);
         state_changed(x, stream->session);
@@ -351,6 +353,7 @@ struct Client : Object {
         stream->packets.clear();
         stream->resampler.reset();
         stream->taken = stream->captured = 0;
+        stream->recent = 0;
         stream->part = 0;
         stream->asked = false;
         return s_ok;
@@ -505,12 +508,19 @@ struct AudioClock : Service {
     using Service::Service;
     std::vector<const Interface*> interfaces() const override { return {&clock_type, &clock2_type}; }
 
-    std::uint64_t frames() const { return stream().loopback() ? stream().captured : stream().taken; }
+    // What was heard by now: the last frames taken are on their way.
+    std::uint64_t frames() const {
+        const auto& s = stream();
+        if (s.loopback()) return s.captured;
+        if (!s.running) return s.taken;
+        const auto heard = std::uint64_t(std::max(0.0, now_seconds() - s.time) * s.rate);
+        return s.taken - s.recent + std::min<std::uint64_t>(heard, s.recent);
+    }
     // Positions count bytes, or frames where the device is not shared.
     Va unit() const { return stream().exclusive ? 1 : stream().format.align; }
-    // The position is right for the start of the current period.
+    // What is recorded came at the start of the period.
     void when(Context& x, unsigned argument) const {
-        if (x.arg(argument)) x.put(argument, stream().running ? moment(x, stream().time) : moment(x));
+        if (x.arg(argument)) x.put(argument, stream().loopback() && stream().running ? moment(x, stream().time) : moment(x));
     }
     Va GetFrequency(Context& x) { return x.put(1, Va{stream().layout.rate} * unit()) ? s_ok : e_pointer; }
     Va GetPosition(Context& x) {

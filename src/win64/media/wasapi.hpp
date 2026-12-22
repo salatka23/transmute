@@ -49,7 +49,8 @@ struct Stream {
 
     std::vector<Byte> queue;   // written, but not taken
     std::uint64_t taken{};     // frames
-    double part{}, time{};     // of a frame, and when `taken` was right
+    double part{}, time{};     // of a frame, and when the last frames were taken
+    std::uint32_t recent{};    // those frames, which are heard from then on
     std::unique_ptr<Resampler> resampler;
     std::vector<float> ready;  // at the output's rate
     bool draining{};

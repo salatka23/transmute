@@ -163,7 +163,9 @@ static u32 floats(void** device) {
     if (line) return line;
     CHECK(recorded == frames);
     u64 position, time = 0, frequency;
-    CHECK(!CALL(clock, 3, &frequency) && frequency == 44100 * 8 && !CALL(clock, 4, &position, &time) && position == 8ull * frames && time);
+    CHECK(!CALL(clock, 3, &frequency) && frequency == 44100 * 8);
+    // The last period is still being heard.
+    do CHECK(!CALL(clock, 4, &position, &time) && position <= 8ull * frames && time); while (position < 8ull * frames);
     float peak = 1;
     CHECK(!CALL(device, 3, &iid_meter, 23, (void*)0, &meter) && !CALL(meter, 3, &peak) && peak <= 1 && !CALL(meter, release));
     CHECK(!CALL(client, stop) && CALL(client, stop) == 1 && !CALL(client, reset) && !CALL(clock, 4, &position, &time) && !position);
@@ -243,7 +245,8 @@ static u32 exclusive(void** device) {
         CHECK(!WaitForSingleObject(empty, 5000));
     } while (written < buffers);
     for (held = 1; held; Sleep(1)) CHECK(!CALL(client, padding, &held) && held <= size);
-    CHECK(!CALL(clock, 3, &frequency) && frequency == 44100 && !CALL(clock, 4, &position, &time) && position == buffers * size);
+    CHECK(!CALL(clock, 3, &frequency) && frequency == 44100);
+    do CHECK(!CALL(clock, 4, &position, &time) && position <= buffers * size); while (position < buffers * size);
     CHECK(!CALL(client, stop) && !CALL(clock, release) && !CALL(render, release) && !CALL(client, release));
 
     // Without the event it is one buffer of whole periods. The device is free again.
