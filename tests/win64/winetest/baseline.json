@@ -221,7 +221,7 @@
   "reg.exe_test:add",
   "reg.exe_test:copy",
   "reg.exe_test:delete",
-  "regedit.exe_test:regedit",
+  "reg.exe_test:query",
   "riched20_test:txtsrv",
   "riched32_test:editor",
   "rpcrt4_test:generated",
@@ -236,6 +236,7 @@
   "shdocvw_test:shortcut",
   "shell32_test:ebrowser",
   "shell32_test:generated",
+  "shell32_test:shellpath",
   "shell32_test:string",
   "shlwapi_test:assoc",
   "shlwapi_test:clist",
@@ -306,6 +307,7 @@
  ],
  "flaky": [
   "kernel32_test:change",
+  "mfsrcsnk_test:mfsrcsnk",
   "vulkan-1_test:vulkan"
  ],
  "unlisted": {
@@ -793,7 +795,7 @@
   "crypt32_test:sip": {
    "state": "failed",
    "executed": 47,
-   "failures": 17
+   "failures": 15
   },
   "crypt32_test:store": {
    "state": "crash",
@@ -903,7 +905,7 @@
   "ddraw_test:ddraw1": {
    "state": "failed",
    "executed": 6360,
-   "failures": 76
+   "failures": 77
   },
   "ddraw_test:ddraw2": {
    "state": "failed",
@@ -1131,8 +1133,8 @@
    "failures": 0
   },
   "dssenh_test:dssenh": {
-   "state": "timeout",
-   "executed": 0,
+   "state": "clean",
+   "executed": 1308,
    "failures": 0
   },
   "dswave_test:dswave": {
@@ -1279,7 +1281,7 @@
   "gdi32_test:font": {
    "state": "failed",
    "executed": 120568,
-   "failures": 85
+   "failures": 83
   },
   "gdi32_test:gdiobj": {
    "state": "unimplemented",
@@ -1515,13 +1517,13 @@
   },
   "kernel32_test:change": {
    "state": "failed",
-   "executed": 327,
-   "failures": 29
+   "executed": 325,
+   "failures": 34
   },
   "kernel32_test:codepage": {
    "state": "failed",
-   "executed": 394674,
-   "failures": 233
+   "executed": 394761,
+   "failures": 130
   },
   "kernel32_test:comm": {
    "state": "clean",
@@ -1530,13 +1532,13 @@
   },
   "kernel32_test:console": {
    "state": "timeout",
-   "executed": 0,
-   "failures": 0
+   "executed": 19857,
+   "failures": 351
   },
   "kernel32_test:debugger": {
    "state": "timeout",
-   "executed": 36,
-   "failures": 8
+   "executed": 54,
+   "failures": 0
   },
   "kernel32_test:directory": {
    "state": "failed",
@@ -1574,9 +1576,9 @@
    "failures": 0
   },
   "kernel32_test:heap": {
-   "state": "timeout",
-   "executed": 0,
-   "failures": 0
+   "state": "crash",
+   "executed": 409429,
+   "failures": 3744
   },
   "kernel32_test:loader": {
    "state": "crash",
@@ -1585,7 +1587,7 @@
   },
   "kernel32_test:locale": {
    "state": "failed",
-   "executed": 2303407,
+   "executed": 2303442,
    "failures": 195
   },
   "kernel32_test:mailslot": {
@@ -1605,9 +1607,9 @@
    "failures": 46
   },
   "kernel32_test:pipe": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 38196,
+   "failures": 306
   },
   "kernel32_test:power": {
    "state": "clean",
@@ -1617,7 +1619,7 @@
   "kernel32_test:process": {
    "state": "failed",
    "executed": 2838,
-   "failures": 409
+   "failures": 150
   },
   "kernel32_test:profile": {
    "state": "failed",
@@ -1631,13 +1633,13 @@
   },
   "kernel32_test:sync": {
    "state": "failed",
-   "executed": 360548,
-   "failures": 2096
+   "executed": 375714,
+   "failures": 96
   },
   "kernel32_test:thread": {
    "state": "failed",
-   "executed": 962,
-   "failures": 170
+   "executed": 978,
+   "failures": 180
   },
   "kernel32_test:time": {
    "state": "failed",
@@ -1652,7 +1654,7 @@
   "kernel32_test:toolhelp": {
    "state": "failed",
    "executed": 81,
-   "failures": 17
+   "failures": 14
   },
   "kernel32_test:version": {
    "state": "failed",
@@ -1726,7 +1728,7 @@
   },
   "mf_test:mf": {
    "state": "clean",
-   "executed": 4594,
+   "executed": 4588,
    "failures": 0
   },
   "mf_test:topology": {
@@ -2034,7 +2036,7 @@
   "msvcrt_test:file": {
    "state": "timeout",
    "executed": 43,
-   "failures": 24
+   "failures": 8
   },
   "msvcrt_test:heap": {
    "state": "failed",
@@ -2648,7 +2650,7 @@
   },
   "quartz_test:avisplit": {
    "state": "clean",
-   "executed": 909,
+   "executed": 878,
    "failures": 0
   },
   "quartz_test:dsoundrender": {
@@ -2688,7 +2690,7 @@
   },
   "quartz_test:mpegsplit": {
    "state": "clean",
-   "executed": 1157,
+   "executed": 1084,
    "failures": 0
   },
   "quartz_test:mpegvideo": {
@@ -2732,39 +2734,39 @@
    "failures": 0
   },
   "reg.exe_test:add": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 685,
    "failures": 0
   },
   "reg.exe_test:copy": {
-   "state": "skipped",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 502,
+   "failures": 2
   },
   "reg.exe_test:delete": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 142,
    "failures": 0
   },
   "reg.exe_test:export": {
-   "state": "skipped",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 305,
+   "failures": 2
   },
   "reg.exe_test:import": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 3787,
    "failures": 0
   },
   "reg.exe_test:query": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 148,
    "failures": 0
   },
   "regedit.exe_test:regedit": {
    "state": "failed",
-   "executed": 1949,
-   "failures": 894
+   "executed": 3084,
+   "failures": 2
   },
   "riched20_test:editor": {
    "state": "failed",
@@ -3057,9 +3059,9 @@
    "failures": 0
   },
   "shell32_test:shellpath": {
-   "state": "failed",
-   "executed": 418,
-   "failures": 8
+   "state": "clean",
+   "executed": 414,
+   "failures": 0
   },
   "shell32_test:shfldr_special": {
    "state": "failed",
@@ -3179,8 +3181,8 @@
   },
   "timeout.exe_test:timeout": {
    "state": "failed",
-   "executed": 24,
-   "failures": 14
+   "executed": 38,
+   "failures": 24
   },
   "twain_32_test:dsm": {
    "state": "clean",
@@ -3329,9 +3331,9 @@
    "failures": 0
   },
   "user32_test:input": {
-   "state": "timeout",
-   "executed": 0,
-   "failures": 0
+   "state": "crash",
+   "executed": 5925,
+   "failures": 660
   },
   "user32_test:listbox": {
    "state": "failed",
@@ -3346,12 +3348,12 @@
   "user32_test:monitor": {
    "state": "failed",
    "executed": 796,
-   "failures": 152
+   "failures": 120
   },
   "user32_test:msg": {
-   "state": "timeout",
-   "executed": 272,
-   "failures": 32
+   "state": "crash",
+   "executed": 340,
+   "failures": 0
   },
   "user32_test:resource": {
    "state": "failed",
@@ -3384,9 +3386,9 @@
    "failures": 1
   },
   "user32_test:win": {
-   "state": "timeout",
-   "executed": 10,
-   "failures": 9
+   "state": "crash",
+   "executed": 61883,
+   "failures": 30
   },
   "user32_test:winstation": {
    "state": "unimplemented",
@@ -3467,9 +3469,9 @@
    "failures": 0
   },
   "vulkan-1_test:vulkan": {
-   "state": "failed",
-   "executed": 1208,
-   "failures": 48
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
   },
   "wbemdisp_test:wbemdisp": {
    "state": "crash",
@@ -3839,7 +3841,7 @@
   },
   "xaudio2_8_test:xaudio2": {
    "state": "clean",
-   "executed": 719,
+   "executed": 731,
    "failures": 0
   },
   "xcopy.exe_test:xcopy": {

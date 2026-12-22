@@ -81,6 +81,10 @@ IMPORT int _setmaxstdio(int);
 IMPORT int _getmaxstdio(void);
 IMPORT int system(const char*);
 IMPORT void* _popen(const char*,const char*);
+IMPORT int _pclose(void*);
+IMPORT int _fileno(void*);
+IMPORT long long _get_osfhandle(int);
+IMPORT void* __acrt_iob_func(unsigned);
 IMPORT long long _spawnv(int,const char*,const char* const*);
 IMPORT long long _cwait(int*,long long,int);
 IMPORT int _callnewh(u64);
@@ -296,6 +300,22 @@ static void processes(void) {
     long long child = _spawnv(1,self,later);
     int status = 0;
     CHECK(child > 0 && _cwait(&status,child,0) == child && status == 45);
+    // The child of _popen sees the end of its input as soon as _pclose is
+    // called, and it does not get the descriptor of an open file.
+    void* open = fopen("C:\\held.txt","w");
+    CHECK(open && _fileno(open) > 2 && _fileno(open) < 10);
+    char command[300];
+    int n = 0;
+    command[n++] = '"';
+    for (int i = 0; self[i]; ++i) command[n++] = self[i];
+    for (const char* rest = "\" reader "; *rest; ++rest) command[n++] = *rest;
+    command[n++] = (char)('0' + _fileno(open));
+    command[n] = 0;
+    void* pipe = _popen(command,"w");
+    CHECK(pipe && fwrite("hello\n",1,6,pipe) == 6);
+    status = _pclose(pipe);
+    CHECK(status == 60);
+    CHECK(!fclose(open));
     const char* missing[] = {"nothing",0};
     CHECK(_spawnv(0,"C:\\nothing\\here",missing) == -1 && *_errno() == 2);
 }
@@ -335,6 +355,11 @@ static void runtime(void) {
 int entry(void) {
     const char* line = _get_narrow_winmain_command_line();
     if (starts(line,"child ")) ExitProcess(40 + (line[6]-'0'));
+    if (starts(line,"reader ")) {
+        char text[32];
+        const u64 got = fread(text,1,32,__acrt_iob_func(0));
+        ExitProcess(_get_osfhandle(line[7]-'0') != -1 ? 1 : got == 6 && starts(text,"hello") ? 60 : 2);
+    }
     conversions();
     wide_streams();
     strings();
