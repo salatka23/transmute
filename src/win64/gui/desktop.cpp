@@ -16,7 +16,7 @@ struct Point { int x, y; };
 constexpr std::string_view names[]{
     "DwmGetColorizationColor", "DwmIsCompositionEnabled", "DwmFlush", "DwmGetCompositionTimingInfo",
     "IsThemeActive", "IsAppThemed",
-    "GetSystemMetrics", "GetSystemMetricsForDpi", "GetDpiForSystem", "GetDoubleClickTime", "GetCaretBlinkTime",
+    "GetSystemMetrics", "GetSystemMetricsForDpi", "GetDpiForSystem", "GetCaretBlinkTime",
     "GetSysColor", "GetSysColorBrush", "SystemParametersInfoW", "SystemParametersInfoA",
     "SystemParametersInfoForDpi", "GetAutoRotationState",
     "MonitorFromPoint", "MonitorFromRect", "GetMonitorInfoW", "GetMonitorInfoA",
@@ -339,7 +339,6 @@ std::optional<Va> dispatch(std::string_view name, Call& c, Rect bounds) {
         return metric(int(c.arg(0)), bounds, resolution);
     }
     if (name == "GetDpiForSystem") return dpi;
-    if (name == "GetDoubleClickTime") return 500;
     if (name == "GetCaretBlinkTime") return caret_blink.load();
     if (name == "GetSysColor") return color(Word(c.arg(0)));
     if (name == "GetSysColorBrush") return Word(c.arg(0)) < color_count ? brush_base + c.arg(0) : 0;

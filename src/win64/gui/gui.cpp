@@ -42,6 +42,7 @@
 #include "win64/gui/gdi_extras.hpp"
 #include "win64/gui/gdi_text_info.hpp"
 #include "win64/gui/richedit.hpp"
+#include "win64/gui/user_services.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -182,25 +183,6 @@ Va narrow_text(Call& c, Va target, int count, std::u16string_view text) {
     return bytes.size();
 }
 
-// Large temporary guest buffers, such as whole metafiles handed to callbacks.
-struct Staging {
-    Memory& memory;
-    Va address = 0x62100000000, length;
-    explicit Staging(Memory& m, Va bytes)
-        : memory(m), length((std::max<Va>(bytes, 1) + page_size - 1) & ~(page_size - 1)) {
-        while (address <= 0x62200000000 - length) {
-            const auto part = memory.region(address);
-            if (!part.allocation_base && part.end - address >= length) {
-                memory.map(address, length, Read | Write);
-                return;
-            }
-            address = part.end;
-        }
-        throw std::runtime_error("metafile staging exhausted");
-    }
-    ~Staging() { memory.unmap(address, length); }
-};
-
 struct Subclass {
     Va proc, key, data, order;
 };
@@ -268,6 +250,8 @@ struct Window {
     Region dirty;
     bool erase{}, destroying{}, internal_paint{}, frame_dirty{};
     bool hidden_by_owner{};      // ShowOwnedPopups(owner, FALSE) hid it
+    bool frozen{};               // a control after WM_SETREDRAW(FALSE)
+    bool orphan{};               // the thread of its parent or owner has ended
     // Created with (or moved under) HWND_MESSAGE: never enumerated, shown,
     // hit-tested or broadcast to; it exists to receive messages.
     bool message_only{};
@@ -278,6 +262,8 @@ struct Window {
     struct Mdi { Va window_menu{}, frame_menu{}, active{}; Word first_child{}; };
     std::optional<Mdi> mdi;
     std::optional<Word> touch;   // RegisterTouchWindow flags
+    std::array<Va, 3> icons{};   // WM_SETICON: small, big, small2
+    std::unique_ptr<user_services::Extra> more;
     Word affinity{};             // SetWindowDisplayAffinity
 
     void invalidate(Rect rect, bool clear) {
@@ -401,7 +387,7 @@ struct Gui::Impl {
     // processes. Thread hooks live in the hooked thread's queue below.
     // A chain is kept in installation order: `serial` says which hook is
     // older, because a handle value does not once handles are reused.
-    struct Hook { Va id, proc, serial; };
+    struct Hook { Va id, proc, serial; int type; };
     struct Hooks {
         std::vector<Hook> items;
         bool empty() const { return items.empty(); }
@@ -526,6 +512,7 @@ struct Gui::Impl {
         std::array<Hooks*, 5> chains() { return {&before_send, &after_send, &get_message, &dormant, &cbt}; }
         std::condition_variable changed;
         bool main{};                        // the host main thread
+        bool orphans{};                     // has windows for reap()
     };
     std::map<Word, std::unique_ptr<ThreadQueue>> queues;
     std::set<std::pair<Word, Word>> attachments; // AttachThreadInput
@@ -963,7 +950,6 @@ struct Gui::Impl {
                 }
             }
         }
-        if (thread && ids.empty()) return 0;
         for (auto id : ids)
             if (window(id) && !Word(c.callback(proc, std::array<Va, 2>{id, data}))) return 0;
         return 1;
@@ -1011,6 +997,7 @@ struct Gui::Impl {
         const Va target = message_only || where == desktop::window ? 0 : where;
         auto replacement = window(target);
         if (target && (!replacement || replacement->destroying)) return fail(c, 1400);
+        if (win->orphan || (replacement && replacement->orphan)) return fail(c, 87);
         for (auto w = replacement; w; w = window(w->parent))
             if (w == win) return fail(c, 87);
         const auto old = win->parent;
@@ -3004,6 +2991,14 @@ struct Gui::Impl {
         if (win->mdi) return mdi_message(c, win, id, first, second);
         if (win->rich) return rich_message(c, win, id, first, second);
         if (id == 0x30) win->control_font = first; // WM_SETFONT
+        if (id == 0xb) { // WM_SETREDRAW
+            const bool changed = std::exchange(win->frozen, !Word(first)) != win->frozen;
+            if (!changed) return 0;
+            for (auto& [key, dc] : dcs) refresh_lock(dc);
+            win->deferred_paint = {};
+            if (!win->frozen) win->invalidate(win->area, true);
+            return 0;
+        }
         if (win->custom) {
             if (auto result = custom_control(c, win, id, first, second)) return *result;
             if (win->destroying && id != destroy && id != nc_destroy) return 0;
@@ -3520,7 +3515,7 @@ struct Gui::Impl {
         if (!next) return 0;
         // A hook can unhook itself, install a new hook or send a nested
         // message. Continue by installation order without retaining pointers.
-        const auto [id, proc, serial] = *next;
+        const auto proc = next->proc, serial = next->serial;
         struct Restore {
             HookFrame& active;
             HookFrame saved;
@@ -3542,12 +3537,15 @@ struct Gui::Impl {
                     }
             return fail(c, 1404);
         }
-        const auto type = int(std::int32_t(c.arg(0)));
-        if (!Word(c.arg(3))) return fail(c, 5); // No global hooks.
+        return set_hook(c, int(std::int32_t(c.arg(0))), c.arg(1), Word(c.arg(3)));
+    }
+
+    Va set_hook(Call& c, int type, Va proc, Word thread) {
+        if (!thread) return fail(c, 5); // No global hooks.
         // A thread hook may watch any thread of this process that has a
         // message queue. Its procedure runs in the hooked thread.
         self(c);
-        auto* target = existing_queue(Word(c.arg(3)));
+        auto* target = existing_queue(thread);
         if (!target) return fail(c, 1444);
         // WH_MSGFILTER, KEYBOARD, GETMESSAGE, CALLWNDPROC, CBT, MOUSE, DEBUG,
         // SHELL, FOREGROUNDIDLE, CALLWNDPROCRET. Journal and low-level
@@ -3555,14 +3553,106 @@ struct Gui::Impl {
         constexpr int thread_hooks[]{-1, 2, 3, 4, 5, 7, 9, 10, 11, 12};
         if (std::find(std::begin(thread_hooks), std::end(thread_hooks), type) == std::end(thread_hooks))
             return fail(c, 1426);
-        if (!c.arg(1)) return fail(c, 1427);
+        if (!proc) return fail(c, 1427);
         auto& q = *target;
         auto& chain = type == 4 ? q.before_send : type == 12 ? q.after_send : type == 3 ? q.get_message :
                       type == 5 ? q.cbt : q.dormant;
         if (chain.size() >= 256) return fail(c, 8);
         const auto id = user_handle();
-        chain.items.push_back({id, c.arg(1), ++hook_serial});
+        chain.items.push_back({id, proc, ++hook_serial, type});
         return id;
+    }
+
+    // UnhookWindowsHook names a hook of the calling thread by its procedure.
+    Va unhook(Call& c, int type, Va proc) {
+        for (auto* chain : self(c).chains())
+            for (auto it = chain->items.begin(); it != chain->items.end(); ++it)
+                if (it->type == type && it->proc == proc) {
+                    table.release(it->id);
+                    chain->items.erase(it);
+                    return 1;
+                }
+        return fail(c, 1404);
+    }
+
+    // CallMsgFilter: WH_MSGFILTER procedures, newest first, until one
+    // handles the message.
+    Va filter_message(Call& c, Va message, Word code) {
+        std::vector<Hook> chain;
+        for (const auto& hook : self(c).dormant.items) if (hook.type == -1) chain.push_back(hook);
+        if (chain.empty()) return 0;
+        const auto hook = chain.back();
+        return c.callback(hook.proc, std::array<Va, 3>{code, 0, message});
+    }
+
+    // Run another library's service as the guest would, on this thread.
+    std::function<Va(std::string_view, std::string_view)> register_service;
+    std::map<std::string, Va, std::less<>> system_services;
+    Va system(Call& c, std::string_view library, std::string_view name, std::initializer_list<Va> args) {
+        auto it = system_services.find(name);
+        if (it == system_services.end()) {
+            if (!register_service) return fail(c, 127);
+            it = system_services.emplace(name, register_service(library, name)).first;
+        }
+        return c.callback(it->second, std::span<const Va>(args.begin(), args.size()));
+    }
+
+    user_services::State user_state;
+    user_services::Extra& extra(const Hwnd& win) {
+        if (!win->more) win->more = std::make_unique<user_services::Extra>();
+        return *win->more;
+    }
+
+    // The icon of a window: ICON_SMALL 0, ICON_BIG 1 or ICON_SMALL2 2, its
+    // own or that of its class.
+    Va window_icon(const Hwnd& win, Word kind) {
+        const auto& own = win->icons;
+        const auto [large, small] = class_table.icons(win->registration);
+        if (kind == 1) return own[1] ? own[1] : large ? large : small;
+        return own[0] ? own[0] : small ? small : own[1] ? own[1] : large;
+    }
+
+    // Programs with a registered shell window hear of top-level windows.
+    void shell_notify(Call& c, Word code, const Hwnd& win) {
+        if (user_state.shell_hooks.empty() || win->parent || win->owner || win->message_only) return;
+        const auto it = registered.find(u"shellhook");
+        if (it == registered.end()) return;
+        for (auto id : std::vector<Va>(user_state.shell_hooks.begin(), user_state.shell_hooks.end()))
+            if (window(id)) post(c, id, it->second, code, win->hwnd);
+            else user_state.shell_hooks.erase(id);
+    }
+
+    // LB_DIR: add the matching files, "[directories]" and "[-drives-]" to a
+    // list box. Returns the last index, or LB_ERR for an empty list.
+    Va list_directory(Call& c, const Hwnd& win, Word flags, Va pattern) {
+        const auto hwnd = win->hwnd;
+        Scratch page(c.memory);
+        auto add = [&](std::u16string text) {
+            const auto target = window(hwnd);
+            if (!target) return;
+            Scratch copy(c.memory);
+            c.memory.write(copy.address, text.c_str(), 2 * text.size() + 2);
+            send(c, target, 0x180, 0, copy.address);
+        };
+        constexpr Word directory = 0x10, drives = 0x4000, exclusive = 0x8000;
+        const auto find = system(c, "kernel32.dll", "FindFirstFileW", {pattern, page.address});
+        if (find != Va(-1)) {
+            do { // WIN32_FIND_DATAW: attributes first, the name at 44
+                const auto kind = c.memory.read<Word>(page.address);
+                const auto name = c.wide(page.address + 44, 260);
+                if (kind & directory) {
+                    if ((flags & directory) && name != u".") add(u'[' + name + u']');
+                } else if (flags & exclusive ? kind & flags & 0x27 : !(kind & ~flags & 6)) add(name);
+            } while (Word(system(c, "kernel32.dll", "FindNextFileW", {find, page.address})));
+            system(c, "kernel32.dll", "FindClose", {find});
+        }
+        if (flags & drives) {
+            const auto mask = Word(system(c, "kernel32.dll", "GetLogicalDrives", {}));
+            for (int i = 0; i < 26; ++i)
+                if (mask & 1u << i) add(std::u16string(u"[-") + char16_t(u'a' + i) + u"-]");
+        }
+        const auto target = window(hwnd);
+        return target ? Word(send(c, target, 0x18b)) - 1 : Word(-1);
     }
 
     Va deliver(Call& c, const Hwnd& win, Word id, Va first, Va second,bool ansi=false) {
@@ -3713,6 +3803,24 @@ struct Gui::Impl {
         if (foreground_thread == thread && !window(foreground)) foreground = 0;
     }
 
+    // The thread of its parent or owner ended. The window lives on, hidden
+    // and unusable as a parent, until its own thread next looks for messages.
+    void abandon(const Hwnd& win) {
+        win->orphan = true;
+        win->style &= ~visible;
+        if (win->surface) win->surface->reparent(nullptr, win->screen.left, win->screen.top);
+        if (auto* q = existing_queue(win->thread_id)) q->orphans = true;
+    }
+    void reap(Call& c) {
+        auto& q = self(c);
+        if (!std::exchange(q.orphans, false)) return;
+        std::vector<Hwnd> lost;
+        for (const auto& [id, win] : windows)
+            if (win->orphan && win->thread_id == c.thread_id()) lost.push_back(win);
+        for (const auto& win : lost)
+            if (window(win->hwnd)) remove(c, win);
+    }
+
     // The window is no longer active, focused or capturing, silently.
     void release_input(const Hwnd& win) {
         auto& state = input_of(win);
@@ -3728,7 +3836,9 @@ struct Gui::Impl {
         std::vector<Hwnd> children;
         for (const auto& [id, child] : windows)
             if (child->parent == win->hwnd || child->owner == win->hwnd) children.push_back(child);
-        for (const auto& child : children) forget(child);
+        for (const auto& child : children)
+            if (child->thread_id == win->thread_id) forget(child);
+            else abandon(child);
         if (update_lock == win->hwnd) update_lock = 0;
         release_input(win);
         timers.remove(win->hwnd);
@@ -3776,7 +3886,9 @@ struct Gui::Impl {
         std::vector<Hwnd> children;
         for (const auto& [id, child] : windows)
             if (child->parent == win->hwnd || child->owner == win->hwnd) children.push_back(child);
-        for (const auto& child : children) remove(c, child, nonclient_only);
+        for (const auto& child : children)
+            if (nonclient_only && child->thread_id != c.thread_id()) abandon(child);
+            else remove(c, child, nonclient_only);
         send(c, win, nc_destroy);
         if (win->combo && win->combo->inner==win->hwnd) win->combo->inner=0;
         if (win->edit) {
@@ -3994,6 +4106,7 @@ struct Gui::Impl {
         auto parent = window(info.parent);
         if (child && !info.parent && !on_desktop) return fail(c, 1406); // ERROR_TLW_WITH_WSCHILD
         if (info.parent && (!parent || parent->destroying)) return fail(c, 1400);
+        if (parent && parent->orphan) return fail(c, 87);
         if (!valid_size(info.x, info.y, info.width, info.height)) return fail(c, 87);
         if (!child && info.menu && !menus.contains(info.menu)) return fail(c, 1401);
         if (!child && !info.menu && bound.data.menu) info.menu = menus.load(c, info.instance, bound.data.menu);
@@ -7813,9 +7926,8 @@ struct Gui::Impl {
     }
 
     bool locked(Hwnd win) {
-        if (!update_lock) return false;
         while (win) {
-            if (win->hwnd == update_lock) return true;
+            if (win->frozen || (update_lock && win->hwnd == update_lock)) return true;
             win = window(win->parent);
         }
         return false;
@@ -8257,6 +8369,79 @@ struct Gui::Impl {
         switch (id) {
         case nc_create: return 1;
         case close: remove(c, win); return 0;
+        case 0xb: // WM_SETREDRAW: a window that must not redraw counts as hidden
+            win->style = Word(first) ? win->style | visible : win->style & ~visible;
+            return 0;
+        case 0x11: case 0x13: return 1; // WM_QUERYENDSESSION, WM_QUERYOPEN
+        case 0x1f: // WM_CANCELMODE
+            if (captured(win)) set_capture(c, 0);
+            return 0;
+        case 0x21: { // WM_MOUSEACTIVATE: a child asks its parent first
+            if (is_child(win->style))
+                if (const auto parent = window(win->parent))
+                    if (const auto answer = send(c, parent, id, first, second)) return answer;
+            return (second & 0xffff) == 2 && (second >> 16 & 0xffff) == 0x201 ? 3 : 1; // MA_NOACTIVATE on a caption
+        }
+        case 0x20: { // WM_SETCURSOR
+            if (is_child(win->style))
+                if (const auto parent = window(win->parent))
+                    if (const auto answer = Word(send(c, parent, id, first, second))) return answer;
+            const Word where = second & 0xffff;
+            const auto shape = where == 1 ? class_table.cursor(win->registration) :
+                               nested("LoadCursorW", c, {0, 32512});
+            if (where == 1 ? shape != 0 : first == win->hwnd) nested("SetCursor", c, {shape});
+            return 0;
+        }
+        case 0x53: case 0x319: // WM_HELP, WM_APPCOMMAND go up to the parent
+            if (const auto parent = window(win->above())) return send(c, parent, id, first, second);
+            return id == 0x53;
+        case 0x20a: case 0x20e: // WM_MOUSEWHEEL, WM_MOUSEHWHEEL
+            if (const auto parent = window(win->parent)) return send(c, parent, id, first, second);
+            return 0;
+        case 0x55: // WM_NOTIFYFORMAT(NF_QUERY)
+            return second == 3 ? win->ansi ? 1 : 2 : 0;
+        case 0x7b: // WM_CONTEXTMENU
+            if (is_child(win->style))
+                if (const auto parent = window(win->parent)) send(c, parent, id, first, second);
+            return 0;
+        case 0x205: { // WM_RBUTTONUP
+            const auto origin = screen_rect(win);
+            const Point at{std::int16_t(second & 0xffff) + origin.left, std::int16_t(second >> 16 & 0xffff) + origin.top};
+            send(c, win, 0x7b, win->hwnd, packed(at));
+            return 0;
+        }
+        case 0xa5: // WM_NCRBUTTONUP on the caption opens the system menu; elsewhere it asks for a menu
+            if (first != 2 && first != 3) send(c, win, 0x7b, win->hwnd, second);
+            return 0;
+        case 0x20c: { // WM_XBUTTONUP becomes the browser commands
+            const Word button = first >> 16 & 0xffff;
+            if (button == 1 || button == 2) send(c, win, 0x319, win->hwnd, button << 16 | 0x8000);
+            return 0;
+        }
+        case 0x101: // WM_KEYUP: Shift+F10 and the menu key
+            if (first == 0x5d) send(c, win, 0x7b, win->hwnd, Va(-1));
+            return 0;
+        case 0x104: // WM_SYSKEYDOWN
+            if (first == 0x73 && (second & 0x20000000)) { // Alt+F4 closes the top-level window
+                const auto top = window(root(win));
+                if (top && !(top->registration && class_table.style(top->registration) & 0x200)) // CS_NOCLOSE
+                    post(c, top->hwnd, 0x112, 0xf060, 0);
+            } else if (first == 0x79 && (keyboard.keys[0x10] & 128)) send(c, win, 0x7b, win->hwnd, Va(-1));
+            return 0;
+        case 0x317: { // WM_PRINT(dc, PRF_*)
+            if ((second & 1) && !shown(win)) return 0;
+            if (second & 8) send(c, win, erase_background, first);
+            if ((second & 4) && !win->destroying) send(c, win, 0x318, first, second);
+            if (!(second & 0x10) || win->destroying) return 0;
+            for (const auto& child : children_of(win->hwnd)) {
+                if (!window(child->hwnd) || !(child->style & visible)) continue;
+                Scratch before(c.memory);
+                nested("OffsetWindowOrgEx", c, {first, Va(Word(-child->screen.left)), Va(Word(-child->screen.top)), before.address});
+                send(c, child, 0x317, first, second);
+                nested("SetWindowOrgEx", c, {first, c.memory.read<Word>(before.address), c.memory.read<Word>(before.address + 4), 0});
+            }
+            return 0;
+        }
         case nc_calc_size: {
             // The first rectangle is the new window; make it the client area.
             if (!second) return 0;
@@ -8334,6 +8519,13 @@ struct Gui::Impl {
             return desktop::brush_base + index;
         }
         case erase_background: return fill(first,win->area,class_table.background(win->registration));
+        case 0x7f: return first < 3 ? win->icons[first == 2 ? 0 : first] : 0; // WM_GETICON
+        case 0x80: { // WM_SETICON
+            if (first > 1) return 0;
+            const auto old = std::exchange(win->icons[first], second);
+            if (!is_child(win->style)) frame_changed(c, win);
+            return old;
+        }
         case set_text:
             win->title = !second ? std::u16string{} : ansi ? acp::decode(c.narrow(second)) : c.wide(second);
             return 1;
@@ -8351,6 +8543,8 @@ struct Gui::Impl {
         auto bytes = name.ends_with("PtrW") || name.ends_with("PtrA") ? sizeof(Va) : sizeof(Word);
         Va old{}, value = write ? c.arg(2) : 0;
         if (bytes == sizeof(Word)) value = Word(value);
+        // Pointers and handles need the LongPtr functions.
+        if (bytes == sizeof(Word) && (index == -4 || index == -6 || index == -8)) return fail(c, 1413);
         auto field = [&](auto& target) {
             old = target;
             if (write) target = value;
@@ -8577,6 +8771,10 @@ struct Gui::Impl {
         }
         if (name == "SetWindowsHookExW" || name == "SetWindowsHookExA" || name == "CallNextHookEx" ||
             name == "UnhookWindowsHookEx") return hooks(name, c);
+        if (user_services::supports(name)) {
+            try { return user_services::Services<Impl>{*this, c, name}.run(); }
+            catch (const MemoryFault&) { return fail(c, 998); }
+        }
         if (desktop::supports(name)) {
             try { return desktop::dispatch(name, c, screen_bounds()).value(); }
             catch (const MemoryFault&) { return fail(c, 998); }
@@ -8733,6 +8931,7 @@ struct Gui::Impl {
         if (name=="GetMessageW" || name=="PeekMessageW" || name=="GetMessageA" || name=="PeekMessageA") {
             // The MSG buffer is probed before anything is retrieved.
             if (!c.arg(0)) return fail(c, 998, name.starts_with("Peek") ? Va(0) : Va(-1)); // ERROR_NOACCESS
+            reap(c);
             return next(c,name.starts_with("Peek"),name.ends_with('A'));
         }
         if (name=="WaitMessage") {
@@ -9340,6 +9539,21 @@ struct Gui::Impl {
         if (name == "InternalGetWindowText") return copy_text(c,c.arg(1),int(c.arg(2)),win->title);
         if (name == "GetWindowTextLengthW" || name=="GetWindowTextLengthA")
             return send(c,win,text_length,0,0,name.ends_with('A'));
+        if (name == "GetWindowWord" || name == "SetWindowWord") {
+            // Only the user data and the extra bytes of the window.
+            const auto index = int(c.arg(1));
+            const bool write = name[0] == 'S';
+            std::uint16_t old{}, value = std::uint16_t(c.arg(2));
+            if (index == -21) {
+                old = std::uint16_t(win->user);
+                if (write) win->user = (Word(win->user) & 0xffff0000u) | value;
+            } else {
+                if (index < 0 || std::size_t(index) + 2 > win->extra.size()) return fail(c, 1413);
+                std::memcpy(&old, win->extra.data() + index, 2);
+                if (write) std::memcpy(win->extra.data() + index, &value, 2);
+            }
+            return old;
+        }
         if (name.starts_with("GetWindowLong") || name.starts_with("SetWindowLong"))
             return window_data(name, c, win);
         if (name == "SetWindowPos")
@@ -9459,6 +9673,7 @@ shell_images::Handles Gui::shell_icon(shell_images::Glyph glyph,unsigned flags) 
 }
 
 bool Gui::supports(std::string_view name) {
+    if (user_services::supports(name)) return true;
     if (name.find(window_classes::Procedures::suffix) != name.npos) return true;
     if (Impl::dc_attribute(name) || name == "DrawEdge" || name == "DrawFrameControl") return true;
     constexpr std::string_view entries[]{
@@ -9516,7 +9731,7 @@ bool Gui::supports(std::string_view name) {
         "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowLongW", "SetWindowLongW",
         "GetWindowTextW", "InternalGetWindowText", "SetWindowTextW", "GetWindowTextLengthW", "GetClientRect", "GetWindowRect",
         "RegisterWindowMessageA", "FindWindowA", "FindWindowExA",
-        "GetWindowLongPtrA", "SetWindowLongPtrA", "GetWindowLongA", "SetWindowLongA",
+        "GetWindowLongPtrA", "SetWindowLongPtrA", "GetWindowLongA", "SetWindowLongA", "GetWindowWord", "SetWindowWord",
         "SetWindowTextA", "GetWindowTextLengthA", "SendMessageA", "SendMessageTimeoutA",
         "PostMessageA", "GetMessageA", "PeekMessageA", "DispatchMessageA",
         "SendMessageW", "PostMessageW", "PostQuitMessage", "GetMessageW", "PeekMessageW", "WaitMessage",
@@ -9613,6 +9828,7 @@ Va Gui::wait_for_input(Call& c, unsigned count, unsigned mask, unsigned flags, u
 
 void Gui::bind_procedures(const std::function<Va(std::string_view, std::string_view)>& allocate) {
     Impl::Guard guard(impl_->user);
+    impl_->register_service = allocate;
     impl_->class_table.procedures.bind([&](std::u16string_view klass, std::string_view encoding) {
         std::string_view library = "user32.dll";
         for (const auto& item : window_classes::standard_classes)

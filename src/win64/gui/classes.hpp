@@ -384,6 +384,20 @@ public:
     Procedures procedures;
     std::atomic<Va> user_module{}, common_module{}; // their base addresses once loaded
 
+    std::pair<Va, Va> icons(const Ref& entry) { // large, small
+        std::lock_guard lock(mutex_);
+        return entry ? std::pair{entry->data.icon, entry->data.small_icon} : std::pair<Va, Va>{};
+    }
+
+    Va cursor(const Ref& entry) {
+        std::lock_guard lock(mutex_);
+        return entry ? entry->data.cursor : 0;
+    }
+    Word style(const Ref& entry) {
+        std::lock_guard lock(mutex_);
+        return entry ? entry->data.style : 0;
+    }
+
     Va background(const Ref& entry) {
         std::lock_guard lock(mutex_);
         return entry ? entry->data.background : 0;

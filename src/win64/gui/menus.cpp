@@ -378,7 +378,7 @@ struct Menus::Impl {
         if (name == "CreateMenu" || name == "CreatePopupMenu") return create();
         auto handle = c.arg(0);
         if (name == "LoadMenuW" || name == "LoadMenuA") return load(c, handle, c.arg(1), name.ends_with('A'));
-        if (name == "LoadMenuIndirectW") return parse(c, handle, max_template);
+        if (name == "LoadMenuIndirectW" || name == "LoadMenuIndirectA") return parse(c, handle, max_template);
         if (name == "IsMenu") return menus.contains(handle);
         if (name == "LoadAcceleratorsW" || name == "LoadAcceleratorsA")
             return accelerators(c,handle,c.arg(1),name.ends_with('A'));
@@ -634,7 +634,7 @@ Va Menus::load(Call& c, Va module, Va name) {
 
 bool Menus::supports(std::string_view name) {
     constexpr std::string_view names[]{
-        "CreateMenu", "CreatePopupMenu", "DestroyMenu", "IsMenu", "LoadMenuW", "LoadMenuIndirectW",
+        "CreateMenu", "CreatePopupMenu", "DestroyMenu", "IsMenu", "LoadMenuW", "LoadMenuIndirectW", "LoadMenuIndirectA",
         "AppendMenuW", "AppendMenuA", "InsertMenuW", "ModifyMenuW", "DeleteMenu", "RemoveMenu",
         "GetMenuItemCount", "GetMenuItemID", "GetSubMenu", "GetMenuStringW", "GetMenuState",
         "InsertMenuItemW", "SetMenuItemInfoW", "GetMenuItemInfoW", "SetMenuItemBitmaps",
