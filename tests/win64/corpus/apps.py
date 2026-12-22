@@ -79,7 +79,7 @@ def add_survey_cases():
         "vlc-qt": ("census/vlc/vlc-3.0.21", "vlc.exe", ["--no-qt-privacy-ask", "--no-video"], 90, True),
         "qview": ("survey/qview/qView", "qView.exe", [], 90, True),
         "flameshot": ("survey/flameshot/flameshot-15.0.0-win64", "bin/flameshot.exe", ["config"], 90, True),
-        "copyq": ("survey/copyq/copyq-17.0.0", "copyq.exe", ["--start-server", "show"], 90, True),
+        "copyq": ("survey/copyq/copyq-17.0.0", "copyq.exe", [], 90, False),
     }
     for name, case in extra.items():
         CASES.setdefault(name, case)
@@ -149,12 +149,50 @@ FIRST_RUN_EVENTS = {
     # "Do you want to check periodically for MPC-HC updates?" has only Yes and
     # No buttons, so closing it does nothing (as on Windows). Answer No (7).
     "mpchc": "class=#32770 command 7\nmain close\n",
+    # The Welcome window, then the main window.
+    "qview": "main close\nmain close\n",
+    # The first-start setup window, then the configuration window.
+    "flameshot": "main close\nmain close\n",
+}
+
+# Commands for a program that serves other instances of itself. The program is
+# started first; each command is a second process in the same prefix. The last
+# one asks the program to leave.
+CLIENTS = {
+    "copyq": [["add", "first", "second"], ["read", "0", "1"], ["count"], ["exit"]],
 }
 
 
 # Games never end by themselves. An instruction limit stops them with exit
 # code 125 and still reports the statistics, unlike the time limit.
 RUNNER_ARGS = {name: ["--limit", "9000000000"] for name in ("gzdoom-ddraw", "gzdoom-ddraw-full")}
+
+
+def serve(server, client, commands, deadline):
+    """Run SERVER and COMMANDS against it; report the server and the clients' output."""
+    left = lambda: max(1, deadline - time.time())
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        main = subprocess.Popen(server, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        said = b""
+        try:
+            for command in commands:
+                # The first command may come before the server listens.
+                while True:
+                    proc = subprocess.run([*client, *command], stdin=subprocess.DEVNULL,
+                                          capture_output=True, timeout=left())
+                    if proc.returncode == 0 or command is not commands[0] or main.poll() is not None \
+                            or time.time() > deadline:
+                        break
+                    time.sleep(1)
+                said += proc.stdout + (b"" if proc.returncode == 0 else b"[%s: %d]" % (command[0].encode(), proc.returncode))
+            code = main.wait(left())
+        except subprocess.TimeoutExpired:
+            main.kill()
+            main.wait()
+            code = "timeout"
+        out.seek(0)
+        err.seek(0)
+        return code, out.read() + said, err.read()
 
 
 def run(runner, prefix, name, trace):
@@ -184,8 +222,12 @@ def run(runner, prefix, name, trace):
         start = time.time()
         try:
             limit = int(os.environ.get("APPS_LIMIT", limit))
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
-            code, out, err = proc.returncode, proc.stdout, proc.stderr
+            if name in CLIENTS:
+                code, out, err = serve(cmd, [runner, "--prefix", prefix, "--cwd", guest_dir, str(dest / exe)],
+                                       CLIENTS[name], start + limit)
+            else:
+                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+                code, out, err = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
             code, out, err = "timeout", e.stdout or b"", e.stderr or b""
         elapsed = time.time() - start
