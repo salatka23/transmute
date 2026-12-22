@@ -27,7 +27,7 @@ inline bool supports(std::string_view name) {
         "BeginBufferedAnimation", "EndBufferedAnimation", "BufferedPaintRenderAnimation",
         "BufferedPaintStopAllAnimations", "GetThemeBackgroundContentRect", "GetThemeColor",
         "GetThemeFont", "GetThemePartSize", "GetThemeTransitionDuration",
-        "DrawThemeBackground", "DrawThemeTextEx", "DrawThemeText", "GetThemeInt", "GetThemeMargins",
+        "DrawThemeBackground", "DrawThemeBackgroundEx", "DrawThemeTextEx", "DrawThemeText", "GetThemeInt", "GetThemeMargins",
         "IsThemeBackgroundPartiallyTransparent", "GetCurrentThemeName", "GetThemeSysFont", "GetThemeBool",
         "GetThemeEnumValue", "GetThemeSysColor", "GetThemeBackgroundExtent", "GetThemeBackgroundRegion",
         "GetThemePropertyOrigin", "IsThemePartDefined", "SetWindowThemeAttribute",
@@ -78,7 +78,7 @@ inline std::optional<Va> classic(std::string_view name, Call& c) {
     }
     // No HTHEME or HANIMATIONBUFFER can have been issued on this display.
     if (name == "EndBufferedAnimation" || name == "CloseThemeData" ||
-        name == "DrawThemeBackground" || name == "DrawThemeTextEx" || name == "DrawThemeText" ||
+        name == "DrawThemeBackground" || name == "DrawThemeBackgroundEx" || name == "DrawThemeTextEx" || name == "DrawThemeText" ||
         name == "DrawThemeEdge" || name == "DrawThemeIcon" || name == "HitTestThemeBackground" ||
         name.starts_with("GetTheme")) return invalid_handle;
     return {};

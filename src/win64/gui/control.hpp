@@ -83,6 +83,8 @@ public:
     // error set.
     virtual std::vector<std::uint8_t> resource(Va module, Va name, std::u16string_view type, bool wide) = 0;
     virtual std::vector<std::uint8_t> file(std::u16string_view path) = 0;
+    // A new image list with one of the sets that comctl32 has for toolbars.
+    virtual Va standard_images(Word set) = 0;
     // Writes data to guest memory that stays valid until the next call.
     virtual Va keep(const void* data, std::size_t bytes) = 0;
 };
@@ -105,7 +107,7 @@ public:
 
 // Window class atoms of the controls made by make_control.
 enum : Word {
-    static_atom = 0x82, combo_atom = 0x85, combo_list_atom = 0x86,
+    static_atom = 0x82, toolbar_atom = 0x91, tabs_atom = 0x92, combo_atom = 0x85, combo_list_atom = 0x86,
     trackbar_atom = 0xa0, link_atom, hotkey_atom, animate_atom, address_atom, pager_atom,
     month_atom, date_atom
 };

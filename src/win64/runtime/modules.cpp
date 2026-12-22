@@ -422,6 +422,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     }
     if (name.empty() && library == "comctl32.dll") {
         switch (ordinal) {
+        case 6: name = "CreateStatusWindowA"; break;
         case 16: name = "CreateUpDownControl"; break;
         case 17: name = "InitCommonControls"; break;
         case 344: name = "TaskDialog"; break;
@@ -430,6 +431,8 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         case 381: name = "LoadIconWithScaleDown"; break;
         }
     }
+    // Import libraries refer to this UXTHEME function by number only.
+    if (name.empty() && library == "uxtheme.dll" && ordinal == 47) name = "DrawThemeBackgroundEx";
     // COMCTL32 historically exported the subclass helpers by ordinal.
     if (name.empty() && library == "comctl32.dll" && ordinal >= 410 && ordinal <= 413) {
         constexpr std::string_view helpers[]{

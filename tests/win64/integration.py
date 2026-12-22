@@ -183,7 +183,7 @@ def run(runner, image, scratch, signing_wrapper=None):
                 assert s["windows"] == 8 and s["callbacks"] >= 20, s
                 assert s["messages"] >= 140 and s["paints"] >= 2, s
             if image.stem == "rebar":
-                assert s["windows"] == 8 and s["callbacks"] >= 25, s
+                assert s["windows"] == 10 and s["callbacks"] >= 25, s
                 assert s["messages"] >= 165 and s["paints"] >= 1, s
             if image.stem == "listview":
                 assert s["windows"] == 5 and s["callbacks"] >= 25, s

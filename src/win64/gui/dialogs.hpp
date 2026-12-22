@@ -51,6 +51,7 @@ struct Template {
     std::optional<gdi::Font> font;
     Units units;
     std::vector<Control> items;
+    Va end{}; // the first byte after the template
 };
 
 struct Reader {
@@ -177,6 +178,7 @@ inline Template parse(const Memory& memory, Va address, Va length) {
             r.advance(extended ? bytes : bytes - 2);
         }
     }
+    result.end = r.cursor;
     return result;
 }
 

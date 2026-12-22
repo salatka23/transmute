@@ -6,6 +6,8 @@
 #include "win64/gui/link.hpp"
 #include "win64/gui/pager.hpp"
 #include "win64/gui/static_text.hpp"
+#include "win64/gui/tabs.hpp"
+#include "win64/gui/toolbar.hpp"
 #include "win64/gui/trackbar.hpp"
 
 namespace transmute::win64::controls {
@@ -13,6 +15,8 @@ namespace transmute::win64::controls {
 std::unique_ptr<Control> make_control(Word atom, Word style) {
     switch (atom) {
     case static_atom: return std::make_unique<Static>();
+    case toolbar_atom: return std::make_unique<Toolbar>();
+    case tabs_atom: return std::make_unique<Tabs>();
     case combo_atom: return std::make_unique<ComboBox>(style);
     case trackbar_atom: return std::make_unique<Trackbar>();
     case link_atom: return std::make_unique<Link>();

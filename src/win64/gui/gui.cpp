@@ -28,6 +28,7 @@
 #include "win64/gui/text.hpp"
 #include "win64/gui/dialogs.hpp"
 #include "win64/gui/message_box.hpp"
+#include "win64/gui/property_sheet.hpp"
 #include "win64/gui/file_dialog.hpp"
 #include "win64/gui/regions.hpp"
 #include "win64/gui/spooler.hpp"
@@ -238,6 +239,7 @@ struct Window {
     std::unique_ptr<offscreen::Surface> surface;
     std::optional<dialogs::State> dialog;
     std::optional<dialogs::Task> task;
+    std::shared_ptr<sheets::Sheet> sheet;
     Va control_font{};
     buttons::State button;
     buttons::Face face;
@@ -245,9 +247,7 @@ struct Window {
     std::optional<StatusBar> status;
     theme::State theme;
     std::array<events::Scroll, 2> scroll;
-    std::optional<controls::Tabs> tabs;
     std::optional<controls::Tooltips> tips;
-    std::optional<controls::Toolbar> toolbar;
     std::unique_ptr<lists::View> list;
     std::unique_ptr<controls::ListBox> list_box;
     Va combo_owner{};            // the combo box that a ComboLBox belongs to
@@ -394,7 +394,8 @@ struct Gui::Impl {
     handles::Map<Metafile> metafile_objects{table};
     struct EnumMapping { double x{}, y{}, scale_x{1}, scale_y{1}; };
     std::vector<EnumMapping> enum_mappings;
-    std::map<Va, Va> property_pages; // HPROPSHEETPAGE (the guest copy) -> mapped bytes
+    struct PropertyPage { Va bytes; bool ansi; };
+    std::map<Va, PropertyPage> property_pages; // by HPROPSHEETPAGE, the guest copy
     handles::Map<gdi::Font> fonts{table};
     gdi::paths::Paths paths;
     struct Chain {
@@ -1841,9 +1842,29 @@ struct Gui::Impl {
         return 1;
     }
 
+    // Waits for the next message of a modal loop. False when none can come:
+    // no user, script, timer or other thread is there to end the dialog.
+    bool await_input(Call& c) {
+        if (c.stopping()) return false;
+        auto& q = self(c);
+        auto wake = next_due(q.id);
+        if (!endpoint && commands.empty() && wake == Steady::time_point::max() && q.incoming.empty() && !others_alive())
+            return false;
+        if (script_idle(q)) return true;
+        if (!commands.empty()) wake = std::min(wake, Steady::now() + std::chrono::milliseconds(16));
+        block(c, q, wake);
+        return true;
+    }
+
     void modal_pump(Call& c, const Hwnd& win) {
         // The guest may finish a modal dialog in WM_INITDIALOG or by posting
         // its own requests. Never synthesize a user's answer or open host UI.
+        // The user can work with the dialog, whatever the program was doing
+        // when it opened it.
+        struct Working {
+            unsigned depth = std::exchange(constructing, 0);
+            ~Working() { constructing = depth; }
+        } working;
         Scratch page(c.memory);
         const auto owner = window(win->above());
         while (!win->dialog->result && !win->destroying) {
@@ -1855,12 +1876,22 @@ struct Gui::Impl {
             }
             // PeekMessage(PM_REMOVE) in this thread, as the guest would.
             if (!retrieve(c, true, false, page.address, 0, 0, 0, 1)) {
-                c.error(1459); // ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
-                break;
+                if (win->dialog->result || win->destroying) break;
+                if (!await_input(c)) {
+                    c.error(1459); // ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+                    break;
+                }
+                continue;
             }
             auto msg = c.memory.read<Message>(page.address);
             if (msg.id == quit) { post(c, 0, quit, msg.w, 0); break; }
-            if (dialog_key(c,win,page.address)) continue;
+            if (const auto sheet = win->sheet) {
+                ControlHost host(*this, c, win);
+                if (sheet->pretranslate(host, page.address)) {
+                    if (sheet->result) win->dialog->result = sheet->result;
+                    continue;
+                }
+            } else if (dialog_key(c,win,page.address)) continue;
             if (msg.id == 0x113 && msg.l)
                 timer_callback(c, msg);
             else if (auto receiver = window(msg.hwnd)) deliver(c, receiver, msg.id, msg.w, msg.l);
@@ -2262,6 +2293,16 @@ struct Gui::Impl {
             auto value = win->task->message(c, win->hwnd, *win->dialog, id, first, second);
             if (value) return *value;
         }
+        if (const auto sheet = win->sheet) {
+            ControlHost host(*this, c, win);
+            const auto value = sheet->message(host, id, first, second);
+            if (sheet->result && win->dialog) win->dialog->result = sheet->result;
+            if (id == 0x82) { // WM_NCDESTROY
+                for (auto page : sheet->release()) nested("DestroyPropertySheetPage", c, {page});
+                win->sheet.reset();
+            }
+            if (value) return *value;
+        }
         Va proc{};
         std::memcpy(&proc, win->extra.data() + 8, sizeof(proc));
         if (!proc) return dialog_default(c,win,id,first,second,ansi);
@@ -2593,7 +2634,13 @@ struct Gui::Impl {
             return id;
         }
         void close_dc(Va dc) override { g.dcs.erase(dc); }
-        Va service(std::string_view name, std::initializer_list<Va> args) override { return g.nested(name, c, args); }
+        Va service(std::string_view name, std::initializer_list<Va> args) override {
+            if (name != "LoadStringW") return g.nested(name, c, args);
+            if (!g.resources) return 0;
+            Call query(c.memory, {args.begin(), args.size()});
+            return g.resources->dispatch(name, query).value_or(0);
+        }
+        Va standard_images(Word set) override { return g.bitmaps.toolbar_images(set); }
         std::vector<std::uint8_t> resource(Va module, Va name, std::u16string_view type, bool wide) override {
             if (!g.resources) { c.error(1814); return {}; }
             const std::u16string kind(type);
@@ -2783,61 +2830,74 @@ struct Gui::Impl {
         return result;
     }
 
-    Va create_toolbar(Call& c) {
-        using Button = controls::Toolbar::Button;
-        auto parent = window(c.arg(0));
-        if (!parent || parent->destroying) return fail(c,1400);
-        const int images = int(c.arg(3)), count = int(c.arg(7));
-        const int width = int(c.arg(8)), height = int(c.arg(9));
-        const int dx = int(c.arg(10)), dy = int(c.arg(11));
-        if (Word(c.arg(12)) != sizeof(Button) || images < 0 || images > 65535 ||
-            count < 0 || count > 65535 || (count && !c.arg(6)) ||
-            !valid_size(0,0,width,height) || !valid_size(0,0,dx,dy)) return fail(c,87);
-        std::vector<Button> buttons(count);
-        if (count) c.memory.read(c.arg(6),buttons.data(),count*sizeof(Button));
-        offscreen::Size picture{dx ? dx : 16,dy ? dy : 16};
-        Va list = 0;
-        if (c.arg(4)==Va(-1)) {
-            list=bitmaps.toolbar_images(Word(c.arg(5)));
-            if (!list) return fail(c,1814);
-            picture=*bitmaps.item_size(list,0);
-        } else if (images) {
-            auto instance = c.arg(4), source = c.arg(5);
-            // LoadBitmap creates a private copy. A direct HBITMAP is borrowed
-            // and stays owned by the caller after splitting the strip.
-            auto bitmap = instance ? toolbar_image(c,"LoadBitmapW",{instance,source}) : source;
-            if (!bitmap) return 0;
-            auto canvas = bitmaps.surface(bitmap);
-            bool valid = canvas && canvas->area().right == images*picture.width &&
-                         canvas->area().bottom == picture.height;
-            if (valid) {
-                list = toolbar_image(c,"ImageList_Create",{Va(picture.width),Va(picture.height),32,Va(images),1});
-                if (list && toolbar_image(c,"ImageList_Add",{list,bitmap,0}) == Va(-1)) {
-                    toolbar_image(c,"ImageList_Destroy",{list});
-                    list = 0;
-                }
+    // ImageList_LoadImage(module, name, width, grow, mask colour, type, flags):
+    // an image list from a bitmap that holds the pictures side by side.
+    Va load_image_list(Call& c, bool ansi) {
+        const int width = int(c.arg(2));
+        auto name = c.arg(1);
+        std::optional<Scratch> wide;
+        if (ansi && name > 0xffff) {
+            const auto text = acp::decode(c.narrow(name));
+            wide.emplace(c.memory, 2 * (text.size() + 1));
+            c.memory.write(wide->address, text.c_str(), 2 * (text.size() + 1));
+            name = wide->address;
+        }
+        const auto bitmap = nested("LoadImageW", c, {c.arg(0), name, c.arg(5), 0, 0, c.arg(6)});
+        if (!bitmap) return 0;
+        Scratch page(c.memory, 32); // BITMAP
+        Va list{};
+        if (nested("GetObjectW", c, {bitmap, 32, page.address})) {
+            const int total = c.memory.read<int>(page.address + 4), height = c.memory.read<int>(page.address + 8);
+            const int each = width > 0 ? width : height;
+            const Word mask = Word(c.arg(4));
+            const bool masked = mask != 0xffffffff; // CLR_NONE
+            list = nested("ImageList_Create", c, {Va(each), Va(height), masked ? 0x21u : 0x20u, Va(total / each), Va(std::max(int(c.arg(3)), 0))});
+            if (list && nested(masked ? "ImageList_AddMasked" : "ImageList_Add", c, {list, bitmap, masked ? mask : 0}) == Va(-1)) {
+                nested("ImageList_Destroy", c, {list});
+                list = 0;
             }
-            if (instance) bitmaps.destroy(bitmap);
-            if (!valid) return fail(c,87);
-            if (!list) return 0;
         }
-        const offscreen::Size size{width ? width : std::min(picture.width+8,8192),
-                                    height ? height : std::min(picture.height+6,8192)};
+        nested("DeleteObject", c, {bitmap});
+        return list;
+    }
+
+    // CreateToolbarEx. The button size stands for the size of the pictures
+    // when it is given; a negative side means the default.
+    Va create_toolbar(Call& c) {
+        const auto parent = window(c.arg(0));
+        if (!parent || parent->destroying) return fail(c, 1400);
+        const int images = int(c.arg(3)), count = int(c.arg(7));
+        int width = int(c.arg(8)), height = int(c.arg(9));
+        const int dx = int(c.arg(10)), dy = int(c.arg(11));
+        if (Word(c.arg(12)) != 32 || images < 0 || images > 65535 || count < 0 || count > 65535 || (count && !c.arg(6)) ||
+            std::max({width, height, dx, dy}) > 8192) return fail(c, 87);
+        if (!width) {
+            width = dx;
+            height = dx ? dy : 0;
+        } else {
+            if (width < 0) width = dx;
+            if (height <= 0) height = dy;
+        }
+        if (width <= 0) width = 16;
+        if (height <= 0) height = 16;
         common_controls |= 4;
-        auto hwnd = create_window(c,CreateInfo{0,parent->instance,Word(c.arg(2)),parent->hwnd,
-            size.height,parent->area.right,0,0,Word(c.arg(1))|child_style,0,0,0x91,0});
+        const auto hwnd = create_window(c, CreateInfo{0, parent->instance, Word(c.arg(2)), parent->hwnd, 0, 0, 0, 0,
+                                                      Word(c.arg(1)) | child_style, 0, 0, 0x91, 0});
         auto win = window(hwnd);
-        if (!win) {
-            if (list) toolbar_image(c,"ImageList_Destroy",{list});
-            return 0;
+        if (!win) return 0;
+        auto ask = [&](Word id, Va first, Va second) { return win->destroying ? 0 : send(c, win, id, first, second); };
+        ask(0x41e, 32, 0); // TB_BUTTONSTRUCTSIZE
+        ask(0x420, 0, Va(Word(width) | Word(height) << 16)); // TB_SETBITMAPSIZE
+        if (images || c.arg(4) == Va(-1)) {
+            Scratch bitmap(c.memory, 16);
+            c.memory.write(bitmap.address, std::array<Va, 2>{c.arg(4), Word(c.arg(4)) == ~Word{} || c.arg(4) ? Word(c.arg(5)) : c.arg(5)});
+            if (ask(0x413, images, bitmap.address) == Va(-1)) { // TB_ADDBITMAP
+                if (!win->destroying) remove(c, win);
+                return fail(c, 1814);
+            }
         }
-        auto& bar = *win->toolbar;
-        bar.owned_list = bar.list = list;
-        bar.size = size;
-        bar.image_size = picture;
-        bar.buttons = std::move(buttons);
-        win->invalidate(win->area,true);
-        return hwnd;
+        if (count) ask(0x444, count, c.arg(6)); // TB_ADDBUTTONSW
+        return win->destroying ? 0 : hwnd;
     }
 
     void reflow(Call& c,const Hwnd& win) {
@@ -3269,21 +3329,6 @@ struct Gui::Impl {
         }
         if (win->list || win->tree || win->header) {
             if (auto result = list_control(c,win,id,first,second)) return *result;
-        }
-        if (win->tabs || win->toolbar) {
-            if (id == paint) {
-                if (win->tabs) win->tabs->draw(*win->surface, win->area, bitmaps);
-                else win->toolbar->draw(*win->surface, win->area, bitmaps);
-                win->dirty.clear();
-                win->erase = false;
-                ++stats.paints;
-                return 0;
-            }
-            auto result = win->tabs ? win->tabs->message(c, id, first, second)
-                                    : win->toolbar->message(c, id, first, second);
-            if (std::exchange(win->tabs ? win->tabs->dirty : win->toolbar->dirty, false))
-                win->invalidate(win->area, false);
-            if (result) return *result;
         }
         if (win->status) {
             if (id == paint) {
@@ -4115,8 +4160,6 @@ struct Gui::Impl {
                 parent->list->label.reset();
         }
         if (win->list) win->list->dispose(c,bitmaps);
-        if (win->toolbar && win->toolbar->owned_list)
-            toolbar_image(c,"ImageList_Destroy",{win->toolbar->owned_list});
         if (win->header) win->header->hwnd = 0;
         timers.remove(win->hwnd);
         input.remove(win->hwnd);
@@ -4162,8 +4205,6 @@ struct Gui::Impl {
         switch (atom) {
         case 0x8002: if (!win->dialog) win->dialog.emplace(); break;
         case 0x90: win->status.emplace().parts[0].text = win->title; break;
-        case 0x91: win->toolbar.emplace().style = win->style; break;
-        case 0x92: win->tabs.emplace(); break;
         case 0x93: win->tips.emplace(); break;
         case 0x94: win->list = std::make_unique<lists::View>(win->style); break;
         case 0x95:
@@ -4203,7 +4244,7 @@ struct Gui::Impl {
             }
             if (atom == 0x85) win->combo->inner = win->hwnd;
             break;
-        case controls::static_atom:
+        case controls::static_atom: case controls::tabs_atom: case controls::toolbar_atom:
         case controls::trackbar_atom: case controls::link_atom: case controls::hotkey_atom: case controls::animate_atom:
         case controls::address_atom: case controls::pager_atom: case controls::month_atom: case controls::date_atom:
             win->custom = controls::make_control(atom, win->style);
@@ -6341,12 +6382,11 @@ struct Gui::Impl {
         return false;
     }
 
+    // Runs one of these services from another, for the same guest thread.
     Va nested(std::string_view name, Call& c, std::initializer_list<Va> values) {
-        std::vector<Va> args(values);
-        Call inner(c.memory, args);
-        const auto result = invoke(name, inner);
-        if (inner.error()) c.error(inner.error());
-        return result;
+        const std::vector<Va> args(values);
+        Call inner(c, args);
+        return invoke(name, inner);
     }
 
     // Font enumeration, charset tables, font resources and the USER32 text
@@ -7391,15 +7431,37 @@ struct Gui::Impl {
             if (flags & use_ref_parent)
                 if (const auto parent = c.memory.read<Va>(page + 64))
                     c.memory.write<Word>(parent, c.memory.read<Word>(parent) - 1);
-            c.memory.unmap(page, it->second);
+            c.memory.unmap(page, it->second.bytes);
             property_pages.erase(page);
             return done(1);
         }
         if (!c.arg(0)) return failed(87);
         const Word size = c.memory.read<Word>(c.arg(0));
         if (size < 72 || size > 65536) return failed(87); // PROPSHEETPAGE_V1 is the smallest
-        const Va length = (Va(size) + page_size - 1) & ~(page_size - 1);
-        Va page = 0x62200000000;
+        const bool ansi = name.ends_with('A');
+        // The strings that the page uses later are copied too.
+        const Word wanted = c.memory.read<Word>(c.arg(0) + 4);
+        std::vector<std::pair<Va, std::string>> strings;
+        Va total = (Va(size) + 7) & ~Va(7);
+        auto keep = [&](Va offset, bool used) {
+            const auto text = used ? c.memory.read<Va>(c.arg(0) + offset) : 0;
+            if (text <= 0xffff) return;
+            std::string bytes;
+            if (ansi) bytes = c.narrow(text) + '\0';
+            else {
+                const auto wide = c.wide(text);
+                bytes.assign(reinterpret_cast<const char*>(wide.c_str()), 2 * (wide.size() + 1));
+            }
+            total += (bytes.size() + 7) & ~std::size_t(7);
+            strings.emplace_back(offset, std::move(bytes));
+        };
+        keep(16, !(wanted & 1));            // pszTemplate without PSP_DLGINDIRECT
+        keep(24, (wanted & 4) != 0);        // pszIcon with PSP_USEICONID
+        keep(32, (wanted & 8) != 0);        // pszTitle with PSP_USETITLE
+        keep(72, size >= 80 && (wanted & 0x1000)); // PSP_USEHEADERTITLE
+        keep(80, size >= 88 && (wanted & 0x2000)); // PSP_USEHEADERSUBTITLE
+        const Va length = (total + page_size - 1) & ~(page_size - 1);
+        Va page = 0x62200010000; // programs test handles as 32-bit values
         while (page <= 0x62300000000 - length) {
             const auto part = c.memory.region(page);
             if (!part.allocation_base && part.end - page >= length) break;
@@ -7410,7 +7472,13 @@ struct Gui::Impl {
         std::vector<std::uint8_t> copy(size);
         c.memory.read(c.arg(0), copy.data(), size);
         c.memory.write(page, copy.data(), size);
-        property_pages[page] = length;
+        auto at = page + ((Va(size) + 7) & ~Va(7));
+        for (const auto& [offset, bytes] : strings) {
+            c.memory.write(at, bytes.data(), bytes.size());
+            c.memory.write(page + offset, at);
+            at += (bytes.size() + 7) & ~std::size_t(7);
+        }
+        property_pages[page] = {length, ansi};
         const Word flags = c.memory.read<Word>(page + 4);
         if (flags & use_ref_parent)
             if (const auto parent = c.memory.read<Va>(page + 64))
@@ -7419,6 +7487,111 @@ struct Gui::Impl {
             if (const auto callback = c.memory.read<Va>(page + 56))
                 c.callback(callback, std::array<Va, 3>{0, 0, page}); // PSPCB_ADDREF
         return done(page);
+    }
+
+    // PropertySheet(PROPSHEETHEADER).
+    Va property_sheet(Call& c, bool ansi) {
+        using sheets::Sheet;
+        const auto header = c.arg(0);
+        if (!header || c.memory.read<Word>(header) < 72) return fail(c, 87, Va(-1)); // PROPSHEETHEADER_V1_SIZE
+        auto pointer = [&](Va offset) { return c.memory.read<Va>(header + offset); };
+        const Word flags = c.memory.read<Word>(header + 4), count = c.memory.read<Word>(header + 40);
+        const Va module = pointer(16);
+        // The owner of a sheet is never a child window.
+        auto owner = window(pointer(8));
+        while (owner && is_child(owner->style) && owner->parent) owner = window(owner->parent);
+        sheets::Site site;
+        const auto load_string = [this, &memory = c.memory](Va instance, Va id) {
+            Scratch page(memory);
+            const std::array<Va, 4> args{instance, id, page.address, 0};
+            Call query(memory, args);
+            const auto n = resources ? resources->dispatch("LoadStringW", query).value() : 0;
+            std::u16string text(n, 0);
+            if (n) memory.read(memory.read<Va>(page.address), text.data(), 2 * n);
+            return text;
+        };
+        site.string = load_string;
+        site.dialog = [this, &memory = c.memory](Va instance, Va name, bool narrow) {
+            Call query(memory, std::span<const Va>{});
+            return dialogs::resource(query, resources, instance, name, narrow);
+        };
+        site.known = [this](Va page) {
+            const auto it = property_pages.find(page);
+            return it == property_pages.end() ? std::nullopt : std::optional(it->second.ansi);
+        };
+        // The sheet belongs to the window, and these functions to the sheet.
+        const auto self = std::make_shared<std::weak_ptr<Window>>();
+        site.first = [this](Va dialog) {
+            const auto page = window(dialog);
+            return page ? next_control(page, 0, false, false) : 0;
+        };
+        site.settle = [this, self, base = owner ? std::optional(owner->outer) : std::nullopt](Call& c, controls::Extent client) {
+            const auto dialog = self->lock();
+            if (!dialog) return;
+            const int width = dialog->outer.right - dialog->outer.left - dialog->area.right + client.width;
+            const int height = dialog->outer.bottom - dialog->outer.top - dialog->area.bottom + client.height;
+            // Beside the owner, or a little into the screen.
+            const auto area = desktop::work_area(screen_bounds());
+            const int x = base ? base->left : area.left + 26, y = base ? base->top : area.top + 26;
+            position(c, dialog, {dialog->hwnd, 0, std::max(area.left, std::min(x, area.right - width)),
+                                 std::max(area.top, std::min(y, area.bottom - height)), width, height, 0x14}); // NOZORDER | NOACTIVATE
+        };
+        site.keys = [this, self](Call& c, Va message) {
+            const auto dialog = self->lock();
+            return dialog && !dialog->destroying && dialog_key(c, dialog, message);
+        };
+        auto sheet = std::make_shared<Sheet>(std::move(site), flags, ansi);
+        const Va callback = flags & Sheet::use_callback ? pointer(64) : 0;
+        const bool modal = !(flags & Sheet::modeless);
+
+        Hwnd win;
+        bool enable_owner{};
+        {
+            Constructing building(constructing);
+            Scratch layout(c.memory, Sheet::template_bytes);
+            sheet->frame(c.memory, layout.address);
+            if (callback) c.callback(callback, std::array<Va, 3>{0, 2, layout.address}); // PSCB_PRECREATE
+            win = window(nested("CreateDialogIndirectParamW", c, {module, layout.address, owner ? owner->hwnd : pointer(8), 0, 0}));
+            if (!win) return Va(-1);
+            win->sheet = sheet;
+            *self = win;
+            ControlHost host(*this, c, win);
+            Va icon = flags & Sheet::use_icon ? pointer(24) : 0;
+            if (flags & Sheet::use_icon_id) icon = host.service(ansi ? "LoadIconA" : "LoadIconW", {module, pointer(24)});
+            sheet->build(host, win->dialog->units, icon);
+            const auto title = pointer(32);
+            sheet->caption(host, !title ? std::u16string{} : title <= 0xffff ? load_string(module, title) :
+                                 ansi ? acp::decode(c.narrow(title)) : c.wide(title), flags & Sheet::proptitle);
+            if (modal && owner && !win->destroying && !(owner->style & disabled)) {
+                enable_owner = true;
+                nested("EnableWindow", c, {owner->hwnd, 0});
+            }
+            if (callback && !win->destroying) c.callback(callback, std::array<Va, 3>{win->hwnd, 1, 0}); // PSCB_INITIALIZED
+            Va entry = pointer(56);
+            for (Word i = 0; i < count && !win->destroying; ++i) {
+                sheet->add(host, flags & Sheet::pages_inline ? entry : c.memory.read<Va>(entry), i);
+                entry += flags & Sheet::pages_inline ? c.memory.read<Word>(entry) : 8;
+            }
+            int first = int(c.memory.read<Word>(header + 48));
+            if (flags & Sheet::start_by_name) {
+                const auto name = pointer(48);
+                first = name <= 0xffff ? sheet->find(host, Word(name)) : 0;
+            }
+            if (!win->destroying) sheet->start(host, first);
+            if (!win->destroying && (!modal || !sheet->empty())) {
+                const auto focus = input_of(c).focus;
+                show(c, win, true);
+                show_activates(c, win);
+                if (!win->destroying && window(focus) && dialog_member(win, window(focus))) set_focus(c, focus);
+            }
+        }
+        if (!modal) return win->destroying ? 0 : win->hwnd;
+        if (!sheet->empty()) modal_pump(c, win);
+        const auto answer = sheet->result.value_or(win->dialog->result.value_or(0));
+        // The owner is enabled first: it is to become the active window.
+        if (enable_owner && !owner->destroying) nested("EnableWindow", c, {owner->hwnd, 1});
+        if (!win->destroying) remove(c, win);
+        return answer;
     }
 
     bool mdi_request(std::string_view name, Call& c, Va& result) {
@@ -9276,6 +9449,7 @@ struct Gui::Impl {
             return 1;
         }
         if (name == "CreateToolbarEx") return create_toolbar(c);
+        if (name.starts_with("ImageList_LoadImage")) return load_image_list(c, name.ends_with('A'));
         if (name == "CreateStatusWindowW" || name == "CreateStatusWindowA") {
             auto parent = window(c.arg(2));
             if (!parent || parent->destroying) return fail(c,1400);
@@ -9328,6 +9502,7 @@ struct Gui::Impl {
         if (name == "TaskDialogIndirect") return task_dialog(c);
         if (name == "TaskDialog") return dialogs::Task::interactive;
         if (name.starts_with("CreateDialog") || name.starts_with("DialogBox")) return dialog_box(name, c);
+        if (name == "PropertySheetW" || name == "PropertySheetA") return property_sheet(c, name.ends_with('A'));
         if (name == "GetDialogBaseUnits") {
             dialogs::Units units;
             return Word(units.width) | (Word(units.height) << 16);
@@ -10111,7 +10286,7 @@ bool Gui::supports(std::string_view name) {
         "GetMenu", "SetMenu", "GetSystemMenu", "DrawMenuBar", "TrackPopupMenu", "TrackPopupMenuEx", "EndMenu",
         "GetMenuCheckMarkDimensions",
         "TranslateAcceleratorW", "TranslateAcceleratorA", "SetKeyboardState",
-        "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx", "CreateUpDownControl",
+        "CreateStatusWindowW", "CreateStatusWindowA", "CreateToolbarEx", "ImageList_LoadImageA", "ImageList_LoadImageW", "CreateUpDownControl",
         "InitCommonControls", "InitCommonControlsEx", "RegisterWindowMessageW", "FindWindowW", "FindWindowExW",
         "SetWindowPos", "MoveWindow", "ClientToScreen", "ScreenToClient", "MapWindowPoints", "IsChild",
         "GetWindowThreadProcessId", "GetDpiForWindow", "MonitorFromWindow", "EnumDisplayMonitors", "GetDeviceCaps",
@@ -10144,7 +10319,7 @@ bool Gui::supports(std::string_view name) {
         "DeleteMetaFile", "GetMetaFileBitsEx", "SetMetaFileBitsEx", "CopyMetaFileW", "CopyMetaFileA",
         "PlayMetaFile", "GetMetaFileW", "GetMetaFileA",
         "GetDeviceGammaRamp", "SetDeviceGammaRamp",
-        "CreatePropertySheetPageW", "CreatePropertySheetPageA", "DestroyPropertySheetPage",
+        "CreatePropertySheetPageW", "CreatePropertySheetPageA", "DestroyPropertySheetPage", "PropertySheetW", "PropertySheetA",
         "GetComboBoxInfo", "GetMenuBarInfo", "GetMenuItemRect", "AnimateWindow", "UpdateLayeredWindow",
         "UpdateLayeredWindowIndirect", "LoadCursorFromFileW", "LoadCursorFromFileA",
         "SetScrollInfo", "GetScrollInfo", "SetScrollRange", "GetScrollRange", "GetScrollPos",

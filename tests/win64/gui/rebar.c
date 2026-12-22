@@ -96,12 +96,16 @@ int entry(void) {
     if (!parent) return 2;
     bar=CreateWindowExW(0,W("ReBarWindow32"),0,0x56000240,0,0,320,80,parent,(handle)17,self,0);
     if (!bar || RB(12,0,0) || RB(2,0,0)) return 3;
-    tools=CreateToolbarEx(bar,0x10000000,19,2,self,5,buttons,2,26,24,2,2,sizeof(button));
+    // A button is 7 x 6 pixels larger than its picture. A button size in the
+    // call stands for the size of the pictures.
+    tools=CreateToolbarEx(parent,0,18,2,self,5,buttons,2,26,24,2,2,sizeof(button));
+    if (!tools || TB(58,0,0)!=(30u<<16|33u) || !DestroyWindow(tools)) return 28;
+    tools=CreateToolbarEx(bar,0x10000000,19,2,self,5,buttons,2,0,0,2,2,sizeof(button));
     if (!tools || GetParent(tools)!=bar || GetDlgCtrlID(tools)!=19 || TB(24,0,0)!=2) return 4;
     handle images=(handle)TB(49,0,0);
     button b;
     if (!images || ImageList_GetImageCount(images)!=2 || !TB(23,0,&b) || b.data!=buttons[0].data ||
-        b.command!=101 || TB(25,102,0)!=1 || TB(58,0,0)!=(24u<<16|26u)) return 5;
+        b.command!=101 || TB(25,102,0)!=1 || TB(58,0,0)!=(8u<<16|9u)) return 5;
     handle child=CreateWindowExW(0,W("Static"),W("Child"),0x50000000,0,0,8,8,bar,(handle)20,self,0);
     if (!child) return 6;
     first.bytes=sizeof(band); first.mask=1|4|16|32|64|256|1024;
@@ -142,7 +146,7 @@ int entry(void) {
 
     handle image=CreateBitmap(2,2,1,32,pixels);
     if (!image) return 18;
-    tools=CreateToolbarEx(parent,0,31,1,0,(u64)image,buttons,1,24,22,2,2,sizeof(button));
+    tools=CreateToolbarEx(parent,0,31,1,0,(u64)image,buttons,1,0,0,2,2,sizeof(button));
     if (!tools || !DeleteObject(image) || ImageList_GetImageCount((handle)TB(49,0,0))!=1) return 19;
     if (CreateToolbarEx(parent,0,32,1,self,6,buttons,1,24,22,2,2,sizeof(button)) ||
         CreateToolbarEx(parent,0,32,1,self,5,buttons,1,24,22,2,2,4)) return 20;
