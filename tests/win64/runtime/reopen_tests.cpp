@@ -139,10 +139,11 @@ void contend(const fs::path& drive) {
             for (unsigned j=0;j<per_client;++j) {
                 Va n;
                 auto name=p.temp(n);
-                unsigned expected{};
                 const auto leaf=utf8(name.substr(8));
-                check(leaf.size()==11 && leaf.starts_with("WiN") && leaf.ends_with(".TMP")
-                      && std::sscanf(leaf.c_str()+3,"%4X",&expected)==1 && n==expected,
+                // The number has no leading zeros; the clock chooses the first one.
+                char expected[16];
+                std::snprintf(expected,sizeof expected,"WiN%X.TMP",unsigned(n));
+                check(n && n<65536 && leaf==expected,
                       "prefix truncation or hexadecimal suffix");
                 check(fs::file_size(drive/"Temp"/leaf)==0,"missing empty file");
                 check(results[i].insert(name).second,"same-process duplicate");
