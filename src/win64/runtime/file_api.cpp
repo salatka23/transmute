@@ -179,6 +179,51 @@ Va file_time(const SystemTime& fields) {
     return static_cast<Va>(days) * day_ticks + ms * 10000;
 }
 
+constexpr std::int64_t minute_ticks = 600000000;
+
+// When a transition of TIME_ZONE_INFORMATION happens in a year, in the wall
+// time before it. Without wYear, wDay counts the wDayOfWeek of the month and
+// 5 means the last one.
+std::int64_t transition(const SystemTime& rule, int in_year) {
+    using namespace std::chrono;
+    auto fields = rule;
+    if (!rule[0]) {
+        const auto first = year{in_year}/month{rule[1]}/1;
+        if (!first.ok() || rule[2] > 6 || rule[3] < 1 || rule[3] > 5) throw FileError(87,"invalid daylight rule");
+        const weekday day{rule[2]};
+        const sys_days date = rule[3] == 5 ? sys_days{first.year()/first.month()/day[last]}
+                                           : sys_days{first.year()/first.month()/day[rule[3]]};
+        const year_month_day found{date};
+        fields[0] = Word(in_year);
+        fields[3] = Word(unsigned(found.day()));
+    }
+    return std::int64_t(file_time(fields));
+}
+
+// Minutes to add to a time of the zone for UTC. `local` says whether the time
+// is a wall time of the zone or UTC.
+std::int64_t zone_bias(Memory& m, Va zone, Va time, bool local) {
+    const std::int64_t bias = m.read<std::int32_t>(zone), standard = bias + m.read<std::int32_t>(zone+84),
+                       daylight = bias + m.read<std::int32_t>(zone+168);
+    const auto to_standard = m.read<SystemTime>(zone+68), to_daylight = m.read<SystemTime>(zone+152);
+    std::int64_t result = bias;
+    if (to_standard[1] || to_daylight[1]) {
+        if (!to_standard[1] || !to_daylight[1]) throw FileError(87,"incomplete daylight rule");
+        const auto at = std::int64_t(time);
+        // Transitions belong to the year of the zone's own calendar.
+        const int year = system_time(Va(std::max<std::int64_t>(0,local ? at : at - standard * minute_ticks)))[0];
+        auto start = transition(to_daylight,year), end = transition(to_standard,year);
+        if (!local) {
+            start += standard * minute_ticks;
+            end += daylight * minute_ticks;
+        }
+        const bool summer = start < end ? at >= start && at < end : at >= start || at < end;
+        result = summer ? daylight : standard;
+    }
+    if (result < -1440 || result > 1440) throw FileError(87,"invalid zone bias");
+    return result;
+}
+
 Va convert_time(std::string_view op, Request r) {
     auto& m = r.call.memory;
     if (op == "GetLocalTime" || op == "GetSystemTime") {
@@ -213,15 +258,12 @@ Va convert_time(std::string_view op, Request r) {
         return 1;
     }
     if (op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime") {
-        std::int64_t minutes=0;
-        if (const auto zone=r.arg(0)) {
-            if (m.read<Word>(zone+70) || m.read<Word>(zone+154)) throw FileError(50,"daylight rule");
-            minutes=m.read<std::int32_t>(zone);
-            if (minutes < -1440 || minutes > 1440) throw FileError(87,"invalid zone bias");
-        }
-        if (op == "SystemTimeToTzSpecificLocalTime") minutes = -minutes;
-        auto ticks=file_time(m.read<SystemTime>(r.arg(1)));
-        m.write(r.arg(2),system_time(ticks + minutes * 600000000));
+        const bool local = op == "TzSpecificLocalTimeToSystemTime";
+        const auto ticks = file_time(m.read<SystemTime>(r.arg(1)));
+        const auto minutes = r.arg(0) ? zone_bias(m,r.arg(0),ticks,local) : 0;
+        const auto result = std::int64_t(ticks) + (local ? minutes : -minutes) * minute_ticks;
+        if (result < 0) throw FileError(87,"time out of range");
+        m.write(r.arg(2),system_time(Va(result)));
     } else if (op == "SystemTimeToFileTime") {
         m.write(r.arg(1), file_time(m.read<SystemTime>(r.arg(0))));
     } else if (op == "DosDateTimeToFileTime") {
