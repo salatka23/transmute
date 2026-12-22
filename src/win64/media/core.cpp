@@ -375,7 +375,7 @@ std::span<const std::span<const Export>> export_tables() {
                                    mf_transform_exports(), mf_reader_exports(), mf_sink_exports(), mf_writer_exports(), mf_stream_exports(),
                                    mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), mf_topology_exports(), mf_loader_exports(),
                                    mf_grabber_exports(), mf_sequencer_exports(), mf_session_exports(), mf_audio_renderer_exports(),
-                                   mf_video_renderer_exports(), mfplay_exports(), propsys_exports(),
+                                   mf_video_renderer_exports(), evr_surface_exports(), evr_host_exports(), mfplay_exports(), propsys_exports(),
                                    dmo_exports(), dxva2_exports(), dsound_exports(), xaudio2_exports(), xapo_exports(), x3daudio_exports(), mmdevice_exports(), ds::ds_exports(), ds::ds_window_exports()};
     return tables;
 }
@@ -385,7 +385,7 @@ std::span<const std::span<const Class>> class_tables() {
                                    ds::ds_sample_classes(), ds::ds_clock_classes(), ds::ds_seeking_classes(), ds::ds_source_classes(), ds::ds_split_classes(), ds::ds_device_classes(), ds::ds_graph_classes(),
                                    ds::ds_decoder_classes(), ds::ds_dmo_classes(), ds::ds_grabber_classes(), ds::ds_capture_classes(), ds::ds_mux_classes(),
                                    ds::ds_compressor_classes(), ds::ds_sound_renderer_classes(), ds::ds_video_renderer_classes(), ds::ds_vmr_classes(),
-                                   ds::ds_evr_classes()};
+                                   ds::ds_evr_classes(), evr_host_classes()};
     return tables;
 }
 

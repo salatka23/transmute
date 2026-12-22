@@ -48,6 +48,11 @@ a still picture, through a sample grabber, and into a new AVI file with the
 capture graph builder. The script compares pictures, sound and the streams
 of the new file, which it parses itself, with what the film holds.
 
+`evr.py` runs `evr.c`, a program with its own presenter and mixer for the
+enhanced video renderer. The presenter takes the film from a filter graph and
+six pictures from a media sink, and writes each with its time to a file. The
+mixer stands in front of the one of the system and works for its presenter.
+
 `dsound.py` runs `dsound.c`, which plays known samples through DirectSound
 with other rates, volumes, positions in space and an effect. The script
 computes every frame that must reach the output and compares checksums.

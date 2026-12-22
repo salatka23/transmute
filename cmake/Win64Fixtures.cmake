@@ -277,6 +277,10 @@ win64_fixture(media_directshow SOURCE "${media_tests}/directshow.c" HEADERS "${a
 add_test(NAME win64_m6_media_directshow COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/directshow.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_directshow.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_directshow PROPERTIES TIMEOUT 240)
+win64_fixture(media_evr SOURCE "${media_tests}/evr.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_evr COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/evr.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_evr.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_evr PROPERTIES TIMEOUT 240)
 win64_fixture(media_dsound SOURCE "${media_tests}/dsound.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_test(NAME win64_m6_media_dsound COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/dsound.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_dsound.exe" "${CMAKE_CURRENT_BINARY_DIR}")

@@ -182,7 +182,7 @@ struct MemoryBuffer : Object {
 };
 std::shared_ptr<MemoryBuffer> make_buffer(Context& x, Dword size, Dword alignment = 0);
 
-extern const Interface sample_type;
+extern const Interface sample_type, tracked_type;
 struct Sample : Object, Attributes {
     Dword flags{};
     std::optional<Time> time, duration;
@@ -200,6 +200,12 @@ struct TrackedSample : Sample {
     std::vector<const Interface*> interfaces() const override;
     bool reclaimed(Context& x) override;
     Va SetAllocator(Context&);
+};
+// One that a presenter can ask for the picture of a certain time.
+struct DesiredSample : TrackedSample {
+    std::optional<std::pair<Time, Time>> desired; // time and duration
+    std::vector<const Interface*> interfaces() const override;
+    Va GetDesiredSampleTimeAndDuration(Context&), SetDesiredSampleTimeAndDuration(Context&), Clear(Context&);
 };
 // A sample with one buffer that holds `data`.
 std::shared_ptr<Sample> make_sample(Context& x, std::span<const Byte> data, std::optional<Time> time = {}, std::optional<Time> duration = {});

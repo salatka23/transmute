@@ -27,7 +27,11 @@ struct Display : Mixing {
 
     void repaint(Context& x) override { draw(x); }
     void show(Context& x, Picture picture, Time at);
-    void draw(Context& x);
+    virtual void draw(Context& x);
+    // Draws a part of a picture into the window, with the border where `inner` leaves `to` free.
+    void paint(Context& x, const Rect& to, const Rect& inner, const Picture& image, const Share& part);
+    Rect area(Context& x) const; // of the window that the video covers
+    static Rect fitted(const Rect& to, Dword width, Dword height); // the largest part with these proportions
     // The interfaces that belong to a service of the renderer or the mixer.
     static std::span<const Interface* const> faces(const Guid& service);
     static bool hidden(const Interface& i); // one of those, not for QueryInterface

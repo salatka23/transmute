@@ -339,6 +339,13 @@ struct Allocator : Object {
     Dword limit{}, made{}, buffers{1};
     bool ready{};
     int round{}; // samples of an earlier setup do not come back
+    const bool classic; // the one of evr.dll
+
+    explicit Allocator(bool c = false) : classic(c) {}
+    std::shared_ptr<TrackedSample> blank(Context& x) const {
+        if (classic) return x.core.make<DesiredSample>();
+        return x.core.make<TrackedSample>();
+    }
 
     std::vector<const Interface*> interfaces() const override;
     void closing(Context& x) override {
@@ -401,7 +408,7 @@ struct Allocator : Object {
     Dword add(Context& x) {
         const auto [width, height] = halves(*description.u64(mt_frame_size));
         const auto subtype = *description.id(mt_subtype);
-        const auto sample = x.core.make<TrackedSample>();
+        const auto sample = blank(x);
         for (Dword i = 0; i < buffers; ++i) {
             Ptr buffer;
             const auto hr = manager ? surface_buffer(x, subtype, width, height, buffer) : make_picture_buffer(x, subtype, width, height, false, buffer);
@@ -419,10 +426,10 @@ struct Allocator : Object {
         if (!media_type) return e_invalid_arg;
         auto items = read_items(x, media_type);
         const auto major = items.id(mt_major_type), subtype = items.id(mt_subtype);
-        if (!major || !subtype || !items.u64(mt_frame_size)) return e_no_attribute;
+        if (!major || !subtype || !items.u64(mt_frame_size)) return classic ? e_media_type : e_no_attribute;
         if (*major != major_video || !picture_layout(*subtype)) return e_media_type;
         const auto count = std::max(initial, 1u);
-        const bool same = ready && attributes.get() == options && compare_types(description, items) == 15;
+        const bool same = !classic && ready && attributes.get() == options && compare_types(description, items) == 15;
         buffers = options ? std::max(read_items(x, options).u32(sa_buffers, 1), 1u) : 1;
         if (!same) {
             clear(x);
@@ -446,7 +453,7 @@ struct Allocator : Object {
         return s_ok;
     }
     Va InitializeSampleAllocator(Context& x) {
-        if (!x.u32(1)) return e_invalid_arg;
+        if (!x.u32(1) && !classic) return e_invalid_arg;
         return setup(x, x.u32(1), x.u32(1), 0, x.arg(2));
     }
     Va InitializeSampleAllocatorEx(Context& x) {
@@ -465,7 +472,7 @@ struct Allocator : Object {
         sample->retired = [self = weak_from_this(), r = round](Context& y, TrackedSample& s) {
             const auto owner = std::static_pointer_cast<Allocator>(self.lock());
             if (!owner || owner->round != r || !owner->ready) return;
-            const auto fresh = y.core.make<TrackedSample>();
+            const auto fresh = owner->blank(y);
             fresh->buffers = std::move(s.buffers);
             owner->unused.push_back(fresh);
             if (owner->notify) y.invoke(owner->notify.get(), 3); // NotifyRelease
@@ -477,7 +484,7 @@ struct Allocator : Object {
         notify = Ptr::add(x, x.arg(1));
         return s_ok;
     }
-    Va GetFreeSampleCount(Context& x) { return x.put(1, Dword(unused.size())) ? s_ok : e_pointer; }
+    Va GetFreeSampleCount(Context& x) { return x.put(1, Dword(unused.size())) || classic ? s_ok : e_pointer; }
 };
 constexpr Method allocator_methods[] = {MEDIA_METHOD(Allocator, SetDirectXManager), MEDIA_METHOD(Allocator, UninitializeSampleAllocator),
                                         MEDIA_METHOD(Allocator, InitializeSampleAllocator), MEDIA_METHOD(Allocator, AllocateSample)};
@@ -486,11 +493,16 @@ constexpr Method allocator_ex_methods[] = {MEDIA_METHOD(Allocator, InitializeSam
 constexpr Interface allocator_ex_type{"IMFVideoSampleAllocatorEx", iid_sample_allocator_ex, &allocator_type, allocator_ex_methods};
 constexpr Method allocator_callback_methods[] = {MEDIA_METHOD(Allocator, SetCallback), MEDIA_METHOD(Allocator, GetFreeSampleCount)};
 constexpr Interface allocator_callback_type{"IMFVideoSampleAllocatorCallback", iid_sample_allocator_callback, nullptr, allocator_callback_methods};
-std::vector<const Interface*> Allocator::interfaces() const { return {&allocator_ex_type, &allocator_callback_type}; }
+std::vector<const Interface*> Allocator::interfaces() const { return {classic ? &allocator_type : &allocator_ex_type, &allocator_callback_type}; }
 
 Va create_allocator(Context& x) {
     if (!x.arg(1)) return e_pointer;
     return x.give(x.arg(1), x.core.make<Allocator>(), x.id(0));
+}
+
+Va create_classic_allocator(Context& x) {
+    if (!x.arg(1)) return e_pointer;
+    return x.give(x.arg(1), x.core.make<Allocator>(true), x.id(0));
 }
 
 // ---- Exports -----------------------------------------------------------
@@ -518,7 +530,7 @@ constexpr Name plat = "mfplat.dll";
 constexpr Export exports[] = {
     {plat, "MFCreate2DMediaBuffer", create_picture_buffer}, {plat, "MFCreateDXSurfaceBuffer", create_surface_buffer},
     {plat, "MFCreateDXGISurfaceBuffer", create_texture_buffer}, {plat, "MFCreateVideoSampleAllocatorEx", create_allocator},
-    {plat, "MFCopyImage", copy_image},
+    {plat, "MFCopyImage", copy_image}, {"evr.dll", "MFCopyImage", copy_image}, {"evr.dll", "MFCreateVideoSampleAllocator", create_classic_allocator},
 };
 
 } // namespace

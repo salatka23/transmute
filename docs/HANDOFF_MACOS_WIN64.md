@@ -1608,6 +1608,7 @@ The multimedia DLLs of Windows, written from Microsoft's public documentation an
 | `mmdevice`, `audio_client`, `audio_session`, `propsys` | WASAPI in shared mode, with loopback |
 | `mf_*`, `mfplay`, `transform`, `mp3_object`, `raster`, `sound` | Media Foundation: platform, source resolver, transforms, reader, writer, topologies, session, renderers, MFPlay |
 | `container`, `mp4*`, `muxer`, `asf`, `h264`, `host_codec` | Files taken apart and put together. H.264, HEVC, AAC, MP3 and MPEG-1 go through VideoToolbox and AudioToolbox |
+| `evr*` | The parts of the enhanced video renderer that programs replace or use alone: `evr_mixer` (an `IMFTransform` on Direct3D 9 surfaces), `evr_presenter` (owns the device and shows pictures on time), `evr_host` (joins the two for a renderer), `evr_surface` (samples on surfaces) |
 | `ds*` | DirectShow: `ds.hpp` (pins and filters), graph, device enumeration, allocator, clock, splitters, decoders, renderers (sound, video, VMR 7 and 9, EVR), qedit, qcap, the DMO wrapper |
 | `network_list` | The Network List Manager, which VLC and Qt ask for a connection |
 
@@ -1616,6 +1617,7 @@ Rules that are easy to break:
 - **The Core lock.** One lock guards all objects during a service. It is released around every call into the guest and into kernel32, so check state again after one. Two such calls in a row are not atomic.
 - **Released references.** Dropping a `Ptr` queues the `Release`. It runs at `x.settle()` or when the service ends. Settle before asking an allocator with one buffer for it again.
 - **Guest files.** `GuestFile` passes an offset with every read and write. Several threads may use one file at a time.
+- **The EVR.** Both renderers draw their pictures themselves until a program calls `InitializeRenderer` or names a part in the activation object. Then `EvrHost` feeds the mixer, passes clock changes on, and holds back the end of the stream until the presenter sends `EC_COMPLETE`. What the parts keep of the renderer is a small object of its own, so there is no circle of references.
 - **Tables.** An interface needs a name of its own for each method set. A DLL has to be in `system_library` in `core.cpp`.
 
 `--audio paced` (the default) plays in real time, `--audio instant` completes buffers at once.
@@ -1643,6 +1645,7 @@ All are in `tests/win64/multimedia` and run under both engines. Each script make
 | `win64_m6_media_input` | DirectInput from the event script |
 | `win64_m6_media_foundation`, `codecs`, `record`, `play` | source resolver, transforms, reader and writer, session and MFPlay |
 | `win64_m6_media_directshow` | playback, still picture, sample grabber, AVI capture |
+| `win64_m6_media_evr` | a presenter and a mixer of the program in the EVR, as a filter and as a media sink: every picture with its time |
 | `win64_m6_media_dsound`, `xaudio2`, `wasapi` | the checksum of every frame that reaches the output |
 
 ### Programs
@@ -1676,14 +1679,15 @@ One worker, JIT.
 | qcap, qedit, qasf | did not load or skipped | clean, but for qedit:timeline (skipped) and qasf:asfreader (no ASF reader) |
 | xaudio2_7, xaudio2_8 | skipped, did not load | clean |
 | mmdevapi, netprofm | skipped or crashed | clean |
-| evr, amstream | did not load | evr stops at `MFCreateVideoPresenter`; amstream is not there |
+| evr | did not load | clean |
+| amstream | did not load | not there |
 
 What still fails belongs mostly to windows: the smallest width of a window (filtergraph), which window is on top or active (videorenderer, vmr7, vmr9), and flags of DirectDraw surfaces (vmr7).
 
 ### Left to do
 
-- **DirectShow:** amstream, the EVR's own mixer and presenter objects, `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
-- **Media Foundation:** WMV and WMA, HTTP, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. mf:mf failed once in 31 runs in its own shutdown test.
+- **DirectShow:** amstream, `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR and the EVR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
+- **Media Foundation:** WMV and WMA, HTTP, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. The test programs mf and mfsrcsnk have races of their own, which show under load: mf.c:7633 closes a session and shuts its source down without waiting, and the timed-out wait in mfsrcsnk.c leaves a `BeginGetEvent` behind that can take the first event of the second start (lines 579 to 594). Delays of 30 to 50 ms in the test's favour or against it turn both on and off.
 - **Sound:** exclusive mode and capture in WASAPI, `ISpatialAudioClient`, `IDeviceTopology`; WMA and XMA in XAudio2, its versions before 2.7 and XACT; reverb presets in DirectSound.
 - **Input:** an exclusive keyboard still sends key messages, and an exclusive mouse does not hide the pointer. There is no joystick and no force feedback.
 - **MCI:** no CD, MIDI or recording device.

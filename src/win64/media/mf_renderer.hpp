@@ -46,6 +46,8 @@ struct TimedStream : StreamSink {
 
     // Presents what is due. May take its time.
     virtual void present(Context& x, Va sample) = 0;
+    // Whether a marker has to wait for what was presented before it. It is asked again after `wake`.
+    virtual bool holds(Context&, Dword /*marker*/) { return false; }
     // The clock's state and rate from the sink, once it is known.
     void wake(Context& x);
     // Drops the samples. Markers are answered with E_ABORT.

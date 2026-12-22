@@ -94,7 +94,7 @@ Va Mixing::GetVideoProcessorCaps(Context& x) {
 }
 Va Mixing::GetVideoProcessorMode(Context& x) {
     if (!typed()) return e_type_not_set;
-    return x.put(1, software_processor) ? s_ok : e_pointer;
+    return x.put(1, mode_chosen() ? software_processor : null_guid) ? mode_chosen() ? s_ok : s_false : e_pointer;
 }
 Va Mixing::SetVideoProcessorMode(Context& x) {
     if (!typed()) return e_type_not_set;

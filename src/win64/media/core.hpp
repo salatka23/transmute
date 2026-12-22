@@ -388,6 +388,8 @@ std::span<const Export> mf_sequencer_exports();
 std::span<const Export> mf_session_exports();
 std::span<const Export> mf_audio_renderer_exports();
 std::span<const Export> mf_video_renderer_exports();
+std::span<const Export> evr_surface_exports();
+std::span<const Export> evr_host_exports();
 std::span<const Export> mfplay_exports();
 std::span<const Export> propsys_exports();
 std::span<const Export> dmo_exports();
@@ -408,6 +410,7 @@ std::span<const Class> xaudio2_classes();
 std::span<const Class> xapo_classes();
 std::span<const Class> mmdevice_classes();
 std::span<const Class> network_list_classes();
+std::span<const Class> evr_host_classes();
 namespace ds {
 std::span<const Export> ds_exports();
 std::span<const Export> ds_window_exports();

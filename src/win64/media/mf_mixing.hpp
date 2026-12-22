@@ -19,6 +19,7 @@ struct Mixing {
     virtual ~Mixing() = default;
     // Whether the first stream has a media type.
     virtual bool typed() const = 0;
+    virtual bool mode_chosen() const { return true; } // whether it has a processor already
     virtual void repaint(Context& x) = 0;
 
     Share place; // of the video in the composed picture

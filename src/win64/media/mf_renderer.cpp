@@ -96,6 +96,9 @@ void TimedStream::run(Context& x) {
         if (!owner || owner->down()) return;
         auto& next = waiting.front();
         if (!next.sample) {
+            if (holds(x, next.marker)) return;
+            if (waiting.empty() || waiting.front().sample) continue; // dropped meanwhile
+            auto& next = waiting.front();
             auto context = std::move(next.context);
             waiting.pop_front();
             queue(x, me_sink_marker, s_ok, std::move(context));
