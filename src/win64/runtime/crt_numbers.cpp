@@ -1,5 +1,6 @@
 #include "win64/runtime/crt_numbers.hpp"
 #include "win64/runtime/streams.hpp"
+#include "win64/runtime/text.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +30,15 @@ constexpr Conversion conversions[]{
     {"_wcstoi64",64,true,true,true}, {"_wcstoui64",64,false,true,true}
 };
 
+// The first digits of the decimal digit runs that the wide conversions know.
+constexpr std::uint16_t wide_zeros[]{0x660,0x6f0,0x966,0x9e6,0xa66,0xae6,0xb66,0xc66,0xce6,0xd66,0xe50,0xed0,
+                                     0xf20,0x1040,0x17e0,0x1810,0xff10};
 unsigned digit(unsigned ch) {
+    if (ch>=0x660) {
+        for (const auto zero:wide_zeros) if (ch>=zero && ch<=zero+9u) return ch-zero;
+        if (ch>=0xff21 && ch<=0xff3a) return ch-0xff21+10;
+        if (ch>=0xff41 && ch<=0xff5a) return ch-0xff41+10;
+    }
     if (ch>='0' && ch<='9') return ch-'0';
     if (ch>='A' && ch<='Z') return ch-'A'+10;
     if (ch>='a' && ch<='z') return ch-'a'+10;
@@ -53,12 +62,12 @@ Va convert(const Conversion& op,Call& c,Va error) {
     Va p=first;
     unsigned ch=read(p);
     auto advance=[&] { p+=step; ch=read(p); };
-    while (ch==' ' || (ch>=9 && ch<=13)) advance();
+    while (ch==' ' || (ch>=9 && ch<=13) || (op.wide && ch>127 && (Text::character_flags(char16_t(ch)) & 8))) advance(); // C1_SPACE
     const bool negative=ch=='-';
     if (negative || ch=='+') advance();
-    if ((base==0 || base==16) && ch=='0') {
+    if ((base==0 || base==16) && digit(ch)==0) {
         const auto next=read(p+step);
-        if ((next=='x' || next=='X') && digit(read(p+2*step))<16) {
+        if ((next=='x' || next=='X') && (c.legacy_crt || digit(read(p+2*step))<16)) {
             base=16;
             p+=2*step;
             ch=read(p);
@@ -82,10 +91,15 @@ Va convert(const Conversion& op,Call& c,Va error) {
         advance();
     }
     if (end) m.write(end,p==start ? first : p);
-    if (overflow) {
+    if (overflow && c.legacy_crt && !op.base_argument && op.bits==32) {
+        // atoi and atol of msvcrt.dll truncate a 64-bit value.
+        p=start;
+        value=0;
+        for (;digit(read(p))<10;p+=step) value=value*10+digit(read(p));
+    } else if (overflow) {
         m.write(error,range);
         value=limit;
-        if (!op.signed_value) return mask;
+        if (!op.signed_value && !c.legacy_crt) return mask;
     }
     return (negative ? -value : value)&mask;
 }
@@ -106,7 +120,7 @@ std::optional<Va> numbers(Name name,Call& c,Streams& streams,Va teb) {
         return 0;
     }
     if (name=="_get_errno") {
-        if (!c.arg(0)) { c.memory.write(error,invalid); return invalid; }
+        if (!c.arg(0)) return invalid; // errno keeps its value
         c.memory.write(c.arg(0),c.memory.read<unsigned>(error));
         return 0;
     }

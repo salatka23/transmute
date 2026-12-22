@@ -64,7 +64,7 @@ bool ctype_export(std::string_view name) {
     return class_mask(name) || known_other(name);
 }
 
-std::optional<Va> ctype(std::string_view name, Call& call) {
+std::optional<Va> ctype(std::string_view name, Call& call, bool c_locale) {
     auto mask = class_mask(name);
     if (!mask && !known_other(name)) return std::nullopt;
     if (name == "wctype") return property(descriptor_name(call));
@@ -73,6 +73,9 @@ std::optional<Va> ctype(std::string_view name, Call& call) {
         return key == "toupper" ? upper : key == "tolower" ? lower : 0;
     }
     const auto value = static_cast<std::uint32_t>(call.arg(0));
+    // These two do not test their argument.
+    if (name == "_tolower") return value + ('a'-'A');
+    if (name == "_toupper") return value - ('a'-'A');
     const auto wide = static_cast<char16_t>(value);
     const bool is_wide = name.starts_with("isw") || name.starts_with("tow");
     const auto flags = is_wide ? Text::character_flags(wide) : value < 128 ? Text::character_flags(value) : 0;
@@ -92,10 +95,11 @@ std::optional<Va> ctype(std::string_view name, Call& call) {
     if (name == "towctrans") {
         const auto descriptor = static_cast<Mask>(call.arg(1));
         if (descriptor != upper && descriptor != lower) return wide;
-        return Text::change_case(wide,descriptor == upper);
+        return c_locale && wide >= 128 ? wide : Text::change_case(wide,descriptor == upper);
     }
     // Preserve EOF, WEOF and bytes outside the seven-bit C locale.
-    if (!is_wide && value >= 128) return value;
+    // The C locale converts only the ASCII letters of wide text, too.
+    if ((!is_wide || c_locale) && value >= 128) return value;
     return Text::change_case(wide,name.ends_with("upper"));
 }
 

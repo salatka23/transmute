@@ -41,6 +41,9 @@ class Call {
 
 public:
     Memory& memory;
+    // The caller imports this service from msvcrt.dll or msvcr120.dll, whose
+    // number formats and error rules predate the Universal C Runtime.
+    bool legacy_crt{};
     explicit Call(GuestThread& thread) : thread_(&thread), memory(thread.memory) {}
     Call(Memory& m, std::span<const Va> args) : arguments_(args), memory(m) {}
 

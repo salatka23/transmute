@@ -76,7 +76,9 @@ public:
 
 // Read one numeric field, stopping at its delimiter. A caller can parse
 // the last field in a page without granting access to the following page.
-std::string field(Memory& memory,Va address,unsigned step) {
+// The libraries before the Universal CRT accept d for an exponent, but no
+// hexadecimal, infinite or NaN spellings.
+std::string field(Memory& memory,Va address,unsigned step,bool legacy) {
     std::string result;
     auto read=[&]() -> unsigned {
         const auto p=address+step*result.size();
@@ -93,6 +95,7 @@ std::string field(Memory& memory,Va address,unsigned step) {
     auto sign=[&] { if (ch=='+' || ch=='-') take(); };
     while (ch==' ' || (ch>=9 && ch<=13)) take();
     sign();
+    if (legacy && (folded()=='i' || folded()=='n')) return {};
     if (folded()=='i' || folded()=='n') {
         const bool nan=folded()=='n';
         for (char c : nan ? Name("nan") : Name("infinity")) {
@@ -109,15 +112,16 @@ std::string field(Memory& memory,Va address,unsigned step) {
     bool hex=false;
     if (ch=='0') {
         take();
-        if (folded()=='x') { take(); hex=true; }
+        if (folded()=='x' && !legacy) { take(); hex=true; }
     }
     auto digits=[&] {
         while (decimal() || (hex && folded()>='a' && folded()<='f')) take();
     };
     digits();
     if (ch=='.') { take(); digits(); }
-    if (folded()==(hex ? 'p' : 'e')) {
+    if (folded()==(hex ? 'p' : 'e') || (legacy && folded()=='d')) {
         take();
+        if (!hex) result.back()='e';
         sign();
         while (decimal()) take();
     }
@@ -131,12 +135,13 @@ Va parse(Name name,Call& c,Streams& streams,Va teb) {
     const unsigned step=name.starts_with('w') || name=="_wtof" ? 2 : 1;
     host::ParsedNumber<T> number{};
     if (first) {
-        const auto text=field(c.memory,first,step);
+        const auto text=field(c.memory,first,step,c.legacy_crt);
         if constexpr (std::is_same_v<T,float>) number=host::parse_float(text.c_str());
         else number=host::parse_double(text.c_str());
     }
     if (end) c.memory.write(end,first+step*number.consumed);
-    if (!first || number.out_of_range)
+    // A subnormal result is in range.
+    if (!first || (number.out_of_range && (number.value==0 || std::isinf(number.value))))
         c.memory.write<unsigned>(streams.dispatch("_errno",c,teb).value(),first ? 34 : 22);
     c.return_float(number.value);
     return 0;
@@ -179,7 +184,11 @@ Va calculate(Name name, Call& c) {
         if (wide) return static_cast<Va>(static_cast<std::int64_t>(y));
         return static_cast<unsigned>(static_cast<std::int32_t>(y));
     }
-    if (auto fn=lookup(name,unary<T>)) c.return_float(fn(x));
+    if (auto fn=lookup(name,unary<T>)) {
+        // The host's default NaN loses the sign and the payload.
+        if (std::isnan(x)) c.return_float(x+x);
+        else c.return_float(fn(x));
+    }
     else if (auto fn=lookup(name,binary<T>)) c.return_float(fn(x,c.fp<T>(1)));
     else if (name=="ldexp" || name=="scalbn") c.return_float(std::ldexp(x,static_cast<int>(c.arg(1))));
     else if (name=="_chgsign") c.return_float(-x);
@@ -224,8 +233,10 @@ std::optional<Va> math(Name name,Call& c,GuestThread& t,Streams& streams) {
     FloatingEnvironment env(t.cpu.mxcsr);
     const auto result=single ? calculate<float>(name,c) : calculate<double>(name,c);
     const int flags=std::fetestexcept(FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW);
-    const unsigned error=errno==EDOM || (flags&FE_INVALID) ? 33 :
+    unsigned error=errno==EDOM || (flags&FE_INVALID) ? 33 :
         errno==ERANGE || (flags&(FE_DIVBYZERO|FE_OVERFLOW)) ? 34 : 0;
+    if (!error && c.legacy_crt && lookup(name,unary<double>) && (single ? std::isnan(c.fp<float>(0)) : std::isnan(c.fp<double>(0))))
+        error=33; // these libraries report a NaN argument
     if (error) c.memory.write<unsigned>(streams.dispatch("_errno",c,t.cpu.gs_base).value(),error);
     return result;
 }

@@ -186,12 +186,12 @@ struct ScanSet {
 
 enum class Length { normal, byte, half, word, long_word, quad, real, wide };
 struct Spec {
-    bool suppress{}, characters{}, exact{}, floating{}, output_wide{};
+    bool suppress{}, characters{}, exact{}, floating{}, output_wide{}, literal{};
     unsigned width{}, bytes{};
     char16_t type{};
     ScanSet set;
 
-    Spec(std::u16string_view& fmt, bool windows_wide) {
+    Spec(std::u16string_view& fmt, bool windows_wide, bool legacy) {
         auto eat = [&](std::u16string_view prefix) {
             if (!fmt.starts_with(prefix)) return false;
             fmt.remove_prefix(prefix.size());
@@ -199,15 +199,19 @@ struct Spec {
         };
         suppress = eat(u"*");
         const auto before = fmt.size();
+        const bool early_short = legacy && !fmt.starts_with(u"hh") && eat(u"h"); // msvcrt.dll takes the width and the size in any order
         while (!fmt.empty() && digit(fmt.front()) < 10) {
             width = width*10 + digit(fmt.front());
             if (width > max_field) throw FileError(87,"excessive scanf width");
             fmt.remove_prefix(1);
         }
-        if (!width && before != fmt.size()) throw FileError(87,"zero scanf width");
+        if (legacy) while (fmt.starts_with('0')) fmt.remove_prefix(1);
+        if (!width && !legacy && before != fmt.size()) throw FileError(87,"zero scanf width");
 
         Length size = Length::normal;
-        if (eat(u"hh")) size = Length::byte;
+        if (legacy && eat(u"hh")) size = Length::normal; // the second h undoes the first
+        else if (early_short) size = Length::half;
+        else if (eat(u"hh")) size = Length::byte;
         else if (eat(u"h")) size = Length::half;
         else if (eat(u"ll") || eat(u"I64") || eat(u"j") || eat(u"z") || eat(u"t")) size = Length::quad;
         else if (eat(u"l")) size = Length::long_word;
@@ -215,9 +219,20 @@ struct Spec {
         else if (eat(u"I")) size = Length::quad;
         else if (eat(u"L")) size = Length::real;
         else if (eat(u"w")) size = Length::wide;
+        if (legacy && size == Length::half && !fmt.empty() && digit(fmt.front()) < 10) {
+            width = 0;
+            while (!fmt.empty() && digit(fmt.front()) < 10) {
+                width = std::min(width*10+digit(fmt.front()),unsigned(max_field));
+                fmt.remove_prefix(1);
+            }
+        }
         if (fmt.empty()) throw FileError(87,"incomplete scanf conversion");
         type = fmt.front();
         fmt.remove_prefix(1);
+        if (legacy && std::u16string_view(u"aAeEfFgGcCsS[diuoxXpn").find(type) == fmt.npos) {
+            literal = true; // any other character only matches itself
+            return;
+        }
         exact = type == 'c' || type == 'C';
         characters = exact || type == 's' || type == 'S' || type == '[';
         floating = std::u16string_view(u"aAeEfFgG").find(type) != fmt.npos;
@@ -258,8 +273,8 @@ struct Field {
 
 bool integer(Field field, const Spec& spec, Arguments& args, unsigned& error) {
     const bool pointer = spec.type == 'p';
-    const bool negative = !pointer && field.peek() == '-';
-    if (negative || (!pointer && field.peek() == '+')) field.take();
+    const bool negative = field.peek() == '-';
+    if (negative || field.peek() == '+') field.take();
     unsigned base = spec.type == 'i' ? 0 : spec.type == 'o' ? 8 :
                     spec.type == 'x' || spec.type == 'X' || pointer ? 16 : 10;
     unsigned digits = 0;
@@ -390,6 +405,16 @@ Match characters(Input& input, const Spec& spec, Arguments& args, bool secure, u
         const auto capacity = static_cast<unsigned>(args.next());
         if (!capacity) throw FileError(87,"zero scanf buffer capacity");
         if (units > capacity) {
+            // What fits is stored, and then the first element is cleared.
+            if (spec.output_wide) {
+                words.resize(capacity);
+                words[0] = 0;
+                args.call.memory.write(address,words.data(),capacity*sizeof(char16_t));
+            } else {
+                bytes.resize(capacity);
+                bytes[0] = 0;
+                args.call.memory.write(address,bytes.data(),capacity);
+            }
             error = 34;
             return Match::mismatch;
         }
@@ -418,14 +443,15 @@ Va execute(Call& c, const ScanEntry& entry, Stream* stream, unsigned& assigned, 
     // Common vsscanf takes (options, source, count, format, locale, args).
     // Common vfscanf omits count. Locale-specific aliases accept NULL to
     // request the default locale, as in the other CRT formatting services.
-    constexpr Va secure_flag = 1, legacy_wide = 2;
+    // Every supported locale scans numbers like the C locale. The msvcrt
+    // compatibility option (4) changes nothing that is defined here.
+    constexpr Va secure_flag = 1, legacy_wide = 2, legacy_msvcrt = 4;
     const bool common = entry.common();
     const bool counted = entry.source == ScanSource::counted;
     const bool locale = common || entry.name.ends_with("_l");
     const unsigned index = (entry.source != ScanSource::standard) + unsigned(common) + unsigned(counted);
     const Va flags = common ? c.arg(0) : legacy_wide;
-    if ((flags & ~(secure_flag | legacy_wide)) || (locale && c.arg(index+1)))
-        throw FileError(87,"unsupported scanf options or locale");
+    if (flags & ~(secure_flag | legacy_wide | legacy_msvcrt)) throw FileError(87,"unsupported scanf options");
     const bool secure = (flags & secure_flag) || entry.name.ends_with("_s") || entry.name.ends_with("_s_l");
     const auto source = entry.buffer() ? c.arg(common ? 1 : 0) : 0;
     const auto limit = counted ? c.arg(index-1) : UINT64_MAX;
@@ -449,7 +475,13 @@ Va execute(Call& c, const ScanEntry& entry, Stream* stream, unsigned& assigned, 
             input.take();
             continue;
         }
-        const Spec spec(fmt,entry.wide && (flags & legacy_wide));
+        const Spec spec(fmt,entry.wide && (flags & legacy_wide),c.legacy_crt);
+        if (spec.literal) {
+            if (input.peek() < 0) return end();
+            if (input.peek() != spec.type) break;
+            input.take();
+            continue;
+        }
         if (spec.type == 'n') {
             if (!spec.suppress) c.memory.write(args.destination(),&input.consumed,spec.bytes);
             continue;
@@ -462,7 +494,10 @@ Va execute(Call& c, const ScanEntry& entry, Stream* stream, unsigned& assigned, 
             if (matched == Match::mismatch) break;
         } else {
             Field field{input,spec.width};
-            if (!(spec.floating ? floating(field,spec,args,error) : integer(field,spec,args,error))) break;
+            if (!(spec.floating ? floating(field,spec,args,error) : integer(field,spec,args,error))) {
+                if (input.peek() < 0) return end(); // the field was cut short
+                break;
+            }
         }
         if (!spec.suppress) ++assigned;
     }

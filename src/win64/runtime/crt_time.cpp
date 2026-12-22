@@ -126,6 +126,10 @@ std::string digits(int value, unsigned width, char pad='0') {
     return std::string(n < width ? width-n : 0,pad)+std::string(buffer,end);
 }
 
+// Before the Universal CRT, the C locale had fixed date and time formats, and
+// there were no conversions beyond those of C90.
+std::string legacy_field(char code, bool alternate, const Tm& t, bool english);
+
 std::string field(char code, bool alternate, const Tm& t, bool english) {
     const auto y = 1900+t.year;
     const auto h = (t.hour+11)%12+1;
@@ -189,9 +193,20 @@ std::string field(char code, bool alternate, const Tm& t, bool english) {
     }
 }
 
+std::string legacy_field(char code, bool alternate, const Tm& t, bool english) {
+    if (std::string_view("%aAbBcdHIjmMpSUwWxXyYzZ").find(code) == std::string_view::npos) throw Error{invalid};
+    if (t.wday < 0 || t.wday > 6 || t.mon < 0 || t.mon > 11) throw Error{invalid};
+    if (english || std::string_view("cx").find(code) == std::string_view::npos) return field(code,alternate,t,english);
+    const auto clock = field('X',false,t,false);
+    const auto date = alternate ? std::string(weekdays[t.wday])+", "+std::string(months[t.mon])+" "+
+                                  digits(t.mday,2)+", "+digits(1900+t.year,4) :
+                                  digits(t.mon+1,2)+"/"+digits(t.mday,2)+"/"+digits((1900+t.year)%100,2);
+    return code == 'x' ? date : date+" "+clock;
+}
+
 template<class Char>
-std::basic_string<Char> format(std::basic_string_view<Char> source, const Tm& t, bool english) {
-    validate(t);
+std::basic_string<Char> format(std::basic_string_view<Char> source, const Tm& t, bool english, bool legacy = false) {
+    if (!legacy) validate(t);
     std::basic_string<Char> result;
     for (std::size_t i=0; i<source.size(); ++i) {
         if (source[i] != '%') { result += source[i]; continue; }
@@ -199,7 +214,7 @@ std::basic_string<Char> format(std::basic_string_view<Char> source, const Tm& t,
         const bool alternate = source[i] == '#';
         if (alternate && ++i == source.size()) throw Error{invalid};
         if (static_cast<unsigned>(source[i]) > 127) throw Error{invalid};
-        const auto value = field(static_cast<char>(source[i]),alternate,t,english);
+        const auto value = (legacy ? legacy_field : field)(static_cast<char>(source[i]),alternate,t,english);
         result.append(value.begin(),value.end());
     }
     return result;
@@ -208,12 +223,13 @@ std::basic_string<Char> format(std::basic_string_view<Char> source, const Tm& t,
 template<class Char>
 Va format_to(Call& c, bool english) {
     const auto dst = c.arg(0), cap = c.arg(1), src = c.arg(2), time = c.arg(3);
-    if (!dst || !src || !time || !cap) throw Error{invalid};
-    const auto tm = c.memory.read<Tm>(time);
+    if (!dst || !src || !cap || (!time && !c.legacy_crt)) throw Error{invalid};
+    auto tm = time ? c.memory.read<Tm>(time) : Tm{};
+    if (!time) tm.wday = -1; // only a pattern without conversions succeeds
     std::basic_string<Char> pattern;
     if constexpr (sizeof(Char)==1) pattern = c.narrow(src);
     else pattern = c.wide(src);
-    const auto result = format<Char>(pattern,tm,english);
+    const auto result = format<Char>(pattern,tm,english,c.legacy_crt);
     if (result.size() >= cap) {
         c.memory.write<Char>(dst,0);
         return 0;
@@ -311,7 +327,16 @@ struct Time::Impl {
         try {
             if (cap < 26 || !src) throw Error{invalid};
             const auto time = op == Op::calendar ? split(read_time(c.memory,src,short_time)) : c.memory.read<Tm>(src);
-            const auto text = format<char>("%a %b %e %T %Y\n",time,false);
+            auto shown = time;
+            if (c.legacy_crt) shown.year = 100, shown.yday = 0; // neither is part of this text
+            auto text = format<char>(c.legacy_crt ? "%a %b %d %T " : "%a %b %e %T %Y\n",shown,false);
+            if (c.legacy_crt) {
+                // The year takes four characters, whatever its value is.
+                const auto y = 1900+Seconds(time.year);
+                if (time.year < 0 || !(year{int(y%400)+2000}/month{unsigned(time.mon+1)}/day{unsigned(time.mday)}).ok())
+                    throw Error{invalid};
+                text += {char('0'+y/1000),char('0'+y/100%10),char('0'+y/10%10),char('0'+y%10),'\n'};
+            }
             if (wide) {
                 const std::u16string result(text.begin(),text.end());
                 c.memory.write(dst,result.c_str(),(result.size()+1)*2);

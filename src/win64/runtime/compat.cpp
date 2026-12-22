@@ -744,6 +744,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         }
         if (variable.empty() || variable.find(u'=') != variable.npos) return name.ends_with("_s") ? 22 : ~Va{};
         // An empty value removes the variable, matching the CRT contract.
+        if (value.empty() && !env_.get(variable)) return 0;
         const auto key = vm_.allocate(2*(variable.size()+1));
         const auto data = value.empty() ? Va{} : vm_.allocate(2*(value.size()+1));
         if (!key || (!value.empty() && !data)) return name.ends_with("_s") ? 12 : ~Va{};
@@ -807,7 +808,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     }
     if (name == "___lc_codepage_func") return 0;
     if (name == "rand_s") {
-        if (!c.arg(0)) return 22;
+        if (!c.arg(0)) { memory_.write<unsigned>(stdio("_errno",{}),22); return 22; }
         memory_.write<std::uint32_t>(c.arg(0),arc4random());
         return 0;
     }
@@ -895,14 +896,20 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
         const bool wide = name.starts_with("_wcs"), lower = name.find("lwr") != name.npos;
         const bool secure = name.ends_with("_s");
         const auto p = c.arg(0);
-        if (!p) return secure ? 22 : 0;
+        const auto invalid = [&] { memory_.write<unsigned>(stdio("_errno",{}),22); return Va{22}; };
+        if (!p) return secure ? invalid() : 0;
         const auto unit = wide ? 2u : 1u;
         const Va limit = secure ? c.arg(1) : ~Va{};
-        for (Va i = 0;; ++i) {
-            if (i >= limit) {
-                if (limit) memory_.write<std::uint8_t>(p,0);
-                return 22;
+        if (secure) {
+            Va length = 0;
+            while (length < limit && (wide ? memory_.read<std::uint16_t>(p+2*length) : memory_.read<std::uint8_t>(p+length))) ++length;
+            if (length == limit) {
+                if (wide) memory_.write<std::uint16_t>(p,0);
+                else memory_.write<std::uint8_t>(p,0);
+                return invalid();
             }
+        }
+        for (Va i = 0;; ++i) {
             const auto at = p + i*unit;
             const unsigned ch = wide ? memory_.read<std::uint16_t>(at) : memory_.read<std::uint8_t>(at);
             if (!ch) break;

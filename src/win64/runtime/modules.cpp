@@ -380,6 +380,10 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     if (library == "combase.dll" && !name.empty() && !system_export(library,name) &&
         system_export("ole32.dll",name))
         library = "ole32.dll";
+    // The system's own components import the CRT's functions under a private
+    // prefix (api-ms-win-crt-private).
+    if (library == "ucrtbase.dll" && name.starts_with("_o_") && system_export(library,std::string_view(name).substr(3)))
+        name.erase(0,3);
     // SHCORE holds the implementations that SHLWAPI and SHELL32 re-export.
     if (library == "shcore.dll" && !name.empty() && !system_export(library,name))
         for (auto host : {"shlwapi.dll","shell32.dll","ole32.dll"})

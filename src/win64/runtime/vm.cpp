@@ -177,6 +177,7 @@ struct Reservation {
 // One index finds a best-fit extent, the other coalesces neighboring free
 // blocks. All metadata stays outside guest storage and is scoped to one heap.
 struct Heap {
+    static constexpr Va max_alignment = Va{1} << 30;
     using Sizes = std::multimap<Va, Va>;
     struct Available {
         Va size, chunk;
@@ -234,26 +235,29 @@ struct Heap {
         return base;
     }
 
-    Va allocate(Memory& memory, Va bytes, bool zero, Va alignment = 16) {
-        if (bytes >= vm_start - heap_start || (fixed && bytes >= 0x100000) ||
-            !std::has_single_bit(alignment) || alignment > granule) return 0;
+    // The address plus the offset is a multiple of the alignment.
+    Va allocate(Memory& memory, Va bytes, bool zero, Va alignment = 16, Va offset = 0) {
+        if (bytes >= vm_start - heap_start || (fixed && bytes >= 0x100000) || (alignment & (alignment-1)) ||
+            alignment > max_alignment) return 0;
         alignment = std::max<Va>(16, alignment);
+        offset &= alignment-1;
+        auto place = [&](Va start) { return up(start + offset, alignment) - offset; };
         const auto capacity = up(std::max<Va>(1, bytes), 16);
         auto fit = sizes.lower_bound(capacity);
         for (; fit != sizes.end(); ++fit) {
-            const auto padding = up(fit->second, alignment) - fit->second;
+            const auto padding = place(fit->second) - fit->second;
             if (fit->first - capacity >= padding) break;
         }
         const bool fresh = fit == sizes.end();
         Va start;
         if (fresh) {
             if (fixed) return 0;
-            start = grow(memory, up(capacity, granule), false);
+            start = grow(memory, up(capacity + (offset || alignment > granule ? alignment : 0), granule), false);
             if (!start) return 0;
         } else {
             start = fit->second;
         }
-        const auto address = up(start, alignment);
+        const auto address = place(start);
         const auto it = free.find(start);
         const auto chunk = it->second.chunk;
         const auto limit = start + it->second.size;
@@ -277,7 +281,8 @@ struct Heap {
     Va resize(Memory& memory, Va address, Va bytes, bool zero, bool in_place, Va alignment = 16) {
         const auto it = blocks.find(address);
         if (it == blocks.end() || bytes >= vm_start - heap_start || (fixed && bytes >= 0x100000) ||
-            !std::has_single_bit(alignment) || alignment > granule) return 0;
+            (alignment & (alignment-1)) || alignment > max_alignment) return 0;
+        alignment = std::max<Va>(16, alignment);
         auto& old = it->second;
         const auto capacity = up(std::max<Va>(1, bytes), 16);
         const auto next = free.find(address + old.capacity);
@@ -630,6 +635,8 @@ struct VirtualMemory::Impl {
         const auto pointer = call.arg(0);
         if (name == "malloc") return heap.allocate(memory, pointer, false);
         if (name == "_aligned_malloc") return heap.allocate(memory, pointer, false, call.arg(1));
+        if (name == "_aligned_offset_malloc")
+            return heap.allocate(memory, pointer, false, call.arg(1), call.arg(2));
         if (name == "_msize" || name == "_aligned_msize") return heap.size(pointer);
         if (name == "free" || name == "_aligned_free") {
             heap.release(memory, pointer);
@@ -698,7 +705,7 @@ bool VirtualMemory::supports(string_view name) {
         "GlobalAlloc", "GlobalReAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize", "GlobalHandle",
         "LocalAlloc", "LocalReAlloc", "LocalFree", "LocalLock", "LocalUnlock", "LocalSize", "LocalHandle",
         "malloc", "calloc", "free", "realloc", "_recalloc", "_expand", "_msize", "_get_heap_handle",
-        "_aligned_malloc", "_aligned_realloc", "_aligned_msize", "_aligned_free"
+        "_aligned_malloc", "_aligned_offset_malloc", "_aligned_realloc", "_aligned_msize", "_aligned_free"
     };
     return std::find(std::begin(names), std::end(names), name) != std::end(names);
 }

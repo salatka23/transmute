@@ -64,6 +64,12 @@ struct CoreOps {
         return it == x.r.crt_data_.end() ? 0 : std::uint32_t(it->second);
     }
 
+    // One call of the virtual memory service, which owns the heaps.
+    static Va virtual_memory(Context& x, std::string_view name, std::initializer_list<Va> args) {
+        Call call(x.m,std::span<const Va>(args.begin(),args.size()));
+        return x.r.vm_.dispatch(name,call).value_or(0);
+    }
+
     // The guest address that runs an entry of this table, for callbacks and
     // interfaces.
     static Va service_address(Context& x, std::string_view library, std::string_view name) {
@@ -72,6 +78,9 @@ struct CoreOps {
 
     // The address of a variable that the C runtime exports.
     static Va crt_data(Context& x, std::string_view name) { return x.r.crt_data(name); }
+
+    // Open FILE pointers, or only those from tmpfile.
+    static std::vector<Va> open_files(Context& x, bool temporary);
 
     // Run what a finished pool callback asked for on its return.
     static void callback_returned(Runtime& runtime, GuestThread& thread, Va instance);
@@ -91,6 +100,8 @@ struct CoreOps {
     static std::span<const Entry> logons();     // advapi_apps.cpp
     static std::span<const Entry> nt_files();   // nt_files.cpp
     static std::span<const Entry> nt_data();    // nt_data.cpp
+    static std::span<const Entry> crt();        // crt_apps.cpp
+    static std::span<const Entry> crt_multibyte(); // crt_multibyte.cpp
     static std::span<const Entry> libraries();  // library_apps.cpp
     static std::span<const Entry> setup();      // setup_apps.cpp
     static std::span<const Entry> keys();       // crypto_keys.cpp
