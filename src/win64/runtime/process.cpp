@@ -583,7 +583,9 @@ struct ProcessApi::Impl {
         if (device == Console::Device::none) return std::nullopt;
         if (!console && console_subsystem) console = std::make_shared<Console>();
         if (!console) throw FileError(6,"guest has no console");
-        if (Dword(call.arg(4)) != 3) throw FileError(87,"console requires OPEN_EXISTING");
+        // A console always exists, so every way to create or open it means the
+        // same: freopen passes OPEN_ALWAYS or CREATE_ALWAYS.
+        if (const auto how = Dword(call.arg(4)); how < 1 || how > 4) throw FileError(87,"invalid console disposition");
         Object item{};
         item.console = console;
         item.device = device;
