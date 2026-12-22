@@ -113,10 +113,12 @@ D entry(void) {
     CHECK(!mem->v->copy(mem,a,sizeof(pattern),&read,&written) && read==sizeof(pattern) && written==read);
     CHECK(!mem->v->release(mem));
     CHECK(!a->v->seek(a,-9,1,&pos) && pos==3);
-    CHECK(!a->v->clone(a,&b) && b!=a);
+    // A file stream has no clones and reads a file it writes.
+    CHECK(a->v->clone(a,&b)==0x80004001u && !b);
+    b=a;
+    CHECK(!b->v->lock(b,0,4,2) && !b->v->unlock(b,0,4,2) && b->v->unlock(b,0,4,2)==0x80030021u);
     CHECK(!IStream_Write(b,patch,sizeof(patch)));
-    CHECK(!a->v->seek(a,0,1,&pos) && pos==3 && !IStream_Read(a,data,3) && same(data,patch,3));
-    CHECK(!a->v->release(a));
+    CHECK(!a->v->seek(a,-3,1,&pos) && pos==3 && !IStream_Read(a,data,3) && same(data,patch,3));
     CHECK(SHCreateStreamOnFileW(path,READ_ONLY|SHARE,&other)==SHARE_VIOLATION && !other);
     CHECK(!b->v->seek(b,0x100000080ll,0,&pos) && pos==0x100000080ull);
     CHECK(!b->v->seek(b,4,2,&pos) && pos==16);
@@ -153,7 +155,7 @@ D entry(void) {
 
     CHECK(!SHCreateStreamOnFileA("C:\\work\\other.bin",WRITE_ONLY|CREATE|EXCLUSIVE,&a));
     CHECK(!IStream_Write(a,pattern,sizeof(pattern)) && !IStream_Reset(a));
-    CHECK(a->v->read(a,data,1,&count)==ACCESS_DENIED && !count);
+    CHECK(!a->v->read(a,data,1,&count) && count==1 && data[0]==pattern[0]);
     page=VirtualAlloc(0,8192,0x3000,4);
     CHECK(page && VirtualProtect(page+4096,4096,1,&previous));
     CHECK(!a->v->seek(a,4,2,&pos) && pos==sizeof(pattern)+4);

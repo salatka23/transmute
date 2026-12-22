@@ -154,7 +154,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/hot_services.cpp src/win64/runtime/once.cpp
     src/win64/runtime/thread_pool.cpp
     src/win64/runtime/crt_apps.cpp src/win64/runtime/crt_complex.cpp src/win64/runtime/platform_apps.cpp
-    src/win64/runtime/memory_apps.cpp src/win64/runtime/child_control.cpp
+    src/win64/runtime/memory_apps.cpp src/win64/runtime/library_apps.cpp src/win64/runtime/child_control.cpp
     src/win64/runtime/dbghelp.cpp
     src/win64/runtime/service_table.cpp src/win64/runtime/msvcp_memory.cpp src/win64/runtime/kernel_apps.cpp
     src/win64/runtime/dnsapi.cpp src/win64/runtime/accounts.cpp

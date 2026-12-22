@@ -143,26 +143,6 @@ std::span<const CoreOps::Entry> CoreOps::platform_apps() {
         {"imm32.dll","ImmGetIMEFileNameA",zero},
         {"imm32.dll","ImmGetIMEFileNameW",zero},
 
-        {"shlwapi.dll","PathIsDirectoryEmptyW",[](Context& x) -> Va {
-            if (!x.arg(0)) return 0;
-            auto path = x.c.wide(x.arg(0));
-            if (path.empty()) return 0;
-            if (path.back() != u'\\') path += u'\\';
-            path += u'*';
-            const auto data = scratch(x,2048);
-            const Va pattern = data.address+592;
-            if (path.size() > 700) return 0;
-            x.m.write(pattern,path.c_str(),(path.size()+1)*2);
-            const auto find = invoke(x,K,"FindFirstFileW",{pattern,data.address});
-            if (find == ~Va{}) return 0;
-            bool empty = true;
-            do {
-                const auto name = x.c.wide(data.address+44,260);
-                empty = name == u"." || name == u"..";
-            } while (empty && Dword(invoke(x,K,"FindNextFileW",{find,data.address})));
-            invoke(x,K,"FindClose",{find});
-            return empty;
-        }},
         {"shlwapi.dll","AssocQueryKeyA",[](Context&) -> Va { return 0x80070483; }}, // ERROR_NO_ASSOCIATION
         {"shlwapi.dll","AssocQueryKeyW",[](Context&) -> Va { return 0x80070483; }},
 

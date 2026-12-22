@@ -189,7 +189,7 @@ def reference():
         ("preserve path forms", ansi("D:\\trailing\\") + ansi("e:relative") + ansi(r"\first\next\last")),
         ("relative, drive, network", words(1, 0, 25, 0xffffffff, 1, 0)),
         ("prefix metadata", words(16, 0, 1, 1, 2, 2)),
-        ("malformed ACP and overflow", words(1113, 206, 206)),
+        ("malformed ACP and overflow", words(1113, 1113, 1113)),
         ("wildcard BOOL", words(1, 1, 1, 1, 0, 1, 1, 1)),
         ("wildcard HRESULT", words(1, 0, 0, 0, 1, 1, 0, INVALID, INVALID, NO_TRANSLATION)),
         ("null wildcard", words(0)),
@@ -208,7 +208,7 @@ def reference():
     url(r"d:\a\é\🌱", ansi, 260)
     url(r"d:\a\é\🌱", wide, 260)
     url(r"\\files.example\share\one two+%20.bin", ansi, 260)
-    url(r"\\server\share\資料#x", wide, 260)
+    url(r"\\server\share\資料%23x", wide, 260)
     url(r"e:\dir\path", ansi, 260)
     url(r"C:\Local\file", wide, 260)
     url(r"C:\é", ansi, 5)

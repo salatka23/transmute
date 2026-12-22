@@ -426,9 +426,16 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         if (std::ranges::find(ansi,name) != std::end(ansi)) name += 'A';
     }
     if (name.empty() && library == "oleaut32.dll") name = automation_ordinal(ordinal);
-    if (name.empty() && library == "shlwapi.dll" && ordinal == 12) name = "SHCreateMemStream";
-    if (name.empty() && library == "shlwapi.dll" && (ordinal == 1 || ordinal == 2))
-        name = ordinal == 1 ? "ParseURLA" : "ParseURLW";
+    if (name.empty() && library == "shlwapi.dll") {
+        // The ordinals that the documentation of these functions gives.
+        constexpr std::pair<unsigned,std::string_view> table[]{
+            {1,"ParseURLA"},{2,"ParseURLW"},{7,"SHAllocShared"},{8,"SHLockShared"},{9,"SHUnlockShared"},{10,"SHFreeShared"},
+            {12,"SHCreateMemStream"},{13,"GetAcceptLanguagesW"},{14,"GetAcceptLanguagesA"},{16,"SHCreateThread"},
+            {168,"ConnectToConnectionPoint"},{169,"IUnknown_AtomicRelease"},{172,"IUnknown_GetWindow"},{174,"IUnknown_SetSite"},
+            {176,"IUnknown_QueryService"},{199,"IUnknown_Set"},{215,"SHAnsiToUnicode"},{217,"SHUnicodeToAnsi"},{219,"QISearch"},
+            {345,"SHAnsiToAnsi"},{346,"SHUnicodeToUnicode"},{353,"SHFormatDateTimeA"},{354,"SHFormatDateTimeW"},{437,"IsOS"}};
+        for (const auto& [number,service] : table) if (number == ordinal) name = service;
+    }
     // SHELL32 exports the item-ID list helpers by ordinal.
     if (name.empty() && library == "shell32.dll") {
         switch (ordinal) {

@@ -41,6 +41,7 @@ struct RenderOptions {
     std::optional<Va> common{};
     bool legacy{}; // the numbers of msvcrt.dll and msvcr120.dll
     bool loose{};  // and the grammar of msvcrt.dll
+    std::size_t longest{}; // of the wsprintf family, when it is not its usual one
 };
 
 // msvcrt.dll spells a value that is not finite like a number with the digits
@@ -306,7 +307,7 @@ std::basic_string<Char> render(Call& c, const std::basic_string<Char>& text, uns
     constexpr std::size_t user_limit = 1024 / sizeof(Char) - 1;
     const bool user = options.user;
     const bool windows_wide = wide && (!options.common || (*options.common & legacy_wide));
-    const auto limit = user ? user_limit : max_output;
+    const auto limit = options.longest ? options.longest : user ? user_limit : max_output;
     Arguments arguments(c, arg, options.indirect, options.positional);
     std::basic_string<Char> result;
     for (std::size_t i = 0; i < text.size(); ++i) {
@@ -665,9 +666,13 @@ Va format_user(Call& c, bool wide, bool indirect) {
     return 0;
 }
 
-std::u16string format_user_text(Call& c, Va format, unsigned first, bool wide, bool indirect) {
-    if (wide) return render(c, c.wide(format), first, {.user=true, .indirect=indirect});
-    return utf16(render(c, c.narrow(format), first, {.user=true, .indirect=indirect}));
+std::u16string format_user_text(Call& c, Va format, unsigned first, bool wide, bool indirect, std::size_t limit) {
+    // The grammar is the one of NTDLL and msvcrt.dll.
+    const RenderOptions options{.indirect=indirect, .legacy=true, .loose=true, .longest=limit};
+    if (wide) return render(c, c.wide(format), first, options);
+    std::u16string units;
+    for (const unsigned char byte : render(c, c.narrow(format), first, options)) units += byte;
+    return units;
 }
 
 std::u16string format_insert(Call& c, std::u16string_view spec, Va value, bool wide) {

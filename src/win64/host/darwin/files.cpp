@@ -664,7 +664,7 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
     AccessMode mode(access);
     const bool list_directory = folder && mode.read;
     const bool truncating = leaf.exists && !replace && (disposition == create_always || disposition == truncate_existing);
-    if (truncating && !mode.write) throw FileError(5, "truncate requires write access");
+    if (truncating && !mode.write && disposition == truncate_existing) throw FileError(5, "truncate requires write access");
     if (folder) {
         if (!(flags & backup_semantics) || (disposition!=existing &&
             !(native && (disposition==create_new || disposition==open_always))))
@@ -712,18 +712,21 @@ std::shared_ptr<File> Files::open(std::u16string_view path, std::uint32_t access
             throw;
         }
     } else if (leaf.exists) {
-        deletion=impl_->check_sharing(leaf.status,mode.required,share,nullptr,native!=nullptr);
+        // Overwriting is a write, whatever access the handle is to have.
+        deletion=impl_->check_sharing(leaf.status,mode.required|(truncating ? write_share : 0),share,nullptr,native!=nullptr);
         fd = where.open(open_flags);
         apply_buffering();
-        if (mode.write || mode.append) {
+        if (mode.write || mode.append || truncating) {
             const auto prior = attributes(fd.get(), leaf.status);
             if (prior & readonly) throw FileError(5, "read-only file");
             if (disposition == create_always && (flags & normal) &&
                 (prior & (hidden | system_file) & ~flags)) throw FileError(5, "protected file attributes");
         }
         if (truncating) {
-            resize_file(fd.get(), 0);
-            if (reserve) allocate_file(fd.get(),reserve);
+            const auto writer = mode.write || mode.append ? Descriptor(-1) : where.open(O_RDWR);
+            const int target = writer.get() < 0 ? fd.get() : writer.get();
+            resize_file(target, 0);
+            if (reserve) allocate_file(target,reserve);
             if (native && (flags & stored_attributes))
                 save_attributes(fd.get(),attributes(fd.get(),leaf.status)|flags|archive);
         }
