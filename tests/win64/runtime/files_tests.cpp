@@ -119,7 +119,9 @@ void paths(Files& files, const fs::path& root) {
     error(2, [&] { files.find(u"nothing.*"); });
     error(15, [&] { files.absolute(u"D:\\other"); });
     error(123, [&] { files.absolute(std::u16string_view(u"a\0b", 3)); });
-    for (auto name : {u"CON", u"nul.txt", u"COM1", u"LPT².log", u"file:other", u"f*o", u"f|o"})
+    for (auto name : {u"CON", u"nul.txt", u"COM1", u"LPT².log"})
+        error(2, [&] { files.open(name, rw, 0, create_always); });
+    for (auto name : {u"file:other", u"f*o", u"f|o"})
         error(123, [&] { files.open(name, rw, 0, create_always); });
 }
 
@@ -131,9 +133,14 @@ void confinement(Files& files, const fs::path& root) {
     fs::create_directory_symlink(outside, root / "junction");
     fs::create_symlink(sentinel, root / "file-link");
     fs::create_hard_link(sentinel, root / "hard-link");
-    for (auto name : {u"..\\outside\\owned.txt", u"C:/../outside/owned.txt",
-                      u"\\\\server\\share", u"\\\\.\\C:\\file", u"junction/owned.txt",
-                      u"file-link", u"hard-link"}) {
+    // Above the root directory is the root directory, not the host's.
+    for (auto name : {u"..\\outside\\owned.txt", u"C:/../outside/owned.txt"}) {
+        error(3, [&] { files.open(name, rw, 0, create_always); });
+        error(3, [&] { files.info(name); });
+        error(3, [&] { files.remove(name); });
+    }
+    error(53, [&] { files.open(u"\\\\server\\share", rw, 0, create_always); });
+    for (auto name : {u"junction/owned.txt", u"file-link", u"hard-link"}) {
         error(5, [&] { files.open(name, rw, 0, create_always); });
         error(5, [&] { files.info(name); });
         error(5, [&] { files.remove(name); });
@@ -161,7 +168,7 @@ void confinement(Files& files, const fs::path& root) {
     files.move(u"folder",u"renamed-dir");
     fs::create_directory_symlink(outside, root / "folder");
     const auto pinned = files.find(*dir,u"*");
-    check(pinned.size() == 1 && pinned.front().name == u"inside", "directory cursor escaped by rename");
+    check(pinned.size() == 3 && pinned.back().name == u"inside", "directory cursor escaped by rename");
     fs::remove(root / "folder");
     check(files.final_name(*dir) == u"C:\\renamed-dir", "renamed directory identity");
     auto inside = files.open(u"renamed-dir/inside", read_access, 7, open_existing);

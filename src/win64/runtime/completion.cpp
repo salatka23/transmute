@@ -96,13 +96,15 @@ unsigned CompletionPorts::depth(Va handle) {
 CompletionPorts::Wake CompletionPorts::wait(std::unique_lock<std::mutex>& lock, Port& port, std::int64_t microseconds,
                                             bool alertable) {
     using Clock = std::chrono::steady_clock;
+    // A packet that is there already goes before any APC.
+    if (stopping_ || port.closed || !port.queue.empty()) return Wake::Packet;
     if (alertable && alerts_) {
         lock.unlock();
         const bool alert = alerts_();
         lock.lock();
         if (alert) return Wake::Alert;
+        if (stopping_ || port.closed || !port.queue.empty()) return Wake::Packet;
     }
-    if (stopping_ || port.closed || !port.queue.empty()) return Wake::Packet;
     if (!microseconds) return Wake::Timeout;
     Port::Waiter self;
     port.waiters.push_back(&self);

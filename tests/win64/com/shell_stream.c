@@ -106,7 +106,7 @@ D entry(void) {
     CHECK(SHCreateStreamOnFileW(path,3|CREATE|SHARE,&a)==0x800300ffu && !a);
     CHECK(FAILED(SHCreateStreamOnFileEx(path,READ_WRITE|SHARE,0,1,mem,&a)) && !a);
     CHECK(FAILED(SHCreateStreamOnFileW(L"C:\\link\\escape.bin",CREATE|READ_WRITE|SHARE,&a)) && !a);
-    CHECK(FAILED(SHCreateStreamOnFileW(L"C:\\..\\escape.bin",CREATE|READ_WRITE|SHARE,&a)) && !a);
+    CHECK(FAILED(SHCreateStreamOnFileW(L"C:\\..\\none\\escape.bin",CREATE|READ_WRITE|SHARE,&a)) && !a);
     CHECK(!SHCreateStreamOnFileEx(path,READ_WRITE|EXCLUSIVE,0x80,1,0,&a) && a);
     CHECK(SHCreateStreamOnFileW(path,READ_ONLY|SHARE,&other)==SHARE_VIOLATION && !other);
     U read=0,written=0;

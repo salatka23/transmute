@@ -1,9 +1,13 @@
 #include "win64/runtime/files.hpp"
 
 #include <algorithm>
+#include <vector>
 
 namespace transmute::win64 {
 namespace {
+
+using View = std::u16string_view;
+constexpr View volume = u"volume{5452414e-534d-5554-4500-000000000001}"; // Files::volume_guid, folded
 
 [[noreturn]] void malformed() { throw FileError(1113, "Unicode conversion"); }
 
@@ -90,22 +94,28 @@ std::u16string utf16(std::string_view text) {
 }
 
 Files::Path Files::resolve(std::u16string_view input, const Path& cwd, bool pattern, bool wildcards) {
-    if (input.empty() || input.find(u'\0') != input.npos) throw FileError(123, "invalid path");
+    if (input.empty()) throw FileError(3, "empty path");
+    if (input.find(u'\0') != input.npos) throw FileError(123, "invalid path");
     if (input.size() > 32767) throw FileError(206, "path too long");
     std::u16string buffer(input);
     std::replace(buffer.begin(), buffer.end(), u'/', u'\\');
     std::u16string_view path(buffer);
     const bool extended = path.starts_with(u"\\\\?\\");
-    if (extended) {
+    if (extended || path.starts_with(u"\\\\.\\")) {
         path.remove_prefix(4);
-        if (path.size() < 3 || path[1] != u':' || path[2] != u'\\') throw FileError(5, "unsupported namespace");
+        if (path.size() > volume.size() && fold_case(path.substr(0,volume.size())) == volume &&
+            path[volume.size()] == u'\\') path.remove_prefix(volume.size());
+        else if (path.size() < 3 || path[1] != u':' || path[2] != u'\\') {
+            if (path.size() == 2 && path[1] == u':') throw FileError(5, "unsupported namespace");
+            throw FileError(path.empty() && extended ? 123 : fold_case(path.substr(0,4)) == u"unc\\" ? 53 : 2, "no such device");
+        }
     }
-    if (path.starts_with(u"\\\\")) throw FileError(5, "network and device paths are disabled");
+    if (path.starts_with(u"\\\\")) throw FileError(53, "no network servers");
     if (path.size() > 1 && path[1] == u':') {
         if (path.front() != u'C' && path.front() != u'c') throw FileError(15, "unmapped drive");
         path.remove_prefix(2);
     }
-    if (pattern && (path.empty() || path.back() == u'\\')) throw FileError(123, "empty search pattern");
+    if (pattern && (path.empty() || path.back() == u'\\')) throw FileError(2, "empty search pattern");
     Path result = path.starts_with(u"\\") ? Path{} : cwd;
     while (!path.empty()) {
         const auto sep = path.find(u'\\');
@@ -113,15 +123,16 @@ Files::Path Files::resolve(std::u16string_view input, const Path& cwd, bool patt
         path.remove_prefix(sep == path.npos ? path.size() : sep + 1);
         if (part.empty() || part == u".") continue;
         if (part == u"..") {
-            if (result.empty()) throw FileError(5, "path outside drive");
-            result.pop_back();
+            if (!result.empty()) result.pop_back(); // the root is its own parent
             continue;
         }
         if (!extended) while (!part.empty() && (part.back() == u' ' || part.back() == u'.')) part.remove_suffix(1);
-        if (part.empty() || reserved(part)) throw FileError(123, "invalid path component");
+        if (part.empty()) throw FileError(123, "invalid path component");
+        if (reserved(part)) throw FileError(path.empty() ? 2 : 3, "name of a device");
         if (part.size() > 255) throw FileError(206, "file name too long");
         for (auto ch : part) {
-            if (ch < 32 || std::u16string_view(u"<>:\"|").find(ch) != part.npos ||
+            if (ch < 32 || ch == u':' || ch == u'|' ||
+                (std::u16string_view(u"<>\"").find(ch) != View::npos && (!pattern || !path.empty())) ||
                 ((ch == u'*' || ch == u'?') && !wildcards && (!pattern || !path.empty())))
                 throw FileError(123, "invalid file name");
         }
@@ -129,7 +140,7 @@ Files::Path Files::resolve(std::u16string_view input, const Path& cwd, bool patt
             throw FileError(5, "reserved prefix metadata");
         result.emplace_back(part);
     }
-    if (pattern && result.empty()) throw FileError(123, "missing search pattern");
+    if (pattern && result.empty()) throw FileError(2, "missing search pattern");
     if (full_name(result).size() > 32767) throw FileError(206, "absolute path too long");
     return result;
 }
@@ -143,25 +154,135 @@ std::u16string Files::full_name(const Path& path) {
     return name;
 }
 
-// Match already folded names. An extensionless file also matches *.* and
-// name.*. Retry from the most recent star without recursively expanding it.
-bool Files::matches(std::u16string_view pattern, std::u16string_view name) {
-    if (pattern.ends_with(u".*") && name.find(u'.') == name.npos) pattern.remove_suffix(2);
-    std::size_t p = 0, n = 0, star = pattern.npos, retry = 0;
-    while (n < name.size()) {
-        if (p < pattern.size() && pattern[p] == u'*') {
-            star = p++;
-            retry = n;
-        } else if (p < pattern.size() && (pattern[p] == u'?' || pattern[p] == name[n])) {
-            ++p;
-            ++n;
-        } else if (star != pattern.npos) {
-            p = star + 1;
-            n = ++retry;
-        } else return false;
+// GetFullPathName works on the text alone: any drive, server or device is
+// fine. https://learn.microsoft.com/dotnet/standard/io/file-path-formats
+std::u16string Files::lexical_path(std::u16string_view input, std::u16string_view current) {
+    if (input.find_first_not_of(u' ') == input.npos || input.find(u'\0') != input.npos)
+        throw FileError(123, "invalid path");
+    if (input.size() > 32767) throw FileError(206, "path too long");
+    std::u16string text(input);
+    std::ranges::replace(text, u'/', u'\\');
+    View rest = text;
+    std::u16string root;
+    std::vector<std::u16string> parts;
+    std::size_t fixed = 0; // parts that ".." does not remove
+    const bool device = rest.starts_with(u"\\\\.\\") || rest.starts_with(u"\\\\?\\") ||
+                        rest == u"\\\\." || rest == u"\\\\?";
+    if (device) {
+        root = std::u16string(rest.substr(0,3)) + u'\\';
+        rest.remove_prefix(std::min<std::size_t>(rest.size(),4));
+    } else if (rest.starts_with(u"\\\\")) {
+        root = u"\\\\";
+        rest.remove_prefix(2);
+        fixed = 2; // server and share
+    } else {
+        const auto slash = rest.find_last_of(u"\\");
+        auto name = slash != rest.npos ? rest.substr(slash+1) : rest.size() > 1 && rest[1] == u':' ? rest.substr(2) : rest;
+        name = name.substr(0,name.find(u':'));
+        if (reserved(name)) {
+            name = name.substr(0,name.find(u'.'));
+            while (name.back() == u' ') name.remove_suffix(1);
+            return u"\\\\.\\" + std::u16string(name);
+        }
+        bool relative = true;
+        if (rest.size() > 1 && rest[1] == u':') {
+            const bool other = (rest[0] | 32) != (current[0] | 32);
+            relative = !rest.substr(2).starts_with(u'\\') && !other;
+            root = relative ? std::u16string(current.substr(0,3)) : std::u16string(rest.substr(0,2)) + u'\\';
+            rest.remove_prefix(2);
+        } else {
+            relative = !rest.starts_with(u'\\');
+            root = current.substr(0,3);
+        }
+        if (relative)
+            for (View old = current.substr(3); !old.empty();) {
+                const auto end = std::min(old.find(u'\\'),old.size());
+                parts.emplace_back(old.substr(0,end));
+                old.remove_prefix(std::min(end+1,old.size()));
+            }
     }
-    while (p < pattern.size() && pattern[p] == u'*') ++p;
-    return p == pattern.size();
+    bool open = false; // a separator follows the last part
+    while (!rest.empty()) {
+        const auto end = rest.find(u'\\');
+        auto part = rest.substr(0,end);
+        const bool last = end == rest.npos;
+        rest.remove_prefix(last ? rest.size() : end+1);
+        if (part.empty()) { open = true; continue; }
+        open = !last;
+        if (part == u".") { open = open && !parts.empty(); continue; }
+        if (part == u"..") {
+            if (parts.size() > fixed) parts.pop_back();
+            continue;
+        }
+        if (last) while (!part.empty() && (part.back() == u' ' || part.back() == u'.')) part.remove_suffix(1);
+        else if (part.size() > 1 && part.back() == u'.' && part[part.size()-2] != u'.') part.remove_suffix(1);
+        if (part.empty()) open = true;
+        else parts.emplace_back(part);
+    }
+    auto result = root;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i) result += u'\\';
+        result += parts[i];
+    }
+    if (open && !parts.empty()) result += u'\\';
+    if (result.size() > 32767) throw FileError(206, "absolute path too long");
+    return result;
+}
+
+// The wildcards of a Win32 search in the terms of NT, as FileSystemName.
+// TranslateWin32Expression documents them. Trailing dots and spaces are gone
+// from the pattern by now, but "*." still asks for names without extension.
+std::u16string Files::search_expression(std::u16string pattern, bool final_dot) {
+    const bool bare = final_dot && pattern.ends_with(u'*');
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        if (pattern[i] == u'?') pattern[i] = u'>';
+        else if (pattern[i] == u'.' && i + 1 < pattern.size() && (pattern[i+1] == u'*' || pattern[i+1] == u'?'))
+            pattern[i] = u'"';
+    }
+    if (bare) pattern.back() = u'<';
+    return pattern;
+}
+
+// Match already folded names by the rules of RtlIsNameInExpression:
+//   *  any characters
+//   ?  one character
+//   <  (DOS_STAR) characters up to the last dot of the name, or its end
+//   >  (DOS_QM) one character, or nothing before a dot and at the end
+//   "  (DOS_DOT) a dot, or nothing at the end
+// The entries "." and ".." match as if they were a single character.
+bool Files::matches(std::u16string_view pattern, std::u16string_view name) {
+    const bool self = name == u"." || name == u"..";
+    if (self) name = u".";
+    // The places of the pattern reached after each character of the name.
+    std::vector<bool> now(pattern.size() + 1), next(pattern.size() + 1);
+    const auto last_dot = name.rfind(u'.');
+    now[0] = true;
+    for (std::size_t n = 0; n <= name.size(); ++n) {
+        const bool end = n == name.size();
+        const auto ch = end ? u'\0' : name[n];
+        next.assign(next.size(), false);
+        bool alive = false;
+        for (std::size_t p = 0; p < pattern.size(); ++p) {
+            if (!now[p]) continue;
+            bool skip = false, stay = false, step = false;
+            switch (pattern[p]) {
+            case u'*': skip = stay = true; break;
+            case u'<': skip = true; stay = self || ch != u'.' || n != last_dot; break;
+            case u'>': skip = end || ch == u'.'; step = self || ch != u'.'; break;
+            case u'"': skip = end; step = ch == u'.'; break;
+            case u'?': step = true; break;
+            default: step = ch == pattern[p];
+            }
+            if (skip) now[p+1] = true;
+            if (end) continue;
+            if (stay) next[p] = alive = true;
+            if (step) next[p+1] = alive = true;
+        }
+        if (end) return now[pattern.size()];
+        if (!alive) return false;
+        std::swap(now, next);
+    }
+    return false;
 }
 
 } // namespace transmute::win64

@@ -5,6 +5,7 @@
 #include "win64/runtime/console.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/environment.hpp"
+#include "win64/runtime/mailslots.hpp"
 #include "win64/runtime/named_pipes.hpp"
 #include "win64/runtime/jobs.hpp"
 #include "win64/runtime/object_names.hpp"
@@ -299,6 +300,7 @@ struct ProcessApi::Impl {
     std::vector<std::string> d3d_routes;
     std::vector<ChildPtr> supervised;
     NamedPipes named;
+    Mailslots mailslots;
     std::shared_ptr<Console> console;
     bool console_subsystem{};
     Cancellation stop;
@@ -1222,6 +1224,7 @@ std::vector<ProcessApi::ChildInfo> ProcessApi::active_children() const {
 }
 
 std::uint32_t ProcessApi::allocate_thread_id() { return impl_->identifiers.thread(); }
+bool ProcessApi::cancel_wait(unsigned thread) { return impl_->named.cancel_wait(thread); }
 
 std::optional<Va> ProcessApi::query_process(Call& call) {
     constexpr Va invalid_handle = 0xc0000008, access_denied = 0xc0000022, bad_class = 0xc0000003,
@@ -1354,6 +1357,7 @@ std::optional<std::u16string> ProcessApi::pipe_name(Va handle) {
 void ProcessApi::request_stop() {
     impl_->stop.request_stop();
     impl_->named.request_stop();
+    impl_->mailslots.request_stop();
     // A debugger's exit ends its debuggees unless DebugSetProcessKillOnExit(FALSE).
     auto& state = *impl_->debug;
     std::vector<ChildPtr> victims;
@@ -1409,7 +1413,8 @@ ChildReport ProcessApi::finish_children() {
 }
 
 bool ProcessApi::supports(std::string_view name) {
-    return std::ranges::find(names, name) != std::end(names) || NamedPipes::supports(name) || Console::supports(name);
+    return std::ranges::find(names, name) != std::end(names) || NamedPipes::supports(name) || Mailslots::supports(name) ||
+           Console::supports(name);
 }
 
 std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
@@ -1419,6 +1424,7 @@ std::optional<Va> ProcessApi::dispatch(std::string_view name, Call& call) {
     const bool console = Console::supports(name);
     if (!console && !name.starts_with("CreateProcess") && !name.starts_with("GetStartupInfo") && name != "CreatePipe") {
         if (auto result = impl_->named.dispatch(name,call)) return result;
+        if (auto result = impl_->mailslots.dispatch(name,call)) return result;
     }
     if (!console && name != "CreateFileW" && name != "CreateFileA" &&
         std::ranges::find(names,name) == std::end(names)) return std::nullopt;

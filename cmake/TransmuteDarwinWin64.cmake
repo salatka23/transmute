@@ -39,7 +39,8 @@ add_library(win64_files src/win64/runtime/files.cpp src/win64/host/darwin/files.
     src/win64/host/darwin/sections.cpp src/win64/host/darwin/byte_locks.cpp
     src/win64/runtime/file_api.cpp src/win64/runtime/object_names.cpp src/win64/runtime/completion.cpp src/win64/runtime/nt_file.cpp
     src/win64/runtime/nt_open.cpp src/win64/runtime/file_copy.cpp src/win64/runtime/registry.cpp
-    src/win64/runtime/registry_defaults.cpp)
+    src/win64/runtime/registry_defaults.cpp
+    src/win64/runtime/time_zone.cpp src/win64/host/darwin/time_zone.cpp)
 target_link_libraries(win64_files PUBLIC win64_engine win64_vm PRIVATE "-framework CoreFoundation")
 target_compile_options(win64_files PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -126,7 +127,7 @@ add_library(win64_runtime "${unicode_pages}" src/win64/runtime/runtime.cpp src/w
     src/win64/runtime/com_marshal.cpp src/win64/runtime/com_operations.cpp
     src/win64/runtime/com_native.cpp src/win64/runtime/com_stream.cpp src/win64/runtime/com_storage.cpp src/win64/runtime/com_propvariant.cpp src/win64/runtime/com_persist.cpp
     src/win64/runtime/process.cpp src/win64/runtime/jobs.cpp src/win64/runtime/nt_thread.cpp src/win64/runtime/toolhelp.cpp src/win64/runtime/psapi.cpp
-    src/win64/host/darwin/process.cpp src/win64/host/darwin/pipe_directory.cpp src/win64/runtime/named_pipes.cpp
+    src/win64/host/darwin/process.cpp src/win64/host/darwin/pipe_directory.cpp src/win64/runtime/named_pipes.cpp src/win64/runtime/mailslots.cpp
     src/win64/runtime/nt_io.cpp
     src/win64/runtime/console.cpp
     src/win64/runtime/library_paths.cpp src/win64/runtime/assembly.cpp
@@ -271,4 +272,10 @@ if(BUILD_TESTING)
     add_test(NAME win64_m1_compute COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/tests/win64/compute.py" "$<TARGET_FILE:transmute-win64>"
         "${guest_dir}/compute.exe")
+endif()
+
+# Results do not depend on where the machine is.
+get_property(win64_tests DIRECTORY PROPERTY TESTS)
+if(win64_tests)
+    set_property(TEST ${win64_tests} APPEND PROPERTY ENVIRONMENT "TRANSMUTE_TIME_ZONE=UTC")
 endif()

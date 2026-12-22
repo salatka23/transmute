@@ -3,14 +3,19 @@
 #include "win64/abi/call.hpp"
 #include "win64/runtime/files.hpp"
 #include "win64/runtime/nls/decimal.hpp"
+#include "win64/runtime/time_zone.hpp"
+#include "win64/runtime/user_formats.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <system_error>
 
 namespace transmute::win64 {
@@ -86,9 +91,9 @@ Va output_string(Call& c, Va output, int capacity, bool wide, View value) {
     return count;
 }
 
-SystemTime now_utc() {
+SystemTime local_now() {
     using namespace std::chrono;
-    const auto now = floor<milliseconds>(system_clock::now());
+    const sys_time<milliseconds> now{milliseconds{local_time_now()/10000-11644473600000}};
     const auto today = floor<std::chrono::days>(now);
     const year_month_day date{today};
     const hh_mm_ss time{now - today};
@@ -113,12 +118,107 @@ void digits(Text& out, unsigned value, unsigned width) {
     out.append(text.begin(), text.end());
 }
 
-View short_date(Dword id) { return id == invariant ? u"MM/dd/yyyy" : u"M/d/yyyy"; }
-View long_date(Dword id) { return id == invariant ? u"dddd, dd MMMM yyyy" : u"dddd, MMMM d, yyyy"; }
-View year_month(Dword id) { return id == invariant ? u"yyyy MMMM" : u"MMMM yyyy"; }
-View time_format(Dword id) { return id == invariant ? u"HH:mm:ss" : u"h:mm:ss tt"; }
+struct Field {
+    View text;
+    std::optional<Dword> number{};
+};
 
-Text picture(const SystemTime& st, View format, bool date, Dword flags) {
+Dword number_in(View text) {
+    Dword number = 0;
+    for (const auto ch : text) if (ch >= u'0' && ch <= u'9') number = number*10+(ch-u'0');
+    return number;
+}
+
+Field standard_field(Dword id, Dword type) {
+    if (id == invariant) {
+        switch (type) { // where it differs from English (US)
+        case 0x1f: return {u"MM/dd/yyyy"};
+        case 0x20: return {u"dddd, dd MMMM yyyy"};
+        case 0x23: return {u"1",1};
+        case 0x79: return {u"HH:mm"};
+        case 0x1003: return {u"HH:mm:ss"};
+        case 0x1006: return {u"yyyy MMMM"};
+        }
+    }
+    for (const auto& [known,name,value] : user_formats)
+        if (known == type) return {value, name[0] == u's' ? std::nullopt : std::optional(number_in(value))};
+    if (type >= 0x2a && type <= 0x30) return {days[(type-0x2a+1)%7]};
+    if (type >= 0x31 && type <= 0x37) return {days[(type-0x31+1)%7].substr(0,3)};
+    if (type >= 0x38 && type <= 0x43) return {months[type-0x38]};
+    if (type >= 0x44 && type <= 0x4f) return {months[type-0x44].substr(0,3)};
+    if (type >= 0x60 && type <= 0x66) return {days[(type-0x60+1)%7].substr(0,2)};
+    switch (type) {
+    case 1: case 9:
+        return id == invariant ? Field{u"007f", 0x7f} : id == neutral ? Field{u"0009",9} : Field{u"0409",en_us};
+    case 2: return {id == invariant ? u"Invariant Language (Invariant Country)" : u"English (United States)"};
+    case 3: return {u"ENU"};
+    case 4: case 0x1001: return {u"English"};
+    case 5: case 0xa: return {u"1",1};
+    case 6: case 8: case 0x1002: return {u"United States"};
+    case 7: case 0x68: return {u"USA"};
+    case 0xb: case 0x1004: return {u"65001",65001};
+    case 0x24: return {u"1",1};
+    case 0x1a: return {u"2",2};
+    case 0x21: case 0x22: case 0x1005: return {u"0",0};
+    case 0x25: case 0x26: case 0x27:
+        return id == invariant ? Field{u"1",1} : Field{u"0",0};
+    case 0x100e: case 0x100f: return {u""};
+    case 0x59: return {u"en"};
+    case 0x5a: return {u"US"};
+    case 0x5c: return {name_for(id, allow_neutral)};
+    case 0x67: return {u"eng"};
+    case 0x6d: return {id == en_us ? u"en" : u""};
+    case 0x71: return id == neutral ? Field{u"1",1} : Field{u"0",0};
+    case 0x78: return {u"MMMM d"};
+    default: throw FileError(bad_flags, "unsupported locale field");
+    }
+}
+
+// What the user changed. Fields are views of texts that are never released.
+struct Changes {
+    std::once_flag once;
+    std::mutex mutex;
+    std::deque<Text> texts;
+    std::map<Dword,Field> fields;
+    std::atomic<bool> any{};
+    Locale::Reader reader;
+
+    void set(Dword type, Text value) {
+        const auto standard = standard_field(en_us,type);
+        std::lock_guard lock(mutex);
+        Field field{texts.emplace_back(std::move(value))};
+        if (standard.number) field.number = number_in(field.text);
+        fields[type] = field;
+        any = true;
+    }
+    void load() {
+        if (!reader) return;
+        const auto stored = reader();
+        for (const auto& [type,name,standard] : user_formats) {
+            const auto it = stored.find(fold_case(name));
+            if (it != stored.end() && it->second != standard) set(type,it->second);
+        }
+    }
+};
+Changes& changes() {
+    static Changes all;
+    return all;
+}
+
+Field locale_field(Dword id, Dword type, bool user = true) {
+    if (id == en_us && user) {
+        auto& own = changes();
+        std::call_once(own.once,[&] { own.load(); });
+        if (own.any) {
+            std::lock_guard lock(own.mutex);
+            const auto it = own.fields.find(type);
+            if (it != own.fields.end()) return it->second;
+        }
+    }
+    return standard_field(id,type);
+}
+
+Text picture(const SystemTime& st, View format, bool date, Dword flags, View morning, View afternoon) {
     const auto day = date ? weekday(st) : 0;
     if (!date && (st[4] > 23 || st[5] > 59 || st[6] > 59 || st[7] > 999))
         throw FileError(invalid, "invalid time");
@@ -167,8 +267,7 @@ Text picture(const SystemTime& st, View format, bool date, Dword flags) {
         case 'm': digits(out, st[5], width); break;
         case 's': digits(out, st[6], width); break;
         case 't':
-            out += st[4] < 12 ? u'A' : u'P';
-            if (n >= 2) out += u'M';
+            out += (st[4] < 12 ? morning : afternoon).substr(0, n >= 2 ? View::npos : 1);
             break;
         }
     }
@@ -180,6 +279,7 @@ Va format(Call& c, bool date, bool extended, bool wide) {
     const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
     const auto flags = static_cast<Dword>(c.arg(1)) & ~(use_acp | no_override);
     const auto custom = c.arg(3);
+    const bool user = !(static_cast<Dword>(c.arg(1)) & no_override);
     if (date && extended && c.arg(6)) throw FileError(invalid, "reserved calendar argument");
     if (custom && custom == c.arg(4)) throw FileError(invalid, "overlapping format and output");
     Text format;
@@ -187,80 +287,26 @@ Va format(Call& c, bool date, bool extended, bool wide) {
         if (flags & ~0xffu || std::popcount(flags & 0x8bu) > 1 || std::popcount(flags & 0x70u) > 1 ||
             (custom && flags)) throw FileError(bad_flags, "invalid date format flags");
         if (flags & 0x30) throw FileError(50, "bidirectional calendar layout unavailable");
-        format = flags & 2 ? long_date(id) : flags & 8 ? year_month(id) :
-                 flags & 0x80 ? u"MMMM d" : short_date(id);
+        format = locale_field(id, flags & 2 ? 0x20 : flags & 8 ? 0x1006 : flags & 0x80 ? 0x78 : 0x1f, user).text;
     } else {
         if (flags & ~15u) throw FileError(bad_flags, "invalid time format flags");
-        format = time_format(id);
+        format = locale_field(id, 0x1003, user).text;
     }
     if (custom) format = wide ? c.wide(custom) : utf16(c.narrow(custom));
-    const auto st = c.arg(2) ? c.memory.read<SystemTime>(c.arg(2)) : now_utc();
-    return output_string(c, c.arg(4), static_cast<int>(c.arg(5)), wide, picture(st, format, date, flags));
+    const auto st = c.arg(2) ? c.memory.read<SystemTime>(c.arg(2)) : local_now();
+    return output_string(c, c.arg(4), static_cast<int>(c.arg(5)), wide, picture(st, format, date, flags,
+                                 locale_field(id, 0x28, user).text, locale_field(id, 0x29, user).text));
 }
 
-struct Field {
-    View text;
-    std::optional<Dword> number{};
-};
-
-Field locale_field(Dword id, Dword type) {
-    if (type >= 0x2a && type <= 0x30) return {days[(type-0x2a+1)%7]};
-    if (type >= 0x31 && type <= 0x37) return {days[(type-0x31+1)%7].substr(0,3)};
-    if (type >= 0x38 && type <= 0x43) return {months[type-0x38]};
-    if (type >= 0x44 && type <= 0x4f) return {months[type-0x44].substr(0,3)};
-    if (type >= 0x60 && type <= 0x66) return {days[(type-0x60+1)%7].substr(0,2)};
-    switch (type) {
-    case 1: case 9:
-        return id == invariant ? Field{u"007f", 0x7f} : id == neutral ? Field{u"0009",9} : Field{u"0409",en_us};
-    case 2: return {id == invariant ? u"Invariant Language (Invariant Country)" : u"English (United States)"};
-    case 3: return {u"ENU"};
-    case 4: case 0x1001: return {u"English"};
-    case 5: case 0xa: return {u"1",1};
-    case 6: case 8: case 0x1002: return {u"United States"};
-    case 7: case 0x68: return {u"USA"};
-    case 0xb: case 0x1004: return {u"65001",65001};
-    case 0xc: case 0xf: case 0x17: return {u","};
-    case 0xd: case 0x12: case 0x24: case 0x1009: case 0x1010: return {u"1",1};
-    case 0xe: case 0x16: return {u"."};
-    case 0x10: case 0x18: return {u"3;0"};
-    case 0x11: case 0x19: case 0x1a: return {u"2",2};
-    case 0x13: return {u"0123456789"};
-    case 0x14: return {u"$"};
-    case 0x15: return {u"USD"};
-    case 0x1b: case 0x1c: case 0x21: case 0x22: case 0x1005: case 0x100d: return {u"0",0};
-    case 0x1d: return {u"/"};
-    case 0x1e: return {u":"};
-    case 0x1f: return {short_date(id)};
-    case 0x20: return {long_date(id)};
-    case 0x23: case 0x25: case 0x26: case 0x27:
-        return id == invariant ? Field{u"1",1} : Field{u"0",0};
-    case 0x28: return {u"AM"};
-    case 0x29: return {u"PM"};
-    case 0x50: case 0x100e: case 0x100f: return {u""};
-    case 0x51: return {u"-"};
-    case 0x59: return {u"en"};
-    case 0x5a: return {u"US"};
-    case 0x5c: return {name_for(id, allow_neutral)};
-    case 0x67: return {u"eng"};
-    case 0x6d: return {id == en_us ? u"en" : u""};
-    case 0x71: return id == neutral ? Field{u"1",1} : Field{u"0",0};
-    case 0x78: return {u"MMMM d"};
-    case 0x79: return {id == invariant ? u"HH:mm" : u"h:mm tt"};
-    case 0x1003: return {time_format(id)};
-    case 0x1006: return {year_month(id)};
-    case 0x100c: return {u"6",6};
-    default: throw FileError(bad_flags, "unsupported locale field");
-    }
-}
-
-nls::DecimalFormat decimal_format(Call& c, Dword id, Va custom, bool currency, bool wide) {
+nls::DecimalFormat decimal_format(Call& c, Dword id, Va custom, bool currency, bool wide, bool user) {
     if (!custom) {
+        const auto field = [&](Dword type) { return locale_field(id, type, user); };
         // Take defaults from the same fields exposed by GetLocaleInfo.
-        return {*locale_field(id, currency ? 0x19 : 0x11).number, *locale_field(id, 0x12).number,
-                nls::grouping_from_locale(locale_field(id, currency ? 0x18 : 0x10).text),
-                *locale_field(id, currency ? 0x1c : 0x1010).number, *locale_field(id, 0x1b).number,
-                Text(locale_field(id, currency ? 0x16 : 0xe).text),
-                Text(locale_field(id, currency ? 0x17 : 0xf).text), Text(locale_field(id, 0x14).text)};
+        return {*field(currency ? 0x19 : 0x11).number, *field(0x12).number,
+                nls::grouping_from_locale(field(currency ? 0x18 : 0x10).text),
+                *field(currency ? 0x1c : 0x1010).number, *field(0x1b).number,
+                Text(field(currency ? 0x16 : 0xe).text),
+                Text(field(currency ? 0x17 : 0xf).text), Text(field(0x14).text)};
     }
 
     // Win64 NUMBERFMT and CURRENCYFMT share their first 36 bytes. Do not
@@ -291,7 +337,7 @@ Va format_value(Call& c, bool currency, bool extended, bool wide) {
     if ((flags & ~no_override) || (custom && flags)) throw FileError(bad_flags, "invalid number format flags");
     if (capacity && input == output) throw FileError(invalid, "overlapping number buffers");
     const auto value = bounded_string(c, input, wide, 32767);
-    const auto format = decimal_format(c, id, custom, currency, wide);
+    const auto format = decimal_format(c, id, custom, currency, wide, !(flags & no_override));
     const auto result = nls::format_decimal(value, format, currency);
     if (!result) throw FileError(invalid, "invalid decimal or format");
     return output_string(c, output, capacity, wide, *result);
@@ -583,8 +629,11 @@ constexpr Dword cal_return_number = 0x20000000u, cal_flags = 0x80000000u | 0x400
 Va calendar_info(Call& c, bool extended, bool wide) {
     const auto id = extended ? locale_name(c, c.arg(0)) : locale_id(static_cast<Dword>(c.arg(0)));
     const unsigned at = extended ? 3 : 2;
-    if (static_cast<Dword>(c.arg(1)) != gregorian || (extended && c.arg(2))) throw FileError(invalid, "unsupported calendar");
     const auto type = static_cast<Dword>(c.arg(at));
+    // Every calendar has the last year of a two-digit range.
+    const bool window = (type & 0xffff) == 0x30 && static_cast<Dword>(c.arg(1))-1 < 23;
+    if ((static_cast<Dword>(c.arg(1)) != gregorian && !window) || (extended && c.arg(2)))
+        throw FileError(invalid, "unsupported calendar");
     const auto field = calendar_field(id, type & ~(cal_return_number | cal_flags));
     if (!field) throw FileError(bad_flags, "unsupported calendar field");
     const auto output = c.arg(at + 1), value = c.arg(at + 3);
@@ -635,7 +684,7 @@ Va preferred_languages(Call& c, bool thread) {
 
 Va locale_info(Call& c, Dword id, bool wide) {
     const auto flags = static_cast<Dword>(c.arg(1));
-    const auto field = locale_field(id, flags & ~(no_override | use_acp | return_number));
+    const auto field = locale_field(id, flags & ~(no_override | use_acp | return_number), !(flags & no_override));
     const auto output = c.arg(2);
     const auto capacity = static_cast<int>(c.arg(3));
     if (!(flags & return_number)) return output_string(c, output, capacity, wide, field.text);
@@ -647,6 +696,12 @@ Va locale_info(Call& c, Dword id, bool wide) {
 }
 
 } // namespace
+
+void Locale::bind(Reader reader) { changes().reader = std::move(reader); }
+void Locale::change(unsigned type, std::u16string value) {
+    (void)locale_field(en_us,type); // what the registry holds comes first
+    changes().set(type,std::move(value));
+}
 
 bool Locale::supports(std::string_view name) {
     constexpr std::string_view names[]{

@@ -56,7 +56,7 @@ u32 entry(void) {
         GetFileVersionInfoSizeW(W("loop.exe"), 0) || GetFileVersionInfoSizeW(W("bounds.exe"), 0) ||
         GetFileVersionInfoSizeW(W("none.exe"), 0) || GetFileVersionInfoSizeW(W("truncated.exe"), 0)) return 18;
     if (GetFileVersionInfoSizeW(W("link.exe"), 0) || GetLastError() != 5 ||
-        GetFileVersionInfoSizeW(W("..\\outside.exe"), 0) || GetLastError() != 5 ||
+        GetFileVersionInfoSizeW(W("..\\outside.exe"), 0) || GetLastError() != 2 ||
         GetFileVersionInfoSizeW(W("missing.exe"), 0) || GetLastError() != 2) return 19;
     return PRINT("version 7.42.17.4 and 9.42.17.4, UTF-16 and UTF-8\n") ? 0 : 20;
 }

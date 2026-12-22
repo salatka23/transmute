@@ -10,6 +10,7 @@
 #include "win64/runtime/nt_open.hpp"
 #include "win64/runtime/object_names.hpp"
 #include "win64/runtime/sections.hpp"
+#include "win64/runtime/time_zone.hpp"
 
 #include <algorithm>
 #include <array>
@@ -45,7 +46,7 @@ constexpr std::string_view plain[]{
     "FindCloseChangeNotification", "ReadDirectoryChangesW", "CancelIo", "CancelIoEx",
     "LockFile", "LockFileEx", "UnlockFile", "UnlockFileEx",
     "DuplicateHandle", "GetHandleInformation", "SetHandleInformation", "ReOpenFile",
-    "ReadFile", "WriteFile", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
+    "ReadFile", "WriteFile", "ReadFileScatter", "WriteFileGather", "CloseHandle", "GetFileType", "GetFileSize", "GetFileSizeEx", "SetEndOfFile",
     "SetFilePointer", "SetFilePointerEx", "FlushFileBuffers", "GetFileInformationByHandle", "GetFileTime",
     "GetFileInformationByHandleEx", "SetFileInformationByHandle", "GetVolumeInformationByHandleW",
     "SetFileTime", "FindClose", "FindFirstStreamW", "FindNextStreamW", "GetLogicalDrives", "DeviceIoControl",
@@ -90,7 +91,7 @@ struct Request {
     Va arg(unsigned index) const { return call.arg(index); }
     Dword dword(unsigned index) const { return static_cast<Dword>(arg(index)); }
     std::u16string path(unsigned index) const {
-        if (!arg(index)) throw FileError(123, "missing file name");
+        if (!arg(index)) throw FileError(3, "missing file name");
         return wide ? call.wide(arg(index)) : utf16(call.narrow(arg(index)));
     }
     template<class T> void output(unsigned index, const T& value) const {
@@ -182,86 +183,75 @@ Va file_time(const SystemTime& fields) {
 
 constexpr std::int64_t minute_ticks = 600000000;
 
-// When a transition of TIME_ZONE_INFORMATION happens in a year, in the wall
-// time before it. Without wYear, wDay counts the wDayOfWeek of the month and
-// 5 means the last one.
-std::int64_t transition(const SystemTime& rule, int in_year) {
-    using namespace std::chrono;
-    auto fields = rule;
-    if (!rule[0]) {
-        const auto first = year{in_year}/month{rule[1]}/1;
-        if (!first.ok() || rule[2] > 6 || rule[3] < 1 || rule[3] > 5) throw FileError(87,"invalid daylight rule");
-        const weekday day{rule[2]};
-        const sys_days date = rule[3] == 5 ? sys_days{first.year()/first.month()/day[last]}
-                                           : sys_days{first.year()/first.month()/day[rule[3]]};
-        const year_month_day found{date};
-        fields[0] = Word(in_year);
-        fields[3] = Word(unsigned(found.day()));
-    }
-    return std::int64_t(file_time(fields));
+// TIME_ZONE_INFORMATION: bias, standard name[32], date, bias, daylight
+// name[32], date, bias (172 bytes). DYNAMIC_TIME_ZONE_INFORMATION appends the
+// key name[128] and whether daylight saving time is disabled (432).
+ZoneRules guest_rules(Memory& m, Va zone) {
+    return {m.read<std::int32_t>(zone),m.read<std::int32_t>(zone+84),m.read<std::int32_t>(zone+168),
+            m.read<ZoneDate>(zone+68),m.read<ZoneDate>(zone+152)};
 }
-
-// Minutes to add to a time of the zone for UTC. `local` says whether the time
-// is a wall time of the zone or UTC.
-std::int64_t zone_bias(Memory& m, Va zone, Va time, bool local) {
-    const std::int64_t bias = m.read<std::int32_t>(zone), standard = bias + m.read<std::int32_t>(zone+84),
-                       daylight = bias + m.read<std::int32_t>(zone+168);
-    const auto to_standard = m.read<SystemTime>(zone+68), to_daylight = m.read<SystemTime>(zone+152);
-    std::int64_t result = bias;
-    if (to_standard[1] || to_daylight[1]) {
-        if (!to_standard[1] || !to_daylight[1]) throw FileError(87,"incomplete daylight rule");
-        const auto at = std::int64_t(time);
-        // Transitions belong to the year of the zone's own calendar.
-        const int year = system_time(Va(std::max<std::int64_t>(0,local ? at : at - standard * minute_ticks)))[0];
-        auto start = transition(to_daylight,year), end = transition(to_standard,year);
-        if (!local) {
-            start += standard * minute_ticks;
-            end += daylight * minute_ticks;
-        }
-        const bool summer = start < end ? at >= start && at < end : at >= start || at < end;
-        result = summer ? daylight : standard;
-    }
-    if (result < -1440 || result > 1440) throw FileError(87,"invalid zone bias");
-    return result;
+void write_zone(Memory& m, Va to, const TimeZone& zone, const ZoneRules& rules, bool dynamic) {
+    if (!to) throw FileError(87,"missing time zone buffer");
+    std::array<std::uint8_t,432> image{};
+    const auto put = [&](std::size_t at, const auto& value) { std::memcpy(image.data()+at,&value,sizeof value); };
+    const auto text = [&](std::size_t at, std::u16string_view value, std::size_t limit) {
+        std::memcpy(image.data()+at,value.data(),std::min(value.size(),limit-1)*2);
+    };
+    put(0,rules.bias), put(68,rules.to_standard), put(84,rules.standard_bias);
+    put(152,rules.to_daylight), put(168,rules.daylight_bias);
+    text(4,zone.standard_name,32);
+    text(88,zone.daylight_name,32);
+    text(172,zone.key,128);
+    m.write(to,image.data(),dynamic ? 432 : 172);
 }
+ZoneBias bias_at(const ZoneRules& rules, std::int64_t time, bool local) {
+    try { return zone_bias(rules,time,local); }
+    catch (const std::invalid_argument&) { throw FileError(87,"invalid daylight rule"); }
+}
+// The rules of the Mac's zone in the year of a time.
+ZoneRules local_rules(Va ticks) { return TimeZone::local().year(system_time(ticks)[0]); }
 
 Va convert_time(std::string_view op, Request r) {
     auto& m = r.call.memory;
     if (op == "GetLocalTime" || op == "GetSystemTime") {
-        using namespace std::chrono;
-        const auto now = duration_cast<duration<Va,std::ratio<1,10000000>>>(
-            system_clock::now().time_since_epoch()).count();
-        m.write(r.arg(0),system_time(now+116444736000000000ull));
+        m.write(r.arg(0),system_time(Va(op == "GetLocalTime" ? local_time_now() : file_time_now())));
         return 0;
     }
-    // TIME_ZONE_INFORMATION is 172 bytes; DYNAMIC_TIME_ZONE_INFORMATION
-    // appends TimeZoneKeyName[128] and DynamicDaylightTimeDisabled (432).
-    auto utc_zone = [&](Va zone, bool dynamic) {
-        if (!zone) throw FileError(87,"missing time zone buffer");
-        std::array<std::uint8_t,432> image{};
-        std::memcpy(image.data()+4,u"UTC",8);
-        std::memcpy(image.data()+88,u"UTC",8);
-        if (dynamic) std::memcpy(image.data()+172,u"UTC",8);
-        m.write(zone,image.data(),dynamic ? 432 : 172);
-    };
     if (op == "GetTimeZoneInformation" || op == "GetDynamicTimeZoneInformation") {
-        utc_zone(r.arg(0),op == "GetDynamicTimeZoneInformation");
-        return 0; // TIME_ZONE_ID_UNKNOWN, no clock transitions
+        const auto& zone = TimeZone::local();
+        const auto rules = zone.current();
+        write_zone(m,r.arg(0),zone,rules,op == "GetDynamicTimeZoneInformation");
+        // TIME_ZONE_ID_UNKNOWN without clock changes, else _STANDARD or _DAYLIGHT
+        return !rules.changes() ? 0 : bias_at(rules,file_time_now(),false).daylight ? 2 : 1;
     }
     if (op == "GetTimeZoneInformationForYear") {
         // (year, DYNAMIC_TIME_ZONE_INFORMATION* or null for current, TZI*)
+        const auto year = Word(r.arg(0));
+        if (year < 1601 || year > 30827) throw FileError(87,"year out of range");
+        const auto* zone = &TimeZone::local();
+        bool disabled = false;
         if (const auto requested = r.arg(1)) {
-            std::array<char16_t,128> key{};
-            m.read(requested+172,key.data(),sizeof(key));
-            if (std::u16string_view(key.data()) != u"UTC") throw FileError(2,"unknown time zone");
+            std::array<char16_t,129> key{};
+            m.read(requested+172,key.data(),256);
+            disabled = m.read<std::uint8_t>(requested+428);
+            if (!key[0]) { // no key: the rules in the structure itself hold for every year
+                std::array<std::uint8_t,172> image;
+                m.read(requested,image.data(),image.size());
+                m.write(r.arg(2),image.data(),image.size());
+                return 1;
+            }
+            zone = zone->key == key.data() ? zone : TimeZone::find(key.data());
+            if (!zone) throw FileError(2,"unknown time zone");
         }
-        utc_zone(r.arg(2),false);
+        auto rules = zone->year(year);
+        if (disabled) rules.to_standard = rules.to_daylight = {};
+        write_zone(m,r.arg(2),*zone,rules,false);
         return 1;
     }
     if (op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime") {
         const bool local = op == "TzSpecificLocalTimeToSystemTime";
         const auto ticks = file_time(m.read<SystemTime>(r.arg(1)));
-        const auto minutes = r.arg(0) ? zone_bias(m,r.arg(0),ticks,local) : 0;
+        const auto minutes = bias_at(r.arg(0) ? guest_rules(m,r.arg(0)) : local_rules(ticks),std::int64_t(ticks),local).minutes;
         const auto result = std::int64_t(ticks) + (local ? minutes : -minutes) * minute_ticks;
         if (result < 0) throw FileError(87,"time out of range");
         m.write(r.arg(2),system_time(Va(result)));
@@ -284,7 +274,12 @@ Va convert_time(std::string_view op, Request r) {
             m.write(r.arg(1), Word(((t[0] - 1980) << 9) | (t[1] << 5) | t[3]));
             m.write(r.arg(2), Word((t[4] << 11) | (t[5] << 5) | (t[6] >> 1)));
         } else if (op == "FileTimeToSystemTime") m.write(r.arg(1), system_time(ticks));
-        else m.write(r.arg(1), ticks); // FILETIME to/from UTC local file time
+        else { // to and from local file time, with the bias in force now
+            const auto bias = bias_at(TimeZone::local().current(),file_time_now(),false).minutes*minute_ticks;
+            const auto result = std::int64_t(ticks)+(op == "LocalFileTimeToFileTime" ? bias : -bias);
+            if (std::int64_t(ticks) < 0 || result < 0) throw FileError(87,"time out of range");
+            m.write(r.arg(1),result);
+        }
     }
     return 1;
 }
@@ -313,7 +308,19 @@ Dword transfer_data(File& file,Memory& memory,bool write,Va buffer,Dword bytes,b
     return done;
 }
 
-Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports) {
+// What completes a request: the event in its OVERLAPPED, looked up first so
+// that a bad handle fails the request. The low bit only keeps the completion
+// port out of it.
+using Completed = std::function<void()>;
+Completed completed(Memory& memory, Va overlap, const FileApi::Events& events) {
+    const auto event = overlap ? memory.read<Va>(overlap + 24) & ~Va{1} : 0;
+    if (!event || !events) return {};
+    auto signal = events(event);
+    if (!signal) throw FileError(6, "invalid completion event");
+    return signal;
+}
+
+Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports, const FileApi::Events& events) {
     auto& file = *object.file;
     auto& memory = r.call.memory;
     const auto bytes = r.dword(2);
@@ -324,23 +331,68 @@ Va transfer(Request r, OpenFile& object, bool write, CompletionPorts& ports) {
     check_range(memory, buffer, bytes, write ? Read : Write);
     Va offset{};
     bool notify{};
+    Completed done_event;
     if (overlap) {
         if (object.state->completion.port) notify = !(memory.read<Va>(overlap + 24) & 1);
         check_range(memory, overlap, 16, Write);
+        done_event = completed(memory, overlap, events);
         offset = memory.read<Va>(overlap + 16);
         if (offset > INT64_MAX || bytes > INT64_MAX - offset) throw FileError(87, "invalid file offset");
     }
     const bool append = write && (object.access & 6) == 4;
     if (append) offset = file.size();
     const auto done = transfer_data(file,memory,write,buffer,bytes,overlap!=0 || append,offset);
-    if (append && !overlap && done) file.seek(offset + done,0);
+    // On a synchronous handle the place in OVERLAPPED moves the position too.
+    if ((append || overlap) && !object.state->completion.overlapped && done) file.seek(offset + done,0);
+    if (overlap && !write && bytes && !done) {
+        memory.write(overlap, Va{0xc0000011}); // STATUS_END_OF_FILE
+        memory.write(overlap + 8, Va{0});
+        throw FileError(38, "read past the end of the file");
+    }
     if (overlap) {
         memory.write(overlap, Va{0});
         memory.write(overlap + 8, Va{done});
     }
     r.output(3, done);
+    if (done_event) done_event();
     if (notify) ports.complete(object.state->completion, overlap, done);
     return 1;
+}
+
+// ReadFileScatter and WriteFileGather (file, pages[], bytes, reserved,
+// overlapped): one request over pages that need not adjoin. It is reported as
+// pending even though its completion is already on the way.
+Va transfer_pages(Request r, OpenFile& object, bool write, CompletionPorts& ports, const FileApi::Events& events) {
+    constexpr Dword page = 4096;
+    auto& memory = r.call.memory;
+    const auto pages = r.arg(1), overlap = r.arg(4);
+    const auto bytes = r.dword(2);
+    if (!overlap || !object.state->completion.overlapped) throw FileError(87, "scattered I/O needs an overlapped file");
+    if (!(object.access & (write ? 6u : 1u))) throw FileError(5, "invalid file access");
+    check_range(memory, overlap, 16, Write);
+    const auto offset = memory.read<Va>(overlap + 16);
+    if (offset > INT64_MAX || bytes > INT64_MAX - offset) throw FileError(87, "invalid file offset");
+    for (Dword at = 0; at < bytes; at += std::min(page, bytes - at))
+        check_range(memory, memory.read<Va>(pages + at / page * 8), std::min(page, bytes - at), write ? Read : Write);
+    const auto signal = completed(memory, overlap, events);
+    object.file->check_io(write, true, offset, bytes);
+    Dword done{};
+    while (done < bytes) {
+        const auto part = std::min(page, bytes - done);
+        const auto moved = transfer_data(*object.file, memory, write, memory.read<Va>(pages + done / page * 8), part,
+                                         true, offset + done);
+        done += moved;
+        if (moved < part) break;
+    }
+    if (!write && bytes && !done) {
+        memory.write(overlap, std::array<Va,2>{0xc0000011, 0});
+        throw FileError(38, "read past the end of the file");
+    }
+    memory.write(overlap, std::array<Va,2>{0, done});
+    if (signal) signal();
+    if (!(memory.read<Va>(overlap + 24) & 1)) ports.complete(object.state->completion, overlap, done, 0, true);
+    r.call.error(997); // ERROR_IO_PENDING
+    return 0;
 }
 
 struct Search {
@@ -399,6 +451,7 @@ struct FileApi::Impl {
     std::array<OpenFile,3> streams;
     CompletionPorts ports;
     DirectoryChanges changes{files,ports};
+    Events events; // set once, before any program runs
     std::atomic<bool> stopping{};
     Variables variables;
     std::map<Va, Handle> handles;
@@ -406,6 +459,7 @@ struct FileApi::Impl {
     ObjectNames own_names;
     ObjectNames* names{&own_names}; // the process's, once bound
     std::map<Va, std::shared_ptr<MemoryView>> views;
+    std::map<Va, std::shared_ptr<File>> origins; // the files behind them
     std::set<Va> placed; // the views that took the place of a placeholder
     Va next_handle{first_handle}, next_view{view_base};
     Dword next_temp{};
@@ -446,6 +500,7 @@ struct FileApi::Impl {
         auto pair = [&](unsigned low) -> Va { return r.dword(low) | (Va{r.dword(low+1)} << 32); };
         const auto length = pair(extended && !acquire ? 2 : 3);
         Va at{}, overlap{};
+        Completed signal;
         Dword flags = 3; // LockFile acquires exclusively and never waits.
         if (extended) {
             overlap = r.arg(acquire ? 5 : 4);
@@ -455,14 +510,14 @@ struct FileApi::Impl {
             check_range(m, overlap, 32, Read);
             check_range(m, overlap, 16, Write);
             at = m.read<Va>(overlap + 16);
-            if (completion.overlapped && m.read<Va>(overlap + 24))
-                throw FileError(50, "overlapped file lock event unsupported");
+            if (acquire) signal = completed(m, overlap, events);
         } else at = pair(1);
         auto& locks = file->byte_locks();
         if (acquire) locks.acquire(at, length, flags & 2, flags & 1, completion.overlapped, stopping);
         else locks.release(at, length);
         if (extended) {
             m.write(overlap, std::array<Va,2>{});
+            if (signal) signal();
             if (completion.port) ports.complete(completion, overlap, 0);
         }
         return 1;
@@ -580,8 +635,10 @@ struct FileApi::Impl {
         if (r.replaces) {
             auto view = object.view(offset,bytes,rights,copy);
             const auto place = [&] { m.map_view(base,rights,view); views.emplace(base,view); };
+            const auto origin = object.file();
             if (!r.replaces->replace_placeholder(base,length,place)) throw FileError(487,"no such placeholder");
             placed.insert(base);
+            if (origin) origins.insert_or_assign(base,origin);
             return base;
         }
         if (base) {
@@ -610,6 +667,7 @@ struct FileApi::Impl {
         catch (const MemoryFault&) { throw FileError(487,"view address conflict"); }
         try { views.emplace(base,std::move(view)); }
         catch (...) { m.unmap(base,length); throw; }
+        if (auto origin = object.file()) origins.insert_or_assign(base,std::move(origin));
         return base;
     }
 
@@ -625,6 +683,7 @@ struct FileApi::Impl {
         if (holder) holder->restore_placeholder(base,length,[&] { m.unmap(base,length); });
         else m.unmap(base,length);
         placed.erase(base);
+        origins.erase(base);
         views.erase(it);
     }
 
@@ -648,7 +707,7 @@ struct FileApi::Impl {
             // hints. NTFS does not filter directories, so callers see files too.
             if (extended && (r.dword(1) > 1 || r.dword(3) > 1 || (r.dword(5) & ~7u)))
                 throw FileError(87, "unsupported search flags");
-            auto entries = files.find(r.path(0));
+            auto entries = search(r.path(0));
             write_info(m, r.arg(extended ? 2 : 1), entries.front(), layout);
             return add(Search{std::move(entries)});
         }
@@ -662,6 +721,24 @@ struct FileApi::Impl {
         write_info(m, r.arg(1), search.entries[search.next], layout);
         ++search.next;
         return 1;
+    }
+
+    std::vector<FileInfo> search(const std::u16string& pattern) const {
+        const auto full = files.full_path(pattern);
+        if (full.starts_with(u"\\\\.\\") && !pattern.starts_with(u"\\\\")) {
+            // The devices of MS-DOS are found in every directory that exists.
+            const auto slash = pattern.find_last_of(u"\\/:");
+            if (slash != pattern.npos && !(files.info(pattern.substr(0,slash+1)).attributes & 0x10))
+                throw FileError(3, "missing directory");
+            FileInfo device{};
+            device.name = full.substr(4);
+            device.attributes = 0x20;
+            return {device};
+        }
+        const bool open = pattern.ends_with(u'\\') || pattern.ends_with(u'/');
+        if (open) try { (void)files.info(pattern); } // a missing directory is its own error
+            catch (const FileError& error) { throw FileError(error.code == 2 ? 3 : error.code, "no directory to search"); }
+        return files.find(pattern, true);
     }
 
     Va temporary_name(Request r) {
@@ -692,14 +769,16 @@ struct FileApi::Impl {
         for (unsigned attempt = 0; attempt < 65535; ++attempt) {
             const auto number = requested ? requested : next_temp;
             if (!requested) next_temp = number == 65535 ? 1 : number + 1;
-            for (unsigned i = 0; i < 4; ++i)
-                name[name.size() - 5 - i] = u"0123456789ABCDEF"[(number >> (4 * i)) & 15];
+            char digits[9];
+            std::snprintf(digits, sizeof digits, "%X", number & 0xffff);
+            name = folder + prefix + utf16(digits) + u".TMP";
             const auto path = files.absolute(name);
             FilePtr created;
             if (!requested) {
                 try { created = files.open(path, 0x40010000, 0, 1); } // GENERIC_WRITE | DELETE, CREATE_NEW
                 catch (const FileError& error) {
                     if (error.code == 80 || error.code == 183) continue;
+                    if (error.code == 3) throw FileError(267, "no temporary directory");
                     throw;
                 }
             }
@@ -801,7 +880,18 @@ struct FileApi::Impl {
             files.set_current_directory(r.path(0));
             return 1;
         }
-        if (op == "GetFullPathName") return r.string(files.full_path(r.path(0)), r.dword(1), r.arg(2), r.arg(3));
+        if (op == "GetFullPathName") {
+            if (!r.arg(0)) throw FileError(123, "missing file name");
+            const auto given = r.path(0), path = files.full_path(given);
+            // Neither a server and its share nor a device in the place of a
+            // file have a file part.
+            const bool special = path.starts_with(u"\\\\");
+            const bool device = special && (path[2] == u'.' || path[2] == u'?');
+            const bool part = !special || (device ? given[0] == path[0] || given[0] == u'/'
+                                                  : std::ranges::count(path,u'\\') > 3);
+            if (!part && r.arg(3)) r.call.memory.write(r.arg(3), Va{0});
+            return r.string(path, r.dword(1), r.arg(2), part ? r.arg(3) : 0);
+        }
         if (op.starts_with("GetTempPath")) return temp_path(r);
         if (r.arg(0) && !(files.info(r.path(0)).attributes & 0x10)) throw FileError(267, "not a directory");
         if (op == "GetDriveType") return 3;
@@ -940,7 +1030,7 @@ struct FileApi::Impl {
             m.write(r.arg(2), m.read<Dword>(r.arg(1) + 8));
             if (status == 0xc0000120) throw FileError(995, "I/O cancelled");
             if (status == 0xc0000005) throw FileError(998, "I/O memory fault");
-            if (status) throw FileError(status == 0xc0000011 ? 38 : 31, "unsuccessful overlapped I/O");
+            if (status >> 31) throw FileError(status == 0xc0000011 ? 38 : 31, "unsuccessful overlapped I/O");
             return 1;
         }
         if (op == "GetFinalPathNameByHandle") {
@@ -950,14 +1040,20 @@ struct FileApi::Impl {
             auto path = flags & 8 ? object.path : files.final_name(file);
             switch (flags & 7) {
             case 0: path = u"\\\\?\\" + path; break;
-            case 1: throw FileError(3, "guest volume has no mount GUID");
+            case 1: path = u"\\\\?\\" + std::u16string(Files::volume_guid) + path.substr(2); break;
             case 2: path = u"\\Device\\HarddiskVolume1" + path.substr(2); break;
             case 4: path.erase(0, 2); break;
             }
-            return r.string(path, r.dword(2), r.arg(1));
+            const auto needed = r.string(path, r.dword(2), r.arg(1));
+            // The narrow form leaves the terminator out even when it reports
+            // the size of a longer buffer.
+            const auto length = r.wide ? path.size() : utf8(path).size();
+            return r.wide ? needed : std::min<Va>(needed, length);
         }
-        if (op == "GetFileType") return 1;
-        if (op == "ReadFile" || op == "WriteFile") return transfer(r, object, op == "WriteFile", ports);
+        if (op == "GetFileType") return object.path == Files::null_device_path ? 2 : 1; // character or disk
+        if (op == "ReadFile" || op == "WriteFile") return transfer(r, object, op == "WriteFile", ports, events);
+        if (op == "ReadFileScatter" || op == "WriteFileGather")
+            return transfer_pages(r, object, op == "WriteFileGather", ports, events);
         if (op == "GetFileSize") {
             const auto size = file.size();
             r.output(1, Dword(size >> 32));
@@ -978,7 +1074,7 @@ struct FileApi::Impl {
             if ((kind==3 || kind==22 || kind==4 || kind==21) && !(object.access & 0x10000))
                 throw FileError(5,"missing DELETE access");
             if (kind==3 || kind==22) { // FILE_RENAME_INFO and FileRenameInfoEx
-                if (size<20) throw FileError(122,"short rename header");
+                if (size<20) throw FileError(24,"short rename header");
                 check_range(m,input,20,Read);
                 const Dword flags=kind==3 ? Dword(m.read<std::uint8_t>(input)!=0) : m.read<Dword>(input);
                 const auto root=m.read<Va>(input+8);
@@ -990,7 +1086,7 @@ struct FileApi::Impl {
                 if (name.find(u'\0')!=name.npos) throw FileError(123,"embedded NUL in rename target");
                 files.rename(file,name,flags,root ? get<OpenFile>(root).file.get() : nullptr);
             } else if (kind==4 || kind==21) { // FILE_DISPOSITION_INFO and FileDispositionInfoEx
-                if (size<(kind==4 ? 1u : 4u)) throw FileError(122,"short disposition");
+                if (size<(kind==4 ? 1u : 4u)) throw FileError(24,"short disposition");
                 const Dword flags=kind==4 ? Dword(m.read<std::uint8_t>(input)!=0) : m.read<Dword>(input);
                 files.set_disposition(file,flags);
             } else set_file_information(object,r.call);
@@ -1073,15 +1169,29 @@ struct FileApi::Impl {
             return 0;
         }
         if (op == "GetSystemTime" || op == "GetLocalTime" || op == "GetTimeZoneInformation" ||
-            op == "GetDynamicTimeZoneInformation" ||
+            op == "GetDynamicTimeZoneInformation" || op == "GetTimeZoneInformationForYear" ||
             op == "SystemTimeToTzSpecificLocalTime" || op == "TzSpecificLocalTimeToSystemTime" ||
             op.starts_with("FileTimeTo") || op == "SystemTimeToFileTime" || op == "DosDateTimeToFileTime" ||
             op == "LocalFileTimeToFileTime" || op == "CompareFileTime") return convert_time(op, r);
         if (op == "CreateFile") {
             const auto flags = inherit_flag(r,3);
-            auto path = files.absolute(r.path(0));
+            const auto name = r.path(0);
+            if (r.dword(4) == 5 && !(r.dword(1) & 0x50000000)) throw FileError(87, "truncation needs GENERIC_WRITE");
+            auto path = files.absolute(name);
+            if ((name.ends_with(u'\\') || name.ends_with(u'/')) && !(r.dword(5) & 0x02000000)) {
+                // The name of a directory, which has to be opened as one.
+                const bool folder = [&] {
+                    try { return bool(files.info(path).attributes & 0x10); }
+                    catch (const FileError& e) {
+                        if (e.code != 2 || r.dword(4) == 3 || r.dword(4) == 5) throw;
+                        return false;
+                    }
+                }();
+                throw FileError(folder ? 3 : 123, "name of a directory");
+            }
             auto object = files.open(path, r.dword(1), r.dword(2), r.dword(4), r.dword(5));
-            if (r.dword(4) == 2 || r.dword(4) == 4) r.call.error(object->existed() ? 183 : 0);
+            const bool may_create = r.dword(4) == 2 || r.dword(4) == 4;
+            r.call.error(may_create && object->existed() ? 183 : 0);
             return add_file(std::move(object),std::move(path),r.dword(1),r.dword(5),flags);
         }
         if (op == "CreateDirectory") files.make_directory(r.path(0));
@@ -1098,7 +1208,7 @@ struct FileApi::Impl {
             if (flags & 4) {
                 if (flags & 2) throw FileError(87, "delayed move cannot copy across volumes");
                 const auto destination = r.arg(1) ? r.path(1) : std::u16string{};
-                if (r.arg(1) && destination.empty()) throw FileError(123, "empty move destination");
+                if (r.arg(1) && destination.empty()) throw FileError(3, "empty move destination");
                 files.defer_move(r.path(0), destination, flags & 1);
             } else {
                 if (!r.arg(1)) throw FileError(87, "missing move destination");
@@ -1180,6 +1290,14 @@ void FileApi::unmap_view(Memory& memory, Va address, VirtualMemory* holder) {
     impl_->unmap_view(memory,address,holder);
 }
 
+std::u16string FileApi::mapped_file(Va address) {
+    std::lock_guard lock(impl_->mutex);
+    auto it = impl_->views.upper_bound(address);
+    if (it == impl_->views.begin() || address-(--it)->first >= it->second->bytes().size()) return {};
+    const auto origin = impl_->origins.find(it->first);
+    return origin == impl_->origins.end() ? std::u16string{} : impl_->files.final_name(*origin->second);
+}
+
 std::optional<FileApi::SectionInfo> FileApi::section_info(Va handle) {
     std::lock_guard lock(impl_->mutex);
     const auto it = impl_->handles.find(handle);
@@ -1216,7 +1334,10 @@ void FileApi::close_file(Va token, const File& expected, bool borrowed) {
 }
 
 CompletionPorts& FileApi::completion_ports() { return impl_->ports; }
-void FileApi::bind_events(Events events, Apcs apcs) { impl_->changes.bind(std::move(events),std::move(apcs)); }
+void FileApi::bind_events(Events events, Apcs apcs) { 
+    impl_->events = events;
+    impl_->changes.bind(std::move(events),std::move(apcs));
+}
 void FileApi::bind_environment(Variables variables) { impl_->variables = std::move(variables); }
 bool FileApi::owns_wait(Va handle) {
     return DirectoryChanges::owns(handle) || CompletionPorts::owns(handle) || (handle>=first_handle && handle<handle_limit);
@@ -1255,7 +1376,7 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         }
         if (op == "CloseHandle" || op == "ReadFile" || op == "WriteFile" ||
             op == "GetHandleInformation" || op == "SetHandleInformation" || op == "DuplicateHandle" ||
-            op == "GetFileType" || op == "FlushFileBuffers") {
+            op == "GetFileType" || op == "FlushFileBuffers" || op == "GetOverlappedResult") {
             const auto handle = call.arg(op == "DuplicateHandle" ? 1 : 0);
             if (handle < first_handle || handle >= handle_limit) return std::nullopt;
         }
@@ -1266,6 +1387,7 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         if (op=="CopyFile" || op=="CopyFileEx") {
             // Reentrant progress callbacks may use the same file table.
             copy_file(impl_->files,*this,call,op=="CopyFileEx",name.ends_with('W'),impl_->stopping);
+            call.error(0);
             return 1;
         }
         std::unique_lock lock(impl_->mutex);
@@ -1318,9 +1440,10 @@ std::optional<Va> FileApi::dispatch(std::string_view name, Call& call) {
         }
         return impl_->invoke(op, Request{call, name.ends_with('W')});
     } catch (const FileError& e) {
-        call.error(e.code);
+        // Data that cannot be read for a write has an error of its own.
+        call.error(e.code == 998 && op == "WriteFile" ? 1784 : e.code); // ERROR_INVALID_USER_BUFFER, ERROR_NOACCESS
     } catch (const MemoryFault&) {
-        call.error(998); // ERROR_NOACCESS
+        call.error(op == "WriteFile" ? 1784 : 998);
     } catch (const std::bad_alloc&) {
         call.error(8);
     }

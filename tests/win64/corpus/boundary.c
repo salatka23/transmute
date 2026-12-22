@@ -20,7 +20,7 @@ int main(void) {
     memcpy(page+4092,"tail",4);
     if (snprintf(text,sizeof text,"%.4s",page+4092) != 4 || strcmp(text,"tail")) return 25;
     if (!VirtualFree(page,0,MEM_RELEASE)) return 26;
-    if (fopen("..\\escape","wb") || errno != 13) return 27;
+    if (fopen("..\\none\\escape","wb") || errno != 2) return 27;
     if (fopen("invalid","bad") || errno != 22) return 28;
     if (_close(-1) != -1 || errno != 9) return 29;
     FILE* file = fopen("append.txt","w");

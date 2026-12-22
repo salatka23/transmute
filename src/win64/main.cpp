@@ -1,5 +1,6 @@
 #include "win64/runtime/runtime.hpp"
 #include "win64/host/darwin/process.hpp"
+#include "win64/host/darwin/time_zone.hpp"
 
 #include <charconv>
 #include <fstream>
@@ -333,6 +334,13 @@ int run(int argc, char** argv) {
         else if (arg == "--prefix-init") initialize = true;
         else if (arg == "--env") options.environment.emplace_back(next());
         else if (arg == "--cwd") options.cwd = next();
+        else if (arg == "--time-zone") {
+            // An IANA name in place of the Mac's zone; child processes keep it.
+            const std::string zone(next());
+            if (host::time_zone_states(zone,0,1).empty())
+                throw std::runtime_error("unknown time zone "+zone);
+            ::setenv("TRANSMUTE_TIME_ZONE",zone.c_str(),1);
+        }
         else if (arg == "--command-line") options.command_line = next();
         else if (arg == "--network") {
             const auto mode = next();
@@ -343,7 +351,7 @@ int run(int argc, char** argv) {
         else if (arg == "--network-group") options.network_group = next(); // from a parent process
         else if (arg == "--d3d") add_d3d_route(options, next());
         else if (arg == "--help") {
-            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--command-line TEXT] [--process-id N] [--network private|host] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
+            std::cout << "transmute-win64 [--engine jit|interp] [--stats] [--cache] [--wait-children] [--limit N] [--arg N]... [--trace] [--events FILE] [--show-window] [--prefix DIR] [--env NAME=VALUE]... [--cwd DIR] [--time-zone NAME] [--command-line TEXT] [--process-id N] [--network private|host] [--d3d builtin|dxvk[=DIR]|vkd3d[=DIR]]... image.exe [args...]\n"
                          "  --network private  (default) Winsock stays inside this process tree: loopback only,\n"
                          "                     numeric/localhost names, one loopback adapter, no HTTP\n"
                          "  --network host     guest sockets, DNS, adapters and WinINet/WinHTTP use the\n"

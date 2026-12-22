@@ -1,5 +1,8 @@
 #include "win64/runtime/registry_defaults.hpp"
+#include "win64/runtime/time_zone.hpp"
+#include "win64/runtime/user_formats.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -20,7 +23,69 @@ std::string machine_guid() {
     return text;
 }
 
+RegistryDefault text_value(std::u16string path, std::string_view name, std::u16string_view text) {
+    std::vector<std::uint8_t> data(text.size()*2+2);
+    std::memcpy(data.data(),text.data(),text.size()*2);
+    return {std::move(path),wide(name),1,std::move(data)};
+}
+template <class T> RegistryDefault plain_value(std::u16string path, std::u16string name, std::uint32_t type, const T& value) {
+    std::vector<std::uint8_t> data(sizeof value);
+    std::memcpy(data.data(),&value,sizeof value);
+    return {std::move(path),std::move(name),type,std::move(data)};
+}
+
+// The rules of a time zone as its key keeps them.
+struct ZoneRecord {
+    std::int32_t bias, standard_bias, daylight_bias;
+    ZoneDate to_standard, to_daylight;
+    explicit ZoneRecord(const ZoneRules& r)
+        : bias(r.bias), standard_bias(r.standard_bias), daylight_bias(r.daylight_bias),
+          to_standard(r.to_standard), to_daylight(r.to_daylight) {}
+};
+static_assert(sizeof(ZoneRecord) == 44);
+
+// Every zone with the rules of this year, and those of single years where
+// they changed since 2006.
+void add_time_zones(std::vector<RegistryDefault>& out) {
+    using namespace std::chrono;
+    const int now = int(year_month_day{floor<days>(system_clock::now())}.year());
+    for (const auto& key : TimeZone::keys()) {
+        const auto& zone = *TimeZone::find(key);
+        const auto path = std::u16string(time_zones_key)+u"\\"+key;
+        out.push_back(text_value(path,"Display",zone.display));
+        out.push_back(text_value(path,"Std",zone.standard_name));
+        out.push_back(text_value(path,"Dlt",zone.daylight_name));
+        out.push_back(plain_value(path,u"TZI",3,ZoneRecord(zone.current())));
+        int first = 2006, last = now+2;
+        while (first < last && zone.year(first) == zone.year(first+1)) ++first;
+        while (first < last && zone.year(last) == zone.year(last-1)) --last;
+        if (first == last) continue;
+        const auto years = path+u"\\Dynamic DST";
+        out.push_back(plain_value(years,u"FirstEntry",4,first));
+        out.push_back(plain_value(years,u"LastEntry",4,last));
+        for (int year = first; year <= last; ++year)
+            out.push_back(plain_value(years,wide(std::to_string(year)),3,ZoneRecord(zone.year(year))));
+    }
+}
+
 } // namespace
+
+std::vector<RegistryDefault> local_zone_values() {
+    const std::u16string path = u"hklm\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation";
+    const auto& zone = TimeZone::local();
+    const auto rules = zone.current();
+    std::vector<RegistryDefault> out;
+    out.push_back(text_value(path,"TimeZoneKeyName",zone.key));
+    out.push_back(text_value(path,"StandardName",zone.standard_name));
+    out.push_back(text_value(path,"DaylightName",zone.daylight_name));
+    out.push_back(plain_value(path,u"Bias",4,rules.bias));
+    out.push_back(plain_value(path,u"StandardBias",4,rules.standard_bias));
+    out.push_back(plain_value(path,u"DaylightBias",4,rules.daylight_bias));
+    out.push_back(plain_value(path,u"ActiveTimeBias",4,zone_bias(rules,file_time_now(),false).minutes));
+    out.push_back(plain_value(path,u"StandardStart",3,rules.to_standard));
+    out.push_back(plain_value(path,u"DaylightStart",3,rules.to_daylight));
+    return out;
+}
 
 std::vector<RegistryDefault> registry_defaults() {
     std::vector<RegistryDefault> out;
@@ -51,11 +116,7 @@ std::vector<RegistryDefault> registry_defaults() {
     string("DisplayVersion","22H2");
     string("ReleaseId","2009");
     string("SystemRoot","C:\\Windows");
-    path += u"\\Time Zones\\UTC";
-    string("Display","(UTC) Coordinated Universal Time");
-    string("Std","Coordinated Universal Time");
-    string("Dlt","Coordinated Universal Time");
-    out.push_back({path,u"TZI",3,std::vector<std::uint8_t>(44)}); // no bias, no daylight saving time
+    add_time_zones(out);
 
     path = u"hklm\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
     string("ProgramFilesDir","C:\\Program Files");
@@ -120,12 +181,6 @@ std::vector<RegistryDefault> registry_defaults() {
     string("ComputerName","TRANSMUTE");
     path = u"hklm\\SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName";
     string("ComputerName","TRANSMUTE");
-    path = u"hklm\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation";
-    string("TimeZoneKeyName","UTC");
-    string("StandardName","Coordinated Universal Time");
-    string("DaylightName","Coordinated Universal Time");
-    number("Bias",0);
-    number("ActiveTimeBias",0);
     path = u"hklm\\SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001";
     string("HwProfileGuid","{"+machine_guid()+"}");
     string("FriendlyName","Undocked Profile");
@@ -167,6 +222,12 @@ std::vector<RegistryDefault> registry_defaults() {
         string("",type.program);
     }
     out.push_back({u"hklm\\SOFTWARE\\Wow6432Node\\Microsoft",{},RegistryDefault::key_only,{}});
+    out.push_back({u"hklm\\SOFTWARE\\Classes\\Wow6432Node\\CLSID",{},RegistryDefault::key_only,{}});
+
+    path = u"hkcu\\"+std::u16string(user_formats_key);
+    string("Locale","00000409");
+    string("LocaleName","en-US");
+    for (const auto& [type,name,value] : user_formats) out.push_back(text_value(path,std::string(name.begin(),name.end()),value));
 
     path = u"hkcu\\Environment";
     string("TEMP","C:\\Temp");

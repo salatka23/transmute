@@ -239,6 +239,7 @@ FileSection::~FileSection() = default;
 Va FileSection::size() const { return impl_->size; }
 unsigned FileSection::protection() const { return impl_->protection; }
 bool FileSection::of_file() const { return bool(impl_->file); }
+std::shared_ptr<File> FileSection::file() const { return impl_->file; }
 
 FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va size, unsigned protection) {
     if (size > maximum) throw FileError(8, "section too large");
@@ -253,7 +254,8 @@ FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va 
     p.gate.open(directory.value);
     p.storage.value = files.section_descriptor(*file,protection == 4,size);
     if (size > maximum) throw FileError(8, "section too large");
-    p.file = std::move(file);
+    // The section outlives the handle, but not the handle's sharing.
+    p.file = files.section_file(*file,protection == 4);
     p.size = size;
     p.protection = protection;
     return section;

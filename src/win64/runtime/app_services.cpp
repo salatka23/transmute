@@ -11,9 +11,8 @@
 //    account details (Go's os/user falls back to the account name).
 //  - advapi32: IsTextUnicode's statistical tests over a byte buffer.
 //  - shell32: SHAppBarMessage reports no taskbar or app bars.
-//  - kernel32: CancelSynchronousIo finds nothing to cancel; host file and
-//    pipe calls complete without a cancellable wait. CreateSymbolicLink
-//    fails as for an unelevated user without Developer Mode.
+//  - kernel32: CreateSymbolicLink fails as for an unelevated user without
+//    Developer Mode.
 //  - ktmw32: the Kernel Transaction Manager is deprecated and not
 //    modelled. A transaction is a manual-reset event that commit signals;
 //    transacted registry calls apply at once, as their plain forms, so a
@@ -52,7 +51,6 @@ constexpr Entry app_entries[]{
     {"netapi32.dll","NetApiBufferAllocate"},{"netapi32.dll","NetApiBufferFree"},
     {"advapi32.dll","IsTextUnicode"},
     {"shell32.dll","SHAppBarMessage"},
-    {"kernel32.dll","CancelSynchronousIo"},{"kernelbase.dll","CancelSynchronousIo"},
     {"kernel32.dll","CreateSymbolicLinkW"},{"kernel32.dll","CreateSymbolicLinkA"},
     {"kernelbase.dll","CreateSymbolicLinkW"},
     {"ktmw32.dll","CreateTransaction"},{"ktmw32.dll","CommitTransaction"},
@@ -260,10 +258,6 @@ std::optional<Va> Runtime::app_api(std::string_view library, std::string_view na
     if (name == "SHAppBarMessage") return 0;
     if (name.starts_with("CreateSymbolicLink")) {
         c.error(1314); // ERROR_PRIVILEGE_NOT_HELD
-        return 0;
-    }
-    if (name == "CancelSynchronousIo") {
-        c.error(1168); // ERROR_NOT_FOUND: no synchronous I/O is pending
         return 0;
     }
     if (name == "IsTextUnicode") {

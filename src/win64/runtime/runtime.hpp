@@ -188,7 +188,7 @@ private:
     FunctionTables function_tables_;
     Streams streams_{files_,vm_};
     crt::Locale crt_locale_{vm_};
-    crt::Time crt_time_{vm_,crt_locale_};
+    crt::Time crt_time_{vm_,crt_locale_,[this] { return env_.get(u"TZ"); }};
     crt::Signals signals_{vm_};
     StlSync stl_sync_{memory_,vm_};
     SystemServices system_services_{files_,vm_,memory_,options_.network};

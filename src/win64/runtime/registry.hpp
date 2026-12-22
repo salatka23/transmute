@@ -3,6 +3,7 @@
 #include "win64/memory.hpp"
 
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -32,6 +33,9 @@ public:
     // per-user overlay unless a caller requested machine-wide classes.
     std::optional<std::u16string> class_string(std::u16string_view key,
         std::u16string_view value, bool user) const;
+    // The strings of one key, by their folded names. The key is a folded path
+    // that starts with the short name of its root, such as hkcu.
+    std::map<std::u16string,std::u16string> strings(std::u16string_view key) const;
     static bool owns_handle(Va token);
     // The NT name of an open key, below \REGISTRY. Throws FileError.
     std::u16string key_path(Va handle) const;

@@ -112,7 +112,7 @@ int main(void) {
     REQUIRE(!strerror_s(narrow,5,13) && equal(narrow,"Perm") && narrow[5]=='#');
     REQUIRE(!_wcserror_s(wide,5,22) && wide[0]=='I' && wide[3]=='a' && !wide[4] && wide[5]=='#');
     REQUIRE(strerror_s(0,0,9)==22 && errno==22);
-    REQUIRE(!_wfopen(L"C:\\..\\outside.bin",L"wb") && errno==13);
+    REQUIRE(!_wfopen(L"C:\\..\\none\\outside.bin",L"wb") && errno==2);
     REQUIRE(!_wfopen(L"C:\\Temp\\escape.bin",L"wb") && errno==13);
 
     struct { Stat s; U guard; } record;

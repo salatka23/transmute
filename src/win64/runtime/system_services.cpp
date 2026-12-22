@@ -628,7 +628,7 @@ std::string_view SystemServices::ordinal(Name library, unsigned ordinal) {
 bool SystemServices::supports(Name name) {
     return !DesktopServices::owner(name).empty() || name == "GetLogicalProcessorInformation" ||
            name == "VerSetConditionMask" || name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA" ||
-           name == "FormatMessageA" || name == "FormatMessageW" || name == "RtlNtStatusToDosError" ||
+           name == "RtlNtStatusToDosError" ||
            name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation" ||
            EventProviders::supports(name) || Winsock::supports(name) ||
            CertStores::supports(name) || SecurityPackages::supports(name) || Interfaces::supports(name) || HttpSessions::supports(name);
@@ -640,8 +640,6 @@ std::optional<Va> SystemServices::dispatch(Name library, Name name, Call& c, Va 
     if (name == "GetLogicalProcessorInformation") return processor_topology(c);
     if (name == "VerSetConditionMask") return set_version_mask(c);
     if (name == "VerifyVersionInfoW" || name == "VerifyVersionInfoA") return verify_version(c, name.ends_with('W'));
-    if (name == "FormatMessageA" || name == "FormatMessageW")
-        return format_message(c, impl_->vm, name.ends_with('W'));
     if (name == "RtlNtStatusToDosError") return dos_error(static_cast<Dword>(c.arg(0)));
     if (name == "NtQueryInformationProcess" || name == "NtQuerySystemInformation") {
         try { return query_information(c, teb, name == "NtQueryInformationProcess"); }

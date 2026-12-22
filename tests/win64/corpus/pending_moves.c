@@ -31,9 +31,9 @@ int main(DWORD phase) {
         if (!MoveFileExW(L"helper\\Uninst.exe",NULL,4) || !MoveFileExA("helper",NULL,12)) return 23;
         if (!MoveFileExA("missing.bin",NULL,4)) return 24;
         if (MoveFileExA("pending.bin","bad.bin",6) || GetLastError() != 87 ||
-            MoveFileExW(L"C:\\..\\outside",NULL,4) || GetLastError() != 5 ||
+            MoveFileExW(L"C:\\",NULL,4) || GetLastError() != 5 ||
             MoveFileExA("C:\\.TRANSMUTE\\registry-v1",NULL,4) || GetLastError() != 5 ||
-            MoveFileExA("pending.bin","",4) || GetLastError() != 123) return 25;
+            MoveFileExA("pending.bin","",4) || GetLastError() != 3) return 25;
     }
     if (phase <= 1) {
         if (GetFileAttributesA("pending.bin") == INVALID_FILE_ATTRIBUTES ||

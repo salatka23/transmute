@@ -914,7 +914,7 @@ std::optional<Va> Runtime::crt_extra_api(Name name, Call& c, GuestThread& t, Nam
                 if (first) {
                     std::vector<FileInfo> entries;
                     try {
-                        entries = files_.find(wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0))));
+                        entries = files_.find(wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0))),true);
                     } catch (const FileError& e) {
                         set_errno(file_errno(e.code));
                         return ~Va{};

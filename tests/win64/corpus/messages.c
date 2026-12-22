@@ -24,10 +24,23 @@ int main(void) {
     if (size != wcslen(L"-4 'π🚀' 002a") || wcscmp(wide,L"-4 'π🚀' 002a")) return 23;
     printf("message=%ls\n",wide);
     if (FormatMessageW(0x600,L"value %1",0,0,wide,3,NULL) || GetLastError() != 122 ||
-        wcscmp(wide,L"-4 'π🚀' 002a")) return 24;
+        wcscmp(wide,L"va")) return 24; // the wide function cuts the text off
     if (FormatMessageW(0x600,L"value %1",0,0,wide,128,NULL) != 8 || wcscmp(wide,L"value %1")) return 25;
     if (FormatMessageA(0x1000,NULL,0xdeadbeef,0,narrow,128,NULL) || GetLastError() != 317) return 26;
-    if (FormatMessageA(0x1400,"bad",0,0,narrow,128,NULL) || GetLastError() != 87) return 27;
+    if (FormatMessageA(0x1400,"good",0,0,narrow,128,NULL) != 4 || strcmp(narrow,"good")) return 27; // a string comes first
     if (FormatMessageA(0x400,"%1",0,0,narrow,128,NULL) || GetLastError() != 87) return 28;
+    // Errors of windows, sockets and COM, and an HRESULT made of a Win32 error
+    static const DWORD codes[] = {1400,1407,1722,10061,12029,0x80004002,0x80040154,0x800706ba};
+    for (int i = 0; i < 8; ++i)
+        if (FormatMessageA(0x1200,NULL,codes[i],0,narrow,128,NULL) < 10) return 29;
+    if (FormatMessageA(0x1200,NULL,1722,0,narrow,128,NULL) != FormatMessageW(0x1200,NULL,0x800706ba,0,wide,128,NULL)) return 30;
+    if (FormatMessageA(0x1000,NULL,193,0,narrow,128,NULL) || GetLastError() != 87) return 31; // names a file
+    // Wrapped lines, line ends and an empty result
+    if (FormatMessageA(0x400|12,"one two\nthree%nfour   fivesixseven",0,0,narrow,128,NULL) != 36 ||
+        strcmp(narrow,"one two\r\nthree\r\nfour\r\nfivesixseven\r\n")) return 32;
+    if (FormatMessageA(0x600,"%0none",0,0,narrow,128,NULL) || GetLastError() != 235) return 33;
+    // A width from the arguments, and the argument list left where it ended
+    uintptr_t numbers[] = {5,3,1}, *list = numbers;
+    if (FormatMessageA(0x400,"%1!*.*u!",0,0,narrow,128,&list) != 5 || strcmp(narrow,"  001") || list != numbers+3) return 34;
     return 0;
 }

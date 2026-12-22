@@ -232,6 +232,7 @@ std::optional<Va> Runtime::kernel_core_api(std::string_view name, Call& c, Guest
         if (!length) { c.error(87); return 0; }
         constexpr Dword needed = 8 * 8;
         const auto capacity = m.read<Dword>(length);
+        if (!buffer && capacity) return 1;
         m.write<Dword>(length,needed);
         if (!buffer) return 1;
         if (capacity < needed) { c.error(24); return 0; } // ERROR_BAD_LENGTH

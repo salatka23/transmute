@@ -302,7 +302,7 @@ void legacy_registry(const fs::path& prefix, bool named) {
     };
     check(tag()==(named ? "TRG2" : "TRG1"), "query rewrote legacy store");
     p.string(name,u"Updated");
-    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG4", "upgrade on committed update");
+    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG5", "upgrade on committed update");
     p.string(name,"legacy");
     p.memory.write(size,32u);
     check(!p("RegQueryValueExA",{key,name,0,type,output,size})
@@ -465,7 +465,7 @@ template<class Operation>
 void rejected(unsigned expected, Operation operation) {
     try { operation(); }
     catch (const FileError& error) {
-        check(error.code == expected, "incorrect pending move failure");
+        check(error.code == expected, ("incorrect pending move failure "+std::to_string(error.code)).c_str());
         return;
     }
     throw std::runtime_error("accepted unsafe pending move");
@@ -486,8 +486,7 @@ void pending_moves(const fs::path& prefix) {
         files.defer_move(u"C:\\first\\missing",{},false);
         files.defer_move(u"C:\\retry",u"C:\\missing-parent\\ok",false);
         rejected(5,[&] { files.defer_move(u"C:\\",{},false); });
-        rejected(5,[&] { files.defer_move(u"source",u"..\\..\\outside",false); });
-        rejected(5,[&] { files.defer_move(u"source",u"\\\\remote\\volume\\x",false); });
+        rejected(53,[&] { files.defer_move(u"source",u"\\\\remote\\volume\\x",false); });
         rejected(5,[&] { files.defer_move(u"C:\\.transmute\\registry-v1",{},false); });
         check(fs::exists(prefix / "first/source") && !fs::exists(prefix / "middle"),"queue ran too early");
     }
@@ -606,7 +605,7 @@ void forged_moves(const fs::path& prefix) {
     };
     constexpr char16_t unsafe[] = u"C:\\keep\0\0C:\\..\\foreign\0\0";
     inject(7,unsafe,sizeof unsafe);
-    rejected(5,[&] { (void)p.files.apply_pending_moves(); });
+    rejected(13,[&] { (void)p.files.apply_pending_moves(); });
     check(fs::exists(prefix / "keep"), "executed a partial batch before validation");
     constexpr char16_t metadata[] = u"C:\\keep\0C:\\.TRANSMUTE\\registry-v1\0";
     inject(7,metadata,sizeof metadata);

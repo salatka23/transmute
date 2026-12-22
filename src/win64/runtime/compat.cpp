@@ -1097,7 +1097,7 @@ std::optional<Va> Runtime::compat_api(std::string_view name, Call& c, GuestThrea
     if (name == "GetActiveProcessorCount" || name == "GetMaximumProcessorCount") {
         const auto group = static_cast<std::uint16_t>(c.arg(0));
         if (group != 0 && group != 0xffff) return 0;
-        return std::max(1u,std::thread::hardware_concurrency());
+        return 8; // as GetSystemInfo reports
     }
     if (name == "GetActiveProcessorGroupCount" || name == "GetMaximumProcessorGroupCount") return 1;
     if (name == "RaiseFailFastException") {

@@ -18,5 +18,9 @@ struct RegistryDefault {
     std::vector<std::uint8_t> data;
 };
 std::vector<RegistryDefault> registry_defaults();
+// The zone the machine is in now, which every process looks up anew.
+std::vector<RegistryDefault> local_zone_values();
+inline constexpr std::u16string_view time_zones_key =
+    u"hklm\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones";
 
 } // namespace transmute::win64

@@ -119,7 +119,7 @@ DirectoryObserver::Snapshot DirectoryObserver::snapshot() {
     auto visit=[&](auto& self,int fd,std::uint64_t parent,const std::u16string& prefix,unsigned depth)->void {
         if (depth>depth_limit) throw FileError(206,"directory tree too deep");
         std::vector<FileInfo> entries;
-        try { entries=state.files.enumerate_directory(fd,!depth && origin==u"C:\\",u"*"); }
+        try { entries=state.files.enumerate_directory(fd,!depth && origin==u"C:\\",u"*",false); }
         catch (const FileError& e) { if (e.code==2) return; throw; }
         for (auto& info:entries) {
             if (info.name.find_first_of(u"\\:")!=info.name.npos) continue;

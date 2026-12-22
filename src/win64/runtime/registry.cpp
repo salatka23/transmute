@@ -31,7 +31,8 @@ constexpr std::size_t state_limit = 64 * 1024 * 1024;
 constexpr Dword legacy_format = 0x31475254; // TRG1 stored case-folded names only
 constexpr Dword named_format = 0x32475254; // TRG2 adds spelling, key classes and modification time
 constexpr Dword counted_format = 0x33475254; // TRG3 adds notification counters
-constexpr Dword format = 0x34475254; // TRG4 adds volatile keys and the boot they belong to
+constexpr Dword volatile_format = 0x34475254; // TRG4 adds volatile keys and the boot they belong to
+constexpr Dword format = 0x35475254; // TRG5 has the layout of TRG4 and the time zones in its defaults
 constexpr Dword wow64_64 = 0x100, wow64_32 = 0x200;
 constexpr Dword option_volatile = 1, option_backup = 4;
 constexpr Dword key_notify = 16, change_name = 1, last_set = 4, thread_agnostic = 0x10000000;
@@ -169,13 +170,15 @@ struct Store {
             keys.emplace(u"hkcu\\software", Key{next_id++, u"Software"});
             keys.emplace(u"hklm\\software", Key{next_id++, u"Software"});
             install_defaults();
+            enter_zone();
             return;
         }
         Reader r{bytes};
         const auto version = r.scalar<Dword>();
-        if (version != format && version != counted_format && version != named_format && version != legacy_format) corrupt();
+        if (version != format && version != volatile_format && version != counted_format && version != named_format && version != legacy_format) corrupt();
         next_id = r.scalar<Va>();
-        const auto boot = version == format ? r.scalar<Va>() : 0;
+        const bool modern = version == format || version == volatile_format;
+        const auto boot = modern ? r.scalar<Va>() : 0;
         std::set<Va> identities;
         auto count = r.scalar<Dword>();
         for (Dword i = 0; i < count; ++i) {
@@ -189,8 +192,8 @@ struct Store {
             if (display.empty() || fold_case(display) != leaf || !modified) corrupt();
             auto [key, inserted] = keys.try_emplace(std::move(path), id,display,category,modified);
             if (!inserted) corrupt();
-            if (version == format) key->second.temporary = r.scalar<Dword>() & 1;
-            if (version == format || version == counted_format) {
+            if (modern) key->second.temporary = r.scalar<Dword>() & 1;
+            if (modern || version == counted_format) {
                 key->second.local = {r.scalar<Va>(),r.scalar<Va>()};
                 key->second.tree = {r.scalar<Va>(),r.scalar<Va>()};
             }
@@ -216,11 +219,16 @@ struct Store {
         // A volatile key has only volatile descendants.
         if (boot != boot_identity()) std::erase_if(keys,[](const auto& item) { return item.second.temporary; });
         if (version != format) install_defaults();
+        enter_zone();
     }
 
     // What Windows setup leaves behind, without replacing anything.
-    void install_defaults() {
-        for (auto& item : registry_defaults()) {
+    void install_defaults() { install(registry_defaults(),false); }
+    // The machine may be in another time zone than when the prefix was used last.
+    void enter_zone() { install(local_zone_values(),true); }
+
+    void install(const std::vector<RegistryDefault>& items, bool replace) {
+        for (const auto& item : items) {
             std::u16string path;
             for (std::size_t at = 0; at < item.path.size();) {
                 const auto end = std::min(item.path.find(u'\\',at),item.path.size());
@@ -232,7 +240,10 @@ struct Store {
             if (item.type == RegistryDefault::key_only) continue;
             std::vector<std::byte> data(item.data.size());
             std::memcpy(data.data(),item.data.data(),data.size());
-            keys.at(path).values.try_emplace(fold_case(item.name),Value{item.type,{data.begin(),data.end()},item.name});
+            Value value{item.type,{data.begin(),data.end()},item.name};
+            auto& values = keys.at(path).values;
+            if (replace) values.insert_or_assign(fold_case(item.name),std::move(value));
+            else values.try_emplace(fold_case(item.name),std::move(value));
         }
     }
 
@@ -368,6 +379,18 @@ struct Store {
             const auto user = fold_case(sids::user_text());
             if (parts[0].folded == user) { full = u"hkcu"; used = 1; }
             else if (parts[0].folded == user + u"_classes") { full = u"hkcu\\software\\classes"; used = 1; }
+        }
+        // The Classes key of the 32-bit view is the node of the shared one.
+        {
+            constexpr std::u16string_view alias = u"hklm\\software\\wow6432node\\classes";
+            auto prefix = full;
+            auto i = used;
+            while (prefix.size() < alias.size() && i < parts.size()) prefix += u'\\' + parts[i++].folded;
+            if (prefix == alias) {
+                full = u"hklm\\software\\classes";
+                parts.erase(parts.begin()+std::ptrdiff_t(used),parts.begin()+std::ptrdiff_t(i));
+                parts.insert(parts.begin()+std::ptrdiff_t(used),{u"wow6432node",u"WOW6432Node"});
+            }
         }
         // Compare the whole path to find out where its 32-bit view branches
         // off; `extra` names the inserted key.
@@ -672,6 +695,26 @@ struct Registry::Impl {
     Expand expand;
     Impl(Files& files, Expand fn) : files(files), expand(std::move(fn)) {}
 
+    // The registry as last read. The prefix lock, held throughout
+    // update_state, guards it. Only operations that leave the store alone may
+    // use it: one that changes it and then fails would leave its traces.
+    struct { Bytes bytes; std::unique_ptr<Store> store; } parsed;
+    Store& current(const Bytes& bytes) {
+        if (!parsed.store || parsed.bytes != bytes) {
+            parsed.store.reset();
+            parsed.store = std::make_unique<Store>(bytes);
+            parsed.bytes = bytes;
+        }
+        return *parsed.store;
+    }
+    static bool reads_only(std::string_view op, const Call& call) {
+        constexpr std::string_view names[]{"RegOpenKey","RegQueryValueEx","RegQueryValue","RegEnumKey","RegEnumKeyEx",
+                                           "RegEnumValue","RegQueryInfoKey","RegFlushKey"};
+        // Opening the 32-bit view may create its key.
+        return std::ranges::find(names,op) != std::end(names) ||
+               (op == "RegOpenKeyEx" && !(call.arg(3) & wow64_32)) || (op == "RegGetValue" && !(call.arg(3) & 0x20000));
+    }
+
     struct Watch {
         Va token, teb;
         Dword filter;
@@ -756,7 +799,7 @@ struct Registry::Impl {
                 if (!activity || stopping || pending.empty()) continue;
                 files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
                     ++snapshots;
-                    const Store store(bytes);
+                    const Store& store = current(bytes);
                     finish(ready,[&](const Watch& w) { return w.changed(store); });
                     return false;
                 });
@@ -798,7 +841,7 @@ struct Registry::Impl {
             w->subtree = it->second.subtree;
         }
         files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
-            const Store store(bytes);
+            const Store& store = current(bytes);
             w->key = lookup(store,token);
             w->key.require(key_notify);
             const auto& key = store.keys.at(w->key.path);
@@ -929,7 +972,9 @@ struct Registry::Impl {
         Dword action{};
         std::optional<Store> committed;
         files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
-            Store store(bytes);
+            std::optional<Store> own;
+            if (!reads_only(op,call)) own.emplace(bytes);
+            Store& store = own ? *own : current(bytes);
             // RegOpenKey(NULL, NULL) succeeds with a null key.
             if (op == "RegOpenKey" && !h && !arg(1) && arg(2)) { result = arg(2); return false; }
             if (op == "RegRenameKey" && !arg(1) && !arg(2)) throw FileError(87, "missing registry key name");
@@ -1272,7 +1317,7 @@ std::optional<std::u16string> Registry::class_string(
     std::optional<std::u16string> result;
     bool expand = false;
     impl_->files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
-        const Store store(bytes);
+        const Store& store = impl_->current(bytes);
         constexpr std::u16string_view sources[]{
             u"hkcu\\software\\classes\\", u"hkcr\\", u"hklm\\software\\classes\\"
         };
@@ -1296,11 +1341,29 @@ std::optional<std::u16string> Registry::class_string(
     return result;
 }
 
+std::map<std::u16string,std::u16string> Registry::strings(std::u16string_view key) const {
+    std::map<std::u16string,std::u16string> result;
+    impl_->files.update_state("registry-v1", state_limit, [&](Bytes& bytes) {
+        const Store& store = impl_->current(bytes);
+        const auto found = store.keys.find(std::u16string(key));
+        if (found == store.keys.end()) return false;
+        for (const auto& [name,value] : found->second.values) {
+            const auto& [type,data,display] = value;
+            if (type != 1 || (data.size() & 1) || data.size() > 65536) continue;
+            std::u16string text(data.size()/2,0);
+            std::memcpy(text.data(),data.data(),data.size());
+            result[name] = text.substr(0,text.find(u'\0'));
+        }
+        return false;
+    });
+    return result;
+}
+
 std::u16string Registry::key_path(Va handle) const {
     std::lock_guard lock(impl_->mutex);
     std::u16string result;
     impl_->files.update_state("registry-v1",state_limit,[&](Bytes& bytes) {
-        const Store store(bytes);
+        const Store& store = impl_->current(bytes);
         const auto key = impl_->lookup(store,handle);
         // Keys are found by folded paths but keep the spelling of their names.
         const auto root = key.path.substr(0,key.path.find(u'\\'));

@@ -11,6 +11,14 @@ static void* find(HMODULE library, const char* name) {
     if (!f) printf("missing %s\n",name);
     return f;
 }
+static int starts(const char* text, const char* prefix) {
+    while (*prefix && *text == *prefix) { ++text; ++prefix; }
+    return !*prefix;
+}
+static int contains(const char* text, const char* part) {
+    for (; *text; ++text) if (starts(text,part)) return 1;
+    return 0;
+}
 #define CALL(name) ((Function)find(kernel,#name))
 #define GET(name) ((Pointer)find(kernel,#name))
 #define CHECK(c) do { if (!(c)) { printf("line %d: error %lu\n",__LINE__,GetLastError()); return 1; } } while (0)
@@ -111,6 +119,10 @@ static int resources(void) {
     void* update = GET(BeginUpdateResourceA)("fx-copy.exe",0);
     CHECK(update);
     CHECK(CALL(UpdateResourceA)(update,(const char*)10,"named",0x409,first,(DWORD)sizeof first));
+    // A message table: IDs 5 to 6 as UTF-16 and bytes, and 0x40000001
+    static const unsigned char table[] = {2,0,0,0, 5,0,0,0, 6,0,0,0, 28,0,0,0, 1,0,0,0x40, 1,0,0,0x40, 52,0,0,0,
+        12,0,1,0, 'a',0,'%',0,'1',0,0,0, 12,0,0,0, 's','i','x',13,10,0,0,0, 8,0,0,0, 'b','i','g',0};
+    CHECK(CALL(UpdateResourceA)(update,(const char*)11,(const char*)1,0x409,table,(DWORD)sizeof table));
     CHECK(CALL(UpdateResourceA)(update,"kind",(const char*)7,0,second,(DWORD)sizeof second));
     CHECK(CALL(EndUpdateResourceA)(update,0));
     HMODULE module = LoadLibraryExA("fx-copy.exe",0,2);
@@ -121,6 +133,13 @@ static int resources(void) {
     found = GET(FindResourceA)(module,"#7","KIND");
     CHECK(found && CALL(SizeofResource)(module,found) == sizeof second);
     printf(", %s\n",(char*)GET(LockResource)(GET(LoadResource)(module,found)));
+    char text[64];
+    const size_t inserts[] = {(size_t)"rgument"};
+    CHECK(CALL(FormatMessageA)(0x2800,module,5,0,text,64,inserts) == 8 && !strcmp(text,"argument"));
+    CHECK(CALL(FormatMessageA)(0x1800,module,6,0,text,64,(void*)0) == 5 && !strcmp(text,"six\r\n"));
+    CHECK(CALL(FormatMessageA)(0x800,module,0x40000001,0,text,64,(void*)0) == 3 && !strcmp(text,"big"));
+    FAILS(CALL(FormatMessageA)(0x800,module,7,0,text,64,(void*)0),317);
+    CHECK(CALL(FormatMessageA)(0x1800,module,1400,0,text,64,(void*)0) > 10); // from the system instead
     FreeLibrary(module);
 
     // Discarded changes, then a removal
@@ -141,11 +160,37 @@ static int resources(void) {
 }
 
 typedef struct { DWORD length, baud, flags; unsigned short reserved, xon, xoff; BYTE bits, parity, stop, rest[7]; } Dcb;
+// Locks to the end of all files, as Crashpad takes them, and names of mappings
+static int locks(void) {
+    struct { size_t internal[2]; DWORD low, high; void* event; } at = {{0,0},0,0,0};
+    void* file = GET(CreateFileA)("fx-lock",0xc0000000,3,(void*)0,2,0,(void*)0);
+    void* other = GET(CreateFileA)("fx-lock",0xc0000000,3,(void*)0,3,0,(void*)0);
+    CHECK(CALL(LockFileEx)(file,2,0,~0u,~0u,&at));
+    FAILS(CALL(LockFileEx)(other,3,0,~0u,~0u,&at),33);
+    FAILS(CALL(LockFile)(other,0,0x90000000,1,0),33);
+    CHECK(CALL(UnlockFileEx)(file,0,~0u,~0u,&at) && CALL(LockFileEx)(other,1,0,~0u,~0u,&at));
+    CHECK(CALL(UnlockFile)(other,0,0,~0u,~0u) && CALL(LockFile)(file,0,0x90000000,16,0) && CALL(LockFile)(other,0,0,16,0));
+    FAILS(CALL(LockFile)(file,2,0,~0u,~0u),307);
+    CHECK(CALL(LockFile)(file,100,0,0,0) && CALL(LockFile)(file,90,0,10,0) && !CALL(LockFile)(file,98,0,4,0));
+
+    DWORD written;
+    char name[260];
+    CHECK(CALL(WriteFile)(other,"mapped",6,&written,(void*)0));
+    void* section = GET(CreateFileMappingA)(file,(void*)0,2,0,0,(char*)0);
+    char* view = GET(MapViewOfFile)(section,4,0,0,(size_t)0);
+    CHECK(view && CALL(K32GetMappedFileNameA)((void*)-1,view+3,name,260) > 20);
+    printf("mapped %d",starts(name,"\\Device\\HarddiskVolume1\\") && contains(name,"\\fx-lock"));
+    CHECK(CALL(K32GetMappedFileNameA)((void*)-1,kernel,name,260) && starts(name,"\\Device\\"));
+    CHECK(!CALL(K32GetMappedFileNameA)((void*)-1,GET(VirtualAlloc)((void*)0,(size_t)4096,0x3000,4),name,260));
+    printf(", map section %d\n",find(GetModuleHandleA("ntdll.dll"),"NtMapViewOfSection") != 0);
+    CHECK(CALL(UnmapViewOfFile)(view) && CALL(CloseHandle)(section) && CALL(CloseHandle)(file) && CALL(CloseHandle)(other));
+    return !CALL(DeleteFileA)("fx-lock");
+}
 static int calendar(char* text) { printf("calendar %s\n",text); return 1; }
 
 int main(void) {
     kernel = GetModuleHandleA("kernel32.dll");
-    if (heaps() || profiles() || resources()) return 1;
+    if (heaps() || profiles() || resources() || locks()) return 1;
 
     Dcb dcb = {sizeof dcb};
     DWORD timeouts[5] = {9,9,9,9,9};

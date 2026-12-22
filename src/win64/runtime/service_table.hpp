@@ -56,6 +56,14 @@ struct CoreOps {
         if (!state) state = std::make_shared<State>();
         return body(*static_cast<State*>(state.get()));
     }
+    static VirtualMemory& memory(Context& x) { return x.r.vm_; }
+    static bool cancel_request(Context& x, unsigned thread) { return x.r.process_.cancel_wait(thread); }
+    // The path of the file or module image mapped at an address, else empty.
+    static std::u16string mapped_file(Context& x, Va address) {
+        for (const auto& module : x.r.module_list())
+            if (address-module.base < module.size) return module.path;
+        return x.r.file_api_.mapped_file(address);
+    }
     static bool is_token(Context& x, Va handle) { return bool(x.r.platform_.token_handle(handle)); }
     // The access a service manager handle was opened with; zero when it is none.
     static std::uint32_t service_access(Context& x, Va handle) {
@@ -97,6 +105,18 @@ struct CoreOps {
 
     // Run what a finished pool callback asked for on its return.
     static void callback_returned(Runtime& runtime, GuestThread& thread, Va instance);
+
+    // GetOverlappedResultEx waits for the event of a pending request with its
+    // own timeout, alertably if asked.
+    struct TimedResult {
+        unsigned milliseconds{};
+        bool signalled{};           // the event has come
+        std::optional<Va> refused;  // the result that ends the call instead
+    };
+    static TimedResult await_event(Runtime& runtime, Call& call, GuestThread& thread);
+    // GetOverlappedResult on a handle that is no file, or the Ex form.
+    static Va overlapped_result(Runtime& runtime, Call& call, GuestThread& thread,
+                                const std::optional<TimedResult>& timed);
 
     // One heap call of a thread while some heap is locked: waits for the lock
     // of its heap and holds it.

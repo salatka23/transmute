@@ -23,6 +23,7 @@ public:
     Va size() const;
     unsigned protection() const;
     bool of_file() const; // rather than of the page file
+    std::shared_ptr<File> file() const; // null for the page file
     std::shared_ptr<MemoryView> view(Va offset, Va length, unsigned rights, bool copy);
 
 private:

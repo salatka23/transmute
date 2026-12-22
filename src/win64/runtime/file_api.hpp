@@ -66,6 +66,9 @@ public:
     // `holder` keeps the addresses as a placeholder; only a view that took
     // the place of one can become one again.
     void unmap_view(Memory& memory, Va address, VirtualMemory* holder = nullptr);
+    // The file behind the view that contains an address; empty for the page
+    // file and for other memory.
+    std::u16string mapped_file(Va address);
     // Guest environment lookup for GetTempPath.
     using Variables = std::function<std::optional<std::u16string>(std::u16string_view)>;
     void bind_environment(Variables variables);

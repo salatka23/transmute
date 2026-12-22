@@ -99,8 +99,8 @@ int main(void) {
     CHECK(!_gmtime64_s(&t,&stamp) && matches(&t,2024,2,29,12,34,56,4,59));
     CHECK(_mkgmtime64(&t)==stamp && _mktime64(&t)==stamp);
     CHECK(strftime(b,sizeof(b),"%F %T %I:%M %p %j %w %u %U %W %z %Z %%",&t)==
-          sizeof("2024-02-29 12:34:56 12:34 PM 060 4 4 08 09 +0000 UTC %")-1);
-    CHECK(eq(b,"2024-02-29 12:34:56 12:34 PM 060 4 4 08 09 +0000 UTC %"));
+          sizeof("2024-02-29 12:34:56 12:34 PM 060 4 4 08 09 +0000 Coordinated Universal Time %")-1);
+    CHECK(eq(b,"2024-02-29 12:34:56 12:34 PM 060 4 4 08 09 +0000 Coordinated Universal Time %"));
     CHECK(wcsftime(w,96,L"Ω %A %B %#d %Y %r",&t)>0 && wide(w,L"Ω Thursday February 29 2024 12:34:56 PM"));
     CHECK(!asctime_s(b,26,&t) && eq(b,"Thu Feb 29 12:34:56 2024\n"));
     CHECK(asctime_s(b,25,&t)==22 && !b[0] && ERR==22);
@@ -142,12 +142,12 @@ int main(void) {
     long zone,bias;
     int dst;
     U needed;
-    CHECK(!_timezone && !_daylight && !_dstbias && eq(_tzname[0],"UTC"));
+    CHECK(!_timezone && !_daylight && !_dstbias && eq(_tzname[0],"Coordinated Universal Time"));
     CHECK(!_get_timezone(&zone) && !zone && !_get_daylight(&dst) && !dst && !_get_dstbias(&bias) && !bias);
-    CHECK(!_get_tzname(&needed,0,0,0) && needed==4);
-    CHECK(!_get_tzname(&needed,b,4,0) && eq(b,"UTC"));
-    CHECK(_get_tzname(&needed,b,3,0)==34 && !*b && ERR==34);
-    CHECK(_get_tzname(&needed,b,4,2)==22 && ERR==22);
+    CHECK(!_get_tzname(&needed,0,0,0) && needed==27);
+    CHECK(!_get_tzname(&needed,b,27,0) && eq(b,"Coordinated Universal Time"));
+    CHECK(_get_tzname(&needed,b,26,0)==34 && !*b && ERR==34);
+    CHECK(_get_tzname(&needed,b,27,2)==22 && ERR==22);
     char *page=VirtualAlloc(0,4096,0x3000,4);
     CHECK(page);
     Tm *cross=(Tm*)(page+4096-32);

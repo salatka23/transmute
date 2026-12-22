@@ -109,7 +109,7 @@ void identity(const fs::path& drive,const fs::path& outside) {
           "failed temporary name left a file");
     check(!p("GetTempFileNameW",{path,prefix,0,0}) && fs::is_empty(drive/"Temp"),"null output created file");
     p.name(path,u"C:\\..\\outside");
-    check(!p("GetTempFileNameW",{path,prefix,0,out}) && p.error==5,"temporary path escaped prefix");
+    check(!p("GetTempFileNameW",{path,prefix,0,out}) && p.error==267,"temporary path escaped prefix");
     p.name(path,u"C:\\Temp");
     Va n;
     const auto first=p.temp(n);

@@ -70,12 +70,17 @@ Va lock_file(Context& x) {
 Va unlock_file(Context& x) { // (file, status block, offset*, length*, key*)
     return native(x,[&]() -> Va {
         const auto [offset,length] = range(x,2);
-        return request(x,x.arg(1),0,[&] {
-            const auto space = CoreOps::scratch(x,32);
-            x.m.write(space.address+16,offset);
-            check(x,CoreOps::invoke(x,K,"UnlockFileEx",{x.arg(0),0,Dword(length),length>>32,space.address}));
-            return Va{};
-        });
+        try {
+            return request(x,x.arg(1),0,[&] {
+                const auto space = CoreOps::scratch(x,32);
+                x.m.write(space.address+16,offset);
+                check(x,CoreOps::invoke(x,K,"UnlockFileEx",{x.arg(0),0,Dword(length),length>>32,space.address}));
+                return Va{};
+            });
+        } catch (const Status& status) {
+            if (status.value == not_locked_range) x.m.write<std::array<Va,2>>(x.arg(1),{status.value,0});
+            throw;
+        }
     });
 }
 
@@ -171,13 +176,24 @@ Va cancel_io(Context& x) { // (file[, request's status block], status block)
     return native(x,[&]() -> Va {
         const bool one = x.name.ends_with("Ex"), synchronous = x.name.find("Synchronous") != x.name.npos;
         const auto block = x.arg(one || synchronous ? 2 : 1);
-        return request(x,block,0,[&] {
-            if (synchronous) check(x,CoreOps::invoke(x,K,"CancelSynchronousIo",{x.arg(0)}));
-            else if (one) check(x,CoreOps::invoke(x,K,"CancelIoEx",{x.arg(0),x.arg(1)}));
-            else check(x,CoreOps::invoke(x,K,"CancelIo",{x.arg(0)}));
-            return Va{};
-        });
+        try {
+            return request(x,block,0,[&] {
+                if (synchronous) check(x,CoreOps::invoke(x,K,"CancelSynchronousIo",{x.arg(0)}));
+                else if (one) check(x,CoreOps::invoke(x,K,"CancelIoEx",{x.arg(0),x.arg(1)}));
+                else check(x,CoreOps::invoke(x,K,"CancelIo",{x.arg(0)}));
+                return Va{};
+            });
+        } catch (const Status& status) {
+            if (status.value == no_entry) x.m.write<std::array<Va,2>>(block,{status.value,0});
+            throw;
+        }
     });
+}
+// Ends a wait of a thread for a pipe; files never make one wait long.
+Va cancel_synchronous(Context& x) {
+    const auto thread = Dword(CoreOps::invoke(x,K,"GetThreadId",{x.arg(0)}));
+    if (!thread) return 0;
+    return CoreOps::cancel_request(x,thread) ? 1 : x.fail(1168); // ERROR_NOT_FOUND
 }
 
 Va lock_memory(Context& x) { // (process, base**, size**, type): whole pages
@@ -273,6 +289,7 @@ std::span<const CoreOps::Entry> CoreOps::nt_files() {
         {T,"NtQueryEaFile",query_ea}, {T,"NtSetEaFile",set_ea},
         {T,"NtQueryQuotaInformationFile",quota}, {T,"NtSetQuotaInformationFile",quota},
         {T,"NtSetVolumeInformationFile",set_volume}, {T,"NtFsControlFile",control_file},
+        {K,"CancelSynchronousIo",cancel_synchronous},
         {T,"NtCancelIoFile",cancel_io}, {T,"NtCancelIoFileEx",cancel_io}, {T,"NtCancelSynchronousIoFile",cancel_io},
         {T,"NtLockVirtualMemory",lock_memory}, {T,"NtUnlockVirtualMemory",lock_memory},
         {T,"NtFlushVirtualMemory",flush_memory},

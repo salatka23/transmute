@@ -503,7 +503,7 @@ void failures(Process& p, const fs::path& prefix) {
     p.string(command, u"missing.exe");
     check(!create() && p.last == 2, "missing child");
     p.string(command, uR"(..\host.exe)");
-    check(!create() && p.last == 5, "escaping child");
+    check(!create() && p.last == 2, "parent of the root directory");
     std::ofstream(prefix / "broken.exe") << "not a PE";
     p.string(command, u"broken.exe");
     check(!create() && p.last == 193, "non-PE child");

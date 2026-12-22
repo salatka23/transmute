@@ -520,13 +520,16 @@ std::shared_ptr<Child> Child::spawn(const File& image, std::vector<std::string> 
     if (fcntl(executable.value, F_GETPATH, path.data())) fail("child image path");
 
     // Spawn only this executable. No shell, PATH search, arbitrary dylib
-    // environment or unrelated open descriptors are inherited.
+    // environment or unrelated open descriptors are inherited. The time zone
+    // chosen for a run holds for its whole process tree.
     std::vector<char*> argv{host.data()};
     for (auto& arg : arguments) argv.push_back(arg.data());
     argv.push_back(path.data());
     argv.push_back(nullptr);
     char marker[] = "TRANSMUTE_WIN64_CHILD=1";
-    char* env[]{marker, nullptr};
+    const char* zone = std::getenv("TRANSMUTE_TIME_ZONE");
+    std::string fixed_zone = std::string("TRANSMUTE_TIME_ZONE=")+(zone ? zone : "");
+    char* env[]{marker, zone ? fixed_zone.data() : nullptr, nullptr};
     auto status = private_pipe();
     auto report = duplicate(status[1].value);
     auto channel = private_pipe();

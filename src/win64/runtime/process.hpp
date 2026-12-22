@@ -52,6 +52,7 @@ public:
     // canonical guest path retained at launch, even after its image is moved.
     std::optional<std::u16string> inspect_process(Va token, unsigned required_access) const;
     std::uint32_t allocate_thread_id();
+    bool cancel_wait(unsigned thread); // CancelSynchronousIo
     // The process or primary thread behind a handle of this table; no child
     // for this process itself. Empty for other handles.
     struct Remote { std::shared_ptr<darwin::Child> child; bool thread; std::uint32_t access; };

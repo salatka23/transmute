@@ -8,6 +8,7 @@ a="quoted"|bare|b=2| (20)
 structure 010203FE0509, damaged
 first resource, second
 resources done
+mapped 1, map section 1
 9600 202c 8 0 0, 1200 232c 7 2 1, 0 60000
 tape 6 6
 calendar A.D.

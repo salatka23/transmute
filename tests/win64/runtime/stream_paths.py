@@ -62,7 +62,7 @@ def reference():
     row("restore directory")
     row("UTF-8 directory")
     fail("unmapped drive", 2, 15)
-    fail("traversal", 13, 5)
+    row("above the root directory")
     fail("reserved metadata", 13, 5)
     fail("access through link", 13, 5)
     fail("chmod through link", 13, 5)

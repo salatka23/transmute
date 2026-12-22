@@ -131,6 +131,7 @@ void iso_weeks(Process& p) {
 } // namespace
 
 int main(int argc,char** argv) try {
+    setenv("TRANSMUTE_TIME_ZONE","UTC",1);
     Scratch scratch(argc>1 ? fs::path(argv[1]) : fs::current_path());
     const std::string native=std::setlocale(LC_ALL,nullptr);
     Process p(scratch.directory);

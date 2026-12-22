@@ -1,4 +1,6 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/locale.hpp"
+#include "win64/runtime/user_formats.hpp"
 #include "win64/runtime/service_table.hpp"
 #include "win64/abi/cxx_eh.hpp"
 #include "win64/runtime/text.hpp"
@@ -57,6 +59,7 @@ Runtime::Runtime(Launch options)
     process_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     try { registry_.prepare(); }
     catch (const FileError&) {} // no prefix to write to: the first real access reports it
+    Locale::bind([this] { return registry_.strings(u"hkcu\\"+fold_case(user_formats_key)); });
     registry_.bind_events([this](Va handle) { return threads_.io_event(handle); });
     file_api_.bind_environment([this](std::u16string_view name) { return env_.get(name); });
     file_api_.bind_events([this](Va handle) { return threads_.io_event(handle); },
@@ -147,7 +150,7 @@ void Runtime::environment() {
     memory_.write(peb+0x20,parameters);
     env_.initialize(parameters,options_.environment);
     memory_.write(peb+0x30,VirtualMemory::process_heap);
-    memory_.write<unsigned>(peb+0xb8,4);
+    memory_.write<unsigned>(peb+0xb8,8); // as GetSystemInfo reports
     memory_.write<unsigned>(peb+0x2c0,1); // SessionId, as ProcessIdToSessionId reports it
     memory_.write<unsigned>(peb+0x118,10);
     memory_.write<unsigned>(peb+0x124,2); // OSPlatformId: VER_PLATFORM_WIN32_NT
@@ -572,6 +575,7 @@ void Runtime::dispatch(GuestThread& t) {
     if (!found) throw MemoryFault(t.cpu.rip,Execute);
     if (found->hot && found->hot(*this,t)) return;
     auto service = *found;
+    std::optional<CoreOps::TimedResult> timed; // of GetOverlappedResultEx
     const auto& name = service.name;
     if (options_.trace) std::fprintf(stderr, "[%llx] %s!%s (%llx, %llx, %llx, %llx) ret=%llx\n",
         static_cast<unsigned long long>(t.cpu.gs_base >> 20),
@@ -599,7 +603,14 @@ void Runtime::dispatch(GuestThread& t) {
     else if (name == "GetOverlappedResultEx") {
         // (handle, overlapped, bytes, milliseconds, alertable). Any nonzero
         // timeout waits for completion; zero polls like bWait = FALSE.
-        t.cpu.gpr[R9] = t.cpu.gpr[R9] != 0;
+        Call request(t);
+        timed = CoreOps::await_event(*this,request,t);
+        if (t.exited) return;
+        if (timed->refused) {
+            t.complete(*timed->refused);
+            return;
+        }
+        t.cpu.gpr[R9] = timed->milliseconds != 0;
         service.name = "GetOverlappedResult";
     }
     // NtWaitForSingleObject(handle, alertable, timeout) shares the Win32 wait
@@ -878,13 +889,18 @@ void Runtime::dispatch(GuestThread& t) {
     if (!result && routes.has(Route::CrtExtra)) result = crt_extra_api(name,call,t,service.library);
     if (!result && cxx_support_api(name,call,t,service.library)) return; // completes or raises itself
     if (!result) result = fallback_services::dispatch(service.library,name,call);
+    // Not a file: the request alone tells the outcome.
+    if (!result && name == "GetOverlappedResult") {
+        result = CoreOps::overlapped_result(*this,call,t,timed);
+        if (t.exited) return;
+    }
     // Every handle table declined the handle: report it as invalid.
     if (!result && (service.library == "kernel32.dll" || service.library == "kernelbase.dll")) {
         static constexpr std::string_view handle_services[]{
             "ReadFile","WriteFile","DuplicateHandle","GetHandleInformation","SetHandleInformation",
             "GetFileType","FlushFileBuffers","SetEndOfFile","GetFileInformationByHandle","GetFileSize",
             "GetFileSizeEx","SetFilePointer","SetFilePointerEx","LockFile","LockFileEx","UnlockFile",
-            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx","GetOverlappedResult",
+            "UnlockFileEx","GetFileTime","SetFileTime","CancelIo","CancelIoEx",
             "ConnectNamedPipe","DisconnectNamedPipe","PeekNamedPipe","TransactNamedPipe","GetNamedPipeInfo",
             "SetNamedPipeHandleState","GetNamedPipeHandleStateA","GetNamedPipeHandleStateW",
             "GetNamedPipeClientProcessId","GetNamedPipeServerProcessId"};

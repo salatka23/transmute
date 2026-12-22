@@ -2,7 +2,10 @@
 // strings, tapes, heap locks, INI structures, calendars, job information and
 // the environment of a user. Behaviour follows Microsoft Learn; where it says
 // nothing, Wine's conformance tests for kernel32.
+#include "win64/runtime/locale.hpp"
+#include "win64/runtime/message.hpp"
 #include "win64/runtime/nt_util.hpp"
+#include "win64/runtime/user_formats.hpp"
 
 #include <map>
 
@@ -203,6 +206,47 @@ Va unlock_heap(Context& x) {
 }
 
 } // namespace
+
+namespace {
+constexpr unsigned pending_status = 0x103, forever = 0xffffffff;
+// Wait for the completion of a request; the error when it did not come.
+unsigned wait_completed(CoreOps::Context& x, Va handle, unsigned milliseconds, bool alertable) {
+    const auto waited = Dword(CoreOps::invoke(x,"kernel32.dll","WaitForSingleObjectEx",{handle,milliseconds,alertable}));
+    return waited == 0xffffffff ? 6 : waited == 0x102 || waited == 0xc0 ? waited : 0;
+}
+}
+
+CoreOps::TimedResult CoreOps::await_event(Runtime& r, Call& c, GuestThread& t) {
+    const auto request = c.arg(1);
+    TimedResult result{Dword(c.arg(3)),false,{}};
+    if (!result.milliseconds || c.memory.read<unsigned>(request) != pending_status) return result;
+    const auto event = c.memory.read<Va>(request+24);
+    if (!event) return result;
+    Context x{r,c,t,"kernel32.dll","GetOverlappedResultEx",c.memory};
+    if (const auto error = wait_completed(x,event,result.milliseconds,Dword(c.arg(4)) != 0)) result.refused = x.fail(error);
+    else result.signalled = true;
+    return result;
+}
+
+Va CoreOps::overlapped_result(Runtime& r, Call& c, GuestThread& t, const std::optional<TimedResult>& timed) {
+    Context x{r,c,t,"kernel32.dll","GetOverlappedResult",c.memory};
+    const auto file = c.arg(0), request = c.arg(1);
+    const auto status = x.m.read<unsigned>(request);
+    if (timed && timed->signalled) {
+    } else if (Dword(c.arg(3)) && (status == pending_status || (timed && !(file & 1)))) {
+        // The Ex form waits for a finished request too, unless its handle has
+        // the mark that keeps completion packets away.
+        const auto event = x.m.read<Va>(request+24);
+        const auto error = wait_completed(x,event ? event : file,timed ? timed->milliseconds : forever,
+                                          timed && Dword(c.arg(4)) != 0);
+        if (t.exited) return 0;
+        if (error) return x.fail(error);
+    } else if (status == pending_status) return x.fail(996); // ERROR_IO_INCOMPLETE
+    const auto outcome = x.m.read<unsigned>(request);
+    x.m.write(c.arg(2),x.m.read<unsigned>(request+8));
+    c.error(dos_error(outcome));
+    return !(outcome >> 31);
+}
 
 CoreOps::HeapTurn::HeapTurn(Runtime& runtime, std::string_view name, Call& call, GuestThread& thread)
     : runtime_(runtime), call_(call), thread_(thread) {
@@ -410,7 +454,117 @@ template<bool W, int Which> Va profiles_directory(Context& x) { // (buffer, size
     return 1;
 }
 
+// ---- The user's formats -----------------------------------------------------
+
+template<bool W> Va set_locale(Context& x) {
+    constexpr Dword flags = 0xc0000000; // no user override, ANSI code page
+    const auto id = x.arg32(0), type = x.arg32(1) & ~flags;
+    if (!x.arg(2)) return x.fail(bad_parameter);
+    if (id != 0x400 && id != 0x800 && id != 0x409) return x.fail(bad_parameter);
+    const auto known = std::ranges::find(user_formats,type,&UserFormat::type);
+    if (known == std::end(user_formats)) return x.fail(1004); // not one that a user may choose
+    const String value = W ? x.c.wide(x.arg(2)) : utf16(x.c.narrow(x.arg(2)));
+    if (value.size() >= 80) return x.fail(bad_parameter);
+    constexpr Va current_user = 0xffffffff80000001;
+    String text(user_formats_key);
+    const auto name = 2*(text.size()+1);
+    text += u'\0';
+    text += known->name;
+    text += u'\0';
+    const auto data = 2*text.size();
+    text += value;
+    text += u'\0';
+    const auto space = CoreOps::scratch(x,2*text.size());
+    x.m.write(space.address,text.data(),2*text.size());
+    const auto status = Dword(CoreOps::invoke(x,"advapi32.dll","RegSetKeyValueW",
+        {current_user,space.address,space.address+name,1,space.address+data,2*(value.size()+1)}));
+    if (status) return x.fail(status);
+    Locale::change(type,value);
+    return 1;
+}
+
 } // namespace
+
+struct MessageTables { // the resources of loaded modules
+    // MESSAGE_RESOURCE_DATA: the number of blocks and, for each, the first
+    // and last ID and the offset of their entries, which hold their size,
+    // whether they are UTF-16 (1) or UTF-8 (2), and the text.
+    static std::optional<String> find(Context& x, Va module, unsigned id, unsigned language, unsigned& error) {
+        const auto call = [&](std::string_view name, std::initializer_list<Va> args) { return CoreOps::invoke(x,K,name,args); };
+        if (!module) module = call("GetModuleHandleW",{0});
+        const auto before = x.c.error();
+        auto entry = call("FindResourceExW",{module,11,1,language}); // RT_MESSAGETABLE
+        if (!entry && !(language >> 10)) entry = call("FindResourceW",{module,1,11});
+        if (!entry) {
+            error = x.c.error();
+            x.c.error(before);
+            return built_in(x,module,id);
+        }
+        const auto data = call("LockResource",{call("LoadResource",{module,entry})});
+        const auto blocks = x.m.read<Dword>(data);
+        for (Va i = 0; i < blocks; ++i) {
+            const auto [first,last,offset] = x.m.read<std::array<Dword,3>>(data+4+12*i);
+            if (id < first || id > last) continue;
+            auto at = data+offset;
+            for (auto skip = id-first; skip; --skip) at += std::max<Word>(x.m.read<Word>(at),4);
+            const auto kind = x.m.read<Word>(at+2);
+            const auto limit = std::max<Word>(x.m.read<Word>(at),4)-4u;
+            if (kind & 1) {
+                String text(limit/2,0);
+                x.m.read(at+4,text.data(),text.size()*2);
+                return text.substr(0,text.find(u'\0'));
+            }
+            std::string text(limit,0);
+            x.m.read(at+4,text.data(),text.size());
+            return utf16(text.substr(0,text.find('\0')));
+        }
+        error = 317;
+        return std::nullopt;
+    }
+    // Our own libraries have no resources. Programs ask NTDLL about status
+    // codes and WININET, WINHTTP and KERNEL32 about errors.
+    static std::optional<String> built_in(Context& x, Va module, unsigned id) {
+        const auto space = CoreOps::scratch(x,1024);
+        const auto length = CoreOps::invoke(x,K,"GetModuleFileNameW",{module,space.address,512});
+        auto path = x.c.wide(space.address,512).substr(0,length);
+        for (auto& ch : path) if (ch >= u'A' && ch <= u'Z') ch += 32;
+        const auto file = path.substr(path.rfind(u'\\')+1);
+        if (file == u"ntdll.dll") {
+            const auto code = dos_error(id);
+            return code == 317 ? std::nullopt : system_message(code);
+        }
+        if (file == u"kernel32.dll" || file == u"kernelbase.dll" ||
+            ((file == u"wininet.dll" || file == u"winhttp.dll") && id/1000 == 12)) return system_message(id);
+        return std::nullopt;
+    }
+};
+Va message(Context& x) {
+    return format_message(x.c,CoreOps::memory(x),x.wide(),[&](Va module, unsigned id, unsigned language, unsigned& error) {
+        return MessageTables::find(x,module,id,language,error);
+    });
+}
+
+// The file mapped at an address, as a device path (process, address, name, size).
+template <bool wide> Va mapped_name(Context& x) {
+    try {
+        if (!Dword(kernel(x,"GetProcessId",{x.arg(0)}))) return 0;
+        if (Dword(kernel(x,"GetProcessId",{x.arg(0)})) != Dword(kernel(x,"GetCurrentProcessId",{}))) return x.fail(299);
+        auto path = CoreOps::mapped_file(x,x.arg(1));
+        if (path.empty()) return x.fail(1006); // ERROR_FILE_INVALID, as for private memory
+        path = u"\\Device\\HarddiskVolume1"+path.substr(2);
+        const auto size = x.arg32(3);
+        if (!size) return x.fail(122);
+        const auto copy = [&](const auto& text) -> Va {
+            using Unit = std::remove_cvref_t<decltype(text[0])>;
+            const auto count = std::min<std::size_t>(text.size(),size-1);
+            x.m.write(x.arg(2),text.data(),count*sizeof(Unit));
+            x.m.write(x.arg(2)+count*sizeof(Unit),Unit{});
+            if (count < text.size()) x.c.error(122);
+            return count;
+        };
+        return wide ? copy(path) : copy(utf8(path));
+    } catch (const MemoryFault&) { return x.fail(998); }
+}
 
 std::span<const CoreOps::Entry> CoreOps::base_apps() {
     static constexpr Entry table[]{
@@ -422,12 +576,16 @@ std::span<const CoreOps::Entry> CoreOps::base_apps() {
         {K,"CreateTapePartition",no_tape}, {K,"EraseTape",no_tape}, {K,"GetTapeParameters",no_tape},
         {K,"GetTapePosition",no_tape}, {K,"GetTapeStatus",no_tape}, {K,"PrepareTape",no_tape},
         {K,"SetTapeParameters",no_tape}, {K,"SetTapePosition",no_tape}, {K,"WriteTapemark",no_tape},
+        {K,"FormatMessageA",message}, {K,"FormatMessageW",message},
+        {K,"K32GetMappedFileNameA",mapped_name<false>}, {K,"K32GetMappedFileNameW",mapped_name<true>},
+        {"psapi.dll","GetMappedFileNameA",mapped_name<false>}, {"psapi.dll","GetMappedFileNameW",mapped_name<true>},
         {K,"HeapLock",lock_heap}, {K,"HeapUnlock",unlock_heap},
         {K,"WritePrivateProfileStructA",write_structure<false>}, {K,"WritePrivateProfileStructW",write_structure<true>},
         {K,"GetPrivateProfileStructA",read_structure<false>}, {K,"GetPrivateProfileStructW",read_structure<true>},
         {K,"EnumCalendarInfoA",calendars<false,false>}, {K,"EnumCalendarInfoW",calendars<true,false>},
         {K,"EnumCalendarInfoExA",calendars<false,true>}, {K,"EnumCalendarInfoExW",calendars<true,true>},
         {K,"ConvertDefaultLocale",convert_locale},
+        {K,"SetLocaleInfoA",set_locale<false>}, {K,"SetLocaleInfoW",set_locale<true>},
         {K,"CreateDirectoryExA",directory_like<false>}, {K,"CreateDirectoryExW",directory_like<true>},
         {K,"FatalAppExitA",fatal_exit<false>}, {K,"FatalAppExitW",fatal_exit<true>},
         {K,"SetSystemPowerState",no_power_control},

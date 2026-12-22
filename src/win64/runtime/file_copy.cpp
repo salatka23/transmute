@@ -32,7 +32,7 @@ struct Borrowed {
 } // namespace
 
 void copy_file(Files& files,FileApi& handles,Call& c,bool extended,bool wide,const std::atomic<bool>& stopping) {
-    if (!c.arg(0) || !c.arg(1)) throw FileError(123,"missing copy path");
+    if (!c.arg(0) || !c.arg(1)) throw FileError(3,"missing copy path");
     const auto from=wide ? c.wide(c.arg(0)) : utf16(c.narrow(c.arg(0)));
     const auto to=wide ? c.wide(c.arg(1)) : utf16(c.narrow(c.arg(1)));
     const auto flags=extended ? unsigned(c.arg(5)) : unsigned(c.arg(2))!=0;
