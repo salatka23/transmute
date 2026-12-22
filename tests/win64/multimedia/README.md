@@ -22,6 +22,16 @@ takes the samples in callbacks on a work queue and writes them out. The
 script compares them with the PCM data and with the AAC access units that
 its own MP4 reader finds.
 
+`codecs.py` runs `codecs.c`: Media Foundation's encoders, decoders and
+converters on a tone and a short film. `record.py` runs `record.c`, which
+writes MP4 and WAV files with a sink writer and reads them back with a
+source reader. Both scripts judge the samples by comparing them with what
+went in.
+
+`dsound.py` runs `dsound.c`, which plays known samples through DirectSound
+with other rates, volumes, positions in space and an effect. The script
+computes every frame that must reach the output and compares checksums.
+
 ## Device contract
 
 The runtime exposes one offline output, and no capture, MIDI or mixer
@@ -42,6 +52,11 @@ Float samples are scaled by 32,768, truncated toward zero and saturated
 to the signed 16-bit range. NaN becomes zero. The sink uses the source
 sample rate for position calculations and performs no resampling. The volume
 applies to the samples.
+
+DirectSound mixes the buffers that play into one such stream, 44,100 frames
+a second unless the program sets another format for the primary buffer. A
+buffer at another rate is drawn with straight lines between its samples.
+There is no stream while nothing plays.
 
 Timer periods are balanced per runtime. No audio devices, microphone or host timer settings
 are accessed.

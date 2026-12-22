@@ -22,10 +22,10 @@ Va query_interface(Object& self, Context& x) {
     return self.query(x, x.memory.read<Guid>(id), out);
 }
 Va add_ref(Object& self, Context& x) {
-    return self.outer ? x.invoke(self.outer, 1) : self.add_ref();
+    return self.outer ? x.invoke(self.outer, 1) : self.add_ref(x.arg(0));
 }
 Va release(Object& self, Context& x) {
-    return self.outer ? x.invoke(self.outer, 2) : x.core.release(x, self);
+    return self.outer ? x.invoke(self.outer, 2) : x.core.release(x, self, x.arg(0));
 }
 Va inner_query(Object& self, Context& x) {
     if (!x.arg(2)) return e_pointer;
@@ -106,6 +106,17 @@ Va Object::pointer(const Interface& type) const {
     return 0;
 }
 
+Dword* Object::count(Va face) {
+    const auto index = counter(*faces_[(face - block_) / 8]);
+    return index < 0 ? nullptr : &counts_[index];
+}
+
+Dword Object::add_ref(Va face) {
+    ++references_;
+    auto* own = count(face);
+    return own ? ++*own : references_;
+}
+
 Dword Object::query(Context& x, const Guid& id, Va out) {
     if (!out) return e_pointer;
     x.memory.write(out, Va{});
@@ -116,7 +127,7 @@ Dword Object::query(Context& x, const Guid& id, Va out) {
         if (!match) continue;
         const auto pointer = block_ + 8 * i;
         if (outer && !counts_inner()) x.invoke(outer, 1);
-        else ++references_;
+        else add_ref(pointer);
         x.memory.write(out, pointer);
         return s_ok;
     }
@@ -160,6 +171,15 @@ Dword Core::release(Context& x, Object& object) {
     for (std::size_t i = 0; i < object.faces_.size(); ++i) objects_.erase(object.block_ + 8 * i);
     vm.release(object.block_);
     return 0;
+}
+
+Dword Core::release(Context& x, Object& object, Va face) {
+    auto* own = object.count(face);
+    if (!own) return release(x, object);
+    if (!*own) return 0;
+    const auto left = --*own;
+    release(x, object);
+    return left;
 }
 
 Va Core::vtable(const Interface& type) {
@@ -226,12 +246,12 @@ Dword Context::query(Va object, const Guid& id, Ptr& out) {
 }
 
 void Context::add_ref(Va object) {
-    if (auto* ours = core.find(object); ours && !ours->outer) ours->add_ref();
+    if (auto* ours = core.find(object); ours && !ours->outer) ours->add_ref(object);
     else invoke(object, 1);
 }
 
 void Context::release(Va object) {
-    if (auto* ours = core.find(object); ours && !ours->outer) core.release(*this, *ours);
+    if (auto* ours = core.find(object); ours && !ours->outer) core.release(*this, *ours, object);
     else invoke(object, 2);
 }
 
@@ -244,7 +264,9 @@ void Context::settle() {
 }
 
 Va Context::give(Va out, const std::shared_ptr<Object>& object, const Interface& type) {
-    memory.write(out, object->pointer(type));
+    const auto face = object->pointer(type);
+    if (auto* own = object->count(face)) ++*own;
+    memory.write(out, face);
     return s_ok;
 }
 
@@ -307,11 +329,11 @@ std::span<const std::span<const Export>> export_tables() {
                                    mmio_exports(), mci_exports(), mciwnd_exports(), capture_exports(), dinput_exports(), xinput_exports(),
                                    mf_attribute_exports(), mf_type_exports(), mf_queue_exports(), mf_buffer_exports(), mf_picture_exports(),
                                    mf_transform_exports(), mf_reader_exports(), mf_sink_exports(), mf_writer_exports(), mf_stream_exports(), mf_presentation_exports(), mf_source_exports(), mf_clock_exports(), propsys_exports(),
-                                   dmo_exports(), dxva2_exports()};
+                                   dmo_exports(), dxva2_exports(), dsound_exports()};
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
-    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes(), mf_reader_classes()};
+    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes(), mf_reader_classes(), dsound_classes(), dsound_effect_classes()};
     return tables;
 }
 
@@ -374,7 +396,7 @@ AudioStats Media::audio_statistics() const {
 bool Media::system_library(Name library) {
     constexpr Name names[] = {"msvfw32.dll", "msacm32.dll", "avifil32.dll", "dinput.dll", "dinput8.dll",
                               "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll",
-                              "mfplat.dll", "mf.dll", "mfreadwrite.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll"};
+                              "mfplat.dll", "mf.dll", "mfreadwrite.dll", "mfsrcsnk.dll", "rtworkq.dll", "msdmo.dll", "dxva2.dll", "dsound.dll"};
     return std::ranges::find(names, library) != std::end(names);
 }
 
@@ -392,6 +414,7 @@ void Media::add_classes(Com& com) {
         for (const auto& c : table)
             com.add_aggregate_class(c.id, [this, &c](Call& call, const Guid& iid, Va outer, Va out) {
                 return unsigned(impl_->serve(call, [&](Context& x) -> Va {
+                    if (outer && !c.aggregates) return class_no_aggregation;
                     const auto object = c.create(x);
                     if (!object) return e_out_of_memory;
                     object->outer = outer;

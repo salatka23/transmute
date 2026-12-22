@@ -1,5 +1,5 @@
 // Input, audio-device and shell entry points that games call while starting
-// up, on an offscreen session that has no controllers, sound devices,
+// up, on an offscreen session that has no controllers,
 // digitizers or certificates. Also draws icons that CreateIconFromResource
 // builds from in-memory RT_ICON/RT_CURSOR images and checks every pixel.
 #include "api.h"
@@ -87,11 +87,12 @@ void entry(void) {
         CHECK(add_ref(object) == 2 && release(object) == 1 && release(object) == 0);
     }
 
-    // DirectSound reports that no audio driver exists.
+    // DirectSound plays on the offline output. multimedia/dsound.c listens.
     {
         dsound_create create = (dsound_create)GetProcAddress(dsound, "DirectSoundCreate8");
-        void* sound = (void*)1;
-        CHECK(create && create(0, &sound, 0) == 0x88780078 && !sound);
+        void* sound = 0;
+        CHECK(create && create(0, &sound, 0) == 0 && sound);
+        CHECK(((u32 (*)(void*))(*(void***)sound)[2])(sound) == 0);
     }
 
     // MMCSS task registration round-trips.

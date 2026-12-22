@@ -12,10 +12,8 @@ namespace transmute::win64 {
 
 class Call;
 
-// Device and scheduling DLLs that games use: DirectSound and AVRT.
-// Transmute runs offscreen without a DirectSound driver and reports exactly
-// that: DirectSoundCreate fails with DSERR_NODRIVER. Programs then use their
-// WinMM audio paths.
+// AVRT, the scheduling DLL that games use, and libraries without an
+// implementation of their own.
 class Devices {
 public:
     // Libraries every supported Windows installation provides that the

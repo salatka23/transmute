@@ -116,6 +116,11 @@ public:
     virtual bool counts_inner() const { return false; }
     // Guest bytes right after the last interface, for objects whose layout is public.
     virtual std::size_t data_size() const { return 0; }
+    // DirectSound counts the references of its interfaces apart: the number
+    // of the counter a face uses, below six. The object lives while any is
+    // not zero, and an interface that dropped to zero can be taken up again
+    // until then. Everything else has one count.
+    virtual int counter(const Interface&) const { return -1; }
     // The last reference is gone, but someone may take the object over: true
     // when they did, together with the one reference it has now.
     virtual bool reclaimed(Context&) { return false; }
@@ -127,14 +132,19 @@ public:
     Va unknown() const { return block_ + 8; }
     Dword references() const { return references_; }
     Dword add_ref() { return ++references_; }
+    // Through one interface. Returns what the guest is told.
+    Dword add_ref(Va face);
 
     Dword query(Context& x, const Guid& id, Va out);         // on the object itself
     Va outer{};                                    // the controlling IUnknown of an aggregate
 
 private:
     friend class Core;
+    friend class Context;
+    Dword* count(Va face); // null when there is only the common one
     Va block_{};
     Dword references_{1};
+    std::array<Dword, 6> counts_{}; // by counter()
     std::vector<const Interface*> faces_;
 };
 
@@ -148,6 +158,7 @@ struct Class {
     Guid id;
     // Creates the object; the caller asks it for the wanted interface.
     std::shared_ptr<Object> (*create)(Context&);
+    bool aggregates{true};
 };
 
 // Guest memory owned by the service.
@@ -223,6 +234,8 @@ public:
 
     // Drops one of the object's own references.
     Dword release(Context& x, Object& object);
+    // Drops one that the guest took through an interface.
+    Dword release(Context& x, Object& object, Va face);
 
     std::map<Va, std::function<void(Context&)>> jobs; // bodies of threads not yet running
     Va next_token{0x4d000000};
@@ -348,10 +361,13 @@ std::span<const Export> mf_clock_exports();
 std::span<const Export> propsys_exports();
 std::span<const Export> dmo_exports();
 std::span<const Export> dxva2_exports();
+std::span<const Export> dsound_exports();
 std::span<const Class> avifile_classes();
 std::span<const Class> dinput_classes();
 std::span<const Class> mf_source_classes();
 std::span<const Class> mf_transform_classes();
 std::span<const Class> mf_reader_classes();
+std::span<const Class> dsound_classes();
+std::span<const Class> dsound_effect_classes();
 
 } // namespace transmute::win64::media

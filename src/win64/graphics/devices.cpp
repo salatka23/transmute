@@ -10,17 +10,12 @@ namespace {
 using Name = std::string_view;
 
 constexpr Name extra_libraries[] = {
-    "dsound.dll", "avrt.dll",
+    "avrt.dll",
     // Present on every supported Windows release; used by the games corpus.
     // Their imports bind to traps that report the exact name at first use.
     "usp10.dll", "ktmw32.dll", "dbgeng.dll",
 };
 
-constexpr Name dsound_names[] = {
-    "DirectSoundCreate", "DirectSoundCreate8", "DirectSoundEnumerateA", "DirectSoundEnumerateW",
-    "DirectSoundCaptureCreate", "DirectSoundCaptureCreate8", "DirectSoundCaptureEnumerateA",
-    "DirectSoundCaptureEnumerateW", "DirectSoundFullDuplexCreate",
-};
 constexpr Name avrt_names[] = {
     "AvSetMmThreadCharacteristicsA", "AvSetMmThreadCharacteristicsW", "AvSetMmThreadPriority",
     "AvRevertMmThreadCharacteristics",
@@ -28,8 +23,6 @@ constexpr Name avrt_names[] = {
 template<std::size_t N>
 bool contains(const Name (&set)[N], Name name) { return std::find(std::begin(set),std::end(set),name) != std::end(set); }
 
-constexpr std::uint32_t s_ok = 0, e_invalidarg = 0x80070057;
-constexpr std::uint32_t dserr_nodriver = 0x88780078;
 constexpr unsigned error_invalid_handle = 6, error_invalid_parameter = 87;
 
 } // namespace
@@ -37,11 +30,10 @@ constexpr unsigned error_invalid_handle = 6, error_invalid_parameter = 87;
 bool Devices::system_library(Name library) { return contains(extra_libraries,library); }
 
 bool Devices::owns(Name library) {
-    return library == "dsound.dll" || library == "avrt.dll";
+    return library == "avrt.dll";
 }
 
 bool Devices::exported(Name library, Name name) {
-    if (library == "dsound.dll") return contains(dsound_names,name);
     if (library == "avrt.dll") return contains(avrt_names,name);
     return false;
 }
@@ -64,17 +56,6 @@ std::optional<Va> Devices::dispatch(Name library, Name name, Call& c) {
             if (it == tasks_.end()) return (c.error(error_invalid_handle), Va{0});
             if (name == "AvRevertMmThreadCharacteristics") tasks_.erase(it);
             return 1;
-        }
-        return std::nullopt;
-    }
-    if (library == "dsound.dll") {
-        if (name.starts_with("DirectSoundEnumerate") || name.starts_with("DirectSoundCaptureEnumerate"))
-            return c.arg(0) ? s_ok : e_invalidarg; // no devices: the callback is never called
-        if (name.starts_with("DirectSound")) {
-            const auto out = name == "DirectSoundFullDuplexCreate" ? c.arg(8) : c.arg(1);
-            if (out) c.memory.write<Va>(out,0);
-            if (name == "DirectSoundFullDuplexCreate" && c.arg(9)) c.memory.write<Va>(c.arg(9),0);
-            return dserr_nodriver;
         }
         return std::nullopt;
     }

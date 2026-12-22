@@ -256,6 +256,10 @@ win64_fixture(media_record SOURCE "${media_tests}/record.c" HEADERS "${api_heade
 add_test(NAME win64_m6_media_record COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/record.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_record.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_record PROPERTIES TIMEOUT 240)
+win64_fixture(media_dsound SOURCE "${media_tests}/dsound.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_dsound COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/dsound.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_dsound.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_dsound PROPERTIES TIMEOUT 120)
 
 win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)
