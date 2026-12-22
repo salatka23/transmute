@@ -285,6 +285,8 @@ std::optional<Va> Com::dispatch(std::string_view name, Call& c, Va thread, const
     } catch (const MemoryFault&) { return bad_pointer; }
       catch (const FileError&) { return 0x80040150u; }
     if (name.starts_with("StringFrom")) {
+        // VLC asks for the name of the primary sound device, which has no GUID.
+        if (name == "StringFromGUID2" && !c.arg(0)) return 0;
         const auto text = format(m.read<Guid>(c.arg(0)));
         if (name == "StringFromGUID2") {
             if (static_cast<int>(c.arg(2)) < static_cast<int>(text.size()) || !c.arg(1)) return 0;
