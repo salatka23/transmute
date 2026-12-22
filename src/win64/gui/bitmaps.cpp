@@ -1591,6 +1591,7 @@ struct Bitmaps::Impl {
                 const bool keep_palette = section && !bm.palette.empty();
                 if (!keep_palette && info.depth != 1 && info.depth < 24) info.depth = 32;
                 auto palette = keep_palette ? bm.palette : std::vector<Color>{};
+                if (section && info.depth == 1 && palette.empty()) palette = {0, white}; // from a monochrome bitmap
                 auto id = create(info, nullptr, section ? &c.memory : nullptr);
                 auto& copy = object(id);
                 copy.palette = std::move(palette);
