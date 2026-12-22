@@ -16,3 +16,4 @@ EXPORTS
     GetWindowLongA
     SetWindowLongA
     CallWindowProcA
+    GetClassNameW
