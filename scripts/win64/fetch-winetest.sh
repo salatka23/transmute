@@ -31,15 +31,24 @@ top=artifacts/win64/winetest
 mkdir -p "$top/download" "$top/src" "$top/build" "$top/tools"
 top=$repo/$top
 
-fetch() { # url sha256 file
-    if test -f "$top/download/$3" &&
-       echo "$2  $top/download/$3" | shasum -a 256 -c - >/dev/null 2>&1; then
+fetch() { # sha256 file url [mirror...]
+    sha=$1 file=$2
+    shift 2
+    if test -f "$top/download/$file" &&
+       echo "$sha  $top/download/$file" | shasum -a 256 -c - >/dev/null 2>&1; then
         return
     fi
     stage=$(mktemp "$top/download/partial.XXXXXX")
-    curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$1" -o "$stage"
-    echo "$2  $stage" | shasum -a 256 -c - >/dev/null
-    mv "$stage" "$top/download/$3"
+    for url in "$@"; do
+        if curl -fsSL --retry 2 --connect-timeout 20 --proto '=https' --proto-redir '=https' "$url" -o "$stage" &&
+           echo "$sha  $stage" | shasum -a 256 -c - >/dev/null; then
+            mv "$stage" "$top/download/$file"
+            return
+        fi
+    done
+    rm -f "$stage"
+    echo "cannot fetch $file" >&2
+    return 1
 }
 
 # Pinned LLVM: clang targets x86_64-windows, lld-link links, llvm-dlltool and
@@ -54,8 +63,10 @@ ln -sf "$llvm/llvm-ar" "$shim/llvm-ranlib"
 # GNU Bison for Wine's generated parsers.
 if ! test -x "$top/tools/bin/bison" ||
    ! "$top/tools/bin/bison" --version | grep -q "$bison_version"; then
-    fetch "https://ftp.gnu.org/gnu/bison/bison-$bison_version.tar.xz" "$bison_sha256" \
-        "bison-$bison_version.tar.xz"
+    fetch "$bison_sha256" "bison-$bison_version.tar.xz" \
+        "https://ftpmirror.gnu.org/bison/bison-$bison_version.tar.xz" \
+        "https://mirrors.kernel.org/gnu/bison/bison-$bison_version.tar.xz" \
+        "https://ftp.gnu.org/gnu/bison/bison-$bison_version.tar.xz"
     rm -rf "$top/build/bison"
     mkdir -p "$top/build/bison"
     tar -xJf "$top/download/bison-$bison_version.tar.xz" -C "$top/build/bison"
@@ -74,8 +85,8 @@ if ! test -f "$src/.complete"; then
     *.0) series=$wine_version ;;     # stable releases have their own directory
     *) series=${wine_version%%.*}.x ;;
     esac
-    fetch "https://dl.winehq.org/wine/source/$series/wine-$wine_version.tar.xz" \
-          "$wine_sha256" "wine-$wine_version.tar.xz"
+    fetch "$wine_sha256" "wine-$wine_version.tar.xz" \
+          "https://dl.winehq.org/wine/source/$series/wine-$wine_version.tar.xz"
     rm -rf "$src"
     tar -xJf "$top/download/wine-$wine_version.tar.xz" -C "$top/src"
     touch "$src/.complete"
