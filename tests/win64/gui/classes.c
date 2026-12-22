@@ -145,11 +145,12 @@ static int registration(void) {
         info.old.icon!=cls.icon || info.old.instance!=app || info.old.window_extra!=8 ||
         info.old.class_extra!=16 || !same(info.old.name,W("Alpha Ω")) ||
         info.guard!=0xfedcba9876543210ull) return 5;
-    query.size=sizeof(query)-1;
-    if (GetClassInfoExW(app,ID(atom),&query) || GetLastError()!=87) return 6;
+    query.size=sizeof(query)-1; // Windows neither checks nor sets the size
+    if (GetClassInfoExW(app,ID(atom),&query)!=atom || query.size!=sizeof(query)-1) return 6;
+    if (GetClassInfoExW(app,ID(atom),0) || GetLastError()!=998) return 6;
     query.size=sizeof(query);
     if (!GetClassInfoExA(app,"ALPHA Ω",&query) || query.size!=sizeof(query) ||
-        query.style!=3 || query.proc!=first || query.small_icon!=cls.small_icon ||
+        query.style!=3 || (u64)query.proc>>16!=0xffff || query.small_icon!=cls.small_icon ||
         !narrow(query.name,"Alpha Ω")) return 7;
     if (GetClassInfoExW(other,ID(atom),&query) || GetLastError()!=1411 ||
         UnregisterClassW(ID(atom),other) || GetLastError()!=1411) return 8;
@@ -247,7 +248,7 @@ static int races(void) {
 
 u32 entry(void) {
     app=GetModuleHandleW(0);
-    other=GetModuleHandleW(W("user32.dll"));
+    other=GetModuleHandleW(W("kernel32.dll"));
     if (!app || !other || app==other) return 28;
     int code=registration();
     if (!code) code=lifetimes();

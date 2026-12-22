@@ -54,6 +54,10 @@ public:
         return thread_ ? memory.read<unsigned>(thread_->cpu.gs_base + 0x48) : 1;
     }
 
+    Va image_base() const { // PEB.ImageBaseAddress
+        return thread_ ? memory.read<Va>(memory.read<Va>(thread_->cpu.gs_base + 0x60) + 0x10) : 0;
+    }
+
     Va arg(unsigned index) const {
         if (thread_) return thread_->argument(index);
         if (index >= arguments_.size()) throw std::out_of_range("missing service argument");

@@ -234,7 +234,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         ldr_link(modules_.at(base));
         ldr_initialized(modules_.at(base));
         native_resources(base,name);
-        gui_.library_loaded(name);
+        gui_.library_loaded(name,base);
         link(modules_.at(base));
         return base;
     }
