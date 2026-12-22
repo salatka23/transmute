@@ -217,10 +217,6 @@ EVENTS = {
     # First-run question box, which a 500 ms timer opens over the main window.
     # Naming it keeps a fast start from closing the main window before it.
     "keepassxc": 'title="Check for updates on startup?" close\nmain close\n',
-    # Qt shows the warnings logged during startup in a box after the main
-    # window appears. The NetworkListManager class is still missing; once
-    # it exists this becomes a single close.
-    "sqlitebrowser": "main close\nmain close\n",
     # Tray programs: closing the window (Everything) leaves them running; the
     # user leaves through the icon's menu.
     "everything": "main close\ntray menu\nclass=#32768 command 40006\n",
@@ -238,6 +234,9 @@ FIRST_RUN_EVENTS = {
     # No buttons, so closing it does nothing (as on Windows). Answer No (7).
     "mpchc": "class=#32770 command 7\nmain close\n",
     "mpchc-play": "class=#32770 command 7\n",
+    # The licence and the introduction, each in a dialog of its own, then the
+    # main window.
+    "virtualdub": "class=#32770 close\nclass=#32770 close\nmain close\n",
     # The Welcome window, then the main window.
     "qview": 'title="Welcome" close\ntitle="qView" close\n',
     # The first-start setup window, then the configuration window.
