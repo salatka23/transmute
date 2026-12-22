@@ -18,6 +18,7 @@
 #include "win64/gui/updown.hpp"
 #include "win64/gui/rebar.hpp"
 #include "win64/gui/combo.hpp"
+#include "win64/gui/control.hpp"
 #include "win64/gui/buttons.hpp"
 #include "win64/gui/classes.hpp"
 #include "win64/gui/tooltips.hpp"
@@ -258,6 +259,8 @@ struct Window {
     std::unique_ptr<controls::Rebar> rebar;
     std::shared_ptr<controls::Combo> combo;
     std::unique_ptr<richedit::Control> rich;
+    std::unique_ptr<controls::Control> custom; // the classes of controls.cpp
+    std::unique_ptr<Staging> kept;             // guest copy of data it returned
     // The built-in class whose procedure runs this window: its own class,
     // or the one that a guest superclass passes its messages on to.
     Word control{};
@@ -2265,6 +2268,203 @@ struct Gui::Impl {
         }
     }
 
+    // Ask the parent of a control for its colours with WM_CTLCOLOR*.
+    controls::Host::Colors control_colors(Call& c, const Hwnd& win, Word message) {
+        const Color ground = desktop::color(message == 0x133 || message == 0x134 ? 5 : message == 0x137 ? 0 : 15);
+        controls::Host::Colors result{desktop::color(8), ground, ground};
+        auto parent = window(win->above());
+        if (!parent || parent->destroying) return result;
+        const auto dc = acquire(c, win, false);
+        const auto brush = send(c, parent, message, dc, win->hwnd);
+        const auto it = dcs.find(dc);
+        if (it == dcs.end()) return result;
+        if (brush) {
+            result.ink = it->second.ink;
+            result.paper = it->second.background;
+            if (brush == gdi::stock + 18) result.ground = it->second.drawing.brush_color;
+            else if (brush <= desktop::color_count) result.ground = desktop::color(unsigned(brush - 1));
+            else if (brush >= desktop::brush_base && brush < desktop::brush_base + desktop::color_count)
+                result.ground = desktop::color(unsigned(brush - desktop::brush_base));
+            else if (auto color = brushes.find(brush); color != brushes.end() && brush != gdi::stock + 5)
+                result.ground = color->second;
+        }
+        dcs.erase(it);
+        return result;
+    }
+
+    // The window side of the classes in controls.cpp.
+    struct ControlHost final : controls::Host {
+        Impl& g;
+        const Hwnd win;
+        ControlHost(Impl& gui, Call& call, const Hwnd& window) : Host(call, window->hwnd), g(gui), win(window) {}
+
+        bool gone() const override { return win->destroying; }
+        Word style() const override { return win->style; }
+        Rect area() const override { return win->area; }
+        bool enabled() override { return g.enabled(win); }
+        bool focused() override {
+            for (auto w = g.window(g.input_of(win).focus); w; w = g.window(w->parent)) if (w == win) return true;
+            return false;
+        }
+        Va instance() const override { return win->instance; }
+        offscreen::Surface& canvas() override { return *win->surface; }
+        offscreen::Style font() override {
+            return g.fonts.contains(win->control_font) ? gdi::style(g.fonts.at(win->control_font)) : offscreen::Style{};
+        }
+        Va font_handle() override { return win->control_font; }
+        bool held(Word key) override { return g.keyboard.keys[key & 0xff] & 128; }
+        Colors colors(Word message) override { return g.control_colors(c, win, message); }
+
+        Va notify(int code, void* record, std::size_t bytes) override {
+            auto parent = g.window(win->above());
+            if (!parent || parent->destroying) return 0;
+            struct Header { Va hwnd, id; int code; Word pad; } header{win->hwnd, win->menu, code, 0};
+            Scratch page(c.memory, sizeof header + bytes);
+            c.memory.write(page.address, header);
+            if (bytes) c.memory.write(page.address + sizeof header, record, bytes);
+            const auto result = g.send(c, parent, 0x4e, win->menu, page.address);
+            if (bytes) c.memory.read(page.address + sizeof header, record, bytes);
+            return result;
+        }
+        void command(Word code) override { g.notify(c, win, code); }
+        Va parent(Word message, Va w, Va l) override {
+            auto target = g.window(win->above());
+            return target && !target->destroying ? g.send(c, target, message, w, l) : 0;
+        }
+        Va send(Va to, Word message, Va w, Va l) override {
+            auto target = g.window(to);
+            return target && !target->destroying ? g.send(c, target, message, w, l) : 0;
+        }
+        Va create(std::u16string_view klass, Word style, Word extended, Rect at, Va id, std::u16string_view title) override {
+            g.common_controls |= 0xffff; // comctl32 is in use
+            Constructing building(g.constructing);
+            const std::u16string name(klass), text(title);
+            Scratch page(c.memory, 2 * (name.size() + text.size() + 2));
+            c.memory.write(page.address, name.c_str(), 2 * (name.size() + 1));
+            const auto label = page.address + 2 * (name.size() + 1);
+            c.memory.write(label, text.c_str(), 2 * (text.size() + 1));
+            return g.create_window(c, CreateInfo{0, win->instance, id, win->hwnd, at.bottom - at.top, at.right - at.left,
+                                                 at.top, at.left, style, 0, label, page.address, extended});
+        }
+        void place(Va child, Rect at) override {
+            auto target = g.window(child);
+            if (!target || target->destroying) return;
+            if (auto parent = g.window(target->parent)) {
+                const auto base = g.screen_rect(parent);
+                at = shifted(at, -base.left, -base.top);
+            }
+            g.position(c, target, {child, 0, at.left, at.top, at.right - at.left, at.bottom - at.top, 0x14}); // NOZORDER | NOACTIVATE
+        }
+        void resize(int width, int height) override {
+            const auto& outer = win->outer;
+            g.position(c, win, {win->hwnd, 0, 0, 0, outer.right - outer.left - win->area.right + width,
+                                outer.bottom - outer.top - win->area.bottom + height, 0x16});
+        }
+        void adopt(Va child) override {
+            if (auto target = g.window(child); target && target->parent != win->hwnd) g.reparent(c, target, win->hwnd);
+        }
+        void show(Va window, bool visible) override {
+            if (auto target = g.window(window)) g.display(c, target, visible ? 8 : 0); // SW_SHOWNA, SW_HIDE
+        }
+        void destroy(Va window) override {
+            if (auto target = g.window(window)) g.remove(c, target);
+        }
+        Rect on_screen(Va window) override {
+            auto target = g.window(window);
+            return target ? g.screen_rect(target) : Rect{};
+        }
+        std::u16string text(Va window) override {
+            auto target = g.window(window);
+            if (!target) return {};
+            if (target == win) return win->title;
+            const auto length = std::min<Va>(g.send(c, target, text_length), 1 << 16);
+            Scratch page(c.memory, 2 * (length + 1));
+            const auto n = std::min(g.send(c, target, get_text, length + 1, page.address), length);
+            std::u16string result(n, 0);
+            if (n) c.memory.read(page.address, result.data(), 2 * n);
+            return result;
+        }
+        void set_text(Va window, std::u16string_view text) override {
+            auto target = g.window(window);
+            if (!target) return;
+            const std::u16string copy(text);
+            Scratch page(c.memory, 2 * (copy.size() + 1));
+            c.memory.write(page.address, copy.c_str(), 2 * (copy.size() + 1));
+            g.send(c, target, 0x0c, 0, page.address);
+        }
+        void invalidate() override { if (!win->destroying) win->invalidate(win->area, false); }
+        void update() override { if (!win->destroying) g.update(c, win, true); }
+        void focus(Va window) override { g.set_focus(c, window); }
+        void capture(bool on) override {
+            if (on) g.set_capture(c, win->hwnd);
+            else if (g.captured(win)) g.set_capture(c, 0);
+        }
+        void timer(Va id, Word interval) override {
+            g.timers.kill(win->hwnd, id, win->thread_id);
+            if (interval) g.timers.set(win->hwnd, id, interval, 0, win->thread_id);
+        }
+        void cursor(Word id) override {
+            const auto shape = g.toolbar_image(c, "LoadCursorW", {0, id});
+            g.toolbar_image(c, "SetCursor", {shape});
+        }
+        Va open_dc() override { return g.acquire(c, win, false); }
+        void close_dc(Va dc) override { g.dcs.erase(dc); }
+        std::vector<std::uint8_t> resource(Va module, Va name, std::u16string_view type, bool wide) override {
+            if (!g.resources) { c.error(1814); return {}; }
+            const std::u16string kind(type);
+            Scratch page(c.memory, 512);
+            c.memory.write(page.address, kind.c_str(), 2 * (kind.size() + 1));
+            if (!wide && name > 0xffff) { // the two names of one call share an encoding
+                const auto text = acp::decode(c.narrow(name, 127));
+                c.memory.write(page.address + 256, text.c_str(), 2 * (text.size() + 1));
+                name = page.address + 256;
+            }
+            auto api = [&](std::string_view operation, std::initializer_list<Va> args) {
+                Call request(c.memory, {args.begin(), args.size()});
+                const auto value = g.resources->dispatch(operation, request).value();
+                if (!value) c.error(request.error() ? request.error() : 1814);
+                return value;
+            };
+            const auto token = api("FindResourceW", {module, name, page.address});
+            if (!token) return {};
+            const auto size = api("SizeofResource", {module, token}), loaded = api("LoadResource", {module, token});
+            const auto data = loaded ? api("LockResource", {loaded}) : 0;
+            if (!data || !size || size > 64u << 20) return {};
+            std::vector<std::uint8_t> bytes(size);
+            c.memory.read(data, bytes.data(), size);
+            return bytes;
+        }
+        std::vector<std::uint8_t> file(std::u16string_view path) override {
+            if (!g.files) return {};
+            try {
+                const auto source = g.files->open(path, 0x80000000, 1, 3); // GENERIC_READ, share read, OPEN_EXISTING
+                std::vector<std::uint8_t> bytes(std::min<std::uint64_t>(source->size(), 64u << 20));
+                bytes.resize(source->read_at(bytes.data(), bytes.size(), 0));
+                return bytes;
+            } catch (const FileError& e) { c.error(e.code); return {}; }
+        }
+        Va keep(const void* data, std::size_t bytes) override {
+            win->kept.reset();
+            win->kept = std::make_unique<Staging>(c.memory, bytes);
+            if (data) c.memory.write(win->kept->address, data, bytes);
+            return win->kept->address;
+        }
+    };
+
+    std::optional<Va> custom_control(Call& c, const Hwnd& win, Word id, Va first, Va second) {
+        ControlHost host(*this, c, win);
+        const auto control = win->custom.get();
+        if (id == paint) {
+            win->dirty.clear();
+            win->erase = false;
+            control->draw(host);
+            ++stats.paints;
+            return 0;
+        }
+        if (id >= 0x200 && id <= 0x20d && !enabled(win)) return 0;
+        return control->message(host, id, first, second);
+    }
+
     void layout_combo(Call& c,const Hwnd& outer) {
         auto& model=*outer->combo;
         auto inner=window(model.inner);
@@ -2758,6 +2958,10 @@ struct Gui::Impl {
         if (win->dialog) return dialog_proc(c, win, id, first, second);
         if (win->mdi) return mdi_message(c, win, id, first, second);
         if (win->rich) return rich_message(c, win, id, first, second);
+        if (win->custom) {
+            if (auto result = custom_control(c, win, id, first, second)) return *result;
+            if (win->destroying && id != destroy && id != nc_destroy) return 0;
+        }
         if (id == 0x30) {
             win->control_font = first;
             if (second) win->invalidate(win->area, true);
@@ -3032,6 +3236,10 @@ struct Gui::Impl {
                     finish_label(c,parent,false);
                 return 0;
             }
+        }
+        if ((id == 0x100 || id == 0x102) && parent && parent->custom && !parent->destroying) {
+            ControlHost host(*this, c, parent);
+            if (parent->custom->child_key(host, win->hwnd, id, first) || win->destroying) return 0;
         }
         switch (id) {
         case nc_create: return 1;
@@ -3611,6 +3819,10 @@ struct Gui::Impl {
             }
             if (atom == 0x85) win->combo->inner = win->hwnd;
             break;
+        case controls::trackbar_atom: case controls::link_atom: case controls::hotkey_atom: case controls::animate_atom:
+        case controls::address_atom: case controls::pager_atom: case controls::month_atom: case controls::date_atom:
+            win->custom = controls::make_control(atom);
+            break;
         case 0x83: win->list_box = std::make_unique<controls::ListBox>(win->style); break;
         case 0x81: {
             auto& edit = win->edit.emplace();
@@ -3677,7 +3889,12 @@ struct Gui::Impl {
         try {
             bound=class_table.bind(c,info.klass,info.instance,wide,common_controls);
             if (info.title>0xffff) title=window_classes::text(c,info.title,wide,32767);
-        } catch (const window_classes::Invalid& e) { return fail(c,e.code); }
+        } catch (const window_classes::Invalid& e) {
+            if (e.code==1407 && logs_dialogs())
+                std::fprintf(stderr,"window class not registered: %s\n",info.klass<=0xffff ?
+                    std::to_string(info.klass).c_str() : utf8(window_classes::text(c,info.klass,wide,256)).c_str());
+            return fail(c,e.code);
+        }
         catch (const MemoryFault&) { return fail(c,998); }
         catch (const FileError& e) { return fail(c,e.code); }
         // CREATESTRUCT strings follow the encoding of the registered class
@@ -8045,6 +8262,14 @@ struct Gui::Impl {
             return 0;
         }
         case 0x2e: case 0x2f: return Va(-1); // WM_VKEYTOITEM, WM_CHARTOITEM
+        case 0x132: case 0x133: case 0x134: case 0x135: case 0x136: case 0x137: case 0x138: { // WM_CTLCOLOR*
+            const Word index = id == 0x133 || id == 0x134 ? 5 : id == 0x137 ? 0 : 15; // COLOR_WINDOW, COLOR_BTNFACE
+            if (auto dc = dcs.find(first); dc != dcs.end()) {
+                dc->second.ink = desktop::color(8);
+                dc->second.background = desktop::color(index);
+            }
+            return desktop::brush_base + index;
+        }
         case erase_background: return fill(first,win->area,class_table.background(win->registration));
         case set_text:
             win->title = !second ? std::u16string{} : ansi ? acp::decode(c.narrow(second)) : c.wide(second);
@@ -8069,17 +8294,26 @@ struct Gui::Impl {
         };
         switch (index) {
         case -21: field(win->user); break;
-        case -20:
-            field(win->extended);
-            if (write) win->extended = window_edge(win->extended, win->style);
-            break;
-        case -16:
-            field(win->style);
-            if (write) {
+        case -20: case -16: {
+            auto& target = index == -16 ? win->style : win->extended;
+            old = target;
+            if (!write) break;
+            // WM_STYLECHANGING may correct the new styles.
+            Scratch page(c.memory);
+            const std::array<Word, 2> change{target, Word(value)};
+            c.memory.write(page.address, change);
+            send(c, win, 0x7c, Va(std::int64_t(index)), page.address);
+            if (win->destroying) return Word(old);
+            target = c.memory.read<Word>(page.address + 4);
+            if (index == -16) {
                 if ((win->style & (child_style | 0x80000000u)) != child_style) win->style |= 0x04000000; // WS_CLIPSIBLINGS
-                win->extended = window_edge(win->extended, win->style);
             }
+            win->extended = window_edge(win->extended, win->style);
+            c.memory.write(page.address, change[0]);
+            c.memory.write(page.address + 4, target);
+            send(c, win, 0x7d, Va(std::int64_t(index)), page.address);
             break;
+        }
         case -12: field(win->menu); break;
         case -8:
             old = win->above();
@@ -9403,7 +9637,13 @@ void Gui::show_window(bool enabled, std::shared_ptr<presentation::Endpoint> endp
 void Gui::library_loaded(std::string_view library, Va base) {
     Impl::Guard guard(impl_->user);
     if (library == "user32.dll") impl_->class_table.user_module = base;
-    if (library == "comctl32.dll") impl_->class_table.common_module = base;
+    if (library == "comctl32.dll") {
+        // Version 6 registers every class; InitCommonControlsEx is optional.
+        impl_->class_table.common_module = base;
+        impl_->common_controls |= 0xffff;
+    }
+    // On Windows these import comctl32.
+    if (library == "shell32.dll" || library == "comdlg32.dll") impl_->common_controls |= 0xffff;
     impl_->common_controls |= richedit::library_classes(library);
 }
 

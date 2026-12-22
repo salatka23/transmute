@@ -1,0 +1,14 @@
+LIBRARY USER32.dll
+EXPORTS
+    RegisterClassW
+    CreateWindowExW
+    DestroyWindow
+    DefWindowProcW
+    SendMessageW
+    SetWindowLongPtrW
+    GetWindowLongPtrW
+    GetWindowTextW
+    SetFocus
+    GetFocus
+    IsWindow
+    UpdateWindow

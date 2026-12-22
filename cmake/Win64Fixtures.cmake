@@ -727,6 +727,12 @@ win64_fixture(timer_faults SOURCE "${gui_tests}/timer_faults.c" SUBSYSTEM window
 add_test(NAME win64_gui_timer_faults COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/timer_faults.exe" "${CMAKE_CURRENT_BINARY_DIR}" "timer faults OK")
 set_tests_properties(win64_gui_activation win64_gui_timer_faults PROPERTIES TIMEOUT 90)
+win64_import_library(common_classes_user32 "${gui_tests}")
+win64_fixture(common_classes SOURCE "${gui_tests}/common_classes.c" SUBSYSTEM windows
+    LIBS "${kernel_lib}" "${guest_dir}/common_classes_user32.lib" "${guest_dir}/comctl32.lib" HEADERS "${api_header}")
+add_test(NAME win64_gui_common_classes COMMAND "${Python3_EXECUTABLE}" -B "${gui_tests}/surface.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/common_classes.exe" "${CMAKE_CURRENT_BINARY_DIR}" "common classes OK")
+set_tests_properties(win64_gui_common_classes PROPERTIES TIMEOUT 90)
 win64_fixture(listview SOURCE "${gui_tests}/listview.c" SUBSYSTEM windows
     LIBS "${kernel_lib}" "${guest_dir}/user32.lib" "${guest_dir}/gdi32.lib" "${guest_dir}/comctl32.lib"
     HEADERS "${api_header}")

@@ -115,6 +115,10 @@ void composition_and_input() {
     app.fill(lower,0xff504030);
     app.fill(upper,0xff706050);
     app.fill(grandchild,0xff908070);
+    // A new child window goes to the back of the z-order until it is raised.
+    app.next();
+    check(out.pixel(5,4)==0xff504030,"older sibling above a new child window");
+    check(app("SetWindowPos",{upper,0,0,0,0,0,0x13})!=0,"raise child window");
     app.next();
     check(out.root==root && out.title==u"Owned \u03a9" && out.width==12 && out.height==10,"mirror metadata");
     for (unsigned y=0;y<10;++y) for (unsigned x=0;x<12;++x) {
@@ -144,7 +148,7 @@ void composition_and_input() {
           app.memory.read<int>(address+260)==207,"guest-only cursor position");
     app("ReleaseCapture",{});
     const auto button=app("CreateWindowExW",{0,0x80,0,0x50000003,1,1,6,4,root,99,0,0});
-    check(button!=0,"create guest check button");
+    check(button!=0 && app("SetWindowPos",{button,0,0,0,0,0,0x13}),"create guest check button");
     out.pending={{root,Kind::Down,3,2,0},{root,Kind::Up,3,2,0}};
     ev=app.next();
     check(ev.hwnd==button && ev.id==0x201,"button press target");

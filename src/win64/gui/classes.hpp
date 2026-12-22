@@ -33,6 +33,9 @@ inline constexpr Standard standard_classes[]{
     {0x96,u"ReBarWindow32",0x400}, {0x97,u"ComboBoxEx32",0x200},
     {0x98,u"SysTreeView32",2}, {0x99,u"msctls_progress32",0x20},
     {0x9a,u"MDIClient"}, {0x9b,u"msctls_updown32",0x10},
+    {0xa0,u"msctls_trackbar32",4}, {0xa1,u"SysLink",0x8000}, {0xa2,u"msctls_hotkey32",0x40},
+    {0xa3,u"SysAnimate32",0x80}, {0xa4,u"SysIPAddress32",0x800}, {0xa5,u"SysPager",0x1000},
+    {0xa6,u"SysMonthCal32",0x100}, {0xa7,u"SysDateTimePick32",0x100},
     // RichEdit classes appear once riched20/msftedit/riched32 load.
     {0x9c,u"RichEdit20W",0x10000}, {0x9d,u"RichEdit20A",0x10000},
     {0x9e,u"RICHEDIT50W",0x20000}, {0x9f,u"RichEdit",0x40000}
