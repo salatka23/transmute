@@ -85,8 +85,10 @@ using Members = std::vector<std::shared_ptr<Member>>;
 
 struct Event { Dword code; Va first, second; };
 
+Dword thread_id(Context& x) { return Dword(x.kernel("GetCurrentThreadId")); }
+
 // A change to the running state that waits for the filters to be ready.
-struct Pending { bool cancelled{}, stops{}; Va thread{}; };
+struct Pending { bool cancelled{}, stops{}; Va thread{}; Dword worker{}; };
 
 // A search for a way from a pin.
 struct Search {
@@ -106,6 +108,7 @@ struct Graph : Object, Positioned {
     unsigned version{};
     State state{};
     std::shared_ptr<Pending> pending;
+    std::shared_ptr<Pending> acting; // the one whose thread is calling the filters now
 
     Ptr clock;
     bool clock_chosen{};
@@ -549,10 +552,22 @@ struct Graph : Object, Positioned {
         return result;
     }
     void cancel(Context& x) {
-        const auto p = std::exchange(pending, nullptr);
-        if (!p) return;
-        p->cancelled = true;
-        x.close(p->thread);
+        if (const auto p = std::exchange(pending, nullptr)) {
+            p->cancelled = true;
+            x.close(p->thread);
+        }
+        wait_for_worker(x);
+    }
+    // Filters must not be started any more once they are told something else.
+    void wait_for_worker(Context& x) {
+        const auto a = acting;
+        if (!a || a->worker == thread_id(x)) return;
+        Scratch message(x, 48);
+        while (acting == a) {
+            // A filter that shows its window may need this thread to answer.
+            x.user("PeekMessageW", message, 0, 0, 0, 0x400000); // PM_NOREMOVE | PM_QS_SENDMESSAGE
+            if (acting == a) x.sleep(1);
+        }
     }
     void leave_running(Context& x) {
         if (state == State::running && !pending) if (const auto t = now(x)) elapsed = std::max<Time>(0, *t - start);
@@ -610,15 +625,14 @@ struct Graph : Object, Positioned {
         p->stops = stops;
         // The graph waits for this in closing, so it is there.
         p->thread = x.spawn([this, p, keep = shared_from_this()](Context& c) {
+            p->worker = thread_id(c);
             while (!p->cancelled && settled(c, State::paused) == s_intermediate) c.sleep(5);
             if (p->cancelled) return;
-            if (p->stops) {
-                pending.reset();
-                stop_all(c);
-            } else {
-                pending.reset();
-                start_all(c);
-            }
+            pending.reset();
+            acting = p;
+            if (p->stops) stop_all(c);
+            else start_all(c);
+            acting.reset();
             c.close(p->thread);
         });
     }
@@ -1093,6 +1107,7 @@ struct Graph : Object, Positioned {
             x.wait(p->thread, infinite);
             x.close(p->thread);
         }
+        wait_for_worker(x);
         window = {};
         if (state != State::stopped) {
             state = State::stopped;
