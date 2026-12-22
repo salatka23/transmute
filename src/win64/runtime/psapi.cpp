@@ -75,6 +75,7 @@ Va Runtime::process_status(Name name,Call& c) try {
         const Dword flags=query ? Dword(c.arg(1)) : 1;
         const Va length=query ? c.arg(3) : 0;
         if (flags>1 || (query && !length)) throw FileError(87,"invalid image query");
+        if (name.ends_with('A') && query && !c.arg(2)) throw FileError(87,"no buffer for an image name");
         if (flags) path=u"\\Device\\HarddiskVolume1\\"+path.substr(3);
         const auto capacity=query ? memory_.read<Dword>(length) : Dword(c.arg(2));
         return copy_name(c,name,c.arg(query ? 2 : 1),capacity,std::move(path),false,length);

@@ -288,7 +288,18 @@ std::span<const CoreOps::Entry> CoreOps::nt_files() {
         {T,"NtQueryInformationByName",file_by_name}, {T,"NtDeleteFile",delete_file},
         {T,"NtQueryEaFile",query_ea}, {T,"NtSetEaFile",set_ea},
         {T,"NtQueryQuotaInformationFile",quota}, {T,"NtSetQuotaInformationFile",quota},
-        {T,"NtSetVolumeInformationFile",set_volume}, {T,"NtFsControlFile",control_file},
+        {T,"NtSetVolumeInformationFile",set_volume}, {T,"NtFsControlFile",[](Context& x) -> Va {
+            if (x.arg32(5) != 0x110008 || !NamedPipes::owns(x.arg(0))) return control_file(x);
+            return native(x,[&]() -> Va { // FSCTL_PIPE_LISTEN
+                const auto event = x.arg(1), block = x.arg(4);
+                NamedPipes::Io io{NamedPipes::Io::listen,x.arg(0),0,0,block};
+                x.m.check_write(block,16);
+                if (event && !(io.signal = x.r.threads_.io_event(event))) return nt::invalid_handle;
+                if (x.arg(2)) io.routine = x.r.threads_.native_apc(x.arg(2),x.arg(3),block);
+                else io.port = x.arg(3) != 0;
+                return *x.r.process_.pipe_io(x.c,io);
+            });
+        }},
         {K,"CancelSynchronousIo",cancel_synchronous},
         {T,"NtCancelIoFile",cancel_io}, {T,"NtCancelIoFileEx",cancel_io}, {T,"NtCancelSynchronousIoFile",cancel_io},
         {T,"NtLockVirtualMemory",lock_memory}, {T,"NtUnlockVirtualMemory",lock_memory},

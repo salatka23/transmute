@@ -461,6 +461,7 @@ std::span<const CoreOps::Entry> CoreOps::child_control() {
             {
                 std::shared_lock lock(r.addresses_mutex_);
                 for (const auto& [address,entry] : r.services_) {
+                    if (address >= service_base+Runtime::second_address) break;
                     push(out,address);
                     push(out,std::uint8_t(entry.unavailable));
                     push(out,std::string_view(entry.library));
@@ -637,8 +638,8 @@ std::span<const CoreOps::Entry> CoreOps::child_control() {
     };
 
     static constexpr Entry entries[]{
-        {K,"ReadProcessMemory",[](Context& x) { return guarded(x,[&] { return finish(x,read(x)); }); }},
-        {K,"WriteProcessMemory",[](Context& x) { return guarded(x,[&] { return finish(x,write(x,true)); }); }},
+        {K,"ReadProcessMemory",[](Context& x) { return guarded(x,[&] { put<Va>(x,x.arg(4),0); return finish(x,read(x)); }); }},
+        {K,"WriteProcessMemory",[](Context& x) { return guarded(x,[&] { put<Va>(x,x.arg(4),0); return finish(x,write(x,true)); }); }},
         {T,"NtReadVirtualMemory",[](Context& x) { return native_copy(x,[&] { return read(x); }); }},
         {T,"NtWriteVirtualMemory",[](Context& x) { return native_copy(x,[&] { return write(x,false); }); }},
         {K,"VirtualAllocEx",[](Context& x) { return guarded(x,[&]() -> Va {

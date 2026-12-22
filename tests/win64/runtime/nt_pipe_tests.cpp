@@ -129,9 +129,12 @@ void directions() {
     check(p.create(2,2,0x20,read_only|4)==0,"inbound server");
     const auto server=p.token();
     check(p.create(2,1,0x20,write_only)==denied,"mixed instance direction");
-    check(p.create(3,2,0x20,read_only|4)==denied,"mixed instance limits");
+    // Only the direction must be the same; the first limit holds for all.
+    check(p.create(3,2,0x20,read_only|4)==0,"mixed instance limits");
+    p.close(p.token());
     p.m.write(timeout,std::int64_t{-800000});
-    check(p.create(2,2,0x20,read_only|4)==denied,"mixed timeouts");
+    check(p.create(2,2,0x20,read_only|4)==0,"mixed timeouts");
+    p.close(p.token());
     p.m.write(timeout,std::int64_t{-500000});
     check(p.create(2,2,0x20,read_only|4)==0,"second server");
     const auto other=p.token();
@@ -168,14 +171,15 @@ void messages() {
     Process p;
     check(!p.create(2,3,0x20,duplex,1,0),"message pipe");
     const auto server=p.token();
-    check(p.create(2,3,0x20,duplex,0)==denied,"instances of one pipe share its type");
+    check(!p.create(2,3,0x20,duplex,0),"instances of one pipe may differ in type");
+    p.close(p.token());
     check(!p.open(),"message client");
     const auto client=p.token();
     // The client starts in byte mode and reads across boundaries.
     write(p,server,"one");
     write(p,server,"two2");
     check(p("PeekNamedPipe",{client,data+0x100,64,data+0x90,data+0x94,data+0x98}) &&
-          p.m.read<unsigned>(data+0x90)==7 && p.m.read<unsigned>(data+0x94)==7,"byte-mode peek");
+          p.m.read<unsigned>(data+0x90)==3 && p.m.read<unsigned>(data+0x94)==7,"a peek sees one message");
     check(read(p,client,64)==std::pair<std::string,unsigned>{"onetwo2",0},"byte reads join messages");
     p.m.write(data+0xa0,2u);
     check(p("SetNamedPipeHandleState",{client,data+0xa0,0,0}) &&
@@ -183,7 +187,7 @@ void messages() {
     write(p,server,"first message");
     write(p,server,"");
     write(p,server,"last");
-    check(!p("PeekNamedPipe",{client,data+0x100,5,data+0x90,data+0x94,data+0x98}) && p.last==234 &&
+    check(p("PeekNamedPipe",{client,data+0x100,5,data+0x90,data+0x94,data+0x98}) &&
           p.m.read<unsigned>(data+0x90)==5 && p.m.read<unsigned>(data+0x94)==17 && p.m.read<unsigned>(data+0x98)==8,
           "message peek");
     check(read(p,client,5)==std::pair<std::string,unsigned>{"first",234},"long message");
@@ -211,6 +215,10 @@ void processes() {
     check(read(b,client,64)==std::pair<std::string,unsigned>{"back",0},"bytes in the other direction");
     check(a("DisconnectNamedPipe",{server}) && !b("WriteFile",{client,data,4,data+0x80,0}),"disconnect reaches the client");
     b.close(client);
+    check(b.open()==no_listener,"nobody listens after a disconnect");
+    a.m.write(data+0xa0,1u); // PIPE_NOWAIT
+    check(a("SetNamedPipeHandleState",{server,data+0xa0,0,0}) && !a("ConnectNamedPipe",{server,0}) && a.last==536,
+          "listening again");
     check(!b.open(),"second client");
     b.close(b.token());
     a.close(server);

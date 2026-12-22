@@ -3,6 +3,7 @@
 #include "win64/engine.hpp"
 #include "win64/child_report.hpp"
 #include "win64/host/darwin/shared.hpp"
+#include "win64/runtime/named_pipes.hpp"
 #include "win64/runtime/wait_source.hpp"
 
 #include <array>
@@ -79,7 +80,7 @@ public:
     Va import_handle(Transfer& from, std::uint32_t access, std::uint32_t flags, Va exact = 0);
     std::vector<Va> inheritable() const;
     // What a child inherits: the inheritable handles, or those among `only`.
-    using Inheritance = std::function<std::vector<darwin::Inherited>(const std::vector<Va>* only)>;
+    using Inheritance = std::function<std::vector<darwin::Inherited>(const std::vector<Va>* only, bool any)>;
     void bind_inheritance(Inheritance inheritance);
     // NtQueryInformationProcess on a handle from this table. Returns the
     // NTSTATUS for a child; nullopt when the handle names this process.
@@ -104,6 +105,7 @@ public:
     Va insert_job(const std::shared_ptr<void>& job, const std::u16string& path, std::uint32_t access, std::uint32_t flags);
     std::shared_ptr<void> job_object(Va handle) const;
     std::optional<std::u16string> pipe_name(Va handle);
+    std::optional<std::uint32_t> pipe_io(Call& call, const NamedPipes::Io& io);
     void request_stop();
     ChildReport finish_children();
     static bool supports(std::string_view name);

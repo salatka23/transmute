@@ -245,6 +245,15 @@ private:
     // runs under it. Services are never removed.
     std::shared_mutex addresses_mutex_;
     std::map<Va,Service> services_;
+    // What a program finds at the address of a service: a short instruction
+    // and a jump to the service's second address, 128 MiB further. Nobody
+    // runs it until the program makes the page writable, as libraries that
+    // hook functions do. From then on the page is ordinary code.
+    static constexpr Va second_address = 0x8000000;
+    enum class Stub : std::uint8_t { None, Mapped, Open };
+    std::array<std::atomic<Stub>,second_address/page_size> stubs_{};
+    std::atomic<bool> stubs_open_{};
+    void open_stubs(Va page);
     ServiceIndex service_index_;
     std::map<Va,SehModule> images_;
     std::vector<Va> order_;
@@ -438,7 +447,7 @@ private:
     // handles.cpp: handles of every table. Throw FileError or ThreadFailure.
     Transfer export_handle(Va token);
     Va import_handle(Transfer& from, std::uint32_t access, std::uint32_t flags, Va exact = 0);
-    std::vector<darwin::Inherited> inheritance(const std::vector<Va>* only);
+    std::vector<darwin::Inherited> inheritance(const std::vector<Va>* only, bool any);
     void close_local(Va token);
     struct ParentServer;
     // Last: it stops before anything it answers about goes away.

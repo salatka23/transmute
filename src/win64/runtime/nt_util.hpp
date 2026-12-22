@@ -33,13 +33,22 @@ inline Dword status_of(unsigned error) {
     case 6: return nt::invalid_handle;
     case 4: case 8: return no_memory;
     case 87: return nt::invalid_parameter;
+    case 109: return 0xc000014b;  // STATUS_PIPE_BROKEN
     case 123: return nt::name_invalid;
     case 183: return nt::collision;
     case 193: return 0xc000007b;  // STATUS_INVALID_IMAGE_FORMAT
+    case 230: return 0xc00000ad;  // STATUS_INVALID_PIPE_STATE
+    case 231: return 0xc00000ae;  // STATUS_PIPE_BUSY
+    case 232: return 0xc00000b1;  // STATUS_PIPE_CLOSING
+    case 233: return 0xc00000b0;  // STATUS_PIPE_DISCONNECTED
+    case 234: return buffer_overflow;
     case 288: return not_locked;  // ERROR_NOT_OWNER
     case 298: return semaphore_limit;
     case 487: return 0xc0000018;  // STATUS_CONFLICTING_ADDRESSES
+    case 535: return 0xc00000b2;  // STATUS_PIPE_CONNECTED
+    case 536: return 0xc00000b3;  // STATUS_PIPE_LISTENING
     case 735: return 0x80;
+    case 995: return 0xc0000120;  // STATUS_CANCELLED
     case 998: return nt::access_violation;
     case 1006: return 0xc0000098; // STATUS_FILE_INVALID
     case 1132: return 0xc0000220; // STATUS_MAPPED_ALIGNMENT

@@ -110,7 +110,7 @@ Runtime::Runtime(Launch options)
     if (options_.trace_children) process_.trace_children();
     process_.inherit_network(options_.network == Network::Host,[this] { return system_services_.share_network(); });
     process_.inherit_d3d(options_.d3d_routes);
-    process_.bind_inheritance([this](const std::vector<Va>* only) { return inheritance(only); });
+    process_.bind_inheritance([this](const std::vector<Va>* only, bool any) { return inheritance(only,any); });
     for (auto& [token,handle] : darwin::inherited_handles()) {
         // A handle that this process cannot use fails when it is used.
         try { import_handle(handle,handle.access,handle.flags,token); }
@@ -120,6 +120,11 @@ Runtime::Runtime(Launch options)
         streams_.standard(memory_,startup->standard);
         streams_.inherit(memory_,startup->runtime_data);
     }
+    vm_.bind_stubs([this](Va page) { open_stubs(page); });
+    file_api_.bind_images([this](Va base, Va size) {
+        if (size) vm_.register_image(base,size);
+        else vm_.unregister_image(base);
+    });
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
         return process_.wait_source(handle,std::move(wake));
@@ -341,6 +346,11 @@ void Runtime::setup_thread(GuestThread& t, unsigned id) {
         return raise(thread,SehException{code,0,address,{info.begin(),info.end()}});
     };
     t.service = [this](GuestThread& thread) { dispatch(thread); };
+    t.code_at = [this](Va address) {
+        const auto page = (address-service_base)/page_size;
+        return page < stubs_.size() && stubs_[page].load(std::memory_order_acquire) == Stub::Open;
+    };
+    t.patched = &stubs_open_;
 }
 
 Va Runtime::thread_block(unsigned id) {

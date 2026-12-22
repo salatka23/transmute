@@ -4,6 +4,7 @@ EXPORTS
     CreateNamedPipeW
     CreateFileW
     ConnectNamedPipe
+    SetNamedPipeHandleState
     DisconnectNamedPipe
     WaitNamedPipeW
     GetOverlappedResult

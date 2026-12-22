@@ -59,7 +59,7 @@ constexpr unsigned crt_error(unsigned win32) {
     case 8: return 12;                 // ENOMEM
     case 17: return 18;                // EXDEV
     case 80: case 183: return 17;       // EEXIST
-    case 109: return 32;               // EPIPE
+    case 109: case 232: return 32;     // EPIPE
     case 122: return 34;               // ERANGE
     case 112: return 28;               // ENOSPC
     case 145: return 41;               // ENOTEMPTY

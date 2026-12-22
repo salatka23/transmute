@@ -88,7 +88,7 @@ Va Job::query(Memory& m, Dword kind, Va data, Dword size, Va returned) {
         out.assign(job.limits.begin(), job.limits.begin() + (kind == basic_limits ? 64 : 144));
         break;
     case process_ids: {
-        if (size < 8) throw FileError(24, "job process list header");
+        if (size < 16) throw FileError(24, "job process list header");
         const auto members = arena.members(share_->index());
         const auto count = Dword(members.size());
         const Dword fits = std::min<Dword>(count, (size - 8) / 8);

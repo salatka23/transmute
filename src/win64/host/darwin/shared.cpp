@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -299,12 +300,24 @@ Shared::Ref Shared::reserve(Word id, Word parent, std::u16string_view path,
                             bool breakaway, const JobList& jobs) {
     Hold hold(*this);
     std::vector<unsigned> joined;
+    bool left = false, kept = false;
+    // The innermost job first: the others have its members and perhaps more.
+    std::vector<std::pair<unsigned,unsigned>> chain;
     if (self_ != none) each_job(hold,self_,[&](unsigned i, Object& job) {
-        const auto flags = limit(job,16);
-        if (flags & silent_breakaway) return;
-        if (!breakaway) joined.push_back(i);
-        else if (!(flags & breakaway_ok)) throw FileError(5,"job does not allow breakaway");
+        unsigned members = 0;
+        for (const auto word : job.job.members) members += unsigned(std::popcount(word));
+        chain.emplace_back(members,~i);
     });
+    std::ranges::sort(chain);
+    for (const auto& [members,slot] : chain) {
+        const auto i = ~slot;
+        const auto flags = limit(object(i),16);
+        if (flags & silent_breakaway) continue;
+        // Breaking away leaves the jobs up to the first that does not allow it.
+        if (breakaway && !kept && flags & breakaway_ok) left = true;
+        else joined.push_back(i), kept = true;
+    }
+    if (breakaway && kept && !left) throw FileError(5,"job does not allow breakaway");
     for (const auto& [i,generation] : jobs) {
         if (i >= object_count || !map_->types[i] || object(i).generation != generation) throw FileError(6,"not a job");
         if (std::ranges::find(joined,i) == joined.end()) joined.push_back(i);

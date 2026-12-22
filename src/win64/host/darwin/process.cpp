@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -455,9 +456,76 @@ std::array<Pipe::Ptr, 2> Pipe::duplex(unsigned inbound, unsigned outbound) {
         if (fcntl(fd,F_SETFD,FD_CLOEXEC) < 0 ||
             setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&enabled,sizeof enabled)) fail("configure duplex pipe");
     }
-    pipe_quota(inbound,raw[1],raw[0]);
-    pipe_quota(outbound,raw[0],raw[1]);
-    return {Ptr(new Pipe(fds[0].release(),true,true)),Ptr(new Pipe(fds[1].release(),true,true))};
+    // A pending write is in the socket too, beyond the quota that it waits
+    // for. The caller watches the quotas themselves.
+    const auto room = [](unsigned quota) { return std::clamp(quota,8192u,122880u)*2+16384; };
+    pipe_quota(room(inbound),raw[1],raw[0]);
+    pipe_quota(room(outbound),raw[0],raw[1]);
+    const auto meter = PipeMeter::create();
+    std::array<Ptr,2> ends{Ptr(new Pipe(fds[0].release(),true,true)),Ptr(new Pipe(fds[1].release(),true,true))};
+    for (unsigned side : {0u,1u}) {
+        ends[side]->meter_ = meter;
+        ends[side]->side_ = side;
+    }
+    return ends;
+}
+
+std::shared_ptr<PipeMeter> PipeMeter::adopt(int fd) {
+    if (fd < 0) return nullptr;
+    fcntl(fd,F_SETFD,FD_CLOEXEC);
+    void* page = mmap(nullptr,sizeof(Page),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    if (page == MAP_FAILED) { close(fd); return nullptr; }
+    return std::shared_ptr<PipeMeter>(new PipeMeter(fd,static_cast<Page*>(page)));
+}
+
+std::shared_ptr<PipeMeter> PipeMeter::create() {
+    // The name exists only until the next line.
+    char name[32];
+    std::snprintf(name,sizeof name,"/tmw-%08x%08x",arc4random(),arc4random());
+    const int fd = shm_open(name,O_RDWR|O_CREAT|O_EXCL,0600);
+    if (fd < 0) fail("create pipe state");
+    shm_unlink(name);
+    if (ftruncate(fd,sizeof(Page))) { close(fd); fail("size pipe state"); }
+    auto meter = adopt(fd);
+    if (!meter) fail("map pipe state");
+    return meter;
+}
+
+PipeMeter::~PipeMeter() {
+    munmap(page_,sizeof(Page));
+    close(fd_);
+}
+
+Pipe::Ptr Pipe::adopt(int fd, int meter, unsigned side) {
+    auto pipe = Ptr(new Pipe(fd,true,true));
+    pipe->meter_ = PipeMeter::adopt(meter);
+    pipe->side_ = side & 1;
+    return pipe;
+}
+
+int Pipe::copy_meter() const { return meter_ ? duplicate(meter_->descriptor()).release() : -1; }
+
+void Pipe::mark(bool sent, std::size_t bytes) {
+    if (!meter_) return;
+    if (sent) meter_->page().flows[side_].marks_sent += bytes;
+    else meter_->page().flows[side_^1].marks_taken += bytes;
+}
+
+std::uint64_t Pipe::payload_sent() const {
+    if (!meter_) return 0;
+    const auto& flow = meter_->page().flows[side_];
+    return flow.sent-flow.marks_sent;
+}
+
+std::uint64_t Pipe::payload_taken() const {
+    if (!meter_) return 0;
+    const auto& flow = meter_->page().flows[side_];
+    return flow.taken-flow.marks_taken;
+}
+
+void Pipe::drop() noexcept {
+    if (meter_) meter_->page().dropped = 1;
+    disconnect();
 }
 
 unsigned Pipe::capacity() const {
@@ -469,7 +537,19 @@ unsigned Pipe::capacity() const {
 
 void Pipe::disconnect() noexcept { shutdown(fd_,SHUT_RDWR); }
 
+bool Pipe::peer_closed() const noexcept {
+    // The host refuses even an empty message once the other end has gone.
+    char nothing{};
+    return send(fd_,&nothing,0,MSG_DONTWAIT) < 0 && errno == EPIPE;
+}
+
 std::size_t Pipe::queued() const {
+    if (meter_) {
+        // The reader may count a byte before its writer does.
+        const auto& flow = meter_->page().flows[side_];
+        const auto taken = flow.taken.load(), sent = flow.sent.load();
+        return sent > taken ? static_cast<std::size_t>(sent-taken) : 0;
+    }
     int bytes{};
     socklen_t length = sizeof bytes;
     if (getsockopt(fd_,SOL_SOCKET,SO_NWRITE,&bytes,&length)) fail("pipe bytes pending");
@@ -487,6 +567,7 @@ std::optional<std::size_t> Pipe::try_read(void* data, std::size_t bytes) {
     if (n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) return std::nullopt;
     if (n < 0) fail("receive duplex pipe");
     if (!n) throw FileError(109,"pipe closed");
+    if (bytes && meter_) meter_->page().flows[side_^1].taken += static_cast<std::uint64_t>(n);
     return bytes ? static_cast<std::size_t>(n) : 0;
 }
 
@@ -502,6 +583,7 @@ std::size_t Pipe::try_write(const void* data, std::size_t bytes) {
     if (fcntl(fd_,F_SETFL,flags)) fail("restore duplex pipe mode");
     if (n < 0 && (error == EWOULDBLOCK || error == EAGAIN)) return 0;
     if (n < 0) fail("send duplex pipe",error);
+    if (meter_) meter_->page().flows[side_].sent += static_cast<std::uint64_t>(n);
     return static_cast<std::size_t>(n);
 }
 

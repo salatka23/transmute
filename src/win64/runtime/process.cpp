@@ -153,7 +153,8 @@ Dword inheritance(Memory& memory, Va attributes) {
     return memory.read<Dword>(attributes + 16) ? inherit : 0;
 }
 
-void check_image(File& file) {
+// The subsystem of an AMD64 PE32+ program: 2 has windows, 3 a console.
+std::uint16_t check_image(File& file) {
     // Reject non-AMD64 launch requests before creating another process.
     // The child's normal PE loader validates the full image and dependencies.
     std::array<unsigned char, 64> dos{};
@@ -167,6 +168,9 @@ void check_image(File& file) {
     if (pe[4] != 0x64 || pe[5] != 0x86) throw FileError(216, "expected AMD64 executable");
     if (pe[24] != 0x0b || pe[25] != 0x02 || !(pe[22] & 2) || (pe[23] & 0x20))
         throw FileError(193, "expected PE32+ executable");
+    std::uint16_t subsystem{};
+    file.read_at(&subsystem,2,offset+24+68);
+    return subsystem;
 }
 
 // ImageBase and the entry point of a checked AMD64 PE32+ image.
@@ -201,7 +205,7 @@ Va stream_information(std::string_view name, Call& call, unsigned type, bool rea
             result[0] = type == 3 ? 0x11 : type == 1 ? 7 : 0x50;
             length = 8;
         } else if (kind == 8) { // FileAccessInformation
-            result[0] = reader ? 0x120089u : 0x120116u;
+            result[0] = reader ? 0x120189u : 0x120196u;
             if (!(access & (reader ? 0x90000000u : 0x50000000u))) result[0] &= access;
         } else if (kind == 16) { // FileModeInformation, synchronous non-alertable
             result[0] = 0x20;
@@ -250,7 +254,7 @@ Va write_standard(Call& call, unsigned stream) {
         if (n != part) break;
     }
     if (call.arg(3)) call.memory.write(call.arg(3),written);
-    if (written != size || std::fflush(file)) throw FileError(109,"standard output pipe closed");
+    if (written != size || std::fflush(file)) throw FileError(232,"standard output pipe closed");
     return 1;
 }
 
@@ -267,7 +271,7 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
         if (copied) m.write(buffer, chunk.data(), copied);
         if (arg(3)) m.write(arg(3), Dword(copied));
         if (arg(4)) m.write(arg(4), Dword(total));
-        if (arg(5)) m.write(arg(5), 0u);
+        if (arg(5)) m.write(arg(5), 0u-Dword(copied)); // no messages in a byte pipe
         return 1;
     }
     if (arg(4)) throw FileError(50, "overlapped anonymous pipes unsupported");
@@ -284,7 +288,9 @@ Va transfer(std::string_view name, Call& call, const Pipe::Ptr& pipe, Cancellati
         for (Dword done = 0; done < bytes;) {
             const auto part = std::min<std::size_t>(bytes - done, chunk.size());
             m.read(buffer + done, chunk.data(), part);
-            const auto sent = pipe->write(chunk.data(),part,stop);
+            std::size_t sent{};
+            try { sent = pipe->write(chunk.data(),part,stop); }
+            catch (const FileError& e) { throw FileError(e.code == 109 ? 232 : e.code,"the reader has gone"); }
             done += Dword(sent);
             m.write(arg(3), done);
             if (sent != part) break;
@@ -331,6 +337,7 @@ struct ProcessApi::Impl {
     std::array<Va,3> assigned{0x100,0x101,0x102};
     Va parameters{};
     std::array<Va,2> narrow_startup{}; // title and desktop, for GetStartupInfoA
+    std::optional<std::array<Va,13>> narrow_information;
 
     Impl(Files& files, std::filesystem::path prefix, Mode mode, Va limit, Environment* env, bool wait_children,
          CompletionPorts* ports)
@@ -908,6 +915,7 @@ struct ProcessApi::Impl {
             throw FileError(87, "overlapping pipe handle outputs");
         auto flags = inheritance(m, call.arg(2));
         auto pair = Pipe::create(Dword(call.arg(3)));
+        if (const auto size = Dword(call.arg(3))) pair[0]->asked = pair[1]->asked = size;
         auto a = add({pair[0], {}, flags});
         Va b{};
         try {
@@ -969,13 +977,20 @@ struct ProcessApi::Impl {
         const auto list = startup_attribute(call,0x20002); // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
         if (!call.arg(4)) {
             if (list) throw FileError(87,"handle list without inheritance");
-            return {};
+            // A console program still gets copies of the standard handles.
+            if (!pass_on || !call.arg(8) || call.memory.read<Dword>(call.arg(8)+60) & 0x100) return {};
+            std::vector<Va> own;
+            for (unsigned i = 0; i < 3; ++i) {
+                const auto token = standard_token(call.memory,i);
+                if (token && token != UINT64_MAX && (token < 0x100 || token > 0x102)) own.push_back(token);
+            }
+            return own.empty() ? std::vector<darwin::Inherited>{} : pass_on(&own,true);
         }
         if (!pass_on) return {};
-        if (!list) return pass_on(nullptr);
+        if (!list) return pass_on(nullptr,false);
         std::vector<Va> only(list->second/8);
         if (!only.empty()) call.memory.read(list->first,only.data(),8*only.size());
-        return pass_on(&only);
+        return pass_on(&only,false);
     }
 
     // The program that a command line names. Without quotes the name may hold
@@ -1021,7 +1036,6 @@ struct ProcessApi::Impl {
             const auto end = command.find(u'"',1);
             if (auto file = look(std::u16string(command.substr(1,end == command.npos ? end : end-1)))) return file;
         } else {
-            command.remove_prefix(command.find_first_not_of(u" \t"));
             for (std::size_t end = 0; end != command.npos;) {
                 end = command.find_first_of(u" \t",end);
                 const auto name = command.substr(0,end);
@@ -1042,7 +1056,8 @@ struct ProcessApi::Impl {
         auto application = text(0), command = text(1);
         if (arg(0) && application.empty()) throw FileError(3, "empty application name");
         const bool searched = application.empty();
-        if (searched && command.find_first_not_of(u" \t") == command.npos) throw FileError(87, "empty child command");
+        if (searched && (command.empty() || command[0] == u' ' || command[0] == u'\t'))
+            throw FileError(87, "a command line starts with the program");
         if (command.empty()) command = u"\"" + application + u"\"";
         if (command.size() >= 32767) throw FileError(206, "child command too long");
         const bool suspended = Dword(arg(5)) & 4;
@@ -1068,29 +1083,58 @@ struct ProcessApi::Impl {
         const auto image = [&] {
             return searched ? find_program(m,command) : files.open(application, 0x80000000u, 1, 3);
         }();
-        check_image(*image);
+        const bool windows = check_image(*image) != 3;
         const auto creation = Dword(arg(5));
         const auto job_list = listed_jobs(call);
         const auto image_path = files.final_name(*image);
         std::array<darwin::Redirect, 3> streams{};
         auto fields = startup_fields(m,startup,wide,image_path);
         const bool redirected = m.read<Dword>(startup + 60) & 0x100;
+        const bool inherits = arg(4);
+        if (!inherits && (redirected || windows)) passed.clear();
+        const bool has_console = console || console_subsystem;
         for (unsigned index = 0; index < streams.size(); ++index) {
+            auto& value = fields.standard[index];
             const auto token = redirected ? m.read<Va>(startup + 80 + 8 * index) : standard_token(m,index);
-            // Without STARTF_USESTDHANDLES a console program shares its
-            // parent's console streams even when it inherits no handles.
-            const bool console_stream = !redirected && token >= 0x100 && token <= 0x102;
-            streams[index] = redirect(token,index,arg(4) || console_stream);
+            const auto host = [&] {
+                value = 0x100+index;
+                streams[index] = redirect(value,index,true);
+            };
+            const bool own_stream = token >= 0x100 && token <= 0x102;
+            // A program that opens a console of its own uses that one.
+            if (!redirected && !windows && !(creation & 8) && (creation & 0x10 || (!has_console && !token))) {
+                host();
+                continue;
+            }
+            value = inherits ? token : 0;
+            if (index == 2) streams[index].standard = 2; // for messages of the runner
+            if (!token || token == UINT64_MAX) continue;
+            if ((creation & 8 && !redirected) || (windows && own_stream && Pipe::standard_type(unsigned(token-0x100)) == 2)) {
+                value = 0;
+                continue;
+            }
+            if (!inherits && (redirected || windows)) continue;
+            const auto object = handles.find(token);
+            if (object != handles.end() && object->second.console) {
+                if (windows) value = 0;
+                else host();
+                continue;
+            }
             // An inherited file or pipe is the very same handle in the child,
             // whose end shows once the child closes it. The host's stream
             // would keep it open; there only messages of the runner go.
             const auto same = std::ranges::find(passed,token,&darwin::Inherited::token);
-            if (same == passed.end() || !(streams[index].pipe || streams[index].file)) continue;
             using Kind = Transfer::Kind;
-            if (same->handle.kind != Kind::pipe && same->handle.kind != Kind::file && same->handle.kind != Kind::named_pipe) continue;
-            fields.standard[index] = token;
-            streams[index] = {};
-            if (index == 2) streams[index].standard = 2;
+            if (same != passed.end() && (same->handle.kind == Kind::pipe || same->handle.kind == Kind::file ||
+                                         same->handle.kind == Kind::named_pipe)) {
+                value = token;
+                continue;
+            }
+            // Any other value is copied as it is, whatever it stands for.
+            auto stream = redirect(token,index,inherits || own_stream);
+            if (!stream.pipe && !stream.file && stream.standard < 0) continue;
+            streams[index] = std::move(stream);
+            value = 0x100+index;
         }
         if (handles.size() > handle_limit - first_handle - 2) throw FileError(4, "process handle table full");
         auto block = arg(6) ? Environment::read_block(m, arg(6), Dword(arg(5)) & 0x400u)
@@ -1231,7 +1275,8 @@ struct ProcessApi::Impl {
                 if (!(access & 0x90000081u)) throw FileError(5,"missing pipe attributes");
                 if (index > 0) pipe = Pipe::inherited_stream(index);
                 const auto server = index >= 0 ? !index : pipe->readable();
-                const std::array<Dword,4> values{Dword(server),0,pipe ? pipe->capacity() : 0u,1};
+                const auto size = pipe ? pipe->asked : 4096u;
+                const std::array<Dword,4> values{Dword(server),size,size,1};
                 for (unsigned i=1; i<=values.size(); ++i)
                     if (call.arg(i)) call.memory.check_write(call.arg(i),sizeof(Dword));
                 for (unsigned i=1; i<=values.size(); ++i)
@@ -1270,7 +1315,15 @@ struct ProcessApi::Impl {
             startup[8] = m.read<std::uint16_t>(parameters+0xa8) |
                          Va{m.read<std::uint16_t>(parameters+0xe0)} << 16; // RuntimeData: cbReserved2, lpReserved2
             startup[9] = m.read<Va>(parameters+0xe8);
-            m.read(parameters+0x20,&startup[10],24);
+            // Without STARTF_USESTDHANDLES the wide form leaves the members
+            // alone, and the narrow one, which keeps its first answer, sets
+            // them to INVALID_HANDLE_VALUE.
+            if (startup[7]>>32 & 0x100) m.read(parameters+0x20,&startup[10],24);
+            else if (wide) {
+                m.write(handle,startup.data(),80);
+                return 0;
+            } else startup[10] = startup[11] = startup[12] = UINT64_MAX;
+            if (!wide) startup = narrow_information.value_or(startup), narrow_information = startup;
             m.write(handle,startup);
             return 0;
         }
@@ -1429,6 +1482,7 @@ std::vector<ProcessApi::ProcessInfo> ProcessApi::other_processes() const {
     return result;
 }
 
+std::optional<std::uint32_t> ProcessApi::pipe_io(Call& call, const NamedPipes::Io& io) { return impl_->named.native(call,io); }
 std::uint32_t ProcessApi::allocate_thread_id() { return impl_->identifiers.thread(); }
 bool ProcessApi::cancel_wait(unsigned thread) { return impl_->named.cancel_wait(thread); }
 
@@ -1631,6 +1685,7 @@ void ProcessApi::request_stop() {
 
 WaitSource ProcessApi::wait_source(Va handle, std::function<void()> wake) {
     if (handle == UINT64_MAX) return {[] { return false; }}; // the current process
+    if (NamedPipes::owns(handle)) return impl_->named.wait_source(handle,std::move(wake));
     if (handle < first_handle || handle >= handle_limit) return {{},6};
     std::lock_guard lock(impl_->mutex);
     auto it = impl_->handles.find(handle);

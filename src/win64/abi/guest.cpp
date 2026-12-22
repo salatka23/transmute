@@ -169,7 +169,9 @@ void GuestThread::run_until_return() {
         const auto count = engine.counters().instructions();
         if (count >= instruction_limit) throw std::runtime_error("guest instruction limit reached");
         const auto address = cpu.rip;
-        const bool slot = address >= service_base && address < return_pc && service;
+        const bool high = address >= service_base && address < return_pc && service;
+        const bool code = high && patched && patched->load(std::memory_order_acquire) && code_at(address);
+        const bool slot = high && !code;
         try {
             if (slot) {
                 if (abandoned_bridge()) throw GuestTransfer(cpu);
@@ -180,7 +182,7 @@ void GuestThread::run_until_return() {
                 // including a POPF that changes it. Only a successful
                 // retirement (one iteration for REP) delivers #DB.
                 const bool stepping = cpu.rflags & trap_flag;
-                engine.step(cpu, stepping ? 1 : instruction_limit - count,service_base);
+                engine.step(cpu, stepping || code ? 1 : instruction_limit - count,service_base);
                 if (stepping) {
                     cpu.rflags &= ~trap_flag;
                     throw CpuFault(0x80000004,cpu.rip,"x64 #DB single step");

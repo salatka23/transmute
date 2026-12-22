@@ -38,7 +38,7 @@ bool orphan(const std::string& name) {
 }
 
 struct RequestHeader { Word magic, kind, access, process, units; };
-struct ReplyHeader { Word magic, error, direction, instances, inbound, outbound, timeout, process, message; };
+struct ReplyHeader { Word magic, error, direction, instances, inbound, outbound, timeout, process, message, side; };
 
 struct Fd {
     int value{-1};
@@ -189,20 +189,21 @@ void PipeDirectory::reply(int connection) {
     if (!receive(connection,request.name.data(),header.units*sizeof(char16_t))) return;
     const auto offer = answer_(request);
     ReplyHeader out{reply_magic,offer.error,offer.direction,offer.instances,offer.inbound,offer.outbound,
-                    offer.timeout,offer.process,offer.message};
+                    offer.timeout,offer.process,offer.message,offer.end ? offer.end->side() : 0};
     iovec data{&out,sizeof out};
-    alignas(cmsghdr) std::array<char,CMSG_SPACE(sizeof(int))> control{};
+    alignas(cmsghdr) std::array<char,CMSG_SPACE(2*sizeof(int))> control{};
     msghdr message{};
     message.msg_iov = &data;
     message.msg_iovlen = 1;
     if (offer.end) {
+        const std::array<int,2> ends{offer.end->fd_,offer.end->meter_->descriptor()};
         message.msg_control = control.data();
         message.msg_controllen = control.size();
         auto* rights = CMSG_FIRSTHDR(&message);
         rights->cmsg_level = SOL_SOCKET;
         rights->cmsg_type = SCM_RIGHTS;
-        rights->cmsg_len = CMSG_LEN(sizeof(int));
-        std::memcpy(CMSG_DATA(rights),&offer.end->fd_,sizeof(int));
+        rights->cmsg_len = CMSG_LEN(sizeof ends);
+        std::memcpy(CMSG_DATA(rights),ends.data(),sizeof ends);
     }
     while (sendmsg(connection,&message,0) < 0 && errno == EINTR) {}
     // A descriptor that exists only inside a message is garbage to the
@@ -249,7 +250,7 @@ PipeDirectory::Offer PipeDirectory::ask(const Request& request) {
             !transmit(connection.value,request.name.data(),request.name.size()*sizeof(char16_t))) continue;
         ReplyHeader in{};
         iovec data{&in,sizeof in};
-        alignas(cmsghdr) std::array<char,CMSG_SPACE(sizeof(int))> control{};
+        alignas(cmsghdr) std::array<char,CMSG_SPACE(2*sizeof(int))> control{};
         msghdr message{};
         message.msg_iov = &data;
         message.msg_iovlen = 1;
@@ -258,14 +259,14 @@ PipeDirectory::Offer PipeDirectory::ask(const Request& request) {
         ssize_t n;
         do { n = recvmsg(connection.value,&message,MSG_WAITALL); } while (n < 0 && errno == EINTR);
         Pipe::Ptr end;
+        std::array<int,2> ends{-1,-1};
         if (n > 0)
             if (const auto* rights = CMSG_FIRSTHDR(&message);
                 rights && rights->cmsg_level == SOL_SOCKET && rights->cmsg_type == SCM_RIGHTS &&
-                rights->cmsg_len == CMSG_LEN(sizeof(int))) {
-                int fd = -1;
-                std::memcpy(&fd,CMSG_DATA(rights),sizeof fd);
-                fcntl(fd,F_SETFD,FD_CLOEXEC);
-                end = Pipe::Ptr(new Pipe(fd,true,true));
+                rights->cmsg_len == CMSG_LEN(sizeof ends)) {
+                std::memcpy(ends.data(),CMSG_DATA(rights),sizeof ends);
+                fcntl(ends[0],F_SETFD,FD_CLOEXEC);
+                end = Pipe::adopt(ends[0],ends[1],in.side);
                 const char taken{};
                 (void)transmit(connection.value,&taken,sizeof taken);
             }

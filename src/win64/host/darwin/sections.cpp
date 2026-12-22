@@ -175,8 +175,9 @@ struct AccessGate final : MemoryFence {
 struct FileSection::Impl {
     AccessGate gate;
     Va size{};
-    unsigned protection{};
+    unsigned protection{}, attributes{};
     std::shared_ptr<File> file;
+    ImageLayout::Ptr layout;
     Fd directory, storage;
     std::string leaf;
     Header* header{};
@@ -240,6 +241,9 @@ FileSection::~FileSection() = default;
 Va FileSection::size() const { return impl_->size; }
 unsigned FileSection::protection() const { return impl_->protection; }
 bool FileSection::of_file() const { return bool(impl_->file); }
+const ImageLayout::Ptr& FileSection::layout() const { return impl_->layout; }
+unsigned FileSection::attributes() const { return impl_->attributes; }
+void FileSection::attributes(unsigned value) { impl_->attributes = value; }
 std::shared_ptr<File> FileSection::file() const { return impl_->file; }
 
 FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va size, unsigned protection) {
@@ -259,6 +263,16 @@ FileSection::Ptr FileSection::disk(Files& files, std::shared_ptr<File> file, Va 
     p.file = files.section_file(*file,protection == 4);
     p.size = size;
     p.protection = protection;
+    return section;
+}
+
+FileSection::Ptr FileSection::image(Files& files, std::shared_ptr<File> file, Va size, unsigned protection) {
+    auto layout = ImageLayout::read(*file);
+    if (size > layout->size()) throw FileError(8,"section larger than its image");
+    auto section = disk(files,std::move(file),0,protection == 4 || protection == 0x40 ? 2 : protection);
+    auto& p = *section->impl_;
+    p.size = size ? size : layout->size();
+    p.layout = std::move(layout);
     return section;
 }
 
@@ -335,6 +349,7 @@ void FileSection::pass(Files& files, Transfer& out) const {
     out.kind = Transfer::Kind::section;
     out.put(p.size);
     out.put(p.protection);
+    out.put(p.attributes);
     out.put(static_cast<std::uint8_t>(p.file ? 1 : 0));
     if (p.leaf.empty()) {
         const int copy = fcntl(p.storage.value,F_DUPFD_CLOEXEC,8);
@@ -365,6 +380,7 @@ FileSection::Ptr FileSection::receive(Files& files, Transfer& from) {
     auto& p = *section->impl_;
     p.size = in.next<Va>();
     p.protection = in.next<unsigned>();
+    p.attributes = in.next<unsigned>();
     const bool disk = in.next<std::uint8_t>();
     p.leaf = utf8(in.text());
     p.directory.value = files.state_directory();
@@ -378,6 +394,7 @@ FileSection::Ptr FileSection::receive(Files& files, Transfer& from) {
         passport.allowed = in.next<unsigned>();
         passport.modes = in.next<unsigned>();
         p.file = files.receive(from.fds.take(1),passport);
+        if (p.attributes & 0x01000000) p.layout = ImageLayout::read(*p.file); // SEC_IMAGE
     } else p.header = static_cast<Header*>(map_pages(p.storage.value,0,data_offset,true));
     return section;
 }

@@ -57,7 +57,7 @@ public:
     Va section_handle(const SectionRequest& request, bool& existing);
     // Shared by every handle that DuplicateHandle made from one open file.
     std::shared_ptr<void> file_identity(Va handle);
-    struct SectionInfo { Va size; unsigned protection, rights; std::shared_ptr<void> object; };
+    struct SectionInfo { Va size; unsigned protection, rights; std::shared_ptr<void> object; Va preferred{}; };
     std::optional<SectionInfo> section_info(Va handle);
     // One view of a section. `access` holds FILE_MAP_* bits. The view takes
     // the place of a placeholder in `replaces`, or the first free addresses
@@ -78,6 +78,9 @@ public:
     // Guest environment lookup for GetTempPath.
     using Variables = std::function<std::optional<std::u16string>(std::u16string_view)>;
     void bind_environment(Variables variables);
+    // Told of each view of an image section: its address and size, 0 when it
+    // goes. Set once, before any program runs.
+    void bind_images(std::function<void(Va,Va)> changed);
     static bool owns_wait(Va handle);
     WaitSource wait_source(Va handle, std::function<void()> wake);
     void request_stop(); // release any indefinite completion waits before joining guest workers

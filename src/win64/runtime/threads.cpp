@@ -1702,6 +1702,14 @@ std::function<void()> ThreadApi::io_event(Va handle, bool reset) {
 }
 
 std::function<void(unsigned,unsigned)> ThreadApi::io_apc(Va callback, Va overlap) {
+    return completion_apc(callback,overlap,[overlap](unsigned error, unsigned bytes) { return std::array<Va,3>{error,bytes,overlap}; });
+}
+std::function<void(unsigned,unsigned)> ThreadApi::native_apc(Va callback, Va context, Va block) {
+    return completion_apc(callback,block,[context,block](unsigned,unsigned) { return std::array<Va,3>{context,block,0}; });
+}
+
+std::function<void(unsigned,unsigned)> ThreadApi::completion_apc(Va callback, Va overlap,
+                                                                 std::function<std::array<Va,3>(unsigned,unsigned)> arguments) {
     // The host completing the operation can be unrelated to its issuer.
     // Reserve room now, releasing it even if the operation is never posted.
     struct Request {
@@ -1713,7 +1721,7 @@ std::function<void(unsigned,unsigned)> ThreadApi::io_apc(Va callback, Va overlap
     if (!callback || !overlap || impl_->stopping) return {};
     auto task=impl_->self();
     if (task->completed || task->apcs.size()+task->reserved_apcs>=16384) return {};
-    return [weak=std::weak_ptr(impl_),request=std::make_shared<Request>(task),callback,overlap]
+    return [weak=std::weak_ptr(impl_),request=std::make_shared<Request>(task),callback,arguments=std::move(arguments)]
         (unsigned error,unsigned bytes) {
         if (auto monitor=weak.lock()) {
             Lock lock(monitor->mutex);
@@ -1722,7 +1730,8 @@ std::function<void(unsigned,unsigned)> ThreadApi::io_apc(Va callback, Va overlap
             request->issuer.reset();
             --task->reserved_apcs;
             if (task->completed || monitor->stopping) return;
-            task->push({callback,{error,bytes,overlap},3});
+            const auto values = arguments(error,bytes);
+            task->push({callback,{values[0],values[1],values[2]},3});
             monitor->changed.notify_all();
         }
     };

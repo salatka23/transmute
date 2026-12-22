@@ -1536,9 +1536,15 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 - **Images at a fixed base.** Only `IMAGE_FILE_RELOCS_STRIPPED` forbids moving an image. An image that has no relocation directory but lacks the flag simply has nothing to fix, and moves (ICU's data library in CopyQ).
 - **Loader lock.** `PEB.LoaderLock` points to a critical section whose owner is the thread that runs an entry point or a TLS callback. Crashpad reads it.
 - **Named pipes between processes.** `PipeDirectory` gives each serving process a socket `pipe-PROCESS-RANDOM` in the prefix. The name appears only once the socket listens. Others delete it only when that process has ended.
+- **What the two ends of a named pipe share** is a page of memory (`PipeMeter`) that follows the socket between processes: bytes sent and taken, and whether the server has disconnected. `FlushFileBuffers` needs it, because a Unix socket does not tell its writer how much the other end has yet to read. It also gives the quotas: a write is in the socket at once, but finishes only when no more than the pipe's size lies before its end. In nonblocking mode a write is all or nothing. Cancelling a pending write does not take back its data, as Windows would.
+- **After `DisconnectNamedPipe`** both ends get error 233 until the server listens again, and unread data is gone. Writing to a closed end gives 232, a pending write 109.
+- **Image sections.** `SEC_IMAGE` (`image_layout.*`) lays out a program file for any machine, at its preferred address if that is free. Each view is a private copy with the protection of its sections; nothing is loaded or run.
+- **Services have code.** A service is an address at `service_base`, and the runtime handles a jump to it. Programs also read, copy and overwrite the first bytes of system functions (MinHook, Detours, crash reporters). So each 16-byte slot holds a no-op and a jump to a second address of the same service, 128 MB higher. `VirtualQuery` reports an image there. A page of slots is run as real code only after `VirtualProtect` has made it writable (`Runtime::open_stubs`), so programs that hook nothing lose no speed. A copied prologue works because the second address is a service too.
+- **`DuplicateHandle` with `DUPLICATE_CLOSE_SOURCE`** closes the source even when the call fails. Within a process and with the same access it keeps the value.
 - **Waits.** `SleepEx`, the wait functions, completion ports, pipes and blocking Winsock calls all run queued APCs. Closing or `CancelSynchronousIo` ends a blocked pipe call.
 - **Locks.** A slim lock has no owner: any thread may release it. Its word holds 1 while it is owned and 16*n+1 for n readers, and the program may write it. An ending thread abandons every mutex it owns, also one whose handles are closed but which another thread waits for. The two low bits of a handle are ignored. Pseudo handles work in the single waits only.
 - **Children.** See "Objects shared by processes" below. A child receives the whole `STARTUPINFO`, with the C runtime's descriptors in `lpReserved2`.
+- **Standard handles of a child** (`ProcessApi::launch`). With `STARTF_USESTDHANDLES` it gets the three values as given, or 0 without inheritance. Otherwise a console program gets copies of the parent's, and a program with windows gets them only by inheritance, and never those of a console. `DETACHED_PROCESS` gives 0, `CREATE_NEW_CONSOLE` the host's streams.
 - **Memory.** `VirtualAlloc2`, `MapViewOfFile3` and `UnmapViewOfFile2` split, replace and coalesce placeholders. `HeapLock` keeps other threads out but does not wait for a heap call that is already running.
 - **x87.** The control word starts at `0x27f` (53 bits), as on Windows x64.
 - **Paths.** `..` above the root stays at the root. Byte locks reach 2^64-1.
@@ -1606,7 +1612,7 @@ All programs of `apps.py` that are on this machine end with code 0, in a new pre
 
 ### Left to do
 
-- `CreateRemoteThread` into a child, hard links, `SEC_IMAGE` sections of files.
+- `CreateRemoteThread` into a child, hard links.
 - INF parsing in setupapi (102 names), most of rpcrt4 (150 names), msi, propsys, performance counters.
 - The `WinHttp.WinHttpRequest` COM class.
 - ntdll: `NtCreateMailslotFile`, directory change notification, debug objects, atom tables, timer queues.

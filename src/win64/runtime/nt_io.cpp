@@ -13,6 +13,22 @@ namespace {
 using Word=std::uint32_t;
 constexpr Word end_of_file=0xc0000011, access_violation=0xc0000005;
 
+// Of the failures that a named pipe has at once.
+Word error_from_status(Word status) {
+    switch (status) {
+    case 0xc0000005: return 998;
+    case 0xc0000008: return 6;
+    case 0xc0000022: return 5;
+    case 0xc00000ad: return 230;
+    case 0xc00000b0: return 233;
+    case 0xc00000b1: case 0xc00000d9: return 232;
+    case 0xc00000b3: return 536;
+    case 0xc0000120: return 995;
+    case 0xc000014b: return 109;
+    default: return 87;
+    }
+}
+
 Word status_from_error(Word error) {
     switch (error) {
     case 0: return 0;
@@ -61,11 +77,22 @@ Va native_io(std::string_view name, Call& c, ProcessApi& process, FileApi& files
             signal=threads.io_event(event);
             if (!signal) return failure(6);
         }
+        if (NamedPipes::owns(io.handle)) {
+            NamedPipes::Io pipe{write ? NamedPipes::Io::write : NamedPipes::Io::read,io.handle,buffer,length,request,signal};
+            if (extended) pipe.routine = threads.io_apc(apc,request);
+            else if (apc) pipe.routine = threads.native_apc(apc,context,request);
+            else pipe.port = context != 0;
+            if (apc && !pipe.routine) return failure(8);
+            const auto status = *process.pipe_io(c,pipe);
+            if (!extended) return status;
+            if (status < 0x40000000 || status == 0x80000005) return 1;
+            c.error(error_from_status(status));
+            return 0;
+        }
         // Keep completion publication ordered: finish the data transfer,
         // store the IO_STATUS_BLOCK, then signal the event/port or queue
         // the routine for an alertable wait on the issuing guest thread.
         if (!files.native_transfer(io)) {
-            if (extended) return failure(50);
             // Standard handles and pipes are streams, never seekable disk
             // files. Keep the translated Win32 error local to this request.
             const std::array<Va,5> args{io.handle,buffer,length,request+8,0};

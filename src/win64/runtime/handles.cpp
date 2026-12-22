@@ -96,7 +96,15 @@ Va Runtime::import_handle(Transfer& from, std::uint32_t access, std::uint32_t fl
     }
 }
 
-std::vector<darwin::Inherited> Runtime::inheritance(const std::vector<Va>* only) {
+std::vector<darwin::Inherited> Runtime::inheritance(const std::vector<Va>* only, bool any) {
+    if (only && any) { // whether they are inheritable or not
+        std::vector<darwin::Inherited> result;
+        for (const auto handle : *only)
+            if (std::ranges::find(result,handle,&darwin::Inherited::token) == result.end())
+                try { result.push_back({handle,export_handle(handle)}); }
+                catch (const FileError&) {} catch (const ThreadFailure&) {}
+        return result;
+    }
     auto handles = threads_.inheritable();
     for (const auto& more : {process_.inheritable(),file_api_.inheritable()}) handles.insert(handles.end(),more.begin(),more.end());
     if (only) {
@@ -165,6 +173,30 @@ std::span<const CoreOps::Entry> CoreOps::handles() {
             try {
                 const auto options = x.arg32(6);
                 const auto token = x.arg(1);
+                const bool here = x.arg(0) == process_self && x.arg(2) == process_self;
+                const bool real = token && token != process_self && token != thread_self;
+                if (here && (options & 4 || (real && (options & 3) == 3 && x.arg(3)))) {
+                    if (options & ~7u) return x.fail(87);
+                    const auto flags = scratch(x,sizeof(Dword));
+                    if (real && !invoke(x,K,"GetHandleInformation",{token,flags.address})) return 0;
+                    const auto held = real ? x.m.read<Dword>(flags.address) : 0;
+                    const auto wanted = options & 4 ? held : x.arg32(5) ? 1u : 0u;
+                    // The new handle takes the place of the one it closes.
+                    // A protected one stays, and the caller gets another.
+                    if (real && (options & 3) == 3 && !(held & 2)) {
+                        try { x.m.write<Va>(x.arg(3),token); }
+                        catch (const MemoryFault&) { // the source closes even so
+                            invoke(x,K,"CloseHandle",{token});
+                            throw;
+                        }
+                        invoke(x,K,"SetHandleInformation",{token,1,wanted});
+                        return 1;
+                    }
+                    if (!invoke(x,K,"DuplicateHandle",{process_self,token,process_self,x.arg(3),x.arg(4),wanted & 1,
+                                                       Va(options & (held & 2 ? 2 : 3))})) return 0;
+                    if (wanted & 2) invoke(x,K,"SetHandleInformation",{x.m.read<Va>(x.arg(3)),2,2});
+                    return 1;
+                }
                 const auto from = side(x,x.r.process_,x.arg(0));
                 const auto to = x.arg(2) ? side(x,x.r.process_,x.arg(2)) : nullptr;
                 if (!from && !to) {

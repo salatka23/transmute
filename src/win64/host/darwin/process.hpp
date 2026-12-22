@@ -68,6 +68,29 @@ private:
     std::uint32_t reserve(unsigned count);
 };
 
+// What the two ends of a duplex pipe know of each other, in memory that
+// follows them between processes. A socket does not tell its writer how much
+// the other end has yet to read.
+class PipeMeter {
+public:
+    struct Flow {
+        std::atomic<std::uint64_t> sent, taken;           // bytes in the socket
+        std::atomic<std::uint64_t> marks_sent, marks_taken; // of these, message lengths
+    };
+    struct Page { Flow flows[2]; std::atomic<std::uint32_t> dropped; };
+    static std::shared_ptr<PipeMeter> create();
+    static std::shared_ptr<PipeMeter> adopt(int fd); // takes the descriptor
+    ~PipeMeter();
+    PipeMeter(const PipeMeter&) = delete;
+    PipeMeter& operator=(const PipeMeter&) = delete;
+    Page& page() const { return *page_; }
+    int descriptor() const { return fd_; }
+private:
+    PipeMeter(int fd, Page* page) : fd_(fd), page_(page) {}
+    int fd_;
+    Page* page_;
+};
+
 class Pipe {
 public:
     using Ptr = std::shared_ptr<Pipe>;
@@ -82,7 +105,12 @@ public:
         pipe->writable_ = writable;
         return pipe;
     }
+    // One end of a duplex pipe. `side` tells the two ends apart.
+    static Ptr adopt(int fd, int meter, unsigned side);
     int copy_descriptor() const; // the caller closes it
+    int copy_meter() const;
+    unsigned side() const { return side_; }
+    bool other_end(const Pipe& pipe) const { return meter_ && meter_ == pipe.meter_ && side_ != pipe.side_; }
     ~Pipe();
     Pipe(const Pipe&) = delete;
     Pipe& operator=(const Pipe&) = delete;
@@ -92,7 +120,15 @@ public:
     std::optional<std::size_t> try_read(void* data, std::size_t bytes);
     std::size_t try_write(const void* data, std::size_t bytes);
     void disconnect() noexcept;
-    std::size_t queued() const;
+    bool peer_closed() const noexcept; // nobody can read what is written now
+    unsigned asked{4096};              // the size that CreatePipe's caller wanted
+    std::size_t queued() const;        // bytes that the other end has yet to read
+    // Duplex pipes only. Payload counts leave out the lengths of messages.
+    void mark(bool sent, std::size_t bytes);
+    std::uint64_t payload_sent() const;
+    std::uint64_t payload_taken() const; // of what this end sent
+    void drop() noexcept;                // by the server: unread data is lost
+    bool dropped() const { return meter_ && meter_->page().dropped.load(); }
     std::size_t read(void* data, std::size_t size, Cancellation& stop);
     std::size_t write(const void* data, std::size_t size, Cancellation& stop);
     bool nowait() const { return nowait_.load(); }
@@ -106,6 +142,8 @@ private:
         : fd_(fd), readable_(readable), writable_(duplex || !readable) {}
     int fd_;
     bool readable_, writable_;
+    std::shared_ptr<PipeMeter> meter_;
+    unsigned side_{};
     std::atomic<bool> nowait_{};
     std::mutex mutex_;
 };

@@ -56,8 +56,8 @@ u32 entry(void) {
     typedef int (*Duplicate)(handle,handle,handle,handle*,u32,int,u32);
     Duplicate duplicate = (Duplicate)GetProcAddress(GetModuleHandleW(W("kernel32.dll")),"DuplicateHandle");
     handle self = GetCurrentProcess(), prior = si.out;
-    if (!duplicate || !duplicate(self,prior,self,&si.out,0,1,3) || CloseHandle(prior) || GetLastError() != 6)
-        return 37;
+    // Moving a handle within a process with the same access keeps its value.
+    if (!duplicate || !duplicate(self,prior,self,&si.out,0,1,3) || si.out != prior) return 37;
     // Peeking must leave the entire stream in the kernel for the new reader.
     u32 code = 0, done = 0, word = 0, available = 0;
     if (!WriteFile(input, "ping", 4, &done, 0) || done != 4 ||

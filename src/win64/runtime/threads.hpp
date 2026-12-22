@@ -45,6 +45,8 @@ public:
     std::function<void()> io_event(Va handle, bool reset = true);
     // Capture the issuing thread while submitting overlapped I/O.
     std::function<void(unsigned,unsigned)> io_apc(Va callback, Va overlap);
+    // The same for a native routine: (context, status block, 0).
+    std::function<void(unsigned,unsigned)> native_apc(Va callback, Va context, Va block);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
     // Locks and waits on guest memory, already identified by UserSync::find.
@@ -132,6 +134,8 @@ public:
     void join_all();
 
 private:
+    std::function<void(unsigned,unsigned)> completion_apc(Va callback, Va overlap,
+                                                          std::function<std::array<Va,3>(unsigned,unsigned)> arguments);
     void attend(GuestThread& thread);
     struct Impl;
     std::shared_ptr<Impl> impl_;
