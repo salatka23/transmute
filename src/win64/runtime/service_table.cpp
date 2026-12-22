@@ -27,7 +27,7 @@ const CoreOps::Entry* CoreOps::find(std::string_view library, std::string_view n
                                 nt_objects(),nt_rtl(),nt_registry(),nt_files(),security(),logons(),icons(),
                                 crt(),crt_multibyte(),crt_apps(),complex_math(),
                                 cng(),capi(),crypt_text(),cert_keys(),platform_apps(),dbghelp(),address_space(),child_control(),handles(),libraries(),resource_update(),base_apps(),
-                                survey(),pictures(),monikers(),ole(),ole_objects(),media_timers(),http_requests()})
+                                survey(),pictures(),monikers(),ole(),ole_objects(),http_requests()})
             for (const auto& entry : list)
                 if (!result.emplace(Key{entry.library,entry.name},&entry).second)
                     twice += " " + std::string(entry.library) + "!" + std::string(entry.name);

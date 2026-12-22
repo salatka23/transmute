@@ -10,6 +10,7 @@
 #include "win64/graphics/gl.hpp"
 #include "win64/graphics/devices.hpp"
 #include "win64/graphics/vulkan.hpp"
+#include "win64/media/media.hpp"
 #include "win64/abi/seh.hpp"
 #include "win64/runtime/file_api.hpp"
 #include "win64/runtime/function_tables.hpp"
@@ -24,7 +25,6 @@
 #include "win64/runtime/cache.hpp"
 #include "win64/runtime/platform.hpp"
 #include "win64/runtime/system_services.hpp"
-#include "win64/runtime/multimedia.hpp"
 #include "win64/runtime/automation.hpp"
 #include "win64/runtime/threads.hpp"
 #include "win64/runtime/toolhelp.hpp"
@@ -71,6 +71,8 @@ struct Launch {
     // Private keeps Winsock inside this process and its children; Host uses
     // macOS sockets, the system resolver and real interfaces (`--network host`).
     Network network = Network::Private;
+    // Sound output finishes at once instead of lasting as long as it would.
+    bool instant_audio{};
     // Set by a parent process: the private TCP ports this child shares.
     std::string network_group;
     // Set when this launch creates the prefix directory. A new prefix gets
@@ -105,7 +107,7 @@ public:
     void leave(std::uint32_t code) noexcept;
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
-    MultimediaStats audio_statistics() const { return multimedia_.stats(); }
+    AudioStats audio_statistics() const { return media_.audio_statistics(); }
     GraphicsStats graphics_statistics() const {
         auto result = graphics_.statistics();
         result.presents += gl_.presents();
@@ -149,7 +151,7 @@ private:
         Loader, NtThreads, ShellExec, Gl, Devices, HostSocket, System, ProcessStatus, Environment,
         Resources, Version, Com, Clipboard, Gui, Automation, Text, Toolhelp, Platform,
         Process, Threads, Registry, Memory, StreamFiles, Files, SystemExtra, Apps, CrtExtra, Core,
-        LibraryPaths, Streams, Drawing
+        LibraryPaths, Streams, Drawing, Media
     };
     struct Routes {
         std::uint64_t bits{};
@@ -200,8 +202,8 @@ private:
     crt::Signals signals_{vm_};
     StlSync stl_sync_{memory_,vm_};
     SystemServices system_services_{files_,vm_,memory_,options_.network};
-    Multimedia multimedia_;
     LibraryPaths library_paths_{files_};
+    LibraryPaths::Beside beside_; // of the load that runs, under modules_mutex_
     VersionApi version_{files_};
     ResourceApi resources_;
     Environment env_{memory_,vm_};
@@ -218,7 +220,7 @@ private:
     std::optional<Va> toolhelp_api(std::string_view name, Call& call);
     Gui gui_{&resources_};
     Gl gl_{gui_,vm_};
-    Devices devices_{vm_};
+    Devices devices_;
     DirectWrite dwrite_{memory_,vm_};
     Uniscribe uniscribe_{memory_,vm_};
     Direct2D d2d_{memory_,vm_,gui_,dwrite_};
@@ -227,6 +229,7 @@ private:
     Com com_{vm_,gui_,&registry_,&files_};
     Graphics graphics_{memory_,vm_};
     Vulkan vulkan_{memory_,vm_};
+    Media media_{memory_,vm_,options_.instant_audio};
     std::unique_ptr<PersistentCache> cache_;
     GuestThread main_;
     ProcessStats stats_;

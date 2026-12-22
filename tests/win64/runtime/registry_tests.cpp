@@ -302,7 +302,7 @@ void legacy_registry(const fs::path& prefix, bool named) {
     };
     check(tag()==(named ? "TRG2" : "TRG1"), "query rewrote legacy store");
     p.string(name,u"Updated");
-    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG5", "upgrade on committed update");
+    check(!p("RegSetValueExW",{key,name,0,3,0,0}) && tag()=="TRG6", "upgrade on committed update");
     p.string(name,"legacy");
     p.memory.write(size,32u);
     check(!p("RegQueryValueExA",{key,name,0,type,output,size})

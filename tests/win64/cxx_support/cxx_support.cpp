@@ -83,6 +83,7 @@ IMPORT void* crt_exception_ref(void*, const char* const*, int) __asm__("??0excep
 IMPORT void* crt_exception_copy(void*, const void*) __asm__("??0exception@@QEAA@AEBV0@@Z");
 IMPORT void crt_exception_end(void*) __asm__("??1exception@@UEAA@XZ");
 IMPORT const char* crt_what(const void*) __asm__("?what@exception@@UEBAPEBDXZ");
+IMPORT void* crt_new(size_t) __asm__("??2@YAPEAX_K@Z");
 IMPORT void crt_delete(void*) __asm__("??3@YAXPEAX@Z");
 
 static bool same(const char* a, const char* b) {
@@ -283,6 +284,13 @@ static NOINLINE void crt_class() {
     crt_exception_ref(c,&none,1);
     CHECK(same(crt_what(c),"Unknown exception"));
     crt_delete(malloc(32));
+    auto* block = static_cast<char*>(crt_new(32));
+    CHECK(block);
+    block[31] = 1;
+    crt_delete(block);
+    int seen = 0;
+    try { crt_new(~size_t{0} >> 1); } catch (std::bad_alloc&) { seen = 1; }
+    CHECK(seen == 1);
 }
 
 extern "C" void entry() {

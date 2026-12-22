@@ -101,7 +101,8 @@ Va Com::activate(std::string_view name, Call& c, const Modules& modules, Va thre
     if (!apartment) return fail(not_initialized);
     clsid=treated_as(clsid);
     if ((direct && c.arg(2)) || (multi && c.arg(3))) return fail(not_implemented);
-    if (outer && (count!=1 || requested[0]!=iunknown)) return fail(no_aggregation);
+    // For a single interface the class decides, with an error of its own.
+    if (multi && outer && (count!=1 || requested[0]!=iunknown)) return fail(no_aggregation);
 
     std::shared_ptr<Registration> local;
     {

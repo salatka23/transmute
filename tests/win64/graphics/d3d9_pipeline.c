@@ -77,7 +77,7 @@ typedef u32 (*stretch_fn)(object*, object*, const rect*, object*, const rect*, u
 typedef u32 (*fill_fn)(object*, object*, const rect*, u32);
 
 enum {
-    GetBackBuffer = 18, CreateTexture = 23, CreateVolumeTexture = 24, CreateCubeTexture = 25,
+    GetBackBuffer = 18, GetRasterStatus = 19, CreateTexture = 23, CreateVolumeTexture = 24, CreateCubeTexture = 25,
     CreateVertexBuffer = 26, CreateIndexBuffer = 27, UpdateTexture = 31, GetRenderTargetData = 32,
     StretchRect = 34, ColorFill = 35, CreateOffscreenPlainSurface = 36, SetRenderTarget = 37,
     BeginScene = 41, EndScene = 42, Clear = 43, SetTransform = 44, SetMaterial = 49, SetLight = 51,
@@ -234,6 +234,22 @@ static u32 grey(u32 level) { return 0xff000000 | 0x111111 * (level + 1); }
 static void fill_chain(u32* bits, u32 size, u32 levels, int volume) {
     for (u32 l = 0; l < levels; ++l, size /= 2)
         for (u32 i = size * size * (volume ? size : 1); i--;) *bits++ = grey(l);
+}
+
+// Programs measure the refresh rate by waiting for the beam to leave the
+// picture and come back.
+typedef struct { u32 blank, line; } raster_status;
+typedef u32 (*raster_fn)(object*, u32, raster_status*);
+static int beam(void) {
+    raster_status now = {2, 0};
+    CHECK(F(device, GetRasterStatus, raster_fn)(device, 1, &now) != 0x8876086c);
+    for (u32 wanted = 0; wanted < 4; ++wanted) {
+        do {
+            CHECK(F(device, GetRasterStatus, raster_fn)(device, 0, &now));
+            CHECK(now.blank > 1 || (now.blank && now.line));
+        } while (now.blank != (wanted & 1));
+    }
+    return 0;
 }
 
 enum { FLAT, CUBE, VOLUME };
@@ -567,6 +583,7 @@ u32 entry(void) {
     expect(15, 16, 16, 0xffff00);
     CHECK(F(copy, 14, void_fn)(copy));
     CHECK(mip_chains(back));
+    CHECK(beam());
 
     CHECK(F(device, SetStreamSource, stream_fn)(device, 0, 0, 0, 0));
     CHECK(F(device, SetStreamSource, stream_fn)(device, 1, 0, 0, 0));

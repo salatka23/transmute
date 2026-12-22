@@ -307,7 +307,7 @@ struct ProcessApi::Impl {
     Mode mode;
     Va limit;
     Environment* environment;
-    bool wait_children{}, host_network{}, trace_children{};
+    bool wait_children{}, host_network{}, trace_children{}, instant_audio{};
     std::function<std::string()> network_group;
     std::vector<std::string> d3d_routes;
     std::vector<ChildPtr> supervised;
@@ -1151,6 +1151,10 @@ struct ProcessApi::Impl {
             arguments.push_back("--network-group");
             arguments.push_back(network_group());
         }
+        if (instant_audio) {
+            arguments.push_back("--audio");
+            arguments.push_back("instant");
+        }
         for (const auto& route : d3d_routes) {
             arguments.push_back("--d3d");
             arguments.push_back(route);
@@ -1569,6 +1573,7 @@ void ProcessApi::inherit_network(bool host, std::function<std::string()> group) 
     impl_->host_network = host;
     impl_->network_group = std::move(group);
 }
+void ProcessApi::inherit_audio(bool instant) { impl_->instant_audio = instant; }
 void ProcessApi::inherit_d3d(std::vector<std::string> routes) { impl_->d3d_routes = std::move(routes); }
 void ProcessApi::bind_events(std::function<std::function<void()>(Va)> events) {
     impl_->named.bind_events(std::move(events));

@@ -94,6 +94,13 @@ fetch flameshot "$gh/flameshot-org/flameshot/releases/download/v15.0.0/flameshot
     c07506aafb5a4af6a31177b9e4d001f6d14abbb112dd43a21ff7e636f9958a95 zip
 fetch qview "$gh/jurplel/qView/releases/download/7.1/qView-7.1-win64.zip" \
     dce9dc09be15c003d5bf4a73971b7e66790c66692db163813b9f266341bcaa25 zip
+# Multimedia programs (feat/media-dlls).
+fetch virtualdub https://downloads.sourceforge.net/project/virtualdub/virtualdub-win/1.10.4.35491/VirtualDub-1.10.4-AMD64.zip \
+    9bf4df3de27b204c5dd4feaf7f72cd4d7e025d72bb46f39daf0587da4a824e5b zip
+fetch mpg123 https://www.mpg123.de/download/win64/1.32.10/mpg123-1.32.10-x86-64.zip \
+    3299edc2a29bb0b4a2015d1c2e2492c33575b21a66a021f58b9d2b79fdf6ba81 zip
+fetch openmpt https://download.openmpt.org/archive/openmpt/1.31/OpenMPT-1.31.15.00-portable-amd64.zip \
+    9014a70b6c03344184d1e837586a6bfb0bf83d0cb3a83b9a4e21fd6dd2ef8588 zip
 # Text and imaging (feat/gdi-dwrite-crashes): Scintilla draws with GDI or
 # with DirectWrite and Direct2D; JPEGView draws with GDI and GDI+.
 fetch scite https://www.scintilla.org/wscite570.zip \

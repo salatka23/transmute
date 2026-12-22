@@ -60,15 +60,15 @@ bool system_library(std::string_view name) {
         "winmm.dll", "bcrypt.dll", "bcryptprimitives.dll", "ws2_32.dll", "dbghelp.dll", "crypt32.dll",
         "wintrust.dll", "sensapi.dll", "wininet.dll", "winhttp.dll", "imm32.dll", "msimg32.dll",
         "uxtheme.dll", "dwmapi.dll", "dwrite.dll", "d2d1.dll", "gdiplus.dll", "d3d11.dll", "dxgi.dll", "d3d9.dll", "d3d8.dll", "ddraw.dll", "ddrawex.dll", "psapi.dll",
-        "iphlpapi.dll", "userenv.dll", "secur32.dll", "avicap32.dll", "avifil32.dll",
+        "iphlpapi.dll", "userenv.dll", "secur32.dll", "avicap32.dll",
         "glu32.dll", "opengl32.dll", "shfolder.dll", "vcomp120.dll", "mscoree.dll",
         // Present on every supported Windows release. Imports bind to
         // services or to traps that report the exact name at first use.
         "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll", "mlang.dll",
-        "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
+        "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "newdev.dll", "mswsock.dll",
         "ncrypt.dll", "dnsapi.dll", "icu.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
-        "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll",
+        "msvcp140_1.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll",
         "riched20.dll", "msftedit.dll", "riched32.dll", "shcore.dll",
         // Qt 6 Core and Gui import these directly. --d3d vkd3d replaces d3d12.
         "authz.dll", "imagehlp.dll", "d3d12.dll",
@@ -76,7 +76,7 @@ bool system_library(std::string_view name) {
         "vulkan-1.dll"
     };
     return std::find(std::begin(native),std::end(native),name) != std::end(native) ||
-        Devices::system_library(name);
+        Devices::system_library(name) || Media::system_library(name);
 }
 
 // Local clean-room services handle these public automation entry points.
@@ -300,7 +300,7 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         mod.path = u"C:\\Windows\\System32\\" + utf16(name);
         mod.image.emplace(PeImage::load(replaced->second));
     } else {
-        auto library = library_paths_.load(requested,search_flags);
+        auto library = library_paths_.load(requested,search_flags,importer ? beside_ : LibraryPaths::Beside{});
         if (!library) return 0;
         mod.path = std::move(library->path);
         mod.image.emplace(std::move(library->image));
@@ -356,6 +356,13 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         }
         // Leave delay IAT slots pointing to the image's own thunks. Its
         // helper decides when to load a DLL and how to handle absence.
+        // The flags of the call count for the whole graph it brings in.
+        struct Restore {
+            LibraryPaths::Beside& where;
+            LibraryPaths::Beside before;
+            ~Restore() { where = std::move(before); }
+        } restore{beside_,beside_};
+        if (!importer) beside_ = main ? LibraryPaths::Beside{} : LibraryPaths::beside(requested,current.path,search_flags);
         current.image->bind(memory_,base,[&](std::string_view dll,std::string_view symbol,std::uint16_t ordinal) {
             const auto target = load(t,kernelbase_advapi(dll,symbol) ? "advapi32.dll" : dll,false,false,0,&current);
             const auto result = resolve(t,target,symbol,ordinal,true);
@@ -488,6 +495,7 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
         name = helpers[ordinal - 410];
     }
     if (name.empty()) name = SystemServices::ordinal(library,ordinal);
+    if (name.empty()) name = Media::ordinal(library,ordinal);
     if (name.empty() && library == "riched20.dll" && ordinal >= 2 && ordinal <= 10) {
         constexpr std::string_view exports[]{
             "IID_IRichEditOle","IID_IRichEditOleCallback","CreateTextServices","IID_ITextServices",

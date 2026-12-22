@@ -643,8 +643,10 @@ struct FileApi::Impl {
         const auto alignment = r.replaces ? page_size : Va{65536};
         const auto offset = r.offset;
         if ((offset | r.address) & (alignment-1)) throw FileError(1132,"unaligned view");
-        if (offset >= object.size() || r.bytes > object.size()-offset) throw FileError(87,"invalid view range");
-        const auto bytes = r.bytes ? r.bytes : object.size()-offset;
+        // A section ends with a whole page, though its last bytes are unused.
+        const auto end = (object.size() + page_size - 1) & ~(page_size - 1);
+        if (offset >= object.size() || r.bytes > end-offset) throw FileError(87,"invalid view range");
+        const auto bytes = r.bytes ? std::min(r.bytes,object.size()-offset) : object.size()-offset;
         if (const auto& layout = object.layout()) {
             // Every view of an image is a private copy with the protection
             // that each of its sections asks for.
@@ -791,7 +793,7 @@ struct FileApi::Impl {
 
     Va temporary_name(Request r) {
         auto folder = r.path(0);
-        auto prefix = r.path(1);
+        auto prefix = r.arg(1) ? r.path(1) : std::u16string{};
         const auto requested = r.dword(2);
         const auto out = r.arg(3);
         if ((r.wide ? folder.size() : utf8(folder).size()) > 260 - 14)

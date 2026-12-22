@@ -8,6 +8,10 @@ typedef void (*Action)(void);
 typedef int (*Camera)(u32,char*,int,char*,int);
 typedef u32 (*OpenAvi)(handle*,const char*,u32,const void*);
 typedef u32 (*Package)(const char*,const char*,u32,void*,void*,void*,void*,void*,void*);
+typedef handle (*Capture)(const char*,u32,int,int,int,int,handle,int);
+typedef u64 (*Send)(handle,u32,u64,const void*);
+static u32 complaint;
+static u64 complain(handle window,int id,const char* text) { complaint=window && text && text[0] ? (u32)id : 1; return 0; }
 static const double projection[]={2,0,0,0, 0,1,0,0, 0,0,0.5,0, 0,0,0,1};
 static const double model[]={1,0,0,0, 0,1,0,0, 0,0,1,0, 0.25,-0.5,0.5,1};
 static const double zero[16];
@@ -34,6 +38,13 @@ int entry(void) {
     if(!folder || folder(0,0x4024,0,0,path) || path[0]!='C' || path[3]!='W')return 7;
     Camera camera=(Camera)GetProcAddress(capture,"capGetDriverDescriptionA");
     if(!camera || camera(0,0,0,0,0))return 8;
+    // A capture window without a driver to connect to.
+    Capture create=(Capture)GetProcAddress(capture,"capCreateCaptureWindowA");
+    Send send=(Send)GetProcAddress(LoadLibraryW(W("user32")),"SendMessageW");
+    handle window=create ? create("Capture",0,0,0,160,120,0,0) : 0;
+    if(!window || !send(window,0x409,0,&complaint) || send(window,0x408,0,0)!=(u64)&complaint)return 13;
+    if(send(window,0x40a,0,0) || complaint || !send(window,0x402,0,(void*)complain))return 14;
+    if(send(window,0x40a,0,0) || complaint!=418 || send(window,0x43e,1,0))return 15;
     Action init=(Action)GetProcAddress(avi,"AVIFileInit"), exit=(Action)GetProcAddress(avi,"AVIFileExit");
     OpenAvi open=(OpenAvi)GetProcAddress(avi,"AVIFileOpenA");
     if(!init || !exit || !open)return 9;

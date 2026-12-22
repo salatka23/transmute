@@ -32,7 +32,8 @@ constexpr Dword legacy_format = 0x31475254; // TRG1 stored case-folded names onl
 constexpr Dword named_format = 0x32475254; // TRG2 adds spelling, key classes and modification time
 constexpr Dword counted_format = 0x33475254; // TRG3 adds notification counters
 constexpr Dword volatile_format = 0x34475254; // TRG4 adds volatile keys and the boot they belong to
-constexpr Dword format = 0x35475254; // TRG5 has the layout of TRG4 and the time zones in its defaults
+constexpr Dword zoned_format = 0x35475254; // TRG5 has the layout of TRG4 and the time zones in its defaults
+constexpr Dword format = 0x36475254; // TRG6 has the media types too
 constexpr Dword wow64_64 = 0x100, wow64_32 = 0x200;
 constexpr Dword option_volatile = 1, option_backup = 4;
 constexpr Dword key_notify = 16, change_name = 1, last_set = 4, thread_agnostic = 0x10000000;
@@ -175,9 +176,9 @@ struct Store {
         }
         Reader r{bytes};
         const auto version = r.scalar<Dword>();
-        if (version != format && version != volatile_format && version != counted_format && version != named_format && version != legacy_format) corrupt();
+        if (version != format && version != zoned_format && version != volatile_format && version != counted_format && version != named_format && version != legacy_format) corrupt();
         next_id = r.scalar<Va>();
-        const bool modern = version == format || version == volatile_format;
+        const bool modern = version == format || version == zoned_format || version == volatile_format;
         const auto boot = modern ? r.scalar<Va>() : 0;
         std::set<Va> identities;
         auto count = r.scalar<Dword>();

@@ -79,7 +79,7 @@ The publisher's [LZMA SDK 26.06](https://github.com/ip7z/7zip/releases/tag/26.06
 
 Presentation model, shared by GDI, WGL and D3D11: each top-level HWND owns an `offscreen::Surface` (a hidden accessory `NSPanel` whose content view is an `NSImageView`; `check_hidden` throws if AppKit ever shows it). Child HWNDs are `NSImageView` subviews of their parent's panel. The client area is a CPU `CGBitmapContext`. No HWND has a `CAMetalLayer`, `NSOpenGLView` or GPU drawable. GPU APIs render to private targets and call `Gui::present_window(hwnd, w, h, bgra, frame)` with a tightly packed top-down frame, which nearest-neighbour scales into the client surface and publishes to an endpoint only under `--show-window`. An empty frame asks for the client size. It must run on the AppKit main thread and returns false elsewhere, so a renderer that presents from a worker thread needs a hand-off to the GUI thread.
 
-`devices.cpp` reports an offscreen session with no controllers (XInput), no DirectInput devices, no DirectSound driver (`DSERR_NODRIVER`) and AVRT task registration. `fallback_services.cpp` holds narrow startup entry points that games call and no other module implements yet. Dispatch consults it last.
+`devices.cpp` reports AVRT task registration. Sound, DirectInput and XInput are in [`src/win64/media/`](#sound-video-and-input-featmedia-dlls). `fallback_services.cpp` holds narrow startup entry points that games call and no other module implements yet. Dispatch consults it last.
 
 ```sh
 scripts/win64/fetch-games.sh --prefix "$PWD/artifacts/win64/games/run/P"
@@ -215,7 +215,11 @@ ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on
   The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
 - **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 217 units, about 70 s, three runs with no change. `d3d8_test:visual` and `d3d9_test:visual` stay out of it: they need 15 to 20 s here but pass the 60 s limit on the CI machines, so only the full run covers them. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
 
-Current baseline, with `feat/gdi-dwrite-crashes` merged: 227 programs load (111 do not) with 621 units: 124 clean, 134 skipped, 156 failed, 95 stopped at a missing service, 104 crashed and 8 timed out; 9,047,250 checks executed and 57,288 failed. No unit is below the previous baseline and 14 became clean. The number of checks doubled because the `gdi32` bitmap and DIB units now run to the end.
+Current baseline, with `feat/media-dlls` merged: 250 programs load (88 do not) with 678 units: 199 clean, 118 skipped, 178 failed, 63 stopped at a missing service, 106 crashed and 14 timed out; 13,830,478 checks executed and 163,932 failed. The failures of `kernel32:process` vary from run to run (405 to 412 on one build). `windows.media.devices:devices` was skipped before and now runs into its first missing WinRT class. Units that loop until sound or data arrives (`quartz:mpegsplit`, `xaudio2_7:xaudio2`) run a different number of checks each time, so the comparison accepts up to a quarter fewer checks in a unit that is clean both times. `openmpt-play` in `apps.py` times out until `feat/gui-apps` brings MDI activation. With `--compare`, `winetest.py` runs a unit that did worse again, alone and up to twice, and prints the checks that failed. It reports a unit that passes then as `UNSTABLE`; anything that fails every time stays a regression. `winmm:wave` failed two checks once on the GitHub runner and never here (11 runs, most under heavy load), so its cause is not known.
+
+Previous baseline, with `feat/core-gaps` merged: 227 programs load (111 do not) with 621 units: 140 clean, 126 skipped, 173 failed, 59 stopped at a missing service, 109 crashed and 14 timed out; 13,754,964 checks executed and 163,916 failed. Five units that were skipped or executed nothing before now run and stop later (`ntdll:pipe`, `ntdll:reg`, `wininet:http`, `wininet:internet`, `wininet:urlcache`). `shell32:shellpath` now runs its child process and shows that relocated user folders in `User Shell Folders` are ignored. `regedit.exe:regedit` fails three more checks because `RegDeleteKeyA` now succeeds; there is no `regedit.exe` in the runtime yet, so its other results mean little. `ddraw:ddraw4` fails one more check, also on a runner without this branch. Of the failed checks, 104,028 are in `oleaut32:vartest`, which did not run before. `mscoree:comtest` counts as clean, but it skips its real work because it needs `csc.exe`.
+
+Previous baseline, with `feat/gdi-dwrite-crashes` merged: 227 programs load (111 do not) with 621 units: 124 clean, 134 skipped, 156 failed, 95 stopped at a missing service, 104 crashed and 8 timed out; 9,047,250 checks executed and 57,288 failed. No unit is below the previous baseline and 14 became clean. The number of checks doubled because the `gdi32` bitmap and DIB units now run to the end.
 
 Previous baseline, with `feat/gui-apps` merged: 227 programs load (111 do not) with 621 units: 110 clean, 134 skipped, 157 failed, 95 stopped at a missing service, 117 crashed and 8 timed out; 4,856,432 checks executed and 58,175 failed. No unit is below the previous baseline. The merge first broke four `ddraw` units (a nested `SetCooperativeLevel` call undid the outer one once activation messages arrived synchronously) and exposed that `GetDCEx` read its region in window instead of screen coordinates. `kernel32:time` went from 734 to 60 failures with daylight rules in the time zone conversions; before that its result depended on the hour of the run.
 
@@ -1044,7 +1048,7 @@ New user32 services without per-window state belong in `gui/user_services.hpp`.
 
 - **Private TCP is shared by a process tree.** A listener is a Unix-domain socket in a directory that only this user can open. Audacity's plug-in host talks to the program this way. UDP and named pipes are still private to one process.
 - **Scripts** can use `tray click`, `tray menu` and `title="TEXT"`. Ditto and Everything are tray programs: closing their window hides it, on Windows too. Their corpus cases now choose Exit from the icon's menu.
-- `--prefix-init` creates the standard folders in a prefix. `TRANSMUTE_LOG_DIALOGS=1` reports windows, message boxes and popup menus on stderr. `TRANSMUTE_LOG_EXCEPTIONS=1` reports every guest exception with its image offset and the callers found on the stack. It showed that the rare exit 217 of Double Commander is most likely a race in the program: a queued background result, which looks like the free disk space of a panel, reaches `doublecmd.exe+0x91970` after a scripted close has already destroyed the panels. It happened once in 150 runs, on the first and slowest start.
+- `--prefix-init` creates the standard folders in a prefix. `TRANSMUTE_LOG_DIALOGS=1` reports windows, message boxes and popup menus on stderr. `apps.py` lists message boxes under `messages`: a program can show an error and still end with 0. `TRANSMUTE_CAPTURE_DIR=DIR` keeps the last picture of each visible window as `window-<hwnd>.ppm`. `TRANSMUTE_LOG_EXCEPTIONS=1` reports every guest exception with its image offset and the callers found on the stack. It showed that the rare exit 217 of Double Commander is most likely a race in the program: a queued background result, which looks like the free disk space of a panel, reaches `doublecmd.exe+0x91970` after a scripted close has already destroyed the panels. It happened once in 150 runs, on the first and slowest start.
 
 ### Left to do
 
@@ -1418,8 +1422,7 @@ Real programs (`tests/win64/corpus/apps.py`), measured on an uncommitted merge w
 | `gzdoom-ddraw`, `gzdoom-ddraw-full` | `riched20.dll` for the startup log | GZDoom 2.1.1 plays Freedoom E1M1 through `IDirectDraw2`, windowed (958 presents) and in a fullscreen 8-bit mode with flips (1,097). A frame of each was inspected. An instruction limit ends both runs, hence exit code 125 |
 | `vlc-ddraw` | windows on worker threads | VLC 3.0.21 `--vout directdraw` plays 8 s of video with its window decorations, 159 presents, exit 0 |
 
-- **VirtualDub 1.10.4 x64** needs `msvfw32.dll`, `msacm32.dll` and more of `avifil32.dll` before it starts.
-- **SDL 1.2.15 x64** with `SDL_VIDEODRIVER=directx` needs `dinput.dll` with keyboard and mouse devices.
+- **VirtualDub 1.10.4 x64** and **SDL 1.2.15 x64** run since `feat/media-dlls` (see [Sound, video and input](#sound-video-and-input-featmedia-dlls)).
 - **Direct3D 8:** a web search found no x64 program that uses it, so only Wine's tests and our fixture cover it.
 
 Wine units, failed/executed checks, JIT, one worker (`scripts/win64/winetest.py build-d3d/transmute-win64 -j 1 ddraw ddrawex d3d8 d3d9 amstream d3drm quartz`):
@@ -1446,7 +1449,7 @@ Wine units, failed/executed checks, JIT, one worker (`scripts/win64/winetest.py 
 | d3d9 visual | 2,149/207,236 | 1,340/208,201 |
 
 - `d3d9ex` executes 236 fewer checks because 33 resources with a pool or usage that Windows rejects are now rejected, so the test skips its checks on them.
-- `amstream_test` now loads, but crashes at once because there is no `amstream.dll` to create its objects. `quartz_test` still needs `msdmo.dll` and `msvfw32.dll`, and `d3drm_test` needs `d3drm.dll`.
+- `amstream_test` now loads, but crashes at once because there is no `amstream.dll` to create its objects. `d3drm_test` needs `d3drm.dll`.
 - Most remaining `ddraw` and `d3d8` failures are focus, activation and window-message checks, the `E_NOINTERFACE` expectations above, and unsynchronised maps.
 
 ## Blender 5.3 and the cost of a service (`feat/blender`)
@@ -1466,7 +1469,7 @@ The programs and the script live in the ignored `artifacts/win64/blender-full/` 
 - `crt_apps.cpp`, `crt_complex.cpp`, `platform_apps.cpp` and `dbghelp.cpp` hold the CRT, `<complex.h>`, kernel and DbgHelp names that Blender, its Python and its USD libraries import.
 - A standard handle redirected to a regular file answers the file services (`GetFileInformationByHandle`, `SetFilePointer` and so on), which Python requires at start.
 - Both processor-information calls describe virtual caches with 64-byte lines.
-- Not bound yet: `capCreateCaptureWindowA`, `OleCreatePropertyFrame`, `VariantToString`.
+- Not bound yet: `OleCreatePropertyFrame`, `VariantToString`.
 
 ### Vulkan application profiles
 
@@ -1528,7 +1531,7 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 | `cng`, `capi`, `crypt_text`, `cert_keys`, `cert_store` | bcrypt, CryptoAPI and crypt32 over `host/darwin/crypto`, `number` and `key_pairs` |
 | `locale`, `locales`, `collation`, `user_formats`, `time_zone` | languages, sort order, the user's formats, time zones |
 | `http_client`, `http_apps`, `loopback`, `urls` | WinINet and WinHTTP |
-| `ole_objects`, `ole_pictures`, `ole_monikers`, `ole_apps`, `com_bind`, `media_timers` | OLE objects, pictures and fonts, monikers and the running object table, winmm timers |
+| `ole_objects`, `ole_pictures`, `ole_monikers`, `ole_apps`, `com_bind` | OLE objects, pictures and fonts, monikers and the running object table |
 | `shlwapi_text`, `survey_apps`, `icon_files` | shlwapi, single names found by the survey, icons in files |
 
 ### Rules by area
@@ -1548,7 +1551,7 @@ Most new services are entries of `CoreOps` tables (`service_table.hpp`): a libra
 - **Memory.** `VirtualAlloc2`, `MapViewOfFile3` and `UnmapViewOfFile2` split, replace and coalesce placeholders. `HeapLock` keeps other threads out but does not wait for a heap call that is already running.
 - **x87.** The control word starts at `0x27f` (53 bits), as on Windows x64.
 - **Paths.** `..` above the root stays at the root. Byte locks reach 2^64-1.
-- **Registry.** The file format is TRG5. 32-bit views, volatile keys, rename, copy and notification exist. `Wow6432Node\Classes` is an alias. Symbolic links and `HKEY_PERFORMANCE_DATA` do not exist.
+- **Registry.** The file format is TRG6. 32-bit views, volatile keys, rename, copy and notification exist. `Wow6432Node\Classes` is an alias. Symbolic links and `HKEY_PERFORMANCE_DATA` do not exist.
 - **Streams.** `_setmode(_O_U16TEXT)`, `_O_U8TEXT` and `ccs=` work (`Streams::unicode_mode`).
 - **Time zones.** The guest uses the Mac's zone. `--time-zone NAME` or `TRANSMUTE_TIME_ZONE` takes an IANA or a Windows name; CTest sets UTC. `scripts/win64/generate-time-zones.py` writes the table from public CLDR and IANA data.
 - **Locales.** `locales` knows the identifiers of MS-LCID. Formats and names come from the host's CLDR data. `collation::compare` and the sort keys use the host's ICU with tailoring for Windows' order: use it for sorted lists too. NTDLL's `toupper` leaves lone high bytes alone, because the ANSI code page is UTF-8.
@@ -1617,13 +1620,110 @@ All programs of `apps.py` that are on this machine end with code 0, in a new pre
 - The `WinHttp.WinHttpRequest` COM class.
 - ntdll: `NtCreateMailslotFile`, directory change notification, debug objects, atom tables, timer queues.
 
+## Sound, video and input (`feat/media-dlls`)
+
+The multimedia DLLs of Windows, written from Microsoft's public documentation and the format specifications: Video for Windows, the ACM, AVIFile and winmm; DirectInput and XInput; DirectSound, XAudio2 and WASAPI; Media Foundation; DirectShow. Everything plays into the offline output and shows pictures in the guest's hidden windows. No host audio device, microphone, camera or controller is opened. [The test README](../tests/win64/multimedia/README.md) describes the output and the fixtures.
+
+### Design
+
+| Files in `src/win64/media/` | Contents |
+|---|---|
+| `core`, `registry`, `guest_file`, `media.hpp` | Exports, COM objects, events, threads and files. New exports go into a table `{library, name, function}` that `core.cpp` lists. They may belong to another DLL, and `Route::Media` finds them |
+| `wave`, `winmm`, `mmio`, `mci`, `player`, `mpeg_clip` | winmm. `wave.hpp` is the one offline output that every API ends in |
+| `vfw`, `drawdib`, `mciwnd`, `capture`, `acm`, `avifile`, `avi`, `video_codecs`, `audio_codecs` | msvfw32, avicap32, msacm32, avifil32 and the codecs Windows installs: MS RLE, Video 1, uncompressed YUV; PCM, ADPCM, G.711, GSM 6.10 |
+| `dinput`, `xinput` | One keyboard and one mouse, fed by the event script and the guest's own `SendInput`. XInput has no controller |
+| `dsound*`, `dsp.hpp` | DirectSound with its effects and 3D positions |
+| `xaudio2`, `xapo`, `x3daudio` | XAudio2 2.7, 2.8 and 2.9 |
+| `mmdevice`, `audio_client`, `audio_session`, `propsys` | WASAPI in shared mode, with loopback |
+| `mf_*`, `mfplay`, `transform`, `mp3_object`, `raster`, `sound` | Media Foundation: platform, source resolver, transforms, reader, writer, topologies, session, renderers, MFPlay |
+| `container`, `mp4*`, `muxer`, `asf`, `h264`, `host_codec` | Files taken apart and put together. H.264, HEVC, AAC, MP3 and MPEG-1 go through VideoToolbox and AudioToolbox |
+| `ds*` | DirectShow: `ds.hpp` (pins and filters), graph, device enumeration, allocator, clock, splitters, decoders, renderers (sound, video, VMR 7 and 9, EVR), qedit, qcap, the DMO wrapper |
+| `network_list` | The Network List Manager, which VLC and Qt ask for a connection |
+
+Rules that are easy to break:
+
+- **The Core lock.** One lock guards all objects during a service. It is released around every call into the guest and into kernel32, so check state again after one. Two such calls in a row are not atomic.
+- **Released references.** Dropping a `Ptr` queues the `Release`. It runs at `x.settle()` or when the service ends. Settle before asking an allocator with one buffer for it again.
+- **Guest files.** `GuestFile` passes an offset with every read and write. Several threads may use one file at a time.
+- **Tables.** An interface needs a name of its own for each method set. A DLL has to be in `system_library` in `core.cpp`.
+
+`--audio paced` (the default) plays in real time, `--audio instant` completes buffers at once.
+
+Changes outside `media/`:
+
+- **Loader.** `LOAD_WITH_ALTERED_SEARCH_PATH` and `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` now also count for the libraries that the loaded one imports. LAV Filters did not load without this.
+- **Registry.** A new prefix has `HKCR\Media Type`, with the patterns by which DirectShow recognises files. MPC-HC reads them itself. Prefixes made earlier get them when they are opened (registry format TRG6).
+- **COM.** `CoIncrementMTAUsage`, the implicit multithreaded apartment and aggregation errors that are left to the class.
+- **kernel32.** `__C_specific_handler`, `MapViewOfFile` rounding of its size to pages, `GetTempFileName` without a prefix, the debug information of `InitializeCriticalSectionEx`.
+- **Others.** comctl32 ordinal 6, `newdev.dll`, `StringFromGUID2`, `capCreateCaptureWindow`, a null GUID or prefix where Windows allows one. msvcrt's `operator new` comes from the heap and throws `bad_alloc`.
+- **Windows.** A new child window is linked to its siblings after `WM_NCCREATE`, so that MFC's splitter does not find itself while it is made.
+- `runtime/multimedia.*` and `runtime/media_timers.*` are gone. `media/` replaces it.
+
+### Fixtures
+
+All are in `tests/win64/multimedia` and run under both engines. Each script makes its input, or decodes the output with a reader of its own.
+
+| Test | What it proves |
+|---|---|
+| `win64_m6_multimedia` | exact PCM of waveOut, volume, loops, real time |
+| `win64_m6_media_files` | WAV, ACM and AVI files, read back by the script; MCI and `PlaySound` |
+| `win64_m6_media_mpeg` | MPEG-1 through MCI: every picture after seeks forwards, backwards and at random |
+| `win64_m6_media_mp3` | the MP3 decoder as a DirectX media object, at two rates, and in MCI |
+| `win64_m6_media_input` | DirectInput from the event script |
+| `win64_m6_media_foundation`, `codecs`, `record`, `play` | source resolver, transforms, reader and writer, session and MFPlay |
+| `win64_m6_media_directshow` | playback, still picture, sample grabber, AVI capture |
+| `win64_m6_media_dsound`, `xaudio2`, `wasapi` | the checksum of every frame that reaches the output |
+
+### Programs
+
+Survey cases (`python3 -B tests/win64/corpus/apps.py build-clr/transmute-win64 PREFIX NAME`), pinned in `fetch-survey.sh` (MPC-HC comes from the second survey batch):
+
+| Program | Before | Now |
+|---|---|---|
+| VirtualDub 1.10.4 x64, `virtualdub`, `virtualdub-job` | did not start: msvfw32, msacm32 and avifil32 were missing | starts and ends, also on the first run. The job recompresses an AVI file and extracts its sound; all three files are checked |
+| mpg123 1.32.10 `out123`, `out123-wave`, `out123-wasapi` | not run | one second of tone through winmm (44,111 frames) and WASAPI (44,100) |
+| MPC-HC 2.3.7, `mpchc`, `mpchc-play` | not run with a film | plays an AVI file through LAV Filters and DirectShow: about 54,000 frames of sound, 16 presents |
+| OpenMPT 1.31.15, `openmpt`, `openmpt-play` | stopped in `CSplitterWnd` | opens and closes, and opens a module. **Playing needs `WM_CHILDACTIVATE` for the shown MDI child**, which `feat/gui-apps` has; with an equivalent change here it played 732,942 frames |
+| VLC 3.0.21 with a WAV file, by hand | not run with sound | `--aout` directsound, waveout and mmdevice play all of it |
+| SDL 1.2.15 with its directx driver, by hand | `dinput.dll` was missing | draws, plays through DirectSound and gets key and mouse events |
+
+### Wine units
+
+One worker, JIT.
+
+| Program | In the first baseline | Now |
+|---|---|---|
+| avifil32 | stopped at `CreateEditableStream` | clean |
+| msvfw32, msacm32, msrle32, iccvid | did not load | clean, but for mciwnd 4 of 87, msacm 1 of 4,550 and iccvid 1 of 54 |
+| winmm | mci, mmio and wave stopped at a missing export; timer 46 of 65 failed | all ten clean |
+| dsound | crashes | all six clean |
+| dinput | did not load | dinput clean; device8, joystick8, hid, hotplug and force_feedback stop at `wintrust.dll!CryptCATOpen` |
+| xinput1_3 | 11 of 91 failed | clean |
+| mf, mfplat, mfplay, mfreadwrite, mfsrcsnk, rtworkq | did not load | clean, but for mf:transform (needs WMV and WMA) and mfplat:mfplat (needs `ID3D11Texture2D` from D3D11) |
+| msdmo, dxva2, devenum, mp3dmod | did not load | clean |
+| quartz | did not load | 13 of 17 clean; filtergraph 5 of 7,093, videorenderer 2 of 2,492, vmr7 22 of 3,075, vmr9 2 of 3,978 |
+| qcap, qedit, qasf | did not load or skipped | clean, but for qedit:timeline (skipped) and qasf:asfreader (no ASF reader) |
+| xaudio2_7, xaudio2_8 | skipped, did not load | clean |
+| mmdevapi, netprofm | skipped or crashed | clean |
+| evr, amstream | did not load | evr stops at `MFCreateVideoPresenter`; amstream is not there |
+
+What still fails belongs mostly to windows: the smallest width of a window (filtergraph), which window is on top or active (videorenderer, vmr7, vmr9), and flags of DirectDraw surfaces (vmr7).
+
+### Left to do
+
+- **DirectShow:** amstream, the EVR's own mixer and presenter objects, `IAMTimeline`, the ASF reader and writer, more than one stream in the VMR, overlays, MPEG-2 files, script interfaces (`IMediaControl::AddSourceFilter`, `get_FilterCollection`). `RenderFile` connects a null renderer that is already in the graph to the undecoded stream.
+- **Media Foundation:** WMV and WMA, HTTP, third-party byte stream handlers, HEVC in the MP4 writer. The sink writer never slows down its caller. mf:mf failed once in 31 runs in its own shutdown test.
+- **Sound:** exclusive mode and capture in WASAPI, `ISpatialAudioClient`, `IDeviceTopology`; WMA and XMA in XAudio2, its versions before 2.7 and XACT; reverb presets in DirectSound.
+- **Input:** an exclusive keyboard still sends key messages, and an exclusive mouse does not hide the pointer. There is no joystick and no force feedback.
+- **MCI:** no CD, MIDI or recording device.
+
 ## Current blockers and next steps
 
 1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.
 2. Broaden graphics, COM and managed library support. Current CLI support is a subset of IL and BCL with unsigned sibling assemblies. The runtime has no managed finalization or resurrection. The C# collector tests are separate from native x64 JIT tests. File dialogs remain scripted without hooks or custom templates.
 3. Broaden compatibility beyond the survey in `tests/win64/corpus/survey.py`. Add programs to `scripts/win64/fetch-survey.sh` and fix the first failure of each; `--trace` reports failed `GetProcAddress` lookups. Open items: a low-address layout for images without high-entropy ASLR, launching programs from outside the prefix with their real directory, the networking gaps listed above, and interactive console input.
 4. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
-5. Raise the [Wine conformance](#wine-conformance-tests) numbers. The largest single unlock is `combase.dll`: binding its COM and WinRT exports to the existing ole32 services would let 40 programs load. Then come the DirectX and Media Foundation DLLs, and the services listed in that section. Re-run the suite and refresh the baseline after each runtime change.
+5. Raise the [Wine conformance](#wine-conformance-tests) numbers. Start with the services listed in that section. Re-run the suite and refresh the baseline after each runtime change.
 
 Blender 2.79b and 4.5.18 were only probed at startup from partial packages. Blender 5.3.1 replaces them (see above).
 

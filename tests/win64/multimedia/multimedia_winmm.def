@@ -16,6 +16,9 @@ EXPORTS
     waveOutRestart
     waveOutReset
     waveOutClose
+    waveOutBreakLoop
+    waveOutGetVolume
+    waveOutSetVolume
     timeGetDevCaps
     timeBeginPeriod
     timeEndPeriod

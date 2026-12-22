@@ -121,6 +121,11 @@ add_test(NAME win64_loader_datafile
         "$<TARGET_FILE:transmute-win64>" "${WIN64_clang}" "${WIN64_lld_link}" "${WIN64_llvm_dlltool}"
         "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_loader_datafile PROPERTIES TIMEOUT 65)
+add_test(NAME win64_loader_beside
+    COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/win64/loader/beside.py"
+        "$<TARGET_FILE:transmute-win64>" "${WIN64_clang}" "${WIN64_lld_link}" "${WIN64_llvm_dlltool}"
+        "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_loader_beside PROPERTIES TIMEOUT 65)
 add_test(NAME win64_loader_lifecycle
     COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/win64/loader/lifecycle.py"
         "$<TARGET_FILE:transmute-win64>" "${WIN64_clang}" "${WIN64_lld_link}" "${WIN64_llvm_dlltool}"
@@ -236,6 +241,54 @@ win64_fixture(multimedia SOURCE "${media_tests}/multimedia.c" HEADERS "${api_hea
 add_test(NAME win64_m6_multimedia COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/verify.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/multimedia.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_multimedia PROPERTIES TIMEOUT 60)
+win64_fixture(media_files SOURCE "${media_tests}/files.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_files COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/files.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_files.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_files PROPERTIES TIMEOUT 120)
+win64_fixture(media_mpeg SOURCE "${media_tests}/mpeg.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_mpeg COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/mpeg.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_mpeg.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_mpeg PROPERTIES TIMEOUT 120)
+win64_fixture(media_mp3 SOURCE "${media_tests}/mp3.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_mp3 COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/mp3.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_mp3.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_mp3 PROPERTIES TIMEOUT 120)
+win64_fixture(media_input SOURCE "${media_tests}/input.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_input COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/input.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_input.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_input PROPERTIES TIMEOUT 60)
+win64_fixture(media_foundation SOURCE "${media_tests}/foundation.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_foundation COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/foundation.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_foundation.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_foundation PROPERTIES TIMEOUT 120)
+win64_fixture(media_codecs SOURCE "${media_tests}/codecs.c" HEADERS "${api_header}" "${media_tests}/samples.h" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_codecs COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/codecs.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_codecs.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_codecs PROPERTIES TIMEOUT 180)
+win64_fixture(media_record SOURCE "${media_tests}/record.c" HEADERS "${api_header}" "${media_tests}/samples.h" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_record COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/record.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_record.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_record PROPERTIES TIMEOUT 240)
+win64_fixture(media_play SOURCE "${media_tests}/play.c" HEADERS "${api_header}" "${media_tests}/samples.h" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_play COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/play.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_play.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_play PROPERTIES TIMEOUT 240)
+win64_fixture(media_directshow SOURCE "${media_tests}/directshow.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_directshow COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/directshow.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_directshow.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_directshow PROPERTIES TIMEOUT 240)
+win64_fixture(media_dsound SOURCE "${media_tests}/dsound.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_dsound COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/dsound.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_dsound.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_dsound PROPERTIES TIMEOUT 120)
+win64_fixture(media_xaudio2 SOURCE "${media_tests}/xaudio2.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_xaudio2 COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/xaudio2.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_xaudio2.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_xaudio2 PROPERTIES TIMEOUT 120)
+win64_fixture(media_wasapi SOURCE "${media_tests}/wasapi.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_wasapi COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/wasapi.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_wasapi.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_wasapi PROPERTIES TIMEOUT 120)
 
 win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)

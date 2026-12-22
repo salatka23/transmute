@@ -523,9 +523,6 @@ Va aligned(Context& x) { // _aligned_malloc(size, alignment), _aligned_realloc(b
     if (!block && x.arg(at)) set_error(x,enomem);
     return block;
 }
-Va allocate(Context& x) { // operator new
-    return CoreOps::invoke(x,V,"??2@YAPEAX_K@Z",{x.arg(0)});
-}
 Va check_heap(Context& x) { return Dword(kernel(x,"HeapValidate",{kernel(x,"GetProcessHeap",{}),0,0})) ? Va(-2) : Va(-4); }
 Va walk_heap(Context& x) { // (_heapinfo {pointer, size, used}*)
     if (!x.arg(0)) return invalid(x), Va(-6); // _HEAPBADPTR
@@ -662,6 +659,12 @@ Va print(Context& x) {
 std::vector<Va> CoreOps::open_files(Context& x, bool temporary) { return x.r.streams_.open_files(temporary); }
 
 std::span<const CoreOps::Entry> CoreOps::crt() {
+    static constexpr Handler allocate = [](Context& x) -> Va { // operator new
+        if (const auto block = virtual_memory(x,"malloc",{x.arg(0)})) return block;
+        x.r.cxx_throw(x.t,x.c,"std::bad_alloc",x.r.cxx_symbol("text:bad_alloc"),{});
+        x.completed = true;
+        return 0;
+    };
 #define TRY_LOCALE(name, handler) {C,name,handler}, {C,name "_l",handler}
     static constexpr Entry entries[]{
         {C,"_ecvt",digits}, {C,"_fcvt",digits}, {C,"_fcvt_s",digits_checked}, {C,"_gcvt",shortest}, {C,"_gcvt_s",shortest_checked},

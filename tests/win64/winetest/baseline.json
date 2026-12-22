@@ -6,7 +6,10 @@
   "advapi32_test:cred",
   "advapi32_test:crypt",
   "advapi32_test:crypt_lmhash",
+  "advapi32_test:lsa",
   "apphelp_test:apphelp",
+  "avifil32_test:api",
+  "bcrypt_test:bcrypt",
   "cmd.exe_test:batch",
   "cmd.exe_test:directory",
   "combase_test:string",
@@ -19,6 +22,7 @@
   "comdlg32_test:printdlg",
   "concrt140_test:concrt140",
   "conhost.exe_test:tty",
+  "crypt32_test:base64",
   "crypt32_test:crl",
   "crypt32_test:ctl",
   "crypt32_test:main",
@@ -37,6 +41,8 @@
   "ddraw_test:refcount",
   "ddrawex_test:ddrawex",
   "ddrawex_test:surface",
+  "devenum_test:devenum",
+  "dinput_test:dinput",
   "directmanipulation_test:manipulation",
   "dmband_test:dmband",
   "dmime_test:dmime",
@@ -49,11 +55,16 @@
   "dsound_test:capture",
   "dsound_test:ds3d",
   "dsound_test:ds3d8",
+  "dsound_test:dsound",
+  "dsound_test:dsound8",
+  "dsound_test:duplex",
+  "dsound_test:propset",
   "dswave_test:dswave",
   "dwmapi_test:dwmapi",
   "dwrite_test:analyzer",
   "dxcore_test:dxcore",
   "dxdiagn_test:provider",
+  "dxva2_test:dxva2",
   "explorer.exe_test:explorer",
   "explorerframe_test:nstc",
   "fc.exe_test:fc",
@@ -87,6 +98,9 @@
   "imagehlp_test:integrity",
   "infosoft_test:infosoft",
   "jsproxy_test:jsproxy",
+  "kernel32_test:comm",
+  "kernel32_test:drive",
+  "kernel32_test:format_msg",
   "kernel32_test:generated",
   "kernel32_test:power",
   "kernel32_test:time",
@@ -99,20 +113,32 @@
   "mapi32_test:imalloc",
   "mapi32_test:prop",
   "mapi32_test:util",
+  "mf_test:mf",
+  "mf_test:topology",
+  "mfplay_test:mfplay",
+  "mfreadwrite_test:mfplat",
+  "mfsrcsnk_test:mfsrcsnk",
   "mmcndmgr_test:mmcndmgr",
   "mmdevapi_test:capture",
   "mmdevapi_test:dependency",
+  "mmdevapi_test:mmdevenum",
+  "mmdevapi_test:propstore",
+  "mmdevapi_test:render",
   "mmdevapi_test:spatialaudio",
+  "mp3dmod_test:mp3dmod",
   "mpr_test:mpr",
+  "mscoree_test:comtest",
   "mscoree_test:debugging",
   "mscoree_test:metahost",
   "mscoree_test:mscoree",
   "msctf_test:inputprocessor",
+  "msdmo_test:msdmo",
   "msftedit_test:richole",
   "mshtml_test:events",
   "mshtml_test:htmldoc",
   "mshtml_test:htmllocation",
   "mspatcha_test:apply_patch",
+  "msrle32_test:msrle",
   "msscript.ocx_test:msscript",
   "msvcirt_test:msvcirt",
   "msvcp100_test:misc",
@@ -130,7 +156,10 @@
   "msvcrt_test:data",
   "msvcrt_test:heap",
   "msvcrt_test:signal",
+  "msvcrt_test:time",
   "msvcrtd_test:debug",
+  "msvfw32_test:drawdib",
+  "msvfw32_test:msvfw",
   "msxml3_test:domdoc",
   "msxml3_test:saxreader",
   "msxml3_test:xmldoc",
@@ -147,23 +176,47 @@
   "netcfgx_test:netcfgx",
   "netprofm_test:list",
   "ntdll_test:generated",
-  "ntdll_test:pipe",
   "ntdll_test:reg",
   "ntdll_test:rtlbitmap",
   "ole32_test:dragdrop",
   "ole32_test:errorinfo",
+  "ole32_test:hglobalstream",
   "ole32_test:propvariant",
   "ole32_test:stg_prop",
   "oleacc_test:main",
   "oleaut32_test:safearray",
   "opcservices_test:opcservices",
   "pstorec_test:pstorec",
+  "qasf_test:dmowrapper",
+  "qcap_test:audiorecord",
+  "qcap_test:avico",
+  "qcap_test:avimux",
+  "qcap_test:capturegraph",
+  "qcap_test:filewriter",
+  "qcap_test:qcap",
+  "qcap_test:smartteefilter",
+  "qcap_test:videocapture",
   "qedit_test:mediadet",
+  "qedit_test:nullrenderer",
   "qedit_test:samplegrabber",
   "qedit_test:timeline",
   "qmgr_test:enum_jobs",
   "qmgr_test:job",
   "qmgr_test:qmgr",
+  "quartz_test:acmwrapper",
+  "quartz_test:avidec",
+  "quartz_test:avisplit",
+  "quartz_test:dsoundrender",
+  "quartz_test:filesource",
+  "quartz_test:filtermapper",
+  "quartz_test:memallocator",
+  "quartz_test:mpegaudio",
+  "quartz_test:mpeglayer3",
+  "quartz_test:mpegsplit",
+  "quartz_test:mpegvideo",
+  "quartz_test:passthrough",
+  "quartz_test:systemclock",
+  "quartz_test:waveparser",
   "rasapi32_test:rasapi",
   "reg.exe_test:add",
   "reg.exe_test:copy",
@@ -172,11 +225,14 @@
   "riched20_test:txtsrv",
   "riched32_test:editor",
   "rpcrt4_test:generated",
+  "rsaenh_test:rsaenh",
+  "rtworkq_test:rtworkq",
   "sc.exe_test:sc",
   "schtasks.exe_test:schtasks",
   "secur32_test:main",
   "secur32_test:negotiate",
   "secur32_test:ntlm",
+  "services.exe_test:service",
   "shdocvw_test:shortcut",
   "shell32_test:ebrowser",
   "shell32_test:generated",
@@ -184,7 +240,10 @@
   "shlwapi_test:assoc",
   "shlwapi_test:clist",
   "shlwapi_test:generated",
+  "shlwapi_test:istream",
   "shlwapi_test:shreg",
+  "shlwapi_test:string",
+  "shlwapi_test:thread",
   "tasklist.exe_test:tasklist",
   "threadpoolwinrt_test:threadpool",
   "timeout.exe_test:timeout",
@@ -193,6 +252,7 @@
   "ucrtbase_test:environ",
   "ucrtbase_test:printf",
   "ucrtbase_test:scanf",
+  "ucrtbase_test:thread",
   "uianimation_test:uianimation",
   "urlmon_test:generated",
   "user32_test:broadcast",
@@ -224,15 +284,23 @@
   "windows.ui.xaml_test:xaml",
   "windows.ui_test:uisettings",
   "windows.web_test:web",
+  "wininet_test:ftp",
   "wininet_test:generated",
   "winmm_test:capture",
   "winmm_test:generated",
+  "winmm_test:mci",
+  "winmm_test:mcicda",
   "winmm_test:mixer",
+  "winmm_test:mmio",
+  "winmm_test:timer",
+  "winmm_test:wave",
   "winscard_test:winscard",
   "wintrust_test:asn",
   "ws2_32_test:afd",
   "wscript.exe_test:run",
   "xactengine3_7_test:xact3",
+  "xaudio2_7_test:xaudio2",
+  "xaudio2_8_test:xaudio2",
   "xcopy.exe_test:xcopy",
   "xinput1_3_test:xinput"
  ],
@@ -282,56 +350,34 @@
   "d3dx9_36_test": "AMD64 PE: unresolved import d3dx9_36.dll!D3DXAssembleShader",
   "d3dx9_42_test": "AMD64 PE: unresolved import d3dx9_42.dll!D3DXAssembleShader",
   "d3dx9_43_test": "AMD64 PE: unresolved import d3dx9_43.dll!D3DXAssembleShader",
-  "devenum_test": "AMD64 PE: unresolved import msdmo.dll!DMOEnum",
   "dhcpcsvc_test": "AMD64 PE: unresolved import dhcpcsvc.dll!DhcpRequestParams",
-  "dinput_test": "AMD64 PE: unresolved import dinput.dll!DirectInputCreateA",
   "dxgi_test": "AMD64 PE: unresolved import d3d10_1.dll!D3D10CreateDevice1",
-  "dxva2_test": "AMD64 PE: unresolved import dxva2.dll!DXVA2CreateDirect3DDeviceManager9",
-  "evr_test": "AMD64 PE: unresolved import dxva2.dll!DXVA2CreateDirect3DDeviceManager9",
   "faultrep_test": "AMD64 PE: unresolved import faultrep.dll!AddERExcludedApplicationA",
   "hlink_test": "AMD64 PE: unresolved import hlink.dll!HlinkClone",
   "httpapi_test": "AMD64 PE: unresolved import httpapi.dll!HttpAddUrl",
-  "iccvid_test": "AMD64 PE: unresolved import msvfw32.dll!ICClose",
   "icmui_test": "AMD64 PE: unresolved import icmui.dll!SetupColorMatchingW",
   "inetcomm_test": "AMD64 PE: unresolved import inetcomm.dll!MimeOleCreateMessage",
   "inetmib1_test": "AMD64 PE: unresolved import snmpapi.dll!SnmpUtilOidCmp",
-  "ir50_32_test": "AMD64 PE: unresolved import msvfw32.dll!ICClose",
   "lz32_test": "AMD64 PE: unresolved import lz32.dll!LZClose",
-  "mf_test": "AMD64 PE: unresolved import mf.dll!MFCreateAudioRenderer",
-  "mfmediaengine_test": "AMD64 PE: unresolved import mf.dll!MFCreateAudioRenderer",
-  "mfplat_test": "AMD64 PE: unresolved import mfplat.dll!CreatePropertyStore",
-  "mfplay_test": "AMD64 PE: unresolved import mfplay.dll!MFPCreateMediaPlayer",
-  "mfreadwrite_test": "AMD64 PE: unresolved import dxva2.dll!DXVA2CreateDirect3DDeviceManager9",
-  "mfsrcsnk_test": "AMD64 PE: unresolved import mfsrcsnk.dll!MFCreateWAVEMediaSink",
-  "mp3dmod_test": "AMD64 PE: unresolved import msdmo.dll!MoFreeMediaType",
-  "msacm32_test": "AMD64 PE: unresolved import msacm32.dll!acmDriverAddA",
   "msado15_test": "AMD64 PE: unresolved import odbccp32.dll!SQLConfigDataSource",
   "msasn1_test": "AMD64 PE: unresolved import msasn1.dll!ASN1_CloseDecoder",
   "mscms_test": "AMD64 PE: unresolved import mscms.dll!AssociateColorProfileWithDeviceA",
   "msdasql_test": "AMD64 PE: unresolved import odbccp32.dll!SQLConfigDataSource",
-  "msdmo_test": "AMD64 PE: unresolved import msdmo.dll!DMOEnum",
   "msi_test": "AMD64 PE: unresolved import odbccp32.dll!SQLGetInstalledDrivers",
-  "msrle32_test": "AMD64 PE: unresolved import msvfw32.dll!ICClose",
   "msvcr100_test": "AMD64 PE: unresolved import msvcr100.dll!__getmainargs",
   "msvcr110_test": "AMD64 PE: unresolved import msvcr110.dll!__getmainargs",
   "msvcr70_test": "AMD64 PE: unresolved import msvcr70.dll!__getmainargs",
   "msvcr71_test": "AMD64 PE: unresolved import msvcr71.dll!__getmainargs",
   "msvcr80_test": "AMD64 PE: unresolved import msvcr80.dll!__getmainargs",
   "msvcr90_test": "AMD64 PE: unresolved import msvcr90.dll!__AdjustPointer",
-  "msvfw32_test": "AMD64 PE: unresolved import msvfw32.dll!DrawDibClose",
   "ninput_test": "AMD64 PE: unresolved import ninput.dll!CreateInteractionContext",
   "nsi_test": "AMD64 PE: unresolved import nsi.dll!NsiAllocateAndGetTable",
   "ntdsapi_test": "AMD64 PE: unresolved import ntdsapi.dll!DsClientMakeSpnForTargetServerW",
-  "ntoskrnl.exe_test": "AMD64 PE: unresolved import newdev.dll!UpdateDriverForPlugAndPlayDevicesA",
   "odbc32_test": "AMD64 PE: unresolved import odbc32.dll!SQLAllocConnect",
   "odbccp32_test": "AMD64 PE: unresolved import odbccp32.dll!SQLConfigDataSource",
   "prntvpt_test": "AMD64 PE: unresolved import prntvpt.dll!PTCloseProvider",
-  "qasf_test": "AMD64 PE: unresolved import msdmo.dll!DMORegister",
-  "qcap_test": "AMD64 PE: unresolved import msvfw32.dll!ICInstall",
-  "quartz_test": "AMD64 PE: unresolved import msdmo.dll!DMORegister",
   "qwave_test": "AMD64 PE: unresolved import qwave.dll!QOSCloseHandle",
   "rometadata_test": "AMD64 PE: unresolved import rometadata.dll!MetaDataGetDispenser",
-  "rtworkq_test": "AMD64 PE: unresolved import rtworkq.dll!RtwqAllocateWorkQueue",
   "slc_test": "AMD64 PE: unresolved import slc.dll!SLGetWindowsInformationDWORD",
   "snmpapi_test": "AMD64 PE: unresolved import snmpapi.dll!SnmpUtilMemAlloc",
   "sxs_test": "AMD64 PE: unresolved import sxs.dll!CreateAssemblyCache",
@@ -350,7 +396,6 @@
   "wmvcore_test": "AMD64 PE: unresolved import wmvcore.dll!WMCheckURLExtension",
   "wsdapi_test": "AMD64 PE: unresolved import wsdapi.dll!WSDAllocateLinkedMemory",
   "wsnmp32_test": "AMD64 PE: unresolved import wsnmp32.dll!SnmpCleanup",
-  "xaudio2_8_test": "AMD64 PE: unresolved import xaudio2_8.dll!#3",
   "xmllite_test": "AMD64 PE: unresolved import xmllite.dll!CreateXmlReader"
  },
  "units": {
@@ -360,9 +405,9 @@
    "failures": 0
   },
   "advapi32_test:crypt": {
-   "state": "failed",
-   "executed": 58,
-   "failures": 40
+   "state": "clean",
+   "executed": 166,
+   "failures": 0
   },
   "advapi32_test:crypt_lmhash": {
    "state": "skipped",
@@ -385,16 +430,14 @@
    "failures": 0
   },
   "advapi32_test:eventlog": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "advapi32.dll!CloseEventLog"
+   "state": "failed",
+   "executed": 184,
+   "failures": 45
   },
   "advapi32_test:lsa": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "advapi32.dll!LsaLookupSids"
+   "state": "clean",
+   "executed": 98,
+   "failures": 0
   },
   "advapi32_test:perf": {
    "state": "unimplemented",
@@ -403,22 +446,19 @@
    "service": "advapi32.dll!PerfStartProvider"
   },
   "advapi32_test:registry": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "advapi32.dll!RegSetKeySecurity"
+   "failures": 0
   },
   "advapi32_test:security": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "advapi32.dll!GetKernelObjectSecurity"
+   "failures": 0
   },
   "advapi32_test:service": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "advapi32.dll!GetServiceDisplayNameA"
+   "failures": 0
   },
   "amstream_test:amstream": {
    "state": "crash",
@@ -431,16 +471,14 @@
    "failures": 0
   },
   "avifil32_test:api": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "avifil32.dll!CreateEditableStream"
+   "state": "clean",
+   "executed": 228,
+   "failures": 0
   },
   "bcrypt_test:bcrypt": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "bcrypt.dll!BCryptGetFipsAlgorithmMode"
+   "state": "clean",
+   "executed": 23277,
+   "failures": 0
   },
   "browseui_test:autocomplete": {
    "state": "crash",
@@ -667,10 +705,9 @@
    "failures": 13
   },
   "comsvcs_test:comsvcs": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ole32.dll!MkParseDisplayName"
+   "failures": 0
   },
   "comsvcs_test:property": {
    "state": "crash",
@@ -694,14 +731,14 @@
    "service": "credui.dll!CredUIConfirmCredentialsW"
   },
   "crypt32_test:base64": {
-   "state": "failed",
-   "executed": 3738,
-   "failures": 600
+   "state": "clean",
+   "executed": 3723,
+   "failures": 0
   },
   "crypt32_test:cert": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 629,
+   "failures": 79
   },
   "crypt32_test:chain": {
    "state": "crash",
@@ -720,8 +757,8 @@
   },
   "crypt32_test:encode": {
    "state": "failed",
-   "executed": 4534,
-   "failures": 959
+   "executed": 4613,
+   "failures": 855
   },
   "crypt32_test:main": {
    "state": "clean",
@@ -731,22 +768,22 @@
   "crypt32_test:message": {
    "state": "failed",
    "executed": 134,
-   "failures": 81
+   "failures": 80
   },
   "crypt32_test:msg": {
    "state": "failed",
-   "executed": 930,
-   "failures": 594
+   "executed": 931,
+   "failures": 584
   },
   "crypt32_test:object": {
    "state": "failed",
    "executed": 16,
-   "failures": 7
+   "failures": 4
   },
   "crypt32_test:oid": {
    "state": "failed",
-   "executed": 156,
-   "failures": 49
+   "executed": 171,
+   "failures": 24
   },
   "crypt32_test:protectdata": {
    "state": "clean",
@@ -866,7 +903,7 @@
   "ddraw_test:ddraw1": {
    "state": "failed",
    "executed": 6360,
-   "failures": 77
+   "failures": 76
   },
   "ddraw_test:ddraw2": {
    "state": "failed",
@@ -876,7 +913,7 @@
   "ddraw_test:ddraw4": {
    "state": "failed",
    "executed": 6919,
-   "failures": 80
+   "failures": 81
   },
   "ddraw_test:ddraw7": {
    "state": "failed",
@@ -912,6 +949,46 @@
    "state": "failed",
    "executed": 160,
    "failures": 3
+  },
+  "devenum_test:devenum": {
+   "state": "clean",
+   "executed": 570,
+   "failures": 0
+  },
+  "dinput_test:device8": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "wintrust.dll!CryptCATOpen"
+  },
+  "dinput_test:dinput": {
+   "state": "clean",
+   "executed": 2523,
+   "failures": 0
+  },
+  "dinput_test:force_feedback": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "wintrust.dll!CryptCATOpen"
+  },
+  "dinput_test:hid": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "wintrust.dll!CryptCATOpen"
+  },
+  "dinput_test:hotplug": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "wintrust.dll!CryptCATOpen"
+  },
+  "dinput_test:joystick8": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "wintrust.dll!CryptCATOpen"
   },
   "directmanipulation_test:manipulation": {
    "state": "skipped",
@@ -1019,45 +1096,44 @@
    "failures": 0
   },
   "dsound_test:capture": {
-   "state": "failed",
-   "executed": 6,
-   "failures": 4
+   "state": "clean",
+   "executed": 31,
+   "failures": 0
   },
   "dsound_test:ds3d": {
    "state": "clean",
-   "executed": 1,
+   "executed": 4009,
    "failures": 0
   },
   "dsound_test:ds3d8": {
    "state": "clean",
-   "executed": 1,
+   "executed": 757,
    "failures": 0
   },
   "dsound_test:dsound": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 3498,
    "failures": 0
   },
   "dsound_test:dsound8": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 5311,
    "failures": 0
   },
   "dsound_test:duplex": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 45,
    "failures": 0
   },
   "dsound_test:propset": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 74,
    "failures": 0
   },
   "dssenh_test:dssenh": {
-   "state": "unimplemented",
+   "state": "timeout",
    "executed": 0,
-   "failures": 0,
-   "service": "advapi32.dll!CryptDuplicateKey"
+   "failures": 0
   },
   "dswave_test:dswave": {
    "state": "skipped",
@@ -1098,6 +1174,17 @@
    "state": "clean",
    "executed": 2,
    "failures": 0
+  },
+  "dxva2_test:dxva2": {
+   "state": "clean",
+   "executed": 148,
+   "failures": 0
+  },
+  "evr_test:evr": {
+   "state": "unimplemented",
+   "executed": 0,
+   "failures": 0,
+   "service": "evr.dll!MFCreateVideoPresenter"
   },
   "explorer.exe_test:explorer": {
    "state": "skipped",
@@ -1170,9 +1257,9 @@
    "failures": 108
   },
   "gdi32_test:brush": {
-   "state": "failed",
+   "state": "clean",
    "executed": 699,
-   "failures": 2
+   "failures": 0
   },
   "gdi32_test:clipping": {
    "state": "clean",
@@ -1328,6 +1415,11 @@
    "executed": 3,
    "failures": 0
   },
+  "iccvid_test:iccvid": {
+   "state": "failed",
+   "executed": 54,
+   "failures": 1
+  },
   "ieframe_test:ie": {
    "state": "failed",
    "executed": 2,
@@ -1375,6 +1467,11 @@
    "executed": 0,
    "failures": 0,
    "service": "iphlpapi.dll!GetIfEntry"
+  },
+  "ir50_32_test:ir50_32": {
+   "state": "skipped",
+   "executed": 0,
+   "failures": 0
   },
   "itss_test:protocol": {
    "state": "crash",
@@ -1424,19 +1521,17 @@
   "kernel32_test:codepage": {
    "state": "failed",
    "executed": 394674,
-   "failures": 238
+   "failures": 233
   },
   "kernel32_test:comm": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!GetDefaultCommConfigA"
+   "state": "clean",
+   "executed": 8842,
+   "failures": 0
   },
   "kernel32_test:console": {
-   "state": "unimplemented",
+   "state": "timeout",
    "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!SetConsoleScreenBufferSize"
+   "failures": 0
   },
   "kernel32_test:debugger": {
    "state": "timeout",
@@ -1446,12 +1541,12 @@
   "kernel32_test:directory": {
    "state": "failed",
    "executed": 100,
-   "failures": 15
+   "failures": 11
   },
   "kernel32_test:drive": {
-   "state": "failed",
+   "state": "clean",
    "executed": 131,
-   "failures": 3
+   "failures": 0
   },
   "kernel32_test:environ": {
    "state": "failed",
@@ -1464,15 +1559,14 @@
    "failures": 29
   },
   "kernel32_test:file": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ntdll.dll!NtUnlockFile"
+   "failures": 0
   },
   "kernel32_test:format_msg": {
-   "state": "failed",
-   "executed": 1336,
-   "failures": 349
+   "state": "clean",
+   "executed": 1551,
+   "failures": 0
   },
   "kernel32_test:generated": {
    "state": "clean",
@@ -1480,10 +1574,9 @@
    "failures": 0
   },
   "kernel32_test:heap": {
-   "state": "unimplemented",
+   "state": "timeout",
    "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!HeapLock"
+   "failures": 0
   },
   "kernel32_test:loader": {
    "state": "crash",
@@ -1491,16 +1584,15 @@
    "failures": 0
   },
   "kernel32_test:locale": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!SetLocaleInfoA"
+   "state": "failed",
+   "executed": 2303407,
+   "failures": 195
   },
   "kernel32_test:mailslot": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "kernel32.dll!GetMailslotInfo"
+   "service": "ntdll.dll!NtCreateMailslotFile"
   },
   "kernel32_test:module": {
    "state": "crash",
@@ -1509,8 +1601,8 @@
   },
   "kernel32_test:path": {
    "state": "failed",
-   "executed": 202536,
-   "failures": 55
+   "executed": 202530,
+   "failures": 46
   },
   "kernel32_test:pipe": {
    "state": "crash",
@@ -1523,36 +1615,34 @@
    "failures": 0
   },
   "kernel32_test:process": {
-   "state": "timeout",
-   "executed": 59,
-   "failures": 0
+   "state": "failed",
+   "executed": 2838,
+   "failures": 409
   },
   "kernel32_test:profile": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!WritePrivateProfileStructA"
+   "state": "failed",
+   "executed": 578,
+   "failures": 95
   },
   "kernel32_test:resource": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!BeginUpdateResourceA"
+   "state": "failed",
+   "executed": 554,
+   "failures": 1
   },
   "kernel32_test:sync": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 360548,
+   "failures": 2096
   },
   "kernel32_test:thread": {
    "state": "failed",
    "executed": 962,
-   "failures": 178
+   "failures": 170
   },
   "kernel32_test:time": {
    "state": "failed",
-   "executed": 2247,
-   "failures": 60
+   "executed": 2356,
+   "failures": 8
   },
   "kernel32_test:timer": {
    "state": "clean",
@@ -1570,14 +1660,14 @@
    "failures": 85
   },
   "kernel32_test:virtual": {
-   "state": "crash",
-   "executed": 10,
+   "state": "timeout",
+   "executed": 13,
    "failures": 0
   },
   "kernel32_test:volume": {
    "state": "failed",
    "executed": 319,
-   "failures": 74
+   "failures": 61
   },
   "kernelbase_test:file": {
    "state": "skipped",
@@ -1596,7 +1686,7 @@
   },
   "kernelbase_test:process": {
    "state": "clean",
-   "executed": 3,
+   "executed": 117,
    "failures": 0
   },
   "kernelbase_test:security": {
@@ -1634,6 +1724,47 @@
    "executed": 0,
    "failures": 0
   },
+  "mf_test:mf": {
+   "state": "clean",
+   "executed": 4594,
+   "failures": 0
+  },
+  "mf_test:topology": {
+   "state": "clean",
+   "executed": 2684,
+   "failures": 0
+  },
+  "mf_test:transform": {
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
+  },
+  "mfmediaengine_test:mfmediaengine": {
+   "state": "skipped",
+   "executed": 0,
+   "failures": 0
+  },
+  "mfplat_test:mfplat": {
+   "state": "unimplemented",
+   "executed": 157,
+   "failures": 1,
+   "service": "d3d11.dll!ID3D11Texture2D.slot4"
+  },
+  "mfplay_test:mfplay": {
+   "state": "clean",
+   "executed": 202,
+   "failures": 0
+  },
+  "mfreadwrite_test:mfplat": {
+   "state": "clean",
+   "executed": 2806,
+   "failures": 0
+  },
+  "mfsrcsnk_test:mfsrcsnk": {
+   "state": "clean",
+   "executed": 898,
+   "failures": 0
+  },
   "mlang_test:mlang": {
    "state": "unimplemented",
    "executed": 0,
@@ -1646,33 +1777,38 @@
    "failures": 0
   },
   "mmdevapi_test:capture": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 1,
    "failures": 0
   },
   "mmdevapi_test:dependency": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 11,
    "failures": 0
   },
   "mmdevapi_test:mmdevenum": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 69,
    "failures": 0
   },
   "mmdevapi_test:propstore": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 38,
    "failures": 0
   },
   "mmdevapi_test:render": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 4580,
    "failures": 0
   },
   "mmdevapi_test:spatialaudio": {
    "state": "clean",
-   "executed": 1,
+   "executed": 3,
+   "failures": 0
+  },
+  "mp3dmod_test:mp3dmod": {
+   "state": "clean",
+   "executed": 292,
    "failures": 0
   },
   "mpr_test:mpr": {
@@ -1680,11 +1816,15 @@
    "executed": 320,
    "failures": 31
   },
+  "msacm32_test:msacm": {
+   "state": "failed",
+   "executed": 4550,
+   "failures": 1
+  },
   "mscoree_test:comtest": {
-   "state": "unimplemented",
-   "executed": 133,
-   "failures": 125,
-   "service": "shell32.dll!IsUserAnAdmin"
+   "state": "clean",
+   "executed": 8,
+   "failures": 0
   },
   "mscoree_test:debugging": {
    "state": "skipped",
@@ -1704,6 +1844,11 @@
   "msctf_test:inputprocessor": {
    "state": "skipped",
    "executed": 0,
+   "failures": 0
+  },
+  "msdmo_test:msdmo": {
+   "state": "clean",
+   "executed": 46,
    "failures": 0
   },
   "msftedit_test:richole": {
@@ -1764,6 +1909,11 @@
   "mspatcha_test:apply_patch": {
    "state": "skipped",
    "executed": 0,
+   "failures": 0
+  },
+  "msrle32_test:msrle": {
+   "state": "clean",
+   "executed": 45,
    "failures": 0
   },
   "msscript.ocx_test:msscript": {
@@ -1868,53 +2018,48 @@
   },
   "msvcrt_test:data": {
    "state": "clean",
-   "executed": 23,
+   "executed": 25,
    "failures": 0
   },
   "msvcrt_test:dir": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "msvcrt.dll!_makepath"
+   "state": "failed",
+   "executed": 367,
+   "failures": 3
   },
   "msvcrt_test:environ": {
    "state": "failed",
    "executed": 102,
-   "failures": 25
+   "failures": 18
   },
   "msvcrt_test:file": {
-   "state": "unimplemented",
-   "executed": 33,
-   "failures": 14,
-   "service": "msvcrt.dll!_fstat"
+   "state": "timeout",
+   "executed": 43,
+   "failures": 24
   },
   "msvcrt_test:heap": {
    "state": "failed",
-   "executed": 11,
+   "executed": 633,
    "failures": 1
   },
   "msvcrt_test:locale": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "msvcrt.dll!_Gettnames"
+   "failures": 0
   },
   "msvcrt_test:misc": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "msvcrt.dll!_beginthread"
+   "state": "failed",
+   "executed": 587,
+   "failures": 159
   },
   "msvcrt_test:printf": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "msvcrt.dll!_fcvt"
+   "state": "failed",
+   "executed": 960,
+   "failures": 11
   },
   "msvcrt_test:scanf": {
    "state": "failed",
    "executed": 151,
-   "failures": 23
+   "failures": 4
   },
   "msvcrt_test:signal": {
    "state": "clean",
@@ -1925,17 +2070,31 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "msvcrt.dll!_getmbcp"
+   "service": "msvcrt.dll!__STRINGTOLD"
   },
   "msvcrt_test:time": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "msvcrt.dll!_strdate"
+   "state": "clean",
+   "executed": 197,
+   "failures": 0
   },
   "msvcrtd_test:debug": {
    "state": "skipped",
    "executed": 0,
+   "failures": 0
+  },
+  "msvfw32_test:drawdib": {
+   "state": "clean",
+   "executed": 20,
+   "failures": 0
+  },
+  "msvfw32_test:mciwnd": {
+   "state": "failed",
+   "executed": 87,
+   "failures": 4
+  },
+  "msvfw32_test:msvfw": {
+   "state": "clean",
+   "executed": 648,
    "failures": 0
   },
   "msxml3_test:domdoc": {
@@ -2040,8 +2199,8 @@
    "failures": 1
   },
   "netprofm_test:list": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 43,
    "failures": 0
   },
   "ntdll_test:atom": {
@@ -2057,8 +2216,8 @@
   },
   "ntdll_test:directory": {
    "state": "failed",
-   "executed": 5362,
-   "failures": 780
+   "executed": 5761,
+   "failures": 428
   },
   "ntdll_test:env": {
    "state": "crash",
@@ -2101,12 +2260,12 @@
    "failures": 0
   },
   "ntdll_test:path": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 989,
+   "failures": 41
   },
   "ntdll_test:pipe": {
-   "state": "clean",
+   "state": "timeout",
    "executed": 0,
    "failures": 0
   },
@@ -2116,15 +2275,14 @@
    "failures": 0
   },
   "ntdll_test:reg": {
-   "state": "clean",
+   "state": "crash",
    "executed": 0,
    "failures": 0
   },
   "ntdll_test:rtl": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ntdll.dll!RtlCreateQueryDebugBuffer"
+   "failures": 0
   },
   "ntdll_test:rtlbitmap": {
    "state": "clean",
@@ -2138,13 +2296,13 @@
   },
   "ntdll_test:string": {
    "state": "failed",
-   "executed": 1973928,
-   "failures": 33929
+   "executed": 1973920,
+   "failures": 33821
   },
   "ntdll_test:sync": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 429,
+   "failures": 3
   },
   "ntdll_test:thread": {
    "state": "unimplemented",
@@ -2177,6 +2335,11 @@
    "executed": 0,
    "failures": 0
   },
+  "ntoskrnl.exe_test:ntoskrnl": {
+   "state": "failed",
+   "executed": 25,
+   "failures": 1
+  },
   "ntprint_test:ntprint": {
    "state": "crash",
    "executed": 0,
@@ -2193,10 +2356,9 @@
    "failures": 0
   },
   "ole32_test:defaulthandler": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ole32.dll!OleCreateDefaultHandler"
+   "failures": 0
   },
   "ole32_test:dragdrop": {
    "state": "failed",
@@ -2209,9 +2371,9 @@
    "failures": 0
   },
   "ole32_test:hglobalstream": {
-   "state": "failed",
+   "state": "clean",
    "executed": 277,
-   "failures": 40
+   "failures": 0
   },
   "ole32_test:marshal": {
    "state": "crash",
@@ -2219,16 +2381,14 @@
    "failures": 0
   },
   "ole32_test:moniker": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ole32.dll!CreateFileMoniker"
+   "failures": 0
   },
   "ole32_test:ole2": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ole32.dll!OleCreate"
+   "failures": 0
   },
   "ole32_test:ole_server": {
    "state": "timeout",
@@ -2267,14 +2427,14 @@
    "failures": 0
   },
   "oleaut32_test:olefont": {
-   "state": "skipped",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 2430,
+   "failures": 1
   },
   "oleaut32_test:olepicture": {
-   "state": "skipped",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 3991,
+   "failures": 148
   },
   "oleaut32_test:safearray": {
    "state": "failed",
@@ -2304,10 +2464,9 @@
    "service": "oleaut32.dll!VarTokenizeFormatString"
   },
   "oleaut32_test:vartest": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!SetLocaleInfoW"
+   "state": "failed",
+   "executed": 1038752,
+   "failures": 104028
   },
   "oleaut32_test:vartype": {
    "state": "crash",
@@ -2330,10 +2489,9 @@
    "failures": 0
   },
   "oledlg_test:main": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "oledlg.dll!OleUIAddVerbMenuW"
+   "state": "failed",
+   "executed": 69,
+   "failures": 1
   },
   "opcservices_test:opcservices": {
    "state": "clean",
@@ -2364,14 +2522,63 @@
    "service": "propsys.dll!InitPropVariantFromGUIDAsString"
   },
   "psapi_test:psapi_main": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "psapi.dll!GetMappedFileNameA"
+   "failures": 0
   },
   "pstorec_test:pstorec": {
    "state": "skipped",
    "executed": 0,
+   "failures": 0
+  },
+  "qasf_test:asfreader": {
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
+  },
+  "qasf_test:dmowrapper": {
+   "state": "clean",
+   "executed": 1239,
+   "failures": 0
+  },
+  "qcap_test:audiorecord": {
+   "state": "clean",
+   "executed": 1,
+   "failures": 0
+  },
+  "qcap_test:avico": {
+   "state": "clean",
+   "executed": 272,
+   "failures": 0
+  },
+  "qcap_test:avimux": {
+   "state": "clean",
+   "executed": 268,
+   "failures": 0
+  },
+  "qcap_test:capturegraph": {
+   "state": "clean",
+   "executed": 1285,
+   "failures": 0
+  },
+  "qcap_test:filewriter": {
+   "state": "clean",
+   "executed": 219,
+   "failures": 0
+  },
+  "qcap_test:qcap": {
+   "state": "clean",
+   "executed": 393,
+   "failures": 0
+  },
+  "qcap_test:smartteefilter": {
+   "state": "clean",
+   "executed": 459,
+   "failures": 0
+  },
+  "qcap_test:videocapture": {
+   "state": "clean",
+   "executed": 1,
    "failures": 0
   },
   "qdvd_test:graph": {
@@ -2385,18 +2592,18 @@
    "failures": 0
   },
   "qedit_test:mediadet": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 178,
    "failures": 0
   },
   "qedit_test:nullrenderer": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 320,
    "failures": 0
   },
   "qedit_test:samplegrabber": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 428,
    "failures": 0
   },
   "qedit_test:timeline": {
@@ -2427,6 +2634,96 @@
   "qmgr_test:qmgr": {
    "state": "skipped",
    "executed": 0,
+   "failures": 0
+  },
+  "quartz_test:acmwrapper": {
+   "state": "clean",
+   "executed": 157,
+   "failures": 0
+  },
+  "quartz_test:avidec": {
+   "state": "clean",
+   "executed": 843,
+   "failures": 0
+  },
+  "quartz_test:avisplit": {
+   "state": "clean",
+   "executed": 909,
+   "failures": 0
+  },
+  "quartz_test:dsoundrender": {
+   "state": "clean",
+   "executed": 735,
+   "failures": 0
+  },
+  "quartz_test:filesource": {
+   "state": "clean",
+   "executed": 3377,
+   "failures": 0
+  },
+  "quartz_test:filtergraph": {
+   "state": "failed",
+   "executed": 7093,
+   "failures": 5
+  },
+  "quartz_test:filtermapper": {
+   "state": "clean",
+   "executed": 232,
+   "failures": 0
+  },
+  "quartz_test:memallocator": {
+   "state": "clean",
+   "executed": 488,
+   "failures": 0
+  },
+  "quartz_test:mpegaudio": {
+   "state": "clean",
+   "executed": 469,
+   "failures": 0
+  },
+  "quartz_test:mpeglayer3": {
+   "state": "clean",
+   "executed": 423,
+   "failures": 0
+  },
+  "quartz_test:mpegsplit": {
+   "state": "clean",
+   "executed": 1157,
+   "failures": 0
+  },
+  "quartz_test:mpegvideo": {
+   "state": "clean",
+   "executed": 2556,
+   "failures": 0
+  },
+  "quartz_test:passthrough": {
+   "state": "clean",
+   "executed": 23,
+   "failures": 0
+  },
+  "quartz_test:systemclock": {
+   "state": "clean",
+   "executed": 72,
+   "failures": 0
+  },
+  "quartz_test:videorenderer": {
+   "state": "failed",
+   "executed": 2492,
+   "failures": 2
+  },
+  "quartz_test:vmr7": {
+   "state": "failed",
+   "executed": 3075,
+   "failures": 22
+  },
+  "quartz_test:vmr9": {
+   "state": "failed",
+   "executed": 3978,
+   "failures": 2
+  },
+  "quartz_test:waveparser": {
+   "state": "clean",
+   "executed": 320,
    "failures": 0
   },
   "rasapi32_test:rasapi": {
@@ -2467,7 +2764,7 @@
   "regedit.exe_test:regedit": {
    "state": "failed",
    "executed": 1949,
-   "failures": 891
+   "failures": 894
   },
   "riched20_test:editor": {
    "state": "failed",
@@ -2525,8 +2822,13 @@
    "service": "rpcrt4.dll!RpcServerUseProtseqEpA"
   },
   "rsaenh_test:rsaenh": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 4039,
+   "failures": 0
+  },
+  "rtworkq_test:rtworkq": {
+   "state": "clean",
+   "executed": 147,
    "failures": 0
   },
   "sapi_test:automation": {
@@ -2618,8 +2920,8 @@
   },
   "secur32_test:schannel": {
    "state": "failed",
-   "executed": 74,
-   "failures": 58
+   "executed": 75,
+   "failures": 57
   },
   "secur32_test:secur32": {
    "state": "failed",
@@ -2632,8 +2934,8 @@
    "failures": 0
   },
   "services.exe_test:service": {
-   "state": "timeout",
-   "executed": 0,
+   "state": "clean",
+   "executed": 1,
    "failures": 0
   },
   "setupapi_test:devinst": {
@@ -2717,7 +3019,7 @@
   "shell32_test:brsfolder": {
    "state": "failed",
    "executed": 6,
-   "failures": 2
+   "failures": 1
   },
   "shell32_test:ebrowser": {
    "state": "clean",
@@ -2755,9 +3057,9 @@
    "failures": 0
   },
   "shell32_test:shellpath": {
-   "state": "clean",
-   "executed": 403,
-   "failures": 0
+   "state": "failed",
+   "executed": 418,
+   "failures": 8
   },
   "shell32_test:shfldr_special": {
    "state": "failed",
@@ -2771,10 +3073,9 @@
    "service": "shell32.dll!FindExecutableA"
   },
   "shell32_test:shlfileop": {
-   "state": "unimplemented",
+   "state": "timeout",
    "executed": 0,
-   "failures": 0,
-   "service": "shell32.dll!SHGetImageList"
+   "failures": 0
   },
   "shell32_test:shlfolder": {
    "state": "crash",
@@ -2817,39 +3118,39 @@
    "failures": 0
   },
   "shlwapi_test:istream": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 13935,
    "failures": 0
   },
   "shlwapi_test:ordinal": {
    "state": "crash",
-   "executed": 0,
+   "executed": 1,
    "failures": 0
   },
   "shlwapi_test:path": {
    "state": "failed",
-   "executed": 1044,
-   "failures": 84
+   "executed": 1046,
+   "failures": 3
   },
   "shlwapi_test:shreg": {
    "state": "failed",
-   "executed": 49,
-   "failures": 6
+   "executed": 59,
+   "failures": 3
   },
   "shlwapi_test:string": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 34751,
    "failures": 0
   },
   "shlwapi_test:thread": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 14,
    "failures": 0
   },
   "shlwapi_test:url": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 93343,
+   "failures": 1730
   },
   "spoolss_test:spoolss": {
    "state": "skipped",
@@ -2899,41 +3200,38 @@
   "ucrtbase_test:environ": {
    "state": "failed",
    "executed": 93,
-   "failures": 27
+   "failures": 20
   },
   "ucrtbase_test:file": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "ucrtbase.dll!_findfirst32"
+   "state": "failed",
+   "executed": 470,
+   "failures": 61
   },
   "ucrtbase_test:misc": {
    "state": "unimplemented",
-   "executed": 0,
+   "executed": 2,
    "failures": 0,
-   "service": "ucrtbase.dll!_o__initialize_onexit_table"
+   "service": "ucrtbase.dll!fegetenv"
   },
   "ucrtbase_test:printf": {
    "state": "failed",
    "executed": 1938,
-   "failures": 724
+   "failures": 3
   },
   "ucrtbase_test:scanf": {
    "state": "failed",
    "executed": 369,
-   "failures": 126
+   "failures": 6
   },
   "ucrtbase_test:string": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "ucrtbase.dll!_memicmp"
+   "state": "failed",
+   "executed": 787347,
+   "failures": 11
   },
   "ucrtbase_test:thread": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "ucrtbase.dll!_beginthread"
+   "state": "clean",
+   "executed": 60,
+   "failures": 0
   },
   "uianimation_test:uianimation": {
    "state": "clean",
@@ -3001,10 +3299,9 @@
    "failures": 2
   },
   "user32_test:cursoricon": {
-   "state": "unimplemented",
+   "state": "timeout",
    "executed": 0,
-   "failures": 0,
-   "service": "user32.dll!PrivateExtractIconsA"
+   "failures": 0
   },
   "user32_test:dce": {
    "state": "failed",
@@ -3038,7 +3335,7 @@
   },
   "user32_test:listbox": {
    "state": "failed",
-   "executed": 1391,
+   "executed": 1401,
    "failures": 398
   },
   "user32_test:menu": {
@@ -3058,8 +3355,8 @@
   },
   "user32_test:resource": {
    "state": "failed",
-   "executed": 128,
-   "failures": 42
+   "executed": 140,
+   "failures": 48
   },
   "user32_test:scroll": {
    "state": "failed",
@@ -3103,16 +3400,14 @@
    "failures": 3
   },
   "userenv_test:userenv": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "userenv.dll!CreateEnvironmentBlock"
+   "state": "failed",
+   "executed": 97,
+   "failures": 27
   },
   "usp10_test:usp10": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "kernel32.dll!EnumLanguageGroupLocalesA"
+   "state": "failed",
+   "executed": 13962,
+   "failures": 1
   },
   "uxtheme_test:system": {
    "state": "unimplemented",
@@ -3172,9 +3467,9 @@
    "failures": 0
   },
   "vulkan-1_test:vulkan": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1208,
+   "failures": 48
   },
   "wbemdisp_test:wbemdisp": {
    "state": "crash",
@@ -3232,7 +3527,7 @@
    "failures": 0
   },
   "windows.media.devices_test:devices": {
-   "state": "skipped",
+   "state": "crash",
    "executed": 0,
    "failures": 0
   },
@@ -3327,7 +3622,7 @@
    "failures": 0
   },
   "winhttp_test:notification": {
-   "state": "crash",
+   "state": "timeout",
    "executed": 0,
    "failures": 0
   },
@@ -3337,14 +3632,13 @@
    "failures": 0
   },
   "winhttp_test:winhttp": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "winhttp.dll!WinHttpSetDefaultProxyConfiguration"
+   "failures": 0
   },
   "wininet_test:ftp": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 1,
    "failures": 0
   },
   "wininet_test:generated": {
@@ -3353,24 +3647,26 @@
    "failures": 0
   },
   "wininet_test:http": {
-   "state": "skipped",
+   "state": "crash",
    "executed": 0,
    "failures": 0
   },
   "wininet_test:internet": {
-   "state": "skipped",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "iphlpapi.dll!IsNetworkAlive"
   },
   "wininet_test:url": {
-   "state": "skipped",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 1470,
+   "failures": 261
   },
   "wininet_test:urlcache": {
-   "state": "skipped",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "wininet.dll!CreateUrlCacheEntryA"
   },
   "winmm_test:capture": {
    "state": "clean",
@@ -3388,15 +3684,14 @@
    "failures": 0
   },
   "winmm_test:mci": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "winmm.dll!mciGetDeviceIDA"
+   "state": "clean",
+   "executed": 482,
+   "failures": 0
   },
   "winmm_test:mcicda": {
-   "state": "failed",
+   "state": "clean",
    "executed": 6,
-   "failures": 2
+   "failures": 0
   },
   "winmm_test:midi": {
    "state": "clean",
@@ -3409,21 +3704,19 @@
    "failures": 0
   },
   "winmm_test:mmio": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "winmm.dll!mmioOpenA"
+   "state": "clean",
+   "executed": 367,
+   "failures": 0
   },
   "winmm_test:timer": {
-   "state": "failed",
-   "executed": 65,
-   "failures": 46
+   "state": "clean",
+   "executed": 88,
+   "failures": 0
   },
   "winmm_test:wave": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "winmm.dll!waveOutGetVolume"
+   "state": "clean",
+   "executed": 6269,
+   "failures": 0
   },
   "winscard_test:winscard": {
    "state": "failed",
@@ -3515,7 +3808,7 @@
    "failures": 0
   },
   "ws2_32_test:sock": {
-   "state": "timeout",
+   "state": "crash",
    "executed": 0,
    "failures": 0
   },
@@ -3540,8 +3833,13 @@
    "failures": 0
   },
   "xaudio2_7_test:xaudio2": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 720,
+   "failures": 0
+  },
+  "xaudio2_8_test:xaudio2": {
+   "state": "clean",
+   "executed": 719,
    "failures": 0
   },
   "xcopy.exe_test:xcopy": {
@@ -3550,9 +3848,9 @@
    "failures": 19
   },
   "xinput1_3_test:xinput": {
-   "state": "failed",
-   "executed": 91,
-   "failures": 11
+   "state": "clean",
+   "executed": 151,
+   "failures": 0
   }
  }
 }

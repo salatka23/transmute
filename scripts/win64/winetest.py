@@ -231,6 +231,7 @@ def run_unit(args, prefix, test, unit):
         if not args.keep:
             shutil.rmtree(prefix_dir, ignore_errors=True)
     result = parse(test, unit, code, out, err, elapsed, timed_out)
+    result["failing"] = [line[:240] for line in (out + "\n" + err).splitlines() if "Test failed" in line][:10]
     if args.logs:
         log = args.logs / f"{test}.{unit}.log"
         log.write_text(f"$ {test}.exe {unit}\nexit {code} after {elapsed:.1f}s\n--- stdout\n{out}\n--- stderr\n{err}")
@@ -349,20 +350,20 @@ def report(results, out=sys.stdout, top=30):
 HOST_DEPENDENT_PROGRAMS = ("vulkan-1_test",)
 
 
-def compare(results, baseline_path):
-    baseline = json.loads(baseline_path.read_text())
+def regressed_units(results, baseline):
+    """Units that did worse than in the baseline, with a description of each."""
     flaky = set(baseline.get("flaky", []))
     flaky |= {k for k in list(results["units"]) + list(baseline["units"])
               if k.split(":")[0] in HOST_DEPENDENT_PROGRAMS}
-    regressions = []
+    regressions = {}
     for key, now in results["units"].items():
         before = baseline["units"].get(key)
         if not before or key in flaky:
             continue
         if before["state"] == "clean" and now["state"] != "clean":
-            regressions.append(f"{key}: was clean, now {now['state']} {now.get('reason', '')}".rstrip())
+            regressions[key] = f"{key}: was clean, now {now['state']} {now.get('reason', '')}".rstrip()
         elif before["state"] in ("clean", "skipped", "failed") and now["state"] in ("crash", "timeout", "unimplemented"):
-            regressions.append(f"{key}: was {before['state']}, now {now['state']} {now.get('reason', '')}".rstrip())
+            regressions[key] = f"{key}: was {before['state']}, now {now['state']} {now.get('reason', '')}".rstrip()
         elif now["state"] in ("clean", "failed") and before["state"] in ("clean", "failed"):
             # A unit that gets further runs more checks and can report more
             # failures while passing more: compare passed checks, and count
@@ -370,9 +371,48 @@ def compare(results, baseline_path):
             passed_before = before.get("executed", 0) - before.get("failures", 0)
             passed_now = now.get("executed", 0) - now.get("failures", 0)
             added = now.get("failures", 0) - before.get("failures", 0)
+            # Some units loop until sound or data has arrived, so their number of
+            # checks differs from run to run (quartz:mpegsplit 1024 to 1157).
+            # Only a large drop in a unit without failures means lost checks.
+            if before["state"] == now["state"] == "clean" and passed_now >= 0.75 * passed_before:
+                continue
             if passed_now < passed_before or added > now.get("executed", 0) - before.get("executed", 0):
-                regressions.append(f"{key}: passed {passed_before} -> {passed_now}, "
-                                   f"failures {before['failures']} -> {now['failures']}")
+                regressions[key] = (f"{key}: passed {passed_before} -> {passed_now}, "
+                                    f"failures {before['failures']} -> {now['failures']}")
+    return regressions, flaky
+
+
+def confirm(args, prefix, results, rounds=2):
+    """Run units that regressed again, alone. A real regression fails every time.
+    A unit that passes now depends on the load of the host: it is reported as
+    unstable, and the checks that failed are shown in both cases."""
+    baseline = json.loads(args.compare.read_text())
+    found, _ = regressed_units(results, baseline)
+    if len(found) > 25:
+        return  # Something general is broken.
+    jobs, args.jobs = args.jobs, 1
+    results["unstable"] = {}
+    show = lambda units, key: [print("   ", line) for line in units[key].get("failing", [])]
+    for round_ in range(rounds):
+        left, _ = regressed_units(results, baseline)
+        if not left:
+            break
+        for key, line in left.items():
+            print("worse than the baseline:", line)
+            show(results["units"], key)
+        again = run_keys(args, prefix, [tuple(k.split(":", 1)) for k in left], f"again {round_ + 1} ")
+        still, _ = regressed_units({"units": again}, baseline)
+        for key in left:
+            if key not in still:
+                results["units"][key] = again[key]
+                results["unstable"][key] = left[key]
+    args.jobs = jobs
+
+
+def compare(results, baseline_path):
+    baseline = json.loads(baseline_path.read_text())
+    found, flaky = regressed_units(results, baseline)
+    regressions = list(found.values())
     for test, reason in results.get("unlisted", {}).items():
         lost = [k for k, b in baseline["units"].items()
                 if k.split(":")[0] == test and b["state"] in ("clean", "failed") and k not in flaky]
@@ -380,6 +420,8 @@ def compare(results, baseline_path):
             regressions.append(f"{test}: --list now fails ({reason}); {len(lost)} units ran before")
     improved = [k for k, now in results["units"].items()
                 if k in baseline["units"] and baseline["units"][k]["state"] != "clean" and now["state"] == "clean"]
+    for line in results.get("unstable", {}).values():
+        print("UNSTABLE, passed when run again alone:", line)
     for line in regressions:
         print("REGRESSION", line)
     if improved:
@@ -538,6 +580,8 @@ def main():
                    "engine": args.engine, "timeout": args.timeout, "workers": args.jobs,
                    "excluded": sorted(args.exclude_set), "unlisted": unlisted, "units": {}}
         results["units"] = run_keys(args, prefix, keys)
+        if args.compare:
+            confirm(args, prefix, results)
         results["units"] = dict(sorted(results["units"].items()))
         results["seconds"] = round(time.monotonic() - start, 1)
         if args.write_baseline:

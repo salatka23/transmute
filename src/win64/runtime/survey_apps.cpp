@@ -1,6 +1,6 @@
 // Small services of many libraries that the programs of the survey import.
 // Each follows its Microsoft Learn page. Where Windows would need a desktop
-// shell, a sound scheme or an input method that is not here, the call reports
+// shell or an input method that is not here, the call reports
 // that in the documented way.
 #include "win64/runtime/service_util.hpp"
 
@@ -11,7 +11,7 @@ using Context = CoreOps::Context;
 using Dword = std::uint32_t;
 using String = std::u16string;
 using View = std::u16string_view;
-constexpr std::string_view K = "kernel32.dll", S = "shell32.dll", L = "shlwapi.dll", W = "winmm.dll", I = "imm32.dll",
+constexpr std::string_view K = "kernel32.dll", S = "shell32.dll", L = "shlwapi.dll", I = "imm32.dll",
                            N = "iphlpapi.dll", H = "wininet.dll";
 constexpr unsigned e_invalidarg = 0x80070057;
 
@@ -101,116 +101,6 @@ Va list_data(Context& x) {
     const auto handle = kernel(x,x.wide() ? "FindFirstFileW" : "FindFirstFileA",{path,x.arg(3)});
     if (handle == ~Va{}) return 0x80070000 | (x.c.error() & 0xffff);
     kernel(x,"FindClose",{handle});
-    return 0;
-}
-
-// ---- Sounds ----------------------------------------------------------------
-
-// A RIFF WAVE image: play its samples through the wave output device.
-bool play(Context& x, Va data, Va size) {
-    const auto word = [&](Va at) { return x.m.read<Dword>(data+at); };
-    if (size < 12 || word(0) != 0x46464952 || word(8) != 0x45564157) return false;
-    size = std::min<Va>(size,Va{word(4)}+8);
-    Va format = 0, samples = 0;
-    Dword bytes = 0;
-    for (Va at = 12; at+8 <= size;) {
-        const Va length = word(at+4);
-        const auto room = std::min<Va>(length,size-at-8);
-        if (word(at) == 0x20746d66 && room >= 16) format = data+at+8;
-        if (word(at) == 0x61746164) { samples = data+at+8; bytes = Dword(room); }
-        at += 8+length+(length & 1);
-    }
-    if (!format || !samples) return false;
-    const auto align = x.m.read<std::uint16_t>(format+12);
-    if (!align) return false;
-    bytes -= bytes%align;
-    const auto block = CoreOps::scratch(x,72);
-    const auto header = block.address+16;
-    x.m.write<Va>(block.address,0);
-    if (CoreOps::invoke(x,W,"waveOutOpen",{block.address,0xffffffff,format,0,0,0})) return false;
-    const auto device = x.m.read<Va>(block.address);
-    bool good = true;
-    // In parts of about a second, as a player with two buffers would.
-    const auto part = std::max<Dword>(x.m.read<Dword>(format+8)/align*align,align);
-    for (Dword at = 0; good && at < bytes;) {
-        const auto count = std::min(part,bytes-at);
-        x.m.write(header,std::array<Va,6>{samples+at,count,0,0,0,0});
-        good = !CoreOps::invoke(x,W,"waveOutPrepareHeader",{device,header,48}) &&
-               !CoreOps::invoke(x,W,"waveOutWrite",{device,header,48});
-        CoreOps::invoke(x,W,"waveOutUnprepareHeader",{device,header,48});
-        at += count;
-    }
-    CoreOps::invoke(x,W,"waveOutClose",{device});
-    return good;
-}
-
-bool play_file(Context& x, const String& name) {
-    Wide wide(x);
-    const auto path = CoreOps::scratch(x,2048);
-    if (!kernel(x,"SearchPathW",{0,wide(name),wide(u".wav"),1024,path.address,0})) return false;
-    const auto file = kernel(x,"CreateFileW",{path.address,0x80000000,1,0,3,0,0});
-    if (file == ~Va{}) return false;
-    const auto size = Dword(kernel(x,"GetFileSize",{file,0}));
-    bool good = false;
-    if (size && size < (256u << 20)) {
-        const auto data = CoreOps::scratch(x,size+16);
-        good = kernel(x,"ReadFile",{file,data.address,size,data.address+((size+7) & ~7u),0}) && play(x,data.address,size);
-    }
-    kernel(x,"CloseHandle",{file});
-    return good;
-}
-
-// The sound the user chose for a system event, from the registry.
-std::optional<String> event_sound(Context& x, const String& name) {
-    Wide wide(x);
-    const auto out = CoreOps::scratch(x,2064);
-    x.m.write<Dword>(out.address,2048);
-    const auto key = u"AppEvents\\Schemes\\Apps\\.Default\\" + name + u"\\.Current";
-    if (CoreOps::invoke(x,"advapi32.dll","RegGetValueW",{0x80000001,wide(key),0,6,0,out.address+8,out.address})) return std::nullopt;
-    return x.c.wide(out.address+8);
-}
-
-Va play_sound(Context& x) { // PlaySound(name, module, SND_*); sndPlaySound(name, SND_*)
-    constexpr Dword memory = 4, alias = 0x10000, file = 0x20000, resource = 0x40004, alias_id = 0x110000;
-    const bool simple = x.name.starts_with("snd");
-    const auto flags = simple ? x.arg32(1) & 0x1f : x.arg32(2);
-    const auto module = simple ? 0 : x.arg(1);
-    if (!x.arg(0)) return 1; // stop what is playing: nothing is
-    if ((flags & resource) == resource) {
-        auto name = x.arg(0);
-        Wide wide(x);
-        if (name >> 16 && !x.wide()) name = wide(service::text(x,name,false));
-        const auto found = kernel(x,"FindResourceW",{module,name,wide(u"WAVE")});
-        const auto loaded = found ? kernel(x,"LoadResource",{module,found}) : 0;
-        return loaded && play(x,kernel(x,"LockResource",{loaded}),kernel(x,"SizeofResource",{module,found}));
-    }
-    // The size of a sound in memory is in its own header.
-    if (flags & memory) return play(x,x.arg(0),0xffffffff);
-    String name;
-    if ((flags & alias_id) == alias_id) {
-        static constexpr std::pair<Dword,View> known[]{{0x2a53,u"SystemAsterisk"},{0x3f53,u"SystemQuestion"},{0x4853,u"SystemHand"},
-            {0x4553,u"SystemExit"},{0x5353,u"SystemStart"},{0x5753,u"SystemWelcome"},{0x2153,u"SystemExclamation"},{0x4453,u"SystemDefault"}};
-        for (const auto& [id,text] : known) if (x.arg(0) == id) name = text;
-        if (name.empty()) return 0;
-    } else name = service::text(x,x.arg(0),x.wide());
-    if (!(flags & file))
-        if (const auto chosen = event_sound(x,name)) return chosen->empty() ? 1 : play_file(x,*chosen);
-    if ((flags & (alias | file)) == alias) return 0;
-    return play_file(x,name);
-}
-
-// One device; its volume is the pair the program set last.
-struct Volume { Dword value{0xffffffff}; };
-Va wave_volume(Context& x) {
-    const auto device = x.arg(0);
-    const auto block = CoreOps::scratch(x,8);
-    if (device && Dword(device) != 0xffffffff && CoreOps::invoke(x,W,"waveOutGetID",{device,block.address})) return 5; // MMSYSERR_INVALHANDLE
-    const bool set = x.name == "waveOutSetVolume";
-    if (!set && !x.arg(1)) return 11; // MMSYSERR_INVALPARAM
-    const auto value = CoreOps::with_state<Volume>(x,"winmm.volume",[&](Volume& volume) {
-        return set ? volume.value = x.arg32(1) : volume.value;
-    });
-    if (!set) x.m.write(x.arg(1),value);
     return 0;
 }
 
@@ -322,10 +212,6 @@ std::span<const CoreOps::Entry> CoreOps::survey() {
         {S,"SHGetDataFromIDListA",list_data},{S,"SHGetDataFromIDListW",list_data},
         // Both need Explorer; ShellExecute answers ERROR_NO_ASSOCIATION for a folder too.
         {S,"SHOpenFolderAndSelectItems",constant<0x80070483>},{S,"SHOpenWithDialog",constant<0x80070483>},
-
-        {W,"PlaySoundA",play_sound},{W,"PlaySoundW",play_sound},{W,"PlaySound",[](Context& x) { return CoreOps::invoke(x,W,"PlaySoundA",{x.arg(0),x.arg(1),x.arg(2)}); }},
-        {W,"sndPlaySoundA",play_sound},{W,"sndPlaySoundW",play_sound},
-        {W,"waveOutGetVolume",wave_volume},{W,"waveOutSetVolume",wave_volume},
 
         // No input method is installed, as for a plain keyboard layout.
         {I,"ImmGetProperty",zero},{I,"ImmIsIME",zero},{I,"ImmSetOpenStatus",zero},

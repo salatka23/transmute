@@ -24,7 +24,15 @@ public:
         PeImage image;
         std::u16string path;
     };
-    std::optional<Library> load(std::string_view requested, unsigned flags) const;
+    // Where the libraries that a library imports are looked for first: beside
+    // it when it was loaded with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, or with
+    // LOAD_WITH_ALTERED_SEARCH_PATH and then in place of the program's directory.
+    struct Beside {
+        std::u16string directory;
+        bool replaces_application{};
+    };
+    static Beside beside(std::string_view requested, std::u16string_view found, unsigned flags);
+    std::optional<Library> load(std::string_view requested, unsigned flags, const Beside& beside) const;
     static constexpr unsigned as_datafile = 2, as_image = 0x20, exclusive = 0x40;
     static constexpr unsigned datafile_flags = as_datafile | as_image | exclusive;
     struct DataFile {

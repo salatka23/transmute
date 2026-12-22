@@ -19,6 +19,7 @@ typedef struct { u32 size, mask; int low, high; u32 page; int position, track; }
 IMPORT u16 RegisterClassW(const window_class*);
 IMPORT handle CreateWindowExW(u32,const u16*,const u16*,u32,int,int,int,int,handle,handle,handle,handle);
 IMPORT int DestroyWindow(handle);
+IMPORT handle GetTopWindow(handle);
 IMPORT u64 DefWindowProcW(handle,u32,u64,u64);
 IMPORT u64 SendMessageW(handle,u32,u64,u64);
 IMPORT int AdjustWindowRectEx(rect*,u32,int,u32);
@@ -53,6 +54,8 @@ static u32 log[64], count;       // the messages seen since reset()
 static u64 last_size, last_move; // lParam
 static u32 size_kind, changed_flags, calc_all;
 static int custom, closing, least_width;
+static handle parent;            // of the child whose creation is watched
+static int early, listed;        // GetTopWindow found it in WM_NCCREATE and in WM_CREATE
 
 static void reset(void) { count = 0; last_size = last_move = ~0ull; size_kind = 99; changed_flags = 0; calc_all = 0; }
 static int seen(u32 id) {
@@ -70,6 +73,8 @@ static u64 __stdcall proc(handle w, u32 id, u64 wp, u64 lp) {
     if (id == WM_SIZE) { last_size = lp; size_kind = (u32)wp; }
     if (id == WM_MOVE) last_move = lp;
     if (id == WM_WINDOWPOSCHANGED) changed_flags = ((window_pos*)lp)->flags;
+    if (parent && id == WM_NCCREATE) early += GetTopWindow(parent) == w;
+    if (parent && id == WM_CREATE) listed += GetTopWindow(parent) == w;
     if (id == WM_CLOSE) { ++closing; return 0; }
     if (id == WM_GETMINMAXINFO && least_width) { ((min_max*)lp)->least.x = least_width; return 0; }
     if (id == WM_NCCALCSIZE) {
@@ -134,6 +139,12 @@ static int run(void) {
     c = client(w);
     if (last_size != pack(c.right - c.left, c.bottom - c.top) || last_move != pack(c.left, c.top)) return 11;
     if (c.top - 50 != GetSystemMetrics(4) + (c.left - 40)) return 12; // the caption is above the border width
+
+    // A child joins its siblings after WM_NCCREATE: a parent that lays out its
+    // children while that message runs does not size an unfinished one.
+    parent = w;
+    if (!CreateWindowExW(0, k.class_name, 0, 0x50000000, 0, 0, 0, 0, w, 0, app, 0) || early || listed != 1) return 13;
+    parent = 0;
 
     // A program sizes its window from the wanted client area and gets that area.
     rect want = {0, 0, 320, 200};

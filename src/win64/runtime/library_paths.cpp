@@ -102,7 +102,7 @@ struct LibraryPaths::Impl {
         return open(files,join(resolved,name),mode);
     }
 
-    std::optional<Source> find(std::u16string name, unsigned flags, unsigned mode) const {
+    std::optional<Source> find(std::u16string name, unsigned flags, unsigned mode, const Beside& beside) const {
         // DONT_RESOLVE_DLL_REFERENCES, LOAD_IGNORE_CODE_AUTHZ_LEVEL,
         // LOAD_LIBRARY_REQUIRE_SIGNED_TARGET and LOAD_LIBRARY_SAFE_CURRENT_DIRS
         // do not change where the file is found.
@@ -128,7 +128,9 @@ struct LibraryPaths::Impl {
         if (!flags) flags = defaults;
         const bool legacy = !flags;
         if (legacy || (flags & default_dirs)) flags |= search_dirs;
-        if ((flags & app_dir) && application)
+        if (!beside.directory.empty())
+            if (auto value = lookup(beside.directory, name, mode)) return value;
+        if ((flags & app_dir) && application && !beside.replaces_application)
             if (auto value = open(*application, name, mode)) return value;
         if (flags & user_dirs) {
             if (directory && !directory->empty())
@@ -220,10 +222,19 @@ std::optional<Va> LibraryPaths::dispatch(std::string_view name, Call& call) {
     catch (const MemoryFault&) { call.error(998); return 0; }
 }
 
-std::optional<LibraryPaths::Library> LibraryPaths::load(std::string_view requested, unsigned flags) const {
+LibraryPaths::Beside LibraryPaths::beside(std::string_view requested, std::u16string_view found, unsigned flags) {
+    // A plain name says nothing about where the library is.
+    if (!(flags & (altered_search | dll_load_dir)) || requested.find_first_of("\\/:") == requested.npos) return {};
+    auto end = found.find_last_of(u'\\');
+    if (end == found.npos) return {};
+    if (end == 2) ++end; // the root keeps its separator
+    return {std::u16string(found.substr(0, end)), (flags & altered_search) != 0};
+}
+
+std::optional<LibraryPaths::Library> LibraryPaths::load(std::string_view requested, unsigned flags, const Beside& beside) const {
     std::lock_guard lock(impl_->mutex);
     try {
-        auto source = impl_->find(utf16(requested),flags,0);
+        auto source = impl_->find(utf16(requested),flags,0,beside);
         if (!source) return std::nullopt;
         auto image = PeImage::parse(read_bytes(*source->file));
         if (!image.is_dll()) throw PeError("expected DLL");
@@ -243,7 +254,7 @@ void LibraryPaths::validate_datafile(std::string_view requested, unsigned flags)
 LibraryPaths::DataFile LibraryPaths::load_datafile(std::string_view requested, unsigned flags) const {
     std::lock_guard lock(impl_->mutex);
     validate_datafile(requested,flags);
-    auto source = impl_->find(utf16(requested),flags & ~datafile_flags,flags & datafile_flags);
+    auto source = impl_->find(utf16(requested),flags & ~datafile_flags,flags & datafile_flags,{});
     if (!source) throw FileError(126,"resource file not found");
     auto layout = PeDataFile::parse(read_bytes(*source->file),flags & as_image);
     if (!layout) throw FileError(193,"bad PE resource layout");
