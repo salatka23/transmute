@@ -40,6 +40,9 @@
   "directmanipulation_test:manipulation",
   "dmband_test:dmband",
   "dmime_test:dmime",
+  "dnsapi_test:name",
+  "dnsapi_test:query",
+  "dnsapi_test:record",
   "dpnet_test:address",
   "dpnet_test:server",
   "dpvoice_test:voice",
@@ -109,6 +112,7 @@
   "msvcp100_test:string",
   "msvcp110_test:msvcp110",
   "msvcp120_test:msvcp120",
+  "msvcp140_1_test:msvcp140_1",
   "msvcp140_2_test:math",
   "msvcp140_atomic_wait_test:msvcp140_atomic_wait",
   "msvcp60_test:ios",
@@ -130,6 +134,9 @@
   "msxml6_test:schema",
   "ndis.sys_test:ndis",
   "net.exe_test:net",
+  "netapi32_test:apibuf",
+  "netapi32_test:ds",
+  "netapi32_test:wksta",
   "netcfgx_test:netcfgx",
   "netprofm_test:list",
   "ntdll_test:generated",
@@ -162,7 +169,6 @@
   "secur32_test:main",
   "secur32_test:negotiate",
   "secur32_test:ntlm",
-  "services.exe_test:service",
   "shdocvw_test:shortcut",
   "shell32_test:ebrowser",
   "shell32_test:generated",
@@ -340,8 +346,8 @@
  },
  "units": {
   "advapi32_test:cred": {
-   "state": "skipped",
-   "executed": 0,
+   "state": "clean",
+   "executed": 363,
    "failures": 0
   },
   "advapi32_test:crypt": {
@@ -534,7 +540,7 @@
   "comctl32_test:listview": {
    "state": "failed",
    "executed": 2329,
-   "failures": 1591
+   "failures": 1590
   },
   "comctl32_test:misc": {
    "state": "crash",
@@ -578,8 +584,8 @@
   },
   "comctl32_test:status": {
    "state": "failed",
-   "executed": 509,
-   "failures": 81
+   "executed": 519,
+   "failures": 72
   },
   "comctl32_test:subclass": {
    "state": "failed",
@@ -681,12 +687,12 @@
   "crypt32_test:base64": {
    "state": "failed",
    "executed": 3738,
-   "failures": 597
+   "failures": 600
   },
   "crypt32_test:cert": {
-   "state": "failed",
-   "executed": 563,
-   "failures": 135
+   "state": "crash",
+   "executed": 0,
+   "failures": 0
   },
   "crypt32_test:chain": {
    "state": "crash",
@@ -829,7 +835,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "dbghelp.dll!SymInitialize"
+   "service": "dbghelp.dll!SymGetSearchPath"
   },
   "dbghelp_test:minidump": {
    "state": "unimplemented",
@@ -949,28 +955,24 @@
    "failures": 0
   },
   "dnsapi_test:cache": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dnsapi.dll!DnsGetCacheDataTable"
+   "state": "failed",
+   "executed": 3,
+   "failures": 1
   },
   "dnsapi_test:name": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dnsapi.dll!DnsValidateName_A"
+   "state": "clean",
+   "executed": 124,
+   "failures": 0
   },
   "dnsapi_test:query": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dnsapi.dll!DnsQuery_W"
+   "state": "clean",
+   "executed": 29,
+   "failures": 0
   },
   "dnsapi_test:record": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "dnsapi.dll!DnsRecordCompare"
+   "state": "clean",
+   "executed": 136,
+   "failures": 0
   },
   "dplayx_test:dplayx": {
    "state": "skipped",
@@ -1407,8 +1409,8 @@
   },
   "kernel32_test:change": {
    "state": "failed",
-   "executed": 325,
-   "failures": 34
+   "executed": 327,
+   "failures": 29
   },
   "kernel32_test:codepage": {
    "state": "failed",
@@ -1435,7 +1437,7 @@
   "kernel32_test:directory": {
    "state": "failed",
    "executed": 100,
-   "failures": 13
+   "failures": 15
   },
   "kernel32_test:drive": {
    "state": "failed",
@@ -1453,9 +1455,10 @@
    "failures": 29
   },
   "kernel32_test:file": {
-   "state": "crash",
+   "state": "unimplemented",
    "executed": 0,
-   "failures": 0
+   "failures": 0,
+   "service": "ntdll.dll!NtUnlockFile"
   },
   "kernel32_test:format_msg": {
    "state": "failed",
@@ -1471,7 +1474,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ntdll.dll!RtlWalkHeap"
+   "service": "kernel32.dll!HeapLock"
   },
   "kernel32_test:loader": {
    "state": "crash",
@@ -1511,9 +1514,9 @@
    "failures": 0
   },
   "kernel32_test:process": {
-   "state": "failed",
-   "executed": 2812,
-   "failures": 712
+   "state": "timeout",
+   "executed": 59,
+   "failures": 0
   },
   "kernel32_test:profile": {
    "state": "unimplemented",
@@ -1534,13 +1537,13 @@
   },
   "kernel32_test:thread": {
    "state": "failed",
-   "executed": 883,
+   "executed": 962,
    "failures": 178
   },
   "kernel32_test:time": {
    "state": "failed",
-   "executed": 2241,
-   "failures": 821
+   "executed": 2247,
+   "failures": 566
   },
   "kernel32_test:timer": {
    "state": "clean",
@@ -1800,8 +1803,8 @@
    "failures": 0
   },
   "msvcp140_1_test:msvcp140_1": {
-   "state": "crash",
-   "executed": 0,
+   "state": "clean",
+   "executed": 49,
    "failures": 0
   },
   "msvcp140_2_test:math": {
@@ -1872,8 +1875,8 @@
   },
   "msvcrt_test:file": {
    "state": "unimplemented",
-   "executed": 7,
-   "failures": 6,
+   "executed": 33,
+   "failures": 14,
    "service": "msvcrt.dll!_fstat"
   },
   "msvcrt_test:heap": {
@@ -1990,7 +1993,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ncrypt.dll!NCryptOpenStorageProvider"
+   "service": "ncrypt.dll!NCryptGetProperty"
   },
   "ndis.sys_test:ndis": {
    "state": "failed",
@@ -2003,28 +2006,24 @@
    "failures": 1
   },
   "netapi32_test:access": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "netapi32.dll!NetUserAdd"
+   "state": "failed",
+   "executed": 139,
+   "failures": 1
   },
   "netapi32_test:apibuf": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "netapi32.dll!NetApiBufferSize"
+   "state": "clean",
+   "executed": 20,
+   "failures": 0
   },
   "netapi32_test:ds": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "netapi32.dll!DsRoleGetPrimaryDomainInformation"
+   "state": "clean",
+   "executed": 7,
+   "failures": 0
   },
   "netapi32_test:wksta": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "netapi32.dll!NetWkstaUserGetInfo"
+   "state": "clean",
+   "executed": 19,
+   "failures": 0
   },
   "netcfgx_test:netcfgx": {
    "state": "failed",
@@ -2048,9 +2047,9 @@
    "failures": 0
   },
   "ntdll_test:directory": {
-   "state": "crash",
-   "executed": 0,
-   "failures": 0
+   "state": "failed",
+   "executed": 5362,
+   "failures": 780
   },
   "ntdll_test:env": {
    "state": "crash",
@@ -2120,7 +2119,7 @@
   },
   "ntdll_test:rtlbitmap": {
    "state": "clean",
-   "executed": 1,
+   "executed": 378,
    "failures": 0
   },
   "ntdll_test:rtlstr": {
@@ -2130,8 +2129,8 @@
   },
   "ntdll_test:string": {
    "state": "failed",
-   "executed": 1972903,
-   "failures": 33161
+   "executed": 1973928,
+   "failures": 33929
   },
   "ntdll_test:sync": {
    "state": "crash",
@@ -2146,8 +2145,8 @@
   },
   "ntdll_test:threadpool": {
    "state": "failed",
-   "executed": 153,
-   "failures": 9
+   "executed": 4720,
+   "failures": 12
   },
   "ntdll_test:time": {
    "state": "crash",
@@ -2160,10 +2159,9 @@
    "failures": 84
   },
   "ntdll_test:virtual": {
-   "state": "unimplemented",
+   "state": "crash",
    "executed": 0,
-   "failures": 0,
-   "service": "ntdll.dll!NtMapViewOfSection"
+   "failures": 0
   },
   "ntdll_test:wow64": {
    "state": "crash",
@@ -2359,7 +2357,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "psapi.dll!GetPerformanceInfo"
+   "service": "psapi.dll!GetMappedFileNameA"
   },
   "pstorec_test:pstorec": {
    "state": "skipped",
@@ -2624,9 +2622,9 @@
    "failures": 0
   },
   "services.exe_test:service": {
-   "state": "failed",
-   "executed": 4,
-   "failures": 3
+   "state": "timeout",
+   "executed": 0,
+   "failures": 0
   },
   "setupapi_test:devinst": {
    "state": "unimplemented",
@@ -2682,7 +2680,7 @@
    "failures": 0
   },
   "shcore_test:shcore": {
-   "state": "skipped",
+   "state": "crash",
    "executed": 0,
    "failures": 0
   },
@@ -2870,8 +2868,8 @@
   },
   "timeout.exe_test:timeout": {
    "state": "failed",
-   "executed": 16,
-   "failures": 8
+   "executed": 24,
+   "failures": 14
   },
   "twain_32_test:dsm": {
    "state": "clean",
@@ -2897,13 +2895,13 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ucrtbase.dll!_mktemp_s"
+   "service": "ucrtbase.dll!_findfirst32"
   },
   "ucrtbase_test:misc": {
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "ucrtbase.dll!_ltoa_s"
+   "service": "ucrtbase.dll!_o__initialize_onexit_table"
   },
   "ucrtbase_test:printf": {
    "state": "failed",
@@ -2984,9 +2982,9 @@
    "failures": 0
   },
   "user32_test:clipboard": {
-   "state": "crash",
-   "executed": 8,
-   "failures": 4
+   "state": "failed",
+   "executed": 54787,
+   "failures": 903
   },
   "user32_test:combo": {
    "state": "crash",
@@ -3316,7 +3314,7 @@
   },
   "windows.ui_test:uisettings": {
    "state": "clean",
-   "executed": 7,
+   "executed": 69,
    "failures": 0
   },
   "windows.web_test:web": {
@@ -3471,7 +3469,7 @@
    "state": "unimplemented",
    "executed": 0,
    "failures": 0,
-   "service": "netapi32.dll!DsGetDcNameW"
+   "service": "wldap32.dll!ldap_initA"
   },
   "wldp_test:wldp": {
    "state": "skipped",
@@ -3506,7 +3504,7 @@
   "ws2_32_test:afd": {
    "state": "failed",
    "executed": 1324,
-   "failures": 871
+   "failures": 872
   },
   "ws2_32_test:protocol": {
    "state": "crash",
@@ -3529,10 +3527,9 @@
    "failures": 0
   },
   "wtsapi32_test:wtsapi": {
-   "state": "unimplemented",
-   "executed": 0,
-   "failures": 0,
-   "service": "wtsapi32.dll!WTSEnumerateProcessesW"
+   "state": "failed",
+   "executed": 121,
+   "failures": 2
   },
   "xactengine3_7_test:xact3": {
    "state": "clean",
