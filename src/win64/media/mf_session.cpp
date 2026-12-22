@@ -817,6 +817,12 @@ struct Session : Object, Events {
     }
 
     void started(Context& x, Dword hr) { queue(x, me_session_started, hr); }
+    bool source_gone(Context& x) {
+        const Scratch cell(x, 8);
+        for (const auto& s : flow->sources)
+            if (Dword(x.invoke(s.source.get(), slot::characteristics, cell)) == e_shutdown) return true;
+        return false;
+    }
     void start(Context& x, const Value& position) {
         if (phase == Phase::closed || !flow) return started(x, e_invalid_request);
         const bool seeks = position.type == vt_i8;
@@ -887,6 +893,11 @@ struct Session : Object, Events {
         if (failed(hr = Dword(x.invoke(clock.get(), slot::clock_start, at)))) return started(x, hr);
         phase = Phase::started;
         await_sinks(x, ClockState::running);
+        // A source may also go while the clock and the sinks start.
+        if (before == Phase::stopped && source_gone(x)) {
+            halt(x);
+            return started(x, e_invalid_request);
+        }
         started(x, s_ok);
         Items items;
         items.set(event_start_time, Value::u64(Va(wanted)));
@@ -927,6 +938,7 @@ struct Session : Object, Events {
         if (flow && flow->begun)
             for (const auto sink : flow->sinks)
                 if (const auto r = finalize(x, sink); failed(r) && !failed(hr)) hr = r;
+        if (flow && !failed(hr) && source_gone(x)) hr = e_shutdown;
         clear_next(x);
         dispose_flow(x);
         phase = Phase::closed;
