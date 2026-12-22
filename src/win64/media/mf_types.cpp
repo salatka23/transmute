@@ -49,8 +49,9 @@ std::optional<PictureLayout> layout_of(Dword code) {
     case fourcc('A', 'Y', 'U', 'V'): case fourcc('Y', '4', '1', '0'): return P{P::packed, 32};
     case fourcc('Y', '4', '1', '6'): return P{P::packed, 64};
     case fourcc('Y', 'U', 'Y', '2'): case fourcc('U', 'Y', 'V', 'Y'): case fourcc('Y', 'V', 'Y', 'U'): return P{P::packed, 16};
-    case fourcc('Y', '2', '1', '0'): case fourcc('Y', '2', '1', '6'): return P{P::packed, 32};
-    case fourcc('N', 'V', '1', '2'): return P{P::semi, 8};
+    case fourcc('Y', '2', '1', '0'): case fourcc('Y', '2', '1', '6'): case fourcc('v', '4', '1', '0'): return P{P::packed, 32};
+    case fourcc('Y', '4', '1', 'P'): return P{P::packed, 12};
+    case fourcc('N', 'V', '1', '2'): case fourcc('4', '2', '0', 'O'): return P{P::semi, 8};
     case fourcc('P', '0', '1', '0'): case fourcc('P', '0', '1', '6'): return P{P::semi, 16};
     case fourcc('Y', 'V', '1', '2'): case fourcc('I', '4', '2', '0'): case fourcc('I', 'Y', 'U', 'V'):
     case fourcc('I', 'M', 'C', '2'): case fourcc('I', 'M', 'C', '4'): case fourcc('N', 'V', '1', '1'): return P{P::half, 8};

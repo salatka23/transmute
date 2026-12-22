@@ -348,5 +348,6 @@ std::span<const Export> dxva2_exports();
 std::span<const Class> avifile_classes();
 std::span<const Class> dinput_classes();
 std::span<const Class> mf_source_classes();
+std::span<const Class> mf_transform_classes();
 
 } // namespace transmute::win64::media

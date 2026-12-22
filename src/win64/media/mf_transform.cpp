@@ -313,7 +313,6 @@ std::vector<std::shared_ptr<Activate>> find_transforms(Context& x, const Guid& c
     return out;
 }
 
-std::span<const TransformInfo> own_transforms() { return {}; }
 
 } // namespace transmute::win64::media::mf
 

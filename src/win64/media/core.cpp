@@ -311,7 +311,7 @@ std::span<const std::span<const Export>> export_tables() {
     return tables;
 }
 std::span<const std::span<const Class>> class_tables() {
-    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes()};
+    static const std::array tables{avifile_classes(), dinput_classes(), mf_source_classes(), mf_transform_classes()};
     return tables;
 }
 

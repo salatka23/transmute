@@ -1,4 +1,5 @@
 #include "win64/media/registry.hpp"
+#include "win64/media/transform.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -56,7 +57,38 @@ Va DMOUnregister(Context& x) {
     return found ? s_ok : s_false;
 }
 
+// The media objects that come with the system are not in the registry.
+struct OwnObject { Guid id, category; std::u16string name; std::vector<Type> inputs, outputs; };
+const std::vector<OwnObject>& own_objects() {
+    static const auto all = [] {
+        const auto rename = [](std::vector<mf::TypeInfo> types) {
+            // DirectShow has names of its own for RGB.
+            constexpr std::pair<Byte, Guid> names[] = {{22, mf::am_rgb32}, {20, mf::am_rgb24}, {23, mf::am_rgb565}, {24, mf::am_rgb555}, {41, mf::am_rgb8}};
+            for (auto& t : types)
+                for (const auto& [number, to] : names)
+                    if (t[1] == guid(number, 0x524f, 0x11ce, {0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70})) t[1] = to;
+            return types;
+        };
+        const auto category = [](const Guid& c) {
+            return c == mf::category_audio_decoder ? guid(0x57f2db8b, 0xe6bb, 0x4513, {0x9d, 0x43, 0xdc, 0xd2, 0xa6, 0x59, 0x31, 0x25})
+                 : c == mf::category_audio_effect ? guid(0xf3602b3f, 0x0592, 0x48df, {0xa4, 0xcd, 0x67, 0x47, 0x21, 0xe7, 0xeb, 0xeb})
+                                                  : guid(0xd990ee14, 0x776c, 0x4723, {0xbe, 0x46, 0x3d, 0xa2, 0xf5, 0x6f, 0x10, 0xb9});
+        };
+        std::vector<OwnObject> list;
+        for (const auto& t : mf::all_transforms())
+            if (!t.dmo_name.empty()) list.push_back({t.info.id, category(t.info.category), t.dmo_name, rename(t.info.inputs), rename(t.info.outputs)});
+        return list;
+    }();
+    return all;
+}
+const OwnObject* own_object(const Guid& id) {
+    const auto& all = own_objects();
+    const auto found = std::ranges::find(all, id, &OwnObject::id);
+    return found == all.end() ? nullptr : &*found;
+}
+
 Va DMOGetName(Context& x) {
+    if (const auto* own = own_object(x.id(0)); own && x.arg(1)) return put_text(x.memory, x.arg(1), 80, own->name, true), s_ok;
     const auto name = RegistryKey::open(x, RegistryKey::classes, object_path(x.id(0))).text(u"");
     if (!name || !x.arg(1)) return e_fail;
     put_text(x.memory, x.arg(1), 80, *name, true);
@@ -65,9 +97,10 @@ Va DMOGetName(Context& x) {
 
 Va DMOGetTypes(Context& x) {
     const auto key = RegistryKey::open(x, RegistryKey::classes, object_path(x.id(0)));
-    if (!key) return e_fail;
+    const auto* own = own_object(x.id(0));
+    if (!key && !own) return e_fail;
     const auto copy = [&](std::u16string_view name, unsigned first) {
-        const auto types = read_types(key, name);
+        const auto types = key ? read_types(key, name) : first == 1 ? own->inputs : own->outputs;
         const auto count = std::min<std::size_t>(types.size(), x.u32(first));
         x.memory.write(x.arg(first + 2), types.data(), count * sizeof(Type));
         x.put(first + 1, Dword(count));
@@ -128,6 +161,9 @@ Va DMOEnum(Context& x) {
                 list->found.emplace_back(*id, object.text(u"").value_or(u""));
         }
     }
+    for (const auto& own : own_objects())
+        if ((category == null_guid || category == own.category) && match(inputs, own.inputs) && match(outputs, own.outputs) &&
+            std::ranges::none_of(list->found, [&](const auto& f) { return f.first == own.id; })) list->found.emplace_back(own.id, own.name);
     return x.give(x.arg(6), list, enum_type);
 }
 

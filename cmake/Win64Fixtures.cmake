@@ -248,6 +248,10 @@ win64_fixture(media_foundation SOURCE "${media_tests}/foundation.c" HEADERS "${a
 add_test(NAME win64_m6_media_foundation COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/foundation.py"
     "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_foundation.exe" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(win64_m6_media_foundation PROPERTIES TIMEOUT 120)
+win64_fixture(media_codecs SOURCE "${media_tests}/codecs.c" HEADERS "${api_header}" LIBS "${kernel_lib}")
+add_test(NAME win64_m6_media_codecs COMMAND "${Python3_EXECUTABLE}" -B "${media_tests}/codecs.py"
+    "$<TARGET_FILE:transmute-win64>" "${guest_dir}/media_codecs.exe" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(win64_m6_media_codecs PROPERTIES TIMEOUT 180)
 
 win64_fixture(nested HEADERS "${api_header}" LIBS "${kernel_lib}")
 add_dependencies(win64_fixture_nested win64_fixture_late64 win64_fixture_math64)
