@@ -75,6 +75,12 @@ def add_survey_cases():
         "sqlitebrowser": ("survey/sqlitebrowser", "DB Browser for SQLite.exe", [], 90, True),
         "ditto": ("survey/ditto/Ditto", "Ditto.exe", [], 40, True),
         "sqlite3": ("census/sqlite", "sqlite3.exe", ["-version"], 30, False),
+        # Text through GDI and through DirectWrite with Direct2D, and an image
+        # viewer that draws its own panels with GDI and GDI+.
+        "scite": ("survey/scite/wscite", "SciTE.exe", ["-technology=0", "C:\\Temp\\in.cpp"], 40, True),
+        "scite-dwrite": ("survey/scite/wscite", "SciTE.exe", ["-technology=1", "C:\\Temp\\in.cpp"], 40, True),
+        "jpegview": ("survey/jpegview/JPEGView64", "JPEGView.exe",
+                     ["C:\\Apps\\survey_jpegview_JPEGView64\\NavPanel.png"], 40, True),
         # Qt GUIs whose event loops run on more than one thread.
         "vlc-qt": ("census/vlc/vlc-3.0.21", "vlc.exe", ["--no-qt-privacy-ask", "--no-video"], 90, True),
         "qview": ("survey/qview/qView", "qView.exe", [], 90, True),
@@ -113,7 +119,10 @@ MARKDOWN = "# Title\n\nSome *emphasis* and a [link](http://example.com).\n\n- on
 # Eight seconds of two-tone 4:2:0 video whose samples are all ASCII.
 VIDEO = "YUV4MPEG2 W160 H120 F10:1 Ip A1:1 C420jpeg\n" + 80 * (
     "FRAME\n" + "Q" * 9600 + "(" * 9600 + "Z" * 2400 + "n" * 2400 + "p" * 2400 + "P" * 2400)
+CODE = "// \u05e9\u05dc\u05d5\u05dd \u0645\u0631\u062d\u0628\u0627 \u4f60\u597d\n#include <cstdio>\nint main() { return std::puts(\"text\") < 0; }\n"
 INPUTS = {
+    "scite": {"Temp/in.cpp": CODE},
+    "scite-dwrite": {"Temp/in.cpp": CODE},
     "vlc-ddraw": {"Temp/bars.y4m": VIDEO},
     "pandoc-md": {"Temp/in.md": MARKDOWN},
     "cmake-e": {"Temp/in.md": MARKDOWN},
@@ -127,12 +136,13 @@ INPUTS = {
 # Scripted input per GUI case; each line is consumed in order (see
 # --events). The default closes the main window.
 EVENTS = {
+    # The program's only window is a modal dialog.
+    "jpegview": "class=#32770 close\n",
     # First-run question box (owned, modal), then the main window.
     "keepassxc": "main close\nmain close\n",
     # Qt shows the warnings logged during startup in a box after the main
-    # window appears. Transmute still triggers two (IDWriteFactory::
-    # GetGdiInterop and the NetworkListManager class are missing); when
-    # they are fixed this becomes a single close.
+    # window appears. The NetworkListManager class is still missing; once
+    # it exists this becomes a single close.
     "sqlitebrowser": "main close\nmain close\n",
     # Tray programs: closing the window (Everything) leaves them running; the
     # user leaves through the icon's menu.
