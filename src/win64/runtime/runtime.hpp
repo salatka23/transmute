@@ -320,6 +320,7 @@ private:
     Va resident(GuestThread& t, std::string_view name);
     std::optional<Va> library_api(std::string_view name, Call& call, GuestThread& thread);
     std::optional<SehModule> module_for(Va pc, GuestThread* thread = nullptr);
+    void log_exception(GuestThread& t, const SehException& record);
     bool raise(GuestThread& t, const SehException& record);
     SehCallbacks seh_callbacks(GuestThread& t);
     [[noreturn]] void transfer_context(std::string_view name, Call& call, GuestThread& t);
