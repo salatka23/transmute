@@ -166,6 +166,13 @@ FIRST_RUN_EVENTS = {
     "flameshot": "main close\nmain close\n",
 }
 
+# What a program keeps in the prefix. After a run that did not end cleanly it is
+# removed, so the next run is a first run again: Audacity would otherwise offer
+# to recover the project of the stopped run, a question no script answers.
+STATE = {
+    "audacity": ["Users/Transmute/AppData/Roaming/audacity", "Users/Transmute/AppData/Local/audacity"],
+}
+
 # Commands for a program that serves other instances of itself. The program is
 # started first; each command is a second process in the same prefix. The last
 # one asks the program to leave.
@@ -222,6 +229,8 @@ def run(runner, prefix, name, trace):
         script = EVENTS.get(name, "main close\n")
         if not settled.exists():
             script = FIRST_RUN_EVENTS.get(name, script)
+            for path in STATE.get(name, []):
+                shutil.rmtree(Path(prefix) / path, ignore_errors=True)
         events.write_text(script)
         cmd = [runner, "--engine", "jit", "--stats", "--prefix", prefix, "--cwd", guest_dir]
         if gui:
@@ -244,6 +253,8 @@ def run(runner, prefix, name, trace):
         elapsed = time.time() - start
         if code == 0:
             settled.touch()
+        else:
+            settled.unlink(missing_ok=True)
     text = err.decode("utf-8", "replace")
     log = Path(prefix) / "logs"
     log.mkdir(exist_ok=True)
