@@ -21,6 +21,16 @@ static int check_pipe(handle pipe, const char* expected) {
     return CloseHandle(pipe);
 }
 
+// Windows copies standard handles into a child without looking at them. A
+// child that cannot use them still starts, and this one reports 13.
+static int starts_without_streams(int inherit, u16* command, struct startup* si) {
+    struct process pi;
+    u32 code = 0;
+    return CreateProcessW(0, command, 0, 0, inherit, 0, 0, W("C:\\рабочая"), si, &pi) &&
+        !WaitForSingleObject(pi.process, 10000) && GetExitCodeProcess(pi.process, &code) && code == 13 &&
+        CloseHandle(pi.process) && CloseHandle(pi.thread);
+}
+
 u32 entry(void) {
     static struct security attr = {sizeof(attr), 0, 1};
     static struct startup si;
@@ -33,15 +43,13 @@ u32 entry(void) {
         !SetHandleInformation(error, 1, 0)) return 22;
     si.cb = sizeof(si);
     si.flags = 0x100;
-    if (CreateProcessW(0, command, 0, 0, 0, 0, 0, 0, &si, &pi) || GetLastError() != 6) return 32;
-    if (!SetHandleInformation(si.out, 1, 0) ||
-        CreateProcessW(0, command, 0, 0, 1, 0, 0, 0, &si, &pi) || GetLastError() != 6 ||
-        !SetHandleInformation(si.out, 1, 1)) return 33;
+    if (!starts_without_streams(0, command, &si)) return 32;
+    if (!SetHandleInformation(si.out, 1, 0) || !starts_without_streams(1, command, &si)) return 33;
     handle guest_error = GetStdHandle((u32)-12);
     handle child_error = si.err;
     si.err = guest_error;
     if (!SetHandleInformation(guest_error, 1, 0) ||
-        CreateProcessW(0, command, 0, 0, 1, 0, 0, 0, &si, &pi) || GetLastError() != 6 ||
+        !starts_without_streams(1, command, &si) || !SetHandleInformation(si.out, 1, 1) ||
         !SetHandleInformation(guest_error, 3, 3) || CloseHandle(guest_error) || GetLastError() != 6 ||
         !SetHandleInformation(guest_error, 2, 0)) return 35;
     si.err = child_error;

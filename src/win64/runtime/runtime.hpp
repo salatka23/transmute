@@ -117,6 +117,10 @@ public:
 
 private:
     friend struct MsvcpOps;
+    friend struct CoreOps; // service_table.hpp
+    friend struct DebugHelp; // dbghelp.cpp
+    std::map<std::string,std::shared_ptr<void>,std::less<>> core_state_; // private to each service file
+    std::mutex core_mutex_;
     struct Module {
         std::string name;
         std::u16string path;
@@ -130,9 +134,50 @@ private:
         std::map<Va,Va> tls_storage; // TEB -> original allocation, before alignment
         std::map<std::string,Va,std::less<>> symbols;
     };
+    // Runs a frequent service without the search in dispatch(). False: the
+    // call has had no effect and takes the ordinary way.
+    using HotService = bool (*)(Runtime&, GuestThread&);
+    friend struct HotServices; // hot_services.cpp
+    // The stages of dispatch() that recognize services by name alone.
+    enum class Route : unsigned {
+        Fibers, Compat, Profile, Security, WinRt, NtStrings, KernelCore, ShlwapiText, KernelExtra,
+        Loader, NtThreads, ShellExec, Gl, Devices, HostSocket, System, ProcessStatus, Environment,
+        Resources, Version, Digests, Com, Clipboard, Gui, Automation, Text, Toolhelp, Platform,
+        Process, Threads, Registry, Memory, StreamFiles, Files, SystemExtra, Apps, CrtExtra, Core,
+        LibraryPaths, Streams
+    };
+    struct Routes {
+        std::uint64_t bits{};
+        bool has(Route route) const { return bits >> unsigned(route) & 1; }
+    };
+    static Routes find_routes(std::string_view library, std::string_view name);
     struct Service {
         std::string library, name;
         bool unavailable{};
+        HotService hot{};
+        Routes routes{};
+    };
+    // Services by address, found without a lock. They are never removed.
+    class ServiceIndex {
+        static constexpr std::size_t block_size = 4096, block_count = 4096;
+        using Block = std::array<std::atomic<const Service*>,block_size>;
+        std::array<std::atomic<Block*>,block_count> blocks_{};
+    public:
+        ~ServiceIndex() { for (auto& block : blocks_) delete block.load(); }
+        const Service* find(Va address) const {
+            const auto index = (address - service_base) / 16;
+            if (address % 16 || index >= block_size * block_count) return nullptr;
+            const auto* block = blocks_[index / block_size].load(std::memory_order_acquire);
+            return block ? (*block)[index % block_size].load(std::memory_order_acquire) : nullptr;
+        }
+        // One writer at a time.
+        void insert(Va address, const Service* service) {
+            const auto index = (address - service_base) / 16;
+            auto& slot = blocks_.at(index / block_size);
+            auto* block = slot.load(std::memory_order_relaxed);
+            if (!block) slot.store(block = new Block{},std::memory_order_release);
+            (*block)[index % block_size].store(service,std::memory_order_release);
+        }
     };
 
     Launch options_;
@@ -192,6 +237,7 @@ private:
     // runs under it. Services are never removed.
     std::shared_mutex addresses_mutex_;
     std::map<Va,Service> services_;
+    ServiceIndex service_index_;
     std::map<Va,SehModule> images_;
     std::vector<Va> order_;
     Va image_base_{}, next_base_ = 0x500000000, native_base_ = 0x700000000000;
@@ -222,6 +268,10 @@ private:
     std::mutex tls_mutex_;
     std::vector<Va> tebs_;
     std::array<std::optional<Va>,1088> tls_{}, fls_{};
+    // The same allocation state for TlsGetValue and TlsSetValue, which read
+    // it without tls_mutex_.
+    std::array<std::atomic<bool>,1088> tls_live_{}, fls_live_{};
+    static Va tls_slot(Va teb, bool fiber, unsigned index);
     std::atomic<bool> stopping_{};
     std::atomic<Va> next_stack_slot_{};
     // Keep an exiting worker's guest stack and TEB alive through process
@@ -252,6 +302,7 @@ private:
     std::optional<Va> tls_api(std::string_view name, Call& call, GuestThread& thread);
     void environment();
     void setup_thread(GuestThread& thread, unsigned id);
+    Va thread_block(unsigned id); // the TEB of a live thread
     void setup_tls(Va teb, Module& module);
     void activate(GuestThread& thread, Module& module);
     void discard_module(Va base);

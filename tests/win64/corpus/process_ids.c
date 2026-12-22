@@ -118,7 +118,7 @@ D entry(void) {
         return 0;
     }
 
-    CHECK(self==1);
+    CHECK(!(self&3));
     struct record first[2], second;
     W child[]=L"pids.exe 1", sibling[]=L"pids.exe 2";
     D code=branch(child,first,2);

@@ -42,7 +42,7 @@ bool Platform::supports(std::string_view name) {
         "GetTickCount","GetTickCount64","GetProcessAffinityMask","SetProcessAffinityMask",
         "GetProcessTimes","SetConsoleCtrlHandler","GetACP","GetOEMCP",
         "OpenProcessToken","LookupPrivilegeValueW","DuplicateToken","DuplicateTokenEx","OpenThreadToken",
-        "ImpersonateSelf","RevertToSelf","MapGenericMask","AccessCheck",
+        "ImpersonateSelf","RevertToSelf","MapGenericMask",
         "InitializeSecurityDescriptor","GetSecurityDescriptorControl",
         "SetSecurityDescriptorDacl","GetSecurityDescriptorDacl",
         "AllocateAndInitializeSid","FreeSid","GetSidSubAuthority","GetSidSubAuthorityCount",
@@ -423,25 +423,6 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         m.write<unsigned>(c.arg(0),mask & 0x0fffffffu);
         return 0;
     }
-    if (name == "AccessCheck") {
-        // The guest user owns every prefix object, and no other principal
-        // exists. Grant the mapped request; file attributes still apply.
-        std::lock_guard lock(mutex_);
-        if (!c.arg(0)) return fail(1338); // ERROR_INVALID_SECURITY_DESCR
-        if (!tokens_.contains(c.arg(1))) return fail(6);
-        auto desired = static_cast<unsigned>(c.arg(2));
-        if (desired & 0xf0000000u) return fail(1360); // ERROR_GENERIC_NOT_MAPPED
-        if (!c.arg(6) || !c.arg(7)) return fail(998);
-        if (c.arg(5)) {
-            const auto length = m.read<unsigned>(c.arg(5));
-            if (c.arg(4) && length >= 8) m.write<std::uint64_t>(c.arg(4),0); // empty PRIVILEGE_SET
-            else if (length < 8) { m.write<unsigned>(c.arg(5),8); return fail(122); }
-        }
-        if (desired & 0x02000000u) desired = (desired & ~0x02000000u) | 0x001f01ffu; // MAXIMUM_ALLOWED
-        m.write<unsigned>(c.arg(6),desired);
-        m.write<unsigned>(c.arg(7),1);
-        return 1;
-    }
     if (name == "CloseHandle" && c.arg(0) >= 0x60000 && c.arg(0) < 0x70000) {
         std::lock_guard lock(mutex_);
         return tokens_.erase(c.arg(0)) ? 1 : fail(6);
@@ -663,6 +644,12 @@ std::optional<Va> Platform::dispatch(std::string_view name, Call& c, Va teb) {
         return 1;
     }
     return std::nullopt;
+}
+
+std::optional<std::vector<Va>> Platform::console_handlers(unsigned event) {
+    std::lock_guard lock(mutex_);
+    if (event == 0 && ignore_ctrl_c_) return std::nullopt;
+    return std::vector<Va>(console_handlers_.rbegin(),console_handlers_.rend());
 }
 
 } // namespace transmute::win64

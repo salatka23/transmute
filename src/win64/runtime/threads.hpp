@@ -2,6 +2,8 @@
 
 #include "win64/cpu.hpp"
 #include "win64/memory.hpp"
+#include "win64/runtime/object_names.hpp"
+#include "win64/runtime/user_sync.hpp"
 #include "win64/runtime/wait_source.hpp"
 
 #include <optional>
@@ -12,6 +14,7 @@
 namespace transmute::win64 {
 
 class Call;
+struct ThreadFailure;
 class VirtualMemory;
 struct GuestThread;
 
@@ -42,6 +45,49 @@ public:
     std::function<void(unsigned,unsigned)> io_apc(Va callback, Va overlap);
     static bool supports(std::string_view name);
     std::optional<Va> dispatch(std::string_view name, Call& call);
+    // Locks and waits on guest memory, already identified by UserSync::find.
+    Va user_sync(UserSync::Op op, Call& call);
+
+    // The NT view of the same objects (nt_objects.cpp). Failures are
+    // ThreadFailure with a Win32 error. An unnamed object has no path.
+    ObjectNames& object_names();
+    struct ObjectRequest {
+        ObjectType type{};
+        std::u16string path;
+        unsigned access{UINT32_MAX}, flags{};
+        bool manual{};
+        unsigned count{}, maximum{}; // initial state or owner; semaphore limit
+        std::u16string target;       // of a symbolic link
+    };
+    Va create_object(const ObjectRequest& request);
+    // A handle to an existing object that find() returned.
+    Va open_object(ObjectType type, std::shared_ptr<void> object, unsigned access, unsigned flags);
+    // Objects of other kinds (directories, links and so on) that only need
+    // handles: `payload` is the owner's data and lives with the object.
+    Va insert_payload(const ObjectRequest& request, std::shared_ptr<void> payload);
+    struct ObjectInfo {
+        ObjectType type{};
+        std::u16string path;
+        std::shared_ptr<void> object, payload;
+        unsigned access{}, flags{}, handles{};
+        bool manual{}, abandoned{}, owned{};
+        int count{}; // signal state; a mutex counts down from 1
+        unsigned maximum{}, thread{}; // semaphore limit; thread or owner ID
+        std::int64_t remaining{};     // until a set timer is due, in 100 ns
+    };
+    std::optional<ObjectInfo> object_info(Va handle);
+    // Rendezvous on a key: a waiter and a releaser leave together. Returns
+    // false on timeout.
+    bool keyed_event(const std::shared_ptr<void>& event, Va key, bool release, unsigned milliseconds);
+    // NtAlertThreadByThreadId: a one-shot flag of the thread.
+    bool alert(unsigned thread);
+    bool wait_alert(unsigned milliseconds);
+    // An APC with three arguments; false when the thread has ended.
+    bool queue_apc(Va thread, Va callback, std::span<const Va> arguments);
+    bool apc_pending() const;
+    // Run the calling thread's queued APCs; false when there were none.
+    bool test_alert(Call& call);
+    unsigned thread_id();
 
     // SuspendThread, GetThreadContext and SetThreadContext. A guest thread
     // attaches before its first instruction. begin() parks a thread created

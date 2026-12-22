@@ -7,8 +7,6 @@
 //    reporters (Breakpad, Crashpad) see the documented failure.
 //  - wtsapi32: session notifications register, but the offscreen session
 //    never changes state.
-//  - ntdll: NtQueryObject answers the basic and (empty) name classes; git
-//    and GHC programs probe pipe names to detect MSYS terminals.
 //  - netapi32: a standalone workstation in WORKGROUP without local
 //    account details (Go's os/user falls back to the account name).
 //  - advapi32: IsTextUnicode's statistical tests over a byte buffer.
@@ -50,8 +48,7 @@ constexpr Entry app_entries[]{
     {"ole32.dll","CoLockObjectExternal"},
     {"wtsapi32.dll","WTSRegisterSessionNotification"},{"wtsapi32.dll","WTSUnRegisterSessionNotification"},
     {"wtsapi32.dll","WTSRegisterSessionNotificationEx"},{"wtsapi32.dll","WTSUnRegisterSessionNotificationEx"},
-    {"ntdll.dll","NtQueryObject"},
-    {"netapi32.dll","NetGetJoinInformation"},{"netapi32.dll","NetUserGetInfo"},
+    {"netapi32.dll","NetGetJoinInformation"},
     {"netapi32.dll","NetApiBufferAllocate"},{"netapi32.dll","NetApiBufferFree"},
     {"advapi32.dll","IsTextUnicode"},
     {"shell32.dll","SHAppBarMessage"},
@@ -234,29 +231,6 @@ std::optional<Va> Runtime::app_api(std::string_view library, std::string_view na
         if (!window) { c.error(1400); return 0; } // ERROR_INVALID_WINDOW_HANDLE
         return 1;
     }
-    if (name == "NtQueryObject") {
-        // (handle, class, buffer, length, return length)
-        constexpr Va length_mismatch = 0xc0000004u, invalid_class = 0xc0000003u;
-        const unsigned kind = unsigned(c.arg(1));
-        const Va buffer = c.arg(2), length = Va(std::uint32_t(c.arg(3)));
-        const auto returned = c.arg(4);
-        Va needed;
-        if (kind == 0) needed = 56;      // OBJECT_BASIC_INFORMATION
-        else if (kind == 1) needed = 18; // UNICODE_STRING and an empty name
-        else return invalid_class;
-        if (returned) m.write<std::uint32_t>(returned,std::uint32_t(needed));
-        if (length < needed) return length_mismatch;
-        std::array<std::uint8_t,56> zero{};
-        m.write(buffer,zero.data(),needed);
-        if (kind == 0) {
-            m.write<std::uint32_t>(buffer+8,1);  // HandleCount
-            m.write<std::uint32_t>(buffer+12,1); // PointerCount
-        } else {
-            m.write<std::uint16_t>(buffer+2,2);  // MaximumLength
-            m.write<Va>(buffer+8,buffer+16);     // Buffer -> L""
-        }
-        return 0;
-    }
     if (name == "NetGetJoinInformation") {
         // (server, LPWSTR* name, NETSETUP_JOIN_STATUS* status)
         if (c.arg(0)) return 53; // ERROR_BAD_NETPATH: no remote servers
@@ -268,10 +242,6 @@ std::optional<Va> Runtime::app_api(std::string_view library, std::string_view na
         m.write<Va>(c.arg(1),text);
         m.write<std::uint32_t>(c.arg(2),2); // NetSetupWorkgroupName
         return 0;
-    }
-    if (name == "NetUserGetInfo") {
-        if (c.arg(3)) m.write<Va>(c.arg(3),0);
-        return 2221; // NERR_UserNotFound: no local account database
     }
     if (name == "NetApiBufferAllocate") {
         if (!c.arg(1)) return 87;

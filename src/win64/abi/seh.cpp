@@ -280,6 +280,21 @@ Va lookup_runtime_function(const Memory& memory, const SehModule& module, Va pc)
 
 namespace {
 
+// The start of the function that a chained unwind record belongs to.
+Word primary_start(const Memory& memory, const SehModule& module, Function f) {
+    for (unsigned depth = 0; depth < max_chain; ++depth) {
+        if (f.unwind & 1) {
+            f = function_at(memory, module, image_address(module, f.unwind & ~1u, sizeof(Function)));
+            continue;
+        }
+        const auto header = memory.read<std::array<Byte, 4>>(image_address(module, f.unwind, 4));
+        if (header[0] >> 3 != chained) break;
+        const auto next = Va{f.unwind} + 4 + ((header[2] + 1) & ~1u) * 2;
+        f = function_at(memory, module, image_address(module, next, sizeof(Function)));
+    }
+    return f.start;
+}
+
 // An x64 epilog may be interrupted after its stack adjustment or after any
 // POP. Recognize the entire suffix before touching the emulated stack.
 bool unwind_epilog(const Memory& memory, const SehModule& module, const Function& f,
@@ -329,6 +344,13 @@ bool unwind_epilog(const Memory& memory, const SehModule& module, const Function
         const auto jump = b[i] == 0xeb ? code.get<std::int8_t>(i + 1) : code.get<std::int32_t>(i + 1);
         const auto target = pc + i + (b[i] == 0xeb ? 2 : 5) + jump;
         if (target >= module.base + f.start && target < module.base + f.end) return false;
+        // A function split into chained parts also jumps between its parts.
+        // Only a jump to the start of a function is a tail call.
+        if (const auto entry = lookup_runtime_function(memory, module, target)) {
+            const auto start = primary_start(memory, module, f);
+            if (target != module.base + start &&
+                primary_start(memory, module, function_at(memory, module, entry)) == start) return false;
+        }
     } else if (b[i] != 0xc3 &&
                !(i + 2 <= count && b[i] == 0xf3 && b[i + 1] == 0xc3) &&
                !(i + 6 <= count && b[i] == 0xff && b[i + 1] == 0x25) &&
@@ -704,20 +726,27 @@ void unwind_seh(Cpu& cpu, Memory& memory, const SehException& exception,
                      scratch + 0x580, scratch + 0x600, history};
     Cpu cursor = cpu;
     std::vector<Handler> pending;
+    const auto unreachable = [&](Va establisher) {
+        char text[128];
+        std::snprintf(text,sizeof text,"unreachable target frame 0x%llx (at rip 0x%llx rsp 0x%llx frame 0x%llx)",
+                      static_cast<unsigned long long>(target_frame),static_cast<unsigned long long>(cursor.rip),
+                      static_cast<unsigned long long>(cursor.gpr[Rsp]),static_cast<unsigned long long>(establisher));
+        fail(text);
+    };
     // The target may be a leaf, or own a dynamic stack allocation below
     // the fixed frame. Always compare against the unwind establisher.
     for (unsigned depth = 0; depth < 4096; ++depth) {
         const auto module = callbacks.lookup(cursor.rip);
         if (!module && !(memory.rights(cursor.rip) & Execute)) {
             if (callbacks.unwind_bridge && callbacks.unwind_bridge(cursor)) continue;
-            if (target_frame) fail("unreachable target frame");
+            if (target_frame) unreachable(0);
             Handler exit{};
             d.cleanup(pending, exit, 0);
             fail("exit unwind reached the guest thread boundary");
         }
         const auto view = module.value_or(SehModule{});
         const auto frame = virtual_unwind(memory, view, cursor);
-        if (target_frame && frame.establisher > target_frame) fail("unreachable target frame");
+        if (target_frame && frame.establisher > target_frame) unreachable(frame.establisher);
         Handler h{view, cursor, frame, false};
         if (frame.handler && (frame.flags & termination_handler)) {
             h.is_c = c_specific(memory, callbacks, frame.handler);

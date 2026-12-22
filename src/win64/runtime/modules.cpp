@@ -1,4 +1,5 @@
 #include "win64/runtime/runtime.hpp"
+#include "win64/runtime/hot_services.hpp"
 #include "win64/runtime/assembly.hpp"
 #include "win64/runtime/automation_ordinals.hpp"
 
@@ -28,6 +29,7 @@ std::string key(std::string_view name) {
     // The COM API sets resolve to combase on Windows; ole32 exports the
     // same functions here.
     if (result.starts_with("api-ms-win-core-com-")) return "ole32.dll";
+    if (result.starts_with("api-ms-win-core-winrt-")) return "combase.dll";
     // The address-wait contract lives in KernelBase; kernel32 does not
     // export WaitOnAddress, and VLC's thread setup depends on that.
     if (result.starts_with("api-ms-win-core-synch-")) return "kernelbase.dll";
@@ -39,8 +41,7 @@ std::string key(std::string_view name) {
         if (result.starts_with(prefix)) return "user32.dll";
     if (result.starts_with("ext-ms-win-gdi-")) return "gdi32.dll";
     if (result.starts_with("api-ms-win-shcore-obsolete-")) return "shell32.dll";
-    if (result.starts_with("api-ms-win-shcore-") && !result.starts_with("api-ms-win-shcore-scaling-"))
-        return "shlwapi.dll";
+    if (result.starts_with("api-ms-win-shcore-")) return "shcore.dll";
     if (result.starts_with("api-ms-win-downlevel-")) {
         const auto start = std::string_view("api-ms-win-downlevel-").size();
         const auto end = result.find("-l",start);
@@ -64,10 +65,10 @@ bool system_library(std::string_view name) {
         // services or to traps that report the exact name at first use.
         "normaliz.dll", "pdh.dll", "wldap32.dll", "netapi32.dll", "rpcrt4.dll", "powrprof.dll", "mlang.dll",
         "propsys.dll", "cabinet.dll", "msi.dll", "setupapi.dll", "cfgmgr32.dll", "mswsock.dll",
-        "ncrypt.dll", "dnsapi.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
+        "ncrypt.dll", "dnsapi.dll", "icu.dll", "winspool.drv", "oleacc.dll", "wtsapi32.dll", "credui.dll",
         "mpr.dll", "winscard.dll", "hid.dll", "urlmon.dll", "uiautomationcore.dll", "oledlg.dll",
         "msvcp140_1.dll", "dsound.dll", "usp10.dll", "sspicli.dll", "wsock32.dll", "combase.dll",
-        "riched20.dll", "msftedit.dll", "riched32.dll",
+        "riched20.dll", "msftedit.dll", "riched32.dll", "shcore.dll",
         // Qt 6 Core and Gui import these directly. --d3d vkd3d replaces d3d12.
         "authz.dll", "imagehlp.dll", "d3d12.dll",
         // The Vulkan loader, thunked to the host's MoltenVK.
@@ -217,6 +218,9 @@ Va Runtime::load(GuestThread& t, std::string_view requested, bool pinned, bool m
         return m.base;
     }
     if (name.empty() || name == "." || name == ".." || name.find(':') != name.npos) return 0;
+    // Only part of ICU is built in (icu.cpp). A program that looks for it at
+    // run time expects all of it, and does without when it is not installed.
+    if (name == "icu.dll" && !importer) return 0;
     if (modules_.size() >= 512) throw LoadError(8,"guest module limit reached");
     Module mod;
     mod.name = name;
@@ -381,6 +385,10 @@ Runtime::ImportBinding Runtime::classify_import(std::string_view dll, std::strin
     if (library == "combase.dll" && !name.empty() && !system_export(library,name) &&
         system_export("ole32.dll",name))
         library = "ole32.dll";
+    // SHCORE holds the implementations that SHLWAPI and SHELL32 re-export.
+    if (library == "shcore.dll" && !name.empty() && !system_export(library,name))
+        for (auto host : {"shlwapi.dll","shell32.dll","ole32.dll"})
+            if (system_export(host,name)) { library = host; break; }
     // NTDLL exports a subset of the C runtime for native code. Bind those
     // names to the CRT implementation the runtime already provides.
     if (library == "ntdll.dll" && !name.empty() && !system_export(library,name) &&
@@ -489,7 +497,10 @@ Va Runtime::register_service(std::string_view library, std::string_view name, bo
     if (services_.size() >= (return_pc-service_base)/16)
         throw std::runtime_error("Win64 service table exhausted");
     const Va address = service_base + 16 * services_.size();
-    services_.emplace(address,Service{std::string(library),std::string(name),unavailable});
+    const auto item = services_.emplace(address,Service{std::string(library),std::string(name),unavailable,
+        unavailable || options_.trace ? nullptr : HotServices::find(library,name),
+        find_routes(library,name)}).first;
+    service_index_.insert(address,&item->second);
     return address;
 }
 

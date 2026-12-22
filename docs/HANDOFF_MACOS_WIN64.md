@@ -213,9 +213,17 @@ ctest --test-dir build-wine -R win64_winetest -V   # quick subset, fails only on
   - `timeout`
 
   The report gives a per-DLL table, the top missing services ranked by units blocked, the DLLs whose absence stops programs from loading (from `--inspect-imports`), and the most common crash causes.
-- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 218 units, about 85 s, three runs with no change. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
+- **Regressions.** `--compare baseline.json` exits 1 on any of these: a clean unit stops being clean, a unit that ran crashes, times out or traps, a unit passes fewer checks (or gains failures that no added checks explain), or a program stops listing its units. The default CTest entry `win64_winetest` (label `winetest`) runs the baseline's `quick` subset: 217 units, about 70 s, three runs with no change. `d3d8_test:visual` and `d3d9_test:visual` stay out of it: they need 15 to 20 s here but pass the 60 s limit on the CI machines, so only the full run covers them. It skips with 77 when the programs are absent. Configure with `-DWIN64_WINETEST_FULL=ON` to add `win64_winetest_full` (label `winetest-full`) for all units. After runtime work, refresh the baseline with `--write-baseline tests/win64/winetest/baseline.json`; it re-runs the quick subset three times and drops units that change. CI builds only the DLLs in the quick subset (`--quick-dlls`) and caches them.
 
-Current baseline, with `feat/ddraw-d3d8` merged as well: 227 programs load (111 do not) with 621 units: 101 clean, 136 skipped, 145 failed, 110 stopped at a missing service, 125 crashed and 4 timed out; 4,766,877 checks executed and 57,542 failed. The only unit below the previous baseline is `kernel32:process` (712 failures instead of 709, three fewer checks run); that was not investigated. `d3d9_test:visual` no longer crashes: managed, system-memory and scratch textures keep their mip levels in one block, so `test_mipmap_upload` can write them all through level 0's pointer. Dynamic default-pool textures still have one block per level. `kernel32:change` and `vulkan-1:vulkan` are listed as flaky.
+Current baseline, with `feat/blender` and its checkpoints of `feat/core-gaps` and `feat/gui-apps` merged: 227 programs load (111 do not) with 621 units: 109 clean, 134 skipped, 147 failed, 101 stopped at a missing service, 124 crashed and 6 timed out; 4,830,870 checks executed and 58,896 failed. Eight units became clean (`advapi32:cred`, three of `dnsapi`, three of `netapi32`, `msvcp140_1`). Seven are below the previous baseline, all looked at:
+
+- `kernel32:process` times out. Named pipes work now, so `test_SuspendProcessState` gets as far as `SetThreadContext` on the first thread of a suspended child, which the child ignores. It then runs normally and the parent waits for its pipe for ever. **Open.**
+- `services.exe:service` times out. Commit `785d3287` on `feat/core-gaps` fixes it.
+- `kernel32:directory` and `ws2_32:afd` lose one or two checks because native calls now report `STATUS_INVALID_HANDLE` where a stub returned success.
+- `crypt32:cert` crashes and `crypt32:base64` fails three more checks after a failed call left a `malloc` block unwritten. The result depended on what the previous block contained. The calls themselves are missing: `CertCreateSelfSignCertificate`'s key provider property and `CryptBinaryToStringW` with `CRYPT_STRING_BINARY`.
+- `shcore:shcore` was skipped as a whole and now runs up to a missing export.
+
+Previous baseline, with `feat/ddraw-d3d8` merged as well: 227 programs load (111 do not) with 621 units: 101 clean, 136 skipped, 145 failed, 110 stopped at a missing service, 125 crashed and 4 timed out; 4,766,877 checks executed and 57,542 failed. The only unit below the previous baseline is `kernel32:process` (712 failures instead of 709, three fewer checks run); that was not investigated. `d3d9_test:visual` no longer crashes: managed, system-memory and scratch textures keep their mip levels in one block, so `test_mipmap_upload` can write them all through level 0's pointer. Dynamic default-pool textures still have one block per level. `kernel32:change` and `vulkan-1:vulkan` are listed as flaky.
 
 GUI handles are never reused, so a program dies with "Win32 GUI handle limit reached" after about 300,000 of them (WinMerge does).
 
@@ -1239,6 +1247,62 @@ Wine units, failed/executed checks, JIT, one worker (`scripts/win64/winetest.py 
 - `amstream_test` now loads, but crashes at once because there is no `amstream.dll` to create its objects. `quartz_test` still needs `msdmo.dll` and `msvfw32.dll`, and `d3drm_test` needs `d3drm.dll`.
 - Most remaining `ddraw` and `d3d8` failures are focus, activation and window-message checks, the `E_NOINTERFACE` expectations above, and unsynchronised maps.
 
+## Blender 5.3 and the cost of a service (`feat/blender`)
+
+The official Windows x64 build of [Blender 5.3.1](https://download.blender.org/release/Blender5.3/) runs unmodified, without switches:
+
+| Run | Result |
+|---|---|
+| `--version`, background Python | exit 0 |
+| Background script: subdivided monkey, save `.blend`, export OBJ, Cycles 320×180 with 8 samples | exit 0, picture checked, Cycles 48.6 s |
+| Window with the default scene, Vulkan backend, three `screen.screenshot` calls, quit | exit 0, 1936×1048, pictures checked |
+
+The programs and the script live in the ignored `artifacts/win64/blender-full/` directory. The window is hidden, as for every guest.
+
+### Services added
+
+- `crt_apps.cpp`, `crt_complex.cpp`, `platform_apps.cpp` and `dbghelp.cpp` hold the CRT, `<complex.h>`, kernel and DbgHelp names that Blender, its Python and its USD libraries import.
+- A standard handle redirected to a regular file answers the file services (`GetFileInformationByHandle`, `SetFilePointer` and so on), which Python requires at start.
+- Both processor-information calls describe virtual caches with 64-byte lines.
+- Not bound yet: `VirtualAlloc2` and `MapViewOfFile3` (Blender reports `BLI_mmap: Could not load necessary functions`), `capCreateCaptureWindowA`, `OleCreatePropertyFrame`, `VariantToString`.
+
+### Vulkan application profiles
+
+Blender 5 refuses a Vulkan device without `geometryShader`, which MoltenVK lacks. It uses geometry shaders only where `VK_KHR_fragment_shader_barycentric` is missing, and MoltenVK has that extension. `application_profiles` in `vulkan.cpp` therefore reports the feature to programs whose `VkApplicationInfo` names `Blender`, as GPU drivers do with their own profiles:
+
+- one line on stderr names the profile and the feature,
+- the feature is stripped again from `vkCreateDevice`,
+- a pipeline with a geometry stage fails with `VK_ERROR_FEATURE_NOT_PRESENT` and a line on stderr.
+
+Real geometry shaders are still missing for every other program.
+
+### Service calls
+
+Every service call used to compare its name with some forty tables, and one mutex guarded all of the process heap and all locks. Eight shader compiler threads in Blender spent three quarters of their time waiting for it.
+
+- `Runtime::ServiceIndex` finds a service from its address without a lock.
+- `Runtime::find_routes` evaluates the name predicates of `dispatch()` once, at registration. A new `*_export` or `supports` stage needs a `Route`.
+- `HotServices` (`hot_services.cpp`) runs the most frequent services directly: locks, heap blocks, TLS and FLS slots, last error, memory and string primitives, math. An entry returns false to leave a case, failures included, to the ordinary way. `--trace` switches all of them off, so traces stay complete.
+- `UserSync` (`user_sync.cpp`) holds critical sections, SRW locks, condition variables and address waits in 64 shards. A release wakes only the threads that can go on. It used to wake every waiting thread.
+- `SmallHeap` (`small_heap.cpp`) serves process heap blocks up to 1,024 bytes from 64 KiB runs in 16 arenas. Larger blocks, other heaps and movable memory keep the old allocator.
+- `win64_corpus_hot_paths` checks these under contention, with blocks freed by other threads and with strings that end at an inaccessible page.
+
+`bench_services.exe` (built with the fixtures, not a test) prints nanoseconds per call. Three alternating pairs on the M1 with other work running, medians:
+
+| Call | Before | After |
+|---|---:|---:|
+| Critical section, per call | 2,574 | 49 |
+| SRW lock | 2,551 | 44 |
+| `HeapAlloc`/`HeapFree` | 2,601 | 42 |
+| `malloc`/`free`, eight threads, per thread | 20,171 | 107 |
+| `memcpy` of 32 bytes | 1,153 | 47 |
+| `strlen` | 1,523 | 42 |
+| `pow` | 1,390 | 196 |
+| `SetFilePointer` (routes only) | 3,667 | 842 |
+| `PeekMessageW` (routes only) | 2,284 | 873 |
+
+Blender from process start to its first screenshot, shader cache cleared, three alternating pairs: 248, 278, 236 s before and 53, 50, 57 s after. Fallback was zero with the new runner. What remains is mostly translated code and translation.
+
 ## Current blockers and next steps
 
 1. Expand process and thread control. Snapshots currently show this guest, live local threads and known direct children with primary-thread visibility. The suspended child regression first stopped at `CreateProcessW` with flags `0x08000404`. Guest threads now support nested `SuspendThread`/`ResumeThread` (maximum 127, `ERROR_SIGNAL_REFRAINED` beyond it), self-suspension, and `GetThreadContext`/`SetThreadContext` for the control, integer, segment and floating-point groups of the AMD64 `CONTEXT`. A suspended thread stops at a guest instruction boundary or inside a thread-API wait, and edits apply when the last suspension is released. Debug registers read as zero, `CONTEXT_XSTATE` is rejected, and a thread blocked in another native service (for example a pipe read) is reached only when that service returns. Current gaps include `vcruntime140_1.dll!__CxxFrameHandler4`.
@@ -1247,6 +1311,6 @@ Wine units, failed/executed checks, JIT, one worker (`scripts/win64/winetest.py 
 4. Profile real application throughput. Warm JIT medians were 8.779% for ripgrep, 2.956% for SQLite and 3.182% for Node at `3437a35d`. Flat guest memory then made warm ripgrep 1.85–2.32×, SQLite 1.41× and Node 1.58× faster (see above). Next: inline SIMD memory operands and persist ordered translations. Reduce block dispatch, dynamic-code churn and VM overhead. Verify on older macOS releases and additional Apple Silicon models when available. Only one physical Apple M1 has been exercised.
 5. Raise the [Wine conformance](#wine-conformance-tests) numbers. The largest single unlock is `combase.dll`: binding its COM and WinRT exports to the existing ole32 services would let 40 programs load. Then come the DirectX and Media Foundation DLLs, and the services listed in that section. Re-run the suite and refresh the baseline after each runtime change.
 
-[Windows Blender 2.79b](https://download.blender.org/release/Blender2.79/) reported `Blender 2.79 (sub 0)`, build `f4dc9f9d68b` and Windows, then exited 0 after 8,144,911 JIT instructions with zero fallback at `e7a3d7f8`. This used selected open-source members in an ignored directory. The guest warned about an unresolved executable path and missing color data. The [4.5.18 LTS](https://download.blender.org/release/Blender4.5/) startup probe passed the MSVCP mutex initializer at `0efaf116` and reached `shaderc_shared.dll!shaderc_compile_options_set_target_env`, an external DLL absent from this partial local package. Neither a viewport nor a Cycles render has been verified.
+Blender 2.79b and 4.5.18 were only probed at startup from partial packages. Blender 5.3.1 replaces them (see above).
 
 TCP and UDP are private to the guest process unless `--network host` is given. WinVerifyTrust reports TRUST_E_PROVIDER_UNKNOWN when no provider is available. PAGE_TARGETS flags are guest metadata. Full CFG enforcement is open. An unsupported service reports status 125, a null guest exit code, the stopped PC and failed service.
