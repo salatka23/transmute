@@ -1313,7 +1313,7 @@ What works:
 - Vertex and index buffers (including `Lock` flags and `DrawPrimitiveUP`/`DrawIndexedPrimitiveUP`), FVF and vertex declarations, stream frequency instancing, all primitive types (fans are converted to indexed lists).
 - The fixed-function pipeline generated as MSL: transforms and RHW vertices, lighting with materials and up to eight lights, vertex fog, texture coordinate generation and transforms, eight texture stages with all `D3DTOP` operations, alpha test, user clip planes.
 - Shader model 1.1–3.0 vertex and pixel bytecode translated to MSL (`TRANSMUTE_D3D9_MSL=1` dumps it under `--trace`), including flow control, relative addressing, `def`/`defi`/`defb`, texture ops of ps 1.x.
-- 2D, cube and volume textures, surfaces, render targets, depth-stencil (D16/D24S8/D24X8/D32 and lockable D16/D32F), DXT1–5, YUY2/UYVY (system memory only), mip levels, `Lock`/`Unlock` with dirty regions, `UpdateSurface`, `UpdateTexture`, `StretchRect`, `ColorFill`, `GetRenderTargetData`, `GenerateMipSubLevels`, sampler and render states, scissor, blending, stencil, depth bias, colour write masks, sRGB, occlusion/event queries, state blocks (capture, apply, recording), private data.
+- 2D, cube and volume textures, surfaces, render targets, depth-stencil (D16/D24S8/D24X8/D32 and lockable D16/D32F), DXT1–5, YUY2/UYVY/NV12/YV12 surfaces (plain ones; `StretchRect` converts them to RGB), mip levels, `Lock`/`Unlock` with dirty regions, `UpdateSurface`, `UpdateTexture`, `StretchRect`, `ColorFill`, `GetRenderTargetData`, `GenerateMipSubLevels`, sampler and render states, scissor, blending, stencil, depth bias, colour write masks, sRGB, occlusion/event queries, state blocks (capture, apply, recording), private data.
 
 Fixtures, all passing on both engines:
 
@@ -1336,7 +1336,7 @@ Wine `d3d9_test` (`scripts/win64/winetest.py build-d3d/transmute-win64 d3d9 -j1`
 Missing or known wrong:
 
 - `d3dx9_*.dll`. (`ddraw.dll` and `d3d8.dll` are described below.)
-- YUY2/UYVY and compressed volume textures sample as black; point sprites and point size, table fog and some fog/vertex-shader combinations, N-patches, software vertex processing differences, multisampled render targets render single-sampled.
+- YUY2/UYVY textures (scratch pool only) and compressed volume textures sample as black; point sprites and point size, table fog and some fog/vertex-shader combinations, N-patches, software vertex processing differences, multisampled render targets render single-sampled.
 - Some `d3d9ex` resource creation pool/usage combinations return the wrong result.
 - Only windowed presentation to a hidden window has been tested; full-screen devices and display mode changes are not.
 
