@@ -556,6 +556,8 @@ void SystemServices::request_stop() {
     impl_->winsock.loopback.request_stop();
     if (impl_->winsock.host) impl_->winsock.host->request_stop();
 }
+void SystemServices::join_network(const std::string& group) { impl_->winsock.loopback.join(group); }
+std::string SystemServices::share_network() { return impl_->winsock.loopback.share(); }
 Network SystemServices::network() const { return impl_->winsock.network; }
 void SystemServices::bind_network(HostSockets::Hooks hooks) {
     impl_->winsock.loopback.bind_events(hooks.event,hooks.reset_event,hooks.post,hooks.service);

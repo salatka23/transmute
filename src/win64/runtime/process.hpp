@@ -38,7 +38,8 @@ public:
     ProcessApi& operator=(const ProcessApi&) = delete;
 
     // Children of a `--network host` process use the host network too.
-    void inherit_network(bool host);
+    // `group` names the private network a child joins (unused with host).
+    void inherit_network(bool host, std::function<std::string()> group);
     void inherit_d3d(std::vector<std::string> routes);
     static std::uint32_t current_id();
     static std::uint32_t parent_id();

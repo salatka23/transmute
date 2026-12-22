@@ -42,6 +42,10 @@ struct Tabs {
     Size size{96, 24};
     Word extended{};
     Va list{}, tips{};
+    // The last message changed what the control draws. Queries must not
+    // repaint: a program that paints the control itself sends them between
+    // BeginPaint and EndPaint, and would never stop painting.
+    bool dirty{};
 
     Rect rect(int index) const {
         return {size.width * index, 0, size.width * (index + 1), size.height};
@@ -53,10 +57,11 @@ struct Tabs {
         const bool valid = index >= 0 && index < count;
         switch (id) {
         case 0x1302: return list;
-        case 0x1303: return std::exchange(list, second);
+        case 0x1303: dirty = true; return std::exchange(list, second);
         case 0x1304: return count;
         case 0x1308: // TCM_DELETEITEM
             if (!valid) return 0;
+            dirty = true;
             items.erase(items.begin() + index);
             if (selected == index) selected = -1;
             else if (selected > index) --selected;
@@ -64,6 +69,7 @@ struct Tabs {
             else if (focus > index) --focus;
             return 1;
         case 0x1309:
+            dirty = !items.empty();
             items.clear();
             selected = focus = -1;
             return 1;
@@ -75,6 +81,7 @@ struct Tabs {
         case 0x130c: { // TCM_SETCURSEL does not notify the parent.
             if (!valid && index != -1) return Va(-1);
             focus = index;
+            dirty = selected != index;
             return std::exchange(selected, index);
         }
         case 0x130d: { // TCM_HITTEST
@@ -101,6 +108,7 @@ struct Tabs {
             auto old = size;
             if (next.width) size.width = next.width;
             if (next.height) size.height = next.height;
+            dirty = dimensions(old) != dimensions(size);
             return dimensions(old);
         }
         case 0x132c: return count ? 1 : 0;
@@ -142,6 +150,7 @@ struct Tabs {
             if (info.mask & 2) item.image = info.image;
             if (info.mask & 8) item.data = info.data;
             if (info.mask & 16) item.state = (item.state & ~info.state_mask) | (info.state & info.state_mask);
+            dirty = true;
             if (!insert) { items[index] = std::move(item); return 1; }
             const auto at = std::min(index, count);
             items.insert(items.begin() + at, std::move(item));
@@ -187,6 +196,7 @@ struct Toolbar {
     Word style{}, extended{};
     Size size{24, 22}, image_size{16, 16}, padding{7, 6};
     int hot_item{-1};
+    bool dirty{}; // see Tabs::dirty
 
     int find(int command) const {
         auto at = std::ranges::find(buttons, command, &Button::command);
@@ -214,14 +224,19 @@ struct Toolbar {
             const auto at = find(index);
             if (at < 0) return id == 0x412 || id == 0x42c ? Va(-1) : 0;
             auto& button = buttons[at];
-            if (id == 0x411) { button.state = std::uint8_t(second); return 1; }
+            if (id == 0x411) {
+                dirty = std::exchange(button.state, std::uint8_t(second)) != button.state;
+                return 1;
+            }
             if (id == 0x412) return button.state;
             if (id == 0x42c) return button.image;
             constexpr Word bits[]{4,1,2,8,16,128};
             const auto flag = bits[(id - 0x401) % 8];
             if (id >= 0x409) return (button.state & flag) != 0;
+            const auto old = button.state;
             if (second & 0xffff) button.state |= flag;
             else button.state &= ~flag;
+            dirty = old != button.state;
             return 1;
         }
         switch (id) {
@@ -230,15 +245,18 @@ struct Toolbar {
             std::vector<Button> incoming(first);
             if (first) c.memory.read(second, incoming.data(), first * sizeof(Button));
             buttons.insert(buttons.end(), incoming.begin(), incoming.end());
+            dirty = true;
             return 1;
         }
         case 0x415: case 0x443: // TB_INSERTBUTTONA/W
             if (!second || index < 0 || count == 65535) return 0;
             buttons.insert(buttons.begin() + std::min(index, count), c.memory.read<Button>(second));
+            dirty = true;
             return 1;
         case 0x416:
             if (!valid) return 0;
             buttons.erase(buttons.begin() + index);
+            dirty = true;
             return 1;
         case 0x417:
             if (!valid || !second) return 0;
@@ -256,6 +274,7 @@ struct Toolbar {
         case 0x41f: case 0x420: {
             auto next = extent(second);
             if (!next.width || next.width > 8192 || !next.height || next.height > 8192) return 0;
+            dirty = true;
             if (id == 0x41f) size = next;
             else image_size = next;
             return 1;
@@ -263,17 +282,19 @@ struct Toolbar {
         case 0x423: return tips;
         case 0x424: tips = first; return 0;
         case 0x428: return 1;
-        case 0x430: return std::exchange(list, second);
+        case 0x430: dirty = true; return std::exchange(list, second);
         case 0x431: return list;
-        case 0x434: return std::exchange(hot, second);
+        case 0x434: dirty = true; return std::exchange(hot, second);
         case 0x435: return hot;
-        case 0x436: return std::exchange(disabled, second);
+        case 0x436: dirty = true; return std::exchange(disabled, second);
         case 0x437: return disabled;
-        case 0x438: style = Word(second); return 0;
+        case 0x438: dirty = style != Word(second); style = Word(second); return 0;
         case 0x439: return style;
         case 0x43a: return dimensions(size);
         case 0x447: return hot_item;
-        case 0x448: return std::exchange(hot_item, valid ? index : -1);
+        case 0x448:
+            dirty = hot_item != (valid ? index : -1);
+            return std::exchange(hot_item, valid ? index : -1);
         case 0x453: {
             if (!second) return 0;
             int total{};
@@ -281,10 +302,10 @@ struct Toolbar {
             c.memory.write(second, Size{total, size.height});
             return 1;
         }
-        case 0x454: return std::exchange(extended, Word(second));
+        case 0x454: dirty = extended != Word(second); return std::exchange(extended, Word(second));
         case 0x455: return extended;
         case 0x456: return dimensions(padding);
-        case 0x457: return dimensions(std::exchange(padding, extent(second)));
+        case 0x457: dirty = true; return dimensions(std::exchange(padding, extent(second)));
         default: return std::nullopt;
         }
     }

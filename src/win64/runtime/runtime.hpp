@@ -44,6 +44,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -66,9 +67,11 @@ struct Launch {
     // built-in modules. The specs are passed on to child processes.
     std::map<std::string, std::filesystem::path> d3d_libraries;
     std::vector<std::string> d3d_routes;
-    // Private keeps Winsock inside this process; Host uses macOS sockets,
-    // the system resolver and real interfaces (`--network host`).
+    // Private keeps Winsock inside this process and its children; Host uses
+    // macOS sockets, the system resolver and real interfaces (`--network host`).
     Network network = Network::Private;
+    // Set by a parent process: the private TCP ports this child shares.
+    std::string network_group;
     // Set when this launch creates the prefix directory. A new prefix gets
     // the standard Windows folders; an existing prefix is never changed.
     bool new_prefix{};
@@ -93,6 +96,8 @@ public:
     // Pure classification. Never allocates service slots or calls into a PE.
     static ImportBinding classify_import(std::string_view library, std::string_view name, unsigned ordinal);
     explicit Runtime(Launch options);
+    // Adds the standard Windows folders that a new prefix gets.
+    static void create_folders(const std::filesystem::path& prefix);
     std::uint32_t run();
     Counters counters() const;
     const GuestThread& main_thread() const { return main_; }
@@ -184,7 +189,14 @@ private:
     InitOnce once_{vm_};
     std::map<Va,Module> modules_;
     std::multimap<std::string,Va,std::less<>> names_;
+    // The loader lock above stays held while a DLL entry point or TLS callback
+    // runs, and that code may wait for a lock whose owner is inside another
+    // service or raises an exception. Finding the service at an address, or
+    // the image around one, therefore takes only this lock. No guest code
+    // runs under it. Services are never removed.
+    std::shared_mutex addresses_mutex_;
     std::map<Va,Service> services_;
+    std::map<Va,SehModule> images_;
     std::vector<Va> order_;
     Va image_base_{}, next_base_ = 0x500000000, native_base_ = 0x700000000000;
     std::array<bool,512> static_tls_{};

@@ -11,6 +11,7 @@
 namespace transmute::win64::gdi {
 
 constexpr Va stock = 0x5fe00;
+constexpr bool is_stock(Va id) { return id >= stock && id < stock + 0x100; }
 constexpr bool stock_font(Va id) {
     return (id >= stock + 10 && id <= stock + 14) || id == stock + 16 || id == stock + 17;
 }

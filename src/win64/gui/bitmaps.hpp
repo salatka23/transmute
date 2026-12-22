@@ -2,6 +2,7 @@
 
 #include "win64/abi/call.hpp"
 #include "win64/gui/gdi_drawing.hpp"
+#include "win64/gui/handles.hpp"
 #include "win64/gui/offscreen.hpp"
 #include "win64/gui/shell_images.hpp"
 
@@ -60,10 +61,9 @@ struct Target {
 
 class Bitmaps {
 public:
-    using Handles = std::function<Va()>;
     using Lookup = std::function<Target(Va)>;
     using Selected = std::function<bool(Va)>;
-    Bitmaps(ResourceApi* resources, Handles handles, Selected selected);
+    Bitmaps(ResourceApi* resources, handles::Table& handles, Selected selected);
     ~Bitmaps();
 
     static bool supports(std::string_view name);

@@ -41,21 +41,8 @@ Runtime::Runtime(Launch options)
     options_.image = std::filesystem::absolute(options_.image);
     // A Windows installation always has these folders. Programs query the
     // profile and temporary directories before writing configuration.
-    if (std::error_code error; options_.new_prefix && std::filesystem::is_directory(options_.prefix,error)) {
-        for (const char* folder : {"Users/Transmute/AppData/Roaming","Users/Transmute/AppData/Local",
-                                   "Users/Transmute/Documents","Users/Transmute/Desktop","Users/Public",
-                                   "ProgramData","Program Files","Temp","Windows/System32"})
-            std::filesystem::create_directories(options_.prefix / folder,error);
-        // The shell's legacy CSIDL folders exist in every profile, so
-        // SHGetSpecialFolderPath succeeds without CSIDL_FLAG_CREATE.
-        for (const auto& location : shell_folders::locations) {
-            if (location.csidl>0xff || !location.path) continue;
-            auto path=location.resolve(shell_folders::current_user);
-            if (!path.starts_with(u"C:\\")) continue;
-            std::ranges::replace(path,u'\\',u'/');
-            std::filesystem::create_directories(options_.prefix / utf8(path.substr(3)),error);
-        }
-    }
+    if (std::error_code error; options_.new_prefix && std::filesystem::is_directory(options_.prefix,error))
+        create_folders(options_.prefix);
     if (!options_.cwd.empty()) files_.set_current_directory(utf16(options_.cwd));
     environment();
     // Inherited launch information is available after environment setup.
@@ -86,7 +73,8 @@ Runtime::Runtime(Launch options)
             Call proxy(memory_,args);
             gui_.dispatch("PostMessageW",proxy);
         }});
-    process_.inherit_network(options_.network == Network::Host);
+    if (options_.network == Network::Private) system_services_.join_network(options_.network_group);
+    process_.inherit_network(options_.network == Network::Host,[this] { return system_services_.share_network(); });
     process_.inherit_d3d(options_.d3d_routes);
     threads_.bind_waits([this](Va handle,std::function<void()> wake) {
         if (FileApi::owns_wait(handle)) return file_api_.wait_source(handle,std::move(wake));
@@ -95,6 +83,9 @@ Runtime::Runtime(Launch options)
     stats_.events = options_.events.size();
     if (options_.show_window) gui_.show_window(true);
     gui_.bind_files(files_);
+    gui_.bind_procedures([this](std::string_view library, std::string_view name) {
+        return register_service(library,name);
+    });
     gui_.bind_threads([this] { return threads_.live_threads().size(); });
     gui_.script(std::move(options_.events));
     com_.bind_clipboard(clipboard_);
@@ -227,6 +218,24 @@ Va Runtime::thread_block(unsigned id) {
     std::lock_guard lock(tls_mutex_);
     for (const auto teb : tebs_) if (memory_.read<Va>(teb+0x48) == id) return teb;
     return 0;
+}
+
+// The folders every Windows installation and user profile has.
+void Runtime::create_folders(const std::filesystem::path& prefix) {
+    std::error_code error;
+    for (const char* folder : {"Users/Transmute/AppData/Roaming","Users/Transmute/AppData/Local",
+                               "Users/Transmute/Documents","Users/Transmute/Desktop","Users/Public",
+                               "ProgramData","Program Files","Temp","Windows/System32"})
+        std::filesystem::create_directories(prefix / folder,error);
+    // The shell's legacy CSIDL folders exist in every profile, so
+    // SHGetSpecialFolderPath succeeds without CSIDL_FLAG_CREATE.
+    for (const auto& location : shell_folders::locations) {
+        if (location.csidl>0xff || !location.path) continue;
+        auto path=location.resolve(shell_folders::current_user);
+        if (!path.starts_with(u"C:\\")) continue;
+        std::ranges::replace(path,u'\\',u'/');
+        std::filesystem::create_directories(prefix / utf8(path.substr(3)),error);
+    }
 }
 
 void Runtime::request_stop() {
@@ -441,7 +450,7 @@ std::optional<Va> Runtime::system_api(std::string_view name, Call& c, GuestThrea
 void Runtime::dispatch(GuestThread& t) {
     Service service;
     {
-        std::lock_guard lock(modules_mutex_);
+        std::shared_lock lock(addresses_mutex_);
         auto found = services_.find(t.cpu.rip);
         if (found == services_.end()) throw MemoryFault(t.cpu.rip,Execute);
         service = found->second;
