@@ -489,8 +489,10 @@ struct FileApi::Impl {
         if (access & ~handle.rights) throw FileError(5,"view access denied");
         const auto offset = (Va{r.dword(2)} << 32) | r.dword(3);
         if (offset & 65535) throw FileError(1132,"unaligned view offset");
-        if (offset >= object.size() || r.arg(4) > object.size()-offset) throw FileError(87,"invalid view range");
-        const auto bytes = r.arg(4) ? r.arg(4) : object.size()-offset;
+        // A section ends with a whole page, though its last bytes are unused.
+        const auto end = (object.size() + page_size - 1) & ~(page_size - 1);
+        if (offset >= object.size() || r.arg(4) > end-offset) throw FileError(87,"invalid view range");
+        const auto bytes = r.arg(4) ? std::min(r.arg(4),object.size()-offset) : object.size()-offset;
         const auto length = (bytes + page_size - 1) & ~(page_size - 1);
         auto base = op == "MapViewOfFileEx" ? r.arg(5) : 0;
         if (base) {
